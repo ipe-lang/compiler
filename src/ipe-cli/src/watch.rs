@@ -308,11 +308,13 @@ fn watch_line(text: &crate::style::TerminalSafe, role: WatchRole) -> String {
         WatchRole::Success => (p.green, "", p.reset),
         // A failed rebuild never touches the running app (its line names the
         // fallback through `FallbackNote`), so it is a soft warning, not a hard
-        // stop — a calm light yellow, never alarming red.
+        // stop — the calm single soft yellow, never alarming orange or red.
         WatchRole::Failure => (
-            // Failure glyph from the SSOT; the tint is the soft warning amber.
-            p.bright_yellow,
-            crate::style::outcome_glyph(crate::style::Outcome::Failure),
+            // Failure glyph from the SSOT; the tint is the soft warning yellow,
+            // not orange/light-red — a failed rebuild leaves the last-good
+            // binary running. The source error is the developer's to fix.
+            p.yellow,
+            crate::style::outcome_glyph(crate::style::Outcome::Failure(crate::screen::Fault::User)),
             p.reset,
         ),
     };
@@ -3041,12 +3043,12 @@ fn failure_fallback(state: &mut ipe_watch::SupervisorState) -> FallbackNote {
 fn compile_failed_frame(msg: &str, fallback: FallbackNote, p: &crate::style::Palette) -> String {
     let safe_msg = crate::style::TerminalSafe::sanitize(msg.trim_end());
     // The failure glyph comes from the style SSOT; the tint is deliberately the
-    // soft warning amber, not the red a hard failure wears — a failed compile
-    // touches nothing the supervisor holds.
+    // soft warning yellow, not the orange/light-red a hard failure wears — a
+    // failed compile touches nothing the supervisor holds.
     let body = format!(
         "{}{} [ipe dev watch] build failed ({}):{}\n{}",
-        p.bright_yellow,
-        crate::style::outcome_glyph(crate::style::Outcome::Failure),
+        p.yellow,
+        crate::style::outcome_glyph(crate::style::Outcome::Failure(crate::screen::Fault::User)),
         fallback.text(),
         p.reset,
         safe_msg.as_str()
