@@ -522,31 +522,31 @@ fn apply_and_report(
     roots: &SourceRoots<'_>,
 ) -> Result<(), CliError> {
     let mut out = Screen::new(Stream::Stdout);
-    let mut fixes: Vec<UniverseFixes<'_>> = Vec::with_capacity(scopes.len());
+    let mut universes: Vec<UniverseFixes<'_>> = Vec::with_capacity(scopes.len());
     for scope in scopes {
-        let fixed = universe_fixes(scope, config, fixes.first());
-        fixes.push(fixed);
+        let fixed = universe_fixes(scope, config, universes.first());
+        universes.push(fixed);
     }
 
     let focused = scopes
         .iter()
         .any(|scope| matches!(scope.reported, Reported::Module(_)));
     if focused
-        && fixes
+        && universes
             .iter()
             .any(|fixed| fixed.sig.rewritten.keys().any(|m| !fixed.scope.reports(m)))
     {
-        clear_sig(&mut fixes);
+        clear_sig(&mut universes);
         out.line(Tone::UserError, crate::text::lint_fix_sig_withheld());
-    } else if !tests_sig_in_step(&fixes) {
-        clear_sig(&mut fixes);
+    } else if !tests_sig_in_step(&universes) {
+        clear_sig(&mut universes);
         out.line(Tone::UserError, crate::text::lint_fix_sig_withheld_tests());
     }
 
     let mut total = 0usize;
     let mut reviews = 0usize;
     let mut batches: Vec<(&LintScope, BTreeMap<ModulePath, String>)> = Vec::new();
-    for fixed in &mut fixes {
+    for fixed in &mut universes {
         let UniverseFixes { scope, local, sig } = fixed;
         total += match scope.reported {
             Reported::Every => local.applied + sig.applied,
@@ -591,7 +591,7 @@ fn apply_and_report(
         out.line(Tone::Success, applied.as_str());
     }
 
-    for fixed in &fixes {
+    for fixed in &universes {
         for mr in &fixed.sig.manual_reviews {
             out.line(
                 Tone::UserError,
