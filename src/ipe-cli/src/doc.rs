@@ -4802,9 +4802,11 @@ fn judge_example_compile(
     // The example is the `Main` module of its own scratch project, so no file
     // outside it is a module of the check; removed on drop.
     let scratch = crate::project_root::ProjectRoot::scratch(&module_src)?;
-    let outcome = crate::driver::typecheck_stage_target(
-        &crate::project_root::AnalysisTarget::Project(scratch.root()),
-    );
+    let outcome =
+        crate::driver::typecheck_stage_target(&crate::project_root::AnalysisTarget::Project {
+            root: scratch.root(),
+            whole: crate::project_root::WholeProject::Programs,
+        });
     Ok(match (expect, outcome) {
         (ExampleExpect::Accepted, Ok(())) => {
             // Tier 2: with `IPE_E2E=1`, run an annotated example and assert

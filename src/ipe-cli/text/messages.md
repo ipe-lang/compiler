@@ -1670,6 +1670,10 @@ lint --fix: {path} changed while it was being fixed — it and every file not re
 
 lint --fix: signature fixes withheld: they rewrite modules other than the one named; run lint --fix without a file to apply them
 
+## lint-fix-sig-withheld-tests
+
+lint --fix: signature fixes withheld: they reach modules of the test program `tests/Main.ipe`, which they cannot rewrite in step with `src/`; update those call sites by hand
+
 ## lint-fix-none
 
 lint --fix: no machine-applicable fixes

@@ -329,6 +329,37 @@ fn check_writes_no_emitted_project() -> TestResult {
     Ok(())
 }
 
+/// A clean `src/` beside a test program naming an unimported module fails
+/// `ipe type-check` where `ipe test` would, and writes no build output.
+#[test]
+fn type_check_fails_where_ipe_test_would() -> TestResult {
+    let project = SourceTree::main(
+        "module Main exposing (main)\n\nimport Ipe.Io as Io\n\n\nmain =\n    Io.println \"clean\"\n",
+    )
+    .test_module(
+        "Main",
+        "module Main exposing (main)\n\nimport Ipe.Io as Io\nimport RenewalTests\n\n\ncount : Int\ncount =\n    RenewalTests.firstOf ( 1, 2 )\n\n\nmain =\n    Io.println \"tests\"\n",
+    )
+    .test_module(
+        "RenewalTests",
+        "module RenewalTests exposing (firstOf)\n\n\nfirstOf : ( Int, Int ) -> Int\nfirstOf pair =\n    Tuple.first pair\n",
+    )
+    .resolve()?;
+    let dir = project_dir(&project)?;
+
+    let (ok, _, stderr) = type_check_in(&dir)?;
+    let written: Vec<_> = ["out", "target"]
+        .into_iter()
+        .filter(|name| dir.join(name).exists())
+        .collect();
+
+    assert!(!ok, "the test program does not compile: {stderr}");
+    assert!(stderr.contains("IPE-N0034"), "{stderr}");
+    assert!(stderr.contains("RenewalTests.ipe"), "{stderr}");
+    assert!(written.is_empty(), "type-check wrote {written:?}");
+    Ok(())
+}
+
 /// The location line (`--> file:line:col`) and the caret/underline line of the
 /// FIRST diagnostic in a rendered report — the two things a reader's eye lands
 /// on. `None` if the report has no snippet band.

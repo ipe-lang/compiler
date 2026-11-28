@@ -1425,6 +1425,8 @@ messages! {
     lint_fix_backups_full(path, dir, slots) = "lint-fix-backups-full";
     /// `lint --fix` on one file withheld signature fixes that rewrite other modules.
     lint_fix_sig_withheld = "lint-fix-sig-withheld";
+    /// `lint --fix` withheld signature fixes that reach the test program's modules.
+    lint_fix_sig_withheld_tests = "lint-fix-sig-withheld-tests";
     /// `lint --fix` found nothing to apply.
     lint_fix_none = "lint-fix-none";
     /// `lint --fix` applied exactly one fix.

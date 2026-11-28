@@ -3,7 +3,9 @@
 //!
 //! The command runs over the project rooted at the current directory (or the
 //! directory its argument names): it reads the project's own modules from the
-//! one [`SourceSnapshot`] of that root — never the injected stdlib — reads an
+//! one [`SourceSnapshot`] of that root — never the injected stdlib — the build's
+//! `src/` modules, then the test program's `tests/` modules, each universe
+//! linted on its own, reads an
 //! optional `lint.ipe` from the root, runs every enabled rule over the parsed
 //! source, and renders each finding compiler-style. A file argument names one
 //! module of the project ([`ProjectRoot::target`](crate::project_root::ProjectRoot::target)): every module is still read
@@ -29,7 +31,7 @@ use crate::api_surface::ModulePath;
 use crate::driver::{analysis_root, analysis_target, module_missing, working_dir};
 use crate::io_bounded::SOURCE_CAP;
 use crate::output_dir::held::{BACKUP_SLOTS, BackedUp, HeldDir, Level, RelativeLeaf};
-use crate::project_root::{AnalysisTarget, ProjectRoot, SourceDir};
+use crate::project_root::{AnalysisTarget, ProjectRoot, SourceDir, WholeProject};
 use crate::screen::{self, Screen, Stream, Tone};
 use crate::source_snapshot::{Limits, SnapshotModule, SourceOrigin, SourceSnapshot};
 use crate::{CliError, cli_args, text};
@@ -104,44 +106,77 @@ pub(crate) fn run_lint_in(cwd: &Path, rest: &[String]) -> Result<(), CliError> {
     let args = parse_lint_args(rest)?;
     let (root, file) = analysis_root(cwd, args.entry.as_deref().map(Path::new))?;
     let config = load_config(root.path())?;
-    let scope = LintScope::of(&analysis_target(&root, file.as_ref())?)?;
+    let target = analysis_target(&root, file.as_ref(), WholeProject::ProgramsAndTests)?;
+    let scopes = LintScope::of(&target)?;
     if args.fix {
-        return apply_and_report(&scope, &config, &SourceRoots::of(&root));
+        return apply_and_report(&scopes, &config, &SourceRoots::of(&root));
     }
-    report_findings(&scope, &config, args.format)
+    report_findings(&scopes, &config, args.format)
 }
 
-/// The project modules one lint reads, and the one whose findings it reports.
+/// The project modules one lint universe reads, and the ones whose findings it reports.
 struct LintScope {
     /// Every project module the rules see, in module-path order.
     modules: Vec<SourceModule>,
     /// The file each module was read from, for rendering and rewriting.
     files: BTreeMap<ModulePath, ModuleFile>,
-    /// The module a file argument named; `None` reports every module.
-    focus: Option<ModulePath>,
+    /// The modules whose findings and rewrites this universe reports.
+    reported: Reported,
+}
+
+/// The modules of one lint universe whose findings and rewrites are reported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Reported {
+    /// Every module the universe reads.
+    Every,
+    /// The one module a file argument named.
+    Module(ModulePath),
+    /// The modules read from this source directory: a test universe reports
+    /// its `tests/` modules, the build universe already reporting each `src/` one.
+    Dir(SourceDir),
 }
 
 impl LintScope {
-    /// The modules `target` reads, all from one snapshot of its root.
+    /// The universes `target` lints, all from one snapshot of its root.
     ///
-    /// The whole project, or one of its `src/` modules, reads the build's own
-    /// modules; a `tests/` module reads its test program's universe. Injected
-    /// stdlib and FFI interface text is never linted.
+    /// The whole project lints the build's own modules, then, under
+    /// [`WholeProject::ProgramsAndTests`] and when the project has a test
+    /// program, that program's universe, reporting only its `tests/` modules:
+    /// a `src/` module is reported once, and a `tests/` module never shares a
+    /// universe with the `src/` module of its path. One `src/` module reads the
+    /// build's own modules; a `tests/` module reads its test program's
+    /// universe. Injected stdlib and FFI interface text is never linted.
     ///
     /// # Errors
     /// Every refusal of [`SourceSnapshot::read`] and
     /// [`SourceSnapshot::test_view`]; [`CliError::Io`] (`NotFound`) for a
     /// `tests/` module the snapshot does not hold.
-    fn of(target: &AnalysisTarget<'_>) -> Result<Self, CliError> {
-        let (AnalysisTarget::Project(root) | AnalysisTarget::Module { root, .. }) = target;
+    fn of(target: &AnalysisTarget<'_>) -> Result<Vec<Self>, CliError> {
+        let root = target.root();
         let snapshot = SourceSnapshot::read(root, Limits::DEFAULT)?;
         match target {
-            AnalysisTarget::Project(_) => Ok(Self::over(snapshot.modules(), None)),
+            AnalysisTarget::Project { whole, .. } => {
+                let mut scopes = vec![Self::over(snapshot.modules(), Reported::Every)];
+                match whole {
+                    WholeProject::Programs => {}
+                    WholeProject::ProgramsAndTests => {
+                        if let Some(entry) = snapshot.project_test_entry() {
+                            let view = SourceSnapshot::test_view(entry)?;
+                            scopes
+                                .push(Self::over(view.modules(), Reported::Dir(SourceDir::Tests)));
+                        }
+                    }
+                }
+                Ok(scopes)
+            }
             AnalysisTarget::Module {
                 dir: SourceDir::Src,
                 module,
                 ..
-            } => Ok(Self::over(snapshot.modules(), Some(module.clone()))),
+            } => Ok(vec![Self::over(
+                snapshot.modules(),
+                Reported::Module(module.clone()),
+            )]),
             AnalysisTarget::Module {
                 dir: SourceDir::Tests,
                 module,
@@ -151,13 +186,16 @@ impl LintScope {
                     return Err(module_missing(root, SourceDir::Tests, module));
                 };
                 let view = SourceSnapshot::test_view(entry)?;
-                Ok(Self::over(view.modules(), Some(view.entry().clone())))
+                Ok(vec![Self::over(
+                    view.modules(),
+                    Reported::Module(view.entry().clone()),
+                )])
             }
         }
     }
 
-    /// The project's own modules of `held`, reporting `focus` alone when given.
-    fn over(held: &BTreeMap<ModulePath, SnapshotModule>, focus: Option<ModulePath>) -> Self {
+    /// The project's own modules of `held`, reporting the `reported` ones.
+    fn over(held: &BTreeMap<ModulePath, SnapshotModule>, reported: Reported) -> Self {
         let mut modules = Vec::new();
         let mut files = BTreeMap::new();
         for (module, held) in held {
@@ -179,14 +217,62 @@ impl LintScope {
         Self {
             modules,
             files,
-            focus,
+            reported,
         }
     }
 
     /// Whether `module` is one whose findings and rewrites this lint reports.
     fn reports(&self, module: &[String]) -> bool {
-        self.focus.as_deref().is_none_or(|focus| focus == module)
+        match &self.reported {
+            Reported::Every => true,
+            Reported::Module(focus) => focus == module,
+            Reported::Dir(dir) => self.files.get(module).is_some_and(|file| file.dir == *dir),
+        }
     }
+
+    /// Whether this universe reports fewer modules than it reads.
+    const fn narrowed(&self) -> bool {
+        !matches!(self.reported, Reported::Every)
+    }
+
+    /// The universe's reported findings, each with the file and text it renders
+    /// against, and whether one of them trips the gate.
+    fn findings(&self, config: &LintConfig) -> (Vec<Shown<'_>>, bool) {
+        let Ok(mut report) = ipe_lint::run(&self.modules, config, &ipe_lint::NeverCancel);
+        report.findings.retain(|f| self.reports(&f.module));
+        let tripped = report.gate_tripped(config);
+        let source_of: BTreeMap<&[String], &str> = self
+            .modules
+            .iter()
+            .map(|m| (m.module.as_slice(), m.source.as_str()))
+            .collect();
+        let shown = report
+            .findings
+            .into_iter()
+            .map(|finding| Shown {
+                file: self.files.get(&finding.module).map_or_else(
+                    || finding.module.join("."),
+                    |m| m.path.display().to_string(),
+                ),
+                source: source_of
+                    .get(finding.module.as_slice())
+                    .copied()
+                    .unwrap_or(""),
+                finding,
+            })
+            .collect();
+        (shown, tripped)
+    }
+}
+
+/// One reported finding, with the file it is shown at and the text its span indexes.
+struct Shown<'s> {
+    /// The finding.
+    finding: ipe_lint::Finding,
+    /// The file the finding is shown at.
+    file: String,
+    /// The text the finding's span indexes.
+    source: &'s str,
 }
 
 /// A project file one lint read: the source directory it lies under and its path.
@@ -239,58 +325,59 @@ fn load_config(dir: &Path) -> Result<LintConfig, CliError> {
 // kept together.
 #[allow(clippy::too_many_lines)]
 fn report_findings(
-    scope: &LintScope,
+    scopes: &[LintScope],
     config: &LintConfig,
     format: cli_args::OutputFormat,
 ) -> Result<(), CliError> {
     use crate::cli_args::json;
     use cli_args::OutputFormat::{Human, Json, Plain};
 
-    let LintScope { modules, files, .. } = scope;
-    let Ok(mut report) = ipe_lint::run(modules, config, &ipe_lint::NeverCancel);
-    report.findings.retain(|f| scope.reports(&f.module));
-    let source_of: BTreeMap<&[String], &str> = modules
-        .iter()
-        .map(|m| (m.module.as_slice(), m.source.as_str()))
-        .collect();
+    let mut shown: Vec<Shown<'_>> = Vec::new();
+    let mut gate_tripped = false;
+    for scope in scopes {
+        let (found, tripped) = scope.findings(config);
+        shown.extend(found);
+        gate_tripped |= tripped;
+    }
 
     match format {
         Json => {
             // Emit a stable JSON object with schema tag and a findings array.
             // Each finding is a JSON object with rule, severity, file, line, col,
             // message, help lines, and whether a fix is available.
-            let finding_objs: Vec<String> = report
-                .findings
+            let finding_objs: Vec<String> = shown
                 .iter()
-                .map(|f| {
-                    let file = files
-                        .get(&f.module)
-                        .map_or_else(|| f.module.join("."), |m| m.path.display().to_string());
-                    let source = source_of.get(f.module.as_slice()).copied().unwrap_or("");
-                    let severity = config.severity_of(f.rule);
-                    // Resolve line/col from the byte offset in source.
-                    let (line, col) = byte_to_line_col(source, f.span.lo);
-                    let help_arr: Vec<String> = f.help.iter().map(|h| json::string(h)).collect();
-                    json::object(&[
-                        ("rule", json::string(f.rule)),
-                        ("severity", json::string(severity.word())),
-                        ("file", json::string(&file)),
-                        ("line", line.to_string()),
-                        ("col", col.to_string()),
-                        ("message", json::string(&f.message)),
-                        ("help", json::array(&help_arr)),
-                        (
-                            "fixable",
-                            if f.fix.is_some() || f.sig_fix.is_some() {
-                                "true".to_owned()
-                            } else {
-                                "false".to_owned()
-                            },
-                        ),
-                    ])
-                })
+                .map(
+                    |Shown {
+                         finding: f,
+                         file,
+                         source,
+                     }| {
+                        let severity = config.severity_of(f.rule);
+                        // Resolve line/col from the byte offset in source.
+                        let (line, col) = byte_to_line_col(source, f.span.lo);
+                        let help_arr: Vec<String> =
+                            f.help.iter().map(|h| json::string(h)).collect();
+                        json::object(&[
+                            ("rule", json::string(f.rule)),
+                            ("severity", json::string(severity.word())),
+                            ("file", json::string(file)),
+                            ("line", line.to_string()),
+                            ("col", col.to_string()),
+                            ("message", json::string(&f.message)),
+                            ("help", json::array(&help_arr)),
+                            (
+                                "fixable",
+                                if f.fix.is_some() || f.sig_fix.is_some() {
+                                    "true".to_owned()
+                                } else {
+                                    "false".to_owned()
+                                },
+                            ),
+                        ])
+                    },
+                )
                 .collect();
-            let gate_tripped = report.gate_tripped(config);
             let payload = json::object(&[
                 ("schema", json::string("ipe.cli.lint/1")),
                 ("findings", json::array(&finding_objs)),
@@ -311,11 +398,12 @@ fn report_findings(
         Plain => {
             // One line per finding: `<severity>:<file>:<line>:<col>: <message>`.
             let mut lines = String::new();
-            for f in &report.findings {
-                let file = files
-                    .get(&f.module)
-                    .map_or_else(|| f.module.join("."), |m| m.path.display().to_string());
-                let source = source_of.get(f.module.as_slice()).copied().unwrap_or("");
+            for Shown {
+                finding: f,
+                file,
+                source,
+            } in &shown
+            {
                 let severity = config.severity_of(f.rule);
                 let (line, col) = byte_to_line_col(source, f.span.lo);
                 let _ = writeln!(
@@ -329,29 +417,26 @@ fn report_findings(
                 );
             }
             screen::emit_machine(Stream::Stdout, &lines);
-            if report.gate_tripped(config) {
+            if gate_tripped {
                 return Err(CliError::LintGateFailed);
             }
         }
         Human => {
             let mut out = Screen::new(Stream::Stdout);
-            if report.findings.is_empty() {
+            if shown.is_empty() {
                 out.line(Tone::Success, "lint: no findings");
                 out.emit();
                 return Ok(());
             }
 
-            for finding in &report.findings {
-                let file = files.get(&finding.module).map_or_else(
-                    || finding.module.join("."),
-                    |m| m.path.display().to_string(),
-                );
-                let source = source_of
-                    .get(finding.module.as_slice())
-                    .copied()
-                    .unwrap_or("");
+            for Shown {
+                finding,
+                file,
+                source,
+            } in &shown
+            {
                 let severity = config.severity_of(finding.rule);
-                for (role, line) in ipe_lint::render_finding_lines(finding, &file, source, severity)
+                for (role, line) in ipe_lint::render_finding_lines(finding, file, source, severity)
                 {
                     match role {
                         ipe_lint::LineRole::Blank => out.blank(),
@@ -361,8 +446,7 @@ fn report_findings(
                 out.blank();
             }
 
-            let count = report.findings.len();
-            let gate_tripped = report.gate_tripped(config);
+            let count = shown.len();
             out.line(
                 if gate_tripped {
                     Tone::UserError
@@ -414,14 +498,13 @@ fn byte_to_line_col(source: &str, offset: u32) -> (usize, usize) {
 /// Apply every machine-applicable fix (local and cross-module signature fixes),
 /// write the changed sources back to disk, and report what changed.
 ///
-/// Local fixes (single-module, semantics-preserving rewrites such as pipeline
-/// style) are applied first via [`ipe_lint::apply_fixes`]. Cross-module
-/// signature fixes (call-site rewrites for `prim-param`, `adjacent-bools`) are
-/// applied next via [`ipe_lint::apply_sig_fixes`], but crucially fed the
-/// already-locally-fixed source for any module that changed. This composes the
-/// two passes: sig-fix edits land on top of local edits rather than on the
-/// original source, so neither pass's work is lost when both fire on the same
-/// module.
+/// Each universe is fixed on its own ([`universe_fixes`]). Local fixes
+/// (single-module, semantics-preserving rewrites such as pipeline style) are
+/// applied first via [`ipe_lint::apply_fixes`]. Cross-module signature fixes
+/// (call-site rewrites for `prim-param`, `adjacent-bools`) are applied next via
+/// [`ipe_lint::apply_sig_fixes`], fed the already-locally-fixed source for any
+/// module that changed, so sig-fix edits land on top of local edits and
+/// neither pass's work is lost when both fire on the same module.
 ///
 /// Call sites the change-signature engine cannot rewrite mechanically are
 /// printed as manual-review notices — fail-closed.
@@ -429,25 +512,149 @@ fn byte_to_line_col(source: &str, offset: u32) -> (usize, usize) {
 /// A lint focused on one module rewrites that module's file alone: a
 /// signature fix whose call-site rewrites reach another module is withheld
 /// whole, and reported, so no partial change leaves a caller out of step.
+/// A signature fix that reaches the test program, or that the test program's
+/// universe would apply differently to a `src/` module, withholds every
+/// signature fix of the run, and is reported: no `src/` definition changes
+/// while a `tests/` caller is left out of step.
 fn apply_and_report(
-    scope: &LintScope,
+    scopes: &[LintScope],
     config: &LintConfig,
     roots: &SourceRoots<'_>,
 ) -> Result<(), CliError> {
-    let LintScope { modules, .. } = scope;
-    let mut local_outcome = ipe_lint::apply_fixes(modules, config);
-    if scope.focus.is_some() {
-        local_outcome
-            .rewritten
-            .retain(|module, _| scope.reports(module));
+    let mut out = Screen::new(Stream::Stdout);
+    let mut fixes: Vec<UniverseFixes<'_>> = Vec::with_capacity(scopes.len());
+    for scope in scopes {
+        let fixed = universe_fixes(scope, config, fixes.first());
+        fixes.push(fixed);
     }
+
+    let focused = scopes
+        .iter()
+        .any(|scope| matches!(scope.reported, Reported::Module(_)));
+    if focused
+        && fixes
+            .iter()
+            .any(|fixed| fixed.sig.rewritten.keys().any(|m| !fixed.scope.reports(m)))
+    {
+        clear_sig(&mut fixes);
+        out.line(Tone::UserError, crate::text::lint_fix_sig_withheld());
+    } else if !tests_sig_in_step(&fixes) {
+        clear_sig(&mut fixes);
+        out.line(Tone::UserError, crate::text::lint_fix_sig_withheld_tests());
+    }
+
+    let mut total = 0usize;
+    let mut reviews = 0usize;
+    let mut batches: Vec<(&LintScope, BTreeMap<ModulePath, String>)> = Vec::new();
+    for fixed in &mut fixes {
+        let UniverseFixes { scope, local, sig } = fixed;
+        total += match scope.reported {
+            Reported::Every => local.applied + sig.applied,
+            Reported::Module(_) => local.rewritten.len() + sig.rewritten.len(),
+            Reported::Dir(_) => local.applied,
+        };
+        reviews += sig.manual_reviews.len();
+        // Sig-fixes were already applied to the locally-fixed source, so
+        // inserting them over the local rewrites gives the fully-composed
+        // result per module.
+        let mut merged = std::mem::take(&mut local.rewritten);
+        match scope.reported {
+            Reported::Every | Reported::Module(_) => {
+                merged.extend(std::mem::take(&mut sig.rewritten));
+            }
+            // In step with the programs' universe: its `src/` rewrites are
+            // written from there, and it rewrites no `tests/` module.
+            Reported::Dir(_) => {}
+        }
+        batches.push((*scope, merged));
+    }
+    if total == 0 && reviews == 0 {
+        out.line(Tone::Text, crate::text::lint_fix_none());
+        out.emit();
+        return Ok(());
+    }
+
+    // The count below is reached only once every rewritten file is written:
+    // a refusal returns before it, so no fix of an unwritten file is counted.
+    if let Err(stop) = write_fixes(roots, &batches, &mut out) {
+        // Report the files already rewritten before the refusal.
+        out.emit();
+        return Err(stop.into());
+    }
+
+    if total > 0 && !focused {
+        let applied = if total == 1 {
+            crate::text::msg::lint_fix_applied_one()
+        } else {
+            crate::text::msg::lint_fix_applied(&total)
+        };
+        out.line(Tone::Success, applied.as_str());
+    }
+
+    for fixed in &fixes {
+        for mr in &fixed.sig.manual_reviews {
+            out.line(
+                Tone::UserError,
+                crate::text::msg::lint_fix_manual_review(&mr.symbol_name, &mr.rule, &mr.reason)
+                    .as_str(),
+            );
+        }
+    }
+
+    out.emit();
+    Ok(())
+}
+
+/// The fixes one lint universe proposes, before any file is written.
+struct UniverseFixes<'s> {
+    /// The universe.
+    scope: &'s LintScope,
+    /// Its local fixes, for the modules it reports.
+    local: ipe_lint::FixOutcome,
+    /// Its signature fixes, over its locally-fixed modules.
+    sig: ipe_lint::SigFixOutcome,
+}
+
+/// The fixes `scope` proposes; `programs` is the programs' universe, when this is the test program's.
+///
+/// A test universe's local fixes read its reported `tests/` modules alone —
+/// local fixes come from the per-module rules, which see one module — so its
+/// count is exact and no `src/` module is fixed twice. Its `src/` modules
+/// enter the signature pass with the programs' universe's local fixes
+/// applied, the text that universe writes, and only its `tests/` modules'
+/// manual reviews are reported.
+fn universe_fixes<'s>(
+    scope: &'s LintScope,
+    config: &LintConfig,
+    programs: Option<&UniverseFixes<'_>>,
+) -> UniverseFixes<'s> {
+    let tests_universe = matches!(scope.reported, Reported::Dir(_));
+    let local = if tests_universe {
+        let reported: Vec<SourceModule> = scope
+            .modules
+            .iter()
+            .filter(|m| scope.reports(&m.module))
+            .cloned()
+            .collect();
+        ipe_lint::apply_fixes(&reported, config)
+    } else {
+        let mut local = ipe_lint::apply_fixes(&scope.modules, config);
+        if scope.narrowed() {
+            local.rewritten.retain(|module, _| scope.reports(module));
+        }
+        local
+    };
 
     // Build the post-local-fix module list: substitute locally-rewritten
     // sources so sig-fix sees the already-improved text.
-    let modules_after_local: Vec<SourceModule> = modules
+    let modules_after_local: Vec<SourceModule> = scope
+        .modules
         .iter()
         .map(|m| {
-            local_outcome.rewritten.get(&m.module).map_or_else(
+            let upstream = programs
+                .filter(|_| tests_universe && !scope.reports(&m.module))
+                .and_then(|programs| programs.local.rewritten.get(&m.module));
+            local.rewritten.get(&m.module).or(upstream).map_or_else(
                 || m.clone(),
                 |rewritten| SourceModule {
                     module: m.module.clone(),
@@ -457,64 +664,39 @@ fn apply_and_report(
         })
         .collect();
 
-    let mut sig_outcome = ipe_lint::apply_sig_fixes(&modules_after_local, config);
-    let mut out = Screen::new(Stream::Stdout);
-    if sig_outcome
-        .rewritten
-        .keys()
-        .any(|module| !scope.reports(module))
-    {
-        sig_outcome.rewritten.clear();
-        sig_outcome.applied = 0;
-        out.line(Tone::UserError, crate::text::lint_fix_sig_withheld());
+    let mut sig = ipe_lint::apply_sig_fixes(&modules_after_local, config);
+    if tests_universe {
+        sig.manual_reviews.retain(|mr| scope.reports(&mr.module));
     }
+    UniverseFixes { scope, local, sig }
+}
 
-    let total = if scope.focus.is_some() {
-        local_outcome.rewritten.len() + sig_outcome.rewritten.len()
-    } else {
-        local_outcome.applied + sig_outcome.applied
+/// Whether the test program's signature fixes keep step with the programs': none rewrites a `tests/` module, and each `src/` module it rewrites, it rewrites to the programs' text.
+fn tests_sig_in_step(fixes: &[UniverseFixes<'_>]) -> bool {
+    let Some(programs) = fixes.first() else {
+        return true;
     };
-    if total == 0 && sig_outcome.manual_reviews.is_empty() {
-        out.line(Tone::Text, crate::text::lint_fix_none());
-        out.emit();
-        return Ok(());
-    }
+    fixes
+        .iter()
+        .filter(|fixed| matches!(fixed.scope.reported, Reported::Dir(_)))
+        .all(|tests| {
+            tests.scope.modules.iter().all(|m| {
+                let ours = tests.sig.rewritten.get(&m.module);
+                if tests.scope.reports(&m.module) {
+                    ours.is_none()
+                } else {
+                    ours == programs.sig.rewritten.get(&m.module)
+                }
+            })
+        })
+}
 
-    // Merge: start with local rewrites; compose sig-fix rewrites on top.
-    // Sig-fixes were already applied to the locally-fixed source, so inserting
-    // them directly gives the fully-composed result per module.
-    let mut merged: BTreeMap<ModulePath, String> = local_outcome.rewritten;
-    for (module, rewritten) in sig_outcome.rewritten {
-        merged.insert(module, rewritten);
+/// Withhold every signature rewrite of the run; its manual reviews are still reported.
+fn clear_sig(fixes: &mut [UniverseFixes<'_>]) {
+    for fixed in fixes {
+        fixed.sig.rewritten.clear();
+        fixed.sig.applied = 0;
     }
-
-    // The count below is reached only once every rewritten file is written:
-    // a refusal returns before it, so no fix of an unwritten file is counted.
-    if let Err(stop) = write_fixes(roots, scope, &merged, &mut out) {
-        // Report the files already rewritten before the refusal.
-        out.emit();
-        return Err(stop.into());
-    }
-
-    if total > 0 && scope.focus.is_none() {
-        let applied = if total == 1 {
-            crate::text::msg::lint_fix_applied_one()
-        } else {
-            crate::text::msg::lint_fix_applied(&total)
-        };
-        out.line(Tone::Success, applied.as_str());
-    }
-
-    for mr in &sig_outcome.manual_reviews {
-        out.line(
-            Tone::UserError,
-            crate::text::msg::lint_fix_manual_review(&mr.symbol_name, &mr.rule, &mr.reason)
-                .as_str(),
-        );
-    }
-
-    out.emit();
-    Ok(())
 }
 
 /// The held source directories `lint --fix` writes through: the very handles the snapshot read.
@@ -628,13 +810,14 @@ fn plan_fixes<'a>(
     roots: &SourceRoots<'a>,
     scope: &'a LintScope,
     merged: &'a BTreeMap<ModulePath, String>,
-) -> Result<Vec<PlannedFix<'a>>, FixStop> {
+    planned: &mut Vec<PlannedFix<'a>>,
+) -> Result<(), FixStop> {
     let judged_of: BTreeMap<&[String], &str> = scope
         .modules
         .iter()
         .map(|m| (m.module.as_slice(), m.source.as_str()))
         .collect();
-    let mut planned = Vec::with_capacity(merged.len());
+    planned.reserve(merged.len());
     for (module, rewritten) in merged {
         let no_file = || FixStop::Refused(FixRefusal::NoFile(module.clone()));
         let file = scope.files.get(module).ok_or_else(no_file)?;
@@ -649,12 +832,13 @@ fn plan_fixes<'a>(
             rewritten,
         });
     }
-    Ok(planned)
+    Ok(())
 }
 
-/// Write every rewritten module of `merged` through the held writer, keeping each original in a backup slot.
+/// Write every rewritten module of each universe's batch through the held writer, keeping each original in a backup slot.
 ///
-/// The batch is all-or-nothing up to the first write: every file is planned
+/// The batch is all-or-nothing up to the first write: every file of every
+/// universe is planned
 /// and judged before any is written, so a module with no file, a file edited
 /// since the lint read it, or a level that cannot be held stops the batch with
 /// nothing written. A write that is refused or fails stops the batch too,
@@ -663,11 +847,13 @@ fn plan_fixes<'a>(
 /// one refused file would leave callers out of step with the definition.
 fn write_fixes(
     roots: &SourceRoots<'_>,
-    scope: &LintScope,
-    merged: &BTreeMap<ModulePath, String>,
+    batches: &[(&LintScope, BTreeMap<ModulePath, String>)],
     out: &mut Screen,
 ) -> Result<(), FixStop> {
-    let planned = plan_fixes(roots, scope, merged)?;
+    let mut planned = Vec::new();
+    for (scope, merged) in batches {
+        plan_fixes(roots, scope, merged, &mut planned)?;
+    }
     for fix in &planned {
         fix.judge()?;
     }
@@ -721,6 +907,7 @@ mod tests {
 
     use super::*;
     use crate::output_dir::held::{Synced, set_sync_hook};
+    use crate::project_root::SourceTree;
 
     /// Every `lint --fix` report is a catalog message: no literal report text is spelled outside these tests.
     #[test]
@@ -779,12 +966,71 @@ mod tests {
                     path: src.join("Main.ipe"),
                 },
             )]),
-            focus: None,
+            reported: Reported::Every,
         }
     }
 
     fn read(path: &Path) -> Option<String> {
         std::fs::read_to_string(path).ok()
+    }
+
+    /// A clean program entry `Main`.
+    const MAIN: &str = "module Main exposing (main)\n\nimport Ipe.Io as Io\n\n\nmain =\n    Io.println \"clean\"\n";
+
+    /// A module `module` whose `report` nests a call chain: one `prefer-pipeline` finding.
+    fn nested_chain(module: &str) -> String {
+        format!(
+            "module {module} exposing (report)\n\n\nreport records =\n    String.concat (List.map fmt (List.filter live records))\n"
+        )
+    }
+
+    /// Every finding the whole-project lint of `tree` reports, as `(file, rule)`.
+    #[allow(clippy::expect_used)] // a fixture that cannot be built or read is a broken test host
+    fn project_findings(tree: &SourceTree) -> Vec<(String, &'static str)> {
+        let project = tree.resolve().expect("the fixture project resolves");
+        let target = AnalysisTarget::Project {
+            root: project.root(),
+            whole: WholeProject::ProgramsAndTests,
+        };
+        let scopes = LintScope::of(&target).expect("the project reads");
+        let config = LintConfig::default();
+        scopes
+            .iter()
+            .flat_map(|scope| scope.findings(&config).0)
+            .map(|shown| (shown.file, shown.finding.rule))
+            .collect()
+    }
+
+    /// The whole-project lint reports a finding in a `tests/` module of the test program.
+    #[test]
+    fn lint_of_the_project_reports_a_tests_module_finding() {
+        let found = project_findings(
+            &SourceTree::main(MAIN)
+                .test_module("Main", MAIN)
+                .test_module("Report", &nested_chain("Report")),
+        );
+        let tests_report = Path::new("tests").join("Report.ipe");
+        assert!(
+            found.iter().any(|(file, rule)| *rule == "prefer-pipeline"
+                && Path::new(file).ends_with(&tests_report)),
+            "{found:?}"
+        );
+    }
+
+    /// A `src/` module the test program's universe also reads is reported once, from the build universe.
+    #[test]
+    fn a_src_module_is_reported_once() {
+        let found = project_findings(
+            &SourceTree::main(MAIN)
+                .module("Report", &nested_chain("Report"))
+                .test_module("Main", MAIN),
+        );
+        let src_report = Path::new("src").join("Report.ipe");
+        let reported: Vec<_> = found
+            .iter()
+            .filter(|(file, _)| Path::new(file).ends_with(&src_report))
+            .collect();
+        assert_eq!(reported.len(), 1, "{found:?}");
     }
 
     /// An edit landing between the judgement and the rename survives, is refused, and leaves no backup slot.
@@ -802,7 +1048,7 @@ mod tests {
 
         // Control: the same batch, with no edit in the window, writes and keeps the original.
         let mut out = Screen::new(Stream::Stdout);
-        let written = write_fixes(&roots, &scope, &merged, &mut out);
+        let written = write_fixes(&roots, &[(&scope, merged.clone())], &mut out);
         assert!(written.is_ok(), "{written:?}");
         assert_eq!(read(&main).as_deref(), Some("new\n"));
         let backups = src.join(crate::driver::BACKUP_DIR);
@@ -820,7 +1066,7 @@ mod tests {
             }
         })));
         let mut out = Screen::new(Stream::Stdout);
-        let stopped = write_fixes(&roots, &scope, &merged, &mut out);
+        let stopped = write_fixes(&roots, &[(&scope, merged.clone())], &mut out);
         set_sync_hook(None);
 
         assert!(
@@ -849,7 +1095,7 @@ mod tests {
         ]);
 
         let mut out = Screen::new(Stream::Stdout);
-        let stopped = write_fixes(&roots, &scope, &merged, &mut out);
+        let stopped = write_fixes(&roots, &[(&scope, merged.clone())], &mut out);
 
         assert!(
             matches!(
@@ -863,7 +1109,7 @@ mod tests {
 
         // Control: with only `Main` the batch writes it.
         let merged = BTreeMap::from([(vec!["Main".to_owned()], "new\n".to_owned())]);
-        let written = write_fixes(&roots, &scope, &merged, &mut out);
+        let written = write_fixes(&roots, &[(&scope, merged.clone())], &mut out);
         assert!(written.is_ok(), "{written:?}");
         assert_eq!(read(&main).as_deref(), Some("new\n"));
         let _ = std::fs::remove_dir_all(src.parent().unwrap_or(&src));

@@ -227,7 +227,10 @@ impl AspectCheck<StdlibSymbol> for DocExampleColumn {
                 }
             };
             if let Err(err) = crate::driver::typecheck_stage_target(
-                &crate::project_root::AnalysisTarget::Project(scratch.root()),
+                &crate::project_root::AnalysisTarget::Project {
+                    root: scratch.root(),
+                    whole: crate::project_root::WholeProject::Programs,
+                },
             ) {
                 return Cell::Hole(format!(
                     "{}.{} doc-string example {} does not type-check: {err}",

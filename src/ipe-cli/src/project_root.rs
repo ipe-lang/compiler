@@ -142,11 +142,29 @@ impl SourceDir {
     }
 }
 
+/// What "the whole project" means to the command asking.
+///
+/// No default exists: every command that analyses a whole project spells the
+/// set it judges, so a command answering "does my project compile?" cannot
+/// silently get the narrower set a shipped program's facts are read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WholeProject {
+    /// The programs `package.ipe` builds ([`EntrySet`]): a shipped program's facts.
+    Programs,
+    /// Those programs, then the test program at `tests/Main.ipe` when present.
+    ProgramsAndTests,
+}
+
 /// What one analysis command looks at.
 #[derive(Debug)]
 pub enum AnalysisTarget<'r> {
-    /// The whole project: every member of its [`EntrySet`].
-    Project(&'r ProjectRoot),
+    /// The whole project, as the set `whole` names.
+    Project {
+        /// The project analysed.
+        root: &'r ProjectRoot,
+        /// Which of the project's programs the analysis judges.
+        whole: WholeProject,
+    },
     /// One module of the project.
     Module {
         /// The project the module belongs to.
@@ -156,6 +174,16 @@ pub enum AnalysisTarget<'r> {
         /// The module, its file derived from this path under `dir`.
         module: ModulePath,
     },
+}
+
+impl<'r> AnalysisTarget<'r> {
+    /// The project the target belongs to.
+    #[must_use]
+    pub const fn root(&self) -> &'r ProjectRoot {
+        match self {
+            Self::Project { root, .. } | Self::Module { root, .. } => root,
+        }
+    }
 }
 
 /// The directory a command was pointed at: the project root to resolve.
@@ -428,7 +456,8 @@ impl ProjectRoot {
 
     /// Judge a file argument against this project.
     ///
-    /// The project's `package.ipe` names the whole project; a module file
+    /// The project's `package.ipe` names the whole project, as the set
+    /// `whole` names; a module file
     /// under `tests/` or `src/` names that module, `tests/` checked first.
     /// The argument is compared on its path below the root as spelled, and
     /// failing that on its canonical path; the module is then reached through
@@ -438,7 +467,11 @@ impl ProjectRoot {
     /// [`CliError::FileOutsideRoot`] for a file outside `src/` and `tests/`
     /// or one naming no module; [`CliError::SymlinkInSource`] for a link on
     /// the way to it; [`CliError::Io`] when it is absent or unreadable.
-    pub fn target(&self, arg: &FileArg) -> Result<AnalysisTarget<'_>, CliError> {
+    pub fn target(
+        &self,
+        arg: &FileArg,
+        whole: WholeProject,
+    ) -> Result<AnalysisTarget<'_>, CliError> {
         let outside = || CliError::FileOutsideRoot {
             arg: arg.path.clone(),
             root: suggested_root(&arg.path),
@@ -452,7 +485,7 @@ impl ProjectRoot {
         };
         let rest = parts.as_path();
         if first == OsStr::new(PACKAGE_IPE) && rest.as_os_str().is_empty() {
-            return Ok(AnalysisTarget::Project(self));
+            return Ok(AnalysisTarget::Project { root: self, whole });
         }
         let (dir, held) = if first == OsStr::new(TESTS_DIR) {
             match self.tests.as_ref() {
@@ -1232,7 +1265,9 @@ mod tests {
         s.write("other/Thing.ipe", MODULE);
         let root = resolve(s.path()).expect("project resolves");
         let arg = s.path().join("other/Thing.ipe");
-        let err = root.target(&file_arg(arg.clone())).expect_err("refused");
+        let err = root
+            .target(&file_arg(arg.clone()), WholeProject::ProgramsAndTests)
+            .expect_err("refused");
         assert!(matches!(&err, CliError::FileOutsideRoot { arg: a, .. } if *a == arg));
         assert!(err.to_string().contains("IPE-E0011"));
     }
@@ -1243,7 +1278,10 @@ mod tests {
         s.write("src/notes.txt", "notes");
         let root = resolve(s.path()).expect("project resolves");
         let err = root
-            .target(&file_arg(s.path().join("src/notes.txt")))
+            .target(
+                &file_arg(s.path().join("src/notes.txt")),
+                WholeProject::ProgramsAndTests,
+            )
             .expect_err("refused");
         assert!(matches!(err, CliError::FileOutsideRoot { .. }));
     }
@@ -1255,7 +1293,10 @@ mod tests {
         s.write("vendor/pkg/src/Lib.ipe", MODULE);
         let root = resolve(s.path()).expect("project resolves");
         let err = root
-            .target(&file_arg(s.path().join("vendor/pkg/src/Lib.ipe")))
+            .target(
+                &file_arg(s.path().join("vendor/pkg/src/Lib.ipe")),
+                WholeProject::ProgramsAndTests,
+            )
             .expect_err("refused");
         assert!(matches!(
             &err,
@@ -1274,7 +1315,10 @@ mod tests {
         other.write("src/Main.ipe", MODULE);
         let root = resolve(s.path()).expect("project resolves");
         let err = root
-            .target(&file_arg(other.path().join("src/Main.ipe")))
+            .target(
+                &file_arg(other.path().join("src/Main.ipe")),
+                WholeProject::ProgramsAndTests,
+            )
             .expect_err("refused");
         assert!(matches!(
             err,
@@ -1290,7 +1334,10 @@ mod tests {
         s.link("real", "src/Lib");
         let root = resolve(s.path()).expect("project resolves");
         let err = root
-            .target(&file_arg(s.path().join("src/Lib/Util.ipe")))
+            .target(
+                &file_arg(s.path().join("src/Lib/Util.ipe")),
+                WholeProject::ProgramsAndTests,
+            )
             .expect_err("refused");
         assert!(matches!(
             err,
@@ -1303,7 +1350,10 @@ mod tests {
         let s = app("arg-missing");
         let root = resolve(s.path()).expect("project resolves");
         let err = root
-            .target(&file_arg(s.path().join("src/Gone.ipe")))
+            .target(
+                &file_arg(s.path().join("src/Gone.ipe")),
+                WholeProject::ProgramsAndTests,
+            )
             .expect_err("refused");
         assert!(
             matches!(err, CliError::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound)
@@ -1378,7 +1428,10 @@ mod tests {
         s.write("src/Other.ipe", MODULE);
         let root = resolve(s.path()).expect("project resolves");
         let target = root
-            .target(&file_arg(s.path().join("src/Other.ipe")))
+            .target(
+                &file_arg(s.path().join("src/Other.ipe")),
+                WholeProject::ProgramsAndTests,
+            )
             .expect("accepted");
         assert!(matches!(
             target,
@@ -1392,7 +1445,10 @@ mod tests {
         s.write("tests/Suite/MainTest.ipe", MODULE);
         let root = resolve(s.path()).expect("project resolves");
         let target = root
-            .target(&file_arg(s.path().join("tests/Suite/MainTest.ipe")))
+            .target(
+                &file_arg(s.path().join("tests/Suite/MainTest.ipe")),
+                WholeProject::ProgramsAndTests,
+            )
             .expect("accepted");
         assert!(matches!(
             target,
@@ -1406,9 +1462,18 @@ mod tests {
         let s = app("manifest-arg");
         let root = resolve(s.path()).expect("project resolves");
         let target = root
-            .target(&file_arg(s.path().join(PACKAGE_IPE)))
+            .target(
+                &file_arg(s.path().join(PACKAGE_IPE)),
+                WholeProject::ProgramsAndTests,
+            )
             .expect("accepted");
-        assert!(matches!(target, AnalysisTarget::Project(_)));
+        assert!(matches!(
+            target,
+            AnalysisTarget::Project {
+                whole: WholeProject::ProgramsAndTests,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1421,7 +1486,8 @@ mod tests {
         assert_eq!(file.path(), s.path().join("src/Other.ipe"));
         let root = ProjectRoot::resolve(root_arg).expect("project resolves");
         assert!(matches!(
-            root.target(&file).expect("accepted"),
+            root.target(&file, WholeProject::ProgramsAndTests)
+                .expect("accepted"),
             AnalysisTarget::Module {
                 dir: SourceDir::Src,
                 ..

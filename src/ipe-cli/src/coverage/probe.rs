@@ -302,7 +302,10 @@ pub fn typechecks(source: &str, base: &Path) -> StageOutcome {
         Err(outcome) => return outcome,
     };
     stage_outcome(crate::driver::typecheck_stage_target(
-        &AnalysisTarget::Project(scratch.root()),
+        &AnalysisTarget::Project {
+            root: scratch.root(),
+            whole: crate::project_root::WholeProject::Programs,
+        },
     ))
 }
 
@@ -579,8 +582,11 @@ mod root_tests {
             .module("Helper", HELPER)
             .resolve_under(base.path())
             .expect("project with its own Helper");
-        crate::driver::typecheck_stage_target(&AnalysisTarget::Project(inside.root()))
-            .expect("a module of the project resolves");
+        crate::driver::typecheck_stage_target(&AnalysisTarget::Project {
+            root: inside.root(),
+            whole: crate::project_root::WholeProject::Programs,
+        })
+        .expect("a module of the project resolves");
     }
 
     /// The crate a scratch project's build emits, with no environment consulted.

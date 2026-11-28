@@ -45,6 +45,9 @@ use crate::project_root::{EntrySet, ProjectRoot, SourceDir};
 /// The extension of an Ipê module file, matched exactly.
 const MODULE_EXT: &str = ".ipe";
 
+/// The module every project's test program is entered at: `tests/Main.ipe`.
+const TEST_ENTRY_MODULE: &str = "Main";
+
 /// Where a snapshot module's text came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceOrigin {
@@ -263,6 +266,15 @@ impl SourceSnapshot {
                 module,
                 held,
             })
+    }
+
+    /// The project's test program entry, `tests/Main.ipe`, when the snapshot holds it.
+    ///
+    /// The one place the test entry is named: `ipe test` builds this entry and
+    /// a whole-project analysis checks it.
+    #[must_use]
+    pub fn project_test_entry(&self) -> Option<TestEntry<'_>> {
+        self.test_entry(&[TEST_ENTRY_MODULE.to_owned()])
     }
 
     /// The universe the test program `entry` compiles in, separate from the build's modules.
@@ -1556,6 +1568,29 @@ mod tests {
             .test_entry(&path("UtilSpec"))
             .expect("a tests/ module");
         assert_eq!(entry.module(), &path("UtilSpec"));
+    }
+
+    /// The project test entry is `tests/Main.ipe` alone: no other `tests/` module and no `src/Main`.
+    #[test]
+    fn the_project_test_entry_is_tests_main_alone() {
+        let helper = module_source("Helper", &[]);
+        let only_helper = resolve(&SourceTree::main(MAIN).test_module("Helper", &helper));
+        let snapshot = read(&only_helper, Limits::DEFAULT).expect("read");
+        assert!(snapshot.project_test_entry().is_none());
+
+        let with_main = resolve(
+            &SourceTree::main(MAIN)
+                .test_module("Helper", &helper)
+                .test_module("Main", &module_source("Main", &["Helper"])),
+        );
+        let snapshot = read(&with_main, Limits::DEFAULT).expect("read");
+        let entry = snapshot.project_test_entry().expect("tests/Main.ipe");
+        assert_eq!(entry.module(), &path("Main"));
+        let view = SourceSnapshot::test_view(entry).expect("test view");
+        assert_eq!(
+            view.module(&path("Main")).map(SnapshotModule::origin),
+            Some(SourceOrigin::Own(SourceDir::Tests))
+        );
     }
 
     /// An asserted call into an uninstalled crate under `tests/` refuses its test view, never the build.
