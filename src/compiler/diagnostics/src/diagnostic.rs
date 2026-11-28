@@ -1645,6 +1645,22 @@ pub enum MainRetName {
     Phrase(&'static str),
 }
 
+/// Declare [`Feature`] with its complete [`Feature::ALL`] list.
+macro_rules! features {
+    ($(#[$enum_meta:meta])* pub enum Feature { $($(#[$meta:meta])* $variant:ident,)+ }) => {
+        $(#[$enum_meta])*
+        pub enum Feature {
+            $($(#[$meta])* $variant,)+
+        }
+
+        impl Feature {
+            /// Every feature, in declaration order.
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+        }
+    };
+}
+
+features! {
 /// A language feature that the Milestone-0 lowerer does not yet support. Each
 /// maps to an `IPE-L01##` code; the `[feature: …]` tag matches the spec.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -1739,8 +1755,11 @@ pub enum Feature {
     /// a Rust `match`. Several `case` arms head-matching the same CONSTRUCTOR and
     /// discriminating on their nested sub-patterns (`Som (Som x)` then `Som Non`
     /// then `Non`) ARE supported — each arm lowers one-to-one to a Rust arm in
-    /// source order. This gate is reserved for the discrimination shapes that
-    /// still lack their carrier: cons / list patterns and guarded arms. The
+    /// source order. This gate is reserved for the shapes that still lack their
+    /// carrier: a string or list pattern below a constructor's direct argument, a
+    /// binding list pattern over effect elements in a constructor, a cons tail
+    /// other than a name, `_` or a list, a nested list arm with no final
+    /// catch-all, and an or-pattern that cannot be split into arms. The
     /// exhaustiveness checker validates the `case` first (a non-exhaustive one is
     /// IPE-T0010), so an unsupported shape reaching here is gated cleanly rather
     /// than mis-lowered. [IPE-L0116]
@@ -1881,6 +1900,7 @@ pub enum Feature {
     /// `Arc<dyn Fn>`), so the two cannot meet in one runtime state type.
     /// [IPE-L0114]
     TaskLoopFunctionState,
+}
 }
 
 /// The app shape whose entry point rejected an inadmissible Model. Drives the
@@ -2891,8 +2911,6 @@ pub enum Hint {
     IntegerLiteralRange,
     /// State the `f64` float-literal magnitude limit.
     FloatLiteralRange,
-    /// Suggest adding a top-level type signature.
-    AddTypeSignature,
     /// Explain how to raise the solver budget via `IPE_SOLVER_BUDGET`.
     RaiseSolverBudget,
     /// Explain that a nesting bound is deliberate (fail-fast).
@@ -2901,8 +2919,9 @@ pub enum Hint {
     TypeAtomForms,
     /// State that constructors must be uppercase.
     ConstructorMustBeUppercase,
-    /// State that a feature is not supported yet (carries the feature).
-    FeatureNotSupported(Feature),
+    /// The one rewrite that clears a lowering refusal of this feature; emitted
+    /// only for a feature whose remedy exists.
+    FeatureRemedy(Feature),
     /// Explain that a parameter pattern must be irrefutable and suggest binding
     /// the whole value and using `case` (IPE-T0015).
     IrrefutableParameterRequired,
@@ -3929,16 +3948,18 @@ pub fn inadmissible_msg_message(app: AppShape, field: &str, leaf: ModelLeaf) -> 
 #[allow(clippy::too_many_lines)] // one help arm per lowerer diagnostic variant
 fn lower_help(msg: &LowerError) -> Vec<HelpLine> {
     match msg {
-        LowerError::Unsupported(Feature::UntypedFunctions) => {
-            vec![HelpLine::Hint(Hint::AddTypeSignature)]
+        LowerError::Unsupported(f) => {
+            let mut help: Vec<HelpLine> = crate::render::feature_remedy(*f)
+                .map(|_| HelpLine::Hint(Hint::FeatureRemedy(*f)))
+                .into_iter()
+                .collect();
+            // Function-in-record-field: the state topic covers TEA-only state and
+            // why functions do not belong in records.
+            if matches!(f, Feature::FirstClassFunctions) {
+                help.push(HelpLine::SeeExplain("state"));
+            }
+            help
         }
-        // Function-in-record-field: direct the reader to the state topic, which
-        // covers TEA-only state and why functions do not belong in records.
-        LowerError::Unsupported(Feature::FirstClassFunctions) => vec![
-            HelpLine::Hint(Hint::FeatureNotSupported(Feature::FirstClassFunctions)),
-            HelpLine::SeeExplain("state"),
-        ],
-        LowerError::Unsupported(f) => vec![HelpLine::Hint(Hint::FeatureNotSupported(*f))],
         // The Model gate has no source span (the IR is span-free at emit), so the
         // field-naming message is carried as a `note:` line here — the caret
         // label at [`crate::render`] only renders when a snippet is present.

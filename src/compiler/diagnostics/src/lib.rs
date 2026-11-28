@@ -386,9 +386,17 @@ mod tests {
         };
         assert_eq!(d.code(), IPE_L0101);
         assert_eq!(d.severity(), Severity::Error);
+        // The label already says what is wrong and no rewrite clears it: no help line.
+        assert_eq!(d.help(), Vec::new());
+        let untyped = Diagnostic::Lower {
+            span: Span::new(4, 9),
+            msg: LowerError::Unsupported(Feature::UntypedFunctions),
+        };
         assert_eq!(
-            d.help(),
-            vec![HelpLine::Hint(Hint::FeatureNotSupported(Feature::BinOps))]
+            untyped.help(),
+            vec![HelpLine::Hint(Hint::FeatureRemedy(
+                Feature::UntypedFunctions
+            ))]
         );
     }
 

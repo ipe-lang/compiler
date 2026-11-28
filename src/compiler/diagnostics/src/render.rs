@@ -3055,9 +3055,6 @@ fn hint_text(hint: Hint) -> String {
         Hint::FloatLiteralRange => {
             "float literals must not exceed f64's maximum magnitude (~1.8e308)".to_string()
         }
-        Hint::AddTypeSignature => {
-            "add a top-level type signature, e.g. `f : Int -> Int`".to_string()
-        }
         Hint::RaiseSolverBudget => "raise the budget with `IPE_SOLVER_BUDGET=<n>`".to_string(),
         Hint::NestingBoundDeliberate => {
             "this limit is deliberate, to fail fast on pathologically nested input".to_string()
@@ -3068,7 +3065,7 @@ fn hint_text(hint: Hint) -> String {
         Hint::ConstructorMustBeUppercase => {
             "constructor names must start with an uppercase letter".to_string()
         }
-        Hint::FeatureNotSupported(f) => feature_label(f).to_string(),
+        Hint::FeatureRemedy(f) => feature_remedy(f).unwrap_or_default().to_string(),
         Hint::IrrefutableParameterRequired => {
             "a parameter pattern must be irrefutable; `Just x` can fail to match — \
              bind the whole value and use `case`"
@@ -3084,6 +3081,70 @@ fn hint_text(hint: Hint) -> String {
 
 // One flat label per `Feature` variant; each new feature adds ~5 lines, so the
 // 100-line pedantic ceiling is structural, not a complexity smell. Narrow allow.
+/// The rewrite that clears a lowering refusal of `f`, when one exists.
+///
+/// Never the label's text: the label says what is wrong, the remedy what to do.
+/// `None` when the label already names the way out or no honest rewrite exists;
+/// the footer still points at the code's explain page.
+pub const fn feature_remedy(f: Feature) -> Option<&'static str> {
+    match f {
+        Feature::Polymorphism => {
+            Some("annotate the value with a concrete type, e.g. `empty : List Int`")
+        }
+        Feature::ParamPatterns => {
+            Some("bind the parameter to a name and destructure it with `case` in the body")
+        }
+        Feature::UntypedFunctions => Some("add a top-level type signature, e.g. `f : Int -> Int`"),
+        Feature::PartialOverApplication => Some(
+            "apply the function to exactly its declared arguments; for a partial \
+             application write a lambda, e.g. `\\x -> add 2 x`",
+        ),
+        Feature::BoundedRecordUpdate => {
+            Some("annotate the record with a concrete record type so the update is not generic")
+        }
+        Feature::NestedPayloadPatterns => {
+            Some("bind the payload to a name and destructure the record in its own `case` or `let`")
+        }
+        Feature::CtorAsFunction => Some(
+            "wrap the constructor in a lambda that applies every field, e.g. \
+             `List.map (\\x -> Just x) xs`",
+        ),
+        Feature::TuplePatternMatch => {
+            Some("destructure the tuple once into names, then `case` on each element")
+        }
+        Feature::NestedCtorDiscrimination => Some(
+            "match the outer shape and bind the inner part to a name, then match \
+             that name in its own `case`, e.g. `a :: rest -> case rest of b :: _ -> …`; \
+             give a nested list arm a final `_ ->` arm",
+        ),
+        Feature::CasePatternKinds
+        | Feature::BinOps
+        | Feature::HigherOrderValues
+        | Feature::TaskResults
+        | Feature::FirstClassFunctions
+        | Feature::FnCarrierConflict
+        | Feature::Kernels
+        | Feature::AliasOverRefutablePayload
+        | Feature::WasmRoutedApp
+        | Feature::CtorPayloadFunction
+        | Feature::FloatKeyedCollection
+        | Feature::RoutedWebApp
+        | Feature::LetBoundAppCfg
+        | Feature::NonCloneCapture
+        | Feature::FunctionValueReuse
+        | Feature::ForeignHandleReuse
+        | Feature::RowPolyRecordAnnotation
+        | Feature::JsPortBoundarySeal
+        | Feature::FunctionElementEquality
+        | Feature::HofCallbackFunctionResult
+        | Feature::EtaSiteLimit
+        | Feature::NonCloneValueReuse
+        | Feature::StreamHandlerCapture
+        | Feature::RebuiltClosureMovesCapture
+        | Feature::TaskLoopFunctionState => None,
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 const fn feature_label(f: Feature) -> &'static str {
     match f {
@@ -3170,9 +3231,12 @@ const fn feature_label(f: Feature) -> &'static str {
              refutable element is not supported yet [feature: tuple-pattern-match]"
         }
         Feature::NestedCtorDiscrimination => {
-            "this refutable pattern-discrimination shape is not supported yet — \
-             discriminating with cons / list patterns or guarded arms needs \
-             machinery that is not in place yet \
+            "this pattern shape can't be compiled yet: a string or list pattern \
+             below a constructor's direct argument (`Just (Just \"x\")`), a list \
+             pattern binding effect values inside a constructor, a cons tail other \
+             than a name, `_` or a list (`a :: ((b :: _) as rest)`), a nested list \
+             arm with no final catch-all arm, or an or-pattern in a parameter or \
+             `let` binding or one that splits into too many arms \
              [feature: nested-ctor-discrimination]"
         }
         Feature::FloatKeyedCollection => {
@@ -4920,5 +4984,45 @@ mod tests {
             file.contains("`js/w.js`") && !file.contains("shape"),
             "a file refusal names the file, never a shape: {file}"
         );
+    }
+
+    /// [`Feature::ALL`] lists each variant once, at its declaration index.
+    #[test]
+    fn feature_all_is_in_declaration_order() {
+        assert!(
+            Feature::ALL
+                .iter()
+                .enumerate()
+                .all(|(index, f)| *f as usize == index),
+            "Feature::ALL must list every Feature once, in declaration order"
+        );
+    }
+
+    /// No lowering refusal renders a help line that repeats its caret label.
+    ///
+    /// Walks every [`Feature`], so a new feature is checked the moment it exists.
+    #[test]
+    fn no_help_line_repeats_its_label() {
+        for &f in Feature::ALL {
+            let d = Diagnostic::Lower {
+                span: Span::new(0, 1),
+                msg: LowerError::Unsupported(f),
+            };
+            let label = primary_label(&d).unwrap_or_default();
+            assert!(!label.is_empty(), "{f:?} renders no caret label");
+            for line in d.help() {
+                let text = help_text(&line).unwrap_or_default();
+                let help = text.strip_prefix("help: ").unwrap_or(&text);
+                assert_ne!(help, label, "{f:?}: the help line repeats the label");
+                assert!(!help.is_empty(), "{f:?}: an empty help line");
+            }
+            assert_eq!(
+                d.help()
+                    .iter()
+                    .any(|line| matches!(line, HelpLine::Hint(Hint::FeatureRemedy(_)))),
+                feature_remedy(f).is_some(),
+                "{f:?}: a remedy line appears exactly when the feature has a remedy"
+            );
+        }
     }
 }

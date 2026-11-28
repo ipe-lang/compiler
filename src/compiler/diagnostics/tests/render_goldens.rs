@@ -96,6 +96,72 @@ fn check_golden(
     Ok(())
 }
 
+/// The caret label of one rendered snippet line: the text after the `^` run.
+fn caret_label(line: &str) -> Option<&str> {
+    let (_, after_bar) = line.split_once('|')?;
+    let carets = after_bar.trim_start();
+    let label = carets.trim_start_matches('^');
+    if label.len() == carets.len() {
+        return None;
+    }
+    label.strip_prefix(' ')
+}
+
+/// The text of one rendered `= help:` footer line.
+fn help_text(line: &str) -> Option<&str> {
+    line.trim_start().strip_prefix("= help: ")
+}
+
+/// No render golden carries a help line that repeats its caret label.
+///
+/// The label says what is wrong and the help what to do; a help equal to the
+/// label tells the reader nothing new. Every golden of every family is scanned.
+#[test]
+fn no_render_golden_repeats_its_label() -> Result<(), Box<dyn std::error::Error>> {
+    let mut scanned = 0usize;
+    let mut repeats = Vec::new();
+    for entry in std::fs::read_dir(goldens_dir())? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|ext| ext != "txt") {
+            continue;
+        }
+        scanned += 1;
+        let text = std::fs::read_to_string(&path)?;
+        let labels: Vec<&str> = text.lines().filter_map(caret_label).collect();
+        repeats.extend(
+            text.lines()
+                .filter_map(help_text)
+                .filter(|help| labels.contains(help))
+                .map(|help| format!("{}: {help}", path.display())),
+        );
+    }
+    assert!(
+        scanned > 0,
+        "no render golden found under {}",
+        goldens_dir().display()
+    );
+    assert!(
+        repeats.is_empty(),
+        "help lines that repeat their caret label:\n{}",
+        repeats.join("\n")
+    );
+    Ok(())
+}
+
+/// The golden scan reads the caret label and the help text of rendered lines.
+#[test]
+fn caret_label_and_help_text_read_the_rendered_lines() {
+    assert_eq!(caret_label("4 |     3 * 4"), None);
+    assert_eq!(
+        caret_label("  |   ^^^^^ operators are not supported"),
+        Some("operators are not supported")
+    );
+    assert_eq!(
+        help_text("  = help: operators are not supported"),
+        Some("operators are not supported")
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Helpers for constructing TyDoc values without boilerplate
 // ---------------------------------------------------------------------------
