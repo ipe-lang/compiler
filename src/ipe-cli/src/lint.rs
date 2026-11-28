@@ -1026,11 +1026,11 @@ mod tests {
                 .test_module("Main", MAIN),
         );
         let src_report = Path::new("src").join("Report.ipe");
-        let reported: Vec<_> = found
+        let reported = found
             .iter()
             .filter(|(file, _)| Path::new(file).ends_with(&src_report))
-            .collect();
-        assert_eq!(reported.len(), 1, "{found:?}");
+            .count();
+        assert_eq!(reported, 1, "{found:?}");
     }
 
     /// An edit landing between the judgement and the rename survives, is refused, and leaves no backup slot.
@@ -1066,7 +1066,7 @@ mod tests {
             }
         })));
         let mut out = Screen::new(Stream::Stdout);
-        let stopped = write_fixes(&roots, &[(&scope, merged.clone())], &mut out);
+        let stopped = write_fixes(&roots, &[(&scope, merged)], &mut out);
         set_sync_hook(None);
 
         assert!(
@@ -1095,7 +1095,7 @@ mod tests {
         ]);
 
         let mut out = Screen::new(Stream::Stdout);
-        let stopped = write_fixes(&roots, &[(&scope, merged.clone())], &mut out);
+        let stopped = write_fixes(&roots, &[(&scope, merged)], &mut out);
 
         assert!(
             matches!(
@@ -1109,7 +1109,7 @@ mod tests {
 
         // Control: with only `Main` the batch writes it.
         let merged = BTreeMap::from([(vec!["Main".to_owned()], "new\n".to_owned())]);
-        let written = write_fixes(&roots, &[(&scope, merged.clone())], &mut out);
+        let written = write_fixes(&roots, &[(&scope, merged)], &mut out);
         assert!(written.is_ok(), "{written:?}");
         assert_eq!(read(&main).as_deref(), Some("new\n"));
         let _ = std::fs::remove_dir_all(src.parent().unwrap_or(&src));
