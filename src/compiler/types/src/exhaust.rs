@@ -38,7 +38,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ipe_canon::ast as canon;
-use ipe_diagnostics::{DResult, Diagnostic, SortedNames, Span, TypeError};
+use ipe_diagnostics::{BindingSite, DResult, Diagnostic, Refutation, SortedNames, Span, TypeError};
 use ipe_intern::{Interner, Symbol};
 
 use crate::homed::{HomedWarning, InferError};
@@ -504,36 +504,89 @@ fn cartesian(columns: Vec<Vec<UPat>>, budget: &mut ExhaustBudget) -> DResult<Vec
     Ok(acc)
 }
 
-/// Locate the outermost **refutable** sub-pattern of a parameter / binder
-/// pattern, returning its span, or `None` if the whole pattern is irrefutable.
+/// Locate the outermost refutable sub-pattern of a binding pattern and its cause.
+///
+/// `None` when the whole pattern is irrefutable.
 ///
 /// This is a pure *blame-locator* — it runs only after
 /// [`canon::Pattern_::is_irrefutable`] has already decided the pattern is
 /// refutable, so it never influences the accept/reject decision (that is the
-/// single shared predicate's job). It merely points the diagnostic at the most
-/// specific offending node: for `(a, Just x)` it blames `Just x`, not the whole
-/// tuple. Mirrors `is_irrefutable`'s structure so the two cannot diverge on
-/// *which* nodes are refutable.
-fn refutable_span(pat: &canon::Pattern) -> Option<Span> {
-    match &pat.value {
+/// single shared predicate's job). It points the diagnostic at the most
+/// specific offending node — for `(a, Just x)` it blames `Just x`, not the
+/// whole tuple — and names its cause from the union signatures. Mirrors
+/// `is_irrefutable`'s structure so the two cannot diverge on *which* nodes are
+/// refutable.
+///
+/// A sole constructor whose arguments hold a refutable pattern (`Meters 3`) is
+/// blamed at that argument: only an irrefutable argument list makes the
+/// constructor pattern itself always match.
+///
+/// # Errors
+/// A [`Diagnostic::CompilerBug`] when a constructor pattern names a
+/// constructor absent from every signature, or its symbol has no spelling.
+fn refutation(
+    pat: &canon::Pattern,
+    sigs: &Sigs,
+    interner: &Interner,
+) -> DResult<Option<(Span, Refutation)>> {
+    let cause = match &pat.value {
         canon::Pattern_::PVar(_)
         | canon::Pattern_::PAnything
         | canon::Pattern_::PDebugAnything
         | canon::Pattern_::PUnit
-        | canon::Pattern_::PRecord(_) => None,
-        canon::Pattern_::PTuple(elems) => elems.iter().find_map(refutable_span),
-        canon::Pattern_::PAlias(inner, _) => refutable_span(inner),
-        canon::Pattern_::PCtor { .. }
-        | canon::Pattern_::PInt(_)
-        | canon::Pattern_::PBool(_)
-        | canon::Pattern_::PChar(_)
-        | canon::Pattern_::PStr(_)
-        | canon::Pattern_::PList(_)
-        | canon::Pattern_::PCons(_, _)
+        | canon::Pattern_::PRecord(_) => return Ok(None),
+        canon::Pattern_::PTuple(elems) => {
+            for elem in elems {
+                if let Some(found) = refutation(elem, sigs, interner)? {
+                    return Ok(Some(found));
+                }
+            }
+            return Ok(None);
+        }
+        canon::Pattern_::PAlias(inner, _) => return refutation(inner, sigs, interner),
+        canon::Pattern_::PCtor {
+            home, name, args, ..
+        } => {
+            let ((_, union), ctors) = sigs.union_of(home, *name)?;
+            let other = ctors
+                .iter()
+                .map(|&(ctor, _)| ctor)
+                .find(|ctor| ctor != name);
+            if let Some(other) = other {
+                Refutation::Ctor {
+                    ctor: resolve(interner, *name)?,
+                    other: resolve(interner, other)?,
+                }
+            } else {
+                for arg in args {
+                    if let Some(found) = refutation(arg, sigs, interner)? {
+                        return Ok(Some(found));
+                    }
+                }
+                Refutation::SoleCtor {
+                    ctor: resolve(interner, *name)?,
+                    ty: resolve(interner, *union)?,
+                }
+            }
+        }
+        canon::Pattern_::PBool(b) => Refutation::Ctor {
+            ctor: bool_ctor(*b).into(),
+            other: bool_ctor(!*b).into(),
+        },
+        canon::Pattern_::PInt(_) | canon::Pattern_::PChar(_) | canon::Pattern_::PStr(_) => {
+            Refutation::Literal
+        }
+        canon::Pattern_::PList(_) | canon::Pattern_::PCons(_, _) => Refutation::ListShape,
         // Reached only when no alternative is irrefutable: the or-pattern then
         // discriminates, so in a binding position it is blamed as a whole (IPE-T0015).
-        | canon::Pattern_::POr(_) => Some(pat.span),
-    }
+        canon::Pattern_::POr(_) => Refutation::OrPattern,
+    };
+    Ok(Some((pat.span, cause)))
+}
+
+/// The spelling of a `Bool` pattern's constructor.
+const fn bool_ctor(b: bool) -> &'static str {
+    if b { "True" } else { "False" }
 }
 
 /// The irrefutability gate for a **binding** position (a lambda / function-def
@@ -544,17 +597,30 @@ fn refutable_span(pat: &canon::Pattern) -> Option<Span> {
 ///
 /// The decision is [`canon::Pattern_::is_irrefutable`] — the ONE predicate the
 /// lowerer also consumes, so the gate and the lowerer's capability set cannot
-/// desync. [`refutable_span`] only refines the blame location.
+/// desync. [`refutation`] only refines the blame location and names the cause.
 ///
 /// # Errors
-/// [`TypeError::RefutablePatternParameter`] (IPE-T0015) when `pat` is refutable.
-fn check_param_irrefutable(pat: &canon::Pattern) -> DResult<()> {
+/// [`TypeError::RefutablePatternParameter`] (IPE-T0015) when `pat` is refutable;
+/// a [`Diagnostic::CompilerBug`] when the predicate refuses a pattern the
+/// blame-locator finds no refutable node in, or a constructor it names is
+/// absent from the signatures.
+fn check_param_irrefutable(
+    pat: &canon::Pattern,
+    site: BindingSite,
+    sigs: &Sigs,
+    interner: &Interner,
+) -> DResult<()> {
     if pat.value.is_irrefutable() {
         return Ok(());
     }
+    let (span, cause) =
+        refutation(pat, sigs, interner)?.ok_or_else(|| Diagnostic::CompilerBug {
+            where_: SIGNATURE_STAGE,
+            detail: "exhaust: a refuted binding pattern has no refutable node".to_owned(),
+        })?;
     Err(Diagnostic::Type {
-        span: refutable_span(pat).unwrap_or(pat.span),
-        msg: TypeError::RefutablePatternParameter,
+        span,
+        msg: TypeError::RefutablePatternParameter { site, cause },
     })
 }
 
@@ -604,7 +670,8 @@ pub fn check(
         };
         // Every function-def head parameter is a binding position.
         for p in patterns {
-            check_param_irrefutable(p).map_err(|d| InferError::sited_at_path(d, home))?;
+            check_param_irrefutable(p, BindingSite::FunctionParam, &sigs, interner)
+                .map_err(|d| InferError::sited_at_path(d, home))?;
         }
         let mut findings: Vec<Diagnostic> = Vec::new();
         check_expr(body, home, &sigs, regions, interner, &mut findings)
@@ -697,7 +764,7 @@ fn check_expr_ctx(e: &canon::Expr, ctx: &Ctx<'_>, warnings: &mut Vec<Diagnostic>
             // panic. (`let f p = …` desugars to a name binder over a `Lambda`,
             // whose params are swept by the Lambda arm below.)
             for b in bindings {
-                check_param_irrefutable(&b.pat)?;
+                check_param_irrefutable(&b.pat, BindingSite::LetBinder, ctx.sigs, ctx.interner)?;
                 check_expr_ctx(&b.body, ctx, warnings)?;
             }
             check_expr_ctx(body, ctx, warnings)
@@ -730,7 +797,7 @@ fn check_expr_ctx(e: &canon::Expr, ctx: &Ctx<'_>, warnings: &mut Vec<Diagnostic>
             // irrefutability (IPE-T0015) before recursing into the body. The
             // pre-existing arm dropped the params entirely.
             for p in params {
-                check_param_irrefutable(p)?;
+                check_param_irrefutable(p, BindingSite::LambdaParam, ctx.sigs, ctx.interner)?;
             }
             check_expr_ctx(body, ctx, warnings)
         }
@@ -1486,6 +1553,32 @@ mod tests {
         let rows = expand_upats(&pat, &empty_sigs(), &mut budget)
             .expect("small pattern fits any default budget");
         assert_eq!(rows.len(), 2, "True | False expands to two rows");
+    }
+
+    /// A binding-position constructor the signatures lack is a compiler bug,
+    /// never refused with a guessed cause.
+    #[test]
+    fn param_ctor_absent_from_signatures_is_a_compiler_bug() {
+        let mut interner = Interner::new();
+        let Ok(name) = interner.intern("Ghost") else {
+            return;
+        };
+        let pat = Located::new(
+            Span::DUMMY,
+            canon::Pattern_::PCtor {
+                home: Vec::new(),
+                type_name: name,
+                name,
+                index: 0,
+                args: Vec::new(),
+            },
+        );
+        let result =
+            check_param_irrefutable(&pat, BindingSite::FunctionParam, &empty_sigs(), &interner);
+        assert!(
+            matches!(result, Err(Diagnostic::CompilerBug { .. })),
+            "an unknown constructor is a compiler bug, got {result:?}"
+        );
     }
 
     /// The union a scrutinee of the solved type `build` makes is judged against.

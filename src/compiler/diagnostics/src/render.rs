@@ -31,14 +31,14 @@ use core::fmt::Write as _;
 
 use crate::code::{Severity, issue_tracker_url, title};
 use crate::diagnostic::{
-    AppShape, Applicability, ArgCount, CaseDefect, CodecAutoRejection, ConsentError, CtorWithheld,
-    CustomElementRefusal, CustomElementShape, Diagnostic, Expected, ExpectedSet, ExposingDefect,
-    Feature, FfiError, GenericAppEntryReach, HazardRefusal, HeaderDefect, HelpLine, Hint, IfDefect,
-    ImportedAs, InterpolationDefect, LetDefect, LowerError, MountPrefixFault, NameError,
-    OpenerText, ParseError, RoutePatternDefect, SandboxError, SealRejection, SpanRole,
-    StoreEqAccessorDefect, StoreSelectProjectionDefect, Suggestion, TokenKind, TripleStringDefect,
-    TyDoc, TypeDeclDefect, TypeError, TypeSizeOrigin, WidgetFileRefusal, WidgetPathEscape,
-    WidgetUnreadable, WildcardDependence, intercept_context_phrase,
+    AppShape, Applicability, ArgCount, BindingSite, CaseDefect, CodecAutoRejection, ConsentError,
+    CtorWithheld, CustomElementRefusal, CustomElementShape, Diagnostic, Expected, ExpectedSet,
+    ExposingDefect, Feature, FfiError, GenericAppEntryReach, HazardRefusal, HeaderDefect, HelpLine,
+    Hint, IfDefect, ImportedAs, InterpolationDefect, LetDefect, LowerError, MountPrefixFault,
+    NameError, OpenerText, ParseError, Refutation, RoutePatternDefect, SandboxError, SealRejection,
+    SpanRole, StoreEqAccessorDefect, StoreSelectProjectionDefect, Suggestion, TokenKind,
+    TripleStringDefect, TyDoc, TypeDeclDefect, TypeError, TypeSizeOrigin, WidgetFileRefusal,
+    WidgetPathEscape, WidgetUnreadable, WildcardDependence, intercept_context_phrase,
 };
 use crate::span::Span;
 use crate::terminal::BIDI_ISOLATE_CLOSER;
@@ -1038,10 +1038,7 @@ fn type_prose(msg: &TypeError) -> String {
         TypeError::SuperTypeUnsatisfied { .. } => {
             "This type doesn't support the operation you're using here.".to_string()
         }
-        TypeError::RefutablePatternParameter => {
-            "This parameter pattern can fail to match, but a parameter has to match every time."
-                .to_string()
-        }
+        TypeError::RefutablePatternParameter { site, cause } => refutation_prose(*site, cause),
         TypeError::OrPatternBindingMismatch { .. } => {
             "Each option in a `|` pattern has to bind the same names, but these options don't \
              agree on what they bind."
@@ -2478,9 +2475,7 @@ fn type_label(msg: &TypeError) -> Option<String> {
             &ty_to_string(found),
             origin.as_ref().map(|o| o.kernel_label.as_ref()),
         )),
-        TypeError::RefutablePatternParameter => {
-            Some("this parameter pattern can fail to match".to_string())
-        }
+        TypeError::RefutablePatternParameter { cause, .. } => Some(refutation_label(cause)),
         TypeError::OrPatternBindingMismatch { names } => {
             // The payload carries only the *difference* — the names bound by some
             // options but not all — so the label names exactly those, and the
@@ -3013,6 +3008,69 @@ fn help_text(line: &HelpLine) -> Option<String> {
         HelpLine::SeeExplain(topic) => Some(format!(
             "help: → run `{DOC_HINT_CMD} {topic}` to learn more"
         )),
+        HelpLine::BindingRemedy(cause) => Some(format!("help: {}", binding_remedy(cause))),
+    }
+}
+
+/// The noun naming a binding position in IPE-T0015 text.
+const fn binding_site_noun(site: BindingSite) -> &'static str {
+    match site {
+        BindingSite::FunctionParam => "function parameter",
+        BindingSite::LambdaParam => "lambda parameter",
+        BindingSite::LetBinder => "`let` binding",
+    }
+}
+
+/// The IPE-T0015 prose band: why a pattern in `site` is refused.
+fn refutation_prose(site: BindingSite, cause: &Refutation) -> String {
+    let site = binding_site_noun(site);
+    match cause {
+        Refutation::SoleCtor { ctor, ty } => format!(
+            "`{ctor}` is the only constructor of `{ty}`, so this pattern always matches, but a \
+             {site} does not unwrap a constructor yet."
+        ),
+        Refutation::Ctor { other, .. } => {
+            format!("This pattern does not match `{other}`, but a {site} has to match every value.")
+        }
+        Refutation::Literal => format!(
+            "This literal pattern matches one value, but a {site} has to match every value."
+        ),
+        Refutation::ListShape => format!(
+            "This list pattern matches lists of one shape only, but a {site} has to match every \
+             list."
+        ),
+        Refutation::OrPattern => format!(
+            "No alternative of this pattern matches every value, but a {site} has to match every \
+             value."
+        ),
+    }
+}
+
+/// The IPE-T0015 caret label: what the blamed sub-pattern misses.
+fn refutation_label(cause: &Refutation) -> String {
+    match cause {
+        Refutation::SoleCtor { ctor, .. } => format!("this unwraps `{ctor}`"),
+        Refutation::Ctor { ctor, other } => format!("`{ctor}` does not match `{other}`"),
+        Refutation::Literal => "this matches one value".to_string(),
+        Refutation::ListShape => "this matches lists of one shape".to_string(),
+        Refutation::OrPattern => "no alternative here matches every value".to_string(),
+    }
+}
+
+/// The IPE-T0015 help: the rewrite that clears the refusal.
+fn binding_remedy(cause: &Refutation) -> String {
+    match cause {
+        Refutation::SoleCtor { ctor, .. } => format!(
+            "bind the value to a name and unwrap it in the body, e.g. \
+             `case value of {ctor} inner -> inner`"
+        ),
+        Refutation::Ctor { other, .. } => format!(
+            "bind the value to a name and match it with a `case` that also handles `{other}`"
+        ),
+        Refutation::Literal | Refutation::ListShape | Refutation::OrPattern => {
+            "bind the value to a name and match it with a `case` that handles every value"
+                .to_string()
+        }
     }
 }
 
@@ -3066,11 +3124,6 @@ fn hint_text(hint: Hint) -> String {
             "constructor names must start with an uppercase letter".to_string()
         }
         Hint::FeatureRemedy(f) => feature_remedy(f).unwrap_or_default().to_string(),
-        Hint::IrrefutableParameterRequired => {
-            "a parameter pattern must be irrefutable; `Just x` can fail to match — \
-             bind the whole value and use `case`"
-                .to_string()
-        }
         Hint::QualifiedCtorInPattern => "bring the type's constructors into scope with \
              `import Module exposing (Type(..))`, then match the bare name"
             .to_string(),

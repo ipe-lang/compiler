@@ -18,10 +18,10 @@ use std::num::NonZeroU32;
 use std::path::PathBuf;
 
 use ipe_diagnostics::{
-    AliasExpansionKind, Candidates, Construct, CustomElementRefusal, CustomElementShape,
-    Diagnostic, EditTarget, Expected, ExpectedSet, Feature, InterpolationDefect, LowerError,
-    NameError, OpenerText, ParseError, SortedNames, Span, TokenKind, TripleStringDefect, TyDoc,
-    TypeError, WidgetFileRefusal, suggest,
+    AliasExpansionKind, BindingSite, Candidates, Construct, CustomElementRefusal,
+    CustomElementShape, Diagnostic, EditTarget, Expected, ExpectedSet, Feature,
+    InterpolationDefect, LowerError, NameError, OpenerText, ParseError, Refutation, SortedNames,
+    Span, TokenKind, TripleStringDefect, TyDoc, TypeError, WidgetFileRefusal, suggest,
 };
 
 // ---------------------------------------------------------------------------
@@ -550,6 +550,41 @@ fn golden_type_redundant_branch_warning() -> Result<(), Box<dyn std::error::Erro
         },
     };
     check_golden("type_redundant_branch_warning", &d, "test.ipe", source)
+}
+
+#[test]
+fn golden_type_refutable_param_sole_ctor() -> Result<(), Box<dyn std::error::Error>> {
+    // IPE-T0015: a function parameter unwraps the type's only constructor.
+    let source = "module Main exposing (main)\n\ntype Meters\n    = Meters Int\n\n\
+                  toInt : Meters -> Int\ntoInt (Meters n) =\n    n\n";
+    let d = Diagnostic::Type {
+        span: Span::new(88, 96),
+        msg: TypeError::RefutablePatternParameter {
+            site: BindingSite::FunctionParam,
+            cause: Refutation::SoleCtor {
+                ctor: "Meters".into(),
+                ty: "Meters".into(),
+            },
+        },
+    };
+    check_golden("type_refutable_param_sole_ctor", &d, "test.ipe", source)
+}
+
+#[test]
+fn golden_type_refutable_let_ctor() -> Result<(), Box<dyn std::error::Error>> {
+    // IPE-T0015: a `let` binder names one of several constructors.
+    let source = "module Main exposing (main)\n\nmain =\n    let (Just x) = Just 1 in x\n";
+    let d = Diagnostic::Type {
+        span: Span::new(45, 51),
+        msg: TypeError::RefutablePatternParameter {
+            site: BindingSite::LetBinder,
+            cause: Refutation::Ctor {
+                ctor: "Just".into(),
+                other: "Nothing".into(),
+            },
+        },
+    };
+    check_golden("type_refutable_let_ctor", &d, "test.ipe", source)
 }
 
 #[test]

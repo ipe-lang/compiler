@@ -501,8 +501,8 @@ code! {
     IPE_T0013 = "IPE-T0013", "constructor pattern binds the wrong number of fields", "IPE-T0013";
     /// a generic function is used at a type that lacks the required operations
     IPE_T0014 = "IPE-T0014", "this type does not support the required operations", "IPE-T0014";
-    /// a parameter / binder pattern is refutable (must be irrefutable)
-    IPE_T0015 = "IPE-T0015", "parameter pattern must be irrefutable", "IPE-T0015";
+    /// a parameter / `let` binder pattern can fail to match or unwraps a constructor
+    IPE_T0015 = "IPE-T0015", "pattern not allowed in a parameter or `let` binding", "IPE-T0015";
     /// a `Task` type is applied to the wrong number of arguments (not 1 or 2)
     IPE_T0016 = "IPE-T0016", "async carrier (`Task`/`Cmd`/`Sub`) applied to the wrong number of type arguments", "IPE-T0016";
     /// a record update on a nominal builtin type (readable fields, no update form)

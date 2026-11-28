@@ -4146,7 +4146,7 @@ fn no_such_field(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ipe_diagnostics::{Diagnostic, LowerError, TypeError};
+    use ipe_diagnostics::{BindingSite, Diagnostic, LowerError, Refutation, TypeError};
 
     const GOLDEN: &str = include_str!("../../../../tests/golden/basics/src/Main.ipe");
 
@@ -5878,7 +5878,7 @@ mod tests {
             matches!(
                 r,
                 Err(Diagnostic::Type {
-                    msg: TypeError::RefutablePatternParameter,
+                    msg: TypeError::RefutablePatternParameter { .. },
                     ..
                 })
             ),
@@ -5900,11 +5900,171 @@ mod tests {
             matches!(
                 r,
                 Err(Diagnostic::Type {
-                    msg: TypeError::RefutablePatternParameter,
+                    msg: TypeError::RefutablePatternParameter { .. },
                     ..
                 })
             ),
             "expected RefutablePatternParameter (IPE-T0015), got {r:?}"
+        );
+    }
+
+    /// The binding position and cause of an IPE-T0015 refusal, if `r` is one.
+    fn refusal_of(r: &DResult<SolvedTypes>) -> Option<(BindingSite, Refutation)> {
+        match r {
+            Err(Diagnostic::Type {
+                msg: TypeError::RefutablePatternParameter { site, cause },
+                ..
+            }) => Some((*site, cause.clone())),
+            _ => None,
+        }
+    }
+
+    /// A one-constructor pattern in a function parameter is refused as always
+    /// matching, never as a pattern that can fail.
+    #[test]
+    fn sole_ctor_param_says_it_always_matches() {
+        let src = "module Main exposing (main)\n\n\
+                   type Meters\n    = Meters Int\n\n\
+                   toInt : Meters -> Int\n\
+                   toInt (Meters n) =\n    n\n\n\
+                   main =\n    toInt (Meters 1)\n";
+        let (m, mut i) = canon_src(src).expect("fixture must parse and canonicalise");
+        let r = infer(&m, &mut i);
+        assert_eq!(
+            refusal_of(&r),
+            Some((
+                BindingSite::FunctionParam,
+                Refutation::SoleCtor {
+                    ctor: "Meters".into(),
+                    ty: "Meters".into(),
+                }
+            )),
+            "got {r:?}"
+        );
+        let code = r.as_ref().err().map(Diagnostic::code);
+        assert_eq!(code, Some(ipe_diagnostics::IPE_T0015));
+    }
+
+    /// A constructor of a several-constructor union names the first other
+    /// constructor it fails to match.
+    #[test]
+    fn multi_ctor_param_names_the_other_ctor() {
+        let src = "module Main exposing (main)\n\n\
+                   f : Result String Int -> Int\n\
+                   f (Ok v) =\n    v\n\n\
+                   main =\n    f (Ok 1)\n";
+        let (m, mut i) = canon_src(src).expect("fixture must parse and canonicalise");
+        let r = infer(&m, &mut i);
+        assert_eq!(
+            refusal_of(&r),
+            Some((
+                BindingSite::FunctionParam,
+                Refutation::Ctor {
+                    ctor: "Ok".into(),
+                    other: "Err".into(),
+                }
+            )),
+            "got {r:?}"
+        );
+    }
+
+    /// A refused `let` binder is a `let` binding in every rendered word, never
+    /// a parameter.
+    #[test]
+    fn let_binder_is_not_called_a_parameter() {
+        let src = "module Main exposing (main)\n\n\
+                   main =\n    let (Just x) = Just 1 in x\n";
+        let (m, mut i) = canon_src(src).expect("fixture must parse and canonicalise");
+        let r = infer(&m, &mut i);
+        assert_eq!(
+            refusal_of(&r),
+            Some((
+                BindingSite::LetBinder,
+                Refutation::Ctor {
+                    ctor: "Just".into(),
+                    other: "Nothing".into(),
+                }
+            )),
+            "got {r:?}"
+        );
+        let Err(d) = r else {
+            return;
+        };
+        let rendered = ipe_diagnostics::render(&d, "Main.ipe", src);
+        // The title rule and the code footer carry the code's one title and
+        // name, shared by every site; the site-specific words are the prose,
+        // the caret label and the help.
+        let body: Vec<&str> = rendered
+            .lines()
+            .filter(|line| !line.starts_with("-- ") && !line.contains("IPE-T0015"))
+            .collect();
+        assert!(
+            body.iter().all(|line| !line.contains("parameter")),
+            "a `let` binder is never called a parameter:\n{rendered}"
+        );
+        assert!(
+            body.iter().any(|line| line.contains("`let` binding")),
+            "the prose names the `let` binding:\n{rendered}"
+        );
+    }
+
+    /// A literal lambda parameter is refused as a literal at a lambda site.
+    #[test]
+    fn lambda_literal_param() {
+        let src = "module Main exposing (main)\n\n\
+                   apply : (Int -> Int) -> Int\n\
+                   apply f =\n    f 1\n\n\
+                   main =\n    apply (\\1 -> 0)\n";
+        let (m, mut i) = canon_src(src).expect("fixture must parse and canonicalise");
+        let r = infer(&m, &mut i);
+        assert_eq!(
+            refusal_of(&r),
+            Some((BindingSite::LambdaParam, Refutation::Literal)),
+            "got {r:?}"
+        );
+    }
+
+    /// A one-constructor type imported with its constructors is judged from the
+    /// scoped solve's imported unions, so its parameter pattern is still a sole
+    /// constructor.
+    #[test]
+    fn imported_sole_ctor_param() {
+        let results = infer_scoped(&[
+            (
+                "Lib",
+                "module Lib exposing (Meters(..))\n\n\
+                 type Meters\n    = Meters Int\n",
+            ),
+            (
+                "Main",
+                "module Main exposing (toInt)\n\n\
+                 import Lib exposing (Meters(..))\n\n\
+                 toInt : Meters -> Int\n\
+                 toInt (Meters n) =\n    n\n",
+            ),
+        ])
+        .expect("the two-module fixture must canonicalise");
+        let cause = match results.get(1) {
+            Some(Err(InferError::Sited {
+                diag:
+                    Diagnostic::Type {
+                        msg: TypeError::RefutablePatternParameter { site, cause },
+                        ..
+                    },
+                ..
+            })) => Some((*site, cause.clone())),
+            _ => None,
+        };
+        assert_eq!(
+            cause,
+            Some((
+                BindingSite::FunctionParam,
+                Refutation::SoleCtor {
+                    ctor: "Meters".into(),
+                    ty: "Meters".into(),
+                }
+            )),
+            "got {results:?}"
         );
     }
 

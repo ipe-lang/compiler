@@ -1445,6 +1445,46 @@ impl ArgCount {
     }
 }
 
+/// The binding position a refused pattern sits in (IPE-T0015).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum BindingSite {
+    /// A parameter of a top-level or `let`-bound function definition.
+    FunctionParam,
+    /// A parameter of a lambda.
+    LambdaParam,
+    /// The pattern of a `let` binding.
+    LetBinder,
+}
+
+/// Why a pattern in a binding position is refused (IPE-T0015).
+///
+/// Decided once, where the refusal is decided, from the pattern and the union
+/// signatures; the renderer draws every word from it.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum Refutation {
+    /// The type's only constructor: the pattern always matches, but a binding
+    /// position does not unwrap constructors.
+    SoleCtor {
+        /// The constructor the pattern names.
+        ctor: Box<str>,
+        /// The union it belongs to.
+        ty: Box<str>,
+    },
+    /// One of several constructors.
+    Ctor {
+        /// The constructor the pattern names.
+        ctor: Box<str>,
+        /// The first other constructor of its union, in declaration order.
+        other: Box<str>,
+    },
+    /// A literal, which matches one value.
+    Literal,
+    /// A list pattern, which matches lists of one shape.
+    ListShape,
+    /// An or-pattern none of whose alternatives matches every value.
+    OrPattern,
+}
+
 /// Errors raised during type inference / checking.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum TypeError {
@@ -1518,15 +1558,19 @@ pub enum TypeError {
         found: Box<TyDoc>,
         origin: Option<DutyOrigin>,
     },
-    /// A **parameter** pattern (lambda param, function-def head, or `let`
-    /// binder) is **refutable** — it can fail to match some value of its type
-    /// (`\(Just x) ->`, `\1 ->`, `\[a] ->`, `f (Just x) =`). A binding position
-    /// must be irrefutable: it binds *every* value of its type and never
-    /// discriminates. Rejecting it here — before lowering — makes a
-    /// runtime match-failure on a well-typed program unrepresentable (no
+    /// A pattern in a binding position (lambda param, function-def head, or
+    /// `let` binder) is refused: it can fail to match (`\(Just x) ->`, `\1 ->`,
+    /// `\[a] ->`), or it unwraps a constructor (`f (Meters n) =`), which a
+    /// binding position does not do. Rejecting it here — before lowering —
+    /// makes a runtime match-failure on a well-typed program unrepresentable (no
     /// emitted panic arm, no `DoS`/500 surface). The offending sub-pattern's span
     /// rides on the wrapping [`Diagnostic::Type`]. [IPE-T0015]
-    RefutablePatternParameter,
+    RefutablePatternParameter {
+        /// The binding position the pattern sits in.
+        site: BindingSite,
+        /// Why the pattern is refused.
+        cause: Refutation,
+    },
     /// A top-level catch-all (`_` or a bare variable) in a `case` over a FINITE,
     /// CLOSED, user-evolvable union (a `Head::Adt` — a user `type` or a Prelude
     /// built-in like `Maybe` / `Result`) where the catch-all absorbs a
@@ -2922,9 +2966,6 @@ pub enum Hint {
     /// The one rewrite that clears a lowering refusal of this feature; emitted
     /// only for a feature whose remedy exists.
     FeatureRemedy(Feature),
-    /// Explain that a parameter pattern must be irrefutable and suggest binding
-    /// the whole value and using `case` (IPE-T0015).
-    IrrefutableParameterRequired,
     /// Suggest `import Module exposing (Type(..))` to bring a type's
     /// constructors into unqualified scope for use in a pattern (IPE-P0074).
     QualifiedCtorInPattern,
@@ -3088,6 +3129,8 @@ pub enum HelpLine {
     /// would be a cycle). A test in this crate asserts every referenced topic
     /// name resolves to a live page under `docs/topics/`.
     SeeExplain(&'static str),
+    /// The rewrite clearing a refused binding-position pattern (IPE-T0015).
+    BindingRemedy(Refutation),
 }
 
 // ===========================================================================
@@ -3163,7 +3206,7 @@ impl Diagnostic {
                 | TypeError::BuiltinRecordUpdate { .. }
                 | TypeError::CtorPatternArity { .. }
                 | TypeError::SuperTypeUnsatisfied { .. }
-                | TypeError::RefutablePatternParameter
+                | TypeError::RefutablePatternParameter { .. }
                 | TypeError::OrPatternBindingMismatch { .. }
                 | TypeError::TaskArity { .. }
                 | TypeError::WebViewReturnsHtml
@@ -3439,7 +3482,7 @@ const fn type_code(msg: &TypeError) -> Code {
         TypeError::BuiltinRecordUpdate { .. } => IPE_T0017,
         TypeError::CtorPatternArity { .. } => IPE_T0013,
         TypeError::SuperTypeUnsatisfied { .. } => IPE_T0014,
-        TypeError::RefutablePatternParameter => IPE_T0015,
+        TypeError::RefutablePatternParameter { .. } => IPE_T0015,
         TypeError::OrPatternBindingMismatch { .. } => IPE_T0019,
         TypeError::TaskArity { .. } => IPE_T0016,
         TypeError::WebViewReturnsHtml => IPE_T0020,
@@ -3736,8 +3779,8 @@ fn type_help(msg: &TypeError) -> Vec<HelpLine> {
             .iter()
             .map(|c| HelpLine::MissingConstructor(c.clone()))
             .collect(),
-        TypeError::RefutablePatternParameter => {
-            vec![HelpLine::Hint(Hint::IrrefutableParameterRequired)]
+        TypeError::RefutablePatternParameter { cause, .. } => {
+            vec![HelpLine::BindingRemedy(cause.clone())]
         }
         TypeError::OrPatternBindingMismatch { names } => {
             let listed = names
@@ -4946,7 +4989,8 @@ mod foreign_type_variable_help_tests {
                 | HelpLine::SecondarySpan { .. }
                 | HelpLine::MissingConstructor(_)
                 | HelpLine::Suggest(_)
-                | HelpLine::SeeExplain(_) => None,
+                | HelpLine::SeeExplain(_)
+                | HelpLine::BindingRemedy(_) => None,
             })
             .collect();
         assert_eq!(notes.len(), 1, "exactly one note: {lines:?}");
