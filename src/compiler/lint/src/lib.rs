@@ -20,6 +20,7 @@
 mod cancel;
 mod config;
 mod config_file;
+mod directive;
 mod finding;
 mod registry;
 mod render;
@@ -32,12 +33,13 @@ use ipe_intern::Interner;
 
 pub use cancel::{CancelFlag, CancelProbe, LintCancelled, NeverCancel};
 pub use config::{
-    ConfigError, LINT_CONFIG_FILE, LINT_CONFIG_MAX_BYTES, LintConfig, Suppressions,
-    read_lint_config,
+    ConfigError, LINT_CONFIG_FILE, LINT_CONFIG_MAX_BYTES, LintConfig, RefusedDirective,
+    Suppressions, read_lint_config,
 };
 pub use config_file::{
     LintConfigLoadError, WorkspaceReadError, lint_config_dir, load_lint_config, read_workspace_file,
 };
+pub use directive::DirectiveError;
 pub use finding::{Finding, Fix, Severity, SigFix};
 pub use registry::{Fixability, RULES, RuleInfo, is_known, lookup};
 pub use render::{LineRole, render_finding, render_finding_lines};
@@ -138,20 +140,15 @@ pub fn run<P: CancelProbe>(
             ast: &pm.ast,
         };
 
-        // Emit one advisory finding per unknown inline suppression name so the
-        // user sees the typo rather than their finding being silently un-suppressed.
-        // `unknown-suppression` itself cannot be suppressed by an inline comment
-        // (doing so would require knowing the rule name, defeating the purpose).
-        let unknown_sev = config.severity_of("unknown-suppression");
-        if unknown_sev != Severity::Allow {
-            for (line_no, unknown_name) in &pm.suppressions.unknowns {
+        // Emit one advisory finding per refused inline directive, so the user
+        // sees why it suppresses nothing rather than their finding being
+        // silently un-suppressed. `unknown-suppression` itself cannot be
+        // suppressed by an inline comment (that would need a well-formed
+        // directive, defeating the purpose).
+        if config.severity_of("unknown-suppression") != Severity::Allow {
+            for refused in &pm.suppressions.refusals {
                 probe.poll()?;
-                findings.push(unknown_suppression(
-                    &pm.module,
-                    &pm.source,
-                    *line_no,
-                    unknown_name,
-                ));
+                findings.push(malformed_suppression(&pm.module, refused));
             }
         }
 
@@ -207,19 +204,14 @@ pub fn run<P: CancelProbe>(
     Ok(LintReport { findings })
 }
 
-/// The advisory finding for an inline suppression naming no known rule, at a
-/// zero-width span on byte 0 of the offending line.
-fn unknown_suppression(module: &[String], source: &str, line_no: usize, name: &str) -> Finding {
-    let line_byte = u32::try_from(line_start_byte(source, line_no)).unwrap_or(u32::MAX);
+/// The advisory finding for one refused inline directive, over its comment.
+fn malformed_suppression(module: &[String], refused: &RefusedDirective) -> Finding {
     Finding {
         rule: "unknown-suppression",
         module: module.to_vec(),
-        span: ipe_diagnostics::Span {
-            lo: line_byte,
-            hi: line_byte,
-        },
-        message: format!("`{name}` is not a known lint rule — the suppression has no effect"),
-        help: vec!["check for a typo; run `ipe lint --help` for the rule list".to_owned()],
+        span: refused.span,
+        message: refused.error.message(),
+        help: vec![refused.error.help().to_owned()],
         fix: None,
         sig_fix: None,
     }
@@ -884,45 +876,14 @@ fn apply_module_fixes(source: &str, fixes: &[Fix]) -> (String, usize) {
     (text, applied)
 }
 
-/// The byte offset of the first byte of 0-based `line_no` in `source`.
-/// Returns `source.len()` when `line_no` is past the last line.
-fn line_start_byte(source: &str, line_no: usize) -> usize {
-    let mut current = 0usize;
-    let bytes = source.as_bytes();
-    let mut pos = 0usize;
-    while pos < bytes.len() {
-        if current == line_no {
-            return pos;
-        }
-        match bytes.get(pos) {
-            Some(&b'\n') => {
-                current += 1;
-                pos += 1;
-            }
-            Some(&b'\r') => {
-                current += 1;
-                pos += 1;
-                if matches!(bytes.get(pos), Some(&b'\n')) {
-                    pos += 1;
-                }
-            }
-            Some(_) => {
-                pos += 1;
-            }
-            None => break,
-        }
-    }
-    source.len()
-}
-
 /// The 0-based line number containing byte offset `at`, clamped so an
 /// out-of-range offset degrades to the last line rather than panicking.
 ///
 /// Counts every logical line terminator: `\n`, `\r\n` (one terminator), and
-/// bare `\r` (old-Mac). This matches the `str::lines()` / `split_inclusive`
-/// behaviour used by [`Suppressions::scan`] so suppression line numbers and
-/// finding line numbers agree regardless of the source's line-ending style.
-fn zero_based_line(source: &str, at: u32) -> usize {
+/// bare `\r` (old-Mac). [`Suppressions::scan`] keys each directive by this
+/// same count, so suppression line numbers and finding line numbers agree
+/// regardless of the source's line-ending style.
+pub(crate) fn zero_based_line(source: &str, at: u32) -> usize {
     let at = (at as usize).min(source.len());
     let prefix = source.get(..at).unwrap_or("");
     let bytes = prefix.as_bytes();
@@ -1200,6 +1161,124 @@ mod tests {
                 .any(|f| f.rule == "unknown-suppression"),
             "a correctly-spelled suppression must not produce unknown-suppression, got {:?}",
             report.findings
+        );
+    }
+
+    // ── typed directive tests ─────────────────────────────────────────────────
+
+    /// `render`, an `adjacent-bools` site, under the comment line `directive`.
+    fn adjacent_bools_under(directive: &str) -> String {
+        format!(
+            "module Main exposing (render)\n\n{directive}\nrender : Bool -> Bool -> String\nrender a b =\n    \"x\"\n"
+        )
+    }
+
+    /// The findings of `rule` in a lint run over `src`.
+    fn findings_of(src: &str, rule: &str) -> Vec<Finding> {
+        let Ok(report) = run(&[module(src)], &LintConfig::default(), &crate::NeverCancel);
+        report
+            .findings
+            .into_iter()
+            .filter(|f| f.rule == rule)
+            .collect()
+    }
+
+    /// A rule named inside a reason is prose, never a suppression.
+    #[test]
+    fn a_reason_word_never_suppresses_a_rule() {
+        let src =
+            adjacent_bools_under("-- ipe-lint: allow prim-param — unlike adjacent-bools here");
+        assert_eq!(
+            findings_of(&src, "adjacent-bools").len(),
+            1,
+            "a rule named in a reason must not be suppressed"
+        );
+    }
+
+    /// Text after the list refuses the whole directive with exactly one finding.
+    #[test]
+    fn trailing_text_refuses_the_whole_directive() {
+        let src = adjacent_bools_under("-- ipe-lint: allow adjacent-bools — a URL path");
+        assert_eq!(
+            findings_of(&src, "adjacent-bools").len(),
+            1,
+            "a directive with trailing text must suppress nothing"
+        );
+        let refusals = findings_of(&src, "unknown-suppression");
+        assert_eq!(refusals.len(), 1, "one refusal per directive: {refusals:?}");
+        assert!(
+            refusals
+                .iter()
+                .all(|f| f.message.starts_with("text after the rule list")),
+            "the refusal names the trailing text: {refusals:?}"
+        );
+        let refused = refusals
+            .iter()
+            .filter_map(|f| src.get(f.span.lo as usize..f.span.hi as usize))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            refused,
+            ["-- ipe-lint: allow adjacent-bools — a URL path"],
+            "the refusal spans the whole comment"
+        );
+    }
+
+    /// A directive spelled inside a `{- -}` block comment is commented-out text.
+    #[test]
+    fn a_directive_in_a_block_comment_is_inert() {
+        let src = adjacent_bools_under("{- -- ipe-lint: allow adjacent-bools -}");
+        assert_eq!(
+            findings_of(&src, "adjacent-bools").len(),
+            1,
+            "a directive inside a block comment must suppress nothing"
+        );
+        assert!(
+            findings_of(&src, "unknown-suppression").is_empty(),
+            "a block comment is no directive to refuse"
+        );
+    }
+
+    /// A directive spelled inside a `{-| -}` doc comment is documentation text.
+    #[test]
+    fn a_directive_in_a_doc_comment_is_inert() {
+        let src = adjacent_bools_under("{-| -- ipe-lint: allow adjacent-bools -}");
+        assert_eq!(
+            findings_of(&src, "adjacent-bools").len(),
+            1,
+            "a directive inside a doc comment must suppress nothing"
+        );
+    }
+
+    /// One misspelled name refuses the whole list, reported once by that name.
+    #[test]
+    fn typo_refuses_whole_line() {
+        let src = adjacent_bools_under("-- ipe-lint: allow adjacent-bools, adjasent-bools");
+        assert_eq!(
+            findings_of(&src, "adjacent-bools").len(),
+            1,
+            "a list holding a typo must suppress nothing"
+        );
+        let refusals = findings_of(&src, "unknown-suppression");
+        assert_eq!(refusals.len(), 1, "one refusal per directive: {refusals:?}");
+        assert!(
+            refusals
+                .iter()
+                .all(|f| f.message.contains("`adjasent-bools`")),
+            "the refusal names the typo: {refusals:?}"
+        );
+    }
+
+    /// A well-formed comma list suppresses each rule it names.
+    #[test]
+    fn a_comma_list_suppresses_each_rule() {
+        let src = adjacent_bools_under("-- ipe-lint: allow prim-param, adjacent-bools");
+        assert!(
+            findings_of(&src, "adjacent-bools").is_empty(),
+            "a listed rule must be suppressed"
+        );
+        assert!(
+            findings_of(&src, "unknown-suppression").is_empty(),
+            "a well-formed list must not be refused"
         );
     }
 
