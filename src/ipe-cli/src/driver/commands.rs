@@ -22,7 +22,7 @@ use crate::output_dir::{EmitTarget, OutputArea, OutputRoot, OwnedDir, ProjectPat
 use crate::project_root::{
     AnalysisTarget, EntrySet, FileArg, ProjectRoot, ResolvedEntry, RootArg, SourceDir, WholeProject,
 };
-use crate::source_snapshot::{Limits, SnapshotModule, SourceOrigin, SourceSnapshot};
+use crate::source_snapshot::{Limits, SnapshotModule, SourceOrigin, SourceSnapshot, TestView};
 use crate::style::TerminalSafe;
 use crate::verb::{CommandName, DevVerb, ReleaseVerb, Umbrella, Verb};
 use crate::{
@@ -4777,9 +4777,8 @@ pub(super) fn entry_graphs(
                 WholeProject::ProgramsAndTests => {
                     if let Some(entry) = snapshot.project_test_entry() {
                         let view = SourceSnapshot::test_view(entry)?;
-                        let graph =
-                            graph_over(root, view.modules(), SourceDir::Tests, view.entry())?;
-                        graphs.push(keyed(SourceDir::Tests, view.entry(), graph));
+                        let graph = graph_over(root, view.modules(), TestView::DIR, view.entry())?;
+                        graphs.push(keyed(TestView::DIR, view.entry(), graph));
                     }
                 }
             }

@@ -410,6 +410,9 @@ pub struct TestView {
 }
 
 impl TestView {
+    /// The source directory every test program's entry lives in.
+    pub const DIR: SourceDir = SourceDir::Tests;
+
     /// The test program's entry module.
     #[must_use]
     pub const fn entry(&self) -> &ModulePath {
