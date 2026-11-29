@@ -3969,7 +3969,7 @@ fn generate(path: &Path, out: &Path, write_format: WriteFormat) -> Result<(), Cl
         };
         crate::screen::status(
             crate::screen::Stream::Stdout,
-            true,
+            crate::style::Outcome::Success,
             &crate::style::TerminalSafe::sanitize(&format!(
                 "control model: {}; capabilities: {caps}",
                 disclosure.control_model,
@@ -3979,7 +3979,7 @@ fn generate(path: &Path, out: &Path, write_format: WriteFormat) -> Result<(), Cl
 
     crate::screen::status(
         crate::screen::Stream::Stdout,
-        true,
+        crate::style::Outcome::Success,
         &crate::style::TerminalSafe::sanitize(&format!(
             "documented {} module{} to {}",
             docs.modules.len(),
@@ -11311,10 +11311,8 @@ mod terminal_tests {
         let p = &Palette::COLOR;
         [
             p.yellow,
-            p.bright_yellow,
             p.dim,
             p.green,
-            p.red,
             p.light_red,
             p.orange,
             p.white,

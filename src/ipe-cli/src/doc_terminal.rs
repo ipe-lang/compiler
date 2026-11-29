@@ -523,8 +523,9 @@ const fn token_colour(class: ipe_annotate::TokenClass, palette: &Palette) -> &'s
     use ipe_annotate::TokenClass;
     match class {
         TokenClass::Keyword => palette.orange,
-        TokenClass::Type | TokenClass::Constructor | TokenClass::Module => palette.yellow,
-        TokenClass::TypeVar => palette.bright_yellow,
+        TokenClass::Type | TokenClass::Constructor | TokenClass::Module | TokenClass::TypeVar => {
+            palette.yellow
+        }
         TokenClass::StringLit | TokenClass::Number => palette.green,
         TokenClass::Comment => palette.dim,
         TokenClass::Function | TokenClass::Kernel => palette.white,

@@ -8,7 +8,7 @@ exit: 0
   ipe release eject [<dir>]
 
   Arguments:
-    A project directory (default: the current directory).
+    [<dir>]  a project directory (default: the current directory)
 
   Options:
     --out <dir>        write the standalone project to <dir>, which must be absent or empty and outside out/, .ipe/ and any other ipe-owned tree (required)
