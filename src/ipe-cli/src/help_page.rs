@@ -224,6 +224,50 @@ fn set_once(slot: &mut &'static str, line: &'static str, defects: &mut Vec<PageD
     }
 }
 
+/// Parse one body `line` of the `heading` section into `text`, or report it.
+fn parse_section_line(
+    heading: &'static str,
+    line: &'static str,
+    shared: &[Opt],
+    text: &mut CommandText,
+    defects: &mut Vec<PageDefect>,
+) {
+    let trimmed = line.trim();
+    match heading {
+        h if h == arguments_heading() => match parse_item_line(line) {
+            Some(item) => text.arguments.push(item),
+            None => defects.push(PageDefect::MalformedArgument(line)),
+        },
+        h if h == subcommands_heading() => match parse_item_line(line) {
+            Some(item) => text.subcommands.push(item),
+            None => defects.push(PageDefect::MalformedSubcommand(line)),
+        },
+        h if h == notes_heading() => match parse_note_line(line) {
+            Some(note) => text.notes.push(note),
+            None => defects.push(PageDefect::MalformedNote(line)),
+        },
+        h if h == output_heading() => {
+            set_once(&mut text.output_desc, line, defects);
+        }
+        h if h == options_heading() => {
+            if let Some(key) = trimmed.strip_prefix("- @") {
+                match shared
+                    .iter()
+                    .find(|opt| shared_flag_key(opt.flag) == Some(key.trim()))
+                {
+                    Some(opt) => text.options.push(*opt),
+                    None => defects.push(PageDefect::UnknownSharedFlag(line)),
+                }
+            } else if let Some(opt) = parse_option_line(line) {
+                text.options.push(opt);
+            } else {
+                defects.push(PageDefect::MalformedOption(line));
+            }
+        }
+        _ => defects.push(PageDefect::StrayLine(line)),
+    }
+}
+
 /// Parse command `name`'s `page`: its text, plus every defect found. Total —
 /// never fails; a defect-free page is what the page tests require.
 #[must_use]
@@ -283,43 +327,10 @@ pub fn parse_command_page(name: &str, page: &'static str) -> (CommandText, Vec<P
         }
         match at {
             At::Lead => set_once(&mut text.summary, line, &mut defects),
-            At::Section(Some(heading)) if heading == arguments_heading() => {
-                match parse_item_line(line) {
-                    Some(item) => text.arguments.push(item),
-                    None => defects.push(PageDefect::MalformedArgument(line)),
-                }
+            At::Section(Some(heading)) => {
+                parse_section_line(heading, line, &shared, &mut text, &mut defects);
             }
-            At::Section(Some(heading)) if heading == subcommands_heading() => {
-                match parse_item_line(line) {
-                    Some(item) => text.subcommands.push(item),
-                    None => defects.push(PageDefect::MalformedSubcommand(line)),
-                }
-            }
-            At::Section(Some(heading)) if heading == notes_heading() => {
-                match parse_note_line(line) {
-                    Some(note) => text.notes.push(note),
-                    None => defects.push(PageDefect::MalformedNote(line)),
-                }
-            }
-            At::Section(Some(heading)) if heading == output_heading() => {
-                set_once(&mut text.output_desc, line, &mut defects);
-            }
-            At::Section(Some(heading)) if heading == options_heading() => {
-                if let Some(key) = trimmed.strip_prefix("- @") {
-                    match shared
-                        .iter()
-                        .find(|opt| shared_flag_key(opt.flag) == Some(key.trim()))
-                    {
-                        Some(opt) => text.options.push(*opt),
-                        None => defects.push(PageDefect::UnknownSharedFlag(line)),
-                    }
-                } else if let Some(opt) = parse_option_line(line) {
-                    text.options.push(opt);
-                } else {
-                    defects.push(PageDefect::MalformedOption(line));
-                }
-            }
-            At::Section(_) | At::Synopsis => defects.push(PageDefect::StrayLine(line)),
+            At::Section(None) | At::Synopsis => defects.push(PageDefect::StrayLine(line)),
         }
     }
 

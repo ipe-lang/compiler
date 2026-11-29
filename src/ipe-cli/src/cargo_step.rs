@@ -582,7 +582,10 @@ impl CargoBuild<'_> {
         let live = Mutex::new(Live::new(stderr, mode, self.output.verbosity(), self.what));
         let drained = run_to_exit(cmd, ARTIFACT_STREAM_CAP, wall, &live).map_err(io_err)?;
         let verdict = self.verdict(drained);
-        let outcome = verdict.as_ref().map(|_| ()).map_err(|e| e.fault());
+        let outcome = verdict
+            .as_ref()
+            .map(|_| ())
+            .map_err(super::driver::driver_error::CliError::fault);
         live.into_inner()
             .unwrap_or_else(PoisonError::into_inner)
             .finish(outcome);
