@@ -15,6 +15,10 @@
 # With no argument, builds the `ipe` binary with cargo and uses it.
 set -euo pipefail
 
+# shellcheck source-path=SCRIPTDIR source=lib/pinned-toolchain.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/pinned-toolchain.sh"
+pin_rust_toolchain || exit 2
+
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 serializer_dir="$repo_root/examples/shapes/script/markdown-parity"
 snapshot="$repo_root/src/ipe-docs/src/markdown/parity/snapshot.txt"

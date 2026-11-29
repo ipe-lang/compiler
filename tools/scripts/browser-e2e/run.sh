@@ -27,6 +27,10 @@
 # from the repo root where scripts/ipe-index wakeup auto-discovers it).
 set -euo pipefail
 
+# shellcheck source-path=SCRIPTDIR source=../lib/pinned-toolchain.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../lib/pinned-toolchain.sh"
+pin_rust_toolchain || exit 2
+
 REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 SPEC_DIR="$(cd "$(dirname "$0")" && pwd)"
 GEO_PORT="${1:-18080}"

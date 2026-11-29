@@ -24,6 +24,10 @@
 # Usage:  IPE=/path/to/ipe [IPE_RUNTIME_DIR=…] tools/scripts/perf/bench.sh [--json]
 set -uo pipefail
 
+# shellcheck source-path=SCRIPTDIR source=../lib/pinned-toolchain.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../lib/pinned-toolchain.sh" || exit 2
+pin_rust_toolchain || exit 2
+
 IPE="${IPE:-ipe}"
 JSON=0; [ "${1:-}" = "--json" ] && JSON=1
 
