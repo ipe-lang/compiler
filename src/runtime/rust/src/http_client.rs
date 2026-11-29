@@ -567,8 +567,8 @@ where
     };
     let body = match read_body_capped::<E>(resp).await {
         IpeResult::Ok(bytes) => match text_body(bytes) {
-            IpeResult::Ok(text) => text,
-            IpeResult::Err(e) => return IpeResult::Err(e),
+            Ok(text) => text,
+            Err(refused) => return IpeResult::Err(refused),
         },
         IpeResult::Err(e) => return IpeResult::Err(e),
     };
@@ -687,11 +687,9 @@ async fn read_body_within<E: From<String> + FromLimitExceeded + Send + 'static>(
     not(target_arch = "wasm32"),
     all(target_arch = "wasm32", feature = "wasm-client")
 ))]
-fn text_body<E: FromDecodeFailure>(bytes: Vec<u8>) -> IpeResult<E, String> {
-    match crate::string::foreign_text(crate::string::ForeignText::ResponseBody, bytes) {
-        Ok(text) => IpeResult::Ok(text),
-        Err(refused) => IpeResult::Err(refused.into_error()),
-    }
+fn text_body<E: FromDecodeFailure>(bytes: Vec<u8>) -> Result<String, E> {
+    crate::string::foreign_text(crate::string::ForeignText::ResponseBody, bytes)
+        .map_err(crate::string::NotUtf8::into_error)
 }
 
 /// Http.get : Url -> Task Error HttpResponse
@@ -1062,11 +1060,8 @@ async fn do_fetch<
         Ok(cap) => cap,
         Err(refusal) => return IpeResult::Err(FetchFailure::BodyCeiling(refusal).into_error()),
     };
-    let body = match read_wasm_body_capped(&resp, cap).await {
-        Ok(bytes) => match text_body(bytes) {
-            IpeResult::Ok(text) => text,
-            IpeResult::Err(e) => return IpeResult::Err(e),
-        },
+    let body = match read_wasm_body_capped(&resp, cap).await.and_then(text_body) {
+        Ok(text) => text,
         Err(body_refusal) => return IpeResult::Err(body_refusal),
     };
 
@@ -2079,7 +2074,10 @@ mod tests {
                 .expect("client builds");
             match client.get(format!("http://{addr}/")).send().await {
                 Ok(resp) => match super::super::read_body_within(resp, cap).await {
-                    crate::IpeResult::Ok(bytes) => super::super::text_body(bytes),
+                    crate::IpeResult::Ok(bytes) => match super::super::text_body(bytes) {
+                        Ok(text) => crate::IpeResult::Ok(text),
+                        Err(refused) => crate::IpeResult::Err(refused),
+                    },
                     crate::IpeResult::Err(e) => crate::IpeResult::Err(e),
                 },
                 Err(e) => crate::IpeResult::Err(super::super::redacted_transport_error(e)),

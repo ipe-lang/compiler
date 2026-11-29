@@ -2430,9 +2430,7 @@ mod foreign {
                 .tail
                 .get(..usize::from(self.tail_len))
                 .unwrap_or_default();
-            let mut joined = Vec::with_capacity(held.len().saturating_add(chunk.len()));
-            joined.extend_from_slice(held);
-            joined.extend_from_slice(chunk);
+            let joined: Vec<u8> = held.iter().chain(chunk).copied().collect();
             self.tail_len = 0;
             let (mut bytes, valid) = match String::from_utf8(joined) {
                 Ok(text) => {
@@ -2486,6 +2484,7 @@ mod foreign {
     }
 
     #[cfg(test)]
+    #[cfg(not(target_arch = "wasm32"))]
     mod tests {
         use super::*;
         use crate::error::{IpeError, IpeErrorKind};

@@ -30,9 +30,12 @@ Four knots.
   auth error or diagnostic from a failed send carries the plaintext.
 - **A provider's refusal is its status, never its body.** A provider that
   answers with an error status fails the send with that status alone; its
-  response body, which can echo the message, never reaches the error. A success
-  reply that is not JSON fails with `Decode` rather than passing as an empty
-  answer.
+  response body, which can echo the message, never reaches the error. The kind
+  says whether a retry can help: a rejected credential (401, 403) is
+  `PermissionDenied`, a busy or failing provider (408, 429, 5xx) is
+  `Unavailable`, and any other refused request is `InvalidInput`. An SMTP
+  server's refusal is likewise its reply code alone. A success reply that is
+  not JSON fails with `Decode` rather than passing as an empty answer.
 
 ## The shape
 
