@@ -56,7 +56,9 @@ cross-link where topics meet.
   sequenced and recovered).
 - **Text and binary** — [Regular expressions](regex.md), [Text
   encodings](encoding.md) (base64/URL/hex), [Bytes](bytes.md) (raw octets),
-  [Compression](compression.md) (gzip/zstd over bytes).
+  [Compression](compression.md) (gzip/zstd over bytes), [Binary
+  formats](binary-formats.md) (bounded, deterministic walkers for a
+  binary-format package).
 - **Serialization** — [Codec](codec.md) (one bidirectional codec for JSON and
   storage; the round-trip law by construction), [Database codecs](db-codec.md)
   (that one codec as a database row and back).
