@@ -2297,9 +2297,11 @@ enum WatchStoreRefusal {
 impl std::fmt::Display for WatchStoreRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NonUnicodeDir => f.write_str(
+            Self::NonUnicodeDir => write!(
+                f,
                 "the dev session store lives in the output directory, whose path is not valid \
-                 Unicode; move the project to a Unicode path, or set IPE_WEB_STORE yourself",
+                 Unicode; move the project to a Unicode path, or set {} yourself",
+                ipe_runtime_rust::env_registry::web::WEB_STORE.name()
             ),
         }
     }
