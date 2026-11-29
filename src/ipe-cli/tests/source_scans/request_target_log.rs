@@ -19,7 +19,10 @@
 //!   parsed strict URL, a client-supplied field of a request binding, or a
 //!   binding whose type holds one of [`REQUEST_TYPES`] or an extractor of
 //!   [`GENERIC_EXTRACTORS`] anywhere: behind a reference, in a tuple, slice
-//!   or array, or as a type argument (`Option<Extension<StrictUrl>>`).
+//!   or array, or as a type argument (`Option<Extension<StrictUrl>>`), or a
+//!   `self` or `Self` binding in an impl of a request type. A whole request
+//!   held is request data, so a function that holds one and calls a sink is
+//!   refused whether it reads a field or hands the request on unread.
 //! - `RouteLabel`'s route constructors ([`LABEL_CTORS`]) are called only by
 //!   the functions [`LABEL_BUILDERS`] pins, each with its call count; every
 //!   constructor is crate-private, and `RouteLabel` gains no constructor and
@@ -101,8 +104,17 @@ const REQUEST_FIELDS: &[&str] = &[
     "remoteAddr",
 ];
 
-/// The types a binding of which holds request data, whatever its name.
+/// The types a binding of which holds request data, whatever its name: the
+/// served request whole (`Request`, `ServerRequest`, `Ipe.Web`'s `WebReq`),
+/// its head, headers and target, and the request path parsed from it.
 const REQUEST_TYPES: &[&str] = &[
+    "Request",
+    "ServerRequest",
+    "WebReq",
+    "RequestHeaders",
+    "RequestPath",
+    "DecodedPath",
+    "EnterRequest",
     "HeaderMap",
     "Parts",
     "TypedHeader",
@@ -503,6 +515,14 @@ impl Scan {
         self.scopes.pop();
     }
 
+    /// Whether the innermost enclosing impl is of a request type, so its
+    /// `self` holds request data.
+    fn in_request_impl(&self) -> bool {
+        self.impls
+            .last()
+            .is_some_and(|i| REQUEST_TYPES.contains(&i.as_str()))
+    }
+
     /// Whether the qualifier `name` names `RouteLabel`, through an alias or
     /// as `Self` inside `RouteLabel`'s own impl.
     fn names_route_label(&self, name: &str) -> bool {
@@ -687,6 +707,9 @@ impl<'ast> Visit<'ast> for Scan {
 
     fn visit_impl_item_fn(&mut self, item: &'ast ImplItemFn) {
         self.enter_fn(item.sig.ident.to_string());
+        if item.sig.receiver().is_some() && self.in_request_impl() {
+            self.here().reads.insert("a receiver of a request type");
+        }
         visit::visit_impl_item_fn(self, item);
         self.leave_fn();
     }
@@ -727,7 +750,9 @@ impl<'ast> Visit<'ast> for Scan {
     }
 
     fn visit_pat_type(&mut self, pat: &'ast syn::PatType) {
-        if is_request_type(&pat.ty) {
+        if is_request_type(&pat.ty)
+            || (type_head(&pat.ty).is_some_and(|t| t == "Self") && self.in_request_impl())
+        {
             self.here().reads.insert("a binding of a request type");
         }
         visit::visit_pat_type(self, pat);
@@ -1276,6 +1301,61 @@ fn a_binding_of_a_request_type_beside_a_sink_is_refused() {
 }
 
 #[test]
+fn a_whole_request_binding_beside_a_sink_is_refused() {
+    for param in [
+        "req: axum::extract::Request",
+        "request: &mut Request<Body>",
+        "incoming: http::Request<axum::body::Body>",
+        "sr: ServerRequest",
+        "held: &crate::server::ServerRequest",
+        "w: WebReq",
+        "w: &crate::dom::req::WebReq",
+        "h: RequestHeaders",
+        "p: &RequestPath",
+        "p: &route::DecodedPath",
+        "entry: EnterRequest",
+        "pending: Option<Box<ServerRequest>>",
+        "pair: (u64, WebReq)",
+    ] {
+        let src = format!("fn handle({param}) {{ record_log(\"info\", \"fixed\"); }}");
+        assert_eq!(fixture(&src), ["fixture.rs::handle"], "`{param}`");
+    }
+    let closure = r#"fn serve() { let svc = move |req: Request| { forward(req); emit_runtime_log("http", "fixed"); }; }"#;
+    assert_eq!(fixture(closure), ["fixture.rs::serve"]);
+}
+
+#[test]
+fn a_method_of_a_request_type_that_calls_a_sink_is_refused() {
+    for src in [
+        r#"impl ServerRequest { fn note(&self) { record_log("info", "fixed"); } }"#,
+        r#"impl WebReq { fn merge(other: &Self) { record_log("info", "fixed"); } }"#,
+        r#"impl Request { fn trace(self) { emit_runtime_log("http", "fixed"); } }"#,
+    ] {
+        assert_eq!(fixture(src).len(), 1, "{src}");
+    }
+    let own = r#"impl Config { fn note(&self) { record_log("info", "fixed"); } }"#;
+    assert!(fixture(own).is_empty());
+}
+
+#[test]
+fn a_type_named_like_a_request_type_is_no_request_read() {
+    for param in [
+        "id: RequestId",
+        "out: &HttpRequest",
+        "bridged: BridgeRequest",
+        "streams: &RequestStreams",
+        "auth: RequestAuthority<'_>",
+        "cfg: ServerRequestLimits",
+        "reqs: WebReqs",
+        "builder: RequestBuilder",
+        "path: &DecodedPathRefusal",
+    ] {
+        let src = format!("fn handle({param}) {{ record_log(\"io\", \"fixed\"); }}");
+        assert!(fixture(&src).is_empty(), "`{param}`");
+    }
+}
+
+#[test]
 fn a_std_path_or_a_query_builder_binding_is_no_request_read() {
     for param in [
         "dir: &Path",
@@ -1459,7 +1539,7 @@ fn a_read_or_a_sink_alone_is_admitted() {
 fn reads(req: Request) -> bool { req.uri().path() == "/" }
 fn logs(route: &RouteLabel) { emit_runtime_log("http", &route.to_string()); }
 fn other_paths(cfg: Config) { emit_runtime_log("io", &cfg.path); }
-fn method_only(req: Request) { record_log("info", &req.method); }
+fn method_only(method: &str) { record_log("info", logged_method(method)); }
 "#;
     assert!(fixture(src).is_empty());
 }
