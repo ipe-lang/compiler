@@ -165,7 +165,11 @@ async fn open_spill_pool(path: &str) -> Result<SqlitePool, SpillOpenError> {
         .map_err(SpillOpenError::Connect)?
         .into_pool();
     require_wal(&pool).await?;
-    crate::db::own_pool(crate::db::PoolRole::TelemetrySpill, &pool);
+    crate::db::own_pool(
+        crate::db::PoolRole::TelemetrySpill,
+        &pool,
+        crate::db::TELEMETRY_SPILL_POOLS,
+    );
     Ok(pool)
 }
 

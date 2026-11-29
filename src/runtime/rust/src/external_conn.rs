@@ -25,12 +25,17 @@
 //! Each `open` yields its OWN pool (bounded, never a process-wide URL-keyed cache
 //! that could alias two callers' credentials). An unreachable / mis-authed host is
 //! a typed `Err` that leaks no credential — the connect error is built
-//! structurally, never echoing the URL or the `Secret` password. `close` is total
+//! structurally, never echoing the URL or the `Secret` password. Each pool is a
+//! [`HeldPool`]: the shutdown reaches it weakly and closes it while it lives, and
+//! an `open` past `IPE_DB_MAX_POOLS` live connections is refused. `close` is total
 //! and idempotent; a dropped `Connection` drops its pool via sqlx's own `Drop`.
 
 use super::IpeResult;
 use crate::core::{IpeTask, ok_res};
-use crate::db::{DbConnectError, DbEngine, VettedPool, connect_refusal, driver_error, dsn_db_url};
+use crate::db::{
+    DbConnectError, DbEngine, HeldPool, VettedPool, connect_refusal, driver_error, dsn_db_url,
+    process_pools, refuse_unowned,
+};
 use crate::dsn::{Dsn, DsnDriver};
 
 /// A live external database connection: an independent pool of the dialect the
@@ -42,9 +47,9 @@ use crate::dsn::{Dsn, DsnDriver};
 #[derive(Clone)]
 pub enum ExternalConnection {
     /// A Postgres pool dialed from a networked `Dsn`.
-    Postgres(sqlx::postgres::PgPool),
+    Postgres(HeldPool<sqlx::Postgres>),
     /// A Sqlite pool opened from a file-backed `Dsn`.
-    Sqlite(sqlx::sqlite::SqlitePool),
+    Sqlite(HeldPool<sqlx::Sqlite>),
 }
 
 crate::stringify::show_row!("Connection", Internals, [] ExternalConnection, |_| "<Ipe.Db.Connection>".to_owned());
@@ -97,26 +102,55 @@ const fn dsn_engine(driver: DsnDriver) -> DbEngine {
 /// host, an unreachable host, a refused connection, a bad password, a TLS
 /// failure, or an engine below its version floor all surface as a typed `Err`
 /// that carries no credential. The pool is independent (never a shared
-/// URL-keyed cache) and bounded.
+/// URL-keyed cache) and bounded, and owned by the shutdown before it is
+/// returned: one past `IPE_DB_MAX_POOLS` live connections is closed and refused.
 async fn open_external<E: Send + From<String> + crate::FromIpeError + 'static>(
     dsn: Dsn,
 ) -> IpeResult<E, ExternalConnection> {
     let engine = dsn_engine(dsn.driver());
+    let ceiling: usize = match crate::system::DB_POOLS_CEILING.read() {
+        Ok(ceiling) => ceiling,
+        Err(refused) => {
+            return IpeResult::Err(E::from_ipe_error(crate::IpeError::invalid_input(
+                refused.to_string(),
+            )));
+        }
+    };
     let url = match dsn_db_url(&dsn).await {
         Ok(url) => url,
         Err(refused) => return IpeResult::Err(connect_err(engine, &refused)),
     };
     match dsn.driver() {
         DsnDriver::Postgres => {
-            match VettedPool::<sqlx::Postgres>::connect(&url, EXTERNAL_POOL_MAX_CONNECTIONS).await {
-                Ok(vetted) => ok_res(ExternalConnection::Postgres(vetted.into_pool())),
-                Err(refused) => IpeResult::Err(connect_err(engine, &refused)),
+            let pool =
+                match VettedPool::<sqlx::Postgres>::connect(&url, EXTERNAL_POOL_MAX_CONNECTIONS)
+                    .await
+                {
+                    Ok(vetted) => vetted.into_pool(),
+                    Err(refused) => return IpeResult::Err(connect_err(engine, &refused)),
+                };
+            match HeldPool::own_in(pool, process_pools(), ceiling) {
+                Ok(held) => ok_res(ExternalConnection::Postgres(held)),
+                Err((refused, pool)) => {
+                    IpeResult::Err(connect_err(engine, &refuse_unowned(pool, refused).await))
+                }
             }
         }
         DsnDriver::Sqlite => {
-            match VettedPool::<sqlx::Sqlite>::connect(&url, EXTERNAL_POOL_MAX_CONNECTIONS).await {
-                Ok(vetted) => ok_res(ExternalConnection::Sqlite(vetted.into_pool())),
-                Err(refused) => IpeResult::Err(connect_err(engine, &refused)),
+            let pool = match VettedPool::<sqlx::Sqlite>::connect(
+                &url,
+                EXTERNAL_POOL_MAX_CONNECTIONS,
+            )
+            .await
+            {
+                Ok(vetted) => vetted.into_pool(),
+                Err(refused) => return IpeResult::Err(connect_err(engine, &refused)),
+            };
+            match HeldPool::own_in(pool, process_pools(), ceiling) {
+                Ok(held) => ok_res(ExternalConnection::Sqlite(held)),
+                Err((refused, pool)) => {
+                    IpeResult::Err(connect_err(engine, &refuse_unowned(pool, refused).await))
+                }
             }
         }
     }
@@ -139,8 +173,8 @@ pub fn db_conn_open<E: Send + From<String> + crate::FromIpeError + 'static>(
 pub fn db_conn_close<E: Send + From<String> + 'static>(conn: ExternalConnection) -> IpeTask<E, ()> {
     Box::pin(async move {
         match conn {
-            ExternalConnection::Postgres(pool) => pool.close().await,
-            ExternalConnection::Sqlite(pool) => pool.close().await,
+            ExternalConnection::Postgres(held) => held.pool().close().await,
+            ExternalConnection::Sqlite(held) => held.pool().close().await,
         }
         ok_res(())
     })
@@ -161,15 +195,15 @@ pub fn db_conn_unsafe_exec_raw_on<E: Send + From<String> + crate::FromIpeError +
         // Each dialect's `execute` yields a distinct `QueryResult`; reduce each to
         // the shared `u64` rows-affected in-arm so the match unifies on one type.
         let affected: Result<u64, (DbEngine, sqlx::Error)> = match &conn {
-            ExternalConnection::Postgres(pool) => {
+            ExternalConnection::Postgres(held) => {
                 sqlx::query(super::sql_text::program_authored(sql))
-                    .execute(pool)
+                    .execute(held.pool())
                     .await
                     .map(|d| d.rows_affected())
                     .map_err(|e| (DbEngine::Postgres, e))
             }
-            ExternalConnection::Sqlite(pool) => sqlx::query(super::sql_text::program_authored(sql))
-                .execute(pool)
+            ExternalConnection::Sqlite(held) => sqlx::query(super::sql_text::program_authored(sql))
+                .execute(held.pool())
                 .await
                 .map(|d| d.rows_affected())
                 .map_err(|e| (DbEngine::Sqlite, e)),
@@ -186,9 +220,130 @@ pub fn db_conn_unsafe_exec_raw_on<E: Send + From<String> + crate::FromIpeError +
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::{OwnedPoolRefusal, OwnedPools, PoolRole};
     use crate::dsn::dsn_parse;
     use crate::ssrf::VettedDial;
     use crate::{IpeDbFailure, IpeError, IpeErrorDetails, IpeErrorKind, IpeMaybe};
+
+    /// A one-connection in-memory SQLite pool.
+    async fn memory_pool() -> Option<sqlx::sqlite::SqlitePool> {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await;
+        assert!(pool.is_ok(), "{:?}", pool.as_ref().err());
+        pool.ok()
+    }
+
+    /// A held external SQLite pool is closed by `close_all` and its WAL checkpointed away.
+    #[tokio::test]
+    async fn a_held_external_sqlite_pool_closes_at_close_all_without_a_wal_sidecar() {
+        let mut path = crate::scratch_core::test_private_root();
+        path.push(format!("ipe_external_held_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        let wal = std::path::PathBuf::from(wal);
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect_with(options)
+            .await;
+        assert!(pool.is_ok(), "{:?}", pool.as_ref().err());
+        let Ok(pool) = pool else {
+            return;
+        };
+        let registry = OwnedPools::new();
+        let owned = HeldPool::own_in(pool, &registry, 1);
+        assert!(owned.is_ok(), "an empty registry holds the pool");
+        let Ok(held) = owned else {
+            return;
+        };
+        for sql in [
+            "CREATE TABLE t (k TEXT)",
+            "INSERT INTO t (k) VALUES ('kept')",
+        ] {
+            let wrote = sqlx::query(sql).execute(held.pool()).await;
+            assert!(wrote.is_ok(), "{wrote:?}");
+        }
+        assert!(wal.exists(), "a WAL write leaves its sidecar open");
+        registry.close_all(std::time::Duration::from_secs(10)).await;
+        assert!(held.pool().is_closed(), "close_all closes the held pool");
+        assert!(!wal.exists(), "the held pool's close checkpointed the WAL");
+        drop(held);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A dropped connection's pool leaves the registry and frees its slot.
+    #[tokio::test]
+    async fn a_dropped_external_connection_leaves_the_registry() {
+        let registry = OwnedPools::new();
+        let Some(pool) = memory_pool().await else {
+            return;
+        };
+        let owned = HeldPool::own_in(pool, &registry, 1);
+        assert!(owned.is_ok(), "an empty registry holds the pool");
+        let Ok(held) = owned else {
+            return;
+        };
+        let conn = ExternalConnection::Sqlite(held);
+        let copy = conn.clone();
+        assert_eq!(registry.open_in(PoolRole::External), 1);
+        drop(conn);
+        assert_eq!(
+            registry.open_in(PoolRole::External),
+            1,
+            "a clone still holds it"
+        );
+        drop(copy);
+        assert_eq!(registry.open_in(PoolRole::External), 0);
+        let Some(next) = memory_pool().await else {
+            return;
+        };
+        assert!(
+            HeldPool::own_in(next, &registry, 1).is_ok(),
+            "the dropped pool's slot is free"
+        );
+    }
+
+    /// An external pool past the ceiling is refused and closed.
+    #[tokio::test]
+    async fn an_external_pool_past_the_ceiling_is_refused() {
+        let registry = OwnedPools::new();
+        let (Some(first), Some(second)) = (memory_pool().await, memory_pool().await) else {
+            return;
+        };
+        let held = HeldPool::own_in(first, &registry, 1);
+        assert!(held.is_ok(), "an empty registry holds the pool");
+        let refused = HeldPool::own_in(second, &registry, 1);
+        assert!(
+            matches!(
+                &refused,
+                Err((
+                    OwnedPoolRefusal::Full {
+                        role: PoolRole::External,
+                        ceiling: 1
+                    },
+                    _
+                ))
+            ),
+            "the second pool is refused"
+        );
+        let Err((refused, pool)) = refused else {
+            return;
+        };
+        let unowned = refuse_unowned(pool.clone(), refused).await;
+        assert!(pool.is_closed(), "the refused pool is closed");
+        let shown: IpeError = connect_err(DbEngine::Sqlite, &unowned);
+        assert!(
+            matches!(&shown, IpeError::Error(IpeErrorKind::LimitExceeded, info)
+                if info.message.contains("IPE_DB_MAX_POOLS")),
+            "{shown:?}"
+        );
+    }
 
     /// A failed raw statement on an external connection is classified like any
     /// other driver failure; a statement that succeeds is the control.
@@ -202,7 +357,12 @@ mod tests {
         let Ok(pool) = pool else {
             return;
         };
-        let conn = ExternalConnection::Sqlite(pool);
+        let owned = HeldPool::own_in(pool, &OwnedPools::new(), 1);
+        assert!(owned.is_ok(), "an empty registry holds the pool");
+        let Ok(held) = owned else {
+            return;
+        };
+        let conn = ExternalConnection::Sqlite(held);
         let run = |sql: &str| db_conn_unsafe_exec_raw_on::<IpeError>(conn.clone(), sql.to_owned());
         assert_eq!(
             run("CREATE TABLE t (k TEXT UNIQUE)").await,

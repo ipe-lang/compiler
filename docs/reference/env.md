@@ -117,8 +117,8 @@ Every `IPE_*` variable the runtime, CLI, and compiler read. The table is grouped
 
 | Variable | Default | Effect | Class |
 |----------|---------|--------|-------|
-| `IPE_DB_MAX_CONNECTIONS` | 10 | Maximum connections per database pool. Raise for high-concurrency workloads; lower to reduce database load. | `Tunable` |
-| `IPE_DB_MAX_POOLS` | 4 | Maximum number of distinct database pools (one per unique connection string). Raise if your app connects to many distinct databases. | `Tunable` |
+| `IPE_DB_MAX_CONNECTIONS` | 16 | Maximum connections per database pool, a positive decimal count. Raise for high-concurrency workloads; lower to reduce database load. | `Tunable` |
+| `IPE_DB_MAX_POOLS` | 32 | Maximum open database pools of one kind, a positive decimal count: it bounds the cached `Db` pools (one per connection target) and, separately, the live `Ipe.Db.Connection` pools. A connect that would open one more is refused with a `LimitExceeded` error. | `Tunable` |
 | `IPE_DB_OP` | unset | Database CLI op mode. Set to `migrate` to run pending migrations and exit. Intended for container entrypoints and deployment pipelines. | `Tunable` |
 
 ## Doc

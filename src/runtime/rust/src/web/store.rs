@@ -1654,6 +1654,9 @@ impl StoreOpenError {
                 // A configured file name that is no local file name is the
                 // operator's to fix.
                 DbConnectError::InvalidLocation(_) => true,
+                // A pool the shutdown could not own was closed: memory would
+                // only hide the ceiling it reached.
+                DbConnectError::Unowned(_) => true,
                 DbConnectError::Unreachable(_) | DbConnectError::VersionUnreadable(_) => false,
             },
             #[cfg(feature = "db")]
@@ -1784,7 +1787,11 @@ impl<Model, Msg> SqliteStore<Model, Msg> {
         }
         .await
         .map_err(|e| StoreOpenError::Schema(Self::failure(&e)))?;
-        crate::db::own_pool(crate::db::PoolRole::SessionStore, &pool);
+        crate::db::own_pool(
+            crate::db::PoolRole::SessionStore,
+            &pool,
+            crate::db::SESSION_STORE_POOLS,
+        );
         Ok(SqliteStore {
             pool,
             mem_cache: RwLock::new(HashMap::new()),
@@ -2054,7 +2061,11 @@ impl<Model, Msg> PostgresStore<Model, Msg> {
         }
         .await
         .map_err(|e| StoreOpenError::Schema(Self::failure(&e)))?;
-        crate::db::own_pool(crate::db::PoolRole::SessionStore, &pool);
+        crate::db::own_pool(
+            crate::db::PoolRole::SessionStore,
+            &pool,
+            crate::db::SESSION_STORE_POOLS,
+        );
         Ok(PostgresStore {
             pool,
             mem_cache: RwLock::new(HashMap::new()),
