@@ -3672,12 +3672,12 @@ mod tests {
     use super::{
         AppearanceRoute, BuildAccel, ChildSurface, Command, Duration, FallbackNote,
         OrchestratorEvent, RESOLVE_RETRY_DELAY, RebuildTimings, UpstreamRoute, WatchRole,
-        app_status_port, apply_build_accel_env, child_env, choose_build_accel,
+        WatchStoreRefusal, app_status_port, apply_build_accel_env, child_env, choose_build_accel,
         compile_failed_frame, dir_has_dep_rlib, emitted_binds_http, entry_shape, env_flag_on,
         first_error_line, mint_hot_token, mpsc, prove_green_crate, push_control_appearance,
         resolve_project_sources, schedule_resolve_retry, send_control_frame, stop_first_upstream,
         strip_ansi, surface_after, watch_emit_settings, watch_line, watch_runtime_dep,
-        watch_status_body,
+        watch_status_body, watch_store_path,
     };
     #[cfg(unix)]
     use super::{
