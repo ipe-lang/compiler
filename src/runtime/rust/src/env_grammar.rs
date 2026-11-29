@@ -35,6 +35,10 @@ pub enum Grammar {
     HostNames,
     /// A credential: any non-empty Unicode text, never shown in a refusal.
     Secret,
+    /// Free-form text — a path or URL the registry does not parse further —
+    /// any Unicode value, explicitly-empty included; the one grammar never
+    /// refused for its content, only for non-Unicode bytes.
+    Text,
     /// A name no longer read; setting it is refused.
     Retired {
         /// The variable that replaced it, if any.
@@ -60,6 +64,7 @@ impl Grammar {
                 "a comma-separated list of DNS names or dot-prefixed DNS suffixes".to_owned()
             }
             Self::Secret => "a non-empty value".to_owned(),
+            Self::Text => "any Unicode text".to_owned(),
             Self::Retired { use_instead } => use_instead.map_or_else(
                 || "unset (it is no longer read)".to_owned(),
                 |name| format!("unset (it is no longer read; use {name})"),
@@ -90,6 +95,15 @@ impl Grammar {
             Self::Ceiling(ceiling) => ceiling.parse(raw).map(drop).map_err(EnvRefusal::Ceiling),
             Self::HostNames => host_names(name, raw).map(drop),
             Self::Secret => judge(name, self, class, raw, |_| Some(())).map(drop),
+            Self::Text => match raw {
+                Err(std::env::VarError::NotPresent) | Ok(_) => Ok(()),
+                Err(std::env::VarError::NotUnicode(os)) => Err(EnvRefusal::NotUnicode {
+                    name,
+                    grammar: self,
+                    class,
+                    shown: Shown::of(class, os.as_encoded_bytes()),
+                }),
+            },
             Self::Retired { use_instead } => match raw {
                 Err(std::env::VarError::NotPresent) => Ok(()),
                 Ok(_) | Err(std::env::VarError::NotUnicode(_)) => {

@@ -1,6 +1,9 @@
-//! The `Ipe.Web` listener's port and session-count variables.
+//! The `Ipe.Web` listener's port, session-count and session-store variables.
 
-use super::{CeilingKey, DefaultValue, Doc, EnvEntry, Feature, Lifetime, PortKey, Subsystem};
+use super::{
+    CeilingKey, ChoiceKey, DefaultValue, Doc, EnvEntry, Feature, Lifetime, PortKey, Subsystem,
+    TextKey,
+};
 use crate::env_grammar::Class;
 use crate::system::{EnvCeiling, ZeroCeiling};
 
@@ -50,8 +53,62 @@ pub const MAX_SESSIONS: CeilingKey = CeilingKey::new(
     },
 );
 
+/// Every `IPE_WEB_STORE` value [`crate::web::store`] accepts, as the one set
+/// both it and [`WEB_STORE`] forward — never a second, hand-synced copy.
+pub const STORE_KINDS: &[&str] = &["memory", "file", "sqlite", "postgres", "redis"];
+
+/// The operator's session-store backend for an `Ipe.Web` app.
+pub const WEB_STORE: ChoiceKey = ChoiceKey::new(
+    "IPE_WEB_STORE",
+    STORE_KINDS,
+    DefaultValue::Text("memory"),
+    Doc {
+        class: Class::Tunable,
+        feature: Feature::Web,
+        lifetime: Lifetime::Startup,
+        subsystem: Subsystem::Web,
+        purpose: "Session-store backend for the web server: `memory` (per-process, lost \
+                  on restart), `file` (persisted to `IPE_WEB_STORE_PATH`, no database \
+                  dependency), or `sqlite`/`postgres`/`redis` (persisted, require the \
+                  `db` or `redis_store` feature). `ipe dev watch` selects `file` so a \
+                  rebuild preserves live sessions even for a plain web app. A persisted \
+                  session survives a restart or a rolling restart even across a \
+                  purely-additive `Model` change (a new field added, none removed or \
+                  retyped): old state is kept and each new field takes its `init` \
+                  value; any non-additive change resets the session to a fresh `init`. \
+                  Requesting a backend the build lacks the feature for is a fail-closed \
+                  startup error, not a silent downgrade — build with the feature or set \
+                  `IPE_WEB_STORE=file|memory`; any other value, empty included, refuses \
+                  startup too. A page request that cannot persist its new session is \
+                  refused with 503; an existing session whose checkpoint fails stays \
+                  live and is not evicted until a checkpoint lands.",
+    },
+);
+
+/// The path or URL [`WEB_STORE`]'s `file`, `sqlite`, `postgres` or `redis`
+/// backend opens.
+pub const WEB_STORE_PATH: TextKey = TextKey::new(
+    "IPE_WEB_STORE_PATH",
+    DefaultValue::Text("unset (temp file)"),
+    Doc {
+        class: Class::Tunable,
+        feature: Feature::Web,
+        lifetime: Lifetime::Startup,
+        subsystem: Subsystem::Web,
+        purpose: "Filesystem path or connection URL for the `file`, `sqlite`, \
+                  `postgres` or `redis` session store `IPE_WEB_STORE` selects; ignored \
+                  when `IPE_WEB_STORE` is `memory`. Unset or empty uses a per-process \
+                  temporary file for `file`/`sqlite`.",
+    },
+);
+
 /// This subsystem's entries.
-pub const ENTRIES: &[EnvEntry] = &[WEB_PORT.entry(), MAX_SESSIONS.entry()];
+pub const ENTRIES: &[EnvEntry] = &[
+    WEB_PORT.entry(),
+    MAX_SESSIONS.entry(),
+    WEB_STORE.entry(),
+    WEB_STORE_PATH.entry(),
+];
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
