@@ -23,7 +23,16 @@ Scaffold a new Ipê project.
 ipe init [<directory>] [<shape>] [<runtime>]
 ```
 
-**Arguments:** directory: where to scaffold (`.` or omitted → the current directory). shape: script | tui | cli | server | web | worker (default web) — picks the template. runtime (web only): `client` for the self-contained client; omit it for served (the default, never written) — seeds the declared delivery set (`ships`) and the delivery the next steps build. Host and target are delivery choices, chosen later at build/release. On a TTY an omitted positional is prompted; a re-run reconciles (creates only missing files) and refuses a shape that conflicts with the existing `main`.
+**Arguments:**
+
+- `[<directory>]` — where to scaffold (`.` or omitted → the current directory)
+- `[<shape>]` — script | tui | cli | server | web | worker (default web) — picks the template
+- `[<runtime>]` — web only: `client` for the self-contained client; omit it for served (the default, never written) — seeds the declared delivery set (`ships`) and the delivery the next steps build
+
+**Notes:**
+
+- Host and target are delivery choices, chosen later at build/release.
+- On a TTY an omitted positional is prompted; a re-run reconciles (creates only missing files) and refuses a shape that conflicts with the existing `main`.
 
 **Flags:**
 
@@ -63,7 +72,9 @@ Check a program through type inference and lowering, without building or running
 ipe type-check [<path>]
 ```
 
-**Arguments:** A module file under `src/` or `tests/` of the current directory's project, a project directory, or a package.ipe. Defaults to the current directory's project: every program it builds, then its test program `tests/Main.ipe` when present. Nothing is built.
+**Arguments:**
+
+- `[<path>]` — a module file under `src/` or `tests/` of the current directory's project, a project directory, or a package.ipe (default: the current directory's project: every program it builds, then its test program `tests/Main.ipe` when present; nothing is built)
 
 **Flags:**
 
@@ -77,7 +88,9 @@ Run extensible static analysis over Ipê source (idiom, consistency, safety-by-c
 ipe lint [<path>]
 ```
 
-**Arguments:** A module file of this project, whose findings alone are reported and fixed, or a project directory. Defaults to the current directory's project: every module of `src/`, then every module of `tests/` the test program `tests/Main.ipe` sees, when it is present. A `tests/` module at the path of a `src/` module is shadowed, as in `ipe test`.
+**Arguments:**
+
+- `[<path>]` — a module file of this project, whose findings alone are reported and fixed, or a project directory (default: the current directory's project: every module of `src/`, then every module of `tests/` the test program `tests/Main.ipe` sees, when it is present; a `tests/` module at the path of a `src/` module is shadowed, as in `ipe test`)
 
 **Flags:**
 
@@ -93,7 +106,13 @@ Build and run the project's tests/Main.ipe, reporting pass/fail.
 ipe test [<path>]
 ```
 
-**Arguments:** A project directory, its package.ipe, or a module file under `src/` or `tests/` of the current directory's project, which selects that project. Defaults to the current directory's project. The tests always run from the project's tests/Main.ipe and build with its package.ipe settings, its database driver included.
+**Arguments:**
+
+- `[<path>]` — a project directory, its package.ipe, or a module file under `src/` or `tests/` of the current directory's project, which selects that project (default: the current directory's project)
+
+**Notes:**
+
+- The tests always run from the project's tests/Main.ipe and build with its package.ipe settings, its database driver included.
 
 **Flags:**
 
@@ -107,7 +126,9 @@ Run the whole project gate: format, type-check, build, then test.
 ipe verify [<path>]
 ```
 
-**Arguments:** A project directory, its package.ipe, or a module file under `src/` or `tests/` of the current directory's project. Defaults to the current directory's project.
+**Arguments:**
+
+- `[<path>]` — a project directory, its package.ipe, or a module file under `src/` or `tests/` of the current directory's project (default: the current directory's project)
 
 **Flags:**
 
@@ -137,7 +158,16 @@ Audit a package against the Tier-1 quality gate, publish it to the index, valida
 ipe package <audit|audit-entry|publish|validate-entry> [<path>]
 ```
 
-**Arguments:** The subcommand and its path: `audit`/`publish` take the project directory or `package.ipe` (defaults to the current project); `validate-entry` takes a `packages/<name>.toml` entry file (schema check only); `audit-entry` takes the same entry file and runs the full index CI receiving gate: schema, fetch+integrity-verify, and the complete Tier-1 (+ Tier-2) audit for every new version. `audit` regenerates a native package's FFI bindings only inside a jail — a host without bubblewrap, or with `IPE_FFI_ALLOW_UNSANDBOXED=1` set, is refused — and applies the supply-chain policy built into the compiler, never one from the package, the working directory, or a runtime tree found on disk. The audited program links the runtime embedded in the compiler: `IPE_RUNTIME_DIR`, `IPE_RUNTIME_VENDORED`, and a runtime tree above the working directory are ignored.
+**Arguments:**
+
+- `[<path>]` — the project directory, `package.ipe`, or entry file the chosen subcommand takes; see Subcommands for which (default: the current project, for `audit`/`publish`)
+
+**Subcommands:**
+
+- `audit` — takes the project directory or `package.ipe` (default: the current project); regenerates a native package's FFI bindings only inside a jail — a host without bubblewrap, or with `IPE_FFI_ALLOW_UNSANDBOXED=1` set, is refused — and applies the supply-chain policy built into the compiler, never one from the package, the working directory, or a runtime tree found on disk. The audited program links the runtime embedded in the compiler: `IPE_RUNTIME_DIR`, `IPE_RUNTIME_VENDORED`, and a runtime tree above the working directory are ignored
+- `audit-entry` — takes a `packages/<name>.toml` entry file and runs the full index CI receiving gate: schema, fetch+integrity-verify, and the complete Tier-1 (+ Tier-2) audit for every new version
+- `publish` — takes the project directory or `package.ipe` (default: the current project)
+- `validate-entry` — takes a `packages/<name>.toml` entry file (schema check only)
 
 **Flags:**
 
@@ -158,7 +188,15 @@ Manage Rust crates as foreign-function dependencies.
 ipe rust <add|remove|install> [<args>...]
 ```
 
-**Arguments:** The action to run (add / remove / install) and its arguments.
+**Arguments:**
+
+- `[<args>...]` — the chosen action's own arguments: a crate name, optionally `@version`, for add/remove; none for install
+
+**Subcommands:**
+
+- `add` — add a Rust crate dependency
+- `remove` — remove a Rust crate dependency
+- `install` — install the project's declared Rust crate dependencies
 
 **Flags:**
 
@@ -177,7 +215,22 @@ Look up documentation, generate API docs (docs.json + Markdown + HTML), query th
 ipe doc [list | serve | check | <key> | <Module.Name>] [<path>]
 ```
 
-**Arguments:** Without a subcommand: generate docs.json + renderings for the project and stdlib. `<key>`: look up any entity by key — a diagnostic code (IPE-L0107), symbol (List.map), module (List), member (Ipe.Time.unixMillis), language construct (case), CLI command (version), or binary operator (//, its meaning and precedence), bare or as `kind:key` (construct:case); a path spelled like an operator is written ./-prefixed; a member, documented or not, opens with its checked signature first (`Ipe.String.toInt : String -> Maybe Int`), bare (`toInt`), by any suffix of its module path (`String.toInt`), or qualified; a key two members share lists both owners and opens neither; a key that names no entry lists up to ten of the entries of every kind that match it, numbered, each as the exact term that opens it, and on a terminal asks which number to open (Enter cancels); when no entry matches it, none is listed and the miss names `ipe doc list` as the next step; `ipe doc guide:agents` opens the coding-agent authoring guide that `ipe init` writes as AGENTS.md. `list`: list all stdlib + project modules (one per line; `--list` is a deprecated alias). `serve`: build the HTML site and preview it on loopback. `check`: verify doc-comment coverage for project modules (stdlib is exempt). `<Module.Name>`: show one module's types and values with signatures (e.g. `ipe doc Ipe.List`). `<key>`, `<Module.Name>` and `list` without a `<path>` read project modules only when the current directory is a package (it holds `package.ipe` and `src/`); anywhere else they read the stdlib alone.
+**Arguments:**
+
+- `<key>` — look up any entity by key — a diagnostic code (IPE-L0107), symbol (List.map), module (List), member (Ipe.Time.unixMillis), language construct (case), CLI command (version), or binary operator (//, its meaning and precedence), bare or as `kind:key` (construct:case); a path spelled like an operator is written ./-prefixed; a member, documented or not, opens with its checked signature first (`Ipe.String.toInt : String -> Maybe Int`), bare (`toInt`), by any suffix of its module path (`String.toInt`), or qualified; a key two members share lists both owners and opens neither; a key that names no entry lists up to ten of the entries of every kind that match it, numbered, each as the exact term that opens it, and on a terminal asks which number to open (Enter cancels); when no entry matches it, none is listed and the miss names `ipe doc list` as the next step; `ipe doc guide:agents` opens the coding-agent authoring guide that `ipe init` writes as AGENTS.md
+- `<Module.Name>` — show one module's types and values with signatures (e.g. `ipe doc Ipe.List`)
+- `[<path>]` — a project directory to read modules from, used with `<key>`, `<Module.Name>`, and `list` (see Notes for the default)
+
+**Subcommands:**
+
+- `list` — list all stdlib + project modules (one per line; `--list` is a deprecated alias)
+- `serve` — build the HTML site and preview it on loopback
+- `check` — verify doc-comment coverage for project modules (stdlib is exempt)
+
+**Notes:**
+
+- Without a subcommand: generate docs.json + renderings for the project and stdlib.
+- `<key>`, `<Module.Name>` and `list` without a `<path>` read project modules only when the current directory is a package (it holds `package.ipe` and `src/`); anywhere else they read the stdlib alone.
 
 **Flags:**
 
@@ -195,7 +248,14 @@ Format Ipê source files.
 ipe fmt [<path>...]
 ```
 
-**Arguments:** Files and directories to format; a directory formats every `.ipe` under it (`.` when none is given). A file reached twice is formatted once. Every file is formatted before any is written, so one refused file leaves them all unchanged.
+**Arguments:**
+
+- `[<path>...]` — files and directories to format; a directory formats every `.ipe` under it (`.` when none is given)
+
+**Notes:**
+
+- A file reached twice is formatted once.
+- Every file is formatted before any is written, so one refused file leaves them all unchanged.
 
 **Flags:**
 
@@ -250,7 +310,13 @@ Report the security capabilities a program exercises, inferred from its code.
 ipe capabilities [<path>]
 ```
 
-**Arguments:** A project directory, its package.ipe, or one of its entry files under `src/`; a file must lie in the current directory's project. Defaults to the current directory's project, every entry. A built program that serves also reports the one inbound port it listens on.
+**Arguments:**
+
+- `[<path>]` — a project directory, its package.ipe, or one of its entry files under `src/`; a file must lie in the current directory's project (default: the current directory's project, every entry)
+
+**Notes:**
+
+- A built program that serves also reports the one inbound port it listens on.
 
 **Flags:**
 
@@ -265,7 +331,14 @@ Compare two package versions' public APIs and report the required semver bump.
 ipe diff <old> <new>  |  check <old> <new> <old-version> <new-version>
 ```
 
-**Arguments:** The two package paths to compare — the old version first, then the new. `check`: also reject a new version that does not clear the required bump (`--check <old-version> <new-version>` is a deprecated alias).
+**Arguments:**
+
+- `<old>` — the old package path to compare
+- `<new>` — the new package path to compare
+
+**Subcommands:**
+
+- `check` — compares the same `<old> <new>` paths and two more positionals, `<old-version>` and `<new-version>`, also rejecting a new version that does not clear the required bump (`--check <old-version> <new-version>` is a deprecated alias)
 
 **Flags:**
 
@@ -280,7 +353,9 @@ Apply the compiler's machine-applicable fixes to a source file.
 ipe fix <path>
 ```
 
-**Arguments:** The module file to fix, under `src/` or `tests/` of the current directory's project.
+**Arguments:**
+
+- `<path>` — the module file to fix, under `src/` or `tests/` of the current directory's project
 
 **Flags:**
 
@@ -328,10 +403,21 @@ A group is invoked as `ipe <group> <verb>`; the group fixes the verb's build pos
 Compile a program to a native or WebAssembly development artifact, with Debug.* on.
 
 ```
-ipe dev build [<dir>] [<shape>] [<runtime>] [<host>] [<target>]
+ipe dev build [<dir>] [<shape>] [<runtime>] [<host>]
 ```
 
-**Arguments:** dir: a project directory (default: the current directory). shape is derived from `main` and, if written, only cross-checked. runtime/host apply to `web` only: `web` = served (served is the unnamed default, never written), `web client` = self-contained browser client (it derives the wasm target), and a host is desktop/ios/android. A `desktop`/`ios`/`android` host lays out the app bundle for that host (a fast dev bundle; `release build` with the same delivery words produces the production distributable); `web client desktop` packs the wasm client into a native desktop shell that serves it from memory, with no server process. With no delivery args, `dev build` builds the one delivery declared in `ships` in package.ipe (the served default when `ships` is absent) and ignores its static or cross target; when `ships` declares several, it refuses and lists the command for each. `release build` builds every declared delivery. Delivery args select a subset or override for this invocation only and never edit package.ipe.
+**Arguments:**
+
+- `[<dir>]` — a project directory (default: the current directory)
+- `[<shape>]` — derived from `main` and, if written, only cross-checked
+- `[<runtime>]` — web only: `web` = served (served is the unnamed default, never written), `web client` = self-contained browser client (it derives the wasm target)
+- `[<host>]` — web only: desktop/ios/android; a `desktop`/`ios`/`android` host lays out the app bundle for that host (a fast dev bundle; `release build` with the same delivery words produces the production distributable); `web client desktop` packs the wasm client into a native desktop shell that serves it from memory, with no server process
+
+**Notes:**
+
+- With no delivery args, `dev build` builds the one delivery declared in `ships` in package.ipe (the served default when `ships` is absent) and ignores its static or cross target; when `ships` declares several, it refuses and lists the command for each.
+- `release build` builds every declared delivery.
+- Delivery args select a subset or override for this invocation only and never edit package.ipe.
 
 **Output:** a native build lands the runnable binary at `out/bin/<project-name>` under the project (copied there within the build), so it is findable even when a shared `CARGO_TARGET_DIR` places cargo's own output outside the project. A `web client` build publishes the browser bundle at `out/www/`, beside the emitted crate at `out/rust/`.
 
@@ -357,7 +443,14 @@ Compile a program as a development build and run the resulting binary.
 ipe dev run [<dir>]
 ```
 
-**Arguments:** A project directory (default: the current directory). With no delivery args, `dev run` runs the one delivery declared in `ships` in package.ipe (the served default when `ships` is absent); when `ships` declares several, it refuses and lists the command for each. A `web client` delivery has no binary to run: `dev run` publishes its bundle to out/www/ and serves it, read-only, on 127.0.0.1 — on the port `IPE_WEB_PORT` names, else a free one — then prints the URL and opens it in a browser. Ctrl-C stops it.
+**Arguments:**
+
+- `[<dir>]` — a project directory (default: the current directory)
+
+**Notes:**
+
+- With no delivery args, `dev run` runs the one delivery declared in `ships` in package.ipe (the served default when `ships` is absent); when `ships` declares several, it refuses and lists the command for each.
+- A `web client` delivery has no binary to run: `dev run` publishes its bundle to out/www/ and serves it, read-only, on 127.0.0.1 — on the port `IPE_WEB_PORT` names, else a free one — then prints the URL and opens it in a browser; Ctrl-C stops it.
 
 **Flags:**
 
@@ -382,7 +475,13 @@ Rebuild and re-run a development build on every source change.
 ipe dev watch [<dir>]
 ```
 
-**Arguments:** A project directory (default: the current directory). `dev watch` serves the delivery declared in package.ipe and refuses a `web client` delivery, stated or declared, which has no server to restart: build it with `ipe dev build web client`.
+**Arguments:**
+
+- `[<dir>]` — a project directory (default: the current directory)
+
+**Notes:**
+
+- `dev watch` serves the delivery declared in package.ipe and refuses a `web client` delivery, stated or declared, which has no server to restart: build it with `ipe dev build web client`.
 
 **Flags:**
 
@@ -403,7 +502,17 @@ Build the production artifact, optimised and with Debug.* gated. Native-bearing 
 ipe release build [<dir>] [<shape>] [<runtime>] [<host>]
 ```
 
-**Arguments:** A project directory (default: the current directory). shape/runtime/host are the delivery grammar shared with `dev build`: a `desktop`/`ios`/`android` host lays out the production app bundle for that host (a self-contained desktop bundle, or a native mobile system-webview shell). An `android` host produces an unsigned Gradle project: a store build needs your own keystore configured in Gradle. With no delivery args, `release build` builds every delivery declared in `ships` in package.ipe, each for the target its ship names (the served default when `ships` is absent). Each delivery lands in its own `out/release/<delivery>/` (its words joined by `-`, e.g. `out/release/web-client/`, then `-<triple>` for a cross target), one delivery included.
+**Arguments:**
+
+- `[<dir>]` — a project directory (default: the current directory)
+- `[<shape>]` — the delivery grammar shared with `dev build`, cross-checked against `main`
+- `[<runtime>]` — the delivery grammar shared with `dev build`: `web client` is the self-contained browser client; omit it for served (the default)
+- `[<host>]` — desktop/ios/android, the delivery grammar shared with `dev build`; lays out the production app bundle for that host (a self-contained desktop bundle, or a native mobile system-webview shell); an `android` host produces an unsigned Gradle project — a store build needs your own keystore configured in Gradle
+
+**Notes:**
+
+- With no delivery args, `release build` builds every delivery declared in `ships` in package.ipe, each for the target its ship names (the served default when `ships` is absent).
+- Each delivery lands in its own `out/release/<delivery>/` (its words joined by `-`, e.g. `out/release/web-client/`, then `-<triple>` for a cross target), one delivery included.
 
 **Flags:**
 
@@ -424,7 +533,15 @@ Build the production artifact (cached), then run exactly that artifact, jailed t
 ipe release run [<dir>|<artifact-dir>]
 ```
 
-**Arguments:** A project directory (default: the current directory), or a built artifact directory holding `ipe-wrapper`. Every run is confined: the default single binary jails itself, a bundle is verified against the floor embedded in its app and then jailed, and a pure-native binary runs jailed to its consented capabilities. An artifact directory runs as built, so it takes no build options. With no delivery args, `release run` builds and runs the one delivery declared in `ships` in package.ipe (the served default when `ships` is absent); when `ships` declares several, it refuses and lists the command for each. A `web client` build (with or without `desktop`/`ios`/`android`) or a served `web desktop` bundle has no run form and is refused: build it with `ipe release build`.
+**Arguments:**
+
+- `[<dir>|<artifact-dir>]` — a project directory (default: the current directory), or a built artifact directory holding `ipe-wrapper`; an artifact directory runs as built, so it takes no build options
+
+**Notes:**
+
+- Every run is confined: the default single binary jails itself, a bundle is verified against the floor embedded in its app and then jailed, and a pure-native binary runs jailed to its consented capabilities.
+- With no delivery args, `release run` builds and runs the one delivery declared in `ships` in package.ipe (the served default when `ships` is absent); when `ships` declares several, it refuses and lists the command for each.
+- A `web client` build (with or without `desktop`/`ios`/`android`) or a served `web desktop` bundle has no run form and is refused: build it with `ipe release build`.
 
 **Flags:**
 
@@ -441,7 +558,9 @@ Emit a self-contained production Rust project with a tree-shaken runtime.
 ipe release eject [<dir>]
 ```
 
-**Arguments:** A project directory (default: the current directory).
+**Arguments:**
+
+- `[<dir>]` — a project directory (default: the current directory)
 
 **Flags:**
 
