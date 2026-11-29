@@ -148,6 +148,10 @@ pub enum MissShape {
     /// Every `.` segment of the query starts with an ASCII capital letter
     /// (`Ipe.Pdf`, `Pdf`): the query is spelled as a module name.
     Module,
+    /// A shipped lint rule's label (`lint/prefer-pipeline`) or its
+    /// `lint:` spelling: no entry kind names a lint rule, so the headline
+    /// names the pages that describe it.
+    LintRule,
     /// Any other spelling: a member, a code, a word, a phrase.
     Entry,
 }
@@ -155,11 +159,14 @@ pub enum MissShape {
 impl MissShape {
     /// The shape `shown` is spelled as.
     ///
-    /// Reuses [`crate::doc_term::is_module_name`], the one grammar a module
-    /// name's spelling is already checked against, so a miss's shape and a
-    /// term's routing can never disagree on what reads as a module.
+    /// Reuses [`crate::doc_term::lint_rule_name`] and
+    /// [`crate::doc_term::is_module_name`], the grammars a term's routing
+    /// already reads, so a miss's shape and a term's routing can never
+    /// disagree on what reads as a lint rule or a module.
     fn of(shown: &str) -> Self {
-        if crate::doc_term::is_module_name(shown) {
+        if crate::doc_term::lint_rule_name(shown).is_some() {
+            Self::LintRule
+        } else if crate::doc_term::is_module_name(shown) {
             Self::Module
         } else {
             Self::Entry
@@ -1037,6 +1044,9 @@ mod tests {
         assert_eq!(MissShape::of("Ipe.pdf"), MissShape::Entry);
         assert_eq!(MissShape::of("topic:pipelines"), MissShape::Entry);
         assert_eq!(MissShape::of(""), MissShape::Entry);
+        assert_eq!(MissShape::of("lint/prefer-pipeline"), MissShape::LintRule);
+        assert_eq!(MissShape::of("lint:prefer-pipeline"), MissShape::LintRule);
+        assert_eq!(MissShape::of("lint/no-such-rule"), MissShape::Entry);
     }
 
     #[test]

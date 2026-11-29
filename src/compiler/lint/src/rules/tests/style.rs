@@ -107,6 +107,32 @@ fn prefer_pipeline_skips_a_subject_that_is_a_sibling_argument() {
     assert!(findings(PIPE, body).is_empty());
 }
 
+/// The multi-argument guard alone: no subject recurs, so only a stage with
+/// two leading arguments (outermost or inner) keeps the chain unflagged. The
+/// same shape with one leading argument per stage still fires.
+#[test]
+fn prefer_pipeline_skips_any_multi_argument_stage_without_a_repeated_subject() {
+    assert!(!findings(PIPE, "    f a (g c (h d))").is_empty());
+    for body in ["    f a b (g c (h d))", "    f a (g b c (h d))"] {
+        assert!(findings(PIPE, body).is_empty(), "{body}");
+    }
+}
+
+/// The repeated-subject guard alone: every stage has at most one leading
+/// argument, so only the subject recurring among them keeps the chain
+/// unflagged, for a local and for a qualified name alike.
+#[test]
+fn prefer_pipeline_skips_a_repeated_subject_with_single_argument_stages() {
+    assert!(!findings(PIPE, "    clamp hi (scale (add lo))").is_empty());
+    assert!(!findings(PIPE, "    clamp Config.hi (scale (add Config.lo))").is_empty());
+    for body in [
+        "    clamp lo (scale (add lo))",
+        "    clamp Config.lo (scale (add Config.lo))",
+    ] {
+        assert!(findings(PIPE, body).is_empty(), "{body}");
+    }
+}
+
 #[test]
 fn pipeline_ignores_a_do_bind() {
     let body = concat!(

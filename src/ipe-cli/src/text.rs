@@ -957,6 +957,9 @@ messages! {
     cli_doc_not_found(query) = "cli-doc-not-found";
     /// `ipe doc <query>` named no module, the query spelled as a module name.
     cli_doc_no_module(query) = "cli-doc-no-module";
+    /// `ipe doc lint/<rule>` named a shipped lint rule, which no entry kind
+    /// describes.
+    cli_doc_lint_rule(query) = "cli-doc-lint-rule";
     /// The header over a doc-not-found suggestion list.
     cli_doc_suggestions_header = "cli-doc-suggestions-header";
     /// One numbered documentation entry of a doc-not-found list.
@@ -2324,6 +2327,7 @@ messages! {
 pub fn doc_miss_headline(miss: &crate::doc_search::DocMiss) -> Message {
     match miss.shape {
         crate::doc_search::MissShape::Module => cli_doc_no_module(&miss.query),
+        crate::doc_search::MissShape::LintRule => cli_doc_lint_rule(&miss.query),
         crate::doc_search::MissShape::Entry => cli_doc_not_found(&miss.query),
     }
 }

@@ -241,16 +241,16 @@ impl<'a> Chain<'a> {
         })
     }
 
-    /// True when the subject is an atomic name that also appears, by
-    /// identity, among some link's leading arguments.
+    /// True when the subject is a name, local or qualified, that also
+    /// appears as the same name among some link's leading arguments.
     fn subject_is_duplicated(&self) -> bool {
-        let Expr_::VarLocal(subject_sym) = &self.subject.value else {
+        if !matches!(self.subject.value, Expr_::VarLocal(_) | Expr_::VarQual(..)) {
             return false;
-        };
+        }
         self.links.iter().any(|link| {
             link.leading
                 .iter()
-                .any(|arg| matches!(&arg.value, Expr_::VarLocal(sym) if sym == subject_sym))
+                .any(|arg| arg.value == self.subject.value)
         })
     }
 }

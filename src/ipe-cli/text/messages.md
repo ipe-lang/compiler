@@ -715,6 +715,10 @@ no documentation entry is named `{query}`
 
 no module is named `{query}`
 
+## cli-doc-lint-rule
+
+no documentation entry is named `{query}`; lint rules are described by `ipe lint --help` and `ipe doc guide:lint`
+
 ## cli-doc-suggestions-header
 
 Closest matches:
