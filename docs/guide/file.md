@@ -77,6 +77,29 @@ todo.txt exists: yes
 entries: note.txt, todo.txt
 ```
 
+## Raw bytes
+
+`File.readFile` decodes the file as UTF-8 text. For binary — an image, a
+digest input, a length-prefixed frame — read and write `Bytes` instead:
+`File.writeBytes` replaces a file with exactly the given bytes and
+`File.appendBytes` adds them at its end, through the same writer as
+`writeFile` and `append`. `File.readBytes path cap` reads the whole file as
+`Bytes`, and `File.readBytesBeneath root rel cap` does so for a relative path
+that must resolve under `root`. Both take a `ByteSize` ceiling: a file larger
+than it fails the task rather than being truncated, so a read never hands you
+a silent prefix. The terminal file browser under
+[`examples/shapes/terminal/file-browser`](https://github.com/ipe-lang/compiler/blob/main/examples/shapes/terminal/file-browser/src/Main.ipe)
+opens a file this way:
+
+```ipe ipe:excerpt examples/shapes/terminal/file-browser/src/Main.ipe
+readBytes : String -> Task Error Bytes
+readBytes raw =
+    Task.andThen (\path -> File.readBytes path readCeiling) (Task.fromResult (Path.fromString raw))
+```
+
+A named pipe or other non-regular file is refused rather than read, since its
+size cannot be known in advance.
+
 ## The why
 
 The typed `Path` is [defend in depth][principles] against path traversal made
@@ -141,13 +164,15 @@ tools over it.
 
 ## Configuration
 
-`IPE_FILE_READ_MAX` sets the per-call byte ceiling of `File.readFile`,
+`IPE_FILE_READ_MAX` sets the per-call byte ceiling of every `File` read
+(`readFileLimit`, `readBytes` and `readBytesBeneath` read at most the smaller of
+it and their own cap),
 `IPE_PROCESS_OUTPUT_MAX` the ceiling on a subprocess's buffered output, and
 `IPE_PROCESS_TIMEOUT` the wall-clock ceiling after which a subprocess is killed.
 Their defaults and exact rules live in the [**File** subsystem](https://github.com/ipe-lang/compiler/blob/main/docs/reference/env.md#file)
 of the environment variable reference; `ipe doc <VAR>` prints the same entry.
-For a per-call cap of your own, `File.readFileLimit` takes a `ByteSize`:
-`ByteSize.zero` admits only an empty file.
+For a per-call cap of your own, `File.readFileLimit` and `File.readBytes` take
+a `ByteSize`: `ByteSize.zero` admits only an empty file.
 
 ## References
 

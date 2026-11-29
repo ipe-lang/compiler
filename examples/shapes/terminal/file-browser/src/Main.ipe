@@ -14,8 +14,9 @@ module Main exposing (main)
 -- Key input is a subscription (`Sub.onKey onKey` in `subscriptions`).
 -- `File.readDir` lists the working directory once at startup; selecting a file
 -- performs `File.readBytes` as a `Task` under a `ByteSize` ceiling, and the
--- first bytes it settles with are rendered as the `Ui.cells` grid. `Screen msg` is terminal-only: this same view in the
--- Web or WebView shape would fail to type-check (a Web view returns `Element`).
+-- first bytes it settles with are rendered as the `Ui.cells` grid. `Screen
+-- msg` is terminal-only: this same view in the Web or WebView shape would fail
+-- to type-check (a Web view returns `Element`).
 
 import Ipe.ByteSize as ByteSize exposing (ByteSize)
 import Ipe.Bytes as Bytes exposing (Bytes)

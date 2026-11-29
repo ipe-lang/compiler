@@ -10,9 +10,14 @@ silent vulnerability.
 
 Three knots.
 
-- **Hashes are pure; keyed operations take a `Key`.** `sha256`, `sha512`, `sha1`,
-  and `md5` are pure `String -> String` fingerprints — deterministic, no key.
-  Everything keyed — `hmacSha256`, the AEAD encrypt/decrypt pairs — requires a typed
+- **Hashes take `Bytes` and return a `Digest`; keyed operations take a `Key`.**
+  `sha256`, `sha512`, `sha1`, and `md5` are pure `Bytes -> Digest`
+  fingerprints — deterministic, no key. Text enters as bytes through
+  `Bytes.fromString`, so the encoding being hashed is always named. A `Digest`
+  is opaque: read it with `digestToBytes` (32, 64, 20 or 16 raw bytes) or
+  `digestToHex`; two digests compare equal in constant time, and digests of
+  different algorithms never do. The HMAC message is `Bytes` too. Everything
+  keyed — `hmacSha256`, the AEAD encrypt/decrypt pairs — requires a typed
   `Key`, not a bare `String`. You build a `Key` once, at the boundary, with
   `keyFromString` (or a password-derivation function); passing a message where a
   `Key` is expected does not type-check. Key/message role confusion is
@@ -53,15 +58,22 @@ signingKey =
 `sign` takes a `Key` (it cannot be called with a bare string), and `verify`
 compares in constant time:
 
-```ipe
-import Ipe.Crypto as Crypto
-
-
+```ipe ipe:excerpt examples/shapes/script/crypto-sign/src/Main.ipe
+sign : Key -> String -> String
 sign key message =
-    Crypto.macToHex (Crypto.hmacSha256 key message)
+    Crypto.macToHex (Crypto.hmacSha256 key (Bytes.fromString message))
+```
 
+```ipe ipe:excerpt examples/shapes/script/crypto-sign/src/Main.ipe
+verify : Key -> String -> String -> Bool
 verify key message presented =
     Crypto.constantTimeEqual (sign key message) presented
+```
+
+The hash in `main` names its input encoding and renders the digest:
+
+```ipe ipe:excerpt examples/shapes/script/crypto-sign/src/Main.ipe
+        Io.println ("sha256(hello): " ++ Crypto.digestToHex (Crypto.sha256 (Bytes.fromString "hello")))
 ```
 
 Running it (`ipe dev run`) prints the hash, the signature, and the two verifications:
@@ -92,7 +104,8 @@ reuse) is removed by never letting the caller supply one.
 
 ## References
 
-- **Per-symbol reference:** `ipe doc Ipe.Crypto` — hashes, `hmacSha256` /
+- **Per-symbol reference:** `ipe doc Ipe.Crypto` — hashes, `Digest` with
+  `digestToBytes` / `digestToHex`, `hmacSha256` /
   `hmacSha512`, the AEAD pairs (`aesGcmEncrypt` / `aesGcmDecrypt`,
   `chacha20Encrypt` / `chacha20Decrypt`), `keyFromString` / `keyFromBytes`,
   `macToHex` / `macFromHex`, `verifyHmacSha256`, `constantTimeEqual`, and
