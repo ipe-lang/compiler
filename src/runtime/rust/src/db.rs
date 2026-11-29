@@ -5477,21 +5477,40 @@ pub(crate) fn with_inserted_key(sql: String) -> String {
     format!("{sql} RETURNING {DB_INSERT_KEY_EXPR} AS {INSERTED_KEY_COLUMN}")
 }
 
+/// The key an INSERT returned is not an integer, so no `Int` key exists.
+///
+/// It names no remedy: each caller names the surface that clears it (the raw
+/// insert kernels name `Db.insertFieldsReturning`, which an `Auth.register`
+/// caller cannot use).
+#[cfg(feature = "db")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InsertedKeyNotInteger;
+
+#[cfg(feature = "db")]
+impl std::fmt::Display for InsertedKeyNotInteger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "the inserted row's key is not an integer (a non-integer or composite \
+             primary key), so it has no Int key",
+        )
+    }
+}
+
+/// The remedy the raw insert kernels add to an [`InsertedKeyNotInteger`]
+/// refusal.
+#[cfg(feature = "db")]
+const RAW_INSERT_KEY_REMEDY: &str = "use Db.insertFieldsReturning with a typed decoder instead";
+
 /// The `Int` key of a row an INSERT built by [`with_inserted_key`] returned.
 ///
 /// `Err`, never a fabricated `0`, when the key is not `i64`- or
 /// `i32`-decodable: a non-integer primary key (`TEXT`/`UUID`/composite) or a
 /// table whose key expression is not an integer.
 #[cfg(feature = "db")]
-pub(crate) fn extract_returning_id(r: &DbRow) -> Result<i64, String> {
+pub(crate) fn extract_returning_id(r: &DbRow) -> Result<i64, InsertedKeyNotInteger> {
     r.try_get::<i64, _>(INSERTED_KEY_COLUMN)
         .or_else(|_| r.try_get::<i32, _>(INSERTED_KEY_COLUMN).map(i64::from))
-        .map_err(|_| {
-            "inserted row's id column is not an integer (non-integer or composite \
-             primary key) — cannot report an Int id; use Db.insertFieldsReturning \
-             with a typed decoder instead"
-                .to_string()
-        })
+        .map_err(|_| InsertedKeyNotInteger)
 }
 
 /// `insertRow : Db -> String -> Dict String String -> Task Error Int`.
@@ -5541,7 +5560,9 @@ pub fn db_insert_row<E: Send + From<String> + crate::FromIpeError + 'static>(
         match fetch_one_routed(&conn, q).await {
             Ok(r) => match extract_returning_id(&r) {
                 Ok(id) => ok_res(id),
-                Err(msg) => IpeResult::Err(format!("db.insertRow: {msg}").into()),
+                Err(msg) => {
+                    IpeResult::Err(format!("db.insertRow: {msg}; {RAW_INSERT_KEY_REMEDY}").into())
+                }
             },
             Err(e) => IpeResult::Err(ipe_err(KERNEL_ENGINE, &e)),
         }
@@ -8336,7 +8357,9 @@ pub fn db_insert_fields<E: Send + From<String> + crate::FromIpeError + 'static>(
         match fetch_one_routed(&conn, q).await {
             Ok(r) => match extract_returning_id(&r) {
                 Ok(id) => ok_res(id),
-                Err(msg) => IpeResult::Err(format!("db.insertFields: {msg}").into()),
+                Err(msg) => IpeResult::Err(
+                    format!("db.insertFields: {msg}; {RAW_INSERT_KEY_REMEDY}").into(),
+                ),
             },
             Err(e) => IpeResult::Err(ipe_err(KERNEL_ENGINE, &e)),
         }
@@ -14098,6 +14121,19 @@ mod tests {
                 extract_returning_id(&row).is_err(),
                 "a non-integer id column must surface Err, never a fabricated 0"
             );
+        }
+
+        /// The non-integer-key refusal names no remedy of its own: the raw
+        /// insert kernels add `Db.insertFieldsReturning`, and `Auth.register`,
+        /// whose caller cannot use that kernel, shares the refusal without it.
+        #[test]
+        fn inserted_key_refusal_names_no_caller_remedy() {
+            let refusal = InsertedKeyNotInteger.to_string();
+            assert!(
+                !refusal.contains("Db.") && !refusal.contains("use "),
+                "{refusal}"
+            );
+            assert!(RAW_INSERT_KEY_REMEDY.contains("Db.insertFieldsReturning"));
         }
 
         #[tokio::test]
