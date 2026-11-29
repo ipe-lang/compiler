@@ -117,6 +117,14 @@ const UNCLASSIFIED_SITES: &[Unclassified] = &[
         reason: "the `IpeErrorKind::ALL` listing of every kind: names the variant, builds no error",
     },
     Unclassified {
+        file: "server.rs",
+        function: "into_handler_fault",
+        needle: "IpeErrorKind::Unexpected",
+        count: 1,
+        reason: "a handler whose Ipê error type is a bare `String` failed: the string \
+                 carries no kind to name",
+    },
+    Unclassified {
         file: "error.rs",
         function: "context",
         needle: "KernelFailure::Unexpected",
