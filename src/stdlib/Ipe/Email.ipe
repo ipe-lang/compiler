@@ -300,9 +300,10 @@ withSmtpPass pass cfg =
 -- The provider is a REQUIRED positional argument (there is no default and no
 -- ambient install), so a send is impossible without one.  Returns the
 -- provider's message ID on success.  Fails on network errors, auth errors, or
--- invalid input (missing recipient, etc.). A provider's refusal is reported by
--- its HTTP status alone, never its response body, which can echo the message;
--- a success reply that is not JSON is a `Decode` error.
+-- invalid input (missing recipient, etc.). Only a 2xx status accepts a send;
+-- any other status, a redirect included, is reported by that status alone,
+-- never the response body, which can echo the message. A Resend or SES success
+-- reply that is not JSON is a `Decode` error.
 --
 -- The provider's sealed credentials cross into the runtime kernel still sealed;
 -- the kernel reveals each `Secret` only at the outbound HTTP/SMTP call. No auth
