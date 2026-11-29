@@ -98,7 +98,7 @@ pub fn group_by_tier(modules: &[ModuleDoc]) -> (Vec<&ModuleDoc>, Vec<&ModuleDoc>
 /// every compiled-source module.
 #[must_use]
 pub fn extract_module_doc(dotted: &str, source: &str) -> ModuleDoc {
-    let short = dotted.strip_prefix("Ipe.").unwrap_or(dotted).to_owned();
+    let short = ipe_intern::stdlib_short_name(dotted).to_owned();
     let module_doc = extract_module_header(source).map(|doc| doc.body);
     let exports = extract_exports(source)
         .into_iter()

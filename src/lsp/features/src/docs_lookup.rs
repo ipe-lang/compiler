@@ -41,7 +41,7 @@ pub fn symbol_doc(index: &Index, module: &[String], name: &str) -> Option<String
 #[must_use]
 pub fn module_doc(index: &Index, module: &[String]) -> Option<String> {
     let full = module.join(".");
-    let short = full.strip_prefix("Ipe.").unwrap_or(&full).to_owned();
+    let short = ipe_intern::stdlib_short_name(&full).to_owned();
     for key in [full.as_str(), short.as_str()] {
         if let Some(entry) = index.resolve(key)
             && matches!(entry.kind, EntryKind::Module)
@@ -85,7 +85,7 @@ fn symbol_keys(module: &[String], name: &str) -> Vec<String> {
         return keys;
     }
     keys.push(format!("{full}.{name}"));
-    let short = full.strip_prefix("Ipe.").unwrap_or(&full);
+    let short = ipe_intern::stdlib_short_name(&full);
     if short != full {
         keys.push(format!("{short}.{name}"));
     }

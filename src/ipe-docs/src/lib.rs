@@ -779,14 +779,12 @@ fn index_line_docs(
 /// The short query name for a dotted stdlib module.
 ///
 /// `Ipe.List` → `List`; `Ipe.Html.Attributes` → `Html.Attributes`;
-/// `Main` → `Main` (no prefix). The single definition of the stdlib
-/// short-name rule: index construction and every `ipe doc` module lookup
-/// call this (directly, or through [`stdlib_module_matches`]), so a key form
-/// that resolves for one never silently misses for the other.
-#[must_use]
-pub fn stdlib_short_name(dotted: &str) -> &str {
-    dotted.strip_prefix("Ipe.").unwrap_or(dotted)
-}
+/// `Main` → `Main` (no prefix). Re-exports [`ipe_intern::stdlib_short_name`],
+/// the single definition of the stdlib short-name rule: index construction
+/// and every `ipe doc` module lookup call this (directly, or through
+/// [`stdlib_module_matches`]), so a key form that resolves for one never
+/// silently misses for the other.
+pub use ipe_intern::stdlib_short_name;
 
 /// Does `query` name the stdlib module `dotted`, under the short/full-name
 /// rule?

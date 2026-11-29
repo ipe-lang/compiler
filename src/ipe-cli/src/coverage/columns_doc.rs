@@ -12,11 +12,11 @@ use std::fmt::Write as _;
 
 use crate::coverage::contract::{AspectCheck, Cell, StdlibSymbol, SymbolKind};
 
-/// The short module name of a symbol — the dotted module with a leading `Ipe.`
-/// stripped, matching [`ipe_docs::stdlib_docs::ModuleDoc::short`].
+/// The short module name of a symbol — the stdlib short-name rule applied to
+/// the dotted module, matching [`ipe_docs::stdlib_docs::ModuleDoc::short`].
 fn short_module(sym: &StdlibSymbol) -> String {
     let dotted = sym.module.join(".");
-    dotted.strip_prefix("Ipe.").unwrap_or(&dotted).to_owned()
+    ipe_intern::stdlib_short_name(&dotted).to_owned()
 }
 
 // ── documented ────────────────────────────────────────────────────────────────

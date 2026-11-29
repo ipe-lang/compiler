@@ -6,6 +6,7 @@ use ipe_diagnostics::{DResult, Diagnostic};
 mod ffi_scope;
 mod rust_keywords;
 mod rust_literal;
+mod stdlib_name;
 pub use ffi_scope::{
     ERROR_USE_ITEM, FFI_SCOPE_ITEMS, FFI_TASK_ALIAS, OK_RES_ITEM, RECURSION_GUARD_ITEM,
     RUNTIME_GLOB_ITEM, TASK_ALIAS_ITEM, ffi_crate_root, ffi_crate_scope, ffi_task_type,
@@ -15,6 +16,7 @@ pub use rust_literal::{
     EMIT_LEXABLE, LexerHazard, LexerHazardKind, find_lexer_hazard, rust_char_lit,
     rust_comment_text, rust_fmt_str_lit, rust_str_lit,
 };
+pub use stdlib_name::{STDLIB_ROOT, stdlib_short_name};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Symbol(u32);
