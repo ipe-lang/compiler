@@ -2195,7 +2195,7 @@ mod read_file_beneath_tests {
             assert_refused(
                 &res,
                 IpeErrorKind::InvalidInput,
-                "File.readFileBeneath: limit must be a non-negative byte count",
+                "File.readBytesBeneath: limit must be a non-negative byte count",
             );
         }
     }
