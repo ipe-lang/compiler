@@ -375,10 +375,11 @@ impl Suppressions {
     /// Read the inline suppressions of `src` from its line comments.
     ///
     /// Only a `--` comment the lexer itself skips as trivia is read, so a
-    /// directive's text inside a string, char, `{- -}` block comment or `{-| -}`
-    /// doc comment is inert. Each comment body is parsed once by
-    /// [`directive::parse`]; a refused body records one [`RefusedDirective`] and
-    /// suppresses nothing.
+    /// directive spelled in a string's or char's text, a `{- -}` block comment
+    /// or a `{-| -}` doc comment is inert; a `--` comment in a `"""` string's
+    /// `{{expr}}` body is code's own comment and is read. Each comment body is
+    /// parsed once by [`directive::parse`]; a refused body records one
+    /// [`RefusedDirective`] and suppresses nothing.
     ///
     /// If the source does not lex, no suppression is recognised: absent proof a
     /// comment is real, the finding stands.

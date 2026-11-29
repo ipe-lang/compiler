@@ -74,8 +74,10 @@ pub fn try_literal_source_spans(src: &str) -> Option<Vec<Span>> {
 ///
 /// Each span runs from the comment's `--` up to its line break (a `\r` before
 /// the `\n` is inside it). The comments are exactly those the lexer's own
-/// trivia step reads, so a `--` inside a string, a char, a `{- -}` block
-/// comment or a `{-| -}` doc comment is never one. `None` means the lexer
+/// trivia step reads, so a `--` in a string's or a char's text, a `{- -}`
+/// block comment or a `{-| -}` doc comment is never one. A `"""` string's
+/// `{{expr}}` body is code, so a `--` comment there is one, ending at the
+/// body's `}}` or line break. `None` means the lexer
 /// refused the source: no byte can be proven a line comment, so a consumer
 /// reading directives from comments must recognise none.
 #[must_use]
