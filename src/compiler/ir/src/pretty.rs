@@ -299,6 +299,7 @@ fn ir_type_name_at(interner: &Interner, ty: &IrType, depth: u16) -> String {
         // Typed-key newtypes (surface names as the Ipê author sees).
         IrType::CryptoKey => "Key".to_owned(),
         IrType::CryptoMac => "Mac".to_owned(),
+        IrType::CryptoDigest => "Digest".to_owned(),
         IrType::EmailAddress => "EmailAddress".to_owned(),
         IrType::Url => "Url".to_owned(),
         IrType::UrlRelative => "Url.Relative".to_owned(),

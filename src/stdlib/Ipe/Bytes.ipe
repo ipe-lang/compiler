@@ -19,7 +19,11 @@ module Ipe.Bytes exposing
     , toHex
     , fromBase64
     , toBase64
+    , fromList
+    , toList
+    , get
     , append
+    , concat
     , slice
     )
 
@@ -97,10 +101,42 @@ toBase64 =
     Kernel.kernel "Bytes_toBase64"
 
 
+-- | Build a buffer from a list of byte values, in order.
+--
+-- Returns `Nothing` when any element lies outside `0..255`; a value is never
+-- truncated or wrapped into range.
+fromList : List Int -> Maybe Bytes
+fromList =
+    Kernel.kernel "Bytes_fromList"
+
+
+-- | Every byte of the buffer as an `Int` in `0..255`, in order.
+toList : Bytes -> List Int
+toList =
+    Kernel.kernel "Bytes_toList"
+
+
+-- | `get i bytes` — the byte at the 0-based index `i`, as an `Int` in `0..255`.
+--
+-- Returns `Nothing` when `i` is negative or not below `length bytes`; unlike
+-- `slice`, a negative index does not count from the end.  Each call copies
+-- the buffer it reads, so a loop of `get` over one buffer costs its length
+-- per step: walk a large buffer with `toList` instead.
+get : Int -> Bytes -> Maybe Int
+get =
+    Kernel.kernel "Bytes_get"
+
+
 -- | Concatenate two byte buffers.
 append : Bytes -> Bytes -> Bytes
 append =
     Kernel.kernel "Bytes_append"
+
+
+-- | Concatenate a list of byte buffers, in order, in one allocation.
+concat : List Bytes -> Bytes
+concat =
+    Kernel.kernel "Bytes_concat"
 
 
 -- | `slice start end bytes` — return bytes in the half-open interval

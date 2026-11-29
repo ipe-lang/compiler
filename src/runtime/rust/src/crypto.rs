@@ -34,22 +34,20 @@ pub use crate::crypto_core::*;
 /// HMAC + bcrypt/PBKDF2 elsewhere in this module. Removing them would break
 /// parity; the hardening is this contract note. (Audit finding: low/weak-crypto.)
 ///
-/// Ipê `sha1 : String -> String` — hex-encoded SHA-1 digest.
+/// `Crypto.sha1 : Bytes -> Digest` — the SHA-1 digest of `msg`.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn crypto_sha1(s: String) -> String {
-    use sha1::{Digest, Sha1};
-    let mut h = Sha1::new();
-    h.update(s.as_bytes());
-    h.finalize().iter().map(|b| format!("{:02x}", b)).collect()
+#[must_use]
+pub fn crypto_sha1(msg: Vec<u8>) -> Digest {
+    use sha1::Digest as _;
+    Digest::new(DigestTag::Sha1(sha1::Sha1::digest(&msg)))
 }
 
-/// Ipê `md5 : String -> String` — hex-encoded MD5 digest.
+/// `Crypto.md5 : Bytes -> Digest` — the MD5 digest of `msg`.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn crypto_md5(s: String) -> String {
-    use md5::{Digest, Md5};
-    let mut h = Md5::new();
-    h.update(s.as_bytes());
-    h.finalize().iter().map(|b| format!("{:02x}", b)).collect()
+#[must_use]
+pub fn crypto_md5(msg: Vec<u8>) -> Digest {
+    use md5::Digest as _;
+    Digest::new(DigestTag::Md5(md5::Md5::digest(&msg)))
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -411,12 +409,12 @@ mod tests_heavy_hashes {
 
     #[test]
     fn test_sha1_empty() {
-        assert_eq!(crypto_sha1(String::new()), EMPTY_SHA1);
+        assert_eq!(crypto_digest_to_hex(crypto_sha1(Vec::new())), EMPTY_SHA1);
     }
 
     #[test]
     fn test_md5_empty() {
-        assert_eq!(crypto_md5(String::new()), EMPTY_MD5);
+        assert_eq!(crypto_digest_to_hex(crypto_md5(Vec::new())), EMPTY_MD5);
     }
 }
 

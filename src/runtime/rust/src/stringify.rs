@@ -380,6 +380,7 @@ shown_leaves! {
     "Locale" => Value;
     "EmailAddress" => Value;
     "CryptoMac" => Redacted(Reveal);
+    "CryptoDigest" => Redacted(Reveal);
     "Color" => Value;
     "ColorError" => Value;
     "WcagLevel" => Value;

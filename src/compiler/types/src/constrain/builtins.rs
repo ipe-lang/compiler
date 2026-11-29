@@ -461,6 +461,11 @@ pub struct Builtins {
     /// Produced by `hmacSha256WithKey`/`hmacSha512WithKey` or parsed by
     /// `Mac.fromHex`; extracted via `Mac.toHex`.  Lowered to `IrType::CryptoMac`.
     pub crypto_mac: Symbol,
+    /// `"Digest"` — opaque algorithm-tagged digest (`ipe_runtime::crypto_core::Digest`).
+    ///
+    /// Produced by `sha256`/`sha512`/`sha1`/`md5` over `Bytes`; extracted via
+    /// `digestToBytes`/`digestToHex`.  Lowered to `IrType::CryptoDigest`.
+    pub crypto_digest: Symbol,
     // ── Ipe.Email.EmailAddress ──────────────────────────────────────────────
     /// `"EmailAddress"` — opaque validated email address
     /// (`ipe_runtime::email::EmailAddress`).  The ONLY constructor is
@@ -883,6 +888,7 @@ impl Builtins {
             // ── Ipe.Crypto typed-key newtypes ────────────────────────────────────
             crypto_key: interner.intern("Key")?,
             crypto_mac: interner.intern("Mac")?,
+            crypto_digest: interner.intern("Digest")?,
             // ── Ipe.Email.EmailAddress ────────────────────────────────────────────
             email_address: interner.intern("EmailAddress")?,
             // ── Ipe.Auth.Principal ────────────────────────────────────────────────

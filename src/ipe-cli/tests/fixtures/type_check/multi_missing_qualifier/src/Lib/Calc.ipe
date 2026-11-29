@@ -1,8 +1,8 @@
 module Lib.Calc exposing (label)
 
+import Ipe.Bytes as Bytes
 import Ipe.String as String
-
 -- Crypto is referenced below but never imported
 label : () -> String
 label _ =
-    String.fromInt (Crypto.sha256 "test")
+    String.toUpper (Crypto.digestToHex (Crypto.sha256 (Bytes.fromString "test")))

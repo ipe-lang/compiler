@@ -189,7 +189,11 @@ mod tests {
         vec![
             case(
                 "CryptoMac",
-                &crate::crypto_core::crypto_hmac_sha256_key(key, "m".to_owned()),
+                &crate::crypto_core::crypto_hmac_sha256_key(key, b"m".to_vec()),
+            ),
+            case(
+                "CryptoDigest",
+                &crate::crypto_core::crypto_sha256(b"m".to_vec()),
             ),
             case("Bytes", &b"hello".to_vec()),
             case(

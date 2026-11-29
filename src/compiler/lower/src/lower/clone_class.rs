@@ -194,6 +194,7 @@ pub(super) fn clone_class(env: CloneEnv<'_>, t: &IrType) -> CloneClass {
         // Typed-key newtypes are `Clone` (no `Copy` — carry heap-allocated Strings).
         | IrType::CryptoKey
         | IrType::CryptoMac
+        | IrType::CryptoDigest
         | IrType::EmailAddress
         // `Locale` wraps a `String` — `Clone` but not `Copy`.
         | IrType::Locale

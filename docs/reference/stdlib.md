@@ -1014,7 +1014,11 @@ Ipe.Bytes — raw byte buffers for binary data.
 | `toHex` | Hex-encode a byte buffer (lowercase output, two hex digits per byte). |
 | `fromBase64` | Standard (RFC 4648) base-64 decode. |
 | `toBase64` | Standard (RFC 4648) base-64 encode. |
+| `fromList` | Build a buffer from a list of byte values, in order. |
+| `toList` | Every byte of the buffer as an `Int` in `0..255`, in order. |
+| `get` | `get i bytes` — the byte at the 0-based index `i`, as an `Int` in `0..255`. |
 | `append` | Concatenate two byte buffers. |
+| `concat` | Concatenate a list of byte buffers, in order, in one allocation. |
 | `slice` | `slice start end bytes` — return bytes in the half-open interval |
 
 ## Cache
@@ -1235,10 +1239,10 @@ Ipe.Crypto — cryptographic primitives.
 
 | Export | Summary |
 |--------|----------|
-| `sha256` | (no summary) |
-| `sha512` | (no summary) |
-| `sha1` | SHA-1 hash, hex-encoded. |
-| `md5` | MD5 hash, hex-encoded. |
+| `sha256` | The SHA-256 digest of the bytes. |
+| `sha512` | The SHA-512 digest of the bytes. |
+| `sha1` | The SHA-1 digest of the bytes. |
+| `md5` | The MD5 digest of the bytes. |
 | `rsaSha256Sign` | (no summary) |
 | `rsaSha256Verify` | (no summary) |
 | `constantTimeEqual` | (no summary) |
@@ -1250,6 +1254,9 @@ Ipe.Crypto — cryptographic primitives.
 | `chachaKeyFromPassword` | Derive a ChaCha20 `Key` from a password + salt string. |
 | `randomBytes` | (no summary) |
 | `randomToken` | (no summary) |
+| `Digest` | An opaque hash output, tagged with the algorithm that produced it. |
+| `digestToBytes` | The raw output bytes of a digest (32 for `sha256`, 64 for `sha512`, 20 |
+| `digestToHex` | The output of a digest rendered as lowercase hex. |
 | `Key` | An opaque cryptographic key.  Construct only via `keyFromString` |
 | `Mac` | An opaque message authentication code (HMAC output).  Inspect via |
 | `keyFromString` | Wrap a string as a `Key`: the string's bytes are the key material as |
@@ -1979,9 +1986,12 @@ Ipe.File -- filesystem I/O.
 |--------|----------|
 | `readFile` | (no summary) |
 | `readFileLimit` | `readFileLimit path cap` — read at most `cap` bytes from the file. |
-| `readFileBytes` | Read raw bytes as a list of Int.  Use for binary content |
+| `readBytes` | `readBytes path cap` — read the file's raw bytes, at most `cap` of them. |
+| `readBytesBeneath` | `readBytesBeneath root rel cap` — read the raw bytes of `rel` beneath |
 | `writeFile` | `writeFile path content` -- overwrites the file. |
 | `append` | `append path content` -- appends to the end of the file |
+| `writeBytes` | `writeBytes path content` -- creates or replaces the file with exactly |
+| `appendBytes` | `appendBytes path content` -- appends these bytes to the end of the |
 | `exists` | (no summary) |
 | `remove` | (no summary) |
 | `delete` | Alias for `remove`. |

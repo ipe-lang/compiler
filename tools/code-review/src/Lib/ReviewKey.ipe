@@ -1,5 +1,6 @@
 module Lib.ReviewKey exposing (MacKey, ReviewKey(..), keyFromLookup, keyVar, parseMacKey, readOnlyError, readOnlyNotice, readOnlyText, readReviewKey, sign, verifies)
 
+import Ipe.Bytes as Bytes
 import Ipe.Char as Char
 import Ipe.Crypto as Crypto
 import Ipe.Error as Error
@@ -126,7 +127,7 @@ sign : MacKey -> String -> String
 sign key message =
     case key of
         MacKey k ->
-            Crypto.macToHex (Crypto.hmacSha256 k message)
+            Crypto.macToHex (Crypto.hmacSha256 k (Bytes.fromString message))
 
 
 -- True exactly when `mac` is the tag of `message` under `key`: recomputed
@@ -135,4 +136,4 @@ verifies : MacKey -> String -> Crypto.Mac -> Bool
 verifies key message mac =
     case key of
         MacKey k ->
-            Crypto.verifyHmacSha256 k message mac
+            Crypto.verifyHmacSha256 k (Bytes.fromString message) mac

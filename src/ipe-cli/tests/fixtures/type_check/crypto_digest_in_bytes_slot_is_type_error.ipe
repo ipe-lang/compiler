@@ -1,0 +1,13 @@
+module Main exposing (main)
+
+import Ipe.Bytes as Bytes
+import Ipe.Crypto as Crypto
+import Ipe.Io as Io
+import Ipe.String as String
+
+-- SECURITY: a `Digest` is not `Bytes`. Passing a hash output where raw bytes
+-- are expected (here `Bytes.length`) must be a compile error; the raw output
+-- is reached only through `Crypto.digestToBytes`.
+main : Task ()
+main =
+    Io.println (String.fromInt (Bytes.length (Crypto.sha256 (Bytes.fromString "abc"))))

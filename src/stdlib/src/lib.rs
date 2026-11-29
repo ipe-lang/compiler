@@ -350,10 +350,11 @@ const RANDOM: &str = include_str!("../Ipe/Random.ipe");
 const ENCODING: &str = include_str!("../Ipe/Encoding.ipe");
 /// `Ipe.File` — file-system effects, compiled-source Layer-3.
 ///
-/// Every member but `readFileLimit` is a point-free `Kernel.kernel "File_*"`
-/// alias; `readFileLimit` is pure Ipê that unwraps its typed `ByteSize` ceiling
-/// into the private raw-`Int` kernel alias, so the documented `ByteSize`
-/// contract is the one the compiler enforces. Registered in
+/// Every member but `readFileLimit`, `readBytes` and `readBytesBeneath` is a
+/// point-free `Kernel.kernel "File_*"` alias; those three are pure Ipê that
+/// unwrap their typed `ByteSize` ceiling into a private raw-`Int` kernel
+/// alias, so the documented `ByteSize` contract is the one the compiler
+/// enforces. Registered in
 /// [`COMPILED_STD_MODULES`] (NOT `MODULES`); NOT in `STDLIB_MODULE_QUALIFIERS`,
 /// so the disjointness invariant holds.
 const FILE: &str = include_str!("../Ipe/File.ipe");
@@ -2712,7 +2713,8 @@ pub const STDLIB: &[StdlibModule] = &[
         },
     },
     // Ipe.File — Layer-3 source over the `File_*` effect kernels
-    // (`ipe_runtime::file::*`); `readFileLimit` unwraps its `ByteSize` ceiling.
+    // (`ipe_runtime::file::*`); `readFileLimit`, `readBytes` and
+    // `readBytesBeneath` unwrap their `ByteSize` ceiling.
     StdlibModule {
         dotted: "Ipe.File",
         role: Role::Compiled {

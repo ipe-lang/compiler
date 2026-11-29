@@ -723,7 +723,11 @@ pub const fn appearance_literal_args(k: KernelFn) -> &'static [(usize, LitKind)]
         | KernelFn::BytesToHex
         | KernelFn::BytesFromBase64
         | KernelFn::BytesToBase64
+        | KernelFn::BytesFromList
+        | KernelFn::BytesToList
+        | KernelFn::BytesGet
         | KernelFn::BytesAppend
+        | KernelFn::BytesConcat
         | KernelFn::BytesSlice
         | KernelFn::EncodingBase64Encode
         | KernelFn::EncodingBase64Decode
@@ -872,8 +876,11 @@ pub const fn appearance_literal_args(k: KernelFn) -> &'static [(usize, LitKind)]
         | KernelFn::FileRemove
         | KernelFn::FileMkdirAll
         | KernelFn::FileReadFileLimit
-        | KernelFn::FileReadFileBytes
+        | KernelFn::FileReadBytes
+        | KernelFn::FileReadBytesBeneath
         | KernelFn::FileAppend
+        | KernelFn::FileWriteBytes
+        | KernelFn::FileAppendBytes
         | KernelFn::FileReadDir
         | KernelFn::FileIsDir
         | KernelFn::FileTempFile
@@ -1515,6 +1522,8 @@ pub const fn appearance_literal_args(k: KernelFn) -> &'static [(usize, LitKind)]
         | KernelFn::CryptoKeyFromBytes
         | KernelFn::CryptoMacToHex
         | KernelFn::CryptoMacFromHex
+        | KernelFn::CryptoDigestToBytes
+        | KernelFn::CryptoDigestToHex
         | KernelFn::CryptoHmacSha256WithKey
         | KernelFn::CryptoHmacSha512WithKey
         | KernelFn::CryptoVerifyHmacSha256

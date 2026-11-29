@@ -1,5 +1,6 @@
 module Main exposing (main)
 
+import Ipe.Bytes as Bytes
 import Ipe.Crypto as Crypto exposing (Key)
 import Ipe.Io as Io
 import Ipe.Maybe exposing (Maybe(..))
@@ -7,8 +8,9 @@ import Ipe.String as String
 
 
 -- `Ipe.Crypto` makes key/message role confusion a compile error. Three ideas:
---   • Hashes (`sha256`, `sha512`, ...) are pure `String -> String` — deterministic
---     fingerprints, no key involved.
+--   • Hashes (`sha256`, `sha512`, ...) are pure `Bytes -> Digest` — deterministic
+--     fingerprints, no key involved. A `String` enters as bytes through
+--     `Bytes.fromString`; `digestToHex` renders the digest for display.
 --   • Every keyed operation requires a typed `Key`, not a bare `String`. You build
 --     a `Key` once, at the boundary, with `keyFromString`; passing a plaintext
 --     message where a `Key` is expected does not type-check, so a message can
@@ -29,7 +31,7 @@ signingKey =
 -- it cannot be called with a bare string.
 sign : Key -> String -> String
 sign key message =
-    Crypto.macToHex (Crypto.hmacSha256 key message)
+    Crypto.macToHex (Crypto.hmacSha256 key (Bytes.fromString message))
 
 
 -- Verify a presented signature against the freshly computed one, in constant
@@ -42,7 +44,7 @@ verify key message presented =
 
 main =
     do
-        Io.println ("sha256(hello): " ++ Crypto.sha256 "hello")
+        Io.println ("sha256(hello): " ++ Crypto.digestToHex (Crypto.sha256 (Bytes.fromString "hello")))
         case signingKey of
             Just key ->
                 let

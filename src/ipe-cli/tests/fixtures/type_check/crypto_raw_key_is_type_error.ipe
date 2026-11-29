@@ -1,5 +1,6 @@
 module Main exposing (main)
 
+import Ipe.Bytes as Bytes
 import Ipe.Crypto as Crypto
 import Ipe.Io as Io
 
@@ -9,4 +10,4 @@ import Ipe.Io as Io
 -- raw-`String`-key HMAC spelling to fall back to.
 main : Task ()
 main =
-    Io.println (Crypto.macToHex (Crypto.hmacSha256 "not-a-key" "message"))
+    Io.println (Crypto.macToHex (Crypto.hmacSha256 "not-a-key" (Bytes.fromString "message")))

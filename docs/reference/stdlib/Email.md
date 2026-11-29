@@ -66,7 +66,7 @@ an invalid address a compile error rather than a runtime bounce.
 
 A file attachment.  `content` carries the raw bytes as `Bytes`
 (`Vec<u8>` on Rust).  Use `Bytes.fromString` for text content or
-`File.readFileBytes` for binary files.
+`File.readBytes` for binary files.
 
 ## `EmailProvider`
 
@@ -110,7 +110,7 @@ defaultAttachment : String -> Attachment
 
 `defaultAttachment "report.pdf"` — Attachment named with empty
 mime type + empty byte content.  Pair with `withMimeType` + `withContent`
-(or pass `File.readFileBytes` output directly to `withContent`).
+(or pass `File.readBytes` output directly to `withContent`).
 
 ## `withMimeType`
 

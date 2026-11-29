@@ -6,7 +6,7 @@ ciphertext, an image, a length-prefixed frame.
 
 ## The mental model
 
-Two knots.
+Four knots.
 
 - **`Bytes` is a distinct type, not `String`.** An Ipê `String` is always valid
   UTF-8; `Bytes` has no such constraint. They are kept apart on purpose — a
@@ -20,6 +20,19 @@ Two knots.
   the codecs: `toHex`/`toBase64` are total (any buffer has a hex/base64 form),
   while `fromHex`/`fromBase64` return `Maybe Bytes` (the input might be malformed).
   Encoding *out* of `Bytes` never fails; decoding *into* it might.
+  `fromList : List Int -> Maybe Bytes` follows the same rule: a value outside
+  `0..255` is not a byte, so the whole list is refused with `Nothing`.
+- **A byte read out is an `Int`, and an index outside the buffer is
+  `Nothing`.** `Bytes.get i buffer` is `Maybe Int`, `Nothing` for a negative
+  `i` or one at or past `length`; `toList` reads every byte as an `Int`. Each
+  call that hands `get` a buffer the program uses again copies that whole
+  buffer, so calling `get` in a loop over a buffer costs time quadratic in its
+  length. To walk a whole buffer, `toList` it once and walk the list.
+- **Grow with `append`, keep offsets as `Int`.** A buffer built in a loop
+  grows with `append` (or `concat` over a list of parts, which joins them in
+  one pass). Keep the running offset as an `Int` beside the accumulator, and
+  never read `length` of the accumulator in the loop to find where you are:
+  the offset you already hold is the answer, and the buffer is the output.
 
 ## A worked example: inspecting a buffer
 
@@ -129,7 +142,8 @@ the program fall over — the worst case is a `Nothing` you handle.
   example. `ipe doc Ipe.Bytes.slice` covers the clamping index behaviour.
 - **Sibling guides:** [Text encodings](encoding.md) — the `String`-to-`String`
   codecs, for when your payload *is* text. [Maybe](maybe.md), which `toString`
-  and the decoders return. Hashing and encryption produce `Bytes` digests — see
-  `ipe doc Ipe.Crypto`.
+  and the decoders return. [Cryptography](crypto.md) — hashes take `Bytes` and
+  return a `Digest`, read back with `digestToBytes`. [Files](file.md) —
+  `File.readBytes` and `File.writeBytes` move `Bytes` to and from disk.
 - **Concepts:** [Types and inference](types.md) — how a distinct primitive type
   keeps binary and text apart. [Pure functions and immutability](pure-functions.md).

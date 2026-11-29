@@ -232,6 +232,43 @@ fn crypto_typed_key_path_type_checks() -> TestResult {
     Ok(())
 }
 
+/// SECURITY: a digest, its raw bytes, and a hash input are three distinct
+/// roles. A `Digest` where `Bytes` belongs, `Bytes` where a `Digest` belongs,
+/// and a `String` as an HMAC message are each a compile-time TYPE MISMATCH, so
+/// a hash output is never re-read as arbitrary bytes nor text hashed without
+/// naming its encoding.
+#[test]
+fn crypto_digest_and_message_roles_are_not_interchangeable() -> TestResult {
+    for fixture_name in [
+        "crypto_digest_in_bytes_slot_is_type_error.ipe",
+        "crypto_bytes_as_digest_is_type_error.ipe",
+        "crypto_string_message_to_hmac_is_type_error.ipe",
+    ] {
+        let (ok, _, stderr) = check_fixture(fixture_name)?;
+        assert!(!ok, "{fixture_name} must NOT type-check");
+        assert!(
+            stderr.contains("IPE-T0001") && stderr.contains("TYPE MISMATCH"),
+            "{fixture_name}: the role-mismatch diagnostic must be shown, got:\n{stderr}"
+        );
+    }
+    Ok(())
+}
+
+/// The digest path type-checks: `Bytes.fromString` encodes the input, a hash
+/// returns a `Digest`, and `digestToHex` / `digestToBytes` read it. This is the
+/// positive counterpart to
+/// `crypto_digest_and_message_roles_are_not_interchangeable`.
+#[test]
+fn crypto_digest_path_type_checks() -> TestResult {
+    let (ok, stdout, stderr) = check_fixture("crypto_digest_to_hex_ok.ipe")?;
+    assert!(ok, "the digest path must type-check, got stderr:\n{stderr}");
+    assert!(
+        stdout.contains("type-checks"),
+        "a clean check prints a friendly success message, got:\n{stdout}"
+    );
+    Ok(())
+}
+
 /// A program importing `Ipe.Test` — a compiled-source stdlib module that
 /// declares its own `Test` type — must resolve through injection and type-check,
 /// exactly as `ipe dev build` would. A bare single-module path fails name

@@ -465,6 +465,8 @@ pub enum BuiltinTag {
     CryptoKey,
     /// `CryptoMac` — the nullary opaque role-typed MAC output.
     CryptoMac,
+    /// `CryptoDigest` — the nullary opaque algorithm-tagged digest output.
+    CryptoDigest,
     /// `EmailAddress` — the nullary opaque validated email address.
     EmailAddress,
     /// `Principal` — the nullary opaque authenticated subject. No Ipê
@@ -2745,6 +2747,10 @@ pub enum StdlibKernel {
     BytesFromBase64,
     BytesToBase64,
     BytesAppend,
+    BytesFromList,
+    BytesToList,
+    BytesGet,
+    BytesConcat,
     BytesSlice,
     // ── Encoding ────────────────────────────────────────────────────────────
     EncodingBase64Encode,
@@ -2982,7 +2988,10 @@ pub enum StdlibKernel {
     FileRemove,
     FileMkdirAll,
     FileReadFileLimit,
-    FileReadFileBytes,
+    FileReadBytes,
+    FileReadBytesBeneath,
+    FileWriteBytes,
+    FileAppendBytes,
     FileAppend,
     FileReadDir,
     FileIsDir,
@@ -4619,13 +4628,17 @@ pub enum StdlibKernel {
     CryptoKeyFromBytes,
     /// `Mac.toHex : Mac -> String` — the single extraction boundary for MAC output.
     CryptoMacToHex,
+    /// `Crypto.digestToBytes : Digest -> Bytes` — the raw hash output.
+    CryptoDigestToBytes,
+    /// `Crypto.digestToHex : Digest -> String` — the hash output as lowercase hex.
+    CryptoDigestToHex,
     /// `Mac.fromHex : String -> Maybe Mac` — the single parse boundary for a stored tag.
     CryptoMacFromHex,
-    /// `Crypto.hmacSha256WithKey : Key -> String -> Mac` — typed HMAC-SHA256.
+    /// `Crypto.hmacSha256WithKey : Key -> Bytes -> Mac` — typed HMAC-SHA256.
     CryptoHmacSha256WithKey,
-    /// `Crypto.hmacSha512WithKey : Key -> String -> Mac` — typed HMAC-SHA512.
+    /// `Crypto.hmacSha512WithKey : Key -> Bytes -> Mac` — typed HMAC-SHA512.
     CryptoHmacSha512WithKey,
-    /// `Crypto.verifyHmacSha256 : Key -> String -> Mac -> Bool` — recompute, then
+    /// `Crypto.verifyHmacSha256 : Key -> Bytes -> Mac -> Bool` — recompute, then
     /// compare in constant time.
     CryptoVerifyHmacSha256,
 
@@ -5432,7 +5445,11 @@ impl StdlibKernel {
                 IpeOrder,
             ),
             Self::BytesToBase64 => d("Bytes", "toBase64", 1, Pure, "bytes_to_base64", IpeOrder),
+            Self::BytesFromList => d("Bytes", "fromList", 1, Pure, "bytes_from_list", IpeOrder),
+            Self::BytesToList => d("Bytes", "toList", 1, Pure, "bytes_to_list", IpeOrder),
+            Self::BytesGet => d("Bytes", "get", 2, Pure, "bytes_get", IpeOrder),
             Self::BytesAppend => d("Bytes", "append", 2, Pure, "bytes_append", IpeOrder),
+            Self::BytesConcat => d("Bytes", "concat", 1, Pure, "bytes_concat", IpeOrder),
             Self::BytesSlice => d("Bytes", "slice", 3, Pure, "bytes_slice", IpeOrder),
             // ── Encoding ────────────────────────────────────────────────────
             Self::EncodingBase64Encode => d(
@@ -5907,12 +5924,22 @@ impl StdlibKernel {
                 "file_read_file_limit",
                 IpeOrder,
             ),
-            Self::FileReadFileBytes => d(
+            Self::FileReadBytes => d("File", "readBytes", 2, Pure, "file_read_bytes", IpeOrder),
+            Self::FileReadBytesBeneath => d(
                 "File",
-                "readFileBytes",
-                1,
+                "readBytesBeneath",
+                3,
                 Pure,
-                "file_read_file_bytes",
+                "file_read_bytes_beneath",
+                IpeOrder,
+            ),
+            Self::FileWriteBytes => d("File", "writeBytes", 2, Pure, "file_write_bytes", IpeOrder),
+            Self::FileAppendBytes => d(
+                "File",
+                "appendBytes",
+                2,
+                Pure,
+                "file_append_bytes",
                 IpeOrder,
             ),
             Self::FileAppend => d("File", "append", 2, Pure, "file_append", IpeOrder),
@@ -8324,6 +8351,22 @@ impl StdlibKernel {
                 IpeOrder,
             ),
             Self::CryptoMacToHex => d("Mac", "toHex", 1, Pure, "crypto_mac_to_hex", IpeOrder),
+            Self::CryptoDigestToBytes => d(
+                "Crypto",
+                "digestToBytes",
+                1,
+                Pure,
+                "crypto_digest_to_bytes",
+                IpeOrder,
+            ),
+            Self::CryptoDigestToHex => d(
+                "Crypto",
+                "digestToHex",
+                1,
+                Pure,
+                "crypto_digest_to_hex",
+                IpeOrder,
+            ),
             Self::CryptoMacFromHex => d("Mac", "fromHex", 1, Pure, "crypto_mac_from_hex", IpeOrder),
             Self::CryptoHmacSha256WithKey => d(
                 "Crypto",
@@ -8735,6 +8778,10 @@ impl StdlibKernel {
         Self::BytesFromBase64,
         Self::BytesToBase64,
         Self::BytesAppend,
+        Self::BytesFromList,
+        Self::BytesToList,
+        Self::BytesGet,
+        Self::BytesConcat,
         Self::BytesSlice,
         // Encoding
         Self::EncodingBase64Encode,
@@ -8899,7 +8946,10 @@ impl StdlibKernel {
         Self::FileRemove,
         Self::FileMkdirAll,
         Self::FileReadFileLimit,
-        Self::FileReadFileBytes,
+        Self::FileReadBytes,
+        Self::FileReadBytesBeneath,
+        Self::FileWriteBytes,
+        Self::FileAppendBytes,
         Self::FileAppend,
         Self::FileReadDir,
         Self::FileIsDir,
@@ -9691,6 +9741,8 @@ impl StdlibKernel {
         Self::CryptoKeyFromString,
         Self::CryptoKeyFromBytes,
         Self::CryptoMacToHex,
+        Self::CryptoDigestToBytes,
+        Self::CryptoDigestToHex,
         Self::CryptoMacFromHex,
         Self::CryptoHmacSha256WithKey,
         Self::CryptoHmacSha512WithKey,
@@ -10277,6 +10329,15 @@ impl StdlibKernel {
         // fromHex / fromBase64 : String -> Maybe Bytes
         const MAYBE_BYTES: TyShape = TyShape::Con(BuiltinTag::Maybe, &[BYTES]);
         const STRING_TO_MAYBE_BYTES: TyShape = TyShape::Fun(&STRING, &MAYBE_BYTES);
+        // fromList : List Int -> Maybe Bytes / toList : Bytes -> List Int
+        const LIST_INT_TO_MAYBE_BYTES: TyShape = TyShape::Fun(&LIST_INT, &MAYBE_BYTES);
+        const BYTES_TO_LIST_INT: TyShape = TyShape::Fun(&BYTES, &LIST_INT);
+        // get : Int -> Bytes -> Maybe Int
+        const BYTES_TO_MAYBE_INT: TyShape = TyShape::Fun(&BYTES, &MAYBE_INT);
+        const INT_TO_BYTES_TO_MAYBE_INT: TyShape = TyShape::Fun(&INT, &BYTES_TO_MAYBE_INT);
+        // concat : List Bytes -> Bytes
+        const LIST_BYTES: TyShape = TyShape::Con(BuiltinTag::List, &[BYTES]);
+        const LIST_BYTES_TO_BYTES: TyShape = TyShape::Fun(&LIST_BYTES, &BYTES);
 
         // ── Tuple-shaped schemes (pairs / paired projections). ──
         // fst / snd : (a, b) -> a  /  (a, b) -> b
@@ -10459,6 +10520,7 @@ impl StdlibKernel {
         const HTTP_METHOD: TyShape = TyShape::Con(BuiltinTag::HttpMethod, &[]);
         const CRYPTO_KEY: TyShape = TyShape::Con(BuiltinTag::CryptoKey, &[]);
         const CRYPTO_MAC: TyShape = TyShape::Con(BuiltinTag::CryptoMac, &[]);
+        const CRYPTO_DIGEST: TyShape = TyShape::Con(BuiltinTag::CryptoDigest, &[]);
         const EMAIL_ADDRESS: TyShape = TyShape::Con(BuiltinTag::EmailAddress, &[]);
         const CLAIMS: TyShape = TyShape::Con(BuiltinTag::Claims, &[]);
         // The nullary config-tag ADTs, returned by their constructor kernels.
@@ -10639,9 +10701,15 @@ impl StdlibKernel {
         // `Path -> Int -> Task String` (file.readFileLimit).
         const INT_TO_TASK_STRING: TyShape = TyShape::Fun(&INT, &TASK_STRING);
         const PATH_TO_INT_TO_TASK_STRING: TyShape = TyShape::Fun(&PATH, &INT_TO_TASK_STRING);
-        // `Path -> Task (List Int)` (file.readFileBytes).
-        const TASK_LIST_INT: TyShape = TyShape::Con(BuiltinTag::Task, &[LIST_INT]);
-        const PATH_TO_TASK_LIST_INT: TyShape = TyShape::Fun(&PATH, &TASK_LIST_INT);
+        // `Path -> Int -> Task Bytes` (file.readBytes).
+        const INT_TO_TASK_BYTES: TyShape = TyShape::Fun(&INT, &TASK_BYTES);
+        const PATH_TO_INT_TO_TASK_BYTES: TyShape = TyShape::Fun(&PATH, &INT_TO_TASK_BYTES);
+        // `Path -> Path -> Int -> Task Bytes` (file.readBytesBeneath).
+        const PATH_TO_PATH_TO_INT_TO_TASK_BYTES: TyShape =
+            TyShape::Fun(&PATH, &PATH_TO_INT_TO_TASK_BYTES);
+        // `Path -> Bytes -> Task ()` (file.writeBytes / appendBytes).
+        const BYTES_TO_TASK_UNIT: TyShape = TyShape::Fun(&BYTES, &TASK_UNIT);
+        const PATH_TO_BYTES_TO_TASK_UNIT: TyShape = TyShape::Fun(&PATH, &BYTES_TO_TASK_UNIT);
         // `Path -> Task (List Path)` (file.walk).
         const LIST_PATH: TyShape = TyShape::Con(BuiltinTag::List, &[PATH]);
         const TASK_LIST_PATH: TyShape = TyShape::Con(BuiltinTag::Task, &[LIST_PATH]);
@@ -11135,15 +11203,19 @@ impl StdlibKernel {
         const STRING_TO_MAYBE_CRYPTO_KEY: TyShape = TyShape::Fun(&STRING, &MAYBE_CRYPTO_KEY);
         const STRING_TO_CRYPTO_KEY: TyShape = TyShape::Fun(&STRING, &CRYPTO_KEY);
         const CRYPTO_MAC_TO_STRING: TyShape = TyShape::Fun(&CRYPTO_MAC, &STRING);
-        const STRING_TO_CRYPTO_MAC: TyShape = TyShape::Fun(&STRING, &CRYPTO_MAC);
-        const CRYPTO_KEY_TO_STRING_TO_CRYPTO_MAC: TyShape =
-            TyShape::Fun(&CRYPTO_KEY, &STRING_TO_CRYPTO_MAC);
+        const BYTES_TO_CRYPTO_MAC: TyShape = TyShape::Fun(&BYTES, &CRYPTO_MAC);
+        const CRYPTO_KEY_TO_BYTES_TO_CRYPTO_MAC: TyShape =
+            TyShape::Fun(&CRYPTO_KEY, &BYTES_TO_CRYPTO_MAC);
+        // Hashes: `Bytes -> Digest`, read back as `Bytes` or hex.
+        const BYTES_TO_CRYPTO_DIGEST: TyShape = TyShape::Fun(&BYTES, &CRYPTO_DIGEST);
+        const CRYPTO_DIGEST_TO_BYTES: TyShape = TyShape::Fun(&CRYPTO_DIGEST, &BYTES);
+        const CRYPTO_DIGEST_TO_STRING: TyShape = TyShape::Fun(&CRYPTO_DIGEST, &STRING);
         const MAYBE_CRYPTO_MAC: TyShape = TyShape::Con(BuiltinTag::Maybe, &[CRYPTO_MAC]);
         const STRING_TO_MAYBE_CRYPTO_MAC: TyShape = TyShape::Fun(&STRING, &MAYBE_CRYPTO_MAC);
         const CRYPTO_MAC_TO_BOOL: TyShape = TyShape::Fun(&CRYPTO_MAC, &BOOL);
-        const STRING_TO_CRYPTO_MAC_TO_BOOL: TyShape = TyShape::Fun(&STRING, &CRYPTO_MAC_TO_BOOL);
-        const CRYPTO_KEY_TO_STRING_TO_CRYPTO_MAC_TO_BOOL: TyShape =
-            TyShape::Fun(&CRYPTO_KEY, &STRING_TO_CRYPTO_MAC_TO_BOOL);
+        const BYTES_TO_CRYPTO_MAC_TO_BOOL: TyShape = TyShape::Fun(&BYTES, &CRYPTO_MAC_TO_BOOL);
+        const CRYPTO_KEY_TO_BYTES_TO_CRYPTO_MAC_TO_BOOL: TyShape =
+            TyShape::Fun(&CRYPTO_KEY, &BYTES_TO_CRYPTO_MAC_TO_BOOL);
         const STRING_TO_STRING_TO_CRYPTO_KEY: TyShape =
             TyShape::Fun(&STRING, &STRING_TO_CRYPTO_KEY);
         const STRING_TO_RESULT_ERR_STRING: TyShape = TyShape::Fun(&STRING, &RESULT_ERR_STRING);
@@ -12770,10 +12842,6 @@ impl StdlibKernel {
             | Self::StringTrim
             | Self::StringTrimStart
             | Self::StringTrimEnd
-            | Self::CryptoSha256
-            | Self::CryptoSha512
-            | Self::CryptoSha1
-            | Self::CryptoMd5
             | Self::EncodingBase64Encode
             | Self::EncodingUrlEncode
             | Self::EncodingHexEncode
@@ -12828,6 +12896,10 @@ impl StdlibKernel {
             Self::BytesFromString => Some(&STRING_TO_BYTES),
             Self::BytesToHex | Self::BytesToBase64 => Some(&BYTES_TO_STRING),
             Self::BytesAppend => Some(&BYTES_TO_BYTES_TO_BYTES),
+            Self::BytesFromList => Some(&LIST_INT_TO_MAYBE_BYTES),
+            Self::BytesToList => Some(&BYTES_TO_LIST_INT),
+            Self::BytesGet => Some(&INT_TO_BYTES_TO_MAYBE_INT),
+            Self::BytesConcat => Some(&LIST_BYTES_TO_BYTES),
             Self::BytesSlice => Some(&INT_TO_INT_TO_BYTES_TO_BYTES),
 
             // ── Time (pure calendar kernels — no Task wrap). ──
@@ -13086,6 +13158,7 @@ impl StdlibKernel {
             Self::SystemLoadEnv => Some(&UNIT_TO_TASK_UNIT),
             Self::SystemSetenv => Some(&STRING_TO_STRING_TO_TASK_UNIT),
             Self::FileWriteFile | Self::FileAppend => Some(&PATH_TO_STRING_TO_TASK_UNIT),
+            Self::FileWriteBytes | Self::FileAppendBytes => Some(&PATH_TO_BYTES_TO_TASK_UNIT),
             Self::FileCopy | Self::FileRename => Some(&PATH_TO_PATH_TO_TASK_UNIT),
             Self::SystemGetArg => Some(&INT_TO_TASK_MAYBE_STRING),
             Self::SystemGetenvInt => Some(&STRING_TO_TASK_INT),
@@ -13093,7 +13166,8 @@ impl StdlibKernel {
             Self::FileExists | Self::FileIsDir => Some(&PATH_TO_TASK_BOOL),
             Self::FileReadDir => Some(&PATH_TO_TASK_LIST_STRING),
             Self::FileReadFileLimit => Some(&PATH_TO_INT_TO_TASK_STRING),
-            Self::FileReadFileBytes => Some(&PATH_TO_TASK_LIST_INT),
+            Self::FileReadBytes => Some(&PATH_TO_INT_TO_TASK_BYTES),
+            Self::FileReadBytesBeneath => Some(&PATH_TO_PATH_TO_INT_TO_TASK_BYTES),
             Self::FileWalk => Some(&PATH_TO_TASK_LIST_PATH),
             Self::FileWalkMatching => Some(&PATH_TO_BOOL_TO_TASK_LIST_PATH),
 
@@ -13254,10 +13328,15 @@ impl StdlibKernel {
                 Some(&STRING_TO_MAYBE_CRYPTO_KEY)
             }
             Self::CryptoMacToHex => Some(&CRYPTO_MAC_TO_STRING),
+            Self::CryptoSha256 | Self::CryptoSha512 | Self::CryptoSha1 | Self::CryptoMd5 => {
+                Some(&BYTES_TO_CRYPTO_DIGEST)
+            }
+            Self::CryptoDigestToBytes => Some(&CRYPTO_DIGEST_TO_BYTES),
+            Self::CryptoDigestToHex => Some(&CRYPTO_DIGEST_TO_STRING),
             Self::CryptoMacFromHex => Some(&STRING_TO_MAYBE_CRYPTO_MAC),
-            Self::CryptoVerifyHmacSha256 => Some(&CRYPTO_KEY_TO_STRING_TO_CRYPTO_MAC_TO_BOOL),
+            Self::CryptoVerifyHmacSha256 => Some(&CRYPTO_KEY_TO_BYTES_TO_CRYPTO_MAC_TO_BOOL),
             Self::CryptoHmacSha256WithKey | Self::CryptoHmacSha512WithKey => {
-                Some(&CRYPTO_KEY_TO_STRING_TO_CRYPTO_MAC)
+                Some(&CRYPTO_KEY_TO_BYTES_TO_CRYPTO_MAC)
             }
             // Key-derivation returns a typed `Key`.
             Self::CryptoAesKeyFromPassword | Self::CryptoChachaKeyFromPassword => {
@@ -14533,7 +14612,10 @@ impl StdlibKernel {
             | Self::FileRemove
             | Self::FileMkdirAll
             | Self::FileReadFileLimit
-            | Self::FileReadFileBytes
+            | Self::FileReadBytes
+            | Self::FileReadBytesBeneath
+            | Self::FileWriteBytes
+            | Self::FileAppendBytes
             | Self::FileAppend
             | Self::FileReadDir
             | Self::FileIsDir
@@ -15011,6 +15093,10 @@ impl StdlibKernel {
             | Self::BytesFromBase64
             | Self::BytesToBase64
             | Self::BytesAppend
+            | Self::BytesFromList
+            | Self::BytesToList
+            | Self::BytesGet
+            | Self::BytesConcat
             | Self::BytesSlice
             | Self::EncodingBase64Encode
             | Self::EncodingBase64Decode
@@ -15668,6 +15754,8 @@ impl StdlibKernel {
             | Self::CryptoKeyFromString
             | Self::CryptoKeyFromBytes
             | Self::CryptoMacToHex
+            | Self::CryptoDigestToBytes
+            | Self::CryptoDigestToHex
             | Self::CryptoMacFromHex
             | Self::CryptoHmacSha256WithKey
             | Self::CryptoHmacSha512WithKey
@@ -15817,7 +15905,10 @@ impl StdlibKernel {
             | Self::FileRemove
             | Self::FileMkdirAll
             | Self::FileReadFileLimit
-            | Self::FileReadFileBytes
+            | Self::FileReadBytes
+            | Self::FileReadBytesBeneath
+            | Self::FileWriteBytes
+            | Self::FileAppendBytes
             | Self::FileAppend
             | Self::FileReadDir
             | Self::FileIsDir
@@ -16244,6 +16335,10 @@ impl StdlibKernel {
             | Self::BytesFromBase64
             | Self::BytesToBase64
             | Self::BytesAppend
+            | Self::BytesFromList
+            | Self::BytesToList
+            | Self::BytesGet
+            | Self::BytesConcat
             | Self::BytesSlice
             | Self::EncodingBase64Encode
             | Self::EncodingBase64Decode
@@ -16871,6 +16966,8 @@ impl StdlibKernel {
             | Self::CryptoKeyFromString
             | Self::CryptoKeyFromBytes
             | Self::CryptoMacToHex
+            | Self::CryptoDigestToBytes
+            | Self::CryptoDigestToHex
             | Self::CryptoMacFromHex
             | Self::CryptoHmacSha256WithKey
             | Self::CryptoHmacSha512WithKey
@@ -17388,6 +17485,10 @@ impl StdlibKernel {
                 | Self::BytesFromBase64
                 | Self::BytesToBase64
                 | Self::BytesAppend
+                | Self::BytesFromList
+                | Self::BytesToList
+                | Self::BytesGet
+                | Self::BytesConcat
                 | Self::BytesSlice
                 | Self::EncodingBase64Encode
                 | Self::EncodingBase64Decode
@@ -17704,7 +17805,8 @@ impl StdlibKernel {
     /// and their `Key`-typed `WithKey` forms), the constant-time compare, the
     /// entropy pair (`randomBytes`/`randomToken`), and the typed `Key`/`Mac`
     /// newtype kernels (`Key.fromString` / `Key.fromBytes` / `Mac.toHex` /
-    /// `Mac.fromHex`), plus the typed tag check `Crypto.verifyHmacSha256`.
+    /// `Mac.fromHex`), the typed tag check `Crypto.verifyHmacSha256`, and the
+    /// `Digest` extractors (`Crypto.digestToBytes` / `Crypto.digestToHex`).
     ///
     /// EXCLUDES RSA sign/verify: although their emit symbols reside in
     /// `crypto_core.rs`, their bodies are `#[cfg(feature = "crypto")]` (they pull
@@ -17735,6 +17837,8 @@ impl StdlibKernel {
                 | Self::CryptoKeyFromString
                 | Self::CryptoKeyFromBytes
                 | Self::CryptoMacToHex
+                | Self::CryptoDigestToBytes
+                | Self::CryptoDigestToHex
                 | Self::CryptoMacFromHex
                 | Self::CryptoVerifyHmacSha256
         )
@@ -18477,6 +18581,10 @@ impl StdlibKernel {
             | Self::BytesFromBase64
             | Self::BytesToBase64
             | Self::BytesAppend
+            | Self::BytesFromList
+            | Self::BytesToList
+            | Self::BytesGet
+            | Self::BytesConcat
             | Self::BytesSlice
             | Self::EncodingBase64Encode
             | Self::EncodingBase64Decode
@@ -18622,7 +18730,10 @@ impl StdlibKernel {
             | Self::FileRemove
             | Self::FileMkdirAll
             | Self::FileReadFileLimit
-            | Self::FileReadFileBytes
+            | Self::FileReadBytes
+            | Self::FileReadBytesBeneath
+            | Self::FileWriteBytes
+            | Self::FileAppendBytes
             | Self::FileAppend
             | Self::FileReadDir
             | Self::FileIsDir
@@ -19275,6 +19386,8 @@ impl StdlibKernel {
             | Self::CryptoKeyFromString
             | Self::CryptoKeyFromBytes
             | Self::CryptoMacToHex
+            | Self::CryptoDigestToBytes
+            | Self::CryptoDigestToHex
             | Self::CryptoMacFromHex
             | Self::CryptoHmacSha256WithKey
             | Self::CryptoHmacSha512WithKey
@@ -20685,6 +20798,29 @@ mod tests {
 
         for (kernel, expected) in cases {
             assert_eq!(kernel.def().capability, *expected, "{kernel:?}");
+        }
+    }
+
+    /// Every `Ipe.File` kernel (qualifier `"File"`) touches the disk, so each
+    /// discloses the `filesystem` axis: a new read or write kernel classified
+    /// under any other arm would run under a manifest that never granted it.
+    #[test]
+    fn every_file_kernel_discloses_the_filesystem_capability() {
+        use super::Capability;
+        let file_kernels: Vec<&StdlibKernel> = StdlibKernel::ALL
+            .iter()
+            .filter(|k| k.decl().qualifier == "File")
+            .collect();
+        assert!(
+            !file_kernels.is_empty(),
+            "no `File` kernel found: the qualifier moved"
+        );
+        for k in file_kernels {
+            assert_eq!(
+                k.def().capability,
+                Some(Capability::Filesystem),
+                "{k:?} must disclose `filesystem`"
+            );
         }
     }
 

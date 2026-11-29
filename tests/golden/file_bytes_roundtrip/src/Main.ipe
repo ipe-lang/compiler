@@ -1,0 +1,37 @@
+module Main exposing (main)
+
+import Ipe.ByteSize as ByteSize
+import Ipe.Bytes as Bytes exposing (Bytes)
+import Ipe.File as File
+import Ipe.Io as Io
+import Ipe.Maybe exposing (Maybe(..))
+import Ipe.Path as Path
+import Ipe.Task as Task
+
+-- `File.writeBytes`, `File.appendBytes` and `File.readBytes` round-trip raw
+-- bytes, non-UTF-8 ones included, through a temp file. A read whose cap is
+-- the file's exact size succeeds; a cap one byte short is refused, never a
+-- truncated read.
+
+
+orEmpty : Maybe Bytes -> Bytes
+orEmpty built =
+    case built of
+        Just bytes ->
+            bytes
+
+        Nothing ->
+            Bytes.empty
+
+
+main =
+    do
+        raw <- File.tempFile "ipe-file-bytes"
+        path <- Task.fromResult (Path.fromString raw)
+        File.writeBytes path (orEmpty (Bytes.fromList [ 0, 255, 10, 128 ]))
+        File.appendBytes path (Bytes.fromString "ok")
+        whole <- File.readBytes path (ByteSize.bytes 6)
+        Io.println (Bytes.toHex whole)
+        short <- Task.onError (\_ -> Task.succeed "refused") (Task.map Bytes.toHex (File.readBytes path (ByteSize.bytes 5)))
+        Io.println short
+        File.remove path

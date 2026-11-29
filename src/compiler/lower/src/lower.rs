@@ -3491,6 +3491,7 @@ fn ir_type_mentions_generic(ty: &IrType, tv: Symbol) -> bool {
         // Typed-key newtypes are non-parametric — no type var.
         | IrType::CryptoKey
         | IrType::CryptoMac
+        | IrType::CryptoDigest
         | IrType::EmailAddress
         // `Locale` is non-parametric — no type var.
         | IrType::Locale
@@ -3654,6 +3655,7 @@ fn ir_type_generic_in_carrier(ty: &IrType, tv: Symbol, is_carrier: fn(&IrType) -
         | IrType::EmailProvider
         | IrType::CryptoKey
         | IrType::CryptoMac
+        | IrType::CryptoDigest
         | IrType::EmailAddress
         | IrType::Locale
         | IrType::Principal
@@ -3778,6 +3780,7 @@ fn ir_type_generic_reaches_bare(ty: &IrType, tv: Symbol) -> bool {
         | IrType::EmailProvider
         | IrType::CryptoKey
         | IrType::CryptoMac
+        | IrType::CryptoDigest
         | IrType::EmailAddress
         | IrType::Locale
         | IrType::Principal
@@ -8026,6 +8029,7 @@ fn carrier_shape(ty: &IrType) -> CarrierShape<'_> {
         | IrType::CsvDoc
         | IrType::CryptoKey
         | IrType::CryptoMac
+        | IrType::CryptoDigest
         | IrType::EmailMessage
         | IrType::EmailAttachment
         | IrType::EmailSesConfig
@@ -8449,6 +8453,7 @@ const fn tag_carrier(tag: ipe_kernels::BuiltinTag) -> TagCarrier {
         | BuiltinTag::Duration
         | BuiltinTag::CryptoKey
         | BuiltinTag::CryptoMac
+        | BuiltinTag::CryptoDigest
         | BuiltinTag::EmailAddress
         | BuiltinTag::Principal
         | BuiltinTag::Claims
@@ -10176,6 +10181,7 @@ impl ProgramShapeTag {
             | BuiltinTag::Duration
             | BuiltinTag::CryptoKey
             | BuiltinTag::CryptoMac
+            | BuiltinTag::CryptoDigest
             | BuiltinTag::EmailAddress
             | BuiltinTag::Principal
             | BuiltinTag::Claims
@@ -11977,6 +11983,7 @@ const fn ir_type_label(ty: &IrType) -> &'static str {
         IrType::EmailProvider => "EmailProvider",
         IrType::CryptoKey => "Key",
         IrType::CryptoMac => "Mac",
+        IrType::CryptoDigest => "Digest",
         IrType::EmailAddress => "EmailAddress",
         IrType::Url => "Url",
         IrType::UrlRelative => "Url.Relative",
@@ -15292,6 +15299,7 @@ impl<'a> Lowerer<'a> {
             | IrType::EmailProvider
             | IrType::CryptoKey
             | IrType::CryptoMac
+            | IrType::CryptoDigest
             | IrType::EmailAddress
             | IrType::Locale
             | IrType::Principal
@@ -20483,6 +20491,9 @@ impl<'a> Lowerer<'a> {
                 // `Mac` is `Ipe.Crypto`'s opaque role-typed HMAC output.
                 // Backed by `ipe_runtime::crypto::Mac`.
                 "Mac" => Ok(IrType::CryptoMac),
+                // `Digest` is `Ipe.Crypto`'s opaque algorithm-tagged digest.
+                // Backed by `ipe_runtime::crypto_core::Digest`.
+                "Digest" => Ok(IrType::CryptoDigest),
                 // `EmailAddress` is `Ipe.Email`'s opaque validated address.
                 // Backed by `ipe_runtime::email::EmailAddress`.
                 "EmailAddress" => Ok(IrType::EmailAddress),
@@ -22603,6 +22614,9 @@ impl<'a> Lowerer<'a> {
                 // `Mac` is `Ipe.Crypto`'s opaque role-typed HMAC output.
                 // Backed by `ipe_runtime::crypto::Mac`.
                 "Mac" => Ok(IrType::CryptoMac),
+                // `Digest` is `Ipe.Crypto`'s opaque algorithm-tagged digest.
+                // Backed by `ipe_runtime::crypto_core::Digest`.
+                "Digest" => Ok(IrType::CryptoDigest),
                 // `EmailAddress` is `Ipe.Email`'s opaque validated address.
                 // Backed by `ipe_runtime::email::EmailAddress`.
                 "EmailAddress" => Ok(IrType::EmailAddress),
@@ -29332,6 +29346,9 @@ impl<'a> Lowerer<'a> {
                 | KernelFn::BytesToHex
                 | KernelFn::BytesFromBase64
                 | KernelFn::BytesToBase64
+                | KernelFn::BytesFromList
+                | KernelFn::BytesToList
+                | KernelFn::BytesConcat
                 // ── Encoding arity-1 ────────────────────────────────────
                 | KernelFn::EncodingBase64Encode
                 | KernelFn::EncodingBase64Decode
@@ -29450,7 +29467,6 @@ impl<'a> Lowerer<'a> {
                 | KernelFn::FileExists
                 | KernelFn::FileRemove
                 | KernelFn::FileMkdirAll
-                | KernelFn::FileReadFileBytes
                 | KernelFn::FileReadDir
                 | KernelFn::FileIsDir
                 | KernelFn::FileTempFile
@@ -29736,6 +29752,7 @@ impl<'a> Lowerer<'a> {
                 | KernelFn::SetPartition
                 // ── Bytes arity-2 ────────────────────────────────────────────
                 | KernelFn::BytesAppend
+                | KernelFn::BytesGet
                 // ── JsonEnc arity-2 ─────────────────────────────────────
                 | KernelFn::JsonEncList
                 | KernelFn::JsonEncEncode
@@ -29808,7 +29825,10 @@ impl<'a> Lowerer<'a> {
                 // ── File arity-2 ────────────────────────────────────────
                 | KernelFn::FileWriteFile
                 | KernelFn::FileReadFileLimit
+                | KernelFn::FileReadBytes
                 | KernelFn::FileAppend
+                | KernelFn::FileWriteBytes
+                | KernelFn::FileAppendBytes
                 | KernelFn::FileCopy
                 | KernelFn::FileRename
                 | KernelFn::FileWalkMatching
@@ -29941,6 +29961,8 @@ impl<'a> Lowerer<'a> {
                 | KernelFn::DictUpdate
                 // ── Bytes arity-3 ────────────────────────────────────────────
                 | KernelFn::BytesSlice
+                // ── File arity-3 ─────────────────────────────────────────────
+                | KernelFn::FileReadBytesBeneath
                 // ── JsonDec arity-3 ─────────────────────────────────────
                 | KernelFn::JsonDecMap2
                 | KernelFn::JsonDecPRequired
@@ -30938,6 +30960,8 @@ impl<'a> Lowerer<'a> {
                 | KernelFn::CryptoKeyFromBytes
                 | KernelFn::CryptoMacToHex
                 | KernelFn::CryptoMacFromHex
+                | KernelFn::CryptoDigestToBytes
+                | KernelFn::CryptoDigestToHex
                 | KernelFn::EmailAddressParse
                 | KernelFn::EmailAddressToString
                 // `Locale.fromTag`/`Locale.toTag` are arity-1.
@@ -30949,7 +30973,7 @@ impl<'a> Lowerer<'a> {
             Callee::Kernel(
                 KernelFn::CryptoHmacSha256WithKey | KernelFn::CryptoHmacSha512WithKey,
             ) => Ok(2),
-            // `Crypto.verifyHmacSha256 : Key -> String -> Mac -> Bool`.
+            // `Crypto.verifyHmacSha256 : Key -> Bytes -> Mac -> Bool`.
             Callee::Kernel(KernelFn::CryptoVerifyHmacSha256) => Ok(3),
             // ── Ipe.Color constructor kernels ──
             Callee::Kernel(
@@ -32040,7 +32064,11 @@ impl<'a> Lowerer<'a> {
                     ("Bytes", "toHex") => Ok(Callee::Kernel(KernelFn::BytesToHex)),
                     ("Bytes", "fromBase64") => Ok(Callee::Kernel(KernelFn::BytesFromBase64)),
                     ("Bytes", "toBase64") => Ok(Callee::Kernel(KernelFn::BytesToBase64)),
+                    ("Bytes", "fromList") => Ok(Callee::Kernel(KernelFn::BytesFromList)),
+                    ("Bytes", "toList") => Ok(Callee::Kernel(KernelFn::BytesToList)),
+                    ("Bytes", "get") => Ok(Callee::Kernel(KernelFn::BytesGet)),
                     ("Bytes", "append") => Ok(Callee::Kernel(KernelFn::BytesAppend)),
+                    ("Bytes", "concat") => Ok(Callee::Kernel(KernelFn::BytesConcat)),
                     ("Bytes", "slice") => Ok(Callee::Kernel(KernelFn::BytesSlice)),
                     // ── Encoding kernels ─────────────────────────────
                     ("Encoding", "base64Encode") => {
@@ -32098,6 +32126,10 @@ impl<'a> Lowerer<'a> {
                     ("Crypto", "sha512") => Ok(Callee::Kernel(KernelFn::CryptoSha512)),
                     ("Crypto", "sha1") => Ok(Callee::Kernel(KernelFn::CryptoSha1)),
                     ("Crypto", "md5") => Ok(Callee::Kernel(KernelFn::CryptoMd5)),
+                    ("Crypto", "digestToBytes") => {
+                        Ok(Callee::Kernel(KernelFn::CryptoDigestToBytes))
+                    }
+                    ("Crypto", "digestToHex") => Ok(Callee::Kernel(KernelFn::CryptoDigestToHex)),
                     ("Crypto", "hmacSha256") => {
                         Ok(Callee::Kernel(KernelFn::CryptoHmacSha256WithKey))
                     }
@@ -32242,8 +32274,13 @@ impl<'a> Lowerer<'a> {
                     ("File", "remove") => Ok(Callee::Kernel(KernelFn::FileRemove)),
                     ("File", "mkdirAll") => Ok(Callee::Kernel(KernelFn::FileMkdirAll)),
                     ("File", "readFileLimit") => Ok(Callee::Kernel(KernelFn::FileReadFileLimit)),
-                    ("File", "readFileBytes") => Ok(Callee::Kernel(KernelFn::FileReadFileBytes)),
+                    ("File", "readBytes") => Ok(Callee::Kernel(KernelFn::FileReadBytes)),
+                    ("File", "readBytesBeneath") => {
+                        Ok(Callee::Kernel(KernelFn::FileReadBytesBeneath))
+                    }
                     ("File", "append") => Ok(Callee::Kernel(KernelFn::FileAppend)),
+                    ("File", "writeBytes") => Ok(Callee::Kernel(KernelFn::FileWriteBytes)),
+                    ("File", "appendBytes") => Ok(Callee::Kernel(KernelFn::FileAppendBytes)),
                     ("File", "readDir") => Ok(Callee::Kernel(KernelFn::FileReadDir)),
                     ("File", "isDir") => Ok(Callee::Kernel(KernelFn::FileIsDir)),
                     ("File", "tempFile") => Ok(Callee::Kernel(KernelFn::FileTempFile)),
@@ -41620,6 +41657,7 @@ mod tests {
             | ipe_ir::IrType::EmailProvider
             | ipe_ir::IrType::CryptoKey
             | ipe_ir::IrType::CryptoMac
+            | ipe_ir::IrType::CryptoDigest
             | ipe_ir::IrType::EmailAddress
             | ipe_ir::IrType::Locale
             | ipe_ir::IrType::Principal

@@ -8,8 +8,10 @@
 -- Every function is effectful (touches the disk) so the return is
 -- always `Task Error _`.
 module Ipe.File exposing
-    ( readFile, readFileLimit, readFileBytes
+    ( readFile, readFileLimit
+    , readBytes, readBytesBeneath
     , writeFile, append
+    , writeBytes, appendBytes
     , exists, remove, delete
     , mkdirAll, readDir, isDir
     , walk, walkMatching
@@ -21,6 +23,7 @@ import Ipe.Ffi.Kernel as Kernel
 import Ipe.Error exposing (Error)
 import Ipe.Path exposing (Path)
 import Ipe.ByteSize as ByteSize exposing (ByteSize)
+import Ipe.Bytes exposing (Bytes)
 
 
 -- Read
@@ -47,10 +50,35 @@ readFileLimitKernel : Path -> Int -> Task Error String
 readFileLimitKernel = Kernel.kernel "File_readFileLimit"
 
 
--- | Read raw bytes as a list of Int.  Use for binary content
--- (images, encrypted blobs); use `readFile` for UTF-8 text.
-readFileBytes : Path -> Task Error (List Int)
-readFileBytes = Kernel.kernel "File_readFileBytes"
+-- | `readBytes path cap` — read the file's raw bytes, at most `cap` of them.
+-- Use for binary content (images, archives, encrypted blobs); use
+-- `readFile` for UTF-8 text.  The ceiling is the smaller of `cap` and
+-- `IPE_FILE_READ_MAX`; a larger file is an `Err`, never a truncation.  On
+-- Unix anything but a regular file (a FIFO, a device, a socket, a
+-- directory) is refused without blocking; symbolic links are followed.
+readBytes : Path -> ByteSize -> Task Error Bytes
+readBytes path cap =
+    readBytesKernel path (ByteSize.toBytes cap)
+
+
+readBytesKernel : Path -> Int -> Task Error Bytes
+readBytesKernel = Kernel.kernel "File_readBytes"
+
+
+-- | `readBytesBeneath root rel cap` — read the raw bytes of `rel` beneath
+-- the absolute directory `root`, following no symbolic link.  `rel` must be
+-- relative, with no empty, `.` or `..` component; a link at any component,
+-- a non-regular file, or a file with more than one hard link is refused.
+-- The ceiling is the smaller of `cap` and `IPE_FILE_READ_MAX`, as for
+-- `readBytes`.  On a platform without a handle-relative open (Windows,
+-- wasm) every call is refused.
+readBytesBeneath : Path -> Path -> ByteSize -> Task Error Bytes
+readBytesBeneath root rel cap =
+    readBytesBeneathKernel root rel (ByteSize.toBytes cap)
+
+
+readBytesBeneathKernel : Path -> Path -> Int -> Task Error Bytes
+readBytesBeneathKernel = Kernel.kernel "File_readBytesBeneath"
 
 
 -- Write
@@ -65,6 +93,18 @@ writeFile = Kernel.kernel "File_writeFile"
 -- (creates it if absent).
 append : Path -> String -> Task Error ()
 append = Kernel.kernel "File_append"
+
+
+-- | `writeBytes path content` -- creates or replaces the file with exactly
+-- these bytes.
+writeBytes : Path -> Bytes -> Task Error ()
+writeBytes = Kernel.kernel "File_writeBytes"
+
+
+-- | `appendBytes path content` -- appends these bytes to the end of the
+-- file (creates it if absent).
+appendBytes : Path -> Bytes -> Task Error ()
+appendBytes = Kernel.kernel "File_appendBytes"
 
 
 -- Existence + removal

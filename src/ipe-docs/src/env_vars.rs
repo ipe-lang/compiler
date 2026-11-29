@@ -722,9 +722,11 @@ static HAND_TABLE: &[EnvVar] = &[
     EnvVar {
         name: "IPE_FILE_READ_MAX",
         default: Cow::Borrowed("536870912 (512 MiB)"),
-        purpose: "Maximum bytes `File.readFile` reads in a single call; 0 refuses every \
-                  non-empty file; a non-numeric value makes the read fail. Prevents OOM \
-                  from unexpectedly large files.",
+        purpose: "Maximum bytes one `File` read takes in a single call: `File.readFile` \
+                  reads at most this, and `File.readFileLimit`, `File.readBytes` and \
+                  `File.readBytesBeneath` at most the smaller of this and their own cap; \
+                  0 refuses every non-empty file; a non-numeric value makes the read \
+                  fail. Prevents OOM from unexpectedly large files.",
         subsystem: Subsystem::File,
         class: Class::Tunable,
     },

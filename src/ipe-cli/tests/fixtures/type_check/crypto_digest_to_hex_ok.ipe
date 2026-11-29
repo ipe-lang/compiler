@@ -1,0 +1,17 @@
+module Main exposing (main)
+
+import Ipe.Bytes as Bytes
+import Ipe.Crypto as Crypto
+import Ipe.Io as Io
+import Ipe.String as String
+
+-- The digest path type-checks: text enters as `Bytes`, the hash is a
+-- `Digest`, and `digestToHex` / `digestToBytes` read it. This is the positive
+-- counterpart of the digest role-mismatch fixtures.
+main : Task ()
+main =
+    let
+        digest =
+            Crypto.sha256 (Bytes.fromString "abc")
+    in
+    Io.println (Crypto.digestToHex digest ++ " " ++ String.fromInt (Bytes.length (Crypto.digestToBytes digest)))

@@ -285,8 +285,24 @@ pub fn file_read_file_limit(path: ipe_runtime::path::Path, limit: i64) -> IpeTas
     ipe_runtime::file::file_read_file_limit(path, limit)
 }
 
-pub fn file_read_file_bytes(path: ipe_runtime::path::Path) -> IpeTask<Vec<i64>> {
-    ipe_runtime::file::file_read_file_bytes(path)
+pub fn file_read_bytes(path: ipe_runtime::path::Path, limit: i64) -> IpeTask<Vec<u8>> {
+    ipe_runtime::file::file_read_bytes(path, limit)
+}
+
+pub fn file_read_bytes_beneath(
+    root: ipe_runtime::path::Path,
+    rel: ipe_runtime::path::Path,
+    limit: i64,
+) -> IpeTask<Vec<u8>> {
+    ipe_runtime::file::file_read_bytes_beneath(root, rel, limit)
+}
+
+pub fn file_write_bytes(path: ipe_runtime::path::Path, content: Vec<u8>) -> IpeTask<()> {
+    ipe_runtime::file::file_write_bytes(path, content)
+}
+
+pub fn file_append_bytes(path: ipe_runtime::path::Path, content: Vec<u8>) -> IpeTask<()> {
+    ipe_runtime::file::file_append_bytes(path, content)
 }
 
 pub fn file_append(path: ipe_runtime::path::Path, content: String) -> IpeTask<()> {
