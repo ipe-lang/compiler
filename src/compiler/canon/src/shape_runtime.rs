@@ -418,9 +418,10 @@ pub fn classify(path: &str) -> ModuleClass {
     // Non-`Ipe.` paths: the auto-imported pure prelude, or a user/dep module.
     // Neither carries a placement constraint here, so both are treated as pure —
     // a user module's own stdlib imports are gated when it is resolved.
-    let Some(rest) = path.strip_prefix("Ipe.") else {
+    let rest = ipe_intern::stdlib_short_name(path);
+    if rest == path {
         return ModuleClass::Pure;
-    };
+    }
     // A compiled-source `Ipe.*` module: the first segment decides the family,
     // so every sub-module of a family (`Ipe.Db`, `Ipe.Db.Store`) shares a row.
     //

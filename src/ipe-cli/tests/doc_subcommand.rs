@@ -1615,3 +1615,94 @@ fn help_doc_names_guide_term() {
         "stdout: {stdout}"
     );
 }
+
+/// Bare, module-suffix and fully-qualified spellings of one stdlib member
+/// open the identical entry.
+///
+/// The checked signature is read from the fully-qualified spelling's own
+/// output, never retyped, so the test cannot drift from the real one.
+#[test]
+fn three_spellings_open_the_identical_entry() -> io::Result<()> {
+    let dir = fresh_dir("three_spellings")?;
+    let (ok, qualified, stderr) = run_in(&dir, &["doc", "Ipe.String.padLeft", "--plain"]);
+    assert!(ok, "the qualified spelling must open:\n{stderr}");
+    assert!(
+        qualified.starts_with("Ipe.String.padLeft : "),
+        "{qualified}"
+    );
+    for key in ["padLeft", "String.padLeft"] {
+        let (ok, stdout, stderr) = run_in(&dir, &["doc", key, "--plain"]);
+        assert!(ok, "`{key}` must open:\n{stderr}");
+        assert_eq!(
+            stdout, qualified,
+            "`{key}` must open the same entry as `Ipe.String.padLeft`"
+        );
+    }
+    Ok(())
+}
+
+/// `embed` is a key two owners share: `Ipe.Html.embed` and the kernel
+/// member `Ipe.Tea.Web.embed`. The miss exits non-zero and lists exactly
+/// those two owners as the term that opens each — not merely "ambiguous".
+#[test]
+fn shared_member_name_lists_every_owner() -> io::Result<()> {
+    let dir = fresh_dir("shared_member")?;
+    let (ok, stdout, stderr) = run_in(&dir, &["doc", "embed", "--plain"]);
+    assert!(!ok, "`embed` names two owners:\n{stdout}");
+    assert!(stdout.is_empty(), "{stdout}");
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "exactly the two owners, nothing else:\n{stderr}"
+    );
+    for owner in ["Ipe.Html.embed", "Ipe.Tea.Web.embed"] {
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with(&format!("{owner}\t"))),
+            "the miss names {owner}:\n{stderr}"
+        );
+        let (ok, _stdout, stderr) = run_in(&dir, &["doc", owner, "--plain"]);
+        assert!(ok, "owner `{owner}` must open on its own:\n{stderr}");
+    }
+    Ok(())
+}
+
+/// A typo in a fully-qualified member name misses, and the closest-match
+/// list names the member the typo was reaching for (l6ke's case).
+#[test]
+fn qualified_typo_misses_and_suggests_the_real_name() -> io::Result<()> {
+    let dir = fresh_dir("qualified_typo")?;
+    let (ok, stdout, stderr) = run_in(&dir, &["doc", "Ipe.File.redFile", "--plain"]);
+    assert!(!ok, "a typo must not open:\n{stdout}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.starts_with("Ipe.File.readFile\t")),
+        "the typo'd member is among the closest entries:\n{stderr}"
+    );
+    Ok(())
+}
+
+/// A near-miss on a kernel member's veneer name never auto-opens: the run
+/// exits non-zero and prints nothing to stdout, even though the real entry
+/// is the single closest match.
+#[test]
+fn near_miss_on_a_kernel_veneer_name_does_not_auto_open() -> io::Result<()> {
+    let dir = fresh_dir("kernel_near_miss")?;
+    let (ok, stdout, stderr) = run_in(&dir, &["doc", "sha257", "--plain"]);
+    assert!(!ok, "a near-miss must not auto-open:\n{stdout}");
+    assert!(
+        stdout.is_empty(),
+        "no entry is printed on a miss:\n{stdout}"
+    );
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.starts_with("Ipe.Crypto.sha256\t")),
+        "the close match is still listed:\n{stderr}"
+    );
+    Ok(())
+}

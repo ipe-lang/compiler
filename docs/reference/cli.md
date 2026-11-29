@@ -63,7 +63,7 @@ Check a program through type inference and lowering, without building or running
 ipe type-check [<path>]
 ```
 
-**Arguments:** A module file under `src/` or `tests/` of the current directory's project, a project directory, or a package.ipe. Defaults to the current directory's project, every entry.
+**Arguments:** A module file under `src/` or `tests/` of the current directory's project, a project directory, or a package.ipe. Defaults to the current directory's project: every program it builds, then its test program `tests/Main.ipe` when present. Nothing is built.
 
 **Flags:**
 
@@ -77,7 +77,7 @@ Run extensible static analysis over Ipê source (idiom, consistency, safety-by-c
 ipe lint [<path>]
 ```
 
-**Arguments:** A module file of this project, whose findings alone are reported and fixed, or a project directory. Defaults to the current directory's project, every module.
+**Arguments:** A module file of this project, whose findings alone are reported and fixed, or a project directory. Defaults to the current directory's project: every module of `src/`, then every module of `tests/` the test program `tests/Main.ipe` sees, when it is present. A `tests/` module at the path of a `src/` module is shadowed, as in `ipe test`.
 
 **Flags:**
 

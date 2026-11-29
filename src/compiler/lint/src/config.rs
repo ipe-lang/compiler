@@ -17,6 +17,7 @@ use ipe_diagnostics::terminal::TerminalSafe;
 use ipe_intern::Interner;
 use ipe_syntax::{Expr, Expr_, Module};
 
+use crate::directive::{self, DirectiveError, Scope};
 use crate::finding::Severity;
 use crate::registry;
 
@@ -345,162 +346,65 @@ fn line_col(src: &str, byte: u32) -> (usize, usize) {
     (line, col)
 }
 
-/// The 0-based line numbers carrying an inline `-- ipe-lint: allow <rule>`
-/// suppression, mapped to the set of rule names suppressed there.
+/// The inline `-- ipe-lint: allow <rule>` suppressions of one source, by line.
 ///
 /// A suppression silences a finding on its own line and on the next
 /// source line — so a comment placed on the line above a signature suppresses a
 /// finding that points at the signature. `all` suppresses every rule on the line.
 #[derive(Clone, Debug, Default)]
 pub struct Suppressions {
-    /// 0-based line number → rule names suppressed for that line's findings.
-    by_line: BTreeMap<usize, RuleSet>,
-    /// Unknown rule names seen in inline suppressions: `(0-based line, name)`.
-    /// An unknown name is never honoured (fail-closed); the caller turns each
-    /// entry into an `unknown-suppression` finding so the user sees a typo.
-    pub unknowns: Vec<(usize, String)>,
+    /// 0-based line number → the scope of the directive on that line.
+    by_line: BTreeMap<usize, Scope>,
+    /// Every `ipe-lint:` comment refused as a directive, in source order.
+    ///
+    /// A refused directive suppresses nothing (fail-closed); the caller turns
+    /// each entry into one `unknown-suppression` finding so the user sees why.
+    pub refusals: Vec<RefusedDirective>,
 }
 
-/// The rules suppressed at one line: an explicit set, or everything (`all`).
-#[derive(Clone, Debug)]
-enum RuleSet {
-    /// Only these named rules.
-    Named(std::collections::BTreeSet<String>),
-    /// Every rule (`-- ipe-lint: allow all`).
-    All,
-}
-
-/// The marker introducing an inline suppression comment.
-const MARKER: &str = "-- ipe-lint: allow ";
-
-/// Iterate over every logical line of `src`, yielding
-/// `(line_no, line_start, piece)` where:
-/// - `line_no` is the 0-based line index, agreeing with `zero_based_line`,
-/// - `line_start` is the byte offset of the line's first byte in `src`,
-/// - `piece` is the line's text INCLUDING its terminator (`\n`, `\r\n`, or
-///   bare `\r`).
-///
-/// Handles all three line-ending styles so suppression scanning and line
-/// attribution agree on bare-CR (old-Mac), CRLF (Windows), and LF (Unix)
-/// sources.
-fn lines_with_offsets(src: &str) -> impl Iterator<Item = (usize, usize, &str)> {
-    let bytes = src.as_bytes();
-    let mut pos: usize = 0;
-    let mut line_no: usize = 0;
-    std::iter::from_fn(move || {
-        if pos >= bytes.len() {
-            return None;
-        }
-        let line_start = pos;
-        // Scan forward to the next line terminator.
-        while matches!(bytes.get(pos), Some(&b) if b != b'\n' && b != b'\r') {
-            pos += 1;
-        }
-        // Consume the terminator(s): `\r\n` counts as one line.
-        match bytes.get(pos) {
-            Some(&b'\r') => {
-                pos += 1;
-                if matches!(bytes.get(pos), Some(&b'\n')) {
-                    pos += 1;
-                }
-            }
-            Some(_) => {
-                // b'\n'
-                pos += 1;
-            }
-            None => {}
-        }
-        let piece = src.get(line_start..pos).unwrap_or("");
-        let current_line = line_no;
-        line_no += 1;
-        Some((current_line, line_start, piece))
-    })
-}
-
-/// True when byte offset `at` lies within any half-open `[lo, hi)` span.
-fn byte_in_any_span(at: usize, spans: &[Span]) -> bool {
-    spans
-        .iter()
-        .any(|s| at >= s.lo as usize && at < s.hi as usize)
+/// An `ipe-lint:` comment that is not a well-formed directive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefusedDirective {
+    /// The whole `--` comment, from its dashes to its line break.
+    pub span: Span,
+    /// Why it was refused.
+    pub error: DirectiveError,
 }
 
 impl Suppressions {
-    /// Scan `src` for inline suppression comments.
+    /// Read the inline suppressions of `src` from its line comments.
     ///
-    /// A marker is honoured ONLY when its bytes fall inside an actual line
-    /// comment — never when the identical bytes appear inside a string, triple
-    /// string, char, or doc-comment literal. The lexer is the single source of
-    /// truth for what is literal content: it records a span for every literal
-    /// token and discards line comments as trivia, so a byte covered by no
-    /// literal-token span is not string data. A marker whose leading `--` lies
-    /// within a literal span is that literal's content and cannot suppress —
-    /// fail-closed, so string data never silences a genuine finding.
+    /// Only a `--` comment the lexer itself skips as trivia is read, so a
+    /// directive spelled in a string's or char's text, a `{- -}` block comment
+    /// or a `{-| -}` doc comment is inert; a `--` comment in a `"""` string's
+    /// `{{expr}}` body is code's own comment and is read. Each comment body is
+    /// parsed once by [`directive::parse`]; a refused body records one
+    /// [`RefusedDirective`] and suppresses nothing.
     ///
     /// If the source does not lex, no suppression is recognised: absent proof a
-    /// marker is a real comment, the finding stands.
+    /// comment is real, the finding stands.
     #[must_use]
     pub fn scan(src: &str) -> Self {
-        // Fail closed on an unlexable source: with no literal-span proof, no
-        // byte can be shown to be a comment, so recognise NO suppression — a
-        // marker on a source the lexer refuses must never silence a finding.
-        let Some(literal_spans) = ipe_parse::try_literal_source_spans(src) else {
+        let Some(comments) = ipe_parse::try_line_comment_spans(src) else {
             return Self::default();
         };
-        let mut by_line: BTreeMap<usize, RuleSet> = BTreeMap::new();
-        let mut unknowns: Vec<(usize, String)> = Vec::new();
-        // Iterate over every logical line, handling all three line-ending
-        // styles (`\n`, `\r\n`, bare `\r`). Each iteration yields:
-        //   line_no   — 0-based logical line index (matches `zero_based_line`)
-        //   line_start — byte offset of the line's first byte in `src`
-        //   piece      — the line's bytes, INCLUDING the terminator(s)
-        // Using the raw byte loop (rather than `split_inclusive('\n')`) keeps
-        // the byte-offset accounting exact for the literal-span check: we need
-        // `marker_at` to be a true whole-source byte offset so it can be
-        // compared against the lexer's literal spans.
-        for (line_no, line_start, piece) in lines_with_offsets(src) {
-            let Some(idx) = piece.find(MARKER) else {
-                continue;
-            };
-            // Byte offset of the marker's leading `-` within the whole source.
-            let marker_at = line_start + idx;
-            if byte_in_any_span(marker_at, &literal_spans) {
-                // The marker is inside a string/char/doc-comment literal — data,
-                // not a directive. It cannot suppress.
-                continue;
-            }
-            let rest = piece
-                .get(idx + MARKER.len()..)
-                .unwrap_or("")
-                .trim_matches(|c: char| c == '\r' || c == '\n' || c == ' ');
-            if rest == "all" {
-                by_line.insert(line_no, RuleSet::All);
-                continue;
-            }
-            // Comma- or space-separated rule names after the marker.
-            // Each name is validated against the registry: an unknown name is
-            // collected as a typo rather than silently accepted (fail-closed —
-            // a misspelled suppression must never silently pass a real finding).
-            let mut known_names: std::collections::BTreeSet<String> =
-                std::collections::BTreeSet::new();
-            let mut unknown_names: Vec<String> = Vec::new();
-            for token in rest.split(|c: char| c == ',' || c.is_whitespace()) {
-                if token.is_empty() {
-                    continue;
+        let mut found = Self::default();
+        for span in comments {
+            let body = src
+                .get(span.lo as usize..span.hi as usize)
+                .and_then(|comment| comment.strip_prefix("--"))
+                .unwrap_or("");
+            match directive::parse(body) {
+                None => {}
+                Some(Ok(parsed)) => {
+                    found
+                        .by_line
+                        .insert(crate::zero_based_line(src, span.lo), parsed.scope);
                 }
-                if registry::is_known(token) {
-                    known_names.insert(token.to_owned());
-                } else {
-                    unknown_names.push(token.to_owned());
-                }
-            }
-            for name in unknown_names {
-                unknowns.push((line_no, name));
-            }
-            if !known_names.is_empty() {
-                by_line.insert(line_no, RuleSet::Named(known_names));
+                Some(Err(error)) => found.refusals.push(RefusedDirective { span, error }),
             }
         }
-        Self { by_line, unknowns }
+        found
     }
 
     /// True when a finding for `rule` whose source span covers
@@ -536,10 +440,8 @@ impl Suppressions {
     }
 
     fn line_suppresses(&self, rule: &str, line: usize) -> bool {
-        match self.by_line.get(&line) {
-            Some(RuleSet::All) => true,
-            Some(RuleSet::Named(names)) => names.iter().any(|n| n == rule),
-            None => false,
-        }
+        self.by_line
+            .get(&line)
+            .is_some_and(|scope| scope.covers(rule))
     }
 }

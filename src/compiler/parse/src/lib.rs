@@ -70,6 +70,27 @@ pub fn try_literal_source_spans(src: &str) -> Option<Vec<Span>> {
     )
 }
 
+/// The span of every `--` line comment in `src`, or `None` when `src` does not lex.
+///
+/// Each span runs from the comment's `--` up to its line break (a `\r` before
+/// the `\n` is inside it). The comments are exactly those the lexer's own
+/// trivia step reads, so a `--` in a string's or a char's text, a `{- -}`
+/// block comment or a `{-| -}` doc comment is never one. A `"""` string's
+/// `{{expr}}` body is code, so a `--` comment there is one, ending at the
+/// body's `}}` or line break. `None` means the lexer
+/// refused the source: no byte can be proven a line comment, so a consumer
+/// reading directives from comments must recognise none.
+#[must_use]
+pub fn try_line_comment_spans(src: &str) -> Option<Vec<Span>> {
+    lexer::lex(src).ok()?;
+    Some(
+        lexical_regions(src)
+            .filter(|region| region.context == PositionContext::LineComment)
+            .map(|region| region.span)
+            .collect(),
+    )
+}
+
 /// What a lexed token is, as [`try_source_tokens`] reports it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TokenClass {
@@ -3094,6 +3115,25 @@ mod tests {
             triple_refusal(src),
             Some((code, _)) if code == "IPE-P0072"
         ));
+    }
+
+    /// Only real `--` comments are line comments: a `--` inside a string, a
+    /// block comment or a doc comment is not one.
+    #[test]
+    fn line_comment_spans_are_the_lexers_comments_only() {
+        let src = "x = \"-- s\" -- real\n{- -- block -}\n{-| -- doc -}\ny = 1 --tail\r\n";
+        let texts: Vec<&str> = try_line_comment_spans(src)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|s| src.get(s.lo as usize..s.hi as usize))
+            .collect();
+        assert_eq!(texts, ["-- real", "--tail\r"]);
+    }
+
+    /// A source the lexer refuses yields no line comment at all.
+    #[test]
+    fn line_comment_spans_refuse_an_unlexable_source() {
+        assert_eq!(try_line_comment_spans("-- c\nx = \"open"), None);
     }
 
     /// A `"""` string refused for its shape is one closed region through its
