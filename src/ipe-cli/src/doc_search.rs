@@ -362,10 +362,9 @@ fn classify(
         Tier::Substring
     } else if all_words(q, key, title) {
         Tier::AllWords
-    } else if let Some(distance) = typo {
-        return Some((Tier::Typo, usize::from(distance.get())));
     } else {
-        return None;
+        let distance = typo?;
+        return Some((Tier::Typo, usize::from(distance.get())));
     };
     Some((tier, 0))
 }
