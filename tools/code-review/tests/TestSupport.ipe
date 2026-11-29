@@ -237,7 +237,7 @@ fixtureHex label =
             Bytes.toHex (Bytes.fromString label)
     in
     if String.length hex > 64 then
-        Crypto.sha256 label
+        Crypto.digestToHex (Crypto.sha256 (Bytes.fromString label))
 
     else
         String.padRight 64 '0' hex
@@ -1504,7 +1504,7 @@ rawMac : String -> String
 rawMac input =
     case Crypto.keyFromString testKeyHex of
         Just key ->
-            Crypto.macToHex (Crypto.hmacSha256 key input)
+            Crypto.macToHex (Crypto.hmacSha256 key (Bytes.fromString input))
 
         Nothing ->
             ""

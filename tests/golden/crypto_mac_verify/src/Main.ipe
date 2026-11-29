@@ -1,5 +1,6 @@
 module Main exposing (main)
 
+import Ipe.Bytes as Bytes
 import Ipe.Char
 import Ipe.Crypto as Crypto
 import Ipe.Io as Io
@@ -27,7 +28,7 @@ verdict : Crypto.Key -> String -> String -> String
 verdict key message hex =
     case Crypto.macFromHex hex of
         Just mac ->
-            if Crypto.verifyHmacSha256 key message mac then
+            if Crypto.verifyHmacSha256 key (Bytes.fromString message) mac then
                 "valid"
 
             else
@@ -52,8 +53,8 @@ main =
                     , verdict key "Hi There" (String.toUpper rfcTag)
                     , verdict key "Hi There!" rfcTag
                     , verdict key "Hi There" flippedTag
-                    , verdict key "Hi There" (Crypto.macToHex (Crypto.hmacSha512 key "Hi There"))
+                    , verdict key "Hi There" (Crypto.macToHex (Crypto.hmacSha512 key (Bytes.fromString "Hi There")))
                     , verdict key "Hi There" (String.append "0x" rfcTag)
-                    , verdict key "Hi There" (Crypto.macToHex (Crypto.hmacSha256 key "Hi There"))
+                    , verdict key "Hi There" (Crypto.macToHex (Crypto.hmacSha256 key (Bytes.fromString "Hi There")))
                     ]
                 )

@@ -1,0 +1,16 @@
+module Main exposing (main)
+
+import Ipe.Crypto as Crypto
+import Ipe.Io as Io
+
+-- SECURITY: the HMAC message is `Bytes`, never a text encoding. A bare
+-- `String` message must be a compile error; text enters through
+-- `Bytes.fromString`.
+main : Task ()
+main =
+    case Crypto.keyFromString "s3cret-signing-key" of
+        Just key ->
+            Io.println (Crypto.macToHex (Crypto.hmacSha256 key "message"))
+
+        Nothing ->
+            Io.println "empty key rejected at the boundary"

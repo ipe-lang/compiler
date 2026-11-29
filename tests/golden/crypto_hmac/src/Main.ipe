@@ -1,5 +1,6 @@
 module Main exposing (main)
 import Ipe.Io as Io
+import Ipe.Bytes as Bytes
 import Ipe.Char
 import Ipe.Crypto as Crypto
 import Ipe.String
@@ -17,8 +18,8 @@ main =
 
         Just key ->
             let
-                h256 = Crypto.hmacSha256 key "Hi There"
+                h256 = Crypto.hmacSha256 key (Bytes.fromString "Hi There")
 
-                h512 = Crypto.hmacSha512 key "Hi There"
+                h512 = Crypto.hmacSha512 key (Bytes.fromString "Hi There")
             in
             Io.println (String.join " " [ Crypto.macToHex h256, Crypto.macToHex h512 ])

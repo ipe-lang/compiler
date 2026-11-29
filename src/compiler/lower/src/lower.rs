@@ -30973,7 +30973,7 @@ impl<'a> Lowerer<'a> {
             Callee::Kernel(
                 KernelFn::CryptoHmacSha256WithKey | KernelFn::CryptoHmacSha512WithKey,
             ) => Ok(2),
-            // `Crypto.verifyHmacSha256 : Key -> String -> Mac -> Bool`.
+            // `Crypto.verifyHmacSha256 : Key -> Bytes -> Mac -> Bool`.
             Callee::Kernel(KernelFn::CryptoVerifyHmacSha256) => Ok(3),
             // ── Ipe.Color constructor kernels ──
             Callee::Kernel(
@@ -32126,6 +32126,10 @@ impl<'a> Lowerer<'a> {
                     ("Crypto", "sha512") => Ok(Callee::Kernel(KernelFn::CryptoSha512)),
                     ("Crypto", "sha1") => Ok(Callee::Kernel(KernelFn::CryptoSha1)),
                     ("Crypto", "md5") => Ok(Callee::Kernel(KernelFn::CryptoMd5)),
+                    ("Crypto", "digestToBytes") => {
+                        Ok(Callee::Kernel(KernelFn::CryptoDigestToBytes))
+                    }
+                    ("Crypto", "digestToHex") => Ok(Callee::Kernel(KernelFn::CryptoDigestToHex)),
                     ("Crypto", "hmacSha256") => {
                         Ok(Callee::Kernel(KernelFn::CryptoHmacSha256WithKey))
                     }
@@ -38120,8 +38124,6 @@ mod tests {
         KernelFn::CryptoKeyFromBytes,
         KernelFn::CryptoMacToHex,
         KernelFn::CryptoMacFromHex,
-        KernelFn::CryptoDigestToBytes,
-        KernelFn::CryptoDigestToHex,
         KernelFn::CryptoHmacSha256WithKey,
         KernelFn::CryptoHmacSha512WithKey,
         KernelFn::CryptoVerifyHmacSha256,

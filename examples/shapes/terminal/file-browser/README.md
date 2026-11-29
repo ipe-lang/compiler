@@ -7,7 +7,8 @@ character by character.
 
 - `File.readDir "."` lists the working directory at startup.
 - Arrow keys (or `j` / `k`) move the selection; `Enter` reads the selected file
-  with `File.readFileBytes` and renders its bytes as the `Ui.cells` grid.
+  with `File.readBytes` (under a 16 MiB `ByteSize` ceiling) and renders its
+  first bytes as the `Ui.cells` grid.
 - `q` (or `Ctrl-C`) quits.
 
 `Ui.cells : List (List Char) -> Element msg` is **terminal-only**: the same

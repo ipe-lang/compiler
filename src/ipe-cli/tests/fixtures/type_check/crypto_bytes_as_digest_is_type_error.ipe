@@ -1,0 +1,12 @@
+module Main exposing (main)
+
+import Ipe.Bytes as Bytes
+import Ipe.Crypto as Crypto
+import Ipe.Io as Io
+
+-- SECURITY: `Bytes` are not a `Digest`. Raw bytes passed where a digest is
+-- expected (here `Crypto.digestToHex`) must be a compile error, so no value
+-- can stand in for a hash output without being one.
+main : Task ()
+main =
+    Io.println (Crypto.digestToHex (Bytes.fromString "abc"))

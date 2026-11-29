@@ -584,15 +584,14 @@ fn apply_fixes_refuses_mismatched_replaces() {
 /// after the dot survives.
 #[test]
 fn ipe_fix_never_rewrites_qualified_token_whole() {
-    let src =
-        "module Main exposing (main)\n\nimport Ipe.Crypto\n\nmain =\n    Crpyto.sha256 \"x\"\n";
+    let src = "module Main exposing (main)\n\nimport Ipe.Crypto\n\nmain =\n    Crpyto.constantTimeEqual \"x\" \"y\"\n";
     let dir = fix_project("fix_qualifier", FIX_MANIFEST, &[("Main.ipe", src)]);
     let (fixed, out, after) = fix_main_of(&dir);
     assert!(fixed.is_ok(), "{:?}", fixed.err());
     assert_eq!(
         after.as_deref(),
         Some(
-            "module Main exposing (main)\n\nimport Ipe.Crypto\n\nmain =\n    Crypto.sha256 \"x\"\n"
+            "module Main exposing (main)\n\nimport Ipe.Crypto\n\nmain =\n    Crypto.constantTimeEqual \"x\" \"y\"\n"
         ),
         "{out}"
     );

@@ -1,0 +1,54 @@
+module Main exposing (main)
+
+import Ipe.Bytes as Bytes exposing (Bytes)
+import Ipe.Io as Io
+import Ipe.List as List
+import Ipe.Maybe exposing (Maybe(..))
+import Ipe.String as String
+
+-- `Bytes.fromList` builds a buffer from byte values and refuses any value
+-- outside `0..255`; `Bytes.toList` and `Bytes.get` read bytes back as `Int`,
+-- `get` refusing an index outside the buffer; `Bytes.concat` joins a list of
+-- buffers in order.
+
+
+shownBuffer : Maybe Bytes -> String
+shownBuffer built =
+    case built of
+        Just bytes ->
+            Bytes.toHex bytes
+
+        Nothing ->
+            "refused"
+
+
+shownByte : Maybe Int -> String
+shownByte byte =
+    case byte of
+        Just value ->
+            String.fromInt value
+
+        Nothing ->
+            "none"
+
+
+main =
+    let
+        hi =
+            Bytes.fromString "Hi!"
+    in
+    Io.println
+        (String.join " "
+            [ shownBuffer (Bytes.fromList [ 0, 127, 128, 255 ])
+            , shownBuffer (Bytes.fromList [ 1, 256 ])
+            , shownBuffer (Bytes.fromList [ -1 ])
+            , shownBuffer (Bytes.fromList [])
+            , String.join "," (List.map String.fromInt (Bytes.toList hi))
+            , shownByte (Bytes.get 0 hi)
+            , shownByte (Bytes.get 2 hi)
+            , shownByte (Bytes.get 3 hi)
+            , shownByte (Bytes.get (-1) hi)
+            , Bytes.toHex (Bytes.concat [ hi, Bytes.empty, Bytes.fromString "ok" ])
+            , String.fromInt (Bytes.length (Bytes.concat []))
+            ]
+        )

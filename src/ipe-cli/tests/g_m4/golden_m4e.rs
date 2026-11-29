@@ -12,8 +12,14 @@
 //!   + `Bytes.append` → `"Hi! <invalid> 486921486921"` (`bytes_roundtrip`)
 //! * `Bytes.slice` — half-open interval, clamp on out-of-bounds, empty on
 //!   zero-length range → `"656c6c 0 4"` (`bytes_slice`)
+//! * `Bytes.fromList` (refusing a value outside `0..255`), `Bytes.toList`,
+//!   `Bytes.get` (refusing an index outside the buffer) and `Bytes.concat`
+//!   (`bytes_list_get_concat`)
+//! * `File.writeBytes` / `File.appendBytes` / `File.readBytes` round-trip raw
+//!   bytes through a temp file; a cap one byte short is refused
+//!   (`file_bytes_roundtrip`)
 //!
-//! All five goldens carry `oracle_divergence = true` because Ipê-Rust maps
+//! All seven goldens carry `oracle_divergence = true` because Ipê-Rust maps
 //! `Bytes` to `Vec<u8>` for proper lossless arbitrary-binary handling under
 //! Rust's UTF-8-constrained `String` (a sanctioned divergence). See
 //! `docs/architecture/divergence-policy.md`.
@@ -105,4 +111,25 @@ fn bytes_roundtrip_and_append() {
 #[test]
 fn bytes_slice() {
     assert_runs_and_matches_oracle("bytes_slice");
+}
+
+// ── Bytes.fromList / toList / get / concat ───────────────────────────────────
+
+/// `fromList` builds `[0, 127, 128, 255]` and refuses `256` and `-1`;
+/// `toList` and `get` read `"Hi!"` back as `Int`s, `get` refusing index 3 and
+/// -1; `concat` joins in order.
+/// Output: `"007f80ff refused refused  72,105,33 72 33 none none 4869216f6b 0"`.
+#[test]
+fn bytes_list_get_concat() {
+    assert_runs_and_matches_oracle("bytes_list_get_concat");
+}
+
+// ── File.writeBytes / appendBytes / readBytes ────────────────────────────────
+
+/// Raw bytes `00 ff 0a 80` written, `"ok"` appended, read back under a 6-byte
+/// cap; a 5-byte cap is refused rather than truncated.
+/// Output: `"00ff0a806f6b\nrefused"`.
+#[test]
+fn file_bytes_roundtrip() {
+    assert_runs_and_matches_oracle("file_bytes_roundtrip");
 }

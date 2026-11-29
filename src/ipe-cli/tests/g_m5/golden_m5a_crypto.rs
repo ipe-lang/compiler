@@ -11,6 +11,10 @@
 //! * `crypto_sha_hash` — `sha256` / `sha512` / `sha1` / `md5` of `"abc"`;
 //!   known standard test vectors; byte-identical output.
 //!
+//! * `crypto_digest_bytes` — `digestToBytes` widths per algorithm, its hex
+//!   agreeing with `digestToHex`, digest equality, and a hash over non-UTF-8
+//!   bytes.
+//!
 //! * `crypto_hmac` — `hmacSha256` / `hmacSha512` (typed, `Key` argument) with
 //!   RFC 4231 case-1 key (`0x0b × 20` via `keyFromBytes`) and message `"Hi
 //!   There"`; known test vectors; byte-parity.
@@ -81,17 +85,25 @@ fn assert_runs_and_matches_oracle(name: &str) {
 
 // ── sha256 / sha512 / sha1 / md5 ────────────────────────────────────────────
 
-/// `Crypto.sha256 "abc"` → the standard SHA-256 hex digest; likewise for
-/// sha512, sha1, and md5.  All four values are well-known test vectors and are
-/// byte-for-byte identical to the well-known test vectors.
+/// `Crypto.digestToHex (Crypto.sha256 (Bytes.fromString "abc"))` → the
+/// standard SHA-256 hex digest; likewise for sha512, sha1, and md5.  All four
+/// values are byte-for-byte the well-known test vectors.
 #[test]
 fn crypto_sha_hash() {
     assert_runs_and_matches_oracle("crypto_sha_hash");
 }
 
+/// A `Digest` reads as its algorithm's output width in raw bytes (32 / 64 /
+/// 20 / 16), whose hex is `digestToHex`; equal input hashes to an equal
+/// digest and a different input does not; non-UTF-8 input hashes.
+#[test]
+fn crypto_digest_bytes() {
+    assert_runs_and_matches_oracle("crypto_digest_bytes");
+}
+
 // ── HMAC-SHA256 / HMAC-SHA512 ────────────────────────────────────────────────
 
-/// `Crypto.hmacSha256 key "Hi There"` and `Crypto.hmacSha512 key "Hi There"`
+/// `Crypto.hmacSha256` and `Crypto.hmacSha512` over the bytes of `"Hi There"`
 /// with the RFC 4231 test-case-1 key (`0x0b` × 20, constructed via
 /// `Crypto.keyFromBytes`) produce the standard known MAC values (RFC 4231
 /// test vectors).
