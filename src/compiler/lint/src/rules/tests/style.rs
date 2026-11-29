@@ -82,6 +82,32 @@ fn pipeline_ignores_shallow_nesting() {
 }
 
 #[test]
+fn pipeline_still_fires_for_distinct_single_argument_stages() {
+    let help = help_of(PIPE, "    List.sum (List.map f (List.filter p xs))");
+    assert!(
+        help.contains("xs |> List.filter p |> List.map f |> List.sum"),
+        "{help}"
+    );
+}
+
+/// G19.2: `daysFromCivil`'s outermost stage hides two leading arguments
+/// (`year`, `month`); a pipe has only one visible slot per stage, so the
+/// rewrite would bury one of them.
+#[test]
+fn prefer_pipeline_skips_a_multi_argument_stage() {
+    let body = "    daysFromCivil year month (min d.day (Time.daysInMonth year month))";
+    assert!(findings(PIPE, body).is_empty());
+}
+
+/// `lo` is both the chain's subject and a leading argument of the outermost
+/// stage; the pipe form has only one slot for it, not two.
+#[test]
+fn prefer_pipeline_skips_a_subject_that_is_a_sibling_argument() {
+    let body = "    clamp lo (scale rate (add step lo))";
+    assert!(findings(PIPE, body).is_empty());
+}
+
+#[test]
 fn pipeline_ignores_a_do_bind() {
     let body = concat!(
         "    do\n",

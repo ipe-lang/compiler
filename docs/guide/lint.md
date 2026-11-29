@@ -45,7 +45,13 @@ still drive the ecosystem toward "invalid states unrepresentable".
 | `adjacent-bools` | Two or more adjacent `Bool` parameters that call sites cannot tell apart (`render True False` — which flag is which?). | advisory |
 | `wrapper-consistency` | A parameter that sibling exported APIs wrap as a newtype, but one signature leaves bare. | advisory |
 | `unsafe-convention` | A call to an `unsafe*` / `.Unsafe` escape hatch, surfaced so its use is deliberate and reviewed. | advisory |
-| `prefer-pipeline` | A call chain nested two paren levels deep. Both directions are offered as equally valid: `max 0 (min a (n + 1))` → `n + 1 \|> min a \|> max 0` or `max 0 <\| min a <\| n + 1`. A single wrap such as `f (g x)` is left alone. | ✅ `--fix` (applies the `\|>` form) |
+| `prefer-pipeline` | A call chain nested two paren levels deep, each stage showing only its own threaded argument. Both directions are offered as equally valid: `max 0 (min a (n + 1))` → `n + 1 \|> min a \|> max 0` or `max 0 <\| min a <\| n + 1`. A single wrap such as `f (g x)`, a stage hiding more than one argument, or a subject that also recurs as an argument, is left alone. | ✅ `--fix` (applies the `\|>` form) |
+| `unknown-suppression` | An inline `-- ipe-lint: allow <rule>` comment names a rule that does not exist — almost always a typo of a real rule name. | advisory |
+| `unused-imports` | An import declaration whose bound names never appear in the module body. | ✅ `--fix` (drops the unused import) |
+| `unused-bindings` | A `let` binding whose name is never referenced in the enclosing scope. | ✅ `--fix` (drops the unused binding) |
+| `wrapper-consistency-cross` | A parameter that exported APIs in *other* modules wrap as a newtype, but this signature leaves bare. | advisory |
+| `no-silent-outline-none` | `outline: none` (or `outline-style: none`) on a focus pseudo-class with no visible replacement focus style, leaving keyboard users with no focus indicator. | advisory |
+| `no-empty-icon-button-label` | A `Ui.iconButton` whose label is empty or whitespace-only, leaving the control nameless to assistive tech. | advisory |
 | `multiline-lambda-arg` | A lambda spanning several lines passed inline as a call argument; bind it by name in a `let` (or a `do`-block `let`) first. | advisory |
 | `no-bool-literal-compare` | A comparison against a `Bool` literal: `done == True` → `done`, `done /= True` → `not done`. | advisory |
 | `no-redundant-bool-if` | An `if` choosing between `Bool` literals: `if c then True else False` → `c`. | advisory |

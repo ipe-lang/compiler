@@ -129,7 +129,9 @@ use crate::doc_bundle::{
 };
 use crate::doc_index::{DocIndex, Resolved as MemberHit, Row};
 use crate::doc_pick::Pick;
-use crate::doc_search::{Closeness, DocMiss, DocQuery, MAX_QUERY_CHARS, QueryRefusal, Ranked};
+use crate::doc_search::{
+    Closeness, DocHit, DocMiss, DocQuery, MAX_QUERY_CHARS, QueryRefusal, Ranked,
+};
 use crate::doc_signature::WrittenSignatures;
 use crate::doc_term::{ServedName, SyntaxToken, TermShape, is_module_name};
 use crate::progress::{Indicator, Mode};
@@ -473,6 +475,15 @@ fn parse_doc_with(rest: &[String], notice: &mut dyn FnMut(&str)) -> Result<DocMo
 /// # Errors
 /// [`CliError::Usage`] naming the [`QueryRefusal`] of a lookup or module term.
 fn route_term(raw: &str, generate_flags: bool) -> Result<Sub, CliError> {
+    // `lint/<rule>` and `lint:<rule>` carry `/` or `:`, so [`TermShape::of`]
+    // would otherwise read them as a host path and silently generate
+    // stdlib-only docs under that name. No `DocKind` names a lint rule (that
+    // would be new `ipe doc` surface), so a shipped rule's spelling here has
+    // nowhere to resolve either way; routing it as a lookup turns that into an
+    // honest miss (see [`doc_miss`]) instead of a misleading success.
+    if lint_rule_query(raw.trim()).is_some() {
+        return parsed_term(raw).map(Sub::Lookup);
+    }
     match TermShape::of(raw.trim(), generate_flags) {
         TermShape::Operator | TermShape::Qualified | TermShape::Member | TermShape::Word => {
             parsed_term(raw).map(Sub::Lookup)
@@ -481,6 +492,15 @@ fn route_term(raw: &str, generate_flags: bool) -> Result<Sub, CliError> {
         TermShape::Module => DocQuery::parse(raw).map(Sub::Query).map_err(query_refused),
         TermShape::Path => Ok(Sub::Generate),
     }
+}
+
+/// The rule name in a `lint/<rule>` or `lint:<rule>` query, when `<rule>` is a
+/// shipped [`ipe_lint`] rule.
+fn lint_rule_query(text: &str) -> Option<&str> {
+    let name = text
+        .strip_prefix("lint/")
+        .or_else(|| text.strip_prefix("lint:"))?;
+    ipe_lint::is_known(name).then_some(name)
 }
 
 /// The lookup a syntax token opens: its construct's page.
@@ -1175,13 +1195,36 @@ fn run_doc_lookup_with_fuzzy(
 /// The error for a query that named no entry: [`CliError::DocNotFound`] with the entries of any
 /// kind that rank closest to it.
 ///
+/// A `lint/<rule>` or `lint:<rule>` query for a shipped rule gets one more hit first, pointing to
+/// the guide that actually describes it — no bundle entry does, since no [`DocKind`] names a lint
+/// rule.
+///
 /// Under a machine format it is written as the machine error envelope instead of the human frame.
 fn doc_miss(query: &DocQuery, bundle: &DocBundle, format: OutputFormat) -> CliError {
-    miss_error(
-        query.text(),
-        &crate::doc_search::rank(bundle.all_entries(), bundle.all_aliases(), query),
-        format,
-    )
+    let ranked = crate::doc_search::rank(bundle.all_entries(), bundle.all_aliases(), query);
+    let modules = stdlib_module_names();
+    let mut miss = DocMiss::new(query.text(), &ranked, |entry| rerun_term(entry, &modules));
+    if lint_rule_query(query.text()).is_some() {
+        miss.closeness = Closeness::Match;
+        miss.hits.insert(
+            0,
+            DocHit {
+                term: crate::style::TerminalLine::sanitize("guide:lint"),
+                kind: DocKind::Guide,
+                summary: crate::style::TerminalLine::sanitize(
+                    "every lint rule is named and described by `ipe lint --help`, with the \
+                     full guide here",
+                ),
+            },
+        );
+    }
+    let err = CliError::DocNotFound { miss };
+    match format {
+        OutputFormat::Human => err,
+        OutputFormat::Plain | OutputFormat::Json => {
+            crate::driver::emit_machine_error(format, "doc", &err)
+        }
+    }
 }
 
 /// The [`CliError::DocNotFound`] for `shown`, listing `ranked`, each entry as its

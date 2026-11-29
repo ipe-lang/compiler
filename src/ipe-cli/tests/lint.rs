@@ -476,3 +476,99 @@ fn lint_without_a_manifest_is_refused_naming_the_directory() -> TestResult {
     );
     Ok(())
 }
+
+// ── help / docs / registry agreement ────────────────────────────────────────
+
+/// `ipe lint --help` names every shipped rule, in registry order, as
+/// `` `<name>` — <summary> ``: the one place the help page's prose is pinned
+/// against [`ipe_lint::RULES`] instead of hand-synced.
+#[test]
+fn help_lists_every_rule() -> TestResult {
+    let (ok, stdout, _) = run_ipe(&["lint", "--help"])?;
+    assert!(ok, "{stdout}");
+    let mut pos = 0usize;
+    for rule in ipe_lint::RULES {
+        let needle = format!("`{}` — {}", rule.name, rule.summary);
+        let tail = stdout
+            .get(pos..)
+            .ok_or_else(|| format!("help text shorter than expected before {needle:?}"))?;
+        let found = tail
+            .find(&needle)
+            .ok_or_else(|| format!("missing or out of order: {needle}\n{stdout}"))?;
+        pos += found + needle.len();
+    }
+    Ok(())
+}
+
+/// One row of `docs/guide/lint.md`'s "## The rules" table: the backtick-quoted
+/// rule name and the last (Auto-fix) column, both trimmed.
+///
+/// Only lines shaped like `` | `name` | ... | ... | `` are read, so the header
+/// row and the `| --- | --- | --- |` separator are skipped without special
+/// cases.
+fn parse_rule_table(markdown: &str) -> Vec<(String, String)> {
+    markdown
+        .lines()
+        .filter(|line| line.trim_start().starts_with("| `"))
+        .filter_map(|line| {
+            let cols: Vec<&str> = line.split('|').map(str::trim).collect();
+            let name = cols.get(1).copied()?.trim_matches('`').to_owned();
+            let autofix = cols
+                .iter()
+                .rev()
+                .find(|c| !c.is_empty())
+                .copied()?
+                .to_owned();
+            Some((name, autofix))
+        })
+        .collect()
+}
+
+/// `docs/guide/lint.md`'s "## The rules" table lists exactly
+/// [`ipe_lint::RULES`], in order, and never claims a fix the registry does not
+/// grant: a [`ipe_lint::Fixability::NotFixable`] rule's Auto-fix cell must read
+/// `advisory`, never `` ✅ `--fix` ``.
+#[test]
+fn guide_rule_table_matches_registry() -> TestResult {
+    let markdown = std::fs::read_to_string(support::repo_root().join("docs/guide/lint.md"))?;
+    let rows = parse_rule_table(&markdown);
+    let row_names: Vec<&str> = rows.iter().map(|(name, _)| name.as_str()).collect();
+    let registry_names: Vec<&str> = ipe_lint::RULES.iter().map(|r| r.name).collect();
+    assert_eq!(
+        row_names, registry_names,
+        "docs/guide/lint.md's rule table must list exactly ipe_lint::RULES, in order:\n{markdown}"
+    );
+    for (rule, (name, autofix)) in ipe_lint::RULES.iter().zip(&rows) {
+        if matches!(rule.fixability, ipe_lint::Fixability::NotFixable(_)) {
+            assert_eq!(
+                autofix, "advisory",
+                "`{name}` carries no fix in the registry, so the guide must not claim one"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `ipe doc lint/<rule>` and `ipe doc lint:<rule>` miss (no `DocKind` names a
+/// lint rule) but, for a rule that actually ships, point at `ipe lint --help`
+/// and the guide instead of a bare miss.
+#[test]
+fn doc_miss_for_a_lint_rule_points_to_its_pages() -> TestResult {
+    let dir = scratch("doc_miss_lint_rule")?;
+    for query in ["lint/prefer-pipeline", "lint:prefer-pipeline"] {
+        let (ok, stdout, stderr) = run_ipe_in(&dir, &["doc", query])?;
+        assert!(
+            !ok,
+            "a lint-rule query names no doc entry:\n{stdout}{stderr}"
+        );
+        assert!(
+            stderr.contains("ipe lint --help"),
+            "query {query}:\n{stdout}{stderr}"
+        );
+        assert!(
+            stderr.contains("guide:lint"),
+            "query {query}:\n{stdout}{stderr}"
+        );
+    }
+    Ok(())
+}
