@@ -148,7 +148,7 @@ impl EmailMessage {
 pub struct EmailAttachment {
     pub filename: String,
     pub mimeType: String,
-    /// Attachment body as raw bytes. Pass `File.readFileBytes` output
+    /// Attachment body as raw bytes. Pass `File.readBytes` output
     /// (a `Bytes` = `Vec<u8>`) or `Bytes.fromString` for text content.
     pub content: Vec<u8>,
 }

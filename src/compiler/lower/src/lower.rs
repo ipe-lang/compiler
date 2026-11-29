@@ -29346,6 +29346,9 @@ impl<'a> Lowerer<'a> {
                 | KernelFn::BytesToHex
                 | KernelFn::BytesFromBase64
                 | KernelFn::BytesToBase64
+                | KernelFn::BytesFromList
+                | KernelFn::BytesToList
+                | KernelFn::BytesConcat
                 // ── Encoding arity-1 ────────────────────────────────────
                 | KernelFn::EncodingBase64Encode
                 | KernelFn::EncodingBase64Decode
@@ -29464,7 +29467,6 @@ impl<'a> Lowerer<'a> {
                 | KernelFn::FileExists
                 | KernelFn::FileRemove
                 | KernelFn::FileMkdirAll
-                | KernelFn::FileReadFileBytes
                 | KernelFn::FileReadDir
                 | KernelFn::FileIsDir
                 | KernelFn::FileTempFile
@@ -29750,6 +29752,7 @@ impl<'a> Lowerer<'a> {
                 | KernelFn::SetPartition
                 // ── Bytes arity-2 ────────────────────────────────────────────
                 | KernelFn::BytesAppend
+                | KernelFn::BytesGet
                 // ── JsonEnc arity-2 ─────────────────────────────────────
                 | KernelFn::JsonEncList
                 | KernelFn::JsonEncEncode
@@ -29822,7 +29825,10 @@ impl<'a> Lowerer<'a> {
                 // ── File arity-2 ────────────────────────────────────────
                 | KernelFn::FileWriteFile
                 | KernelFn::FileReadFileLimit
+                | KernelFn::FileReadBytes
                 | KernelFn::FileAppend
+                | KernelFn::FileWriteBytes
+                | KernelFn::FileAppendBytes
                 | KernelFn::FileCopy
                 | KernelFn::FileRename
                 | KernelFn::FileWalkMatching
@@ -29955,6 +29961,8 @@ impl<'a> Lowerer<'a> {
                 | KernelFn::DictUpdate
                 // ── Bytes arity-3 ────────────────────────────────────────────
                 | KernelFn::BytesSlice
+                // ── File arity-3 ─────────────────────────────────────────────
+                | KernelFn::FileReadBytesBeneath
                 // ── JsonDec arity-3 ─────────────────────────────────────
                 | KernelFn::JsonDecMap2
                 | KernelFn::JsonDecPRequired
@@ -30952,6 +30960,8 @@ impl<'a> Lowerer<'a> {
                 | KernelFn::CryptoKeyFromBytes
                 | KernelFn::CryptoMacToHex
                 | KernelFn::CryptoMacFromHex
+                | KernelFn::CryptoDigestToBytes
+                | KernelFn::CryptoDigestToHex
                 | KernelFn::EmailAddressParse
                 | KernelFn::EmailAddressToString
                 // `Locale.fromTag`/`Locale.toTag` are arity-1.
@@ -32054,7 +32064,11 @@ impl<'a> Lowerer<'a> {
                     ("Bytes", "toHex") => Ok(Callee::Kernel(KernelFn::BytesToHex)),
                     ("Bytes", "fromBase64") => Ok(Callee::Kernel(KernelFn::BytesFromBase64)),
                     ("Bytes", "toBase64") => Ok(Callee::Kernel(KernelFn::BytesToBase64)),
+                    ("Bytes", "fromList") => Ok(Callee::Kernel(KernelFn::BytesFromList)),
+                    ("Bytes", "toList") => Ok(Callee::Kernel(KernelFn::BytesToList)),
+                    ("Bytes", "get") => Ok(Callee::Kernel(KernelFn::BytesGet)),
                     ("Bytes", "append") => Ok(Callee::Kernel(KernelFn::BytesAppend)),
+                    ("Bytes", "concat") => Ok(Callee::Kernel(KernelFn::BytesConcat)),
                     ("Bytes", "slice") => Ok(Callee::Kernel(KernelFn::BytesSlice)),
                     // ── Encoding kernels ─────────────────────────────
                     ("Encoding", "base64Encode") => {
@@ -32256,8 +32270,13 @@ impl<'a> Lowerer<'a> {
                     ("File", "remove") => Ok(Callee::Kernel(KernelFn::FileRemove)),
                     ("File", "mkdirAll") => Ok(Callee::Kernel(KernelFn::FileMkdirAll)),
                     ("File", "readFileLimit") => Ok(Callee::Kernel(KernelFn::FileReadFileLimit)),
-                    ("File", "readFileBytes") => Ok(Callee::Kernel(KernelFn::FileReadFileBytes)),
+                    ("File", "readBytes") => Ok(Callee::Kernel(KernelFn::FileReadBytes)),
+                    ("File", "readBytesBeneath") => {
+                        Ok(Callee::Kernel(KernelFn::FileReadBytesBeneath))
+                    }
                     ("File", "append") => Ok(Callee::Kernel(KernelFn::FileAppend)),
+                    ("File", "writeBytes") => Ok(Callee::Kernel(KernelFn::FileWriteBytes)),
+                    ("File", "appendBytes") => Ok(Callee::Kernel(KernelFn::FileAppendBytes)),
                     ("File", "readDir") => Ok(Callee::Kernel(KernelFn::FileReadDir)),
                     ("File", "isDir") => Ok(Callee::Kernel(KernelFn::FileIsDir)),
                     ("File", "tempFile") => Ok(Callee::Kernel(KernelFn::FileTempFile)),
@@ -38101,6 +38120,8 @@ mod tests {
         KernelFn::CryptoKeyFromBytes,
         KernelFn::CryptoMacToHex,
         KernelFn::CryptoMacFromHex,
+        KernelFn::CryptoDigestToBytes,
+        KernelFn::CryptoDigestToHex,
         KernelFn::CryptoHmacSha256WithKey,
         KernelFn::CryptoHmacSha512WithKey,
         KernelFn::CryptoVerifyHmacSha256,
