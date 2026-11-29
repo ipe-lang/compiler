@@ -1598,7 +1598,7 @@ impl std::fmt::Display for StoreOpenError {
 #[cfg(any(feature = "db", feature = "redis_store"))]
 impl std::error::Error for StoreOpenError {}
 
-#[cfg(feature = "db")]
+#[cfg(any(feature = "db", feature = "redis_store"))]
 impl StoreOpenError {
     /// Whether a connect-time policy gate refused the store.
     ///
@@ -1610,15 +1610,20 @@ impl StoreOpenError {
     /// silently run without the configured store, so it fails closed. So is a
     /// relay the pinned TLS dial needs that could not be opened. A
     /// driver failure after the gate admitted the target (unreachable server,
-    /// failed version query, table setup) is not a policy refusal.
+    /// failed version query, table setup) is not a policy refusal. A Redis
+    /// server that refuses the client's credentials or configuration is a
+    /// policy refusal; one that is unreachable or not yet serving is not.
     ///
     /// Every variant is classified by name, with no wildcard, so a new refusal
     /// variant is a compile error here until it is classified, never a silent
     /// fallback to memory.
     const fn is_policy_refusal(&self) -> bool {
+        #[cfg(feature = "db")]
         use crate::db::{DbConnectError, EngineVersionError};
+        #[cfg(feature = "db")]
         use crate::ssrf::SsrfRefusal;
         match self {
+            #[cfg(feature = "db")]
             Self::Connect(failure) => match failure {
                 DbConnectError::InvalidUrl
                 | DbConnectError::MisplacedUserinfo
@@ -1651,15 +1656,40 @@ impl StoreOpenError {
                 DbConnectError::InvalidLocation(_) => true,
                 DbConnectError::Unreachable(_) | DbConnectError::VersionUnreadable(_) => false,
             },
+            #[cfg(feature = "db")]
             Self::Schema(_) => false,
             #[cfg(feature = "redis_store")]
-            Self::Redis(_) => false,
+            Self::Redis(kind) => redis_kind_refuses(*kind),
         }
     }
 }
 
+/// Whether a Redis connect failure of `kind` refuses startup rather than degrade to memory.
+///
+/// Only a server that is unreachable or not yet serving degrades; every
+/// other kind, an unlisted one included, refuses.
+#[cfg(feature = "redis_store")]
+#[allow(clippy::match_same_arms)] // the named refusals stay listed beside the fail-closed arm
+const fn redis_kind_refuses(kind: redis::ErrorKind) -> bool {
+    use redis::ErrorKind;
+    match kind {
+        ErrorKind::IoError
+        | ErrorKind::BusyLoadingError
+        | ErrorKind::TryAgain
+        | ErrorKind::ClusterDown
+        | ErrorKind::MasterDown
+        | ErrorKind::ClusterConnectionNotFound => false,
+        ErrorKind::AuthenticationFailed
+        | ErrorKind::InvalidClientConfig
+        | ErrorKind::RESP3NotSupported => true,
+        // `ErrorKind` is non-exhaustive: a kind not named transient refuses,
+        // so one added upstream fails closed rather than degrade.
+        _ => true,
+    }
+}
+
 /// The fail-closed startup error for a `backend` store a policy gate refused.
-#[cfg(feature = "db")]
+#[cfg(any(feature = "db", feature = "redis_store"))]
 const fn store_refused_error(backend: &'static str, refused: StoreOpenError) -> StoreConfigError {
     let cause = match refused {
         StoreOpenError::Connect(refused) => StoreLocationRefusal::Connect(refused),
@@ -3037,6 +3067,7 @@ where
                 crate::system::emit_runtime_log("live", chosen);
                 return Ok(Arc::new(s));
             }
+            Err(e) if e.is_policy_refusal() => return Err(store_refused_error("redis", e)),
             Err(e) => {
                 crate::system::emit_runtime_log("live", &store_unavailable_message("redis", &e));
             }
@@ -6775,6 +6806,57 @@ mod tests {
                 "session store write failed: encode (credential section over ceiling)",
             ]
         );
+    }
+
+    /// A Redis store path that is no Redis URL is refused at parse, before any connect.
+    #[cfg(feature = "redis_store")]
+    #[test]
+    fn redis_request_refuses_a_malformed_url() {
+        let parsed = StoreRequest::parse("redis", "redis://[::1");
+        assert!(
+            matches!(
+                parsed,
+                Err(StoreConfigError::Path {
+                    backend: "redis",
+                    cause: StorePathRefusal::RedisUrl,
+                })
+            ),
+            "{parsed:?}"
+        );
+    }
+
+    /// A Redis server refusing the client's credentials or configuration refuses startup.
+    ///
+    /// A server that is unreachable or still loading degrades to memory, as
+    /// a SQLite or Postgres connect failure does.
+    #[cfg(feature = "redis_store")]
+    #[test]
+    fn redis_auth_failure_is_a_policy_refusal() {
+        use redis::ErrorKind;
+        for kind in [
+            ErrorKind::AuthenticationFailed,
+            ErrorKind::InvalidClientConfig,
+            ErrorKind::RESP3NotSupported,
+            ErrorKind::ResponseError,
+        ] {
+            assert!(StoreOpenError::Redis(kind).is_policy_refusal(), "{kind:?}");
+        }
+        for kind in [
+            ErrorKind::IoError,
+            ErrorKind::BusyLoadingError,
+            ErrorKind::TryAgain,
+            ErrorKind::ClusterDown,
+            ErrorKind::MasterDown,
+            ErrorKind::ClusterConnectionNotFound,
+        ] {
+            assert!(!StoreOpenError::Redis(kind).is_policy_refusal(), "{kind:?}");
+        }
+        let refused = store_refused_error(
+            "redis",
+            StoreOpenError::Redis(ErrorKind::AuthenticationFailed),
+        );
+        let shown = crate::system::refusal_text(&refused);
+        assert!(shown.contains("AuthenticationFailed"), "{shown}");
     }
 
     // The first word of the RESP command at the head of `buf`, and the bytes it spans.
