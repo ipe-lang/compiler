@@ -122,7 +122,7 @@ variant adds a non-`PartialEq` field, the fallback is the denylist *for
 The parsed `DbDriver` (Sqlite | Postgres) threads from manifest parsing into
 codegen, which `include_str!`-selects between two config templates exporting
 *identical* symbol names with driver-specific bodies (`DbPool`, `DbRow`,
-`ipe_db_url`, `db_last_insert_id`, `db_format_sql`, `DB_USES_RETURNING_ID`); `db.rs`
+`ipe_db_url`, `db_format_sql`, `DB_INSERT_KEY_EXPR`); `db.rs`
 never branches on driver and compiles once per project. There is no runtime
 negotiation — the driver is frozen per binary. `SqlParam::Null(Box<SqlParam>)`
 carries a witness for its variant tag (not a value) so Postgres's per-parameter

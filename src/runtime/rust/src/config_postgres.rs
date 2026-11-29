@@ -7,9 +7,9 @@
 // through `ipe_backend_rust::project`'s `RUNTIME_CONFIG_RS_DB_POSTGRES`.
 //
 // Every symbol name matches `config.rs`'s sqlite variant exactly (`DbPool`,
-// `DbRow`, `db_last_insert_id`, `db_format_sql`,
-// `DB_USES_RETURNING_ID`, `db_auto_id_column`) so `db.rs` — copied verbatim
-// across both driver builds — never needs a driver-specific `#[cfg]`.
+// `DbRow`, `db_format_sql`, `DB_INSERT_KEY_EXPR`, `db_auto_id_column`) so
+// `db.rs` — copied verbatim across both driver builds — never needs a
+// driver-specific `#[cfg]`.
 
 #[cfg(feature = "db")]
 pub type DbPool = sqlx::postgres::PgPool;
@@ -22,22 +22,6 @@ pub type DbPool = ();
 pub type DbRow = ();
 
 // Backend-portability helpers. Mirrors `config.rs`'s sqlite shape.
-#[cfg(feature = "db")]
-pub fn db_last_insert_id(_res: &sqlx::postgres::PgQueryResult) -> i64 {
-    // Postgres's `QueryResult` carries no last-insert-id concept.
-    // `DB_USES_RETURNING_ID = true` routes every `db_insert_row` call through
-    // the `RETURNING id` branch instead, so this fn is never called on the
-    // success path for `db_insert_row`. It IS still reachable from
-    // `db_insert_fields` / `db_update_fields` on the non-`RETURNING` path — but
-    // `db_insert_fields` (`db.rs`) gates its own call to this fn behind
-    // `DB_USES_RETURNING_ID`, exactly like `db_insert_row`, so it is unreached
-    // there too. Returning 0 unconditionally would be a fabricated value if it
-    // WERE ever reached; kept as a documented "should be unreachable" stub
-    // rather than a panic, matching the pre-existing sqlite behaviour for a
-    // table with no autoincrement column (never a new regression surface).
-    0
-}
-
 #[cfg(feature = "db")]
 pub fn db_format_sql(sql: String) -> String {
     // Postgres's extended query protocol uses numbered placeholders ($1, $2,
@@ -204,10 +188,11 @@ fn block_comment_len(bytes: &[u8]) -> usize {
     }
 }
 
-// Whether INSERT must use `… RETURNING id` to recover the auto-id (Postgres
-// has no LastInsertId).
+// The expression an INSERT returns as its generated key: the `id` column
+// `db_auto_id_column` declares. A table without one is refused rather than
+// keyed.
 #[cfg(feature = "db")]
-pub const DB_USES_RETURNING_ID: bool = true;
+pub const DB_INSERT_KEY_EXPR: &str = "id";
 
 // DDL fragment for an auto-incrementing primary key column.
 #[cfg(feature = "db")]

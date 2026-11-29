@@ -1779,9 +1779,8 @@ const RUNTIME_CONFIG_RS_DB_SQLITE: &str =
 /// The `ipe_runtime/config.rs` emitted for db-enabled programs targeting
 /// Postgres (when `package.ipe` selects `Package.postgres`). Same symbol
 /// surface as [`RUNTIME_CONFIG_RS_DB_SQLITE`] (`DbPool`/`DbRow`/
-/// `db_last_insert_id`/`db_format_sql`/`DB_USES_RETURNING_ID`/
-/// `db_auto_id_column`), so `db.rs` is byte-identical across both driver
-/// builds.
+/// `db_format_sql`/`DB_INSERT_KEY_EXPR`/`db_auto_id_column`), so `db.rs` is
+/// byte-identical across both driver builds.
 const RUNTIME_CONFIG_RS_DB_POSTGRES: &str =
     include_str!("../../../../../src/runtime/rust/src/config_postgres.rs");
 
@@ -6748,25 +6747,24 @@ mod tests {
         assert!(!line.contains("\"sqlite\""), "{line}");
     }
 
-    /// The sqlite `config.rs` template is unchanged by this feature (byte
-    /// containment check on the two symbols that matter for driver
-    /// dispatch — the full file is covered by the existing runtime crate's
+    /// The sqlite `config.rs` template declares the SQLite pool and the
+    /// `rowid` insert key (byte containment check on the symbols that matter
+    /// for driver dispatch — the full file is covered by the runtime crate's
     /// own build).
     #[test]
     fn runtime_config_rs_sqlite_template_has_sqlite_types() {
         assert!(RUNTIME_CONFIG_RS_DB_SQLITE.contains("sqlx::sqlite::SqlitePool"));
-        assert!(RUNTIME_CONFIG_RS_DB_SQLITE.contains("DB_USES_RETURNING_ID: bool = false"));
+        assert!(RUNTIME_CONFIG_RS_DB_SQLITE.contains("DB_INSERT_KEY_EXPR: &str = \"rowid\""));
     }
 
-    /// The new Postgres `config.rs` template must declare `PgPool`/`PgRow`
-    /// and `DB_USES_RETURNING_ID = true` — the two symbols
-    /// `db_insert_row`/`db_insert_fields` (Class 7 §4b) key their
-    /// `RETURNING id` branch on.
+    /// The Postgres `config.rs` template declares `PgPool`/`PgRow` and the
+    /// `id` insert key the one generated-key path (`with_inserted_key`)
+    /// returns.
     #[test]
     fn runtime_config_rs_postgres_template_has_postgres_types() {
         assert!(RUNTIME_CONFIG_RS_DB_POSTGRES.contains("sqlx::postgres::PgPool"));
         assert!(RUNTIME_CONFIG_RS_DB_POSTGRES.contains("sqlx::postgres::PgRow"));
-        assert!(RUNTIME_CONFIG_RS_DB_POSTGRES.contains("DB_USES_RETURNING_ID: bool = true"));
+        assert!(RUNTIME_CONFIG_RS_DB_POSTGRES.contains("DB_INSERT_KEY_EXPR: &str = \"id\""));
         assert!(RUNTIME_CONFIG_RS_DB_POSTGRES.contains("id BIGSERIAL PRIMARY KEY"));
     }
 

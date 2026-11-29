@@ -5,19 +5,25 @@ module Main exposing (main)
 -- `Store.validSqlIdent` (dotted) and `Store.validSqlIdentPlain` (dot-free) must
 -- stay byte-equivalent to the runtime SSOT `SqlIdent::parse_dotted` /
 -- `SqlIdent::parse_plain` (`runtime/rust/src/db.rs`). The corpus below mirrors
--- that module's `HOSTILE_IDENTS` fixture plus the empty-dot-segment cases; each
+-- that module's `HOSTILE_IDENTS` fixture plus the empty-dot-segment cases and
+-- the names one step past a refused digit-led or keyword name; each
 -- line prints `<plain><dotted>` (`T`/`F`) so a drift in either gate changes the
 -- pinned expected output.
 --
--- Expected stdout: one `<name>:<plain><dotted>` line per corpus entry, in order.
+-- Expected stdout: one `<name>:<plain><dotted>` line per corpus entry, in order,
+-- then one `<label>:rejected` line per Store built over a column named `user`
+-- (a raw `fromColumns` column and a codec record field): the Store refuses
+-- each with its typed identifier error before any SQL exists.
 
-import Ipe.Db.Store as Store
+import Ipe.Codec as Codec exposing (ColType(..))
+import Ipe.Db.Store as Store exposing (Draft)
+import Ipe.Error as Error exposing (Error)
 import Ipe.Io as Io
 import Ipe.List as List
+import Ipe.Result exposing (Result(..))
 import Ipe.String as String
 import Ipe.Task as Task
 import Ipe.Tuple as Tuple
-import Ipe.Error exposing (Error)
 
 
 -- (label, identifier) pairs. The label avoids emitting a hostile string
@@ -44,6 +50,17 @@ corpus =
     , ( "empty", "" )
     , ( "digit-punct", "1; --" )
     , ( "non-ascii", "café" )
+    , ( "number", "1" )
+    , ( "exponent", "1e5" )
+    , ( "digit-led", "9col" )
+    , ( "keyword", "user" )
+    , ( "keyword-upper", "USER" )
+    , ( "keyword-mixed", "Current_Date" )
+    , ( "null", "null" )
+    , ( "dotted-keyword", "a.user" )
+    , ( "digit-inside", "col1" )
+    , ( "underscore-led", "_x" )
+    , ( "keyword-prefix", "nullable" )
     ]
 
 
@@ -74,9 +91,43 @@ verdict pair =
         ]
 
 
+type alias Login =
+    { user : String
+    , note : String
+    }
+
+
+blankLogin : Login
+blankLogin =
+    { user = "", note = "" }
+
+
+-- `label:rejected` when `draft` is the Store's typed refusal of the column
+-- `user`; an accepted draft or any other error is a FAIL line.
+storeVerdict : String -> Result Error (Draft a) -> String
+storeVerdict label draft =
+    case draft of
+        Ok _ ->
+            String.concat [ label, ":FAIL-accepted" ]
+
+        Err e ->
+            if String.contains "rejected column identifier \"user\"" (Error.message e) then
+                String.concat [ label, ":rejected" ]
+
+            else
+                String.concat [ label, ":FAIL-other-error" ]
+
+
+storeLines : List String
+storeLines =
+    [ storeVerdict "from-columns-user" (Store.fromColumns "t" [ Store.column "user" CText ])
+    , storeVerdict "codec-field-user" (Store.fromCodec "logins" (Codec.auto blankLogin))
+    ]
+
+
 main : Task Error ()
 main =
     List.foldl
         (\line acc -> Task.andThen (\_ -> Io.println line) acc)
         (Task.succeed ())
-        (List.map verdict corpus)
+        (List.map verdict corpus ++ storeLines)

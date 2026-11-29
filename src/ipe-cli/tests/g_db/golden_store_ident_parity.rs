@@ -6,7 +6,9 @@
 //! fixture this corpus mirrors). The fixture prints one `<label>:<plain><dotted>`
 //! line per identifier; the pinned expected output fails if either Ipê gate
 //! drifts from the runtime rule — in particular an empty-dot-segment string
-//! (`.`, `a..b`, `users.`) must be rejected by BOTH.
+//! (`.`, `a..b`, `users.`) must be rejected by BOTH. Two closing lines pin the
+//! Store boundary: `fromColumns` over a column `user` and `fromCodec` over a
+//! record field `user` each return the typed identifier `Err`.
 
 use std::path::{Path, PathBuf};
 
@@ -21,8 +23,9 @@ fn entry(root: &Path) -> PathBuf {
 }
 
 // `<plain><dotted>` verdicts. Bare/underscore names pass both; a dotted
-// reference passes only the dotted gate; every empty-dot-segment string and
-// every hostile identifier is rejected by both.
+// reference passes only the dotted gate; every empty-dot-segment string,
+// every hostile identifier, every digit-led name and every SQL value word (in
+// any case, or as a dotted segment) is rejected by both.
 const EXPECTED: &str = "\
 bare:TT
 underscore:TT
@@ -42,7 +45,20 @@ call:FF
 star:FF
 empty:FF
 digit-punct:FF
-non-ascii:FF";
+non-ascii:FF
+number:FF
+exponent:FF
+digit-led:FF
+keyword:FF
+keyword-upper:FF
+keyword-mixed:FF
+null:FF
+dotted-keyword:FF
+digit-inside:TT
+underscore-led:TT
+keyword-prefix:TT
+from-columns-user:rejected
+codec-field-user:rejected";
 
 /// The fixture must be accepted by `ipe` (exit 0): both identifier predicates
 /// resolve and build.

@@ -1,5 +1,5 @@
 // DB kernel functions — generic over E and over backend.
-// Uses DbPool, DbRow, db_last_insert_id, db_format_sql from
+// Uses DbPool, DbRow, db_format_sql, DB_INSERT_KEY_EXPR from
 // config.rs (generated at build time per package.ipe database driver).
 use super::json::{
     Decoder, JsonVal, decode_and_map, decode_err_str, decode_field, decode_ok, integral_i64,
@@ -264,7 +264,7 @@ pub(crate) fn connect_refusal<E: crate::FromIpeError>(
 //
 // `withTransaction` must run BEGIN, the entire body, and COMMIT/ROLLBACK on ONE
 // physical connection. A bare `pool.execute(BEGIN)` routes each statement to an
-// arbitrary free connection, so on a multi-connection pool (Postgres/MySQL
+// arbitrary free connection, so on a multi-connection pool (the Postgres
 // default, or `IPE_DB_MAX_CONNECTIONS > 1` on sqlite) the body's writes can
 // autocommit on a different connection that has no open transaction — a rollback
 // then silently fails to undo them.
@@ -283,12 +283,15 @@ pub(crate) fn connect_refusal<E: crate::FromIpeError>(
 // stealing scheduler moves a task across worker threads at every `.await`, so a
 // thread-local would lose the connection mid-body.
 
-/// The concrete sqlx database backend for this build (sqlite / postgres / mysql),
+/// The concrete sqlx database backend for this build (sqlite / postgres),
 /// derived from the configured `DbRow` so the helpers stay driver-agnostic.
 type DbDatabase = <DbRow as sqlx::Row>::Database;
 
 /// A driver whose engine is known at compile time.
-trait StaticEngine: sqlx::Database {
+///
+/// Every sqlx driver the runtime opens implements it, so a pool's engine is
+/// read from its type, never looked up by name.
+pub trait StaticEngine: sqlx::Database {
     /// The engine this driver speaks.
     const ENGINE: DbEngine;
 }
@@ -1341,7 +1344,7 @@ pub fn db_decode_optional<
 // `dbConn = Task.run (Db.connect ())` binding as a per-call function, so a user
 // who references it per request/session re-enters `db_connect` on every request.
 // sqlx's `Pool::connect` is EAGER (real I/O per call), so without a cache that
-// pattern (a) churns connections and, on Postgres/MySQL, (b) blows straight
+// pattern (a) churns connections and, on Postgres, (b) blows straight
 // through the server's `max_connections` cap — a resource-exhaustion / DoS vector
 // driven purely by unpredictable user code. The runtime MUST absorb that
 // (runtime-rust/AGENTS.md: consistent, secure, sound, efficient under any
@@ -1608,7 +1611,7 @@ impl std::fmt::Display for EngineVersion {
 }
 
 /// Oldest SQLite the runtime accepts: the release that introduced `RETURNING`
-/// (`db_insert_fields_returning`, the `RETURNING id` insert path) — the newest
+/// (`with_inserted_key`, every insert's key path, and `db_insert_fields_returning`) — the newest
 /// SQLite syntax Ipe.Db emits (`ON CONFLICT … DO UPDATE` and
 /// `ALTER TABLE … RENAME COLUMN` are older).
 pub const SQLITE_VERSION_FLOOR: EngineVersion = EngineVersion::new(3, 35);
@@ -1628,20 +1631,6 @@ pub enum DbEngine {
 }
 
 impl DbEngine {
-    /// The engine the sqlx driver `DB` speaks, from the driver's own
-    /// `Database::NAME`. An unrecognised driver is refused, never assumed.
-    fn for_driver<DB: sqlx::Database>() -> Result<Self, EngineVersionError> {
-        Self::from_driver_name(DB::NAME).ok_or(EngineVersionError::UnknownEngine)
-    }
-
-    fn from_driver_name(name: &str) -> Option<Self> {
-        match name {
-            "SQLite" => Some(Self::Sqlite),
-            "PostgreSQL" => Some(Self::Postgres),
-            _ => None,
-        }
-    }
-
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
@@ -2026,12 +2015,12 @@ impl From<crate::ssrf::RelayUnavailable> for DbConnectError {
 /// opens, before any other statement.
 async fn enforce_engine_floor_on<DB>(pool: &sqlx::Pool<DB>) -> Result<EngineVersion, DbConnectError>
 where
-    DB: sqlx::Database,
+    DB: StaticEngine,
     for<'c> &'c mut DB::Connection: sqlx::Executor<'c, Database = DB>,
     <DB as sqlx::Database>::Arguments: sqlx::IntoArguments<DB>,
     (String,): for<'r> sqlx::FromRow<'r, DB::Row>,
 {
-    let engine = DbEngine::for_driver::<DB>().map_err(DbConnectError::EngineRefused)?;
+    let engine = DB::ENGINE;
     let raw: String = sqlx::query_scalar::<DB, String>(engine.version_query())
         .fetch_one(pool)
         .await
@@ -2343,8 +2332,14 @@ impl DbUrl {
     /// and [`DbConnectError::UnverifiedTls`] for a PostgreSQL URL whose
     /// `sslmode` does not verify a server it dials beyond this host.
     pub fn parse(url: &str) -> Result<Self, DbConnectError> {
-        match url_scheme(url) {
-            None | Some("sqlite" | "file") => {
+        // A bare path names SQLite; a written scheme goes through the one
+        // scheme table.
+        let driver = url_scheme(url).map_or(
+            Some(crate::dsn::DsnDriver::Sqlite),
+            crate::dsn::DsnDriver::of_scheme,
+        );
+        match driver {
+            Some(crate::dsn::DsnDriver::Sqlite) => {
                 let options = url
                     .parse::<sqlx::sqlite::SqliteConnectOptions>()
                     .map_err(|_| DbConnectError::InvalidUrl)?
@@ -2352,8 +2347,8 @@ impl DbUrl {
                 let location = SqliteLocation::classify(url, &options)?;
                 Ok(Self::Sqlite(SqliteUrl { options, location }))
             }
-            Some("postgres" | "postgresql") => PostgresUrl::parse(url).map(Self::Postgres),
-            Some(_) => Err(DbConnectError::UnsupportedScheme),
+            Some(crate::dsn::DsnDriver::Postgres) => PostgresUrl::parse(url).map(Self::Postgres),
+            None => Err(DbConnectError::UnsupportedScheme),
         }
     }
 
@@ -2565,7 +2560,7 @@ type PinnedPgOptions = (
 ///
 /// [`VettedPool::connect`] obtains its options only through this trait, so
 /// which gate runs is decided by the driver type, never by reading the URL.
-pub trait GatedDial: sqlx::Database {
+pub trait GatedDial: StaticEngine {
     /// The options `url` makes the driver dial, admitted by the gate.
     ///
     /// A pinned dial that runs through a `PinnedRelay` leaves it in `relay`;
@@ -2652,7 +2647,7 @@ where
     ///
     /// [`DbConnectError`] when a gate refuses or the driver cannot connect.
     pub async fn connect(url: &DbUrl, max_connections: u32) -> Result<Self, DbConnectError> {
-        let engine = DbEngine::for_driver::<DB>().map_err(DbConnectError::EngineRefused)?;
+        let engine = DB::ENGINE;
         let mut relay = None;
         let options = DB::gated_connect_options(url, max_connections, &mut relay).await?;
         let pool = vetted_pool_options::<DB>(max_connections, SchemaCache::for_engine(engine))
@@ -3071,11 +3066,9 @@ pub trait OwnedPool: Send + Sync {
     fn close_lane(&self) -> CloseLane;
 }
 
-impl<DB: sqlx::Database> OwnedPool for sqlx::Pool<DB> {
-    /// A driver no [`DbEngine`] names closes one at a time, the lane that is
-    /// safe for any engine.
+impl<DB: StaticEngine> OwnedPool for sqlx::Pool<DB> {
     fn close_lane(&self) -> CloseLane {
-        DbEngine::for_driver::<DB>().map_or(CloseLane::OneAtATime, DbEngine::close_lane)
+        DB::ENGINE.close_lane()
     }
 
     fn close_owned(&self) -> PoolClose {
@@ -3302,7 +3295,7 @@ pub fn register_owned_pool(
 }
 
 /// Register `pool` under `role`; a refusal is logged and the pool stays usable.
-pub fn own_pool<DB: sqlx::Database>(role: PoolRole, pool: &sqlx::Pool<DB>) {
+pub fn own_pool<DB: StaticEngine>(role: PoolRole, pool: &sqlx::Pool<DB>) {
     if let Err(refused) = register_owned_pool(role, Box::new(pool.clone())) {
         crate::system::emit_runtime_log(
             "db",
@@ -4731,10 +4724,7 @@ impl DbLocation {
     const fn engine(&self) -> DbEngine {
         match &self.0 {
             LocationKind::File { .. } | LocationKind::Memory => DbEngine::Sqlite,
-            LocationKind::Dsn(dsn) => match dsn.driver() {
-                crate::dsn::DsnDriver::Sqlite => DbEngine::Sqlite,
-                crate::dsn::DsnDriver::Postgres => DbEngine::Postgres,
-            },
+            LocationKind::Dsn(dsn) => dsn.driver().engine(),
         }
     }
 
@@ -5371,6 +5361,46 @@ pub fn db_get_bool<R: IpeRow>(field: String, row: &R) -> bool {
     )
 }
 
+/// Every word either engine reads as a value, never as a name.
+///
+/// Postgres reads the `current_*`, `session_user`, `user` and `localtime*`
+/// words as calls, and both engines read `null`, `true`, `false` and `default`
+/// as literals, so an unquoted column spelled as one of them names no column.
+/// [`SqlIdent::parse`] refuses each, compared ASCII case-insensitively as both
+/// engines fold an unquoted word. `Store.ipe`'s `sqlValueKeywords` mirrors this
+/// list; the `sql_value_keyword_agreement` source scan asserts they are equal.
+pub(crate) const SQL_VALUE_KEYWORDS: [&str; 15] = [
+    "user",
+    "current_user",
+    "session_user",
+    "current_role",
+    "current_catalog",
+    "current_schema",
+    "current_date",
+    "current_time",
+    "current_timestamp",
+    "localtime",
+    "localtimestamp",
+    "null",
+    "true",
+    "false",
+    "default",
+];
+
+/// Whether `segment` is a bare name the SQL lexer reads as a name.
+///
+/// A digit-led segment is a numeric literal (`1`, `1e5`) and a value keyword is
+/// a value, so neither is a name, even when its charset is legal.
+fn segment_is_a_name(segment: &str) -> bool {
+    segment
+        .chars()
+        .next()
+        .is_some_and(|first| !first.is_ascii_digit())
+        && !SQL_VALUE_KEYWORDS
+            .iter()
+            .any(|keyword| keyword.eq_ignore_ascii_case(segment))
+}
+
 /// Whether a [`SqlIdent`] may contain `.` separators.
 ///
 /// A `Plain` identifier is a bare table or column name (`users`, `email`); a
@@ -5401,14 +5431,16 @@ impl SqlIdent {
     /// `Dotted` surfaces cannot drift. In `Dotted` mode each dot-delimited
     /// segment must itself be non-empty, so a leading dot, a trailing dot, and
     /// consecutive dots are all rejected — a dotted reference is a sequence of
-    /// bare names, never a structurally-malformed dot string.
+    /// bare names, never a structurally-malformed dot string. In both modes
+    /// every segment is a name to the SQL lexer: never digit-led (a numeric
+    /// literal) and never one of [`SQL_VALUE_KEYWORDS`] (a value).
     fn parse(name: &str, mode: IdentMode) -> Option<SqlIdent> {
         let dot_ok = matches!(mode, IdentMode::Dotted);
         let charset_ok = !name.is_empty()
             && name
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || (dot_ok && c == '.'));
-        let segments_ok = !dot_ok || name.split('.').all(|seg| !seg.is_empty());
+        let segments_ok = name.split('.').all(segment_is_a_name);
         if charset_ok && segments_ok {
             Some(SqlIdent(name.to_string()))
         } else {
@@ -5428,27 +5460,63 @@ impl SqlIdent {
     }
 }
 
-/// Extract an `Int` id from a `RETURNING id` row. `Err` (never a fabricated
-/// `0`) when the `id` column isn't `i64`- or `i32`-decodable — a non-integer
-/// primary key (`TEXT`/`UUID`/composite) or a table whose PK column isn't
-/// named `id`. Before this helper existed, `db_insert_row` silently returned
-/// `0` on a decode miss — indistinguishable from a genuine `id = 0` row, and
-/// any caller that used the returned id to look the row back up would
-/// silently operate on the wrong row (or no row at all).
+/// The output name of the generated key an INSERT built by [`with_inserted_key`]
+/// returns.
 #[cfg(feature = "db")]
-fn extract_returning_id(r: &DbRow) -> Result<i64, String> {
-    r.try_get::<i64, _>("id")
-        .or_else(|_| r.try_get::<i32, _>("id").map(i64::from))
-        .map_err(|_| {
-            "inserted row's id column is not an integer (non-integer or composite \
-             primary key) — cannot report an Int id; use Db.insertFieldsReturning \
-             with a typed decoder instead"
-                .to_string()
-        })
+pub(crate) const INSERTED_KEY_COLUMN: &str = "ipe_inserted_key";
+
+/// `sql`, an INSERT written with `?` placeholders, returning its generated key.
+///
+/// Appends `RETURNING <DB_INSERT_KEY_EXPR> AS ipe_inserted_key`. This is the one
+/// way an INSERT's key is read, on every engine: the key is a column of the
+/// row the statement returns, never a property of the driver's query result.
+/// An insert that writes no row returns no row, and an engine without the key
+/// expression on the table refuses the statement.
+#[cfg(feature = "db")]
+pub(crate) fn with_inserted_key(sql: String) -> String {
+    format!("{sql} RETURNING {DB_INSERT_KEY_EXPR} AS {INSERTED_KEY_COLUMN}")
 }
 
-/// `insertRow : Db -> String -> Dict String String -> Task Error Int` —
-/// returns the inserted row's id (lastInsertRowid for sqlite).
+/// The key an INSERT returned is not an integer, so no `Int` key exists.
+///
+/// It names no remedy: each caller names the surface that clears it (the raw
+/// insert kernels name `Db.insertFieldsReturning`, which an `Auth.register`
+/// caller cannot use).
+#[cfg(feature = "db")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InsertedKeyNotInteger;
+
+#[cfg(feature = "db")]
+impl std::fmt::Display for InsertedKeyNotInteger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "the inserted row's key is not an integer (a non-integer or composite \
+             primary key), so it has no Int key",
+        )
+    }
+}
+
+/// The remedy the raw insert kernels add to an [`InsertedKeyNotInteger`]
+/// refusal.
+#[cfg(feature = "db")]
+const RAW_INSERT_KEY_REMEDY: &str = "use Db.insertFieldsReturning with a typed decoder instead";
+
+/// The `Int` key of a row an INSERT built by [`with_inserted_key`] returned.
+///
+/// `Err`, never a fabricated `0`, when the key is not `i64`- or
+/// `i32`-decodable: a non-integer primary key (`TEXT`/`UUID`/composite) or a
+/// table whose key expression is not an integer.
+#[cfg(feature = "db")]
+pub(crate) fn extract_returning_id(r: &DbRow) -> Result<i64, InsertedKeyNotInteger> {
+    r.try_get::<i64, _>(INSERTED_KEY_COLUMN)
+        .or_else(|_| r.try_get::<i32, _>(INSERTED_KEY_COLUMN).map(i64::from))
+        .map_err(|_| InsertedKeyNotInteger)
+}
+
+/// `insertRow : Db -> String -> Dict String String -> Task Error Int`.
+///
+/// Returns the inserted row's key, read through [`with_inserted_key`]; an
+/// insert that writes no row, or whose table has no integer key, is `Err`.
 pub fn db_insert_row<E: Send + From<String> + crate::FromIpeError + 'static>(
     conn: Db,
     table: String,
@@ -5484,35 +5552,19 @@ pub fn db_insert_row<E: Send + From<String> + crate::FromIpeError + 'static>(
             col_names.join(", "),
             placeholders
         );
-        if DB_USES_RETURNING_ID {
-            // Postgres has no LastInsertId — append `RETURNING id` and read the
-            // generated key (matches the  pgx path). `id` is
-            // BIGSERIAL (i64) by db_auto_id_column, but a user table may use
-            // SERIAL (i32); try both, and surface a clear Err — never a
-            // fabricated `0` — when the id column isn't integer-decodable at
-            // all (non-integer/composite primary key).
-            let sql = db_format_sql(format!("{} RETURNING id", base));
-            let mut q = sqlx::query(super::sql_text::assembled(sql));
-            for k in &keys {
-                q = q.bind(row.get(*k).cloned().unwrap_or_default());
-            }
-            match fetch_one_routed(&conn, q).await {
-                Ok(r) => match extract_returning_id(&r) {
-                    Ok(id) => ok_res(id),
-                    Err(msg) => IpeResult::Err(format!("db.insertRow: {msg}").into()),
-                },
-                Err(e) => IpeResult::Err(ipe_err(KERNEL_ENGINE, &e)),
-            }
-        } else {
-            let sql = db_format_sql(base);
-            let mut q = sqlx::query(super::sql_text::assembled(sql));
-            for k in &keys {
-                q = q.bind(row.get(*k).cloned().unwrap_or_default());
-            }
-            match exec_routed(&conn, q).await {
-                Ok(res) => ok_res(db_last_insert_id(&res)),
-                Err(e) => IpeResult::Err(ipe_err(KERNEL_ENGINE, &e)),
-            }
+        let sql = db_format_sql(with_inserted_key(base));
+        let mut q = sqlx::query(super::sql_text::assembled(sql));
+        for k in &keys {
+            q = q.bind(row.get(*k).cloned().unwrap_or_default());
+        }
+        match fetch_one_routed(&conn, q).await {
+            Ok(r) => match extract_returning_id(&r) {
+                Ok(id) => ok_res(id),
+                Err(msg) => {
+                    IpeResult::Err(format!("db.insertRow: {msg}; {RAW_INSERT_KEY_REMEDY}").into())
+                }
+            },
+            Err(e) => IpeResult::Err(ipe_err(KERNEL_ENGINE, &e)),
         }
     })
 }
@@ -5910,7 +5962,7 @@ pub fn db_get_by_id_decode<
 ///
 /// **Nested `withTransaction`.** If a transaction connection is already active on
 /// this task (a nested call), we DO NOT acquire a second connection or issue a
-/// nested `BEGIN` (sqlite/MySQL would error; it would also deadlock on the
+/// nested `BEGIN` (sqlite would error; it would also deadlock on the
 /// `Mutex`). Instead the inner call runs the body directly on the already-held
 /// connection (flattened semantics — the inner block shares the outer
 /// transaction's atomicity; an inner `Err` does not roll back independently). A
@@ -8277,9 +8329,9 @@ fn build_insert_sql(
 /// database applies their DEFAULT.  When every column is OmitField the runtime
 /// emits `INSERT INTO <table> DEFAULT VALUES`.
 ///
-/// Returns the inserted row's generated/provided id (lastInsertRowid on
-/// sqlite; `RETURNING id` on Postgres, since Postgres's `QueryResult` carries
-/// no last-insert-id concept — see [`DB_USES_RETURNING_ID`]).
+/// Returns the inserted row's key, read through [`with_inserted_key`], the one
+/// key path on every engine; an insert that writes no row, or whose table has
+/// no integer key, is `Err`.
 ///
 /// Security: table + column names are identifier-validated `[A-Za-z0-9_.]`;
 /// values are bound positionally — never interpolated into SQL.
@@ -8297,34 +8349,19 @@ pub fn db_insert_fields<E: Send + From<String> + crate::FromIpeError + 'static>(
             Ok(v) => v,
             Err(e) => return IpeResult::Err(build_refusal("db.insertFields", &e)),
         };
-        if DB_USES_RETURNING_ID {
-            // Same rationale as `db_insert_row`: Postgres has no
-            // LastInsertId, so recover the generated key via `RETURNING id`
-            // instead of unconditionally calling `db_last_insert_id` (which
-            // is a stub returning a fabricated `0` on the Postgres config
-            // template — see `config_postgres.rs`).
-            let sql = db_format_sql(format!("{base_sql} RETURNING id"));
-            let mut q = sqlx::query(super::sql_text::assembled(sql));
-            for p in args {
-                q = bind_sql_param(q, p);
-            }
-            match fetch_one_routed(&conn, q).await {
-                Ok(r) => match extract_returning_id(&r) {
-                    Ok(id) => ok_res(id),
-                    Err(msg) => IpeResult::Err(format!("db.insertFields: {msg}").into()),
-                },
-                Err(e) => IpeResult::Err(ipe_err(KERNEL_ENGINE, &e)),
-            }
-        } else {
-            let sql = db_format_sql(base_sql);
-            let mut q = sqlx::query(super::sql_text::assembled(sql));
-            for p in args {
-                q = bind_sql_param(q, p);
-            }
-            match exec_routed(&conn, q).await {
-                Ok(res) => ok_res(db_last_insert_id(&res)),
-                Err(e) => IpeResult::Err(ipe_err(KERNEL_ENGINE, &e)),
-            }
+        let sql = db_format_sql(with_inserted_key(base_sql));
+        let mut q = sqlx::query(super::sql_text::assembled(sql));
+        for p in args {
+            q = bind_sql_param(q, p);
+        }
+        match fetch_one_routed(&conn, q).await {
+            Ok(r) => match extract_returning_id(&r) {
+                Ok(id) => ok_res(id),
+                Err(msg) => IpeResult::Err(
+                    format!("db.insertFields: {msg}; {RAW_INSERT_KEY_REMEDY}").into(),
+                ),
+            },
+            Err(e) => IpeResult::Err(ipe_err(KERNEL_ENGINE, &e)),
         }
     })
 }
@@ -10860,6 +10897,15 @@ mod tests {
     /// key is column-to-column (no value), so the statement carries no bind. This
     /// pins the exact emitted text so a regression in the projection / FROM shape
     /// is a test failure, not a silent SQL change.
+    /// `sql`, written with `?` placeholders, as the kernel engine spells it.
+    ///
+    /// The statement builders pass their text through the engine overlay's
+    /// `db_format_sql`, so a golden placeholder is that engine's: `?` on
+    /// SQLite, `$1, $2, …` on PostgreSQL.
+    fn in_kernel_dialect(sql: &str) -> String {
+        db_format_sql(sql.to_owned())
+    }
+
     #[test]
     fn join_statement_inner_is_exact_parameterized_sql() {
         let left = JoinSide::parse(
@@ -10917,13 +10963,15 @@ mod tests {
         let sql = build_join_statement(&left, &right, &frag.sql).expect("statement builds");
         assert_eq!(
             sql,
-            "SELECT a0.id AS a0__id, a0.author_id AS a0__author_id, \
-             a1.id AS a1__id, a1.name AS a1__name \
-             FROM books AS a0, authors AS a1 \
-             WHERE ((a0.author_id = a1.id) AND (a1.active = ?))"
+            in_kernel_dialect(
+                "SELECT a0.id AS a0__id, a0.author_id AS a0__author_id, \
+                 a1.id AS a1__id, a1.name AS a1__name \
+                 FROM books AS a0, authors AS a1 \
+                 WHERE ((a0.author_id = a1.id) AND (a1.active = ?))"
+            )
         );
         assert!(
-            sql.contains('?') && !sql.contains(" 1)"),
+            sql.contains(&in_kernel_dialect("?")) && !sql.contains(" 1)"),
             "the filter value is a placeholder, not interpolated text"
         );
     }
@@ -11040,12 +11088,14 @@ mod tests {
         assert_eq!(literal_count, 0, "no literal positions");
         assert_eq!(
             sql,
-            "SELECT a1.name AS p0 \
-             FROM books AS a0, authors AS a1 \
-             WHERE ((a1.id = a0.author_id) AND (a1.active = ?))"
+            in_kernel_dialect(
+                "SELECT a1.name AS p0 \
+                 FROM books AS a0, authors AS a1 \
+                 WHERE ((a1.id = a0.author_id) AND (a1.active = ?))"
+            )
         );
         assert!(
-            sql.contains('?') && !sql.contains(" 1)"),
+            sql.contains(&in_kernel_dialect("?")) && !sql.contains(" 1)"),
             "the filter value is a placeholder, not interpolated text"
         );
     }
@@ -11419,7 +11469,8 @@ mod tests {
     /// A corpus of identifiers that MUST be rejected at the SQL-interpolation
     /// boundary. Each is a distinct injection or malformation class: quote,
     /// statement terminator, whitespace, comment, backtick, parenthesis, star,
-    /// empty, leading-digit-with-punctuation, and a non-ASCII homoglyph. If any
+    /// empty, leading-digit-with-punctuation, a non-ASCII homoglyph, a numeric
+    /// literal, and a value keyword in any case or as a dotted segment. If any
     /// of these ever reaches interpolation the boundary is broken.
     const HOSTILE_IDENTS: &[&str] = &[
         "a'b",
@@ -11433,7 +11484,38 @@ mod tests {
         "",
         "1; --",
         "café",
+        "1",
+        "1e5",
+        "9col",
+        "user",
+        "USER",
+        "Current_Date",
+        "null",
+        "a.user",
     ];
+
+    /// Every value keyword is refused in either case and as any dotted
+    /// segment, and a name one step past a refused one is still a name.
+    #[test]
+    fn literal_and_value_keyword_segments_are_refused() {
+        for keyword in SQL_VALUE_KEYWORDS {
+            let upper = keyword.to_ascii_uppercase();
+            let qualified = format!("t.{keyword}");
+            for name in [keyword, upper.as_str()] {
+                assert!(SqlIdent::parse_plain(name).is_none(), "plain {name:?}");
+                assert!(SqlIdent::parse_dotted(name).is_none(), "dotted {name:?}");
+            }
+            assert!(
+                SqlIdent::parse_dotted(&qualified).is_none(),
+                "dotted {qualified:?}"
+            );
+        }
+        for name in ["user_id", "col1", "_x", "users", "nullable", "a_1e5"] {
+            assert!(SqlIdent::parse_plain(name).is_some(), "plain {name:?}");
+            assert!(SqlIdent::parse_dotted(name).is_some(), "dotted {name:?}");
+        }
+        assert!(SqlIdent::parse_dotted("t.user_id").is_some());
+    }
 
     /// SSOT proof (unit level): the single `SqlIdent` parser is the ONLY
     /// identifier policy, and `valid_sql_ident` is exactly its dotted mode — not
@@ -12530,12 +12612,14 @@ mod tests {
         assert_eq!(literal_count, 1, "one literal position");
         assert_eq!(
             sql,
-            "SELECT ? AS p0, a1.name AS p1 \
-             FROM books AS a0, authors AS a1 WHERE (a1.id = a0.author_id)"
+            in_kernel_dialect(
+                "SELECT ? AS p0, a1.name AS p1 \
+                 FROM books AS a0, authors AS a1 WHERE (a1.id = a0.author_id)"
+            )
         );
         assert!(
-            sql.starts_with("SELECT ? AS p0"),
-            "the literal position is a `?` placeholder, not a column reference"
+            sql.starts_with(&in_kernel_dialect("SELECT ? AS p0")),
+            "the literal position is a placeholder, not a column reference"
         );
     }
 
@@ -12568,8 +12652,10 @@ mod tests {
         );
         assert_eq!(
             sql,
-            "SELECT COALESCE(a1.name, ?) AS p0 \
-             FROM books AS a0, authors AS a1 WHERE (a1.id = a0.author_id)"
+            in_kernel_dialect(
+                "SELECT COALESCE(a1.name, ?) AS p0 \
+                 FROM books AS a0, authors AS a1 WHERE (a1.id = a0.author_id)"
+            )
         );
     }
 
@@ -12675,8 +12761,10 @@ mod tests {
         );
         assert_eq!(
             sql,
-            "SELECT (a0.quantity + ?) AS p0 \
-             FROM books AS a0, authors AS a1 WHERE (a1.id = a0.author_id)"
+            in_kernel_dialect(
+                "SELECT (a0.quantity + ?) AS p0 \
+                 FROM books AS a0, authors AS a1 WHERE (a1.id = a0.author_id)"
+            )
         );
     }
 
@@ -12736,8 +12824,10 @@ mod tests {
         assert_eq!(literal_count, 1, "one literal position");
         assert_eq!(
             sql,
-            "SELECT (a0.price * ?) AS p0 \
-             FROM books AS a0, authors AS a1 WHERE (a1.id = a0.author_id)"
+            in_kernel_dialect(
+                "SELECT (a0.price * ?) AS p0 \
+                 FROM books AS a0, authors AS a1 WHERE (a1.id = a0.author_id)"
+            )
         );
     }
 
@@ -12932,15 +13022,83 @@ mod tests {
         }
     }
 
+    /// Each linked driver's engine is its compile-time `StaticEngine::ENGINE`.
     #[test]
-    fn engine_for_build_resolves_the_linked_driver() {
-        assert_eq!(DbEngine::for_driver::<DbDatabase>(), Ok(DbEngine::Sqlite));
-        assert_eq!(
-            DbEngine::for_driver::<sqlx::Postgres>(),
-            Ok(DbEngine::Postgres)
-        );
-        assert_eq!(DbEngine::from_driver_name("MySQL"), None);
-        assert_eq!(DbEngine::from_driver_name(""), None);
+    fn static_engine_names_each_linked_driver() {
+        assert_eq!(<sqlx::Sqlite as StaticEngine>::ENGINE, DbEngine::Sqlite);
+        assert_eq!(<sqlx::Postgres as StaticEngine>::ENGINE, DbEngine::Postgres);
+        assert_eq!(KERNEL_ENGINE, <DbDatabase as StaticEngine>::ENGINE);
+    }
+
+    /// The engine `dsn_parse` gives `url`, or `None` when it refuses it.
+    fn dsn_engine(url: &str) -> Option<DbEngine> {
+        match crate::dsn::dsn_parse::<String>(url.to_owned()) {
+            crate::IpeResult::Ok(dsn) => Some(dsn.driver().engine()),
+            crate::IpeResult::Err(_) => None,
+        }
+    }
+
+    /// A URL the scheme table row `scheme` reads, which both parsers admit.
+    fn sample_url(scheme: &str) -> String {
+        match crate::dsn::DsnDriver::of_scheme(scheme) {
+            Some(crate::dsn::DsnDriver::Postgres) => format!("{scheme}://127.0.0.1/app"),
+            Some(crate::dsn::DsnDriver::Sqlite) | None => format!("{scheme}::memory:"),
+        }
+    }
+
+    /// Every scheme row parses through `dsn_parse` and `DbUrl::parse` to one
+    /// engine, and a scheme the table lacks is refused by both.
+    #[test]
+    fn scheme_table_is_the_one_decoder() {
+        for (scheme, driver) in crate::dsn::DB_URL_SCHEMES {
+            let url = sample_url(scheme);
+            assert_eq!(dsn_engine(&url), Some(driver.engine()), "{url:?}");
+            assert_eq!(
+                DbUrl::parse(&url).as_ref().map(DbUrl::engine).ok(),
+                Some(driver.engine()),
+                "{url:?}"
+            );
+        }
+        for url in [
+            "POSTGRES://h/d",
+            "SQLite:x",
+            "mysql://h/d",
+            "postgres+tls://h/d",
+        ] {
+            assert_eq!(dsn_engine(url), None, "dsn_parse admitted {url:?}");
+            assert_eq!(
+                DbUrl::parse(url).err(),
+                Some(DbConnectError::UnsupportedScheme),
+                "{url:?}"
+            );
+        }
+    }
+
+    /// `DsnDriver::engine` equals the engine `DbUrl::parse` gives each of the
+    /// driver's schemes, for every driver.
+    #[test]
+    fn dsn_driver_engine_is_exhaustive() {
+        for driver in [
+            crate::dsn::DsnDriver::Postgres,
+            crate::dsn::DsnDriver::Sqlite,
+        ] {
+            let schemes: Vec<&str> = crate::dsn::DB_URL_SCHEMES
+                .iter()
+                .filter(|(_, row)| *row == driver)
+                .map(|(scheme, _)| *scheme)
+                .collect();
+            assert!(!schemes.is_empty(), "{driver:?} has no scheme row");
+            for scheme in schemes {
+                assert_eq!(
+                    DbUrl::parse(&sample_url(scheme))
+                        .as_ref()
+                        .map(DbUrl::engine)
+                        .ok(),
+                    Some(driver.engine()),
+                    "{scheme}"
+                );
+            }
+        }
     }
 
     /// A floor refusal still names the required floor.
@@ -13942,14 +14100,8 @@ mod tests {
             }
         }
 
-        /// Tier-1 regression for the `db_insert_row`/`db_insert_fields`
-        /// fabricated-`id = 0` fix (Class 7 §4b). `DB_USES_RETURNING_ID` is
-        /// `false` on the standalone sqlite build, so `extract_returning_id` is
-        /// called directly here — bypassing the `if DB_USES_RETURNING_ID` gate —
-        /// against a REAL SQLite `RETURNING id` row with a non-integer (`TEXT`)
-        /// PK. This exercises the exact decode-miss path without needing a live
-        /// Postgres (`DB_USES_RETURNING_ID = true` is only reachable once the §3
-        /// Postgres driver template is selected by a real project build).
+        /// A returned key that is not an integer is `Err`, never a fabricated
+        /// `0`: a real SQLite row whose `ipe_inserted_key` is a `TEXT` primary key.
         #[tokio::test]
         async fn extract_returning_id_errs_on_non_integer_pk() {
             let pool = crate::test_db::memory().await;
@@ -13959,7 +14111,9 @@ mod tests {
                 .expect("create table");
             let row = fetch_one_routed(
                 &pool,
-                sqlx::query("INSERT INTO t (id) VALUES ('non-integer-pk') RETURNING id"),
+                sqlx::query(
+                    "INSERT INTO t (id) VALUES ('non-integer-pk') RETURNING id AS ipe_inserted_key",
+                ),
             )
             .await
             .expect("insert should succeed");
@@ -13967,6 +14121,19 @@ mod tests {
                 extract_returning_id(&row).is_err(),
                 "a non-integer id column must surface Err, never a fabricated 0"
             );
+        }
+
+        /// The non-integer-key refusal names no remedy of its own: the raw
+        /// insert kernels add `Db.insertFieldsReturning`, and `Auth.register`,
+        /// whose caller cannot use that kernel, shares the refusal without it.
+        #[test]
+        fn inserted_key_refusal_names_no_caller_remedy() {
+            let refusal = InsertedKeyNotInteger.to_string();
+            assert!(
+                !refusal.contains("Db.") && !refusal.contains("use "),
+                "{refusal}"
+            );
+            assert!(RAW_INSERT_KEY_REMEDY.contains("Db.insertFieldsReturning"));
         }
 
         #[tokio::test]
@@ -13978,11 +14145,76 @@ mod tests {
                 .expect("create table");
             let row = fetch_one_routed(
                 &pool,
-                sqlx::query("INSERT INTO t (id) VALUES (42) RETURNING id"),
+                sqlx::query(crate::sql_text::assembled(with_inserted_key(
+                    "INSERT INTO t (id) VALUES (42)".to_owned(),
+                ))),
             )
             .await
             .expect("insert should succeed");
             assert_eq!(extract_returning_id(&row), Ok(42));
+        }
+
+        /// The key of an insert into a rowid table, then into a `WITHOUT ROWID`
+        /// table: the first is the new row's key, the second is `Err` and writes
+        /// nothing, never the first insert's key.
+        #[tokio::test]
+        async fn an_insert_into_a_table_without_rowid_has_no_key() {
+            let db = fresh_db().await;
+            sqlx::query("CREATE TABLE tags (name TEXT PRIMARY KEY, note TEXT) WITHOUT ROWID")
+                .execute(&db)
+                .await
+                .expect("create tags");
+            let todo = HashMap::from([("title".to_owned(), "kept".to_owned())]);
+            let first: IpeResult<String, i64> =
+                db_insert_row(db.clone(), "todos".into(), todo).await;
+            let stored: Result<i64, _> =
+                sqlx::query_scalar("SELECT id FROM todos WHERE title = 'kept'")
+                    .fetch_one(&db)
+                    .await;
+            assert!(
+                matches!((&first, &stored), (IpeResult::Ok(key), Ok(id)) if key == id),
+                "{first:?} {stored:?}"
+            );
+            let tag = HashMap::from([("name".to_owned(), "red".to_owned())]);
+            let second: IpeResult<String, i64> =
+                db_insert_row(db.clone(), "tags".into(), tag).await;
+            assert!(matches!(second, IpeResult::Err(_)), "{second:?}");
+            let fields = vec![("name".to_owned(), Some(SqlParam::Text("blue".to_owned())))];
+            let third: IpeResult<String, i64> =
+                db_insert_fields(db.clone(), "tags".into(), fields).await;
+            assert!(matches!(third, IpeResult::Err(_)), "{third:?}");
+            let tags: Result<i64, _> = sqlx::query_scalar("SELECT COUNT(*) FROM tags")
+                .fetch_one(&db)
+                .await;
+            assert!(
+                matches!(tags, Ok(0)),
+                "a refused insert writes no row: {tags:?}"
+            );
+        }
+
+        /// An insert the engine ignores returns no row, so its key is `Err`,
+        /// never the key of the insert before it.
+        #[tokio::test]
+        async fn an_ignored_insert_has_no_key() {
+            let pool = crate::test_db::memory().await;
+            sqlx::query("CREATE TABLE t (id INTEGER PRIMARY KEY, k TEXT UNIQUE)")
+                .execute(&pool)
+                .await
+                .expect("create table");
+            let insert =
+                || with_inserted_key("INSERT OR IGNORE INTO t (k) VALUES ('a')".to_owned());
+            let first =
+                fetch_one_routed(&pool, sqlx::query(crate::sql_text::assembled(insert()))).await;
+            assert!(
+                matches!(first.as_ref().map(extract_returning_id), Ok(Ok(1))),
+                "{first:?}"
+            );
+            let ignored =
+                fetch_one_routed(&pool, sqlx::query(crate::sql_text::assembled(insert()))).await;
+            assert!(
+                matches!(ignored, Err(sqlx::Error::RowNotFound)),
+                "{ignored:?}"
+            );
         }
 
         #[tokio::test]
