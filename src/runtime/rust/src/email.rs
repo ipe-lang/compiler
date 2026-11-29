@@ -263,7 +263,7 @@ fn email_endpoint(provider: &str, def: &str) -> String {
 }
 
 /// Email.send : EmailProvider -> EmailMessage -> Task Error String
-pub fn email_send<E: From<String> + FromLimitExceeded + Send + 'static>(
+pub fn email_send<E: From<String> + FromLimitExceeded + FromDecodeFailure + Send + 'static>(
     provider: EmailProvider,
     msg: EmailMessage,
 ) -> IpeTask<E, String> {
@@ -303,7 +303,7 @@ pub fn email_send<E: From<String> + FromLimitExceeded + Send + 'static>(
 
 // ──────────────────── HTTP helper ────────────────────
 
-async fn email_post_json<E: From<String> + FromLimitExceeded>(
+async fn email_post_json<E: From<String> + FromLimitExceeded + FromDecodeFailure>(
     url: &str,
     headers: &[(&str, String)],
     payload: Vec<u8>,
@@ -345,10 +345,24 @@ async fn email_post_json<E: From<String> + FromLimitExceeded>(
     // precheck is bypassable. Mirror `http_client::read_body_capped`'s incremental
     // cap. Provider id-JSON responses are tiny; 1 MiB is a generous ceiling.
     let body = read_email_body_capped::<E>(resp, EMAIL_RESPONSE_CAP).await?;
+    provider_reply(status, &body)
+}
+
+/// A provider's answer as the JSON it must be, or the refusal the program sees.
+///
+/// A failure status is reported by its number alone: the provider's body can
+/// echo the request (a recipient address) and is never folded into the error.
+/// A success body that is not JSON (or not UTF-8) is a `Decode` error, never a
+/// value read as "no id".
+fn provider_reply<E: From<String> + FromDecodeFailure>(
+    status: u16,
+    body: &[u8],
+) -> Result<serde_json::Value, E> {
     if status >= 400 {
-        return Err(format!("email: status {}: {}", status, body).into());
+        return Err(format!("email: provider answered status {status}").into());
     }
-    Ok(serde_json::from_str(&body).unwrap_or(serde_json::Value::Null))
+    serde_json::from_slice(body)
+        .map_err(|_| E::from_decode_failure("email: provider response is not JSON".to_owned()))
 }
 
 /// Hard cap on a provider HTTP response body (1 MiB). Provider id-JSON responses
@@ -368,14 +382,15 @@ fn append_within_cap(buf: &mut Vec<u8>, chunk: &[u8], cap: usize) -> Result<(), 
     Ok(())
 }
 
-/// Read a response body into a `String`, bounding the buffered bytes at `cap` by
+/// Read a response body's bytes, bounding the buffered bytes at `cap` by
 /// draining the byte stream incrementally. Unlike `Content-Length`, this can't be
 /// defeated by a lying/omitted header or a chunked/compressed body — the resident
-/// buffer is bounded to `cap` regardless. UTF-8 lossy (provider bodies are JSON).
+/// buffer is bounded to `cap` regardless. The bytes are not decoded here: the
+/// JSON parse in [`provider_reply`] is the one strict read of them.
 async fn read_email_body_capped<E: From<String> + FromLimitExceeded>(
     resp: reqwest::Response,
     cap: usize,
-) -> Result<String, E> {
+) -> Result<Vec<u8>, E> {
     use futures_util::StreamExt;
     let mut buf: Vec<u8> = Vec::new();
     let mut stream = resp.bytes_stream();
@@ -388,17 +403,12 @@ async fn read_email_body_capped<E: From<String> + FromLimitExceeded>(
             return Err(refusal.into_error());
         }
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "a provider response is display text, not a URL component"
-    )]
-    let text = String::from_utf8_lossy(&buf).into_owned();
-    Ok(text)
+    Ok(buf)
 }
 
 // ──────────────────── Resend ────────────────────
 
-async fn send_resend<E: From<String> + FromLimitExceeded>(
+async fn send_resend<E: From<String> + FromLimitExceeded + FromDecodeFailure>(
     api_key: &str,
     m: &EmailMessage,
     local: &str,
@@ -465,7 +475,7 @@ async fn send_resend<E: From<String> + FromLimitExceeded>(
 
 // ──────────────────── SendGrid ────────────────────
 
-async fn send_sendgrid<E: From<String> + FromLimitExceeded>(
+async fn send_sendgrid<E: From<String> + FromLimitExceeded + FromDecodeFailure>(
     api_key: &str,
     m: &EmailMessage,
     local: &str,
@@ -545,7 +555,7 @@ fn json_obj_set(v: &mut serde_json::Value, key: &str, val: serde_json::Value) {
 
 // ──────────────────── SES v2 (SigV4) ────────────────────
 
-async fn send_ses<E: From<String> + FromLimitExceeded>(
+async fn send_ses<E: From<String> + FromLimitExceeded + FromDecodeFailure>(
     cfg: &SesConfig,
     m: &EmailMessage,
     local: &str,
@@ -958,6 +968,43 @@ mod tests {
             IpeError::limit_exceeded("email: provider response too large (> 4 bytes)")
         );
         assert_eq!(buf, b"abcd");
+    }
+
+    /// A success body that is not JSON, UTF-8 or not, is a `Decode` refusal,
+    /// never a value that reads as "no id".
+    #[test]
+    fn provider_non_json_success_is_decode() {
+        let refused = IpeError::decode("email: provider response is not JSON".to_owned());
+        for body in [&b"\xFF"[..], b"not json", b""] {
+            assert_eq!(
+                provider_reply::<IpeError>(200, body),
+                Err(refused.clone()),
+                "body {body:?}"
+            );
+        }
+        assert_eq!(
+            provider_reply::<IpeError>(200, br#"{"id":"m-1"}"#),
+            Ok(serde_json::json!({ "id": "m-1" }))
+        );
+    }
+
+    /// A failure status is reported by its number; the provider's body, which
+    /// can echo the request, never reaches the error.
+    #[test]
+    fn provider_error_status_never_echoes_body() {
+        for body in [&br#"{"x":"SENTINEL"}"#[..], b"SENTINEL \xFF"] {
+            let refused = provider_reply::<IpeError>(422, body);
+            assert_eq!(
+                refused,
+                Err(IpeError::unexpected(
+                    "email: provider answered status 422".to_owned()
+                ))
+            );
+            let Err(IpeError::Error(_, info)) = refused else {
+                return;
+            };
+            assert!(!info.message.contains("SENTINEL"), "{}", info.message);
+        }
     }
 
     #[tokio::test]

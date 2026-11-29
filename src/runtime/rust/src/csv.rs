@@ -40,6 +40,23 @@ crate::stringify::show_row!("CsvDoc", Value, [] CsvDoc, |d| format!(
     crate::stringify::IpeStringify::ipe_show(&d.rows)
 ));
 
+/// A CSV field delimiter that is one ASCII byte.
+///
+/// The writer's output is UTF-8 by construction only while its delimiter is
+/// ASCII, so the only constructors are [`validated_delimiter`] and [`Self::COMMA`].
+#[derive(Clone, Copy)]
+struct AsciiDelimiter(u8);
+
+impl AsciiDelimiter {
+    /// The standard CSV comma.
+    const COMMA: Self = Self(b',');
+
+    /// The delimiter byte.
+    const fn byte(self) -> u8 {
+        self.0
+    }
+}
+
 /// Validate that `delim` is exactly one ASCII byte, as required by the csv
 /// crate. A multi-byte string (e.g. a UTF-8 character) or an empty string is
 /// silently mishandled by the old `first_byte` helper — the multi-byte case
@@ -47,9 +64,9 @@ crate::stringify::show_row!("CsvDoc", Value, [] CsvDoc, |d| format!(
 /// delimiter; the empty case silently falls back to `,`, which is wrong for
 /// callers that passed an explicit delimiter. Return `InvalidInput` for both
 /// cases, naming the rule and never the argument.
-fn validated_delimiter<E: FromIpeError>(delim: &str) -> IpeResult<E, u8> {
+fn validated_delimiter<E: FromIpeError>(delim: &str) -> IpeResult<E, AsciiDelimiter> {
     match delim.as_bytes() {
-        [b] if b.is_ascii() => IpeResult::Ok(*b),
+        [b] if b.is_ascii() => IpeResult::Ok(AsciiDelimiter(*b)),
         _ => IpeResult::Err(E::from_ipe_error(IpeError::invalid_input(
             "Csv: delimiter must be a single ASCII byte".to_owned(),
         ))),
@@ -196,19 +213,19 @@ fn guard_formula(cell: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-fn encode_delim(doc: &CsvDoc, delim: u8) -> String {
+fn encode_delim(doc: &CsvDoc, delim: AsciiDelimiter) -> String {
     encode_delim_guarded(doc, delim, csv_formula_guard())
 }
 
 /// Encodes `doc` with `delim`, prefixing formula-leading cells while `guard` is on.
-#[allow(clippy::disallowed_methods)] // the writer is fed only `String` fields, so its bytes are UTF-8
-fn encode_delim_guarded(doc: &CsvDoc, delim: u8, guard: EnvFlag) -> String {
+#[allow(clippy::disallowed_methods)] // writer fed only String cells and an AsciiDelimiter: UTF-8 by construction
+fn encode_delim_guarded(doc: &CsvDoc, delim: AsciiDelimiter, guard: EnvFlag) -> String {
     // flexible(true): a parsed-then-encoded doc may carry ragged rows (row width ≠
     // header width) since the reader is flexible. Without this the writer errors on
     // the first mismatch and the swallowed error silently DROPS that row — breaking
     // lossless round-trip. Flexible emits every row verbatim.
     let mut wtr = ::csv::WriterBuilder::new()
-        .delimiter(delim)
+        .delimiter(delim.byte())
         .flexible(true)
         .from_writer(vec![]);
     for row in std::iter::once(&doc.header).chain(doc.rows.iter()) {
@@ -233,16 +250,16 @@ pub fn csv_parse_with_delimiter<E: FromLimitExceeded + FromIpeError>(
     delim: String,
     text: String,
 ) -> IpeResult<E, CsvDoc> {
-    let byte = match validated_delimiter::<E>(&delim) {
-        IpeResult::Ok(b) => b,
+    let delim = match validated_delimiter::<E>(&delim) {
+        IpeResult::Ok(delim) => delim,
         IpeResult::Err(e) => return IpeResult::Err(e),
     };
-    parse_delim(&text, byte)
+    parse_delim(&text, delim.byte())
 }
 
 /// Csv.encode : Csv -> String
 pub fn csv_encode(doc: CsvDoc) -> String {
-    encode_delim(&doc, b',')
+    encode_delim(&doc, AsciiDelimiter::COMMA)
 }
 
 /// Csv.encodeWithDelimiter : String -> Csv -> String
@@ -251,11 +268,11 @@ pub fn csv_encode_with_delimiter(delim: String, doc: CsvDoc) -> String {
     // invalid delimiter we fall back to the standard comma rather than
     // silently taking a partial/wrong byte. This matches  behaviour
     // (a non-ASCII Comma degrades gracefully).
-    let byte = match validated_delimiter::<String>(&delim) {
-        IpeResult::Ok(b) => b,
-        IpeResult::Err(_) => b',',
+    let delim = match validated_delimiter::<String>(&delim) {
+        IpeResult::Ok(delim) => delim,
+        IpeResult::Err(_) => AsciiDelimiter::COMMA,
     };
-    encode_delim(&doc, byte)
+    encode_delim(&doc, delim)
 }
 
 /// A refused CSV record: a host read failure keeps its I/O kind, anything else is `Decode`.
@@ -379,15 +396,17 @@ mod tests {
             rows: vec![vec!["=SUM(A1)".into()]],
         };
         // Off: lossless (formula cell emitted verbatim, just CSV-quoted).
-        let off = encode_delim_guarded(&doc, b',', EnvFlag::Off);
+        let off = encode_delim_guarded(&doc, AsciiDelimiter::COMMA, EnvFlag::Off);
         assert!(off.contains("=SUM(A1)") && !off.contains("'=SUM(A1)"));
         // On: dangerous-leading cell is prefixed with a single quote.
-        assert!(encode_delim_guarded(&doc, b',', EnvFlag::On).contains("'=SUM(A1)"));
+        assert!(
+            encode_delim_guarded(&doc, AsciiDelimiter::COMMA, EnvFlag::On).contains("'=SUM(A1)")
+        );
         // Default off, and a value written after the posture is fixed is not read.
         crate::system::locked_remove_var("IPE_CSV_SANITIZE_FORMULAS");
         crate::env_registry::security::fix_posture();
         crate::system::locked_set_var("IPE_CSV_SANITIZE_FORMULAS", "1");
-        let after = encode_delim(&doc, b',');
+        let after = encode_delim(&doc, AsciiDelimiter::COMMA);
         crate::system::locked_remove_var("IPE_CSV_SANITIZE_FORMULAS");
         assert!(!after.contains("'=SUM(A1)"), "{after}");
     }

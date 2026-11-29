@@ -2309,6 +2309,287 @@ static CASEFOLD: &[(char, &str)] = &[
 ];
 // ── end generated ──
 
+// ── Foreign text: the one strict decode of bytes read from outside ──
+
+#[cfg(feature = "http_client")]
+pub(crate) use foreign::Utf8Stream;
+#[cfg(any(
+    feature = "http_client",
+    all(target_arch = "wasm32", feature = "wasm-client")
+))]
+pub(crate) use foreign::{ForeignText, NotUtf8, foreign_text};
+
+/// Strict UTF-8 decoding of foreign bytes into Ipê `String` text.
+///
+/// Every byte buffer read from outside the program reaches a `String` only
+/// through [`foreign_text`] or [`Utf8Stream`]; a buffer that is not UTF-8 is
+/// refused as `Decode`, never rewritten. The refusal names the source and the
+/// offset of the first invalid byte, never the bytes themselves.
+#[cfg(any(
+    feature = "http_client",
+    all(target_arch = "wasm32", feature = "wasm-client")
+))]
+mod foreign {
+    use crate::error::FromDecodeFailure;
+
+    /// Where foreign bytes were read; fixes the refusal's wording.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum ForeignText {
+        /// A buffered HTTP client response body.
+        ResponseBody,
+        /// A streamed HTTP client response body.
+        #[cfg(feature = "http_client")]
+        ResponseStream,
+    }
+
+    impl ForeignText {
+        /// The refused text's name in the refusal message.
+        const fn label(self) -> &'static str {
+            match self {
+                Self::ResponseBody => "http: response body",
+                #[cfg(feature = "http_client")]
+                Self::ResponseStream => "http stream: response body",
+            }
+        }
+    }
+
+    /// Foreign bytes that are not UTF-8; the offset of the first invalid byte, never the bytes.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct NotUtf8 {
+        pub source: ForeignText,
+        pub at: usize,
+    }
+
+    impl NotUtf8 {
+        /// The `Decode`-kind error naming the source and the offset.
+        pub fn into_error<E: FromDecodeFailure>(self) -> E {
+            E::from_decode_failure(format!(
+                "{} is not UTF-8 text (invalid byte at offset {})",
+                self.source.label(),
+                self.at
+            ))
+        }
+    }
+
+    /// The single strict decode of a whole foreign buffer.
+    ///
+    /// Reuses `bytes` as the string's storage, so success allocates nothing.
+    pub fn foreign_text(source: ForeignText, bytes: Vec<u8>) -> Result<String, NotUtf8> {
+        String::from_utf8(bytes).map_err(|refused| NotUtf8 {
+            source,
+            at: refused.utf8_error().valid_up_to(),
+        })
+    }
+
+    /// Bytes of the longest incomplete UTF-8 sequence: a 4-byte scalar less one.
+    #[cfg(feature = "http_client")]
+    const MAX_TAIL: usize = 3;
+
+    /// Incremental strict decoder for a chunked source.
+    ///
+    /// A scalar split across chunks is held (at most [`MAX_TAIL`] bytes) until
+    /// the chunk that completes it, so the text is exactly the whole-buffer
+    /// decode; an invalid sequence, or a sequence left incomplete at the end,
+    /// is refused.
+    #[cfg(feature = "http_client")]
+    pub struct Utf8Stream {
+        source: ForeignText,
+        tail: [u8; MAX_TAIL],
+        tail_len: u8,
+        /// Offset of the first held byte: every byte before it was yielded as text.
+        consumed: usize,
+    }
+
+    #[cfg(feature = "http_client")]
+    impl Utf8Stream {
+        pub const fn new(source: ForeignText) -> Self {
+            Self {
+                source,
+                tail: [0; MAX_TAIL],
+                tail_len: 0,
+                consumed: 0,
+            }
+        }
+
+        /// The refusal `offset` bytes past the held tail's start.
+        const fn refusal_at(&self, offset: usize) -> NotUtf8 {
+            NotUtf8 {
+                source: self.source,
+                at: match self.consumed.checked_add(offset) {
+                    Some(at) => at,
+                    None => usize::MAX,
+                },
+            }
+        }
+
+        /// Text completed by `chunk`, possibly empty.
+        ///
+        /// An incomplete trailing sequence is held for the next chunk.
+        pub fn push(&mut self, chunk: &[u8]) -> Result<String, NotUtf8> {
+            let held = self
+                .tail
+                .get(..usize::from(self.tail_len))
+                .unwrap_or_default();
+            let mut joined = Vec::with_capacity(held.len().saturating_add(chunk.len()));
+            joined.extend_from_slice(held);
+            joined.extend_from_slice(chunk);
+            self.tail_len = 0;
+            let (mut bytes, valid) = match String::from_utf8(joined) {
+                Ok(text) => {
+                    self.advance(text.len())?;
+                    return Ok(text);
+                }
+                Err(refused) => {
+                    let error = refused.utf8_error();
+                    if error.error_len().is_some() {
+                        return Err(self.refusal_at(error.valid_up_to()));
+                    }
+                    (refused.into_bytes(), error.valid_up_to())
+                }
+            };
+            let rest = bytes.get(valid..).unwrap_or_default();
+            let (Some(slot), Ok(tail_len)) =
+                (self.tail.get_mut(..rest.len()), u8::try_from(rest.len()))
+            else {
+                return Err(self.refusal_at(valid));
+            };
+            slot.copy_from_slice(rest);
+            bytes.truncate(valid);
+            let text = String::from_utf8(bytes).map_err(|_| self.refusal_at(valid))?;
+            self.tail_len = tail_len;
+            self.advance(valid)?;
+            Ok(text)
+        }
+
+        /// Moves the held tail's start `by` bytes on.
+        fn advance(&mut self, by: usize) -> Result<(), NotUtf8> {
+            match self.consumed.checked_add(by) {
+                Some(consumed) => {
+                    self.consumed = consumed;
+                    Ok(())
+                }
+                None => Err(NotUtf8 {
+                    source: self.source,
+                    at: usize::MAX,
+                }),
+            }
+        }
+
+        /// End of input: a held incomplete sequence is a refusal.
+        pub const fn finish(self) -> Result<(), NotUtf8> {
+            if self.tail_len == 0 {
+                Ok(())
+            } else {
+                Err(self.refusal_at(0))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::error::{IpeError, IpeErrorKind};
+
+        #[test]
+        fn foreign_text_refuses_invalid_with_offset_only() {
+            let refused = foreign_text(ForeignText::ResponseBody, vec![0x61, 0xFF]);
+            let expected = NotUtf8 {
+                source: ForeignText::ResponseBody,
+                at: 1,
+            };
+            assert_eq!(refused, Err(expected));
+            let IpeError::Error(kind, info) = expected.into_error::<IpeError>();
+            assert_eq!(kind, IpeErrorKind::Decode);
+            assert_eq!(
+                info.message,
+                "http: response body is not UTF-8 text (invalid byte at offset 1)"
+            );
+            for leak in ["0xff", "0xFF", "\\xff", "\\xFF", "\u{FFFD}", "255"] {
+                assert!(
+                    !info.message.contains(leak),
+                    "{:?} echoes {leak:?}",
+                    info.message
+                );
+            }
+        }
+
+        #[test]
+        fn foreign_text_keeps_valid_text_exact() {
+            assert_eq!(
+                foreign_text(ForeignText::ResponseBody, "aé€😀".as_bytes().to_vec()),
+                Ok("aé€😀".to_owned())
+            );
+        }
+
+        /// Feeds `chunks` through one stream: each push's text, then the end.
+        #[cfg(feature = "http_client")]
+        fn stream_of(chunks: &[&[u8]]) -> (Vec<Result<String, NotUtf8>>, Result<(), NotUtf8>) {
+            let mut stream = Utf8Stream::new(ForeignText::ResponseStream);
+            let pushed = chunks.iter().map(|chunk| stream.push(chunk)).collect();
+            (pushed, stream.finish())
+        }
+
+        #[cfg(feature = "http_client")]
+        #[test]
+        fn utf8_stream_carries_split_scalar() {
+            let (pushed, end) = stream_of(&[&[0xC3], &[0xA9]]);
+            assert_eq!(pushed, vec![Ok(String::new()), Ok("é".to_owned())]);
+            assert_eq!(end, Ok(()));
+            let grin = "😀".as_bytes();
+            for cut in 1..grin.len() {
+                let (head, rest) = grin.split_at(cut);
+                let (pushed, end) = stream_of(&[b"a", head, rest, b"b"]);
+                assert_eq!(
+                    pushed,
+                    vec![
+                        Ok("a".to_owned()),
+                        Ok(String::new()),
+                        Ok("😀".to_owned()),
+                        Ok("b".to_owned())
+                    ],
+                    "split after byte {cut}"
+                );
+                assert_eq!(end, Ok(()));
+            }
+            let (pushed, end) = stream_of(&[&grin[..1], &grin[1..2], &grin[2..3], &grin[3..]]);
+            assert_eq!(
+                pushed,
+                vec![
+                    Ok(String::new()),
+                    Ok(String::new()),
+                    Ok(String::new()),
+                    Ok("😀".to_owned())
+                ]
+            );
+            assert_eq!(end, Ok(()));
+        }
+
+        #[cfg(feature = "http_client")]
+        #[test]
+        fn utf8_stream_refuses_invalid_and_truncated_tail() {
+            let at = |at| NotUtf8 {
+                source: ForeignText::ResponseStream,
+                at,
+            };
+            // An invalid byte in a later chunk is refused at its whole-stream offset.
+            let (pushed, _) = stream_of(&[b"ab", &[0x63, 0xFF]]);
+            assert_eq!(pushed, vec![Ok("ab".to_owned()), Err(at(3))]);
+            // A held lead byte followed by a non-continuation is invalid, not text.
+            let (pushed, _) = stream_of(&[b"x", &[0xE2], b"y"]);
+            assert_eq!(
+                pushed,
+                vec![Ok("x".to_owned()), Ok(String::new()), Err(at(1))]
+            );
+            // A sequence still incomplete at the end is refused where it starts.
+            let (pushed, end) = stream_of(&[b"ok", &[0xF0, 0x9F]]);
+            assert_eq!(pushed, vec![Ok("ok".to_owned()), Ok(String::new())]);
+            assert_eq!(end, Err(at(2)));
+            let IpeError::Error(kind, _) = at(2).into_error::<IpeError>();
+            assert_eq!(kind, IpeErrorKind::Decode);
+        }
+    }
+}
+
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests {

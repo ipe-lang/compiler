@@ -488,7 +488,9 @@ fn timeout_refusal<E: FromIpeError>(refusal: TimeoutRefusal) -> E {
 
 /// Sends `req` under the process's dial policy and system resolver.
 #[cfg(not(target_arch = "wasm32"))]
-async fn do_request<E: From<String> + FromLimitExceeded + FromIpeError + Send + 'static>(
+async fn do_request<
+    E: From<String> + FromLimitExceeded + FromIpeError + FromDecodeFailure + Send + 'static,
+>(
     req: HttpRequest,
 ) -> IpeResult<E, HttpResponse> {
     let policy = DialPolicy::from_env();
@@ -510,7 +512,7 @@ async fn do_request_with<E, R>(
     gate: VettingResolver<R>,
 ) -> IpeResult<E, HttpResponse>
 where
-    E: From<String> + FromLimitExceeded + FromIpeError + Send + 'static,
+    E: From<String> + FromLimitExceeded + FromIpeError + FromDecodeFailure + Send + 'static,
     R: HostResolver + Send + 'static,
 {
     let timeout = match TransportTimeout::parse(req.timeout) {
@@ -564,7 +566,10 @@ where
         Err(refusal) => return IpeResult::Err(refusal.response_text().to_owned().into()),
     };
     let body = match read_body_capped::<E>(resp).await {
-        IpeResult::Ok(b) => b,
+        IpeResult::Ok(bytes) => match text_body(bytes) {
+            IpeResult::Ok(text) => text,
+            IpeResult::Err(e) => return IpeResult::Err(e),
+        },
         IpeResult::Err(e) => return IpeResult::Err(e),
     };
     ok_res(HttpResponse {
@@ -615,19 +620,19 @@ fn http_body_cap() -> Result<usize, String> {
         .map_err(|refusal| format!("http: {refusal}"))
 }
 
-/// Read a response body into a `String` with a hard byte cap. The
+/// Read a response body's bytes with a hard byte cap. The
 /// `Content-Length` pre-check only fast-fails the declared-length case — note
 /// reqwest's `gzip` feature transparently decompresses and STRIPS
 /// `Content-Length`, so for a gzip'd (e.g. compression-bomb) response
 /// `content_length()` is `None` and this pre-check is skipped. The load-bearing
 /// guard is the INCREMENTAL cap in the stream loop below, which bounds the
 /// decompressed body to `cap` regardless of encoding or a lying/chunked length —
-/// a bomb is capped at `cap` resident bytes, never unbounded. UTF-8 lossy
-/// (matches `Http.Stream`'s chunk decode).
+/// a bomb is capped at `cap` resident bytes, never unbounded. The bytes are
+/// not decoded here: a `String` body goes through [`text_body`].
 #[cfg(not(target_arch = "wasm32"))]
 async fn read_body_capped<E: From<String> + FromLimitExceeded + Send + 'static>(
     resp: reqwest::Response,
-) -> IpeResult<E, String> {
+) -> IpeResult<E, Vec<u8>> {
     match http_body_cap() {
         Ok(cap) => read_body_within(resp, cap).await,
         Err(e) => IpeResult::Err(e.into()),
@@ -639,7 +644,7 @@ async fn read_body_capped<E: From<String> + FromLimitExceeded + Send + 'static>(
 async fn read_body_within<E: From<String> + FromLimitExceeded + Send + 'static>(
     resp: reqwest::Response,
     cap: usize,
-) -> IpeResult<E, String> {
+) -> IpeResult<E, Vec<u8>> {
     use futures_util::StreamExt;
     if let Some(len) = resp.content_length()
         && len as usize > cap
@@ -671,10 +676,22 @@ async fn read_body_within<E: From<String> + FromLimitExceeded + Send + 'static>(
         }
         buf.extend_from_slice(&bytes);
     }
-    #[allow(clippy::disallowed_methods)]
-    // a response body reaches Ipê as `String` text, not a URL component
-    let text = String::from_utf8_lossy(&buf).into_owned();
-    IpeResult::Ok(text)
+    IpeResult::Ok(buf)
+}
+
+/// A capped response body as the program's `String` text.
+///
+/// The one text view of a client body, native and browser alike: bytes that
+/// are not UTF-8 are refused as `Decode` whatever the status, never rewritten.
+#[cfg(any(
+    not(target_arch = "wasm32"),
+    all(target_arch = "wasm32", feature = "wasm-client")
+))]
+fn text_body<E: FromDecodeFailure>(bytes: Vec<u8>) -> IpeResult<E, String> {
+    match crate::string::foreign_text(crate::string::ForeignText::ResponseBody, bytes) {
+        Ok(text) => IpeResult::Ok(text),
+        Err(refused) => IpeResult::Err(refused.into_error()),
+    }
 }
 
 /// Http.get : Url -> Task Error HttpResponse
@@ -686,7 +703,9 @@ async fn read_body_within<E: From<String> + FromLimitExceeded + Send + 'static>(
 /// the typed argument is the defence-in-depth guard at the API boundary, not a
 /// replacement for the runtime floor.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn http_get<E: From<String> + FromLimitExceeded + FromIpeError + Send + 'static>(
+pub fn http_get<
+    E: From<String> + FromLimitExceeded + FromIpeError + FromDecodeFailure + Send + 'static,
+>(
     url: crate::url::Url,
 ) -> IpeTask<E, HttpResponse> {
     Box::pin(do_request(HttpRequest {
@@ -705,7 +724,9 @@ pub fn http_get<E: From<String> + FromLimitExceeded + FromIpeError + Send + 'sta
 /// canonical serialization as the transport target. The runtime SSRF floor is
 /// unchanged.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn http_post<E: From<String> + FromLimitExceeded + FromIpeError + Send + 'static>(
+pub fn http_post<
+    E: From<String> + FromLimitExceeded + FromIpeError + FromDecodeFailure + Send + 'static,
+>(
     url: crate::url::Url,
     body: String,
 ) -> IpeTask<E, HttpResponse> {
@@ -721,7 +742,9 @@ pub fn http_post<E: From<String> + FromLimitExceeded + FromIpeError + Send + 'st
 
 /// Http.request : HttpRequest -> Task Error HttpResponse
 #[cfg(not(target_arch = "wasm32"))]
-pub fn http_request<E: From<String> + FromLimitExceeded + FromIpeError + Send + 'static>(
+pub fn http_request<
+    E: From<String> + FromLimitExceeded + FromIpeError + FromDecodeFailure + Send + 'static,
+>(
     req: HttpRequest,
 ) -> IpeTask<E, HttpResponse> {
     Box::pin(do_request(req))
@@ -927,7 +950,9 @@ impl FetchFailure {
 // and fail cargo. `http_client` is not WASI-viable (reqwest is native-only), so
 // on WASI this whole substitute stays absent and no kernel references it.
 #[cfg(all(target_arch = "wasm32", feature = "wasm-client"))]
-async fn do_fetch<E: From<String> + FromLimitExceeded + FromIpeError + 'static>(
+async fn do_fetch<
+    E: From<String> + FromLimitExceeded + FromIpeError + FromDecodeFailure + 'static,
+>(
     req: HttpRequest,
 ) -> IpeResult<E, HttpResponse> {
     use wasm_bindgen::{JsCast, JsValue};
@@ -1038,7 +1063,10 @@ async fn do_fetch<E: From<String> + FromLimitExceeded + FromIpeError + 'static>(
         Err(refusal) => return IpeResult::Err(FetchFailure::BodyCeiling(refusal).into_error()),
     };
     let body = match read_wasm_body_capped(&resp, cap).await {
-        Ok(b) => b,
+        Ok(bytes) => match text_body(bytes) {
+            IpeResult::Ok(text) => text,
+            IpeResult::Err(e) => return IpeResult::Err(e),
+        },
         Err(body_refusal) => return IpeResult::Err(body_refusal),
     };
 
@@ -1054,19 +1082,19 @@ async fn do_fetch<E: From<String> + FromLimitExceeded + FromIpeError + 'static>(
 /// Pulls chunks from `Response.body()`'s `ReadableStream` reader (each a
 /// `Uint8Array`) rather than `Response.text()`, so a hostile/oversized body is
 /// bounded to `cap` resident bytes by construction, never fully buffered first.
-/// Decodes UTF-8 lossily (parity with the native arm and `Http.Stream`).
+/// The bytes are not decoded here: the body's text goes through [`text_body`].
 #[cfg(all(target_arch = "wasm32", feature = "wasm-client"))]
 async fn read_wasm_body_capped<E: From<String> + FromLimitExceeded>(
     resp: &web_sys::Response,
     cap: usize,
-) -> Result<String, E> {
+) -> Result<Vec<u8>, E> {
     use wasm_bindgen::{JsCast, JsValue};
     use wasm_bindgen_futures::JsFuture;
 
     // A body-less response (e.g. 204) has no stream; treat as empty.
     let stream = match resp.body() {
         Some(s) => s,
-        None => return Ok(String::new()),
+        None => return Ok(Vec::new()),
     };
     let reader: web_sys::ReadableStreamDefaultReader = stream
         .get_reader()
@@ -1108,15 +1136,14 @@ async fn read_wasm_body_capped<E: From<String> + FromLimitExceeded>(
             break;
         }
     }
-    #[allow(clippy::disallowed_methods)]
-    // a response body reaches Ipê as `String` text, not a URL component
-    let text = String::from_utf8_lossy(&buf).into_owned();
-    Ok(text)
+    Ok(buf)
 }
 
 /// Http.get : Url -> Task Error HttpResponse (browser substitute)
 #[cfg(all(target_arch = "wasm32", feature = "wasm-client"))]
-pub fn http_get<E: From<String> + FromLimitExceeded + FromIpeError + 'static>(
+pub fn http_get<
+    E: From<String> + FromLimitExceeded + FromIpeError + FromDecodeFailure + 'static,
+>(
     url: crate::url::Url,
 ) -> IpeTask<E, HttpResponse> {
     Box::pin(do_fetch(HttpRequest {
@@ -1131,7 +1158,9 @@ pub fn http_get<E: From<String> + FromLimitExceeded + FromIpeError + 'static>(
 
 /// Http.post : Url -> String -> Task Error HttpResponse (browser substitute)
 #[cfg(all(target_arch = "wasm32", feature = "wasm-client"))]
-pub fn http_post<E: From<String> + FromLimitExceeded + FromIpeError + 'static>(
+pub fn http_post<
+    E: From<String> + FromLimitExceeded + FromIpeError + FromDecodeFailure + 'static,
+>(
     url: crate::url::Url,
     body: String,
 ) -> IpeTask<E, HttpResponse> {
@@ -1147,7 +1176,9 @@ pub fn http_post<E: From<String> + FromLimitExceeded + FromIpeError + 'static>(
 
 /// Http.request : HttpRequest -> Task Error HttpResponse (browser substitute)
 #[cfg(all(target_arch = "wasm32", feature = "wasm-client"))]
-pub fn http_request<E: From<String> + FromLimitExceeded + FromIpeError + 'static>(
+pub fn http_request<
+    E: From<String> + FromLimitExceeded + FromIpeError + FromDecodeFailure + 'static,
+>(
     req: HttpRequest,
 ) -> IpeTask<E, HttpResponse> {
     Box::pin(do_fetch(req))
@@ -1959,7 +1990,7 @@ mod tests {
         }
 
         /// Serves `reply` verbatim to every connection on loopback.
-        async fn fixed_reply(reply: &'static str) -> SocketAddr {
+        async fn fixed_reply(reply: &'static [u8]) -> SocketAddr {
             use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
@@ -1970,7 +2001,7 @@ mod tests {
                     crate::threads::raw_for_tests::spawn(async move {
                         let mut buf = vec![0u8; 4096];
                         let _ = sock.read(&mut buf).await;
-                        let _ = sock.write_all(reply.as_bytes()).await;
+                        let _ = sock.write_all(reply).await;
                     });
                 }
             });
@@ -1982,7 +2013,7 @@ mod tests {
             reply: &'static str,
         ) -> Result<std::collections::HashMap<String, String>, crate::http_header::HeaderRefusal>
         {
-            let addr = fixed_reply(reply).await;
+            let addr = fixed_reply(reply.as_bytes()).await;
             let client = reqwest::Client::builder()
                 .no_proxy()
                 .build()
@@ -2041,13 +2072,16 @@ mod tests {
             reply: &'static str,
             cap: usize,
         ) -> crate::IpeResult<crate::IpeError, String> {
-            let addr = fixed_reply(reply).await;
+            let addr = fixed_reply(reply.as_bytes()).await;
             let client = reqwest::Client::builder()
                 .no_proxy()
                 .build()
                 .expect("client builds");
             match client.get(format!("http://{addr}/")).send().await {
-                Ok(resp) => super::super::read_body_within(resp, cap).await,
+                Ok(resp) => match super::super::read_body_within(resp, cap).await {
+                    crate::IpeResult::Ok(bytes) => super::super::text_body(bytes),
+                    crate::IpeResult::Err(e) => crate::IpeResult::Err(e),
+                },
                 Err(e) => crate::IpeResult::Err(super::super::redacted_transport_error(e)),
             }
         }
@@ -2085,6 +2119,34 @@ mod tests {
                     "http: response body too large (> 4 bytes; raise IPE_HTTP_MAX_BODY_BYTES or use Http.Stream)"
                 ))
             );
+        }
+
+        /// A body that is not UTF-8 is a `Decode` error on every status, never
+        /// a rewritten `String`; the error names the offset, not the bytes.
+        #[tokio::test]
+        async fn non_utf8_response_body_is_decode_error() {
+            const OK_200: &[u8] =
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\na\xFF";
+            const ERR_500: &[u8] = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\nConnection: close\r\n\r\na\xFF";
+            for reply in [OK_200, ERR_500] {
+                let addr = fixed_reply(reply).await;
+                let sent = super::send_unrestricted(super::deadline_request(
+                    format!("http://{addr}/"),
+                    30_000,
+                ))
+                .await;
+                assert!(
+                    matches!(
+                        &sent,
+                        crate::IpeResult::Err(crate::IpeError::Error(
+                            crate::IpeErrorKind::Decode,
+                            info,
+                        )) if info.message
+                            == "http: response body is not UTF-8 text (invalid byte at offset 1)"
+                    ),
+                    "reply {reply:?} must be a Decode refusal"
+                );
+            }
         }
 
         /// The hop count is judged before the dial policy is consulted, so the

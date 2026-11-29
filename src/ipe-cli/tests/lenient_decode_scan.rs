@@ -64,14 +64,9 @@ const LOSSY_UTF8: &str = "from_utf8_lossy";
 /// file, number of sites), each under a per-site `clippy::disallowed_methods`
 /// allow naming its reason.
 const LOSSY_TEXT_SITES: &[(&str, usize)] = &[
-    // CSV writer output, fed only `String` fields.
+    // CSV writer output: the writer is fed only `String` cells and an
+    // `AsciiDelimiter`, so its bytes are UTF-8 by construction.
     ("src/csv.rs", 1),
-    // An email provider's response body.
-    ("src/email.rs", 1),
-    // HTTP response bodies.
-    ("src/http_client.rs", 2),
-    // Streamed HTTP response chunks.
-    ("src/http_stream.rs", 1),
     // A request body and a WebSocket binary frame.
     ("src/server.rs", 2),
     // Subprocess output.
