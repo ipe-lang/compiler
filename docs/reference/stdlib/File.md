@@ -35,14 +35,32 @@ is a zero-byte ceiling: only an empty file reads. On Unix anything but
 a regular file (a FIFO, a device, a socket, a directory) is refused
 without blocking; symbolic links are followed.
 
-## `readFileBytes`
+## `readBytes`
 
 ```ipe
-readFileBytes : Path -> Task Error (List Int)
+readBytes : Path -> ByteSize -> Task Error Bytes
 ```
 
-Read raw bytes as a list of Int.  Use for binary content
-(images, encrypted blobs); use `readFile` for UTF-8 text.
+`readBytes path cap` — read the file's raw bytes, at most `cap` of them.
+Use for binary content (images, archives, encrypted blobs); use
+`readFile` for UTF-8 text.  The ceiling is the smaller of `cap` and
+`IPE_FILE_READ_MAX`; a larger file is an `Err`, never a truncation.  On
+Unix anything but a regular file (a FIFO, a device, a socket, a
+directory) is refused without blocking; symbolic links are followed.
+
+## `readBytesBeneath`
+
+```ipe
+readBytesBeneath : Path -> Path -> ByteSize -> Task Error Bytes
+```
+
+`readBytesBeneath root rel cap` — read the raw bytes of `rel` beneath
+the absolute directory `root`, following no symbolic link.  `rel` must be
+relative, with no empty, `.` or `..` component; a link at any component,
+a non-regular file, or a file with more than one hard link is refused.
+The ceiling is the smaller of `cap` and `IPE_FILE_READ_MAX`, as for
+`readBytes`.  On a platform without a handle-relative open (Windows,
+wasm) every call is refused.
 
 ## `writeFile`
 
@@ -60,6 +78,24 @@ append : Path -> String -> Task Error ()
 
 `append path content` -- appends to the end of the file
 (creates it if absent).
+
+## `writeBytes`
+
+```ipe
+writeBytes : Path -> Bytes -> Task Error ()
+```
+
+`writeBytes path content` -- creates or replaces the file with exactly
+these bytes.
+
+## `appendBytes`
+
+```ipe
+appendBytes : Path -> Bytes -> Task Error ()
+```
+
+`appendBytes path content` -- appends these bytes to the end of the
+file (creates it if absent).
 
 ## `exists`
 
