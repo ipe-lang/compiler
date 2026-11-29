@@ -1046,6 +1046,7 @@ mod tests {
             query: pair("q", "S3CR3T"),
             cookies: pair("sid", "S3CR3T"),
             remoteAddr: "S3CR3T".to_owned(),
+            route: crate::encoding::RouteLabel::unlabeled(),
         };
         let who = crate::principal::principal_mint_with_claims(
             "user-S3CR3T".to_owned(),

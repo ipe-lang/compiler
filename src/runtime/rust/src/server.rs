@@ -50,6 +50,9 @@ pub struct ServerRequest {
     pub query: HashMap<String, String>,
     pub cookies: HashMap<String, String>,
     pub remoteAddr: String,
+    /// The route that served the request, the one name a request-scoped log
+    /// line gives it. Not a `RequestFields` field, so Ipê code never reads it.
+    pub(crate) route: crate::encoding::RouteLabel,
 }
 
 crate::stringify::show_row!(
@@ -88,7 +91,7 @@ impl ServerRequest {
 }
 
 redacting_debug!(ServerRequest {
-    shown: [method],
+    shown: [method, route],
     masked: [path, body, headers, params, query, cookies, remoteAddr],
 });
 
@@ -2878,7 +2881,8 @@ fn remote_address(
 /// Build the Ipê `ServerRequest` from the axum request.
 ///
 /// Its path parameters are the decoded segments `pattern` captures from the
-/// listener's parse, never the router's own decode.
+/// listener's parse, never the router's own decode. Its `route` is `route`,
+/// the endpoint's label built once from `pattern`.
 ///
 /// Returns the `RequestRejection` when the request must be turned away before
 /// the handler runs: a request without the listener's parse is `Unparsed`, one
@@ -2888,6 +2892,7 @@ fn remote_address(
 async fn build_request(
     req: axum::extract::Request,
     pattern: &crate::encoding::ServerPattern,
+    route: &crate::encoding::RouteLabel,
 ) -> Result<(ServerRequest, Handshake), RequestRejection> {
     let method = req.method().as_str().to_string();
     let uri = req.uri().clone();
@@ -2968,6 +2973,7 @@ async fn build_request(
             query,
             cookies,
             remoteAddr: remote_addr,
+            route: route.clone(),
         },
         handshake,
     ))
@@ -3078,50 +3084,35 @@ fn method_router(
     handler_endpoint(method, pattern, h).router
 }
 
-/// The route pattern a failure log line names: each segment as authored, a
-/// literal decoded and a parameter as `:name`, with its trailing slash.
-fn pattern_label(pattern: &crate::encoding::ServerPattern) -> String {
-    use crate::encoding::{PatternSeg, TrailingSlash};
-    let mut label = String::new();
-    for segment in pattern.pattern().segments() {
-        label.push('/');
-        match segment {
-            PatternSeg::Literal(text) => label.push_str(text),
-            PatternSeg::Param(name) => {
-                label.push(':');
-                label.push_str(name.as_str());
-            }
-        }
-    }
-    let trailing = match pattern.trailing() {
-        TrailingSlash::Present => true,
-        TrailingSlash::Absent => label.is_empty(),
-    };
-    if trailing {
-        label.push('/');
-    }
-    label
+/// The method a request-scoped log line names: a routable method's fixed
+/// spelling, `-` for any other token.
+///
+/// The one spelling the `withLogging` line and the handler-failure line share.
+fn logged_method(raw: &str) -> &'static str {
+    WireMethod::parse(raw)
+        .ok()
+        .and_then(WireMethod::routable)
+        .map_or("-", HttpMethod::as_str)
 }
 
 /// Log a failed handler's fault once and answer the shared 500, which
 /// carries only the log line's ref.
 ///
-/// The line names the request's method (a routable method's fixed spelling,
-/// `-` for any other), the route pattern, the fault's kind and its message;
-/// never the request's path, query, headers, cookies, body or address.
+/// The line names the request's method ([`logged_method`]), its route label,
+/// the fault's kind and its message; never the request's path, query,
+/// headers, cookies, body or address.
 fn handler_fault_response(
     fault: &HandlerFault,
     method: &str,
-    route: &str,
+    route: crate::encoding::RouteLabel,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let method = WireMethod::parse(method)
-        .ok()
-        .and_then(WireMethod::routable)
-        .map_or("-", HttpMethod::as_str);
     let err_id = crate::core::log_runtime_failure(
         fault.kind.label(),
-        Some(crate::core::FailureSite { method, route }),
+        Some(&crate::core::FailureSite {
+            method: logged_method(method),
+            route,
+        }),
         &fault.message,
     );
     (
@@ -3139,18 +3130,19 @@ fn handler_endpoint(
     h: ErasedHandler,
 ) -> Endpoint {
     use axum::response::IntoResponse;
-    let route: Arc<str> = pattern_label(&pattern).into();
+    let route = crate::encoding::RouteLabel::of_server(&pattern);
     let pattern = Arc::new(pattern);
     let svc = move |req: axum::extract::Request| {
         let h = h.clone();
         let pattern = Arc::clone(&pattern);
-        let route = Arc::clone(&route);
+        let route = route.clone();
         async move {
-            let (ipe_req, handshake) = match build_request(req, &pattern).await {
+            let (ipe_req, handshake) = match build_request(req, &pattern, &route).await {
                 Ok(v) => v,
                 Err(rejection) => return rejection.status_and_reason().into_response(),
             };
             let request_method = ipe_req.method.clone();
+            let request_route = ipe_req.route.clone();
             // Run the handler with the request's handshake and a response
             // slot in scope. If the handler called server_web_socket_upgrade,
             // it stashed the real 101 response in WS_RESPONSE — prefer it
@@ -3166,7 +3158,9 @@ fn handler_endpoint(
                         }
                         match result {
                             Ok(resp) => to_axum_response(resp, streams),
-                            Err(fault) => handler_fault_response(&fault, &request_method, &route),
+                            Err(fault) => {
+                                handler_fault_response(&fault, &request_method, request_route)
+                            }
                         }
                     })
                     .await
@@ -5733,7 +5727,11 @@ where
     })
 }
 
-/// Middleware.withLogging : Handler -> Handler. Logs `method path status Nms`.
+/// Middleware.withLogging : Handler -> Handler. Logs `method route status Nms`.
+///
+/// The line names the method by `logged_method` and the route by its label,
+/// the pattern as authored (`GET /reset/:token 200 3ms`); never the request's
+/// path or query.
 pub fn middleware_with_logging<E, H>(h: H) -> ServerHandler<E>
 where
     E: Send + 'static,
@@ -5741,8 +5739,8 @@ where
 {
     let h = h.into_server_handler();
     Arc::new(move |req: ServerRequest| {
-        let method = req.method.clone();
-        let path = req.path.clone();
+        let method = logged_method(&req.method);
+        let route = req.route.clone();
         let start = std::time::Instant::now();
         let task = h(req);
         Box::pin(async move {
@@ -5756,7 +5754,7 @@ where
                 &format!(
                     "{} {} {} {}ms",
                     method,
-                    path,
+                    route,
                     status,
                     start.elapsed().as_millis()
                 ),
@@ -6216,6 +6214,7 @@ mod revocation_env_tests {
             query: HashMap::new(),
             cookies: HashMap::new(),
             remoteAddr: String::new(),
+            route: crate::encoding::RouteLabel::unlabeled(),
         };
         dispatch(&handler, req)
             .await
@@ -7056,8 +7055,8 @@ mod tests {
             && carries_security_headers(resp)
     }
 
-    /// Set on the re-exec [`failed_handler_logs_one_line_without_request_data`]
-    /// spawns, to the log format its child half runs under.
+    /// Set on the re-exec a log test spawns ([`rerun_log_child`]), to the log
+    /// format its child half runs under.
     const FAILURE_LOG_CHILD: &str = "IPE_HANDLER_FAILURE_LOG_CHILD";
 
     /// The prefix of the stderr line the child half writes after its request:
@@ -7126,16 +7125,16 @@ mod tests {
         crate::system::write_stderr_line(&format!("{FAILURE_LOG_REF}{reference}"));
     }
 
-    /// The stderr of a re-exec of the child half under `format`.
+    /// The stderr of a re-exec of the child half of `test` under `format`.
     #[allow(clippy::expect_used)] // test: the private test root holds the child's stderr file
-    fn rerun_failure_log(format: &str) -> String {
+    fn rerun_log_child(test: &str, format: &str) -> String {
         let module = module_path!();
         let name = format!(
-            "{}::failed_handler_logs_one_line_without_request_data",
+            "{}::{test}",
             module.split_once("::").map_or(module, |(_, rest)| rest)
         );
         let path = crate::scratch_core::test_private_root().join(format!(
-            "handler-failure-{}-{format}.log",
+            "handler-failure-{}-{test}-{format}.log",
             std::process::id()
         ));
         let file = std::fs::File::create(&path).expect("the stderr file opens");
@@ -7165,7 +7164,7 @@ mod tests {
             return;
         }
         for format in ["text", "json"] {
-            let text = rerun_failure_log(format);
+            let text = rerun_log_child("failed_handler_logs_one_line_without_request_data", format);
             let reference = text
                 .lines()
                 .find_map(|line| line.strip_prefix(FAILURE_LOG_REF))
@@ -7241,14 +7240,207 @@ mod tests {
         );
     }
 
-    /// A failure line's route is the pattern as authored: parameters as
-    /// `:name`, the trailing slash kept, the root as `/`.
-    #[test]
-    #[allow(clippy::expect_used)] // test: the fixed patterns parse
-    fn pattern_label_spells_the_route_as_authored() {
-        for raw in ["/", "/users/:id", "/a/", "/files/:dir/raw/"] {
-            let pattern = crate::encoding::ServerPattern::parse(raw).expect("well-formed");
-            assert_eq!(pattern_label(&pattern), raw);
+    /// The planted values of the request a route log line must never hold.
+    const ROUTE_LOG_SECRETS: [&str; 4] = ["SECRET_P", "SECRET_Q", "SECRET_H", "SECRET_C"];
+
+    /// The prefix of every `withLogging` line.
+    const HTTP_LOG_PREFIX: &str = "[ipe.http] ";
+
+    /// A `GET /reset/:token` route wrapped in `withLogging`, whose handler
+    /// answers `ok`, or fails with `boom` when `fails`.
+    fn logged_reset_route(fails: bool) -> ServerRoute {
+        server_get::<IpeError, _>(
+            "/reset/:token".to_owned(),
+            middleware_with_logging::<IpeError, _>(move |_req: ServerRequest| {
+                Box::pin(async move {
+                    if fails {
+                        IpeResult::Err(IpeError::unexpected("boom".to_owned()))
+                    } else {
+                        IpeResult::Ok(server_text("ok".to_owned()))
+                    }
+                }) as IpeTask<IpeError, ServerResponse>
+            }),
+        )
+    }
+
+    /// The child half of the `withLogging` route tests: one request whose
+    /// path, query, `Authorization` and cookie each carry a planted value, to
+    /// [`logged_reset_route`], its status checked.
+    #[allow(clippy::expect_used)] // test: the fixed request builds
+    async fn logged_reset_child(fails: bool) {
+        use tower::ServiceExt;
+        let app = served(vec![logged_reset_route(fails)]).await;
+        let wire = axum::http::Request::builder()
+            .method("GET")
+            .uri("/reset/SECRET_P?token=SECRET_Q")
+            .header("authorization", "Bearer SECRET_H")
+            .header("cookie", "s=SECRET_C")
+            .body(axum::body::Body::empty())
+            .expect("test request builds");
+        let resp = match app.oneshot(wire).await {
+            Ok(r) => r,
+            Err(e) => match e {},
+        };
+        let want = if fails { 500 } else { 200 };
+        assert_eq!(resp.status().as_u16(), want);
+    }
+
+    /// Whether `line` is the `withLogging` line `{head} <n>ms`.
+    fn is_http_line(line: &str, head: &str) -> bool {
+        line.strip_prefix(HTTP_LOG_PREFIX)
+            .and_then(|rest| rest.strip_prefix(head))
+            .and_then(|rest| rest.strip_prefix(' '))
+            .and_then(|rest| rest.strip_suffix("ms"))
+            .is_some_and(|ms| !ms.is_empty() && ms.bytes().all(|b| b.is_ascii_digit()))
+    }
+
+    /// The `withLogging` lines of `text`.
+    fn http_lines(text: &str) -> Vec<&str> {
+        text.lines()
+            .filter(|line| line.starts_with(HTTP_LOG_PREFIX))
+            .collect()
+    }
+
+    /// Prove the refusal: a `withLogging` line names the route that served
+    /// the request as authored, never its path, query, headers or cookies.
+    #[tokio::test]
+    async fn with_logging_names_the_route_never_the_target() {
+        if crate::system::read_env_var(FAILURE_LOG_CHILD).is_ok() {
+            logged_reset_child(false).await;
+            return;
+        }
+        let text = rerun_log_child("with_logging_names_the_route_never_the_target", "text");
+        let lines = http_lines(&text);
+        let [line] = lines.as_slice() else {
+            assert_eq!(lines.len(), 1, "one withLogging line\n{text}");
+            return;
+        };
+        assert!(is_http_line(line, "GET /reset/:token 200"), "{line}");
+        for secret in ROUTE_LOG_SECRETS {
+            assert!(!text.contains(secret), "{secret} logged\n{text}");
+        }
+    }
+
+    /// Prove the refusal: a failed handler under `withLogging` logs its `500`
+    /// line and its failure line, both naming only the route pattern, in the
+    /// text and JSON log formats.
+    #[tokio::test]
+    async fn failed_logged_handler_names_only_the_route() {
+        if crate::system::read_env_var(FAILURE_LOG_CHILD).is_ok() {
+            logged_reset_child(true).await;
+            return;
+        }
+        for format in ["text", "json"] {
+            let text = rerun_log_child("failed_logged_handler_names_only_the_route", format);
+            let lines = http_lines(&text);
+            let [line] = lines.as_slice() else {
+                assert_eq!(lines.len(), 1, "{format}: one withLogging line\n{text}");
+                return;
+            };
+            assert!(is_http_line(line, "GET /reset/:token 500"), "{line}");
+            let failures: Vec<&str> = text
+                .lines()
+                .filter(|line| {
+                    line.starts_with("[error] ") || line.starts_with("{\"level\":\"error\"")
+                })
+                .collect();
+            let [failure] = failures.as_slice() else {
+                assert_eq!(failures.len(), 1, "{format}: one failure line\n{text}");
+                return;
+            };
+            if format == "json" {
+                let logged: Result<serde_json::Value, _> = serde_json::from_str(failure);
+                let field = |name: &str| {
+                    logged
+                        .as_ref()
+                        .ok()
+                        .and_then(|v| v.get(name))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                };
+                assert_eq!(field("method").as_deref(), Some("GET"), "{failure}");
+                assert_eq!(
+                    field("route").as_deref(),
+                    Some("/reset/:token"),
+                    "{failure}"
+                );
+                assert_eq!(field("message").as_deref(), Some("boom"), "{failure}");
+            } else {
+                assert!(
+                    failure.starts_with("[error] Unexpected (ref ")
+                        && failure.ends_with(") GET /reset/:token: boom"),
+                    "{failure}"
+                );
+            }
+            for secret in ROUTE_LOG_SECRETS {
+                assert!(!text.contains(secret), "{format}: {secret} logged\n{text}");
+            }
+        }
+    }
+
+    /// The child half of [`with_logging_method_is_the_fixed_spelling`]: a
+    /// `withLogging` line and a failure line for each method token, in order.
+    #[allow(clippy::expect_used)] // test: the fixed pattern parses
+    async fn method_spelling_child() {
+        let route = crate::encoding::RouteLabel::of_server(
+            &crate::encoding::ServerPattern::parse("/reset/:token").expect("a valid pattern"),
+        );
+        let logged = middleware_with_logging::<IpeError, _>(|_req: ServerRequest| {
+            Box::pin(async { IpeResult::Ok(server_text("ok".to_owned())) })
+                as IpeTask<IpeError, ServerResponse>
+        });
+        for method in METHOD_TOKENS {
+            let mut req = secret_laden_request();
+            method.clone_into(&mut req.method);
+            req.route = route.clone();
+            let _ = logged(req).await;
+            let fault = HandlerFault {
+                kind: IpeErrorKind::Unexpected,
+                message: "boom".to_owned(),
+            };
+            let _ = handler_fault_response(&fault, method, route.clone());
+        }
+    }
+
+    /// The method tokens [`with_logging_method_is_the_fixed_spelling`] logs,
+    /// with the spelling each line must name.
+    const METHOD_TOKENS: [&str; 5] = ["GET", "DELETE", "get", "TRACE", "BREW"];
+
+    /// The spelling each of [`METHOD_TOKENS`] is logged under.
+    const METHOD_SPELLINGS: [&str; 5] = ["GET", "DELETE", "-", "-", "-"];
+
+    /// A `withLogging` line and a failure line name the method by one
+    /// function: a routable method's fixed spelling, `-` for any other token.
+    /// Neither line holds a value the request carries.
+    #[tokio::test]
+    async fn with_logging_method_is_the_fixed_spelling() {
+        if crate::system::read_env_var(FAILURE_LOG_CHILD).is_ok() {
+            method_spelling_child().await;
+            return;
+        }
+        for method in HttpMethod::ALL {
+            assert_eq!(logged_method(method.as_str()), method.as_str());
+        }
+        let text = rerun_log_child("with_logging_method_is_the_fixed_spelling", "text");
+        let lines = http_lines(&text);
+        let failures: Vec<&str> = text
+            .lines()
+            .filter(|line| line.starts_with("[error] "))
+            .collect();
+        assert_eq!(lines.len(), METHOD_SPELLINGS.len(), "{text}");
+        assert_eq!(failures.len(), METHOD_SPELLINGS.len(), "{text}");
+        for ((line, failure), spelling) in lines.iter().zip(&failures).zip(METHOD_SPELLINGS) {
+            assert!(
+                is_http_line(line, &format!("{spelling} /reset/:token 200")),
+                "{line}"
+            );
+            assert!(
+                failure.ends_with(&format!(") {spelling} /reset/:token: boom")),
+                "{failure}"
+            );
+        }
+        for secret in PLANTED {
+            assert!(!text.contains(secret), "{secret} logged\n{text}");
         }
     }
 
@@ -8122,6 +8314,7 @@ mod tests {
             query: HashMap::new(),
             cookies: HashMap::new(),
             remoteAddr: String::new(),
+            route: crate::encoding::RouteLabel::unlabeled(),
         };
         for probe in ["content-type", "Content-Type", "CONTENT-TYPE"] {
             assert!(
@@ -8150,6 +8343,7 @@ mod tests {
             query: pair("token", "QT0K3N"),
             cookies: pair("sid", "T0K3N"),
             remoteAddr: "203.0.113.9".to_owned(),
+            route: crate::encoding::RouteLabel::unlabeled(),
         }
     }
 
@@ -8252,7 +8446,13 @@ mod tests {
                 let seen = std::sync::Arc::clone(&seen);
                 let parsed = Arc::clone(&parsed);
                 async move {
-                    let built = build_request(req, &parsed).await.map(|(r, _)| r);
+                    let built = build_request(
+                        req,
+                        &parsed,
+                        &crate::encoding::RouteLabel::of_server(&parsed),
+                    )
+                    .await
+                    .map(|(r, _)| r);
                     if let Ok(mut s) = seen.lock() {
                         *s = Some(built);
                     }
@@ -8286,7 +8486,12 @@ mod tests {
             assert!(canonicalise(&mut wire).is_ok(), "{uri} parses");
             assert!(
                 matches!(
-                    build_request(wire, &pattern).await,
+                    build_request(
+                        wire,
+                        &pattern,
+                        &crate::encoding::RouteLabel::of_server(&pattern)
+                    )
+                    .await,
                     Err(RequestRejection::Unrouted)
                 ),
                 "{uri}"
@@ -9244,6 +9449,7 @@ mod tests {
             query: HashMap::new(),
             cookies: HashMap::new(),
             remoteAddr: String::new(),
+            route: crate::encoding::RouteLabel::unlabeled(),
         }
     }
 
@@ -9375,7 +9581,12 @@ mod tests {
                 .body(axum::body::Body::empty())
                 .expect("test request builds");
             assert!(canonicalise(&mut wire).is_ok(), "{uri} parses");
-            let built = build_request(wire, &pattern).await;
+            let built = build_request(
+                wire,
+                &pattern,
+                &crate::encoding::RouteLabel::of_server(&pattern),
+            )
+            .await;
             assert!(built.is_ok(), "{uri} builds");
             let Ok((req, handshake)) = built else { return };
             assert_eq!(
@@ -11252,6 +11463,7 @@ mod tests {
             query: HashMap::new(),
             cookies,
             remoteAddr: String::new(),
+            route: crate::encoding::RouteLabel::unlabeled(),
         }
     }
 
@@ -12037,6 +12249,7 @@ mod tests {
                     .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
                     .collect(),
                 remoteAddr: String::new(),
+                route: crate::encoding::RouteLabel::unlabeled(),
             }
         }
 

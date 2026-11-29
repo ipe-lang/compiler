@@ -234,6 +234,7 @@ mod tests {
                     query: HashMap::new(),
                     cookies: HashMap::new(),
                     remoteAddr: "127.0.0.1".to_owned(),
+                    route: crate::encoding::RouteLabel::unlabeled(),
                 },
             ),
             case(
@@ -417,6 +418,7 @@ mod tests {
             query: HashMap::new(),
             cookies: [header("sid")].into_iter().collect(),
             remoteAddr: String::new(),
+            route: crate::encoding::RouteLabel::unlabeled(),
         };
         let rendered = [
             dev(&secret()),
@@ -541,6 +543,7 @@ mod tests {
                 query: headers.clone(),
                 cookies: headers,
                 remoteAddr: String::new(),
+                route: crate::encoding::RouteLabel::unlabeled(),
             }
         };
         let first = dev(&request());
