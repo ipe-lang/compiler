@@ -955,6 +955,8 @@ messages! {
     cli_hash_mismatch(package, expected, actual) = "cli-hash-mismatch";
     /// `ipe doc <query>` named no documentation entry.
     cli_doc_not_found(query) = "cli-doc-not-found";
+    /// `ipe doc <query>` named no module, the query spelled as a module name.
+    cli_doc_no_module(query) = "cli-doc-no-module";
     /// The header over a doc-not-found suggestion list.
     cli_doc_suggestions_header = "cli-doc-suggestions-header";
     /// One numbered documentation entry of a doc-not-found list.
@@ -2311,6 +2313,19 @@ messages! {
     program_name_bad_char = "program-name-bad-char";
     /// Why a program name is invalid: a trailing `-`.
     program_name_trailing_dash = "program-name-trailing-dash";
+}
+
+/// The headline for a doc miss, by what the query is spelled as.
+///
+/// One renderer for every `ipe doc` miss site, so a module-shaped query and
+/// any other query can never drift onto two differently-maintained phrasings
+/// of the same "nothing here" fact.
+#[must_use]
+pub fn doc_miss_headline(miss: &crate::doc_search::DocMiss) -> Message {
+    match miss.shape {
+        crate::doc_search::MissShape::Module => cli_doc_no_module(&miss.query),
+        crate::doc_search::MissShape::Entry => cli_doc_not_found(&miss.query),
+    }
 }
 
 #[cfg(test)]
