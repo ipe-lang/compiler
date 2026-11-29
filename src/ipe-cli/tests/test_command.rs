@@ -174,6 +174,73 @@ fn a_project_with_a_failing_test_names_it_and_exits_non_zero() -> TestResult {
     Ok(())
 }
 
+/// The property-testing probes all pass.
+///
+/// Fuzzers built as closure-returning function aliases are accepted and
+/// built, a draw over the whole `Int` range never trips, and an 8 192-choice
+/// example (and a 256-deep `andThen` nesting) runs without exhausting the
+/// stack. Every probe is a case of `tests_fuzz_probes.ipe`, so `ipe test` must
+/// pass all nine. Gated on `IPE_E2E=1` — it builds and runs the emitted test
+/// binary.
+#[test]
+fn the_property_testing_probes_all_pass() -> TestResult {
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        eprintln!("skipping: set IPE_E2E=1 to run the property-testing probes E2E");
+        return Ok(());
+    }
+    let dir = fixture_project("ipe_test_fuzz_probes", "tests_fuzz_probes.ipe")?;
+
+    let (ok, stdout, stderr) = run_ipe(&["test", &dir.to_string_lossy()])?;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        ok,
+        "every property-testing probe must pass, got stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("9 passed, 0 failed (9 total)"),
+        "all nine probes must run and pass, got stdout:\n{stdout}"
+    );
+    Ok(())
+}
+
+/// A runtime trip inside a test unwinds to the entry's catch.
+///
+/// The test build keeps `panic = "unwind"`, so the trip ends as its typed
+/// error printed by the entry, never as an abort. The test computes the naive
+/// width `hi - lo` of the whole `Int` range, which overflows `-`. The typed
+/// error line (`✗ InvalidInput: Int overflow …`) is printed only after the
+/// unwind is caught; under `panic = "abort"` the process dies after the panic
+/// hook's log line and that line never appears. The trip ends the whole test
+/// binary, so no summary is printed. Gated on `IPE_E2E=1` — it builds and
+/// runs the emitted test binary.
+#[test]
+fn a_trip_inside_a_test_unwinds_to_the_entry_catch() -> TestResult {
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        eprintln!("skipping: set IPE_E2E=1 to run the test-build unwind E2E");
+        return Ok(());
+    }
+    let dir = fixture_project("ipe_test_trip_unwinds", "tests_trip_unwinds.ipe")?;
+
+    let (ok, stdout, stderr) = run_ipe(&["test", &dir.to_string_lossy()])?;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        !ok,
+        "a tripping test must fail the run, got stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let overflow = "InvalidInput: Int overflow: the result of `-` is outside the 64-bit Int range";
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.contains('✗') && line.contains(overflow)),
+        "the trip must end as the entry's typed error, got stderr:\n{stderr}"
+    );
+    assert!(
+        !stdout.contains(" failed ("),
+        "a trip ends the test binary before its summary, got stdout:\n{stdout}"
+    );
+    Ok(())
+}
+
 /// A test entry that links the database stdlib and holds a `case` over `Result`.
 ///
 /// `Ipe.Db.Store` pulls in `Ipe.Db.Codec`; `catch_all_arm` is the pattern of the

@@ -1,0 +1,282 @@
+module Main exposing (main)
+
+-- Probes for the property-testing design: a fuzzer is a type alias of a
+-- function over a recorded choice source, built from closures that call their
+-- captures. Each test pins a fact the property runner relies on.
+
+import Ipe.List as List
+import Ipe.Maybe as Maybe
+import Ipe.Random as Random
+import Ipe.Test as Test exposing (Test)
+
+
+-- The choice source a fuzzer draws from: the seed, a replay prefix, the
+-- choices recorded so far (newest first), and how many were drawn.
+type alias Source =
+    { seed : Random.Seed
+    , prefix : List Int
+    , recorded : List Int
+    , used : Int
+    }
+
+
+type Draw a
+    = Drawn a Source
+    | Overrun
+
+
+type alias Fuzzer a =
+    Source -> Draw a
+
+
+choiceBudget : Int
+choiceBudget =
+    8192
+
+
+minInt : Int
+minInt =
+    -9223372036854775808
+
+
+maxInt : Int
+maxInt =
+    9223372036854775807
+
+
+fresh : Int -> Source
+fresh n =
+    { seed = Random.seed n, prefix = [], recorded = [], used = 0 }
+
+
+replaying : List Int -> Source
+replaying choices =
+    { seed = Random.seed 0, prefix = choices, recorded = [], used = 0 }
+
+
+keep : Int -> Source -> Draw Int
+keep c source =
+    Drawn c { source | recorded = c :: source.recorded, used = source.used + 1 }
+
+
+-- One choice in `0..=hi`: the next prefix value clamped into range when
+-- replaying, else a seeded draw; past the budget the example overruns.
+choice : Int -> Fuzzer Int
+choice hi =
+    \source ->
+        if source.used >= choiceBudget then
+            Overrun
+
+        else
+            case source.prefix of
+                c :: rest ->
+                    keep (clamp 0 hi c) { source | prefix = rest }
+
+                [] ->
+                    case Random.seededInt source.seed 0 hi of
+                        ( c, next ) ->
+                            keep c { source | seed = next }
+
+
+map : (a -> b) -> Fuzzer a -> Fuzzer b
+map f fuzzer =
+    \source ->
+        case fuzzer source of
+            Drawn a next ->
+                Drawn (f a) next
+
+            Overrun ->
+                Overrun
+
+
+andThen : (a -> Fuzzer b) -> Fuzzer a -> Fuzzer b
+andThen f fuzzer =
+    \source ->
+        case fuzzer source of
+            Drawn a next ->
+                (f a) next
+
+            Overrun ->
+                Overrun
+
+
+-- `lo..=hi` without ever computing a `hi - lo` that leaves `Int`: a range on
+-- one side of zero offsets from `lo`; a range straddling zero draws a branch,
+-- then a magnitude on that side.
+intRange : Int -> Int -> Fuzzer Int
+intRange lo hi =
+    if lo >= 0 || hi < 0 then
+        map (\c -> lo + c) (choice (hi - lo))
+
+    else
+        andThen
+            (\negative ->
+                if negative == 1 then
+                    map (\c -> lo + c) (choice ((-1) - lo))
+
+                else
+                    choice hi
+            )
+            (choice 1)
+
+
+list : Fuzzer a -> Fuzzer (List a)
+list elem =
+    \source ->
+        case choice 64 source of
+            Drawn n next ->
+                listLoop n elem next []
+
+            Overrun ->
+                Overrun
+
+
+listLoop : Int -> Fuzzer a -> Source -> List a -> Draw (List a)
+listLoop n elem source acc =
+    if n <= 0 then
+        Drawn (List.reverse acc) source
+
+    else
+        case elem source of
+            Drawn a next ->
+                listLoop (n - 1) elem next (a :: acc)
+
+            Overrun ->
+                Overrun
+
+
+-- `n` choices drawn by one tail-recursive loop.
+choices : Int -> Fuzzer (List Int)
+choices n =
+    \source -> choicesLoop n source []
+
+
+choicesLoop : Int -> Source -> List Int -> Draw (List Int)
+choicesLoop n source acc =
+    if n <= 0 then
+        Drawn (List.reverse acc) source
+
+    else
+        case choice 255 source of
+            Drawn c next ->
+                choicesLoop (n - 1) next (c :: acc)
+
+            Overrun ->
+                Overrun
+
+
+-- A fuzzer nested `depth` `andThen`s deep.
+nested : Int -> Fuzzer Int
+nested depth =
+    if depth <= 0 then
+        choice 9
+
+    else
+        andThen (\c -> map (\d -> c + d) (nested (depth - 1))) (choice 9)
+
+
+value : Draw a -> Maybe a
+value draw =
+    case draw of
+        Drawn a _ ->
+            Just a
+
+        Overrun ->
+            Nothing
+
+
+recordedOf : Draw a -> List Int
+recordedOf draw =
+    case draw of
+        Drawn _ source ->
+            List.reverse source.recorded
+
+        Overrun ->
+            []
+
+
+-- `runs` examples of `intRange lo hi` from seeds `0..runs-1`, counting those
+-- drawn inside the range.
+inRangeCount : Int -> Int -> Int -> Int -> Int -> Int
+inRangeCount lo hi runs n count =
+    if n >= runs then
+        count
+
+    else
+        case intRange lo hi (fresh n) of
+            Drawn v _ ->
+                if v >= lo && v <= hi then
+                    inRangeCount lo hi runs (n + 1) (count + 1)
+
+                else
+                    inRangeCount lo hi runs (n + 1) count
+
+            Overrun ->
+                inRangeCount lo hi runs (n + 1) count
+
+
+-- `runs` seeded kernel draws over the whole `Int` range, counting those drawn.
+kernelDraws : Random.Seed -> Int -> Int -> Int
+kernelDraws seed runs count =
+    if count >= runs then
+        count
+
+    else
+        case Random.seededInt seed minInt maxInt of
+            ( _, next ) ->
+                kernelDraws next runs (count + 1)
+
+
+tests : List Test
+tests =
+    [ Test.suite "fuzzer closures"
+        [ Test.test "a closure-built list fuzzer draws the same list from the same seed"
+            (\_ ->
+                Test.equal
+                    (value (list (intRange 0 255) (fresh 42)))
+                    (value (list (intRange 0 255) (fresh 42)))
+            )
+        , Test.test "a replayed choice sequence redraws the same value"
+            (\_ ->
+                let
+                    drawn =
+                        list (intRange (-5) 5) (fresh 7)
+                in
+                Test.equal (value drawn) (value (list (intRange (-5) 5) (replaying (recordedOf drawn))))
+            )
+        ]
+    , Test.suite "full Int range"
+        [ Test.test
+            "intRange minInt maxInt draws 100 examples inside the range"
+            (\_ -> Test.equal 100 (inRangeCount minInt maxInt 100 0 0))
+        , Test.test
+            "intRange minInt -1 draws 100 examples inside the range"
+            (\_ -> Test.equal 100 (inRangeCount minInt (-1) 100 0 0))
+        , Test.test
+            "the seeded kernel draws over minInt..maxInt 100 times"
+            (\_ -> Test.equal 100 (kernelDraws (Random.seed 3) 100 0))
+        ]
+    , Test.suite "choice budget"
+        [ Test.test
+            "an example of 8192 choices is drawn and recorded"
+            (\_ -> Test.equal (Just 8192) (Maybe.map List.length (value (choices 8192 (fresh 1)))))
+        , Test.test "an 8192-choice record replays to the same example"
+            (\_ ->
+                let
+                    drawn =
+                        choices 8192 (fresh 1)
+                in
+                Test.equal (value drawn) (value (choices 8192 (replaying (recordedOf drawn))))
+            )
+        , Test.test
+            "the 8193rd choice overruns the example"
+            (\_ -> Test.equal Nothing (value (choices 8193 (fresh 1))))
+        , Test.test
+            "a fuzzer nested 256 andThens deep draws a value"
+            (\_ -> Test.equal 257 (List.length (recordedOf (nested 256 (fresh 5)))))
+        ]
+    ]
+
+
+main =
+    Test.runMain tests
