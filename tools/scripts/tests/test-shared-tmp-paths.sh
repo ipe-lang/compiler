@@ -36,23 +36,37 @@ trap 'rm -rf "$fixture_dir"' EXIT
 
 t=tmp
 shared="/$t/"
-# A path under the shared temp dir: `/tmp/…`, `${TMPDIR:-/tmp}/…`, `$TMPDIR/…`
-# or `${TMPDIR}/…`.
-needle_tmp="/$t/|\\\$\\{TMPDIR:-/$t\\}/|\\\$\\{?TMPDIR\\}?/"
-mktemp_line='(^|[^A-Za-z0-9_-])mktemp([[:space:]]|$)'
+# Fixtures spell `$` through `$d` so this file's own lines never match the scan.
+d='$'
+# A path under the shared temp dir: `/tmp/…`, `${TMPDIR:-/tmp}/…`,
+# `${TMPDIR-/tmp}/…`, `$TMPDIR/…` or `${TMPDIR}/…`, each also with a closing
+# quote before the slash (`"$TMPDIR"/…`).
+needle_tmp="/$t/|\\\$\\{TMPDIR:?-/$t\\}\"?/|\\\$\\{?TMPDIR\\}?\"?/"
+# `mktemp [-d|…] <template>` whose template holds a temp-dir path.
+mktemp_template="(^|[^A-Za-z0-9_-])mktemp([[:blank:]]+-[A-Za-z-]+)*[[:blank:]]+\"?[^[:blank:]\";&|)]*($needle_tmp)[^[:blank:]\";&|)]*\"?"
+# `mktemp -u` / `--dry-run` only prints a name; the path is still raced.
+mktemp_unsafe='(^|[^A-Za-z0-9_-])mktemp[[:space:]]([^;&|]*[[:space:]])?(-[A-Za-z]*u|--dry-run)'
 exempt_path=tools/scripts/admission/jail-linux.sh
 exempt_token="JAIL_FIXTURE=${shared}admission-input/"
 
 # scan_file <repo-relative path> <file>: prints one refusal line per offending
 # line, nothing when the file is clean. Comment lines never count.
 scan_file() {
-    local rel="$1" f="$2" line n=0
+    local rel="$1" f="$2" line code n=0
     while IFS= read -r line || [ -n "$line" ]; do
         n=$((n + 1))
         [[ "$line" =~ ^[[:space:]]*# ]] && continue
         [[ "$line" =~ $needle_tmp ]] || continue
-        # A trailing comment never makes a line a `mktemp` invocation.
-        [[ "${line%%[[:space:]]#*}" =~ $mktemp_line ]] && continue
+        # A temp-dir path passes only as the template of a creating `mktemp`
+        # (never `-u`); each such template is cut out and the rest of the line
+        # scanned again. A trailing comment never counts.
+        code="${line%%[[:space:]]#*}"
+        if ! [[ "$code" =~ $mktemp_unsafe ]]; then
+            while [[ "$code" =~ $mktemp_template ]]; do
+                code="${code/"${BASH_REMATCH[0]}"/ }"
+            done
+            [[ "$code" =~ $needle_tmp ]] || continue
+        fi
         if [ "$rel" = "$exempt_path" ] && [[ "$line" == *"$exempt_token"* ]]; then
             continue
         fi
@@ -104,10 +118,18 @@ scan_fixtures() {
     red "fixed path" "out=${shared}x"
     red "TMPDIR-defaulted fixed path" 'log="${TMPDIR:-/'"$t"'}/a.log"'
     red "PID-suffixed log" "> ${shared}"'y.$$.log'
-    red "bare TMPDIR path" 'rm -rf "$TMPDIR/z"'
+    red "bare TMPDIR path" "rm -rf \"${d}TMPDIR/z\""
     red "exempt token in a non-exempt file" "$exempt_token"'untrusted-build.sh'
     red "exempt file, other path" "out=${shared}admission-input-copy" "$exempt_path"
     red "mktemp only in a trailing comment" "out=${shared}x # mktemp"
+    red "quoted TMPDIR then path" "rm -rf \"${d}TMPDIR\"/z"
+    red "quoted defaulted TMPDIR then path" 'out="${TMPDIR:-/'"$t"'}"/w'
+    red "TMPDIR default without colon" 'out=${TMPDIR-/'"$t"'}/w'
+    red "mktemp -u name only" 'out="$(mktemp -u "${TMPDIR:-/'"$t"'}/n.XXXXXX")"'
+    red "mktemp --dry-run name only" "out=\"\$(mktemp --dry-run ${shared}n.XXXXXX)\""
+    red "fixed path beside a mktemp" 'd="$(mktemp -d)"; log='"${shared}"'fixed.log'
+    green "mktemp template under var tmp" 'SCRATCH="$(mktemp -d /var/'"$t"'/s-XXXXXX)"'
+    green "two mktemp templates" 'a="$(mktemp '"$shared"'a.XXXXXX)" b="$(mktemp -d '"$shared"'b.XXXXXX)"'
     green "mktemp under TMPDIR" 'mktemp -d "${TMPDIR:-/'"$t"'}/n.XXXXXX"'
     green "TMPDIR base, no path" 'TMPBASE="${TMPDIR:-/'"$t"'}"'
     green "exempt token in the exempt file" "$exempt_token"'untrusted-build.sh' "$exempt_path"
