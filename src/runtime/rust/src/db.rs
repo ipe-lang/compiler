@@ -3248,77 +3248,87 @@ impl<DB: StaticEngine> HeldPool<DB> {
     }
 }
 
-/// The database a shared pool connects to.
-pub(crate) trait PoolLocation {
-    /// Whether `self` and `other` name the same database.
-    fn same_database(&self, other: &Self) -> bool;
-}
+/// Pools shared by every holder of one database. Only the web session
+/// stores hold pools this way, so the table compiles with them.
+#[cfg(feature = "web")]
+mod shared_pools {
+    use super::{HeldPool, StaticEngine};
 
-impl PoolLocation for SqliteFileName {
-    fn same_database(&self, other: &Self) -> bool {
-        self == other
+    /// The database a shared pool connects to.
+    pub(crate) trait PoolLocation {
+        /// Whether `self` and `other` name the same database.
+        fn same_database(&self, other: &Self) -> bool;
     }
-}
 
-impl PoolLocation for PostgresUrl {
-    fn same_database(&self, other: &Self) -> bool {
-        self.url.as_str() == other.url.as_str()
-    }
-}
-
-/// One held pool per database, shared by every holder that opens it.
-///
-/// An entry is kept only while a holder holds its pool open: a dropped or
-/// closed pool leaves the table, and the next open of its database connects
-/// afresh. Every live entry is a pool its registry admitted, so the table
-/// holds no more live entries than the registry's ceiling for the role.
-pub(crate) struct SharedPools<DB: StaticEngine, K> {
-    held: tokio::sync::Mutex<Vec<(K, std::sync::Weak<sqlx::Pool<DB>>)>>,
-}
-
-impl<DB: StaticEngine, K: PoolLocation> SharedPools<DB, K> {
-    /// An empty table.
-    pub(crate) const fn new() -> Self {
-        Self {
-            held: tokio::sync::Mutex::const_new(Vec::new()),
+    impl PoolLocation for super::SqliteFileName {
+        fn same_database(&self, other: &Self) -> bool {
+            self == other
         }
     }
 
-    /// The open pool held for `location`, or else the pool `open` yields,
-    /// held for `location` from then on.
-    ///
-    /// Opens through one table run one at a time, so two concurrent opens of
-    /// one database share one pool.
-    ///
-    /// # Errors
-    ///
-    /// `open`'s error; nothing is held for `location` then.
-    pub(crate) async fn held_or_open<E>(
-        &self,
-        location: K,
-        open: impl std::future::Future<Output = Result<HeldPool<DB>, E>>,
-    ) -> Result<HeldPool<DB>, E> {
-        let mut held = self.held.lock().await;
-        held.retain(|(_, pool)| open_pool(pool).is_some());
-        let shared = held
-            .iter()
-            .find(|(at, _)| at.same_database(&location))
-            .and_then(|(_, pool)| open_pool(pool));
-        if let Some(pool) = shared {
-            return Ok(HeldPool(pool));
+    impl PoolLocation for super::PostgresUrl {
+        fn same_database(&self, other: &Self) -> bool {
+            self.url.as_str() == other.url.as_str()
         }
-        let opened = open.await?;
-        held.push((location, std::sync::Arc::downgrade(&opened.0)));
-        Ok(opened)
+    }
+
+    /// One held pool per database, shared by every holder that opens it.
+    ///
+    /// An entry is kept only while a holder holds its pool open: a dropped or
+    /// closed pool leaves the table, and the next open of its database connects
+    /// afresh. Every live entry is a pool its registry admitted, so the table
+    /// holds no more live entries than the registry's ceiling for the role.
+    pub(crate) struct SharedPools<DB: StaticEngine, K> {
+        held: tokio::sync::Mutex<Vec<(K, std::sync::Weak<sqlx::Pool<DB>>)>>,
+    }
+
+    impl<DB: StaticEngine, K: PoolLocation> SharedPools<DB, K> {
+        /// An empty table.
+        pub(crate) const fn new() -> Self {
+            Self {
+                held: tokio::sync::Mutex::const_new(Vec::new()),
+            }
+        }
+
+        /// The open pool held for `location`, or else the pool `open` yields,
+        /// held for `location` from then on.
+        ///
+        /// Opens through one table run one at a time, so two concurrent opens of
+        /// one database share one pool.
+        ///
+        /// # Errors
+        ///
+        /// `open`'s error; nothing is held for `location` then.
+        pub(crate) async fn held_or_open<E>(
+            &self,
+            location: K,
+            open: impl std::future::Future<Output = Result<HeldPool<DB>, E>>,
+        ) -> Result<HeldPool<DB>, E> {
+            let mut held = self.held.lock().await;
+            held.retain(|(_, pool)| open_pool(pool).is_some());
+            let shared = held
+                .iter()
+                .find(|(at, _)| at.same_database(&location))
+                .and_then(|(_, pool)| open_pool(pool));
+            if let Some(pool) = shared {
+                return Ok(HeldPool(pool));
+            }
+            let opened = open.await?;
+            held.push((location, std::sync::Arc::downgrade(&opened.0)));
+            Ok(opened)
+        }
+    }
+
+    /// The pool `pool` refers to, while a holder keeps it and it is not closed.
+    fn open_pool<DB: StaticEngine>(
+        pool: &std::sync::Weak<sqlx::Pool<DB>>,
+    ) -> Option<std::sync::Arc<sqlx::Pool<DB>>> {
+        pool.upgrade().filter(|pool| !pool.is_closed())
     }
 }
 
-/// The pool `pool` refers to, while a holder keeps it and it is not closed.
-fn open_pool<DB: StaticEngine>(
-    pool: &std::sync::Weak<sqlx::Pool<DB>>,
-) -> Option<std::sync::Arc<sqlx::Pool<DB>>> {
-    pool.upgrade().filter(|pool| !pool.is_closed())
-}
+#[cfg(feature = "web")]
+pub(crate) use shared_pools::SharedPools;
 
 /// Why a pool was not registered as owned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

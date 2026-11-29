@@ -1738,12 +1738,6 @@ static SQLITE_SESSION_POOLS: crate::db::SharedPools<sqlx::Sqlite, crate::db::Sql
 static POSTGRES_SESSION_POOLS: crate::db::SharedPools<sqlx::Postgres, crate::db::PostgresUrl> =
     crate::db::SharedPools::new();
 
-/// Persistent store: keeps a `mem_cache` of live handles (same-process, owns the
-/// driver) AND a `ipe_sessions(sid, blob, last_seen)` table holding the
-/// serde-JSON model checkpoint. `get` returns the live handle on a cache hit;
-/// a claimed `get_reconstructing` decodes the blob into a cold model (the
-/// caller hydrates a fresh driver). Requires `Model: Serialize + DeserializeOwned` (the codegen derives
-/// it). Implements `sqliteStore`.
 /// Hold a session store's freshly opened `pool` for the shutdown, under the
 /// session-store ceiling.
 ///
@@ -1767,6 +1761,12 @@ async fn own_session_pool<DB: crate::db::StaticEngine>(
     }
 }
 
+/// Persistent store: keeps a `mem_cache` of live handles (same-process, owns the
+/// driver) AND a `ipe_sessions(sid, blob, last_seen)` table holding the
+/// serde-JSON model checkpoint. `get` returns the live handle on a cache hit;
+/// a claimed `get_reconstructing` decodes the blob into a cold model (the
+/// caller hydrates a fresh driver). Requires `Model: Serialize + DeserializeOwned` (the codegen derives
+/// it). Implements `sqliteStore`.
 #[cfg(feature = "db")]
 pub struct SqliteStore<Model, Msg> {
     pool: crate::db::HeldPool<sqlx::Sqlite>,
@@ -2344,19 +2344,34 @@ pub struct RedisStore<Model, Msg> {
 #[cfg(feature = "redis_store")]
 impl<Model, Msg> RedisStore<Model, Msg> {
     /// Open `addr` as a Redis store, for a test that names it as text.
-    #[cfg(test)]
     ///
-    /// The dial gate is off: these tests exercise the store against a local
+    /// The dial policy is off: these tests exercise the store against a local
     /// server, and the gate's own refusals are driven through
     /// [`RedisUrl::vetted_with`].
+    #[cfg(all(
+        test,
+        any(
+            feature = "http_client",
+            feature = "websocket_client",
+            feature = "db",
+            feature = "db-sqlite",
+            feature = "db-postgres"
+        )
+    ))]
     pub(crate) async fn open_text(
         addr: &str,
         ttl: Duration,
         schema_tag: [u8; 32],
     ) -> Result<Self, StoreOpenError> {
         let url = RedisUrl::parse(addr)
-            .ok_or(StoreOpenError::Redis(redis::ErrorKind::InvalidClientConfig))?;
-        Self::connect(url, ttl, schema_tag).await
+            .ok_or(StoreOpenError::Redis(redis::ErrorKind::InvalidClientConfig))?
+            .vetted_with(
+                crate::ssrf::DialPolicy::AllowAll,
+                &crate::ssrf::SystemResolver,
+            )
+            .await
+            .map_err(StoreOpenError::RedisDial)?;
+        Self::open_on(url, ttl, schema_tag).await
     }
 
     /// Open the Redis session store at `url`, once the deny-private gate
@@ -2373,21 +2388,17 @@ impl<Model, Msg> RedisStore<Model, Msg> {
         schema_tag: [u8; 32],
     ) -> Result<Self, StoreOpenError> {
         let url = url.vetted().await.map_err(StoreOpenError::RedisDial)?;
-        Self::connect(url, ttl, schema_tag).await
+        Self::open_on(url, ttl, schema_tag).await
     }
 
-    /// Connect to `url` as it stands, which the caller has vetted.
-    async fn connect(
-        url: RedisUrl,
+    /// Open the store on the gate-admitted `url`.
+    async fn open_on(
+        url: VettedRedisUrl,
         ttl: Duration,
         schema_tag: [u8; 32],
     ) -> Result<Self, StoreOpenError> {
         let refused = |e: redis::RedisError| StoreOpenError::Redis(e.kind());
-        let client = redis::Client::open(url.0).map_err(refused)?;
-        let mut conn = client
-            .get_multiplexed_async_connection()
-            .await
-            .map_err(refused)?;
+        let mut conn = url.dial().await.map_err(refused)?;
         // Ping so a misconfigured URL fails at startup, not on first write.
         redis::cmd("PING")
             .query_async::<()>(&mut conn)
@@ -2597,6 +2608,26 @@ enum StoreRequest {
 #[cfg(feature = "redis_store")]
 pub(crate) struct RedisUrl(redis::ConnectionInfo);
 
+/// A Redis connection target the deny-private gate admitted under the
+/// process's dial policy; only [`RedisUrl::vetted_with`] mints one, and it is
+/// the only value a Redis dial is made from.
+#[cfg(feature = "redis_store")]
+pub(crate) struct VettedRedisUrl(redis::ConnectionInfo);
+
+#[cfg(feature = "redis_store")]
+impl VettedRedisUrl {
+    /// Connect to this admitted target.
+    ///
+    /// # Errors
+    ///
+    /// The client's error when the target cannot be reached.
+    async fn dial(self) -> Result<redis::aio::MultiplexedConnection, redis::RedisError> {
+        redis::Client::open(self.0)?
+            .get_multiplexed_async_connection()
+            .await
+    }
+}
+
 #[cfg(feature = "redis_store")]
 impl RedisUrl {
     /// Parse `text` as a Redis URL; a text naming no scheme reads as `redis://text`.
@@ -2623,7 +2654,7 @@ impl RedisUrl {
         feature = "db-sqlite",
         feature = "db-postgres"
     ))]
-    async fn vetted(self) -> Result<Self, RedisDialRefusal> {
+    async fn vetted(self) -> Result<VettedRedisUrl, RedisDialRefusal> {
         self.vetted_with(
             crate::ssrf::DialPolicy::from_env(),
             &crate::ssrf::SystemResolver,
@@ -2645,7 +2676,7 @@ impl RedisUrl {
         feature = "db-postgres"
     )))]
     #[allow(clippy::unused_async)] // the gated build's twin resolves the host
-    async fn vetted(self) -> Result<Self, RedisDialRefusal> {
+    async fn vetted(self) -> Result<VettedRedisUrl, RedisDialRefusal> {
         Err(RedisDialRefusal::NoGate)
     }
 
@@ -2674,11 +2705,11 @@ impl RedisUrl {
         self,
         policy: crate::ssrf::DialPolicy,
         resolver: &R,
-    ) -> Result<Self, RedisDialRefusal> {
+    ) -> Result<VettedRedisUrl, RedisDialRefusal> {
         use crate::ssrf::{ConfiguredHost, DialPolicy, SsrfRefusal, VettedDial};
         let Self(mut info) = self;
         match policy {
-            DialPolicy::AllowAll => return Ok(Self(info)),
+            DialPolicy::AllowAll => return Ok(VettedRedisUrl(info)),
             DialPolicy::DenyPrivate => {}
         }
         let vet = |host: &str, port: u16| {
@@ -2718,7 +2749,7 @@ impl RedisUrl {
                 return Err(RedisDialRefusal::Host(SsrfRefusal::LocalSocket));
             }
         };
-        Ok(Self(info))
+        Ok(VettedRedisUrl(info))
     }
 }
 
@@ -2778,10 +2809,11 @@ impl std::fmt::Display for RedisDialRefusal {
                 feature = "db-sqlite",
                 feature = "db-postgres"
             ))]
-            Self::TlsName => f.write_str(
+            Self::TlsName => write!(
+                f,
                 "blocked: a TLS Redis host is verified by name, so its dial cannot be \
-                 pinned to the vetted address; use an IP-literal host \
-                 (IPE_HTTP_DENY_PRIVATE)",
+                 pinned to the vetted address; use an IP-literal host ({})",
+                crate::env_registry::security::HTTP_DENY_PRIVATE.name()
             ),
             #[cfg(not(any(
                 feature = "http_client",
