@@ -1693,9 +1693,11 @@ const fn redis_kind_refuses(kind: redis::ErrorKind) -> bool {
 
 /// The fail-closed startup error for a `backend` store a policy gate refused.
 #[cfg(any(feature = "db", feature = "redis_store"))]
-const fn store_refused_error(backend: &'static str, refused: StoreOpenError) -> StoreConfigError {
+fn store_refused_error(backend: &'static str, refused: StoreOpenError) -> StoreConfigError {
     let cause = match refused {
+        #[cfg(feature = "db")]
         StoreOpenError::Connect(refused) => StoreLocationRefusal::Connect(refused),
+        #[cfg(feature = "db")]
         StoreOpenError::Schema(failure) => StoreLocationRefusal::Schema(failure),
         #[cfg(feature = "redis_store")]
         StoreOpenError::Redis(kind) => StoreLocationRefusal::Redis(kind),
