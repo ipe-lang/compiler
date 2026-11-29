@@ -1604,11 +1604,14 @@ impl StoreOpenError {
 
 /// The fail-closed startup error for a `backend` store a policy gate refused.
 #[cfg(feature = "db")]
-fn store_refused_error(backend: &'static str, refused: &StoreOpenError) -> StoreConfigError {
-    StoreConfigError::Refused {
-        backend,
-        cause: crate::system::RefusedText::new(&refused.to_string()),
-    }
+const fn store_refused_error(backend: &'static str, refused: StoreOpenError) -> StoreConfigError {
+    let cause = match refused {
+        StoreOpenError::Connect(refused) => StoreLocationRefusal::Connect(refused),
+        StoreOpenError::Schema(failure) => StoreLocationRefusal::Schema(failure),
+        #[cfg(feature = "redis_store")]
+        StoreOpenError::Redis(kind) => StoreLocationRefusal::Redis(kind),
+    };
+    StoreConfigError::Location { backend, cause }
 }
 
 /// The `[ipe.live]` message logged when a persistent `backend` store falls back
@@ -1648,17 +1651,30 @@ impl<Model, Msg> SqliteStore<Model, Msg> {
         &self.pool
     }
 
-    /// Open (creating if missing) the SQLite session store at `path`.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreOpenError`] when the pool is refused or the table cannot be created.
-    pub async fn new(
+    /// Open `path` as a SQLite store, for a test that names it as text.
+    #[cfg(test)]
+    pub(crate) async fn open_text(
         path: &str,
         ttl: Duration,
         schema_tag: [u8; 32],
     ) -> Result<Self, StoreOpenError> {
-        let url = crate::db::DbUrl::sqlite_path(path, crate::db::FileMode::CreateIfMissing)
+        let name = crate::db::SqliteFileName::parse_under(path, crate::path_core::HOST).map_err(
+            |refused| StoreOpenError::Connect(crate::db::DbConnectError::InvalidLocation(refused)),
+        )?;
+        Self::new(&name, ttl, schema_tag).await
+    }
+
+    /// Open (creating if missing) the SQLite session store at `name`.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreOpenError`] when the pool is refused or the table cannot be created.
+    pub(crate) async fn new(
+        name: &crate::db::SqliteFileName,
+        ttl: Duration,
+        schema_tag: [u8; 32],
+    ) -> Result<Self, StoreOpenError> {
+        let url = crate::db::DbUrl::sqlite_file(name, crate::db::FileMode::CreateIfMissing)
             .map_err(StoreOpenError::Connect)?;
         let pool =
             crate::db::VettedPool::<sqlx::Sqlite>::connect(&url, SESSION_STORE_MAX_CONNECTIONS)
@@ -1905,17 +1921,34 @@ pub struct PostgresStore<Model, Msg> {
 
 #[cfg(feature = "db")]
 impl<Model, Msg> PostgresStore<Model, Msg> {
-    /// Open the PostgreSQL session store at `conn_str`.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreOpenError`] when the pool is refused or the table cannot be created.
-    pub async fn new(
+    /// Open `conn_str` as a PostgreSQL store, for a test that names it as text.
+    #[cfg(test)]
+    pub(crate) async fn open_text(
         conn_str: &str,
         ttl: Duration,
         schema_tag: [u8; 32],
     ) -> Result<Self, StoreOpenError> {
-        let url = crate::db::DbUrl::parse(conn_str).map_err(StoreOpenError::Connect)?;
+        use crate::db::{DbConnectError, DbEngine, DbUrl};
+        match DbUrl::parse(conn_str).map_err(StoreOpenError::Connect)? {
+            DbUrl::Postgres(url) => Self::new(url, ttl, schema_tag).await,
+            DbUrl::Sqlite(_) => Err(StoreOpenError::Connect(DbConnectError::EngineMismatch {
+                url: DbEngine::Sqlite,
+                driver: DbEngine::Postgres,
+            })),
+        }
+    }
+
+    /// Open the PostgreSQL session store at `url`.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreOpenError`] when the pool is refused or the table cannot be created.
+    pub(crate) async fn new(
+        url: crate::db::PostgresUrl,
+        ttl: Duration,
+        schema_tag: [u8; 32],
+    ) -> Result<Self, StoreOpenError> {
+        let url = crate::db::DbUrl::Postgres(url);
         let pool =
             crate::db::VettedPool::<sqlx::Postgres>::connect(&url, SESSION_STORE_MAX_CONNECTIONS)
                 .await
@@ -2157,24 +2190,31 @@ pub struct RedisStore<Model, Msg> {
 
 #[cfg(feature = "redis_store")]
 impl<Model, Msg> RedisStore<Model, Msg> {
-    /// Open the Redis session store at `addr`.
+    /// Open `addr` as a Redis store, for a test that names it as text.
+    #[cfg(test)]
+    pub(crate) async fn open_text(
+        addr: &str,
+        ttl: Duration,
+        schema_tag: [u8; 32],
+    ) -> Result<Self, StoreOpenError> {
+        let url = RedisUrl::parse(addr)
+            .ok_or(StoreOpenError::Redis(redis::ErrorKind::InvalidClientConfig))?;
+        Self::new(url, ttl, schema_tag).await
+    }
+
+    /// Open the Redis session store at `url`.
     ///
     /// # Errors
     ///
     /// [`StoreOpenError::Redis`] when the client cannot connect or answer `PING`;
     /// it keeps only the error kind, never the driver message.
-    pub async fn new(
-        addr: &str,
+    pub(crate) async fn new(
+        url: RedisUrl,
         ttl: Duration,
         schema_tag: [u8; 32],
     ) -> Result<Self, StoreOpenError> {
         let refused = |e: redis::RedisError| StoreOpenError::Redis(e.kind());
-        let client = if addr.contains("://") {
-            redis::Client::open(addr)
-        } else {
-            redis::Client::open(format!("redis://{addr}"))
-        }
-        .map_err(refused)?;
+        let client = redis::Client::open(url.0).map_err(refused)?;
         let mut conn = client
             .get_multiplexed_async_connection()
             .await
@@ -2353,17 +2393,99 @@ enum StoreBackend {
     Memory,
     /// The sqlx-free on-disk checkpoint map (the `ipe dev watch` dev-handoff store).
     File,
+    #[cfg(feature = "db")]
     Sqlite,
+    #[cfg(feature = "db")]
     Postgres,
+    #[cfg(feature = "redis_store")]
     Redis,
+}
+
+/// The operator's session-store request, parsed once from `IPE_WEB_STORE`
+/// and `IPE_WEB_STORE_PATH`.
+///
+/// One variant per backend this build serves, each holding its parsed
+/// location, so no opener, log line or refusal reads either raw text. No
+/// `Debug`, `Display` or `Clone`: a payload may hold a credential and is never
+/// rendered.
+enum StoreRequest {
+    /// Per-process sessions; the path is never read.
+    Memory,
+    /// The on-disk checkpoint map at a local file.
+    File(crate::path_core::LocalFileName),
+    /// A SQLite database file.
+    #[cfg(feature = "db")]
+    Sqlite(crate::db::SqliteFileName),
+    /// A PostgreSQL database.
+    #[cfg(feature = "db")]
+    Postgres(crate::db::PostgresUrl),
+    /// A Redis server.
+    #[cfg(feature = "redis_store")]
+    Redis(RedisUrl),
+}
+
+/// A Redis connection target, parsed without dialling.
+#[cfg(feature = "redis_store")]
+pub(crate) struct RedisUrl(redis::ConnectionInfo);
+
+#[cfg(feature = "redis_store")]
+impl RedisUrl {
+    /// Parse `text` as a Redis URL; a text naming no scheme reads as `redis://text`.
+    fn parse(text: &str) -> Option<Self> {
+        use redis::IntoConnectionInfo as _;
+        let info = if text.contains("://") {
+            text.into_connection_info()
+        } else {
+            format!("redis://{text}").into_connection_info()
+        };
+        info.ok().map(Self)
+    }
+}
+
+/// Why `IPE_WEB_STORE_PATH` names nothing the chosen backend can open.
+///
+/// A closed vocabulary of fixed phrases: no variant holds the refused value,
+/// which may carry a credential.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StorePathRefusal {
+    /// The variable is unset or empty.
+    Missing,
+    /// The value starts or ends with whitespace; it is refused, never trimmed,
+    /// since trimming would open another file.
+    SurroundingWhitespace,
+    /// The value is no local file name.
+    Location(crate::path_core::LocalFileRefusal),
+    /// A `postgres` store was given a SQLite location.
+    #[cfg(feature = "db")]
+    NotPostgres,
+    /// A `postgres` store was given no PostgreSQL URL it can read.
+    #[cfg(feature = "db")]
+    PostgresUrl(crate::db::DbConnectError),
+    /// A `redis` store was given no Redis URL it can read.
+    #[cfg(feature = "redis_store")]
+    RedisUrl,
+}
+
+/// Why a parsed store location was refused when it was opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoreLocationRefusal {
+    /// A connect-time policy gate refused the database.
+    #[cfg(feature = "db")]
+    Connect(crate::db::DbConnectError),
+    /// The session table could not be set up.
+    #[cfg(feature = "db")]
+    Schema(crate::db::DriverFailure),
+    /// The Redis server refused the connection.
+    #[cfg(feature = "redis_store")]
+    Redis(redis::ErrorKind),
 }
 
 /// A requested backend this build cannot serve — a fail-closed startup error.
 ///
-/// The only texts it quotes from outside the runtime, an unknown
-/// `IPE_WEB_STORE` value and a connect refusal's cause, are held raw as
-/// [`crate::system::RefusedText`] and written through the refusal's render,
-/// escaped once for a log line.
+/// The only text it holds from outside the runtime, an unknown `IPE_WEB_STORE`
+/// value, is held raw as [`crate::system::RefusedText`] and written through the
+/// refusal's render, escaped once for a log line. A path refusal holds a typed
+/// cause, never the path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreConfigError {
     /// `IPE_WEB_STORE` names no session-store backend.
@@ -2378,18 +2500,19 @@ pub enum StoreConfigError {
         /// The cargo feature that backend needs.
         feature: &'static str,
     },
-    /// A persistent backend was asked for with no `IPE_WEB_STORE_PATH`:
-    /// unset and empty alike, which the emitted entry passes as `""`.
-    PathMissing {
+    /// `IPE_WEB_STORE_PATH` names nothing the requested backend can open.
+    Path {
         /// The requested backend, as `IPE_WEB_STORE` spells it.
         backend: &'static str,
+        /// Why the path was refused.
+        cause: StorePathRefusal,
     },
-    /// A connect-time policy gate refused the persistent backend.
-    Refused {
+    /// The requested backend refused its parsed location when it was opened.
+    Location {
         /// The requested backend, as `IPE_WEB_STORE` spells it.
         backend: &'static str,
-        /// The gate's credential-free report.
-        cause: crate::system::RefusedText,
+        /// Why the location was refused.
+        cause: StoreLocationRefusal,
     },
 }
 
@@ -2429,7 +2552,7 @@ const fn store_kind(engine: crate::db::DbEngine) -> &'static str {
 /// refused URL.
 #[cfg(feature = "db")]
 fn write_store_engine_mismatch(
-    f: &mut std::fmt::Formatter<'_>,
+    f: &mut impl std::fmt::Write,
     url: crate::db::DbEngine,
     store: crate::db::DbEngine,
 ) -> std::fmt::Result {
@@ -2475,22 +2598,83 @@ impl crate::system::ScrubbedDisplay for StoreConfigError {
                 "{STORE_VAR}={backend} requested but this build has no `{feature}` feature; \
                  build with `{feature}` or set {STORE_VAR}=file|memory"
             ),
-            Self::PathMissing { backend } => write!(
-                out,
-                "{STORE_VAR}={backend} needs {STORE_PATH_VAR}, which is unset or empty; \
-                 set {STORE_PATH_VAR} to the store's file or connection URL, or set \
-                 {STORE_VAR}=memory"
-            ),
-            Self::Refused { backend, cause } => {
-                write!(out, "{STORE_VAR}={backend} refused at connect (")?;
-                cause.render(out)?;
-                write!(
-                    out,
-                    "); fix the connection URL or the server, or set {STORE_VAR}=file|memory"
-                )
-            }
+            Self::Path { backend, cause } => render_path_refusal(out, backend, cause),
+            Self::Location { backend, cause } => render_location_refusal(out, backend, cause),
         }
     }
+}
+
+/// Write the refusal of a `backend` store's path: the cause and the fix, never the path.
+fn render_path_refusal(
+    out: &mut crate::system::Render,
+    backend: &str,
+    cause: &StorePathRefusal,
+) -> std::fmt::Result {
+    use std::fmt::Write as _;
+    let rule = crate::env_registry::web::STORE_PATH_RULE;
+    match cause {
+        StorePathRefusal::Missing => write!(
+            out,
+            "{STORE_VAR}={backend} needs {STORE_PATH_VAR}, which is unset or empty; \
+             set {STORE_PATH_VAR} to {rule}, or set {STORE_VAR}=memory"
+        ),
+        StorePathRefusal::SurroundingWhitespace => write!(
+            out,
+            "{STORE_VAR}={backend} refuses {STORE_PATH_VAR}: it has leading or trailing \
+             whitespace; set it to {rule}"
+        ),
+        StorePathRefusal::Location(refused) => write!(
+            out,
+            "{STORE_VAR}={backend} refuses {STORE_PATH_VAR}: {refused}; set it to {rule}"
+        ),
+        #[cfg(feature = "db")]
+        StorePathRefusal::NotPostgres => write_store_engine_mismatch(
+            out,
+            crate::db::DbEngine::Sqlite,
+            crate::db::DbEngine::Postgres,
+        ),
+        #[cfg(feature = "db")]
+        StorePathRefusal::PostgresUrl(refused) => {
+            write!(out, "{STORE_VAR}={backend} refuses {STORE_PATH_VAR} (")?;
+            out.quote(&refused.to_string());
+            write!(out, "); set it to {rule}")
+        }
+        #[cfg(feature = "redis_store")]
+        StorePathRefusal::RedisUrl => write!(
+            out,
+            "{STORE_VAR}={backend} refuses {STORE_PATH_VAR}: it is no Redis URL; set it to {rule}"
+        ),
+    }
+}
+
+/// Write the refusal of a `backend` store's parsed location at open.
+fn render_location_refusal(
+    out: &mut crate::system::Render,
+    backend: &str,
+    cause: &StoreLocationRefusal,
+) -> std::fmt::Result {
+    use std::fmt::Write as _;
+    // The open error's own wording, the one rendering of an open refusal. A
+    // by-place match, so a build serving no persistent backend matches the
+    // then-empty enum with no arm.
+    let shown: String = match *cause {
+        #[cfg(feature = "db")]
+        StoreLocationRefusal::Connect(ref refused) => {
+            StoreOpenError::Connect(refused.clone()).to_string()
+        }
+        #[cfg(feature = "db")]
+        StoreLocationRefusal::Schema(ref failure) => {
+            StoreOpenError::Schema(failure.clone()).to_string()
+        }
+        #[cfg(feature = "redis_store")]
+        StoreLocationRefusal::Redis(kind) => StoreOpenError::Redis(kind).to_string(),
+    };
+    write!(out, "{STORE_VAR}={backend} refused at connect (")?;
+    out.quote(&shown);
+    write!(
+        out,
+        "); fix the connection URL or the server, or set {STORE_VAR}=file|memory"
+    )
 }
 
 impl StoreBackend {
@@ -2499,17 +2683,12 @@ impl StoreBackend {
         match self {
             Self::Memory => "memory",
             Self::File => "file",
+            #[cfg(feature = "db")]
             Self::Sqlite => "sqlite",
+            #[cfg(feature = "db")]
             Self::Postgres => "postgres",
+            #[cfg(feature = "redis_store")]
             Self::Redis => "redis",
-        }
-    }
-
-    /// Whether this backend opens `IPE_WEB_STORE_PATH`.
-    const fn opens_a_path(self) -> bool {
-        match self {
-            Self::Memory => false,
-            Self::File | Self::Sqlite | Self::Postgres | Self::Redis => true,
         }
     }
 
@@ -2528,36 +2707,27 @@ impl StoreBackend {
         match kind {
             "memory" => Ok(StoreBackend::Memory),
             "file" => Ok(StoreBackend::File),
-            "sqlite" => {
-                if cfg!(feature = "db") {
-                    Ok(StoreBackend::Sqlite)
-                } else {
-                    Err(StoreConfigError::FeatureAbsent {
-                        backend: "sqlite",
-                        feature: "db",
-                    })
-                }
-            }
-            "postgres" => {
-                if cfg!(feature = "db") {
-                    Ok(StoreBackend::Postgres)
-                } else {
-                    Err(StoreConfigError::FeatureAbsent {
-                        backend: "postgres",
-                        feature: "db",
-                    })
-                }
-            }
-            "redis" => {
-                if cfg!(feature = "redis_store") {
-                    Ok(StoreBackend::Redis)
-                } else {
-                    Err(StoreConfigError::FeatureAbsent {
-                        backend: "redis",
-                        feature: "redis_store",
-                    })
-                }
-            }
+            #[cfg(feature = "db")]
+            "sqlite" => Ok(StoreBackend::Sqlite),
+            #[cfg(not(feature = "db"))]
+            "sqlite" => Err(StoreConfigError::FeatureAbsent {
+                backend: "sqlite",
+                feature: "db",
+            }),
+            #[cfg(feature = "db")]
+            "postgres" => Ok(StoreBackend::Postgres),
+            #[cfg(not(feature = "db"))]
+            "postgres" => Err(StoreConfigError::FeatureAbsent {
+                backend: "postgres",
+                feature: "db",
+            }),
+            #[cfg(feature = "redis_store")]
+            "redis" => Ok(StoreBackend::Redis),
+            #[cfg(not(feature = "redis_store"))]
+            "redis" => Err(StoreConfigError::FeatureAbsent {
+                backend: "redis",
+                feature: "redis_store",
+            }),
             _ => Err(StoreConfigError::UnknownBackend {
                 kind: crate::system::RefusedText::new(kind),
             }),
@@ -2569,9 +2739,10 @@ impl StoreBackend {
 ///
 /// Fail-closed cases are a [`StoreConfigError`] (surfaced by the caller as a
 /// task error, then stderr + exit 1, or a 503 mount route), NEVER a silent swap:
-/// a backend this build cannot serve, and a persistent backend a connect-time
+/// a backend this build cannot serve, an `IPE_WEB_STORE_PATH` that does not
+/// parse for the backend, and a persistent backend a connect-time
 /// policy gate refuses (an SSRF-refused or unvettable connection URL, or an
-/// engine below its version floor), since neither changes on retry. A persistent
+/// engine below its version floor), since none changes on retry. A persistent
 /// backend that fails to connect for a transient reason (an unreachable server,
 /// a failed version query or table setup) degrades to memory with a
 /// credential-free log line: that is an environment fault, not an operator
@@ -2590,56 +2761,127 @@ where
     Model: serde::Serialize + serde::de::DeserializeOwned + Clone + Send + Sync + 'static,
     Msg: Send + Sync + 'static,
 {
-    let backend = StoreBackend::parse(kind)?;
-    if backend.opens_a_path() && path.is_empty() {
-        return Err(StoreConfigError::PathMissing {
+    let request = StoreRequest::parse(kind, path)?;
+    open_store(request, ttl, schema_tag).await
+}
+
+impl StoreRequest {
+    /// Parse `IPE_WEB_STORE` (`kind`) and `IPE_WEB_STORE_PATH` (`path`) together.
+    ///
+    /// The one reader of either text. `memory` never reads `path`; every other
+    /// backend refuses an empty `path` or one with leading or trailing
+    /// whitespace, then parses it in that backend's grammar.
+    ///
+    /// # Errors
+    ///
+    /// The [`StoreConfigError`] naming the backend and the cause, never the path.
+    fn parse(kind: &str, path: &str) -> Result<Self, StoreConfigError> {
+        let backend = StoreBackend::parse(kind)?;
+        let refused = |cause| StoreConfigError::Path {
             backend: backend.kind(),
-        });
+            cause,
+        };
+        if backend == StoreBackend::Memory {
+            return Ok(Self::Memory);
+        }
+        if path.is_empty() {
+            return Err(refused(StorePathRefusal::Missing));
+        }
+        if path != path.trim() {
+            return Err(refused(StorePathRefusal::SurroundingWhitespace));
+        }
+        let location = |cause| refused(StorePathRefusal::Location(cause));
+        match backend {
+            StoreBackend::Memory => Ok(Self::Memory),
+            StoreBackend::File => {
+                crate::path_core::LocalFileName::parse_under(path, crate::path_core::HOST)
+                    .map(Self::File)
+                    .map_err(location)
+            }
+            #[cfg(feature = "db")]
+            StoreBackend::Sqlite => {
+                crate::db::SqliteFileName::parse_under(path, crate::path_core::HOST)
+                    .map(Self::Sqlite)
+                    .map_err(location)
+            }
+            #[cfg(feature = "db")]
+            StoreBackend::Postgres => match crate::db::DbUrl::parse(path) {
+                Ok(crate::db::DbUrl::Postgres(url)) => Ok(Self::Postgres(url)),
+                Ok(crate::db::DbUrl::Sqlite(_)) => Err(refused(StorePathRefusal::NotPostgres)),
+                Err(cause) => Err(refused(StorePathRefusal::PostgresUrl(cause))),
+            },
+            #[cfg(feature = "redis_store")]
+            StoreBackend::Redis => RedisUrl::parse(path)
+                .map(Self::Redis)
+                .ok_or_else(|| refused(StorePathRefusal::RedisUrl)),
+        }
     }
-    match backend {
+}
+
+/// The startup line naming the store `request` chose; it never names the location.
+const fn store_chosen_message(request: &StoreRequest) -> &'static str {
+    match request {
+        StoreRequest::Memory => "session store: memory",
+        StoreRequest::File(_) => "session store: file",
         #[cfg(feature = "db")]
-        StoreBackend::Sqlite => match SqliteStore::new(path, ttl, schema_tag).await {
+        StoreRequest::Sqlite(_) => "session store: sqlite",
+        #[cfg(feature = "db")]
+        StoreRequest::Postgres(_) => "session store: postgres",
+        #[cfg(feature = "redis_store")]
+        StoreRequest::Redis(_) => "session store: redis",
+    }
+}
+
+/// Open the store `request` names; a transient failure of a persistent one
+/// falls back to memory.
+async fn open_store<Model, Msg>(
+    request: StoreRequest,
+    ttl: Duration,
+    schema_tag: [u8; 32],
+) -> Result<Arc<dyn SessionStore<Model, Msg>>, StoreConfigError>
+where
+    Model: serde::Serialize + serde::de::DeserializeOwned + Clone + Send + Sync + 'static,
+    Msg: Send + Sync + 'static,
+{
+    let chosen = store_chosen_message(&request);
+    match request {
+        StoreRequest::Memory => {}
+        StoreRequest::File(name) => {
+            crate::system::emit_runtime_log("live", chosen);
+            return Ok(Arc::new(FileStore::new(name.as_str(), ttl, schema_tag)));
+        }
+        #[cfg(feature = "db")]
+        StoreRequest::Sqlite(name) => match SqliteStore::new(&name, ttl, schema_tag).await {
             Ok(s) => {
-                crate::system::emit_runtime_log("live", &format!("session store: sqlite @ {path}"));
+                crate::system::emit_runtime_log("live", chosen);
                 return Ok(Arc::new(s));
             }
-            Err(e) if e.is_policy_refusal() => return Err(store_refused_error("sqlite", &e)),
+            Err(e) if e.is_policy_refusal() => return Err(store_refused_error("sqlite", e)),
             Err(e) => {
                 crate::system::emit_runtime_log("live", &store_unavailable_message("sqlite", &e));
             }
         },
         #[cfg(feature = "db")]
-        StoreBackend::Postgres => match PostgresStore::new(path, ttl, schema_tag).await {
+        StoreRequest::Postgres(url) => match PostgresStore::new(url, ttl, schema_tag).await {
             Ok(s) => {
-                crate::system::emit_runtime_log("live", "session store: postgres");
+                crate::system::emit_runtime_log("live", chosen);
                 return Ok(Arc::new(s));
             }
-            Err(e) if e.is_policy_refusal() => return Err(store_refused_error("postgres", &e)),
+            Err(e) if e.is_policy_refusal() => return Err(store_refused_error("postgres", e)),
             Err(e) => {
                 crate::system::emit_runtime_log("live", &store_unavailable_message("postgres", &e));
             }
         },
         #[cfg(feature = "redis_store")]
-        StoreBackend::Redis => match RedisStore::new(path, ttl, schema_tag).await {
+        StoreRequest::Redis(url) => match RedisStore::new(url, ttl, schema_tag).await {
             Ok(s) => {
-                crate::system::emit_runtime_log("live", "session store: redis");
+                crate::system::emit_runtime_log("live", chosen);
                 return Ok(Arc::new(s));
             }
             Err(e) => {
                 crate::system::emit_runtime_log("live", &store_unavailable_message("redis", &e));
             }
         },
-        #[cfg(feature = "web")]
-        StoreBackend::File => {
-            // The path is never logged: unparsed, it may be a URL with a password.
-            crate::system::emit_runtime_log("live", "session store: file");
-            return Ok(Arc::new(FileStore::new(path, ttl, schema_tag)));
-        }
-        // A parsed-but-feature-absent persistent backend is impossible
-        // (`parse` fail-closes it); this arm catches `Memory` and — in a build
-        // that parsed a persistent backend but whose feature cfg is off for
-        // THIS arm's match (e.g. `File` without `web`) — falls to memory.
-        _ => {}
     }
     // Memory store logs with a timestamp + human-readable TTL duration;
     // persistent backends log bare lines above (no duration needed).
@@ -2649,7 +2891,11 @@ where
 
 /// The `session store: memory (ttl=…)` message with a human-readable TTL.
 fn memory_store_message(ttl: Duration) -> String {
-    format!("session store: memory (ttl={})", go_duration_string(ttl))
+    format!(
+        "{} (ttl={})",
+        store_chosen_message(&StoreRequest::Memory),
+        go_duration_string(ttl)
+    )
 }
 
 /// Emit the `[ipe.live] YYYY/MM/DD HH:MM:SS session store: memory (ttl=…)`
@@ -2900,9 +3146,10 @@ mod tests {
         let p = path.to_str().expect("a UTF-8 temp path");
         let _ = std::fs::remove_file(p);
         {
-            let s: SqliteStore<i32, ()> = SqliteStore::new(p, Duration::from_secs(60), TEST_TAG)
-                .await
-                .expect("the temp SQLite store opens");
+            let s: SqliteStore<i32, ()> =
+                SqliteStore::open_text(p, Duration::from_secs(60), TEST_TAG)
+                    .await
+                    .expect("the temp SQLite store opens");
             let displaced = handle_i32(1);
             assert!(matches!(
                 s.set(SID, Arc::clone(&displaced)).await,
@@ -2930,9 +3177,10 @@ mod tests {
             assert!(!s.holds(SID, &displaced));
         }
         {
-            let s: SqliteStore<i32, ()> = SqliteStore::new(p, Duration::from_secs(60), TEST_TAG)
-                .await
-                .expect("the temp SQLite store reopens");
+            let s: SqliteStore<i32, ()> =
+                SqliteStore::open_text(p, Duration::from_secs(60), TEST_TAG)
+                    .await
+                    .expect("the temp SQLite store reopens");
             assert_eq!(
                 restored_i32(&s, SID).await,
                 Some(2),
@@ -3012,7 +3260,7 @@ mod tests {
     async fn postgres_store_refusal_log_is_credential_free() {
         let url = "postgres://admin:s3cr3t-pw@db.internal/prod?sslmode=s3cr3t-pw";
         let opened: Result<PostgresStore<i32, ()>, _> =
-            PostgresStore::new(url, Duration::from_secs(60), TEST_TAG).await;
+            PostgresStore::open_text(url, Duration::from_secs(60), TEST_TAG).await;
         let refused = opened.err();
         assert!(refused.is_some(), "an invalid sslmode must be refused");
         if let Some(refused) = refused {
@@ -3027,7 +3275,7 @@ mod tests {
     async fn sqlite_store_refusal_log_is_credential_free() {
         let path = "/nonexistent-admin-s3cr3t-pw/sessions.db";
         let opened: Result<SqliteStore<i32, ()>, _> =
-            SqliteStore::new(path, Duration::from_secs(60), TEST_TAG).await;
+            SqliteStore::open_text(path, Duration::from_secs(60), TEST_TAG).await;
         let refused = opened.err();
         assert!(
             refused.is_some(),
@@ -3039,13 +3287,13 @@ mod tests {
         }
     }
 
-    /// Prove the refusal: a PostgreSQL store given a SQLite URL refuses
-    /// startup naming the store settings that fix it, never the build's
-    /// manifest (rebuilding does not change the store's backend) and never
-    /// the URL.
+    /// Prove the refusal: a PostgreSQL request given a SQLite URL refuses
+    /// startup at parse, naming the store settings that fix it, never the
+    /// build's manifest (rebuilding does not change the store's backend) and
+    /// never the URL.
     #[cfg(feature = "db")]
     #[tokio::test]
-    async fn postgres_store_given_sqlite_url_names_the_store_fix() {
+    async fn postgres_request_given_sqlite_url_names_the_store_fix() {
         let refused = choose_store::<i32, ()>(
             "postgres",
             "sqlite://s3cr3t.db?mode=rwc",
@@ -3057,9 +3305,9 @@ mod tests {
         assert!(
             matches!(
                 refused,
-                Some(StoreConfigError::Refused {
+                Some(StoreConfigError::Path {
                     backend: "postgres",
-                    ..
+                    cause: StorePathRefusal::NotPostgres,
                 })
             ),
             "{refused:?}"
@@ -3138,9 +3386,11 @@ mod tests {
                 assert!(
                     matches!(
                         refused,
-                        StoreConfigError::Refused {
+                        StoreConfigError::Location {
                             backend: "postgres",
-                            ..
+                            cause: StoreLocationRefusal::Connect(
+                                crate::db::DbConnectError::HostRefused(_)
+                            ),
                         }
                     ),
                     "{refused:?}"
@@ -3154,9 +3404,9 @@ mod tests {
         crate::system::locked_remove_var("IPE_HTTP_DENY_PRIVATE");
     }
 
-    /// A PostgreSQL store whose URL names a remote host under an `sslmode`
-    /// that does not verify the server fails startup, whatever the dial
-    /// policy, instead of degrading to in-memory sessions.
+    /// A PostgreSQL request whose URL names a remote host under an `sslmode`
+    /// that does not verify the server fails startup at parse, whatever the
+    /// dial policy, instead of degrading to in-memory sessions.
     #[cfg(feature = "db")]
     #[tokio::test]
     async fn postgres_store_with_unverified_remote_tls_refuses_startup() {
@@ -3177,9 +3427,11 @@ mod tests {
             assert!(
                 matches!(
                     refused,
-                    Some(StoreConfigError::Refused {
+                    Some(StoreConfigError::Path {
                         backend: "postgres",
-                        ..
+                        cause: StorePathRefusal::PostgresUrl(
+                            crate::db::DbConnectError::UnverifiedTls { .. }
+                        ),
                     })
                 ),
                 "{url:?} must refuse startup: {refused:?}"
@@ -3298,7 +3550,7 @@ mod tests {
     async fn redis_store_refusal_log_is_credential_free() {
         let url = "redis://admin:s3cr3t-pw@127.0.0.1:1/";
         let opened: Result<RedisStore<i32, ()>, _> =
-            RedisStore::new(url, Duration::from_secs(60), TEST_TAG).await;
+            RedisStore::open_text(url, Duration::from_secs(60), TEST_TAG).await;
         let refused = opened.err();
         assert!(refused.is_some(), "a closed port must be refused");
         if let Some(refused) = refused {
@@ -3315,7 +3567,7 @@ mod tests {
             .join(format!("ipetest_owned_{}.db", std::process::id()));
         let p = path.to_str().expect("the temp path is UTF-8");
         let _ = std::fs::remove_file(p);
-        let s: SqliteStore<i32, ()> = SqliteStore::new(p, Duration::from_secs(60), TEST_TAG)
+        let s: SqliteStore<i32, ()> = SqliteStore::open_text(p, Duration::from_secs(60), TEST_TAG)
             .await
             .expect("the store opens");
         assert!(
@@ -3338,18 +3590,20 @@ mod tests {
         let p = path.to_str().unwrap();
         let _ = std::fs::remove_file(p);
         {
-            let s: SqliteStore<i32, ()> = SqliteStore::new(p, Duration::from_secs(60), TEST_TAG)
-                .await
-                .unwrap();
+            let s: SqliteStore<i32, ()> =
+                SqliteStore::open_text(p, Duration::from_secs(60), TEST_TAG)
+                    .await
+                    .unwrap();
             assert!(matches!(s.set(SID, handle_i32(42)).await, Installed::Held));
             // same-process get is a Web cache hit
             assert!(s.get(SID).await.is_some());
         }
         {
             // "restart": new store, empty mem-cache → decodes the checkpoint
-            let s: SqliteStore<i32, ()> = SqliteStore::new(p, Duration::from_secs(60), TEST_TAG)
-                .await
-                .unwrap();
+            let s: SqliteStore<i32, ()> =
+                SqliteStore::open_text(p, Duration::from_secs(60), TEST_TAG)
+                    .await
+                    .unwrap();
             assert_eq!(
                 restored_i32(&s, SID).await,
                 Some(42),
@@ -3370,16 +3624,18 @@ mod tests {
         let p = path.to_str().unwrap();
         let _ = std::fs::remove_file(p);
         {
-            let s: SqliteStore<i32, ()> = SqliteStore::new(p, Duration::from_secs(60), [0xAA; 32])
-                .await
-                .unwrap();
+            let s: SqliteStore<i32, ()> =
+                SqliteStore::open_text(p, Duration::from_secs(60), [0xAA; 32])
+                    .await
+                    .unwrap();
             assert!(matches!(s.set(SID, handle_i32(42)).await, Installed::Held));
         }
         {
             // "redeploy with a changed Model": same file, different tag.
-            let s: SqliteStore<i32, ()> = SqliteStore::new(p, Duration::from_secs(60), [0xBB; 32])
-                .await
-                .unwrap();
+            let s: SqliteStore<i32, ()> =
+                SqliteStore::open_text(p, Duration::from_secs(60), [0xBB; 32])
+                    .await
+                    .unwrap();
             assert!(
                 restored_i32(&s, SID).await.is_none(),
                 "a foreign-schema checkpoint must be rejected before deserialize"
@@ -3398,15 +3654,17 @@ mod tests {
         let p = path.to_str().unwrap();
         let _ = std::fs::remove_file(p);
         {
-            let s: SqliteStore<i32, ()> = SqliteStore::new(p, Duration::from_secs(60), [0xAA; 32])
-                .await
-                .unwrap();
+            let s: SqliteStore<i32, ()> =
+                SqliteStore::open_text(p, Duration::from_secs(60), [0xAA; 32])
+                    .await
+                    .unwrap();
             assert!(matches!(s.set(SID, handle_i32(42)).await, Installed::Held));
         }
         {
-            let s: SqliteStore<i32, ()> = SqliteStore::new(p, Duration::from_secs(60), [0xAA; 32])
-                .await
-                .unwrap();
+            let s: SqliteStore<i32, ()> =
+                SqliteStore::open_text(p, Duration::from_secs(60), [0xAA; 32])
+                    .await
+                    .unwrap();
             assert_eq!(
                 restored_i32(&s, SID).await,
                 Some(42),
@@ -3426,7 +3684,7 @@ mod tests {
         let sid = test_sid(1);
         {
             let s: PostgresStore<i32, ()> =
-                PostgresStore::new(&url, Duration::from_secs(60), [0xAA; 32])
+                PostgresStore::open_text(&url, Duration::from_secs(60), [0xAA; 32])
                     .await
                     .unwrap();
             assert!(matches!(s.delete(&sid).await, Deleted::Removed));
@@ -3434,7 +3692,7 @@ mod tests {
         }
         {
             let s: PostgresStore<i32, ()> =
-                PostgresStore::new(&url, Duration::from_secs(60), [0xBB; 32])
+                PostgresStore::open_text(&url, Duration::from_secs(60), [0xBB; 32])
                     .await
                     .unwrap();
             assert!(
@@ -3455,16 +3713,18 @@ mod tests {
         };
         let sid = test_sid(2);
         {
-            let s: RedisStore<i32, ()> = RedisStore::new(&url, Duration::from_secs(60), [0xAA; 32])
-                .await
-                .unwrap();
+            let s: RedisStore<i32, ()> =
+                RedisStore::open_text(&url, Duration::from_secs(60), [0xAA; 32])
+                    .await
+                    .unwrap();
             assert!(matches!(s.delete(&sid).await, Deleted::Removed));
             assert!(matches!(s.set(&sid, handle_i32(9)).await, Installed::Held));
         }
         {
-            let s: RedisStore<i32, ()> = RedisStore::new(&url, Duration::from_secs(60), [0xBB; 32])
-                .await
-                .unwrap();
+            let s: RedisStore<i32, ()> =
+                RedisStore::open_text(&url, Duration::from_secs(60), [0xBB; 32])
+                    .await
+                    .unwrap();
             assert!(
                 restored_i32(&s, &sid).await.is_none(),
                 "a foreign-schema checkpoint must be rejected before deserialize"
@@ -3491,7 +3751,7 @@ mod tests {
         let sid = test_sid(3);
         {
             let s: PostgresStore<i32, ()> =
-                PostgresStore::new(&url, Duration::from_secs(60), TEST_TAG)
+                PostgresStore::open_text(&url, Duration::from_secs(60), TEST_TAG)
                     .await
                     .unwrap();
             assert!(matches!(s.delete(&sid).await, Deleted::Removed));
@@ -3500,7 +3760,7 @@ mod tests {
         }
         {
             let s: PostgresStore<i32, ()> =
-                PostgresStore::new(&url, Duration::from_secs(60), TEST_TAG)
+                PostgresStore::open_text(&url, Duration::from_secs(60), TEST_TAG)
                     .await
                     .unwrap();
             assert_eq!(
@@ -3521,17 +3781,19 @@ mod tests {
         };
         let sid = test_sid(4);
         {
-            let s: RedisStore<i32, ()> = RedisStore::new(&url, Duration::from_secs(60), TEST_TAG)
-                .await
-                .unwrap();
+            let s: RedisStore<i32, ()> =
+                RedisStore::open_text(&url, Duration::from_secs(60), TEST_TAG)
+                    .await
+                    .unwrap();
             assert!(matches!(s.delete(&sid).await, Deleted::Removed));
             assert!(matches!(s.set(&sid, handle_i32(9)).await, Installed::Held));
             assert!(s.get(&sid).await.is_some());
         }
         {
-            let s: RedisStore<i32, ()> = RedisStore::new(&url, Duration::from_secs(60), TEST_TAG)
-                .await
-                .unwrap();
+            let s: RedisStore<i32, ()> =
+                RedisStore::open_text(&url, Duration::from_secs(60), TEST_TAG)
+                    .await
+                    .unwrap();
             assert_eq!(
                 restored_i32(&s, &sid).await,
                 Some(9),
@@ -3564,7 +3826,7 @@ mod tests {
             .join(format!("ipetest_webs_{}.db", std::process::id()));
         let p = path.to_str().unwrap();
         let _ = std::fs::remove_file(p);
-        let s: SqliteStore<i32, ()> = SqliteStore::new(p, Duration::from_secs(60), TEST_TAG)
+        let s: SqliteStore<i32, ()> = SqliteStore::open_text(p, Duration::from_secs(60), TEST_TAG)
             .await
             .unwrap();
         // Cross-replica cold row: valid framed blob, but no mem_cache entry.
@@ -3609,9 +3871,10 @@ mod tests {
         let _ = std::fs::remove_file(p);
         let model: i32 = 42;
         {
-            let s: SqliteStore<i32, ()> = SqliteStore::new(p, Duration::from_secs(60), TEST_TAG)
-                .await
-                .unwrap();
+            let s: SqliteStore<i32, ()> =
+                SqliteStore::open_text(p, Duration::from_secs(60), TEST_TAG)
+                    .await
+                    .unwrap();
             assert!(matches!(
                 s.set(SID, handle_i32(model)).await,
                 Installed::Held
@@ -3634,9 +3897,10 @@ mod tests {
             assert_eq!(framed.get(..32).unwrap(), TEST_TAG);
         }
         {
-            let s: SqliteStore<i32, ()> = SqliteStore::new(p, Duration::from_secs(60), TEST_TAG)
-                .await
-                .unwrap();
+            let s: SqliteStore<i32, ()> =
+                SqliteStore::open_text(p, Duration::from_secs(60), TEST_TAG)
+                    .await
+                    .unwrap();
             assert_eq!(
                 restored_i32(&s, SID).await,
                 Some(42),
@@ -3657,7 +3921,7 @@ mod tests {
             .join(format!("ipetest_garbage_{}.db", std::process::id()));
         let p = path.to_str().unwrap();
         let _ = std::fs::remove_file(p);
-        let s: SqliteStore<i32, ()> = SqliteStore::new(p, Duration::from_secs(60), TEST_TAG)
+        let s: SqliteStore<i32, ()> = SqliteStore::open_text(p, Duration::from_secs(60), TEST_TAG)
             .await
             .unwrap();
         sqlx::query(
@@ -3689,7 +3953,7 @@ mod tests {
         let old_sid = test_sid(6);
         {
             let s: PostgresStore<i32, ()> =
-                PostgresStore::new(&url, Duration::from_secs(60), TEST_TAG)
+                PostgresStore::open_text(&url, Duration::from_secs(60), TEST_TAG)
                     .await
                     .unwrap();
             assert!(matches!(s.delete(&sid).await, Deleted::Removed));
@@ -3709,7 +3973,7 @@ mod tests {
         }
         {
             let s: PostgresStore<i32, ()> =
-                PostgresStore::new(&url, Duration::from_secs(60), TEST_TAG)
+                PostgresStore::open_text(&url, Duration::from_secs(60), TEST_TAG)
                     .await
                     .unwrap();
             assert_eq!(
@@ -3734,9 +3998,10 @@ mod tests {
         let sid = test_sid(7);
         let old_sid = test_sid(8);
         {
-            let s: RedisStore<i32, ()> = RedisStore::new(&url, Duration::from_secs(60), TEST_TAG)
-                .await
-                .unwrap();
+            let s: RedisStore<i32, ()> =
+                RedisStore::open_text(&url, Duration::from_secs(60), TEST_TAG)
+                    .await
+                    .unwrap();
             assert!(matches!(s.delete(&sid).await, Deleted::Removed));
             assert!(matches!(s.delete(&old_sid).await, Deleted::Removed));
             assert!(matches!(s.set(&sid, handle_i32(9)).await, Installed::Held));
@@ -3753,9 +4018,10 @@ mod tests {
                 .unwrap();
         }
         {
-            let s: RedisStore<i32, ()> = RedisStore::new(&url, Duration::from_secs(60), TEST_TAG)
-                .await
-                .unwrap();
+            let s: RedisStore<i32, ()> =
+                RedisStore::open_text(&url, Duration::from_secs(60), TEST_TAG)
+                    .await
+                    .unwrap();
             assert_eq!(
                 restored_i32(&s, &sid).await,
                 Some(9),
@@ -3776,9 +4042,10 @@ mod tests {
         };
         let cold_sid = format!("pgtest_cold_{}", std::process::id());
         let web_sid = format!("pgtest_web_{}", std::process::id());
-        let s: PostgresStore<i32, ()> = PostgresStore::new(&url, Duration::from_secs(60), TEST_TAG)
-            .await
-            .unwrap();
+        let s: PostgresStore<i32, ()> =
+            PostgresStore::open_text(&url, Duration::from_secs(60), TEST_TAG)
+                .await
+                .unwrap();
         assert!(matches!(s.delete(&cold_sid).await, Deleted::Removed));
         assert!(matches!(s.delete(&web_sid).await, Deleted::Removed));
         sqlx::query(
@@ -3810,7 +4077,7 @@ mod tests {
         };
         let cold_sid = format!("redistest_cold_{}", std::process::id());
         let web_sid = format!("redistest_web_{}", std::process::id());
-        let s: RedisStore<i32, ()> = RedisStore::new(&url, Duration::from_secs(60), TEST_TAG)
+        let s: RedisStore<i32, ()> = RedisStore::open_text(&url, Duration::from_secs(60), TEST_TAG)
             .await
             .unwrap();
         assert!(matches!(s.delete(&cold_sid).await, Deleted::Removed));
@@ -4565,6 +4832,203 @@ mod tests {
         }
     }
 
+    /// The backend a parsed request opens; an exhaustive match, so a new
+    /// request variant cannot be left out of the tests that enumerate them.
+    const fn request_backend(request: &StoreRequest) -> StoreBackend {
+        match request {
+            StoreRequest::Memory => StoreBackend::Memory,
+            StoreRequest::File(_) => StoreBackend::File,
+            #[cfg(feature = "db")]
+            StoreRequest::Sqlite(_) => StoreBackend::Sqlite,
+            #[cfg(feature = "db")]
+            StoreRequest::Postgres(_) => StoreBackend::Postgres,
+            #[cfg(feature = "redis_store")]
+            StoreRequest::Redis(_) => StoreBackend::Redis,
+        }
+    }
+
+    /// The backends this build opens from `IPE_WEB_STORE_PATH`.
+    fn path_backends() -> Vec<&'static str> {
+        STORE_KINDS
+            .iter()
+            .copied()
+            .filter(|kind| {
+                StoreBackend::parse(kind).is_ok_and(|backend| backend != StoreBackend::Memory)
+            })
+            .collect()
+    }
+
+    /// `memory` never reads `IPE_WEB_STORE_PATH`, whatever it holds.
+    #[test]
+    fn store_request_memory_ignores_any_path() {
+        for path in ["", "   ", "\u{0}x", "postgres://u:pw@h/d"] {
+            assert!(
+                matches!(
+                    StoreRequest::parse("memory", path),
+                    Ok(StoreRequest::Memory)
+                ),
+                "{path:?}"
+            );
+        }
+    }
+
+    /// Prove the refusal: every path backend refuses an empty path as missing
+    /// and a path with leading or trailing whitespace as such, never trimming
+    /// it into another location; a blank path is whitespace, not missing.
+    #[test]
+    fn store_request_refuses_missing_and_whitespace() {
+        let refusal = |kind: &str, path: &str| {
+            StoreRequest::parse(kind, path)
+                .err()
+                .and_then(|refused| match refused {
+                    StoreConfigError::Path { cause, .. } => Some(cause),
+                    StoreConfigError::UnknownBackend { .. }
+                    | StoreConfigError::FeatureAbsent { .. }
+                    | StoreConfigError::Location { .. } => None,
+                })
+        };
+        let backends = path_backends();
+        assert!(backends.contains(&"file"), "{backends:?}");
+        for kind in backends {
+            assert_eq!(refusal(kind, ""), Some(StorePathRefusal::Missing), "{kind}");
+            for path in [" a", "a ", "\t", "   ", "a\n"] {
+                assert_eq!(
+                    refusal(kind, path),
+                    Some(StorePathRefusal::SurroundingWhitespace),
+                    "{kind} {path:?}"
+                );
+            }
+        }
+    }
+
+    /// Prove the refusal: a file-backed request refuses a path that names no
+    /// local file, with the location grammar's own reason.
+    #[test]
+    fn store_request_file_location_refusals() {
+        use crate::path_core::{LOCAL_FILE_NAME_MAX, LocalFileRefusal};
+        let long = format!("{}.db", "a".repeat(LOCAL_FILE_NAME_MAX));
+        let cases = [
+            ("dir/", LocalFileRefusal::NoFileName),
+            ("a:b", LocalFileRefusal::Colon),
+            ("\\\\srv\\share\\x", LocalFileRefusal::NetworkPath),
+            ("//srv/share/x", LocalFileRefusal::NetworkPath),
+            (long.as_str(), LocalFileRefusal::TooLong { len: long.len() }),
+        ];
+        let mut kinds = vec!["file"];
+        if cfg!(feature = "db") {
+            kinds.push("sqlite");
+        }
+        for kind in kinds {
+            for (path, want) in &cases {
+                assert_eq!(
+                    StoreRequest::parse(kind, path).err(),
+                    Some(StoreConfigError::Path {
+                        backend: kind,
+                        cause: StorePathRefusal::Location(*want),
+                    }),
+                    "{kind} {path:?}"
+                );
+            }
+        }
+    }
+
+    /// The startup line naming the chosen store never names its location:
+    /// every request this build parses, built from sentinel-bearing paths
+    /// and URLs, logs a line without the sentinel.
+    #[test]
+    fn store_chosen_message_names_no_path() {
+        const SENTINEL: &str = "SENTINEL-7f3a";
+        let mut chosen = Vec::new();
+        for &kind in STORE_KINDS {
+            let path = match kind {
+                "postgres" => format!("postgres://u:{SENTINEL}@h/d"),
+                "redis" => format!("redis://u:{SENTINEL}@h/0"),
+                _ => format!("/{SENTINEL}/x.db"),
+            };
+            match StoreRequest::parse(kind, &path) {
+                Ok(request) => {
+                    assert_eq!(request_backend(&request).kind(), kind);
+                    let line = store_chosen_message(&request);
+                    assert!(!line.contains(SENTINEL), "{kind}: {line}");
+                    assert!(line.ends_with(kind), "{kind}: {line}");
+                    chosen.push(kind);
+                }
+                Err(refused) => assert!(
+                    matches!(refused, StoreConfigError::FeatureAbsent { .. }),
+                    "{kind}: {refused:?}"
+                ),
+            }
+        }
+        assert!(
+            chosen.contains(&"memory") && chosen.contains(&"file"),
+            "{chosen:?}"
+        );
+        assert!(!memory_store_message(Duration::from_secs(60)).contains(SENTINEL));
+    }
+
+    /// The name of a path refusal's variant; an exhaustive match, so a new
+    /// variant cannot be left out of the credential sweep.
+    const fn path_refusal_name(cause: &StorePathRefusal) -> &'static str {
+        match cause {
+            StorePathRefusal::Missing => "missing",
+            StorePathRefusal::SurroundingWhitespace => "whitespace",
+            StorePathRefusal::Location(_) => "location",
+            #[cfg(feature = "db")]
+            StorePathRefusal::NotPostgres => "not-postgres",
+            #[cfg(feature = "db")]
+            StorePathRefusal::PostgresUrl(_) => "postgres-url",
+            #[cfg(feature = "redis_store")]
+            StorePathRefusal::RedisUrl => "redis-url",
+        }
+    }
+
+    /// Prove the refusal: every path refusal this build can raise, driven by
+    /// a sentinel-bearing value, renders without the sentinel, raw and
+    /// scrubbed alike.
+    #[test]
+    fn store_refusals_are_credential_free() {
+        const SENTINEL: &str = "SENTINEL-7f3a";
+        let mut cases = vec![
+            ("file", String::new()),
+            ("file", format!(" {SENTINEL}")),
+            ("file", format!("{SENTINEL}:x")),
+        ];
+        if cfg!(feature = "db") {
+            cases.push(("postgres", format!("sqlite://{SENTINEL}.db")));
+            cases.push((
+                "postgres",
+                format!("postgres://u:{SENTINEL}@db.example/d?sslmode=require"),
+            ));
+        }
+        if cfg!(feature = "redis_store") {
+            cases.push(("redis", format!("nope://u:{SENTINEL}@h")));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for (kind, path) in &cases {
+            let refused = StoreRequest::parse(kind, path).err();
+            let Some(StoreConfigError::Path { cause, .. }) = &refused else {
+                assert!(refused.is_some(), "{kind} {path:?} parsed");
+                continue;
+            };
+            seen.insert(path_refusal_name(cause));
+            let Some(refused) = refused else { return };
+            let raw = crate::system::refusal_text(&refused);
+            let scrubbed = crate::system::ScrubbedLine::of_refusal(&refused).to_string();
+            for shown in [raw, scrubbed] {
+                assert!(!shown.contains(SENTINEL), "{kind}: {shown}");
+            }
+        }
+        let mut want = vec!["location", "missing", "whitespace"];
+        if cfg!(feature = "db") {
+            want.extend(["not-postgres", "postgres-url"]);
+        }
+        if cfg!(feature = "redis_store") {
+            want.push("redis-url");
+        }
+        want.sort_unstable();
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), want);
+    }
+
     /// Both directions of the agreement `STORE_KINDS` and [`StoreBackend::parse`]
     /// must keep: every listed spelling parses to a backend (or, lacking the
     /// feature, is named `FeatureAbsent`, never `UnknownBackend`); every
@@ -4575,12 +5039,22 @@ mod tests {
     #[cfg(feature = "web")]
     #[test]
     fn store_kinds_and_backend_parse_agree() {
-        const EXPECTED: [StoreBackend; 5] = [
-            StoreBackend::Memory,
-            StoreBackend::File,
-            StoreBackend::Sqlite,
-            StoreBackend::Postgres,
-            StoreBackend::Redis,
+        // `None` is a backend this build was compiled without.
+        const EXPECTED: [Option<StoreBackend>; 5] = [
+            Some(StoreBackend::Memory),
+            Some(StoreBackend::File),
+            #[cfg(feature = "db")]
+            Some(StoreBackend::Sqlite),
+            #[cfg(not(feature = "db"))]
+            None,
+            #[cfg(feature = "db")]
+            Some(StoreBackend::Postgres),
+            #[cfg(not(feature = "db"))]
+            None,
+            #[cfg(feature = "redis_store")]
+            Some(StoreBackend::Redis),
+            #[cfg(not(feature = "redis_store"))]
+            None,
         ];
         assert_eq!(
             STORE_KINDS.len(),
@@ -4589,10 +5063,16 @@ mod tests {
         );
         for (&kind, &want) in STORE_KINDS.iter().zip(EXPECTED.iter()) {
             let got = StoreBackend::parse(kind);
-            let agrees = got == Ok(want)
-                || matches!(&got, Err(StoreConfigError::FeatureAbsent { backend, .. }) if *backend == kind);
-            assert!(agrees, "{kind} parsed to {got:?}, want {want:?}");
-            assert_eq!(want.kind(), kind, "{want:?} spells another kind");
+            match want {
+                Some(want) => {
+                    assert_eq!(got, Ok(want), "{kind}");
+                    assert_eq!(want.kind(), kind, "{want:?} spells another kind");
+                }
+                None => assert!(
+                    matches!(&got, Err(StoreConfigError::FeatureAbsent { backend, .. }) if *backend == kind),
+                    "{kind} parsed to {got:?}, want FeatureAbsent"
+                ),
+            }
         }
         assert!(
             matches!(
@@ -4621,7 +5101,10 @@ mod tests {
             }
             assert_eq!(
                 refused,
-                Some(StoreConfigError::PathMissing { backend: kind }),
+                Some(StoreConfigError::Path {
+                    backend: kind,
+                    cause: StorePathRefusal::Missing,
+                }),
                 "{kind}"
             );
             let msg = refused
@@ -5034,7 +5517,7 @@ mod tests {
         let _ = std::fs::remove_file(p);
         {
             let s: SqliteStore<OldModel, ()> =
-                SqliteStore::new(p, Duration::from_secs(60), OLD_TAG)
+                SqliteStore::open_text(p, Duration::from_secs(60), OLD_TAG)
                     .await
                     .unwrap();
             assert!(matches!(
@@ -5051,7 +5534,7 @@ mod tests {
         }
         {
             let s: SqliteStore<NewModel, ()> =
-                SqliteStore::new(p, Duration::from_secs(60), NEW_TAG)
+                SqliteStore::open_text(p, Duration::from_secs(60), NEW_TAG)
                     .await
                     .unwrap();
             let init = || {
@@ -5089,7 +5572,7 @@ mod tests {
             );
             // A non-additive (retyped) change on the SAME durable row re-inits.
             let s2: SqliteStore<RetypedModel, ()> =
-                SqliteStore::new(p, Duration::from_secs(60), NEW_TAG)
+                SqliteStore::open_text(p, Duration::from_secs(60), NEW_TAG)
                     .await
                     .unwrap();
             let init2 = || {
@@ -5394,7 +5877,7 @@ mod tests {
             .join(format!("ipetest_claimsql_{}.db", std::process::id()));
         let p = path.to_str().unwrap();
         let _ = std::fs::remove_file(p);
-        let s: SqliteStore<i32, ()> = SqliteStore::new(p, Duration::from_secs(60), TEST_TAG)
+        let s: SqliteStore<i32, ()> = SqliteStore::open_text(p, Duration::from_secs(60), TEST_TAG)
             .await
             .unwrap();
         assert_rejoins_live(&s).await;
@@ -5409,9 +5892,10 @@ mod tests {
         let Ok(url) = crate::system::read_env_var("IPE_TEST_PG_URL") else {
             return;
         };
-        let s: PostgresStore<i32, ()> = PostgresStore::new(&url, Duration::from_secs(60), TEST_TAG)
-            .await
-            .unwrap();
+        let s: PostgresStore<i32, ()> =
+            PostgresStore::open_text(&url, Duration::from_secs(60), TEST_TAG)
+                .await
+                .unwrap();
         assert_rejoins_live(&s).await;
         assert!(matches!(s.delete(SID).await, Deleted::Removed));
     }
@@ -5424,7 +5908,7 @@ mod tests {
         let Ok(url) = crate::system::read_env_var("IPE_TEST_REDIS_URL") else {
             return;
         };
-        let s: RedisStore<i32, ()> = RedisStore::new(&url, Duration::from_secs(60), TEST_TAG)
+        let s: RedisStore<i32, ()> = RedisStore::open_text(&url, Duration::from_secs(60), TEST_TAG)
             .await
             .unwrap();
         assert_rejoins_live(&s).await;
@@ -5487,9 +5971,10 @@ mod tests {
         let p = path.to_str().unwrap();
         remove_sqlite(p);
         let bounded = tokio::time::timeout(Duration::from_secs(30), async {
-            let s: SqliteStore<i32, ()> = SqliteStore::new(p, Duration::from_secs(60), TEST_TAG)
-                .await
-                .unwrap();
+            let s: SqliteStore<i32, ()> =
+                SqliteStore::open_text(p, Duration::from_secs(60), TEST_TAG)
+                    .await
+                    .unwrap();
             s.pool.close().await;
             let h = handle_i32(1);
             let refused = s.set(SID, Arc::clone(&h)).await;
@@ -5519,9 +6004,10 @@ mod tests {
         let p = path.to_str().unwrap();
         remove_sqlite(p);
         let bounded = tokio::time::timeout(Duration::from_secs(30), async {
-            let s: SqliteStore<i32, ()> = SqliteStore::new(p, Duration::from_secs(60), TEST_TAG)
-                .await
-                .unwrap();
+            let s: SqliteStore<i32, ()> =
+                SqliteStore::open_text(p, Duration::from_secs(60), TEST_TAG)
+                    .await
+                    .unwrap();
             let h = handle_i32(1);
             assert!(matches!(s.set(SID, Arc::clone(&h)).await, Installed::Held));
             s.pool.close().await;
@@ -5551,9 +6037,10 @@ mod tests {
         let p = path.to_str().unwrap();
         remove_sqlite(p);
         let bounded = tokio::time::timeout(Duration::from_secs(30), async {
-            let s: SqliteStore<i32, ()> = SqliteStore::new(p, Duration::from_secs(60), TEST_TAG)
-                .await
-                .unwrap();
+            let s: SqliteStore<i32, ()> =
+                SqliteStore::open_text(p, Duration::from_secs(60), TEST_TAG)
+                    .await
+                    .unwrap();
             let h = handle_i32(1);
             assert!(matches!(s.set(SID, Arc::clone(&h)).await, Installed::Held));
             sqlite_exec(&s, "DROP TABLE ipe_sessions").await;
@@ -5591,9 +6078,10 @@ mod tests {
         let p = path.to_str().unwrap();
         remove_sqlite(p);
         let bounded = tokio::time::timeout(Duration::from_secs(30), async {
-            let s: SqliteStore<i32, ()> = SqliteStore::new(p, Duration::from_secs(60), TEST_TAG)
-                .await
-                .unwrap();
+            let s: SqliteStore<i32, ()> =
+                SqliteStore::open_text(p, Duration::from_secs(60), TEST_TAG)
+                    .await
+                    .unwrap();
             assert!(matches!(s.set(SID, handle_i32(7)).await, Installed::Held));
             sqlite_exec(&s, HOLD_ROWS).await;
             let deleted = s.delete(SID).await;
@@ -5626,9 +6114,10 @@ mod tests {
         let p = path.to_str().unwrap();
         remove_sqlite(p);
         let bounded = tokio::time::timeout(Duration::from_secs(30), async {
-            let s: SqliteStore<i32, ()> = SqliteStore::new(p, Duration::from_secs(60), TEST_TAG)
-                .await
-                .unwrap();
+            let s: SqliteStore<i32, ()> =
+                SqliteStore::open_text(p, Duration::from_secs(60), TEST_TAG)
+                    .await
+                    .unwrap();
             assert!(matches!(s.set(SID, handle_i32(7)).await, Installed::Held));
             let side = sqlx::SqlitePool::connect(&format!("sqlite:{p}"))
                 .await
@@ -5681,9 +6170,10 @@ mod tests {
         let p = path.to_str().unwrap();
         remove_sqlite(p);
         let bounded = tokio::time::timeout(Duration::from_secs(30), async {
-            let s: SqliteStore<i32, ()> = SqliteStore::new(p, Duration::from_secs(60), TEST_TAG)
-                .await
-                .unwrap();
+            let s: SqliteStore<i32, ()> =
+                SqliteStore::open_text(p, Duration::from_secs(60), TEST_TAG)
+                    .await
+                    .unwrap();
             assert!(matches!(s.set(SID, handle_i32(7)).await, Installed::Held));
             sqlite_exec(&s, HOLD_ROWS).await;
             assert!(matches!(s.delete(SID).await, Deleted::Pending(_)));
@@ -5697,7 +6187,7 @@ mod tests {
             );
             assert_eq!(sqlite_rows(&s, SID).await, 0);
             let other: SqliteStore<i32, ()> =
-                SqliteStore::new(p, Duration::from_secs(60), TEST_TAG)
+                SqliteStore::open_text(p, Duration::from_secs(60), TEST_TAG)
                     .await
                     .unwrap();
             assert_eq!(restored_i32(&other, SID).await, None);
@@ -5755,9 +6245,10 @@ mod tests {
         let p = path.to_str().unwrap();
         remove_sqlite(p);
         let bounded = tokio::time::timeout(Duration::from_secs(30), async {
-            let s: SqliteStore<i32, ()> = SqliteStore::new(p, Duration::from_secs(60), TEST_TAG)
-                .await
-                .unwrap();
+            let s: SqliteStore<i32, ()> =
+                SqliteStore::open_text(p, Duration::from_secs(60), TEST_TAG)
+                    .await
+                    .unwrap();
             let now = now_secs();
             for (sid, seen) in [(COLD_SID, now - 61), (OLD_SID, now - 50)] {
                 sqlx::query(
@@ -5861,7 +6352,7 @@ mod tests {
 
             let db = dir.join("sessions.db");
             let sqlite: SqliteStore<Unserializable, ()> =
-                SqliteStore::new(db.to_str().unwrap(), Duration::from_secs(60), TEST_TAG)
+                SqliteStore::open_text(db.to_str().unwrap(), Duration::from_secs(60), TEST_TAG)
                     .await
                     .unwrap();
             let refused = sqlite.set(SID, handle_model(Unserializable)).await;
@@ -5975,7 +6466,7 @@ mod tests {
         });
         let bounded = tokio::time::timeout(Duration::from_secs(5), async {
             let s: RedisStore<i32, ()> =
-                RedisStore::new(&addr.to_string(), Duration::from_secs(60), TEST_TAG)
+                RedisStore::open_text(&addr.to_string(), Duration::from_secs(60), TEST_TAG)
                     .await
                     .unwrap();
             let h = handle_i32(1);

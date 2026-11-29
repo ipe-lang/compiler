@@ -4189,7 +4189,10 @@ impl DbUrl {
     /// # Errors
     ///
     /// [`DbConnectError::InvalidUrl`] when the sink re-check refuses `name`.
-    fn sqlite_file(name: &SqliteFileName, mode: FileMode) -> Result<Self, DbConnectError> {
+    pub(crate) fn sqlite_file(
+        name: &SqliteFileName,
+        mode: FileMode,
+    ) -> Result<Self, DbConnectError> {
         assert_sqlite_sink(name.as_str())?;
         let options = sqlx::sqlite::SqliteConnectOptions::new()
             .read_only(matches!(mode, FileMode::ReadExisting))

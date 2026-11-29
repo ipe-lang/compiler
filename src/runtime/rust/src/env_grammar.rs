@@ -45,6 +45,16 @@ pub enum Grammar {
     /// A value [`crate::scratch_core::JailAttestation::parse`] cannot read
     /// attests nothing, so it narrows trust rather than refusing startup.
     JailRoots,
+    /// Half of a pair another variable's parser reads, never refused alone.
+    ///
+    /// Whether a value is accepted depends on the partner's value, so only the
+    /// parser reading both judges it.
+    Paired {
+        /// The partner variable, whose value selects how this one is read.
+        by: &'static str,
+        /// The accepted form, as the phrase completing "`NAME` must be …".
+        rule: &'static str,
+    },
 }
 
 impl Grammar {
@@ -68,6 +78,7 @@ impl Grammar {
                 "a comma-separated list of at most {} decimal dev:ino pairs",
                 crate::scratch_core::JAIL_ATTESTATION_MAX_ROOTS
             ),
+            Self::Paired { rule, .. } => (*rule).to_owned(),
         }
     }
 
@@ -96,7 +107,7 @@ impl Grammar {
                     Err(EnvRefusal::Retired { name, use_instead })
                 }
             },
-            Self::JailRoots => Ok(()),
+            Self::JailRoots | Self::Paired { .. } => Ok(()),
         }
     }
 }

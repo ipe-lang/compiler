@@ -85,14 +85,23 @@ pub const WEB_STORE: ChoiceKey = ChoiceKey::new(
     },
 );
 
+/// The accepted form of [`WEB_STORE_PATH`], which the session store's parse
+/// enforces and every refusal of it cites.
+pub const STORE_PATH_RULE: &str = "the file path or connection URL of the IPE_WEB_STORE \
+                                   backend, non-empty and without leading or trailing \
+                                   whitespace";
+
 /// The path or URL [`WEB_STORE`]'s `file`, `sqlite`, `postgres` or `redis`
 /// backend opens.
 ///
-/// A [`SecretKey`]: a `postgres` or `redis` URL may carry a password, and the
-/// registry cannot tell a path from such a URL, so no refusal ever shows the
-/// value and an explicitly-empty one is refused.
-pub const WEB_STORE_PATH: SecretKey = SecretKey::new(
+/// A [`SecretKey`]: a `postgres` or `redis` URL may carry a password, so no
+/// refusal ever shows the value. Paired with [`WEB_STORE`]: only the session
+/// store, which reads both, can tell whether a value is acceptable, so the
+/// registry never refuses it alone.
+pub const WEB_STORE_PATH: SecretKey = SecretKey::paired(
     "IPE_WEB_STORE_PATH",
+    WEB_STORE,
+    STORE_PATH_RULE,
     Doc {
         class: Class::Secret,
         feature: Feature::Web,
@@ -100,9 +109,9 @@ pub const WEB_STORE_PATH: SecretKey = SecretKey::new(
         subsystem: Subsystem::Web,
         purpose: "Filesystem path or connection URL the `file`, `sqlite`, `postgres` or \
                   `redis` session store `IPE_WEB_STORE` selects opens; ignored when \
-                  `IPE_WEB_STORE` is `memory`. Every other backend refuses startup while \
-                  it is unset or empty. A URL may carry a database password, so a \
-                  refusal never shows the value.",
+                  `IPE_WEB_STORE` is `memory`; every other backend refuses startup when \
+                  it is unset, empty, or has leading or trailing whitespace, or when it \
+                  does not parse for that backend. A refusal never shows the value.",
     },
 );
 
@@ -173,36 +182,32 @@ mod tests {
         }
     }
 
-    /// Prove the refusal: the store path may carry a database password, so a
-    /// refused value is never shown, not even a non-Unicode one, and an
-    /// explicitly-empty value refuses startup instead of reading as unset.
+    /// The registry never refuses the store path alone: whether a value is
+    /// acceptable depends on `IPE_WEB_STORE`, which only the session store's
+    /// parse reads beside it. An empty value included.
     #[test]
-    fn web_store_path_refusal_never_shows_the_value() {
+    fn registry_never_refuses_the_paired_store_path() {
         use std::env::VarError;
         let entry = WEB_STORE_PATH.entry();
         assert_eq!(entry.class(), Class::Secret);
-        let dsn = "postgres://app:hunter2@db.internal/app";
-        let refusal = entry.grammar().check(
-            entry.name(),
-            entry.class(),
-            Err(VarError::NotUnicode(std::ffi::OsString::from(dsn))),
-        );
-        let text = refusal.map_err(|r| r.to_string()).err().unwrap_or_default();
-        assert!(text.contains("IPE_WEB_STORE_PATH"), "{text}");
-        assert!(!text.contains("hunter2"), "{text}");
         assert!(
-            entry
-                .grammar()
-                .check(entry.name(), entry.class(), Ok(String::new()))
-                .is_err(),
-            "an empty store path must refuse"
+            matches!(entry.grammar(), crate::env_grammar::Grammar::Paired { by, .. } if by == WEB_STORE.name())
         );
-        for admitted in [Ok(dsn.to_owned()), Err(VarError::NotPresent)] {
+        let name = entry.name();
+        crate::system::locked_set_var(name, "");
+        let refusals = check_entries(&[entry]);
+        crate::system::locked_remove_var(name);
+        assert!(refusals.is_empty(), "{refusals:?}");
+        for raw in [
+            Ok(String::new()),
+            Ok(" padded ".to_owned()),
+            Ok("postgres://app:hunter2@db.internal/app".to_owned()),
+            Err(VarError::NotUnicode(std::ffi::OsString::from("x"))),
+            Err(VarError::NotPresent),
+        ] {
             assert!(
-                entry
-                    .grammar()
-                    .check(entry.name(), entry.class(), admitted)
-                    .is_ok()
+                entry.grammar().check(name, entry.class(), raw).is_ok(),
+                "a paired value is judged by the store, never the registry"
             );
         }
     }
