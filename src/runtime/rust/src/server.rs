@@ -3763,6 +3763,21 @@ impl ServedRouter {
         }
     }
 
+    /// This router with every response it answers carrying `label`, the
+    /// name request telemetry gives the route that served it.
+    #[cfg(feature = "web")]
+    pub(crate) fn labeled(self, label: crate::encoding::RouteLabel) -> Self {
+        let stamp =
+            tower::util::MapResponseLayer::new(move |mut resp: axum::response::Response| {
+                resp.extensions_mut().insert(label.clone());
+                resp
+            });
+        Self {
+            router: self.router.layer(stamp),
+            allow: self.allow,
+        }
+    }
+
     /// The served router, for a test that drives it below its own prefix.
     #[cfg(all(test, feature = "web"))]
     pub(crate) fn into_router(self) -> axum::Router {

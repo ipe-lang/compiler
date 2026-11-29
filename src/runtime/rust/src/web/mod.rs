@@ -2330,7 +2330,7 @@ fn reconcile_path<Model, Msg>(
     let key = match route_matched(path) {
         RouteLookup::Unrouted => return ReconcileOutcome::Unchanged,
         RouteLookup::Root => path.clone(),
-        RouteLookup::Page(canonical) => canonical.decoded().clone(),
+        RouteLookup::Page { canonical, .. } => canonical.decoded().clone(),
     };
     let enter_tx = entry
         .lock()
@@ -2648,7 +2648,9 @@ where
             return RouteLookup::single_page(path);
         }
         match route::resolve(&routes, path, &*render) {
-            route::Matched::Hit { canonical, .. } => RouteLookup::Page(canonical),
+            route::Matched::Hit {
+                canonical, label, ..
+            } => RouteLookup::Page { canonical, label },
             route::Matched::Miss => RouteLookup::Unrouted,
         }
     })
@@ -2726,8 +2728,12 @@ enum RouteLookup {
     Unrouted,
     /// The root of an app with no route table, its one page URL.
     Root,
-    /// A routed page, and the canonical path that page renders back to.
-    Page(route::RoutePath),
+    /// A routed page, the canonical path that page renders back to, and the
+    /// label of the route that built it.
+    Page {
+        canonical: route::RoutePath,
+        label: crate::encoding::RouteLabel,
+    },
 }
 
 #[cfg(feature = "web")]
@@ -2744,6 +2750,17 @@ impl RouteLookup {
     /// Is the path a page URL at all?
     fn is_routed(&self) -> bool {
         !matches!(self, Self::Unrouted)
+    }
+
+    /// The label a response to this lookup's request is recorded under: the
+    /// route's pattern, `/` for the one page of an app with no route table,
+    /// `<unrouted>` for a path that is no page URL.
+    fn label(&self) -> crate::encoding::RouteLabel {
+        match self {
+            Self::Unrouted => crate::encoding::RouteLabel::unrouted(),
+            Self::Root => crate::encoding::RouteLabel::root(),
+            Self::Page { label, .. } => label.clone(),
+        }
     }
 }
 
@@ -5093,7 +5110,8 @@ fn parse_mount_base(base: &str) -> Result<crate::encoding::MountBase, StartupRef
 
 /// The `/static` file service of a `Web` app over `dir`: one `/static`
 /// mount, so the listener's parse and the URI are re-based below the prefix
-/// as every `Server` mount re-bases them.
+/// as every `Server` mount re-bases them. Every response it serves, a file
+/// or a miss, carries the mount's label, `/static/*`.
 ///
 /// # Errors
 ///
@@ -5105,7 +5123,10 @@ fn web_static_mount(
 ) -> Result<crate::server::ServedRouter, StartupRefusal> {
     use crate::server::ServedRouter;
     let base = parse_mount_base(WEB_STATIC_PREFIX)?;
-    Ok(ServedRouter::nothing().below_mounts(vec![(base, ServedRouter::static_files(dir))]))
+    let label = crate::encoding::RouteLabel::mount(&base);
+    Ok(ServedRouter::nothing()
+        .below_mounts(vec![(base, ServedRouter::static_files(dir))])
+        .labeled(label))
 }
 
 /// The prefix a `Web` app's `[web] static` directory is served below.
@@ -5463,18 +5484,35 @@ mod handlers {
             crate::env_registry::security::security_posture().csrf_origin_check,
         )
         .cloned();
-        let mut resp = serve_page(state, method, uri, strict, admitted, headers).await;
+        // The page reads the listener's one URL parse; a request reaching it
+        // without that parse is refused, never parsed afresh. Every route
+        // resolver reads this path. Each response after the lookup carries
+        // the label of the route that served it, the one name request
+        // telemetry gives it.
+        let mut resp = match crate::server::strict_url(strict.as_deref()) {
+            Ok(strict) => {
+                let lookup = (state.route_matched)(strict.path());
+                let label = lookup.label();
+                let mut resp =
+                    serve_page(state, method, uri, strict, lookup, admitted, headers).await;
+                resp.extensions_mut().insert(label);
+                resp
+            }
+            Err(rejection) => rejection.status_and_reason().into_response(),
+        };
         mint_proof::vary_on_mint_inputs(resp.headers_mut());
         resp
     }
 
-    /// Serve a page whose frame verdicts read `page_host`, the authority the
-    /// host admission judged under the security posture.
+    /// Serve the page `lookup` resolved `strict`'s path to, whose frame
+    /// verdicts read `page_host`, the authority the host admission judged
+    /// under the security posture.
     async fn serve_page<Model, Msg, FInit, FUpdate, FView, FSubs>(
         State(st): State<WebState<Model, Msg, FInit, FUpdate, FView, FSubs>>,
         method: axum::http::Method,
         uri: axum::http::Uri,
-        strict: Option<axum::Extension<crate::server::StrictUrl>>,
+        strict: &crate::server::StrictUrl,
+        lookup: RouteLookup,
         page_host: Option<crate::inbound_authority::Authority>,
         headers: axum::http::HeaderMap,
     ) -> Response
@@ -5496,21 +5534,13 @@ mod handlers {
         FView: Fn(Model) -> Html<Msg> + Send + Sync + 'static,
         FSubs: Fn(Model) -> IpeSub<Msg> + Send + Sync + 'static,
     {
-        // The page reads the listener's one URL parse; a request reaching it
-        // without that parse is refused, never parsed afresh. Every route
-        // resolver below reads this path.
-        let strict = match crate::server::strict_url(strict.as_deref()) {
-            Ok(strict) => strict,
-            Err(rejection) => return rejection.status_and_reason().into_response(),
-        };
         let path = strict.path();
         let mount = Arc::clone(&st.mount);
-        let lookup = (st.route_matched)(path);
         // A routed page reached by a path other than the one it renders to (a
         // trailing `/`, an escape its route decodes, `007` for an `Int` `7`) is
         // redirected there before any session work, so a session only ever
         // enters canonical paths.
-        if let RouteLookup::Page(canonical) = &lookup
+        if let RouteLookup::Page { canonical, .. } = &lookup
             && (method == axum::http::Method::GET || method == axum::http::Method::HEAD)
         {
             let base = mount.base().encoded();
@@ -17019,6 +17049,229 @@ mod emitted_router_behavior_tests {
                 );
             }
         });
+    }
+
+    // ── Request telemetry names the route that served a request ──────────
+    //    The telemetry rings are process-global, so each test plants its own
+    //    sentinels and finds its own record before it checks they are absent.
+
+    /// The page a [`reset_routes`] path enters.
+    #[derive(Clone, Debug, PartialEq)]
+    enum ResetPage {
+        W1(String),
+        W5(String),
+    }
+
+    /// The route table the telemetry tests serve, one route per test so each
+    /// finds its own record by its label.
+    fn reset_routes() -> Vec<route::Route<ResetPage>> {
+        vec![
+            route::Route::new("/reset-w1/:token", |p| {
+                p.first().cloned().map(ResetPage::W1)
+            }),
+            route::Route::new("/reset-w5/:token", |p| {
+                p.first().cloned().map(ResetPage::W5)
+            }),
+        ]
+    }
+
+    /// The canonical path of a [`reset_routes`] page.
+    fn reset_render(page: &ResetPage) -> Result<route::RoutePath, route::RenderRefusal> {
+        match page {
+            ResetPage::W1(token) => {
+                route::render_route(&reset_routes(), 0, &[route::RenderArg::Text(token)])
+            }
+            ResetPage::W5(token) => {
+                route::render_route(&reset_routes(), 1, &[route::RenderArg::Text(token)])
+            }
+        }
+    }
+
+    /// The production router over [`reset_routes`], CSRF as the process sets it.
+    #[allow(clippy::expect_used)] // test helper: the test process sets no base path
+    fn make_reset_router() -> axum::Router {
+        let state = WebState {
+            route_matched: routed_lookup(Arc::new(reset_routes()), Arc::new(reset_render)),
+            ..make_state(Arc::new(Store::new(Duration::from_secs(60))))
+        };
+        build_web_router::<
+            Model,
+            Msg,
+            fn(WebReq) -> (Model, IpeCmd<Msg>),
+            fn(Msg, Model) -> (Model, IpeCmd<Msg>),
+            fn(Model) -> Html<Msg>,
+            fn(Model) -> IpeSub<Msg>,
+        >(state, false)
+        .map(crate::server::behind_listener)
+        .expect("the unset test base parses")
+    }
+
+    /// The status of `request` through `router`.
+    #[allow(clippy::expect_used)] // test helper — router failure is a test environment issue
+    async fn status_of(router: axum::Router, request: Request<Body>) -> StatusCode {
+        router
+            .oneshot(request)
+            .await
+            .expect("router responds")
+            .status()
+    }
+
+    /// A request of `method` to `uri` carrying `headers`.
+    #[allow(clippy::expect_used)] // test helper: every request here is well-formed
+    fn request(method: &str, uri: &str, headers: &[(&str, &str)]) -> Request<Body> {
+        let mut b = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            b = b.header(*name, *value);
+        }
+        b.body(Body::empty()).expect("build request")
+    }
+
+    /// The wall clock in the telemetry rings' milliseconds.
+    fn telemetry_now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    }
+
+    /// Whether the request log holds, at or after `since_ms`, the record
+    /// `{name} -> {status} (…)` and the span `name`.
+    fn recorded(since_ms: u64, name: &str, status: StatusCode) -> bool {
+        let head = format!("{name} -> {} (", status.as_u16());
+        let logged = crate::telemetry::recent_logs(usize::MAX)
+            .iter()
+            .any(|e| e.ts_ms >= since_ms && e.message.starts_with(&head));
+        let span = format!("\"name\":\"{name}\"");
+        logged && crate::telemetry::spans_json(usize::MAX).contains(&span)
+    }
+
+    /// Whether any request record, span or error names `sentinel`.
+    fn telemetry_names(sentinel: &str) -> bool {
+        crate::telemetry::recent_logs(usize::MAX)
+            .iter()
+            .chain(crate::telemetry::recent_errors(usize::MAX).iter())
+            .any(|e| e.message.contains(sentinel))
+            || crate::telemetry::spans_json(usize::MAX).contains(sentinel)
+    }
+
+    /// Prove the refusal: a routed page request is recorded under its route
+    /// pattern; neither its path nor its query reaches a log, span or error.
+    #[tokio::test]
+    async fn web_request_records_route_never_target() {
+        let since = telemetry_now_ms();
+        let status = status_of(
+            make_reset_router(),
+            request("GET", "/reset-w1/SECRET_W1?token=SECRET_W2", &[]),
+        )
+        .await;
+        assert!(
+            recorded(since, "GET /reset-w1/:token", status),
+            "no record of the routed GET"
+        );
+        for secret in ["SECRET_W1", "SECRET_W2"] {
+            assert!(!telemetry_names(secret), "{secret} recorded");
+        }
+    }
+
+    /// Prove the refusal: a path no route builds is recorded as
+    /// `<unrouted>`, never by its path.
+    #[tokio::test]
+    async fn web_unrouted_records_fixed_token() {
+        let since = telemetry_now_ms();
+        let status = status_of(
+            make_reset_router(),
+            request("GET", "/no/such/SECRET_W3", &[]),
+        )
+        .await;
+        assert!(
+            recorded(since, "GET <unrouted>", status),
+            "no record of the unrouted GET"
+        );
+        assert!(!telemetry_names("SECRET_W3"), "SECRET_W3 recorded");
+    }
+
+    /// Prove the refusal: a `/static` request, a hit and a miss, is recorded
+    /// under the mount, never by the file it names.
+    #[tokio::test]
+    #[allow(clippy::expect_used)] // test: fixture writes
+    async fn web_static_records_mount() {
+        let dir = crate::scratch_core::test_temp_root()
+            .join(format!("ipe-web-static-label-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp static dir");
+        std::fs::write(dir.join("SECRET_W4.txt"), "hi").expect("static fixture file");
+        let mount = web_static_mount(dir.clone()).expect("`/static` is a mount base");
+        let app = crate::server::behind_listener(
+            crate::server::RouteTable::new()
+                .nest_served("/static", mount)
+                .into_served(|router| {
+                    router.layer(axum::middleware::from_fn_with_state(
+                        Arc::new(MountContext::Root),
+                        observability::track,
+                    ))
+                }),
+        );
+        let since = telemetry_now_ms();
+        let hit = status_of(app.clone(), request("GET", "/static/SECRET_W4.txt", &[])).await;
+        let miss = status_of(app, request("GET", "/static/SECRET_W4-gone.txt", &[])).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(hit, StatusCode::OK);
+        assert_eq!(miss, StatusCode::NOT_FOUND);
+        assert!(
+            recorded(since, "GET /static/*", hit),
+            "no record of the hit"
+        );
+        assert!(
+            recorded(since, "GET /static/*", miss),
+            "no record of the miss"
+        );
+        assert!(!telemetry_names("SECRET_W4"), "SECRET_W4 recorded");
+    }
+
+    /// Prove the refusal: a request refused before routing, a foreign worker
+    /// fetch and a POST without its CSRF token, is recorded as `<unlabeled>`,
+    /// never by its path.
+    #[tokio::test]
+    async fn web_refused_before_route_records_unlabeled() {
+        let since = telemetry_now_ms();
+        let worker = status_of(
+            make_reset_router(),
+            request("GET", "/x/SECRET_W5", &[("service-worker", "script")]),
+        )
+        .await;
+        assert_eq!(worker, StatusCode::FORBIDDEN);
+        assert!(
+            recorded(since, "GET <unlabeled>", worker),
+            "no record of the worker refusal"
+        );
+        // The CSRF decision is fixed once per process; nextest runs this test
+        // in its own, where it holds its fail-closed default.
+        if csrf::csrf_enabled() {
+            let csrf = status_of(make_reset_router(), request("POST", "/x/SECRET_W5", &[])).await;
+            assert_eq!(csrf, StatusCode::FORBIDDEN);
+            assert!(
+                recorded(since, "POST <unlabeled>", csrf),
+                "no record of the CSRF refusal"
+            );
+        }
+        assert!(!telemetry_names("SECRET_W5"), "SECRET_W5 recorded");
+    }
+
+    /// Prove the refusal: a routed path redirected to its canonical form is
+    /// recorded under the route it matched, never by the path it was asked
+    /// under.
+    #[tokio::test]
+    async fn web_canonical_redirect_records_route() {
+        let since = telemetry_now_ms();
+        let status = status_of(
+            make_reset_router(),
+            request("GET", "/reset-w5/SECRET_W6/", &[]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PERMANENT_REDIRECT);
+        assert!(
+            recorded(since, "GET /reset-w5/:token", status),
+            "no record of the redirect"
+        );
+        assert!(!telemetry_names("SECRET_W6"), "SECRET_W6 recorded");
     }
 }
 

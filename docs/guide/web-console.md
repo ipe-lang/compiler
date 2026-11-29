@@ -92,6 +92,12 @@ Two credential roles guard the surface. The **admin** token opens
 only, so a Prometheus scrape credential can never read logs or spans. Either is
 presented as `Authorization: Bearer <token>` or as the password of HTTP Basic auth.
 
+The console's request spans and log records name a request by its method and
+the route that served it, never its path or query: a routed page by its route
+pattern (`GET /reset/:token -> 200 (3ms)`), a `/static` file by `/static/*`, a
+path no route serves by `<unrouted>`, and a request refused before routing by
+`<unlabeled>`.
+
 `ipe dev build`, `ipe dev run`, `ipe test` and `ipe dev watch` produce development binaries:
 with `IPE_CONSOLE_AUTH` unset, their console is open only while the server is
 bound to loopback, and on an exposed bind it requires a credential. `ipe release`
