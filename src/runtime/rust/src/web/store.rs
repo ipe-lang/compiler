@@ -1787,11 +1787,15 @@ impl<Model, Msg> SqliteStore<Model, Msg> {
         }
         .await
         .map_err(|e| StoreOpenError::Schema(Self::failure(&e)))?;
-        crate::db::own_pool(
+        if let Err(refused) = crate::db::own_pool(
             crate::db::PoolRole::SessionStore,
             &pool,
             crate::db::SESSION_STORE_POOLS,
-        );
+        ) {
+            return Err(StoreOpenError::Connect(
+                crate::db::refuse_unowned(pool, refused).await,
+            ));
+        }
         Ok(SqliteStore {
             pool,
             mem_cache: RwLock::new(HashMap::new()),
@@ -2061,11 +2065,15 @@ impl<Model, Msg> PostgresStore<Model, Msg> {
         }
         .await
         .map_err(|e| StoreOpenError::Schema(Self::failure(&e)))?;
-        crate::db::own_pool(
+        if let Err(refused) = crate::db::own_pool(
             crate::db::PoolRole::SessionStore,
             &pool,
             crate::db::SESSION_STORE_POOLS,
-        );
+        ) {
+            return Err(StoreOpenError::Connect(
+                crate::db::refuse_unowned(pool, refused).await,
+            ));
+        }
         Ok(PostgresStore {
             pool,
             mem_cache: RwLock::new(HashMap::new()),

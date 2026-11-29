@@ -3424,14 +3424,19 @@ pub const SESSION_STORE_POOLS: usize = 2;
 /// The most open telemetry spill pools the process holds.
 pub const TELEMETRY_SPILL_POOLS: usize = 1;
 
-/// Register `pool` under `role` with `ceiling`; a refusal is logged and the pool stays usable.
-pub fn own_pool<DB: StaticEngine>(role: PoolRole, pool: &sqlx::Pool<DB>, ceiling: usize) {
-    if let Err(refused) = OWNED_POOLS.register(role, Box::new(pool.clone()), ceiling) {
-        crate::system::emit_runtime_log(
-            "db",
-            &format!("a pool will not be closed at shutdown: {refused}"),
-        );
-    }
+/// Register `pool` with the process registry under `role`, holding at most `ceiling` of that role.
+///
+/// # Errors
+///
+/// The [`OwnedPoolRefusal`] of [`OwnedPools::register`]; the caller closes
+/// the pool and refuses it (see [`refuse_unowned`]), never serves it unowned.
+#[must_use = "a pool the shutdown does not own must be closed and refused"]
+pub fn own_pool<DB: StaticEngine>(
+    role: PoolRole,
+    pool: &sqlx::Pool<DB>,
+    ceiling: usize,
+) -> Result<(), OwnedPoolRefusal> {
+    OWNED_POOLS.register(role, Box::new(pool.clone()), ceiling)
 }
 
 /// The process's owned-pool registry, which a served app's stop closes.
