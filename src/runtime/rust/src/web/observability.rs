@@ -118,24 +118,18 @@ pub(crate) async fn track(
     // own, so an embedded app never switches off the root app's telemetry.
     if !is_internal_path(&path) && !mount.is_sub_app() {
         let dur_us = start.elapsed().as_micros().min(u64::MAX as u128) as u64;
-        // Request-latency histogram .
-        // UNLABELED on purpose — labeling by the raw path would be an unbounded-
-        // cardinality memory-DoS (the registry never evicts); labels by a
-        // bounded route template, which the Rust middleware doesn't have here.
+        // Request-latency histogram, unlabeled: no request data reaches a
+        // label, so no client can mint a series in a registry that never
+        // evicts.
         super::super::telemetry::metric_observe(
             "ipe_web_request_seconds",
             &[],
             dur_us as f64 / 1_000_000.0,
         );
-        // Labeled request counter
-        // (`ipe_web_requests_total{method,route,status}`). We keep two
-        // BOUNDED labels — `method` normalised to a closed set, and the full
-        // numeric `status` (bounded by the HTTP spec) — but DROP  `route`
-        // label: it is derived from the raw request path, an attacker-
-        // controllable, UNBOUNDED value, and the registry never evicts (the
-        // classic Prometheus cardinality memory-DoS). The histogram above drops
-        // its label for the same reason. `method` is itself bounded here because
-        // HTTP permits arbitrary extension-method tokens.
+        // Request counter (`ipe_web_requests_total{method,status}`), with two
+        // bounded labels: `method` normalised to a closed set (HTTP permits
+        // arbitrary extension-method tokens) and the numeric `status`. It
+        // carries no route and no path, so no request data reaches a label.
         let status_str = status.to_string();
         super::super::telemetry::metric_inc(
             "ipe_web_requests_total",

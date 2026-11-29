@@ -17244,14 +17244,16 @@ mod emitted_router_behavior_tests {
         );
         // The CSRF decision is fixed once per process; nextest runs this test
         // in its own, where it holds its fail-closed default.
-        if csrf::csrf_enabled() {
-            let csrf = status_of(make_reset_router(), request("POST", "/x/SECRET_W5", &[])).await;
-            assert_eq!(csrf, StatusCode::FORBIDDEN);
-            assert!(
-                recorded(since, "POST <unlabeled>", csrf),
-                "no record of the CSRF refusal"
-            );
-        }
+        assert!(
+            csrf::csrf_enabled(),
+            "the CSRF refusal half needs the fail-closed default"
+        );
+        let csrf = status_of(make_reset_router(), request("POST", "/x/SECRET_W5", &[])).await;
+        assert_eq!(csrf, StatusCode::FORBIDDEN);
+        assert!(
+            recorded(since, "POST <unlabeled>", csrf),
+            "no record of the CSRF refusal"
+        );
         assert!(!telemetry_names("SECRET_W5"), "SECRET_W5 recorded");
     }
 
