@@ -1612,9 +1612,9 @@ mod tests {
     /// Parks `chunks`, then EOF, under a fresh handle.
     fn park_bytes(
         reg: &'static Mutex<StreamRegistry<ByteConn>>,
-        chunks: &[&'static [u8]],
+        chunks: &'static [&'static [u8]],
     ) -> IpeStreamId {
-        let raw = stream::iter(chunks.to_vec().into_iter().map(Ok::<&'static [u8], String>));
+        let raw = stream::iter(chunks.iter().copied().map(Ok::<&'static [u8], String>));
         let body: ByteBody = Box::pin(strict_text(raw));
         with_registry(reg, |r| {
             let permit = r.reserve().unwrap();
