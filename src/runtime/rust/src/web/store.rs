@@ -6842,7 +6842,8 @@ mod tests {
                     cause: StorePathRefusal::RedisUrl,
                 })
             ),
-            "{parsed:?}"
+            "{:?}",
+            parsed.as_ref().err()
         );
     }
 
