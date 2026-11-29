@@ -1,17 +1,21 @@
 module Main exposing (main)
 import Ipe.Io as Io
+import Ipe.Bytes as Bytes
 import Ipe.Crypto
 import Ipe.String
 
--- sha256 / sha512 / sha1 / md5 of "abc" — standard known test vectors.
+-- sha256 / sha512 / sha1 / md5 of "abc" — standard known test vectors, each
+-- digest rendered with `digestToHex`.
 main =
     let
-        h256 = Crypto.sha256 "abc"
+        abc = Bytes.fromString "abc"
 
-        h512 = Crypto.sha512 "abc"
+        h256 = Crypto.digestToHex (Crypto.sha256 abc)
 
-        h1 = Crypto.sha1 "abc"
+        h512 = Crypto.digestToHex (Crypto.sha512 abc)
 
-        m = Crypto.md5 "abc"
+        h1 = Crypto.digestToHex (Crypto.sha1 abc)
+
+        m = Crypto.digestToHex (Crypto.md5 abc)
     in
     Io.println (String.join " " [ h256, h512, h1, m ])

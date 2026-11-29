@@ -126,6 +126,7 @@ impl BuiltinTag {
             | Self::AuthError
             | Self::CryptoKey
             | Self::CryptoMac
+            | Self::CryptoDigest
             | Self::EmailAddress
             | Self::Principal
             | Self::Claims
@@ -590,6 +591,11 @@ pub const BUILTIN_TYPES: &[BuiltinRow] = &[
     bare("Dict", Reserved, ValueContainer, Exact(2))
         .declared_in_module("Ipe.Dict")
         .tagged(BuiltinTag::Dict)
+        .compares(HeadEq::Structural),
+    // `Ipe.Crypto`'s algorithm-tagged hash output: the digest kernels are its only origin.
+    bare("Digest", Reserved, SecretOrSink, Exact(0))
+        .via(&["Crypto"])
+        .tagged(BuiltinTag::CryptoDigest)
         .compares(HeadEq::Structural),
     // `Ipe.Db.Dsn`'s connection descriptor: carries a `Secret` password and a fail-closed TLS posture.
     bare("Dsn", Reserved, SecretOrSink, Exact(0))
@@ -1495,6 +1501,7 @@ mod tests {
             "DbLocation",
             "Key",
             "Mac",
+            "Digest",
             "EmailAddress",
             "Locale",
             "Connection",

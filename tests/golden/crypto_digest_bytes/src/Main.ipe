@@ -1,0 +1,56 @@
+module Main exposing (main)
+
+import Ipe.Bytes as Bytes exposing (Bytes)
+import Ipe.Crypto as Crypto
+import Ipe.Io as Io
+import Ipe.Maybe exposing (Maybe(..))
+import Ipe.String as String
+
+-- A `Digest` is read as raw bytes (`digestToBytes`, the algorithm's output
+-- width) or as hex (`digestToHex`, the same bytes rendered); hashing takes
+-- arbitrary `Bytes`, non-UTF-8 ones included. Digests compare equal only
+-- when both the algorithm and the output agree.
+
+
+orEmpty : Maybe Bytes -> Bytes
+orEmpty built =
+    case built of
+        Just bytes ->
+            bytes
+
+        Nothing ->
+            Bytes.empty
+
+
+yesNo : Bool -> String
+yesNo b =
+    if b then
+        "yes"
+
+    else
+        "no"
+
+
+main =
+    let
+        abc =
+            Bytes.fromString "abc"
+
+        digest =
+            Crypto.sha256 abc
+
+        raw =
+            Crypto.digestToBytes digest
+    in
+    Io.println
+        (String.join " "
+            [ String.fromInt (Bytes.length raw)
+            , yesNo (Bytes.toHex raw == Crypto.digestToHex digest)
+            , String.fromInt (Bytes.length (Crypto.digestToBytes (Crypto.sha512 abc)))
+            , String.fromInt (Bytes.length (Crypto.digestToBytes (Crypto.sha1 abc)))
+            , String.fromInt (Bytes.length (Crypto.digestToBytes (Crypto.md5 abc)))
+            , yesNo (Crypto.sha256 (Bytes.fromString "abc") == digest)
+            , yesNo (Crypto.sha256 (Bytes.fromString "abd") == digest)
+            , Crypto.digestToHex (Crypto.sha256 (orEmpty (Bytes.fromList [ 0, 255, 128 ])))
+            ]
+        )

@@ -294,6 +294,7 @@ fn leaf_of_bounded(ctx: &EmitCtx, ty: &IrType, app: AppShape, fuel: u32) -> Mode
         // Web Model would be a compile-time IPE-L0120.
         | IrType::CryptoKey
         | IrType::CryptoMac
+        | IrType::CryptoDigest
         | IrType::EmailAddress
         // `Locale` is not serde — a transient runtime value, not a session datum.
         | IrType::Locale

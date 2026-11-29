@@ -3929,6 +3929,7 @@ fn collect_type_feature_requirements(ty: &IrType, out: &mut BTreeSet<ipe_ir::Run
         | IrType::CsvDoc
         | IrType::CryptoKey
         | IrType::CryptoMac
+        | IrType::CryptoDigest
         | IrType::EmailMessage
         | IrType::EmailAttachment
         | IrType::EmailSesConfig
@@ -4085,6 +4086,7 @@ const fn ir_type_is_record_shape_leaf(ty: &IrType) -> bool {
             | IrType::EmailProvider
             | IrType::CryptoKey
             | IrType::CryptoMac
+            | IrType::CryptoDigest
             | IrType::EmailAddress
             | IrType::Locale
             | IrType::Principal
@@ -4237,6 +4239,7 @@ fn collect_record_shapes(
         // Typed-key newtypes are opaque scalar wrappers — no record shape.
         | IrType::CryptoKey
         | IrType::CryptoMac
+        | IrType::CryptoDigest
         | IrType::EmailAddress
         // `Locale`/`Principal`, and the `AuthConfig`/`TokenSource` authed-route
         // descriptors, are opaque handles — no record shape.
@@ -4417,6 +4420,7 @@ fn type_reaches_enum(
         // Typed-key newtypes are monomorphic opaque wrappers — no enum edge.
         | IrType::CryptoKey
         | IrType::CryptoMac
+        | IrType::CryptoDigest
         | IrType::EmailAddress
         // `Locale` is a monomorphic opaque handle — no enum edge.
         | IrType::Locale
@@ -4645,6 +4649,7 @@ fn match_template(
         // `Locale` is a monomorphic opaque leaf.
         | IrType::CryptoKey
         | IrType::CryptoMac
+        | IrType::CryptoDigest
         | IrType::EmailAddress
         | IrType::Locale
         | IrType::Principal

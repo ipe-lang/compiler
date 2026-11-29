@@ -405,11 +405,11 @@ pub fn emit_report(format: crate::cli_args::OutputFormat, text: &str) {
     }
 }
 
-/// Write a completed step as its own screen on `stream`: the success or failure
-/// glyph, then `message` (see [`style::status_line`]).
-pub fn status(stream: Stream, ok: bool, message: &TerminalSafe) {
+/// Write a completed step as its own screen on `stream`: the glyph and tint
+/// `outcome` resolves, then `message` (see [`style::status_line`]).
+pub fn status(stream: Stream, outcome: style::Outcome, message: &TerminalSafe) {
     Screen::new(stream)
-        .guttered(&style::status_line(ok, message, stream.color()))
+        .guttered(&style::status_line(outcome, message, stream.color()))
         .emit();
 }
 
@@ -492,10 +492,7 @@ pub fn error_screen(err: &CliError, color: bool) -> Option<Screen> {
 /// entries, each as the exact command that opens it; a miss that matched
 /// nothing names the next step in their place.
 fn doc_not_found(screen: &mut Screen, miss: &DocMiss) {
-    screen.line(
-        Tone::UserError,
-        &crate::text::cli_doc_not_found(&miss.query),
-    );
+    screen.line(Tone::UserError, &crate::text::doc_miss_headline(miss));
     let (header, more) = crate::doc_pick::human_parts(miss);
     if miss.hits.is_empty() {
         if matches!(miss.closeness, crate::doc_search::Closeness::Nothing) {
@@ -681,6 +678,7 @@ mod tests {
         let err = CliError::DocNotFound {
             miss: DocMiss {
                 query: style::TerminalLine::sanitize("pipeline"),
+                shape: crate::doc_search::MissShape::Entry,
                 hits: vec![crate::doc_search::DocHit {
                     term: style::TerminalLine::sanitize("topic:pipelines"),
                     kind: crate::doc_bundle::DocKind::Topic,
@@ -709,6 +707,24 @@ mod tests {
     }
 
     #[test]
+    fn a_module_shaped_doc_miss_names_the_module_not_an_entry() {
+        let err = CliError::DocNotFound {
+            miss: DocMiss {
+                query: style::TerminalLine::sanitize("Ipe.Pdf"),
+                shape: crate::doc_search::MissShape::Module,
+                hits: Vec::new(),
+                closeness: crate::doc_search::Closeness::Nothing,
+                truncated: false,
+            },
+        };
+        let out = error_screen(&err, false)
+            .map(|s| s.render(Header::Omitted))
+            .unwrap_or_default();
+        assert!(out.contains("  no module is named `Ipe.Pdf`\n"), "{out:?}");
+        assert!(!out.contains("no documentation entry is named"), "{out:?}");
+    }
+
+    #[test]
     fn an_error_that_already_wrote_its_output_renders_nothing() {
         assert!(error_screen(&CliError::DiagnosticJsonEmitted, false).is_none());
     }
@@ -721,12 +737,10 @@ mod tests {
     ///
     /// The colour palette plus the diagnostic renderer's severity colours;
     /// anything else in a rendered screen was injected.
-    const OWN_ESCAPES: [&str; 13] = [
+    const OWN_ESCAPES: [&str; 11] = [
         Palette::COLOR.yellow,
-        Palette::COLOR.bright_yellow,
         Palette::COLOR.dim,
         Palette::COLOR.green,
-        Palette::COLOR.red,
         Palette::COLOR.light_red,
         Palette::COLOR.orange,
         Palette::COLOR.white,

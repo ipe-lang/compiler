@@ -375,6 +375,14 @@ Verbs:
 
 Arguments
 
+## help-subcommands-label
+
+Subcommands
+
+## help-notes-label
+
+Notes
+
 ## help-options-label
 
 Options
@@ -702,6 +710,14 @@ the source was NOT trusted; nothing was written.
 ## cli-doc-not-found
 
 no documentation entry is named `{query}`
+
+## cli-doc-no-module
+
+no module is named `{query}`
+
+## cli-doc-lint-rule
+
+no documentation entry is named `{query}`; lint rules are described by `ipe lint --help` and `ipe doc guide:lint`
 
 ## cli-doc-suggestions-header
 

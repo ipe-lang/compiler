@@ -82,7 +82,7 @@ mod registry_phase_c_tests {
             // Result (2)
             K::ResultWithDefault,
             K::ResultMap,
-            // Bytes (11)
+            // Bytes (15)
             K::BytesEmpty,
             K::BytesLength,
             K::BytesIsEmpty,
@@ -92,7 +92,11 @@ mod registry_phase_c_tests {
             K::BytesToHex,
             K::BytesFromBase64,
             K::BytesToBase64,
+            K::BytesFromList,
+            K::BytesToList,
+            K::BytesGet,
             K::BytesAppend,
+            K::BytesConcat,
             K::BytesSlice,
             // Task (13)
             K::TaskSucceed,
@@ -155,15 +159,18 @@ mod registry_phase_c_tests {
             K::RandomChoiceMaybe,
             K::RandomShuffle,
             K::RandomWeighted,
-            // File (17)
+            // File (20)
             K::FileReadFile,
             K::FileWriteFile,
             K::FileExists,
             K::FileRemove,
             K::FileMkdirAll,
             K::FileReadFileLimit,
-            K::FileReadFileBytes,
+            K::FileReadBytes,
+            K::FileReadBytesBeneath,
             K::FileAppend,
+            K::FileWriteBytes,
+            K::FileAppendBytes,
             K::FileReadDir,
             K::FileIsDir,
             K::FileTempFile,
@@ -1289,11 +1296,13 @@ mod registry_phase_c_tests {
             K::ConfigLoadFromFile,
             // ── Ipe.Email (1) ──────────────────────────────────────────
             K::EmailSend,
-            // ── Ipe.Crypto typed-key newtypes (7) ──────────────────────
+            // ── Ipe.Crypto typed-key newtypes (9) ──────────────────────
             K::CryptoKeyFromString,
             K::CryptoKeyFromBytes,
             K::CryptoMacToHex,
             K::CryptoMacFromHex,
+            K::CryptoDigestToBytes,
+            K::CryptoDigestToHex,
             K::CryptoHmacSha256WithKey,
             K::CryptoHmacSha512WithKey,
             K::CryptoVerifyHmacSha256,

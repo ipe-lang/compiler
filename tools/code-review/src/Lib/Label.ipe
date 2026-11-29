@@ -21,6 +21,7 @@ module Lib.Label exposing (Cap, Column, ColumnExtent(..), Label, LabelPart(..), 
 -- shown between the tool's `"` quotes) also escapes `\` and `"` as
 -- `SafeText.render` does, so the column cannot close the quotes it sits in.
 
+import Ipe.Bytes as Bytes
 import Ipe.Char as Char
 import Ipe.Crypto as Crypto
 import Ipe.List as List
@@ -316,7 +317,7 @@ parseWith escaped cap column =
 -- window.
 columnHash : Int -> String -> String
 columnHash bytes window =
-    String.left 8 (Crypto.sha256 (String.fromInt bytes ++ ":" ++ window))
+    String.left 8 (Crypto.digestToHex (Crypto.sha256 (Bytes.fromString (String.fromInt bytes ++ ":" ++ window))))
 
 
 -- What a span of the kept text draws as: shown text or an escape run.

@@ -1,9 +1,10 @@
 module Main exposing (main)
 
+import Ipe.Bytes as Bytes
 import Ipe.Crypto as Crypto
 import Ipe.Io as Io
 
--- SECURITY: the message slot of `Crypto.verifyHmacSha256` takes a `String`. A
+-- SECURITY: the message slot of `Crypto.verifyHmacSha256` takes `Bytes`. A
 -- `Mac` in that slot must be a compile error.
 main : Task ()
 main =
@@ -11,7 +12,7 @@ main =
         Just key ->
             let
                 mac =
-                    Crypto.hmacSha256 key "message"
+                    Crypto.hmacSha256 key (Bytes.fromString "message")
             in
             if Crypto.verifyHmacSha256 key mac mac then
                 Io.println "valid"

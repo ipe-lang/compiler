@@ -1,5 +1,6 @@
 module Main exposing (main)
 
+import Ipe.Bytes as Bytes
 import Ipe.Crypto as Crypto
 import Ipe.Io as Io
 
@@ -10,7 +11,7 @@ main : Task ()
 main =
     case Crypto.keyFromString "s3cret-signing-key" of
         Just key ->
-            if Crypto.verifyHmacSha256 key "message" "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7" then
+            if Crypto.verifyHmacSha256 key (Bytes.fromString "message") "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7" then
                 Io.println "valid"
 
             else

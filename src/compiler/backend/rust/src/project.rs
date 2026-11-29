@@ -3941,6 +3941,7 @@ const fn is_non_serde_leaf(ty: &IrType) -> bool {
         // HydrationState record is rejected.
         | IrType::CryptoKey
         | IrType::CryptoMac
+        | IrType::CryptoDigest
         | IrType::EmailAddress
         // `Locale` — not serde; rejected in a HydrationState record.
         | IrType::Locale

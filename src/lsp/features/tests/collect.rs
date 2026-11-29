@@ -214,16 +214,16 @@ fn apply_edit(text: &str, edit: &TextEdit) -> String {
 /// clears the diagnostic (SEAL — the program compiles).
 #[test]
 fn add_import_quick_fix_inserts_the_missing_import_and_clears_the_diagnostic() {
-    // `Crypto.sha256` names the `Ipe.Crypto` kernel-qualifier module without
+    // `Crypto.constantTimeEqual` names the `Ipe.Crypto` kernel-qualifier module without
     // an import declaration. `Ipe.Crypto` is a kernel qualifier (present in
     // `STDLIB_MODULE_QUALIFIERS`), so the missing-import gate fires IPE-N0034.
     // Kernel qualifiers resolve without needing to be in the SourceRoot, so
     // the minimal root (only Main) is sufficient both before and after the fix.
     //
-    // `System.setenv` wraps `Crypto.sha256 "hello"` to give `main` the
-    // required `Task Error ()` type. `Ipe.System` is also a kernel qualifier,
+    // `System.setenv` wraps a `String` chosen by `Crypto.constantTimeEqual` to
+    // give `main` the required `Task Error ()` type. `Ipe.System` is also a kernel qualifier,
     // so it too resolves without being in the SourceRoot.
-    let src = "module Main exposing (main)\n\nimport Ipe.System as System\n\nmain =\n    System.setenv \"KEY\" (Crypto.sha256 \"hello\")\n";
+    let src = "module Main exposing (main)\n\nimport Ipe.System as System\n\nmain =\n    System.setenv \"KEY\" (if Crypto.constantTimeEqual \"a\" \"b\" then \"same\" else \"different\")\n";
     let mut db = IpeDatabase::new();
     let entry = file(&db, &["Main"], src);
     let root = root_of(&db, &[(&["Main"], entry)]);
@@ -303,13 +303,13 @@ fn add_import_quick_fix_sorts_among_existing_imports() {
     // the SourceRoot. `Crypto` is missing → IPE-N0034 fires; the quick-fix
     // must insert `import Ipe.Crypto` in sorted order.
     //
-    // The body uses `System.setenv` (String -> String -> Task Error ()) with
-    // `Crypto.sha256 "hello"` (String) as its second argument, so after the
-    // fix the module type-checks clean.
+    // The body uses `System.setenv` (String -> String -> Task Error ()) with a
+    // `String` chosen by `Crypto.constantTimeEqual` as its second argument, so
+    // after the fix the module type-checks clean.
     let src = "module Main exposing (main)\n\n\
         import Ipe.App as App\n\
         import Ipe.System as System\n\n\
-        main = System.setenv \"KEY\" (Crypto.sha256 \"hello\")\n";
+        main = System.setenv \"KEY\" (if Crypto.constantTimeEqual \"a\" \"b\" then \"same\" else \"different\")\n";
     let mut db = IpeDatabase::new();
     let entry = file(&db, &["Main"], src);
     let root = root_of(&db, &[(&["Main"], entry)]);
@@ -385,7 +385,7 @@ fn aliased_import_offers_no_add_import_action() {
     let src = "module Main exposing (main)\n\n\
         import Ipe.Crypto as C\n\
         import Ipe.System as System\n\n\
-        main = System.setenv \"KEY\" (Crypto.sha256 \"hello\")\n";
+        main = System.setenv \"KEY\" (if Crypto.constantTimeEqual \"a\" \"b\" then \"same\" else \"different\")\n";
     let db = IpeDatabase::new();
     let entry = file(&db, &["Main"], src);
     let root = root_of(&db, &[(&["Main"], entry)]);

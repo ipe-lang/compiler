@@ -791,8 +791,12 @@ messages! {
     delivery_word_shadows_path(word) = "delivery-word-shadows-path";
     /// The label over a command group's verb list.
     verbs_label = "verbs-label";
-    /// The heading of a help page's argument description.
+    /// The heading of a help page's argument list.
     help_arguments_label = "help-arguments-label";
+    /// The heading of a help page's subcommand list.
+    help_subcommands_label = "help-subcommands-label";
+    /// The heading of a help page's notes list.
+    help_notes_label = "help-notes-label";
     /// The heading of a help page's option list.
     help_options_label = "help-options-label";
     /// The heading of a help page's output-location note.
@@ -951,6 +955,11 @@ messages! {
     cli_hash_mismatch(package, expected, actual) = "cli-hash-mismatch";
     /// `ipe doc <query>` named no documentation entry.
     cli_doc_not_found(query) = "cli-doc-not-found";
+    /// `ipe doc <query>` named no module, the query spelled as a module name.
+    cli_doc_no_module(query) = "cli-doc-no-module";
+    /// `ipe doc lint/<rule>` named a shipped lint rule, which no entry kind
+    /// describes.
+    cli_doc_lint_rule(query) = "cli-doc-lint-rule";
     /// The header over a doc-not-found suggestion list.
     cli_doc_suggestions_header = "cli-doc-suggestions-header";
     /// One numbered documentation entry of a doc-not-found list.
@@ -2307,6 +2316,20 @@ messages! {
     program_name_bad_char = "program-name-bad-char";
     /// Why a program name is invalid: a trailing `-`.
     program_name_trailing_dash = "program-name-trailing-dash";
+}
+
+/// The headline for a doc miss, by what the query is spelled as.
+///
+/// One renderer for every `ipe doc` miss site, so a module-shaped query and
+/// any other query can never drift onto two differently-maintained phrasings
+/// of the same "nothing here" fact.
+#[must_use]
+pub fn doc_miss_headline(miss: &crate::doc_search::DocMiss) -> Message {
+    match miss.shape {
+        crate::doc_search::MissShape::Module => cli_doc_no_module(&miss.query),
+        crate::doc_search::MissShape::LintRule => cli_doc_lint_rule(&miss.query),
+        crate::doc_search::MissShape::Entry => cli_doc_not_found(&miss.query),
+    }
 }
 
 #[cfg(test)]

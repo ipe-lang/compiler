@@ -2016,6 +2016,7 @@ fn gate_samples() -> Vec<IrType> {
         IrType::EmailProvider,
         IrType::CryptoKey,
         IrType::CryptoMac,
+        IrType::CryptoDigest,
         IrType::EmailAddress,
         IrType::Url,
         IrType::UrlRelative,

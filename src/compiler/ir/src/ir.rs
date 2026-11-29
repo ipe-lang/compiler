@@ -1137,6 +1137,7 @@ pub fn collect_generics(ty: &IrType, out: &mut Vec<Symbol>) {
         // Typed security newtypes are monomorphic opaque wrappers — no generics.
         | IrType::CryptoKey
         | IrType::CryptoMac
+        | IrType::CryptoDigest
         | IrType::EmailAddress
         // `Locale` is monomorphic — no generics to collect.
         | IrType::Locale
@@ -1859,6 +1860,14 @@ pub enum IrType {
     /// `Clone` + `Debug` (the hex tag — a MAC is not secret). Non-serde.
     CryptoMac,
 
+    /// Opaque algorithm-tagged digest (`ipe_runtime::crypto_core::Digest`).
+    ///
+    /// Produced only by `Crypto.sha256` / `sha512` / `sha1` / `md5` over
+    /// `Bytes`. Extracted via `Crypto.digestToBytes` / `Crypto.digestToHex`.
+    /// The runtime holds the fixed-width output tagged with its algorithm;
+    /// `PartialEq` is constant-time; `Clone` + redacted `Debug`. Non-serde.
+    CryptoDigest,
+
     // ── Ipe.Email.EmailAddress ─────────────────────────────────────────────
     /// Opaque validated email address (`ipe_runtime::email::EmailAddress`).
     ///
@@ -2180,6 +2189,7 @@ pub fn ir_type_is_derivable(
         // `CryptoMac`: `Clone`+`Debug` derived, `PartialEq` hand-written
         // constant-time (same posture as `CryptoKey`/`Secret`).
         | IrType::CryptoMac
+        | IrType::CryptoDigest
         // `EmailAddress` derives Clone+PartialEq+Debug — fully derivable.
         | IrType::EmailAddress
         // `Locale` derives Clone+PartialEq+Debug — fully derivable.
@@ -2474,6 +2484,7 @@ pub fn ir_type_is_serde(ty: &IrType, enum_serde: &impl Fn(&ModPath, Symbol) -> b
         // no serde derive (additive expansion is straightforward when needed).
         | IrType::CryptoKey
         | IrType::CryptoMac
+        | IrType::CryptoDigest
         | IrType::EmailAddress
         // `Locale` is a transient runtime value, not a session datum; the
         // runtime type carries no serde derive.
@@ -2652,8 +2663,10 @@ pub const fn ir_type_feature_requirement(ty: &IrType) -> Option<RuntimeFeatureId
         | IrType::EmailSmtpConfig
         | IrType::EmailProvider
         | IrType::EmailAddress => Some(RuntimeFeatureId::Email),
-        // ── `crypto-core` — the typed Key / Mac newtypes ─────────────────────
-        IrType::CryptoKey | IrType::CryptoMac => Some(RuntimeFeatureId::CryptoCore),
+        // ── `crypto-core` — the typed Key / Mac / Digest newtypes ─────────────────────
+        IrType::CryptoKey | IrType::CryptoMac | IrType::CryptoDigest => {
+            Some(RuntimeFeatureId::CryptoCore)
+        }
         // ── `db` — the Db query fragment + connection descriptors ────────────
         // `SqlFragment` renders `ipe_runtime::db::SqlFragment`; `Dsn` /
         // `Connection` render the `dsn` / `external_conn` modules; all three are
@@ -2868,6 +2881,7 @@ pub fn carrier_leaf(ty: &IrType) -> CarrierLeaf<'_> {
         // Typed-key newtype carriers: all derive / hand-write `Clone`.
         | IrType::CryptoKey
         | IrType::CryptoMac
+        | IrType::CryptoDigest
         | IrType::EmailAddress
         // `Locale` wraps a `String` — derives `Clone`.
         | IrType::Locale
@@ -4746,6 +4760,7 @@ mod tests {
             (IrType::EmailProvider, RuntimeFeatureId::Email),
             (IrType::CryptoKey, RuntimeFeatureId::CryptoCore),
             (IrType::CryptoMac, RuntimeFeatureId::CryptoCore),
+            (IrType::CryptoDigest, RuntimeFeatureId::CryptoCore),
             (IrType::SqlFragment, RuntimeFeatureId::Db),
             (IrType::Dsn, RuntimeFeatureId::Db),
             (IrType::DbLocation, RuntimeFeatureId::Db),

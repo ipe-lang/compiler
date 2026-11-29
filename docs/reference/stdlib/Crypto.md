@@ -13,6 +13,9 @@ Security notes:
     random nonce on every call; the nonce is prepended to the
     ciphertext so `decrypt` can recover it.
   * Key/secret material is never logged.
+  * Every hash and HMAC is over `Bytes`, never a text encoding: convert a
+    `String` with `Bytes.fromString`.  A hash returns a `Digest`; read its
+    raw output with `digestToBytes` or its hex with `digestToHex`.
   * `sha1` and `md5` are cryptographically BROKEN (practical collisions):
     use them only for legacy interop or non-security checksums, never for
     passwords, signatures, or MACs.  Prefer `sha256`/`sha512`.
@@ -29,22 +32,26 @@ Security notes:
 ## `sha256`
 
 ```ipe
-sha256 : String -> String
+sha256 : Bytes -> Digest
 ```
+
+The SHA-256 digest of the bytes.
 
 ## `sha512`
 
 ```ipe
-sha512 : String -> String
+sha512 : Bytes -> Digest
 ```
+
+The SHA-512 digest of the bytes.
 
 ## `sha1`
 
 ```ipe
-sha1 : String -> String
+sha1 : Bytes -> Digest
 ```
 
-SHA-1 hash, hex-encoded.
+The SHA-1 digest of the bytes.
 
 Cryptographically BROKEN (practical collisions exist). Use only for legacy
 interop or non-security checksums — never for passwords, signatures, or MACs.
@@ -53,10 +60,10 @@ Prefer `sha256`/`sha512`.
 ## `md5`
 
 ```ipe
-md5 : String -> String
+md5 : Bytes -> Digest
 ```
 
-MD5 hash, hex-encoded.
+The MD5 digest of the bytes.
 
 Cryptographically BROKEN (practical collisions exist). Use only for legacy
 interop or non-security checksums — never for passwords, signatures, or MACs.
@@ -140,6 +147,29 @@ randomBytes : Int -> Task Error String
 randomToken : Int -> Task Error String
 ```
 
+## `Digest`
+
+An opaque hash output, tagged with the algorithm that produced it.
+Read it with `digestToBytes` or `digestToHex`; two digests compare equal
+in constant time, and digests of different algorithms are never equal.
+
+## `digestToBytes`
+
+```ipe
+digestToBytes : Digest -> Bytes
+```
+
+The raw output bytes of a digest (32 for `sha256`, 64 for `sha512`, 20
+for `sha1`, 16 for `md5`).
+
+## `digestToHex`
+
+```ipe
+digestToHex : Digest -> String
+```
+
+The output of a digest rendered as lowercase hex.
+
 ## `Key`
 
 An opaque cryptographic key.  Construct only via `keyFromString`
@@ -193,7 +223,7 @@ result in lowercase.
 ## `hmacSha256`
 
 ```ipe
-hmacSha256 : Key -> String -> Mac
+hmacSha256 : Key -> Bytes -> Mac
 ```
 
 `hmacSha256 key message` — HMAC-SHA-256.  Returns a typed `Mac`.
@@ -201,7 +231,7 @@ hmacSha256 : Key -> String -> Mac
 ## `hmacSha512`
 
 ```ipe
-hmacSha512 : Key -> String -> Mac
+hmacSha512 : Key -> Bytes -> Mac
 ```
 
 `hmacSha512 key message` — HMAC-SHA-512.  Returns a typed `Mac`.
@@ -209,7 +239,7 @@ hmacSha512 : Key -> String -> Mac
 ## `verifyHmacSha256`
 
 ```ipe
-verifyHmacSha256 : Key -> String -> Mac -> Bool
+verifyHmacSha256 : Key -> Bytes -> Mac -> Bool
 ```
 
 `verifyHmacSha256 key message mac` — `True` exactly when `mac` is the

@@ -98,6 +98,38 @@ toBase64 : Bytes -> String
 
 Standard (RFC 4648) base-64 encode.
 
+## `fromList`
+
+```ipe
+fromList : List Int -> Maybe Bytes
+```
+
+Build a buffer from a list of byte values, in order.
+
+Returns `Nothing` when any element lies outside `0..255`; a value is never
+truncated or wrapped into range.
+
+## `toList`
+
+```ipe
+toList : Bytes -> List Int
+```
+
+Every byte of the buffer as an `Int` in `0..255`, in order.
+
+## `get`
+
+```ipe
+get : Int -> Bytes -> Maybe Int
+```
+
+`get i bytes` — the byte at the 0-based index `i`, as an `Int` in `0..255`.
+
+Returns `Nothing` when `i` is negative or not below `length bytes`; unlike
+`slice`, a negative index does not count from the end.  Each call copies
+the buffer it reads, so a loop of `get` over one buffer costs its length
+per step: walk a large buffer with `toList` instead.
+
 ## `append`
 
 ```ipe
@@ -105,6 +137,14 @@ append : Bytes -> Bytes -> Bytes
 ```
 
 Concatenate two byte buffers.
+
+## `concat`
+
+```ipe
+concat : List Bytes -> Bytes
+```
+
+Concatenate a list of byte buffers, in order, in one allocation.
 
 ## `slice`
 

@@ -13,10 +13,13 @@ module Main exposing (main)
 --
 -- Key input is a subscription (`Sub.onKey onKey` in `subscriptions`).
 -- `File.readDir` lists the working directory once at startup; selecting a file
--- performs `File.readFileBytes` as a `Task`, and its settled bytes are rendered
--- as the `Ui.cells` grid. `Screen msg` is terminal-only: this same view in the
--- Web or WebView shape would fail to type-check (a Web view returns `Element`).
+-- performs `File.readBytes` as a `Task` under a `ByteSize` ceiling, and the
+-- first bytes it settles with are rendered as the `Ui.cells` grid. `Screen
+-- msg` is terminal-only: this same view in the Web or WebView shape would fail
+-- to type-check (a Web view returns `Element`).
 
+import Ipe.ByteSize as ByteSize exposing (ByteSize)
+import Ipe.Bytes as Bytes exposing (Bytes)
 import Ipe.File as File
 import Ipe.List as List
 import Ipe.Path as Path
@@ -32,7 +35,7 @@ import Ipe.Ui.Tui exposing (Screen)
 
 type Msg
     = Listed (Result Error (List String))
-    | Opened (Result Error (List Int))
+    | Opened (Result Error Bytes)
     | MoveUp
     | MoveDown
     | Open
@@ -50,11 +53,18 @@ type alias Model =
     }
 
 
--- Cap on how many bytes the hexdump reads and shows, so a large file never
--- floods the terminal.
+-- Cap on how many bytes the hexdump shows, so a large file never floods the
+-- terminal.
 dumpLimit : Int
 dumpLimit =
     128
+
+
+-- Ceiling on the size of a file the browser opens; a larger one is refused
+-- rather than read.
+readCeiling : ByteSize
+readCeiling =
+    ByteSize.mib 16
 
 
 init : () -> ( Model, Cmd Msg )
@@ -73,9 +83,9 @@ readDir raw =
 
 
 -- | Same seal-then-act bridge for reading a selected file's bytes.
-readBytes : String -> Task Error (List Int)
+readBytes : String -> Task Error Bytes
 readBytes raw =
-    Task.andThen File.readFileBytes (Task.fromResult (Path.fromString raw))
+    Task.andThen (\path -> File.readBytes path readCeiling) (Task.fromResult (Path.fromString raw))
 
 
 update : Msg -> Model -> ( Model, Cmd Msg )
@@ -94,7 +104,7 @@ update msg model =
         Opened result ->
             case result of
                 Ok fileBytes ->
-                    ( { model | bytes = List.take dumpLimit fileBytes, status = "opened" }
+                    ( { model | bytes = Bytes.toList (Bytes.slice 0 dumpLimit fileBytes), status = "opened" }
                     , Cmd.none
                     )
 

@@ -1,5 +1,6 @@
 module Main exposing (main)
 
+import Ipe.Bytes as Bytes
 import Ipe.Crypto as Crypto
 import Ipe.Io as Io
 
@@ -10,7 +11,7 @@ import Ipe.Io as Io
 -- must type-check.
 sign : Crypto.Key -> String -> String
 sign key message =
-    Crypto.macToHex (Crypto.hmacSha256 key message)
+    Crypto.macToHex (Crypto.hmacSha256 key (Bytes.fromString message))
 
 seal : Crypto.Key -> String -> Result Error String
 seal key plaintext =

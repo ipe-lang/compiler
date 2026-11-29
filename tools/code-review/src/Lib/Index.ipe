@@ -3265,13 +3265,13 @@ attestedHashMaxBytes =
 -- `units.body_hash`.
 attest : String -> String
 attest view =
-    attestScheme ++ Crypto.sha256 view
+    attestScheme ++ Crypto.digestToHex (Crypto.sha256 (Bytes.fromString view))
 
 
 -- The attestation of a file unit's residual, under `residualScheme`.
 attestResidual : String -> String
 attestResidual residual =
-    residualScheme ++ Crypto.sha256 residual
+    residualScheme ++ Crypto.digestToHex (Crypto.sha256 (Bytes.fromString residual))
 
 
 -- The attestation of the text a body names, under that body's scheme.
