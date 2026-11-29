@@ -691,13 +691,22 @@ mod tests_core {
 
     #[test]
     fn test_sha256_empty_and_abc() {
-        assert_eq!(crypto_digest_to_hex(crypto_sha256(Vec::new())), EMPTY_SHA256);
-        assert_eq!(crypto_digest_to_hex(crypto_sha256(b"abc".to_vec())), ABC_SHA256);
+        assert_eq!(
+            crypto_digest_to_hex(crypto_sha256(Vec::new())),
+            EMPTY_SHA256
+        );
+        assert_eq!(
+            crypto_digest_to_hex(crypto_sha256(b"abc".to_vec())),
+            ABC_SHA256
+        );
     }
 
     #[test]
     fn test_sha512_empty() {
-        assert_eq!(crypto_digest_to_hex(crypto_sha512(Vec::new())), EMPTY_SHA512);
+        assert_eq!(
+            crypto_digest_to_hex(crypto_sha512(Vec::new())),
+            EMPTY_SHA512
+        );
     }
 
     /// `digestToBytes` is the raw output: its hex is `digestToHex`, at the width
@@ -716,7 +725,9 @@ mod tests_core {
     fn digest_is_over_raw_bytes() {
         let non_utf8 = crypto_digest_to_hex(crypto_sha256(vec![0xff, 0xfe, 0x00]));
         let lossy = crypto_digest_to_hex(crypto_sha256(
-            String::from_utf8_lossy(&[0xff, 0xfe, 0x00]).into_owned().into_bytes(),
+            String::from_utf8_lossy(&[0xff, 0xfe, 0x00])
+                .into_owned()
+                .into_bytes(),
         ));
         assert_ne!(non_utf8, lossy);
     }
@@ -962,7 +973,8 @@ TsgxkiXH9sjXrPHT1hXn2tKCv9MkR8MD1Ndh6jo7inBZUK0YG7H6Jx0CAwEAAQ==
     /// The verdict of `verifyHmacSha256` on the RFC 4231 case-1 key, `msg` and
     /// the parsed `hex` tag; `None` when `hex` does not parse.
     fn verify_under_rfc_key(msg: &str, hex: &str) -> Option<bool> {
-        parsed_mac(hex).map(|m| crypto_verify_hmac_sha256(rfc4231_key(), msg.as_bytes().to_vec(), m))
+        parsed_mac(hex)
+            .map(|m| crypto_verify_hmac_sha256(rfc4231_key(), msg.as_bytes().to_vec(), m))
     }
 
     /// `hex` with the digit at `index` replaced by a different hex digit.

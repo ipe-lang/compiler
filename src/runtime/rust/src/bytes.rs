@@ -399,7 +399,13 @@ mod tests {
 
     #[test]
     fn from_list_refuses_out_of_range_elements() {
-        for refused in [vec![256], vec![-1], vec![0, 300, 1], vec![i64::MIN], vec![i64::MAX]] {
+        for refused in [
+            vec![256],
+            vec![-1],
+            vec![0, 300, 1],
+            vec![i64::MIN],
+            vec![i64::MAX],
+        ] {
             assert!(
                 matches!(bytes_from_list(refused.clone()), IpeMaybe::Nothing),
                 "{refused:?}"
@@ -435,7 +441,10 @@ mod tests {
 
     #[test]
     fn concat_joins_in_order() {
-        assert_eq!(bytes_concat(vec![vec![1], Vec::new(), vec![2, 3]]), vec![1, 2, 3]);
+        assert_eq!(
+            bytes_concat(vec![vec![1], Vec::new(), vec![2, 3]]),
+            vec![1, 2, 3]
+        );
         assert!(bytes_concat(Vec::new()).is_empty());
     }
 

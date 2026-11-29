@@ -8,9 +8,7 @@
 // `.into_string()` and proceeds — it never re-validates, because the type is
 // the proof.
 use super::path::{OsOrigin, Path, from_os, join_entry, name_from_os};
-use super::{
-    IoFailure, IpeError, IpeResult, IpeTask, KernelFailure, LimitRefusal, ok_res,
-};
+use super::{IoFailure, IpeError, IpeResult, IpeTask, KernelFailure, LimitRefusal, ok_res};
 
 // ── shared blocking-pool helper ───────────────────────────────────────
 //
@@ -2123,8 +2121,8 @@ mod read_file_beneath_tests {
         let world = World::new();
         let fifo = world.root().join("p");
         plant_fifo(&fifo);
-        let res: IpeResult<String, Vec<u8>> = block(file_read_bytes(tp(&fifo), 1024))
-            .expect("readBytes finished within the bound");
+        let res: IpeResult<String, Vec<u8>> =
+            block(file_read_bytes(tp(&fifo), 1024)).expect("readBytes finished within the bound");
         assert!(
             matches!(&res, IpeResult::Err(e) if e.contains("not a regular file")),
             "{res:?}"
