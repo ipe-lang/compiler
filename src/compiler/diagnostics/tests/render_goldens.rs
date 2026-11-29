@@ -107,6 +107,19 @@ fn caret_label(line: &str) -> Option<&str> {
     label.strip_prefix(' ')
 }
 
+/// The span of the first occurrence of `needle` in `source`.
+///
+/// A golden's span is read off its source, never counted by hand.
+fn span_of(source: &str, needle: &str) -> Result<Span, Box<dyn std::error::Error>> {
+    let lo = source
+        .find(needle)
+        .ok_or_else(|| format!("`{needle}` is not in the golden's source"))?;
+    let hi = lo
+        .checked_add(needle.len())
+        .ok_or("a golden span overflows")?;
+    Ok(Span::new(u32::try_from(lo)?, u32::try_from(hi)?))
+}
+
 /// The text of one rendered `= help:` footer line.
 fn help_text(line: &str) -> Option<&str> {
     line.trim_start().strip_prefix("= help: ")
@@ -558,7 +571,7 @@ fn golden_type_refutable_param_sole_ctor() -> Result<(), Box<dyn std::error::Err
     let source = "module Main exposing (main)\n\ntype Meters\n    = Meters Int\n\n\
                   toInt : Meters -> Int\ntoInt (Meters n) =\n    n\n";
     let d = Diagnostic::Type {
-        span: Span::new(88, 96),
+        span: span_of(source, "(Meters n)")?,
         msg: TypeError::RefutablePatternParameter {
             site: BindingSite::FunctionParam,
             cause: Refutation::SoleCtor {
@@ -575,7 +588,7 @@ fn golden_type_refutable_let_ctor() -> Result<(), Box<dyn std::error::Error>> {
     // IPE-T0015: a `let` binder names one of several constructors.
     let source = "module Main exposing (main)\n\nmain =\n    let (Just x) = Just 1 in x\n";
     let d = Diagnostic::Type {
-        span: Span::new(45, 51),
+        span: span_of(source, "(Just x)")?,
         msg: TypeError::RefutablePatternParameter {
             site: BindingSite::LetBinder,
             cause: Refutation::Ctor {

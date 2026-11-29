@@ -1559,8 +1559,8 @@ pub enum TypeError {
         origin: Option<DutyOrigin>,
     },
     /// A pattern in a binding position (lambda param, function-def head, or
-    /// `let` binder) is refused: it can fail to match (`\(Just x) ->`, `\1 ->`,
-    /// `\[a] ->`), or it unwraps a constructor (`f (Meters n) =`), which a
+    /// `let` binder) is refused: it can fail to match (`\(Just x) ->`, `\(1) ->`,
+    /// `\([a]) ->`), or it unwraps a constructor (`f (Meters n) =`), which a
     /// binding position does not do. Rejecting it here — before lowering —
     /// makes a runtime match-failure on a well-typed program unrepresentable (no
     /// emitted panic arm, no `DoS`/500 surface). The offending sub-pattern's span

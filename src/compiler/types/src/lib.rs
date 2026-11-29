@@ -5943,10 +5943,27 @@ mod tests {
         );
         let code = r.as_ref().err().map(Diagnostic::code);
         assert_eq!(code, Some(ipe_diagnostics::IPE_T0015));
+        // The blame covers the parenthesised pattern, as the render golden
+        // `type_refutable_param_sole_ctor` draws it.
+        let blamed = src.find("(Meters n)").and_then(|lo| {
+            Some((
+                u32::try_from(lo).ok()?,
+                u32::try_from(lo.checked_add(10)?).ok()?,
+            ))
+        });
+        let span = match &r {
+            Err(Diagnostic::Type { span, .. }) => Some((span.lo, span.hi)),
+            _ => None,
+        };
+        assert_eq!(span, blamed, "got {r:?}");
     }
 
     /// A constructor of a several-constructor union names the first other
     /// constructor it fails to match.
+    ///
+    /// `Result` has two constructors, so the other one is `Err` whatever their
+    /// declaration order; `other_ctor_is_the_first_in_declaration_order` pins
+    /// the order rule on a three-constructor union.
     #[test]
     fn multi_ctor_param_names_the_other_ctor() {
         let src = "module Main exposing (main)\n\n\
@@ -5968,6 +5985,35 @@ mod tests {
         );
     }
 
+    /// The other constructor named is the first one in declaration order that
+    /// is not the pattern's own: `Red` for `Green` and for `Blue`, `Green` for
+    /// `Red`.
+    #[test]
+    fn other_ctor_is_the_first_in_declaration_order() {
+        for (pat, other) in [("Red", "Green"), ("Green", "Red"), ("Blue", "Red")] {
+            let src = format!(
+                "module Main exposing (main)\n\n\
+                 type Color\n    = Red\n    | Green\n    | Blue\n\n\
+                 f : Color -> Int\n\
+                 f {pat} =\n    1\n\n\
+                 main =\n    f Red\n"
+            );
+            let (m, mut i) = canon_src(&src).expect("fixture must parse and canonicalise");
+            let r = infer(&m, &mut i);
+            assert_eq!(
+                refusal_of(&r),
+                Some((
+                    BindingSite::FunctionParam,
+                    Refutation::Ctor {
+                        ctor: pat.into(),
+                        other: other.into(),
+                    }
+                )),
+                "`f {pat}` names `{other}`, got {r:?}"
+            );
+        }
+    }
+
     /// A refused `let` binder is a `let` binding in every rendered word, never
     /// a parameter.
     #[test]
@@ -5987,6 +6033,19 @@ mod tests {
             )),
             "got {r:?}"
         );
+        // The blame covers the parenthesised binder, as the render golden
+        // `type_refutable_let_ctor` draws it.
+        let blamed = src.find("(Just x)").and_then(|lo| {
+            Some((
+                u32::try_from(lo).ok()?,
+                u32::try_from(lo.checked_add(8)?).ok()?,
+            ))
+        });
+        let span = match &r {
+            Err(Diagnostic::Type { span, .. }) => Some((span.lo, span.hi)),
+            _ => None,
+        };
+        assert_eq!(span, blamed, "got {r:?}");
         let Err(d) = r else {
             return;
         };
@@ -6009,12 +6068,26 @@ mod tests {
     }
 
     /// A literal lambda parameter is refused as a literal at a lambda site.
+    ///
+    /// A lambda parameter opens with a binder atom (`_`, `(`, `{`, a name), so
+    /// the parser refuses a bare literal before this gate; a literal reaches
+    /// the gate parenthesised.
     #[test]
     fn lambda_literal_param() {
+        let bare = "module Main exposing (main)\n\n\
+                    apply : (Int -> Int) -> Int\n\
+                    apply f =\n    f 1\n\n\
+                    main =\n    apply (\\1 -> 0)\n";
+        let mut bare_interner = Interner::new();
+        let parsed = ipe_parse::parse_module(bare, &mut bare_interner);
+        assert!(
+            matches!(parsed, Err(Diagnostic::Parse { .. })),
+            "a bare literal lambda parameter is a parse error, got {parsed:?}"
+        );
         let src = "module Main exposing (main)\n\n\
                    apply : (Int -> Int) -> Int\n\
                    apply f =\n    f 1\n\n\
-                   main =\n    apply (\\1 -> 0)\n";
+                   main =\n    apply (\\(1) -> 0)\n";
         let (m, mut i) = canon_src(src).expect("fixture must parse and canonicalise");
         let r = infer(&m, &mut i);
         assert_eq!(

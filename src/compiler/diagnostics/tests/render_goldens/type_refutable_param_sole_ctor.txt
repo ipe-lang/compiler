@@ -2,10 +2,10 @@
 
 `Meters` is the only constructor of `Meters`, so this pattern always matches, but a function parameter does not unwrap a constructor yet.
 
- --> test.ipe:7:8
+ --> test.ipe:7:7
   |
 7 | toInt (Meters n) =
-  |        ^^^^^^^^ this unwraps `Meters`
+  |       ^^^^^^^^^^ this unwraps `Meters`
   |
   = help: bind the value to a name and unwrap it in the body, e.g. `case value of Meters inner -> inner`
 
