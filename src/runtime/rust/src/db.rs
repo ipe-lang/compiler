@@ -1716,8 +1716,6 @@ fn parse_decimal(s: &str) -> Option<u32> {
 /// Why a connection was refused at the engine-version gate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EngineVersionError {
-    /// The build's sqlx driver is not a [`DbEngine`] with a declared floor.
-    UnknownEngine,
     /// The engine's version report did not parse.
     Unparseable { engine: DbEngine },
     /// The engine is older than its [`DbEngine::version_floor`].
@@ -1730,9 +1728,6 @@ pub enum EngineVersionError {
 impl std::fmt::Display for EngineVersionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match *self {
-            Self::UnknownEngine => {
-                f.write_str("db: unsupported database driver (no version floor is declared for it)")
-            }
             Self::Unparseable { engine } => write!(
                 f,
                 "db: could not parse the {engine} server version; Ipe.Db requires {engine} >= {}",

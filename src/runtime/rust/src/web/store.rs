@@ -1581,8 +1581,7 @@ impl StoreOpenError {
                     | SsrfRefusal::UnpinnableTlsName { .. } => true,
                 },
                 DbConnectError::EngineRefused(refused) => match refused {
-                    EngineVersionError::UnknownEngine
-                    | EngineVersionError::Unparseable { .. }
+                    EngineVersionError::Unparseable { .. }
                     | EngineVersionError::BelowFloor { .. } => true,
                 },
                 // Without the relay the deny-private policy refuses the dial,
@@ -3269,9 +3268,6 @@ mod tests {
                 SsrfRefusal::UnpinnableTlsName {
                     host: crate::ssrf::ConfiguredHost::from_config("db.example".to_owned()),
                 },
-            )),
-            StoreOpenError::Connect(DbConnectError::EngineRefused(
-                EngineVersionError::UnknownEngine,
             )),
             StoreOpenError::Connect(DbConnectError::EngineRefused(
                 EngineVersionError::Unparseable {
