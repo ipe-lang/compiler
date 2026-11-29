@@ -4172,10 +4172,6 @@ pub fn db_open<E: Send + From<String> + crate::FromIpeError + 'static>(
 
 // ─── Ipe.Db.Location — the typed location `Db.open` takes ─────────────────────
 
-/// The most bytes a SQLite file name may hold, in the anchored form the driver
-/// receives: the local file-name ceiling, which is SQLite's unix `MAX_PATHNAME`.
-const SQLITE_FILE_NAME_MAX: usize = crate::path_core::LOCAL_FILE_NAME_MAX;
-
 /// The runtime-authored URL of a private in-memory database.
 ///
 /// Each parse names a fresh database that every connection of one pool shares.
@@ -4263,7 +4259,7 @@ impl DbLocationRefusal {
 /// Built only by [`SqliteFileName::parse_under`], which reads the text and its
 /// `./`-anchored form as a [`LocalFileName`](crate::path_core::LocalFileName):
 /// never empty, never `:memory:`, never a `file:` URI, never a network path,
-/// and at most [`SQLITE_FILE_NAME_MAX`] bytes once anchored.
+/// and at most [`crate::path_core::LOCAL_FILE_NAME_MAX`] bytes once anchored.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct SqliteFileName(String);
 
@@ -9931,7 +9927,7 @@ mod tests {
                     shown: DefaultPath::Absolute,
                 }
             );
-            let long = format!("/{}", "a".repeat(SQLITE_FILE_NAME_MAX));
+            let long = format!("/{}", "a".repeat(crate::path_core::LOCAL_FILE_NAME_MAX));
             for cwd in [
                 None,
                 Some("/a:b"),
@@ -18700,27 +18696,27 @@ mod tests {
             );
         }
 
-        /// The anchored name may hold [`SQLITE_FILE_NAME_MAX`] bytes and no more.
+        /// The anchored name may hold [`crate::path_core::LOCAL_FILE_NAME_MAX`] bytes and no more.
         #[test]
         fn a_file_name_past_the_ceiling_is_refused() {
             let unix = crate::path_core::Regime::Unix;
-            let at_ceiling = "a".repeat(SQLITE_FILE_NAME_MAX - 2);
+            let at_ceiling = "a".repeat(crate::path_core::LOCAL_FILE_NAME_MAX - 2);
             let sealed = seal_name(&at_ceiling, unix);
             assert!(
                 sealed
                     .as_ref()
-                    .is_ok_and(|name| name.len() == SQLITE_FILE_NAME_MAX),
+                    .is_ok_and(|name| name.len() == crate::path_core::LOCAL_FILE_NAME_MAX),
                 "{sealed:?}"
             );
-            let past = "a".repeat(SQLITE_FILE_NAME_MAX - 1);
+            let past = "a".repeat(crate::path_core::LOCAL_FILE_NAME_MAX - 1);
             assert_eq!(
                 seal_name(&past, unix),
                 Err(crate::path_core::LocalFileRefusal::TooLong {
-                    len: SQLITE_FILE_NAME_MAX + 1
+                    len: crate::path_core::LOCAL_FILE_NAME_MAX + 1
                 })
             );
             let refused = DbLocationRefusal::from(crate::path_core::LocalFileRefusal::TooLong {
-                len: SQLITE_FILE_NAME_MAX + 1,
+                len: crate::path_core::LOCAL_FILE_NAME_MAX + 1,
             })
             .into_error();
             assert!(matches!(
