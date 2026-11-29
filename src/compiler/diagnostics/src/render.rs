@@ -3003,7 +3003,7 @@ fn help_text(line: &HelpLine) -> Option<String> {
         HelpLine::MissingConstructor(name) => Some(format!("help: add a branch for `{name}`")),
         // Source-free fallback: the source-aware [`suggestion_text`] is used in
         // the render footer, but this arm keeps `help_text` total over `HelpLine`.
-        HelpLine::Suggest(s) => Some(format!("help: replace with `{}`", s.replacement)),
+        HelpLine::Suggest(s) => Some(suggestion_help(s, None)),
         HelpLine::SecondarySpan { .. } => None,
         HelpLine::SeeExplain(topic) => Some(format!(
             "help: → run `{DOC_HINT_CMD} {topic}` to learn more"
@@ -3074,18 +3074,37 @@ fn binding_remedy(cause: &Refutation) -> String {
     }
 }
 
-/// Render a suggestion as a `help: replace ... with ...` line.
+/// Render a source-scoped suggestion as its help line.
 ///
-/// The edit is spelled out only when `source` holds exactly `s.replaces` over
-/// the suggestion's span; any other text there (a stale or mismatched source)
-/// renders the source-free did-you-mean, never a claim about the wrong text.
+/// An edit is spelled out only when `source` holds exactly `s.replaces` over
+/// the suggestion's span; a stale or mismatched source renders the
+/// did-you-mean, never a claim about the wrong text. The wording is
+/// [`suggestion_help`]'s.
 fn suggestion_text(s: &Suggestion, source: &str) -> String {
     let lo = s.span.lo as usize;
     let hi = s.span.hi as usize;
     if !s.replaces.is_empty() && source.get(lo..hi) == Some(&*s.replaces) {
-        format!("help: replace `{}` with `{}`", s.replaces, s.replacement)
+        suggestion_help(s, Some(&s.replaces))
     } else {
         did_you_mean_footer(&[&*s.replacement])
+    }
+}
+
+/// The help line for a suggestion, worded by its applicability.
+///
+/// Only an [`Applicability::MachineApplicable`] edit reads as a replacement;
+/// every other suggestion is a guess and reads as one ("did you mean"), so the
+/// text never claims more certainty than the edit carries. `seen` is the
+/// proven text at the suggestion's span, named in the replacement when known.
+fn suggestion_help(s: &Suggestion, seen: Option<&str>) -> String {
+    match s.applicability {
+        Applicability::MachineApplicable => seen.map_or_else(
+            || format!("help: replace with `{}`", s.replacement),
+            |seen| format!("help: replace `{seen}` with `{}`", s.replacement),
+        ),
+        Applicability::MaybeIncorrect | Applicability::HasPlaceholders => {
+            did_you_mean_footer(&[&*s.replacement])
+        }
     }
 }
 
@@ -4452,6 +4471,77 @@ mod tests {
         );
         // Re-render is byte-identical (deterministic).
         assert_eq!(out, render(&d, "n.ipe", src));
+    }
+
+    /// A sole guess two edits away is `MaybeIncorrect`: even with a proven
+    /// region it reads as a guess, never as a replacement.
+    #[test]
+    fn plausible_single_hit_renders_did_you_mean_not_replace() {
+        let src = "lenght\n";
+        let d = Diagnostic::Name {
+            span: Span::new(0, 6),
+            msg: NameError::ValueNotFound {
+                name: "lenght".into(),
+                suggestions: Candidates::at(
+                    EditTarget::whole(Span::new(0, 6), "lenght"),
+                    ranked("lenght", &["lengths"]),
+                ),
+            },
+        };
+        assert!(
+            d.help().iter().any(|line| matches!(
+                line,
+                HelpLine::Suggest(Suggestion {
+                    applicability: Applicability::MaybeIncorrect,
+                    ..
+                })
+            )),
+            "the fixture is a plausible guess with a region: {:?}",
+            d.help()
+        );
+        let out = render(&d, "n.ipe", src);
+        assert!(!out.contains("replace `"), "a guess is no edit:\n{out}");
+        assert!(
+            out.contains("= help: did you mean `lengths`?"),
+            "a guess reads as a guess:\n{out}"
+        );
+    }
+
+    /// The wording is a function of applicability alone: the same suggestion
+    /// reads as a replacement only when it is machine-applicable, through
+    /// both the source-scoped and the source-free renderers.
+    #[test]
+    fn suggestion_wording_follows_applicability() {
+        let src = "lenght\n";
+        let at = |applicability| Suggestion {
+            span: Span::new(0, 6),
+            replaces: "lenght".into(),
+            replacement: "length".into(),
+            applicability,
+        };
+        assert_eq!(
+            suggestion_text(&at(Applicability::MachineApplicable), src),
+            "help: replace `lenght` with `length`"
+        );
+        assert_eq!(
+            help_text(&HelpLine::Suggest(at(Applicability::MachineApplicable))).as_deref(),
+            Some("help: replace with `length`")
+        );
+        for guess in [
+            Applicability::MaybeIncorrect,
+            Applicability::HasPlaceholders,
+        ] {
+            assert_eq!(
+                suggestion_text(&at(guess), src),
+                "help: did you mean `length`?",
+                "{guess:?}"
+            );
+            assert_eq!(
+                help_text(&HelpLine::Suggest(at(guess))).as_deref(),
+                Some("help: did you mean `length`?"),
+                "{guess:?}"
+            );
+        }
     }
 
     /// A suggestion whose span holds other text than it `replaces` never claims
