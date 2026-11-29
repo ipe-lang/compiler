@@ -99,8 +99,9 @@ pub const HTTP_DENY_PRIVATE: ScopedFlagKey = ScopedFlagKey::new(
         feature: Feature::Dial,
         lifetime: Lifetime::Startup,
         subsystem: Subsystem::Http,
-        purpose: "Refuse every outbound HTTP, WebSocket, SMTP and database connection \
-                  to an RFC-1918 private, loopback or link-local address, closing the \
+        purpose: "Refuse every outbound HTTP, WebSocket, SMTP, database and Redis \
+                  session-store connection to an RFC-1918 private, loopback or \
+                  link-local address, closing the \
                   SSRF surface. Unset, the guard is on in every `ipe release` artifact \
                   and production posture, and off only in a development binary in a \
                   dev posture that has bound no listener beyond loopback. `1`, `true`, \

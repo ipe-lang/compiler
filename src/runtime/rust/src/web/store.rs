@@ -1573,6 +1573,9 @@ pub enum StoreOpenError {
     /// The Redis client could not connect or answer `PING`.
     #[cfg(feature = "redis_store")]
     Redis(redis::ErrorKind),
+    /// The deny-private gate refused the Redis dial target.
+    #[cfg(feature = "redis_store")]
+    RedisDial(RedisDialRefusal),
 }
 
 #[cfg(any(feature = "db", feature = "redis_store"))]
@@ -1591,6 +1594,8 @@ impl std::fmt::Display for StoreOpenError {
             Self::Schema(failure) => write!(f, "session table setup failed: {failure}"),
             #[cfg(feature = "redis_store")]
             Self::Redis(kind) => write!(f, "redis error ({kind:?})"),
+            #[cfg(feature = "redis_store")]
+            Self::RedisDial(refused) => write!(f, "{refused}"),
         }
     }
 }
@@ -1663,6 +1668,10 @@ impl StoreOpenError {
             Self::Schema(_) => false,
             #[cfg(feature = "redis_store")]
             Self::Redis(kind) => redis_kind_refuses(*kind),
+            // A target the gate did not admit is never dialled; memory would
+            // silently run without the configured store.
+            #[cfg(feature = "redis_store")]
+            Self::RedisDial(_) => true,
         }
     }
 }
@@ -1701,6 +1710,8 @@ fn store_refused_error(backend: &'static str, refused: StoreOpenError) -> StoreC
         StoreOpenError::Schema(failure) => StoreLocationRefusal::Schema(failure),
         #[cfg(feature = "redis_store")]
         StoreOpenError::Redis(kind) => StoreLocationRefusal::Redis(kind),
+        #[cfg(feature = "redis_store")]
+        StoreOpenError::RedisDial(refused) => StoreLocationRefusal::RedisDial(refused),
     };
     StoreConfigError::Location { backend, cause }
 }
@@ -1722,7 +1733,7 @@ fn store_unavailable_message(backend: &str, refused: &StoreOpenError) -> String 
 /// it). Implements `sqliteStore`.
 #[cfg(feature = "db")]
 pub struct SqliteStore<Model, Msg> {
-    pool: sqlx::SqlitePool,
+    pool: crate::db::HeldPool<sqlx::Sqlite>,
     mem_cache: RwLock<SessionMap<Model, Msg>>,
     ttl: Duration,
     /// The live process's Model schema tag (H24): a checkpoint row whose
@@ -1736,10 +1747,13 @@ pub struct SqliteStore<Model, Msg> {
 
 #[cfg(feature = "db")]
 impl<Model, Msg> SqliteStore<Model, Msg> {
-    /// The store's own vetted pool, for a test that edits the schema under it.
+    /// A connection from the store's own pool, for a test that edits the
+    /// schema under it.
     #[cfg(test)]
-    pub(super) const fn pool(&self) -> &sqlx::SqlitePool {
-        &self.pool
+    pub(super) async fn checkout(
+        &self,
+    ) -> Result<sqlx::pool::PoolConnection<sqlx::Sqlite>, sqlx::Error> {
+        self.pool.checkout().await
     }
 
     /// Open `path` as a SQLite store, for a test that names it as text.
@@ -1789,15 +1803,18 @@ impl<Model, Msg> SqliteStore<Model, Msg> {
         }
         .await
         .map_err(|e| StoreOpenError::Schema(Self::failure(&e)))?;
-        if let Err(refused) = crate::db::own_pool(
+        let pool = match crate::db::HeldPool::own(
             crate::db::PoolRole::SessionStore,
-            &pool,
+            pool,
             crate::db::SESSION_STORE_POOLS,
         ) {
-            return Err(StoreOpenError::Connect(
-                crate::db::refuse_unowned(pool, refused).await,
-            ));
-        }
+            Ok(held) => held,
+            Err((refused, pool)) => {
+                return Err(StoreOpenError::Connect(
+                    crate::db::refuse_unowned(pool, refused).await,
+                ));
+            }
+        };
         Ok(SqliteStore {
             pool,
             mem_cache: RwLock::new(HashMap::new()),
@@ -1827,7 +1844,7 @@ impl<Model, Msg> SqliteStore<Model, Msg> {
 
     async fn write_row(&self, sid: &str, blob: String) -> Result<(), WriteFault> {
         let done = async {
-            let mut held = crate::db::checkout(&self.pool).await?;
+            let mut held = self.pool.checkout().await?;
             sqlx::query(
                 "INSERT INTO ipe_sessions (sid, blob, last_seen, schema_tag) VALUES (?, ?, ?, ?) \
              ON CONFLICT(sid) DO UPDATE SET blob=excluded.blob, \
@@ -1846,7 +1863,7 @@ impl<Model, Msg> SqliteStore<Model, Msg> {
 
     async fn touch_row(&self, sid: &str) -> Result<(), WriteFault> {
         let done = async {
-            let mut held = crate::db::checkout(&self.pool).await?;
+            let mut held = self.pool.checkout().await?;
             sqlx::query("UPDATE ipe_sessions SET last_seen = ? WHERE sid = ?")
                 .bind(now_secs())
                 .bind(sid)
@@ -1859,7 +1876,7 @@ impl<Model, Msg> SqliteStore<Model, Msg> {
 
     async fn delete_row(&self, sid: &str) -> Result<(), WriteFault> {
         let done = async {
-            let mut held = crate::db::checkout(&self.pool).await?;
+            let mut held = self.pool.checkout().await?;
             sqlx::query("DELETE FROM ipe_sessions WHERE sid = ?")
                 .bind(sid)
                 .execute(&mut *held)
@@ -1871,7 +1888,7 @@ impl<Model, Msg> SqliteStore<Model, Msg> {
 
     async fn prune_rows(&self) -> Result<(), WriteFault> {
         let done = async {
-            let mut held = crate::db::checkout(&self.pool).await?;
+            let mut held = self.pool.checkout().await?;
             sqlx::query("DELETE FROM ipe_sessions WHERE last_seen < ?")
                 .bind(ttl_cutoff(now_secs(), self.ttl))
                 .execute(&mut *held)
@@ -1884,7 +1901,7 @@ impl<Model, Msg> SqliteStore<Model, Msg> {
     /// The persisted blob under `sid`, if its row is within the idle TTL.
     async fn read_row(&self, sid: &str) -> Option<String> {
         let row = async {
-            let mut held = crate::db::checkout(&self.pool).await?;
+            let mut held = self.pool.checkout().await?;
             sqlx::query_as::<_, (String,)>(
                 "SELECT blob FROM ipe_sessions WHERE sid = ? AND last_seen >= ?",
             )
@@ -2008,7 +2025,7 @@ where
 /// `postgres://user:pass@host/db` URL. Implements `postgresStore`.
 #[cfg(feature = "db")]
 pub struct PostgresStore<Model, Msg> {
-    pool: sqlx::PgPool,
+    pool: crate::db::HeldPool<sqlx::Postgres>,
     mem_cache: RwLock<SessionMap<Model, Msg>>,
     ttl: Duration,
     /// See [`SqliteStore::schema_tag`] — same H24 reject-before-deserialize gate.
@@ -2067,15 +2084,18 @@ impl<Model, Msg> PostgresStore<Model, Msg> {
         }
         .await
         .map_err(|e| StoreOpenError::Schema(Self::failure(&e)))?;
-        if let Err(refused) = crate::db::own_pool(
+        let pool = match crate::db::HeldPool::own(
             crate::db::PoolRole::SessionStore,
-            &pool,
+            pool,
             crate::db::SESSION_STORE_POOLS,
         ) {
-            return Err(StoreOpenError::Connect(
-                crate::db::refuse_unowned(pool, refused).await,
-            ));
-        }
+            Ok(held) => held,
+            Err((refused, pool)) => {
+                return Err(StoreOpenError::Connect(
+                    crate::db::refuse_unowned(pool, refused).await,
+                ));
+            }
+        };
         Ok(PostgresStore {
             pool,
             mem_cache: RwLock::new(HashMap::new()),
@@ -2105,7 +2125,7 @@ impl<Model, Msg> PostgresStore<Model, Msg> {
 
     async fn write_row(&self, sid: &str, blob: String) -> Result<(), WriteFault> {
         let done = async {
-            let mut held = crate::db::checkout(&self.pool).await?;
+            let mut held = self.pool.checkout().await?;
             sqlx::query(
                 "INSERT INTO ipe_sessions (sid, blob, last_seen, schema_tag) \
              VALUES ($1, $2, $3, $4) \
@@ -2125,7 +2145,7 @@ impl<Model, Msg> PostgresStore<Model, Msg> {
 
     async fn touch_row(&self, sid: &str) -> Result<(), WriteFault> {
         let done = async {
-            let mut held = crate::db::checkout(&self.pool).await?;
+            let mut held = self.pool.checkout().await?;
             sqlx::query("UPDATE ipe_sessions SET last_seen = $1 WHERE sid = $2")
                 .bind(now_secs())
                 .bind(sid)
@@ -2138,7 +2158,7 @@ impl<Model, Msg> PostgresStore<Model, Msg> {
 
     async fn delete_row(&self, sid: &str) -> Result<(), WriteFault> {
         let done = async {
-            let mut held = crate::db::checkout(&self.pool).await?;
+            let mut held = self.pool.checkout().await?;
             sqlx::query("DELETE FROM ipe_sessions WHERE sid = $1")
                 .bind(sid)
                 .execute(&mut *held)
@@ -2150,7 +2170,7 @@ impl<Model, Msg> PostgresStore<Model, Msg> {
 
     async fn prune_rows(&self) -> Result<(), WriteFault> {
         let done = async {
-            let mut held = crate::db::checkout(&self.pool).await?;
+            let mut held = self.pool.checkout().await?;
             sqlx::query("DELETE FROM ipe_sessions WHERE last_seen < $1")
                 .bind(ttl_cutoff(now_secs(), self.ttl))
                 .execute(&mut *held)
@@ -2163,7 +2183,7 @@ impl<Model, Msg> PostgresStore<Model, Msg> {
     /// The persisted blob under `sid`, if its row is within the idle TTL.
     async fn read_row(&self, sid: &str) -> Option<String> {
         let row = async {
-            let mut held = crate::db::checkout(&self.pool).await?;
+            let mut held = self.pool.checkout().await?;
             sqlx::query_as::<_, (String,)>(
                 "SELECT blob FROM ipe_sessions WHERE sid = $1 AND last_seen >= $2",
             )
@@ -2299,6 +2319,10 @@ pub struct RedisStore<Model, Msg> {
 impl<Model, Msg> RedisStore<Model, Msg> {
     /// Open `addr` as a Redis store, for a test that names it as text.
     #[cfg(test)]
+    ///
+    /// The dial gate is off: these tests exercise the store against a local
+    /// server, and the gate's own refusals are driven through
+    /// [`RedisUrl::vetted_with`].
     pub(crate) async fn open_text(
         addr: &str,
         ttl: Duration,
@@ -2306,16 +2330,28 @@ impl<Model, Msg> RedisStore<Model, Msg> {
     ) -> Result<Self, StoreOpenError> {
         let url = RedisUrl::parse(addr)
             .ok_or(StoreOpenError::Redis(redis::ErrorKind::InvalidClientConfig))?;
-        Self::new(url, ttl, schema_tag).await
+        Self::connect(url, ttl, schema_tag).await
     }
 
-    /// Open the Redis session store at `url`.
+    /// Open the Redis session store at `url`, once the deny-private gate
+    /// admits its dial target.
     ///
     /// # Errors
     ///
-    /// [`StoreOpenError::Redis`] when the client cannot connect or answer `PING`;
-    /// it keeps only the error kind, never the driver message.
+    /// [`StoreOpenError::RedisDial`] when the gate refuses the target, and
+    /// [`StoreOpenError::Redis`] when the client cannot connect or answer
+    /// `PING`; it keeps only the error kind, never the driver message.
     pub(crate) async fn new(
+        url: RedisUrl,
+        ttl: Duration,
+        schema_tag: [u8; 32],
+    ) -> Result<Self, StoreOpenError> {
+        let url = url.vetted().await.map_err(StoreOpenError::RedisDial)?;
+        Self::connect(url, ttl, schema_tag).await
+    }
+
+    /// Connect to `url` as it stands, which the caller has vetted.
+    async fn connect(
         url: RedisUrl,
         ttl: Duration,
         schema_tag: [u8; 32],
@@ -2547,6 +2583,193 @@ impl RedisUrl {
         };
         info.ok().map(Self)
     }
+
+    /// This URL with its dial target admitted by the deny-private gate under
+    /// the environment's policy and the system resolver.
+    ///
+    /// # Errors
+    ///
+    /// The gate's [`RedisDialRefusal`].
+    #[cfg(any(
+        feature = "http_client",
+        feature = "websocket_client",
+        feature = "db",
+        feature = "db-sqlite",
+        feature = "db-postgres"
+    ))]
+    async fn vetted(self) -> Result<Self, RedisDialRefusal> {
+        self.vetted_with(
+            crate::ssrf::DialPolicy::from_env(),
+            &crate::ssrf::SystemResolver,
+        )
+        .await
+    }
+
+    /// A build without the dial gate proves no Redis target safe, so it
+    /// refuses every one.
+    ///
+    /// # Errors
+    ///
+    /// Always [`RedisDialRefusal::NoGate`].
+    #[cfg(not(any(
+        feature = "http_client",
+        feature = "websocket_client",
+        feature = "db",
+        feature = "db-sqlite",
+        feature = "db-postgres"
+    )))]
+    #[allow(clippy::unused_async)] // the gated build's twin resolves the host
+    async fn vetted(self) -> Result<Self, RedisDialRefusal> {
+        Err(RedisDialRefusal::NoGate)
+    }
+
+    /// This URL with its dial target admitted under `policy`, resolving
+    /// through `resolver`.
+    ///
+    /// Under deny-private a TCP host is vetted and replaced by its vetted
+    /// address, so the client never resolves the name again (no DNS
+    /// rebinding); a Unix socket reaches the local server exactly as loopback
+    /// TCP does and is refused; a TLS host keeps its name for certificate
+    /// verification, so only an IP-literal one, vetted, is admitted. With the
+    /// policy off every target passes unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`RedisDialRefusal::Host`] when the gate refuses the host or socket,
+    /// [`RedisDialRefusal::TlsName`] for a named TLS host under deny-private.
+    #[cfg(any(
+        feature = "http_client",
+        feature = "websocket_client",
+        feature = "db",
+        feature = "db-sqlite",
+        feature = "db-postgres"
+    ))]
+    async fn vetted_with<R: crate::ssrf::HostResolver>(
+        self,
+        policy: crate::ssrf::DialPolicy,
+        resolver: &R,
+    ) -> Result<Self, RedisDialRefusal> {
+        use crate::ssrf::{ConfiguredHost, DialPolicy, SsrfRefusal, VettedDial};
+        let Self(mut info) = self;
+        match policy {
+            DialPolicy::AllowAll => return Ok(Self(info)),
+            DialPolicy::DenyPrivate => {}
+        }
+        let vet = |host: &str, port: u16| {
+            let host = ConfiguredHost::from_config(host.to_owned());
+            async move {
+                VettedDial::for_configured_host_with(policy, resolver, &host, port)
+                    .await
+                    .map_err(RedisDialRefusal::Host)
+            }
+        };
+        info.addr = match info.addr {
+            redis::ConnectionAddr::Tcp(host, port) => {
+                let dial = vet(&host, port).await?;
+                redis::ConnectionAddr::Tcp(dial.dial_host(&host), port)
+            }
+            redis::ConnectionAddr::TcpTls {
+                host,
+                port,
+                insecure,
+                tls_params,
+            } => {
+                if crate::ssrf::strip_ipv6_brackets(&host)
+                    .parse::<std::net::IpAddr>()
+                    .is_err()
+                {
+                    return Err(RedisDialRefusal::TlsName);
+                }
+                vet(&host, port).await?;
+                redis::ConnectionAddr::TcpTls {
+                    host,
+                    port,
+                    insecure,
+                    tls_params,
+                }
+            }
+            redis::ConnectionAddr::Unix(_) => {
+                return Err(RedisDialRefusal::Host(SsrfRefusal::LocalSocket));
+            }
+        };
+        Ok(Self(info))
+    }
+}
+
+/// Why the deny-private gate refused a Redis store's dial target.
+///
+/// A refused host is the operator's configured name or address, never part
+/// of the URL's credentials.
+#[cfg(feature = "redis_store")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RedisDialRefusal {
+    /// The gate refused the host or the socket.
+    #[cfg(any(
+        feature = "http_client",
+        feature = "websocket_client",
+        feature = "db",
+        feature = "db-sqlite",
+        feature = "db-postgres"
+    ))]
+    Host(crate::ssrf::SsrfRefusal),
+    /// A TLS host keeps its name for certificate verification, so its dial
+    /// cannot be pinned to the vetted address.
+    #[cfg(any(
+        feature = "http_client",
+        feature = "websocket_client",
+        feature = "db",
+        feature = "db-sqlite",
+        feature = "db-postgres"
+    ))]
+    TlsName,
+    /// This build compiles no dial gate, so no Redis target is proven safe.
+    #[cfg(not(any(
+        feature = "http_client",
+        feature = "websocket_client",
+        feature = "db",
+        feature = "db-sqlite",
+        feature = "db-postgres"
+    )))]
+    NoGate,
+}
+
+#[cfg(feature = "redis_store")]
+impl std::fmt::Display for RedisDialRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            #[cfg(any(
+                feature = "http_client",
+                feature = "websocket_client",
+                feature = "db",
+                feature = "db-sqlite",
+                feature = "db-postgres"
+            ))]
+            Self::Host(refused) => write!(f, "{refused}"),
+            #[cfg(any(
+                feature = "http_client",
+                feature = "websocket_client",
+                feature = "db",
+                feature = "db-sqlite",
+                feature = "db-postgres"
+            ))]
+            Self::TlsName => f.write_str(
+                "blocked: a TLS Redis host is verified by name, so its dial cannot be \
+                 pinned to the vetted address; use an IP-literal host \
+                 (IPE_HTTP_DENY_PRIVATE)",
+            ),
+            #[cfg(not(any(
+                feature = "http_client",
+                feature = "websocket_client",
+                feature = "db",
+                feature = "db-sqlite",
+                feature = "db-postgres"
+            )))]
+            Self::NoGate => f.write_str(
+                "blocked: this build has no deny-private dial gate, so no Redis host \
+                 is proven safe; build with the db feature",
+            ),
+        }
+    }
 }
 
 /// Why `IPE_WEB_STORE_PATH` names nothing the chosen backend can open.
@@ -2587,6 +2810,9 @@ pub enum StoreLocationRefusal {
     /// The Redis server refused the connection.
     #[cfg(feature = "redis_store")]
     Redis(redis::ErrorKind),
+    /// The deny-private gate refused the Redis dial target.
+    #[cfg(feature = "redis_store")]
+    RedisDial(RedisDialRefusal),
 }
 
 /// A requested backend this build cannot serve — a fail-closed startup error.
@@ -2783,6 +3009,12 @@ fn render_location_refusal(
         StoreLocationRefusal::Redis(kind) => {
             write_connect_refusal(out, backend, &StoreOpenError::Redis(kind).to_string())
         }
+        #[cfg(feature = "redis_store")]
+        StoreLocationRefusal::RedisDial(ref refused) => write_connect_refusal(
+            out,
+            backend,
+            &StoreOpenError::RedisDial(refused.clone()).to_string(),
+        ),
     }
 }
 
@@ -4048,7 +4280,7 @@ mod tests {
         .bind(encode_checkpoint(&TEST_TAG, None, &41_i32).unwrap())
         .bind(now_secs())
         .bind(hex::encode(TEST_TAG))
-        .execute(&s.pool)
+        .execute(&mut *s.pool.checkout().await.expect("a test connection"))
         .await
         .unwrap();
         assert!(matches!(
@@ -4093,7 +4325,7 @@ mod tests {
             // Read the raw column back and assert the format identity.
             let row: (String,) = sqlx::query_as("SELECT blob FROM ipe_sessions WHERE sid = ?")
                 .bind(SID)
-                .fetch_one(&s.pool)
+                .fetch_one(&mut *s.pool.checkout().await.expect("a test connection"))
                 .await
                 .unwrap();
             let framed = B64
@@ -4142,7 +4374,7 @@ mod tests {
         .bind("!! not base64 !!")
         .bind(now_secs())
         .bind(hex::encode(TEST_TAG))
-        .execute(&s.pool)
+        .execute(&mut *s.pool.checkout().await.expect("a test connection"))
         .await
         .unwrap();
         assert!(
@@ -4178,7 +4410,7 @@ mod tests {
             .bind("!! not base64 !!")
             .bind(now_secs())
             .bind(hex::encode(TEST_TAG))
-            .execute(&s.pool)
+            .execute(&mut *s.pool.checkout().await.expect("a test connection"))
             .await
             .unwrap();
         }
@@ -4267,7 +4499,7 @@ mod tests {
         .bind("41")
         .bind(now_secs())
         .bind(hex::encode(TEST_TAG))
-        .execute(&s.pool)
+        .execute(&mut *s.pool.checkout().await.expect("a test connection"))
         .await
         .unwrap();
         assert!(matches!(
@@ -5927,6 +6159,56 @@ mod tests {
         let _ = std::fs::remove_file(p);
     }
 
+    /// A dropped SQLite store frees its session-store slot, so any number of
+    /// open-then-drop cycles stay admitted, while one store past the ceiling of
+    /// live stores is refused and closed.
+    #[cfg(feature = "db")]
+    #[tokio::test]
+    async fn a_dropped_sqlite_store_frees_its_session_store_slot() {
+        let path = crate::scratch_core::test_private_root()
+            .join(format!("ipetest_slot_{}.db", std::process::id()));
+        let Some(p) = path.to_str() else {
+            return;
+        };
+        let _ = std::fs::remove_file(p);
+        let open = || SqliteStore::<(), ()>::open_text(p, Duration::from_secs(60), [3u8; 32]);
+        for cycle in 0..crate::db::SESSION_STORE_POOLS.saturating_mul(3) {
+            let opened = open().await;
+            assert!(opened.is_ok(), "cycle {cycle}: {:?}", opened.err());
+        }
+        let mut live = Vec::new();
+        for _ in 0..crate::db::SESSION_STORE_POOLS {
+            let opened = open().await;
+            assert!(opened.is_ok(), "{:?}", opened.as_ref().err());
+            live.push(opened);
+        }
+        let past = open().await;
+        assert!(
+            matches!(
+                &past,
+                Err(StoreOpenError::Connect(crate::db::DbConnectError::Unowned(
+                    crate::db::OwnedPoolRefusal::Full {
+                        role: crate::db::PoolRole::SessionStore,
+                        ceiling: crate::db::SESSION_STORE_POOLS,
+                    }
+                )))
+            ),
+            "one live store past the ceiling is refused: {:?}",
+            past.as_ref().err()
+        );
+        drop(live);
+        let reopened = open().await;
+        assert!(
+            reopened.is_ok(),
+            "the dropped live stores free their slots: {:?}",
+            reopened.as_ref().err()
+        );
+        drop(reopened);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{p}{suffix}"));
+        }
+    }
+
     /// Sqlite store: the durable-backend mirror of the additive restore — an
     /// OLD-Model checkpoint is reconstructed under the NEW Model across a
     /// "redeploy", proving the wiring is not file-store-only.
@@ -6367,7 +6649,7 @@ mod tests {
     async fn sqlite_rows<Model, Msg>(s: &SqliteStore<Model, Msg>, sid: &str) -> i64 {
         sqlx::query_as::<_, (i64,)>("SELECT count(*) FROM ipe_sessions WHERE sid = ?")
             .bind(sid)
-            .fetch_one(&s.pool)
+            .fetch_one(&mut *s.pool.checkout().await.expect("a test connection"))
             .await
             .unwrap()
             .0
@@ -6376,7 +6658,10 @@ mod tests {
     // Run `sql` against `s`'s own pool.
     #[cfg(feature = "db")]
     async fn sqlite_exec<Model, Msg>(s: &SqliteStore<Model, Msg>, sql: &'static str) {
-        sqlx::query(sql).execute(&s.pool).await.unwrap();
+        sqlx::query(sql)
+            .execute(&mut *s.pool.checkout().await.expect("a test connection"))
+            .await
+            .unwrap();
     }
 
     // A trigger that refuses every delete, so the row stays readable.
@@ -6681,7 +6966,7 @@ mod tests {
                 .bind(encode_checkpoint(&TEST_TAG, None, &41_i32).unwrap())
                 .bind(seen)
                 .bind(hex::encode(TEST_TAG))
-                .execute(&s.pool)
+                .execute(&mut *s.pool.checkout().await.expect("a test connection"))
                 .await
                 .unwrap();
             }
@@ -6879,6 +7164,105 @@ mod tests {
         );
         let shown = crate::system::refusal_text(&refused);
         assert!(shown.contains("AuthenticationFailed"), "{shown}");
+    }
+
+    /// Under deny-private a Redis store's dial target passes the same gate a
+    /// SQL connection's does: a private or loopback host and a Unix socket are
+    /// refused before any dial, a named TLS host cannot be pinned, and a public
+    /// host is pinned to its vetted address. With the policy off every target
+    /// passes unchanged. Each refusal refuses startup without the password.
+    #[cfg(all(
+        feature = "redis_store",
+        any(
+            feature = "http_client",
+            feature = "websocket_client",
+            feature = "db",
+            feature = "db-sqlite",
+            feature = "db-postgres"
+        )
+    ))]
+    #[tokio::test]
+    async fn redis_store_dial_target_passes_the_deny_private_gate() {
+        use crate::ssrf::DialPolicy;
+        use crate::ssrf::test_resolvers::{Answers, NoDns};
+        use redis::ConnectionAddr;
+        use std::net::{IpAddr, Ipv4Addr};
+        let parse = |text: &str| RedisUrl::parse(text).expect("a Redis URL");
+        let private = Answers(vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))]);
+        let public = Answers(vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]);
+        let tls = |host: &str| {
+            RedisUrl(redis::ConnectionInfo {
+                addr: ConnectionAddr::TcpTls {
+                    host: host.to_owned(),
+                    port: 6380,
+                    insecure: false,
+                    tls_params: None,
+                },
+                redis: redis::RedisConnectionInfo::default(),
+            })
+        };
+        let refusals = [
+            parse("redis://admin:s3cr3t-pw@127.0.0.1:6379/0")
+                .vetted_with(DialPolicy::DenyPrivate, &NoDns)
+                .await,
+            parse("redis://admin:s3cr3t-pw@[::1]:6379/0")
+                .vetted_with(DialPolicy::DenyPrivate, &NoDns)
+                .await,
+            parse("redis://admin:s3cr3t-pw@cache.internal:6379/0")
+                .vetted_with(DialPolicy::DenyPrivate, &private)
+                .await,
+            parse("redis+unix:///run/redis.sock")
+                .vetted_with(DialPolicy::DenyPrivate, &NoDns)
+                .await,
+            tls("cache.example")
+                .vetted_with(DialPolicy::DenyPrivate, &public)
+                .await,
+            tls("10.0.0.5")
+                .vetted_with(DialPolicy::DenyPrivate, &NoDns)
+                .await,
+        ];
+        for refused in refusals {
+            assert!(refused.is_err(), "a target the gate refuses was admitted");
+            if let Err(refused) = refused {
+                let open = StoreOpenError::RedisDial(refused);
+                assert!(open.is_policy_refusal(), "{open}");
+                assert_store_refusal_credential_free("redis", &open);
+            }
+        }
+        let socket = parse("redis+unix:///run/redis.sock")
+            .vetted_with(DialPolicy::DenyPrivate, &NoDns)
+            .await;
+        assert!(
+            matches!(
+                socket.as_ref().err(),
+                Some(RedisDialRefusal::Host(
+                    crate::ssrf::SsrfRefusal::LocalSocket
+                ))
+            ),
+            "{:?}",
+            socket.err()
+        );
+        let pinned = parse("redis://admin:s3cr3t-pw@cache.example:6379/0")
+            .vetted_with(DialPolicy::DenyPrivate, &public)
+            .await
+            .map(|url| url.0.addr);
+        assert_eq!(
+            pinned.ok(),
+            Some(ConnectionAddr::Tcp("1.1.1.1".to_owned(), 6379)),
+            "a public host is dialled at its vetted address, never by name"
+        );
+        for text in [
+            "redis://127.0.0.1:6379/0",
+            "redis+unix:///run/redis.sock",
+            "redis://cache.internal:6379/0",
+        ] {
+            let before = parse(text).0.addr;
+            let after = parse(text)
+                .vetted_with(DialPolicy::AllowAll, &NoDns)
+                .await
+                .map(|url| url.0.addr);
+            assert_eq!(after.ok(), Some(before), "{text}");
+        }
     }
 
     // The first word of the RESP command at the head of `buf`, and the bytes it spans.

@@ -256,7 +256,7 @@ pub(crate) fn connect_refusal<E: crate::FromIpeError>(
             IpeError::permission_denied().with_message(format!("{context}{refused}")),
         ),
         DbConnectError::RelayUnavailable
-        | DbConnectError::Unowned(OwnedPoolRefusal::Unavailable) => {
+        | DbConnectError::Unowned(OwnedPoolRefusal::Unavailable | OwnedPoolRefusal::Stopped) => {
             E::from_ipe_error(IpeError::unavailable(format!("{context}{refused}")))
         }
         DbConnectError::UntrustedLocation(location) => {
@@ -3179,9 +3179,11 @@ impl<DB: StaticEngine> OwnedPool for std::sync::Weak<sqlx::Pool<DB>> {
 /// A pool the program holds by value; the shutdown reaches it only weakly.
 ///
 /// The registry keeps a `Weak` handle, so the pool lives exactly as long as
-/// the program's last clone, and a stop closes it while it lives. The pool is
-/// lent through [`HeldPool::pool`], never cloned out of the `Arc`, so no copy
-/// outlives the registry's reach.
+/// the program's last clone, a stop closes it while it lives, and a pool its
+/// holders dropped frees its registry slot. No accessor yields the
+/// `sqlx::Pool` itself: the holder checks a connection out
+/// ([`HeldPool::checkout`]) or closes the pool ([`HeldPool::close`]), so no
+/// copy of the pool outlives the registry's reach.
 pub struct HeldPool<DB: StaticEngine>(std::sync::Arc<sqlx::Pool<DB>>);
 
 impl<DB: StaticEngine> Clone for HeldPool<DB> {
@@ -3191,31 +3193,58 @@ impl<DB: StaticEngine> Clone for HeldPool<DB> {
 }
 
 impl<DB: StaticEngine> HeldPool<DB> {
-    /// Hold `pool`, registered in `registry` under [`PoolRole::External`] with `ceiling`.
+    /// Hold `pool`, registered in `registry` under `role` with `ceiling`.
     ///
     /// # Errors
     ///
     /// The registry's [`OwnedPoolRefusal`], with the pool handed back for the
-    /// caller to close.
+    /// caller to close (see [`refuse_unowned`]).
     pub(crate) fn own_in(
+        role: PoolRole,
         pool: sqlx::Pool<DB>,
         registry: &OwnedPools,
         ceiling: usize,
     ) -> Result<Self, (OwnedPoolRefusal, sqlx::Pool<DB>)> {
         let held = std::sync::Arc::new(pool);
-        match registry.register(
-            PoolRole::External,
-            Box::new(std::sync::Arc::downgrade(&held)),
-            ceiling,
-        ) {
+        match registry.register(role, Box::new(std::sync::Arc::downgrade(&held)), ceiling) {
             Ok(()) => Ok(Self(held)),
             Err(refused) => Err((refused, std::sync::Arc::unwrap_or_clone(held))),
         }
     }
 
-    /// The held pool, lent.
-    pub(crate) fn pool(&self) -> &sqlx::Pool<DB> {
-        &self.0
+    /// Hold `pool`, registered in the process registry under `role` with `ceiling`.
+    ///
+    /// # Errors
+    ///
+    /// As [`HeldPool::own_in`]; the caller closes the pool and refuses it,
+    /// never serves it unowned.
+    pub(crate) fn own(
+        role: PoolRole,
+        pool: sqlx::Pool<DB>,
+        ceiling: usize,
+    ) -> Result<Self, (OwnedPoolRefusal, sqlx::Pool<DB>)> {
+        Self::own_in(role, pool, process_pools(), ceiling)
+    }
+
+    /// Check a connection out of the held pool (see [`checkout`]).
+    ///
+    /// # Errors
+    ///
+    /// The pool's `sqlx::Error` (a closed pool, a failed connect).
+    pub(crate) async fn checkout(&self) -> Result<sqlx::pool::PoolConnection<DB>, sqlx::Error> {
+        checkout(&self.0).await
+    }
+
+    /// Close the held pool, waiting for its connections to return.
+    pub(crate) async fn close(&self) {
+        self.0.close().await;
+    }
+
+    /// Whether the held pool is closed.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.is_closed()
     }
 }
 
@@ -3231,6 +3260,8 @@ pub enum OwnedPoolRefusal {
     },
     /// A registrant panicked while holding the registry.
     Unavailable,
+    /// The registry's pools were already closed for the process's stop.
+    Stopped,
 }
 
 impl std::fmt::Display for OwnedPoolRefusal {
@@ -3255,6 +3286,7 @@ impl std::fmt::Display for OwnedPoolRefusal {
                 }
             }
             Self::Unavailable => f.write_str("the owned-pool registry is unavailable"),
+            Self::Stopped => f.write_str("the process is stopping and has closed its pools"),
         }
     }
 }
@@ -3266,9 +3298,18 @@ type OwnedEntry = (PoolRole, Box<dyn OwnedPool>);
 /// every pool but the telemetry spill, then the spill.
 pub const CLOSE_STAGES: usize = 2;
 
+/// Whether a registry still admits pools.
+enum Admitting {
+    /// It admits pools; these are registered.
+    Open(Vec<OwnedEntry>),
+    /// [`OwnedPools::close_all`] ran: every pool it held is closing, and a
+    /// pool registered now would outlive the stop unclosed.
+    Stopped,
+}
+
 /// The pools a shutdown closes.
 pub struct OwnedPools {
-    entries: std::sync::Mutex<Vec<OwnedEntry>>,
+    entries: std::sync::Mutex<Admitting>,
 }
 
 impl OwnedPools {
@@ -3276,7 +3317,7 @@ impl OwnedPools {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            entries: std::sync::Mutex::new(Vec::new()),
+            entries: std::sync::Mutex::new(Admitting::Open(Vec::new())),
         }
     }
 
@@ -3288,15 +3329,19 @@ impl OwnedPools {
     /// # Errors
     ///
     /// [`OwnedPoolRefusal::Full`] at the ceiling, [`OwnedPoolRefusal::Unavailable`]
-    /// on a poisoned registry; the pool is not registered.
+    /// on a poisoned registry, [`OwnedPoolRefusal::Stopped`] once
+    /// [`OwnedPools::close_all`] ran; the pool is not registered.
     pub fn register(
         &self,
         role: PoolRole,
         pool: Box<dyn OwnedPool>,
         ceiling: usize,
     ) -> Result<(), OwnedPoolRefusal> {
-        let Ok(mut entries) = self.entries.lock() else {
+        let Ok(mut admitting) = self.entries.lock() else {
             return Err(OwnedPoolRefusal::Unavailable);
+        };
+        let Admitting::Open(entries) = &mut *admitting else {
+            return Err(OwnedPoolRefusal::Stopped);
         };
         entries.retain(|(_, held)| !held.is_closed_owned());
         if entries.iter().filter(|(held, _)| *held == role).count() >= ceiling {
@@ -3312,10 +3357,16 @@ impl OwnedPools {
     /// [`CloseLane::OneAtATime`] lane, whose pools close one after another, so
     /// a stage waits at most `deadline` and the whole close at most
     /// [`CLOSE_STAGES`] times it. A pool that misses its stage's deadline is
-    /// logged and left to the exit.
+    /// logged and left to the exit. The registry then admits no pool.
     pub async fn close_all(&self, deadline: std::time::Duration) {
         // A poisoned registry still holds whole entries; its pools close too.
-        let taken = std::mem::take(&mut *self.entries.lock().unwrap_or_else(|e| e.into_inner()));
+        let taken = match std::mem::replace(
+            &mut *self.entries.lock().unwrap_or_else(|e| e.into_inner()),
+            Admitting::Stopped,
+        ) {
+            Admitting::Open(entries) => entries,
+            Admitting::Stopped => Vec::new(),
+        };
         let (spill, first): (Vec<OwnedEntry>, Vec<OwnedEntry>) = taken
             .into_iter()
             .partition(|(role, _)| *role == PoolRole::TelemetrySpill);
@@ -3331,12 +3382,13 @@ impl OwnedPools {
     /// The open pools registered under `role`.
     #[must_use]
     pub fn open_in(&self, role: PoolRole) -> usize {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter(|(held, pool)| *held == role && !pool.is_closed_owned())
-            .count()
+        match &*self.entries.lock().unwrap_or_else(|e| e.into_inner()) {
+            Admitting::Open(entries) => entries
+                .iter()
+                .filter(|(held, pool)| *held == role && !pool.is_closed_owned())
+                .count(),
+            Admitting::Stopped => 0,
+        }
     }
 }
 
@@ -3423,21 +3475,6 @@ pub const SESSION_STORE_POOLS: usize = 2;
 
 /// The most open telemetry spill pools the process holds.
 pub const TELEMETRY_SPILL_POOLS: usize = 1;
-
-/// Register `pool` with the process registry under `role`, holding at most `ceiling` of that role.
-///
-/// # Errors
-///
-/// The [`OwnedPoolRefusal`] of [`OwnedPools::register`]; the caller closes
-/// the pool and refuses it (see [`refuse_unowned`]), never serves it unowned.
-#[must_use = "a pool the shutdown does not own must be closed and refused"]
-pub fn own_pool<DB: StaticEngine>(
-    role: PoolRole,
-    pool: &sqlx::Pool<DB>,
-    ceiling: usize,
-) -> Result<(), OwnedPoolRefusal> {
-    OWNED_POOLS.register(role, Box::new(pool.clone()), ceiling)
-}
 
 /// The process's owned-pool registry, which a served app's stop closes.
 #[must_use]
@@ -8004,7 +8041,12 @@ pub fn db_conn_find_where<E: Send + From<String> + crate::FromIpeError + 'static
                 for p in frag.binds {
                     q = external_bind_sql_param(q, p);
                 }
-                match q.fetch_all(pool.pool()).await {
+                match async {
+                    let mut conn = pool.checkout().await?;
+                    q.fetch_all(&mut *conn).await
+                }
+                .await
+                {
                     Ok(rows) => raw_read(DbEngine::Postgres, rows.iter().map(row_cells).collect()),
                     Err(e) => IpeResult::Err(ipe_err(DbEngine::Postgres, &e)),
                 }
@@ -8014,7 +8056,12 @@ pub fn db_conn_find_where<E: Send + From<String> + crate::FromIpeError + 'static
                 for p in frag.binds {
                     q = external_bind_sql_param(q, p);
                 }
-                match q.fetch_all(pool.pool()).await {
+                match async {
+                    let mut conn = pool.checkout().await?;
+                    q.fetch_all(&mut *conn).await
+                }
+                .await
+                {
                     Ok(rows) => raw_read(DbEngine::Sqlite, rows.iter().map(row_cells).collect()),
                     Err(e) => IpeResult::Err(ipe_err(DbEngine::Sqlite, &e)),
                 }
@@ -8047,7 +8094,12 @@ pub fn db_conn_query_decode_params<
                 for p in params {
                     q = external_bind_sql_param(q, p);
                 }
-                match q.fetch_all(pool.pool()).await {
+                match async {
+                    let mut conn = pool.checkout().await?;
+                    q.fetch_all(&mut *conn).await
+                }
+                .await
+                {
                     Ok(rows) => rows
                         .iter()
                         .map(|row| row_to_json(row).map_err(|e| (DbEngine::Postgres, e)))
@@ -8060,7 +8112,12 @@ pub fn db_conn_query_decode_params<
                 for p in params {
                     q = external_bind_sql_param(q, p);
                 }
-                match q.fetch_all(pool.pool()).await {
+                match async {
+                    let mut conn = pool.checkout().await?;
+                    q.fetch_all(&mut *conn).await
+                }
+                .await
+                {
                     Ok(rows) => rows
                         .iter()
                         .map(|row| row_to_json(row).map_err(|e| (DbEngine::Sqlite, e)))
@@ -8106,10 +8163,14 @@ pub fn db_conn_get_by_id<E: Send + From<String> + crate::FromIpeError + 'static>
         match conn {
             ExternalConnection::Postgres(pool) => {
                 let sql = external_format_sql_postgres(&base);
-                match sqlx::query(super::sql_text::assembled(sql))
-                    .bind(id)
-                    .fetch_optional(pool.pool())
-                    .await
+                match async {
+                    let mut conn = pool.checkout().await?;
+                    sqlx::query(super::sql_text::assembled(sql))
+                        .bind(id)
+                        .fetch_optional(&mut *conn)
+                        .await
+                }
+                .await
                 {
                     Ok(Some(r)) => raw_read(DbEngine::Postgres, row_cells(&r).map(IpeMaybe::Just)),
                     Ok(None) => ok_res(IpeMaybe::Nothing),
@@ -8117,10 +8178,14 @@ pub fn db_conn_get_by_id<E: Send + From<String> + crate::FromIpeError + 'static>
                 }
             }
             ExternalConnection::Sqlite(pool) => {
-                match sqlx::query(super::sql_text::assembled(base))
-                    .bind(id)
-                    .fetch_optional(pool.pool())
-                    .await
+                match async {
+                    let mut conn = pool.checkout().await?;
+                    sqlx::query(super::sql_text::assembled(base))
+                        .bind(id)
+                        .fetch_optional(&mut *conn)
+                        .await
+                }
+                .await
                 {
                     Ok(Some(r)) => raw_read(DbEngine::Sqlite, row_cells(&r).map(IpeMaybe::Just)),
                     Ok(None) => ok_res(IpeMaybe::Nothing),
@@ -13226,6 +13291,38 @@ mod tests {
         assert!(pools.register(PoolRole::TelemetrySpill, open(), 1).is_ok());
     }
 
+    /// A pool registering after the stop closed the registry is refused, so it
+    /// never outlives the stop unclosed; the refusal reads as unavailable.
+    #[tokio::test]
+    async fn a_registry_past_its_stop_refuses_a_late_pool() {
+        let pools = OwnedPools::new();
+        let open = || -> Box<dyn OwnedPool> {
+            Box::new(FakePool(std::sync::Arc::new(
+                std::sync::atomic::AtomicBool::new(false),
+            )))
+        };
+        assert!(pools.register(PoolRole::External, open(), 4).is_ok());
+        pools.close_all(std::time::Duration::from_secs(1)).await;
+        for role in [
+            PoolRole::Cached,
+            PoolRole::External,
+            PoolRole::SessionStore,
+            PoolRole::TelemetrySpill,
+        ] {
+            assert_eq!(
+                pools.register(role, open(), 4),
+                Err(OwnedPoolRefusal::Stopped),
+                "{role:?}"
+            );
+        }
+        let late = DbConnectError::Unowned(OwnedPoolRefusal::Stopped);
+        let refused: IpeError = connect_refusal("", DbEngine::Sqlite, &late);
+        assert!(
+            matches!(&refused, IpeError::Error(IpeErrorKind::Unavailable, _)),
+            "{refused:?}"
+        );
+    }
+
     /// A pool the shutdown could not own is a limit refusal naming the ceiling, or unavailable.
     #[test]
     fn an_unowned_refusal_is_a_limit_or_unavailable_error() {
@@ -13447,7 +13544,8 @@ mod tests {
                 .execute(&pool)
                 .await
                 .expect("seed ledger");
-            let held = HeldPool::own_in(pool, &OwnedPools::new(), 1).expect("hold the pool");
+            let held = HeldPool::own_in(crate::db::PoolRole::External, pool, &OwnedPools::new(), 1)
+                .expect("hold the pool");
             ExternalConnection::Sqlite(held)
         }
 
@@ -16366,7 +16464,12 @@ mod tests {
         /// cell as `Just("")`.
         #[tokio::test]
         async fn external_raw_reads_keep_null_apart_from_empty_text() {
-            let owned = HeldPool::own_in(null_cells_pool().await, &OwnedPools::new(), 1);
+            let owned = HeldPool::own_in(
+                crate::db::PoolRole::External,
+                null_cells_pool().await,
+                &OwnedPools::new(),
+                1,
+            );
             assert!(owned.is_ok(), "an empty registry holds the pool");
             let Ok(held) = owned else {
                 return;
@@ -16466,7 +16569,12 @@ mod tests {
                 IpeResult::Err("Unexpected: db: column decode error at index 0".to_string())
             );
 
-            let owned = HeldPool::own_in(pool.clone(), &OwnedPools::new(), 1);
+            let owned = HeldPool::own_in(
+                crate::db::PoolRole::External,
+                pool.clone(),
+                &OwnedPools::new(),
+                1,
+            );
             assert!(owned.is_ok(), "an empty registry holds the pool");
             let Ok(held) = owned else {
                 return;

@@ -45,10 +45,12 @@ pub enum Grammar {
     /// A value [`crate::scratch_core::JailAttestation::parse`] cannot read
     /// attests nothing, so it narrows trust rather than refusing startup.
     JailRoots,
-    /// Half of a pair another variable's parser reads, never refused alone.
+    /// Half of a pair another variable's parser reads, refused alone only when
+    /// it is not Unicode.
     ///
-    /// Whether a value is accepted depends on the partner's value, so only the
-    /// parser reading both judges it.
+    /// Whether a Unicode value is accepted depends on the partner's value, so
+    /// only the parser reading both judges it; a non-Unicode one is in no
+    /// backend's form, and the program's reader would see it as unset.
     Paired {
         /// The partner variable, whose value selects how this one is read.
         by: &'static str,
@@ -107,7 +109,16 @@ impl Grammar {
                     Err(EnvRefusal::Retired { name, use_instead })
                 }
             },
-            Self::JailRoots | Self::Paired { .. } => Ok(()),
+            Self::Paired { .. } => match raw {
+                Err(std::env::VarError::NotUnicode(os)) => Err(EnvRefusal::NotUnicode {
+                    name,
+                    grammar: self,
+                    class,
+                    shown: Shown::of(class, os.as_encoded_bytes()),
+                }),
+                Ok(_) | Err(std::env::VarError::NotPresent) => Ok(()),
+            },
+            Self::JailRoots => Ok(()),
         }
     }
 }

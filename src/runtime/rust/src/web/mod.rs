@@ -17583,7 +17583,6 @@ mod route_entry_cmd_tests {
                     .expect("the temp SQLite store opens"),
                 );
                 let store: Store = sqlite.clone();
-                let side = sqlite.pool();
                 let gate = Arc::new(tokio::sync::Semaphore::new(0));
                 HELD_GATE.with(|g| *g.borrow_mut() = Some(Arc::clone(&gate)));
                 let mut state = fixture_state(store.clone(), Arc::new(AtomicUsize::new(0)));
@@ -17598,10 +17597,12 @@ mod route_entry_cmd_tests {
                     "the entry Cmd landed"
                 );
 
+                let mut side = sqlite.checkout().await.expect("a side connection");
                 sqlx::query("DROP TABLE ipe_sessions")
-                    .execute(side)
+                    .execute(&mut *side)
                     .await
                     .expect("drop the session table");
+                drop(side);
                 let before = store_write_failures("set", "diverged");
                 gate.add_permits(1);
                 let done = settled(&store, &sid, 2)
@@ -17626,7 +17627,7 @@ mod route_entry_cmd_tests {
                     "CREATE TABLE ipe_sessions (sid TEXT PRIMARY KEY, blob TEXT NOT NULL, \
                      last_seen INTEGER NOT NULL, schema_tag TEXT NOT NULL)",
                 )
-                .execute(side)
+                .execute(&mut *sqlite.checkout().await.expect("a side connection"))
                 .await
                 .expect("recreate the session table");
                 let (status, _, _, _) = get_via(app, "/", Some(&sid)).await;

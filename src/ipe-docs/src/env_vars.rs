@@ -130,7 +130,6 @@ pub static ENV_VARS: LazyLock<Vec<EnvVar>> = LazyLock::new(|| {
     let mut vars: Vec<EnvVar> = ipe_runtime_rust::env_registry::registry()
         .filter_map(project)
         .chain(HAND_TABLE.iter().cloned())
-        .chain(db_ceiling_rows())
         .collect();
     vars.sort_by_key(|v| (subsystem_rank(v.subsystem), v.name));
     vars
@@ -153,31 +152,6 @@ fn project(entry: &ipe_runtime_rust::env_registry::EnvEntry) -> Option<EnvVar> {
         subsystem: subsystem_of(entry.subsystem()),
         class,
     })
-}
-
-/// The database ceiling rows, their defaults read from the runtime's consts.
-fn db_ceiling_rows() -> [EnvVar; 2] {
-    use ipe_runtime_rust::system::{DB_CONNECTIONS_CEILING, DB_POOLS_CEILING};
-    [
-        EnvVar {
-            name: DB_CONNECTIONS_CEILING.name(),
-            default: Cow::Owned(DB_CONNECTIONS_CEILING.default_value().to_string()),
-            purpose: "Maximum connections per database pool, a positive decimal count. \
-                      Raise for high-concurrency workloads; lower to reduce database load.",
-            subsystem: Subsystem::Db,
-            class: Class::Tunable,
-        },
-        EnvVar {
-            name: DB_POOLS_CEILING.name(),
-            default: Cow::Owned(DB_POOLS_CEILING.default_value().to_string()),
-            purpose: "Maximum open database pools of one kind, a positive decimal count: \
-                      it bounds the cached `Db` pools (one per connection target) and, \
-                      separately, the live `Ipe.Db.Connection` pools. A connect that \
-                      would open one more is refused with a `LimitExceeded` error.",
-            subsystem: Subsystem::Db,
-            class: Class::Tunable,
-        },
-    ]
 }
 
 /// The reference section a runtime subsystem is grouped under.

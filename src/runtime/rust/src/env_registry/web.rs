@@ -96,8 +96,8 @@ pub const STORE_PATH_RULE: &str = "the file path or connection URL of the IPE_WE
 ///
 /// A [`SecretKey`]: a `postgres` or `redis` URL may carry a password, so no
 /// refusal ever shows the value. Paired with [`WEB_STORE`]: only the session
-/// store, which reads both, can tell whether a value is acceptable, so the
-/// registry never refuses it alone.
+/// store, which reads both, can tell whether a Unicode value is acceptable, so
+/// the registry refuses it alone only when it is not Unicode.
 pub const WEB_STORE_PATH: SecretKey = SecretKey::paired(
     "IPE_WEB_STORE_PATH",
     WEB_STORE,
@@ -111,7 +111,8 @@ pub const WEB_STORE_PATH: SecretKey = SecretKey::paired(
                   `redis` session store `IPE_WEB_STORE` selects opens; ignored when \
                   `IPE_WEB_STORE` is `memory`; every other backend refuses startup when \
                   it is unset, empty, or has leading or trailing whitespace, or when it \
-                  does not parse for that backend. A refusal never shows the value.",
+                  does not parse for that backend. A value that is not valid Unicode \
+                  refuses startup whatever the backend. A refusal never shows the value.",
     },
 );
 
@@ -182,11 +183,12 @@ mod tests {
         }
     }
 
-    /// The registry never refuses the store path alone: whether a value is
+    /// The registry never refuses a Unicode store path alone: whether it is
     /// acceptable depends on `IPE_WEB_STORE`, which only the session store's
-    /// parse reads beside it. An empty value included.
+    /// parse reads beside it. An empty value included. A non-Unicode one is
+    /// refused, redacted: the program's reader would see it as unset.
     #[test]
-    fn registry_never_refuses_the_paired_store_path() {
+    fn registry_never_refuses_a_unicode_paired_store_path() {
         use std::env::VarError;
         let entry = WEB_STORE_PATH.entry();
         assert_eq!(entry.class(), Class::Secret);
@@ -202,14 +204,24 @@ mod tests {
             Ok(String::new()),
             Ok(" padded ".to_owned()),
             Ok("postgres://app:hunter2@db.internal/app".to_owned()),
-            Err(VarError::NotUnicode(std::ffi::OsString::from("x"))),
             Err(VarError::NotPresent),
         ] {
             assert!(
                 entry.grammar().check(name, entry.class(), raw).is_ok(),
-                "a paired value is judged by the store, never the registry"
+                "a Unicode paired value is judged by the store, never the registry"
             );
         }
+        let refused = entry.grammar().check(
+            name,
+            entry.class(),
+            Err(VarError::NotUnicode(std::ffi::OsString::from(
+                "postgres://app:hunter2@db",
+            ))),
+        );
+        let shown = refused.map_or_else(|refusal| refusal.to_string(), |()| String::new());
+        assert!(!shown.is_empty(), "a non-Unicode store path is refused");
+        assert!(shown.contains(name), "{shown}");
+        assert!(!shown.contains("hunter2"), "{shown}");
     }
 
     /// The ceiling keeps the shared refusal contract.

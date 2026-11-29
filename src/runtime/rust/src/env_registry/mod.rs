@@ -32,6 +32,8 @@ pub enum Feature {
     Csv,
     /// Read by the deny-private gate every outbound network dial passes.
     Dial,
+    /// Read by a database driver's pools.
+    Db,
 }
 
 impl Feature {
@@ -47,6 +49,11 @@ impl Feature {
             Self::Dial => cfg!(any(
                 feature = "http_client",
                 feature = "websocket_client",
+                feature = "db",
+                feature = "db-sqlite",
+                feature = "db-postgres",
+            )),
+            Self::Db => cfg!(any(
                 feature = "db",
                 feature = "db-sqlite",
                 feature = "db-postgres",

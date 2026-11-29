@@ -129,7 +129,12 @@ async fn open_external<E: Send + From<String> + crate::FromIpeError + 'static>(
                     Ok(vetted) => vetted.into_pool(),
                     Err(refused) => return IpeResult::Err(connect_err(engine, &refused)),
                 };
-            match HeldPool::own_in(pool, process_pools(), ceiling) {
+            match HeldPool::own_in(
+                crate::db::PoolRole::External,
+                pool,
+                process_pools(),
+                ceiling,
+            ) {
                 Ok(held) => ok_res(ExternalConnection::Postgres(held)),
                 Err((refused, pool)) => {
                     IpeResult::Err(connect_err(engine, &refuse_unowned(pool, refused).await))
@@ -146,7 +151,12 @@ async fn open_external<E: Send + From<String> + crate::FromIpeError + 'static>(
                 Ok(vetted) => vetted.into_pool(),
                 Err(refused) => return IpeResult::Err(connect_err(engine, &refused)),
             };
-            match HeldPool::own_in(pool, process_pools(), ceiling) {
+            match HeldPool::own_in(
+                crate::db::PoolRole::External,
+                pool,
+                process_pools(),
+                ceiling,
+            ) {
                 Ok(held) => ok_res(ExternalConnection::Sqlite(held)),
                 Err((refused, pool)) => {
                     IpeResult::Err(connect_err(engine, &refuse_unowned(pool, refused).await))
@@ -173,8 +183,8 @@ pub fn db_conn_open<E: Send + From<String> + crate::FromIpeError + 'static>(
 pub fn db_conn_close<E: Send + From<String> + 'static>(conn: ExternalConnection) -> IpeTask<E, ()> {
     Box::pin(async move {
         match conn {
-            ExternalConnection::Postgres(held) => held.pool().close().await,
-            ExternalConnection::Sqlite(held) => held.pool().close().await,
+            ExternalConnection::Postgres(held) => held.close().await,
+            ExternalConnection::Sqlite(held) => held.close().await,
         }
         ok_res(())
     })
@@ -195,18 +205,24 @@ pub fn db_conn_unsafe_exec_raw_on<E: Send + From<String> + crate::FromIpeError +
         // Each dialect's `execute` yields a distinct `QueryResult`; reduce each to
         // the shared `u64` rows-affected in-arm so the match unifies on one type.
         let affected: Result<u64, (DbEngine, sqlx::Error)> = match &conn {
-            ExternalConnection::Postgres(held) => {
+            ExternalConnection::Postgres(held) => async {
+                let mut conn = held.checkout().await?;
                 sqlx::query(super::sql_text::program_authored(sql))
-                    .execute(held.pool())
+                    .execute(&mut *conn)
                     .await
-                    .map(|d| d.rows_affected())
-                    .map_err(|e| (DbEngine::Postgres, e))
             }
-            ExternalConnection::Sqlite(held) => sqlx::query(super::sql_text::program_authored(sql))
-                .execute(held.pool())
-                .await
-                .map(|d| d.rows_affected())
-                .map_err(|e| (DbEngine::Sqlite, e)),
+            .await
+            .map(|d| d.rows_affected())
+            .map_err(|e| (DbEngine::Postgres, e)),
+            ExternalConnection::Sqlite(held) => async {
+                let mut conn = held.checkout().await?;
+                sqlx::query(super::sql_text::program_authored(sql))
+                    .execute(&mut *conn)
+                    .await
+            }
+            .await
+            .map(|d| d.rows_affected())
+            .map_err(|e| (DbEngine::Sqlite, e)),
         };
         match affected {
             // A real affected-row count never exceeds `i64::MAX`; an out-of-range
@@ -260,7 +276,7 @@ mod tests {
             return;
         };
         let registry = OwnedPools::new();
-        let owned = HeldPool::own_in(pool, &registry, 1);
+        let owned = HeldPool::own_in(crate::db::PoolRole::External, pool, &registry, 1);
         assert!(owned.is_ok(), "an empty registry holds the pool");
         let Ok(held) = owned else {
             return;
@@ -269,12 +285,16 @@ mod tests {
             "CREATE TABLE t (k TEXT)",
             "INSERT INTO t (k) VALUES ('kept')",
         ] {
-            let wrote = sqlx::query(sql).execute(held.pool()).await;
+            let wrote = async {
+                let mut conn = held.checkout().await?;
+                sqlx::query(sql).execute(&mut *conn).await
+            }
+            .await;
             assert!(wrote.is_ok(), "{wrote:?}");
         }
         assert!(wal.exists(), "a WAL write leaves its sidecar open");
         registry.close_all(std::time::Duration::from_secs(10)).await;
-        assert!(held.pool().is_closed(), "close_all closes the held pool");
+        assert!(held.is_closed(), "close_all closes the held pool");
         assert!(!wal.exists(), "the held pool's close checkpointed the WAL");
         drop(held);
         let _ = std::fs::remove_file(&path);
@@ -287,7 +307,7 @@ mod tests {
         let Some(pool) = memory_pool().await else {
             return;
         };
-        let owned = HeldPool::own_in(pool, &registry, 1);
+        let owned = HeldPool::own_in(crate::db::PoolRole::External, pool, &registry, 1);
         assert!(owned.is_ok(), "an empty registry holds the pool");
         let Ok(held) = owned else {
             return;
@@ -307,7 +327,7 @@ mod tests {
             return;
         };
         assert!(
-            HeldPool::own_in(next, &registry, 1).is_ok(),
+            HeldPool::own_in(crate::db::PoolRole::External, next, &registry, 1).is_ok(),
             "the dropped pool's slot is free"
         );
     }
@@ -319,9 +339,9 @@ mod tests {
         let (Some(first), Some(second)) = (memory_pool().await, memory_pool().await) else {
             return;
         };
-        let held = HeldPool::own_in(first, &registry, 1);
+        let held = HeldPool::own_in(crate::db::PoolRole::External, first, &registry, 1);
         assert!(held.is_ok(), "an empty registry holds the pool");
-        let refused = HeldPool::own_in(second, &registry, 1);
+        let refused = HeldPool::own_in(crate::db::PoolRole::External, second, &registry, 1);
         assert!(
             matches!(
                 &refused,
@@ -360,7 +380,7 @@ mod tests {
         let Ok(pool) = pool else {
             return;
         };
-        let owned = HeldPool::own_in(pool, &OwnedPools::new(), 1);
+        let owned = HeldPool::own_in(crate::db::PoolRole::External, pool, &OwnedPools::new(), 1);
         assert!(owned.is_ok(), "an empty registry holds the pool");
         let Ok(held) = owned else {
             return;
