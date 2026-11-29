@@ -29,6 +29,7 @@
 
 use super::{FromLimitExceeded, IpeResult};
 use crate::encoding::{UrlGrammar, decode_component};
+use crate::path_core::names_network_or_device;
 use crate::secret::{Secret, secret_from_string};
 use crate::ssrf::{ConfiguredHost, DriverParityQuery, UnambiguousUrl};
 
@@ -588,18 +589,6 @@ fn clean_text(s: &str) -> Result<(), DsnReject> {
     } else {
         Ok(())
     }
-}
-
-/// True when the file name `name` starts with two separators (`//`, `\\`, or a
-/// mix) or the NT object prefix `\??\` (either separator).
-///
-/// On Windows each names a network share or a device, so opening it can dial
-/// a remote host; no SQLite file name may take either form on any platform.
-pub(crate) fn names_network_or_device(name: &str) -> bool {
-    let separator = |b: &u8| matches!(b, b'/' | b'\\');
-    let bytes = name.as_bytes();
-    matches!(bytes, [a, b, ..] if separator(a) && separator(b))
-        || matches!(bytes, [a, b'?', b'?', d, ..] if separator(a) && separator(d))
 }
 
 /// Parse an `sslmode` token into a `TlsMode`, or a rejection.

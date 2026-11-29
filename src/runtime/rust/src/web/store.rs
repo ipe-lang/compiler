@@ -1590,6 +1590,9 @@ impl StoreOpenError {
                 // A store file other local users could reach is refused, never
                 // replaced by memory.
                 DbConnectError::UntrustedLocation(_) => true,
+                // A configured file name that is no local file name is the
+                // operator's to fix.
+                DbConnectError::InvalidLocation(_) => true,
                 DbConnectError::Unreachable(_) | DbConnectError::VersionUnreadable(_) => false,
             },
             Self::Schema(_) => false,
@@ -3225,6 +3228,9 @@ mod tests {
             )),
             StoreOpenError::Connect(DbConnectError::HostRefused(SsrfRefusal::LocalSocket)),
             StoreOpenError::Connect(DbConnectError::InvalidUrl),
+            StoreOpenError::Connect(DbConnectError::InvalidLocation(
+                crate::path_core::LocalFileRefusal::Colon,
+            )),
             StoreOpenError::Connect(DbConnectError::MisplacedUserinfo),
             StoreOpenError::Connect(DbConnectError::TooManyDialTargets { limit: 8 }),
             StoreOpenError::Connect(DbConnectError::UnsupportedScheme),

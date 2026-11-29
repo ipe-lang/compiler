@@ -5,6 +5,7 @@ use super::json::{
     Decoder, JsonVal, decode_and_map, decode_err_str, decode_field, decode_ok, integral_i64,
 };
 use super::*;
+use crate::path_core::LocalFileRefusal;
 use crate::ssrf::{
     ConfiguredHost, DialPolicy, HostResolver, SsrfRefusal, SystemResolver, UnambiguousUrl,
     UrlUnproven, VettedDial,
@@ -245,7 +246,8 @@ pub(crate) fn connect_refusal<E: crate::FromIpeError>(
         | DbConnectError::UnsupportedScheme
         | DbConnectError::UnverifiedTls { .. }
         | DbConnectError::EngineMismatch { .. }
-        | DbConnectError::EngineRefused(_) => {
+        | DbConnectError::EngineRefused(_)
+        | DbConnectError::InvalidLocation(_) => {
             E::from_ipe_error(IpeError::invalid_input(format!("{context}{refused}")))
         }
         DbConnectError::HostRefused(_) => E::from_ipe_error(
@@ -1946,10 +1948,12 @@ pub enum DbConnectError {
     RelayUnavailable,
     /// The server's version query failed.
     VersionUnreadable(DriverFailure),
-    /// The engine is unsupported, or its version is unparseable or too old.
+    /// The engine's version is unparseable or too old.
     EngineRefused(EngineVersionError),
     /// A SQLite file's location cannot be proven safe from other local users.
     UntrustedLocation(DbPathRefusal),
+    /// A configured SQLite file name is no local file name.
+    InvalidLocation(LocalFileRefusal),
 }
 
 impl std::fmt::Display for DbConnectError {
@@ -1991,6 +1995,7 @@ impl std::fmt::Display for DbConnectError {
                 "db: the local relay to the pinned database address could not be opened",
             ),
             Self::UntrustedLocation(refused) => write!(f, "{refused}"),
+            Self::InvalidLocation(refused) => write!(f, "db location: {refused}"),
         }
     }
 }
@@ -3498,7 +3503,8 @@ impl DbUrlRefusalKind {
             | DbConnectError::RelayUnavailable
             | DbConnectError::VersionUnreadable(_)
             | DbConnectError::EngineRefused(_)
-            | DbConnectError::UntrustedLocation(_) => Self::InvalidUrl,
+            | DbConnectError::UntrustedLocation(_)
+            | DbConnectError::InvalidLocation(_) => Self::InvalidUrl,
         }
     }
 }
@@ -4031,8 +4037,8 @@ pub fn db_open<E: Send + From<String> + crate::FromIpeError + 'static>(
 // ─── Ipe.Db.Location — the typed location `Db.open` takes ─────────────────────
 
 /// The most bytes a SQLite file name may hold, in the anchored form the driver
-/// receives (SQLite's unix `MAX_PATHNAME`).
-const SQLITE_FILE_NAME_MAX: usize = 512;
+/// receives: the local file-name ceiling, which is SQLite's unix `MAX_PATHNAME`.
+const SQLITE_FILE_NAME_MAX: usize = crate::path_core::LOCAL_FILE_NAME_MAX;
 
 /// The runtime-authored URL of a private in-memory database.
 ///
@@ -4079,19 +4085,8 @@ impl FileMode {
 /// Why a database location was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DbLocationRefusal {
-    /// The path names no file: empty, `.`, `..`, a root, or a trailing separator.
-    NoFileName,
-    /// A `:` after the volume, or a drive-relative path, which SQLite could
-    /// read as a URI or a special name.
-    Colon,
-    /// A leading `//`, `\\` (or a mix) or `\??\`: a network share or device
-    /// path.
-    NetworkPath,
-    /// The anchored file name runs past [`SQLITE_FILE_NAME_MAX`].
-    TooLong {
-        /// The anchored byte length.
-        len: usize,
-    },
+    /// The path is no [`LocalFileName`](crate::path_core::LocalFileName).
+    Location(LocalFileRefusal),
     /// A mode tag no [`FileMode`] carries.
     UnknownMode {
         /// The refused tag.
@@ -4099,26 +4094,16 @@ enum DbLocationRefusal {
     },
 }
 
+impl From<LocalFileRefusal> for DbLocationRefusal {
+    fn from(refused: LocalFileRefusal) -> Self {
+        Self::Location(refused)
+    }
+}
+
 impl std::fmt::Display for DbLocationRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NoFileName => f.write_str(
-                "db location: the path names no file (it is empty, `.`, `..`, a root, or ends \
-                 in a separator)",
-            ),
-            Self::Colon => f.write_str(
-                "db location: a file name may not hold `:` after its drive, nor be \
-                 drive-relative",
-            ),
-            Self::NetworkPath => f.write_str(
-                "db location: a path starting `//`, `\\\\` or `\\??\\` names a network share \
-                 or device, which is refused",
-            ),
-            Self::TooLong { len } => write!(
-                f,
-                "db location: the file name is {len} bytes, past the {SQLITE_FILE_NAME_MAX}-byte \
-                 limit"
-            ),
+            Self::Location(refused) => write!(f, "db location: {refused}"),
             Self::UnknownMode { tag } => write!(f, "db location: unknown file mode tag {tag}"),
         }
     }
@@ -4132,26 +4117,23 @@ impl DbLocationRefusal {
     fn into_error(self) -> IpeError {
         let message = self.to_string();
         match self {
-            Self::NoFileName
-            | Self::Colon
-            | Self::NetworkPath
-            | Self::TooLong { .. }
-            | Self::UnknownMode { .. } => IpeError::invalid_input(message),
+            Self::Location(_) | Self::UnknownMode { .. } => IpeError::invalid_input(message),
         }
     }
 }
 
 /// A SQLite file name in the form the driver hands to `sqlite3_open_v2`.
 ///
-/// Built only by [`SqliteFileName::parse`]: never empty, never `:memory:`,
-/// never a `file:` URI, never a network path, and at most
-/// [`SQLITE_FILE_NAME_MAX`] bytes.
+/// Built only by [`SqliteFileName::parse_under`], which reads the text and its
+/// `./`-anchored form as a [`LocalFileName`](crate::path_core::LocalFileName):
+/// never empty, never `:memory:`, never a `file:` URI, never a network path,
+/// and at most [`SQLITE_FILE_NAME_MAX`] bytes once anchored.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct SqliteFileName(String);
+pub(crate) struct SqliteFileName(String);
 
 impl SqliteFileName {
     /// Seal `path` under the build target's separator rules.
-    fn parse(path: &Path) -> Result<Self, DbLocationRefusal> {
+    fn parse(path: &Path) -> Result<Self, LocalFileRefusal> {
         Self::parse_under(path.as_str(), super::path_core::HOST)
     }
 
@@ -4160,42 +4142,23 @@ impl SqliteFileName {
     /// A relative path is anchored with `./`, so SQLite reads the name as a
     /// file and never as a URI or a special name; an absolute path keeps its
     /// spelling.
-    fn parse_under(
+    ///
+    /// # Errors
+    ///
+    /// The [`LocalFileRefusal`] of `text`, or of its anchored form.
+    pub(crate) fn parse_under(
         text: &str,
         regime: super::path_core::Regime,
-    ) -> Result<Self, DbLocationRefusal> {
-        use super::path_core::{is_sep, volume_name_len};
-        let separator = |c: char| u8::try_from(c).is_ok_and(|b| is_sep(b, regime));
-        if crate::dsn::names_network_or_device(text) {
-            return Err(DbLocationRefusal::NetworkPath);
-        }
-        let (volume, rest) = text
-            .split_at_checked(volume_name_len(text, regime))
-            .ok_or(DbLocationRefusal::Colon)?;
-        if rest.contains(':') {
-            return Err(DbLocationRefusal::Colon);
-        }
-        let rooted = rest.starts_with(separator);
-        if !volume.is_empty() && !rooted {
-            return Err(DbLocationRefusal::Colon);
-        }
-        let last = rest.rsplit(separator).next().unwrap_or_default();
-        if matches!(last, "" | "." | "..") {
-            return Err(DbLocationRefusal::NoFileName);
-        }
+    ) -> Result<Self, LocalFileRefusal> {
+        use super::path_core::LocalFileName;
+        let name = LocalFileName::parse_under(text, regime)?;
         let dot_anchored =
             text.starts_with("./") || (regime.is_windows() && text.starts_with(".\\"));
-        let anchored = if rooted || dot_anchored {
-            text.to_owned()
-        } else {
-            format!("./{text}")
-        };
-        if anchored.len() > SQLITE_FILE_NAME_MAX {
-            return Err(DbLocationRefusal::TooLong {
-                len: anchored.len(),
-            });
+        if name.is_rooted(regime) || dot_anchored {
+            return Ok(Self(name.as_str().to_owned()));
         }
-        Ok(Self(anchored))
+        let anchored = LocalFileName::parse_under(&format!("./{text}"), regime)?;
+        Ok(Self(anchored.as_str().to_owned()))
     }
 
     /// The anchored file name.
@@ -4264,11 +4227,11 @@ impl DbUrl {
     ///
     /// # Errors
     ///
-    /// [`DbConnectError::InvalidUrl`] when `text` names no file SQLite would
-    /// read as one (see [`SqliteFileName`]).
+    /// [`DbConnectError::InvalidLocation`] when `text` names no file SQLite
+    /// would read as one (see [`SqliteFileName`]).
     pub fn sqlite_path(text: &str, mode: FileMode) -> Result<Self, DbConnectError> {
         let name = SqliteFileName::parse_under(text, super::path_core::HOST)
-            .map_err(|_| DbConnectError::InvalidUrl)?;
+            .map_err(DbConnectError::InvalidLocation)?;
         Self::sqlite_file(&name, mode)
     }
 }
@@ -4780,9 +4743,11 @@ impl std::fmt::Debug for DbLocation {
 /// `InvalidInput` for an unknown mode tag or a path SQLite could read as
 /// anything but a plain file name.
 pub fn db_location_file<E: From<IpeError>>(tag: i64, path: Path) -> IpeResult<E, DbLocation> {
-    match FileMode::from_tag(tag)
-        .and_then(|mode| SqliteFileName::parse(&path).map(|name| (name, mode)))
-    {
+    match FileMode::from_tag(tag).and_then(|mode| {
+        SqliteFileName::parse(&path)
+            .map(|name| (name, mode))
+            .map_err(DbLocationRefusal::from)
+    }) {
         Ok((name, mode)) => IpeResult::Ok(DbLocation(LocationKind::File { name, mode })),
         Err(refused) => IpeResult::Err(refused.into_error().into()),
     }
@@ -18430,7 +18395,7 @@ mod tests {
         fn seal_name(
             text: &str,
             regime: crate::path_core::Regime,
-        ) -> Result<String, DbLocationRefusal> {
+        ) -> Result<String, crate::path_core::LocalFileRefusal> {
             SqliteFileName::parse_under(text, regime).map(|name| name.as_str().to_owned())
         }
 
@@ -18495,7 +18460,7 @@ mod tests {
                 ] {
                     assert_eq!(
                         seal_name(text, regime),
-                        Err(DbLocationRefusal::Colon),
+                        Err(crate::path_core::LocalFileRefusal::Colon),
                         "{text:?} under {regime:?}"
                     );
                 }
@@ -18503,14 +18468,15 @@ mod tests {
             }
             assert_eq!(
                 seal_name("C:x.db", crate::path_core::Regime::Windows),
-                Err(DbLocationRefusal::Colon),
+                Err(crate::path_core::LocalFileRefusal::Colon),
                 "a drive-relative path is refused"
             );
             assert_eq!(
                 seal_name("C:\\data\\x.db", crate::path_core::Regime::Windows),
                 Ok("C:\\data\\x.db".to_owned())
             );
-            let refused = DbLocationRefusal::Colon.into_error();
+            let refused =
+                DbLocationRefusal::from(crate::path_core::LocalFileRefusal::Colon).into_error();
             assert!(matches!(
                 refused,
                 IpeError::Error(IpeErrorKind::InvalidInput, _)
@@ -18539,7 +18505,7 @@ mod tests {
             for text in ["", ".", "..", "/", "dir/", "dir/.", "dir/.."] {
                 assert_eq!(
                     seal_name(text, unix),
-                    Err(DbLocationRefusal::NoFileName),
+                    Err(crate::path_core::LocalFileRefusal::NoFileName),
                     "{text:?}"
                 );
             }
@@ -18577,13 +18543,13 @@ mod tests {
             let past = "a".repeat(SQLITE_FILE_NAME_MAX - 1);
             assert_eq!(
                 seal_name(&past, unix),
-                Err(DbLocationRefusal::TooLong {
+                Err(crate::path_core::LocalFileRefusal::TooLong {
                     len: SQLITE_FILE_NAME_MAX + 1
                 })
             );
-            let refused = DbLocationRefusal::TooLong {
+            let refused = DbLocationRefusal::from(crate::path_core::LocalFileRefusal::TooLong {
                 len: SQLITE_FILE_NAME_MAX + 1,
-            }
+            })
             .into_error();
             assert!(matches!(
                 refused,
@@ -18610,7 +18576,7 @@ mod tests {
                 ] {
                     assert_eq!(
                         seal_name(text, regime),
-                        Err(DbLocationRefusal::NetworkPath),
+                        Err(crate::path_core::LocalFileRefusal::NetworkPath),
                         "{text:?} under {regime:?}"
                     );
                 }
@@ -18623,6 +18589,33 @@ mod tests {
                     Ok("/??x/s/x.db".to_owned())
                 );
             }
+        }
+
+        /// A configured file name keeps its location refusal up to the connect
+        /// error, never collapsed into an unparsed URL.
+        #[test]
+        fn a_configured_sqlite_path_keeps_its_location_refusal() {
+            use crate::path_core::LocalFileRefusal;
+            for (text, cause) in [
+                ("a:b.db", LocalFileRefusal::Colon),
+                ("dir/", LocalFileRefusal::NoFileName),
+                ("//host/s/x.db", LocalFileRefusal::NetworkPath),
+            ] {
+                let refused = DbUrl::sqlite_path(text, FileMode::CreateIfMissing);
+                assert!(
+                    matches!(refused, Err(DbConnectError::InvalidLocation(found)) if found == cause),
+                    "{text:?}"
+                );
+            }
+            let refused: IpeError = connect_refusal(
+                "",
+                DbEngine::Sqlite,
+                &DbConnectError::InvalidLocation(LocalFileRefusal::Colon),
+            );
+            assert!(matches!(
+                refused,
+                IpeError::Error(IpeErrorKind::InvalidInput, _)
+            ));
         }
 
         /// `ReadExisting` and `WriteExisting` never create a file; `CreateIfMissing`
