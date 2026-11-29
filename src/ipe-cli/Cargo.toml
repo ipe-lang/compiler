@@ -106,7 +106,7 @@ getrandom = { version = "0.3", features = ["std"] }
 # exposure — and encodes it in the OpenSSH format. `ed25519-dalek` (already in the
 # vetted graph) derives the public key from the CSPRNG seed; `base64` armors the
 # key files; `zeroize` wipes the seed and the encoded private key from memory.
-ed25519-dalek = { version = "2", default-features = false, features = ["zeroize"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
 base64 = "0.22"
 zeroize = "1"
 serde_json = "1"
