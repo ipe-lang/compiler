@@ -2253,6 +2253,80 @@ mod tests {
         assert_eq!(bare, "[error] Panic (ref 1a2b3c4d): short");
     }
 
+    /// Prove the refusal: a failure message of exactly 512 bytes is logged
+    /// whole and one of 513 is cut to 512 and marked, in either format.
+    #[test]
+    #[allow(clippy::expect_used)] // test: the JSON line must parse
+    fn failure_log_cap_holds_at_512_and_cuts_at_513() {
+        assert_eq!(FAILURE_FIELD_MAX_BYTES, 512);
+        let at_cap = "a".repeat(FAILURE_FIELD_MAX_BYTES);
+        let past_cap = format!("{at_cap}b");
+        let cut = format!("{at_cap}{}", crate::system::SCRUB_TRUNCATED);
+        for (message, logged) in [(&at_cap, &at_cap), (&past_cap, &cut)] {
+            assert_eq!(
+                failure_line(false, "Unexpected", "1a2b3c4d", None, message),
+                format!("[error] Unexpected (ref 1a2b3c4d): {logged}")
+            );
+            let json = failure_line(true, "Unexpected", "1a2b3c4d", None, message);
+            let value: serde_json::Value = serde_json::from_str(&json).expect("one JSON object");
+            assert_eq!(
+                value.get("message").and_then(serde_json::Value::as_str),
+                Some(logged.as_str())
+            );
+        }
+    }
+
+    /// Marks the re-exec child of [`panic_failure_line_is_capped_like_a_handler_failure`].
+    const PANIC_LOG_CHILD: &str = "IPE_PANIC_FAILURE_LOG_CHILD";
+
+    /// Prove the refusal: a classified panic logs through the same capped
+    /// writer as a failed handler, so a 10 KiB panic message reaches stderr
+    /// cut to 512 bytes and marked.
+    #[test]
+    #[allow(clippy::expect_used)] // test: the private test root holds the child's stderr file
+    fn panic_failure_line_is_capped_like_a_handler_failure() {
+        let message = "p".repeat(10 * 1024);
+        if crate::system::read_env_var(PANIC_LOG_CHILD).is_ok() {
+            let _ = classify_and_log_panic(&message);
+            return;
+        }
+        let module = module_path!();
+        let name = format!(
+            "{}::panic_failure_line_is_capped_like_a_handler_failure",
+            module.split_once("::").map_or(module, |(_, rest)| rest)
+        );
+        let path = crate::scratch_core::test_private_root()
+            .join(format!("panic-failure-{}.log", std::process::id()));
+        let file = std::fs::File::create(&path).expect("the stderr file opens");
+        let rerun = e2e_support::rerun_this_test_exact(&name, |cmd| {
+            cmd.arg("--test-threads=1")
+                .env(PANIC_LOG_CHILD, "1")
+                .env("IPE_LOG_FORMAT", "text")
+                .stderr(file);
+        });
+        let text = std::fs::read_to_string(&path).expect("the stderr file reads");
+        let _ = std::fs::remove_file(&path);
+        assert!(rerun.is_ok(), "re-exec did not pass: {rerun:?}\n{text}");
+        let failures: Vec<&str> = text
+            .lines()
+            .filter(|line| line.starts_with("[error] "))
+            .collect();
+        let [line] = failures.as_slice() else {
+            assert_eq!(failures.len(), 1, "one failure line\n{text}");
+            return;
+        };
+        let logged = line.split_once("): ").map_or("", |(_, rest)| rest);
+        assert_eq!(
+            logged,
+            format!(
+                "{}{}",
+                "p".repeat(FAILURE_FIELD_MAX_BYTES),
+                crate::system::SCRUB_TRUNCATED
+            ),
+            "{line}"
+        );
+    }
+
     #[test]
     fn classify_panic_maps_known_kinds() {
         assert_eq!(
