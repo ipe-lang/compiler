@@ -178,12 +178,12 @@ Dict.member "z" (Dict.fromList [ ( "a", 1 ) ]) --> False
 keys : Dict k v -> List k
 ```
 
-`keys d` — all keys in the dictionary, in unspecified order.
+`keys d` — all keys in the dictionary, in ascending key order.
 
 ```ipe
 Dict.fromList [ ( "b", 2 ), ( "a", 1 ) ]
     |> Dict.keys
--- == [ "b", "a" ]   (order unspecified)
+-- == [ "a", "b" ]   (ascending key order)
 ```
 
 ## `values`
@@ -192,12 +192,12 @@ Dict.fromList [ ( "b", 2 ), ( "a", 1 ) ]
 values : Dict k v -> List v
 ```
 
-`values d` — all values in the dictionary, in unspecified order.
+`values d` — all values in the dictionary, ordered by ascending key.
 
 ```ipe
-Dict.fromList [ ( "a", 1 ), ( "b", 2 ) ]
+Dict.fromList [ ( "b", 2 ), ( "a", 1 ) ]
     |> Dict.values
--- == [ 1, 2 ]   (order unspecified)
+-- == [ 1, 2 ]   (ascending key order)
 ```
 
 ## `toList`
@@ -207,16 +207,16 @@ toList : Dict k v -> List ( k, v )
 ```
 
 `toList d` — every `( key, value )` pair as a list of tuples, in
-unspecified order.
+ascending key order.
 
 For `Dict Int v`, the returned keys are genuine `Int` values (not
 strings); the compiler routes the call through a typed kernel variant
 that preserves the key type.
 
 ```ipe
-Dict.fromList [ ( "a", 1 ), ( "b", 2 ) ]
+Dict.fromList [ ( "b", 2 ), ( "a", 1 ) ]
     |> Dict.toList
--- == [ ( "a", 1 ), ( "b", 2 ) ]   (order unspecified)
+-- == [ ( "a", 1 ), ( "b", 2 ) ]   (ascending key order)
 ```
 
 ## `fromList`
@@ -260,10 +260,8 @@ Dict.fromList [ ( "a", 1 ), ( "b", 2 ) ]
 foldl : (k -> v -> a -> a) -> a -> Dict k v -> a
 ```
 
-`foldl f acc d` — accumulate over every `( key, value )` pair.
-
-The order of traversal is unspecified; use `toList` and `List.sortBy`
-if a stable order matters.
+`foldl f acc d` — accumulate over every `( key, value )` pair in
+ascending key order.
 
 ```ipe
 Dict.fromList [ ( "a", 1 ), ( "b", 2 ), ( "c", 3 ) ]

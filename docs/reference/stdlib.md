@@ -1812,12 +1812,12 @@ Ipe.Dict — string-keyed associative map.
 | `get` | `get k d` — look up the value at `k`; `Nothing` if absent. |
 | `remove` | `remove k d` — drop the binding for `k`; no-op when `k` is absent. |
 | `member` | `member k d` — `True` when `k` is bound in `d`. |
-| `keys` | `keys d` — all keys in the dictionary, in unspecified order. |
-| `values` | `values d` — all values in the dictionary, in unspecified order. |
+| `keys` | `keys d` — all keys in the dictionary, in ascending key order. |
+| `values` | `values d` — all values in the dictionary, ordered by ascending key. |
 | `toList` | `toList d` — every `( key, value )` pair as a list of tuples, in |
 | `fromList` | `fromList pairs` — build a dictionary from a list of `( key, value )` tuples. |
 | `map` | `map f d` — apply `f k v` to every entry, producing a new dictionary |
-| `foldl` | `foldl f acc d` — accumulate over every `( key, value )` pair. |
+| `foldl` | `foldl f acc d` — accumulate over every `( key, value )` pair in |
 | `foldr` | `foldr f acc d` — accumulate over every `( key, value )` pair in |
 | `union` | `union a b` — merge two dictionaries; when a key appears in both, |
 | `filter` | `filter pred d` — keep only the entries for which `pred k v` is `True`. |
@@ -2743,7 +2743,7 @@ Ipe.Secret.Unsafe — the raw secret-reveal escape hatch for `Ipe.Secret`
 
 [Full reference](stdlib/Set.md)
 
-Ipe.Set — unordered collection of unique elements.
+Ipe.Set — collection of unique elements, traversed in ascending order.
 
 | Export | Summary |
 |--------|----------|
@@ -2754,13 +2754,13 @@ Ipe.Set — unordered collection of unique elements.
 | `insert` | `insert x s` — add `x` to `s`; no-op when `x` is already present. |
 | `remove` | `remove x s` — drop `x` from `s`; no-op when `x` is absent. |
 | `member` | `member x s` — `True` when `x` is an element of `s`. |
-| `toList` | `toList s` — all elements of the set as a list, in unspecified order. |
+| `toList` | `toList s` — all elements of the set as a list, in ascending order. |
 | `fromList` | `fromList xs` — build a set from a list, dropping duplicates. |
 | `union` | `union a b` — every element in `a` or `b` (or both). |
 | `intersect` | `intersect a b` — every element present in both `a` and `b`. |
 | `diff` | `diff a b` — every element in `a` that is NOT in `b`. |
-| `foldl` | `foldl f acc s` — fold over every element, in unspecified order. |
-| `foldr` | `foldr f acc s` — fold over every element in reverse traversal order. |
+| `foldl` | `foldl f acc s` — fold over every element in ascending order. |
+| `foldr` | `foldr f acc s` — fold over every element in descending order, the |
 | `map` | `map f s` — apply `f` to every element; duplicate results are merged. |
 | `filter` | `filter pred s` — keep only elements for which `pred` is `True`. |
 | `partition` | `partition pred s` — split into `( satisfying, not-satisfying )`. |

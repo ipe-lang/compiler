@@ -48,7 +48,7 @@ cross-link where topics meet.
   [Strings](string.md) (text and the parse boundary), [Characters](char.md)
   (code points, classification), [Tuples](tuple.md) (anonymous pairs),
   [Locales](locale.md) (opaque BCP-47 handle for locale-aware text operations).
-- **Collections** — [Sets](set.md) (unique, unordered, membership),
+- **Collections** — [Sets](set.md) (unique, ascending order, membership),
   [Dictionaries](dict.md) (a value per key).
 - **Absence, failure, and effects** — [Maybe](maybe.md) (a value that might be
   missing), [Result](result.md) (a failure that carries a reason), [Error](error.md)
@@ -56,7 +56,9 @@ cross-link where topics meet.
   sequenced and recovered).
 - **Text and binary** — [Regular expressions](regex.md), [Text
   encodings](encoding.md) (base64/URL/hex), [Bytes](bytes.md) (raw octets),
-  [Compression](compression.md) (gzip/zstd over bytes).
+  [Compression](compression.md) (gzip/zstd over bytes), [Binary
+  formats](binary-formats.md) (bounded, deterministic walkers for a
+  binary-format package).
 - **Serialization** — [Codec](codec.md) (one bidirectional codec for JSON and
   storage; the round-trip law by construction), [Database codecs](db-codec.md)
   (that one codec as a database row and back).

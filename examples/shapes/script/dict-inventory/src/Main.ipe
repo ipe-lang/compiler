@@ -130,8 +130,9 @@ main =
         Io.println ("Total   " ++ money (subtotal tally))
 
 
--- (SKU, qty) rows, sorted by SKU so the receipt reads the same every run —
--- `Dict.toList` order is unspecified.
+-- (SKU, qty) rows, sorted by SKU so the receipt reads the same every run.
+-- `Dict.toList` already returns ascending key order; the explicit sort keeps
+-- that intent visible here.
 rows : Dict String Int -> List ( String, Int )
 rows tally =
     tally
