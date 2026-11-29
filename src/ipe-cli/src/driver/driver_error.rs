@@ -847,7 +847,7 @@ pub fn emit_machine_error(
             format,
             command,
             err.machine_kind(),
-            &text::cli_doc_not_found(&miss.query),
+            &text::doc_miss_headline(miss),
             miss,
         ),
         _ => machine_output::machine_error(format, command, err.machine_kind(), &err.to_string()),

@@ -170,7 +170,7 @@ fn pad_right(text: &str, width: usize) -> String {
 /// the numbered list, and the more-matches note when the ceiling cut it.
 #[must_use]
 pub fn miss_text(miss: &DocMiss) -> String {
-    let mut out = text::cli_doc_not_found(&miss.query).to_string();
+    let mut out = text::doc_miss_headline(miss).to_string();
     if miss.hits.is_empty() {
         if matches!(miss.closeness, Closeness::Nothing) {
             let _ = write!(out, "\n{}", header(miss));
@@ -285,6 +285,7 @@ mod tests {
     fn miss(truncated: bool) -> DocMiss {
         DocMiss {
             query: TerminalLine::sanitize("pipe"),
+            shape: crate::doc_search::MissShape::Entry,
             hits: vec![
                 hit("topic:pipelines", DocKind::Topic, "Pipelines"),
                 hit("Ipe.List.map", DocKind::Symbol, "Apply a function"),
@@ -427,6 +428,29 @@ mod tests {
             "{text:?}"
         );
         assert!(!miss_text(&miss(false)).contains("More entries"));
+    }
+
+    #[test]
+    fn a_miss_headline_names_a_module_or_an_entry_by_the_query_shape() {
+        let module_miss = DocMiss {
+            query: TerminalLine::sanitize("Ipe.Pdf"),
+            shape: crate::doc_search::MissShape::Module,
+            closeness: Closeness::Nothing,
+            hits: Vec::new(),
+            ..miss(false)
+        };
+        assert!(
+            miss_text(&module_miss).starts_with("no module is named `Ipe.Pdf`\n"),
+            "{:?}",
+            miss_text(&module_miss)
+        );
+
+        let entry_miss = miss(false);
+        assert!(
+            miss_text(&entry_miss).starts_with("no documentation entry is named `pipe`\n"),
+            "{:?}",
+            miss_text(&entry_miss)
+        );
     }
 
     #[test]

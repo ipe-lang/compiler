@@ -82,6 +82,58 @@ fn pipeline_ignores_shallow_nesting() {
 }
 
 #[test]
+fn pipeline_still_fires_for_distinct_single_argument_stages() {
+    let help = help_of(PIPE, "    List.sum (List.map f (List.filter p xs))");
+    assert!(
+        help.contains("xs |> List.filter p |> List.map f |> List.sum"),
+        "{help}"
+    );
+}
+
+/// G19.2: `daysFromCivil`'s outermost stage hides two leading arguments
+/// (`year`, `month`); a pipe has only one visible slot per stage, so the
+/// rewrite would bury one of them.
+#[test]
+fn prefer_pipeline_skips_a_multi_argument_stage() {
+    let body = "    daysFromCivil year month (min d.day (Time.daysInMonth year month))";
+    assert!(findings(PIPE, body).is_empty());
+}
+
+/// `lo` is both the chain's subject and a leading argument of the outermost
+/// stage; the pipe form has only one slot for it, not two.
+#[test]
+fn prefer_pipeline_skips_a_subject_that_is_a_sibling_argument() {
+    let body = "    clamp lo (scale rate (add step lo))";
+    assert!(findings(PIPE, body).is_empty());
+}
+
+/// The multi-argument guard alone: no subject recurs, so only a stage with
+/// two leading arguments (outermost or inner) keeps the chain unflagged. The
+/// same shape with one leading argument per stage still fires.
+#[test]
+fn prefer_pipeline_skips_any_multi_argument_stage_without_a_repeated_subject() {
+    assert!(!findings(PIPE, "    f a (g c (h d))").is_empty());
+    for body in ["    f a b (g c (h d))", "    f a (g b c (h d))"] {
+        assert!(findings(PIPE, body).is_empty(), "{body}");
+    }
+}
+
+/// The repeated-subject guard alone: every stage has at most one leading
+/// argument, so only the subject recurring among them keeps the chain
+/// unflagged, for a local and for a qualified name alike.
+#[test]
+fn prefer_pipeline_skips_a_repeated_subject_with_single_argument_stages() {
+    assert!(!findings(PIPE, "    clamp hi (scale (add lo))").is_empty());
+    assert!(!findings(PIPE, "    clamp Config.hi (scale (add Config.lo))").is_empty());
+    for body in [
+        "    clamp lo (scale (add lo))",
+        "    clamp Config.lo (scale (add Config.lo))",
+    ] {
+        assert!(findings(PIPE, body).is_empty(), "{body}");
+    }
+}
+
+#[test]
 fn pipeline_ignores_a_do_bind() {
     let body = concat!(
         "    do\n",

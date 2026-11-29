@@ -1,10 +1,14 @@
 //! The rule registry — the single source of truth for every shipped rule's
 //! name, one-line summary, default severity, and whether it can auto-fix.
 //!
-//! `ipe lint --help` and the `lint.ipe` unknown-rule check both read this table,
-//! so a rule that runs but is undescribed — or a name accepted in `lint.ipe`
-//! that no rule implements — cannot exist. Adding a rule is one entry here plus
-//! its implementation in [`crate::rules`].
+//! The `lint.ipe` unknown-rule check reads this table directly, so a name
+//! accepted there that no rule implements cannot exist. `ipe lint --help`
+//! lists each entry's name and summary too, but as prose copied into
+//! `src/ipe-cli/help/lint.md`; a test in `src/ipe-cli/tests/lint.rs` pins that
+//! copy equal to this table, so a rule that runs but is undescribed cannot go
+//! unnoticed either. Adding a rule is one entry here, its listing in
+//! `help/lint.md` and `docs/guide/lint.md`, and its implementation in
+//! [`crate::rules`].
 
 use crate::finding::Severity;
 
