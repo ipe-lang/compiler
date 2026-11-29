@@ -129,10 +129,9 @@ where
 }
 
 /// `Dict.foldl : (k -> v -> a -> a) -> a -> Dict k v -> a`.
-/// Accumulates over every entry in **sorted-key order** (matches Ipê's
-/// `_fieldIndex`/sorted-key iteration contract;  `Dict_foldl` iterates
-/// map-order but the sorted-key guarantee is a Rust-backend strengthening that
-/// matches `dict_keys` / `dict_values` / `dict_to_list` / `dict_map` here).
+/// Accumulates over every entry in ascending key order, the traversal order
+/// Ipê guarantees for every `Dict` backend (matches `dict_keys` /
+/// `dict_values` / `dict_to_list` / `dict_map` here).
 pub fn dict_foldl<K: Ord + Hash + Eq, V, A, F>(f: F, acc: A, d: HashMap<K, V>) -> A
 where
     F: Fn(K, V, A) -> A,
@@ -150,8 +149,8 @@ pub fn dict_singleton<K: Hash + Eq, V>(k: K, v: V) -> HashMap<K, V> {
 }
 
 /// `Dict.foldr : (k -> v -> a -> a) -> a -> Dict k v -> a` — fold over every
-/// entry in **descending** sorted-key order (mirror of `dict_foldl`'s ascending
-/// order; the sorted-key guarantee is the same Rust-backend strengthening).
+/// entry in descending key order, the mirror of `dict_foldl`'s ascending order
+/// under the same guaranteed traversal contract.
 pub fn dict_foldr<K: Ord + Hash + Eq, V, A, F>(f: F, acc: A, d: HashMap<K, V>) -> A
 where
     F: Fn(K, V, A) -> A,
@@ -364,6 +363,52 @@ mod tests {
         let d = dict_diff(a, b);
         assert_eq!(dict_size(d.clone()), 1);
         assert_eq!(dict_get("a".to_string(), d), IpeMaybe::Just(1));
+    }
+
+    #[test]
+    fn traversal_order_contract() {
+        // Insert keys in a scrambled order; every traversal must come back
+        // ascending by key regardless of insertion order (`foldr` descending).
+        let scrambled = [("d", 4), ("a", 1), ("c", 3), ("b", 2)];
+        let d: IpeDict<i64> = dict_from_list(
+            scrambled
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+        );
+        let ascending: Vec<String> = ["a", "b", "c", "d"].into_iter().map(String::from).collect();
+        let descending: Vec<String> = ascending.iter().rev().cloned().collect();
+
+        assert_eq!(dict_keys(d.clone()), ascending);
+        assert_eq!(dict_values(d.clone()), vec![1, 2, 3, 4]);
+        assert_eq!(
+            dict_to_list(d.clone()),
+            ascending
+                .iter()
+                .cloned()
+                .zip([1i64, 2, 3, 4])
+                .collect::<Vec<_>>()
+        );
+
+        let foldl_keys = dict_foldl(
+            |k, _v, mut acc: Vec<String>| {
+                acc.push(k);
+                acc
+            },
+            vec![],
+            d.clone(),
+        );
+        assert_eq!(foldl_keys, ascending);
+
+        let foldr_keys = dict_foldr(
+            |k, _v, mut acc: Vec<String>| {
+                acc.push(k);
+                acc
+            },
+            vec![],
+            d,
+        );
+        assert_eq!(foldr_keys, descending);
     }
 
     #[test]

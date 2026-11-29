@@ -11,8 +11,8 @@ import Ipe.String as String
 -- roles they hold; an action names the permissions it REQUIRES. Access is a
 -- subset test, expressed as `diff`: the required permissions that are NOT
 -- effective. If that difference is empty, nothing is missing, so access is
--- granted. Sets make the "unique, unordered, membership-first" shape of a
--- permission collection unrepresentable as anything else.
+-- granted. Sets make the "unique, membership-first" shape of a permission
+-- collection unrepresentable as anything else.
 
 -- The permissions a single role grants. `Set.fromList` de-duplicates as it
 -- builds, so a role listed with a repeat still holds each permission once.
@@ -72,8 +72,9 @@ decide action roles required =
         action ++ ": DENIED (missing " ++ showSet missing ++ ")"
 
 
--- Turn a set into a stable, readable string. Iteration order is unspecified, so
--- sort the elements first; a report a human reads must not depend on hash order.
+-- Turn a set into a stable, readable string. `Set.toList` already returns
+-- ascending order; `List.sort` is a no-op here, kept so the pipeline states
+-- its order outright.
 showSet : Set String -> String
 showSet s =
     s

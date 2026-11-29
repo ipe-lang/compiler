@@ -4,7 +4,7 @@
 
 [Back to stdlib index](../stdlib.md)
 
-Ipe.Set — unordered collection of unique elements.
+Ipe.Set — collection of unique elements, traversed in ascending order.
 
 A `Set a` holds distinct values of type `a`. Adding an element that is
 already present is a no-op; the set always holds each value at most once.
@@ -25,7 +25,7 @@ Example:
         Set.fromList >> Set.toList
 
     unique [ 3, 1, 4, 1, 5, 9, 2, 6, 5 ]
-    -- == [ 3, 1, 4, 5, 9, 2, 6 ]   (order unspecified)
+    --> [ 1, 2, 3, 4, 5, 6, 9 ]
 
 See also: `Ipe.Dict` (key-value map), `Ipe.List.unique`.
 
@@ -137,12 +137,12 @@ Set.member 9 (Set.fromList [ 1, 2, 3 ]) --> False
 toList : Set a -> List a
 ```
 
-`toList s` — all elements of the set as a list, in unspecified order.
+`toList s` — all elements of the set as a list, in ascending order.
 
 ```ipe
 Set.fromList [ 3, 1, 2 ]
     |> Set.toList
--- == [ 3, 1, 2 ]   (order unspecified)
+--> [ 1, 2, 3 ]
 ```
 
 ## `fromList`
@@ -171,7 +171,7 @@ Set.union
     (Set.fromList [ 1, 2 ])
     (Set.fromList [ 2, 3 ])
     |> Set.toList
--- == [ 1, 2, 3 ]   (order unspecified)
+--> [ 1, 2, 3 ]
 ```
 
 ## `intersect`
@@ -187,7 +187,7 @@ Set.intersect
     (Set.fromList [ 1, 2, 3 ])
     (Set.fromList [ 2, 3, 4 ])
     |> Set.toList
--- == [ 2, 3 ]   (order unspecified)
+--> [ 2, 3 ]
 ```
 
 ## `diff`
@@ -203,7 +203,7 @@ Set.diff
     (Set.fromList [ 1, 2, 3 ])
     (Set.fromList [ 2, 3, 4 ])
     |> Set.toList
--- == [ 1 ]
+--> [ 1 ]
 ```
 
 ## `foldl`
@@ -212,7 +212,7 @@ Set.diff
 foldl : (a -> b -> b) -> b -> Set a -> b
 ```
 
-`foldl f acc s` — fold over every element, in unspecified order.
+`foldl f acc s` — fold over every element in ascending order.
 
 ```ipe
 Set.fromList [ 1, 2, 3, 4, 5 ]
@@ -226,12 +226,13 @@ Set.fromList [ 1, 2, 3, 4, 5 ]
 foldr : (a -> b -> b) -> b -> Set a -> b
 ```
 
-`foldr f acc s` — fold over every element in reverse traversal order.
+`foldr f acc s` — fold over every element in descending order, the
+mirror of `foldl`'s ascending order.
 
 ```ipe
 Set.fromList [ 1, 2, 3 ]
     |> Set.foldr (\x acc -> x :: acc) []
--- == [ 3, 2, 1 ]   (order unspecified)
+--> [ 3, 2, 1 ]
 ```
 
 ## `map`
@@ -246,7 +247,7 @@ map : (a -> b) -> Set a -> Set b
 Set.fromList [ 1, 2, 3 ]
     |> Set.map (\x -> x * 2)
     |> Set.toList
--- == [ 2, 4, 6 ]   (order unspecified)
+--> [ 2, 4, 6 ]
 
 Set.fromList [ -1, 1, 2 ]
     |> Set.map abs
@@ -266,7 +267,7 @@ filter : (a -> Bool) -> Set a -> Set a
 Set.fromList [ 1, 2, 3, 4, 5 ]
     |> Set.filter (\x -> modBy 2 x == 0)
     |> Set.toList
--- == [ 2, 4 ]   (order unspecified)
+--> [ 2, 4 ]
 ```
 
 ## `partition`

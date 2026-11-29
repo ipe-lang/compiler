@@ -1,6 +1,6 @@
 # Sets
 
-A `Set a` is an **unordered collection of unique values**. Reach for it whenever
+A `Set a` is a **collection of unique values, traversed in ascending order**. Reach for it whenever
 the question you keep asking a collection is *"is this in there?"* or *"what do
 these two collections have in common?"* — membership and set algebra, not
 position.
@@ -14,11 +14,11 @@ Three knots trip up a first-time reader; each is one idea.
   `{ read, write }` — the duplicate never existed, so there is no de-dup pass to
   remember. If a collection's defining property is "each thing at most once," the
   `Set` type *is* that property; a `List` you promise to keep unique is not.
-- **There is no order, so never depend on one.** Iteration order is unspecified.
-  `Set.toList` may hand back elements in any order, and it can differ run to run.
-  When a human will read the output, **sort after `toList`** — the guide's example
-  does exactly this. Relying on set order is a correctness bug the type is trying
-  to prevent.
+- **Traversal is sorted by value, not by insertion.** `Set.toList` and
+  `Set.foldl` visit elements in ascending order; `Set.foldr` visits them
+  descending. The order comes from what the elements *are*, not the sequence
+  they were inserted in, so two sets built from the same values in different
+  orders print identically on every run.
 - **Subset questions are `diff`, not a bespoke loop.** "Does A contain everything
   in B?" is `Set.diff b a` being empty: the elements of B not in A. "What do A and
   B share?" is `Set.intersect`. "Everything in either?" is `Set.union`. The four
@@ -91,8 +91,9 @@ decide action roles required =
         action ++ ": DENIED (missing " ++ showSet missing ++ ")"
 ```
 
-Because order is unspecified, the report sorts the elements before joining them —
-a human-facing string must not depend on hash order:
+`Set.toList` already hands back ascending order, so the `List.sort` below is a
+no-op here — kept so the pipeline states its order outright rather than leaning
+on a reader's knowledge of `Set`'s traversal guarantee:
 
 ```ipe ipe:excerpt examples/shapes/script/set-access-control/src/Main.ipe
 showSet : Set String -> String
@@ -118,13 +119,14 @@ The `viewer∩admin floor` line comes from `Set.intersect (roleGrants "viewer")
 
 ## The why
 
-A `Set` makes an invariant **unrepresentable to break**. "These permissions are
-unique and their order is meaningless" is not a comment you hope callers respect;
-it is the type. A downstream function handed a `Set String` cannot be given a
-duplicate and cannot be tempted to index by position, because neither operation
-exists. That is [make invalid states unrepresentable][principles] applied to a
-collection: the difference between a `Set` and a `List` you *treat* as a set is
-the difference between a guarantee and a convention.
+A `Set` makes an invariant **unrepresentable to break**. "Inserting a permission
+twice is a no-op" is not a comment you hope callers respect; it is the type. A
+downstream function handed a `Set String` cannot be given a duplicate and cannot
+be tempted to index by position — `Set` iterates by ascending value, never by
+insertion slot, so there is no position to index. That is [make invalid states
+unrepresentable][principles] applied to a collection: the difference between a
+`Set` and a `List` you *treat* as a set is the difference between a guarantee
+and a convention.
 
 The set algebra is also where correctness lives. A hand-rolled "does the user have
 every required permission?" loop is easy to get wrong at the boundaries — the

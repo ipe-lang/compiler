@@ -48,7 +48,7 @@ cross-link where topics meet.
   [Strings](string.md) (text and the parse boundary), [Characters](char.md)
   (code points, classification), [Tuples](tuple.md) (anonymous pairs),
   [Locales](locale.md) (opaque BCP-47 handle for locale-aware text operations).
-- **Collections** — [Sets](set.md) (unique, unordered, membership),
+- **Collections** — [Sets](set.md) (unique, ascending order, membership),
   [Dictionaries](dict.md) (a value per key).
 - **Absence, failure, and effects** — [Maybe](maybe.md) (a value that might be
   missing), [Result](result.md) (a failure that carries a reason), [Error](error.md)
