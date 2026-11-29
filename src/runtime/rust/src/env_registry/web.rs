@@ -1,6 +1,9 @@
-//! The `Ipe.Web` listener's port and session-count variables.
+//! The `Ipe.Web` listener's port, session-count and session-store variables.
 
-use super::{CeilingKey, DefaultValue, Doc, EnvEntry, Feature, Lifetime, PortKey, Subsystem};
+use super::{
+    CeilingKey, ChoiceKey, DefaultValue, Doc, EnvEntry, Feature, Lifetime, PortKey, SecretKey,
+    Subsystem,
+};
 use crate::env_grammar::Class;
 use crate::system::{EnvCeiling, ZeroCeiling};
 
@@ -50,8 +53,66 @@ pub const MAX_SESSIONS: CeilingKey = CeilingKey::new(
     },
 );
 
+/// Every `IPE_WEB_STORE` value [`crate::web::store`] accepts, as the one set
+/// both it and [`WEB_STORE`] forward — never a second, hand-synced copy.
+pub const STORE_KINDS: &[&str] = &["memory", "file", "sqlite", "postgres", "redis"];
+
+/// The operator's session-store backend for an `Ipe.Web` app.
+pub const WEB_STORE: ChoiceKey = ChoiceKey::new(
+    "IPE_WEB_STORE",
+    STORE_KINDS,
+    DefaultValue::Text("memory"),
+    Doc {
+        class: Class::Tunable,
+        feature: Feature::Web,
+        lifetime: Lifetime::Startup,
+        subsystem: Subsystem::Web,
+        purpose: "Session-store backend for the web server: `memory` (per-process, lost \
+                  on restart), `file` (persisted to `IPE_WEB_STORE_PATH`, no database \
+                  dependency), or `sqlite`/`postgres`/`redis` (persisted, require the \
+                  `db` or `redis_store` feature). `ipe dev watch` selects `file` so a \
+                  rebuild preserves live sessions even for a plain web app. A persisted \
+                  session survives a restart or a rolling restart even across a \
+                  purely-additive `Model` change (a new field added, none removed or \
+                  retyped): old state is kept and each new field takes its `init` \
+                  value; any non-additive change resets the session to a fresh `init`. \
+                  Requesting a backend the build lacks the feature for is a fail-closed \
+                  startup error, not a silent downgrade — build with the feature or set \
+                  `IPE_WEB_STORE=file|memory`; any other value, empty included, refuses \
+                  startup too. A page request that cannot persist its new session is \
+                  refused with 503; an existing session whose checkpoint fails stays \
+                  live and is not evicted until a checkpoint lands.",
+    },
+);
+
+/// The path or URL [`WEB_STORE`]'s `file`, `sqlite`, `postgres` or `redis`
+/// backend opens.
+///
+/// A [`SecretKey`]: a `postgres` or `redis` URL may carry a password, and the
+/// registry cannot tell a path from such a URL, so no refusal ever shows the
+/// value and an explicitly-empty one is refused.
+pub const WEB_STORE_PATH: SecretKey = SecretKey::new(
+    "IPE_WEB_STORE_PATH",
+    Doc {
+        class: Class::Secret,
+        feature: Feature::Web,
+        lifetime: Lifetime::Startup,
+        subsystem: Subsystem::Web,
+        purpose: "Filesystem path or connection URL the `file`, `sqlite`, `postgres` or \
+                  `redis` session store `IPE_WEB_STORE` selects opens; ignored when \
+                  `IPE_WEB_STORE` is `memory`. Every other backend refuses startup while \
+                  it is unset or empty. A URL may carry a database password, so a \
+                  refusal never shows the value.",
+    },
+);
+
 /// This subsystem's entries.
-pub const ENTRIES: &[EnvEntry] = &[WEB_PORT.entry(), MAX_SESSIONS.entry()];
+pub const ENTRIES: &[EnvEntry] = &[
+    WEB_PORT.entry(),
+    MAX_SESSIONS.entry(),
+    WEB_STORE.entry(),
+    WEB_STORE_PATH.entry(),
+];
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
@@ -108,6 +169,40 @@ mod tests {
             assert!(
                 purpose.contains(&figure),
                 "{figure:?} missing from {purpose:?}"
+            );
+        }
+    }
+
+    /// Prove the refusal: the store path may carry a database password, so a
+    /// refused value is never shown, not even a non-Unicode one, and an
+    /// explicitly-empty value refuses startup instead of reading as unset.
+    #[test]
+    fn web_store_path_refusal_never_shows_the_value() {
+        use std::env::VarError;
+        let entry = WEB_STORE_PATH.entry();
+        assert_eq!(entry.class(), Class::Secret);
+        let dsn = "postgres://app:hunter2@db.internal/app";
+        let refusal = entry.grammar().check(
+            entry.name(),
+            entry.class(),
+            Err(VarError::NotUnicode(std::ffi::OsString::from(dsn))),
+        );
+        let text = refusal.map_err(|r| r.to_string()).err().unwrap_or_default();
+        assert!(text.contains("IPE_WEB_STORE_PATH"), "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(
+            entry
+                .grammar()
+                .check(entry.name(), entry.class(), Ok(String::new()))
+                .is_err(),
+            "an empty store path must refuse"
+        );
+        for admitted in [Ok(dsn.to_owned()), Err(VarError::NotPresent)] {
+            assert!(
+                entry
+                    .grammar()
+                    .check(entry.name(), entry.class(), admitted)
+                    .is_ok()
             );
         }
     }
