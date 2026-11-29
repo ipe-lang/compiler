@@ -2211,6 +2211,8 @@ enum Label {
     /// A request no route builds.
     Unrouted,
     /// A response produced before any route was chosen.
+    // Only the `Ipe.Web` served surface builds this label; it is absent without `web`.
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
     Unlabeled,
 }
 
@@ -2262,8 +2264,8 @@ impl RouteLabel {
 
     /// The fixed label of a response produced before routing: `<unlabeled>`.
     #[must_use]
-    // Only the served surface builds this label; it is absent without `server`.
-    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    // Only the `Ipe.Web` served surface builds this label; it is absent without `web`.
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
     pub(crate) const fn unlabeled() -> Self {
         Self(Label::Unlabeled)
     }

@@ -1058,7 +1058,7 @@ fn a_standard_stream_write_beside_a_read_is_refused() {
 
 #[test]
 fn a_command_stream_redirect_is_no_sink() {
-    let src = r#"fn spawn(req: Request) { cmd.stderr(Stdio::piped()); let _ = req.uri(); }"#;
+    let src = r"fn spawn(req: Request) { cmd.stderr(Stdio::piped()); let _ = req.uri(); }";
     assert!(fixture(src).is_empty());
 }
 
@@ -1245,12 +1245,12 @@ fn a_route_label_built_outside_a_route_table_is_red() {
 
 #[test]
 fn a_pinned_label_builder_that_gains_a_call_is_red() {
-    let src = r#"
+    let src = r"
 fn handler_endpoint(p: &ServerPattern, q: &ServerPattern) {
     let a = RouteLabel::of_server(p);
     let b = RouteLabel::of_server(q);
 }
-"#;
+";
     let found = label_builds("fixture.rs", src);
     let pinned = |calls| {
         [LabelBuilder {
@@ -1266,11 +1266,11 @@ fn handler_endpoint(p: &ServerPattern, q: &ServerPattern) {
 
 #[test]
 fn another_type_constructor_of_a_shared_name_is_no_label_build() {
-    let src = r#"
+    let src = r"
 fn base() -> MountBase { MountBase::root() }
 fn mounted(b: &MountBase) -> Router { Router::mount(b) }
 impl Other { fn x() -> Self { Self::root() } }
-"#;
+";
     assert!(label_builds("fixture.rs", src).is_empty());
 }
 
