@@ -2447,10 +2447,19 @@ mod read_bytes_tests {
         let production = source
             .split_once("\n#[cfg(test)]\n")
             .map_or(source, |(head, _)| head);
+        // Spelled without a path prefix, so `fs::write(` after a `use std::fs`
+        // and `File::create_new(` are caught too; a handle-relative open with a
+        // write flag has no owner and must not appear at all.
         for (needle, owner) in [
-            ("std::fs::write(", "file_write_file_sync"),
+            ("fs::write(", "file_write_file_sync"),
             ("OpenOptions", "file_append_sync"),
-            ("File::create(", "file_write_file_sync"),
+            ("File::options(", "file_append_sync"),
+            ("File::create", "file_write_file_sync"),
+            ("OFlags::WRONLY", "file_write_file_sync"),
+            ("OFlags::RDWR", "file_write_file_sync"),
+            ("OFlags::CREATE", "file_write_file_sync"),
+            ("OFlags::TRUNC", "file_write_file_sync"),
+            ("OFlags::APPEND", "file_append_sync"),
         ] {
             let count = production.matches(needle).count();
             let owned = body_of(production, &format!("\nfn {owner}("))
