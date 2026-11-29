@@ -271,8 +271,11 @@ type Store a
 -- reference (`users.id`) pass, while a lone `.`, a trailing dot (`users.`), a
 -- leading dot (`.id`), and consecutive dots (`a..b`) are rejected — a dotted
 -- reference is a sequence of bare names, never a structurally-malformed dot
--- string. Everything else (a space, a quote, a semicolon, a parenthesis) is
--- rejected before any SQL is built.
+-- string. Every segment is also a name to the SQL lexer: one starting with a
+-- digit (`1`, `1e5`) is a number, and one spelled, in any case, as a word SQL
+-- reads as a value (`user`, `current_date`, `null`, `default`, …) is that
+-- value, so both are rejected. Everything else (a space, a quote, a
+-- semicolon, a parenthesis) is rejected before any SQL is built.
 --
 -- Table and column *keys* are stricter still (dot-free) and go through
 -- `validSqlIdentPlain`; this dotted predicate mirrors the qualified-reference
@@ -287,11 +290,13 @@ type Store a
 --     Store.validSqlIdent "users;drop" == False
 --     Store.validSqlIdent "users." == False
 --     Store.validSqlIdent "a..b" == False
+--     Store.validSqlIdent "1e5" == False
+--     Store.validSqlIdent "users.user" == False
 validSqlIdent : String -> Bool
 validSqlIdent name =
     Basics.not (String.isEmpty name)
         && String.all validIdentChar name
-        && List.all (\seg -> Basics.not (String.isEmpty seg)) (String.split "." name)
+        && List.all segmentIsName (String.split "." name)
 
 
 -- | `validSqlIdentPlain name` — the dot-free identifier gate, byte-equivalent to
@@ -299,10 +304,58 @@ validSqlIdent name =
 -- letters, digits, and `_`, with no `.` at all. This is the gate the runtime
 -- applies to a bare table or column name, so the Store validates its table name
 -- and every column key through this stricter predicate rather than the dotted
--- `validSqlIdent`.
+-- `validSqlIdent`. Like it, a name starting with a digit or spelled as a SQL
+-- value word is rejected.
+--
+-- Example:
+--
+--     Store.validSqlIdentPlain "user_id" == True
+--     Store.validSqlIdentPlain "user" == False
+--     Store.validSqlIdentPlain "9col" == False
 validSqlIdentPlain : String -> Bool
 validSqlIdentPlain name =
-    Basics.not (String.isEmpty name) && String.all plainIdentChar name
+    Basics.not (String.isEmpty name)
+        && String.all plainIdentChar name
+        && segmentIsName name
+
+
+-- Whether one identifier segment is a name to the SQL lexer: non-empty, not
+-- starting with a digit (a numeric literal), and not one of `sqlValueKeywords`
+-- (a value). Its callers have already required ASCII letters, digits and `_`
+-- (the conjunction is false otherwise), so `String.toLower` folds ASCII case
+-- exactly, as both engines fold an unquoted word.
+segmentIsName : String -> Bool
+segmentIsName seg =
+    case String.uncons seg of
+        Nothing ->
+            False
+
+        Just ( first, _ ) ->
+            Basics.not (isAsciiDigit (Char.toCode first))
+                && Basics.not (List.member (String.toLower seg) sqlValueKeywords)
+
+
+-- Every word either engine reads as a value, never as a name, in lower case.
+-- The mirror of the runtime's `SQL_VALUE_KEYWORDS` (`runtime/rust/src/db.rs`);
+-- the `sql_value_keyword_agreement` source scan asserts the two are equal.
+sqlValueKeywords : List String
+sqlValueKeywords =
+    [ "user"
+    , "current_user"
+    , "session_user"
+    , "current_role"
+    , "current_catalog"
+    , "current_schema"
+    , "current_date"
+    , "current_time"
+    , "current_timestamp"
+    , "localtime"
+    , "localtimestamp"
+    , "null"
+    , "true"
+    , "false"
+    , "default"
+    ]
 
 
 validIdentChar : Char -> Bool
@@ -7483,7 +7536,12 @@ invalidIdentError : String -> String -> Error
 invalidIdentError kind name =
     Error.invalidInput
         (String.concat
-            [ "Ipe.Db.Store: rejected ", kind, " identifier \"", name, "\" — not a valid SQL identifier" ]
+            [ "Ipe.Db.Store: rejected "
+            , kind
+            , " identifier \""
+            , name
+            , "\" — not a valid SQL identifier (ASCII letters, digits and _, not starting with a digit, and not a word SQL reads as a value such as user, null or current_date); rename it"
+            ]
         )
 
 

@@ -5361,6 +5361,46 @@ pub fn db_get_bool<R: IpeRow>(field: String, row: &R) -> bool {
     )
 }
 
+/// Every word either engine reads as a value, never as a name.
+///
+/// Postgres reads the `current_*`, `session_user`, `user` and `localtime*`
+/// words as calls, and both engines read `null`, `true`, `false` and `default`
+/// as literals, so an unquoted column spelled as one of them names no column.
+/// [`SqlIdent::parse`] refuses each, compared ASCII case-insensitively as both
+/// engines fold an unquoted word. `Store.ipe`'s `sqlValueKeywords` mirrors this
+/// list; the `sql_value_keyword_agreement` source scan asserts they are equal.
+pub(crate) const SQL_VALUE_KEYWORDS: [&str; 15] = [
+    "user",
+    "current_user",
+    "session_user",
+    "current_role",
+    "current_catalog",
+    "current_schema",
+    "current_date",
+    "current_time",
+    "current_timestamp",
+    "localtime",
+    "localtimestamp",
+    "null",
+    "true",
+    "false",
+    "default",
+];
+
+/// Whether `segment` is a bare name the SQL lexer reads as a name.
+///
+/// A digit-led segment is a numeric literal (`1`, `1e5`) and a value keyword is
+/// a value, so neither is a name, even when its charset is legal.
+fn segment_is_a_name(segment: &str) -> bool {
+    segment
+        .chars()
+        .next()
+        .is_some_and(|first| !first.is_ascii_digit())
+        && !SQL_VALUE_KEYWORDS
+            .iter()
+            .any(|keyword| keyword.eq_ignore_ascii_case(segment))
+}
+
 /// Whether a [`SqlIdent`] may contain `.` separators.
 ///
 /// A `Plain` identifier is a bare table or column name (`users`, `email`); a
@@ -5391,14 +5431,16 @@ impl SqlIdent {
     /// `Dotted` surfaces cannot drift. In `Dotted` mode each dot-delimited
     /// segment must itself be non-empty, so a leading dot, a trailing dot, and
     /// consecutive dots are all rejected — a dotted reference is a sequence of
-    /// bare names, never a structurally-malformed dot string.
+    /// bare names, never a structurally-malformed dot string. In both modes
+    /// every segment is a name to the SQL lexer: never digit-led (a numeric
+    /// literal) and never one of [`SQL_VALUE_KEYWORDS`] (a value).
     fn parse(name: &str, mode: IdentMode) -> Option<SqlIdent> {
         let dot_ok = matches!(mode, IdentMode::Dotted);
         let charset_ok = !name.is_empty()
             && name
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || (dot_ok && c == '.'));
-        let segments_ok = !dot_ok || name.split('.').all(|seg| !seg.is_empty());
+        let segments_ok = name.split('.').all(segment_is_a_name);
         if charset_ok && segments_ok {
             Some(SqlIdent(name.to_string()))
         } else {
@@ -11409,7 +11451,8 @@ mod tests {
     /// A corpus of identifiers that MUST be rejected at the SQL-interpolation
     /// boundary. Each is a distinct injection or malformation class: quote,
     /// statement terminator, whitespace, comment, backtick, parenthesis, star,
-    /// empty, leading-digit-with-punctuation, and a non-ASCII homoglyph. If any
+    /// empty, leading-digit-with-punctuation, a non-ASCII homoglyph, a numeric
+    /// literal, and a value keyword in any case or as a dotted segment. If any
     /// of these ever reaches interpolation the boundary is broken.
     const HOSTILE_IDENTS: &[&str] = &[
         "a'b",
@@ -11423,7 +11466,38 @@ mod tests {
         "",
         "1; --",
         "café",
+        "1",
+        "1e5",
+        "9col",
+        "user",
+        "USER",
+        "Current_Date",
+        "null",
+        "a.user",
     ];
+
+    /// Every value keyword is refused in either case and as any dotted
+    /// segment, and a name one step past a refused one is still a name.
+    #[test]
+    fn literal_and_value_keyword_segments_are_refused() {
+        for keyword in SQL_VALUE_KEYWORDS {
+            let upper = keyword.to_ascii_uppercase();
+            let qualified = format!("t.{keyword}");
+            for name in [keyword, upper.as_str()] {
+                assert!(SqlIdent::parse_plain(name).is_none(), "plain {name:?}");
+                assert!(SqlIdent::parse_dotted(name).is_none(), "dotted {name:?}");
+            }
+            assert!(
+                SqlIdent::parse_dotted(&qualified).is_none(),
+                "dotted {qualified:?}"
+            );
+        }
+        for name in ["user_id", "col1", "_x", "users", "nullable", "a_1e5"] {
+            assert!(SqlIdent::parse_plain(name).is_some(), "plain {name:?}");
+            assert!(SqlIdent::parse_dotted(name).is_some(), "dotted {name:?}");
+        }
+        assert!(SqlIdent::parse_dotted("t.user_id").is_some());
+    }
 
     /// SSOT proof (unit level): the single `SqlIdent` parser is the ONLY
     /// identifier policy, and `valid_sql_ident` is exactly its dotted mode — not
