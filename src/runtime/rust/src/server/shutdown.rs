@@ -40,7 +40,7 @@ use std::time::Duration;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::Instant;
 
-/// How long one owned pool's close may take.
+/// How long one stage of the owned-pool close may take.
 #[cfg(feature = "db")]
 pub const DB_CLOSE_DEADLINE: Duration = Duration::from_secs(2);
 

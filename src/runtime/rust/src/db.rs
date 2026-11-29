@@ -3028,15 +3028,48 @@ pub enum PoolRole {
 /// The future one owned-pool close runs to.
 pub type PoolClose = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
+/// How one owned pool's close may overlap the other pools' closes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseLane {
+    /// Closes alongside every other pool: a network engine's connections
+    /// share no file.
+    Concurrent,
+    /// Closes only once the lane's previous pool has closed. SQLite
+    /// checkpoints a WAL file and removes its `-wal` and `-shm` only when the
+    /// closing connection takes the file's exclusive lock, which any other open
+    /// connection on the file refuses: two pools of one file closing at once
+    /// each see the other open, and both leave the WAL behind.
+    OneAtATime,
+}
+
+impl DbEngine {
+    /// The lane a pool of this engine closes in at shutdown.
+    #[must_use]
+    pub const fn close_lane(self) -> CloseLane {
+        match self {
+            Self::Sqlite => CloseLane::OneAtATime,
+            Self::Postgres => CloseLane::Concurrent,
+        }
+    }
+}
+
 /// A pool the runtime holds for the life of the process.
 pub trait OwnedPool: Send + Sync {
     /// Close the pool, waiting for its connections to finish.
     fn close_owned(&self) -> PoolClose;
     /// Whether the pool is already closed.
     fn is_closed_owned(&self) -> bool;
+    /// The lane the pool closes in.
+    fn close_lane(&self) -> CloseLane;
 }
 
 impl<DB: sqlx::Database> OwnedPool for sqlx::Pool<DB> {
+    /// A driver no [`DbEngine`] names closes one at a time, the lane that is
+    /// safe for any engine.
+    fn close_lane(&self) -> CloseLane {
+        DbEngine::for_driver::<DB>().map_or(CloseLane::OneAtATime, DbEngine::close_lane)
+    }
+
     fn close_owned(&self) -> PoolClose {
         let pool = self.clone();
         Box::pin(async move {
@@ -3128,11 +3161,13 @@ impl OwnedPools {
         Ok(())
     }
 
-    /// Close every registered pool, each under `deadline`; the spill pool last.
+    /// Close every registered pool, each stage under `deadline`; the spill pool last.
     ///
-    /// The pools of one stage close concurrently, so a stage waits at most
-    /// `deadline` and the whole close at most [`CLOSE_STAGES`] times it. A
-    /// pool that misses its deadline is logged and left to the exit.
+    /// Within a stage the [`CloseLane::Concurrent`] pools close alongside the
+    /// [`CloseLane::OneAtATime`] lane, whose pools close one after another, so
+    /// a stage waits at most `deadline` and the whole close at most
+    /// [`CLOSE_STAGES`] times it. A pool that misses its stage's deadline is
+    /// logged and left to the exit.
     pub async fn close_all(&self, deadline: std::time::Duration) {
         // A poisoned registry still holds whole entries; its pools close too.
         let taken = std::mem::take(&mut *self.entries.lock().unwrap_or_else(|e| e.into_inner()));
@@ -3166,25 +3201,48 @@ impl Default for OwnedPools {
     }
 }
 
-/// Close `pools` concurrently, each under `deadline`, logging the late ones.
+/// Close the pools of one stage by their lanes, the stage under `deadline`,
+/// logging the late ones.
+///
+/// Every [`CloseLane::Concurrent`] pool closes in a task of its own; the
+/// [`CloseLane::OneAtATime`] pools close in order in one more task, each
+/// starting once the previous one has closed.
 async fn close_within(pools: Vec<OwnedEntry>, deadline: std::time::Duration) {
+    let total = pools.len();
+    let end = tokio::time::Instant::now().checked_add(deadline);
+    let (serial, concurrent): (Vec<OwnedEntry>, Vec<OwnedEntry>) = pools
+        .into_iter()
+        .partition(|(_, pool)| pool.close_lane() == CloseLane::OneAtATime);
     let mut closing = crate::threads::IpeJoinSet::new("pool close");
-    let mut late: usize = 0;
-    for (_, pool) in pools {
+    for (_, pool) in concurrent {
         let close = pool.close_owned();
-        let started = closing.start(
+        // A task that cannot start closes nothing and counts as late.
+        let _ = closing.start(
             crate::threads::TaskScope::RuntimeOwned("a pool close at exit serves no caller"),
-            async move { tokio::time::timeout(deadline, close).await.is_ok() },
+            async move { usize::from(close_by(end, deadline, close).await) },
         );
-        if started.is_err() {
-            late = late.saturating_add(1);
+    }
+    if !serial.is_empty() {
+        let _ = closing.start(
+            crate::threads::TaskScope::RuntimeOwned("a pool close at exit serves no caller"),
+            async move {
+                let mut in_time: usize = 0;
+                for (_, pool) in serial {
+                    if close_by(end, deadline, pool.close_owned()).await {
+                        in_time = in_time.saturating_add(1);
+                    }
+                }
+                in_time
+            },
+        );
+    }
+    let mut closed: usize = 0;
+    while let Some(joined) = closing.next_joined().await {
+        if let Ok(in_time) = joined {
+            closed = closed.saturating_add(in_time);
         }
     }
-    while let Some(closed) = closing.next_joined().await {
-        if !matches!(closed, Ok(true)) {
-            late = late.saturating_add(1);
-        }
-    }
+    let late = total.saturating_sub(closed);
     if late > 0 {
         crate::system::emit_runtime_log(
             "db",
@@ -3193,6 +3251,21 @@ async fn close_within(pools: Vec<OwnedEntry>, deadline: std::time::Duration) {
                 deadline.as_millis()
             ),
         );
+    }
+}
+
+/// Run `close` until the stage's `end`; whether it finished in time.
+///
+/// `end` is `None` only when `deadline` reaches past the clock's range, and
+/// the close then runs under `deadline` from now.
+async fn close_by(
+    end: Option<tokio::time::Instant>,
+    deadline: std::time::Duration,
+    close: PoolClose,
+) -> bool {
+    match end {
+        Some(end) => tokio::time::timeout_at(end, close).await.is_ok(),
+        None => tokio::time::timeout(deadline, close).await.is_ok(),
     }
 }
 
@@ -12754,6 +12827,10 @@ mod tests {
         fn is_closed_owned(&self) -> bool {
             self.0.load(std::sync::atomic::Ordering::SeqCst)
         }
+
+        fn close_lane(&self) -> CloseLane {
+            CloseLane::Concurrent
+        }
     }
 
     /// The registry refuses one pool past its ceiling; a closed pool frees its slot.
@@ -17687,6 +17764,62 @@ mod tests {
             );
             reopened.close().await;
             let _ = std::fs::remove_file(&path);
+        }
+
+        /// Two owned pools on one WAL file close without a `-wal` or `-shm`:
+        /// SQLite checkpoints only on the close of the file's last connection,
+        /// so a close of both at once leaves the WAL behind. Several rounds,
+        /// each a fresh file, so a close that races passes none of them by luck.
+        #[tokio::test]
+        #[allow(clippy::expect_used)] // test: a URL built from a scratch path that does not parse is a broken test environment
+        async fn two_owned_pools_of_one_wal_file_close_without_a_wal_sidecar() {
+            for round in 0..32 {
+                let (first, path) = fresh_file_db(1).await;
+                let options = format!("sqlite://{}?mode=rw", path.display())
+                    .parse::<sqlx::sqlite::SqliteConnectOptions>()
+                    .expect("parse file sqlite url")
+                    .busy_timeout(SQLITE_BUSY_TIMEOUT);
+                let second = crate::test_db::with_options(options, 1).await;
+                for pool in [&first, &second] {
+                    let read: Result<(i64,), _> = sqlx::query_as("SELECT COUNT(*) FROM todos")
+                        .fetch_one(pool)
+                        .await;
+                    assert!(read.is_ok(), "round {round}: the read lands: {read:?}");
+                }
+                assert!(
+                    sidecar(&path, "-wal").exists(),
+                    "round {round}: both pools hold the WAL open"
+                );
+                let pools = OwnedPools::new();
+                assert!(
+                    pools
+                        .register(PoolRole::Cached, Box::new(first.clone()), 4)
+                        .is_ok()
+                );
+                assert!(
+                    pools
+                        .register(PoolRole::SessionStore, Box::new(second.clone()), 4)
+                        .is_ok()
+                );
+                pools.close_all(std::time::Duration::from_secs(2)).await;
+                assert!(first.is_closed() && second.is_closed());
+                assert!(
+                    !sidecar(&path, "-wal").exists(),
+                    "round {round}: the last connection's close checkpoints the WAL"
+                );
+                assert!(
+                    !sidecar(&path, "-shm").exists(),
+                    "round {round}: the last connection's close removes the shm"
+                );
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+
+        /// SQLite pools close one at a time; a network engine's alongside them.
+        #[test]
+        fn only_sqlite_pools_close_one_at_a_time() {
+            assert_eq!(DbEngine::Sqlite.close_lane(), CloseLane::OneAtATime);
+            assert_eq!(DbEngine::Postgres.close_lane(), CloseLane::Concurrent);
         }
 
         /// A checkout cut while its checkout hook is still running on the
