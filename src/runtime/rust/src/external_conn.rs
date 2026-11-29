@@ -244,10 +244,13 @@ mod tests {
         let mut wal = path.as_os_str().to_owned();
         wal.push("-wal");
         let wal = std::path::PathBuf::from(wal);
-        let options = sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(&path)
-            .create_if_missing(true)
-            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
+        let options = format!("sqlite://{}?mode=rwc", path.display())
+            .parse::<sqlx::sqlite::SqliteConnectOptions>()
+            .map(|options| options.journal_mode(sqlx::sqlite::SqliteJournalMode::Wal));
+        assert!(options.is_ok(), "{:?}", options.as_ref().err());
+        let Ok(options) = options else {
+            return;
+        };
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(2)
             .connect_with(options)
