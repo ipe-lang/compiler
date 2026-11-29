@@ -241,6 +241,20 @@ const EXCEPTIONS: &[Exception] = &[
          paths; its one log line is a driver refusal that names no target",
     },
     Exception {
+        key: "server.rs::middleware_with_logging",
+        calls: 1,
+        reason: "holds the request only to take its method through `logged_method` \
+         and its route label, then hands it on to the wrapped handler; its one \
+         line names that method, the label, the status and the elapsed time",
+    },
+    Exception {
+        key: "web/mod.rs::drive_session",
+        calls: 3,
+        reason: "holds the session's URL-entry queue and hands each entry unread \
+         to `commit_entry`; its log line names the error a Cmd ended the session \
+         with, and its metrics the Msg variant name and fixed outcomes",
+    },
+    Exception {
         key: "web/mod.rs::handlers::sse_handler",
         calls: 3,
         reason: "reads the parsed query only to reconcile the stream's `?path=` \
@@ -756,6 +770,21 @@ impl<'ast> Visit<'ast> for Scan {
             self.here().reads.insert("a binding of a request type");
         }
         visit::visit_pat_type(self, pat);
+    }
+
+    /// An untyped closure parameter has no type to read, so one named as a
+    /// request (`req`, `request`, `web_req`) is taken to hold one.
+    fn visit_expr_closure(&mut self, closure: &'ast syn::ExprClosure) {
+        if closure
+            .inputs
+            .iter()
+            .any(|input| matches!(input, syn::Pat::Ident(p) if p.ident.to_string().contains("req")))
+        {
+            self.here()
+                .reads
+                .insert("an untyped closure binding named as a request");
+        }
+        visit::visit_expr_closure(self, closure);
     }
 
     fn visit_expr(&mut self, expr: &'ast Expr) {
@@ -1322,6 +1351,10 @@ fn a_whole_request_binding_beside_a_sink_is_refused() {
     }
     let closure = r#"fn serve() { let svc = move |req: Request| { forward(req); emit_runtime_log("http", "fixed"); }; }"#;
     assert_eq!(fixture(closure), ["fixture.rs::serve"]);
+    let untyped = r#"fn serve() { let svc = move |req, next| { forward(req, next); emit_runtime_log("http", "fixed"); }; }"#;
+    assert_eq!(fixture(untyped), ["fixture.rs::serve"]);
+    let other = r#"fn serve() { let svc = move |item, next| { forward(item, next); emit_runtime_log("http", "fixed"); }; }"#;
+    assert!(fixture(other).is_empty());
 }
 
 #[test]
