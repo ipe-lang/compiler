@@ -7,6 +7,5 @@ This uses something I can't compile yet.
 4 |     3 * 4
   |   ^^^^^ operators other than `+` and `-` are not supported yet [feature: binops]
   |
-  = help: operators other than `+` and `-` are not supported yet [feature: binops]
 
 IPE-L0101 · run `ipe doc IPE-L0101`

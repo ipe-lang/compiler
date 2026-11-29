@@ -21,19 +21,19 @@ pub mod terminal;
 // reachable through this re-export.
 pub use code::*;
 pub use diagnostic::{
-    AliasExpansionKind, AliasRowFault, AppShape, Applicability, ArgCount, COMPARABLE_TYPES,
-    CalleeDemand, Candidates, CaseDefect, CmdSubShapeMismatch, CodecAutoRejection, ConsentError,
-    Construct, CtorWithheld, CustomElementRefusal, CustomElementShape, DResult, Diagnostic,
-    DutyOrigin, EditTarget, EmitSite, Expected, ExpectedSet, ExposingDefect, Feature, FfiError,
-    GENERIC_ORDERED_TYPES, GenericAppEntryReach, HazardRefusal, HeaderDefect, HelpLine, Hint,
-    INTERPOLABLE_TYPES, IfDefect, ImportedAs, InterceptContext, InterpolationDefect, LetDefect,
-    LowerError, MainRetName, ModelLeaf, ModulePlacementReason, ModulePlacementRejection,
-    MountPrefixFault, NUMBER_TYPES, NameError, NonWebShape, OpenerText, Owed, ParseError,
-    ROUTABLE_METHOD_NAMES, RoutePatternDefect, RustNameFoldKind, SQL_PARAM_TYPES, SandboxError,
-    SealRejection, SortedNames, SpanRole, StdlibReach, StoreEqAccessorDefect,
-    StoreSelectProjectionDefect, Suggestion, TokenKind, TripleStringDefect, TyDoc, TypeClass,
-    TypeDeclDefect, TypeError, TypeSizeOrigin, WidgetFileRefusal, WidgetPathEscape,
-    WidgetUnreadable, WildcardDependence,
+    AliasExpansionKind, AliasRowFault, AppShape, Applicability, ArgCount, BindingSite,
+    COMPARABLE_TYPES, CalleeDemand, Candidates, CaseDefect, CmdSubShapeMismatch,
+    CodecAutoRejection, ConsentError, Construct, CtorWithheld, CustomElementRefusal,
+    CustomElementShape, DResult, Diagnostic, DutyOrigin, EditTarget, EmitSite, Expected,
+    ExpectedSet, ExposingDefect, Feature, FfiError, GENERIC_ORDERED_TYPES, GenericAppEntryReach,
+    HazardRefusal, HeaderDefect, HelpLine, Hint, INTERPOLABLE_TYPES, IfDefect, ImportedAs,
+    InterceptContext, InterpolationDefect, LetDefect, LowerError, MainRetName, ModelLeaf,
+    ModulePlacementReason, ModulePlacementRejection, MountPrefixFault, NUMBER_TYPES, NameError,
+    NonWebShape, OpenerText, Owed, ParseError, ROUTABLE_METHOD_NAMES, Refutation,
+    RoutePatternDefect, RustNameFoldKind, SQL_PARAM_TYPES, SandboxError, SealRejection,
+    SortedNames, SpanRole, StdlibReach, StoreEqAccessorDefect, StoreSelectProjectionDefect,
+    Suggestion, TokenKind, TripleStringDefect, TyDoc, TypeClass, TypeDeclDefect, TypeError,
+    TypeSizeOrigin, WidgetFileRefusal, WidgetPathEscape, WidgetUnreadable, WildcardDependence,
 };
 pub use render::{
     DOC_HINT_CMD, display_width, expand_tabs, plain_message, render, render_json, render_ty,
@@ -386,9 +386,17 @@ mod tests {
         };
         assert_eq!(d.code(), IPE_L0101);
         assert_eq!(d.severity(), Severity::Error);
+        // The label already says what is wrong and no rewrite clears it: no help line.
+        assert_eq!(d.help(), Vec::new());
+        let untyped = Diagnostic::Lower {
+            span: Span::new(4, 9),
+            msg: LowerError::Unsupported(Feature::UntypedFunctions),
+        };
         assert_eq!(
-            d.help(),
-            vec![HelpLine::Hint(Hint::FeatureNotSupported(Feature::BinOps))]
+            untyped.help(),
+            vec![HelpLine::Hint(Hint::FeatureRemedy(
+                Feature::UntypedFunctions
+            ))]
         );
     }
 

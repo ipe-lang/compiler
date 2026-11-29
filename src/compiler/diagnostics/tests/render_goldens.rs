@@ -18,10 +18,10 @@ use std::num::NonZeroU32;
 use std::path::PathBuf;
 
 use ipe_diagnostics::{
-    AliasExpansionKind, Candidates, Construct, CustomElementRefusal, CustomElementShape,
-    Diagnostic, EditTarget, Expected, ExpectedSet, Feature, InterpolationDefect, LowerError,
-    NameError, OpenerText, ParseError, SortedNames, Span, TokenKind, TripleStringDefect, TyDoc,
-    TypeError, WidgetFileRefusal, suggest,
+    AliasExpansionKind, BindingSite, Candidates, Construct, CustomElementRefusal,
+    CustomElementShape, Diagnostic, EditTarget, Expected, ExpectedSet, Feature,
+    InterpolationDefect, LowerError, NameError, OpenerText, ParseError, Refutation, SortedNames,
+    Span, TokenKind, TripleStringDefect, TyDoc, TypeError, WidgetFileRefusal, suggest,
 };
 
 // ---------------------------------------------------------------------------
@@ -94,6 +94,85 @@ fn check_golden(
          Re-run with UPDATE_GOLDENS=1 to accept the new output."
     );
     Ok(())
+}
+
+/// The caret label of one rendered snippet line: the text after the `^` run.
+fn caret_label(line: &str) -> Option<&str> {
+    let (_, after_bar) = line.split_once('|')?;
+    let carets = after_bar.trim_start();
+    let label = carets.trim_start_matches('^');
+    if label.len() == carets.len() {
+        return None;
+    }
+    label.strip_prefix(' ')
+}
+
+/// The span of the first occurrence of `needle` in `source`.
+///
+/// A golden's span is read off its source, never counted by hand.
+fn span_of(source: &str, needle: &str) -> Result<Span, Box<dyn std::error::Error>> {
+    let lo = source
+        .find(needle)
+        .ok_or_else(|| format!("`{needle}` is not in the golden's source"))?;
+    let hi = lo
+        .checked_add(needle.len())
+        .ok_or("a golden span overflows")?;
+    Ok(Span::new(u32::try_from(lo)?, u32::try_from(hi)?))
+}
+
+/// The text of one rendered `= help:` footer line.
+fn help_text(line: &str) -> Option<&str> {
+    line.trim_start().strip_prefix("= help: ")
+}
+
+/// No render golden carries a help line that repeats its caret label.
+///
+/// The label says what is wrong and the help what to do; a help equal to the
+/// label tells the reader nothing new. Every golden of every family is scanned.
+#[test]
+fn no_render_golden_repeats_its_label() -> Result<(), Box<dyn std::error::Error>> {
+    let mut scanned = 0usize;
+    let mut repeats = Vec::new();
+    for entry in std::fs::read_dir(goldens_dir())? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|ext| ext != "txt") {
+            continue;
+        }
+        scanned += 1;
+        let text = std::fs::read_to_string(&path)?;
+        let labels: Vec<&str> = text.lines().filter_map(caret_label).collect();
+        repeats.extend(
+            text.lines()
+                .filter_map(help_text)
+                .filter(|help| labels.contains(help))
+                .map(|help| format!("{}: {help}", path.display())),
+        );
+    }
+    assert!(
+        scanned > 0,
+        "no render golden found under {}",
+        goldens_dir().display()
+    );
+    assert!(
+        repeats.is_empty(),
+        "help lines that repeat their caret label:\n{}",
+        repeats.join("\n")
+    );
+    Ok(())
+}
+
+/// The golden scan reads the caret label and the help text of rendered lines.
+#[test]
+fn caret_label_and_help_text_read_the_rendered_lines() {
+    assert_eq!(caret_label("4 |     3 * 4"), None);
+    assert_eq!(
+        caret_label("  |   ^^^^^ operators are not supported"),
+        Some("operators are not supported")
+    );
+    assert_eq!(
+        help_text("  = help: operators are not supported"),
+        Some("operators are not supported")
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -484,6 +563,41 @@ fn golden_type_redundant_branch_warning() -> Result<(), Box<dyn std::error::Erro
         },
     };
     check_golden("type_redundant_branch_warning", &d, "test.ipe", source)
+}
+
+#[test]
+fn golden_type_refutable_param_sole_ctor() -> Result<(), Box<dyn std::error::Error>> {
+    // IPE-T0015: a function parameter unwraps the type's only constructor.
+    let source = "module Main exposing (main)\n\ntype Meters\n    = Meters Int\n\n\
+                  toInt : Meters -> Int\ntoInt (Meters n) =\n    n\n";
+    let d = Diagnostic::Type {
+        span: span_of(source, "(Meters n)")?,
+        msg: TypeError::RefutablePatternParameter {
+            site: BindingSite::FunctionParam,
+            cause: Refutation::SoleCtor {
+                ctor: "Meters".into(),
+                ty: "Meters".into(),
+            },
+        },
+    };
+    check_golden("type_refutable_param_sole_ctor", &d, "test.ipe", source)
+}
+
+#[test]
+fn golden_type_refutable_let_ctor() -> Result<(), Box<dyn std::error::Error>> {
+    // IPE-T0015: a `let` binder names one of several constructors.
+    let source = "module Main exposing (main)\n\nmain =\n    let (Just x) = Just 1 in x\n";
+    let d = Diagnostic::Type {
+        span: span_of(source, "(Just x)")?,
+        msg: TypeError::RefutablePatternParameter {
+            site: BindingSite::LetBinder,
+            cause: Refutation::Ctor {
+                ctor: "Just".into(),
+                other: "Nothing".into(),
+            },
+        },
+    };
+    check_golden("type_refutable_let_ctor", &d, "test.ipe", source)
 }
 
 #[test]

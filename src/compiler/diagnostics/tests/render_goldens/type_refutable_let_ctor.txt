@@ -1,0 +1,12 @@
+-- PATTERN NOT ALLOWED IN A PARAMETER OR `LET` BINDING ----- test.ipe
+
+This pattern does not match `Nothing`, but a `let` binding has to match every value.
+
+ --> test.ipe:4:9
+  |
+4 |     let (Just x) = Just 1 in x
+  |         ^^^^^^^^ `Just` does not match `Nothing`
+  |
+  = help: bind the value to a name and match it with a `case` that also handles `Nothing`
+
+IPE-T0015 · run `ipe doc IPE-T0015`
