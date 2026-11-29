@@ -747,18 +747,12 @@ fn empty_home_compat(
     let ipe_rooted = other_home
         .first()
         .and_then(|s| interner.resolve(*s))
-        .is_some_and(|root| root == IPE_STDLIB_ROOT);
+        .is_some_and(|root| root == ipe_intern::STDLIB_ROOT);
     ipe_rooted
         || interner
             .resolve(name)
             .is_some_and(ipe_canon::is_user_type_declaration_forbidden)
 }
-
-/// The reserved root module segment of every compiled-source stdlib home
-/// (`Ipe.Error`, `Ipe.Task`, …). A user module can never occupy this namespace,
-/// so an `Ipe`-rooted home is always the stdlib spelling of a builtin, never a
-/// user shadow.
-const IPE_STDLIB_ROOT: &str = "Ipe";
 
 /// Stdlib unions that share a builtin type name but are a different type.
 ///
