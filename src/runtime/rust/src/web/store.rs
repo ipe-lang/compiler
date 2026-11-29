@@ -2391,6 +2391,7 @@ const STORE_VAR: &str = crate::env_registry::web::WEB_STORE.name();
 /// The variable naming the store's path or URL, named in a `StoreConfigError`
 /// fix instead of a generic phrase (BUG-CLASS 8ca: a remedy must name the
 /// setting its own producer reads).
+#[cfg(feature = "db")]
 const STORE_PATH_VAR: &str = crate::env_registry::web::WEB_STORE_PATH.name();
 
 /// Every `IPE_WEB_STORE` value [`StoreBackend::parse`] reads, in the order an
