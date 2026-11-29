@@ -200,6 +200,7 @@ pub fn paired_children<'a>(a: &'a IrType, b: &'a IrType) -> Option<PairedChildre
         | IrType::EmailProvider
         | IrType::CryptoKey
         | IrType::CryptoMac
+        | IrType::CryptoDigest
         | IrType::EmailAddress
         | IrType::Url
         | IrType::UrlRelative

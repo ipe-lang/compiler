@@ -317,6 +317,7 @@ const STDLIB_DEFINABLE_CARRIER_TYPES: &[&str] = &[
     // export it. User modules cannot shadow these (IPE-N0026).
     "Key",
     "Mac",
+    "Digest",
     // Opaque validated e-mail address (`Ipe.Email`). Same pattern as `Key`.
     "EmailAddress",
     // Opaque BCP-47 locale handle (`Ipe.Locale`). Same pattern as `Key`.

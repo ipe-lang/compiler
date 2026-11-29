@@ -9,7 +9,7 @@
 // the proof.
 use super::path::{OsOrigin, Path, from_os, join_entry, name_from_os};
 use super::{
-    IoFailure, IpeError, IpeResult, IpeTask, KernelFailure, LimitRefusal, from_u8_slice, ok_res,
+    IoFailure, IpeError, IpeResult, IpeTask, KernelFailure, LimitRefusal, ok_res,
 };
 
 // ── shared blocking-pool helper ───────────────────────────────────────
@@ -49,12 +49,6 @@ where
 
 /// Default `File.readFile` ceiling in bytes, applied only when `IPE_FILE_READ_MAX` is unset.
 pub const READ_FILE_DEFAULT_CEILING: u64 = 512 * 1024 * 1024;
-
-/// Fixed `File.readFileBytes` ceiling in bytes.
-///
-/// Lower than the text ceiling because each input byte materialises as an
-/// eight-byte `i64`.
-const READ_FILE_BYTES_CEILING: u64 = 10 * 1024 * 1024;
 
 /// The operator's `IPE_FILE_READ_MAX` setting; `0` refuses every non-empty file.
 const FILE_READ_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
@@ -114,7 +108,10 @@ pub fn file_read_file<E: Send + crate::KernelErrorSink + 'static>(
     })
 }
 
-fn file_write_file_sync(path: &str, content: &str) -> Result<(), KernelFailure> {
+/// Creates or replaces the file at `path` with exactly `content`.
+///
+/// The one by-path writer behind `File.writeFile` and `File.writeBytes`.
+fn file_write_file_sync(path: &str, content: &[u8]) -> Result<(), KernelFailure> {
     std::fs::write(path, content).map_err(|e| IoFailure::on_path("write file", path, &e).into())
 }
 
@@ -122,6 +119,26 @@ fn file_write_file_sync(path: &str, content: &str) -> Result<(), KernelFailure> 
 pub fn file_write_file<E: Send + crate::KernelErrorSink + 'static>(
     path: Path,
     content: String,
+) -> IpeTask<E, ()> {
+    let path = path.into_string();
+    Box::pin(async move {
+        match run_blocking::<_, KernelFailure, KernelFailure, _>(move || {
+            file_write_file_sync(&path, content.as_bytes())
+        })
+        .await
+        {
+            Ok(()) => ok_res(()),
+            Err(e) => IpeResult::Err(e.into_error()),
+        }
+    })
+}
+
+/// `Ipe.File.writeBytes : Path -> Bytes -> Task Error ()` — create or replace
+/// the file with exactly `content`, through the same writer as `writeFile`.
+#[must_use]
+pub fn file_write_bytes<E: Send + crate::KernelErrorSink + 'static>(
+    path: Path,
+    content: Vec<u8>,
 ) -> IpeTask<E, ()> {
     let path = path.into_string();
     Box::pin(async move {
@@ -244,7 +261,7 @@ fn read_limit(kernel: &str, limit: i64) -> Result<u64, String> {
 /// `Ipe.File.readFileLimit : String -> Int -> Task Error String`
 /// Read at most `limit` bytes. Returns `Err` when the file is larger than
 /// `limit` (to avoid OOM on unbounded inputs) or when the content is not
-/// valid UTF-8 (use `readFileBytes` for binary data in that case).
+/// valid UTF-8 (use `readBytes` for binary data in that case).
 /// A limit of `0` is a zero-byte ceiling (only an empty file reads); a
 /// negative limit is refused before the file is opened. On Unix anything but a
 /// regular file (a FIFO, a device, a socket) is refused without blocking; links
@@ -279,12 +296,73 @@ pub fn file_read_file_limit<E: Send + crate::KernelErrorSink + 'static>(
     })
 }
 
+/// The kernel name a `readBytes` refusal carries.
+const READ_BYTES_KERNEL: &str = "File.readBytes";
+
+/// Reads the regular file at `path` as raw bytes, refusing more than `cap` bytes.
+fn file_read_bytes_sync(path: &str, cap: u64) -> Result<Vec<u8>, KernelFailure> {
+    use std::io::Read as _;
+    let f = open_regular_following(path)?;
+    let mut buf = Vec::new();
+    let read = f
+        .take(cap.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| IoFailure::on_path("read file", path, &e))?;
+    if !u64::try_from(read).is_ok_and(|n| n <= cap) {
+        return Err(LimitRefusal::new(format!(
+            "{READ_BYTES_KERNEL}: file exceeds {cap}-byte limit (stopped reading at the limit — actual size not reported to bound memory use): {}",
+            crate::error::shown_path(path)
+        ))
+        .into());
+    }
+    Ok(buf)
+}
+
+/// The effective read ceiling: the smaller of the requested `limit` and `IPE_FILE_READ_MAX`.
+///
+/// A negative `limit` and a malformed `IPE_FILE_READ_MAX` are each refused.
+fn capped_read_limit(kernel: &str, limit: i64) -> Result<u64, IpeError> {
+    let requested = read_limit(kernel, limit).map_err(IpeError::invalid_input)?;
+    let ceiling = file_read_ceiling().map_err(IpeError::from)?;
+    Ok(requested.min(ceiling))
+}
+
+/// `Ipe.File.readBytes` kernel: the raw bytes of the regular file at `path`.
+///
+/// At most the smaller of `limit` and the `IPE_FILE_READ_MAX` ceiling is read:
+/// `cap + 1` bytes are read in one pass, and a file holding more than `cap` is
+/// a `LimitExceeded` refusal, never a truncation. A negative `limit` is refused
+/// before the file is opened. On Unix anything but a regular file (a FIFO, a
+/// device, a socket) is refused without blocking; links are followed, since
+/// this is the unconfined reader.
+#[must_use]
+pub fn file_read_bytes<E: Send + crate::KernelErrorSink + 'static>(
+    path: Path,
+    limit: i64,
+) -> IpeTask<E, Vec<u8>> {
+    let path = path.into_string();
+    Box::pin(async move {
+        let cap = match capped_read_limit(READ_BYTES_KERNEL, limit) {
+            Ok(cap) => cap,
+            Err(e) => return IpeResult::Err(E::from_ipe_error(e)),
+        };
+        match run_blocking::<_, KernelFailure, KernelFailure, _>(move || {
+            file_read_bytes_sync(&path, cap)
+        })
+        .await
+        {
+            Ok(bytes) => ok_res(bytes),
+            Err(e) => IpeResult::Err(e.into_error()),
+        }
+    })
+}
+
 // ─── Root-confined read ────────────────────────────────────────────────────
 
 /// The kernel name a confined-read refusal carries.
-const BENEATH_KERNEL: &str = "File.readFileBeneath";
+const BENEATH_KERNEL: &str = "File.readBytesBeneath";
 
-/// `Ipe.File.readFileBeneath` kernel: reads `rel` beneath the directory `root`, never following a link.
+/// `Ipe.File.readBytesBeneath` kernel: the raw bytes of `rel` beneath the directory `root`, never following a link.
 ///
 /// `root` must be absolute; `rel` must be relative, with no empty, `.` or `..`
 /// component. Every component is opened relative to the directory handle
@@ -300,28 +378,28 @@ const BENEATH_KERNEL: &str = "File.readFileBeneath";
 /// ancestors. A platform without a handle-relative open (Windows, wasm)
 /// refuses every read.
 #[must_use]
-pub fn file_read_file_beneath(root: Path, rel: Path, limit: i64) -> IpeTask<IpeError, String> {
-    let requested = read_limit(BENEATH_KERNEL, limit).map_err(IpeError::invalid_input);
+pub fn file_read_bytes_beneath<E: Send + crate::KernelErrorSink + 'static>(
+    root: Path,
+    rel: Path,
+    limit: i64,
+) -> IpeTask<E, Vec<u8>> {
     Box::pin(async move {
-        let effective = requested.and_then(|cap| {
-            file_read_ceiling()
-                .map(|ceiling| cap.min(ceiling))
-                .map_err(IpeError::from)
-        });
-        let cap = match effective {
+        let cap = match capped_read_limit(BENEATH_KERNEL, limit) {
             Ok(cap) => cap,
-            Err(e) => return IpeResult::Err(e),
+            Err(e) => return IpeResult::Err(E::from_ipe_error(e)),
         };
-        match run_blocking::<String, IpeError, IpeError, _>(move || beneath::read(&root, &rel, cap))
-            .await
+        match run_blocking::<Vec<u8>, IpeError, IpeError, _>(move || {
+            beneath::read(&root, &rel, cap)
+        })
+        .await
         {
-            Ok(text) => ok_res(text),
-            Err(e) => IpeResult::Err(e),
+            Ok(bytes) => ok_res(bytes),
+            Err(e) => IpeResult::Err(E::from_ipe_error(e)),
         }
     })
 }
 
-/// The handle-relative walk behind [`file_read_file_beneath`].
+/// The handle-relative walk behind [`file_read_bytes_beneath`].
 #[cfg(unix)]
 mod beneath {
     use super::{BENEATH_KERNEL, IpeError, Path};
@@ -391,8 +469,6 @@ mod beneath {
         HardLinked,
         /// The leaf holds more than `cap` bytes.
         TooLarge { cap: u64 },
-        /// The leaf's bytes are not UTF-8.
-        NotUtf8,
         /// A component does not exist.
         Absent,
         /// The operating system denied access.
@@ -421,7 +497,6 @@ mod beneath {
                 Self::NotRegular(kind) => format!("a {} is not a regular file", kind.label()),
                 Self::HardLinked => "a file with more than one hard link is refused".to_owned(),
                 Self::TooLarge { cap } => format!("file exceeds the {cap}-byte read ceiling"),
-                Self::NotUtf8 => "file content is not valid UTF-8".to_owned(),
                 Self::Absent => "no such file or directory".to_owned(),
                 Self::Denied => "permission denied".to_owned(),
                 Self::Io(kind) => format!("I/O failure: {kind}"),
@@ -439,8 +514,7 @@ mod beneath {
                 | Self::Link
                 | Self::NotDirectory(_)
                 | Self::NotRegular(_)
-                | Self::HardLinked
-                | Self::NotUtf8 => IpeError::invalid_input(message),
+                | Self::HardLinked => IpeError::invalid_input(message),
                 Self::TooLarge { .. } => IpeError::limit_exceeded(message),
                 Self::Absent => IpeError::not_found().with_message(message),
                 Self::Denied => IpeError::permission_denied().with_message(message),
@@ -613,8 +687,8 @@ mod beneath {
         Ok(std::fs::File::from(fd))
     }
 
-    /// Reads `file` as UTF-8, refusing it when it holds more than `cap` bytes.
-    pub(super) fn read_capped(file: std::fs::File, cap: u64) -> Result<String, BeneathRefusal> {
+    /// Reads `file` as raw bytes, refusing it when it holds more than `cap` bytes.
+    pub(super) fn read_capped(file: std::fs::File, cap: u64) -> Result<Vec<u8>, BeneathRefusal> {
         use std::io::Read as _;
         let mut bytes = Vec::new();
         let read = file
@@ -624,7 +698,7 @@ mod beneath {
         if !u64::try_from(read).is_ok_and(|n| n <= cap) {
             return Err(BeneathRefusal::TooLarge { cap });
         }
-        String::from_utf8(bytes).map_err(|_| BeneathRefusal::NotUtf8)
+        Ok(bytes)
     }
 
     /// Reads the raw `rel` beneath `root`, both re-parsed before any syscall.
@@ -632,7 +706,7 @@ mod beneath {
         root: &Path,
         rel: &str,
         cap: u64,
-    ) -> Result<String, BeneathRefusal> {
+    ) -> Result<Vec<u8>, BeneathRefusal> {
         let root = BeneathRoot::parse(root)?;
         let path = BeneathPath::parse(rel)?;
         let dir = open_dir_chain(&root, &path.dirs)?;
@@ -640,7 +714,7 @@ mod beneath {
     }
 
     /// Reads `rel` beneath `root`, a refusal surfacing as its typed error.
-    pub(super) fn read(root: &Path, rel: &Path, cap: u64) -> Result<String, IpeError> {
+    pub(super) fn read(root: &Path, rel: &Path, cap: u64) -> Result<Vec<u8>, IpeError> {
         read_refusing(root, rel.as_str(), cap).map_err(|refused| refused.into_error(rel.as_str()))
     }
 }
@@ -655,7 +729,7 @@ mod unsupported_beneath {
     use super::{BENEATH_KERNEL, IpeError, Path};
 
     /// Refuses every read: nothing here could hold the walk beneath the root.
-    pub(super) fn read(_root: &Path, rel: &Path, _cap: u64) -> Result<String, IpeError> {
+    pub(super) fn read(_root: &Path, rel: &Path, _cap: u64) -> Result<Vec<u8>, IpeError> {
         Err(IpeError::invalid_input(format!(
             "{BENEATH_KERNEL}: {:?}: a root-confined read is unsupported on this platform",
             rel.as_str()
@@ -663,52 +737,12 @@ mod unsupported_beneath {
     }
 }
 
-fn file_read_file_bytes_sync(path: &str) -> Result<Vec<i64>, KernelFailure> {
-    use std::io::Read as _;
-    let f = std::fs::File::open(path).map_err(|e| IoFailure::on_path("read file", path, &e))?;
-    let mut buf = Vec::new();
-    // Read `READ_FILE_BYTES_CEILING + 1` bytes in one pass and check the bytes
-    // actually read (same idiom as `file_read_file_sync`): a file over the cap
-    // must `Err`, never silently truncate and report `Ok`.
-    let read = f
-        .take(READ_FILE_BYTES_CEILING.saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|e| IoFailure::on_path("read file", path, &e))?;
-    if read as u64 > READ_FILE_BYTES_CEILING {
-        return Err(LimitRefusal::new(format!(
-            "file exceeds {READ_FILE_BYTES_CEILING}-byte limit (stopped reading at the limit — actual size not reported to bound memory use): {}",
-            crate::error::shown_path(path)
-        ))
-        .into());
-    }
-    Ok(from_u8_slice(&buf))
-}
-
-/// `Ipe.File.readFileBytes : String -> Task Error (List Int)`
-/// Read the file as raw bytes, returned as `Vec<i64>` (Ipê `List Int`,
-/// values 0..=255). Bounded by `READ_FILE_BYTES_CEILING` (10 MiB) — a file
-/// over the cap is an `Err`, never a silent truncation. For text content with
-/// guaranteed UTF-8, prefer `readFile` / `readFileLimit`.
-#[must_use]
-pub fn file_read_file_bytes<E: Send + crate::KernelErrorSink + 'static>(
-    path: Path,
-) -> IpeTask<E, Vec<i64>> {
-    let path = path.into_string();
-    Box::pin(async move {
-        match run_blocking::<_, KernelFailure, KernelFailure, _>(move || {
-            file_read_file_bytes_sync(&path)
-        })
-        .await
-        {
-            Ok(v) => ok_res(v),
-            Err(e) => IpeResult::Err(e.into_error()),
-        }
-    })
-}
-
 // ─── Write variants ────────────────────────────────────────────────────────
 
-fn file_append_sync(path: &str, content: &str) -> Result<(), KernelFailure> {
+/// Appends `content` to the file at `path`, creating it if absent.
+///
+/// The one by-path appender behind `File.append` and `File.appendBytes`.
+fn file_append_sync(path: &str, content: &[u8]) -> Result<(), KernelFailure> {
     use std::io::Write as _;
     let failed =
         |e: std::io::Error| KernelFailure::from(IoFailure::on_path("append to file", path, &e));
@@ -717,7 +751,7 @@ fn file_append_sync(path: &str, content: &str) -> Result<(), KernelFailure> {
         .create(true)
         .open(path)
         .map_err(failed)?;
-    f.write_all(content.as_bytes()).map_err(failed)
+    f.write_all(content).map_err(failed)
 }
 
 /// `Ipe.File.append : String -> String -> Task Error ()`
@@ -727,6 +761,26 @@ fn file_append_sync(path: &str, content: &str) -> Result<(), KernelFailure> {
 pub fn file_append<E: Send + crate::KernelErrorSink + 'static>(
     path: Path,
     content: String,
+) -> IpeTask<E, ()> {
+    let path = path.into_string();
+    Box::pin(async move {
+        match run_blocking::<_, KernelFailure, KernelFailure, _>(move || {
+            file_append_sync(&path, content.as_bytes())
+        })
+        .await
+        {
+            Ok(()) => ok_res(()),
+            Err(e) => IpeResult::Err(e.into_error()),
+        }
+    })
+}
+
+/// `Ipe.File.appendBytes : Path -> Bytes -> Task Error ()` — append `content`,
+/// creating the file if absent, through the same appender as `append`.
+#[must_use]
+pub fn file_append_bytes<E: Send + crate::KernelErrorSink + 'static>(
+    path: Path,
+    content: Vec<u8>,
 ) -> IpeTask<E, ()> {
     let path = path.into_string();
     Box::pin(async move {
@@ -1449,75 +1503,6 @@ mod read_file_limit_tests {
     }
 }
 
-/// Sibling of `read_file_limit_tests` for `File.readFileBytes`'s own fixed
-/// 10 MiB cap: `readFileBytes` must ERROR when a file exceeds the cap, not
-/// silently truncate at it via `take(DEFAULT_CAP).read_to_end(..)` with no
-/// post-read size check — the same class as `readFileLimit`'s TOCTOU.
-#[cfg(test)]
-#[cfg(not(target_arch = "wasm32"))]
-mod read_file_bytes_tests {
-    use super::*;
-
-    const DEFAULT_CAP: usize = 10 * 1024 * 1024;
-
-    fn block<T>(fut: impl std::future::Future<Output = T>) -> T {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(fut)
-    }
-
-    #[test]
-    fn under_cap_reads_full_content() {
-        let p = crate::scratch_core::test_temp_root()
-            .join(format!("ipe_rfb_under_{}.bin", std::process::id()));
-        std::fs::write(&p, [1u8, 2, 3, 255, 0]).unwrap();
-        let res: IpeResult<String, Vec<i64>> = block(file_read_file_bytes(tp(&p)));
-        let _ = std::fs::remove_file(&p);
-        match res {
-            IpeResult::Ok(v) => assert_eq!(v, vec![1, 2, 3, 255, 0]),
-            IpeResult::Err(e) => panic!("unexpected Err: {e}"),
-        }
-    }
-
-    /// Boundary: a file whose size is EXACTLY the 10 MiB cap must succeed
-    /// with the full content, not be rejected as "over" (the `> cap` check,
-    /// not `>= cap`).
-    #[test]
-    fn exactly_at_cap_is_ok() {
-        let p = crate::scratch_core::test_temp_root()
-            .join(format!("ipe_rfb_exact_{}.bin", std::process::id()));
-        std::fs::write(&p, vec![7u8; DEFAULT_CAP]).unwrap();
-        let res: IpeResult<String, Vec<i64>> = block(file_read_file_bytes(tp(&p)));
-        let _ = std::fs::remove_file(&p);
-        match res {
-            IpeResult::Ok(v) => assert_eq!(v.len(), DEFAULT_CAP),
-            IpeResult::Err(e) => panic!("exactly-at-cap must be Ok, got Err: {e}"),
-        }
-    }
-
-    /// Regression: a file ONE byte over the 10 MiB cap must `Err`, never
-    /// silently truncate to `DEFAULT_CAP` bytes and report `Ok` — this is
-    /// the exact bug this fix closes. Pre-fix, this assertion FAILS: the old
-    /// `take(DEFAULT_CAP).read_to_end(..)` reads exactly `DEFAULT_CAP` bytes
-    /// with no error, and the returned `Vec` has `DEFAULT_CAP` elements
-    /// (silently dropping the last byte) instead of erroring.
-    #[test]
-    fn over_cap_by_one_byte_errs() {
-        let p = crate::scratch_core::test_temp_root()
-            .join(format!("ipe_rfb_over_{}.bin", std::process::id()));
-        std::fs::write(&p, vec![7u8; DEFAULT_CAP + 1]).unwrap();
-        let res: IpeResult<IpeError, Vec<i64>> = block(file_read_file_bytes(tp(&p)));
-        let _ = std::fs::remove_file(&p);
-        assert!(
-            matches!(&res, IpeResult::Err(IpeError::Error(crate::IpeErrorKind::LimitExceeded, info))
-                if info.message.starts_with("file exceeds 10485760-byte limit (stopped reading at the limit")),
-            "a file one byte over the 10 MiB cap must Err, not silently truncate: {res:?}"
-        );
-    }
-}
-
 #[cfg(all(test, feature = "tokio"))]
 #[cfg(not(target_arch = "wasm32"))]
 mod spawn_blocking_tests {
@@ -1939,31 +1924,32 @@ mod read_file_beneath_tests {
         sealed.expect("a test path passes the seal")
     }
 
-    fn read_paths(root: Path, rel: Path, limit: i64) -> IpeResult<IpeError, String> {
-        block(file_read_file_beneath(root, rel, limit))
+    fn read_paths(root: Path, rel: Path, limit: i64) -> IpeResult<IpeError, Vec<u8>> {
+        block(file_read_bytes_beneath(root, rel, limit))
             .expect("the confined read finished within the bound")
     }
 
-    fn read_at(root: &std::path::Path, rel: &str, limit: i64) -> IpeResult<IpeError, String> {
+    fn read_at(root: &std::path::Path, rel: &str, limit: i64) -> IpeResult<IpeError, Vec<u8>> {
         read_paths(tp(root), sealed(rel), limit)
     }
 
     /// The read was refused with `kind`, naming `fragment`, and never showed the outside bytes.
-    fn assert_refused(res: &IpeResult<IpeError, String>, kind: IpeErrorKind, fragment: &str) {
+    fn assert_refused(res: &IpeResult<IpeError, Vec<u8>>, kind: IpeErrorKind, fragment: &str) {
         assert!(
             matches!(res, IpeResult::Err(IpeError::Error(k, info))
                 if *k == kind && info.message.contains(fragment)),
             "expected {kind:?} naming {fragment:?}, got {res:?}"
         );
-        assert!(
-            !format!("{res:?}").contains(SECRET),
-            "outside bytes leaked: {res:?}"
-        );
+        let shown = match res {
+            IpeResult::Ok(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+            IpeResult::Err(e) => format!("{e:?}"),
+        };
+        assert!(!shown.contains(SECRET), "outside bytes leaked: {res:?}");
     }
 
-    fn assert_read(res: &IpeResult<IpeError, String>, want: &str) {
+    fn assert_read(res: &IpeResult<IpeError, Vec<u8>>, want: &str) {
         assert!(
-            matches!(res, IpeResult::Ok(text) if text == want),
+            matches!(res, IpeResult::Ok(bytes) if bytes == want.as_bytes()),
             "expected {want:?}, got {res:?}"
         );
     }
@@ -2130,6 +2116,21 @@ mod read_file_beneath_tests {
         );
     }
 
+    /// The unconfined `readBytes` refuses a FIFO, instead of hanging on its open.
+    #[cfg(not(target_vendor = "apple"))]
+    #[test]
+    fn read_bytes_refuses_a_fifo_without_blocking() {
+        let world = World::new();
+        let fifo = world.root().join("p");
+        plant_fifo(&fifo);
+        let res: IpeResult<String, Vec<u8>> = block(file_read_bytes(tp(&fifo), 1024))
+            .expect("readBytes finished within the bound");
+        assert!(
+            matches!(&res, IpeResult::Err(e) if e.contains("not a regular file")),
+            "{res:?}"
+        );
+    }
+
     /// The unconfined `readFileLimit` refuses a FIFO too, instead of hanging on its open.
     #[cfg(not(target_vendor = "apple"))]
     #[test]
@@ -2219,14 +2220,15 @@ mod read_file_beneath_tests {
         assert_read(&four, "1234");
     }
 
+    /// The confined read is of bytes: content that is not UTF-8 reads as given.
     #[test]
-    fn non_utf8_content_is_refused() {
+    fn non_utf8_content_reads_as_given() {
         let world = World::new();
-        world.put("bin", &[0xff, 0xfe]);
-        assert_refused(
-            &read_at(&world.root(), "bin", 1024),
-            IpeErrorKind::InvalidInput,
-            "not valid UTF-8",
+        world.put("bin", &[0xff, 0xfe, 0x00]);
+        let res = read_at(&world.root(), "bin", 1024);
+        assert!(
+            matches!(&res, IpeResult::Ok(bytes) if bytes == &[0xff, 0xfe, 0x00]),
+            "{res:?}"
         );
     }
 
@@ -2262,7 +2264,7 @@ mod read_file_beneath_tests {
         std::fs::rename(world.root().join("d"), world.root().join("moved")).unwrap();
         symlink(world.outside(), world.root().join("d")).unwrap();
         let file = open_leaf(&held, &EntryName::parse("f").unwrap()).unwrap();
-        assert_eq!(read_capped(file, 1024), Ok("inside".to_owned()));
+        assert_eq!(read_capped(file, 1024), Ok(b"inside".to_vec()));
         assert_refused(
             &read_at(&world.root(), "d/f", 1024),
             IpeErrorKind::InvalidInput,
@@ -2309,6 +2311,92 @@ mod read_file_beneath_stub_tests {
     fn beneath_walk_admits_the_read_the_stub_refuses() {
         let (_dir, root, rel) = fixture();
         let res = beneath::read(&root, &rel, 1024);
-        assert!(matches!(&res, Ok(text) if text == "inside"), "{res:?}");
+        assert!(matches!(&res, Ok(bytes) if bytes == b"inside"), "{res:?}");
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod read_bytes_tests {
+    use super::*;
+    use crate::IpeErrorKind;
+
+    fn block<T>(fut: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(fut)
+    }
+
+    /// A scratch directory holding the file `f` with `content`, and the path to `f`.
+    fn fixture(content: &[u8]) -> (crate::scratch_core::ScratchDir, std::path::PathBuf) {
+        let dir = crate::scratch_core::ScratchDir::new("ipe_read_bytes").unwrap();
+        let file = dir.path().join("f");
+        std::fs::write(&file, content).unwrap();
+        (dir, file)
+    }
+
+    fn read(path: &std::path::Path, limit: i64) -> IpeResult<IpeError, Vec<u8>> {
+        block(file_read_bytes(tp(path), limit))
+    }
+
+    fn assert_limit_exceeded(res: &IpeResult<IpeError, Vec<u8>>, cap: u64) {
+        let fragment = format!("exceeds {cap}-byte limit");
+        assert!(
+            matches!(res, IpeResult::Err(IpeError::Error(IpeErrorKind::LimitExceeded, info))
+                if info.message.contains(&fragment)),
+            "expected LimitExceeded at {cap}, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn reads_raw_bytes_up_to_the_cap() {
+        let (_dir, file) = fixture(&[0xff, 0x00, 0x7f, 0x80, 0x01]);
+        let res = read(&file, 5);
+        assert!(
+            matches!(&res, IpeResult::Ok(bytes) if bytes == &[0xff, 0x00, 0x7f, 0x80, 0x01]),
+            "{res:?}"
+        );
+    }
+
+    /// One byte past the cap is refused, never truncated to the cap.
+    #[test]
+    fn one_byte_past_the_cap_is_limit_exceeded() {
+        let (_dir, file) = fixture(b"12345");
+        assert_limit_exceeded(&read(&file, 4), 4);
+        assert_limit_exceeded(&read(&file, 0), 0);
+    }
+
+    /// A requested cap above `IPE_FILE_READ_MAX` is lowered to it.
+    #[test]
+    fn a_cap_above_the_env_ceiling_is_lowered_to_it() {
+        let (_dir, file) = fixture(b"12345");
+        crate::system::locked_set_var("IPE_FILE_READ_MAX", "4");
+        let five = read(&file, 1024);
+        crate::system::locked_remove_var("IPE_FILE_READ_MAX");
+        assert_limit_exceeded(&five, 4);
+    }
+
+    /// A negative limit is refused before the file is opened.
+    #[test]
+    fn a_negative_limit_is_refused() {
+        let res = read(std::path::Path::new("/nonexistent/ipe-read-bytes"), -1);
+        assert!(
+            matches!(&res, IpeResult::Err(IpeError::Error(IpeErrorKind::InvalidInput, info))
+                if info.message.contains("non-negative byte count")),
+            "{res:?}"
+        );
+    }
+
+    /// `writeBytes` replaces and `appendBytes` extends, both with the exact bytes.
+    #[test]
+    fn write_and_append_bytes_roundtrip() {
+        let (_dir, file) = fixture(b"old content");
+        let wrote: IpeResult<IpeError, ()> = block(file_write_bytes(tp(&file), vec![0xff, 0x00]));
+        assert!(matches!(wrote, IpeResult::Ok(())), "{wrote:?}");
+        let appended: IpeResult<IpeError, ()> = block(file_append_bytes(tp(&file), vec![0xfe]));
+        assert!(matches!(appended, IpeResult::Ok(())), "{appended:?}");
+        assert_eq!(std::fs::read(&file).unwrap(), vec![0xff, 0x00, 0xfe]);
     }
 }

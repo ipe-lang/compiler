@@ -554,6 +554,7 @@ pub fn render_type_at(
         // user-defined `Key`/`Mac`/`EmailAddress` types.
         IrType::CryptoKey => "ipe_runtime::crypto_core::Key".to_owned(),
         IrType::CryptoMac => "ipe_runtime::crypto_core::Mac".to_owned(),
+        IrType::CryptoDigest => "ipe_runtime::crypto_core::Digest".to_owned(),
         IrType::EmailAddress => "ipe_runtime::email::EmailAddress".to_owned(),
         // `Ipe.Url`'s opaque validated URL — fully-qualified to avoid ambiguity
         // with any user-defined `Url` type.
@@ -1895,6 +1896,7 @@ mod show_pin_agreement {
             IrType::EmailProvider,
             IrType::CryptoKey,
             IrType::CryptoMac,
+            IrType::CryptoDigest,
             IrType::EmailAddress,
             IrType::Url,
             IrType::UrlRelative,

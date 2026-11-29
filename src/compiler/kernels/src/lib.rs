@@ -465,6 +465,8 @@ pub enum BuiltinTag {
     CryptoKey,
     /// `CryptoMac` — the nullary opaque role-typed MAC output.
     CryptoMac,
+    /// `CryptoDigest` — the nullary opaque algorithm-tagged digest output.
+    CryptoDigest,
     /// `EmailAddress` — the nullary opaque validated email address.
     EmailAddress,
     /// `Principal` — the nullary opaque authenticated subject. No Ipê

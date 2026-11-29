@@ -242,6 +242,7 @@ impl<F: Fn(&IrType) -> bool> HeldWalk<'_, F> {
             | IrType::EmailProvider
             | IrType::CryptoKey
             | IrType::CryptoMac
+            | IrType::CryptoDigest
             | IrType::EmailAddress
             | IrType::Url
             | IrType::UrlRelative

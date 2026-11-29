@@ -79,6 +79,7 @@ pub(super) fn ir_type_mentions(ty: &IrType, leaf: &impl Fn(&IrType) -> bool) -> 
         | IrType::CsvDoc
         | IrType::CryptoKey
         | IrType::CryptoMac
+        | IrType::CryptoDigest
         | IrType::EmailMessage
         | IrType::EmailAttachment
         | IrType::EmailSesConfig

@@ -95,7 +95,57 @@ pub fn bytes_to_base64(b: Vec<u8>) -> String {
     B64.encode(b)
 }
 
+/// `Bytes.fromList : List Int -> Maybe Bytes` — one byte per element, in order.
+///
+/// Returns `Nothing` when any element lies outside `0..=255`; a byte is never
+/// truncated or wrapped into range.
+#[must_use]
+pub fn bytes_from_list(items: Vec<i64>) -> IpeMaybe<Vec<u8>> {
+    items
+        .into_iter()
+        .map(|i| u8::try_from(i).ok())
+        .collect::<Option<Vec<u8>>>()
+        .map_or(IpeMaybe::Nothing, IpeMaybe::Just)
+}
+
+/// `Bytes.toList : Bytes -> List Int` — each byte as an `Int` in `0..=255`.
+#[must_use]
+pub fn bytes_to_list(b: Vec<u8>) -> Vec<i64> {
+    b.into_iter().map(i64::from).collect()
+}
+
+/// `Bytes.concat : List Bytes -> Bytes` — join the buffers in order.
+///
+/// The output is allocated once at the summed length. The sum is checked
+/// ([`concat_len`]); every part is already resident, so it cannot overflow, and
+/// were it to, the join still proceeds without the size hint rather than wrap.
+#[must_use]
+pub fn bytes_concat(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(concat_len(parts.iter().map(Vec::len)).unwrap_or(0));
+    for part in parts {
+        out.extend_from_slice(&part);
+    }
+    out
+}
+
+/// The summed length of buffers of `lens` bytes, `None` past `usize::MAX`.
+fn concat_len(lens: impl IntoIterator<Item = usize>) -> Option<usize> {
+    lens.into_iter().try_fold(0_usize, usize::checked_add)
+}
+
 // ── Arity-2 ──────────────────────────────────────────────────────────────
+
+/// `Bytes.get : Int -> Bytes -> Maybe Int` — the byte at 0-based index `i`.
+///
+/// Returns `Nothing` for `i < 0` or `i >= length`; unlike `slice`, a negative
+/// index does not count from the end.
+#[must_use]
+pub fn bytes_get(i: i64, b: Vec<u8>) -> IpeMaybe<i64> {
+    usize::try_from(i)
+        .ok()
+        .and_then(|i| b.get(i).copied())
+        .map_or(IpeMaybe::Nothing, |byte| IpeMaybe::Just(i64::from(byte)))
+}
 
 /// `Bytes.append : Bytes -> Bytes -> Bytes` — concatenate two byte buffers.
 #[must_use]
@@ -337,5 +387,62 @@ mod tests {
             IpeMaybe::Just(v) => assert_eq!(bytes_to_hex(v), "9efe"),
             IpeMaybe::Nothing => panic!("expected Just from base64 roundtrip"),
         }
+    }
+
+    // ── fromList / toList ────────────────────────────────────────────────
+
+    #[test]
+    fn from_list_accepts_every_byte_value() {
+        assert!(matches!(bytes_from_list(vec![0, 255]), IpeMaybe::Just(ref v) if v == &[0, 255]));
+        assert!(matches!(bytes_from_list(Vec::new()), IpeMaybe::Just(ref v) if v.is_empty()));
+    }
+
+    #[test]
+    fn from_list_refuses_out_of_range_elements() {
+        for refused in [vec![256], vec![-1], vec![0, 300, 1], vec![i64::MIN], vec![i64::MAX]] {
+            assert!(
+                matches!(bytes_from_list(refused.clone()), IpeMaybe::Nothing),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn to_list_roundtrips_from_list() {
+        assert_eq!(bytes_to_list(vec![0, 7, 255]), vec![0, 7, 255]);
+        assert!(bytes_to_list(Vec::new()).is_empty());
+    }
+
+    // ── get ──────────────────────────────────────────────────────────────
+
+    #[test]
+    fn get_reads_in_range_indices() {
+        let b = vec![10, 20, 30];
+        assert!(matches!(bytes_get(0, b.clone()), IpeMaybe::Just(10)));
+        assert!(matches!(bytes_get(2, b), IpeMaybe::Just(30)));
+    }
+
+    #[test]
+    fn get_refuses_out_of_range_indices() {
+        let b = vec![10, 20, 30];
+        for i in [-1, 3, i64::MIN, i64::MAX] {
+            assert!(matches!(bytes_get(i, b.clone()), IpeMaybe::Nothing), "{i}");
+        }
+        assert!(matches!(bytes_get(0, Vec::new()), IpeMaybe::Nothing));
+    }
+
+    // ── concat ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn concat_joins_in_order() {
+        assert_eq!(bytes_concat(vec![vec![1], Vec::new(), vec![2, 3]]), vec![1, 2, 3]);
+        assert!(bytes_concat(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn concat_len_refuses_an_overflowing_sum() {
+        assert_eq!(concat_len([usize::MAX, 1]), None);
+        assert_eq!(concat_len([usize::MAX - 1, 1]), Some(usize::MAX));
+        assert_eq!(concat_len([]), Some(0));
     }
 }

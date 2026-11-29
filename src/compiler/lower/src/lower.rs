@@ -3491,6 +3491,7 @@ fn ir_type_mentions_generic(ty: &IrType, tv: Symbol) -> bool {
         // Typed-key newtypes are non-parametric — no type var.
         | IrType::CryptoKey
         | IrType::CryptoMac
+        | IrType::CryptoDigest
         | IrType::EmailAddress
         // `Locale` is non-parametric — no type var.
         | IrType::Locale
@@ -3654,6 +3655,7 @@ fn ir_type_generic_in_carrier(ty: &IrType, tv: Symbol, is_carrier: fn(&IrType) -
         | IrType::EmailProvider
         | IrType::CryptoKey
         | IrType::CryptoMac
+        | IrType::CryptoDigest
         | IrType::EmailAddress
         | IrType::Locale
         | IrType::Principal
@@ -3778,6 +3780,7 @@ fn ir_type_generic_reaches_bare(ty: &IrType, tv: Symbol) -> bool {
         | IrType::EmailProvider
         | IrType::CryptoKey
         | IrType::CryptoMac
+        | IrType::CryptoDigest
         | IrType::EmailAddress
         | IrType::Locale
         | IrType::Principal
@@ -8026,6 +8029,7 @@ fn carrier_shape(ty: &IrType) -> CarrierShape<'_> {
         | IrType::CsvDoc
         | IrType::CryptoKey
         | IrType::CryptoMac
+        | IrType::CryptoDigest
         | IrType::EmailMessage
         | IrType::EmailAttachment
         | IrType::EmailSesConfig
@@ -8449,6 +8453,7 @@ const fn tag_carrier(tag: ipe_kernels::BuiltinTag) -> TagCarrier {
         | BuiltinTag::Duration
         | BuiltinTag::CryptoKey
         | BuiltinTag::CryptoMac
+        | BuiltinTag::CryptoDigest
         | BuiltinTag::EmailAddress
         | BuiltinTag::Principal
         | BuiltinTag::Claims
@@ -10176,6 +10181,7 @@ impl ProgramShapeTag {
             | BuiltinTag::Duration
             | BuiltinTag::CryptoKey
             | BuiltinTag::CryptoMac
+            | BuiltinTag::CryptoDigest
             | BuiltinTag::EmailAddress
             | BuiltinTag::Principal
             | BuiltinTag::Claims
@@ -11977,6 +11983,7 @@ const fn ir_type_label(ty: &IrType) -> &'static str {
         IrType::EmailProvider => "EmailProvider",
         IrType::CryptoKey => "Key",
         IrType::CryptoMac => "Mac",
+        IrType::CryptoDigest => "Digest",
         IrType::EmailAddress => "EmailAddress",
         IrType::Url => "Url",
         IrType::UrlRelative => "Url.Relative",
@@ -15292,6 +15299,7 @@ impl<'a> Lowerer<'a> {
             | IrType::EmailProvider
             | IrType::CryptoKey
             | IrType::CryptoMac
+            | IrType::CryptoDigest
             | IrType::EmailAddress
             | IrType::Locale
             | IrType::Principal
@@ -20483,6 +20491,9 @@ impl<'a> Lowerer<'a> {
                 // `Mac` is `Ipe.Crypto`'s opaque role-typed HMAC output.
                 // Backed by `ipe_runtime::crypto::Mac`.
                 "Mac" => Ok(IrType::CryptoMac),
+                // `Digest` is `Ipe.Crypto`'s opaque algorithm-tagged digest.
+                // Backed by `ipe_runtime::crypto_core::Digest`.
+                "Digest" => Ok(IrType::CryptoDigest),
                 // `EmailAddress` is `Ipe.Email`'s opaque validated address.
                 // Backed by `ipe_runtime::email::EmailAddress`.
                 "EmailAddress" => Ok(IrType::EmailAddress),
@@ -22603,6 +22614,9 @@ impl<'a> Lowerer<'a> {
                 // `Mac` is `Ipe.Crypto`'s opaque role-typed HMAC output.
                 // Backed by `ipe_runtime::crypto::Mac`.
                 "Mac" => Ok(IrType::CryptoMac),
+                // `Digest` is `Ipe.Crypto`'s opaque algorithm-tagged digest.
+                // Backed by `ipe_runtime::crypto_core::Digest`.
+                "Digest" => Ok(IrType::CryptoDigest),
                 // `EmailAddress` is `Ipe.Email`'s opaque validated address.
                 // Backed by `ipe_runtime::email::EmailAddress`.
                 "EmailAddress" => Ok(IrType::EmailAddress),
@@ -41620,6 +41634,7 @@ mod tests {
             | ipe_ir::IrType::EmailProvider
             | ipe_ir::IrType::CryptoKey
             | ipe_ir::IrType::CryptoMac
+            | ipe_ir::IrType::CryptoDigest
             | ipe_ir::IrType::EmailAddress
             | ipe_ir::IrType::Locale
             | ipe_ir::IrType::Principal

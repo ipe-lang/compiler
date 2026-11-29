@@ -115,6 +115,95 @@ crate::stringify::show_row!(
     dev: |m, _| m.to_hex(),
 );
 
+/// `Crypto.Digest` — the output of `Crypto.sha256` / `sha512` / `sha1` / `md5`.
+///
+/// Holds the raw hash output in a [`DigestTag`] whose variant names the
+/// algorithm and fixes the width, so an algorithm/width mismatch has no
+/// representation and a digest-taking verifier reads its algorithm from the
+/// tag. `Crypto.digestToBytes` / `Crypto.digestToHex` are the only extraction
+/// paths. `Debug` renders `Digest(<redacted>)`, the same marker as its show row;
+/// only the dev view of `Debug.log` renders its hex. `PartialEq` is
+/// constant-time over the raw bytes (`impl_ct_eq!`), as for `Mac`: a digest is
+/// routinely compared against an expected value (a content hash, a PKCE
+/// challenge), and the widths of the four algorithms differ, so two digests of
+/// different algorithms are never equal.
+#[derive(Clone)]
+pub struct Digest(DigestTag);
+
+/// The raw output of a [`Digest`], tagged with the hash algorithm that produced it.
+///
+/// Only `Clone`: equality goes through `Digest`'s constant-time `PartialEq`.
+#[derive(Clone)]
+pub enum DigestTag {
+    /// A 32-byte SHA-256 output.
+    Sha256(DigestOutput<U32>),
+    /// A 64-byte SHA-512 output.
+    Sha512(DigestOutput<U64>),
+    /// A 20-byte SHA-1 output (legacy identifiers only).
+    Sha1(DigestOutput<U20>),
+    /// A 16-byte MD5 output (legacy checksums only).
+    Md5(DigestOutput<U16>),
+}
+
+/// A hash output of exactly `N` bytes.
+pub type DigestOutput<N> = sha2::digest::generic_array::GenericArray<u8, N>;
+use sha2::digest::typenum::{U16, U20, U32, U64};
+
+impl DigestTag {
+    /// The raw output bytes.
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Sha256(out) => out.as_slice(),
+            Self::Sha512(out) => out.as_slice(),
+            Self::Sha1(out) => out.as_slice(),
+            Self::Md5(out) => out.as_slice(),
+        }
+    }
+}
+
+impl Digest {
+    /// The digest holding `tag`, the one constructor the hash kernels share.
+    #[must_use]
+    pub(crate) const fn new(tag: DigestTag) -> Self {
+        Self(tag)
+    }
+
+    /// The output rendered as lowercase hex.
+    fn to_hex(&self) -> String {
+        hex::encode(self.0.as_bytes())
+    }
+}
+
+impl std::fmt::Debug for Digest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Digest")
+            .field(&crate::redact::Redacted::new(()))
+            .finish()
+    }
+}
+
+crate::ct_eq::impl_ct_eq!(Digest);
+
+crate::stringify::show_row!(
+    "CryptoDigest",
+    Redacted(Reveal),
+    [] Digest,
+    shown: |_| crate::stringify::REDACTED_SHOW.to_owned(),
+    dev: |d, _| d.to_hex(),
+);
+
+/// `Crypto.digestToBytes : Digest -> Bytes` — the raw hash output.
+#[must_use]
+pub fn crypto_digest_to_bytes(digest: Digest) -> Vec<u8> {
+    digest.0.as_bytes().to_vec()
+}
+
+/// `Crypto.digestToHex : Digest -> String` — the hash output as lowercase hex.
+#[must_use]
+pub fn crypto_digest_to_hex(digest: Digest) -> String {
+    digest.to_hex()
+}
+
 /// Crate-internal raw promotion of a `String` to a `Key`, with no validation.
 /// The ONLY sanctioned no-check path — the password-derivation kernels use it
 /// on PBKDF2 output (always a valid 32-byte blob). Public construction goes
@@ -330,25 +419,18 @@ fn random_token_with<E: From<String> + FromUnavailable>(
     }
 }
 
-pub fn crypto_sha256(s: String) -> String {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(s.as_bytes());
-    let result = h.finalize();
-    result
-        .iter()
-        .map(|b| format!("{:02x}", b))
-        .collect::<Vec<_>>()
-        .join("")
+/// `Crypto.sha256 : Bytes -> Digest` — the SHA-256 digest of `msg`.
+#[must_use]
+pub fn crypto_sha256(msg: Vec<u8>) -> Digest {
+    use sha2::Digest as _;
+    Digest::new(DigestTag::Sha256(sha2::Sha256::digest(&msg)))
 }
 
-/// Ipê `sha512 : String -> String` — hex-encoded SHA-512 digest.
-pub fn crypto_sha512(s: String) -> String {
-    use sha2::{Digest, Sha512};
-    let mut h = Sha512::new();
-    h.update(s.as_bytes());
-    let result = h.finalize();
-    result.iter().map(|b| format!("{:02x}", b)).collect()
+/// `Crypto.sha512 : Bytes -> Digest` — the SHA-512 digest of `msg`.
+#[must_use]
+pub fn crypto_sha512(msg: Vec<u8>) -> Digest {
+    use sha2::Digest as _;
+    Digest::new(DigestTag::Sha512(sha2::Sha512::digest(&msg)))
 }
 
 /// Raw-String-key HMAC-SHA-256 (key, message → hex tag). `pub(crate)`, NOT a
@@ -383,10 +465,11 @@ pub(crate) fn crypto_hmac_sha256(key: String, msg: String) -> String {
         .collect()
 }
 
-/// `Crypto.hmacSha256WithKey : Key -> String -> Mac` — typed variant.
-/// The key parameter is a distinct `Key` role so passing the message where the
-/// key is expected is a compile error.
-pub fn crypto_hmac_sha256_key(key: Key, msg: String) -> Mac {
+/// `Crypto.hmacSha256 : Key -> Bytes -> Mac` — the HMAC-SHA-256 tag of `msg`.
+///
+/// The key and the message are distinct roles (`Key`, `Bytes`), so passing one
+/// where the other is expected is a compile error.
+pub fn crypto_hmac_sha256_key(key: Key, msg: Vec<u8>) -> Mac {
     use hmac::{Hmac, Mac as HmacMac};
     use sha2::Sha256;
     type HmacSha256 = Hmac<Sha256>;
@@ -395,12 +478,12 @@ pub fn crypto_hmac_sha256_key(key: Key, msg: String) -> Mac {
     #[allow(clippy::expect_used)]
     let mut mac =
         HmacSha256::new_from_slice(key.0.as_bytes()).expect("Hmac<Sha256> accepts any key length");
-    mac.update(msg.as_bytes());
+    mac.update(&msg);
     Mac(MacTag::HmacSha256(mac.finalize().into_bytes()))
 }
 
-/// `Crypto.hmacSha512WithKey : Key -> String -> Mac` — typed variant.
-pub fn crypto_hmac_sha512_key(key: Key, msg: String) -> Mac {
+/// `Crypto.hmacSha512 : Key -> Bytes -> Mac` — the HMAC-SHA-512 tag of `msg`.
+pub fn crypto_hmac_sha512_key(key: Key, msg: Vec<u8>) -> Mac {
     use hmac::{Hmac, Mac as HmacMac};
     use sha2::Sha512;
     type HmacSha512 = Hmac<Sha512>;
@@ -409,11 +492,11 @@ pub fn crypto_hmac_sha512_key(key: Key, msg: String) -> Mac {
     #[allow(clippy::expect_used)]
     let mut mac =
         HmacSha512::new_from_slice(key.0.as_bytes()).expect("Hmac<Sha512> accepts any key length");
-    mac.update(msg.as_bytes());
+    mac.update(&msg);
     Mac(MacTag::HmacSha512(mac.finalize().into_bytes()))
 }
 
-/// `Crypto.verifyHmacSha256 : Key -> String -> Mac -> Bool` — recompute the
+/// `Crypto.verifyHmacSha256 : Key -> Bytes -> Mac -> Bool` — recompute the
 /// HMAC-SHA-256 tag of `msg` under `key` and compare it with `mac`.
 ///
 /// The supplied tag is never trusted: the tag is always recomputed here, and
@@ -422,7 +505,7 @@ pub fn crypto_hmac_sha512_key(key: Key, msg: String) -> Mac {
 /// byte compare — its width is public metadata, so refusing it reveals nothing
 /// about the expected tag.
 #[must_use]
-pub fn crypto_verify_hmac_sha256(key: Key, msg: String, mac: Mac) -> bool {
+pub fn crypto_verify_hmac_sha256(key: Key, msg: Vec<u8>, mac: Mac) -> bool {
     match mac.0 {
         MacTag::HmacSha256(expected) => {
             let computed = crypto_hmac_sha256_key(key, msg);
@@ -608,13 +691,45 @@ mod tests_core {
 
     #[test]
     fn test_sha256_empty_and_abc() {
-        assert_eq!(crypto_sha256(String::new()), EMPTY_SHA256);
-        assert_eq!(crypto_sha256("abc".to_string()), ABC_SHA256);
+        assert_eq!(crypto_digest_to_hex(crypto_sha256(Vec::new())), EMPTY_SHA256);
+        assert_eq!(crypto_digest_to_hex(crypto_sha256(b"abc".to_vec())), ABC_SHA256);
     }
 
     #[test]
     fn test_sha512_empty() {
-        assert_eq!(crypto_sha512(String::new()), EMPTY_SHA512);
+        assert_eq!(crypto_digest_to_hex(crypto_sha512(Vec::new())), EMPTY_SHA512);
+    }
+
+    /// `digestToBytes` is the raw output: its hex is `digestToHex`, at the width
+    /// the algorithm fixes.
+    #[test]
+    fn digest_to_bytes_is_the_raw_output() {
+        let raw = crypto_digest_to_bytes(crypto_sha256(b"abc".to_vec()));
+        assert_eq!(raw.len(), 32);
+        assert_eq!(hex::encode(&raw), ABC_SHA256);
+        assert_eq!(crypto_digest_to_bytes(crypto_sha512(Vec::new())).len(), 64);
+    }
+
+    /// The digest is over the bytes, not a text re-encoding: a non-UTF-8 input
+    /// hashes as given.
+    #[test]
+    fn digest_is_over_raw_bytes() {
+        let non_utf8 = crypto_digest_to_hex(crypto_sha256(vec![0xff, 0xfe, 0x00]));
+        let lossy = crypto_digest_to_hex(crypto_sha256(
+            String::from_utf8_lossy(&[0xff, 0xfe, 0x00]).into_owned().into_bytes(),
+        ));
+        assert_ne!(non_utf8, lossy);
+    }
+
+    /// Equality is by value; a SHA-256 and a SHA-512 digest are never equal,
+    /// and neither the `Debug` rendering nor the shown value reveals the output.
+    #[test]
+    fn digest_eq_and_redaction() {
+        assert!(crypto_sha256(b"a".to_vec()) == crypto_sha256(b"a".to_vec()));
+        assert!(crypto_sha256(b"a".to_vec()) != crypto_sha256(b"b".to_vec()));
+        assert!(crypto_sha256(Vec::new()) != crypto_sha512(Vec::new()));
+        let rendered = format!("{:?}", crypto_sha256(b"abc".to_vec()));
+        assert!(!rendered.contains(&ABC_SHA256[..8]), "{rendered}");
     }
 
     // RFC 4231 test case 1: key = 0x0b*20, data = "Hi There"
@@ -630,7 +745,7 @@ mod tests_core {
     fn test_hmac_sha256_rfc4231() {
         let key: String = (0..20).map(|_| '\u{000b}').collect();
         assert_eq!(
-            crypto_hmac_sha256(key, "Hi There".to_string()),
+            crypto_hmac_sha256(key, "Hi There".to_owned()),
             HMAC_SHA256_RFC1
         );
     }
@@ -643,12 +758,12 @@ mod tests_core {
         let raw_key: String = (0..20).map(|_| '\u{000b}').collect();
         let mac256 = crypto_hmac_sha256_key(
             key_of(crypto_key_from_string(raw_key.clone())),
-            "Hi There".to_string(),
+            b"Hi There".to_vec(),
         );
         assert_eq!(crypto_mac_to_hex(mac256), HMAC_SHA256_RFC1);
         let mac512 = crypto_hmac_sha512_key(
             key_of(crypto_key_from_string(raw_key)),
-            "Hi There".to_string(),
+            b"Hi There".to_vec(),
         );
         assert_eq!(crypto_mac_to_hex(mac512), HMAC_SHA512_RFC1);
     }
@@ -727,7 +842,7 @@ TsgxkiXH9sjXrPHT1hXn2tKCv9MkR8MD1Ndh6jo7inBZUK0YG7H6Jx0CAwEAAQ==
     fn typed_key_and_mac_round_trip() {
         let raw_key: String = (0..20).map(|_| '\u{000b}').collect();
         let key = key_of(crypto_key_from_string(raw_key));
-        let mac = crypto_hmac_sha256_key(key, "Hi There".to_string());
+        let mac = crypto_hmac_sha256_key(key, b"Hi There".to_vec());
         // RFC 4231 test vector 1 — same value as the String-typed variant
         assert_eq!(
             crypto_mac_to_hex(mac),
@@ -742,8 +857,8 @@ TsgxkiXH9sjXrPHT1hXn2tKCv9MkR8MD1Ndh6jo7inBZUK0YG7H6Jx0CAwEAAQ==
         let raw: String = (0..20).map(|_| '\u{000b}').collect();
         let k1 = key_of(crypto_key_from_string(raw.clone()));
         let k2 = key_of(crypto_key_from_bytes(raw));
-        let mac1 = crypto_hmac_sha256_key(k1, "data".to_string());
-        let mac2 = crypto_hmac_sha256_key(k2, "data".to_string());
+        let mac1 = crypto_hmac_sha256_key(k1, b"data".to_vec());
+        let mac2 = crypto_hmac_sha256_key(k2, b"data".to_vec());
         assert_eq!(crypto_mac_to_hex(mac1), crypto_mac_to_hex(mac2));
     }
 
@@ -764,7 +879,7 @@ TsgxkiXH9sjXrPHT1hXn2tKCv9MkR8MD1Ndh6jo7inBZUK0YG7H6Jx0CAwEAAQ==
     fn role_swap_types_are_distinct() {
         // Verify at runtime that Key != Mac (they are separate newtypes).
         let key = key_of(crypto_key_from_string("k".to_string()));
-        let mac = crypto_hmac_sha256_key(key, "m".to_string());
+        let mac = crypto_hmac_sha256_key(key, b"m".to_vec());
         // mac_to_hex is the ONLY extraction path for a Mac
         let hex = crypto_mac_to_hex(mac);
         assert!(
@@ -783,9 +898,9 @@ TsgxkiXH9sjXrPHT1hXn2tKCv9MkR8MD1Ndh6jo7inBZUK0YG7H6Jx0CAwEAAQ==
         let key_a = key_of(crypto_key_from_string(raw_key.clone()));
         let key_b = key_of(crypto_key_from_string(raw_key.clone()));
         let key_c = key_of(crypto_key_from_string(raw_key));
-        let mac_same_1 = crypto_hmac_sha256_key(key_a, "message".to_string());
-        let mac_same_2 = crypto_hmac_sha256_key(key_b, "message".to_string());
-        let mac_diff = crypto_hmac_sha256_key(key_c, "different-message".to_string());
+        let mac_same_1 = crypto_hmac_sha256_key(key_a, b"message".to_vec());
+        let mac_same_2 = crypto_hmac_sha256_key(key_b, b"message".to_vec());
+        let mac_diff = crypto_hmac_sha256_key(key_c, b"different-message".to_vec());
         assert_eq!(
             mac_same_1, mac_same_2,
             "same key+msg must produce equal Macs"
@@ -804,9 +919,9 @@ TsgxkiXH9sjXrPHT1hXn2tKCv9MkR8MD1Ndh6jo7inBZUK0YG7H6Jx0CAwEAAQ==
         let key_1 = key_of(crypto_key_from_string(raw_key.clone()));
         let key_2 = key_of(crypto_key_from_string(raw_key.clone()));
         let key_3 = key_of(crypto_key_from_string(raw_key));
-        let mac1 = crypto_hmac_sha256_key(key_1, "data".to_string());
-        let mac2 = crypto_hmac_sha256_key(key_2, "data".to_string());
-        let mac3 = crypto_hmac_sha256_key(key_3, "other".to_string());
+        let mac1 = crypto_hmac_sha256_key(key_1, b"data".to_vec());
+        let mac2 = crypto_hmac_sha256_key(key_2, b"data".to_vec());
+        let mac3 = crypto_hmac_sha256_key(key_3, b"other".to_vec());
         let hex1 = crypto_mac_to_hex(mac1.clone());
         let hex3 = crypto_mac_to_hex(mac3.clone());
         assert!(
@@ -847,7 +962,7 @@ TsgxkiXH9sjXrPHT1hXn2tKCv9MkR8MD1Ndh6jo7inBZUK0YG7H6Jx0CAwEAAQ==
     /// The verdict of `verifyHmacSha256` on the RFC 4231 case-1 key, `msg` and
     /// the parsed `hex` tag; `None` when `hex` does not parse.
     fn verify_under_rfc_key(msg: &str, hex: &str) -> Option<bool> {
-        parsed_mac(hex).map(|m| crypto_verify_hmac_sha256(rfc4231_key(), msg.to_string(), m))
+        parsed_mac(hex).map(|m| crypto_verify_hmac_sha256(rfc4231_key(), msg.as_bytes().to_vec(), m))
     }
 
     /// `hex` with the digit at `index` replaced by a different hex digit.
@@ -937,8 +1052,8 @@ TsgxkiXH9sjXrPHT1hXn2tKCv9MkR8MD1Ndh6jo7inBZUK0YG7H6Jx0CAwEAAQ==
     /// its `Debug` and shown renderings are the marker, never the hex tag.
     #[test]
     fn computed_mac_round_trips_through_hex() {
-        let mac256 = crypto_hmac_sha256_key(rfc4231_key(), "Hi There".to_string());
-        let mac512 = crypto_hmac_sha512_key(rfc4231_key(), "Hi There".to_string());
+        let mac256 = crypto_hmac_sha256_key(rfc4231_key(), b"Hi There".to_vec());
+        let mac512 = crypto_hmac_sha512_key(rfc4231_key(), b"Hi There".to_vec());
         let debug = format!("{mac256:?}");
         assert_eq!(debug, "Mac(<redacted>)");
         assert!(
@@ -969,10 +1084,10 @@ TsgxkiXH9sjXrPHT1hXn2tKCv9MkR8MD1Ndh6jo7inBZUK0YG7H6Jx0CAwEAAQ==
             verify_under_rfc_key("Hi There", &HMAC_SHA256_RFC1.to_uppercase()),
             Some(true)
         );
-        let computed = crypto_hmac_sha256_key(rfc4231_key(), "payload".to_string());
+        let computed = crypto_hmac_sha256_key(rfc4231_key(), b"payload".to_vec());
         assert!(crypto_verify_hmac_sha256(
             rfc4231_key(),
-            "payload".to_string(),
+            b"payload".to_vec(),
             computed
         ));
     }
@@ -1002,7 +1117,7 @@ TsgxkiXH9sjXrPHT1hXn2tKCv9MkR8MD1Ndh6jo7inBZUK0YG7H6Jx0CAwEAAQ==
         assert!(
             parsed_mac(HMAC_SHA256_RFC1).is_some_and(|m| !crypto_verify_hmac_sha256(
                 wrong_key,
-                "Hi There".to_string(),
+                b"Hi There".to_vec(),
                 m
             ))
         );
@@ -1023,10 +1138,10 @@ TsgxkiXH9sjXrPHT1hXn2tKCv9MkR8MD1Ndh6jo7inBZUK0YG7H6Jx0CAwEAAQ==
             verify_under_rfc_key("Hi There", HMAC_SHA512_RFC1),
             Some(false)
         );
-        let mac512 = crypto_hmac_sha512_key(rfc4231_key(), "Hi There".to_string());
+        let mac512 = crypto_hmac_sha512_key(rfc4231_key(), b"Hi There".to_vec());
         assert!(!crypto_verify_hmac_sha256(
             rfc4231_key(),
-            "Hi There".to_string(),
+            b"Hi There".to_vec(),
             mac512
         ));
     }
@@ -1148,18 +1263,18 @@ TsgxkiXH9sjXrPHT1hXn2tKCv9MkR8MD1Ndh6jo7inBZUK0YG7H6Jx0CAwEAAQ==
         let n: u64 = 50_000;
         let mac_ref_1: crate::crypto_core::Mac = {
             let k = key_of(crypto_key_from_string(raw.clone()));
-            crypto_hmac_sha256_key(k, "msg".to_string())
+            crypto_hmac_sha256_key(k, b"msg".to_vec())
         };
         let mac_all_wrong: crate::crypto_core::Mac = {
             // Construct a Mac with the wrong bytes via round-trip (only legal path).
             // We use a key that produces the all_wrong pattern if possible;
             // otherwise accept any distinct tag.
             let k = key_of(crypto_key_from_string("wrong-key".to_string()));
-            crypto_hmac_sha256_key(k, "msg".to_string())
+            crypto_hmac_sha256_key(k, b"msg".to_vec())
         };
         let mac_prefix: crate::crypto_core::Mac = {
             let k = key_of(crypto_key_from_string(raw.clone()));
-            crypto_hmac_sha256_key(k, "msg2".to_string())
+            crypto_hmac_sha256_key(k, b"msg2".to_vec())
         };
 
         let t_wrong = {

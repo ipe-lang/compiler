@@ -260,6 +260,9 @@ const TAG_URL_RELATIVE: u8 = 86;
 // `DbLocation` — non-serde opaque database location, never a Model field;
 // present for exhaustiveness.
 const TAG_DB_LOCATION: u8 = 87;
+// `Digest` — non-serde algorithm-tagged digest, never a Model field;
+// present for exhaustiveness.
+const TAG_CRYPTO_DIGEST: u8 = 88;
 /// Fuel exhaustion marker — distinct from every variant tag.
 const TAG_FUEL_EXHAUSTED: u8 = 0xFF;
 
@@ -326,6 +329,7 @@ fn hash_ty(ctx: &EmitCtx, ty: &IrType, h: &mut Sha256, fuel: u32) -> DResult<()>
         // Typed-key newtypes — non-serde but present for exhaustiveness.
         IrType::CryptoKey => h.update([TAG_CRYPTO_KEY]),
         IrType::CryptoMac => h.update([TAG_CRYPTO_MAC]),
+        IrType::CryptoDigest => h.update([TAG_CRYPTO_DIGEST]),
         IrType::EmailAddress => h.update([TAG_EMAIL_ADDRESS]),
         IrType::Url => h.update([TAG_URL]),
         // `Url.Relative` — non-serde opaque reference; present for exhaustiveness.
@@ -867,7 +871,7 @@ mod tests {
         use super::{
             TAG_AUTH_CONFIG, TAG_BACKOFF_STRATEGY, TAG_BOOL, TAG_BYTES, TAG_CACHE_CFG,
             TAG_CACHE_STATS, TAG_CHAR, TAG_CLI_APP, TAG_CMD, TAG_CONN_READONLY, TAG_CONN_READWRITE,
-            TAG_CONNECTION, TAG_CRYPTO_KEY, TAG_CRYPTO_MAC, TAG_CSV_DOC, TAG_CUSTOM_ELEMENT,
+            TAG_CONNECTION, TAG_CRYPTO_DIGEST, TAG_CRYPTO_KEY, TAG_CRYPTO_MAC, TAG_CSV_DOC, TAG_CUSTOM_ELEMENT,
             TAG_DB, TAG_DB_LOCATION, TAG_DECIMAL, TAG_DECODER, TAG_DICT, TAG_DSN,
             TAG_EMAIL_ADDRESS, TAG_EMAIL_ATTACHMENT, TAG_EMAIL_MESSAGE, TAG_EMAIL_PROVIDER,
             TAG_EMAIL_SES_CONFIG, TAG_EMAIL_SMTP_CONFIG, TAG_ENUM, TAG_ERROR, TAG_ERROR_DETAILS,
@@ -944,6 +948,7 @@ mod tests {
             ("TAG_HTTP_METHOD", TAG_HTTP_METHOD),
             ("TAG_CRYPTO_KEY", TAG_CRYPTO_KEY),
             ("TAG_CRYPTO_MAC", TAG_CRYPTO_MAC),
+            ("TAG_CRYPTO_DIGEST", TAG_CRYPTO_DIGEST),
             ("TAG_EMAIL_ADDRESS", TAG_EMAIL_ADDRESS),
             ("TAG_URL", TAG_URL),
             ("TAG_URL_RELATIVE", TAG_URL_RELATIVE),

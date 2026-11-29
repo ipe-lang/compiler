@@ -154,6 +154,7 @@ impl Builtins {
             BuiltinTag::Duration => self.duration,
             BuiltinTag::CryptoKey => self.crypto_key,
             BuiltinTag::CryptoMac => self.crypto_mac,
+            BuiltinTag::CryptoDigest => self.crypto_digest,
             BuiltinTag::EmailAddress => self.email_address,
             BuiltinTag::Principal => self.principal,
             BuiltinTag::Claims => self.jwt_claims,
