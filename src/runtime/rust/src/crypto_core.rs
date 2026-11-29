@@ -134,7 +134,7 @@ pub struct Digest(DigestTag);
 ///
 /// Only `Clone`: equality goes through `Digest`'s constant-time `PartialEq`.
 #[derive(Clone)]
-pub enum DigestTag {
+pub(crate) enum DigestTag {
     /// A 32-byte SHA-256 output.
     Sha256(DigestOutput<U32>),
     /// A 64-byte SHA-512 output.
@@ -146,7 +146,7 @@ pub enum DigestTag {
 }
 
 /// A hash output of exactly `N` bytes.
-pub type DigestOutput<N> = sha2::digest::generic_array::GenericArray<u8, N>;
+pub(crate) type DigestOutput<N> = sha2::digest::generic_array::GenericArray<u8, N>;
 use sha2::digest::typenum::{U16, U20, U32, U64};
 
 impl DigestTag {
@@ -1180,7 +1180,8 @@ TsgxkiXH9sjXrPHT1hXn2tKCv9MkR8MD1Ndh6jo7inBZUK0YG7H6Jx0CAwEAAQ==
     }
 
     /// Source guard: a secret/tag/key newtype — a tuple struct wrapping a single
-    /// `String`, `Vec<u8>` or `MacTag`, or the `MacTag` byte carrier itself —
+    /// `String`, `Vec<u8>`, `MacTag` or `DigestTag`, or the `MacTag` / `DigestTag`
+    /// byte carrier itself —
     /// must never `#[derive(PartialEq)]`, whose
     /// early-exit compare is a timing oracle; the family opts into `impl_ct_eq!`
     /// instead. The E0119 conflicting-impl is the structural seal that makes the
@@ -1204,10 +1205,13 @@ TsgxkiXH9sjXrPHT1hXn2tKCv9MkR8MD1Ndh6jo7inBZUK0YG7H6Jx0CAwEAAQ==
                     "(Vec<u8>);",
                     "(MacTag)",
                     "(MacTag);",
+                    "(DigestTag)",
+                    "(DigestTag);",
                 ]
                 .iter()
                 .any(|shape| t.contains(shape)))
                 || t.contains("enum MacTag")
+                || t.contains("enum DigestTag")
         };
         let starts_item = |t: &str| {
             [

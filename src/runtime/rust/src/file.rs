@@ -77,7 +77,7 @@ fn file_read_file_sync(path: &str, cap: u64) -> Result<String, KernelFailure> {
         .map_err(|e| IoFailure::on_path("read file", path, &e))?;
     if read as u64 > cap {
         return Err(LimitRefusal::new(format!(
-            "file exceeds read ceiling of {cap} bytes (raise IPE_FILE_READ_MAX or use File.readFileLimit): {}",
+            "file exceeds read ceiling of {cap} bytes (raise IPE_FILE_READ_MAX): {}",
             crate::error::shown_path(path)
         ))
         .into());
@@ -257,13 +257,15 @@ fn read_limit(kernel: &str, limit: i64) -> Result<u64, String> {
 }
 
 /// `Ipe.File.readFileLimit : String -> Int -> Task Error String`
-/// Read at most `limit` bytes. Returns `Err` when the file is larger than
-/// `limit` (to avoid OOM on unbounded inputs) or when the content is not
-/// valid UTF-8 (use `readBytes` for binary data in that case).
+/// Read at most the smaller of `limit` and the `IPE_FILE_READ_MAX` ceiling.
+/// Returns `Err` when the file is larger than that (to avoid OOM on unbounded
+/// inputs) or when the content is not valid UTF-8 (use `readBytes` for binary
+/// data in that case).
 /// A limit of `0` is a zero-byte ceiling (only an empty file reads); a
-/// negative limit is refused before the file is opened. On Unix anything but a
-/// regular file (a FIFO, a device, a socket) is refused without blocking; links
-/// are followed, since this is the unconfined reader.
+/// negative limit and a malformed ceiling are refused before the file is
+/// opened. On Unix anything but a regular file (a FIFO, a device, a socket) is
+/// refused without blocking; links are followed, since this is the unconfined
+/// reader.
 ///
 /// No separate `metadata()` pre-check: a stat-then-read split is TOCTOU — a
 /// file that grows between the two syscalls would pass the stale size check
@@ -277,11 +279,10 @@ pub fn file_read_file_limit<E: Send + crate::KernelErrorSink + 'static>(
     limit: i64,
 ) -> IpeTask<E, String> {
     let path = path.into_string();
-    let cap = read_limit("File.readFileLimit", limit);
     Box::pin(async move {
-        let cap = match cap {
+        let cap = match capped_read_limit("File.readFileLimit", limit) {
             Ok(cap) => cap,
-            Err(e) => return IpeResult::Err(E::from_ipe_error(IpeError::invalid_input(e))),
+            Err(e) => return IpeResult::Err(E::from_ipe_error(e)),
         };
         match run_blocking::<_, KernelFailure, KernelFailure, _>(move || {
             file_read_file_limit_sync(&path, cap)
@@ -1191,7 +1192,7 @@ mod read_ceiling_tests {
         assert!(
             matches!(&res, IpeResult::Err(IpeError::Error(crate::IpeErrorKind::LimitExceeded, info))
             if info.message.starts_with(
-                "file exceeds read ceiling of 1024 bytes (raise IPE_FILE_READ_MAX or use File.readFileLimit): "
+                "file exceeds read ceiling of 1024 bytes (raise IPE_FILE_READ_MAX): "
             )),
             "8 KiB read under a 1 KiB ceiling must be a LimitExceeded refusal: {res:?}"
         );
@@ -1498,6 +1499,34 @@ mod read_file_limit_tests {
     fn limit_one_short_refuses() {
         let res = limit_read("one_short", b"small", 4);
         assert!(matches!(res, IpeResult::Err(_)), "{res:?}");
+    }
+
+    /// A limit above `IPE_FILE_READ_MAX` is lowered to it, as for every `File`
+    /// read: a caller's cap never lifts the operator's ceiling.
+    #[test]
+    fn a_limit_above_the_env_ceiling_is_lowered_to_it() {
+        crate::system::locked_set_var("IPE_FILE_READ_MAX", "4");
+        let five = limit_read("env_five", b"small", 1024);
+        let four = limit_read("env_four", b"four", 1024);
+        crate::system::locked_remove_var("IPE_FILE_READ_MAX");
+        assert!(
+            matches!(&five, IpeResult::Err(e) if e.contains("exceeds 4-byte limit")),
+            "a 5-byte file under a 4-byte ceiling must be refused: {five:?}"
+        );
+        assert!(matches!(&four, IpeResult::Ok(s) if s == "four"), "{four:?}");
+    }
+
+    /// A malformed `IPE_FILE_READ_MAX` fails the read closed, never falls back
+    /// to the caller's cap.
+    #[test]
+    fn a_malformed_env_ceiling_refuses_the_read() {
+        crate::system::locked_set_var("IPE_FILE_READ_MAX", "abc");
+        let res = limit_read("env_bad", b"small", 1024);
+        crate::system::locked_remove_var("IPE_FILE_READ_MAX");
+        assert!(
+            matches!(&res, IpeResult::Err(e) if e.contains("IPE_FILE_READ_MAX")),
+            "a malformed ceiling must fail the read: {res:?}"
+        );
     }
 }
 
@@ -2396,5 +2425,56 @@ mod read_bytes_tests {
         let appended: IpeResult<IpeError, ()> = block(file_append_bytes(tp(&file), vec![0xfe]));
         assert!(matches!(appended, IpeResult::Ok(())), "{appended:?}");
         assert_eq!(std::fs::read(&file).unwrap(), vec![0xff, 0x00, 0xfe]);
+    }
+
+    /// The body of the item whose signature line begins with `sig` in
+    /// `source`, up to the next `}` at column 0.
+    #[allow(clippy::panic)] // test-only source scan: a missing item is a red
+    fn body_of<'s>(source: &'s str, sig: &str) -> &'s str {
+        let Some((_, rest)) = source.split_once(sig) else {
+            panic!("no item `{sig}` in file.rs");
+        };
+        rest.split_once("\n}\n").map_or(rest, |(body, _)| body)
+    }
+
+    /// Every by-path file write in this module goes through the one writer and
+    /// the one appender `File.writeFile`/`writeBytes` and `File.append`/
+    /// `appendBytes` share, so a new write kernel cannot open its own handle
+    /// with other flags or skip the shared error mapping.
+    #[test]
+    fn every_by_path_write_goes_through_the_one_writer_and_appender() {
+        let source = include_str!("file.rs");
+        let production = source
+            .split_once("\n#[cfg(test)]\n")
+            .map_or(source, |(head, _)| head);
+        for (needle, owner) in [
+            ("std::fs::write(", "file_write_file_sync"),
+            ("OpenOptions", "file_append_sync"),
+            ("File::create(", "file_write_file_sync"),
+        ] {
+            let count = production.matches(needle).count();
+            let owned = body_of(production, &format!("\nfn {owner}("))
+                .matches(needle)
+                .count();
+            assert_eq!(
+                count, owned,
+                "`{needle}` appears {count} time(s) in production `file.rs`, {owned} inside `{owner}`: \
+                 route every by-path write through `{owner}`"
+            );
+        }
+        for (writer, kernels) in [
+            (
+                "file_write_file_sync(",
+                ["file_write_file", "file_write_bytes"],
+            ),
+            ("file_append_sync(", ["file_append", "file_append_bytes"]),
+        ] {
+            for kernel in kernels {
+                assert!(
+                    body_of(production, &format!("\npub fn {kernel}<")).contains(writer),
+                    "`{kernel}` must write through `{writer}..)`"
+                );
+            }
+        }
     }
 }

@@ -20801,6 +20801,29 @@ mod tests {
         }
     }
 
+    /// Every `Ipe.File` kernel (qualifier `"File"`) touches the disk, so each
+    /// discloses the `filesystem` axis: a new read or write kernel classified
+    /// under any other arm would run under a manifest that never granted it.
+    #[test]
+    fn every_file_kernel_discloses_the_filesystem_capability() {
+        use super::Capability;
+        let file_kernels: Vec<&StdlibKernel> = StdlibKernel::ALL
+            .iter()
+            .filter(|k| k.decl().qualifier == "File")
+            .collect();
+        assert!(
+            !file_kernels.is_empty(),
+            "no `File` kernel found: the qualifier moved"
+        );
+        for k in file_kernels {
+            assert_eq!(
+                k.def().capability,
+                Some(Capability::Filesystem),
+                "{k:?} must disclose `filesystem`"
+            );
+        }
+    }
+
     /// Every `Ipe.Http` kernel (qualifier `"Http"`) outside the ungated
     /// `http_method` module is reported by `is_http_client()`.
     ///
