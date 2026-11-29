@@ -57,16 +57,23 @@ cargo build --release -p ipe --manifest-path "$REPO_ROOT/Cargo.toml"
 IPE="${CARGO_TARGET_DIR:-$REPO_ROOT/target}/release/ipe"
 
 SERVER_PIDS=()
-trap 'for pid in "${SERVER_PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done' EXIT
+OUT_DIRS=()
+cleanup() {
+  local pid dir
+  for pid in "${SERVER_PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
+  for dir in "${OUT_DIRS[@]}"; do rm -rf "$dir"; done
+}
+trap cleanup EXIT
 
 # serve NAME PORT — compile, cargo-build and spawn examples/shapes/web/NAME,
 # then block until it answers on PORT (fail closed on a dead port).
 serve() {
   local name="$1" port="$2"
-  local out="${TMPDIR:-/tmp}/$name-browser-e2e"
+  local out
+  out="$(mktemp -d "${TMPDIR:-/tmp}/$name-browser-e2e.XXXXXX")"
+  OUT_DIRS+=("$out")
 
   echo "==> Compiling $name example..."
-  rm -rf "$out"
   "$IPE" dev build "$REPO_ROOT/examples/shapes/web/$name" --out "$out"
 
   echo "==> Cargo-building emitted $name project..."
@@ -115,10 +122,11 @@ serve control-sync "$CONTROL_SYNC_PORT"
 # with no server.
 bundle_client() {
   local name="$1" var="$2"
-  local out="${TMPDIR:-/tmp}/$name-client-browser-e2e"
+  local out
+  out="$(mktemp -d "${TMPDIR:-/tmp}/$name-client-browser-e2e.XXXXXX")"
+  OUT_DIRS+=("$out")
 
   echo "==> Building the $name browser bundle..."
-  rm -rf "$out"
   "$IPE" dev build "$REPO_ROOT/examples/shapes/web/$name" web client --out "$out"
   # Fail closed: a bundle without its shell leaves the spec nothing to serve.
   if [ ! -f "$out/www/index.html" ]; then

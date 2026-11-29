@@ -59,15 +59,15 @@ COLD=n/a WARM=n/a HOT=n/a BIN=n/a RAM=n/a
 
 # 1. Cold build.
 note "[1/4] cold build …"; ( cd "$WORK" && $IPE clean >/dev/null 2>&1 || true )
-t0=$(now_s); if build /tmp/ipe-perf-cold.log; then t1=$(now_s); COLD=$(secs "$t0" "$t1")
-else note "  cold build FAILED:"; tail -6 /tmp/ipe-perf-cold.log >&2; fi
+t0=$(now_s); if build "$WORK/ipe-perf-cold.log"; then t1=$(now_s); COLD=$(secs "$t0" "$t1")
+else note "  cold build FAILED:"; tail -6 "$WORK/ipe-perf-cold.log" >&2; fi
 note "  cold build = ${COLD}s"
 
 # 2. Warm build = App recompilation — a TYPE change forces the rebuild.
 if [ "$COLD" != n/a ]; then
   note "[2/4] warm build (type change → recompile) …"
   sed -i 's/{ count : Int }/{ count : Int, seen : Bool }/;s/{ count = 0 }/{ count = 0, seen = False }/' "$MAIN"
-  t0=$(now_s); build /tmp/ipe-perf-warm.log && { t1=$(now_s); WARM=$(secs "$t0" "$t1"); }
+  t0=$(now_s); build "$WORK/ipe-perf-warm.log" && { t1=$(now_s); WARM=$(secs "$t0" "$t1"); }
   sed -i 's/{ count : Int, seen : Bool }/{ count : Int }/;s/{ count = 0, seen = False }/{ count = 0 }/' "$MAIN"
   note "  warm build = ${WARM}s"
 fi
@@ -76,14 +76,14 @@ fi
 if [ "$COLD" != n/a ]; then
   note "[3/4] peak RAM + binary size (ipe dev run) …"
   RPORT=$(free_port)
-  ( cd "$WORK" && IPE_WEB_PORT="$RPORT" $IPE dev run -q >/tmp/ipe-perf-run.log 2>&1 ) & PIDS+=($!)
+  ( cd "$WORK" && IPE_WEB_PORT="$RPORT" $IPE dev run -q >"$WORK/ipe-perf-run.log" 2>&1 ) & PIDS+=($!)
   if wait_http "$RPORT" 900; then
     SRV=$(ss -ltnHp "sport = :$RPORT" 2>/dev/null | rg -o 'pid=[0-9]+' | rg -o '[0-9]+' | head -1)
     if [ -n "${SRV:-}" ]; then
       RK=$(awk '/VmHWM/{print $2}' "/proc/$SRV/status" 2>/dev/null); [ -n "${RK:-}" ] && RAM=$(awk "BEGIN{printf \"%.1f\", $RK/1024}")
       EXE=$(readlink -f "/proc/$SRV/exe" 2>/dev/null); [ -n "${EXE:-}" ] && [ -f "$EXE" ] && BIN=$(awk "BEGIN{printf \"%.1f\", $(stat -c%s "$EXE")/1048576}")
     fi
-  else note "  ipe dev run never served on :$RPORT:"; tail -6 /tmp/ipe-perf-run.log >&2; fi
+  else note "  ipe dev run never served on :$RPORT:"; tail -6 "$WORK/ipe-perf-run.log" >&2; fi
   pkill -f "$WORK" 2>/dev/null || true; wait_port_free "$RPORT" || true
   note "  peak RAM = ${RAM} MB · binary = ${BIN} MB"
 fi
@@ -91,7 +91,7 @@ fi
 # Y. Dev watch hot reload — appearance edit, end-to-end, no cargo.
 note "[4/4] dev watch hot reload …"
 WPORT=$(free_port)
-( cd "$WORK" && $IPE dev watch -q --port "$WPORT" >/tmp/ipe-perf-watch.log 2>&1 ) & PIDS+=($!)
+( cd "$WORK" && $IPE dev watch -q --port "$WPORT" >"$WORK/ipe-perf-watch.log" 2>&1 ) & PIDS+=($!)
 if wait_http "$WPORT" 1500; then
   up=0; for _ in $(seq 1 300); do curl -fsS "http://127.0.0.1:$WPORT/" 2>/dev/null | rg -q '#ffffff' && { up=1; break; }; sleep 0.2; done
   if [ "$up" = 1 ]; then
@@ -99,7 +99,7 @@ if wait_http "$WPORT" 1500; then
     for _ in $(seq 1 500); do curl -fsS "http://127.0.0.1:$WPORT/" 2>/dev/null | rg -q '#eeeeee' && { applied=1; break; }; sleep 0.02; done
     t1=$(now_ms); [ "$applied" = 1 ] && HOT=$((t1 - t0)); sed -i 's/#eeeeee/#ffffff/' "$MAIN"
   else note "  watch served but initial value not found"; fi
-else note "  watch never served on :$WPORT:"; tail -6 /tmp/ipe-perf-watch.log >&2; fi
+else note "  watch never served on :$WPORT:"; tail -6 "$WORK/ipe-perf-watch.log" >&2; fi
 pkill -f "$WORK" 2>/dev/null || true
 note "  dev watch hot reload = ${HOT} ms"
 

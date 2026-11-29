@@ -377,6 +377,7 @@ jobs:
         run: |
           bash tools/scripts/tests/test-require-tool.sh
           bash tools/scripts/tests/test-pinned-toolchain.sh
+          bash tools/scripts/tests/test-shared-tmp-paths.sh
           bash tools/scripts/lint-diagnostic-tone.sh
 
   # Doctest-style gate (ADR 0059): every fenced ```ipe block on every registry
