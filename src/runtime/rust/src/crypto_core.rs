@@ -140,14 +140,22 @@ pub(crate) enum DigestTag {
     /// A 64-byte SHA-512 output.
     Sha512(DigestOutput<U64>),
     /// A 20-byte SHA-1 output (legacy identifiers only).
+    ///
+    /// Present only where `crypto::crypto_sha1` is compiled: a build without
+    /// the `crypto` feature has no SHA-1 digest to represent.
+    #[cfg(all(feature = "crypto", not(target_arch = "wasm32")))]
     Sha1(DigestOutput<U20>),
-    /// A 16-byte MD5 output (legacy checksums only).
+    /// A 16-byte MD5 output (legacy checksums only), present on the same
+    /// builds as `Sha1`.
+    #[cfg(all(feature = "crypto", not(target_arch = "wasm32")))]
     Md5(DigestOutput<U16>),
 }
 
 /// A hash output of exactly `N` bytes.
 pub(crate) type DigestOutput<N> = sha2::digest::generic_array::GenericArray<u8, N>;
-use sha2::digest::typenum::{U16, U20, U32, U64};
+#[cfg(all(feature = "crypto", not(target_arch = "wasm32")))]
+use sha2::digest::typenum::{U16, U20};
+use sha2::digest::typenum::{U32, U64};
 
 impl DigestTag {
     /// The raw output bytes.
@@ -155,7 +163,9 @@ impl DigestTag {
         match self {
             Self::Sha256(out) => out.as_slice(),
             Self::Sha512(out) => out.as_slice(),
+            #[cfg(all(feature = "crypto", not(target_arch = "wasm32")))]
             Self::Sha1(out) => out.as_slice(),
+            #[cfg(all(feature = "crypto", not(target_arch = "wasm32")))]
             Self::Md5(out) => out.as_slice(),
         }
     }
