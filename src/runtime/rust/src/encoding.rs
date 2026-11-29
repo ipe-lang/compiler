@@ -2191,8 +2191,11 @@ impl ServerPattern {
 ///
 /// It is built only from a parsed route pattern, a mount base or a fixed
 /// token: no constructor takes text, so a request path or query has no
-/// representation where a record names the route. [`Display`] is the one
-/// renderer every request-scoped record uses.
+/// representation where a record names the route. Every constructor is
+/// crate-private and called only where a route table registers its routes
+/// (the `Ipe.Server` endpoint builder, the `Ipe.Web` route table, page
+/// handler and static mount), which `source_scans::request_target_log`
+/// pins. [`Display`] is the one renderer every request-scoped record uses.
 ///
 /// [`Display`]: std::fmt::Display
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2215,7 +2218,9 @@ impl RouteLabel {
     /// The label of an `Ipe.Server` route: its pattern as authored, trailing
     /// slash kept.
     #[must_use]
-    pub fn of_server(pattern: &ServerPattern) -> Self {
+    // Only the `Ipe.Server` route table builds this label; it is absent without `server`.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn of_server(pattern: &ServerPattern) -> Self {
         Self(Label::Route(
             route_label_text(pattern.pattern(), pattern.trailing()).into(),
         ))
@@ -2223,7 +2228,9 @@ impl RouteLabel {
 
     /// The label of an `Ipe.Web` route: its pattern as authored.
     #[must_use]
-    pub fn of_web(pattern: &RoutePattern) -> Self {
+    // Only the `Ipe.Web` route table builds this label; it is absent without `web-core`.
+    #[cfg_attr(not(feature = "web-core"), allow(dead_code))]
+    pub(crate) fn of_web(pattern: &RoutePattern) -> Self {
         Self(Label::Route(
             route_label_text(pattern, TrailingSlash::Absent).into(),
         ))
@@ -2231,25 +2238,33 @@ impl RouteLabel {
 
     /// The label of the root route `/`, served without a route table.
     #[must_use]
-    pub fn root() -> Self {
+    // Only the `Ipe.Web` page handler builds this label; it is absent without `web`.
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
+    pub(crate) fn root() -> Self {
         Self(Label::Route("/".into()))
     }
 
     /// The label of every request below the mount `base`: `{base}/*`.
     #[must_use]
-    pub fn mount(base: &MountBase) -> Self {
+    // Only the `Ipe.Web` static mount builds this label; it is absent without `web`.
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
+    pub(crate) fn mount(base: &MountBase) -> Self {
         Self(Label::Mount(base.prefix().into()))
     }
 
     /// The fixed label of a request no route builds: `<unrouted>`.
     #[must_use]
-    pub const fn unrouted() -> Self {
+    // Only the `Ipe.Web` page handler builds this label; it is absent without `web`.
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
+    pub(crate) const fn unrouted() -> Self {
         Self(Label::Unrouted)
     }
 
     /// The fixed label of a response produced before routing: `<unlabeled>`.
     #[must_use]
-    pub const fn unlabeled() -> Self {
+    // Only the served surface builds this label; it is absent without `server`.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) const fn unlabeled() -> Self {
         Self(Label::Unlabeled)
     }
 }
