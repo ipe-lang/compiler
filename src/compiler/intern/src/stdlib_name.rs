@@ -3,8 +3,9 @@
 //! (`ipe doc`, the LSP, the coverage report, canon's placement classifier, the
 //! unifier's `Ipe`-rooted check).
 
-/// The reserved root module segment of every compiled-source stdlib path
-/// (`Ipe.List`, `Ipe.Task`, …). A user module can never occupy this
+/// The reserved root module segment of every compiled-source stdlib path.
+///
+/// `Ipe.List`, `Ipe.Task`, … — a user module can never occupy this
 /// namespace, so an `Ipe`-rooted path is always the stdlib spelling of a
 /// builtin, never a user shadow.
 pub const STDLIB_ROOT: &str = "Ipe";
