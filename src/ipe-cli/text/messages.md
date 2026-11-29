@@ -711,6 +711,10 @@ the source was NOT trusted; nothing was written.
 
 no documentation entry is named `{query}`
 
+## cli-doc-no-module
+
+no module is named `{query}`
+
 ## cli-doc-suggestions-header
 
 Closest matches:

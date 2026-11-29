@@ -53,18 +53,6 @@ const MAX_FOLD_EXPANSION: usize = 3;
 /// The widest summary, in characters, before it is cut and marked `…`.
 pub const SUMMARY_CHARS: usize = 80;
 
-/// The shortest query the subsequence tier considers.
-///
-/// Two characters in order match nearly every key, so a shorter query would
-/// only add noise below the tiers that already matched it.
-const SUBSEQUENCE_MIN_CHARS: usize = 3;
-
-/// How many query characters' worth of key one subsequence match may span.
-///
-/// A match scattered across a long key is not a reading of the query, so it
-/// never crowds out a typo or a closer entry.
-const SUBSEQUENCE_SPAN_FACTOR: usize = 2;
-
 /// A query proven non-empty, bounded, and free of terminal hazards.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DocQuery {
@@ -125,9 +113,6 @@ pub enum Tier {
     /// A spelling that opens the entry (its key or an alias) is within the
     /// shared ranker's typo threshold.
     Typo,
-    /// The query's characters appear in order in the key, within
-    /// [`SUBSEQUENCE_SPAN_FACTOR`] times the query's length.
-    Subsequence,
 }
 
 /// Whether a ranking found matches or found nothing.
@@ -150,6 +135,34 @@ impl Closeness {
         match self {
             Self::Match => "match",
             Self::Nothing => "nothing",
+        }
+    }
+}
+
+/// What a miss's query is spelled as, decided once by [`MissShape::of`].
+///
+/// A miss carries exactly one shape, so every renderer of a miss headline
+/// reads the same classification rather than re-deriving its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissShape {
+    /// Every `.` segment of the query starts with an ASCII capital letter
+    /// (`Ipe.Pdf`, `Pdf`): the query is spelled as a module name.
+    Module,
+    /// Any other spelling: a member, a code, a word, a phrase.
+    Entry,
+}
+
+impl MissShape {
+    /// The shape `shown` is spelled as.
+    ///
+    /// Reuses [`crate::doc_term::is_module_name`], the one grammar a module
+    /// name's spelling is already checked against, so a miss's shape and a
+    /// term's routing can never disagree on what reads as a module.
+    fn of(shown: &str) -> Self {
+        if crate::doc_term::is_module_name(shown) {
+            Self::Module
+        } else {
+            Self::Entry
         }
     }
 }
@@ -219,10 +232,10 @@ fn field_len(text: &str) -> usize {
 /// Scans at most [`MAX_CANDIDATES`] entries and as many aliases; an alias of
 /// an entry outside the scan is ignored, and an alias is never listed: it
 /// scores for its canonical entry. Matches are ordered by `(tier, secondary,
-/// key length, kind, key)`, where the secondary is the subsequence span or the
-/// edit distance (zero for every other tier); kind and key are unique
-/// together, so the order is total and every run returns the same list. The
-/// key length counts at most [`FIELD_CHARS`] characters.
+/// key length, kind, key)`, where the secondary is the edit distance (zero for
+/// every other tier); kind and key are unique together, so the order is total
+/// and every run returns the same list. The key length counts at most
+/// [`FIELD_CHARS`] characters.
 /// When nothing matches, the ranking is [`Closeness::Nothing`] and lists no
 /// entry: a spelling within the typo bound would have matched [`Tier::Typo`].
 #[must_use]
@@ -352,7 +365,7 @@ fn classify(
     } else if let Some(distance) = typo {
         return Some((Tier::Typo, usize::from(distance.get())));
     } else {
-        return subsequence_span(q, key).map(|span| (Tier::Subsequence, span));
+        return None;
     };
     Some((tier, 0))
 }
@@ -417,31 +430,6 @@ fn all_words(q: &str, key: &str, title: &str) -> bool {
         && query_words.all(|w| words(key).chain(words(title)).any(|field| field == w))
 }
 
-/// The span, in characters, of the leftmost in-order match of the query's
-/// characters in the folded key, or `None` when they do not all appear, the
-/// query is shorter than [`SUBSEQUENCE_MIN_CHARS`], or the span is wider than
-/// [`SUBSEQUENCE_SPAN_FACTOR`] times the query.
-fn subsequence_span(q: &str, key: &str) -> Option<usize> {
-    let q_len = q.chars().count();
-    if q_len < SUBSEQUENCE_MIN_CHARS {
-        return None;
-    }
-    let widest = q_len.saturating_mul(SUBSEQUENCE_SPAN_FACTOR);
-    let mut wanted = q.chars().peekable();
-    let mut first: Option<usize> = None;
-    for (at, c) in key.chars().enumerate() {
-        if wanted.peek() == Some(&c) {
-            wanted.next();
-            let start = *first.get_or_insert(at);
-            if wanted.peek().is_none() {
-                let span = at.saturating_sub(start).saturating_add(1);
-                return (span <= widest).then_some(span);
-            }
-        }
-    }
-    None
-}
-
 /// The first `n` characters of `text`, cut on a character boundary.
 fn prefix_chars(text: &str, n: usize) -> &str {
     text.char_indices()
@@ -467,6 +455,10 @@ pub struct DocHit {
 pub struct DocMiss {
     /// The query as shown back to the user.
     pub query: TerminalLine,
+    /// Whether the query is spelled as a module name or as anything else, so
+    /// a headline can say "no module" rather than "no documentation entry"
+    /// when that is what the query named.
+    pub shape: MissShape,
     /// The listed entries, best first.
     pub hits: Vec<DocHit>,
     /// Whether the hits matched, or nothing did and the list is empty.
@@ -499,6 +491,7 @@ impl DocMiss {
             .collect();
         Self {
             query: TerminalLine::sanitize(shown),
+            shape: MissShape::of(shown),
             hits,
             closeness: ranked.closeness,
             truncated: ranked.truncated,
@@ -694,11 +687,6 @@ mod tests {
                 "selcet",
                 Tier::Typo,
             ),
-            (
-                entry(DocKind::Symbol, "Ipe.Time.unixMillis", "x"),
-                "unxm",
-                Tier::Subsequence,
-            ),
         ];
         for (e, raw, want) in &cases {
             assert_eq!(tier_of(e, raw), Some(*want), "{raw:?} against {}", e.key);
@@ -767,18 +755,48 @@ mod tests {
     }
 
     #[test]
-    fn a_typo_ranks_above_a_scattered_subsequence() {
-        let entries = vec![
-            entry(DocKind::Symbol, "Ipe.List.map", "x"),
-            entry(DocKind::Symbol, "Ipe.Task.mapAlp", "x"),
-        ];
-        let ranked = plain(&entries, &query("mapp"));
-        assert_eq!(keys(&ranked), ["Ipe.List.map", "Ipe.Task.mapAlp"]);
-        assert!(
-            subsequence_span("mapp", "ipe.maybe.andthenmapping").is_none(),
-            "a match spread wider than twice the query is no subsequence hit"
+    fn a_spelling_outside_every_tier_matches_nothing() {
+        let entries = vec![entry(DocKind::Symbol, "Ipe.Time.unixMillis", "x")];
+        let ranked = plain(&entries, &query("unxm"));
+        assert_eq!(ranked.closeness, Closeness::Nothing);
+        assert!(ranked.entries.is_empty());
+    }
+
+    /// The real stdlib bundle, built once per call from the embedded doc
+    /// index, for tests that must rank against genuine entries rather than
+    /// a hand-built pool.
+    fn real_bundle() -> crate::doc_bundle::DocBundle {
+        let index = crate::doc::build_index().expect("the doc index builds");
+        crate::doc::build_doc_bundle_over(&index, &crate::doc_bundle::DocsOverlay::Embedded)
+            .expect("the doc bundle builds")
+    }
+
+    #[test]
+    fn a_query_shaped_as_a_module_that_names_none_matches_nothing() {
+        let bundle = real_bundle();
+        let ranked = rank(
+            bundle.all_entries(),
+            bundle.all_aliases(),
+            &query("Ipe.Pdf"),
         );
-        assert_eq!(subsequence_span("unxm", "ipe.time.unixmillis"), Some(5));
+        assert_eq!(ranked.closeness, Closeness::Nothing);
+        assert!(ranked.entries.is_empty());
+    }
+
+    #[test]
+    fn a_typo_of_a_real_symbol_still_matches() {
+        let bundle = real_bundle();
+        let target = bundle
+            .all_entries()
+            .find(|e| e.key == "Ipe.Http.defaultRequest")
+            .expect("Ipe.Http.defaultRequest is a real stdlib symbol");
+        assert_eq!(tier_of(target, "Ipe.Http.dfltRequest"), Some(Tier::Typo));
+        let ranked = rank(
+            bundle.all_entries(),
+            bundle.all_aliases(),
+            &query("Ipe.Http.dfltRequest"),
+        );
+        assert_eq!(ranked.closeness, Closeness::Match);
     }
 
     #[test]
@@ -1010,5 +1028,27 @@ mod tests {
             ..long
         };
         assert_eq!(summary(&exact).as_str(), "a".repeat(SUMMARY_CHARS));
+    }
+
+    #[test]
+    fn miss_shape_reads_a_module_spelling_and_everything_else_as_entry() {
+        assert_eq!(MissShape::of("Ipe.Pdf"), MissShape::Module);
+        assert_eq!(MissShape::of("Pdf"), MissShape::Module);
+        assert_eq!(MissShape::of("pdf"), MissShape::Entry);
+        assert_eq!(MissShape::of("Ipe.pdf"), MissShape::Entry);
+        assert_eq!(MissShape::of("topic:pipelines"), MissShape::Entry);
+        assert_eq!(MissShape::of(""), MissShape::Entry);
+    }
+
+    #[test]
+    fn a_doc_miss_carries_the_shape_of_its_query() {
+        let entries = vec![entry(DocKind::Symbol, "Ipe.List.map", "x")];
+        let ranked = plain(&entries, &query("Ipe.Pdf"));
+        let miss = DocMiss::new("Ipe.Pdf", &ranked, |_| String::new());
+        assert_eq!(miss.shape, MissShape::Module);
+
+        let ranked = plain(&entries, &query("pipe"));
+        let miss = DocMiss::new("pipe", &ranked, |_| String::new());
+        assert_eq!(miss.shape, MissShape::Entry);
     }
 }
