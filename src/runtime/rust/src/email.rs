@@ -1091,7 +1091,7 @@ mod tests {
             .await
             .expect("bind");
         let port = listener.local_addr().expect("addr").port();
-        tokio::spawn(async move {
+        let peer = async move {
             let Ok((sock, _)) = listener.accept().await else {
                 return;
             };
@@ -1108,7 +1108,9 @@ mod tests {
                     return;
                 }
             }
-        });
+        };
+        crate::threads::spawn_service("email-test-smtp", "a fake SMTP peer", peer)
+            .expect("a test runtime is running");
         port
     }
 
