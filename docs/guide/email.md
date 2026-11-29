@@ -9,7 +9,7 @@ script.
 
 ## The mental model
 
-Three knots.
+Four knots.
 
 - **The provider is passed explicitly — there is no ambient install.** Every send
   is `Email.send provider message`. Provider config is never installed into a
@@ -28,6 +28,11 @@ Three knots.
   a committed string literal cannot even become one (that is refused at compile
   time). The runtime reveals a credential only at the actual outbound call; no
   auth error or diagnostic from a failed send carries the plaintext.
+- **A provider's refusal is its status, never its body.** A provider that
+  answers with an error status fails the send with that status alone; its
+  response body, which can echo the message, never reaches the error. A success
+  reply that is not JSON fails with `Decode` rather than passing as an empty
+  answer.
 
 ## The shape
 
