@@ -35,7 +35,11 @@ Checks performed
        - a context's stem (its name without the ` (…)` matrix suffix) names
          one job across every workflow, plumbing included; within one
          workflow several jobs may share a stem only when every context of
-         it is suffixed.
+         it is suffixed;
+       - a gate whose `local:` is `ci-only: service` names, in its producer,
+         at least one job (its producing job and every job it aggregates)
+         that declares a non-empty `services:` mapping; a `service` reason
+         with no service container is a free-text excuse.
   1c. A required context reads green only if its deciding step ran (GitHub
       reports a skipped job or step as passing). Over every job reporting a
       gate/gate-external/nightly-gate context (its producer, or a job its
@@ -1548,6 +1552,7 @@ class ErrorKind(enum.Enum):
     ACTION_INPUT_DEPRECATED = "action-input-deprecated"
     CACHE_WRITER_UNMODELLED = "cache-writer-unmodelled"
     CACHE_WRITER_ROW_INVALID = "cache-writer-row-invalid"
+    SERVICE_REASON_WITHOUT_SERVICE = "service-reason-without-service"
 
 
 @dataclass(frozen=True)
@@ -2008,6 +2013,41 @@ def check_manifest_references(wfs: WorkflowSet, entries: list, errors: list[str]
                 "skipped aggregator reports as passing; refused",
             )
     return typed
+
+
+# The `ci-only` reason (`local_gate.CI_ONLY_REASONS`) that claims a service container.
+SERVICE_REASON = "service"
+
+
+def check_service_reasons(wfs: WorkflowSet, entries: list, errors: list[str]) -> None:
+    """A gate whose `local:` is `ci-only: service` names a job that declares
+    a service container: among its producer's jobs reporting the context and
+    every job its `aggregates:` names, at least one holds a non-empty
+    `services:` mapping (read from the parsed YAML)."""
+    import local_gate  # noqa: PLC0415  # sibling module; sys.path holds this dir
+
+    locals_ = local_gate.parse_manifest_locals([e for e in entries if isinstance(e, dict)], [])
+    for raw in entries:
+        entry = ManifestEntry.parse(raw)
+        if isinstance(entry, ManifestError) or entry.producer is None:
+            continue
+        disp = locals_.get(entry.context)
+        if not isinstance(disp, local_gate.CiOnly) or disp.reason != SERVICE_REASON:
+            continue
+        wf = wfs.get(entry.producer)
+        if wf is None:
+            continue
+        jobs = [wj for wj in wf.jobs if entry.context in wj.contexts or wj.job_id in entry.aggregates]
+        if any(isinstance(wj.raw.get("services"), dict) and wj.raw["services"] for wj in jobs):
+            continue
+        errors.append(
+            ManifestError(
+                ErrorKind.SERVICE_REASON_WITHOUT_SERVICE, MANIFEST_NAME, f"context {entry.context!r}",
+                f"is `ci-only: {SERVICE_REASON}` but none of its jobs in {wf.fname} "
+                f"({', '.join(sorted(wj.job_id for wj in jobs)) or 'none'}) declares a `services:` "
+                "container; refused",
+            ).render()
+        )
 
 
 _MATRIX_SUFFIX = re.compile(r" \(.*\)$", re.DOTALL)
@@ -9607,6 +9647,7 @@ def main() -> int:
     # context names are unique over every workflow ----
     typed_entries = check_manifest_references(workflows, entries, errors)
     check_context_stems(workflows, errors)
+    check_service_reasons(workflows, entries, errors)
 
     # ---- 1c. every required job's guards are closed and it holds a decider;
     # 1d. every tool a step runs is a listed invocation ----

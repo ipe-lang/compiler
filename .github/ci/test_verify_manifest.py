@@ -9227,6 +9227,64 @@ class TestAggregatesBound(_ManifestFixture):
                 self.assertKind("AGGREGATOR_NOT_ALWAYS", ci=ci)
 
 
+_SERVICE_POSTGRES = """\
+    services:
+      postgres:
+        image: postgres
+"""
+
+
+class TestServiceReasonNamesAService(_ManifestFixture):
+    """A gate whose `local:` is `ci-only: service` names a job (its own or one
+    it aggregates) that declares a non-empty `services:` mapping."""
+
+    def service_errors(self, ci: str = _MR_CI, reason: str = "service") -> list[str]:
+        _write(os.path.join(self.root, "workflows", "ci.yml"), ci)
+        _write(os.path.join(self.root, "workflows", "other.yml"), _MR_OTHER)
+        errors: list[str] = []
+        wfs = _load(self.root, errors)
+        entries = self.with_entry("verdict", local={"ci-only": reason})
+        verify_manifest.check_service_reasons(wfs, entries, errors)
+        return errors
+
+    def test_service_reason_with_no_services_refused(self) -> None:
+        errors = self.service_errors()
+        self.assertTrue(any(e.endswith("[SERVICE_REASON_WITHOUT_SERVICE]") for e in errors), errors)
+
+    def test_service_reason_with_empty_services_refused(self) -> None:
+        ci = _MR_CI.replace("  a:\n    name: alpha\n", "  a:\n    name: alpha\n    services: {}\n")
+        errors = self.service_errors(ci=ci)
+        self.assertTrue(any(e.endswith("[SERVICE_REASON_WITHOUT_SERVICE]") for e in errors), errors)
+
+    def test_service_reason_with_an_aggregated_service_passes(self) -> None:
+        ci = _MR_CI.replace("  a:\n    name: alpha\n", "  a:\n    name: alpha\n" + _SERVICE_POSTGRES)
+        self.assertEqual(self.service_errors(ci=ci), [])
+
+    def test_service_named_only_in_text_refused(self) -> None:
+        ci = _MR_CI.replace("echo a", "'echo services: postgres'")
+        errors = self.service_errors(ci=ci)
+        self.assertTrue(any(e.endswith("[SERVICE_REASON_WITHOUT_SERVICE]") for e in errors), errors)
+
+    def test_other_reason_needs_no_service(self) -> None:
+        self.assertEqual(self.service_errors(reason="platform"), [])
+
+    def test_live_store_postgres_without_its_service_refused(self) -> None:
+        wfs = _load(verify_manifest.REPO_ROOT, [])
+        entries = verify_manifest.load_manifest()["checks"]
+        errors: list[str] = []
+        verify_manifest.check_service_reasons(wfs, entries, errors)
+        self.assertEqual(errors, [])
+        wf = wfs.get("ci.yml")
+        assert wf is not None
+        (job,) = [wj for wj in wf.jobs if wj.job_id == "store-postgres-run"]
+        self.assertTrue(job.raw.get("services"))
+        del job.raw["services"]
+        verify_manifest.check_service_reasons(wfs, entries, errors)
+        self.assertTrue(
+            any("'store-postgres'" in e and e.endswith("[SERVICE_REASON_WITHOUT_SERVICE]") for e in errors), errors
+        )
+
+
 _CS_MATRIX = """\
   build-m:
     name: build (${{ matrix.os }})
