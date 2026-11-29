@@ -1011,7 +1011,8 @@ fn qualified_reimported_type_is_refused_at_type_check() -> TestResult {
 /// running exactly that reaches the type checker.
 #[test]
 fn the_source_dir_remedy_clears() -> TestResult {
-    const CLEAN: &str = "module Main exposing (main)\n\nmain =\n    1\n";
+    const CLEAN: &str =
+        "module Main exposing (main)\n\nimport Ipe.Io as Io\n\n\nmain =\n    Io.println \"ok\"\n";
     let project = SourceTree::main(CLEAN)
         .test_module("Main", CLEAN)
         .resolve()?;
