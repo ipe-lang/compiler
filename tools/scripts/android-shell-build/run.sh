@@ -12,6 +12,10 @@
 # prerequisite is a refusal, never a skip.
 set -euo pipefail
 
+# shellcheck source-path=SCRIPTDIR source=../lib/pinned-toolchain.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../lib/pinned-toolchain.sh"
+pin_rust_toolchain || exit 2
+
 die() {
   echo "android-shell-build: $*" >&2
   exit 1

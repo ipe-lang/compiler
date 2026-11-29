@@ -256,7 +256,7 @@ const CHAR: &str = include_str!("../Ipe/Char.ipe");
 /// `MODULES`); NOT in `STDLIB_MODULE_QUALIFIERS`, so the disjointness
 /// invariant holds.
 const DICT: &str = include_str!("../Ipe/Dict.ipe");
-/// `Ipe.Set` — unordered set of unique elements, compiled-source Layer-3.
+/// `Ipe.Set` — ascending-order set of unique elements, compiled-source Layer-3.
 ///
 /// Every member is a point-free `Kernel.kernel "Set_*"` alias resolved by
 /// `ipe_canon::resolve::detect_kernel_alias` to a registered `Set*`

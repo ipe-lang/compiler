@@ -1,0 +1,252 @@
+module Main exposing (main)
+
+import Ipe.Bytes as Bytes exposing (Bytes)
+import Ipe.Char as Char
+import Ipe.Crypto as Crypto exposing (Key)
+import Ipe.Dict as Dict exposing (Dict)
+import Ipe.Io as Io
+import Ipe.List as List
+import Ipe.Maybe as Maybe
+import Ipe.String as String
+import Ipe.Time as Time
+import Ipe.Time.Timestamp exposing (Timestamp)
+
+
+-- A tiny binary "directory" format: a `File` is a leaf buffer, a `Directory`
+-- holds named children, itself recursively (a nested sub-directory). Encoded
+-- as [tag:1] then either [len:1][body] (a file) or [count:1] then that many
+-- [nameLen:1][name][child] entries (a directory), entries sorted by name.
+
+
+type Entry
+    = File Bytes
+    | Directory (Dict String Entry)
+
+
+type DecodeError
+    = DepthExceeded
+    | Malformed String
+
+
+tagFile : Int
+tagFile =
+    Char.toCode 'F'
+
+
+tagDirectory : Int
+tagDirectory =
+    Char.toCode 'D'
+
+
+-- A length or count byte. This toy format caps a name, a file body, and a
+-- directory's child count at 255 — enough for the demo; a real format would
+-- carry a typed, checked length instead of defaulting past the limit.
+byteOf : Int -> Bytes
+byteOf n =
+    Bytes.fromList [ n ] |> Maybe.withDefault Bytes.empty
+
+
+-- Pack one entry to bytes. A `Directory`'s children are read out with
+-- `Dict.toList`, which always visits them in the same (ascending-key) order,
+-- so the same `Entry` value packs to the same bytes on every run, regardless
+-- of the order its children were inserted in.
+packEntry : Entry -> Bytes
+packEntry entry =
+    case entry of
+        File body ->
+            Bytes.concat [ byteOf tagFile, byteOf (Bytes.length body), body ]
+
+        Directory children ->
+            let
+                ordered =
+                    Dict.toList children
+
+                packed =
+                    List.foldl appendChild Bytes.empty ordered
+            in
+            Bytes.concat [ byteOf tagDirectory, byteOf (List.length ordered), packed ]
+
+
+-- Grow the output with `Bytes.append acc chunk`, one child at a time. Nothing
+-- here ever asks `Bytes.length acc` to find where the next child starts —
+-- the caller never needs that offset, so it is never computed.
+appendChild : ( String, Entry ) -> Bytes -> Bytes
+appendChild ( name, entry ) acc =
+    let
+        nameBytes =
+            Bytes.fromString name
+
+        chunk =
+            Bytes.concat [ byteOf (Bytes.length nameBytes), nameBytes, packEntry entry ]
+    in
+    Bytes.append acc chunk
+
+
+-- Decode one entry starting at `offset`, returning the entry and the offset
+-- just past it. Every read is `Bytes.get`/`Bytes.slice` at an offset threaded
+-- through the calls — never a `Bytes.slice offset (Bytes.length buffer)
+-- buffer` that re-slices "the rest" on each step. `fuel` is a depth budget
+-- the caller carries down through `Directory` nesting: the runtime already
+-- refuses a recursion deep enough to threaten the stack, but a package
+-- reports that as a typed `Result`, not a crashed task.
+unpackEntry : Int -> Int -> Bytes -> Result DecodeError ( Entry, Int )
+unpackEntry fuel offset buffer =
+    if fuel < 0 then
+        Err DepthExceeded
+
+    else
+        case Bytes.get offset buffer of
+            Nothing ->
+                Err (Malformed "missing tag byte")
+
+            Just tag ->
+                if tag == tagFile then
+                    unpackFile offset buffer
+
+                else if tag == tagDirectory then
+                    unpackDirectory fuel offset buffer
+
+                else
+                    Err (Malformed "unknown tag")
+
+
+unpackFile : Int -> Bytes -> Result DecodeError ( Entry, Int )
+unpackFile offset buffer =
+    case Bytes.get (offset + 1) buffer of
+        Nothing ->
+            Err (Malformed "missing file length")
+
+        Just len ->
+            let
+                bodyStart =
+                    offset + 2
+
+                bodyEnd =
+                    bodyStart + len
+            in
+            Ok ( File (Bytes.slice bodyStart bodyEnd buffer), bodyEnd )
+
+
+unpackDirectory : Int -> Int -> Bytes -> Result DecodeError ( Entry, Int )
+unpackDirectory fuel offset buffer =
+    case Bytes.get (offset + 1) buffer of
+        Nothing ->
+            Err (Malformed "missing child count")
+
+        Just count ->
+            unpackChildren (fuel - 1) count (offset + 2) buffer Dict.empty
+
+
+unpackChildren : Int -> Int -> Int -> Bytes -> Dict String Entry -> Result DecodeError ( Entry, Int )
+unpackChildren fuel remaining offset buffer acc =
+    if remaining == 0 then
+        Ok ( Directory acc, offset )
+
+    else
+        case Bytes.get offset buffer of
+            Nothing ->
+                Err (Malformed "missing entry name length")
+
+            Just nameLen ->
+                let
+                    nameStart =
+                        offset + 1
+
+                    nameEnd =
+                        nameStart + nameLen
+                in
+                case Bytes.toString (Bytes.slice nameStart nameEnd buffer) of
+                    Nothing ->
+                        Err (Malformed "entry name is not valid UTF-8")
+
+                    Just name ->
+                        case unpackEntry fuel nameEnd buffer of
+                            Err err ->
+                                Err err
+
+                            Ok ( child, next ) ->
+                                unpackChildren fuel (remaining - 1) next buffer (Dict.insert name child acc)
+
+
+describeError : DecodeError -> String
+describeError err =
+    case err of
+        DepthExceeded ->
+            "depth exceeded"
+
+        Malformed why ->
+            "malformed: " ++ why
+
+
+-- The package never decides trust on its own: it hashes with `Crypto.sha256`
+-- and checks an HMAC tag with `Crypto.verifyHmacSha256`. There is no runtime
+-- call yet that checks a certificate chain against a trust anchor, so a
+-- format that needs that (a signed document, a CRL) cannot validate one in
+-- Ipê today — only hash and verify a tag over bytes it already has.
+signAndVerify : Key -> Bytes -> String
+signAndVerify key payload =
+    let
+        tag =
+            Crypto.hmacSha256 key payload
+    in
+    if Crypto.verifyHmacSha256 key payload tag then
+        "true"
+
+    else
+        "false"
+
+
+-- A manifest line takes its timestamp as a plain argument, never reading a
+-- clock itself: the same entry and the same instant always print the same
+-- line, which is what makes the packed directory's byte-for-byte output
+-- reproducible.
+manifestLine : Timestamp -> String -> Int -> String
+manifestLine at name size =
+    name ++ " (" ++ String.fromInt size ++ " bytes) @ " ++ String.fromInt (Time.toMillis at)
+
+
+sample : Entry
+sample =
+    Directory
+        (Dict.fromList
+            [ ( "readme", File (Bytes.fromString "hello") )
+            , ( "nested", Directory (Dict.fromList [ ( "leaf", File (Bytes.fromString "deep") ) ]) )
+            ]
+        )
+
+
+main =
+    let
+        packed =
+            packEntry sample
+
+        digest =
+            Crypto.digestToHex (Crypto.sha256 packed)
+
+        at =
+            Time.fromMillis 0
+    in
+    case Crypto.keyFromString "demo-signing-key" of
+        Nothing ->
+            Io.println "key setup failed"
+
+        Just key ->
+            do
+                Io.println (manifestLine at "sample" (Bytes.length packed))
+                Io.println ("sha256: " ++ digest)
+                Io.println ("authentic: " ++ signAndVerify key packed)
+                Io.println (describeRoundTrip (unpackEntry 8 0 packed))
+                Io.println (describeRoundTrip (unpackEntry 0 0 packed))
+
+
+describeRoundTrip : Result DecodeError ( Entry, Int ) -> String
+describeRoundTrip result =
+    case result of
+        Err err ->
+            "decode failed: " ++ describeError err
+
+        Ok ( Directory children, _ ) ->
+            "decoded directory with " ++ String.fromInt (Dict.size children) ++ " entries"
+
+        Ok ( File _, _ ) ->
+            "decoded a single file"

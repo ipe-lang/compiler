@@ -3485,8 +3485,8 @@ fn caller() -> u8 { decoy() }
         // Production: a trusted proxy's `X-Forwarded-For`/`X-Real-Ip` header
         // read into an `IpAddr`, and the `Content-Length` header. Tests: a
         // response status line, a port variable parsed through the registry,
-        // a failed handler's JSON body and log line, an address and a JSON
-        // payload fixture.
+        // a failed handler's JSON body and log lines (text and JSON form), an
+        // address and a JSON payload fixture.
         assert_eq!(
             text_reads(include_str!("server.rs")),
             [
@@ -3498,6 +3498,7 @@ fn caller() -> u8 { decoy() }
                 "ipe_server_port_resolves_operator_over_source_under_relocation",
                 "failure_log_child",
                 "failed_handler_logs_one_line_without_request_data",
+                "failed_logged_handler_names_only_the_route",
                 "an_env_exposure_warns_with_the_parsed_address",
                 "fractional_exp_still_slides",
             ],

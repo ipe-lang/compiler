@@ -20,11 +20,12 @@ Three knots, three ideas.
   new" is a single `update` with no "does the key exist yet?" branch — the
   `Nothing` case *is* the fresh-key case. Folding a stream into per-key
   aggregates is the archetypal `Dict` job, and `update` is its verb.
-- **Keys have no order.** `Dict.toList`, `keys`, and `values` return their
-  entries in an unspecified order that can vary run to run. When a human reads the
-  output, **sort it** (`List.sortBy Tuple.first`). Merging two dictionaries with
-  `Dict.union` is left-biased: the left dictionary's binding wins on a key
-  collision — worth remembering, because it is not symmetric.
+- **Traversal is sorted by key.** `Dict.toList`, `keys`, `values`, `map`, and
+  `foldl` all visit entries in ascending key order, so the same `Dict` prints
+  the same way on every run; `foldr` visits in descending key order. Merging
+  two dictionaries with `Dict.union` is left-biased: the left dictionary's
+  binding wins on a key collision — worth remembering, because it is not
+  symmetric.
 
 ## A worked example: a checkout tally
 
@@ -92,8 +93,8 @@ lineItem pair =
             label ++ "(no price on file)"
 ```
 
-Running it (`ipe dev run`) prints a receipt sorted by SKU — `Dict.toList` order is
-unspecified, so the rows are sorted before printing:
+Running it (`ipe dev run`) prints a receipt sorted by SKU — `Dict.toList`
+already returns ascending key order, so the rows come out sorted:
 
 ```text
 Receipt

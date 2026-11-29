@@ -19,6 +19,14 @@
 //! mistaken for a nested call. Rewrites slice the author's own source spans
 //! verbatim. `--fix` applies the `|>` form (one deterministic choice); the help
 //! lists both forms as equal alternatives.
+//!
+//! A pipe form has exactly one visible slot per stage (its threaded argument)
+//! plus the subject's one slot, so the rule only fires when every stage's own
+//! shape still fits that: a stage with more than one leading argument would
+//! bury all but the threaded one, and a subject that also recurs as some
+//! stage's leading argument would need to appear twice with only one slot to
+//! do it in. Either way the chain is left alone rather than rewritten into a
+//! form that hides an argument or a role.
 
 use ipe_diagnostics::Span;
 use ipe_syntax::{Expr, Expr_};
@@ -163,6 +171,16 @@ impl<'a> Chain<'a> {
         if matches!(self.subject.value, Expr_::Call(..)) {
             return None;
         }
+        // A stage hiding more than its one threaded argument would bury the
+        // rest: the pipe form has no slot left to show them.
+        if self.links.iter().any(|link| link.leading.len() > 1) {
+            return None;
+        }
+        // A subject that also recurs as some stage's leading argument would
+        // need two slots in the pipe form but has only one.
+        if self.subject_is_duplicated() {
+            return None;
+        }
         let subject_kind = SubjectKind::of(ctx, self.subject);
         let levels =
             self.links.len().saturating_sub(1) + usize::from(subject_kind != SubjectKind::Atomic);
@@ -220,6 +238,19 @@ impl<'a> Chain<'a> {
                 replacement,
             }),
             sig_fix: None,
+        })
+    }
+
+    /// True when the subject is a name, local or qualified, that also
+    /// appears as the same name among some link's leading arguments.
+    fn subject_is_duplicated(&self) -> bool {
+        if !matches!(self.subject.value, Expr_::VarLocal(_) | Expr_::VarQual(..)) {
+            return false;
+        }
+        self.links.iter().any(|link| {
+            link.leading
+                .iter()
+                .any(|arg| arg.value == self.subject.value)
         })
     }
 }

@@ -154,7 +154,8 @@ _abs_bin() { case "$1" in /*) printf '%s\n' "$1";; *) printf '%s/%s\n' "$(cd "$(
 exercise_cli() {
   local bin="$1" log="$2" tmo="${3:-25}" rc tries=0 abin run_dir
   abin="$bin"; case "$bin" in /*) ;; *) abin="$(cd "$(dirname "$bin")" 2>/dev/null && pwd)/$(basename "$bin")";; esac
-  run_dir="$(mktemp -d "${TMPDIR:-/tmp}/ipe-cli.XXXXXX")"
+  run_dir="$(mktemp -d "${TMPDIR:-/tmp}/ipe-cli.XXXXXX")" \
+    || { printf 'could not create a scratch dir\n' >"$log"; return 1; }
   while :; do
     ( cd "$run_dir" && exec timeout "$tmo" "$abin" ) >"$log" 2>&1 </dev/null; rc=$?
     { [ "$rc" = 126 ] || grep -qiE 'text file busy|texto ocupada|ETXTBSY' "$log" 2>/dev/null; } || break
@@ -172,7 +173,8 @@ exercise_cli() {
 exercise_server() {
   local bin="$1" port="$2" log="$3" pid i code lp code2 ok="" run_dir abin
   abin="$(cd "$(dirname "$bin")" && pwd)/$(basename "$bin")"
-  run_dir="$(mktemp -d "${TMPDIR:-/tmp}/ipe-serve.XXXXXX")"
+  run_dir="$(mktemp -d "${TMPDIR:-/tmp}/ipe-serve.XXXXXX")" \
+    || { printf 'could not create a scratch dir\n' >"$log"; return 1; }
   ( cd "$run_dir" && exec env IPE_WEB_PORT="$port" PORT="$port" "$abin" ) >"$log" 2>&1 </dev/null &
   pid=$!
   for i in $(seq 1 30); do
@@ -200,7 +202,8 @@ exercise_server() {
 exercise_tui() {
   local bin="$1" log="$2" abin run_dir
   abin="$(_abs_bin "$bin")"
-  run_dir="$(mktemp -d "${TMPDIR:-/tmp}/ipe-tui.XXXXXX")"
+  run_dir="$(mktemp -d "${TMPDIR:-/tmp}/ipe-tui.XXXXXX")" \
+    || { printf 'could not create a scratch dir\n' >"$log"; return 1; }
   case "$IPE_HOST_OS" in
     macos)
       if command -v script >/dev/null 2>&1; then
@@ -233,7 +236,8 @@ exercise_tui() {
 exercise_webview() {
   local bin="$1" log="$2" abin run_dir
   abin="$(_abs_bin "$bin")"
-  run_dir="$(mktemp -d "${TMPDIR:-/tmp}/ipe-webview.XXXXXX")"
+  run_dir="$(mktemp -d "${TMPDIR:-/tmp}/ipe-webview.XXXXXX")" \
+    || { printf 'could not create a scratch dir\n' >"$log"; return 1; }
   case "$IPE_HOST_OS" in
     macos)
       ( cd "$run_dir" && timeout 8 "$abin" ) >"$log" 2>&1 </dev/null

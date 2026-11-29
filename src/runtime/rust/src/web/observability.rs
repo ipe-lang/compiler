@@ -83,6 +83,13 @@ pub async fn metrics() -> impl IntoResponse {
 /// user-facing requests auto-records a span + an access log so the console has
 /// data without the app calling `Ipe.Trace`/`Ipe.Log` itself. `mount` names the
 /// app this layer wraps.
+///
+/// A record names the request by its method's closed spelling and the
+/// [`RouteLabel`] the response carries, the route that served it; a response
+/// no route labeled records `<unlabeled>`. The path is read only to gate the
+/// console surface and skip the internal paths.
+///
+/// [`RouteLabel`]: crate::encoding::RouteLabel
 pub(crate) async fn track(
     axum::extract::State(mount): axum::extract::State<std::sync::Arc<super::MountContext>>,
     req: axum::extract::Request,
@@ -90,7 +97,7 @@ pub(crate) async fn track(
 ) -> axum::response::Response {
     // Gate the console + metrics surface (off / production-auth) before serving.
     let path = req.uri().path().to_string();
-    let method = req.method().as_str().to_string();
+    let method = normalize_method(req.method().as_str());
     if let Some(surface) = super::console::Surface::of_path(&path)
         && let Some(blocked) = super::console::gate_blocked(surface, req.headers())
     {
@@ -111,42 +118,36 @@ pub(crate) async fn track(
     // own, so an embedded app never switches off the root app's telemetry.
     if !is_internal_path(&path) && !mount.is_sub_app() {
         let dur_us = start.elapsed().as_micros().min(u64::MAX as u128) as u64;
-        // Request-latency histogram .
-        // UNLABELED on purpose — labeling by the raw path would be an unbounded-
-        // cardinality memory-DoS (the registry never evicts); labels by a
-        // bounded route template, which the Rust middleware doesn't have here.
+        // Request-latency histogram, unlabeled: no request data reaches a
+        // label, so no client can mint a series in a registry that never
+        // evicts.
         super::super::telemetry::metric_observe(
             "ipe_web_request_seconds",
             &[],
             dur_us as f64 / 1_000_000.0,
         );
-        // Labeled request counter
-        // (`ipe_web_requests_total{method,route,status}`). We keep two
-        // BOUNDED labels — `method` normalised to a closed set, and the full
-        // numeric `status` (bounded by the HTTP spec) — but DROP  `route`
-        // label: it is derived from the raw request path, an attacker-
-        // controllable, UNBOUNDED value, and the registry never evicts (the
-        // classic Prometheus cardinality memory-DoS). The histogram above drops
-        // its label for the same reason. `method` is itself bounded here because
-        // HTTP permits arbitrary extension-method tokens.
+        // Request counter (`ipe_web_requests_total{method,status}`), with two
+        // bounded labels: `method` normalised to a closed set (HTTP permits
+        // arbitrary extension-method tokens) and the numeric `status`. It
+        // carries no route and no path, so no request data reaches a label.
         let status_str = status.to_string();
         super::super::telemetry::metric_inc(
             "ipe_web_requests_total",
-            &[
-                ("method", normalize_method(&method)),
-                ("status", &status_str),
-            ],
+            &[("method", method), ("status", &status_str)],
             1,
         );
         let ok = status < 500;
-        // The attacker-controllable raw path enters the in-RAM log ring / OTLP
-        // push only escaped and capped (see `sanitise_path`).
-        let safe_path = sanitise_path(&path);
-        super::super::telemetry::record_span(&format!("{method} {safe_path}"), dur_us, ok);
+        let route = resp
+            .extensions()
+            .get::<crate::encoding::RouteLabel>()
+            .cloned()
+            .unwrap_or_else(crate::encoding::RouteLabel::unlabeled);
+        let route = scrub_label(&route.to_string());
+        super::super::telemetry::record_span(&format!("{method} {route}"), dur_us, ok);
         let level = if status >= 500 { "error" } else { "info" };
         super::super::telemetry::record_log(
             level,
-            &format!("{method} {safe_path} -> {status} ({}ms)", dur_us / 1000),
+            &format!("{method} {route} -> {status} ({}ms)", dur_us / 1000),
         );
     }
     resp
@@ -179,16 +180,17 @@ fn normalize_method(method: &str) -> &'static str {
     }
 }
 
-/// The request path as recorded into the telemetry rings / federation push.
+/// A rendered route label as recorded into the telemetry rings / federation
+/// push.
 ///
-/// The path is remote-supplied and otherwise unbounded, a log-injection,
-/// record-spoofing and memory-amplification vector. Every log hazard
-/// (`crate::system::is_log_hazard`, Unicode `Cc ∪ Cf ∪ Zl ∪ Zp`) becomes a
-/// visible escape rather than vanishing, so `/adm<U+200B>in` can never record as
-/// `/admin`, and the escaped form is capped at 256 bytes.
-fn sanitise_path(path: &str) -> String {
-    const MAX_PATH_BYTES: usize = 256;
-    crate::system::scrub_log_controls_capped(path, MAX_PATH_BYTES)
+/// A label is author text, and a decoded pattern literal can still hold a
+/// log hazard. Every log hazard (`crate::system::is_log_hazard`, Unicode
+/// `Cc ∪ Cf ∪ Zl ∪ Zp`) becomes a visible escape rather than vanishing, so
+/// `/adm<U+200B>in` can never record as `/admin`, and the escaped form is
+/// capped at 256 bytes.
+fn scrub_label(rendered: &str) -> String {
+    const MAX_LABEL_BYTES: usize = 256;
+    crate::system::scrub_log_controls_capped(rendered, MAX_LABEL_BYTES)
 }
 
 /// Internal observability/transport paths that must NOT be auto-instrumented:
@@ -218,16 +220,16 @@ mod tests {
     }
 
     #[test]
-    fn sanitise_path_escapes_every_log_hazard_visibly() {
+    fn scrub_label_escapes_every_log_hazard_visibly() {
         assert_eq!(
-            sanitise_path("/a\u{202E}b\u{200B}c\u{E0041}d\u{2028}e\u{1B}[31mf\n"),
+            scrub_label("/a\u{202E}b\u{200B}c\u{E0041}d\u{2028}e\u{1B}[31mf\n"),
             "/a\\u{202e}b\\u{200b}c\\u{e0041}d\\u{2028}e\\u{1b}[31mf\\n"
         );
         // A hidden character never lets one path record as another.
-        assert_ne!(sanitise_path("/adm\u{200B}in"), sanitise_path("/admin"));
-        assert_eq!(sanitise_path("/admin"), "/admin");
+        assert_ne!(scrub_label("/adm\u{200B}in"), scrub_label("/admin"));
+        assert_eq!(scrub_label("/admin"), "/admin");
         // The cap bounds the escaped form, not the raw path.
-        let long = sanitise_path(&format!("/{}", "\u{202E}".repeat(200)));
+        let long = scrub_label(&format!("/{}", "\u{202E}".repeat(200)));
         assert!(
             long.len() <= 256 + crate::system::SCRUB_TRUNCATED.len(),
             "{}",
@@ -492,13 +494,18 @@ mod tests {
         READY.store(true, Ordering::SeqCst);
     }
 
-    /// The request `path` served through `track` for the app `mount` names.
+    /// The request `path` served through `track` for the app `mount` names,
+    /// by a route labeled `path`.
     #[allow(clippy::expect_used)] // test helper: a request build failure is an environment issue
     async fn serve_at(mount: crate::web::MountContext, path: &str) {
         use tower::ServiceExt; // oneshot
-        async fn ok() -> axum::response::Response {
-            (StatusCode::OK, "ok").into_response()
-        }
+        let pattern = crate::encoding::RoutePattern::parse(path).expect("a literal pattern");
+        let label = crate::encoding::RouteLabel::of_web(&pattern);
+        let ok = move || async move {
+            let mut resp = (StatusCode::OK, "ok").into_response();
+            resp.extensions_mut().insert(label);
+            resp
+        };
         let app = axum::Router::new().fallback(axum::routing::get(ok)).layer(
             axum::middleware::from_fn_with_state(std::sync::Arc::new(mount), track),
         );

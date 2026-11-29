@@ -230,6 +230,8 @@ checks:
       tier: quick
       run:
         - bash tools/scripts/tests/test-require-tool.sh
+        - bash tools/scripts/tests/test-pinned-toolchain.sh
+        - bash tools/scripts/tests/test-shared-tmp-paths.sh
         - bash tools/scripts/lint-diagnostic-tone.sh
   - context: "explain-page example gate (ADR 0059)"
     disposition: gate

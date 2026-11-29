@@ -123,6 +123,19 @@ method and route. The line never holds the request's concrete path, query
 string, headers, cookies, body or client address: those carry tokens and
 credentials, and a log is read by more people than the request was meant for.
 
+`Middleware.withLogging` writes one access line per request in the same terms,
+the method, the route pattern, the status and the time taken:
+
+```text
+[ipe.http] GET /reset/:token 200 3ms
+```
+
+The method is its fixed uppercase spelling, or `-` for a method no route can
+serve. Request records an `Ipe.Web` app keeps for its console follow the same
+rule: a routed page is named by its pattern, a `/static` file by `/static/*`, a
+path no route serves by `<unrouted>`, and a request refused before routing by
+`<unlabeled>`.
+
 ## Configuration
 
 Two env vars control runtime log output. Use `ipe doc <VAR>` for the full entry.

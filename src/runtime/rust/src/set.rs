@@ -1,14 +1,14 @@
 //! `Ipe.Set` kernels backed by `std::collections::BTreeSet<A>`.
 //!
 //! Ipê's `Set` is keyed on `comparable` values (Int, String, …), all of which
-//! are `Ord` in Rust — so `BTreeSet<A>` is the natural backing.  runtime
-//! Set is a `map[string]any` (unordered iteration), so Ipê guarantees no
-//! particular Set order; `BTreeSet`'s sorted iteration is a CONFORMING and
-//! strictly MORE deterministic choice (same rationale as `Dict.keys` returning
-//! sorted keys on the Rust backend). Every op consumes its set(s) by value and
-//! returns the modified copy (functional update) — no `Clone` bound is needed
-//! on the element type for any kernel; a Ipê-level reuse of a Set value is
-//! `.clone()`d at the use site by codegen, exactly like `HashMap`/`Vec`.
+//! are `Ord` in Rust — so `BTreeSet<A>` is the natural backing, and its sorted
+//! iteration is exactly the traversal order Ipê guarantees for every `Set`
+//! backend: `toList`/`foldl` ascending by element, `foldr` descending (the
+//! same contract `Dict.keys`/`Dict.foldl`/`Dict.foldr` follow for `Dict`).
+//! Every op consumes its set(s) by value and returns the modified copy
+//! (functional update) — no `Clone` bound is needed on the element type for
+//! any kernel; a Ipê-level reuse of a Set value is `.clone()`d at the use
+//! site by codegen, exactly like `HashMap`/`Vec`.
 //!
 //! Codegen: `TypeRenderer` renders `Set a` as `BTreeSet<a>`; the empty-set
 //! turbofish (`EKSet`) pins `A` from the expected type, mirroring `dict_empty`.
@@ -46,7 +46,8 @@ pub fn set_member<A: Ord>(v: A, s: BTreeSet<A>) -> bool {
     s.contains(&v)
 }
 
-/// `Set.toList : Set a -> List a`. Sorted (`BTreeSet` iterates in order).
+/// `Set.toList : Set a -> List a`. Ascending element order, the traversal
+/// order Ipê guarantees (`BTreeSet` iterates sorted).
 #[must_use]
 pub fn set_to_list<A>(s: BTreeSet<A>) -> Vec<A> {
     s.into_iter().collect()
@@ -195,6 +196,37 @@ mod tests {
         let (yes, no) = set_partition(|x: i64| x > 2, s);
         assert_eq!(set_to_list(yes), vec![3i64, 4]);
         assert_eq!(set_to_list(no), vec![1i64, 2]);
+    }
+
+    #[test]
+    fn traversal_order_contract() {
+        // Build from a scrambled insertion order; every traversal must come
+        // back ascending by element regardless (`foldr` descending).
+        let s = set_from_list(vec![4i64, 1, 3, 2]);
+        let ascending = vec![1i64, 2, 3, 4];
+        let descending = vec![4i64, 3, 2, 1];
+
+        assert_eq!(set_to_list(s.clone()), ascending);
+
+        let foldl_order = set_foldl(
+            |x, mut acc: Vec<i64>| {
+                acc.push(x);
+                acc
+            },
+            vec![],
+            s.clone(),
+        );
+        assert_eq!(foldl_order, ascending);
+
+        let foldr_order = set_foldr(
+            |x, mut acc: Vec<i64>| {
+                acc.push(x);
+                acc
+            },
+            vec![],
+            s,
+        );
+        assert_eq!(foldr_order, descending);
     }
 
     #[test]

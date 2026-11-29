@@ -2187,6 +2187,129 @@ impl ServerPattern {
     }
 }
 
+/// The route that served a request, as a request-scoped record names it.
+///
+/// It is built only from a parsed route pattern, a mount base or a fixed
+/// token: no constructor takes text, so a request path or query has no
+/// representation where a record names the route. Every constructor is
+/// crate-private and called only where a route table registers its routes
+/// (the `Ipe.Server` endpoint builder, the `Ipe.Web` route table, page
+/// handler and static mount), which `source_scans::request_target_log`
+/// pins. [`Display`] is the one renderer every request-scoped record uses.
+///
+/// [`Display`]: std::fmt::Display
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouteLabel(Label);
+
+/// What a [`RouteLabel`] names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Label {
+    /// A route pattern, rendered once from its parsed segments.
+    Route(std::sync::Arc<str>),
+    /// A mount base's prefix; renders with a `/*` tail.
+    Mount(std::sync::Arc<str>),
+    /// A request no route builds.
+    Unrouted,
+    /// A response produced before any route was chosen.
+    // Only the `Ipe.Web` served surface builds this label; it is absent without `web`.
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
+    Unlabeled,
+}
+
+impl RouteLabel {
+    /// The label of an `Ipe.Server` route: its pattern as authored, trailing
+    /// slash kept.
+    #[must_use]
+    // Only the `Ipe.Server` route table builds this label; it is absent without `server`.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn of_server(pattern: &ServerPattern) -> Self {
+        Self(Label::Route(
+            route_label_text(pattern.pattern(), pattern.trailing()).into(),
+        ))
+    }
+
+    /// The label of an `Ipe.Web` route: its pattern as authored.
+    #[must_use]
+    // Only the `Ipe.Web` route table builds this label; it is absent without `web-core`.
+    #[cfg_attr(not(feature = "web-core"), allow(dead_code))]
+    pub(crate) fn of_web(pattern: &RoutePattern) -> Self {
+        Self(Label::Route(
+            route_label_text(pattern, TrailingSlash::Absent).into(),
+        ))
+    }
+
+    /// The label of the root route `/`, served without a route table.
+    #[must_use]
+    // Only the `Ipe.Web` page handler builds this label; it is absent without `web`.
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
+    pub(crate) fn root() -> Self {
+        Self(Label::Route("/".into()))
+    }
+
+    /// The label of every request below the mount `base`: `{base}/*`.
+    #[must_use]
+    // Only the `Ipe.Web` static mount builds this label; it is absent without `web`.
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
+    pub(crate) fn mount(base: &MountBase) -> Self {
+        Self(Label::Mount(base.prefix().into()))
+    }
+
+    /// The fixed label of a request no route builds: `<unrouted>`.
+    #[must_use]
+    // Only the `Ipe.Web` page handler builds this label; it is absent without `web`.
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
+    pub(crate) const fn unrouted() -> Self {
+        Self(Label::Unrouted)
+    }
+
+    /// The fixed label of a response produced before routing: `<unlabeled>`.
+    #[must_use]
+    // Only the `Ipe.Web` served surface builds this label; it is absent without `web`.
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
+    pub(crate) const fn unlabeled() -> Self {
+        Self(Label::Unlabeled)
+    }
+}
+
+impl std::fmt::Display for RouteLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Label::Route(text) => f.write_str(text),
+            Label::Mount(prefix) => write!(f, "{prefix}/*"),
+            Label::Unrouted => f.write_str("<unrouted>"),
+            Label::Unlabeled => f.write_str("<unlabeled>"),
+        }
+    }
+}
+
+/// A route pattern spelled as authored: `/`, or `/seg/...` with each literal
+/// spelled by [`canonical_segment`] and each parameter as `:name`, then a
+/// final `/` when `trailing` is `Present`.
+///
+/// A literal's decoded `:` or `/` is escaped, so it never reads as a
+/// parameter or a segment break. The text is bounded by the pattern, whose
+/// parse already capped it.
+fn route_label_text(pattern: &RoutePattern, trailing: TrailingSlash) -> String {
+    if pattern.segments().is_empty() {
+        return "/".to_owned();
+    }
+    let mut text = String::new();
+    for seg in pattern.segments() {
+        text.push('/');
+        match seg {
+            PatternSeg::Literal(lit) => text.push_str(&canonical_segment(lit)),
+            PatternSeg::Param(name) => {
+                text.push(':');
+                text.push_str(name.as_str());
+            }
+        }
+    }
+    if trailing == TrailingSlash::Present {
+        text.push('/');
+    }
+    text
+}
+
 /// What opens a parameter's router spelling, before its ordinal.
 const ROUTER_PARAM_OPEN: &str = "{p";
 
@@ -3204,6 +3327,29 @@ mod tests {
                 cap: MAX_URL_COMPONENT_LEN
             })
         );
+    }
+
+    /// A route label spells a pattern as authored, and a decoded `:` or `/`
+    /// in a literal never reads as a parameter or a segment break.
+    #[test]
+    fn route_label_spells_patterns_as_authored() {
+        let server = |raw: &str| RouteLabel::of_server(&ServerPattern::parse(raw).unwrap());
+        let web = |raw: &str| RouteLabel::of_web(&RoutePattern::parse(raw).unwrap());
+        for raw in ["/", "/users/:id", "/a/", "/files/:name/raw"] {
+            assert_eq!(server(raw).to_string(), raw);
+        }
+        assert_eq!(server("/%3Aid").to_string(), "/%3Aid");
+        assert_ne!(server("/%3Aid"), server("/:id"));
+        assert_eq!(server("/a%2Fb").to_string(), "/a%2Fb");
+        assert_ne!(server("/a%2Fb").to_string(), "/a/b");
+        for raw in ["/", "/users/:id", "/files/:name/raw", "/%3Aid", "/a%2Fb"] {
+            assert_eq!(web(raw), server(raw), "{raw}");
+        }
+        assert_eq!(RouteLabel::root(), server("/"));
+        let base = MountBase::parse("/static").unwrap();
+        assert_eq!(RouteLabel::mount(&base).to_string(), "/static/*");
+        assert_eq!(RouteLabel::unrouted().to_string(), "<unrouted>");
+        assert_eq!(RouteLabel::unlabeled().to_string(), "<unlabeled>");
     }
 
     #[test]

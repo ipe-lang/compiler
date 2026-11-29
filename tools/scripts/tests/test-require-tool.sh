@@ -30,7 +30,7 @@ cause_of() {
 # ── an rg-free PATH: every ordinary coreutils/bash/dirname/etc. tool stays
 # reachable so the harness itself keeps working, but `rg` specifically is
 # absent — isolating "rg is missing" from "PATH is empty". ─────────────────
-rg_free_path="$(mktemp -d)"
+rg_free_path="$(mktemp -d)" || exit 2
 for d in /usr/local/bin /usr/bin /bin; do
     [ -d "$d" ] || continue
     for f in "$d"/*; do
@@ -42,7 +42,7 @@ for d in /usr/local/bin /usr/bin /bin; do
     done
 done
 
-fixture_dir="$(mktemp -d)"
+fixture_dir="$(mktemp -d)" || exit 2
 trap 'chmod -R u+rwX "$fixture_dir" 2>/dev/null; rm -rf "$rg_free_path" "$fixture_dir"' EXIT
 
 # The helpers run only allowlisted executables (matchers rg/grep, producers
@@ -456,7 +456,7 @@ check "enumerate_files: the unpinnable LC_ALL is the reported cause" \
     "$(cause_of "$out" "could not scrub LC_ALL —")" named
 
 # ── enumerate_files: a failing sort leaves no staged temp file behind ───────
-sort_tmpdir="$(mktemp -d)"
+sort_tmpdir="$(mktemp -d)" || exit 2
 sort_stub="$fixture_dir/sort-fail-bin"
 mkdir -p "$sort_stub"
 printf '#!/bin/sh\nexit 3\n' > "$sort_stub/sort"

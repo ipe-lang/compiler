@@ -28,6 +28,7 @@
 
 use std::sync::Arc;
 
+use crate::encoding::RouteLabel;
 use crate::encoding::{DecodeRefusal, EncodeRefusal, MAX_URL_COMPONENT_LEN, encode_path_segment};
 pub use crate::encoding::{
     DecodedPath, PatternSeg, RouteParams, RoutePattern, RoutePatternRefusal, RouteSegmentRefusal,
@@ -48,11 +49,19 @@ use crate::system::RefusedText;
 /// `Page: Clone` at the match site because `not_found` is cloned on a miss.
 #[derive(Clone)]
 pub struct Route<Page> {
-    pattern: Result<RoutePattern, RoutePatternRefusal>,
+    pattern: Result<ParsedRoute, RoutePatternRefusal>,
     pub build: Arc<dyn Fn(Vec<String>) -> Option<Page> + Send + Sync>,
 }
 
 crate::stringify::show_row!("WebRoute", Internals, [Page] Route<Page>, |_| "<Ipe.Web.Route>".to_owned());
+
+/// A well-formed route pattern and the label a request it serves is
+/// recorded under, rendered once at registration.
+#[derive(Clone)]
+struct ParsedRoute {
+    pattern: RoutePattern,
+    label: RouteLabel,
+}
 
 impl<Page> Route<Page> {
     /// Register `pattern`, parsing it once ([`RoutePattern::parse`]).
@@ -65,10 +74,15 @@ impl<Page> Route<Page> {
         build: impl Fn(Vec<String>) -> Option<Page> + Send + Sync + 'static,
     ) -> Self {
         Route {
-            pattern: RoutePattern::parse(pattern).map_err(|refusal| RoutePatternRefusal {
-                pattern: RefusedText::new(pattern),
-                refusal,
-            }),
+            pattern: RoutePattern::parse(pattern)
+                .map(|pattern| ParsedRoute {
+                    label: RouteLabel::of_web(&pattern),
+                    pattern,
+                })
+                .map_err(|refusal| RoutePatternRefusal {
+                    pattern: RefusedText::new(pattern),
+                    refusal,
+                }),
             build: Arc::new(build),
         }
     }
@@ -79,7 +93,7 @@ impl<Page> Route<Page> {
     ///
     /// The registration refusal of a malformed pattern.
     pub fn pattern(&self) -> Result<&RoutePattern, &RoutePatternRefusal> {
-        self.pattern.as_ref()
+        self.pattern.as_ref().map(|parsed| &parsed.pattern)
     }
 }
 
@@ -284,10 +298,18 @@ impl From<MountRefusal> for crate::error::IpeError {
 /// A route whose pattern matches but whose builder returns `None` is skipped
 /// and matching continues, exactly as for a pattern-level miss.
 pub fn first_built<Page>(routes: &[Route<Page>], path: &DecodedPath) -> Option<(usize, Page)> {
+    first_built_labeled(routes, path).map(|(i, page, _)| (i, page))
+}
+
+/// [`first_built`], with the label of the route that built the page.
+fn first_built_labeled<'r, Page>(
+    routes: &'r [Route<Page>],
+    path: &DecodedPath,
+) -> Option<(usize, Page, &'r RouteLabel)> {
     routes.iter().enumerate().find_map(|(i, rt)| {
-        let pattern = rt.pattern().ok()?;
-        let params = match_route(pattern, path)?;
-        (rt.build)(params.into_segments()).map(|page| (i, page))
+        let parsed = rt.pattern.as_ref().ok()?;
+        let params = match_route(&parsed.pattern, path)?;
+        (rt.build)(params.into_segments()).map(|page| (i, page, &parsed.label))
     })
 }
 
@@ -410,8 +432,13 @@ pub fn render_route<Page>(
 /// A request path resolved against the route table.
 #[derive(Clone, Debug)]
 pub enum Matched<Page> {
-    /// A route built `page`, and `canonical` is the path that page renders to.
-    Hit { page: Page, canonical: RoutePath },
+    /// A route built `page`, `canonical` is the path that page renders to,
+    /// and `label` names that route.
+    Hit {
+        page: Page,
+        canonical: RoutePath,
+        label: RouteLabel,
+    },
     /// No route built a page whose path renders back: the `notFound` page.
     Miss,
 }
@@ -423,9 +450,13 @@ pub fn resolve<Page>(
     path: &DecodedPath,
     render: impl Fn(&Page) -> Result<RoutePath, RenderRefusal>,
 ) -> Matched<Page> {
-    match first_built(routes, path) {
-        Some((_, page)) => match render(&page) {
-            Ok(canonical) => Matched::Hit { page, canonical },
+    match first_built_labeled(routes, path) {
+        Some((_, page, label)) => match render(&page) {
+            Ok(canonical) => Matched::Hit {
+                page,
+                canonical,
+                label: label.clone(),
+            },
             Err(_) => Matched::Miss,
         },
         None => Matched::Miss,
@@ -637,6 +668,35 @@ mod tests {
         }
     }
 
+    /// A hit carries the label of the route that built its page, never that
+    /// of an earlier route whose pattern matched but whose builder refused,
+    /// and never the path it resolved.
+    #[test]
+    fn hit_label_names_the_route_that_built_the_page() {
+        let label = |path: &str| match resolve(&routes(), &dp(path), render) {
+            Matched::Hit { label, .. } => Some(label.to_string()),
+            Matched::Miss => None,
+        };
+        assert_eq!(label("/").as_deref(), Some("/"));
+        assert_eq!(label("/apps/s3cr3t").as_deref(), Some("/apps/:slug"));
+        assert_eq!(label("/x/p/q").as_deref(), Some("/x/:a/:b"));
+        let refusing = || {
+            vec![
+                Route::new("/items/:id", |_| None),
+                Route::new("/items/:slug", |p| p.first().cloned().map(Page::App)),
+            ]
+        };
+        let render_item = |page: &Page| match page {
+            Page::App(slug) => render_route(&refusing(), 1, &[RenderArg::Text(slug)]),
+            _ => Err(RenderRefusal::NoRoute),
+        };
+        let hit = match resolve(&refusing(), &dp("/items/s3cr3t"), render_item) {
+            Matched::Hit { label, .. } => Some(label.to_string()),
+            Matched::Miss => None,
+        };
+        assert_eq!(hit.as_deref(), Some("/items/:slug"));
+    }
+
     /// The canonical path `path` resolves to; a miss is a test bug.
     fn canonical_of(path: &str) -> RoutePath {
         match resolve(&routes(), &dp(path), render) {
@@ -662,6 +722,7 @@ mod tests {
                 Matched::Hit {
                     page: back,
                     canonical: again,
+                    ..
                 } => {
                     assert_eq!(
                         back,

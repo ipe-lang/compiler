@@ -48,6 +48,11 @@ pub enum TermShape {
     Token(SyntaxToken),
     /// A `kind:key` term whose kind is known.
     Qualified,
+    /// A shipped lint rule as a finding labels it (`lint/prefer-pipeline`) or
+    /// in `kind:key` form (`lint:prefer-pipeline`); see [`lint_rule_name`].
+    /// No entry kind names a lint rule, so it is a lookup that misses and
+    /// points to the pages that describe the rule, never a host path.
+    LintRule,
     /// A dotted module name (`Ipe.List`).
     Module,
     /// A module member (`List.map`).
@@ -72,6 +77,9 @@ impl TermShape {
         }
         if is_qualified(term) && !generate_flags {
             return Self::Qualified;
+        }
+        if lint_rule_name(term).is_some() && !generate_flags {
+            return Self::LintRule;
         }
         if has_host_path_syntax(term) {
             return Self::Path;
@@ -124,6 +132,17 @@ pub fn is_module_name(s: &str) -> bool {
             chars.next().is_some_and(|c| c.is_ascii_uppercase())
                 && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
         })
+}
+
+/// The rule a `lint/<rule>` or `lint:<rule>` term names, when `<rule>` is a
+/// shipped [`ipe_lint`] rule; any other spelling, an unknown rule included,
+/// names none.
+#[must_use]
+pub fn lint_rule_name(term: &str) -> Option<&str> {
+    let name = term
+        .strip_prefix("lint/")
+        .or_else(|| term.strip_prefix("lint:"))?;
+    ipe_lint::is_known(name).then_some(name)
 }
 
 /// Whether `s` carries a host-path character: a separator (`/`, `\`) or a
@@ -206,6 +225,30 @@ mod tests {
             })
         ));
         assert_eq!(TermShape::of("a\\b", false), TermShape::Path);
+    }
+
+    /// Only a shipped rule's two spellings leave the path shape, and only
+    /// without a generate-only flag: an unknown rule, a `./`-led path, and a
+    /// term beside `--out` all stay host paths, so no project directory
+    /// spelled otherwise is shadowed.
+    #[test]
+    fn a_shipped_lint_rule_is_its_own_shape_and_nothing_else_is() {
+        for term in ["lint/prefer-pipeline", "lint:prefer-pipeline"] {
+            assert_eq!(TermShape::of(term, false), TermShape::LintRule, "{term}");
+            assert_eq!(lint_rule_name(term), Some("prefer-pipeline"), "{term}");
+            assert_eq!(TermShape::of(term, true), TermShape::Path, "{term}");
+        }
+        for term in [
+            "lint/no-such-rule",
+            "lint:no-such-rule",
+            "./lint/prefer-pipeline",
+            "lint/prefer-pipeline/",
+            "lint/",
+            "Lint/prefer-pipeline",
+        ] {
+            assert_eq!(lint_rule_name(term), None, "{term}");
+            assert_eq!(TermShape::of(term, false), TermShape::Path, "{term}");
+        }
     }
 
     #[test]
