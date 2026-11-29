@@ -46,6 +46,10 @@ if [ "$set_rc" -ne 0 ]; then
   exit 2
 fi
 
+log="$(mktemp "${TMPDIR:-/tmp}/first-party-check.XXXXXX")" \
+  || { echo "ERROR: could not create a private log file." >&2; exit 2; }
+trap 'rm -f "$log"' EXIT
+
 failed=()
 checked=0
 while IFS= read -r dir; do
@@ -53,15 +57,14 @@ while IFS= read -r dir; do
   checked=$((checked + 1))
   # `ipe type-check` type-checks the source graph reachable from the entry; it emits
   # no Rust and runs no cargo, so the floor stays fast and deterministic.
-  if ( cd "$dir" && timeout 120 "$IPE_BIN" type-check src/Main.ipe ) >/tmp/first-party-check.$$.log 2>&1; then
+  if ( cd "$dir" && timeout 120 "$IPE_BIN" type-check src/Main.ipe ) >"$log" 2>&1; then
     printf '  ok    %s\n' "$dir"
   else
     printf '  FAIL  %s\n' "$dir"
-    sed 's/^/          /' /tmp/first-party-check.$$.log
+    sed 's/^/          /' "$log"
     failed+=("$dir")
   fi
 done <<< "$set_output"
-rm -f /tmp/first-party-check.$$.log
 
 if [ "$checked" -eq 0 ]; then
   echo "ERROR: first_party_check_set enumerated zero examples — the scan root is missing/empty or the glob drifted; this floor cannot vacuously pass." >&2

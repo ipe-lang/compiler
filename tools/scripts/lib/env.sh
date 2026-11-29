@@ -17,6 +17,14 @@
 # `curl` preflight (the RUN check + the mirror's network fallback need it).
 export PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 
+# ── Rust toolchain: the checkout's pin, whatever the caller's cwd ───────────
+# Scripts sourcing this run `ipe` from example dirs and scratch dirs; the pin
+# travels in RUSTUP_TOOLCHAIN so a cargo `ipe` spawns never falls to the host
+# default (see lib/pinned-toolchain.sh).
+# shellcheck source-path=SCRIPTDIR source=pinned-toolchain.sh
+source "$(dirname "${BASH_SOURCE[0]:-$0}")/pinned-toolchain.sh"
+pin_rust_toolchain || exit 2
+
 # ── Shared cargo target + sccache + CARGO_INCREMENTAL=0 ─────────────────────
 # A shared CARGO_TARGET_DIR compiles the heavy deps (axum/tokio/serde/sqlx/…)
 # ONCE and persists across each example's `rm -rf out`. This repo's global
