@@ -10892,6 +10892,15 @@ mod tests {
     /// key is column-to-column (no value), so the statement carries no bind. This
     /// pins the exact emitted text so a regression in the projection / FROM shape
     /// is a test failure, not a silent SQL change.
+    /// `sql`, written with `?` placeholders, as the kernel engine spells it.
+    ///
+    /// The statement builders pass their text through the engine overlay's
+    /// `db_format_sql`, so a golden placeholder is that engine's: `?` on
+    /// SQLite, `$1, $2, …` on PostgreSQL.
+    fn in_kernel_dialect(sql: &str) -> String {
+        db_format_sql(sql.to_owned())
+    }
+
     #[test]
     fn join_statement_inner_is_exact_parameterized_sql() {
         let left = JoinSide::parse(
@@ -10949,13 +10958,15 @@ mod tests {
         let sql = build_join_statement(&left, &right, &frag.sql).expect("statement builds");
         assert_eq!(
             sql,
-            "SELECT a0.id AS a0__id, a0.author_id AS a0__author_id, \
-             a1.id AS a1__id, a1.name AS a1__name \
-             FROM books AS a0, authors AS a1 \
-             WHERE ((a0.author_id = a1.id) AND (a1.active = ?))"
+            in_kernel_dialect(
+                "SELECT a0.id AS a0__id, a0.author_id AS a0__author_id, \
+                 a1.id AS a1__id, a1.name AS a1__name \
+                 FROM books AS a0, authors AS a1 \
+                 WHERE ((a0.author_id = a1.id) AND (a1.active = ?))"
+            )
         );
         assert!(
-            sql.contains('?') && !sql.contains(" 1)"),
+            sql.contains(&in_kernel_dialect("?")) && !sql.contains(" 1)"),
             "the filter value is a placeholder, not interpolated text"
         );
     }
@@ -11072,12 +11083,14 @@ mod tests {
         assert_eq!(literal_count, 0, "no literal positions");
         assert_eq!(
             sql,
-            "SELECT a1.name AS p0 \
-             FROM books AS a0, authors AS a1 \
-             WHERE ((a1.id = a0.author_id) AND (a1.active = ?))"
+            in_kernel_dialect(
+                "SELECT a1.name AS p0 \
+                 FROM books AS a0, authors AS a1 \
+                 WHERE ((a1.id = a0.author_id) AND (a1.active = ?))"
+            )
         );
         assert!(
-            sql.contains('?') && !sql.contains(" 1)"),
+            sql.contains(&in_kernel_dialect("?")) && !sql.contains(" 1)"),
             "the filter value is a placeholder, not interpolated text"
         );
     }
@@ -12594,12 +12607,14 @@ mod tests {
         assert_eq!(literal_count, 1, "one literal position");
         assert_eq!(
             sql,
-            "SELECT ? AS p0, a1.name AS p1 \
-             FROM books AS a0, authors AS a1 WHERE (a1.id = a0.author_id)"
+            in_kernel_dialect(
+                "SELECT ? AS p0, a1.name AS p1 \
+                 FROM books AS a0, authors AS a1 WHERE (a1.id = a0.author_id)"
+            )
         );
         assert!(
-            sql.starts_with("SELECT ? AS p0"),
-            "the literal position is a `?` placeholder, not a column reference"
+            sql.starts_with(&in_kernel_dialect("SELECT ? AS p0")),
+            "the literal position is a placeholder, not a column reference"
         );
     }
 
@@ -12632,8 +12647,10 @@ mod tests {
         );
         assert_eq!(
             sql,
-            "SELECT COALESCE(a1.name, ?) AS p0 \
-             FROM books AS a0, authors AS a1 WHERE (a1.id = a0.author_id)"
+            in_kernel_dialect(
+                "SELECT COALESCE(a1.name, ?) AS p0 \
+                 FROM books AS a0, authors AS a1 WHERE (a1.id = a0.author_id)"
+            )
         );
     }
 
@@ -12739,8 +12756,10 @@ mod tests {
         );
         assert_eq!(
             sql,
-            "SELECT (a0.quantity + ?) AS p0 \
-             FROM books AS a0, authors AS a1 WHERE (a1.id = a0.author_id)"
+            in_kernel_dialect(
+                "SELECT (a0.quantity + ?) AS p0 \
+                 FROM books AS a0, authors AS a1 WHERE (a1.id = a0.author_id)"
+            )
         );
     }
 
@@ -12800,8 +12819,10 @@ mod tests {
         assert_eq!(literal_count, 1, "one literal position");
         assert_eq!(
             sql,
-            "SELECT (a0.price * ?) AS p0 \
-             FROM books AS a0, authors AS a1 WHERE (a1.id = a0.author_id)"
+            in_kernel_dialect(
+                "SELECT (a0.price * ?) AS p0 \
+                 FROM books AS a0, authors AS a1 WHERE (a1.id = a0.author_id)"
+            )
         );
     }
 
