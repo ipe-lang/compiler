@@ -556,45 +556,6 @@ impl SecretKey {
     }
 }
 
-/// A variable holding free-form text — a path or URL the registry does not
-/// parse further — any Unicode value, explicitly-empty included.
-///
-/// The key holds the variable's name, never its value; downstream code owns
-/// the value's own validation.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct TextKey(EnvEntry);
-
-impl std::fmt::Debug for TextKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("TextKey").field(&self.0.name).finish()
-    }
-}
-
-impl TextKey {
-    /// A free-text variable named `name`; `default` is the phrase shown while unset.
-    #[must_use]
-    pub const fn new(name: &'static str, default: DefaultValue, doc: Doc) -> Self {
-        Self(EnvEntry {
-            name,
-            grammar: Grammar::Text,
-            default,
-            doc,
-        })
-    }
-
-    /// The registry entry.
-    #[must_use]
-    pub const fn entry(self) -> EnvEntry {
-        self.0
-    }
-
-    /// The variable's name.
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        self.0.name
-    }
-}
-
 /// A variable holding a decimal ceiling; its name and default are the ceiling's own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CeilingKey {

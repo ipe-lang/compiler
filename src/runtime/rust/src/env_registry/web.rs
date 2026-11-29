@@ -1,8 +1,8 @@
 //! The `Ipe.Web` listener's port, session-count and session-store variables.
 
 use super::{
-    CeilingKey, ChoiceKey, DefaultValue, Doc, EnvEntry, Feature, Lifetime, PortKey, Subsystem,
-    TextKey,
+    CeilingKey, ChoiceKey, DefaultValue, Doc, EnvEntry, Feature, Lifetime, PortKey, SecretKey,
+    Subsystem,
 };
 use crate::env_grammar::Class;
 use crate::system::{EnvCeiling, ZeroCeiling};
@@ -87,18 +87,22 @@ pub const WEB_STORE: ChoiceKey = ChoiceKey::new(
 
 /// The path or URL [`WEB_STORE`]'s `file`, `sqlite`, `postgres` or `redis`
 /// backend opens.
-pub const WEB_STORE_PATH: TextKey = TextKey::new(
+///
+/// A [`SecretKey`]: a `postgres` or `redis` URL may carry a password, and the
+/// registry cannot tell a path from such a URL, so no refusal ever shows the
+/// value and an explicitly-empty one is refused.
+pub const WEB_STORE_PATH: SecretKey = SecretKey::new(
     "IPE_WEB_STORE_PATH",
-    DefaultValue::Text("unset (temp file)"),
     Doc {
-        class: Class::Tunable,
+        class: Class::Secret,
         feature: Feature::Web,
         lifetime: Lifetime::Startup,
         subsystem: Subsystem::Web,
-        purpose: "Filesystem path or connection URL for the `file`, `sqlite`, \
-                  `postgres` or `redis` session store `IPE_WEB_STORE` selects; ignored \
-                  when `IPE_WEB_STORE` is `memory`. Unset or empty uses a per-process \
-                  temporary file for `file`/`sqlite`.",
+        purpose: "Filesystem path or connection URL the `file`, `sqlite`, `postgres` or \
+                  `redis` session store `IPE_WEB_STORE` selects opens; ignored when \
+                  `IPE_WEB_STORE` is `memory`. Every other backend refuses startup while \
+                  it is unset or empty. A URL may carry a database password, so a \
+                  refusal never shows the value.",
     },
 );
 
@@ -165,6 +169,40 @@ mod tests {
             assert!(
                 purpose.contains(&figure),
                 "{figure:?} missing from {purpose:?}"
+            );
+        }
+    }
+
+    /// Prove the refusal: the store path may carry a database password, so a
+    /// refused value is never shown, not even a non-Unicode one, and an
+    /// explicitly-empty value refuses startup instead of reading as unset.
+    #[test]
+    fn web_store_path_refusal_never_shows_the_value() {
+        use std::env::VarError;
+        let entry = WEB_STORE_PATH.entry();
+        assert_eq!(entry.class(), Class::Secret);
+        let dsn = "postgres://app:hunter2@db.internal/app";
+        let refusal = entry.grammar().check(
+            entry.name(),
+            entry.class(),
+            Err(VarError::NotUnicode(std::ffi::OsString::from(dsn))),
+        );
+        let text = refusal.map_err(|r| r.to_string()).err().unwrap_or_default();
+        assert!(text.contains("IPE_WEB_STORE_PATH"), "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(
+            entry
+                .grammar()
+                .check(entry.name(), entry.class(), Ok(String::new()))
+                .is_err(),
+            "an empty store path must refuse"
+        );
+        for admitted in [Ok(dsn.to_owned()), Err(VarError::NotPresent)] {
+            assert!(
+                entry
+                    .grammar()
+                    .check(entry.name(), entry.class(), admitted)
+                    .is_ok()
             );
         }
     }

@@ -2376,6 +2376,12 @@ pub enum StoreConfigError {
         /// The cargo feature that backend needs.
         feature: &'static str,
     },
+    /// A persistent backend was asked for with no `IPE_WEB_STORE_PATH`:
+    /// unset and empty alike, which the emitted entry passes as `""`.
+    PathMissing {
+        /// The requested backend, as `IPE_WEB_STORE` spells it.
+        backend: &'static str,
+    },
     /// A connect-time policy gate refused the persistent backend.
     Refused {
         /// The requested backend, as `IPE_WEB_STORE` spells it.
@@ -2391,7 +2397,6 @@ const STORE_VAR: &str = crate::env_registry::web::WEB_STORE.name();
 /// The variable naming the store's path or URL, named in a `StoreConfigError`
 /// fix instead of a generic phrase (BUG-CLASS 8ca: a remedy must name the
 /// setting its own producer reads).
-#[cfg(feature = "db")]
 const STORE_PATH_VAR: &str = crate::env_registry::web::WEB_STORE_PATH.name();
 
 /// Every `IPE_WEB_STORE` value [`StoreBackend::parse`] reads, in the order an
@@ -2468,6 +2473,12 @@ impl crate::system::ScrubbedDisplay for StoreConfigError {
                 "{STORE_VAR}={backend} requested but this build has no `{feature}` feature; \
                  build with `{feature}` or set {STORE_VAR}=file|memory"
             ),
+            Self::PathMissing { backend } => write!(
+                out,
+                "{STORE_VAR}={backend} needs {STORE_PATH_VAR}, which is unset or empty; \
+                 set {STORE_PATH_VAR} to the store's file or connection URL, or set \
+                 {STORE_VAR}=memory"
+            ),
             Self::Refused { backend, cause } => {
                 write!(out, "{STORE_VAR}={backend} refused at connect (")?;
                 cause.render(out)?;
@@ -2481,6 +2492,25 @@ impl crate::system::ScrubbedDisplay for StoreConfigError {
 }
 
 impl StoreBackend {
+    /// The `IPE_WEB_STORE` spelling that parses to this backend.
+    const fn kind(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::File => "file",
+            Self::Sqlite => "sqlite",
+            Self::Postgres => "postgres",
+            Self::Redis => "redis",
+        }
+    }
+
+    /// Whether this backend opens `IPE_WEB_STORE_PATH`.
+    const fn opens_a_path(self) -> bool {
+        match self {
+            Self::Memory => false,
+            Self::File | Self::Sqlite | Self::Postgres | Self::Redis => true,
+        }
+    }
+
     /// Parse `IPE_WEB_STORE`. `sqlite`/`postgres` require the `db` feature;
     /// `redis` requires `redis_store`. A request this build cannot honour is a
     /// hard error (fail-closed), NEVER a silent downgrade — the operator asked
@@ -2559,6 +2589,11 @@ where
     Msg: Send + Sync + 'static,
 {
     let backend = StoreBackend::parse(kind)?;
+    if backend.opens_a_path() && path.is_empty() {
+        return Err(StoreConfigError::PathMissing {
+            backend: backend.kind(),
+        });
+    }
     match backend {
         #[cfg(feature = "db")]
         StoreBackend::Sqlite => match SqliteStore::new(path, ttl, schema_tag).await {
@@ -2594,7 +2629,8 @@ where
         },
         #[cfg(feature = "web")]
         StoreBackend::File => {
-            crate::system::emit_runtime_log("live", &format!("session store: file @ {path}"));
+            // The path is never logged: unparsed, it may be a URL with a password.
+            crate::system::emit_runtime_log("live", "session store: file");
             return Ok(Arc::new(FileStore::new(path, ttl, schema_tag)));
         }
         // A parsed-but-feature-absent persistent backend is impossible
@@ -4554,6 +4590,7 @@ mod tests {
             let agrees = got == Ok(want)
                 || matches!(&got, Err(StoreConfigError::FeatureAbsent { backend, .. }) if *backend == kind);
             assert!(agrees, "{kind} parsed to {got:?}, want {want:?}");
+            assert_eq!(want.kind(), kind, "{want:?} spells another kind");
         }
         assert!(
             matches!(
@@ -4561,6 +4598,43 @@ mod tests {
                 Err(StoreConfigError::UnknownBackend { .. })
             ),
             "an unlisted spelling must refuse as unknown"
+        );
+    }
+
+    /// Prove the refusal: every backend that opens `IPE_WEB_STORE_PATH`
+    /// refuses startup while it is unset or empty (the emitted entry passes
+    /// both as `""`) and names the variable, instead of a `file` store whose
+    /// every checkpoint fails or a `redis` store dialling a default host;
+    /// `memory` needs no path.
+    #[cfg(feature = "web")]
+    #[tokio::test]
+    async fn choose_store_refuses_a_persistent_backend_without_a_path() {
+        for kind in ["file", "sqlite", "postgres", "redis"] {
+            let refused = choose_store::<i32, ()>(kind, "", Duration::from_secs(60), TEST_TAG)
+                .await
+                .err();
+            if let Some(StoreConfigError::FeatureAbsent { backend, .. }) = refused {
+                assert_eq!(backend, kind);
+                continue;
+            }
+            assert_eq!(
+                refused,
+                Some(StoreConfigError::PathMissing { backend: kind }),
+                "{kind}"
+            );
+            let msg = refused
+                .as_ref()
+                .map(crate::system::refusal_text)
+                .unwrap_or_default();
+            assert!(
+                msg.contains(&format!("IPE_WEB_STORE={kind} needs IPE_WEB_STORE_PATH")),
+                "{msg}"
+            );
+        }
+        assert!(
+            choose_store::<i32, ()>("memory", "", Duration::from_secs(60), TEST_TAG)
+                .await
+                .is_ok()
         );
     }
 
