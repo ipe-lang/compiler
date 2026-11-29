@@ -1624,7 +1624,7 @@ impl StoreOpenError {
     /// fallback to memory.
     const fn is_policy_refusal(&self) -> bool {
         #[cfg(feature = "db")]
-        use crate::db::{DbConnectError, EngineVersionError};
+        use crate::db::{DbConnectError, EngineVersionError, OwnedPoolRefusal};
         #[cfg(feature = "db")]
         use crate::ssrf::SsrfRefusal;
         match self {
@@ -1661,7 +1661,11 @@ impl StoreOpenError {
                 DbConnectError::InvalidLocation(_) => true,
                 // A pool the shutdown could not own was closed: memory would
                 // only hide the ceiling it reached.
-                DbConnectError::Unowned(_) => true,
+                DbConnectError::Unowned(
+                    OwnedPoolRefusal::Full { .. }
+                    | OwnedPoolRefusal::Unavailable
+                    | OwnedPoolRefusal::Stopped,
+                ) => true,
                 DbConnectError::Unreachable(_) | DbConnectError::VersionUnreadable(_) => false,
             },
             #[cfg(feature = "db")]

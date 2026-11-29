@@ -120,6 +120,23 @@ fn is_redis_dial(name: &str) -> bool {
     opener || name == "ConnectionManager"
 }
 
+/// The crate whose client types dial.
+const REDIS_CRATE: &str = "redis";
+
+/// The `redis` client types: a value of one is itself a dial, since the sync
+/// `ConnectionLike` it implements opens a connection for every command run on
+/// it (`cmd.query(&mut client)`, `client.set(..)`), with no opener named.
+const REDIS_CLIENT_TYPES: [&str; 3] = ["Client", "ClusterClient", "SentinelClient"];
+
+/// Whether `names`, a path as written (a leading `::` dropped), names a
+/// `redis` client type: rooted at the crate and passing through one.
+fn is_redis_client_path(names: &[String]) -> bool {
+    names.first().is_some_and(|root| root == REDIS_CRATE)
+        && names
+            .iter()
+            .any(|n| REDIS_CLIENT_TYPES.contains(&n.as_str()))
+}
+
 /// Keywords after which an identifier is the name being defined.
 const DEFINING_KEYWORDS: [&str; 9] = [
     "fn", "struct", "enum", "union", "type", "trait", "mod", "static", "const",
@@ -335,6 +352,18 @@ enum DialKind {
     PoolOptions,
     /// A `redis` client connection opener (see [`is_redis_dial`]).
     Redis,
+    /// A `redis` client type named (see [`REDIS_CLIENT_TYPES`]).
+    RedisClient,
+}
+
+impl DialKind {
+    /// Whether the dial is a `redis` one, held to the Redis gate rule.
+    const fn is_redis(self) -> bool {
+        match self {
+            Self::Redis | Self::RedisClient => true,
+            Self::Sqlx | Self::PoolOptions => false,
+        }
+    }
 }
 
 /// One dial or pool opener in production code.
@@ -604,12 +633,21 @@ impl Scan {
     /// [`VETTED_HOST_FN`] definition.
     fn scan_tokens(&mut self, tokens: TokenStream) {
         let mut defining: Option<String> = None;
+        // Whether the tokens so far continue a path rooted at the `redis` crate.
+        let mut redis_path = false;
         for tree in tokens {
             let mut keyword = None;
+            let in_redis_path = redis_path;
+            redis_path = false;
             match tree {
                 TokenTree::Group(group) => self.scan_tokens(group.stream()),
                 TokenTree::Ident(id) => {
                     let name = name_of(&id);
+                    redis_path = in_redis_path || name == REDIS_CRATE;
+                    if in_redis_path && REDIS_CLIENT_TYPES.contains(&name.as_str()) {
+                        let path = format!("{REDIS_CRATE}::..::{name}");
+                        self.record_dial(name.clone(), path, DialKind::RedisClient, false, None);
+                    }
                     if let Some(kw) = defining.as_deref() {
                         if kw == "fn" {
                             self.record_fn_def(&name);
@@ -635,15 +673,25 @@ impl Scan {
                         keyword = Some(name);
                     }
                 }
-                TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+                TokenTree::Punct(punct) => redis_path = in_redis_path && punct.as_char() == ':',
+                TokenTree::Literal(_) => {}
             }
             defining = keyword;
         }
     }
 
-    /// Records a forgery when `tree` renames a guarded name or imports
-    /// `VettedPool` through any path but [`GATED_OWNER_PATHS`].
+    /// Records a forgery when `tree` renames a guarded name or the `redis`
+    /// crate, glob-imports the `redis` crate root, or imports `VettedPool`
+    /// through any path but [`GATED_OWNER_PATHS`]; and an import of a `redis`
+    /// client type as a [`DialKind::RedisClient`].
     fn scan_use(&mut self, tree: &UseTree, prefix: &mut Vec<String>) {
+        // The path below a leading `::`, which names the same external crate.
+        let rooted: Vec<String> = prefix
+            .iter()
+            .skip_while(|segment| segment.is_empty())
+            .cloned()
+            .collect();
+        let at_redis = rooted.first().is_some_and(|root| root == REDIS_CRATE);
         match tree {
             UseTree::Path(p) => {
                 prefix.push(name_of(&p.ident));
@@ -651,7 +699,12 @@ impl Scan {
                 prefix.pop();
             }
             UseTree::Name(n) => {
-                if name_of(&n.ident) == GATED_OWNER && !is_gated_owner_path(prefix) {
+                let imported = name_of(&n.ident);
+                if at_redis && REDIS_CLIENT_TYPES.contains(&imported.as_str()) {
+                    let path = format!("{}::{imported}", rooted.join("::"));
+                    self.record_dial(imported.clone(), path, DialKind::RedisClient, false, None);
+                }
+                if imported == GATED_OWNER && !is_gated_owner_path(prefix) {
                     self.forgeries.push(format!(
                         "{}: imports `{GATED_OWNER}` from `{}`, not `crate::{GATED_OWNER_MODULE}` \
                          or `super::{GATED_OWNER_MODULE}`",
@@ -662,9 +715,15 @@ impl Scan {
             }
             UseTree::Rename(r) => {
                 let (from, to) = (name_of(&r.ident), name_of(&r.rename));
-                if is_guarded_name(&from) || is_guarded_name(&to) {
+                let renames_redis = (rooted.is_empty() && from == REDIS_CRATE)
+                    || (rooted == [REDIS_CRATE] && from == "self");
+                if is_guarded_name(&from) || is_guarded_name(&to) || renames_redis {
                     self.forgeries
                         .push(format!("{}: renames `{from}` as `{to}`", self.scope));
+                }
+                if at_redis && REDIS_CLIENT_TYPES.contains(&from.as_str()) {
+                    let path = format!("{}::{from}", rooted.join("::"));
+                    self.record_dial(from, path, DialKind::RedisClient, false, None);
                 }
             }
             UseTree::Group(g) => {
@@ -672,7 +731,14 @@ impl Scan {
                     self.scan_use(item, prefix);
                 }
             }
-            UseTree::Glob(_) => {}
+            UseTree::Glob(_) => {
+                if rooted == [REDIS_CRATE] {
+                    self.forgeries.push(format!(
+                        "{}: glob-imports `{REDIS_CRATE}::*`, which hides its client types",
+                        self.scope
+                    ));
+                }
+            }
         }
     }
 }
@@ -706,6 +772,32 @@ impl<'ast> Visit<'ast> for Scan {
             }
         }
         visit::visit_item(self, item);
+    }
+
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        let names: Vec<String> = path.segments.iter().map(|s| name_of(&s.ident)).collect();
+        if is_redis_client_path(&names) {
+            let client = names
+                .iter()
+                .find(|n| REDIS_CLIENT_TYPES.contains(&n.as_str()))
+                .cloned()
+                .unwrap_or_default();
+            self.record_dial(client, names.join("::"), DialKind::RedisClient, false, None);
+        }
+        visit::visit_path(self, path);
+    }
+
+    fn visit_item_extern_crate(&mut self, item: &'ast syn::ItemExternCrate) {
+        if name_of(&item.ident) == REDIS_CRATE
+            && let Some((_, rename)) = &item.rename
+        {
+            self.forgeries.push(format!(
+                "{}: renames `{REDIS_CRATE}` as `{}`",
+                self.scope,
+                name_of(rename)
+            ));
+        }
+        visit::visit_item_extern_crate(self, item);
     }
 
     fn visit_item_use(&mut self, item: &'ast ItemUse) {
@@ -994,7 +1086,7 @@ fn raw_dial_violations(name: &str, scan: &Scan, allowed: &[AllowedDial]) -> Vec<
     let mut violations: Vec<String> = scan
         .dials
         .iter()
-        .filter(|d| d.kind != DialKind::Redis)
+        .filter(|d| !d.kind.is_redis())
         .filter(|d| !d.gated && !entries.iter().any(|a| a.admits(d)))
         .map(|d| format!("{name}: {}: raw dial `{}`", d.within, d.name))
         .collect();
@@ -1132,7 +1224,7 @@ fn db_gate_violations(name: &str, scan: &Scan) -> Vec<String> {
     for dial in scan
         .dials
         .iter()
-        .filter(|d| d.kind != DialKind::Redis)
+        .filter(|d| !d.kind.is_redis())
         .filter(|d| !d.gated && d.within != gate && !builds_options(d))
     {
         violations.push(format!(
@@ -1161,8 +1253,9 @@ fn db_dials_bypassing_the_gate(name: &str, src: &str) -> Vec<String> {
 
 /// Every Redis dial in `scan` made from anything but a gate-admitted target.
 ///
-/// A Redis dial is admitted only inside the inherent `VettedRedisUrl::dial` of
-/// `web/store.rs`, exactly once: its receiver's type proves the target passed
+/// A Redis dial, and any naming of a `redis` client type (a client is itself
+/// a dial), is admitted only inside the inherent `VettedRedisUrl::dial` of
+/// `web/store.rs`, one of each: its receiver's type proves the target passed
 /// the deny-private gate, because `web/store.rs` defines that type once, as a
 /// struct, and builds it only inside `RedisUrl::vetted_with`. Any other file
 /// that names or defines the type forges the proof.
@@ -1174,7 +1267,7 @@ fn redis_dial_violations(name: &str, scan: &Scan) -> Vec<String> {
     let mut violations: Vec<String> = scan
         .dials
         .iter()
-        .filter(|d| d.kind == DialKind::Redis && !admitted(d))
+        .filter(|d| d.kind.is_redis() && !admitted(d))
         .map(|d| {
             format!(
                 "{name}: {}: raw Redis dial `{}` outside {REDIS_GATE_OWNER}::{REDIS_GATE_FN}",
@@ -1189,16 +1282,18 @@ fn redis_dial_violations(name: &str, scan: &Scan) -> Vec<String> {
         ));
     }
     if home {
-        let dials = scan
-            .dials
-            .iter()
-            .filter(|d| d.kind == DialKind::Redis && admitted(d))
-            .count();
+        let held = |kind: DialKind| {
+            scan.dials
+                .iter()
+                .filter(|d| d.kind == kind && admitted(d))
+                .count()
+        };
+        let (clients, dials) = (held(DialKind::RedisClient), held(DialKind::Redis));
         let bodies = scan.fns.iter().filter(|f| **f == gate).count();
-        if dials != 1 || bodies != 1 {
+        if clients != 1 || dials != 1 || bodies != 1 {
             violations.push(format!(
-                "{name}: {bodies} {REDIS_GATE_OWNER}::{REDIS_GATE_FN} bodies holding {dials} \
-                 Redis dials; exactly one body holds exactly one"
+                "{name}: {bodies} {REDIS_GATE_OWNER}::{REDIS_GATE_FN} bodies holding {clients} \
+                 Redis clients and {dials} Redis dials; exactly one body holds exactly one of each"
             ));
         }
         if scan.redis_gate_defs != [true] {
@@ -2243,26 +2338,97 @@ fn the_redis_gate_shape_passes() {
 /// A Redis dial outside `VettedRedisUrl::dial`, in any syntactic form, is red.
 #[test]
 fn a_raw_redis_dial_outside_the_gate_is_refused() {
-    for dial in [
-        "redis::Client::open(url)?.get_multiplexed_async_connection().await?;",
-        "client.get_connection()?;",
-        "client.get_async_pubsub().await?;",
-        "client.create_multiplexed_tokio_connection().await?;",
-        "redis::Client::get_multiplexed_async_connection(&client).await?;",
-        "redis::aio::ConnectionManager::new(client).await?;",
-        "let _ = format!(\"{}\", { client.get_tokio_connection() });",
+    // A client built through `redis::Client` is named as well as its opener;
+    // a path naming an opener is that one dial.
+    for (dial, count) in [
+        (
+            "redis::Client::open(url)?.get_multiplexed_async_connection().await?;",
+            2,
+        ),
+        ("client.get_connection()?;", 1),
+        ("client.get_async_pubsub().await?;", 1),
+        ("client.create_multiplexed_tokio_connection().await?;", 1),
+        (
+            "redis::Client::get_multiplexed_async_connection(&client).await?;",
+            1,
+        ),
+        ("redis::aio::ConnectionManager::new(client).await?;", 1),
+        (
+            "let _ = format!(\"{}\", { client.get_tokio_connection() });",
+            1,
+        ),
     ] {
         let src = format!("{REDIS_GATE_FIXTURE}\nasync fn open(url: &str) {{ {dial} }}\n");
-        assert_violations(&redis_home_violations(&src), 1, "fn open: raw Redis dial");
+        assert_violations(
+            &redis_home_violations(&src),
+            count,
+            "fn open: raw Redis dial",
+        );
         assert_violations(
             &tree_violations(
                 "email.rs",
                 &format!("async fn open(url: &str) {{ {dial} }}"),
             ),
-            1,
+            count,
             "fn open: raw Redis dial",
         );
     }
+}
+
+/// A `redis` client is itself a dial: the sync `ConnectionLike` it implements
+/// opens a connection for each command run on it, naming no opener. Naming a
+/// client type outside `VettedRedisUrl::dial`, or hiding one behind a renamed
+/// or glob-imported crate, is red.
+#[test]
+fn a_redis_client_outside_the_gate_is_refused() {
+    for (item, count, needle) in [
+        (
+            "fn open(url: &str) { let _: () = redis::cmd(\"PING\").query(&mut redis::Client::open(url)?)?; }",
+            1,
+            "fn open: raw Redis dial `Client`",
+        ),
+        (
+            "fn open(url: &str) { let c = ::redis::Client::open(url)?; let _: () = c.set(\"k\", 1)?; }",
+            1,
+            "fn open: raw Redis dial `Client`",
+        ),
+        (
+            "fn open(c: redis::ClusterClient) {}",
+            1,
+            "fn open: raw Redis dial `ClusterClient`",
+        ),
+        (
+            "fn open(url: &str) { m!(redis::Client::open(url)); }",
+            1,
+            "fn open: raw Redis dial `Client`",
+        ),
+        ("type R = redis::Client;", 1, "raw Redis dial `Client`"),
+        ("use redis::Client;", 1, "raw Redis dial `Client`"),
+        ("use ::redis::{Client as C};", 1, "raw Redis dial `Client`"),
+        ("use redis::*;", 1, "glob-imports `redis::*`"),
+        ("use redis as r;", 1, "renames `redis` as `r`"),
+        ("use redis::{self as r};", 1, "renames `self` as `r`"),
+        ("extern crate redis as r;", 1, "renames `redis` as `r`"),
+    ] {
+        let src = format!("{REDIS_GATE_FIXTURE}\n{item}\n");
+        assert_violations(&redis_home_violations(&src), count, needle);
+        assert_violations(&tree_violations("email.rs", item), count, needle);
+    }
+}
+
+/// The gate's own body names one client and one opener; a second client in
+/// it is red, as is a gate body that names no client.
+#[test]
+fn the_redis_gate_names_exactly_one_client() {
+    let two_clients = REDIS_GATE_FIXTURE.replace(
+        "redis::Client::open(self.0)?",
+        "redis::Client::open(redis::Client::open(self.0)?.get_connection_info().clone())?",
+    );
+    assert_violations(
+        &redis_home_violations(&two_clients),
+        1,
+        "holding 2 Redis clients and 1 Redis dials",
+    );
 }
 
 /// The gate admits its one dial only in its home file and only once.
