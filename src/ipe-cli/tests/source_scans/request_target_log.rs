@@ -1,25 +1,44 @@
-//! Request-target log scan: no runtime function both reads a request target
-//! and writes a log or telemetry sink.
+//! Request-target log scan: no runtime function both reads request data and
+//! writes a log or telemetry sink, and a route label is built only where a
+//! route table registers its routes.
 //!
 //! A request-scoped record names its route through a `RouteLabel`, never the
-//! concrete target the request was asked under. This scan is the second
-//! boundary on that rule: over the runtime's production source, a function
-//! that calls a sink from the closed list [`SINKS`] (any `emit_runtime_log_*`
-//! variant, or a print macro of [`PRINT_MACROS`]) and also reads request data
-//! (`.uri()` or a `.uri` field, `.path_and_query()`, `request_path(..)`,
-//! `strict_url(..)`, `.headers()`, a `.path()`/`.query()` on a URI or a parsed
-//! strict URL, or a client-supplied field of a request binding) is refused,
-//! keyed by its file and name, unless [`EXCEPTIONS`] names it with its sink
-//! call count and its reason. The count is pinned, so an excepted function
-//! cannot gain a sink unreviewed. The scan is function-scoped, so an alias
-//! (`let p = uri.path();`) is caught with the read it aliases. Test-only code
-//! is not scanned.
+//! concrete target the request was asked under, and carries no header value,
+//! except the capped, scrubbed refused Host that `inbound_authority` logs.
+//! This scan is the second boundary on that rule, over the runtime's
+//! production source:
+//!
+//! - A function that calls a sink and also reads request data is refused,
+//!   unless [`EXCEPTIONS`] names it with its sink call count and its reason.
+//!   The count is pinned, so an excepted function cannot gain a sink
+//!   unreviewed. A sink is a call of [`SINKS`], any `emit_runtime_log_*`
+//!   variant, a macro of [`PRINT_MACROS`], a `stderr()`/`stdout()` handle, or
+//!   a name a `use … as` binds to one of these. A read is `.uri()` or a `.uri`
+//!   field, `.path_and_query()`, `request_path(..)`, `strict_url(..)`,
+//!   `.headers()` or a `.headers` field, a `.path()`/`.query()` on a URI or a
+//!   parsed strict URL, a client-supplied field of a request binding, or a
+//!   binding typed by [`REQUEST_TYPES`] or by an extractor of
+//!   [`GENERIC_EXTRACTORS`].
+//! - `RouteLabel`'s route constructors ([`LABEL_CTORS`]) are called only by
+//!   the functions [`LABEL_BUILDERS`] pins, each with its call count; every
+//!   constructor is crate-private, and `RouteLabel` gains no constructor and
+//!   no conversion unreviewed.
+//!
+//! A function is keyed by its file, inline modules, impl and name; a key that
+//! repeats in one file (two `cfg` variants of one function) takes an ordinal
+//! `#n`, so the facts of two functions never merge. The scan is
+//! function-scoped, so an alias (`let p = uri.path();`) is caught with the
+//! read it aliases. Test-only code is not scanned.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use proc_macro2::{Delimiter, TokenTree};
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
-use syn::{Expr, ImplItem, ImplItemFn, Item, ItemFn, Macro, Member, Token, TraitItem};
+use syn::{
+    Expr, ImplItem, ImplItemFn, Item, ItemFn, ItemImpl, ItemMod, ItemTrait, Macro, Member, Token,
+    TraitItem, TraitItemFn, Type, Visibility,
+};
 
 use crate::cfg_scan::{cfg_test_only, expr_attrs, impl_item_attrs, item_attrs, trait_item_attrs};
 use crate::source_tree::rust_sources;
@@ -41,11 +60,30 @@ const SINKS: &[&str] = &[
     "offer_span",
 ];
 
-/// The print macros, each a sink: stdout and stderr reach the operator's log.
-const PRINT_MACROS: &[&str] = &["eprintln", "eprint", "println", "print", "dbg"];
+/// The print and write macros, each a sink: stdout and stderr reach the
+/// operator's log, and a `write!` target may be either.
+const PRINT_MACROS: &[&str] = &[
+    "eprintln", "eprint", "println", "print", "dbg", "write", "writeln",
+];
+
+/// The process's standard streams; a call of either is a sink.
+const STD_HANDLES: &[&str] = &["stderr", "stdout"];
 
 /// Every `emit_runtime_log` variant is a sink, listed or not.
 const SINK_PREFIX: &str = "emit_runtime_log_";
+
+/// The free functions whose call reads the request target.
+const READ_FNS: &[&str] = &["request_path", "strict_url"];
+
+/// The method names whose call, in a macro body read token by token, reads
+/// the request target.
+const READ_CALLS: &[&str] = &[
+    "uri",
+    "path_and_query",
+    "request_path",
+    "strict_url",
+    "headers",
+];
 
 /// The client-supplied fields of a request binding: every `ServerRequest`
 /// field but the method.
@@ -59,6 +97,49 @@ const REQUEST_FIELDS: &[&str] = &[
     "remoteAddr",
 ];
 
+/// The types a binding of which holds request data, whatever its name.
+const REQUEST_TYPES: &[&str] = &["HeaderMap", "Parts", "TypedHeader", "OriginalUri"];
+
+/// The axum extractors that hold request data when they carry a type
+/// argument (`Path<T>`, `Query<T>`), named bare or under `axum::extract`; a
+/// bare `Path` is `std::path::Path`, and `sqlx::query::Query<…>` is no
+/// extractor.
+const GENERIC_EXTRACTORS: &[&str] = &["Path", "Query"];
+
+/// The leading path segments an extractor of [`GENERIC_EXTRACTORS`] may be
+/// named under.
+const EXTRACTOR_PREFIX: &[&str] = &["axum", "extract"];
+
+/// The type that names the route of a request-scoped record.
+const ROUTE_LABEL: &str = "RouteLabel";
+
+/// `RouteLabel`'s constructors from route-table data; their call sites are
+/// pinned by [`LABEL_BUILDERS`].
+const LABEL_CTORS: &[&str] = &["of_server", "of_web", "root", "mount"];
+
+/// Every function `RouteLabel` defines: [`LABEL_CTORS`] and the two fixed
+/// tokens.
+const LABEL_FNS: &[&str] = &[
+    "of_server",
+    "of_web",
+    "root",
+    "mount",
+    "unrouted",
+    "unlabeled",
+];
+
+/// The one trait `RouteLabel` implements by hand.
+const LABEL_TRAITS: &[&str] = &["Display"];
+
+/// Whether a `use … as` alias of `name` is resolved back to it.
+fn is_watched(name: &str) -> bool {
+    is_sink(name)
+        || PRINT_MACROS.contains(&name)
+        || STD_HANDLES.contains(&name)
+        || READ_FNS.contains(&name)
+        || name == ROUTE_LABEL
+}
+
 /// Whether `name` binds a request: `r`, or any name holding `req`
 /// (`req`, `request`, `ipe_req`, `web_req`).
 fn is_request_binding(name: &str) -> bool {
@@ -67,7 +148,7 @@ fn is_request_binding(name: &str) -> bool {
 
 /// A function that may both read request data and call a sink.
 struct Exception {
-    /// The function, keyed `file::fn`.
+    /// The function, keyed `file::[mod::][Impl::]fn`.
     key: &'static str,
     /// How many sink calls it holds, pinned.
     calls: usize,
@@ -77,6 +158,37 @@ struct Exception {
 
 /// The functions that may both read request data and call a sink.
 const EXCEPTIONS: &[Exception] = &[
+    Exception {
+        key: "inbound_authority.rs::served::Shared::log_refusal",
+        calls: 2,
+        reason: "logs the refused Host only capped and scrubbed, once per distinct \
+         host up to a bound; past it a count, never a name",
+    },
+    Exception {
+        key: "web/console.rs::token_blocked",
+        calls: 1,
+        reason: "reads the `Authorization` header only to admit a credential; its \
+         one record is a fixed reason string",
+    },
+    Exception {
+        key: "web/console.rs::ingest",
+        calls: 1,
+        reason: "reads the request head only for the ingest token and same-origin \
+         gate; the spans it records are the authenticated federation payload, \
+         never this request's target or headers",
+    },
+    Exception {
+        key: "web/mod.rs::build_web_router",
+        calls: 2,
+        reason: "its one request binding is the stream route's header map, handed \
+         unread to `sse_handler`; its two log lines are startup posture lines",
+    },
+    Exception {
+        key: "web/mod.rs::handlers::event_handler",
+        calls: 1,
+        reason: "reads the headers only for the session cookie; its one log line \
+         names a full or closed queue, never the request",
+    },
     Exception {
         key: "web/observability.rs::track",
         calls: 4,
@@ -91,13 +203,13 @@ const EXCEPTIONS: &[Exception] = &[
          are fixed reason strings",
     },
     Exception {
-        key: "web/mod.rs::serve_page",
+        key: "web/mod.rs::handlers::serve_page",
         calls: 1,
         reason: "reads the URI to answer a canonical redirect and browser-noise \
          paths; its one log line is a driver refusal that names no target",
     },
     Exception {
-        key: "web/mod.rs::sse_handler",
+        key: "web/mod.rs::handlers::sse_handler",
         calls: 3,
         reason: "reads the parsed query only to reconcile the stream's `?path=` \
          route; its metrics carry no labels and its one log line is a driver \
@@ -105,15 +217,56 @@ const EXCEPTIONS: &[Exception] = &[
     },
 ];
 
+/// A function that may build a `RouteLabel` from route-table data.
+struct LabelBuilder {
+    /// The function, keyed as an [`Exception`] is.
+    key: &'static str,
+    /// The constructor it calls.
+    ctor: &'static str,
+    /// How many times it calls it, pinned.
+    calls: usize,
+    /// Why its argument is route-table data, never request data.
+    reason: &'static str,
+}
+
+/// The functions that build a `RouteLabel` from route-table data.
+const LABEL_BUILDERS: &[LabelBuilder] = &[
+    LabelBuilder {
+        key: "server.rs::handler_endpoint",
+        ctor: "of_server",
+        calls: 1,
+        reason: "labels the endpoint by the pattern its route registers",
+    },
+    LabelBuilder {
+        key: "web/route.rs::Route::new",
+        ctor: "of_web",
+        calls: 1,
+        reason: "labels the route by the pattern the author registers",
+    },
+    LabelBuilder {
+        key: "web/mod.rs::RouteLookup::label",
+        ctor: "root",
+        calls: 1,
+        reason: "the fixed `/` of an app with no route table",
+    },
+    LabelBuilder {
+        key: "web/mod.rs::web_static_mount",
+        ctor: "mount",
+        calls: 1,
+        reason: "labels the static mount by its fixed base",
+    },
+];
+
 /// The key a sink call or read outside every fn is counted under.
 const OUTSIDE_FN: &str = "<outside every fn>";
 
-/// The sinks and target reads one function holds.
+/// The sinks, target reads and label constructions one function holds.
 #[derive(Default)]
 struct Facts {
     sinks: BTreeSet<String>,
     calls: usize,
     reads: BTreeSet<&'static str>,
+    labels: BTreeMap<String, usize>,
 }
 
 /// Whether `name` is a sink.
@@ -134,6 +287,11 @@ fn single_ident(expr: &Expr) -> Option<String> {
     }
 }
 
+/// Whether a binding named `name` holds a request URI or a parsed strict URL.
+fn is_uri_name(name: &str) -> bool {
+    name.starts_with("uri") || name.starts_with("strict")
+}
+
 /// Whether `expr` is a request URI: a `uri…` or `strict…` binding, a `.uri`
 /// field, or a `.uri()` call.
 fn is_uri(expr: &Expr) -> bool {
@@ -142,11 +300,12 @@ fn is_uri(expr: &Expr) -> bool {
         Expr::MethodCall(m) => m.method == "uri",
         Expr::Paren(inner) => is_uri(&inner.expr),
         Expr::Reference(inner) => is_uri(&inner.expr),
-        _ => single_ident(expr).is_some_and(|n| n.starts_with("uri") || n.starts_with("strict")),
+        _ => single_ident(expr).is_some_and(|n| is_uri_name(&n)),
     }
 }
 
-/// The request-target read `expr` itself is, if any.
+/// The request-target read `expr` itself is, if any; a read function's call
+/// is judged with its path ([`Scan::path_use`]).
 fn target_read(expr: &Expr) -> Option<&'static str> {
     match expr {
         Expr::MethodCall(m) if m.method == "uri" && m.args.is_empty() => Some("`.uri()`"),
@@ -158,16 +317,11 @@ fn target_read(expr: &Expr) -> Option<&'static str> {
         {
             Some("a URI `.path()`/`.query()`")
         }
-        Expr::Call(c) => match c.func.as_ref() {
-            Expr::Path(p) => match p.path.segments.last() {
-                Some(s) if s.ident == "request_path" => Some("`request_path()`"),
-                Some(s) if s.ident == "strict_url" => Some("`strict_url()`"),
-                _ => None,
-            },
-            _ => None,
-        },
         Expr::Field(f) if matches!(&f.member, Member::Named(n) if n == "uri") => {
             Some("a `.uri` field")
+        }
+        Expr::Field(f) if matches!(&f.member, Member::Named(n) if n == "headers") => {
+            Some("a `.headers` field")
         }
         Expr::Field(f)
             if matches!(&f.member, Member::Named(n) if REQUEST_FIELDS.iter().any(|x| n == x))
@@ -179,23 +333,90 @@ fn target_read(expr: &Expr) -> Option<&'static str> {
     }
 }
 
-/// The sink `expr` itself calls, if any.
-fn sink_call(expr: &Expr) -> Option<String> {
-    let name = match expr {
-        Expr::Call(c) => match c.func.as_ref() {
-            Expr::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
-            _ => None,
-        },
-        Expr::MethodCall(m) => Some(m.method.to_string()),
+/// The last identifier of the type `ty` names, under any reference or
+/// parentheses.
+fn type_head(ty: &Type) -> Option<String> {
+    match ty {
+        Type::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
+        Type::Reference(r) => type_head(&r.elem),
+        Type::Paren(p) => type_head(&p.elem),
+        Type::Group(g) => type_head(&g.elem),
         _ => None,
-    }?;
-    is_sink(&name).then_some(name)
+    }
 }
 
-/// Every function's sinks and target reads in one file's production syntax.
+/// Whether a binding of type `ty` holds request data: a type of
+/// [`REQUEST_TYPES`], or an extractor of [`GENERIC_EXTRACTORS`] with a type
+/// argument.
+fn is_request_type(ty: &Type) -> bool {
+    match ty {
+        Type::Path(p) => {
+            let mut segs = p.path.segments.iter().rev();
+            let Some(last) = segs.next() else {
+                return false;
+            };
+            let name = last.ident.to_string();
+            REQUEST_TYPES.contains(&name.as_str())
+                || (GENERIC_EXTRACTORS.contains(&name.as_str())
+                    && matches!(last.arguments, syn::PathArguments::AngleBracketed(_))
+                    && segs.all(|s| EXTRACTOR_PREFIX.iter().any(|x| s.ident == x)))
+        }
+        Type::Reference(r) => is_request_type(&r.elem),
+        Type::Paren(p) => is_request_type(&p.elem),
+        Type::Group(g) => is_request_type(&g.elem),
+        _ => false,
+    }
+}
+
+/// The names a file binds under `use … as` to a watched name, and the type
+/// aliases of `RouteLabel`, each mapped to the name it stands for.
+#[derive(Default)]
+struct Aliases(BTreeMap<String, String>);
+
+impl Aliases {
+    /// The watched name `name` stands for, or `name` itself.
+    fn canon(&self, name: &str) -> String {
+        self.0.get(name).cloned().unwrap_or_else(|| name.to_owned())
+    }
+
+    /// Every alias `file` declares, anywhere in it.
+    fn of(file: &syn::File) -> Self {
+        let mut aliases = Self::default();
+        aliases.visit_file(file);
+        aliases
+    }
+}
+
+impl<'ast> Visit<'ast> for Aliases {
+    fn visit_use_rename(&mut self, rename: &'ast syn::UseRename) {
+        let original = rename.ident.to_string();
+        if is_watched(&original) {
+            self.0.insert(rename.rename.to_string(), original);
+        }
+    }
+
+    fn visit_item_type(&mut self, item: &'ast syn::ItemType) {
+        if type_head(&item.ty).is_some_and(|head| head == ROUTE_LABEL) {
+            self.0
+                .insert(item.ident.to_string(), ROUTE_LABEL.to_owned());
+        }
+        visit::visit_item_type(self, item);
+    }
+}
+
+/// Every function's sinks, target reads and label constructions in one
+/// file's production syntax.
 #[derive(Default)]
 struct Scan {
+    aliases: Aliases,
+    /// The enclosing modules, impls and functions, by name.
+    scopes: Vec<String>,
+    /// The enclosing impls' self types.
+    impls: Vec<String>,
+    /// The enclosing functions' unique keys.
     fns: Vec<String>,
+    /// How many functions took each scope path so far.
+    seen: BTreeMap<String, usize>,
     facts: BTreeMap<String, Facts>,
 }
 
@@ -216,29 +437,138 @@ impl Scan {
         here.sinks.insert(name);
     }
 
+    /// One call of the `RouteLabel` constructor `ctor` in the current function.
+    fn label(&mut self, ctor: String) {
+        *self.here().labels.entry(ctor).or_default() += 1;
+    }
+
+    /// Enter the function `name`: its key is its scope path, with an ordinal
+    /// when that path was already taken in this file.
+    fn enter_fn(&mut self, name: String) {
+        self.scopes.push(name);
+        let base = self.scopes.join("::");
+        let taken = self.seen.entry(base.clone()).or_default();
+        *taken += 1;
+        let key = if *taken == 1 {
+            base
+        } else {
+            format!("{base}#{taken}")
+        };
+        self.fns.push(key);
+    }
+
+    fn leave_fn(&mut self) {
+        self.fns.pop();
+        self.scopes.pop();
+    }
+
+    /// Whether the qualifier `name` names `RouteLabel`, through an alias or
+    /// as `Self` inside `RouteLabel`'s own impl.
+    fn names_route_label(&self, name: &str) -> bool {
+        self.aliases.canon(name) == ROUTE_LABEL
+            || (name == "Self" && self.impls.last().is_some_and(|i| i == ROUTE_LABEL))
+    }
+
+    /// A path in expression position: `called` when it is a call's callee.
+    fn path_use(&mut self, path: &syn::ExprPath, called: bool) {
+        let mut segs = path.path.segments.iter().rev();
+        let Some(last) = segs.next() else { return };
+        let name = self.aliases.canon(&last.ident.to_string());
+        if is_sink(&name) || (called && STD_HANDLES.contains(&name.as_str())) {
+            self.sink(name.clone());
+        }
+        if called && READ_FNS.contains(&name.as_str()) {
+            self.here().reads.insert("a request-target read function");
+        }
+        let qualifier = path
+            .qself
+            .as_ref()
+            .and_then(|q| type_head(&q.ty))
+            .or_else(|| segs.next().map(|s| s.ident.to_string()));
+        if LABEL_CTORS.contains(&name.as_str())
+            && qualifier.is_some_and(|q| self.names_route_label(&q))
+        {
+            self.label(name);
+        }
+    }
+
+    /// The sinks a macro body's top-level tokens call: a sink or standard
+    /// stream followed by `(`, or a print macro followed by `!`.
+    fn token_sinks(&self, trees: &[TokenTree]) -> Vec<String> {
+        let mut sinks = Vec::new();
+        for pair in trees.windows(2) {
+            if let [name, group] = pair
+                && let Some(name) = token_ident(&self.aliases, name)
+                && is_paren(group)
+                && (is_sink(&name) || STD_HANDLES.contains(&name.as_str()))
+            {
+                sinks.push(name);
+            }
+        }
+        for triple in trees.windows(3) {
+            if let [name, bang, TokenTree::Group(_)] = triple
+                && let Some(name) = token_ident(&self.aliases, name)
+                && PRINT_MACROS.contains(&name.as_str())
+                && is_punct(bang, '!')
+            {
+                sinks.push(format!("{name}!"));
+            }
+        }
+        sinks
+    }
+
+    /// Whether a macro body's top-level tokens read request data: a read
+    /// call, a `.headers` field, or a `.path()`/`.query()` on a URI binding.
+    fn token_reads(&self, trees: &[TokenTree]) -> bool {
+        let ident = |tree: &TokenTree| token_ident(&self.aliases, tree);
+        let call = trees.windows(2).any(|pair| {
+            matches!(pair, [name, group]
+                if is_paren(group)
+                    && ident(name).is_some_and(|n| READ_CALLS.contains(&n.as_str())))
+        });
+        let field = trees.windows(2).any(|pair| {
+            matches!(pair, [dot, name]
+                if is_punct(dot, '.') && ident(name).is_some_and(|n| n == "headers"))
+        });
+        let uri = trees.windows(4).any(|quad| {
+            matches!(quad, [base, dot, method, group]
+                if is_punct(dot, '.')
+                    && is_paren(group)
+                    && ident(base).is_some_and(|b| is_uri_name(&b))
+                    && ident(method).is_some_and(|m| m == "path" || m == "query"))
+        });
+        call || field || uri
+    }
+
+    /// The `RouteLabel` constructors a macro body's top-level tokens call.
+    fn token_labels(&self, trees: &[TokenTree]) -> Vec<String> {
+        let mut labels = Vec::new();
+        for five in trees.windows(5) {
+            if let [ty, colon, colon2, ctor, group] = five
+                && token_ident(&self.aliases, ty).is_some_and(|t| self.names_route_label(&t))
+                && is_punct(colon, ':')
+                && is_punct(colon2, ':')
+                && is_paren(group)
+                && let Some(ctor) = token_ident(&self.aliases, ctor)
+                && LABEL_CTORS.contains(&ctor.as_str())
+            {
+                labels.push(ctor);
+            }
+        }
+        labels
+    }
+
     /// A macro body that does not parse as expressions, read token by token.
     fn scan_tokens(&mut self, tokens: proc_macro2::TokenStream) {
-        use proc_macro2::{Delimiter, TokenTree};
         let trees: Vec<TokenTree> = tokens.into_iter().collect();
-        for pair in trees.windows(2) {
-            if let [TokenTree::Ident(name), TokenTree::Group(g)] = pair
-                && g.delimiter() == Delimiter::Parenthesis
-            {
-                let name = name.to_string();
-                if is_sink(&name) {
-                    self.sink(name);
-                } else if [
-                    "uri",
-                    "path_and_query",
-                    "request_path",
-                    "strict_url",
-                    "headers",
-                ]
-                .contains(&name.as_str())
-                {
-                    self.here().reads.insert("a target read in a macro body");
-                }
-            }
+        for name in self.token_sinks(&trees) {
+            self.sink(name);
+        }
+        if self.token_reads(&trees) {
+            self.here().reads.insert("a target read in a macro body");
+        }
+        for ctor in self.token_labels(&trees) {
+            self.label(ctor);
         }
         for tree in trees {
             if let TokenTree::Group(group) = tree {
@@ -248,6 +578,24 @@ impl Scan {
     }
 }
 
+/// The identifier `tree` is, resolved through `aliases`.
+fn token_ident(aliases: &Aliases, tree: &TokenTree) -> Option<String> {
+    match tree {
+        TokenTree::Ident(i) => Some(aliases.canon(&i.to_string())),
+        _ => None,
+    }
+}
+
+/// Whether `tree` is the punctuation `c`.
+fn is_punct(tree: &TokenTree, c: char) -> bool {
+    matches!(tree, TokenTree::Punct(p) if p.as_char() == c)
+}
+
+/// Whether `tree` is a parenthesized group.
+fn is_paren(tree: &TokenTree) -> bool {
+    matches!(tree, TokenTree::Group(g) if g.delimiter() == Delimiter::Parenthesis)
+}
+
 impl<'ast> Visit<'ast> for Scan {
     fn visit_item(&mut self, item: &'ast Item) {
         if !cfg_test_only(item_attrs(item)) {
@@ -255,10 +603,39 @@ impl<'ast> Visit<'ast> for Scan {
         }
     }
 
+    fn visit_item_mod(&mut self, item: &'ast ItemMod) {
+        self.scopes.push(item.ident.to_string());
+        visit::visit_item_mod(self, item);
+        self.scopes.pop();
+    }
+
+    fn visit_item_impl(&mut self, item: &'ast ItemImpl) {
+        let self_ty = type_head(&item.self_ty).unwrap_or_else(|| "<impl>".to_owned());
+        let scope = item
+            .trait_
+            .as_ref()
+            .and_then(|(t, _)| t.segments.last())
+            .map_or_else(
+                || self_ty.clone(),
+                |t| format!("<{self_ty} as {}>", t.ident),
+            );
+        self.scopes.push(scope);
+        self.impls.push(self_ty);
+        visit::visit_item_impl(self, item);
+        self.impls.pop();
+        self.scopes.pop();
+    }
+
+    fn visit_item_trait(&mut self, item: &'ast ItemTrait) {
+        self.scopes.push(item.ident.to_string());
+        visit::visit_item_trait(self, item);
+        self.scopes.pop();
+    }
+
     fn visit_item_fn(&mut self, item: &'ast ItemFn) {
-        self.fns.push(item.sig.ident.to_string());
+        self.enter_fn(item.sig.ident.to_string());
         visit::visit_item_fn(self, item);
-        self.fns.pop();
+        self.leave_fn();
     }
 
     fn visit_impl_item(&mut self, item: &'ast ImplItem) {
@@ -268,15 +645,21 @@ impl<'ast> Visit<'ast> for Scan {
     }
 
     fn visit_impl_item_fn(&mut self, item: &'ast ImplItemFn) {
-        self.fns.push(item.sig.ident.to_string());
+        self.enter_fn(item.sig.ident.to_string());
         visit::visit_impl_item_fn(self, item);
-        self.fns.pop();
+        self.leave_fn();
     }
 
     fn visit_trait_item(&mut self, item: &'ast TraitItem) {
         if !cfg_test_only(trait_item_attrs(item)) {
             visit::visit_trait_item(self, item);
         }
+    }
+
+    fn visit_trait_item_fn(&mut self, item: &'ast TraitItemFn) {
+        self.enter_fn(item.sig.ident.to_string());
+        visit::visit_trait_item_fn(self, item);
+        self.leave_fn();
     }
 
     fn visit_arm(&mut self, arm: &'ast syn::Arm) {
@@ -302,12 +685,28 @@ impl<'ast> Visit<'ast> for Scan {
         }
     }
 
+    fn visit_pat_type(&mut self, pat: &'ast syn::PatType) {
+        if is_request_type(&pat.ty) {
+            self.here().reads.insert("a binding of a request type");
+        }
+        visit::visit_pat_type(self, pat);
+    }
+
     fn visit_expr(&mut self, expr: &'ast Expr) {
         if cfg_test_only(expr_attrs(expr)) {
             return;
         }
-        if let Some(sink) = sink_call(expr) {
-            self.sink(sink);
+        match expr {
+            Expr::Call(call) => {
+                if let Expr::Path(callee) = call.func.as_ref() {
+                    self.path_use(callee, true);
+                }
+            }
+            Expr::Path(path) => self.path_use(path, false),
+            Expr::MethodCall(m) if is_sink(&m.method.to_string()) => {
+                self.sink(m.method.to_string());
+            }
+            _ => {}
         }
         if let Some(read) = target_read(expr) {
             self.here().reads.insert(read);
@@ -315,10 +714,25 @@ impl<'ast> Visit<'ast> for Scan {
         visit::visit_expr(self, expr);
     }
 
+    /// A call's arguments; a path callee is judged once, as a call, by
+    /// [`Scan::visit_expr`].
+    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        if !matches!(call.func.as_ref(), Expr::Path(_)) {
+            self.visit_expr(&call.func);
+        }
+        for arg in &call.args {
+            self.visit_expr(arg);
+        }
+    }
+
     /// A macro body that parses as comma-separated expressions is scanned as
     /// such; any other body is scanned token by token.
     fn visit_macro(&mut self, mac: &'ast Macro) {
-        if let Some(name) = mac.path.segments.last().map(|s| s.ident.to_string())
+        if let Some(name) = mac
+            .path
+            .segments
+            .last()
+            .map(|s| self.aliases.canon(&s.ident.to_string()))
             && PRINT_MACROS.contains(&name.as_str())
         {
             self.sink(format!("{name}!"));
@@ -329,6 +743,22 @@ impl<'ast> Visit<'ast> for Scan {
         }
         visit::visit_macro(self, mac);
     }
+}
+
+/// The production facts of `src`, keyed by function.
+fn scan_file(name: &str, src: &str) -> BTreeMap<String, Facts> {
+    let parsed = syn::parse_file(src);
+    assert!(
+        parsed.is_ok(),
+        "{name}: does not parse as Rust, so it cannot be proven to log no request target: {:?}",
+        parsed.as_ref().err().map(ToString::to_string)
+    );
+    let mut scan = Scan::default();
+    if let Ok(file) = &parsed {
+        scan.aliases = Aliases::of(file);
+        scan.visit_file(file);
+    }
+    scan.facts
 }
 
 /// What one function that both reads request data and calls a sink holds.
@@ -342,24 +772,14 @@ struct Finding {
 /// The functions of `src` that both read request data and call a sink,
 /// keyed `name::fn`.
 fn logging_readers(name: &str, src: &str) -> BTreeMap<String, Finding> {
-    let parsed = syn::parse_file(src);
-    assert!(
-        parsed.is_ok(),
-        "{name}: does not parse as Rust, so it cannot be proven to log no request target: {:?}",
-        parsed.as_ref().err().map(ToString::to_string)
-    );
-    let mut scan = Scan::default();
-    if let Ok(file) = &parsed {
-        scan.visit_file(file);
-    }
-    scan.facts
+    scan_file(name, src)
         .into_iter()
         .filter(|(_, f)| !f.sinks.is_empty() && !f.reads.is_empty())
-        .map(|(fn_name, f)| {
+        .map(|(fn_key, f)| {
             let sinks: Vec<&str> = f.sinks.iter().map(String::as_str).collect();
             let reads: Vec<&str> = f.reads.iter().copied().collect();
             (
-                format!("{name}::{fn_name}"),
+                format!("{name}::{fn_key}"),
                 Finding {
                     calls: f.calls,
                     what: format!(
@@ -400,6 +820,130 @@ fn departures(found: &BTreeMap<String, Finding>, exceptions: &[Exception]) -> Ve
     out
 }
 
+/// A `RouteLabel` constructor call site: the function, keyed `name::fn`, and
+/// the constructor.
+type LabelSite = (String, String);
+
+/// The `RouteLabel` constructor calls of `src`, by call site.
+fn label_builds(name: &str, src: &str) -> BTreeMap<LabelSite, usize> {
+    scan_file(name, src)
+        .into_iter()
+        .flat_map(|(fn_key, f)| {
+            let key = format!("{name}::{fn_key}");
+            f.labels
+                .into_iter()
+                .map(move |(ctor, n)| ((key.clone(), ctor), n))
+        })
+        .collect()
+}
+
+/// Every way `found` departs from `builders`: an unlisted constructor call
+/// site, a pinned one whose count moved, or a pinned one that is gone.
+fn label_departures(found: &BTreeMap<LabelSite, usize>, builders: &[LabelBuilder]) -> Vec<String> {
+    let pinned: BTreeMap<LabelSite, usize> = builders
+        .iter()
+        .map(|b| ((b.key.to_owned(), b.ctor.to_owned()), b.calls))
+        .collect();
+    let mut out: Vec<String> = found
+        .iter()
+        .filter(|(site, n)| pinned.get(*site) != Some(*n))
+        .map(|((key, ctor), n)| {
+            format!(
+                "`{key}` calls `RouteLabel::{ctor}` {n} time(s), which no label builder \
+                 pins at that count; a route label comes only from a route table"
+            )
+        })
+        .collect();
+    for (key, ctor) in pinned.keys().filter(|site| !found.contains_key(*site)) {
+        out.push(format!(
+            "pinned builder `{key}` no longer calls `RouteLabel::{ctor}`"
+        ));
+    }
+    out
+}
+
+/// Every way the production items of `src` widen `RouteLabel`: a visible
+/// field, a public or unlisted function, or a hand-written trait impl other
+/// than [`LABEL_TRAITS`].
+fn label_surface(name: &str, src: &str) -> Vec<String> {
+    let parsed = syn::parse_file(src);
+    assert!(parsed.is_ok(), "{name}: does not parse as Rust");
+    let mut surface = LabelSurface {
+        file: name,
+        out: Vec::new(),
+    };
+    if let Ok(file) = &parsed {
+        surface.visit_file(file);
+    }
+    surface.out
+}
+
+/// The widenings [`label_surface`] reports.
+struct LabelSurface<'n> {
+    file: &'n str,
+    out: Vec<String>,
+}
+
+impl LabelSurface<'_> {
+    /// The widenings of `RouteLabel`'s inherent impl `item`.
+    fn inherent(&mut self, item: &ItemImpl) {
+        for member in &item.items {
+            let ImplItem::Fn(f) = member else { continue };
+            if cfg_test_only(&f.attrs) {
+                continue;
+            }
+            let fn_name = f.sig.ident.to_string();
+            if !LABEL_FNS.contains(&fn_name.as_str()) {
+                self.out.push(format!(
+                    "{}: `RouteLabel::{fn_name}` is a function no review admitted",
+                    self.file
+                ));
+            }
+            if matches!(f.vis, Visibility::Public(_)) {
+                self.out.push(format!(
+                    "{}: `RouteLabel::{fn_name}` is public; a route label is built only \
+                     inside the runtime",
+                    self.file
+                ));
+            }
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for LabelSurface<'_> {
+    fn visit_item(&mut self, item: &'ast Item) {
+        if !cfg_test_only(item_attrs(item)) {
+            visit::visit_item(self, item);
+        }
+    }
+
+    fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
+        if item.ident == ROUTE_LABEL
+            && item
+                .fields
+                .iter()
+                .any(|f| !matches!(f.vis, Visibility::Inherited))
+        {
+            self.out
+                .push(format!("{}: a `RouteLabel` field is visible", self.file));
+        }
+    }
+
+    fn visit_item_impl(&mut self, item: &'ast ItemImpl) {
+        if type_head(&item.self_ty).is_none_or(|head| head != ROUTE_LABEL) {
+            return;
+        }
+        match item.trait_.as_ref().and_then(|(t, _)| t.segments.last()) {
+            Some(t) if !LABEL_TRAITS.iter().any(|l| t.ident == l) => self.out.push(format!(
+                "{}: `impl {} for RouteLabel` is a conversion no review admitted",
+                self.file, t.ident
+            )),
+            Some(_) => {}
+            None => self.inherent(item),
+        }
+    }
+}
+
 /// The refused functions of a one-file fixture.
 fn fixture(src: &str) -> Vec<String> {
     logging_readers("fixture.rs", src).into_keys().collect()
@@ -436,11 +980,18 @@ fn every_listed_sink_beside_every_read_is_refused() {
             "req.uri()",
             "parts.uri.path_and_query()",
             "request_path(&req)",
+            "req.request_path()",
             "uri.query()",
+            "req.path",
             "req.query",
+            "req.body",
+            "req.params",
+            "req.remoteAddr",
             "ipe_req.path",
             "web_req.cookies",
             "r.headers",
+            "parts.headers",
+            "head.headers",
             "parts.uri",
             "strict_url(raw)",
             "strict.path()",
@@ -458,10 +1009,100 @@ fn every_listed_sink_beside_every_read_is_refused() {
 }
 
 #[test]
-fn a_print_macro_beside_a_read_is_refused() {
+fn a_binding_of_a_request_type_beside_a_sink_is_refused() {
+    for param in [
+        "headers: HeaderMap",
+        "h: &http::HeaderMap",
+        "parts: &Parts",
+        "TypedHeader(host): TypedHeader<Host>",
+        "OriginalUri(original): OriginalUri",
+        "Path(id): Path<String>",
+        "axum::extract::Query(q): axum::extract::Query<Params>",
+    ] {
+        let src = format!("fn handle({param}) {{ record_log(\"info\", \"fixed\"); }}");
+        assert_eq!(fixture(&src), ["fixture.rs::handle"], "`{param}`");
+    }
+}
+
+#[test]
+fn a_std_path_or_a_query_builder_binding_is_no_request_read() {
+    for param in [
+        "dir: &Path",
+        "dir: &std::path::Path",
+        "q: sqlx::query::Query<'q, DB, A>",
+    ] {
+        let src = format!("fn handle({param}) {{ record_log(\"io\", \"fixed\"); }}");
+        assert!(fixture(&src).is_empty(), "`{param}`");
+    }
+}
+
+#[test]
+fn a_print_or_write_macro_beside_a_read_is_refused() {
     for mac in PRINT_MACROS {
         let src = format!("fn handle(req: Request) {{ {mac}!(\"{{}}\", req.uri()); }}");
         assert_eq!(fixture(&src), ["fixture.rs::handle"], "`{mac}!`");
+    }
+    let src = r#"fn handle(req: Request, out: &mut W) { let _ = writeln!(out, "{}", req.uri()); }"#;
+    assert_eq!(fixture(src), ["fixture.rs::handle"]);
+}
+
+#[test]
+fn a_standard_stream_write_beside_a_read_is_refused() {
+    for stream in STD_HANDLES {
+        let src = format!(
+            "fn handle(req: Request) {{ let _ = std::io::{stream}().write_all(req.uri().path().as_bytes()); }}"
+        );
+        assert_eq!(fixture(&src), ["fixture.rs::handle"], "`{stream}()`");
+    }
+}
+
+#[test]
+fn a_command_stream_redirect_is_no_sink() {
+    let src = r#"fn spawn(req: Request) { cmd.stderr(Stdio::piped()); let _ = req.uri(); }"#;
+    assert!(fixture(src).is_empty());
+}
+
+#[test]
+fn a_sink_imported_under_an_alias_is_a_sink() {
+    for (import, call) in [
+        (
+            "use crate::system::emit_runtime_log as say;",
+            "say(\"http\", req.uri().path());",
+        ),
+        ("use std::eprintln as shout;", "shout!(\"{}\", req.uri());"),
+        (
+            "use std::io::stderr as err;",
+            "let _ = err().write_all(req.uri().path().as_bytes());",
+        ),
+        (
+            "use crate::telemetry::{metric_inc as count};",
+            "count(\"hits\", &[(\"p\", req.uri().path())], 1);",
+        ),
+    ] {
+        let src = format!("{import}\nfn handle(req: Request) {{ {call} }}");
+        assert_eq!(fixture(&src), ["fixture.rs::handle"], "`{import}`");
+    }
+}
+
+#[test]
+fn a_read_function_imported_under_an_alias_is_a_read() {
+    let src = r#"
+use crate::encoding::request_path as target;
+fn handle(r2: &Q) { let t = target(r2); record_log("info", &t); }
+"#;
+    assert_eq!(fixture(src), ["fixture.rs::handle"]);
+}
+
+#[test]
+fn a_uri_read_inside_an_unparsed_macro_body_is_seen() {
+    for read in [
+        "uri.path()",
+        "uri.query()",
+        "strict.query()",
+        "parts.headers",
+    ] {
+        let src = format!("fn handle(x: X) {{ m!(=> {read}); record_log(\"info\", \"fixed\"); }}");
+        assert_eq!(fixture(&src), ["fixture.rs::handle"], "`{read}`");
     }
 }
 
@@ -499,16 +1140,44 @@ fn track(req: Request) {
 }
 
 #[test]
+fn two_functions_of_one_name_keep_their_own_facts() {
+    let apart = r#"
+#[cfg(unix)]
+fn handle(req: Request) -> bool { req.uri().path() == "/" }
+#[cfg(windows)]
+fn handle() { record_log("info", "fixed"); }
+impl Reader { fn go(req: Request) -> bool { req.uri().path() == "/" } }
+impl Logger { fn go() { record_log("info", "fixed"); } }
+mod a { pub fn run(req: Request) -> bool { req.uri().path() == "/" } }
+mod b { pub fn run() { record_log("info", "fixed"); } }
+"#;
+    assert!(fixture(apart).is_empty(), "{:?}", fixture(apart));
+    let third = r#"
+fn handle(req: Request) -> bool { req.uri().path() == "/" }
+fn handle() { record_log("info", "fixed"); }
+fn handle(req: Request) { record_log("info", req.uri().path()); }
+"#;
+    assert_eq!(fixture(third), ["fixture.rs::handle#3"]);
+}
+
+#[test]
 fn every_exception_has_a_reason() {
     for e in EXCEPTIONS {
         assert!(!e.reason.trim().is_empty(), "`{}` has no reason", e.key);
+    }
+    for b in LABEL_BUILDERS {
+        assert!(!b.reason.trim().is_empty(), "`{}` has no reason", b.key);
     }
 }
 
 #[test]
 fn a_sink_inside_an_unparsed_macro_body_is_seen() {
-    let src = r#"fn handle(req: Request) { let p = req.uri(); m!(=> emit_runtime_log("x", p)); }"#;
-    assert_eq!(fixture(src), ["fixture.rs::handle"]);
+    for src in [
+        r#"fn handle(req: Request) { let p = req.uri(); m!(=> emit_runtime_log("x", p)); }"#,
+        r#"fn handle(req: Request) { let p = req.uri(); m!(=> eprintln!("{}", p)); }"#,
+    ] {
+        assert_eq!(fixture(src), ["fixture.rs::handle"], "{src}");
+    }
 }
 
 #[test]
@@ -528,9 +1197,11 @@ fn test_only_code_is_not_scanned() {
 #[cfg(test)]
 mod tests {
     fn fixture(req: Request) { record_log("info", req.uri().path()); }
+    fn label(req: Request) -> RouteLabel { RouteLabel::of_web(&parse(req.uri().path())) }
 }
 "#;
     assert!(fixture(src).is_empty());
+    assert!(label_builds("fixture.rs", src).is_empty());
 }
 
 #[test]
@@ -541,10 +1212,87 @@ fn a_stale_exception_is_red() {
         EXCEPTIONS.len(),
         "an exception that matches nothing is stale: {departed:?}"
     );
+    let departed = label_departures(&BTreeMap::new(), LABEL_BUILDERS);
+    assert_eq!(
+        departed.len(),
+        LABEL_BUILDERS.len(),
+        "a label builder that matches nothing is stale: {departed:?}"
+    );
 }
 
-/// Every listed sink is a function the runtime defines, so a renamed sink
-/// cannot slip off the list unnoticed.
+#[test]
+fn a_route_label_built_outside_a_route_table_is_red() {
+    for src in [
+        "fn stamp(req: Request) -> RouteLabel { RouteLabel::of_web(&RoutePattern::parse(req.uri().path()).ok()?) }",
+        "fn stamp(p: &ServerPattern) -> RouteLabel { crate::encoding::RouteLabel::of_server(p) }",
+        "use crate::encoding::RouteLabel as Named;\nfn stamp(b: &MountBase) -> Named { Named::mount(b) }",
+        "type Named = RouteLabel;\nfn stamp() -> Named { Named::root() }",
+        "fn stamp(ps: Vec<RoutePattern>) -> Vec<RouteLabel> { ps.iter().map(RouteLabel::of_web).collect() }",
+        "fn stamp(p: &RoutePattern) -> RouteLabel { <RouteLabel>::of_web(p) }",
+        "fn stamp(p: &RoutePattern) -> RouteLabel { <RouteLabel as Make>::of_web(p) }",
+        "fn stamp(p: &RoutePattern) { m!(=> RouteLabel::of_web(p)); }",
+        "impl RouteLabel { fn stamp(p: &RoutePattern) -> Self { Self::of_web(p) } }",
+    ] {
+        let found = label_builds("fixture.rs", src);
+        let sites: Vec<&str> = found
+            .keys()
+            .map(|(key, _)| key.rsplit("::").next().unwrap_or(key))
+            .collect();
+        assert_eq!(sites, ["stamp"], "{src}");
+        assert_eq!(label_departures(&found, &[]).len(), 1, "{src}");
+    }
+}
+
+#[test]
+fn a_pinned_label_builder_that_gains_a_call_is_red() {
+    let src = r#"
+fn handler_endpoint(p: &ServerPattern, q: &ServerPattern) {
+    let a = RouteLabel::of_server(p);
+    let b = RouteLabel::of_server(q);
+}
+"#;
+    let found = label_builds("fixture.rs", src);
+    let pinned = |calls| {
+        [LabelBuilder {
+            key: "fixture.rs::handler_endpoint",
+            ctor: "of_server",
+            calls,
+            reason: "fixture",
+        }]
+    };
+    assert!(label_departures(&found, &pinned(2)).is_empty());
+    assert_eq!(label_departures(&found, &pinned(1)).len(), 1);
+}
+
+#[test]
+fn another_type_constructor_of_a_shared_name_is_no_label_build() {
+    let src = r#"
+fn base() -> MountBase { MountBase::root() }
+fn mounted(b: &MountBase) -> Router { Router::mount(b) }
+impl Other { fn x() -> Self { Self::root() } }
+"#;
+    assert!(label_builds("fixture.rs", src).is_empty());
+}
+
+#[test]
+fn a_widened_route_label_is_red() {
+    for src in [
+        "impl RouteLabel { pub fn of_web(p: &RoutePattern) -> Self { make(p) } }",
+        "impl RouteLabel { pub(crate) fn of_text(t: &str) -> Self { make(t) } }",
+        "impl From<&str> for RouteLabel { fn from(t: &str) -> Self { make(t) } }",
+        "impl std::str::FromStr for RouteLabel { }",
+        "pub struct RouteLabel(pub Label);",
+    ] {
+        assert_eq!(label_surface("fixture.rs", src).len(), 1, "{src}");
+    }
+    let admitted = "pub struct RouteLabel(Label);\n\
+        impl RouteLabel { pub(crate) fn of_web(p: &RoutePattern) -> Self { make(p) } }\n\
+        impl std::fmt::Display for RouteLabel { }";
+    assert!(label_surface("fixture.rs", admitted).is_empty());
+}
+
+/// Every listed name is a function the runtime defines, so a renamed sink,
+/// read function or label constructor cannot slip off its list unnoticed.
 #[test]
 fn every_listed_sink_is_defined() {
     let root = e2e_support::manifest_dir!().join(RUNTIME_SRC);
@@ -557,10 +1305,10 @@ fn every_listed_sink_is_defined() {
             names.0
         })
         .collect();
-    for sink in SINKS {
+    for name in SINKS.iter().chain(READ_FNS).chain(LABEL_FNS) {
         assert!(
-            defined.contains(*sink),
-            "listed sink `{sink}` is defined nowhere in the runtime"
+            defined.contains(*name),
+            "listed `{name}` is defined nowhere in the runtime"
         );
     }
 }
@@ -581,20 +1329,25 @@ impl<'ast> Visit<'ast> for FnNames {
     }
 }
 
+/// The runtime's production source, checked to hold the files the scan pins.
+fn runtime_sources() -> Vec<(String, String)> {
+    let root = e2e_support::manifest_dir!().join(RUNTIME_SRC);
+    let sources = rust_sources(&root);
+    for pinned in ["web/observability.rs", "encoding.rs", "server.rs"] {
+        assert!(
+            sources.iter().any(|(name, _)| name == pinned),
+            "the source walk did not read {pinned}"
+        );
+    }
+    sources
+}
+
 /// No runtime function both reads a request target and calls a log or
 /// telemetry sink, except where [`EXCEPTIONS`] names it.
 #[test]
 fn runtime_logs_no_request_target() {
-    let root = e2e_support::manifest_dir!().join(RUNTIME_SRC);
-    let sources = rust_sources(&root);
-    assert!(
-        sources
-            .iter()
-            .any(|(name, _)| name == "web/observability.rs"),
-        "the source walk did not read web/observability.rs"
-    );
     let mut found = BTreeMap::new();
-    for (name, src) in &sources {
+    for (name, src) in &runtime_sources() {
         found.extend(logging_readers(name, src));
     }
     let departed = departures(&found, EXCEPTIONS);
@@ -602,6 +1355,24 @@ fn runtime_logs_no_request_target() {
         departed.is_empty(),
         "a request-scoped record names its route by its `RouteLabel`, never the \
          request target:\n{}",
+        departed.join("\n")
+    );
+}
+
+/// A `RouteLabel` is built only by the route-table functions
+/// [`LABEL_BUILDERS`] pins, through crate-private constructors.
+#[test]
+fn runtime_builds_route_labels_only_from_route_tables() {
+    let mut found = BTreeMap::new();
+    let mut departed = Vec::new();
+    for (name, src) in &runtime_sources() {
+        found.extend(label_builds(name, src));
+        departed.extend(label_surface(name, src));
+    }
+    departed.extend(label_departures(&found, LABEL_BUILDERS));
+    assert!(
+        departed.is_empty(),
+        "a route label comes only from a route table:\n{}",
         departed.join("\n")
     );
 }
