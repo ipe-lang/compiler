@@ -1086,8 +1086,7 @@ fn auth_db_error<E: crate::FromIpeError>(context: &str, e: &sqlx::Error) -> E {
 /// register/login/setRole so the schema is always available without users
 /// having to call a separate migration. The id-column DDL is per-driver
 /// — `db_auto_id_column()` returns the right fragment for sqlite
-/// (`INTEGER PRIMARY KEY AUTOINCREMENT`), mysql (`BIGINT NOT NULL
-/// AUTO_INCREMENT PRIMARY KEY`), or postgres (`BIGSERIAL PRIMARY KEY`).
+/// (`INTEGER PRIMARY KEY AUTOINCREMENT`) or postgres (`BIGSERIAL PRIMARY KEY`).
 async fn ensure_users_schema<E: crate::FromIpeError + Send>(conn: &Db) -> IpeResult<E, ()> {
     let schema = format!(
         "CREATE TABLE IF NOT EXISTS users (

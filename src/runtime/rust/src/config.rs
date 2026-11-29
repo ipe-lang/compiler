@@ -23,7 +23,7 @@ pub type DbPool = ();
 pub type DbRow = ();
 
 // Backend-portability helpers. In generated projects these are
-// REPLACED by Project.hs's per-driver impls (sqlite/mysql/postgres). The
+// REPLACED by the backend's per-driver impls (sqlite/postgres). The
 // standalone runtime crate (used by `cargo test`) defaults to sqlite shapes.
 #[cfg(feature = "db")]
 pub fn db_last_insert_id(res: &sqlx::sqlite::SqliteQueryResult) -> i64 {

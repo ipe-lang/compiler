@@ -264,7 +264,7 @@ pub(crate) fn connect_refusal<E: crate::FromIpeError>(
 //
 // `withTransaction` must run BEGIN, the entire body, and COMMIT/ROLLBACK on ONE
 // physical connection. A bare `pool.execute(BEGIN)` routes each statement to an
-// arbitrary free connection, so on a multi-connection pool (Postgres/MySQL
+// arbitrary free connection, so on a multi-connection pool (the Postgres
 // default, or `IPE_DB_MAX_CONNECTIONS > 1` on sqlite) the body's writes can
 // autocommit on a different connection that has no open transaction — a rollback
 // then silently fails to undo them.
@@ -283,12 +283,15 @@ pub(crate) fn connect_refusal<E: crate::FromIpeError>(
 // stealing scheduler moves a task across worker threads at every `.await`, so a
 // thread-local would lose the connection mid-body.
 
-/// The concrete sqlx database backend for this build (sqlite / postgres / mysql),
+/// The concrete sqlx database backend for this build (sqlite / postgres),
 /// derived from the configured `DbRow` so the helpers stay driver-agnostic.
 type DbDatabase = <DbRow as sqlx::Row>::Database;
 
 /// A driver whose engine is known at compile time.
-trait StaticEngine: sqlx::Database {
+///
+/// Every sqlx driver the runtime opens implements it, so a pool's engine is
+/// read from its type, never looked up by name.
+pub trait StaticEngine: sqlx::Database {
     /// The engine this driver speaks.
     const ENGINE: DbEngine;
 }
@@ -1341,7 +1344,7 @@ pub fn db_decode_optional<
 // `dbConn = Task.run (Db.connect ())` binding as a per-call function, so a user
 // who references it per request/session re-enters `db_connect` on every request.
 // sqlx's `Pool::connect` is EAGER (real I/O per call), so without a cache that
-// pattern (a) churns connections and, on Postgres/MySQL, (b) blows straight
+// pattern (a) churns connections and, on Postgres, (b) blows straight
 // through the server's `max_connections` cap — a resource-exhaustion / DoS vector
 // driven purely by unpredictable user code. The runtime MUST absorb that
 // (runtime-rust/AGENTS.md: consistent, secure, sound, efficient under any
@@ -1628,20 +1631,6 @@ pub enum DbEngine {
 }
 
 impl DbEngine {
-    /// The engine the sqlx driver `DB` speaks, from the driver's own
-    /// `Database::NAME`. An unrecognised driver is refused, never assumed.
-    fn for_driver<DB: sqlx::Database>() -> Result<Self, EngineVersionError> {
-        Self::from_driver_name(DB::NAME).ok_or(EngineVersionError::UnknownEngine)
-    }
-
-    fn from_driver_name(name: &str) -> Option<Self> {
-        match name {
-            "SQLite" => Some(Self::Sqlite),
-            "PostgreSQL" => Some(Self::Postgres),
-            _ => None,
-        }
-    }
-
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
@@ -2026,12 +2015,12 @@ impl From<crate::ssrf::RelayUnavailable> for DbConnectError {
 /// opens, before any other statement.
 async fn enforce_engine_floor_on<DB>(pool: &sqlx::Pool<DB>) -> Result<EngineVersion, DbConnectError>
 where
-    DB: sqlx::Database,
+    DB: StaticEngine,
     for<'c> &'c mut DB::Connection: sqlx::Executor<'c, Database = DB>,
     <DB as sqlx::Database>::Arguments: sqlx::IntoArguments<DB>,
     (String,): for<'r> sqlx::FromRow<'r, DB::Row>,
 {
-    let engine = DbEngine::for_driver::<DB>().map_err(DbConnectError::EngineRefused)?;
+    let engine = DB::ENGINE;
     let raw: String = sqlx::query_scalar::<DB, String>(engine.version_query())
         .fetch_one(pool)
         .await
@@ -2343,8 +2332,14 @@ impl DbUrl {
     /// and [`DbConnectError::UnverifiedTls`] for a PostgreSQL URL whose
     /// `sslmode` does not verify a server it dials beyond this host.
     pub fn parse(url: &str) -> Result<Self, DbConnectError> {
-        match url_scheme(url) {
-            None | Some("sqlite" | "file") => {
+        // A bare path names SQLite; a written scheme goes through the one
+        // scheme table.
+        let driver = url_scheme(url).map_or(
+            Some(crate::dsn::DsnDriver::Sqlite),
+            crate::dsn::DsnDriver::of_scheme,
+        );
+        match driver {
+            Some(crate::dsn::DsnDriver::Sqlite) => {
                 let options = url
                     .parse::<sqlx::sqlite::SqliteConnectOptions>()
                     .map_err(|_| DbConnectError::InvalidUrl)?
@@ -2352,8 +2347,8 @@ impl DbUrl {
                 let location = SqliteLocation::classify(url, &options)?;
                 Ok(Self::Sqlite(SqliteUrl { options, location }))
             }
-            Some("postgres" | "postgresql") => PostgresUrl::parse(url).map(Self::Postgres),
-            Some(_) => Err(DbConnectError::UnsupportedScheme),
+            Some(crate::dsn::DsnDriver::Postgres) => PostgresUrl::parse(url).map(Self::Postgres),
+            None => Err(DbConnectError::UnsupportedScheme),
         }
     }
 
@@ -2565,7 +2560,7 @@ type PinnedPgOptions = (
 ///
 /// [`VettedPool::connect`] obtains its options only through this trait, so
 /// which gate runs is decided by the driver type, never by reading the URL.
-pub trait GatedDial: sqlx::Database {
+pub trait GatedDial: StaticEngine {
     /// The options `url` makes the driver dial, admitted by the gate.
     ///
     /// A pinned dial that runs through a `PinnedRelay` leaves it in `relay`;
@@ -2652,7 +2647,7 @@ where
     ///
     /// [`DbConnectError`] when a gate refuses or the driver cannot connect.
     pub async fn connect(url: &DbUrl, max_connections: u32) -> Result<Self, DbConnectError> {
-        let engine = DbEngine::for_driver::<DB>().map_err(DbConnectError::EngineRefused)?;
+        let engine = DB::ENGINE;
         let mut relay = None;
         let options = DB::gated_connect_options(url, max_connections, &mut relay).await?;
         let pool = vetted_pool_options::<DB>(max_connections, SchemaCache::for_engine(engine))
@@ -3071,11 +3066,9 @@ pub trait OwnedPool: Send + Sync {
     fn close_lane(&self) -> CloseLane;
 }
 
-impl<DB: sqlx::Database> OwnedPool for sqlx::Pool<DB> {
-    /// A driver no [`DbEngine`] names closes one at a time, the lane that is
-    /// safe for any engine.
+impl<DB: StaticEngine> OwnedPool for sqlx::Pool<DB> {
     fn close_lane(&self) -> CloseLane {
-        DbEngine::for_driver::<DB>().map_or(CloseLane::OneAtATime, DbEngine::close_lane)
+        DB::ENGINE.close_lane()
     }
 
     fn close_owned(&self) -> PoolClose {
@@ -3302,7 +3295,7 @@ pub fn register_owned_pool(
 }
 
 /// Register `pool` under `role`; a refusal is logged and the pool stays usable.
-pub fn own_pool<DB: sqlx::Database>(role: PoolRole, pool: &sqlx::Pool<DB>) {
+pub fn own_pool<DB: StaticEngine>(role: PoolRole, pool: &sqlx::Pool<DB>) {
     if let Err(refused) = register_owned_pool(role, Box::new(pool.clone())) {
         crate::system::emit_runtime_log(
             "db",
@@ -4731,10 +4724,7 @@ impl DbLocation {
     const fn engine(&self) -> DbEngine {
         match &self.0 {
             LocationKind::File { .. } | LocationKind::Memory => DbEngine::Sqlite,
-            LocationKind::Dsn(dsn) => match dsn.driver() {
-                crate::dsn::DsnDriver::Sqlite => DbEngine::Sqlite,
-                crate::dsn::DsnDriver::Postgres => DbEngine::Postgres,
-            },
+            LocationKind::Dsn(dsn) => dsn.driver().engine(),
         }
     }
 
@@ -5910,7 +5900,7 @@ pub fn db_get_by_id_decode<
 ///
 /// **Nested `withTransaction`.** If a transaction connection is already active on
 /// this task (a nested call), we DO NOT acquire a second connection or issue a
-/// nested `BEGIN` (sqlite/MySQL would error; it would also deadlock on the
+/// nested `BEGIN` (sqlite would error; it would also deadlock on the
 /// `Mutex`). Instead the inner call runs the body directly on the already-held
 /// connection (flattened semantics — the inner block shares the outer
 /// transaction's atomicity; an inner `Err` does not roll back independently). A
@@ -12932,15 +12922,83 @@ mod tests {
         }
     }
 
+    /// Each linked driver's engine is its compile-time `StaticEngine::ENGINE`.
     #[test]
-    fn engine_for_build_resolves_the_linked_driver() {
-        assert_eq!(DbEngine::for_driver::<DbDatabase>(), Ok(DbEngine::Sqlite));
-        assert_eq!(
-            DbEngine::for_driver::<sqlx::Postgres>(),
-            Ok(DbEngine::Postgres)
-        );
-        assert_eq!(DbEngine::from_driver_name("MySQL"), None);
-        assert_eq!(DbEngine::from_driver_name(""), None);
+    fn static_engine_names_each_linked_driver() {
+        assert_eq!(<sqlx::Sqlite as StaticEngine>::ENGINE, DbEngine::Sqlite);
+        assert_eq!(<sqlx::Postgres as StaticEngine>::ENGINE, DbEngine::Postgres);
+        assert_eq!(KERNEL_ENGINE, <DbDatabase as StaticEngine>::ENGINE);
+    }
+
+    /// The engine `dsn_parse` gives `url`, or `None` when it refuses it.
+    fn dsn_engine(url: &str) -> Option<DbEngine> {
+        match crate::dsn::dsn_parse::<String>(url.to_owned()) {
+            crate::IpeResult::Ok(dsn) => Some(dsn.driver().engine()),
+            crate::IpeResult::Err(_) => None,
+        }
+    }
+
+    /// A URL the scheme table row `scheme` reads, which both parsers admit.
+    fn sample_url(scheme: &str) -> String {
+        match crate::dsn::DsnDriver::of_scheme(scheme) {
+            Some(crate::dsn::DsnDriver::Postgres) => format!("{scheme}://127.0.0.1/app"),
+            Some(crate::dsn::DsnDriver::Sqlite) | None => format!("{scheme}::memory:"),
+        }
+    }
+
+    /// Every scheme row parses through `dsn_parse` and `DbUrl::parse` to one
+    /// engine, and a scheme the table lacks is refused by both.
+    #[test]
+    fn scheme_table_is_the_one_decoder() {
+        for (scheme, driver) in crate::dsn::DB_URL_SCHEMES {
+            let url = sample_url(scheme);
+            assert_eq!(dsn_engine(&url), Some(driver.engine()), "{url:?}");
+            assert_eq!(
+                DbUrl::parse(&url).as_ref().map(DbUrl::engine).ok(),
+                Some(driver.engine()),
+                "{url:?}"
+            );
+        }
+        for url in [
+            "POSTGRES://h/d",
+            "SQLite:x",
+            "mysql://h/d",
+            "postgres+tls://h/d",
+        ] {
+            assert_eq!(dsn_engine(url), None, "dsn_parse admitted {url:?}");
+            assert_eq!(
+                DbUrl::parse(url).err(),
+                Some(DbConnectError::UnsupportedScheme),
+                "{url:?}"
+            );
+        }
+    }
+
+    /// `DsnDriver::engine` equals the engine `DbUrl::parse` gives each of the
+    /// driver's schemes, for every driver.
+    #[test]
+    fn dsn_driver_engine_is_exhaustive() {
+        for driver in [
+            crate::dsn::DsnDriver::Postgres,
+            crate::dsn::DsnDriver::Sqlite,
+        ] {
+            let schemes: Vec<&str> = crate::dsn::DB_URL_SCHEMES
+                .iter()
+                .filter(|(_, row)| *row == driver)
+                .map(|(scheme, _)| *scheme)
+                .collect();
+            assert!(!schemes.is_empty(), "{driver:?} has no scheme row");
+            for scheme in schemes {
+                assert_eq!(
+                    DbUrl::parse(&sample_url(scheme))
+                        .as_ref()
+                        .map(DbUrl::engine)
+                        .ok(),
+                    Some(driver.engine()),
+                    "{scheme}"
+                );
+            }
+        }
     }
 
     /// A floor refusal still names the required floor.

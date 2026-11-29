@@ -42,6 +42,38 @@ pub enum DsnDriver {
     Sqlite,
 }
 
+/// Every URL scheme a database URL may name, with the driver it selects.
+///
+/// The one scheme decoder: [`dsn_parse`] and `crate::db::DbUrl::parse` both
+/// read it through [`DsnDriver::of_scheme`]. Schemes match exactly
+/// (lower-case), as the drivers read them.
+pub(crate) const DB_URL_SCHEMES: [(&str, DsnDriver); 4] = [
+    ("postgres", DsnDriver::Postgres),
+    ("postgresql", DsnDriver::Postgres),
+    ("sqlite", DsnDriver::Sqlite),
+    ("file", DsnDriver::Sqlite),
+];
+
+impl DsnDriver {
+    /// The driver `scheme` selects, or `None` for any scheme the table lacks.
+    #[must_use]
+    pub fn of_scheme(scheme: &str) -> Option<Self> {
+        DB_URL_SCHEMES
+            .iter()
+            .find(|(written, _)| *written == scheme)
+            .map(|&(_, driver)| driver)
+    }
+
+    /// The engine this driver speaks.
+    #[must_use]
+    pub const fn engine(self) -> crate::db::DbEngine {
+        match self {
+            Self::Postgres => crate::db::DbEngine::Postgres,
+            Self::Sqlite => crate::db::DbEngine::Sqlite,
+        }
+    }
+}
+
 /// The transport-security posture: TLS with the server certificate verified.
 ///
 /// No inhabitant accepts an unverified peer or a cleartext transport, so a
@@ -570,16 +602,6 @@ pub(crate) fn names_network_or_device(name: &str) -> bool {
         || matches!(bytes, [a, b'?', b'?', d, ..] if separator(a) && separator(d))
 }
 
-/// True when `s` names the Postgres driver.
-fn driver_is_postgres(scheme: &str) -> bool {
-    matches!(scheme, "postgres" | "postgresql")
-}
-
-/// True when `s` names the Sqlite driver.
-fn driver_is_sqlite(scheme: &str) -> bool {
-    matches!(scheme, "sqlite" | "file")
-}
-
 /// Parse an `sslmode` token into a `TlsMode`, or a rejection.
 ///
 /// A mode that does not verify the server certificate is refused with the
@@ -656,12 +678,10 @@ pub fn dsn_parse<E: From<String> + FromLimitExceeded>(s: String) -> IpeResult<E,
         Err(_) => return reject(DsnReject::Unparseable),
     };
 
-    let scheme = parsed.scheme();
-    let driver = if driver_is_postgres(scheme) {
-        DsnDriver::Postgres
-    } else if driver_is_sqlite(scheme) {
-        DsnDriver::Sqlite
-    } else {
+    // The scheme as written, not as the URL parser lower-cases it, so a
+    // `Dsn` and a `DATABASE_URL` agree on every spelling.
+    let written_scheme = s.split_once(':').map_or("", |(scheme, _)| scheme);
+    let Some(driver) = DsnDriver::of_scheme(written_scheme) else {
         return reject(DsnReject::UnknownDriver);
     };
 
