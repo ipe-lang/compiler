@@ -34,7 +34,9 @@ JSON=0; [ "${1:-}" = "--json" ] && JSON=1
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRATCH_ROOT="${IPE_PERF_SCRATCH:-/mnt/ipe-scratch/perf}"
 mkdir -p "$SCRATCH_ROOT" 2>/dev/null || SCRATCH_ROOT="${TMPDIR:-/tmp}"
-WORK="$(mktemp -d "$SCRATCH_ROOT/ipe-perf.XXXXXX")"
+# An empty WORK would aim `pkill -f "$WORK"` at every process and the copy at /.
+WORK="$(mktemp -d "$SCRATCH_ROOT/ipe-perf.XXXXXX")" \
+  || { printf 'perf: could not create a scratch dir under %s\n' "$SCRATCH_ROOT" >&2; exit 2; }
 MAIN="$WORK/src/Main.ipe"
 
 PIDS=()

@@ -30,7 +30,7 @@ check() {
     fi
 }
 
-fixture_dir="$(mktemp -d)"
+fixture_dir="$(mktemp -d)" || exit 2
 trap 'rm -rf "$fixture_dir"' EXIT
 
 # ── helper unit cases ───────────────────────────────────────────────────────
@@ -168,6 +168,10 @@ refused "P17 control byte inside a comment" $'[toolchain]\nchannel = "1.98.1"\n#
 refused "P18 non-ASCII outside a comment" $'[toolchain]\nchannel = "1.98.1"\ntargets = ["\xc3\xa9"]'
 refused "P19 text after the header" $'[toolchain] x\nchannel = "1.98.1"'
 refused "P20 empty file" ''
+refused "P26 truncated UTF-8 in a comment" $'[toolchain]\nchannel = "1.98.1"\n# a \xe2\x80 b'
+refused "P26 overlong UTF-8 in a comment" $'[toolchain]\nchannel = "1.98.1" # \xc0\xaf'
+refused "P26 surrogate in a comment" $'[toolchain]\nchannel = "1.98.1"\n# \xed\xa0\x80'
+refused "P26 past U+10FFFF in a comment" $'[toolchain]\nchannel = "1.98.1"\n# \xf4\x90\x80\x80'
 d="$(make_repo -)"
 printf '[toolchain]\nchannel = "1.98.1"\n\0\n' > "$d/rust-toolchain.toml"
 refused_in "P21 NUL byte" "$d"
@@ -181,6 +185,32 @@ d="$(make_repo -)"
 printf '[toolchain]\nchannel = "1.98.1"\n' > "$d/real.toml"
 ln -s real.toml "$d/rust-toolchain.toml"
 refused_in "P24 symlinked toml" "$d"
+d="$(make_repo $'[toolchain]\nchannel = "1.98.1"')"
+printf '#%0300d\n' 0 >> "$d/rust-toolchain.toml"
+refused_in "P25 line longer than the line cap" "$d"
+
+# B: the read stays near-linear, so the largest file and the longest line the
+# caps admit answer fast, and a far larger file is turned back just as fast.
+bounded() { # bounded <desc> <file> <want rc>
+    local rc
+    # shellcheck disable=SC2016  # the inner shell expands its own arguments
+    timeout 10 bash -c 'source "$1" && read_pinned_channel "$2"' _ "$helper" "$2" >/dev/null 2>&1
+    rc=$?
+    check "$1: answers within 10s" "$rc" "$3"
+}
+b="$fixture_dir/bounded.toml"
+{ printf '[toolchain]\nchannel = "1.98.1"\n'; printf '%08100d' 0 | tr 0 '\n'; } > "$b"
+bounded "B1 blank lines up to the size cap" "$b" 0
+{ printf '[toolchain]\nchannel = "1.98.1"\n'; printf '%065400d' 0 | tr 0 '\n'; } > "$b"
+bounded "B2 blank lines past the size cap" "$b" 2
+{
+    printf '[toolchain]\nchannel = "1.98.1"\ntargets = [\n'
+    for _ in $(seq 1 31); do printf '"a",%.0s' $(seq 1 60); printf '\n'; done
+    printf ']\n'
+} > "$b"
+bounded "B3 array lines up to the line and size caps" "$b" 0
+{ printf '[toolchain]\nchannel = "1.98.1"\ntargets = ['; printf '"a",%.0s' $(seq 1 4000); printf ']\n'; } > "$b"
+bounded "B4 one array line past the caps" "$b" 2
 
 # Accepted shapes: the full TOML read agrees on each.
 accepted "G1 the checkout's shape" "$(cat "$repo_root/rust-toolchain.toml")" \
@@ -189,6 +219,7 @@ accepted "G2 literal-string channel" $'[toolchain]\nchannel = \'1.98.1\'' 1.98.1
 accepted "G3 CRLF line ends" $'[toolchain]\r\nchannel = "1.98.1"\r' 1.98.1
 accepted "G4 comments after header, value, elements" \
     $'# top \xe2\x80\x94 note\n[toolchain] # t\nchannel = "1.98.1" # c\ntargets = [ # open\n  "a", # one\n  \'b\',\n] # close' 1.98.1
+accepted "G6 four-byte UTF-8 in a comment" $'[toolchain]\nchannel = "1.98.1" # \xf0\x9f\x98\x80' 1.98.1
 accepted "G5 one-line array and string" \
     $'[toolchain]\ncomponents = ["clippy", "rustfmt"]\nprofile = "minimal"\nchannel = "1.98.1"' 1.98.1
 

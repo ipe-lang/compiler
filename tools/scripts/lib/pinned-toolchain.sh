@@ -16,8 +16,11 @@
 #
 # The reader accepts a closed subset of TOML, in which every accepted file
 # means what rustup reads it to mean, and refuses everything else:
-#   * a regular file (no symlink) of at most 64 KiB; no NUL or control byte
-#     other than tab; LF or CRLF line ends; non-ASCII only inside a comment;
+#   * a regular file (no symlink) of at most 8 KiB, each line at most 256
+#     bytes (the caps bound the read's time: scanning one array line costs
+#     the square of its length); no NUL or control byte other than tab; LF or
+#     CRLF line ends; non-ASCII only inside a comment, and there well-formed
+#     UTF-8 (rustup refuses a file that is not);
 #   * no legacy `rust-toolchain` file beside it (rustup would prefer that one);
 #   * exactly one `[toolchain]` header, before any key; no other table header;
 #   * bare keys, each at most once; a value is a one-line string without
@@ -60,9 +63,14 @@ _pinned_toolchain_refuse() {
 # read_pinned_channel <rust-toolchain.toml>: prints the release channel.
 read_pinned_channel() {
   local LC_ALL=C path="$1" content="" line rest key n=0 header=0 channel=""
-  local in_array=0 expect=value seen=" " max=65536
+  local in_array=0 expect=value seen=" " max=8192 max_line=256
   local blank='[[:blank:]]*' tail='^[[:blank:]]*(#.*)?$'
-  local bad=$'*[\001-\010\013-\037\177]*'
+  local bad=$'*[\001-\010\013-\037\177]*' high=$'*[\x80-\xff]*'
+  # Well-formed UTF-8: no overlong form, no surrogate, nothing past U+10FFFF.
+  local utf8=$'^([\x01-\x7f]|[\xc2-\xdf][\x80-\xbf]|\xe0[\xa0-\xbf][\x80-\xbf]'
+  utf8+=$'|[\xe1-\xec\xee\xef][\x80-\xbf][\x80-\xbf]|\xed[\x80-\x9f][\x80-\xbf]'
+  utf8+=$'|\xf0[\x90-\xbf][\x80-\xbf][\x80-\xbf]|[\xf1-\xf3][\x80-\xbf][\x80-\xbf][\x80-\xbf]'
+  utf8+=$'|\xf4[\x80-\x8f][\x80-\xbf][\x80-\xbf])*$'
   local _pt_str _pt_rest
 
   if [[ -L $path || ! -f $path || ! -r $path ]]; then
@@ -81,17 +89,21 @@ read_pinned_channel() {
     return 2
   fi
 
-  while [[ -n $content ]]; do
+  # One pass over the lines: cutting each line off the front of `content`
+  # would copy the rest every time, quadratic in the file size.
+  while IFS= read -r line || [[ -n $line ]]; do
     n=$((n + 1))
-    if [[ $content == *$'\n'* ]]; then
-      line="${content%%$'\n'*}"; content="${content#*$'\n'}"
-    else
-      line="$content"; content=""
-    fi
     line="${line%$'\r'}"
+    if (( ${#line} > max_line )); then
+      _pinned_toolchain_refuse "$path" "line $n: longer than $max_line bytes"; return 2
+    fi
     # shellcheck disable=SC2053  # $bad is a glob on purpose
     if [[ $line == $bad ]]; then
       _pinned_toolchain_refuse "$path" "line $n: control byte"; return 2
+    fi
+    # shellcheck disable=SC2053  # $high is a glob on purpose
+    if [[ $line == $high && ! $line =~ $utf8 ]]; then
+      _pinned_toolchain_refuse "$path" "line $n: not well-formed UTF-8"; return 2
     fi
 
     if (( in_array )); then
@@ -157,7 +169,7 @@ read_pinned_channel() {
         _pinned_toolchain_refuse "$path" "line $n: malformed array"; return 2
       fi
     done
-  done
+  done < <(printf '%s' "$content")
 
   if (( in_array )); then _pinned_toolchain_refuse "$path" "unterminated array"; return 2; fi
   if (( ! header )); then _pinned_toolchain_refuse "$path" "no [toolchain] table"; return 2; fi

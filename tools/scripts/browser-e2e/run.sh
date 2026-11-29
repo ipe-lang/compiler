@@ -58,10 +58,12 @@ IPE="${CARGO_TARGET_DIR:-$REPO_ROOT/target}/release/ipe"
 
 SERVER_PIDS=()
 OUT_DIRS=()
+# The `${a[@]+"${a[@]}"}` form: bash before 4.4 treats an empty array as unset
+# under `set -u`, and this runs on the earliest exit, before either is filled.
 cleanup() {
   local pid dir
-  for pid in "${SERVER_PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
-  for dir in "${OUT_DIRS[@]}"; do rm -rf "$dir"; done
+  for pid in ${SERVER_PIDS[@]+"${SERVER_PIDS[@]}"}; do kill "$pid" 2>/dev/null || true; done
+  for dir in ${OUT_DIRS[@]+"${OUT_DIRS[@]}"}; do rm -rf "$dir"; done
 }
 trap cleanup EXIT
 

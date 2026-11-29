@@ -31,7 +31,7 @@ check() {
     fi
 }
 
-fixture_dir="$(mktemp -d)"
+fixture_dir="$(mktemp -d)" || exit 2
 trap 'rm -rf "$fixture_dir"' EXIT
 
 t=tmp
@@ -97,6 +97,91 @@ while IFS= read -r f; do
 done < <(shell_scope)
 [ "$scanned" -gt 0 ] || check "shared tmp: scope covered files" 0 "> 0"
 
+# Unchecked scratch: a failed `mktemp` leaves its variable empty, and an empty
+# scratch path turns `cd "$dir"` into a no-op and `pkill -f "$dir"` into a
+# match on every process. An assignment from `mktemp` is checked: by `||` on
+# its line or the continuation line, or by a top-level `set -e` in a file
+# that has one. `local`/`export`/`declare`/`readonly` mask the status, so an
+# assignment under one of them is never checked.
+mktemp_assign='^[[:blank:]]*((local|export|declare|readonly|typeset)([[:blank:]]+-[A-Za-z]+)*[[:blank:]]+)?[A-Za-z_][A-Za-z0-9_]*="?\$\(mktemp([[:blank:]]|\))'
+# scan_mktemp_checked <repo-relative path> <file>: one refusal line per
+# unchecked assignment.
+scan_mktemp_checked() {
+    local rel="$1" f="$2" line code n=0 errexit=0 pending=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        [[ "$line" =~ ^set[[:blank:]]+(-[A-Za-z]*e|-o[[:blank:]]+errexit) ]] && errexit=1
+    done < "$f"
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        if [ "$pending" != 0 ]; then
+            [[ "$line" =~ ^[[:blank:]]*\|\| ]] \
+                || printf '%s:%s: mktemp result unchecked\n' "$rel" "$pending"
+            pending=0
+            continue
+        fi
+        [[ "$line" =~ $mktemp_assign ]] || continue
+        if [ -n "${BASH_REMATCH[1]}" ]; then
+            printf '%s:%s: mktemp status masked by %s\n' "$rel" "$n" "${BASH_REMATCH[2]}"
+            continue
+        fi
+        code="${line%%[[:space:]]#*}"
+        if [[ "$code" == *'||'* ]] || [ "$errexit" = 1 ]; then continue; fi
+        if [[ "$code" =~ \\[[:blank:]]*$ ]]; then pending="$n"; continue; fi
+        printf '%s:%s: mktemp result unchecked\n' "$rel" "$n"
+    done < "$f"
+    [ "$pending" = 0 ] || printf '%s:%s: mktemp result unchecked\n' "$rel" "$pending"
+}
+
+checked=0
+while IFS= read -r f; do
+    checked=$((checked + 1))
+    check "mktemp checked: $f" "$(scan_mktemp_checked "$f" "$repo_root/$f")" ""
+done < <(shell_scope)
+[ "$checked" -gt 0 ] || check "mktemp checked: scope covered files" 0 "> 0"
+
+# Exit handlers: a trap runs on the earliest exit, when an array it walks may
+# still be empty, and bash before 4.4 treats an empty array as unset under
+# `set -u` — the handler dies before it removes anything. Every array expansion
+# in a trap string or a trap-named function must be the guarded
+# `${a[@]+"${a[@]}"}`, `${a[@]:-…}` or a count `${#a[@]}`.
+array_bare='\$\{[A-Za-z_][A-Za-z0-9_]*\[[@*]\]\}'
+array_guarded='\$\{[A-Za-z_][A-Za-z0-9_]*\[[@*]\]\+"\$\{[A-Za-z_][A-Za-z0-9_]*\[[@*]\]\}"\}'
+# scan_handlers <repo-relative path> <file>: one refusal line per bare array
+# expansion inside an exit handler.
+scan_handlers() {
+    local rel="$1" f="$2" line code n=0 names=" " in_fn=0 trap_re fn_re
+    trap_re='^[[:blank:]]*trap[[:blank:]]+([A-Za-z_][A-Za-z0-9_]*)[[:blank:]]'
+    while IFS= read -r line || [ -n "$line" ]; do
+        [[ "$line" =~ $trap_re ]] && names+="${BASH_REMATCH[1]} "
+    done < "$f"
+    fn_re='^[[:blank:]]*(function[[:blank:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:blank:]]*\(\)'
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        [[ "$line" =~ ^[[:space:]]*# ]] && continue
+        if [[ "$line" =~ $fn_re ]] && [[ "$names" == *" ${BASH_REMATCH[2]} "* ]]; then
+            in_fn=1
+        fi
+        if [ "$in_fn" = 1 ] || [[ "$line" =~ ^[[:blank:]]*trap[[:blank:]] ]]; then
+            code="$line"
+            while [[ "$code" =~ $array_guarded ]]; do
+                code="${code/"${BASH_REMATCH[0]}"/ }"
+            done
+            if [[ "$code" =~ $array_bare ]]; then
+                printf '%s:%s: bare array expansion in an exit handler\n' "$rel" "$n"
+            fi
+        fi
+        # A handler body ends at the first `}` that closes a line.
+        if [ "$in_fn" = 1 ] && [[ "$line" =~ \}[[:blank:]]*(;[[:blank:]]*)?$ ]]; then in_fn=0; fi
+    done < "$f"
+}
+
+handlers=0
+while IFS= read -r f; do
+    handlers=$((handlers + 1))
+    check "exit handler arrays: $f" "$(scan_handlers "$f" "$repo_root/$f")" ""
+done < <(shell_scope)
+[ "$handlers" -gt 0 ] || check "exit handler arrays: scope covered files" 0 "> 0"
+
 # Fixtures run through the same scan_file.
 fixture() { # fixture <body> <repo-relative path> → scan output
     local f="$fixture_dir/fixture.sh"
@@ -136,6 +221,63 @@ scan_fixtures() {
     green "comment line" "# writes ${shared}x"
 }
 scan_fixtures
+
+handler_red() { # handler_red <desc> <body>
+    local f="$fixture_dir/handler.sh" got
+    printf '#!/usr/bin/env bash\n%s\n' "$2" > "$f"
+    got="$(scan_handlers fixture.sh "$f")"
+    case "$got" in *"bare array expansion in an exit handler"*) check "handler red refused: $1" refused refused ;;
+        *) check "handler red refused: $1" "${got:-accepted}" refused ;; esac
+}
+handler_green() { # handler_green <desc> <body>
+    local f="$fixture_dir/handler.sh"
+    printf '#!/usr/bin/env bash\n%s\n' "$2" > "$f"
+    check "handler green accepted: $1" "$(scan_handlers fixture.sh "$f")" ""
+}
+handler_fixtures() {
+    local n=$'\n'
+    handler_red "bare array in a cleanup function" \
+        "cleanup() {${n}  for p in \"${d}{PIDS[@]}\"; do kill \"${d}p\"; done${n}}${n}trap cleanup EXIT"
+    handler_red "bare array in a one-line handler" \
+        "stop() { rm -rf \"${d}{DIRS[@]}\"; }${n}trap stop EXIT INT"
+    handler_red "bare array in a trap string" "trap 'rm -rf \"${d}{DIRS[*]}\"' EXIT"
+    handler_red "guarded and bare on one line" \
+        "cleanup() {${n}  x ${d}{A[@]+\"${d}{A[@]}\"} \"${d}{B[@]}\"${n}}${n}trap cleanup EXIT"
+    handler_green "guarded array in a cleanup function" \
+        "cleanup() {${n}  for p in ${d}{PIDS[@]+\"${d}{PIDS[@]}\"}; do kill \"${d}p\"; done${n}}${n}trap cleanup EXIT"
+    handler_green "defaulted array and a count" \
+        "cleanup() {${n}  echo \"${d}{#P[@]}\"; for p in \"${d}{P[@]:-}\"; do :; done${n}}${n}trap cleanup EXIT"
+    handler_green "bare array outside any handler" \
+        "run() {${n}  x \"${d}{A[@]}\"${n}}${n}cleanup() { :; }${n}trap cleanup EXIT"
+}
+handler_fixtures
+
+checked_red() { # checked_red <desc> <body>
+    local f="$fixture_dir/checked.sh" got
+    printf '#!/usr/bin/env bash\n%s\n' "$2" > "$f"
+    got="$(scan_mktemp_checked fixture.sh "$f")"
+    case "$got" in *"mktemp result unchecked"* | *"mktemp status masked"*) check "mktemp red refused: $1" refused refused ;;
+        *) check "mktemp red refused: $1" "${got:-accepted}" refused ;; esac
+}
+checked_green() { # checked_green <desc> <body>
+    local f="$fixture_dir/checked.sh"
+    printf '#!/usr/bin/env bash\n%s\n' "$2" > "$f"
+    check "mktemp green accepted: $1" "$(scan_mktemp_checked fixture.sh "$f")" ""
+}
+mktemp_fixtures() {
+    local n=$'\n' m="${d}(mktemp -d)"
+    checked_red "no errexit, no check" "set -uo pipefail${n}w=\"$m\"${n}pkill -f \"${d}w\""
+    checked_red "errexit only inside a function" "f() {${n}  set -e${n}}${n}w=\"$m\""
+    checked_red "continuation without a check" "w=\"$m\" \\${n}  && echo ok"
+    checked_red "status masked by local" "set -e${n}f() {${n}  local w=\"$m\"${n}}"
+    checked_red "status masked by export" "set -e${n}export W=$m"
+    checked_red "check only in a trailing comment" "w=\"$m\" # || exit 2"
+    checked_green "checked on the line" "w=\"$m\" || exit 2"
+    checked_green "checked on the continuation line" "w=\"$m\" \\${n}  || { echo no >&2; exit 2; }"
+    checked_green "top-level errexit" "set -euo pipefail${n}w=\"$m\""
+    checked_green "errexit by name" "set -o errexit${n}w=$m"
+}
+mktemp_fixtures
 
 if [ "$fail" -ne 0 ]; then
     echo "test-shared-tmp-paths: FAILED" >&2
