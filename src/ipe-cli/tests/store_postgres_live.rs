@@ -4,10 +4,13 @@
 //! program reaches the server through `Db.connect`, which reads
 //! `DATABASE_URL`. It proves two things on the real engine:
 //!
-//! - an all-`TEXT` `Ipe.Db.Store` creates its table, inserts a row, and reads
-//!   the row back;
+//! - an all-`TEXT` `Ipe.Db.Store` creates its table, inserts a row through
+//!   `Store.insertReturning`, and reads the row back (`Store.insert` needs a
+//!   serial key, which a `TEXT`-key store lacks);
 //! - the auth schema creates: `Auth.register` then `Auth.login` agree on the
-//!   user's id.
+//!   user's id. This line is the live proof for the residuals spec's slice
+//!   R5a (one generated-key path): it stays red until the Postgres register
+//!   reads its key from a `RETURNING` row instead of a stub.
 //!
 //! The server comes from `IPE_TEST_PG_URL`. The `store-postgres` CI job starts
 //! one as a service container and asserts the variable is set before this test
@@ -16,13 +19,12 @@
 //! needs a fresh database: the fixture's table and user are created once.
 //!
 //! The URL is never formatted into a message, and the program's output is
-//! checked for it, and for its password, before any assertion prints that
-//! output.
+//! checked for it, and for its password and userinfo in raw and
+//! percent-decoded form, before any assertion prints that output.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// Shared error type for the test helpers.
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
@@ -30,8 +32,13 @@ type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 /// The variable naming the live server this test runs against.
 const PG_URL: &str = "IPE_TEST_PG_URL";
 
-/// How long the built program may run before it counts as hung.
-const RUN_DEADLINE: Duration = Duration::from_secs(120);
+/// The ceilings the built program runs under: two minutes in all, and no
+/// more output than a runaway program could write.
+const RUN_BOUNDS: e2e_support::BoundedRun = e2e_support::BoundedRun {
+    max_total: Duration::from_mins(2),
+    idle_window: Duration::from_mins(2),
+    out_cap: 4 * 1024 * 1024,
+};
 
 /// The Postgres-database package manifest.
 const PACKAGE_IPE: &str = "\
@@ -103,7 +110,7 @@ storeRoundTrip conn =
                 (\_ ->
                     Task.andThen
                         (\_ -> Task.map (\notes -> String.join "," (List.map showNote notes)) (Store.all conn store))
-                        (Store.insert conn store { slug = "first", body = "hello postgres" })
+                        (Store.insertReturning conn store { slug = "first", body = "hello postgres" })
                 )
                 (Store.create conn store)
 
@@ -174,70 +181,89 @@ fn compile_and_build(project: &Path) -> Result<e2e_support::SharedBuild, BoxErro
         .map_err(|e| -> BoxError { format!("cargo build failed: {e}").into() })
 }
 
-/// The program's exit status, stdout and stderr.
-struct Run {
-    status: ExitStatus,
-    stdout: String,
-    stderr: String,
-}
-
-/// Run `exe` in `cwd` against `database_url` to its exit; a program still
-/// running after [`RUN_DEADLINE`] is killed and reported as an error.
+/// Run `exe` in `cwd` against `database_url` to its exit under [`RUN_BOUNDS`].
 ///
 /// # Errors
 ///
-/// Returns an error if the binary cannot be spawned, waited on, or read, or
-/// does not exit in time.
-fn run_to_exit(exe: &Path, cwd: &Path, database_url: &str) -> Result<Run, BoxError> {
-    let mut child = Command::new(exe)
-        .current_dir(cwd)
+/// Returns an error if the binary cannot be run or trips a ceiling.
+fn run_program(
+    exe: &Path,
+    cwd: &Path,
+    database_url: &str,
+) -> Result<e2e_support::BoundedOutput, BoxError> {
+    let mut cmd = Command::new(exe);
+    cmd.current_dir(cwd)
         .env("DATABASE_URL", database_url)
         .env("IPE_HTTP_BIND", "127.0.0.1")
         .env("IPE_CONSOLE_EMBED", "off")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| -> BoxError { format!("cannot spawn: {e}").into() })?;
-    let deadline = Instant::now() + RUN_DEADLINE;
-    let status = loop {
-        if let Some(status) = child
-            .try_wait()
-            .map_err(|e| -> BoxError { format!("cannot wait: {e}").into() })?
-        {
-            break status;
-        }
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("the program kept running past its deadline".into());
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    let mut stdout = String::new();
-    if let Some(mut pipe) = child.stdout.take() {
-        pipe.read_to_string(&mut stdout)
-            .map_err(|e| -> BoxError { format!("cannot read stdout: {e}").into() })?;
-    }
-    let mut stderr = String::new();
-    if let Some(mut pipe) = child.stderr.take() {
-        pipe.read_to_string(&mut stderr)
-            .map_err(|e| -> BoxError { format!("cannot read stderr: {e}").into() })?;
-    }
-    Ok(Run {
-        status,
-        stdout,
-        stderr,
-    })
+        .stdin(Stdio::null());
+    e2e_support::run_bounded(cmd, RUN_BOUNDS)
+        .map_err(|e| -> BoxError { format!("the program {e}").into() })
+}
+
+/// The userinfo (`user:password`) inside a `scheme://userinfo@host…` URL.
+fn url_userinfo(url: &str) -> Option<&str> {
+    let (_, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let (userinfo, _) = authority.rsplit_once('@')?;
+    Some(userinfo)
 }
 
 /// The password inside a `scheme://user:password@host…` URL, when it names one.
 fn url_password(url: &str) -> Option<&str> {
-    let (_, rest) = url.split_once("://")?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let (credentials, _) = authority.rsplit_once('@')?;
-    let (_, password) = credentials.split_once(':')?;
+    let (_, password) = url_userinfo(url)?.split_once(':')?;
     (!password.is_empty()).then_some(password)
+}
+
+/// The value of one ASCII hex digit.
+fn hex_value(byte: u8) -> Option<u8> {
+    char::from(byte)
+        .to_digit(16)
+        .and_then(|d| u8::try_from(d).ok())
+}
+
+/// `text` with every `%XX` escape decoded; a `%` not followed by two hex
+/// digits stays as written.
+fn percent_decode(text: &str) -> String {
+    let mut decoded = Vec::with_capacity(text.len());
+    let mut bytes = text.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let mut ahead = bytes.clone();
+            if let (Some(high), Some(low)) = (
+                ahead.next().and_then(hex_value),
+                ahead.next().and_then(hex_value),
+            ) {
+                decoded.push((high << 4) | low);
+                bytes = ahead;
+                continue;
+            }
+        }
+        decoded.push(byte);
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+/// Every form of the URL's secret a leak could take.
+///
+/// When the URL names a password: that password raw and percent-decoded, and
+/// the decoded `user:password` userinfo. A URL without one has no secret form.
+fn secret_forms(url: &str) -> Vec<String> {
+    let (Some(userinfo), Some(password)) = (url_userinfo(url), url_password(url)) else {
+        return Vec::new();
+    };
+    vec![
+        password.to_owned(),
+        percent_decode(password),
+        percent_decode(userinfo),
+    ]
+}
+
+/// Whether `output` carries any form of the URL's secret.
+fn leaks_secret(url: &str, output: &str) -> bool {
+    secret_forms(url)
+        .iter()
+        .any(|form| !form.is_empty() && output.contains(form.as_str()))
 }
 
 /// A TEXT-keyed store and the auth schema both round-trip on a live Postgres.
@@ -252,29 +278,30 @@ fn text_store_and_auth_schema_round_trip_on_live_postgres() -> Result<(), BoxErr
     };
     let project = write_project()?;
     let exe = compile_and_build(&project)?;
-    let run = run_to_exit(&exe, &project, &url)?;
-    let output = format!("{}\n{}", run.stdout, run.stderr);
+    let ran = run_program(&exe, &project, &url)?;
+    let stdout = String::from_utf8_lossy(&ran.stdout);
+    let stderr = String::from_utf8_lossy(&ran.stderr);
+    let output = format!("{stdout}\n{stderr}");
     assert!(
         !output.contains(url.as_str()),
         "the program's output echoes the {PG_URL} value"
     );
     assert!(
-        url_password(&url).is_none_or(|password| !output.contains(password)),
-        "the program's output echoes the {PG_URL} password"
+        !leaks_secret(&url, &output),
+        "the program's output echoes the {PG_URL} password or userinfo"
     );
     assert!(
-        run.status.success(),
-        "the program must exit 0, got {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
-        run.status,
-        run.stdout,
-        run.stderr
+        ran.status.success(),
+        "the program must exit 0, got {}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}",
+        ran.status,
     );
-    let lines: Vec<&str> = run.stdout.lines().collect();
-    assert_eq!(lines, EXPECTED, "--- stderr ---\n{}", run.stderr);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines, EXPECTED, "--- stderr ---\n{stderr}");
     Ok(())
 }
 
-/// The password parser finds a URL's password and nothing else.
+/// The password parser finds a URL's password and nothing else, and the leak
+/// check catches it raw and percent-decoded.
 #[test]
 fn url_password_reads_only_the_password() {
     assert_eq!(
@@ -286,4 +313,18 @@ fn url_password_reads_only_the_password() {
     assert_eq!(url_password("postgres://u@127.0.0.1:5432/db"), None);
     assert_eq!(url_password("postgres://u:@h/db"), None);
     assert_eq!(url_password("not a url"), None);
+
+    // A percent-encoded password is caught in its decoded form too.
+    let url = "postgres://user:p%40ss%2Fw0rd@h:5432/db";
+    assert!(leaks_secret(url, "auth failed for p@ss/w0rd"));
+    assert!(leaks_secret(url, "auth failed for user:p@ss/w0rd"));
+    assert!(leaks_secret(url, "auth failed for p%40ss%2Fw0rd"));
+    assert!(!leaks_secret(url, "auth failed for user"));
+    assert!(!leaks_secret("postgres://h/db", "anything at all"));
+    assert!(!leaks_secret(
+        "postgres://u@h/db",
+        "a user-only URL has no secret"
+    ));
+    assert_eq!(percent_decode("a%2"), "a%2");
+    assert_eq!(percent_decode("%zz%41"), "%zzA");
 }

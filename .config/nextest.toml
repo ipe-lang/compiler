@@ -112,6 +112,14 @@ filter = 'binary(watch_sigterm) | binary(watch_integration) | binary(watch_hot_a
 test-group = 'heavy-server-e2e'
 slow-timeout = { period = "60s", terminate-after = 15 }
 
+# The live Postgres binary drives the same cold emitted build under the same
+# idle watchdog, so it takes the same 900s outer net. It runs only in its own
+# `store-postgres-run` job, never on an e2e shard, so it stays out of the
+# `heavy-server-e2e` set above (`.github/ci/e2e_shard.py` `HEAVY_BINARIES`).
+[[profile.ci.overrides]]
+filter = 'binary(store_postgres_live)'
+slow-timeout = { period = "60s", terminate-after = 15 }
+
 [[profile.ci.overrides]]
 filter = 'binary(build_no_arg) | binary(release_subcommand)'
 test-group = 'cwd-mutating'

@@ -455,6 +455,7 @@ jobs:
     needs: [changes, quick-check]
     # Heavy (nextest --profile ci over the admission suite): tests phase.
     if: needs.changes.outputs.tests == 'true' && needs.changes.outputs.code == 'true'
+    timeout-minutes: 45
     env:
       RUSTFLAGS: -C link-arg=-fuse-ld=mold
       IPE_RUNTIME_DIR: ${{ github.workspace }}/src/runtime/rust/src
@@ -518,6 +519,7 @@ jobs:
     needs: [changes, quick-check]
     # Heavy (an emitted Postgres build + nextest --profile ci): tests phase.
     if: needs.changes.outputs.tests == 'true' && needs.changes.outputs.code == 'true'
+    timeout-minutes: 45
     services:
       postgres:
         image: postgres:9.5@sha256:75ebf479151a8fd77bf2fed46ef76ce8d518c23264734c48f2d1de42b4eb40ae
