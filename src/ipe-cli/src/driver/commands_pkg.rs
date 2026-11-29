@@ -12,7 +12,9 @@ use crate::output_dir::held::{BACKUP_SLOTS, BackedUp, HeldDir, RelativeLeaf};
 use crate::output_dir::{
     EmitTarget, OutputArea, OutputRoot, OwnedDir, ProjectPaths, ReleaseMember,
 };
-use crate::project_root::{AnalysisTarget, EntrySet, FileArg, ProjectRoot, SourceDir};
+use crate::project_root::{
+    AnalysisTarget, EntrySet, FileArg, ProjectRoot, SourceDir, WholeProject,
+};
 use crate::publisher::{AttestedActor, BlessedPublisher};
 use crate::remote_ingest::{InheritedError, InheritedInput, InheritedRole, run_inherited};
 use crate::source_snapshot::{BuildRole, Limits, SourceOrigin, SourceSnapshot, TestView};
@@ -1814,9 +1816,9 @@ pub fn run_project_tests_with(
     let (root, file) = analysis_root(cwd, path.map(Path::new))?;
     // A named file selects its project and nothing more; it must still lie
     // under the project's `src/` or `tests/`.
-    analysis_target(&root, file.as_ref())?;
+    analysis_target(&root, file.as_ref(), WholeProject::Programs)?;
     let snapshot = SourceSnapshot::read(&root, Limits::DEFAULT)?;
-    let Some(entry) = snapshot.test_entry(&[TEST_ENTRY_MODULE.to_owned()]) else {
+    let Some(entry) = snapshot.project_test_entry() else {
         return Ok(TestOutcome::NoTestEntry);
     };
     // The test universe is judged, its FFI calls included, before any
@@ -1852,9 +1854,6 @@ pub fn run_project_tests_with(
     drop(out_scratch);
     outcome
 }
-
-/// The module every project's test program is entered at: `tests/Main.ipe`.
-const TEST_ENTRY_MODULE: &str = "Main";
 
 /// One test program: the project it belongs to, its universe, and the host it is built for.
 #[derive(Clone, Copy)]
@@ -2350,7 +2349,8 @@ pub fn verify_check_quiet(path: Option<&str>) -> Result<(), CliError> {
     typecheck_in(&working_dir()?, path)
 }
 
-/// Judge what `arg` names in the project at `cwd`: every entry when there is none.
+/// Judge what `arg` names in the project at `cwd`: when there is none, every
+/// program the project builds, then its test program over the test view.
 ///
 /// The judge is [`lowering_check_target`]: type inference and lowering, the
 /// settings-free stages `ipe dev build` runs, so a program lowering refuses is
@@ -2361,7 +2361,11 @@ pub fn verify_check_quiet(path: Option<&str>) -> Result<(), CliError> {
 /// [`lowering_check_target`].
 pub fn typecheck_in(cwd: &Path, arg: Option<&str>) -> Result<(), CliError> {
     let (root, file) = analysis_root(cwd, arg.map(Path::new))?;
-    lowering_check_target(&analysis_target(&root, file.as_ref())?)
+    lowering_check_target(&analysis_target(
+        &root,
+        file.as_ref(),
+        WholeProject::ProgramsAndTests,
+    )?)
 }
 
 /// The test stage in machine-quiet form: the shared runner with the test
@@ -2420,7 +2424,7 @@ pub fn capabilities_in(
 > {
     use crate::frame_reach::{FrameProgram, FrameReach, FrameReport};
     let (root, file) = analysis_root(cwd, arg.map(Path::new))?;
-    let target = analysis_target(&root, file.as_ref())?;
+    let target = analysis_target(&root, file.as_ref(), WholeProject::Programs)?;
     if let (Some(file), AnalysisTarget::Module { dir, module, .. }) = (file.as_ref(), &target) {
         let entries = entry_modules(root.entries());
         if *dir != SourceDir::Src || !entries.contains(&module.as_slice()) {
@@ -2456,7 +2460,7 @@ pub fn capabilities_in(
     let analysed: Vec<FrameProgram> = programs
         .iter()
         .filter(|entry| match &target {
-            AnalysisTarget::Project(_) => true,
+            AnalysisTarget::Project { .. } => true,
             AnalysisTarget::Module { module, .. } => entry.module() == module.as_slice(),
         })
         .map(|entry| FrameProgram::new(entry.name(), entry.module()))
@@ -2564,18 +2568,18 @@ fn target_inference(
     crate::threads::run_compile(|| {
         let mut caps = std::collections::BTreeSet::new();
         let mut served = ipe_ir::ServedListener::NotServed;
-        for (module, graph) in entry_graphs(target)? {
+        for (key, graph) in entry_graphs(target)? {
             let program = graph.run_attributed(graph.entry_path(), |db, root, file| {
                 ipe_db::lower_program(db, root, file).clone()
             })?;
-            if built.is_some_and(|built| module == built) {
+            if built.is_some_and(|built| key.is_program(built)) {
                 served = ipe_lower::program_served_listener(&program);
             }
             match judge {
                 FrameJudge::Served {
                     root: project,
                     built,
-                } if module == built => {
+                } if key.is_program(built) => {
                     judge_frame_list(project, &graph)?;
                 }
                 FrameJudge::Served { .. } | FrameJudge::Unlisted => {}
@@ -3632,7 +3636,13 @@ pub fn verify_capabilities(
     root: &ProjectRoot,
     declared: &std::collections::BTreeSet<ipe_ir::Capability>,
 ) -> Result<(), CliError> {
-    let inferred = target_capabilities(&AnalysisTarget::Project(root), FrameJudge::Unlisted)?;
+    let inferred = target_capabilities(
+        &AnalysisTarget::Project {
+            root,
+            whole: WholeProject::Programs,
+        },
+        FrameJudge::Unlisted,
+    )?;
     if *declared == inferred {
         return Ok(());
     }
@@ -4550,7 +4560,9 @@ pub fn apply_fixes_cmd<W: Write + Send>(
     auto: bool,
     w: &mut W,
 ) -> Result<(), CliError> {
-    let target = analysis_target(root, file)?;
+    // A second graph over the same `src/` modules would re-diagnose bytes the
+    // first graph already rewrote, so the fix judges the programs alone.
+    let target = analysis_target(root, file, WholeProject::Programs)?;
     crate::threads::run_compile(|| {
         let failed: Vec<CliError> = analysis_graphs(&target)?
             .into_iter()

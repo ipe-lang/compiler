@@ -3900,12 +3900,9 @@ fn outside_root_text(cwd: &Path, arg: &str, root: &Path) -> String {
     )
 }
 
-/// The `NoManifest` refusal text for `dir`.
+/// The `NoManifest` refusal text for `dir`, its remedy chosen by the producer.
 fn no_manifest_text(dir: &Path) -> String {
-    format!(
-        "error[IPE-E0004]: no package.ipe at {}; run `ipe init` there",
-        dir.display()
-    )
+    CliError::no_manifest(dir.to_path_buf()).to_string()
 }
 
 /// `--emit-ir` over the root `cwd` and its optional file argument `arg`.
@@ -3961,7 +3958,8 @@ fn a_file_outside_src_and_tests_is_refused_by_every_analysis() {
 
 /// A planted type error in `tests/Main.ipe`, beside a clean `src/Main.ipe`,
 /// fails `ipe type-check tests/Main.ipe`, blamed on the named file: a file
-/// argument is never substituted for the project's entry.
+/// argument is never substituted for the project's entry. The whole-project
+/// check fails too, blamed on the same file: it judges the test program.
 #[test]
 fn type_check_of_a_tests_file_is_analysed_as_itself_not_the_entry() {
     let project = analysis_project(&SourceTree::main(CLEAN_MAIN).test_module(
@@ -3972,10 +3970,105 @@ fn type_check_of_a_tests_file_is_analysed_as_itself_not_the_entry() {
     let named = typecheck_in(dir, Some("tests/Main.ipe"));
     assert!(blamed_on(&named, "tests/Main.ipe"), "{named:?}");
     let whole = typecheck_in(dir, None);
-    assert!(
-        whole.is_ok(),
-        "the build's modules never include tests/: {whole:?}"
+    assert!(blamed_on(&whole, "tests/Main.ipe"), "{whole:?}");
+}
+
+/// A test-program module calling `Tuple.first` with no `import Ipe.Tuple`.
+const RENEWAL_TESTS: &str = "module RenewalTests exposing (firstOf)\n\n\nfirstOf : ( Int, Int ) -> Int\nfirstOf pair =\n    Tuple.first pair\n";
+
+/// A test program entry importing `RenewalTests`.
+const TESTS_MAIN_OF_RENEWAL: &str = "module Main exposing (main)\n\nimport Ipe.Io as Io\nimport RenewalTests\n\n\ncount : Int\ncount =\n    RenewalTests.firstOf ( 1, 2 )\n\n\nmain =\n    Io.println \"tests\"\n";
+
+/// Whether `result` is a pipeline failure with diagnostic `code`, blamed on the file at `rel`.
+fn blamed_with<T>(result: &Result<T, CliError>, code: &str, rel: &str) -> bool {
+    matches!(
+        result,
+        Err(CliError::Pipeline { file, diag, .. })
+            if file.ends_with(rel) && diag.code().as_str() == code
+    )
+}
+
+/// A clean `src/` beside a test program whose `tests/RenewalTests.ipe` names an
+/// unimported module fails the whole-project check, blamed on that file, by
+/// every spelling of "the whole project": no argument, `package.ipe`, `.`.
+#[test]
+fn type_check_of_the_project_checks_its_test_program() {
+    let project = analysis_project(
+        &SourceTree::main(CLEAN_MAIN)
+            .test_module("Main", TESTS_MAIN_OF_RENEWAL)
+            .test_module("RenewalTests", RENEWAL_TESTS),
     );
+    let dir = project.root().path();
+    for arg in [None, Some("package.ipe"), Some(".")] {
+        let checked = typecheck_in(dir, arg);
+        assert!(
+            blamed_with(&checked, "IPE-N0034", "tests/RenewalTests.ipe"),
+            "{arg:?}: {checked:?}"
+        );
+    }
+}
+
+/// With errors in both `src/Main.ipe` and `tests/Main.ipe`, the first
+/// diagnostic is the program's: programs are checked before the test program.
+#[test]
+fn type_check_checks_programs_before_the_test_program() {
+    let ill_main = "module Main exposing (main)\n\n\nmain : Int\nmain =\n    \"not an int\"\n";
+    let project = analysis_project(&SourceTree::main(ill_main).test_module("Main", ill_main));
+    let whole = typecheck_in(project.root().path(), None);
+    assert!(blamed_on(&whole, "src/Main.ipe"), "{whole:?}");
+}
+
+/// An ill-typed `tests/Other.ipe` beside a clean `src/Other.ipe` never enters
+/// the build universe: the program lowers over the clean `src/` text, and the
+/// whole-project check, test program included, passes.
+#[test]
+fn a_tests_module_never_reaches_the_build_universe() {
+    let other = "module Other exposing (x)\n\n\nx : Int\nx =\n    1\n";
+    let uses_other = |module: &str| {
+        format!(
+            "module {module} exposing (main)\n\nimport Ipe.Io as Io\nimport Other\n\n\ncount : Int\ncount =\n    Other.x\n\n\nmain =\n    Io.println \"clean\"\n"
+        )
+    };
+    let project = analysis_project(
+        &SourceTree::main(&uses_other("Main"))
+            .module("Other", other)
+            .test_module("Main", &uses_other("Main"))
+            .test_module("Other", &ill_typed("Other")),
+    );
+    let dir = project.root().path();
+    let ir = emit_ir_in(dir, None);
+    assert!(ir.is_ok(), "the program reads src/Other.ipe: {ir:?}");
+    let whole = typecheck_in(dir, None);
+    assert!(whole.is_ok(), "no graph reads tests/Other.ipe: {whole:?}");
+}
+
+/// A capability only the test program reaches is not one the project's program uses.
+#[test]
+fn capabilities_ignore_the_test_program() {
+    let clock = "module Main exposing (main)\n\nimport Ipe.Io as Io\nimport Ipe.Task as Task\nimport Ipe.Time as Time\n\n\nmain : Task ()\nmain =\n    Time.now ()\n        |> Task.andThen (\\t -> Io.println (Time.timeString t))\n";
+    let project = analysis_project(&SourceTree::main(CLEAN_MAIN).test_module("Main", clock));
+    let dir = project.root().path();
+    let checked = typecheck_in(dir, None);
+    assert!(
+        checked.is_ok(),
+        "the test program is well-typed: {checked:?}"
+    );
+    let caps = capabilities_in(dir, None);
+    assert!(
+        caps.as_ref()
+            .is_ok_and(|(caps, _, _)| !caps.contains(&ipe_ir::Capability::Clock)),
+        "{caps:?}"
+    );
+}
+
+/// A `tests/` with no `Main.ipe` holds no test program: the whole-project check
+/// judges the programs alone, the same set `ipe test` builds.
+#[test]
+fn type_check_without_a_test_entry_checks_the_programs() {
+    let project =
+        analysis_project(&SourceTree::main(CLEAN_MAIN).test_module("Helper", &ill_typed("Helper")));
+    let whole = typecheck_in(project.root().path(), None);
+    assert!(whole.is_ok(), "{whole:?}");
 }
 
 /// A `src/` module that is not an entry is analysed as itself by type-check

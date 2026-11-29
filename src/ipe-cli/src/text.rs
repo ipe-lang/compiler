@@ -1077,6 +1077,8 @@ messages! {
     cli_device_named_module(path, segment) = "cli-device-named-module";
     /// The project directory holds no `package.ipe`.
     project_no_manifest(dir) = "project-no-manifest";
+    /// The directory without `package.ipe` is spelled as a project's `src/` or `tests/`.
+    project_no_manifest_source_dir(dir, project) = "project-no-manifest-source-dir";
     /// The project directory has no `src/` directory.
     project_no_src_dir(root) = "project-no-src-dir";
     /// A `programs` entry names a file `src/` does not hold.
@@ -1423,6 +1425,8 @@ messages! {
     lint_fix_backups_full(path, dir, slots) = "lint-fix-backups-full";
     /// `lint --fix` on one file withheld signature fixes that rewrite other modules.
     lint_fix_sig_withheld = "lint-fix-sig-withheld";
+    /// `lint --fix` withheld signature fixes that reach the test program's modules.
+    lint_fix_sig_withheld_tests = "lint-fix-sig-withheld-tests";
     /// `lint --fix` found nothing to apply.
     lint_fix_none = "lint-fix-none";
     /// `lint --fix` applied exactly one fix.

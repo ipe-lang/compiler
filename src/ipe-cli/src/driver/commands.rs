@@ -20,9 +20,9 @@ use crate::delivery::HostIntent;
 use crate::delivery_set::{ReleaseRoute, release_route};
 use crate::output_dir::{EmitTarget, OutputArea, OutputRoot, OwnedDir, ProjectPaths};
 use crate::project_root::{
-    AnalysisTarget, EntrySet, FileArg, ProjectRoot, ResolvedEntry, RootArg, SourceDir,
+    AnalysisTarget, EntrySet, FileArg, ProjectRoot, ResolvedEntry, RootArg, SourceDir, WholeProject,
 };
-use crate::source_snapshot::{Limits, SnapshotModule, SourceOrigin, SourceSnapshot};
+use crate::source_snapshot::{Limits, SnapshotModule, SourceOrigin, SourceSnapshot, TestView};
 use crate::style::TerminalSafe;
 use crate::verb::{CommandName, DevVerb, ReleaseVerb, Umbrella, Verb};
 use crate::{
@@ -4645,7 +4645,11 @@ pub fn lowering_check_query(
 pub fn front_check(root: &ProjectRoot) -> Result<(), CliError> {
     let base = BuildOptions::from_env()?;
     crate::threads::run_compile(|| {
-        for graph in analysis_graphs(&AnalysisTarget::Project(root))? {
+        let programs = AnalysisTarget::Project {
+            root,
+            whole: WholeProject::Programs,
+        };
+        for graph in analysis_graphs(&programs)? {
             let config = ipe_db::BuildConfig::new(
                 &graph.db,
                 super::build_pipeline::served_dev_settings(root, &base),
@@ -4687,22 +4691,27 @@ pub fn analysis_root(
     Ok((ProjectRoot::resolve(root_arg)?, file))
 }
 
-/// What `file` names in `root`: the whole project when there is none.
+/// What `file` names in `root`: the whole project, as the set `whole` names, when there is none.
 ///
 /// # Errors
 /// Every refusal of [`ProjectRoot::target`].
 pub fn analysis_target<'r>(
     root: &'r ProjectRoot,
     file: Option<&FileArg>,
+    whole: WholeProject,
 ) -> Result<AnalysisTarget<'r>, CliError> {
-    file.map_or(Ok(AnalysisTarget::Project(root)), |file| root.target(file))
+    file.map_or(Ok(AnalysisTarget::Project { root, whole }), |file| {
+        root.target(file, whole)
+    })
 }
 
 /// The source graphs one analysis checks: one per entry it names, all over one snapshot.
 ///
 /// The whole project is every member of its [`EntrySet`]: each program's
-/// entry, or each exposed module of a library. A `src/` module is checked
-/// over the build's modules; a `tests/` module over its own
+/// entry, or each exposed module of a library, in declared order; under
+/// [`WholeProject::ProgramsAndTests`] the test program
+/// ([`SourceSnapshot::project_test_entry`]) follows them. A `src/` module is
+/// checked over the build's modules; a `tests/` module over its own
 /// [`SourceSnapshot::test_view`], never merged into the build's.
 ///
 /// # Errors
@@ -4716,35 +4725,72 @@ pub fn analysis_graphs(target: &AnalysisTarget<'_>) -> Result<Vec<SourceGraph>, 
         .collect())
 }
 
-/// [`analysis_graphs`], each graph paired with the entry module it is rooted
-/// at.
+/// The entry one analysed graph is rooted at: its source directory and module.
+///
+/// The directory is part of the key, so the test program's `tests/Main`
+/// never equals a `src/Main` program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryKey {
+    /// The source directory the entry module lies under.
+    pub dir: SourceDir,
+    /// The entry module.
+    pub module: ModulePath,
+}
+
+impl EntryKey {
+    /// Whether this is the `src/` program entered at `module`.
+    #[must_use]
+    pub fn is_program(&self, module: &[String]) -> bool {
+        self.dir == SourceDir::Src && self.module == module
+    }
+}
+
+/// [`analysis_graphs`], each graph paired with the entry it is rooted at.
 ///
 /// # Errors
 ///
 /// Every refusal of [`analysis_graphs`].
-pub(super) fn entry_graphs<'t>(
-    target: &'t AnalysisTarget<'_>,
-) -> Result<Vec<(&'t [String], SourceGraph)>, CliError> {
+pub(super) fn entry_graphs(
+    target: &AnalysisTarget<'_>,
+) -> Result<Vec<(EntryKey, SourceGraph)>, CliError> {
+    let keyed = |dir: SourceDir, module: &[String], graph: SourceGraph| {
+        (
+            EntryKey {
+                dir,
+                module: module.to_vec(),
+            },
+            graph,
+        )
+    };
     match target {
-        AnalysisTarget::Project(root) => {
+        AnalysisTarget::Project { root, whole } => {
             let snapshot = SourceSnapshot::read(root, Limits::DEFAULT)?;
-            entry_modules(root.entries())
+            let mut graphs = entry_modules(root.entries())
                 .into_iter()
                 .map(|module| {
                     graph_over(root, snapshot.modules(), SourceDir::Src, module)
-                        .map(|graph| (module, graph))
+                        .map(|graph| keyed(SourceDir::Src, module, graph))
                 })
-                .collect()
+                .collect::<Result<Vec<_>, CliError>>()?;
+            match whole {
+                WholeProject::Programs => {}
+                WholeProject::ProgramsAndTests => {
+                    if let Some(entry) = snapshot.project_test_entry() {
+                        let view = SourceSnapshot::test_view(entry)?;
+                        let graph = graph_over(root, view.modules(), TestView::DIR, view.entry())?;
+                        graphs.push(keyed(TestView::DIR, view.entry(), graph));
+                    }
+                }
+            }
+            Ok(graphs)
         }
         AnalysisTarget::Module { root, dir, module } => {
             let snapshot = SourceSnapshot::read(root, Limits::DEFAULT)?;
             let Some(view) = snapshot.view(*dir, module)? else {
                 return Err(module_missing(root, *dir, module));
             };
-            Ok(vec![(
-                module.as_slice(),
-                graph_over(root, view.modules(), *dir, view.entry())?,
-            )])
+            let graph = graph_over(root, view.modules(), *dir, view.entry())?;
+            Ok(vec![keyed(*dir, module, graph)])
         }
     }
 }
@@ -4868,13 +4914,13 @@ fn run_each_graph(target: &AnalysisTarget<'_>, query: GraphQuery) -> Result<(), 
 /// Lower a program to IR and pretty-print it, stopping before codegen.
 ///
 /// `file` names one module of `root` ([`ProjectRoot::target`]); with none,
-/// every entry of the project is printed, one after another.
+/// every program the project builds is printed, one after another.
 ///
 /// # Errors
 /// [`CliError::Pipeline`] when the compiler rejects the program; every
 /// refusal of [`ProjectRoot::target`] and [`analysis_graphs`].
 pub fn emit_ir_text(root: &ProjectRoot, file: Option<&FileArg>) -> Result<String, CliError> {
-    let target = analysis_target(root, file)?;
+    let target = analysis_target(root, file, WholeProject::Programs)?;
     crate::threads::run_compile(|| {
         let mut trees = Vec::new();
         for graph in analysis_graphs(&target)? {

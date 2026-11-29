@@ -115,6 +115,23 @@ pub enum SourceDir {
 }
 
 impl SourceDir {
+    /// Every source directory a project holds.
+    const ALL: [Self; 2] = [Self::Src, Self::Tests];
+
+    /// The source directory `dir` is spelled as, read from its last component alone.
+    ///
+    /// Nothing is opened: a path ending in `src` or `tests` names one by
+    /// spelling, whether or not a project holds it.
+    #[must_use]
+    pub fn spelled_by(dir: &Path) -> Option<Self> {
+        let Some(Component::Normal(leaf)) = dir.components().next_back() else {
+            return None;
+        };
+        Self::ALL
+            .into_iter()
+            .find(|source| leaf == OsStr::new(source.name()))
+    }
+
     /// The directory's name below the project root.
     #[must_use]
     pub const fn name(self) -> &'static str {
@@ -125,11 +142,29 @@ impl SourceDir {
     }
 }
 
+/// What "the whole project" means to the command asking.
+///
+/// No default exists: every command that analyses a whole project spells the
+/// set it judges, so a command answering "does my project compile?" cannot
+/// silently get the narrower set a shipped program's facts are read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WholeProject {
+    /// The programs `package.ipe` builds ([`EntrySet`]): a shipped program's facts.
+    Programs,
+    /// Those programs, then the test program at `tests/Main.ipe` when present.
+    ProgramsAndTests,
+}
+
 /// What one analysis command looks at.
 #[derive(Debug)]
 pub enum AnalysisTarget<'r> {
-    /// The whole project: every member of its [`EntrySet`].
-    Project(&'r ProjectRoot),
+    /// The whole project, as the set `whole` names.
+    Project {
+        /// The project analysed.
+        root: &'r ProjectRoot,
+        /// Which of the project's programs the analysis judges.
+        whole: WholeProject,
+    },
     /// One module of the project.
     Module {
         /// The project the module belongs to.
@@ -139,6 +174,16 @@ pub enum AnalysisTarget<'r> {
         /// The module, its file derived from this path under `dir`.
         module: ModulePath,
     },
+}
+
+impl<'r> AnalysisTarget<'r> {
+    /// The project the target belongs to.
+    #[must_use]
+    pub const fn root(&self) -> &'r ProjectRoot {
+        match self {
+            Self::Project { root, .. } | Self::Module { root, .. } => root,
+        }
+    }
 }
 
 /// The directory a command was pointed at: the project root to resolve.
@@ -278,8 +323,8 @@ impl ProjectRoot {
         let fs_root = ipe_fs_open::HeldDir::open_root(&path)
             .map_err(|r| io_bounded::refusal_error(&path, r))?;
         let source = read_manifest(&fs_root, &path)?;
-        let dir = HeldDir::open_following(&path)?
-            .ok_or_else(|| CliError::NoManifest { dir: path.clone() })?;
+        let dir =
+            HeldDir::open_following(&path)?.ok_or_else(|| CliError::no_manifest(path.clone()))?;
         let fs_id = fs_root
             .id()
             .map_err(|r| io_bounded::refusal_error(&path, r))?;
@@ -411,7 +456,8 @@ impl ProjectRoot {
 
     /// Judge a file argument against this project.
     ///
-    /// The project's `package.ipe` names the whole project; a module file
+    /// The project's `package.ipe` names the whole project, as the set
+    /// `whole` names; a module file
     /// under `tests/` or `src/` names that module, `tests/` checked first.
     /// The argument is compared on its path below the root as spelled, and
     /// failing that on its canonical path; the module is then reached through
@@ -421,7 +467,11 @@ impl ProjectRoot {
     /// [`CliError::FileOutsideRoot`] for a file outside `src/` and `tests/`
     /// or one naming no module; [`CliError::SymlinkInSource`] for a link on
     /// the way to it; [`CliError::Io`] when it is absent or unreadable.
-    pub fn target(&self, arg: &FileArg) -> Result<AnalysisTarget<'_>, CliError> {
+    pub fn target(
+        &self,
+        arg: &FileArg,
+        whole: WholeProject,
+    ) -> Result<AnalysisTarget<'_>, CliError> {
         let outside = || CliError::FileOutsideRoot {
             arg: arg.path.clone(),
             root: suggested_root(&arg.path),
@@ -435,7 +485,7 @@ impl ProjectRoot {
         };
         let rest = parts.as_path();
         if first == OsStr::new(PACKAGE_IPE) && rest.as_os_str().is_empty() {
-            return Ok(AnalysisTarget::Project(self));
+            return Ok(AnalysisTarget::Project { root: self, whole });
         }
         let (dir, held) = if first == OsStr::new(TESTS_DIR) {
             match self.tests.as_ref() {
@@ -496,9 +546,7 @@ impl ProjectRoot {
 /// Read `package.ipe` through `root`, refusing a link and capping its size.
 fn read_manifest(root: &ipe_fs_open::HeldDir, dir: &Path) -> Result<String, CliError> {
     let manifest_path = dir.join(PACKAGE_IPE);
-    let no_manifest = || CliError::NoManifest {
-        dir: dir.to_path_buf(),
-    };
+    let no_manifest = || CliError::no_manifest(dir.to_path_buf());
     let name = EntryName::new(OsStr::new(PACKAGE_IPE)).ok_or_else(no_manifest)?;
     match root.open_regular(&name) {
         Ok(file) => file
@@ -698,6 +746,7 @@ mod tests {
     use std::fs;
 
     use super::*;
+    use crate::ManifestHint;
 
     const MANIFEST: &str = "module Package exposing (package)\n\npackage =\n    { name = \"x\" }\n";
     const MODULE: &str = "module Main exposing (main)\n\nmain =\n    1\n";
@@ -779,7 +828,9 @@ mod tests {
         let s = Scratch::new("no-manifest");
         s.write("src/Main.ipe", MODULE);
         let err = resolve_err(s.path());
-        assert!(matches!(&err, CliError::NoManifest { dir } if dir == s.path()));
+        assert!(
+            matches!(&err, CliError::NoManifest { dir, hint: ManifestHint::Init } if dir == s.path())
+        );
         assert_eq!(
             err.to_string(),
             format!(
@@ -795,8 +846,99 @@ mod tests {
         s.write("inner/src/Main.ipe", MODULE);
         let inner = s.path().join("inner");
         let err = resolve_err(&inner);
-        assert!(matches!(&err, CliError::NoManifest { dir } if *dir == inner));
+        assert!(matches!(&err, CliError::NoManifest { dir, .. } if *dir == inner));
         assert!(err.to_string().contains("IPE-E0004"));
+    }
+
+    /// The refusal `ipe <verb> <arg>` from `cwd` resolves to.
+    fn refusal_of(cwd: &Path, arg: &str) -> CliError {
+        let (root, file) = RootArg::of(cwd, Some(Path::new(arg)));
+        assert!(file.is_none(), "{arg} must be read as a directory argument");
+        resolve_err(root.dir())
+    }
+
+    /// A project's `tests/` or `src/` named as the directory argument is still
+    /// refused (it holds no manifest), but the remedy names the project to run
+    /// ipe from, never `ipe init`, which would nest a second project inside it.
+    #[test]
+    fn a_tests_dir_argument_is_refused_with_the_project_remedy() {
+        let s = app("source-dir-arg");
+        s.write("tests/Main.ipe", MODULE);
+        for (arg, source) in [("tests", "tests"), ("src", "src"), ("./tests/", "tests")] {
+            let err = refusal_of(s.path(), arg);
+            let project = s.path().to_path_buf();
+            assert!(
+                matches!(
+                    &err,
+                    CliError::NoManifest { dir, hint: ManifestHint::SourceDirOf { project: p } }
+                        if *dir == s.path().join(source) && *p == project
+                ),
+                "{arg}: {err:?}"
+            );
+            let dir = s.path().join(source);
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "error[IPE-E0004]: {} is a project's source directory, not a project; run ipe from {}, or name a module file such as {}/Main.ipe",
+                    dir.display(),
+                    project.display(),
+                    dir.display()
+                ),
+                "{arg}"
+            );
+            assert!(!err.to_string().contains("ipe init"), "{arg}: {err}");
+        }
+    }
+
+    /// A manifest-less directory spelled as nothing a project holds keeps the
+    /// `ipe init` remedy.
+    #[test]
+    fn an_unrelated_empty_dir_keeps_the_init_remedy() {
+        let s = app("unrelated-dir-arg");
+        s.mkdir("app");
+        let err = refusal_of(s.path(), "app");
+        assert!(
+            matches!(
+                &err,
+                CliError::NoManifest {
+                    hint: ManifestHint::Init,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(err.to_string().ends_with("run `ipe init` there"), "{err}");
+        for spelled in ["x/tests/..", "x/tests.d", "x/Tests/Main", "x/src/Main.ipe"] {
+            assert_eq!(
+                ManifestHint::of(Path::new(spelled)),
+                ManifestHint::Init,
+                "{spelled}"
+            );
+        }
+    }
+
+    /// The hint reads the spelling alone: a `tests` directory whose parent holds
+    /// no `package.ipe` still gets the source-directory remedy, and is still
+    /// refused. No directory above the argument is opened or loaded.
+    #[test]
+    fn the_hint_never_reads_above() {
+        let s = Scratch::new("hint-spelling-only");
+        s.write("tests/Main.ipe", MODULE);
+        let err = refusal_of(s.path(), "tests");
+        assert!(
+            matches!(
+                &err,
+                CliError::NoManifest { hint: ManifestHint::SourceDirOf { project }, .. }
+                    if project == s.path()
+            ),
+            "{err:?}"
+        );
+        assert_eq!(
+            ManifestHint::of(Path::new("tests")),
+            ManifestHint::SourceDirOf {
+                project: PathBuf::from(".")
+            }
+        );
     }
 
     #[test]
@@ -959,10 +1101,7 @@ mod tests {
     fn each_project_refusal_renders_the_code_the_diagnostics_table_defines() {
         let p = PathBuf::from("/p");
         let cases = [
-            (
-                CliError::NoManifest { dir: p.clone() },
-                ipe_diagnostics::IPE_E0004,
-            ),
+            (CliError::no_manifest(p.clone()), ipe_diagnostics::IPE_E0004),
             (
                 CliError::NoSrcDir { root: p.clone() },
                 ipe_diagnostics::IPE_E0005,
@@ -1126,7 +1265,9 @@ mod tests {
         s.write("other/Thing.ipe", MODULE);
         let root = resolve(s.path()).expect("project resolves");
         let arg = s.path().join("other/Thing.ipe");
-        let err = root.target(&file_arg(arg.clone())).expect_err("refused");
+        let err = root
+            .target(&file_arg(arg.clone()), WholeProject::ProgramsAndTests)
+            .expect_err("refused");
         assert!(matches!(&err, CliError::FileOutsideRoot { arg: a, .. } if *a == arg));
         assert!(err.to_string().contains("IPE-E0011"));
     }
@@ -1137,7 +1278,10 @@ mod tests {
         s.write("src/notes.txt", "notes");
         let root = resolve(s.path()).expect("project resolves");
         let err = root
-            .target(&file_arg(s.path().join("src/notes.txt")))
+            .target(
+                &file_arg(s.path().join("src/notes.txt")),
+                WholeProject::ProgramsAndTests,
+            )
             .expect_err("refused");
         assert!(matches!(err, CliError::FileOutsideRoot { .. }));
     }
@@ -1149,7 +1293,10 @@ mod tests {
         s.write("vendor/pkg/src/Lib.ipe", MODULE);
         let root = resolve(s.path()).expect("project resolves");
         let err = root
-            .target(&file_arg(s.path().join("vendor/pkg/src/Lib.ipe")))
+            .target(
+                &file_arg(s.path().join("vendor/pkg/src/Lib.ipe")),
+                WholeProject::ProgramsAndTests,
+            )
             .expect_err("refused");
         assert!(matches!(
             &err,
@@ -1168,7 +1315,10 @@ mod tests {
         other.write("src/Main.ipe", MODULE);
         let root = resolve(s.path()).expect("project resolves");
         let err = root
-            .target(&file_arg(other.path().join("src/Main.ipe")))
+            .target(
+                &file_arg(other.path().join("src/Main.ipe")),
+                WholeProject::ProgramsAndTests,
+            )
             .expect_err("refused");
         assert!(matches!(
             err,
@@ -1184,7 +1334,10 @@ mod tests {
         s.link("real", "src/Lib");
         let root = resolve(s.path()).expect("project resolves");
         let err = root
-            .target(&file_arg(s.path().join("src/Lib/Util.ipe")))
+            .target(
+                &file_arg(s.path().join("src/Lib/Util.ipe")),
+                WholeProject::ProgramsAndTests,
+            )
             .expect_err("refused");
         assert!(matches!(
             err,
@@ -1197,7 +1350,10 @@ mod tests {
         let s = app("arg-missing");
         let root = resolve(s.path()).expect("project resolves");
         let err = root
-            .target(&file_arg(s.path().join("src/Gone.ipe")))
+            .target(
+                &file_arg(s.path().join("src/Gone.ipe")),
+                WholeProject::ProgramsAndTests,
+            )
             .expect_err("refused");
         assert!(
             matches!(err, CliError::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound)
@@ -1272,7 +1428,10 @@ mod tests {
         s.write("src/Other.ipe", MODULE);
         let root = resolve(s.path()).expect("project resolves");
         let target = root
-            .target(&file_arg(s.path().join("src/Other.ipe")))
+            .target(
+                &file_arg(s.path().join("src/Other.ipe")),
+                WholeProject::ProgramsAndTests,
+            )
             .expect("accepted");
         assert!(matches!(
             target,
@@ -1286,7 +1445,10 @@ mod tests {
         s.write("tests/Suite/MainTest.ipe", MODULE);
         let root = resolve(s.path()).expect("project resolves");
         let target = root
-            .target(&file_arg(s.path().join("tests/Suite/MainTest.ipe")))
+            .target(
+                &file_arg(s.path().join("tests/Suite/MainTest.ipe")),
+                WholeProject::ProgramsAndTests,
+            )
             .expect("accepted");
         assert!(matches!(
             target,
@@ -1300,9 +1462,18 @@ mod tests {
         let s = app("manifest-arg");
         let root = resolve(s.path()).expect("project resolves");
         let target = root
-            .target(&file_arg(s.path().join(PACKAGE_IPE)))
+            .target(
+                &file_arg(s.path().join(PACKAGE_IPE)),
+                WholeProject::ProgramsAndTests,
+            )
             .expect("accepted");
-        assert!(matches!(target, AnalysisTarget::Project(_)));
+        assert!(matches!(
+            target,
+            AnalysisTarget::Project {
+                whole: WholeProject::ProgramsAndTests,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1315,7 +1486,8 @@ mod tests {
         assert_eq!(file.path(), s.path().join("src/Other.ipe"));
         let root = ProjectRoot::resolve(root_arg).expect("project resolves");
         assert!(matches!(
-            root.target(&file).expect("accepted"),
+            root.target(&file, WholeProject::ProgramsAndTests)
+                .expect("accepted"),
             AnalysisTarget::Module {
                 dir: SourceDir::Src,
                 ..
