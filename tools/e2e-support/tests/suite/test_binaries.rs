@@ -366,6 +366,7 @@ const TEST_BINARIES: &[(&str, &str, Reason)] = &[
     ("ipe", "stdlib_coverage_matrix", Reason::Unconsolidated),
     ("ipe", "stdlib_export_resolvability", Reason::Unconsolidated),
     ("ipe", "stdlib_parser_composed", Reason::Unconsolidated),
+    ("ipe", "store_postgres_live", Reason::DedicatedJob),
     ("ipe", "target_dir_windows_gnu", Reason::Unconsolidated),
     ("ipe", "tea_tui_cli_surface", Reason::Unconsolidated),
     ("ipe", "test_command", Reason::Unconsolidated),

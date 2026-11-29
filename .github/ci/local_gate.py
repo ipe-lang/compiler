@@ -86,6 +86,7 @@ CI_ONLY_REASONS = {
         "an inline workflow script bound to the runner layout; local parity "
         "needs it extracted into a tools/scripts entry point"
     ),
+    "service": "needs a service container the runner starts beside the job, such as a database server",
 }
 
 # Placeholder -> the text it stands for in CI. `{packages}` and

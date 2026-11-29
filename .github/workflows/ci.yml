@@ -505,6 +505,79 @@ jobs:
           tier: ${{ needs.changes.outputs.tests }}
           scope: ${{ needs.changes.outputs.code }}
 
+  # A Postgres-database project built and run against a live Postgres server:
+  # an all-TEXT Store creates, inserts and reads back, and the auth schema
+  # creates. The server is a service container at the oldest published release
+  # at or above POSTGRES_VERSION_FLOOR (9.5, src/runtime/rust/src/db.rs), pinned
+  # by digest. It trusts every connection, so the URL carries no password; the
+  # container lives only as long as this job, on the runner's loopback. The test
+  # returns early when IPE_TEST_PG_URL is unset, so the first step fails the job
+  # unless the variable is set and the server accepts connections.
+  store-postgres-run:
+    runs-on: ubuntu-latest
+    needs: [changes, quick-check]
+    # Heavy (an emitted Postgres build + nextest --profile ci): tests phase.
+    if: needs.changes.outputs.tests == 'true' && needs.changes.outputs.code == 'true'
+    services:
+      postgres:
+        image: postgres:9.5@sha256:75ebf479151a8fd77bf2fed46ef76ce8d518c23264734c48f2d1de42b4eb40ae
+        env:
+          POSTGRES_USER: ipe
+          POSTGRES_DB: ipe
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ipe -d ipe"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
+      IPE_RUNTIME_DIR: ${{ github.workspace }}/src/runtime/rust/src
+      IPE_TEST_PG_URL: postgres://ipe@127.0.0.1:5432/ipe
+    steps:
+      - name: Assert the live Postgres server is reachable
+        run: |
+          test -n "$IPE_TEST_PG_URL"
+          timeout 30 bash -c 'until (exec 3<>/dev/tcp/127.0.0.1/5432) 2>/dev/null; do sleep 1; done'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/rust-toolchain-pinned
+      - uses: ./.github/actions/mold
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ipe-nextest-deps
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@23d41aa71228a2692ee31bb433f070fd4bdc6661 # nextest
+        with:
+          tool: nextest@0.9.146
+      - name: Live Postgres store and auth schema
+        env:
+          IPE_E2E: "1"
+          IPE_ORACLE_SHARED_TARGET: ${{ github.workspace }}/.cache/oracle-shared-target
+        run: cargo nextest run -p ipe --test store_postgres_live --profile ci
+
+  # Required context for `store-postgres-run`: the phase verdict (see the header).
+  store-postgres:
+    name: store-postgres
+    runs-on: ubuntu-latest
+    needs: [changes, store-postgres-run]
+    if: always()
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions/phase-verdict
+      - name: Judge the aggregated jobs
+        uses: ./.github/actions/phase-verdict
+        with:
+          results: >-
+            changes=${{ needs.changes.result }}
+            store-postgres-run=${{ needs.store-postgres-run.result }}
+          phase: tests
+          tier: ${{ needs.changes.outputs.tests }}
+          scope: ${{ needs.changes.outputs.code }}
+
   # The release workflow's Linux targets, type-checked before a release is cut:
   # each release leg's `cargo build` is a `cargo check` here, on the same runner,
   # target and pinned toolchain, so a Linux target that cannot compile surfaces

@@ -335,6 +335,11 @@ const ENV_SKIPS: &[(&str, &str, &str)] = &[
         "the static-linking tier is opt-in and needs a static toolchain",
     ),
     (
+        "src/ipe-cli/tests/store_postgres_live.rs",
+        "text_store_and_auth_schema_round_trip_on_live_postgres",
+        "the live Postgres server runs only in the store-postgres job",
+    ),
+    (
         "src/ipe-cli/tests/audit_native.rs",
         "used_but_undeclared_network_rejects_naming_the_axis_standing_canary",
         JAIL_ABSENT,

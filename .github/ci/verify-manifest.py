@@ -2293,6 +2293,7 @@ INLINE_DECIDERS: dict[tuple[str, str], str] = {
     ("ci.yml", "seal-slice-cover"): "Prove the e2e shards partition the archived test set",
     ("ci.yml", "seal-smoke-run"): "Emit + build + run (examples/shapes/non-tea/hello-world)",
     ("ci.yml", "shapes-examples"): "Check + emit + build every first-party shape",
+    ("ci.yml", "store-postgres-run"): "Live Postgres store and auth schema",
     ("ci.yml", "test-run"): (
         'cargo nextest run --archive-file nextest.tar.zst --workspace-remap . --partition "count:$SHARD/4" --profile ci'
     ),

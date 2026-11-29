@@ -148,6 +148,10 @@
     "integration_id": 15368
   },
   {
+    "context": "store-postgres",
+    "integration_id": 15368
+  },
+  {
     "context": "test",
     "integration_id": 15368
   },

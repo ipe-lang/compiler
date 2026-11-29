@@ -46,7 +46,7 @@
 #                 same, library crates only), {repo_root}, {target_dir}.
 #   covered-by    Another gate context whose local run exercises this one.
 #   ci-only       Not reproducible locally: platform | privileged | classifier |
-#                 run-history | pull-request-state | inline-script.
+#                 run-history | pull-request-state | inline-script | service.
 # `.github/ci/local_gate.py` parses and verifies these; the verifier refuses a
 # gate without one and a local command that drifts from CI.
 
@@ -402,6 +402,13 @@ checks:
             IPE_RUNTIME_DIR: "{repo_root}/src/runtime/rust/src"
             IPE_ORACLE_SHARED_TARGET: "{oracle_target}"
     aggregates: [registry-admission-run]
+  - context: store-postgres
+    disposition: gate
+    producer: ci.yml
+    local:
+      ci-only: service
+    guards: Correctness
+    aggregates: [store-postgres-run]
   - context: release-targets
     disposition: gate
     producer: ci.yml
