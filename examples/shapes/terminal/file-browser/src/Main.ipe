@@ -35,7 +35,7 @@ import Ipe.Ui.Tui exposing (Screen)
 
 type Msg
     = Listed (Result Error (List String))
-    | Opened (Result Error (List Int))
+    | Opened (Result Error Bytes)
     | MoveUp
     | MoveDown
     | Open
