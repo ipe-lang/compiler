@@ -2274,7 +2274,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert!(frames() >= 2, "the stage turns: {:?}", buf.text());
-        live.finish(true);
+        live.finish(Ok(()));
         assert_eq!(buf.handles(), 1, "the ticker joined and let go");
         let out = buf.text();
         let Some((_, after)) = out.split_once(crate::style::glyph::OK) else {
