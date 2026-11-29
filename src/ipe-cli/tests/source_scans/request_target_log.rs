@@ -17,12 +17,16 @@
 //!   field, `.path_and_query()`, `request_path(..)`, `strict_url(..)`,
 //!   `.headers()` or a `.headers` field, a `.path()`/`.query()` on a URI or a
 //!   parsed strict URL, a client-supplied field of a request binding, or a
-//!   binding typed by [`REQUEST_TYPES`] or by an extractor of
-//!   [`GENERIC_EXTRACTORS`].
+//!   binding whose type holds one of [`REQUEST_TYPES`] or an extractor of
+//!   [`GENERIC_EXTRACTORS`] anywhere: behind a reference, in a tuple, slice
+//!   or array, or as a type argument (`Option<Extension<StrictUrl>>`).
 //! - `RouteLabel`'s route constructors ([`LABEL_CTORS`]) are called only by
 //!   the functions [`LABEL_BUILDERS`] pins, each with its call count; every
 //!   constructor is crate-private, and `RouteLabel` gains no constructor and
-//!   no conversion unreviewed.
+//!   no conversion unreviewed: it stays a tuple struct of private fields with
+//!   only the derives of [`LABEL_DERIVES`] and the attributes of
+//!   [`LABEL_ATTRS`], and its tuple constructor is called only inside the
+//!   functions of [`LABEL_FNS`].
 //!
 //! A function is keyed by its file, inline modules, impl and name; a key that
 //! repeats in one file (two `cfg` variants of one function) takes an ordinal
@@ -98,7 +102,15 @@ const REQUEST_FIELDS: &[&str] = &[
 ];
 
 /// The types a binding of which holds request data, whatever its name.
-const REQUEST_TYPES: &[&str] = &["HeaderMap", "Parts", "TypedHeader", "OriginalUri"];
+const REQUEST_TYPES: &[&str] = &[
+    "HeaderMap",
+    "Parts",
+    "TypedHeader",
+    "OriginalUri",
+    "Uri",
+    "PathAndQuery",
+    "StrictUrl",
+];
 
 /// The axum extractors that hold request data when they carry a type
 /// argument (`Path<T>`, `Query<T>`), named bare or under `axum::extract`; a
@@ -130,6 +142,13 @@ const LABEL_FNS: &[&str] = &[
 
 /// The one trait `RouteLabel` implements by hand.
 const LABEL_TRAITS: &[&str] = &["Display"];
+
+/// The traits `RouteLabel` derives; none builds a label from outside data.
+const LABEL_DERIVES: &[&str] = &["Clone", "Debug", "PartialEq", "Eq"];
+
+/// The attributes `RouteLabel`'s definition may carry: a derive can add a
+/// constructor (`Default`, `Deserialize`), and so can any attribute macro.
+const LABEL_ATTRS: &[&str] = &["doc", "derive"];
 
 /// Whether a `use … as` alias of `name` is resolved back to it.
 fn is_watched(name: &str) -> bool {
@@ -174,14 +193,15 @@ const EXCEPTIONS: &[Exception] = &[
         key: "web/console.rs::ingest",
         calls: 1,
         reason: "reads the request head only for the ingest token and same-origin \
-         gate; the spans it records are the authenticated federation payload, \
-         never this request's target or headers",
+         gate; the spans it records are the gated federation payload's span \
+         names, scrubbed and capped, never this request's target or headers",
     },
     Exception {
         key: "web/mod.rs::build_web_router",
         calls: 2,
-        reason: "its one request binding is the stream route's header map, handed \
-         unread to `sse_handler`; its two log lines are startup posture lines",
+        reason: "its request bindings are the stream route's header map and strict \
+         URL, handed unread to `sse_handler`; its two log lines are startup \
+         posture lines",
     },
     Exception {
         key: "web/mod.rs::handlers::event_handler",
@@ -347,7 +367,8 @@ fn type_head(ty: &Type) -> Option<String> {
 
 /// Whether a binding of type `ty` holds request data: a type of
 /// [`REQUEST_TYPES`], or an extractor of [`GENERIC_EXTRACTORS`] with a type
-/// argument.
+/// argument, anywhere in `ty` (`Option<Extension<StrictUrl>>`,
+/// `(StatusCode, HeaderMap)`, `&[Uri]`).
 fn is_request_type(ty: &Type) -> bool {
     match ty {
         Type::Path(p) => {
@@ -356,15 +377,35 @@ fn is_request_type(ty: &Type) -> bool {
                 return false;
             };
             let name = last.ident.to_string();
-            REQUEST_TYPES.contains(&name.as_str())
+            let held = REQUEST_TYPES.contains(&name.as_str())
                 || (GENERIC_EXTRACTORS.contains(&name.as_str())
                     && matches!(last.arguments, syn::PathArguments::AngleBracketed(_))
-                    && segs.all(|s| EXTRACTOR_PREFIX.iter().any(|x| s.ident == x)))
+                    && segs.all(|s| EXTRACTOR_PREFIX.iter().any(|x| s.ident == x)));
+            held || p
+                .path
+                .segments
+                .iter()
+                .any(|s| holds_request_type(&s.arguments))
         }
         Type::Reference(r) => is_request_type(&r.elem),
         Type::Paren(p) => is_request_type(&p.elem),
         Type::Group(g) => is_request_type(&g.elem),
+        Type::Ptr(p) => is_request_type(&p.elem),
+        Type::Slice(s) => is_request_type(&s.elem),
+        Type::Array(a) => is_request_type(&a.elem),
+        Type::Tuple(t) => t.elems.iter().any(is_request_type),
         _ => false,
+    }
+}
+
+/// Whether a path segment's type arguments hold a request type.
+fn holds_request_type(args: &syn::PathArguments) -> bool {
+    match args {
+        syn::PathArguments::AngleBracketed(args) => args
+            .args
+            .iter()
+            .any(|arg| matches!(arg, syn::GenericArgument::Type(inner) if is_request_type(inner))),
+        syn::PathArguments::None | syn::PathArguments::Parenthesized(_) => false,
     }
 }
 
@@ -863,16 +904,23 @@ fn label_departures(found: &BTreeMap<LabelSite, usize>, builders: &[LabelBuilder
 }
 
 /// Every way the production items of `src` widen `RouteLabel`: a visible
-/// field, a public or unlisted function, or a hand-written trait impl other
-/// than [`LABEL_TRAITS`].
+/// field, a definition that is not a tuple struct of private fields, an
+/// attribute other than [`LABEL_ATTRS`], a derive other than
+/// [`LABEL_DERIVES`], a public or unlisted function, a hand-written trait impl
+/// other than [`LABEL_TRAITS`], or a use of the tuple constructor outside the
+/// functions of [`LABEL_FNS`].
 fn label_surface(name: &str, src: &str) -> Vec<String> {
     let parsed = syn::parse_file(src);
     assert!(parsed.is_ok(), "{name}: does not parse as Rust");
     let mut surface = LabelSurface {
         file: name,
         out: Vec::new(),
+        aliases: Aliases::default(),
+        label_impl: Vec::new(),
+        admitted: false,
     };
     if let Ok(file) = &parsed {
+        surface.aliases = Aliases::of(file);
         surface.visit_file(file);
     }
     surface.out
@@ -882,9 +930,98 @@ fn label_surface(name: &str, src: &str) -> Vec<String> {
 struct LabelSurface<'n> {
     file: &'n str,
     out: Vec<String>,
+    aliases: Aliases,
+    /// Whether each enclosing impl is one of `RouteLabel`'s.
+    label_impl: Vec<bool>,
+    /// Whether the code visited is the body of a function of [`LABEL_FNS`]
+    /// in `RouteLabel`'s inherent impl, the one place its tuple constructor
+    /// is called.
+    admitted: bool,
 }
 
 impl LabelSurface<'_> {
+    /// Whether `name`, as an expression, is `RouteLabel`'s tuple constructor:
+    /// `RouteLabel` under any path or alias, or `Self` in its own impl.
+    fn is_tuple_ctor(&self, name: &str) -> bool {
+        self.aliases.canon(name) == ROUTE_LABEL
+            || (name == "Self" && self.label_impl.last().is_some_and(|l| *l))
+    }
+
+    /// One use of the tuple constructor, refused unless admitted.
+    fn tuple_ctor(&mut self) {
+        if !self.admitted {
+            self.out.push(format!(
+                "{}: `RouteLabel`'s tuple constructor is used outside its admitted \
+                 functions; a route label is built only through them",
+                self.file
+            ));
+        }
+    }
+
+    /// The tuple-constructor calls a macro body's tokens hold.
+    fn scan_tokens(&mut self, tokens: proc_macro2::TokenStream) {
+        let trees: Vec<TokenTree> = tokens.into_iter().collect();
+        for pair in trees.windows(2) {
+            if let [name, group] = pair
+                && is_paren(group)
+                && let TokenTree::Ident(name) = name
+                && self.is_tuple_ctor(&name.to_string())
+            {
+                self.tuple_ctor();
+            }
+        }
+        for tree in trees {
+            if let TokenTree::Group(group) = tree {
+                self.scan_tokens(group.stream());
+            }
+        }
+    }
+
+    /// The widenings of `RouteLabel`'s definition `attrs`: an attribute other
+    /// than [`LABEL_ATTRS`] or a derive other than [`LABEL_DERIVES`].
+    fn definition_attrs(&mut self, attrs: &[syn::Attribute]) {
+        for attr in attrs {
+            let name = attr
+                .path()
+                .segments
+                .last()
+                .map(|s| s.ident.to_string())
+                .unwrap_or_default();
+            if !LABEL_ATTRS.contains(&name.as_str()) {
+                self.out.push(format!(
+                    "{}: `#[{name}]` on `RouteLabel` is an attribute no review admitted",
+                    self.file
+                ));
+                continue;
+            }
+            if name != "derive" {
+                continue;
+            }
+            match attr.parse_args_with(Punctuated::<syn::Path, Token![,]>::parse_terminated) {
+                Ok(derived) => {
+                    for path in &derived {
+                        let trait_name = path
+                            .segments
+                            .last()
+                            .map(|s| s.ident.to_string())
+                            .unwrap_or_default();
+                        if !LABEL_DERIVES.contains(&trait_name.as_str()) {
+                            self.out.push(format!(
+                                "{}: `RouteLabel` derives `{trait_name}`, a trait no review \
+                                 admitted",
+                                self.file
+                            ));
+                        }
+                    }
+                }
+                Err(_) => self.out.push(format!(
+                    "{}: `RouteLabel`'s derive list does not parse",
+                    self.file
+                )),
+            }
+        }
+    }
+
     /// The widenings of `RouteLabel`'s inherent impl `item`.
     fn inherent(&mut self, item: &ItemImpl) {
         for member in &item.items {
@@ -918,29 +1055,135 @@ impl<'ast> Visit<'ast> for LabelSurface<'_> {
     }
 
     fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
-        if item.ident == ROUTE_LABEL
-            && item
+        if item.ident == ROUTE_LABEL {
+            if item
                 .fields
                 .iter()
                 .any(|f| !matches!(f.vis, Visibility::Inherited))
-        {
-            self.out
-                .push(format!("{}: a `RouteLabel` field is visible", self.file));
+            {
+                self.out
+                    .push(format!("{}: a `RouteLabel` field is visible", self.file));
+            }
+            self.definition_attrs(&item.attrs);
         }
+        visit::visit_item_struct(self, item);
+    }
+
+    /// An enum's variants and a type alias's target are public wherever the
+    /// type is, so either shape builds a label outside the runtime.
+    fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {
+        if item.ident == ROUTE_LABEL {
+            self.out.push(format!(
+                "{}: `RouteLabel` is an enum, whose variants are public",
+                self.file
+            ));
+        }
+        visit::visit_item_enum(self, item);
+    }
+
+    fn visit_item_type(&mut self, item: &'ast syn::ItemType) {
+        if item.ident == ROUTE_LABEL {
+            self.out.push(format!(
+                "{}: `RouteLabel` is a type alias, built wherever its target is",
+                self.file
+            ));
+        }
+        visit::visit_item_type(self, item);
+    }
+
+    fn visit_item_union(&mut self, item: &'ast syn::ItemUnion) {
+        if item.ident == ROUTE_LABEL {
+            self.out
+                .push(format!("{}: `RouteLabel` is a union", self.file));
+        }
+        visit::visit_item_union(self, item);
     }
 
     fn visit_item_impl(&mut self, item: &'ast ItemImpl) {
-        if type_head(&item.self_ty).is_none_or(|head| head != ROUTE_LABEL) {
+        let is_label =
+            type_head(&item.self_ty).is_some_and(|head| self.aliases.canon(&head) == ROUTE_LABEL);
+        if !is_label {
+            self.label_impl.push(false);
+            visit::visit_item_impl(self, item);
+            self.label_impl.pop();
             return;
         }
-        match item.trait_.as_ref().and_then(|(t, _)| t.segments.last()) {
-            Some(t) if !LABEL_TRAITS.iter().any(|l| t.ident == l) => self.out.push(format!(
-                "{}: `impl {} for RouteLabel` is a conversion no review admitted",
-                self.file, t.ident
-            )),
-            Some(_) => {}
-            None => self.inherent(item),
+        let inherent = match item.trait_.as_ref().and_then(|(t, _)| t.segments.last()) {
+            Some(t) if !LABEL_TRAITS.iter().any(|l| t.ident == l) => {
+                self.out.push(format!(
+                    "{}: `impl {} for RouteLabel` is a conversion no review admitted",
+                    self.file, t.ident
+                ));
+                false
+            }
+            Some(_) => false,
+            None => {
+                self.inherent(item);
+                true
+            }
+        };
+        self.label_impl.push(true);
+        for member in &item.items {
+            if cfg_test_only(impl_item_attrs(member)) {
+                continue;
+            }
+            let admitted = matches!(member, ImplItem::Fn(f)
+                if inherent && LABEL_FNS.iter().any(|l| f.sig.ident == l));
+            let outer = std::mem::replace(&mut self.admitted, admitted);
+            self.visit_impl_item(member);
+            self.admitted = outer;
         }
+        self.label_impl.pop();
+    }
+
+    fn visit_impl_item(&mut self, item: &'ast ImplItem) {
+        if !cfg_test_only(impl_item_attrs(item)) {
+            visit::visit_impl_item(self, item);
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        if cfg_test_only(expr_attrs(expr)) {
+            return;
+        }
+        match expr {
+            Expr::Path(p)
+                if p.qself.is_none()
+                    && p.path
+                        .segments
+                        .last()
+                        .is_some_and(|s| self.is_tuple_ctor(&s.ident.to_string())) =>
+            {
+                self.tuple_ctor();
+            }
+            Expr::Struct(s)
+                if s.qself.is_none()
+                    && s.path
+                        .segments
+                        .last()
+                        .is_some_and(|seg| self.is_tuple_ctor(&seg.ident.to_string())) =>
+            {
+                self.tuple_ctor();
+            }
+            _ => {}
+        }
+        visit::visit_expr(self, expr);
+    }
+
+    fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
+        let attrs: &[syn::Attribute] = match stmt {
+            syn::Stmt::Local(local) => &local.attrs,
+            syn::Stmt::Macro(mac) => &mac.attrs,
+            syn::Stmt::Item(_) | syn::Stmt::Expr(..) => &[],
+        };
+        if !cfg_test_only(attrs) {
+            visit::visit_stmt(self, stmt);
+        }
+    }
+
+    fn visit_macro(&mut self, mac: &'ast Macro) {
+        self.scan_tokens(mac.tokens.clone());
+        visit::visit_macro(self, mac);
     }
 }
 
@@ -1018,6 +1261,14 @@ fn a_binding_of_a_request_type_beside_a_sink_is_refused() {
         "OriginalUri(original): OriginalUri",
         "Path(id): Path<String>",
         "axum::extract::Query(q): axum::extract::Query<Params>",
+        "target: &axum::http::Uri",
+        "pq: PathAndQuery",
+        "url: &StrictUrl",
+        "parsed: Option<axum::Extension<crate::server::StrictUrl>>",
+        "h: Option<&HeaderMap>",
+        "answer: &(StatusCode, HeaderMap)",
+        "targets: &[Uri]",
+        "Path(id): Option<Path<String>>",
     ] {
         let src = format!("fn handle({param}) {{ record_log(\"info\", \"fixed\"); }}");
         assert_eq!(fixture(&src), ["fixture.rs::handle"], "`{param}`");
@@ -1029,7 +1280,10 @@ fn a_std_path_or_a_query_builder_binding_is_no_request_read() {
     for param in [
         "dir: &Path",
         "dir: &std::path::Path",
+        "dir: Cow<'_, Path>",
+        "dirs: Vec<PathBuf>",
         "q: sqlx::query::Query<'q, DB, A>",
+        "q: Option<sqlx::query::Query<'q, DB, A>>",
     ] {
         let src = format!("fn handle({param}) {{ record_log(\"io\", \"fixed\"); }}");
         assert!(fixture(&src).is_empty(), "`{param}`");
@@ -1103,6 +1357,25 @@ fn a_uri_read_inside_an_unparsed_macro_body_is_seen() {
     ] {
         let src = format!("fn handle(x: X) {{ m!(=> {read}); record_log(\"info\", \"fixed\"); }}");
         assert_eq!(fixture(&src), ["fixture.rs::handle"], "`{read}`");
+    }
+}
+
+/// Each read call is seen in a macro body on its own: called free, so no
+/// `.headers` field or URI binding stands in for it.
+#[test]
+fn every_read_call_inside_an_unparsed_macro_body_is_seen() {
+    for call in READ_CALLS {
+        let src =
+            format!("fn handle(x: X) {{ m!(=> {call}(x)); record_log(\"info\", \"fixed\"); }}");
+        assert_eq!(fixture(&src), ["fixture.rs::handle"], "`{call}`");
+    }
+}
+
+#[test]
+fn a_sink_called_as_a_method_is_a_sink() {
+    for sink in SINKS {
+        let src = format!("fn handle(req: Request, t: T) {{ t.{sink}(\"x\", req.uri()); }}");
+        assert_eq!(fixture(&src), ["fixture.rs::handle"], "`.{sink}()`");
     }
 }
 
@@ -1289,6 +1562,52 @@ fn a_widened_route_label_is_red() {
         impl RouteLabel { pub(crate) fn of_web(p: &RoutePattern) -> Self { make(p) } }\n\
         impl std::fmt::Display for RouteLabel { }";
     assert!(label_surface("fixture.rs", admitted).is_empty());
+}
+
+/// A label built from outside data by a derive, an attribute macro, another
+/// type shape, or the tuple constructor outside the admitted functions is a
+/// widening as surely as a public function is.
+#[test]
+fn a_route_label_built_around_its_constructors_is_red() {
+    for src in [
+        "#[derive(Clone, Default)]\nstruct RouteLabel(Label);",
+        "#[derive(serde::Deserialize)]\nstruct RouteLabel(Label);",
+        "#[serde_with::serde_as]\nstruct RouteLabel(Label);",
+        "#[cfg_attr(feature = \"serde\", derive(serde::Deserialize))]\nstruct RouteLabel(Label);",
+        "pub enum RouteLabel { Route(String) }",
+        "pub type RouteLabel = String;",
+        "fn from_text(t: &str) -> RouteLabel { RouteLabel(Label::Route(t.into())) }",
+        "fn from_text(t: Label) -> RouteLabel { crate::encoding::RouteLabel(t) }",
+        "use crate::encoding::RouteLabel as Named;\nfn from_text(t: Label) -> Named { Named(t) }",
+        "fn all(ls: Vec<Label>) -> Vec<RouteLabel> { ls.into_iter().map(RouteLabel).collect() }",
+        "fn from_text(t: Label) -> RouteLabel { RouteLabel { 0: t } }",
+        "fn stamp() -> Vec<RouteLabel> { vec![RouteLabel(Label::Unrouted)] }",
+        "impl RouteLabel { pub(crate) const ROOT: Self = Self(Label::Unrouted); }",
+        "impl std::fmt::Display for RouteLabel { fn fmt(&self, f: &mut F) -> R { let _ = Self(Label::Unrouted); Ok(()) } }",
+        "type Named = RouteLabel;\nimpl Named { const ROOT: Self = Self(Label::Unrouted); }",
+    ] {
+        assert_eq!(label_surface("fixture.rs", src).len(), 1, "{src}");
+    }
+    let admitted = "/// The route.\n\
+        #[derive(Clone, Debug, PartialEq, Eq)]\n\
+        pub struct RouteLabel(Label);\n\
+        impl RouteLabel {\n\
+            pub(crate) fn of_web(p: &RoutePattern) -> Self { Self(Label::Route(make(p))) }\n\
+            pub(crate) const fn unrouted() -> Self { Self(Label::Unrouted) }\n\
+        }\n\
+        impl std::fmt::Display for RouteLabel {\n\
+            fn fmt(&self, f: &mut F) -> R { match &self.0 { Label::Unrouted => f.write_str(\"x\"), _ => write!(f, \"{}\", 1) } }\n\
+        }\n\
+        fn other() -> Wrapper { Wrapper(Label::Unrouted) }\n\
+        impl Other { fn new() -> Self { Self(1) } }\n\
+        fn read(l: &RouteLabel) -> String { l.to_string() }\n\
+        #[cfg(test)]\n\
+        fn planted() -> RouteLabel { RouteLabel(Label::Unrouted) }";
+    assert!(
+        label_surface("fixture.rs", admitted).is_empty(),
+        "{:?}",
+        label_surface("fixture.rs", admitted)
+    );
 }
 
 /// Every listed name is a function the runtime defines, so a renamed sink,
