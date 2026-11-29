@@ -1306,7 +1306,8 @@ fn a_project_module_that_does_not_type_check_is_reported_not_missed() -> io::Res
     let (ok, stdout, stderr) = run_in(&dir, &["doc", "Shapes", "--plain"]);
     assert!(!ok, "an ill-typed package module must fail:\n{stdout}");
     assert!(
-        !stderr.contains("no documentation entry is named `Shapes`"),
+        !stderr.contains("no documentation entry is named `Shapes`")
+            && !stderr.contains("no module is named `Shapes`"),
         "the type error is reported, not a miss:\n{stderr}"
     );
     Ok(())
@@ -1324,14 +1325,12 @@ fn a_reserved_miss_in_an_unresolvable_package_still_misses_cleanly() -> io::Resu
     )?;
     let (ok, stdout, stderr) = run_in(&dir, &["doc", "Ipe.Nope"]);
     assert!(!ok, "`ipe doc Ipe.Nope` must miss:\n{stdout}");
-    assert!(
-        stderr.contains("no documentation entry is named `Ipe.Nope`"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("no module is named `Ipe.Nope`"), "{stderr}");
     let (ok, stdout, stderr) = run_in(&dir, &["doc", "Shapes"]);
     assert!(!ok, "`ipe doc Shapes` must fail:\n{stdout}");
     assert!(
-        !stderr.contains("no documentation entry is named `Shapes`"),
+        !stderr.contains("no documentation entry is named `Shapes`")
+            && !stderr.contains("no module is named `Shapes`"),
         "the unresolvable package is reported, not read as a miss:\n{stderr}"
     );
     Ok(())
@@ -1445,8 +1444,8 @@ fn a_lookup_writes_no_progress_bytes_off_a_terminal() -> io::Result<()> {
 }
 
 /// An unknown module-shaped key misses cleanly with the same suggestion frame
-/// every other key kind uses — never a silent empty page, never "unknown
-/// module".
+/// every other key kind uses — never a silent empty page — and its headline
+/// says no module carries the name, never that no entry does.
 #[test]
 fn an_unknown_module_key_misses_with_a_suggestion() -> io::Result<()> {
     let dir = fresh_dir("unknown_module")?;
@@ -1454,7 +1453,11 @@ fn an_unknown_module_key_misses_with_a_suggestion() -> io::Result<()> {
         let (ok, stdout, stderr) = run_in(&dir, &["doc", key]);
         assert!(!ok, "`ipe doc {key}` must miss:\n{stdout}\n{stderr}");
         assert!(
-            stderr.contains(&format!("no documentation entry is named `{key}`")),
+            stderr.contains(&format!("no module is named `{key}`")),
+            "{stderr}"
+        );
+        assert!(
+            !stderr.contains("no documentation entry is named"),
             "{stderr}"
         );
     }
