@@ -32,6 +32,17 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 #[cfg(any(feature = "db", feature = "redis_store", feature = "web"))]
 const MAX_CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024;
 
+/// The largest session map a file store reads.
+///
+/// Twice [`MAX_CHECKPOINT_BYTES`]: one checkpoint at that cap, base64-framed
+/// (four thirds its size) in its JSON row, still fits; a larger map starts
+/// empty, refused before serde walks it.
+const FILE_STORE_MAX_BYTES: u64 = MAX_CHECKPOINT_BYTES * 2;
+
+/// The line a file store logs when its map exceeds [`FILE_STORE_MAX_BYTES`]; it names no path.
+const FILE_STORE_OVER_CAP_MESSAGE: &str =
+    "session store: the file map exceeds its size cap; starting with no stored sessions";
+
 /// Wire-format epoch for the Model schema tag (H24). Must equal the
 /// backend's `emit_model_schema::WIRE_EPOCH` — the epoch is folded into the
 /// compile-time `IPE_WEB_MODEL_SCHEMA_TAG` each generated Ipe.Web binary
@@ -1285,24 +1296,60 @@ impl std::fmt::Display for PersistError {
 #[cfg(feature = "web")]
 impl std::error::Error for PersistError {}
 
+/// The session map at `path`, or an empty one when it is missing, unreadable, malformed, or over `cap` bytes.
+///
+/// The size is checked before the read and the read stops one byte past
+/// `cap`, so a map growing meanwhile is still turned back.
+fn read_map(path: &std::path::Path, cap: u64) -> HashMap<String, (String, i64)> {
+    use std::io::Read as _;
+    let Ok(file) = std::fs::File::open(path) else {
+        return HashMap::new();
+    };
+    if file.metadata().is_ok_and(|meta| meta.len() > cap) {
+        return over_cap_map();
+    }
+    let mut text = String::new();
+    let Ok(read) = file.take(cap.saturating_add(1)).read_to_string(&mut text) else {
+        return HashMap::new();
+    };
+    if !u64::try_from(read).is_ok_and(|read| read <= cap) {
+        return over_cap_map();
+    }
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+/// The empty map an over-cap session map starts as, its fixed line logged.
+fn over_cap_map() -> HashMap<String, (String, i64)> {
+    crate::system::emit_runtime_log("live", FILE_STORE_OVER_CAP_MESSAGE);
+    HashMap::new()
+}
+
 #[cfg(feature = "web")]
 impl<Model, Msg> FileStore<Model, Msg> {
-    /// Open (or create) the map at `path`, loading any existing checkpoints.
-    /// A missing / unreadable / malformed file starts empty — never an error,
-    /// never a panic: a dev handoff that cannot read a stale map simply begins
+    /// Open (or create) the map at `name`, loading any existing checkpoints.
+    ///
+    /// The location is proven first: the directories above the map, and the
+    /// map when it exists, must be writable by no other local user. A
+    /// missing, unreadable, malformed or over-cap map then starts empty, never
+    /// an error: a dev handoff that cannot read a stale map simply begins
     /// fresh (the same fail-soft posture the whole store family keeps).
-    #[must_use]
-    pub fn new(path: &str, ttl: Duration, schema_tag: [u8; 32]) -> Self {
-        let path = std::path::PathBuf::from(path);
-        // A symlink at the map path is never read through: the store starts
-        // empty, and `persist`'s rename later replaces the link itself.
-        let is_link = std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink());
-        let disk = (!is_link)
-            .then(|| std::fs::read_to_string(&path).ok())
-            .flatten()
-            .and_then(|s| serde_json::from_str::<HashMap<String, (String, i64)>>(&s).ok())
-            .unwrap_or_default();
-        FileStore {
+    ///
+    /// # Errors
+    ///
+    /// [`StoreLocationRefusal::File`] when the location cannot be proven private.
+    pub fn open(
+        name: &crate::path_core::LocalFileName,
+        ttl: Duration,
+        schema_tag: [u8; 32],
+    ) -> Result<Self, StoreLocationRefusal> {
+        let path = crate::scratch_host::prove_file_location(
+            std::path::Path::new(name.as_str()),
+            crate::env_registry::data::jail_attestation(),
+        )
+        .map_err(StoreLocationRefusal::File)?
+        .into_path();
+        let disk = read_map(&path, FILE_STORE_MAX_BYTES);
+        Ok(FileStore {
             path: crate::scratch_core::ReclaimedTarget::new(&path),
             disk: Mutex::new(disk),
             mem_cache: RwLock::new(HashMap::new()),
@@ -1311,7 +1358,16 @@ impl<Model, Msg> FileStore<Model, Msg> {
             streak: FaultStreak::new(),
             tombstones: Tombstones::new(ttl),
             admission: SidAdmission::new(),
-        }
+        })
+    }
+
+    /// Open the map at `path`, for a test that names it as text.
+    #[cfg(test)]
+    #[allow(clippy::expect_used)] // a test names a valid map path under its private root
+    pub(crate) fn open_text(path: &str, ttl: Duration, schema_tag: [u8; 32]) -> Self {
+        let name = crate::path_core::LocalFileName::parse_under(path, crate::path_core::HOST)
+            .expect("a local file name");
+        Self::open(&name, ttl, schema_tag).expect("a private map location")
     }
 
     /// Atomically rewrite the on-disk map from `disk`, observing the outcome.
@@ -1319,7 +1375,7 @@ impl<Model, Msg> FileStore<Model, Msg> {
     /// A write failure leaves the in-memory map as the source of truth for
     /// this process; the next mutation or sweep retries the whole map. Writes
     /// to a sibling temp file then renames, so a crash mid-write never leaves
-    /// a truncated map a later `new` would fail to parse (and thus silently
+    /// a truncated map a later `open` would fail to parse (and thus silently
     /// drop every session).
     ///
     /// The temp file is an [`AtomicSibling`](crate::scratch_core::AtomicSibling):
@@ -2469,6 +2525,8 @@ pub enum StorePathRefusal {
 /// Why a parsed store location was refused when it was opened.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StoreLocationRefusal {
+    /// The file store's map location could not be proven private.
+    File(crate::scratch_core::FileLocationRefusal<crate::scratch_host::ShownDir>),
     /// A connect-time policy gate refused the database.
     #[cfg(feature = "db")]
     Connect(crate::db::DbConnectError),
@@ -2653,28 +2711,123 @@ fn render_location_refusal(
     backend: &str,
     cause: &StoreLocationRefusal,
 ) -> std::fmt::Result {
-    use std::fmt::Write as _;
-    // The open error's own wording, the one rendering of an open refusal. A
-    // by-place match, so a build serving no persistent backend matches the
-    // then-empty enum with no arm.
-    let shown: String = match *cause {
-        #[cfg(feature = "db")]
-        StoreLocationRefusal::Connect(ref refused) => {
-            StoreOpenError::Connect(refused.clone()).to_string()
+    // The open error's own wording, the one rendering of an open refusal.
+    match *cause {
+        StoreLocationRefusal::File(ref refused) => {
+            write_file_location_refusal(out, backend, refused)
         }
         #[cfg(feature = "db")]
-        StoreLocationRefusal::Schema(ref failure) => {
-            StoreOpenError::Schema(failure.clone()).to_string()
-        }
+        StoreLocationRefusal::Connect(ref refused) => write_connect_refusal(
+            out,
+            backend,
+            &StoreOpenError::Connect(refused.clone()).to_string(),
+        ),
+        #[cfg(feature = "db")]
+        StoreLocationRefusal::Schema(ref failure) => write_connect_refusal(
+            out,
+            backend,
+            &StoreOpenError::Schema(failure.clone()).to_string(),
+        ),
         #[cfg(feature = "redis_store")]
-        StoreLocationRefusal::Redis(kind) => StoreOpenError::Redis(kind).to_string(),
-    };
+        StoreLocationRefusal::Redis(kind) => {
+            write_connect_refusal(out, backend, &StoreOpenError::Redis(kind).to_string())
+        }
+    }
+}
+
+/// Write that a `backend` store was refused at connect, quoting the open error's `shown` wording.
+#[cfg(any(feature = "db", feature = "redis_store"))]
+fn write_connect_refusal(
+    out: &mut crate::system::Render,
+    backend: &str,
+    shown: &str,
+) -> std::fmt::Result {
+    use std::fmt::Write as _;
     write!(out, "{STORE_VAR}={backend} refused at connect (")?;
-    out.quote(&shown);
+    out.quote(shown);
     write!(
         out,
         "); fix the connection URL or the server, or set {STORE_VAR}=file|memory"
     )
+}
+
+/// Write why the file store's map location was refused, and how to fix it.
+///
+/// A refused directory shows only as its scrubbed [`crate::scratch_host::ShownDir`];
+/// the map's own path never shows.
+fn write_file_location_refusal(
+    out: &mut crate::system::Render,
+    backend: &str,
+    refused: &crate::scratch_core::FileLocationRefusal<crate::scratch_host::ShownDir>,
+) -> std::fmt::Result {
+    use crate::scratch_core::{ChainRole, FileLocationRefusal};
+    use std::fmt::Write as _;
+    write!(out, "{STORE_VAR}={backend} refuses its session map: ")?;
+    match refused {
+        FileLocationRefusal::NoFileName => write!(out, "{STORE_PATH_VAR} names no file"),
+        FileLocationRefusal::HoldingDirMissing => out.write_str(
+            "the directory that would hold it does not exist; create it private to you \
+             (`mkdir -m 700 <dir>`)",
+        ),
+        FileLocationRefusal::ChainUnreadable { dir } => write!(
+            out,
+            "the directory {dir} on its path cannot be read, so the map cannot be proven private"
+        ),
+        FileLocationRefusal::ChainTooDeep => write!(
+            out,
+            "it lies more than {} directories deep",
+            crate::scratch_core::TRUSTED_CHAIN_MAX_COMPONENTS
+        ),
+        FileLocationRefusal::Untrusted { role, cause, dir } => {
+            let place = match role {
+                ChainRole::Holding => "holding it",
+                ChainRole::Ancestor => "above it",
+            };
+            write!(out, "the directory {dir} {place} ")?;
+            write_map_trust_cause(out, *cause)
+        }
+        FileLocationRefusal::FinalIsSymlink => write!(
+            out,
+            "it is a symbolic link; point {STORE_PATH_VAR} at the file the link names"
+        ),
+        FileLocationRefusal::FinalNotRegular => {
+            write!(
+                out,
+                "{STORE_PATH_VAR} names something other than a regular file"
+            )
+        }
+        FileLocationRefusal::FinalUnreadable => {
+            out.write_str("it cannot be read, so it cannot be proven private")
+        }
+        FileLocationRefusal::FinalUntrusted { cause } => {
+            out.write_str("the map file ")?;
+            write_map_trust_cause(out, *cause)
+        }
+        FileLocationRefusal::OutsideProfile => {
+            out.write_str("it lies outside your user profile; keep it under your profile directory")
+        }
+    }
+}
+
+/// Write what a trust verdict's refusal means for the session map, and how to fix it.
+fn write_map_trust_cause(
+    out: &mut crate::system::Render,
+    cause: crate::scratch_core::ScratchRefusal,
+) -> std::fmt::Result {
+    use crate::scratch_core::ScratchRefusal;
+    use std::fmt::Write as _;
+    match cause {
+        ScratchRefusal::NotADirectory => out.write_str("is not a real directory"),
+        ScratchRefusal::NotARegularFile => out.write_str("is not a regular file"),
+        ScratchRefusal::ForeignOwner => {
+            out.write_str("is owned by another user; keep the map under a directory you own")
+        }
+        ScratchRefusal::WritableByOthers | ScratchRefusal::NotPrivate => write!(
+            out,
+            "is writable by other users; remove their write access (`chmod go-w`) or point \
+             {STORE_PATH_VAR} into a directory only you can write (`mkdir -m 700 <dir>`)"
+        ),
+    }
 }
 
 impl StoreBackend {
@@ -2847,8 +3000,14 @@ where
     match request {
         StoreRequest::Memory => {}
         StoreRequest::File(name) => {
+            let store = FileStore::open(&name, ttl, schema_tag).map_err(|cause| {
+                StoreConfigError::Location {
+                    backend: "file",
+                    cause,
+                }
+            })?;
             crate::system::emit_runtime_log("live", chosen);
-            return Ok(Arc::new(FileStore::new(name.as_str(), ttl, schema_tag)));
+            return Ok(Arc::new(store));
         }
         #[cfg(feature = "db")]
         StoreRequest::Sqlite(name) => match SqliteStore::new(&name, ttl, schema_tag).await {
@@ -4104,7 +4263,8 @@ mod tests {
 
     /// Symlinks planted at the map path and its temp name are never followed.
     ///
-    /// The persisted map replaces the links, and their targets survive.
+    /// A link at the map path refuses the open; links planted after it are
+    /// replaced by the persisted map, and their targets survive.
     #[cfg(all(feature = "web", unix))]
     #[tokio::test]
     async fn file_store_never_writes_through_planted_symlinks() {
@@ -4119,15 +4279,34 @@ mod tests {
             std::os::unix::fs::symlink(&victim, &map).is_ok(),
             "map link"
         );
-        assert!(
-            std::os::unix::fs::symlink(&victim, dir.join("sessions.tmp")).is_ok(),
-            "temp link"
-        );
         let Some(p) = map.to_str() else {
             assert!(map.to_str().is_some(), "utf-8 temp path");
             return;
         };
-        let s: FileStore<i32, ()> = FileStore::new(p, Duration::from_secs(60), TEST_TAG);
+        let refused = crate::path_core::LocalFileName::parse_under(p, crate::path_core::HOST)
+            .ok()
+            .and_then(|name| {
+                FileStore::<i32, ()>::open(&name, Duration::from_secs(60), TEST_TAG).err()
+            });
+        assert!(
+            matches!(
+                refused,
+                Some(StoreLocationRefusal::File(
+                    crate::scratch_core::FileLocationRefusal::FinalIsSymlink
+                ))
+            ),
+            "{refused:?}"
+        );
+        assert!(std::fs::remove_file(&map).is_ok(), "unlink the map link");
+        let s: FileStore<i32, ()> = FileStore::open_text(p, Duration::from_secs(60), TEST_TAG);
+        assert!(
+            std::os::unix::fs::symlink(&victim, &map).is_ok(),
+            "map link"
+        );
+        assert!(
+            std::os::unix::fs::symlink(&victim, dir.join("sessions.tmp")).is_ok(),
+            "temp link"
+        );
         assert!(matches!(s.set("s1", handle_i32(7)).await, Installed::Held));
         assert_eq!(
             std::fs::read_to_string(&victim).ok().as_deref(),
@@ -4163,7 +4342,7 @@ mod tests {
             .collect();
         assert_eq!(raw.len(), 16, "{token}");
         assert!(matches!(
-            FileStore::<i32, ()>::new(p, Duration::from_secs(60), TEST_TAG)
+            FileStore::<i32, ()>::open_text(p, Duration::from_secs(60), TEST_TAG)
                 .set(sid, handle.clone())
                 .await,
             Installed::Held
@@ -4188,7 +4367,8 @@ mod tests {
             "the checkpoint holds no nonce"
         );
 
-        let restarted: FileStore<i32, ()> = FileStore::new(p, Duration::from_secs(60), TEST_TAG);
+        let restarted: FileStore<i32, ()> =
+            FileStore::open_text(p, Duration::from_secs(60), TEST_TAG);
         assert_eq!(restored_i32(&restarted, sid).await, Some(42));
         #[allow(clippy::expect_used)] // the test host's CSPRNG yields entropy
         let keys = crate::web::SessionKeys::mint().expect("fresh session keys");
@@ -4228,7 +4408,7 @@ mod tests {
             assert!(map.to_str().is_some(), "utf-8 temp path");
             return;
         };
-        let s: FileStore<i32, ()> = FileStore::new(p, Duration::from_secs(60), TEST_TAG);
+        let s: FileStore<i32, ()> = FileStore::open_text(p, Duration::from_secs(60), TEST_TAG);
         assert!(matches!(s.set("s1", handle_i32(7)).await, Installed::Held));
         assert!(matches!(s.delete("s1").await, Deleted::Removed));
         assert_eq!(
@@ -4236,13 +4416,14 @@ mod tests {
             vec![std::ffi::OsString::from("sessions.json")]
         );
 
-        // The map path is a non-empty directory: every rename fails.
+        // The map path becomes a non-empty directory after the open: every
+        // rename fails.
         let blocked = dir.join("blocked.json");
-        assert!(std::fs::create_dir_all(blocked.join("x")).is_ok(), "block");
         let Some(bp) = blocked.to_str() else {
             return;
         };
-        let s: FileStore<i32, ()> = FileStore::new(bp, Duration::from_secs(60), TEST_TAG);
+        let s: FileStore<i32, ()> = FileStore::open_text(bp, Duration::from_secs(60), TEST_TAG);
+        assert!(std::fs::create_dir_all(blocked.join("x")).is_ok(), "block");
         assert!(matches!(
             s.set("s1", handle_i32(7)).await,
             Installed::Refused(_)
@@ -4265,8 +4446,8 @@ mod tests {
     }
 
     /// `write_map` names the step that failed, never a bare `io::Error`: a
-    /// rename blocked by a non-empty directory is `Commit`, a missing parent
-    /// directory for the sibling itself is `CreateTemp`.
+    /// rename blocked by a non-empty directory is `Commit`, a parent directory
+    /// removed after the open is `CreateTemp`.
     #[cfg(feature = "web")]
     #[tokio::test]
     async fn file_store_write_map_names_the_failing_step() {
@@ -4276,22 +4457,25 @@ mod tests {
         assert!(std::fs::create_dir_all(&dir).is_ok(), "make scratch dir");
 
         let blocked = dir.join("blocked.json");
-        assert!(std::fs::create_dir_all(blocked.join("x")).is_ok(), "block");
         let Some(bp) = blocked.to_str() else {
             let _ = std::fs::remove_dir_all(&dir);
             return;
         };
-        let s: FileStore<i32, ()> = FileStore::new(bp, Duration::from_secs(60), TEST_TAG);
+        let s: FileStore<i32, ()> = FileStore::open_text(bp, Duration::from_secs(60), TEST_TAG);
+        assert!(std::fs::create_dir_all(blocked.join("x")).is_ok(), "block");
         let disk = s.disk.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let err = s.write_map(&disk).err();
         assert!(matches!(err, Some(PersistError::Commit(_))), "{err:?}");
 
-        let missing = dir.join("missing_parent").join("sessions.json");
+        let parent = dir.join("missing_parent");
+        assert!(std::fs::create_dir_all(&parent).is_ok(), "make the parent");
+        let missing = parent.join("sessions.json");
         let Some(mp) = missing.to_str() else {
             let _ = std::fs::remove_dir_all(&dir);
             return;
         };
-        let s2: FileStore<i32, ()> = FileStore::new(mp, Duration::from_secs(60), TEST_TAG);
+        let s2: FileStore<i32, ()> = FileStore::open_text(mp, Duration::from_secs(60), TEST_TAG);
+        assert!(std::fs::remove_dir(&parent).is_ok(), "remove the parent");
         let disk2 = s2.disk.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let err2 = s2.write_map(&disk2).err();
         assert!(
@@ -4347,8 +4531,9 @@ mod tests {
         };
         let bounded = tokio::time::timeout(Duration::from_secs(30), async {
             // The map path is a non-empty directory: the rename fails.
+            let s: FileStore<i32, ()> =
+                FileStore::open_text(p, Duration::from_secs(60), TEST_TAG);
             assert!(std::fs::create_dir_all(map.join("x")).is_ok(), "block");
-            let s: FileStore<i32, ()> = FileStore::new(p, Duration::from_secs(60), TEST_TAG);
             let h = handle_i32(1);
             let refused = s.set(SID, Arc::clone(&h)).await;
             assert!(
@@ -4416,8 +4601,8 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             return;
         };
+        let s: FileStore<i32, ()> = FileStore::open_text(p, Duration::from_secs(60), TEST_TAG);
         assert!(std::fs::create_dir_all(map.join("x")).is_ok(), "block");
-        let s: FileStore<i32, ()> = FileStore::new(p, Duration::from_secs(60), TEST_TAG);
         assert!(matches!(
             s.set("s1", handle_i32(1)).await,
             Installed::Refused(_)
@@ -4440,13 +4625,13 @@ mod tests {
         let p = path.to_str().unwrap();
         let _ = std::fs::remove_file(p);
         {
-            let s: FileStore<i32, ()> = FileStore::new(p, Duration::from_secs(60), TEST_TAG);
+            let s: FileStore<i32, ()> = FileStore::open_text(p, Duration::from_secs(60), TEST_TAG);
             assert!(matches!(s.set(SID, handle_i32(42)).await, Installed::Held));
             assert!(s.get(SID).await.is_some());
         }
         {
             // "rebuild": a new store, empty mem-cache → decodes the checkpoint.
-            let s: FileStore<i32, ()> = FileStore::new(p, Duration::from_secs(60), TEST_TAG);
+            let s: FileStore<i32, ()> = FileStore::open_text(p, Duration::from_secs(60), TEST_TAG);
             assert_eq!(
                 restored_i32(&s, SID).await,
                 Some(42),
@@ -4467,12 +4652,14 @@ mod tests {
         let p = path.to_str().unwrap();
         let _ = std::fs::remove_file(p);
         {
-            let s: FileStore<i32, ()> = FileStore::new(p, Duration::from_secs(60), [0xAA; 32]);
+            let s: FileStore<i32, ()> =
+                FileStore::open_text(p, Duration::from_secs(60), [0xAA; 32]);
             assert!(matches!(s.set(SID, handle_i32(42)).await, Installed::Held));
         }
         {
             // "rebuild with a changed Model": same file, different tag.
-            let s: FileStore<i32, ()> = FileStore::new(p, Duration::from_secs(60), [0xBB; 32]);
+            let s: FileStore<i32, ()> =
+                FileStore::open_text(p, Duration::from_secs(60), [0xBB; 32]);
             assert!(
                 restored_i32(&s, SID).await.is_none(),
                 "a foreign-schema checkpoint must be rejected before deserialize"
@@ -4481,7 +4668,184 @@ mod tests {
         let _ = std::fs::remove_file(p);
     }
 
-    /// A malformed / truncated on-disk map does NOT crash `new` — it starts
+    /// The file store refuses a map whose directory another local user can write.
+    ///
+    /// The pure leg drives the judgement with injected facts: a holding
+    /// directory whose group write the posture does not grant, one writable
+    /// by others, and one another user owns each refuse, and so does a map
+    /// file with any of those faults or a link. The real leg opens a map in a
+    /// directory made writable by others, and its refusal shows the directory
+    /// only scrubbed, never the map's name.
+    #[cfg(unix)]
+    #[test]
+    fn file_store_refuses_an_untrusted_holding_dir() {
+        use crate::scratch_core::{
+            ChainEntry, ChainRole, DirId, EntryFacts, EntryKind, FileLocationRefusal, FinalEntry,
+            GroupWritePosture, Identity, JailAttestation, ScratchRefusal, judge_file_location,
+        };
+        use std::os::unix::fs::PermissionsExt as _;
+        let who = Identity {
+            euid: 1000,
+            egid: 1000,
+        };
+        let entry = |kind: EntryKind, owner: u32, group: u32, mode: u32| EntryFacts {
+            kind,
+            owner,
+            group,
+            mode,
+        };
+        let dir = |owner, group, mode| entry(EntryKind::Directory, owner, group, mode);
+        let file =
+            |owner, group, mode| FinalEntry::Found(entry(EntryKind::File, owner, group, mode));
+        let holding = std::path::Path::new("/srv/app");
+        let judge = |held: EntryFacts, last: FinalEntry| {
+            judge_file_location(
+                holding,
+                std::ffi::OsStr::new("sessions.json"),
+                who,
+                GroupWritePosture::PrivateGroup,
+                &JailAttestation::none(),
+                |at| {
+                    Ok(ChainEntry {
+                        facts: if at == holding {
+                            held
+                        } else {
+                            dir(0, 0, 0o40755)
+                        },
+                        id: DirId { dev: 1, ino: 2 },
+                    })
+                },
+                |_| last,
+            )
+        };
+        let private = dir(1000, 1000, 0o40700);
+        assert!(
+            judge(private, FinalEntry::Absent).is_ok_and(|at| at == holding.join("sessions.json")),
+            "a private holding directory passes"
+        );
+        assert!(judge(private, file(1000, 1000, 0o100600)).is_ok());
+        for (held, want) in [
+            (dir(1000, 2000, 0o40770), ScratchRefusal::WritableByOthers),
+            (dir(1000, 1000, 0o40777), ScratchRefusal::WritableByOthers),
+            (dir(2000, 2000, 0o40700), ScratchRefusal::ForeignOwner),
+        ] {
+            let refused = judge(held, FinalEntry::Absent);
+            assert!(
+                matches!(
+                    refused,
+                    Err(FileLocationRefusal::Untrusted { role: ChainRole::Holding, cause, .. })
+                        if cause == want
+                ),
+                "{held:?}: {refused:?}"
+            );
+        }
+        for (last, want) in [
+            (file(1000, 2000, 0o100660), ScratchRefusal::WritableByOthers),
+            (file(1000, 1000, 0o100666), ScratchRefusal::WritableByOthers),
+            (file(2000, 2000, 0o100600), ScratchRefusal::ForeignOwner),
+        ] {
+            let refused = judge(private, last);
+            assert!(
+                matches!(refused, Err(FileLocationRefusal::FinalUntrusted { cause }) if cause == want),
+                "{last:?}: {refused:?}"
+            );
+        }
+        assert!(matches!(
+            judge(private, FinalEntry::Link),
+            Err(FileLocationRefusal::FinalIsSymlink)
+        ));
+
+        let shared = crate::scratch_core::test_private_root()
+            .join(format!("ipetest_file_untrusted_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&shared);
+        assert!(std::fs::create_dir_all(&shared).is_ok(), "make scratch dir");
+        assert!(
+            std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).is_ok(),
+            "open the directory to others"
+        );
+        let map = shared.join("sessions.json");
+        let refused = map
+            .to_str()
+            .and_then(|p| {
+                crate::path_core::LocalFileName::parse_under(p, crate::path_core::HOST).ok()
+            })
+            .and_then(|name| {
+                FileStore::<i32, ()>::open(&name, Duration::from_secs(60), TEST_TAG).err()
+            });
+        let _ = std::fs::remove_dir_all(&shared);
+        let Some(cause) = refused else {
+            assert!(refused.is_some(), "a directory others can write is refused");
+            return;
+        };
+        assert!(
+            matches!(
+                cause,
+                StoreLocationRefusal::File(FileLocationRefusal::Untrusted {
+                    role: ChainRole::Holding,
+                    cause: ScratchRefusal::WritableByOthers,
+                    ..
+                })
+            ),
+            "{cause:?}"
+        );
+        let refused = StoreConfigError::Location {
+            backend: "file",
+            cause,
+        };
+        let raw = crate::system::refusal_text(&refused);
+        let scrubbed = crate::system::ScrubbedLine::of_refusal(&refused).to_string();
+        let shown = crate::scratch_host::ShownDir::of(&shared).to_string();
+        for text in [raw, scrubbed] {
+            assert!(!text.contains("sessions.json"), "{text}");
+            assert!(text.contains(&shown), "{text}");
+            assert!(text.contains("chmod go-w"), "{text}");
+        }
+    }
+
+    /// A session map over the read cap starts empty, refused before serde walks it.
+    ///
+    /// The seam leg reads one valid map under a cap one byte short of it, then
+    /// at its exact size; the real leg opens a sparse map one byte past
+    /// [`FILE_STORE_MAX_BYTES`], so no data is written.
+    #[test]
+    fn file_store_over_cap_map_starts_empty() {
+        let dir = crate::scratch_core::test_private_root()
+            .join(format!("ipetest_file_overcap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok(), "make scratch dir");
+        let map = dir.join("sessions.json");
+        let rows: HashMap<String, (String, i64)> =
+            HashMap::from([(SID.to_owned(), ("blob".to_owned(), 7))]);
+        let text = serde_json::to_string(&rows).unwrap_or_default();
+        assert!(std::fs::write(&map, &text).is_ok(), "write the map");
+        let size = u64::try_from(text.len()).unwrap_or(u64::MAX);
+        assert!(
+            read_map(&map, size.saturating_sub(1)).is_empty(),
+            "one byte over"
+        );
+        assert_eq!(read_map(&map, size), rows, "at the cap");
+
+        let sparse = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&map)
+            .and_then(|f| f.set_len(FILE_STORE_MAX_BYTES.saturating_add(1)));
+        assert!(sparse.is_ok(), "{sparse:?}");
+        let Some(p) = map.to_str() else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        let s: FileStore<i32, ()> = FileStore::open_text(p, Duration::from_secs(60), TEST_TAG);
+        assert!(
+            s.disk
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A malformed / truncated on-disk map does NOT crash `open` — it starts
     /// empty (fail-soft), so a dev handoff over a corrupt map begins fresh
     /// rather than faulting.
     #[cfg(feature = "web")]
@@ -4491,7 +4855,7 @@ mod tests {
             .join(format!("ipetest_filecorrupt_{}.json", std::process::id()));
         let p = path.to_str().unwrap();
         std::fs::write(p, b"{ this is not valid json").unwrap();
-        let s: FileStore<i32, ()> = FileStore::new(p, Duration::from_secs(60), TEST_TAG);
+        let s: FileStore<i32, ()> = FileStore::open_text(p, Duration::from_secs(60), TEST_TAG);
         assert!(
             restored_i32(&s, SID).await.is_none(),
             "a corrupt map must yield an empty store, not a panic"
@@ -4719,7 +5083,7 @@ mod tests {
         let init = || (0_i32, IpeCmd::<()>::None);
         let blob = encode_checkpoint(&TEST_TAG, Some(b"[]"), &41_i32).unwrap_or_default();
         assert!(seed(blob), "seed the sectioned row");
-        let s: FileStore<i32, ()> = FileStore::new(p, Duration::from_secs(60), TEST_TAG);
+        let s: FileStore<i32, ()> = FileStore::open_text(p, Duration::from_secs(60), TEST_TAG);
         assert!(matches!(
             reconstruct(&s, SID, &init).await,
             Rejoin::Restored { model: 41, section: CredSection::Present(section), .. }
@@ -4729,7 +5093,7 @@ mod tests {
             seed(framed_blob(&sectioned(3, b"[]", b""))),
             "seed the mis-framed row"
         );
-        let s: FileStore<i32, ()> = FileStore::new(p, Duration::from_secs(60), TEST_TAG);
+        let s: FileStore<i32, ()> = FileStore::open_text(p, Duration::from_secs(60), TEST_TAG);
         assert!(matches!(reconstruct(&s, SID, &init).await, Rejoin::Miss));
         let _ = std::fs::remove_file(p);
     }
@@ -5133,7 +5497,7 @@ mod tests {
             .join(format!("ipetest_perms_{}.json", std::process::id()));
         let p = path.to_string_lossy().into_owned();
         let _ = std::fs::remove_file(&p);
-        let s: FileStore<i32, ()> = FileStore::new(&p, Duration::from_secs(60), TEST_TAG);
+        let s: FileStore<i32, ()> = FileStore::open_text(&p, Duration::from_secs(60), TEST_TAG);
         assert!(matches!(s.set(SID, handle_i32(42)).await, Installed::Held));
         let meta = std::fs::metadata(&p);
         assert!(
@@ -5284,7 +5648,8 @@ mod tests {
         let _ = std::fs::remove_file(p);
         {
             // OLD binary: persist a two-field checkpoint under OLD_TAG.
-            let s: FileStore<OldModel, ()> = FileStore::new(p, Duration::from_secs(60), OLD_TAG);
+            let s: FileStore<OldModel, ()> =
+                FileStore::open_text(p, Duration::from_secs(60), OLD_TAG);
             assert!(matches!(
                 s.set(
                     SID,
@@ -5299,7 +5664,8 @@ mod tests {
         }
         {
             // NEW binary: three-field Model, NEW_TAG; `get_reconstructing` splices it.
-            let s: FileStore<NewModel, ()> = FileStore::new(p, Duration::from_secs(60), NEW_TAG);
+            let s: FileStore<NewModel, ()> =
+                FileStore::open_text(p, Duration::from_secs(60), NEW_TAG);
             let init = || {
                 (
                     NewModel {
@@ -5349,7 +5715,8 @@ mod tests {
         let p = path.to_str().unwrap();
         let _ = std::fs::remove_file(p);
         {
-            let s: FileStore<OldModel, ()> = FileStore::new(p, Duration::from_secs(60), OLD_TAG);
+            let s: FileStore<OldModel, ()> =
+                FileStore::open_text(p, Duration::from_secs(60), OLD_TAG);
             assert!(matches!(
                 s.set(
                     SID,
@@ -5364,7 +5731,7 @@ mod tests {
         }
         {
             let s: FileStore<RetypedModel, ()> =
-                FileStore::new(p, Duration::from_secs(60), NEW_TAG);
+                FileStore::open_text(p, Duration::from_secs(60), NEW_TAG);
             let init = || {
                 (
                     RetypedModel {
@@ -5392,7 +5759,8 @@ mod tests {
         let p = path.to_str().unwrap();
         let _ = std::fs::remove_file(p);
         {
-            let s: FileStore<OldModel, ()> = FileStore::new(p, Duration::from_secs(60), OLD_TAG);
+            let s: FileStore<OldModel, ()> =
+                FileStore::open_text(p, Duration::from_secs(60), OLD_TAG);
             assert!(matches!(
                 s.set(
                     SID,
@@ -5407,7 +5775,7 @@ mod tests {
         }
         {
             let s: FileStore<RemovedModel, ()> =
-                FileStore::new(p, Duration::from_secs(60), NEW_TAG);
+                FileStore::open_text(p, Duration::from_secs(60), NEW_TAG);
             let init = || (RemovedModel { count: 0 }, init_marker());
             assert!(
                 matches!(reconstruct(&s, SID, &init).await, Rejoin::Miss),
@@ -5428,7 +5796,8 @@ mod tests {
         let p = path.to_str().unwrap();
         let _ = std::fs::remove_file(p);
         {
-            let s: FileStore<OldModel, ()> = FileStore::new(p, Duration::from_secs(60), OLD_TAG);
+            let s: FileStore<OldModel, ()> =
+                FileStore::open_text(p, Duration::from_secs(60), OLD_TAG);
             assert!(matches!(
                 s.set(
                     SID,
@@ -5442,7 +5811,8 @@ mod tests {
             ));
         }
         {
-            let s: FileStore<OldModel, ()> = FileStore::new(p, Duration::from_secs(60), OLD_TAG);
+            let s: FileStore<OldModel, ()> =
+                FileStore::open_text(p, Duration::from_secs(60), OLD_TAG);
             // `init` here would be WRONG if consulted (different values); the
             // exact-tag fast path must ignore it entirely.
             let init = || {
@@ -5487,7 +5857,7 @@ mod tests {
         let mut seed: HashMap<String, (String, i64)> = HashMap::new();
         seed.insert(SID.to_string(), ("!! not base64 !!".to_string(), 0));
         std::fs::write(p, serde_json::to_string(&seed).unwrap()).unwrap();
-        let s: FileStore<NewModel, ()> = FileStore::new(p, Duration::from_secs(60), NEW_TAG);
+        let s: FileStore<NewModel, ()> = FileStore::open_text(p, Duration::from_secs(60), NEW_TAG);
         let init = || {
             (
                 NewModel {
@@ -5853,7 +6223,7 @@ mod tests {
             .join(format!("ipetest_claimfile_{}.json", std::process::id()));
         let p = path.to_str().unwrap();
         let _ = std::fs::remove_file(p);
-        let s: FileStore<i32, ()> = FileStore::new(p, Duration::from_secs(60), TEST_TAG);
+        let s: FileStore<i32, ()> = FileStore::open_text(p, Duration::from_secs(60), TEST_TAG);
         let other: MemoryStore<i32, ()> = MemoryStore::new(Duration::from_secs(60));
         assert!(matches!(s.set(SID, handle_i32(7)).await, Installed::Held));
         let init = || (0, IpeCmd::<()>::None);
@@ -6294,7 +6664,7 @@ mod tests {
         ]);
         assert!(std::fs::write(&map, serde_json::to_string(&rows).unwrap()).is_ok());
         let p = map.to_str().unwrap();
-        let s: FileStore<i32, ()> = FileStore::new(p, Duration::from_secs(60), TEST_TAG);
+        let s: FileStore<i32, ()> = FileStore::open_text(p, Duration::from_secs(60), TEST_TAG);
         let init = || (0, IpeCmd::<()>::None);
         assert!(matches!(reconstruct(&s, STALE, &init).await, Rejoin::Miss));
         assert_eq!(restored_i32(&s, RECENT).await, Some(41));
@@ -6339,7 +6709,7 @@ mod tests {
         let bounded = tokio::time::timeout(Duration::from_secs(30), async {
             let map = dir.join("sessions.json");
             let file: FileStore<Unserializable, ()> =
-                FileStore::new(map.to_str().unwrap(), Duration::from_secs(60), TEST_TAG);
+                FileStore::open_text(map.to_str().unwrap(), Duration::from_secs(60), TEST_TAG);
             let refused = file.set(SID, handle_model(Unserializable)).await;
             assert!(
                 matches!(

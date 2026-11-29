@@ -950,6 +950,269 @@ pub fn current_identity() -> Identity {
     platform::identity()
 }
 
+/// Why a file location cannot be trusted, a refused directory held as `D`.
+///
+/// A file is trusted only when no other local user can create, replace, or
+/// redirect it: every directory above it, and the file itself when it exists,
+/// is writable only by the effective user or root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileLocationRefusal<D = PathBuf> {
+    /// The path names no file.
+    NoFileName,
+    /// The directory that would hold the file does not exist.
+    HoldingDirMissing,
+    /// A directory on the path could not be read.
+    ChainUnreadable {
+        /// The directory.
+        dir: D,
+    },
+    /// The file lies deeper than [`TRUSTED_CHAIN_MAX_COMPONENTS`] directories.
+    ChainTooDeep,
+    /// A directory on the path is not private to the effective user or root.
+    Untrusted {
+        /// Whether it holds the file or lies above it.
+        role: ChainRole,
+        /// The first violated condition.
+        cause: ScratchRefusal,
+        /// The directory.
+        dir: D,
+    },
+    /// The file is a symbolic link.
+    FinalIsSymlink,
+    /// The file is not a regular file.
+    FinalNotRegular,
+    /// The file could not be read.
+    FinalUnreadable,
+    /// The file is owned by another user or writable by one.
+    FinalUntrusted {
+        /// The first violated condition.
+        cause: ScratchRefusal,
+    },
+    /// The file lies outside the user's profile directory.
+    ///
+    /// Off Unix the profile is the only tree proven private.
+    OutsideProfile,
+}
+
+impl<D> FileLocationRefusal<D> {
+    /// This refusal with its directory held as `show` makes it.
+    #[must_use]
+    pub fn map_dir<E>(self, show: impl FnOnce(D) -> E) -> FileLocationRefusal<E> {
+        match self {
+            Self::NoFileName => FileLocationRefusal::NoFileName,
+            Self::HoldingDirMissing => FileLocationRefusal::HoldingDirMissing,
+            Self::ChainUnreadable { dir } => {
+                FileLocationRefusal::ChainUnreadable { dir: show(dir) }
+            }
+            Self::ChainTooDeep => FileLocationRefusal::ChainTooDeep,
+            Self::Untrusted { role, cause, dir } => FileLocationRefusal::Untrusted {
+                role,
+                cause,
+                dir: show(dir),
+            },
+            Self::FinalIsSymlink => FileLocationRefusal::FinalIsSymlink,
+            Self::FinalNotRegular => FileLocationRefusal::FinalNotRegular,
+            Self::FinalUnreadable => FileLocationRefusal::FinalUnreadable,
+            Self::FinalUntrusted { cause } => FileLocationRefusal::FinalUntrusted { cause },
+            Self::OutsideProfile => FileLocationRefusal::OutsideProfile,
+        }
+    }
+}
+
+impl From<ChainRefusal> for FileLocationRefusal {
+    fn from(refused: ChainRefusal) -> Self {
+        match refused {
+            ChainRefusal::HoldingDirMissing => Self::HoldingDirMissing,
+            ChainRefusal::Unreadable { dir } => Self::ChainUnreadable { dir },
+            ChainRefusal::TooDeep => Self::ChainTooDeep,
+            ChainRefusal::Untrusted { role, dir, cause } => Self::Untrusted { role, cause, dir },
+        }
+    }
+}
+
+/// The final entry of a file location, read without following a link.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinalEntry {
+    /// Nothing is there yet.
+    Absent,
+    /// The entry could not be read.
+    Unreadable,
+    /// The entry is a symbolic link.
+    Link,
+    /// The entry's verdict facts.
+    Found(EntryFacts),
+}
+
+/// The final entry at `file`, read without following a link.
+#[cfg(unix)]
+#[must_use]
+pub fn final_entry(file: &Path) -> FinalEntry {
+    match std::fs::symlink_metadata(file) {
+        Ok(meta) if meta.file_type().is_symlink() => FinalEntry::Link,
+        Ok(meta) => FinalEntry::Found(platform::facts(&meta)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => FinalEntry::Absent,
+        Err(_) => FinalEntry::Unreadable,
+    }
+}
+
+/// Whether a file location's final entry is absent or a file only the effective user or root can rewrite.
+///
+/// # Errors
+/// The [`FileLocationRefusal`] naming the first violated condition.
+#[cfg(unix)]
+pub const fn final_verdict(
+    entry: FinalEntry,
+    who: Identity,
+    posture: GroupWritePosture,
+) -> Result<(), FileLocationRefusal> {
+    match entry {
+        FinalEntry::Absent => Ok(()),
+        FinalEntry::Unreadable => Err(FileLocationRefusal::FinalUnreadable),
+        FinalEntry::Link => Err(FileLocationRefusal::FinalIsSymlink),
+        FinalEntry::Found(facts) => match file_verdict(facts, who, posture) {
+            Ok(()) => Ok(()),
+            Err(ScratchRefusal::NotARegularFile | ScratchRefusal::NotADirectory) => {
+                Err(FileLocationRefusal::FinalNotRegular)
+            }
+            Err(
+                cause @ (ScratchRefusal::ForeignOwner
+                | ScratchRefusal::WritableByOthers
+                | ScratchRefusal::NotPrivate),
+            ) => Err(FileLocationRefusal::FinalUntrusted { cause }),
+        },
+    }
+}
+
+/// Judge the file `name` in `canonical_dir`: the directory with every ancestor, then the file.
+///
+/// `chain_facts` reads one directory and `final_of` the file, each without
+/// following a final link, so the judgement is pure over the two readers.
+///
+/// # Errors
+/// The [`FileLocationRefusal`] naming the first condition that fails.
+#[cfg(unix)]
+pub fn judge_file_location<F, G>(
+    canonical_dir: &Path,
+    name: &OsStr,
+    who: Identity,
+    posture: GroupWritePosture,
+    attested: &JailAttestation,
+    chain_facts: F,
+    final_of: G,
+) -> Result<PathBuf, FileLocationRefusal>
+where
+    F: FnMut(&Path) -> io::Result<ChainEntry>,
+    G: FnOnce(&Path) -> FinalEntry,
+{
+    judge_chain(canonical_dir, who, posture, attested, chain_facts)?;
+    let file = canonical_dir.join(name);
+    final_verdict(final_of(&file), who, posture)?;
+    Ok(file)
+}
+
+/// A file location no other local user can create, replace, or redirect.
+///
+/// Built only by [`TrustedFileLocation::prove_attested`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustedFileLocation(PathBuf);
+
+impl TrustedFileLocation {
+    /// Prove `path` a trusted file location, the chain walk stopping at a root `attested` names.
+    ///
+    /// The holding directory is resolved (following links, so a linked
+    /// directory is judged at its target). On Unix it is judged with every
+    /// directory above it under `posture`, and the file, when it exists, must
+    /// be a regular file only the effective user or root can rewrite. Off
+    /// Unix the holding directory must lie inside the user's profile and the
+    /// file must be no link; `posture` and `attested` are not consulted there.
+    /// A relative path resolves against the working directory.
+    ///
+    /// # Errors
+    /// The [`FileLocationRefusal`] naming the first condition that fails.
+    pub fn prove_attested(
+        path: &Path,
+        posture: GroupWritePosture,
+        attested: &JailAttestation,
+    ) -> Result<Self, FileLocationRefusal> {
+        let name = path.file_name().ok_or(FileLocationRefusal::NoFileName)?;
+        let dir = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let canonical_dir = std::fs::canonicalize(dir).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                FileLocationRefusal::HoldingDirMissing
+            } else {
+                FileLocationRefusal::ChainUnreadable {
+                    dir: dir.to_path_buf(),
+                }
+            }
+        })?;
+        located(&canonical_dir, name, posture, attested).map(Self)
+    }
+
+    /// The proven path: the resolved holding directory joined with the file's name.
+    #[must_use]
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+
+    /// The proven path, owned.
+    #[must_use]
+    pub const fn into_path(self) -> PathBuf {
+        self.0
+    }
+}
+
+/// The file `name` in `canonical_dir`, judged with the effective identity.
+#[cfg(unix)]
+fn located(
+    canonical_dir: &Path,
+    name: &OsStr,
+    posture: GroupWritePosture,
+    attested: &JailAttestation,
+) -> Result<PathBuf, FileLocationRefusal> {
+    judge_file_location(
+        canonical_dir,
+        name,
+        current_identity(),
+        posture,
+        attested,
+        chain_entry,
+        final_entry,
+    )
+}
+
+/// The file `name` in `canonical_dir`, which must lie inside the user's profile.
+///
+/// The directory is already resolved, so a link or junction on its path is
+/// judged at its target. No jail attests a root off Unix.
+#[cfg(not(unix))]
+fn located(
+    canonical_dir: &Path,
+    name: &OsStr,
+    _posture: GroupWritePosture,
+    _attested: &JailAttestation,
+) -> Result<PathBuf, FileLocationRefusal> {
+    let Ok(home) = scratch_host::profile_dir() else {
+        return Err(FileLocationRefusal::OutsideProfile);
+    };
+    verify_root_within_profile(canonical_dir, Ok(&home))
+        .map_err(|_| FileLocationRefusal::OutsideProfile)?;
+    let file = canonical_dir.join(name);
+    match std::fs::symlink_metadata(&file) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return Err(FileLocationRefusal::FinalUnreadable),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(FileLocationRefusal::FinalIsSymlink);
+        }
+        Ok(meta) if !meta.is_file() => return Err(FileLocationRefusal::FinalNotRegular),
+        Ok(_) => {}
+    }
+    Ok(file)
+}
+
 /// Whether `entry` is a private scratch entry of the expected `kind`.
 ///
 /// It must be exactly that kind (never a symlink), owned by the effective user,

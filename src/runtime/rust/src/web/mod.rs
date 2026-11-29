@@ -18628,7 +18628,7 @@ mod route_entry_cmd_tests {
             serde_json::to_string(&map).expect("encode the seed map"),
         )
         .expect("write the seed map");
-        let store: Store = Arc::new(store::FileStore::<Model, Msg>::new(
+        let store: Store = Arc::new(store::FileStore::<Model, Msg>::open_text(
             path.to_str().expect("a UTF-8 temp path"),
             Duration::from_secs(60),
             LIVE_TAG,
@@ -20799,7 +20799,7 @@ mod web_revocation_tests {
 
     /// A file session store at `path`, as a fresh process opens it.
     fn file_store(path: &std::path::Path) -> Arc<store::FileStore<Model, Msg>> {
-        Arc::new(store::FileStore::new(
+        Arc::new(store::FileStore::open_text(
             path.to_str().unwrap_or_default(),
             Duration::from_secs(60),
             TAG,

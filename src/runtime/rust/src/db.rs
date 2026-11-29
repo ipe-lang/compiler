@@ -4239,17 +4239,6 @@ impl DbUrl {
     }
 }
 
-/// The group-write rule a SQLite file's directories and the file itself are judged under.
-///
-/// A development build keeps the owner's own group; every release build
-/// also requires that group to be a user-private one.
-#[cfg(unix)]
-const DB_POSTURE: crate::scratch_core::GroupWritePosture = if cfg!(feature = "dev-posture") {
-    crate::scratch_core::GroupWritePosture::OwnGroup
-} else {
-    crate::scratch_core::GroupWritePosture::PrivateGroup
-};
-
 /// A file SQLite keeps beside a database and opens by the database's name plus a suffix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SqliteSibling {
@@ -4276,22 +4265,7 @@ impl SqliteSibling {
     }
 }
 
-/// A directory as a refusal shows it: scrubbed, capped and quoted.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ShownDir(String);
-
-impl ShownDir {
-    /// `dir`, scrubbed of control characters and capped.
-    fn of(dir: &std::path::Path) -> Self {
-        Self(crate::error::shown_path(&dir.display().to_string()))
-    }
-}
-
-impl std::fmt::Display for ShownDir {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
+pub use crate::scratch_host::ShownDir;
 
 /// Why a SQLite file's location cannot be trusted.
 ///
@@ -4346,21 +4320,24 @@ pub enum DbPathRefusal {
 }
 
 impl DbPathRefusal {
-    /// The refusal of a chain walk.
-    #[cfg(unix)]
-    fn of_chain(refused: crate::scratch_core::ChainRefusal) -> Self {
-        use crate::scratch_core::ChainRefusal;
+    /// The refusal of a file-location proof, one variant for one.
+    fn of_location(refused: crate::scratch_core::FileLocationRefusal<ShownDir>) -> Self {
+        use crate::scratch_core::FileLocationRefusal;
         match refused {
-            ChainRefusal::HoldingDirMissing => Self::HoldingDirMissing,
-            ChainRefusal::Unreadable { dir } => Self::ChainUnreadable {
-                shown: ShownDir::of(&dir),
-            },
-            ChainRefusal::TooDeep => Self::ChainTooDeep,
-            ChainRefusal::Untrusted { role, dir, cause } => Self::Untrusted {
+            FileLocationRefusal::NoFileName => Self::NoFileName,
+            FileLocationRefusal::HoldingDirMissing => Self::HoldingDirMissing,
+            FileLocationRefusal::ChainUnreadable { dir } => Self::ChainUnreadable { shown: dir },
+            FileLocationRefusal::ChainTooDeep => Self::ChainTooDeep,
+            FileLocationRefusal::Untrusted { role, cause, dir } => Self::Untrusted {
                 role,
                 cause,
-                shown: ShownDir::of(&dir),
+                shown: dir,
             },
+            FileLocationRefusal::FinalIsSymlink => Self::FinalIsSymlink,
+            FileLocationRefusal::FinalNotRegular => Self::FinalNotRegular,
+            FileLocationRefusal::FinalUnreadable => Self::FinalUnreadable,
+            FileLocationRefusal::FinalUntrusted { cause } => Self::FinalUntrusted { cause },
+            FileLocationRefusal::OutsideProfile => Self::OutsideProfile,
         }
     }
 
@@ -4508,23 +4485,9 @@ impl TrustedDbPath {
         path: &std::path::Path,
         attested: &crate::scratch_core::JailAttestation,
     ) -> Result<Self, DbPathRefusal> {
-        let name = path.file_name().ok_or(DbPathRefusal::NoFileName)?;
-        let dir = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
-        let canonical_dir = std::fs::canonicalize(dir).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                DbPathRefusal::HoldingDirMissing
-            } else {
-                DbPathRefusal::ChainUnreadable {
-                    shown: ShownDir::of(dir),
-                }
-            }
-        })?;
-        judge_holding_dir(&canonical_dir, attested)?;
-        let file = canonical_dir.join(name);
-        judge_final_file(&file)?;
+        let file = crate::scratch_host::prove_file_location(path, attested)
+            .map_err(DbPathRefusal::of_location)?
+            .into_path();
         for sibling in SqliteSibling::ALL {
             let mut named = file.clone().into_os_string();
             named.push(sibling.suffix());
@@ -4548,81 +4511,6 @@ impl TrustedDbPath {
         options: sqlx::sqlite::SqliteConnectOptions,
     ) -> sqlx::sqlite::SqliteConnectOptions {
         options.in_memory(false).filename(self.0)
-    }
-}
-
-/// Judge `canonical_dir` and every directory above it to the filesystem root, or to a root `attested` names.
-///
-/// Inside the run jail, directories above the bind roots read as the
-/// overflow id; the launcher names the roots it proved with real ids.
-#[cfg(unix)]
-fn judge_holding_dir(
-    canonical_dir: &std::path::Path,
-    attested: &crate::scratch_core::JailAttestation,
-) -> Result<(), DbPathRefusal> {
-    use crate::scratch_core::{chain_entry, current_identity, judge_chain};
-    judge_chain(
-        canonical_dir,
-        current_identity(),
-        DB_POSTURE,
-        attested,
-        chain_entry,
-    )
-    .map_err(DbPathRefusal::of_chain)
-}
-
-/// Require `canonical_dir` inside the user's profile, the only tree proven private off Unix.
-///
-/// The directory is already resolved, so a link or junction on its path is
-/// judged at its target. No jail attests a root off Unix, so `_attested` is
-/// never consulted.
-#[cfg(not(unix))]
-fn judge_holding_dir(
-    canonical_dir: &std::path::Path,
-    _attested: &crate::scratch_core::JailAttestation,
-) -> Result<(), DbPathRefusal> {
-    let home = crate::scratch_host::profile_dir();
-    let profile = home.as_ref().map_err(|refusal| *refusal);
-    crate::scratch_core::verify_root_within_profile(canonical_dir, profile)
-        .map(drop)
-        .map_err(|_| DbPathRefusal::OutsideProfile)
-}
-
-/// Judge `file`, read without following a final link: absent, or a regular file only the effective user or root can rewrite.
-#[cfg(unix)]
-fn judge_final_file(file: &std::path::Path) -> Result<(), DbPathRefusal> {
-    use crate::scratch_core::{
-        EntryKind, ScratchRefusal, current_identity, entry_facts, file_verdict,
-    };
-    let facts = match entry_facts(file) {
-        Ok(facts) => facts,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err(DbPathRefusal::FinalUnreadable),
-    };
-    if matches!(facts.kind, EntryKind::Other)
-        && std::fs::symlink_metadata(file).is_ok_and(|meta| meta.file_type().is_symlink())
-    {
-        return Err(DbPathRefusal::FinalIsSymlink);
-    }
-    file_verdict(facts, current_identity(), DB_POSTURE).map_err(|cause| match cause {
-        ScratchRefusal::NotARegularFile | ScratchRefusal::NotADirectory => {
-            DbPathRefusal::FinalNotRegular
-        }
-        ScratchRefusal::ForeignOwner
-        | ScratchRefusal::WritableByOthers
-        | ScratchRefusal::NotPrivate => DbPathRefusal::FinalUntrusted { cause },
-    })
-}
-
-/// Judge `file`, read without following a final link: absent, or a regular file that is no reparse point.
-#[cfg(not(unix))]
-fn judge_final_file(file: &std::path::Path) -> Result<(), DbPathRefusal> {
-    match std::fs::symlink_metadata(file) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(_) => Err(DbPathRefusal::FinalUnreadable),
-        Ok(meta) if meta.file_type().is_symlink() => Err(DbPathRefusal::FinalIsSymlink),
-        Ok(meta) if !meta.is_file() => Err(DbPathRefusal::FinalNotRegular),
-        Ok(_) => Ok(()),
     }
 }
 
