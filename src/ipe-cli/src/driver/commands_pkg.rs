@@ -2349,7 +2349,8 @@ pub fn verify_check_quiet(path: Option<&str>) -> Result<(), CliError> {
     typecheck_in(&working_dir()?, path)
 }
 
-/// Judge what `arg` names in the project at `cwd`: every entry when there is none.
+/// Judge what `arg` names in the project at `cwd`: when there is none, every
+/// program the project builds, then its test program over the test view.
 ///
 /// The judge is [`lowering_check_target`]: type inference and lowering, the
 /// settings-free stages `ipe dev build` runs, so a program lowering refuses is
