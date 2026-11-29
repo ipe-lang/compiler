@@ -1160,7 +1160,7 @@ impl TrustedFileLocation {
 
     /// The proven path, owned.
     #[must_use]
-    pub const fn into_path(self) -> PathBuf {
+    pub fn into_path(self) -> PathBuf {
         self.0
     }
 }
