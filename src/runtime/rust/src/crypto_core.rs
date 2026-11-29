@@ -720,16 +720,13 @@ mod tests_core {
     }
 
     /// The digest is over the bytes, not a text re-encoding: a non-UTF-8 input
-    /// hashes as given.
+    /// hashes as given, not as its replacement-character rendering.
     #[test]
     fn digest_is_over_raw_bytes() {
         let non_utf8 = crypto_digest_to_hex(crypto_sha256(vec![0xff, 0xfe, 0x00]));
-        let lossy = crypto_digest_to_hex(crypto_sha256(
-            String::from_utf8_lossy(&[0xff, 0xfe, 0x00])
-                .into_owned()
-                .into_bytes(),
-        ));
-        assert_ne!(non_utf8, lossy);
+        let replaced =
+            crypto_digest_to_hex(crypto_sha256("\u{FFFD}\u{FFFD}\0".as_bytes().to_vec()));
+        assert_ne!(non_utf8, replaced);
     }
 
     /// Equality is by value; a SHA-256 and a SHA-512 digest are never equal,

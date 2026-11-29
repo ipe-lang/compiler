@@ -1938,11 +1938,11 @@ mod read_file_beneath_tests {
                 if *k == kind && info.message.contains(fragment)),
             "expected {kind:?} naming {fragment:?}, got {res:?}"
         );
-        let shown = match res {
-            IpeResult::Ok(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-            IpeResult::Err(e) => format!("{e:?}"),
+        let leaked = match res {
+            IpeResult::Ok(bytes) => bytes.windows(SECRET.len()).any(|w| w == SECRET.as_bytes()),
+            IpeResult::Err(e) => format!("{e:?}").contains(SECRET),
         };
-        assert!(!shown.contains(SECRET), "outside bytes leaked: {res:?}");
+        assert!(!leaked, "outside bytes leaked: {res:?}");
     }
 
     fn assert_read(res: &IpeResult<IpeError, Vec<u8>>, want: &str) {
