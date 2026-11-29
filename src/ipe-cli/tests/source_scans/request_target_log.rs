@@ -20,9 +20,18 @@
 //!   binding whose type holds one of [`REQUEST_TYPES`] or an extractor of
 //!   [`GENERIC_EXTRACTORS`] anywhere: behind a reference, in a tuple, slice
 //!   or array, or as a type argument (`Option<Extension<StrictUrl>>`), or a
-//!   `self` or `Self` binding in an impl of a request type. A whole request
-//!   held is request data, so a function that holds one and calls a sink is
-//!   refused whether it reads a field or hands the request on unread.
+//!   `self` or `Self` binding (bare or wrapped) in an impl of a request type.
+//!   A type alias or associated type whose target holds a request type is a
+//!   request type in every file; an `impl Trait`/`dyn Trait` bound whose type
+//!   arguments hold one holds one too. A binding without a type annotation,
+//!   in any pattern of a closure, `let`, `if let`, `match` or `for`, is a
+//!   read when its name names a request. A whole request held is request
+//!   data, so a function that holds one and calls a sink is refused whether
+//!   it reads a field or hands the request on unread.
+//! - Every runtime struct or enum with a field whose type holds a request
+//!   type is itself listed in [`REQUEST_TYPES`], or in
+//!   [`NOT_REQUEST_HOLDERS`] with why it holds no request data, so the list
+//!   of request types stays closed over the types that wrap them.
 //! - `RouteLabel`'s route constructors ([`LABEL_CTORS`]) are called only by
 //!   the functions [`LABEL_BUILDERS`] pins, each with its call count; every
 //!   constructor is crate-private, and `RouteLabel` gains no constructor and
@@ -115,6 +124,21 @@ const REQUEST_TYPES: &[&str] = &[
     "RequestPath",
     "DecodedPath",
     "EnterRequest",
+    "SessionEntry",
+    "Live",
+    "LiveSession",
+    "Rejoin",
+    "SessionLookup",
+    "MemoryStore",
+    "FileStore",
+    "SqliteStore",
+    "PostgresStore",
+    "RedisStore",
+    "RoutePath",
+    "Matched",
+    "RouteLookup",
+    "CanonicalRedirect",
+    "Redirect",
     "HeaderMap",
     "Parts",
     "TypedHeader",
@@ -122,13 +146,66 @@ const REQUEST_TYPES: &[&str] = &[
     "Uri",
     "PathAndQuery",
     "StrictUrl",
+    "RawQuery",
+    "RawForm",
+    "RawPathParams",
+    "Multipart",
+];
+
+/// A runtime type with a field of a request type that holds no request data.
+struct NotRequest {
+    /// The type's name.
+    name: &'static str,
+    /// Why its request-typed field holds no request data.
+    reason: &'static str,
+}
+
+/// The runtime types whose fields hold a request type but no request data;
+/// every other such type is listed in [`REQUEST_TYPES`].
+const NOT_REQUEST_HOLDERS: &[NotRequest] = &[
+    NotRequest {
+        name: "MountBase",
+        reason: "the decoded base path a mount is configured under, never a request's",
+    },
+    NotRequest {
+        name: "AdmittedWorkerPaths",
+        reason: "the worker route below each configured base, built before serving",
+    },
+    NotRequest {
+        name: "ServerResponseHead",
+        reason: "the head of the response a handler answers with, never the request's",
+    },
+    NotRequest {
+        name: "PageTarget",
+        reason: "a page link's route, rendered from the model the page shows",
+    },
+    NotRequest {
+        name: "Drain",
+        reason: "holds the shutdown's in-flight task count `server/shutdown.rs::Live`, \
+         which shares its name with the session store's `Live`",
+    },
+    NotRequest {
+        name: "Shutdown",
+        reason: "holds the shutdown's in-flight task count `server/shutdown.rs::Live`, \
+         which shares its name with the session store's `Live`",
+    },
+    NotRequest {
+        name: "LiveGuard",
+        reason: "holds the shutdown's in-flight task count `server/shutdown.rs::Live`, \
+         which shares its name with the session store's `Live`",
+    },
+    NotRequest {
+        name: "OpenerWorker",
+        reason: "holds the shutdown's in-flight task count `server/shutdown.rs::Live`, \
+         which shares its name with the session store's `Live`",
+    },
 ];
 
 /// The axum extractors that hold request data when they carry a type
 /// argument (`Path<T>`, `Query<T>`), named bare or under `axum::extract`; a
 /// bare `Path` is `std::path::Path`, and `sqlx::query::Query<…>` is no
 /// extractor.
-const GENERIC_EXTRACTORS: &[&str] = &["Path", "Query"];
+const GENERIC_EXTRACTORS: &[&str] = &["Path", "Query", "Json", "Form", "ConnectInfo"];
 
 /// The leading path segments an extractor of [`GENERIC_EXTRACTORS`] may be
 /// named under.
@@ -171,10 +248,16 @@ fn is_watched(name: &str) -> bool {
         || name == ROUTE_LABEL
 }
 
+/// Whether an untyped binding named `name` holds a request: any name
+/// holding `req` (`req`, `request`, `web_req`).
+fn is_request_name(name: &str) -> bool {
+    name.contains("req")
+}
+
 /// Whether `name` binds a request: `r`, or any name holding `req`
 /// (`req`, `request`, `ipe_req`, `web_req`).
 fn is_request_binding(name: &str) -> bool {
-    name == "r" || name.contains("req")
+    name == "r" || is_request_name(name)
 }
 
 /// A function that may both read request data and call a sink.
@@ -253,6 +336,19 @@ const EXCEPTIONS: &[Exception] = &[
         reason: "holds the session's URL-entry queue and hands each entry unread \
          to `commit_entry`; its log line names the error a Cmd ended the session \
          with, and its metrics the Msg variant name and fixed outcomes",
+    },
+    Exception {
+        key: "web/mod.rs::event_refusal_response",
+        calls: 2,
+        reason: "holds the session entry only to answer with its current render; \
+         its two lines name the refused render epoch by a fieldless reason, never \
+         the request or the session's entered path",
+    },
+    Exception {
+        key: "web/mod.rs::join_driver",
+        calls: 1,
+        reason: "holds the session entry weakly only to close it; its one line \
+         names the error the session driver ended with",
     },
     Exception {
         key: "web/mod.rs::handlers::sse_handler",
@@ -391,47 +487,136 @@ fn type_head(ty: &Type) -> Option<String> {
     }
 }
 
-/// Whether a binding of type `ty` holds request data: a type of
-/// [`REQUEST_TYPES`], or an extractor of [`GENERIC_EXTRACTORS`] with a type
-/// argument, anywhere in `ty` (`Option<Extension<StrictUrl>>`,
-/// `(StatusCode, HeaderMap)`, `&[Uri]`).
-fn is_request_type(ty: &Type) -> bool {
-    match ty {
-        Type::Path(p) => {
-            let mut segs = p.path.segments.iter().rev();
-            let Some(last) = segs.next() else {
-                return false;
-            };
-            let name = last.ident.to_string();
-            let held = REQUEST_TYPES.contains(&name.as_str())
-                || (GENERIC_EXTRACTORS.contains(&name.as_str())
-                    && matches!(last.arguments, syn::PathArguments::AngleBracketed(_))
-                    && segs.all(|s| EXTRACTOR_PREFIX.iter().any(|x| s.ident == x)));
-            held || p
-                .path
-                .segments
-                .iter()
-                .any(|s| holds_request_type(&s.arguments))
+/// The request types of the files scanned together: [`REQUEST_TYPES`] and
+/// every type alias whose type holds one (`type Located = Result<DecodedPath,
+/// Miss>`), closed over aliases of aliases.
+#[derive(Clone, Default)]
+struct RequestTypes {
+    aliases: BTreeSet<String>,
+}
+
+impl RequestTypes {
+    /// The request types of `files`: every production type alias in them
+    /// whose type holds a request type, to a fixed point.
+    fn of<'f>(files: &[&'f syn::File]) -> Self {
+        let mut items = TypeAliases::<'f>::default();
+        for file in files {
+            items.visit_file(file);
         }
-        Type::Reference(r) => is_request_type(&r.elem),
-        Type::Paren(p) => is_request_type(&p.elem),
-        Type::Group(g) => is_request_type(&g.elem),
-        Type::Ptr(p) => is_request_type(&p.elem),
-        Type::Slice(s) => is_request_type(&s.elem),
-        Type::Array(a) => is_request_type(&a.elem),
-        Type::Tuple(t) => t.elems.iter().any(is_request_type),
-        _ => false,
+        let mut types = Self::default();
+        // Each round adds at least one alias or ends, so it runs at most once
+        // per alias.
+        loop {
+            let found: Vec<String> = items
+                .0
+                .iter()
+                .filter(|(name, ty)| !types.names(name) && types.holds(ty, false))
+                .map(|(name, _)| name.clone())
+                .collect();
+            if found.is_empty() {
+                return types;
+            }
+            types.aliases.extend(found);
+        }
+    }
+
+    /// These types and those of `other`.
+    fn with(&self, other: Self) -> Self {
+        let mut aliases = self.aliases.clone();
+        aliases.extend(other.aliases);
+        Self { aliases }
+    }
+
+    /// Whether `name` is a request type, exactly: `RequestId` is not.
+    fn names(&self, name: &str) -> bool {
+        REQUEST_TYPES.contains(&name) || self.aliases.contains(name)
+    }
+
+    /// Whether a binding of type `ty` holds request data: a request type, or
+    /// an extractor of [`GENERIC_EXTRACTORS`] with a type argument, anywhere in
+    /// `ty` (`Option<Extension<StrictUrl>>`, `(StatusCode, HeaderMap)`,
+    /// `&[Uri]`, `impl Borrow<ServerRequest>`); `Self` counts when
+    /// `self_held`, inside an impl of a request type.
+    fn holds(&self, ty: &Type, self_held: bool) -> bool {
+        let holds = |inner: &Type| self.holds(inner, self_held);
+        match ty {
+            Type::Path(p) => {
+                let mut segs = p.path.segments.iter().rev();
+                let Some(last) = segs.next() else {
+                    return false;
+                };
+                let name = last.ident.to_string();
+                let held = self.names(&name)
+                    || (self_held && name == "Self")
+                    || (GENERIC_EXTRACTORS.contains(&name.as_str())
+                        && matches!(last.arguments, syn::PathArguments::AngleBracketed(_))
+                        && segs.all(|s| EXTRACTOR_PREFIX.iter().any(|x| s.ident == x)));
+                held || p
+                    .path
+                    .segments
+                    .iter()
+                    .any(|s| self.holds_args(&s.arguments, self_held))
+            }
+            Type::Reference(r) => holds(&r.elem),
+            Type::Paren(p) => holds(&p.elem),
+            Type::Group(g) => holds(&g.elem),
+            Type::Ptr(p) => holds(&p.elem),
+            Type::Slice(s) => holds(&s.elem),
+            Type::Array(a) => holds(&a.elem),
+            Type::Tuple(t) => t.elems.iter().any(holds),
+            Type::ImplTrait(t) => self.holds_bounds(&t.bounds, self_held),
+            Type::TraitObject(t) => self.holds_bounds(&t.bounds, self_held),
+            _ => false,
+        }
+    }
+
+    /// Whether a path segment's type arguments hold a request type; a
+    /// closure signature's `(..)` arguments are a handler's, not data held.
+    fn holds_args(&self, args: &syn::PathArguments, self_held: bool) -> bool {
+        match args {
+            syn::PathArguments::AngleBracketed(args) => args.args.iter().any(|arg| {
+                matches!(arg, syn::GenericArgument::Type(inner) if self.holds(inner, self_held))
+            }),
+            syn::PathArguments::None | syn::PathArguments::Parenthesized(_) => false,
+        }
+    }
+
+    /// Whether a trait bound's type arguments hold a request type.
+    fn holds_bounds(
+        &self,
+        bounds: &Punctuated<syn::TypeParamBound, Token![+]>,
+        self_held: bool,
+    ) -> bool {
+        bounds.iter().any(|bound| {
+            matches!(bound, syn::TypeParamBound::Trait(t)
+                if t.path.segments.iter().any(|s| self.holds_args(&s.arguments, self_held)))
+        })
     }
 }
 
-/// Whether a path segment's type arguments hold a request type.
-fn holds_request_type(args: &syn::PathArguments) -> bool {
-    match args {
-        syn::PathArguments::AngleBracketed(args) => args
-            .args
-            .iter()
-            .any(|arg| matches!(arg, syn::GenericArgument::Type(inner) if is_request_type(inner))),
-        syn::PathArguments::None | syn::PathArguments::Parenthesized(_) => false,
+/// Every production type alias of a file, by name.
+#[derive(Default)]
+struct TypeAliases<'ast>(Vec<(String, &'ast Type)>);
+
+impl<'ast> Visit<'ast> for TypeAliases<'ast> {
+    fn visit_item(&mut self, item: &'ast Item) {
+        if !cfg_test_only(item_attrs(item)) {
+            visit::visit_item(self, item);
+        }
+    }
+
+    fn visit_item_type(&mut self, item: &'ast syn::ItemType) {
+        self.0.push((item.ident.to_string(), &item.ty));
+    }
+
+    fn visit_impl_item(&mut self, item: &'ast ImplItem) {
+        if !cfg_test_only(impl_item_attrs(item)) {
+            visit::visit_impl_item(self, item);
+        }
+    }
+
+    fn visit_impl_item_type(&mut self, item: &'ast syn::ImplItemType) {
+        self.0.push((item.ident.to_string(), &item.ty));
     }
 }
 
@@ -476,6 +661,11 @@ impl<'ast> Visit<'ast> for Aliases {
 #[derive(Default)]
 struct Scan {
     aliases: Aliases,
+    /// The request types of the files scanned together.
+    requests: RequestTypes,
+    /// How many typed patterns enclose the pattern visited; a binding under
+    /// none has no type to read.
+    typed: usize,
     /// The enclosing modules, impls and functions, by name.
     scopes: Vec<String>,
     /// The enclosing impls' self types.
@@ -532,9 +722,7 @@ impl Scan {
     /// Whether the innermost enclosing impl is of a request type, so its
     /// `self` holds request data.
     fn in_request_impl(&self) -> bool {
-        self.impls
-            .last()
-            .is_some_and(|i| REQUEST_TYPES.contains(&i.as_str()))
+        self.impls.last().is_some_and(|i| self.requests.names(i))
     }
 
     /// Whether the qualifier `name` names `RouteLabel`, through an alias or
@@ -764,27 +952,25 @@ impl<'ast> Visit<'ast> for Scan {
     }
 
     fn visit_pat_type(&mut self, pat: &'ast syn::PatType) {
-        if is_request_type(&pat.ty)
-            || (type_head(&pat.ty).is_some_and(|t| t == "Self") && self.in_request_impl())
-        {
+        if self.requests.holds(&pat.ty, self.in_request_impl()) {
             self.here().reads.insert("a binding of a request type");
         }
+        self.typed += 1;
         visit::visit_pat_type(self, pat);
+        self.typed -= 1;
     }
 
-    /// An untyped closure parameter has no type to read, so one named as a
-    /// request (`req`, `request`, `web_req`) is taken to hold one.
-    fn visit_expr_closure(&mut self, closure: &'ast syn::ExprClosure) {
-        if closure
-            .inputs
-            .iter()
-            .any(|input| matches!(input, syn::Pat::Ident(p) if p.ident.to_string().contains("req")))
-        {
+    /// A binding under no typed pattern (a closure parameter, a `let`, a
+    /// `match` arm or `if let`, whole or inside a tuple, struct or reference
+    /// pattern) has no type to read, so one named as a request (`req`,
+    /// `request`, `web_req`) is taken to hold one.
+    fn visit_pat_ident(&mut self, pat: &'ast syn::PatIdent) {
+        if self.typed == 0 && is_request_name(&pat.ident.to_string()) {
             self.here()
                 .reads
-                .insert("an untyped closure binding named as a request");
+                .insert("an untyped binding named as a request");
         }
-        visit::visit_expr_closure(self, closure);
+        visit::visit_pat_ident(self, pat);
     }
 
     fn visit_expr(&mut self, expr: &'ast Expr) {
@@ -841,7 +1027,7 @@ impl<'ast> Visit<'ast> for Scan {
 }
 
 /// The production facts of `src`, keyed by function.
-fn scan_file(name: &str, src: &str) -> BTreeMap<String, Facts> {
+fn scan_file(name: &str, src: &str, requests: &RequestTypes) -> BTreeMap<String, Facts> {
     let parsed = syn::parse_file(src);
     assert!(
         parsed.is_ok(),
@@ -851,6 +1037,7 @@ fn scan_file(name: &str, src: &str) -> BTreeMap<String, Facts> {
     let mut scan = Scan::default();
     if let Ok(file) = &parsed {
         scan.aliases = Aliases::of(file);
+        scan.requests = requests.with(RequestTypes::of(&[file]));
         scan.visit_file(file);
     }
     scan.facts
@@ -866,8 +1053,8 @@ struct Finding {
 
 /// The functions of `src` that both read request data and call a sink,
 /// keyed `name::fn`.
-fn logging_readers(name: &str, src: &str) -> BTreeMap<String, Finding> {
-    scan_file(name, src)
+fn logging_readers(name: &str, src: &str, requests: &RequestTypes) -> BTreeMap<String, Finding> {
+    scan_file(name, src, requests)
         .into_iter()
         .filter(|(_, f)| !f.sinks.is_empty() && !f.reads.is_empty())
         .map(|(fn_key, f)| {
@@ -921,7 +1108,7 @@ type LabelSite = (String, String);
 
 /// The `RouteLabel` constructor calls of `src`, by call site.
 fn label_builds(name: &str, src: &str) -> BTreeMap<LabelSite, usize> {
-    scan_file(name, src)
+    scan_file(name, src, &RequestTypes::default())
         .into_iter()
         .flat_map(|(fn_key, f)| {
             let key = format!("{name}::{fn_key}");
@@ -1243,7 +1430,9 @@ impl<'ast> Visit<'ast> for LabelSurface<'_> {
 
 /// The refused functions of a one-file fixture.
 fn fixture(src: &str) -> Vec<String> {
-    logging_readers("fixture.rs", src).into_keys().collect()
+    logging_readers("fixture.rs", src, &RequestTypes::default())
+        .into_keys()
+        .collect()
 }
 
 #[test]
@@ -1371,6 +1560,146 @@ fn a_method_of_a_request_type_that_calls_a_sink_is_refused() {
 }
 
 #[test]
+fn a_session_route_or_extractor_binding_beside_a_sink_is_refused() {
+    for param in [
+        "e: &SessionEntry<Model, Msg>",
+        "weak: Weak<Mutex<SessionEntry<M, G>>>",
+        "live: Live<M, G>",
+        "s: LiveSession<M, G>",
+        "j: Rejoin<M, G>",
+        "l: SessionLookup<M, G>",
+        "st: &MemoryStore<M, G>",
+        "st: FileStore<M, G>",
+        "st: SqliteStore<M, G>",
+        "st: PostgresStore<M, G>",
+        "st: RedisStore<M, G>",
+        "canonical: &RoutePath",
+        "m: Matched<Page>",
+        "lookup: RouteLookup",
+        "to: CanonicalRedirect",
+        "r: Redirect",
+        "q: RawQuery",
+        "f: axum::extract::RawForm",
+        "p: RawPathParams",
+        "parts: Multipart",
+        "axum::Json(body): axum::Json<serde_json::Value>",
+        "Form(fields): Form<Fields>",
+        "addr: ConnectInfo<SocketAddr>",
+        "held: impl Borrow<ServerRequest>",
+        "held: Box<dyn AsRef<WebReq>>",
+    ] {
+        let src = format!("fn handle({param}) {{ record_log(\"info\", \"fixed\"); }}");
+        assert_eq!(fixture(&src), ["fixture.rs::handle"], "`{param}`");
+    }
+}
+
+#[test]
+fn an_alias_of_a_request_type_is_a_request_type() {
+    let local = r#"
+type Held = Option<ServerRequest>;
+type Again = Vec<Held>;
+fn handle(h: Again) { record_log("info", "fixed"); }
+"#;
+    assert_eq!(fixture(local), ["fixture.rs::handle"]);
+    let defining = syn::parse_file("pub type Located = Result<DecodedPath, Miss>;");
+    assert!(defining.is_ok());
+    let requests = defining
+        .as_ref()
+        .map(|file| RequestTypes::of(&[file]))
+        .unwrap_or_default();
+    let using = r#"fn handle(p: &route::Located) { record_log("info", "fixed"); }"#;
+    let found = logging_readers("using.rs", using, &requests);
+    assert_eq!(found.keys().collect::<Vec<_>>(), ["using.rs::handle"]);
+    assert!(fixture(using).is_empty());
+    let unrelated = r#"
+type Handler = Arc<dyn Fn(ServerRequest) -> Reply>;
+fn handle(h: Handler) { record_log("info", "fixed"); }
+"#;
+    assert!(fixture(unrelated).is_empty());
+}
+
+#[test]
+fn a_self_inside_a_wrapper_in_a_request_impl_is_refused() {
+    for src in [
+        r#"impl WebReq { fn merge(others: Vec<Self>) { record_log("info", "fixed"); } }"#,
+        r#"impl ServerRequest { fn pick(held: Option<&Self>) { record_log("info", "fixed"); } }"#,
+    ] {
+        assert_eq!(fixture(src).len(), 1, "{src}");
+    }
+    let own = r#"impl Config { fn merge(others: Vec<Self>) { record_log("info", "fixed"); } }"#;
+    assert!(fixture(own).is_empty());
+}
+
+#[test]
+fn an_untyped_binding_named_as_a_request_beside_a_sink_is_refused() {
+    for body in [
+        "let svc = |(req, n)| forward(req, n);",
+        "let svc = |Wrapper(request)| forward(request);",
+        "let svc = |&req| forward(req);",
+        "let svc = |Held { web_req, .. }| forward(web_req);",
+        "let req = take();",
+        "let (req, rest) = split();",
+        "if let Some(request) = queue.pop() { forward(request); }",
+        "match taken { Taken::Input(request, turn) => forward(request, turn), Taken::Closed => {} }",
+        "while let Some(req) = rx.recv() { forward(req); }",
+        "for req in pending { forward(req); }",
+    ] {
+        let src = format!("fn serve() {{ {body} emit_runtime_log(\"http\", \"fixed\"); }}");
+        assert_eq!(fixture(&src), ["fixture.rs::serve"], "`{body}`");
+    }
+    for body in [
+        "let svc = |req: &str| forward(req);",
+        "let (item, rest) = split();",
+        "if let Some(entry) = queue.pop() { forward(entry); }",
+        "let svc = |Wrapper(inner)| forward(inner);",
+    ] {
+        let src = format!("fn serve() {{ {body} emit_runtime_log(\"http\", \"fixed\"); }}");
+        assert!(fixture(&src).is_empty(), "`{body}`");
+    }
+}
+
+#[test]
+fn a_type_wrapping_a_request_type_must_be_classified() {
+    let sources = |src: &str| vec![("fixture.rs".to_owned(), src.to_owned())];
+    for src in [
+        "struct Wrap { inner: Option<ServerRequest> }",
+        "struct Pair(u64, Arc<WebReq>);",
+        "enum Turn { Entry(EnterRequest), Idle }",
+        "type Held = Box<ServerRequest>; struct Wrap { held: Held }",
+    ] {
+        let departed = holder_departures(&sources(src), &[]);
+        assert_eq!(departed.len(), 1, "{src}: {departed:?}");
+    }
+    let wrap = "struct Wrap { inner: Option<ServerRequest> }";
+    let reviewed = [NotRequest {
+        name: "Wrap",
+        reason: "fixture",
+    }];
+    assert!(holder_departures(&sources(wrap), &reviewed).is_empty());
+    for src in [
+        "struct ServerRequest { path: String }",
+        "struct Other { id: RequestId }",
+        "#[cfg(test)] struct Wrap { inner: ServerRequest }",
+    ] {
+        assert!(holder_departures(&sources(src), &[]).is_empty(), "{src}");
+    }
+    let stale = holder_departures(&sources("struct Other { id: u64 }"), &reviewed);
+    assert_eq!(stale.len(), 1, "{stale:?}");
+}
+
+#[test]
+fn every_not_request_holder_has_a_reason() {
+    for n in NOT_REQUEST_HOLDERS {
+        assert!(!n.reason.trim().is_empty(), "`{}` has no reason", n.name);
+        assert!(
+            !REQUEST_TYPES.contains(&n.name),
+            "`{}` is listed both as a request type and as holding no request data",
+            n.name
+        );
+    }
+}
+
+#[test]
 fn a_type_named_like_a_request_type_is_no_request_read() {
     for param in [
         "id: RequestId",
@@ -1382,6 +1711,11 @@ fn a_type_named_like_a_request_type_is_no_request_read() {
         "reqs: WebReqs",
         "builder: RequestBuilder",
         "path: &DecodedPathRefusal",
+        "refused: RoutePathRefusal",
+        "hops: Redirects",
+        "guard: LiveGuard",
+        "row: sqlx::types::Json<Row>",
+        "h: Arc<dyn Fn(ServerRequest) -> Reply>",
     ] {
         let src = format!("fn handle({param}) {{ record_log(\"io\", \"fixed\"); }}");
         assert!(fixture(&src).is_empty(), "`{param}`");
@@ -1512,7 +1846,7 @@ fn track(req: Request) {
     record_log("info", surface);
 }
 "#;
-    let found = logging_readers("fixture.rs", src);
+    let found = logging_readers("fixture.rs", src, &RequestTypes::default());
     let pinned = |calls| {
         [Exception {
             key: "fixture.rs::track",
@@ -1774,19 +2108,124 @@ fn runtime_sources() -> Vec<(String, String)> {
     sources
 }
 
+/// The production structs and enums of a file with a field whose type holds
+/// a request type, by name.
+struct Holders<'r> {
+    requests: &'r RequestTypes,
+    found: BTreeSet<String>,
+}
+
+impl<'ast> Visit<'ast> for Holders<'_> {
+    fn visit_item(&mut self, item: &'ast Item) {
+        if !cfg_test_only(item_attrs(item)) {
+            visit::visit_item(self, item);
+        }
+    }
+
+    fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
+        if item
+            .fields
+            .iter()
+            .any(|f| self.requests.holds(&f.ty, false))
+        {
+            self.found.insert(item.ident.to_string());
+        }
+        visit::visit_item_struct(self, item);
+    }
+
+    fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {
+        if item
+            .variants
+            .iter()
+            .flat_map(|v| v.fields.iter())
+            .any(|f| self.requests.holds(&f.ty, false))
+        {
+            self.found.insert(item.ident.to_string());
+        }
+        visit::visit_item_enum(self, item);
+    }
+}
+
+/// Every way the request-holding types of `sources` depart from
+/// [`REQUEST_TYPES`] and `not_request`: a type with a request-typed field
+/// that neither lists, or a `not_request` entry that holds none.
+fn holder_departures(sources: &[(String, String)], not_request: &[NotRequest]) -> Vec<String> {
+    let requests = request_types_of(sources);
+    let mut holders = Holders {
+        requests: &requests,
+        found: BTreeSet::new(),
+    };
+    for (_, src) in sources {
+        if let Ok(file) = syn::parse_file(src) {
+            holders.visit_file(&file);
+        }
+    }
+    let mut out: Vec<String> = holders
+        .found
+        .iter()
+        .filter(|name| {
+            !REQUEST_TYPES.contains(&name.as_str()) && !not_request.iter().any(|n| n.name == *name)
+        })
+        .map(|name| {
+            format!(
+                "`{name}` has a field of a request type; list it in `REQUEST_TYPES`, or in \
+                 `NOT_REQUEST_HOLDERS` with why it holds no request data"
+            )
+        })
+        .collect();
+    for n in not_request {
+        if !holders.found.contains(n.name) {
+            out.push(format!(
+                "`{}` is listed as holding no request data but has no field of a request type",
+                n.name
+            ));
+        }
+    }
+    out
+}
+
+/// The request types of `sources` scanned together: a type alias in one
+/// file is a request type in every other.
+fn request_types_of(sources: &[(String, String)]) -> RequestTypes {
+    let files: Vec<syn::File> = sources
+        .iter()
+        .filter_map(|(_, src)| syn::parse_file(src).ok())
+        .collect();
+    assert_eq!(
+        files.len(),
+        sources.len(),
+        "every runtime source parses, so its type aliases are read"
+    );
+    RequestTypes::of(&files.iter().collect::<Vec<_>>())
+}
+
 /// No runtime function both reads a request target and calls a log or
 /// telemetry sink, except where [`EXCEPTIONS`] names it.
 #[test]
 fn runtime_logs_no_request_target() {
+    let sources = runtime_sources();
+    let requests = request_types_of(&sources);
     let mut found = BTreeMap::new();
-    for (name, src) in &runtime_sources() {
-        found.extend(logging_readers(name, src));
+    for (name, src) in &sources {
+        found.extend(logging_readers(name, src, &requests));
     }
     let departed = departures(&found, EXCEPTIONS);
     assert!(
         departed.is_empty(),
         "a request-scoped record names its route by its `RouteLabel`, never the \
          request target:\n{}",
+        departed.join("\n")
+    );
+}
+
+/// Every runtime type that wraps a request type is itself a request type,
+/// unless [`NOT_REQUEST_HOLDERS`] says why it holds no request data.
+#[test]
+fn every_request_holder_is_classified() {
+    let departed = holder_departures(&runtime_sources(), NOT_REQUEST_HOLDERS);
+    assert!(
+        departed.is_empty(),
+        "a type wrapping a request is request data:\n{}",
         departed.join("\n")
     );
 }
