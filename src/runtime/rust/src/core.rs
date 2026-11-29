@@ -1743,13 +1743,35 @@ pub fn classify_and_log_panic(payload: &(dyn std::any::Any + Send)) -> String {
 /// Where a served request failed: its method and the route that served it.
 ///
 /// Both are program-side facts, never request data: `method` is a routable
-/// method's fixed spelling and `route` is the route pattern as authored.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct FailureSite<'a> {
+/// method's fixed spelling and `route` is the label of the route that served
+/// it, built only from its parsed pattern.
+#[cfg(feature = "encoding")]
+#[derive(Clone, Debug)]
+pub(crate) struct FailureSite {
     /// The request's method, one of the routable methods' spellings.
     pub method: &'static str,
-    /// The pattern of the route that served the request (`/users/:id`).
-    pub route: &'a str,
+    /// The route that served the request (`/users/:id`).
+    pub route: crate::encoding::RouteLabel,
+}
+
+/// Where a served request failed; no value without the route parser, which
+/// every served request needs.
+#[cfg(not(feature = "encoding"))]
+#[derive(Clone, Debug)]
+pub(crate) enum FailureSite {}
+
+impl FailureSite {
+    /// The method and the rendered route label, as the failure line names them.
+    #[cfg(feature = "encoding")]
+    fn fields(&self) -> (&'static str, String) {
+        (self.method, self.route.to_string())
+    }
+
+    /// The method and the rendered route label, as the failure line names them.
+    #[cfg(not(feature = "encoding"))]
+    const fn fields(&self) -> (&'static str, String) {
+        match *self {}
+    }
 }
 
 /// Longest scrubbed text, in bytes, one field of a runtime failure line holds.
@@ -1764,7 +1786,7 @@ pub(crate) const FAILURE_FIELD_MAX_BYTES: usize = 512;
 /// panic, since it runs while a panic unwinds.
 pub(crate) fn log_runtime_failure(
     kind: &'static str,
-    site: Option<FailureSite<'_>>,
+    site: Option<&FailureSite>,
     message: &str,
 ) -> String {
     let err_id = short_err_id();
@@ -1783,17 +1805,18 @@ fn failure_line(
     json: bool,
     kind: &str,
     err_id: &str,
-    site: Option<FailureSite<'_>>,
+    site: Option<&FailureSite>,
     message: &str,
 ) -> String {
     let cap = |text: &str| crate::system::scrub_log_controls_capped(text, FAILURE_FIELD_MAX_BYTES);
     if json {
         let field = |text: &str| crate::telemetry::json_escape(&cap(text));
         let site = site.map_or_else(String::new, |at| {
+            let (method, route) = at.fields();
             format!(
                 ",\"method\":\"{}\",\"route\":\"{}\"",
-                field(at.method),
-                field(at.route)
+                field(method),
+                field(&route)
             )
         });
         format!(
@@ -1804,7 +1827,8 @@ fn failure_line(
         )
     } else {
         let site = site.map_or_else(String::new, |at| {
-            format!(" {} {}", cap(at.method), cap(at.route))
+            let (method, route) = at.fields();
+            format!(" {} {}", cap(method), cap(&route))
         });
         format!(
             "[error] {} (ref {}){site}: {}",
@@ -2180,17 +2204,21 @@ mod tests {
     /// Prove the refusal: a failure message cannot forge a record, carry a
     /// terminal escape or grow the line past its cap, in either format.
     #[test]
+    #[cfg(feature = "encoding")]
     #[allow(clippy::expect_used)] // test: the JSON line must parse
     fn failure_log_caps_and_escapes_message() {
         let message = format!(
             "\u{1b}[31m\u{202e}forged\n[error] Fake (ref 0)\r{}",
             "x".repeat(10 * 1024)
         );
+        let route = crate::encoding::RouteLabel::of_server(
+            &crate::encoding::ServerPattern::parse("/users/:id").expect("a valid pattern"),
+        );
         let site = Some(FailureSite {
             method: "POST",
-            route: "/users/:id",
+            route,
         });
-        let plain = failure_line(false, "Unexpected", "1a2b3c4d", site, &message);
+        let plain = failure_line(false, "Unexpected", "1a2b3c4d", site.as_ref(), &message);
         let prefix = "[error] Unexpected (ref 1a2b3c4d) POST /users/:id: ";
         let Some(logged) = plain.strip_prefix(prefix) else {
             assert!(plain.starts_with(prefix), "{plain}");
@@ -2210,7 +2238,7 @@ mod tests {
             !plain.chars().any(|c| c.is_control() || c == '\u{202e}'),
             "{plain}"
         );
-        let json = failure_line(true, "Unexpected", "1a2b3c4d", site, &message);
+        let json = failure_line(true, "Unexpected", "1a2b3c4d", site.as_ref(), &message);
         assert!(!json.chars().any(char::is_control), "{json}");
         let value: serde_json::Value = serde_json::from_str(&json).expect("one JSON object");
         assert_eq!(
