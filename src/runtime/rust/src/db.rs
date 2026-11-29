@@ -1,5 +1,5 @@
 // DB kernel functions — generic over E and over backend.
-// Uses DbPool, DbRow, db_last_insert_id, db_format_sql from
+// Uses DbPool, DbRow, db_format_sql, DB_INSERT_KEY_EXPR from
 // config.rs (generated at build time per package.ipe database driver).
 use super::json::{
     Decoder, JsonVal, decode_and_map, decode_err_str, decode_field, decode_ok, integral_i64,
@@ -1611,7 +1611,7 @@ impl std::fmt::Display for EngineVersion {
 }
 
 /// Oldest SQLite the runtime accepts: the release that introduced `RETURNING`
-/// (`db_insert_fields_returning`, the `RETURNING id` insert path) — the newest
+/// (`with_inserted_key`, every insert's key path, and `db_insert_fields_returning`) — the newest
 /// SQLite syntax Ipe.Db emits (`ON CONFLICT … DO UPDATE` and
 /// `ALTER TABLE … RENAME COLUMN` are older).
 pub const SQLITE_VERSION_FLOOR: EngineVersion = EngineVersion::new(3, 35);
@@ -5460,17 +5460,32 @@ impl SqlIdent {
     }
 }
 
-/// Extract an `Int` id from a `RETURNING id` row. `Err` (never a fabricated
-/// `0`) when the `id` column isn't `i64`- or `i32`-decodable — a non-integer
-/// primary key (`TEXT`/`UUID`/composite) or a table whose PK column isn't
-/// named `id`. Before this helper existed, `db_insert_row` silently returned
-/// `0` on a decode miss — indistinguishable from a genuine `id = 0` row, and
-/// any caller that used the returned id to look the row back up would
-/// silently operate on the wrong row (or no row at all).
+/// The output name of the generated key an INSERT built by [`with_inserted_key`]
+/// returns.
 #[cfg(feature = "db")]
-fn extract_returning_id(r: &DbRow) -> Result<i64, String> {
-    r.try_get::<i64, _>("id")
-        .or_else(|_| r.try_get::<i32, _>("id").map(i64::from))
+pub(crate) const INSERTED_KEY_COLUMN: &str = "ipe_inserted_key";
+
+/// `sql`, an INSERT written with `?` placeholders, returning its generated key.
+///
+/// Appends `RETURNING <DB_INSERT_KEY_EXPR> AS ipe_inserted_key`. This is the one
+/// way an INSERT's key is read, on every engine: the key is a column of the
+/// row the statement returns, never a property of the driver's query result.
+/// An insert that writes no row returns no row, and an engine without the key
+/// expression on the table refuses the statement.
+#[cfg(feature = "db")]
+pub(crate) fn with_inserted_key(sql: String) -> String {
+    format!("{sql} RETURNING {DB_INSERT_KEY_EXPR} AS {INSERTED_KEY_COLUMN}")
+}
+
+/// The `Int` key of a row an INSERT built by [`with_inserted_key`] returned.
+///
+/// `Err`, never a fabricated `0`, when the key is not `i64`- or
+/// `i32`-decodable: a non-integer primary key (`TEXT`/`UUID`/composite) or a
+/// table whose key expression is not an integer.
+#[cfg(feature = "db")]
+pub(crate) fn extract_returning_id(r: &DbRow) -> Result<i64, String> {
+    r.try_get::<i64, _>(INSERTED_KEY_COLUMN)
+        .or_else(|_| r.try_get::<i32, _>(INSERTED_KEY_COLUMN).map(i64::from))
         .map_err(|_| {
             "inserted row's id column is not an integer (non-integer or composite \
              primary key) — cannot report an Int id; use Db.insertFieldsReturning \
@@ -5479,8 +5494,10 @@ fn extract_returning_id(r: &DbRow) -> Result<i64, String> {
         })
 }
 
-/// `insertRow : Db -> String -> Dict String String -> Task Error Int` —
-/// returns the inserted row's id (lastInsertRowid for sqlite).
+/// `insertRow : Db -> String -> Dict String String -> Task Error Int`.
+///
+/// Returns the inserted row's key, read through [`with_inserted_key`]; an
+/// insert that writes no row, or whose table has no integer key, is `Err`.
 pub fn db_insert_row<E: Send + From<String> + crate::FromIpeError + 'static>(
     conn: Db,
     table: String,
@@ -5516,35 +5533,17 @@ pub fn db_insert_row<E: Send + From<String> + crate::FromIpeError + 'static>(
             col_names.join(", "),
             placeholders
         );
-        if DB_USES_RETURNING_ID {
-            // Postgres has no LastInsertId — append `RETURNING id` and read the
-            // generated key (matches the  pgx path). `id` is
-            // BIGSERIAL (i64) by db_auto_id_column, but a user table may use
-            // SERIAL (i32); try both, and surface a clear Err — never a
-            // fabricated `0` — when the id column isn't integer-decodable at
-            // all (non-integer/composite primary key).
-            let sql = db_format_sql(format!("{} RETURNING id", base));
-            let mut q = sqlx::query(super::sql_text::assembled(sql));
-            for k in &keys {
-                q = q.bind(row.get(*k).cloned().unwrap_or_default());
-            }
-            match fetch_one_routed(&conn, q).await {
-                Ok(r) => match extract_returning_id(&r) {
-                    Ok(id) => ok_res(id),
-                    Err(msg) => IpeResult::Err(format!("db.insertRow: {msg}").into()),
-                },
-                Err(e) => IpeResult::Err(ipe_err(KERNEL_ENGINE, &e)),
-            }
-        } else {
-            let sql = db_format_sql(base);
-            let mut q = sqlx::query(super::sql_text::assembled(sql));
-            for k in &keys {
-                q = q.bind(row.get(*k).cloned().unwrap_or_default());
-            }
-            match exec_routed(&conn, q).await {
-                Ok(res) => ok_res(db_last_insert_id(&res)),
-                Err(e) => IpeResult::Err(ipe_err(KERNEL_ENGINE, &e)),
-            }
+        let sql = db_format_sql(with_inserted_key(base));
+        let mut q = sqlx::query(super::sql_text::assembled(sql));
+        for k in &keys {
+            q = q.bind(row.get(*k).cloned().unwrap_or_default());
+        }
+        match fetch_one_routed(&conn, q).await {
+            Ok(r) => match extract_returning_id(&r) {
+                Ok(id) => ok_res(id),
+                Err(msg) => IpeResult::Err(format!("db.insertRow: {msg}").into()),
+            },
+            Err(e) => IpeResult::Err(ipe_err(KERNEL_ENGINE, &e)),
         }
     })
 }
@@ -8309,9 +8308,9 @@ fn build_insert_sql(
 /// database applies their DEFAULT.  When every column is OmitField the runtime
 /// emits `INSERT INTO <table> DEFAULT VALUES`.
 ///
-/// Returns the inserted row's generated/provided id (lastInsertRowid on
-/// sqlite; `RETURNING id` on Postgres, since Postgres's `QueryResult` carries
-/// no last-insert-id concept — see [`DB_USES_RETURNING_ID`]).
+/// Returns the inserted row's key, read through [`with_inserted_key`], the one
+/// key path on every engine; an insert that writes no row, or whose table has
+/// no integer key, is `Err`.
 ///
 /// Security: table + column names are identifier-validated `[A-Za-z0-9_.]`;
 /// values are bound positionally — never interpolated into SQL.
@@ -8329,34 +8328,17 @@ pub fn db_insert_fields<E: Send + From<String> + crate::FromIpeError + 'static>(
             Ok(v) => v,
             Err(e) => return IpeResult::Err(build_refusal("db.insertFields", &e)),
         };
-        if DB_USES_RETURNING_ID {
-            // Same rationale as `db_insert_row`: Postgres has no
-            // LastInsertId, so recover the generated key via `RETURNING id`
-            // instead of unconditionally calling `db_last_insert_id` (which
-            // is a stub returning a fabricated `0` on the Postgres config
-            // template — see `config_postgres.rs`).
-            let sql = db_format_sql(format!("{base_sql} RETURNING id"));
-            let mut q = sqlx::query(super::sql_text::assembled(sql));
-            for p in args {
-                q = bind_sql_param(q, p);
-            }
-            match fetch_one_routed(&conn, q).await {
-                Ok(r) => match extract_returning_id(&r) {
-                    Ok(id) => ok_res(id),
-                    Err(msg) => IpeResult::Err(format!("db.insertFields: {msg}").into()),
-                },
-                Err(e) => IpeResult::Err(ipe_err(KERNEL_ENGINE, &e)),
-            }
-        } else {
-            let sql = db_format_sql(base_sql);
-            let mut q = sqlx::query(super::sql_text::assembled(sql));
-            for p in args {
-                q = bind_sql_param(q, p);
-            }
-            match exec_routed(&conn, q).await {
-                Ok(res) => ok_res(db_last_insert_id(&res)),
-                Err(e) => IpeResult::Err(ipe_err(KERNEL_ENGINE, &e)),
-            }
+        let sql = db_format_sql(with_inserted_key(base_sql));
+        let mut q = sqlx::query(super::sql_text::assembled(sql));
+        for p in args {
+            q = bind_sql_param(q, p);
+        }
+        match fetch_one_routed(&conn, q).await {
+            Ok(r) => match extract_returning_id(&r) {
+                Ok(id) => ok_res(id),
+                Err(msg) => IpeResult::Err(format!("db.insertFields: {msg}").into()),
+            },
+            Err(e) => IpeResult::Err(ipe_err(KERNEL_ENGINE, &e)),
         }
     })
 }
@@ -14095,14 +14077,8 @@ mod tests {
             }
         }
 
-        /// Tier-1 regression for the `db_insert_row`/`db_insert_fields`
-        /// fabricated-`id = 0` fix (Class 7 §4b). `DB_USES_RETURNING_ID` is
-        /// `false` on the standalone sqlite build, so `extract_returning_id` is
-        /// called directly here — bypassing the `if DB_USES_RETURNING_ID` gate —
-        /// against a REAL SQLite `RETURNING id` row with a non-integer (`TEXT`)
-        /// PK. This exercises the exact decode-miss path without needing a live
-        /// Postgres (`DB_USES_RETURNING_ID = true` is only reachable once the §3
-        /// Postgres driver template is selected by a real project build).
+        /// A returned key that is not an integer is `Err`, never a fabricated
+        /// `0`: a real SQLite row whose `ipe_inserted_key` is a `TEXT` primary key.
         #[tokio::test]
         async fn extract_returning_id_errs_on_non_integer_pk() {
             let pool = crate::test_db::memory().await;
@@ -14112,7 +14088,9 @@ mod tests {
                 .expect("create table");
             let row = fetch_one_routed(
                 &pool,
-                sqlx::query("INSERT INTO t (id) VALUES ('non-integer-pk') RETURNING id"),
+                sqlx::query(
+                    "INSERT INTO t (id) VALUES ('non-integer-pk') RETURNING id AS ipe_inserted_key",
+                ),
             )
             .await
             .expect("insert should succeed");
@@ -14131,11 +14109,76 @@ mod tests {
                 .expect("create table");
             let row = fetch_one_routed(
                 &pool,
-                sqlx::query("INSERT INTO t (id) VALUES (42) RETURNING id"),
+                sqlx::query(crate::sql_text::assembled(with_inserted_key(
+                    "INSERT INTO t (id) VALUES (42)".to_owned(),
+                ))),
             )
             .await
             .expect("insert should succeed");
             assert_eq!(extract_returning_id(&row), Ok(42));
+        }
+
+        /// The key of an insert into a rowid table, then into a `WITHOUT ROWID`
+        /// table: the first is the new row's key, the second is `Err` and writes
+        /// nothing, never the first insert's key.
+        #[tokio::test]
+        async fn an_insert_into_a_table_without_rowid_has_no_key() {
+            let db = fresh_db().await;
+            sqlx::query("CREATE TABLE tags (name TEXT PRIMARY KEY, note TEXT) WITHOUT ROWID")
+                .execute(&db)
+                .await
+                .expect("create tags");
+            let todo = HashMap::from([("title".to_owned(), "kept".to_owned())]);
+            let first: IpeResult<String, i64> =
+                db_insert_row(db.clone(), "todos".into(), todo).await;
+            let stored: Result<i64, _> =
+                sqlx::query_scalar("SELECT id FROM todos WHERE title = 'kept'")
+                    .fetch_one(&db)
+                    .await;
+            assert!(
+                matches!((&first, &stored), (IpeResult::Ok(key), Ok(id)) if key == id),
+                "{first:?} {stored:?}"
+            );
+            let tag = HashMap::from([("name".to_owned(), "red".to_owned())]);
+            let second: IpeResult<String, i64> =
+                db_insert_row(db.clone(), "tags".into(), tag).await;
+            assert!(matches!(second, IpeResult::Err(_)), "{second:?}");
+            let fields = vec![("name".to_owned(), Some(SqlParam::Text("blue".to_owned())))];
+            let third: IpeResult<String, i64> =
+                db_insert_fields(db.clone(), "tags".into(), fields).await;
+            assert!(matches!(third, IpeResult::Err(_)), "{third:?}");
+            let tags: Result<i64, _> = sqlx::query_scalar("SELECT COUNT(*) FROM tags")
+                .fetch_one(&db)
+                .await;
+            assert!(
+                matches!(tags, Ok(0)),
+                "a refused insert writes no row: {tags:?}"
+            );
+        }
+
+        /// An insert the engine ignores returns no row, so its key is `Err`,
+        /// never the key of the insert before it.
+        #[tokio::test]
+        async fn an_ignored_insert_has_no_key() {
+            let pool = crate::test_db::memory().await;
+            sqlx::query("CREATE TABLE t (id INTEGER PRIMARY KEY, k TEXT UNIQUE)")
+                .execute(&pool)
+                .await
+                .expect("create table");
+            let insert =
+                || with_inserted_key("INSERT OR IGNORE INTO t (k) VALUES ('a')".to_owned());
+            let first =
+                fetch_one_routed(&pool, sqlx::query(crate::sql_text::assembled(insert()))).await;
+            assert!(
+                matches!(first.as_ref().map(extract_returning_id), Ok(Ok(1))),
+                "{first:?}"
+            );
+            let ignored =
+                fetch_one_routed(&pool, sqlx::query(crate::sql_text::assembled(insert()))).await;
+            assert!(
+                matches!(ignored, Err(sqlx::Error::RowNotFound)),
+                "{ignored:?}"
+            );
         }
 
         #[tokio::test]

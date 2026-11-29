@@ -1,4 +1,5 @@
-// Behavioral tests for the Postgres `db_format_sql` placeholder rewriter.
+// Behavioral tests for the Postgres `db_format_sql` placeholder rewriter, and
+// the pins on each engine's generated-key expression.
 //
 // The rewriter lives in `config_postgres.rs`, the template the emitter
 // `include_str!`s into every postgres project. The bytes under test are the
@@ -11,8 +12,8 @@
 // under both selectors. Nothing here is ever emitted.
 
 // The re-included template carries the full driver surface (`DbPool`,
-// `db_last_insert_id`, ...); only `db_format_sql` is driven, so
-// the rest reads as dead code in this test-only view.
+// `db_auto_id_column`, ...); only `db_format_sql` and `DB_INSERT_KEY_EXPR` are
+// read, so the rest reads as dead code in this test-only view.
 #[cfg(not(feature = "db-postgres"))]
 #[allow(dead_code)]
 #[path = "config_postgres.rs"]
@@ -254,5 +255,67 @@ mod tests {
             "SELECT a$b$ FROM t WHERE x = $1 AND y$b$ = $2"
         );
         assert_eq!(fmt("SELECT é$$a?$$"), "SELECT é$$a$1$$");
+    }
+
+    /// Each engine's generated key is the expression its insert returns: `id`
+    /// on PostgreSQL.
+    #[test]
+    fn postgres_insert_key_is_the_id_column() {
+        assert_eq!(super::pg::DB_INSERT_KEY_EXPR, "id");
+    }
+
+    /// The SQLite selector's generated key is the `rowid`.
+    #[cfg(not(feature = "db-postgres"))]
+    #[test]
+    fn sqlite_insert_key_is_the_rowid() {
+        assert_eq!(crate::config::DB_INSERT_KEY_EXPR, "rowid");
+    }
+
+    /// The symbols of a key read from a driver query result; no engine defines
+    /// one.
+    const QUERY_RESULT_KEY_SYMBOLS: [&str; 4] = [
+        "db_last_insert_id",
+        "DB_USES_RETURNING_ID",
+        "last_insert_rowid",
+        "last_insert_id",
+    ];
+
+    /// The members of `QUERY_RESULT_KEY_SYMBOLS` that `src` names.
+    fn query_result_key_symbols(src: &str) -> Vec<&'static str> {
+        QUERY_RESULT_KEY_SYMBOLS
+            .into_iter()
+            .filter(|symbol| src.contains(symbol))
+            .collect()
+    }
+
+    /// No engine config and no shared kernel reads a key from a query result:
+    /// every insert key comes from the one `with_inserted_key` row.
+    #[test]
+    fn no_source_reads_a_key_from_a_query_result() {
+        for (file, src) in [
+            ("config.rs", include_str!("config.rs")),
+            ("config_postgres.rs", include_str!("config_postgres.rs")),
+            ("db.rs", include_str!("db.rs")),
+            ("auth.rs", include_str!("auth.rs")),
+        ] {
+            assert_eq!(query_result_key_symbols(src), Vec::<&str>::new(), "{file}");
+        }
+    }
+
+    /// Prove the refusal: a re-added stub, or a direct rowid read, is found.
+    #[test]
+    fn query_result_key_scan_finds_a_planted_stub() {
+        assert_eq!(
+            query_result_key_symbols("pub fn db_last_insert_id(_: &R) -> i64 { 0 }"),
+            vec!["db_last_insert_id", "last_insert_id"]
+        );
+        assert_eq!(
+            query_result_key_symbols("res.last_insert_rowid()"),
+            vec!["last_insert_rowid"]
+        );
+        assert_eq!(
+            query_result_key_symbols("pub const DB_USES_RETURNING_ID: bool = true;"),
+            vec!["DB_USES_RETURNING_ID"]
+        );
     }
 }
