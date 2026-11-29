@@ -1122,7 +1122,8 @@ static HAND_TABLE: &[EnvVar] = &[
                   to a fresh `init`. Requesting a backend the build lacks the \
                   feature for is a fail-closed startup error, not a silent \
                   downgrade — build with the feature or set \
-                  `IPE_WEB_STORE=file|memory`. A page request that cannot persist \
+                  `IPE_WEB_STORE=file|memory`; any other value, empty included, \
+                  refuses startup too. A page request that cannot persist \
                   its new session is refused with 503; an existing session whose \
                   checkpoint fails stays live and is not evicted until a checkpoint \
                   lands.",
@@ -1235,6 +1236,7 @@ pub static EXCLUDED_NAMES: &[&str] = &[
     "IPE_GETENV_NOT_UNICODE_PROBE", // runtime getenv failure-kind tests: selects the non-Unicode re-exec probe
     "IPE_GRAMMAR_NEW", // env grammar test: a replacement name only quoted in a retired-key message
     "IPE_GRAMMAR_PROBE", // env grammar test: a fixed probe key, never read in production
+    "IPE_HANDLER_FAILURE_LOG_CHILD", // runtime server test: marks the handler-failure log re-exec
     "IPE_HOST_ENV_TEST_UNSET_7F3A9C21D84E", // sandbox host_env test: a name no host sets
     "IPE_HTTP_TEST_URL",
     "IPE_INDEX_EXTRACTOR", // ipe-index build script: extractor digest handed to the crate at compile time

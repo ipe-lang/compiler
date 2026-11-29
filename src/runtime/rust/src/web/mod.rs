@@ -16611,6 +16611,35 @@ mod emitted_router_behavior_tests {
         assert_eq!(seen.len(), variants, "one sample per variant: {seen:?}");
     }
 
+    /// Prove the refusal: a mounted app whose `DATABASE_URL` names another
+    /// engine than its build logs both ways out, the manifest fix first.
+    #[cfg(feature = "db-operator")]
+    #[test]
+    fn startup_refusal_names_the_manifest_fix() {
+        let cause = StartupRefusal::Database(crate::db::OperatorUrlRefusal::Malformed {
+            source: crate::db::OperatorUrlSource::Env,
+            kind: crate::db::DbUrlRefusalKind::EngineMismatch {
+                url: crate::db::DbEngine::Postgres,
+                driver: crate::db::DbEngine::Sqlite,
+            },
+        });
+        let line = crate::system::scrubbed_runtime_log_line(
+            crate::system::LogStream::Stderr,
+            None,
+            "live",
+            &fail_closed_log_message(&cause),
+        );
+        assert!(
+            line.contains(
+                "mounted web app disabled: db: DATABASE_URL selects PostgreSQL but this build's \
+                 driver is SQLite; to use PostgreSQL, set `build = { database = Postgres }` in \
+                 package.ipe and rebuild, or point DATABASE_URL at a SQLite database such as \
+                 sqlite://app.db?mode=rwc"
+            ),
+            "{line:?}"
+        );
+    }
+
     /// A mounted routed app whose table holds a malformed pattern answers every
     /// path with the fixed 503 body; the pattern stays in the server log.
     #[test]

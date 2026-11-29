@@ -1523,6 +1523,12 @@ pub enum StoreOpenError {
 impl std::fmt::Display for StoreOpenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            // The store's engine is the operator's `IPE_WEB_STORE` choice, not
+            // the build's driver, so its mismatch names the store settings.
+            #[cfg(feature = "db")]
+            Self::Connect(crate::db::DbConnectError::EngineMismatch { url, driver }) => {
+                write_store_engine_mismatch(f, *url, *driver)
+            }
             #[cfg(feature = "db")]
             Self::Connect(refused) => write!(f, "{refused}"),
             #[cfg(feature = "db")]
@@ -2352,11 +2358,17 @@ enum StoreBackend {
 
 /// A requested backend this build cannot serve — a fail-closed startup error.
 ///
-/// The only text it quotes from outside the runtime, a connect refusal's
-/// cause, is held raw as [`crate::system::RefusedText`] and written through
-/// the refusal's render, escaped once for a log line.
+/// The only texts it quotes from outside the runtime, an unknown
+/// `IPE_WEB_STORE` value and a connect refusal's cause, are held raw as
+/// [`crate::system::RefusedText`] and written through the refusal's render,
+/// escaped once for a log line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreConfigError {
+    /// `IPE_WEB_STORE` names no session-store backend.
+    UnknownBackend {
+        /// The value as the operator set it.
+        kind: crate::system::RefusedText,
+    },
     /// `IPE_WEB_STORE` names a backend this build was compiled without.
     FeatureAbsent {
         /// The requested backend, as `IPE_WEB_STORE` spells it.
@@ -2376,10 +2388,74 @@ pub enum StoreConfigError {
 /// The variable a [`StoreConfigError`] names in its fix.
 const STORE_VAR: &str = "IPE_WEB_STORE";
 
+/// Every `IPE_WEB_STORE` value [`StoreBackend::parse`] reads, in the order an
+/// unknown-value refusal lists them.
+const STORE_KINDS: [&str; 5] = ["memory", "file", "sqlite", "postgres", "redis"];
+
+/// A SQLite session-store file a store-mismatch remedy offers.
+#[cfg(feature = "db")]
+const SQLITE_STORE_PATH_EXAMPLE: &str = "sessions.db";
+
+/// The `IPE_WEB_STORE` value whose backend opens a database of `engine`.
+#[cfg(feature = "db")]
+const fn store_kind(engine: crate::db::DbEngine) -> &'static str {
+    match engine {
+        crate::db::DbEngine::Sqlite => "sqlite",
+        crate::db::DbEngine::Postgres => "postgres",
+    }
+}
+
+/// Write a session store's engine mismatch: the store path names a `url`
+/// database while `IPE_WEB_STORE` opens a `store` one.
+///
+/// Both ways out are operator settings, each of which clears the refusal:
+/// choose the backend the database's engine needs, or name a database of the
+/// chosen backend. A SQLite store reads its setting as a file path, never a
+/// URL, so that remedy says so. Names engines and variables only, never the
+/// refused URL.
+#[cfg(feature = "db")]
+fn write_store_engine_mismatch(
+    f: &mut std::fmt::Formatter<'_>,
+    url: crate::db::DbEngine,
+    store: crate::db::DbEngine,
+) -> std::fmt::Result {
+    use crate::db::DbEngine;
+    write!(
+        f,
+        "db: the session store path selects {} but {STORE_VAR}={} opens a {} store; set {STORE_VAR}={}",
+        url.name(),
+        store_kind(store),
+        store.name(),
+        store_kind(url)
+    )?;
+    match url {
+        DbEngine::Sqlite => write!(f, " with the store path naming the database file")?,
+        DbEngine::Postgres => {}
+    }
+    write!(
+        f,
+        ", or point the store path at a {} database ",
+        store.name()
+    )?;
+    match store {
+        DbEngine::Sqlite => write!(f, "file such as {SQLITE_STORE_PATH_EXAMPLE}"),
+        DbEngine::Postgres => write!(f, "such as {}", crate::db::url_example(store)),
+    }
+}
+
 impl crate::system::ScrubbedDisplay for StoreConfigError {
     fn render(&self, out: &mut crate::system::Render) -> std::fmt::Result {
         use std::fmt::Write as _;
         match self {
+            Self::UnknownBackend { kind } => {
+                write!(out, "{STORE_VAR}=")?;
+                kind.render(out)?;
+                write!(
+                    out,
+                    " names no session store; set {STORE_VAR} to one of {}",
+                    STORE_KINDS.join(", ")
+                )
+            }
             Self::FeatureAbsent { backend, feature } => write!(
                 out,
                 "{STORE_VAR}={backend} requested but this build has no `{feature}` feature; \
@@ -2402,8 +2478,10 @@ impl StoreBackend {
     /// `redis` requires `redis_store`. A request this build cannot honour is a
     /// hard error (fail-closed), NEVER a silent downgrade — the operator asked
     /// for a persisted, possibly-remote store; quietly serving a different one
-    /// (or losing state) is the failure mode this closes. An unrecognised value
-    /// falls back to `memory` (the historical default for a typo / unset).
+    /// (or losing state) is the failure mode this closes. Any other value,
+    /// empty included, is [`StoreConfigError::UnknownBackend`]: a misspelt
+    /// persistent backend never serves per-process memory sessions. The
+    /// emitted entry passes `memory` when the variable is unset.
     ///
     /// Dev (`ipe dev watch`) is unaffected: it sets `IPE_WEB_STORE=file` explicitly,
     /// which every web build honours; it never asks for `sqlite`.
@@ -2441,7 +2519,9 @@ impl StoreBackend {
                     })
                 }
             }
-            _ => Ok(StoreBackend::Memory),
+            _ => Err(StoreConfigError::UnknownBackend {
+                kind: crate::system::RefusedText::new(kind),
+            }),
         }
     }
 }
@@ -2911,6 +2991,82 @@ mod tests {
         if let Some(refused) = refused {
             assert!(matches!(refused, StoreOpenError::Connect(_)));
             assert_store_refusal_credential_free("sqlite", &refused);
+        }
+    }
+
+    /// Prove the refusal: a PostgreSQL store given a SQLite URL refuses
+    /// startup naming the store settings that fix it, never the build's
+    /// manifest (rebuilding does not change the store's backend) and never
+    /// the URL.
+    #[cfg(feature = "db")]
+    #[tokio::test]
+    async fn postgres_store_given_sqlite_url_names_the_store_fix() {
+        let refused = choose_store::<i32, ()>(
+            "postgres",
+            "sqlite://s3cr3t.db?mode=rwc",
+            Duration::from_secs(60),
+            TEST_TAG,
+        )
+        .await
+        .err();
+        assert!(
+            matches!(
+                refused,
+                Some(StoreConfigError::Refused {
+                    backend: "postgres",
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
+        let msg = refused
+            .map(|r| crate::system::refusal_text(&r))
+            .unwrap_or_default();
+        assert!(
+            msg.contains(
+                "db: the session store path selects SQLite but IPE_WEB_STORE=postgres opens a \
+                 PostgreSQL store; set IPE_WEB_STORE=sqlite with the store path naming the \
+                 database file, or point the store path at a PostgreSQL database such as \
+                 postgres://app@localhost/app"
+            ),
+            "{msg}"
+        );
+        for absent in ["package.ipe", "this build's driver", "s3cr3t"] {
+            assert!(!msg.contains(absent), "{absent}: {msg}");
+        }
+    }
+
+    /// Prove the remedy: either way out a store mismatch names clears it.
+    /// The `IPE_WEB_STORE` value it offers parses to the backend of the URL's
+    /// engine, and the database it offers opens under the chosen backend.
+    #[cfg(feature = "db")]
+    #[test]
+    fn store_mismatch_remedy_clears_the_refusal() {
+        use crate::db::{DbConnectError, DbEngine, DbUrl, FileMode};
+        let backend = |engine| match engine {
+            DbEngine::Sqlite => StoreBackend::Sqlite,
+            DbEngine::Postgres => StoreBackend::Postgres,
+        };
+        for (url, store) in [
+            (DbEngine::Sqlite, DbEngine::Postgres),
+            (DbEngine::Postgres, DbEngine::Sqlite),
+        ] {
+            let shown =
+                StoreOpenError::Connect(DbConnectError::EngineMismatch { url, driver: store })
+                    .to_string();
+            assert!(
+                shown.contains(&format!("set {STORE_VAR}={}", store_kind(url))),
+                "{shown}"
+            );
+            assert_eq!(StoreBackend::parse(store_kind(url)), Ok(backend(url)));
+            assert_eq!(StoreBackend::parse(store_kind(store)), Ok(backend(store)));
+            let offered = shown.rsplit_once(" such as ").map_or("", |(_, rest)| rest);
+            let opened = match store {
+                DbEngine::Sqlite => DbUrl::sqlite_path(offered, FileMode::CreateIfMissing),
+                DbEngine::Postgres => DbUrl::parse(offered),
+            };
+            assert_eq!(opened.map(|u| u.engine()), Ok(store), "{shown}");
+            assert!(!shown.contains("package.ipe"), "{shown}");
         }
     }
 
@@ -4296,7 +4452,7 @@ mod tests {
     }
 
     /// The dev path is untouched: `file` always parses to a real `FileStore`,
-    /// and `memory`/unknown still yield a memory store (never an error).
+    /// and `memory` yields a memory store (never an error).
     #[cfg(feature = "web")]
     #[tokio::test]
     async fn choose_store_honours_file_and_memory_without_error() {
@@ -4315,13 +4471,53 @@ mod tests {
                 .await
                 .is_ok()
         );
-        assert!(
-            choose_store::<i32, ()>("totally-unknown", "", Duration::from_secs(60), TEST_TAG)
-                .await
-                .is_ok(),
-            "an unrecognised value falls back to memory, not an error"
-        );
         let _ = std::fs::remove_file(&p);
+    }
+
+    /// Prove the refusal: an `IPE_WEB_STORE` value that names no backend (a
+    /// misspelt one, an empty one, a case variant) refuses startup instead of
+    /// serving memory sessions, lists every value that clears it, and quotes
+    /// the value escaped on the log line.
+    #[cfg(feature = "web")]
+    #[tokio::test]
+    async fn choose_store_refuses_an_unknown_backend() {
+        for kind in ["postgress", "", "SQLITE", "file\n[ipe.live] forged"] {
+            let refused = choose_store::<i32, ()>(kind, "", Duration::from_secs(60), TEST_TAG)
+                .await
+                .err();
+            assert_eq!(
+                refused,
+                Some(StoreConfigError::UnknownBackend {
+                    kind: crate::system::RefusedText::new(kind),
+                }),
+                "{kind:?}"
+            );
+            let msg = refused
+                .as_ref()
+                .map(crate::system::refusal_text)
+                .unwrap_or_default();
+            assert!(
+                msg.ends_with(
+                    " names no session store; set IPE_WEB_STORE to one of memory, file, \
+                     sqlite, postgres, redis"
+                ),
+                "{msg}"
+            );
+            let logged = refused
+                .as_ref()
+                .map(|r| crate::system::render(r, crate::system::Quote::Scrubbed))
+                .unwrap_or_default();
+            assert!(!logged.contains('\n'), "{logged:?}");
+        }
+        for kind in STORE_KINDS {
+            assert!(
+                !matches!(
+                    StoreBackend::parse(kind),
+                    Err(StoreConfigError::UnknownBackend { .. })
+                ),
+                "{kind} is a listed value"
+            );
+        }
     }
 
     /// 0600 perms: the file store's on-disk map is owner-only on unix — a

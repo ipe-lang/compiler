@@ -99,6 +99,30 @@ costs nothing in production — [correctness][principles] without a runtime tax.
 
 [principles]: https://github.com/ipe-lang/compiler/blob/main/PRINCIPLES.md
 
+## Server failures
+
+When an `Ipe.Server` handler's task fails, the runtime writes one `error` line
+to stderr and answers the client `500` with only a reference:
+`{"error":"internal server error","ref":"3f9a01c2"}`. The client can quote the
+`ref`; the operator finds the matching line:
+
+```text
+[error] NotFound (ref 3f9a01c2) POST /users/:id: not found
+```
+
+With `IPE_LOG_FORMAT=json` the same line is one JSON object:
+
+```json
+{"level":"error","kind":"NotFound","errId":"3f9a01c2","method":"POST","route":"/users/:id","message":"not found"}
+```
+
+The line names the request's method, the route *pattern* that served it, the
+error's kind and its message. The message is escaped and cut at 512 bytes, so it
+cannot forge a second line. A handler panic logs the same shape without the
+method and route. The line never holds the request's concrete path, query
+string, headers, cookies, body or client address: those carry tokens and
+credentials, and a log is read by more people than the request was meant for.
+
 ## Configuration
 
 Two env vars control runtime log output. Use `ipe doc <VAR>` for the full entry.

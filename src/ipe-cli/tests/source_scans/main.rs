@@ -11,4 +11,6 @@ mod cfg_scan;
 #[path = "../../../runtime/rust/tests/support/source_tree.rs"]
 mod source_tree;
 
+mod db_manifest_ctor_agreement;
 mod lower_span_homing;
+mod web_store_var_agreement;

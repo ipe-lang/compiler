@@ -210,14 +210,51 @@ crate::stringify::show_row!(
     ),
 );
 
+/// A handler's failed task, kept typed across the erasure of its error type.
+#[derive(Debug)]
+pub struct HandlerFault {
+    kind: IpeErrorKind,
+    message: String,
+}
+
+/// An Ipê error type a `Server` handler can fail with.
+pub trait IntoHandlerFault: Send + 'static {
+    /// The fault this error fails its handler with.
+    fn into_handler_fault(self) -> HandlerFault;
+}
+
+impl IntoHandlerFault for IpeError {
+    fn into_handler_fault(self) -> HandlerFault {
+        let Self::Error(kind, info) = self;
+        HandlerFault {
+            kind,
+            message: info.message,
+        }
+    }
+}
+
+/// A bare `String` error has no kind, so it fails as `Unexpected`.
+impl IntoHandlerFault for String {
+    fn into_handler_fault(self) -> HandlerFault {
+        HandlerFault {
+            kind: IpeErrorKind::Unexpected,
+            message: self,
+        }
+    }
+}
+
+/// What one erased handler run yields: the response, or the typed fault the
+/// listener logs and answers with a 500.
+type HandlerOutcome = Result<ServerResponse, HandlerFault>;
+
+/// The future one erased handler run returns.
+type HandlerFuture = Pin<Box<dyn Future<Output = HandlerOutcome> + Send>>;
+
 /// A handler erased of its Ipê error type `E`: it awaits the Ipê task and maps
-/// the result to either the response (Ok) or a 500 marker (Err). Erasing E here
-/// keeps `ServerRoute` non-generic so it bridges to the non-generic Ipê `Route`.
-type ErasedHandler = Arc<
-    dyn Fn(ServerRequest) -> Pin<Box<dyn Future<Output = Result<ServerResponse, String>> + Send>>
-        + Send
-        + Sync,
->;
+/// the result to the response (Ok) or a typed [`HandlerFault`] (Err). Erasing E
+/// here keeps `ServerRoute` non-generic so it bridges to the non-generic Ipê
+/// `Route`.
+type ErasedHandler = Arc<dyn Fn(ServerRequest) -> HandlerFuture + Send + Sync>;
 
 /// The Ipê `Handler` type (`Request -> Task Error Response`) reified as a
 /// shareable, error-typed closure. The Rust codegen renders the `Handler` type
@@ -377,25 +414,24 @@ crate::stringify::show_row!("ServerRoute", Internals, [] ServerRoute, |_| "<Ipe.
 
 fn erase<E>(h: ServerHandler<E>) -> ErasedHandler
 where
-    E: Send + 'static,
+    E: IntoHandlerFault,
 {
     Arc::new(move |req: ServerRequest| {
         let task = h(req);
         Box::pin(async move {
             match task.await {
                 IpeResult::Ok(resp) => Ok(resp),
-                // The error detail is dropped at the boundary (-> 500). Handlers
-                // wanting a typed error response should return an Ok response with
-                // Server.withStatus instead; Err is for unexpected failures.
-                IpeResult::Err(_) => Err("handler returned Err".to_string()),
+                // The failure keeps its kind and message to the listener,
+                // which logs it and answers a 500 carrying only its ref.
+                IpeResult::Err(e) => Err(e.into_handler_fault()),
             }
-        }) as Pin<Box<dyn Future<Output = Result<ServerResponse, String>> + Send>>
+        }) as HandlerFuture
     })
 }
 
 fn route<E, H>(method: AuthorMethod, path: String, h: H) -> ServerRoute
 where
-    E: Send + 'static,
+    E: IntoHandlerFault,
     H: IntoServerHandler<E>,
 {
     ServerRoute {
@@ -408,7 +444,7 @@ where
 
 pub fn server_get<E, H>(path: String, h: H) -> ServerRoute
 where
-    E: Send + 'static,
+    E: IntoHandlerFault,
     H: IntoServerHandler<E>,
 {
     route(one(HttpMethod::Get), path, h)
@@ -416,7 +452,7 @@ where
 
 pub fn server_post<E, H>(path: String, h: H) -> ServerRoute
 where
-    E: Send + 'static,
+    E: IntoHandlerFault,
     H: IntoServerHandler<E>,
 {
     route(one(HttpMethod::Post), path, h)
@@ -424,7 +460,7 @@ where
 
 pub fn server_put<E, H>(path: String, h: H) -> ServerRoute
 where
-    E: Send + 'static,
+    E: IntoHandlerFault,
     H: IntoServerHandler<E>,
 {
     route(one(HttpMethod::Put), path, h)
@@ -432,7 +468,7 @@ where
 
 pub fn server_delete<E, H>(path: String, h: H) -> ServerRoute
 where
-    E: Send + 'static,
+    E: IntoHandlerFault,
     H: IntoServerHandler<E>,
 {
     route(one(HttpMethod::Delete), path, h)
@@ -442,7 +478,7 @@ where
 /// ([`HttpMethod::ALL`]), never `TRACE`, `CONNECT` or an unknown method.
 pub fn server_any<E, H>(path: String, h: H) -> ServerRoute
 where
-    E: Send + 'static,
+    E: IntoHandlerFault,
     H: IntoServerHandler<E>,
 {
     route(Ok(EndpointMethod::Any), path, h)
@@ -456,7 +492,7 @@ where
 /// the Rust HTTP server, so it has no effect here.
 pub fn server_api<E, H>(spec: String, h: H) -> ServerRoute
 where
-    E: Send + 'static,
+    E: IntoHandlerFault,
     H: IntoServerHandler<E>,
 {
     let (method, path) = api_spec_parts(&spec);
@@ -766,7 +802,7 @@ fn reissue_set_cookie_with(
 /// `ReissueContext` — a client cannot move the cap outward or change the session id.
 fn authed_route<E, F>(method: HttpMethod, path: String, cfg: AuthConfig, handler: F) -> ServerRoute
 where
-    E: Send + 'static,
+    E: IntoHandlerFault,
     F: Fn(ServerRequest, crate::principal::Principal) -> IpeTask<E, ServerResponse>
         + Send
         + Sync
@@ -896,7 +932,7 @@ where
 /// Server.getAuthed : String -> AuthConfig -> (Request -> Principal -> Task Response) -> Route
 pub fn server_get_authed<E, F>(path: String, cfg: AuthConfig, handler: F) -> ServerRoute
 where
-    E: Send + 'static,
+    E: IntoHandlerFault,
     F: Fn(ServerRequest, crate::principal::Principal) -> IpeTask<E, ServerResponse>
         + Send
         + Sync
@@ -909,7 +945,7 @@ where
 /// Server.postAuthed : String -> AuthConfig -> (Request -> Principal -> Task Response) -> Route
 pub fn server_post_authed<E, F>(path: String, cfg: AuthConfig, handler: F) -> ServerRoute
 where
-    E: Send + 'static,
+    E: IntoHandlerFault,
     F: Fn(ServerRequest, crate::principal::Principal) -> IpeTask<E, ServerResponse>
         + Send
         + Sync
@@ -922,7 +958,7 @@ where
 /// Server.putAuthed : String -> AuthConfig -> (Request -> Principal -> Task Response) -> Route
 pub fn server_put_authed<E, F>(path: String, cfg: AuthConfig, handler: F) -> ServerRoute
 where
-    E: Send + 'static,
+    E: IntoHandlerFault,
     F: Fn(ServerRequest, crate::principal::Principal) -> IpeTask<E, ServerResponse>
         + Send
         + Sync
@@ -935,7 +971,7 @@ where
 /// Server.deleteAuthed : String -> AuthConfig -> (Request -> Principal -> Task Response) -> Route
 pub fn server_delete_authed<E, F>(path: String, cfg: AuthConfig, handler: F) -> ServerRoute
 where
-    E: Send + 'static,
+    E: IntoHandlerFault,
     F: Fn(ServerRequest, crate::principal::Principal) -> IpeTask<E, ServerResponse>
         + Send
         + Sync
@@ -3042,6 +3078,60 @@ fn method_router(
     handler_endpoint(method, pattern, h).router
 }
 
+/// The route pattern a failure log line names: each segment as authored, a
+/// literal decoded and a parameter as `:name`, with its trailing slash.
+fn pattern_label(pattern: &crate::encoding::ServerPattern) -> String {
+    use crate::encoding::{PatternSeg, TrailingSlash};
+    let mut label = String::new();
+    for segment in pattern.pattern().segments() {
+        label.push('/');
+        match segment {
+            PatternSeg::Literal(text) => label.push_str(text),
+            PatternSeg::Param(name) => {
+                label.push(':');
+                label.push_str(name.as_str());
+            }
+        }
+    }
+    let trailing = match pattern.trailing() {
+        TrailingSlash::Present => true,
+        TrailingSlash::Absent => label.is_empty(),
+    };
+    if trailing {
+        label.push('/');
+    }
+    label
+}
+
+/// Log a failed handler's fault once and answer the shared 500, which
+/// carries only the log line's ref.
+///
+/// The line names the request's method (a routable method's fixed spelling,
+/// `-` for any other), the route pattern, the fault's kind and its message;
+/// never the request's path, query, headers, cookies, body or address.
+fn handler_fault_response(
+    fault: &HandlerFault,
+    method: &str,
+    route: &str,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let method = WireMethod::parse(method)
+        .ok()
+        .and_then(WireMethod::routable)
+        .map_or("-", HttpMethod::as_str);
+    let err_id = crate::core::log_runtime_failure(
+        fault.kind.label(),
+        Some(crate::core::FailureSite { method, route }),
+        &fault.message,
+    );
+    (
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        crate::core::internal_error_body(&err_id),
+    )
+        .into_response()
+}
+
 /// The endpoint serving `h` for `method` at `pattern`.
 fn handler_endpoint(
     method: EndpointMethod,
@@ -3049,15 +3139,18 @@ fn handler_endpoint(
     h: ErasedHandler,
 ) -> Endpoint {
     use axum::response::IntoResponse;
+    let route: Arc<str> = pattern_label(&pattern).into();
     let pattern = Arc::new(pattern);
     let svc = move |req: axum::extract::Request| {
         let h = h.clone();
         let pattern = Arc::clone(&pattern);
+        let route = Arc::clone(&route);
         async move {
             let (ipe_req, handshake) = match build_request(req, &pattern).await {
                 Ok(v) => v,
                 Err(rejection) => return rejection.status_and_reason().into_response(),
             };
+            let request_method = ipe_req.method.clone();
             // Run the handler with the request's handshake and a response
             // slot in scope. If the handler called server_web_socket_upgrade,
             // it stashed the real 101 response in WS_RESPONSE — prefer it
@@ -3073,11 +3166,7 @@ fn handler_endpoint(
                         }
                         match result {
                             Ok(resp) => to_axum_response(resp, streams),
-                            Err(_) => (
-                                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                                "Internal Server Error",
-                            )
-                                .into_response(),
+                            Err(fault) => handler_fault_response(&fault, &request_method, &route),
                         }
                     })
                     .await
@@ -4258,10 +4347,7 @@ async fn in_request_scope<F: Future>(request: F) -> F::Output {
 /// emitted handler runs its pure code (an `Auth.verifyToken` match) when it is
 /// called, and that code binds into the request's set. Returns the outcome
 /// beside the request's stream table, which only its response may claim.
-async fn dispatch(
-    h: &ErasedHandler,
-    req: ServerRequest,
-) -> (Result<ServerResponse, String>, RequestStreams) {
+async fn dispatch(h: &ErasedHandler, req: ServerRequest) -> (HandlerOutcome, RequestStreams) {
     crate::server_stream::in_stream_scope(in_request_scope(async move { h(req).await })).await
 }
 
@@ -6904,10 +6990,7 @@ mod tests {
         let runs = Arc::clone(runs);
         Arc::new(move |_req: ServerRequest| {
             runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Box::pin(async move { Ok(server_text("ran".to_owned())) })
-                as std::pin::Pin<
-                    Box<dyn std::future::Future<Output = Result<ServerResponse, String>> + Send>,
-                >
+            Box::pin(async move { Ok(server_text("ran".to_owned())) }) as HandlerFuture
         })
     }
 
@@ -6971,6 +7054,202 @@ mod tests {
         resp.status() == axum::http::StatusCode::NOT_FOUND
             && allow_of(resp).is_none()
             && carries_security_headers(resp)
+    }
+
+    /// Set on the re-exec [`failed_handler_logs_one_line_without_request_data`]
+    /// spawns, to the log format its child half runs under.
+    const FAILURE_LOG_CHILD: &str = "IPE_HANDLER_FAILURE_LOG_CHILD";
+
+    /// The prefix of the stderr line the child half writes after its request:
+    /// the ref its `500` body named.
+    const FAILURE_LOG_REF: &str = "handler-failure-test ref ";
+
+    /// The planted values of the request the failure log must never hold.
+    const FAILURE_SECRETS: [&str; 5] = ["SECRET1", "SECRET2", "SECRET3", "SECRET4", "SECRET5"];
+
+    /// A `POST /users/:id` route whose handler fails with `error`.
+    fn failing_users_route(error: IpeError) -> ServerRoute {
+        server_post::<IpeError, _>("/users/:id".to_owned(), move |_req: ServerRequest| {
+            let error = error.clone();
+            Box::pin(async move { IpeResult::Err(error) }) as IpeTask<IpeError, ServerResponse>
+        })
+    }
+
+    /// The child half of [`failed_handler_logs_one_line_without_request_data`]:
+    /// one secret-laden request to a failing handler, its `500` checked, and
+    /// the ref its body names written to stderr for the parent.
+    #[allow(clippy::expect_used)] // test: the fixed request builds and its body reads
+    async fn failure_log_child() {
+        use tower::ServiceExt;
+        let app = served(vec![failing_users_route(IpeError::unexpected(
+            "boom".to_owned(),
+        ))])
+        .await;
+        let wire = axum::http::Request::builder()
+            .method("POST")
+            .uri("/users/SECRET1?t=SECRET2")
+            .header("authorization", "Bearer SECRET3")
+            .header("cookie", "s=SECRET4")
+            .body(axum::body::Body::from("SECRET5"))
+            .expect("test request builds");
+        let resp = match app.oneshot(wire).await {
+            Ok(r) => r,
+            Err(e) => match e {},
+        };
+        assert_eq!(resp.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 16)
+            .await
+            .expect("the body reads");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("the body is JSON");
+        let reference = body
+            .get("ref")
+            .and_then(serde_json::Value::as_str)
+            .expect("the body names a ref")
+            .to_owned();
+        assert_eq!(
+            body,
+            serde_json::json!({"error": "internal server error", "ref": reference})
+        );
+        assert!(
+            reference.len() == 8
+                && reference
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "{reference}"
+        );
+        crate::system::write_stderr_line(&format!("{FAILURE_LOG_REF}{reference}"));
+    }
+
+    /// The stderr of a re-exec of the child half under `format`.
+    #[allow(clippy::expect_used)] // test: the private test root holds the child's stderr file
+    fn rerun_failure_log(format: &str) -> String {
+        let module = module_path!();
+        let name = format!(
+            "{}::failed_handler_logs_one_line_without_request_data",
+            module.split_once("::").map_or(module, |(_, rest)| rest)
+        );
+        let path = crate::scratch_core::test_private_root().join(format!(
+            "handler-failure-{}-{format}.log",
+            std::process::id()
+        ));
+        let file = std::fs::File::create(&path).expect("the stderr file opens");
+        let rerun = e2e_support::rerun_this_test_exact(&name, |cmd| {
+            cmd.arg("--test-threads=1")
+                .env(FAILURE_LOG_CHILD, format)
+                .env("IPE_LOG_FORMAT", format)
+                .stderr(file);
+        });
+        let text = std::fs::read_to_string(&path).expect("the stderr file reads");
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            rerun.is_ok(),
+            "{format} re-exec did not pass: {rerun:?}\n{text}"
+        );
+        text
+    }
+
+    /// Prove the refusal: a failed handler's `500` is logged as one line
+    /// naming the method, the route pattern, the kind, the ref the client got
+    /// and the message, and none of the request's path, query, headers,
+    /// cookies or body.
+    #[tokio::test]
+    async fn failed_handler_logs_one_line_without_request_data() {
+        if crate::system::read_env_var(FAILURE_LOG_CHILD).is_ok() {
+            failure_log_child().await;
+            return;
+        }
+        for format in ["text", "json"] {
+            let text = rerun_failure_log(format);
+            let reference = text
+                .lines()
+                .find_map(|line| line.strip_prefix(FAILURE_LOG_REF))
+                .unwrap_or_default();
+            assert_eq!(
+                reference.len(),
+                8,
+                "{format}: the child names its ref\n{text}"
+            );
+            let failures: Vec<&str> = text
+                .lines()
+                .filter(|line| {
+                    line.starts_with("[error] ") || line.starts_with("{\"level\":\"error\"")
+                })
+                .collect();
+            let [line] = failures.as_slice() else {
+                assert_eq!(failures.len(), 1, "{format}: one failure line\n{text}");
+                return;
+            };
+            for secret in FAILURE_SECRETS {
+                assert!(!text.contains(secret), "{format}: {secret} logged\n{text}");
+            }
+            if format == "json" {
+                let logged: Result<serde_json::Value, _> = serde_json::from_str(line);
+                assert!(
+                    logged.as_ref().is_ok_and(|v| *v
+                        == serde_json::json!({
+                            "level": "error",
+                            "kind": "Unexpected",
+                            "errId": reference,
+                            "method": "POST",
+                            "route": "/users/:id",
+                            "message": "boom",
+                        })),
+                    "{line}"
+                );
+            } else {
+                assert_eq!(
+                    *line,
+                    format!("[error] Unexpected (ref {reference}) POST /users/:id: boom")
+                );
+            }
+        }
+    }
+
+    /// A handler's `Err` reaches the listener with its own kind and message,
+    /// never a fixed marker; a bare `String` error fails as `Unexpected`.
+    #[tokio::test]
+    async fn handler_fault_keeps_kind() {
+        let not_found: ServerHandler<IpeError> = Arc::new(|_req: ServerRequest| {
+            Box::pin(async { IpeResult::Err(IpeError::not_found()) })
+                as IpeTask<IpeError, ServerResponse>
+        });
+        let outcome = erase(not_found)(secret_laden_request()).await;
+        assert!(
+            matches!(
+                &outcome,
+                Err(HandlerFault { kind: IpeErrorKind::NotFound, message }) if message == "not found"
+            ),
+            "{outcome:?}"
+        );
+        let text: ServerHandler<String> = Arc::new(|_req: ServerRequest| {
+            Box::pin(async { IpeResult::Err("store offline".to_owned()) })
+                as IpeTask<String, ServerResponse>
+        });
+        let outcome = erase(text)(secret_laden_request()).await;
+        assert!(
+            matches!(
+                &outcome,
+                Err(HandlerFault { kind: IpeErrorKind::Unexpected, message }) if message == "store offline"
+            ),
+            "{outcome:?}"
+        );
+    }
+
+    /// A failure line's route is the pattern as authored: parameters as
+    /// `:name`, the trailing slash kept, the root as `/`.
+    #[test]
+    #[allow(clippy::expect_used)] // test: the fixed patterns parse
+    fn pattern_label_spells_the_route_as_authored() {
+        for raw in ["/", "/users/:id", "/a/", "/files/:dir/raw/"] {
+            let pattern = crate::encoding::ServerPattern::parse(raw).expect("well-formed");
+            assert_eq!(pattern_label(&pattern), raw);
+        }
     }
 
     /// Prove the refusals: `TRACE` and `CONNECT` reach no handler, `ANY`
@@ -7153,10 +7432,7 @@ mod tests {
     fn name_echo() -> ErasedHandler {
         Arc::new(|req: ServerRequest| {
             let resp = server_text(req.params.get("name").cloned().unwrap_or_default());
-            Box::pin(async move { Ok(resp) })
-                as std::pin::Pin<
-                    Box<dyn std::future::Future<Output = Result<ServerResponse, String>> + Send>,
-                >
+            Box::pin(async move { Ok(resp) }) as HandlerFuture
         })
     }
 
@@ -7470,6 +7746,33 @@ mod tests {
                 "{shown}"
             );
         }
+    }
+
+    /// Prove the refusal: a listener whose `DATABASE_URL` names another engine
+    /// than its build refuses as `InvalidInput`, naming the manifest fix.
+    #[cfg(feature = "db-operator")]
+    #[test]
+    fn startup_refusal_names_the_manifest_fix() {
+        let refusal = ServerStartRefusal::Database(crate::db::OperatorUrlRefusal::Malformed {
+            source: crate::db::OperatorUrlSource::Env,
+            kind: crate::db::DbUrlRefusalKind::EngineMismatch {
+                url: crate::db::DbEngine::Sqlite,
+                driver: crate::db::DbEngine::Postgres,
+            },
+        });
+        let shown = refusal.to_string();
+        assert_eq!(
+            shown,
+            "Server.listen: db: DATABASE_URL selects SQLite but this build's driver is \
+             PostgreSQL; to use SQLite, set `build = { database = Sqlite }` in package.ipe and \
+             rebuild, or point DATABASE_URL at a PostgreSQL database such as \
+             postgres://app@localhost/app"
+        );
+        assert_eq!(
+            crate::ipe_error_kind(refusal.into_ipe_error()),
+            crate::IpeErrorKind::InvalidInput,
+            "{shown}"
+        );
     }
 
     /// An endpoint registers under its rendered spelling behind the
@@ -8107,10 +8410,7 @@ mod tests {
                     .cloned()
                     .unwrap_or_default(),
             );
-            Box::pin(async move { Ok(resp) })
-                as std::pin::Pin<
-                    Box<dyn std::future::Future<Output = Result<ServerResponse, String>> + Send>,
-                >
+            Box::pin(async move { Ok(resp) }) as HandlerFuture
         });
         let app = behind_listener(endpoint_router("/u/:id", handler));
         let mut wire = axum::http::Request::builder().method("GET").uri("/u/1");
@@ -8244,10 +8544,7 @@ mod tests {
             let id = req.params.get("id").cloned().unwrap_or_default();
             let q = req.query.get("q").cloned().unwrap_or_default();
             let resp = server_text(format!("{id}|{q}"));
-            Box::pin(async move { Ok(resp) })
-                as std::pin::Pin<
-                    Box<dyn std::future::Future<Output = Result<ServerResponse, String>> + Send>,
-                >
+            Box::pin(async move { Ok(resp) }) as HandlerFuture
         });
         let app = listener(endpoint_router("/u/:id", handler));
         let wire = axum::http::Request::builder()
@@ -13195,8 +13492,7 @@ mod worker_gate_tests {
     fn script_handler() -> ErasedHandler {
         Arc::new(|_req: ServerRequest| {
             let body = resp(200, "self.x=1;".to_owned(), "text/javascript");
-            Box::pin(async move { Ok(body) })
-                as Pin<Box<dyn Future<Output = Result<ServerResponse, String>> + Send>>
+            Box::pin(async move { Ok(body) }) as HandlerFuture
         })
     }
 

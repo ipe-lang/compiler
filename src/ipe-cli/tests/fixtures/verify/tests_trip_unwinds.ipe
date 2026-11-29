@@ -1,0 +1,24 @@
+module Main exposing (main)
+
+-- A test whose body trips: the naive width `hi - lo` of the whole `Int` range
+-- overflows `-`. The trip must unwind to the entry's catch, so the test build
+-- must keep `panic = "unwind"`.
+
+import Ipe.Test as Test exposing (Test)
+
+
+width : Int -> Int -> Int
+width lo hi =
+    hi - lo
+
+
+tests : List Test
+tests =
+    [ Test.test
+        "the whole Int range has no Int width"
+        (\_ -> Test.equal 0 (width (-9223372036854775808) 9223372036854775807))
+    ]
+
+
+main =
+    Test.runMain tests

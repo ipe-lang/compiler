@@ -1650,6 +1650,15 @@ impl DbEngine {
         }
     }
 
+    /// The `build.database` constructor in `package.ipe` that builds this engine's driver.
+    #[must_use]
+    pub const fn manifest_ctor(self) -> &'static str {
+        match self {
+            Self::Sqlite => "Sqlite",
+            Self::Postgres => "Postgres",
+        }
+    }
+
     #[must_use]
     pub const fn version_floor(self) -> EngineVersion {
         match self {
@@ -1976,12 +1985,11 @@ impl std::fmt::Display for DbConnectError {
                 "db: unsupported connection URL scheme (use sqlite:, file:, postgres: or \
                  postgresql:)",
             ),
-            Self::EngineMismatch { url, driver } => write!(
-                f,
-                "db: the connection URL selects {} but this build's driver is {}",
-                url.name(),
-                driver.name()
-            ),
+            Self::EngineMismatch { url, driver } => {
+                f.write_str("db: the database this program opens ")?;
+                write_engine_mismatch(f, *url, *driver)?;
+                write_engine_remedy(f, *url, *driver, MismatchSource::Opened)
+            }
             Self::HostRefused(refusal) => write!(f, "db: {refusal}"),
             Self::UnverifiedTls { mode } => write!(
                 f,
@@ -3348,7 +3356,7 @@ const WARN_REMEDY: &str =
     "  to choose the database, set DATABASE_URL, for example DATABASE_URL={example}";
 
 /// A URL `engine` can open, offered as the example in the warning and refusals.
-const fn url_example(engine: DbEngine) -> &'static str {
+pub(crate) const fn url_example(engine: DbEngine) -> &'static str {
     match engine {
         DbEngine::Sqlite => SQLITE_URL_EXAMPLE,
         DbEngine::Postgres => POSTGRES_URL_EXAMPLE,
@@ -3362,6 +3370,64 @@ const fn default_store_shown(engine: DbEngine) -> &'static str {
         DbEngine::Sqlite => DEFAULT_SQLITE_FILE,
         DbEngine::Postgres => LOCAL_POSTGRES_DEFAULT,
     }
+}
+
+/// Where a database refused for its engine was named, as its remedy shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MismatchSource {
+    /// An operator source: `DATABASE_URL` or the `Db.url` setting.
+    Operator(OperatorUrlSource),
+    /// The database the program opens: a connection URL, a `Location` or
+    /// the session store's URL.
+    Opened,
+}
+
+impl MismatchSource {
+    /// How the remedy tells the user to name a database of the build's engine.
+    const fn redirect(self) -> &'static str {
+        match self {
+            Self::Operator(OperatorUrlSource::Env) => "point DATABASE_URL at",
+            Self::Operator(OperatorUrlSource::Setting) => "point the `Db.url` setting at",
+            Self::Opened => "open",
+        }
+    }
+}
+
+/// Write an engine mismatch: the engine `url` selects and the one `driver` speaks.
+fn write_engine_mismatch(
+    f: &mut std::fmt::Formatter<'_>,
+    url: DbEngine,
+    driver: DbEngine,
+) -> std::fmt::Result {
+    write!(
+        f,
+        "selects {} but this build's driver is {}",
+        url.name(),
+        driver.name()
+    )
+}
+
+/// Write the remedy of an engine mismatch: both ways out, each of which clears it.
+///
+/// The one renderer of the remedy: keep the database and rebuild with its
+/// driver, or keep the build and name a database its driver opens. It names
+/// engines, the manifest field and the source only, never the refused URL.
+fn write_engine_remedy(
+    f: &mut std::fmt::Formatter<'_>,
+    url: DbEngine,
+    driver: DbEngine,
+    source: MismatchSource,
+) -> std::fmt::Result {
+    write!(
+        f,
+        "; to use {}, set `build = {{ database = {} }}` in package.ipe and rebuild, or {} a {} \
+         database such as {}",
+        url.name(),
+        url.manifest_ctor(),
+        source.redirect(),
+        driver.name(),
+        url_example(driver)
+    )
 }
 
 /// Where an operator database URL was configured.
@@ -3467,12 +3533,7 @@ impl std::fmt::Display for DbUrlRefusalKind {
                 "names an sslmode that does not verify a remote server (use \
                  sslmode=verify-full)",
             ),
-            Self::EngineMismatch { url, driver } => write!(
-                f,
-                "selects {} but this build's driver is {}",
-                url.name(),
-                driver.name()
-            ),
+            Self::EngineMismatch { url, driver } => write_engine_mismatch(f, *url, *driver),
         }
     }
 }
@@ -3507,6 +3568,9 @@ impl std::fmt::Display for OperatorUrlRefusal {
 impl OperatorUrlRefusal {
     /// The refusal as an `engine` build shows it: the example URL and the
     /// default store are that engine's.
+    ///
+    /// An engine mismatch ends in its own remedy instead, since a URL for
+    /// this build's engine is only one of its two ways out.
     fn write_for(self, engine: DbEngine, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let source = match self {
             Self::EnvEmpty | Self::EnvNotUnicode => OperatorUrlSource::Env,
@@ -3519,6 +3583,13 @@ impl OperatorUrlRefusal {
             Self::EnvEmpty | Self::SettingEmpty => f.write_str(" is empty")?,
             Self::EnvNotUnicode => f.write_str(" is not valid UTF-8")?,
             Self::Malformed { kind, .. } => write!(f, " {kind}")?,
+        }
+        if let Self::Malformed {
+            source,
+            kind: DbUrlRefusalKind::EngineMismatch { url, driver },
+        } = self
+        {
+            return write_engine_remedy(f, url, driver, MismatchSource::Operator(source));
         }
         write!(
             f,
@@ -9547,6 +9618,126 @@ mod tests {
                 kind: DbUrlRefusalKind::SurroundingWhitespace,
             })
         );
+    }
+
+    /// Every engine pair a mismatch can name: `(url, driver)` with `url != driver`.
+    const MISMATCHES: [(DbEngine, DbEngine); 2] = [
+        (DbEngine::Postgres, DbEngine::Sqlite),
+        (DbEngine::Sqlite, DbEngine::Postgres),
+    ];
+
+    /// Every rendering of the `(url, driver)` mismatch, one per source, with
+    /// the redirect that source's remedy names.
+    fn mismatch_renderings(url: DbEngine, driver: DbEngine) -> [(String, &'static str); 3] {
+        let operator = |source| {
+            OperatorUrlRefusal::Malformed {
+                source,
+                kind: DbUrlRefusalKind::EngineMismatch { url, driver },
+            }
+            .to_string()
+        };
+        [
+            (
+                DbConnectError::EngineMismatch { url, driver }.to_string(),
+                "or open a",
+            ),
+            (
+                operator(OperatorUrlSource::Env),
+                "or point DATABASE_URL at a",
+            ),
+            (
+                operator(OperatorUrlSource::Setting),
+                "or point the `Db.url` setting at a",
+            ),
+        ]
+    }
+
+    /// Prove the refusal: every engine mismatch, from every source, names
+    /// both ways out (the manifest's `build.database` for the URL's engine and
+    /// a database of the driver's engine), and states the mismatch once.
+    #[test]
+    fn engine_mismatch_names_the_manifest_fix() {
+        for (url, driver) in MISMATCHES {
+            let manifest = format!(
+                "; to use {}, set `build = {{ database = {} }}` in package.ipe and rebuild, ",
+                url.name(),
+                url.manifest_ctor()
+            );
+            for (shown, redirect) in mismatch_renderings(url, driver) {
+                let alternative = format!(
+                    "{redirect} {} database such as {}",
+                    driver.name(),
+                    url_example(driver)
+                );
+                assert!(shown.contains(&manifest), "{shown}");
+                assert!(shown.ends_with(&alternative), "{shown}");
+                assert_eq!(
+                    shown.matches("but this build's driver is").count(),
+                    1,
+                    "{shown}"
+                );
+                assert!(!shown.contains("so the app uses"), "{shown}");
+            }
+        }
+        assert_eq!(
+            parse_env(
+                env_value("postgres://u:hunter2@dbhost-x9/db"),
+                DbEngine::Sqlite
+            )
+            .err()
+            .map(|refused| refused.to_string()),
+            Some(
+                "db: DATABASE_URL selects PostgreSQL but this build's driver is SQLite; to use \
+                 PostgreSQL, set `build = { database = Postgres }` in package.ipe and rebuild, \
+                 or point DATABASE_URL at a SQLite database such as sqlite://app.db?mode=rwc"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            DbConnectError::EngineMismatch {
+                url: DbEngine::Sqlite,
+                driver: DbEngine::Postgres,
+            }
+            .to_string(),
+            "db: the database this program opens selects SQLite but this build's driver is \
+             PostgreSQL; to use SQLite, set `build = { database = Sqlite }` in package.ipe and \
+             rebuild, or open a PostgreSQL database such as postgres://app@localhost/app"
+        );
+    }
+
+    /// Prove the remedy: applying either way out a mismatch names clears it.
+    /// Rebuilding with the URL's engine admits the URL; the database the
+    /// remedy offers parses for the build's own driver.
+    #[test]
+    fn engine_mismatch_remedy_clears_the_refusal() {
+        for (url, driver) in MISMATCHES {
+            let refused_text = url_example(url);
+            let refused = DbUrl::parse(refused_text).map(|parsed| parsed.mismatch(driver));
+            assert_eq!(
+                refused,
+                Ok(DbConnectError::EngineMismatch { url, driver }),
+                "{refused_text}"
+            );
+            assert_eq!(
+                parse_env(env_value(refused_text), url).map(|chosen| chosen.is_some()),
+                Ok(true),
+                "rebuilt for {}: {refused_text}",
+                url.name()
+            );
+            for (shown, _) in mismatch_renderings(url, driver) {
+                let offered = shown.rsplit_once(" such as ").map_or("", |(_, rest)| rest);
+                assert_eq!(
+                    parse_env(env_value(offered), driver).map(|chosen| chosen.is_some()),
+                    Ok(true),
+                    "{shown}"
+                );
+                assert_eq!(
+                    DbUrl::parse(offered).map(|parsed| parsed.engine()),
+                    Ok(driver),
+                    "{shown}"
+                );
+            }
+        }
     }
 
     /// The operator URL has one environment read, under [`OPERATOR_DB_ENV`]'s
@@ -17991,7 +18182,10 @@ mod tests {
                 .unwrap_or_default();
             assert!(refused.starts_with("InvalidInput: "), "{refused}");
             assert!(
-                refused.contains("selects PostgreSQL but this build's driver is SQLite"),
+                refused.contains(
+                    "selects PostgreSQL but this build's driver is SQLite; to use PostgreSQL, set \
+                     `build = { database = Postgres }` in package.ipe and rebuild"
+                ),
                 "{refused}"
             );
             assert!(!refused.contains("hunter2"), "{refused}");

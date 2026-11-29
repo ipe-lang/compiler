@@ -245,12 +245,16 @@ pub enum EmailProvider {
 
 crate::stringify::show_row!("EmailProvider", Internals, [] EmailProvider, |_| "<Ipe.Email.EmailProvider>".to_owned());
 
-fn email_gen_id() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    hex::encode(nanos.to_le_bytes())
+/// The local id of one `Email.send`: 16 hex chars (8 bytes) drawn from the OS
+/// random source.
+///
+/// Drawn before any provider call, so a host whose random source refuses the
+/// draw refuses the send and nothing is delivered; the id never carries a
+/// clock reading, and two sends never share one by landing on the same tick.
+fn email_local_id() -> Result<String, crate::entropy::EntropyError> {
+    let mut bytes = [0_u8; 8];
+    crate::entropy::fill_entropy(&mut bytes)?;
+    Ok(hex::encode(bytes))
 }
 
 fn email_endpoint(provider: &str, def: &str) -> String {
@@ -264,8 +268,12 @@ pub fn email_send<E: From<String> + FromLimitExceeded + Send + 'static>(
     msg: EmailMessage,
 ) -> IpeTask<E, String> {
     Box::pin(async move {
+        let local = match email_local_id() {
+            Ok(local) => local,
+            Err(refused) => return IpeResult::Err(format!("email.send: {refused}").into()),
+        };
         if crate::system::read_env_var("IPE_EMAIL_DRY_RUN").as_deref() == Ok("1") {
-            return IpeResult::Ok(format!("dry-run-{}", email_gen_id()));
+            return IpeResult::Ok(format!("dry-run-{local}"));
         }
         // `msg.from` is an `EmailAddress` — structurally valid by construction;
         // no empty-string guard needed here.
@@ -282,13 +290,13 @@ pub fn email_send<E: From<String> + FromLimitExceeded + Send + 'static>(
         // still, inside the provider fn at the exact signing / auth step.
         match provider {
             EmailProvider::Resend(key) => {
-                send_resend(&crate::secret::secret_reveal(key), &msg).await
+                send_resend(&crate::secret::secret_reveal(key), &msg, &local).await
             }
             EmailProvider::SendGrid(key) => {
-                send_sendgrid(&crate::secret::secret_reveal(key), &msg).await
+                send_sendgrid(&crate::secret::secret_reveal(key), &msg, &local).await
             }
-            EmailProvider::Ses(cfg) => send_ses(&cfg, &msg).await,
-            EmailProvider::Smtp(cfg) => send_smtp(&cfg, &msg).await,
+            EmailProvider::Ses(cfg) => send_ses(&cfg, &msg, &local).await,
+            EmailProvider::Smtp(cfg) => send_smtp(&cfg, &msg, &local).await,
         }
     })
 }
@@ -393,6 +401,7 @@ async fn read_email_body_capped<E: From<String> + FromLimitExceeded>(
 async fn send_resend<E: From<String> + FromLimitExceeded>(
     api_key: &str,
     m: &EmailMessage,
+    local: &str,
 ) -> IpeResult<E, String> {
     if api_key.is_empty() {
         return IpeResult::Err("email.send/Resend: empty API key".to_string().into());
@@ -450,7 +459,7 @@ async fn send_resend<E: From<String> + FromLimitExceeded>(
         .get("id")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
-        .unwrap_or_else(|| format!("resend-{}", email_gen_id()));
+        .unwrap_or_else(|| format!("resend-{local}"));
     IpeResult::Ok(id)
 }
 
@@ -459,6 +468,7 @@ async fn send_resend<E: From<String> + FromLimitExceeded>(
 async fn send_sendgrid<E: From<String> + FromLimitExceeded>(
     api_key: &str,
     m: &EmailMessage,
+    local: &str,
 ) -> IpeResult<E, String> {
     if api_key.is_empty() {
         return IpeResult::Err("email.send/SendGrid: empty API key".to_string().into());
@@ -519,7 +529,7 @@ async fn send_sendgrid<E: From<String> + FromLimitExceeded>(
     )
     .await
     {
-        Ok(_) => IpeResult::Ok(format!("sendgrid-{}", email_gen_id())),
+        Ok(_) => IpeResult::Ok(format!("sendgrid-{local}")),
         Err(e) => IpeResult::Err(e),
     }
 }
@@ -538,6 +548,7 @@ fn json_obj_set(v: &mut serde_json::Value, key: &str, val: serde_json::Value) {
 async fn send_ses<E: From<String> + FromLimitExceeded>(
     cfg: &SesConfig,
     m: &EmailMessage,
+    local: &str,
 ) -> IpeResult<E, String> {
     // Reveal the sealed secret access key ONCE, here at the send boundary — it is
     // consumed only by `ses_sign_v4` below (the SigV4 HMAC chain) and is never
@@ -623,7 +634,7 @@ async fn send_ses<E: From<String> + FromLimitExceeded>(
     let endpoint = email_endpoint("ses", &format!("https://{}/v2/email/outbound-emails", host));
     let header_refs: Vec<(&str, String)> = headers.iter().map(|(k, v)| (*k, v.clone())).collect();
     match email_post_json::<E>(&endpoint, &header_refs, payload).await {
-        Ok(_) => IpeResult::Ok(format!("ses-{}", email_gen_id())),
+        Ok(_) => IpeResult::Ok(format!("ses-{local}")),
         Err(e) => IpeResult::Err(e),
     }
 }
@@ -740,7 +751,11 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 /// delivered message (from/to/cc/bcc/reply-to/subject/body/attachments) is
 /// equivalent. A local plaintext catcher (no STARTTLS advertised) is reachable
 /// via the opportunistic fallback, which is how this is verified.
-async fn send_smtp<E: From<String>>(cfg: &SmtpConfig, m: &EmailMessage) -> IpeResult<E, String> {
+async fn send_smtp<E: From<String>>(
+    cfg: &SmtpConfig,
+    m: &EmailMessage,
+    local: &str,
+) -> IpeResult<E, String> {
     use lettre::message::header::ContentType;
     use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart};
     use lettre::transport::smtp::authentication::Credentials;
@@ -879,7 +894,7 @@ async fn send_smtp<E: From<String>>(cfg: &SmtpConfig, m: &EmailMessage) -> IpeRe
     let transport = tb.build();
 
     match transport.send(email).await {
-        Ok(_) => IpeResult::Ok(format!("smtp-{}", email_gen_id())),
+        Ok(_) => IpeResult::Ok(format!("smtp-{local}")),
         Err(e) => IpeResult::Err(format!("email.send/Smtp: {}", e).into()),
     }
 }
@@ -905,6 +920,26 @@ fn addr_objs(xs: &[EmailAddress]) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Prove the refusal: a send's local id is a random 64-bit draw, never a
+    /// nanosecond clock reading. A clock id is the little-endian count of
+    /// nanoseconds since 1970, whose top byte stays below `0x40` until past
+    /// 2100, so 64 ids that all keep their top byte below `0x40` are a clock,
+    /// not a draw (chance under 1e-38 for a uniform one).
+    #[test]
+    fn local_id_is_a_random_draw_not_a_clock_reading() {
+        let ids: Vec<[u8; 8]> = (0..64)
+            .filter_map(|_| email_local_id().ok())
+            .filter_map(|id| hex::decode(id).ok())
+            .filter_map(|bytes| <[u8; 8]>::try_from(bytes).ok())
+            .collect();
+        assert_eq!(ids.len(), 64, "every local id is 16 hex digits");
+        assert!(
+            ids.iter()
+                .any(|id| id.last().is_some_and(|top| *top >= 0x40)),
+            "every local id reads as a nanosecond clock: {ids:x?}"
+        );
+    }
 
     /// A provider body filling the cap exactly is kept; one byte more is a
     /// `LimitExceeded` refusal.
