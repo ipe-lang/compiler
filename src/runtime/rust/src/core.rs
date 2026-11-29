@@ -79,9 +79,7 @@ pub(crate) fn redacted_foreign_message<ForeignE: std::fmt::Debug>(e: ForeignE) -
 /// `ipe_error_from_foreign` builds its Ipê-visible message on top of this.
 /// Total — no unwrap/index/panic.
 pub fn note_foreign_error<ForeignE: std::fmt::Debug>(e: ForeignE) -> String {
-    let err_id = short_err_id();
-    log_foreign_kind("ForeignError", &err_id, &format!("{e:?}"));
-    err_id
+    log_runtime_failure("ForeignError", None, &format!("{e:?}"))
 }
 
 /// Convert a CAUGHT foreign panic payload into the project's error type —
@@ -175,9 +173,8 @@ fn redacted_panic_message(context: &str, payload: Box<dyn std::any::Any + Send>)
 /// re-escape the boundary the caller just closed. Total — no
 /// unwrap/index/panic of its own.
 pub fn note_foreign_panic(context: &str, payload: Box<dyn std::any::Any + Send>) -> String {
-    let err_id = short_err_id();
     let detail = panic_payload_message(payload.as_ref());
-    log_foreign_kind("ForeignPanic", &err_id, &format!("{context}: {detail}"));
+    let err_id = log_runtime_failure("ForeignPanic", None, &format!("{context}: {detail}"));
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload)));
     err_id
 }
@@ -220,29 +217,6 @@ pub fn end_on_unchanneled_unwind(context: &'static str, unwind: ClosureUnwind) -
     };
     eprint_task_error(&error.to_string());
     crate::system::exit_process(crate::system::ProcessStatus::FAILURE)
-}
-
-/// [B8] Server-log a foreign FFI failure's raw detail under a correlation id,
-/// honouring `IPE_LOG_FORMAT=json`. The detail is for OPERATORS ONLY — it can
-/// carry secrets / PII / internal paths from a transport error or a panic
-/// message — so it goes to the SERVER LOG (stderr), never to the Ipê-visible
-/// message. Mirrors the `classify_and_log_panic` log shape. Total — no
-/// unwrap/index/panic.
-fn log_foreign_kind(kind: &str, err_id: &str, detail: &str) {
-    let json =
-        crate::system::read_env_var("IPE_LOG_FORMAT").is_ok_and(|v| v.eq_ignore_ascii_case("json"));
-    if json {
-        crate::system::write_stderr_line(&format!(
-            "{{\"level\":\"error\",\"kind\":\"{kind}\",\"errId\":\"{}\",\"message\":\"{}\"}}",
-            err_id,
-            crate::telemetry::json_escape(detail)
-        ));
-    } else {
-        crate::system::write_stderr_line(&format!(
-            "[error] {kind} (ref {err_id}): {}",
-            crate::system::scrub_log_controls(detail)
-        ));
-    }
 }
 
 /// Bake a config-derived default for an env var: set `key=val` ONLY when the
@@ -1731,14 +1705,14 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-/// 8 hex chars (4 bytes) of correlation id — derives from the wall-clock
-/// sub-second component so two panics in one process don't collide. Total: a
-/// clock read failure falls back to `0`.
+/// 8 hex chars (4 bytes) of correlation id, drawn from the OS random source.
+///
+/// A client reads the id in a `500` body, so it discloses nothing about the
+/// server: no clock reading, no counter, no secret. Total: a host whose random
+/// source refuses the draw gets `00000000`, never a state-derived substitute.
 fn short_err_id() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let n = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
+    let mut bytes = [0_u8; 4];
+    let n = crate::entropy::fill_entropy(&mut bytes).map_or(0, |()| u32::from_be_bytes(bytes));
     format!("{n:08x}")
 }
 
@@ -1763,23 +1737,82 @@ pub fn classify_and_log_panic(payload: &(dyn std::any::Any + Send)) -> String {
     // has no typed payload here, so it falls through to the message-based
     // `classify_panic` unchanged.
     let kind = runtime_trip(payload).map_or_else(|| classify_panic(&msg), RuntimeTrip::label);
+    log_runtime_failure(kind, None, &msg)
+}
+
+/// Where a served request failed: its method and the route that served it.
+///
+/// Both are program-side facts, never request data: `method` is a routable
+/// method's fixed spelling and `route` is the route pattern as authored.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FailureSite<'a> {
+    /// The request's method, one of the routable methods' spellings.
+    pub method: &'static str,
+    /// The pattern of the route that served the request (`/users/:id`).
+    pub route: &'a str,
+}
+
+/// Longest scrubbed text, in bytes, one field of a runtime failure line holds.
+pub(crate) const FAILURE_FIELD_MAX_BYTES: usize = 512;
+
+/// Log one runtime failure to stderr under a fresh correlation id and return the id.
+///
+/// The single failure-log writer: a classified panic, a foreign FFI failure
+/// and a failed `Server` handler all log through it, honouring
+/// `IPE_LOG_FORMAT=json`. The line is for operators only; a caller answering a
+/// client sends the returned id, never `message`. Total: no unwrap, index or
+/// panic, since it runs while a panic unwinds.
+pub(crate) fn log_runtime_failure(
+    kind: &'static str,
+    site: Option<FailureSite<'_>>,
+    message: &str,
+) -> String {
     let err_id = short_err_id();
     let json =
         crate::system::read_env_var("IPE_LOG_FORMAT").is_ok_and(|v| v.eq_ignore_ascii_case("json"));
-    if json {
-        crate::system::write_stderr_line(&format!(
-            "{{\"level\":\"error\",\"kind\":\"{}\",\"errId\":\"{}\",\"message\":\"{}\"}}",
-            kind,
-            err_id,
-            crate::telemetry::json_escape(&msg)
-        ));
-    } else {
-        crate::system::write_stderr_line(&format!(
-            "[error] {kind} (ref {err_id}): {}",
-            crate::system::scrub_log_controls(&msg)
-        ));
-    }
+    crate::system::write_stderr_line(&failure_line(json, kind, &err_id, site, message));
     err_id
+}
+
+/// The one log line of a runtime failure, plain or JSON.
+///
+/// Every field is scrubbed and capped at [`FAILURE_FIELD_MAX_BYTES`] before it
+/// is placed, so no field can forge a record, carry a terminal escape or grow
+/// the line without bound; the JSON form escapes the same scrubbed text.
+fn failure_line(
+    json: bool,
+    kind: &str,
+    err_id: &str,
+    site: Option<FailureSite<'_>>,
+    message: &str,
+) -> String {
+    let cap = |text: &str| crate::system::scrub_log_controls_capped(text, FAILURE_FIELD_MAX_BYTES);
+    if json {
+        let field = |text: &str| crate::telemetry::json_escape(&cap(text));
+        let site = site.map_or_else(String::new, |at| {
+            format!(
+                ",\"method\":\"{}\",\"route\":\"{}\"",
+                field(at.method),
+                field(at.route)
+            )
+        });
+        format!(
+            "{{\"level\":\"error\",\"kind\":\"{}\",\"errId\":\"{}\"{site},\"message\":\"{}\"}}",
+            field(kind),
+            field(err_id),
+            field(message)
+        )
+    } else {
+        let site = site.map_or_else(String::new, |at| {
+            format!(" {} {}", cap(at.method), cap(at.route))
+        });
+        format!(
+            "[error] {} (ref {}){site}: {}",
+            cap(kind),
+            cap(err_id),
+            cap(message)
+        )
+    }
 }
 
 /// The JSON body for a server `CatchPanicLayer` 500: classifies + logs the panic
@@ -2126,6 +2159,70 @@ mod tests {
                 "errId not lowercase hex: {id}"
             );
         }
+    }
+
+    /// Prove the refusal: an error ref is a random 32-bit draw, never a
+    /// sub-second clock reading a client could read the server's time from.
+    /// A nanosecond count stays below `0x3b9aca00`, so 64 ids that all do are
+    /// a clock, not a draw (chance under 1e-40 for a uniform one).
+    #[test]
+    fn err_id_is_a_random_draw_not_a_clock_reading() {
+        let ids: Vec<u32> = (0..64)
+            .filter_map(|_| u32::from_str_radix(&short_err_id(), 16).ok())
+            .collect();
+        assert_eq!(ids.len(), 64, "every errId is 8 hex digits");
+        assert!(
+            ids.iter().any(|&id| id >= 1_000_000_000),
+            "every errId is below 1e9, a sub-second clock: {ids:x?}"
+        );
+    }
+
+    /// Prove the refusal: a failure message cannot forge a record, carry a
+    /// terminal escape or grow the line past its cap, in either format.
+    #[test]
+    #[allow(clippy::expect_used)] // test: the JSON line must parse
+    fn failure_log_caps_and_escapes_message() {
+        let message = format!(
+            "\u{1b}[31m\u{202e}forged\n[error] Fake (ref 0)\r{}",
+            "x".repeat(10 * 1024)
+        );
+        let site = Some(FailureSite {
+            method: "POST",
+            route: "/users/:id",
+        });
+        let plain = failure_line(false, "Unexpected", "1a2b3c4d", site, &message);
+        let prefix = "[error] Unexpected (ref 1a2b3c4d) POST /users/:id: ";
+        let Some(logged) = plain.strip_prefix(prefix) else {
+            assert!(plain.starts_with(prefix), "{plain}");
+            return;
+        };
+        assert!(
+            logged.len() <= FAILURE_FIELD_MAX_BYTES + crate::system::SCRUB_TRUNCATED.len(),
+            "{} bytes",
+            logged.len()
+        );
+        assert!(logged.ends_with(crate::system::SCRUB_TRUNCATED), "{logged}");
+        assert!(
+            logged.starts_with("\\u{1b}[31m\\u{202e}forged\\n[error] Fake (ref 0)\\r"),
+            "{logged}"
+        );
+        assert!(
+            !plain.chars().any(|c| c.is_control() || c == '\u{202e}'),
+            "{plain}"
+        );
+        let json = failure_line(true, "Unexpected", "1a2b3c4d", site, &message);
+        assert!(!json.chars().any(char::is_control), "{json}");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("one JSON object");
+        assert_eq!(
+            value.get("message").and_then(serde_json::Value::as_str),
+            Some(logged)
+        );
+        assert_eq!(
+            value.get("route").and_then(serde_json::Value::as_str),
+            Some("/users/:id")
+        );
+        let bare = failure_line(false, "Panic", "1a2b3c4d", None, "short");
+        assert_eq!(bare, "[error] Panic (ref 1a2b3c4d): short");
     }
 
     #[test]
