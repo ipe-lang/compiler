@@ -6,7 +6,7 @@ ipe type-check [<path>]
 
 ## Arguments
 
-A module file under `src/` or `tests/` of the current directory's project, a project directory, or a package.ipe. Defaults to the current directory's project: every program it builds, then its test program `tests/Main.ipe` when present. Nothing is built.
+- `[<path>]` — a module file under `src/` or `tests/` of the current directory's project, a project directory, or a package.ipe (default: the current directory's project: every program it builds, then its test program `tests/Main.ipe` when present; nothing is built)
 
 ## Options
 
