@@ -1725,12 +1725,48 @@ fn store_unavailable_message(backend: &str, refused: &StoreOpenError) -> String 
 
 // ─── SQLite store — persistent model checkpoint + live mem-cache ─────────────
 
+/// The SQLite session stores' pools, one per database file: every store a
+/// process opens on one file (one per mounted app) shares its pool, so the
+/// shutdown owns one pool per file however many apps the process mounts.
+#[cfg(feature = "db")]
+static SQLITE_SESSION_POOLS: crate::db::SharedPools<sqlx::Sqlite, crate::db::SqliteFileName> =
+    crate::db::SharedPools::new();
+
+/// The PostgreSQL session stores' pools, one per database URL (see
+/// [`SQLITE_SESSION_POOLS`]).
+#[cfg(feature = "db")]
+static POSTGRES_SESSION_POOLS: crate::db::SharedPools<sqlx::Postgres, crate::db::PostgresUrl> =
+    crate::db::SharedPools::new();
+
 /// Persistent store: keeps a `mem_cache` of live handles (same-process, owns the
 /// driver) AND a `ipe_sessions(sid, blob, last_seen)` table holding the
 /// serde-JSON model checkpoint. `get` returns the live handle on a cache hit;
 /// a claimed `get_reconstructing` decodes the blob into a cold model (the
 /// caller hydrates a fresh driver). Requires `Model: Serialize + DeserializeOwned` (the codegen derives
 /// it). Implements `sqliteStore`.
+/// Hold a session store's freshly opened `pool` for the shutdown, under the
+/// session-store ceiling.
+///
+/// # Errors
+///
+/// [`StoreOpenError::Connect`] with [`crate::db::DbConnectError::Unowned`]
+/// when the registry refuses it; the pool is closed first.
+#[cfg(feature = "db")]
+async fn own_session_pool<DB: crate::db::StaticEngine>(
+    pool: sqlx::Pool<DB>,
+) -> Result<crate::db::HeldPool<DB>, StoreOpenError> {
+    match crate::db::HeldPool::own(
+        crate::db::PoolRole::SessionStore,
+        pool,
+        crate::db::SESSION_STORE_POOLS,
+    ) {
+        Ok(held) => Ok(held),
+        Err((refused, pool)) => Err(StoreOpenError::Connect(
+            crate::db::refuse_unowned(pool, refused).await,
+        )),
+    }
+}
+
 #[cfg(feature = "db")]
 pub struct SqliteStore<Model, Msg> {
     pool: crate::db::HeldPool<sqlx::Sqlite>,
@@ -1779,20 +1815,27 @@ impl<Model, Msg> SqliteStore<Model, Msg> {
         ttl: Duration,
         schema_tag: [u8; 32],
     ) -> Result<Self, StoreOpenError> {
-        let url = crate::db::DbUrl::sqlite_file(name, crate::db::FileMode::CreateIfMissing)
-            .map_err(StoreOpenError::Connect)?;
-        let pool =
-            crate::db::VettedPool::<sqlx::Sqlite>::connect(&url, SESSION_STORE_MAX_CONNECTIONS)
+        let pool = SQLITE_SESSION_POOLS
+            .held_or_open(name.clone(), async {
+                let url = crate::db::DbUrl::sqlite_file(name, crate::db::FileMode::CreateIfMissing)
+                    .map_err(StoreOpenError::Connect)?;
+                let pool = crate::db::VettedPool::<sqlx::Sqlite>::connect(
+                    &url,
+                    SESSION_STORE_MAX_CONNECTIONS,
+                )
                 .await
                 .map_err(StoreOpenError::Connect)?
                 .into_pool();
+                own_session_pool(pool).await
+            })
+            .await?;
         // A pre-existing table from before the schema-tag column existed is
         // left as-is by IF NOT EXISTS; statements referencing the missing
         // column then fail as a typed write fault the caller matches on — the
         // store degrades fail-closed (new sessions refused, held ones kept
         // live), never crashes and never mis-decodes.
         async {
-            let mut held = crate::db::checkout(&pool).await?;
+            let mut held = pool.checkout().await?;
             sqlx::query(
                 "CREATE TABLE IF NOT EXISTS ipe_sessions (\
                  sid TEXT PRIMARY KEY, blob TEXT NOT NULL, last_seen INTEGER NOT NULL, \
@@ -1803,18 +1846,6 @@ impl<Model, Msg> SqliteStore<Model, Msg> {
         }
         .await
         .map_err(|e| StoreOpenError::Schema(Self::failure(&e)))?;
-        let pool = match crate::db::HeldPool::own(
-            crate::db::PoolRole::SessionStore,
-            pool,
-            crate::db::SESSION_STORE_POOLS,
-        ) {
-            Ok(held) => held,
-            Err((refused, pool)) => {
-                return Err(StoreOpenError::Connect(
-                    crate::db::refuse_unowned(pool, refused).await,
-                ));
-            }
-        };
         Ok(SqliteStore {
             pool,
             mem_cache: RwLock::new(HashMap::new()),
@@ -2064,16 +2095,23 @@ impl<Model, Msg> PostgresStore<Model, Msg> {
         ttl: Duration,
         schema_tag: [u8; 32],
     ) -> Result<Self, StoreOpenError> {
-        let url = crate::db::DbUrl::Postgres(url);
-        let pool =
-            crate::db::VettedPool::<sqlx::Postgres>::connect(&url, SESSION_STORE_MAX_CONNECTIONS)
+        let pool = POSTGRES_SESSION_POOLS
+            .held_or_open(url.clone(), async {
+                let url = crate::db::DbUrl::Postgres(url);
+                let pool = crate::db::VettedPool::<sqlx::Postgres>::connect(
+                    &url,
+                    SESSION_STORE_MAX_CONNECTIONS,
+                )
                 .await
                 .map_err(StoreOpenError::Connect)?
                 .into_pool();
+                own_session_pool(pool).await
+            })
+            .await?;
         // Pre-existing tables keep their old column set (IF NOT EXISTS) —
         // same fail-closed degradation as SqliteStore::new.
         async {
-            let mut held = crate::db::checkout(&pool).await?;
+            let mut held = pool.checkout().await?;
             sqlx::query(
                 "CREATE TABLE IF NOT EXISTS ipe_sessions (\
                  sid TEXT PRIMARY KEY, blob TEXT NOT NULL, last_seen BIGINT NOT NULL, \
@@ -2084,18 +2122,6 @@ impl<Model, Msg> PostgresStore<Model, Msg> {
         }
         .await
         .map_err(|e| StoreOpenError::Schema(Self::failure(&e)))?;
-        let pool = match crate::db::HeldPool::own(
-            crate::db::PoolRole::SessionStore,
-            pool,
-            crate::db::SESSION_STORE_POOLS,
-        ) {
-            Ok(held) => held,
-            Err((refused, pool)) => {
-                return Err(StoreOpenError::Connect(
-                    crate::db::refuse_unowned(pool, refused).await,
-                ));
-            }
-        };
         Ok(PostgresStore {
             pool,
             mem_cache: RwLock::new(HashMap::new()),
@@ -6165,24 +6191,43 @@ mod tests {
     #[cfg(feature = "db")]
     #[tokio::test]
     async fn a_dropped_sqlite_store_frees_its_session_store_slot() {
-        let path = crate::scratch_core::test_private_root()
-            .join(format!("ipetest_slot_{}.db", std::process::id()));
-        let Some(p) = path.to_str() else {
+        async fn open(p: &str) -> Result<SqliteStore<(), ()>, StoreOpenError> {
+            SqliteStore::open_text(p, Duration::from_secs(60), [3u8; 32]).await
+        }
+        let root = crate::scratch_core::test_private_root();
+        let paths: Vec<std::path::PathBuf> = (0..=crate::db::SESSION_STORE_POOLS)
+            .map(|n| root.join(format!("ipetest_slot_{}_{n}.db", std::process::id())))
+            .collect();
+        let texts: Vec<&str> = paths.iter().filter_map(|path| path.to_str()).collect();
+        assert_eq!(texts.len(), paths.len(), "UTF-8 scratch paths");
+        let Some((past_text, live_texts)) = texts.split_last() else {
             return;
         };
-        let _ = std::fs::remove_file(p);
-        let open = || SqliteStore::<(), ()>::open_text(p, Duration::from_secs(60), [3u8; 32]);
+        for text in &texts {
+            let _ = std::fs::remove_file(text);
+        }
         for cycle in 0..crate::db::SESSION_STORE_POOLS.saturating_mul(3) {
-            let opened = open().await;
-            assert!(opened.is_ok(), "cycle {cycle}: {:?}", opened.err());
+            for text in live_texts {
+                let opened = open(text).await;
+                assert!(opened.is_ok(), "cycle {cycle}: {:?}", opened.err());
+            }
         }
         let mut live = Vec::new();
-        for _ in 0..crate::db::SESSION_STORE_POOLS {
-            let opened = open().await;
+        for text in live_texts {
+            let opened = open(text).await;
             assert!(opened.is_ok(), "{:?}", opened.as_ref().err());
             live.push(opened);
         }
-        let past = open().await;
+        for text in live_texts {
+            let shared = open(text).await;
+            assert!(
+                shared.is_ok(),
+                "a second store on a live store's file shares its pool: {:?}",
+                shared.as_ref().err()
+            );
+            live.push(shared);
+        }
+        let past = open(past_text).await;
         assert!(
             matches!(
                 &past,
@@ -6193,17 +6238,49 @@ mod tests {
                     }
                 )))
             ),
-            "one live store past the ceiling is refused: {:?}",
+            "one live database past the ceiling is refused: {:?}",
             past.as_ref().err()
         );
         drop(live);
-        let reopened = open().await;
+        let reopened = open(past_text).await;
         assert!(
             reopened.is_ok(),
             "the dropped live stores free their slots: {:?}",
             reopened.as_ref().err()
         );
         drop(reopened);
+        for text in &texts {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{text}{suffix}"));
+            }
+        }
+    }
+
+    /// A store opened on a file whose shared pool was closed connects afresh,
+    /// never hands out the closed pool.
+    #[cfg(feature = "db")]
+    #[tokio::test]
+    async fn a_closed_shared_session_pool_is_never_reused() {
+        let path = crate::scratch_core::test_private_root()
+            .join(format!("ipetest_closed_share_{}.db", std::process::id()));
+        let Some(p) = path.to_str() else {
+            return;
+        };
+        let _ = std::fs::remove_file(p);
+        let open = || SqliteStore::<(), ()>::open_text(p, Duration::from_secs(60), [4u8; 32]);
+        let first = open().await;
+        assert!(first.is_ok(), "{:?}", first.as_ref().err());
+        if let Ok(first) = &first {
+            first.pool.close().await;
+            assert!(first.pool.is_closed());
+        }
+        let second = open().await;
+        assert!(second.is_ok(), "{:?}", second.as_ref().err());
+        if let Ok(second) = &second {
+            assert!(!second.pool.is_closed(), "the closed pool was shared");
+            assert!(second.pool.checkout().await.is_ok());
+        }
+        drop((first, second));
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{p}{suffix}"));
         }

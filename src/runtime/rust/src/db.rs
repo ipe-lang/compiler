@@ -3248,6 +3248,78 @@ impl<DB: StaticEngine> HeldPool<DB> {
     }
 }
 
+/// The database a shared pool connects to.
+pub(crate) trait PoolLocation {
+    /// Whether `self` and `other` name the same database.
+    fn same_database(&self, other: &Self) -> bool;
+}
+
+impl PoolLocation for SqliteFileName {
+    fn same_database(&self, other: &Self) -> bool {
+        self == other
+    }
+}
+
+impl PoolLocation for PostgresUrl {
+    fn same_database(&self, other: &Self) -> bool {
+        self.url.as_str() == other.url.as_str()
+    }
+}
+
+/// One held pool per database, shared by every holder that opens it.
+///
+/// An entry is kept only while a holder holds its pool open: a dropped or
+/// closed pool leaves the table, and the next open of its database connects
+/// afresh. Every live entry is a pool its registry admitted, so the table
+/// holds no more live entries than the registry's ceiling for the role.
+pub(crate) struct SharedPools<DB: StaticEngine, K> {
+    held: tokio::sync::Mutex<Vec<(K, std::sync::Weak<sqlx::Pool<DB>>)>>,
+}
+
+impl<DB: StaticEngine, K: PoolLocation> SharedPools<DB, K> {
+    /// An empty table.
+    pub(crate) const fn new() -> Self {
+        Self {
+            held: tokio::sync::Mutex::const_new(Vec::new()),
+        }
+    }
+
+    /// The open pool held for `location`, or else the pool `open` yields,
+    /// held for `location` from then on.
+    ///
+    /// Opens through one table run one at a time, so two concurrent opens of
+    /// one database share one pool.
+    ///
+    /// # Errors
+    ///
+    /// `open`'s error; nothing is held for `location` then.
+    pub(crate) async fn held_or_open<E>(
+        &self,
+        location: K,
+        open: impl std::future::Future<Output = Result<HeldPool<DB>, E>>,
+    ) -> Result<HeldPool<DB>, E> {
+        let mut held = self.held.lock().await;
+        held.retain(|(_, pool)| open_pool(pool).is_some());
+        let shared = held
+            .iter()
+            .find(|(at, _)| at.same_database(&location))
+            .and_then(|(_, pool)| open_pool(pool));
+        if let Some(pool) = shared {
+            return Ok(HeldPool(pool));
+        }
+        let opened = open.await?;
+        held.push((location, std::sync::Arc::downgrade(&opened.0)));
+        Ok(opened)
+    }
+}
+
+/// The pool `pool` refers to, while a holder keeps it and it is not closed.
+fn open_pool<DB: StaticEngine>(
+    pool: &std::sync::Weak<sqlx::Pool<DB>>,
+) -> Option<std::sync::Arc<sqlx::Pool<DB>>> {
+    pool.upgrade().filter(|pool| !pool.is_closed())
+}
+
 /// Why a pool was not registered as owned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OwnedPoolRefusal {
@@ -10499,7 +10571,18 @@ mod tests {
             ".fetch_optional(",
             ".fetch_all(",
         ];
-        for rel in ["auth.rs", "web/store.rs"] {
+        let held_checkout = db
+            .split_once("pub(crate) async fn checkout(&self)")
+            .and_then(|(_, rest)| rest.split_once("\n    }\n"))
+            .map(|(body, _)| body);
+        assert!(
+            held_checkout.is_some_and(|body| body.contains("checkout(&self.0).await")),
+            "a held pool checks out through the shielded checkout"
+        );
+        for (rel, route) in [
+            ("auth.rs", "crate::db::checkout("),
+            ("web/store.rs", "pool.checkout().await"),
+        ] {
             let production = read(rel);
             let inline: Vec<&str> = production
                 .lines()
@@ -10516,10 +10599,7 @@ mod tests {
                 inline.is_empty(),
                 "{rel} runs a statement on its pool itself: {inline:?}"
             );
-            assert!(
-                production.contains("crate::db::checkout("),
-                "{rel} reaches its pool"
-            );
+            assert!(production.contains(route), "{rel} reaches its pool");
         }
     }
 
