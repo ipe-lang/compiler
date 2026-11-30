@@ -1759,7 +1759,7 @@ fn builtin_union_page_lists_its_constructors_in_order() -> io::Result<()> {
     Ok(())
 }
 
-/// A package whose `Flags` module holds two `Bool -> Bool` bindings, each led
+/// A package whose entry module `Main` holds two `Bool -> Bool` bindings, each led
 /// by a doc and, when `directive` is set, an `ipe-lint:` directive: above the
 /// doc for `render`, between the doc and the signature for `paint`.
 fn flags_package(tag: &str, directive: &str) -> io::Result<PathBuf> {
@@ -1768,10 +1768,10 @@ fn flags_package(tag: &str, directive: &str) -> io::Result<PathBuf> {
     let src = dir.join("src");
     fs::create_dir_all(&src)?;
     fs::write(
-        src.join("Flags.ipe"),
+        src.join("Main.ipe"),
         format!(
-            "-- | Flags — two renderers.\n\
-             module Flags exposing (render, paint)\n\n\
+            "-- | Main — two renderers.\n\
+             module Main exposing (render, paint)\n\n\
              {directive}\
              {{-| `render a b` — renders two flags. -}}\n\
              render : Bool -> Bool -> String\n\
@@ -1790,15 +1790,15 @@ fn flags_package(tag: &str, directive: &str) -> io::Result<PathBuf> {
 /// the doc stays attached either way.
 #[test]
 fn a_directive_and_a_doc_share_the_leading_block() -> io::Result<()> {
-    let unsuppressed = flags_package("block_control", "")?;
-    let (_ok, stdout, stderr) = run_in(&unsuppressed, &["lint", "src/Flags.ipe"]);
+    let unsuppressed = flags_package("block-control", "")?;
+    let (_ok, stdout, stderr) = run_in(&unsuppressed, &["lint", "src/Main.ipe"]);
     assert!(
         stdout.contains("lint/adjacent-bools"),
         "the unsuppressed package reports adjacent-bools:\n{stdout}\n{stderr}"
     );
 
-    let pkg = flags_package("block_shared", "-- ipe-lint: allow adjacent-bools\n")?;
-    let (_ok, stdout, stderr) = run_in(&pkg, &["lint", "src/Flags.ipe"]);
+    let pkg = flags_package("block-shared", "-- ipe-lint: allow adjacent-bools\n")?;
+    let (_ok, stdout, stderr) = run_in(&pkg, &["lint", "src/Main.ipe"]);
     assert!(
         stdout.contains("no findings"),
         "each directive suppresses its declaration's finding:\n{stdout}\n{stderr}"

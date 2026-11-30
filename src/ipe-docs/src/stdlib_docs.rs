@@ -106,9 +106,9 @@ pub fn group_by_tier(modules: &[ModuleDoc]) -> (Vec<&ModuleDoc>, Vec<&ModuleDoc>
 #[must_use]
 pub fn extract_module_doc(dotted: &str, source: &str) -> ModuleDoc {
     let short = ipe_intern::stdlib_short_name(dotted).to_owned();
-    let blocks = ipe_parse::try_leading_blocks(source);
-    let module_doc = extract_module_header(source, blocks.as_ref()).map(|doc| doc.body);
-    let exports = extract_exports(source, blocks.as_ref())
+    let scanned = Scanned::of(source);
+    let module_doc = extract_module_header(&scanned).map(|doc| doc.body);
+    let exports = extract_exports(&scanned)
         .into_iter()
         .map(|export| ExportDoc {
             name: export.name,
@@ -151,16 +151,89 @@ pub enum DocOwner {
 /// with the source line it starts on.
 #[must_use]
 pub fn served_doc_texts(source: &str) -> Vec<(DocOwner, DocText)> {
-    let blocks = ipe_parse::try_leading_blocks(source);
-    extract_module_header(source, blocks.as_ref())
+    let scanned = Scanned::of(source);
+    extract_module_header(&scanned)
         .map(|doc| (DocOwner::Module, doc))
         .into_iter()
         .chain(
-            extract_exports(source, blocks.as_ref())
+            extract_exports(&scanned)
                 .into_iter()
                 .filter_map(|export| export.doc.map(|doc| (DocOwner::Export(export.name), doc))),
         )
         .collect()
+}
+
+/// One module source, read once through the lexer.
+struct Scanned<'s> {
+    /// The source as written.
+    source: &'s str,
+    /// The source with every comment and literal blanked ([`code_only`]): a
+    /// head, the `module` line and the `exposing` list are found here, so text
+    /// inside a comment or a string is never read as code.
+    code: String,
+    /// The source's leading blocks; `None` when it does not lex.
+    blocks: Option<LeadingBlocks>,
+}
+
+impl<'s> Scanned<'s> {
+    fn of(source: &'s str) -> Self {
+        Self {
+            source,
+            code: code_only(source),
+            blocks: ipe_parse::try_leading_blocks(source),
+        }
+    }
+}
+
+/// `source` with every byte the lexer reads as a comment, a string or a char
+/// literal replaced by a space, line ends kept.
+///
+/// The result has `source`'s byte length, and every char boundary of `source`
+/// is one of the result, so a byte offset found in it indexes `source` too.
+/// The regions are the lexer's own ([`ipe_parse::lexical_regions`]), so a
+/// `--` inside a string or a `{- ( -}` inside a list is never code
+/// (BUG-CLASSES 8ck). A region whose bounds do not slice `source` is
+/// blanked, never copied.
+fn code_only(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut at = 0usize;
+    for region in ipe_parse::lexical_regions(source) {
+        let hi = (region.span.hi as usize).min(source.len());
+        if hi <= at {
+            continue;
+        }
+        let lo = (region.span.lo as usize).clamp(at, hi);
+        let gap = source.get(at..lo);
+        let text = source.get(lo..hi);
+        match (gap, text, region.context) {
+            (Some(gap), Some(text), ipe_parse::PositionContext::Code) => {
+                out.push_str(gap);
+                out.push_str(text);
+            }
+            (Some(gap), Some(text), _) => {
+                out.push_str(gap);
+                blank_into(&mut out, text);
+            }
+            _ => out.extend(std::iter::repeat_n(' ', hi - at)),
+        }
+        at = hi;
+    }
+    match source.get(at..) {
+        Some(rest) => blank_into(&mut out, rest),
+        None => out.extend(std::iter::repeat_n(' ', source.len().saturating_sub(at))),
+    }
+    out
+}
+
+/// Append `text` to `out` as spaces of the same byte width, line ends kept.
+fn blank_into(out: &mut String, text: &str) {
+    for c in text.chars() {
+        if c == '\n' {
+            out.push('\n');
+        } else {
+            out.extend(std::iter::repeat_n(' ', c.len_utf8()));
+        }
+    }
 }
 
 /// One export's head and its documentation with its source line.
@@ -174,27 +247,22 @@ struct SourcedExport {
 /// order. Type exports keep just the bare type name (a trailing `(..)` or
 /// `(A, B)` constructor spec is dropped). Returns `None` for an `exposing (..)`
 /// clause (export-everything) so the caller lists every declaration instead.
-fn parse_exposing(source: &str) -> Option<Vec<String>> {
-    // Anchor on the `module` keyword at the START of a line: the substring
-    // `module ` also appears in prose (e.g. "this module re-exports …") inside
-    // the header comment, and `exposing` likewise, so a bare `find` would latch
-    // onto the wrong occurrence.
-    let module_kw = line_anchored_module_offset(source)?;
-    let exposing_kw = source[module_kw..].find("exposing")? + module_kw;
-    let open = source[exposing_kw..].find('(')? + exposing_kw;
-    // A `--`-to-end-of-line comment may sit between exposed names (section
-    // headers inside the list). Mask those comment spans to spaces — keeping
-    // byte length so the paren depth counter and comma splitter below see only
-    // the real clause, not stray parens or names absorbed from comment text.
-    let masked = mask_line_comments(source);
+fn parse_exposing(code: &str) -> Option<Vec<String>> {
+    // `code` is the source with comments and literals blanked, so the
+    // `module` line, the `exposing` keyword and every paren below are code:
+    // a section comment interleaved in a multi-line list, a header comment
+    // whose prose says "module", and a `(` inside a comment are all spaces.
+    let (_, module_kw) = module_line(code)?;
+    let exposing_kw = code.get(module_kw..)?.find("exposing")? + module_kw;
+    let open = code.get(exposing_kw..)?.find('(')? + exposing_kw;
     // Match the closing paren of the exposing clause (it may span lines).
     let mut depth = 0usize;
     let mut close = None;
-    for (i, c) in masked[open..].char_indices() {
+    for (i, c) in code.get(open..)?.char_indices() {
         match c {
             '(' => depth += 1,
             ')' => {
-                depth -= 1;
+                depth = depth.saturating_sub(1);
                 if depth == 0 {
                     close = Some(open + i);
                     break;
@@ -204,7 +272,7 @@ fn parse_exposing(source: &str) -> Option<Vec<String>> {
         }
     }
     let close = close?;
-    let inner = &masked[open + 1..close];
+    let inner = code.get(open + 1..close)?;
     if inner.trim() == ".." {
         return None;
     }
@@ -235,49 +303,22 @@ fn parse_exposing(source: &str) -> Option<Vec<String>> {
     Some(names)
 }
 
-/// Replace every `--`-to-end-of-line comment with spaces, preserving byte
-/// length and newlines so byte offsets into the result still index the
-/// original source. Used to keep exposing-clause parsing blind to section
-/// comments interleaved in a multi-line `exposing ( … )` list.
-fn mask_line_comments(source: &str) -> String {
-    let mut out = String::with_capacity(source.len());
-    for line in source.split_inclusive('\n') {
-        match line.find("--") {
-            Some(at) => {
-                // Everything before the marker stays; the comment (up to but
-                // not including any trailing newline) becomes spaces of equal
-                // byte width so offsets into the result match the original.
-                let (kept, comment) = line.split_at(at);
-                out.push_str(kept);
-                let trailing_newline = comment.ends_with('\n');
-                let body = if trailing_newline {
-                    comment.strip_suffix('\n').unwrap_or(comment)
-                } else {
-                    comment
-                };
-                for _ in 0..body.len() {
-                    out.push(' ');
-                }
-                if trailing_newline {
-                    out.push('\n');
-                }
-            }
-            None => out.push_str(line),
-        }
-    }
-    out
-}
-
-/// Byte offset of the `module` declaration keyword — the first line whose
-/// first non-whitespace token is `module`. Prose containing the word "module"
-/// inside a leading comment is skipped.
-fn line_anchored_module_offset(source: &str) -> Option<usize> {
+/// The 0-based line and the byte offset of the `module` declaration: the
+/// first line of `code` whose first word is the keyword `module`.
+///
+/// `code` is [`code_only`] text, so a comment or a string spelling `module`
+/// is blank there and never matches.
+fn module_line(code: &str) -> Option<(usize, usize)> {
     let mut offset = 0usize;
-    for line in source.split_inclusive('\n') {
-        if line.trim_start().starts_with("module ") {
-            return Some(offset);
+    for (idx, line) in code.split_inclusive('\n').enumerate() {
+        let opens = line
+            .trim_start()
+            .strip_prefix("module")
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace));
+        if opens {
+            return Some((idx, offset));
         }
-        offset += line.len();
+        offset = offset.saturating_add(line.len());
     }
     None
 }
@@ -299,11 +340,14 @@ fn push_exposed_name(names: &mut Vec<String>, token: &str) {
 /// holding the `module` keyword.
 ///
 /// Both the `-- |`/`--` line form and the `{-| … -}` block form are accepted.
-fn extract_module_header(source: &str, blocks: Option<&LeadingBlocks>) -> Option<DocText> {
-    let module_idx = source
-        .lines()
-        .position(|l| l.trim_start().starts_with("module "))?;
-    leading_doc(source, blocks?, module_idx, LineDocRule::Header)
+fn extract_module_header(scanned: &Scanned<'_>) -> Option<DocText> {
+    let (module_idx, _) = module_line(&scanned.code)?;
+    leading_doc(
+        scanned.source,
+        scanned.blocks.as_ref()?,
+        module_idx,
+        LineDocRule::Header,
+    )
 }
 
 /// Extract the module's exported declarations, in `exposing` order.
@@ -313,39 +357,39 @@ fn extract_module_header(source: &str, blocks: Option<&LeadingBlocks>) -> Option
 /// `type alias Name` declaration at column 0. Each export carries its
 /// signature line (values only) and its documentation body, gathered from the
 /// `{-| … -}` or `-- |` comment in the declaration's leading block. A source
-/// that does not lex (`blocks` is `None`) attaches no doc to any export.
+/// that does not lex (no leading blocks) attaches no doc to any export.
 ///
 /// When the module declares an explicit `exposing ( … )` list, only the listed
 /// names are emitted, in list order. A module with `exposing (..)` (none do at
 /// present) falls back to every declaration in source order.
-fn extract_exports(source: &str, blocks: Option<&LeadingBlocks>) -> Vec<SourcedExport> {
-    let lines: Vec<&str> = source.lines().collect();
-
+fn extract_exports(scanned: &Scanned<'_>) -> Vec<SourcedExport> {
     // Collect every top-level declaration head, keyed by name, first
     // occurrence wins (a `name : T` signature precedes its `name = …` body).
     let mut decls: std::collections::HashMap<String, SourcedExport> =
         std::collections::HashMap::new();
     let mut source_order: Vec<String> = Vec::new();
 
-    // Track `{- … -}` block-comment nesting so that a `{-| … -}` doc-block's
-    // example code (e.g. `withDefault 0 (Ok 42)` at column 0) is not mistaken
-    // for a declaration head.
-    let mut block_depth = 0usize;
-
-    for (idx, raw) in lines.iter().enumerate() {
-        let inside_block_at_line_start = block_depth > 0;
-        block_depth = update_block_depth(block_depth, raw);
-        if inside_block_at_line_start {
-            continue;
-        }
-
-        let Some((name, signature)) = declaration_head(raw) else {
+    // Heads are found in the code-only text, so a doc comment's example code
+    // or a multi-line string's content at column 0 is blank there and never
+    // a head; the signature is the line as written.
+    for (idx, (code, raw)) in scanned
+        .code
+        .split('\n')
+        .zip(scanned.source.split('\n'))
+        .enumerate()
+    {
+        let Some((name, signature)) = declaration_head(code.strip_suffix('\r').unwrap_or(code))
+        else {
             continue;
         };
         if decls.contains_key(&name) {
             continue;
         }
-        let doc = blocks.and_then(|b| leading_doc(source, b, idx, LineDocRule::Declaration));
+        let signature = signature.map(|_| raw.trim_end().to_owned());
+        let doc = scanned
+            .blocks
+            .as_ref()
+            .and_then(|b| leading_doc(scanned.source, b, idx, LineDocRule::Declaration));
         source_order.push(name.clone());
         decls.insert(
             name.clone(),
@@ -359,39 +403,11 @@ fn extract_exports(source: &str, blocks: Option<&LeadingBlocks>) -> Vec<SourcedE
 
     // An explicit `exposing ( … )` list drives both membership and order; a
     // module with `exposing (..)` falls back to declaration source order.
-    let order = parse_exposing(source).unwrap_or(source_order);
+    let order = parse_exposing(&scanned.code).unwrap_or(source_order);
     order
         .into_iter()
         .filter_map(|name| decls.remove(&name))
         .collect()
-}
-
-/// Update the running `{- … -}` block-comment nesting depth for one line.
-///
-/// Scans the line left to right, counting `{-` openers and `-}` closers. A
-/// line-comment `--` marker is left alone (it does not open a block); the
-/// stdlib never places a `{-` after a `--` on the same line, so a simple
-/// left-to-right scan is sufficient here.
-fn update_block_depth(mut depth: usize, line: &str) -> usize {
-    // Two-character state machine over the bytes: `prev` holds the previous
-    // byte only when it could still open (`{`) or close (`-`) a marker. A
-    // matched marker consumes both bytes by resetting `prev` to `0`, so
-    // `{-}` / `-}-}` cannot be mis-paired.
-    let mut prev = 0u8;
-    for &b in line.as_bytes() {
-        match (prev, b) {
-            (b'{', b'-') => {
-                depth += 1;
-                prev = 0;
-            }
-            (b'-', b'}') => {
-                depth = depth.saturating_sub(1);
-                prev = 0;
-            }
-            _ => prev = b,
-        }
-    }
-    depth
 }
 
 /// If `line` begins a top-level declaration at column 0, return its exported
@@ -687,17 +703,6 @@ bar n = n * 2
     }
 
     #[test]
-    fn block_depth_tracks_open_and_close() {
-        assert_eq!(update_block_depth(0, "{-| doc"), 1);
-        assert_eq!(update_block_depth(1, "still inside"), 1);
-        assert_eq!(update_block_depth(1, "closes -}"), 0);
-        // Open and close on one line nets zero.
-        assert_eq!(update_block_depth(0, "{- inline -}"), 0);
-        // A stray `}` or `{` alone does not shift depth.
-        assert_eq!(update_block_depth(0, "a } b { c"), 0);
-    }
-
-    #[test]
     fn block_doc_example_not_mistaken_for_declaration() {
         // The `{-| … -}` doc block contains example code that starts at
         // column 0 with the function name; that must not shadow the real
@@ -753,7 +758,7 @@ trackEvent n = n
 erase : Int -> Int
 erase n = n
 ";
-        let names = parse_exposing(src).expect("explicit exposing list");
+        let names = parse_exposing(&code_only(src)).expect("explicit exposing list");
         assert_eq!(names, vec!["config", "trackEvent", "erase"]);
         let m = extract_module_doc("Ipe.Demo", src);
         for want in ["config", "trackEvent", "erase"] {
@@ -988,7 +993,7 @@ module Ipe.Demo exposing (thing)
 thing : Int
 thing = 1
 ";
-        let names: Vec<String> = parse_exposing(src).expect("explicit exposing list");
+        let names: Vec<String> = parse_exposing(&code_only(src)).expect("explicit exposing list");
         assert_eq!(names, vec!["thing".to_owned()]);
     }
 
@@ -1057,5 +1062,77 @@ thing = 1
         let src = "module Ipe.Demo exposing (foo)\n\n{-| Adds one. -}\nfoo : Int -> Int\nfoo n = \"open\n";
         let m = extract_module_doc("Ipe.Demo", src);
         assert!(m.exports.iter().all(|e| e.doc.is_none()));
+    }
+
+    /// The export names of `src`, in the order `ipe doc` lists them.
+    fn export_names(src: &str) -> Vec<String> {
+        extract_module_doc("Ipe.Demo", src)
+            .exports
+            .into_iter()
+            .map(|e| e.name)
+            .collect()
+    }
+
+    /// A comment inside the `exposing` list is never code: neither a `(` in
+    /// a block comment nor a `--` inside one unbalances the list, so the
+    /// private `hidden` is never listed.
+    #[test]
+    fn a_comment_inside_the_exposing_list_is_not_code() {
+        for list in ["(a {- (old -}, b)", "(a {- -- -}, b)", "(a, {-| ( -} b)"] {
+            let src = format!(
+                "module Ipe.Demo exposing {list}\n\na : Int\na = 1\n\nb : Int\nb = 2\n\nhidden : Int\nhidden = 3\n"
+            );
+            assert_eq!(export_names(&src), ["a", "b"], "list {list:?}");
+        }
+    }
+
+    /// A `module` line inside a block comment is not the module declaration.
+    #[test]
+    fn a_module_line_in_a_comment_is_not_the_header() {
+        let src = "{-\nmodule Fake exposing (x)\n-}\n-- | The real module.\nmodule Ipe.Demo exposing (a)\n\na : Int\na = 1\n\nx : Int\nx = 2\n";
+        assert_eq!(export_names(src), ["a"]);
+        assert_eq!(
+            extract_module_doc("Ipe.Demo", src).module_doc.as_deref(),
+            Some("The real module.")
+        );
+    }
+
+    /// A column-0 line inside a multi-line string is not a declaration head.
+    #[test]
+    fn a_string_line_at_column_zero_is_not_a_head() {
+        let src = "module Ipe.Demo exposing (a, b)\n\na : String\na = \"\"\"\nb : Int\n\"\"\"\n\nb : Bool\nb = True\n";
+        let m = extract_module_doc("Ipe.Demo", src);
+        let b = m.exports.iter().find(|e| e.name == "b");
+        assert_eq!(
+            b.and_then(|e| e.signature.as_deref()),
+            Some("b : Bool"),
+            "the string's content shadowed the real signature"
+        );
+    }
+
+    /// The code-only text keeps the source's byte length and line ends.
+    #[test]
+    fn code_only_keeps_offsets_and_line_ends() {
+        for src in [
+            "a = \"é -- ü\" -- ç\n{- ñ\n -} b = 'x'\n",
+            "a = \"open\n",
+            "{- open\n",
+            "s = \"\"\"x {{ y }} z\"\"\"\n",
+        ] {
+            let code = code_only(src);
+            assert_eq!(code.len(), src.len(), "{src:?}");
+            assert_eq!(
+                code.matches('\n').count(),
+                src.matches('\n').count(),
+                "{src:?}"
+            );
+            for (at, _) in src.char_indices() {
+                assert!(code.is_char_boundary(at), "{src:?} at {at}");
+            }
+        }
+        assert_eq!(
+            code_only("a = \"x\" -- c\n"),
+            format!("a ={}\n", " ".repeat(9))
+        );
     }
 }
