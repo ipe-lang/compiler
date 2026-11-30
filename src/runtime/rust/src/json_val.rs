@@ -55,6 +55,13 @@ const _: () = assert!(JSON_SERDE_NESTING_BACKSTOP >= SERDE_CONTAINER_FLOOR);
 /// The error text a serde crossing past the backstop carries.
 pub const BACKSTOP_REFUSAL: &str = "JSON value nests deeper than the serde backstop";
 
+/// The error text of an object that names one key twice.
+///
+/// Every JSON parse into a [`JsonVal`] refuses the repeat, so no two readers of
+/// the same bytes see different values for one field. The text never names the
+/// key: keys are input text.
+pub const DUPLICATE_KEY_REFUSAL: &str = "duplicate object key";
+
 /// The widest pretty-print indent; a wider request saturates to it.
 pub const MAX_JSON_INDENT: usize = 16;
 
@@ -1134,7 +1141,9 @@ impl<'de> Visitor<'de> for NestedVisitor {
                 values.insert(first_key, visitor.next_value_seed(children)?);
                 while let Some(key) = visitor.next_key::<String>()? {
                     let value = visitor.next_value_seed(children)?;
-                    values.insert(key, value);
+                    if values.insert(key, value).is_some() {
+                        return Err(de::Error::custom(DUPLICATE_KEY_REFUSAL));
+                    }
                 }
                 Ok(JsonVal::Object(values))
             }
@@ -1255,5 +1264,116 @@ mod tests {
         assert!(v.get(0).is_none());
         assert_eq!(v.clone().into_object().map(|m| m.len()), Some(1));
         assert!(v.into_array().is_none());
+    }
+
+    /// The text `Json.Decode.decodeString` refuses `src` with; `None` when it
+    /// decodes.
+    fn decode_string_refusal(src: &str) -> Option<String> {
+        match crate::json::decode_from_json_string::<crate::IpeError, _>(
+            crate::json::decode_value_identity(),
+            src.to_owned(),
+        ) {
+            crate::IpeResult::Ok(_) => None,
+            crate::IpeResult::Err(crate::IpeError::Error(_, info)) => Some(info.message),
+        }
+    }
+
+    /// The text `Config.decodeJson` refuses `src` with; `None` when it decodes.
+    #[cfg(feature = "config")]
+    fn config_decode_json_refusal(src: &str) -> Option<String> {
+        match crate::config_decode::config_decode_json::<String, _>(
+            src.to_owned(),
+            crate::json::decode_value_identity(),
+        ) {
+            crate::IpeResult::Ok(_) => None,
+            crate::IpeResult::Err(message) => Some(message),
+        }
+    }
+
+    /// The parse error of `src`, as text; `None` when it parses.
+    fn parse_refusal(src: &str) -> Option<String> {
+        serde_json::from_str::<JsonVal>(src)
+            .err()
+            .map(|e| e.to_string())
+    }
+
+    #[test]
+    fn duplicate_key_is_refused_at_parse() {
+        let control = r#"{"a":1,"b":2}"#;
+        assert_eq!(parse_refusal(control), None);
+        assert_eq!(decode_string_refusal(control), None);
+
+        let repeated = r#"{"a":1,"a":2}"#;
+        let refusal = parse_refusal(repeated);
+        assert!(
+            refusal
+                .as_deref()
+                .is_some_and(|e| e.starts_with("duplicate object key at line 1 column ")),
+            "{refusal:?}"
+        );
+        let decoded = decode_string_refusal(repeated);
+        assert!(
+            decoded
+                .as_deref()
+                .is_some_and(|e| e.starts_with("json parse: invalid value at line 1 column ")),
+            "{decoded:?}"
+        );
+
+        #[cfg(feature = "config")]
+        {
+            assert_eq!(config_decode_json_refusal(control), None);
+            let config = config_decode_json_refusal(repeated);
+            assert!(
+                config
+                    .as_deref()
+                    .is_some_and(|e| e.contains("invalid value at line 1 column ")),
+                "{config:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_duplicate_key_is_refused() {
+        assert_eq!(parse_refusal(r#"{"o":{"a":1,"b":2}}"#), None);
+        for repeated in [r#"{"o":{"a":1,"a":2}}"#, r#"[{"x":[{"a":{},"a":[]}]}]"#] {
+            let refusal = parse_refusal(repeated);
+            assert!(
+                refusal
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with("duplicate object key at line 1 column ")),
+                "{repeated}: {refusal:?}"
+            );
+            assert!(decode_string_refusal(repeated).is_some(), "{repeated}");
+        }
+    }
+
+    #[test]
+    fn same_key_in_sibling_objects_is_accepted() {
+        let siblings = r#"[{"a":1},{"a":2}]"#;
+        assert_eq!(parse_refusal(siblings), None);
+        assert_eq!(decode_string_refusal(siblings), None);
+        let outer_and_inner = r#"{"a":{"a":1}}"#;
+        assert_eq!(parse_refusal(outer_and_inner), None);
+    }
+
+    #[test]
+    fn duplicate_key_error_never_echoes_the_key() {
+        let key = "MARKER-KEY";
+        let repeated = format!(r#"{{"{key}\n":1,"{key}\n":2}}"#);
+        let control = format!(r#"{{"{key}\n":1}}"#);
+        assert_eq!(parse_refusal(&control), None);
+
+        let refused_without_the_key = |refusal: Option<String>| {
+            assert!(
+                refusal
+                    .as_deref()
+                    .is_some_and(|e| !e.contains(key) && !e.contains('\n')),
+                "{refusal:?}"
+            );
+        };
+        refused_without_the_key(parse_refusal(&repeated));
+        refused_without_the_key(decode_string_refusal(&repeated));
+        #[cfg(feature = "config")]
+        refused_without_the_key(config_decode_json_refusal(&repeated));
     }
 }

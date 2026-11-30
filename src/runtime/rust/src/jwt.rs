@@ -182,7 +182,19 @@ pub(crate) fn decode_payload(token: &str) -> Option<JsonValue> {
     let _header = parts.next()?;
     let payload_seg = parts.next()?;
     let bytes = URL_SAFE_NO_PAD.decode(payload_seg).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    parse_claims(&bytes)
+}
+
+/// The claims set in `bytes`, parsed through the [`JsonVal`] boundary.
+///
+/// `None` when the bytes are not one JSON value, or an object in them names a
+/// claim twice: that boundary refuses the repeat, so no reader of the token
+/// sees a claim value another reader would not.
+fn parse_claims(bytes: &[u8]) -> Option<JsonValue> {
+    serde_json::from_slice::<JsonVal>(bytes)
+        .ok()?
+        .to_serde()
+        .ok()
 }
 
 /// Current wall-clock time as Unix seconds (i64). Used by the flat decoders to
@@ -258,13 +270,30 @@ fn decode_refusal_phrase(e: &jsonwebtoken::errors::Error) -> &'static str {
         // without a signature mismatch: a header or claims set that does not
         // parse (a date claim written as an array or object included), or an
         // algorithm the key does not serve.
-        _ => "malformed token (header, claims set, or algorithm)",
+        _ => MALFORMED_TOKEN,
     }
 }
 
-/// The refusal text of a failed decode under the decoder named by `prefix`.
-fn verify_refusal(prefix: &'static str, e: &jsonwebtoken::errors::Error) -> String {
-    format!("{prefix}: {}", decode_refusal_phrase(e))
+/// The refusal phrase of a token whose header, claims set or algorithm is
+/// unusable.
+const MALFORMED_TOKEN: &str = "malformed token (header, claims set, or algorithm)";
+
+/// The claims set of `token` once its signature verifies under `key` and
+/// `validation`, read through the [`JsonVal`] boundary.
+///
+/// That boundary refuses a claim named twice, so the verified claims set is
+/// the one every later reader of the token sees.
+///
+/// # Errors
+///
+/// The fixed refusal phrase of the first failed check.
+fn verified_claims(
+    token: &str,
+    key: &DecodingKey,
+    validation: &Validation,
+) -> Result<JsonValue, &'static str> {
+    let data = decode::<JsonVal>(token, key, validation).map_err(|e| decode_refusal_phrase(&e))?;
+    data.claims.to_serde().map_err(|_| MALFORMED_TOKEN)
 }
 
 /// Ipê `Jwt_decodeHs256 : String -> String -> Result Error String`
@@ -315,17 +344,17 @@ pub fn jwt_decode_hs256<E: From<String>>(secret: String, token: String) -> IpeRe
     // Disable aud validation; audience-scoped checks belong to a future
     // expected-audience decoder variant.
     validation.validate_aud = false;
-    match decode::<JsonValue>(&token, &key, &validation) {
+    match verified_claims(&token, &key, &validation) {
         // The verified claims are admitted again: the pre-reject above reads the
         // unverified payload and is skipped when that payload does not parse.
-        Ok(data) => match admit_time_claims(&data.claims, now_unix_seconds()) {
+        Ok(claims) => match admit_time_claims(&claims, now_unix_seconds()) {
             Err(refusal) => IpeResult::Err(format!("jwt-decode: {refusal}").into()),
-            Ok(()) => match serde_json::to_string(&data.claims) {
+            Ok(()) => match serde_json::to_string(&claims) {
                 Ok(s) => IpeResult::Ok(s),
                 Err(e) => IpeResult::Err(format!("jwt-decode: re-encode claims: {}", e).into()),
             },
         },
-        Err(e) => IpeResult::Err(verify_refusal("jwt-decode", &e).into()),
+        Err(phrase) => IpeResult::Err(format!("jwt-decode: {phrase}").into()),
     }
 }
 
@@ -404,16 +433,16 @@ pub fn jwt_decode_rs256<E: From<String>>(key_pem: String, token: String) -> IpeR
     // Disable aud validation; audience-scoped checks belong to a future
     // expected-audience decoder variant.
     validation.validate_aud = false;
-    match decode::<JsonValue>(&token, &key, &validation) {
+    match verified_claims(&token, &key, &validation) {
         // The verified claims are admitted again — see `jwt_decode_hs256`.
-        Ok(data) => match admit_time_claims(&data.claims, now_unix_seconds()) {
+        Ok(claims) => match admit_time_claims(&claims, now_unix_seconds()) {
             Err(refusal) => IpeResult::Err(format!("jwt-decode-rs: {refusal}").into()),
-            Ok(()) => match serde_json::to_string(&data.claims) {
+            Ok(()) => match serde_json::to_string(&claims) {
                 Ok(s) => IpeResult::Ok(s),
                 Err(e) => IpeResult::Err(format!("jwt-decode-rs: re-encode: {}", e).into()),
             },
         },
-        Err(e) => IpeResult::Err(verify_refusal("jwt-decode-rs", &e).into()),
+        Err(phrase) => IpeResult::Err(format!("jwt-decode-rs: {phrase}").into()),
     }
 }
 
@@ -643,8 +672,8 @@ pub fn ipe_jwt_decode(
         val.validate_nbf = false;
         val.required_spec_claims = HashSet::new();
         val.validate_aud = false;
-        if let Err(e) = decode::<JsonValue>(&token, &key, &val) {
-            return IpeResult::Err(verify_refusal("jwt-decode", &e).into());
+        if let Err(phrase) = verified_claims(&token, &key, &val) {
+            return IpeResult::Err(format!("jwt-decode: {phrase}").into());
         }
     } else if let Some(pem) = algorithm_descriptor.strip_prefix("RS256:") {
         let key = match DecodingKey::from_rsa_pem(pem.as_bytes()) {
@@ -656,8 +685,8 @@ pub fn ipe_jwt_decode(
         val.validate_nbf = false;
         val.required_spec_claims = HashSet::new();
         val.validate_aud = false;
-        if let Err(e) = decode::<JsonValue>(&token, &key, &val) {
-            return IpeResult::Err(verify_refusal("jwt-decode", &e).into());
+        if let Err(phrase) = verified_claims(&token, &key, &val) {
+            return IpeResult::Err(format!("jwt-decode: {phrase}").into());
         }
     } else {
         // See `ipe_jwt_encode`'s matching arm: never byte-slice or echo the
@@ -686,7 +715,7 @@ pub fn ipe_jwt_decode(
     //    payload parsed once into a claims set. `admit_time_claims` honours
     //    fractional and negative `exp`/`nbf` and refuses a present date claim
     //    that is not a number, never passing over it.
-    let Ok(claims_val) = serde_json::from_str::<JsonValue>(&payload_json) else {
+    let Some(claims_val) = parse_claims(payload_json.as_bytes()) else {
         return IpeResult::Err("jwt-decode: payload is not JSON".into());
     };
     if let Err(refusal) = admit_time_claims(&claims_val, now) {
@@ -1549,5 +1578,66 @@ mod tests {
             flat_hs256(hs256_token(r#"{"sub":"x","exp":1e300}"#)),
             IpeResult::Err(_)
         ));
+    }
+
+    /// A compact token over the raw `claims` bytes, signed with `key` under
+    /// `algorithm` and never parsed on the way.
+    #[allow(clippy::expect_used)] // the test keys are well-formed
+    fn token_over_raw_claims(
+        claims: &str,
+        key: &jsonwebtoken::EncodingKey,
+        algorithm: Algorithm,
+    ) -> String {
+        let signing_input = format!(
+            "{}.{}",
+            b64u(header_json(&format!("{algorithm:?}")).as_bytes()),
+            b64u(claims.as_bytes())
+        );
+        let signature = jsonwebtoken::crypto::sign(signing_input.as_bytes(), key, algorithm)
+            .expect("the test key signs");
+        format!("{signing_input}.{signature}")
+    }
+
+    /// A signed token whose claims set names `sub` twice is refused by every
+    /// decoder; the same token with the claim named once decodes.
+    #[test]
+    #[allow(clippy::expect_used)] // the test RSA key is well-formed
+    fn jwt_with_repeated_claim_is_refused() {
+        let once = r#"{"sub":"alice","exp":9999999999}"#;
+        let twice = r#"{"sub":"alice","sub":"admin","exp":9999999999}"#;
+        let hmac = jsonwebtoken::EncodingKey::from_secret(DATE_SECRET.as_bytes());
+        let rsa = jsonwebtoken::EncodingKey::from_rsa_pem(RS256_PRIV_PEM.as_bytes())
+            .expect("the test RSA key parses");
+
+        let hs_once = token_over_raw_claims(once, &hmac, Algorithm::HS256);
+        let hs_twice = token_over_raw_claims(twice, &hmac, Algorithm::HS256);
+        let rs_once = token_over_raw_claims(once, &rsa, Algorithm::RS256);
+        let rs_twice = token_over_raw_claims(twice, &rsa, Algorithm::RS256);
+
+        assert!(decode_payload(&hs_once).is_some());
+        assert!(decode_payload(&hs_twice).is_none());
+
+        assert!(matches!(flat_hs256(hs_once.clone()), IpeResult::Ok(_)));
+        assert_eq!(
+            refusal(flat_hs256(hs_twice.clone())),
+            "jwt-decode: malformed token (header, claims set, or algorithm)"
+        );
+
+        let rs_flat = |token: String| -> IpeResult<String, String> {
+            jwt_decode_rs256(RS256_PUB_PEM.to_string(), token)
+        };
+        assert!(matches!(rs_flat(rs_once), IpeResult::Ok(_)));
+        assert_eq!(
+            refusal(rs_flat(rs_twice)),
+            "jwt-decode-rs: malformed token (header, claims set, or algorithm)"
+        );
+
+        assert!(matches!(builder_hs256(500, hs_once), IpeResult::Ok(_)));
+        let builder = refusal(builder_hs256(500, hs_twice));
+        assert!(
+            builder.ends_with("jwt-decode: malformed token (header, claims set, or algorithm)"),
+            "unexpected refusal {builder}"
+        );
+        assert!(!builder.contains("admin"), "{builder}");
     }
 }
