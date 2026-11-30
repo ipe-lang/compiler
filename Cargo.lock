@@ -3542,6 +3542,7 @@ dependencies = [
  "ipe_ir",
  "ipe_kernels",
  "ipe_parse",
+ "ipe_stdlib",
  "strum 0.26.3",
 ]
 

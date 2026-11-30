@@ -110,6 +110,14 @@ fn kernel_empty_home_names() -> Result<BTreeSet<String>, String> {
     Ok(names)
 }
 
+/// Whether `src` is a prose-only kernel doc source, which no build ever
+/// canonicalises and so cannot share a head with anything.
+fn is_kernel_doc_source(src: &str) -> bool {
+    ipe_stdlib::KERNEL_DOC_SOURCES
+        .iter()
+        .any(|doc| doc.source == src)
+}
+
 /// Every stdlib union whose name is a builtin type name.
 fn collisions() -> Result<Vec<Collision>, String> {
     let kernel_names = kernel_empty_home_names()?;
@@ -125,8 +133,13 @@ fn collisions() -> Result<Vec<Collision>, String> {
         return Err(format!("no stdlib sources under {}", root.display()));
     }
     let mut found = Vec::new();
+    let mut kernel_docs_skipped = 0_usize;
     for file in files {
         let src = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        if is_kernel_doc_source(&src) {
+            kernel_docs_skipped += 1;
+            continue;
+        }
         let mut interner = Interner::new();
         let module = ipe_parse::parse_module(&src, &mut interner)
             .map_err(|e| format!("{} must parse: {e:?}", file.display()))?;
@@ -153,6 +166,13 @@ fn collisions() -> Result<Vec<Collision>, String> {
                 ctors,
             });
         }
+    }
+    if kernel_docs_skipped != ipe_stdlib::KERNEL_DOC_SOURCES.len() {
+        return Err(format!(
+            "the scan skipped {kernel_docs_skipped} kernel doc sources, but `ipe_stdlib` \
+             embeds {}; each skipped file must be exactly one embedded doc source",
+            ipe_stdlib::KERNEL_DOC_SOURCES.len()
+        ));
     }
     Ok(found)
 }
