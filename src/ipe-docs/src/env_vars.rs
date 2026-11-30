@@ -749,25 +749,6 @@ static HAND_TABLE: &[EnvVar] = &[
         subsystem: Subsystem::Http,
         class: Class::Tunable,
     },
-    EnvVar {
-        name: "IPE_HTTP_MAX_INFLIGHT",
-        default: Cow::Borrowed("1024"),
-        purpose: "Global cap on simultaneously in-flight HTTP requests at the \
-                  `Server.listen` front door. Bounds task/worker fan-out; requests \
-                  beyond the cap are backpressured and, with the request timeout \
-                  outermost, shed as a timeout rather than queued unboundedly.",
-        subsystem: Subsystem::Http,
-        class: Class::SecurityTunable,
-    },
-    EnvVar {
-        name: "IPE_HTTP_REQUEST_TIMEOUT",
-        default: Cow::Borrowed("30 (seconds)"),
-        purpose: "Per-request deadline (seconds) at the `Server.listen` front door. \
-                  A request — headers or body — that does not complete within the \
-                  window is dropped with 408, closing the slowloris hold-open vector.",
-        subsystem: Subsystem::Http,
-        class: Class::SecurityTunable,
-    },
     // ── Observability ─────────────────────────────────────────────────────────
     EnvVar {
         name: "IPE_ENV",
@@ -1004,9 +985,15 @@ static HAND_TABLE: &[EnvVar] = &[
     },
     EnvVar {
         name: "IPE_WEB_MAX_BODY_BYTES",
-        default: Cow::Borrowed("33554432 (32 MiB)"),
-        purpose: "Maximum inbound request-body size (bytes) for `/_ipe/event`. Raise \
-                  for large file uploads; lower to tighten the DoS floor.",
+        default: Cow::Borrowed(
+            "33554432 (32 MiB) for `Server.listen`; 5242880 (5 MiB) for `/_ipe/event`",
+        ),
+        purpose: "Maximum inbound request-body size (bytes), a positive decimal count. \
+                  One variable sets two ceilings: `Server.listen` request bodies and \
+                  `Ipe.Web`'s `/_ipe/event`. Set, it applies the same value to both; \
+                  unset, each keeps its own default, so raising it for large \
+                  `Server.listen` uploads also raises the `/_ipe/event` floor. Lower it \
+                  to tighten the DoS floor; `0` is refused.",
         subsystem: Subsystem::Web,
         class: Class::Tunable,
     },
@@ -1301,6 +1288,36 @@ mod tests {
         assert!(
             entry.is_some_and(|v| v.default.starts_with(&expected)),
             "IPE_FILE_READ_MAX default must start with {expected:?}: {entry:?}"
+        );
+    }
+
+    /// The documented `Server.listen` body-ceiling default is the enforced runtime const.
+    #[test]
+    fn server_max_body_default_matches_runtime() {
+        let ceiling = ipe_runtime_rust::server::MAX_BODY_CEILING;
+        let entry = ENV_VARS.iter().find(|v| v.name == ceiling.name());
+        let expected = format!("{} ", ceiling.default_value());
+        assert!(
+            entry
+                .is_some_and(|v| v.default.starts_with(&expected)
+                    && v.default.contains(" for `Server.listen`;")),
+            "{} default must start with {expected:?} for `Server.listen`: {entry:?}",
+            ceiling.name()
+        );
+    }
+
+    /// The documented `/_ipe/event` body-ceiling default is the enforced runtime const.
+    #[test]
+    fn web_max_body_default_matches_runtime() {
+        let ceiling = ipe_runtime_rust::web::WEB_MAX_BODY_CEILING;
+        let entry = ENV_VARS.iter().find(|v| v.name == ceiling.name());
+        let expected = format!("; {} ", ceiling.default_value());
+        assert!(
+            entry.is_some_and(
+                |v| v.default.contains(&expected) && v.default.ends_with(" for `/_ipe/event`")
+            ),
+            "{} default must hold {expected:?} for `/_ipe/event`: {entry:?}",
+            ceiling.name()
         );
     }
 

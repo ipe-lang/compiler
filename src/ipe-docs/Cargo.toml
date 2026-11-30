@@ -38,6 +38,8 @@ ipe-runtime-rust = { path = "../runtime/rust", default-features = false }
 
 [dev-dependencies]
 ipe_fmt = { path = "../ipe-fmt" }
+# The `Server.listen` and `/_ipe/event` body ceilings the env reference states.
+ipe-runtime-rust = { path = "../runtime/rust", default-features = false, features = ["web"] }
 
 [lints]
 workspace = true

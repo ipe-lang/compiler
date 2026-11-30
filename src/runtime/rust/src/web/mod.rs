@@ -4178,8 +4178,11 @@ mod page_headers_tests {
 /// Maximum request body bytes for `/_ipe/event`: `IPE_WEB_MAX_BODY_BYTES`,
 /// default 5 MiB (5 << 20 = 5 242 880). The default covers `Event.onFile` /
 /// `Event.onImage` data-URL payloads; override for larger file uploads.
+///
+/// The same variable sets `Server.listen`'s request-body ceiling
+/// (`server::MAX_BODY_CEILING`), whose default differs.
 #[cfg(feature = "web")]
-const WEB_MAX_BODY_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
+pub const WEB_MAX_BODY_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
     "IPE_WEB_MAX_BODY_BYTES",
     5 << 20,
     crate::system::ZeroCeiling::Refused,
