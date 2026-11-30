@@ -1,0 +1,24 @@
+-- | Prose for the built-in types homed at `Ipe.App`.
+module Ipe.App exposing
+    ( Terminal
+    , Web
+    , WebView
+    )
+
+
+-- | The terminal app shape, as a `Setting` marker: `Setting Terminal` applies
+-- only to a terminal app.
+type Terminal
+    = Terminal
+
+
+-- | The web app shape, as a `Setting` marker: `Setting Web` applies only to a
+-- web app.
+type Web
+    = Web
+
+
+-- | The webview app shape, as a `Setting` marker: `Setting WebView` applies
+-- only to a webview app.
+type WebView
+    = WebView

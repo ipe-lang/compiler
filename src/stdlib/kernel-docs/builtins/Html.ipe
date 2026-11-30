@@ -1,0 +1,11 @@
+-- | Prose for the built-in types homed at `Html`.
+module Html exposing
+    ( Attribute
+    )
+
+
+-- | An attribute of an `Ipe.Html` element: `Html.Attribute msg`.
+--
+-- `Ipe.Html.Attributes` and `Ipe.Html.Events` build them.
+type Attribute
+    = Attribute

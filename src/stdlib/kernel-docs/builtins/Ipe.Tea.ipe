@@ -1,0 +1,48 @@
+-- | Prose for the built-in types homed at `Ipe.Tea`.
+module Ipe.Tea exposing
+    ( Cli
+    , CliApp
+    , Tui
+    , TuiApp
+    , Web
+    , WebApp
+    , Worker
+    )
+
+
+-- | The line-terminal app shape: `Program Cli msg` is what `Tea.Cli.tea`
+-- returns.
+type Cli
+    = Cli
+
+
+-- | A built line-terminal app, as `Tea.Cli.tea` produces it.
+type CliApp
+    = CliApp
+
+
+-- | The cell-terminal app shape: `Program Tui msg` is what `Tea.Tui.tea`
+-- returns.
+type Tui
+    = Tui
+
+
+-- | A built cell-terminal app, as `Tea.Tui.tea` produces it.
+type TuiApp
+    = TuiApp
+
+
+-- | The web app shape: `Program Web msg` is what `Tea.Web.tea` returns.
+type Web
+    = Web
+
+
+-- | A built web app, which `Http.Server.mountApp` mounts at a path.
+type WebApp
+    = WebApp
+
+
+-- | The view-less worker app shape: `Program Worker msg` is what
+-- `Tea.Worker.tea` returns.
+type Worker
+    = Worker
