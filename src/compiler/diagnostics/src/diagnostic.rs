@@ -599,6 +599,58 @@ pub enum CtorWithheld {
     Opaque,
 }
 
+/// The extension of every module file.
+pub const MODULE_EXT: &str = ".ipe";
+
+/// A module path as the file it would live in: `A.B` is `A/B.ipe`.
+///
+/// Built only by [`ModuleFile::of`], the one module-to-file rule.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ModuleFile(Box<str>);
+
+impl ModuleFile {
+    /// The file of the module whose dotted path is `segments`, relative to a source directory.
+    #[must_use]
+    pub fn of(segments: &[impl AsRef<str>]) -> Self {
+        let mut file = segments
+            .iter()
+            .map(AsRef::as_ref)
+            .collect::<Vec<&str>>()
+            .join("/");
+        file.push_str(MODULE_EXT);
+        Self(file.into_boxed_str())
+    }
+
+    /// The file path, `/`-separated.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Where a missing module was searched for.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ModuleSpace {
+    /// An `Ipe.*` path: the standard library has no such module.
+    Stdlib,
+    /// A project path: no source file declares it.
+    Sources {
+        /// The file the module would live in, below a source directory.
+        file: ModuleFile,
+        /// The source directories searched.
+        looked_in: LookedIn,
+    },
+}
+
+/// The source directories a front end searched for a module's file.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum LookedIn {
+    /// The front end does not know the directories (LSP, wasm, a bare db query).
+    Unrecorded,
+    /// Each directory, in search order, relative to the project root or the loose entry's directory.
+    Dirs(Box<[Box<str>]>),
+}
+
 /// Errors raised during name resolution / canonicalisation.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum NameError {
@@ -669,10 +721,13 @@ pub enum NameError {
         expected: usize,
         found: usize,
     },
-    /// A local module named in an `import` cannot be found under `source_root`.
-    /// `suggestions` lists close matches in the shared ranker's order. [IPE-N0020]
+    /// A module named in an `import` is in no module space; `space` says which
+    /// one was searched and for which file (boxed so `Diagnostic` stays under
+    /// clippy's `result_large_err` threshold). `suggestions` lists close
+    /// matches in the shared ranker's order. [IPE-N0020]
     ModuleNotFound {
         name: Box<str>,
+        space: Box<ModuleSpace>,
         suggestions: Candidates,
     },
     /// The import graph for the project contains a cycle; `path` lists the
@@ -3138,6 +3193,27 @@ pub enum HelpLine {
 // ===========================================================================
 
 impl Diagnostic {
+    /// This diagnostic with the source directories a front end searched filled in.
+    ///
+    /// Only an IPE-N0020 whose project search is [`LookedIn::Unrecorded`]
+    /// changes; every other diagnostic, and a search already recorded, is
+    /// returned as it was.
+    #[must_use]
+    pub fn with_looked_in(mut self, searched: &LookedIn) -> Self {
+        if let Self::Name {
+            msg: NameError::ModuleNotFound { space, .. },
+            ..
+        } = &mut self
+            && let ModuleSpace::Sources {
+                looked_in: looked_in @ LookedIn::Unrecorded,
+                ..
+            } = &mut **space
+        {
+            looked_in.clone_from(searched);
+        }
+        self
+    }
+
     /// The stable error code for this diagnostic. Total: every variant — and
     /// every inner enum variant — has an explicit arm.
     #[must_use]

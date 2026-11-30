@@ -1,6 +1,6 @@
 -- MODULE NOT FOUND ---------------------------------------- test.ipe
 
-I couldn't find the module `Httpp` on disk.
+No source file declares the module `Httpp`. I looked for `src/Httpp.ipe`.
 
  --> test.ipe:2:7
   |

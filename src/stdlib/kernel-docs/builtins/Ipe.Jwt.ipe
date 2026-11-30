@@ -1,0 +1,11 @@
+-- | Prose for the built-in types homed at `Ipe.Jwt`.
+module Ipe.Jwt exposing
+    ( Claims
+    )
+
+
+-- | The claims of a JWT, starting from `Jwt.claims`.
+--
+-- `Jwt.audience` and its siblings add one; `Jwt.encode` signs them.
+type Claims
+    = Claims

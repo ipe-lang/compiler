@@ -372,7 +372,7 @@ fn module_file(module: &[String]) -> Option<PathBuf> {
 fn spelled_file(module: &[String]) -> Option<PathBuf> {
     let (file_segment, dir_segments) = module.split_last()?;
     let mut path: PathBuf = dir_segments.iter().collect();
-    path.push(format!("{file_segment}.ipe"));
+    path.push(format!("{file_segment}{}", ipe_diagnostics::MODULE_EXT));
     Some(path)
 }
 
@@ -642,7 +642,7 @@ fn walk<D: WalkDir>(
         descended = Some(next);
     }
     let dir = descended.as_ref().unwrap_or(root);
-    let file_name = format!("{file_segment}.ipe");
+    let file_name = format!("{file_segment}{}", ipe_diagnostics::MODULE_EXT);
     match dir.entry_kind(&file_name, probed)? {
         None => return Ok(None),
         Some(EntryKind::Symlink) => return Err(symlink()),

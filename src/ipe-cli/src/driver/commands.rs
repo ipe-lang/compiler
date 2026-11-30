@@ -459,7 +459,7 @@ fn built_shape(root: &ProjectRoot, snapshot: &SourceSnapshot) -> Result<delivery
     };
     let built = root.manifest().resolved_entry()?;
     let missing = || CliError::EntryMissing {
-        entry: format!("{}.ipe", built.join("/")),
+        entry: ipe_diagnostics::ModuleFile::of(&built).as_str().to_owned(),
     };
     if !programs
         .iter()
@@ -4253,6 +4253,8 @@ pub struct SourceGraph {
     /// The path the entry module's text was read from, taken from `sources`
     /// when the graph is built: a graph whose entry has no source is not built.
     entry_path: PathBuf,
+    /// The directories the project's modules were read from, in search order.
+    looked_in: ipe_diagnostics::LookedIn,
 }
 
 impl SourceGraph {
@@ -4293,6 +4295,7 @@ impl SourceGraph {
             &self.sources,
             self.entry_file,
             blame_path,
+            &self.looked_in,
         )?;
         run_query(&self.db, self.source_root, self.entry_file).map_err(|err| {
             // Canon succeeded, so the linked program exists; use it for the
@@ -4660,6 +4663,7 @@ pub fn front_check(root: &ProjectRoot) -> Result<(), CliError> {
                 &graph.sources,
                 &graph.entry_module_path,
                 graph.entry_path(),
+                &graph.looked_in,
                 config,
             )?;
         }
@@ -4809,7 +4813,7 @@ pub fn module_missing(root: &ProjectRoot, dir: SourceDir, module: &[String]) -> 
         path: root
             .path()
             .join(dir.name())
-            .join(format!("{}.ipe", module.join("/"))),
+            .join(ipe_diagnostics::ModuleFile::of(module).as_str()),
         source: std::io::ErrorKind::NotFound.into(),
     }
 }
@@ -4865,6 +4869,7 @@ pub fn graph_over(
         sources,
         entry_module_path: entry.to_vec(),
         entry_path,
+        looked_in: dir.looked_in(),
     })
 }
 

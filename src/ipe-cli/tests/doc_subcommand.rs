@@ -1709,3 +1709,52 @@ fn near_miss_on_a_kernel_veneer_name_does_not_auto_open() -> io::Result<()> {
     );
     Ok(())
 }
+
+/// Every built-in type and constructor a program names without an import
+/// opens its own page: a bare type, a bare constructor, a homed type bare and
+/// under its short module.
+#[test]
+fn builtin_types_and_constructors_open() -> io::Result<()> {
+    let dir = fresh_dir("builtin_rows")?;
+    let cases = [
+        ("SqlValue", "type SqlValue"),
+        ("SqlField", "type SqlField"),
+        ("WebApp", "type Ipe.Tea.WebApp"),
+        ("Tea.WebApp", "type Ipe.Tea.WebApp"),
+        ("SqlInt", "SqlValue.SqlInt : "),
+    ];
+    for (term, heading) in cases {
+        let (ok, stdout, stderr) = run_in(&dir, &["doc", term, "--plain"]);
+        assert!(ok, "`ipe doc {term}` opens:\n{stderr}");
+        assert!(
+            stdout
+                .lines()
+                .next()
+                .is_some_and(|l| l.starts_with(heading)),
+            "`ipe doc {term}` heads with {heading:?}:\n{stdout}"
+        );
+    }
+    Ok(())
+}
+
+/// A built-in union's page lists its constructors in declaration order.
+#[test]
+fn builtin_union_page_lists_its_constructors_in_order() -> io::Result<()> {
+    let dir = fresh_dir("builtin_union_ctors")?;
+    let (ok, stdout, stderr) = run_in(&dir, &["doc", "SqlValue", "--plain"]);
+    assert!(ok, "`ipe doc SqlValue` opens:\n{stderr}");
+    let order = ["SqlString", "SqlInt", "SqlFloat", "SqlBool", "SqlNull"];
+    let at: Vec<Option<usize>> = order
+        .iter()
+        .map(|ctor| stdout.find(&format!(" {ctor} ")))
+        .collect();
+    assert!(
+        at.iter().all(Option::is_some),
+        "every constructor shown:\n{stdout}"
+    );
+    assert!(
+        at.is_sorted(),
+        "constructors in declaration order:\n{stdout}"
+    );
+    Ok(())
+}

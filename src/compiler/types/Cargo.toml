@@ -21,6 +21,7 @@ ipe_ir = { path = "../ir" }
 
 [dev-dependencies]
 ipe_parse = { path = "../parse" }
+ipe_stdlib = { path = "../../stdlib" }
 
 [lints]
 workspace = true

@@ -103,6 +103,7 @@ fn cold_compile(user: &UserSources) -> CompileOutcome {
         &sources,
         &entry_path(),
         Path::new("<parity>"),
+        &ipe_diagnostics::LookedIn::Unrecorded,
         config,
     )
     .map_err(|e| e.to_string())
@@ -183,6 +184,7 @@ impl WarmSession {
             &sources,
             &entry_path(),
             Path::new("<parity>"),
+            &ipe_diagnostics::LookedIn::Unrecorded,
             config,
         )
         .map_err(|e| e.to_string())
@@ -378,6 +380,7 @@ fn emit_on(
         front.sources().parts().sources,
         &entry_path(),
         blame,
+        &ipe_diagnostics::LookedIn::Unrecorded,
         config,
     )
     .map_err(|e| e.to_string())

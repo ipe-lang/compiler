@@ -12,6 +12,7 @@
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
+use ipe_diagnostics::MODULE_EXT;
 use ipe_fs_open::{EntryName, FileKind, OpenRefusal};
 
 use crate::CliError;
@@ -39,8 +40,6 @@ pub use tree::{DEFAULT_NAME, ScratchRoot, SourceTree, TreeRefusal};
 const SRC_DIR: &str = "src";
 /// The directory holding a project's test modules.
 const TESTS_DIR: &str = "tests";
-/// The extension of every module file.
-const MODULE_EXT: &str = ".ipe";
 /// The module a project with no declared program builds.
 const DEFAULT_ENTRY: &str = "Main";
 
@@ -139,6 +138,23 @@ impl SourceDir {
             Self::Src => SRC_DIR,
             Self::Tests => TESTS_DIR,
         }
+    }
+
+    /// The directories a module import is searched in, in search order.
+    ///
+    /// `tests/` is analysed over `tests/` and `src/`, so a test program's
+    /// import is looked for in both, `tests/` first.
+    #[must_use]
+    pub fn looked_in(self) -> ipe_diagnostics::LookedIn {
+        let dirs: &[Self] = match self {
+            Self::Src => &[Self::Src],
+            Self::Tests => &[Self::Tests, Self::Src],
+        };
+        ipe_diagnostics::LookedIn::Dirs(
+            dirs.iter()
+                .map(|dir| Box::<str>::from(dir.name()))
+                .collect(),
+        )
     }
 }
 
@@ -658,8 +674,8 @@ fn exposed_module(
     let missing = || CliError::ExposedModuleMissing {
         module: name.to_owned(),
     };
-    let file = format!("{}{MODULE_EXT}", name.replace('.', "/"));
-    let module = parse_entry(&file).map_err(|_| missing())?;
+    let file = ipe_diagnostics::ModuleFile::of(&name.split('.').collect::<Vec<_>>());
+    let module = parse_entry(file.as_str()).map_err(|_| missing())?;
     match locate(&module)? {
         Located::Found => Ok(module),
         Located::Missing => Err(missing()),

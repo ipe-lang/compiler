@@ -1,0 +1,672 @@
+-- | Prose for the built-in types: names every module sees without an import.
+--
+-- `ipe doc <Type>` shows the entry; the constructor list comes from the
+-- compiler's own table, never from this file.
+module Builtins exposing
+    ( Algorithm
+    , AnsiColor
+    , ArithOp
+    , Attribute
+    , AuthConfig
+    , AuthError
+    , Bool
+    , Bytes
+    , Char
+    , ChunkEvent
+    , CliAttr
+    , Cmd
+    , Color
+    , ColorError
+    , Connection
+    , Cookie
+    , CsrfMode
+    , CustomElement
+    , Db
+    , DbFailure
+    , DbLocation
+    , Decimal
+    , Decoder
+    , Deficiency
+    , Description
+    , Dict
+    , Dsn
+    , Element
+    , Error
+    , ErrorDetails
+    , ErrorInfo
+    , ErrorKind
+    , Float
+    , HAlign
+    , Handler
+    , HostMode
+    , Html
+    , Int
+    , Label
+    , Length
+    , Lines
+    , List
+    , Location
+    , LogLevel
+    , Maybe
+    , Middleware
+    , Migration
+    , Order
+    , PanicInfo
+    , Path
+    , Placeholder
+    , Principal
+    , Program
+    , ProjectionOperand
+    , ProjectionTerm
+    , PseudoClass
+    , ReadOnly
+    , ReadWrite
+    , Regex
+    , Relative
+    , Request
+    , Response
+    , Result
+    , RevocationMode
+    , Route
+    , Screen
+    , Secret
+    , SessionHandle
+    , Set
+    , Setting
+    , SqlField
+    , SqlFragment
+    , SqlValue
+    , StreamId
+    , StreamWriter
+    , String
+    , Sub
+    , Task
+    , TermProfile
+    , TextSize
+    , TokenSource
+    , TuiAttr
+    , TypeInfo
+    , Url
+    , VAlign
+    , Value
+    , View
+    , WcagLevel
+    , WebReq
+    , WebRoute
+    , WebSocketServer
+    , WebSocketServerCfg
+    )
+
+
+-- | A JWT signing algorithm with its key, built by `Jwt.hs256` or `Jwt.rs256`.
+--
+-- `Jwt.encode` signs with it and `Jwt.decode` verifies with it.
+type Algorithm
+    = Algorithm
+
+
+-- | A terminal colour, from the `Ipe.Color.Ansi` palette or `Color.toAnsi`.
+--
+-- `Ui.Cli.color` and `Ui.Cli.bg` take one.
+type AnsiColor
+    = AnsiColor
+
+
+-- | The operator of a `ProjectionTerm.ArithTerm`: add, subtract, or multiply.
+type ArithOp
+    = ArithOp
+
+
+-- | An attribute of an `Ipe.Ui` element: `Attribute msg`.
+--
+-- The `Ipe.Ui` layout, style, and event functions build one; a view takes them as
+-- a list.
+type Attribute
+    = Attribute
+
+
+-- | How an authed server route verifies a token, built by `Http.Server.authConfig`.
+--
+-- It carries the verification `Secret` and a `TokenSource`; the `getAuthed` family
+-- of routes takes it.
+type AuthConfig
+    = AuthConfig
+
+
+-- | Why `Auth.verifyToken` refused a token.
+--
+-- Its constructors are `Auth.`-qualified, so a program's own constructor of the
+-- same name is never shadowed.
+type AuthError
+    = AuthError
+
+
+-- | A truth value: `True` or `False`.
+type Bool
+    = Bool
+
+
+-- | An immutable sequence of bytes; `Ipe.Bytes` builds and reads it.
+type Bytes
+    = Bytes
+
+
+-- | One Unicode scalar value; `Ipe.Char` classifies and converts it.
+type Char
+    = Char
+
+
+-- | One event of a streamed HTTP response: a `Chunk` of text, `Done`, or
+-- `Errored` with the stream's `Error`.
+type ChunkEvent
+    = ChunkEvent
+
+
+-- | A style attribute of an `Ipe.Ui.Cli` line: `CliAttr msg`.
+--
+-- `Ui.Cli.bold`, `Ui.Cli.color`, and `Ui.Cli.bg` build one.
+type CliAttr
+    = CliAttr
+
+
+-- | A command the runtime performs after `update`: `Cmd msg`.
+--
+-- Each app shape exposes its commands under its own module (`Ipe.Tea.Web.Cmd`,
+-- `Ipe.Tea.Tui.Cmd`, …); each has `none` and `batch`.
+type Cmd
+    = Cmd
+
+
+-- | A colour value, built and converted by `Ipe.Color`.
+--
+-- A program that declares its own `type Color` uses that one in its own module.
+type Color
+    = Color
+
+
+-- | Why `Color.fromHex` or `Color.fromName` refused its input.
+type ColorError
+    = ColorError
+
+
+-- | An open connection to an external database: `Connection access`.
+--
+-- The phantom `access` is `ReadOnly` or `ReadWrite`; `Dsn.open` opens one.
+type Connection
+    = Connection
+
+
+-- | A response cookie, built by `Http.Server.cookie` and attached with
+-- `Http.Server.withCookie`.
+type Cookie
+    = Cookie
+
+
+-- | The CSRF posture of a web app, set with `Tea.Web.csrf`.
+--
+-- `Tea.Web.strict` and `Tea.Web.inheritCsrf` build one.
+type CsrfMode
+    = CsrfMode
+
+
+-- | A JavaScript widget boundary: `CustomElement down up`.
+--
+-- `CustomElement.node` mounts one, sending `down` values in and turning `up`
+-- values into messages.
+type CustomElement
+    = CustomElement
+
+
+-- | An open database handle, from `Db.open`; every `Ipe.Db` query takes it.
+type Db
+    = Db
+
+
+-- | The database-level cause of a failed query, carried by
+-- `ErrorDetails.Database`.
+--
+-- Its constructors are `Db.`-qualified, so a program's own constructor of the
+-- same name is never shadowed.
+type DbFailure
+    = DbFailure
+
+
+-- | Where a database lives: a file, memory, or a `Dsn`.
+--
+-- `Ipe.Db.Location` builds it and `Db.open` opens it.
+type DbLocation
+    = DbLocation
+
+
+-- | An exact decimal number, for money and other values a `Float` would round.
+type Decimal
+    = Decimal
+
+
+-- | A decoder that turns untrusted input into a typed value: `Decoder a`.
+--
+-- `Ipe.Json.Decode`, `Ipe.Db.Decode`, and `Ipe.Config` build and run them.
+type Decoder
+    = Decoder
+
+
+-- | A colour-vision deficiency, for `Color.simulate`.
+type Deficiency
+    = Deficiency
+
+
+-- | The semantic role of an `Ipe.Ui` region, for assistive technology.
+--
+-- `Ui.descMain`, `Ui.descNavigation`, `Ui.descHeading`, and their siblings build
+-- one.
+type Description
+    = Description
+
+
+-- | An immutable map from comparable keys to values: `Dict k v`; see `Ipe.Dict`.
+type Dict
+    = Dict
+
+
+-- | An external database's connection descriptor, built by `Dsn.build`.
+type Dsn
+    = Dsn
+
+
+-- | An `Ipe.Ui` view: `Element msg`, the same type as `View Web msg`.
+type Element
+    = Element
+
+
+-- | The one error type every fallible `Task` and `Result` in the standard
+-- library uses.
+--
+-- `Error.kind` reads its `ErrorKind`; `Error.withDetails` attaches
+-- `ErrorDetails`.
+type Error
+    = Error
+
+
+-- | Structured detail an `Error` may carry next to its `ErrorKind`.
+--
+-- `Error.withDetails` attaches one.
+type ErrorDetails
+    = ErrorDetails
+
+
+-- | The record inside an `Error`: its message and optional `ErrorDetails`.
+type ErrorInfo
+    = ErrorInfo
+
+
+-- | The category of an `Error`, read with `Error.kind`.
+--
+-- `Error.kindName` names it; `Test.expectErr` matches on it.
+type ErrorKind
+    = ErrorKind
+
+
+-- | A 64-bit floating-point number.
+type Float
+    = Float
+
+
+-- | The horizontal alignment of an `Ipe.Ui` element.
+type HAlign
+    = HAlign
+
+
+-- | A server request handler: `Request -> Task Error Response`.
+type Handler
+    = Handler
+
+
+-- | Which network interfaces a server binds, set with `Host.bind`.
+--
+-- `Host.allInterfaces` and `Host.envDriven` build one.
+type HostMode
+    = HostMode
+
+
+-- | An HTML view: `Html msg`, built by the `Ipe.Html` element functions.
+type Html
+    = Html
+
+
+-- | A 64-bit signed integer.
+type Int
+    = Int
+
+
+-- | The accessible label of an `Ipe.Ui.Input` control: `Label msg`.
+type Label
+    = Label
+
+
+-- | A size in an `Ipe.Ui` layout: a fixed length, a share of the space, or
+-- the content's own size.
+type Length
+    = Length
+
+
+-- | An `Ipe.Ui.Cli` view: `Lines msg`, the same type as `View Cli msg`.
+type Lines
+    = Lines
+
+
+-- | An immutable singly linked list: `List a`; see `Ipe.List`.
+type List
+    = List
+
+
+-- | Where an `Ipe.Ui` element is placed relative to another one.
+type Location
+    = Location
+
+
+-- | A log severity: `Level.debug`, `Level.info`, `Level.warn`, or
+-- `Level.error`.
+type LogLevel
+    = LogLevel
+
+
+-- | An optional value: `Just a` or `Nothing`; see `Ipe.Maybe`.
+type Maybe
+    = Maybe
+
+
+-- | A server handler wrapper: `Handler -> Handler`.
+--
+-- `Middleware.withLogging` and `Middleware.withCsrf` are one;
+-- `Middleware.withCors`, `Middleware.withBasicAuth`, and
+-- `Middleware.withRateLimit` return one from their settings.
+type Middleware
+    = Middleware
+
+
+-- | One named schema migration, `{ name : String, sql : String }`.
+--
+-- `Db.migrate` runs a list of them; `Store.migrations` derives them from a
+-- store.
+type Migration
+    = Migration
+
+
+-- | The result of comparing two values: `LT`, `EQ`, or `GT`.
+--
+-- `compare` returns one; `List.sortWith` takes a function that does.
+type Order
+    = Order
+
+
+-- | The record of `ErrorDetails.FfiPanic`: the panic message and its stack.
+type PanicInfo
+    = PanicInfo
+
+
+-- | A parsed filesystem path, from `Path.fromString`.
+--
+-- `Path.under` confines one path below another.
+type Path
+    = Path
+
+
+-- | The placeholder text of an `Ipe.Ui.Input` text control: `Placeholder msg`.
+type Placeholder
+    = Placeholder
+
+
+-- | An authenticated subject.
+--
+-- `Auth.hasRole`, `Auth.memberOf`, and `Auth.claim` read it.
+type Principal
+    = Principal
+
+
+-- | A runnable app: `Program shape msg`.
+--
+-- Every app shape's `tea` entry (`Tea.Web.tea`, `Tea.Tui.tea`, `Tea.Cli.tea`,
+-- `Tea.Worker.tea`) returns one; `shape` keeps one shape's program out of
+-- another's.
+type Program
+    = Program
+
+
+-- | One operand of a `ProjectionTerm.CoalesceTerm` or `ArithTerm`: a
+-- column or a literal value.
+type ProjectionOperand
+    = ProjectionOperand
+
+
+-- | One column of a query projection: a column, a literal, or a computed
+-- expression over them.
+--
+-- `Store.selectNamed` and `Db.findProjection` take a list of them.
+type ProjectionTerm
+    = ProjectionTerm
+
+
+-- | An interaction state an `Ipe.Ui` style can target: `Ui.hover`,
+-- `Ui.focus`, `Ui.active`, `Ui.disabled`, and their siblings.
+type PseudoClass
+    = PseudoClass
+
+
+-- | The access marker of a read-only `Connection`.
+type ReadOnly
+    = ReadOnly
+
+
+-- | The access marker of a `Connection` that may write.
+type ReadWrite
+    = ReadWrite
+
+
+-- | A compiled regular expression, from `Regex.compile`.
+--
+-- A pattern that does not compile is refused there, never at match time.
+type Regex
+    = Regex
+
+
+-- | A relative URL reference, from `Url.relative`.
+type Relative
+    = Relative
+
+
+-- | An incoming HTTP request, as a server handler receives it.
+type Request
+    = Request
+
+
+-- | The response record a server handler returns:
+-- `{ body : String, contentType : String, headers : Dict String String, status : Int }`.
+type Response
+    = Response
+
+
+-- | The outcome of an operation that can fail: `Ok a` or `Err e`; see
+-- `Ipe.Result`.
+type Result
+    = Result
+
+
+-- | Whether an authed route checks tokens against a revocation list,
+-- set with `Http.Server.withRevocation`.
+type RevocationMode
+    = RevocationMode
+
+
+-- | One server route: a method, a path pattern, and its handler.
+--
+-- `Http.Server.get`, `post`, and their siblings build one; `Http.Server.listen`
+-- serves a list of them.
+type Route
+    = Route
+
+
+-- | An `Ipe.Ui.Tui` view: `Screen msg`, the same type as `View Tui msg`.
+type Screen
+    = Screen
+
+
+-- | A secret string, such as a password or a signing key.
+--
+-- `App.fromEnv` reads one; `Auth.signToken` signs with one.
+type Secret
+    = Secret
+
+
+-- | The address of a JavaScript session, from `Ffi.Js.openSession`.
+--
+-- `Ffi.Js.sendToSession`, `Ffi.Js.sessionFrames`, and `Ffi.Js.closeSession` take
+-- it.
+type SessionHandle
+    = SessionHandle
+
+
+-- | An immutable set of comparable values: `Set a`; see `Ipe.Set`.
+type Set
+    = Set
+
+
+-- | One runtime setting of an app: `Setting shape`.
+--
+-- `Host.bind`, `Tea.Web.csrf`, and the other setting functions build one;
+-- `shape` keeps a web-only setting out of another app shape.
+type Setting
+    = Setting
+
+
+-- | A column value for an insert or an update: `SetField` with a value, or
+-- `OmitField` to leave the column out.
+type SqlField
+    = SqlField
+
+
+-- | A piece of a SQL `WHERE` clause, built by `Ipe.Db.Sql`.
+--
+-- `Sql.param` binds a `SqlValue` into it.
+type SqlFragment
+    = SqlFragment
+
+
+-- | A value bound into a SQL query as a parameter.
+type SqlValue
+    = SqlValue
+
+
+-- | The handle of a streamed HTTP response, read with `Ipe.Http.Stream`.
+--
+-- Only the runtime creates one.
+type StreamId
+    = StreamId
+
+
+-- | The writer of a streamed server response.
+--
+-- `Server.Stream.stream` hands one to its callback; `emit` writes a chunk and
+-- `finish` ends the response.
+type StreamWriter
+    = StreamWriter
+
+
+-- | An immutable UTF-8 text; see `Ipe.String`.
+type String
+    = String
+
+
+-- | A subscription: an event source a program listens to, `Sub msg`.
+--
+-- The runtime re-reads `subscriptions model` after every `update`, so a
+-- subscription is live while the model asks for it.
+type Sub
+    = Sub
+
+
+-- | An effect that runs later and may fail: `Task e a`.
+--
+-- `Task.andThen` and `do` blocks chain them; see `Ipe.Task`.
+type Task
+    = Task
+
+
+-- | How many colours a terminal shows, for `Color.toAnsi`.
+type TermProfile
+    = TermProfile
+
+
+-- | Normal or large text, for a WCAG contrast check with `Color.meetsWcag`.
+type TextSize
+    = TextSize
+
+
+-- | Where an authed route reads its token: `Http.Server.bearerToken` or
+-- `Http.Server.cookieToken`.
+type TokenSource
+    = TokenSource
+
+
+-- | A style attribute of an `Ipe.Ui.Cells` view: `TuiAttr msg`.
+type TuiAttr
+    = TuiAttr
+
+
+-- | The record of `ErrorDetails.TypeMismatch`: the expected and the found
+-- type.
+type TypeInfo
+    = TypeInfo
+
+
+-- | A parsed URL, from `Url.fromString`; `Http.get` takes one.
+type Url
+    = Url
+
+
+-- | The vertical alignment of an `Ipe.Ui` element.
+type VAlign
+    = VAlign
+
+
+-- | A JSON value, built by `Ipe.Json.Encode` and rendered with `Encode.encode`.
+type Value
+    = Value
+
+
+-- | A view for one rendering engine: `View engine msg`.
+--
+-- `View Web msg` is `Element msg`, `View Tui msg` is `Screen msg`, and
+-- `View Cli msg` is `Lines msg`.
+type View
+    = View
+
+
+-- | A WCAG contrast level, `Color.wcagAa` or `Color.wcagAaa`, for
+-- `Color.meetsWcag`.
+type WcagLevel
+    = WcagLevel
+
+
+-- | The request a web app's `init` receives.
+type WebReq
+    = WebReq
+
+
+-- | One page route of a web app: `WebRoute page`; the app's `routes` list
+-- holds them.
+type WebRoute
+    = WebRoute
+
+
+-- | One connected WebSocket client of a server.
+--
+-- `Http.Server.WebSocket` sends to it, broadcasts to many, and closes it.
+type WebSocketServer
+    = WebSocketServer
+
+
+-- | The settings of a WebSocket upgrade, from `WebSocket.defaultCfg`.
+--
+-- `WebSocket.withMaxMessageBytes` bounds the message size.
+type WebSocketServerCfg
+    = WebSocketServerCfg

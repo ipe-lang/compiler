@@ -27,6 +27,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use ipe_diagnostics::{MODULE_EXT, ModuleFile};
 use ipe_fs_open::{ByteCap, EntryCap, EntryName, FileKind};
 
 use crate::CliError;
@@ -41,9 +42,6 @@ use crate::project::{
     module_path_shape,
 };
 use crate::project_root::{EntrySet, ProjectRoot, SourceDir};
-
-/// The extension of an Ipê module file, matched exactly.
-const MODULE_EXT: &str = ".ipe";
 
 /// The module every project's test program is entered at: `tests/Main.ipe`.
 const TEST_ENTRY_MODULE: &str = "Main";
@@ -828,7 +826,7 @@ impl<'s> ModuleSet<'s> {
             EntrySet::Programs(programs) => {
                 if let Some(missing) = programs.iter().find(|entry| !is_src(entry.module())) {
                     return Err(CliError::EntryMissing {
-                        entry: format!("{}{MODULE_EXT}", missing.module().join("/")),
+                        entry: ModuleFile::of(missing.module()).as_str().to_owned(),
                     });
                 }
                 snapshot

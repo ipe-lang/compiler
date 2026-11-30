@@ -940,6 +940,66 @@ fn type_check_refuses_a_non_runnable_test_entry_main() -> TestResult {
     Ok(())
 }
 
+/// A `Main` module importing the `Migrations` module no directory holds.
+const IMPORTS_MIGRATIONS: &str = "module Main exposing (main)\n\nimport Ipe.Io as Io\nimport Migrations\n\n\nmain =\n    Io.println \"app\"\n";
+
+/// A `Main` module importing nothing beyond the standard library.
+const PLAIN_MAIN: &str =
+    "module Main exposing (main)\n\nimport Ipe.Io as Io\n\n\nmain =\n    Io.println \"app\"\n";
+
+/// `ipe test` refuses a `tests/` import no source file declares with
+/// IPE-N0020, naming the file it looked for in `tests/` and then in `src/`,
+/// and suggests no name more than two edits from the import.
+#[test]
+fn test_import_miss_names_the_tests_then_src_files() -> TestResult {
+    let project = SourceTree::main(PLAIN_MAIN)
+        .test_module("Main", IMPORTS_MIGRATIONS)
+        .resolve()?;
+    let out = Command::new(support::ipe_bin())
+        .arg("test")
+        .current_dir(project_dir(&project)?)
+        .env(
+            "IPE_RUNTIME_DIR",
+            e2e_support::require_runtime().into_path_buf(),
+        )
+        .output()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "an unresolved import must fail `ipe test`"
+    );
+    assert_eq!(first_code(&stderr), Some("IPE-N0020"), "got:\n{stderr}");
+    let tests_at = stderr.find("tests/Migrations.ipe");
+    let src_at = stderr.find("src/Migrations.ipe");
+    assert!(
+        matches!((tests_at, src_at), (Some(t), Some(s)) if t < s),
+        "the report names `tests/` then `src/`, got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("help: replace"),
+        "no distant suggestion, got:\n{stderr}"
+    );
+    Ok(())
+}
+
+/// `ipe dev build` refuses a `src/` import no source file declares with
+/// IPE-N0020, naming only the file it looked for in `src/`.
+#[test]
+fn build_import_miss_names_only_the_src_file() -> TestResult {
+    let project = SourceTree::main(IMPORTS_MIGRATIONS).resolve()?;
+    let stderr = build_stderr(&project_dir(&project)?).ok_or("`ipe dev build` must run")?;
+    assert_eq!(first_code(&stderr), Some("IPE-N0020"), "got:\n{stderr}");
+    assert!(
+        stderr.contains("src/Migrations.ipe"),
+        "the report names the `src/` file, got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("tests/Migrations.ipe"),
+        "a build never reads `tests/`, got:\n{stderr}"
+    );
+    Ok(())
+}
+
 /// `ipe type-check` and the build front end give one verdict.
 ///
 /// For each program, the first code `ipe type-check` reports equals the one

@@ -3081,6 +3081,58 @@ pub const KERNEL_DOC_SOURCES: &[KernelDocSource] = &[
     },
 ];
 
+/// Prose for the built-in types of one home.
+///
+/// The source is doc-only Ipê whose module is the home (`Builtins` for the
+/// empty home): `ipe doc` joins each `type` stub's comment to the built-in type
+/// of the same name. It never adds a type; which types exist is the compiler's
+/// built-in table, and a test refuses a stub that names none.
+pub struct BuiltinTypeDoc {
+    /// The home the prose annotates: a dotted module path, or empty for the
+    /// types every module sees without an import.
+    pub home: &'static str,
+    /// The doc-only Ipê source, embedded at compile time.
+    pub source: &'static str,
+}
+
+/// The module a [`BuiltinTypeDoc`] source declares for `home`.
+#[must_use]
+pub const fn builtin_doc_module(home: &str) -> &str {
+    if home.is_empty() { "Builtins" } else { home }
+}
+
+/// Prose for every documented built-in type, one source per home.
+pub const BUILTIN_TYPE_DOCS: &[BuiltinTypeDoc] = &[
+    BuiltinTypeDoc {
+        home: "",
+        source: include_str!("../kernel-docs/Builtins.ipe"),
+    },
+    BuiltinTypeDoc {
+        home: "Html",
+        source: include_str!("../kernel-docs/builtins/Html.ipe"),
+    },
+    BuiltinTypeDoc {
+        home: "Ipe.App",
+        source: include_str!("../kernel-docs/builtins/Ipe.App.ipe"),
+    },
+    BuiltinTypeDoc {
+        home: "Ipe.Jwt",
+        source: include_str!("../kernel-docs/builtins/Ipe.Jwt.ipe"),
+    },
+    BuiltinTypeDoc {
+        home: "Ipe.Tea",
+        source: include_str!("../kernel-docs/builtins/Ipe.Tea.ipe"),
+    },
+    BuiltinTypeDoc {
+        home: "Ipe.Ui",
+        source: include_str!("../kernel-docs/builtins/Ipe.Ui.ipe"),
+    },
+    BuiltinTypeDoc {
+        home: "Ipe.Ui.Input",
+        source: include_str!("../kernel-docs/builtins/Ipe.Ui.Input.ipe"),
+    },
+];
+
 /// The embedded Ipê source for a compiled-source stdlib module named by its path
 /// SEGMENTS (e.g. `["Std", "Palette"]`), or `None` when the segments name no
 /// compiled-source module.
@@ -3500,6 +3552,37 @@ mod tests {
                 parsed.is_ok(),
                 "kernel doc source {} must parse: {:?}",
                 m.qualifier,
+                parsed.err()
+            );
+        }
+    }
+
+    /// Every built-in prose source parses and declares its home as its module,
+    /// and no home has two sources.
+    #[test]
+    fn every_builtin_type_doc_parses_under_its_home() {
+        let mut homes = std::collections::BTreeSet::new();
+        for doc in BUILTIN_TYPE_DOCS {
+            assert!(
+                homes.insert(doc.home),
+                "home {:?} has two sources",
+                doc.home
+            );
+            let mut interner = Interner::new();
+            let parsed = ipe_parse::parse_module(doc.source, &mut interner);
+            let module: Option<Vec<&str>> = parsed.as_ref().ok().map(|parsed| {
+                parsed
+                    .name
+                    .value
+                    .iter()
+                    .filter_map(|segment| interner.resolve(*segment))
+                    .collect()
+            });
+            assert_eq!(
+                module.map(|segments| segments.join(".")).as_deref(),
+                Some(builtin_doc_module(doc.home)),
+                "built-in doc {:?} must parse and declare its home: {:?}",
+                doc.home,
                 parsed.err()
             );
         }

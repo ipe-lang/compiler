@@ -1,0 +1,10 @@
+-- | Prose for the built-in types homed at `Ipe.Ui.Input`.
+module Ipe.Ui.Input exposing
+    ( RadioOption
+    )
+
+
+-- | One choice of an `Input.radio` group: `RadioOption msg`, built by
+-- `Input.option`.
+type RadioOption
+    = RadioOption

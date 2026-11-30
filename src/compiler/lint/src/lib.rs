@@ -7,8 +7,8 @@
 //! unrepresentable" discipline the language deliberately keeps out of its small,
 //! refinement-free core. A rule is a pure function from a parsed module to a
 //! list of [`Finding`]s; a finding optionally carries a semantics-preserving
-//! [`Fix`] that `ipe lint --fix` applies, or a [`SigFix`] that `apply_sig_fixes`
-//! resolves against the canonical call graph and applies cross-module. The same
+//! [`Fix`] that `ipe lint --fix` applies, local to one expression of one
+//! module. A remedy that changes a signature stays advisory. The same
 //! rules flow three ways — `ipe lint` (CLI), the LSP (as diagnostics), and CI
 //! (a non-zero exit on a surviving denied finding).
 //!
@@ -40,7 +40,7 @@ pub use config_file::{
     LintConfigLoadError, WorkspaceReadError, lint_config_dir, load_lint_config, read_workspace_file,
 };
 pub use directive::DirectiveError;
-pub use finding::{Finding, Fix, Severity, SigFix};
+pub use finding::{Finding, Fix, Severity};
 pub use registry::{Fixability, RULES, RuleInfo, is_known, lookup};
 pub use render::{LineRole, render_finding, render_finding_lines};
 pub use rules::unused_imports::RULE as UNUSED_IMPORTS;
@@ -213,585 +213,6 @@ fn malformed_suppression(module: &[String], refused: &RefusedDirective) -> Findi
         message: refused.error.message(),
         help: vec![refused.error.help().to_owned()],
         fix: None,
-        sig_fix: None,
-    }
-}
-
-/// A manual-review span emitted by `apply_sig_fixes` when a call site cannot be
-/// automatically rewritten by the change-signature engine.
-#[derive(Clone, Debug)]
-pub struct ManualReviewReport {
-    /// Module path of the file containing the call site.
-    pub module: Vec<String>,
-    /// The rule that flagged the definition.
-    pub rule: &'static str,
-    /// The unqualified name of the symbol whose caller needs manual attention.
-    pub symbol_name: String,
-    /// A human-readable reason the engine declined to rewrite this call site.
-    pub reason: String,
-}
-
-/// The result of [`apply_sig_fixes`]: per-module rewritten sources, counts, and
-/// any call sites the engine could not mechanically transform.
-#[derive(Clone, Debug, Default)]
-pub struct SigFixOutcome {
-    /// Module path → rewritten source, for modules where at least one edit
-    /// landed.
-    pub rewritten: BTreeMap<Vec<String>, String>,
-    /// The total number of call-site edits applied across all modules.
-    pub applied: usize,
-    /// Call sites the engine could not mechanically rewrite — reported to the
-    /// user, never silently skipped.
-    pub manual_reviews: Vec<ManualReviewReport>,
-}
-
-/// One sig-fix intent extracted from a lint finding, referencing data owned by
-/// the [`LintReport`]. Kept at module scope so it can precede any statements in
-/// [`apply_sig_fixes`].
-struct Intent<'a> {
-    rule: &'static str,
-    symbol_name: &'a str,
-    symbol_module_str: &'a [String],
-    sig_fix: &'a crate::finding::SigFix,
-}
-
-/// A parse-and-canonicalised module, paired with the interner used to build it.
-/// Kept at module scope so it can precede any statements in [`apply_sig_fixes`].
-struct CanonModule {
-    module_str: Vec<String>,
-    canon: ipe_canon::ast::Module,
-    interner: Interner,
-}
-
-/// Apply every [`SigFix`] a lint run over `modules` produces.
-///
-/// For each finding that carries a [`SigFix`], this function:
-///
-/// 1. Parses and canonicalises every module to obtain the resolved
-///    call graph.
-/// 2. Walks each canonical module's expression tree to collect all
-///    `Call` nodes whose callee resolves to the flagged symbol.
-/// 3. Calls [`ipe_canon::sig_delta::apply_sig_delta`] on each such
-///    call node to compute the source edits.
-/// 4. Applies the edits to the source text in descending byte order
-///    (the same overlap-safe strategy as [`apply_module_fixes`]).
-///
-/// Call sites that the engine cannot mechanically rewrite are collected in
-/// [`SigFixOutcome::manual_reviews`] and never silently applied (fail-closed).
-///
-/// Only findings from enabled (non-`Allow`), non-suppressed rules with a
-/// `sig_fix` are processed. The outer single-module [`Fix`] path is not
-/// re-run here; callers combine [`apply_fixes`] and [`apply_sig_fixes`] as
-/// needed.
-#[must_use]
-#[allow(clippy::too_many_lines)]
-pub fn apply_sig_fixes(modules: &[SourceModule], config: &LintConfig) -> SigFixOutcome {
-    use ipe_canon::ast::Def;
-
-    let Ok(report) = run(modules, config, &crate::NeverCancel);
-
-    // Collect sig-fix intents: one entry per (rule, symbol_module, symbol_name, delta).
-    // Multiple findings may target the same symbol (e.g. two adjacent-bools runs on
-    // different exported functions); collect them all.
-    let intents: Vec<Intent<'_>> = report
-        .findings
-        .iter()
-        .filter_map(|f| {
-            f.sig_fix.as_ref().map(|sf| Intent {
-                rule: f.rule,
-                symbol_name: &sf.symbol_name,
-                symbol_module_str: &sf.symbol_module,
-                sig_fix: sf,
-            })
-        })
-        .collect();
-
-    if intents.is_empty() {
-        return SigFixOutcome::default();
-    }
-
-    // Build a source map for fast lookup.
-    let source_by_module: BTreeMap<&[String], &str> = modules
-        .iter()
-        .map(|m| (m.module.as_slice(), m.source.as_str()))
-        .collect();
-
-    // Parse + canonicalize each module. Modules that fail to parse or
-    // canonicalize are skipped (the compiler surfaces those errors; the linter
-    // only reasons over valid code).
-    let mut canon_modules: Vec<CanonModule> = modules
-        .iter()
-        .filter_map(|m| {
-            let mut interner = Interner::new();
-            let parsed = ipe_parse::parse_module(&m.source, &mut interner).ok()?;
-            let canon = ipe_canon::canonicalise(&parsed, &mut interner).ok()?;
-            Some(CanonModule {
-                module_str: m.module.clone(),
-                canon,
-                interner,
-            })
-        })
-        .collect();
-
-    // For each intent, walk every canon module's expressions and collect
-    // Call nodes whose callee is VarTopLevel pointing at the symbol.
-    let mut edits_by_module: BTreeMap<Vec<String>, Vec<ipe_canon::rename::Edit>> = BTreeMap::new();
-    let mut manual_reviews: Vec<ManualReviewReport> = Vec::new();
-
-    for intent in &intents {
-        for cm in &mut canon_modules {
-            // Intern the target symbol's module path + name in THIS module's
-            // interner so we can compare against VarTopLevel nodes.
-            let target_module_syms: Vec<ipe_intern::Symbol> = intent
-                .symbol_module_str
-                .iter()
-                .filter_map(|seg| cm.interner.intern(seg).ok())
-                .collect();
-            let Some(target_name_sym) = cm.interner.intern(intent.symbol_name).ok() else {
-                continue;
-            };
-
-            // Skip if the interned path length doesn't match — the symbol
-            // cannot resolve in this module.
-            if target_module_syms.len() != intent.symbol_module_str.len() {
-                continue;
-            }
-
-            let source = source_by_module
-                .get(cm.module_str.as_slice())
-                .copied()
-                .unwrap_or("");
-
-            // Build the containing-module path as symbols in the same interner.
-            let file_syms: Vec<ipe_intern::Symbol> = cm
-                .module_str
-                .iter()
-                .filter_map(|seg| cm.interner.intern(seg).ok())
-                .collect();
-
-            // Walk all defs in this module to find Call nodes targeting the
-            // symbol.
-            for def in &cm.canon.defs {
-                let body = match def {
-                    Def::Untyped { body, .. } | Def::Typed { body, .. } => body,
-                };
-                collect_call_edits(
-                    body,
-                    source,
-                    &file_syms,
-                    &target_module_syms,
-                    target_name_sym,
-                    &intent.sig_fix.delta,
-                    intent.rule,
-                    intent.symbol_name,
-                    &cm.module_str,
-                    &mut edits_by_module,
-                    &mut manual_reviews,
-                );
-            }
-        }
-    }
-
-    // Apply collected edits per module.
-    let mut rewritten: BTreeMap<Vec<String>, String> = BTreeMap::new();
-    let mut applied = 0usize;
-    for (module_path, edits) in &edits_by_module {
-        let source = match source_by_module.get(module_path.as_slice()) {
-            Some(s) => *s,
-            None => continue,
-        };
-        let lint_fixes: Vec<Fix> = edits
-            .iter()
-            .map(|e| Fix {
-                describe: "call-site rewrite from sig-fix".to_owned(),
-                span: e.span,
-                replacement: e.replacement.clone(),
-            })
-            .collect();
-        let (text, n) = apply_module_fixes(source, &lint_fixes);
-        if n > 0 {
-            rewritten.insert(module_path.clone(), text);
-            applied += n;
-        }
-    }
-
-    SigFixOutcome {
-        rewritten,
-        applied,
-        manual_reviews,
-    }
-}
-
-/// Walk `expr` recursively; for every `Call` node whose callee is
-/// `VarTopLevel { module: target_module, name: target_name }`, apply `delta`
-/// via [`apply_sig_delta`] and push the resulting edits (or a manual-review
-/// report) into the output collections.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn collect_call_edits(
-    expr: &ipe_canon::ast::Expr,
-    source: &str,
-    file_syms: &[ipe_intern::Symbol],
-    target_module: &[ipe_intern::Symbol],
-    target_name: ipe_intern::Symbol,
-    delta: &ipe_canon::sig_delta::ShapeDelta,
-    rule: &'static str,
-    symbol_name: &str,
-    module_str: &[String],
-    edits_by_module: &mut BTreeMap<Vec<String>, Vec<ipe_canon::rename::Edit>>,
-    manual_reviews: &mut Vec<ManualReviewReport>,
-) {
-    use ipe_canon::ast::Expr_;
-    use ipe_canon::sig_delta::{ApplyOutcome, apply_sig_delta};
-
-    match &expr.value {
-        Expr_::Call(callee, args) => {
-            // Check whether the callee resolves to our target symbol.
-            let is_target = matches!(
-                &callee.value,
-                Expr_::VarTopLevel { module, name }
-                    if module.as_slice() == target_module && *name == target_name
-            );
-            if is_target {
-                match apply_sig_delta(source, file_syms, expr, delta) {
-                    ApplyOutcome::Edits(edit_set) => {
-                        edits_by_module
-                            .entry(module_str.to_vec())
-                            .or_default()
-                            .extend(edit_set.edits);
-                    }
-                    ApplyOutcome::ManualReview(mr) => {
-                        manual_reviews.push(ManualReviewReport {
-                            module: module_str.to_vec(),
-                            rule,
-                            symbol_name: symbol_name.to_owned(),
-                            reason: mr.reason,
-                        });
-                    }
-                }
-            }
-            // Always recurse into callee and args — a call may appear inside
-            // another call's argument position.
-            collect_call_edits(
-                callee,
-                source,
-                file_syms,
-                target_module,
-                target_name,
-                delta,
-                rule,
-                symbol_name,
-                module_str,
-                edits_by_module,
-                manual_reviews,
-            );
-            for arg in args {
-                collect_call_edits(
-                    arg,
-                    source,
-                    file_syms,
-                    target_module,
-                    target_name,
-                    delta,
-                    rule,
-                    symbol_name,
-                    module_str,
-                    edits_by_module,
-                    manual_reviews,
-                );
-            }
-        }
-
-        Expr_::VarTopLevel { .. }
-        | Expr_::VarLocal(_)
-        | Expr_::VarKernel { .. }
-        | Expr_::VarCtor { .. }
-        | Expr_::Int(_)
-        | Expr_::Float(_)
-        | Expr_::Str(_)
-        | Expr_::Char(_)
-        | Expr_::CustomElementCtor(_)
-        | Expr_::Unit => {}
-
-        Expr_::ForeignCall { args, .. } => {
-            for a in args {
-                collect_call_edits(
-                    a,
-                    source,
-                    file_syms,
-                    target_module,
-                    target_name,
-                    delta,
-                    rule,
-                    symbol_name,
-                    module_str,
-                    edits_by_module,
-                    manual_reviews,
-                );
-            }
-        }
-
-        Expr_::Lambda(_, body) => {
-            collect_call_edits(
-                body,
-                source,
-                file_syms,
-                target_module,
-                target_name,
-                delta,
-                rule,
-                symbol_name,
-                module_str,
-                edits_by_module,
-                manual_reviews,
-            );
-        }
-
-        Expr_::Case(scrutinee, branches) => {
-            collect_call_edits(
-                scrutinee,
-                source,
-                file_syms,
-                target_module,
-                target_name,
-                delta,
-                rule,
-                symbol_name,
-                module_str,
-                edits_by_module,
-                manual_reviews,
-            );
-            for branch in branches {
-                collect_call_edits(
-                    &branch.body,
-                    source,
-                    file_syms,
-                    target_module,
-                    target_name,
-                    delta,
-                    rule,
-                    symbol_name,
-                    module_str,
-                    edits_by_module,
-                    manual_reviews,
-                );
-            }
-        }
-
-        Expr_::Let(bindings, body) => {
-            for binding in bindings {
-                collect_call_edits(
-                    &binding.body,
-                    source,
-                    file_syms,
-                    target_module,
-                    target_name,
-                    delta,
-                    rule,
-                    symbol_name,
-                    module_str,
-                    edits_by_module,
-                    manual_reviews,
-                );
-            }
-            collect_call_edits(
-                body,
-                source,
-                file_syms,
-                target_module,
-                target_name,
-                delta,
-                rule,
-                symbol_name,
-                module_str,
-                edits_by_module,
-                manual_reviews,
-            );
-        }
-
-        Expr_::If(branches, else_) => {
-            for (cond, then_) in branches {
-                collect_call_edits(
-                    cond,
-                    source,
-                    file_syms,
-                    target_module,
-                    target_name,
-                    delta,
-                    rule,
-                    symbol_name,
-                    module_str,
-                    edits_by_module,
-                    manual_reviews,
-                );
-                collect_call_edits(
-                    then_,
-                    source,
-                    file_syms,
-                    target_module,
-                    target_name,
-                    delta,
-                    rule,
-                    symbol_name,
-                    module_str,
-                    edits_by_module,
-                    manual_reviews,
-                );
-            }
-            collect_call_edits(
-                else_,
-                source,
-                file_syms,
-                target_module,
-                target_name,
-                delta,
-                rule,
-                symbol_name,
-                module_str,
-                edits_by_module,
-                manual_reviews,
-            );
-        }
-
-        Expr_::Binop { lhs, rhs, .. } => {
-            collect_call_edits(
-                lhs,
-                source,
-                file_syms,
-                target_module,
-                target_name,
-                delta,
-                rule,
-                symbol_name,
-                module_str,
-                edits_by_module,
-                manual_reviews,
-            );
-            collect_call_edits(
-                rhs,
-                source,
-                file_syms,
-                target_module,
-                target_name,
-                delta,
-                rule,
-                symbol_name,
-                module_str,
-                edits_by_module,
-                manual_reviews,
-            );
-        }
-
-        Expr_::Tuple(elems) | Expr_::List(elems) => {
-            for e in elems {
-                collect_call_edits(
-                    e,
-                    source,
-                    file_syms,
-                    target_module,
-                    target_name,
-                    delta,
-                    rule,
-                    symbol_name,
-                    module_str,
-                    edits_by_module,
-                    manual_reviews,
-                );
-            }
-        }
-
-        Expr_::Cons(h, t) => {
-            collect_call_edits(
-                h,
-                source,
-                file_syms,
-                target_module,
-                target_name,
-                delta,
-                rule,
-                symbol_name,
-                module_str,
-                edits_by_module,
-                manual_reviews,
-            );
-            collect_call_edits(
-                t,
-                source,
-                file_syms,
-                target_module,
-                target_name,
-                delta,
-                rule,
-                symbol_name,
-                module_str,
-                edits_by_module,
-                manual_reviews,
-            );
-        }
-
-        Expr_::Record(fields) => {
-            for (_, v) in fields {
-                collect_call_edits(
-                    v,
-                    source,
-                    file_syms,
-                    target_module,
-                    target_name,
-                    delta,
-                    rule,
-                    symbol_name,
-                    module_str,
-                    edits_by_module,
-                    manual_reviews,
-                );
-            }
-        }
-
-        Expr_::Access(rec, _) => {
-            collect_call_edits(
-                rec,
-                source,
-                file_syms,
-                target_module,
-                target_name,
-                delta,
-                rule,
-                symbol_name,
-                module_str,
-                edits_by_module,
-                manual_reviews,
-            );
-        }
-
-        Expr_::Update(base, fields) => {
-            collect_call_edits(
-                base,
-                source,
-                file_syms,
-                target_module,
-                target_name,
-                delta,
-                rule,
-                symbol_name,
-                module_str,
-                edits_by_module,
-                manual_reviews,
-            );
-            for (_, v) in fields {
-                collect_call_edits(
-                    v,
-                    source,
-                    file_syms,
-                    target_module,
-                    target_name,
-                    delta,
-                    rule,
-                    symbol_name,
-                    module_str,
-                    edits_by_module,
-                    manual_reviews,
-                );
-            }
-        }
     }
 }
 
@@ -801,10 +222,14 @@ fn collect_call_edits(
 /// Only fixes from enabled (non-`Allow`), non-suppressed findings are applied.
 /// Fixes within one module are applied in reverse source order so an earlier
 /// edit never shifts a later edit's byte offsets; overlapping fixes are resolved
-/// by keeping the earliest and skipping any that overlaps an already-applied one,
-/// so the result is always well-formed. Re-running `run` over the rewritten
-/// source reports strictly fewer findings (idempotence), because every fix is
-/// semantics-preserving and removes the finding that produced it.
+/// by keeping the earliest and skipping any that overlaps an already-applied one.
+/// Re-running `run` over the rewritten source reports strictly fewer findings
+/// (idempotence), because every fix is semantics-preserving and removes the
+/// finding that produced it.
+///
+/// Each rewritten module is re-parsed before it is returned: a module whose
+/// rewrite no longer parses keeps none of its fixes and is listed in
+/// [`FixOutcome::withheld`] instead, so `--fix` never writes a module it broke.
 #[must_use]
 pub fn apply_fixes(modules: &[SourceModule], config: &LintConfig) -> FixOutcome {
     let Ok(report) = run(modules, config, &crate::NeverCancel);
@@ -817,30 +242,64 @@ pub fn apply_fixes(modules: &[SourceModule], config: &LintConfig) -> FixOutcome 
                 .push(fix.clone());
         }
     }
+    apply_fix_set(modules, &edits_by_module)
+}
 
-    let mut rewritten: BTreeMap<Vec<String>, String> = BTreeMap::new();
-    let mut applied = 0usize;
+/// Apply `edits_by_module` to `modules`, withholding every fix of a module
+/// whose rewritten source no longer parses.
+fn apply_fix_set(
+    modules: &[SourceModule],
+    edits_by_module: &BTreeMap<Vec<String>, Vec<Fix>>,
+) -> FixOutcome {
+    let mut outcome = FixOutcome::default();
     for module in modules {
         let Some(fixes) = edits_by_module.get(&module.module) else {
             continue;
         };
         let (text, n) = apply_module_fixes(&module.source, fixes);
-        if n > 0 {
-            rewritten.insert(module.module.clone(), text);
-            applied += n;
+        if n == 0 {
+            continue;
         }
+        if let Err(diagnostic) = ipe_parse::parse_module(&text, &mut Interner::new()) {
+            outcome.withheld.push(FixWithheld {
+                module: module.module.clone(),
+                reason: WithheldReason::BreaksParse(diagnostic.code()),
+            });
+            continue;
+        }
+        outcome.rewritten.insert(module.module.clone(), text);
+        outcome.applied += n;
     }
-    FixOutcome { rewritten, applied }
+    outcome
 }
 
 /// The result of [`apply_fixes`]: the rewritten source for each module that
-/// changed, keyed by module path, and the total number of fixes applied.
+/// changed, keyed by module path, the total number of fixes applied, and every
+/// module whose fixes were withheld.
 #[derive(Clone, Debug, Default)]
 pub struct FixOutcome {
     /// Module path → its rewritten source, for modules that changed.
     pub rewritten: BTreeMap<Vec<String>, String>,
     /// The total number of fixes applied across all modules.
     pub applied: usize,
+    /// Modules none of whose fixes were applied, each with the reason.
+    pub withheld: Vec<FixWithheld>,
+}
+
+/// One module whose fixes [`apply_fixes`] withheld rather than write.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct FixWithheld {
+    /// The module's dotted path segments.
+    pub module: Vec<String>,
+    /// Why its fixes were withheld.
+    pub reason: WithheldReason,
+}
+
+/// Why [`apply_fixes`] withheld a module's fixes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WithheldReason {
+    /// The rewritten module no longer parses; the code is the parser's.
+    BreaksParse(ipe_diagnostics::Code),
 }
 
 /// Apply one module's fixes to its source, returning the rewritten text and the
@@ -1325,94 +784,122 @@ mod tests {
         );
     }
 
-    // ── --fix composition tests ───────────────────────────────────────────────
+    // ── --fix tests ───────────────────────────────────────────────────────────
 
-    /// When both a local fix (prefer-pipeline) and a sig-fix (prim-param) fire
-    /// on the same module, applying `--fix` must compose them: the sig-fix must
-    /// land on top of the locally-rewritten source, not overwrite it.
-    ///
-    /// This is the structural test for the item-4 regression: previously
-    /// `apply_sig_fixes` ran on the *original* source and its result overwrote
-    /// the local fix when merged, so the pipeline rewrite was lost.
+    /// A rule whose remedy changes a signature is `NotFixable`, and none of its
+    /// findings carries a fix: each one of those rules fires on the fixtures
+    /// below and every finding it yields is advisory.
     #[test]
-    fn fix_passes_compose_when_both_fire_on_same_module() {
-        // `listen` triggers prim-param (bare `Int` port param).
-        // `main` triggers prefer-pipeline (nested call).
-        // Both fixes apply to the same "Main" module.
-        let src = concat!(
-            "module Main exposing (listen)\n\n",
-            "listen : Int -> String\n",
-            "listen port =\n",
-            "    String.concat (List.map fmt (List.filter live records))\n",
-        );
-        let local_outcome = apply_fixes(&[module(src)], &LintConfig::default());
-        // Build the post-local module list (as apply_and_report now does).
-        let main_key = vec!["Main".to_owned()];
-        let modules_after_local: Vec<SourceModule> =
-            local_outcome.rewritten.get(&main_key).map_or_else(
-                || vec![module(src)],
-                |rewritten| {
-                    vec![SourceModule {
-                        module: main_key.clone(),
-                        source: rewritten.clone(),
-                    }]
-                },
+    fn not_fixable_rules_never_carry_a_fix() {
+        let main = SourceModule {
+            module: vec!["Main".to_owned()],
+            source: "module Main exposing (listen, render, encode, pack, raw)\n\
+                     \n\
+                     listen : Int -> String\n\
+                     listen port =\n\
+                     \x20   \"ok\"\n\
+                     \n\
+                     render : Bool -> Bool -> String\n\
+                     render a b =\n\
+                     \x20   \"x\"\n\
+                     \n\
+                     encode : Bytes -> String\n\
+                     encode data =\n\
+                     \x20   \"ok\"\n\
+                     \n\
+                     pack : Bytes -> String\n\
+                     pack data =\n\
+                     \x20   \"ok\"\n\
+                     \n\
+                     raw : String -> String\n\
+                     raw data =\n\
+                     \x20   \"ok\"\n"
+                .to_owned(),
+        };
+        let mut modules = Vec::from(cross_linted_modules());
+        modules.push(main);
+        let Ok(report) = run(&modules, &LintConfig::default(), &NeverCancel);
+        for rule in [
+            "prim-param",
+            "adjacent-bools",
+            "wrapper-consistency",
+            "wrapper-consistency-cross",
+        ] {
+            assert!(
+                matches!(
+                    lookup(rule).map(|info| info.fixability),
+                    Some(Fixability::NotFixable(_))
+                ),
+                "`{rule}` must be NotFixable"
             );
-        let sig_outcome = apply_sig_fixes(&modules_after_local, &LintConfig::default());
-        // The local fix rewrites the pipeline; the sig-fix rewrites the call
-        // site. Both must be present in the final composed text.
-        let local_text = local_outcome
-            .rewritten
-            .get(&main_key)
-            .cloned()
-            .unwrap_or_else(|| src.to_owned());
-        let final_text = sig_outcome
-            .rewritten
-            .get(&main_key)
-            .cloned()
-            .unwrap_or_else(|| local_text.clone());
-        // The pipeline rewrite must survive.
+            assert!(
+                report.findings.iter().any(|f| f.rule == rule),
+                "`{rule}` must fire on its fixture, got: {:?}",
+                report.findings
+            );
+        }
+        for finding in &report.findings {
+            if matches!(
+                lookup(finding.rule).map(|info| info.fixability),
+                Some(Fixability::NotFixable(_))
+            ) {
+                assert!(
+                    finding.fix.is_none(),
+                    "a NotFixable rule's finding carried a fix: {finding:?}"
+                );
+            }
+        }
+    }
+
+    /// A fix whose rewrite no longer parses is withheld: the module is not
+    /// rewritten, nothing is counted, and the module is named with the reason.
+    #[test]
+    fn a_fix_that_breaks_the_parse_is_withheld() {
+        let source = "module Main exposing (x)\n\nx : Int\nx =\n    1\n";
+        let at = u32::try_from(source.len() - 2).unwrap_or(0);
+        let modules = [module(source)];
+        let breaking = Fix {
+            describe: "open a parenthesis it never closes".to_owned(),
+            span: ipe_diagnostics::Span::new(at, at + 1),
+            replacement: "(1".to_owned(),
+        };
+        let edits = BTreeMap::from([(vec!["Main".to_owned()], vec![breaking])]);
+        let outcome = apply_fix_set(&modules, &edits);
+        assert!(outcome.rewritten.is_empty(), "{:?}", outcome.rewritten);
+        assert_eq!(outcome.applied, 0);
+        assert_eq!(outcome.withheld.len(), 1, "{:?}", outcome.withheld);
         assert!(
-            final_text.contains("|>"),
-            "pipeline rewrite must survive sig-fix composition, got:\n{final_text}"
+            outcome
+                .withheld
+                .iter()
+                .all(|w| w.module == ["Main"] && matches!(w.reason, WithheldReason::BreaksParse(_))),
+            "{:?}",
+            outcome.withheld
         );
     }
 
-    // ── sig-fix tests ─────────────────────────────────────────────────────────
-
-    /// A `prim-param` finding carries a `SigFix` naming the symbol and a
-    /// `WrapPrimitive` delta.
+    /// The same fix set minus the breaking edit is applied: the guard withholds
+    /// only a module whose rewrite fails to parse.
     #[test]
-    fn prim_param_finding_carries_sig_fix() {
-        // `listen` exposes a bare `Int` param named `port` → triggers prim-param.
-        // (Using a dedicated function to avoid `url` hint firing first.)
-        let src = "module Main exposing (listen)\n\
-                   \n\
-                   listen : Int -> String\n\
-                   listen port =\n\
-                   \x20   \"ok\"\n";
-        let Ok(report) = run(&[module(src)], &LintConfig::default(), &crate::NeverCancel);
-        let finding = report
-            .findings
-            .iter()
-            .find(|f| f.rule == "prim-param")
-            .expect("expected a prim-param finding");
-        assert!(
-            finding.sig_fix.is_some(),
-            "prim-param finding must carry a sig_fix, got none"
-        );
-        let sf = finding.sig_fix.as_ref().expect("just checked");
-        assert_eq!(sf.symbol_name, "listen");
-        assert_eq!(sf.symbol_module, vec!["Main"]);
-        // `port` matches the `port` name-hint → WrapPrimitive with `fromInt`.
-        assert!(
-            matches!(
-                &sf.delta,
-                ipe_canon::sig_delta::ShapeDelta::WrapPrimitive { ctor_name, .. }
-                    if ctor_name == "fromInt"
-            ),
-            "expected WrapPrimitive with fromInt ctor, got {:?}",
-            sf.delta
+    fn a_fix_that_keeps_the_parse_is_applied() {
+        let source = "module Main exposing (x)\n\nx : Int\nx =\n    1\n";
+        let at = u32::try_from(source.len() - 2).unwrap_or(0);
+        let modules = [module(source)];
+        let keeping = Fix {
+            describe: "parenthesise the literal".to_owned(),
+            span: ipe_diagnostics::Span::new(at, at + 1),
+            replacement: "(1)".to_owned(),
+        };
+        let edits = BTreeMap::from([(vec!["Main".to_owned()], vec![keeping])]);
+        let outcome = apply_fix_set(&modules, &edits);
+        assert_eq!(outcome.applied, 1);
+        assert!(outcome.withheld.is_empty(), "{:?}", outcome.withheld);
+        assert_eq!(
+            outcome
+                .rewritten
+                .get(["Main".to_owned()].as_slice())
+                .map(String::as_str),
+            Some("module Main exposing (x)\n\nx : Int\nx =\n    (1)\n")
         );
     }
 
@@ -1440,204 +927,6 @@ mod tests {
                 .iter()
                 .filter(|f| f.rule == "prim-param")
                 .collect::<Vec<_>>()
-        );
-    }
-
-    /// An `adjacent-bools` finding carries a `SigFix` with a
-    /// `GroupAdjacentBoolsIntoRecord` delta.
-    #[test]
-    fn adjacent_bools_finding_carries_sig_fix() {
-        let src = "module Main exposing (render)\n\
-                   \n\
-                   render : Bool -> Bool -> String\n\
-                   render a b =\n\
-                   \x20   \"x\"\n";
-        let Ok(report) = run(&[module(src)], &LintConfig::default(), &crate::NeverCancel);
-        let finding = report
-            .findings
-            .iter()
-            .find(|f| f.rule == "adjacent-bools")
-            .expect("expected adjacent-bools finding");
-        assert!(
-            finding.sig_fix.is_some(),
-            "adjacent-bools must carry a sig_fix"
-        );
-        let sf = finding.sig_fix.as_ref().expect("just checked");
-        assert!(
-            matches!(
-                &sf.delta,
-                ipe_canon::sig_delta::ShapeDelta::GroupAdjacentBoolsIntoRecord { .. }
-            ),
-            "expected GroupAdjacentBoolsIntoRecord delta"
-        );
-    }
-
-    /// `apply_sig_fixes` rewrites a call site in the SAME module (single-module
-    /// project). The function `render` is exported with two adjacent `Bool`
-    /// params; a caller in the same module passes two bool literals; `--fix`
-    /// groups them into a record.
-    ///
-    /// Same-module top-level calls resolve as `VarTopLevel` after
-    /// canonicalisation, so the change-signature engine can rewrite them.
-    #[test]
-    fn apply_sig_fixes_same_module_rewrites_call_site() {
-        let src = "module Main exposing (render)\n\
-                   \n\
-                   render : Bool -> Bool -> String\n\
-                   render a b =\n\
-                   \x20   \"x\"\n\
-                   \n\
-                   main =\n\
-                   \x20   render True False\n";
-        let outcome = apply_sig_fixes(&[module(src)], &LintConfig::default());
-        // The same-module top-level call resolves as VarTopLevel — the engine
-        // rewrites it.
-        assert_eq!(
-            outcome.applied, 1,
-            "one call-site edit expected; got {}",
-            outcome.applied
-        );
-        let rewritten = outcome
-            .rewritten
-            .get(&vec!["Main".to_owned()])
-            .expect("Main was rewritten");
-        assert!(
-            rewritten.contains("{ a =") || rewritten.contains("{ b ="),
-            "rewritten source must contain the record literal, got:\n{rewritten}"
-        );
-        assert!(
-            outcome.manual_reviews.is_empty(),
-            "no manual reviews expected for a literal-bool call"
-        );
-    }
-
-    // ── wrapper-consistency sig-fix tests ────────────────────────────────────
-
-    /// A `wrapper-consistency` finding carries a `SigFix` with a `WrapPrimitive`
-    /// delta naming the newtype wrapper as the constructor.
-    ///
-    /// Fixture: three exported functions with a `data` parameter. Two wrap it
-    /// as `Bytes` (a stdlib nullary builtin); one leaves it bare as `String`.
-    /// The lint fires on the bare one and the `SigFix` names `Bytes` as the
-    /// constructor to apply at call sites.
-    #[test]
-    fn wrapper_consistency_finding_carries_sig_fix() {
-        let src = "module Main exposing (encode, pack, raw)\n\
-                   \n\
-                   encode : Bytes -> String\n\
-                   encode data =\n\
-                   \x20   \"ok\"\n\
-                   \n\
-                   pack : Bytes -> String\n\
-                   pack data =\n\
-                   \x20   \"ok\"\n\
-                   \n\
-                   raw : String -> String\n\
-                   raw data =\n\
-                   \x20   \"ok\"\n";
-        let Ok(report) = run(&[module(src)], &LintConfig::default(), &crate::NeverCancel);
-        let finding = report
-            .findings
-            .iter()
-            .find(|f| f.rule == "wrapper-consistency")
-            .expect("expected a wrapper-consistency finding");
-        assert!(
-            finding.sig_fix.is_some(),
-            "wrapper-consistency finding must carry a sig_fix"
-        );
-        let sf = finding.sig_fix.as_ref().expect("just checked");
-        assert_eq!(sf.symbol_name, "raw");
-        assert!(
-            matches!(
-                &sf.delta,
-                ipe_canon::sig_delta::ShapeDelta::WrapPrimitive { ctor_name, .. }
-                    if ctor_name == "Bytes"
-            ),
-            "expected WrapPrimitive with Bytes ctor, got {:?}",
-            sf.delta
-        );
-    }
-
-    /// `apply_sig_fixes` rewrites a call site of the bare-param function.
-    ///
-    /// Uses stdlib-only types (`Bytes`, `String`) so the fixture canonicalises
-    /// without needing any imports or user type declarations.
-    #[test]
-    fn apply_sig_fixes_wrapper_consistency_rewrites_call_site() {
-        let src = "module Main exposing (encode, pack, raw)\n\
-                   \n\
-                   encode : Bytes -> String\n\
-                   encode data =\n\
-                   \x20   \"ok\"\n\
-                   \n\
-                   pack : Bytes -> String\n\
-                   pack data =\n\
-                   \x20   \"ok\"\n\
-                   \n\
-                   raw : String -> String\n\
-                   raw data =\n\
-                   \x20   \"ok\"\n\
-                   \n\
-                   main =\n\
-                   \x20   raw \"hello\"\n";
-        let outcome = apply_sig_fixes(&[module(src)], &LintConfig::default());
-        assert_eq!(
-            outcome.applied, 1,
-            "one call-site edit expected; got {}",
-            outcome.applied
-        );
-        let rewritten = outcome
-            .rewritten
-            .get(&vec!["Main".to_owned()])
-            .expect("Main was rewritten");
-        assert!(
-            rewritten.contains("(Bytes \"hello\")"),
-            "rewritten source must wrap arg with Bytes, got:\n{rewritten}"
-        );
-        assert!(
-            outcome.manual_reviews.is_empty(),
-            "no manual reviews expected for a literal-string call"
-        );
-    }
-
-    /// A lambda argument at the bare-param call site → `ManualReview`, not applied.
-    #[test]
-    fn apply_sig_fixes_wrapper_consistency_lambda_arg_is_manual_review() {
-        let src = "module Main exposing (encode, pack, raw)\n\
-                   \n\
-                   encode : Bytes -> String\n\
-                   encode data =\n\
-                   \x20   \"ok\"\n\
-                   \n\
-                   pack : Bytes -> String\n\
-                   pack data =\n\
-                   \x20   \"ok\"\n\
-                   \n\
-                   raw : String -> String\n\
-                   raw data =\n\
-                   \x20   \"ok\"\n\
-                   \n\
-                   main =\n\
-                   \x20   raw (\\x -> x)\n";
-        let outcome = apply_sig_fixes(&[module(src)], &LintConfig::default());
-        assert_eq!(
-            outcome.applied, 0,
-            "lambda arg must not be applied; expected 0 edits, got {}",
-            outcome.applied
-        );
-        assert!(
-            !outcome.manual_reviews.is_empty(),
-            "lambda arg must produce a manual-review report"
-        );
-        let mr = outcome
-            .manual_reviews
-            .first()
-            .expect("just checked non-empty");
-        assert_eq!(mr.rule, "wrapper-consistency");
-        assert!(
-            mr.reason.contains("lambda") || mr.reason.contains("complex"),
-            "manual-review reason must mention the opaque shape, got: {}",
-            mr.reason
         );
     }
 
@@ -2146,47 +1435,6 @@ mod tests {
             report.findings.iter().any(|f| f.rule == "prim-param"),
             "bare `payload : String` param must be flagged, got {:?}",
             report.findings
-        );
-    }
-
-    /// A `ManualReview` call site (lambda argument) in the SAME module is NOT
-    /// applied; it appears in `manual_reviews` instead.
-    ///
-    /// Within a single module, top-level calls resolve as `VarTopLevel` after
-    /// canonicalisation, so the change-signature engine sees the call. A lambda
-    /// argument is structurally opaque and triggers the fail-closed path.
-    #[test]
-    fn apply_sig_fixes_lambda_arg_is_manual_review() {
-        // `render` has two adjacent `Bool` params → adjacent-bools sig_fix.
-        // The `main` binding calls `render` with a lambda as one arg → opaque.
-        let src = "module Main exposing (render)\n\
-                   \n\
-                   render : Bool -> Bool -> String\n\
-                   render a b =\n\
-                   \x20   \"x\"\n\
-                   \n\
-                   main =\n\
-                   \x20   render (\\x -> x) False\n";
-        let outcome = apply_sig_fixes(&[module(src)], &LintConfig::default());
-        // The lambda arg is opaque → ManualReview, not applied.
-        assert_eq!(
-            outcome.applied, 0,
-            "lambda arg must not be applied; expected 0 edits, got {}",
-            outcome.applied
-        );
-        assert!(
-            !outcome.manual_reviews.is_empty(),
-            "lambda arg must produce a manual-review report"
-        );
-        let mr = outcome
-            .manual_reviews
-            .first()
-            .expect("just checked non-empty");
-        assert_eq!(mr.rule, "adjacent-bools");
-        assert!(
-            mr.reason.contains("lambda") || mr.reason.contains("complex"),
-            "manual-review reason must mention the opaque shape, got: {}",
-            mr.reason
         );
     }
 

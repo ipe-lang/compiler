@@ -572,3 +572,62 @@ fn doc_miss_for_a_lint_rule_points_to_its_pages() -> TestResult {
     }
     Ok(())
 }
+
+/// A module whose `listen` and `render` fire `prim-param` and
+/// `adjacent-bools`, with a same-module caller of each and one fixable
+/// `prefer-pipeline` site over the `listen` call.
+const SERVER_MODULE: &str = "module Server exposing (listen, render, banner)\n\n\n\
+    listen : Int -> Int\nlisten port =\n    port\n\n\n\
+    render : Bool -> Bool -> Int\nrender a b =\n    if a then\n        1\n\n    else if b then\n        2\n\n    else\n        3\n\n\n\
+    twice : Int -> Int\ntwice n =\n    n\n\n\n\
+    banner : Int -> Int\nbanner n =\n    twice (twice (listen n))\n\n\n\
+    summary : Int\nsummary =\n    render True False\n";
+
+/// The program calling `Server` from another module.
+const SERVER_MAIN: &str = "module Main exposing (main)\n\n\
+    import Ipe.Io as Io\nimport Ipe.String as String\nimport Server\n\n\n\
+    main : Task ()\nmain =\n    Io.println (String.fromInt (Server.banner 8080 + Server.render True False))\n";
+
+/// `lint --fix` writes only local rewrites, so the project it leaves still
+/// type-checks: the `prim-param` and `adjacent-bools` findings are advisory,
+/// their callers in every module stay as written, and the `prefer-pipeline`
+/// sites are rewritten.
+#[test]
+fn fix_leaves_the_project_type_checking() -> TestResult {
+    let dir = project(
+        "fix-type-checks",
+        &[("Server.ipe", SERVER_MODULE), ("Main.ipe", SERVER_MAIN)],
+    )?;
+    let (ok, stdout, stderr) = run_ipe_in(&dir, &["lint"])?;
+    for rule in ["prim-param", "adjacent-bools", "prefer-pipeline"] {
+        assert!(
+            stdout.contains(&format!("lint/{rule}")),
+            "`{rule}` fires on the fixture:\n{stdout}{stderr}"
+        );
+    }
+    assert!(ok, "a warn-only lint exits 0:\n{stdout}{stderr}");
+
+    let (ok, stdout, stderr) = run_ipe_in(&dir, &["lint", "--fix"])?;
+    assert!(ok, "a warn-only --fix exits 0:\n{stdout}{stderr}");
+    let server = std::fs::read_to_string(dir.join("src/Server.ipe"))?;
+    assert!(
+        server.contains("banner n =\n    n |> listen |> twice |> twice\n"),
+        "the pipeline site is rewritten, its `listen` argument untouched:\n{server}"
+    );
+    assert!(
+        server.contains("summary =\n    render True False\n"),
+        "the `adjacent-bools` caller is left as written:\n{server}"
+    );
+    let main = std::fs::read_to_string(dir.join("src/Main.ipe"))?;
+    assert!(
+        main.contains("Server.banner 8080 + Server.render True False"),
+        "the cross-module callers are left as written:\n{main}"
+    );
+
+    let (ok, stdout, stderr) = run_ipe_in(&dir, &["type-check"])?;
+    assert!(
+        ok,
+        "the project `lint --fix` leaves type-checks:\n{stdout}{stderr}\n{server}\n{main}"
+    );
+    Ok(())
+}

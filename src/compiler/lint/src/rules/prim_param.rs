@@ -9,14 +9,11 @@
 //! EXPORTED binding, matches a curated (name → newtype) pair AND the annotated
 //! type is the bare primitive that newtype wraps.
 //!
-//! When the delta is mechanically applicable, the finding carries a [`SigFix`]
-//! with a `WrapPrimitive` delta — `ipe lint --fix` threads the parse constructor
-//! at every call site. Call sites the engine cannot safely rewrite are reported
-//! as manual-review spans.
+//! The finding is advisory: the remedy changes an exported signature and makes
+//! every caller handle a fallible parse, a design decision no mechanical edit
+//! can make.
 
-use ipe_canon::sig_delta::ShapeDelta;
-
-use crate::finding::{Finding, SigFix};
+use crate::finding::Finding;
 use crate::rules::{self, Ctx};
 
 /// One curated correspondence: a parameter-name token, the bare primitive it
@@ -178,20 +175,7 @@ pub fn check(ctx: &Ctx) -> Vec<Finding> {
             for domain in DOMAINS {
                 if bare == domain.bare && head == Some(domain.name_hint) {
                     let name = ctx.text(value.value.name.value);
-                    // The parse constructor name is the unqualified part after
-                    // the dot, e.g. `Port.fromInt` → `Port`. This is the
-                    // constructor applied at each call site to wrap the arg.
-                    let ctor = domain.parse.split('.').next_back().unwrap_or(domain.parse);
-                    let sig_fix = SigFix {
-                        symbol_module: ctx.module.to_vec(),
-                        symbol_name: name.to_owned(),
-                        param_index: idx,
-                        delta: ShapeDelta::WrapPrimitive {
-                            arg_index: idx,
-                            ctor_name: ctor.to_owned(),
-                        },
-                    };
-                    findings.push(ctx.with_sig_fix(
+                    findings.push(ctx.advisory(
                         "prim-param",
                         ann.span,
                         format!(
@@ -205,10 +189,8 @@ pub fn check(ctx: &Ctx) -> Vec<Finding> {
                                  the edge with `{}`",
                                 domain.newtype, domain.parse
                             ),
-                            format!("`ipe lint --fix` wraps call-site arguments with `{ctor}`"),
                             "suppress: `-- ipe-lint: allow prim-param`".to_owned(),
                         ],
-                        sig_fix,
                     ));
                     break;
                 }
