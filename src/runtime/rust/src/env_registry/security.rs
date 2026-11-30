@@ -6,8 +6,8 @@
 //! posture.
 
 use super::{
-    ChoiceKey, DefaultValue, Doc, EnvEntry, Feature, FlagKey, Lifetime, ScopedFlagKey, SecretKey,
-    SecretSetting, Subsystem,
+    ChoiceKey, DefaultValue, Doc, EnvEntry, Feature, FlagKey, Lifetime, ScopedFlagKey, SecretDoc,
+    SecretKey, SecretSetting, Subsystem,
 };
 use crate::env_grammar::{Class, EnvFlag};
 
@@ -140,8 +140,7 @@ pub const CONSOLE_AUTH: ChoiceKey = ChoiceKey::new(
 /// The admin credential of the console and metrics surface.
 pub const ADMIN_TOKEN: SecretKey = SecretKey::new(
     "IPE_ADMIN_TOKEN",
-    Doc {
-        class: Class::Secret,
+    SecretDoc {
         feature: Feature::Web,
         lifetime: Lifetime::Startup,
         subsystem: Subsystem::Console,
@@ -157,8 +156,7 @@ pub const ADMIN_TOKEN: SecretKey = SecretKey::new(
 /// The deprecated alias of [`ADMIN_TOKEN`], last in the admin credential chain.
 pub const CONSOLE_TOKEN: SecretKey = SecretKey::new(
     "IPE_CONSOLE_TOKEN",
-    Doc {
-        class: Class::Secret,
+    SecretDoc {
         feature: Feature::Web,
         lifetime: Lifetime::Startup,
         subsystem: Subsystem::Console,
@@ -171,8 +169,7 @@ pub const CONSOLE_TOKEN: SecretKey = SecretKey::new(
 /// The metrics-scrape credential.
 pub const METRICS_TOKEN: SecretKey = SecretKey::new(
     "IPE_METRICS_TOKEN",
-    Doc {
-        class: Class::Secret,
+    SecretDoc {
         feature: Feature::Web,
         lifetime: Lifetime::Startup,
         subsystem: Subsystem::Console,
@@ -187,8 +184,7 @@ pub const METRICS_TOKEN: SecretKey = SecretKey::new(
 /// The credential the observability ingest gate checks.
 pub const INGEST_TOKEN: SecretKey = SecretKey::new(
     "IPE_INGEST_TOKEN",
-    Doc {
-        class: Class::Secret,
+    SecretDoc {
         feature: Feature::Web,
         lifetime: Lifetime::Startup,
         subsystem: Subsystem::Console,

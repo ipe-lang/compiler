@@ -1,8 +1,8 @@
 //! The `Ipe.Web` listener's port, session-count and session-store variables.
 
 use super::{
-    CeilingKey, ChoiceKey, DefaultValue, Doc, EnvEntry, Feature, Lifetime, PortKey, SecretKey,
-    Subsystem,
+    CeilingKey, ChoiceKey, DefaultValue, Doc, EnvEntry, Feature, Lifetime, PortKey, SecretDoc,
+    SecretKey, Subsystem,
 };
 use crate::env_grammar::Class;
 use crate::system::{EnvCeiling, ZeroCeiling};
@@ -102,8 +102,7 @@ pub const WEB_STORE_PATH: SecretKey = SecretKey::paired(
     "IPE_WEB_STORE_PATH",
     WEB_STORE,
     STORE_PATH_RULE,
-    Doc {
-        class: Class::Secret,
+    SecretDoc {
         feature: Feature::Web,
         lifetime: Lifetime::Startup,
         subsystem: Subsystem::Web,

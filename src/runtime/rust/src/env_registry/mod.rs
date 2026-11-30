@@ -151,6 +151,33 @@ pub struct Doc {
     pub purpose: &'static str,
 }
 
+/// What the reference says about a credential variable: a [`Doc`] whose class
+/// is [`Class::Secret`] by construction, so a credential key cannot be declared
+/// under a class that shows its value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SecretDoc {
+    /// Which feature reads it.
+    pub feature: Feature,
+    /// When it takes effect.
+    pub lifetime: Lifetime,
+    /// Where the reference groups it.
+    pub subsystem: Subsystem,
+    /// One paragraph on what it controls.
+    pub purpose: &'static str,
+}
+
+impl SecretDoc {
+    const fn doc(self) -> Doc {
+        Doc {
+            class: Class::Secret,
+            feature: self.feature,
+            lifetime: self.lifetime,
+            subsystem: self.subsystem,
+            purpose: self.purpose,
+        }
+    }
+}
+
 /// One registered variable: its name, its one accepted form, and its docs.
 ///
 /// Built only by a typed key's constructor, which fixes the grammar.
@@ -515,7 +542,24 @@ pub enum SecretSetting {
 
 /// A credential variable: any non-empty Unicode value, never shown.
 ///
-/// The key holds the variable's name, never its value; `Debug` shows the name only.
+/// The key holds the variable's name, never its value; `Debug` shows the name
+/// only. Its class is always [`Class::Secret`]: the constructors take a
+/// [`SecretDoc`], so a [`Doc`] naming another class does not type-check.
+///
+/// ```compile_fail,E0308
+/// use ipe_runtime_rust::env_grammar::Class;
+/// use ipe_runtime_rust::env_registry::{Doc, Feature, Lifetime, SecretKey, Subsystem};
+/// const SHOWN: SecretKey = SecretKey::new(
+///     "EXAMPLE_TOKEN",
+///     Doc {
+///         class: Class::Tunable,
+///         feature: Feature::Always,
+///         lifetime: Lifetime::Startup,
+///         subsystem: Subsystem::Runtime,
+///         purpose: "",
+///     },
+/// );
+/// ```
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SecretKey(EnvEntry);
 
@@ -528,12 +572,12 @@ impl std::fmt::Debug for SecretKey {
 impl SecretKey {
     /// A credential variable named `name`; unset, its role has no credential.
     #[must_use]
-    pub const fn new(name: &'static str, doc: Doc) -> Self {
+    pub const fn new(name: &'static str, doc: SecretDoc) -> Self {
         Self(EnvEntry {
             name,
             grammar: Grammar::Secret,
             default: DefaultValue::Text("unset"),
-            doc,
+            doc: doc.doc(),
         })
     }
 
@@ -542,7 +586,12 @@ impl SecretKey {
     /// The registry never refuses it alone: `rule` is the accepted form the
     /// parser reading both variables enforces.
     #[must_use]
-    pub const fn paired(name: &'static str, by: ChoiceKey, rule: &'static str, doc: Doc) -> Self {
+    pub const fn paired(
+        name: &'static str,
+        by: ChoiceKey,
+        rule: &'static str,
+        doc: SecretDoc,
+    ) -> Self {
         Self(EnvEntry {
             name,
             grammar: Grammar::Paired {
@@ -550,7 +599,7 @@ impl SecretKey {
                 rule,
             },
             default: DefaultValue::Text("unset"),
-            doc,
+            doc: doc.doc(),
         })
     }
 
