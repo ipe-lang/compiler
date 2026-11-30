@@ -1741,43 +1741,40 @@ impl BuiltinDocs {
             ipe_kernels::KernelHome::Module(home) => home.to_owned(),
         };
         let mut body = self.prose(&key).to_owned();
-        let (params, signature) = match self.union_of(row) {
-            Some(union) => {
-                let ctor = |c: &BuiltinCtor| {
-                    std::iter::once(c.name.to_owned())
-                        .chain(c.args.iter().cloned())
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                };
-                let ctors: Vec<String> = union.ctors.iter().map(ctor).collect();
-                if !body.is_empty() {
-                    body.push_str("\n\n");
-                }
-                let _ = write!(
-                    body,
-                    "```\ntype {}{}\n    = {}\n```",
-                    row.name(),
-                    union.params,
-                    ctors.join("\n    | ")
-                );
-                let signature = format!(
-                    "type {}{} = {}",
-                    row.name(),
-                    union.params,
-                    ctors.join(" | ")
-                );
-                (union.params.clone(), signature)
-            }
-            None => {
-                let params = match row.params() {
-                    ipe_kernels::TypeParams::Exact(n) => union_params(usize::from(n)),
-                    ipe_kernels::TypeParams::OptionalMessage => " msg".to_owned(),
-                    ipe_kernels::TypeParams::InferredCarrier => union_params(1),
-                };
-                let signature = format!("type {}{params}", row.name());
-                (params, signature)
-            }
+        let Some(union) = self.union_of(row) else {
+            let params = match row.params() {
+                ipe_kernels::TypeParams::Exact(n) => union_params(usize::from(n)),
+                ipe_kernels::TypeParams::OptionalMessage => " msg".to_owned(),
+                ipe_kernels::TypeParams::InferredCarrier => union_params(1),
+            };
+            return BuiltinPage {
+                heading: format!("type {key}{params}"),
+                signature: format!("type {}{params}", row.name()),
+                key,
+                module,
+                name: row.name().to_owned(),
+                body,
+            };
         };
+        let ctor = |c: &BuiltinCtor| {
+            std::iter::once(c.name.to_owned())
+                .chain(c.args.iter().cloned())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let ctors: Vec<String> = union.ctors.iter().map(ctor).collect();
+        if !body.is_empty() {
+            body.push_str("\n\n");
+        }
+        let _ = write!(
+            body,
+            "```\ntype {}{}\n    = {}\n```",
+            row.name(),
+            union.params,
+            ctors.join("\n    | ")
+        );
+        let params = &union.params;
+        let signature = format!("type {}{params} = {}", row.name(), ctors.join(" | "));
         BuiltinPage {
             heading: format!("type {key}{params}"),
             key,
@@ -1833,11 +1830,14 @@ fn builtin_union_docs() -> Result<BTreeMap<&'static str, BuiltinUnion>, CliError
             if params.is_none() {
                 let result = ty_to_doc(&scheme.result, &interner, &mut namer)
                     .map_err(builtin_table_error)?;
-                let param_names: Vec<String> = match &result {
-                    TyDoc::Con { args, .. } => args.iter().map(arg_signature).collect(),
-                    _ => Vec::new(),
-                };
-                params = Some(param_names.iter().map(|n| format!(" {n}")).collect());
+                let mut shown = String::new();
+                if let TyDoc::Con { args, .. } = &result {
+                    for arg in args {
+                        shown.push(' ');
+                        shown.push_str(&arg_signature(arg));
+                    }
+                }
+                params = Some(shown);
             }
             let mut args = Vec::new();
             for arg in &scheme.arg_tys {
@@ -1853,7 +1853,7 @@ fn builtin_union_docs() -> Result<BTreeMap<&'static str, BuiltinUnion>, CliError
                 });
             let doc = ty_to_doc(&function, &interner, &mut namer).map_err(builtin_table_error)?;
             ctors.push(BuiltinCtor {
-                name: *ctor,
+                name: ctor,
                 args,
                 signature: plain_signature(&doc),
             });

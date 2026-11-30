@@ -193,6 +193,7 @@ impl fmt::Display for DocIndexError {
 pub struct DocIndex {
     rows: Vec<Row>,
     by_key: BTreeMap<Key, RowSet>,
+    #[cfg(test)]
     declared: Vec<(&'static BuiltinRow, &'static str)>,
 }
 
@@ -215,6 +216,7 @@ pub fn member_keys(dotted: &str, name: &str) -> Vec<String> {
 
 impl DocIndex {
     /// The index over `members`, each `(module, name)` one row.
+    #[cfg(test)]
     pub fn from_members(
         members: impl IntoIterator<Item = (&'static StdlibModule, String)>,
     ) -> Self {
@@ -310,6 +312,7 @@ impl DocIndex {
             .map(|(module, name)| (module.dotted, name.as_str()))
             .collect();
 
+        #[cfg(test)]
         let mut declared = Vec::new();
         let mut documented: Vec<&'static BuiltinRow> = Vec::new();
         for row in BUILTIN_TYPES {
@@ -322,7 +325,10 @@ impl DocIndex {
                     && exposed.contains(&(*dotted, row.name()))
             });
             match owner {
+                #[cfg(test)]
                 Some(dotted) => declared.push((row, dotted)),
+                #[cfg(not(test))]
+                Some(_) => {}
                 None => documented.push(row),
             }
         }
@@ -343,8 +349,9 @@ impl DocIndex {
             rows.push((Row::Builtin(row), builtin_keys(row)));
         }
         rows.extend(ctor_rows(&documented)?);
-        let mut index = Self::from_rows(rows);
-        index.declared = declared;
+        let index = Self::from_rows(rows);
+        #[cfg(test)]
+        let index = Self { declared, ..index };
         Ok(index)
     }
 
@@ -355,6 +362,7 @@ impl DocIndex {
 
     /// Every built-in type a module declares, with that module's dotted name;
     /// the module's member is its entry.
+    #[cfg(test)]
     pub fn declared(&self) -> &[(&'static BuiltinRow, &'static str)] {
         &self.declared
     }
@@ -514,6 +522,7 @@ struct Surface {
 ///
 /// # Errors
 /// [`DocIndexError::Parse`] when `source` does not parse.
+#[cfg(test)]
 pub fn exposed_names(
     module: &'static str,
     source: &str,
