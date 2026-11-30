@@ -238,12 +238,17 @@ impl Served {
 
     /// Whether an edit to `path` must re-run the load to analyse it in its own universe.
     ///
-    /// An unloaded or degraded state retries ([`Served::retries_on_edit`]); a
-    /// trusted layout reloads only when it holds `path` as context, never per
-    /// keystroke on an anchor or on a file outside it.
+    /// An unloaded or degraded state retries ([`Served::retries_on_edit`]). A
+    /// trusted layout reloads when it does not anchor `path`: `path` is
+    /// context here, or another universe served it before a switch. It never
+    /// reloads on an anchor, nor on the path it was loaded from, which a
+    /// reload answers with this same universe, so no edit reloads per
+    /// keystroke.
     fn reloads_on_edit_of(&self, path: &Path) -> bool {
         match self {
-            Self::Trusted(layout) => layout.holds_as_context(path),
+            Self::Trusted(layout) => {
+                !layout.module_of_path.contains_key(path) && layout.loaded_from != path
+            }
             Self::Unloaded | Self::Fallback(_) | Self::Refused { .. } => self.retries_on_edit(),
         }
     }
@@ -4000,6 +4005,44 @@ mod tests {
         assert_eq!(loader.loads.load(Ordering::SeqCst), 2);
         assert_eq!(loader.last_loaded_from(), Some(loader.src_util.clone()));
         assert!(state.module_of_path(&loader.src_util).is_some());
+        did_change(&mut state, &loader, &loader.tests_main, "", &diag_tx);
+        assert_eq!(
+            loader.loads.load(Ordering::SeqCst),
+            3,
+            "an edit to a file the other universe served loads its own"
+        );
+        assert_eq!(loader.last_loaded_from(), Some(loader.tests_main.clone()));
+        assert!(state.module_of_path(&loader.tests_main).is_some());
+        did_change(&mut state, &loader, &loader.tests_main, "", &diag_tx);
+        assert_eq!(
+            loader.loads.load(Ordering::SeqCst),
+            3,
+            "a served anchor never reloads per keystroke"
+        );
+        if let Some(worker) = state.worker.take() {
+            let _ = worker.join();
+        }
+    }
+
+    /// An edit to the path a layout was loaded from never reloads, even when the load does not anchor it.
+    #[test]
+    fn an_edit_to_an_unanchored_load_path_never_reloads_per_keystroke() {
+        let loader = TwoUniverseLoader::new("stray");
+        let stray = loader.src_main.with_file_name("Stray.ipe");
+        let (diag_tx, _diag_rx) = crossbeam_channel::unbounded::<DiagnosticsBatch>();
+        let mut state = State::new(Vec::new(), PositionEncoding::Utf16);
+        state.overlays.insert(
+            stray.clone(),
+            Overlay {
+                text: String::new(),
+                version: 0,
+            },
+        );
+        ensure_project_fresh(&mut state, &loader, &stray);
+        assert!(state.module_of_path(&stray).is_none());
+        did_change(&mut state, &loader, &stray, "", &diag_tx);
+        did_change(&mut state, &loader, &stray, "", &diag_tx);
+        assert_eq!(loader.loads.load(Ordering::SeqCst), 1);
         if let Some(worker) = state.worker.take() {
             let _ = worker.join();
         }
