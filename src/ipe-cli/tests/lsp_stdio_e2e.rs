@@ -390,7 +390,7 @@ const SRC_IMPORTS_TESTS_HELPER: &str = "module Main exposing (main)\n\n\
 
 /// An open `tests/Main.ipe` is checked as the test program `ipe test` builds,
 /// and an open `src/Main.ipe` of the same project never sees a `tests/`-only
-/// module: its import of one is refused as `ipe build` refuses it.
+/// module: its import of one is refused as the build refuses it.
 #[test]
 #[allow(clippy::too_many_lines)] // one linear protocol script, deliberately unsplit
 #[allow(clippy::expect_used)] // a missing fixture or pipe IS the failure
