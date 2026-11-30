@@ -741,17 +741,13 @@ impl ProjectLoader for DriverLoader {
             .and_then(stdlib_cache::StdlibCache::open);
         // One layout per universe, never merged: a `tests/` file is served in
         // the test program that checks it, any other file in the build's.
-        let (entry_module, files) =
-            match test_view_of(&snapshot, open_file).map_err(|e| load_error(&e))? {
-                Some(view) => (
-                    view.entry().clone(),
-                    loaded_files(view.modules(), stdlib_cache.as_ref()),
-                ),
-                None => (
-                    entry_path,
-                    loaded_files(snapshot.modules(), stdlib_cache.as_ref()),
-                ),
-            };
+        let cache = stdlib_cache.as_ref();
+        let (entry_module, files) = test_view_of(&snapshot, open_file)
+            .map_err(|e| load_error(&e))?
+            .map_or_else(
+                || (entry_path, loaded_files(snapshot.modules(), cache)),
+                |view| (view.entry().clone(), loaded_files(view.modules(), cache)),
+            );
         Ok(LoadedProject {
             files,
             entry_module,
@@ -1435,7 +1431,10 @@ mod tests {
 
     /// A `tests/` module, `name`, exposing one value and importing `imports`.
     fn tests_module(name: &str, imports: &[&str]) -> String {
-        let imports: String = imports.iter().map(|i| format!("import {i}\n")).collect();
+        let imports: String = imports
+            .iter()
+            .flat_map(|import| ["import ", import, "\n"])
+            .collect();
         format!("module {name} exposing (v)\n\n{imports}\nv =\n    1\n")
     }
 
