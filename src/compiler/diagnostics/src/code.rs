@@ -808,6 +808,8 @@ code! {
     /// the Rust toolchain a build would use is one the emitted crates do not
     /// support: older than the pinned release, or one whose release cannot be read
     IPE_E0014 = "IPE-E0014", "unsupported host Rust toolchain", "IPE-E0014";
+    /// a `tests/` module has the module path of a `src/` module
+    IPE_E0015 = "IPE-E0015", "a tests module shadowed by a src module", "IPE-E0015";
 
     // -----------------------------------------------------------------------
     // Internal (IPE-I####)
