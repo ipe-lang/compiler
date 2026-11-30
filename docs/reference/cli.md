@@ -94,7 +94,7 @@ ipe lint [<path>]
 
 **Notes:**
 
-- `prim-param` — an exported signature takes a bare primitive where a domain newtype fits
+- `prim-param` — an exported signature takes a bare primitive where a stdlib entry function parses it inside
 - `adjacent-bools` — two or more adjacent Bool parameters call sites cannot tell apart
 - `wrapper-consistency` — a shape wrapped as a newtype by sibling APIs is left bare in one
 - `unsafe-convention` — an unsafe* escape-hatch call, flagged so its use is deliberate and visible
