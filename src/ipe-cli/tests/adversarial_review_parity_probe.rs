@@ -90,6 +90,7 @@ fn cold_compile(user: &UserSources) -> CompileOutcome {
         &sources,
         &entry_path(),
         Path::new("<advparity>"),
+        &ipe_diagnostics::LookedIn::Unrecorded,
         config,
     )
     .map_err(|e| e.to_string())
@@ -160,6 +161,7 @@ impl WarmSession {
             &sources,
             &entry_path(),
             Path::new("<advparity>"),
+            &ipe_diagnostics::LookedIn::Unrecorded,
             config,
         )
         .map_err(|e| e.to_string())

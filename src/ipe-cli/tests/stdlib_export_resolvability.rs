@@ -92,6 +92,7 @@ fn compile_main(main: &str) -> Result<(), String> {
         &sources,
         &entry_path(),
         Path::new("<resolvability>"),
+        &ipe_diagnostics::LookedIn::Unrecorded,
         config,
     )
     .map(|_| ())
@@ -117,6 +118,7 @@ fn compile_main_with_helper(main: &str, extras: &[(Vec<String>, String)]) -> Res
         &sources,
         &entry_path(),
         Path::new("<resolvability>"),
+        &ipe_diagnostics::LookedIn::Unrecorded,
         config,
     )
     .map(|_| ())

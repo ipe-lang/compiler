@@ -34,11 +34,12 @@ use crate::diagnostic::{
     AppShape, Applicability, ArgCount, BindingSite, CaseDefect, CodecAutoRejection, ConsentError,
     CtorWithheld, CustomElementRefusal, CustomElementShape, Diagnostic, Expected, ExpectedSet,
     ExposingDefect, Feature, FfiError, GenericAppEntryReach, HazardRefusal, HeaderDefect, HelpLine,
-    Hint, IfDefect, ImportedAs, InterpolationDefect, LetDefect, LowerError, MountPrefixFault,
-    NameError, OpenerText, ParseError, Refutation, RoutePatternDefect, SandboxError, SealRejection,
-    SpanRole, StoreEqAccessorDefect, StoreSelectProjectionDefect, Suggestion, TokenKind,
-    TripleStringDefect, TyDoc, TypeDeclDefect, TypeError, TypeSizeOrigin, WidgetFileRefusal,
-    WidgetPathEscape, WidgetUnreadable, WildcardDependence, intercept_context_phrase,
+    Hint, IfDefect, ImportedAs, InterpolationDefect, LetDefect, LookedIn, LowerError, ModuleSpace,
+    MountPrefixFault, NameError, OpenerText, ParseError, Refutation, RoutePatternDefect,
+    SandboxError, SealRejection, SpanRole, StoreEqAccessorDefect, StoreSelectProjectionDefect,
+    Suggestion, TokenKind, TripleStringDefect, TyDoc, TypeDeclDefect, TypeError, TypeSizeOrigin,
+    WidgetFileRefusal, WidgetPathEscape, WidgetUnreadable, WildcardDependence,
+    intercept_context_phrase,
 };
 use crate::span::Span;
 use crate::terminal::BIDI_ISOLATE_CLOSER;
@@ -742,6 +743,40 @@ fn lexical_prose(msg: &ParseError) -> String {
 
 /// The prose band for a naming-family diagnostic.
 #[allow(clippy::too_many_lines)] // one arm per NameError variant — mechanical dispatch
+/// The IPE-N0020 sentence: which module space was searched, and for which files.
+///
+/// A project search names each file it looked for only when the front end
+/// recorded its directories; otherwise it names the file relative to a source
+/// directory, never a guessed directory.
+fn module_not_found_prose(name: &str, space: &ModuleSpace) -> String {
+    let ModuleSpace::Sources { file, looked_in } = space else {
+        return format!("Ipê's standard library has no module `{name}`.");
+    };
+    let looked_for: Vec<String> = match looked_in {
+        LookedIn::Unrecorded => Vec::new(),
+        LookedIn::Dirs(dirs) => dirs
+            .iter()
+            .map(|dir| match dir.trim_end_matches('/') {
+                "" => format!("`{}`", file.as_str()),
+                dir => format!("`{dir}/{}`", file.as_str()),
+            })
+            .collect(),
+    };
+    match looked_for.split_last() {
+        None => format!(
+            "No source file declares the module `{name}`; it would live at `{}` in a source directory.",
+            file.as_str()
+        ),
+        Some((last, [])) => {
+            format!("No source file declares the module `{name}`. I looked for {last}.")
+        }
+        Some((last, rest)) => format!(
+            "No source file declares the module `{name}`. I looked for {} and {last}.",
+            rest.join(", ")
+        ),
+    }
+}
+
 fn name_prose(msg: &NameError) -> String {
     match msg {
         NameError::ValueNotFound { name, .. } => format!("I can't find `{name}` in scope."),
@@ -772,9 +807,7 @@ fn name_prose(msg: &NameError) -> String {
         NameError::AliasArity { name, .. } | NameError::TypeArity { name, .. } => {
             format!("`{name}` is applied to the wrong number of type arguments.")
         }
-        NameError::ModuleNotFound { name, .. } => {
-            format!("I couldn't find the module `{name}` on disk.")
-        }
+        NameError::ModuleNotFound { name, space, .. } => module_not_found_prose(name, space),
         NameError::ImportCycle { .. } => {
             "These modules import each other in a circle, so I can't decide which to compile first."
                 .to_string()
@@ -2077,7 +2110,15 @@ fn name_label(msg: &NameError) -> Option<String> {
         } => Some(format!(
             "`{name}` takes exactly {expected} type argument(s), but {found} were given"
         )),
-        NameError::ModuleNotFound { name, .. } => Some(format!("module `{name}` was not found")),
+        NameError::ModuleNotFound {
+            space: ModuleSpace::Stdlib,
+            ..
+        } => Some("no such standard-library module".to_owned()),
+        NameError::ModuleNotFound {
+            name,
+            space: ModuleSpace::Sources { .. },
+            ..
+        } => Some(format!("module `{name}` was not found")),
         NameError::ImportCycle { path } => {
             let cycle = path.join(" → ");
             Some(format!("import cycle: {cycle}"))
@@ -3686,7 +3727,8 @@ mod tests {
     use super::*;
     use crate::code::{IPE_I0001, IPE_N0001, IPE_P0050, IPE_T0001};
     use crate::diagnostic::{
-        Candidates, Diagnostic, EditTarget, Expected, ExpectedSet, ParseError, SortedNames,
+        Candidates, Diagnostic, EditTarget, Expected, ExpectedSet, ModuleFile, ParseError,
+        SortedNames,
     };
     use crate::suggest;
 
@@ -4580,6 +4622,7 @@ mod tests {
             span: Span::new(7, 11),
             msg: NameError::ModuleNotFound {
                 name: "Fooo".into(),
+                space: unrecorded_space(&["Fooo"]),
                 suggestions: Candidates::hints(ranked("Fooo", &["Foo", "Food", "Fool"])),
             },
         };
@@ -4615,6 +4658,7 @@ mod tests {
             span: Span::DUMMY,
             msg: NameError::ModuleNotFound {
                 name: "Foo".into(),
+                space: unrecorded_space(&["Foo"]),
                 suggestions: Candidates::hints(ranked("Foo", &["Food", "Fool"])),
             },
         };
@@ -4628,6 +4672,143 @@ mod tests {
             "help: did you mean one of:\n  `Food`\n  `Fool`"
         );
         let _ = d;
+    }
+
+    /// A project search for `segments` whose directories the front end did not record.
+    fn unrecorded_space(segments: &[&str]) -> ModuleSpace {
+        ModuleSpace::Sources {
+            file: ModuleFile::of(segments),
+            looked_in: LookedIn::Unrecorded,
+        }
+    }
+
+    /// An IPE-N0020 for `name` in `space`, with no suggestion, rendered over `import <name>`.
+    fn render_module_not_found(name: &str, space: ModuleSpace) -> String {
+        let src = format!("import {name}\n");
+        let end = 7_u32.saturating_add(u32::try_from(name.len()).unwrap_or(0));
+        let d = Diagnostic::Name {
+            span: Span::new(7, end),
+            msg: NameError::ModuleNotFound {
+                name: name.into(),
+                space,
+                suggestions: Candidates::default(),
+            },
+        };
+        render(&d, "Main.ipe", &src)
+    }
+
+    #[test]
+    fn module_file_is_the_dotted_path_as_a_file() {
+        assert_eq!(ModuleFile::of(&["Lib", "Utils"]).as_str(), "Lib/Utils.ipe");
+        assert_eq!(ModuleFile::of(&["Main"]).as_str(), "Main.ipe");
+    }
+
+    #[test]
+    fn a_stdlib_miss_names_the_standard_library_and_no_file() {
+        let out = render_module_not_found("Ipe.Pdf", ModuleSpace::Stdlib);
+        assert!(
+            out.contains("Ipê's standard library has no module `Ipe.Pdf`."),
+            "{out}"
+        );
+        assert!(out.contains("no such standard-library module"), "{out}");
+        assert!(
+            !out.contains("on disk"),
+            "a stdlib miss read no disk:\n{out}"
+        );
+        assert!(
+            !out.contains(".ipe`"),
+            "a stdlib miss names no file:\n{out}"
+        );
+        assert!(!out.contains("I looked for"), "{out}");
+    }
+
+    #[test]
+    fn a_recorded_project_search_names_each_file_in_search_order() {
+        let space = ModuleSpace::Sources {
+            file: ModuleFile::of(&["Migrations"]),
+            looked_in: LookedIn::Dirs(["tests", "src"].map(Box::<str>::from).into()),
+        };
+        let out = render_module_not_found("Migrations", space);
+        assert!(
+            out.contains(
+                "No source file declares the module `Migrations`. \
+                 I looked for `tests/Migrations.ipe` and `src/Migrations.ipe`."
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("on disk"), "{out}");
+        let one = ModuleSpace::Sources {
+            file: ModuleFile::of(&["Lib", "Utils"]),
+            looked_in: LookedIn::Dirs(["src"].map(Box::<str>::from).into()),
+        };
+        let out = render_module_not_found("Lib.Utils", one);
+        assert!(out.contains("I looked for `src/Lib/Utils.ipe`."), "{out}");
+    }
+
+    #[test]
+    fn an_unrecorded_project_search_names_no_directory() {
+        let out = render_module_not_found("Migrations", unrecorded_space(&["Migrations"]));
+        assert!(
+            out.contains(
+                "No source file declares the module `Migrations`; \
+                 it would live at `Migrations.ipe` in a source directory."
+            ),
+            "{out}"
+        );
+        assert!(
+            !out.contains("I looked for"),
+            "no guessed directory:\n{out}"
+        );
+        assert!(!out.contains("src/"), "no guessed directory:\n{out}");
+        assert!(!out.contains("on disk"), "{out}");
+    }
+
+    #[test]
+    fn with_looked_in_fills_only_an_unrecorded_project_search() {
+        let searched = LookedIn::Dirs(["src"].map(Box::<str>::from).into());
+        let miss = |space: ModuleSpace| Diagnostic::Name {
+            span: Span::DUMMY,
+            msg: NameError::ModuleNotFound {
+                name: "M".into(),
+                space,
+                suggestions: Candidates::default(),
+            },
+        };
+        let space_of = |d: Diagnostic| match d {
+            Diagnostic::Name {
+                msg: NameError::ModuleNotFound { space, .. },
+                ..
+            } => Some(space),
+            _ => None,
+        };
+        let filled = space_of(miss(unrecorded_space(&["M"])).with_looked_in(&searched));
+        assert_eq!(
+            filled,
+            Some(ModuleSpace::Sources {
+                file: ModuleFile::of(&["M"]),
+                looked_in: searched.clone(),
+            })
+        );
+        let tests_first = LookedIn::Dirs(["tests", "src"].map(Box::<str>::from).into());
+        let recorded = ModuleSpace::Sources {
+            file: ModuleFile::of(&["M"]),
+            looked_in: tests_first,
+        };
+        assert_eq!(
+            space_of(miss(recorded.clone()).with_looked_in(&searched)),
+            Some(recorded),
+            "a recorded search is never overwritten"
+        );
+        assert_eq!(
+            space_of(miss(ModuleSpace::Stdlib).with_looked_in(&searched)),
+            Some(ModuleSpace::Stdlib),
+            "a stdlib miss gains no directory"
+        );
+        let other = Diagnostic::CompilerBug {
+            where_: "test",
+            detail: "x".into(),
+        };
+        assert_eq!(other.clone().with_looked_in(&searched), other);
     }
 
     #[test]
