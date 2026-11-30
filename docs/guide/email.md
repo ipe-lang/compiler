@@ -110,7 +110,7 @@ Use `ipe doc IPE_EMAIL_DRY_RUN` for the full entry.
 
 | Variable | Default | Effect |
 |----------|---------|--------|
-| `IPE_EMAIL_DRY_RUN` | unset (false) | Skip SMTP delivery and return a synthetic message ID. |
+| `IPE_EMAIL_DRY_RUN` | unset (false) | Deliver nothing and return a synthetic message ID. A message a real send refuses (no recipient, an attachment without a valid MIME type) is refused under a dry run too; provider credentials are not checked. |
 
 See the [**Email** subsystem](https://github.com/ipe-lang/compiler/blob/main/docs/reference/env.md#email) in the
 environment variable reference.

@@ -64,7 +64,7 @@ const TRANSITIONAL_FROM_STRING: &[(&str, usize)] = &[
     ("db.rs", 41),
     ("decimal.rs", 3),
     ("dsn.rs", 3),
-    ("email.rs", 7),
+    ("email.rs", 6),
     ("error.rs", 7),
     ("external_conn.rs", 5),
     ("file.rs", 3),
