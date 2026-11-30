@@ -9,18 +9,22 @@
 //! through it. No directory above a workspace folder is ever searched, so
 //! the module set the editor analyzes can never diverge from the one the
 //! batch build compiles, and no parent directory can supply the scope.
+//! A file under `tests/` is analyzed in the test program that checks it,
+//! the universe `ipe test` builds, never merged into the build's.
 //! Each embedded stdlib module it reports carries the path of a verified
 //! read-only copy in the per-user cache, so a definition inside the stdlib
 //! has a file the editor can open.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use ipe_lsp_server::{LimitSource, LoadError, LoadedFile, LoadedProject, ProjectLoader};
 
+use crate::api_surface::ModulePath;
 use crate::ffi::FfiPrepError;
 use crate::package_manifest::PACKAGE_IPE;
 use crate::project_root::{ProjectRoot, RootArg, SourceDir};
-use crate::source_snapshot::SourceOrigin;
+use crate::source_snapshot::{SnapshotModule, SourceOrigin, SourceSnapshot, TestView};
 use crate::{CliError, text, watch};
 
 /// The directory `open_file` is resolved in.
@@ -608,6 +612,110 @@ struct DriverLoader {
     stdlib_cache_base: Option<PathBuf>,
 }
 
+/// Every module of one universe as the editor loads it.
+///
+/// An embedded stdlib module carries the path of its verified cache copy
+/// when one materialises, so a definition inside it has a file to open.
+fn loaded_files(
+    modules: &BTreeMap<ModulePath, SnapshotModule>,
+    stdlib_cache: Option<&stdlib_cache::StdlibCache>,
+) -> BTreeMap<ModulePath, LoadedFile> {
+    modules
+        .iter()
+        .map(|(module, held)| {
+            let held_path = || held.path().to_path_buf();
+            let (origin, path) = match held.origin() {
+                SourceOrigin::Own(SourceDir::Src | SourceDir::Tests) => {
+                    (ipe_canon::ModuleOrigin::User, held_path())
+                }
+                SourceOrigin::Stdlib => (
+                    ipe_canon::ModuleOrigin::EmbeddedStdlib,
+                    stdlib_cache
+                        .and_then(|cache| cache.materialise(module, held.text()))
+                        .unwrap_or_else(held_path),
+                ),
+                SourceOrigin::FfiInterface => (ipe_canon::ModuleOrigin::FfiInterface, held_path()),
+            };
+            let file = LoadedFile {
+                path,
+                text: held.text().to_owned(),
+                origin,
+            };
+            (module.clone(), file)
+        })
+        .collect()
+}
+
+/// The test program an open `tests/` file is analysed in; `None` for any other file.
+///
+/// A `tests/` file the project's test program reaches is served in that
+/// program's universe, the one `ipe test` builds and `ipe type-check` checks.
+/// A `tests/` file it does not reach is served as its own entry, as
+/// `ipe type-check tests/<File>.ipe` checks it. The build's universe never
+/// holds a `tests/` module.
+///
+/// # Errors
+/// Every refusal of [`SourceSnapshot::test_view`].
+fn test_view_of(snapshot: &SourceSnapshot, open_file: &Path) -> Result<Option<TestView>, CliError> {
+    let Some(module) = snapshot
+        .tests()
+        .iter()
+        .find(|(_, held)| is_open_file(held.path(), open_file))
+        .map(|(module, _)| module)
+    else {
+        return Ok(None);
+    };
+    if let Some(entry) = snapshot.project_test_entry() {
+        let view = SourceSnapshot::test_view(entry)?;
+        if reaches_tests_module(view.modules(), view.entry(), module) {
+            return Ok(Some(view));
+        }
+    }
+    snapshot
+        .test_entry(module)
+        .map(SourceSnapshot::test_view)
+        .transpose()
+}
+
+/// Whether the snapshot file `held` is the editor's normalized `open_file`.
+fn is_open_file(held: &Path, open_file: &Path) -> bool {
+    held == open_file || std::fs::canonicalize(held).is_ok_and(|canonical| canonical == open_file)
+}
+
+/// Whether `entry`'s import closure over `modules` holds the `tests/` module `target`.
+///
+/// A `src/` module of `target`'s path masks it, so the closure then holds
+/// no `tests/` module `target`. Each module is walked once.
+fn reaches_tests_module(
+    modules: &BTreeMap<ModulePath, SnapshotModule>,
+    entry: &ModulePath,
+    target: &[String],
+) -> bool {
+    let is_tests = |held: &SnapshotModule| held.origin() == SourceOrigin::Own(SourceDir::Tests);
+    if !modules.get(target).is_some_and(is_tests) {
+        return false;
+    }
+    let mut seen: BTreeSet<&ModulePath> = BTreeSet::new();
+    let mut pending = vec![entry];
+    while let Some(module) = pending.pop() {
+        if module.as_slice() == target {
+            return true;
+        }
+        let Some(held) = modules.get(module) else {
+            continue;
+        };
+        if !seen.insert(module) || !matches!(held.origin(), SourceOrigin::Own(_)) {
+            continue;
+        }
+        pending.extend(
+            crate::project::extract_imports_from_source(held.text())
+                .iter()
+                .filter_map(|import| modules.get_key_value(import).map(|(key, _)| key)),
+        );
+    }
+    false
+}
+
 impl ProjectLoader for DriverLoader {
     fn load(
         &self,
@@ -622,41 +730,28 @@ impl ProjectLoader for DriverLoader {
         // The module set is the source snapshot `ipe dev build` reads for this
         // root: held-handle reads, a link anywhere refused, the summed size
         // capped, and the FFI catalog read through the held cache directory.
-        let resolved = watch::resolve_project_sources(root).map_err(|e| load_error(&e))?;
-        let entry_module = resolved.entry_path;
+        let watch::ResolvedProject {
+            snapshot,
+            entry_path,
+            ..
+        } = watch::resolve_project_sources(root).map_err(|e| load_error(&e))?;
         let stdlib_cache = self
             .stdlib_cache_base
             .as_deref()
             .and_then(stdlib_cache::StdlibCache::open);
-        let files = resolved
-            .snapshot
-            .modules()
-            .iter()
-            .map(|(module, held)| {
-                let held_path = || held.path().to_path_buf();
-                let (origin, path) = match held.origin() {
-                    SourceOrigin::Own(SourceDir::Src | SourceDir::Tests) => {
-                        (ipe_canon::ModuleOrigin::User, held_path())
-                    }
-                    SourceOrigin::Stdlib => (
-                        ipe_canon::ModuleOrigin::EmbeddedStdlib,
-                        stdlib_cache
-                            .as_ref()
-                            .and_then(|cache| cache.materialise(module, held.text()))
-                            .unwrap_or_else(held_path),
-                    ),
-                    SourceOrigin::FfiInterface => {
-                        (ipe_canon::ModuleOrigin::FfiInterface, held_path())
-                    }
-                };
-                let file = LoadedFile {
-                    path,
-                    text: held.text().to_owned(),
-                    origin,
-                };
-                (module.clone(), file)
-            })
-            .collect();
+        // One layout per universe, never merged: a `tests/` file is served in
+        // the test program that checks it, any other file in the build's.
+        let (entry_module, files) =
+            match test_view_of(&snapshot, open_file).map_err(|e| load_error(&e))? {
+                Some(view) => (
+                    view.entry().clone(),
+                    loaded_files(view.modules(), stdlib_cache.as_ref()),
+                ),
+                None => (
+                    entry_path,
+                    loaded_files(snapshot.modules(), stdlib_cache.as_ref()),
+                ),
+            };
         Ok(LoadedProject {
             files,
             entry_module,
@@ -1336,5 +1431,132 @@ mod tests {
             .get(&vec!["Ipe".to_owned(), "Tuple".to_owned()])
             .expect("the stdlib closure holds Ipe.Tuple");
         assert!(tuple.path.is_relative(), "{}", tuple.path.display());
+    }
+
+    /// A `tests/` module, `name`, exposing one value and importing `imports`.
+    fn tests_module(name: &str, imports: &[&str]) -> String {
+        let imports: String = imports.iter().map(|i| format!("import {i}\n")).collect();
+        format!("module {name} exposing (v)\n\n{imports}\nv =\n    1\n")
+    }
+
+    /// The user modules of a load, each with the file it was read from.
+    fn user_files(loaded: &LoadedProject) -> BTreeMap<Vec<String>, PathBuf> {
+        loaded
+            .files
+            .iter()
+            .filter(|(_, file)| file.origin == ipe_canon::ModuleOrigin::User)
+            .map(|(module, file)| (module.clone(), file.path.clone()))
+            .collect()
+    }
+
+    fn path(module: &str) -> Vec<String> {
+        vec![module.to_owned()]
+    }
+
+    /// An open `tests/Main.ipe` loads the test program's universe, entered at it.
+    #[test]
+    #[allow(clippy::expect_used)] // test fixture: a failed fixture or load IS the failure
+    fn an_open_tests_main_loads_the_test_program() {
+        let tree = SourceTree::main(MAIN)
+            .module("Util", &tests_module("Util", &[]))
+            .test_module("Main", &tests_module("Main", &["Helper", "Util"]))
+            .test_module("Helper", &tests_module("Helper", &[]));
+        let fixture = RootFixture::from_tree(&tree).expect("fixture");
+        let tests_main = fixture.path().join("tests/Main.ipe");
+        let loaded = NO_STDLIB_CACHE
+            .load(&[fixture.path().to_path_buf()], &tests_main, None)
+            .expect("the test program loads");
+        assert_eq!(loaded.entry_module, path("Main"));
+        let expected = BTreeMap::from([
+            (path("Helper"), fixture.path().join("tests/Helper.ipe")),
+            (path("Main"), tests_main),
+            (path("Util"), fixture.path().join("src/Util.ipe")),
+        ]);
+        assert_eq!(user_files(&loaded), expected);
+    }
+
+    /// A `tests/` module the test program imports loads in that program, entered at `tests/Main`.
+    #[test]
+    #[allow(clippy::expect_used)] // test fixture: a failed fixture or load IS the failure
+    fn a_reached_tests_module_loads_in_the_test_program() {
+        let tree = SourceTree::main(MAIN)
+            .test_module("Main", &tests_module("Main", &["Helper"]))
+            .test_module("Helper", &tests_module("Helper", &["Deep"]))
+            .test_module("Deep", &tests_module("Deep", &[]));
+        let fixture = RootFixture::from_tree(&tree).expect("fixture");
+        let deep = fixture.path().join("tests/Deep.ipe");
+        let loaded = NO_STDLIB_CACHE
+            .load(&[fixture.path().to_path_buf()], &deep, None)
+            .expect("the test program loads");
+        assert_eq!(loaded.entry_module, path("Main"));
+        assert_eq!(user_files(&loaded).get(&path("Deep")), Some(&deep));
+    }
+
+    /// A `tests/` module the test program never imports is its own entry, as `ipe type-check` checks it.
+    #[test]
+    #[allow(clippy::expect_used)] // test fixture: a failed fixture or load IS the failure
+    fn an_unreached_tests_module_is_its_own_entry() {
+        let tree = SourceTree::main(MAIN)
+            .test_module("Main", &tests_module("Main", &[]))
+            .test_module("Lone", &tests_module("Lone", &[]));
+        let fixture = RootFixture::from_tree(&tree).expect("fixture");
+        let lone = fixture.path().join("tests/Lone.ipe");
+        let loaded = NO_STDLIB_CACHE
+            .load(&[fixture.path().to_path_buf()], &lone, None)
+            .expect("the tests module loads");
+        assert_eq!(loaded.entry_module, path("Lone"));
+        assert_eq!(user_files(&loaded).get(&path("Lone")), Some(&lone));
+    }
+
+    /// With no `tests/Main.ipe`, an open `tests/` module is its own entry.
+    #[test]
+    #[allow(clippy::expect_used)] // test fixture: a failed fixture or load IS the failure
+    fn without_a_test_program_a_tests_module_is_its_own_entry() {
+        let tree = SourceTree::main(MAIN).test_module("Helper", &tests_module("Helper", &[]));
+        let fixture = RootFixture::from_tree(&tree).expect("fixture");
+        let helper = fixture.path().join("tests/Helper.ipe");
+        let loaded = NO_STDLIB_CACHE
+            .load(&[fixture.path().to_path_buf()], &helper, None)
+            .expect("the tests module loads");
+        assert_eq!(loaded.entry_module, path("Helper"));
+        assert_eq!(user_files(&loaded).get(&path("Helper")), Some(&helper));
+    }
+
+    /// A `tests/` module a `src/` module masks in the test program is served as its own entry, its own text.
+    #[test]
+    #[allow(clippy::expect_used)] // test fixture: a failed fixture or load IS the failure
+    fn a_masked_tests_module_is_its_own_entry() {
+        let tree = SourceTree::main(MAIN)
+            .module("Util", &tests_module("Util", &[]))
+            .test_module("Main", &tests_module("Main", &["Util"]))
+            .test_module("Util", &tests_module("Util", &["Helper"]))
+            .test_module("Helper", &tests_module("Helper", &[]));
+        let fixture = RootFixture::from_tree(&tree).expect("fixture");
+        let util = fixture.path().join("tests/Util.ipe");
+        let loaded = NO_STDLIB_CACHE
+            .load(&[fixture.path().to_path_buf()], &util, None)
+            .expect("the tests module loads");
+        assert_eq!(loaded.entry_module, path("Util"));
+        assert_eq!(user_files(&loaded).get(&path("Util")), Some(&util));
+    }
+
+    /// An open `src/` file loads the build's universe: no `tests/` module, even one it imports.
+    #[test]
+    #[allow(clippy::expect_used)] // test fixture: a failed fixture or load IS the failure
+    fn an_open_src_file_never_loads_a_tests_module() {
+        let main = "module Main exposing (main)\n\nimport Helper\n\nmain =\n    0\n";
+        let tree = SourceTree::main(main)
+            .test_module("Main", &tests_module("Main", &["Helper"]))
+            .test_module("Helper", &tests_module("Helper", &[]));
+        let fixture = RootFixture::from_tree(&tree).expect("fixture");
+        let src_main = fixture.path().join("src/Main.ipe");
+        let loaded = NO_STDLIB_CACHE
+            .load(&[fixture.path().to_path_buf()], &src_main, None)
+            .expect("the build loads");
+        assert_eq!(loaded.entry_module, path("Main"));
+        assert_eq!(
+            user_files(&loaded),
+            BTreeMap::from([(path("Main"), src_main)])
+        );
     }
 }
