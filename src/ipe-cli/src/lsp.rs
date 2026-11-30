@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use ipe_lsp_server::{LimitSource, LoadError, LoadedFile, LoadedProject, ProjectLoader};
+use ipe_lsp_server::{Anchors, LimitSource, LoadError, LoadedFile, LoadedProject, ProjectLoader};
 
 use crate::api_surface::ModulePath;
 use crate::ffi::FfiPrepError;
@@ -646,35 +646,39 @@ fn loaded_files(
         .collect()
 }
 
-/// The test program an open `tests/` file is analysed in; `None` for any other file.
+/// The test program an open `tests/` file is analysed in, with the `tests/`
+/// modules that program is the check of; `None` for any other file.
 ///
 /// A `tests/` file the project's test program reaches is served in that
-/// program's universe, the one `ipe test` builds and `ipe type-check` checks.
-/// A `tests/` file it does not reach is served as its own entry, as
-/// `ipe type-check tests/<File>.ipe` checks it. The build's universe never
-/// holds a `tests/` module.
+/// program's universe, the one `ipe test` builds and `ipe type-check` checks;
+/// every `tests/` module it reaches is an anchor of it. A `tests/` file it
+/// does not reach is served as its own entry, as `ipe type-check
+/// tests/<File>.ipe` checks it, and is that universe's only anchor. The
+/// build's universe never holds a `tests/` module.
 ///
 /// # Errors
 /// Every refusal of [`SourceSnapshot::test_view`].
-fn test_view_of(snapshot: &SourceSnapshot, open_file: &Path) -> Result<Option<TestView>, CliError> {
-    let Some(module) = snapshot
+fn test_view_of(
+    snapshot: &SourceSnapshot,
+    open_file: &Path,
+) -> Result<Option<(TestView, BTreeSet<ModulePath>)>, CliError> {
+    let Some(entry) = snapshot
         .tests()
         .iter()
         .find(|(_, held)| is_open_file(held.path(), open_file))
-        .map(|(module, _)| module)
+        .and_then(|(module, _)| snapshot.test_entry(module))
     else {
         return Ok(None);
     };
-    if let Some(entry) = snapshot.project_test_entry() {
-        let view = SourceSnapshot::test_view(entry)?;
-        if reaches_tests_module(view.modules(), view.entry(), module) {
-            return Ok(Some(view));
+    if let Some(project_entry) = snapshot.project_test_entry() {
+        let view = SourceSnapshot::test_view(project_entry)?;
+        let reached = reached_tests_modules(view.modules(), view.entry());
+        if reached.contains(entry.module()) {
+            return Ok(Some((view, reached)));
         }
     }
-    snapshot
-        .test_entry(module)
-        .map(SourceSnapshot::test_view)
-        .transpose()
+    let anchors = BTreeSet::from([entry.module().clone()]);
+    Ok(Some((SourceSnapshot::test_view(entry)?, anchors)))
 }
 
 /// Whether the snapshot file `held` is the editor's normalized `open_file`.
@@ -682,30 +686,27 @@ fn is_open_file(held: &Path, open_file: &Path) -> bool {
     held == open_file || std::fs::canonicalize(held).is_ok_and(|canonical| canonical == open_file)
 }
 
-/// Whether `entry`'s import closure over `modules` holds the `tests/` module `target`.
+/// Every `tests/` module `entry`'s import closure over `modules` holds.
 ///
-/// A `src/` module of `target`'s path masks it, so the closure then holds
-/// no `tests/` module `target`. Each module is walked once.
-fn reaches_tests_module(
+/// A `src/` module of a `tests/` module's path masks it, so the closure then
+/// holds the `src/` one. Each module is expanded once, so the walk is
+/// bounded by the modules and their imports.
+fn reached_tests_modules(
     modules: &BTreeMap<ModulePath, SnapshotModule>,
     entry: &ModulePath,
-    target: &[String],
-) -> bool {
-    let is_tests = |held: &SnapshotModule| held.origin() == SourceOrigin::Own(SourceDir::Tests);
-    if !modules.get(target).is_some_and(is_tests) {
-        return false;
-    }
+) -> BTreeSet<ModulePath> {
     let mut seen: BTreeSet<&ModulePath> = BTreeSet::new();
+    let mut reached = BTreeSet::new();
     let mut pending = vec![entry];
     while let Some(module) = pending.pop() {
-        if module.as_slice() == target {
-            return true;
-        }
-        let Some(held) = modules.get(module) else {
+        let Some((key, held)) = modules.get_key_value(module) else {
             continue;
         };
-        if !seen.insert(module) || !matches!(held.origin(), SourceOrigin::Own(_)) {
+        if !seen.insert(key) || !matches!(held.origin(), SourceOrigin::Own(_)) {
             continue;
+        }
+        if held.origin() == SourceOrigin::Own(SourceDir::Tests) {
+            reached.insert(key.clone());
         }
         pending.extend(
             crate::project::extract_imports_from_source(held.text())
@@ -713,7 +714,7 @@ fn reaches_tests_module(
                 .filter_map(|import| modules.get_key_value(import).map(|(key, _)| key)),
         );
     }
-    false
+    reached
 }
 
 impl ProjectLoader for DriverLoader {
@@ -742,15 +743,27 @@ impl ProjectLoader for DriverLoader {
         // One layout per universe, never merged: a `tests/` file is served in
         // the test program that checks it, any other file in the build's.
         let cache = stdlib_cache.as_ref();
-        let (entry_module, files) = test_view_of(&snapshot, open_file)
+        let (entry_module, files, anchors) = test_view_of(&snapshot, open_file)
             .map_err(|e| load_error(&e))?
             .map_or_else(
-                || (entry_path, loaded_files(snapshot.modules(), cache)),
-                |view| (view.entry().clone(), loaded_files(view.modules(), cache)),
+                || {
+                    let src = snapshot
+                        .modules()
+                        .iter()
+                        .filter(|(_, held)| held.origin() == SourceOrigin::Own(SourceDir::Src))
+                        .map(|(module, _)| module.clone())
+                        .collect();
+                    (entry_path, loaded_files(snapshot.modules(), cache), src)
+                },
+                |(view, reached)| {
+                    let files = loaded_files(view.modules(), cache);
+                    (view.entry().clone(), files, reached)
+                },
             );
         Ok(LoadedProject {
             files,
             entry_module,
+            anchors: Anchors::Only(anchors),
             lint_config_dir: ipe_lint::lint_config_dir(&manifest_path),
         })
     }
@@ -1452,6 +1465,11 @@ mod tests {
         vec![module.to_owned()]
     }
 
+    /// The anchors of a load that is the check of exactly `modules`.
+    fn only(modules: &[&str]) -> Anchors {
+        Anchors::Only(modules.iter().map(|module| path(module)).collect())
+    }
+
     /// An open `tests/Main.ipe` loads the test program's universe, entered at it.
     #[test]
     #[allow(clippy::expect_used)] // test fixture: a failed fixture or load IS the failure
@@ -1472,6 +1490,11 @@ mod tests {
             (path("Util"), fixture.path().join("src/Util.ipe")),
         ]);
         assert_eq!(user_files(&loaded), expected);
+        assert_eq!(
+            loaded.anchors,
+            only(&["Helper", "Main"]),
+            "the test program is no check of the src/ module it imports"
+        );
     }
 
     /// A `tests/` module the test program imports loads in that program, entered at `tests/Main`.
@@ -1489,6 +1512,7 @@ mod tests {
             .expect("the test program loads");
         assert_eq!(loaded.entry_module, path("Main"));
         assert_eq!(user_files(&loaded).get(&path("Deep")), Some(&deep));
+        assert_eq!(loaded.anchors, only(&["Deep", "Helper", "Main"]));
     }
 
     /// A `tests/` module the test program never imports is its own entry, as `ipe type-check` checks it.
@@ -1505,6 +1529,7 @@ mod tests {
             .expect("the tests module loads");
         assert_eq!(loaded.entry_module, path("Lone"));
         assert_eq!(user_files(&loaded).get(&path("Lone")), Some(&lone));
+        assert_eq!(loaded.anchors, only(&["Lone"]));
     }
 
     /// With no `tests/Main.ipe`, an open `tests/` module is its own entry.
@@ -1519,6 +1544,7 @@ mod tests {
             .expect("the tests module loads");
         assert_eq!(loaded.entry_module, path("Helper"));
         assert_eq!(user_files(&loaded).get(&path("Helper")), Some(&helper));
+        assert_eq!(loaded.anchors, only(&["Helper"]));
     }
 
     /// A `tests/` module a `src/` module masks in the test program is served as its own entry, its own text.
@@ -1537,6 +1563,11 @@ mod tests {
             .expect("the tests module loads");
         assert_eq!(loaded.entry_module, path("Util"));
         assert_eq!(user_files(&loaded).get(&path("Util")), Some(&util));
+        assert_eq!(
+            loaded.anchors,
+            only(&["Util"]),
+            "the src/ modules the masked module's own program holds are context"
+        );
     }
 
     /// An open `src/` file loads the build's universe: no `tests/` module, even one it imports.
@@ -1557,5 +1588,22 @@ mod tests {
             user_files(&loaded),
             BTreeMap::from([(path("Main"), src_main)])
         );
+        assert_eq!(loaded.anchors, only(&["Main"]));
+    }
+
+    /// An unreached `tests/` module of a src module's name is not an anchor of the test program.
+    #[test]
+    #[allow(clippy::expect_used)] // test fixture: a failed fixture or load IS the failure
+    fn the_test_program_anchors_only_the_tests_modules_it_reaches() {
+        let tree = SourceTree::main(MAIN)
+            .module("Util", &tests_module("Util", &[]))
+            .test_module("Main", &tests_module("Main", &["Util"]))
+            .test_module("Helper", &tests_module("Helper", &[]));
+        let fixture = RootFixture::from_tree(&tree).expect("fixture");
+        let tests_main = fixture.path().join("tests/Main.ipe");
+        let loaded = NO_STDLIB_CACHE
+            .load(&[fixture.path().to_path_buf()], &tests_main, None)
+            .expect("the test program loads");
+        assert_eq!(loaded.anchors, only(&["Main"]));
     }
 }

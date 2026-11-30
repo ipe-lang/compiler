@@ -7,7 +7,7 @@
 //! of hidden inputs, and tests substitute a fixture loader with no
 //! filesystem at all.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -33,11 +33,38 @@ pub struct LoadedProject {
     pub files: BTreeMap<Vec<String>, LoadedFile>,
     /// The entry module's path segments (e.g. `["Main"]`).
     pub entry_module: Vec<String>,
+    /// The user modules this universe is the one the compiler checks them in.
+    ///
+    /// A universe can hold a user module it is not the check of: the test
+    /// program holds the `src/` modules it imports, which the compiler checks
+    /// in the build's universe. The server analyses and answers only for an
+    /// anchor, and opening any other file loads that file's own universe.
+    pub anchors: Anchors,
     /// The directory `lint.ipe` is read from.
     ///
     /// The driver names it exactly as `ipe lint` does for the same project,
     /// so the editor and the batch linter configure one set of rules.
     pub lint_config_dir: PathBuf,
+}
+
+/// Which user modules of a [`LoadedProject`] it is the checking universe of.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Anchors {
+    /// Every user module: the universe holds no module checked elsewhere.
+    EveryUserModule,
+    /// Only these modules; every other user module is context an anchor imports.
+    Only(BTreeSet<Vec<String>>),
+}
+
+impl Anchors {
+    /// Whether the user module `module` is checked in this universe.
+    #[must_use]
+    pub fn holds(&self, module: &[String]) -> bool {
+        match self {
+            Self::EveryUserModule => true,
+            Self::Only(modules) => modules.contains(module),
+        }
+    }
 }
 
 /// A project-resolution failure, typed by how the server must answer it.

@@ -12,7 +12,7 @@ use std::time::Duration;
 use lsp_server::{Connection, Message, Notification, Request, RequestId};
 use lsp_types::notification::{Notification as _, PublishDiagnostics};
 
-use ipe_lsp_server::{LoadError, LoadedFile, LoadedProject, ModuleOrigin, ProjectLoader};
+use ipe_lsp_server::{Anchors, LoadError, LoadedFile, LoadedProject, ModuleOrigin, ProjectLoader};
 
 // ---------------------------------------------------------------------------
 // lint.ipe workspace config test
@@ -56,6 +56,7 @@ impl ProjectLoader for WorkspaceLoader {
         Ok(LoadedProject {
             files,
             entry_module: vec!["Main".to_owned()],
+            anchors: Anchors::EveryUserModule,
             // `lint.ipe` is discovered at the workspace folder, not next to
             // the (possibly virtual) open file — matching the real driver,
             // which anchors on the project root it resolves, never the open
@@ -216,6 +217,7 @@ impl ProjectLoader for FixtureLoader {
         Ok(LoadedProject {
             files,
             entry_module: vec!["Main".to_owned()],
+            anchors: Anchors::EveryUserModule,
             lint_config_dir: ipe_lint::lint_config_dir(open_file),
         })
     }
@@ -598,6 +600,7 @@ impl ProjectLoader for CyclicLoader {
         Ok(LoadedProject {
             files,
             entry_module,
+            anchors: Anchors::EveryUserModule,
             lint_config_dir: ipe_lint::lint_config_dir(open_file),
         })
     }

@@ -21,7 +21,7 @@ use ipe_lsp_features::{PositionEncoding, diagnostics, offset};
 
 use crate::ServerError;
 use crate::loader::{
-    LoadDisposition, LoadError, LoadedFile, LoadedProject, ModuleOrigin, ProjectLoader,
+    Anchors, LoadDisposition, LoadError, LoadedFile, LoadedProject, ModuleOrigin, ProjectLoader,
 };
 
 /// The typed outcome of an LSP feature request. `null` is reserved for
@@ -73,13 +73,22 @@ struct Layout {
     entry_module: Vec<String>,
     /// The loaded modules (disk truth; overlays shadow it).
     disk: BTreeMap<Vec<String>, LoadedFile>,
+    /// The module of each anchor's normalized path: the only files this
+    /// layout analyses, publishes on, and answers requests for.
+    ///
+    /// A user module the load names no anchor is context, checked in
+    /// another universe ([`Anchors`]), so it maps to no module here.
     module_of_path: BTreeMap<PathBuf, Vec<String>>,
-    /// Reverse of `module_of_path`: a user module's normalized on-disk path.
+    /// Every user module's normalized on-disk path, anchor or context.
     ///
     /// Built once per layout in [`Layout::of`] so per-request URI resolution
     /// and per-edit overlay lookup are `O(log n)`, not a linear scan or a
     /// re-canonicalize.
     path_of_module: BTreeMap<Vec<String>, PathBuf>,
+    /// The normalized paths of the context modules: held, never analysed here.
+    context_paths: BTreeSet<PathBuf>,
+    /// The path whose load produced this layout; a reload from it yields the same universe.
+    loaded_from: PathBuf,
     /// The normalized path of each stdlib module's materialised read-only copy.
     ///
     /// A definition target only: no stdlib copy is ever a document the
@@ -114,12 +123,14 @@ impl LintSource {
 }
 
 impl Layout {
-    /// Index a loaded project, whose `lint.ipe` directory the loader resolved.
-    fn of(project: LoadedProject) -> Self {
+    /// Index the project loaded from `loaded_from`, whose `lint.ipe` directory the loader resolved.
+    fn of(project: LoadedProject, loaded_from: &Path) -> Self {
         Self::index(
             project.files,
             project.entry_module,
+            &project.anchors,
             LintSource::Project(project.lint_config_dir),
+            loaded_from,
         )
     }
 
@@ -127,17 +138,23 @@ impl Layout {
     fn index(
         files: BTreeMap<Vec<String>, LoadedFile>,
         entry_module: Vec<String>,
+        anchors: &Anchors,
         lint_source: LintSource,
+        loaded_from: &Path,
     ) -> Self {
         let path_of_module: BTreeMap<Vec<String>, PathBuf> = files
             .iter()
             .filter(|(_, file)| file.origin == ModuleOrigin::User)
             .map(|(module, file)| (module.clone(), normalize(&file.path)))
             .collect();
-        let module_of_path = path_of_module
+        let (anchored, context): (Vec<_>, Vec<_>) = path_of_module
             .iter()
+            .partition(|(module, _)| anchors.holds(module));
+        let module_of_path = anchored
+            .into_iter()
             .map(|(module, path)| (path.clone(), module.clone()))
             .collect();
+        let context_paths = context.into_iter().map(|(_, path)| path.clone()).collect();
         let stdlib_path_of_module = files
             .iter()
             .filter(|(_, file)| {
@@ -150,9 +167,16 @@ impl Layout {
             disk: files,
             module_of_path,
             path_of_module,
+            context_paths,
+            loaded_from: loaded_from.to_path_buf(),
             stdlib_path_of_module,
             lint_source,
         }
+    }
+
+    /// Whether this layout holds `path` as context, so analysing it here would judge it in a universe not its own.
+    fn holds_as_context(&self, path: &Path) -> bool {
+        self.context_paths.contains(path)
     }
 }
 
@@ -200,13 +224,27 @@ impl Served {
     }
 
     /// The path a watched-file event re-runs the load from, if any.
+    ///
+    /// A served layout reloads from the path it was loaded from, so the
+    /// reload keeps its universe: any other path it holds may be checked in
+    /// another one.
     fn watched_file_anchor(&self) -> Option<PathBuf> {
         match self {
             Self::Unloaded => None,
             Self::Refused { anchor, .. } => Some(anchor.clone()),
-            Self::Fallback(layout) | Self::Trusted(layout) => {
-                layout.module_of_path.keys().next().cloned()
-            }
+            Self::Fallback(layout) | Self::Trusted(layout) => Some(layout.loaded_from.clone()),
+        }
+    }
+
+    /// Whether an edit to `path` must re-run the load to analyse it in its own universe.
+    ///
+    /// An unloaded or degraded state retries ([`Served::retries_on_edit`]); a
+    /// trusted layout reloads only when it holds `path` as context, never per
+    /// keystroke on an anchor or on a file outside it.
+    fn reloads_on_edit_of(&self, path: &Path) -> bool {
+        match self {
+            Self::Trusted(layout) => layout.holds_as_context(path),
+            Self::Unloaded | Self::Fallback(_) | Self::Refused { .. } => self.retries_on_edit(),
         }
     }
 }
@@ -1009,10 +1047,11 @@ fn handle_notification(
                 apply_content_change(&mut overlay.text, change, encoding);
             }
             overlay.version = params.text_document.version;
-            if state.served.retries_on_edit() {
-                // Unloaded or degraded; the edit may have fixed the very
+            if state.served.reloads_on_edit_of(&path) {
+                // Unloaded or degraded, the edit may have fixed the very
                 // defect (a module header, an oversized import closure) that
-                // blocked the load.
+                // blocked the load; or the layout holds the edited file only
+                // as context, so its own universe is loaded.
                 ensure_project_fresh(state, loader, &path);
             }
             sync_and_recompute(state, diag_tx);
@@ -1042,8 +1081,15 @@ fn handle_notification(
             };
             let path = normalize(&path);
             state.overlays.remove(&path);
-            // The closed buffer reverts to disk truth.
-            ensure_project_fresh(state, loader, &path);
+            // The closed buffer reverts to disk truth, in the served layout's
+            // own universe: a reload from the closed path would serve the
+            // universe the closed file is checked in to the files still open.
+            // A stdlib copy is never a load anchor, so closing one reloads nothing.
+            let reload_from = match state.served.layout() {
+                Some(layout) if !state.is_stdlib_copy(&path) => layout.loaded_from.clone(),
+                Some(_) | None => path,
+            };
+            ensure_project_fresh(state, loader, &reload_from);
             sync_and_recompute(state, diag_tx);
         }
         DidChangeWatchedFiles::METHOD => {
@@ -1056,7 +1102,10 @@ fn handle_notification(
     }
 }
 
-/// Load the project for `path` if the current layout does not know it.
+/// Load the project for `path` unless the trusted layout is the universe `path` is checked in.
+///
+/// A layout holding `path` only as context is reloaded from `path`, so a
+/// file is analysed in its own universe whatever was opened before it.
 fn ensure_project(state: &mut State, loader: &dyn ProjectLoader, path: &Path) {
     if matches!(&state.served, Served::Trusted(layout) if layout.module_of_path.contains_key(path))
     {
@@ -1079,7 +1128,7 @@ fn ensure_project_fresh(state: &mut State, loader: &dyn ProjectLoader, path: &Pa
     let previous = std::mem::replace(&mut state.served, Served::Unloaded);
     state.served = match verdict {
         Ok(project) => {
-            let layout = Layout::of(project);
+            let layout = Layout::of(project, path);
             if !layout.stdlib_path_of_module.is_empty() {
                 state.stdlib_copies = layout.stdlib_path_of_module.values().cloned().collect();
             }
@@ -1098,8 +1147,12 @@ fn ensure_project_fresh(state: &mut State, loader: &dyn ProjectLoader, path: &Pa
             // A degraded load keeps a previously-good layout rather than
             // replacing it: a fallback would drop every other module from the
             // salsa root and clear their real diagnostics on the next publish.
-            // Save and watched-file events retry unconditionally.
-            (LoadDisposition::Degrade, Served::Trusted(layout)) => {
+            // Save and watched-file events retry unconditionally. A layout
+            // holding `path` only as context is not kept: it would analyse
+            // `path` in a universe the compiler does not check it in.
+            (LoadDisposition::Degrade, Served::Trusted(layout))
+                if !layout.holds_as_context(path) =>
+            {
                 eprintln!("[ipe lsp] project load failed, keeping the last good layout: {err}");
                 Served::Trusted(layout)
             }
@@ -1107,7 +1160,10 @@ fn ensure_project_fresh(state: &mut State, loader: &dyn ProjectLoader, path: &Pa
                 eprintln!("[ipe lsp] project load failed: {err}");
                 Served::Fallback(layout)
             }
-            (LoadDisposition::Degrade, Served::Unloaded | Served::Refused { .. }) => {
+            (
+                LoadDisposition::Degrade,
+                Served::Trusted(_) | Served::Unloaded | Served::Refused { .. },
+            ) => {
                 eprintln!("[ipe lsp] project load failed: {err}");
                 // Degrade to a single-file layout so parse diagnostics still
                 // flow for the open buffer; retried on the next edit.
@@ -1134,7 +1190,13 @@ fn single_file_layout(path: &Path, text: String) -> Layout {
             origin: ModuleOrigin::User,
         },
     );
-    Layout::index(files, module, LintSource::Unresolved)
+    Layout::index(
+        files,
+        module,
+        &Anchors::EveryUserModule,
+        LintSource::Unresolved,
+        path,
+    )
 }
 
 fn module_name_fallback(path: &Path) -> String {
@@ -1285,9 +1347,12 @@ fn recompute(state: &mut State, diag_tx: &Sender<DiagnosticsBatch>) {
     let db = state.db.db().clone();
     let encoding = state.encoding;
     let entry_module = state.entry_module().to_vec();
+    // Only an anchor is published on and linted: a context module is checked
+    // in another universe, so a finding in it is re-attributed to the entry
+    // as the program's own, never published on the context file.
     let mut uri_of: BTreeMap<Vec<String>, Url> = BTreeMap::new();
     if let Some(layout) = state.served.layout() {
-        for (module, path) in &layout.path_of_module {
+        for (path, module) in &layout.module_of_path {
             if let Ok(uri) = Url::from_file_path(path) {
                 uri_of.insert(module.clone(), uri);
             }
@@ -1924,7 +1989,7 @@ fn publish(state: &mut State, connection: &Connection, batch: DiagnosticsBatch) 
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
@@ -1933,12 +1998,13 @@ mod tests {
 
     use super::input_sync::sync_inputs_alone as sync_inputs;
     use super::{
-        Connection, DiagnosticsBatch, DidChangeTextDocument, DidChangeWatchedFiles,
+        Anchors, Connection, DiagnosticsBatch, DidChangeTextDocument, DidChangeWatchedFiles,
         DidCloseTextDocument, DidOpenTextDocument, FeatureOutcome, Layout, LoadedFile,
         LoadedProject, Message, ModuleOrigin, Notification, Overlay, Path, PathBuf,
         PositionEncoding, ProjectLoader, PublishDiagnostics, PublishDiagnosticsParams, Served,
-        State, TextDocumentContentChangeEvent, Url, code_action_result, ensure_project_fresh,
-        handle_notification, normalize, publish, recompute, sync_and_recompute, workspace_roots_of,
+        State, TextDocumentContentChangeEvent, Url, code_action_result, ensure_project,
+        ensure_project_fresh, handle_notification, normalize, publish, recompute,
+        sync_and_recompute, workspace_roots_of,
     };
     use crate::loader::{LimitSource, LoadDisposition, LoadError};
     use ipe_lint::{LintConfigLoadError, WorkspaceReadError, load_lint_config};
@@ -2089,6 +2155,7 @@ mod tests {
             Ok(LoadedProject {
                 files,
                 entry_module: vec!["Main".to_owned()],
+                anchors: Anchors::EveryUserModule,
                 lint_config_dir: self.root.clone(),
             })
         }
@@ -2321,6 +2388,7 @@ mod tests {
             Ok(LoadedProject {
                 files,
                 entry_module: vec!["Main".to_owned()],
+                anchors: Anchors::EveryUserModule,
                 lint_config_dir: ipe_lint::lint_config_dir(open_file),
             })
         }
@@ -2498,6 +2566,7 @@ mod tests {
             Ok(LoadedProject {
                 files,
                 entry_module: vec!["Main".to_owned()],
+                anchors: Anchors::EveryUserModule,
                 lint_config_dir: ipe_lint::lint_config_dir(open_file),
             })
         }
@@ -2620,6 +2689,7 @@ mod tests {
             Ok(LoadedProject {
                 files,
                 entry_module: vec!["Main".to_owned()],
+                anchors: Anchors::EveryUserModule,
                 lint_config_dir: ipe_lint::lint_config_dir(open_file),
             })
         }
@@ -2856,6 +2926,7 @@ mod tests {
             Ok(LoadedProject {
                 files,
                 entry_module: vec!["Main".to_owned()],
+                anchors: Anchors::EveryUserModule,
                 lint_config_dir: ipe_lint::lint_config_dir(open_file),
             })
         }
@@ -3300,9 +3371,10 @@ mod tests {
         let project = LoadedProject {
             files,
             entry_module: vec!["Main".to_owned()],
+            anchors: Anchors::EveryUserModule,
             lint_config_dir: ipe_lint::lint_config_dir(&main_path),
         };
-        state.served = Served::Trusted(Layout::of(project));
+        state.served = Served::Trusted(Layout::of(project, &main_path));
         sync_inputs(&mut state);
         (state, helper_path, main_path)
     }
@@ -3781,6 +3853,218 @@ mod tests {
         if let Some(worker) = state.worker.take() {
             let _ = worker.join();
         }
+    }
+
+    /// A project of two universes, as the driver serves one with a test program.
+    ///
+    /// `tests/Main` imports the `src/` module `Util`. A load from
+    /// `tests/Main` serves the test program, where `Util` is context; a load
+    /// from any other path serves the build, where every module is an anchor.
+    /// A load from `failing` degrades.
+    struct TwoUniverseLoader {
+        tests_main: PathBuf,
+        src_main: PathBuf,
+        src_util: PathBuf,
+        failing: Option<PathBuf>,
+        loads: AtomicUsize,
+        loaded_from: std::sync::Mutex<Vec<PathBuf>>,
+    }
+
+    impl TwoUniverseLoader {
+        fn new(name: &str) -> Self {
+            let root = PathBuf::from(format!("/lsp-two-universes-{name}"));
+            Self {
+                tests_main: root.join("tests").join("Main.ipe"),
+                src_main: root.join("src").join("Main.ipe"),
+                src_util: root.join("src").join("Util.ipe"),
+                failing: None,
+                loads: AtomicUsize::new(0),
+                loaded_from: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn user(path: &Path) -> LoadedFile {
+            LoadedFile {
+                path: path.to_path_buf(),
+                text: String::new(),
+                origin: ModuleOrigin::User,
+            }
+        }
+
+        fn last_loaded_from(&self) -> Option<PathBuf> {
+            self.loaded_from
+                .lock()
+                .ok()
+                .and_then(|from| from.last().cloned())
+        }
+    }
+
+    impl ProjectLoader for TwoUniverseLoader {
+        fn load(
+            &self,
+            _workspace_roots: &[PathBuf],
+            open_file: &Path,
+            _open_text: Option<&str>,
+        ) -> Result<LoadedProject, LoadError> {
+            self.loads.fetch_add(1, Ordering::SeqCst);
+            if let Ok(mut from) = self.loaded_from.lock() {
+                from.push(open_file.to_path_buf());
+            }
+            if self.failing.as_deref() == Some(open_file) {
+                return Err(LoadError::Pipeline("transient".to_owned()));
+            }
+            let main = vec!["Main".to_owned()];
+            let util = vec!["Util".to_owned()];
+            let (main_file, anchors) = if open_file == self.tests_main {
+                (&self.tests_main, BTreeSet::from([main.clone()]))
+            } else {
+                (&self.src_main, BTreeSet::from([main.clone(), util.clone()]))
+            };
+            let files = BTreeMap::from([
+                (main.clone(), Self::user(main_file)),
+                (util, Self::user(&self.src_util)),
+            ]);
+            Ok(LoadedProject {
+                files,
+                entry_module: main,
+                anchors: Anchors::Only(anchors),
+                lint_config_dir: PathBuf::from("/lsp-two-universes-lint"),
+            })
+        }
+    }
+
+    fn uri(path: &Path) -> Url {
+        Url::from_file_path(path).expect("file uri")
+    }
+
+    /// A `src/` module the test program imports is reloaded in the build once it is opened.
+    ///
+    /// The test program holds `src/Util` only as context: it is neither
+    /// located nor published on there, and opening it loads the build, the
+    /// universe `ipe type-check` checks it in.
+    #[test]
+    fn opening_a_context_module_after_the_test_program_loads_its_own_universe() {
+        let loader = TwoUniverseLoader::new("open");
+        let mut state = State::new(Vec::new(), PositionEncoding::Utf16);
+        ensure_project(&mut state, &loader, &loader.tests_main);
+        assert!(
+            state.module_of_path(&loader.src_util).is_none(),
+            "a context module is not served by the test program"
+        );
+        ensure_project(&mut state, &loader, &loader.src_util);
+        assert_eq!(
+            loader.loads.load(Ordering::SeqCst),
+            2,
+            "opening a context module reloads"
+        );
+        assert_eq!(
+            state.module_of_path(&loader.src_util),
+            Some(&vec!["Util".to_owned()])
+        );
+        assert_eq!(
+            state.module_of_path(&loader.tests_main),
+            None,
+            "the build never serves a tests/ file"
+        );
+        ensure_project(&mut state, &loader, &loader.src_util);
+        assert_eq!(
+            loader.loads.load(Ordering::SeqCst),
+            2,
+            "an anchor never reloads on open"
+        );
+    }
+
+    /// An edit to a context module reloads its universe; an edit to an anchor never does.
+    #[test]
+    fn an_edit_to_a_context_module_loads_its_own_universe() {
+        let loader = TwoUniverseLoader::new("edit");
+        let (diag_tx, _diag_rx) = crossbeam_channel::unbounded::<DiagnosticsBatch>();
+        let mut state = State::new(Vec::new(), PositionEncoding::Utf16);
+        for path in [&loader.tests_main, &loader.src_util] {
+            state.overlays.insert(
+                path.clone(),
+                Overlay {
+                    text: String::new(),
+                    version: 0,
+                },
+            );
+        }
+        ensure_project_fresh(&mut state, &loader, &loader.tests_main);
+        did_change(&mut state, &loader, &loader.tests_main, "", &diag_tx);
+        assert_eq!(
+            loader.loads.load(Ordering::SeqCst),
+            1,
+            "an anchor edit never reloads"
+        );
+        did_change(&mut state, &loader, &loader.src_util, "", &diag_tx);
+        assert_eq!(loader.loads.load(Ordering::SeqCst), 2);
+        assert_eq!(loader.last_loaded_from(), Some(loader.src_util.clone()));
+        assert!(state.module_of_path(&loader.src_util).is_some());
+        if let Some(worker) = state.worker.take() {
+            let _ = worker.join();
+        }
+    }
+
+    /// A watched-file event and a close reload the universe the layout was loaded from.
+    #[test]
+    fn a_watched_file_event_or_a_close_keeps_the_served_universe() {
+        let loader = TwoUniverseLoader::new("watched");
+        let (diag_tx, _diag_rx) = crossbeam_channel::unbounded::<DiagnosticsBatch>();
+        let mut state = State::new(Vec::new(), PositionEncoding::Utf16);
+        ensure_project_fresh(&mut state, &loader, &loader.tests_main);
+        assert_eq!(
+            state.served.watched_file_anchor(),
+            Some(loader.tests_main.clone())
+        );
+        did_change_watched_files(&mut state, &loader, &diag_tx);
+        assert_eq!(loader.last_loaded_from(), Some(loader.tests_main.clone()));
+        let close = lsp_types::DidCloseTextDocumentParams {
+            text_document: lsp_types::TextDocumentIdentifier {
+                uri: uri(&loader.src_util),
+            },
+        };
+        let note = Notification::new(DidCloseTextDocument::METHOD.to_owned(), close);
+        handle_notification(&mut state, &loader, &note, &diag_tx);
+        assert_eq!(
+            loader.last_loaded_from(),
+            Some(loader.tests_main.clone()),
+            "closing a context module keeps the test program served"
+        );
+        assert!(state.module_of_path(&loader.tests_main).is_some());
+        if let Some(worker) = state.worker.take() {
+            let _ = worker.join();
+        }
+    }
+
+    /// A degraded load from a context module never keeps the layout that holds it as context.
+    #[test]
+    fn a_degraded_load_drops_a_layout_holding_the_path_as_context() {
+        let mut loader = TwoUniverseLoader::new("degrade");
+        loader.failing = Some(loader.src_util.clone());
+        let mut state = State::new(Vec::new(), PositionEncoding::Utf16);
+        state.overlays.insert(
+            loader.src_util.clone(),
+            Overlay {
+                text: String::new(),
+                version: 0,
+            },
+        );
+        ensure_project_fresh(&mut state, &loader, &loader.tests_main);
+        ensure_project(&mut state, &loader, &loader.src_util);
+        assert!(
+            matches!(&state.served, Served::Fallback(layout)
+                if layout.module_of_path.contains_key(&loader.src_util)),
+            "the buffer is served on its own, never in the test program"
+        );
+        let mut loader = TwoUniverseLoader::new("degrade-anchor");
+        loader.failing = Some(loader.src_main.clone());
+        ensure_project_fresh(&mut state, &loader, &loader.src_util);
+        ensure_project_fresh(&mut state, &loader, &loader.src_main);
+        assert!(
+            matches!(&state.served, Served::Trusted(layout)
+                if layout.module_of_path.contains_key(&loader.src_main)),
+            "a layout whose anchor degraded is kept"
+        );
     }
 }
 
