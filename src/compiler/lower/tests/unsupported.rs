@@ -1447,6 +1447,75 @@ fn fn_instantiating_a_bare_generic_slot_is_rejected() -> DResult<()> {
     Ok(())
 }
 
+/// A curried lambda through a generic forwarder over `Task.map` is refused as IPE-L0107.
+///
+/// `tmap : (a -> b) -> Task Error a -> Task Error b` forwards to a
+/// concrete-strength kernel, so the type checker lets its bare `b` through;
+/// the lambda `\x -> \y -> x` instantiates `b` at a function, which the
+/// generic-parameter carrier check refuses at the call.
+#[test]
+fn a_curried_lambda_through_a_task_map_forwarder_is_rejected() -> DResult<()> {
+    let mut i = Interner::new();
+    let main = i.intern("main")?;
+    let tmap = i.intern("tmap")?;
+    let x = i.intern("x")?;
+    let y = i.intern("y")?;
+    let int = ty_int(&mut i)?;
+    let int_to_int = Ty::Fun(Box::new(int.clone()), Box::new(int.clone()));
+    let curried = Ty::Fun(Box::new(int), Box::new(int_to_int));
+    let arg_span = Span::new(40, 56);
+    let lambda = Located::new(
+        arg_span,
+        canon::Expr_::Lambda(
+            vec![Located::new(Span::new(41, 42), canon::Pattern_::PVar(x))],
+            Box::new(Located::new(
+                Span::new(46, 56),
+                canon::Expr_::Lambda(
+                    vec![Located::new(Span::new(47, 48), canon::Pattern_::PVar(y))],
+                    Box::new(Located::new(Span::new(52, 53), canon::Expr_::VarLocal(x))),
+                ),
+            )),
+        ),
+    );
+    let callee = Located::new(
+        Span::new(33, 37),
+        canon::Expr_::VarTopLevel {
+            module: vec![],
+            name: tmap,
+        },
+    );
+    let call_span = Span::new(33, 57);
+    let body = Located::new(
+        call_span,
+        canon::Expr_::Call(Box::new(callee), vec![lambda]),
+    );
+    let def = canon::Def::Typed {
+        home: vec![],
+        name: Located::new(Span::new(30, 32), main),
+        free_vars: Vec::new(),
+        patterns: Vec::new(),
+        body,
+        ty: con_int(&mut i)?,
+    };
+    // `tmap : (a -> b) -> Task Error a -> Task Error b`.
+    let task_a = ty_task(Ty::Var(0), &mut i)?;
+    let task_b = ty_task(Ty::Var(1), &mut i)?;
+    let mut env = BTreeMap::new();
+    env.insert(
+        (vec![], tmap),
+        Ty::Fun(
+            Box::new(Ty::Fun(Box::new(Ty::Var(0)), Box::new(Ty::Var(1)))),
+            Box::new(Ty::Fun(Box::new(task_a), Box::new(task_b))),
+        ),
+    );
+    let mut regions = BTreeMap::new();
+    regions.insert(arg_span, curried);
+    let callee_def = resolvable_callee_def(&mut i, tmap)?;
+    let res = run_with_regions(Vec::new(), vec![callee_def, def], env, regions, &mut i);
+    assert_unsupported(res, Feature::FnCarrierConflict, IPE_L0107, call_span);
+    Ok(())
+}
+
 #[test]
 fn hof_argument_matching_a_declared_arrow_stays_accepted() -> DResult<()> {
     // The over-rejection tripwire: a genuine higher-order function
@@ -2517,6 +2586,58 @@ fn list_foldl_function_accumulator_is_refused() -> DResult<()> {
     let solved = arrow(step, arrow(acc.clone(), arrow(ty_list(int, &mut i)?, acc)));
     let (res, span) = lower_bare_kernel("List", "foldl", solved, &mut i)?;
     assert_unsupported(res, Feature::HofCallbackFunctionResult, IPE_L0154, span);
+    Ok(())
+}
+
+/// `Task Error payload` as a solved type.
+fn ty_task(payload: Ty, i: &mut Interner) -> DResult<Ty> {
+    Ok(Ty::Con {
+        module: Vec::new(),
+        name: i.intern("Task")?,
+        args: vec![
+            Ty::Con {
+                module: Vec::new(),
+                name: i.intern("Error")?,
+                args: Vec::new(),
+            },
+            payload,
+        ],
+    })
+}
+
+/// `Task.map` solved with a curried callback (`Task.map (\x -> \y -> x)`) fails closed at lowering.
+///
+/// A boxed-wrapper kernel applies its stored callback at the exact arity of
+/// its runtime slot (`task_map` takes a one-argument closure), so the
+/// backstop refuses the arrow-valued final result with IPE-L0154 at the
+/// kernel reference, independently of the type checker's obligation.
+#[test]
+fn task_map_curried_callback_is_refused() -> DResult<()> {
+    let mut i = Interner::new();
+    let int = ty_int(&mut i)?;
+    let int_to_int = arrow(int.clone(), int.clone());
+    let callback = arrow(int.clone(), int_to_int.clone());
+    let solved = arrow(
+        callback,
+        arrow(ty_task(int, &mut i)?, ty_task(int_to_int, &mut i)?),
+    );
+    let (res, span) = lower_bare_kernel("Task", "map", solved, &mut i)?;
+    assert_unsupported(res, Feature::HofCallbackFunctionResult, IPE_L0154, span);
+    Ok(())
+}
+
+/// `Task.map` solved with a plain-result callback passes the backstop.
+#[test]
+fn task_map_plain_callback_passes_backstop() -> DResult<()> {
+    let mut i = Interner::new();
+    let int = ty_int(&mut i)?;
+    let task_int = ty_task(int.clone(), &mut i)?;
+    let solved = arrow(arrow(int.clone(), int), arrow(task_int.clone(), task_int));
+    let (res, _span) = lower_bare_kernel("Task", "map", solved, &mut i)?;
+    assert!(
+        !is_hof_callback_refusal(&res),
+        "a plain-result callback must not trip IPE-L0154: {res:?}"
+    );
     Ok(())
 }
 

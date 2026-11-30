@@ -334,12 +334,14 @@ obligation_flags! {
     /// sound lowering and would reach `cargo build` as E0593/E0277/E0308.
     /// A callback whose result is `Con`-headed in the scheme (`andThen`,
     /// `traverse`) needs no bit: a curried callback there is already a plain
-    /// type mismatch. `Task`/`Cmd`/`Sub`/`Decoder` kernels box their
-    /// callbacks and are exempt. Deliberately SHALLOW on structure
-    /// (only the head, never nested — see [`Self::has_hof_kernel_result`]):
-    /// a collection-of-functions payload is a different, already-gated
-    /// hazard. Fails CLOSED on a bare variable, exactly like every sibling
-    /// bit. See `docs/adr/0001-language-semantics-and-types.md`.
+    /// type mismatch. Deliberately SHALLOW on structure (only the head,
+    /// never nested — see [`Self::has_hof_kernel_result`]): a
+    /// collection-of-functions payload is a different, already-gated hazard.
+    /// Fails CLOSED on a bare variable, exactly like every sibling bit. This
+    /// is the strict strength, tied for a kernel whose
+    /// `StdlibKernel::hof_result_duty` is `Strict`; the others carry
+    /// [`Self::HOF_KERNEL_RESULT_CONCRETE`]. See
+    /// `docs/adr/0001-language-semantics-and-types.md`.
     HOF_KERNEL_RESULT = 9;
     /// The SQL-bind-parameter obligation: this variable is the ELEMENT type of
     /// a `List a` argument bound into `Db.exec` / `Db.query` / `Db.queryDecode`'s
@@ -363,6 +365,18 @@ obligation_flags! {
     /// types only. Defaulted to `String` when a call-site instantiation is
     /// left completely unconstrained (an empty `Log.*With` attribute list).
     INTERPOLABLE = 11;
+    /// The concrete-strength higher-order-kernel callback-result obligation.
+    ///
+    /// The same duty as [`Self::HOF_KERNEL_RESULT`] — the callback's final
+    /// result must not be a function, since the runtime kernel applies the
+    /// callback at its exact arity — tied for a kernel whose
+    /// `StdlibKernel::hof_result_duty` is `Concrete` (a `Task`/`Cmd`/`Sub`/
+    /// `Decoder` result or a non-`Pure` class). A bare variable passes, so a
+    /// generic forwarder over such a kernel (`Codec.map`, a view helper over
+    /// `msg`) stays accepted; a function or the wildcard fails. A function
+    /// reaching the variable through a forwarder is refused at lowering by the
+    /// generic-parameter carrier check and the callback-result backstop.
+    HOF_KERNEL_RESULT_CONCRETE = 12;
 }
 
 impl TyBounds {
@@ -435,6 +449,12 @@ impl TyBounds {
     pub const fn hof_kernel_result() -> Self {
         Self(Self::HOF_KERNEL_RESULT)
     }
+    /// The concrete-strength callback-result obligation — see
+    /// [`Self::HOF_KERNEL_RESULT_CONCRETE`].
+    #[must_use]
+    pub const fn hof_kernel_result_concrete() -> Self {
+        Self(Self::HOF_KERNEL_RESULT_CONCRETE)
+    }
     /// The SQL-bind-parameter obligation — see [`Self::SQL_PARAM`].
     #[must_use]
     pub const fn sql_param() -> Self {
@@ -496,6 +516,12 @@ impl TyBounds {
     #[must_use]
     pub const fn has_hof_kernel_result(self) -> bool {
         self.0 & Self::HOF_KERNEL_RESULT != 0
+    }
+    /// Whether the concrete-strength callback-result obligation is set —
+    /// see [`Self::HOF_KERNEL_RESULT_CONCRETE`].
+    #[must_use]
+    pub const fn has_hof_kernel_result_concrete(self) -> bool {
+        self.0 & Self::HOF_KERNEL_RESULT_CONCRETE != 0
     }
     /// Whether the SQL-bind-parameter obligation is set — see
     /// [`Self::SQL_PARAM`].
@@ -908,6 +934,7 @@ mod obligation_flag_tests {
             TyBounds::hof_kernel_result(),
             TyBounds::sql_param(),
             TyBounds::interpolable(),
+            TyBounds::hof_kernel_result_concrete(),
         ];
         assert_eq!(TyBounds::ALL_BITS.len(), named.len());
         for (i, flag) in named.iter().enumerate() {

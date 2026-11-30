@@ -1402,6 +1402,7 @@ mod tests {
             TyBounds::hof_kernel_result(),
             TyBounds::sql_param(),
             TyBounds::interpolable(),
+            TyBounds::hof_kernel_result_concrete(),
         ] {
             assert_eq!(
                 super_admits_record(bounds),
@@ -1410,6 +1411,7 @@ mod tests {
             );
         }
         assert!(super_admits_record(TyBounds::hof_kernel_result()));
+        assert!(super_admits_record(TyBounds::hof_kernel_result_concrete()));
         assert!(!super_admits_record(TyBounds::add()));
     }
 

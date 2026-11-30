@@ -1,4 +1,5 @@
 use ipe_diagnostics::{Candidates, NameError};
+use ipe_kernels::HofResultDuty;
 
 use super::{
     BTreeMap, Builder, CtorKey, DResult, Diagnostic, Feature, FlatType, LowerError, ModuleHome,
@@ -558,7 +559,9 @@ impl Builder<'_> {
     /// callback whose final result is itself an arrow has no sound lowering.
     /// [`StdlibKernel::hof_result_vars`] names those variables from the
     /// kernel's scheme shape; each is tied to a fresh super-typed variable
-    /// carrying [`TyBounds::hof_kernel_result`]. The obligation rides the
+    /// carrying the strength [`StdlibKernel::hof_result_duty`] derives:
+    /// [`TyBounds::hof_kernel_result`] for a strict kernel,
+    /// [`TyBounds::hof_kernel_result_concrete`] otherwise. The obligation rides the
     /// union-find variable minted for this kernel reference, so it holds
     /// through every aliasing of the reference: piped, `let`-bound,
     /// re-exported, passed as an argument, or stored in a record. A classified
@@ -570,12 +573,16 @@ impl Builder<'_> {
         vars: &BTreeMap<u32, VarId>,
         span: Span,
     ) -> DResult<()> {
+        let duty = match k.hof_result_duty() {
+            HofResultDuty::Strict => TyBounds::hof_kernel_result(),
+            HofResultDuty::Concrete => TyBounds::hof_kernel_result_concrete(),
+        };
         for raw in k.hof_result_vars().vars() {
             let result_var = *vars.get(&u32::from(raw)).ok_or(Diagnostic::Lower {
                 span,
                 msg: LowerError::Unsupported(Feature::Kernels),
             })?;
-            let s = self.kernel_duty_var(k, TyBounds::hof_kernel_result(), span)?;
+            let s = self.kernel_duty_var(k, duty, span)?;
             self.eq(span, result_var, s)?;
         }
         Ok(())
