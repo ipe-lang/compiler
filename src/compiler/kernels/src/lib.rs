@@ -1285,7 +1285,10 @@ const fn final_result(shape: &TyShape) -> &TyShape {
 /// A function is a callback: its final result, when a bare variable, is
 /// recorded, and neither its parameters nor a structured result are entered.
 /// A constructor argument, a tuple element, and a record field are searched
-/// for callbacks they carry (`andMap`'s `Maybe (a -> b)`).
+/// for callbacks they carry (`andMap`'s `Maybe (a -> b)`). An opaque boxed
+/// wrapper's argument is its payload, never a callback the kernel applies
+/// (`required`'s `Decoder (a -> b)` is the pipeline chain), so it is not
+/// entered.
 const fn collect_callback_results(shape: &TyShape, found: CallbackResults) -> CallbackResults {
     match shape {
         TyShape::Fun(..) => match final_result(shape) {
@@ -1296,6 +1299,7 @@ const fn collect_callback_results(shape: &TyShape, found: CallbackResults) -> Ca
             | TyShape::Record { .. }
             | TyShape::Unit => found,
         },
+        TyShape::Con(tag, _) if tag.is_opaque_boxed_wrapper() => found,
         TyShape::Con(_, items) | TyShape::Tuple(items) => {
             let mut acc = found;
             let mut rest: &[TyShape] = items;
@@ -1321,7 +1325,8 @@ const fn collect_callback_results(shape: &TyShape, found: CallbackResults) -> Ca
 /// The scheme variables returned by the callbacks among the first `arity` arguments of scheme `shape`.
 ///
 /// Each variable is the final result of a callback the kernel receives, at
-/// any depth inside an argument's constructors, tuples, and records. A
+/// any depth inside an argument's transparent constructors, tuples, and
+/// records; an opaque boxed wrapper's payload is not a callback. A
 /// callback whose final result is structured (`a -> Maybe b`) contributes
 /// nothing: a curried callback there is already a plain type mismatch.
 #[must_use]

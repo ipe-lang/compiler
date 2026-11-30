@@ -2092,7 +2092,8 @@ mod registry_phase_c_tests {
     /// escape unchecked.
     #[test]
     fn hof_result_vars_match_scheme_shapes() {
-        use ipe_kernels::{HofResultDuty, KernelClass, TyShape, applied_result};
+        use ipe_intern::Symbol;
+        use ipe_kernels::{BuiltinTag, HofResultDuty, KernelClass, TyShape, applied_result};
         use std::collections::BTreeSet;
 
         fn arrow_final(mut t: &Ty) -> &Ty {
@@ -2101,32 +2102,34 @@ mod registry_phase_c_tests {
             }
             t
         }
-        fn collect(t: &Ty, found: &mut BTreeSet<u32>) {
+        // An opaque boxed wrapper's argument is its payload, not a callback.
+        fn collect(t: &Ty, wrappers: &[Symbol], found: &mut BTreeSet<u32>) {
             match t {
                 Ty::Fun(..) => {
                     if let Ty::Var(v) = arrow_final(t) {
                         found.insert(*v);
                     }
                 }
+                Ty::Con { name, .. } if wrappers.contains(name) => {}
                 Ty::Con { args, .. } | Ty::Tuple(args) => {
                     for a in args {
-                        collect(a, found);
+                        collect(a, wrappers, found);
                     }
                 }
                 Ty::Record(fields, _) => {
                     for f in fields.values() {
-                        collect(f, found);
+                        collect(f, wrappers, found);
                     }
                 }
                 Ty::Var(_) | Ty::Wildcard | Ty::Unit => {}
             }
         }
-        fn oracle(scheme: &Ty, arity: u8) -> BTreeSet<u32> {
+        fn oracle(scheme: &Ty, arity: u8, wrappers: &[Symbol]) -> BTreeSet<u32> {
             let mut found = BTreeSet::new();
             let mut cur = scheme;
             for _ in 0..arity {
                 let Ty::Fun(param, rest) = cur else { break };
-                collect(param, &mut found);
+                collect(param, wrappers, &mut found);
                 cur = rest;
             }
             found
@@ -2134,6 +2137,13 @@ mod registry_phase_c_tests {
 
         let mut interner = Interner::new();
         let builtins = make_builder(&mut interner);
+        let wrappers = [
+            BuiltinTag::Task,
+            BuiltinTag::Cmd,
+            BuiltinTag::Sub,
+            BuiltinTag::Decoder,
+        ]
+        .map(|tag| builtins.builtin_symbol(tag));
         let mut uf = UnionFind::<Content>::new();
         let builder = Builder::for_scheme_table(&mut uf, &interner, builtins);
 
@@ -2148,7 +2158,7 @@ mod registry_phase_c_tests {
                 continue;
             };
             let decl = k.decl();
-            let derived = oracle(&scheme, decl.arity);
+            let derived = oracle(&scheme, decl.arity, &wrappers);
             assert_eq!(
                 classified, derived,
                 "{k:?}: classifier disagrees with the scheme's callback results",
@@ -2235,6 +2245,13 @@ mod registry_phase_c_tests {
         }
         // A structured callback result (`a -> Maybe b`) carries no bare result variable.
         assert!(StdlibKernel::MaybeAndThen.hof_result_vars().is_empty());
+        // A pipeline's `Decoder (a -> b)` is the chain payload, not a callback.
+        for k in [StdlibKernel::JsonDecPRequired, StdlibKernel::DbDecRequired] {
+            assert!(
+                k.hof_result_vars().is_empty(),
+                "{k:?}: a payload is no callback"
+            );
+        }
     }
 
     /// Every pinned kernel-obligation slot's scheme literally contains its
