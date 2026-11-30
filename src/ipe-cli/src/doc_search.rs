@@ -234,14 +234,32 @@ fn field_len(text: &str) -> usize {
     field(text).chars().count()
 }
 
+/// The length, in characters, of the trailing `segments` `.` segments of
+/// `spelling` as the matcher reads it: the part a dotted query of that many
+/// segments lines up with (`lsit` with `List` in `Ipe.List`), or the whole
+/// spelling when it has fewer.
+fn lined_up_len(spelling: &str, segments: usize) -> usize {
+    field(spelling)
+        .rsplit('.')
+        .take(segments)
+        .map(|segment| segment.chars().count() + 1)
+        .sum::<usize>()
+        .saturating_sub(1)
+}
+
 /// Rank `entries`, reached also through `aliases`, against `query`.
 ///
 /// Scans at most [`MAX_CANDIDATES`] entries and as many aliases; an alias of
 /// an entry outside the scan is ignored, and an alias is never listed: it
 /// scores for its canonical entry. Matches are ordered by `(tier, secondary,
 /// key length, kind, key)`, where the secondary is the edit distance (zero for
-/// every other tier); kind and key are unique together, so the order is total
-/// and every run returns the same list. The key length counts at most
+/// every other tier). In the typo tier the distance is measured on the
+/// trailing segments the query lines up with, its qualifier free, so peers
+/// order by `(lined-up length, kind, key length, key)` instead: the shortest
+/// lined-up part over the entry's spellings, key or alias, then the kind, so
+/// `lsit` lists the module `Ipe.List` beside the type `List` rather than
+/// behind it for its qualifier. Kind and key are unique together, so the order
+/// is total and every run returns the same list. A length counts at most
 /// [`FIELD_CHARS`] characters.
 /// When nothing matches, the ranking is [`Closeness::Nothing`] and lists no
 /// entry: a spelling within the typo bound would have matched [`Tier::Typo`].
@@ -263,17 +281,19 @@ where
             scanned.contains_key(&at).then_some((alias, at))
         })
         .collect();
+    // Each spelling is its own ranker target, so an entry keeps the lined-up
+    // length of the spelling that earned its distance.
+    let segments = query.folded().split('.').count();
     let universe = || {
         pool.iter()
             .map(|e| Spelling {
                 text: e.key.as_str(),
-                target: peer(e),
+                target: (peer(e), lined_up_len(&e.key, segments)),
             })
-            .chain(
-                alias_spellings
-                    .iter()
-                    .map(|&(text, target)| Spelling { text, target }),
-            )
+            .chain(alias_spellings.iter().map(|&(text, target)| Spelling {
+                text,
+                target: (target, lined_up_len(text, segments)),
+            }))
     };
 
     let typos = suggest::rank(
@@ -284,11 +304,15 @@ where
             threshold: Threshold::Relative,
         },
     );
-    let typo_of: BTreeMap<Peer<'a>, Distance> = typos
-        .hits
-        .iter()
-        .map(|h| (*h.target(), h.distance()))
-        .collect();
+    let mut typo_of: BTreeMap<Peer<'a>, (Distance, usize)> = BTreeMap::new();
+    for hit in &typos.hits {
+        let &(at, spelled) = hit.target();
+        let score = (hit.distance(), spelled);
+        typo_of
+            .entry(at)
+            .and_modify(|best| *best = (*best).min(score))
+            .or_insert(score);
+    }
     let cut = cut || typos.truncated;
 
     let mut matched: Vec<_> = pool
@@ -296,8 +320,14 @@ where
         .filter_map(|entry| {
             let at = peer(entry);
             let typo = typo_of.get(&at).copied();
-            let (tier, secondary) = classify(entry, &Folded::of(entry), query, typo)?;
-            Some(((tier, secondary, at), *entry))
+            let (tier, secondary) =
+                classify(entry, &Folded::of(entry), query, typo.map(|(d, _)| d))?;
+            let (key_len, kind, key) = at;
+            let order = match (tier, typo) {
+                (Tier::Typo, Some((_, lined_up))) => (lined_up, kind, key_len, key),
+                _ => (key_len, kind, key_len, key),
+            };
+            Some(((tier, secondary, order), *entry))
         })
         .collect();
 
@@ -816,6 +846,37 @@ mod tests {
         let ranked = rank(&entries, aliases, &query("List.redcue"));
         assert_eq!(keys(&ranked), ["Ipe.List.foldl"]);
         assert_eq!(ranked.closeness, Closeness::Match);
+    }
+
+    /// A typo tie reads the part of each spelling the query lines up with:
+    /// the module `Ipe.List` ties with the bare `List` and `list`, its kind
+    /// breaks the tie, and its qualifier never costs it the tie.
+    #[test]
+    fn a_typo_tie_ignores_the_qualifier_the_distance_ignores() {
+        let entries = vec![
+            entry(DocKind::Guide, "list", "Lists"),
+            entry(DocKind::Symbol, "List", "x"),
+            entry(DocKind::Module, "Ipe.List", "Ipe.List"),
+        ];
+        let ranked = plain(&entries, &query("lsit"));
+        assert_eq!(keys(&ranked), ["Ipe.List", "List", "list"]);
+    }
+
+    /// Within one kind a typo tie still lists the shorter key first, and an
+    /// alias ties through its own lined-up part.
+    #[test]
+    fn a_typo_tie_within_a_kind_lists_the_shorter_key_first() {
+        let entries = vec![
+            entry(DocKind::Symbol, "Ipe.Json.Decode.map", "x"),
+            entry(DocKind::Symbol, "Ipe.List.map", "x"),
+            entry(DocKind::Symbol, "Ipe.Sequence.each", "x"),
+        ];
+        let each = entries.last().expect("the aliased entry");
+        let ranked = rank(&entries, [("Sequence.map", each)], &query("mapp"));
+        assert_eq!(
+            keys(&ranked),
+            ["Ipe.List.map", "Ipe.Sequence.each", "Ipe.Json.Decode.map"]
+        );
     }
 
     #[test]

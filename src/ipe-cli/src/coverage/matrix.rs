@@ -35,7 +35,6 @@ pub fn static_columns() -> Result<Vec<Box<dyn AspectCheck<StdlibSymbol>>>, Cover
         Box::new(crate::coverage::columns_static::ClosedSchemeColumn::new()),
         Box::new(crate::coverage::columns_static::LayerAgreementColumn::new()?),
         // LANE B: register your columns here
-        Box::new(crate::coverage::columns_doc::DocumentedColumn::new()),
         Box::new(crate::coverage::columns_doc::DocExampleColumn::new()),
     ])
 }
@@ -44,7 +43,7 @@ pub fn static_columns() -> Result<Vec<Box<dyn AspectCheck<StdlibSymbol>>>, Cover
 ///
 /// These generate a minimal program per symbol and emit/build/run it (or lower
 /// it), so they are gated behind the E2E path — the heavy sweep runs only when
-/// the caller asks for it. The `documented` and `doc-example` columns stay in
+/// the caller asks for it. The `doc-example` column stays in
 /// [`static_columns`] because a doc-string type-check is cheap enough for the
 /// fast path.
 ///

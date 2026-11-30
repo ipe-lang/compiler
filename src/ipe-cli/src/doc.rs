@@ -898,23 +898,50 @@ pub(crate) fn build_doc_bundle_over(
                 }
             }
         }
+        // Every exposed member, documented or not, is an entry: a member the
+        // content index does not already file under its qualified key joins
+        // under that key, so a miss ranks it too. A built-in type or
+        // constructor joins with its rendered page; its key is canonical, so
+        // it stops being an alias of another symbol.
+        let (members, _kernel) = build_doc_index()?;
+        let builtins = BuiltinDocs::load()?;
+        let mut rows: Vec<BundleSource> = Vec::new();
+        let mut owned: BTreeSet<String> = BTreeSet::new();
+        for row in members.rows() {
+            let qualified = row.qualified();
+            let filed = idx.resolve(&qualified);
+            match row {
+                Row::Member { .. } => {
+                    if filed.is_none() {
+                        rows.push(BundleSource::with_body(qualified.clone(), qualified, ""));
+                    }
+                }
+                Row::Builtin(_) | Row::Ctor { .. } => {
+                    let canonical = filed.is_some_and(|entry| {
+                        matches!(entry.kind, ipe_docs::EntryKind::Symbol)
+                            && entry.source_key == qualified
+                    });
+                    if !canonical {
+                        let page = builtins.page(row);
+                        owned.insert(qualified.clone());
+                        rows.push(BundleSource::with_body(
+                            qualified.clone(),
+                            qualified,
+                            page.body,
+                        ));
+                    }
+                }
+            }
+        }
         let mut sources: Vec<BundleSource> = by_canonical
             .into_iter()
             .map(|(canonical, (body, mut aliases))| {
+                aliases.retain(|alias| !owned.contains(alias));
                 aliases.sort_unstable();
                 BundleSource::with_body(canonical, canonical, body).with_aliases(aliases)
             })
             .collect();
-        // Every exposed member, documented or not, is an entry: a member the
-        // content index does not already file under its qualified key joins
-        // under that key, so a miss ranks it too.
-        let (members, _kernel) = build_doc_index()?;
-        for row in members.rows() {
-            let qualified = row.qualified();
-            if idx.resolve(&qualified).is_none() {
-                sources.push(BundleSource::with_body(qualified.clone(), qualified, ""));
-            }
-        }
+        sources.append(&mut rows);
         sources
     };
 
@@ -1112,34 +1139,10 @@ fn run_doc_lookup_with_fuzzy(
     }
     let (members, mut kernel) = build_doc_index()?;
     match members.resolve(key) {
-        Some(MemberHit::One(row)) => {
-            let (module, written) = row_module_doc(row, &mut kernel)?;
-            render_member(&module, &row.name, written.as_ref(), format);
-            return Ok(());
-        }
+        Some(MemberHit::One(row)) => return render_row(row, &mut kernel, format),
         Some(MemberHit::Ambiguous(rows)) => {
-            // A key two members share opens neither: the miss lists exactly
-            // the owners, each as the qualified term that opens it.
-            let bundle = build_doc_bundle_over(&index, &DocsOverlay::Embedded)?;
-            let entries: Vec<&DocEntry> = rows
-                .iter()
-                .filter_map(|row| {
-                    bundle
-                        .resolve_qualified(&format!("symbol:{}", row.qualified()))
-                        .ok()
-                })
-                .collect();
-            let closeness = if entries.is_empty() {
-                Closeness::Nothing
-            } else {
-                Closeness::Match
-            };
-            let ranked = Ranked {
-                entries,
-                closeness,
-                truncated: false,
-            };
-            return Err(miss_error(key, &ranked, format));
+            // A key two rows share opens neither.
+            return Err(shared_key_error(key, &rows, &index, format)?);
         }
         None => {}
     }
@@ -1321,12 +1324,76 @@ fn build_doc_index() -> Result<(DocIndex, BTreeMap<String, ModuleDoc>), CliError
                 diag: diagnostic,
             })
         }
+        crate::doc_index::DocIndexError::Builtins(diagnostic) => builtin_table_error(*diagnostic),
     })?;
     Ok((index, kernel))
 }
 
-/// The documented module `row` belongs to, and the written signatures of its
-/// source, when it has one.
+/// The error for a key two or more rows share: a miss listing exactly the
+/// owners, each as the qualified term that opens it.
+///
+/// # Errors
+/// [`CliError`] when the doc bundle cannot be built.
+fn shared_key_error(
+    key: &str,
+    rows: &[&Row],
+    index: &Index,
+    format: OutputFormat,
+) -> Result<CliError, CliError> {
+    let bundle = build_doc_bundle_over(index, &DocsOverlay::Embedded)?;
+    let entries: Vec<&DocEntry> = rows
+        .iter()
+        .filter_map(|row| {
+            bundle
+                .resolve_qualified(&format!("symbol:{}", row.qualified()))
+                .ok()
+        })
+        .collect();
+    let closeness = if entries.is_empty() {
+        Closeness::Nothing
+    } else {
+        Closeness::Match
+    };
+    let ranked = Ranked {
+        entries,
+        closeness,
+        truncated: false,
+    };
+    Ok(miss_error(key, &ranked, format))
+}
+
+/// Render the one row a key named: a module member through its module's doc,
+/// a built-in type or constructor through [`BuiltinDocs`].
+///
+/// # Errors
+/// [`CliError`] when the member's module cannot be documented or the built-in
+/// tables cannot be read.
+fn render_row(
+    row: &Row,
+    kernel: &mut BTreeMap<String, ModuleDoc>,
+    format: OutputFormat,
+) -> Result<(), CliError> {
+    match row {
+        Row::Member { module, name } => {
+            let (doc, written) = row_module_doc(module, kernel)?;
+            render_member(&doc, name, written.as_ref(), format);
+        }
+        Row::Builtin(_) | Row::Ctor { .. } => {
+            let page = BuiltinDocs::load()?.page(row);
+            let shown = ShownMember {
+                key: page.key,
+                signature: page.signature,
+                heading: page.heading,
+                comment: &page.body,
+            };
+            render_shown(&shown, &page.module, &page.name, format);
+        }
+    }
+    Ok(())
+}
+
+/// The documented `module`, and the written signatures of its source, when it
+/// has one.
 ///
 /// Only the hit's own module is type-checked; a kernel module is taken from
 /// the `kernel` docs already built.
@@ -1334,12 +1401,12 @@ fn build_doc_index() -> Result<(DocIndex, BTreeMap<String, ModuleDoc>), CliError
 /// # Errors
 /// [`CliError`] when the module cannot be documented or its source does not parse.
 fn row_module_doc(
-    row: &Row,
+    module: &ipe_stdlib::StdlibModule,
     kernel: &mut BTreeMap<String, ModuleDoc>,
 ) -> Result<(ModuleDoc, Option<WrittenSignatures>), CliError> {
-    let dotted = row.module.dotted;
+    let dotted = module.dotted;
     let segments: Vec<String> = dotted.split('.').map(str::to_owned).collect();
-    let (doc, source) = match row.module.role {
+    let (doc, source) = match module.role {
         ipe_stdlib::Role::Kernel { veneer } => (
             kernel
                 .remove(dotted)
@@ -1436,18 +1503,18 @@ fn render_member(
     written: Option<&WrittenSignatures>,
     format: OutputFormat,
 ) {
-    use crate::screen::{Stream, emit_machine};
     let shown = shown_member(module, member, written);
+    render_shown(&shown, &module.name, member, format);
+}
+
+/// Render one shown entry per `format`, `module` and `member` naming it in
+/// `--json`.
+fn render_shown(shown: &ShownMember<'_>, module: &str, member: &str, format: OutputFormat) {
+    use crate::screen::{Stream, emit_machine};
     match format {
-        OutputFormat::Plain => emit_machine(Stream::Stdout, member_plain(&shown).as_str()),
+        OutputFormat::Plain => emit_machine(Stream::Stdout, member_plain(shown).as_str()),
         OutputFormat::Json => {
-            let mut out = member_json(
-                &shown.key,
-                &module.name,
-                member,
-                &shown.signature,
-                shown.comment,
-            );
+            let mut out = member_json(&shown.key, module, member, &shown.signature, shown.comment);
             out.push('\n');
             emit_machine(Stream::Stdout, &out);
         }
@@ -1554,6 +1621,259 @@ fn member_json(key: &str, module: &str, name: &str, signature: &str, contract: &
         json_string(signature),
         json_string(contract),
     )
+}
+
+/// The [`CliError`] for a built-in table the compiler cannot derive.
+fn builtin_table_error(diag: ipe_diagnostics::Diagnostic) -> CliError {
+    CliError::from(DiffError::Typecheck {
+        module: vec![ipe_stdlib::builtin_doc_module("").to_owned()],
+        diag: Box::new(diag),
+    })
+}
+
+/// One built-in union's source-visible constructors as `ipe doc` shows them.
+struct BuiltinUnion {
+    /// The type parameters, ` a` for `Maybe a`.
+    params: String,
+    /// The constructors, in declaration order.
+    ctors: Vec<BuiltinCtor>,
+}
+
+/// One built-in constructor as `ipe doc` shows it.
+struct BuiltinCtor {
+    /// The constructor's name.
+    name: &'static str,
+    /// Each payload type, parenthesised as a constructor argument.
+    args: Vec<String>,
+    /// The constructor as a function, `Int -> SqlValue`.
+    signature: String,
+}
+
+/// A built-in type or constructor as every format shows it.
+struct BuiltinPage {
+    /// The qualified key.
+    key: String,
+    /// The home module, empty for the types every module sees.
+    module: String,
+    /// The type's or constructor's name.
+    name: String,
+    /// The signature `--json` carries.
+    signature: String,
+    /// The first line a human or plain rendering opens with.
+    heading: String,
+    /// The prose, then the constructor list of a union.
+    body: String,
+}
+
+/// The documentation of every built-in type and constructor.
+///
+/// The prose is [`ipe_stdlib::BUILTIN_TYPE_DOCS`]; the constructors and their
+/// payloads are the compiler's own table over
+/// [`ipe_canon::builtins::BUILTIN_UNIONS`], never retyped here.
+struct BuiltinDocs {
+    /// Qualified key to prose.
+    prose: BTreeMap<String, String>,
+    /// Union type name to its constructors.
+    unions: BTreeMap<&'static str, BuiltinUnion>,
+}
+
+impl BuiltinDocs {
+    /// Read the prose sources and render the constructor table.
+    ///
+    /// # Errors
+    /// [`CliError`] when the compiler's constructor table cannot be derived.
+    fn load() -> Result<Self, CliError> {
+        let mut prose = BTreeMap::new();
+        for doc in ipe_stdlib::BUILTIN_TYPE_DOCS {
+            for (name, text) in scan_doc_comments(doc.source).bindings {
+                let key = if doc.home.is_empty() {
+                    name
+                } else {
+                    format!("{}.{name}", doc.home)
+                };
+                prose.insert(key, text);
+            }
+        }
+        Ok(Self {
+            prose,
+            unions: builtin_union_docs()?,
+        })
+    }
+
+    /// The prose of the built-in type keyed `qualified`, empty when it has none.
+    fn prose(&self, qualified: &str) -> &str {
+        self.prose.get(qualified).map_or("", String::as_str)
+    }
+
+    /// The constructors of built-in `row`, when it is a union source can build.
+    fn union_of(&self, row: &ipe_kernels::BuiltinRow) -> Option<&BuiltinUnion> {
+        if row.home() != ipe_kernels::KernelHome::Builtin {
+            return None;
+        }
+        self.unions
+            .get(row.name())
+            .filter(|union| !union.ctors.is_empty())
+    }
+
+    /// The page of a built-in type or constructor row; a member row's page is
+    /// its module's, so it has none here.
+    fn page(&self, row: &Row) -> BuiltinPage {
+        match row {
+            Row::Member { module, name } => BuiltinPage {
+                key: row.qualified(),
+                module: module.dotted.to_owned(),
+                name: name.clone(),
+                signature: String::new(),
+                heading: row.qualified(),
+                body: String::new(),
+            },
+            Row::Builtin(builtin) => self.type_page(builtin),
+            Row::Ctor { union, ctor } => self.ctor_page(union, ctor),
+        }
+    }
+
+    /// The page of built-in type `row`: its declaration, then its prose and,
+    /// for a union, its constructors.
+    fn type_page(&self, row: &ipe_kernels::BuiltinRow) -> BuiltinPage {
+        let key = crate::doc_index::builtin_qualified(row);
+        let module = match row.home() {
+            ipe_kernels::KernelHome::Builtin => String::new(),
+            ipe_kernels::KernelHome::Module(home) => home.to_owned(),
+        };
+        let mut body = self.prose(&key).to_owned();
+        let Some(union) = self.union_of(row) else {
+            let params = match row.params() {
+                ipe_kernels::TypeParams::Exact(n) => union_params(usize::from(n)),
+                ipe_kernels::TypeParams::OptionalMessage => " msg".to_owned(),
+                ipe_kernels::TypeParams::InferredCarrier => union_params(1),
+            };
+            return BuiltinPage {
+                heading: format!("type {key}{params}"),
+                signature: format!("type {}{params}", row.name()),
+                key,
+                module,
+                name: row.name().to_owned(),
+                body,
+            };
+        };
+        let ctor = |c: &BuiltinCtor| {
+            std::iter::once(c.name.to_owned())
+                .chain(c.args.iter().cloned())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let ctors: Vec<String> = union.ctors.iter().map(ctor).collect();
+        if !body.is_empty() {
+            body.push_str("\n\n");
+        }
+        let _ = write!(
+            body,
+            "```\ntype {}{}\n    = {}\n```",
+            row.name(),
+            union.params,
+            ctors.join("\n    | ")
+        );
+        let params = &union.params;
+        let signature = format!("type {}{params} = {}", row.name(), ctors.join(" | "));
+        BuiltinPage {
+            heading: format!("type {key}{params}"),
+            key,
+            module,
+            name: row.name().to_owned(),
+            signature,
+            body,
+        }
+    }
+
+    /// The page of constructor `ctor` of built-in union `union`: its signature
+    /// as a function, then its union's prose.
+    fn ctor_page(&self, union: &str, ctor: &str) -> BuiltinPage {
+        let key = format!("{union}.{ctor}");
+        let signature = self
+            .unions
+            .get(union)
+            .and_then(|u| u.ctors.iter().find(|c| c.name == ctor))
+            .map_or_else(String::new, |c| c.signature.clone());
+        BuiltinPage {
+            heading: format!("{key} : {signature}"),
+            key,
+            module: String::new(),
+            name: ctor.to_owned(),
+            signature,
+            body: self.prose(union).to_owned(),
+        }
+    }
+}
+
+/// Every built-in union's source-visible constructors, rendered from the
+/// compiler's constructor table, one variable namer per union so its
+/// parameters read alike across its constructors.
+///
+/// # Errors
+/// [`CliError`] when the compiler's constructor table cannot be derived.
+fn builtin_union_docs() -> Result<BTreeMap<&'static str, BuiltinUnion>, CliError> {
+    let mut interner = Interner::new();
+    let table = ipe_types::Builtins::new(&mut interner)
+        .and_then(|builtins| builtins.ctor_schemes(&mut interner))
+        .map_err(builtin_table_error)?;
+    let mut unions = BTreeMap::new();
+    for union in ipe_canon::builtins::BUILTIN_UNIONS {
+        let mut namer = VarNamer::new();
+        let mut params: Option<String> = None;
+        let mut ctors = Vec::new();
+        for (ctor, _, _) in union.ctors {
+            let Some((_, scheme)) = table.schemes.iter().find(|((_, u, c), _)| {
+                interner.resolve(*u) == Some(union.type_name) && interner.resolve(*c) == Some(*ctor)
+            }) else {
+                continue;
+            };
+            if params.is_none() {
+                let result = ty_to_doc(&scheme.result, &interner, &mut namer)
+                    .map_err(builtin_table_error)?;
+                let mut shown = String::new();
+                if let TyDoc::Con { args, .. } = &result {
+                    for arg in args {
+                        shown.push(' ');
+                        shown.push_str(&arg_signature(arg));
+                    }
+                }
+                params = Some(shown);
+            }
+            let mut args = Vec::new();
+            for arg in &scheme.arg_tys {
+                let doc = ty_to_doc(arg, &interner, &mut namer).map_err(builtin_table_error)?;
+                args.push(arg_signature(&doc));
+            }
+            let function = scheme
+                .arg_tys
+                .iter()
+                .rev()
+                .fold(scheme.result.clone(), |result, arg| {
+                    Ty::Fun(Box::new(arg.clone()), Box::new(result))
+                });
+            let doc = ty_to_doc(&function, &interner, &mut namer).map_err(builtin_table_error)?;
+            ctors.push(BuiltinCtor {
+                name: ctor,
+                args,
+                signature: plain_signature(&doc),
+            });
+        }
+        let doc = BuiltinUnion {
+            params: params.unwrap_or_default(),
+            ctors,
+        };
+        // Pages are keyed by the bare type name: a repeat would let one
+        // union's constructors answer for another's.
+        if unions.insert(union.type_name, doc).is_some() {
+            return Err(builtin_table_error(
+                ipe_diagnostics::Diagnostic::CompilerBug {
+                    where_: "doc.builtin_union_docs",
+                    detail: format!("built-in union `{}` is listed twice", union.type_name),
+                },
+            ));
+        }
+    }
+    Ok(unions)
 }
 
 /// `ipe doc --type "<type expr>"` — search the stdlib API by type signature.
@@ -3186,6 +3506,16 @@ fn query_module(
             Ok(())
         }
         ModuleQuery::Member(owner, member) => {
+            // A built-in type a module re-exports opens as the built-in it
+            // is, never as an empty member page of the re-exporting module.
+            if names_builtin(&member) {
+                let (members, mut kernel) = build_doc_index()?;
+                if let Some(MemberHit::One(row)) = members.resolve(module_name)
+                    && !matches!(row, Row::Member { .. })
+                {
+                    return render_row(row, &mut kernel, format);
+                }
+            }
             render_member(&owner, &member, None, format);
             Ok(())
         }
@@ -3193,10 +3523,33 @@ fn query_module(
             Err(ambiguous_module_error(module_name, &candidates, format))
         }
         ModuleQuery::Miss => {
-            let bundle = build_doc_bundle(&DocsOverlay::Embedded)?;
-            Err(doc_miss(term, &bundle, format))
+            // A capitalised term no module answers may still name a built-in
+            // type or constructor (`SqlValue`, `SqlInt`, `Tea.WebApp`).
+            let (members, mut kernel) = build_doc_index()?;
+            match members.resolve(module_name) {
+                Some(MemberHit::One(row)) => render_row(row, &mut kernel, format),
+                Some(MemberHit::Ambiguous(rows)) => {
+                    let index = build_index()?;
+                    Err(shared_key_error(module_name, &rows, &index, format)?)
+                }
+                None => {
+                    let bundle = build_doc_bundle(&DocsOverlay::Embedded)?;
+                    Err(doc_miss(term, &bundle, format))
+                }
+            }
         }
     }
+}
+
+/// Whether `name` is a built-in type's or a built-in constructor's name, so
+/// a member lookup under it may answer with a built-in row.
+fn names_builtin(name: &str) -> bool {
+    ipe_kernels::BUILTIN_TYPES
+        .iter()
+        .any(|row| row.name() == name)
+        || ipe_canon::builtins::BUILTIN_UNIONS
+            .iter()
+            .any(|union| union.ctors.iter().any(|(ctor, _, _)| *ctor == name))
 }
 
 /// A module's `--plain` listing, flush-left, one entry per line: `type Name a` for a type and
@@ -3530,9 +3883,20 @@ fn collect_heads<'a>(ty: &'a TyDoc, homes: &mut BTreeMap<&'a str, BTreeSet<&'a s
 /// link markup, so the flat string and the linked rendering can never drift
 /// apart the way two independently-written renderers could.
 pub(crate) fn plain_signature(ty: &TyDoc) -> String {
+    plain_at(ty, Prec::Top)
+}
+
+/// The link-free rendering of `ty` as a constructor argument: an application
+/// or an arrow parenthesised, `(List a)`.
+fn arg_signature(ty: &TyDoc) -> String {
+    plain_at(ty, Prec::Arg)
+}
+
+/// The link-free rendering of `ty` at precedence `prec`.
+fn plain_at(ty: &TyDoc, prec: Prec) -> String {
     let mut pieces = Vec::new();
     let heads = HeadStyle::of(ty);
-    push_ty(ty, None, &heads, Prec::Top, &mut pieces);
+    push_ty(ty, None, &heads, prec, &mut pieces);
     let mut out = String::new();
     for piece in &pieces {
         match piece {
@@ -6874,9 +7238,11 @@ mod tests {
             };
             for name in names {
                 let qualified = format!("{}.{name}", module.dotted);
+                // A re-exported built-in type answers as the built-in row.
                 if !matches!(
                     members.resolve(&qualified),
                     Some(MemberHit::One(row)) if row.qualified() == qualified
+                        || matches!(row, Row::Builtin(b) if b.name() == name)
                 ) {
                     missing.push(qualified);
                 }
@@ -6889,6 +7255,292 @@ mod tests {
             private > 0,
             "no page lists a private union any more: drop the exposing filter ({private})"
         );
+    }
+
+    /// The prose keys of `docs` (home, source) no documented built-in row of
+    /// `members` owns.
+    fn builtin_prose_orphans(members: &DocIndex, docs: &[(&str, &str)]) -> Vec<String> {
+        let documented: BTreeSet<String> = members
+            .rows()
+            .iter()
+            .filter_map(|row| match row {
+                Row::Builtin(b) => Some(crate::doc_index::builtin_qualified(b)),
+                _ => None,
+            })
+            .collect();
+        let mut orphans = Vec::new();
+        for (home, source) in docs {
+            for name in scan_doc_comments(source).bindings.into_keys() {
+                let key = if home.is_empty() {
+                    name
+                } else {
+                    format!("{home}.{name}")
+                };
+                if !documented.contains(&key) {
+                    orphans.push(key);
+                }
+            }
+        }
+        orphans
+    }
+
+    /// The documented built-in rows of `members` `prose` says nothing about.
+    fn builtin_rows_without_prose(members: &DocIndex, prose: &BuiltinDocs) -> Vec<String> {
+        members
+            .rows()
+            .iter()
+            .filter_map(|row| match row {
+                Row::Builtin(b) => Some(crate::doc_index::builtin_qualified(b)),
+                _ => None,
+            })
+            .filter(|key| prose.prose(key).trim().is_empty())
+            .collect()
+    }
+
+    /// Every built-in type is exactly one of: a documented row with prose, an
+    /// [`INTERNAL_BUILTINS`](crate::doc_index::INTERNAL_BUILTINS) entry, or a
+    /// member of a module that declares it. None is dropped by a filter.
+    #[test]
+    fn every_builtin_row_is_documented_or_internal() {
+        let (members, _kernel) = build_doc_index().expect("the member index builds");
+        let prose = BuiltinDocs::load().expect("the built-in tables load");
+        let mut wrong: Vec<String> = Vec::new();
+        for row in ipe_kernels::BUILTIN_TYPES {
+            let key = crate::doc_index::builtin_qualified(row);
+            let internal = crate::doc_index::INTERNAL_BUILTINS
+                .iter()
+                .any(|(name, _)| *name == key);
+            let declared = members.declared().iter().any(|(b, _)| *b == row);
+            let documented = members
+                .rows()
+                .iter()
+                .any(|r| matches!(r, Row::Builtin(b) if *b == row));
+            let kinds = usize::from(internal) + usize::from(declared) + usize::from(documented);
+            if kinds != 1 {
+                wrong.push(format!(
+                    "{key}: internal={internal} declared={declared} documented={documented}"
+                ));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "built-in rows not in exactly one class: {wrong:?}"
+        );
+        let missing = builtin_rows_without_prose(&members, &prose);
+        assert!(
+            missing.is_empty(),
+            "documented built-in types with no prose: {missing:?}"
+        );
+        let docs: Vec<(&str, &str)> = ipe_stdlib::BUILTIN_TYPE_DOCS
+            .iter()
+            .map(|doc| (doc.home, doc.source))
+            .collect();
+        let orphans = builtin_prose_orphans(&members, &docs);
+        assert!(
+            orphans.is_empty(),
+            "built-in prose no documented row owns: {orphans:?}"
+        );
+    }
+
+    /// Prose for a name no built-in row carries is reported, never ignored.
+    #[test]
+    fn builtin_prose_for_an_unknown_type_is_an_orphan() {
+        let (members, _kernel) = build_doc_index().expect("the member index builds");
+        let source = "module Builtins exposing (NotABuiltin)\n\n\n-- | Nothing.\ntype NotABuiltin\n    = NotABuiltin\n";
+        assert_eq!(
+            builtin_prose_orphans(&members, &[("", source)]),
+            vec!["NotABuiltin".to_owned()]
+        );
+    }
+
+    /// A documented built-in row with no prose is reported, never skipped.
+    #[test]
+    fn a_builtin_row_without_prose_is_reported() {
+        let (members, _kernel) = build_doc_index().expect("the member index builds");
+        let empty = BuiltinDocs {
+            prose: BTreeMap::new(),
+            unions: BTreeMap::new(),
+        };
+        assert!(
+            builtin_rows_without_prose(&members, &empty)
+                .iter()
+                .any(|key| key == "SqlValue"),
+            "an empty prose table must leave `SqlValue` undocumented"
+        );
+    }
+
+    /// A built-in union's page lists exactly its source-visible constructors,
+    /// in the compiler table's declaration order.
+    #[test]
+    fn a_builtin_union_page_lists_its_visible_constructors_in_order() {
+        let docs = BuiltinDocs::load().expect("the built-in tables load");
+        let visible = crate::doc_index::visible_ctors().expect("the constructor table builds");
+        for union in ipe_canon::builtins::BUILTIN_UNIONS {
+            let expected: Vec<&str> = union
+                .ctors
+                .iter()
+                .map(|(ctor, _, _)| *ctor)
+                .filter(|ctor| visible.contains(&(union.type_name, *ctor)))
+                .collect();
+            let shown: Vec<&str> = docs
+                .unions
+                .get(union.type_name)
+                .map(|u| u.ctors.iter().map(|c| c.name).collect())
+                .unwrap_or_default();
+            assert_eq!(shown, expected, "`{}` constructors", union.type_name);
+        }
+        let sql = ipe_kernels::BUILTIN_TYPES
+            .iter()
+            .find(|r| r.name() == "SqlValue" && r.home() == ipe_kernels::KernelHome::Builtin)
+            .expect("`SqlValue` is a built-in type");
+        let page = docs.type_page(sql);
+        assert!(
+            page.body.contains("type SqlValue\n    = SqlString ")
+                && page.body.contains("\n    | SqlInt "),
+            "{}",
+            page.body
+        );
+        assert!(
+            page.signature.starts_with("type SqlValue = "),
+            "{}",
+            page.signature
+        );
+    }
+
+    /// The stdlib entries known to show no prose, one qualified key per line;
+    /// the ledger only shrinks.
+    const DOC_PROSE_PENDING: &str = include_str!("doc_prose_pending.txt");
+
+    /// The qualified key of every row in `rows` whose `ipe doc` page shows no
+    /// prose: a member's doc comment, a built-in type's prose, a constructor's
+    /// union's prose.
+    fn entries_without_prose(
+        rows: &[&Row],
+        kernel: &mut BTreeMap<String, ModuleDoc>,
+        builtins: &BuiltinDocs,
+    ) -> Result<BTreeSet<String>, CliError> {
+        let mut modules: BTreeMap<&str, (ModuleDoc, Option<WrittenSignatures>)> = BTreeMap::new();
+        let mut missing = BTreeSet::new();
+        for row in rows {
+            let empty = match row {
+                Row::Member { module, name } => {
+                    let (doc, written) = match modules.entry(module.dotted) {
+                        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            entry.insert(row_module_doc(module, kernel)?)
+                        }
+                    };
+                    shown_member(doc, name, written.as_ref())
+                        .comment
+                        .trim()
+                        .is_empty()
+                }
+                Row::Builtin(builtin) => builtins
+                    .prose(&crate::doc_index::builtin_qualified(builtin))
+                    .trim()
+                    .is_empty(),
+                Row::Ctor { union, .. } => builtins.prose(union).trim().is_empty(),
+            };
+            if empty {
+                missing.insert(row.qualified());
+            }
+        }
+        Ok(missing)
+    }
+
+    /// Every reason `missing` is red against `pending`: an entry with no prose
+    /// the ledger does not list, and a listed entry that has prose.
+    fn reconcile_prose(missing: &BTreeSet<String>, pending: &BTreeSet<&str>) -> Vec<String> {
+        missing
+            .iter()
+            .filter(|key| !pending.contains(key.as_str()))
+            .map(|key| format!("{key}: add a doc comment"))
+            .chain(
+                pending
+                    .iter()
+                    .filter(|key| !missing.contains(**key))
+                    .map(|key| {
+                        format!("{key}: has prose; delete its line from doc_prose_pending.txt")
+                    }),
+            )
+            .collect()
+    }
+
+    /// Every entry `ipe doc` serves shows prose, or is listed in
+    /// `doc_prose_pending.txt`; a listed entry that gained prose is red too.
+    #[test]
+    fn every_stdlib_entry_has_prose() {
+        let (members, mut kernel) = build_doc_index().expect("the member index builds");
+        let builtins = BuiltinDocs::load().expect("the built-in tables load");
+        let rows: Vec<&Row> = members.rows().iter().collect();
+        let missing =
+            entries_without_prose(&rows, &mut kernel, &builtins).expect("every module documents");
+        let listed = DOC_PROSE_PENDING
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .count();
+        let pending = rot_ledger(DOC_PROSE_PENDING);
+        assert_eq!(pending.len(), listed, "a ledger key is listed twice");
+        let red = reconcile_prose(&missing, &pending);
+        assert!(red.is_empty(), "{}", red.join("\n"));
+    }
+
+    /// An entry with no prose the ledger does not list is red.
+    #[test]
+    fn an_unlisted_entry_without_prose_is_red() {
+        let builtins = BuiltinDocs::load().expect("the built-in tables load");
+        let row = Row::Ctor {
+            union: "NotABuiltinUnion",
+            ctor: "NotACtor",
+        };
+        let missing = entries_without_prose(&[&row], &mut BTreeMap::new(), &builtins)
+            .expect("a constructor row needs no module");
+        assert_eq!(
+            reconcile_prose(&missing, &BTreeSet::new()),
+            vec!["NotABuiltinUnion.NotACtor: add a doc comment".to_owned()]
+        );
+    }
+
+    /// A listed entry that has prose is red: the ledger only shrinks.
+    #[test]
+    fn a_listed_entry_with_prose_is_red() {
+        let (members, mut kernel) = build_doc_index().expect("the member index builds");
+        let builtins = BuiltinDocs::load().expect("the built-in tables load");
+        let row = members
+            .rows()
+            .iter()
+            .find(|r| r.qualified() == "SqlValue")
+            .expect("`SqlValue` has a row");
+        let missing =
+            entries_without_prose(&[row], &mut kernel, &builtins).expect("a built-in row loads");
+        assert_eq!(
+            reconcile_prose(&missing, &BTreeSet::from(["SqlValue"])),
+            vec!["SqlValue: has prose; delete its line from doc_prose_pending.txt".to_owned()]
+        );
+    }
+
+    /// Regenerates `doc_prose_pending.txt` from the current stdlib: its comment
+    /// header, then every entry with no prose, sorted.
+    #[test]
+    #[ignore = "writes doc_prose_pending.txt; run by hand after a stdlib doc edit"]
+    fn dump_doc_prose_pending() -> Result<(), &'static str> {
+        let (members, mut kernel) = build_doc_index().map_err(|_| "the index did not build")?;
+        let builtins = BuiltinDocs::load().map_err(|_| "the built-in tables did not load")?;
+        let rows: Vec<&Row> = members.rows().iter().collect();
+        let missing = entries_without_prose(&rows, &mut kernel, &builtins)
+            .map_err(|_| "a module could not be documented")?;
+        let header = DOC_PROSE_PENDING.lines().take_while(|l| l.starts_with('#'));
+        let mut out = String::new();
+        for line in header.chain(missing.iter().map(String::as_str)) {
+            out.push_str(line);
+            out.push('\n');
+        }
+        std::fs::write(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/doc_prose_pending.txt"),
+            out,
+        )
+        .map_err(|_| "could not write doc_prose_pending.txt")
     }
 
     /// The content index's member arm is reached only after [`DocIndex`]
@@ -7750,6 +8402,7 @@ mod tests {
     fn every_symbol_spelling_opens_its_one_canonical_entry() {
         let bundle = build_doc_bundle(&repo_overlay()).expect("the doc bundle builds");
         let index = build_index().expect("the doc index builds");
+        let (members, _kernel) = build_doc_index().expect("the member index builds");
         let mut spellings = 0_usize;
         for key in index.keys() {
             let Some(found) = index.resolve(key) else {
@@ -7758,10 +8411,22 @@ mod tests {
             if !matches!(found.kind, ipe_docs::EntryKind::Symbol) {
                 continue;
             }
+            // A spelling that is a built-in row's own key is that row's
+            // entry: the canonical key wins over an alias of another symbol.
+            let builtin_owned = matches!(
+                members.resolve(key),
+                Some(MemberHit::One(row))
+                    if !matches!(row, Row::Member { .. }) && row.qualified() == key
+            );
+            let want = if builtin_owned {
+                key
+            } else {
+                found.source_key.as_str()
+            };
             let opened = bundle.resolve_qualified(&format!("symbol:{key}")).ok();
             assert_eq!(
                 opened.map(|e| e.key.as_str()),
-                Some(found.source_key.as_str()),
+                Some(want),
                 "`symbol:{key}` opens the canonical entry"
             );
             spellings = spellings.saturating_add(1);
@@ -7773,8 +8438,7 @@ mod tests {
             "aliases fold into fewer entries: {spellings} spellings, {entries} entries"
         );
         // A symbol entry is keyed by its canonical key in the content index, or
-        // is a member row the `DocIndex` files under that very qualified key.
-        let (members, _kernel) = build_doc_index().expect("the member index builds");
+        // is a row the `DocIndex` files under that very qualified key.
         let unkeyed: Vec<&str> = bundle
             .entries_for_kind(DocKind::Symbol)
             .filter(|e| {

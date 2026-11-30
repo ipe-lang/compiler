@@ -1,0 +1,9 @@
+-- | Prose for the built-in types homed at `Ipe.Ui`.
+module Ipe.Ui exposing
+    ( Color
+    )
+
+
+-- | A colour in an `Ipe.Ui` style, the `Ipe.Color` value `Ipe.Ui` exposes.
+type Color
+    = Color
