@@ -595,7 +595,7 @@ const SERVER_MAIN: &str = "module Main exposing (main)\n\n\
 #[test]
 fn fix_leaves_the_project_type_checking() -> TestResult {
     let dir = project(
-        "fix_type_checks",
+        "fix-type-checks",
         &[("Server.ipe", SERVER_MODULE), ("Main.ipe", SERVER_MAIN)],
     )?;
     let (ok, stdout, stderr) = run_ipe_in(&dir, &["lint"])?;
