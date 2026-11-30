@@ -65,7 +65,8 @@ fn load_error(err: &CliError) -> LoadError {
         CliError::SourceRefused { .. }
         | CliError::DeviceNamedModule { .. }
         | CliError::SourceTree(_)
-        | CliError::SymlinkInSource { .. } => LoadError::Refused(detail),
+        | CliError::SymlinkInSource { .. }
+        | CliError::TestsModuleShadowed { .. } => LoadError::Refused(detail),
         CliError::NoManifest { .. }
         | CliError::NoSrcDir { .. }
         | CliError::EntryMissing { .. }
@@ -688,9 +689,10 @@ fn is_open_file(held: &Path, open_file: &Path) -> bool {
 
 /// Every `tests/` module `entry`'s import closure over `modules` holds.
 ///
-/// A `src/` module of a `tests/` module's path masks it, so the closure then
-/// holds the `src/` one. Each module is expanded once, so the walk is
-/// bounded by the modules and their imports.
+/// A test view holds no `tests/` module at a `src/` module's path (the view
+/// refuses one), so each `tests/` module reached is the file of its path.
+/// Each module is expanded once, so the walk is bounded by the modules and
+/// their imports.
 fn reached_tests_modules(
     modules: &BTreeMap<ModulePath, SnapshotModule>,
     entry: &ModulePath,
@@ -865,6 +867,10 @@ mod tests {
             }),
             CliError::SymlinkInSource {
                 path: root.join("src/Main.ipe"),
+            },
+            CliError::TestsModuleShadowed {
+                tests: root.join("tests/Util.ipe"),
+                src: root.join("src/Util.ipe"),
             },
         ] {
             assert_eq!(
@@ -1547,26 +1553,42 @@ mod tests {
         assert_eq!(loaded.anchors, only(&["Helper"]));
     }
 
-    /// A `tests/` module a `src/` module masks in the test program is served as its own entry, its own text.
+    /// A `tests/` module at a `src/` module's path refuses every `tests/` load, naming both files.
     #[test]
-    #[allow(clippy::expect_used)] // test fixture: a failed fixture or load IS the failure
-    fn a_masked_tests_module_is_its_own_entry() {
+    #[allow(clippy::expect_used)] // test fixture: a failed fixture IS the failure
+    fn a_shadowed_tests_module_refuses_the_tests_load() {
         let tree = SourceTree::main(MAIN)
             .module("Util", &tests_module("Util", &[]))
             .test_module("Main", &tests_module("Main", &["Util"]))
             .test_module("Util", &tests_module("Util", &["Helper"]))
             .test_module("Helper", &tests_module("Helper", &[]));
         let fixture = RootFixture::from_tree(&tree).expect("fixture");
-        let util = fixture.path().join("tests/Util.ipe");
-        let loaded = NO_STDLIB_CACHE
-            .load(&[fixture.path().to_path_buf()], &util, None)
-            .expect("the tests module loads");
-        assert_eq!(loaded.entry_module, path("Util"));
-        assert_eq!(user_files(&loaded).get(&path("Util")), Some(&util));
-        assert_eq!(
-            loaded.anchors,
-            only(&["Util"]),
-            "the src/ modules the masked module's own program holds are context"
+        let tests_util = fixture.path().join("tests/Util.ipe");
+        let src_util = fixture.path().join("src/Util.ipe");
+        let names_both = |detail: &str| {
+            detail.contains("IPE-E0015")
+                && detail.contains(&tests_util.display().to_string())
+                && detail.contains(&src_util.display().to_string())
+        };
+        for open in ["tests/Util.ipe", "tests/Main.ipe", "tests/Helper.ipe"] {
+            let got = NO_STDLIB_CACHE.load(
+                &[fixture.path().to_path_buf()],
+                &fixture.path().join(open),
+                None,
+            );
+            assert!(
+                matches!(&got, Err(LoadError::Refused(detail)) if names_both(detail)),
+                "{open}: {:?}",
+                got.as_ref().err()
+            );
+        }
+        // The control: the build's universe never reads `tests/`.
+        let src_main = fixture.path().join("src/Main.ipe");
+        assert!(
+            NO_STDLIB_CACHE
+                .load(&[fixture.path().to_path_buf()], &src_main, None)
+                .is_ok(),
+            "an open src/ file loads the build"
         );
     }
 

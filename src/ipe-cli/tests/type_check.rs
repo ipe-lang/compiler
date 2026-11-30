@@ -940,6 +940,79 @@ fn type_check_refuses_a_non_runnable_test_entry_main() -> TestResult {
     Ok(())
 }
 
+/// A `Util` module exposing one value, as either `src/Util.ipe` or `tests/Util.ipe`.
+const UTIL: &str = "module Util exposing (x)\n\n\nx : Int\nx =\n    1\n";
+
+/// A project whose `tests/Util.ipe` has the module path of its `src/Util.ipe`, beside a test program.
+fn shadowed_tests_project() -> Result<ScratchRoot, Box<dyn Error>> {
+    Ok(SourceTree::main(
+        "module Main exposing (main)\n\nimport Ipe.Io as Io\n\n\nmain =\n    Io.println \"app\"\n",
+    )
+    .module("Util", UTIL)
+    .test_module(
+        "Main",
+        "module Main exposing (main)\n\nimport Ipe.Io as Io\nimport Util\n\n\ncount : Int\ncount =\n    Util.x\n\n\nmain =\n    Io.println \"tests\"\n",
+    )
+    .test_module("Util", UTIL)
+    .resolve()?)
+}
+
+/// Whether `stderr` is the IPE-E0015 refusal naming both `Util.ipe` files.
+fn names_the_shadowed_pair(stderr: &str) -> bool {
+    first_code(stderr) == Some("IPE-E0015")
+        && stderr.contains(&Path::new("tests").join("Util.ipe").display().to_string())
+        && stderr.contains(&Path::new("src").join("Util.ipe").display().to_string())
+}
+
+/// `ipe type-check` of a project refuses a `tests/` module at a `src/` module's
+/// path with IPE-E0015, naming both files, rather than check one and skip the other.
+#[test]
+fn type_check_refuses_a_tests_module_shadowed_by_src() -> TestResult {
+    let project = shadowed_tests_project()?;
+    let (ok, stdout, stderr) = type_check_in(&project_dir(&project)?)?;
+    assert!(
+        !ok,
+        "a shadowed tests/ module must fail type-check, got:\n{stdout}"
+    );
+    assert!(names_the_shadowed_pair(&stderr), "got:\n{stderr}");
+    Ok(())
+}
+
+/// `ipe type-check tests/Util.ipe` refuses the shadowed file itself with IPE-E0015.
+#[test]
+fn type_check_of_a_shadowed_tests_file_is_refused() -> TestResult {
+    let project = shadowed_tests_project()?;
+    let out = Command::new(support::ipe_bin())
+        .args(["type-check", "tests/Util.ipe"])
+        .current_dir(project_dir(&project)?)
+        .output()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "a shadowed tests/ file must fail type-check, got:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(names_the_shadowed_pair(&stderr), "got:\n{stderr}");
+    Ok(())
+}
+
+/// `ipe type-check src/Main.ipe` checks the build's universe, which never reads `tests/`, so the pair never refuses it.
+#[test]
+fn a_shadowed_tests_module_never_refuses_the_build_check() -> TestResult {
+    let project = shadowed_tests_project()?;
+    let out = Command::new(support::ipe_bin())
+        .args(["type-check", "src/Main.ipe"])
+        .current_dir(project_dir(&project)?)
+        .output()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "src/Main.ipe checks clean, got:\n{stderr}"
+    );
+    assert!(!stderr.contains("IPE-E0015"), "got:\n{stderr}");
+    Ok(())
+}
+
 /// A `Main` module importing the `Migrations` module no directory holds.
 const IMPORTS_MIGRATIONS: &str = "module Main exposing (main)\n\nimport Ipe.Io as Io\nimport Migrations\n\n\nmain =\n    Io.println \"app\"\n";
 

@@ -277,22 +277,28 @@ impl SourceSnapshot {
 
     /// The universe the test program `entry` compiles in, separate from the build's modules.
     ///
-    /// Its project modules are, first admitted wins: the entry, then every
-    /// `src/` module, then every other `tests/` module. So the entry masks
-    /// a `src/` module of its path, and a `src/` module masks any other
-    /// `tests/` module of its path. The stdlib closure and the FFI
-    /// preparation run again over that universe, with the catalog this
-    /// snapshot read: nothing is read from disk.
+    /// Its project modules are the entry, every `src/` module, and every
+    /// other `tests/` module. A `tests/` module whose module path a `src/`
+    /// module holds is refused before any is admitted, so no file of one
+    /// directory is silently masked by the other. The one pair kept is the
+    /// project's test entry `tests/Main.ipe` beside `src/Main.ipe`: the
+    /// universe whose entry it is holds `tests/Main.ipe`, every other
+    /// universe `src/Main.ipe`. The stdlib closure and the FFI preparation
+    /// run again over that universe, with the catalog this snapshot read:
+    /// nothing is read from disk.
     ///
     /// # Errors
-    /// Every refusal of [`prepare`] over the test universe, such as an
-    /// asserted call into a crate the catalog does not install.
+    /// [`CliError::TestsModuleShadowed`] for the first `tests/` module, in
+    /// module-path order, whose path a `src/` module holds; every refusal of
+    /// [`prepare`] over the test universe, such as an asserted call into a
+    /// crate the catalog does not install.
     pub fn test_view(entry: TestEntry<'_>) -> Result<TestView, CliError> {
         let TestEntry {
             snapshot,
             module: entry,
             held: entry_held,
         } = entry;
+        snapshot.refuse_shadowed_tests()?;
         let mut own = BTreeMap::new();
         let mut sources = ModuleSources::new();
         admit(&mut own, &mut sources, entry, entry_held, SourceDir::Tests);
@@ -311,6 +317,26 @@ impl SourceSnapshot {
             ffi,
             deps: snapshot.deps.clone(),
         })
+    }
+
+    /// Refuse the first `tests/` module, in module-path order, whose module path a `src/` module holds.
+    ///
+    /// The project's test entry `tests/Main.ipe` beside `src/Main.ipe` is not
+    /// refused: the test entry is the test program, never a helper module.
+    fn refuse_shadowed_tests(&self) -> Result<(), CliError> {
+        self.tests
+            .iter()
+            .filter(|(module, _)| !is_test_entry_module(module))
+            .find_map(|(module, tests)| {
+                self.modules
+                    .get(module)
+                    .filter(|src| src.origin == SourceOrigin::Own(SourceDir::Src))
+                    .map(|src| CliError::TestsModuleShadowed {
+                        tests: tests.path().to_path_buf(),
+                        src: src.path().to_path_buf(),
+                    })
+            })
+            .map_or(Ok(()), Err)
     }
 
     /// The modules the `dir` module `module` is analysed over, when the snapshot holds a `tests/` one.
@@ -484,6 +510,11 @@ impl std::fmt::Debug for TestView {
             .field("ffi_injected", &self.ffi.injected)
             .finish_non_exhaustive()
     }
+}
+
+/// Whether `module` is the path of the project's test entry, `tests/Main.ipe`.
+fn is_test_entry_module(module: &[String]) -> bool {
+    matches!(module, [only] if only == TEST_ENTRY_MODULE)
 }
 
 /// Add `held` to a universe's project modules under `dir`, unless a module of its path is already in.
@@ -1615,46 +1646,115 @@ mod tests {
         assert!(test_view(&snapshot, "Plain").is_ok());
     }
 
-    /// The test entry masks a `src/` module of its path; a `src/` module masks any other `tests/` module.
+    /// The `TestsModuleShadowed` refusal naming `tests/<tests>.ipe` and `src/<src>.ipe` of `scratch`.
+    fn shadowed(scratch: &ScratchRoot, module: &str) -> (PathBuf, PathBuf) {
+        let rel = format!("{}.ipe", module.replace('.', "/"));
+        (
+            scratch.root().path().join("tests").join(&rel),
+            src(scratch).join(&rel),
+        )
+    }
+
+    /// Whether `result` is the shadowed-module refusal of exactly the `tests` and `src` files.
+    fn is_shadowed_refusal<T>(result: &Result<T, CliError>, files: &(PathBuf, PathBuf)) -> bool {
+        matches!(
+            result,
+            Err(CliError::TestsModuleShadowed { tests, src })
+                if *tests == files.0 && *src == files.1
+        )
+    }
+
+    /// A `tests/` module at a `src/` module's path refuses the test view of every entry, never masked.
     #[test]
-    fn test_view_entry_wins_and_src_masks_other_tests_modules() {
-        let util = module_source("Util", &[]);
+    fn test_view_refuses_a_src_module_over_a_tests_module() {
         let spec = "module Main exposing (main)\n\nimport Util\nimport Helper\n\nmain =\n    2\n";
         let helper = module_source("Helper", &[]);
         let scratch = resolve(
             &SourceTree::main(MAIN)
-                .module("Util", &util)
+                .module("Util", &module_source("Util", &[]))
                 .test_module("Main", spec)
                 .test_module("Util", "not ipe at all")
                 .test_module("Helper", &helper),
         );
-        let snapshot = read(&scratch, Limits::DEFAULT).expect("read");
+        let snapshot = read(&scratch, Limits::DEFAULT).expect("the build reads");
+        let files = shadowed(&scratch, "Util");
+        for entry in ["Main", "Helper", "Util"] {
+            let refused = test_view(&snapshot, entry);
+            assert!(
+                is_shadowed_refusal(&refused, &files),
+                "{entry}: {refused:?}"
+            );
+        }
+        // The build view is unchanged: it never holds a `tests/` module.
+        assert_eq!(
+            snapshot.module(&path("Main")).map(SnapshotModule::text),
+            Some(MAIN)
+        );
+        assert!(snapshot.module(&path("Helper")).is_none());
+    }
+
+    /// A `tests/` module at a `src/` module's path is refused, naming both files.
+    #[test]
+    fn a_tests_module_at_a_src_path_is_refused() {
+        let scratch = resolve(
+            &SourceTree::main(MAIN)
+                .module("Geo.Point", &module_source("Geo.Point", &[]))
+                .test_module("Spec", &module_source("Spec", &["Geo.Point"]))
+                .test_module("Geo.Point", &module_source("Geo.Point", &[])),
+        );
+        let snapshot = read(&scratch, Limits::DEFAULT).expect("the build reads");
+        let refused = test_view(&snapshot, "Spec");
+        assert!(
+            is_shadowed_refusal(&refused, &shadowed(&scratch, "Geo.Point")),
+            "{refused:?}"
+        );
+    }
+
+    /// Of several collisions, the first in module-path order is the one reported.
+    #[test]
+    fn the_first_shadowed_module_in_path_order_is_reported() {
+        let scratch = resolve(
+            &SourceTree::main(MAIN)
+                .module("Beta", &module_source("Beta", &[]))
+                .module("Alpha", &module_source("Alpha", &[]))
+                .test_module("Spec", &module_source("Spec", &[]))
+                .test_module("Beta", &module_source("Beta", &[]))
+                .test_module("Alpha", &module_source("Alpha", &[])),
+        );
+        let snapshot = read(&scratch, Limits::DEFAULT).expect("the build reads");
+        let refused = test_view(&snapshot, "Spec");
+        assert!(
+            is_shadowed_refusal(&refused, &shadowed(&scratch, "Alpha")),
+            "{refused:?}"
+        );
+    }
+
+    /// The test entry `tests/Main.ipe` beside `src/Main.ipe` is admitted: it is the test program.
+    #[test]
+    fn the_test_entry_over_src_main_is_admitted() {
+        let spec = "module Main exposing (main)\n\nimport Helper\n\nmain =\n    2\n";
+        let helper = module_source("Helper", &[]);
+        let scratch = resolve(
+            &SourceTree::main(MAIN)
+                .test_module("Main", spec)
+                .test_module("Helper", &helper),
+        );
+        let snapshot = read(&scratch, Limits::DEFAULT).expect("the build reads");
         let view = test_view(&snapshot, "Main").expect("the test view");
         assert_eq!(
             seen(&view, "Main"),
             Some((spec, SourceOrigin::Own(SourceDir::Tests)))
         );
         assert_eq!(
-            seen(&view, "Util"),
-            Some((util.as_str(), SourceOrigin::Own(SourceDir::Src)))
-        );
-        assert_eq!(
             seen(&view, "Helper"),
             Some((helper.as_str(), SourceOrigin::Own(SourceDir::Tests)))
         );
-        let own: Vec<&ModulePath> = view
-            .modules()
-            .iter()
-            .filter(|(_, held)| matches!(held.origin(), SourceOrigin::Own(_)))
-            .map(|(module, _)| module)
-            .collect();
-        assert_eq!(own, [&path("Helper"), &path("Main"), &path("Util")]);
-        // The build view is unchanged by the test view.
+        // Any other test entry's universe holds `src/Main.ipe`.
+        let other = test_view(&snapshot, "Helper").expect("the helper's view");
         assert_eq!(
-            snapshot.module(&path("Main")).map(SnapshotModule::text),
-            Some(MAIN)
+            seen(&other, "Main"),
+            Some((MAIN, SourceOrigin::Own(SourceDir::Src)))
         );
-        assert!(snapshot.module(&path("Helper")).is_none());
     }
 
     /// The stdlib closure is injected again over the test universe, never into the build.
