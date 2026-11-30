@@ -8,7 +8,9 @@ use ipe_db::{Db as _, IpeDatabase, ModuleOrigin, SourceFile, SourceRoot};
 use ipe_lint::{LintConfig, NeverCancel};
 use ipe_lsp_features::PositionEncoding;
 use ipe_lsp_features::code_actions::{DbView, code_actions};
-use ipe_lsp_features::diagnostics::{ModuleDiagnostics, collect, collect_lint, to_lsp};
+use ipe_lsp_features::diagnostics::{
+    ModuleDiagnostics, collect, collect_lint, lint_resolutions, to_lsp,
+};
 use ipe_lsp_features::workspace_edit::Document;
 use lsp_types::{CodeActionOrCommand, Range, TextEdit, Url};
 
@@ -892,7 +894,13 @@ fn lint_diag_for(module: &[&str], src: &str, rule: &str) -> lsp_types::Diagnosti
     );
     let config = LintConfig::default();
     let code = lsp_types::NumberOrString::String(format!("lint/{rule}"));
-    let Ok(per_module) = collect_lint(&user_texts, &config, PositionEncoding::Utf16, &NeverCancel);
+    let Ok(per_module) = collect_lint(
+        &user_texts,
+        &BTreeMap::new(),
+        &config,
+        PositionEncoding::Utf16,
+        &NeverCancel,
+    );
     per_module
         .into_iter()
         .find(|(m, _)| m.iter().map(String::as_str).eq(module.iter().copied()))
@@ -1228,6 +1236,7 @@ fn unused_import_diagnostic(src: &str) -> lsp_types::Diagnostic {
     user_texts.insert(vec!["Main".to_owned()], src.to_owned());
     let Ok(per_module) = collect_lint(
         &user_texts,
+        &BTreeMap::new(),
         &LintConfig::default(),
         PositionEncoding::Utf16,
         &NeverCancel,
@@ -1294,6 +1303,7 @@ fn collect_lint_polls_before_converting_each_finding() {
         .map(|(module, source)| ipe_lint::SourceModule {
             module: module.clone(),
             source: source.clone(),
+            resolution: ipe_lint::Resolution::Unresolved,
         })
         .collect();
     let run_probe = FiresOnPoll::new(usize::MAX);
@@ -1305,7 +1315,17 @@ fn collect_lint_polls_before_converting_each_finding() {
     let total = run_checkpoints + finding_count;
 
     let counter = FiresOnPoll::new(usize::MAX);
-    assert!(collect_lint(&user_texts, &config, PositionEncoding::Utf16, &counter).is_ok());
+    let none = BTreeMap::new();
+    assert!(
+        collect_lint(
+            &user_texts,
+            &none,
+            &config,
+            PositionEncoding::Utf16,
+            &counter
+        )
+        .is_ok()
+    );
     assert_eq!(
         counter.polls.get(),
         total,
@@ -1314,7 +1334,7 @@ fn collect_lint_polls_before_converting_each_finding() {
 
     for fire_at in (run_checkpoints + 1)..=total {
         let probe = FiresOnPoll::new(fire_at);
-        let outcome = collect_lint(&user_texts, &config, PositionEncoding::Utf16, &probe);
+        let outcome = collect_lint(&user_texts, &none, &config, PositionEncoding::Utf16, &probe);
         assert!(
             matches!(outcome, Err(ipe_lint::LintCancelled)),
             "a probe firing at conversion checkpoint {fire_at} must cancel"
@@ -1634,6 +1654,7 @@ fn unused_bindings_counts_a_use_inside_an_interpolation() {
     user_texts.insert(vec!["Main".to_owned()], src.to_owned());
     let Ok(per_module) = collect_lint(
         &user_texts,
+        &BTreeMap::new(),
         &LintConfig::default(),
         PositionEncoding::Utf16,
         &NeverCancel,
@@ -1743,6 +1764,110 @@ fn unsafe_convention_offers_no_lsp_action() {
     );
 }
 
+/// A stand-in for the stdlib `Ipe.Net`: only the entry function `prim-param`
+/// looks for, declared where the stdlib declares it.
+const NET_STUB: &str =
+    "module Ipe.Net exposing (fromInt)\n\nfromInt : Int -> Int\nfromInt n =\n    n\n";
+
+/// An exported function parsing its `Int` parameter with `Ipe.Net.fromInt`.
+const CONNECT: &str = "module Main exposing (connect)\n\nimport Ipe.Net as Net\n\n\
+                       connect : Int -> Int\nconnect port =\n    Net.fromInt port\n";
+
+/// The `lint/prim-param` diagnostics `collect_lint` yields for `Main` over the
+/// project resolver's answers for `root`.
+fn prim_param_diags(
+    db: &IpeDatabase,
+    root: SourceRoot,
+    entry: SourceFile,
+    main: &str,
+) -> Vec<lsp_types::Diagnostic> {
+    let mut user_texts = BTreeMap::new();
+    user_texts.insert(vec!["Main".to_owned()], main.to_owned());
+    let resolutions = lint_resolutions(db, root, entry, &user_texts);
+    let code = lsp_types::NumberOrString::String("lint/prim-param".to_owned());
+    let Ok(per_module) = collect_lint(
+        &user_texts,
+        &resolutions,
+        &LintConfig::default(),
+        PositionEncoding::Utf16,
+        &NeverCancel,
+    );
+    per_module
+        .into_iter()
+        .flat_map(|(_, diags)| diags)
+        .filter(|d| d.code.as_ref() == Some(&code))
+        .collect()
+}
+
+/// The project for [`CONNECT`] over [`NET_STUB`], with `Main` as its entry.
+fn connect_project(db: &IpeDatabase) -> (SourceRoot, SourceFile) {
+    let net = SourceFile::new(
+        db,
+        vec!["Ipe".to_owned(), "Net".to_owned()],
+        NET_STUB.to_owned(),
+        ModuleOrigin::EmbeddedStdlib,
+    );
+    let entry = file(db, &["Main"], CONNECT);
+    let root = root_of(db, &[(&["Ipe", "Net"], net), (&["Main"], entry)]);
+    (root, entry)
+}
+
+/// The resolver the LSP demands is what makes `prim-param` fire: through
+/// [`lint_resolutions`], an exported `Int` parsed with `Ipe.Net.fromInt`
+/// under an import alias yields one finding on its signature line.
+#[test]
+fn prim_param_fires_through_the_lsp_projection() {
+    let db = IpeDatabase::new();
+    let (root, entry) = connect_project(&db);
+    let diags = prim_param_diags(&db, root, entry, CONNECT);
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert!(
+        diags.iter().all(|d| d.range.start.line == 4
+            && d.message.contains("`Ipe.Net.fromInt`")
+            && d.message.contains("`Ipe.Net.Port`")),
+        "{diags:?}"
+    );
+}
+
+/// Without the resolver's answers the rule stays silent: the same module
+/// linted with no resolution yields no `prim-param` finding.
+#[test]
+fn prim_param_is_silent_without_the_lsp_projection() {
+    let mut user_texts = BTreeMap::new();
+    user_texts.insert(vec!["Main".to_owned()], CONNECT.to_owned());
+    let code = lsp_types::NumberOrString::String("lint/prim-param".to_owned());
+    let Ok(per_module) = collect_lint(
+        &user_texts,
+        &BTreeMap::new(),
+        &LintConfig::default(),
+        PositionEncoding::Utf16,
+        &NeverCancel,
+    );
+    assert!(
+        per_module
+            .iter()
+            .flat_map(|(_, diags)| diags)
+            .all(|d| d.code.as_ref() != Some(&code)),
+        "{per_module:?}"
+    );
+}
+
+/// An import cycle is never handed to the resolver: [`lint_resolutions`]
+/// answers nothing for any module, so the lint pass runs unresolved.
+#[test]
+fn lint_resolutions_answer_nothing_on_an_import_cycle() {
+    let db = IpeDatabase::new();
+    let a_src = "module A exposing (a)\n\nimport Main\n\na : Int\na =\n    1\n";
+    let main_src = "module Main exposing (main)\n\nimport A\n\nmain : Int\nmain =\n    A.a\n";
+    let a = file(&db, &["A"], a_src);
+    let entry = file(&db, &["Main"], main_src);
+    let root = root_of(&db, &[(&["A"], a), (&["Main"], entry)]);
+    let mut user_texts = BTreeMap::new();
+    user_texts.insert(vec!["A".to_owned()], a_src.to_owned());
+    user_texts.insert(vec!["Main".to_owned()], main_src.to_owned());
+    assert!(lint_resolutions(&db, root, entry, &user_texts).is_empty());
+}
+
 /// `prim-param` is [`ipe_lint::Fixability::NotFixable`]: its remedy changes an
 /// exported signature, its definition, and every caller, so its findings never
 /// carry a [`ipe_lint::Fix`]. `collect_lint` threads no `data` for such a
@@ -1750,36 +1875,38 @@ fn unsafe_convention_offers_no_lsp_action() {
 #[test]
 fn prim_param_offers_no_lsp_action() {
     let db = IpeDatabase::new();
-    let src = "module Main exposing (connect)\n\n\nconnect : String -> Int -> String\nconnect host port =\n    host\n";
-    let entry = file(&db, &["Main"], src);
-    let root = root_of(&db, &[(&["Main"], entry)]);
-
-    let lsp_diag = lint_diag_for(&["Main"], src, "prim-param");
-    assert!(
-        lsp_diag.data.is_none(),
-        "a NotFixable rule's finding must carry no fix data: {lsp_diag:?}"
-    );
-    let uri = Url::from_file_path("/fake/Main.ipe").expect("uri");
-    let actions = code_actions(
-        DbView {
-            db: &db,
-            root,
-            entry,
-        },
-        &["Main".to_owned()],
-        Document {
-            uri: &uri,
-            text: src,
-            version: None,
-        },
-        lsp_diag.range,
-        std::slice::from_ref(&lsp_diag),
-        PositionEncoding::Utf16,
-    );
-    assert!(
-        actions.is_empty(),
-        "a prim-param diagnostic must offer no quick-fix: {actions:?}"
-    );
+    let (root, entry) = connect_project(&db);
+    let diags = prim_param_diags(&db, root, entry, CONNECT);
+    assert_eq!(diags.len(), 1, "the fixture must fire: {diags:?}");
+    for lsp_diag in &diags {
+        assert!(
+            lsp_diag.data.is_none(),
+            "a NotFixable rule's finding must carry no fix data: {lsp_diag:?}"
+        );
+        let Ok(uri) = Url::from_file_path("/fake/Main.ipe") else {
+            return;
+        };
+        let actions = code_actions(
+            DbView {
+                db: &db,
+                root,
+                entry,
+            },
+            &["Main".to_owned()],
+            Document {
+                uri: &uri,
+                text: CONNECT,
+                version: None,
+            },
+            lsp_diag.range,
+            std::slice::from_ref(lsp_diag),
+            PositionEncoding::Utf16,
+        );
+        assert!(
+            actions.is_empty(),
+            "a prim-param diagnostic must offer no quick-fix: {actions:?}"
+        );
+    }
 }
 
 #[test]

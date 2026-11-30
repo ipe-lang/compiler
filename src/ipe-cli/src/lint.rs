@@ -25,10 +25,13 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use ipe_lint::{LINT_CONFIG_FILE as LINT_IPE, LintConfig, SourceModule};
+use ipe_db::Db as _;
+use ipe_lint::{LINT_CONFIG_FILE as LINT_IPE, LintConfig, Resolution, ResolvedNames, SourceModule};
 
 use crate::api_surface::ModulePath;
-use crate::driver::{analysis_root, analysis_target, module_missing, working_dir};
+use crate::driver::{
+    SnapshotRoot, analysis_root, analysis_target, module_missing, snapshot_root, working_dir,
+};
 use crate::io_bounded::SOURCE_CAP;
 use crate::output_dir::held::{BACKUP_SLOTS, BackedUp, HeldDir, Level, RelativeLeaf};
 use crate::project_root::{AnalysisTarget, ProjectRoot, SourceDir, WholeProject};
@@ -124,6 +127,53 @@ struct LintScope {
     reported: Reported,
 }
 
+/// The project resolver's answers for each of `held`'s own modules.
+///
+/// Every own module resolves through one compiler root over all of `held`,
+/// exactly as the build reads it, on the compile thread whose stack the
+/// resolver's recursion is sized for. The import graph is checked first: a
+/// cycle anywhere leaves every module unresolved, since the resolver must
+/// never be demanded on a cyclic graph. A module the resolver refuses is
+/// unresolved too.
+///
+/// # Errors
+/// [`CliError::ThreadRefused`] when the OS refused the compile thread.
+fn resolve_own(
+    held: &BTreeMap<ModulePath, SnapshotModule>,
+) -> Result<BTreeMap<ModulePath, Resolution>, CliError> {
+    crate::threads::run_compile(|| {
+        let SnapshotRoot {
+            db, source_root, ..
+        } = snapshot_root(held);
+        let files = source_root.files(&db);
+        let own: Vec<(&ModulePath, ipe_db::SourceFile, &str)> = held
+            .iter()
+            .filter(|(_, m)| matches!(m.origin(), SourceOrigin::Own(_)))
+            .filter_map(|(module, m)| files.get(module).map(|file| (module, *file, m.text())))
+            .collect();
+        let Some((_, entry, _)) = own.first() else {
+            return BTreeMap::new();
+        };
+        if ipe_db::topo_order(&db, source_root, *entry).is_err() {
+            return BTreeMap::new();
+        }
+        own.into_iter()
+            .map(|(module, file, text)| {
+                let resolution = ipe_db::canonicalize(&db, source_root, file)
+                    .as_ref()
+                    .map_or(Resolution::Unresolved, |canonical| {
+                        Resolution::Resolved(ResolvedNames::project(
+                            &canonical.names,
+                            &db.interner().lock(),
+                            text,
+                        ))
+                    });
+                (module.clone(), resolution)
+            })
+            .collect()
+    })
+}
+
 /// The modules of one lint universe whose findings and rewrites are reported.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Reported {
@@ -156,14 +206,14 @@ impl LintScope {
         let snapshot = SourceSnapshot::read(root, Limits::DEFAULT)?;
         match target {
             AnalysisTarget::Project { whole, .. } => {
-                let mut scopes = vec![Self::over(snapshot.modules(), Reported::Every)];
+                let mut scopes = vec![Self::over(snapshot.modules(), Reported::Every)?];
                 match whole {
                     WholeProject::Programs => {}
                     WholeProject::ProgramsAndTests => {
                         if let Some(entry) = snapshot.project_test_entry() {
                             let view = SourceSnapshot::test_view(entry)?;
                             scopes
-                                .push(Self::over(view.modules(), Reported::Dir(SourceDir::Tests)));
+                                .push(Self::over(view.modules(), Reported::Dir(SourceDir::Tests))?);
                         }
                     }
                 }
@@ -176,7 +226,7 @@ impl LintScope {
             } => Ok(vec![Self::over(
                 snapshot.modules(),
                 Reported::Module(module.clone()),
-            )]),
+            )?]),
             AnalysisTarget::Module {
                 dir: SourceDir::Tests,
                 module,
@@ -189,13 +239,22 @@ impl LintScope {
                 Ok(vec![Self::over(
                     view.modules(),
                     Reported::Module(view.entry().clone()),
-                )])
+                )?])
             }
         }
     }
 
     /// The project's own modules of `held`, reporting the `reported` ones.
-    fn over(held: &BTreeMap<ModulePath, SnapshotModule>, reported: Reported) -> Self {
+    ///
+    /// Each module carries the project resolver's answers over `held`.
+    ///
+    /// # Errors
+    /// [`CliError::ThreadRefused`] when the OS refused the compile thread.
+    fn over(
+        held: &BTreeMap<ModulePath, SnapshotModule>,
+        reported: Reported,
+    ) -> Result<Self, CliError> {
+        let mut resolutions = resolve_own(held)?;
         let mut modules = Vec::new();
         let mut files = BTreeMap::new();
         for (module, held) in held {
@@ -212,13 +271,14 @@ impl LintScope {
             modules.push(SourceModule {
                 module: module.clone(),
                 source: held.text().to_owned(),
+                resolution: resolutions.remove(module).unwrap_or(Resolution::Unresolved),
             });
         }
-        Self {
+        Ok(Self {
             modules,
             files,
             reported,
-        }
+        })
     }
 
     /// Whether `module` is one whose findings and rewrites this lint reports.
@@ -853,10 +913,12 @@ mod tests {
                 SourceModule {
                     module: module("Main"),
                     source: judged.to_owned(),
+                    resolution: ipe_lint::Resolution::Unresolved,
                 },
                 SourceModule {
                     module: module("Other"),
                     source: "module Other exposing (..)\n".to_owned(),
+                    resolution: ipe_lint::Resolution::Unresolved,
                 },
             ],
             files: BTreeMap::from([(

@@ -94,13 +94,152 @@ fn prim_param_flags_a_bare_port_int() -> TestResult {
         "prim-param must fire:\n{out}"
     );
     assert!(
-        out.contains("Ipe.Net.Port"),
-        "prim-param must name the fitting newtype:\n{out}"
+        out.contains("Ipe.Net.fromInt") && out.contains("Ipe.Net.Port"),
+        "prim-param must name the entry seen and the newtype it yields:\n{out}"
     );
     assert!(
-        out.contains(":4:"),
+        out.contains(":7:"),
         "the finding points at the signature line:\n{out}"
     );
+    Ok(())
+}
+
+/// The resolver, not the spelling, names the entry: an `Ipe.Path` import under
+/// the alias `P` still yields `Ipe.Path.fromString`.
+#[test]
+fn prim_param_resolves_an_aliased_qualifier() -> TestResult {
+    let dir = project(
+        "aliased",
+        &[(
+            "Main.ipe",
+            "module Main exposing (open)\n\nimport Ipe.Path as P\nimport Ipe.Result exposing (Result(..))\n\n\n\
+             open : String -> Bool\nopen p =\n    case P.fromString p of\n        Ok _ ->\n            True\n\n        Err _ ->\n            False\n",
+        )],
+    )?;
+    let (_ok, out, err) = run_ipe_in(&dir, &["lint"])?;
+    assert!(
+        out.contains("lint/prim-param") && out.contains("Ipe.Path.fromString"),
+        "the aliased entry is resolved:\n{out}{err}"
+    );
+    assert!(
+        out.contains(":7:"),
+        "the finding points at the signature line:\n{out}"
+    );
+    Ok(())
+}
+
+/// A same-module function spelled like an entry is not the entry.
+#[test]
+fn prim_param_ignores_a_local_from_string() -> TestResult {
+    let dir = project(
+        "local-entry",
+        &[(
+            "Main.ipe",
+            "module Main exposing (open)\n\n\n\
+             fromString : String -> Int\nfromString s =\n    0\n\n\n\
+             open : String -> Int\nopen p =\n    fromString p\n",
+        )],
+    )?;
+    let (_ok, out, err) = run_ipe_in(&dir, &["lint"])?;
+    assert!(
+        !out.contains("lint/prim-param"),
+        "a local `fromString` is no evidence:\n{out}{err}"
+    );
+    Ok(())
+}
+
+/// A lint over an import cycle reports the cycle's outcome and never panics:
+/// the resolver is not demanded on a cyclic graph.
+#[test]
+fn lint_of_an_import_cycle_does_not_panic() -> TestResult {
+    let dir = project(
+        "cycle",
+        &[
+            (
+                "Main.ipe",
+                "module Main exposing (main)\n\nimport A\n\n\nmain : Int\nmain =\n    A.a\n",
+            ),
+            (
+                "A.ipe",
+                "module A exposing (a)\n\nimport Main\n\n\na : Int\na =\n    1\n",
+            ),
+        ],
+    )?;
+    let (_ok, out, err) = run_ipe_in(&dir, &["lint"])?;
+    assert!(
+        !err.contains("panicked") && !out.contains("panicked"),
+        "an import cycle must not panic the linter:\n{out}{err}"
+    );
+    Ok(())
+}
+
+/// Whether `ty` is the bare builtin `spelling`: unqualified, one segment, no arguments.
+fn is_named(
+    interner: &ipe_intern::Interner,
+    ty: &ipe_syntax::TypeAnnotation,
+    spelling: &str,
+) -> bool {
+    matches!(
+        ty,
+        ipe_syntax::TypeAnnotation::TType(qualifier, segments, args)
+            if interner.resolve(*qualifier).is_none_or(str::is_empty)
+                && args.is_empty()
+                && matches!(segments.as_slice(), [only] if interner.resolve(*only) == Some(spelling))
+    )
+}
+
+/// Every `prim-param` entry is a function its stdlib module declares as taking
+/// the entry's bare primitive and yielding the entry's newtype, directly for a
+/// unit pick or as the last argument of `Result`/`Maybe` for a parse.
+#[test]
+fn entries_match_the_stdlib() -> TestResult {
+    use ipe_lint::prim_param::{ENTRIES, EntryKind};
+    use ipe_syntax::TypeAnnotation;
+    for entry in ENTRIES {
+        let segments: Vec<String> = entry.module.iter().map(|s| (*s).to_owned()).collect();
+        let source = ipe_stdlib::compiled_std_source_segments(&segments)
+            .ok_or_else(|| format!("{} is no compiled stdlib module", entry.module.join(".")))?;
+        let mut interner = ipe_intern::Interner::new();
+        let parsed = ipe_parse::parse_module(source, &mut interner)
+            .map_err(|_| format!("{} does not parse", entry.module.join(".")))?;
+        let annotation = parsed
+            .values
+            .iter()
+            .find(|value| interner.resolve(value.value.name.value) == Some(entry.function))
+            .and_then(|value| value.value.type_annotation.as_ref())
+            .ok_or_else(|| {
+                format!(
+                    "{} has no annotated declaration",
+                    entry.qualified_function()
+                )
+            })?;
+        let TypeAnnotation::TLambda(param, result) = &annotation.value else {
+            return Err(format!("{} is not a function", entry.qualified_function()).into());
+        };
+        assert!(
+            is_named(&interner, param, entry.bare.spelling()),
+            "{} must take a bare `{}`",
+            entry.qualified_function(),
+            entry.bare.spelling()
+        );
+        let produced = match (entry.kind, result.as_ref()) {
+            (EntryKind::Unit, ty) => is_named(&interner, ty, entry.newtype),
+            (EntryKind::Parse, TypeAnnotation::TType(_, wrapper, args)) => {
+                matches!(wrapper.as_slice(), [only] if matches!(interner.resolve(*only), Some("Result" | "Maybe")))
+                    && args
+                        .last()
+                        .is_some_and(|ty| is_named(&interner, ty, entry.newtype))
+            }
+            (EntryKind::Parse, _) => false,
+        };
+        assert!(
+            produced,
+            "{} must yield `{}` as its kind {:?} says",
+            entry.qualified_function(),
+            entry.newtype,
+            entry.kind
+        );
+    }
     Ok(())
 }
 
@@ -573,11 +712,12 @@ fn doc_miss_for_a_lint_rule_points_to_its_pages() -> TestResult {
     Ok(())
 }
 
-/// A module whose `listen` and `render` fire `prim-param` and
-/// `adjacent-bools`, with a same-module caller of each and one fixable
+/// A module whose `listen` and `render` fire `prim-param` (`listen` parses its
+/// `Int` with `Ipe.Net.fromInt`) and `adjacent-bools`, with a same-module caller of each and one fixable
 /// `prefer-pipeline` site over the `listen` call.
-const SERVER_MODULE: &str = "module Server exposing (listen, render, banner)\n\n\n\
-    listen : Int -> Int\nlisten port =\n    port\n\n\n\
+const SERVER_MODULE: &str = "module Server exposing (listen, render, banner)\n\n\
+    import Ipe.Net as Net\nimport Ipe.Result exposing (Result(..))\n\n\n\
+    listen : Int -> Int\nlisten port =\n    case Net.fromInt port of\n        Ok _ ->\n            port\n\n        Err _ ->\n            0\n\n\n\
     render : Bool -> Bool -> Int\nrender a b =\n    if a then\n        1\n\n    else if b then\n        2\n\n    else\n        3\n\n\n\
     twice : Int -> Int\ntwice n =\n    n\n\n\n\
     banner : Int -> Int\nbanner n =\n    twice (twice (listen n))\n\n\n\
