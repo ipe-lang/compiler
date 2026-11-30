@@ -14,9 +14,11 @@
 //! SMTP goes through the `lettre` transport (opportunistic/required STARTTLS or
 //! implicit TLS on 465), completing the provider surface.
 //!
-//! `IPE_EMAIL_DRY_RUN=1` short-circuits every provider and returns a synthetic
-//! id — used by tests so they don't depend on third-party services.
-//! `IPE_EMAIL_ENDPOINT_<PROVIDER>` overrides per-provider URLs for fixtures.
+//! The dry-run switch and the per-provider endpoint overrides are registry
+//! keys ([`crate::env_registry::email`]): a dry run short-circuits every
+//! provider and returns a synthetic id, and an override replaces one
+//! provider's URL for fixtures. A set value its key refuses also refuses the
+//! send; it never selects a default.
 
 use super::*;
 use crate::secret::Secret;
@@ -257,13 +259,24 @@ fn email_local_id() -> Result<String, crate::entropy::EntropyError> {
     Ok(hex::encode(bytes))
 }
 
-fn email_endpoint(provider: &str, def: &str) -> String {
-    let env = format!("IPE_EMAIL_ENDPOINT_{}", provider.to_uppercase());
-    crate::system::read_env_var(&env).unwrap_or_else(|_| def.to_string())
+/// The URL a provider's send posts to: `key`'s override when set, else `default`.
+///
+/// # Errors
+///
+/// The refusal naming the variable when the override is set but not a URL of
+/// the registry's form; the send is refused, never sent to `default`.
+fn email_endpoint(
+    key: crate::env_registry::UrlKey,
+    default: impl FnOnce() -> String,
+) -> Result<String, crate::env_grammar::EnvRefusal> {
+    key.read()
+        .map(|url| url.map_or_else(default, crate::env_grammar::HttpUrl::into_string))
 }
 
 /// Email.send : EmailProvider -> EmailMessage -> Task Error String
-pub fn email_send<E: From<String> + FromLimitExceeded + Send + 'static>(
+pub fn email_send<
+    E: From<String> + FromLimitExceeded + FromDecodeFailure + FromIpeError + Send + 'static,
+>(
     provider: EmailProvider,
     msg: EmailMessage,
 ) -> IpeTask<E, String> {
@@ -272,8 +285,12 @@ pub fn email_send<E: From<String> + FromLimitExceeded + Send + 'static>(
             Ok(local) => local,
             Err(refused) => return IpeResult::Err(format!("email.send: {refused}").into()),
         };
-        if crate::system::read_env_var("IPE_EMAIL_DRY_RUN").as_deref() == Ok("1") {
-            return IpeResult::Ok(format!("dry-run-{local}"));
+        match crate::env_registry::email::DRY_RUN.read() {
+            Ok(crate::env_grammar::EnvFlag::On) => {
+                return IpeResult::Ok(format!("dry-run-{local}"));
+            }
+            Ok(crate::env_grammar::EnvFlag::Off) => {}
+            Err(refused) => return IpeResult::Err(format!("email.send: {refused}").into()),
         }
         // `msg.from` is an `EmailAddress` — structurally valid by construction;
         // no empty-string guard needed here.
@@ -303,11 +320,12 @@ pub fn email_send<E: From<String> + FromLimitExceeded + Send + 'static>(
 
 // ──────────────────── HTTP helper ────────────────────
 
-async fn email_post_json<E: From<String> + FromLimitExceeded>(
+/// POSTs `payload` to a provider; the body of an accepted (2xx) answer, undecoded.
+async fn email_post<E: From<String> + FromLimitExceeded + FromIpeError>(
     url: &str,
     headers: &[(&str, String)],
     payload: Vec<u8>,
-) -> Result<serde_json::Value, E> {
+) -> Result<Vec<u8>, E> {
     // SSRF guard parity with the Http.* client. The provider endpoint is
     // operator-supplied (IPE_EMAIL_ENDPOINT_<PROVIDER>) and the SES host is
     // region-interpolated, so when IPE_HTTP_DENY_PRIVATE is set this pins DNS to
@@ -328,7 +346,7 @@ async fn email_post_json<E: From<String> + FromLimitExceeded>(
     };
     let client = match builder.build() {
         Ok(c) => c,
-        Err(e) => return Err(format!("email: client build failed: {}", e).into()),
+        Err(e) => return Err(crate::http_client::redacted_transport_error(e)),
     };
     let mut rb = client.post(url).body(payload);
     for (k, v) in headers {
@@ -336,7 +354,7 @@ async fn email_post_json<E: From<String> + FromLimitExceeded>(
     }
     let resp = match rb.send().await {
         Ok(r) => r,
-        Err(e) => return Err(format!("email: request failed: {}", e).into()),
+        Err(e) => return Err(crate::http_client::redacted_transport_error(e)),
     };
     let status = resp.status().as_u16();
     // Bound the provider response by STREAMING bytes up to a hard cap, never by
@@ -345,10 +363,38 @@ async fn email_post_json<E: From<String> + FromLimitExceeded>(
     // precheck is bypassable. Mirror `http_client::read_body_capped`'s incremental
     // cap. Provider id-JSON responses are tiny; 1 MiB is a generous ceiling.
     let body = read_email_body_capped::<E>(resp, EMAIL_RESPONSE_CAP).await?;
-    if status >= 400 {
-        return Err(format!("email: status {}: {}", status, body).into());
+    accepted_body(status, body)
+}
+
+/// A provider answer's body if its status accepted the send, or the refusal the program sees.
+///
+/// Only a 2xx status accepts: under `NoRedirects` a 3xx is an endpoint that is
+/// not the provider's API, and nothing was sent. A refusal is reported by its
+/// status number alone: the provider's body can echo the request (a recipient
+/// address) and is never folded into the error. Its kind says whether a retry
+/// can help: a rejected credential is `PermissionDenied`, a provider that is
+/// busy or failing (408, 429, 5xx) is `Unavailable`, any other answer is
+/// `InvalidInput`.
+fn accepted_body<E: FromIpeError>(status: u16, body: Vec<u8>) -> Result<Vec<u8>, E> {
+    let refused = || format!("email: provider answered status {status}");
+    match status {
+        200..=299 => Ok(body),
+        401 | 403 => Err(E::from_ipe_error(
+            IpeError::permission_denied().with_message(refused()),
+        )),
+        408 | 429 | 500..=u16::MAX => Err(E::from_ipe_error(IpeError::unavailable(refused()))),
+        0..=199 | 300..=499 => Err(E::from_ipe_error(IpeError::invalid_input(refused()))),
     }
-    Ok(serde_json::from_str(&body).unwrap_or(serde_json::Value::Null))
+}
+
+/// An accepted answer's body as the JSON it must be.
+///
+/// A body that is not JSON (or not UTF-8) is a `Decode` error, never a value
+/// read as "no id". Only a provider whose API answers with JSON reads its body:
+/// SendGrid's accepted answer has none.
+fn provider_json<E: FromDecodeFailure>(body: &[u8]) -> Result<serde_json::Value, E> {
+    serde_json::from_slice(body)
+        .map_err(|_| E::from_decode_failure("email: provider response is not JSON".to_owned()))
 }
 
 /// Hard cap on a provider HTTP response body (1 MiB). Provider id-JSON responses
@@ -368,37 +414,34 @@ fn append_within_cap(buf: &mut Vec<u8>, chunk: &[u8], cap: usize) -> Result<(), 
     Ok(())
 }
 
-/// Read a response body into a `String`, bounding the buffered bytes at `cap` by
+/// Read a response body's bytes, bounding the buffered bytes at `cap` by
 /// draining the byte stream incrementally. Unlike `Content-Length`, this can't be
 /// defeated by a lying/omitted header or a chunked/compressed body — the resident
-/// buffer is bounded to `cap` regardless. UTF-8 lossy (provider bodies are JSON).
+/// buffer is bounded to `cap` regardless. The bytes are not decoded here: the
+/// JSON parse in [`provider_json`] is the one strict read of them.
 async fn read_email_body_capped<E: From<String> + FromLimitExceeded>(
     resp: reqwest::Response,
     cap: usize,
-) -> Result<String, E> {
+) -> Result<Vec<u8>, E> {
     use futures_util::StreamExt;
     let mut buf: Vec<u8> = Vec::new();
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let bytes = match chunk {
             Ok(b) => b,
-            Err(e) => return Err(format!("email: reading provider response failed: {}", e).into()),
+            // A body-read transport error can echo the endpoint URL, as a send error can.
+            Err(e) => return Err(crate::http_client::redacted_transport_error(e)),
         };
         if let Err(refusal) = append_within_cap(&mut buf, &bytes, cap) {
             return Err(refusal.into_error());
         }
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "a provider response is display text, not a URL component"
-    )]
-    let text = String::from_utf8_lossy(&buf).into_owned();
-    Ok(text)
+    Ok(buf)
 }
 
 // ──────────────────── Resend ────────────────────
 
-async fn send_resend<E: From<String> + FromLimitExceeded>(
+async fn send_resend<E: From<String> + FromLimitExceeded + FromDecodeFailure + FromIpeError>(
     api_key: &str,
     m: &EmailMessage,
     local: &str,
@@ -441,8 +484,13 @@ async fn send_resend<E: From<String> + FromLimitExceeded>(
         body.insert("attachments".into(), atts.into());
     }
     let payload = serde_json::to_vec(&serde_json::Value::Object(body)).unwrap_or_default();
-    let endpoint = email_endpoint("resend", "https://api.resend.com/emails");
-    let resp: serde_json::Value = match email_post_json(
+    let endpoint = match email_endpoint(crate::env_registry::email::RESEND_ENDPOINT, || {
+        crate::env_registry::email::RESEND_DEFAULT_URL.to_owned()
+    }) {
+        Ok(endpoint) => endpoint,
+        Err(refused) => return IpeResult::Err(format!("email.send/Resend: {refused}").into()),
+    };
+    let resp: serde_json::Value = match email_post::<E>(
         &endpoint,
         &[
             ("Authorization", format!("Bearer {}", api_key)),
@@ -451,6 +499,7 @@ async fn send_resend<E: From<String> + FromLimitExceeded>(
         payload,
     )
     .await
+    .and_then(|body| provider_json(&body))
     {
         Ok(v) => v,
         Err(e) => return IpeResult::Err(e),
@@ -465,7 +514,7 @@ async fn send_resend<E: From<String> + FromLimitExceeded>(
 
 // ──────────────────── SendGrid ────────────────────
 
-async fn send_sendgrid<E: From<String> + FromLimitExceeded>(
+async fn send_sendgrid<E: From<String> + FromLimitExceeded + FromDecodeFailure + FromIpeError>(
     api_key: &str,
     m: &EmailMessage,
     local: &str,
@@ -518,8 +567,14 @@ async fn send_sendgrid<E: From<String> + FromLimitExceeded>(
         json_obj_set(&mut body, "attachments", atts.into());
     }
     let payload = serde_json::to_vec(&body).unwrap_or_default();
-    let endpoint = email_endpoint("sendgrid", "https://api.sendgrid.com/v3/mail/send");
-    match email_post_json::<E>(
+    let endpoint = match email_endpoint(crate::env_registry::email::SENDGRID_ENDPOINT, || {
+        crate::env_registry::email::SENDGRID_DEFAULT_URL.to_owned()
+    }) {
+        Ok(endpoint) => endpoint,
+        Err(refused) => return IpeResult::Err(format!("email.send/SendGrid: {refused}").into()),
+    };
+    // SendGrid accepts with `202` and an empty body: the status is the whole answer.
+    match email_post::<E>(
         &endpoint,
         &[
             ("Authorization", format!("Bearer {}", api_key)),
@@ -545,7 +600,7 @@ fn json_obj_set(v: &mut serde_json::Value, key: &str, val: serde_json::Value) {
 
 // ──────────────────── SES v2 (SigV4) ────────────────────
 
-async fn send_ses<E: From<String> + FromLimitExceeded>(
+async fn send_ses<E: From<String> + FromLimitExceeded + FromDecodeFailure + FromIpeError>(
     cfg: &SesConfig,
     m: &EmailMessage,
     local: &str,
@@ -630,10 +685,21 @@ async fn send_ses<E: From<String> + FromLimitExceeded>(
     let payload = serde_json::to_vec(&body).unwrap_or_default();
 
     let host = format!("email.{}.amazonaws.com", cfg.region);
+    let endpoint = match email_endpoint(crate::env_registry::email::SES_ENDPOINT, || {
+        format!(
+            "https://{host}{}",
+            crate::env_registry::email::SES_DEFAULT_PATH
+        )
+    }) {
+        Ok(endpoint) => endpoint,
+        Err(refused) => return IpeResult::Err(format!("email.send/Ses: {refused}").into()),
+    };
     let headers = ses_sign_v4(&host, &cfg.region, &cfg.key, &secret, &payload);
-    let endpoint = email_endpoint("ses", &format!("https://{}/v2/email/outbound-emails", host));
     let header_refs: Vec<(&str, String)> = headers.iter().map(|(k, v)| (*k, v.clone())).collect();
-    match email_post_json::<E>(&endpoint, &header_refs, payload).await {
+    match email_post::<E>(&endpoint, &header_refs, payload)
+        .await
+        .and_then(|body| provider_json::<E>(&body))
+    {
         Ok(_) => IpeResult::Ok(format!("ses-{local}")),
         Err(e) => IpeResult::Err(e),
     }
@@ -895,7 +961,21 @@ async fn send_smtp<E: From<String>>(
 
     match transport.send(email).await {
         Ok(_) => IpeResult::Ok(format!("smtp-{local}")),
-        Err(e) => IpeResult::Err(format!("email.send/Smtp: {}", e).into()),
+        Err(e) => IpeResult::Err(smtp_failure(e).into()),
+    }
+}
+
+/// A refused SMTP send as the program sees it: the reply code, never the server's text.
+///
+/// A server's reply can echo the message (a recipient address), so the whole
+/// error goes to the operator log under a correlation id, and the program sees
+/// only the code and that id.
+fn smtp_failure(e: lettre::transport::smtp::Error) -> String {
+    let code = e.status();
+    let err_id = crate::core::note_foreign_error(e);
+    match code {
+        Some(code) => format!("email.send/Smtp: server answered {code} (ref {err_id})"),
+        None => format!("email.send/Smtp: transport failed (ref {err_id})"),
     }
 }
 
@@ -960,9 +1040,320 @@ mod tests {
         assert_eq!(buf, b"abcd");
     }
 
+    /// A success body that is not JSON, UTF-8 or not, is a `Decode` refusal,
+    /// never a value that reads as "no id".
+    #[test]
+    fn provider_non_json_success_is_decode() {
+        let refused = IpeError::decode("email: provider response is not JSON".to_owned());
+        for body in [&b"\xFF"[..], b"not json", b""] {
+            assert_eq!(
+                provider_json::<IpeError>(body),
+                Err(refused.clone()),
+                "body {body:?}"
+            );
+        }
+        assert_eq!(
+            provider_json::<IpeError>(br#"{"id":"m-1"}"#),
+            Ok(serde_json::json!({ "id": "m-1" }))
+        );
+    }
+
+    /// A failure status is reported by its number; the provider's body, which
+    /// can echo the request, never reaches the error.
+    #[test]
+    fn provider_error_status_never_echoes_body() {
+        for body in [&br#"{"x":"SENTINEL"}"#[..], b"SENTINEL \xFF"] {
+            let refused = accepted_body::<IpeError>(422, body.to_vec());
+            assert_eq!(
+                refused,
+                Err(IpeError::invalid_input(
+                    "email: provider answered status 422".to_owned()
+                ))
+            );
+            let Err(IpeError::Error(_, info)) = refused else {
+                return;
+            };
+            assert!(!info.message.contains("SENTINEL"), "{}", info.message);
+        }
+    }
+
+    /// Only a 2xx status accepts a send; every other answer is kinded by what
+    /// a retry can do, on every boundary of each band, and its message is the
+    /// status alone. A 3xx is a refusal: under `NoRedirects` nothing was sent.
+    #[test]
+    fn provider_error_status_kind_says_whether_a_retry_helps() {
+        let kind_of = |status: u16| match accepted_body::<IpeError>(status, b"{}".to_vec()) {
+            Err(IpeError::Error(kind, info)) => {
+                assert_eq!(
+                    info.message,
+                    format!("email: provider answered status {status}")
+                );
+                Some(kind)
+            }
+            Ok(_) => None,
+        };
+        for status in [200, 202, 204, 299] {
+            assert_eq!(kind_of(status), None, "{status}");
+        }
+        for status in [0, 100, 199, 300, 301, 302, 304, 307, 308, 399] {
+            assert_eq!(
+                kind_of(status),
+                Some(IpeErrorKind::InvalidInput),
+                "{status}"
+            );
+        }
+        for status in [400, 402, 404, 407, 409, 422, 428, 430, 499] {
+            assert_eq!(
+                kind_of(status),
+                Some(IpeErrorKind::InvalidInput),
+                "{status}"
+            );
+        }
+        for status in [401, 403] {
+            assert_eq!(
+                kind_of(status),
+                Some(IpeErrorKind::PermissionDenied),
+                "{status}"
+            );
+        }
+        for status in [408, 429, 500, 503, 599, 999, u16::MAX] {
+            assert_eq!(kind_of(status), Some(IpeErrorKind::Unavailable), "{status}");
+        }
+    }
+
+    /// A plaintext HTTP peer that answers its first request with `reply`.
+    async fn provider_answering(reply: &'static [u8]) -> u16 {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let peer = async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut request = vec![0_u8; 64 * 1024];
+            let _ = sock.read(&mut request).await;
+            let _ = sock.write_all(reply).await;
+            let _ = sock.shutdown().await;
+        };
+        crate::threads::spawn_service("email-test-http", "a fake provider API", peer)
+            .expect("a test runtime is running");
+        port
+    }
+
+    /// A message with one recipient.
+    fn one_recipient_message() -> EmailMessage {
+        let addr = EmailAddress("a@example.com".to_owned());
+        EmailMessage {
+            from: addr.clone(),
+            to: vec![EmailAddress("b@example.com".to_owned())],
+            cc: vec![],
+            bcc: vec![],
+            subject: "hi".into(),
+            textBody: "hello".into(),
+            htmlBody: String::new(),
+            attachments: vec![],
+            replyTo: addr,
+        }
+    }
+
+    /// SendGrid accepts a send with `202` and an empty body: the send succeeds,
+    /// and the empty body is never read as JSON. A refused accepted send would
+    /// make a caller that retries deliver the message twice.
+    #[tokio::test]
+    async fn sendgrid_accepted_with_an_empty_body_is_sent() {
+        let port = provider_answering(
+            b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        crate::system::locked_set_var("IPE_HTTP_DENY_PRIVATE", "0");
+        let endpoint = crate::env_registry::email::SENDGRID_ENDPOINT.name();
+        crate::system::locked_set_var(endpoint, &format!("http://127.0.0.1:{port}/v3/mail/send"));
+        let sent = send_sendgrid::<IpeError>("key", &one_recipient_message(), "local").await;
+        crate::system::locked_remove_var(endpoint);
+        crate::system::locked_remove_var("IPE_HTTP_DENY_PRIVATE");
+        assert!(
+            matches!(&sent, IpeResult::Ok(id) if id == "sendgrid-local"),
+            "an accepted SendGrid send must succeed: {sent:?}"
+        );
+    }
+
+    /// A set override outside the URL form refuses the send, naming the
+    /// variable: the send never falls back to the provider's own URL.
+    #[tokio::test]
+    async fn malformed_endpoint_override_refuses_the_send() {
+        use crate::env_registry::email::{RESEND_ENDPOINT, SENDGRID_ENDPOINT, SES_ENDPOINT};
+        let msg = one_recipient_message();
+        let ses = SesConfig {
+            region: "us-east-1".to_owned(),
+            key: "AKIAEXAMPLE".to_owned(),
+            secret: crate::secret::secret_from_string("key".to_owned()),
+        };
+        for endpoint in [RESEND_ENDPOINT, SENDGRID_ENDPOINT, SES_ENDPOINT] {
+            crate::system::locked_set_var(endpoint.name(), "api.example.com/emails");
+            let sent = if endpoint == RESEND_ENDPOINT {
+                send_resend::<String>("key", &msg, "local").await
+            } else if endpoint == SENDGRID_ENDPOINT {
+                send_sendgrid::<String>("key", &msg, "local").await
+            } else {
+                send_ses::<String>(&ses, &msg, "local").await
+            };
+            crate::system::locked_remove_var(endpoint.name());
+            assert!(
+                matches!(&sent, IpeResult::Err(message)
+                    if message.starts_with("email.send/")
+                        && message.contains(endpoint.name())
+                        && message.contains("http://")),
+                "{}: a malformed override must refuse the send: {sent:?}",
+                endpoint.name()
+            );
+        }
+    }
+
+    /// A set dry-run switch outside the flag spellings refuses the send naming
+    /// the variable, never delivering as if it were off.
+    #[tokio::test]
+    async fn malformed_dry_run_refuses_the_send() {
+        let dry_run = crate::env_registry::email::DRY_RUN.name();
+        crate::system::locked_set_var(dry_run, "yes");
+        let sent: IpeResult<String, String> = email_send(
+            EmailProvider::Resend(crate::secret::secret_from_string("key".to_owned())),
+            one_recipient_message(),
+        )
+        .await;
+        crate::system::locked_remove_var(dry_run);
+        assert!(
+            matches!(&sent, IpeResult::Err(message)
+                if message.starts_with("email.send: ") && message.contains(dry_run)),
+            "a malformed dry-run switch must refuse the send: {sent:?}"
+        );
+    }
+
+    /// A redirect is not an accepted send, even with a JSON body that names an
+    /// id: the provider's API never received the message.
+    #[tokio::test]
+    async fn provider_redirect_is_not_a_sent_message() {
+        let port = provider_answering(
+            b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/\r\nContent-Length: 10\r\nConnection: close\r\n\r\n{\"id\":\"x\"}",
+        )
+        .await;
+        crate::system::locked_set_var("IPE_HTTP_DENY_PRIVATE", "0");
+        let endpoint = crate::env_registry::email::RESEND_ENDPOINT.name();
+        crate::system::locked_set_var(endpoint, &format!("http://127.0.0.1:{port}/emails"));
+        let sent = send_resend::<IpeError>("key", &one_recipient_message(), "local").await;
+        crate::system::locked_remove_var(endpoint);
+        crate::system::locked_remove_var("IPE_HTTP_DENY_PRIVATE");
+        assert!(
+            matches!(
+                &sent,
+                IpeResult::Err(IpeError::Error(IpeErrorKind::InvalidInput, info))
+                    if info.message == "email: provider answered status 302"
+            ),
+            "a redirect must refuse the send: {sent:?}"
+        );
+    }
+
+    /// A provider answer cut short mid-body fails under a correlation id: the
+    /// body-read error, which can echo the endpoint URL, goes to the operator
+    /// log, never into the program's error.
+    #[tokio::test]
+    async fn provider_body_read_failure_never_echoes_the_error() {
+        let port = provider_answering(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{\"id\"",
+        )
+        .await;
+        crate::system::locked_set_var("IPE_HTTP_DENY_PRIVATE", "0");
+        let url = format!("http://127.0.0.1:{port}/?token=SENTINEL");
+        let refused = email_post::<String>(&url, &[], Vec::new()).await;
+        crate::system::locked_remove_var("IPE_HTTP_DENY_PRIVATE");
+        let Err(message) = refused else {
+            panic!("a body cut short must refuse the send");
+        };
+        assert!(
+            message.starts_with("external operation failed (ref "),
+            "{message}"
+        );
+        assert!(!message.contains("SENTINEL"), "{message}");
+    }
+
+    /// A transport failure names a correlation id, never the endpoint URL,
+    /// whose query or userinfo can carry a token.
+    #[tokio::test]
+    async fn provider_transport_failure_never_echoes_the_endpoint() {
+        crate::system::locked_set_var("IPE_HTTP_DENY_PRIVATE", "0");
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .map(|addr| addr.port())
+            .unwrap_or(1);
+        let url = format!("http://user:SENTINEL1@127.0.0.1:{closed}/?token=SENTINEL2");
+        let refused = email_post::<String>(&url, &[], Vec::new()).await;
+        crate::system::locked_remove_var("IPE_HTTP_DENY_PRIVATE");
+        let Err(message) = refused else {
+            panic!("a closed port must refuse the send");
+        };
+        assert!(!message.contains("SENTINEL"), "{message}");
+        assert!(message.contains("(ref "), "{message}");
+    }
+
+    /// A plaintext SMTP peer that refuses every recipient with `reply`.
+    async fn smtp_refusing_recipients(reply: &'static str) -> u16 {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let peer = async move {
+            let Ok((sock, _)) = listener.accept().await else {
+                return;
+            };
+            let (read, mut write) = sock.into_split();
+            let mut lines = BufReader::new(read).lines();
+            let _ = write.write_all(b"220 catcher ESMTP\r\n").await;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let answer = match line.get(..4).map(str::to_ascii_uppercase).as_deref() {
+                    Some("RCPT") => reply,
+                    Some("QUIT") => "221 bye\r\n",
+                    _ => "250 ok\r\n",
+                };
+                if write.write_all(answer.as_bytes()).await.is_err() {
+                    return;
+                }
+            }
+        };
+        crate::threads::spawn_service("email-test-smtp", "a fake SMTP peer", peer)
+            .expect("a test runtime is running");
+        port
+    }
+
+    /// An SMTP refusal reaches the program as its reply code; the server's
+    /// text, which echoes the recipient, never does.
+    #[tokio::test]
+    async fn smtp_refusal_never_echoes_the_server_reply() {
+        crate::system::locked_set_var("IPE_HTTP_DENY_PRIVATE", "0");
+        let port = smtp_refusing_recipients("550 5.1.1 <SENTINEL@example.com> unknown\r\n").await;
+        let cfg = SmtpConfig {
+            host: "127.0.0.1".to_owned(),
+            port: i64::from(port),
+            user: String::new(),
+            pass: crate::secret::secret_from_string(String::new()),
+        };
+        let sent = send_smtp::<String>(&cfg, &one_recipient_message(), "local").await;
+        crate::system::locked_remove_var("IPE_HTTP_DENY_PRIVATE");
+        let IpeResult::Err(message) = sent else {
+            panic!("a refused recipient must fail the send");
+        };
+        assert!(!message.contains("SENTINEL"), "{message}");
+        assert!(
+            message.starts_with("email.send/Smtp: server answered 550 (ref "),
+            "{message}"
+        );
+    }
+
     #[tokio::test]
     async fn dry_run_returns_synthetic_id() {
-        crate::system::locked_set_var("IPE_EMAIL_DRY_RUN", "1");
+        let dry_run = crate::env_registry::email::DRY_RUN.name();
+        crate::system::locked_set_var(dry_run, "1");
         let from_addr = EmailAddress("a@example.com".to_owned());
         let to_addr = EmailAddress("b@example.com".to_owned());
         let msg = EmailMessage {
@@ -985,7 +1376,7 @@ mod tests {
             IpeResult::Ok(id) => assert!(id.starts_with("dry-run-")),
             IpeResult::Err(e) => panic!("dry-run failed: {}", e),
         }
-        crate::system::locked_remove_var("IPE_EMAIL_DRY_RUN");
+        crate::system::locked_remove_var(dry_run);
     }
 
     // ── Provider credential secrecy (leak-proof) tests ──────────────────────

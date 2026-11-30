@@ -1571,29 +1571,15 @@ pub fn server_with_cookie(c: ServerCookie, mut r: ServerResponse) -> ServerRespo
 // ─── listen + axum adapter (step 4) ───────────────────────────────────────
 
 /// Request-body cap: `IPE_WEB_MAX_BODY_BYTES`, default 32 MiB.
-const MAX_BODY_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
+///
+/// The same variable sets `Ipe.Web`'s `/_ipe/event` ceiling
+/// (`web::WEB_MAX_BODY_CEILING`), whose default differs.
+pub const MAX_BODY_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
     "IPE_WEB_MAX_BODY_BYTES",
     32 * 1024 * 1024,
     crate::system::ZeroCeiling::Refused,
     "decimal byte count",
 );
-
-/// Per-request deadline (slowloris ceiling): `IPE_HTTP_REQUEST_TIMEOUT` seconds, default 30.
-const REQUEST_TIMEOUT_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    "IPE_HTTP_REQUEST_TIMEOUT",
-    30,
-    crate::system::ZeroCeiling::Refused,
-    "decimal second count",
-);
-
-/// Global in-flight request cap: `IPE_HTTP_MAX_INFLIGHT`, default 1024.
-const MAX_INFLIGHT_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    "IPE_HTTP_MAX_INFLIGHT",
-    1024,
-    crate::system::ZeroCeiling::Refused,
-    "decimal request count",
-)
-.at_most(tokio::sync::Semaphore::MAX_PERMITS as u64);
 
 fn max_body() -> Result<usize, crate::system::EnvCeilingRefusal> {
     MAX_BODY_CEILING.read()
@@ -1619,8 +1605,12 @@ fn listen_ceilings() -> Result<ListenCeilings, crate::system::EnvCeilingRefusal>
     #[cfg(feature = "jwt")]
     crate::app_config::auth_ceilings()?;
     Ok(ListenCeilings {
-        request_timeout_secs: REQUEST_TIMEOUT_CEILING.read()?,
-        max_inflight: MAX_INFLIGHT_CEILING.read()?,
+        request_timeout_secs: crate::env_registry::listen::HTTP_REQUEST_TIMEOUT
+            .ceiling()
+            .read()?,
+        max_inflight: crate::env_registry::listen::HTTP_MAX_INFLIGHT
+            .ceiling()
+            .read()?,
     })
 }
 
@@ -5473,8 +5463,8 @@ mod ws_adapter_tests {
     fn server_ceilings_refuse_every_malformed_value() {
         for ceiling in [
             MAX_BODY_CEILING,
-            REQUEST_TIMEOUT_CEILING,
-            MAX_INFLIGHT_CEILING,
+            crate::env_registry::listen::HTTP_REQUEST_TIMEOUT.ceiling(),
+            crate::env_registry::listen::HTTP_MAX_INFLIGHT.ceiling(),
             WS_SEND_BUFFER_CEILING,
             WS_MAX_CONNECTIONS_CEILING,
             WS_HEARTBEAT_CEILING,

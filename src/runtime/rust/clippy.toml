@@ -85,7 +85,7 @@ disallowed-methods = [
     { path = "percent_encoding::percent_decode_str", reason = "lenient; decode a URL component through `encoding::decode_component`", allow-invalid = true },
     { path = "percent_encoding::percent_decode", reason = "lenient; decode a URL component through `encoding::decode_component`", allow-invalid = true },
     { path = "percent_encoding::PercentDecode::decode_utf8_lossy", reason = "lossy; decode a URL component through `encoding::decode_component`", allow-invalid = true },
-    { path = "std::string::String::from_utf8_lossy", reason = "lossy; a URL component goes through `encoding::decode_component`, other text needs a per-site allow with its reason" },
+    { path = "std::string::String::from_utf8_lossy", reason = "lossy; a URL component goes through `encoding::decode_component`, foreign bytes through `string::foreign_text`; a lossy site needs a per-site allow and a `LOSSY_TEXT_SITES` row with its type-level proof" },
     { path = "url::form_urlencoded::parse", reason = "lenient; decode a query through `encoding::decode_form_query`", allow-invalid = true },
     { path = "serde_urlencoded::from_str", reason = "lenient; decode a query or form body through `encoding::decode_form_query`", allow-invalid = true },
     { path = "serde_urlencoded::from_bytes", reason = "lenient; decode a query or form body through `encoding::decode_form_query`", allow-invalid = true },

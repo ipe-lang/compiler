@@ -86,7 +86,7 @@ its bound): the same input fails again against the same bound.
 | `Io` | no | a filesystem or stream operation failed |
 | `Network` | yes | a connection or transport failure |
 | `Ffi` | no | a foreign call failed |
-| `Decode` | no | input did not decode to the expected shape |
+| `Decode` | no | input did not decode to the expected shape, including foreign bytes that are not UTF-8 text |
 | `Timeout` | yes | the operation ran out of time |
 | `NotFound` | no | the named thing does not exist |
 | `PermissionDenied` | no | the caller lacks the right |

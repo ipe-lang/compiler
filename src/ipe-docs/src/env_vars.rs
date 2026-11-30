@@ -175,13 +175,29 @@ const fn subsystem_of(subsystem: ipe_runtime_rust::env_registry::Subsystem) -> S
     }
 }
 
-/// The position of `subsystem`'s section: where [`HAND_TABLE`] first lists it,
-/// or after every listed section.
-fn subsystem_rank(subsystem: Subsystem) -> usize {
-    HAND_TABLE
-        .iter()
-        .position(|v| v.subsystem == subsystem)
-        .unwrap_or(HAND_TABLE.len())
+/// The position of `subsystem`'s section in the reference, whichever table
+/// documents its variables.
+const fn subsystem_rank(subsystem: Subsystem) -> usize {
+    match subsystem {
+        Subsystem::Build => 0,
+        Subsystem::Console => 1,
+        Subsystem::Compiler => 2,
+        Subsystem::Compression => 3,
+        Subsystem::Config => 4,
+        Subsystem::Csv => 5,
+        Subsystem::Regex => 6,
+        Subsystem::Db => 7,
+        Subsystem::Doc => 8,
+        Subsystem::Email => 9,
+        Subsystem::Ffi => 10,
+        Subsystem::File => 11,
+        Subsystem::Http => 12,
+        Subsystem::Observability => 13,
+        Subsystem::Runtime => 14,
+        Subsystem::Web => 15,
+        Subsystem::Ws => 16,
+        Subsystem::Ui => 17,
+    }
 }
 
 /// The variables not declared in the runtime registry, grouped by subsystem in
@@ -595,15 +611,6 @@ static HAND_TABLE: &[EnvVar] = &[
         subsystem: Subsystem::Doc,
         class: Class::Tunable,
     },
-    // ── Email ─────────────────────────────────────────────────────────────────
-    EnvVar {
-        name: "IPE_EMAIL_DRY_RUN",
-        default: Cow::Borrowed("unset (false)"),
-        purpose: "Set to `1` to skip actual SMTP delivery and return a synthetic \
-                  message ID. Useful in integration tests and staging environments.",
-        subsystem: Subsystem::Email,
-        class: Class::Tunable,
-    },
     // ── FFI ───────────────────────────────────────────────────────────────────
     EnvVar {
         name: "IPE_FFI_ALLOW_UNSANDBOXED",
@@ -748,25 +755,6 @@ static HAND_TABLE: &[EnvVar] = &[
                   Prevents OOM from unexpectedly large responses.",
         subsystem: Subsystem::Http,
         class: Class::Tunable,
-    },
-    EnvVar {
-        name: "IPE_HTTP_MAX_INFLIGHT",
-        default: Cow::Borrowed("1024"),
-        purpose: "Global cap on simultaneously in-flight HTTP requests at the \
-                  `Server.listen` front door. Bounds task/worker fan-out; requests \
-                  beyond the cap are backpressured and, with the request timeout \
-                  outermost, shed as a timeout rather than queued unboundedly.",
-        subsystem: Subsystem::Http,
-        class: Class::SecurityTunable,
-    },
-    EnvVar {
-        name: "IPE_HTTP_REQUEST_TIMEOUT",
-        default: Cow::Borrowed("30 (seconds)"),
-        purpose: "Per-request deadline (seconds) at the `Server.listen` front door. \
-                  A request — headers or body — that does not complete within the \
-                  window is dropped with 408, closing the slowloris hold-open vector.",
-        subsystem: Subsystem::Http,
-        class: Class::SecurityTunable,
     },
     // ── Observability ─────────────────────────────────────────────────────────
     EnvVar {
@@ -1004,9 +992,15 @@ static HAND_TABLE: &[EnvVar] = &[
     },
     EnvVar {
         name: "IPE_WEB_MAX_BODY_BYTES",
-        default: Cow::Borrowed("33554432 (32 MiB)"),
-        purpose: "Maximum inbound request-body size (bytes) for `/_ipe/event`. Raise \
-                  for large file uploads; lower to tighten the DoS floor.",
+        default: Cow::Borrowed(
+            "33554432 (32 MiB) for `Server.listen`; 5242880 (5 MiB) for `/_ipe/event`",
+        ),
+        purpose: "Maximum inbound request-body size (bytes), a positive decimal count. \
+                  One variable sets two ceilings: `Server.listen` request bodies and \
+                  `Ipe.Web`'s `/_ipe/event`. Set, it applies the same value to both; \
+                  unset, each keeps its own default, so raising it for large \
+                  `Server.listen` uploads also raises the `/_ipe/event` floor. Lower it \
+                  to tighten the DoS floor; `0` is refused.",
         subsystem: Subsystem::Web,
         class: Class::Tunable,
     },
@@ -1190,6 +1184,7 @@ pub static EXCLUDED_NAMES: &[&str] = &[
     "IPE_GETENV_KIND_READABLE", // runtime getenv failure-kind tests: a fixed name, never read in production
     "IPE_GETENV_NOT_UNICODE_PROBE", // runtime getenv failure-kind tests: selects the non-Unicode re-exec probe
     "IPE_GRAMMAR_NEW", // env grammar test: a replacement name only quoted in a retired-key message
+    "IPE_GRAMMAR_PARTNER", // env grammar test: a pair-partner name only quoted in a refusal fixture
     "IPE_GRAMMAR_PROBE", // env grammar test: a fixed probe key, never read in production
     "IPE_HANDLER_FAILURE_LOG_CHILD", // runtime server test: marks the handler-failure log re-exec
     "IPE_HOST_ENV_TEST_UNSET_7F3A9C21D84E", // sandbox host_env test: a name no host sets
@@ -1199,6 +1194,7 @@ pub static EXCLUDED_NAMES: &[&str] = &[
     "IPE_JUNCTION_OUT",    // Windows junction test helper: compiled helper output path
     "IPE_LOAD_ENV_PROBE_VAR",
     "IPE_ORACLE_SHARED_TARGET",
+    "IPE_PANIC_FAILURE_LOG_CHILD", // runtime core test: marks the panic failure-log re-exec
     "IPE_PDEATH_KERNEL_CHILD", // parent-death spawner test: marks the kernel child for the /proc lookup
     "IPE_PDEATH_PROBE",        // parent-death spawner test: selects the re-executed probe mode
     "IPE_REGISTRY_TEST_CHOICE_B", // env registry test: a fixed fixture key, never read in production
@@ -1302,6 +1298,36 @@ mod tests {
         assert!(
             entry.is_some_and(|v| v.default.starts_with(&expected)),
             "IPE_FILE_READ_MAX default must start with {expected:?}: {entry:?}"
+        );
+    }
+
+    /// The documented `Server.listen` body-ceiling default is the enforced runtime const.
+    #[test]
+    fn server_max_body_default_matches_runtime() {
+        let ceiling = ipe_runtime_rust::server::MAX_BODY_CEILING;
+        let entry = ENV_VARS.iter().find(|v| v.name == ceiling.name());
+        let expected = format!("{} ", ceiling.default_value());
+        assert!(
+            entry
+                .is_some_and(|v| v.default.starts_with(&expected)
+                    && v.default.contains(" for `Server.listen`;")),
+            "{} default must start with {expected:?} for `Server.listen`: {entry:?}",
+            ceiling.name()
+        );
+    }
+
+    /// The documented `/_ipe/event` body-ceiling default is the enforced runtime const.
+    #[test]
+    fn web_max_body_default_matches_runtime() {
+        let ceiling = ipe_runtime_rust::web::WEB_MAX_BODY_CEILING;
+        let entry = ENV_VARS.iter().find(|v| v.name == ceiling.name());
+        let expected = format!("; {} ", ceiling.default_value());
+        assert!(
+            entry.is_some_and(
+                |v| v.default.contains(&expected) && v.default.ends_with(" for `/_ipe/event`")
+            ),
+            "{} default must hold {expected:?} for `/_ipe/event`: {entry:?}",
+            ceiling.name()
         );
     }
 

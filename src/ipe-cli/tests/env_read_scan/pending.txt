@@ -27,7 +27,7 @@ src/ipe-cli/src/resolve.rs 2
 src/ipe-cli/src/runtime_embed.rs 7
 src/ipe-cli/src/ssh_signing_key.rs 4
 src/ipe-cli/src/watch.rs 18
-src/ipe-docs/src/env_vars.rs 110
+src/ipe-docs/src/env_vars.rs 107
 src/ipe-wrapper/build.rs 10
 src/runtime/rust/src/app_config.rs 6
 src/runtime/rust/src/compression.rs 2
@@ -39,15 +39,14 @@ src/runtime/rust/src/db.rs 2
 src/runtime/rust/src/debugger/record_sink.rs 1
 src/runtime/rust/src/debugger/server.rs 1
 src/runtime/rust/src/debugger/session_log.rs 1
-src/runtime/rust/src/email.rs 2
 src/runtime/rust/src/file.rs 2
 src/runtime/rust/src/http_client.rs 4
 src/runtime/rust/src/literal_table.rs 2
 src/runtime/rust/src/log.rs 3
 src/runtime/rust/src/regex_kernel.rs 1
-src/runtime/rust/src/server.rs 9
+src/runtime/rust/src/server.rs 7
 src/runtime/rust/src/server/shutdown.rs 1
-src/runtime/rust/src/ssrf.rs 5
+src/runtime/rust/src/ssrf.rs 1
 src/runtime/rust/src/system.rs 2
 src/runtime/rust/src/telemetry.rs 12
 src/runtime/rust/src/telemetry_spill.rs 4
@@ -59,7 +58,7 @@ src/runtime/rust/src/web/mod.rs 22
 src/runtime/rust/src/web/observability.rs 3
 src/runtime/rust/src/web/push_exporter.rs 9
 src/runtime/rust/src/web/sse.rs 1
-src/runtime/rust/src/ws_client.rs 2
+src/runtime/rust/src/ws_client.rs 1
 tools/e2e-support/src/bin.rs 2
 tools/e2e-support/src/lib.rs 1
 tools/e2e-support/src/target.rs 2

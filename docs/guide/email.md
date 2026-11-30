@@ -9,7 +9,7 @@ script.
 
 ## The mental model
 
-Three knots.
+Four knots.
 
 - **The provider is passed explicitly — there is no ambient install.** Every send
   is `Email.send provider message`. Provider config is never installed into a
@@ -28,6 +28,16 @@ Three knots.
   a committed string literal cannot even become one (that is refused at compile
   time). The runtime reveals a credential only at the actual outbound call; no
   auth error or diagnostic from a failed send carries the plaintext.
+- **A provider's refusal is its status, never its body.** Only a 2xx status
+  accepts a send; any other status fails it with that status alone, and the
+  response body, which can echo the message, never reaches the error. The kind
+  says whether a retry can help: a rejected credential (401, 403) is
+  `PermissionDenied`, a busy or failing provider (408, 429, 5xx) is
+  `Unavailable`, and any other answer, a redirect included, is `InvalidInput`.
+  An SMTP server's refusal is likewise its reply code alone. Resend and SES
+  answer with JSON, so a success reply from them that is not JSON fails with
+  `Decode` rather than passing as an empty answer; SendGrid accepts with an
+  empty body, and its status is the whole answer.
 
 ## The shape
 

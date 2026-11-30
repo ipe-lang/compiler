@@ -35,6 +35,8 @@ pub enum Grammar {
     HostNames,
     /// A credential: any non-empty Unicode text, never shown in a refusal.
     Secret,
+    /// An absolute `http` or `https` URL under [`HttpUrl::parse`]'s rules.
+    HttpUrl,
     /// A name no longer read; setting it is refused.
     Retired {
         /// The variable that replaced it, if any.
@@ -72,6 +74,11 @@ impl Grammar {
                 "a comma-separated list of DNS names or dot-prefixed DNS suffixes".to_owned()
             }
             Self::Secret => "a non-empty value".to_owned(),
+            Self::HttpUrl => "an absolute http:// or https:// URL naming a host (ASCII \
+                              letters, digits, `-`, `.` and `_`, or a bracketed IPv6 \
+                              address) and any port in 1-65535, with no userinfo, fragment, \
+                              whitespace or control character"
+                .to_owned(),
             Self::Retired { use_instead } => use_instead.map_or_else(
                 || "unset (it is no longer read)".to_owned(),
                 |name| format!("unset (it is no longer read; use {name})"),
@@ -81,6 +88,25 @@ impl Grammar {
                 crate::scratch_core::JAIL_ATTESTATION_MAX_ROOTS
             ),
             Self::Paired { rule, .. } => (*rule).to_owned(),
+        }
+    }
+
+    /// Whether a value refused under this grammar can hold a credential, so its
+    /// refusal shows it by length alone whatever the variable's class.
+    ///
+    /// A URL can: the userinfo its grammar refuses, or a token in its query.
+    /// So can a pair half: only a credential variable is read in a pair.
+    #[must_use]
+    pub const fn may_carry_credential(self) -> bool {
+        match self {
+            Self::Secret | Self::HttpUrl | Self::Paired { .. } => true,
+            Self::Port
+            | Self::Flag
+            | Self::Choice(_)
+            | Self::Ceiling(_)
+            | Self::HostNames
+            | Self::Retired { .. }
+            | Self::JailRoots => false,
         }
     }
 
@@ -103,6 +129,7 @@ impl Grammar {
             Self::Ceiling(ceiling) => ceiling.parse(raw).map(drop).map_err(EnvRefusal::Ceiling),
             Self::HostNames => host_names(name, raw).map(drop),
             Self::Secret => judge(name, self, class, raw, |_| Some(())).map(drop),
+            Self::HttpUrl => judge(name, self, class, raw, HttpUrl::parse).map(drop),
             Self::Retired { use_instead } => match raw {
                 Err(std::env::VarError::NotPresent) => Ok(()),
                 Ok(_) | Err(std::env::VarError::NotUnicode(_)) => {
@@ -114,7 +141,7 @@ impl Grammar {
                     name,
                     grammar: self,
                     class,
-                    shown: Shown::of(class, os.as_encoded_bytes()),
+                    shown: Shown::of(class, self, os.as_encoded_bytes()),
                 }),
                 Ok(_) | Err(std::env::VarError::NotPresent) => Ok(()),
             },
@@ -145,7 +172,7 @@ pub fn judge<T>(
             name,
             grammar,
             class,
-            shown: Shown::of(class, os.as_encoded_bytes()),
+            shown: Shown::of(class, grammar, os.as_encoded_bytes()),
         }),
         Ok(value) if value.is_empty() => Err(EnvRefusal::Empty {
             name,
@@ -158,7 +185,7 @@ pub fn judge<T>(
                 name,
                 grammar,
                 class,
-                shown: Shown::of(class, value.as_bytes()),
+                shown: Shown::of(class, grammar, value.as_bytes()),
             }),
     }
 }
@@ -278,10 +305,92 @@ impl ListenPort {
     }
 }
 
+/// An absolute `http` or `https` URL a request is posted to.
+///
+/// Built only by [`HttpUrl::parse`]: the scheme (ASCII case-insensitive),
+/// `://`, then an authority: a non-empty host of ASCII letters, digits, `-`,
+/// `.` and `_`, or a bracketed IPv6 address, then any written port as digits
+/// in `1..=65535`; no fragment, whitespace or control character anywhere. The
+/// host alphabet leaves the request client's parser no percent-escape, IDNA
+/// mapping, userinfo or backslash to reinterpret; it still lowercases the host
+/// and reads an all-numeric name (`2130706433`, `0x7f.1`) as an IPv4 address,
+/// so no decision rests on this host's text: the SSRF guard judges the address
+/// the client parsed. The request client parses it again at use, so this is
+/// the first of two gates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpUrl(String);
+
+impl HttpUrl {
+    /// The URL `raw` spells, or `None` for any text outside the form.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return None;
+        }
+        let rest = ["https://", "http://"].iter().find_map(|scheme| {
+            raw.get(..scheme.len())
+                .filter(|head| head.eq_ignore_ascii_case(scheme))
+                .and_then(|_| raw.get(scheme.len()..))
+        })?;
+        if rest.contains('#') {
+            return None;
+        }
+        let authority = rest.split(['/', '?']).next()?;
+        let port = authority_port(authority)?;
+        let port_ok = port.is_none_or(|port| {
+            port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u16>().is_ok_and(|port| port != 0)
+        });
+        port_ok.then(|| Self(raw.to_owned()))
+    }
+
+    /// The URL's text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The URL's text, owned.
+    #[must_use]
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+/// `authority`'s written port, `Some(None)` when it writes none, or `None`
+/// when its host is neither a bracketed IPv6 address nor a non-empty run of
+/// ASCII letters, digits, `-`, `.` and `_`, or text other than `:port`
+/// follows the host.
+fn authority_port(authority: &str) -> Option<Option<&str>> {
+    let after = match authority.strip_prefix('[') {
+        Some(bracketed) => {
+            let (literal, after) = bracketed.split_once(']')?;
+            literal.parse::<std::net::Ipv6Addr>().ok()?;
+            after
+        }
+        None => {
+            let host_len = authority
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+                .count();
+            if host_len == 0 {
+                return None;
+            }
+            authority.get(host_len..)?
+        }
+    };
+    match after.strip_prefix(':') {
+        Some(port) => Some(Some(port)),
+        None => after.is_empty().then_some(None),
+    }
+}
+
 /// A refused value as its refusal shows it.
 ///
-/// Built only by [`Shown::of`]: a [`Class::Secret`] value is shown by length
-/// alone, so its text cannot reach a message.
+/// Built only by [`Shown::of`]: a [`Class::Secret`] value, or one refused
+/// under a grammar whose text can carry a credential
+/// ([`Grammar::may_carry_credential`]), is shown by length alone, so its text
+/// cannot reach a message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Shown {
     /// The value, truncated and held raw; a refusal's render quotes it.
@@ -294,11 +403,17 @@ pub enum Shown {
 }
 
 impl Shown {
-    /// The form `raw`, read from a variable of `class`, takes in a refusal.
+    /// The form `raw`, read from a variable of `class` under `grammar`, takes
+    /// in a refusal.
     #[must_use]
-    pub fn of(class: Class, raw: &[u8]) -> Self {
+    pub fn of(class: Class, grammar: Grammar, raw: &[u8]) -> Self {
         match class {
             Class::Secret => Self::Redacted { bytes: raw.len() },
+            Class::Tunable | Class::SecurityTunable | Class::Internal
+                if grammar.may_carry_credential() =>
+            {
+                Self::Redacted { bytes: raw.len() }
+            }
             Class::Tunable | Class::SecurityTunable | Class::Internal => {
                 Self::Value(crate::system::shown_env_value(raw))
             }
@@ -655,6 +770,24 @@ mod tests {
             text.contains(&format!("<redacted, {} bytes>", token.len())),
             "{text}"
         );
+    }
+
+    /// A pair half holds a credential whatever its class, so its refusal shows
+    /// it by length alone.
+    #[test]
+    fn paired_refusal_shows_only_the_length() {
+        let paired = Grammar::Paired {
+            by: "IPE_GRAMMAR_PARTNER",
+            rule: "a connection URL",
+        };
+        let raw = b"redis://:s3cr3t@cache.invalid";
+        for class in [Class::Tunable, Class::SecurityTunable, Class::Internal] {
+            assert_eq!(
+                Shown::of(class, paired, raw),
+                Shown::Redacted { bytes: raw.len() },
+                "{class:?}"
+            );
+        }
     }
 
     /// A tunable's refused value is escaped onto one line.

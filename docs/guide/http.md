@@ -7,7 +7,7 @@ the typed target, the closed method set, and query parsing.
 
 ## The mental model
 
-Three knots.
+Four knots.
 
 - **The request target is a typed, scheme-narrowed value, not a raw string.**
   A request carries a `Url` that was parsed once and narrowed to `http`/`https`
@@ -24,6 +24,11 @@ Three knots.
   builders (`withMethod`, `withHeader`, `withBody`, `withTimeout`) are ordinary
   pure functions that refine the typed request. Only `get` / `post` / `request`
   are effects. So you assemble and inspect a request with no I/O at all.
+- **A response body is UTF-8 text or a `Decode` error.** The body a client
+  call returns, and every chunk a stream delivers, is the exact text the server
+  sent. Bytes that are not UTF-8 refuse the call with `Decode`, on any status,
+  and the error names the byte offset, never the bytes. A character split
+  across two network reads arrives whole in one chunk.
 
 ## A worked example: assembling requests
 

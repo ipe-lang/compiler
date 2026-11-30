@@ -58,12 +58,11 @@ const REGISTRY: &[&str] = &[
 ];
 
 /// The program surface: files whose accessor calls read a name the Ipê
-/// program chooses (`App.fromEnv`, `System.getenv`, the email provider
-/// endpoints). Their literals are still judged.
+/// program chooses (`App.fromEnv`, `System.getenv`). Their literals are still
+/// judged.
 const PROGRAM_SURFACE: &[&str] = &[
     "src/runtime/rust/src/app_config.rs",
     "src/runtime/rust/src/system.rs",
-    "src/runtime/rust/src/email.rs",
 ];
 
 /// The accessor fns a read is made through.
