@@ -11,7 +11,7 @@ exit: 0
     [<path>]  a module file of this project, whose findings alone are reported and fixed, or a project directory (default: the current directory's project: every module of `src/`, then every module of `tests/` the test program `tests/Main.ipe` sees, when it is present; a `tests/` module at the path of a `src/` module is shadowed, as in `ipe test`)
 
   Notes:
-    `prim-param` — an exported signature takes a bare primitive where a domain newtype fits
+    `prim-param` — an exported signature takes a bare primitive where a stdlib entry function parses it inside
     `adjacent-bools` — two or more adjacent Bool parameters call sites cannot tell apart
     `wrapper-consistency` — a shape wrapped as a newtype by sibling APIs is left bare in one
     `unsafe-convention` — an unsafe* escape-hatch call, flagged so its use is deliberate and visible
