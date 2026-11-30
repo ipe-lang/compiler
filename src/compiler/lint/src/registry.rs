@@ -22,8 +22,7 @@ use crate::finding::Severity;
 #[derive(Clone, Copy, Debug)]
 pub enum Fixability {
     /// A finding from this rule carries a [`crate::Fix`] (a local,
-    /// single-module text edit) or a [`crate::SigFix`] (a cross-module
-    /// call-site rewrite) the engine can apply mechanically.
+    /// single-module text edit) the engine can apply mechanically.
     ///
     /// Fail-closed: a finding whose edit the rule cannot prove confined to the
     /// flagged construct is reported without one, never with a guess.
@@ -54,19 +53,25 @@ pub const RULES: &[RuleInfo] = &[
         name: "prim-param",
         summary: "an exported signature takes a bare primitive where a domain newtype fits",
         default_severity: Severity::Warn,
-        fixability: Fixability::Fixable,
+        fixability: Fixability::NotFixable(
+            "the remedy changes an exported signature, its definition, and every caller, which must then handle a fallible parse — a design decision only the author can make",
+        ),
     },
     RuleInfo {
         name: "adjacent-bools",
         summary: "two or more adjacent Bool parameters call sites cannot tell apart",
         default_severity: Severity::Warn,
-        fixability: Fixability::Fixable,
+        fixability: Fixability::NotFixable(
+            "the remedy changes an exported signature, its definition, and every caller, and choosing a record or a sum type per flag is a design decision only the author can make",
+        ),
     },
     RuleInfo {
         name: "wrapper-consistency",
         summary: "a shape wrapped as a newtype by sibling APIs is left bare in one",
         default_severity: Severity::Warn,
-        fixability: Fixability::Fixable,
+        fixability: Fixability::NotFixable(
+            "the remedy changes an exported signature, its definition, and every caller, which must then build the wrapper — a design decision only the author can make",
+        ),
     },
     RuleInfo {
         name: "unsafe-convention",
@@ -106,7 +111,9 @@ pub const RULES: &[RuleInfo] = &[
         name: "wrapper-consistency-cross",
         summary: "a shape wrapped as a newtype by APIs in other modules is left bare here",
         default_severity: Severity::Warn,
-        fixability: Fixability::Fixable,
+        fixability: Fixability::NotFixable(
+            "the remedy changes an exported signature, its definition, and every caller, which must then build the wrapper — a design decision only the author can make",
+        ),
     },
     RuleInfo {
         name: "no-silent-outline-none",

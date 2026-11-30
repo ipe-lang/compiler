@@ -4,15 +4,10 @@
 //!
 //! `Bool -> Bool -> Html` is sound and sometimes fine, so this can only be a
 //! lint. The remedy — group the two adjacent bool args into a named record —
-//! changes the exported signature and every call site. When the first pair of
-//! adjacent bools is mechanically identifiable, the finding carries a
-//! [`SigFix`] with a `GroupAdjacentBoolsIntoRecord` delta so `ipe lint --fix`
-//! can rewrite call sites. Call sites using spread/lambda args are reported as
-//! manual-review spans.
+//! changes the exported signature, its definition, and every call site — a
+//! design decision, so the finding is advisory and carries no fix.
 
-use ipe_canon::sig_delta::ShapeDelta;
-
-use crate::finding::{Finding, SigFix};
+use crate::finding::Finding;
 use crate::rules::{self, Ctx};
 
 pub fn check(ctx: &Ctx) -> Vec<Finding> {
@@ -55,17 +50,7 @@ pub fn check(ctx: &Ctx) -> Vec<Finding> {
                 .map_or_else(|| format!("flag{first}"), str::to_owned);
             let field_b = nth_param_name(ctx, value, first + 1)
                 .map_or_else(|| format!("flag{}", first + 1), str::to_owned);
-            let sig_fix = SigFix {
-                symbol_module: ctx.module.to_vec(),
-                symbol_name: name.to_owned(),
-                param_index: first,
-                delta: ShapeDelta::GroupAdjacentBoolsIntoRecord {
-                    first_arg_index: first,
-                    field_a: field_a.clone(),
-                    field_b: field_b.clone(),
-                },
-            };
-            findings.push(ctx.with_sig_fix(
+            findings.push(ctx.advisory(
                 "adjacent-bools",
                 ann.span,
                 format!(
@@ -74,15 +59,14 @@ pub fn check(ctx: &Ctx) -> Vec<Finding> {
                 ),
                 vec![
                     format!(
-                        "`ipe lint --fix` groups call-site args into \
-                         `{{ {field_a} = …, {field_b} = … }}`"
+                        "group them into a record (`{{ {field_a} : Bool, {field_b} : Bool }}`) \
+                         and update the definition and every call site"
                     ),
                     "for a sum type per flag (`type Theme = Light | Dark`) suppress and \
                      refactor manually"
                         .to_owned(),
                     "suppress: `-- ipe-lint: allow adjacent-bools`".to_owned(),
                 ],
-                sig_fix,
             ));
         }
     }

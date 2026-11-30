@@ -1682,13 +1682,9 @@ lint --fix: module `{module}` has no project file this run read; no file was rew
 
 lint --fix: {path} changed while it was being fixed — it and every file not reported as rewritten were left unchanged; run lint --fix again
 
-## lint-fix-sig-withheld
+## lint-fix-withheld
 
-lint --fix: signature fixes withheld: they rewrite modules other than the one named; run lint --fix without a file to apply them
-
-## lint-fix-sig-withheld-tests
-
-lint --fix: signature fixes withheld: they reach modules of the test program `tests/Main.ipe`, which they cannot rewrite in step with `src/`; update those call sites by hand
+lint --fix: fixes for module `{module}` withheld: the rewritten source does not parse ({code}); the file was left unchanged
 
 ## lint-fix-none
 
@@ -1701,10 +1697,6 @@ lint --fix: applied 1 fix
 ## lint-fix-applied
 
 lint --fix: applied {count} fixes
-
-## lint-fix-manual-review
-
-lint --fix: manual review needed for `{symbol}` ({rule}) — {reason}
 
 ## lint-fix-rewrote
 

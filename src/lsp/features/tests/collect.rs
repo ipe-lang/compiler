@@ -974,8 +974,8 @@ fn unused_imports_quick_fix_removes_the_import_line() {
 }
 
 /// The refusal: a `lint/<rule>` diagnostic that carries no `data` (no rule
-/// ships one for every finding that lacks a `Fix` — e.g. a `NotFixable` rule,
-/// or a `SigFix`-only one) yields no action. The generic decoder fails closed
+/// ships one for every finding that lacks a `Fix` — e.g. a `NotFixable` rule)
+/// yields no action. The generic decoder fails closed
 /// on a missing fix payload rather than guessing an edit.
 #[test]
 fn lint_quick_fix_refuses_diagnostic_with_no_fix_data() {
@@ -985,7 +985,7 @@ fn lint_quick_fix_refuses_diagnostic_with_no_fix_data() {
     let root = root_of(&db, &[(&["Main"], entry)]);
 
     // A diagnostic with the right code but no `data` — the shape a NotFixable
-    // or SigFix-only rule's finding takes.
+    // rule's finding takes.
     let lsp_diag = lint_diag_on_line("lint/unused-imports", 5);
     let uri = Url::from_file_path("/fake/Main.ipe").expect("uri");
     let actions = code_actions(
@@ -1743,17 +1743,12 @@ fn unsafe_convention_offers_no_lsp_action() {
     );
 }
 
-/// `prim-param` is [`ipe_lint::Fixability::Fixable`] — a genuine fix exists --
-/// but it is a cross-module [`ipe_lint::SigFix`] (a call-site rewrite in every
-/// importer), which `collect_lint` deliberately never threads into `data` (only
-/// a local, single-module [`ipe_lint::Fix`] travels that path). The rule is
-/// `ipe lint --fix`-actionable but has no per-finding LSP scope, so its
-/// diagnostic — like a `NotFixable` rule's — carries no fix data and the
-/// generic decoder offers no action. This is the documented Tier-2 gap, not an
-/// oversight: `Fixability::Fixable` records that a fix exists, not that this
-/// particular transport can apply it.
+/// `prim-param` is [`ipe_lint::Fixability::NotFixable`]: its remedy changes an
+/// exported signature, its definition, and every caller, so its findings never
+/// carry a [`ipe_lint::Fix`]. `collect_lint` threads no `data` for such a
+/// finding, and the generic decoder offers no action.
 #[test]
-fn prim_param_sig_fix_only_offers_no_lsp_action() {
+fn prim_param_offers_no_lsp_action() {
     let db = IpeDatabase::new();
     let src = "module Main exposing (connect)\n\n\nconnect : String -> Int -> String\nconnect host port =\n    host\n";
     let entry = file(&db, &["Main"], src);
@@ -1762,7 +1757,7 @@ fn prim_param_sig_fix_only_offers_no_lsp_action() {
     let lsp_diag = lint_diag_for(&["Main"], src, "prim-param");
     assert!(
         lsp_diag.data.is_none(),
-        "a SigFix-only finding must carry no per-finding fix data: {lsp_diag:?}"
+        "a NotFixable rule's finding must carry no fix data: {lsp_diag:?}"
     );
     let uri = Url::from_file_path("/fake/Main.ipe").expect("uri");
     let actions = code_actions(
