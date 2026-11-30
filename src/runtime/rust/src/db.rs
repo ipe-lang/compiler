@@ -2344,12 +2344,22 @@ impl DbUrl {
         }
     }
 
-    /// Whether the URL names a SQLite database every pool connection shares.
+    /// The parsed SQLite file a best-effort WAL switch is attempted on, or `None`.
+    ///
+    /// Only a file can enter WAL: an in-memory database, shared or private,
+    /// always keeps the `memory` journal, and PostgreSQL has no journal mode.
     #[must_use]
-    pub const fn is_shared_sqlite_file(&self) -> bool {
+    pub fn wal_candidate(&self) -> Option<&std::path::Path> {
         match self {
-            Self::Sqlite(sqlite) => sqlite.location.is_shared(),
-            Self::Postgres(_) => false,
+            Self::Sqlite(SqliteUrl {
+                location: SqliteLocation::File(path),
+                ..
+            }) => Some(path.as_path()),
+            Self::Sqlite(SqliteUrl {
+                location: SqliteLocation::Memory(_),
+                ..
+            })
+            | Self::Postgres(_) => None,
         }
     }
 
@@ -2714,9 +2724,138 @@ enum Journal {
     Unchanged,
     /// Switch to WAL; a failed switch fails the open.
     Wal,
-    /// Switch to WAL when the parsed URL names a shared SQLite file, best
-    /// effort (the operator `Db.connect` URL and a `Dsn`).
-    WalIfShared,
+}
+
+/// The journal step a cached open takes before its pool is admitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CachedJournal {
+    /// Set the journal per [`Journal`]; a refusal fails the open.
+    Required(Journal),
+    /// Switch a parsed SQLite file to WAL, best effort (the operator
+    /// `Db.connect` URL and a `Dsn`); a refusal is reported, not fatal.
+    BestEffortWal,
+}
+
+/// A freshly built pool and, when SQLite kept its file outside WAL, the note saying so.
+#[must_use = "a pool opened outside WAL must be reported"]
+struct BuiltPool {
+    /// The pool, open whatever the journal.
+    pool: Db,
+    /// Why the file runs outside WAL, for the one report of this pool.
+    outside_wal: Option<WalKept>,
+}
+
+/// A SQLite file a best-effort WAL switch left outside WAL, rendered without URL text.
+///
+/// The path is the parsed [`SqliteLocation::File`] shown through
+/// [`crate::error::shown_path`], so no query option, credential-shaped
+/// segment or control character of the URL reaches the line.
+#[must_use = "report through WalReports::emit or drop at a named arm"]
+struct WalKept {
+    /// The scrubbed, quoted path.
+    shown: String,
+    /// Why the switch was refused.
+    refused: WalSwitchRefused,
+}
+
+impl WalKept {
+    /// The note for the file at `path`, which SQLite kept outside WAL for `refused`.
+    fn new(path: &std::path::Path, refused: WalSwitchRefused) -> Self {
+        Self {
+            shown: crate::error::shown_path(&path.display().to_string()),
+            refused,
+        }
+    }
+}
+
+impl std::fmt::Display for WalKept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} opened outside WAL ({}); each write blocks its readers",
+            self.shown,
+            self.refused.reason()
+        )
+    }
+}
+
+impl std::fmt::Debug for WalKept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WalKept")
+            .field("shown", &self.shown)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The most outside-WAL notes the runtime log carries per process.
+const WAL_KEPT_REPORT_LIMIT: usize = 8;
+
+/// The line closing the outside-WAL reports once [`WAL_KEPT_REPORT_LIMIT`] is reached.
+const WAL_REPORTS_STOPPED: &str = "further SQLite files opened outside WAL are not reported";
+
+/// The process's outside-WAL report counter.
+static WAL_REPORTS: WalReports = WalReports::new(WAL_KEPT_REPORT_LIMIT);
+
+/// What one outside-WAL note writes to the runtime log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WalReport {
+    /// The note's line.
+    Line,
+    /// The note's line, then [`WAL_REPORTS_STOPPED`].
+    LastLine,
+    /// Nothing: the limit has been reached.
+    Silent,
+}
+
+impl WalReport {
+    /// The runtime-log lines this report writes for `note`.
+    fn lines(self, note: &WalKept) -> Vec<String> {
+        match self {
+            Self::Line => vec![note.to_string()],
+            Self::LastLine => vec![note.to_string(), WAL_REPORTS_STOPPED.to_owned()],
+            Self::Silent => Vec::new(),
+        }
+    }
+}
+
+/// A bounded count of outside-WAL reports, so a connect/close loop cannot flood the log.
+struct WalReports {
+    /// Reports admitted so far, saturating at `limit + 1`.
+    sent: std::sync::atomic::AtomicUsize,
+    /// The number of notes reported in full.
+    limit: usize,
+}
+
+impl WalReports {
+    /// A counter that reports `limit` notes, then one closing line, then nothing.
+    const fn new(limit: usize) -> Self {
+        Self {
+            sent: std::sync::atomic::AtomicUsize::new(0),
+            limit,
+        }
+    }
+
+    /// Count one note and say what it writes; the counter never passes `limit + 1`.
+    fn admit(&self) -> WalReport {
+        let limit = self.limit;
+        let advanced = self.sent.try_update(
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+            |sent| sent.checked_add(1).filter(|_| sent <= limit),
+        );
+        match advanced {
+            Ok(sent) if sent < limit => WalReport::Line,
+            Ok(_) => WalReport::LastLine,
+            Err(_) => WalReport::Silent,
+        }
+    }
+
+    /// Report `note` on the runtime log, within the limit.
+    fn emit(&self, note: &WalKept) {
+        for line in self.admit().lines(note) {
+            crate::system::emit_runtime_log("db", &line);
+        }
+    }
 }
 
 /// Build one configured pool for `db_url`, then set its journal per `journal`.
@@ -2747,15 +2886,46 @@ async fn build_pool<E: Send + crate::FromIpeError + 'static>(
                 return IpeResult::Err(wal_refusal(refused));
             }
         }
-        Journal::WalIfShared => {
-            if db_url.is_shared_sqlite_file() {
-                // Best effort by contract: a file the URL opens read-only, or
-                // one without shared memory, keeps its journal and still opens.
-                let _: Result<(), WalSwitchRefused> = switch_to_wal(&pool).await;
-            }
-        }
     }
     ok_res(pool)
+}
+
+/// Build one configured pool for `db_url`, then switch a parsed SQLite file to WAL, best effort.
+///
+/// A file the URL opens read-only, or one without shared memory, keeps its
+/// journal and still opens; the refusal rides out as the pool's note.
+async fn build_pool_best_effort<E: Send + crate::FromIpeError + 'static>(
+    db_url: &DbUrl,
+) -> IpeResult<E, BuiltPool> {
+    let pool = match build_pool::<E>(db_url, Journal::Unchanged).await {
+        IpeResult::Ok(pool) => pool,
+        IpeResult::Err(e) => return IpeResult::Err(e),
+    };
+    let outside_wal = match db_url.wal_candidate() {
+        None => None,
+        Some(path) => switch_to_wal(&pool)
+            .await
+            .err()
+            .map(|refused| WalKept::new(path, refused)),
+    };
+    ok_res(BuiltPool { pool, outside_wal })
+}
+
+/// Build the pool a cached open asks for, per its journal step.
+async fn build_cached_pool<E: Send + crate::FromIpeError + 'static>(
+    db_url: &DbUrl,
+    journal: CachedJournal,
+) -> IpeResult<E, BuiltPool> {
+    match journal {
+        CachedJournal::Required(journal) => match build_pool::<E>(db_url, journal).await {
+            IpeResult::Ok(pool) => ok_res(BuiltPool {
+                pool,
+                outside_wal: None,
+            }),
+            IpeResult::Err(e) => IpeResult::Err(e),
+        },
+        CachedJournal::BestEffortWal => build_pool_best_effort::<E>(db_url).await,
+    }
 }
 
 /// The Ipê `Error` for a WAL switch [`Journal::Wal`] requires and SQLite
@@ -2813,23 +2983,39 @@ pub(crate) enum WalSwitchRefused {
     UnknownMode,
 }
 
-impl std::fmt::Display for WalSwitchRefused {
+impl WalSwitchRefused {
+    /// Why the file is outside WAL, without the `db: ` prefix.
+    const fn reason(&self) -> WalRefusalReason<'_> {
+        WalRefusalReason(self)
+    }
+}
+
+/// The phrase of a [`WalSwitchRefused`]; the driver's own text never appears.
+struct WalRefusalReason<'a>(&'a WalSwitchRefused);
+
+impl std::fmt::Display for WalRefusalReason<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Driver(e) => write!(
+        match self.0 {
+            WalSwitchRefused::Driver(e) => write!(
                 f,
-                "db: the switch to WAL failed: {}",
+                "the switch to WAL failed: {}",
                 DriverFailure::of(DbEngine::Sqlite, e)
             ),
-            Self::Kept(mode) => write!(
+            WalSwitchRefused::Kept(mode) => write!(
                 f,
-                "db: the file stayed in the `{}` journal mode, not WAL",
+                "the file stayed in the `{}` journal mode, not WAL",
                 mode.name()
             ),
-            Self::UnknownMode => {
-                f.write_str("db: the switch to WAL reported an unknown journal mode")
+            WalSwitchRefused::UnknownMode => {
+                f.write_str("the switch to WAL reported an unknown journal mode")
             }
         }
+    }
+}
+
+impl std::fmt::Display for WalSwitchRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "db: {}", self.reason())
     }
 }
 
@@ -2939,7 +3125,7 @@ impl std::fmt::Debug for PoolKey {
 async fn connect_cached<E: Send + crate::FromIpeError + 'static>(
     key: Option<PoolKey>,
     db_url: &DbUrl,
-    journal: Journal,
+    journal: CachedJournal,
 ) -> IpeResult<E, Db> {
     let max_pools: usize = match DB_POOLS_CEILING.read() {
         Ok(cap) => cap,
@@ -2962,17 +3148,28 @@ async fn connect_cached<E: Send + crate::FromIpeError + 'static>(
             return IpeResult::Err(connect_refusal("", KERNEL_ENGINE, &refused));
         }
     }
-    let pool = match build_pool::<E>(db_url, journal).await {
-        IpeResult::Ok(pool) => pool,
+    let BuiltPool { pool, outside_wal } = match build_cached_pool::<E>(db_url, journal).await {
+        IpeResult::Ok(built) => built,
         IpeResult::Err(e) => return IpeResult::Err(e),
     };
     let Some(key) = key else {
+        if let Some(note) = &outside_wal {
+            WAL_REPORTS.emit(note);
+        }
         return ok_res(pool);
     };
     let admission = {
         let mut cache = pool_cache().lock().unwrap_or_else(|e| e.into_inner());
         admit_cached(&mut cache, key, pool, max_pools, process_pools())
     };
+    if let Some(note) = outside_wal {
+        if admission_reports(&admission) {
+            WAL_REPORTS.emit(&note);
+        } else {
+            // `admission_reports` names the report that dominates this note.
+            drop(note);
+        }
+    }
     match admission {
         Admission::Admitted(pool) => ok_res(pool),
         Admission::Joined { held, fresh } => {
@@ -2991,6 +3188,18 @@ fn cache_refuses_new(key: &PoolKey, ceiling: usize) -> bool {
     let mut cache = pool_cache().lock().unwrap_or_else(|e| e.into_inner());
     cache.retain(|_, pool| !pool.is_closed());
     !cache.contains_key(key) && cache.len() >= ceiling
+}
+
+/// Whether a fresh pool's outside-WAL note is reported for `admission`.
+///
+/// Exactly one report per cached pool: a joined fresh pool is closed and the
+/// held pool reported at its own admission; a refused one fails the open with
+/// its own error, which dominates the note.
+const fn admission_reports(admission: &Admission) -> bool {
+    match admission {
+        Admission::Admitted(_) => true,
+        Admission::Joined { .. } | Admission::Refused { .. } => false,
+    }
 }
 
 /// How [`admit_cached`] settled a freshly built pool.
@@ -4177,7 +4386,7 @@ async fn connect_configured<E: Send + crate::FromIpeError + 'static>(
         .url
         .is_poolable()
         .then(|| PoolKey::Operator(url.key.clone()));
-    connect_cached(key, &url.url, Journal::WalIfShared).await
+    connect_cached(key, &url.url, CachedJournal::BestEffortWal).await
 }
 
 /// Connect `store`, the operator store, or refuse with its refusal.
@@ -4195,7 +4404,7 @@ async fn connect_operator_store<E: Send + crate::FromIpeError + 'static>(
                         name: name.clone(),
                         mode,
                     };
-                    connect_cached(Some(key), &db_url, Journal::Wal).await
+                    connect_cached(Some(key), &db_url, CachedJournal::Required(Journal::Wal)).await
                 }
                 Err(refused) => IpeResult::Err(connect_refusal("", KERNEL_ENGINE, &refused)),
             }
@@ -4204,7 +4413,7 @@ async fn connect_operator_store<E: Send + crate::FromIpeError + 'static>(
             match DbUrl::parse(LOCAL_POSTGRES_DEFAULT) {
                 Ok(db_url) => {
                     let key = PoolKey::Operator(LOCAL_POSTGRES_DEFAULT.to_owned());
-                    connect_cached(Some(key), &db_url, Journal::WalIfShared).await
+                    connect_cached(Some(key), &db_url, CachedJournal::BestEffortWal).await
                 }
                 Err(refused) => IpeResult::Err(connect_refusal("", KERNEL_ENGINE, &refused)),
             }
@@ -4270,18 +4479,25 @@ pub fn db_open<E: Send + From<String> + crate::FromIpeError + 'static>(
                     FileMode::ReadExisting => Journal::Unchanged,
                     FileMode::WriteExisting | FileMode::CreateIfMissing => Journal::Wal,
                 };
-                connect_cached(Some(PoolKey::File { name, mode }), &db_url, journal).await
+                connect_cached(
+                    Some(PoolKey::File { name, mode }),
+                    &db_url,
+                    CachedJournal::Required(journal),
+                )
+                .await
             }
             LocationKind::Memory => match DbUrl::sqlite_memory() {
-                Ok(db_url) => connect_cached(None, &db_url, Journal::Unchanged).await,
+                Ok(db_url) => {
+                    connect_cached(None, &db_url, CachedJournal::Required(Journal::Unchanged)).await
+                }
                 Err(refused) => IpeResult::Err(connect_refusal("", KERNEL_ENGINE, &refused)),
             },
             LocationKind::Dsn(dsn) => match dsn_db_url(&dsn).await {
                 Ok(db_url) => {
-                    let shared =
-                        matches!(db_url, DbUrl::Postgres(_)) || db_url.is_shared_sqlite_file();
-                    let key = shared.then(|| PoolKey::Dsn(dsn.connection_url()));
-                    connect_cached(key, &db_url, Journal::WalIfShared).await
+                    let key = db_url
+                        .is_poolable()
+                        .then(|| PoolKey::Dsn(dsn.connection_url()));
+                    connect_cached(key, &db_url, CachedJournal::BestEffortWal).await
                 }
                 Err(refused) => IpeResult::Err(connect_refusal("", KERNEL_ENGINE, &refused)),
             },
@@ -17880,23 +18096,233 @@ mod tests {
             }
         }
 
-        /// Only a shared SQLite file gets the WAL setup: never a PostgreSQL URL
-        /// that merely mentions `sqlite`, never a private in-memory database.
+        /// Only a SQLite file is a WAL candidate, named by its parsed path:
+        /// never a PostgreSQL URL that merely mentions `sqlite`, never an
+        /// in-memory database, shared or private.
         #[test]
-        fn db_url_decides_wal_from_the_parsed_engine() {
-            for (url, wal) in [
-                ("sqlite://app.db?mode=rwc", true),
-                ("app.db", true),
-                ("file::memory:?cache=shared", true),
-                ("sqlite::memory:", false),
-                (":memory:", false),
-                ("postgres://db.example/sqlite", false),
-                ("postgres://db.example/app?application_name=sqlite", false),
+        fn db_url_names_a_wal_candidate_only_for_a_file() {
+            for (url, candidate) in [
+                ("sqlite://app.db?mode=rwc", Some("app.db")),
+                ("app.db", Some("app.db")),
+                ("file::memory:?cache=shared", None),
+                ("sqlite::memory:", None),
+                (":memory:", None),
+                ("postgres://db.example/sqlite", None),
+                ("postgres://db.example/app?application_name=sqlite", None),
             ] {
-                assert!(
-                    DbUrl::parse(url).is_ok_and(|parsed| parsed.is_shared_sqlite_file() == wal),
-                    "{url:?}: WAL must be {wal}"
+                let parsed = DbUrl::parse(url);
+                assert!(parsed.is_ok(), "{url:?} parses");
+                let Ok(parsed) = parsed else {
+                    continue;
+                };
+                assert_eq!(
+                    parsed.wal_candidate(),
+                    candidate.map(std::path::Path::new),
+                    "{url:?}"
                 );
+            }
+        }
+
+        /// A scratch SQLite file name unique to this process and call.
+        fn scratch_file(stem: &str) -> (std::path::PathBuf, SqliteFileName) {
+            let path = crate::scratch_core::test_private_root().join(format!(
+                "ipe_{stem}_{}_{}.db",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let name =
+                SqliteFileName::parse_under(&path.display().to_string(), crate::path_core::HOST)
+                    .expect("a scratch path seals");
+            (path, name)
+        }
+
+        /// Create `name` on disk, then reopen it read-only through the best-effort build.
+        async fn read_only_best_effort(name: &SqliteFileName) -> IpeResult<String, BuiltPool> {
+            let created =
+                DbUrl::sqlite_file(name, FileMode::CreateIfMissing).expect("a sealed name opens");
+            if let IpeResult::Ok(pool) = build_pool::<String>(&created, Journal::Unchanged).await {
+                pool.close().await;
+            }
+            let read_only =
+                DbUrl::sqlite_file(name, FileMode::ReadExisting).expect("a sealed name opens");
+            build_pool_best_effort::<String>(&read_only).await
+        }
+
+        /// A read-only file SQLite keeps outside WAL still opens, and its
+        /// refusal rides out as the pool's note instead of vanishing.
+        #[tokio::test]
+        async fn a_read_only_file_outside_wal_opens_and_carries_its_note() {
+            let (path, name) = scratch_file("wal_read_only");
+            let built = read_only_best_effort(&name).await;
+            assert!(
+                matches!(built, IpeResult::Ok(_)),
+                "the read-only file opens"
+            );
+            let IpeResult::Ok(BuiltPool { pool, outside_wal }) = built else {
+                return;
+            };
+            assert!(outside_wal.is_some(), "the refused switch carries its note");
+            pool.close().await;
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+            }
+        }
+
+        /// A shared-cache in-memory database can never enter WAL, so no switch
+        /// is attempted and no note is raised.
+        #[tokio::test]
+        async fn a_shared_cache_memory_url_attempts_no_wal_switch() {
+            let db_url =
+                DbUrl::parse("file::memory:?cache=shared").expect("the shared-cache URL parses");
+            assert_eq!(db_url.wal_candidate(), None);
+            let built = build_pool_best_effort::<String>(&db_url).await;
+            assert!(
+                matches!(built, IpeResult::Ok(_)),
+                "the in-memory database opens"
+            );
+            let IpeResult::Ok(BuiltPool { pool, outside_wal }) = built else {
+                return;
+            };
+            assert!(outside_wal.is_none(), "{outside_wal:?}");
+            pool.close().await;
+        }
+
+        /// The note renders the parsed path scrubbed and quoted, and no text
+        /// of the URL it came from.
+        #[test]
+        fn the_wal_note_shows_a_scrubbed_path_and_no_url_text() {
+            let db_url = DbUrl::parse("sqlite://app.db?mode=ro").expect("the URL parses");
+            let path = db_url.wal_candidate().expect("a file is a WAL candidate");
+            let from_url = WalKept::new(path, WalSwitchRefused::Kept(KeptJournal::Delete));
+            let line = from_url.to_string();
+            assert!(!line.contains("mode=ro"), "URL text leaked: {line}");
+            assert!(line.starts_with('"'), "the path is quoted: {line}");
+            let hostile = std::path::Path::new("/srv/app\n[ipe.web] forged\r.db");
+            let line =
+                WalKept::new(hostile, WalSwitchRefused::Kept(KeptJournal::Delete)).to_string();
+            assert!(!line.contains('\n'), "raw newline: {line:?}");
+            assert!(!line.contains('\r'), "raw carriage return: {line:?}");
+            assert_eq!(
+                line,
+                format!(
+                    "{} opened outside WAL (the file stayed in the `delete` journal mode, not WAL); each write blocks its readers",
+                    crate::error::shown_path(&hostile.display().to_string())
+                )
+            );
+        }
+
+        /// A driver refusal's note names the failure by a fixed phrase, never
+        /// the driver's own text, which may echo the connection URL.
+        #[test]
+        fn a_driver_refusal_note_echoes_no_driver_text() {
+            let note = WalKept::new(
+                std::path::Path::new("/srv/app.db"),
+                WalSwitchRefused::Driver(sqlx::Error::Database(Box::new(super::EchoingDbError))),
+            );
+            for rendered in [note.to_string(), format!("{note:?}")] {
+                assert!(
+                    !rendered.contains("s3cr3t-pw"),
+                    "password leaked: {rendered}"
+                );
+                assert!(!rendered.contains("admin"), "user leaked: {rendered}");
+                assert!(
+                    !rendered.contains(super::SECRET_URL),
+                    "URL leaked: {rendered}"
+                );
+            }
+        }
+
+        /// The report counter writes `limit` lines, one closing line, then
+        /// nothing, and never counts past `limit + 1`.
+        #[test]
+        fn wal_reports_stop_after_the_limit_with_one_last_line() {
+            let reports = WalReports::new(2);
+            let seen: Vec<WalReport> = (0..5).map(|_| reports.admit()).collect();
+            assert_eq!(
+                seen,
+                [
+                    WalReport::Line,
+                    WalReport::Line,
+                    WalReport::LastLine,
+                    WalReport::Silent,
+                    WalReport::Silent,
+                ]
+            );
+            for _ in 0..1000 {
+                assert_eq!(reports.admit(), WalReport::Silent);
+            }
+            assert_eq!(reports.sent.load(std::sync::atomic::Ordering::Acquire), 3);
+            let note = WalKept::new(
+                std::path::Path::new("/srv/app.db"),
+                WalSwitchRefused::UnknownMode,
+            );
+            assert_eq!(WalReport::Line.lines(&note), [note.to_string()]);
+            assert_eq!(
+                WalReport::LastLine.lines(&note),
+                [note.to_string(), WAL_REPORTS_STOPPED.to_owned()]
+            );
+            assert!(WalReport::Silent.lines(&note).is_empty());
+        }
+
+        /// Two cold builds of one read-only file admit one pool and report it
+        /// once: the joined fresh pool's note is never reported.
+        #[tokio::test]
+        async fn a_joined_admission_reports_nothing() {
+            let (path, name) = scratch_file("wal_joined");
+            let registry = OwnedPools::new();
+            let mut cache = HashMap::new();
+            let reports = WalReports::new(WAL_KEPT_REPORT_LIMIT);
+            let mut written = Vec::new();
+            let mut admissions = Vec::new();
+            for _ in 0..2 {
+                let built = read_only_best_effort(&name).await;
+                assert!(
+                    matches!(built, IpeResult::Ok(_)),
+                    "the read-only file opens"
+                );
+                let IpeResult::Ok(BuiltPool { pool, outside_wal }) = built else {
+                    return;
+                };
+                assert!(outside_wal.is_some(), "each cold build carries a note");
+                let admission = admit_cached(&mut cache, cache_key("wal"), pool, 2, &registry);
+                if let Some(note) = outside_wal
+                    && admission_reports(&admission)
+                {
+                    written.push(reports.admit());
+                    drop(note);
+                }
+                admissions.push(admission);
+            }
+            assert_eq!(written, [WalReport::Line]);
+            assert!(matches!(admissions.first(), Some(Admission::Admitted(_))));
+            assert!(matches!(admissions.get(1), Some(Admission::Joined { .. })));
+            let refused = Admission::Refused {
+                refused: OwnedPoolRefusal::Full {
+                    role: PoolRole::Cached,
+                    ceiling: 1,
+                },
+                fresh: crate::test_db::memory().await,
+            };
+            assert!(
+                !admission_reports(&refused),
+                "a refused open's own error dominates its note"
+            );
+            admissions.push(refused);
+            for admission in admissions {
+                match admission {
+                    Admission::Admitted(pool) => pool.close().await,
+                    Admission::Joined { held, fresh } => {
+                        fresh.close().await;
+                        held.close().await;
+                    }
+                    Admission::Refused { fresh, .. } => fresh.close().await,
+                }
+            }
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
             }
         }
 
@@ -18047,12 +18473,26 @@ mod tests {
             );
         }
 
-        /// A best-effort WAL open still opens a file SQLite keeps outside WAL.
+        /// A best-effort WAL open still opens a file SQLite keeps outside WAL,
+        /// and carries the refusal as its note.
         #[tokio::test]
         async fn a_best_effort_wal_switch_sqlite_keeps_out_still_opens() {
-            let db_url = DbUrl::sqlite_memory().expect("the in-memory URL parses");
-            let opened = build_pool::<String>(&db_url, Journal::WalIfShared).await;
+            let (path, name) = scratch_file("wal_best_effort");
+            let opened = read_only_best_effort(&name).await;
             assert!(matches!(opened, IpeResult::Ok(_)));
+            let IpeResult::Ok(BuiltPool { pool, outside_wal }) = opened else {
+                return;
+            };
+            assert!(
+                outside_wal
+                    .as_ref()
+                    .is_some_and(|note| note.to_string().contains("opened outside WAL")),
+                "{outside_wal:?}"
+            );
+            pool.close().await;
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+            }
         }
 
         /// Only `wal` is a switch that took; every mode SQLite keeps instead

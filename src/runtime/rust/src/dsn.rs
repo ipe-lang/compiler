@@ -1702,7 +1702,7 @@ mod tests {
             assert_eq!(options.get_filename(), std::path::Path::new(name));
             assert!(!sqlite_in_memory(&options), "{name:?}");
             assert!(
-                crate::db::DbUrl::parse(&url).is_ok_and(|db| db.is_shared_sqlite_file()),
+                crate::db::DbUrl::parse(&url).is_ok_and(|db| db.is_poolable()),
                 "{name:?}: pooled opener of {url}"
             );
             let reparsed = dsn_parse::<String>(url.clone());
@@ -1727,10 +1727,7 @@ mod tests {
             assert_eq!(d.connection_url(), "sqlite::memory:");
             let options = sqlite_options(&d);
             assert!(options.as_ref().is_some_and(sqlite_in_memory));
-            assert!(
-                crate::db::DbUrl::parse(&d.connection_url())
-                    .is_ok_and(|db| !db.is_shared_sqlite_file())
-            );
+            assert!(crate::db::DbUrl::parse(&d.connection_url()).is_ok_and(|db| !db.is_poolable()));
         }
     }
 
