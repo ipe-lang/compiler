@@ -154,7 +154,7 @@ pub struct Doc {
 /// What the reference says about a credential variable: a [`Doc`] whose class
 /// is [`Class::Secret`] by construction, so a credential key cannot be declared
 /// under a class that shows its value.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SecretDoc {
     /// Which feature reads it.
     pub feature: Feature,
