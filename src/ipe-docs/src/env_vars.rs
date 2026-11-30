@@ -1235,6 +1235,7 @@ pub static EXCLUDED_NAMES: &[&str] = &[
     "IPE_TIER2_STAGED_HOME_BASE", // Tier-2 audit e2e: hands the re-exec child its staged cargo home
     "IPE_TIME_STRING_TZ_CHILD", // runtime time test: marks the non-UTC `TZ` re-exec
     "IPE_TMP",          // temp-root refusal tests: a neighbouring key that must not be refused
+    "IPE_TZ_HOST_ZONE_CHILD", // runtime zone test: marks the hostile host-zone environment re-exec
     "IPE_WASI_SEAL_CHILD", // WASI seal e2e: marks the cargo-env re-exec
     "IPE_WATCH_STDIN_PROBE", // watch surface test: marks the pseudo-terminal stdin re-exec
     "IPE_WINDOWS_E2E_ENV_CHILD", // Windows jail e2e: marks the env-seeded re-exec
