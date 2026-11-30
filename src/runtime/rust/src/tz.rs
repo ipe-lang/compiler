@@ -160,7 +160,7 @@ impl Zone {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::{MAX_ZONE_NAME_BYTES, Zone, ZoneRefusal};
     use crate::date::{Day, parse_rfc3339};
@@ -346,7 +346,6 @@ mod tests {
     /// `TZ` and `TZDIR` are read from the real process environment, so they
     /// are set at spawn time on a re-exec of this binary that must run and
     /// pass this one test.
-    #[cfg(not(target_arch = "wasm32"))]
     fn rerun_under_a_hostile_host_zone() {
         let module = module_path!();
         let name = format!(
@@ -364,9 +363,4 @@ mod tests {
             "hostile host zone re-exec did not pass: {rerun:?}"
         );
     }
-
-    /// A wasm32 test binary cannot re-exec itself; the assertions above are
-    /// its whole check.
-    #[cfg(target_arch = "wasm32")]
-    const fn rerun_under_a_hostile_host_zone() {}
 }

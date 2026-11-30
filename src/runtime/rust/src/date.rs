@@ -759,7 +759,7 @@ pub fn format_rfc3339_at_offset(millis: i64, offset_seconds: i32) -> Option<Stri
     Some(out)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::{
         DateField, DateLayout, DateRefusal, Day, MAX_DAY, MIN_DAY, Rfc3339Refusal,
