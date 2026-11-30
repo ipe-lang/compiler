@@ -3814,7 +3814,7 @@ impl PackageSourceSet {
             ffi_injected: view.ffi().injected.clone(),
             ffi_emit: view.ffi().emit.clone(),
             deps: view.compiled_deps().clone(),
-            looked_in: SourceDir::Tests.looked_in(),
+            looked_in: TestView::DIR.looked_in(),
         }
     }
 
