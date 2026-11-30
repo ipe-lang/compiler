@@ -17,9 +17,16 @@
 //! raw source text, keyed by the declaration name, so the documentation
 //! surfaces regardless of which comment style a module happens to use.
 //!
+//! Both forms are read from a declaration's leading block
+//! ([`ipe_parse::LeadingBlock`]): the contiguous comment lines right above it,
+//! the same block whose lint directives suppress findings there. A directive
+//! line in the block never detaches the doc and is never part of its body.
+//!
 //! The extractor never authors prose: it only relays comment text and the
 //! `name : Type` signature line exactly as they appear in the source.
 
+use ipe_diagnostics::Span;
+use ipe_parse::LeadingBlocks;
 use ipe_stdlib::{Role, STDLIB, StdTier};
 
 /// A single documented export of a stdlib module.
@@ -99,8 +106,9 @@ pub fn group_by_tier(modules: &[ModuleDoc]) -> (Vec<&ModuleDoc>, Vec<&ModuleDoc>
 #[must_use]
 pub fn extract_module_doc(dotted: &str, source: &str) -> ModuleDoc {
     let short = ipe_intern::stdlib_short_name(dotted).to_owned();
-    let module_doc = extract_module_header(source).map(|doc| doc.body);
-    let exports = extract_exports(source)
+    let blocks = ipe_parse::try_leading_blocks(source);
+    let module_doc = extract_module_header(source, blocks.as_ref()).map(|doc| doc.body);
+    let exports = extract_exports(source, blocks.as_ref())
         .into_iter()
         .map(|export| ExportDoc {
             name: export.name,
@@ -143,11 +151,12 @@ pub enum DocOwner {
 /// with the source line it starts on.
 #[must_use]
 pub fn served_doc_texts(source: &str) -> Vec<(DocOwner, DocText)> {
-    extract_module_header(source)
+    let blocks = ipe_parse::try_leading_blocks(source);
+    extract_module_header(source, blocks.as_ref())
         .map(|doc| (DocOwner::Module, doc))
         .into_iter()
         .chain(
-            extract_exports(source)
+            extract_exports(source, blocks.as_ref())
                 .into_iter()
                 .filter_map(|export| export.doc.map(|doc| (DocOwner::Export(export.name), doc))),
         )
@@ -286,36 +295,15 @@ fn push_exposed_name(names: &mut Vec<String>, token: &str) {
     }
 }
 
-/// Extract the module-level header comment: the block that ends at the last
-/// comment line immediately preceding the `module` keyword.
+/// Extract the module-level header comment: the leading block of the line
+/// holding the `module` keyword.
 ///
 /// Both the `-- |`/`--` line form and the `{-| … -}` block form are accepted.
-fn extract_module_header(source: &str) -> Option<DocText> {
-    let lines: Vec<&str> = source.lines().collect();
-    let module_idx = lines
-        .iter()
+fn extract_module_header(source: &str, blocks: Option<&LeadingBlocks>) -> Option<DocText> {
+    let module_idx = source
+        .lines()
         .position(|l| l.trim_start().starts_with("module "))?;
-
-    // Prefer a `{-| … -}` block ending just above the `module` line.
-    if let Some(doc) = block_doc_ending_before(&lines, module_idx) {
-        return Some(doc);
-    }
-
-    // Otherwise gather the contiguous run of leading comment lines directly
-    // above the `module` keyword (a blank line breaks the run).
-    let mut start = module_idx;
-    while start > 0 {
-        let prev = lines.get(start - 1).map(|l| l.trim_start());
-        if prev.is_some_and(|p| p.starts_with("--")) {
-            start -= 1;
-        } else {
-            break;
-        }
-    }
-    if start == module_idx {
-        return None;
-    }
-    gather_line_doc(lines.get(start..module_idx).unwrap_or(&[]), start)
+    leading_doc(source, blocks?, module_idx, LineDocRule::Header)
 }
 
 /// Extract the module's exported declarations, in `exposing` order.
@@ -324,12 +312,13 @@ fn extract_module_header(source: &str) -> Option<DocText> {
 /// that, a `name = …` binding) at column 0; a type export by a `type Name` /
 /// `type alias Name` declaration at column 0. Each export carries its
 /// signature line (values only) and its documentation body, gathered from the
-/// `{-| … -}` or `-- |` comment block immediately above the declaration.
+/// `{-| … -}` or `-- |` comment in the declaration's leading block. A source
+/// that does not lex (`blocks` is `None`) attaches no doc to any export.
 ///
 /// When the module declares an explicit `exposing ( … )` list, only the listed
 /// names are emitted, in list order. A module with `exposing (..)` (none do at
 /// present) falls back to every declaration in source order.
-fn extract_exports(source: &str) -> Vec<SourcedExport> {
+fn extract_exports(source: &str, blocks: Option<&LeadingBlocks>) -> Vec<SourcedExport> {
     let lines: Vec<&str> = source.lines().collect();
 
     // Collect every top-level declaration head, keyed by name, first
@@ -356,7 +345,7 @@ fn extract_exports(source: &str) -> Vec<SourcedExport> {
         if decls.contains_key(&name) {
             continue;
         }
-        let doc = declaration_doc(&lines, idx);
+        let doc = blocks.and_then(|b| leading_doc(source, b, idx, LineDocRule::Declaration));
         source_order.push(name.clone());
         decls.insert(
             name.clone(),
@@ -465,103 +454,102 @@ fn declaration_head(line: &str) -> Option<(String, Option<String>)> {
     None
 }
 
-/// The documentation body for the declaration whose head is at `decl_idx`.
-///
-/// Looks for a `{-| … -}` block or a `-- |` line block ending on the line
-/// directly above `decl_idx` (no intervening blank line).
-fn declaration_doc(lines: &[&str], decl_idx: usize) -> Option<DocText> {
-    if decl_idx == 0 {
-        return None;
-    }
-    if let Some(doc) = block_doc_ending_before(lines, decl_idx) {
-        return Some(doc);
-    }
+/// Which `--` comment lines of a leading block may form a line-form doc.
+#[derive(Clone, Copy)]
+enum LineDocRule {
+    /// The module header: every comment line of the block.
+    Header,
+    /// A declaration: the block's lines below its last section rule, when the
+    /// first of them that is not a directive opens with `-- |`.
+    Declaration,
+}
 
-    // A `-- |` line block: the run of comment lines directly above the
-    // declaration, provided the run's first line opens with `-- |`. A `-- ──`
-    // section-rule line or a blank line breaks the run.
-    let mut start = decl_idx;
-    while start > 0 {
-        let Some(prev) = lines.get(start - 1).map(|l| l.trim_start()) else {
-            break;
-        };
-        if !prev.starts_with("--") {
-            break;
-        }
-        if is_section_rule(prev) {
-            break;
-        }
-        start -= 1;
+/// The documentation body in the leading block of 0-based source line `line`.
+///
+/// The block's `{-| … -}` doc comment wins. Absent one, the line-form body is
+/// the run of comment lines `rule` admits, with any `ipe-lint:` directive
+/// lines above it skipped and the run ending at the first directive line
+/// below its start, so the body's lines stay consecutive source lines.
+fn leading_doc(
+    source: &str,
+    blocks: &LeadingBlocks,
+    line: usize,
+    rule: LineDocRule,
+) -> Option<DocText> {
+    let block = blocks.above(line);
+    if let Some(doc) = block.doc {
+        return doc_comment_text(source, blocks, doc);
     }
-    if start == decl_idx {
-        return None;
-    }
-    let block = lines.get(start..decl_idx).unwrap_or(&[]);
-    // Only treat it as a doc when the block actually opens with `-- |`.
-    if !block
-        .first()
-        .is_some_and(|l| l.trim_start().starts_with("-- |"))
+    let comments: Vec<(usize, &str)> = block
+        .line_comments
+        .iter()
+        .map(|span| {
+            let text = source.get(span.lo as usize..span.hi as usize).unwrap_or("");
+            (blocks.line_of(span.lo), text.trim_end())
+        })
+        .collect();
+    let admitted = match rule {
+        LineDocRule::Header => comments.as_slice(),
+        LineDocRule::Declaration => {
+            let below_rule = comments
+                .iter()
+                .rposition(|(_, text)| is_section_rule(text))
+                .map_or(0, |at| at + 1);
+            comments.get(below_rule..).unwrap_or(&[])
+        }
+    };
+    let from = admitted.iter().position(|(_, text)| !is_directive(text))?;
+    let body = admitted.get(from..).unwrap_or(&[]);
+    if matches!(rule, LineDocRule::Declaration)
+        && !body
+            .first()
+            .is_some_and(|(_, text)| text.starts_with("-- |"))
     {
         return None;
     }
-    gather_line_doc(block, start)
+    let to = body
+        .iter()
+        .position(|(_, text)| is_directive(text))
+        .unwrap_or(body.len());
+    gather_line_doc(body.get(..to).unwrap_or(&[]))
 }
 
-/// If a `{-| … -}` block closes on the line directly above `idx`, return its
-/// body (delimiters stripped, blank-line-separated intervening lines allowed
-/// inside the block but not between the block and `idx`).
-fn block_doc_ending_before(lines: &[&str], idx: usize) -> Option<DocText> {
-    if idx == 0 {
-        return None;
-    }
-    let close_line = lines.get(idx - 1)?;
-    if !close_line.trim_end().ends_with("-}") {
-        return None;
-    }
-    // Walk upward to the `{-|` opener.
-    let mut open = idx - 1;
-    loop {
-        if lines.get(open).is_some_and(|l| l.contains("{-|")) {
-            break;
-        }
-        if open == 0 {
-            return None;
-        }
-        open -= 1;
-    }
-    let raw = lines.get(open..idx).unwrap_or(&[]).join("\n");
-    // Each step keeps the byte offset of its slice's start within `raw`, so
-    // the body's first line is counted from the newlines before it.
-    let (after_open, after_open_at) = raw
-        .trim_start()
-        .strip_prefix("{-|")
-        .map_or((raw.as_str(), 0), |rest| (rest, raw.len() - rest.len()));
-    let (inner, inner_at) = after_open
-        .trim_end()
-        .strip_suffix("-}")
-        .map_or((raw.as_str(), 0), |rest| (rest, after_open_at));
+/// Whether a `--` comment's text is an `ipe-lint:` directive, not prose.
+fn is_directive(comment: &str) -> bool {
+    comment
+        .strip_prefix("--")
+        .and_then(ipe_parse::lint_directive_body)
+        .is_some()
+}
+
+/// The body of the `{-| … -}` doc comment at `doc`, delimiters stripped.
+fn doc_comment_text(source: &str, blocks: &LeadingBlocks, doc: Span) -> Option<DocText> {
+    const OPENER: &str = "{-|";
+    let text = source.get(doc.lo as usize..doc.hi as usize)?;
+    let inner = text.strip_prefix(OPENER)?.strip_suffix("-}")?;
     let body = inner.trim();
     if body.is_empty() {
         return None;
     }
-    let body_at = inner_at + (inner.len() - inner.trim_start().len());
-    let newlines_before = raw
+    let body_at = OPENER.len() + (inner.len() - inner.trim_start().len());
+    let newlines_before = text
         .get(..body_at)
         .map_or(0, |head| head.matches('\n').count());
     Some(DocText {
-        line: open + newlines_before + 1,
+        line: blocks.line_of(doc.lo) + newlines_before + 1,
         body: body.to_owned(),
     })
 }
 
 /// Join a run of `-- |` / `--` comment lines into a documentation body.
 ///
-/// The run's first line sits at 0-based source index `first`; the leading
-/// comment markers are stripped and relative structure is preserved.
-fn gather_line_doc(block: &[&str], first: usize) -> Option<DocText> {
+/// Each entry is a comment's 0-based source line and its text; the lines are
+/// consecutive. The leading comment markers are stripped and relative
+/// structure is preserved.
+fn gather_line_doc(block: &[(usize, &str)]) -> Option<DocText> {
     let mut body_lines: Vec<(usize, String)> = Vec::new();
-    for (offset, line) in block.iter().enumerate() {
-        let t = line.trim_start();
+    for &(line, text) in block {
+        let t = text.trim_start();
         let stripped = if let Some(rest) = t.strip_prefix("-- |") {
             rest
         } else if let Some(rest) = t.strip_prefix("--") {
@@ -571,7 +559,7 @@ fn gather_line_doc(block: &[&str], first: usize) -> Option<DocText> {
         };
         // Drop exactly one leading space (the conventional `-- text` gap).
         let stripped = stripped.strip_prefix(' ').unwrap_or(stripped);
-        body_lines.push((first + offset + 1, stripped.trim_end().to_owned()));
+        body_lines.push((line + 1, stripped.trim_end().to_owned()));
     }
     // Trim leading/trailing blank lines.
     let kept_from = body_lines.iter().position(|(_, text)| !text.is_empty())?;
@@ -1002,5 +990,72 @@ thing = 1
 ";
         let names: Vec<String> = parse_exposing(src).expect("explicit exposing list");
         assert_eq!(names, vec!["thing".to_owned()]);
+    }
+
+    /// The doc served for `foo` when `block` sits right above its signature.
+    fn foo_doc_under(block: &str) -> Option<String> {
+        let src =
+            format!("module Ipe.Demo exposing (foo)\n\n{block}\nfoo : Int -> Int\nfoo n = n\n");
+        extract_module_doc("Ipe.Demo", &src)
+            .exports
+            .into_iter()
+            .find(|e| e.name == "foo")
+            .and_then(|e| e.doc)
+    }
+
+    /// A lint directive between the doc and the signature keeps the doc
+    /// attached, in both comment forms and with the directive on either side.
+    #[test]
+    fn doc_survives_a_directive_between_it_and_the_signature() {
+        let directive = "-- ipe-lint: allow prim-param";
+        for block in [
+            format!("{{-| Adds one. -}}\n{directive}"),
+            format!("{directive}\n{{-| Adds one. -}}"),
+            format!("-- | Adds one.\n{directive}"),
+            format!("{directive}\n-- | Adds one."),
+        ] {
+            assert_eq!(
+                foo_doc_under(&block).as_deref(),
+                Some("Adds one."),
+                "block {block:?}"
+            );
+        }
+    }
+
+    /// A blank line between the doc and the signature detaches the doc.
+    #[test]
+    fn a_blank_line_detaches_the_doc() {
+        assert_eq!(foo_doc_under("{-| Adds one. -}\n"), None);
+        assert_eq!(foo_doc_under("-- | Adds one.\n"), None);
+    }
+
+    /// A directive line inside a `-- |` run is never part of the body.
+    #[test]
+    fn a_directive_is_not_doc_body() {
+        let doc = foo_doc_under("-- | Adds one.\n-- ipe-lint: allow prim-param");
+        assert_eq!(doc.as_deref(), Some("Adds one."));
+        assert_eq!(foo_doc_under("-- ipe-lint: allow prim-param"), None);
+    }
+
+    /// Doc markers inside a string literal are code, not a doc comment.
+    #[test]
+    fn a_doc_marker_in_a_string_is_not_a_doc() {
+        assert_eq!(foo_doc_under("marker = \"{-| Adds one. -}\""), None);
+    }
+
+    /// Only the doc comment nearest the declaration is its doc: a second one
+    /// ends the block.
+    #[test]
+    fn a_second_doc_comment_is_not_attached_past_the_first() {
+        let doc = foo_doc_under("{-| Old. -}\n{-| Adds one. -}");
+        assert_eq!(doc.as_deref(), Some("Adds one."));
+    }
+
+    /// A source that does not lex serves no doc rather than a guessed one.
+    #[test]
+    fn an_unlexable_source_serves_no_doc() {
+        let src = "module Ipe.Demo exposing (foo)\n\n{-| Adds one. -}\nfoo : Int -> Int\nfoo n = \"open\n";
+        let m = extract_module_doc("Ipe.Demo", src);
+        assert!(m.exports.iter().all(|e| e.doc.is_none()));
     }
 }
