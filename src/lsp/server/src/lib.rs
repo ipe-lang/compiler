@@ -33,7 +33,8 @@ use lsp_types::{
 
 use ipe_lsp_features::PositionEncoding;
 pub use loader::{
-    LimitSource, LoadDisposition, LoadError, LoadedFile, LoadedProject, ModuleOrigin, ProjectLoader,
+    Anchors, LimitSource, LoadDisposition, LoadError, LoadedFile, LoadedProject, ModuleOrigin,
+    ProjectLoader,
 };
 
 /// A fatal server failure: a protocol-level error on the JSON-RPC channel.

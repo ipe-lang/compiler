@@ -381,3 +381,150 @@ fn stdio_definition_answers_inside_do_and_on_local_binders() {
     drop(child);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+const TESTS_HELPER: &str = "module Helper exposing (h)\n\nh =\n    1\n";
+/// A `src/` module importing a module only `tests/` holds.
+const SRC_UTIL_IMPORTS_TESTS_HELPER: &str = "module Util exposing (u)\n\n\
+    import Helper\n\n\
+    u =\n    Helper.h\n";
+const SRC_MAIN_IMPORTS_UTIL: &str = "module Main exposing (main)\n\n\
+    import Ipe.Io as Io\n\
+    import Util\n\n\
+    main = Io.println \"hi\"\n";
+/// The test program: it reaches `src/Util`, and its type error is on line 7.
+const TESTS_MAIN_IMPORTS_UTIL: &str = "module Main exposing (main)\n\n\
+    import Ipe.Io as Io\n\
+    import Helper\n\
+    import Util\n\n\
+    answer : Int\n\
+    answer = \"nope\"\n\n\
+    main = Io.println \"hi\"\n";
+
+/// Each open file is checked in the universe the compiler checks it in,
+/// whatever was opened before it.
+///
+/// An open `tests/Main.ipe` is checked as the test program `ipe test` builds.
+/// The `src/Util.ipe` that program imports, opened after it, is checked in
+/// the build, which holds no `tests/` module: its import of the
+/// `tests/`-only `Helper` is refused as `ipe type-check` refuses it.
+#[test]
+#[allow(clippy::too_many_lines)] // one linear protocol script, deliberately unsplit
+#[allow(clippy::expect_used)] // a missing fixture or pipe IS the failure
+fn stdio_server_checks_a_tests_file_in_the_test_program() {
+    let dir =
+        crate::support::scratch_root().join(format!("ipe_lsp_tests_e2e_{}", std::process::id()));
+    e2e_support::scratch::fresh(&dir);
+    std::fs::create_dir_all(dir.join("src")).expect("create src dir");
+    std::fs::create_dir_all(dir.join("tests")).expect("create tests dir");
+    let dir = std::fs::canonicalize(&dir).expect("canonical project dir");
+    std::fs::write(
+        dir.join("package.ipe"),
+        support::package_ipe("lsp-tests-e2e"),
+    )
+    .expect("write package.ipe");
+    let src_util: PathBuf = dir.join("src").join("Util.ipe");
+    let tests_main: PathBuf = dir.join("tests").join("Main.ipe");
+    std::fs::write(dir.join("src").join("Main.ipe"), SRC_MAIN_IMPORTS_UTIL)
+        .expect("write src/Main.ipe");
+    std::fs::write(&src_util, SRC_UTIL_IMPORTS_TESTS_HELPER).expect("write src/Util.ipe");
+    std::fs::write(&tests_main, TESTS_MAIN_IMPORTS_UTIL).expect("write tests/Main.ipe");
+    std::fs::write(dir.join("tests").join("Helper.ipe"), TESTS_HELPER)
+        .expect("write tests/Helper.ipe");
+    let src_uri = format!("file://{}", src_util.display());
+    let tests_uri = format!("file://{}", tests_main.display());
+
+    let mut child = ChildGuard(
+        Command::new(support::ipe_bin())
+            .arg("lsp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn ipe lsp"),
+    );
+    let mut stdin = child.0.stdin.take().expect("child stdin");
+    let stdout = child.0.stdout.take().expect("child stdout");
+    let (tx, rx) = mpsc::channel::<serde_json::Value>();
+    std::thread::Builder::new()
+        .spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            while let Some(msg) = read_msg(&mut reader) {
+                if tx.send(msg).is_err() {
+                    return;
+                }
+            }
+        })
+        .expect("spawn test thread");
+
+    write_msg(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "capabilities": {},
+                "rootUri": format!("file://{}", dir.display())
+            }
+        }),
+    );
+    let _ = await_response(&rx, 1);
+    write_msg(
+        &mut stdin,
+        &serde_json::json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+    );
+
+    // The test program's own type error reaches the `tests/` document.
+    write_msg(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": { "textDocument": {
+                "uri": tests_uri, "languageId": "ipe", "version": 1,
+                "text": TESTS_MAIN_IMPORTS_UTIL
+            } }
+        }),
+    );
+    let diags = await_diagnostics(&rx, &tests_uri, |diags| !diags.is_empty());
+    assert!(
+        diags.iter().any(|diag| {
+            diag.get("code").and_then(serde_json::Value::as_str) == Some("IPE-T0001")
+                && diag
+                    .pointer("/range/start/line")
+                    .and_then(serde_json::Value::as_i64)
+                    == Some(7)
+        }),
+        "the type error points at the failing literal: {diags:?}"
+    );
+
+    // `src/Util` is context in the test program, where `Helper` resolves.
+    // Opened now, it is checked in the build, which holds no `tests/`
+    // module: its import of `Helper` is a module the build cannot find.
+    write_msg(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": { "textDocument": {
+                "uri": src_uri, "languageId": "ipe", "version": 1,
+                "text": SRC_UTIL_IMPORTS_TESTS_HELPER
+            } }
+        }),
+    );
+    let diags = await_diagnostics(&rx, &src_uri, |diags| !diags.is_empty());
+    assert!(
+        diags
+            .iter()
+            .any(|diag| diag.get("code").and_then(serde_json::Value::as_str) == Some("IPE-N0020")),
+        "{diags:?}"
+    );
+
+    write_msg(
+        &mut stdin,
+        &serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": null }),
+    );
+    let _ = await_response(&rx, 2);
+    write_msg(
+        &mut stdin,
+        &serde_json::json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    );
+    drop(child);
+    let _ = std::fs::remove_dir_all(&dir);
+}
