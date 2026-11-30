@@ -1,11 +1,11 @@
-//! The documentation aspect columns: documented, doc-example-checks.
+//! The documentation aspect column: doc-example-checks.
 //!
-//! These read the stdlib source doc-comments — the `{-| … -}` block form and the
-//! `-- |` line form, both recovered by [`ipe_docs::stdlib_docs`] — and the fenced
-//! ` ```ipe ` examples inside them. The documented column reads source only; the
-//! doc-example column type-checks each fenced example through the same
-//! source-graph pipeline the build path uses, so it belongs to the E2E-adjacent
-//! set but stays cheap (type-check, no cargo build).
+//! It reads the stdlib source doc-comments — the `{-| … -}` block form and the
+//! `-- |` line form, both recovered by [`ipe_docs::stdlib_docs`] — and type-checks
+//! each fenced ` ```ipe ` example inside them through the same source-graph
+//! pipeline the build path uses, so it belongs to the E2E-adjacent set but stays
+//! cheap (type-check, no cargo build). Whether an entry carries prose at all is
+//! judged once, over every `ipe doc` row, by `doc::tests::every_stdlib_entry_has_prose`.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -17,91 +17,6 @@ use crate::coverage::contract::{AspectCheck, Cell, StdlibSymbol, SymbolKind};
 fn short_module(sym: &StdlibSymbol) -> String {
     let dotted = sym.module.join(".");
     ipe_intern::stdlib_short_name(&dotted).to_owned()
-}
-
-// ── documented ────────────────────────────────────────────────────────────────
-
-/// Column **documented**: every exported value or type carries a doc-string.
-///
-/// [`ipe_docs::stdlib_docs`] recovers both doc-comment conventions the stdlib
-/// uses (`{-| … -}` blocks and `-- |` line blocks) keyed by declaration name, so
-/// this universalizes the per-module veneer doc-string check onto the whole
-/// surface: an exported symbol whose declaration has no doc body is flagged. The
-/// verdict is [`Cell::Warn`], not [`Cell::Hole`]: a missing doc-string is
-/// documentation debt, not a correctness gap, so the column surfaces every
-/// undocumented symbol without failing the gate — the severity split the contract
-/// draws between a forgotten binding and an advisory. A non-exported symbol (a
-/// kernel homed under a kernel qualifier, not reached through a compiled-source
-/// `exposing`) is `NotApplicable` — the doc extractor reads compiled-source
-/// declarations, and there is no source declaration to document. A constructor is
-/// documented through its union type, so it is `NotApplicable` here (the type row
-/// carries the doc).
-pub struct DocumentedColumn {
-    /// `(short module, symbol name)` → whether the declaration has a doc body.
-    documented: BTreeMap<(String, String), bool>,
-}
-
-impl DocumentedColumn {
-    #[must_use]
-    pub fn new() -> Self {
-        let mut documented = BTreeMap::new();
-        for module in ipe_docs::stdlib_docs::all_module_docs() {
-            for export in &module.exports {
-                documented.insert(
-                    (module.short.clone(), export.name.clone()),
-                    export.doc.is_some(),
-                );
-            }
-        }
-        Self { documented }
-    }
-}
-
-impl Default for DocumentedColumn {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl AspectCheck<StdlibSymbol> for DocumentedColumn {
-    fn name(&self) -> &'static str {
-        "documented"
-    }
-
-    fn check(&self, sym: &StdlibSymbol) -> Cell {
-        if !sym.exported || sym.kind == SymbolKind::Ctor {
-            return Cell::not_applicable(
-                "not an exported value or type — a doc-string is judged on exported \
-                 values/types, not on unexported symbols or constructors",
-            );
-        }
-        match self.documented.get(&(short_module(sym), sym.name.clone())) {
-            Some(true) => Cell::Ok,
-            Some(false) => Cell::Warn(format!(
-                "exported {} {}.{} has no doc-string ({{-| … -}} or -- |)",
-                kind_word(sym.kind),
-                sym.module.join("."),
-                sym.name
-            )),
-            // The doc extractor reads compiled-source declarations; an exported
-            // symbol with no source declaration (a kernel-alias whose scheme
-            // lives in the kernel table, addressed only through `exposing`) is not
-            // a documentation hole here — its home module owns its surface.
-            None => Cell::not_applicable(
-                "no compiled-source declaration (a kernel-alias addressed only through \
-                 `exposing`) — its home module owns its documentation surface",
-            ),
-        }
-    }
-}
-
-/// A human word for a symbol kind, for a hole message.
-const fn kind_word(kind: SymbolKind) -> &'static str {
-    match kind {
-        SymbolKind::Value => "value",
-        SymbolKind::Type => "type",
-        SymbolKind::Ctor => "constructor",
-    }
 }
 
 // ── doc-example-checks ────────────────────────────────────────────────────────

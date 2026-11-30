@@ -1632,15 +1632,15 @@ fn builtin_table_error(diag: ipe_diagnostics::Diagnostic) -> CliError {
 }
 
 /// One built-in union's source-visible constructors as `ipe doc` shows them.
-struct UnionDoc {
+struct BuiltinUnion {
     /// The type parameters, ` a` for `Maybe a`.
     params: String,
     /// The constructors, in declaration order.
-    ctors: Vec<CtorDoc>,
+    ctors: Vec<BuiltinCtor>,
 }
 
 /// One built-in constructor as `ipe doc` shows it.
-struct CtorDoc {
+struct BuiltinCtor {
     /// The constructor's name.
     name: &'static str,
     /// Each payload type, parenthesised as a constructor argument.
@@ -1674,7 +1674,7 @@ struct BuiltinDocs {
     /// Qualified key to prose.
     prose: BTreeMap<String, String>,
     /// Union type name to its constructors.
-    unions: BTreeMap<&'static str, UnionDoc>,
+    unions: BTreeMap<&'static str, BuiltinUnion>,
 }
 
 impl BuiltinDocs {
@@ -1706,7 +1706,7 @@ impl BuiltinDocs {
     }
 
     /// The constructors of built-in `row`, when it is a union source can build.
-    fn union_of(&self, row: &ipe_kernels::BuiltinRow) -> Option<&UnionDoc> {
+    fn union_of(&self, row: &ipe_kernels::BuiltinRow) -> Option<&BuiltinUnion> {
         if row.home() != ipe_kernels::KernelHome::Builtin {
             return None;
         }
@@ -1743,7 +1743,7 @@ impl BuiltinDocs {
         let mut body = self.prose(&key).to_owned();
         let (params, signature) = match self.union_of(row) {
             Some(union) => {
-                let ctor = |c: &CtorDoc| {
+                let ctor = |c: &BuiltinCtor| {
                     std::iter::once(c.name.to_owned())
                         .chain(c.args.iter().cloned())
                         .collect::<Vec<_>>()
@@ -1814,7 +1814,7 @@ impl BuiltinDocs {
 ///
 /// # Errors
 /// [`CliError`] when the compiler's constructor table cannot be derived.
-fn builtin_union_docs() -> Result<BTreeMap<&'static str, UnionDoc>, CliError> {
+fn builtin_union_docs() -> Result<BTreeMap<&'static str, BuiltinUnion>, CliError> {
     let mut interner = Interner::new();
     let table = ipe_types::Builtins::new(&mut interner)
         .and_then(|builtins| builtins.ctor_schemes(&mut interner))
@@ -1833,11 +1833,11 @@ fn builtin_union_docs() -> Result<BTreeMap<&'static str, UnionDoc>, CliError> {
             if params.is_none() {
                 let result = ty_to_doc(&scheme.result, &interner, &mut namer)
                     .map_err(builtin_table_error)?;
-                let names: Vec<String> = match &result {
+                let param_names: Vec<String> = match &result {
                     TyDoc::Con { args, .. } => args.iter().map(arg_signature).collect(),
                     _ => Vec::new(),
                 };
-                params = Some(names.iter().map(|n| format!(" {n}")).collect());
+                params = Some(param_names.iter().map(|n| format!(" {n}")).collect());
             }
             let mut args = Vec::new();
             for arg in &scheme.arg_tys {
@@ -1852,13 +1852,13 @@ fn builtin_union_docs() -> Result<BTreeMap<&'static str, UnionDoc>, CliError> {
                     Ty::Fun(Box::new(arg.clone()), Box::new(result))
                 });
             let doc = ty_to_doc(&function, &interner, &mut namer).map_err(builtin_table_error)?;
-            ctors.push(CtorDoc {
+            ctors.push(BuiltinCtor {
                 name: *ctor,
                 args,
                 signature: plain_signature(&doc),
             });
         }
-        let doc = UnionDoc {
+        let doc = BuiltinUnion {
             params: params.unwrap_or_default(),
             ctors,
         };
@@ -7405,6 +7405,142 @@ mod tests {
             "{}",
             page.signature
         );
+    }
+
+    /// The stdlib entries known to show no prose, one qualified key per line;
+    /// the ledger only shrinks.
+    const DOC_PROSE_PENDING: &str = include_str!("doc_prose_pending.txt");
+
+    /// The qualified key of every row in `rows` whose `ipe doc` page shows no
+    /// prose: a member's doc comment, a built-in type's prose, a constructor's
+    /// union's prose.
+    fn entries_without_prose(
+        rows: &[&Row],
+        kernel: &mut BTreeMap<String, ModuleDoc>,
+        builtins: &BuiltinDocs,
+    ) -> Result<BTreeSet<String>, CliError> {
+        let mut modules: BTreeMap<&str, (ModuleDoc, Option<WrittenSignatures>)> = BTreeMap::new();
+        let mut missing = BTreeSet::new();
+        for row in rows {
+            let empty = match row {
+                Row::Member { module, name } => {
+                    let (doc, written) = match modules.entry(module.dotted) {
+                        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            entry.insert(row_module_doc(module, kernel)?)
+                        }
+                    };
+                    shown_member(doc, name, written.as_ref())
+                        .comment
+                        .trim()
+                        .is_empty()
+                }
+                Row::Builtin(builtin) => builtins
+                    .prose(&crate::doc_index::builtin_qualified(builtin))
+                    .trim()
+                    .is_empty(),
+                Row::Ctor { union, .. } => builtins.prose(union).trim().is_empty(),
+            };
+            if empty {
+                missing.insert(row.qualified());
+            }
+        }
+        Ok(missing)
+    }
+
+    /// Every reason `missing` is red against `pending`: an entry with no prose
+    /// the ledger does not list, and a listed entry that has prose.
+    fn reconcile_prose(missing: &BTreeSet<String>, pending: &BTreeSet<&str>) -> Vec<String> {
+        missing
+            .iter()
+            .filter(|key| !pending.contains(key.as_str()))
+            .map(|key| format!("{key}: add a doc comment"))
+            .chain(
+                pending
+                    .iter()
+                    .filter(|key| !missing.contains(**key))
+                    .map(|key| {
+                        format!("{key}: has prose; delete its line from doc_prose_pending.txt")
+                    }),
+            )
+            .collect()
+    }
+
+    /// Every entry `ipe doc` serves shows prose, or is listed in
+    /// `doc_prose_pending.txt`; a listed entry that gained prose is red too.
+    #[test]
+    fn every_stdlib_entry_has_prose() {
+        let (members, mut kernel) = build_doc_index().expect("the member index builds");
+        let builtins = BuiltinDocs::load().expect("the built-in tables load");
+        let rows: Vec<&Row> = members.rows().iter().collect();
+        let missing =
+            entries_without_prose(&rows, &mut kernel, &builtins).expect("every module documents");
+        let keys: Vec<&str> = DOC_PROSE_PENDING
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect();
+        let pending = rot_ledger(DOC_PROSE_PENDING);
+        assert_eq!(pending.len(), keys.len(), "a ledger key is listed twice");
+        let red = reconcile_prose(&missing, &pending);
+        assert!(red.is_empty(), "{}", red.join("\n"));
+    }
+
+    /// An entry with no prose the ledger does not list is red.
+    #[test]
+    fn an_unlisted_entry_without_prose_is_red() {
+        let builtins = BuiltinDocs::load().expect("the built-in tables load");
+        let row = Row::Ctor {
+            union: "NotABuiltinUnion",
+            ctor: "NotACtor",
+        };
+        let missing = entries_without_prose(&[&row], &mut BTreeMap::new(), &builtins)
+            .expect("a constructor row needs no module");
+        assert_eq!(
+            reconcile_prose(&missing, &BTreeSet::new()),
+            vec!["NotABuiltinUnion.NotACtor: add a doc comment".to_owned()]
+        );
+    }
+
+    /// A listed entry that has prose is red: the ledger only shrinks.
+    #[test]
+    fn a_listed_entry_with_prose_is_red() {
+        let (members, mut kernel) = build_doc_index().expect("the member index builds");
+        let builtins = BuiltinDocs::load().expect("the built-in tables load");
+        let row = members
+            .rows()
+            .iter()
+            .find(|r| r.qualified() == "SqlValue")
+            .expect("`SqlValue` has a row");
+        let missing =
+            entries_without_prose(&[row], &mut kernel, &builtins).expect("a built-in row loads");
+        assert_eq!(
+            reconcile_prose(&missing, &BTreeSet::from(["SqlValue"])),
+            vec!["SqlValue: has prose; delete its line from doc_prose_pending.txt".to_owned()]
+        );
+    }
+
+    /// Regenerates `doc_prose_pending.txt` from the current stdlib: its comment
+    /// header, then every entry with no prose, sorted.
+    #[test]
+    #[ignore = "writes doc_prose_pending.txt; run by hand after a stdlib doc edit"]
+    fn dump_doc_prose_pending() -> Result<(), &'static str> {
+        let (members, mut kernel) = build_doc_index().map_err(|_| "the index did not build")?;
+        let builtins = BuiltinDocs::load().map_err(|_| "the built-in tables did not load")?;
+        let rows: Vec<&Row> = members.rows().iter().collect();
+        let missing = entries_without_prose(&rows, &mut kernel, &builtins)
+            .map_err(|_| "a module could not be documented")?;
+        let header = DOC_PROSE_PENDING.lines().take_while(|l| l.starts_with('#'));
+        let mut out = String::new();
+        for line in header.chain(missing.iter().map(String::as_str)) {
+            out.push_str(line);
+            out.push('\n');
+        }
+        std::fs::write(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/doc_prose_pending.txt"),
+            out,
+        )
+        .map_err(|_| "could not write doc_prose_pending.txt")
     }
 
     /// The content index's member arm is reached only after [`DocIndex`]

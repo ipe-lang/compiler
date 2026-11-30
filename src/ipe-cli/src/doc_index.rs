@@ -300,7 +300,7 @@ impl DocIndex {
             members.extend(surface.exposed.into_iter().map(|n| (module, n)));
             declared_types.insert(module.dotted, surface.declared);
         }
-        let declares = |dotted: &str, name: &str| {
+        let module_declares = |dotted: &str, name: &str| {
             declared_types
                 .get(dotted)
                 .is_some_and(|types| types.contains(name))
@@ -318,7 +318,7 @@ impl DocIndex {
             }
             let owner = STDLIB.iter().map(|m| m.dotted).find(|dotted| {
                 reached_through(row, dotted)
-                    && declares(dotted, row.name())
+                    && module_declares(dotted, row.name())
                     && exposed.contains(&(*dotted, row.name()))
             });
             match owner {
@@ -331,7 +331,7 @@ impl DocIndex {
         for (module, name) in members {
             let keys = member_keys(module.dotted, &name);
             let reexported =
-                if name.starts_with(char::is_uppercase) && !declares(module.dotted, &name) {
+                if name.starts_with(char::is_uppercase) && !module_declares(module.dotted, &name) {
                     reexport_target(&documented, module.dotted, &name)
                 } else {
                     None
