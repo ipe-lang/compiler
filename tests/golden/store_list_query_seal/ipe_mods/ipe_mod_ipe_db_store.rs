@@ -232,14 +232,53 @@ impl<T1: RetainedBytes + 'static> RetainedBytes for IpeDbStoreStore<T1> {
 pub(crate) fn user_ipe_db_store_valid_sql_ident_plain(name: String) -> bool {
     let _ipe_recursion_guard = crate::recursion_guard();
     (basics_not(string_is_empty(name.clone()))
-    && string_all(
+    && (string_all(
         {
             let __ipe_fn: Box<dyn Fn(char) -> bool + Send + Sync + 'static> =
                 Box::new(crate::user_ipe_db_store_plain_ident_char);
             __ipe_fn
         },
-        name,
-    ))
+        name.clone(),
+    ) && crate::user_ipe_db_store_segment_is_name(name)))
+}
+
+pub(crate) fn user_ipe_db_store_segment_is_name(seg: String) -> bool {
+    let _ipe_recursion_guard = crate::recursion_guard();
+    match string_uncons(seg.clone()) {
+        IpeMaybe::Nothing => false,
+        IpeMaybe::Just((first, _)) => {
+            (basics_not(crate::user_ipe_db_store_is_ascii_digit(char_to_code(first)))
+                && basics_not(list_member(
+                    string_to_lower(seg),
+                    crate::user_ipe_db_store_sql_value_keywords(),
+                )))
+        }
+    }
+}
+
+pub(crate) fn user_ipe_db_store_sql_value_keywords() -> Vec<String> {
+    let _ipe_recursion_guard = crate::recursion_guard();
+    static CELL: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| {
+        vec![
+            "user".to_string(),
+            "current_user".to_string(),
+            "session_user".to_string(),
+            "current_role".to_string(),
+            "current_catalog".to_string(),
+            "current_schema".to_string(),
+            "current_date".to_string(),
+            "current_time".to_string(),
+            "current_timestamp".to_string(),
+            "localtime".to_string(),
+            "localtimestamp".to_string(),
+            "null".to_string(),
+            "true".to_string(),
+            "false".to_string(),
+            "default".to_string(),
+        ]
+    })
+    .clone()
 }
 
 pub(crate) fn user_ipe_db_store_plain_ident_char(c: char) -> bool {
@@ -628,7 +667,8 @@ pub(crate) fn user_ipe_db_store_invalid_ident_error(
         kind,
         " identifier \"".to_string(),
         name,
-        "\" — not a valid SQL identifier".to_string(),
+        "\" — not a valid SQL identifier (ASCII letters, digits and _, not starting with a digit, and not a word SQL reads as a value such as user, null or current_date); rename it"
+            .to_string(),
     ]))
 }
 

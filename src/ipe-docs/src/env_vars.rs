@@ -578,22 +578,6 @@ static HAND_TABLE: &[EnvVar] = &[
     },
     // ── Database ──────────────────────────────────────────────────────────────
     EnvVar {
-        name: "IPE_DB_MAX_CONNECTIONS",
-        default: Cow::Borrowed("10"),
-        purpose: "Maximum connections per database pool. Raise for high-concurrency \
-                  workloads; lower to reduce database load.",
-        subsystem: Subsystem::Db,
-        class: Class::Tunable,
-    },
-    EnvVar {
-        name: "IPE_DB_MAX_POOLS",
-        default: Cow::Borrowed("4"),
-        purpose: "Maximum number of distinct database pools (one per unique connection \
-                  string). Raise if your app connects to many distinct databases.",
-        subsystem: Subsystem::Db,
-        class: Class::Tunable,
-    },
-    EnvVar {
         name: "IPE_DB_OP",
         default: Cow::Borrowed("unset"),
         purpose: "Database CLI op mode. Set to `migrate` to run pending migrations and \
@@ -1110,37 +1094,6 @@ static HAND_TABLE: &[EnvVar] = &[
         class: Class::Tunable,
     },
     EnvVar {
-        name: "IPE_WEB_STORE",
-        default: Cow::Borrowed("memory"),
-        purpose: "Session-store backend for the web server: `memory` (per-process, \
-                  lost on restart), `file` (persisted to `IPE_WEB_STORE_PATH`, no \
-                  database dependency), or `sqlite`/`postgres`/`redis` (persisted, \
-                  require the `db` or `redis_store` feature). `ipe dev watch` selects \
-                  `file` so a rebuild preserves live sessions even for a plain web \
-                  app. A persisted session survives a restart or a rolling restart \
-                  even across a purely-additive `Model` change (a new field added, \
-                  none removed or retyped): old state is kept and each new field \
-                  takes its `init` value; any non-additive change resets the session \
-                  to a fresh `init`. Requesting a backend the build lacks the \
-                  feature for is a fail-closed startup error, not a silent \
-                  downgrade — build with the feature or set \
-                  `IPE_WEB_STORE=file|memory`; any other value, empty included, \
-                  refuses startup too. A page request that cannot persist \
-                  its new session is refused with 503; an existing session whose \
-                  checkpoint fails stays live and is not evicted until a checkpoint \
-                  lands.",
-        subsystem: Subsystem::Web,
-        class: Class::Tunable,
-    },
-    EnvVar {
-        name: "IPE_WEB_STORE_PATH",
-        default: Cow::Borrowed("unset (temp file)"),
-        purpose: "Filesystem path for the `file` or `sqlite` session store. Ignored \
-                  when `IPE_WEB_STORE` is `memory`. Unset uses a per-process temporary file.",
-        subsystem: Subsystem::Web,
-        class: Class::Tunable,
-    },
-    EnvVar {
         name: "IPE_WEB_SWAP_TOAST",
         default: Cow::Borrowed("unset (off)"),
         purpose: "Set by the `ipe dev watch` blue-green proxy on the app it supervises. \
@@ -1348,6 +1301,32 @@ mod tests {
         assert!(
             entry.is_some_and(|v| v.default.starts_with(&expected)),
             "IPE_FILE_READ_MAX default must start with {expected:?}: {entry:?}"
+        );
+    }
+
+    /// The documented `IPE_DB_MAX_POOLS` default is the enforced runtime const.
+    #[test]
+    fn db_pools_default_matches_runtime() {
+        let ceiling = ipe_runtime_rust::system::DB_POOLS_CEILING;
+        let entry = ENV_VARS.iter().find(|v| v.name == ceiling.name());
+        let expected = ceiling.default_value().to_string();
+        assert!(
+            entry.is_some_and(|v| v.default == expected),
+            "{} default must be {expected:?}: {entry:?}",
+            ceiling.name()
+        );
+    }
+
+    /// The documented `IPE_DB_MAX_CONNECTIONS` default is the enforced runtime const.
+    #[test]
+    fn db_connections_default_matches_runtime() {
+        let ceiling = ipe_runtime_rust::system::DB_CONNECTIONS_CEILING;
+        let entry = ENV_VARS.iter().find(|v| v.name == ceiling.name());
+        let expected = ceiling.default_value().to_string();
+        assert!(
+            entry.is_some_and(|v| v.default == expected),
+            "{} default must be {expected:?}: {entry:?}",
+            ceiling.name()
         );
     }
 

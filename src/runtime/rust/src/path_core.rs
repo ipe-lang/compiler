@@ -871,6 +871,115 @@ pub fn clean_with(path: &str, regime: Regime) -> String {
     String::from_utf8(out).unwrap_or_else(|_| ".".to_string())
 }
 
+/// The most bytes a [`LocalFileName`] may hold.
+pub const LOCAL_FILE_NAME_MAX: usize = 512;
+
+/// True when `name` starts with two separators or the NT object prefix `\??\`.
+///
+/// Two separators (`//`, `\\`, or a mix) or `\??\` (either separator) name a
+/// network share or a device on Windows, so opening one can dial a remote host;
+/// no local file name takes either form on any platform.
+#[must_use]
+pub fn names_network_or_device(name: &str) -> bool {
+    let separator = |b: &u8| matches!(b, b'/' | b'\\');
+    let bytes = name.as_bytes();
+    matches!(bytes, [a, b, ..] if separator(a) && separator(b))
+        || matches!(bytes, [a, b'?', b'?', d, ..] if separator(a) && separator(d))
+}
+
+/// Why a text names no [`LocalFileName`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalFileRefusal {
+    /// The path names no file: empty, `.`, `..`, a root, or a trailing separator.
+    NoFileName,
+    /// A `:` after the volume, or a drive-relative path.
+    Colon,
+    /// A leading `//`, `\\` (or a mix) or `\??\`: a network share or device path.
+    NetworkPath,
+    /// The name runs past [`LOCAL_FILE_NAME_MAX`] bytes.
+    TooLong {
+        /// The refused byte length.
+        len: usize,
+    },
+}
+
+impl std::fmt::Display for LocalFileRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoFileName => f.write_str(
+                "the path names no file (it is empty, `.`, `..`, a root, or ends in a separator)",
+            ),
+            Self::Colon => {
+                f.write_str("a file name may not hold `:` after its drive, nor be drive-relative")
+            }
+            Self::NetworkPath => f.write_str(
+                "a path starting `//`, `\\\\` or `\\??\\` names a network share or device, \
+                 which is refused",
+            ),
+            Self::TooLong { len } => write!(
+                f,
+                "the file name is {len} bytes, past the {LOCAL_FILE_NAME_MAX}-byte limit"
+            ),
+        }
+    }
+}
+
+/// The name of a local file a runtime store opens.
+///
+/// Built only by [`LocalFileName::parse_under`]: non-empty, with a final
+/// element that is not `.` or `..`, no `:` after the volume, not a network or
+/// device path, and at most [`LOCAL_FILE_NAME_MAX`] bytes. Every URL holds a `:`
+/// after its scheme, so a parsed name provably carries no URL credential; a
+/// directory derived from one may therefore be shown, scrubbed, in a refusal.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LocalFileName(String);
+
+impl LocalFileName {
+    /// Parse `text` under `regime`'s separator and volume rules, keeping its spelling.
+    ///
+    /// # Errors
+    ///
+    /// The [`LocalFileRefusal`] naming the first rule `text` breaks.
+    pub fn parse_under(text: &str, regime: Regime) -> Result<Self, LocalFileRefusal> {
+        let separator = |c: char| u8::try_from(c).is_ok_and(|b| is_sep(b, regime));
+        if names_network_or_device(text) {
+            return Err(LocalFileRefusal::NetworkPath);
+        }
+        let (volume, rest) = text
+            .split_at_checked(volume_name_len(text, regime))
+            .ok_or(LocalFileRefusal::Colon)?;
+        if rest.contains(':') {
+            return Err(LocalFileRefusal::Colon);
+        }
+        if !volume.is_empty() && !rest.starts_with(separator) {
+            return Err(LocalFileRefusal::Colon);
+        }
+        let last = rest.rsplit(separator).next().unwrap_or_default();
+        if matches!(last, "" | "." | "..") {
+            return Err(LocalFileRefusal::NoFileName);
+        }
+        if text.len() > LOCAL_FILE_NAME_MAX {
+            return Err(LocalFileRefusal::TooLong { len: text.len() });
+        }
+        Ok(Self(text.to_owned()))
+    }
+
+    /// True when the name starts at a root: a separator right after its volume.
+    #[must_use]
+    pub fn is_rooted(&self, regime: Regime) -> bool {
+        self.0
+            .as_bytes()
+            .get(volume_name_len(&self.0, regime))
+            .is_some_and(|b| is_sep(*b, regime))
+    }
+
+    /// The name as parsed.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests {

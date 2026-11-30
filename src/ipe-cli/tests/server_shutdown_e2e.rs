@@ -1331,7 +1331,7 @@ fn a_sqlite_session_store_closes_on_sigterm() -> Result<(), BoxError> {
     // A store that failed to open degrades to memory; the file's WAL would
     // then be the `Db.open` pool's alone, proving nothing of the store.
     assert!(
-        served.containing(Pipe::Err, "session store: sqlite @ ") > 0,
+        served.ending_with(Pipe::Err, "session store: sqlite") > 0,
         "{test_name}: the SQLite session store opened; seen {:?}",
         served.seen
     );
@@ -1364,7 +1364,7 @@ fn startup_facts_once() -> Result<(), BoxError> {
     let console_bin_env = console_bin.to_string_lossy().into_owned();
 
     // The default store (memory), then a durable one (sqlite): the store line
-    // names exactly the store chosen, once.
+    // names exactly the store chosen, once, and no line names its path.
     for (store, chosen) in [
         (None, "session store: memory"),
         (Some("sqlite"), "session store: sqlite"),
@@ -1392,6 +1392,8 @@ fn startup_facts_once() -> Result<(), BoxError> {
             (Pipe::Out, "session store:", 0),
             (Pipe::Err, "session store:", 1),
             (Pipe::Err, chosen, 1),
+            (Pipe::Err, db_env.as_str(), 0),
+            (Pipe::Out, db_env.as_str(), 0),
         ];
         for (pipe, text, expected) in counts {
             assert_eq!(
@@ -1528,7 +1530,7 @@ fn a_ticking_session_stops_its_turns_before_the_store_closes() -> Result<(), Box
         served.seen
     );
     assert_eq!(
-        served.containing(Pipe::Err, "session store: sqlite @ "),
+        served.ending_with(Pipe::Err, "session store: sqlite"),
         1,
         "{test_name}: the SQLite session store opened, and no other store line; seen {:?}",
         served.seen

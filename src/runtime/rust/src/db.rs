@@ -1,10 +1,11 @@
 // DB kernel functions — generic over E and over backend.
-// Uses DbPool, DbRow, db_last_insert_id, db_format_sql from
+// Uses DbPool, DbRow, db_format_sql, DB_INSERT_KEY_EXPR from
 // config.rs (generated at build time per package.ipe database driver).
 use super::json::{
     Decoder, JsonVal, decode_and_map, decode_err_str, decode_field, decode_ok, integral_i64,
 };
 use super::*;
+use crate::path_core::LocalFileRefusal;
 use crate::ssrf::{
     ConfiguredHost, DialPolicy, HostResolver, SsrfRefusal, SystemResolver, UnambiguousUrl,
     UrlUnproven, VettedDial,
@@ -219,8 +220,9 @@ fn ipe_err<E: crate::FromIpeError>(engine: DbEngine, e: &sqlx::Error) -> E {
 /// refusal `PermissionDenied`, and a missing
 /// relay `Unavailable`; an untrusted SQLite location is `AccessDenied`, a
 /// missing directory or non-file `CannotOpen`, both carrying their
-/// `DbFailure` (a malformed `file:` name `InvalidInput`). `context` prefixes
-/// the message.
+/// `DbFailure` (a malformed `file:` name `InvalidInput`). A pool the
+/// shutdown could not own is `LimitExceeded` past its ceiling and
+/// `Unavailable` on a poisoned registry. `context` prefixes the message.
 pub(crate) fn connect_refusal<E: crate::FromIpeError>(
     context: &str,
     engine: DbEngine,
@@ -237,7 +239,8 @@ pub(crate) fn connect_refusal<E: crate::FromIpeError>(
             );
             E::from_ipe_error(IpeError::database(failure.failure(), message))
         }
-        DbConnectError::TooManyDialTargets { .. } => {
+        DbConnectError::TooManyDialTargets { .. }
+        | DbConnectError::Unowned(OwnedPoolRefusal::Full { .. }) => {
             E::from_ipe_error(IpeError::limit_exceeded(format!("{context}{refused}")))
         }
         DbConnectError::InvalidUrl
@@ -245,13 +248,15 @@ pub(crate) fn connect_refusal<E: crate::FromIpeError>(
         | DbConnectError::UnsupportedScheme
         | DbConnectError::UnverifiedTls { .. }
         | DbConnectError::EngineMismatch { .. }
-        | DbConnectError::EngineRefused(_) => {
+        | DbConnectError::EngineRefused(_)
+        | DbConnectError::InvalidLocation(_) => {
             E::from_ipe_error(IpeError::invalid_input(format!("{context}{refused}")))
         }
         DbConnectError::HostRefused(_) => E::from_ipe_error(
             IpeError::permission_denied().with_message(format!("{context}{refused}")),
         ),
-        DbConnectError::RelayUnavailable => {
+        DbConnectError::RelayUnavailable
+        | DbConnectError::Unowned(OwnedPoolRefusal::Unavailable | OwnedPoolRefusal::Stopped) => {
             E::from_ipe_error(IpeError::unavailable(format!("{context}{refused}")))
         }
         DbConnectError::UntrustedLocation(location) => {
@@ -264,7 +269,7 @@ pub(crate) fn connect_refusal<E: crate::FromIpeError>(
 //
 // `withTransaction` must run BEGIN, the entire body, and COMMIT/ROLLBACK on ONE
 // physical connection. A bare `pool.execute(BEGIN)` routes each statement to an
-// arbitrary free connection, so on a multi-connection pool (Postgres/MySQL
+// arbitrary free connection, so on a multi-connection pool (the Postgres
 // default, or `IPE_DB_MAX_CONNECTIONS > 1` on sqlite) the body's writes can
 // autocommit on a different connection that has no open transaction — a rollback
 // then silently fails to undo them.
@@ -283,12 +288,15 @@ pub(crate) fn connect_refusal<E: crate::FromIpeError>(
 // stealing scheduler moves a task across worker threads at every `.await`, so a
 // thread-local would lose the connection mid-body.
 
-/// The concrete sqlx database backend for this build (sqlite / postgres / mysql),
+/// The concrete sqlx database backend for this build (sqlite / postgres),
 /// derived from the configured `DbRow` so the helpers stay driver-agnostic.
 type DbDatabase = <DbRow as sqlx::Row>::Database;
 
 /// A driver whose engine is known at compile time.
-trait StaticEngine: sqlx::Database {
+///
+/// Every sqlx driver the runtime opens implements it, so a pool's engine is
+/// read from its type, never looked up by name.
+pub trait StaticEngine: sqlx::Database {
     /// The engine this driver speaks.
     const ENGINE: DbEngine;
 }
@@ -1341,7 +1349,7 @@ pub fn db_decode_optional<
 // `dbConn = Task.run (Db.connect ())` binding as a per-call function, so a user
 // who references it per request/session re-enters `db_connect` on every request.
 // sqlx's `Pool::connect` is EAGER (real I/O per call), so without a cache that
-// pattern (a) churns connections and, on Postgres/MySQL, (b) blows straight
+// pattern (a) churns connections and, on Postgres, (b) blows straight
 // through the server's `max_connections` cap — a resource-exhaustion / DoS vector
 // driven purely by unpredictable user code. The runtime MUST absorb that
 // (runtime-rust/AGENTS.md: consistent, secure, sound, efficient under any
@@ -1549,30 +1557,7 @@ fn file_uri_path(uri: &str) -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(path))
 }
 
-use crate::system::SQLITE_BUSY_TIMEOUT;
-
-/// Upper bound on pooled connections per database. Bounded by default so that
-/// arbitrary user code calling `Db.connect` can NEVER exhaust the database
-/// server's connection limit; raise via `IPE_DB_MAX_CONNECTIONS` for workloads
-/// that genuinely need more headroom.
-const DB_CONNECTIONS_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    "IPE_DB_MAX_CONNECTIONS",
-    16,
-    crate::system::ZeroCeiling::Refused,
-    "decimal connection count",
-);
-
-/// Upper bound on DISTINCT cached pools (one per URL). Without this, code that
-/// connects to many distinct URLs accumulates live pools forever (memory +
-/// connection-handle DoS). At the cap, a new URL is served by a freshly-built,
-/// UNCACHED pool — still fully functional, just rebuilt per connect for that URL.
-/// Env IPE_DB_MAX_POOLS; default 32 (far above the typical 1–2 DBs per app).
-const DB_POOLS_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    "IPE_DB_MAX_POOLS",
-    32,
-    crate::system::ZeroCeiling::Refused,
-    "decimal pool count",
-);
+use crate::system::{DB_CONNECTIONS_CEILING, DB_POOLS_CEILING, SQLITE_BUSY_TIMEOUT};
 
 // ─── Engine version floor (connect-time, fail closed) ─────────────────────────
 
@@ -1608,7 +1593,7 @@ impl std::fmt::Display for EngineVersion {
 }
 
 /// Oldest SQLite the runtime accepts: the release that introduced `RETURNING`
-/// (`db_insert_fields_returning`, the `RETURNING id` insert path) — the newest
+/// (`with_inserted_key`, every insert's key path, and `db_insert_fields_returning`) — the newest
 /// SQLite syntax Ipe.Db emits (`ON CONFLICT … DO UPDATE` and
 /// `ALTER TABLE … RENAME COLUMN` are older).
 pub const SQLITE_VERSION_FLOOR: EngineVersion = EngineVersion::new(3, 35);
@@ -1628,20 +1613,6 @@ pub enum DbEngine {
 }
 
 impl DbEngine {
-    /// The engine the sqlx driver `DB` speaks, from the driver's own
-    /// `Database::NAME`. An unrecognised driver is refused, never assumed.
-    fn for_driver<DB: sqlx::Database>() -> Result<Self, EngineVersionError> {
-        Self::from_driver_name(DB::NAME).ok_or(EngineVersionError::UnknownEngine)
-    }
-
-    fn from_driver_name(name: &str) -> Option<Self> {
-        match name {
-            "SQLite" => Some(Self::Sqlite),
-            "PostgreSQL" => Some(Self::Postgres),
-            _ => None,
-        }
-    }
-
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
@@ -1727,8 +1698,6 @@ fn parse_decimal(s: &str) -> Option<u32> {
 /// Why a connection was refused at the engine-version gate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EngineVersionError {
-    /// The build's sqlx driver is not a [`DbEngine`] with a declared floor.
-    UnknownEngine,
     /// The engine's version report did not parse.
     Unparseable { engine: DbEngine },
     /// The engine is older than its [`DbEngine::version_floor`].
@@ -1741,9 +1710,6 @@ pub enum EngineVersionError {
 impl std::fmt::Display for EngineVersionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match *self {
-            Self::UnknownEngine => {
-                f.write_str("db: unsupported database driver (no version floor is declared for it)")
-            }
             Self::Unparseable { engine } => write!(
                 f,
                 "db: could not parse the {engine} server version; Ipe.Db requires {engine} >= {}",
@@ -1962,10 +1928,14 @@ pub enum DbConnectError {
     RelayUnavailable,
     /// The server's version query failed.
     VersionUnreadable(DriverFailure),
-    /// The engine is unsupported, or its version is unparseable or too old.
+    /// The engine's version is unparseable or too old.
     EngineRefused(EngineVersionError),
     /// A SQLite file's location cannot be proven safe from other local users.
     UntrustedLocation(DbPathRefusal),
+    /// A configured SQLite file name is no local file name.
+    InvalidLocation(LocalFileRefusal),
+    /// The opened pool could not be owned by the shutdown, so it was closed.
+    Unowned(OwnedPoolRefusal),
 }
 
 impl std::fmt::Display for DbConnectError {
@@ -2007,6 +1977,8 @@ impl std::fmt::Display for DbConnectError {
                 "db: the local relay to the pinned database address could not be opened",
             ),
             Self::UntrustedLocation(refused) => write!(f, "{refused}"),
+            Self::InvalidLocation(refused) => write!(f, "db location: {refused}"),
+            Self::Unowned(refused) => write!(f, "db: the pool was closed and refused: {refused}"),
         }
     }
 }
@@ -2026,12 +1998,12 @@ impl From<crate::ssrf::RelayUnavailable> for DbConnectError {
 /// opens, before any other statement.
 async fn enforce_engine_floor_on<DB>(pool: &sqlx::Pool<DB>) -> Result<EngineVersion, DbConnectError>
 where
-    DB: sqlx::Database,
+    DB: StaticEngine,
     for<'c> &'c mut DB::Connection: sqlx::Executor<'c, Database = DB>,
     <DB as sqlx::Database>::Arguments: sqlx::IntoArguments<DB>,
     (String,): for<'r> sqlx::FromRow<'r, DB::Row>,
 {
-    let engine = DbEngine::for_driver::<DB>().map_err(DbConnectError::EngineRefused)?;
+    let engine = DB::ENGINE;
     let raw: String = sqlx::query_scalar::<DB, String>(engine.version_query())
         .fetch_one(pool)
         .await
@@ -2343,8 +2315,14 @@ impl DbUrl {
     /// and [`DbConnectError::UnverifiedTls`] for a PostgreSQL URL whose
     /// `sslmode` does not verify a server it dials beyond this host.
     pub fn parse(url: &str) -> Result<Self, DbConnectError> {
-        match url_scheme(url) {
-            None | Some("sqlite" | "file") => {
+        // A bare path names SQLite; a written scheme goes through the one
+        // scheme table.
+        let driver = url_scheme(url).map_or(
+            Some(crate::dsn::DsnDriver::Sqlite),
+            crate::dsn::DsnDriver::of_scheme,
+        );
+        match driver {
+            Some(crate::dsn::DsnDriver::Sqlite) => {
                 let options = url
                     .parse::<sqlx::sqlite::SqliteConnectOptions>()
                     .map_err(|_| DbConnectError::InvalidUrl)?
@@ -2352,8 +2330,8 @@ impl DbUrl {
                 let location = SqliteLocation::classify(url, &options)?;
                 Ok(Self::Sqlite(SqliteUrl { options, location }))
             }
-            Some("postgres" | "postgresql") => PostgresUrl::parse(url).map(Self::Postgres),
-            Some(_) => Err(DbConnectError::UnsupportedScheme),
+            Some(crate::dsn::DsnDriver::Postgres) => PostgresUrl::parse(url).map(Self::Postgres),
+            None => Err(DbConnectError::UnsupportedScheme),
         }
     }
 
@@ -2565,7 +2543,7 @@ type PinnedPgOptions = (
 ///
 /// [`VettedPool::connect`] obtains its options only through this trait, so
 /// which gate runs is decided by the driver type, never by reading the URL.
-pub trait GatedDial: sqlx::Database {
+pub trait GatedDial: StaticEngine {
     /// The options `url` makes the driver dial, admitted by the gate.
     ///
     /// A pinned dial that runs through a `PinnedRelay` leaves it in `relay`;
@@ -2652,7 +2630,7 @@ where
     ///
     /// [`DbConnectError`] when a gate refuses or the driver cannot connect.
     pub async fn connect(url: &DbUrl, max_connections: u32) -> Result<Self, DbConnectError> {
-        let engine = DbEngine::for_driver::<DB>().map_err(DbConnectError::EngineRefused)?;
+        let engine = DB::ENGINE;
         let mut relay = None;
         let options = DB::gated_connect_options(url, max_connections, &mut relay).await?;
         let pool = vetted_pool_options::<DB>(max_connections, SchemaCache::for_engine(engine))
@@ -2953,10 +2931,11 @@ impl std::fmt::Debug for PoolKey {
 ///
 /// On a miss the pool is built with NO lock held (never block other tasks on
 /// connect I/O); a concurrent miss that built a redundant pool loses the race
-/// and its extra pool drops (closes), so steady state keeps one pool per key.
+/// and its extra pool is closed, so steady state keeps one pool per key.
 /// A cached pool a `Db.close` closed is evicted and rebuilt, never handed out.
-/// Every pool the cache holds is an owned pool, closed at shutdown. `None`
-/// builds an uncached pool.
+/// Every pool the cache holds is an owned pool, closed at shutdown; a new key
+/// past [`DB_POOLS_CEILING`] is refused, never served uncached. `None` builds
+/// an uncached pool.
 async fn connect_cached<E: Send + crate::FromIpeError + 'static>(
     key: Option<PoolKey>,
     db_url: &DbUrl,
@@ -2970,10 +2949,18 @@ async fn connect_cached<E: Send + crate::FromIpeError + 'static>(
             )));
         }
     };
-    if let Some(key) = &key
-        && let Some(open) = cached_open_pool(key)
-    {
-        return ok_res(open);
+    if let Some(key) = &key {
+        if let Some(open) = cached_open_pool(key) {
+            return ok_res(open);
+        }
+        // Saves the dial only; `admit_cached` is the authority.
+        if cache_refuses_new(key, max_pools) {
+            let refused = DbConnectError::Unowned(OwnedPoolRefusal::Full {
+                role: PoolRole::Cached,
+                ceiling: max_pools,
+            });
+            return IpeResult::Err(connect_refusal("", KERNEL_ENGINE, &refused));
+        }
     }
     let pool = match build_pool::<E>(db_url, journal).await {
         IpeResult::Ok(pool) => pool,
@@ -2982,22 +2969,96 @@ async fn connect_cached<E: Send + crate::FromIpeError + 'static>(
     let Some(key) = key else {
         return ok_res(pool);
     };
-    {
-        let mut g = pool_cache().lock().unwrap_or_else(|e| e.into_inner());
-        // Another task may have inserted during the lock-free build → reuse it.
-        if let Some(existing) = g.get(&key).filter(|p| !p.is_closed()) {
-            return ok_res(existing.clone());
+    let admission = {
+        let mut cache = pool_cache().lock().unwrap_or_else(|e| e.into_inner());
+        admit_cached(&mut cache, key, pool, max_pools, process_pools())
+    };
+    match admission {
+        Admission::Admitted(pool) => ok_res(pool),
+        Admission::Joined { held, fresh } => {
+            fresh.close().await;
+            ok_res(held)
         }
-        g.remove(&key);
-        // Bound the cache: at cap, return the freshly-built pool UNCACHED
-        // (functional; just not memoised) rather than growing without limit.
-        if g.len() >= max_pools {
-            return ok_res(pool);
+        Admission::Refused { refused, fresh } => {
+            let refused = refuse_unowned(fresh, refused).await;
+            IpeResult::Err(connect_refusal("", KERNEL_ENGINE, &refused))
         }
-        g.insert(key, pool.clone());
     }
-    own_pool(PoolRole::Cached, &pool);
-    ok_res(pool)
+}
+
+/// Whether the cache, its closed pools dropped, is full and holds nothing under `key`.
+fn cache_refuses_new(key: &PoolKey, ceiling: usize) -> bool {
+    let mut cache = pool_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|_, pool| !pool.is_closed());
+    !cache.contains_key(key) && cache.len() >= ceiling
+}
+
+/// How [`admit_cached`] settled a freshly built pool.
+#[derive(Debug)]
+enum Admission {
+    /// The fresh pool is cached and owned by the shutdown.
+    Admitted(Db),
+    /// An open pool already sat under the key; the caller closes `fresh`.
+    Joined {
+        /// The cached pool the caller is handed.
+        held: Db,
+        /// The redundant pool the caller closes.
+        fresh: Db,
+    },
+    /// The cache or the registry refused; the caller closes `fresh`.
+    Refused {
+        /// Why the pool was refused.
+        refused: OwnedPoolRefusal,
+        /// The refused pool the caller closes.
+        fresh: Db,
+    },
+}
+
+/// Admit `fresh` under `key`: cached only once `registry` owns it.
+///
+/// Runs under the cache lock, taking the registry's lock after it. Closed
+/// pools are dropped first, so a closed pool holds no slot. An open pool
+/// already under `key` wins; at `ceiling` the pool is refused; a registry
+/// refusal leaves the cache untouched.
+fn admit_cached(
+    cache: &mut HashMap<PoolKey, Db>,
+    key: PoolKey,
+    fresh: Db,
+    ceiling: usize,
+    registry: &OwnedPools,
+) -> Admission {
+    cache.retain(|_, pool| !pool.is_closed());
+    if let Some(held) = cache.get(&key) {
+        return Admission::Joined {
+            held: held.clone(),
+            fresh,
+        };
+    }
+    if cache.len() >= ceiling {
+        return Admission::Refused {
+            refused: OwnedPoolRefusal::Full {
+                role: PoolRole::Cached,
+                ceiling,
+            },
+            fresh,
+        };
+    }
+    match registry.register(PoolRole::Cached, Box::new(fresh.clone()), ceiling) {
+        Ok(()) => {
+            cache.insert(key, fresh.clone());
+            Admission::Admitted(fresh)
+        }
+        Err(refused) => Admission::Refused { refused, fresh },
+    }
+}
+
+/// Close `pool`, which the shutdown could not own, and name the refusal.
+pub(crate) async fn refuse_unowned<DB: StaticEngine>(
+    pool: sqlx::Pool<DB>,
+    refused: OwnedPoolRefusal,
+) -> DbConnectError {
+    pool.close().await;
+    DbConnectError::Unowned(refused)
 }
 
 /// The open pool cached under `key`; a closed one is evicted and reads as absent.
@@ -3025,6 +3086,8 @@ fn cached_open_pool(key: &PoolKey) -> Option<Db> {
 pub enum PoolRole {
     /// A pool `Db.connect` or `Db.open` cached.
     Cached,
+    /// A live `Ipe.Db.Connection` pool, held through a [`HeldPool`].
+    External,
     /// A persistent session store's pool.
     SessionStore,
     /// The telemetry spill pool.
@@ -3071,11 +3134,9 @@ pub trait OwnedPool: Send + Sync {
     fn close_lane(&self) -> CloseLane;
 }
 
-impl<DB: sqlx::Database> OwnedPool for sqlx::Pool<DB> {
-    /// A driver no [`DbEngine`] names closes one at a time, the lane that is
-    /// safe for any engine.
+impl<DB: StaticEngine> OwnedPool for sqlx::Pool<DB> {
     fn close_lane(&self) -> CloseLane {
-        DbEngine::for_driver::<DB>().map_or(CloseLane::OneAtATime, DbEngine::close_lane)
+        DB::ENGINE.close_lane()
     }
 
     fn close_owned(&self) -> PoolClose {
@@ -3097,28 +3158,217 @@ impl<DB: sqlx::Database> OwnedPool for sqlx::Pool<DB> {
     }
 }
 
+/// The registry's handle on a [`HeldPool`]: a dropped pool reads as closed.
+impl<DB: StaticEngine> OwnedPool for std::sync::Weak<sqlx::Pool<DB>> {
+    fn close_lane(&self) -> CloseLane {
+        DB::ENGINE.close_lane()
+    }
+
+    fn close_owned(&self) -> PoolClose {
+        match self.upgrade() {
+            Some(pool) => <sqlx::Pool<DB> as OwnedPool>::close_owned(&pool),
+            None => Box::pin(std::future::ready(())),
+        }
+    }
+
+    fn is_closed_owned(&self) -> bool {
+        self.upgrade().is_none_or(|pool| pool.is_closed())
+    }
+}
+
+/// A pool the program holds by value; the shutdown reaches it only weakly.
+///
+/// The registry keeps a `Weak` handle, so the pool lives exactly as long as
+/// the program's last clone, a stop closes it while it lives, and a pool its
+/// holders dropped frees its registry slot. No accessor yields the
+/// `sqlx::Pool` itself: the holder checks a connection out
+/// ([`HeldPool::checkout`]) or closes the pool ([`HeldPool::close`]), so no
+/// copy of the pool outlives the registry's reach.
+pub struct HeldPool<DB: StaticEngine>(std::sync::Arc<sqlx::Pool<DB>>);
+
+impl<DB: StaticEngine> Clone for HeldPool<DB> {
+    fn clone(&self) -> Self {
+        Self(std::sync::Arc::clone(&self.0))
+    }
+}
+
+impl<DB: StaticEngine> HeldPool<DB> {
+    /// Hold `pool`, registered in `registry` under `role` with `ceiling`.
+    ///
+    /// # Errors
+    ///
+    /// The registry's [`OwnedPoolRefusal`], with the pool handed back for the
+    /// caller to close (see [`refuse_unowned`]).
+    pub(crate) fn own_in(
+        role: PoolRole,
+        pool: sqlx::Pool<DB>,
+        registry: &OwnedPools,
+        ceiling: usize,
+    ) -> Result<Self, (OwnedPoolRefusal, sqlx::Pool<DB>)> {
+        let held = std::sync::Arc::new(pool);
+        match registry.register(role, Box::new(std::sync::Arc::downgrade(&held)), ceiling) {
+            Ok(()) => Ok(Self(held)),
+            Err(refused) => Err((refused, std::sync::Arc::unwrap_or_clone(held))),
+        }
+    }
+
+    /// Hold `pool`, registered in the process registry under `role` with `ceiling`.
+    ///
+    /// # Errors
+    ///
+    /// As [`HeldPool::own_in`]; the caller closes the pool and refuses it,
+    /// never serves it unowned.
+    pub(crate) fn own(
+        role: PoolRole,
+        pool: sqlx::Pool<DB>,
+        ceiling: usize,
+    ) -> Result<Self, (OwnedPoolRefusal, sqlx::Pool<DB>)> {
+        Self::own_in(role, pool, process_pools(), ceiling)
+    }
+
+    /// Check a connection out of the held pool (see [`checkout`]).
+    ///
+    /// # Errors
+    ///
+    /// The pool's `sqlx::Error` (a closed pool, a failed connect).
+    pub(crate) async fn checkout(&self) -> Result<sqlx::pool::PoolConnection<DB>, sqlx::Error> {
+        checkout(&self.0).await
+    }
+
+    /// Close the held pool, waiting for its connections to return.
+    pub(crate) async fn close(&self) {
+        self.0.close().await;
+    }
+
+    /// Whether the held pool is closed.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.is_closed()
+    }
+}
+
+/// Pools shared by every holder of one database. Only the web session
+/// stores hold pools this way, so the table compiles with them.
+#[cfg(feature = "web")]
+mod shared_pools {
+    use super::{HeldPool, StaticEngine};
+
+    /// The database a shared pool connects to.
+    pub(crate) trait PoolLocation {
+        /// Whether `self` and `other` name the same database.
+        fn same_database(&self, other: &Self) -> bool;
+    }
+
+    impl PoolLocation for super::SqliteFileName {
+        fn same_database(&self, other: &Self) -> bool {
+            self == other
+        }
+    }
+
+    impl PoolLocation for super::PostgresUrl {
+        fn same_database(&self, other: &Self) -> bool {
+            self.url.as_str() == other.url.as_str()
+        }
+    }
+
+    /// One held pool per database, shared by every holder that opens it.
+    ///
+    /// An entry is kept only while a holder holds its pool open: a dropped or
+    /// closed pool leaves the table, and the next open of its database connects
+    /// afresh. Every live entry is a pool its registry admitted, so the table
+    /// holds no more live entries than the registry's ceiling for the role.
+    pub(crate) struct SharedPools<DB: StaticEngine, K> {
+        held: tokio::sync::Mutex<Vec<(K, std::sync::Weak<sqlx::Pool<DB>>)>>,
+    }
+
+    impl<DB: StaticEngine, K: PoolLocation> SharedPools<DB, K> {
+        /// An empty table.
+        pub(crate) const fn new() -> Self {
+            Self {
+                held: tokio::sync::Mutex::const_new(Vec::new()),
+            }
+        }
+
+        /// The open pool held for `location`, or else the pool `open` yields,
+        /// held for `location` from then on.
+        ///
+        /// Opens through one table run one at a time, so two concurrent opens of
+        /// one database share one pool.
+        ///
+        /// # Errors
+        ///
+        /// `open`'s error; nothing is held for `location` then.
+        pub(crate) async fn held_or_open<E>(
+            &self,
+            location: K,
+            open: impl std::future::Future<Output = Result<HeldPool<DB>, E>>,
+        ) -> Result<HeldPool<DB>, E> {
+            let mut held = self.held.lock().await;
+            held.retain(|(_, pool)| open_pool(pool).is_some());
+            let shared = held
+                .iter()
+                .find(|(at, _)| at.same_database(&location))
+                .and_then(|(_, pool)| open_pool(pool));
+            if let Some(pool) = shared {
+                return Ok(HeldPool(pool));
+            }
+            let opened = open.await?;
+            held.push((location, std::sync::Arc::downgrade(&opened.0)));
+            Ok(opened)
+        }
+    }
+
+    /// The pool `pool` refers to, while a holder keeps it and it is not closed.
+    fn open_pool<DB: StaticEngine>(
+        pool: &std::sync::Weak<sqlx::Pool<DB>>,
+    ) -> Option<std::sync::Arc<sqlx::Pool<DB>>> {
+        pool.upgrade().filter(|pool| !pool.is_closed())
+    }
+}
+
+#[cfg(feature = "web")]
+pub(crate) use shared_pools::SharedPools;
+
 /// Why a pool was not registered as owned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OwnedPoolRefusal {
-    /// The registry already holds `ceiling` open pools.
+    /// The registry already holds `ceiling` open pools of `role`.
     Full {
-        /// The most open pools the registry holds.
+        /// The role whose pools reached the ceiling.
+        role: PoolRole,
+        /// The most open pools of `role` the registry holds.
         ceiling: usize,
     },
     /// A registrant panicked while holding the registry.
     Unavailable,
+    /// The registry's pools were already closed for the process's stop.
+    Stopped,
 }
 
 impl std::fmt::Display for OwnedPoolRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Full { ceiling } => {
-                write!(
-                    f,
-                    "the owned-pool registry already holds {ceiling} open pools"
-                )
+            Self::Full { role, ceiling } => {
+                let (what, operator_ceiling) = match role {
+                    PoolRole::Cached => ("cached `Db`", true),
+                    PoolRole::External => ("`Ipe.Db.Connection`", true),
+                    PoolRole::SessionStore => ("session store", false),
+                    PoolRole::TelemetrySpill => ("telemetry spill", false),
+                };
+                write!(f, "{ceiling} {what} pools are already open")?;
+                if operator_ceiling {
+                    write!(
+                        f,
+                        "; close one, or raise {}",
+                        crate::system::DB_POOLS_CEILING.name()
+                    )
+                } else {
+                    f.write_str(", the most the process holds")
+                }
             }
             Self::Unavailable => f.write_str("the owned-pool registry is unavailable"),
+            Self::Stopped => f.write_str("the process is stopping and has closed its pools"),
         }
     }
 }
@@ -3130,9 +3380,18 @@ type OwnedEntry = (PoolRole, Box<dyn OwnedPool>);
 /// every pool but the telemetry spill, then the spill.
 pub const CLOSE_STAGES: usize = 2;
 
+/// Whether a registry still admits pools.
+enum Admitting {
+    /// It admits pools; these are registered.
+    Open(Vec<OwnedEntry>),
+    /// [`OwnedPools::close_all`] ran: every pool it held is closing, and a
+    /// pool registered now would outlive the stop unclosed.
+    Stopped,
+}
+
 /// The pools a shutdown closes.
 pub struct OwnedPools {
-    entries: std::sync::Mutex<Vec<OwnedEntry>>,
+    entries: std::sync::Mutex<Admitting>,
 }
 
 impl OwnedPools {
@@ -3140,30 +3399,35 @@ impl OwnedPools {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            entries: std::sync::Mutex::new(Vec::new()),
+            entries: std::sync::Mutex::new(Admitting::Open(Vec::new())),
         }
     }
 
-    /// Register `pool` under `role`, holding at most `ceiling` open pools.
+    /// Register `pool` under `role`, holding at most `ceiling` open pools of that role.
     ///
-    /// A pool closed since it registered no longer counts and is dropped first.
+    /// A pool closed since it registered no longer counts and is dropped
+    /// first; another role's pools never count against `role`.
     ///
     /// # Errors
     ///
     /// [`OwnedPoolRefusal::Full`] at the ceiling, [`OwnedPoolRefusal::Unavailable`]
-    /// on a poisoned registry; the pool is not registered.
+    /// on a poisoned registry, [`OwnedPoolRefusal::Stopped`] once
+    /// [`OwnedPools::close_all`] ran; the pool is not registered.
     pub fn register(
         &self,
         role: PoolRole,
         pool: Box<dyn OwnedPool>,
         ceiling: usize,
     ) -> Result<(), OwnedPoolRefusal> {
-        let Ok(mut entries) = self.entries.lock() else {
+        let Ok(mut admitting) = self.entries.lock() else {
             return Err(OwnedPoolRefusal::Unavailable);
         };
+        let Admitting::Open(entries) = &mut *admitting else {
+            return Err(OwnedPoolRefusal::Stopped);
+        };
         entries.retain(|(_, held)| !held.is_closed_owned());
-        if entries.len() >= ceiling {
-            return Err(OwnedPoolRefusal::Full { ceiling });
+        if entries.iter().filter(|(held, _)| *held == role).count() >= ceiling {
+            return Err(OwnedPoolRefusal::Full { role, ceiling });
         }
         entries.push((role, pool));
         Ok(())
@@ -3175,10 +3439,16 @@ impl OwnedPools {
     /// [`CloseLane::OneAtATime`] lane, whose pools close one after another, so
     /// a stage waits at most `deadline` and the whole close at most
     /// [`CLOSE_STAGES`] times it. A pool that misses its stage's deadline is
-    /// logged and left to the exit.
+    /// logged and left to the exit. The registry then admits no pool.
     pub async fn close_all(&self, deadline: std::time::Duration) {
         // A poisoned registry still holds whole entries; its pools close too.
-        let taken = std::mem::take(&mut *self.entries.lock().unwrap_or_else(|e| e.into_inner()));
+        let taken = match std::mem::replace(
+            &mut *self.entries.lock().unwrap_or_else(|e| e.into_inner()),
+            Admitting::Stopped,
+        ) {
+            Admitting::Open(entries) => entries,
+            Admitting::Stopped => Vec::new(),
+        };
         let (spill, first): (Vec<OwnedEntry>, Vec<OwnedEntry>) = taken
             .into_iter()
             .partition(|(role, _)| *role == PoolRole::TelemetrySpill);
@@ -3194,12 +3464,13 @@ impl OwnedPools {
     /// The open pools registered under `role`.
     #[must_use]
     pub fn open_in(&self, role: PoolRole) -> usize {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter(|(held, pool)| *held == role && !pool.is_closed_owned())
-            .count()
+        match &*self.entries.lock().unwrap_or_else(|e| e.into_inner()) {
+            Admitting::Open(entries) => entries
+                .iter()
+                .filter(|(held, pool)| *held == role && !pool.is_closed_owned())
+                .count(),
+            Admitting::Stopped => 0,
+        }
     }
 }
 
@@ -3280,36 +3551,12 @@ async fn close_by(
 /// The process's owned pools.
 static OWNED_POOLS: OwnedPools = OwnedPools::new();
 
-/// The most open pools the process registry holds: one per cached pool, two
-/// session-store backends and the spill pool.
-fn owned_pools_ceiling() -> usize {
-    let cached = DB_POOLS_CEILING.read::<usize>().unwrap_or_else(|_| {
-        usize::try_from(DB_POOLS_CEILING.default_value()).unwrap_or(usize::MAX)
-    });
-    cached.saturating_add(3)
-}
+/// The most open session-store pools the process holds: the SQLite and the
+/// PostgreSQL backend.
+pub const SESSION_STORE_POOLS: usize = 2;
 
-/// Register `pool` with the process registry under `role`.
-///
-/// # Errors
-///
-/// The [`OwnedPoolRefusal`] of [`OwnedPools::register`].
-pub fn register_owned_pool(
-    role: PoolRole,
-    pool: Box<dyn OwnedPool>,
-) -> Result<(), OwnedPoolRefusal> {
-    OWNED_POOLS.register(role, pool, owned_pools_ceiling())
-}
-
-/// Register `pool` under `role`; a refusal is logged and the pool stays usable.
-pub fn own_pool<DB: sqlx::Database>(role: PoolRole, pool: &sqlx::Pool<DB>) {
-    if let Err(refused) = register_owned_pool(role, Box::new(pool.clone())) {
-        crate::system::emit_runtime_log(
-            "db",
-            &format!("a pool will not be closed at shutdown: {refused}"),
-        );
-    }
-}
+/// The most open telemetry spill pools the process holds.
+pub const TELEMETRY_SPILL_POOLS: usize = 1;
 
 /// The process's owned-pool registry, which a served app's stop closes.
 #[must_use]
@@ -3510,7 +3757,9 @@ impl DbUrlRefusalKind {
             | DbConnectError::RelayUnavailable
             | DbConnectError::VersionUnreadable(_)
             | DbConnectError::EngineRefused(_)
-            | DbConnectError::UntrustedLocation(_) => Self::InvalidUrl,
+            | DbConnectError::UntrustedLocation(_)
+            | DbConnectError::InvalidLocation(_)
+            | DbConnectError::Unowned(_) => Self::InvalidUrl,
         }
     }
 }
@@ -4042,10 +4291,6 @@ pub fn db_open<E: Send + From<String> + crate::FromIpeError + 'static>(
 
 // ─── Ipe.Db.Location — the typed location `Db.open` takes ─────────────────────
 
-/// The most bytes a SQLite file name may hold, in the anchored form the driver
-/// receives (SQLite's unix `MAX_PATHNAME`).
-const SQLITE_FILE_NAME_MAX: usize = 512;
-
 /// The runtime-authored URL of a private in-memory database.
 ///
 /// Each parse names a fresh database that every connection of one pool shares.
@@ -4091,19 +4336,8 @@ impl FileMode {
 /// Why a database location was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DbLocationRefusal {
-    /// The path names no file: empty, `.`, `..`, a root, or a trailing separator.
-    NoFileName,
-    /// A `:` after the volume, or a drive-relative path, which SQLite could
-    /// read as a URI or a special name.
-    Colon,
-    /// A leading `//`, `\\` (or a mix) or `\??\`: a network share or device
-    /// path.
-    NetworkPath,
-    /// The anchored file name runs past [`SQLITE_FILE_NAME_MAX`].
-    TooLong {
-        /// The anchored byte length.
-        len: usize,
-    },
+    /// The path is no [`LocalFileName`](crate::path_core::LocalFileName).
+    Location(LocalFileRefusal),
     /// A mode tag no [`FileMode`] carries.
     UnknownMode {
         /// The refused tag.
@@ -4111,26 +4345,16 @@ enum DbLocationRefusal {
     },
 }
 
+impl From<LocalFileRefusal> for DbLocationRefusal {
+    fn from(refused: LocalFileRefusal) -> Self {
+        Self::Location(refused)
+    }
+}
+
 impl std::fmt::Display for DbLocationRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NoFileName => f.write_str(
-                "db location: the path names no file (it is empty, `.`, `..`, a root, or ends \
-                 in a separator)",
-            ),
-            Self::Colon => f.write_str(
-                "db location: a file name may not hold `:` after its drive, nor be \
-                 drive-relative",
-            ),
-            Self::NetworkPath => f.write_str(
-                "db location: a path starting `//`, `\\\\` or `\\??\\` names a network share \
-                 or device, which is refused",
-            ),
-            Self::TooLong { len } => write!(
-                f,
-                "db location: the file name is {len} bytes, past the {SQLITE_FILE_NAME_MAX}-byte \
-                 limit"
-            ),
+            Self::Location(refused) => write!(f, "db location: {refused}"),
             Self::UnknownMode { tag } => write!(f, "db location: unknown file mode tag {tag}"),
         }
     }
@@ -4144,26 +4368,23 @@ impl DbLocationRefusal {
     fn into_error(self) -> IpeError {
         let message = self.to_string();
         match self {
-            Self::NoFileName
-            | Self::Colon
-            | Self::NetworkPath
-            | Self::TooLong { .. }
-            | Self::UnknownMode { .. } => IpeError::invalid_input(message),
+            Self::Location(_) | Self::UnknownMode { .. } => IpeError::invalid_input(message),
         }
     }
 }
 
 /// A SQLite file name in the form the driver hands to `sqlite3_open_v2`.
 ///
-/// Built only by [`SqliteFileName::parse`]: never empty, never `:memory:`,
-/// never a `file:` URI, never a network path, and at most
-/// [`SQLITE_FILE_NAME_MAX`] bytes.
+/// Built only by [`SqliteFileName::parse_under`], which reads the text and its
+/// `./`-anchored form as a [`LocalFileName`](crate::path_core::LocalFileName):
+/// never empty, never `:memory:`, never a `file:` URI, never a network path,
+/// and at most [`crate::path_core::LOCAL_FILE_NAME_MAX`] bytes once anchored.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct SqliteFileName(String);
+pub(crate) struct SqliteFileName(String);
 
 impl SqliteFileName {
     /// Seal `path` under the build target's separator rules.
-    fn parse(path: &Path) -> Result<Self, DbLocationRefusal> {
+    fn parse(path: &Path) -> Result<Self, LocalFileRefusal> {
         Self::parse_under(path.as_str(), super::path_core::HOST)
     }
 
@@ -4172,42 +4393,23 @@ impl SqliteFileName {
     /// A relative path is anchored with `./`, so SQLite reads the name as a
     /// file and never as a URI or a special name; an absolute path keeps its
     /// spelling.
-    fn parse_under(
+    ///
+    /// # Errors
+    ///
+    /// The [`LocalFileRefusal`] of `text`, or of its anchored form.
+    pub(crate) fn parse_under(
         text: &str,
         regime: super::path_core::Regime,
-    ) -> Result<Self, DbLocationRefusal> {
-        use super::path_core::{is_sep, volume_name_len};
-        let separator = |c: char| u8::try_from(c).is_ok_and(|b| is_sep(b, regime));
-        if crate::dsn::names_network_or_device(text) {
-            return Err(DbLocationRefusal::NetworkPath);
-        }
-        let (volume, rest) = text
-            .split_at_checked(volume_name_len(text, regime))
-            .ok_or(DbLocationRefusal::Colon)?;
-        if rest.contains(':') {
-            return Err(DbLocationRefusal::Colon);
-        }
-        let rooted = rest.starts_with(separator);
-        if !volume.is_empty() && !rooted {
-            return Err(DbLocationRefusal::Colon);
-        }
-        let last = rest.rsplit(separator).next().unwrap_or_default();
-        if matches!(last, "" | "." | "..") {
-            return Err(DbLocationRefusal::NoFileName);
-        }
+    ) -> Result<Self, LocalFileRefusal> {
+        use super::path_core::LocalFileName;
+        let name = LocalFileName::parse_under(text, regime)?;
         let dot_anchored =
             text.starts_with("./") || (regime.is_windows() && text.starts_with(".\\"));
-        let anchored = if rooted || dot_anchored {
-            text.to_owned()
-        } else {
-            format!("./{text}")
-        };
-        if anchored.len() > SQLITE_FILE_NAME_MAX {
-            return Err(DbLocationRefusal::TooLong {
-                len: anchored.len(),
-            });
+        if name.is_rooted(regime) || dot_anchored {
+            return Ok(Self(name.as_str().to_owned()));
         }
-        Ok(Self(anchored))
+        let anchored = LocalFileName::parse_under(&format!("./{text}"), regime)?;
+        Ok(Self(anchored.as_str().to_owned()))
     }
 
     /// The anchored file name.
@@ -4238,7 +4440,10 @@ impl DbUrl {
     /// # Errors
     ///
     /// [`DbConnectError::InvalidUrl`] when the sink re-check refuses `name`.
-    fn sqlite_file(name: &SqliteFileName, mode: FileMode) -> Result<Self, DbConnectError> {
+    pub(crate) fn sqlite_file(
+        name: &SqliteFileName,
+        mode: FileMode,
+    ) -> Result<Self, DbConnectError> {
         assert_sqlite_sink(name.as_str())?;
         let options = sqlx::sqlite::SqliteConnectOptions::new()
             .read_only(matches!(mode, FileMode::ReadExisting))
@@ -4276,25 +4481,14 @@ impl DbUrl {
     ///
     /// # Errors
     ///
-    /// [`DbConnectError::InvalidUrl`] when `text` names no file SQLite would
-    /// read as one (see [`SqliteFileName`]).
+    /// [`DbConnectError::InvalidLocation`] when `text` names no file SQLite
+    /// would read as one (see [`SqliteFileName`]).
     pub fn sqlite_path(text: &str, mode: FileMode) -> Result<Self, DbConnectError> {
         let name = SqliteFileName::parse_under(text, super::path_core::HOST)
-            .map_err(|_| DbConnectError::InvalidUrl)?;
+            .map_err(DbConnectError::InvalidLocation)?;
         Self::sqlite_file(&name, mode)
     }
 }
-
-/// The group-write rule a SQLite file's directories and the file itself are judged under.
-///
-/// A development build keeps the owner's own group; every release build
-/// also requires that group to be a user-private one.
-#[cfg(unix)]
-const DB_POSTURE: crate::scratch_core::GroupWritePosture = if cfg!(feature = "dev-posture") {
-    crate::scratch_core::GroupWritePosture::OwnGroup
-} else {
-    crate::scratch_core::GroupWritePosture::PrivateGroup
-};
 
 /// A file SQLite keeps beside a database and opens by the database's name plus a suffix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4322,22 +4516,7 @@ impl SqliteSibling {
     }
 }
 
-/// A directory as a refusal shows it: scrubbed, capped and quoted.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ShownDir(String);
-
-impl ShownDir {
-    /// `dir`, scrubbed of control characters and capped.
-    fn of(dir: &std::path::Path) -> Self {
-        Self(crate::error::shown_path(&dir.display().to_string()))
-    }
-}
-
-impl std::fmt::Display for ShownDir {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
+pub use crate::scratch_host::ShownDir;
 
 /// Why a SQLite file's location cannot be trusted.
 ///
@@ -4392,21 +4571,24 @@ pub enum DbPathRefusal {
 }
 
 impl DbPathRefusal {
-    /// The refusal of a chain walk.
-    #[cfg(unix)]
-    fn of_chain(refused: crate::scratch_core::ChainRefusal) -> Self {
-        use crate::scratch_core::ChainRefusal;
+    /// The refusal of a file-location proof, one variant for one.
+    fn of_location(refused: crate::scratch_core::FileLocationRefusal<ShownDir>) -> Self {
+        use crate::scratch_core::FileLocationRefusal;
         match refused {
-            ChainRefusal::HoldingDirMissing => Self::HoldingDirMissing,
-            ChainRefusal::Unreadable { dir } => Self::ChainUnreadable {
-                shown: ShownDir::of(&dir),
-            },
-            ChainRefusal::TooDeep => Self::ChainTooDeep,
-            ChainRefusal::Untrusted { role, dir, cause } => Self::Untrusted {
+            FileLocationRefusal::NoFileName => Self::NoFileName,
+            FileLocationRefusal::HoldingDirMissing => Self::HoldingDirMissing,
+            FileLocationRefusal::ChainUnreadable { dir } => Self::ChainUnreadable { shown: dir },
+            FileLocationRefusal::ChainTooDeep => Self::ChainTooDeep,
+            FileLocationRefusal::Untrusted { role, cause, dir } => Self::Untrusted {
                 role,
                 cause,
-                shown: ShownDir::of(&dir),
+                shown: dir,
             },
+            FileLocationRefusal::FinalIsSymlink => Self::FinalIsSymlink,
+            FileLocationRefusal::FinalNotRegular => Self::FinalNotRegular,
+            FileLocationRefusal::FinalUnreadable => Self::FinalUnreadable,
+            FileLocationRefusal::FinalUntrusted { cause } => Self::FinalUntrusted { cause },
+            FileLocationRefusal::OutsideProfile => Self::OutsideProfile,
         }
     }
 
@@ -4554,23 +4736,9 @@ impl TrustedDbPath {
         path: &std::path::Path,
         attested: &crate::scratch_core::JailAttestation,
     ) -> Result<Self, DbPathRefusal> {
-        let name = path.file_name().ok_or(DbPathRefusal::NoFileName)?;
-        let dir = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
-        let canonical_dir = std::fs::canonicalize(dir).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                DbPathRefusal::HoldingDirMissing
-            } else {
-                DbPathRefusal::ChainUnreadable {
-                    shown: ShownDir::of(dir),
-                }
-            }
-        })?;
-        judge_holding_dir(&canonical_dir, attested)?;
-        let file = canonical_dir.join(name);
-        judge_final_file(&file)?;
+        let file = crate::scratch_host::prove_file_location(path, attested)
+            .map_err(DbPathRefusal::of_location)?
+            .into_path();
         for sibling in SqliteSibling::ALL {
             let mut named = file.clone().into_os_string();
             named.push(sibling.suffix());
@@ -4594,81 +4762,6 @@ impl TrustedDbPath {
         options: sqlx::sqlite::SqliteConnectOptions,
     ) -> sqlx::sqlite::SqliteConnectOptions {
         options.in_memory(false).filename(self.0)
-    }
-}
-
-/// Judge `canonical_dir` and every directory above it to the filesystem root, or to a root `attested` names.
-///
-/// Inside the run jail, directories above the bind roots read as the
-/// overflow id; the launcher names the roots it proved with real ids.
-#[cfg(unix)]
-fn judge_holding_dir(
-    canonical_dir: &std::path::Path,
-    attested: &crate::scratch_core::JailAttestation,
-) -> Result<(), DbPathRefusal> {
-    use crate::scratch_core::{chain_entry, current_identity, judge_chain};
-    judge_chain(
-        canonical_dir,
-        current_identity(),
-        DB_POSTURE,
-        attested,
-        chain_entry,
-    )
-    .map_err(DbPathRefusal::of_chain)
-}
-
-/// Require `canonical_dir` inside the user's profile, the only tree proven private off Unix.
-///
-/// The directory is already resolved, so a link or junction on its path is
-/// judged at its target. No jail attests a root off Unix, so `_attested` is
-/// never consulted.
-#[cfg(not(unix))]
-fn judge_holding_dir(
-    canonical_dir: &std::path::Path,
-    _attested: &crate::scratch_core::JailAttestation,
-) -> Result<(), DbPathRefusal> {
-    let home = crate::scratch_host::profile_dir();
-    let profile = home.as_ref().map_err(|refusal| *refusal);
-    crate::scratch_core::verify_root_within_profile(canonical_dir, profile)
-        .map(drop)
-        .map_err(|_| DbPathRefusal::OutsideProfile)
-}
-
-/// Judge `file`, read without following a final link: absent, or a regular file only the effective user or root can rewrite.
-#[cfg(unix)]
-fn judge_final_file(file: &std::path::Path) -> Result<(), DbPathRefusal> {
-    use crate::scratch_core::{
-        EntryKind, ScratchRefusal, current_identity, entry_facts, file_verdict,
-    };
-    let facts = match entry_facts(file) {
-        Ok(facts) => facts,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err(DbPathRefusal::FinalUnreadable),
-    };
-    if matches!(facts.kind, EntryKind::Other)
-        && std::fs::symlink_metadata(file).is_ok_and(|meta| meta.file_type().is_symlink())
-    {
-        return Err(DbPathRefusal::FinalIsSymlink);
-    }
-    file_verdict(facts, current_identity(), DB_POSTURE).map_err(|cause| match cause {
-        ScratchRefusal::NotARegularFile | ScratchRefusal::NotADirectory => {
-            DbPathRefusal::FinalNotRegular
-        }
-        ScratchRefusal::ForeignOwner
-        | ScratchRefusal::WritableByOthers
-        | ScratchRefusal::NotPrivate => DbPathRefusal::FinalUntrusted { cause },
-    })
-}
-
-/// Judge `file`, read without following a final link: absent, or a regular file that is no reparse point.
-#[cfg(not(unix))]
-fn judge_final_file(file: &std::path::Path) -> Result<(), DbPathRefusal> {
-    match std::fs::symlink_metadata(file) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(_) => Err(DbPathRefusal::FinalUnreadable),
-        Ok(meta) if meta.file_type().is_symlink() => Err(DbPathRefusal::FinalIsSymlink),
-        Ok(meta) if !meta.is_file() => Err(DbPathRefusal::FinalNotRegular),
-        Ok(_) => Ok(()),
     }
 }
 
@@ -4731,10 +4824,7 @@ impl DbLocation {
     const fn engine(&self) -> DbEngine {
         match &self.0 {
             LocationKind::File { .. } | LocationKind::Memory => DbEngine::Sqlite,
-            LocationKind::Dsn(dsn) => match dsn.driver() {
-                crate::dsn::DsnDriver::Sqlite => DbEngine::Sqlite,
-                crate::dsn::DsnDriver::Postgres => DbEngine::Postgres,
-            },
+            LocationKind::Dsn(dsn) => dsn.driver().engine(),
         }
     }
 
@@ -4795,9 +4885,11 @@ impl std::fmt::Debug for DbLocation {
 /// `InvalidInput` for an unknown mode tag or a path SQLite could read as
 /// anything but a plain file name.
 pub fn db_location_file<E: From<IpeError>>(tag: i64, path: Path) -> IpeResult<E, DbLocation> {
-    match FileMode::from_tag(tag)
-        .and_then(|mode| SqliteFileName::parse(&path).map(|name| (name, mode)))
-    {
+    match FileMode::from_tag(tag).and_then(|mode| {
+        SqliteFileName::parse(&path)
+            .map(|name| (name, mode))
+            .map_err(DbLocationRefusal::from)
+    }) {
         Ok((name, mode)) => IpeResult::Ok(DbLocation(LocationKind::File { name, mode })),
         Err(refused) => IpeResult::Err(refused.into_error().into()),
     }
@@ -5371,6 +5463,46 @@ pub fn db_get_bool<R: IpeRow>(field: String, row: &R) -> bool {
     )
 }
 
+/// Every word either engine reads as a value, never as a name.
+///
+/// Postgres reads the `current_*`, `session_user`, `user` and `localtime*`
+/// words as calls, and both engines read `null`, `true`, `false` and `default`
+/// as literals, so an unquoted column spelled as one of them names no column.
+/// [`SqlIdent::parse`] refuses each, compared ASCII case-insensitively as both
+/// engines fold an unquoted word. `Store.ipe`'s `sqlValueKeywords` mirrors this
+/// list; the `sql_value_keyword_agreement` source scan asserts they are equal.
+pub(crate) const SQL_VALUE_KEYWORDS: [&str; 15] = [
+    "user",
+    "current_user",
+    "session_user",
+    "current_role",
+    "current_catalog",
+    "current_schema",
+    "current_date",
+    "current_time",
+    "current_timestamp",
+    "localtime",
+    "localtimestamp",
+    "null",
+    "true",
+    "false",
+    "default",
+];
+
+/// Whether `segment` is a bare name the SQL lexer reads as a name.
+///
+/// A digit-led segment is a numeric literal (`1`, `1e5`) and a value keyword is
+/// a value, so neither is a name, even when its charset is legal.
+fn segment_is_a_name(segment: &str) -> bool {
+    segment
+        .chars()
+        .next()
+        .is_some_and(|first| !first.is_ascii_digit())
+        && !SQL_VALUE_KEYWORDS
+            .iter()
+            .any(|keyword| keyword.eq_ignore_ascii_case(segment))
+}
+
 /// Whether a [`SqlIdent`] may contain `.` separators.
 ///
 /// A `Plain` identifier is a bare table or column name (`users`, `email`); a
@@ -5401,14 +5533,16 @@ impl SqlIdent {
     /// `Dotted` surfaces cannot drift. In `Dotted` mode each dot-delimited
     /// segment must itself be non-empty, so a leading dot, a trailing dot, and
     /// consecutive dots are all rejected — a dotted reference is a sequence of
-    /// bare names, never a structurally-malformed dot string.
+    /// bare names, never a structurally-malformed dot string. In both modes
+    /// every segment is a name to the SQL lexer: never digit-led (a numeric
+    /// literal) and never one of [`SQL_VALUE_KEYWORDS`] (a value).
     fn parse(name: &str, mode: IdentMode) -> Option<SqlIdent> {
         let dot_ok = matches!(mode, IdentMode::Dotted);
         let charset_ok = !name.is_empty()
             && name
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || (dot_ok && c == '.'));
-        let segments_ok = !dot_ok || name.split('.').all(|seg| !seg.is_empty());
+        let segments_ok = name.split('.').all(segment_is_a_name);
         if charset_ok && segments_ok {
             Some(SqlIdent(name.to_string()))
         } else {
@@ -5428,27 +5562,63 @@ impl SqlIdent {
     }
 }
 
-/// Extract an `Int` id from a `RETURNING id` row. `Err` (never a fabricated
-/// `0`) when the `id` column isn't `i64`- or `i32`-decodable — a non-integer
-/// primary key (`TEXT`/`UUID`/composite) or a table whose PK column isn't
-/// named `id`. Before this helper existed, `db_insert_row` silently returned
-/// `0` on a decode miss — indistinguishable from a genuine `id = 0` row, and
-/// any caller that used the returned id to look the row back up would
-/// silently operate on the wrong row (or no row at all).
+/// The output name of the generated key an INSERT built by [`with_inserted_key`]
+/// returns.
 #[cfg(feature = "db")]
-fn extract_returning_id(r: &DbRow) -> Result<i64, String> {
-    r.try_get::<i64, _>("id")
-        .or_else(|_| r.try_get::<i32, _>("id").map(i64::from))
-        .map_err(|_| {
-            "inserted row's id column is not an integer (non-integer or composite \
-             primary key) — cannot report an Int id; use Db.insertFieldsReturning \
-             with a typed decoder instead"
-                .to_string()
-        })
+pub(crate) const INSERTED_KEY_COLUMN: &str = "ipe_inserted_key";
+
+/// `sql`, an INSERT written with `?` placeholders, returning its generated key.
+///
+/// Appends `RETURNING <DB_INSERT_KEY_EXPR> AS ipe_inserted_key`. This is the one
+/// way an INSERT's key is read, on every engine: the key is a column of the
+/// row the statement returns, never a property of the driver's query result.
+/// An insert that writes no row returns no row, and an engine without the key
+/// expression on the table refuses the statement.
+#[cfg(feature = "db")]
+pub(crate) fn with_inserted_key(sql: String) -> String {
+    format!("{sql} RETURNING {DB_INSERT_KEY_EXPR} AS {INSERTED_KEY_COLUMN}")
 }
 
-/// `insertRow : Db -> String -> Dict String String -> Task Error Int` —
-/// returns the inserted row's id (lastInsertRowid for sqlite).
+/// The key an INSERT returned is not an integer, so no `Int` key exists.
+///
+/// It names no remedy: each caller names the surface that clears it (the raw
+/// insert kernels name `Db.insertFieldsReturning`, which an `Auth.register`
+/// caller cannot use).
+#[cfg(feature = "db")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InsertedKeyNotInteger;
+
+#[cfg(feature = "db")]
+impl std::fmt::Display for InsertedKeyNotInteger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "the inserted row's key is not an integer (a non-integer or composite \
+             primary key), so it has no Int key",
+        )
+    }
+}
+
+/// The remedy the raw insert kernels add to an [`InsertedKeyNotInteger`]
+/// refusal.
+#[cfg(feature = "db")]
+const RAW_INSERT_KEY_REMEDY: &str = "use Db.insertFieldsReturning with a typed decoder instead";
+
+/// The `Int` key of a row an INSERT built by [`with_inserted_key`] returned.
+///
+/// `Err`, never a fabricated `0`, when the key is not `i64`- or
+/// `i32`-decodable: a non-integer primary key (`TEXT`/`UUID`/composite) or a
+/// table whose key expression is not an integer.
+#[cfg(feature = "db")]
+pub(crate) fn extract_returning_id(r: &DbRow) -> Result<i64, InsertedKeyNotInteger> {
+    r.try_get::<i64, _>(INSERTED_KEY_COLUMN)
+        .or_else(|_| r.try_get::<i32, _>(INSERTED_KEY_COLUMN).map(i64::from))
+        .map_err(|_| InsertedKeyNotInteger)
+}
+
+/// `insertRow : Db -> String -> Dict String String -> Task Error Int`.
+///
+/// Returns the inserted row's key, read through [`with_inserted_key`]; an
+/// insert that writes no row, or whose table has no integer key, is `Err`.
 pub fn db_insert_row<E: Send + From<String> + crate::FromIpeError + 'static>(
     conn: Db,
     table: String,
@@ -5484,35 +5654,19 @@ pub fn db_insert_row<E: Send + From<String> + crate::FromIpeError + 'static>(
             col_names.join(", "),
             placeholders
         );
-        if DB_USES_RETURNING_ID {
-            // Postgres has no LastInsertId — append `RETURNING id` and read the
-            // generated key (matches the  pgx path). `id` is
-            // BIGSERIAL (i64) by db_auto_id_column, but a user table may use
-            // SERIAL (i32); try both, and surface a clear Err — never a
-            // fabricated `0` — when the id column isn't integer-decodable at
-            // all (non-integer/composite primary key).
-            let sql = db_format_sql(format!("{} RETURNING id", base));
-            let mut q = sqlx::query(super::sql_text::assembled(sql));
-            for k in &keys {
-                q = q.bind(row.get(*k).cloned().unwrap_or_default());
-            }
-            match fetch_one_routed(&conn, q).await {
-                Ok(r) => match extract_returning_id(&r) {
-                    Ok(id) => ok_res(id),
-                    Err(msg) => IpeResult::Err(format!("db.insertRow: {msg}").into()),
-                },
-                Err(e) => IpeResult::Err(ipe_err(KERNEL_ENGINE, &e)),
-            }
-        } else {
-            let sql = db_format_sql(base);
-            let mut q = sqlx::query(super::sql_text::assembled(sql));
-            for k in &keys {
-                q = q.bind(row.get(*k).cloned().unwrap_or_default());
-            }
-            match exec_routed(&conn, q).await {
-                Ok(res) => ok_res(db_last_insert_id(&res)),
-                Err(e) => IpeResult::Err(ipe_err(KERNEL_ENGINE, &e)),
-            }
+        let sql = db_format_sql(with_inserted_key(base));
+        let mut q = sqlx::query(super::sql_text::assembled(sql));
+        for k in &keys {
+            q = q.bind(row.get(*k).cloned().unwrap_or_default());
+        }
+        match fetch_one_routed(&conn, q).await {
+            Ok(r) => match extract_returning_id(&r) {
+                Ok(id) => ok_res(id),
+                Err(msg) => {
+                    IpeResult::Err(format!("db.insertRow: {msg}; {RAW_INSERT_KEY_REMEDY}").into())
+                }
+            },
+            Err(e) => IpeResult::Err(ipe_err(KERNEL_ENGINE, &e)),
         }
     })
 }
@@ -5910,7 +6064,7 @@ pub fn db_get_by_id_decode<
 ///
 /// **Nested `withTransaction`.** If a transaction connection is already active on
 /// this task (a nested call), we DO NOT acquire a second connection or issue a
-/// nested `BEGIN` (sqlite/MySQL would error; it would also deadlock on the
+/// nested `BEGIN` (sqlite would error; it would also deadlock on the
 /// `Mutex`). Instead the inner call runs the body directly on the already-held
 /// connection (flattened semantics — the inner block shares the outer
 /// transaction's atomicity; an inner `Err` does not roll back independently). A
@@ -7969,7 +8123,12 @@ pub fn db_conn_find_where<E: Send + From<String> + crate::FromIpeError + 'static
                 for p in frag.binds {
                     q = external_bind_sql_param(q, p);
                 }
-                match q.fetch_all(&pool).await {
+                match async {
+                    let mut conn = pool.checkout().await?;
+                    q.fetch_all(&mut *conn).await
+                }
+                .await
+                {
                     Ok(rows) => raw_read(DbEngine::Postgres, rows.iter().map(row_cells).collect()),
                     Err(e) => IpeResult::Err(ipe_err(DbEngine::Postgres, &e)),
                 }
@@ -7979,7 +8138,12 @@ pub fn db_conn_find_where<E: Send + From<String> + crate::FromIpeError + 'static
                 for p in frag.binds {
                     q = external_bind_sql_param(q, p);
                 }
-                match q.fetch_all(&pool).await {
+                match async {
+                    let mut conn = pool.checkout().await?;
+                    q.fetch_all(&mut *conn).await
+                }
+                .await
+                {
                     Ok(rows) => raw_read(DbEngine::Sqlite, rows.iter().map(row_cells).collect()),
                     Err(e) => IpeResult::Err(ipe_err(DbEngine::Sqlite, &e)),
                 }
@@ -8012,7 +8176,12 @@ pub fn db_conn_query_decode_params<
                 for p in params {
                     q = external_bind_sql_param(q, p);
                 }
-                match q.fetch_all(&pool).await {
+                match async {
+                    let mut conn = pool.checkout().await?;
+                    q.fetch_all(&mut *conn).await
+                }
+                .await
+                {
                     Ok(rows) => rows
                         .iter()
                         .map(|row| row_to_json(row).map_err(|e| (DbEngine::Postgres, e)))
@@ -8025,7 +8194,12 @@ pub fn db_conn_query_decode_params<
                 for p in params {
                     q = external_bind_sql_param(q, p);
                 }
-                match q.fetch_all(&pool).await {
+                match async {
+                    let mut conn = pool.checkout().await?;
+                    q.fetch_all(&mut *conn).await
+                }
+                .await
+                {
                     Ok(rows) => rows
                         .iter()
                         .map(|row| row_to_json(row).map_err(|e| (DbEngine::Sqlite, e)))
@@ -8071,10 +8245,14 @@ pub fn db_conn_get_by_id<E: Send + From<String> + crate::FromIpeError + 'static>
         match conn {
             ExternalConnection::Postgres(pool) => {
                 let sql = external_format_sql_postgres(&base);
-                match sqlx::query(super::sql_text::assembled(sql))
-                    .bind(id)
-                    .fetch_optional(&pool)
-                    .await
+                match async {
+                    let mut conn = pool.checkout().await?;
+                    sqlx::query(super::sql_text::assembled(sql))
+                        .bind(id)
+                        .fetch_optional(&mut *conn)
+                        .await
+                }
+                .await
                 {
                     Ok(Some(r)) => raw_read(DbEngine::Postgres, row_cells(&r).map(IpeMaybe::Just)),
                     Ok(None) => ok_res(IpeMaybe::Nothing),
@@ -8082,10 +8260,14 @@ pub fn db_conn_get_by_id<E: Send + From<String> + crate::FromIpeError + 'static>
                 }
             }
             ExternalConnection::Sqlite(pool) => {
-                match sqlx::query(super::sql_text::assembled(base))
-                    .bind(id)
-                    .fetch_optional(&pool)
-                    .await
+                match async {
+                    let mut conn = pool.checkout().await?;
+                    sqlx::query(super::sql_text::assembled(base))
+                        .bind(id)
+                        .fetch_optional(&mut *conn)
+                        .await
+                }
+                .await
                 {
                     Ok(Some(r)) => raw_read(DbEngine::Sqlite, row_cells(&r).map(IpeMaybe::Just)),
                     Ok(None) => ok_res(IpeMaybe::Nothing),
@@ -8277,9 +8459,9 @@ fn build_insert_sql(
 /// database applies their DEFAULT.  When every column is OmitField the runtime
 /// emits `INSERT INTO <table> DEFAULT VALUES`.
 ///
-/// Returns the inserted row's generated/provided id (lastInsertRowid on
-/// sqlite; `RETURNING id` on Postgres, since Postgres's `QueryResult` carries
-/// no last-insert-id concept — see [`DB_USES_RETURNING_ID`]).
+/// Returns the inserted row's key, read through [`with_inserted_key`], the one
+/// key path on every engine; an insert that writes no row, or whose table has
+/// no integer key, is `Err`.
 ///
 /// Security: table + column names are identifier-validated `[A-Za-z0-9_.]`;
 /// values are bound positionally — never interpolated into SQL.
@@ -8297,34 +8479,19 @@ pub fn db_insert_fields<E: Send + From<String> + crate::FromIpeError + 'static>(
             Ok(v) => v,
             Err(e) => return IpeResult::Err(build_refusal("db.insertFields", &e)),
         };
-        if DB_USES_RETURNING_ID {
-            // Same rationale as `db_insert_row`: Postgres has no
-            // LastInsertId, so recover the generated key via `RETURNING id`
-            // instead of unconditionally calling `db_last_insert_id` (which
-            // is a stub returning a fabricated `0` on the Postgres config
-            // template — see `config_postgres.rs`).
-            let sql = db_format_sql(format!("{base_sql} RETURNING id"));
-            let mut q = sqlx::query(super::sql_text::assembled(sql));
-            for p in args {
-                q = bind_sql_param(q, p);
-            }
-            match fetch_one_routed(&conn, q).await {
-                Ok(r) => match extract_returning_id(&r) {
-                    Ok(id) => ok_res(id),
-                    Err(msg) => IpeResult::Err(format!("db.insertFields: {msg}").into()),
-                },
-                Err(e) => IpeResult::Err(ipe_err(KERNEL_ENGINE, &e)),
-            }
-        } else {
-            let sql = db_format_sql(base_sql);
-            let mut q = sqlx::query(super::sql_text::assembled(sql));
-            for p in args {
-                q = bind_sql_param(q, p);
-            }
-            match exec_routed(&conn, q).await {
-                Ok(res) => ok_res(db_last_insert_id(&res)),
-                Err(e) => IpeResult::Err(ipe_err(KERNEL_ENGINE, &e)),
-            }
+        let sql = db_format_sql(with_inserted_key(base_sql));
+        let mut q = sqlx::query(super::sql_text::assembled(sql));
+        for p in args {
+            q = bind_sql_param(q, p);
+        }
+        match fetch_one_routed(&conn, q).await {
+            Ok(r) => match extract_returning_id(&r) {
+                Ok(id) => ok_res(id),
+                Err(msg) => IpeResult::Err(
+                    format!("db.insertFields: {msg}; {RAW_INSERT_KEY_REMEDY}").into(),
+                ),
+            },
+            Err(e) => IpeResult::Err(ipe_err(KERNEL_ENGINE, &e)),
         }
     })
 }
@@ -9907,7 +10074,7 @@ mod tests {
                     shown: DefaultPath::Absolute,
                 }
             );
-            let long = format!("/{}", "a".repeat(SQLITE_FILE_NAME_MAX));
+            let long = format!("/{}", "a".repeat(crate::path_core::LOCAL_FILE_NAME_MAX));
             for cwd in [
                 None,
                 Some("/a:b"),
@@ -10414,7 +10581,18 @@ mod tests {
             ".fetch_optional(",
             ".fetch_all(",
         ];
-        for rel in ["auth.rs", "web/store.rs"] {
+        let held_checkout = db
+            .split_once("pub(crate) async fn checkout(&self)")
+            .and_then(|(_, rest)| rest.split_once("\n    }\n"))
+            .map(|(body, _)| body);
+        assert!(
+            held_checkout.is_some_and(|body| body.contains("checkout(&self.0).await")),
+            "a held pool checks out through the shielded checkout"
+        );
+        for (rel, route) in [
+            ("auth.rs", "crate::db::checkout("),
+            ("web/store.rs", "pool.checkout().await"),
+        ] {
             let production = read(rel);
             let inline: Vec<&str> = production
                 .lines()
@@ -10431,10 +10609,7 @@ mod tests {
                 inline.is_empty(),
                 "{rel} runs a statement on its pool itself: {inline:?}"
             );
-            assert!(
-                production.contains("crate::db::checkout("),
-                "{rel} reaches its pool"
-            );
+            assert!(production.contains(route), "{rel} reaches its pool");
         }
     }
 
@@ -10860,6 +11035,15 @@ mod tests {
     /// key is column-to-column (no value), so the statement carries no bind. This
     /// pins the exact emitted text so a regression in the projection / FROM shape
     /// is a test failure, not a silent SQL change.
+    /// `sql`, written with `?` placeholders, as the kernel engine spells it.
+    ///
+    /// The statement builders pass their text through the engine overlay's
+    /// `db_format_sql`, so a golden placeholder is that engine's: `?` on
+    /// SQLite, `$1, $2, …` on PostgreSQL.
+    fn in_kernel_dialect(sql: &str) -> String {
+        db_format_sql(sql.to_owned())
+    }
+
     #[test]
     fn join_statement_inner_is_exact_parameterized_sql() {
         let left = JoinSide::parse(
@@ -10917,13 +11101,15 @@ mod tests {
         let sql = build_join_statement(&left, &right, &frag.sql).expect("statement builds");
         assert_eq!(
             sql,
-            "SELECT a0.id AS a0__id, a0.author_id AS a0__author_id, \
-             a1.id AS a1__id, a1.name AS a1__name \
-             FROM books AS a0, authors AS a1 \
-             WHERE ((a0.author_id = a1.id) AND (a1.active = ?))"
+            in_kernel_dialect(
+                "SELECT a0.id AS a0__id, a0.author_id AS a0__author_id, \
+                 a1.id AS a1__id, a1.name AS a1__name \
+                 FROM books AS a0, authors AS a1 \
+                 WHERE ((a0.author_id = a1.id) AND (a1.active = ?))"
+            )
         );
         assert!(
-            sql.contains('?') && !sql.contains(" 1)"),
+            sql.contains(&in_kernel_dialect("?")) && !sql.contains(" 1)"),
             "the filter value is a placeholder, not interpolated text"
         );
     }
@@ -11040,12 +11226,14 @@ mod tests {
         assert_eq!(literal_count, 0, "no literal positions");
         assert_eq!(
             sql,
-            "SELECT a1.name AS p0 \
-             FROM books AS a0, authors AS a1 \
-             WHERE ((a1.id = a0.author_id) AND (a1.active = ?))"
+            in_kernel_dialect(
+                "SELECT a1.name AS p0 \
+                 FROM books AS a0, authors AS a1 \
+                 WHERE ((a1.id = a0.author_id) AND (a1.active = ?))"
+            )
         );
         assert!(
-            sql.contains('?') && !sql.contains(" 1)"),
+            sql.contains(&in_kernel_dialect("?")) && !sql.contains(" 1)"),
             "the filter value is a placeholder, not interpolated text"
         );
     }
@@ -11419,7 +11607,8 @@ mod tests {
     /// A corpus of identifiers that MUST be rejected at the SQL-interpolation
     /// boundary. Each is a distinct injection or malformation class: quote,
     /// statement terminator, whitespace, comment, backtick, parenthesis, star,
-    /// empty, leading-digit-with-punctuation, and a non-ASCII homoglyph. If any
+    /// empty, leading-digit-with-punctuation, a non-ASCII homoglyph, a numeric
+    /// literal, and a value keyword in any case or as a dotted segment. If any
     /// of these ever reaches interpolation the boundary is broken.
     const HOSTILE_IDENTS: &[&str] = &[
         "a'b",
@@ -11433,7 +11622,38 @@ mod tests {
         "",
         "1; --",
         "café",
+        "1",
+        "1e5",
+        "9col",
+        "user",
+        "USER",
+        "Current_Date",
+        "null",
+        "a.user",
     ];
+
+    /// Every value keyword is refused in either case and as any dotted
+    /// segment, and a name one step past a refused one is still a name.
+    #[test]
+    fn literal_and_value_keyword_segments_are_refused() {
+        for keyword in SQL_VALUE_KEYWORDS {
+            let upper = keyword.to_ascii_uppercase();
+            let qualified = format!("t.{keyword}");
+            for name in [keyword, upper.as_str()] {
+                assert!(SqlIdent::parse_plain(name).is_none(), "plain {name:?}");
+                assert!(SqlIdent::parse_dotted(name).is_none(), "dotted {name:?}");
+            }
+            assert!(
+                SqlIdent::parse_dotted(&qualified).is_none(),
+                "dotted {qualified:?}"
+            );
+        }
+        for name in ["user_id", "col1", "_x", "users", "nullable", "a_1e5"] {
+            assert!(SqlIdent::parse_plain(name).is_some(), "plain {name:?}");
+            assert!(SqlIdent::parse_dotted(name).is_some(), "dotted {name:?}");
+        }
+        assert!(SqlIdent::parse_dotted("t.user_id").is_some());
+    }
 
     /// SSOT proof (unit level): the single `SqlIdent` parser is the ONLY
     /// identifier policy, and `valid_sql_ident` is exactly its dotted mode — not
@@ -12530,12 +12750,14 @@ mod tests {
         assert_eq!(literal_count, 1, "one literal position");
         assert_eq!(
             sql,
-            "SELECT ? AS p0, a1.name AS p1 \
-             FROM books AS a0, authors AS a1 WHERE (a1.id = a0.author_id)"
+            in_kernel_dialect(
+                "SELECT ? AS p0, a1.name AS p1 \
+                 FROM books AS a0, authors AS a1 WHERE (a1.id = a0.author_id)"
+            )
         );
         assert!(
-            sql.starts_with("SELECT ? AS p0"),
-            "the literal position is a `?` placeholder, not a column reference"
+            sql.starts_with(&in_kernel_dialect("SELECT ? AS p0")),
+            "the literal position is a placeholder, not a column reference"
         );
     }
 
@@ -12568,8 +12790,10 @@ mod tests {
         );
         assert_eq!(
             sql,
-            "SELECT COALESCE(a1.name, ?) AS p0 \
-             FROM books AS a0, authors AS a1 WHERE (a1.id = a0.author_id)"
+            in_kernel_dialect(
+                "SELECT COALESCE(a1.name, ?) AS p0 \
+                 FROM books AS a0, authors AS a1 WHERE (a1.id = a0.author_id)"
+            )
         );
     }
 
@@ -12675,8 +12899,10 @@ mod tests {
         );
         assert_eq!(
             sql,
-            "SELECT (a0.quantity + ?) AS p0 \
-             FROM books AS a0, authors AS a1 WHERE (a1.id = a0.author_id)"
+            in_kernel_dialect(
+                "SELECT (a0.quantity + ?) AS p0 \
+                 FROM books AS a0, authors AS a1 WHERE (a1.id = a0.author_id)"
+            )
         );
     }
 
@@ -12736,8 +12962,10 @@ mod tests {
         assert_eq!(literal_count, 1, "one literal position");
         assert_eq!(
             sql,
-            "SELECT (a0.price * ?) AS p0 \
-             FROM books AS a0, authors AS a1 WHERE (a1.id = a0.author_id)"
+            in_kernel_dialect(
+                "SELECT (a0.price * ?) AS p0 \
+                 FROM books AS a0, authors AS a1 WHERE (a1.id = a0.author_id)"
+            )
         );
     }
 
@@ -12932,15 +13160,83 @@ mod tests {
         }
     }
 
+    /// Each linked driver's engine is its compile-time `StaticEngine::ENGINE`.
     #[test]
-    fn engine_for_build_resolves_the_linked_driver() {
-        assert_eq!(DbEngine::for_driver::<DbDatabase>(), Ok(DbEngine::Sqlite));
-        assert_eq!(
-            DbEngine::for_driver::<sqlx::Postgres>(),
-            Ok(DbEngine::Postgres)
-        );
-        assert_eq!(DbEngine::from_driver_name("MySQL"), None);
-        assert_eq!(DbEngine::from_driver_name(""), None);
+    fn static_engine_names_each_linked_driver() {
+        assert_eq!(<sqlx::Sqlite as StaticEngine>::ENGINE, DbEngine::Sqlite);
+        assert_eq!(<sqlx::Postgres as StaticEngine>::ENGINE, DbEngine::Postgres);
+        assert_eq!(KERNEL_ENGINE, <DbDatabase as StaticEngine>::ENGINE);
+    }
+
+    /// The engine `dsn_parse` gives `url`, or `None` when it refuses it.
+    fn dsn_engine(url: &str) -> Option<DbEngine> {
+        match crate::dsn::dsn_parse::<String>(url.to_owned()) {
+            crate::IpeResult::Ok(dsn) => Some(dsn.driver().engine()),
+            crate::IpeResult::Err(_) => None,
+        }
+    }
+
+    /// A URL the scheme table row `scheme` reads, which both parsers admit.
+    fn sample_url(scheme: &str) -> String {
+        match crate::dsn::DsnDriver::of_scheme(scheme) {
+            Some(crate::dsn::DsnDriver::Postgres) => format!("{scheme}://127.0.0.1/app"),
+            Some(crate::dsn::DsnDriver::Sqlite) | None => format!("{scheme}::memory:"),
+        }
+    }
+
+    /// Every scheme row parses through `dsn_parse` and `DbUrl::parse` to one
+    /// engine, and a scheme the table lacks is refused by both.
+    #[test]
+    fn scheme_table_is_the_one_decoder() {
+        for (scheme, driver) in crate::dsn::DB_URL_SCHEMES {
+            let url = sample_url(scheme);
+            assert_eq!(dsn_engine(&url), Some(driver.engine()), "{url:?}");
+            assert_eq!(
+                DbUrl::parse(&url).as_ref().map(DbUrl::engine).ok(),
+                Some(driver.engine()),
+                "{url:?}"
+            );
+        }
+        for url in [
+            "POSTGRES://h/d",
+            "SQLite:x",
+            "mysql://h/d",
+            "postgres+tls://h/d",
+        ] {
+            assert_eq!(dsn_engine(url), None, "dsn_parse admitted {url:?}");
+            assert_eq!(
+                DbUrl::parse(url).err(),
+                Some(DbConnectError::UnsupportedScheme),
+                "{url:?}"
+            );
+        }
+    }
+
+    /// `DsnDriver::engine` equals the engine `DbUrl::parse` gives each of the
+    /// driver's schemes, for every driver.
+    #[test]
+    fn dsn_driver_engine_is_exhaustive() {
+        for driver in [
+            crate::dsn::DsnDriver::Postgres,
+            crate::dsn::DsnDriver::Sqlite,
+        ] {
+            let schemes: Vec<&str> = crate::dsn::DB_URL_SCHEMES
+                .iter()
+                .filter(|(_, row)| *row == driver)
+                .map(|(scheme, _)| *scheme)
+                .collect();
+            assert!(!schemes.is_empty(), "{driver:?} has no scheme row");
+            for scheme in schemes {
+                assert_eq!(
+                    DbUrl::parse(&sample_url(scheme))
+                        .as_ref()
+                        .map(DbUrl::engine)
+                        .ok(),
+                    Some(driver.engine()),
+                    "{scheme}"
+                );
+            }
+        }
     }
 
     /// A floor refusal still names the required floor.
@@ -13024,7 +13320,7 @@ mod tests {
         }
     }
 
-    /// The registry refuses one pool past its ceiling; a closed pool frees its slot.
+    /// The registry refuses one pool of a role past its ceiling; a closed pool frees its slot.
     #[tokio::test]
     async fn the_owned_pool_registry_refuses_one_past_its_ceiling() {
         let pools = OwnedPools::new();
@@ -13039,16 +13335,19 @@ mod tests {
             Box::new(FakePool(flag))
         };
         assert!(pools.register(PoolRole::Cached, fake(0), 2).is_ok());
-        assert!(pools.register(PoolRole::SessionStore, fake(1), 2).is_ok());
+        assert!(pools.register(PoolRole::Cached, fake(1), 2).is_ok());
         assert_eq!(
-            pools.register(PoolRole::TelemetrySpill, fake(2), 2),
-            Err(OwnedPoolRefusal::Full { ceiling: 2 })
+            pools.register(PoolRole::Cached, fake(2), 2),
+            Err(OwnedPoolRefusal::Full {
+                role: PoolRole::Cached,
+                ceiling: 2
+            })
         );
         if let Some(first) = flags.first() {
             first.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         assert!(
-            pools.register(PoolRole::TelemetrySpill, fake(2), 2).is_ok(),
+            pools.register(PoolRole::Cached, fake(2), 2).is_ok(),
             "a closed pool no longer counts"
         );
         pools.close_all(std::time::Duration::from_secs(1)).await;
@@ -13057,6 +13356,81 @@ mod tests {
                 .iter()
                 .all(|flag| flag.load(std::sync::atomic::Ordering::SeqCst)),
             "close_all closes every registered pool"
+        );
+    }
+
+    /// One role at its ceiling never crowds another role out.
+    #[test]
+    fn owned_pool_ceilings_count_per_role() {
+        let pools = OwnedPools::new();
+        let open = || -> Box<dyn OwnedPool> {
+            Box::new(FakePool(std::sync::Arc::new(
+                std::sync::atomic::AtomicBool::new(false),
+            )))
+        };
+        assert!(pools.register(PoolRole::External, open(), 1).is_ok());
+        assert_eq!(
+            pools.register(PoolRole::External, open(), 1),
+            Err(OwnedPoolRefusal::Full {
+                role: PoolRole::External,
+                ceiling: 1
+            })
+        );
+        assert!(pools.register(PoolRole::Cached, open(), 1).is_ok());
+        assert!(pools.register(PoolRole::SessionStore, open(), 1).is_ok());
+        assert!(pools.register(PoolRole::TelemetrySpill, open(), 1).is_ok());
+    }
+
+    /// A pool registering after the stop closed the registry is refused, so it
+    /// never outlives the stop unclosed; the refusal reads as unavailable.
+    #[tokio::test]
+    async fn a_registry_past_its_stop_refuses_a_late_pool() {
+        let pools = OwnedPools::new();
+        let open = || -> Box<dyn OwnedPool> {
+            Box::new(FakePool(std::sync::Arc::new(
+                std::sync::atomic::AtomicBool::new(false),
+            )))
+        };
+        assert!(pools.register(PoolRole::External, open(), 4).is_ok());
+        pools.close_all(std::time::Duration::from_secs(1)).await;
+        for role in [
+            PoolRole::Cached,
+            PoolRole::External,
+            PoolRole::SessionStore,
+            PoolRole::TelemetrySpill,
+        ] {
+            assert_eq!(
+                pools.register(role, open(), 4),
+                Err(OwnedPoolRefusal::Stopped),
+                "{role:?}"
+            );
+        }
+        let late = DbConnectError::Unowned(OwnedPoolRefusal::Stopped);
+        let refused: IpeError = connect_refusal("", DbEngine::Sqlite, &late);
+        assert!(
+            matches!(&refused, IpeError::Error(IpeErrorKind::Unavailable, _)),
+            "{refused:?}"
+        );
+    }
+
+    /// A pool the shutdown could not own is a limit refusal naming the ceiling, or unavailable.
+    #[test]
+    fn an_unowned_refusal_is_a_limit_or_unavailable_error() {
+        let full = DbConnectError::Unowned(OwnedPoolRefusal::Full {
+            role: PoolRole::Cached,
+            ceiling: 1,
+        });
+        let refused: IpeError = connect_refusal("", DbEngine::Sqlite, &full);
+        assert!(
+            matches!(&refused, IpeError::Error(IpeErrorKind::LimitExceeded, info)
+                if info.message.contains(crate::system::DB_POOLS_CEILING.name())),
+            "{refused:?}"
+        );
+        let poisoned = DbConnectError::Unowned(OwnedPoolRefusal::Unavailable);
+        let refused: IpeError = connect_refusal("", DbEngine::Sqlite, &poisoned);
+        assert!(
+            matches!(&refused, IpeError::Error(IpeErrorKind::Unavailable, _)),
+            "{refused:?}"
         );
     }
 
@@ -13260,7 +13634,9 @@ mod tests {
                 .execute(&pool)
                 .await
                 .expect("seed ledger");
-            ExternalConnection::Sqlite(pool)
+            let held = HeldPool::own_in(crate::db::PoolRole::External, pool, &OwnedPools::new(), 1)
+                .expect("hold the pool");
+            ExternalConnection::Sqlite(held)
         }
 
         /// The external read path decodes seeded rows through the SAME `Decoder<E,A>`
@@ -13942,14 +14318,8 @@ mod tests {
             }
         }
 
-        /// Tier-1 regression for the `db_insert_row`/`db_insert_fields`
-        /// fabricated-`id = 0` fix (Class 7 §4b). `DB_USES_RETURNING_ID` is
-        /// `false` on the standalone sqlite build, so `extract_returning_id` is
-        /// called directly here — bypassing the `if DB_USES_RETURNING_ID` gate —
-        /// against a REAL SQLite `RETURNING id` row with a non-integer (`TEXT`)
-        /// PK. This exercises the exact decode-miss path without needing a live
-        /// Postgres (`DB_USES_RETURNING_ID = true` is only reachable once the §3
-        /// Postgres driver template is selected by a real project build).
+        /// A returned key that is not an integer is `Err`, never a fabricated
+        /// `0`: a real SQLite row whose `ipe_inserted_key` is a `TEXT` primary key.
         #[tokio::test]
         async fn extract_returning_id_errs_on_non_integer_pk() {
             let pool = crate::test_db::memory().await;
@@ -13959,7 +14329,9 @@ mod tests {
                 .expect("create table");
             let row = fetch_one_routed(
                 &pool,
-                sqlx::query("INSERT INTO t (id) VALUES ('non-integer-pk') RETURNING id"),
+                sqlx::query(
+                    "INSERT INTO t (id) VALUES ('non-integer-pk') RETURNING id AS ipe_inserted_key",
+                ),
             )
             .await
             .expect("insert should succeed");
@@ -13967,6 +14339,19 @@ mod tests {
                 extract_returning_id(&row).is_err(),
                 "a non-integer id column must surface Err, never a fabricated 0"
             );
+        }
+
+        /// The non-integer-key refusal names no remedy of its own: the raw
+        /// insert kernels add `Db.insertFieldsReturning`, and `Auth.register`,
+        /// whose caller cannot use that kernel, shares the refusal without it.
+        #[test]
+        fn inserted_key_refusal_names_no_caller_remedy() {
+            let refusal = InsertedKeyNotInteger.to_string();
+            assert!(
+                !refusal.contains("Db.") && !refusal.contains("use "),
+                "{refusal}"
+            );
+            assert!(RAW_INSERT_KEY_REMEDY.contains("Db.insertFieldsReturning"));
         }
 
         #[tokio::test]
@@ -13978,11 +14363,76 @@ mod tests {
                 .expect("create table");
             let row = fetch_one_routed(
                 &pool,
-                sqlx::query("INSERT INTO t (id) VALUES (42) RETURNING id"),
+                sqlx::query(crate::sql_text::assembled(with_inserted_key(
+                    "INSERT INTO t (id) VALUES (42)".to_owned(),
+                ))),
             )
             .await
             .expect("insert should succeed");
             assert_eq!(extract_returning_id(&row), Ok(42));
+        }
+
+        /// The key of an insert into a rowid table, then into a `WITHOUT ROWID`
+        /// table: the first is the new row's key, the second is `Err` and writes
+        /// nothing, never the first insert's key.
+        #[tokio::test]
+        async fn an_insert_into_a_table_without_rowid_has_no_key() {
+            let db = fresh_db().await;
+            sqlx::query("CREATE TABLE tags (name TEXT PRIMARY KEY, note TEXT) WITHOUT ROWID")
+                .execute(&db)
+                .await
+                .expect("create tags");
+            let todo = HashMap::from([("title".to_owned(), "kept".to_owned())]);
+            let first: IpeResult<String, i64> =
+                db_insert_row(db.clone(), "todos".into(), todo).await;
+            let stored: Result<i64, _> =
+                sqlx::query_scalar("SELECT id FROM todos WHERE title = 'kept'")
+                    .fetch_one(&db)
+                    .await;
+            assert!(
+                matches!((&first, &stored), (IpeResult::Ok(key), Ok(id)) if key == id),
+                "{first:?} {stored:?}"
+            );
+            let tag = HashMap::from([("name".to_owned(), "red".to_owned())]);
+            let second: IpeResult<String, i64> =
+                db_insert_row(db.clone(), "tags".into(), tag).await;
+            assert!(matches!(second, IpeResult::Err(_)), "{second:?}");
+            let fields = vec![("name".to_owned(), Some(SqlParam::Text("blue".to_owned())))];
+            let third: IpeResult<String, i64> =
+                db_insert_fields(db.clone(), "tags".into(), fields).await;
+            assert!(matches!(third, IpeResult::Err(_)), "{third:?}");
+            let tags: Result<i64, _> = sqlx::query_scalar("SELECT COUNT(*) FROM tags")
+                .fetch_one(&db)
+                .await;
+            assert!(
+                matches!(tags, Ok(0)),
+                "a refused insert writes no row: {tags:?}"
+            );
+        }
+
+        /// An insert the engine ignores returns no row, so its key is `Err`,
+        /// never the key of the insert before it.
+        #[tokio::test]
+        async fn an_ignored_insert_has_no_key() {
+            let pool = crate::test_db::memory().await;
+            sqlx::query("CREATE TABLE t (id INTEGER PRIMARY KEY, k TEXT UNIQUE)")
+                .execute(&pool)
+                .await
+                .expect("create table");
+            let insert =
+                || with_inserted_key("INSERT OR IGNORE INTO t (k) VALUES ('a')".to_owned());
+            let first =
+                fetch_one_routed(&pool, sqlx::query(crate::sql_text::assembled(insert()))).await;
+            assert!(
+                matches!(first.as_ref().map(extract_returning_id), Ok(Ok(1))),
+                "{first:?}"
+            );
+            let ignored =
+                fetch_one_routed(&pool, sqlx::query(crate::sql_text::assembled(insert()))).await;
+            assert!(
+                matches!(ignored, Err(sqlx::Error::RowNotFound)),
+                "{ignored:?}"
+            );
         }
 
         #[tokio::test]
@@ -16104,8 +16554,17 @@ mod tests {
         /// cell as `Just("")`.
         #[tokio::test]
         async fn external_raw_reads_keep_null_apart_from_empty_text() {
-            let pool = null_cells_pool().await;
-            let conn = || ExternalConnection::Sqlite(pool.clone());
+            let owned = HeldPool::own_in(
+                crate::db::PoolRole::External,
+                null_cells_pool().await,
+                &OwnedPools::new(),
+                1,
+            );
+            assert!(owned.is_ok(), "an empty registry holds the pool");
+            let Ok(held) = owned else {
+                return;
+            };
+            let conn = || ExternalConnection::Sqlite(held.clone());
             let key = sql_eq(sql_column("k".to_string()), sql_param("a".to_string()));
             let found: IpeResult<String, Vec<RowCells>> =
                 db_conn_find_where(conn(), "l".into(), key).await;
@@ -16200,9 +16659,19 @@ mod tests {
                 IpeResult::Err("Unexpected: db: column decode error at index 0".to_string())
             );
 
+            let owned = HeldPool::own_in(
+                crate::db::PoolRole::External,
+                pool.clone(),
+                &OwnedPools::new(),
+                1,
+            );
+            assert!(owned.is_ok(), "an empty registry holds the pool");
+            let Ok(held) = owned else {
+                return;
+            };
             let external = |sql: &str| {
                 db_conn_query_decode_params::<String, IpeMaybe<f64>>(
-                    ExternalConnection::Sqlite(pool.clone()),
+                    ExternalConnection::Sqlite(held.clone()),
                     sql.to_string(),
                     vec![],
                     db_decode_nullable(db_decode_float("x".to_string())),
@@ -18103,6 +18572,95 @@ mod tests {
             let _ = std::fs::remove_file(&path);
         }
 
+        /// A cache key for the admission tests.
+        fn cache_key(name: &str) -> PoolKey {
+            PoolKey::Operator(name.to_owned())
+        }
+
+        /// A key past the cache's ceiling is refused and closed; neither the cache nor the registry grows.
+        #[tokio::test]
+        async fn a_pool_past_the_cache_ceiling_is_refused_and_closed() {
+            let registry = OwnedPools::new();
+            let mut cache = HashMap::new();
+            let first = crate::test_db::memory().await;
+            let admitted = admit_cached(&mut cache, cache_key("a"), first, 1, &registry);
+            assert!(matches!(&admitted, Admission::Admitted(_)), "{admitted:?}");
+            let second = crate::test_db::memory().await;
+            let admission = admit_cached(&mut cache, cache_key("b"), second, 1, &registry);
+            assert!(
+                matches!(
+                    &admission,
+                    Admission::Refused {
+                        refused: OwnedPoolRefusal::Full {
+                            role: PoolRole::Cached,
+                            ceiling: 1
+                        },
+                        ..
+                    }
+                ),
+                "{admission:?}"
+            );
+            let Admission::Refused { refused, fresh } = admission else {
+                return;
+            };
+            let unowned = refuse_unowned(fresh.clone(), refused).await;
+            assert_eq!(unowned, DbConnectError::Unowned(refused));
+            assert!(fresh.is_closed(), "the refused pool is closed");
+            assert_eq!(cache.len(), 1);
+            assert_eq!(registry.open_in(PoolRole::Cached), 1);
+        }
+
+        /// A cached pool `Db.close` closed holds no slot.
+        #[tokio::test]
+        async fn a_closed_cached_pool_frees_its_slot() {
+            let registry = OwnedPools::new();
+            let mut cache = HashMap::new();
+            let first = crate::test_db::memory().await;
+            let admitted = admit_cached(&mut cache, cache_key("a"), first.clone(), 1, &registry);
+            assert!(matches!(&admitted, Admission::Admitted(_)), "{admitted:?}");
+            first.close().await;
+            let second = crate::test_db::memory().await;
+            let admission = admit_cached(&mut cache, cache_key("b"), second, 1, &registry);
+            assert!(
+                matches!(&admission, Admission::Admitted(_)),
+                "{admission:?}"
+            );
+            assert!(!cache.contains_key(&cache_key("a")));
+            assert_eq!(registry.open_in(PoolRole::Cached), 1);
+        }
+
+        /// A pool the registry refuses is never cached, so no cached pool escapes the shutdown.
+        #[tokio::test]
+        async fn a_cached_pool_is_owned_before_it_is_returned() {
+            let registry = OwnedPools::new();
+            let other = crate::test_db::memory().await;
+            assert!(
+                registry
+                    .register(PoolRole::Cached, Box::new(other.clone()), 1)
+                    .is_ok()
+            );
+            let mut cache = HashMap::new();
+            let fresh = crate::test_db::memory().await;
+            let admission = admit_cached(&mut cache, cache_key("a"), fresh, 1, &registry);
+            assert!(
+                matches!(
+                    &admission,
+                    Admission::Refused {
+                        refused: OwnedPoolRefusal::Full {
+                            role: PoolRole::Cached,
+                            ceiling: 1
+                        },
+                        ..
+                    }
+                ),
+                "{admission:?}"
+            );
+            assert!(
+                cache.is_empty(),
+                "a pool the registry refused is never cached"
+            );
+        }
+
         /// A checked-out connection never holds the close past its deadline.
         #[tokio::test]
         async fn a_checked_out_connection_never_holds_the_close_past_its_deadline() {
@@ -18203,7 +18761,7 @@ mod tests {
         fn seal_name(
             text: &str,
             regime: crate::path_core::Regime,
-        ) -> Result<String, DbLocationRefusal> {
+        ) -> Result<String, crate::path_core::LocalFileRefusal> {
             SqliteFileName::parse_under(text, regime).map(|name| name.as_str().to_owned())
         }
 
@@ -18268,7 +18826,7 @@ mod tests {
                 ] {
                     assert_eq!(
                         seal_name(text, regime),
-                        Err(DbLocationRefusal::Colon),
+                        Err(crate::path_core::LocalFileRefusal::Colon),
                         "{text:?} under {regime:?}"
                     );
                 }
@@ -18276,14 +18834,15 @@ mod tests {
             }
             assert_eq!(
                 seal_name("C:x.db", crate::path_core::Regime::Windows),
-                Err(DbLocationRefusal::Colon),
+                Err(crate::path_core::LocalFileRefusal::Colon),
                 "a drive-relative path is refused"
             );
             assert_eq!(
                 seal_name("C:\\data\\x.db", crate::path_core::Regime::Windows),
                 Ok("C:\\data\\x.db".to_owned())
             );
-            let refused = DbLocationRefusal::Colon.into_error();
+            let refused =
+                DbLocationRefusal::from(crate::path_core::LocalFileRefusal::Colon).into_error();
             assert!(matches!(
                 refused,
                 IpeError::Error(IpeErrorKind::InvalidInput, _)
@@ -18312,7 +18871,7 @@ mod tests {
             for text in ["", ".", "..", "/", "dir/", "dir/.", "dir/.."] {
                 assert_eq!(
                     seal_name(text, unix),
-                    Err(DbLocationRefusal::NoFileName),
+                    Err(crate::path_core::LocalFileRefusal::NoFileName),
                     "{text:?}"
                 );
             }
@@ -18335,28 +18894,28 @@ mod tests {
             );
         }
 
-        /// The anchored name may hold [`SQLITE_FILE_NAME_MAX`] bytes and no more.
+        /// The anchored name may hold [`crate::path_core::LOCAL_FILE_NAME_MAX`] bytes and no more.
         #[test]
         fn a_file_name_past_the_ceiling_is_refused() {
             let unix = crate::path_core::Regime::Unix;
-            let at_ceiling = "a".repeat(SQLITE_FILE_NAME_MAX - 2);
+            let at_ceiling = "a".repeat(crate::path_core::LOCAL_FILE_NAME_MAX - 2);
             let sealed = seal_name(&at_ceiling, unix);
             assert!(
                 sealed
                     .as_ref()
-                    .is_ok_and(|name| name.len() == SQLITE_FILE_NAME_MAX),
+                    .is_ok_and(|name| name.len() == crate::path_core::LOCAL_FILE_NAME_MAX),
                 "{sealed:?}"
             );
-            let past = "a".repeat(SQLITE_FILE_NAME_MAX - 1);
+            let past = "a".repeat(crate::path_core::LOCAL_FILE_NAME_MAX - 1);
             assert_eq!(
                 seal_name(&past, unix),
-                Err(DbLocationRefusal::TooLong {
-                    len: SQLITE_FILE_NAME_MAX + 1
+                Err(crate::path_core::LocalFileRefusal::TooLong {
+                    len: crate::path_core::LOCAL_FILE_NAME_MAX + 1
                 })
             );
-            let refused = DbLocationRefusal::TooLong {
-                len: SQLITE_FILE_NAME_MAX + 1,
-            }
+            let refused = DbLocationRefusal::from(crate::path_core::LocalFileRefusal::TooLong {
+                len: crate::path_core::LOCAL_FILE_NAME_MAX + 1,
+            })
             .into_error();
             assert!(matches!(
                 refused,
@@ -18383,7 +18942,7 @@ mod tests {
                 ] {
                     assert_eq!(
                         seal_name(text, regime),
-                        Err(DbLocationRefusal::NetworkPath),
+                        Err(crate::path_core::LocalFileRefusal::NetworkPath),
                         "{text:?} under {regime:?}"
                     );
                 }
@@ -18396,6 +18955,33 @@ mod tests {
                     Ok("/??x/s/x.db".to_owned())
                 );
             }
+        }
+
+        /// A configured file name keeps its location refusal up to the connect
+        /// error, never collapsed into an unparsed URL.
+        #[test]
+        fn a_configured_sqlite_path_keeps_its_location_refusal() {
+            use crate::path_core::LocalFileRefusal;
+            for (text, cause) in [
+                ("a:b.db", LocalFileRefusal::Colon),
+                ("dir/", LocalFileRefusal::NoFileName),
+                ("//host/s/x.db", LocalFileRefusal::NetworkPath),
+            ] {
+                let refused = DbUrl::sqlite_path(text, FileMode::CreateIfMissing);
+                assert!(
+                    matches!(refused, Err(DbConnectError::InvalidLocation(found)) if found == cause),
+                    "{text:?}"
+                );
+            }
+            let refused: IpeError = connect_refusal(
+                "",
+                DbEngine::Sqlite,
+                &DbConnectError::InvalidLocation(LocalFileRefusal::Colon),
+            );
+            assert!(matches!(
+                refused,
+                IpeError::Error(IpeErrorKind::InvalidInput, _)
+            ));
         }
 
         /// `ReadExisting` and `WriteExisting` never create a file; `CreateIfMissing`

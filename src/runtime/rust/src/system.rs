@@ -1756,6 +1756,23 @@ pub const PROCESS_WALL_CEILING: EnvDuration = EnvDuration::new(
 )
 .at_most(24 * 60 * 60);
 
+/// The most connections one database pool holds: the ceiling
+/// [`crate::env_registry::data::DB_MAX_CONNECTIONS`] declares.
+///
+/// It bounds what arbitrary `Db.connect` calls can take from the database
+/// server's connection limit.
+pub const DB_CONNECTIONS_CEILING: EnvCeiling =
+    crate::env_registry::data::DB_MAX_CONNECTIONS.ceiling();
+
+/// The most open pools of one kind the process holds: the ceiling
+/// [`crate::env_registry::data::DB_MAX_POOLS`] declares.
+///
+/// It bounds the cached `Db` pools (one per connection target) and,
+/// separately, the live `Ipe.Db.Connection` pools; a connect that would open
+/// one more is refused with a `LimitExceeded` error, so no pool outlives the
+/// shutdown's reach and no caller can accumulate pools without end.
+pub const DB_POOLS_CEILING: EnvCeiling = crate::env_registry::data::DB_MAX_POOLS.ceiling();
+
 /// Resolves [`PROCESS_OUTPUT_CEILING`]; a malformed setting fails the spawn closed.
 fn process_output_ceiling() -> Result<u64, EnvCeilingRefusal> {
     PROCESS_OUTPUT_CEILING.read()

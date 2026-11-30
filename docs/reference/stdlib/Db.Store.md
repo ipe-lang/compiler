@@ -132,8 +132,11 @@ itself non-empty. So a bare name (`users`) and a dotted `table.column`
 reference (`users.id`) pass, while a lone `.`, a trailing dot (`users.`), a
 leading dot (`.id`), and consecutive dots (`a..b`) are rejected — a dotted
 reference is a sequence of bare names, never a structurally-malformed dot
-string. Everything else (a space, a quote, a semicolon, a parenthesis) is
-rejected before any SQL is built.
+string. Every segment is also a name to the SQL lexer: one starting with a
+digit (`1`, `1e5`) is a number, and one spelled, in any case, as a word SQL
+reads as a value (`user`, `current_date`, `null`, `default`, …) is that
+value, so both are rejected. Everything else (a space, a quote, a
+semicolon, a parenthesis) is rejected before any SQL is built.
 
 Table and column *keys* are stricter still (dot-free) and go through
 `validSqlIdentPlain`; this dotted predicate mirrors the qualified-reference
@@ -148,6 +151,8 @@ Example:
     Store.validSqlIdent "users;drop" == False
     Store.validSqlIdent "users." == False
     Store.validSqlIdent "a..b" == False
+    Store.validSqlIdent "1e5" == False
+    Store.validSqlIdent "users.user" == False
 
 ## `validSqlIdentPlain`
 
@@ -160,7 +165,14 @@ the runtime's plain mode (`SqlIdent::parse_plain`): a non-empty run of ASCII
 letters, digits, and `_`, with no `.` at all. This is the gate the runtime
 applies to a bare table or column name, so the Store validates its table name
 and every column key through this stricter predicate rather than the dotted
-`validSqlIdent`.
+`validSqlIdent`. Like it, a name starting with a digit or spelled as a SQL
+value word is rejected.
+
+Example:
+
+    Store.validSqlIdentPlain "user_id" == True
+    Store.validSqlIdentPlain "user" == False
+    Store.validSqlIdentPlain "9col" == False
 
 ## `column`
 
