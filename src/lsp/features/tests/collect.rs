@@ -1883,9 +1883,7 @@ fn prim_param_offers_no_lsp_action() {
             lsp_diag.data.is_none(),
             "a NotFixable rule's finding must carry no fix data: {lsp_diag:?}"
         );
-        let Ok(uri) = Url::from_file_path("/fake/Main.ipe") else {
-            return;
-        };
+        let uri = Url::from_file_path("/fake/Main.ipe").expect("uri");
         let actions = code_actions(
             DbView {
                 db: &db,
