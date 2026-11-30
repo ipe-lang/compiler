@@ -110,12 +110,16 @@ fn kernel_empty_home_names() -> Result<BTreeSet<String>, String> {
     Ok(names)
 }
 
-/// Whether `src` is a prose-only kernel doc source, which no build ever
-/// canonicalises and so cannot share a head with anything.
-fn is_kernel_doc_source(src: &str) -> bool {
+/// Every prose-only doc source the stdlib embeds.
+///
+/// No build ever canonicalises one, so its `type` rows cannot share a head
+/// with anything.
+fn doc_only_sources() -> Vec<&'static str> {
     ipe_stdlib::KERNEL_DOC_SOURCES
         .iter()
-        .any(|doc| doc.source == src)
+        .map(|doc| doc.source)
+        .chain(ipe_stdlib::BUILTIN_TYPE_DOCS.iter().map(|doc| doc.source))
+        .collect()
 }
 
 /// Every stdlib union whose name is a builtin type name.
@@ -133,11 +137,12 @@ fn collisions() -> Result<Vec<Collision>, String> {
         return Err(format!("no stdlib sources under {}", root.display()));
     }
     let mut found = Vec::new();
-    let mut kernel_docs_skipped = 0_usize;
+    let doc_only = doc_only_sources();
+    let mut doc_sources_skipped = 0_usize;
     for file in files {
         let src = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-        if is_kernel_doc_source(&src) {
-            kernel_docs_skipped += 1;
+        if doc_only.contains(&src.as_str()) {
+            doc_sources_skipped += 1;
             continue;
         }
         let mut interner = Interner::new();
@@ -167,11 +172,11 @@ fn collisions() -> Result<Vec<Collision>, String> {
             });
         }
     }
-    if kernel_docs_skipped != ipe_stdlib::KERNEL_DOC_SOURCES.len() {
+    if doc_sources_skipped != doc_only.len() {
         return Err(format!(
-            "the scan skipped {kernel_docs_skipped} kernel doc sources, but `ipe_stdlib` \
+            "the scan skipped {doc_sources_skipped} doc-only sources, but `ipe_stdlib` \
              embeds {}; each skipped file must be exactly one embedded doc source",
-            ipe_stdlib::KERNEL_DOC_SOURCES.len()
+            doc_only.len()
         ));
     }
     Ok(found)
