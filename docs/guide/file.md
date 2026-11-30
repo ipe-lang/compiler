@@ -1,21 +1,28 @@
 # Files
 
 `Ipe.File` reads and writes the filesystem. Two ideas shape the whole module: a
-path is a **typed, validated value** (not a raw string), and every operation is an
+path is a **typed, sealed value** (not a raw string), and every operation is an
 **effect** — a `Task Error _` the runtime performs, never a plain function that
 reaches out and touches the disk on its own.
 
 ## The mental model
 
-Three knots.
+Four knots.
 
-- **A path is parsed once, at `Path.fromString`.** `Ipe.Path.Path` is opaque; the
+- **A path is sealed once, at `Path.fromString`.** `Ipe.Path.Path` is opaque; the
   only way to build one is `Path.fromString`, which normalises the path and
-  **rejects** a `..` traversal escape or a NUL byte, returning `Result Error
-  Path`. Every `File` entry point takes a `Path`, not a `String` — so an
-  unvalidated, attacker-influenced string can never reach a syscall. The check
-  happens at construction, once; downstream code holds a value that is already
-  safe.
+  **refuses** a NUL byte or a relative path that starts with `..`, returning
+  `Result Error Path`. Every `File` entry point takes a `Path`, not a `String`, so
+  the check happens at construction, once.
+- **A sealed path is not a confined one.** `fromString` accepts an absolute path
+  such as `/etc/passwd`. A root is always an explicit argument:
+  `File.readBytesBeneath root rel cap` reads beneath `root` and refuses an
+  absolute child, a `..` element, and a symbolic link at any component
+  (and every call on a platform without a handle-relative open);
+  `Path.under root child` joins beneath `root` lexically. A path from an
+  untrusted source reaches the disk through one of these two, never through
+  `fromString` alone. The run jail is the only process-wide root, and only for a
+  native-bearing release run; the `filesystem` capability carries no path scope.
 - **File operations are `Task`s, so you sequence them.** `readFile`, `writeFile`,
   `exists`, `readDir` each return `Task Error _`. Nothing happens when you name
   one; it happens when the runtime runs the task. Chain several with a `do` block:
@@ -24,7 +31,7 @@ Three knots.
 - **Bridge a `Result` into the chain with `Task.fromResult`.**
   `Path.fromString` returns a `Result`, but the `do` block threads `Task`s. Lift
   the one into the other: `Task.fromResult (Path.fromString raw)` fails the whole
-  task on a bad path, so a later step only ever sees a validated `Path`.
+  task on a refused path, so a later step only ever sees a sealed `Path`.
 
 ## A worked example: a temp-dir scratchpad
 
@@ -39,9 +46,9 @@ main =
         -- `File.tempDir` returns the new directory's absolute path as a String.
         dir <- File.tempDir "scratchpad"
         Io.println ("scratch dir: " ++ dir)
-        -- Build validated paths under it. `toPath` lifts the `Result` from
+        -- Build sealed paths under it. `toPath` lifts the `Result` from
         -- `Path.fromString` into the task chain with `Task.fromResult`, so a
-        -- bad path fails the whole task rather than slipping through.
+        -- refused path fails the whole task.
         notePath <- toPath (dir ++ "/note.txt")
         todoPath <- toPath (dir ++ "/todo.txt")
         -- Write two files. `writeFile` overwrites; both return `Task Error ()`.
@@ -59,8 +66,9 @@ main =
 ```
 
 The `toPath` helper is the parse-don't-validate boundary. Every raw path string
-passes through it, becoming a `Path` or failing the task — so `writeFile`,
-`readFile`, and the rest never see an unvalidated string:
+passes through it, becoming a `Path` or failing the task, so `writeFile`,
+`readFile`, and the rest only see a sealed `Path`. The directory comes from
+`File.tempDir`, not from an untrusted source, so no root is needed here:
 
 ```ipe ipe:excerpt examples/shapes/script/file-scratchpad/src/Main.ipe
 toPath : String -> Task Error Path
@@ -102,13 +110,14 @@ size cannot be known in advance.
 
 ## The why
 
-The typed `Path` is [defend in depth][principles] against path traversal made
-structural. A `readFile : String -> ...` would let `"../../etc/passwd"` — assembled
-from user input three call-sites away — reach the filesystem, and every call site
-would have to remember to sanitise. Routing every path through `Path.fromString`
-means the `..`/NUL check happens once, at construction, and the type system
-guarantees no unchecked string can slip past it: there is simply no `File`
-function that accepts a `String` path.
+The typed `Path` is [parse, don't validate][principles] at the filesystem
+boundary: there is no `File` function that accepts a `String` path, so the NUL
+and relative-climb checks happen once, at construction, and no call site has to
+remember them. Confinement needs one more fact, the root, so it lives in the
+operations that take one: `readBytesBeneath` and `Path.under` each check their
+child again, independently of the seal, which is [defend in depth][principles].
+A type that claimed to confine without knowing its root would be a promise
+nothing enforces.
 
 Modelling I/O as `Task` is what keeps the rest of the language
 [pure](pure-functions.md). A function that returned the file's contents directly
@@ -178,7 +187,8 @@ a `ByteSize`: `ByteSize.zero` admits only an empty file.
 
 - **Per-symbol reference:** `ipe doc Ipe.File` and `ipe doc Ipe.Path` — every
   function with its signature. `ipe doc Ipe.File.walk` covers recursive directory
-  traversal.
+  traversal. [Filesystem paths](path.md) — sealing, `Path.under`, and naming a
+  file outside the package.
 - **Sibling guides:** [Tasks](https://github.com/ipe-lang/compiler/blob/main/docs/reference/stdlib/Task.md) — sequencing, concurrency,
   and error handling for the effects `File` returns. [Result](result.md), which
   `Path.fromString` returns and `Task.fromResult` bridges.
