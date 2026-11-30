@@ -99,11 +99,14 @@ no-op.
 
 ## Suppressing one site
 
-Silence a single occurrence with a source comment on the line, or on the line
-directly above it:
+Silence a single occurrence with a source comment on the line, or in the
+declaration's leading block: the comment lines directly above its first line,
+up to a blank line or code. The doc comment belongs to the same block, so the
+directive may sit above the doc or between the doc and the signature:
 
 ```ipe
 -- ipe-lint: allow adjacent-bools
+{-| Render two flags as one word. -}
 render : Bool -> Bool -> String
 render loud shout =
     if loud then
