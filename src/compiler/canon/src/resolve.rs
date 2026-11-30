@@ -866,7 +866,7 @@ fn canonicalise_module_refusing(
                 span: import.name.span,
                 msg: NameError::ModuleNotFound {
                     suggestions: Candidates::at(EditTarget::whole(import.name.span, &name), sugg),
-                    space,
+                    space: Box::new(space),
                     name,
                 },
             }
@@ -2038,7 +2038,7 @@ fn reject_unknown_ipe_import_with_candidates(
             span: import.name.span,
             msg: NameError::ModuleNotFound {
                 suggestions: Candidates::at(EditTarget::whole(import.name.span, &name), sugg),
-                space: ModuleSpace::Stdlib,
+                space: Box::new(ModuleSpace::Stdlib),
                 name,
             },
         });

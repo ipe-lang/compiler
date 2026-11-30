@@ -950,7 +950,7 @@ mod tests {
         };
         assert_eq!(&*name, "Ipe.Crpyto");
         assert_eq!(
-            space,
+            *space,
             ModuleSpace::Stdlib,
             "an `Ipe.` miss searched the stdlib"
         );
@@ -986,14 +986,14 @@ mod tests {
             };
             assert_eq!(&*name, import);
             assert_eq!(
-                space,
+                *space,
                 ModuleSpace::Sources {
                     file: ModuleFile::of(segments),
                     looked_in: LookedIn::Unrecorded,
                 }
             );
             assert!(
-                matches!(&space, ModuleSpace::Sources { file: got, .. } if got.as_str() == file),
+                matches!(&*space, ModuleSpace::Sources { file: got, .. } if got.as_str() == file),
                 "{space:?}"
             );
         }

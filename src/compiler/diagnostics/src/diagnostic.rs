@@ -722,11 +722,12 @@ pub enum NameError {
         found: usize,
     },
     /// A module named in an `import` is in no module space; `space` says which
-    /// one was searched and for which file. `suggestions` lists close matches
-    /// in the shared ranker's order. [IPE-N0020]
+    /// one was searched and for which file (boxed so `Diagnostic` stays under
+    /// clippy's `result_large_err` threshold). `suggestions` lists close
+    /// matches in the shared ranker's order. [IPE-N0020]
     ModuleNotFound {
         name: Box<str>,
-        space: ModuleSpace,
+        space: Box<ModuleSpace>,
         suggestions: Candidates,
     },
     /// The import graph for the project contains a cycle; `path` lists the
@@ -3200,17 +3201,13 @@ impl Diagnostic {
     #[must_use]
     pub fn with_looked_in(mut self, searched: &LookedIn) -> Self {
         if let Self::Name {
-            msg:
-                NameError::ModuleNotFound {
-                    space:
-                        ModuleSpace::Sources {
-                            looked_in: looked_in @ LookedIn::Unrecorded,
-                            ..
-                        },
-                    ..
-                },
+            msg: NameError::ModuleNotFound { space, .. },
             ..
         } = &mut self
+            && let ModuleSpace::Sources {
+                looked_in: looked_in @ LookedIn::Unrecorded,
+                ..
+            } = &mut **space
         {
             looked_in.clone_from(searched);
         }

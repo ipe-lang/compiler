@@ -741,8 +741,6 @@ fn lexical_prose(msg: &ParseError) -> String {
     }
 }
 
-/// The prose band for a naming-family diagnostic.
-#[allow(clippy::too_many_lines)] // one arm per NameError variant — mechanical dispatch
 /// The IPE-N0020 sentence: which module space was searched, and for which files.
 ///
 /// A project search names each file it looked for only when the front end
@@ -777,6 +775,8 @@ fn module_not_found_prose(name: &str, space: &ModuleSpace) -> String {
     }
 }
 
+/// The prose band for a naming-family diagnostic.
+#[allow(clippy::too_many_lines)] // one arm per NameError variant — mechanical dispatch
 fn name_prose(msg: &NameError) -> String {
     match msg {
         NameError::ValueNotFound { name, .. } => format!("I can't find `{name}` in scope."),
@@ -2110,15 +2110,10 @@ fn name_label(msg: &NameError) -> Option<String> {
         } => Some(format!(
             "`{name}` takes exactly {expected} type argument(s), but {found} were given"
         )),
-        NameError::ModuleNotFound {
-            space: ModuleSpace::Stdlib,
-            ..
-        } => Some("no such standard-library module".to_owned()),
-        NameError::ModuleNotFound {
-            name,
-            space: ModuleSpace::Sources { .. },
-            ..
-        } => Some(format!("module `{name}` was not found")),
+        NameError::ModuleNotFound { name, space, .. } => Some(match **space {
+            ModuleSpace::Stdlib => "no such standard-library module".to_owned(),
+            ModuleSpace::Sources { .. } => format!("module `{name}` was not found"),
+        }),
         NameError::ImportCycle { path } => {
             let cycle = path.join(" → ");
             Some(format!("import cycle: {cycle}"))
@@ -4622,7 +4617,7 @@ mod tests {
             span: Span::new(7, 11),
             msg: NameError::ModuleNotFound {
                 name: "Fooo".into(),
-                space: unrecorded_space(&["Fooo"]),
+                space: Box::new(unrecorded_space(&["Fooo"])),
                 suggestions: Candidates::hints(ranked("Fooo", &["Foo", "Food", "Fool"])),
             },
         };
@@ -4658,7 +4653,7 @@ mod tests {
             span: Span::DUMMY,
             msg: NameError::ModuleNotFound {
                 name: "Foo".into(),
-                space: unrecorded_space(&["Foo"]),
+                space: Box::new(unrecorded_space(&["Foo"])),
                 suggestions: Candidates::hints(ranked("Foo", &["Food", "Fool"])),
             },
         };
@@ -4690,7 +4685,7 @@ mod tests {
             span: Span::new(7, end),
             msg: NameError::ModuleNotFound {
                 name: name.into(),
-                space,
+                space: Box::new(space),
                 suggestions: Candidates::default(),
             },
         };
@@ -4770,7 +4765,7 @@ mod tests {
             span: Span::DUMMY,
             msg: NameError::ModuleNotFound {
                 name: "M".into(),
-                space,
+                space: Box::new(space),
                 suggestions: Candidates::default(),
             },
         };
@@ -4778,7 +4773,7 @@ mod tests {
             Diagnostic::Name {
                 msg: NameError::ModuleNotFound { space, .. },
                 ..
-            } => Some(space),
+            } => Some(*space),
             _ => None,
         };
         let filled = space_of(miss(unrecorded_space(&["M"])).with_looked_in(&searched));
