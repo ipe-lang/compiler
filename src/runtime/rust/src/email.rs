@@ -14,9 +14,11 @@
 //! SMTP goes through the `lettre` transport (opportunistic/required STARTTLS or
 //! implicit TLS on 465), completing the provider surface.
 //!
-//! `IPE_EMAIL_DRY_RUN=1` short-circuits every provider and returns a synthetic
-//! id — used by tests so they don't depend on third-party services.
-//! `IPE_EMAIL_ENDPOINT_<PROVIDER>` overrides per-provider URLs for fixtures.
+//! The dry-run switch and the per-provider endpoint overrides are registry
+//! keys ([`crate::env_registry::email`]): a dry run short-circuits every
+//! provider and returns a synthetic id, and an override replaces one
+//! provider's URL for fixtures. A set value its key refuses also refuses the
+//! send; it never selects a default.
 
 use super::*;
 use crate::secret::Secret;
@@ -257,9 +259,18 @@ fn email_local_id() -> Result<String, crate::entropy::EntropyError> {
     Ok(hex::encode(bytes))
 }
 
-fn email_endpoint(provider: &str, def: &str) -> String {
-    let env = format!("IPE_EMAIL_ENDPOINT_{}", provider.to_uppercase());
-    crate::system::read_env_var(&env).unwrap_or_else(|_| def.to_string())
+/// The URL a provider's send posts to: `key`'s override when set, else `default`.
+///
+/// # Errors
+///
+/// The refusal naming the variable when the override is set but not a URL of
+/// the registry's form; the send is refused, never sent to `default`.
+fn email_endpoint(
+    key: crate::env_registry::UrlKey,
+    default: impl FnOnce() -> String,
+) -> Result<String, crate::env_grammar::EnvRefusal> {
+    key.read()
+        .map(|url| url.map_or_else(default, crate::env_grammar::HttpUrl::into_string))
 }
 
 /// Email.send : EmailProvider -> EmailMessage -> Task Error String
@@ -274,8 +285,12 @@ pub fn email_send<
             Ok(local) => local,
             Err(refused) => return IpeResult::Err(format!("email.send: {refused}").into()),
         };
-        if crate::system::read_env_var("IPE_EMAIL_DRY_RUN").as_deref() == Ok("1") {
-            return IpeResult::Ok(format!("dry-run-{local}"));
+        match crate::env_registry::email::DRY_RUN.read() {
+            Ok(crate::env_grammar::EnvFlag::On) => {
+                return IpeResult::Ok(format!("dry-run-{local}"));
+            }
+            Ok(crate::env_grammar::EnvFlag::Off) => {}
+            Err(refused) => return IpeResult::Err(format!("email.send: {refused}").into()),
         }
         // `msg.from` is an `EmailAddress` — structurally valid by construction;
         // no empty-string guard needed here.
@@ -469,7 +484,12 @@ async fn send_resend<E: From<String> + FromLimitExceeded + FromDecodeFailure + F
         body.insert("attachments".into(), atts.into());
     }
     let payload = serde_json::to_vec(&serde_json::Value::Object(body)).unwrap_or_default();
-    let endpoint = email_endpoint("resend", "https://api.resend.com/emails");
+    let endpoint = match email_endpoint(crate::env_registry::email::RESEND_ENDPOINT, || {
+        crate::env_registry::email::RESEND_DEFAULT_URL.to_owned()
+    }) {
+        Ok(endpoint) => endpoint,
+        Err(refused) => return IpeResult::Err(format!("email.send/Resend: {refused}").into()),
+    };
     let resp: serde_json::Value = match email_post::<E>(
         &endpoint,
         &[
@@ -547,7 +567,12 @@ async fn send_sendgrid<E: From<String> + FromLimitExceeded + FromDecodeFailure +
         json_obj_set(&mut body, "attachments", atts.into());
     }
     let payload = serde_json::to_vec(&body).unwrap_or_default();
-    let endpoint = email_endpoint("sendgrid", "https://api.sendgrid.com/v3/mail/send");
+    let endpoint = match email_endpoint(crate::env_registry::email::SENDGRID_ENDPOINT, || {
+        crate::env_registry::email::SENDGRID_DEFAULT_URL.to_owned()
+    }) {
+        Ok(endpoint) => endpoint,
+        Err(refused) => return IpeResult::Err(format!("email.send/SendGrid: {refused}").into()),
+    };
     // SendGrid accepts with `202` and an empty body: the status is the whole answer.
     match email_post::<E>(
         &endpoint,
@@ -660,8 +685,16 @@ async fn send_ses<E: From<String> + FromLimitExceeded + FromDecodeFailure + From
     let payload = serde_json::to_vec(&body).unwrap_or_default();
 
     let host = format!("email.{}.amazonaws.com", cfg.region);
+    let endpoint = match email_endpoint(crate::env_registry::email::SES_ENDPOINT, || {
+        format!(
+            "https://{host}{}",
+            crate::env_registry::email::SES_DEFAULT_PATH
+        )
+    }) {
+        Ok(endpoint) => endpoint,
+        Err(refused) => return IpeResult::Err(format!("email.send/Ses: {refused}").into()),
+    };
     let headers = ses_sign_v4(&host, &cfg.region, &cfg.key, &secret, &payload);
-    let endpoint = email_endpoint("ses", &format!("https://{}/v2/email/outbound-emails", host));
     let header_refs: Vec<(&str, String)> = headers.iter().map(|(k, v)| (*k, v.clone())).collect();
     match email_post::<E>(&endpoint, &header_refs, payload)
         .await
@@ -1135,16 +1168,65 @@ mod tests {
         )
         .await;
         crate::system::locked_set_var("IPE_HTTP_DENY_PRIVATE", "0");
-        crate::system::locked_set_var(
-            "IPE_EMAIL_ENDPOINT_SENDGRID",
-            &format!("http://127.0.0.1:{port}/v3/mail/send"),
-        );
+        let endpoint = crate::env_registry::email::SENDGRID_ENDPOINT.name();
+        crate::system::locked_set_var(endpoint, &format!("http://127.0.0.1:{port}/v3/mail/send"));
         let sent = send_sendgrid::<IpeError>("key", &one_recipient_message(), "local").await;
-        crate::system::locked_remove_var("IPE_EMAIL_ENDPOINT_SENDGRID");
+        crate::system::locked_remove_var(endpoint);
         crate::system::locked_remove_var("IPE_HTTP_DENY_PRIVATE");
         assert!(
             matches!(&sent, IpeResult::Ok(id) if id == "sendgrid-local"),
             "an accepted SendGrid send must succeed: {sent:?}"
+        );
+    }
+
+    /// A set override outside the URL form refuses the send, naming the
+    /// variable: the send never falls back to the provider's own URL.
+    #[tokio::test]
+    async fn malformed_endpoint_override_refuses_the_send() {
+        use crate::env_registry::email::{RESEND_ENDPOINT, SENDGRID_ENDPOINT, SES_ENDPOINT};
+        let msg = one_recipient_message();
+        let ses = SesConfig {
+            region: "us-east-1".to_owned(),
+            key: "AKIAEXAMPLE".to_owned(),
+            secret: crate::secret::secret_from_string("key".to_owned()),
+        };
+        for endpoint in [RESEND_ENDPOINT, SENDGRID_ENDPOINT, SES_ENDPOINT] {
+            crate::system::locked_set_var(endpoint.name(), "api.example.com/emails");
+            let sent = if endpoint == RESEND_ENDPOINT {
+                send_resend::<String>("key", &msg, "local").await
+            } else if endpoint == SENDGRID_ENDPOINT {
+                send_sendgrid::<String>("key", &msg, "local").await
+            } else {
+                send_ses::<String>(&ses, &msg, "local").await
+            };
+            crate::system::locked_remove_var(endpoint.name());
+            assert!(
+                matches!(&sent, IpeResult::Err(message)
+                    if message.starts_with("email.send/")
+                        && message.contains(endpoint.name())
+                        && message.contains("http://")),
+                "{}: a malformed override must refuse the send: {sent:?}",
+                endpoint.name()
+            );
+        }
+    }
+
+    /// A set dry-run switch outside the flag spellings refuses the send naming
+    /// the variable, never delivering as if it were off.
+    #[tokio::test]
+    async fn malformed_dry_run_refuses_the_send() {
+        let dry_run = crate::env_registry::email::DRY_RUN.name();
+        crate::system::locked_set_var(dry_run, "yes");
+        let sent: IpeResult<String, String> = email_send(
+            EmailProvider::Resend(crate::secret::secret_from_string("key".to_owned())),
+            one_recipient_message(),
+        )
+        .await;
+        crate::system::locked_remove_var(dry_run);
+        assert!(
+            matches!(&sent, IpeResult::Err(message)
+                if message.starts_with("email.send: ") && message.contains(dry_run)),
+            "a malformed dry-run switch must refuse the send: {sent:?}"
         );
     }
 
@@ -1157,12 +1239,10 @@ mod tests {
         )
         .await;
         crate::system::locked_set_var("IPE_HTTP_DENY_PRIVATE", "0");
-        crate::system::locked_set_var(
-            "IPE_EMAIL_ENDPOINT_RESEND",
-            &format!("http://127.0.0.1:{port}/emails"),
-        );
+        let endpoint = crate::env_registry::email::RESEND_ENDPOINT.name();
+        crate::system::locked_set_var(endpoint, &format!("http://127.0.0.1:{port}/emails"));
         let sent = send_resend::<IpeError>("key", &one_recipient_message(), "local").await;
-        crate::system::locked_remove_var("IPE_EMAIL_ENDPOINT_RESEND");
+        crate::system::locked_remove_var(endpoint);
         crate::system::locked_remove_var("IPE_HTTP_DENY_PRIVATE");
         assert!(
             matches!(
@@ -1272,7 +1352,8 @@ mod tests {
 
     #[tokio::test]
     async fn dry_run_returns_synthetic_id() {
-        crate::system::locked_set_var("IPE_EMAIL_DRY_RUN", "1");
+        let dry_run = crate::env_registry::email::DRY_RUN.name();
+        crate::system::locked_set_var(dry_run, "1");
         let from_addr = EmailAddress("a@example.com".to_owned());
         let to_addr = EmailAddress("b@example.com".to_owned());
         let msg = EmailMessage {
@@ -1295,7 +1376,7 @@ mod tests {
             IpeResult::Ok(id) => assert!(id.starts_with("dry-run-")),
             IpeResult::Err(e) => panic!("dry-run failed: {}", e),
         }
-        crate::system::locked_remove_var("IPE_EMAIL_DRY_RUN");
+        crate::system::locked_remove_var(dry_run);
     }
 
     // ── Provider credential secrecy (leak-proof) tests ──────────────────────

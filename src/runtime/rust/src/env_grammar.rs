@@ -35,6 +35,8 @@ pub enum Grammar {
     HostNames,
     /// A credential: any non-empty Unicode text, never shown in a refusal.
     Secret,
+    /// An absolute `http` or `https` URL under [`HttpUrl::parse`]'s rules.
+    HttpUrl,
     /// A name no longer read; setting it is refused.
     Retired {
         /// The variable that replaced it, if any.
@@ -60,6 +62,10 @@ impl Grammar {
                 "a comma-separated list of DNS names or dot-prefixed DNS suffixes".to_owned()
             }
             Self::Secret => "a non-empty value".to_owned(),
+            Self::HttpUrl => "an absolute http:// or https:// URL naming a host and any port \
+                              in 1-65535, with no userinfo, fragment, whitespace or control \
+                              character"
+                .to_owned(),
             Self::Retired { use_instead } => use_instead.map_or_else(
                 || "unset (it is no longer read)".to_owned(),
                 |name| format!("unset (it is no longer read; use {name})"),
@@ -90,6 +96,7 @@ impl Grammar {
             Self::Ceiling(ceiling) => ceiling.parse(raw).map(drop).map_err(EnvRefusal::Ceiling),
             Self::HostNames => host_names(name, raw).map(drop),
             Self::Secret => judge(name, self, class, raw, |_| Some(())).map(drop),
+            Self::HttpUrl => judge(name, self, class, raw, HttpUrl::parse).map(drop),
             Self::Retired { use_instead } => match raw {
                 Err(std::env::VarError::NotPresent) => Ok(()),
                 Ok(_) | Err(std::env::VarError::NotUnicode(_)) => {
@@ -253,6 +260,79 @@ impl ListenPort {
     #[must_use]
     pub const fn get(self) -> u16 {
         self.0.get()
+    }
+}
+
+/// An absolute `http` or `https` URL a request is posted to.
+///
+/// Built only by [`HttpUrl::parse`]: the scheme (ASCII case-insensitive),
+/// `://`, then an authority: a non-empty host holding no userinfo (`@`),
+/// backslash or bracket, or a bracketed IPv6 literal, then any written port as
+/// digits in `1..=65535`; no fragment, whitespace or control character
+/// anywhere. The request client parses it again at use, so this is the first
+/// of two gates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpUrl(String);
+
+impl HttpUrl {
+    /// The URL `raw` spells, or `None` for any text outside the form.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return None;
+        }
+        let rest = ["https://", "http://"].iter().find_map(|scheme| {
+            raw.get(..scheme.len())
+                .filter(|head| head.eq_ignore_ascii_case(scheme))
+                .and_then(|_| raw.get(scheme.len()..))
+        })?;
+        if rest.contains('#') {
+            return None;
+        }
+        let authority = rest.split(['/', '?']).next()?;
+        let (host, port) = split_authority(authority)?;
+        let host_ok = !host.is_empty() && !host.contains(['@', '\\', '[', ']']);
+        let port_ok = port.is_none_or(|port| {
+            port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u16>().is_ok_and(|port| port != 0)
+        });
+        (host_ok && port_ok).then(|| Self(raw.to_owned()))
+    }
+
+    /// The URL's text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The URL's text, owned.
+    #[must_use]
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+/// `authority`'s host and its written port, or `None` when a bracketed host is
+/// not an IPv6 literal or text follows the host other than `:port`.
+fn split_authority(authority: &str) -> Option<(&str, Option<&str>)> {
+    let (host, after) = match authority.strip_prefix('[') {
+        Some(bracketed) => {
+            let (literal, after) = bracketed.split_once(']')?;
+            let ipv6 = literal.contains(':')
+                && literal
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.'));
+            (ipv6.then_some(literal)?, after)
+        }
+        None => authority
+            .split_once(':')
+            .map_or((authority, ""), |(host, _)| {
+                (host, authority.get(host.len()..).unwrap_or_default())
+            }),
+    };
+    match after.strip_prefix(':') {
+        Some(port) => Some((host, Some(port))),
+        None => after.is_empty().then_some((host, None)),
     }
 }
 

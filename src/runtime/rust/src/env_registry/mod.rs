@@ -7,6 +7,7 @@
 //! line and returns every refusal at once.
 
 pub mod data;
+pub mod email;
 pub mod io;
 pub mod listen;
 pub mod log;
@@ -14,7 +15,7 @@ pub mod security;
 pub mod telemetry;
 pub mod web;
 
-use crate::env_grammar::{Class, EnvFlag, EnvRefusal, Grammar, ListenPort, judge};
+use crate::env_grammar::{Class, EnvFlag, EnvRefusal, Grammar, HttpUrl, ListenPort, judge};
 
 /// Which runtime feature reads a variable; an entry whose feature is not
 /// compiled in is not judged.
@@ -30,6 +31,8 @@ pub enum Feature {
     Web,
     /// Read by CSV serialisation.
     Csv,
+    /// Read by `Email.send`.
+    Email,
     /// Read by the deny-private gate every outbound network dial passes.
     Dial,
 }
@@ -44,6 +47,7 @@ impl Feature {
             Self::Server => cfg!(feature = "server"),
             Self::Web => cfg!(feature = "web"),
             Self::Csv => cfg!(feature = "csv"),
+            Self::Email => cfg!(feature = "email"),
             Self::Dial => cfg!(any(
                 feature = "http_client",
                 feature = "websocket_client",
@@ -556,6 +560,64 @@ impl SecretKey {
     }
 }
 
+/// A variable holding an absolute `http` or `https` URL a request is posted to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UrlKey(EnvEntry);
+
+impl UrlKey {
+    /// A URL variable named `name`; `unset` states the URL used while it is unset.
+    #[must_use]
+    pub const fn new(name: &'static str, unset: &'static str, doc: Doc) -> Self {
+        Self(EnvEntry {
+            name,
+            grammar: Grammar::HttpUrl,
+            default: DefaultValue::Text(unset),
+            doc,
+        })
+    }
+
+    /// The registry entry.
+    #[must_use]
+    pub const fn entry(self) -> EnvEntry {
+        self.0
+    }
+
+    /// The variable's name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        self.0.name
+    }
+
+    /// Parses a raw lookup of this variable; `Ok(None)` when unset.
+    ///
+    /// # Errors
+    ///
+    /// The refusal naming the variable when the value is set but not a URL of
+    /// the form [`HttpUrl::parse`] admits.
+    pub fn parse(
+        self,
+        raw: Result<String, std::env::VarError>,
+    ) -> Result<Option<HttpUrl>, EnvRefusal> {
+        judge(
+            self.0.name,
+            Grammar::HttpUrl,
+            self.0.doc.class,
+            raw,
+            HttpUrl::parse,
+        )
+    }
+
+    /// Reads and parses the live value (overlay first); `Ok(None)` when unset.
+    ///
+    /// # Errors
+    ///
+    /// The refusal naming the variable when the value is set but not a URL of
+    /// the form [`HttpUrl::parse`] admits.
+    pub fn read(self) -> Result<Option<HttpUrl>, EnvRefusal> {
+        self.parse(crate::system::read_env_var(self.0.name))
+    }
+}
+
 /// A variable holding a decimal ceiling; its name and default are the ceiling's own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CeilingKey {
@@ -717,13 +779,14 @@ impl JailRootsKey {
 }
 
 /// Every subsystem's entries, in reference order.
-const SUBSYSTEMS: [&[EnvEntry]; 7] = [
+const SUBSYSTEMS: [&[EnvEntry]; 8] = [
     listen::ENTRIES,
     web::ENTRIES,
     security::ENTRIES,
     log::ENTRIES,
     telemetry::ENTRIES,
     data::ENTRIES,
+    email::ENTRIES,
     io::ENTRIES,
 ];
 

@@ -175,13 +175,29 @@ const fn subsystem_of(subsystem: ipe_runtime_rust::env_registry::Subsystem) -> S
     }
 }
 
-/// The position of `subsystem`'s section: where [`HAND_TABLE`] first lists it,
-/// or after every listed section.
-fn subsystem_rank(subsystem: Subsystem) -> usize {
-    HAND_TABLE
-        .iter()
-        .position(|v| v.subsystem == subsystem)
-        .unwrap_or(HAND_TABLE.len())
+/// The position of `subsystem`'s section in the reference, whichever table
+/// documents its variables.
+const fn subsystem_rank(subsystem: Subsystem) -> usize {
+    match subsystem {
+        Subsystem::Build => 0,
+        Subsystem::Console => 1,
+        Subsystem::Compiler => 2,
+        Subsystem::Compression => 3,
+        Subsystem::Config => 4,
+        Subsystem::Csv => 5,
+        Subsystem::Regex => 6,
+        Subsystem::Db => 7,
+        Subsystem::Doc => 8,
+        Subsystem::Email => 9,
+        Subsystem::Ffi => 10,
+        Subsystem::File => 11,
+        Subsystem::Http => 12,
+        Subsystem::Observability => 13,
+        Subsystem::Runtime => 14,
+        Subsystem::Web => 15,
+        Subsystem::Ws => 16,
+        Subsystem::Ui => 17,
+    }
 }
 
 /// The variables not declared in the runtime registry, grouped by subsystem in
@@ -610,45 +626,6 @@ static HAND_TABLE: &[EnvVar] = &[
                   headless environments.",
         subsystem: Subsystem::Doc,
         class: Class::Tunable,
-    },
-    // ── Email ─────────────────────────────────────────────────────────────────
-    EnvVar {
-        name: "IPE_EMAIL_DRY_RUN",
-        default: Cow::Borrowed("unset (false)"),
-        purpose: "Set to `1` to skip actual SMTP delivery and return a synthetic \
-                  message ID. Useful in integration tests and staging environments.",
-        subsystem: Subsystem::Email,
-        class: Class::Tunable,
-    },
-    EnvVar {
-        name: "IPE_EMAIL_ENDPOINT_RESEND",
-        default: Cow::Borrowed("unset (https://api.resend.com/emails)"),
-        purpose: "Overrides the URL `Email.send` posts Resend requests to, \
-                  together with the provider's API key. Meant for test fixtures; \
-                  the destination still passes the outbound-address check \
-                  (`IPE_HTTP_DENY_PRIVATE`). Never set in production.",
-        subsystem: Subsystem::Email,
-        class: Class::SecurityTunable,
-    },
-    EnvVar {
-        name: "IPE_EMAIL_ENDPOINT_SENDGRID",
-        default: Cow::Borrowed("unset (https://api.sendgrid.com/v3/mail/send)"),
-        purpose: "Overrides the URL `Email.send` posts SendGrid requests to, \
-                  together with the provider's API key. Meant for test fixtures; \
-                  the destination still passes the outbound-address check \
-                  (`IPE_HTTP_DENY_PRIVATE`). Never set in production.",
-        subsystem: Subsystem::Email,
-        class: Class::SecurityTunable,
-    },
-    EnvVar {
-        name: "IPE_EMAIL_ENDPOINT_SES",
-        default: Cow::Borrowed("unset (https://<region host>/v2/email/outbound-emails)"),
-        purpose: "Overrides the URL `Email.send` posts Amazon SES requests to, \
-                  together with the provider's API key. Meant for test fixtures; \
-                  the destination still passes the outbound-address check \
-                  (`IPE_HTTP_DENY_PRIVATE`). Never set in production.",
-        subsystem: Subsystem::Email,
-        class: Class::SecurityTunable,
     },
     // ── FFI ───────────────────────────────────────────────────────────────────
     EnvVar {
