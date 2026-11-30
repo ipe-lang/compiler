@@ -86,6 +86,48 @@ impl ResolvedNames {
     }
 }
 
+/// The span of the `nth` (from zero) occurrence of `word` in `text` that is a
+/// whole name, for unit-test fixture rows.
+///
+/// An occurrence counts only when no identifier character touches either end,
+/// so `port` never selects the tail of `import`. `None` when there is no such
+/// occurrence: a fixture row naming a missing word fails loudly instead of
+/// resolving some other span.
+#[cfg(test)]
+#[must_use]
+pub fn word_span(text: &str, word: &str, nth: usize) -> Option<Span> {
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_' || c == '\'';
+    let (lo, _) = text
+        .match_indices(word)
+        .filter(|(at, _)| {
+            let before = text.get(..*at).and_then(|s| s.chars().next_back());
+            let after = text
+                .get(at.saturating_add(word.len())..)
+                .and_then(|s| s.chars().next());
+            !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
+        })
+        .nth(nth)?;
+    let lo = u32::try_from(lo).ok()?;
+    let hi = lo.checked_add(u32::try_from(word.len()).ok()?)?;
+    Some(Span::new(lo, hi))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::word_span;
+    use ipe_diagnostics::Span;
+
+    #[test]
+    fn a_word_span_never_selects_the_inside_of_a_longer_name() {
+        let text = "import Ipe.Net\nconnect port = Net.fromInt port\n";
+        assert_eq!(word_span(text, "port", 0), Some(Span::new(23, 27)));
+        assert_eq!(word_span(text, "port", 1), Some(Span::new(42, 46)));
+        assert_eq!(word_span(text, "port", 2), None);
+        assert_eq!(word_span(text, "Net.fromInt", 0), Some(Span::new(30, 41)));
+        assert_eq!(word_span("ports", "port", 0), None);
+    }
+}
+
 /// The projection of one resolver target, or `None` when it is left out.
 fn project_target(target: &Target, interner: &Interner) -> Option<Resolved> {
     match target {

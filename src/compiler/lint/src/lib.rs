@@ -397,12 +397,11 @@ mod tests {
         }
     }
 
-    /// The span of the `nth` occurrence (from zero) of `needle` in `text`.
+    /// The span of the `nth` whole-name occurrence (from zero) of `needle` in
+    /// `text`; a row naming an occurrence the text lacks fails the test.
     fn span_of(text: &str, needle: &str, nth: usize) -> ipe_diagnostics::Span {
-        let lo = text.match_indices(needle).nth(nth).map_or(0, |(at, _)| at);
-        let lo = u32::try_from(lo).unwrap_or(0);
-        let hi = lo.saturating_add(u32::try_from(needle.len()).unwrap_or(0));
-        ipe_diagnostics::Span::new(lo, hi)
+        crate::resolved::word_span(text, needle, nth)
+            .expect("every fixture row names a whole-name occurrence of its text")
     }
 
     // ── zero_based_line line-ending tests ────────────────────────────────────

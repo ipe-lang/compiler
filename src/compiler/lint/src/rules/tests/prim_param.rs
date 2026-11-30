@@ -20,12 +20,11 @@ enum Row {
     Local(&'static str, usize),
 }
 
-/// The span of the `nth` occurrence (from zero) of `needle` in `text`.
+/// The span of the `nth` whole-name occurrence (from zero) of `needle` in
+/// `text`; a row naming an occurrence the text lacks fails the test.
 fn span_of(text: &str, needle: &str, nth: usize) -> Span {
-    let lo = text.match_indices(needle).nth(nth).map_or(0, |(at, _)| at);
-    let lo = u32::try_from(lo).unwrap_or(0);
-    let hi = lo.saturating_add(u32::try_from(needle.len()).unwrap_or(0));
-    Span::new(lo, hi)
+    crate::resolved::word_span(text, needle, nth)
+        .expect("every fixture row names a whole-name occurrence of its text")
 }
 
 /// The resolver's answers over `text`: each row resolves the `nth`

@@ -717,7 +717,7 @@ fn doc_miss_for_a_lint_rule_points_to_its_pages() -> TestResult {
 /// `prefer-pipeline` site over the `listen` call.
 const SERVER_MODULE: &str = "module Server exposing (listen, render, banner)\n\n\
     import Ipe.Net as Net\nimport Ipe.Result exposing (Result(..))\n\n\n\
-    listen : Int -> Int\nlisten port =\n    case Net.fromInt port of\n        Ok _ ->\n            port\n\n        Err _ ->\n            0\n\n\n\
+    listen : Int -> Int\nlisten port =\n    case Net.fromInt port of\n        Ok _ ->\n            1\n\n        Err _ ->\n            0\n\n\n\
     render : Bool -> Bool -> Int\nrender a b =\n    if a then\n        1\n\n    else if b then\n        2\n\n    else\n        3\n\n\n\
     twice : Int -> Int\ntwice n =\n    n\n\n\n\
     banner : Int -> Int\nbanner n =\n    twice (twice (listen n))\n\n\n\
