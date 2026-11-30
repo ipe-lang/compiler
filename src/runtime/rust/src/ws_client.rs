@@ -581,7 +581,9 @@ impl WsConnectError {
     /// This failure as the task's error.
     fn into_task<E: From<String> + FromLimitExceeded + FromIpeError>(self) -> IpeResult<E, i64> {
         let message = self.to_string();
-        IpeResult::Err(if self.is_ceiling() {
+        IpeResult::Err(if let Self::Refused(refusal) = &self {
+            E::from_ipe_error(refusal.error_with(message))
+        } else if self.is_ceiling() {
             E::from_limit_exceeded(message)
         } else if self.is_invalid_input() {
             E::from_ipe_error(crate::error::IpeError::invalid_input(message))

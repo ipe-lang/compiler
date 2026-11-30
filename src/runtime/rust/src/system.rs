@@ -1122,8 +1122,8 @@ impl ScrubbedLine {
     /// whole.
     #[must_use]
     #[cfg_attr(
-        not(feature = "web-core"),
-        allow(dead_code) // only the web render core renders a refusal
+        not(any(feature = "web-core", feature = "db")),
+        allow(dead_code) // only the web render core and the db reports render a refusal
     )]
     pub(crate) fn of_refusal<R: ScrubbedDisplay + ?Sized>(refusal: &R) -> Self {
         let shown = render(refusal, Quote::Scrubbed);
@@ -1313,8 +1313,8 @@ pub(crate) fn emit_runtime_log(tag: &str, msg: &str) {
 /// [`emit_runtime_log`] for a message already scrubbed: written as is, never
 /// scrubbed again.
 #[cfg_attr(
-    not(feature = "web"),
-    allow(dead_code) // only a mounted web app logs a scrubbed refusal
+    not(any(feature = "web", feature = "db")),
+    allow(dead_code) // only a mounted web app and the db reports log a scrubbed refusal
 )]
 pub(crate) fn emit_runtime_log_scrubbed(tag: &str, msg: &ScrubbedLine) {
     let stream = LogStream::Stderr;

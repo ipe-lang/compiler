@@ -981,6 +981,9 @@ impl From<IoFailure> for IpeError {
 ///
 /// The scrub never writes `\"`, so escaping the quote keeps the quoted span
 /// unambiguous: a path cannot close its own quotes and spell a forged reason.
+/// Already escaped, so it feeds message text only, never a runtime-log sink
+/// (which escapes again); a log line quotes its path through
+/// [`crate::system::Render`].
 pub(crate) fn shown_path(path: &str) -> String {
     let scrubbed = crate::system::scrub_log_controls_capped(path, IO_FAILURE_PATH_MAX_BYTES);
     format!("\"{}\"", scrubbed.replace('"', "\\\""))
@@ -1205,6 +1208,59 @@ mod tests {
         let failure = IoFailure::on_path("read file", &long, &missing);
         assert!(!failure.message().contains(&long));
         assert!(failure.message().contains(crate::system::SCRUB_TRUNCATED));
+    }
+
+    /// `shown_path` text is already escaped, so it feeds only message text
+    /// (an `IoFailure`, a `LimitRefusal`, a `ShownDir`): a runtime-log sink
+    /// escapes again and doubles every `\`. A log line quotes a path through
+    /// `Render` instead (`db::PathRefusal`, `db::WalKept`). The callers are a
+    /// closed list with their call counts.
+    #[test]
+    fn shown_path_feeds_only_message_text() {
+        const CALLERS: &[(&str, usize)] = &[
+            ("config_decode.rs", 2),
+            ("error.rs", 3),
+            ("file.rs", 3),
+            ("scratch_host.rs", 1),
+        ];
+        // Spelled in pieces so the scan does not count its own needles.
+        const CALL: &str = concat!("shown", "_path(");
+        const DEFINITION: &str = concat!("fn shown", "_path(");
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut stack = vec![src.clone()];
+        let mut found: Vec<(String, usize)> = Vec::new();
+        while let Some(dir) = stack.pop() {
+            let entries = std::fs::read_dir(&dir).expect("the source tree is readable");
+            for entry in entries {
+                let path = entry.expect("a readable entry").path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).expect("a readable source");
+                let calls = text
+                    .matches(CALL)
+                    .count()
+                    .saturating_sub(text.matches(DEFINITION).count());
+                if calls > 0 {
+                    let rel = path
+                        .strip_prefix(&src)
+                        .expect("under src")
+                        .display()
+                        .to_string();
+                    found.push((rel, calls));
+                }
+            }
+        }
+        found.sort();
+        let expected: Vec<(String, usize)> = CALLERS
+            .iter()
+            .map(|(file, n)| ((*file).to_owned(), *n))
+            .collect();
+        assert_eq!(found, expected);
     }
 
     /// A decode failure lands as `Decode` in `IpeError` and verbatim in `String`.

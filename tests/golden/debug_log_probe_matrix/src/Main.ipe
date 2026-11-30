@@ -1,0 +1,88 @@
+module Main exposing (main)
+
+import Ipe.Auth as Auth
+import Ipe.Bytes as Bytes
+import Ipe.Char as Char
+import Ipe.Debug as Debug
+import Ipe.Error exposing (Error)
+import Ipe.Http.Server as Server
+import Ipe.Http.Server exposing (Request, Response)
+import Ipe.Io as Io
+import Ipe.Maybe as Maybe
+import Ipe.Regex as Regex
+import Ipe.Result as Result exposing (Result(..))
+import Ipe.Secret as Secret
+import Ipe.Set as Set
+import Ipe.String as String
+import Ipe.System as System
+import Ipe.Task as Task exposing (Task)
+
+
+-- `Debug.log` takes every leaf below through its show row: each one is
+-- accepted by `ipe` and its emitted call builds under cargo.
+type alias Held =
+    { c : Char, s : Set Int, b : Bytes }
+
+
+held : Held
+held =
+    Debug.log "held"
+        { c = Debug.log "char" (Char.fromCode 120)
+        , s = Debug.log "set" (Set.fromList [ 3, 1, 2 ])
+        , b = Debug.log "bytes" (Bytes.fromString "hello")
+        }
+
+
+task : Task Error Int
+task =
+    Debug.log "task" (Task.succeed 1)
+
+
+regexLine : String
+regexLine =
+    case Regex.compile "a+b" of
+        Ok re ->
+            if Regex.match (Debug.log "regex" re) "aab" then
+                "regex: matched"
+
+            else
+                "regex: missed"
+
+        Err _ ->
+            "regex: UNEXPECTED-ERR"
+
+
+-- The request and the verified principal reach `Debug.log` from inside an
+-- authed handler, the only place either value exists.
+describe : Request -> Auth.Principal -> String
+describe _ principal =
+    Maybe.withDefault "anonymous" (Auth.claim "email" principal)
+
+
+handleWhoami : Request -> Auth.Principal -> Task Error Response
+handleWhoami request principal =
+    Task.succeed
+        (Server.text
+            (describe (Debug.log "request" request) (Debug.log "principal" principal))
+        )
+
+
+authCfg : Server.AuthConfig
+authCfg =
+    Server.authConfig
+        (Secret.fromString (System.getenvOr "SIGNING_KEY" "this-is-a-32-byte-or-longer-secret-key-value"))
+        Server.bearerToken
+
+
+main : Task Error ()
+main =
+    Task.andThen
+        (\n ->
+            Task.onError
+                (\_ -> Io.println "debug-log-probe-matrix")
+                (Task.andThen
+                    (\_ -> Io.println (String.join " " [ String.fromInt n, String.fromInt (Set.size held.s), regexLine ]))
+                    (Server.listen 8000 [ Server.getAuthed "/whoami" authCfg handleWhoami ])
+                )
+        )
+        task

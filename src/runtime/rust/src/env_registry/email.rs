@@ -27,7 +27,9 @@ pub const DRY_RUN: FlagKey = FlagKey::new(
                   environments; `0`, `false` or `off` delivers. ASCII \
                   case-insensitive; any other value, an empty one included, refuses \
                   startup, and a send while it holds one is refused, naming the \
-                  variable. Read at every send.",
+                  variable. A message a real send refuses (no recipient, an attachment \
+                  without a valid MIME type) is refused under a dry run too. Read at \
+                  every send.",
     },
 );
 

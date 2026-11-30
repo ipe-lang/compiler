@@ -66,7 +66,9 @@ an invalid address a compile error rather than a runtime bounce.
 
 A file attachment.  `content` carries the raw bytes as `Bytes`
 (`Vec<u8>` on Rust).  Use `Bytes.fromString` for text content or
-`File.readBytes` for binary files.
+`File.readBytes` for binary files.  `mimeType` is required: `send` refuses
+an attachment whose type is empty, not a MIME type, or a composite type
+(`multipart/*`, `message/*`) (`InvalidInput`).
 
 ## `EmailProvider`
 
@@ -109,8 +111,9 @@ defaultAttachment : String -> Attachment
 ```
 
 `defaultAttachment "report.pdf"` — Attachment named with empty
-mime type + empty byte content.  Pair with `withMimeType` + `withContent`
-(or pass `File.readBytes` output directly to `withContent`).
+mime type + empty byte content.  Set the type with `withMimeType` before
+sending (`send` refuses an empty one) and the bytes with `withContent` (or
+pass `File.readBytes` output directly to `withContent`).
 
 ## `withMimeType`
 
@@ -256,7 +259,9 @@ send : EmailProvider -> EmailMessage -> Task Error String
 The provider is a REQUIRED positional argument (there is no default and no
 ambient install), so a send is impossible without one.  Returns the
 provider's message ID on success.  Fails on network errors, auth errors, or
-invalid input (missing recipient, etc.). Only a 2xx status accepts a send;
+invalid input (no recipient, an attachment without a valid MIME type, an
+address the SMTP server's grammar refuses). A dry run refuses the same
+messages a real send does. Only a 2xx status accepts a send;
 any other status, a redirect included, is reported by that status alone,
 never the response body, which can echo the message. A Resend or SES success
 reply that is not JSON is a `Decode` error.
