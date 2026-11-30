@@ -1772,6 +1772,66 @@ mod tests {
         assert!(snapshot.module(&path("Ipe.Palette")).is_none());
     }
 
+    /// A `tests/` module on a stdlib path stays the project's in the test view, never stdlib.
+    ///
+    /// The stdlib closure never replaces a project module, so the squat keeps
+    /// its own origin and the canonicaliser refuses its reserved namespace.
+    #[test]
+    fn a_tests_module_on_a_stdlib_path_stays_own_in_the_test_view() {
+        let spec = module_source("MainSpec", &["Ipe.Palette"]);
+        let squat = module_source("Ipe.Palette", &[]);
+        let scratch = resolve(
+            &SourceTree::main(MAIN)
+                .test_module("MainSpec", &spec)
+                .test_module("Ipe.Palette", &squat),
+        );
+        let snapshot = read(&scratch, Limits::DEFAULT).expect("read");
+        let view = test_view(&snapshot, "MainSpec").expect("the test view");
+        assert_eq!(
+            seen(&view, "Ipe.Palette"),
+            Some((squat.as_str(), SourceOrigin::Own(SourceDir::Tests)))
+        );
+    }
+
+    /// A `tests/` module on an installed crate's interface path refuses the test view.
+    ///
+    /// FFI preparation runs again over the test universe, where the
+    /// `tests/` module already holds the path, so the crate's interface is
+    /// refused rather than masked. The control: the same project without
+    /// that `tests/` module prepares the interface.
+    #[cfg(unix)]
+    #[test]
+    fn a_tests_module_on_an_ffi_interface_path_refuses_the_test_view() {
+        let spec = module_source("Spec", &[]);
+        let claimed = resolve(
+            &SourceTree::main(MAIN)
+                .test_module("Spec", &spec)
+                .test_module("Rust.Tm", &module_source("Rust.Tm", &[])),
+        );
+        install_crate(claimed.root().path(), "tm");
+        let snapshot = read(&claimed, Limits::DEFAULT).expect("the build reads");
+        let refused = test_view(&snapshot, "Spec");
+        assert!(
+            matches!(
+                &refused,
+                Err(CliError::FfiPrep(prep)) if matches!(
+                    prep.as_ref(),
+                    crate::ffi::FfiPrepError::ModuleClaimed { module, slug }
+                        if module == "Rust.Tm" && slug == "tm"
+                )
+            ),
+            "{refused:?}"
+        );
+        let clean = resolve(&SourceTree::main(MAIN).test_module("Spec", &spec));
+        install_crate(clean.root().path(), "tm");
+        let snapshot = read(&clean, Limits::DEFAULT).expect("the build reads");
+        let view = test_view(&snapshot, "Spec").expect("the test view prepares");
+        assert_eq!(
+            view.module(&path("Rust.Tm")).map(SnapshotModule::origin),
+            Some(SourceOrigin::FfiInterface)
+        );
+    }
+
     /// A cache planted at the project's old path after resolution is never the snapshot's catalog.
     ///
     /// The project directory is renamed away after resolution and a

@@ -1013,6 +1013,37 @@ fn a_shadowed_tests_module_never_refuses_the_build_check() -> TestResult {
     Ok(())
 }
 
+/// `ipe type-check` refuses a `tests/` module on a dependency's reserved
+/// path — a stdlib module (`Ipe.*`) or the FFI namespace (`Rust.*`) — with
+/// IPE-N0025: the test program keeps it as the project's own module, never
+/// the dependency's, so its reserved namespace is refused.
+#[test]
+fn type_check_refuses_a_tests_module_on_a_dependency_path() -> TestResult {
+    for module in ["Ipe.Palette", "Rust.Ffi"] {
+        let entry = format!(
+            "module Main exposing (main)\n\nimport Ipe.Io as Io\nimport {module}\n\n\nmain =\n    Io.println \"tests\"\n"
+        );
+        let squat = format!("module {module} exposing (x)\n\n\nx : Int\nx =\n    1\n");
+        let project = SourceTree::main(
+            "module Main exposing (main)\n\nimport Ipe.Io as Io\n\n\nmain =\n    Io.println \"app\"\n",
+        )
+        .test_module("Main", entry.as_str())
+        .test_module(module, squat.as_str())
+        .resolve()?;
+        let (ok, stdout, stderr) = type_check_in(&project_dir(&project)?)?;
+        assert!(
+            !ok,
+            "{module}: a tests/ module on a dependency path must fail type-check, got:\n{stdout}"
+        );
+        assert_eq!(
+            first_code(&stderr),
+            Some("IPE-N0025"),
+            "{module}: got:\n{stderr}"
+        );
+    }
+    Ok(())
+}
+
 /// A `Main` module importing the `Migrations` module no directory holds.
 const IMPORTS_MIGRATIONS: &str = "module Main exposing (main)\n\nimport Ipe.Io as Io\nimport Migrations\n\n\nmain =\n    Io.println \"app\"\n";
 
