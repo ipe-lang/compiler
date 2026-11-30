@@ -512,9 +512,10 @@ impl std::fmt::Display for WsConnectError {
             ),
             Self::TlsUnderPin(url) => write!(
                 f,
-                "WebSocket.connect {url}: wss:// with IPE_HTTP_DENY_PRIVATE is unsupported \
-                 (SSRF-pinned dial bypasses TLS; disable IPE_HTTP_DENY_PRIVATE or use ws:// \
-                 for this endpoint)"
+                "WebSocket.connect {url}: wss:// with {name} is unsupported \
+                 (SSRF-pinned dial bypasses TLS; disable {name} or use ws:// \
+                 for this endpoint)",
+                name = crate::env_registry::security::HTTP_DENY_PRIVATE.name()
             ),
             Self::TlsSetup(url) => write!(
                 f,
@@ -1577,6 +1578,21 @@ mod tests {
     #[test]
     fn env_ceilings_honour_the_shared_contract() {
         crate::system::assert_env_ceiling_contract(WS_MESSAGE_CEILING);
+    }
+
+    /// The TLS-under-pin refusal names the deny-private variable in its exact text.
+    #[test]
+    fn tls_under_pin_names_the_deny_private_variable() {
+        let raw = "wss://x.example/";
+        let url = super::super::ssrf::DisplayableUrl::of(raw).to_string();
+        assert_eq!(
+            WsConnectError::TlsUnderPin(super::super::ssrf::DisplayableUrl::of(raw)).to_string(),
+            format!(
+                "WebSocket.connect {url}: wss:// with IPE_HTTP_DENY_PRIVATE is unsupported \
+                 (SSRF-pinned dial bypasses TLS; disable IPE_HTTP_DENY_PRIVATE or use ws:// \
+                 for this endpoint)"
+            )
+        );
     }
 
     /// A deadline the type admits, for building connect errors.

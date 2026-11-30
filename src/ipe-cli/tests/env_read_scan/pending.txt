@@ -47,7 +47,7 @@ src/runtime/rust/src/log.rs 3
 src/runtime/rust/src/regex_kernel.rs 1
 src/runtime/rust/src/server.rs 7
 src/runtime/rust/src/server/shutdown.rs 1
-src/runtime/rust/src/ssrf.rs 5
+src/runtime/rust/src/ssrf.rs 1
 src/runtime/rust/src/system.rs 2
 src/runtime/rust/src/telemetry.rs 12
 src/runtime/rust/src/telemetry_spill.rs 4
@@ -59,7 +59,7 @@ src/runtime/rust/src/web/mod.rs 22
 src/runtime/rust/src/web/observability.rs 3
 src/runtime/rust/src/web/push_exporter.rs 9
 src/runtime/rust/src/web/sse.rs 1
-src/runtime/rust/src/ws_client.rs 2
+src/runtime/rust/src/ws_client.rs 1
 tools/e2e-support/src/bin.rs 2
 tools/e2e-support/src/lib.rs 1
 tools/e2e-support/src/target.rs 2

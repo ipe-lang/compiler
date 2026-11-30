@@ -43,6 +43,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 use url::Url;
 
+use crate::env_registry::security::HTTP_DENY_PRIVATE;
+
 pub use crate::url::SchemeShown;
 
 /// The deny-private default for an unset `IPE_HTTP_DENY_PRIVATE`.
@@ -376,7 +378,7 @@ impl std::fmt::Display for SsrfRefusal {
                 host.as_str()
             )?,
         }
-        f.write_str(" (IPE_HTTP_DENY_PRIVATE)")
+        write!(f, " ({})", HTTP_DENY_PRIVATE.name())
     }
 }
 
@@ -884,13 +886,18 @@ impl std::fmt::Display for UrlRefusal {
                  %5C), and `@` in the path (as %40)",
             ),
             Self::Invalid { reason } => {
-                write!(f, "blocked: invalid URL: {reason} (IPE_HTTP_DENY_PRIVATE)")
+                write!(
+                    f,
+                    "blocked: invalid URL: {reason} ({})",
+                    HTTP_DENY_PRIVATE.name()
+                )
             }
             Self::Scheme { scheme, admitted } => write!(
                 f,
-                "blocked: scheme {scheme} is not {admitted} (IPE_HTTP_DENY_PRIVATE)"
+                "blocked: scheme {scheme} is not {admitted} ({})",
+                HTTP_DENY_PRIVATE.name()
             ),
-            Self::NoHost => f.write_str("blocked: URL has no host (IPE_HTTP_DENY_PRIVATE)"),
+            Self::NoHost => write!(f, "blocked: URL has no host ({})", HTTP_DENY_PRIVATE.name()),
             Self::Host(refusal) => write!(f, "{refusal}"),
         }
     }
@@ -2938,6 +2945,21 @@ mod tests {
                 "blocked: scheme \"ftp\" is not http/https/ws/wss (IPE_HTTP_DENY_PRIVATE)"
                     .to_owned()
             )
+        );
+        assert_eq!(
+            UrlRefusal::NoHost.to_string(),
+            "blocked: URL has no host (IPE_HTTP_DENY_PRIVATE)"
+        );
+        assert_eq!(
+            UrlRefusal::Invalid {
+                reason: url::ParseError::EmptyHost
+            }
+            .to_string(),
+            "blocked: invalid URL: empty host (IPE_HTTP_DENY_PRIVATE)"
+        );
+        assert_eq!(
+            SsrfRefusal::LocalSocket.to_string(),
+            "blocked: local socket dial target (IPE_HTTP_DENY_PRIVATE)"
         );
     }
 
