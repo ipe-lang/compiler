@@ -7475,13 +7475,13 @@ mod tests {
         let rows: Vec<&Row> = members.rows().iter().collect();
         let missing =
             entries_without_prose(&rows, &mut kernel, &builtins).expect("every module documents");
-        let keys: Vec<&str> = DOC_PROSE_PENDING
+        let listed = DOC_PROSE_PENDING
             .lines()
             .map(str::trim)
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .collect();
+            .count();
         let pending = rot_ledger(DOC_PROSE_PENDING);
-        assert_eq!(pending.len(), keys.len(), "a ledger key is listed twice");
+        assert_eq!(pending.len(), listed, "a ledger key is listed twice");
         let red = reconcile_prose(&missing, &pending);
         assert!(red.is_empty(), "{}", red.join("\n"));
     }
