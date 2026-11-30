@@ -4178,8 +4178,11 @@ mod page_headers_tests {
 /// Maximum request body bytes for `/_ipe/event`: `IPE_WEB_MAX_BODY_BYTES`,
 /// default 5 MiB (5 << 20 = 5 242 880). The default covers `Event.onFile` /
 /// `Event.onImage` data-URL payloads; override for larger file uploads.
+///
+/// The same variable sets `Server.listen`'s request-body ceiling
+/// (`server::MAX_BODY_CEILING`), whose default differs.
 #[cfg(feature = "web")]
-const WEB_MAX_BODY_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
+pub const WEB_MAX_BODY_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
     "IPE_WEB_MAX_BODY_BYTES",
     5 << 20,
     crate::system::ZeroCeiling::Refused,
@@ -16510,9 +16513,8 @@ mod emitted_router_behavior_tests {
     /// reaches the log.
     #[test]
     fn store_refusal_display_is_scrubbed() {
-        let cause = StartupRefusal::SessionStore(store::StoreConfigError::Refused {
-            backend: "postgres",
-            cause: crate::system::RefusedText::new("bad\n[ipe.live] forged\u{1b}[31m\u{202e}"),
+        let cause = StartupRefusal::SessionStore(store::StoreConfigError::UnknownBackend {
+            kind: crate::system::RefusedText::new("bad\n[ipe.live] forged\u{1b}[31m\u{202e}"),
         });
         let shown = crate::system::ScrubbedLine::of_refusal(&cause).to_string();
         assert!(
@@ -16526,21 +16528,18 @@ mod emitted_router_behavior_tests {
     /// it renders as `\\`, never `\\\\`; the startup error holds it raw.
     #[test]
     fn store_refusal_scrubs_the_cause_once() {
-        let cause = StartupRefusal::SessionStore(store::StoreConfigError::Refused {
-            backend: "postgres",
-            cause: crate::system::RefusedText::new("host a\\b"),
+        let cause = StartupRefusal::SessionStore(store::StoreConfigError::UnknownBackend {
+            kind: crate::system::RefusedText::new("host a\\b"),
         });
         assert_eq!(
             crate::error::ipe_error_message(cause.clone().into()),
-            "session store misconfigured: IPE_WEB_STORE=postgres refused at connect \
-             (\"host a\\b\"); fix the connection URL or the server, or set \
-             IPE_WEB_STORE=file|memory"
+            "session store misconfigured: IPE_WEB_STORE=\"host a\\b\" names no session \
+             store; set IPE_WEB_STORE to one of memory, file, sqlite, postgres, redis"
         );
         assert_eq!(
             crate::system::ScrubbedLine::of_refusal(&cause).to_string(),
-            "session store misconfigured: IPE_WEB_STORE=postgres refused at connect \
-             (\"host a\\\\b\"); fix the connection URL or the server, or set \
-             IPE_WEB_STORE=file|memory"
+            "session store misconfigured: IPE_WEB_STORE=\"host a\\\\b\" names no session \
+             store; set IPE_WEB_STORE to one of memory, file, sqlite, postgres, redis"
         );
     }
 
@@ -16549,9 +16548,8 @@ mod emitted_router_behavior_tests {
     /// stays a visible escape.
     #[test]
     fn fail_closed_router_message_scrubbed_once() {
-        let cause = StartupRefusal::SessionStore(store::StoreConfigError::Refused {
-            backend: "postgres",
-            cause: crate::system::RefusedText::new("host a\\b\n[ipe.live] forged"),
+        let cause = StartupRefusal::SessionStore(store::StoreConfigError::UnknownBackend {
+            kind: crate::system::RefusedText::new("host a\\b\n[ipe.live] forged"),
         });
         let line = crate::system::scrubbed_runtime_log_line(
             crate::system::LogStream::Stderr,
@@ -16562,8 +16560,8 @@ mod emitted_router_behavior_tests {
         assert_eq!(
             line.trim_start(),
             "[ipe.live] mounted web app disabled: session store misconfigured: \
-             IPE_WEB_STORE=postgres refused at connect (\"host a\\\\b\\n[ipe.live] forged\"); \
-             fix the connection URL or the server, or set IPE_WEB_STORE=file|memory"
+             IPE_WEB_STORE=\"host a\\\\b\\n[ipe.live] forged\" names no session store; \
+             set IPE_WEB_STORE to one of memory, file, sqlite, postgres, redis"
         );
         assert!(!line.contains("a\\\\\\\\b"), "{line:?}");
         assert!(
@@ -16593,9 +16591,8 @@ mod emitted_router_behavior_tests {
                 pattern: crate::system::RefusedText::new(RAW),
                 refusal: crate::encoding::RouteSegmentRefusal::CatchAll,
             }),
-            StartupRefusal::SessionStore(store::StoreConfigError::Refused {
-                backend: "postgres",
-                cause: crate::system::RefusedText::new(RAW),
+            StartupRefusal::SessionStore(store::StoreConfigError::UnknownBackend {
+                kind: crate::system::RefusedText::new(RAW),
             }),
             base,
             StartupRefusal::Ceiling(ceiling),
@@ -17010,9 +17007,8 @@ mod emitted_router_behavior_tests {
                 crate::web::route::check_route_table(&malformed_routes())
                     .expect_err("the table is malformed"),
             ),
-            StartupRefusal::SessionStore(store::StoreConfigError::Refused {
-                backend: "postgres",
-                cause: crate::system::RefusedText::new("postgres://user:hunter2@db.internal/app"),
+            StartupRefusal::SessionStore(store::StoreConfigError::UnknownBackend {
+                kind: crate::system::RefusedText::new("postgres://user:hunter2@db.internal/app"),
             }),
             parse_mount_base("/%zz").expect_err("the base is malformed"),
             StartupRefusal::FrameAncestors(
@@ -17695,7 +17691,7 @@ mod route_entry_cmd_tests {
             let p = path.to_str().expect("a UTF-8 temp path").to_owned();
             let _ = std::fs::remove_file(p.as_str());
             let store: Store = Arc::new(
-                store::SqliteStore::<Model, Msg>::new(
+                store::SqliteStore::<Model, Msg>::open_text(
                     p.as_str(),
                     Duration::from_secs(60),
                     [7u8; 32],
@@ -17836,7 +17832,7 @@ mod route_entry_cmd_tests {
             }
             let bounded = tokio::time::timeout(Duration::from_secs(60), async {
                 let sqlite = Arc::new(
-                    store::SqliteStore::<Model, Msg>::new(
+                    store::SqliteStore::<Model, Msg>::open_text(
                         p.as_str(),
                         Duration::from_secs(60),
                         [7u8; 32],
@@ -17845,7 +17841,6 @@ mod route_entry_cmd_tests {
                     .expect("the temp SQLite store opens"),
                 );
                 let store: Store = sqlite.clone();
-                let side = sqlite.pool();
                 let gate = Arc::new(tokio::sync::Semaphore::new(0));
                 HELD_GATE.with(|g| *g.borrow_mut() = Some(Arc::clone(&gate)));
                 let mut state = fixture_state(store.clone(), Arc::new(AtomicUsize::new(0)));
@@ -17860,10 +17855,12 @@ mod route_entry_cmd_tests {
                     "the entry Cmd landed"
                 );
 
+                let mut side = sqlite.checkout().await.expect("a side connection");
                 sqlx::query("DROP TABLE ipe_sessions")
-                    .execute(side)
+                    .execute(&mut *side)
                     .await
                     .expect("drop the session table");
+                drop(side);
                 let before = store_write_failures("set", "diverged");
                 gate.add_permits(1);
                 let done = settled(&store, &sid, 2)
@@ -17888,7 +17885,7 @@ mod route_entry_cmd_tests {
                     "CREATE TABLE ipe_sessions (sid TEXT PRIMARY KEY, blob TEXT NOT NULL, \
                      last_seen INTEGER NOT NULL, schema_tag TEXT NOT NULL)",
                 )
-                .execute(side)
+                .execute(&mut *sqlite.checkout().await.expect("a side connection"))
                 .await
                 .expect("recreate the session table");
                 let (status, _, _, _) = get_via(app, "/", Some(&sid)).await;
@@ -18890,7 +18887,7 @@ mod route_entry_cmd_tests {
             serde_json::to_string(&map).expect("encode the seed map"),
         )
         .expect("write the seed map");
-        let store: Store = Arc::new(store::FileStore::<Model, Msg>::new(
+        let store: Store = Arc::new(store::FileStore::<Model, Msg>::open_text(
             path.to_str().expect("a UTF-8 temp path"),
             Duration::from_secs(60),
             LIVE_TAG,
@@ -21061,7 +21058,7 @@ mod web_revocation_tests {
 
     /// A file session store at `path`, as a fresh process opens it.
     fn file_store(path: &std::path::Path) -> Arc<store::FileStore<Model, Msg>> {
-        Arc::new(store::FileStore::new(
+        Arc::new(store::FileStore::open_text(
             path.to_str().unwrap_or_default(),
             Duration::from_secs(60),
             TAG,
@@ -21209,7 +21206,7 @@ mod web_revocation_tests {
             let path = scratch_path("restore.db");
             let p = path.to_str().expect("a UTF-8 scratch path");
             let open = || async {
-                store::SqliteStore::<Model, Msg>::new(p, Duration::from_secs(60), TAG)
+                store::SqliteStore::<Model, Msg>::open_text(p, Duration::from_secs(60), TAG)
                     .await
                     .map(Arc::new)
                     .expect("open the scratch SQLite store")

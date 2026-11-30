@@ -35,6 +35,8 @@ pub enum Feature {
     Email,
     /// Read by the deny-private gate every outbound network dial passes.
     Dial,
+    /// Read by a database driver's pools.
+    Db,
 }
 
 impl Feature {
@@ -51,6 +53,11 @@ impl Feature {
             Self::Dial => cfg!(any(
                 feature = "http_client",
                 feature = "websocket_client",
+                feature = "db",
+                feature = "db-sqlite",
+                feature = "db-postgres",
+            )),
+            Self::Db => cfg!(any(
                 feature = "db",
                 feature = "db-sqlite",
                 feature = "db-postgres",
@@ -530,6 +537,23 @@ impl SecretKey {
         })
     }
 
+    /// A credential variable named `name` read only together with its partner `by`.
+    ///
+    /// The registry never refuses it alone: `rule` is the accepted form the
+    /// parser reading both variables enforces.
+    #[must_use]
+    pub const fn paired(name: &'static str, by: ChoiceKey, rule: &'static str, doc: Doc) -> Self {
+        Self(EnvEntry {
+            name,
+            grammar: Grammar::Paired {
+                by: by.name(),
+                rule,
+            },
+            default: DefaultValue::Text("unset"),
+            doc,
+        })
+    }
+
     /// The registry entry.
     #[must_use]
     pub const fn entry(self) -> EnvEntry {
@@ -925,6 +949,26 @@ mod tests {
                 assert_eq!(distinct.len(), names.len(), "{}", entry.name());
             }
         }
+    }
+
+    /// A paired variable's partner is a registered choice, so the parser
+    /// reading both has a closed set to select by.
+    #[test]
+    fn every_paired_variable_names_a_registered_choice() {
+        let mut paired = 0_usize;
+        for entry in registry() {
+            if let Grammar::Paired { by, rule } = entry.grammar() {
+                paired += 1;
+                assert!(!rule.is_empty(), "{}", entry.name());
+                assert!(
+                    registry().any(|partner| partner.name() == by
+                        && matches!(partner.grammar(), Grammar::Choice(_))),
+                    "{} is paired with {by}, which is no registered choice",
+                    entry.name()
+                );
+            }
+        }
+        assert!(paired > 0, "the store path is a paired variable");
     }
 
     /// Three malformed variables yield three refusals, in entry order.

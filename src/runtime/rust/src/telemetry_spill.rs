@@ -119,7 +119,12 @@ pub async fn enable_from_env() {
         }
     };
     for stmt in SPILL_SCHEMA.split(';').filter(|s| !s.trim().is_empty()) {
-        if let Err(e) = sqlx::query(stmt).execute(&pool).await {
+        let created = async {
+            let mut conn = pool.checkout().await?;
+            sqlx::query(stmt).execute(&mut *conn).await
+        }
+        .await;
+        if let Err(e) = created {
             crate::system::emit_runtime_log("spill", &format!("schema: {e}"));
             return;
         }
@@ -157,7 +162,7 @@ const SPILL_MAX_CONNECTIONS: u32 = 4;
 /// attach the `-wal`/`-shm` files (`web/hub.rs::open_spill`). The switch waits
 /// out a held write lock ([`crate::db::switch_to_wal`]); a file that does not
 /// end in WAL is refused, and the in-RAM sink keeps serving alone.
-async fn open_spill_pool(path: &str) -> Result<SqlitePool, SpillOpenError> {
+async fn open_spill_pool(path: &str) -> Result<crate::db::HeldPool<sqlx::Sqlite>, SpillOpenError> {
     let url = crate::db::DbUrl::sqlite_path(path, crate::db::FileMode::CreateIfMissing)
         .map_err(SpillOpenError::Connect)?;
     let pool = crate::db::VettedPool::<sqlx::Sqlite>::connect(&url, SPILL_MAX_CONNECTIONS)
@@ -165,8 +170,16 @@ async fn open_spill_pool(path: &str) -> Result<SqlitePool, SpillOpenError> {
         .map_err(SpillOpenError::Connect)?
         .into_pool();
     require_wal(&pool).await?;
-    crate::db::own_pool(crate::db::PoolRole::TelemetrySpill, &pool);
-    Ok(pool)
+    match crate::db::HeldPool::own(
+        crate::db::PoolRole::TelemetrySpill,
+        pool,
+        crate::db::TELEMETRY_SPILL_POOLS,
+    ) {
+        Ok(held) => Ok(held),
+        Err((refused, pool)) => Err(SpillOpenError::Connect(
+            crate::db::refuse_unowned(pool, refused).await,
+        )),
+    }
 }
 
 /// Switch the spill's `pool` to WAL, closing it when the file does not end in WAL.
@@ -198,7 +211,11 @@ impl std::fmt::Display for SpillOpenError {
     }
 }
 
-async fn write_entry(pool: &SqlitePool, svc: &str, entry: SpillEntry) -> Result<(), sqlx::Error> {
+async fn write_entry<'c>(
+    pool: impl sqlx::Executor<'c, Database = sqlx::Sqlite>,
+    svc: &str,
+    entry: SpillEntry,
+) -> Result<(), sqlx::Error> {
     match entry {
         SpillEntry::Log {
             ts_ms,
@@ -246,16 +263,25 @@ async fn write_entry(pool: &SqlitePool, svc: &str, entry: SpillEntry) -> Result<
 
 /// Drain the queue and write each entry. A failed write warns + continues (the
 /// hot path already succeeded into the in-RAM ring).
-async fn batcher(pool: SqlitePool, mut rx: mpsc::Receiver<SpillEntry>, svc: String) {
+async fn batcher(
+    pool: crate::db::HeldPool<sqlx::Sqlite>,
+    mut rx: mpsc::Receiver<SpillEntry>,
+    svc: String,
+) {
     while let Some(entry) = rx.recv().await {
-        if let Err(e) = write_entry(&pool, &svc, entry).await {
+        let wrote = async {
+            let mut conn = pool.checkout().await?;
+            write_entry(&mut *conn, &svc, entry).await
+        }
+        .await;
+        if let Err(e) = wrote {
             crate::system::emit_runtime_log("spill", &format!("write: {e}"));
         }
     }
 }
 
 /// Hourly TTL prune (logs + spans older than RETENTION_HOURS).
-async fn pruner(pool: SqlitePool) {
+async fn pruner(pool: crate::db::HeldPool<sqlx::Sqlite>) {
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
     loop {
         tick.tick().await;
@@ -267,7 +293,12 @@ async fn pruner(pool: SqlitePool) {
                 "DELETE FROM telemetry_span WHERE time < ?",
             ),
         ] {
-            if let Err(e) = sqlx::query(sql).bind(&cutoff).execute(&pool).await {
+            let pruned = async {
+                let mut conn = pool.checkout().await?;
+                sqlx::query(sql).bind(&cutoff).execute(&mut *conn).await
+            }
+            .await;
+            if let Err(e) = pruned {
                 crate::system::emit_runtime_log("spill", &format!("prune {table}: {e}"));
             }
         }
@@ -275,10 +306,14 @@ async fn pruner(pool: SqlitePool) {
         // unbounded between automatic checkpoints. A TRUNCATE checkpoint after the
         // hourly prune resets it to zero bytes (best-effort — a long-lived reader
         // holding back the checkpoint just defers it to the next tick, never blocks).
-        if let Err(e) = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-            .execute(&pool)
-            .await
-        {
+        let checkpointed = async {
+            let mut conn = pool.checkout().await?;
+            sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+                .execute(&mut *conn)
+                .await
+        }
+        .await;
+        if let Err(e) = checkpointed {
             crate::system::emit_runtime_log("spill", &format!("wal_checkpoint: {e}"));
         }
     }
@@ -470,10 +505,9 @@ mod tests {
         let pool = open_spill_pool(&path).await.expect("open spill");
         let expected = i64::try_from(crate::system::SQLITE_BUSY_TIMEOUT.as_millis())
             .expect("timeout fits i64");
-        let size = pool.options().get_max_connections();
         let mut held = Vec::new();
-        for _ in 0..size {
-            held.push(pool.acquire().await.expect("acquire spill connection"));
+        for _ in 0..SPILL_MAX_CONNECTIONS {
+            held.push(pool.checkout().await.expect("acquire spill connection"));
         }
         assert!(
             held.len() > 1,

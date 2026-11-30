@@ -1859,6 +1859,26 @@ fn run_inner(
                                 continue;
                             }
                         };
+                        // The default dev session store lives beside the proven
+                        // crate; a caller's own `IPE_WEB_STORE` is left alone.
+                        let store_path = if ipe_env::var("IPE_WEB_STORE").is_err() {
+                            match watch_store_path(built.path()) {
+                                Ok(path) => Some(path),
+                                Err(reason) => {
+                                    emit_watch_line(
+                                        &crate::style::TerminalSafe::sanitize(&format!(
+                                            "[ipe dev watch] refusing the build: {reason}"
+                                        )),
+                                        WatchRole::Failure,
+                                    );
+                                    emit(opts, WatchEvent::CargoFailed { generation: g });
+                                    timings.report(g);
+                                    continue;
+                                }
+                            }
+                        } else {
+                            None
+                        };
                         let restart_started = Instant::now();
                         // Green cargo follows this generation's green emit, which
                         // decided its surface.
@@ -1951,7 +1971,7 @@ fn run_inner(
                             // user-facing port (held by the proxy) never stops
                             // answering.
                             (StartOrder::Overlap, Some(proxy)) => {
-                                let crate_dir = built.path().to_path_buf();
+                                let store = store_path.clone();
                                 let tok = hot_token.clone();
                                 let cp = control_port;
                                 let reset_state = opts.reset_state;
@@ -1963,7 +1983,7 @@ fn run_inner(
                                             path,
                                             &child_env(
                                                 port,
-                                                &crate_dir,
+                                                store.as_deref(),
                                                 tok.as_deref(),
                                                 cp,
                                                 true,
@@ -1985,7 +2005,7 @@ fn run_inner(
                             (StartOrder::StopFirst, _) | (StartOrder::Overlap, None) => {
                                 let env = child_env(
                                     child_port,
-                                    built.path(),
+                                    store_path.as_deref(),
                                     hot_token.as_deref(),
                                     control_port,
                                     proxy.is_some(),
@@ -2267,6 +2287,43 @@ fn prove_green_crate(building: Option<OwnedDir>, reported: &Path) -> Result<Owne
     )
 }
 
+/// Why the watch cannot place its default session store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchStoreRefusal {
+    /// The output directory's path is not valid Unicode, so the child could not read the store path.
+    NonUnicodeDir,
+}
+
+impl std::fmt::Display for WatchStoreRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NonUnicodeDir => write!(
+                f,
+                "the dev session store lives in the output directory, whose path is not valid \
+                 Unicode; move the project to a Unicode path, or set {} yourself",
+                ipe_runtime_rust::env_registry::web::WEB_STORE.name()
+            ),
+        }
+    }
+}
+
+/// The default dev session store's path: `.ipe-watch-sessions.json` in the parent of `crate_dir`.
+///
+/// Confined to the emit tree's parent, so the emit-to-cargo bridge's
+/// `src/`-only prune pass never touches it.
+///
+/// # Errors
+/// [`WatchStoreRefusal::NonUnicodeDir`] when the path is not valid Unicode.
+fn watch_store_path(crate_dir: &Path) -> Result<String, WatchStoreRefusal> {
+    crate_dir
+        .parent()
+        .unwrap_or(crate_dir)
+        .join(".ipe-watch-sessions.json")
+        .into_os_string()
+        .into_string()
+        .map_err(|_| WatchStoreRefusal::NonUnicodeDir)
+}
+
 /// Build the child process's environment.
 ///
 /// Places the child's HTTP listener (`Ipe.Web` or `Ipe.Http.Server`) on
@@ -2277,17 +2334,15 @@ fn prove_green_crate(building: Option<OwnedDir>, reported: &Path) -> Result<Owne
 /// the operator set it and loses by precedence. Ignored by app shapes that
 /// never listen.
 ///
-/// Also provides the watch-scoped half of session continuity —
-/// default the dev session store to `file` (persisted beside the claimed
-/// `crate_dir` the green build was proven to write,
-/// confined to the emit tree's parent so the emit→cargo bridge's
-/// `src/`-only prune pass never touches it) unless the caller's OWN
-/// environment already configures `IPE_WEB_STORE`, in which case that
-/// choice is respected verbatim (and warned about when it is exactly
-/// `memory` — see `warn_if_memory_store`, called once at watch startup).
+/// Also provides the watch-scoped half of session continuity: a
+/// `store_path` (from [`watch_store_path`], given only when the caller's OWN
+/// environment leaves `IPE_WEB_STORE` unset) defaults the dev session store
+/// to `file` at that path. A caller's own choice is respected verbatim (and
+/// warned about when it is exactly `memory` — see `warn_if_memory_store`,
+/// called once at watch startup).
 fn child_env(
     port: u16,
-    crate_dir: &Path,
+    store_path: Option<&str>,
     hot_token: Option<&str>,
     control_port: Option<u16>,
     bluegreen: bool,
@@ -2331,24 +2386,16 @@ fn child_env(
         // setting anything.
         env.push(("IPE_WATCH_HOT_APPEARANCE".to_owned(), "1".to_owned()));
     }
-    if ipe_env::var("IPE_WEB_STORE").is_err() {
+    if let Some(store_path) = store_path {
         // `file`, not `sqlite`: a plain `Web.tea` reaches no DB kernel, so the
         // emitted crate carries no `db` feature and the sqlite store compiles
         // out (it would silently degrade to an in-memory store that does NOT
         // survive a rebuild — no Model handoff). The `file` store rides the
         // `web` feature every web build already has, reusing the same
         // schema-tagged checkpoint codec, so the blue-green swap can rehydrate
-        // the Model. Confined to the emit tree's parent so the `src/`-only
-        // prune pass never touches it.
+        // the Model.
         env.push(("IPE_WEB_STORE".to_owned(), "file".to_owned()));
-        let store_path = crate_dir
-            .parent()
-            .unwrap_or(crate_dir)
-            .join(".ipe-watch-sessions.json");
-        env.push((
-            "IPE_WEB_STORE_PATH".to_owned(),
-            store_path.to_string_lossy().into_owned(),
-        ));
+        env.push(("IPE_WEB_STORE_PATH".to_owned(), store_path.to_owned()));
     }
     // A dev rebuild is down for seconds (the cargo relink dominates), so widen
     // the browser's fast-reconnect window past its default to cover it: the page
@@ -3627,12 +3674,12 @@ mod tests {
     use super::{
         AppearanceRoute, BuildAccel, ChildSurface, Command, Duration, FallbackNote,
         OrchestratorEvent, RESOLVE_RETRY_DELAY, RebuildTimings, UpstreamRoute, WatchRole,
-        app_status_port, apply_build_accel_env, child_env, choose_build_accel,
+        WatchStoreRefusal, app_status_port, apply_build_accel_env, child_env, choose_build_accel,
         compile_failed_frame, dir_has_dep_rlib, emitted_binds_http, entry_shape, env_flag_on,
         first_error_line, mint_hot_token, mpsc, prove_green_crate, push_control_appearance,
         resolve_project_sources, schedule_resolve_retry, send_control_frame, stop_first_upstream,
         strip_ansi, surface_after, watch_emit_settings, watch_line, watch_runtime_dep,
-        watch_status_body,
+        watch_status_body, watch_store_path,
     };
     #[cfg(unix)]
     use super::{
@@ -4477,7 +4524,7 @@ mod tests {
     fn child_env_activates_hot_appearance_when_token_present() {
         let env = child_env(
             3000,
-            Path::new("/tmp/ipe-out"),
+            Some(STORE_PATH),
             Some("deadbeef"),
             Some(4567),
             false,
@@ -4498,6 +4545,52 @@ mod tests {
                 .any(|(k, v)| k == "IPE_CONTROL_PORT" && v == "4567"),
             "an allocated control port must be handed to the child as IPE_CONTROL_PORT"
         );
+        assert_default_store(&env);
+    }
+
+    /// The default store path every `child_env` test hands in, as `watch_store_path` builds it.
+    const STORE_PATH: &str = "/tmp/.ipe-watch-sessions.json";
+
+    /// `env` defaults the child to the `file` session store at `STORE_PATH`.
+    fn assert_default_store(env: &[(String, String)]) {
+        assert!(
+            env.iter().any(|(k, v)| k == "IPE_WEB_STORE" && v == "file"),
+            "a watch child defaults to the file session store"
+        );
+        assert!(
+            env.iter().any(|(k, v)| k == "IPE_WEB_STORE_PATH"
+                && v == STORE_PATH
+                && v.ends_with("/.ipe-watch-sessions.json")),
+            "the store path is handed through unchanged"
+        );
+    }
+
+    /// The default store sits in the crate's parent, and a non-Unicode one is refused, never lossily renamed.
+    #[test]
+    fn child_env_refuses_a_non_unicode_project_dir() {
+        assert!(
+            watch_store_path(Path::new("/tmp/ipe-out")).is_ok_and(|path| {
+                let path = Path::new(&path);
+                path.parent() == Some(Path::new("/tmp"))
+                    && path.file_name() == Some(std::ffi::OsStr::new(".ipe-watch-sessions.json"))
+            }),
+            "the default store sits in the crate's parent"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let crate_dir = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/\xff/ipe-out"));
+            assert_eq!(
+                watch_store_path(crate_dir),
+                Err(WatchStoreRefusal::NonUnicodeDir)
+            );
+        }
+        let env = child_env(3000, None, None, None, false, false);
+        assert!(
+            !env.iter()
+                .any(|(k, _)| k == "IPE_WEB_STORE" || k == "IPE_WEB_STORE_PATH"),
+            "with no default store path the caller's own store settings stand"
+        );
     }
 
     /// Direct and blue-green children alike are placed through the relocation
@@ -4506,14 +4599,7 @@ mod tests {
     #[test]
     fn child_env_relocates_only_through_the_internal_port_var() {
         for bluegreen in [false, true] {
-            let env = child_env(
-                3000,
-                Path::new("/tmp/ipe-out"),
-                None,
-                None,
-                bluegreen,
-                false,
-            );
+            let env = child_env(3000, Some(STORE_PATH), None, None, bluegreen, false);
             assert!(
                 env.iter()
                     .any(|(k, v)| k == ipe_runtime_rust::LISTEN_PORT_RELOCATION_ENV && v == "3000"),
@@ -4524,6 +4610,7 @@ mod tests {
                     .any(|(k, _)| k == "IPE_WEB_PORT" || k == "IPE_SERVER_PORT"),
                 "bluegreen {bluegreen}: an operator port var must never be written"
             );
+            assert_default_store(&env);
         }
     }
 
@@ -4531,7 +4618,7 @@ mod tests {
     /// child — the emitted app stays inert.
     #[test]
     fn child_env_omits_hot_appearance_without_token() {
-        let env = child_env(3000, Path::new("/tmp/ipe-out"), None, None, false, false);
+        let env = child_env(3000, Some(STORE_PATH), None, None, false, false);
         assert!(
             !env.iter().any(|(k, _)| k == "IPE_WATCH_HOT_APPEARANCE"),
             "without a hot token the child must not be told to activate the overlay"

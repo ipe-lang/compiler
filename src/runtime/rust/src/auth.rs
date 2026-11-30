@@ -1086,8 +1086,7 @@ fn auth_db_error<E: crate::FromIpeError>(context: &str, e: &sqlx::Error) -> E {
 /// register/login/setRole so the schema is always available without users
 /// having to call a separate migration. The id-column DDL is per-driver
 /// — `db_auto_id_column()` returns the right fragment for sqlite
-/// (`INTEGER PRIMARY KEY AUTOINCREMENT`), mysql (`BIGINT NOT NULL
-/// AUTO_INCREMENT PRIMARY KEY`), or postgres (`BIGSERIAL PRIMARY KEY`).
+/// (`INTEGER PRIMARY KEY AUTOINCREMENT`) or postgres (`BIGSERIAL PRIMARY KEY`).
 async fn ensure_users_schema<E: crate::FromIpeError + Send>(conn: &Db) -> IpeResult<E, ()> {
     let schema = format!(
         "CREATE TABLE IF NOT EXISTS users (
@@ -1153,10 +1152,13 @@ pub fn auth_register<
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
-        let sql = db_format_sql(
+        // The `users` key is `id` on both engines (`db_auto_id_column`; on SQLite
+        // an `INTEGER PRIMARY KEY` is the rowid alias), so the returned key is the
+        // user id.
+        let sql = db_format_sql(crate::db::with_inserted_key(
             "INSERT INTO users (email, password_hash, role, created_at) VALUES (?, ?, ?, ?)"
                 .to_string(),
-        );
+        ));
         let result = async {
             let mut held = crate::db::checkout(&conn).await?;
             sqlx::query(super::sql_text::assembled(sql))
@@ -1164,12 +1166,15 @@ pub fn auth_register<
                 .bind(&hash)
                 .bind("user")
                 .bind(now)
-                .execute(&mut *held)
+                .fetch_one(&mut *held)
                 .await
         }
         .await;
         match result {
-            Ok(res) => IpeResult::Ok(db_last_insert_id(&res)),
+            Ok(row) => match crate::db::extract_returning_id(&row) {
+                Ok(id) => IpeResult::Ok(id),
+                Err(msg) => IpeResult::Err(format!("auth.register: db: {msg}").into()),
+            },
             Err(e) => {
                 let failure = crate::db::classify_failure(crate::db::KERNEL_ENGINE, &e);
                 if failure == IpeDbFailure::UniqueViolation {
@@ -3556,6 +3561,34 @@ fn caller() -> u8 { decoy() }
                 matches!(dup, IpeResult::Err(_)),
                 "case-variant must not create a duplicate account"
             );
+        }
+
+        /// `register` returns the key `login` returns and the `users` row holds,
+        /// and a second user gets a larger key.
+        #[tokio::test]
+        async fn register_returns_the_stored_user_id() {
+            let pool = crate::test_db::memory().await;
+            let mut previous = 0;
+            for email in ["first@example.com", "second@example.com"] {
+                let registered: IpeResult<String, i64> =
+                    auth_register(pool.clone(), email.into(), "hunter2!".into()).await;
+                let login: IpeResult<String, i64> =
+                    auth_login(pool.clone(), email.into(), "hunter2!".into()).await;
+                let stored: Result<i64, _> =
+                    sqlx::query_scalar("SELECT id FROM users WHERE email = ?")
+                        .bind(email)
+                        .fetch_one(&pool)
+                        .await;
+                let id = match (&registered, &login, &stored) {
+                    (IpeResult::Ok(r), IpeResult::Ok(l), Ok(s)) if r == l && l == s => *r,
+                    _ => 0,
+                };
+                assert!(
+                    id > previous,
+                    "{email}: {registered:?} {login:?} {stored:?} after {previous}"
+                );
+                previous = id;
+            }
         }
 
         /// A pool over a fresh in-memory database whose `users` object is built by

@@ -1,6 +1,9 @@
-//! The `Ipe.Web` listener's port and session-count variables.
+//! The `Ipe.Web` listener's port, session-count and session-store variables.
 
-use super::{CeilingKey, DefaultValue, Doc, EnvEntry, Feature, Lifetime, PortKey, Subsystem};
+use super::{
+    CeilingKey, ChoiceKey, DefaultValue, Doc, EnvEntry, Feature, Lifetime, PortKey, SecretKey,
+    Subsystem,
+};
 use crate::env_grammar::Class;
 use crate::system::{EnvCeiling, ZeroCeiling};
 
@@ -50,8 +53,76 @@ pub const MAX_SESSIONS: CeilingKey = CeilingKey::new(
     },
 );
 
+/// Every `IPE_WEB_STORE` value [`crate::web::store`] accepts, as the one set
+/// both it and [`WEB_STORE`] forward — never a second, hand-synced copy.
+pub const STORE_KINDS: &[&str] = &["memory", "file", "sqlite", "postgres", "redis"];
+
+/// The operator's session-store backend for an `Ipe.Web` app.
+pub const WEB_STORE: ChoiceKey = ChoiceKey::new(
+    "IPE_WEB_STORE",
+    STORE_KINDS,
+    DefaultValue::Text("memory"),
+    Doc {
+        class: Class::Tunable,
+        feature: Feature::Web,
+        lifetime: Lifetime::Startup,
+        subsystem: Subsystem::Web,
+        purpose: "Session-store backend for the web server: `memory` (per-process, lost \
+                  on restart), `file` (persisted to `IPE_WEB_STORE_PATH`, no database \
+                  dependency), or `sqlite`/`postgres`/`redis` (persisted, require the \
+                  `db` or `redis_store` feature). `ipe dev watch` selects `file` so a \
+                  rebuild preserves live sessions even for a plain web app. A persisted \
+                  session survives a restart or a rolling restart even across a \
+                  purely-additive `Model` change (a new field added, none removed or \
+                  retyped): old state is kept and each new field takes its `init` \
+                  value; any non-additive change resets the session to a fresh `init`. \
+                  Requesting a backend the build lacks the feature for is a fail-closed \
+                  startup error, not a silent downgrade — build with the feature or set \
+                  `IPE_WEB_STORE=file|memory`; any other value, empty included, refuses \
+                  startup too. A page request that cannot persist its new session is \
+                  refused with 503; an existing session whose checkpoint fails stays \
+                  live and is not evicted until a checkpoint lands.",
+    },
+);
+
+/// The accepted form of [`WEB_STORE_PATH`], which the session store's parse
+/// enforces and every refusal of it cites.
+pub const STORE_PATH_RULE: &str = "the file path or connection URL of the IPE_WEB_STORE \
+                                   backend, non-empty and without leading or trailing \
+                                   whitespace";
+
+/// The path or URL [`WEB_STORE`]'s `file`, `sqlite`, `postgres` or `redis`
+/// backend opens.
+///
+/// A [`SecretKey`]: a `postgres` or `redis` URL may carry a password, so no
+/// refusal ever shows the value. Paired with [`WEB_STORE`]: only the session
+/// store, which reads both, can tell whether a Unicode value is acceptable, so
+/// the registry refuses it alone only when it is not Unicode.
+pub const WEB_STORE_PATH: SecretKey = SecretKey::paired(
+    "IPE_WEB_STORE_PATH",
+    WEB_STORE,
+    STORE_PATH_RULE,
+    Doc {
+        class: Class::Secret,
+        feature: Feature::Web,
+        lifetime: Lifetime::Startup,
+        subsystem: Subsystem::Web,
+        purpose: "Filesystem path or connection URL the `file`, `sqlite`, `postgres` or \
+                  `redis` session store `IPE_WEB_STORE` selects opens; ignored when \
+                  `IPE_WEB_STORE` is `memory`; every other backend refuses startup when \
+                  it is unset, empty, or has leading or trailing whitespace, or when it \
+                  does not parse for that backend. A value that is not valid Unicode \
+                  refuses startup whatever the backend. A refusal never shows the value.",
+    },
+);
+
 /// This subsystem's entries.
-pub const ENTRIES: &[EnvEntry] = &[WEB_PORT.entry(), MAX_SESSIONS.entry()];
+pub const ENTRIES: &[EnvEntry] = &[
+    WEB_PORT.entry(),
+    MAX_SESSIONS.entry(),
+    WEB_STORE.entry(),
+    WEB_STORE_PATH.entry(),
+];
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
@@ -110,6 +181,47 @@ mod tests {
                 "{figure:?} missing from {purpose:?}"
             );
         }
+    }
+
+    /// The registry never refuses a Unicode store path alone: whether it is
+    /// acceptable depends on `IPE_WEB_STORE`, which only the session store's
+    /// parse reads beside it. An empty value included. A non-Unicode one is
+    /// refused, redacted: the program's reader would see it as unset.
+    #[test]
+    fn registry_never_refuses_a_unicode_paired_store_path() {
+        use std::env::VarError;
+        let entry = WEB_STORE_PATH.entry();
+        assert_eq!(entry.class(), Class::Secret);
+        assert!(
+            matches!(entry.grammar(), crate::env_grammar::Grammar::Paired { by, .. } if by == WEB_STORE.name())
+        );
+        let name = entry.name();
+        crate::system::locked_set_var(name, "");
+        let refusals = check_entries(&[entry]);
+        crate::system::locked_remove_var(name);
+        assert!(refusals.is_empty(), "{refusals:?}");
+        for raw in [
+            Ok(String::new()),
+            Ok(" padded ".to_owned()),
+            Ok("postgres://app:hunter2@db.internal/app".to_owned()),
+            Err(VarError::NotPresent),
+        ] {
+            assert!(
+                entry.grammar().check(name, entry.class(), raw).is_ok(),
+                "a Unicode paired value is judged by the store, never the registry"
+            );
+        }
+        let refused = entry.grammar().check(
+            name,
+            entry.class(),
+            Err(VarError::NotUnicode(std::ffi::OsString::from(
+                "postgres://app:hunter2@db",
+            ))),
+        );
+        let shown = refused.map_or_else(|refusal| refusal.to_string(), |()| String::new());
+        assert!(!shown.is_empty(), "a non-Unicode store path is refused");
+        assert!(shown.contains(name), "{shown}");
+        assert!(!shown.contains("hunter2"), "{shown}");
     }
 
     /// The ceiling keeps the shared refusal contract.

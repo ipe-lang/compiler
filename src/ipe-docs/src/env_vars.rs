@@ -594,22 +594,6 @@ static HAND_TABLE: &[EnvVar] = &[
     },
     // ── Database ──────────────────────────────────────────────────────────────
     EnvVar {
-        name: "IPE_DB_MAX_CONNECTIONS",
-        default: Cow::Borrowed("10"),
-        purpose: "Maximum connections per database pool. Raise for high-concurrency \
-                  workloads; lower to reduce database load.",
-        subsystem: Subsystem::Db,
-        class: Class::Tunable,
-    },
-    EnvVar {
-        name: "IPE_DB_MAX_POOLS",
-        default: Cow::Borrowed("4"),
-        purpose: "Maximum number of distinct database pools (one per unique connection \
-                  string). Raise if your app connects to many distinct databases.",
-        subsystem: Subsystem::Db,
-        class: Class::Tunable,
-    },
-    EnvVar {
         name: "IPE_DB_OP",
         default: Cow::Borrowed("unset"),
         purpose: "Database CLI op mode. Set to `migrate` to run pending migrations and \
@@ -771,25 +755,6 @@ static HAND_TABLE: &[EnvVar] = &[
                   Prevents OOM from unexpectedly large responses.",
         subsystem: Subsystem::Http,
         class: Class::Tunable,
-    },
-    EnvVar {
-        name: "IPE_HTTP_MAX_INFLIGHT",
-        default: Cow::Borrowed("1024"),
-        purpose: "Global cap on simultaneously in-flight HTTP requests at the \
-                  `Server.listen` front door. Bounds task/worker fan-out; requests \
-                  beyond the cap are backpressured and, with the request timeout \
-                  outermost, shed as a timeout rather than queued unboundedly.",
-        subsystem: Subsystem::Http,
-        class: Class::SecurityTunable,
-    },
-    EnvVar {
-        name: "IPE_HTTP_REQUEST_TIMEOUT",
-        default: Cow::Borrowed("30 (seconds)"),
-        purpose: "Per-request deadline (seconds) at the `Server.listen` front door. \
-                  A request — headers or body — that does not complete within the \
-                  window is dropped with 408, closing the slowloris hold-open vector.",
-        subsystem: Subsystem::Http,
-        class: Class::SecurityTunable,
     },
     // ── Observability ─────────────────────────────────────────────────────────
     EnvVar {
@@ -1027,9 +992,15 @@ static HAND_TABLE: &[EnvVar] = &[
     },
     EnvVar {
         name: "IPE_WEB_MAX_BODY_BYTES",
-        default: Cow::Borrowed("33554432 (32 MiB)"),
-        purpose: "Maximum inbound request-body size (bytes) for `/_ipe/event`. Raise \
-                  for large file uploads; lower to tighten the DoS floor.",
+        default: Cow::Borrowed(
+            "33554432 (32 MiB) for `Server.listen`; 5242880 (5 MiB) for `/_ipe/event`",
+        ),
+        purpose: "Maximum inbound request-body size (bytes), a positive decimal count. \
+                  One variable sets two ceilings: `Server.listen` request bodies and \
+                  `Ipe.Web`'s `/_ipe/event`. Set, it applies the same value to both; \
+                  unset, each keeps its own default, so raising it for large \
+                  `Server.listen` uploads also raises the `/_ipe/event` floor. Lower it \
+                  to tighten the DoS floor; `0` is refused.",
         subsystem: Subsystem::Web,
         class: Class::Tunable,
     },
@@ -1113,37 +1084,6 @@ static HAND_TABLE: &[EnvVar] = &[
         default: Cow::Borrowed("unset"),
         purpose: "Directory served at `/static/*`, set by whoever runs the app. \
                   Read once at startup. Path traversal is blocked by construction.",
-        subsystem: Subsystem::Web,
-        class: Class::Tunable,
-    },
-    EnvVar {
-        name: "IPE_WEB_STORE",
-        default: Cow::Borrowed("memory"),
-        purpose: "Session-store backend for the web server: `memory` (per-process, \
-                  lost on restart), `file` (persisted to `IPE_WEB_STORE_PATH`, no \
-                  database dependency), or `sqlite`/`postgres`/`redis` (persisted, \
-                  require the `db` or `redis_store` feature). `ipe dev watch` selects \
-                  `file` so a rebuild preserves live sessions even for a plain web \
-                  app. A persisted session survives a restart or a rolling restart \
-                  even across a purely-additive `Model` change (a new field added, \
-                  none removed or retyped): old state is kept and each new field \
-                  takes its `init` value; any non-additive change resets the session \
-                  to a fresh `init`. Requesting a backend the build lacks the \
-                  feature for is a fail-closed startup error, not a silent \
-                  downgrade — build with the feature or set \
-                  `IPE_WEB_STORE=file|memory`; any other value, empty included, \
-                  refuses startup too. A page request that cannot persist \
-                  its new session is refused with 503; an existing session whose \
-                  checkpoint fails stays live and is not evicted until a checkpoint \
-                  lands.",
-        subsystem: Subsystem::Web,
-        class: Class::Tunable,
-    },
-    EnvVar {
-        name: "IPE_WEB_STORE_PATH",
-        default: Cow::Borrowed("unset (temp file)"),
-        purpose: "Filesystem path for the `file` or `sqlite` session store. Ignored \
-                  when `IPE_WEB_STORE` is `memory`. Unset uses a per-process temporary file.",
         subsystem: Subsystem::Web,
         class: Class::Tunable,
     },
@@ -1356,6 +1296,62 @@ mod tests {
         assert!(
             entry.is_some_and(|v| v.default.starts_with(&expected)),
             "IPE_FILE_READ_MAX default must start with {expected:?}: {entry:?}"
+        );
+    }
+
+    /// The documented `Server.listen` body-ceiling default is the enforced runtime const.
+    #[test]
+    fn server_max_body_default_matches_runtime() {
+        let ceiling = ipe_runtime_rust::server::MAX_BODY_CEILING;
+        let entry = ENV_VARS.iter().find(|v| v.name == ceiling.name());
+        let expected = format!("{} ", ceiling.default_value());
+        assert!(
+            entry
+                .is_some_and(|v| v.default.starts_with(&expected)
+                    && v.default.contains(" for `Server.listen`;")),
+            "{} default must start with {expected:?} for `Server.listen`: {entry:?}",
+            ceiling.name()
+        );
+    }
+
+    /// The documented `/_ipe/event` body-ceiling default is the enforced runtime const.
+    #[test]
+    fn web_max_body_default_matches_runtime() {
+        let ceiling = ipe_runtime_rust::web::WEB_MAX_BODY_CEILING;
+        let entry = ENV_VARS.iter().find(|v| v.name == ceiling.name());
+        let expected = format!("; {} ", ceiling.default_value());
+        assert!(
+            entry.is_some_and(
+                |v| v.default.contains(&expected) && v.default.ends_with(" for `/_ipe/event`")
+            ),
+            "{} default must hold {expected:?} for `/_ipe/event`: {entry:?}",
+            ceiling.name()
+        );
+    }
+
+    /// The documented `IPE_DB_MAX_POOLS` default is the enforced runtime const.
+    #[test]
+    fn db_pools_default_matches_runtime() {
+        let ceiling = ipe_runtime_rust::system::DB_POOLS_CEILING;
+        let entry = ENV_VARS.iter().find(|v| v.name == ceiling.name());
+        let expected = ceiling.default_value().to_string();
+        assert!(
+            entry.is_some_and(|v| v.default == expected),
+            "{} default must be {expected:?}: {entry:?}",
+            ceiling.name()
+        );
+    }
+
+    /// The documented `IPE_DB_MAX_CONNECTIONS` default is the enforced runtime const.
+    #[test]
+    fn db_connections_default_matches_runtime() {
+        let ceiling = ipe_runtime_rust::system::DB_CONNECTIONS_CEILING;
+        let entry = ENV_VARS.iter().find(|v| v.name == ceiling.name());
+        let expected = ceiling.default_value().to_string();
+        assert!(
+            entry.is_some_and(|v| v.default == expected),
+            "{} default must be {expected:?}: {entry:?}",
+            ceiling.name()
         );
     }
 

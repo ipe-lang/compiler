@@ -64,7 +64,7 @@ fn write_project(test_name: &str, database_stage: &str) -> PathBuf {
 
 /// `build = { database = Postgres }` in `package.ipe` must cause the
 /// emitted `src/ipe_runtime/config.rs` to declare `sqlx::postgres::PgPool` /
-/// `PgRow` and `DB_USES_RETURNING_ID: bool = true` — NOT the sqlite template.
+/// `PgRow` and `DB_INSERT_KEY_EXPR: &str = "id"` — NOT the sqlite template.
 #[test]
 fn postgres_driver_selects_postgres_config_template() {
     let dir = write_project("postgres_select", ", build = { database = Postgres }");
@@ -79,7 +79,7 @@ fn postgres_driver_selects_postgres_config_template() {
     );
 
     // Under the default dependency model the DB driver aliases (`PgPool`/`PgRow`
-    // vs `SqlitePool`/`SqliteRow`, and the `DB_USES_RETURNING_ID` constant) live
+    // vs `SqlitePool`/`SqliteRow`, and the `DB_INSERT_KEY_EXPR` constant) live
     // inside the runtime crate, selected by the `db-postgres` / `db-sqlite`
     // feature — no `config.rs` is vendored into the user crate. The structural
     // wiring this test guards is therefore the FEATURE the emitted manifest

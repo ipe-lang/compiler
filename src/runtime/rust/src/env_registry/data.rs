@@ -1,8 +1,9 @@
 //! Data-store and serialisation limits.
 
-use super::{Doc, EnvEntry, Feature, JailRootsKey, Lifetime, Subsystem};
+use super::{CeilingKey, Doc, EnvEntry, Feature, JailRootsKey, Lifetime, Subsystem};
 use crate::env_grammar::Class;
 use crate::scratch_core::JailAttestation;
+use crate::system::{EnvCeiling, ZeroCeiling};
 
 /// The directories the run jail's launcher proved trusted with real ids.
 pub const JAIL_TRUSTED_ROOTS: JailRootsKey = JailRootsKey::new(
@@ -19,8 +20,56 @@ pub const JAIL_TRUSTED_ROOTS: JailRootsKey = JailRootsKey::new(
     },
 );
 
+/// The most connections one database pool holds.
+pub const DB_MAX_CONNECTIONS: CeilingKey = CeilingKey::new(
+    EnvCeiling::new(
+        "IPE_DB_MAX_CONNECTIONS",
+        16,
+        ZeroCeiling::Refused,
+        "decimal connection count",
+    ),
+    Doc {
+        class: Class::Tunable,
+        feature: Feature::Db,
+        lifetime: Lifetime::AtUse,
+        subsystem: Subsystem::Db,
+        purpose: "Maximum connections per database pool, a positive decimal count. \
+                  Raise for high-concurrency workloads; lower to reduce database load. \
+                  Read again at each connect; a value that is not a positive decimal \
+                  integer (`0` included) refuses the program before its first line, \
+                  and a later connect under such a value is refused.",
+    },
+);
+
+/// The most open pools of one kind the process holds.
+pub const DB_MAX_POOLS: CeilingKey = CeilingKey::new(
+    EnvCeiling::new(
+        "IPE_DB_MAX_POOLS",
+        32,
+        ZeroCeiling::Refused,
+        "decimal pool count",
+    ),
+    Doc {
+        class: Class::Tunable,
+        feature: Feature::Db,
+        lifetime: Lifetime::AtUse,
+        subsystem: Subsystem::Db,
+        purpose: "Maximum open database pools of one kind, a positive decimal count: \
+                  it bounds the cached `Db` pools (one per connection target) and, \
+                  separately, the live `Ipe.Db.Connection` pools. A connect that \
+                  would open one more is refused with a `LimitExceeded` error. Read \
+                  again at each connect; a value that is not a positive decimal \
+                  integer (`0` included) refuses the program before its first line, \
+                  and a later connect under such a value is refused.",
+    },
+);
+
 /// This subsystem's entries.
-pub const ENTRIES: &[EnvEntry] = &[JAIL_TRUSTED_ROOTS.entry()];
+pub const ENTRIES: &[EnvEntry] = &[
+    JAIL_TRUSTED_ROOTS.entry(),
+    DB_MAX_CONNECTIONS.entry(),
+    DB_MAX_POOLS.entry(),
+];
 
 /// The process's jail attestation.
 ///
@@ -40,6 +89,41 @@ pub fn fix_jail_attestation() {
 mod tests {
     use super::*;
     use std::env::VarError;
+
+    /// Each database ceiling is a registry entry, so the startup check refuses
+    /// a malformed value; the pools read the registry key's own ceiling.
+    #[test]
+    fn a_malformed_database_ceiling_refuses_startup() {
+        for (key, read) in [
+            (DB_MAX_CONNECTIONS, crate::system::DB_CONNECTIONS_CEILING),
+            (DB_MAX_POOLS, crate::system::DB_POOLS_CEILING),
+        ] {
+            assert_eq!(key.ceiling(), read, "{}", read.name());
+            let entry = key.entry();
+            assert!(
+                super::super::registry().any(|listed| listed.name() == entry.name()),
+                "{} is registered",
+                entry.name()
+            );
+            let judge = |raw: Result<String, VarError>| {
+                entry.grammar().check(entry.name(), entry.class(), raw)
+            };
+            for refused in ["0", "", "-1", "x", "4 ", "+4"] {
+                assert!(
+                    judge(Ok(refused.to_owned())).is_err(),
+                    "{}={refused:?} is refused",
+                    entry.name()
+                );
+            }
+            assert!(
+                judge(Err(VarError::NotUnicode(std::ffi::OsString::from("4")))).is_err(),
+                "a non-Unicode {} is refused",
+                entry.name()
+            );
+            assert!(judge(Ok("4".to_owned())).is_ok());
+            assert!(judge(Err(VarError::NotPresent)).is_ok());
+        }
+    }
 
     /// Every lookup the launcher did not write as a well-formed list attests nothing.
     #[test]
