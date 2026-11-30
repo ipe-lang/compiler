@@ -55,6 +55,7 @@ pub fn source_actions(
     let source = SourceModule {
         module: module.to_vec(),
         source: doc.text.to_owned(),
+        resolution: ipe_lint::Resolution::Unresolved,
     };
 
     if wants_organize && let Some(edit) = ipe_lint::organize_imports(&source, config) {

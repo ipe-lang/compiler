@@ -15,6 +15,7 @@ fn module(body: &str) -> SourceModule {
     SourceModule {
         module: vec!["Main".to_owned()],
         source: format!("module Main exposing (main)\n\nmain =\n{body}\n"),
+        resolution: crate::Resolution::Unresolved,
     }
 }
 
@@ -206,6 +207,7 @@ fn desugared_do_bind_is_not_a_source_call() {
         source: src,
         interner: &interner,
         ast: &ast,
+        resolution: &crate::Resolution::Unresolved,
     };
     let mut and_then_calls = 0_usize;
     let mut source_calls = Vec::new();

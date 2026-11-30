@@ -13,6 +13,7 @@ fn module(body: &str) -> SourceModule {
     SourceModule {
         module: vec!["Main".to_owned()],
         source: format!("module Main exposing (main)\n\nmain =\n{body}\n"),
+        resolution: crate::Resolution::Unresolved,
     }
 }
 
@@ -162,6 +163,7 @@ fn findings_with(config: &LintConfig, rule: &str, src: &str) -> Vec<Finding> {
     let m = SourceModule {
         module: vec!["Main".to_owned()],
         source: src.to_owned(),
+        resolution: crate::Resolution::Unresolved,
     };
     let Ok(report) = run(&[m], config, &crate::NeverCancel);
     report

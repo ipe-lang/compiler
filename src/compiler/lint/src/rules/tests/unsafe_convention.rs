@@ -32,6 +32,7 @@ fn findings(body: &str, shape: fn(&Expr_) -> bool) -> Vec<Finding> {
     let m = SourceModule {
         module: vec!["Main".to_owned()],
         source: src,
+        resolution: crate::Resolution::Unresolved,
     };
     let Ok(report) = run(&[m], &LintConfig::default(), &crate::NeverCancel);
     report

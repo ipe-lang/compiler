@@ -1,275 +1,334 @@
-//! `prim-param` — an exported signature takes a bare primitive at an API edge
-//! where a domain newtype fits.
+//! `prim-param` — an exported function takes a bare primitive and parses it inside.
 //!
-//! `connect : String -> Int -> Task Error Conn` is perfectly sound — the type
-//! checker must accept it. Whether *this* `Int` is a port that should be `Port`
-//! is contextual and heuristic, which is exactly why it is a lint, not a
-//! compiler error. The heuristic is deliberately conservative (false positives
-//! erode trust faster than misses): it fires only when a parameter's NAME, at an
-//! EXPORTED binding, matches a curated (name → newtype) pair AND the annotated
-//! type is the bare primitive that newtype wraps.
+//! `connect : Int -> Task Error Conn` is perfectly sound, and the type checker
+//! must accept it. The rule advises only on evidence that the primitive is an
+//! unparsed domain value: every use of the parameter in the body is the whole
+//! argument of one of the stdlib entry functions in [`ENTRIES`]
+//! (`Ipe.Net.fromInt port`, `port |> Ipe.Net.fromInt`, `Ipe.Net.fromInt <| port`).
+//! The function then parses on every call what its caller could parse once;
+//! taking the domain type moves the parse to the edge.
+//!
+//! Identity comes from the project resolver, never from a spelling: the entry
+//! function is the declaration the resolver bound the callee to, and each use
+//! of the parameter is an occurrence the resolver bound to the parameter's own
+//! binder. A module without resolution gets no finding. A parameter also used
+//! raw gets none either: the function needs the primitive itself.
 //!
 //! The finding is advisory: the remedy changes an exported signature and makes
-//! every caller handle a fallible parse, a design decision no mechanical edit
-//! can make.
+//! every caller handle the parse, a design decision no mechanical edit can make.
+
+use std::collections::BTreeMap;
+
+use ipe_diagnostics::{Located, Span};
+use ipe_intern::Symbol;
+use ipe_syntax::{Expr, Expr_, Pattern_, TypeAnnotation, Value};
 
 use crate::finding::Finding;
+use crate::resolved::{Resolved, ResolvedNames};
 use crate::rules::{self, Ctx};
 
-/// One curated correspondence: a parameter-name token, the bare primitive it
-/// is typically (mis)typed as, the newtype that fits, and the parse to reach it.
-struct Domain {
-    /// A lower-cased whole-token name that signals the domain (`port`). Matched
-    /// against a tokenized parameter name, never as a raw substring.
-    name_hint: &'static str,
-    /// The bare primitive constructor the parameter is annotated with (`Int`).
-    bare: &'static str,
-    /// The fully-qualified newtype that fits (`Ipe.Net.Port`).
-    newtype: &'static str,
-    /// The parse-at-the-edge constructor (`Port.fromInt`).
-    parse: &'static str,
+/// A bare primitive type an entry function takes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Prim {
+    /// The builtin `Int`.
+    Int,
+    /// The builtin `String`.
+    String,
 }
 
-/// The curated table, seeded from the stdlib newtypes that exist today. Kept
-/// small and specific — every entry names a real newtype with a real parser.
-/// Each entry has been verified against the stdlib source before being added:
-/// a domain is only added when a newtype AND a parse constructor both exist.
-const DOMAINS: &[Domain] = &[
-    Domain {
-        name_hint: "port",
-        bare: "Int",
-        newtype: "Ipe.Net.Port",
-        parse: "Port.fromInt",
+impl Prim {
+    /// The type's name as written in an annotation.
+    #[must_use]
+    pub const fn spelling(self) -> &'static str {
+        match self {
+            Self::Int => "Int",
+            Self::String => "String",
+        }
+    }
+}
+
+/// What an entry function does with the primitive it takes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EntryKind {
+    /// A fallible parse: the result is the newtype under `Result` or `Maybe`.
+    Parse,
+    /// A total conversion picking a unit: the result is the newtype itself.
+    Unit,
+}
+
+/// One stdlib entry function that turns a bare primitive into a domain type.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Entry {
+    /// The declaring stdlib module's dotted path segments.
+    pub module: &'static [&'static str],
+    /// The function's name.
+    pub function: &'static str,
+    /// The primitive the function takes.
+    pub bare: Prim,
+    /// The domain type the function produces, declared in [`Entry::module`].
+    pub newtype: &'static str,
+    /// Whether the function parses or picks a unit.
+    pub kind: EntryKind,
+}
+
+impl Entry {
+    /// The function's qualified name, such as `Ipe.Net.fromInt`.
+    #[must_use]
+    pub fn qualified_function(&self) -> String {
+        format!("{}.{}", self.module.join("."), self.function)
+    }
+
+    /// The domain type's qualified name, such as `Ipe.Net.Port`.
+    #[must_use]
+    pub fn qualified_newtype(&self) -> String {
+        format!("{}.{}", self.module.join("."), self.newtype)
+    }
+
+    /// Whether the declaration `module.name` is this entry function.
+    fn is(&self, module: &[String], name: &str) -> bool {
+        self.function == name
+            && module.len() == self.module.len()
+            && module.iter().zip(self.module).all(|(a, b)| a == b)
+    }
+}
+
+/// Every stdlib entry function whose application to a parameter is evidence.
+pub const ENTRIES: &[Entry] = &[
+    Entry {
+        module: &["Ipe", "Net"],
+        function: "fromInt",
+        bare: Prim::Int,
+        newtype: "Port",
+        kind: EntryKind::Parse,
     },
-    Domain {
-        name_hint: "url",
-        bare: "String",
-        newtype: "Ipe.Url.Url",
-        parse: "Url.fromString",
+    Entry {
+        module: &["Ipe", "Url"],
+        function: "fromString",
+        bare: Prim::String,
+        newtype: "Url",
+        kind: EntryKind::Parse,
     },
-    Domain {
-        name_hint: "href",
-        bare: "String",
-        newtype: "Ipe.Url.Url",
-        parse: "Url.fromString",
+    Entry {
+        module: &["Ipe", "Path"],
+        function: "fromString",
+        bare: Prim::String,
+        newtype: "Path",
+        kind: EntryKind::Parse,
     },
-    // `email`/`emailAddress` — `Ipe.Email.EmailAddress` with `Email.parseAddress`.
-    // Verified: `Ipe.Email` exports `EmailAddress` and `parseAddress : String ->
-    // Maybe EmailAddress`.
-    Domain {
-        name_hint: "email",
-        bare: "String",
-        newtype: "Ipe.Email.EmailAddress",
-        parse: "Email.parseAddress",
+    Entry {
+        module: &["Ipe", "Email"],
+        function: "parseAddress",
+        bare: Prim::String,
+        newtype: "EmailAddress",
+        kind: EntryKind::Parse,
     },
-    // `path`/`filePath` — `Ipe.Path.Path` with `Path.fromString`.
-    // Verified: `Ipe.Path` exports `Path` and `fromString : String ->
-    // Result Error Path`.
-    Domain {
-        name_hint: "path",
-        bare: "String",
-        newtype: "Ipe.Path.Path",
-        parse: "Path.fromString",
+    Entry {
+        module: &["Ipe", "Ui"],
+        function: "imageSrc",
+        bare: Prim::String,
+        newtype: "MediaTarget",
+        kind: EntryKind::Parse,
     },
-    Domain {
-        name_hint: "filepath",
-        bare: "String",
-        newtype: "Ipe.Path.Path",
-        parse: "Path.fromString",
+    Entry {
+        module: &["Ipe", "Duration"],
+        function: "millis",
+        bare: Prim::Int,
+        newtype: "Duration",
+        kind: EntryKind::Unit,
     },
-    // `timeout`/`delay`/`interval`/`ttl`/`duration` — `Ipe.Duration.Duration`
-    // with `Duration.millis` as the most general constructor.
-    // Verified: `Ipe.Duration` exports `Duration` and `millis : Int -> Duration`.
-    Domain {
-        name_hint: "timeout",
-        bare: "Int",
-        newtype: "Ipe.Duration.Duration",
-        parse: "Duration.millis",
+    Entry {
+        module: &["Ipe", "Duration"],
+        function: "seconds",
+        bare: Prim::Int,
+        newtype: "Duration",
+        kind: EntryKind::Unit,
     },
-    Domain {
-        name_hint: "delay",
-        bare: "Int",
-        newtype: "Ipe.Duration.Duration",
-        parse: "Duration.millis",
-    },
-    Domain {
-        name_hint: "interval",
-        bare: "Int",
-        newtype: "Ipe.Duration.Duration",
-        parse: "Duration.millis",
-    },
-    Domain {
-        name_hint: "ttl",
-        bare: "Int",
-        newtype: "Ipe.Duration.Duration",
-        parse: "Duration.millis",
-    },
-    Domain {
-        name_hint: "duration",
-        bare: "Int",
-        newtype: "Ipe.Duration.Duration",
-        parse: "Duration.millis",
-    },
-    // `imageTarget`/`mediaSrc`/`mediaTarget` — `Ipe.Ui.MediaTarget` with
-    // `Ui.imageSrc`. Verified: `Ipe.Ui` exports `MediaTarget` and
-    // `imageSrc : String -> Result Error MediaTarget`.
-    // NOTE: bare `src` is NOT added — see the comment below.
-    Domain {
-        name_hint: "imagetarget",
-        bare: "String",
-        newtype: "Ipe.Ui.MediaTarget",
-        parse: "Ui.imageSrc",
-    },
-    Domain {
-        name_hint: "mediasrc",
-        bare: "String",
-        newtype: "Ipe.Ui.MediaTarget",
-        parse: "Ui.imageSrc",
-    },
-    Domain {
-        name_hint: "mediatarget",
-        bare: "String",
-        newtype: "Ipe.Ui.MediaTarget",
-        parse: "Ui.imageSrc",
-    },
-    // A media `src` is deliberately NOT a domain here. Unlike `url`/`href`, the
-    // name `src` is overloaded — it reads equally as a media source (an
-    // `Ipe.Ui.MediaTarget` fetch sink) or as source text (a parser input
-    // `String`, e.g. `Parser.run parser src`). A name-only heuristic cannot
-    // tell them apart, so steering every `src : String` to `MediaTarget` would
-    // misfire on legitimate source-text params — the false positive this rule's
-    // conservative contract forbids. The media-`src` boundary is instead closed
-    // in the type surface (`Html.Attributes.src`/`Ui.image` take a `MediaTarget`,
-    // never a bare `String`).
-    //
-    // `data`/`payload`/`body` for `Bytes` — `Ipe.Bytes.Bytes` with
-    // `Bytes.fromString`. Verified: `Ipe.Bytes` exports `Bytes` and
-    // `fromString : String -> Bytes`.
-    Domain {
-        name_hint: "payload",
-        bare: "String",
-        newtype: "Ipe.Bytes.Bytes",
-        parse: "Bytes.fromString",
+    Entry {
+        module: &["Ipe", "Duration"],
+        function: "minutes",
+        bare: Prim::Int,
+        newtype: "Duration",
+        kind: EntryKind::Unit,
     },
 ];
 
+/// Each occurrence span that is the whole argument of an entry application.
+type Evidence = BTreeMap<Span, &'static Entry>;
+
+/// Each binder span with the spans of its occurrences, the binder excluded.
+type Occurrences = BTreeMap<Span, Vec<Span>>;
+
+/// One flat operator chain's leading operands, each with the operator after it.
+type Chain = [(Expr, Located<Symbol>)];
+
+/// The rule's findings over one module.
+#[must_use]
 pub fn check(ctx: &Ctx) -> Vec<Finding> {
+    let Some(names) = ctx.resolved() else {
+        return Vec::new();
+    };
+    let evidence = evidence(ctx, names);
+    if evidence.is_empty() {
+        return Vec::new();
+    }
+    let occurrences = occurrences(names);
     let mut findings = Vec::new();
     for (value, ann) in rules::annotated_values(ctx) {
         if !rules::is_exported(ctx, value.value.name.value) {
             continue;
         }
         let (params, _ret) = rules::flatten_arrow(&ann.value);
-        // Parameter names come from the binding's argument patterns; a param
-        // without a plain-variable pattern (a wildcard, a destructure) carries no
-        // name to match on and is skipped.
-        for (idx, param_ty) in params.iter().enumerate() {
-            let Some(param_name) = nth_param_name(ctx, value, idx) else {
+        for (pattern, param_ty) in value.value.patterns.iter().zip(params) {
+            let Pattern_::PVar(param) = &pattern.value else {
                 continue;
             };
-            let Some(bare) = rules::con_head_name(ctx, param_ty) else {
+            let Some(entry) = sole_entry(&occurrences, &evidence, pattern.span) else {
                 continue;
             };
-            let tokens = tokenize_name(param_name);
-            let head = head_noun(&tokens);
-            for domain in DOMAINS {
-                if bare == domain.bare && head == Some(domain.name_hint) {
-                    let name = ctx.text(value.value.name.value);
-                    findings.push(ctx.advisory(
-                        "prim-param",
-                        ann.span,
-                        format!(
-                            "exported `{name}` takes a bare `{bare}` for `{param_name}` where \
-                             `{}` fits",
-                            domain.newtype
-                        ),
-                        vec![
-                            format!(
-                                "`{}` makes an invalid `{param_name}` unrepresentable; parse at \
-                                 the edge with `{}`",
-                                domain.newtype, domain.parse
-                            ),
-                            "suppress: `-- ipe-lint: allow prim-param`".to_owned(),
-                        ],
-                    ));
-                    break;
-                }
+            if is_bare(ctx, param_ty, entry.bare) {
+                findings.push(finding(ctx, value, ann.span, ctx.text(*param), entry));
             }
         }
     }
     findings
 }
 
-/// Split a parameter name into lower-cased segments on token boundaries, so a
-/// `name_hint` is matched against a whole token (the head noun, via
-/// [`head_noun`]), never a raw substring — `ttl` must not match inside
-/// `throttle`. Boundaries: `_`, a camelCase hump (lower→upper), a letter↔digit
-/// transition, and the end of an acronym run (`HTTPTimeout` → `HTTP` |
-/// `Timeout`, so the fused acronym does not swallow the `timeout` hint). Total
-/// and bounded — one linear pass, no panic on empty, all-digit, or unicode names.
+/// The entry the binder at `binder` is applied to at every occurrence.
 ///
-/// `httpTimeout` → [`http`, `timeout`]; `read_ttl` → [`read`, `ttl`];
-/// `HTTPTimeout` → [`http`, `timeout`]; `readTtl2` → [`read`, `ttl`, `2`].
-fn tokenize_name(name: &str) -> Vec<String> {
-    let chars: Vec<char> = name.chars().collect();
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    for (i, &ch) in chars.iter().enumerate() {
-        if ch == '_' {
-            if !current.is_empty() {
-                tokens.push(std::mem::take(&mut current));
-            }
-            continue;
-        }
-        let boundary = match (i.checked_sub(1).and_then(|j| chars.get(j).copied()), ch) {
-            (Some(p), _) => {
-                // camelCase hump (lower→upper), letter↔digit, or the end of an
-                // acronym run: an UPPER preceded by an UPPER but followed by a
-                // lower starts a new word (`HTTPTimeout` → `HTTP` | `Timeout`),
-                // so a fused acronym does not swallow the next word's hint.
-                (p.is_ascii_lowercase() && ch.is_ascii_uppercase())
-                    || (p.is_ascii_alphabetic() && ch.is_ascii_digit())
-                    || (p.is_ascii_digit() && ch.is_ascii_alphabetic())
-                    || (p.is_ascii_uppercase()
-                        && ch.is_ascii_uppercase()
-                        && chars.get(i + 1).is_some_and(char::is_ascii_lowercase))
-            }
-            (None, _) => false,
-        };
-        if boundary && !current.is_empty() {
-            tokens.push(std::mem::take(&mut current));
-        }
-        current.extend(ch.to_lowercase());
-    }
-    if !current.is_empty() {
-        tokens.push(current);
-    }
-    tokens
+/// The first occurrence in source order names it; `None` when there is no
+/// occurrence or one is not the whole argument of an entry application.
+fn sole_entry(
+    occurrences: &Occurrences,
+    evidence: &Evidence,
+    binder: Span,
+) -> Option<&'static Entry> {
+    let spans = occurrences.get(&binder)?;
+    let mut entries = spans.iter().map(|span| evidence.get(span).copied());
+    let first = entries.next()??;
+    entries.all(|entry| entry.is_some()).then_some(first)
 }
 
-/// The head-noun token of a parameter name: the last token that is not a pure
-/// numeric suffix. A domain hint matches only the head, so `userEmail`/`readTtl`
-/// (head `email`/`ttl`) flag but `emailBody`/`pathSegment` (head `body`/`segment`
-/// — the value is a body/segment, not an email/path) do not. A trailing numeric
-/// disambiguator (`readTtl2`) is skipped so it does not mask the real head.
-fn head_noun(tokens: &[String]) -> Option<&str> {
-    tokens
-        .iter()
-        .rev()
-        .find(|t| !t.bytes().all(|b| b.is_ascii_digit()))
-        .map(String::as_str)
+/// Whether `ty` is the bare builtin `prim`, unqualified and unapplied.
+///
+/// The parameter is the argument of an entry taking the builtin, so in a
+/// well-typed module this spelling names the builtin itself.
+fn is_bare(ctx: &Ctx, ty: &TypeAnnotation, prim: Prim) -> bool {
+    match ty {
+        TypeAnnotation::TType(qualifier, segments, args) => {
+            ctx.text(*qualifier).is_empty()
+                && args.is_empty()
+                && matches!(segments.as_slice(), [only] if ctx.text(*only) == prim.spelling())
+        }
+        TypeAnnotation::TLambda(..)
+        | TypeAnnotation::TVar(_)
+        | TypeAnnotation::TUnit
+        | TypeAnnotation::TTuple(_)
+        | TypeAnnotation::TRecord(_)
+        | TypeAnnotation::TRecordOpen(..) => false,
+    }
 }
 
-/// The name of the `idx`-th parameter of `value`, when that parameter is a plain
-/// variable pattern. A wildcard or destructuring pattern yields `None`.
-fn nth_param_name<'a>(
-    ctx: &'a Ctx,
-    value: &ipe_diagnostics::Located<ipe_syntax::Value>,
-    idx: usize,
-) -> Option<&'a str> {
-    use ipe_syntax::Pattern_;
-    match value.value.patterns.get(idx).map(|p| &p.value) {
-        Some(Pattern_::PVar(sym)) => Some(ctx.text(*sym)),
-        _ => None,
+/// The advisory finding for parameter `param` of `value`, over its signature.
+fn finding(
+    ctx: &Ctx,
+    value: &Located<Value>,
+    signature: Span,
+    param: &str,
+    entry: &Entry,
+) -> Finding {
+    let name = ctx.text(value.value.name.value);
+    let function = entry.qualified_function();
+    let message = match entry.kind {
+        EntryKind::Parse => format!(
+            "exported `{name}` parses `{param}` with `{function}` inside; take `{}` and let \
+             the caller parse",
+            entry.qualified_newtype()
+        ),
+        EntryKind::Unit => format!(
+            "exported `{name}` turns `{param}` into a `{newtype}` with `{function}`; take \
+             `{newtype}` and let the caller pick the unit",
+            newtype = entry.newtype
+        ),
+    };
+    ctx.advisory(
+        "prim-param",
+        signature,
+        message,
+        vec!["suppress: `-- ipe-lint: allow prim-param`".to_owned()],
+    )
+}
+
+/// Group every local occurrence the resolver recorded by the binder it names.
+fn occurrences(names: &ResolvedNames) -> Occurrences {
+    let mut by_binder = Occurrences::new();
+    for (span, resolved) in names.entries() {
+        if let Resolved::Local { binder } = resolved
+            && span != *binder
+        {
+            by_binder.entry(*binder).or_default().push(span);
+        }
+    }
+    by_binder
+}
+
+/// Every local-variable occurrence that is the whole argument of an entry
+/// application: `f x`, `x |> f` or `f <| x`.
+fn evidence(ctx: &Ctx, names: &ResolvedNames) -> Evidence {
+    let mut found = Evidence::new();
+    rules::visit_exprs(ctx, &mut |expr| match &expr.value {
+        Expr_::Call(callee, args) => {
+            if let [arg] = args.as_slice() {
+                record(&mut found, names, callee, arg);
+            }
+        }
+        Expr_::Binops(pairs, last) => chain_evidence(ctx, &mut found, names, pairs, last),
+        _ => {}
+    });
+    found
+}
+
+/// The entry applications a flat operator chain spells with `|>` or `<|`.
+///
+/// `x |> f` counts only when `x` opens the chain and the operator after `f`,
+/// if any, is `|>` again; `f <| x` only when `x` closes the chain and the
+/// operator before `f`, if any, is `<|` again. Any other neighbour binds
+/// tighter and takes `x` or `f` into a larger operand.
+fn chain_evidence(
+    ctx: &Ctx,
+    found: &mut Evidence,
+    names: &ResolvedNames,
+    pairs: &Chain,
+    last: &Expr,
+) {
+    let op = |i: usize| pairs.get(i).map(|(_, op)| ctx.text(op.value));
+    if let Some((arg, _)) = pairs.first()
+        && op(0) == Some("|>")
+        && matches!(op(1), None | Some("|>"))
+    {
+        let callee = pairs.get(1).map_or(last, |(operand, _)| operand);
+        record(found, names, callee, arg);
+    }
+    if let Some(at) = pairs.len().checked_sub(1)
+        && let Some((callee, _)) = pairs.get(at)
+        && op(at) == Some("<|")
+        && at
+            .checked_sub(1)
+            .is_none_or(|before| op(before) == Some("<|"))
+    {
+        record(found, names, callee, last);
+    }
+}
+
+/// Record `arg` as evidence when it is a local variable and `callee` resolves
+/// to an entry function.
+fn record(found: &mut Evidence, names: &ResolvedNames, callee: &Expr, arg: &Expr) {
+    if !matches!(arg.value, Expr_::VarLocal(_)) {
+        return;
+    }
+    let Some(Resolved::Decl { module, name }) = names.get(callee.span) else {
+        return;
+    };
+    if let Some(entry) = ENTRIES.iter().find(|entry| entry.is(module, name)) {
+        found.insert(arg.span, entry);
     }
 }
