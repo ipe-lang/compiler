@@ -158,6 +158,7 @@ fn compile_worker_is_cancelled_by_a_concurrent_input_edit() {
                     &sources,
                     &entry_for_worker,
                     Path::new("<test>"),
+                    &ipe_diagnostics::LookedIn::Unrecorded,
                     config,
                 )
             }))
@@ -234,7 +235,14 @@ fn the_same_fixture_compiles_cleanly_without_a_concurrent_edit() {
         },
     );
 
-    let result =
-        ipe::compile_prepared(&db, root, &sources, &main_path, Path::new("<test>"), config);
+    let result = ipe::compile_prepared(
+        &db,
+        root,
+        &sources,
+        &main_path,
+        Path::new("<test>"),
+        &ipe_diagnostics::LookedIn::Unrecorded,
+        config,
+    );
     assert!(result.is_ok(), "fixture must compile cleanly on its own");
 }

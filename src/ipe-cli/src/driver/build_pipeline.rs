@@ -823,6 +823,26 @@ pub fn build_loose_file_into(
         &SettingsSource::Loose,
         options,
     )
+    .map_err(|error| searched_in_entry_dir(error, entry))
+}
+
+/// `error`, its module-not-found naming the file it looked for in `entry`'s directory.
+///
+/// A loose file's imports resolve under the entry's directory alone, so that
+/// directory is the whole search.
+fn searched_in_entry_dir(error: CliError, entry: &Path) -> CliError {
+    let CliError::Pipeline { file, src, diag } = error else {
+        return error;
+    };
+    let dir = entry
+        .parent()
+        .map_or_else(String::new, |dir| dir.display().to_string());
+    let looked_in = ipe_diagnostics::LookedIn::Dirs([Box::<str>::from(dir)].into());
+    CliError::Pipeline {
+        file,
+        src,
+        diag: Box::new((*diag).with_looked_in(&looked_in)),
+    }
 }
 
 /// Build the test program `view` of the project `root`, for the host `host` asks for.
@@ -1455,7 +1475,16 @@ fn compile_source_set_here(
     let ir_target = settings.target;
     let config = ipe_db::BuildConfig::new(db, settings);
 
-    let emitted = match compile_prepared(db, source_root, sources, entry_path, blame_path, config) {
+    let looked_in = front.set.looked_in();
+    let emitted = match compile_prepared(
+        db,
+        source_root,
+        sources,
+        entry_path,
+        blame_path,
+        looked_in,
+        config,
+    ) {
         Ok(emitted) => emitted,
         Err(e) => return (Err(e), CacheOutcome::Miss),
     };
@@ -1893,6 +1922,9 @@ pub fn gate_decoder_pipelines(
 /// re-uses; running the loop here first (also on the `check`/analysis paths)
 /// makes a canon-error diagnostic frame against its own file on every surface.
 ///
+/// `looked_in` is the directories the caller read `sources` from, in search
+/// order; a module-not-found names the file it looked for in each.
+///
 /// # Errors
 /// [`CliError::Pipeline`] carrying the first module's canon error;
 /// [`CliError::Usage`] if a topo-ordered module is absent from the source map.
@@ -1902,13 +1934,14 @@ pub fn attribute_canon_errors(
     sources: &BTreeMap<Vec<String>, (PathBuf, String)>,
     entry_file: ipe_db::SourceFile,
     blame_path: &Path,
+    looked_in: &ipe_diagnostics::LookedIn,
 ) -> Result<(), CliError> {
     let topo = ipe_db::topo_order(db, source_root, entry_file)
         .clone()
         .map_err(|diag| CliError::Pipeline {
             file: blame_path.to_path_buf(),
             src: String::new(),
-            diag: Box::new(diag),
+            diag: Box::new(diag.with_looked_in(looked_in)),
         })?;
     for mod_path in topo.iter() {
         let Some((path, src)) = sources.get(mod_path) else {
@@ -1926,7 +1959,7 @@ pub fn attribute_canon_errors(
             .map_err(|diag| CliError::Pipeline {
                 file: path.clone(),
                 src: src.clone(),
-                diag: Box::new(diag),
+                diag: Box::new(diag.with_looked_in(looked_in)),
             })?;
     }
     Ok(())
@@ -2133,6 +2166,7 @@ pub fn compile_prepared(
     sources: &BTreeMap<Vec<String>, (PathBuf, String)>,
     entry_path: &[String],
     blame_path: &Path,
+    looked_in: &ipe_diagnostics::LookedIn,
     config: ipe_db::BuildConfig,
 ) -> Result<ipe_backend::EmittedProject, CliError> {
     // The build-wide interner is owned by the database (Option 3a) so the
@@ -2151,7 +2185,7 @@ pub fn compile_prepared(
     // `check`/analysis surfaces reuse (`attribute_canon_errors`), so a
     // canon-error diagnostic frames against its own file on every surface.
     // `linked_program` below re-demands these memos.
-    attribute_canon_errors(db, source_root, sources, entry_file, blame_path)?;
+    attribute_canon_errors(db, source_root, sources, entry_file, blame_path, looked_in)?;
 
     // Link → infer → lower → emit on the merged module. Blame link/lower/emit
     // errors on the entry file; infer errors and warnings are attributed to the
@@ -4155,7 +4189,8 @@ pub fn build_parsed_project_into(
     let (sources, discovered, deps) = super::read_package_modules(manifest)?;
     refuse_debugger_without_runtime_dep(options.debugger, options.runtime_emit)?;
     refuse_webview_off_web(host, manifest, &sources)?;
-    let source_set = super::PackageSourceSet::assemble(sources, discovered, manifest_path, deps)?;
+    let source_set = super::PackageSourceSet::assemble(sources, discovered, manifest_path, deps)?
+        .searched_in(super::manifest_looked_in(manifest));
     build_from_sources_for(
         manifest,
         manifest_path,

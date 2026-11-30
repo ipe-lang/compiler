@@ -1409,6 +1409,7 @@ fn run_inner(
                     .collect();
                 let entry_path = resolved.entry_path.clone();
                 let blame_path = resolved.blame_path();
+                let looked_in = SourceDir::Src.looked_in();
                 let worker_tx = evt_tx.clone();
                 let spawned = threads::spawn_named(ThreadRole::WatchCompile, move || {
                     // Measure the salsa warm-compile on the worker thread: the
@@ -1423,6 +1424,7 @@ fn run_inner(
                                 &sources,
                                 &entry_path,
                                 &blame_path,
+                                &looked_in,
                                 cfg,
                             )
                         })) {

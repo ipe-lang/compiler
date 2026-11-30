@@ -69,7 +69,16 @@ fn compile_here(src: String) -> Result<(), CliError> {
         crate::runtime_embed::BundleRole::Out,
     );
     let config = ipe_db::BuildConfig::new(&db, settings);
-    compile_prepared(&db, root, &sources, &main, blame, config).map(|_| ())
+    compile_prepared(
+        &db,
+        root,
+        &sources,
+        &main,
+        blame,
+        &ipe_diagnostics::LookedIn::Unrecorded,
+        config,
+    )
+    .map(|_| ())
 }
 
 /// The span of `result` when it is the parser's `NestingTooDeep` refusal.

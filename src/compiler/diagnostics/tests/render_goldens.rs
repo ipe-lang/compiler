@@ -20,8 +20,9 @@ use std::path::PathBuf;
 use ipe_diagnostics::{
     AliasExpansionKind, BindingSite, Candidates, Construct, CustomElementRefusal,
     CustomElementShape, Diagnostic, EditTarget, Expected, ExpectedSet, Feature,
-    InterpolationDefect, LowerError, NameError, OpenerText, ParseError, Refutation, SortedNames,
-    Span, TokenKind, TripleStringDefect, TyDoc, TypeError, WidgetFileRefusal, suggest,
+    InterpolationDefect, LookedIn, LowerError, ModuleFile, ModuleSpace, NameError, OpenerText,
+    ParseError, Refutation, SortedNames, Span, TokenKind, TripleStringDefect, TyDoc, TypeError,
+    WidgetFileRefusal, suggest,
 };
 
 // ---------------------------------------------------------------------------
@@ -429,6 +430,10 @@ fn golden_name_module_not_found_multi_suggestion() -> Result<(), Box<dyn std::er
         span: Span::new(34, 39),
         msg: NameError::ModuleNotFound {
             name: "Httpp".into(),
+            space: Box::new(ModuleSpace::Sources {
+                file: ModuleFile::of(&["Httpp"]),
+                looked_in: LookedIn::Dirs(["src"].map(Box::<str>::from).into()),
+            }),
             suggestions: Candidates::hints(ranked("Httpp", &["Https", "Http"])),
         },
     };

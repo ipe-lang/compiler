@@ -9,10 +9,10 @@ use ipe_diagnostics::suggest::{Cap, Hit, Policy, Query, Shape, Spelling, Thresho
 use ipe_diagnostics::{
     AliasExpansionKind, AliasRowFault, Candidates, CmdSubShapeMismatch, CodecAutoRejection,
     CtorWithheld, CustomElementRefusal, CustomElementShape, DResult, Diagnostic, EditTarget,
-    ImportedAs, Located, ModulePlacementReason, ModulePlacementRejection, NameError, ParseError,
-    SealRejection, SortedNames, Span, StdlibReach, TypeError,
+    ImportedAs, Located, LookedIn, ModuleFile, ModulePlacementReason, ModulePlacementRejection,
+    ModuleSpace, NameError, ParseError, SealRejection, SortedNames, Span, StdlibReach, TypeError,
 };
-use ipe_intern::{Interner, Symbol, SynthStem};
+use ipe_intern::{Interner, STDLIB_ROOT, Symbol, SynthStem};
 use ipe_kernels::{
     AppSurface, BuiltinRow, BuiltinTag, BuiltinType, SealClass, StdlibKernel, TypeParams,
     WebCapability,
@@ -823,7 +823,7 @@ fn canonicalise_module_refusing(
     // local declaration does.
     // The `Ipe` root symbol, used below to discriminate a stdlib-kernel import
     // (absent from `deps`, qualifier-resolved) from a compiled-source stdlib dep.
-    let ipe_sym = interner.intern("Ipe")?;
+    let ipe_sym = interner.intern(STDLIB_ROOT)?;
     for import in &m.imports {
         let dep_path = &import.name.value;
         // A stdlib kernel module binds from its pre-installed qualifier tables.
@@ -856,10 +856,17 @@ fn canonicalise_module_refusing(
             // (`Rust.Firestore` against the project's own modules) is beyond the
             // edit-distance ceiling, so it yields none rather than the whole list.
             let sugg = ranked_names(&name, Shape::Dotted, catalog.paths());
+            // Canon sees the module graph, not the directories it was read
+            // from; the front end that read the sources records those.
+            let space = ModuleSpace::Sources {
+                file: ModuleFile::of(&name.split('.').collect::<Vec<_>>()),
+                looked_in: LookedIn::Unrecorded,
+            };
             Diagnostic::Name {
                 span: import.name.span,
                 msg: NameError::ModuleNotFound {
                     suggestions: Candidates::at(EditTarget::whole(import.name.span, &name), sugg),
+                    space: Box::new(space),
                     name,
                 },
             }
@@ -2016,7 +2023,7 @@ fn reject_unknown_ipe_import_with_candidates(
     catalog: &crate::ModuleCatalog,
     interner: &mut Interner,
 ) -> DResult<()> {
-    let ipe_sym = interner.intern("Ipe")?;
+    let ipe_sym = interner.intern(STDLIB_ROOT)?;
     for import in imports {
         let dep_path = &import.name.value;
         if dep_path.first().copied().is_none_or(|s| s != ipe_sym) {
@@ -2031,6 +2038,7 @@ fn reject_unknown_ipe_import_with_candidates(
             span: import.name.span,
             msg: NameError::ModuleNotFound {
                 suggestions: Candidates::at(EditTarget::whole(import.name.span, &name), sugg),
+                space: Box::new(ModuleSpace::Stdlib),
                 name,
             },
         });

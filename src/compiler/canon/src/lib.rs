@@ -267,7 +267,9 @@ pub fn canonicalise_module_partial(
 mod tests {
     use super::*;
     use ast::{Def, Expr, Expr_, Pattern_};
-    use ipe_diagnostics::{Diagnostic, NameError, Span, StdlibReach};
+    use ipe_diagnostics::{
+        Diagnostic, LookedIn, ModuleFile, ModuleSpace, NameError, Span, StdlibReach,
+    };
     use ipe_intern::Symbol;
 
     const GOLDEN: &str = include_str!("../../../../tests/golden/basics/src/Main.ipe");
@@ -930,7 +932,12 @@ mod tests {
         // bogus import — with the gate reverted the program canonicalises clean.
         let err = canon_module_err("module Main exposing (main)\nimport Ipe.Crpyto\n\nmain = 0\n");
         let Some(Diagnostic::Name {
-            msg: NameError::ModuleNotFound { name, suggestions },
+            msg:
+                NameError::ModuleNotFound {
+                    name,
+                    space,
+                    suggestions,
+                },
             ..
         }) = err
         else {
@@ -941,10 +948,54 @@ mod tests {
             return;
         };
         assert_eq!(&*name, "Ipe.Crpyto");
+        assert_eq!(
+            *space,
+            ModuleSpace::Stdlib,
+            "an `Ipe.` miss searched the stdlib"
+        );
         assert!(
             suggestions.names().any(|s| s == "Ipe.Crypto"),
             "should suggest `Ipe.Crypto`, got {suggestions:?}"
         );
+    }
+
+    /// An `import` of a project module no source declares names the project
+    /// space and the module's file, never the standard library. Canon leaves
+    /// the directories unrecorded: only the front end knows which it read.
+    #[test]
+    fn unknown_project_import_names_the_source_space_and_its_file() {
+        let cases: [(&str, &[&str], &str); 2] = [
+            ("Migrations", &["Migrations"], "Migrations.ipe"),
+            ("Db.Migrations", &["Db", "Migrations"], "Db/Migrations.ipe"),
+        ];
+        for (import, segments, file) in cases {
+            let err = canon_module_err(&format!(
+                "module Main exposing (main)\nimport {import}\n\nmain = 0\n"
+            ));
+            let Some(Diagnostic::Name {
+                msg: NameError::ModuleNotFound { name, space, .. },
+                ..
+            }) = err
+            else {
+                assert!(
+                    false_marker(),
+                    "expected ModuleNotFound (IPE-N0020), got {err:?}"
+                );
+                return;
+            };
+            assert_eq!(&*name, import);
+            assert_eq!(
+                *space,
+                ModuleSpace::Sources {
+                    file: ModuleFile::of(segments),
+                    looked_in: LookedIn::Unrecorded,
+                }
+            );
+            assert!(
+                matches!(&*space, ModuleSpace::Sources { file: got, .. } if got.as_str() == file),
+                "{space:?}"
+            );
+        }
     }
 
     /// The `exposing`-list form of a typo'd stdlib import must fail the SAME way
@@ -957,7 +1008,9 @@ mod tests {
             "module Main exposing (main)\nimport Ipe.Crpyto exposing (sha256)\n\nmain = 0\n",
         );
         let Some(Diagnostic::Name {
-            msg: NameError::ModuleNotFound { name, suggestions },
+            msg: NameError::ModuleNotFound {
+                name, suggestions, ..
+            },
             ..
         }) = err
         else {

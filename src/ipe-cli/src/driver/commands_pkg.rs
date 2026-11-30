@@ -3726,6 +3726,7 @@ pub struct PackageSourceSet {
     ffi_injected: std::collections::BTreeSet<Vec<String>>,
     ffi_emit: Option<ipe_backend_rust::FfiEmit>,
     deps: project::CompiledDeps,
+    looked_in: ipe_diagnostics::LookedIn,
 }
 
 /// The parts of a [`PackageSourceSet`] the compile core reads.
@@ -3760,7 +3761,8 @@ impl PackageSourceSet {
     pub fn read(manifest_path: &Path) -> Result<Self, CliError> {
         let manifest = project::parse_manifest(manifest_path)?;
         let (sources, entries, deps) = read_package_modules(&manifest)?;
-        Self::assemble(sources, entries, manifest_path, deps)
+        Ok(Self::assemble(sources, entries, manifest_path, deps)?
+            .searched_in(manifest_looked_in(&manifest)))
     }
 
     /// The source set of a captured package: its modules as the snapshot holds them, never re-read.
@@ -3771,12 +3773,13 @@ impl PackageSourceSet {
     /// a dependency.
     pub fn from_snapshot(snapshot: &project::PackageSnapshot) -> Result<Self, CliError> {
         let deps = snapshot.manifest().compiled_dependencies()?;
-        Self::assemble(
+        Ok(Self::assemble(
             snapshot.sources().clone(),
             snapshot.modules().to_vec(),
             &snapshot_manifest_path(snapshot),
             deps,
-        )
+        )?
+        .searched_in(manifest_looked_in(snapshot.manifest())))
     }
 
     /// The source set of the test program `view`: its universe as the snapshot holds it, never re-read.
@@ -3811,6 +3814,7 @@ impl PackageSourceSet {
             ffi_injected: view.ffi().injected.clone(),
             ffi_emit: view.ffi().emit.clone(),
             deps: view.compiled_deps().clone(),
+            looked_in: SourceDir::Tests.looked_in(),
         }
     }
 
@@ -3855,6 +3859,7 @@ impl PackageSourceSet {
             ffi_injected: snapshot.ffi().injected.clone(),
             ffi_emit: snapshot.ffi().emit.clone(),
             deps: snapshot.compiled_deps().clone(),
+            looked_in: SourceDir::Src.looked_in(),
         }
     }
 
@@ -3862,7 +3867,8 @@ impl PackageSourceSet {
     ///
     /// `blame_path` is the project manifest or entry file the FFI catalog
     /// search walks up from; `deps` proves the dependencies were honored or
-    /// refused.
+    /// refused. The directories `sources` were read from stay unrecorded
+    /// until [`PackageSourceSet::searched_in`] names them.
     ///
     /// # Errors
     /// The FFI catalog errors of [`ffi::prepare_ffi`].
@@ -3886,7 +3892,20 @@ impl PackageSourceSet {
             ffi_injected: ffi.injected,
             ffi_emit: ffi.emit,
             deps,
+            looked_in: ipe_diagnostics::LookedIn::Unrecorded,
         })
+    }
+
+    /// The same source set, its modules read from `looked_in`, in search order.
+    #[must_use]
+    pub fn searched_in(self, looked_in: ipe_diagnostics::LookedIn) -> Self {
+        Self { looked_in, ..self }
+    }
+
+    /// The directories the modules were read from, in search order.
+    #[must_use]
+    pub const fn looked_in(&self) -> &ipe_diagnostics::LookedIn {
+        &self.looked_in
     }
 
     /// The `src/ffi.rs` text the build writes, when the package binds any crate.
@@ -3944,8 +3963,29 @@ impl PackageSourceSet {
             ffi_injected: self.ffi_injected.clone(),
             ffi_emit: self.ffi_emit.clone(),
             deps: self.deps.clone(),
+            looked_in: self.looked_in.clone(),
         }
     }
+}
+
+/// The source directory of `manifest`, the one directory its modules are read from.
+///
+/// Named relative to the project root with `/` separators; the root itself
+/// is the empty name. A source root outside the project root is left
+/// unrecorded rather than named by a guess.
+#[must_use]
+pub fn manifest_looked_in(manifest: &project::ProjectManifest) -> ipe_diagnostics::LookedIn {
+    manifest.src_root.strip_prefix(&manifest.root).map_or(
+        ipe_diagnostics::LookedIn::Unrecorded,
+        |rel| {
+            let relative = rel
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            ipe_diagnostics::LookedIn::Dirs([Box::<str>::from(relative)].into())
+        },
+    )
 }
 
 /// The `package.ipe` path of a captured package, the FFI catalog search's start.
@@ -4298,9 +4338,14 @@ fn attribute_entry_lowering_error(
     entry_file: ipe_db::SourceFile,
     err: ipe_db::PipelineError,
 ) -> CliError {
-    if let Err(canon_err) =
-        attribute_canon_errors(db, source_root, &package.sources, entry_file, entry.path())
-    {
+    if let Err(canon_err) = attribute_canon_errors(
+        db,
+        source_root,
+        &package.sources,
+        entry_file,
+        entry.path(),
+        &package.looked_in,
+    ) {
         return canon_err;
     }
     let entry_source = (

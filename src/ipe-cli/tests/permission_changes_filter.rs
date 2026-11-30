@@ -101,6 +101,7 @@ fn compile_with_helper(main: &str, extras: &[(Vec<String>, String)]) -> Result<(
         &sources,
         &entry_path(),
         Path::new("<permchg>"),
+        &ipe_diagnostics::LookedIn::Unrecorded,
         config,
     )
     .map(|_| ())
