@@ -95,18 +95,18 @@ impl Grammar {
     /// refusal shows it by length alone whatever the variable's class.
     ///
     /// A URL can: the userinfo its grammar refuses, or a token in its query.
+    /// So can a pair half: only a credential variable is read in a pair.
     #[must_use]
     pub const fn may_carry_credential(self) -> bool {
         match self {
-            Self::Secret | Self::HttpUrl => true,
+            Self::Secret | Self::HttpUrl | Self::Paired { .. } => true,
             Self::Port
             | Self::Flag
             | Self::Choice(_)
             | Self::Ceiling(_)
             | Self::HostNames
             | Self::Retired { .. }
-            | Self::JailRoots
-            | Self::Paired { .. } => false,
+            | Self::JailRoots => false,
         }
     }
 
@@ -311,10 +311,12 @@ impl ListenPort {
 /// `://`, then an authority: a non-empty host of ASCII letters, digits, `-`,
 /// `.` and `_`, or a bracketed IPv6 address, then any written port as digits
 /// in `1..=65535`; no fragment, whitespace or control character anywhere. The
-/// host alphabet leaves the request client's parser nothing to decode or map
-/// (no percent-escape, no IDNA, no userinfo or backslash), so the host it
-/// dials is the host written. The request client parses it again at use, so
-/// this is the first of two gates.
+/// host alphabet leaves the request client's parser no percent-escape, IDNA
+/// mapping, userinfo or backslash to reinterpret; it still lowercases the host
+/// and reads an all-numeric name (`2130706433`, `0x7f.1`) as an IPv4 address,
+/// so no decision rests on this host's text: the SSRF guard judges the address
+/// the client parsed. The request client parses it again at use, so this is
+/// the first of two gates.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HttpUrl(String);
 
@@ -768,6 +770,24 @@ mod tests {
             text.contains(&format!("<redacted, {} bytes>", token.len())),
             "{text}"
         );
+    }
+
+    /// A pair half holds a credential whatever its class, so its refusal shows
+    /// it by length alone.
+    #[test]
+    fn paired_refusal_shows_only_the_length() {
+        let paired = Grammar::Paired {
+            by: "IPE_GRAMMAR_PARTNER",
+            rule: "a connection URL",
+        };
+        let raw = b"redis://:s3cr3t@cache.invalid";
+        for class in [Class::Tunable, Class::SecurityTunable, Class::Internal] {
+            assert_eq!(
+                Shown::of(class, paired, raw),
+                Shown::Redacted { bytes: raw.len() },
+                "{class:?}"
+            );
+        }
     }
 
     /// A tunable's refused value is escaped onto one line.
