@@ -162,6 +162,14 @@ percent-encoding = { version = "2", optional = true }
 # makes every emitted resolve deterministic and keeps `wasm-bindgen = 0.2.126`
 # the unifiable point version.
 chrono = { version = "=0.4.45", optional = true }
+# `jiff` backs `tz.rs` (`Ipe.Time.Zone`): its `tzdb-bundle-always` feature embeds
+# the whole IANA time zone database, read through `TimeZoneDatabase::bundled`.
+# Default features stay off: `tz-system`, `tzdb-zoneinfo` and
+# `tzdb-concatenated` read `TZ`, `TZDIR` and host zone files, and `js` reads the
+# browser's zone, so the same program would give different dates per machine.
+# Pinned exact: the embedded database release is the runtime's, so a zone rule
+# change reaches a program only through a runtime bump.
+jiff = { version = "=0.2.35", default-features = false, features = ["std", "tzdb-bundle-always"], optional = true }
 # `rust_decimal` (with its `arrayvec` mantissa buffer): optional, behind the
 # `decimal` feature. Backs `decimal.rs` (the `Ipe.Decimal` surface) and `money.rs`
 # (`Ipe.Money`, built on `Decimal`); the `db` surface also decodes numeric columns
@@ -342,6 +350,10 @@ locale = ["dep:icu_casemap", "dep:icu_locale_core"]
 # `db`/`web` surfaces (migration ledger + Live session store timestamps). A
 # program that reaches none drops `chrono`.
 time-core = ["dep:chrono"]
+# Named time zones (`tz.rs`) from the IANA database `jiff` embeds, about
+# 200 KiB of data. Implies `time-core`: a zone maps an instant to a `date.rs`
+# day. A program that reaches no zone drops `jiff` and its database.
+tz = ["time-core", "dep:jiff"]
 # `log.rs` (`Ipe.Log.*` observability). Its RFC3339-nano timestamp is the one
 # always-emittable `chrono` consumer, so `log` pulls base `chrono` via
 # `time-core`. `Debug.log` (`debug.rs`, a pure passthrough) is NOT gated here.
@@ -544,7 +556,7 @@ widget-assets = ["crypto-core", "encoding"]
 # runtime's pool-opening tests need, and `full,db-postgres` is the every-feature
 # PostgreSQL build CI lints with every target. `db` links both sqlx drivers. `jwt` + `url` cover
 # the JWT/auth and URL/SSRF surfaces that `db`/`web`/`http_client` reach.
-full = ["async", "json", "jwt", "url", "db", "db-operator", "redis_store", "crypto", "crypto-core", "secret", "compression", "csv_kernel", "cache_kernel", "tui", "config", "server", "http_client", "email", "websocket_client", "web", "time-core", "log", "regex", "uuid", "random", "decimal", "char-category"]
+full = ["async", "json", "jwt", "url", "db", "db-operator", "redis_store", "crypto", "crypto-core", "secret", "compression", "csv_kernel", "cache_kernel", "tui", "config", "server", "http_client", "email", "websocket_client", "web", "time-core", "tz", "log", "regex", "uuid", "random", "decimal", "char-category"]
 # Development-only time-travelling debugger core (recorder / re-fold / export /
 # import). NOT in `full` and NOT implied by `wasm-client` — the debugger is a
 # build-mode opt-in (`ipe dev build/run --debugger`), never a default. `ipe release`
