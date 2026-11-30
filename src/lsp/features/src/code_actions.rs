@@ -34,9 +34,8 @@
 //!   the fix from the diagnostic's `data` payload (see
 //!   `diagnostics::collect_lint`), so a newly fixable rule needs no change
 //!   here — only its `Fix` in the rule and its `Fixability::Fixable` in the
-//!   registry. A rule whose `Fixability` is `NotFixable`, or whose fix is a
-//!   cross-module [`ipe_lint::SigFix`] (no per-finding LSP scope), carries no
-//!   `data` and so offers no action.
+//!   registry. A rule whose `Fixability` is `NotFixable` carries no `data` and
+//!   so offers no action.
 //!
 //! **Not offered — `IPE-N0048` (two definitions fold to one Rust name):** this
 //! diagnostic is raised at IR-level name mangling and carries NO source spans

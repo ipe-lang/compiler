@@ -14,21 +14,20 @@
 //!
 //! Same conservative guard as the intra-module rule: at least two wrap sites
 //! across the project (from at least two distinct modules), a single consensus
-//! wrapper name, and at least one bare site.
+//! wrapper name, and at least one bare site. The finding is advisory: the
+//! remedy changes a signature, its definition, and every caller.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ipe_canon::sig_delta::ShapeDelta;
-
 use crate::cancel::CancelProbe;
-use crate::finding::{Finding, SigFix};
+use crate::finding::Finding;
 use crate::rules::{self, Ctx};
 
 /// A usage record collected across all modules for one parameter name.
 #[derive(Default)]
 struct CrossUsage<'a> {
-    /// `(owning module, binding_name, span, bare_type, param_index)` — bare sites.
-    bare: Vec<(&'a Ctx<'a>, &'a str, ipe_diagnostics::Span, &'a str, usize)>,
+    /// `(owning module, binding_name, span, bare_type)` — bare sites.
+    bare: Vec<(&'a Ctx<'a>, &'a str, ipe_diagnostics::Span, &'a str)>,
     /// Distinct wrapper names seen across all modules.
     wrapped_as: BTreeSet<&'a str>,
     /// Number of distinct modules that wrap this parameter.
@@ -79,7 +78,7 @@ pub fn check_cross<'a, P: CancelProbe>(
                 };
                 let usage = by_param.entry(param_name).or_default();
                 if is_primitive(head) {
-                    usage.bare.push((*ctx, binding, ann.span, head, idx));
+                    usage.bare.push((*ctx, binding, ann.span, head));
                 } else {
                     usage.wrapped_as.insert(head);
                     usage.wrap_sites += 1;
@@ -104,18 +103,9 @@ pub fn check_cross<'a, P: CancelProbe>(
         let wrapper = usage.wrapped_as.iter().next().copied().unwrap_or_default();
 
         // Emit one finding per bare site, attributed to the module that owns it.
-        for (ctx, binding_name, span, bare, param_idx) in &usage.bare {
+        for (ctx, binding_name, span, bare) in &usage.bare {
             probe.poll()?;
-            let sig_fix = SigFix {
-                symbol_module: ctx.module.to_vec(),
-                symbol_name: (*binding_name).to_owned(),
-                param_index: *param_idx,
-                delta: ShapeDelta::WrapPrimitive {
-                    arg_index: *param_idx,
-                    ctor_name: wrapper.to_owned(),
-                },
-            };
-            findings.push(ctx.with_sig_fix(
+            findings.push(ctx.advisory(
                 "wrapper-consistency-cross",
                 *span,
                 format!(
@@ -129,10 +119,8 @@ pub fn check_cross<'a, P: CancelProbe>(
                          wrap `{param_name}` as `{wrapper}` here too",
                         usage.wrap_module_count,
                     ),
-                    format!("`ipe lint --fix` wraps call-site arguments with `{wrapper}`"),
                     "suppress: `-- ipe-lint: allow wrapper-consistency-cross`".to_owned(),
                 ],
-                sig_fix,
             ));
         }
     }

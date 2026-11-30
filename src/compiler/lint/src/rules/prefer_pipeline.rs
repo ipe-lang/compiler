@@ -237,7 +237,6 @@ impl<'a> Chain<'a> {
                 span: inner,
                 replacement,
             }),
-            sig_fix: None,
         })
     }
 

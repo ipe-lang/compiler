@@ -247,7 +247,6 @@ mod tests {
             message: "unused import".to_owned(),
             help: vec!["remove it".to_owned()],
             fix: None,
-            sig_fix: None,
         }
     }
 

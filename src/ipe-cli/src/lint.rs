@@ -368,7 +368,7 @@ fn report_findings(
                             ("help", json::array(&help_arr)),
                             (
                                 "fixable",
-                                if f.fix.is_some() || f.sig_fix.is_some() {
+                                if f.fix.is_some() {
                                     "true".to_owned()
                                 } else {
                                     "false".to_owned()
@@ -495,80 +495,50 @@ fn byte_to_line_col(source: &str, offset: u32) -> (usize, usize) {
     (line, col)
 }
 
-/// Apply every machine-applicable fix (local and cross-module signature fixes),
-/// write the changed sources back to disk, and report what changed.
+/// Apply every machine-applicable fix, write the changed sources back to
+/// disk, and report what changed.
 ///
-/// Each universe is fixed on its own ([`universe_fixes`]). Local fixes
-/// (single-module, semantics-preserving rewrites such as pipeline style) are
-/// applied first via [`ipe_lint::apply_fixes`]. Cross-module signature fixes
-/// (call-site rewrites for `prim-param`, `adjacent-bools`) are applied next via
-/// [`ipe_lint::apply_sig_fixes`], fed the already-locally-fixed source for any
-/// module that changed, so sig-fix edits land on top of local edits and
-/// neither pass's work is lost when both fire on the same module.
-///
-/// Call sites the change-signature engine cannot rewrite mechanically are
-/// printed as manual-review notices — fail-closed.
-///
-/// A lint focused on one module rewrites that module's file alone: a
-/// signature fix whose call-site rewrites reach another module is withheld
-/// whole, and reported, so no partial change leaves a caller out of step.
-/// A signature fix that reaches the test program, or that the test program's
-/// universe would apply differently to a `src/` module, withholds every
-/// signature fix of the run, and is reported: no `src/` definition changes
-/// while a `tests/` caller is left out of step.
+/// Each universe is fixed on its own ([`universe_fixes`]) through
+/// [`ipe_lint::apply_fixes`]: local, single-module, semantics-preserving
+/// rewrites such as pipeline style. A module whose rewrite would no longer
+/// parse keeps its file unchanged, and is reported.
 fn apply_and_report(
     scopes: &[LintScope],
     config: &LintConfig,
     roots: &SourceRoots<'_>,
 ) -> Result<(), CliError> {
     let mut out = Screen::new(Stream::Stdout);
-    let mut universes: Vec<UniverseFixes<'_>> = Vec::with_capacity(scopes.len());
-    for scope in scopes {
-        let fixed = universe_fixes(scope, config, universes.first());
-        universes.push(fixed);
-    }
+    let universes: Vec<UniverseFixes<'_>> = scopes
+        .iter()
+        .map(|scope| universe_fixes(scope, config))
+        .collect();
 
     let focused = scopes
         .iter()
         .any(|scope| matches!(scope.reported, Reported::Module(_)));
-    if focused
-        && universes
-            .iter()
-            .any(|fixed| fixed.sig.rewritten.keys().any(|m| !fixed.scope.reports(m)))
-    {
-        clear_sig(&mut universes);
-        out.line(Tone::UserError, crate::text::lint_fix_sig_withheld());
-    } else if !tests_sig_in_step(&universes) {
-        clear_sig(&mut universes);
-        out.line(Tone::UserError, crate::text::lint_fix_sig_withheld_tests());
+
+    for fixed in &universes {
+        for withheld in &fixed.local.withheld {
+            let ipe_lint::WithheldReason::BreaksParse(code) = withheld.reason;
+            out.line(
+                Tone::UserError,
+                crate::text::msg::lint_fix_withheld(&withheld.module.join("."), &code.as_str())
+                    .as_str(),
+            );
+        }
     }
 
     let mut total = 0usize;
-    let mut reviews = 0usize;
     let mut batches: Vec<(&LintScope, BTreeMap<ModulePath, String>)> = Vec::new();
-    for fixed in &mut universes {
-        let UniverseFixes { scope, local, sig } = fixed;
+    for fixed in universes {
+        let UniverseFixes { scope, local } = fixed;
         total += match scope.reported {
-            Reported::Every => local.applied + sig.applied,
-            Reported::Module(_) => local.rewritten.len() + sig.rewritten.len(),
-            Reported::Dir(_) => local.applied,
+            Reported::Every | Reported::Dir(_) => local.applied,
+            Reported::Module(_) => local.rewritten.len(),
         };
-        reviews += sig.manual_reviews.len();
-        // Sig-fixes were already applied to the locally-fixed source, so
-        // inserting them over the local rewrites gives the fully-composed
-        // result per module.
-        let mut merged = std::mem::take(&mut local.rewritten);
-        match scope.reported {
-            Reported::Every | Reported::Module(_) => {
-                merged.extend(std::mem::take(&mut sig.rewritten));
-            }
-            // In step with the programs' universe: its `src/` rewrites are
-            // written from there, and it rewrites no `tests/` module.
-            Reported::Dir(_) => {}
-        }
-        batches.push((*scope, merged));
+        batches.push((scope, local.rewritten));
     }
-    if total == 0 && reviews == 0 {
+    if total == 0 {
         out.line(Tone::Text, crate::text::lint_fix_none());
         out.emit();
         return Ok(());
@@ -582,23 +552,13 @@ fn apply_and_report(
         return Err(stop.into());
     }
 
-    if total > 0 && !focused {
+    if !focused {
         let applied = if total == 1 {
             crate::text::msg::lint_fix_applied_one()
         } else {
             crate::text::msg::lint_fix_applied(&total)
         };
         out.line(Tone::Success, applied.as_str());
-    }
-
-    for fixed in &universes {
-        for mr in &fixed.sig.manual_reviews {
-            out.line(
-                Tone::UserError,
-                crate::text::msg::lint_fix_manual_review(&mr.symbol_name, &mr.rule, &mr.reason)
-                    .as_str(),
-            );
-        }
     }
 
     out.emit();
@@ -611,25 +571,15 @@ struct UniverseFixes<'s> {
     scope: &'s LintScope,
     /// Its local fixes, for the modules it reports.
     local: ipe_lint::FixOutcome,
-    /// Its signature fixes, over its locally-fixed modules.
-    sig: ipe_lint::SigFixOutcome,
 }
 
-/// The fixes `scope` proposes; `programs` is the programs' universe, when this is the test program's.
+/// The fixes `scope` proposes.
 ///
 /// A test universe's local fixes read its reported `tests/` modules alone —
 /// local fixes come from the per-module rules, which see one module — so its
-/// count is exact and no `src/` module is fixed twice. Its `src/` modules
-/// enter the signature pass with the programs' universe's local fixes
-/// applied, the text that universe writes, and only its `tests/` modules'
-/// manual reviews are reported.
-fn universe_fixes<'s>(
-    scope: &'s LintScope,
-    config: &LintConfig,
-    programs: Option<&UniverseFixes<'_>>,
-) -> UniverseFixes<'s> {
-    let tests_universe = matches!(scope.reported, Reported::Dir(_));
-    let local = if tests_universe {
+/// count is exact and no `src/` module is fixed twice.
+fn universe_fixes<'s>(scope: &'s LintScope, config: &LintConfig) -> UniverseFixes<'s> {
+    let local = if matches!(scope.reported, Reported::Dir(_)) {
         let reported: Vec<SourceModule> = scope
             .modules
             .iter()
@@ -641,62 +591,13 @@ fn universe_fixes<'s>(
         let mut local = ipe_lint::apply_fixes(&scope.modules, config);
         if scope.narrowed() {
             local.rewritten.retain(|module, _| scope.reports(module));
+            local
+                .withheld
+                .retain(|withheld| scope.reports(&withheld.module));
         }
         local
     };
-
-    // Build the post-local-fix module list: substitute locally-rewritten
-    // sources so sig-fix sees the already-improved text.
-    let modules_after_local: Vec<SourceModule> = scope
-        .modules
-        .iter()
-        .map(|m| {
-            let upstream = programs
-                .filter(|_| tests_universe && !scope.reports(&m.module))
-                .and_then(|programs| programs.local.rewritten.get(&m.module));
-            local.rewritten.get(&m.module).or(upstream).map_or_else(
-                || m.clone(),
-                |rewritten| SourceModule {
-                    module: m.module.clone(),
-                    source: rewritten.clone(),
-                },
-            )
-        })
-        .collect();
-
-    let mut sig = ipe_lint::apply_sig_fixes(&modules_after_local, config);
-    if tests_universe {
-        sig.manual_reviews.retain(|mr| scope.reports(&mr.module));
-    }
-    UniverseFixes { scope, local, sig }
-}
-
-/// Whether the test program's signature fixes keep step with the programs': none rewrites a `tests/` module, and each `src/` module it rewrites, it rewrites to the programs' text.
-fn tests_sig_in_step(fixes: &[UniverseFixes<'_>]) -> bool {
-    let Some(programs) = fixes.first() else {
-        return true;
-    };
-    fixes
-        .iter()
-        .filter(|fixed| matches!(fixed.scope.reported, Reported::Dir(_)))
-        .all(|tests| {
-            tests.scope.modules.iter().all(|m| {
-                let ours = tests.sig.rewritten.get(&m.module);
-                if tests.scope.reports(&m.module) {
-                    ours.is_none()
-                } else {
-                    ours == programs.sig.rewritten.get(&m.module)
-                }
-            })
-        })
-}
-
-/// Withhold every signature rewrite of the run; its manual reviews are still reported.
-fn clear_sig(fixes: &mut [UniverseFixes<'_>]) {
-    for fixed in fixes {
-        fixed.sig.rewritten.clear();
-        fixed.sig.applied = 0;
-    }
+    UniverseFixes { scope, local }
 }
 
 /// The held source directories `lint --fix` writes through: the very handles the snapshot read.
@@ -842,9 +743,8 @@ fn plan_fixes<'a>(
 /// and judged before any is written, so a module with no file, a file edited
 /// since the lint read it, or a level that cannot be held stops the batch with
 /// nothing written. A write that is refused or fails stops the batch too,
-/// leaving the files after it as they are: signature fixes rewrite a
-/// definition and its callers in different modules, so writing the rest past
-/// one refused file would leave callers out of step with the definition.
+/// leaving the files after it as they are, so a run stops at its first
+/// refused file rather than writing past it.
 fn write_fixes(
     roots: &SourceRoots<'_>,
     batches: &[(&LintScope, BTreeMap<ModulePath, String>)],

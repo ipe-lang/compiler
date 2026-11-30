@@ -437,8 +437,8 @@ pub fn collect_lint<P: ipe_lint::CancelProbe>(
         // The fix rides in `data` (raw JSON, `lsp_types::Diagnostic`'s only
         // extension point) so the generic code-action provider can build an
         // edit from any rule's finding without re-running the linter or
-        // re-parsing the module. Only a local, single-module `Fix` travels
-        // this way — a cross-module `SigFix` has no per-finding LSP action.
+        // re-parsing the module. A finding with no `Fix` — every finding of a
+        // `NotFixable` rule — carries no `data`.
         let data = finding.fix.as_ref().map(|fix| {
             serde_json::json!({
                 "fix": {

@@ -24,7 +24,6 @@ mod resolve;
 mod scope;
 pub mod shape_runtime;
 pub mod shape_source;
-pub mod sig_delta;
 pub mod target_gate;
 
 use std::collections::{BTreeMap, BTreeSet};
