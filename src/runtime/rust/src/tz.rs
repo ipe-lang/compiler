@@ -135,16 +135,23 @@ impl Zone {
         &self.name
     }
 
-    /// The offset from UTC, in seconds, in force at the instant `millis`, if
-    /// the instant is within the zone database's range.
+    /// The offset from UTC in force at the instant `millis`, in seconds of
+    /// whole minutes, if the instant is within the zone database's range.
+    ///
+    /// This is the zone's one offset reading: an offset with a seconds part,
+    /// which only historical local mean times have, is truncated toward zero
+    /// to whole minutes, the precision RFC 3339 writes. The local day and the
+    /// RFC 3339 text of one instant therefore always name the same date.
     #[must_use]
     pub fn offset_seconds_at(&self, millis: i64) -> Option<i32> {
         let instant = Timestamp::from_millisecond(millis).ok()?;
-        Some(self.tz.to_offset(instant).seconds())
+        let seconds = self.tz.to_offset(instant).seconds();
+        seconds.checked_div(60)?.checked_mul(60)
     }
 
-    /// The local day at the instant `millis` and the offset in force, if the
-    /// day is between 0001-01-01 and 9999-12-31.
+    /// The local day at the instant `millis` and the offset in force, as
+    /// [`Zone::offset_seconds_at`] reads it, if the day is between 0001-01-01
+    /// and 9999-12-31.
     #[must_use]
     pub fn local_day(&self, millis: i64) -> Option<(Day, i32)> {
         let offset = self.offset_seconds_at(millis)?;
@@ -306,6 +313,23 @@ mod tests {
                 assert_eq!(parse_rfc3339(&text), Ok(millis), "{name} {text}");
             }
         }
+    }
+
+    #[test]
+    fn local_day_and_rfc3339_text_agree_under_a_seconds_offset() {
+        let sp = zone("America/Sao_Paulo");
+        // Local mean time, -03:06:28: 23:59:40 on 1900-01-01 at the true
+        // offset is 00:00:08 on 1900-01-02 at the written -03:06.
+        let millis = instant("1900-01-02T03:06:08Z");
+        assert_eq!(sp.offset_seconds_at(millis), Some(-11_160));
+        assert_eq!(
+            sp.format_rfc3339(millis).as_deref(),
+            Some("1900-01-02T00:00:08.000-03:06")
+        );
+        assert_eq!(sp.local_day(millis), day(1900, 1, 2).map(|d| (d, -11_160)));
+        let kolkata = zone("Asia/Kolkata");
+        let offset = kolkata.offset_seconds_at(instant("1850-06-01T00:00:00Z"));
+        assert!(offset.is_some_and(|s| s % 60 == 0), "{offset:?}");
     }
 
     #[test]
