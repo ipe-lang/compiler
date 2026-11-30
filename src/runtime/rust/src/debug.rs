@@ -555,4 +555,103 @@ mod tests {
             assert_eq!(dev(&request()), first);
         }
     }
+
+    /// A record-shaped value holding a request whose `Authorization` header
+    /// carries a bearer token and whose session cookie carries a session id,
+    /// beside a response cookie holding the same session id.
+    #[cfg(feature = "server")]
+    fn credential_laden_record() -> Option<(
+        String,
+        crate::server::ServerRequest,
+        crate::server::ServerCookie,
+    )> {
+        use std::collections::HashMap;
+        let cookie = match crate::server::server_cookie("sid".to_owned(), "T0K3N".to_owned()) {
+            crate::core::IpeResult::Ok(c) => c,
+            crate::core::IpeResult::Err(_) => return None,
+        };
+        let request = crate::server::ServerRequest {
+            method: "GET".to_owned(),
+            path: "/whoami".to_owned(),
+            body: String::new(),
+            headers: [
+                ("Authorization".to_owned(), "Bearer S3CR3T".to_owned()),
+                ("Cookie".to_owned(), "sid=T0K3N".to_owned()),
+                ("Accept".to_owned(), "text/plain".to_owned()),
+            ]
+            .into_iter()
+            .collect(),
+            params: HashMap::new(),
+            query: HashMap::new(),
+            cookies: [("sid".to_owned(), "T0K3N".to_owned())]
+                .into_iter()
+                .collect(),
+            remoteAddr: "127.0.0.1".to_owned(),
+            route: crate::encoding::RouteLabel::unlabeled(),
+        };
+        Some(("probe".to_owned(), request, cookie))
+    }
+
+    /// The `Debug.log` line of the credential-laden record, after asserting
+    /// that it, and the `Debug` of the request and of the cookie inside it,
+    /// carry neither the bearer token nor the session id.
+    #[cfg(feature = "server")]
+    fn record_log_line_without_credential() -> Option<String> {
+        let record = credential_laden_record();
+        assert!(record.is_some(), "a literal cookie name parses");
+        let record = record?;
+        let line = debug_log_line("record", &record);
+        let rendered = [
+            line.clone(),
+            format!("{:?}", record.1),
+            format!("{:?}", record.2),
+        ];
+        for text in &rendered {
+            assert!(
+                !text.contains("S3CR3T") && !text.contains("T0K3N"),
+                "a credential leaked: {text}"
+            );
+        }
+        Some(line)
+    }
+
+    /// Without `dev-posture`, `Debug.log` of a record holding a request prints
+    /// the shown view and no credential.
+    #[cfg(all(not(feature = "dev-posture"), feature = "server"))]
+    #[test]
+    fn debug_log_of_request_record_prints_no_credential() {
+        use crate::stringify::IpeStringify;
+        let line = record_log_line_without_credential();
+        let shown =
+            credential_laden_record().map(|record| format!("record: {}", record.ipe_show()));
+        assert!(line.is_some(), "the fixture record builds");
+        assert_eq!(line, shown);
+    }
+
+    /// In a dev-posture build, `Debug.log` of a record holding a request
+    /// reveals the request's path and plain headers, and still no credential.
+    #[cfg(all(feature = "dev-posture", feature = "server"))]
+    #[test]
+    fn dev_posture_pin_debug_log_of_request_record_prints_no_credential() {
+        let line = record_log_line_without_credential();
+        assert!(
+            line.as_deref()
+                .is_some_and(|l| l.contains("/whoami") && l.contains("text/plain")),
+            "the dev view renders the request's plain fields: {line:?}"
+        );
+    }
+
+    /// In a dev-posture build, a response cookie's dev view names the cookie
+    /// and withholds its value.
+    #[cfg(all(feature = "dev-posture", feature = "server"))]
+    #[test]
+    fn dev_posture_pin_cookie_dev_view_withholds_value() {
+        let cookie = credential_laden_record().map(|(_, _, cookie)| dev(&cookie));
+        assert!(
+            cookie
+                .as_deref()
+                .is_some_and(|c| c.contains("sid") && !c.contains("T0K3N")),
+            "the dev view names the cookie and withholds its value: {cookie:?}"
+        );
+    }
 }

@@ -101,3 +101,50 @@ fn tostring_on_function_is_rejected_at_typecheck() {
          not exit 0 and defer to cargo",
     );
 }
+
+/// Builds `debug_log_probe_matrix` under `intent` into a fresh scratch dir.
+fn build_debug_log_probe(
+    intent: ipe_backend_rust::BuildIntent,
+    label: &str,
+) -> (PathBuf, Result<(), ipe::CliError>) {
+    let golden = golden_dir(&repo_root(), "debug_log_probe_matrix");
+    let out = crate::support::scratch_root().join(format!("ipec_debug_log_probe_{label}"));
+    e2e_support::scratch::fresh(&out);
+    let runtime = e2e_support::require_runtime().into_path_buf();
+    let options = ipe::BuildOptions {
+        intent,
+        ..ipe::BuildOptions::default()
+    };
+    let built = ipe::build_golden_dir(&golden, &out, &runtime, &options);
+    (out, built)
+}
+
+/// `Debug.log` over `Char`, `Set`, `Bytes`, `Task`, `Regex`, the server
+/// `Request` and the verified `Auth.Principal` is accepted by a development
+/// build, and under `IPE_E2E` the emitted crate builds (the SEAL).
+#[test]
+fn debug_log_accepts_every_probe_leaf_and_builds() {
+    let (out, built) = build_debug_log_probe(ipe_backend_rust::BuildIntent::Development, "dev");
+    assert!(
+        built.is_ok(),
+        "Debug.log over every probe leaf must compile in a development build: {:?}",
+        built.err()
+    );
+    crate::support::assert_seal_builds("debug_log_probe_matrix", &out);
+}
+
+/// Control: the same fixture under the release posture is refused with
+/// IPE-L0140, so the development acceptance is reached through `Debug.log`.
+#[test]
+fn debug_log_probe_matrix_is_refused_in_release() {
+    let (_, built) = build_debug_log_probe(ipe_backend_rust::BuildIntent::Release, "release");
+    let code = match built {
+        Err(ipe::CliError::Pipeline { diag, .. }) => Some(diag.code().as_str()),
+        _ => None,
+    };
+    assert_eq!(
+        code,
+        Some("IPE-L0140"),
+        "a release build must refuse Debug.log"
+    );
+}
