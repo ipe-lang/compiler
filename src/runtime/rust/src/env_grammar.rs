@@ -74,9 +74,10 @@ impl Grammar {
                 "a comma-separated list of DNS names or dot-prefixed DNS suffixes".to_owned()
             }
             Self::Secret => "a non-empty value".to_owned(),
-            Self::HttpUrl => "an absolute http:// or https:// URL naming a host and any port \
-                              in 1-65535, with no userinfo, fragment, whitespace or control \
-                              character"
+            Self::HttpUrl => "an absolute http:// or https:// URL naming a host (ASCII \
+                              letters, digits, `-`, `.` and `_`, or a bracketed IPv6 \
+                              address) and any port in 1-65535, with no userinfo, fragment, \
+                              whitespace or control character"
                 .to_owned(),
             Self::Retired { use_instead } => use_instead.map_or_else(
                 || "unset (it is no longer read)".to_owned(),
@@ -87,6 +88,25 @@ impl Grammar {
                 crate::scratch_core::JAIL_ATTESTATION_MAX_ROOTS
             ),
             Self::Paired { rule, .. } => (*rule).to_owned(),
+        }
+    }
+
+    /// Whether a value refused under this grammar can hold a credential, so its
+    /// refusal shows it by length alone whatever the variable's class.
+    ///
+    /// A URL can: the userinfo its grammar refuses, or a token in its query.
+    #[must_use]
+    pub const fn may_carry_credential(self) -> bool {
+        match self {
+            Self::Secret | Self::HttpUrl => true,
+            Self::Port
+            | Self::Flag
+            | Self::Choice(_)
+            | Self::Ceiling(_)
+            | Self::HostNames
+            | Self::Retired { .. }
+            | Self::JailRoots
+            | Self::Paired { .. } => false,
         }
     }
 
@@ -121,7 +141,7 @@ impl Grammar {
                     name,
                     grammar: self,
                     class,
-                    shown: Shown::of(class, os.as_encoded_bytes()),
+                    shown: Shown::of(class, self, os.as_encoded_bytes()),
                 }),
                 Ok(_) | Err(std::env::VarError::NotPresent) => Ok(()),
             },
@@ -152,7 +172,7 @@ pub fn judge<T>(
             name,
             grammar,
             class,
-            shown: Shown::of(class, os.as_encoded_bytes()),
+            shown: Shown::of(class, grammar, os.as_encoded_bytes()),
         }),
         Ok(value) if value.is_empty() => Err(EnvRefusal::Empty {
             name,
@@ -165,7 +185,7 @@ pub fn judge<T>(
                 name,
                 grammar,
                 class,
-                shown: Shown::of(class, value.as_bytes()),
+                shown: Shown::of(class, grammar, value.as_bytes()),
             }),
     }
 }
@@ -288,11 +308,13 @@ impl ListenPort {
 /// An absolute `http` or `https` URL a request is posted to.
 ///
 /// Built only by [`HttpUrl::parse`]: the scheme (ASCII case-insensitive),
-/// `://`, then an authority: a non-empty host holding no userinfo (`@`),
-/// backslash or bracket, or a bracketed IPv6 literal, then any written port as
-/// digits in `1..=65535`; no fragment, whitespace or control character
-/// anywhere. The request client parses it again at use, so this is the first
-/// of two gates.
+/// `://`, then an authority: a non-empty host of ASCII letters, digits, `-`,
+/// `.` and `_`, or a bracketed IPv6 address, then any written port as digits
+/// in `1..=65535`; no fragment, whitespace or control character anywhere. The
+/// host alphabet leaves the request client's parser nothing to decode or map
+/// (no percent-escape, no IDNA, no userinfo or backslash), so the host it
+/// dials is the host written. The request client parses it again at use, so
+/// this is the first of two gates.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HttpUrl(String);
 
@@ -312,13 +334,12 @@ impl HttpUrl {
             return None;
         }
         let authority = rest.split(['/', '?']).next()?;
-        let (host, port) = split_authority(authority)?;
-        let host_ok = !host.is_empty() && !host.contains(['@', '\\', '[', ']']);
+        let port = authority_port(authority)?;
         let port_ok = port.is_none_or(|port| {
             port.bytes().all(|b| b.is_ascii_digit())
                 && port.parse::<u16>().is_ok_and(|port| port != 0)
         });
-        (host_ok && port_ok).then(|| Self(raw.to_owned()))
+        port_ok.then(|| Self(raw.to_owned()))
     }
 
     /// The URL's text.
@@ -334,34 +355,40 @@ impl HttpUrl {
     }
 }
 
-/// `authority`'s host and its written port, or `None` when a bracketed host is
-/// not an IPv6 literal or text follows the host other than `:port`.
-fn split_authority(authority: &str) -> Option<(&str, Option<&str>)> {
-    let (host, after) = match authority.strip_prefix('[') {
+/// `authority`'s written port, `Some(None)` when it writes none, or `None`
+/// when its host is neither a bracketed IPv6 address nor a non-empty run of
+/// ASCII letters, digits, `-`, `.` and `_`, or text other than `:port`
+/// follows the host.
+fn authority_port(authority: &str) -> Option<Option<&str>> {
+    let after = match authority.strip_prefix('[') {
         Some(bracketed) => {
             let (literal, after) = bracketed.split_once(']')?;
-            let ipv6 = literal.contains(':')
-                && literal
-                    .chars()
-                    .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.'));
-            (ipv6.then_some(literal)?, after)
+            literal.parse::<std::net::Ipv6Addr>().ok()?;
+            after
         }
-        None => authority
-            .split_once(':')
-            .map_or((authority, ""), |(host, _)| {
-                (host, authority.get(host.len()..).unwrap_or_default())
-            }),
+        None => {
+            let host_len = authority
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+                .count();
+            if host_len == 0 {
+                return None;
+            }
+            authority.get(host_len..)?
+        }
     };
     match after.strip_prefix(':') {
-        Some(port) => Some((host, Some(port))),
-        None => after.is_empty().then_some((host, None)),
+        Some(port) => Some(Some(port)),
+        None => after.is_empty().then_some(None),
     }
 }
 
 /// A refused value as its refusal shows it.
 ///
-/// Built only by [`Shown::of`]: a [`Class::Secret`] value is shown by length
-/// alone, so its text cannot reach a message.
+/// Built only by [`Shown::of`]: a [`Class::Secret`] value, or one refused
+/// under a grammar whose text can carry a credential
+/// ([`Grammar::may_carry_credential`]), is shown by length alone, so its text
+/// cannot reach a message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Shown {
     /// The value, truncated and held raw; a refusal's render quotes it.
@@ -374,11 +401,17 @@ pub enum Shown {
 }
 
 impl Shown {
-    /// The form `raw`, read from a variable of `class`, takes in a refusal.
+    /// The form `raw`, read from a variable of `class` under `grammar`, takes
+    /// in a refusal.
     #[must_use]
-    pub fn of(class: Class, raw: &[u8]) -> Self {
+    pub fn of(class: Class, grammar: Grammar, raw: &[u8]) -> Self {
         match class {
             Class::Secret => Self::Redacted { bytes: raw.len() },
+            Class::Tunable | Class::SecurityTunable | Class::Internal
+                if grammar.may_carry_credential() =>
+            {
+                Self::Redacted { bytes: raw.len() }
+            }
             Class::Tunable | Class::SecurityTunable | Class::Internal => {
                 Self::Value(crate::system::shown_env_value(raw))
             }

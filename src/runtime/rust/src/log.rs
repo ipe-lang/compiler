@@ -71,7 +71,11 @@ fn threshold_from(raw: Result<String, std::env::VarError>) -> EnvThreshold {
             name: key.name(),
             grammar: key.entry().grammar(),
             class: key.entry().class(),
-            shown: crate::env_grammar::Shown::of(key.entry().class(), name.as_bytes()),
+            shown: crate::env_grammar::Shown::of(
+                key.entry().class(),
+                key.entry().grammar(),
+                name.as_bytes(),
+            ),
         })
 }
 

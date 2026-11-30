@@ -44,9 +44,11 @@ pub const RESEND_ENDPOINT: UrlKey = UrlKey::new(
                   with the provider's API key. Meant for test fixtures; the destination \
                   still passes the outbound-address check (`IPE_HTTP_DENY_PRIVATE`). \
                   Never set in production. A value that is not an absolute `http://` \
-                  or `https://` URL naming a host, with no userinfo, refuses startup, \
-                  and a send while it holds one is refused, naming the variable; it \
-                  never falls back to the provider's own URL. Read at every send.",
+                  or `https://` URL naming a host of ASCII letters, digits, `-`, `.` \
+                  and `_` or a bracketed IPv6 address, with no userinfo, refuses \
+                  startup, and a send while it holds one is refused, naming the \
+                  variable and showing the value by its length alone; it never falls \
+                  back to the provider's own URL. Read at every send.",
     },
 );
 
@@ -63,9 +65,11 @@ pub const SENDGRID_ENDPOINT: UrlKey = UrlKey::new(
                   with the provider's API key. Meant for test fixtures; the destination \
                   still passes the outbound-address check (`IPE_HTTP_DENY_PRIVATE`). \
                   Never set in production. A value that is not an absolute `http://` \
-                  or `https://` URL naming a host, with no userinfo, refuses startup, \
-                  and a send while it holds one is refused, naming the variable; it \
-                  never falls back to the provider's own URL. Read at every send.",
+                  or `https://` URL naming a host of ASCII letters, digits, `-`, `.` \
+                  and `_` or a bracketed IPv6 address, with no userinfo, refuses \
+                  startup, and a send while it holds one is refused, naming the \
+                  variable and showing the value by its length alone; it never falls \
+                  back to the provider's own URL. Read at every send.",
     },
 );
 
@@ -82,10 +86,12 @@ pub const SES_ENDPOINT: UrlKey = UrlKey::new(
                   together with the request's signed AWS credentials. Meant for test \
                   fixtures; the destination still passes the outbound-address check \
                   (`IPE_HTTP_DENY_PRIVATE`). Never set in production. A value that is \
-                  not an absolute `http://` or `https://` URL naming a host, with no \
-                  userinfo, refuses startup, and a send while it holds one is refused, \
-                  naming the variable; it never falls back to the provider's own URL. \
-                  Read at every send.",
+                  not an absolute `http://` or `https://` URL naming a host of ASCII \
+                  letters, digits, `-`, `.` and `_` or a bracketed IPv6 address, with \
+                  no userinfo, refuses startup, and a send while it holds one is \
+                  refused, naming the variable and showing the value by its length \
+                  alone; it never falls back to the provider's own URL. Read at every \
+                  send.",
     },
 );
 
@@ -144,6 +150,13 @@ mod tests {
                 "http://[example.com]/",
                 "http://[::1]x/",
                 "http://example.com/#frag",
+                "http://exa%6Dple.com/",
+                "http://ex\u{e4}mple.com/",
+                "http://\u{ff45}xample.com/",
+                "http://example.com;x/",
+                "http://[:]/",
+                "http://[::1%25eth0]/",
+                "http://[fe80::1::2]/",
             ] {
                 let refusals = judged(entry, Some(refused));
                 if compiled {
@@ -163,6 +176,8 @@ mod tests {
                 Some("HTTPS://api.example.com"),
                 Some("https://[::1]:443/emails?x=1"),
                 Some("http://127.0.0.1:65535"),
+                Some("http://mail_sink-1.test:080/x?y=@z\\w"),
+                Some("http://[::ffff:127.0.0.1]:1/"),
                 None,
             ] {
                 assert!(
@@ -170,6 +185,28 @@ mod tests {
                     "{admitted:?} must admit"
                 );
             }
+        }
+    }
+
+    /// A refused override is shown by its length alone: the userinfo the
+    /// grammar refuses is a credential, and neither the startup refusal nor
+    /// the send's message holds it.
+    #[test]
+    fn a_refused_endpoint_never_shows_its_value() {
+        let credential = "s3cr3t-pw";
+        let raw = format!("https://user:{credential}@api.example.com/emails");
+        for key in ENDPOINTS {
+            let refusal = key
+                .parse(Ok(raw.clone()))
+                .err()
+                .map(|refusal| refusal.to_string())
+                .unwrap_or_default();
+            assert!(refusal.contains(key.name()), "{refusal}");
+            assert!(!refusal.contains(credential), "credential shown: {refusal}");
+            assert!(
+                refusal.contains(&format!("<redacted, {} bytes>", raw.len())),
+                "{refusal}"
+            );
         }
     }
 

@@ -7613,13 +7613,13 @@ mod scrub_log_controls_tests {
                 name: "EXAMPLE_SECRET",
                 grammar: Grammar::Flag,
                 class: Class::Secret,
-                shown: Shown::of(Class::Secret, secret.as_bytes()),
+                shown: Shown::of(Class::Secret, Grammar::Flag, secret.as_bytes()),
             },
             EnvRefusal::NotUnicode {
                 name: "EXAMPLE_SECRET",
                 grammar: Grammar::Flag,
                 class: Class::Secret,
-                shown: Shown::of(Class::Secret, secret.as_bytes()),
+                shown: Shown::of(Class::Secret, Grammar::Flag, secret.as_bytes()),
             },
         ] {
             for shown in [
@@ -7683,13 +7683,13 @@ mod scrub_log_controls_tests {
                     name: "EXAMPLE",
                     grammar: Grammar::Flag,
                     class,
-                    shown: Shown::of(class, b"v"),
+                    shown: Shown::of(class, Grammar::Flag, b"v"),
                 },
                 EnvRefusal::NotUnicode {
                     name: "EXAMPLE",
                     grammar: Grammar::Flag,
                     class,
-                    shown: Shown::of(class, b"v"),
+                    shown: Shown::of(class, Grammar::Flag, b"v"),
                 },
                 EnvRefusal::Empty {
                     name: "EXAMPLE",
