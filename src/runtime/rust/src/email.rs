@@ -176,23 +176,31 @@ struct VettedAttachment<'a> {
     content_type: lettre::message::header::ContentType,
 }
 
-/// Parses every attachment's declared media type once, before any provider runs.
+/// `raw` as the media type of one attachment: a `type/subtype` whose subtype is
+/// non-empty (the grammar lettre's parser misses at the end of input) and whose
+/// type is discrete, then lettre's parse.
 ///
-/// # Errors
-///
-/// `InvalidInput` naming the first attachment whose `mimeType` is empty or not a
-/// MIME type, by position; the value is never echoed.
-/// `raw` as a MIME type: a `type/subtype` whose subtype is non-empty (the
-/// grammar lettre's parser misses at the end of input), then lettre's parse.
+/// An attachment is one leaf part. A composite type (`multipart`, `message`,
+/// RFC 2046 §5) would make a mail reader parse the attachment's bytes as MIME
+/// structure, so the program's data could add parts of its own.
 fn parse_media_type(raw: &str) -> Option<lettre::message::header::ContentType> {
     let head = raw.split_once(';').map_or(raw, |(head, _)| head);
-    let (_, subtype) = head.split_once('/')?;
-    if subtype.is_empty() {
+    let (top, subtype) = head.split_once('/')?;
+    if subtype.is_empty()
+        || top.eq_ignore_ascii_case("multipart")
+        || top.eq_ignore_ascii_case("message")
+    {
         return None;
     }
     lettre::message::header::ContentType::parse(raw).ok()
 }
 
+/// Parses every attachment's declared media type once, before any provider runs.
+///
+/// # Errors
+///
+/// `InvalidInput` naming the first attachment whose `mimeType` is empty, not a
+/// MIME type, or a composite one, by position; the value is never echoed.
 fn vet_attachments(attachments: &[EmailAttachment]) -> Result<Vec<VettedAttachment<'_>>, IpeError> {
     let total = attachments.len();
     attachments
@@ -327,17 +335,19 @@ pub fn email_send<
     Box::pin(async move {
         let local = match email_local_id() {
             Ok(local) => local,
-            Err(refused) => return IpeResult::Err(format!("email.send: {refused}").into()),
+            Err(refused) => {
+                return IpeResult::Err(E::from_ipe_error(IpeError::unavailable(format!(
+                    "email.send: {refused}"
+                ))));
+            }
         };
         // A message a send would refuse is refused by a dry run too.
         // `msg.from` is an `EmailAddress` — structurally valid by construction;
         // no empty-string guard needed here.
         if msg.to.is_empty() {
-            return IpeResult::Err(
-                "email.send: at least one recipient required"
-                    .to_string()
-                    .into(),
-            );
+            return IpeResult::Err(E::from_ipe_error(IpeError::invalid_input(
+                "email.send: at least one recipient required".to_owned(),
+            )));
         }
         let attachments = match vet_attachments(&msg.attachments) {
             Ok(attachments) => attachments,
@@ -348,7 +358,11 @@ pub fn email_send<
                 return IpeResult::Ok(format!("dry-run-{local}"));
             }
             Ok(crate::env_grammar::EnvFlag::Off) => {}
-            Err(refused) => return IpeResult::Err(format!("email.send: {refused}").into()),
+            Err(refused) => {
+                return IpeResult::Err(E::from_ipe_error(IpeError::invalid_input(format!(
+                    "email.send: {refused}"
+                ))));
+            }
         }
         // Reveal the sealed key ONLY here, at the send boundary — the plaintext
         // exists only as a local passed straight into the provider call, never
@@ -403,7 +417,11 @@ async fn email_post<E: From<String> + FromLimitExceeded + FromIpeError>(
     {
         // `NoRedirects` never spends a redirect budget.
         Ok((b, _)) => b,
-        Err(refusal) => return Err(format!("http: {refusal}").into()),
+        Err(refusal) => {
+            return Err(E::from_ipe_error(
+                refusal.error_with(format!("http: {refusal}")),
+            ));
+        }
     };
     let client = match builder.build() {
         Ok(c) => c,
@@ -509,7 +527,9 @@ async fn send_resend<E: From<String> + FromLimitExceeded + FromDecodeFailure + F
     local: &str,
 ) -> IpeResult<E, String> {
     if api_key.is_empty() {
-        return IpeResult::Err("email.send/Resend: empty API key".to_string().into());
+        return IpeResult::Err(E::from_ipe_error(IpeError::invalid_input(
+            "email.send/Resend: empty API key".to_owned(),
+        )));
     }
     let mut body = serde_json::Map::new();
     body.insert("from".into(), m.from.as_str().to_string().into());
@@ -549,7 +569,11 @@ async fn send_resend<E: From<String> + FromLimitExceeded + FromDecodeFailure + F
         crate::env_registry::email::RESEND_DEFAULT_URL.to_owned()
     }) {
         Ok(endpoint) => endpoint,
-        Err(refused) => return IpeResult::Err(format!("email.send/Resend: {refused}").into()),
+        Err(refused) => {
+            return IpeResult::Err(E::from_ipe_error(IpeError::invalid_input(format!(
+                "email.send/Resend: {refused}"
+            ))));
+        }
     };
     let resp: serde_json::Value = match email_post::<E>(
         &endpoint,
@@ -582,7 +606,9 @@ async fn send_sendgrid<E: From<String> + FromLimitExceeded + FromDecodeFailure +
     local: &str,
 ) -> IpeResult<E, String> {
     if api_key.is_empty() {
-        return IpeResult::Err("email.send/SendGrid: empty API key".to_string().into());
+        return IpeResult::Err(E::from_ipe_error(IpeError::invalid_input(
+            "email.send/SendGrid: empty API key".to_owned(),
+        )));
     }
     let mut personalisation = serde_json::Map::new();
     personalisation.insert("to".into(), addr_objs(&m.to));
@@ -633,7 +659,11 @@ async fn send_sendgrid<E: From<String> + FromLimitExceeded + FromDecodeFailure +
         crate::env_registry::email::SENDGRID_DEFAULT_URL.to_owned()
     }) {
         Ok(endpoint) => endpoint,
-        Err(refused) => return IpeResult::Err(format!("email.send/SendGrid: {refused}").into()),
+        Err(refused) => {
+            return IpeResult::Err(E::from_ipe_error(IpeError::invalid_input(format!(
+                "email.send/SendGrid: {refused}"
+            ))));
+        }
     };
     // SendGrid accepts with `202` and an empty body: the status is the whole answer.
     match email_post::<E>(
@@ -673,23 +703,20 @@ async fn send_ses<E: From<String> + FromLimitExceeded + FromDecodeFailure + From
     // the `Secret` (which has no `is_empty`, by design).
     let secret = crate::secret::secret_reveal(cfg.secret.clone());
     if cfg.region.is_empty() || cfg.key.is_empty() || secret.is_empty() {
-        return IpeResult::Err(
-            "email.send/Ses: region+key+secret required"
-                .to_string()
-                .into(),
-        );
+        return IpeResult::Err(E::from_ipe_error(IpeError::invalid_input(
+            "email.send/Ses: region+key+secret required".to_owned(),
+        )));
     }
     // SES v2 simple-content (used below) cannot carry attachments — that needs the
     // raw-MIME (Content.Raw) path, which this module does not build. Rather than
     // SILENTLY DROP attachments (data loss), fail loudly. Resend/SendGrid/SMTP
     // support attachments.
     if !m.attachments.is_empty() {
-        return IpeResult::Err(
+        return IpeResult::Err(E::from_ipe_error(IpeError::invalid_input(
             "email.send/Ses: attachments require the raw-MIME path, not yet supported on SES \
              (use Resend / SendGrid / SMTP for attachments)"
-                .to_string()
-                .into(),
-        );
+                .to_owned(),
+        )));
     }
     // SSRF guard: `region` is interpolated into the SES host
     // (`email.{region}.amazonaws.com`) AND the SigV4 credential scope. An
@@ -701,11 +728,9 @@ async fn send_ses<E: From<String> + FromLimitExceeded + FromDecodeFailure + From
         .bytes()
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     {
-        return IpeResult::Err(
-            "email.send/Ses: invalid region (must match [a-z0-9-])"
-                .to_string()
-                .into(),
-        );
+        return IpeResult::Err(E::from_ipe_error(IpeError::invalid_input(
+            "email.send/Ses: invalid region (must match [a-z0-9-])".to_owned(),
+        )));
     }
     let mut simple = serde_json::json!({
         "Subject": { "Data": m.subject, "Charset": "UTF-8" },
@@ -754,7 +779,11 @@ async fn send_ses<E: From<String> + FromLimitExceeded + FromDecodeFailure + From
         )
     }) {
         Ok(endpoint) => endpoint,
-        Err(refused) => return IpeResult::Err(format!("email.send/Ses: {refused}").into()),
+        Err(refused) => {
+            return IpeResult::Err(E::from_ipe_error(IpeError::invalid_input(format!(
+                "email.send/Ses: {refused}"
+            ))));
+        }
     };
     let headers = ses_sign_v4(&host, &cfg.region, &cfg.key, &secret, &payload);
     let header_refs: Vec<(&str, String)> = headers.iter().map(|(k, v)| (*k, v.clone())).collect();
@@ -879,7 +908,7 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 /// delivered message (from/to/cc/bcc/reply-to/subject/body/attachments) is
 /// equivalent. A local plaintext catcher (no STARTTLS advertised) is reachable
 /// via the opportunistic fallback, which is how this is verified.
-async fn send_smtp<E: From<String> + FromIpeError>(
+async fn send_smtp<E: FromIpeError>(
     cfg: &SmtpConfig,
     m: &EmailMessage,
     attachments: &[VettedAttachment<'_>],
@@ -1015,7 +1044,7 @@ async fn send_smtp<E: From<String> + FromIpeError>(
     let configured = crate::ssrf::ConfiguredHost::from_config(cfg.host.clone());
     let vetted = match crate::ssrf::VettedDial::for_configured_host(&configured, port).await {
         Ok(vetted) => vetted,
-        Err(refusal) => return IpeResult::Err(format!("email.send/Smtp: {refusal}").into()),
+        Err(refusal) => return refuse(refusal.error_with(format!("email.send/Smtp: {refusal}"))),
     };
     // Explicit transport deadline matching the reqwest path's 30s bound, so a
     // stalled SMTP peer (STARTTLS handshake is multi-round-trip) can't hold the
@@ -1278,18 +1307,18 @@ mod tests {
         for endpoint in [RESEND_ENDPOINT, SENDGRID_ENDPOINT, SES_ENDPOINT] {
             crate::system::locked_set_var(endpoint.name(), "api.example.com/emails");
             let sent = if endpoint == RESEND_ENDPOINT {
-                send_resend::<String>("key", &msg, &[], "local").await
+                send_resend::<IpeError>("key", &msg, &[], "local").await
             } else if endpoint == SENDGRID_ENDPOINT {
-                send_sendgrid::<String>("key", &msg, &[], "local").await
+                send_sendgrid::<IpeError>("key", &msg, &[], "local").await
             } else {
-                send_ses::<String>(&ses, &msg, "local").await
+                send_ses::<IpeError>(&ses, &msg, "local").await
             };
             crate::system::locked_remove_var(endpoint.name());
             assert!(
-                matches!(&sent, IpeResult::Err(message)
-                    if message.starts_with("email.send/")
-                        && message.contains(endpoint.name())
-                        && message.contains("http://")),
+                matches!(&sent, IpeResult::Err(IpeError::Error(IpeErrorKind::InvalidInput, info))
+                    if info.message.starts_with("email.send/")
+                        && info.message.contains(endpoint.name())
+                        && info.message.contains("http://")),
                 "{}: a malformed override must refuse the send: {sent:?}",
                 endpoint.name()
             );
@@ -1302,15 +1331,15 @@ mod tests {
     async fn malformed_dry_run_refuses_the_send() {
         let dry_run = crate::env_registry::email::DRY_RUN.name();
         crate::system::locked_set_var(dry_run, "yes");
-        let sent: IpeResult<String, String> = email_send(
+        let sent: IpeResult<IpeError, String> = email_send(
             EmailProvider::Resend(crate::secret::secret_from_string("key".to_owned())),
             one_recipient_message(),
         )
         .await;
         crate::system::locked_remove_var(dry_run);
         assert!(
-            matches!(&sent, IpeResult::Err(message)
-                if message.starts_with("email.send: ") && message.contains(dry_run)),
+            matches!(&sent, IpeResult::Err(IpeError::Error(IpeErrorKind::InvalidInput, info))
+                if info.message.starts_with("email.send: ") && info.message.contains(dry_run)),
             "a malformed dry-run switch must refuse the send: {sent:?}"
         );
     }
@@ -1463,6 +1492,174 @@ mod tests {
         );
     }
 
+    /// A message with no recipient is `InvalidInput`, under a dry run too.
+    #[tokio::test]
+    async fn no_recipient_refuses_as_invalid_input() {
+        let mut msg = one_recipient_message();
+        msg.to = vec![];
+        let sent = dry_run_send(msg).await;
+        assert!(
+            matches!(
+                &sent,
+                IpeResult::Err(IpeError::Error(IpeErrorKind::InvalidInput, info))
+                    if info.message == "email.send: at least one recipient required"
+            ),
+            "{sent:?}"
+        );
+    }
+
+    /// An empty API key is `InvalidInput`, refused before anything dials.
+    #[tokio::test]
+    async fn empty_api_key_refuses_as_invalid_input() {
+        let msg = one_recipient_message();
+        let resend = send_resend::<IpeError>("", &msg, &[], "local").await;
+        let sendgrid = send_sendgrid::<IpeError>("", &msg, &[], "local").await;
+        for (sent, expected) in [
+            (resend, "email.send/Resend: empty API key"),
+            (sendgrid, "email.send/SendGrid: empty API key"),
+        ] {
+            assert!(
+                matches!(
+                    &sent,
+                    IpeResult::Err(IpeError::Error(IpeErrorKind::InvalidInput, info))
+                        if info.message == expected
+                ),
+                "{expected}: {sent:?}"
+            );
+        }
+    }
+
+    /// An SES configuration that cannot sign or carry the message is
+    /// `InvalidInput`, refused before anything dials.
+    #[tokio::test]
+    async fn ses_config_refusals_are_invalid_input() {
+        let ses = |region: &str, secret: &str| SesConfig {
+            region: region.to_owned(),
+            key: "AKIAEXAMPLE".to_owned(),
+            secret: crate::secret::secret_from_string(secret.to_owned()),
+        };
+        let msg = one_recipient_message();
+        let with_attachment = message_attaching("application/pdf");
+        for (cfg, message, expected) in [
+            (
+                ses("", "s"),
+                &msg,
+                "email.send/Ses: region+key+secret required",
+            ),
+            (
+                ses("us-east-1", ""),
+                &msg,
+                "email.send/Ses: region+key+secret required",
+            ),
+            (
+                ses("evil.example/x", "s"),
+                &msg,
+                "email.send/Ses: invalid region (must match [a-z0-9-])",
+            ),
+            (
+                ses("us-east-1", "s"),
+                &with_attachment,
+                "email.send/Ses: attachments require the raw-MIME path",
+            ),
+        ] {
+            match send_ses::<IpeError>(&cfg, message, "local").await {
+                IpeResult::Err(IpeError::Error(IpeErrorKind::InvalidInput, info)) => {
+                    assert!(info.message.starts_with(expected), "{}", info.message);
+                }
+                other => panic!("{expected}: {other:?}"),
+            }
+        }
+    }
+
+    /// A dial target the SSRF gate refuses fails with one kind on the SMTP
+    /// dial, the provider POST and `Http.get`: `PermissionDenied`.
+    #[tokio::test]
+    async fn ssrf_refusal_kind_agrees_across_smtp_provider_post_and_http() {
+        crate::system::locked_set_var("IPE_HTTP_DENY_PRIVATE", "1");
+        let cfg = SmtpConfig {
+            host: "10.0.0.1".to_owned(),
+            port: 25,
+            user: String::new(),
+            pass: crate::secret::secret_from_string(String::new()),
+        };
+        let smtp = send_smtp::<IpeError>(&cfg, &one_recipient_message(), &[], "local").await;
+        let post = email_post::<IpeError>("http://10.0.0.1/", &[], Vec::new()).await;
+        let http = match crate::url::url_from_string::<IpeError>("http://10.0.0.1/".to_owned()) {
+            IpeResult::Ok(url) => crate::http_client::http_get::<IpeError>(url).await,
+            IpeResult::Err(refused) => panic!("the test URL parses: {refused:?}"),
+        };
+        crate::system::locked_remove_var("IPE_HTTP_DENY_PRIVATE");
+        let IpeResult::Err(IpeError::Error(smtp_kind, smtp_info)) = smtp else {
+            panic!("a refused SMTP host must not send");
+        };
+        let Err(IpeError::Error(post_kind, post_info)) = post else {
+            panic!("a refused endpoint must not be posted to");
+        };
+        let IpeResult::Err(IpeError::Error(http_kind, http_info)) = http else {
+            panic!("a refused host must not be fetched");
+        };
+        assert!(
+            smtp_info.message.starts_with("email.send/Smtp: blocked"),
+            "{}",
+            smtp_info.message
+        );
+        assert!(
+            post_info.message.starts_with("http: blocked"),
+            "{}",
+            post_info.message
+        );
+        assert!(
+            http_info.message.starts_with("http: blocked"),
+            "{}",
+            http_info.message
+        );
+        assert_eq!(smtp_kind, IpeErrorKind::PermissionDenied);
+        assert_eq!(post_kind, IpeErrorKind::PermissionDenied);
+        assert_eq!(http_kind, IpeErrorKind::PermissionDenied);
+    }
+
+    /// A URL the SSRF gate cannot read is `InvalidInput`; a refused host is
+    /// `PermissionDenied`; a lookup a retry may answer is `Network` or
+    /// `Timeout`.
+    #[test]
+    fn ssrf_url_refusal_kinds() {
+        use crate::ssrf::{SsrfRefusal, UrlRefusal};
+        let kind_of = |refusal: UrlRefusal| {
+            let IpeError::Error(kind, _) = refusal.error_with(String::new());
+            kind
+        };
+        assert_eq!(kind_of(UrlRefusal::NoHost), IpeErrorKind::InvalidInput);
+        assert_eq!(
+            kind_of(UrlRefusal::MisplacedUserinfo),
+            IpeErrorKind::InvalidInput
+        );
+        let shown = || crate::ssrf::HostShown::Named("mail.example".to_owned());
+        for (host, kind) in [
+            (SsrfRefusal::LocalSocket, IpeErrorKind::PermissionDenied),
+            (SsrfRefusal::UnprovenTarget, IpeErrorKind::PermissionDenied),
+            (
+                SsrfRefusal::Unresolvable {
+                    host: shown(),
+                    kind: std::io::ErrorKind::NotFound,
+                },
+                IpeErrorKind::Network,
+            ),
+            (
+                SsrfRefusal::NoAddresses { host: shown() },
+                IpeErrorKind::Network,
+            ),
+            (
+                SsrfRefusal::Timeout {
+                    host: shown(),
+                    after: std::time::Duration::from_millis(1),
+                },
+                IpeErrorKind::Timeout,
+            ),
+        ] {
+            assert_eq!(kind_of(UrlRefusal::Host(host)), kind);
+        }
+    }
+
     /// One attachment of a one-recipient message.
     fn message_attaching(mime_type: &str) -> EmailMessage {
         let mut msg = one_recipient_message();
@@ -1509,8 +1706,8 @@ mod tests {
         );
     }
 
-    /// A malformed `mimeType`, a header splice included, refuses the send and
-    /// is never echoed.
+    /// A malformed `mimeType`, a header splice or a composite type included,
+    /// refuses the send and is never echoed.
     #[tokio::test]
     async fn attachment_with_a_malformed_media_type_refuses_the_send() {
         for malformed in [
@@ -1522,6 +1719,10 @@ mod tests {
             " text/plain",
             "text/plain\r\nBcc: SENTINEL@example.com",
             "text/SENTINEL plain",
+            "multipart/mixed; boundary=SENTINEL",
+            "MULTIPART/alternative; boundary=\"SENTINEL\"",
+            "message/rfc822",
+            "Message/external-body; access-type=URL; URL=\"http://SENTINEL/\"",
         ] {
             let sent = dry_run_send(message_attaching(malformed)).await;
             match &sent {

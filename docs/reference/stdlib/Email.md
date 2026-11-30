@@ -67,7 +67,8 @@ an invalid address a compile error rather than a runtime bounce.
 A file attachment.  `content` carries the raw bytes as `Bytes`
 (`Vec<u8>` on Rust).  Use `Bytes.fromString` for text content or
 `File.readBytes` for binary files.  `mimeType` is required: `send` refuses
-an attachment whose type is empty or not a MIME type (`InvalidInput`).
+an attachment whose type is empty, not a MIME type, or a composite type
+(`multipart/*`, `message/*`) (`InvalidInput`).
 
 ## `EmailProvider`
 

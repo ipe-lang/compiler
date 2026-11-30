@@ -496,7 +496,11 @@ async fn do_request<
     let policy = DialPolicy::from_env();
     let gate = match VettingResolver::system() {
         Ok(gate) => gate,
-        Err(refusal) => return IpeResult::Err(format!("http: {refusal}").into()),
+        Err(refusal) => {
+            return IpeResult::Err(E::from_ipe_error(
+                refusal.error_with(format!("http: {refusal}")),
+            ));
+        }
     };
     do_request_with(req, policy, gate).await
 }
@@ -527,14 +531,20 @@ where
     if policy == DialPolicy::DenyPrivate
         && let Err(refusal) = parse_gated_url_within(&req.url, GatedSchemes::Http)
     {
-        return IpeResult::Err(format!("http: {refusal}").into());
+        return IpeResult::Err(E::from_ipe_error(
+            refusal.error_with(format!("http: {refusal}")),
+        ));
     }
 
     let builder = reqwest::Client::builder();
     let (mut builder, budget) =
         match ssrf_apply_with(builder, &req.url, req.redirects, policy, gate).await {
             Ok(applied) => applied,
-            Err(refusal) => return IpeResult::Err(format!("http: {refusal}").into()),
+            Err(refusal) => {
+                return IpeResult::Err(E::from_ipe_error(
+                    refusal.error_with(format!("http: {refusal}")),
+                ));
+            }
         };
 
     // The one request deadline; its type proves it positive and bounded.

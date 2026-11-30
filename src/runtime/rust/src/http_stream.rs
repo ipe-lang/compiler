@@ -885,7 +885,7 @@ where
     let gate = match VettingResolver::system() {
         Ok(gate) => gate,
         Err(refusal) => {
-            return IpeResult::Err(E::from(IpeError::invalid_input(format!("http: {refusal}"))));
+            return IpeResult::Err(E::from(refusal.error_with(format!("http: {refusal}"))));
         }
     };
     let (builder, budget) =
@@ -894,9 +894,7 @@ where
         {
             Ok(applied) => applied,
             Err(refusal) => {
-                return IpeResult::Err(E::from(IpeError::invalid_input(format!(
-                    "http: {refusal}"
-                ))));
+                return IpeResult::Err(E::from(refusal.error_with(format!("http: {refusal}"))));
             }
         };
     let client = match builder.build() {
