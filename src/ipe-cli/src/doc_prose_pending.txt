@@ -1052,4 +1052,3 @@ Ipe.Web.Head.metaProperty
 Ipe.Web.Head.rss
 Ipe.Web.Head.themeColor
 Ipe.Web.Head.title
-Middleware

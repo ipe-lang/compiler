@@ -48,6 +48,7 @@ module Builtins exposing
     , Location
     , LogLevel
     , Maybe
+    , Middleware
     , Migration
     , Order
     , PanicInfo
@@ -372,6 +373,15 @@ type LogLevel
 -- | An optional value: `Just a` or `Nothing`; see `Ipe.Maybe`.
 type Maybe
     = Maybe
+
+
+-- | A server handler wrapper: `Handler -> Handler`.
+--
+-- `Middleware.withLogging` and `Middleware.withCsrf` are one;
+-- `Middleware.withCors`, `Middleware.withBasicAuth`, and
+-- `Middleware.withRateLimit` return one from their settings.
+type Middleware
+    = Middleware
 
 
 -- | One named schema migration, `{ name : String, sql : String }`.
