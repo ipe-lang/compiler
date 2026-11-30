@@ -1011,7 +1011,7 @@ error[IPE-E0012]: `{arg}` is a file; `ipe {verb}` takes a project directory. Pas
 
 ## project-tests-module-shadowed
 
-error[IPE-E0015]: {tests} has the module path of {src}, so the test program could read only one of them; rename the `tests/` module
+error[IPE-E0015]: {test_file} has the module path of {src_file}, so the test program could read only one of them; rename the `tests/` module
 
 ## cli-device-named-module
 

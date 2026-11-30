@@ -869,8 +869,8 @@ mod tests {
                 path: root.join("src/Main.ipe"),
             },
             CliError::TestsModuleShadowed {
-                tests: root.join("tests/Util.ipe"),
-                src: root.join("src/Util.ipe"),
+                test_file: root.join("tests/Util.ipe"),
+                src_file: root.join("src/Util.ipe"),
             },
         ] {
             assert_eq!(

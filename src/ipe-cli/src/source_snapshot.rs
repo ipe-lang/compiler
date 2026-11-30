@@ -327,13 +327,13 @@ impl SourceSnapshot {
         self.tests
             .iter()
             .filter(|(module, _)| !is_test_entry_module(module))
-            .find_map(|(module, tests)| {
+            .find_map(|(module, test_file)| {
                 self.modules
                     .get(module)
                     .filter(|src| src.origin == SourceOrigin::Own(SourceDir::Src))
                     .map(|src| CliError::TestsModuleShadowed {
-                        tests: tests.path().to_path_buf(),
-                        src: src.path().to_path_buf(),
+                        test_file: test_file.path().to_path_buf(),
+                        src_file: src.path().to_path_buf(),
                     })
             })
             .map_or(Ok(()), Err)
@@ -1659,8 +1659,8 @@ mod tests {
     fn is_shadowed_refusal<T>(result: &Result<T, CliError>, files: &(PathBuf, PathBuf)) -> bool {
         matches!(
             result,
-            Err(CliError::TestsModuleShadowed { tests, src })
-                if *tests == files.0 && *src == files.1
+            Err(CliError::TestsModuleShadowed { test_file, src_file })
+                if *test_file == files.0 && *src_file == files.1
         )
     }
 

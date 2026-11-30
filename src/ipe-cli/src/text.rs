@@ -1105,7 +1105,7 @@ messages! {
     /// A build command was given a file where it takes a project directory.
     project_directory_expected(arg, verb, parent) = "project-directory-expected";
     /// A `tests/` module has the module path of a `src/` module.
-    project_tests_module_shadowed(tests, src) = "project-tests-module-shadowed";
+    project_tests_module_shadowed(test_file, src_file) = "project-tests-module-shadowed";
     /// A locked dependency falls within an advisory's affected range.
     cli_advisory_vulnerable(package, version, severity, id, description, fixed_in) =
         "cli-advisory-vulnerable";

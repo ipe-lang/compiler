@@ -4042,8 +4042,8 @@ fn a_tests_module_never_reaches_the_build_universe() {
     assert!(
         matches!(
             &whole,
-            Err(CliError::TestsModuleShadowed { tests, src })
-                if tests.ends_with("tests/Other.ipe") && src.ends_with("src/Other.ipe")
+            Err(CliError::TestsModuleShadowed { test_file, src_file })
+                if test_file.ends_with("tests/Other.ipe") && src_file.ends_with("src/Other.ipe")
         ),
         "the test program refuses the shadowed pair: {whole:?}"
     );

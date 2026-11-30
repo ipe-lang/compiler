@@ -673,9 +673,9 @@ pub enum CliError {
     /// so the pair is refused rather than resolved by order.
     TestsModuleShadowed {
         /// The `tests/` file.
-        tests: PathBuf,
+        test_file: PathBuf,
         /// The `src/` file of the same module path.
-        src: PathBuf,
+        src_file: PathBuf,
     },
     /// A build-output location was refused because ipe cannot prove it owns it.
     ///
@@ -1496,9 +1496,13 @@ impl std::fmt::Display for CliError {
             Self::DirectoryExpected { verb, arg, parent } => f.write_str(
                 &text::project_directory_expected(&arg.display(), &verb.name(), &parent.display()),
             ),
-            Self::TestsModuleShadowed { tests, src } => f.write_str(
-                &text::project_tests_module_shadowed(&tests.display(), &src.display()),
-            ),
+            Self::TestsModuleShadowed {
+                test_file,
+                src_file,
+            } => f.write_str(&text::project_tests_module_shadowed(
+                &test_file.display(),
+                &src_file.display(),
+            )),
             Self::OutputRefused(refusal) => f.write_str(&text::cli_output_refused(refusal)),
             Self::DiscoveryLimitReached { detail } => {
                 f.write_str(&text::cli_discovery_limit_reached(detail))

@@ -1168,8 +1168,8 @@ mod tests {
             ),
             (
                 CliError::TestsModuleShadowed {
-                    tests: p.join("tests/Util.ipe"),
-                    src: p.join("src/Util.ipe"),
+                    test_file: p.join("tests/Util.ipe"),
+                    src_file: p.join("src/Util.ipe"),
                 },
                 ipe_diagnostics::IPE_E0015,
             ),
