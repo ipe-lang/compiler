@@ -1184,6 +1184,7 @@ pub static EXCLUDED_NAMES: &[&str] = &[
     "IPE_GETENV_KIND_READABLE", // runtime getenv failure-kind tests: a fixed name, never read in production
     "IPE_GETENV_NOT_UNICODE_PROBE", // runtime getenv failure-kind tests: selects the non-Unicode re-exec probe
     "IPE_GRAMMAR_NEW", // env grammar test: a replacement name only quoted in a retired-key message
+    "IPE_GRAMMAR_PARTNER", // env grammar test: a pair-partner name only quoted in a refusal fixture
     "IPE_GRAMMAR_PROBE", // env grammar test: a fixed probe key, never read in production
     "IPE_HANDLER_FAILURE_LOG_CHILD", // runtime server test: marks the handler-failure log re-exec
     "IPE_HOST_ENV_TEST_UNSET_7F3A9C21D84E", // sandbox host_env test: a name no host sets
