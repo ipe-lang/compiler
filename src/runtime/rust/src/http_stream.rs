@@ -34,6 +34,7 @@
 use super::*;
 use crate::http_client::VettingResolver;
 use crate::ssrf::DialPolicy;
+use crate::string::{ForeignText, NotUtf8, Utf8Stream};
 use crate::tea::SourceTask;
 use futures_util::{Stream, StreamExt};
 use std::collections::HashMap;
@@ -280,7 +281,7 @@ trait LiveStream: Send + 'static {
     fn into_parts(self) -> (Self::Body, ConnPermit);
 
     /// The typed error a read fault becomes; a foreign error is redacted here.
-    fn fault<E: From<String>>(fault: Self::Fault) -> E;
+    fn fault<E: From<String> + FromDecodeFailure>(fault: Self::Fault) -> E;
 }
 
 /// A response that holds its connection permit; the only constructor takes one.
@@ -289,31 +290,73 @@ struct LiveResponse {
     permit: ConnPermit,
 }
 
-type ResponseBody = Pin<Box<dyn Stream<Item = Result<String, reqwest::Error>> + Send>>;
+/// Why a streamed body stopped yielding text.
+enum ChunkFault<T = reqwest::Error> {
+    /// The transport failed to read the next chunk.
+    Transport(T),
+    /// The bytes read are not UTF-8 text.
+    NotUtf8(NotUtf8),
+}
 
-#[allow(clippy::disallowed_methods)] // a streamed chunk reaches Ipê as `String` text
-fn chunk_text(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
+type ResponseBody = Pin<Box<dyn Stream<Item = Result<String, ChunkFault>> + Send>>;
+
+/// The decoder state between reads; `None` once the text has ended in a fault.
+type StrictState<S> = (Pin<Box<S>>, Option<Utf8Stream>);
+
+/// The text of a chunked byte source, decoded strictly across chunk boundaries.
+///
+/// A scalar split between chunks is yielded whole with the chunk that
+/// completes it, and a chunk that only extends a held scalar yields nothing.
+/// An invalid sequence, or one still incomplete at EOF, is the source's last
+/// item: after any fault the source is never read again.
+fn strict_text<S, B, T>(raw: S) -> impl Stream<Item = Result<String, ChunkFault<T>>> + Send
+where
+    S: Stream<Item = Result<B, T>> + Send,
+    B: AsRef<[u8]> + Send,
+    T: Send,
+{
+    let start: StrictState<S> = (
+        Box::pin(raw),
+        Some(Utf8Stream::new(ForeignText::ResponseStream)),
+    );
+    futures_util::stream::unfold(start, |(mut raw, decoder)| async move {
+        let mut decoder = decoder?;
+        loop {
+            match raw.next().await {
+                Some(Ok(bytes)) => match decoder.push(bytes.as_ref()) {
+                    Ok(text) if text.is_empty() => {}
+                    Ok(text) => return Some((Ok(text), (raw, Some(decoder)))),
+                    Err(refused) => return Some((Err(ChunkFault::NotUtf8(refused)), (raw, None))),
+                },
+                Some(Err(fault)) => return Some((Err(ChunkFault::Transport(fault)), (raw, None))),
+                None => {
+                    return decoder
+                        .finish()
+                        .err()
+                        .map(|refused| (Err(ChunkFault::NotUtf8(refused)), (raw, None)));
+                }
+            }
+        }
+    })
 }
 
 impl LiveStream for LiveResponse {
-    type Fault = reqwest::Error;
+    type Fault = ChunkFault;
     type Body = ResponseBody;
 
     fn into_parts(self) -> (ResponseBody, ConnPermit) {
-        let body: ResponseBody = Box::pin(
-            self.resp
-                .bytes_stream()
-                .map(|read| read.map(|bytes| chunk_text(&bytes))),
-        );
+        let body: ResponseBody = Box::pin(strict_text(self.resp.bytes_stream()));
         (body, self.permit)
     }
 
     // [B8] The reqwest error `Debug`/`Display` can echo the target URL, request
     // headers, or a bearer / API key; `redacted_transport_error` logs the raw
     // detail under a ref id and returns a fixed generic message.
-    fn fault<E: From<String>>(fault: reqwest::Error) -> E {
-        crate::http_client::redacted_transport_error(fault)
+    fn fault<E: From<String> + FromDecodeFailure>(fault: ChunkFault) -> E {
+        match fault {
+            ChunkFault::Transport(fault) => crate::http_client::redacted_transport_error(fault),
+            ChunkFault::NotUtf8(refused) => refused.into_error(),
+        }
     }
 }
 
@@ -708,7 +751,7 @@ async fn for_each_chunk_in<V, E, F>(
 ) -> IpeResult<E, ()>
 where
     V: LiveStream,
-    E: From<String> + From<IpeError> + Send + 'static,
+    E: From<String> + From<IpeError> + FromDecodeFailure + Send + 'static,
     F: Fn(String) -> IpeTask<E, ()> + Send + 'static,
 {
     let claimed = match with_registry(reg, |r| r.take_for_drain(key)) {
@@ -770,7 +813,7 @@ fn subscribe_in<V, E, M, F>(
 ) -> IpeSub<M>
 where
     V: LiveStream,
-    E: From<String> + From<IpeError> + Send + 'static,
+    E: From<String> + From<IpeError> + FromDecodeFailure + Send + 'static,
     M: Send + 'static,
     F: Fn(ChunkEvent<E>) -> M + Send + 'static,
 {
@@ -931,6 +974,8 @@ pub fn http_stream_open<E: From<String> + From<IpeError> + Send + 'static>(
 /// Semantics:
 ///   * clean EOF                     → Ok ()
 ///   * upstream read error           → Err e
+///   * bytes that are not UTF-8      → Err `Decode` (a scalar split across
+///     reads is one whole chunk, never a fault)
 ///   * no bytes within the idle ceiling (300 s, per read) → Err `Timeout`
 ///   * `body chunk` returns Err      → abort, close, Err e (fail-fast)
 ///   * `close` during the drain      → stops at once, even blocked on the
@@ -945,7 +990,7 @@ pub fn http_stream_open<E: From<String> + From<IpeError> + Send + 'static>(
 /// ceiling does not count it.
 pub fn http_stream_for_each_chunk<E, F>(sid: IpeStreamId, body: F) -> IpeTask<E, ()>
 where
-    E: From<String> + From<IpeError> + Send + 'static,
+    E: From<String> + From<IpeError> + FromDecodeFailure + Send + 'static,
     F: Fn(String) -> IpeTask<E, ()> + Send + 'static,
 {
     Box::pin(for_each_chunk_in(
@@ -982,9 +1027,10 @@ pub fn http_stream_close<E: From<String> + From<IpeError> + Send + 'static>(
 ///
 /// Returns a `IpeSub::Source` that, on first subscribe for a parked stream,
 /// hands the loop a detached body draining the response and dispatching a `ChunkEvent`
-/// Msg per chunk: `Chunk s` per UTF-8 byte chunk, `Done` on clean EOF,
-/// `Errored e` on a read fault or when no bytes arrive within the idle ceiling
-/// (300 s, per read, a `Timeout`); a `close` during the drain stops it at once,
+/// Msg per chunk: `Chunk s` per chunk of text (a scalar split across reads
+/// arrives whole), `Done` on clean EOF, `Errored e` on a read fault, on bytes
+/// that are not UTF-8 (a `Decode`, the last event), or when no bytes arrive
+/// within the idle ceiling (300 s, per read, a `Timeout`); a `close` during the drain stops it at once,
 /// even blocked on the upstream, with no further event. `subscriptions` is
 /// re-evaluated on every TEA `update`, so a re-subscribe to a draining or
 /// ended stream starts nothing — the registry decides that under its one lock.
@@ -1011,7 +1057,7 @@ pub fn http_stream_close<E: From<String> + From<IpeError> + Send + 'static>(
 /// stronger requirement this kernel never has.
 pub fn sub_subscribe_stream<E, M, F>(sid: IpeStreamId, to_msg: F) -> IpeSub<M>
 where
-    E: From<String> + From<IpeError> + Send + 'static,
+    E: From<String> + From<IpeError> + FromDecodeFailure + Send + 'static,
     M: Send + 'static,
     F: Fn(ChunkEvent<E>) -> M + Send + 'static,
 {
@@ -1115,7 +1161,7 @@ mod tests {
             (self.body, self.permit)
         }
 
-        fn fault<E: From<String>>(fault: String) -> E {
+        fn fault<E: From<String> + FromDecodeFailure>(fault: String) -> E {
             E::from(fault)
         }
     }
@@ -1222,17 +1268,15 @@ mod tests {
     type Events = Arc<Mutex<Vec<ChunkEvent<IpeError>>>>;
 
     /// Subscribes to `key` and runs the source on the current runtime.
-    fn start_subscription(
-        reg: &'static Mutex<StreamRegistry<FakeConn>>,
+    fn start_subscription<V: LiveStream>(
+        reg: &'static Mutex<StreamRegistry<V>>,
         key: StreamKey,
         idle: IdleCeiling,
     ) -> Events {
         let events: Events = Arc::default();
         let sink = Arc::clone(&events);
         let sub =
-            subscribe_in::<FakeConn, IpeError, ChunkEvent<IpeError>, _>(reg, key, idle, |event| {
-                event
-            });
+            subscribe_in::<V, IpeError, ChunkEvent<IpeError>, _>(reg, key, idle, |event| event);
         if let IpeSub::Source(spawn) = sub {
             let emit: Arc<dyn Fn(ChunkEvent<IpeError>) + Send + Sync> =
                 Arc::new(move |event: ChunkEvent<IpeError>| sink.lock().unwrap().push(event));
@@ -1536,6 +1580,111 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert!(labels(&events) == ["a", "b", "<done>"]);
         assert!(ended_in(reg, sid.key));
+        assert_eq!(free_permits(reg), CLIENT_STREAMS_MAX);
+    }
+
+    // ─── Byte upstream: the production strict decode over raw chunks ───────
+
+    type ByteBody = Pin<Box<dyn Stream<Item = Result<String, ChunkFault<String>>> + Send>>;
+
+    /// A connection whose raw byte chunks go through [`strict_text`], as a live response's do.
+    struct ByteConn {
+        body: ByteBody,
+        permit: ConnPermit,
+    }
+
+    impl LiveStream for ByteConn {
+        type Fault = ChunkFault<String>;
+        type Body = ByteBody;
+
+        fn into_parts(self) -> (ByteBody, ConnPermit) {
+            (self.body, self.permit)
+        }
+
+        fn fault<E: From<String> + FromDecodeFailure>(fault: ChunkFault<String>) -> E {
+            match fault {
+                ChunkFault::Transport(text) => E::from(text),
+                ChunkFault::NotUtf8(refused) => refused.into_error(),
+            }
+        }
+    }
+
+    /// Parks `chunks`, then EOF, under a fresh handle.
+    fn park_bytes(
+        reg: &'static Mutex<StreamRegistry<ByteConn>>,
+        chunks: &'static [&'static [u8]],
+    ) -> IpeStreamId {
+        let raw = stream::iter(chunks.iter().copied().map(Ok::<&'static [u8], String>));
+        let body: ByteBody = Box::pin(strict_text(raw));
+        with_registry(reg, |r| {
+            let permit = r.reserve().unwrap();
+            r.open(ByteConn { body, permit }, os_entropy)
+        })
+        .unwrap()
+    }
+
+    /// The `Decode` refusal of a stream invalid at byte `at`.
+    fn stream_decode_refusal(at: usize) -> IpeError {
+        IpeError::decode(format!(
+            "http stream: response body is not UTF-8 text (invalid byte at offset {at})"
+        ))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_split_multibyte_across_chunks_is_exact() {
+        let reg = new_reg::<ByteConn>();
+        let sid = park_bytes(reg, &[b"a", &[0xE2, 0x82], &[0xAC], b"b"]);
+        let events = start_subscription(reg, sid.key, ms(5_000));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        // The euro sign arrives whole, and the chunk that only began it yields no event.
+        assert!(labels(&events) == ["a", "\u{20AC}", "b", "<done>"]);
+        assert_eq!(free_permits(reg), CLIENT_STREAMS_MAX);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_invalid_chunk_errors_decode_and_stops() {
+        let reg = new_reg::<ByteConn>();
+        let sid = park_bytes(reg, &[b"ok", &[0x61, 0xFF], b"later"]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let drained = tokio::time::timeout(
+            Duration::from_secs(60),
+            for_each_chunk_in(reg, sid.key, ms(5_000), counting_body(&calls)),
+        )
+        .await;
+        assert!(drained.is_ok(), "the drain ends at the refusal");
+        let refused = drained.ok().and_then(into_err);
+        assert_eq!(refused, Some(stream_decode_refusal(3)));
+        // Only the chunk before the invalid byte reached the body.
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(ended_in(reg, sid.key));
+        assert_eq!(free_permits(reg), CLIENT_STREAMS_MAX);
+
+        let reg = new_reg::<ByteConn>();
+        let sid = park_bytes(reg, &[b"ok", &[0x61, 0xFF], b"later"]);
+        let events = start_subscription(reg, sid.key, ms(5_000));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(labels(&events) == ["ok", "<errored>"]);
+        assert!(errored_kinds(&events) == [IpeErrorKind::Decode]);
+        assert_eq!(free_permits(reg), CLIENT_STREAMS_MAX);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_truncated_tail_at_eof_errors_decode() {
+        let reg = new_reg::<ByteConn>();
+        let sid = park_bytes(reg, &[b"ab", &[0xF0]]);
+        let events = start_subscription(reg, sid.key, ms(5_000));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(labels(&events) == ["ab", "<errored>"], "never <done>");
+        let errored: Vec<IpeError> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                ChunkEvent::Errored(e) => Some(e.clone()),
+                ChunkEvent::Chunk(_) | ChunkEvent::Done => None,
+            })
+            .collect();
+        assert_eq!(errored, [stream_decode_refusal(2)]);
         assert_eq!(free_permits(reg), CLIENT_STREAMS_MAX);
     }
 

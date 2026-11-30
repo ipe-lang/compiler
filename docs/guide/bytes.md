@@ -6,7 +6,7 @@ ciphertext, an image, a length-prefixed frame.
 
 ## The mental model
 
-Four knots.
+Five knots.
 
 - **`Bytes` is a distinct type, not `String`.** An Ipê `String` is always valid
   UTF-8; `Bytes` has no such constraint. They are kept apart on purpose — a
@@ -33,6 +33,9 @@ Four knots.
   one pass). Keep the running offset as an `Int` beside the accumulator, and
   never read `length` of the accumulator in the loop to find where you are:
   the offset you already hold is the answer, and the buffer is the output.
+- **An HTTP payload is `String` text, not `Bytes`.** A client response body is
+  decoded strictly: bytes that are not UTF-8 fail the call with `Decode`
+  instead of reaching the program as rewritten text.
 
 ## A worked example: inspecting a buffer
 

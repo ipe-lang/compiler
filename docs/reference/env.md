@@ -132,6 +132,9 @@ Every `IPE_*` variable the runtime, CLI, and compiler read. The table is grouped
 | Variable | Default | Effect | Class |
 |----------|---------|--------|-------|
 | `IPE_EMAIL_DRY_RUN` | unset (false) | Set to `1` to skip actual SMTP delivery and return a synthetic message ID. Useful in integration tests and staging environments. | `Tunable` |
+| `IPE_EMAIL_ENDPOINT_RESEND` | unset (https://api.resend.com/emails) | Overrides the URL `Email.send` posts Resend requests to, together with the provider's API key. Meant for test fixtures; the destination still passes the outbound-address check (`IPE_HTTP_DENY_PRIVATE`). Never set in production. | `SecurityTunable` |
+| `IPE_EMAIL_ENDPOINT_SENDGRID` | unset (https://api.sendgrid.com/v3/mail/send) | Overrides the URL `Email.send` posts SendGrid requests to, together with the provider's API key. Meant for test fixtures; the destination still passes the outbound-address check (`IPE_HTTP_DENY_PRIVATE`). Never set in production. | `SecurityTunable` |
+| `IPE_EMAIL_ENDPOINT_SES` | unset (https://<region host>/v2/email/outbound-emails) | Overrides the URL `Email.send` posts Amazon SES requests to, together with the provider's API key. Meant for test fixtures; the destination still passes the outbound-address check (`IPE_HTTP_DENY_PRIVATE`). Never set in production. | `SecurityTunable` |
 
 ## FFI
 

@@ -620,6 +620,36 @@ static HAND_TABLE: &[EnvVar] = &[
         subsystem: Subsystem::Email,
         class: Class::Tunable,
     },
+    EnvVar {
+        name: "IPE_EMAIL_ENDPOINT_RESEND",
+        default: Cow::Borrowed("unset (https://api.resend.com/emails)"),
+        purpose: "Overrides the URL `Email.send` posts Resend requests to, \
+                  together with the provider's API key. Meant for test fixtures; \
+                  the destination still passes the outbound-address check \
+                  (`IPE_HTTP_DENY_PRIVATE`). Never set in production.",
+        subsystem: Subsystem::Email,
+        class: Class::SecurityTunable,
+    },
+    EnvVar {
+        name: "IPE_EMAIL_ENDPOINT_SENDGRID",
+        default: Cow::Borrowed("unset (https://api.sendgrid.com/v3/mail/send)"),
+        purpose: "Overrides the URL `Email.send` posts SendGrid requests to, \
+                  together with the provider's API key. Meant for test fixtures; \
+                  the destination still passes the outbound-address check \
+                  (`IPE_HTTP_DENY_PRIVATE`). Never set in production.",
+        subsystem: Subsystem::Email,
+        class: Class::SecurityTunable,
+    },
+    EnvVar {
+        name: "IPE_EMAIL_ENDPOINT_SES",
+        default: Cow::Borrowed("unset (https://<region host>/v2/email/outbound-emails)"),
+        purpose: "Overrides the URL `Email.send` posts Amazon SES requests to, \
+                  together with the provider's API key. Meant for test fixtures; \
+                  the destination still passes the outbound-address check \
+                  (`IPE_HTTP_DENY_PRIVATE`). Never set in production.",
+        subsystem: Subsystem::Email,
+        class: Class::SecurityTunable,
+    },
     // ── FFI ───────────────────────────────────────────────────────────────────
     EnvVar {
         name: "IPE_FFI_ALLOW_UNSANDBOXED",
@@ -1246,6 +1276,7 @@ pub static EXCLUDED_NAMES: &[&str] = &[
     "IPE_JUNCTION_OUT",    // Windows junction test helper: compiled helper output path
     "IPE_LOAD_ENV_PROBE_VAR",
     "IPE_ORACLE_SHARED_TARGET",
+    "IPE_PANIC_FAILURE_LOG_CHILD", // runtime core test: marks the panic failure-log re-exec
     "IPE_PDEATH_KERNEL_CHILD", // parent-death spawner test: marks the kernel child for the /proc lookup
     "IPE_PDEATH_PROBE",        // parent-death spawner test: selects the re-executed probe mode
     "IPE_REGISTRY_TEST_CHOICE_B", // env registry test: a fixed fixture key, never read in production

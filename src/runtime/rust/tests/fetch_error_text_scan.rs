@@ -6,7 +6,8 @@
 //! reached by, and no macro body can hide code the scan cannot read. Every
 //! `Err(..)` it builds, by any path ending in `Err`, must carry either a
 //! `FetchFailure` turned into an error by `into_error()`, or the
-//! `body_refusal` the capped body reader returned, whose texts are fixed. An
+//! `body_refusal` the capped body reader or its strict text terminal
+//! returned, whose texts are fixed (a refused decode names an offset only). An
 //! `Err` constructor named but not called, and any `use .. as ..` rename, turn
 //! it red too, so the constructor cannot be reached under another name. A
 //! shape the scan does not recognise turns it red.

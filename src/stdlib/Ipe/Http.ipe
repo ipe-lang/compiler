@@ -9,6 +9,11 @@
 -- A response body past `IPE_HTTP_MAX_BODY_BYTES`, or a redirect chain past its
 -- `FollowRedirects` maximum, fails with a `LimitExceeded` error.
 --
+-- A response body is the exact text the server sent: bytes that are not UTF-8
+-- fail with a `Decode` error on any status, naming the byte offset, never the
+-- bytes. A streamed body delivers each character whole, even when the network
+-- splits it across reads.
+--
 -- Dial rule: a URL with `\` anywhere, or `@` in its path or fragment, is
 -- refused (its credentials could run into the host) — write `@` as `%40`.
 -- An `@` in the query is allowed, but an error for that URL then withholds
