@@ -248,6 +248,17 @@ pub mod narrow;
 // `js_sys::Date`/`gloo-timers`, not `chrono`.
 #[cfg(feature = "time-core")]
 pub mod time;
+// `date` is the calendar date: one day number per day between 0001-01-01 and
+// 9999-12-31, date layouts read by `time`'s layout tokenizer, and the strict
+// RFC 3339 instant grammar. It needs only `chrono`, so it rides `time-core`.
+#[cfg(feature = "time-core")]
+pub mod date;
+// `tz` is the named time zone, looked up only in the IANA database `jiff`
+// embeds; it never reads the host's zone files or `TZ`. Behind its own `tz`
+// feature so the embedded database links only into a program that reaches a
+// zone.
+#[cfg(feature = "tz")]
+pub mod tz;
 // Always declared, matching the emitted floor and the browser module set: the
 // one parse of a transport deadline, shared by `http_client` and `ws_client`
 // on every target, with no dependency of its own.

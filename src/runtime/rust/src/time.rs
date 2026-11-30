@@ -162,9 +162,9 @@ pub fn time_diff_millis(later: i64, earlier: i64) -> i64 {
 }
 
 /// A field of the reference time `Mon Jan 2 15:04:05 MST 2006` in a
-/// `Time.format` layout.
+/// `Time.format` or `Date.layout` layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LayoutToken {
+pub(crate) enum LayoutToken {
     /// `2006`: the year.
     Year,
     /// `01`: the zero-padded month number.
@@ -239,9 +239,9 @@ impl LayoutToken {
     }
 }
 
-/// One piece of a parsed `Time.format` layout.
+/// One piece of a parsed `Time.format` or `Date.layout` layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LayoutPiece<'a> {
+pub(crate) enum LayoutPiece<'a> {
     /// A reference-time field.
     Token(LayoutToken),
     /// Text rendered verbatim, `%` included.
@@ -265,7 +265,7 @@ impl<'a> LayoutPiece<'a> {
 /// character, a literal run is sliced once by its byte length, and no piece is
 /// buffered, so rendering holds no allocation proportional to the layout.
 #[derive(Debug, Clone)]
-struct LayoutPieces<'a> {
+pub(crate) struct LayoutPieces<'a> {
     /// The layout text not yet parsed.
     rest: &'a str,
     /// A token parsed together with the literal run before it, owed next.
@@ -305,8 +305,8 @@ impl<'a> Iterator for LayoutPieces<'a> {
     }
 }
 
-/// Parses a `Time.format` layout once into its pieces.
-const fn parse_layout(layout: &str) -> LayoutPieces<'_> {
+/// Parses a `Time.format` or `Date.layout` layout once into its pieces.
+pub(crate) const fn parse_layout(layout: &str) -> LayoutPieces<'_> {
     LayoutPieces {
         rest: layout,
         owed: None,
