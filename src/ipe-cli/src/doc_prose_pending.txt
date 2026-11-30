@@ -3,6 +3,7 @@
 # and so is a listed entry that now has prose. Write its doc comment, then
 # delete its line here. The list is generated, never hand-edited:
 #   cargo nextest run -p ipe --lib doc::tests::dump_doc_prose_pending --run-ignored only
+Ipe.Analytics.Props
 Ipe.App.fromEnv
 Ipe.App.fromEnvRequired
 Ipe.Auth.Revocation.isRevoked
@@ -22,6 +23,10 @@ Ipe.Auth.signToken
 Ipe.Auth.subject
 Ipe.Auth.verifyPassword
 Ipe.Auth.verifyToken
+Ipe.Browser.Permission.PermissionName
+Ipe.Browser.Push.ApplicationKey
+Ipe.Browser.Push.Subscription
+Ipe.Browser.Speech.Options
 Ipe.Config.andThen
 Ipe.Config.bool
 Ipe.Config.fail
@@ -40,6 +45,9 @@ Ipe.Config.succeed
 Ipe.Console.adminToken
 Ipe.Console.ingestToken
 Ipe.Console.metricsToken
+Ipe.Crypto.Digest
+Ipe.Crypto.Key
+Ipe.Crypto.Mac
 Ipe.Crypto.constantTimeEqual
 Ipe.Crypto.hmacSha256WithKey
 Ipe.Crypto.hmacSha512WithKey
@@ -275,6 +283,8 @@ Ipe.Db.Sql.or
 Ipe.Db.Sql.param
 Ipe.Db.Sql.startsWith
 Ipe.Db.Sql.string
+Ipe.Db.Store.ColType
+Ipe.Db.Store.Row
 Ipe.Db.Store.defaultIntNamed
 Ipe.Db.Store.defaultNowNamed
 Ipe.Db.Store.defaultTextNamed
@@ -431,12 +441,16 @@ Ipe.Html.track
 Ipe.Html.ul
 Ipe.Html.video
 Ipe.Html.wbr
+Ipe.Http.HttpMethod
+Ipe.Http.HttpRequest
+Ipe.Http.HttpResponse
 Ipe.Http.Middleware.withBasicAuth
 Ipe.Http.Middleware.withCors
 Ipe.Http.Middleware.withCsrf
 Ipe.Http.Middleware.withLogging
 Ipe.Http.Middleware.withRateLimit
 Ipe.Http.RateLimit.allow
+Ipe.Http.RedirectPolicy
 Ipe.Http.Server.Stream.emit
 Ipe.Http.Server.Stream.finish
 Ipe.Http.Server.Stream.stream
@@ -580,10 +594,39 @@ Ipe.Money.percentOf
 Ipe.Money.subPercent
 Ipe.Money.zero
 Ipe.Money.zeroOf
+Ipe.Package.Allocator
+Ipe.Package.ApnsEnvironment
+Ipe.Package.BrowserConfig
+Ipe.Package.Build
+Ipe.Package.Capabilities
+Ipe.Package.Capability
+Ipe.Package.Database
+Ipe.Package.Delivery
+Ipe.Package.Dependency
+Ipe.Package.DependencySource
+Ipe.Package.DesktopConfig
+Ipe.Package.FcmConfig
+Ipe.Package.MobileConfig
+Ipe.Package.Orientation
+Ipe.Package.Package
+Ipe.Package.Program
+Ipe.Package.PushConfig
+Ipe.Package.RustDependency
+Ipe.Package.Shape
+Ipe.Package.Ship
+Ipe.Package.Target
+Ipe.Package.WasmClient
+Ipe.Package.WasmMode
+Ipe.Package.WasmOptions
+Ipe.Package.WebCapability
+Ipe.Package.WrapperOptions
+Ipe.Package.WrapperSpec
 Ipe.Palette.Shade
 Ipe.Palette.Spacing
 Ipe.Palette.spacingPx
 Ipe.Palette.toHex
+Ipe.Parser.Parser
+Ipe.Random.Generator.Generator
 Ipe.Secret.fromString
 Ipe.Secret.redacted
 Ipe.Secret.use
@@ -676,6 +719,7 @@ Ipe.Server.withStatus
 Ipe.System.cwd
 Ipe.System.setenv
 Ipe.System.unsetenv
+Ipe.Task.RetryPolicy
 Ipe.Tea.Cli.tea
 Ipe.Tea.Tui.tea
 Ipe.Tea.Web.appWith
@@ -709,6 +753,7 @@ Ipe.Test.runWithPrefix
 Ipe.Test.suite
 Ipe.Test.summarise
 Ipe.Test.test
+Ipe.Ui.Animation.Easing
 Ipe.Ui.Animation.FillMode
 Ipe.Ui.Animation.Iterations
 Ipe.Ui.Animation.Spec
@@ -995,6 +1040,7 @@ Ipe.Ui.vw
 Ipe.Ui.white
 Ipe.Ui.widescreen
 Ipe.Ui.width
+Ipe.Url.Parser.Query
 Ipe.Url.Parser.firstString
 Ipe.Url.Parser.parse
 Ipe.Url.Parser.query
@@ -1006,3 +1052,4 @@ Ipe.Web.Head.metaProperty
 Ipe.Web.Head.rss
 Ipe.Web.Head.themeColor
 Ipe.Web.Head.title
+Middleware
