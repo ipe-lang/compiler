@@ -113,8 +113,10 @@ pub async fn enable_from_env() {
     let pool = match open_spill_pool(&path).await {
         Ok(p) => p,
         Err(e) => {
-            let shown = crate::error::shown_path(&path);
-            crate::system::emit_runtime_log("spill", &format!("open {shown}: {e}"));
+            crate::system::emit_runtime_log_scrubbed(
+                "spill",
+                &crate::db::PathRefusal::new("open", &path, &e).line(),
+            );
             return;
         }
     };

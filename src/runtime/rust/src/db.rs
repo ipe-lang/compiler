@@ -2747,13 +2747,14 @@ struct BuiltPool {
 
 /// A SQLite file a best-effort WAL switch left outside WAL, rendered without URL text.
 ///
-/// The path is the parsed [`SqliteLocation::File`] shown through
-/// [`crate::error::shown_path`], so no query option, credential-shaped
-/// segment or control character of the URL reaches the line.
-#[must_use = "report through WalReports::emit or drop at a named arm"]
+/// The path is the parsed [`SqliteLocation::File`], held raw and quoted by
+/// the [`crate::system::Render`] of its one line, so no query option,
+/// credential-shaped segment or control character of the URL reaches the
+/// line, and the path is escaped exactly once.
+#[must_use = "report through WAL_REPORTS or drop at a named arm"]
 struct WalKept {
-    /// The scrubbed, quoted path.
-    shown: String,
+    /// The parsed path, raw and capped.
+    path: crate::system::RefusedText,
     /// Why the switch was refused.
     refused: WalSwitchRefused,
 }
@@ -2762,18 +2763,24 @@ impl WalKept {
     /// The note for the file at `path`, which SQLite kept outside WAL for `refused`.
     fn new(path: &std::path::Path, refused: WalSwitchRefused) -> Self {
         Self {
-            shown: crate::error::shown_path(&path.display().to_string()),
+            path: crate::system::RefusedText::new(&path.display().to_string()),
             refused,
         }
     }
+
+    /// The note as one runtime-log line, its path escaped once.
+    fn line(&self) -> crate::system::ScrubbedLine {
+        crate::system::ScrubbedLine::of_refusal(self)
+    }
 }
 
-impl std::fmt::Display for WalKept {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl crate::system::ScrubbedDisplay for WalKept {
+    fn render(&self, out: &mut crate::system::Render) -> std::fmt::Result {
+        use std::fmt::Write as _;
+        self.path.render(out)?;
         write!(
-            f,
-            "{} opened outside WAL ({}); each write blocks its readers",
-            self.shown,
+            out,
+            " opened outside WAL ({}); each write blocks its readers",
             self.refused.reason()
         )
     }
@@ -2782,7 +2789,7 @@ impl std::fmt::Display for WalKept {
 impl std::fmt::Debug for WalKept {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WalKept")
-            .field("shown", &self.shown)
+            .field("path", &self.path)
             .finish_non_exhaustive()
     }
 }
@@ -2790,53 +2797,48 @@ impl std::fmt::Debug for WalKept {
 /// The most outside-WAL notes the runtime log carries per process.
 const WAL_KEPT_REPORT_LIMIT: usize = 8;
 
-/// The line closing the outside-WAL reports once [`WAL_KEPT_REPORT_LIMIT`] is reached.
-const WAL_REPORTS_STOPPED: &str = "further SQLite files opened outside WAL are not reported";
+/// The process's outside-WAL report budget.
+static WAL_REPORTS: LineBudget = LineBudget::new(
+    WAL_KEPT_REPORT_LIMIT,
+    "further SQLite files opened outside WAL are not reported",
+);
 
-/// The process's outside-WAL report counter.
-static WAL_REPORTS: WalReports = WalReports::new(WAL_KEPT_REPORT_LIMIT);
-
-/// What one outside-WAL note writes to the runtime log.
+/// What one budgeted report writes to the runtime log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WalReport {
-    /// The note's line.
+pub(crate) enum BudgetedLine {
+    /// The report's line.
     Line,
-    /// The note's line, then [`WAL_REPORTS_STOPPED`].
+    /// The report's line, then the budget's closing line.
     LastLine,
-    /// Nothing: the limit has been reached.
+    /// Nothing: the budget is spent.
     Silent,
 }
 
-impl WalReport {
-    /// The runtime-log lines this report writes for `note`.
-    fn lines(self, note: &WalKept) -> Vec<String> {
-        match self {
-            Self::Line => vec![note.to_string()],
-            Self::LastLine => vec![note.to_string(), WAL_REPORTS_STOPPED.to_owned()],
-            Self::Silent => Vec::new(),
-        }
-    }
-}
-
-/// A bounded count of outside-WAL reports, so a connect/close loop cannot flood the log.
-struct WalReports {
+/// A process-wide bound on one kind of runtime-log report, so a loop a
+/// program or a remote party drives (a connect/close loop, a request that
+/// reopens a missing file) cannot flood the log: `limit` lines, one closing
+/// line, then nothing.
+pub(crate) struct LineBudget {
     /// Reports admitted so far, saturating at `limit + 1`.
     sent: std::sync::atomic::AtomicUsize,
-    /// The number of notes reported in full.
+    /// The number of reports written in full.
     limit: usize,
+    /// The fixed line written after the last report.
+    stopped: &'static str,
 }
 
-impl WalReports {
-    /// A counter that reports `limit` notes, then one closing line, then nothing.
-    const fn new(limit: usize) -> Self {
+impl LineBudget {
+    /// A budget that writes `limit` reports, then `stopped`, then nothing.
+    pub(crate) const fn new(limit: usize, stopped: &'static str) -> Self {
         Self {
             sent: std::sync::atomic::AtomicUsize::new(0),
             limit,
+            stopped,
         }
     }
 
-    /// Count one note and say what it writes; the counter never passes `limit + 1`.
-    fn admit(&self) -> WalReport {
+    /// Count one report and say what it writes; the count never passes `limit + 1`.
+    fn admit(&self) -> BudgetedLine {
         let limit = self.limit;
         let advanced = self.sent.try_update(
             std::sync::atomic::Ordering::AcqRel,
@@ -2844,17 +2846,74 @@ impl WalReports {
             |sent| sent.checked_add(1).filter(|_| sent <= limit),
         );
         match advanced {
-            Ok(sent) if sent < limit => WalReport::Line,
-            Ok(_) => WalReport::LastLine,
-            Err(_) => WalReport::Silent,
+            Ok(sent) if sent < limit => BudgetedLine::Line,
+            Ok(_) => BudgetedLine::LastLine,
+            Err(_) => BudgetedLine::Silent,
         }
     }
 
-    /// Report `note` on the runtime log, within the limit.
-    fn emit(&self, note: &WalKept) {
-        for line in self.admit().lines(note) {
-            crate::system::emit_runtime_log("db", &line);
+    /// The runtime-log lines `report` writes when admitted as `admitted`.
+    fn lines(
+        &self,
+        admitted: BudgetedLine,
+        report: crate::system::ScrubbedLine,
+    ) -> Vec<crate::system::ScrubbedLine> {
+        match admitted {
+            BudgetedLine::Line => vec![report],
+            BudgetedLine::LastLine => {
+                vec![report, crate::system::ScrubbedLine::scrub(self.stopped)]
+            }
+            BudgetedLine::Silent => Vec::new(),
         }
+    }
+
+    /// Write `report` under `tag`, within the budget.
+    pub(crate) fn emit(&self, tag: &str, report: crate::system::ScrubbedLine) {
+        for line in self.lines(self.admit(), report) {
+            crate::system::emit_runtime_log_scrubbed(tag, &line);
+        }
+    }
+}
+
+/// A refusal naming the file it could not open, for one operator line:
+/// `<operation> "<path>": <reason>`.
+///
+/// The path is held raw and quoted by the line's
+/// [`crate::system::Render`], so it is escaped exactly once; `reason` is a
+/// refusal whose `Display` names no raw foreign text (fixed words, or text it
+/// already escaped), so it is written as is. A rendering that still holds a
+/// log hazard is scrubbed whole ([`crate::system::ScrubbedLine::of_refusal`]).
+pub(crate) struct PathRefusal<'a, R> {
+    /// What was attempted on the path.
+    operation: &'static str,
+    /// The path, raw and capped.
+    path: crate::system::RefusedText,
+    /// Why it was refused.
+    reason: &'a R,
+}
+
+impl<'a, R: std::fmt::Display> PathRefusal<'a, R> {
+    /// `operation` on `path` refused for `reason`.
+    pub(crate) fn new(operation: &'static str, path: &str, reason: &'a R) -> Self {
+        Self {
+            operation,
+            path: crate::system::RefusedText::new(path),
+            reason,
+        }
+    }
+
+    /// The refusal as one runtime-log line, its path escaped once.
+    pub(crate) fn line(&self) -> crate::system::ScrubbedLine {
+        crate::system::ScrubbedLine::of_refusal(self)
+    }
+}
+
+impl<R: std::fmt::Display> crate::system::ScrubbedDisplay for PathRefusal<'_, R> {
+    fn render(&self, out: &mut crate::system::Render) -> std::fmt::Result {
+        use std::fmt::Write as _;
+        write!(out, "{} ", self.operation)?;
+        self.path.render(out)?;
+        write!(out, ": {}", self.reason)
     }
 }
 
@@ -3154,7 +3213,7 @@ async fn connect_cached<E: Send + crate::FromIpeError + 'static>(
     };
     let Some(key) = key else {
         if let Some(note) = &outside_wal {
-            WAL_REPORTS.emit(note);
+            WAL_REPORTS.emit("db", note.line());
         }
         return ok_res(pool);
     };
@@ -3164,7 +3223,7 @@ async fn connect_cached<E: Send + crate::FromIpeError + 'static>(
     };
     if let Some(note) = outside_wal {
         if admission_reports(&admission) {
-            WAL_REPORTS.emit(&note);
+            WAL_REPORTS.emit("db", note.line());
         } else {
             // `admission_reports` names the report that dominates this note.
             drop(note);
@@ -18197,20 +18256,64 @@ mod tests {
             let db_url = DbUrl::parse("sqlite://app.db?mode=ro").expect("the URL parses");
             let path = db_url.wal_candidate().expect("a file is a WAL candidate");
             let from_url = WalKept::new(path, WalSwitchRefused::Kept(KeptJournal::Delete));
-            let line = from_url.to_string();
+            let line = from_url.line().to_string();
             assert!(!line.contains("mode=ro"), "URL text leaked: {line}");
             assert!(line.starts_with('"'), "the path is quoted: {line}");
-            let hostile = std::path::Path::new("/srv/app\n[ipe.web] forged\r.db");
-            let line =
-                WalKept::new(hostile, WalSwitchRefused::Kept(KeptJournal::Delete)).to_string();
-            assert!(!line.contains('\n'), "raw newline: {line:?}");
-            assert!(!line.contains('\r'), "raw carriage return: {line:?}");
+            let hostile = std::path::Path::new("/srv/app\n[ipe.web] forged\r\".db");
+            let line = WalKept::new(hostile, WalSwitchRefused::Kept(KeptJournal::Delete))
+                .line()
+                .to_string();
             assert_eq!(
                 line,
-                format!(
-                    "{} opened outside WAL (the file stayed in the `delete` journal mode, not WAL); each write blocks its readers",
-                    crate::error::shown_path(&hostile.display().to_string())
-                )
+                r#""/srv/app\n[ipe.web] forged\r\".db" opened outside WAL (the file stayed in the `delete` journal mode, not WAL); each write blocks its readers"#
+            );
+        }
+
+        /// The note's path reaches the runtime log escaped exactly once: a
+        /// `\` in a file name shows as `\\`, never `\\\\`.
+        #[test]
+        fn the_wal_note_reaches_the_log_escaped_once() {
+            let note = WalKept::new(
+                std::path::Path::new(r"C:\db\app.db"),
+                WalSwitchRefused::UnknownMode,
+            );
+            let written: Vec<String> = WAL_REPORTS
+                .lines(BudgetedLine::Line, note.line())
+                .iter()
+                .map(|line| {
+                    crate::system::scrubbed_runtime_log_line(
+                        crate::system::LogStream::Stderr,
+                        None,
+                        "db",
+                        line,
+                    )
+                })
+                .collect();
+            assert_eq!(written.len(), 1, "{written:?}");
+            for line in &written {
+                assert!(line.contains(r#""C:\\db\\app.db""#), "{line}");
+                assert!(!line.contains(r"\\\\"), "escaped twice: {line}");
+            }
+        }
+
+        /// A path refusal quotes its path escaped exactly once, writes its
+        /// reason as the reason renders, and cannot forge a second record.
+        #[test]
+        fn a_path_refusal_line_escapes_its_path_once() {
+            let refused = DbConnectError::InvalidUrl;
+            let line = PathRefusal::new("open_spill", r"C:\spill.db", &refused)
+                .line()
+                .to_string();
+            assert_eq!(
+                line,
+                r#"open_spill "C:\\spill.db": db: invalid connection URL"#
+            );
+            let forged = PathRefusal::new("open", "a\"\n[ipe.web] forged", &refused)
+                .line()
+                .to_string();
+            assert_eq!(
+                forged,
+                r#"open "a\"\n[ipe.web] forged": db: invalid connection URL"#
             );
         }
 
@@ -18222,7 +18325,7 @@ mod tests {
                 std::path::Path::new("/srv/app.db"),
                 WalSwitchRefused::Driver(sqlx::Error::Database(Box::new(super::EchoingDbError))),
             );
-            for rendered in [note.to_string(), format!("{note:?}")] {
+            for rendered in [note.line().to_string(), format!("{note:?}")] {
                 assert!(
                     !rendered.contains("s3cr3t-pw"),
                     "password leaked: {rendered}"
@@ -18239,32 +18342,44 @@ mod tests {
         /// nothing, and never counts past `limit + 1`.
         #[test]
         fn wal_reports_stop_after_the_limit_with_one_last_line() {
-            let reports = WalReports::new(2);
-            let seen: Vec<WalReport> = (0..5).map(|_| reports.admit()).collect();
+            let reports = LineBudget::new(2, "stopped");
+            let seen: Vec<BudgetedLine> = (0..5).map(|_| reports.admit()).collect();
             assert_eq!(
                 seen,
                 [
-                    WalReport::Line,
-                    WalReport::Line,
-                    WalReport::LastLine,
-                    WalReport::Silent,
-                    WalReport::Silent,
+                    BudgetedLine::Line,
+                    BudgetedLine::Line,
+                    BudgetedLine::LastLine,
+                    BudgetedLine::Silent,
+                    BudgetedLine::Silent,
                 ]
             );
             for _ in 0..1000 {
-                assert_eq!(reports.admit(), WalReport::Silent);
+                assert_eq!(reports.admit(), BudgetedLine::Silent);
             }
             assert_eq!(reports.sent.load(std::sync::atomic::Ordering::Acquire), 3);
             let note = WalKept::new(
                 std::path::Path::new("/srv/app.db"),
                 WalSwitchRefused::UnknownMode,
             );
-            assert_eq!(WalReport::Line.lines(&note), [note.to_string()]);
             assert_eq!(
-                WalReport::LastLine.lines(&note),
-                [note.to_string(), WAL_REPORTS_STOPPED.to_owned()]
+                WAL_REPORTS.lines(BudgetedLine::Line, note.line()),
+                [note.line()]
             );
-            assert!(WalReport::Silent.lines(&note).is_empty());
+            assert_eq!(
+                WAL_REPORTS.lines(BudgetedLine::LastLine, note.line()),
+                [
+                    note.line(),
+                    crate::system::ScrubbedLine::scrub(
+                        "further SQLite files opened outside WAL are not reported"
+                    )
+                ]
+            );
+            assert!(
+                WAL_REPORTS
+                    .lines(BudgetedLine::Silent, note.line())
+                    .is_empty()
+            );
         }
 
         /// Two cold builds of one read-only file admit one pool and report it
@@ -18274,7 +18389,7 @@ mod tests {
             let (path, name) = scratch_file("wal_joined");
             let registry = OwnedPools::new();
             let mut cache = HashMap::new();
-            let reports = WalReports::new(WAL_KEPT_REPORT_LIMIT);
+            let reports = LineBudget::new(WAL_KEPT_REPORT_LIMIT, "stopped");
             let mut written = Vec::new();
             let mut admissions = Vec::new();
             for _ in 0..2 {
@@ -18296,7 +18411,7 @@ mod tests {
                 }
                 admissions.push(admission);
             }
-            assert_eq!(written, [WalReport::Line]);
+            assert_eq!(written, [BudgetedLine::Line]);
             assert!(matches!(admissions.first(), Some(Admission::Admitted(_))));
             assert!(matches!(admissions.get(1), Some(Admission::Joined { .. })));
             let refused = Admission::Refused {
@@ -18486,7 +18601,7 @@ mod tests {
             assert!(
                 outside_wal
                     .as_ref()
-                    .is_some_and(|note| note.to_string().contains("opened outside WAL")),
+                    .is_some_and(|note| note.line().to_string().contains("opened outside WAL")),
                 "{outside_wal:?}"
             );
             pool.close().await;
