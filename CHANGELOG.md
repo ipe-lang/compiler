@@ -10,6 +10,22 @@ Entries below the header are maintained by
 section is generated from Conventional Commit messages and prepended when the
 standing release pull request is merged.
 
+## [0.7.6](https://github.com/ipe-lang/compiler/compare/ipe-v0.7.5...ipe-v0.7.6) (2026-12-01)
+
+
+### Features
+
+* **runtime:** calendar dates and embedded-database time zones ([#4282](https://github.com/ipe-lang/compiler/issues/4282)) ([21c9309](https://github.com/ipe-lang/compiler/commit/21c93090dd94fbb898f66bfbe2970f909b810333))
+
+
+### Bug Fixes
+
+* lint fixes keep the program valid, IPE-N0020 names its search, LSP checks tests/ files, ipe doc covers built-in types ([#4283](https://github.com/ipe-lang/compiler/issues/4283)) ([b2ba368](https://github.com/ipe-lang/compiler/commit/b2ba368f82dc855958d7ad05eef4dc94dfaa9bfa))
+* **lint:** refuse shadowed tests/ modules, resolved prim-param evidence, one leading-block rule ([#4287](https://github.com/ipe-lang/compiler/issues/4287)) ([d6e60ea](https://github.com/ipe-lang/compiler/commit/d6e60eac435a9e31a8bdae1083991b238fcf5265))
+* **runtime:** client text comes only from a strict decoder, and an email is sent only on a 2xx ([#4279](https://github.com/ipe-lang/compiler/issues/4279)) ([dd1f3fa](https://github.com/ipe-lang/compiler/commit/dd1f3fadd855097fcaff384a675255637270b4b1))
+* **runtime:** refusals carry typed kinds and are logged once ([#4286](https://github.com/ipe-lang/compiler/issues/4286)) ([0d22d72](https://github.com/ipe-lang/compiler/commit/0d22d72c7357fe274df894f444b87f6f8747c01d))
+* **runtime:** the session-store request is parsed once, and every database pool is owned by shutdown ([#4280](https://github.com/ipe-lang/compiler/issues/4280)) ([c55c929](https://github.com/ipe-lang/compiler/commit/c55c9290d3fc4d07b5204d6139d787722b774121))
+
 ## [0.7.5](https://github.com/ipe-lang/compiler/compare/ipe-v0.7.4...ipe-v0.7.5) (2026-11-29)
 
 
