@@ -280,6 +280,22 @@ mod tests {
         assert_eq!(legend().token_types.len(), 10);
     }
 
+    /// A hex literal is one number token spanning its whole spelling.
+    #[test]
+    fn hex_literal_is_one_number_token() {
+        let db = IpeDatabase::new();
+        let src = "module Main exposing (main)\n\nmain : Int\nmain =\n    0x0663\n";
+        let f = file(&db, &["Main"], src);
+        let tokens = tokens_of(semantic_tokens_full(&db, f, PositionEncoding::Utf16));
+        let numbers: Vec<u32> = tokens
+            .data
+            .iter()
+            .filter(|t| t.token_type == TT_NUMBER)
+            .map(|t| t.length)
+            .collect();
+        assert_eq!(numbers, vec![6], "`0x0663` is one 6-wide number token");
+    }
+
     #[test]
     fn tokens_non_empty_for_valid_module() {
         let db = IpeDatabase::new();

@@ -1611,10 +1611,13 @@ impl Reader<'_> {
     /// failure — the OS will clamp it).
     fn expect_positive_int(&self, expr: &Expr, field: &str) -> Result<u32, CliError> {
         match &expr.value {
-            ipe_syntax::Expr_::Int(n) => u32::try_from(*n).map_err(|_| {
+            ipe_syntax::Expr_::Int(n) => u32::try_from(n.value()).map_err(|_| {
                 self.reject(
                     expr.span,
-                    &format!("`{field}` must be a non-negative integer in 0..=4294967295, got {n}"),
+                    &format!(
+                        "`{field}` must be a non-negative integer in 0..=4294967295, got {}",
+                        n.value()
+                    ),
                 )
             }),
             _ => Err(self.reject(
