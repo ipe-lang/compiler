@@ -1492,7 +1492,6 @@ mod tests {
             TyBounds::dict_key(),
             TyBounds::show(),
             TyBounds::appendable(),
-            TyBounds::hof_kernel_result(),
             TyBounds::sql_param(),
             TyBounds::interpolable(),
         ] {
@@ -1502,7 +1501,7 @@ mod tests {
                 "{bounds:?}"
             );
         }
-        assert!(super_admits_record(TyBounds::hof_kernel_result()));
+        assert!(super_admits_record(TyBounds::eq()));
         assert!(!super_admits_record(TyBounds::add()));
     }
 
@@ -1550,7 +1549,7 @@ mod tests {
             bounds,
             origin: Some(crate::ty::DutyOrigin::new(
                 kernel,
-                bounds,
+                crate::ty::Duty::Bounds(bounds),
                 std::sync::Arc::new(test_home()),
                 at,
             )),
@@ -1589,8 +1588,8 @@ mod tests {
         let met = Span::new(20, 30);
         let duty = kernel_duty(
             &mut uf,
-            ipe_kernels::StdlibKernel::DictMap,
-            TyBounds::hof_kernel_result(),
+            ipe_kernels::StdlibKernel::DebugLog,
+            TyBounds::show(),
             at,
         );
         let flex = uf.fresh(Content::Flex).expect("fresh var");
@@ -1601,9 +1600,9 @@ mod tests {
         assert_eq!(
             refusal,
             Some((
-                Owed::PlainCallbackResult,
+                Owed::Stringify,
                 Some(ipe_diagnostics::DutyOrigin {
-                    kernel_label: "Dict.map".into(),
+                    kernel_label: "Debug.log".into(),
                     at,
                 }),
                 met,
@@ -1618,30 +1617,33 @@ mod tests {
     fn a_merged_duty_names_no_kernel_for_a_duty_its_origin_does_not_owe() {
         let mut uf = UnionFind::new();
         let refused = Span::new(40, 48);
-        let callback = kernel_duty(
-            &mut uf,
-            ipe_kernels::StdlibKernel::DictMap,
-            TyBounds::hof_kernel_result(),
-            Span::new(10, 18),
-        );
-        let shown = kernel_duty(
+        let shown_first = kernel_duty(
             &mut uf,
             ipe_kernels::StdlibKernel::DebugLog,
             TyBounds::show(),
+            Span::new(10, 18),
+        );
+        let compared = kernel_duty(
+            &mut uf,
+            ipe_kernels::StdlibKernel::ListMember,
+            TyBounds::eq(),
             Span::new(50, 59),
         );
         let mut budget = Budget::unbounded();
         let interner = Interner::new();
         let met = Span::new(20, 30);
-        assert!(unify(&mut uf, &mut budget, &interner, met, callback, shown).is_ok());
-        let rep = uf.find(shown).expect("find");
+        assert!(unify(&mut uf, &mut budget, &interner, met, shown_first, compared).is_ok());
+        let rep = uf.find(compared).expect("find");
         let kept = match uf.content(rep).expect("content") {
             Content::Super { origin, .. } => origin.as_ref().map(crate::ty::DutyOrigin::kernel),
             _ => None,
         };
-        assert_eq!(kept, Some(ipe_kernels::StdlibKernel::DictMap));
-        let refusal = refuse_with_function(&mut uf, shown, refused);
-        assert_eq!(refusal, Some((Owed::Stringify, None, refused)));
+        assert_eq!(kept, Some(ipe_kernels::StdlibKernel::DebugLog));
+        let refusal = refuse_with_function(&mut uf, compared, refused);
+        assert_eq!(
+            refusal,
+            Some((Owed::Class(TypeClass::Equatable), None, refused))
+        );
     }
 
     /// Add (rigid) ∪ Add (flex) — Add is a concrete-dispatch (Number) obligation.

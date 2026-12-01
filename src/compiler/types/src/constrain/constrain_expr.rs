@@ -107,6 +107,7 @@ impl Builder<'_> {
                     given: arg_pairs.len(),
                 };
                 self.eq_call_shape(callee.span, site, fun_shape, ret)?;
+                self.blame_callback_args(callee.span, &arg_pairs)?;
                 for (arg_span, arg_var, param_var) in arg_pairs {
                     self.eq(arg_span, arg_var, param_var)?;
                 }

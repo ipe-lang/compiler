@@ -4,7 +4,7 @@ use ipe_diagnostics::Located;
 
 use std::sync::Arc;
 
-use crate::ty::{DutyOrigin, SkolemName};
+use crate::ty::{Duty, DutyOrigin, SkolemName};
 
 use super::{
     BTreeMap, BTreeSet, BinopClass, Builder, Builtins, CallSite, Constraint, ConstraintOrigin,
@@ -369,7 +369,11 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> DResult<VarId> {
         let home = Arc::new(self.home()?);
-        self.obligated_var(bounds, span, Some(DutyOrigin::new(k, bounds, home, span)))
+        self.obligated_var(
+            bounds,
+            span,
+            Some(DutyOrigin::new(k, Duty::Bounds(bounds), home, span)),
+        )
     }
 
     /// Mint a super-typed flexible variable owing `bounds`, imposed by

@@ -524,11 +524,10 @@ pub struct SuperVar {
     pub origin: Option<DutyOrigin>,
 }
 
-/// A concrete-strength callback-result duty a kernel reference imposed.
+/// A callback-result duty a higher-order kernel reference imposed.
 ///
-/// The duty of [`ipe_kernels::HofResultDuty::Concrete`]: once solving ends,
-/// `var` must not be a function (or the wildcard); a variable that is still
-/// generic passes.
+/// Once solving ends, `var` must not be a function (or the wildcard); a
+/// variable that is still generic passes.
 pub struct CallbackResultCheck {
     /// The callback's final-result variable, minted for this kernel reference.
     pub var: VarId,
@@ -538,6 +537,9 @@ pub struct CallbackResultCheck {
     pub home: ModuleHome,
     /// The kernel reference that imposed the duty.
     pub origin: DutyOrigin,
+    /// The argument position of the callback returning `var`, the expression
+    /// a refusal blames when the reference is called directly.
+    pub callback_arg: Option<u8>,
 }
 
 /// A reference to a wildcard-`any`-return binding, tied to its body later.

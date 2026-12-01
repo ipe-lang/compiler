@@ -682,10 +682,7 @@ impl BuiltinTag {
     ///
     /// A kernel yielding one of these carriers boxes its callback and applies
     /// it later, still at the exact arity of its runtime slot, so its callback
-    /// results carry the obligation all the same. Generic forwarders over
-    /// these kernels are common (`Codec.map`, view helpers over `msg`), so
-    /// such a kernel owes the obligation at [`HofResultDuty::Concrete`]
-    /// strength ([`StdlibKernel::hof_result_duty`]).
+    /// results carry the obligation all the same.
     #[must_use]
     pub const fn is_opaque_boxed_wrapper(self) -> bool {
         matches!(self, Self::Task | Self::Cmd | Self::Sub | Self::Decoder)
@@ -1358,29 +1355,6 @@ pub const fn applied_result(shape: &TyShape, arity: u8) -> Option<&TyShape> {
     Some(cur)
 }
 
-/// How a kernel's callback-result obligation reads a variable that is still generic.
-///
-/// Both strengths refuse a callback whose solved final result is a function.
-/// They differ only on a bare type variable, the instance a generic forwarder
-/// passes through. [`StdlibKernel::hof_result_duty`] derives the strength.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HofResultDuty {
-    /// A bare variable fails closed too.
-    ///
-    /// Owed by a [`KernelClass::Pure`] kernel whose applied result is not an
-    /// opaque boxed wrapper.
-    Strict,
-    /// A bare variable passes; only a solved function fails.
-    ///
-    /// Owed by every other kernel: one yielding an opaque boxed wrapper
-    /// ([`BuiltinTag::is_opaque_boxed_wrapper`]) or of a non-`Pure` class.
-    /// Their generic forwarders (`Codec.map`, view helpers over `msg`) stay
-    /// accepted; a function reaching the variable through such a forwarder is
-    /// refused at lowering, by the generic-parameter carrier check and the
-    /// callback-result backstop.
-    Concrete,
-}
-
 /// Whether every kernel of `kernels` keeps each callback result representable and aligned.
 ///
 /// No callback result may lie past [`CallbackResults::CAPACITY`], and every
@@ -1409,7 +1383,7 @@ pub const fn hof_result_vars_fit(kernels: &[StdlibKernel]) -> bool {
     true
 }
 
-// IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — compile-time `const` assertion (not a runtime panic); fails the BUILD if a kernel callback returns a scheme variable the callback-result set cannot hold or the lowering backstop cannot align, which would drop that callback's HOF_KERNEL_RESULT obligation [ledger #boundary]
+// IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — compile-time `const` assertion (not a runtime panic); fails the BUILD if a kernel callback returns a scheme variable the callback-result set cannot hold or the lowering backstop cannot align, which would drop that callback's callback-result duty [ledger #boundary]
 #[allow(clippy::assertions_on_constants)] // the constant IS the tripwire
 const _: () = assert!(
     hof_result_vars_fit(StdlibKernel::ALL),
@@ -14431,8 +14405,8 @@ impl StdlibKernel {
     /// from the scheme by [`callback_result_vars`] for every schemed kernel,
     /// whatever its class or result, so no kernel is covered by a list to keep
     /// in sync. Empty only for an unschemed kernel, which has no shape to
-    /// classify. [`Self::hof_result_duty`] says how strictly the obligation
-    /// reads a generic instance.
+    /// classify. The duty is judged on the solved result: a function fails,
+    /// a variable still generic passes.
     #[must_use]
     pub const fn hof_result_vars(self) -> CallbackResults {
         let Some(shape) = self.scheme_shape() else {
@@ -14441,30 +14415,23 @@ impl StdlibKernel {
         callback_result_vars(shape, self.identity().arity)
     }
 
-    /// How strictly this kernel's callback-result obligation reads a generic instance.
+    /// The argument position whose callback returns the scheme variable `var`.
     ///
-    /// [`HofResultDuty::Strict`] for a [`KernelClass::Pure`] kernel whose
-    /// applied result is not an opaque boxed wrapper
-    /// ([`BuiltinTag::is_opaque_boxed_wrapper`]); [`HofResultDuty::Concrete`]
-    /// for every other kernel, whose callbacks are message handlers, column
-    /// getters, or boxed into a `Task`/`Cmd`/`Sub`/`Decoder` and so routinely
-    /// sit under a caller-generic forwarder. Derived from the class and the
-    /// scheme, never listed.
+    /// The first of this kernel's arguments [`Self::hof_result_vars`] finds
+    /// `var` in; `None` when no callback argument returns it.
     #[must_use]
-    pub const fn hof_result_duty(self) -> HofResultDuty {
-        let def = self.identity();
-        let wrapped = match self.scheme_shape() {
-            Some(shape) => matches!(
-                applied_result(shape, def.arity),
-                Some(TyShape::Con(tag, _)) if tag.is_opaque_boxed_wrapper()
-            ),
-            None => false,
+    pub const fn callback_arg_of(self, var: u8) -> Option<u8> {
+        let Some(shape) = self.scheme_shape() else {
+            return None;
         };
-        if wrapped || !matches!(def.class, KernelClass::Pure) {
-            HofResultDuty::Concrete
-        } else {
-            HofResultDuty::Strict
+        let mut arg = 0;
+        while arg < self.identity().arity {
+            if callback_result_vars(shape, arg + 1).contains(var) {
+                return Some(arg);
+            }
+            arg += 1;
         }
+        None
     }
 
     /// The conditionally-vendored runtime module this kernel's emitted symbol
@@ -22356,21 +22323,42 @@ mod tests {
         }
     }
 
-    /// The duty strength follows the kernel's class and applied result, not a list.
+    /// Every higher-order kernel owes the callback duty, whatever its class or result.
     ///
-    /// A pure kernel with a plain result is strict; a boxed-wrapper result or
-    /// a non-pure class reads a generic instance as concrete-only.
+    /// A pure kernel over a plain result and one boxing its callback into a
+    /// carrier, or of a non-pure class, alike name their callback results.
     #[test]
-    fn hof_result_duty_follows_class_and_result() {
-        use super::HofResultDuty::{Concrete, Strict};
-        assert_eq!(StdlibKernel::ListMap.hof_result_duty(), Strict);
-        assert_eq!(StdlibKernel::MaybeMap2.hof_result_duty(), Strict);
-        assert_eq!(StdlibKernel::TaskMap.hof_result_duty(), Concrete);
-        assert_eq!(StdlibKernel::ConfigMap3.hof_result_duty(), Concrete);
-        assert_eq!(StdlibKernel::JsonDecMap2.hof_result_duty(), Concrete);
-        assert_eq!(StdlibKernel::DbDecMap3.hof_result_duty(), Concrete);
-        assert_eq!(StdlibKernel::CmdMap.hof_result_duty(), Concrete);
-        assert_eq!(StdlibKernel::UiOnInput.hof_result_duty(), Concrete);
+    fn every_higher_order_kernel_owes_the_callback_duty() {
+        for k in [
+            StdlibKernel::ListMap,
+            StdlibKernel::MaybeMap2,
+            StdlibKernel::TaskMap,
+            StdlibKernel::ConfigMap3,
+            StdlibKernel::JsonDecMap2,
+            StdlibKernel::DbDecMap3,
+            StdlibKernel::CmdMap,
+            StdlibKernel::UiOnInput,
+        ] {
+            assert!(!k.hof_result_vars().is_empty(), "{k:?}");
+        }
+    }
+
+    /// Each callback result names the argument position of the callback returning it.
+    #[test]
+    fn callback_arg_of_names_the_callback_position() {
+        for k in [
+            StdlibKernel::ListMap,
+            StdlibKernel::DictMap,
+            StdlibKernel::ListFoldl,
+        ] {
+            for var in k.hof_result_vars().vars() {
+                assert_eq!(k.callback_arg_of(var), Some(0), "{k:?} var {var}");
+            }
+        }
+        for var in StdlibKernel::MaybeAndMap.hof_result_vars().vars() {
+            assert_eq!(StdlibKernel::MaybeAndMap.callback_arg_of(var), Some(1));
+        }
+        assert_eq!(StdlibKernel::ListMap.callback_arg_of(63), None);
     }
 
     /// A callback's own function-typed parameter is not searched for results.

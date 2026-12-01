@@ -341,29 +341,6 @@ obligation_flags! {
     Show => SHOW = 7;
     /// The append obligation (`++` → `Appendable a ⊇ { String, List a }`).
     Append => APPEND = 8;
-    /// The higher-order-kernel callback-result obligation.
-    ///
-    /// This variable is the final RESULT of a callback arrow that a
-    /// higher-order kernel FULLY APPLIES at runtime — `b` in `List.map`'s
-    /// `(a -> b)`, the accumulator in `foldl`'s `(a -> b -> b)`, `v` in
-    /// `map2..5`'s `(a -> … -> v)`, and `b` in `andMap`'s payload
-    /// `Con (a -> b)`. `StdlibKernel::hof_result_vars` derives the set from
-    /// each kernel's scheme shape. It must not itself be a function: every
-    /// such runtime kernel takes an exact-arity closure, while the IR
-    /// FLATTENS a curried Ipê function into one multi-parameter `Fun` — so a
-    /// callback with residual arity (its result is another arrow) has no
-    /// sound lowering and would reach `cargo build` as E0593/E0277/E0308.
-    /// A callback whose result is `Con`-headed in the scheme (`andThen`,
-    /// `traverse`) needs no bit: a curried callback there is already a plain
-    /// type mismatch. Deliberately SHALLOW on structure (only the head,
-    /// never nested — see [`Self::has_hof_kernel_result`]): a
-    /// collection-of-functions payload is a different, already-gated hazard.
-    /// Fails CLOSED on a bare variable, exactly like every sibling bit. Tied
-    /// only for a kernel whose `StdlibKernel::hof_result_duty` is `Strict`;
-    /// the `Concrete` strength judges the solved type after solving instead
-    /// (`constrain::CallbackResultCheck`). See
-    /// `docs/adr/0001-language-semantics-and-types.md`.
-    HofKernelResult => HOF_KERNEL_RESULT = 9;
     /// The SQL-bind-parameter obligation: this variable is the ELEMENT type of
     /// a `List a` argument bound into `Db.exec` / `Db.query` / `Db.queryDecode`'s
     /// params position (raw scheme-var 0 for `exec`/`query`, var 1 for
@@ -452,12 +429,6 @@ impl TyBounds {
     pub const fn appendable() -> Self {
         Self(Self::APPEND)
     }
-    /// The higher-order-kernel callback-result obligation — see
-    /// [`Self::HOF_KERNEL_RESULT`].
-    #[must_use]
-    pub const fn hof_kernel_result() -> Self {
-        Self(Self::HOF_KERNEL_RESULT)
-    }
     /// The SQL-bind-parameter obligation — see [`Self::SQL_PARAM`].
     #[must_use]
     pub const fn sql_param() -> Self {
@@ -513,12 +484,6 @@ impl TyBounds {
     #[must_use]
     pub const fn has_append(self) -> bool {
         self.0 & Self::APPEND != 0
-    }
-    /// Whether the higher-order-kernel callback-result obligation is set —
-    /// see [`Self::HOF_KERNEL_RESULT`].
-    #[must_use]
-    pub const fn has_hof_kernel_result(self) -> bool {
-        self.0 & Self::HOF_KERNEL_RESULT != 0
     }
     /// Whether the SQL-bind-parameter obligation is set — see
     /// [`Self::SQL_PARAM`].
@@ -596,8 +561,6 @@ pub enum ObligationClass {
     /// so only a variable that solves to a concrete type may owe it, never an
     /// annotation variable.
     ConcreteOnly,
-    /// A higher-order kernel's callback-result duty.
-    CallbackDuty,
 }
 
 /// The class of the obligation `bit`, decided once for every bit.
@@ -618,7 +581,6 @@ pub const fn obligation_class(bit: ObligationBit) -> ObligationClass {
         | ObligationBit::SqlParam
         | ObligationBit::Interpolable => ObligationClass::Traited,
         ObligationBit::Append => ObligationClass::ConcreteOnly,
-        ObligationBit::HofKernelResult => ObligationClass::CallbackDuty,
     }
 }
 
@@ -638,7 +600,6 @@ impl TyBounds {
                 (obligation_class(*bit), class),
                 (ObligationClass::Traited, ObligationClass::Traited)
                     | (ObligationClass::ConcreteOnly, ObligationClass::ConcreteOnly)
-                    | (ObligationClass::CallbackDuty, ObligationClass::CallbackDuty)
             );
             if same {
                 acc |= bit.bounds().0;
@@ -655,19 +616,16 @@ impl TyBounds {
     }
 }
 
-/// Build-time partition: the three obligation classes cover every declared
-/// bit, and no bit sits in two.
+/// Build-time partition: the obligation classes cover every declared bit, and
+/// no bit sits in two.
 const _: () = {
-    let callback = TyBounds::of_class(ObligationClass::CallbackDuty).0;
     let traited = TyBounds::TRAITED.0;
     let concrete = TyBounds::CONCRETE_ONLY.0;
     // IPE-RUST-AUDIT:ACCEPTED compile-time partition assert — evaluated by the
     // build, never a runtime panic path.
     assert!(
-        traited | concrete | callback == TyBounds::ALL
+        traited | concrete == TyBounds::ALL
             && traited & concrete == 0
-            && traited & callback == 0
-            && concrete & callback == 0
             && ObligationBit::ALL.len() == TyBounds::ALL_BITS.len(),
         "the obligation classes must partition TyBounds::ALL"
     );
@@ -701,12 +659,22 @@ impl SkolemName {
     }
 }
 
-/// The kernel reference that imposed a duty on a super-typed variable.
+/// What a kernel reference owes on one of its scheme variables.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Duty {
+    /// The obligation bits a super-typed variable carries.
+    Bounds(TyBounds),
+    /// A higher-order kernel's callback result must not be a function. It is
+    /// judged on the solved type after solving, never a bit a variable carries.
+    CallbackResult,
+}
+
+/// The kernel reference that imposed a duty on a variable.
 ///
 /// Minted only where a kernel reference ties one of its scheme variables to an
 /// obligation, so an operator or literal obligation carries none. `owes` is the
-/// obligation that kernel imposed, which a merge never widens: a refusal names
-/// the kernel only for a duty in `owes`. `home` is the module whose file `at`
+/// duty that kernel imposed, which a merge never widens: a refusal names the
+/// kernel only for a duty in `owes`. `home` is the module whose file `at`
 /// and `blame` frame against: a linked program's spans are offsets every
 /// module shares, so a span without its home names no place. `blame` is the
 /// first expression in `home` the duty attached to apart from the reference
@@ -714,7 +682,7 @@ impl SkolemName {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct DutyOrigin {
     kernel: StdlibKernel,
-    owes: TyBounds,
+    owes: Duty,
     home: Arc<ModuleHome>,
     at: Span,
     blame: Option<Span>,
@@ -724,12 +692,7 @@ impl DutyOrigin {
     /// The duty `owes` imposed by the reference to `kernel` at `at` in
     /// `home`, blamed on no expression yet.
     #[must_use]
-    pub const fn new(
-        kernel: StdlibKernel,
-        owes: TyBounds,
-        home: Arc<ModuleHome>,
-        at: Span,
-    ) -> Self {
+    pub const fn new(kernel: StdlibKernel, owes: Duty, home: Arc<ModuleHome>, at: Span) -> Self {
         Self {
             kernel,
             owes,
@@ -745,9 +708,9 @@ impl DutyOrigin {
         self.kernel
     }
 
-    /// The obligation the kernel imposed.
+    /// The duty the kernel imposed.
     #[must_use]
-    pub const fn owes(&self) -> TyBounds {
+    pub const fn owes(&self) -> Duty {
         self.owes
     }
 
@@ -1015,7 +978,6 @@ mod obligation_flag_tests {
             TyBounds::dict_key(),
             TyBounds::show(),
             TyBounds::appendable(),
-            TyBounds::hof_kernel_result(),
             TyBounds::sql_param(),
             TyBounds::interpolable(),
         ];

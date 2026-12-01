@@ -3064,7 +3064,7 @@ fn hof_program(expr: &str) -> String {
 
 /// `List.map add xs`: each element would be the partial application `Int -> Int`,
 /// which the exact-arity runtime kernel cannot build — the callback-result
-/// obligation (`hof_kernel_result`) refuses it at type time.
+/// duty refuses it at type time.
 #[test]
 fn type_list_map_curried_callback_refused() {
     let src = hof_program("List.map add [ 1, 2, 3 ]");

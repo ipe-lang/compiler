@@ -24674,8 +24674,8 @@ impl<'a> Lowerer<'a> {
     /// The reference's solved type is the fully unified signature for every
     /// use, since solving completes before lowering, so no argument or use
     /// site needs inspecting: every syntactic spelling and aliasing hop is
-    /// covered. The type checker's `hof_kernel_result` obligation (IPE-T0014)
-    /// is the primary gate; this is its independent backstop. A reference
+    /// covered. The type checker's callback-result duty (IPE-T0014) is the
+    /// primary gate; this is its independent backstop. A reference
     /// with no recorded solved type, or whose solved type does not align with
     /// the scheme at a classified variable, carries no proof of safety and is
     /// refused too.
@@ -31169,11 +31169,11 @@ impl<'a> Lowerer<'a> {
     /// kernel occurrence is checked exactly once, in any syntactic position.
     ///
     /// [`Self::reject_hof_callback_function_result`] runs here as the lowering
-    /// backstop behind the type checker's `hof_kernel_result` obligation
-    /// (IPE-T0014, see `docs/adr/0001-language-semantics-and-types.md` §3.2):
-    /// both derive their positions from [`KernelFn::hof_result_vars`], but the
-    /// backstop reads the solved type independently, so a fault in the
-    /// obligation's wiring cannot reopen the hazard.
+    /// backstop behind the type checker's callback-result duty (IPE-T0014,
+    /// see `docs/adr/0001-language-semantics-and-types.md` §3.2): both derive
+    /// their positions from [`KernelFn::hof_result_vars`], but the backstop
+    /// reads the solved type independently, so a fault in the duty's wiring
+    /// cannot reopen the hazard.
     fn lower_callee(&self, callee: &canon::Expr) -> DResult<Callee> {
         let resolved = self.lower_callee_resolve(callee)?;
         self.reject_hof_callback_function_result(&resolved, callee)?;

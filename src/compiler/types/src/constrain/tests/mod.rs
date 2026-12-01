@@ -2085,15 +2085,14 @@ mod registry_phase_c_tests {
     /// resolves, walking the first `arity` parameters for callbacks whose final
     /// result is a bare variable. Every kernel's classified set equals the
     /// oracle's, whatever its class or result: no kernel is exempt, since every
-    /// runtime slot applies its callback at an exact arity. The duty strength
-    /// is strict exactly for a `Pure` kernel whose applied result is not an
-    /// opaque boxed wrapper. A classifier that drifted from the schemes would
+    /// runtime slot applies its callback at an exact arity. A classifier that
+    /// drifted from the schemes would
     /// tie the obligation to the wrong variable, letting the hazard variable
     /// escape unchecked.
     #[test]
     fn hof_result_vars_match_scheme_shapes() {
         use ipe_intern::Symbol;
-        use ipe_kernels::{BuiltinTag, HofResultDuty, KernelClass, TyShape, applied_result};
+        use ipe_kernels::BuiltinTag;
         use std::collections::BTreeSet;
 
         fn arrow_final(mut t: &Ty) -> &Ty {
@@ -2149,10 +2148,10 @@ mod registry_phase_c_tests {
 
         for &k in StdlibKernel::ALL {
             let classified: BTreeSet<u32> = k.hof_result_vars().vars().map(u32::from).collect();
-            let Some(shape) = k.scheme_shape() else {
+            if k.scheme_shape().is_none() {
                 assert!(classified.is_empty(), "{k:?}: unschemed yet obliged");
                 continue;
-            };
+            }
             // An unresolvable kernel fails closed at every reference.
             let Some(scheme) = builder.resolve_scheme(k.def().scheme) else {
                 continue;
@@ -2163,28 +2162,16 @@ mod registry_phase_c_tests {
                 classified, derived,
                 "{k:?}: classifier disagrees with the scheme's callback results",
             );
-            let boxed = matches!(
-                applied_result(shape, decl.arity),
-                Some(TyShape::Con(tag, _)) if tag.is_opaque_boxed_wrapper()
-            );
-            let strict = matches!(decl.class, KernelClass::Pure) && !boxed;
-            assert_eq!(
-                k.hof_result_duty() == HofResultDuty::Strict,
-                strict,
-                "{k:?}: duty strength disagrees with its class and applied result",
-            );
         }
     }
 
-    /// Obliged kernels sit at their callback's final-result variable at the derived strength.
+    /// Obliged kernels sit at their callback's final-result variable, one duty for every class.
     ///
-    /// Pins the `Maybe`/`Result` family and the collection HOFs as strict, the
-    /// boxed-wrapper and handler-class kernels as concrete-obliged, and a
+    /// Pins the `Maybe`/`Result` family and the collection HOFs, the
+    /// boxed-wrapper and handler-class kernels as obliged alike, and a
     /// structured callback result as unobliged.
     #[test]
     fn hof_result_vars_pins_and_exemptions() {
-        use ipe_kernels::HofResultDuty;
-
         let mut interner = Interner::new();
         let builtins = make_builder(&mut interner);
         let mut uf = UnionFind::<Content>::new();
@@ -2216,18 +2203,8 @@ mod registry_phase_c_tests {
             );
             let got: Vec<u8> = k.hof_result_vars().vars().collect();
             assert_eq!(got, want, "{k:?}: callback-result obligation moved");
-            assert_eq!(k.hof_result_duty(), HofResultDuty::Strict, "{k:?}");
         }
 
-        // The concrete-obliged set, computed from the registry: every kernel
-        // whose callback results are obliged at the concrete strength.
-        let concrete: Vec<StdlibKernel> = StdlibKernel::ALL
-            .iter()
-            .copied()
-            .filter(|k| {
-                !k.hof_result_vars().is_empty() && k.hof_result_duty() == HofResultDuty::Concrete
-            })
-            .collect();
         for k in [
             StdlibKernel::TaskMap,
             StdlibKernel::CmdMap,
@@ -2239,8 +2216,8 @@ mod registry_phase_c_tests {
             StdlibKernel::UiOnInput,
         ] {
             assert!(
-                concrete.contains(&k),
-                "{k:?} must be obliged at the concrete strength",
+                !k.hof_result_vars().is_empty(),
+                "{k:?} must owe the callback duty",
             );
         }
         // A structured callback result (`a -> Maybe b`) carries no bare result variable.

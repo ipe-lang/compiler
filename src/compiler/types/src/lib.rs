@@ -66,7 +66,7 @@ use constrain::{
     zonk_emitted, zonk_reported,
 };
 use solve::solve_attributed;
-use ty::{Content, DutyOrigin, FlatType};
+use ty::{Content, Duty, DutyOrigin, FlatType};
 pub use unify::{STDLIB_DISTINCT_UNIONS, con_heads_compatible};
 use unify::{occurs_guard, super_admits_record, unify_at};
 use unionfind::{UnionFind, VarId};
@@ -1138,7 +1138,7 @@ fn infer_core(
             ));
         }
     }
-    // A concrete-strength callback result is judged on its solved type: a
+    // A higher-order kernel's callback result is judged on its solved type: a
     // function, or the wildcard (no known type), fails; a variable still
     // generic passes, its instances reaching lowering's carrier check.
     for CallbackResultCheck {
@@ -1146,6 +1146,7 @@ fn infer_core(
         span,
         home,
         origin,
+        ..
     } in &generated.callback_result_checks
     {
         let ty = lift!(zonk_emitted(&mut uf, budget, *var));
@@ -2518,33 +2519,6 @@ fn super_bounds_satisfied(
                     && args.len() == 1
                     && interner.resolve(*name) == Some("List")
         );
-    // The higher-order-kernel callback-result obligation (every callback
-    // final result a pure higher-order kernel applies — see
-    // `TyBounds::HOF_KERNEL_RESULT`). Deliberately SHALLOW on structure —
-    // only the HEAD is checked (`Ty::Fun` directly, not nested anywhere) —
-    // unlike `ty_is_equatable`'s deep walk:
-    // `Result e (List (Int -> Int))` is a different, already-gated hazard
-    // (collections of functions), not the kernels' arity restriction, which
-    // only cares whether the callback's final RESULT itself is an arrow.
-    //
-    // A bare `Ty::Var` fails CLOSED, exactly like every sibling obligation in
-    // this function ("a non-concrete type — a bare variable the obligation
-    // escaped into — satisfies nothing"). This is load-bearing for the seal:
-    // an ANNOTATED DOUBLE FORWARDER (`am2 x f = am1 x f` over `am1 x f =
-    // Result.andMap x f`, both with explicit signatures) instantiates `am1`'s
-    // obligated `b` to `am2`'s OWN fresh annotation skolem — a bare variable at
-    // this check. `check_scheme_applications` is a one-shot check, not a
-    // bound-transfer: `am2` itself never touches the kernel, so it records no
-    // obligation of its own, and a fail-OPEN here let an arity-2 payload flow
-    // unguarded to `main`'s call of `am2` and reach `cargo build` as E0308.
-    // Failing closed rejects the inner `am1` reference itself — the same
-    // conservative behaviour `Math.min`'s `ord` obligation already shows on the
-    // identical double-forwarder shape. The precision loss (a legitimately-
-    // arity-1 annotated double forwarder is also rejected) is the SAME
-    // documented loss every sibling bound accepts; genuine cross-binding
-    // obligation propagation is a follow-up design for ALL bounds at once — see
-    // `docs/adr/0001-language-semantics-and-types.md` §6.
-    let not_curried_ok = !matches!(ty, Ty::Fun(_, _) | Ty::Var(_) | Ty::Wildcard);
     // SQL-bind-parameter obligation: satisfied by exactly the Ipê types the
     // runtime has a `From<T> for SqlParam` impl for — the bare scalars
     // `ipe_runtime::db` binds directly, plus the `SqlValue` ADT itself.
@@ -2561,7 +2535,6 @@ fn super_bounds_satisfied(
         // has a rendering — its own walk, not the equality rule.
         && (!bounds.has_show() || ty_is_showable(interner, ty, enum_embeds))
         && (!bounds.has_append() || appendable_ok)
-        && (!bounds.has_hof_kernel_result() || not_curried_ok)
         && (!bounds.has_sql_param() || sql_param_ok)
         && (!bounds.has_interpolable() || interpolable_ok)
 }
@@ -2919,8 +2892,6 @@ const fn owed_of_bit(bit: TyBounds) -> Option<Owed> {
         Some(Owed::Class(TypeClass::Equatable))
     } else if bit.has_show() {
         Some(Owed::Stringify)
-    } else if bit.has_hof_kernel_result() {
-        Some(Owed::PlainCallbackResult)
     } else if bit.has_sql_param() {
         Some(Owed::SqlParam)
     } else if bit.has_interpolable() {
@@ -3058,11 +3029,14 @@ pub(crate) fn duty_refusal(
     refusal_naming(interner, owed, stated, ty, blamed, namer)
 }
 
-/// Whether the obligation `obligation` includes the duty `duty`.
-fn imposes(obligation: TyBounds, duty: Owed) -> bool {
-    TyBounds::ALL_BITS
-        .iter()
-        .any(|bit| obligation.union(*bit) == obligation && owed_of_bit(*bit) == Some(duty))
+/// Whether the kernel duty `owes` includes the duty `duty`.
+fn imposes(owes: Duty, duty: Owed) -> bool {
+    match owes {
+        Duty::Bounds(obligation) => TyBounds::ALL_BITS
+            .iter()
+            .any(|bit| obligation.union(*bit) == obligation && owed_of_bit(*bit) == Some(duty)),
+        Duty::CallbackResult => duty == Owed::PlainCallbackResult,
+    }
 }
 
 /// The origin as a refusal states it: the kernel as the user reads it
@@ -10287,7 +10261,7 @@ h x =
 
     /// The higher-order kernels the duty tests call, declared as the embedded
     /// stdlib declares them.
-    const DUTY_STDLIB: [(&str, &str); 5] = [
+    const DUTY_STDLIB: [(&str, &str); 6] = [
         (
             "Ipe.List",
             "module Ipe.List exposing (map, foldl, map2)\n\n\
@@ -10302,6 +10276,13 @@ h x =
             "module Ipe.Maybe exposing (map)\n\n\
              import Ipe.Ffi.Kernel as Kernel\n\n\
              map : (a -> b) -> Maybe a -> Maybe b\nmap = Kernel.kernel \"Maybe_map\"\n",
+        ),
+        (
+            "Ipe.Result",
+            "module Ipe.Result exposing (andMap)\n\n\
+             import Ipe.Ffi.Kernel as Kernel\n\n\
+             andMap : Result c a -> Result c (a -> b) -> Result c b\n\
+             andMap = Kernel.kernel \"Result_andMap\"\n",
         ),
         (
             "Ipe.Dict",
@@ -10581,19 +10562,116 @@ h x =
         }
     }
 
-    /// The same duty refused eagerly (the kernel called directly) and when
-    /// deferred (through an annotated forwarder) carries one code and one duty.
+    /// A kernel called directly at a curried callback is a type error; a typed forwarder is not.
+    ///
+    /// The callback duty judges the kernel reference's own solved result. A
+    /// direct call solves it to the function; inside the annotated forwarder
+    /// it is the rigid `b`, which passes, and the function reaching `b`
+    /// through the use is lowering's generic-slot refusal (IPE-L0107). No
+    /// duty rides the rigid into the forwarder's signature.
     #[test]
-    fn eager_and_deferred_refusals_of_one_duty_agree() {
+    fn a_typed_strict_forwarder_used_at_a_function_is_left_to_lowering() {
         let eager = "module Main exposing (main)\n\nimport Ipe.Maybe as Maybe\n\n\
              main =\n    Maybe.map (\\x -> \\y -> x + y) (Just 1)\n";
         let deferred = "module Main exposing (main)\n\nimport Ipe.Maybe as Maybe\n\n\
              fwd : (a -> b) -> Maybe a -> Maybe b\nfwd f m =\n    Maybe.map f m\n\n\
              main =\n    fwd (\\x -> \\y -> x + y) (Just 1)\n";
         let eager = duty_refusal(eager).map(|(owed, _)| owed);
-        let deferred = duty_refusal(deferred).map(|(owed, _)| owed);
         assert_eq!(eager, Some(Owed::PlainCallbackResult), "eager");
-        assert_eq!(deferred, eager, "deferred must match eager");
+        let deferred = infer_over_duty_stdlib(deferred);
+        assert!(
+            matches!(deferred, Some(Ok(_))),
+            "the forwarder's use must reach lowering: {deferred:?}"
+        );
+    }
+
+    /// Typed forwarders over strict higher-order kernels type-check at a plain callback.
+    ///
+    /// `List.map`, `Maybe.map` and `Result.andMap` each owe the callback duty;
+    /// the forwarder's rigid result variable discharges it, so the signature
+    /// carries no hidden bound and every use at a non-function is accepted.
+    #[test]
+    fn typed_strict_forwarder_type_checks() {
+        let cases = [
+            (
+                "mapIt over List.map",
+                "module Main exposing (main)\n\nimport Ipe.List as List\n\n\
+                 mapIt : (a -> b) -> List a -> List b\nmapIt f xs =\n    List.map f xs\n\n\
+                 main : List Int\nmain =\n    mapIt (\\x -> x + 1) [ 1, 2 ]\n",
+            ),
+            (
+                "mayMap over Maybe.map",
+                "module Main exposing (main)\n\nimport Ipe.Maybe as Maybe\n\n\
+                 mayMap : (a -> b) -> Maybe a -> Maybe b\nmayMap f m =\n    Maybe.map f m\n\n\
+                 main : Maybe Int\nmain =\n    mayMap (\\x -> x + 1) (Just 1)\n",
+            ),
+            (
+                "am1 over Result.andMap",
+                "module Main exposing (main)\n\nimport Ipe.Result as Result\n\n\
+                 am1 : Result c a -> Result c (a -> b) -> Result c b\n\
+                 am1 ra rf =\n    Result.andMap ra rf\n\n\
+                 main : Result String Int\nmain =\n    am1 (Ok 1) (Ok (\\n -> n + 1))\n",
+            ),
+        ];
+        for (what, src) in cases {
+            let solved = infer_over_duty_stdlib(src);
+            assert!(
+                matches!(solved, Some(Ok(_))),
+                "{what} must type-check: {solved:?}"
+            );
+        }
+    }
+
+    /// An untyped helper over `List.map`, used at a function in its own module, is refused.
+    ///
+    /// The helper stays monomorphic in its home module, so the kernel
+    /// reference's callback result solves to the function the use passes.
+    #[test]
+    fn untyped_strict_helper_at_a_function_is_refused() {
+        let src = "module Main exposing (main)\n\nimport Ipe.List as List\n\n\
+             mapIt f xs =\n    List.map f xs\n\n\
+             main =\n    mapIt (\\x y -> x + y) [ 1, 2 ]\n";
+        let refusal = duty_refusal(src).map(|(owed, _)| owed);
+        assert_eq!(refusal, Some(Owed::PlainCallbackResult));
+    }
+
+    /// A strict kernel's callback result solved to the wildcard is refused.
+    ///
+    /// The wildcard names no type the exact-arity runtime slot can hold as a
+    /// plain value, so the post-solve check fails closed on it as on a function.
+    #[test]
+    fn strict_kernel_wildcard_callback_result_refused() {
+        let src = "module Main exposing (go)\n\nimport Ipe.List as List\n\n\
+             go : List any -> List any\ngo xs =\n    List.map (\\x -> x) xs\n";
+        let refusal = duty_refusal(src).map(|(owed, _)| owed);
+        assert_eq!(refusal, Some(Owed::PlainCallbackResult));
+    }
+
+    /// The refusal of `List.map add xs` names `List.map` as the duty's origin.
+    #[test]
+    fn callback_duty_origin_names_the_kernel() {
+        let src = "module Main exposing (main)\n\nimport Ipe.List as List\n\n\
+             add : Int -> Int -> Int\nadd x y =\n    x + y\n\n\
+             main =\n    List.map add [ 1, 2 ]\n";
+        let solved = infer_over_duty_stdlib(src);
+        let origin = match &solved {
+            Some(Err(Diagnostic::Type {
+                msg:
+                    TypeError::SuperTypeUnsatisfied {
+                        owed: Owed::PlainCallbackResult,
+                        origin: Some(origin),
+                        ..
+                    },
+                ..
+            })) => Some(origin),
+            _ => None,
+        };
+        assert!(
+            origin.is_some(),
+            "`List.map add` must be IPE-T0014 with its origin: {solved:?}"
+        );
+        let Some(origin) = origin else { return };
+        assert_eq!(&*origin.kernel_label, "List.map");
     }
 
     /// The boxed-wrapper kernels the wrapper-duty tests call, each declared
@@ -10853,7 +10931,7 @@ h x =
     #[test]
     fn first_unmet_orders_classes_before_kernel_duties() {
         let all_fail = |_: TyBounds| false;
-        let mixed = TyBounds::hof_kernel_result().union(TyBounds::eq());
+        let mixed = TyBounds::sql_param().union(TyBounds::eq());
         assert_eq!(
             first_unmet(mixed, all_fail),
             Some(Owed::Class(TypeClass::Equatable))

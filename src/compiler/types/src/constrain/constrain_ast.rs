@@ -1,9 +1,7 @@
 use ipe_diagnostics::{Candidates, NameError};
 use std::sync::Arc;
 
-use ipe_kernels::HofResultDuty;
-
-use crate::ty::DutyOrigin;
+use crate::ty::{Duty, DutyOrigin};
 
 use super::{
     BTreeMap, Builder, CallbackResultCheck, CtorKey, DResult, Diagnostic, Feature, FlatType,
@@ -562,17 +560,14 @@ impl Builder<'_> {
     /// IR flattens a curried function into one multi-parameter `Fun`, so a
     /// callback whose final result is itself an arrow has no sound lowering.
     /// [`StdlibKernel::hof_result_vars`] names those variables from the
-    /// kernel's scheme shape, and [`StdlibKernel::hof_result_duty`] the
-    /// strength each owes:
-    /// * [`HofResultDuty::Strict`]: tied to a fresh super-typed variable
-    ///   carrying [`TyBounds::hof_kernel_result`], which also refuses a bare
-    ///   variable;
-    /// * [`HofResultDuty::Concrete`]: recorded as a [`CallbackResultCheck`],
-    ///   judged on the solved type, so the variable stays a plain flex an
-    ///   untyped binding generalizes over and a generic one passes.
+    /// kernel's scheme shape. Each is recorded as a [`CallbackResultCheck`],
+    /// judged on the solved type, so the variable stays a plain flex an
+    /// annotation variable never adopts a duty from: a variable still generic
+    /// passes, and a function reaching it through a generic forwarder is
+    /// refused where it instantiates the forwarder's generic slot.
     ///
-    /// Either rides the union-find variable minted for this kernel reference,
-    /// so it holds through every aliasing of the reference: piped,
+    /// The check rides the union-find variable minted for this kernel
+    /// reference, so it holds through every aliasing of the reference: piped,
     /// `let`-bound, re-exported, passed as an argument, or stored in a record.
     /// A classified variable absent from the instantiated scheme is a
     /// registry drift and fails closed.
@@ -582,32 +577,42 @@ impl Builder<'_> {
         vars: &BTreeMap<u32, VarId>,
         span: Span,
     ) -> DResult<()> {
-        let duty = k.hof_result_duty();
         for raw in k.hof_result_vars().vars() {
             let result_var = *vars.get(&u32::from(raw)).ok_or(Diagnostic::Lower {
                 span,
                 msg: LowerError::Unsupported(Feature::Kernels),
             })?;
-            match duty {
-                HofResultDuty::Strict => {
-                    let s = self.kernel_duty_var(k, TyBounds::hof_kernel_result(), span)?;
-                    self.eq(span, result_var, s)?;
-                }
-                HofResultDuty::Concrete => {
-                    let home = self.home()?;
-                    let origin = DutyOrigin::new(
-                        k,
-                        TyBounds::hof_kernel_result(),
-                        Arc::new(home.clone()),
-                        span,
-                    );
-                    self.callback_result_checks.push(CallbackResultCheck {
-                        var: result_var,
-                        span,
-                        home,
-                        origin,
-                    });
-                }
+            let home = self.home()?;
+            let origin = DutyOrigin::new(k, Duty::CallbackResult, Arc::new(home.clone()), span);
+            self.callback_result_checks.push(CallbackResultCheck {
+                var: result_var,
+                span,
+                home,
+                origin,
+                callback_arg: k.callback_arg_of(raw),
+            });
+        }
+        Ok(())
+    }
+
+    /// Blame each callback-result duty the kernel reference at `callee` imposed
+    /// on the argument of `args` that passes its callback.
+    ///
+    /// A reference called directly hands its callback to a known argument, so
+    /// a refusal points there rather than at the reference.
+    pub(super) fn blame_callback_args(
+        &mut self,
+        callee: Span,
+        args: &[(Span, VarId, VarId)],
+    ) -> DResult<()> {
+        let home = self.home()?;
+        for check in &mut self.callback_result_checks {
+            if check.span != callee || check.home != home {
+                continue;
+            }
+            let arg = check.callback_arg.and_then(|at| args.get(usize::from(at)));
+            if let Some((arg_span, _, _)) = arg {
+                check.origin = check.origin.met_at(*arg_span, &home);
             }
         }
         Ok(())
