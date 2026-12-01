@@ -1228,12 +1228,12 @@ jobs:
             echo "one or more first-party shape examples regressed — a user-facing break" >&2
             exit 1
           fi
+          echo "all first-party shape examples check + build + emit cleanly."
       - name: Judge every example run contract (e2e.json)
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/.cache/shapes-shared-target
           IPE_BIN: ${{ runner.temp }}/ipe-release/ipe
         run: python3 tools/scripts/example-contract.py --run
-          echo "all first-party shape examples check + build + emit cleanly."
 
   # `ipe type-check`-only FLOOR over the WHOLE first-party example set — the cheap,
   # gating compile floor (scripts/first-party-check-floor.sh, set derived in

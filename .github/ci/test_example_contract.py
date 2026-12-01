@@ -8,11 +8,17 @@ import json
 import os
 import stat
 import subprocess
+import signal
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from collections.abc import Mapping, Sequence
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import strict_yaml  # noqa: E402
 
 _REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _SPEC = importlib.util.spec_from_file_location("example_contract", os.path.join(_REPO, "tools", "scripts", "example-contract.py"))
@@ -163,6 +169,10 @@ class DecodeRefusals(unittest.TestCase):
         self.refused(b'{"kind": "cli\xff", "steps": []}', E.NOT_UTF8)
         self.refused(b"{" + b" " * ec.MAX_CONTRACT_BYTES + b"}", E.TOO_LARGE)
         self.refused(b"{", E.INVALID_JSON)
+
+    def test_unreadable_json_shapes_are_typed_refusals(self) -> None:
+        self.refused(b"[" * 20_000, E.INVALID_JSON)
+        self.refused(b'{"kind": "cli", "steps": [{"args": [], "expectExit": ' + b"9" * 10_000 + b', "expectStdout": ""}]}', E.INVALID_JSON)
 
     def test_non_object_root_and_step_are_refused(self) -> None:
         self.refused(_bytes([_doc()]), E.NOT_OBJECT)
@@ -353,6 +363,29 @@ class RunJudgement(unittest.TestCase):
             time.sleep(0.05)
         self.fail(f"grandchild {pid} survived the step timeout")
 
+    def test_escaped_writer_holding_the_pipe_is_red_and_bounded(self) -> None:
+        pidfile = os.path.join(self.root, "escaped.pid")
+        body = (
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'], start_new_session=True)\n"
+            f"open({pidfile!r}, 'w').write(str(child.pid))\n"
+            "sys.stdout.write('ok\\n'); sys.stdout.flush()"
+        )
+        result: list[ec.RunFailure | None] = []
+        judge = threading.Thread(target=lambda: result.append(self.judge(body)), daemon=True)
+        try:
+            judge.start()
+            judge.join(SHORT_TIMEOUT + 2 * ec.DRAIN_GRACE_SECS + 10)
+            self.assertFalse(judge.is_alive(), "the judge waited on a pipe a process outside the step's group holds")
+            self.assertFails(result[0], R.PIPE_HELD)
+        finally:
+            if os.path.exists(pidfile):
+                with open(pidfile) as f:
+                    try:
+                        os.kill(int(f.read()), signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            judge.join(5)
+
     def test_stdout_over_cap_is_red(self) -> None:
         body = "sys.stdout.write('x' * 5000); sys.stdout.flush(); time.sleep(600)"
         self.assertFails(self.judge(body, cap=1024), R.OUTPUT_CAP)
@@ -437,6 +470,36 @@ class EndToEnd(unittest.TestCase):
         finally:
             repo.close()
             os.unlink(calls.name)
+
+
+class CiWiring(unittest.TestCase):
+    """The judge runs unmasked in the required shapes job, after the loop that writes its ledger."""
+
+    JOB = "shapes-examples"
+    CONTEXT = "first-party shapes (build gate)"
+    STEP_RUN = "python3 tools/scripts/example-contract.py --run"
+    LEDGER_APPEND = 'echo "$dir" >> "$SHAPES_BUILT_LEDGER"'
+
+    def test_judge_step_is_exact_and_unmasked_after_the_ledger_writer(self) -> None:
+        with open(os.path.join(ec.ROOT, ".github", "workflows", "ci.yml")) as f:
+            ci = strict_yaml.safe_load(f)
+        job = ci["jobs"][self.JOB]
+        self.assertEqual(job.get("name"), self.CONTEXT)
+        self.assertNotIn("continue-on-error", job)
+        self.assertIn("SHAPES_BUILT_LEDGER", job.get("env", {}))
+        steps = [s for s in job["steps"] if isinstance(s, dict)]
+        named = [i for i, s in enumerate(steps) if "example-contract.py" in str(s.get("run", ""))]
+        self.assertEqual(len(named), 1, "exactly one step runs the judge")
+        judge = steps[named[0]]
+        self.assertEqual(judge.get("run", "").strip(), self.STEP_RUN)
+        for key in ("if", "continue-on-error", "working-directory", "shell"):
+            self.assertNotIn(key, judge)
+        self.assertEqual(judge.get("env", {}).get("IPE_BIN"), "${{ runner.temp }}/ipe-release/ipe")
+        writers = [i for i, s in enumerate(steps) if self.LEDGER_APPEND in str(s.get("run", ""))]
+        self.assertEqual(len(writers), 1, "exactly one step writes the build ledger")
+        self.assertLess(writers[0], named[0])
+        others = [j for j_id, j in ci["jobs"].items() if j_id != self.JOB and "example-contract.py" in str(j)]
+        self.assertEqual(others, [])
 
 
 class TrackedContracts(unittest.TestCase):

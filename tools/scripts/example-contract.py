@@ -102,6 +102,7 @@ class RunFailureKind(enum.Enum):
     SPAWN_FAILED = "spawn-failed"
     TIMEOUT = "timeout"
     OUTPUT_CAP = "output-cap"
+    PIPE_HELD = "pipe-held"
     STDOUT_NOT_UTF8 = "stdout-not-utf8"
     EXIT_MISMATCH = "exit-mismatch"
     STDOUT_MISMATCH = "stdout-mismatch"
@@ -269,6 +270,11 @@ def decode(data: bytes, path: str) -> Contract:
         raise ContractError(e.kind, path, e.detail) from None
     except json.JSONDecodeError as e:
         raise ContractError(ContractErrorKind.INVALID_JSON, path, f"{e.msg} at line {e.lineno} column {e.colno}") from None
+    except RecursionError:
+        raise ContractError(ContractErrorKind.INVALID_JSON, path, "nesting exceeds the decoder's depth limit") from None
+    except ValueError as e:
+        # An integer literal past the interpreter's digit limit.
+        raise ContractError(ContractErrorKind.INVALID_JSON, path, f"unreadable number: {e}") from None
     if not isinstance(raw, dict):
         raise ContractError(ContractErrorKind.NOT_OBJECT, path, "the root is not an object")
     _exact_keys(raw, ROOT_KEYS, path, "root")
@@ -360,7 +366,11 @@ def uncovered(contracts: Sequence[Contract], built: frozenset[str]) -> list[Cont
 
 
 class _Capped:
-    """A pipe drained to at most `cap` bytes; going over kills the process group."""
+    """An unbuffered pipe drained to at most `cap` bytes; going over kills the process group.
+
+    The pipe is a raw `FileIO`: a buffered reader's `close` waits on the lock a
+    blocked `read` holds, so a writer that outlives the step would hang it.
+    """
 
     def __init__(self, stream: object, cap: int, kill: object) -> None:
         self.data = bytearray()
@@ -372,7 +382,7 @@ class _Capped:
         self._thread.start()
 
     def _drain(self) -> None:
-        read = self._stream.read1  # type: ignore[attr-defined]
+        read = self._stream.read  # type: ignore[attr-defined]
         while True:
             try:
                 chunk = read(65536)
@@ -390,6 +400,11 @@ class _Capped:
 
     def join(self, timeout: float) -> None:
         self._thread.join(timeout)
+
+    @property
+    def held(self) -> bool:
+        """Whether a writer still holds the pipe open after the drain grace."""
+        return self._thread.is_alive()
 
 
 def _kill_group(pgid: int) -> None:
@@ -459,6 +474,7 @@ def run_step(
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                bufsize=0,
                 start_new_session=True,
             )
         except OSError as e:
@@ -477,10 +493,19 @@ def run_step(
         proc.wait()
         out.join(DRAIN_GRACE_SECS)
         err.join(DRAIN_GRACE_SECS)
-        for stream in (proc.stdout, proc.stderr):
-            if stream is not None:
-                stream.close()
         stdout, stderr = bytes(out.data), bytes(err.data)
+        # A pipe still held belongs to a process that left the step's group; its
+        # stream stays open (closing it under a blocked read could hand the
+        # reader a reused descriptor) and its drain thread ends with that writer.
+        for drained, stream in ((out, proc.stdout), (err, proc.stderr)):
+            if stream is not None and not drained.held:
+                stream.close()
+        if out.held or err.held:
+            return fail(
+                RunFailureKind.PIPE_HELD,
+                f"a process outside the step's group still holds its output open {DRAIN_GRACE_SECS:g}s after the step ended",
+                stderr=stderr,
+            )
         if timed_out:
             return fail(RunFailureKind.TIMEOUT, f"timed out after {time.monotonic() - started:.0f}s (limit {timeout:g}s)", stderr=stderr)
         if out.over or err.over:
