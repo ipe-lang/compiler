@@ -5144,6 +5144,7 @@ mod tests {
             ),
             ("...", ipe_path_core::SealRefusal::DisguisedParent),
         ] {
+            let escape = matches!(why, ipe_path_core::SealRefusal::Escape { .. });
             let diag = Diagnostic::Parse {
                 span: crate::span::Span::DUMMY,
                 msg: ParseError::InvalidPathLiteral {
@@ -5158,6 +5159,10 @@ mod tests {
             assert!(
                 out.contains("Windows"),
                 "a Windows-only refusal must name Windows:\n{out}"
+            );
+            assert!(
+                !escape || out.contains("name a file inside the project"),
+                "a Windows traversal rejection must name the fix:\n{out}"
             );
         }
     }

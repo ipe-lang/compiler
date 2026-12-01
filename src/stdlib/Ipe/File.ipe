@@ -5,7 +5,9 @@
 -- that starts with `..`. It accepts an absolute path, so it does not confine.
 -- For a path from an untrusted source, read with `readBytesBeneath`, or join
 -- it beneath a root with `Path.under` first: each refuses an absolute or
--- `..`-bearing child.
+-- `..`-bearing child. Only `readBytesBeneath` also refuses a symbolic link;
+-- `Path.under` is lexical, so a link beneath the root is still followed when
+-- the joined path is opened.
 --
 -- Every function is effectful (touches the disk) so the return is
 -- always `Task Error _`.
