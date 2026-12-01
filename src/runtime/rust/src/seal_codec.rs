@@ -272,9 +272,8 @@ fn parse_depth_bounded(input: &str, max_depth: u8) -> Result<JsonVal, SealDecode
     if !containers_nest_within(input, lexical_cap) {
         return Err(SealDecodeError::TooDeep { max: max_depth });
     }
-    let value: JsonVal = serde_json::from_str(input).map_err(|e| SealDecodeError::Malformed {
-        detail: json_failure_text(&e, JsonSource::Text),
-    })?;
+    let value = crate::json_text::parse_str(input)
+        .map_err(|e| SealDecodeError::Malformed { detail: e.render() })?;
     if json_depth(&value) > usize::from(max_depth) {
         return Err(SealDecodeError::TooDeep { max: max_depth });
     }

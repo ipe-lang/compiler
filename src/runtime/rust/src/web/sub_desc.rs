@@ -91,7 +91,7 @@ where
     // describe a well-typed `Msg` (a renamed variant, a type mismatch) is rejected
     // HERE, so the result is either a well-typed `Every` source or `None` (refuse),
     // never a coerced value.
-    match serde_json::from_str::<Msg>(&desc.msg_json) {
+    match crate::json_text::from_str::<Msg>(&desc.msg_json) {
         Ok(msg) => IpeSub::Every {
             ms: desc.interval_ms,
             msg,
@@ -218,7 +218,7 @@ where
     // Decode the baked datum. A decode failure is unreachable for compiler-emitted
     // JSON; it fails closed (no subscription) rather than panicking, so even a
     // corrupt constant can never crash the loop.
-    match serde_json::from_str::<SubDescription>(default_json) {
+    match crate::json_text::from_str::<SubDescription>(default_json) {
         Ok(baked) => build_sub(&baked),
         Err(_) => IpeSub::None,
     }

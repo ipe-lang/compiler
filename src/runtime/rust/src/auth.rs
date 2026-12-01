@@ -789,16 +789,21 @@ pub(crate) fn verify_claims(secret: &str, token: &str) -> Result<VerifiedClaims,
     // sign-then-verify roundtrip of aud-bearing claims. Mirrors jwt.rs's
     // identical rationale.
     validation.validate_aud = false;
-    let parsed = jsonwebtoken::decode::<serde_json::Value>(token, &key, &validation)
+    // Read through the `JsonVal` reader, which refuses a claim named twice.
+    let parsed = jsonwebtoken::decode::<crate::json_val::JsonVal>(token, &key, &validation)
         .map_err(|e| classify_jwt(e.kind()))?;
+    let verified = parsed
+        .claims
+        .to_serde()
+        .map_err(|_| TokenRefusal::Malformed)?;
     // The time claims were judged on the payload read above; the verified
     // claims set must be that same payload, or the judgement is of another one.
-    if parsed.claims != payload {
+    if verified != payload {
         return Err(TokenRefusal::Malformed);
     }
     let mut claims = HashMap::new();
     let mut coerced = std::collections::HashSet::new();
-    if let serde_json::Value::Object(m) = parsed.claims {
+    if let serde_json::Value::Object(m) = verified {
         for (k, v) in m {
             // Coerce each claim value to a string. Numbers/booleans get
             // their JSON-text representation; nested objects/arrays get their
@@ -1544,6 +1549,38 @@ mod tests {
         let header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
         let key = jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes());
         jsonwebtoken::encode(&header, claims, &key).expect("raw_hs256 encode")
+    }
+
+    /// Mint an HS256 token over the claims text `claims` byte for byte.
+    #[allow(clippy::expect_used)] // the test secret is a valid HMAC key
+    fn raw_hs256_text(claims: &str) -> String {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let signing_input = format!(
+            "{}.{}",
+            b64.encode(br#"{"alg":"HS256","typ":"JWT"}"#),
+            b64.encode(claims.as_bytes())
+        );
+        let key = jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes());
+        let signature = jsonwebtoken::crypto::sign(
+            signing_input.as_bytes(),
+            &key,
+            jsonwebtoken::Algorithm::HS256,
+        )
+        .expect("the test secret signs");
+        format!("{signing_input}.{signature}")
+    }
+
+    #[test]
+    fn verify_claims_refuses_a_claim_named_twice() {
+        let exp = now_unix() + 3600;
+        let once = format!(r#"{{"sub":"alice","exp":{exp}}}"#);
+        let twice = format!(r#"{{"sub":"alice","sub":"admin","exp":{exp}}}"#);
+        assert!(verify_claims(SECRET, &raw_hs256_text(&once)).is_ok());
+        assert!(matches!(
+            verify_claims(SECRET, &raw_hs256_text(&twice)),
+            Err(TokenRefusal::Malformed)
+        ));
     }
 
     #[test]

@@ -55,6 +55,13 @@ const _: () = assert!(JSON_SERDE_NESTING_BACKSTOP >= SERDE_CONTAINER_FLOOR);
 /// The error text a serde crossing past the backstop carries.
 pub const BACKSTOP_REFUSAL: &str = "JSON value nests deeper than the serde backstop";
 
+/// The error text of an object that names one key twice.
+///
+/// Every JSON parse into a [`JsonVal`] refuses the repeat, so no two readers of
+/// the same bytes see different values for one field. The text never names the
+/// key: keys are input text.
+pub const DUPLICATE_KEY_REFUSAL: &str = "duplicate object key";
+
 /// The widest pretty-print indent; a wider request saturates to it.
 pub const MAX_JSON_INDENT: usize = 16;
 
@@ -1021,22 +1028,135 @@ impl serde::Serialize for Checked<'_> {
 }
 
 impl<'de> serde::Deserialize<'de> for JsonVal {
+    // The refusal reaches the caller only as `D::Error` text; a caller that
+    // must know which refusal it was parses through a `TreeParse` instead.
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Nested {
-            remaining: JSON_SERDE_NESTING_BACKSTOP,
+        TreeParse::new().seed().deserialize(deserializer)
+    }
+}
+
+/// What the tree reader refuses on its own, whatever format feeds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreeRefusal {
+    /// An object names one key twice.
+    DuplicateKey,
+    /// The value nests past [`JSON_SERDE_NESTING_BACKSTOP`].
+    NestingBackstop,
+}
+
+impl TreeRefusal {
+    /// The fixed text the format's error carries; it never names input text.
+    #[must_use]
+    pub const fn text(self) -> &'static str {
+        match self {
+            Self::DuplicateKey => DUPLICATE_KEY_REFUSAL,
+            Self::NestingBackstop => BACKSTOP_REFUSAL,
         }
-        .deserialize(deserializer)
+    }
+}
+
+/// A parse into a [`JsonVal`] failed.
+#[derive(Debug)]
+pub enum TreeParseError<E> {
+    /// The tree reader refused.
+    Tree {
+        /// What the reader refused.
+        refusal: TreeRefusal,
+        /// The format's error raised by the refusal, which carries the
+        /// position when the format records one.
+        cause: Option<E>,
+    },
+    /// The format refused the input itself.
+    Format(E),
+}
+
+/// One parse into a [`JsonVal`] that keeps, typed, what the tree reader refused.
+///
+/// A format's error type is opaque (`serde::de::Error::custom` takes text), so
+/// the reader records its refusal here as it raises it, and [`Self::settle`]
+/// names it without reading any error text.
+#[derive(Default)]
+pub struct TreeParse {
+    refused: std::cell::Cell<Option<TreeRefusal>>,
+}
+
+impl TreeParse {
+    /// A parse that has refused nothing yet.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            refused: std::cell::Cell::new(None),
+        }
+    }
+
+    /// The seed reading one value at the root, recording into this parse.
+    #[must_use]
+    pub const fn seed(&self) -> TreeSeed<'_> {
+        TreeSeed(Nested {
+            remaining: JSON_SERDE_NESTING_BACKSTOP,
+            refused: &self.refused,
+        })
+    }
+
+    /// The parse's outcome, a tree refusal named by its kind.
+    ///
+    /// A refusal the format swallowed and then answered with a value still
+    /// refuses: the recorded refusal wins over any result.
+    ///
+    /// # Errors
+    ///
+    /// [`TreeParseError::Tree`] when the reader refused, otherwise
+    /// [`TreeParseError::Format`] carrying the format's own error.
+    pub fn settle<E>(self, result: Result<JsonVal, E>) -> Result<JsonVal, TreeParseError<E>> {
+        match (self.refused.get(), result) {
+            (Some(refusal), Ok(_)) => Err(TreeParseError::Tree {
+                refusal,
+                cause: None,
+            }),
+            (Some(refusal), Err(cause)) => Err(TreeParseError::Tree {
+                refusal,
+                cause: Some(cause),
+            }),
+            (None, Ok(value)) => Ok(value),
+            (None, Err(error)) => Err(TreeParseError::Format(error)),
+        }
+    }
+}
+
+/// The root seed of a [`TreeParse`].
+#[derive(Clone, Copy)]
+pub struct TreeSeed<'p>(Nested<'p>);
+
+impl<'de> DeserializeSeed<'de> for TreeSeed<'_> {
+    type Value = JsonVal;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<JsonVal, D::Error> {
+        self.0.deserialize(deserializer)
     }
 }
 
 /// A value read at a nesting level that leaves `remaining` levels, itself
 /// included; at 0 the value is refused before it is read.
 #[derive(Clone, Copy)]
-struct Nested {
+struct Nested<'p> {
     remaining: usize,
+    refused: &'p std::cell::Cell<Option<TreeRefusal>>,
 }
 
-impl<'de> DeserializeSeed<'de> for Nested {
+impl Nested<'_> {
+    /// Records `refusal`, the first one staying, and raises it as `E`.
+    fn refuse<E: de::Error>(self, refusal: TreeRefusal) -> E {
+        if self.refused.get().is_none() {
+            self.refused.set(Some(refusal));
+        }
+        E::custom(refusal.text())
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for Nested<'_> {
     type Value = JsonVal;
 
     fn deserialize<D: serde::Deserializer<'de>>(
@@ -1044,7 +1164,7 @@ impl<'de> DeserializeSeed<'de> for Nested {
         deserializer: D,
     ) -> Result<JsonVal, D::Error> {
         if self.remaining == 0 {
-            return Err(de::Error::custom(BACKSTOP_REFUSAL));
+            return Err(self.refuse(TreeRefusal::NestingBackstop));
         }
         deserializer.deserialize_any(NestedVisitor { level: self })
     }
@@ -1052,19 +1172,20 @@ impl<'de> DeserializeSeed<'de> for Nested {
 
 /// `serde_json`'s `ValueVisitor`, arm for arm, with the children of a container
 /// read one level down.
-struct NestedVisitor {
-    level: Nested,
+struct NestedVisitor<'p> {
+    level: Nested<'p>,
 }
 
-impl NestedVisitor {
-    const fn children(&self) -> Nested {
+impl<'p> NestedVisitor<'p> {
+    const fn children(&self) -> Nested<'p> {
         Nested {
             remaining: self.level.remaining.saturating_sub(1),
+            refused: self.level.refused,
         }
     }
 }
 
-impl<'de> Visitor<'de> for NestedVisitor {
+impl<'de> Visitor<'de> for NestedVisitor<'_> {
     type Value = JsonVal;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1134,7 +1255,9 @@ impl<'de> Visitor<'de> for NestedVisitor {
                 values.insert(first_key, visitor.next_value_seed(children)?);
                 while let Some(key) = visitor.next_key::<String>()? {
                     let value = visitor.next_value_seed(children)?;
-                    values.insert(key, value);
+                    if values.insert(key, value).is_some() {
+                        return Err(self.level.refuse(TreeRefusal::DuplicateKey));
+                    }
                 }
                 Ok(JsonVal::Object(values))
             }
@@ -1255,5 +1378,116 @@ mod tests {
         assert!(v.get(0).is_none());
         assert_eq!(v.clone().into_object().map(|m| m.len()), Some(1));
         assert!(v.into_array().is_none());
+    }
+
+    /// The text `Json.Decode.decodeString` refuses `src` with; `None` when it
+    /// decodes.
+    fn decode_string_refusal(src: &str) -> Option<String> {
+        match crate::json::decode_from_json_string::<crate::IpeError, _>(
+            crate::json::decode_value_identity(),
+            src.to_owned(),
+        ) {
+            crate::IpeResult::Ok(_) => None,
+            crate::IpeResult::Err(crate::IpeError::Error(_, info)) => Some(info.message),
+        }
+    }
+
+    /// The text `Config.decodeJson` refuses `src` with; `None` when it decodes.
+    #[cfg(feature = "config")]
+    fn config_decode_json_refusal(src: &str) -> Option<String> {
+        match crate::config_decode::config_decode_json::<String, _>(
+            src.to_owned(),
+            crate::json::decode_value_identity(),
+        ) {
+            crate::IpeResult::Ok(_) => None,
+            crate::IpeResult::Err(message) => Some(message),
+        }
+    }
+
+    /// The parse error of `src`, as text; `None` when it parses.
+    fn parse_refusal(src: &str) -> Option<String> {
+        serde_json::from_str::<JsonVal>(src)
+            .err()
+            .map(|e| e.to_string())
+    }
+
+    #[test]
+    fn duplicate_key_is_refused_at_parse() {
+        let control = r#"{"a":1,"b":2}"#;
+        assert_eq!(parse_refusal(control), None);
+        assert_eq!(decode_string_refusal(control), None);
+
+        let repeated = r#"{"a":1,"a":2}"#;
+        let refusal = parse_refusal(repeated);
+        assert!(
+            refusal
+                .as_deref()
+                .is_some_and(|e| e.starts_with("duplicate object key at line 1 column ")),
+            "{refusal:?}"
+        );
+        let decoded = decode_string_refusal(repeated);
+        assert!(
+            decoded.as_deref().is_some_and(
+                |e| e.starts_with("json parse: duplicate object key at line 1 column ")
+            ),
+            "{decoded:?}"
+        );
+
+        #[cfg(feature = "config")]
+        {
+            assert_eq!(config_decode_json_refusal(control), None);
+            let config = config_decode_json_refusal(repeated);
+            assert!(
+                config.as_deref().is_some_and(
+                    |e| e.starts_with("json parse: duplicate object key at line 1 column ")
+                ),
+                "{config:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_duplicate_key_is_refused() {
+        assert_eq!(parse_refusal(r#"{"o":{"a":1,"b":2}}"#), None);
+        for repeated in [r#"{"o":{"a":1,"a":2}}"#, r#"[{"x":[{"a":{},"a":[]}]}]"#] {
+            let refusal = parse_refusal(repeated);
+            assert!(
+                refusal
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with("duplicate object key at line 1 column ")),
+                "{repeated}: {refusal:?}"
+            );
+            assert!(decode_string_refusal(repeated).is_some(), "{repeated}");
+        }
+    }
+
+    #[test]
+    fn same_key_in_sibling_objects_is_accepted() {
+        let siblings = r#"[{"a":1},{"a":2}]"#;
+        assert_eq!(parse_refusal(siblings), None);
+        assert_eq!(decode_string_refusal(siblings), None);
+        let outer_and_inner = r#"{"a":{"a":1}}"#;
+        assert_eq!(parse_refusal(outer_and_inner), None);
+    }
+
+    #[test]
+    fn duplicate_key_error_never_echoes_the_key() {
+        let key = "MARKER-KEY";
+        let repeated = format!(r#"{{"{key}\n":1,"{key}\n":2}}"#);
+        let control = format!(r#"{{"{key}\n":1}}"#);
+        assert_eq!(parse_refusal(&control), None);
+
+        let refused_without_the_key = |refusal: Option<String>| {
+            assert!(
+                refusal
+                    .as_deref()
+                    .is_some_and(|e| !e.contains(key) && !e.contains('\n')),
+                "{refusal:?}"
+            );
+        };
+        refused_without_the_key(parse_refusal(&repeated));
+        refused_without_the_key(decode_string_refusal(&repeated));
+        #[cfg(feature = "config")]
+        refused_without_the_key(config_decode_json_refusal(&repeated));
     }
 }

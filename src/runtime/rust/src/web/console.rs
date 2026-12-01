@@ -497,7 +497,7 @@ pub async fn ingest(head: axum::http::request::Parts, body: String) -> axum::res
     // Two accepted shapes: a bare array of `{level, message}` (legacy), or the
     // federation push object `{ "logs": [...], "spans": [...] }` (from
     // push_exporter::build_payload). Fold both into the local rings.
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+    if let Ok(v) = crate::json_text::from_str::<serde_json::Value>(&body) {
         match v {
             serde_json::Value::Array(items) => {
                 for it in items {

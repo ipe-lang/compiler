@@ -161,25 +161,6 @@ pub(crate) fn json_failure_text(error: &serde_json::Error, source: JsonSource) -
     }
 }
 
-/// The single source for a json decode failure as an [`IpeError`]: a typed
-/// kind plus [`json_failure_text`]'s text, never the input.
-///
-/// `Category::Io` wraps a host `std::io::Error` raised by the reader a caller
-/// supplied; it is classified through the io table rather than forced to
-/// `Decode`.
-pub(crate) fn json_failure(error: &serde_json::Error) -> IpeError {
-    use serde_json::error::Category;
-    match error.classify() {
-        Category::Syntax | Category::Eof | Category::Data => {
-            IpeError::decode(json_failure_text(error, JsonSource::Text))
-        }
-        Category::Io => {
-            let kind = error.io_error_kind().unwrap_or(std::io::ErrorKind::Other);
-            IoFailure::without_path("json parse", &std::io::Error::from(kind)).into()
-        }
-    }
-}
-
 // --- Encode ---
 /// `Json.Encode.encode`: `indent` 0 (or below) is compact JSON, `N` is
 /// `N`-space pretty JSON with the width saturating at
@@ -915,12 +896,9 @@ pub fn decode_from_json_string<E: crate::DecodeErrorSink + 'static, T>(
     decoder: Decoder<E, T>,
     json: String,
 ) -> IpeResult<E, T> {
-    match serde_json::from_str(&json) {
+    match crate::json_text::parse_str(&json) {
         Ok(val) => (decoder.run)(&val),
-        Err(e) => {
-            let IpeError::Error(_, info) = json_failure(&e);
-            decode_err_str(info.message)
-        }
+        Err(e) => decode_err_str(e.render()),
     }
 }
 
@@ -1686,7 +1664,7 @@ mod enc_tests {
     }
 
     /// `Category::Data` is a type mismatch whose `Display` quotes the
-    /// offending value — `json_failure` must keep only the position, never
+    /// offending value — `json_failure_text` must keep only the position, never
     /// that value, so a decode failure can never echo input content (e.g. a
     /// secret) back into a log or diagnostic.
     #[test]
@@ -1697,12 +1675,10 @@ mod enc_tests {
             matches!(err.classify(), serde_json::error::Category::Data),
             "{err:?}"
         );
-        let IpeError::Error(kind, info) = json_failure(&err);
-        assert!(matches!(kind, crate::IpeErrorKind::Decode), "{kind:?}");
+        let message = json_failure_text(&err, JsonSource::Text);
         assert!(
-            !info.message.contains("SENTINEL"),
-            "decode message echoed the input value: {}",
-            info.message
+            !message.contains("SENTINEL"),
+            "decode message echoed the input value: {message}"
         );
     }
 
@@ -1721,31 +1697,6 @@ mod enc_tests {
             json_failure_text(&err, JsonSource::Value),
             "json decode: invalid value"
         );
-    }
-
-    /// A `Category::Io` failure wraps a host `std::io::Error` raised by the
-    /// reader a caller supplied; `json_failure` must classify it through the
-    /// shared io table rather than forcing `Decode`.
-    struct FailingReader;
-    impl std::io::Read for FailingReader {
-        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "simulated io failure",
-            ))
-        }
-    }
-
-    #[test]
-    fn json_io_category_uses_io_table() {
-        let err = serde_json::from_reader::<_, serde_json::Value>(FailingReader)
-            .expect_err("the reader always fails");
-        assert!(
-            matches!(err.classify(), serde_json::error::Category::Io),
-            "{err:?}"
-        );
-        let IpeError::Error(kind, _) = json_failure(&err);
-        assert_eq!(kind, io_error_kind(std::io::ErrorKind::TimedOut));
     }
 }
 
