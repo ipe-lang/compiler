@@ -344,16 +344,21 @@ pub(crate) enum Inbound {
 
 /// Classify one raw inbound frame by its reserved routing fields.
 ///
-/// A frame that is not a JSON object, or carries no reserved field, is a
-/// [`Inbound::Broadcast`]. A frame with a reserved field routes only when its
-/// token is a JSON string [`PortToken::parse`] accepts and the fields form one
-/// legal shape; every other combination is [`Inbound::Refused`], so a reserved
-/// field never reaches a `js_subscribe` decoder. The payload is the `payload`
-/// field, else the object left once the routing fields are removed.
+/// A frame that is not JSON, not a JSON object, or carries no reserved field,
+/// is a [`Inbound::Broadcast`]. JSON the strict reader refuses (an object
+/// naming a key twice, a nest past the backstop) is [`Inbound::Refused`]: its
+/// routing fields have no one reading. A frame with a reserved field routes
+/// only when its token is a JSON string [`PortToken::parse`] accepts and the
+/// fields form one legal shape; every other combination is
+/// [`Inbound::Refused`], so a reserved field never reaches a `js_subscribe`
+/// decoder. The payload is the `payload` field, else the object left once the
+/// routing fields are removed.
 #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-client"))]
 pub(crate) fn classify_inbound(raw: &str) -> Inbound {
-    let Ok(mut value) = serde_json::from_str::<JsonVal>(raw) else {
-        return Inbound::Broadcast;
+    let mut value = match crate::json_text::parse_str(raw) {
+        Ok(value) => value,
+        Err(error) if error.tree_refusal().is_some() => return Inbound::Refused,
+        Err(_) => return Inbound::Broadcast,
     };
     let Some(fields) = value.as_object_mut() else {
         return Inbound::Broadcast;
@@ -2724,6 +2729,9 @@ mod tests {
             format!(r#"{{"__ipe_session":"{t}","__ipe_terminal":"yes","payload":1}}"#),
             format!(r#"{{"__ipe_session":"{t}","__ipe_terminal":1,"payload":1}}"#),
             format!(r#"{{"__ipe_session":"{t}","__ipe_terminal":null,"payload":1}}"#),
+            format!(r#"{{"__ipe_id":"{t}","__ipe_id":"{t}","payload":1}}"#),
+            format!(r#"{{"__ipe_id":"{t}","payload":1,"payload":2}}"#),
+            r#"{"a":1,"a":2}"#.to_owned(),
         ] {
             assert!(
                 matches!(classify_inbound(&raw), Inbound::Refused),

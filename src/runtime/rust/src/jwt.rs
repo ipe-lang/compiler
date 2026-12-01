@@ -60,15 +60,12 @@ fn header_json(alg: &str) -> String {
 /// the signed payload bytes (sorted object keys at every depth, HTML-escape shape)
 /// are byte-stable, independent of the ambient object-order encoder setting.
 ///
-/// A parse failure routes through [`super::json::json_failure`] — the single
-/// source for json decode failures — so the message carries a typed kind and
-/// a position, never the caller-supplied claims text (which may hold secrets
-/// the token encodes).
+/// A parse failure renders as a fixed phrase and a position, never the
+/// caller-supplied claims text (which may hold secrets the token encodes); a
+/// claim named twice is refused, so no claims set is signed that two readers
+/// would read differently.
 fn payload_json(claims_json: &str) -> Result<String, String> {
-    let value: JsonVal = serde_json::from_str(claims_json).map_err(|e| {
-        let crate::error::IpeError::Error(_, info) = super::json::json_failure(&e);
-        info.message
-    })?;
+    let value = crate::json_text::parse_str(claims_json).map_err(|e| e.render())?;
     Ok(super::json_enc_canonical(&value))
 }
 
@@ -191,10 +188,7 @@ pub(crate) fn decode_payload(token: &str) -> Option<JsonValue> {
 /// claim twice: that boundary refuses the repeat, so no reader of the token
 /// sees a claim value another reader would not.
 fn parse_claims(bytes: &[u8]) -> Option<JsonValue> {
-    serde_json::from_slice::<JsonVal>(bytes)
-        .ok()?
-        .to_serde()
-        .ok()
+    crate::json_text::from_slice::<JsonValue>(bytes).ok()
 }
 
 /// Current wall-clock time as Unix seconds (i64). Used by the flat decoders to

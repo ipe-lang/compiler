@@ -220,7 +220,7 @@ pub fn select_cmd_hot(default_json: &str, effect_count: usize) -> Option<usize> 
     // Decode the baked datum. A decode failure is unreachable for
     // compiler-emitted JSON; it fails closed (no effect) rather than panicking, so
     // even a corrupt constant can never fire an unintended effect.
-    match serde_json::from_str::<CmdWiring>(default_json) {
+    match crate::json_text::from_str::<CmdWiring>(default_json) {
         Ok(baked) => select_effect(&baked, effect_count),
         Err(_) => None,
     }

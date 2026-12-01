@@ -225,7 +225,7 @@ fn parse_attrs(raw: &str) -> HashMap<String, String> {
     if raw.len() > ATTRS_MAX_BYTES {
         return HashMap::new();
     }
-    serde_json::from_str(raw).unwrap_or_default()
+    crate::json_text::from_str(raw).unwrap_or_default()
 }
 
 /// Build the `LogEntry`-shaped JSON array applying query/session filters.
@@ -1077,6 +1077,19 @@ mod tests {
     }
 
     const SENTINEL: &str = "SENTINEL-row-value";
+
+    /// An `attrs` blob naming a key twice has no one reading, so it reads as
+    /// no attributes rather than the last value.
+    #[test]
+    fn attrs_naming_a_key_twice_read_as_none() {
+        assert_eq!(
+            parse_attrs(r#"{"role":"user"}"#)
+                .get("role")
+                .map(String::as_str),
+            Some("user")
+        );
+        assert!(parse_attrs(r#"{"role":"user","role":"admin"}"#).is_empty());
+    }
 
     #[test]
     fn a_refused_row_value_is_not_echoed() {

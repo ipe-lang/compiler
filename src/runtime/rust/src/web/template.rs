@@ -198,7 +198,7 @@ fn materialize_at<M>(template: &Template, depth: usize) -> Html<M> {
 pub fn materialize_template_str<M>(json: &str) -> Html<M> {
     // A malformed patch (or any non-`Template` JSON) degrades to an inert empty
     // text node rather than crashing the render: the slot value is untrusted.
-    let Ok(template) = serde_json::from_str::<Template>(json) else {
+    let Ok(template) = crate::json_text::from_str::<Template>(json) else {
         return Html::HText(String::new());
     };
     // A decoded template may nest arbitrarily deep; refuse an over-deep tree

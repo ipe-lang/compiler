@@ -692,7 +692,7 @@ mod wire {
         if text.len() > BRIDGE_MAX_REPLY_BYTES {
             return Err(BridgeRefusal::TooLarge);
         }
-        let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(text) else {
+        let Ok(Value::Object(fields)) = crate::json_text::from_str::<Value>(text) else {
             return Err(BridgeRefusal::Malformed);
         };
         if fields
@@ -882,6 +882,23 @@ mod tests {
             assert_eq!(
                 parse_reply(text, &outstanding()),
                 Err(BridgeRefusal::Malformed)
+            );
+        }
+    }
+
+    /// A reply naming a key twice, at its top level or inside `ok`, has no one
+    /// reading: it is malformed, never read with its last value.
+    #[test]
+    fn a_reply_naming_a_key_twice_is_malformed() {
+        assert!(parse_reply(r#"{"v":1,"id":"1f","ok":{}}"#, &outstanding()).is_ok());
+        for text in [
+            r#"{"v":1,"id":"2f","id":"1f","ok":{}}"#,
+            r#"{"v":1,"id":"1f","ok":{"s":"a","s":"b"}}"#,
+        ] {
+            assert_eq!(
+                parse_reply(text, &outstanding()),
+                Err(BridgeRefusal::Malformed),
+                "{text}"
             );
         }
     }
