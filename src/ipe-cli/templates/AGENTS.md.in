@@ -69,6 +69,7 @@ area shape =
 - No custom operators. No higher-kinded types.
 - `Maybe` for absence, `Result Error a` for fallible pure code, `Task Error a` for effects.
 - A negative literal argument needs parentheses: `f (-1)`.
+- Int literals: `1635` or `0x0663` (lowercase `x`, Int only, no `_`/octal/binary, at most 16 hex digits).
 
 ## 4. Effects: Task, not I/O in disguise
 
