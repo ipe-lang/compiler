@@ -19,6 +19,8 @@
 //! | `generic_run_of_function_decoder_is_refused` | `run : Decoder a -> Result Error a` at a function | IPE-L0114 |
 //! | `hand_rolled_pipeline_step_is_refused` | `with n d p = Config.map2 (\f x -> f x) p (Config.field n d)` | IPE-L0114 at `map2` |
 //! | `pipeline_remedy_builds_and_runs` | that pipeline through `Json.Decode.Pipeline.required` | accepted; runs under `IPE_E2E=1` |
+//! | `union_holding_a_function_decoder_is_refused` | `Wrapper (Int -> Int)` / `Outer (Int -> Int)` over a `Decoder a` field | IPE-L0114 |
+//! | `union_holding_a_plain_decoder_builds_and_runs` | those unions at `Int` | accepted; runs under `IPE_E2E=1` |
 //!
 //! ```text
 //! cargo test -p ipe --test g_issues decoder_function_payload_seal
@@ -364,6 +366,97 @@ fn pipeline_remedy_builds_and_runs() {
         assert!(
             outcome.stdout.contains("pair-ok"),
             "the pipeline remedy must decode the record; stdout: {}",
+            outcome.stdout
+        );
+    }
+}
+
+/// A program union whose parameter a `Decoder` field holds, applied to `payload`, built from `value`.
+fn held_decoder_union(payload: &str, value: &str) -> String {
+    format!(
+        "{MAPPER_HEADER}type Wrapper a
+    = Wrapper (Decoder a)
+
+
+type Outer a
+    = Outer (List (Wrapper a))
+
+
+held : Outer ({payload})
+held =
+    Outer [ Wrapper ({value}) ]
+
+
+count : Outer a -> Int
+count outer =
+    case outer of
+        Outer ws ->
+            case ws of
+                [] ->
+                    0
+
+                _ ->
+                    1
+
+
+main =
+    Io.println (String.fromInt (count held))
+"
+    )
+}
+
+/// A union parameter a `Decoder` field holds, directly or through another union, is refused at a function.
+///
+/// The union's type argument is stored on the `Arc` function carrier while
+/// the decoder field holds its function on the decoder's `FnOnce` chain, so
+/// spelling `Wrapper (Int -> Int)` or `Outer (Int -> Int)` would emit an
+/// enum whose field and value disagree.
+#[test]
+fn union_holding_a_function_decoder_is_refused() {
+    let nested = held_decoder_union("Int -> Int", "JsonDec.succeed (addN 5)");
+    assert_decoder_release_refused("union_held_function_decoder_nested", &nested);
+    let direct = format!(
+        "{MAPPER_HEADER}type Wrapper a
+    = Wrapper (Decoder a)
+
+
+held : Wrapper (Int -> Int)
+held =
+    Wrapper adderDecoder
+
+
+main =
+    case held of
+        Wrapper _ ->
+            Io.println \"held\"
+"
+    );
+    assert_decoder_release_refused("union_held_function_decoder_direct", &direct);
+}
+
+/// The same unions holding a decoder of plain data are accepted, and run under `IPE_E2E=1`: the refusal is keyed on a function argument.
+#[test]
+fn union_holding_a_plain_decoder_builds_and_runs() {
+    let source = held_decoder_union("Int", "JsonDec.succeed 5");
+    let program = crate::root_fixture::main(&source);
+    let out = out_dir("union_held_plain_decoder");
+    let runtime = e2e_support::require_runtime().into_path_buf();
+    let built = crate::root_fixture::build(&program, &out, &runtime);
+    assert!(
+        built.is_ok(),
+        "a union holding a plain decoder must be accepted; got {built:?}"
+    );
+    if e2e_support::e2e_tier() == e2e_support::Tier::E2e {
+        let outcome = crate::support::build_and_run_emitted("union_held_plain_decoder", &out);
+        assert_eq!(
+            outcome.exit_code,
+            Some(0),
+            "a union holding a plain decoder must build and exit 0; stdout: {}",
+            outcome.stdout
+        );
+        assert!(
+            outcome.stdout.contains('1'),
+            "the union must hold its one wrapper; stdout: {}",
             outcome.stdout
         );
     }

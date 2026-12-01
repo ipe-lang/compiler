@@ -669,6 +669,82 @@ fn generic_instances<'s>(
     }
 }
 
+/// The type parameters of `defs`, as `(home, enum, position)`, whose argument a decoder's payload holds.
+///
+/// A parameter is held when a field names it under a `Decoder`, or as an
+/// argument of a program enum at a held position. An application of a held
+/// position to a function type would spell the decoder's payload on the
+/// `Arc` carrier every enum argument takes
+/// ([`normalize_enum_payload_fun_carrier`]), while every decoder value carries
+/// its function on the `FnOnce` chain ([`IrType::decoder`]).
+///
+/// A fixpoint over the declarations: each round marks at least one new
+/// parameter or stops, so it runs at most once per declared parameter.
+fn decoder_held_enum_params<'d>(
+    defs: impl IntoIterator<Item = &'d EnumDef>,
+) -> BTreeSet<(ModPath, Symbol, usize)> {
+    fn walk(
+        ty: &IrType,
+        under: bool,
+        def: &EnumDef,
+        held: &BTreeSet<(ModPath, Symbol, usize)>,
+        out: &mut BTreeSet<(ModPath, Symbol, usize)>,
+    ) {
+        match ty {
+            IrType::Generic(g) | IrType::RowGeneric(g) => {
+                if under && let Some(position) = def.type_params.iter().position(|p| p == g) {
+                    out.insert((def.home.clone(), def.name, position));
+                }
+            }
+            IrType::Decoder(inner) => walk(inner, true, def, held, out),
+            IrType::Enum { home, name, args } => {
+                for (position, arg) in args.iter().enumerate() {
+                    let arg_held = under || held.contains(&(home.clone(), *name, position));
+                    walk(arg, arg_held, def, held, out);
+                }
+            }
+            IrType::Record(fields) => {
+                for field in fields.values() {
+                    walk(field, under, def, held, out);
+                }
+            }
+            other => {
+                if let Some(children) = ipe_ir::paired_children(other, other) {
+                    for (child, _) in children {
+                        walk(child, under, def, held, out);
+                    }
+                }
+            }
+        }
+    }
+    let defs: Vec<&EnumDef> = defs.into_iter().collect();
+    let rounds = defs.iter().map(|d| d.type_params.len()).sum::<usize>();
+    let mut held = BTreeSet::new();
+    for _ in 0..=rounds {
+        let mut next = held.clone();
+        for def in &defs {
+            for field in def.variants.iter().flat_map(|v| v.fields.iter()) {
+                walk(field, false, def, &held, &mut next);
+            }
+        }
+        if next.len() == held.len() {
+            break;
+        }
+        held = next;
+    }
+    held
+}
+
+/// Whether a value of `ty` holds a function on any carrier.
+fn ir_type_holds_function(ty: &IrType) -> bool {
+    match ty {
+        IrType::Fun(..) | IrType::SharedFun(..) | IrType::FnOnceChain(..) => true,
+        IrType::Record(fields) => fields.values().any(ir_type_holds_function),
+        other => ipe_ir::paired_children(other, other)
+            .is_some_and(|mut children| children.any(|(child, _)| ir_type_holds_function(child))),
+    }
+}
+
 /// Refuse a reference to a user function that takes a decoded function out of a decoder (IPE-L0114).
 ///
 /// A generic [`decoder_released_generics`] names is instantiated at the
@@ -12728,6 +12804,10 @@ pub struct Lowerer<'a> {
     /// parameter is erased from the declaration and from every application,
     /// so no emitted enum declares a parameter rustc refuses (E0392).
     enum_param_use: ipe_ir::EnumParamUse,
+    /// The enum type parameters a decoder payload holds
+    /// ([`decoder_held_enum_params`]), filled with [`Self::enum_param_use`]:
+    /// an application of one to a function is refused (IPE-L0114).
+    decoder_held_params: BTreeSet<(ModPath, Symbol, usize)>,
     /// The constructors of those transparent unions, keyed `(home, ctor)` —
     /// the one `Rust.*` constructor set a user program may legitimately
     /// construct and match.
@@ -15194,6 +15274,7 @@ impl<'a> Lowerer<'a> {
             enum_payloads: EnumPayloadTable::new(),
             enum_derivable: BTreeMap::new(),
             enum_param_use: ipe_ir::EnumParamUse::default(),
+            decoder_held_params: BTreeSet::new(),
             transparent_ffi_ctors,
             eta_params,
             eta_base: Cell::new(0),
@@ -17654,6 +17735,15 @@ impl<'a> Lowerer<'a> {
             types_ir.push(TypeDef::Enum(def));
         }
         let prelude_enums = self.synthetic_prelude_enums();
+        self.decoder_held_params = decoder_held_enum_params(
+            types_ir
+                .iter()
+                .map(|td| {
+                    let TypeDef::Enum(def) = td;
+                    def
+                })
+                .chain(prelude_enums.iter()),
+        );
         // A parameter no field uses, directly or through a used parameter of
         // another enum, carries nothing: erase it from every declaration here
         // and, through `enum_param_use`, from every application lowered after.
@@ -20460,6 +20550,29 @@ impl<'a> Lowerer<'a> {
         ))
     }
 
+    /// Refuse a function-holding argument `arg` at a decoder-held parameter of program union `(home, name)` (IPE-L0114).
+    ///
+    /// The argument would be stored on the `Arc` carrier while the decoder
+    /// field it fills carries the function on its `FnOnce` chain
+    /// ([`decoder_held_enum_params`]).
+    fn refuse_decoder_held_function(
+        &self,
+        home: &[Symbol],
+        name: Symbol,
+        position: usize,
+        arg: &IrType,
+        at: Span,
+    ) -> DResult<()> {
+        if ir_type_holds_function(arg)
+            && self
+                .decoder_held_params
+                .contains(&(ModPath(home.to_vec()), name, position))
+        {
+            return Err(unsupported(at, Feature::DecoderFunctionPayload));
+        }
+        Ok(())
+    }
+
     /// Lower an annotated program-union application to its `IrType::Enum`.
     fn program_enum_from_canon(
         &self,
@@ -20470,7 +20583,7 @@ impl<'a> Lowerer<'a> {
         at: Span,
     ) -> DResult<IrType> {
         let mut ir_args = Vec::with_capacity(args.len());
-        for a in self.emitted_type_args(home, name, args)? {
+        for (position, a) in self.emitted_type_args(home, name, args)? {
             // A type argument filling a generic payload slot that
             // instantiates to a function takes the same `Arc<dyn Fn>`
             // carrier the decl-side flip
@@ -20482,9 +20595,9 @@ impl<'a> Lowerer<'a> {
             // an `Arc`, an `Arc`-vs-`Box` E0308 (and the composite's
             // derived `Clone` fails on the non-`Clone` `Box`). The
             // flip is a no-op for every non-function argument.
-            ir_args.push(normalize_enum_payload_fun_carrier(
-                self.ir_type_from_canon(a, generics, at)?,
-            ));
+            let arg = self.ir_type_from_canon(a, generics, at)?;
+            self.refuse_decoder_held_function(home, name, position, &arg, at)?;
+            ir_args.push(normalize_enum_payload_fun_carrier(arg));
         }
         let home = ModPath(home.to_vec());
         Ok(IrType::Enum {
@@ -20495,7 +20608,8 @@ impl<'a> Lowerer<'a> {
     }
 
     /// The arguments of an application of program union `(home, name)` its
-    /// emitted enum keeps, in order: those [`Self::type_arg_fates`] keeps.
+    /// emitted enum keeps, in order: those [`Self::type_arg_fates`] keeps,
+    /// each with its source parameter position.
     ///
     /// # Errors
     ///
@@ -20505,11 +20619,12 @@ impl<'a> Lowerer<'a> {
         home: &[Symbol],
         name: Symbol,
         args: &'args [A],
-    ) -> DResult<impl Iterator<Item = &'args A>> {
+    ) -> DResult<impl Iterator<Item = (usize, &'args A)>> {
         Ok(self
             .fated_type_args(home, name, args)?
-            .filter(|(_, fate)| *fate == TypeArgFate::Kept)
-            .map(|(a, _)| a))
+            .enumerate()
+            .filter(|(_, (_, fate))| *fate == TypeArgFate::Kept)
+            .map(|(position, (a, _))| (position, a)))
     }
 
     /// Each argument of an application of program union `(home, name)`
@@ -20662,7 +20777,7 @@ impl<'a> Lowerer<'a> {
         //
         // The arguments the emitted enum keeps ([`Self::emitted_type_args`]).
         let mut ir_args = Vec::with_capacity(args.len());
-        for a in self.emitted_type_args(module, name, args)? {
+        for (position, a) in self.emitted_type_args(module, name, args)? {
             // A generic payload slot instantiated to a function takes
             // the `Arc<dyn Fn>` carrier, matching the decl-side flip
             // ([`normalize_enum_payload_fun_carrier`]) and the
@@ -20671,9 +20786,9 @@ impl<'a> Lowerer<'a> {
             // [`Self::ir_type_from_canon`]; both spellings of the enum
             // type argument must agree or the emitted slot is an
             // `Arc`-vs-`Box` E0308. A no-op for a non-function argument.
-            ir_args.push(normalize_enum_payload_fun_carrier(
-                self.ir_type_from_ty(a, span)?,
-            ));
+            let arg = self.ir_type_from_ty(a, span)?;
+            self.refuse_decoder_held_function(module, name, position, &arg, span)?;
+            ir_args.push(normalize_enum_payload_fun_carrier(arg));
         }
         Ok(IrType::Enum {
             home: ModPath(module.to_vec()),
@@ -36596,7 +36711,7 @@ mod tests {
         lowerer.enum_param_use = ipe_ir::EnumParamUse::of([&def]);
         let kept = lowerer
             .emitted_type_args(&[main], pair, &[1u8, 2][..])
-            .map(|args| args.copied().collect::<Vec<u8>>());
+            .map(|args| args.map(|(_, a)| *a).collect::<Vec<u8>>());
         assert_eq!(kept, Ok(vec![1, 2]));
         let short: &[u8] = &[1];
         let long: &[u8] = &[1, 2, 3];
@@ -36680,7 +36795,7 @@ mod tests {
         lowerer.enum_param_use = ipe_ir::EnumParamUse::of([&phantom, &nongeneric]);
         let kept = lowerer
             .emitted_type_args(&home, cond, &[1u8][..])
-            .map(|args| args.copied().collect::<Vec<u8>>());
+            .map(|args| args.map(|(_, a)| *a).collect::<Vec<u8>>());
         assert_eq!(kept, Ok(vec![]));
         let refused = lowerer
             .emitted_type_args(&home, plain, &[1u8][..])
@@ -36751,7 +36866,7 @@ mod tests {
         assert!(lowerer.is_cache_handle_con(&home, cache));
         let kept = lowerer
             .emitted_type_args(&home, cache, &[1u8, 2u8][..])
-            .map(|args| args.copied().collect::<Vec<u8>>());
+            .map(|args| args.map(|(_, a)| *a).collect::<Vec<u8>>());
         assert_eq!(kept, Ok(vec![]));
     }
 
