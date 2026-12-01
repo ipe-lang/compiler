@@ -1,11 +1,15 @@
 use ipe_diagnostics::{Candidates, NameError};
+use std::sync::Arc;
+
 use ipe_kernels::HofResultDuty;
 
+use crate::ty::DutyOrigin;
+
 use super::{
-    BTreeMap, Builder, CtorKey, DResult, Diagnostic, Feature, FlatType, LowerError, ModuleHome,
-    PendingInstantiation, RouteWitnessCheck, RoutedWebCheck, STAGE, SchemeApp, SchemeKey, Span,
-    StdlibKernel, Symbol, Ty, TyBounds, TypeError, VarId, WildcardAnyUse, WildcardEntry, canon,
-    canon_type_to_doc, from_canon,
+    BTreeMap, Builder, CallbackResultCheck, CtorKey, DResult, Diagnostic, Feature, FlatType,
+    LowerError, ModuleHome, PendingInstantiation, RouteWitnessCheck, RoutedWebCheck, STAGE,
+    SchemeApp, SchemeKey, Span, StdlibKernel, Symbol, Ty, TyBounds, TypeError, VarId,
+    WildcardAnyUse, WildcardEntry, canon, canon_type_to_doc, from_canon,
 };
 
 /// The role a pinned kernel-obligation slot plays in its kernel's scheme.
@@ -552,38 +556,59 @@ impl Builder<'_> {
             .map(|(_, slot, _)| *slot)
     }
 
-    /// Tie each callback final-result variable of kernel `k` to a function-refusing variable.
+    /// Oblige each callback final-result variable of kernel `k` not to be a function.
     ///
     /// A higher-order kernel applies its callback at an exact arity, while the
     /// IR flattens a curried function into one multi-parameter `Fun`, so a
     /// callback whose final result is itself an arrow has no sound lowering.
     /// [`StdlibKernel::hof_result_vars`] names those variables from the
-    /// kernel's scheme shape; each is tied to a fresh super-typed variable
-    /// carrying the strength [`StdlibKernel::hof_result_duty`] derives:
-    /// [`TyBounds::hof_kernel_result`] for a strict kernel,
-    /// [`TyBounds::hof_kernel_result_concrete`] otherwise. The obligation rides the
-    /// union-find variable minted for this kernel reference, so it holds
-    /// through every aliasing of the reference: piped, `let`-bound,
-    /// re-exported, passed as an argument, or stored in a record. A classified
-    /// variable absent from the instantiated scheme is a registry drift and
-    /// fails closed.
+    /// kernel's scheme shape, and [`StdlibKernel::hof_result_duty`] the
+    /// strength each owes:
+    /// * [`HofResultDuty::Strict`]: tied to a fresh super-typed variable
+    ///   carrying [`TyBounds::hof_kernel_result`], which also refuses a bare
+    ///   variable;
+    /// * [`HofResultDuty::Concrete`]: recorded as a [`CallbackResultCheck`],
+    ///   judged on the solved type, so the variable stays a plain flex an
+    ///   untyped binding generalizes over and a generic one passes.
+    ///
+    /// Either rides the union-find variable minted for this kernel reference,
+    /// so it holds through every aliasing of the reference: piped,
+    /// `let`-bound, re-exported, passed as an argument, or stored in a record.
+    /// A classified variable absent from the instantiated scheme is a
+    /// registry drift and fails closed.
     fn tie_hof_results(
         &mut self,
         k: StdlibKernel,
         vars: &BTreeMap<u32, VarId>,
         span: Span,
     ) -> DResult<()> {
-        let duty = match k.hof_result_duty() {
-            HofResultDuty::Strict => TyBounds::hof_kernel_result(),
-            HofResultDuty::Concrete => TyBounds::hof_kernel_result_concrete(),
-        };
+        let duty = k.hof_result_duty();
         for raw in k.hof_result_vars().vars() {
             let result_var = *vars.get(&u32::from(raw)).ok_or(Diagnostic::Lower {
                 span,
                 msg: LowerError::Unsupported(Feature::Kernels),
             })?;
-            let s = self.kernel_duty_var(k, duty, span)?;
-            self.eq(span, result_var, s)?;
+            match duty {
+                HofResultDuty::Strict => {
+                    let s = self.kernel_duty_var(k, TyBounds::hof_kernel_result(), span)?;
+                    self.eq(span, result_var, s)?;
+                }
+                HofResultDuty::Concrete => {
+                    let home = self.home()?;
+                    let origin = DutyOrigin::new(
+                        k,
+                        TyBounds::hof_kernel_result(),
+                        Arc::new(home.clone()),
+                        span,
+                    );
+                    self.callback_result_checks.push(CallbackResultCheck {
+                        var: result_var,
+                        span,
+                        home,
+                        origin,
+                    });
+                }
+            }
         }
         Ok(())
     }

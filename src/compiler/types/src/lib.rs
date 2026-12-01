@@ -61,9 +61,9 @@ pub use ty::{
 };
 
 use constrain::{
-    Builder, FieldAccess, RecordUpdate, RouteWitnessCheck, RoutedWebCheck, SchemeApp, SuperVar,
-    measure_type_depth, promote_untyped_boundaries, reify_scheme, zonk, zonk_emitted,
-    zonk_reported,
+    Builder, CallbackResultCheck, FieldAccess, RecordUpdate, RouteWitnessCheck, RoutedWebCheck,
+    SchemeApp, SuperVar, measure_type_depth, promote_untyped_boundaries, reify_scheme, zonk,
+    zonk_emitted, zonk_reported,
 };
 use solve::solve_attributed;
 use ty::{Content, DutyOrigin, FlatType};
@@ -1135,6 +1135,30 @@ fn infer_core(
                     concrete_super_ok(interner, b, &ty, &enum_embeds)
                 }),
                 site.home,
+            ));
+        }
+    }
+    // A concrete-strength callback result is judged on its solved type: a
+    // function, or the wildcard (no known type), fails; a variable still
+    // generic passes, its instances reaching lowering's carrier check.
+    for CallbackResultCheck {
+        var,
+        span,
+        home,
+        origin,
+    } in &generated.callback_result_checks
+    {
+        let ty = lift!(zonk_emitted(&mut uf, budget, *var));
+        if matches!(ty, Ty::Fun(_, _) | Ty::Wildcard) {
+            let site = RefusalSite {
+                span: *span,
+                home,
+                origin: Some(origin),
+            };
+            let mut namer = lift!(unify::labelled_namer(&uf, interner, &[&ty]));
+            return Err(InferError::sited(
+                duty_refusal(interner, Owed::PlainCallbackResult, &ty, site, &mut namer),
+                home,
             ));
         }
     }
@@ -2521,11 +2545,6 @@ fn super_bounds_satisfied(
     // obligation propagation is a follow-up design for ALL bounds at once — see
     // `docs/adr/0001-language-semantics-and-types.md` §6.
     let not_curried_ok = !matches!(ty, Ty::Fun(_, _) | Ty::Var(_) | Ty::Wildcard);
-    // The concrete strength of the same duty (`TyBounds::HOF_KERNEL_RESULT_CONCRETE`):
-    // a bare variable passes so a generic forwarder over a wrapper or handler
-    // kernel stays accepted; a solved function, or the wildcard (no known
-    // type), fails.
-    let concrete_ok = !matches!(ty, Ty::Fun(_, _) | Ty::Wildcard);
     // SQL-bind-parameter obligation: satisfied by exactly the Ipê types the
     // runtime has a `From<T> for SqlParam` impl for — the bare scalars
     // `ipe_runtime::db` binds directly, plus the `SqlValue` ADT itself.
@@ -2543,7 +2562,6 @@ fn super_bounds_satisfied(
         && (!bounds.has_show() || ty_is_showable(interner, ty, enum_embeds))
         && (!bounds.has_append() || appendable_ok)
         && (!bounds.has_hof_kernel_result() || not_curried_ok)
-        && (!bounds.has_hof_kernel_result_concrete() || concrete_ok)
         && (!bounds.has_sql_param() || sql_param_ok)
         && (!bounds.has_interpolable() || interpolable_ok)
 }
@@ -2901,7 +2919,7 @@ const fn owed_of_bit(bit: TyBounds) -> Option<Owed> {
         Some(Owed::Class(TypeClass::Equatable))
     } else if bit.has_show() {
         Some(Owed::Stringify)
-    } else if bit.has_hof_kernel_result() || bit.has_hof_kernel_result_concrete() {
+    } else if bit.has_hof_kernel_result() {
         Some(Owed::PlainCallbackResult)
     } else if bit.has_sql_param() {
         Some(Owed::SqlParam)
@@ -10524,8 +10542,14 @@ h x =
 
     /// Infer `src` as module `Main` linked over [`WRAPPER_STDLIB`].
     fn infer_over_wrapper_stdlib(src: &str) -> Option<DResult<SolvedTypes>> {
-        let mut modules = WRAPPER_STDLIB.to_vec();
-        modules.push(("Main", src));
+        infer_over_wrapper_stdlib_with(&[("Main", src)])
+    }
+
+    /// Infer the user `modules`, the entry last, linked over [`WRAPPER_STDLIB`].
+    fn infer_over_wrapper_stdlib_with(modules: &[(&str, &str)]) -> Option<DResult<SolvedTypes>> {
+        let mut modules_src = WRAPPER_STDLIB.to_vec();
+        modules_src.extend_from_slice(modules);
+        let modules = modules_src;
         let mut i = Interner::new();
         let canon = canon_with_stdlib_origin(&modules, &mut i)?;
         let entry = canon.last().map(|(path, _, _)| path.clone())?;
@@ -10641,6 +10665,75 @@ h x =
         assert!(
             matches!(solved, Some(Ok(_))),
             "a generic forwarder must type-check: {solved:?}"
+        );
+    }
+
+    /// A typed forwarder over a wrapper kernel, used at a function, is no type error.
+    ///
+    /// The concrete duty judges the kernel reference's own solved result, the
+    /// forwarder's rigid `b`, which passes; the function reaching `b` through
+    /// the use is lowering's generic-parameter carrier refusal. A duty carried
+    /// as a bound would ride the rigid into the forwarder's scheme and pre-empt
+    /// that refusal at the use.
+    #[test]
+    fn a_typed_wrapper_forwarder_used_at_a_function_is_left_to_lowering() {
+        let body = "tmap : (a -> b) -> Task Error a -> Task Error b\ntmap f t =\n    Task.map f t\n\n\
+                    main : Task Error (Int -> Int)\nmain =\n    tmap (\\x y -> x + y) (Task.succeed 1)\n";
+        let src = format!("{WRAPPER_HDR}{body}");
+        let solved = infer_over_wrapper_stdlib(&src);
+        assert!(
+            matches!(solved, Some(Ok(_))),
+            "the forwarder's use must reach lowering: {solved:?}"
+        );
+    }
+
+    /// An untyped binding over a wrapper kernel stays generic across modules.
+    ///
+    /// The concrete duty leaves the callback result a plain variable, so the
+    /// boundary promotion quantifies it and each importer instantiates it at
+    /// its own message type.
+    #[test]
+    fn an_untyped_wrapper_helper_generalizes_across_modules() {
+        let lib = "module Lib exposing (lift)\n\n\
+                   import Ipe.Cmd as Cmd\n\n\
+                   lift =\n    \\toMsg c -> Cmd.map toMsg c\n";
+        let main = "module Main exposing (main, other)\n\n\
+                    import Lib\n\n\
+                    type Msg\n    = Got Int\n\n\
+                    type Other\n    = Took Int\n\n\
+                    main : Cmd Int -> Cmd Msg\nmain c =\n    Lib.lift Got c\n\n\
+                    other : Cmd Int -> Cmd Other\nother c =\n    Lib.lift Took c\n";
+        let solved = infer_over_wrapper_stdlib_with(&[("Lib", lib), ("Main", main)]);
+        assert!(
+            matches!(solved, Some(Ok(_))),
+            "an untyped wrapper helper must generalize: {solved:?}"
+        );
+    }
+
+    /// A wrapper kernel's callback result solved to a function through an untyped binding is refused.
+    ///
+    /// The concrete duty reads the solved type wherever the reference sits:
+    /// the binding's own callback is a curried lambda, so no generalization
+    /// leaves it generic.
+    #[test]
+    fn an_untyped_wrapper_binding_returning_a_function_is_refused() {
+        let body = "curried =\n    Task.map (\\x y -> x + y) (Task.succeed 1)\n\n\
+                    main : Int\nmain =\n    1\n";
+        let src =
+            format!("module Main exposing (main, curried)\n\nimport Ipe.Task as Task\n\n{body}");
+        let solved = infer_over_wrapper_stdlib(&src);
+        assert!(
+            matches!(
+                &solved,
+                Some(Err(Diagnostic::Type {
+                    msg: TypeError::SuperTypeUnsatisfied {
+                        owed: Owed::PlainCallbackResult,
+                        ..
+                    },
+                    ..
+                }))
+            ),
+            "an untyped curried wrapper callback must be IPE-T0014: {solved:?}"
         );
     }
 
