@@ -10,7 +10,8 @@
 /// `pageup` / `pagedown` / `fn` (value = the F-key number, `1`-`12`) / `mouse` / `paste-start` /
 /// `paste-end` / `ctrl` (value = letter; Ctrl-C is the terminal interrupt, see
 /// [`TuiKey::is_interrupt`]) / `char` (value = the printable
-/// character) / `other` (value = raw bytes lossily). The `shift` / `alt` /
+/// character) / `other` (value = the raw bytes: their text when they are UTF-8,
+/// else every byte spelled `\xNN`). The `shift` / `alt` /
 /// `ctrl` flags are set only on a CSI-modified named key; `wire_key` decides
 /// which of them reach a program.
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -47,9 +48,40 @@ impl TuiKey {
     }
 }
 
-#[allow(clippy::disallowed_methods)] // terminal input reaches Ipê as `String` text
-fn lossy(buf: &[u8]) -> String {
-    String::from_utf8_lossy(buf).into_owned()
+/// Uppercase hexadecimal digits, indexed by nibble.
+const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+
+/// Raw terminal bytes as an `other` key's text, without loss.
+///
+/// UTF-8 bytes are their exact text; any other buffer is every byte spelled
+/// `\xNN` (uppercase hex). A UTF-8 `other` payload opens with ESC or is one
+/// control character, never `\`, so the two spellings never collide and two
+/// different byte strings never reach a program as the same text.
+fn key_text(buf: &[u8]) -> String {
+    std::str::from_utf8(buf).map_or_else(
+        |_| {
+            let mut text = String::with_capacity(buf.len().saturating_mul(4));
+            for byte in buf {
+                text.push_str("\\x");
+                text.push(hex_digit(byte >> 4));
+                text.push(hex_digit(byte & 0x0F));
+            }
+            text
+        },
+        str::to_owned,
+    )
+}
+
+/// One nibble's uppercase hexadecimal digit.
+fn hex_digit(nibble: u8) -> char {
+    HEX_DIGITS
+        .get(usize::from(nibble))
+        .map_or('0', |digit| char::from(*digit))
+}
+
+/// Whether `body` is an SGR mouse report's parameters: ASCII digits and `;`.
+fn is_sgr_mouse_body(body: &[u8]) -> bool {
+    body.iter().all(|b| b.is_ascii_digit() || *b == b';')
 }
 
 /// Decode ONE keypress from `buf`. Returns the key + bytes consumed (0 only on
@@ -90,7 +122,7 @@ fn decode_escape(buf: &[u8]) -> (TuiKey, usize) {
         Some(at) => {
             let end = at + 1;
             (
-                TuiKey::val("other", lossy(buf.get(..end).unwrap_or(buf))),
+                TuiKey::val("other", key_text(buf.get(..end).unwrap_or(buf))),
                 end,
             )
         }
@@ -111,7 +143,10 @@ fn decode_escape_sequence(buf: &[u8]) -> (TuiKey, usize) {
             Some(b'Q') => (TuiKey::val("fn", "2".into()), 3),
             Some(b'R') => (TuiKey::val("fn", "3".into()), 3),
             Some(b'S') => (TuiKey::val("fn", "4".into()), 3),
-            _ => (TuiKey::val("other", lossy(buf.get(..3).unwrap_or(buf))), 3),
+            _ => (
+                TuiKey::val("other", key_text(buf.get(..3).unwrap_or(buf))),
+                3,
+            ),
         },
         // Esc with stray bytes — treat as solo Esc, leave the rest.
         _ => (TuiKey::of("escape"), 1),
@@ -126,13 +161,19 @@ fn decode_csi(buf: &[u8]) -> (TuiKey, usize) {
             while let Some(&c) = buf.get(end) {
                 end += 1;
                 if c == b'M' || c == b'm' {
-                    let body = lossy(buf.get(3..end.saturating_sub(1)).unwrap_or(&[]));
+                    // A body outside the SGR grammar is no mouse report: the
+                    // whole sequence is an `other` key, spelled by `key_text`.
+                    let body = buf.get(3..end.saturating_sub(1)).unwrap_or(&[]);
+                    if !is_sgr_mouse_body(body) {
+                        break;
+                    }
+                    let body = key_text(body);
                     let tag = if c == b'm' { "m" } else { "M" };
                     return (TuiKey::val("mouse", format!("{body}:{tag}")), end);
                 }
             }
             (
-                TuiKey::val("other", lossy(buf.get(..end).unwrap_or(buf))),
+                TuiKey::val("other", key_text(buf.get(..end).unwrap_or(buf))),
                 end,
             )
         }
@@ -144,7 +185,12 @@ fn decode_csi(buf: &[u8]) -> (TuiKey, usize) {
                 Some(b'C') => "3",
                 Some(b'D') => "4",
                 Some(b'E') => "5",
-                _ => return (TuiKey::val("other", lossy(buf.get(..3).unwrap_or(buf))), 3),
+                _ => {
+                    return (
+                        TuiKey::val("other", key_text(buf.get(..3).unwrap_or(buf))),
+                        3,
+                    );
+                }
             };
             (TuiKey::val("fn", number.into()), 4)
         }
@@ -162,8 +208,8 @@ fn decode_csi(buf: &[u8]) -> (TuiKey, usize) {
                 ),
                 None => (None, buf.len()),
             };
-            let key =
-                key.unwrap_or_else(|| TuiKey::val("other", lossy(buf.get(..end).unwrap_or(buf))));
+            let key = key
+                .unwrap_or_else(|| TuiKey::val("other", key_text(buf.get(..end).unwrap_or(buf))));
             (key, end)
         }
     }
@@ -315,7 +361,10 @@ fn decode_char(buf: &[u8]) -> (TuiKey, usize) {
             return (TuiKey::val(kind, c.to_string()), c.len_utf8());
         }
     }
-    (TuiKey::val("other", lossy(buf.get(..1).unwrap_or(&[]))), 1)
+    (
+        TuiKey::val("other", key_text(buf.get(..1).unwrap_or(&[]))),
+        1,
+    )
 }
 
 #[cfg(test)]
@@ -472,5 +521,68 @@ mod tests {
         let (k, n) = decode_key(&[0x80]);
         assert_eq!(k.kind.as_str(), "other");
         assert_eq!(n, 1);
+    }
+
+    // Bytes that are not UTF-8 reach a program spelled `\xNN`, never as
+    // U+FFFD: two different byte strings never decode to the same key.
+    #[test]
+    fn invalid_key_bytes_render_hex_never_replacement() {
+        assert_eq!(
+            decode_key(&[0x80]),
+            (TuiKey::val("other", "\\x80".into()), 1)
+        );
+        assert_eq!(
+            decode_key(&[0xFF, b'a']),
+            (TuiKey::val("other", "\\xFF".into()), 1)
+        );
+        // An unterminated escape sequence holding a non-UTF-8 byte.
+        assert_eq!(
+            decode_key(b"\x1b[\xC3"),
+            (TuiKey::val("other", "\\x1B\\x5B\\xC3".into()), 3)
+        );
+        // A non-UTF-8 byte inside an SGR mouse body is no mouse report.
+        assert_eq!(
+            decode_key(b"\x1b[<0;\xFF;1M"),
+            (
+                TuiKey::val(
+                    "other",
+                    "\\x1B\\x5B\\x3C\\x30\\x3B\\xFF\\x3B\\x31\\x4D".into()
+                ),
+                9
+            )
+        );
+        for buf in [
+            &[0x80][..],
+            &[0xFE][..],
+            &[0xC3][..],
+            &[0xED, 0xA0, 0x80][..],
+        ] {
+            let (k, _) = decode_key(buf);
+            assert!(!k.value.contains('\u{FFFD}'), "{buf:?} -> {k:?}");
+        }
+        // Valid UTF-8 keeps its exact text.
+        assert_eq!(
+            decode_key(b"\x1b[Z"),
+            (TuiKey::val("other", "\x1b[Z".into()), 3)
+        );
+    }
+
+    // An SGR mouse report carries only digits and `;`; any other body is the
+    // whole sequence as an `other` key, so a body's text can never imitate a
+    // hex spelling.
+    #[test]
+    fn sgr_mouse_body_outside_the_grammar_is_other() {
+        assert_eq!(
+            decode_key(b"\x1b[<0;5;3M"),
+            (TuiKey::val("mouse", "0;5;3:M".into()), 9)
+        );
+        assert_eq!(
+            decode_key(b"\x1b[<64;1;1m"),
+            (TuiKey::val("mouse", "64;1;1:m".into()), 10)
+        );
+        assert_eq!(
+            decode_key(b"\x1b[<\\x80M"),
+            (TuiKey::val("other", "\x1b[<\\x80M".into()), 8)
+        );
     }
 }
