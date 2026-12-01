@@ -1758,3 +1758,55 @@ fn builtin_union_page_lists_its_constructors_in_order() -> io::Result<()> {
     );
     Ok(())
 }
+
+/// A package whose entry module `Main` holds two `Bool -> Bool` bindings, each led
+/// by a doc and, when `directive` is set, an `ipe-lint:` directive: above the
+/// doc for `render`, between the doc and the signature for `paint`.
+fn flags_package(tag: &str, directive: &str) -> io::Result<PathBuf> {
+    let dir = fresh_dir(tag)?;
+    fs::write(dir.join("package.ipe"), support::package_ipe(tag))?;
+    let src = dir.join("src");
+    fs::create_dir_all(&src)?;
+    fs::write(
+        src.join("Main.ipe"),
+        format!(
+            "-- | Main — two renderers.\n\
+             module Main exposing (render, paint)\n\n\
+             {directive}\
+             {{-| `render a b` — renders two flags. -}}\n\
+             render : Bool -> Bool -> String\n\
+             render a b =\n    \"r\"\n\n\
+             -- | `paint a b` — paints two flags.\n\
+             {directive}\
+             paint : Bool -> Bool -> String\n\
+             paint a b =\n    \"p\"\n"
+        ),
+    )?;
+    Ok(dir)
+}
+
+/// One leading block serves `ipe lint` and `ipe doc` alike: a directive above
+/// a doc or between a doc and its signature suppresses the finding there, and
+/// the doc stays attached either way.
+#[test]
+fn a_directive_and_a_doc_share_the_leading_block() -> io::Result<()> {
+    let unsuppressed = flags_package("block-control", "")?;
+    let (_ok, stdout, stderr) = run_in(&unsuppressed, &["lint", "src/Main.ipe"]);
+    assert!(
+        stdout.contains("lint/adjacent-bools"),
+        "the unsuppressed package reports adjacent-bools:\n{stdout}\n{stderr}"
+    );
+
+    let pkg = flags_package("block-shared", "-- ipe-lint: allow adjacent-bools\n")?;
+    let (_ok, stdout, stderr) = run_in(&pkg, &["lint", "src/Main.ipe"]);
+    assert!(
+        stdout.contains("no findings"),
+        "each directive suppresses its declaration's finding:\n{stdout}\n{stderr}"
+    );
+    let (ok, stdout, stderr) = run(&["doc", "check", as_str(&pkg)]);
+    assert!(
+        ok,
+        "both docs stay attached past the directive:\n{stdout}\n{stderr}"
+    );
+    Ok(())
+}

@@ -4018,8 +4018,9 @@ fn type_check_checks_programs_before_the_test_program() {
 }
 
 /// An ill-typed `tests/Other.ipe` beside a clean `src/Other.ipe` never enters
-/// the build universe: the program lowers over the clean `src/` text, and the
-/// whole-project check, test program included, passes.
+/// the build universe: the program lowers over the clean `src/` text. The
+/// whole-project check, test program included, refuses the pair rather than
+/// read one file and never the other.
 #[test]
 fn a_tests_module_never_reaches_the_build_universe() {
     let other = "module Other exposing (x)\n\n\nx : Int\nx =\n    1\n";
@@ -4038,7 +4039,14 @@ fn a_tests_module_never_reaches_the_build_universe() {
     let ir = emit_ir_in(dir, None);
     assert!(ir.is_ok(), "the program reads src/Other.ipe: {ir:?}");
     let whole = typecheck_in(dir, None);
-    assert!(whole.is_ok(), "no graph reads tests/Other.ipe: {whole:?}");
+    assert!(
+        matches!(
+            &whole,
+            Err(CliError::TestsModuleShadowed { test_file, src_file })
+                if test_file.ends_with("tests/Other.ipe") && src_file.ends_with("src/Other.ipe")
+        ),
+        "the test program refuses the shadowed pair: {whole:?}"
+    );
 }
 
 /// A capability only the test program reaches is not one the project's program uses.

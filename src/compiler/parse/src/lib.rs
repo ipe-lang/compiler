@@ -132,6 +132,188 @@ pub fn try_source_tokens(src: &str) -> Option<Vec<SourceToken>> {
     )
 }
 
+/// The word that opens a lint directive in a `--` line comment's body.
+const LINT_DIRECTIVE_KEYWORD: &str = "ipe-lint:";
+
+/// The text after `ipe-lint:` when a line comment's body opens a lint directive.
+///
+/// `comment_body` is the text after the comment's `--`. Leading spaces and
+/// tabs are skipped; any other body is prose and gives `None`. This is the one
+/// test of "is this comment a directive": the lint parses what follows, and
+/// the doc extractor keeps a directive line out of a doc body.
+#[must_use]
+pub fn lint_directive_body(comment_body: &str) -> Option<&str> {
+    comment_body
+        .trim_start_matches([' ', '\t'])
+        .strip_prefix(LINT_DIRECTIVE_KEYWORD)
+}
+
+/// What one source line holds, as the leading-block walk reads it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LineClass {
+    /// Only whitespace.
+    Blank,
+    /// Only one `--` line comment (and whitespace).
+    LineComment(Span),
+    /// Only part of one `{-| -}` doc comment (and whitespace).
+    DocComment(Span),
+    /// Anything else: code, a literal, a `{- -}` block comment, or a mix.
+    Other,
+}
+
+impl LineClass {
+    /// The class of a line holding `self` that also holds a region of class `seen`.
+    const fn with(self, seen: Self) -> Self {
+        match (self, seen) {
+            (Self::Blank, next) => next,
+            (Self::DocComment(held), Self::DocComment(next)) if held.lo == next.lo => self,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// The comment block directly above one source line.
+///
+/// The doc comment and every lint directive written in it attach to the
+/// declaration on that line, and to nothing else.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct LeadingBlock {
+    /// The block's 0-based lines; the range ends right above the line it leads.
+    pub lines: std::ops::Range<usize>,
+    /// The block's `{-| -}` doc comment, delimiters included.
+    pub doc: Option<Span>,
+    /// The block's `--` line comments, in source order.
+    pub line_comments: Vec<Span>,
+}
+
+/// Every line of one source, classified once.
+///
+/// Each line's [`LeadingBlock`] is then read without lexing again.
+#[derive(Clone, Debug)]
+pub struct LeadingBlocks {
+    /// Byte offset of each 0-based line's first byte.
+    line_starts: Vec<u32>,
+    /// The class of each 0-based line.
+    classes: Vec<LineClass>,
+    /// Every `--` line comment of the source, in source order.
+    line_comments: Vec<Span>,
+}
+
+impl LeadingBlocks {
+    /// The 0-based line holding byte `offset`; lines end at `\n`.
+    #[must_use]
+    pub fn line_of(&self, offset: u32) -> usize {
+        self.line_starts
+            .partition_point(|&start| start <= offset)
+            .saturating_sub(1)
+    }
+
+    /// Every `--` line comment of the source, in source order.
+    #[must_use]
+    pub fn line_comments(&self) -> &[Span] {
+        &self.line_comments
+    }
+
+    /// The leading block of 0-based `line`.
+    ///
+    /// The block is the contiguous run of lines right above `line` that hold
+    /// only a `--` line comment or part of a `{-| -}` doc comment. A blank
+    /// line, any other line (code, a literal, a `{- -}` block comment, or a
+    /// comment sharing its line with anything else), the first line, or a
+    /// second doc comment ends it. The walk reads each line at most once.
+    #[must_use]
+    pub fn above(&self, line: usize) -> LeadingBlock {
+        let mut block = LeadingBlock {
+            lines: line..line,
+            ..LeadingBlock::default()
+        };
+        let mut cursor = line.min(self.classes.len());
+        while let Some(prev) = cursor.checked_sub(1) {
+            match self.classes.get(prev) {
+                Some(LineClass::LineComment(span)) => block.line_comments.push(*span),
+                Some(LineClass::DocComment(span)) => match block.doc {
+                    None => block.doc = Some(*span),
+                    Some(held) if held.lo == span.lo => {}
+                    Some(_) => break,
+                },
+                Some(LineClass::Blank | LineClass::Other) | None => break,
+            }
+            cursor = prev;
+        }
+        block.lines.start = cursor;
+        block.line_comments.reverse();
+        block
+    }
+
+    /// Record that every line `span` covers also holds a region of class `class`.
+    fn mark(&mut self, span: Span, class: LineClass) {
+        let first = self.line_of(span.lo);
+        let last = self.line_of(span.hi.saturating_sub(1).max(span.lo));
+        for line in first..=last {
+            if let Some(held) = self.classes.get_mut(line) {
+                *held = held.with(class);
+            }
+        }
+    }
+}
+
+/// The leading blocks of `src`, or `None` when `src` does not lex.
+///
+/// Each line is classified from the lexer's own regions, so a `{-|` or `--`
+/// spelled inside a string is literal content, never a comment. `None` means
+/// the lexer refused the source: no comment can be proven to lead anything,
+/// so a consumer attaches no doc and honours no directive.
+#[must_use]
+pub fn try_leading_blocks(src: &str) -> Option<LeadingBlocks> {
+    lexer::lex(src).ok()?;
+    let line_starts: Vec<u32> = std::iter::once(0)
+        .chain(
+            src.bytes()
+                .enumerate()
+                .filter(|&(_, b)| b == b'\n')
+                .filter_map(|(at, _)| u32::try_from(at + 1).ok()),
+        )
+        .collect();
+    let mut blocks = LeadingBlocks {
+        classes: vec![LineClass::Blank; line_starts.len()],
+        line_starts,
+        line_comments: Vec::new(),
+    };
+    for region in lexical_regions(src) {
+        let text = src
+            .get(region.span.lo as usize..region.span.hi as usize)
+            .unwrap_or("");
+        // A code region carries the whitespace around it, line ends included;
+        // only its visible extent occupies a line.
+        let after_lead = text.trim_start();
+        let visible = after_lead.trim_end();
+        if visible.is_empty() {
+            continue;
+        }
+        let (Ok(lead), Ok(width)) = (
+            u32::try_from(text.len() - after_lead.len()),
+            u32::try_from(visible.len()),
+        ) else {
+            continue;
+        };
+        let lo = region.span.lo.saturating_add(lead);
+        let extent = Span::new(lo, lo.saturating_add(width));
+        let class = match region.context {
+            PositionContext::LineComment => {
+                blocks.line_comments.push(region.span);
+                LineClass::LineComment(region.span)
+            }
+            PositionContext::DocComment => LineClass::DocComment(region.span),
+            PositionContext::Code
+            | PositionContext::BlockComment
+            | PositionContext::String
+            | PositionContext::Char => LineClass::Other,
+        };
+        blocks.mark(extent, class);
+    }
+    Some(blocks)
+}
+
 pub use lexer::{
     KEYWORDS, LexicalRegion, LexicalRegions, PositionContext, is_ident_continue, is_ident_start,
     lexical_regions, position_context,
@@ -3134,6 +3316,139 @@ mod tests {
     #[test]
     fn line_comment_spans_refuse_an_unlexable_source() {
         assert_eq!(try_line_comment_spans("-- c\nx = \"open"), None);
+    }
+
+    /// The 0-based line of the first line of `src` that starts with `head`.
+    fn line_starting(src: &str, head: &str) -> usize {
+        src.lines()
+            .position(|l| l.starts_with(head))
+            .unwrap_or(usize::MAX)
+    }
+
+    /// The leading block of the line starting with `head`.
+    fn block_above(src: &str, head: &str) -> Option<LeadingBlock> {
+        let blocks = try_leading_blocks(src)?;
+        Some(blocks.above(line_starting(src, head)))
+    }
+
+    /// The text of each span in `spans`.
+    fn texts<'s>(src: &'s str, spans: &[Span]) -> Vec<&'s str> {
+        spans
+            .iter()
+            .filter_map(|s| src.get(s.lo as usize..s.hi as usize))
+            .collect()
+    }
+
+    /// The block holds every comment line above a declaration, one doc
+    /// comment among them, in source order.
+    #[test]
+    fn leading_block_holds_the_contiguous_comment_lines() {
+        let src = "x = 1\n-- a\n{-| Doc\n  more -}\n-- b\nf = 2\n";
+        let found = block_above(src, "f =");
+        assert!(found.is_some(), "source lexes");
+        let Some(block) = found else { return };
+        assert_eq!(block.lines, 1..5);
+        assert_eq!(texts(src, &block.line_comments), ["-- a", "-- b"]);
+        let doc = block
+            .doc
+            .and_then(|d| src.get(d.lo as usize..d.hi as usize));
+        assert_eq!(doc, Some("{-| Doc\n  more -}"));
+    }
+
+    /// A blank line ends the block.
+    #[test]
+    fn a_blank_line_ends_the_leading_block() {
+        let src = "-- far\n{-| Far. -}\n\n-- near\nf = 2\n";
+        let found = block_above(src, "f =");
+        assert!(found.is_some(), "source lexes");
+        let Some(block) = found else { return };
+        assert_eq!(block.lines, 3..4);
+        assert_eq!(block.doc, None);
+        assert_eq!(texts(src, &block.line_comments), ["-- near"]);
+    }
+
+    /// A second doc comment above the first ends the block.
+    #[test]
+    fn a_second_doc_comment_ends_the_leading_block() {
+        let src = "-- far\n{-| One. -}\n{-| Two. -}\nf = 2\n";
+        let found = block_above(src, "f =");
+        assert!(found.is_some(), "source lexes");
+        let Some(block) = found else { return };
+        assert_eq!(block.lines, 2..3);
+        let doc = block
+            .doc
+            .and_then(|d| src.get(d.lo as usize..d.hi as usize));
+        assert_eq!(doc, Some("{-| Two. -}"));
+        assert!(block.line_comments.is_empty());
+    }
+
+    /// Code, a plain block comment, or a line mixing code and a comment ends
+    /// the block.
+    #[test]
+    fn code_and_block_comments_end_the_leading_block() {
+        for above in ["y = 1", "{- note -}", "y = 1 -- note", "{- a\n-- b -}"] {
+            let src = format!("{above}\nf = 2\n");
+            let found = block_above(&src, "f =");
+            assert!(found.is_some(), "source lexes: {src:?}");
+            let Some(block) = found else { return };
+            assert!(block.lines.is_empty(), "{above:?} led f: {block:?}");
+        }
+    }
+
+    /// Doc and comment markers inside a string are code, never a block.
+    #[test]
+    fn a_string_holding_doc_markers_is_not_a_block() {
+        let src = "s = \"{-| Doc. -} -- c\"\nf = 2\n";
+        let found = block_above(src, "f =");
+        assert!(found.is_some(), "source lexes");
+        let Some(block) = found else { return };
+        assert_eq!(
+            block,
+            LeadingBlock {
+                lines: 1..1,
+                ..LeadingBlock::default()
+            }
+        );
+    }
+
+    /// A source the lexer refuses has no leading blocks at all.
+    #[test]
+    fn leading_blocks_of_an_unlexable_source_is_none() {
+        assert!(try_leading_blocks("-- c\nf = \"open").is_none());
+        assert!(try_leading_blocks("-- c\rf = 1").is_none());
+    }
+
+    /// The doc comment the parser attaches to a declaration is the leading
+    /// block's doc, whichever side of it a directive line sits on.
+    #[test]
+    fn the_parser_attaches_the_leading_block_doc() {
+        for block in [
+            "{-| Render two flags. -}",
+            "-- ipe-lint: allow adjacent-bools\n{-| Render two flags. -}",
+            "{-| Render\n    two flags.\n-}\n-- ipe-lint: allow adjacent-bools",
+            "-- note\n{-| Render. -}\n-- ipe-lint: allow adjacent-bools\n-- more",
+        ] {
+            let src = format!(
+                "module Main exposing (render)\n\n{block}\nrender : Bool -> Bool -> String\nrender a b =\n    \"x\"\n"
+            );
+            let mut i = Interner::new();
+            let parsed_module = parse_module(&src, &mut i);
+            assert!(parsed_module.is_ok(), "fixture parses: {parsed_module:?}");
+            let Ok(module) = parsed_module else { return };
+            let parsed = module
+                .values
+                .first()
+                .and_then(|v| v.value.doc.as_ref())
+                .map(|d| d.body.clone());
+            let leading = block_above(&src, "render :")
+                .and_then(|b| b.doc)
+                .and_then(|d| src.get(d.lo as usize..d.hi as usize))
+                .and_then(|t| t.strip_prefix("{-|"))
+                .and_then(|t| t.strip_suffix("-}"))
+                .map(|t| t.trim().to_owned());
+            assert!(parsed.is_some(), "parser attached no doc: {src:?}");
+            assert_eq!(parsed, leading, "{src:?}");
+        }
     }
 
     /// A `"""` string refused for its shape is one closed region through its

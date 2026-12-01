@@ -1,6 +1,14 @@
 module Main exposing (connect)
 
+import Ipe.Net as Net
+import Ipe.Result exposing (Result(..))
+
 
 connect : String -> Int -> String
 connect host port =
-    host
+    case Net.fromInt port of
+        Ok _ ->
+            host
+
+        Err _ ->
+            host

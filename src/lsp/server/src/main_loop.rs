@@ -1500,6 +1500,8 @@ struct Demanded {
     entry_uri: Option<Url>,
     /// Each user module's text, copied out only when the lint pass runs.
     user_texts: BTreeMap<Vec<String>, String>,
+    /// The project resolver's answers for each module of `user_texts` it resolved.
+    resolutions: BTreeMap<Vec<String>, ipe_lint::Resolution>,
 }
 
 /// Worker stage that demands the database and maps its diagnostics to URIs.
@@ -1565,11 +1567,17 @@ fn demand_stage(
     } else {
         BTreeMap::new()
     };
+    let resolutions = if user_texts.is_empty() {
+        BTreeMap::new()
+    } else {
+        diagnostics::lint_resolutions(&db, root, entry_file, &user_texts)
+    };
     drop(db);
     Demanded {
         per_uri,
         entry_uri,
         user_texts,
+        resolutions,
     }
 }
 
@@ -1596,6 +1604,7 @@ fn lint_stage<P: ipe_lint::CancelProbe>(
         mut per_uri,
         entry_uri,
         user_texts,
+        resolutions,
     } = demanded;
     // A superseded worker skips the whole lint pass; the newer worker owns the
     // next publish.
@@ -1616,7 +1625,8 @@ fn lint_stage<P: ipe_lint::CancelProbe>(
     // The probe is polled again between modules, rules and findings: a worker
     // superseded mid-pass stops within one rule, so the main loop's join never
     // waits out a whole lint pass.
-    let per_module = diagnostics::collect_lint(&user_texts, lint_config, encoding, probe)?;
+    let per_module =
+        diagnostics::collect_lint(&user_texts, &resolutions, lint_config, encoding, probe)?;
     for (module, lints) in per_module {
         if let Some(uri) = uri_of.get(&module) {
             per_uri.entry(uri.clone()).or_default().extend(lints);
@@ -3812,6 +3822,35 @@ mod tests {
             lint,
         );
         (demanded, uri_of)
+    }
+
+    /// The demand stage resolves the modules it hands the lint stage, each over
+    /// the very text it hands it, and resolves nothing when no lint runs.
+    #[test]
+    fn the_demand_stage_hands_the_lint_stage_its_projection() {
+        let state = synced_two_module_state("/lsp-lint-projection-test");
+        let lint = super::LintPass::Run(ipe_lint::LintConfig::default());
+        let (demanded, _) = demanded_of(&state, &lint);
+        let lib = vec!["Lib".to_owned()];
+        assert!(
+            demanded.resolutions.contains_key(&lib),
+            "the import-free `Lib` resolves: {:?}",
+            demanded.resolutions.keys()
+        );
+        for (module, resolution) in &demanded.resolutions {
+            assert!(
+                demanded
+                    .user_texts
+                    .get(module)
+                    .is_some_and(|text| resolution.names_for(text).is_some()),
+                "{module:?} must carry the resolver's answers over its own text"
+            );
+        }
+        let (skipped, _) = demanded_of(&state, &super::LintPass::Skipped);
+        assert!(
+            skipped.resolutions.is_empty(),
+            "no lint pass, no resolution"
+        );
     }
 
     /// A sync with no paired recompute leaves the current worker's lint stage

@@ -51,7 +51,7 @@ pub struct RuleInfo {
 pub const RULES: &[RuleInfo] = &[
     RuleInfo {
         name: "prim-param",
-        summary: "an exported signature takes a bare primitive where a domain newtype fits",
+        summary: "an exported signature takes a bare primitive where a stdlib entry function parses it inside",
         default_severity: Severity::Warn,
         fixability: Fixability::NotFixable(
             "the remedy changes an exported signature, its definition, and every caller, which must then handle a fallible parse — a design decision only the author can make",

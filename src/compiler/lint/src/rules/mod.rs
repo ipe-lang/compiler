@@ -44,7 +44,7 @@ mod no_redundant_cons;
 mod no_silent_outline_none;
 mod no_simple_let_body;
 mod prefer_pipeline;
-mod prim_param;
+pub mod prim_param;
 mod simplify_cons_append;
 mod simplify_double_not;
 mod simplify_map_identity;
@@ -63,10 +63,11 @@ use ipe_syntax::{Expr, Expr_, Module, TypeAnnotation, Value};
 
 use crate::cancel::CancelProbe;
 use crate::finding::{Finding, Fix};
+use crate::resolved::{Resolution, ResolvedNames};
 
 /// The read-only context every rule shares for one module: its path, its source
-/// text (for span-based `--fix` slicing), the interner that parsed it, and the
-/// parsed AST.
+/// text (for span-based `--fix` slicing), the interner that parsed it, the
+/// parsed AST, and the project resolver's answers for it.
 pub struct Ctx<'a> {
     /// The owning module's dotted path segments.
     pub module: &'a [String],
@@ -76,9 +77,18 @@ pub struct Ctx<'a> {
     pub interner: &'a Interner,
     /// The parsed module AST.
     pub ast: &'a Module,
+    /// The project resolver's answers for this module, when it has them.
+    pub resolution: &'a Resolution,
 }
 
 impl Ctx<'_> {
+    /// The resolver's answers when they were taken from this module's exact source.
+    ///
+    /// `None` for an unresolved module and for a projection of other text.
+    pub fn resolved(&self) -> Option<&ResolvedNames> {
+        self.resolution.names_for(self.source)
+    }
+
     /// Resolve a [`Symbol`] to its interned text, or `""` when unresolvable
     /// (never expected for a parser-produced symbol).
     pub fn text(&self, sym: Symbol) -> &str {

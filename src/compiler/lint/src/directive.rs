@@ -14,8 +14,6 @@
 
 use crate::registry;
 
-/// The word that opens a directive comment body.
-const KEYWORD: &str = "ipe-lint:";
 /// The only verb a directive takes.
 const VERB: &str = "allow";
 /// The list that suppresses every rule.
@@ -124,11 +122,11 @@ impl DirectiveError {
 /// Parse one line-comment body, the text after its `--`.
 ///
 /// `None` when the body does not start with `ipe-lint:`: the comment is prose.
+/// That test is [`ipe_parse::lint_directive_body`], the one the doc extractor
+/// also asks, so a comment is a directive to both or to neither.
 #[must_use]
 pub fn parse(comment_body: &str) -> Option<Result<LintDirective, DirectiveError>> {
-    let after_keyword = comment_body
-        .trim_start_matches(is_space)
-        .strip_prefix(KEYWORD)?;
+    let after_keyword = ipe_parse::lint_directive_body(comment_body)?;
     Some(parse_allow(
         after_keyword.trim_end_matches(is_trailing_space),
     ))

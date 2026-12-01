@@ -202,6 +202,7 @@ mod tests {
         SourceModule {
             module: vec!["Main".to_owned()],
             source: source.to_owned(),
+            resolution: crate::Resolution::Unresolved,
         }
     }
 

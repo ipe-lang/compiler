@@ -1009,6 +1009,10 @@ error[IPE-E0011]: {arg} names no module of this project: a file argument must li
 
 error[IPE-E0012]: `{arg}` is a file; `ipe {verb}` takes a project directory. Pass the directory instead: `ipe {verb} {parent}`
 
+## project-tests-module-shadowed
+
+error[IPE-E0015]: {test_file} has the module path of {src_file}, so the test program could read only one of them; rename the `tests/` module
+
 ## cli-device-named-module
 
 {path}: module segment `{segment}` is a reserved Windows device name, so this file cannot be the same module on every platform — rename it

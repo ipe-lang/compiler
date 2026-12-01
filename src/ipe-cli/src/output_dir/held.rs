@@ -2135,6 +2135,7 @@ pub fn read_miss(err: &CliError) -> ReadMiss {
         | CliError::SymlinkInSource { .. }
         | CliError::FileOutsideRoot { .. }
         | CliError::DirectoryExpected { .. }
+        | CliError::TestsModuleShadowed { .. }
         | CliError::OutputRefused(..)
         | CliError::DiscoveryLimitReached { .. }
         | CliError::TrustRefused(..)
