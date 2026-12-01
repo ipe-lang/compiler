@@ -252,7 +252,7 @@ mod tests {
     use ipe_db::{IpeDatabase, ModuleOrigin, SourceFile};
     use lsp_types::{Position, Range};
 
-    use super::{legend, semantic_tokens_full, semantic_tokens_range};
+    use super::{TT_NUMBER, legend, semantic_tokens_full, semantic_tokens_range};
     use crate::offset::PositionEncoding;
 
     fn file(db: &IpeDatabase, path: &[&str], text: &str) -> SourceFile {
