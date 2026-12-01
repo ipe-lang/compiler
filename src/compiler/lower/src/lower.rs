@@ -15177,9 +15177,7 @@ impl<'a> Lowerer<'a> {
                 }
                 Ok(IrType::Fun(out, Box::new(Self::map_ir_generics(*ret, f)?)))
             }
-            IrType::Decoder(inner) => {
-                Ok(IrType::Decoder(Box::new(Self::map_ir_generics(*inner, f)?)))
-            }
+            IrType::Decoder(inner) => Ok(IrType::decoder(Self::map_ir_generics(*inner, f)?)),
             IrType::Cmd(inner) => Ok(IrType::Cmd(Box::new(Self::map_ir_generics(*inner, f)?))),
             IrType::Sub(inner) => Ok(IrType::Sub(Box::new(Self::map_ir_generics(*inner, f)?))),
             IrType::Enum { home, name, args } => {
@@ -20667,7 +20665,7 @@ impl<'a> Lowerer<'a> {
                         generics,
                         at,
                     )?;
-                    Ok(IrType::Decoder(Box::new(inner)))
+                    Ok(IrType::decoder(inner))
                 }
                 // `Db` — opaque connection pool handle.
                 "Db" => Ok(IrType::Db),
@@ -22758,7 +22756,7 @@ impl<'a> Lowerer<'a> {
                         })?,
                         span,
                     )?;
-                    Ok(IrType::Decoder(Box::new(inner)))
+                    Ok(IrType::decoder(inner))
                 }
                 // `Db` — the opaque connection pool handle.
                 // Zero type arguments; maps to `ipe_runtime::Db`.
@@ -23470,7 +23468,7 @@ impl<'a> Lowerer<'a> {
                             })?,
                             span,
                         )?;
-                        Ok(IrType::Decoder(Box::new(inner)))
+                        Ok(IrType::decoder(inner))
                     }
                     // All other compound constructors (user enum types with
                     // type args, opaque types, etc.) delegate to the strict
@@ -23483,104 +23481,6 @@ impl<'a> Lowerer<'a> {
             // opaque types, etc.), delegate to the strict helper.
             _ => self.ir_type_from_ty(t, span),
         }
-    }
-
-    // (`f7_succeed_curried`): render the `next_decoder` argument type
-    /// (or the return type) of a `JsonDec.Pipeline` / `Db.Decode` curried-
-    /// combinator kernel (`JsonDecPRequired` / `JsonDecPOptional` /
-    /// `JsonDecPRequiredAt` / `DbDecRequired` / `DbDecOptional`) as
-    /// `Decoder<FnOnceChain>` instead of the flattened `Decoder<Fun>`
-    /// [`Self::ir_type_from_ty_json`] would produce.
-    ///
-    /// These five kernels' hand-written Rust signatures deliberately require
-    /// a curried chain of ONE-SHOT closures — `Box<dyn FnOnce(T) -> F>`,
-    /// where `F` may itself be another such box — matching exactly what the
-    /// `curryN` runtime helpers construct. The GENERIC `Ty::Fun` → `IrType`
-    /// path ([`Self::ir_type_from_ty_json`] / [`Self::ir_type_from_ty`])
-    /// always FLATTENS a curried arrow chain into one multi-parameter
-    /// `IrType::Fun`, which the backend renders as a re-callable
-    /// `Box<dyn Fn(T0, T1, ...) -> R>` — the right shape for an ordinary
-    /// first-class Ipê function value, but the WRONG shape here: it does
-    /// not satisfy `decode_pipeline_required`'s (etc.) `Box<dyn FnOnce>`
-    /// parameter, an E0308 cargo-fail invisible to `ipe` because eta-lambda
-    /// parameter/return types are ANNOTATED (Rust cannot infer a boxed
-    /// trait-object closure's signature from later use), unlike a fully-
-    /// applied direct call to the same kernel (whose argument type Rust
-    /// infers from the argument expression itself — already correct, since
-    /// `decode_succeed(curryN(...))` already produces a real `FnOnce` chain).
-    ///
-    /// Every other `Decoder`-wrapping type position in the compiler keeps
-    /// the ordinary, flattened `Fun` shape; [`Self::eta_param_type`] (with
-    /// [`Self::eta_expand_partial`]'s return type) is the caller, gated to
-    /// exactly the missing-arg slot (and return type) of these five kernels.
-    ///
-    /// Falls back to [`Self::ir_type_from_ty_json`] unchanged when `t` is
-    /// not `Decoder _` at all (defensive — should not occur for these
-    /// kernels' well-typed HM signatures, but never panics on the
-    /// unexpected shape).
-    fn ir_type_from_ty_pipeline_decoder(&self, t: &Ty, span: Span) -> DResult<IrType> {
-        let Ty::Con { name, args, .. } = t else {
-            return self.ir_type_from_ty_json(t, span);
-        };
-        if args.len() != 1 || self.resolve(*name)? != "Decoder" {
-            return self.ir_type_from_ty_json(t, span);
-        }
-        let inner = args.first().ok_or_else(|| {
-            bug(
-                "ipe_lower::ir_type_from_ty_pipeline_decoder",
-                "Decoder applied without its element type",
-            )
-        })?;
-        // Peel EVERY leading arrow of the decoder's payload type — not the
-        // ordinary single-level flattening — so a multi-stage pipeline
-        // (`Decoder (String -> Int -> String)`, mid-pipeline) curries one
-        // FnOnce level per remaining arg, terminating at the first
-        // non-function type.
-        let mut params = Vec::new();
-        let mut cur = inner;
-        while let Ty::Fun(arg, rest) = cur {
-            params.push(self.ir_type_from_ty_json(arg, span)?);
-            cur = rest.as_ref();
-        }
-        let ret = self.ir_type_from_ty_json(cur, span)?;
-        if params.is_empty() {
-            // The decoder's payload was not itself a function (the
-            // pipeline's terminal step) — identical to the ordinary
-            // Decoder rendering.
-            Ok(IrType::Decoder(Box::new(ret)))
-        } else {
-            Ok(IrType::Decoder(Box::new(IrType::FnOnceChain(
-                params,
-                Box::new(ret),
-            ))))
-        }
-    }
-
-    // (`f7_succeed_curried`; follow-up `f11_pipeline_custom_curried`):
-    /// does `resolved` name one of the SIX `JsonDec.Pipeline` / `Db.Decode`
-    /// curried-combinator kernels whose LAST parameter (`next_decoder` /
-    /// `ctor_dec`) needs the [`Self::ir_type_from_ty_pipeline_decoder`]
-    /// treatment rather than the ordinary flattened `Fun` rendering?
-    ///
-    /// Audited exhaustively against every `Decoder<E, Box<dyn FnOnce(_) -> _>>`-
-    /// shaped kernel parameter in `src/runtime/rust/src/{json,db}.rs`
-    /// (`decode_pipeline_required` / `_optional` / `_required_at` / `_custom`
-    /// in `json.rs`; `db_decode_required` / `_optional` in `db.rs`) — these six
-    /// are the complete set. `json.rs::decode_and_map` (the helper the two
-    /// `db_decode_*` kernels delegate to) has the same shape but is not itself
-    /// exposed as a Ipê kernel, so it needs no gate entry.
-    const fn is_pipeline_next_decoder_kernel(resolved: &Callee) -> bool {
-        matches!(
-            resolved,
-            Callee::Kernel(
-                KernelFn::JsonDecPRequired
-                    | KernelFn::JsonDecPOptional
-                    | KernelFn::JsonDecPRequiredAt
-                    | KernelFn::JsonDecPCustom
-                    | KernelFn::DbDecRequired
-                    | KernelFn::DbDecOptional
-            )
-        )
     }
 
     /// Element-capability soundness gate: reject a `List`/`Dict`/`Set` kernel
@@ -26225,75 +26125,6 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Re-type a decode-combinator mapper lambda's function-typed
-    /// parameter from the SHARED-callback [`IrType::Fun`] shape to the OWNED,
-    /// Send-only [`IrType::FnOnceChain`] shape when that parameter IS a decoder
-    /// payload that happens to be a function.
-    ///
-    /// A `Decoder (a -> b)` payload is represented at runtime as an owned,
-    /// linear curry chain — `Box<dyn FnOnce(a) -> b + Send>` (what `curryN`
-    /// builds and `decode_succeed`'s `A` is inferred to), never the re-callable
-    /// `Box<dyn Fn(a) -> b + Send + Sync>`. `render_type` already renders that
-    /// shape at the `Decoder<Fun>` TYPE position (the producer side —
-    /// `emit_types::render_type`'s `Decoder(Fun)` arm). But when the payload
-    /// flows OUT of the decoder into a mapper's parameter — `JsonDec.map (\f ->
-    /// f x) d`, `map2 (\g h -> …) da db`, `andThen (\f -> …) d` — that
-    /// parameter's inferred type is a bare `Ty::Fun`, so [`Self::lower_lambda`]
-    /// stamps it as [`IrType::Fun`], which `render_type` emits as the SHARED
-    /// `Box<dyn Fn + Send + Sync>`. The producer supplies `FnOnce + Send`; the
-    /// consumer expects `Fn + Send + Sync` → wrong trait (`Fn` vs `FnOnce`) AND
-    /// an unsatisfiable `+ Sync` → ipe-0-then-cargo-fail (E0308 / E0277).
-    ///
-    /// In every `map` / `map2` / `map3` / `map4` / `andThen` combinator the
-    /// mapper's PARAMETERS are exactly the decoded payload value(s), so any
-    /// parameter whose IR type is a function type is, by construction, a decoder
-    /// payload and must carry the owned `FnOnceChain` shape to match the
-    /// producer. This is the same owned-fn-value-vs-shared-callback
-    /// classification as the type-position render, applied at the lambda-PARAM emission site rather
-    /// than the `Decoder<T>` type site — closing the whole class, not the one
-    /// failing program.
-    ///
-    /// The mapper is always the FIRST argument in these combinators (canon arg
-    /// order `[fn, decoders…]`). Only single-parameter payloads are retyped: a
-    /// `FnOnceChain` is a NESTED curry chain (`Box<FnOnce(a) -> Box<FnOnce(b) ->
-    /// r>>`), which a body applying the value with all args at once (`(f)(a,
-    /// b)`, `emit_apply`'s flat call) would not match; a multi-parameter payload
-    /// therefore stays untouched (a distinct, rarer surface) rather than being
-    /// silently mis-lowered.
-    fn retype_decoder_payload_mapper(resolved: &Callee, lowered_args: &mut [Expr]) {
-        if !matches!(
-            resolved,
-            Callee::Kernel(
-                KernelFn::JsonDecMap
-                    | KernelFn::JsonDecMap2
-                    | KernelFn::JsonDecMap3
-                    | KernelFn::JsonDecMap4
-                    | KernelFn::JsonDecAndThen
-                    | KernelFn::DbDecMap
-                    | KernelFn::DbDecMap2
-                    | KernelFn::DbDecMap3
-                    | KernelFn::DbDecMap4
-                    | KernelFn::DbDecAndThen
-                    // Ipe.Config shares the decoder carrier + `decode_map` /
-                    // `decode_and_then` runtime fns, so its single-parameter
-                    // payload mappers need the same `Fun` → `FnOnceChain` retype.
-                    | KernelFn::ConfigMap
-                    | KernelFn::ConfigAndThen
-            )
-        ) {
-            return;
-        }
-        if let Some(Expr::Lambda { params, .. }) = lowered_args.first_mut() {
-            for (_, ty) in params.iter_mut() {
-                if let IrType::Fun(fn_params, ret) = ty
-                    && fn_params.len() == 1
-                {
-                    *ty = IrType::FnOnceChain(fn_params.clone(), ret.clone());
-                }
-            }
-        }
-    }
-
     /// Align every mapper argument of a higher-order kernel with the carrier of
     /// the STORED element it binds: the single choke point every route by which
     /// a kernel receives a mapper passes through — a saturated, partial, or
@@ -26824,7 +26655,6 @@ impl<'a> Lowerer<'a> {
                         // an exit-0-then-cargo-fail SEAL breach).
                         let mut lowered_args = lowered_args;
                         Self::retype_result_map_error_handler(&resolved, &mut lowered_args);
-                        Self::retype_decoder_payload_mapper(&resolved, &mut lowered_args);
                         // Close the same frontier at a `Dict.singleton`/`insert`
                         // whose function VALUE argument is stored on the `Arc`
                         // carrier (see method doc).
@@ -27297,7 +27127,7 @@ impl<'a> Lowerer<'a> {
         let carried: Vec<Carried> = (0..arity)
             .map(|slot| {
                 canon_args.get(slot).map_or_else(
-                    || Carried::typed(self.eta_slot_type(resolved, callee.span, slot, arity)),
+                    || Carried::typed(self.eta_slot_type(callee.span, slot, arity)),
                     |arg| self.carried(arg),
                 )
             })
@@ -27730,7 +27560,6 @@ impl<'a> Lowerer<'a> {
             return true;
         }
         let arity = usize::from(kernel.decl().arity);
-        let resolved = Callee::Kernel(kernel);
         (0..outer_len).any(|j| {
             let slot = offset.saturating_add(j);
             match kernel.fn_slot_carrier(slot) {
@@ -27741,7 +27570,7 @@ impl<'a> Lowerer<'a> {
                 None => {
                     let found = carried(j);
                     found.emitted().is_some_and(|emitted| {
-                        self.eta_slot_type(&resolved, head.span, slot, arity)
+                        self.eta_slot_type(head.span, slot, arity)
                             .is_some_and(|binder| !carriers_agree(emitted, &binder))
                     })
                 }
@@ -28289,7 +28118,6 @@ impl<'a> Lowerer<'a> {
     /// `supplied..arity` of a partially-applied callee.
     fn eta_missing_params(
         &self,
-        resolved: &Callee,
         arg_tys: &[&Ty],
         supplied: usize,
         arity: usize,
@@ -28301,19 +28129,13 @@ impl<'a> Lowerer<'a> {
             // eta cursor; `advance_eta` below reserves the whole block so a
             // subsequently-lowered nested eta-lambda never reuses these names.
             let sym = self.eta_sym(offset)?;
-            let ir = self.eta_param_type(
-                resolved,
-                arg_ty,
-                supplied.saturating_add(offset),
-                arity,
-                call_span,
-            )?;
+            let ir = self.eta_param_type(arg_ty, call_span)?;
             params.push((sym, ir));
         }
         Ok(params)
     }
 
-    /// The IR type of the eta binder for argument slot `slot`, of solved type `arg_ty`, of a partial application of `resolved`.
+    /// The IR type of the eta binder of solved type `arg_ty` for a missing argument slot of a partial application.
     ///
     /// The one source of an eta binder's annotation: the partial's own
     /// binders ([`Self::eta_missing_params`]) and the carrier plan of the
@@ -28326,35 +28148,16 @@ impl<'a> Lowerer<'a> {
     /// IPE-L0102. The binder is only forwarded verbatim to the full kernel
     /// call; its concrete Rust type is unified by the compiler from the call
     /// site, so `JsonVal` is a sound stand-in for any unconstrained `Ty::Var`.
-    /// The `next_decoder` slot (the last argument) of the five
-    /// `JsonDec.Pipeline` / `Db.Decode` curried-combinator kernels instead
-    /// takes the curried `FnOnce`-chain shape
-    /// ([`Self::ir_type_from_ty_pipeline_decoder`]).
-    fn eta_param_type(
-        &self,
-        resolved: &Callee,
-        arg_ty: &Ty,
-        slot: usize,
-        arity: usize,
-        span: Span,
-    ) -> DResult<IrType> {
-        if Self::is_pipeline_next_decoder_kernel(resolved) && slot.saturating_add(1) == arity {
-            self.ir_type_from_ty_pipeline_decoder(arg_ty, span)
-        } else {
-            self.ir_type_from_ty_json(arg_ty, span)
-        }
+    /// A `Decoder` slot carries its function payload as the curried
+    /// `FnOnce` chain [`IrType::decoder`] builds.
+    fn eta_param_type(&self, arg_ty: &Ty, span: Span) -> DResult<IrType> {
+        self.ir_type_from_ty_json(arg_ty, span)
     }
 
-    /// The eta binder type of argument slot `slot` of a partial application of `resolved`, whose `arity`-arrow callee is at `callee_span`.
+    /// The eta binder type of argument slot `slot` of a partial application whose `arity`-arrow callee is at `callee_span`.
     ///
     /// `None` when the callee's solved type or the slot type does not lower.
-    fn eta_slot_type(
-        &self,
-        resolved: &Callee,
-        callee_span: Span,
-        slot: usize,
-        arity: usize,
-    ) -> Option<IrType> {
+    fn eta_slot_type(&self, callee_span: Span, slot: usize, arity: usize) -> Option<IrType> {
         let (arg_tys, _) = self
             .callee_arrow(
                 callee_span,
@@ -28366,8 +28169,7 @@ impl<'a> Lowerer<'a> {
                 ),
             )
             .ok()?;
-        self.eta_param_type(resolved, arg_tys.get(slot)?, slot, arity, callee_span)
-            .ok()
+        self.eta_param_type(arg_tys.get(slot)?, callee_span).ok()
     }
 
     /// Eta-expand a partial application `f a0 … a_{k-1}` (with `k < arity`) into a
@@ -28505,8 +28307,7 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
-        let mut params =
-            self.eta_missing_params(&resolved, &arg_tys, supplied, arity, call_span)?;
+        let mut params = self.eta_missing_params(&arg_tys, supplied, arity, call_span)?;
         call_args.extend(params.iter().map(|&(sym, _)| Expr::Var(sym)));
         self.advance_eta(arity.saturating_sub(supplied));
         let (pad, ret_ty) =
@@ -28546,21 +28347,7 @@ impl<'a> Lowerer<'a> {
         // `ir_type_from_ty_json` maps the free `Ty::Var` to `IrType::Json`
         // instead — a sound stand-in since the eta-lambda's return slot is
         // type-unified by the kernel signature at the call site.
-        //
-        // the SAME five pipeline kernels also need this treatment on
-        // the wrapper's OWN return type (`Decoder b`) whenever the pipeline
-        // has more `required`/`optional` stages after this one — `b` is
-        // then itself a function type, and this wrapper's return value
-        // becomes the NEXT stage's `next_decoder` argument, so it must
-        // already carry the curried `FnOnce`-chain shape (a terminal `b`
-        // that is not a function degrades to the identical `Decoder<ret>`
-        // either helper would produce — see the empty-`params` branch of
-        // `ir_type_from_ty_pipeline_decoder`).
-        let ret = if Self::is_pipeline_next_decoder_kernel(&resolved) {
-            self.ir_type_from_ty_pipeline_decoder(ret_ty, call_span)?
-        } else {
-            self.ir_type_from_ty_json(ret_ty, call_span)?
-        };
+        let ret = self.ir_type_from_ty_json(ret_ty, call_span)?;
         let call = Expr::Call {
             callee: resolved,
             args: call_args,
