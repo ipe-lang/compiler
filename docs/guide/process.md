@@ -7,7 +7,7 @@ design choice removes command injection from the surface entirely.
 
 ## The mental model
 
-Three knots.
+Four knots.
 
 - **No shell, ever — arguments are literal.** `Process.run cmd argv` executes
   `cmd` with `argv` as separate `argv` entries; there is no `sh -c`, no
@@ -20,8 +20,13 @@ Three knots.
   failure. `Process.runWith` is the richer form: it captures `exitCode`, `stdout`,
   and `stderr` independently, supports a per-child working directory and
   environment overrides, and treats a non-zero exit as a *normal* result carried in
-  `exitCode` — only a spawn failure fails the Task. Reach for `runWith` when a
-  non-zero exit is expected and you want to inspect it.
+  `exitCode` — only a spawn failure, or output that is not UTF-8 (below), fails
+  the Task. Reach for `runWith` when a non-zero exit is expected and you want to
+  inspect it.
+- **Output is exact text or a `Decode` error.** Every captured stream must be
+  UTF-8: one that is not fails the Task with a `Decode` error naming the stream
+  and the offset of the first invalid byte, before the exit status is looked at.
+  No byte is ever replaced or dropped to make the output fit a `String`.
 - **It is a server-only, capability-tagged effect.** Running a child process is
   default-denied in a `web client` build (a browser bundle has no process surface),
   and a program that spawns one is tagged with the `subprocess` capability so a

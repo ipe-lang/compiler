@@ -2313,10 +2313,6 @@ static CASEFOLD: &[(char, &str)] = &[
 
 #[cfg(feature = "http_client")]
 pub(crate) use foreign::Utf8Stream;
-#[cfg(any(
-    feature = "http_client",
-    all(target_arch = "wasm32", feature = "wasm-client")
-))]
 pub(crate) use foreign::{ForeignText, NotUtf8, foreign_text};
 
 /// Strict UTF-8 decoding of foreign bytes into Ipê `String` text.
@@ -2325,10 +2321,6 @@ pub(crate) use foreign::{ForeignText, NotUtf8, foreign_text};
 /// through [`foreign_text`] or [`Utf8Stream`]; a buffer that is not UTF-8 is
 /// refused as `Decode`, never rewritten. The refusal names the source and the
 /// offset of the first invalid byte, never the bytes themselves.
-#[cfg(any(
-    feature = "http_client",
-    all(target_arch = "wasm32", feature = "wasm-client")
-))]
 mod foreign {
     use crate::error::FromDecodeFailure;
 
@@ -2336,19 +2328,41 @@ mod foreign {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum ForeignText {
         /// A buffered HTTP client response body.
+        #[cfg(any(
+            feature = "http_client",
+            all(target_arch = "wasm32", feature = "wasm-client")
+        ))]
         ResponseBody,
         /// A streamed HTTP client response body.
         #[cfg(feature = "http_client")]
         ResponseStream,
+        /// A child process's stdout and stderr captured together.
+        CombinedOutput,
+        /// A child process's stdout captured alone.
+        Stdout,
+        /// A child process's stderr captured alone.
+        Stderr,
+        /// A child process's pseudo-terminal output.
+        #[cfg(unix)]
+        PtyOutput,
     }
 
     impl ForeignText {
         /// The refused text's name in the refusal message.
         const fn label(self) -> &'static str {
             match self {
+                #[cfg(any(
+                    feature = "http_client",
+                    all(target_arch = "wasm32", feature = "wasm-client")
+                ))]
                 Self::ResponseBody => "http: response body",
                 #[cfg(feature = "http_client")]
                 Self::ResponseStream => "http stream: response body",
+                Self::CombinedOutput => "process: output",
+                Self::Stdout => "process: stdout",
+                Self::Stderr => "process: stderr",
+                #[cfg(unix)]
+                Self::PtyOutput => "process: pty output",
             }
         }
     }
@@ -2489,6 +2503,7 @@ mod foreign {
         use super::*;
         use crate::error::{IpeError, IpeErrorKind};
 
+        #[cfg(feature = "http_client")]
         #[test]
         fn foreign_text_refuses_invalid_with_offset_only() {
             let refused = foreign_text(ForeignText::ResponseBody, vec![0x61, 0xFF]);
@@ -2512,12 +2527,35 @@ mod foreign {
             }
         }
 
+        #[cfg(feature = "http_client")]
         #[test]
         fn foreign_text_keeps_valid_text_exact() {
             assert_eq!(
                 foreign_text(ForeignText::ResponseBody, "aé€😀".as_bytes().to_vec()),
                 Ok("aé€😀".to_owned())
             );
+        }
+
+        #[test]
+        fn process_refusal_names_the_stream_and_offset_only() {
+            let sources = [
+                (ForeignText::CombinedOutput, "output"),
+                (ForeignText::Stdout, "stdout"),
+                (ForeignText::Stderr, "stderr"),
+                #[cfg(unix)]
+                (ForeignText::PtyOutput, "pty output"),
+            ];
+            for (source, word) in sources {
+                let refused = foreign_text(source, vec![b'o', b'k', 0xFF]);
+                assert_eq!(refused, Err(NotUtf8 { source, at: 2 }));
+                let Err(refusal) = refused else { return };
+                let IpeError::Error(kind, info) = refusal.into_error::<IpeError>();
+                assert_eq!(kind, IpeErrorKind::Decode);
+                assert_eq!(
+                    info.message,
+                    format!("process: {word} is not UTF-8 text (invalid byte at offset 2)")
+                );
+            }
         }
 
         /// Feeds `chunks` through one stream: each push's text, then the end.

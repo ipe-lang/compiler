@@ -69,10 +69,6 @@ const LOSSY_TEXT_SITES: &[(&str, usize)] = &[
     ("src/csv.rs", 1),
     // A request body and a WebSocket binary frame.
     ("src/server.rs", 2),
-    // Subprocess output.
-    ("src/system.rs", 4),
-    // Terminal input bytes.
-    ("src/tui/key.rs", 1),
 ];
 
 /// The lenient query readers that are methods, matched by name.
