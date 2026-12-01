@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 
 use ipe_canon::ast as canon;
 use ipe_diagnostics::{
-    Code, DResult, Diagnostic, Feature, IPE_L0101, IPE_L0102, IPE_L0107, IPE_L0108, IPE_L0117,
-    IPE_L0119, IPE_L0136, IPE_L0154, Located, LowerError, ModelLeaf, Span,
+    Code, DResult, Diagnostic, Feature, IPE_L0101, IPE_L0102, IPE_L0107, IPE_L0108, IPE_L0114,
+    IPE_L0117, IPE_L0119, IPE_L0136, IPE_L0154, Located, LowerError, ModelLeaf, Span,
 };
 use ipe_intern::{Interner, Symbol};
 use ipe_ir::{BoundSet, Callee, Expr, FuncId, IrType, KernelFn};
@@ -2889,5 +2889,239 @@ fn non_entry_main_reports_main_span() -> DResult<()> {
     );
     let code = res.as_ref().err().map(Diagnostic::code);
     assert_eq!(code, Some(IPE_L0136), "the refusal is IPE-L0136");
+    Ok(())
+}
+
+/// A nullary or applied built-in type constructor as a solved type.
+fn ty_con(name: &str, args: Vec<Ty>, i: &mut Interner) -> DResult<Ty> {
+    Ok(Ty::Con {
+        module: Vec::new(),
+        name: i.intern(name)?,
+        args,
+    })
+}
+
+/// `Decoder payload` as a solved type.
+fn ty_decoder(payload: Ty, i: &mut Interner) -> DResult<Ty> {
+    ty_con("Decoder", vec![payload], i)
+}
+
+/// The function payload every decoder release case decodes: `Int -> String`.
+fn decoded_fn(i: &mut Interner) -> DResult<Ty> {
+    Ok(arrow(ty_int(i)?, ty_con("String", Vec::new(), i)?))
+}
+
+/// Lower a bare `<module>.<name>` reference solved at `solved` and assert IPE-L0114 `DecoderFunctionPayload` at it.
+#[track_caller]
+fn assert_decoder_release_refused(module: &str, name: &str, solved: Ty, i: &mut Interner) {
+    let lowered = lower_bare_kernel(module, name, solved, i);
+    assert!(lowered.is_ok(), "the fixture must intern: {lowered:?}");
+    if let Ok((res, span)) = lowered {
+        assert_unsupported(res, Feature::DecoderFunctionPayload, IPE_L0114, span);
+    }
+}
+
+/// Whether `res` is the decoder-function-payload refusal.
+const fn is_decoder_release(res: &DResult<ipe_ir::Program>) -> bool {
+    matches!(
+        res,
+        Err(Diagnostic::Lower {
+            msg: LowerError::Unsupported(Feature::DecoderFunctionPayload),
+            ..
+        })
+    )
+}
+
+/// Running a function decoder (`Config.decodeJson s (succeed f)`) releases the function into the `Result`.
+#[test]
+fn decode_json_of_a_function_decoder_is_refused() -> DResult<()> {
+    let mut i = Interner::new();
+    let f = decoded_fn(&mut i)?;
+    let string = ty_con("String", Vec::new(), &mut i)?;
+    let error = ty_con("Error", Vec::new(), &mut i)?;
+    let solved = arrow(
+        string,
+        arrow(
+            ty_decoder(f.clone(), &mut i)?,
+            ty_con("Result", vec![error, f], &mut i)?,
+        ),
+    );
+    assert_decoder_release_refused("Config", "decodeJson", solved, &mut i);
+    Ok(())
+}
+
+/// `Config.list` of a function decoder releases each function into a `List` (the G30 shape).
+#[test]
+fn list_of_a_function_decoder_is_refused() -> DResult<()> {
+    let mut i = Interner::new();
+    let f = decoded_fn(&mut i)?;
+    let list_f = ty_list(f.clone(), &mut i)?;
+    let solved = arrow(ty_decoder(f, &mut i)?, ty_decoder(list_f, &mut i)?);
+    assert_decoder_release_refused("Config", "list", solved, &mut i);
+    Ok(())
+}
+
+/// `Config.nullable` of a function decoder releases the function into a `Maybe`.
+#[test]
+fn nullable_function_decoder_is_refused() -> DResult<()> {
+    let mut i = Interner::new();
+    let f = decoded_fn(&mut i)?;
+    let maybe_f = ty_con("Maybe", vec![f.clone()], &mut i)?;
+    let solved = arrow(ty_decoder(f, &mut i)?, ty_decoder(maybe_f, &mut i)?);
+    assert_decoder_release_refused("Config", "nullable", solved, &mut i);
+    Ok(())
+}
+
+/// `Config.keyValuePairs` and `Config.dict` of a function decoder release the functions into a collection.
+#[test]
+fn key_value_pairs_and_dict_of_a_function_decoder_are_refused() -> DResult<()> {
+    let mut i = Interner::new();
+    let f = decoded_fn(&mut i)?;
+    let string = ty_con("String", Vec::new(), &mut i)?;
+    let pairs = ty_list(Ty::Tuple(vec![string.clone(), f.clone()]), &mut i)?;
+    let solved = arrow(ty_decoder(f.clone(), &mut i)?, ty_decoder(pairs, &mut i)?);
+    assert_decoder_release_refused("Config", "keyValuePairs", solved, &mut i);
+    let dict = ty_con("Dict", vec![string, f.clone()], &mut i)?;
+    let solved = arrow(ty_decoder(f, &mut i)?, ty_decoder(dict, &mut i)?);
+    assert_decoder_release_refused("Config", "dict", solved, &mut i);
+    Ok(())
+}
+
+/// `Config.loadFromFile` of a function decoder releases the function into a `Task`.
+#[test]
+fn load_from_file_of_a_function_decoder_is_refused() -> DResult<()> {
+    let mut i = Interner::new();
+    let f = decoded_fn(&mut i)?;
+    let path = ty_con("Path", Vec::new(), &mut i)?;
+    let error = ty_con("Error", Vec::new(), &mut i)?;
+    let solved = arrow(
+        path,
+        arrow(
+            ty_decoder(f.clone(), &mut i)?,
+            ty_con("Task", vec![error, f], &mut i)?,
+        ),
+    );
+    assert_decoder_release_refused("Config", "loadFromFile", solved, &mut i);
+    Ok(())
+}
+
+/// `JsonDec.map` over a function decoder releases the function into the mapper's parameter (vM, vN).
+///
+/// Whether the mapper calls the function once, twice, or is a named function,
+/// the reference is refused before the mapper is lowered.
+#[test]
+fn map_over_a_function_decoder_is_refused() -> DResult<()> {
+    let mut i = Interner::new();
+    let f = decoded_fn(&mut i)?;
+    let int = ty_int(&mut i)?;
+    let solved = arrow(
+        arrow(f.clone(), int.clone()),
+        arrow(ty_decoder(f, &mut i)?, ty_decoder(int, &mut i)?),
+    );
+    assert_decoder_release_refused("JsonDec", "map", solved, &mut i);
+    Ok(())
+}
+
+/// `JsonDec.andThen` over a function decoder releases the function into its callback's parameter (vF).
+#[test]
+fn and_then_over_a_function_decoder_is_refused() -> DResult<()> {
+    let mut i = Interner::new();
+    let f = decoded_fn(&mut i)?;
+    let int = ty_int(&mut i)?;
+    let decoder_int = ty_decoder(int, &mut i)?;
+    let solved = arrow(
+        arrow(f.clone(), decoder_int.clone()),
+        arrow(ty_decoder(f, &mut i)?, decoder_int),
+    );
+    assert_decoder_release_refused("JsonDec", "andThen", solved, &mut i);
+    Ok(())
+}
+
+/// `JsonDecP.required "x" (succeed f)` decodes a field whose value is a function, a parameter of the chain.
+#[test]
+fn pipeline_field_of_a_function_decoder_is_refused() -> DResult<()> {
+    let mut i = Interner::new();
+    let f = decoded_fn(&mut i)?;
+    let string = ty_con("String", Vec::new(), &mut i)?;
+    let int = ty_int(&mut i)?;
+    let solved = arrow(
+        string,
+        arrow(
+            ty_decoder(f.clone(), &mut i)?,
+            arrow(
+                ty_decoder(arrow(f, int.clone()), &mut i)?,
+                ty_decoder(int, &mut i)?,
+            ),
+        ),
+    );
+    assert_decoder_release_refused("JsonDecP", "required", solved, &mut i);
+    Ok(())
+}
+
+/// A hand-rolled pipeline step over `map2` releases the accumulated function into the callback (r1, r2).
+///
+/// `with n d p = <Decode>.map2 (\f x -> f x) p (<Decode>.field n d)` maps
+/// over the pipeline's function decoder `p`; the refusal lands at `map2`, for
+/// `Config` and `Json.Decode` alike.
+#[test]
+fn map2_over_a_function_decoder_is_refused() -> DResult<()> {
+    for module in ["Config", "JsonDec"] {
+        let mut i = Interner::new();
+        let f = decoded_fn(&mut i)?;
+        let int = ty_int(&mut i)?;
+        let string = ty_con("String", Vec::new(), &mut i)?;
+        let solved = arrow(
+            arrow(f.clone(), arrow(int.clone(), string.clone())),
+            arrow(
+                ty_decoder(f, &mut i)?,
+                arrow(ty_decoder(int, &mut i)?, ty_decoder(string, &mut i)?),
+            ),
+        );
+        assert_decoder_release_refused(module, "map2", solved, &mut i);
+    }
+    Ok(())
+}
+
+/// A bare `succeed` reference takes a function into a decoder off the saturated `curryN` entry.
+#[test]
+fn bare_succeed_of_a_function_is_refused() -> DResult<()> {
+    let mut i = Interner::new();
+    let f = decoded_fn(&mut i)?;
+    let solved = arrow(f.clone(), ty_decoder(f, &mut i)?);
+    assert_decoder_release_refused("JsonDec", "succeed", solved, &mut i);
+    Ok(())
+}
+
+/// Plain decoded data passes the release check: the refusal is keyed on a function instance, never on the kernel.
+#[test]
+fn decoder_of_plain_data_is_not_a_release() -> DResult<()> {
+    let mut i = Interner::new();
+    let int = ty_int(&mut i)?;
+    let string = ty_con("String", Vec::new(), &mut i)?;
+    let error = ty_con("Error", Vec::new(), &mut i)?;
+    let decode = arrow(
+        string.clone(),
+        arrow(
+            ty_decoder(int.clone(), &mut i)?,
+            ty_con("Result", vec![error, int.clone()], &mut i)?,
+        ),
+    );
+    let (res, _span) = lower_bare_kernel("Config", "decodeJson", decode, &mut i)?;
+    assert!(
+        !is_decoder_release(&res),
+        "decoding an `Int` releases no function: {res:?}"
+    );
+    let map2 = arrow(
+        arrow(int.clone(), arrow(int.clone(), string.clone())),
+        arrow(
+            ty_decoder(int.clone(), &mut i)?,
+            arrow(ty_decoder(int, &mut i)?, ty_decoder(string, &mut i)?),
+        ),
+    );
+    let (res, _span) = lower_bare_kernel("Config", "map2", map2, &mut i)?;
+    assert!(
+        !is_decoder_release(&res),
+        "a `map2` over plain decoders releases no function: {res:?}"
+    );
     Ok(())
 }

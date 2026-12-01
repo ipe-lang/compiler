@@ -5,5 +5,5 @@ import Ipe.Package exposing (..)
 
 package : Package
 package =
-    { name = "decoder-payload-mapper"
+    { name = "decoder-function-payload-chain"
     }
