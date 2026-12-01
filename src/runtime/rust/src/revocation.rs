@@ -1858,6 +1858,25 @@ mod tests {
         serde_json::to_vec(&wire).expect("encode")
     }
 
+    /// A persisted credential naming one of its fields twice is malformed: no
+    /// two readers of the stored bytes can bind different subjects.
+    #[test]
+    fn decode_bindings_refuses_a_field_named_twice() {
+        let once = format!(r#"[{{"sub":"a","jti":"j","deadline":{LIVE_UNTIL}}}]"#);
+        assert_eq!(decode_bindings(once.as_bytes()).map(|b| b.len()), Ok(1));
+        for twice in [
+            format!(r#"[{{"sub":"a","sub":"b","jti":"j","deadline":{LIVE_UNTIL}}}]"#),
+            format!(r#"[{{"sub":"a","jti":"j","jti":"k","deadline":{LIVE_UNTIL}}}]"#),
+            format!(r#"[{{"sub":"a","jti":"j","deadline":1,"deadline":{LIVE_UNTIL}}}]"#),
+        ] {
+            assert_eq!(
+                decode_bindings(twice.as_bytes()),
+                Err(BindingsDecodeRefusal::Malformed),
+                "{twice}"
+            );
+        }
+    }
+
     #[test]
     fn decode_bindings_refuses_nine_and_empty_fields() {
         let jtis: Vec<String> = (0..=MAX_SESSION_CREDENTIALS)

@@ -15599,6 +15599,81 @@ mod emitted_router_behavior_tests {
         });
     }
 
+    /// Each debugger body endpoint reads its body only under a JSON content
+    /// type, as axum's `Json` extractor does: no type, or a type that is not
+    /// `application/json` or an `application/*+json`, is `415` before the body
+    /// is read, and a JSON type with a key named twice is `400`.
+    #[cfg(feature = "debugger")]
+    #[test]
+    #[allow(clippy::expect_used)] // the requests are fixtures
+    fn a_debugger_body_needs_a_json_content_type() {
+        with_csrf_off(|| async {
+            let store = Arc::new(Store::new(Duration::from_secs(60)));
+            let (sid, _) = get(make_router(store.clone()), "/", None).await;
+            let cookie = format!(
+                "{}={sid}",
+                cookie_name_for(&crate::encoding::MountBase::root())
+            );
+            let post =
+                |endpoint: &'static str, content_type: Option<&'static str>, body: &'static str| {
+                    let mut request = Request::builder()
+                        .method("POST")
+                        .uri(endpoint)
+                        .header(header::COOKIE, cookie.clone());
+                    if let Some(content_type) = content_type {
+                        request = request.header(header::CONTENT_TYPE, content_type);
+                    }
+                    let router = make_router(store.clone());
+                    async move {
+                        router
+                            .oneshot(request.body(Body::from(body)).expect("build POST"))
+                            .await
+                            .expect("router responds")
+                            .status()
+                    }
+                };
+            for endpoint in ["/_ipe/debug/step-to", "/_ipe/debug/scrub"] {
+                // No step is retained yet, so a body that is read names a
+                // missing step.
+                for json in [
+                    "application/json",
+                    "Application/JSON; charset=utf-8",
+                    "application/vnd.ipe+json",
+                ] {
+                    assert_eq!(
+                        post(endpoint, Some(json), r#"{"index":0}"#).await,
+                        StatusCode::NOT_FOUND,
+                        "{endpoint} {json}"
+                    );
+                }
+                for refused in [
+                    None,
+                    Some("text/plain"),
+                    Some("application/jsonx"),
+                    Some("application/json+x"),
+                    Some("text/json"),
+                    Some(""),
+                ] {
+                    assert_eq!(
+                        post(endpoint, refused, r#"{"index":0}"#).await,
+                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                        "{endpoint} {refused:?}"
+                    );
+                }
+                assert_eq!(
+                    post(
+                        endpoint,
+                        Some("application/json"),
+                        r#"{"index":0,"index":0}"#
+                    )
+                    .await,
+                    StatusCode::BAD_REQUEST,
+                    "{endpoint}"
+                );
+            }
+        });
+    }
+
     /// A `429` leaves the tab's seq unrecorded, so the client's retry of the
     /// same event dispatches once the queue drains, and it releases the
     /// refused event's charge and queues nothing.

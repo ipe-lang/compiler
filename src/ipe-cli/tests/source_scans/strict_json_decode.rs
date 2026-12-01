@@ -53,6 +53,9 @@ const INVENTORY: &[(&str, &str, usize)] = &[
     // a derived `deny_unknown_fields` struct with no map or flatten field:
     // serde's derive refuses a field named twice.
     ("revocation.rs", "serde_json::Deserializer::from_slice", 1),
+    // The strict tree itself: the one definition the name `JsonVal` may stand
+    // for.
+    ("json_val.rs", STRICT_CLAIMS_SHADOW, 1),
 ];
 
 /// A decoder family: its crate (first path segment) and whether a leaf
@@ -97,7 +100,11 @@ const FAMILIES: &[Family] = &[
     },
     Family {
         krate: "sqlx",
-        denied: |leaf| leaf == "Json",
+        denied: |leaf| matches!(leaf, "Json" | "JsonValue"),
+    },
+    Family {
+        krate: "reqwest",
+        denied: |leaf| leaf == "json",
     },
     Family {
         krate: "jsonwebtoken",
@@ -105,14 +112,39 @@ const FAMILIES: &[Family] = &[
     },
 ];
 
-/// The family of the path `segments`, when its crate is one and a later
-/// segment names a denied decoder.
+/// The family of the path `segments`, when a segment names its crate and a
+/// later segment names a denied decoder.
+///
+/// The crate may sit past the head: a module that re-exports a decoder crate
+/// (`pub use serde_json;`) hands it on as `crate::m::serde_json::from_str`.
 fn denied_family(segments: &[String]) -> Option<&'static Family> {
-    let mut rest = segments.iter().map(String::as_str);
-    let head = rest.next()?;
-    let family = FAMILIES.iter().find(|f| f.krate == head)?;
-    rest.any(|leaf| (family.denied)(leaf)).then_some(family)
+    segments.iter().enumerate().find_map(|(at, segment)| {
+        let family = FAMILIES.iter().find(|f| f.krate == segment)?;
+        segments
+            .iter()
+            .skip(at.saturating_add(1))
+            .any(|leaf| (family.denied)(leaf))
+            .then_some(family)
+    })
 }
+
+/// The site spelling of a name that stands for [`STRICT_CLAIMS`]: a type
+/// defined under it, or an import of something else renamed to it.
+const STRICT_CLAIMS_SHADOW: &str = "<names>::JsonVal";
+
+/// The heads a path to the crate's own strict tree starts with.
+const CRATE_LOCAL_HEADS: [&str; 3] = ["crate", "super", "self"];
+
+/// The methods that read text or a column into the type their turbofish names
+/// (`str::parse` is `serde_json::from_str`; sqlx's `Row::try_get`/`get` of a
+/// `serde_json` type is `serde_json::from_slice`), by the receiver label of
+/// their site.
+const TYPED_READS: [(&str, &str); 4] = [
+    ("parse", "<str>"),
+    ("try_get", "<row>"),
+    ("get", "<row>"),
+    ("try_get_unchecked", "<row>"),
+];
 
 /// The claims type a `jsonwebtoken::decode` may name: the strict tree.
 const STRICT_CLAIMS: &str = "JsonVal";
@@ -211,6 +243,9 @@ impl Scan {
         if denied_family(&full).is_some() && !is_jwt_decode {
             self.record(&full);
         }
+        if local == STRICT_CLAIMS && full.last().is_none_or(|l| l != STRICT_CLAIMS) {
+            self.record(&[STRICT_CLAIMS_SHADOW.to_owned()]);
+        }
         if local != "_" {
             self.imports.insert(local, full);
         }
@@ -266,8 +301,9 @@ fn segments_of(path: &syn::Path) -> Vec<String> {
 }
 
 /// Whether the last segment of `path` carries a turbofish naming
-/// [`STRICT_CLAIMS`] as its one type argument.
-fn names_strict_claims(path: &syn::Path) -> bool {
+/// [`STRICT_CLAIMS`] as its one type argument, through a crate-local path or
+/// an import of one; a bare name nothing imports could be a local alias.
+fn names_strict_claims(scan: &Scan, path: &syn::Path) -> bool {
     let Some(last) = path.segments.last() else {
         return false;
     };
@@ -277,7 +313,14 @@ fn names_strict_claims(path: &syn::Path) -> bool {
     let mut types = args.args.iter();
     let one = types.next();
     let first_is_strict = matches!(one, Some(syn::GenericArgument::Type(syn::Type::Path(t)))
-        if t.qself.is_none() && t.path.segments.last().is_some_and(|s| s.ident == STRICT_CLAIMS));
+    if t.qself.is_none() && {
+        let resolved = scan.resolve(&segments_of(&t.path));
+        resolved.len() >= 2
+            && resolved.last().is_some_and(|s| s == STRICT_CLAIMS)
+            && resolved
+                .first()
+                .is_some_and(|head| CRATE_LOCAL_HEADS.contains(&head.as_str()))
+    });
     first_is_strict && types.next().is_none()
 }
 
@@ -291,7 +334,26 @@ impl<'ast> Visit<'ast> for Scan {
             }
             return;
         }
+        // `syn::Item` is non-exhaustive; a kind that defines no type name
+        // cannot shadow the strict tree.
+        let defined = match item {
+            Item::Type(i) => Some(&i.ident),
+            Item::Struct(i) => Some(&i.ident),
+            Item::Enum(i) => Some(&i.ident),
+            Item::Union(i) => Some(&i.ident),
+            Item::Trait(i) => Some(&i.ident),
+            Item::TraitAlias(i) => Some(&i.ident),
+            _ => None,
+        };
+        if defined.is_some_and(|ident| ident == STRICT_CLAIMS) {
+            self.record(&[STRICT_CLAIMS_SHADOW.to_owned()]);
+        }
         visit::visit_item(self, item);
+    }
+
+    fn visit_item_extern_crate(&mut self, item: &'ast syn::ItemExternCrate) {
+        let rename = item.rename.as_ref().map(|(_, ident)| ident.to_string());
+        self.import(&[], &item.ident.to_string(), rename);
     }
 
     fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
@@ -342,25 +404,45 @@ impl<'ast> Visit<'ast> for Scan {
             self.record(&["<response>".to_owned(), "json".to_owned()]);
         }
         if let Expr::MethodCall(call) = expr
-            && call.method == "parse"
+            && let Some(receiver) = TYPED_READS
+                .iter()
+                .find_map(|(method, receiver)| (call.method == method).then_some(*receiver))
             && let Some(turbofish) = &call.turbofish
         {
             for arg in &turbofish.args {
                 if let syn::GenericArgument::Type(syn::Type::Path(t)) = arg {
                     let resolved = self.resolve(&segments_of(&t.path));
                     if resolved.first().is_some_and(|head| head == "serde_json") {
-                        let mut site = vec!["<str>".to_owned(), "parse".to_owned()];
+                        let mut site = vec![receiver.to_owned(), call.method.to_string()];
                         site.extend(resolved);
                         self.record(&site);
                     }
                 }
             }
         }
+        // `<serde_json::Value as FromStr>::from_str(s)`: the decoder crate sits
+        // in the qualified self type, the call in the trait path.
+        if let Expr::Path(p) = expr
+            && let Some(qself) = &p.qself
+            && let syn::Type::Path(t) = qself.ty.as_ref()
+            && p.path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "from_str")
+        {
+            let resolved = self.resolve(&segments_of(&t.path));
+            if resolved.first().is_some_and(|head| head == "serde_json") {
+                let mut site = resolved;
+                site.push("from_str".to_owned());
+                self.record(&site);
+            }
+        }
         visit::visit_expr(self, expr);
     }
 
     fn visit_path(&mut self, path: &'ast syn::Path) {
-        self.path(&segments_of(path), names_strict_claims(path));
+        let strict_claims = names_strict_claims(self, path);
+        self.path(&segments_of(path), strict_claims);
         visit::visit_path(self, path);
     }
 
@@ -542,6 +624,40 @@ fn each_overwriting_decoder_spelling_is_a_site() {
             "use serde_json::Value; fn f() { let _ = s.parse::<Value>(); }",
             "<str>::parse::serde_json::Value",
         ),
+        (
+            "fn f() { let _ = <serde_json::Value as FromStr>::from_str(s); }",
+            "serde_json::Value::from_str",
+        ),
+        (
+            "fn f() { let _ = row.try_get::<serde_json::Value, _>(0); }",
+            "<row>::try_get::serde_json::Value",
+        ),
+        (
+            "fn f() { let _ = row.get::<sqlx::types::JsonValue, _>(0); }",
+            "sqlx::types::JsonValue",
+        ),
+        (
+            "fn f() { let _ = reqwest::Response::json::<V>(r); }",
+            "reqwest::Response::json",
+        ),
+        (
+            "fn f() { let _ = crate::reexport::serde_json::from_str::<V>(s); }",
+            "crate::reexport::serde_json::from_str",
+        ),
+        (
+            "extern crate serde_json as sj; fn f() { let _ = sj::from_str::<V>(s); }",
+            "serde_json::from_str",
+        ),
+        (
+            "use serde_json::Value as JsonVal; fn f() { jsonwebtoken::decode::<JsonVal>(t, k, v); }",
+            "jsonwebtoken::decode",
+        ),
+        (
+            "type JsonVal = serde_json::Value; fn f() { jsonwebtoken::decode::<JsonVal>(t, k, v); }",
+            "jsonwebtoken::decode",
+        ),
+        ("type JsonVal = serde_json::Value;", STRICT_CLAIMS_SHADOW),
+        ("use serde_json::Value as JsonVal;", STRICT_CLAIMS_SHADOW),
     ] {
         assert!(
             sites_of(source).contains_key(spelling),
@@ -577,7 +693,8 @@ fn strict_reads_and_test_code_are_not_sites() {
     for source in [
         "fn f() { let _ = crate::json_text::from_str::<V>(s); }",
         "fn f() { let _ = serde_json::from_value::<V>(v); let _ = serde_json::to_string(&v); }",
-        "use jsonwebtoken::decode; fn f() { decode::<JsonVal>(t, k, v); }",
+        "use crate::json_val::JsonVal; use jsonwebtoken::decode; fn f() { decode::<JsonVal>(t, k, v); }",
+        "use super::{JsonMap, JsonVal}; fn f() { jsonwebtoken::decode::<JsonVal>(t, k, v); }",
         "fn f() { jsonwebtoken::decode::<crate::json_val::JsonVal>(t, k, v); }",
         "fn f() { let s = \"serde_json::from_str\"; } // serde_json::from_str",
         "#[cfg(test)] mod tests { fn f() { serde_json::from_str::<V>(s); } }",
