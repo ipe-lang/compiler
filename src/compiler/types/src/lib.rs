@@ -56,8 +56,8 @@ pub use homed::{HomedWarning, InferError, ModuleHome, ProgramDiag};
 pub use pairing::{ArgPairs, ConHead, EmittedHeads, HeadIdentity, TyPairs, paired_ty_children};
 pub use solve::{BUDGET_ENV, Budget, DEFAULT_SOLVER_BUDGET, SolverSteps, SolverStepsError};
 pub use ty::{
-    RETRY_POLICY_FIELDS, RowTail, SolverVar, Ty, TyBounds, VarCeiling, is_solver_var,
-    tag_solver_var,
+    ObligationBit, ObligationClass, RETRY_POLICY_FIELDS, RowTail, SolverVar, Ty, TyBounds,
+    VarCeiling, is_solver_var, obligation_class, tag_solver_var,
 };
 
 use constrain::{
@@ -7535,6 +7535,95 @@ mod tests {
         assert!(
             infer(&m, &mut i).is_err(),
             "Int operand to ++ must be a type error"
+        );
+    }
+
+    /// Infer the single module `source`; `None` when it does not parse or
+    /// canonicalise.
+    fn infer_single(source: &str) -> Option<DResult<SolvedTypes>> {
+        let mut i = Interner::new();
+        let src = ipe_parse::parse_module(source, &mut i).ok()?;
+        let m = ipe_canon::canonicalise(&src, &mut i).ok()?;
+        Some(infer(&m, &mut i))
+    }
+
+    /// `++` on an annotation variable is refused at the definition as an
+    /// unmet `appendable` (IPE-T0014) at the `++` operand: no Rust trait
+    /// expresses append, so the generic the signature promises could never
+    /// build.
+    #[test]
+    fn append_on_rigid_is_refused() {
+        let source = "module Main exposing (cat)\ncat : a -> a -> a\ncat x y =\n    x ++ y\n";
+        let solved = infer_single(source);
+        assert!(solved.is_some(), "must parse and canonicalise");
+        let Some(solved) = solved else { return };
+        let operand = source.find("x ++").unwrap_or_default();
+        assert!(
+            matches!(
+                &solved,
+                Err(Diagnostic::Type {
+                    span,
+                    msg: TypeError::SuperTypeUnsatisfied {
+                        owed: Owed::Class(TypeClass::Appendable),
+                        ..
+                    },
+                }) if span.lo as usize == operand
+            ),
+            "`++` on a rigid must be IPE-T0014 appendable at the operand, got {solved:?}"
+        );
+        let Err(d) = &solved else { return };
+        let rendered = ipe_diagnostics::render(d, "Main.ipe", source);
+        assert!(
+            rendered.contains("appendable") && rendered.contains("IPE-T0014"),
+            "the refusal names the class: {rendered}"
+        );
+    }
+
+    /// The refusal holds however the rigid first met the obligation: after an
+    /// equality made it a rigid super, `++` is refused the same way.
+    #[test]
+    fn append_on_rigid_super_is_refused() {
+        let source = "module Main exposing (cat)\ncat : a -> a -> Bool\ncat x y =\n    x == y && (x ++ y) == y\n";
+        let solved = infer_single(source);
+        assert!(
+            matches!(
+                &solved,
+                Some(Err(Diagnostic::Type {
+                    msg: TypeError::SuperTypeUnsatisfied {
+                        owed: Owed::Class(TypeClass::Appendable),
+                        ..
+                    },
+                    ..
+                }))
+            ),
+            "`++` on a rigid super must be IPE-T0014 appendable, got {solved:?}"
+        );
+    }
+
+    /// `++` at a concrete `String` or `List Int` annotation stays accepted.
+    #[test]
+    fn append_on_concrete_still_accepted() {
+        for source in [
+            "module Main exposing (cat)\ncat : String -> String -> String\ncat x y =\n    x ++ y\n",
+            "module Main exposing (cat)\ncat : List Int -> List Int -> List Int\ncat x y =\n    x ++ y\n",
+        ] {
+            let solved = infer_single(source);
+            assert!(
+                matches!(solved, Some(Ok(_))),
+                "concrete `++` must type-check: {source}"
+            );
+        }
+    }
+
+    /// An unannotated helper used only at `String` stays monomorphic, so its
+    /// `++` pins to `String` and is accepted.
+    #[test]
+    fn append_on_unannotated_local_monomorphic_ok() {
+        let source = "module Main exposing (v)\ncat x y =\n    x ++ y\n\nv : String\nv =\n    cat \"a\" \"b\"\n";
+        let solved = infer_single(source);
+        assert!(
+            matches!(solved, Some(Ok(_))),
+            "a monomorphic unannotated `++` helper must type-check, got {solved:?}"
         );
     }
 

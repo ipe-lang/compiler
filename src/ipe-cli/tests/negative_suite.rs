@@ -3078,6 +3078,22 @@ fn type_list_map_curried_lambda_refused() {
     assert_rejected("type_list_map_curried_lambda", &src, "IPE-T0014");
 }
 
+/// `++` on an annotation variable has no Rust trait to become, so the whole
+/// pipeline refuses the definition (IPE-T0014) and emits no crate.
+#[test]
+fn append_on_rigid_is_refused_end_to_end() {
+    let src = format!(
+        "{HEAD}import Ipe.Io as Io\n\
+         cat : a -> a -> a\n\
+         cat x y =\n\
+         \x20   x ++ y\n\
+         main : Task Error ()\n\
+         main =\n\
+         \x20   Io.println (cat \"a\" \"b\")\n"
+    );
+    assert_rejected("append_on_rigid", &src, "IPE-T0014");
+}
+
 /// A fold whose accumulator is a function returns an arrow from its step callback.
 #[test]
 fn type_list_foldl_function_accumulator_refused() {

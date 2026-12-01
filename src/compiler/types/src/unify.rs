@@ -640,6 +640,33 @@ fn unify_nonstructure(
             // against. All other obligations (Eq, Ord, Stringify, comparable-key)
             // lower as pure generic trait bounds, always valid Rust, so they may
             // accumulate across rigidity and survive as trait bounds on the param.
+            // A concrete-only obligation offered to an annotation variable is
+            // the definition's own refusal, named for its class.
+            match (r1.is_some(), r2.is_some()) {
+                (true, false) if !b2.concrete_only().is_empty() => {
+                    return Err(concrete_only_on_rigid(
+                        uf,
+                        budget,
+                        interner,
+                        RefusalAt { home, span },
+                        ra,
+                        *b2,
+                        o2.as_ref(),
+                    ));
+                }
+                (false, true) if !b1.concrete_only().is_empty() => {
+                    return Err(concrete_only_on_rigid(
+                        uf,
+                        budget,
+                        interner,
+                        RefusalAt { home, span },
+                        rb,
+                        *b1,
+                        o1.as_ref(),
+                    ));
+                }
+                _ => {}
+            }
             let concrete_dispatch =
                 b1.has_number() || b2.has_number() || b1.has_append() || b2.has_append();
             let can_union = !(r1.is_some() && r2.is_some())
@@ -659,8 +686,10 @@ fn unify_nonstructure(
             }
         }
         // A super-typed FLEX meeting a rigid skolem: the rigid adopts the
-        // obligations and stays rigid, so the body's super-typed use of an
-        // annotated `a` becomes a trait bound on `a` rather than a rejection.
+        // traited obligations and stays rigid, so the body's super-typed use of
+        // an annotated `a` becomes a trait bound on `a` rather than a rejection.
+        // A concrete-only obligation has no trait bound to become, so the
+        // annotation variable is refused it at the definition.
         (
             Content::Super {
                 rigid: None,
@@ -676,15 +705,34 @@ fn unify_nonstructure(
                 bounds,
                 origin,
             },
-        ) => uf.union(
-            ra,
-            rb,
-            Content::Super {
-                rigid: Some(*name),
-                bounds: *bounds,
-                origin: origin.as_ref().map(|o| o.met_at(span, home)),
-            },
-        ),
+        ) => {
+            if bounds.concrete_only().is_empty() {
+                uf.union(
+                    ra,
+                    rb,
+                    Content::Super {
+                        rigid: Some(*name),
+                        bounds: *bounds,
+                        origin: origin.as_ref().map(|o| o.met_at(span, home)),
+                    },
+                )
+            } else {
+                let rigid_var = if matches!(ca, Content::Rigid(_)) {
+                    ra
+                } else {
+                    rb
+                };
+                Err(concrete_only_on_rigid(
+                    uf,
+                    budget,
+                    interner,
+                    RefusalAt { home, span },
+                    rigid_var,
+                    *bounds,
+                    origin.as_ref(),
+                ))
+            }
+        }
         // Mismatch for everything left: two distinct rigid skolems (a same-class
         // pair short-circuited at the root check) or a super-typed RIGID meeting a
         // plain rigid — the annotation promised a fully parametric variable the
@@ -693,6 +741,51 @@ fn unify_nonstructure(
         // rejecting it fails closed rather than mis-merging.
         _ => Err(mismatch(uf, budget, interner, span, ra, rb)),
     }
+}
+
+/// The module and span a unification refusal frames against.
+#[derive(Clone, Copy)]
+struct RefusalAt<'a> {
+    home: &'a ModuleHome,
+    span: Span,
+}
+
+/// The IPE-T0014 refusal of a concrete-only obligation in `bounds` offered to
+/// the annotation variable `rigid_var`.
+///
+/// Such an obligation has no Rust trait bound, so the generic the annotation
+/// promises could never discharge it: the refusal names the class the variable
+/// is not.
+fn concrete_only_on_rigid(
+    uf: &mut UnionFind<Content>,
+    budget: &mut Budget,
+    interner: &Interner,
+    at: RefusalAt<'_>,
+    rigid_var: VarId,
+    bounds: TyBounds,
+    origin: Option<&crate::ty::DutyOrigin>,
+) -> Diagnostic {
+    let ty = match zonk_reported(uf, budget, rigid_var, at.span) {
+        Ok(ty) => ty,
+        Err(bug) => return bug,
+    };
+    let mut namer = match labelled_namer(uf, interner, &[&ty]) {
+        Ok(namer) => namer,
+        Err(bug) => return bug,
+    };
+    let site = crate::RefusalSite {
+        span: at.span,
+        home: at.home,
+        origin,
+    };
+    crate::super_unsatisfied(
+        interner,
+        bounds.concrete_only(),
+        &ty,
+        site,
+        &mut namer,
+        |_| false,
+    )
 }
 
 /// Whether two constructor heads `m1.n1` and `m2.n2` name the same type constructor.

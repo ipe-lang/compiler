@@ -287,11 +287,13 @@ pub struct TyBounds(u16);
 
 /// Declare every obligation flag of [`TyBounds`] exactly once.
 ///
-/// Each `NAME = n;` row becomes the private flag const `NAME = 1 << n`, an entry
-/// of [`TyBounds::ALL_BITS`] and a term of the `ALL` union, so a flag cannot be
-/// declared without entering both coverage lists the build-time proofs walk.
+/// Each `Variant => NAME = n;` row becomes the private flag const
+/// `NAME = 1 << n`, an entry of [`TyBounds::ALL_BITS`], a term of the `ALL`
+/// union and the [`ObligationBit`] variant `Variant`, so a flag cannot be
+/// declared without entering every coverage list the build-time proofs walk,
+/// nor without a row in the exhaustive [`obligation_class`] match.
 macro_rules! obligation_flags {
-    ($($(#[$doc:meta])* $name:ident = $bit:literal;)+) => {
+    ($($(#[$doc:meta])* $variant:ident => $name:ident = $bit:literal;)+) => {
         impl TyBounds {
             $($(#[$doc])* const $name: u16 = 1 << $bit;)+
 
@@ -306,20 +308,39 @@ macro_rules! obligation_flags {
             /// The OR of every declared obligation flag.
             const ALL: u16 = $(Self::$name)|+;
         }
+
+        /// One obligation flag of [`TyBounds`], by name.
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub enum ObligationBit {
+            $(#[doc = concat!("The `", stringify!($name), "` flag.")] $variant,)+
+        }
+
+        impl ObligationBit {
+            /// Every obligation flag, in declaration order.
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+
+            /// The single-bit obligation set this flag stands for.
+            #[must_use]
+            pub const fn bounds(self) -> TyBounds {
+                match self {
+                    $(Self::$variant => TyBounds(TyBounds::$name),)+
+                }
+            }
+        }
     };
 }
 
 obligation_flags! {
-    ADD = 0;
-    SUB = 1;
-    MUL = 2;
-    ORD = 3;
-    EQ = 4;
-    SET_ELEM = 5;
-    DICT_KEY = 6;
-    SHOW = 7;
+    Add => ADD = 0;
+    Sub => SUB = 1;
+    Mul => MUL = 2;
+    Ord => ORD = 3;
+    Eq => EQ = 4;
+    SetElem => SET_ELEM = 5;
+    DictKey => DICT_KEY = 6;
+    Show => SHOW = 7;
     /// The append obligation (`++` → `Appendable a ⊇ { String, List a }`).
-    APPEND = 8;
+    Append => APPEND = 8;
     /// The higher-order-kernel callback-result obligation.
     ///
     /// This variable is the final RESULT of a callback arrow that a
@@ -342,7 +363,7 @@ obligation_flags! {
     /// the `Concrete` strength judges the solved type after solving instead
     /// (`constrain::CallbackResultCheck`). See
     /// `docs/adr/0001-language-semantics-and-types.md`.
-    HOF_KERNEL_RESULT = 9;
+    HofKernelResult => HOF_KERNEL_RESULT = 9;
     /// The SQL-bind-parameter obligation: this variable is the ELEMENT type of
     /// a `List a` argument bound into `Db.exec` / `Db.query` / `Db.queryDecode`'s
     /// params position (raw scheme-var 0 for `exec`/`query`, var 1 for
@@ -356,7 +377,7 @@ obligation_flags! {
     /// call-site instantiation is left completely unconstrained (an empty
     /// `List a` argument) — see the `sql_param` arm of the numeric-defaulting
     /// loop in `crate::lib`.
-    SQL_PARAM = 10;
+    SqlParam => SQL_PARAM = 10;
     /// The interpolation obligation: this variable is rendered by `{{…}}`
     /// string interpolation or passed as a `Log.*With` attribute. Satisfied by
     /// exactly the closed scalar set in `crate::super_bounds::INTERPOLABLE`
@@ -364,7 +385,7 @@ obligation_flags! {
     /// the sealed runtime trait `IpeInterpolate`, implemented for those five
     /// types only. Defaulted to `String` when a call-site instantiation is
     /// left completely unconstrained (an empty `Log.*With` attribute list).
-    INTERPOLABLE = 11;
+    Interpolable => INTERPOLABLE = 11;
 }
 
 impl TyBounds {
@@ -562,6 +583,93 @@ const _: () = {
             && TyBounds::ALL_BITS.len() == TyBounds::ALL.count_ones() as usize,
         "TyBounds::ALL_BITS must enumerate exactly the flags in TyBounds::ALL, each \
          once — two flags declared at one bit position break this build"
+    );
+};
+
+/// How a generic emission discharges one obligation bit.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ObligationClass {
+    /// A Rust trait bound on the emitted type parameter discharges it, so an
+    /// annotation variable may carry it.
+    Traited,
+    /// No Rust trait expresses it: lowering dispatches on the concrete type,
+    /// so only a variable that solves to a concrete type may owe it, never an
+    /// annotation variable.
+    ConcreteOnly,
+    /// A higher-order kernel's callback-result duty.
+    CallbackDuty,
+}
+
+/// The class of the obligation `bit`, decided once for every bit.
+///
+/// An exhaustive match with no wildcard: declaring a new flag without
+/// classifying it is a build error.
+#[must_use]
+pub const fn obligation_class(bit: ObligationBit) -> ObligationClass {
+    match bit {
+        ObligationBit::Add
+        | ObligationBit::Sub
+        | ObligationBit::Mul
+        | ObligationBit::Ord
+        | ObligationBit::Eq
+        | ObligationBit::SetElem
+        | ObligationBit::DictKey
+        | ObligationBit::Show
+        | ObligationBit::SqlParam
+        | ObligationBit::Interpolable => ObligationClass::Traited,
+        ObligationBit::Append => ObligationClass::ConcreteOnly,
+        ObligationBit::HofKernelResult => ObligationClass::CallbackDuty,
+    }
+}
+
+impl TyBounds {
+    /// Every bit a Rust trait bound discharges ([`ObligationClass::Traited`]).
+    pub const TRAITED: Self = Self::of_class(ObligationClass::Traited);
+
+    /// Every bit only a concrete type meets ([`ObligationClass::ConcreteOnly`]).
+    pub const CONCRETE_ONLY: Self = Self::of_class(ObligationClass::ConcreteOnly);
+
+    /// The bits of `class`, folded from [`obligation_class`].
+    const fn of_class(class: ObligationClass) -> Self {
+        let mut acc = 0u16;
+        let mut rest = ObligationBit::ALL;
+        while let [bit, tail @ ..] = rest {
+            let same = matches!(
+                (obligation_class(*bit), class),
+                (ObligationClass::Traited, ObligationClass::Traited)
+                    | (ObligationClass::ConcreteOnly, ObligationClass::ConcreteOnly)
+                    | (ObligationClass::CallbackDuty, ObligationClass::CallbackDuty)
+            );
+            if same {
+                acc |= bit.bounds().0;
+            }
+            rest = tail;
+        }
+        Self(acc)
+    }
+
+    /// The bits of this set only a concrete type meets.
+    #[must_use]
+    pub const fn concrete_only(self) -> Self {
+        Self(self.0 & Self::CONCRETE_ONLY.0)
+    }
+}
+
+/// Build-time partition: the three obligation classes cover every declared
+/// bit, and no bit sits in two.
+const _: () = {
+    let callback = TyBounds::of_class(ObligationClass::CallbackDuty).0;
+    let traited = TyBounds::TRAITED.0;
+    let concrete = TyBounds::CONCRETE_ONLY.0;
+    // IPE-RUST-AUDIT:ACCEPTED compile-time partition assert — evaluated by the
+    // build, never a runtime panic path.
+    assert!(
+        traited | concrete | callback == TyBounds::ALL
+            && traited & concrete == 0
+            && traited & callback == 0
+            && concrete & callback == 0
+            && ObligationBit::ALL.len() == TyBounds::ALL_BITS.len(),
+        "the obligation classes must partition TyBounds::ALL"
     );
 };
 

@@ -14796,6 +14796,36 @@ impl EmittedHeads for Lowerer<'_> {
     }
 }
 
+/// Whether every traited obligation bit emits a non-empty Rust bound set.
+///
+/// A traited bit an annotation variable may carry must become a trait bound
+/// on the emitted type parameter; one mapping to nothing would emit an
+/// unbounded generic whose body cargo refuses.
+const fn every_traited_bit_has_a_bound() -> bool {
+    let mut rest = ipe_types::ObligationBit::ALL;
+    while let [bit, tail @ ..] = rest {
+        if matches!(
+            ipe_types::obligation_class(*bit),
+            ipe_types::ObligationClass::Traited
+        ) && Lowerer::bound_set_of(bit.bounds()).is_unbounded()
+        {
+            return false;
+        }
+        rest = tail;
+    }
+    true
+}
+
+const _: () = {
+    // IPE-RUST-AUDIT:ACCEPTED compile-time agreement assert between the
+    // obligation classes and `bound_set_of` — evaluated by the build, never a
+    // runtime panic path.
+    assert!(
+        every_traited_bit_has_a_bound(),
+        "every traited obligation bit must map to a non-empty Rust bound set"
+    );
+};
+
 impl<'a> Lowerer<'a> {
     #[allow(clippy::too_many_lines)] // builtin-table seeding and the lowerer state literal push it over 100
     pub fn new(
