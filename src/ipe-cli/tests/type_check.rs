@@ -232,6 +232,42 @@ fn crypto_typed_key_path_type_checks() -> TestResult {
     Ok(())
 }
 
+/// SECURITY: `keyFromBytes` takes raw `Bytes`; a `String` in that slot is a
+/// compile-time TYPE MISMATCH, so text reaches a key only through
+/// `keyFromString`, which names its UTF-8 encoding.
+#[test]
+fn crypto_string_to_key_from_bytes_is_a_type_error() -> TestResult {
+    let (ok, _, stderr) = check_fixture("crypto_string_to_key_from_bytes_is_type_error.ipe")?;
+    assert!(
+        !ok,
+        "a String passed to Crypto.keyFromBytes must NOT type-check"
+    );
+    assert!(
+        stderr.contains("IPE-T0001") && stderr.contains("TYPE MISMATCH"),
+        "the raw-bytes key-slot mismatch diagnostic must be shown, got:\n{stderr}"
+    );
+    Ok(())
+}
+
+/// SECURITY: the raw-bytes key path type-checks.
+///
+/// `Bytes` holding byte values no UTF-8 string can spell become a `Key`
+/// through `keyFromBytes` and feed HMAC. Positive counterpart to
+/// `crypto_string_to_key_from_bytes_is_a_type_error`.
+#[test]
+fn crypto_key_from_bytes_path_type_checks() -> TestResult {
+    let (ok, stdout, stderr) = check_fixture("crypto_key_from_bytes_ok.ipe")?;
+    assert!(
+        ok,
+        "the raw-bytes key path must type-check, got stderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("type-checks"),
+        "a clean check prints a friendly success message, got:\n{stdout}"
+    );
+    Ok(())
+}
+
 /// SECURITY: a digest, its raw bytes, and a hash input are three distinct
 /// roles. A `Digest` where `Bytes` belongs, `Bytes` where a `Digest` belongs,
 /// and a `String` as an HMAC message are each a compile-time TYPE MISMATCH, so
