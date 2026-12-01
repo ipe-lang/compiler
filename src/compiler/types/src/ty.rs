@@ -334,12 +334,14 @@ obligation_flags! {
     /// sound lowering and would reach `cargo build` as E0593/E0277/E0308.
     /// A callback whose result is `Con`-headed in the scheme (`andThen`,
     /// `traverse`) needs no bit: a curried callback there is already a plain
-    /// type mismatch. `Task`/`Cmd`/`Sub`/`Decoder` kernels box their
-    /// callbacks and are exempt. Deliberately SHALLOW on structure
-    /// (only the head, never nested — see [`Self::has_hof_kernel_result`]):
-    /// a collection-of-functions payload is a different, already-gated
-    /// hazard. Fails CLOSED on a bare variable, exactly like every sibling
-    /// bit. See `docs/adr/0001-language-semantics-and-types.md`.
+    /// type mismatch. Deliberately SHALLOW on structure (only the head,
+    /// never nested — see [`Self::has_hof_kernel_result`]): a
+    /// collection-of-functions payload is a different, already-gated hazard.
+    /// Fails CLOSED on a bare variable, exactly like every sibling bit. Tied
+    /// only for a kernel whose `StdlibKernel::hof_result_duty` is `Strict`;
+    /// the `Concrete` strength judges the solved type after solving instead
+    /// (`constrain::CallbackResultCheck`). See
+    /// `docs/adr/0001-language-semantics-and-types.md`.
     HOF_KERNEL_RESULT = 9;
     /// The SQL-bind-parameter obligation: this variable is the ELEMENT type of
     /// a `List a` argument bound into `Db.exec` / `Db.query` / `Db.queryDecode`'s
