@@ -17,7 +17,7 @@ serde_json = "1"
 crossbeam-channel = "0.5"
 # Same salsa pin as `ipe_db` — one version across the workspace; needed for
 # `Cancelled::catch` around worker-thread query demands.
-salsa = "=0.28.5"
+salsa = "=0.28.6"
 
 # A stdlib copy is opened through its held parent, never through a link and
 # never blocking; only a host with Unix ownership serves one.
