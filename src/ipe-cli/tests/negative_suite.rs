@@ -326,6 +326,7 @@ fn parse_hex_out_of_range() {
     for (name, lit) in [
         ("parse_hex_range_2p63", "0x8000000000000000"),
         ("parse_hex_range_max_u64", "0xFFFFFFFFFFFFFFFF"),
+        ("parse_hex_range_binary_minus", "1 - 0x8000000000000000"),
     ] {
         let src = format!("{HEAD}main =\n    {lit}\n");
         assert_rejected(name, &src, "IPE-P0013");
@@ -358,12 +359,17 @@ fn parse_hex_remedies_compile() {
         ("parse_hex_remedy_sixteen", "0x0000000000000001"),
         ("parse_hex_remedy_max", "0x7FFFFFFFFFFFFFFF"),
         ("parse_hex_remedy_min", "(-0x8000000000000000)"),
+        ("parse_hex_remedy_separator", "0xFFFF"),
     ] {
         let src = format!(
             "{HEAD}import Ipe.Io as Io\nimport Ipe.String\nmain =\n    Io.println (String.fromInt {lit})\n"
         );
         assert_compiles(name, &src);
     }
+    let fraction = format!(
+        "{HEAD}import Ipe.Io as Io\nimport Ipe.String\nmain =\n    Io.println (String.fromFloat 1.5)\n"
+    );
+    assert_compiles("parse_hex_remedy_fraction", &fraction);
 }
 
 /// An unterminated block comment (`{-` never closed).

@@ -4247,6 +4247,42 @@ mod tests {
         }
     }
 
+    /// A `_` or a non-ASCII character right after `0x` is a typed refusal,
+    /// never a panic: `_` is a glued name character, and a non-ASCII digit
+    /// or letter is not a hex digit, so the `0x` has none.
+    #[test]
+    fn hex_marker_before_underscore_or_non_ascii_is_typed() {
+        use ipe_diagnostics::{HexDefect, ParseError};
+        assert_eq!(
+            lex_refusal("0x_1"),
+            Some((
+                ParseError::HexLiteral(HexDefect::NotHexDigit('_')),
+                Span::new(2, 3)
+            ))
+        );
+        for src in ["0x\u{e9}", "0x\u{663}", "0x\u{ff10}", "0x\u{1f600}"] {
+            assert_eq!(
+                lex_refusal(src),
+                Some((ParseError::HexLiteral(HexDefect::NoDigits), Span::new(0, 2))),
+                "{src}"
+            );
+        }
+        assert!(
+            !matches!(
+                lex_refusal("0x1\u{e9}"),
+                Some((ParseError::HexLiteral(_), _))
+            ),
+            "a non-ASCII char after a digit ends the literal; the char is lexed on its own"
+        );
+        assert_eq!(
+            lex_refusal("-0X1"),
+            Some((
+                ParseError::HexLiteral(HexDefect::UppercaseMarker),
+                Span::new(1, 3)
+            ))
+        );
+    }
+
     /// An uppercase marker `0X` is refused over `0X`.
     #[test]
     fn hex_uppercase_marker_is_refused() {

@@ -43,8 +43,9 @@ use std::ops::Range;
 /// Unsigned magnitude of an integer literal as lexed, bounded to `0 ..= 2^63`.
 ///
 /// The sign is not yet known at lex time, so the bound admits `2^63`, the
-/// magnitude of `i64::MIN`; the bound is the same for both radixes. The parser turns a magnitude into an `i64` only
-/// through [`IntMagnitude::positive`] (partial: `None` exactly for `2^63`) or
+/// magnitude of `i64::MIN`; the bound is the same for both radixes. The
+/// parser turns a magnitude into an `i64` only through
+/// [`IntMagnitude::positive`] (partial: `None` exactly for `2^63`) or
 /// [`IntMagnitude::negated`] (total). The field is private, so
 /// [`IntMagnitude::from_digits`] is the only constructor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

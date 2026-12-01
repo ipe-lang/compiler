@@ -423,6 +423,49 @@ fn hex_literal_formats_canonically() {
     assert_eq!(format_source(&once).unwrap(), once, "fmt(fmt(x)) != fmt(x)");
 }
 
+/// Hex patterns and both Int ends keep their radix through `ipe fmt`, a
+/// decimal literal stays decimal, and a second pass is a fixed point.
+#[test]
+fn hex_literal_patterns_and_extremes_format_canonically() {
+    let src = "module M exposing (f, lo, hi)\n\nlo =\n  -0x8000000000000000\n\nhi =\n  \
+               0x7fffffffffffffff\n\nf n =\n  case n of\n    0xa ->\n      255\n\n    \
+               -0x10 ->\n      2\n\n    _ ->\n      0\n";
+    let once = format_source(src).unwrap();
+    for spelled in [
+        "-0x8000000000000000",
+        "0x7FFFFFFFFFFFFFFF",
+        "0x0A ->",
+        "-0x10 ->",
+        "255",
+    ] {
+        assert!(once.contains(spelled), "{spelled} missing:\n{once}");
+    }
+    assert_eq!(format_source(&once).unwrap(), once, "fmt(fmt(x)) != fmt(x)");
+}
+
+/// A hex literal past `i64::MAX` is refused with IPE-P0013, and `run_fmt`
+/// leaves the file untouched.
+#[test]
+fn hex_literal_out_of_range_is_refused_unwritten() {
+    let src = "module M exposing (x)\n\nx =\n  0x8000000000000000\n";
+    let refused = format_source(src);
+    assert!(
+        matches!(&refused, Err(fmt::FmtError::Parse { diag, .. }) if diag.code().as_str() == "IPE-P0013"),
+        "an unnegated hex 2^63 must be refused with IPE-P0013: {refused:?}"
+    );
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("fmt_hex_range");
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("M.ipe");
+    fs::write(&file, src).unwrap();
+    let res = fmt::run_fmt(&[file.to_string_lossy().into_owned()]);
+    assert!(res.is_err(), "fmt accepted an out-of-range hex literal");
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        src,
+        "a refused file must not be rewritten"
+    );
+}
+
 /// A malformed hex literal is refused with IPE-P0078, and `run_fmt` leaves
 /// the file untouched.
 #[test]
