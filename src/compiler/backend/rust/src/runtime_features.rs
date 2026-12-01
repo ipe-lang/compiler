@@ -138,7 +138,7 @@ pub enum RuntimeFeature {
     /// standalone leaf. The std-only `Ipe.Char` kernels stay in `char_kernel.rs`.
     CharCategory,
     /// `crypto-core` — the cryptographic floor: `crypto_core.rs` and its `sha2`
-    /// hash / `hmac` / `subtle` constant-time deps
+    /// hash / `hmac` / `subtle` constant-time / `zeroize` key-scrubbing deps
     /// (`reaches_crypto_core()`: a crypto-floor kernel, OR the crypto / jwt / db /
     /// web / webview / email / server surfaces, all of which reach the floor). A
     /// bare synchronous Program reaches none of these and drops the module and

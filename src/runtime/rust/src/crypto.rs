@@ -54,12 +54,9 @@ pub fn crypto_md5(msg: Vec<u8>) -> Digest {
 // Symmetric AEAD — AES-256-GCM + ChaCha20-Poly1305
 // ═══════════════════════════════════════════════════════════
 //
-// Output format // tag[16] ) — a single opaque UTF-8 string. The 32-byte KEY, however, is
-// base64-encoded here (raw bytes internally). Keys are opaque and
-// never cross the backend boundary, so this backend-local encoding is sound and
-// is what lets a PBKDF2-derived key (arbitrary bytes) live in a Rust `String`
-// (which must be valid UTF-8). aesKeyFromPassword emits the base64 form; the
-// AEAD fns base64-decode it back to 32 raw bytes.
+// Output format: base64( nonce[12] || ciphertext || tag[16] ) — a single
+// opaque UTF-8 string. The key is the `Key`'s raw bytes, exactly 32 of them;
+// any other length is refused before a cipher is built.
 
 #[cfg(not(target_arch = "wasm32"))]
 const AEAD_KEY_BYTES: usize = 32;
@@ -73,25 +70,37 @@ const AEAD_KEY_BYTES: usize = 32;
 #[cfg(not(target_arch = "wasm32"))]
 const PBKDF2_ITERS: u32 = 100_000;
 
-// Decode a base64 key string to exactly 32 bytes, or an error message.
+/// An AEAD key whose raw length is not exactly [`AEAD_KEY_BYTES`].
+///
+/// Carries the kernel name and the length only, never a key byte.
 #[cfg(not(target_arch = "wasm32"))]
-fn aead_read_key(name: &str, key: &str) -> Result<Vec<u8>, String> {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    let k = STANDARD.decode(key.as_bytes()).map_err(|_| {
-        format!(
-            "{}: key must be a 32-byte key from Crypto.aesKeyFromPassword",
-            name
+struct AeadKeyLength {
+    kernel: &'static str,
+    got: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Display for AeadKeyLength {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: key must be exactly {AEAD_KEY_BYTES} bytes, got {}",
+            self.kernel, self.got
         )
-    })?;
-    if k.len() != AEAD_KEY_BYTES {
-        return Err(format!(
-            "{}: key must be {} bytes, got {} (derive via Crypto.aesKeyFromPassword)",
-            name,
-            AEAD_KEY_BYTES,
-            k.len()
-        ));
     }
-    Ok(k)
+}
+
+/// The 32 raw bytes of `key`, or the refusal naming its length.
+#[cfg(not(target_arch = "wasm32"))]
+fn aead_read_key<'k>(
+    kernel: &'static str,
+    key: &'k Key,
+) -> Result<&'k [u8; AEAD_KEY_BYTES], AeadKeyLength> {
+    let bytes = crate::crypto_core::crypto_key_reveal(key);
+    <&[u8; AEAD_KEY_BYTES]>::try_from(bytes).map_err(|_| AeadKeyLength {
+        kernel,
+        got: bytes.len(),
+    })
 }
 
 // Crypto.aesGcmEncrypt : Key -> String -> Result Error String  (typed key)
@@ -100,7 +109,7 @@ pub fn crypto_aes_gcm_encrypt_key<E: From<String> + FromUnavailable>(
     key: Key,
     plaintext: String,
 ) -> IpeResult<E, String> {
-    crypto_aes_gcm_encrypt(crate::crypto_core::crypto_key_reveal(key), plaintext)
+    crypto_aes_gcm_encrypt(&key, plaintext)
 }
 
 // Crypto.aesGcmDecrypt : Key -> String -> Result Error String  (typed key)
@@ -109,16 +118,14 @@ pub fn crypto_aes_gcm_decrypt_key<E: From<String>>(
     key: Key,
     encoded: String,
 ) -> IpeResult<E, String> {
-    crypto_aes_gcm_decrypt(crate::crypto_core::crypto_key_reveal(key), encoded)
+    crypto_aes_gcm_decrypt(&key, encoded)
 }
 
-// Internal String-keyed AES-256-GCM core — `pub(crate)`, reached only through the
-// typed `crypto_aes_gcm_encrypt_key` wrapper (which unwraps a `Key`). Not a public
-// runtime API and not a kernel: the raw-String-key path cannot be reached from Ipê
-// source or from outside this crate, so no caller can supply untyped key material.
+// Internal AES-256-GCM core — `pub(crate)`, reached only through the typed
+// `crypto_aes_gcm_encrypt_key` wrapper. Not a public runtime API and not a kernel.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn crypto_aes_gcm_encrypt<E: From<String> + FromUnavailable>(
-    key: String,
+    key: &Key,
     plaintext: String,
 ) -> IpeResult<E, String> {
     crypto_aes_gcm_encrypt_with(crate::entropy::fill_entropy, key, plaintext)
@@ -130,18 +137,18 @@ pub(crate) fn crypto_aes_gcm_encrypt<E: From<String> + FromUnavailable>(
 #[cfg(not(target_arch = "wasm32"))]
 fn crypto_aes_gcm_encrypt_with<E: From<String> + FromUnavailable>(
     fill: impl FnOnce(&mut [u8]) -> Result<(), crate::entropy::EntropyError>,
-    key: String,
+    key: &Key,
     plaintext: String,
 ) -> IpeResult<E, String> {
     use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::Aead};
     use base64::{Engine, engine::general_purpose::STANDARD};
-    let k = match aead_read_key("Crypto.aesGcmEncrypt", &key) {
+    let k = match aead_read_key("Crypto.aesGcmEncrypt", key) {
         Ok(k) => k,
-        Err(e) => return IpeResult::Err(e.into()),
+        Err(refusal) => return IpeResult::Err(refusal.to_string().into()),
     };
-    // aead_read_key validated len == 32 just above, so the Err is structurally
+    // aead_read_key proved len == 32 just above, so the Err is structurally
     // unreachable — but propagate into the existing IpeResult channel rather than panic.
-    let cipher = match Aes256Gcm::new_from_slice(&k) {
+    let cipher = match Aes256Gcm::new_from_slice(k) {
         Ok(c) => c,
         Err(e) => return IpeResult::Err(format!("Crypto.aesGcmEncrypt: {}", e).into()),
     };
@@ -162,18 +169,18 @@ fn crypto_aes_gcm_encrypt_with<E: From<String> + FromUnavailable>(
     }
 }
 
-// Internal String-keyed AES-256-GCM core — `pub(crate)`, reached only through the
-// typed `crypto_aes_gcm_decrypt_key` wrapper. No bare-String-key path escapes the crate.
+// Internal AES-256-GCM core — `pub(crate)`, reached only through the typed
+// `crypto_aes_gcm_decrypt_key` wrapper.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn crypto_aes_gcm_decrypt<E: From<String>>(
-    key: String,
+    key: &Key,
     encoded: String,
 ) -> IpeResult<E, String> {
     use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::Aead};
     use base64::{Engine, engine::general_purpose::STANDARD};
-    let k = match aead_read_key("Crypto.aesGcmDecrypt", &key) {
+    let k = match aead_read_key("Crypto.aesGcmDecrypt", key) {
         Ok(k) => k,
-        Err(e) => return IpeResult::Err(e.into()),
+        Err(refusal) => return IpeResult::Err(refusal.to_string().into()),
     };
     let buf = match STANDARD.decode(encoded.as_bytes()) {
         Ok(b) => b,
@@ -189,7 +196,7 @@ pub(crate) fn crypto_aes_gcm_decrypt<E: From<String>>(
         );
     }
     let (nonce_bytes, ct) = buf.split_at(12);
-    let cipher = match Aes256Gcm::new_from_slice(&k) {
+    let cipher = match Aes256Gcm::new_from_slice(k) {
         Ok(c) => c,
         Err(e) => return IpeResult::Err(format!("Crypto.aesGcmDecrypt: {}", e).into()),
     };
@@ -216,7 +223,7 @@ pub fn crypto_chacha20_encrypt_key<E: From<String> + FromUnavailable>(
     key: Key,
     plaintext: String,
 ) -> IpeResult<E, String> {
-    crypto_chacha20_encrypt(crate::crypto_core::crypto_key_reveal(key), plaintext)
+    crypto_chacha20_encrypt(&key, plaintext)
 }
 
 // Crypto.chacha20Decrypt : Key -> String -> Result Error String  (typed key)
@@ -225,14 +232,14 @@ pub fn crypto_chacha20_decrypt_key<E: From<String>>(
     key: Key,
     encoded: String,
 ) -> IpeResult<E, String> {
-    crypto_chacha20_decrypt(crate::crypto_core::crypto_key_reveal(key), encoded)
+    crypto_chacha20_decrypt(&key, encoded)
 }
 
-// Internal String-keyed ChaCha20-Poly1305 core — `pub(crate)`, reached only through
-// the typed `crypto_chacha20_encrypt_key` wrapper. No bare-String-key path escapes the crate.
+// Internal ChaCha20-Poly1305 core — `pub(crate)`, reached only through the typed
+// `crypto_chacha20_encrypt_key` wrapper.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn crypto_chacha20_encrypt<E: From<String> + FromUnavailable>(
-    key: String,
+    key: &Key,
     plaintext: String,
 ) -> IpeResult<E, String> {
     crypto_chacha20_encrypt_with(crate::entropy::fill_entropy, key, plaintext)
@@ -244,16 +251,16 @@ pub(crate) fn crypto_chacha20_encrypt<E: From<String> + FromUnavailable>(
 #[cfg(not(target_arch = "wasm32"))]
 fn crypto_chacha20_encrypt_with<E: From<String> + FromUnavailable>(
     fill: impl FnOnce(&mut [u8]) -> Result<(), crate::entropy::EntropyError>,
-    key: String,
+    key: &Key,
     plaintext: String,
 ) -> IpeResult<E, String> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce, aead::Aead};
-    let k = match aead_read_key("Crypto.chacha20Encrypt", &key) {
+    let k = match aead_read_key("Crypto.chacha20Encrypt", key) {
         Ok(k) => k,
-        Err(e) => return IpeResult::Err(e.into()),
+        Err(refusal) => return IpeResult::Err(refusal.to_string().into()),
     };
-    let cipher = match ChaCha20Poly1305::new_from_slice(&k) {
+    let cipher = match ChaCha20Poly1305::new_from_slice(k) {
         Ok(c) => c,
         Err(e) => return IpeResult::Err(format!("Crypto.chacha20Encrypt: {}", e).into()),
     };
@@ -274,18 +281,18 @@ fn crypto_chacha20_encrypt_with<E: From<String> + FromUnavailable>(
     }
 }
 
-// Internal String-keyed ChaCha20-Poly1305 core — `pub(crate)`, reached only through
-// the typed `crypto_chacha20_decrypt_key` wrapper. No bare-String-key path escapes the crate.
+// Internal ChaCha20-Poly1305 core — `pub(crate)`, reached only through the typed
+// `crypto_chacha20_decrypt_key` wrapper.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn crypto_chacha20_decrypt<E: From<String>>(
-    key: String,
+    key: &Key,
     encoded: String,
 ) -> IpeResult<E, String> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce, aead::Aead};
-    let k = match aead_read_key("Crypto.chacha20Decrypt", &key) {
+    let k = match aead_read_key("Crypto.chacha20Decrypt", key) {
         Ok(k) => k,
-        Err(e) => return IpeResult::Err(e.into()),
+        Err(refusal) => return IpeResult::Err(refusal.to_string().into()),
     };
     let buf = match STANDARD.decode(encoded.as_bytes()) {
         Ok(b) => b,
@@ -301,7 +308,7 @@ pub(crate) fn crypto_chacha20_decrypt<E: From<String>>(
         );
     }
     let (nonce_bytes, ct) = buf.split_at(12);
-    let cipher = match ChaCha20Poly1305::new_from_slice(&k) {
+    let cipher = match ChaCha20Poly1305::new_from_slice(k) {
         Ok(c) => c,
         Err(e) => return IpeResult::Err(format!("Crypto.chacha20Decrypt: {}", e).into()),
     };
@@ -320,22 +327,19 @@ pub(crate) fn crypto_chacha20_decrypt<E: From<String>>(
     }
 }
 
-// PBKDF2-HMAC-SHA256, 100k iters, 32-byte key, returned base64-encoded.
-// `pub(crate)`, NOT a public runtime API or kernel: it returns a raw `String`,
-// so it is reached only through the typed `_key` variants below, which promote
-// the PBKDF2 output into an opaque `Key`. There is no bare-`String`-key
-// derivation spelling reachable from Ipê source or from outside this crate.
+/// PBKDF2-HMAC-SHA256 over `password` and `salt`: the 32 raw derived bytes as a `Key`.
+///
+/// The derived bytes live only in a zeroized buffer until promoted.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn crypto_aes_key_from_password(password: String, salt: String) -> String {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    let mut key = [0u8; AEAD_KEY_BYTES];
+fn derive_password_key(password: &str, salt: &str) -> Key {
+    let mut key = zeroize::Zeroizing::new([0u8; AEAD_KEY_BYTES]);
     pbkdf2::pbkdf2_hmac::<sha2::Sha256>(
         password.as_bytes(),
         salt.as_bytes(),
         PBKDF2_ITERS,
-        &mut key,
+        key.as_mut_slice(),
     );
-    STANDARD.encode(key)
+    crypto_key_promote(&key)
 }
 
 // Crypto.aesKeyFromPassword : String -> String -> Key
@@ -344,13 +348,13 @@ pub(crate) fn crypto_aes_key_from_password(password: String, salt: String) -> St
 // only be passed to typed AEAD operations, making a role-swap a compile error.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn crypto_aes_key_from_password_key(password: String, salt: String) -> Key {
-    crypto_key_promote(crypto_aes_key_from_password(password, salt))
+    derive_password_key(&password, &salt)
 }
 
 // Crypto.chachaKeyFromPassword : String -> String -> Key
 #[cfg(not(target_arch = "wasm32"))]
 pub fn crypto_chacha_key_from_password_key(password: String, salt: String) -> Key {
-    crypto_key_promote(crypto_aes_key_from_password(password, salt))
+    derive_password_key(&password, &salt)
 }
 
 // ── Concrete (non-generic) wrappers for generated Ipê code ─────────────
@@ -424,9 +428,19 @@ mod tests {
     use crate::entropy::EntropyError;
     use crate::{IpeError, IpeErrorKind};
 
-    /// The base64 form of a 32-byte all-zero key, which `aead_read_key` accepts.
-    fn key() -> String {
-        format!("{}=", "A".repeat(43))
+    /// A `Key` of `len` zero bytes.
+    #[allow(clippy::expect_used)] // a non-empty test key always builds
+    fn key_of_len(len: usize) -> Key {
+        match crypto_key_from_bytes(vec![0; len]) {
+            IpeMaybe::Just(k) => Some(k),
+            IpeMaybe::Nothing => None,
+        }
+        .expect("a non-empty key")
+    }
+
+    /// The 32-byte all-zero key, which `aead_read_key` accepts.
+    fn key() -> Key {
+        key_of_len(AEAD_KEY_BYTES)
     }
 
     fn is_unavailable(r: &IpeResult<IpeError, String>) -> bool {
@@ -441,10 +455,10 @@ mod tests {
     #[test]
     fn aes_gcm_encrypt_refuses_without_entropy() {
         let refused: IpeResult<IpeError, String> =
-            crypto_aes_gcm_encrypt_with(|_| Err(EntropyError), key(), "msg".to_string());
+            crypto_aes_gcm_encrypt_with(|_| Err(EntropyError), &key(), "msg".to_string());
         assert!(is_unavailable(&refused), "{refused:?}");
         let sealed: IpeResult<IpeError, String> =
-            crypto_aes_gcm_encrypt_with(|_| Ok(()), key(), "msg".to_string());
+            crypto_aes_gcm_encrypt_with(|_| Ok(()), &key(), "msg".to_string());
         assert!(matches!(sealed, IpeResult::Ok(_)), "{sealed:?}");
     }
 
@@ -453,10 +467,104 @@ mod tests {
     #[test]
     fn chacha20_encrypt_refuses_without_entropy() {
         let refused: IpeResult<IpeError, String> =
-            crypto_chacha20_encrypt_with(|_| Err(EntropyError), key(), "msg".to_string());
+            crypto_chacha20_encrypt_with(|_| Err(EntropyError), &key(), "msg".to_string());
         assert!(is_unavailable(&refused), "{refused:?}");
         let sealed: IpeResult<IpeError, String> =
-            crypto_chacha20_encrypt_with(|_| Ok(()), key(), "msg".to_string());
+            crypto_chacha20_encrypt_with(|_| Ok(()), &key(), "msg".to_string());
         assert!(matches!(sealed, IpeResult::Ok(_)), "{sealed:?}");
+    }
+
+    /// The kernel-error text of `r`, when it is an `Err`.
+    fn err_text(r: &IpeResult<IpeError, String>) -> Option<String> {
+        match r {
+            IpeResult::Err(e) => Some(format!("{e:?}")),
+            IpeResult::Ok(_) => None,
+        }
+    }
+
+    /// An AEAD key of any length but 32 raw bytes is refused by all four
+    /// kernels, and the refusal names the length, never a key byte.
+    #[test]
+    fn aead_refuses_a_key_that_is_not_32_raw_bytes() {
+        for len in [31, 33] {
+            let key = match crypto_key_from_bytes(vec![0xa7; len]) {
+                IpeMaybe::Just(k) => k,
+                IpeMaybe::Nothing => return,
+            };
+            let results: [IpeResult<IpeError, String>; 4] = [
+                crypto_aes_gcm_encrypt(&key, "msg".to_owned()),
+                crypto_aes_gcm_decrypt(&key, "AAAA".to_owned()),
+                crypto_chacha20_encrypt(&key, "msg".to_owned()),
+                crypto_chacha20_decrypt(&key, "AAAA".to_owned()),
+            ];
+            for r in &results {
+                let text = err_text(r).unwrap_or_default();
+                assert!(
+                    text.contains(&format!("key must be exactly 32 bytes, got {len}")),
+                    "{text}"
+                );
+                assert!(!text.to_lowercase().contains("a7"), "{text}");
+            }
+        }
+    }
+
+    /// The 44-character base64 spelling of a 32-byte key is 44 raw bytes, so it
+    /// is refused: a key holds one encoding, its raw bytes.
+    #[test]
+    fn aead_refuses_a_base64_spelled_key() {
+        let spelled = match crypto_key_from_string(format!("{}=", "A".repeat(43))) {
+            IpeMaybe::Just(k) => k,
+            IpeMaybe::Nothing => return,
+        };
+        let refused: IpeResult<IpeError, String> =
+            crypto_aes_gcm_encrypt(&spelled, "msg".to_owned());
+        let text = err_text(&refused).unwrap_or_default();
+        assert!(text.contains("got 44"), "{text}");
+    }
+
+    /// A 32-byte raw key round-trips through both AEAD ciphers.
+    #[test]
+    fn aead_round_trips_under_a_32_byte_raw_key() {
+        let key = key_of_len(AEAD_KEY_BYTES);
+        let sealed: IpeResult<IpeError, String> = crypto_aes_gcm_encrypt(&key, "hello".to_owned());
+        let IpeResult::Ok(ct) = sealed else {
+            assert!(false, "AES-GCM must seal under a 32-byte key");
+            return;
+        };
+        let opened: IpeResult<IpeError, String> = crypto_aes_gcm_decrypt(&key, ct);
+        assert!(
+            matches!(&opened, IpeResult::Ok(pt) if pt == "hello"),
+            "{opened:?}"
+        );
+        let sealed: IpeResult<IpeError, String> = crypto_chacha20_encrypt(&key, "hello".to_owned());
+        let IpeResult::Ok(ct) = sealed else {
+            assert!(false, "ChaCha20-Poly1305 must seal under a 32-byte key");
+            return;
+        };
+        let opened: IpeResult<IpeError, String> = crypto_chacha20_decrypt(&key, ct);
+        assert!(
+            matches!(&opened, IpeResult::Ok(pt) if pt == "hello"),
+            "{opened:?}"
+        );
+    }
+
+    /// PBKDF2 interop pin: the derived key holds the same 32 bytes the
+    /// base64-in-`Key` encoding stored, so existing ciphertexts stay decryptable.
+    #[test]
+    fn pbkdf2_key_bytes_are_unchanged() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let stored = STANDARD
+            .decode("A5Si7eMyyaE+uC6bJGMWBMMd+Xi04vD70sVJlE+deaU=")
+            .unwrap_or_default();
+        let derived = crypto_aes_key_from_password_key("password".to_owned(), "salt".to_owned());
+        assert_eq!(
+            crate::crypto_core::crypto_key_reveal(&derived),
+            stored.as_slice()
+        );
+        let chacha = crypto_chacha_key_from_password_key("password".to_owned(), "salt".to_owned());
+        assert!(
+            chacha == derived,
+            "both derivations share one PBKDF2 output"
+        );
     }
 }
