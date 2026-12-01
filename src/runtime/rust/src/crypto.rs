@@ -91,6 +91,9 @@ impl std::fmt::Display for AeadKeyLength {
 }
 
 /// The 32 raw bytes of `key`, or the refusal naming its length.
+///
+/// The fixed-width borrow is what lets each cipher use its infallible
+/// constructor: a key of any other width never reaches one.
 #[cfg(not(target_arch = "wasm32"))]
 fn aead_read_key<'k>(
     kernel: &'static str,
@@ -146,12 +149,7 @@ fn crypto_aes_gcm_encrypt_with<E: From<String> + FromUnavailable>(
         Ok(k) => k,
         Err(refusal) => return IpeResult::Err(refusal.to_string().into()),
     };
-    // aead_read_key proved len == 32 just above, so the Err is structurally
-    // unreachable — but propagate into the existing IpeResult channel rather than panic.
-    let cipher = match Aes256Gcm::new_from_slice(k) {
-        Ok(c) => c,
-        Err(e) => return IpeResult::Err(format!("Crypto.aesGcmEncrypt: {}", e).into()),
-    };
+    let cipher = Aes256Gcm::new(k.into());
     let mut nonce_bytes = [0u8; 12];
     if fill(&mut nonce_bytes).is_err() {
         return IpeResult::Err(E::from_unavailable(
@@ -196,10 +194,7 @@ pub(crate) fn crypto_aes_gcm_decrypt<E: From<String>>(
         );
     }
     let (nonce_bytes, ct) = buf.split_at(12);
-    let cipher = match Aes256Gcm::new_from_slice(k) {
-        Ok(c) => c,
-        Err(e) => return IpeResult::Err(format!("Crypto.aesGcmDecrypt: {}", e).into()),
-    };
+    let cipher = Aes256Gcm::new(k.into());
     match cipher.decrypt(Nonce::from_slice(nonce_bytes), ct) {
         // A Ipê String is UTF-8 by construction.  oracle returns string(pt)
         // , but lossy-replacing invalid UTF-8 here
@@ -260,10 +255,7 @@ fn crypto_chacha20_encrypt_with<E: From<String> + FromUnavailable>(
         Ok(k) => k,
         Err(refusal) => return IpeResult::Err(refusal.to_string().into()),
     };
-    let cipher = match ChaCha20Poly1305::new_from_slice(k) {
-        Ok(c) => c,
-        Err(e) => return IpeResult::Err(format!("Crypto.chacha20Encrypt: {}", e).into()),
-    };
+    let cipher = ChaCha20Poly1305::new(k.into());
     let mut nonce_bytes = [0u8; 12];
     if fill(&mut nonce_bytes).is_err() {
         return IpeResult::Err(E::from_unavailable(
@@ -308,10 +300,7 @@ pub(crate) fn crypto_chacha20_decrypt<E: From<String>>(
         );
     }
     let (nonce_bytes, ct) = buf.split_at(12);
-    let cipher = match ChaCha20Poly1305::new_from_slice(k) {
-        Ok(c) => c,
-        Err(e) => return IpeResult::Err(format!("Crypto.chacha20Decrypt: {}", e).into()),
-    };
+    let cipher = ChaCha20Poly1305::new(k.into());
     match cipher.decrypt(Nonce::from_slice(nonce_bytes), ct) {
         // A Ipê String is UTF-8 by construction (see aesGcmDecrypt note). Reject
         // non-UTF-8 plaintext with a structured Err rather than lossy-corrupting it.
