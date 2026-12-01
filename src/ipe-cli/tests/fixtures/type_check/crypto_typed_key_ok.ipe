@@ -7,8 +7,9 @@ import Ipe.Io as Io
 -- SECURITY: the typed-`Key` path. A `Key` is built once at the parse boundary
 -- (`keyFromString : String -> Maybe Key`); every keyed operation — `hmacSha256`
 -- and the AEAD encrypt/decrypt pair — then consumes that `Key`, so the key
--- material is never a confusable bare `String` at a call site. This program
--- must type-check.
+-- material is never a confusable bare `String` at a call site. The key is 32
+-- bytes, the one length the AEAD functions accept. This program must
+-- type-check.
 sign : Crypto.Key -> String -> String
 sign key message =
     Crypto.macToHex (Crypto.hmacSha256 key (Bytes.fromString message))
@@ -28,7 +29,7 @@ report key =
 
 main : Task ()
 main =
-    case Crypto.keyFromString "s3cret-signing-key" of
+    case Crypto.keyFromString "s3cret-signing-key-of-32-bytes!!" of
         Just key ->
             Io.println (report key)
 

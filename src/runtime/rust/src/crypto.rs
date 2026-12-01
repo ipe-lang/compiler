@@ -428,14 +428,27 @@ mod tests {
     use crate::entropy::EntropyError;
     use crate::{IpeError, IpeErrorKind};
 
-    /// A `Key` of `len` zero bytes.
-    #[allow(clippy::expect_used)] // a non-empty test key always builds
-    fn key_of_len(len: usize) -> Key {
-        match crypto_key_from_bytes(vec![0; len]) {
+    /// The `Key` a test built; a refused construction fails the test.
+    fn built(key: IpeMaybe<Key>) -> Key {
+        match key {
             IpeMaybe::Just(k) => Some(k),
             IpeMaybe::Nothing => None,
         }
-        .expect("a non-empty key")
+        .expect("a non-empty test key builds")
+    }
+
+    /// A `Key` of `len` zero bytes.
+    fn key_of_len(len: usize) -> Key {
+        built(crypto_key_from_bytes(vec![0; len]))
+    }
+
+    /// The ciphertext or plaintext of `r`; an `Err` fails the test.
+    fn sealed_text(r: IpeResult<IpeError, String>) -> String {
+        match r {
+            IpeResult::Ok(text) => Ok(text),
+            IpeResult::Err(e) => Err(e),
+        }
+        .expect("the AEAD call succeeds under a 32-byte key")
     }
 
     /// The 32-byte all-zero key, which `aead_read_key` accepts.
@@ -486,11 +499,8 @@ mod tests {
     /// kernels, and the refusal names the length, never a key byte.
     #[test]
     fn aead_refuses_a_key_that_is_not_32_raw_bytes() {
-        for len in [31, 33] {
-            let key = match crypto_key_from_bytes(vec![0xa7; len]) {
-                IpeMaybe::Just(k) => k,
-                IpeMaybe::Nothing => return,
-            };
+        for len in [1, 18, 31, 33, 44, 64] {
+            let key = built(crypto_key_from_bytes(vec![0xa7; len]));
             let results: [IpeResult<IpeError, String>; 4] = [
                 crypto_aes_gcm_encrypt(&key, "msg".to_owned()),
                 crypto_aes_gcm_decrypt(&key, "AAAA".to_owned()),
@@ -503,7 +513,8 @@ mod tests {
                     text.contains(&format!("key must be exactly 32 bytes, got {len}")),
                     "{text}"
                 );
-                assert!(!text.to_lowercase().contains("a7"), "{text}");
+                let lower = text.to_lowercase();
+                assert!(!lower.contains("a7") && !lower.contains("167"), "{text}");
             }
         }
     }
@@ -512,10 +523,7 @@ mod tests {
     /// is refused: a key holds one encoding, its raw bytes.
     #[test]
     fn aead_refuses_a_base64_spelled_key() {
-        let spelled = match crypto_key_from_string(format!("{}=", "A".repeat(43))) {
-            IpeMaybe::Just(k) => k,
-            IpeMaybe::Nothing => return,
-        };
+        let spelled = built(crypto_key_from_string(format!("{}=", "A".repeat(43))));
         let refused: IpeResult<IpeError, String> =
             crypto_aes_gcm_encrypt(&spelled, "msg".to_owned());
         let text = err_text(&refused).unwrap_or_default();
@@ -527,20 +535,14 @@ mod tests {
     fn aead_round_trips_under_a_32_byte_raw_key() {
         let key = key_of_len(AEAD_KEY_BYTES);
         let sealed: IpeResult<IpeError, String> = crypto_aes_gcm_encrypt(&key, "hello".to_owned());
-        let IpeResult::Ok(ct) = sealed else {
-            assert!(false, "AES-GCM must seal under a 32-byte key");
-            return;
-        };
+        let ct = sealed_text(sealed);
         let opened: IpeResult<IpeError, String> = crypto_aes_gcm_decrypt(&key, ct);
         assert!(
             matches!(&opened, IpeResult::Ok(pt) if pt == "hello"),
             "{opened:?}"
         );
         let sealed: IpeResult<IpeError, String> = crypto_chacha20_encrypt(&key, "hello".to_owned());
-        let IpeResult::Ok(ct) = sealed else {
-            assert!(false, "ChaCha20-Poly1305 must seal under a 32-byte key");
-            return;
-        };
+        let ct = sealed_text(sealed);
         let opened: IpeResult<IpeError, String> = crypto_chacha20_decrypt(&key, ct);
         assert!(
             matches!(&opened, IpeResult::Ok(pt) if pt == "hello"),

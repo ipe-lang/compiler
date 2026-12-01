@@ -704,9 +704,10 @@ mod tests_core {
     // test-setup error and fails the test rather than silently skipping.
     fn key_of(m: IpeMaybe<Key>) -> Key {
         match m {
-            IpeMaybe::Just(k) => k,
-            IpeMaybe::Nothing => panic!("test key construction returned Nothing"),
+            IpeMaybe::Just(k) => Some(k),
+            IpeMaybe::Nothing => None,
         }
+        .expect("test key construction returned Nothing")
     }
 
     const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
