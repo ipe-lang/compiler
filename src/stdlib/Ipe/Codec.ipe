@@ -471,9 +471,10 @@ encodeMaybe encElem m =
 
 
 -- | `dict value` — a JSON object whose values are `value`s ⇄ `Dict String a`.
--- Keys are the object keys (strings); values run through the element codec. A
--- malformed value is a typed `Err`, never a partial dictionary. A dict is one
--- JSON-in-TEXT column (`SBlob`).
+-- Keys are the object keys (strings); values run through the element codec.
+-- Keys are written in ascending key order (`Dict.toList`). A malformed value
+-- is a typed `Err`, never a partial dictionary. A dict is one JSON-in-TEXT
+-- column (`SBlob`).
 dict : Codec a -> Codec (Dict String a)
 dict value =
     case value of

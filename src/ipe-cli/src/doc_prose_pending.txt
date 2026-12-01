@@ -536,14 +536,6 @@ Ipe.Json.Decode.oneOf
 Ipe.Json.Decode.string
 Ipe.Json.Decode.succeed
 Ipe.Json.Decode.value
-Ipe.Json.Encode.bool
-Ipe.Json.Encode.encode
-Ipe.Json.Encode.float
-Ipe.Json.Encode.int
-Ipe.Json.Encode.list
-Ipe.Json.Encode.null
-Ipe.Json.Encode.object
-Ipe.Json.Encode.string
 Ipe.Jwt.audience
 Ipe.Jwt.claims
 Ipe.Jwt.decode
