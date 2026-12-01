@@ -3410,7 +3410,7 @@ fn process_run_sync(
     combined.extend_from_slice(&streams.stderr);
 
     Ok(ProcessCapture {
-        text: process_text(cmd, ForeignText::ProcessOutput, combined)?,
+        text: process_text(cmd, ForeignText::CombinedOutput, combined)?,
         success: streams.status.success(),
         status: format!("{}", streams.status),
     })
@@ -3548,8 +3548,8 @@ fn process_run_with_sync(
 
     let streams = run_piped(cmd, builder, bounds, OutputCeiling::PerStream)?;
 
-    let stdout = process_text(cmd, ForeignText::ProcessStdout, streams.stdout)?;
-    let stderr = process_text(cmd, ForeignText::ProcessStderr, streams.stderr)?;
+    let stdout = process_text(cmd, ForeignText::Stdout, streams.stdout)?;
+    let stderr = process_text(cmd, ForeignText::Stderr, streams.stderr)?;
 
     #[allow(non_snake_case)]
     Ok(ProcessRunOutput {
@@ -9589,16 +9589,21 @@ mod argv_tests {
         let all = decode_args(bad().into_iter()).map(|_| ());
         let one = decode_arg_at(bad().into_iter(), 1).map(|_| ());
         for refused in [all, one] {
-            match refused {
-                Err(IpeError::Error(IpeErrorKind::InvalidInput, info)) => {
-                    assert!(
-                        !info.message.contains("secret"),
-                        "refusal echoed argv bytes: {}",
-                        info.message
-                    );
-                }
-                other => panic!("non-UTF-8 argument must be refused, got {other:?}"),
-            }
+            assert!(
+                matches!(
+                    &refused,
+                    Err(IpeError::Error(IpeErrorKind::InvalidInput, _))
+                ),
+                "non-UTF-8 argument must be refused, got {refused:?}"
+            );
+            let Err(IpeError::Error(_, info)) = refused else {
+                return;
+            };
+            assert!(
+                !info.message.contains("secret"),
+                "refusal echoed argv bytes: {}",
+                info.message
+            );
         }
         assert!(matches!(
             decode_arg_at(bad().into_iter(), 0),

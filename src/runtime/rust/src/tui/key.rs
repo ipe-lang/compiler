@@ -48,6 +48,30 @@ impl TuiKey {
     }
 }
 
+/// Whether a wire `(kind, value)` pair is Shift-Tab (back-tab).
+///
+/// Shift-Tab names no kind of its own: it is the `other` key `ESC [ Z`, or
+/// `ESC [ 1 ; <modifier> Z` with Shift in the modifier. Any other `other`
+/// value is not Shift-Tab, whatever bytes it holds.
+pub(crate) fn is_back_tab(kind: &str, value: &str) -> bool {
+    if kind != "other" {
+        return false;
+    }
+    let Some(params) = value
+        .strip_prefix("\x1b[")
+        .and_then(|rest| rest.strip_suffix('Z'))
+    else {
+        return false;
+    };
+    match csi_params(params.as_bytes()) {
+        Some((CsiParam::Omitted | CsiParam::Number(1), CsiParam::Omitted)) => params.is_empty(),
+        Some((CsiParam::Omitted | CsiParam::Number(1), modifier)) => {
+            with_modifier(TuiKey::default(), modifier).is_some_and(|key| key.shift)
+        }
+        _ => false,
+    }
+}
+
 /// Uppercase hexadecimal digits, indexed by nibble.
 const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 
@@ -565,6 +589,37 @@ mod tests {
             decode_key(b"\x1b[Z"),
             (TuiKey::val("other", "\x1b[Z".into()), 3)
         );
+    }
+
+    // Shift-Tab is exactly `ESC [ Z` or its Shift-modified CSI form; no other
+    // `other` key holding a `Z` moves focus back.
+    #[test]
+    fn back_tab_is_only_the_csi_z_sequence() {
+        for back in ["\x1b[Z", "\x1b[1;2Z", "\x1b[;2Z", "\x1b[1;6Z"] {
+            assert!(is_back_tab("other", back), "{back:?}");
+        }
+        for not_back in [
+            "\x1b[[Z",
+            "\x1bOZ",
+            "\x1b[2Z",
+            "\x1b[1Z",
+            "\x1b[1;5Z",
+            "\x1b[1;1Z",
+            "\x1b[1;0Z",
+            "\x1b[?Z",
+            "\x1b[<0;Z",
+            "\x1b[1;2;3Z",
+            "\x1b[Z ",
+            "Z",
+        ] {
+            assert!(!is_back_tab("other", not_back), "{not_back:?}");
+        }
+        assert!(!is_back_tab("char", "\x1b[Z"));
+        // Every decoded Shift-Tab spelling is a back-tab on the wire.
+        for seq in [&b"\x1b[Z"[..], &b"\x1b[1;2Z"[..]] {
+            let (kind, value) = wire_key(decode_key(seq).0);
+            assert!(is_back_tab(&kind, &value), "{seq:?}");
+        }
     }
 
     // An SGR mouse report carries only digits and `;`; any other body is the

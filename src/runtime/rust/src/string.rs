@@ -2337,11 +2337,11 @@ mod foreign {
         #[cfg(feature = "http_client")]
         ResponseStream,
         /// A child process's stdout and stderr captured together.
-        ProcessOutput,
+        CombinedOutput,
         /// A child process's stdout captured alone.
-        ProcessStdout,
+        Stdout,
         /// A child process's stderr captured alone.
-        ProcessStderr,
+        Stderr,
         /// A child process's pseudo-terminal output.
         #[cfg(unix)]
         PtyOutput,
@@ -2358,9 +2358,9 @@ mod foreign {
                 Self::ResponseBody => "http: response body",
                 #[cfg(feature = "http_client")]
                 Self::ResponseStream => "http stream: response body",
-                Self::ProcessOutput => "process: output",
-                Self::ProcessStdout => "process: stdout",
-                Self::ProcessStderr => "process: stderr",
+                Self::CombinedOutput => "process: output",
+                Self::Stdout => "process: stdout",
+                Self::Stderr => "process: stderr",
                 #[cfg(unix)]
                 Self::PtyOutput => "process: pty output",
             }
@@ -2538,13 +2538,13 @@ mod foreign {
 
         #[test]
         fn process_refusal_names_the_stream_and_offset_only() {
-            let mut sources = vec![
-                (ForeignText::ProcessOutput, "output"),
-                (ForeignText::ProcessStdout, "stdout"),
-                (ForeignText::ProcessStderr, "stderr"),
+            let sources = [
+                (ForeignText::CombinedOutput, "output"),
+                (ForeignText::Stdout, "stdout"),
+                (ForeignText::Stderr, "stderr"),
+                #[cfg(unix)]
+                (ForeignText::PtyOutput, "pty output"),
             ];
-            #[cfg(unix)]
-            sources.push((ForeignText::PtyOutput, "pty output"));
             for (source, word) in sources {
                 let refused = foreign_text(source, vec![b'o', b'k', 0xFF]);
                 assert_eq!(refused, Err(NotUtf8 { source, at: 2 }));
