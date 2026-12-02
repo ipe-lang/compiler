@@ -20,7 +20,7 @@ impl Builder<'_> {
             // as a `Float`, matching the reference compiler.  A *float* literal
             // (`1.6`) is concretely `Float`, never `Int` (Elm keeps `1.6 : Float`
             // distinct from the polymorphic `number`).
-            canon::Expr_::Int(_) => self.super_var(TyBounds::add(), span)?,
+            canon::Expr_::Int(_) => self.number_literal_var(span)?,
             canon::Expr_::Float(_) => self.float_var()?,
             canon::Expr_::Str(_) => self.string_var()?,
             canon::Expr_::CustomElementCtor(_) => self.custom_element_var()?,

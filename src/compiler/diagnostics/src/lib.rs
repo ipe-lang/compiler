@@ -22,7 +22,7 @@ pub mod terminal;
 pub use code::*;
 pub use diagnostic::{
     AliasExpansionKind, AliasRowFault, AppShape, Applicability, ArgCount, BindingSite,
-    COMPARABLE_TYPES, CalleeDemand, Candidates, CaseDefect, CmdSubShapeMismatch,
+    COMPARABLE_TYPES, CalleeDemand, Candidates, CaseDefect, ClassRefusal, CmdSubShapeMismatch,
     CodecAutoRejection, ConsentError, Construct, CtorWithheld, CustomElementRefusal,
     CustomElementShape, DResult, Diagnostic, DutyOrigin, EditTarget, EmitSite, Expected,
     ExpectedSet, ExposingDefect, Feature, FfiError, GENERIC_ORDERED_TYPES, GenericAppEntryReach,

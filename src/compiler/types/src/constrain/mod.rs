@@ -287,6 +287,11 @@ pub struct Builder<'a> {
     /// occurrence's fresh flex here, in traversal order. Scoped to exactly one
     /// signature instantiation by [`Builder::instantiate_logging_wildcards`].
     pub wildcard_log: Option<Vec<VarId>>,
+    /// While `Some`, [`Builder::instantiate_in`] gives each class-named
+    /// annotation variable of a flexible instantiation its class closure,
+    /// blamed at the span. Scoped to exactly one use of a typed binding by
+    /// [`Builder::instantiate_annotation_use`].
+    pub annotated_use: Option<Span>,
     /// One entry per *cross-module* reference to an untyped top-level binding
     /// (`Builder::current_home != source.0`). A same-module reference keeps
     /// sharing `untyped[key]` directly (unchanged monomorphic-within-module
@@ -522,6 +527,9 @@ pub struct SuperVar {
     pub home: ModuleHome,
     /// The kernel reference that imposed `bounds`, when one did.
     pub origin: Option<DutyOrigin>,
+    /// Whether the variable is a number literal's, which no generic type
+    /// can hold.
+    pub literal: bool,
 }
 
 /// A callback-result duty a higher-order kernel reference imposed.

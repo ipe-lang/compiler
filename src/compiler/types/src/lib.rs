@@ -57,7 +57,7 @@ pub use pairing::{ArgPairs, ConHead, EmittedHeads, HeadIdentity, TyPairs, paired
 pub use solve::{BUDGET_ENV, Budget, DEFAULT_SOLVER_BUDGET, SolverSteps, SolverStepsError};
 pub use ty::{
     ObligationBit, ObligationClass, RETRY_POLICY_FIELDS, RowTail, SolverVar, Ty, TyBounds,
-    VarCeiling, is_solver_var, obligation_class, tag_solver_var,
+    VarCeiling, VarName, is_solver_var, obligation_class, tag_solver_var,
 };
 
 use constrain::{
@@ -994,6 +994,7 @@ fn infer_core(
         span,
         home,
         origin,
+        literal,
     } in &generated.super_vars
     {
         let site = RefusalSite {
@@ -1003,6 +1004,23 @@ fn infer_core(
         };
         let root = lift!(uf.find(*v));
         match lift!(uf.content(root)) {
+            // A number literal settled on a declared `number` variable: no
+            // literal can be written in a generic Rust type.
+            Content::Super {
+                rigid: Some(name), ..
+            } if *literal
+                && VarName::of_skolem(interner, *name).class() == Some(TypeClass::Number) =>
+            {
+                return Err(InferError::sited(
+                    declared_class_refusal(
+                        interner,
+                        *name,
+                        ipe_diagnostics::ClassRefusal::NumberLiteral,
+                        *span,
+                    ),
+                    home,
+                ));
+            }
             // An unpinned `Number` flex defaults to `Int` — an untyped
             // `\a b -> a + b` is `Int`, not an under-determined generic.
             // Ordering / equality flexes carry no numeric default, so an unpinned
@@ -3052,6 +3070,29 @@ fn stated_origin(origin: &DutyOrigin) -> Option<ipe_diagnostics::DutyOrigin> {
         kernel_label: format!("{}.{}", decl.qualifier, decl.name).into_boxed_str(),
         at: origin.at(),
     })
+}
+
+/// The IPE-T0014 refusal of the class-named annotation variable `name` at
+/// `span`, for `reason`.
+pub(crate) fn declared_class_refusal(
+    interner: &Interner,
+    name: crate::ty::SkolemName,
+    reason: ipe_diagnostics::ClassRefusal,
+    span: Span,
+) -> Diagnostic {
+    let Some(var) = interner.resolve(name.symbol()) else {
+        return Diagnostic::CompilerBug {
+            where_: "ipe_types::declared_class_refusal",
+            detail: "a class-named annotation variable has no spelling in the interner".to_owned(),
+        };
+    };
+    Diagnostic::Type {
+        span,
+        msg: TypeError::DeclaredClassRefusal {
+            var: var.into(),
+            reason,
+        },
+    }
 }
 
 /// The IPE-T0014 refusal of `ty` for `owed` at `span`, stating `origin`.
@@ -11542,6 +11583,125 @@ h x =
                 TypeError::TypeMismatch { .. }
             )),
             "the scoped solve must refuse `Store.Asc == LT` too: {results:?}"
+        );
+    }
+
+    /// The class a type-variable spelling declares, by prefix.
+    #[test]
+    fn class_prefix_spellings() {
+        for (spelling, declared) in [
+            ("number", VarName::Class(TypeClass::Number)),
+            ("number1", VarName::Class(TypeClass::Number)),
+            ("comparableKey", VarName::Class(TypeClass::Comparable)),
+            ("appendable", VarName::Class(TypeClass::Appendable)),
+            ("equatable2", VarName::Class(TypeClass::Equatable)),
+            ("compappend", VarName::CompAppend),
+            ("num", VarName::Plain),
+            ("a", VarName::Plain),
+            ("comparabl", VarName::Plain),
+        ] {
+            assert_eq!(VarName::of_spelling(spelling), declared, "`{spelling}`");
+        }
+    }
+
+    /// A duty set names the narrowest class whose closure covers it.
+    #[test]
+    fn narrowest_class_covering_a_duty_set() {
+        assert_eq!(TyBounds::eq().narrowest_class(), Some(TypeClass::Equatable));
+        assert_eq!(
+            TyBounds::ord().narrowest_class(),
+            Some(TypeClass::Comparable)
+        );
+        assert_eq!(TyBounds::add().narrowest_class(), Some(TypeClass::Number));
+        assert_eq!(
+            TyBounds::appendable()
+                .union(TyBounds::ord())
+                .narrowest_class(),
+            None,
+            "no class declares ordering and appending together"
+        );
+    }
+
+    /// The class refusal a source's inference ends in, if it ends in one.
+    fn class_refusal(src: &str) -> Option<ipe_diagnostics::ClassRefusal> {
+        let (solved, _, _) = infer_src(&format!("{M2C_HDR}{src}"));
+        match solved {
+            Err(Diagnostic::Type {
+                msg: TypeError::DeclaredClassRefusal { reason, .. },
+                ..
+            }) => Some(reason),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_declared_class_refuses_a_duty_its_name_does_not_declare() {
+        use ipe_diagnostics::ClassRefusal::Undeclared;
+        for (src, declared, write) in [
+            (
+                "f : comparable -> comparable -> comparable\nf a b =\n    a + b\n\nmain =\n    f 1 2\n",
+                TypeClass::Comparable,
+                Some(TypeClass::Number),
+            ),
+            (
+                "f : equatable -> equatable -> Bool\nf a b =\n    a < b\n\nmain =\n    f 1 2\n",
+                TypeClass::Equatable,
+                Some(TypeClass::Comparable),
+            ),
+            (
+                "f : appendable -> Bool\nf a =\n    a < a\n\nmain =\n    f \"x\"\n",
+                TypeClass::Appendable,
+                None,
+            ),
+        ] {
+            assert_eq!(
+                class_refusal(src),
+                Some(Undeclared { declared, write }),
+                "`{src}`"
+            );
+        }
+    }
+
+    #[test]
+    fn a_number_literal_never_takes_a_declared_number_type() {
+        assert_eq!(
+            class_refusal("inc : number -> number\ninc n =\n    n + 1\n\nmain =\n    inc 2\n"),
+            Some(ipe_diagnostics::ClassRefusal::NumberLiteral)
+        );
+    }
+
+    #[test]
+    fn compappend_is_refused() {
+        assert_eq!(
+            class_refusal("f : compappend -> compappend\nf a =\n    a\n\nmain =\n    f \"x\"\n"),
+            Some(ipe_diagnostics::ClassRefusal::CompAppend)
+        );
+    }
+
+    #[test]
+    fn a_declared_class_admits_every_duty_of_its_closure() {
+        for src in [
+            "f : number -> number -> number\nf a b =\n    if a < b then a * b else a - b\n\nmain =\n    f 1 2\n",
+            "f : comparable -> comparable -> Bool\nf a b =\n    a == b\n\nmain =\n    f \"x\" \"y\"\n",
+            "f : equatable -> equatable -> Bool\nf a b =\n    a /= b\n\nmain =\n    f [ 1 ] [ 2 ]\n",
+        ] {
+            let (solved, _, _) = infer_src(&format!("{M2C_HDR}{src}"));
+            assert!(solved.is_ok(), "`{src}` must typecheck: {solved:?}");
+        }
+    }
+
+    /// A use holds the type it passes to the class the name declares, not the
+    /// duties the body happens to exercise.
+    #[test]
+    fn a_use_is_held_to_the_declared_class() {
+        let src = "f : comparable -> comparable -> Bool\nf a b =\n    a == b\n\nmain =\n    f [ 1 ] [ 2 ]\n";
+        let (solved, _, _) = infer_src(&format!("{M2C_HDR}{src}"));
+        assert!(
+            is_type_error(&solved, |m| matches!(
+                m,
+                TypeError::SuperTypeUnsatisfied { .. }
+            )),
+            "a list is not comparable: {solved:?}"
         );
     }
 }

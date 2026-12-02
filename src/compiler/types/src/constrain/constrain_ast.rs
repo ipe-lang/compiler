@@ -454,7 +454,7 @@ impl Builder<'_> {
     ) -> DResult<VarId> {
         let key = (module.to_vec(), name);
         if let Some(ty) = self.top_level.get(&key).cloned() {
-            let (var, vars, wildcards) = self.instantiate_tracked(&ty)?;
+            let (var, vars, wildcards) = self.instantiate_annotation_use(&ty, span)?;
             let use_home = self.home()?;
             self.scheme_apps.push(SchemeApp {
                 home: module.to_vec(),

@@ -34,7 +34,7 @@ use crate::constrain::zonk_reported;
 use crate::doc::{VarLabel, VarNamer, ty_to_doc};
 use crate::homed::{InferError, ModuleHome};
 use crate::solve::{Budget, CalleeName, Constraint, ConstraintOrigin};
-use crate::ty::{Content, FlatType, SolverVar, Ty, TyBounds, merged_origin};
+use crate::ty::{Content, FlatType, SkolemName, SolverVar, Ty, TyBounds, VarName, merged_origin};
 use crate::unionfind::{UnionFind, VarId};
 
 /// Whether a concrete structure `flat` satisfies a variable's super-type
@@ -666,6 +666,46 @@ fn unify_nonstructure(
                     ));
                 }
                 _ => {}
+            }
+            // A class-named annotation variable owes exactly its name's
+            // closure: an inference super meets it only when the closure
+            // covers every duty the super owes, and the variable keeps its
+            // closure unchanged. A duty past the closure is refused at the
+            // definition, naming the class that would declare it.
+            let declared = |r: Option<SkolemName>| {
+                r.and_then(|name| {
+                    VarName::of_skolem(interner, name)
+                        .class()
+                        .map(|class| (name, class))
+                })
+            };
+            let declared_meets_flex =
+                match (declared(*r1), r2.is_none(), declared(*r2), r1.is_none()) {
+                    (Some(decl), true, _, _) => Some((decl, *b1, o1, *b2)),
+                    (_, _, Some(decl), true) => Some((decl, *b2, o2, *b1)),
+                    _ => None,
+                };
+            if let Some(((name, class), closure, closure_origin, offered)) = declared_meets_flex {
+                if !closure.covers(offered) {
+                    return Err(crate::declared_class_refusal(
+                        interner,
+                        name,
+                        ipe_diagnostics::ClassRefusal::Undeclared {
+                            declared: class,
+                            write: closure.union(offered).narrowest_class(),
+                        },
+                        span,
+                    ));
+                }
+                return uf.union(
+                    ra,
+                    rb,
+                    Content::Super {
+                        rigid: Some(name),
+                        bounds: closure,
+                        origin: closure_origin.clone(),
+                    },
+                );
             }
             let concrete_dispatch =
                 b1.has_number() || b2.has_number() || b1.has_append() || b2.has_append();

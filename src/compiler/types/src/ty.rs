@@ -30,8 +30,8 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use ipe_canon::ast as canon;
-use ipe_diagnostics::Span;
-use ipe_intern::Symbol;
+use ipe_diagnostics::{Span, TypeClass};
+use ipe_intern::{Interner, Symbol};
 use ipe_kernels::StdlibKernel;
 
 use crate::homed::ModuleHome;
@@ -628,6 +628,148 @@ const _: () = {
             && traited & concrete == 0
             && ObligationBit::ALL.len() == TyBounds::ALL_BITS.len(),
         "the obligation classes must partition TyBounds::ALL"
+    );
+};
+
+/// What an annotation variable's spelling declares about its bound.
+///
+/// Decided once per spelling by [`VarName::of_spelling`]; no other site reads
+/// the text of a type-variable name.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VarName {
+    /// No class prefix: a fully parametric variable.
+    Plain,
+    /// A class prefix (`number`, `comparable1`, `equatableKey`): the variable
+    /// carries exactly [`TyBounds::closure`] of the class.
+    Class(TypeClass),
+    /// The `compappend` prefix, which Ipê refuses: its `comparable` is
+    /// scalar-only, so the name would admit only `String`.
+    CompAppend,
+}
+
+/// The class prefixes, one row per [`TypeClass`] plus `compappend`.
+///
+/// A spelling declares the row whose prefix it starts with, so `number1` and
+/// `comparableKey` are distinct variables of their class (the Elm rule).
+const CLASS_PREFIXES: [(&str, VarName); 5] = [
+    ("number", VarName::Class(TypeClass::Number)),
+    ("comparable", VarName::Class(TypeClass::Comparable)),
+    ("appendable", VarName::Class(TypeClass::Appendable)),
+    ("equatable", VarName::Class(TypeClass::Equatable)),
+    ("compappend", VarName::CompAppend),
+];
+
+/// The bit a declaration occupies in the prefix-table coverage mask.
+const fn declaration_slot(name: VarName) -> u8 {
+    match name {
+        VarName::Plain => 0,
+        VarName::Class(TypeClass::Number) => 1,
+        VarName::Class(TypeClass::Comparable) => 2,
+        VarName::Class(TypeClass::Appendable) => 3,
+        VarName::Class(TypeClass::Equatable) => 4,
+        VarName::CompAppend => 5,
+    }
+}
+
+/// Build-time coverage: the prefix table names every class and `compappend`
+/// exactly once, and never `Plain`.
+const _: () = {
+    let mut mask = 0u8;
+    let mut rest: &[(&str, VarName)] = &CLASS_PREFIXES;
+    while let [(_, name), tail @ ..] = rest {
+        mask |= 1 << declaration_slot(*name);
+        rest = tail;
+    }
+    // IPE-RUST-AUDIT:ACCEPTED compile-time coverage assert — evaluated by the
+    // build, never a runtime panic path.
+    assert!(
+        mask == 0b11_1110 && CLASS_PREFIXES.len() == 5,
+        "CLASS_PREFIXES must hold one row per TypeClass plus compappend"
+    );
+};
+
+impl VarName {
+    /// The declaration the type-variable spelling `name` makes.
+    #[must_use]
+    pub fn of_spelling(name: &str) -> Self {
+        CLASS_PREFIXES
+            .iter()
+            .find(|(prefix, _)| name.starts_with(prefix))
+            .map_or(Self::Plain, |(_, declared)| *declared)
+    }
+
+    /// The declaration the annotation variable `name` makes.
+    #[must_use]
+    pub fn of_skolem(interner: &Interner, name: SkolemName) -> Self {
+        interner
+            .resolve(name.symbol())
+            .map_or(Self::Plain, Self::of_spelling)
+    }
+
+    /// The class this declaration fixes, if any.
+    #[must_use]
+    pub const fn class(self) -> Option<TypeClass> {
+        match self {
+            Self::Class(class) => Some(class),
+            Self::Plain | Self::CompAppend => None,
+        }
+    }
+}
+
+impl TyBounds {
+    /// Every obligation a variable named for `class` carries.
+    ///
+    /// The set depends on the name alone, never on a body, so the Rust bound
+    /// set the name emits is fixed and every admitted type meets all of it.
+    #[must_use]
+    pub const fn closure(class: TypeClass) -> Self {
+        match class {
+            TypeClass::Number => {
+                Self(Self::ADD | Self::SUB | Self::MUL | Self::ORD | Self::EQ | Self::SHOW)
+            }
+            TypeClass::Comparable => Self(Self::ORD | Self::EQ | Self::SHOW),
+            TypeClass::Equatable => Self(Self::EQ | Self::SHOW),
+            TypeClass::Appendable => Self(Self::APPEND),
+        }
+    }
+
+    /// Whether every obligation of `other` is in this set.
+    #[must_use]
+    pub const fn covers(self, other: Self) -> bool {
+        other.0 & !self.0 == 0
+    }
+
+    /// The narrowest class whose closure covers this set, if one does.
+    #[must_use]
+    pub const fn narrowest_class(self) -> Option<TypeClass> {
+        let mut rest: &[TypeClass] = &CLASS_ORDER;
+        while let [class, tail @ ..] = rest {
+            if Self::closure(*class).covers(self) {
+                return Some(*class);
+            }
+            rest = tail;
+        }
+        None
+    }
+}
+
+/// The classes from narrowest to widest, the order a fix names one in.
+const CLASS_ORDER: [TypeClass; 4] = [
+    TypeClass::Equatable,
+    TypeClass::Comparable,
+    TypeClass::Number,
+    TypeClass::Appendable,
+];
+
+/// Build-time lattice: `equatable` within `comparable` within `number`, as in Elm.
+const _: () = {
+    // IPE-RUST-AUDIT:ACCEPTED compile-time lattice assert — evaluated by the
+    // build, never a runtime panic path.
+    assert!(
+        TyBounds::closure(TypeClass::Number).covers(TyBounds::closure(TypeClass::Comparable))
+            && TyBounds::closure(TypeClass::Comparable)
+                .covers(TyBounds::closure(TypeClass::Equatable)),
+        "class closures must nest: equatable within comparable within number"
     );
 };
 

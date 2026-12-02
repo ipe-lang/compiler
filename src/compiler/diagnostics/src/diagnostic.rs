@@ -1450,6 +1450,23 @@ pub enum Owed {
     Interpolable,
 }
 
+/// Why a class-named type variable refuses a use.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ClassRefusal {
+    /// The body needs a duty outside the declared class; `write` is the
+    /// narrowest class whose name would declare it, when one would.
+    Undeclared {
+        declared: TypeClass,
+        write: Option<TypeClass>,
+    },
+    /// A number literal meets a `number` variable, whose Rust type no literal
+    /// can be written in.
+    NumberLiteral,
+    /// The `compappend` class, which Ipê does not have: its `comparable` holds
+    /// only scalars, so the class would admit `String` alone.
+    CompAppend,
+}
+
 /// Where a duty was imposed: the kernel that owes it and the reference to
 /// that kernel in the source.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -1612,6 +1629,15 @@ pub enum TypeError {
         owed: Owed,
         found: Box<TyDoc>,
         origin: Option<DutyOrigin>,
+    },
+    /// A type variable whose name declares a class (`number`, `comparable`,
+    /// `appendable`, `equatable`) meets a use its name does not declare.
+    /// [IPE-T0014]
+    DeclaredClassRefusal {
+        /// The variable as the signature spells it.
+        var: Box<str>,
+        /// What the declaration cannot admit.
+        reason: ClassRefusal,
     },
     /// A pattern in a binding position (lambda param, function-def head, or
     /// `let` binder) is refused: it can fail to match (`\(Just x) ->`, `\(1) ->`,
@@ -3289,6 +3315,7 @@ impl Diagnostic {
                 | TypeError::BuiltinRecordUpdate { .. }
                 | TypeError::CtorPatternArity { .. }
                 | TypeError::SuperTypeUnsatisfied { .. }
+                | TypeError::DeclaredClassRefusal { .. }
                 | TypeError::RefutablePatternParameter { .. }
                 | TypeError::OrPatternBindingMismatch { .. }
                 | TypeError::TaskArity { .. }
@@ -3564,7 +3591,9 @@ const fn type_code(msg: &TypeError) -> Code {
         TypeError::NoSuchField { .. } => IPE_T0012,
         TypeError::BuiltinRecordUpdate { .. } => IPE_T0017,
         TypeError::CtorPatternArity { .. } => IPE_T0013,
-        TypeError::SuperTypeUnsatisfied { .. } => IPE_T0014,
+        TypeError::SuperTypeUnsatisfied { .. } | TypeError::DeclaredClassRefusal { .. } => {
+            IPE_T0014
+        }
         TypeError::RefutablePatternParameter { .. } => IPE_T0015,
         TypeError::OrPatternBindingMismatch { .. } => IPE_T0019,
         TypeError::TaskArity { .. } => IPE_T0016,
@@ -3936,6 +3965,9 @@ fn type_help(msg: &TypeError) -> Vec<HelpLine> {
              write the concrete type the body needs (`List Int` instead of `any`)."
                 .into(),
         )],
+        TypeError::DeclaredClassRefusal { var, reason } => {
+            vec![HelpLine::Note(class_refusal_help(var, *reason))]
+        }
         TypeError::SuperTypeUnsatisfied {
             origin: Some(origin),
             ..
@@ -3952,6 +3984,30 @@ fn type_help(msg: &TypeError) -> Vec<HelpLine> {
         | TypeError::CtorPatternArity { .. }
         | TypeError::SuperTypeUnsatisfied { origin: None, .. }
         | TypeError::TaskArity { .. } => Vec::new(),
+    }
+}
+
+/// The fix for a class-named variable's refusal.
+fn class_refusal_help(var: &str, reason: ClassRefusal) -> String {
+    match reason {
+        ClassRefusal::Undeclared {
+            write: Some(class), ..
+        } => format!(
+            "rename `{var}` to `{stem}` (or `{stem}` followed by any suffix) so the \
+             signature declares every operation the body uses",
+            stem = class.stem(),
+        ),
+        ClassRefusal::Undeclared { write: None, .. } => format!(
+            "no class declares every operation the body uses on `{var}`: write the \
+             concrete type instead"
+        ),
+        ClassRefusal::NumberLiteral => {
+            format!("a number literal has no generic form: write `Int` or `Float` for `{var}`")
+        }
+        ClassRefusal::CompAppend => format!(
+            "Ipê has no `compappend` class: write `String` for `{var}`, or split it into \
+             a `comparable` and an `appendable` variable"
+        ),
     }
 }
 
