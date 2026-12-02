@@ -850,7 +850,7 @@ impl CacheDir {
     ///
     /// The sibling is a second link to the same file, made without following
     /// a link at `name`, so the entry stays in place until a commit replaces
-    /// it and [`PendingInstall`] can rename the sibling back. `None` when no
+    /// it and [`PendingCacheChange`] can rename the sibling back. `None` when no
     /// regular file is there: a link or other entry is no artifact to restore.
     fn backup(&self, name: &str) -> std::io::Result<Option<String>> {
         use rustix::fs::{AtFlags, FileType};
@@ -1035,7 +1035,7 @@ impl CacheDir {
     /// Keep the regular file at the entry `name` aside under a new temporary sibling, returning the sibling's name.
     ///
     /// The sibling is a second link to the same file, so the entry stays in
-    /// place until a commit replaces it and [`PendingInstall`] can rename the
+    /// place until a commit replaces it and [`PendingCacheChange`] can rename the
     /// sibling back. `None` when no regular file is there: a link or other
     /// entry is no artifact to restore.
     fn backup(&self, name: &str) -> std::io::Result<Option<String>> {
@@ -1144,27 +1144,27 @@ struct PlannedPackage {
     writes: [(String, PathBuf, String); 7],
 }
 
-/// A set of packages written into the FFI cache, the artifacts they replaced kept aside until it is kept or undone.
+/// A change to the FFI cache (a set of packages written, or one removed), the regular files it replaced or removed kept aside until it is kept or undone.
 ///
 /// The cache's install lock is held for its whole life. Dropping it unkept
-/// undoes it, so an install whose follow-up change failed never stays half
-/// recorded.
-#[must_use = "an install neither kept nor undone is undone when dropped"]
-pub struct PendingInstall {
-    /// The cache the artifacts were written into.
+/// undoes it, so a change whose follow-up `package.ipe` edit failed never
+/// stays half recorded.
+#[must_use = "a cache change neither kept nor undone is undone when dropped"]
+pub struct PendingCacheChange {
+    /// The cache the change was made in.
     dir: CacheDir,
-    /// The install lock, released after the install is kept or undone.
+    /// The install lock, released after the change is kept or undone.
     _lock: InstallLock,
-    /// Each entry renamed into place, in order, with the sibling keeping the regular file it replaced.
+    /// Each entry placed or removed, in order, with the sibling keeping the regular file that was there.
     committed: Vec<(String, Option<String>)>,
     /// Each package's artifact paths, in the order the set named them.
     paths: Vec<ArtifactPaths>,
-    /// Whether the install was kept or undone.
+    /// Whether the change was kept or undone.
     settled: bool,
 }
 
-impl PendingInstall {
-    /// Keep the install: the replaced artifacts are dropped and each package's artifact paths returned.
+impl PendingCacheChange {
+    /// Keep the change: the kept-aside files are dropped and each written package's artifact paths returned (none for a removal).
     #[must_use]
     pub fn keep(mut self) -> Vec<ArtifactPaths> {
         for kept in self.committed.iter().filter_map(|(_, kept)| kept.as_ref()) {
@@ -1175,20 +1175,24 @@ impl PendingInstall {
         std::mem::take(&mut self.paths)
     }
 
-    /// Undo the install: every entry it placed is put back as it was, best effort, newest first.
+    /// Undo the change: every entry it placed or removed is put back as it was, best effort, newest first.
     ///
-    /// An entry that replaced a regular file gets that file back; an entry
-    /// that replaced nothing, or a link, is removed.
+    /// An entry that held a regular file gets that file back; an entry that
+    /// held nothing, or a link, is removed. An entry whose file cannot be put
+    /// back is removed too, so a failed undo never leaves a package recorded
+    /// at the version the change wrote: an absent `<slug>.pkg.json` reads as
+    /// not cached, never as the undone install.
     pub fn undo(mut self) {
         self.roll_back();
     }
 
-    /// Put back every placed entry, newest first, and mark the install settled.
+    /// Put back every entry, newest first, and mark the change settled.
     fn roll_back(&mut self) {
         while let Some((name, kept)) = self.committed.pop() {
             match kept {
                 Some(kept) => {
                     if self.dir.restore(&kept, &name).is_err() {
+                        let _ = self.dir.remove(&name);
                         self.dir.discard(&kept);
                     }
                 }
@@ -1201,7 +1205,7 @@ impl PendingInstall {
     }
 }
 
-impl Drop for PendingInstall {
+impl Drop for PendingCacheChange {
     fn drop(&mut self) {
         if !self.settled {
             self.roll_back();
@@ -1209,9 +1213,9 @@ impl Drop for PendingInstall {
     }
 }
 
-impl std::fmt::Debug for PendingInstall {
+impl std::fmt::Debug for PendingCacheChange {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PendingInstall")
+        f.debug_struct("PendingCacheChange")
             .field("paths", &self.paths)
             .field("settled", &self.settled)
             .finish_non_exhaustive()
@@ -1405,7 +1409,7 @@ impl FfiCache {
     pub fn write_pending(
         &self,
         packages: &[(&PkgInfo, &str)],
-    ) -> Result<PendingInstall, Diagnostic> {
+    ) -> Result<PendingCacheChange, Diagnostic> {
         self.write_pending_with(packages, CacheDir::commit)
     }
 
@@ -1414,7 +1418,7 @@ impl FfiCache {
         &self,
         packages: &[(&PkgInfo, &str)],
         mut commit: C,
-    ) -> Result<PendingInstall, Diagnostic>
+    ) -> Result<PendingCacheChange, Diagnostic>
     where
         C: FnMut(&CacheDir, &str, &str) -> std::io::Result<()>,
     {
@@ -1465,7 +1469,7 @@ impl FfiCache {
                 }
             }
         }
-        let mut install = PendingInstall {
+        let mut install = PendingCacheChange {
             dir,
             _lock: lock,
             committed: Vec::new(),
@@ -1580,11 +1584,29 @@ impl FfiCache {
     ///
     /// # Errors
     ///
+    /// As [`FfiCache::remove_pending`].
+    pub fn remove_package(&self, slug: &FfiSlug) -> Result<(), Diagnostic> {
+        if let Some(removal) = self.remove_pending(slug)? {
+            let _removed: Vec<ArtifactPaths> = removal.keep();
+        }
+        Ok(())
+    }
+
+    /// Delete a slug's artifacts as [`FfiCache::remove_package`] does, keeping each removed regular file aside until the returned change is kept or undone; `None` when there is no cache.
+    ///
+    /// The install lock is held until then, so the caller can make a second
+    /// change (a `package.ipe` edit) and put the package back when that change
+    /// fails. A removal that fails partway puts back every entry it already
+    /// removed. An entry that is a link is removed, never followed, and is not
+    /// put back: a link is no artifact.
+    ///
+    /// # Errors
+    ///
     /// `IPE-F4412` naming a cache level that is a link or not a directory, or
     /// the first artifact that exists but cannot be deleted, or the cache root
     /// when another install holds the install lock past [`INSTALL_LOCK_WAIT`];
     /// a wire-defect diagnostic when the cache is not anchored at a project root.
-    pub fn remove_package(&self, slug: &FfiSlug) -> Result<(), Diagnostic> {
+    pub fn remove_pending(&self, slug: &FfiSlug) -> Result<Option<PendingCacheChange>, Diagnostic> {
         let io_err = |path: &Path, e: &std::io::Error| Diagnostic::ArtifactIo {
             path: path.to_string_lossy().into_owned(),
             detail: e.to_string(),
@@ -1592,11 +1614,18 @@ impl FfiCache {
         let Some(dir) =
             CacheDir::open(self.project_root()?, false).map_err(|e| io_err(&e.path, &e.source))?
         else {
-            return Ok(());
+            return Ok(None);
         };
-        let _install = dir
+        let lock = dir
             .lock(INSTALL_LOCK_WAIT)
             .map_err(|e| io_err(&self.root, &e))?;
+        let mut removal = PendingCacheChange {
+            dir,
+            _lock: lock,
+            committed: Vec::new(),
+            paths: Vec::new(),
+            settled: false,
+        };
         let names = ArtifactNames::for_slug(slug);
         let paths = self.artifact_paths(slug);
         for (name, path) in [
@@ -1608,9 +1637,27 @@ impl FfiCache {
             (&names.consumer, &paths.consumer),
             (&names.pkg_json, &paths.pkg_json),
         ] {
-            dir.remove(name).map_err(|e| io_err(path, &e))?;
+            let removed = removal.dir.backup(name).and_then(|kept| {
+                removal
+                    .dir
+                    .remove(name)
+                    .map(|()| kept.clone())
+                    .inspect_err(|_| {
+                        if let Some(kept) = &kept {
+                            removal.dir.discard(kept);
+                        }
+                    })
+            });
+            match removed {
+                Ok(Some(kept)) => removal.committed.push((name.clone(), Some(kept))),
+                Ok(None) => {}
+                Err(e) => {
+                    removal.undo();
+                    return Err(io_err(path, &e));
+                }
+            }
         }
-        Ok(())
+        Ok(Some(removal))
     }
 }
 
@@ -1957,7 +2004,7 @@ pub fn install_set(
 pub fn install_set_pending(
     cache: &FfiCache,
     items: Vec<Installable>,
-) -> Result<(Vec<PkgInfo>, PendingInstall), Diagnostic> {
+) -> Result<(Vec<PkgInfo>, PendingCacheChange), Diagnostic> {
     let packages: Vec<(&PkgInfo, &str)> = items
         .iter()
         .map(|item| (&item.pkg, item.json.as_str()))
@@ -3427,6 +3474,76 @@ mod tests {
             "the earlier install is back byte for byte and nothing else is left"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An undo that cannot put a replaced file back removes the entry, so no package stays recorded at the undone version.
+    #[cfg(unix)]
+    #[test]
+    fn an_undo_that_cannot_restore_leaves_the_package_uncached() {
+        let root = scratch_dir("set-undo-unrestorable");
+        let cache = FfiCache::at_project_root(&root);
+        install_set(&cache, vec![installable("alpha")]).expect("the earlier install");
+        let upgrade =
+            vec![Installable::decode(&versioned_json("alpha", "0.2.0")).expect("installable")];
+        let (_, undone) = install_set_pending(&cache, upgrade).expect("the upgrade writes");
+        for name in names_under(cache.root()) {
+            if name.ends_with(".tmp") {
+                std::fs::remove_file(cache.root().join(&name)).expect("drop a kept-aside sibling");
+            }
+        }
+        undone.undo();
+        let after = texts_under(cache.root());
+        let pkg_json = ArtifactNames::for_slug(
+            &FfiSlug::of(&PackageName::parse("alpha").expect("a name")).expect("a slug"),
+        )
+        .pkg_json;
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            after.get(&pkg_json),
+            None,
+            "the undone version is not left recorded: {:?}",
+            after.keys()
+        );
+        assert!(
+            after.is_empty(),
+            "no artifact of the undone install is left: {:?}",
+            after.keys()
+        );
+    }
+
+    /// A removal undone puts every removed artifact back byte for byte; a kept one leaves nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_pending_removal_is_undone_unless_kept() {
+        let root = scratch_dir("remove-pending");
+        let cache = FfiCache::at_project_root(&root);
+        install_set(&cache, vec![installable("alpha")]).expect("the install");
+        let before = texts_under(cache.root());
+        let slug = FfiSlug::of(&PackageName::parse("alpha").expect("a name")).expect("a slug");
+        let undone = cache
+            .remove_pending(&slug)
+            .expect("removes")
+            .expect("a cache");
+        assert!(
+            texts_under(cache.root())
+                .keys()
+                .all(|name| name.ends_with(".tmp")),
+            "control: every artifact is removed while pending"
+        );
+        undone.undo();
+        assert_eq!(texts_under(cache.root()), before, "undo restores");
+        let kept = cache
+            .remove_pending(&slug)
+            .expect("removes")
+            .expect("a cache");
+        let _: Vec<ArtifactPaths> = kept.keep();
+        let after = texts_under(cache.root());
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            after.is_empty(),
+            "a kept removal leaves nothing: {:?}",
+            after.keys()
+        );
     }
 
     /// An install undone, explicitly or by being dropped unkept, puts back what it replaced; a kept one leaves no kept-aside sibling.

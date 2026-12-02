@@ -2917,10 +2917,12 @@ where
     })
 }
 
-/// Drop the crate spelled `raw` (cached under `slug`) from the project's `package.ipe` and its FFI cache.
+/// Drop the crate spelled `raw` (cached under `slug`) from the project's `package.ipe` and its FFI cache, both or neither.
 ///
 /// The manifest edit is planned before the cache is touched, so a refused
-/// `package.ipe` leaves the cache as it was.
+/// `package.ipe` leaves the cache as it was; a cache removal that fails leaves
+/// `package.ipe` untouched; and an edit that then fails puts the crate's
+/// cached artifacts back.
 ///
 /// # Errors
 /// [`CliError::Usage`] when the project has no `package.ipe` or the cache
@@ -2930,12 +2932,37 @@ fn drop_removed_crate(
     raw: &str,
     slug: &ipe_ffi::driver::FfiSlug,
 ) -> Result<(), CliError> {
+    drop_removed_crate_with(project_root, raw, slug, |edit, project| edit.apply(project))
+}
+
+/// [`drop_removed_crate`], the planned `package.ipe` edit written through `apply`.
+fn drop_removed_crate_with<A>(
+    project_root: &Path,
+    raw: &str,
+    slug: &ipe_ffi::driver::FfiSlug,
+    apply: A,
+) -> Result<(), CliError>
+where
+    A: FnOnce(
+        crate::package_manifest::ManifestEdit,
+        &crate::output_dir::held::HeldDir,
+    ) -> Result<(), CliError>,
+{
     let project = held_rust_project(project_root)?;
     let edit = crate::package_manifest::remove_rust_dependency(&project, raw)?;
-    FfiCache::at_project_root(project_root)
-        .remove_package(slug)
+    let removal = FfiCache::at_project_root(project_root)
+        .remove_pending(slug)
         .map_err(|diag| CliError::Usage(crate::text::Message::relay(&diag)))?;
-    edit.apply(&project)
+    if let Err(refused) = apply(edit, &project) {
+        if let Some(removal) = removal {
+            removal.undo();
+        }
+        return Err(refused);
+    }
+    if let Some(removal) = removal {
+        let _removed: Vec<ipe_ffi::driver::ArtifactPaths> = removal.keep();
+    }
+    Ok(())
 }
 
 /// The project's parsed Rust-FFI vocabulary: its `package.ipe`
@@ -4966,6 +4993,44 @@ mod tests {
         assert!(
             loaded.is_ok(),
             "the declared crate still loads from the cache: {loaded:?}"
+        );
+    }
+
+    /// Removing a crate whose `package.ipe` edit then fails puts its cached artifacts back, so it stays declared and cached.
+    #[test]
+    fn rust_remove_whose_edit_fails_keeps_the_crate_cached() {
+        let root = package_ipe_project("remove-edit-fails", "");
+        let krate = CrateName::parse("postgres").expect("a crate name");
+        let first = record_added_crate(&root, &krate, installable_doc(&inspection_doc("postgres")));
+        let before = cache_texts(&root);
+        let manifest_before = std::fs::read_to_string(root.join(PROJECT_MANIFEST));
+        let slug = ipe_ffi::driver::FfiSlug::of(
+            &ipe_ffi::pkginfo::PackageName::parse("postgres").expect("a package name"),
+        )
+        .expect("a slug");
+        let refused = drop_removed_crate_with(&root, "postgres", &slug, |_, _| {
+            Err(CliError::ProjectRefused(
+                text::msg::package_manifest_changed(),
+            ))
+        });
+        let after = cache_texts(&root);
+        let manifest_after = std::fs::read_to_string(root.join(PROJECT_MANIFEST));
+        let loaded = load_located_catalog(&root.join("src").join("Main.ipe"));
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(first.is_ok(), "control: the add installs: {first:?}");
+        assert!(refused.is_err(), "the failed edit refuses the remove");
+        assert!(!before.is_empty(), "control: the add cached artifacts");
+        assert_eq!(after, before, "the cached artifacts are back byte for byte");
+        assert_eq!(
+            manifest_after.ok(),
+            manifest_before.ok(),
+            "package.ipe is untouched"
+        );
+        let cached = loaded.map(|catalog| catalog.crates().len());
+        assert_eq!(
+            cached.ok(),
+            Some(1),
+            "the declared crate still loads from the cache"
         );
     }
 
