@@ -1040,7 +1040,9 @@ fn run_rustdoc_package(
 
     let content = std::fs::read_to_string(&json_path)
         .map_err(|e| format!("read {}: {}", json_path.display(), e))?;
-    let version = extract_crate_version(&content).unwrap_or_default();
+    let header = read_rustdoc_header(&content)
+        .map_err(|refusal| format!("{}: {refusal}", json_path.display()))?;
+    let version = header.crate_version.unwrap_or_default();
 
     Ok((content, version))
 }
@@ -1880,11 +1882,74 @@ fn build_dep_entry_source(
     }
 }
 
-fn extract_crate_version(json: &str) -> Option<String> {
-    let doc: serde_json::Value = serde_json::from_str(json).ok()?;
-    doc["crate_version"]
-        .as_str()
-        .map(std::string::ToString::to_string)
+/// The rustdoc JSON `format_version`s this walker reads.
+///
+/// 38 is the fixture shape the unit tests drive; 61 is the newest nightly
+/// output the walker was checked against. A document outside the range is
+/// refused, never walked best-effort: a renamed or reshaped item kind would
+/// otherwise drop or mis-bind symbols with no error.
+const RUSTDOC_FORMAT_VERSIONS: std::ops::RangeInclusive<u64> = 38..=61;
+
+/// The top-level rustdoc JSON fields read before the walk.
+#[derive(serde::Deserialize)]
+struct RustdocHeader {
+    /// The rustdoc JSON schema version.
+    format_version: Option<u64>,
+    /// The documented crate's version, when rustdoc reports one.
+    crate_version: Option<String>,
+}
+
+/// Why a rustdoc JSON document is refused before the walk.
+#[derive(Debug, PartialEq, Eq)]
+enum RustdocFormatRefusal {
+    /// The document is not JSON with a numeric `format_version`.
+    Unreadable(String),
+    /// The document carries no `format_version`.
+    Missing,
+    /// The document's `format_version` is outside [`RUSTDOC_FORMAT_VERSIONS`].
+    Unsupported {
+        /// The version the document declares.
+        got: u64,
+    },
+}
+
+impl std::fmt::Display for RustdocFormatRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (low, high) = (
+            RUSTDOC_FORMAT_VERSIONS.start(),
+            RUSTDOC_FORMAT_VERSIONS.end(),
+        );
+        match self {
+            Self::Unreadable(reason) => {
+                write!(f, "rustdoc JSON header is unreadable: {reason}")
+            }
+            Self::Missing => write!(
+                f,
+                "rustdoc JSON carries no `format_version`; the inspector reads \
+                 format versions {low}..={high}"
+            ),
+            Self::Unsupported { got } => write!(
+                f,
+                "rustdoc JSON format_version {got} is not supported; the inspector \
+                 reads format versions {low}..={high} — install a nightly whose \
+                 rustdoc emits one of them"
+            ),
+        }
+    }
+}
+
+/// Read the rustdoc JSON header, refusing a format version the walker does
+/// not read.
+fn read_rustdoc_header(json: &str) -> Result<RustdocHeader, RustdocFormatRefusal> {
+    let header: RustdocHeader =
+        serde_json::from_str(json).map_err(|e| RustdocFormatRefusal::Unreadable(e.to_string()))?;
+    match header.format_version {
+        None => Err(RustdocFormatRefusal::Missing),
+        Some(got) if !RUSTDOC_FORMAT_VERSIONS.contains(&got) => {
+            Err(RustdocFormatRefusal::Unsupported { got })
+        }
+        Some(_) => Ok(header),
+    }
 }
 
 // ── Parse rustdoc JSON → PkgInfo ───────────────────────────────────────
@@ -13355,6 +13420,53 @@ fn dyn_trait_object_present(val: &serde_json::Value, include_fn: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A rustdoc JSON document one past the newest supported format version,
+    /// one before the oldest, or with none at all is refused before the walk.
+    #[test]
+    fn unknown_rustdoc_format_version_is_refused() {
+        let doc = |version: &str| {
+            format!(
+                r#"{{"root": 0, "crate_version": "1.0.0", "index": {{}}, "paths": {{}}{version}}}"#
+            )
+        };
+        let past = RUSTDOC_FORMAT_VERSIONS.end() + 1;
+        let before = RUSTDOC_FORMAT_VERSIONS.start() - 1;
+        assert!(matches!(
+            read_rustdoc_header(&doc(&format!(r#", "format_version": {past}"#))),
+            Err(RustdocFormatRefusal::Unsupported { got }) if got == past
+        ));
+        assert!(matches!(
+            read_rustdoc_header(&doc(&format!(r#", "format_version": {before}"#))),
+            Err(RustdocFormatRefusal::Unsupported { got }) if got == before
+        ));
+        assert!(matches!(
+            read_rustdoc_header(&doc("")),
+            Err(RustdocFormatRefusal::Missing)
+        ));
+        assert!(matches!(
+            read_rustdoc_header(&doc(r#", "format_version": "38""#)),
+            Err(RustdocFormatRefusal::Unreadable(_))
+        ));
+    }
+
+    /// The supported bounds pass and carry the crate version through.
+    #[test]
+    fn supported_rustdoc_format_version_is_read() {
+        for version in [
+            RUSTDOC_FORMAT_VERSIONS.start(),
+            RUSTDOC_FORMAT_VERSIONS.end(),
+        ] {
+            let doc = format!(
+                r#"{{"root": 0, "crate_version": "1.2.3", "index": {{}}, "paths": {{}}, "format_version": {version}}}"#
+            );
+            let header = read_rustdoc_header(&doc);
+            assert!(
+                matches!(&header, Ok(h) if h.crate_version.as_deref() == Some("1.2.3")),
+                "format_version {version} must be read"
+            );
+        }
+    }
 
     /// A type's Rust spelling, for a node the test builds renderable.
     fn rust_str(val: &serde_json::Value) -> String {
