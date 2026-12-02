@@ -3805,7 +3805,7 @@ mod tests {
 
     /// A minimal manifest rooted at `root`.
     fn test_manifest(root: &std::path::Path) -> ProjectManifest {
-        use std::collections::{BTreeMap, BTreeSet};
+        use std::collections::BTreeSet;
         ProjectManifest {
             name: crate::package_name::PackageName::parse("test-pkg").expect("a package name"),
             version: None,
