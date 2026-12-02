@@ -1,9 +1,9 @@
 //! Comparable-bound parity gate: a generic function whose body
 //! orders its arguments (`maxOf p q = if p > q then p else q`) generalises to a
-//! Rust generic bounded by `PartialOrd` plus `Copy`.
+//! Rust generic bounded by `PartialOrd` plus `Clone`, never `Copy`.
 //!
 //! `maxOf : a -> a -> a` emits
-//! `pub fn main_max_of<T1: PartialOrd + Copy>(p: T1, q: T1) -> T1`. It is used at
+//! `pub fn main_max_of<T1: PartialOrd + Clone>(p: T1, q: T1) -> T1`. It is used at
 //! TWO distinct primitive types in one module — `maxOf 3 7` (`Int`) and
 //! `maxOf 'a' 'z'` (`Char`) — so the one bounded generic is monomorphised at
 //! both. `main.rs` must be byte-identical to the checked-in golden, and (behind

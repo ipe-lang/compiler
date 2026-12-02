@@ -15170,6 +15170,19 @@ const fn every_traited_bit_has_a_bound() -> bool {
     true
 }
 
+/// Whether an ordering or equality obligation emits no `Copy` bound.
+///
+/// The type gate admits `String` under `comparable` and `equatable` at a
+/// generic's use as at a concrete pin, so the emitted bound must not demand a
+/// trait `String` lacks.
+const fn ordering_is_never_copy() -> bool {
+    let ord = Lowerer::bound_set_of(TyBounds::ord());
+    let comparable =
+        Lowerer::bound_set_of(TyBounds::closure(ipe_diagnostics::TypeClass::Comparable));
+    let eq = Lowerer::bound_set_of(TyBounds::eq());
+    ord.has_ord() && !ord.has_copy() && !comparable.has_copy() && !eq.has_copy()
+}
+
 const _: () = {
     // IPE-RUST-AUDIT:ACCEPTED compile-time agreement assert between the
     // obligation classes and `bound_set_of` — evaluated by the build, never a
@@ -15177,6 +15190,12 @@ const _: () = {
     assert!(
         every_traited_bit_has_a_bound(),
         "every traited obligation bit must map to a non-empty Rust bound set"
+    );
+    // IPE-RUST-AUDIT:ACCEPTED compile-time agreement assert between the type
+    // gate's ordering table and the emitted ordering bound.
+    assert!(
+        ordering_is_never_copy(),
+        "an ordering or equality generic must not emit `Copy`"
     );
 };
 
@@ -20034,14 +20053,13 @@ impl<'a> Lowerer<'a> {
     /// to `Ord` (`BTreeSet`); a `Dict`-key obligation to `Hash + Ord + Clone`
     /// (`HashMap` + sorted key ops + key-duplicating merges).
     ///
-    /// A `Number` / `Comparable` variable also gains `Copy`: those operations
-    /// consume their operands by value (Rust's `Add` takes `self`), and a body
-    /// that adds or orders a value reuses it, so the parameter must be
-    /// bit-copyable. Equality is the exception — `PartialEq::eq` takes `&self`,
-    /// so an *equality-only* variable borrows its operands and needs no `Copy`
-    /// (which would also wrongly exclude `String`, a non-`Copy` but equatable
-    /// type). A variable with no obligation (or a binding with no recorded
-    /// bounds) is unbounded — a bare `T{n}`, byte-identical to a
+    /// A `Number` variable also gains `Copy`: arithmetic consumes its operands
+    /// by value (Rust's `Add` takes `self`), and a body that adds a value reuses
+    /// it. Ordering and equality borrow (`PartialOrd::partial_cmp` and
+    /// `PartialEq::eq` take `&self`), so a `comparable` or `equatable` variable
+    /// adds no `Copy` and admits `String`; a reused value is cloned through the
+    /// `Clone` every generic carries. A variable with no obligation (or a binding
+    /// with no recorded bounds) is unbounded — a bare `T{n}`, byte-identical to a
     /// structurally-parametric generic.
     fn bounds_for(var_bounds: Option<&BTreeMap<Symbol, TyBounds>>, var: Symbol) -> BoundSet {
         var_bounds
@@ -20104,11 +20122,11 @@ impl<'a> Lowerer<'a> {
         if b.has_sql_param() {
             set = set.with_sql_param();
         }
-        // Number / Comparable operations move their operand (`Add::add(self)`,
-        // and the body reuses it), so the parameter must be `Copy`. Equality
-        // borrows (`PartialEq::eq(&self)`), so an equality-only variable adds no
-        // `Copy`.
-        if b.has_number() || b.has_ord() {
+        // Arithmetic moves its operand (`Add::add(self)`, and the body reuses
+        // it), so a numeric variable is `Copy`. Ordering and equality borrow, so
+        // neither adds `Copy`: the bound a generic emits is the one the type
+        // gate judges, which admits `String` (`ordering_is_never_copy`).
+        if b.has_number() {
             set = set.with_copy();
         }
         set

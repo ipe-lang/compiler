@@ -545,8 +545,8 @@ pub struct Variant {
 ///   arrives as `Ord`'s supertrait) a generic `a -> Dict a v` carries
 ///   `hash | ord_total | clone`.
 ///
-/// The flags are independent and compose: a Comparable-and-reused variable
-/// carries `ord | copy`; a numeric-add-and-reused variable carries `add | copy`.
+/// The flags are independent and compose: a Comparable variable carries
+/// `ord | clone`; a numeric-add-and-reused variable carries `add | copy`.
 /// The `with_*` builders set a flag and return the updated set, so a bound set
 /// is assembled fluently (`BoundSet::UNBOUNDED.with_add().with_copy()`); the
 /// `has_*` predicates read one flag back.

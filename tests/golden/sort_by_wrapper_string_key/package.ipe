@@ -5,5 +5,5 @@ import Ipe.Package exposing (..)
 
 package : Package
 package =
-    { name = "sort-by-wrapper-string-gate"
+    { name = "sort-by-wrapper-string-key"
     }

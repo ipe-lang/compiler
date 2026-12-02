@@ -237,7 +237,7 @@ fn emits_generic_function_signature() -> DResult<()> {
 ///
 /// ```ipe
 /// double x = x + x          -- Number  → T1: Add<Output = T1> + Copy
-/// max a b = if a > b then a else b  -- Comparable → T1: PartialOrd + Copy
+/// max a b = if a > b then a else b  -- Comparable → T1: PartialOrd + Clone
 /// main = Io.println (String.fromInt (double (max 20 21)))
 /// ```
 #[allow(clippy::too_many_lines)] // fixture builder — length is the enumerated IR it constructs
@@ -274,8 +274,8 @@ fn build_bounded_program(interner: &mut Interner) -> DResult<Program> {
         },
     };
 
-    // max a b = if a > b then a else b — `a` is ordered and reused.
-    let ord_bounds = BoundSet::UNBOUNDED.with_ord().with_copy().with_clone();
+    // max a b = if a > b then a else b — `a` is ordered (borrowed, no `Copy`).
+    let ord_bounds = BoundSet::UNBOUNDED.with_ord().with_clone();
     let max_fn = Func {
         id: max_id,
         name: max,
@@ -406,10 +406,10 @@ fn emits_super_typed_bound_clauses() -> DResult<()> {
         ),
         "double emits a Number bound (IpeWrappingAdd + Copy):\n{main_rs}"
     );
-    // Comparable → `PartialOrd` plus `Copy`.
+    // Comparable → `PartialOrd` plus the `Clone` every generic carries, never `Copy`.
     assert!(
-        main_rs.contains("pub fn main_max<T1: PartialOrd + Copy + Clone>(p: T1, q: T1) -> T1 {"),
-        "max emits a Comparable bound (PartialOrd + Copy):\n{main_rs}"
+        main_rs.contains("pub fn main_max<T1: PartialOrd + Clone>(p: T1, q: T1) -> T1 {"),
+        "max emits a Comparable bound (PartialOrd + Clone):\n{main_rs}"
     );
     Ok(())
 }

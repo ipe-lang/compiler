@@ -1381,17 +1381,9 @@ pub const NUMBER_TYPES: [&str; 2] = ["Int", "Float"];
 /// The Ipê types with a built-in ordering: the `comparable` class (`<`, `>`,
 /// sorting, a `Set` element, a `Dict` key) at a concrete type.
 ///
-/// The single table the type gate (`ipe_types::super_bounds::ORD_BORROW` and
+/// The single table the type gate (`ipe_types::super_bounds::ORD` and
 /// `COMPARABLE_KEY`) and the help line for [`TypeClass::Comparable`] read.
 pub const COMPARABLE_TYPES: [&str; 5] = ["Int", "Float", "Char", "String", "Bool"];
-
-/// The [`COMPARABLE_TYPES`] a generic function can order through a type
-/// variable: the emitted ordering bound copies its values, so `String` is left
-/// out.
-///
-/// The single table the type gate (`ipe_types::super_bounds::ORD_COPY`) and the
-/// IPE-T0014 sentence for [`Owed::GenericOrdering`] read.
-pub const GENERIC_ORDERED_TYPES: [&str; 4] = ["Int", "Float", "Char", "Bool"];
 
 /// A class a constrained type variable owes, as a diagnostic names it.
 ///
@@ -1433,10 +1425,6 @@ impl TypeClass {
 pub enum Owed {
     /// One of the user-nameable classes.
     Class(TypeClass),
-    /// An ordering through a generic function's type variable: exactly
-    /// [`GENERIC_ORDERED_TYPES`]. A `comparable` type outside that list
-    /// (`String`) owes this, not the class it already belongs to.
-    GenericOrdering,
     /// `Debug.log` and `errorToString`: a value with a rendering at every leaf
     /// (no function).
     Stringify,

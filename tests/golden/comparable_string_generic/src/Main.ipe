@@ -1,0 +1,31 @@
+module Main exposing (main)
+
+-- A `comparable` function used at `String` as at `Int`. An ordering generic is
+-- emitted `PartialOrd + Clone`, never `Copy`, so a `String` orders through the
+-- type variable exactly as it does directly, and the emitted crate builds.
+--
+-- Output: the larger of each pair.
+
+import Ipe.Error exposing (Error)
+import Ipe.Io as Io
+import Ipe.String as String
+import Ipe.Task exposing (Task)
+
+
+larger : comparable -> comparable -> comparable
+larger a b =
+    if a > b then
+        a
+
+    else
+        b
+
+
+main : Task Error ()
+main =
+    Io.println
+        (String.join " "
+            [ larger "apple" "pear"
+            , String.fromInt (larger 3 7)
+            ]
+        )

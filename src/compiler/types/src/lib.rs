@@ -1035,7 +1035,7 @@ fn infer_core(
                     name: int_sym,
                     args: Vec::new(),
                 };
-                if !concrete_super_ok(interner, bounds, &int_ty, &enum_embeds) {
+                if !super_bounds_satisfied(interner, bounds, &int_ty, &enum_embeds) {
                     return Err(InferError::sited(
                         super_unsatisfied(
                             interner,
@@ -1043,7 +1043,7 @@ fn infer_core(
                             &int_ty,
                             site,
                             &mut VarNamer::new(),
-                            |b| concrete_super_ok(interner, b, &int_ty, &enum_embeds),
+                            |b| super_bounds_satisfied(interner, b, &int_ty, &enum_embeds),
                         ),
                         home,
                     ));
@@ -1069,7 +1069,7 @@ fn infer_core(
                     name: sqlvalue_sym,
                     args: Vec::new(),
                 };
-                if !concrete_super_ok(interner, bounds, &sqlvalue_ty, &enum_embeds) {
+                if !super_bounds_satisfied(interner, bounds, &sqlvalue_ty, &enum_embeds) {
                     return Err(InferError::sited(
                         super_unsatisfied(
                             interner,
@@ -1077,7 +1077,7 @@ fn infer_core(
                             &sqlvalue_ty,
                             site,
                             &mut VarNamer::new(),
-                            |b| concrete_super_ok(interner, b, &sqlvalue_ty, &enum_embeds),
+                            |b| super_bounds_satisfied(interner, b, &sqlvalue_ty, &enum_embeds),
                         ),
                         home,
                     ));
@@ -1103,7 +1103,7 @@ fn infer_core(
                     name: string_sym,
                     args: Vec::new(),
                 };
-                if !concrete_super_ok(interner, bounds, &string_ty, &enum_embeds) {
+                if !super_bounds_satisfied(interner, bounds, &string_ty, &enum_embeds) {
                     return Err(InferError::sited(
                         super_unsatisfied(
                             interner,
@@ -1111,7 +1111,7 @@ fn infer_core(
                             &string_ty,
                             site,
                             &mut VarNamer::new(),
-                            |b| concrete_super_ok(interner, b, &string_ty, &enum_embeds),
+                            |b| super_bounds_satisfied(interner, b, &string_ty, &enum_embeds),
                         ),
                         home,
                     ));
@@ -1146,11 +1146,11 @@ fn infer_core(
     // settled it first.
     for (root, orig_bounds, site) in pinned {
         let ty = lift!(zonk_emitted(&mut uf, budget, root));
-        if !concrete_super_ok(interner, orig_bounds, &ty, &enum_embeds) {
+        if !super_bounds_satisfied(interner, orig_bounds, &ty, &enum_embeds) {
             let mut namer = lift!(unify::labelled_namer(&uf, interner, &[&ty]));
             return Err(InferError::sited(
-                super_unsatisfied(interner, orig_bounds, &ty, site, &mut namer, |b| {
-                    concrete_super_ok(interner, b, &ty, &enum_embeds)
+                super_unsatisfied(interner, orig_bounds, &ty, &mut namer, |b| {
+                    super_bounds_satisfied(interner, b, &ty, &enum_embeds)
                 }),
                 site.home,
             ));
@@ -1176,7 +1176,7 @@ fn infer_core(
             };
             let mut namer = lift!(unify::labelled_namer(&uf, interner, &[&ty]));
             return Err(InferError::sited(
-                duty_refusal(interner, Owed::PlainCallbackResult, &ty, site, &mut namer),
+                duty_refusal(interner, Owed::PlainCallbackResult, &ty, &mut namer),
                 home,
             ));
         }
@@ -2225,21 +2225,21 @@ fn check_scheme_applications(
                 },
             };
             let ty = zonk_emitted(uf, budget, *fresh).map_err(InferError::unsited)?;
-            if !emitted_bound_satisfied(interner, *b, &ty, enum_embeds) {
+            if !super_bounds_satisfied(interner, *b, &ty, enum_embeds) {
                 let site = RefusalSite {
                     span: app.span,
                     home: &app.use_home,
                     origin: None,
                 };
                 return Err(InferError::sited(
-                    refusal_of_duty(
+                    super_unsatisfied(
                         interner,
                         *b,
-                        emitted_unmet(interner, *b, &ty, enum_embeds),
                         &ty,
                         site,
                         &mut unify::labelled_namer(uf, interner, &[&ty])
                             .map_err(InferError::unsited)?,
+                        |bit| super_bounds_satisfied(interner, bit, &ty, enum_embeds),
                     ),
                     site.home,
                 ));
@@ -2474,44 +2474,24 @@ fn classify_param_wildcard(
     }
 }
 
-/// Whether a concrete type satisfies the Rust bound a super-typed *generic*
-/// emits at a use site. `Number` / `Comparable` emissions carry `Copy`, so a
-/// non-`Copy` orderable type (`String`) is excluded from ordering even though it
-/// supports comparison, and both require a bare scalar primitive. An equality
-/// emission carries only `PartialEq` (no `Copy`), so it admits any equatable
-/// type — every concrete type free of a function ([`ty_is_equatable`]), which
-/// includes `String`, tuples, and enums. A non-concrete type (a bare variable
-/// the obligation escaped into) satisfies nothing — fail-closed, as cross-
-/// binding obligation propagation is not yet supported.
-fn emitted_bound_satisfied(
+/// Whether a resolved type satisfies the super-type obligations `bounds`.
+///
+/// One predicate serves a variable pinned directly to `ty` (`n == n` on a known
+/// type, or a defaulted flex) and a typed generic's use instantiating its
+/// variable at `ty` (`check_scheme_applications`). The emitted Rust bound of an
+/// obligation is the same at both: an ordering generic is `PartialOrd + Clone`,
+/// never `Copy`, so `String` orders through a type variable exactly as it does
+/// directly. Numeric and ordering duties need a bare scalar primitive; equality
+/// admits every concrete type free of a function ([`ty_is_equatable`]). A bare
+/// variable the obligation escaped into satisfies nothing (fail closed). Over
+/// the resolved [`Ty`] it rejects a function nested anywhere inside an equated
+/// type, the case the unifier's head pin-check defers here.
+/// `all_bounds_have_a_use_site_clause` pins that every obligation bit reaches a
+/// clause here.
+pub(crate) fn super_bounds_satisfied(
     interner: &Interner,
     bounds: TyBounds,
     ty: &Ty,
-    enum_embeds: &EnumEmbeds,
-) -> bool {
-    super_bounds_satisfied(
-        interner,
-        bounds,
-        ty,
-        super_bounds::BoundSite::EmittedGeneric,
-        enum_embeds,
-    )
-}
-
-/// The single per-bound clause set both super-type gates share, selected by
-/// [`super_bounds::BoundSite`]. `emitted_bound_satisfied` (generic emission) and
-/// [`concrete_super_ok`] (direct concrete pin) are its only two callers; the
-/// sole legitimate difference between them — `Ord` over `String`, admitted at a
-/// concrete pin but not under a `Copy`-bound emitted generic — is carried by the
-/// `site` argument, so no clause is stated twice and neither gate can silently
-/// omit one (a missing use-site clause is an ipe-accepts-then-cargo-fails seal
-/// break). `TyBounds::ALL_BITS` walked by `all_bounds_have_a_use_site_clause`
-/// pins that every obligation bit reaches a clause here.
-fn super_bounds_satisfied(
-    interner: &Interner,
-    bounds: TyBounds,
-    ty: &Ty,
-    site: super_bounds::BoundSite,
     enum_embeds: &EnumEmbeds,
 ) -> bool {
     let prim = match ty {
@@ -2521,13 +2501,7 @@ fn super_bounds_satisfied(
         _ => None,
     };
     let number_ok = super_bounds::prim_satisfies_number(prim);
-    // Ordering `String` slot varies by site: excluded under a `Copy`-bound
-    // emitted generic, included at a borrow-based concrete pin. See
-    // `super_bounds::ORD_COPY` vs `ORD_BORROW`.
-    let ord_ok = super_bounds::prim_satisfies_ord(prim, site);
-    // A `Set` element / `Dict` key carries no `Copy` (the runtime helpers
-    // consume by value; `String` keys must be admitted), so both sites use the
-    // `String`-inclusive comparable-key set.
+    let ord_ok = super_bounds::prim_satisfies_ord(prim);
     let key_ok = super_bounds::prim_satisfies_comparable_key(prim);
     // `++`: accepted for `String` or `List _`.
     let appendable_ok = super_bounds::prim_satisfies_append_prim(prim)
@@ -2555,29 +2529,6 @@ fn super_bounds_satisfied(
         && (!bounds.has_append() || appendable_ok)
         && (!bounds.has_sql_param() || sql_param_ok)
         && (!bounds.has_interpolable() || interpolable_ok)
-}
-
-/// Whether a resolved concrete type satisfies super-type obligations `bounds`
-/// when a variable pinned *directly* to it (a non-generic, concrete use such as
-/// `n == n` on a known type). Mirrors the unifier's head pin-check
-/// ([`crate::unify`]'s `super_concrete_ok`) but over the fully-resolved [`Ty`],
-/// so it rejects a function nested anywhere inside an equated type — the case
-/// the head check defers to here. `String` satisfies ordering (a direct
-/// `"a" > "b"` borrows its operands, needing no `Copy`), unlike the
-/// generic-emission gate [`emitted_bound_satisfied`].
-pub(crate) fn concrete_super_ok(
-    interner: &Interner,
-    bounds: TyBounds,
-    ty: &Ty,
-    enum_embeds: &EnumEmbeds,
-) -> bool {
-    super_bounds_satisfied(
-        interner,
-        bounds,
-        ty,
-        super_bounds::BoundSite::ConcretePin,
-        enum_embeds,
-    )
 }
 
 /// The registry's equality fact for the head `(home, name)`, if it is a builtin row.
@@ -2963,32 +2914,7 @@ pub(crate) fn super_unsatisfied(
     namer: &mut VarNamer,
     ok: impl Fn(TyBounds) -> bool,
 ) -> Diagnostic {
-    refusal_of_duty(interner, bounds, first_unmet(bounds, ok), ty, site, namer)
-}
-
-/// The duty `ty` fails among `bounds` at a generic emission. An ordering a
-/// concrete pin admits but the emitted generic refuses (`String`, outside
-/// [`ipe_diagnostics::GENERIC_ORDERED_TYPES`]) is the generic's own duty, never
-/// a `comparable` the type already is.
-fn emitted_unmet(
-    interner: &Interner,
-    bounds: TyBounds,
-    ty: &Ty,
-    enum_embeds: &EnumEmbeds,
-) -> Option<Owed> {
-    let at = |site| move |bit| super_bounds_satisfied(interner, bit, ty, site, enum_embeds);
-    let comparable = Some(Owed::Class(TypeClass::Comparable));
-    let unmet = first_unmet(bounds, at(super_bounds::BoundSite::EmittedGeneric));
-    // The number duty reads no site, so a concrete pin failing first at
-    // `comparable` fails the class itself; any later result means every
-    // comparable bit holds there and only the generic's ordering is unmet.
-    if unmet == comparable
-        && first_unmet(bounds, at(super_bounds::BoundSite::ConcretePin)) != comparable
-    {
-        Some(Owed::GenericOrdering)
-    } else {
-        unmet
-    }
+    refusal_of_duty(interner, bounds, first_unmet(bounds, ok), ty, namer)
 }
 
 /// The IPE-T0014 refusal of `ty` for `unmet`, the duty among `bounds` it
@@ -3007,7 +2933,7 @@ fn refusal_of_duty(
             detail: format!("refused {ty:?} meets every obligation in {bounds:?}"),
         };
     };
-    duty_refusal(interner, owed, ty, site, namer)
+    duty_refusal(interner, owed, ty, namer)
 }
 
 /// Where a refusal of a duty is sited: `span` in `home`'s file, and the kernel
@@ -9242,13 +9168,13 @@ mod tests {
 
     /// Every obligation bit must reach a clause in the shared use-site gate.
     /// An arrow type satisfies NO super-type bound — so for each single-bit set
-    /// a function must be rejected at both call sites. A future bit added to
+    /// a function must be rejected. A future bit added to
     /// `TyBounds` but left out of `super_bounds_satisfied`'s conjunction would
     /// leave that bit's clause vacuously true, accepting the function and
     /// re-opening the ipe-accepts-then-cargo-fails seal break; this walk turns
     /// that omission into a failing test rather than a downstream `cargo` error.
     #[test]
-    fn every_bound_bit_rejects_a_function_at_both_sites() {
+    fn every_bound_bit_rejects_a_function() {
         let mut i = Interner::new();
         let int_sym = i.intern("Int").expect("intern Int");
         let int_ty = Ty::Con {
@@ -9264,45 +9190,24 @@ mod tests {
                 "ALL_BITS entries are single obligation bits, never EMPTY"
             );
             assert!(
-                !super_bounds_satisfied(
-                    &i,
-                    bit,
-                    &fn_ty,
-                    super_bounds::BoundSite::EmittedGeneric,
-                    &no_fn_enums,
-                ),
-                "obligation bit {bit:?} must reject a function type at an emitted-generic \
-                 site — a vacuously-true clause here is a SEAL hole (ipe accepts, cargo fails)"
-            );
-            assert!(
-                !super_bounds_satisfied(
-                    &i,
-                    bit,
-                    &fn_ty,
-                    super_bounds::BoundSite::ConcretePin,
-                    &no_fn_enums,
-                ),
-                "obligation bit {bit:?} must reject a function type at a concrete-pin site"
+                !super_bounds_satisfied(&i, bit, &fn_ty, &no_fn_enums),
+                "obligation bit {bit:?} must reject a function type — a vacuously-true \
+                 clause here is a SEAL hole (ipe accepts, cargo fails)"
             );
         }
     }
 
-    /// The wildcard is no known type, so it satisfies no obligation at either
-    /// site: a bound left open on it would reach `cargo` unchecked.
+    /// The wildcard is no known type, so it satisfies no obligation: a bound
+    /// left open on it would reach `cargo` unchecked.
     #[test]
-    fn every_bound_bit_rejects_the_wildcard_at_both_sites() {
+    fn every_bound_bit_rejects_the_wildcard() {
         let i = Interner::new();
         let no_fn_enums = EnumEmbeds::default();
         for &bit in TyBounds::ALL_BITS {
-            for site in [
-                super_bounds::BoundSite::EmittedGeneric,
-                super_bounds::BoundSite::ConcretePin,
-            ] {
-                assert!(
-                    !super_bounds_satisfied(&i, bit, &Ty::Wildcard, site, &no_fn_enums),
-                    "obligation bit {bit:?} must reject the wildcard at {site:?}"
-                );
-            }
+            assert!(
+                !super_bounds_satisfied(&i, bit, &Ty::Wildcard, &no_fn_enums),
+                "obligation bit {bit:?} must reject the wildcard"
+            );
         }
     }
 
@@ -9314,7 +9219,7 @@ mod tests {
     /// closure — an E0277 at `cargo`.
     ///
     /// Driven directly against `super_bounds_satisfied` (like
-    /// [`every_bound_bit_rejects_a_function_at_both_sites`]) rather than through
+    /// [`every_bound_bit_rejects_a_function`]) rather than through
     /// a stdlib call: the single-module inference harness canonicalises `Main`
     /// with no stdlib in scope, so a qualified stdlib call dies at
     /// `UnknownModule` before any Show obligation is recorded — a refusal that
@@ -9334,31 +9239,13 @@ mod tests {
         let no_fn_enums = EnumEmbeds::default();
         let show = TyBounds::show();
         assert!(
-            !super_bounds_satisfied(
-                &i,
-                show,
-                &fn_ty,
-                super_bounds::BoundSite::EmittedGeneric,
-                &no_fn_enums,
-            ),
-            "a Stringify-bounded generic instantiated to a function must be \
-             rejected at an emitted-generic site (SEAL)"
-        );
-        assert!(
-            !super_bounds_satisfied(
-                &i,
-                show,
-                &fn_ty,
-                super_bounds::BoundSite::ConcretePin,
-                &no_fn_enums,
-            ),
-            "a Stringify obligation pinned directly to a function must be rejected \
-             at a concrete-pin site (SEAL)"
+            !super_bounds_satisfied(&i, show, &fn_ty, &no_fn_enums),
+            "a Stringify obligation on a function must be rejected (SEAL)"
         );
     }
 
     /// The happy path the refusal above must not break: a `Show` obligation is
-    /// satisfied by a type with a show row (`Int`), at both use sites. Driven
+    /// satisfied by a type with a show row (`Int`). Driven
     /// directly against the gate for the same reason as the refusal above.
     #[test]
     fn show_bounded_generic_accepts_non_function_arguments() {
@@ -9371,16 +9258,10 @@ mod tests {
         };
         let no_fn_enums = EnumEmbeds::default();
         let show = TyBounds::show();
-        for site in [
-            super_bounds::BoundSite::EmittedGeneric,
-            super_bounds::BoundSite::ConcretePin,
-        ] {
-            assert!(
-                super_bounds_satisfied(&i, show, &int_ty, site, &no_fn_enums),
-                "a Stringify-satisfying non-function type (Int) must be accepted \
-                 at {site:?}"
-            );
-        }
+        assert!(
+            super_bounds_satisfied(&i, show, &int_ty, &no_fn_enums),
+            "a Stringify-satisfying non-function type (Int) must be accepted"
+        );
     }
 
     /// A nullary type constructor `name` homed at `home`.
@@ -9401,14 +9282,9 @@ mod tests {
         Ty::Fun(Box::new(int_ty.clone()), Box::new(int_ty))
     }
 
-    const BOTH_SITES: [super_bounds::BoundSite; 2] = [
-        super_bounds::BoundSite::EmittedGeneric,
-        super_bounds::BoundSite::ConcretePin,
-    ];
-
     /// `errorToString` (a `Stringify` obligation) on a value holding a leaf with
     /// no rendering — an FFI `Rust.*` handle, or a function inside a `List` — is
-    /// refused at both use sites with IPE-T0014 naming the `Stringify` class.
+    /// refused with IPE-T0014 naming the `Stringify` class.
     /// Driven directly against the gate: the single-module harness has no
     /// stdlib in scope (see [`show_bounded_generic_escaping_to_function_is_rejected`]).
     #[test]
@@ -9432,14 +9308,12 @@ mod tests {
             origin: None,
         };
         for ty in [handle, fn_list] {
-            for site in BOTH_SITES {
-                assert!(
-                    !super_bounds_satisfied(&i, show, &ty, site, &embeds),
-                    "a Stringify obligation on {ty:?} must be refused at {site:?}"
-                );
-            }
-            let refusal = super_unsatisfied(&i, show, &ty, site, &mut VarNamer::new(), |b| {
-                super_bounds_satisfied(&i, b, &ty, super_bounds::BoundSite::ConcretePin, &embeds)
+            assert!(
+                !super_bounds_satisfied(&i, show, &ty, &embeds),
+                "a Stringify obligation on {ty:?} must be refused"
+            );
+            let refusal = super_unsatisfied(&i, show, &ty, &mut VarNamer::new(), |b| {
+                super_bounds_satisfied(&i, b, &ty, &embeds)
             });
             assert_eq!(refusal.code().as_str(), "IPE-T0014");
             assert!(
@@ -9480,13 +9354,11 @@ mod tests {
                     con_ty(&mut i, &[], leaf)
                 }
             };
-            for site in BOTH_SITES {
-                assert_eq!(
-                    super_bounds_satisfied(&i, show, &ty, site, &embeds),
-                    !refused,
-                    "the show gate disagrees with the {leaf} row ({policy:?}) at {site:?}"
-                );
-            }
+            assert_eq!(
+                super_bounds_satisfied(&i, show, &ty, &embeds),
+                !refused,
+                "the show gate disagrees with the {leaf} row ({policy:?})"
+            );
         }
     }
 
@@ -9504,8 +9376,8 @@ mod tests {
     }
 
     /// A record whose row tail is open has an unknown rest, so neither the
-    /// equality nor the show obligation admits it, at either site; the same
-    /// fields over a closed tail satisfy both.
+    /// equality nor the show obligation admits it; the same fields over a
+    /// closed tail satisfy both.
     #[test]
     fn an_open_row_record_satisfies_no_obligation() {
         let mut i = Interner::new();
@@ -9522,29 +9394,27 @@ mod tests {
         let nested = Ty::Tuple(vec![int_ty, open.clone()]);
         assert!(!ty_is_equatable(&i, &nested, &embeds));
         assert!(!ty_is_showable(&i, &nested, &embeds));
-        for site in BOTH_SITES {
-            assert!(super_bounds_satisfied(
-                &i,
-                TyBounds::eq(),
-                &closed,
-                site,
-                &embeds
-            ));
-            assert!(!super_bounds_satisfied(
-                &i,
-                TyBounds::eq(),
-                &open,
-                site,
-                &embeds
-            ));
-            assert!(!super_bounds_satisfied(
-                &i,
-                TyBounds::show(),
-                &open,
-                site,
-                &embeds
-            ));
-        }
+        assert!(super_bounds_satisfied(
+            &i,
+            TyBounds::eq(),
+            &closed,
+            site,
+            &embeds
+        ));
+        assert!(!super_bounds_satisfied(
+            &i,
+            TyBounds::eq(),
+            &open,
+            site,
+            &embeds
+        ));
+        assert!(!super_bounds_satisfied(
+            &i,
+            TyBounds::show(),
+            &open,
+            site,
+            &embeds
+        ));
     }
 
     /// A one-constructor union `name` at home `Main` whose payload is `arg`.
@@ -9810,13 +9680,11 @@ mod tests {
                     shown,
                     "showability of {home:?}.{name}"
                 );
-                for site in BOTH_SITES {
-                    assert_eq!(
-                        super_bounds_satisfied(&i, show, &ty, site, &embeds),
-                        shown,
-                        "Stringify of {home:?}.{name} at {site:?}"
-                    );
-                }
+                assert_eq!(
+                    super_bounds_satisfied(&i, show, &ty, &embeds),
+                    shown,
+                    "Stringify of {home:?}.{name}"
+                );
             }
         }
     }
@@ -10960,7 +10828,7 @@ h x =
         };
         for bounds in TyBounds::ALL_BITS {
             assert_eq!(first_unmet(*bounds, |_| true), None);
-            let refusal = super_unsatisfied(&i, *bounds, &ty, site, &mut VarNamer::new(), |_| true);
+            let refusal = super_unsatisfied(&i, *bounds, &ty, &mut VarNamer::new(), |_| true);
             assert!(
                 matches!(refusal, Diagnostic::CompilerBug { .. }),
                 "{bounds:?} met in full must be a compiler bug, got {refusal:?}"
@@ -10993,25 +10861,19 @@ h x =
     }
 
     /// `SQL_PARAM_TYPES`, the list the refusal names, is exactly the set the
-    /// SQL-parameter gate accepts: each listed type passes at both sites, and a
+    /// SQL-parameter gate accepts: each listed type passes, and a
     /// record, a function, `Char` and a `List` are refused.
     #[test]
     fn sql_param_types_equal_the_sql_param_gate() {
         let mut i = Interner::new();
         let embeds = EnumEmbeds::default();
         let sql = TyBounds::sql_param();
-        let sites = [
-            super_bounds::BoundSite::ConcretePin,
-            super_bounds::BoundSite::EmittedGeneric,
-        ];
         for name in ipe_diagnostics::SQL_PARAM_TYPES {
             let ty = con_ty(&mut i, &[], name);
-            for site in sites {
-                assert!(
-                    super_bounds_satisfied(&i, sql, &ty, site, &embeds),
-                    "listed `{name}` must bind at {site:?}"
-                );
-            }
+            assert!(
+                super_bounds_satisfied(&i, sql, &ty, &embeds),
+                "listed `{name}` must bind"
+            );
         }
         let int = con_ty(&mut i, &[], "Int");
         let x = i.intern("x").expect("intern x");
@@ -11027,47 +10889,44 @@ h x =
             },
         ];
         for ty in refused {
-            for site in sites {
-                assert!(
-                    !super_bounds_satisfied(&i, sql, &ty, site, &embeds),
-                    "unlisted {ty:?} must not bind at {site:?}"
-                );
-            }
+            assert!(
+                !super_bounds_satisfied(&i, sql, &ty, &embeds),
+                "unlisted {ty:?} must not bind"
+            );
         }
     }
 
-    /// A `String` ordered through a generic forwarder is refused as the
-    /// generic-ordering duty, never as a `comparable` it already is; a record
+    /// A `String` ordered through a generic forwarder satisfies the ordering
+    /// duty (the emitted bound is `PartialOrd + Clone`, never `Copy`); a record
     /// there still fails the class itself.
     #[test]
-    fn a_string_ordered_by_a_generic_owes_the_generic_ordering() {
+    fn a_string_ordered_by_a_generic_meets_the_ordering_duty() {
         let mut i = Interner::new();
         let embeds = EnumEmbeds::default();
         let string = con_ty(&mut i, &[], "String");
         let int = con_ty(&mut i, &[], "Int");
         let x = i.intern("x").expect("intern x");
         let record = Ty::Record(BTreeMap::from([(x, int.clone())]), RowTail::Closed);
-        for bounds in [TyBounds::ord(), TyBounds::ord().union(TyBounds::eq())] {
+        let unmet = |bounds, ty: &Ty| {
+            first_unmet(bounds, |bit| super_bounds_satisfied(&i, bit, ty, &embeds))
+        };
+        for bounds in [
+            TyBounds::ord(),
+            TyBounds::ord().union(TyBounds::eq()),
+            TyBounds::closure(TypeClass::Comparable),
+        ] {
+            assert_eq!(unmet(bounds, &string), None, "{bounds:?} at `String`");
             assert_eq!(
-                emitted_unmet(&i, bounds, &string, &embeds),
-                Some(Owed::GenericOrdering),
-                "{bounds:?} at `String`"
-            );
-            assert_eq!(
-                emitted_unmet(&i, bounds, &record, &embeds),
+                unmet(bounds, &record),
                 Some(Owed::Class(TypeClass::Comparable)),
                 "{bounds:?} at a record"
             );
-            assert_eq!(
-                emitted_unmet(&i, bounds, &int, &embeds),
-                None,
-                "{bounds:?} at `Int`"
-            );
+            assert_eq!(unmet(bounds, &int), None, "{bounds:?} at `Int`");
         }
         assert_eq!(
-            emitted_unmet(&i, TyBounds::add().union(TyBounds::ord()), &string, &embeds),
+            unmet(TyBounds::add().union(TyBounds::ord()), &string),
             Some(Owed::Class(TypeClass::Number)),
-            "a `String` that also fails `number` owes the class first"
+            "a `String` under `number` fails the class"
         );
     }
 
@@ -11285,8 +11144,7 @@ h x =
     }
 
     /// The gate itself: the interpolation obligation admits exactly the scalar
-    /// primitives, and refuses `Unit`, a `List Int` and a bare variable at both
-    /// use sites.
+    /// primitives, and refuses `Unit`, a `List Int` and a bare variable.
     #[test]
     fn interpolable_gate_admits_only_the_scalars() {
         let mut i = Interner::new();
@@ -11303,22 +11161,17 @@ h x =
         let var_ty = Ty::Var(0);
         let no_fn_enums = EnumEmbeds::default();
         let bounds = TyBounds::interpolable();
-        for site in [
-            super_bounds::BoundSite::EmittedGeneric,
-            super_bounds::BoundSite::ConcretePin,
-        ] {
-            for ok in [&int_ty, &string_ty, &char_ty] {
-                assert!(
-                    super_bounds_satisfied(&i, bounds, ok, site, &no_fn_enums),
-                    "{ok:?} must be interpolable at {site:?}"
-                );
-            }
-            for bad in [&unit_ty, &list_int, &var_ty] {
-                assert!(
-                    !super_bounds_satisfied(&i, bounds, bad, site, &no_fn_enums),
-                    "{bad:?} must not be interpolable at {site:?}"
-                );
-            }
+        for ok in [&int_ty, &string_ty, &char_ty] {
+            assert!(
+                super_bounds_satisfied(&i, bounds, ok, &no_fn_enums),
+                "{ok:?} must be interpolable"
+            );
+        }
+        for bad in [&unit_ty, &list_int, &var_ty] {
+            assert!(
+                !super_bounds_satisfied(&i, bounds, bad, &no_fn_enums),
+                "{bad:?} must not be interpolable"
+            );
         }
     }
 
@@ -11684,6 +11537,20 @@ h x =
             "f : number -> number -> number\nf a b =\n    if a < b then a * b else a - b\n\nmain =\n    f 1 2\n",
             "f : comparable -> comparable -> Bool\nf a b =\n    a == b\n\nmain =\n    f \"x\" \"y\"\n",
             "f : equatable -> equatable -> Bool\nf a b =\n    a /= b\n\nmain =\n    f [ 1 ] [ 2 ]\n",
+        ] {
+            let (solved, _, _) = infer_src(&format!("{M2C_HDR}{src}"));
+            assert!(solved.is_ok(), "`{src}` must typecheck: {solved:?}");
+        }
+    }
+
+    /// A `String` orders through a type variable exactly as it does directly:
+    /// a declared `comparable` and an inferred ordering forwarder both admit it.
+    #[test]
+    fn a_string_orders_through_a_type_variable() {
+        for src in [
+            "f : comparable -> comparable -> Bool\nf a b =\n    a < b\n\nmain =\n    f \"x\" \"y\"\n",
+            "f : comparable -> comparable -> comparable\nf a b =\n    if a > b then a else b\n\nmain =\n    f \"x\" \"y\"\n",
+            "g a b =\n    a <= b\n\nmain =\n    g \"x\" \"y\"\n",
         ] {
             let (solved, _, _) = infer_src(&format!("{M2C_HDR}{src}"));
             assert!(solved.is_ok(), "`{src}` must typecheck: {solved:?}");

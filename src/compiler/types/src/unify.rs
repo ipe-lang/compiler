@@ -51,7 +51,7 @@ use crate::unionfind::{UnionFind, VarId};
 /// is not a function head (tuples, records, enums, and the primitives all derive
 /// Rust's `PartialEq`). A *nested* function inside such a structure still makes
 /// it non-equatable, but that is caught by the post-solve deep gate
-/// ([`crate::concrete_super_ok`]), which has the resolved type in hand; here at
+/// ([`crate::super_bounds_satisfied`]), which has the resolved type in hand; here at
 /// the head a function is the only outright rejection for equality.
 fn super_concrete_ok(interner: &Interner, bounds: TyBounds, flat: &FlatType) -> bool {
     super_head_ok(bounds, SuperHead::of(interner, flat))
@@ -111,10 +111,7 @@ pub fn super_head_ok(bounds: TyBounds, head: SuperHead<'_>) -> bool {
         SuperHead::List | SuperHead::Other => None,
     };
     let number_ok = crate::super_bounds::prim_satisfies_number(prim);
-    // Head-pin unification uses `ConcretePin`: `String` satisfies ordering
-    // here (borrows; no `Copy` constraint at the unifier level).
-    let ord_ok =
-        crate::super_bounds::prim_satisfies_ord(prim, crate::super_bounds::BoundSite::ConcretePin);
+    let ord_ok = crate::super_bounds::prim_satisfies_ord(prim);
     // `++` accepts `String` (bare scalar) or `List _` (one type arg).
     let appendable_ok =
         crate::super_bounds::prim_satisfies_append_prim(prim) || matches!(head, SuperHead::List);
@@ -333,11 +330,7 @@ fn callee_label(interner: &Interner, callee: CalleeName) -> Option<Box<str>> {
 fn owed_class(bounds: TyBounds) -> Option<TypeClass> {
     match crate::first_unmet(bounds, |_| false)? {
         Owed::Class(class) => Some(class),
-        Owed::GenericOrdering
-        | Owed::Stringify
-        | Owed::PlainCallbackResult
-        | Owed::SqlParam
-        | Owed::Interpolable => None,
+        Owed::Stringify | Owed::PlainCallbackResult | Owed::SqlParam | Owed::Interpolable => None,
     }
 }
 
