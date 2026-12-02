@@ -72,7 +72,8 @@ use crate::project::{
     DeliveryConfig, DesktopDelivery, EntryShape, FcmApiKey, FcmApplicationId, FcmIdentifierRefusal,
     FcmIdentifiers, FcmProjectId, FcmSenderId, Install, IpeDep, JAVA_PLATFORM_LABEL,
     MAX_BUNDLE_ID_LEN, MobileDelivery, Program, ProjectManifest, PublicEnvAllowlist, PublicEnvName,
-    PushDelivery, ReservedBy, RustDep, ScreenOrientation, WasmBundle, WasmConfig, WasmMode,
+    PushDelivery, ReservedBy, RustDepSpec, RustFfi, ScreenOrientation, WasmBundle, WasmConfig,
+    WasmMode,
 };
 use crate::pwa_icon::{self, PwaIconRefusal};
 use crate::text;
@@ -433,12 +434,12 @@ struct ManifestFields {
     allocator: Option<crate::build_plan::AllocatorChoice>,
     c_free: Option<bool>,
     dependencies: crate::project::DeclaredDeps,
-    rust_dependencies: BTreeMap<String, RustDep>,
+    rust_dependencies: BTreeMap<ipe_ffi::driver::CrateName, RustDepSpec>,
     capabilities: BTreeSet<Capability>,
     capabilities_accept: BTreeSet<Capability>,
     control_models_accept: BTreeSet<crate::delivery::ControlModel>,
     wasm: WasmConfig,
-    has_rust_wrapper: bool,
+    rust_wrapper: Option<ipe_ffi::wrapper::WrapperManifest>,
     programs: Vec<crate::project::Program>,
     exposed_modules: Vec<String>,
     delivery: DeliveryConfig,
@@ -536,11 +537,13 @@ impl ManifestFields {
             },
             wasm: self.wasm,
             dependencies: self.dependencies,
-            rust_dependencies: self.rust_dependencies,
+            rust_ffi: RustFfi {
+                dependencies: self.rust_dependencies,
+                wrapper: self.rust_wrapper,
+            },
             capabilities: self.capabilities,
             capabilities_accept: self.capabilities_accept,
             control_models_accept: self.control_models_accept,
-            has_rust_wrapper: self.has_rust_wrapper,
             programs: self.programs,
             exposed_modules: self.exposed_modules,
             delivery: self.delivery,
@@ -677,7 +680,7 @@ impl Reader<'_> {
                 "exposedModules" => fields.exposed_modules = self.read_exposed_modules(value)?,
                 "programs" => fields.programs = self.read_programs(value)?,
                 "wasm" => fields.wasm = self.read_wasm(value)?,
-                "wrapper" => fields.has_rust_wrapper = self.read_wrapper(value)?,
+                "wrapper" => fields.rust_wrapper = self.read_wrapper(value)?,
                 "build" => self.read_build_record(value, &mut fields)?,
                 "delivery" => {
                     (fields.delivery, fields.install_request) = self.read_delivery(value)?;
@@ -1081,13 +1084,22 @@ impl Reader<'_> {
         }
     }
 
-    /// Read the `rustDependencies = [ … ]` list into the typed [`RustDep`] map.
+    /// Read the `rustDependencies = [ … ]` list into the typed crate map.
+    ///
     /// Each element is a `rustDep name version` or `rustDepWith name version
-    /// [ features ]` builder call.
-    fn read_rust_dependencies(&self, expr: &Expr) -> Result<BTreeMap<String, RustDep>, CliError> {
+    /// [ features ]` builder call; a crate listed twice is refused.
+    fn read_rust_dependencies(
+        &self,
+        expr: &Expr,
+    ) -> Result<BTreeMap<ipe_ffi::driver::CrateName, RustDepSpec>, CliError> {
         let mut deps = BTreeMap::new();
         for item in self.expect_list(expr)? {
             let (name, dep) = self.read_one_rust_dep(item)?;
+            if deps.contains_key(&name) {
+                return Err(
+                    self.reject(item.span, &text::msg::duplicate_dependency(&name.as_str()))
+                );
+            }
             deps.insert(name, dep);
         }
         Ok(deps)
@@ -1095,56 +1107,73 @@ impl Reader<'_> {
 
     /// Read one rust dependency: `rustDep name version` (no features) or
     /// `rustDepWith name version [ features ]`.
-    fn read_one_rust_dep(&self, expr: &Expr) -> Result<(String, RustDep), CliError> {
+    ///
+    /// The crate name, the version pin and every feature pass their inspector
+    /// gates here, so a malformed spelling is a manifest refusal.
+    fn read_one_rust_dep(
+        &self,
+        expr: &Expr,
+    ) -> Result<(ipe_ffi::driver::CrateName, RustDepSpec), CliError> {
         let (builder, args) = self.expect_ctor_app(expr, "a rust-dependency builder")?;
-        match builder {
-            "rustDep" => {
-                let name = self.expect_string(self.nth_arg(expr.span, builder, args, 0)?)?;
-                let version = self.expect_string(self.nth_arg(expr.span, builder, args, 1)?)?;
-                Ok((
-                    name,
-                    RustDep {
-                        version,
-                        features: Vec::new(),
-                    },
-                ))
+        let with_features = match builder {
+            "rustDep" => false,
+            "rustDepWith" => true,
+            other => {
+                return Err(self.reject(
+                    expr.span,
+                    &format!(
+                        "`{other}` is not a rust-dependency builder — use `rustDep` or `rustDepWith`"
+                    ),
+                ));
             }
-            "rustDepWith" => {
-                let name = self.expect_string(self.nth_arg(expr.span, builder, args, 0)?)?;
-                let version = self.expect_string(self.nth_arg(expr.span, builder, args, 1)?)?;
-                let features =
-                    self.expect_string_list(self.nth_arg(expr.span, builder, args, 2)?)?;
-                Ok((name, RustDep { version, features }))
-            }
-            other => Err(self.reject(
-                expr.span,
-                &format!(
-                    "`{other}` is not a rust-dependency builder — use `rustDep` or `rustDepWith`"
-                ),
-            )),
-        }
+        };
+        let name_arg = self.nth_arg(expr.span, builder, args, 0)?;
+        let name = ipe_ffi::driver::CrateName::parse(&self.expect_string(name_arg)?)
+            .map_err(|diag| self.reject(name_arg.span, &format!("{diag}")))?;
+        let pin_arg = self.nth_arg(expr.span, builder, args, 1)?;
+        let raw_pin = self.expect_string(pin_arg)?;
+        let pin = match raw_pin.trim() {
+            "" | "*" => None,
+            pinned => Some(
+                ipe_ffi::driver::VersionPin::parse(pinned)
+                    .map_err(|diag| self.reject(pin_arg.span, &format!("{diag}")))?,
+            ),
+        };
+        let features = if with_features {
+            let list = self.nth_arg(expr.span, builder, args, 2)?;
+            self.expect_list(list)?
+                .iter()
+                .map(|item| {
+                    ipe_ffi::pkginfo::FeatureName::parse(&self.expect_string(item)?)
+                        .map_err(|defect| self.reject(item.span, &format!("{defect}")))
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
+        Ok((name, RustDepSpec { pin, features }))
     }
 
     /// Read the `wrapper` field: `NoWrapper` (none) or `Wrapper { path, expose,
-    /// capabilities }`. A present wrapper is validated through the SAME
+    /// capabilities }`.
+    ///
+    /// A present wrapper is validated through the SAME
     /// [`ipe_ffi::wrapper::WrapperManifest::parse`] gate the rest of the CLI
     /// uses: the wrapper path is package-jailed and every declared capability is
-    /// checked against the closed vocabulary. Returns whether a wrapper is
-    /// declared.
-    fn read_wrapper(&self, expr: &Expr) -> Result<bool, CliError> {
+    /// checked against the closed vocabulary. The parsed manifest is kept.
+    fn read_wrapper(
+        &self,
+        expr: &Expr,
+    ) -> Result<Option<ipe_ffi::wrapper::WrapperManifest>, CliError> {
         let (ctor, args) = self.expect_ctor_app(expr, "a wrapper spec")?;
         match ctor {
-            "NoWrapper" => Ok(false),
+            "NoWrapper" => Ok(None),
             "Wrapper" => {
                 let options = self.nth_arg(expr.span, ctor, args, 0)?;
                 let (path, expose, capabilities) = self.read_wrapper_options(options)?;
-                // Reuse the wrapper gate verbatim: package-jailed path + closed-
-                // vocabulary capabilities. Its Diagnostic is surfaced as the
-                // reader's rejection.
-                ipe_ffi::wrapper::WrapperManifest::parse(&path, &expose, &capabilities).map_err(
-                    |diag| self.reject(options.span, &format!("wrapper rejected: {diag}")),
-                )?;
-                Ok(true)
+                ipe_ffi::wrapper::WrapperManifest::parse(&path, &expose, &capabilities)
+                    .map(Some)
+                    .map_err(|diag| self.reject(options.span, &format!("wrapper rejected: {diag}")))
             }
             other => Err(self.reject(
                 expr.span,
@@ -2011,8 +2040,8 @@ pub fn render_manifest_record(manifest: &ProjectManifest) -> String {
     if !manifest.declared().is_empty() {
         fields.push(render_dependencies(manifest.declared()));
     }
-    if !manifest.rust_dependencies.is_empty() {
-        fields.push(render_rust_dependencies(&manifest.rust_dependencies));
+    if !manifest.rust_ffi.dependencies.is_empty() {
+        fields.push(render_rust_dependencies(&manifest.rust_ffi.dependencies));
     }
     if !manifest.capabilities.is_empty()
         || !manifest.capabilities_accept.is_empty()
@@ -2109,23 +2138,29 @@ fn render_dependencies(deps: &crate::project::DeclaredDeps) -> String {
 }
 
 /// Render the `rustDependencies = [ … ]` field from the typed map.
-fn render_rust_dependencies(deps: &BTreeMap<String, RustDep>) -> String {
+///
+/// An absent pin renders as `"*"`, the spelling that reads back as `None`.
+fn render_rust_dependencies(deps: &BTreeMap<ipe_ffi::driver::CrateName, RustDepSpec>) -> String {
     let items: Vec<String> = deps
         .iter()
         .map(|(name, dep)| {
+            let pin = dep
+                .pin
+                .as_ref()
+                .map_or("*", ipe_ffi::driver::VersionPin::as_str);
             if dep.features.is_empty() {
-                format!("rustDep {} {}", quote(name), quote(&dep.version))
+                format!("rustDep {} {}", quote(name.as_str()), quote(pin))
             } else {
                 let features = dep
                     .features
                     .iter()
-                    .map(|f| quote(f))
+                    .map(|f| quote(f.as_str()))
                     .collect::<Vec<_>>()
                     .join(", ");
                 format!(
                     "rustDepWith {} {} [ {features} ]",
-                    quote(name),
-                    quote(&dep.version)
+                    quote(name.as_str()),
+                    quote(pin)
                 )
             }
         })
@@ -2879,11 +2914,11 @@ mod tests {
         assert_eq!(m.version, None);
         assert_eq!(m.driver, ipe_backend_rust::DbDriver::Sqlite);
         assert!(m.declared().is_empty());
-        assert!(m.rust_dependencies.is_empty());
+        assert!(m.rust_ffi.dependencies.is_empty());
         assert!(m.capabilities.is_empty());
         assert!(m.capabilities_accept.is_empty());
         assert_eq!(m.wasm, WasmConfig::default());
-        assert!(!m.has_rust_wrapper);
+        assert!(m.rust_ffi.wrapper.is_none());
         assert_eq!(
             m.static_request,
             crate::build_plan::StaticRequestLayer::default()
@@ -2954,9 +2989,13 @@ mod tests {
             Some(IpeDep::Path(_))
         ));
 
-        assert_eq!(m.rust_dependencies.len(), 2);
+        assert_eq!(m.rust_ffi.dependencies.len(), 2);
+        let image = ipe_ffi::driver::CrateName::parse("image").expect("crate name");
         assert_eq!(
-            m.rust_dependencies.get("image").map(|d| d.features.clone()),
+            m.rust_ffi
+                .dependencies
+                .get(&image)
+                .map(RustDepSpec::feature_names),
             Some(vec!["png".to_owned(), "jpeg".to_owned()])
         );
 
@@ -4214,7 +4253,7 @@ mod tests {
             ),
         );
         let m = r.expect("valid wrapper must parse");
-        assert!(m.has_rust_wrapper);
+        assert!(m.rust_ffi.wrapper.is_some());
     }
 
     #[test]
@@ -4224,7 +4263,85 @@ mod tests {
             &format!("{HEADER}package =\n    {{ name = \"x\", wrapper = NoWrapper }}\n"),
         )
         .expect("NoWrapper must parse");
-        assert!(!m.has_rust_wrapper);
+        assert!(m.rust_ffi.wrapper.is_none());
+    }
+
+    /// The `wrapper` field keeps the parsed manifest: its jailed path, exposed
+    /// symbols and declared capabilities reach every consumer as read.
+    #[test]
+    fn wrapper_field_keeps_the_parsed_wrapper_manifest() {
+        let m = read(
+            "wrapper_kept",
+            &format!(
+                "{HEADER}package =\n    {{ name = \"x\", wrapper = Wrapper {{ path = \"./vendor/mycrate\", expose = [ \"encode\", \"Codec\" ], capabilities = [ Network ] }} }}\n"
+            ),
+        )
+        .expect("a valid wrapper parses");
+        let Some(wrapper) = m.rust_ffi.wrapper.as_ref() else {
+            assert!(m.rust_ffi.wrapper.is_some(), "the wrapper is kept");
+            return;
+        };
+        assert_eq!(wrapper.path().as_str(), "./vendor/mycrate");
+        assert_eq!(wrapper.expose_names(), vec!["encode", "Codec"]);
+        assert!(
+            wrapper
+                .capabilities()
+                .contains(&ipe_ffi::capability_scan::Capability::Network)
+        );
+    }
+
+    /// A malformed crate name, version pin or feature in `rustDependencies` is
+    /// a manifest refusal at read time, never a spelling a consumer re-checks.
+    #[test]
+    fn rust_dep_with_bad_crate_name_is_a_manifest_refusal() {
+        for (tag, dep) in [
+            ("bad_crate_name", "rustDep \"bad name!\" \"1\""),
+            ("bad_pin", "rustDep \"uuid\" \"1;rm\""),
+            ("bad_feature", "rustDepWith \"uuid\" \"1\" [ \"v4 x\" ]"),
+            (
+                "duplicate_crate",
+                "rustDep \"uuid\" \"1\", rustDep \"uuid\" \"2\"",
+            ),
+        ] {
+            let r = read(
+                tag,
+                &format!(
+                    "{HEADER}package =\n    {{ name = \"x\", rustDependencies = [ {dep} ] }}\n"
+                ),
+            );
+            assert!(
+                matches!(r, Err(CliError::ProjectRefused(_))),
+                "{tag}: expected a manifest refusal, got {r:?}"
+            );
+        }
+    }
+
+    /// The accepted spellings: `"*"` and `""` mean no pin and render back as
+    /// `"*"`; a real pin and features survive the read.
+    #[test]
+    fn rust_dep_star_pin_is_none_and_a_pin_is_kept() {
+        let m = read(
+            "rust_dep_pins",
+            &format!(
+                "{HEADER}package =\n    {{ name = \"x\", rustDependencies = [ rustDep \"any\" \"*\", rustDep \"blank\" \"\", rustDepWith \"uuid\" \"=1.10.0\" [ \"v4\" ] ] }}\n"
+            ),
+        )
+        .expect("valid rust dependencies parse");
+        let dep = |raw: &str| {
+            ipe_ffi::driver::CrateName::parse(raw)
+                .ok()
+                .and_then(|name| m.rust_ffi.dependencies.get(&name).cloned())
+        };
+        assert_eq!(dep("any").map(|d| d.pin), Some(None));
+        assert_eq!(dep("blank").map(|d| d.pin), Some(None));
+        let uuid = dep("uuid");
+        assert_eq!(
+            uuid.as_ref()
+                .and_then(|d| d.pin.as_ref())
+                .map(ipe_ffi::driver::VersionPin::as_str),
+            Some("=1.10.0")
+        );
+        assert_eq!(uuid.map(|d| d.feature_names()), Some(vec!["v4".to_owned()]));
     }
 
     #[test]

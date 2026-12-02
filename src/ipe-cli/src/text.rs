@@ -695,8 +695,6 @@ messages! {
     ffi_add_no_payload = "ffi-add-no-payload";
     /// A confirmation prompt was declined.
     install_aborted = "install-aborted";
-    /// A legacy `[[rust.define.*]]` TOML table is no longer supported.
-    ffi_legacy_define_removed = "ffi-legacy-define-removed";
     /// Bare `ipe rust`.
     rust_usage = "rust-usage";
     /// `ipe rust add` misuse.
@@ -707,10 +705,12 @@ messages! {
     rust_remove_usage = "rust-remove-usage";
     /// `ipe rust install` misuse.
     rust_install_usage = "rust-install-usage";
-    /// `ipe rust install` found only a `package.ipe` manifest.
-    rust_install_package_ipe_unsupported = "rust-install-package-ipe-unsupported";
-    /// `ipe rust install` found no legacy manifest.
+    /// `ipe rust install` found no `rustDependencies` or `wrapper` to install.
     rust_install_no_manifest = "rust-install-no-manifest";
+    /// An `ipe.toml` beside `package.ipe` declares a `rust` table.
+    rust_ffi_in_ipe_toml(path) = "rust-ffi-in-ipe-toml";
+    /// An `ipe.toml` beside `package.ipe` is not valid TOML.
+    rust_ffi_ipe_toml_unparseable(path, reason) = "rust-ffi-ipe-toml-unparseable";
     /// `ipe add`/`ipe remove` outside a package.
     pkg_no_manifest = "pkg-no-manifest";
     /// `ipe package publish` given more than one path.

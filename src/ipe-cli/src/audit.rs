@@ -34,7 +34,7 @@
 //!    dependencies (verify-before-trust, re-checked at publish).
 //!
 //! For a native-bearing package (one declaring the `native-ffi` axis or binding
-//! a `[rust.dependencies]` crate) a fifth check, [`crate::audit_native::native_tier2`],
+//! a `rustDependencies` crate) a fifth check, [`crate::audit_native::native_tier2`],
 //! runs after the four Tier-1 checks: it builds and exercises the package's
 //! native code inside a jail scoped to its declared capability set and
 //! reconciles observed-vs-declared, fail-closed (ADR 0004). It genuinely
@@ -79,16 +79,16 @@ use posture::GatePosture;
 /// native-code capability-enforcement check, appended only for native-bearing
 /// packages (ADR 0004). [`Self::NativeBindingRegen`] is the prerequisite step
 /// that runs before Tier-1 for native-bearing packages: it regenerates the FFI
-/// bindings from the pinned `[rust.dependencies]` inside the sandbox so the
+/// bindings from the pinned `rustDependencies` inside the sandbox so the
 /// gate never trusts committed or absent bindings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Check {
     /// 0 — sandboxed FFI binding regeneration for native packages: runs the
     /// same jailed generator as `ipe rust install` does against the pinned
-    /// `[rust.dependencies]`, writing gate-owned bindings the Tier-1 checks
+    /// `rustDependencies`, writing gate-owned bindings the Tier-1 checks
     /// then read. Absent or committed bindings are never trusted.
     ///
-    /// Also fires when a manifest declares `[rust.wrapper]` bindings: wrapper
+    /// Also fires when a manifest declares `wrapper` bindings: wrapper
     /// bindings are author-asserted (a local path with no registry pin, rev, or
     /// content hash), so the gate has no independent source to regenerate from
     /// and rejects the package at admission.
@@ -577,7 +577,7 @@ fn audit_gate(
 
     let tier2 = crate::audit_native::native_tier2(&crate::audit_native::NativeAudit {
         declared: &manifest.capabilities,
-        has_rust_deps: !manifest.rust_dependencies.is_empty(),
+        has_rust_deps: !manifest.rust_ffi.dependencies.is_empty(),
         root: &manifest.root,
         emitted_dir: &prepared.emitted_dir,
     })?;
@@ -897,7 +897,7 @@ fn set_format(slot: &mut Option<OutputFormat>, requested: OutputFormat) -> Resul
 /// its emitted Rust in a fresh temp directory (never the project's own `out/`, so
 /// the audit leaves no artifact behind and cannot race a concurrent build).
 ///
-/// For native-bearing packages (those with `[rust.dependencies]`), the FFI
+/// For native-bearing packages (those with `rustDependencies`), the FFI
 /// bindings are regenerated from the pinned crates before the build. Any
 /// committed `.ipe/cache/ffi/rust` in the fetched tree is removed first so the
 /// audit never reads publisher-supplied bindings — only the gate-owned,
@@ -913,9 +913,13 @@ fn set_format(slot: &mut Option<OutputFormat>, requested: OutputFormat) -> Resul
 /// The build emits exactly the source set assembled from `snapshot`, the set
 /// every later check judges; no package file is read again.
 ///
+/// The regeneration set is `package.ipe`'s parsed `rustDependencies` alone: an
+/// `ipe.toml` beside it that carries a `rust` table, or does not parse, is
+/// refused before any other step.
+///
 /// # Errors
 /// [`CliError::PackageAudit`] with [`Check::NativeBindingRegen`] when the
-/// manifest declares a `wrapper` field; the build errors
+/// manifest declares a `wrapper` field or a sibling `ipe.toml` is refused; the build errors
 /// ([`CliError::Pipeline`] / [`CliError::Io`] / [`CliError::StaticRefusal`])
 /// otherwise.
 fn prepare(snapshot: PackageSnapshot) -> Result<Prepared, CliError> {
@@ -924,12 +928,13 @@ fn prepare(snapshot: PackageSnapshot) -> Result<Prepared, CliError> {
     // A declared dependency is refused before any step touches the package
     // tree or runs its foreign code; the source set below re-mints the proof.
     let _compiled = manifest.compiled_dependencies()?;
+    refuse_sidecar_rust_ffi(&manifest.root)?;
 
     // Reject wrapper-only packages: the gate cannot regenerate wrapper bindings
     // from an independent pinned source, so a committed `_bindings.rs` must
     // never be trusted. Fail closed here rather than reading author-supplied
     // wrapper Rust that was never gate-owned.
-    if manifest.has_rust_wrapper {
+    if manifest.rust_ffi.wrapper.is_some() {
         return Err(reject(
             Check::NativeBindingRegen,
             "this package declares a `wrapper` field whose bindings are \
@@ -950,9 +955,9 @@ fn prepare(snapshot: PackageSnapshot) -> Result<Prepared, CliError> {
     // the compiler finds `Rust.<Crate>` interface modules. The regeneration runs
     // the package's foreign crates' build scripts, so it is reachable only
     // behind the proof that this process holds a jail and no host-side escape.
-    if !manifest.rust_dependencies.is_empty() {
+    if !manifest.rust_ffi.dependencies.is_empty() {
         let posture = GatePosture::establish()?;
-        regenerate_ffi_bindings(&posture, &manifest_path)?;
+        regenerate_ffi_bindings(&posture, &manifest_path, &manifest.rust_ffi)?;
     }
 
     // `audit_scratch_dir` creates the directory exclusively with 128-bit OS
@@ -1064,18 +1069,37 @@ mod posture {
 /// jailed regeneration fails or the cache path escapes the project root via a
 /// symlinked component; [`CliError::Io`] when the existing committed cache
 /// cannot be removed.
-fn regenerate_ffi_bindings(_posture: &GatePosture, manifest_path: &Path) -> Result<(), CliError> {
+fn regenerate_ffi_bindings(
+    _posture: &GatePosture,
+    manifest_path: &Path,
+    rust_ffi: &crate::project::RustFfi,
+) -> Result<(), CliError> {
     let project_root = manifest_path.parent().unwrap_or_else(|| Path::new("."));
     purge_committed_ffi_cache(project_root)?;
-    crate::ffi::install_registry_deps_for_project(manifest_path, true).map_err(|e| {
+    crate::ffi::install_registry_deps_for_project(project_root, rust_ffi, true).map_err(|e| {
         reject(
             Check::NativeBindingRegen,
             format!(
                 "failed to regenerate FFI bindings from the package's \
-                 `[rust.dependencies]` inside the sandbox: {e}\n\
+                 `rustDependencies` inside the sandbox: {e}\n\
                  The audit requires a clean, gate-owned binding generation; \
                  a failure here means the native package cannot be certified."
             ),
+        )
+    })
+}
+
+/// Refuse an `ipe.toml` beside the package's `package.ipe` that carries a
+/// `rust` table or does not parse: the regeneration set is `package.ipe`'s.
+///
+/// # Errors
+/// [`CliError::PackageAudit`] with [`Check::NativeBindingRegen`] naming the
+/// refused sidecar.
+fn refuse_sidecar_rust_ffi(project_root: &Path) -> Result<(), CliError> {
+    crate::ffi::refuse_sidecar_rust_ffi(project_root).map_err(|e| {
+        reject(
+            Check::NativeBindingRegen,
+            format!("the package's Rust FFI set is `package.ipe` alone: {e}"),
         )
     })
 }
@@ -2686,7 +2710,7 @@ mod tests {
         dir
     }
 
-    /// A manifest that carries a `[rust.wrapper]` section is rejected at the
+    /// A manifest that carries a `wrapper` field is rejected at the
     /// `prepare` step with a [`Check::NativeBindingRegen`] rejection.
     ///
     /// Wrapper bindings are author-asserted (local path, no registry pin, rev, or
@@ -2729,14 +2753,13 @@ mod tests {
         );
     }
 
-    /// A manifest with only `[rust.dependencies]` (no `[rust.wrapper]`) must NOT
-    /// be rejected by the wrapper admission guard — the `[rust.dependencies]` path
+    /// A manifest with only `rustDependencies` (no `wrapper`) must NOT
+    /// be rejected by the wrapper admission guard — the `rustDependencies` path
     /// still proceeds to the regeneration step unchanged.
     ///
     /// This test exercises only the admission predicate through manifest parsing
     /// (not the full `prepare` which requires a sandboxed inspector), confirming
-    /// that the new wrapper guard does not perturb the existing
-    /// `[rust.dependencies]` path.
+    /// that the wrapper guard does not perturb the `rustDependencies` path.
     #[test]
     fn prepare_does_not_reject_rust_dependencies_only_manifest() {
         use std::io::Write as _;
@@ -2764,8 +2787,47 @@ mod tests {
             .expect("manifest with rust dependencies must parse");
         let _ = std::fs::remove_dir_all(&dir);
         assert!(
-            !manifest.has_rust_wrapper,
-            "has_rust_wrapper must be false for a rust-dependencies-only manifest"
+            manifest.rust_ffi.wrapper.is_none(),
+            "a rust-dependencies-only manifest carries no wrapper"
+        );
+        assert_eq!(manifest.rust_ffi.dependencies.len(), 1);
+    }
+
+    /// A `rust` table in an `ipe.toml` beside `package.ipe` is refused at
+    /// `prepare` before the cache purge, never read as part of the set.
+    #[test]
+    fn prepare_refuses_a_rust_table_in_a_sibling_ipe_toml() {
+        let dir = make_test_dir("sidecar-rust-table");
+        let src = dir.join("src");
+        std::fs::create_dir(&src).expect("create src/");
+        std::fs::write(src.join("Main.ipe"), "module Main exposing (..)\n")
+            .expect("write Main.ipe");
+        std::fs::write(
+            dir.join("package.ipe"),
+            "module Package exposing (package)\n\n\npackage =\n\
+             \x20   { name = \"sidecar-pkg\", version = \"0.1.0\" }\n",
+        )
+        .expect("write package.ipe");
+        std::fs::write(
+            dir.join(crate::project::IPE_TOML),
+            "[rust.dependencies]\nother_crate = \"*\"\n",
+        )
+        .expect("write ipe.toml");
+
+        let result = capture_package(&dir).and_then(prepare);
+        if let Ok(prepared) = &result {
+            let _ = std::fs::remove_dir_all(&prepared.emitted_dir);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(
+                &result,
+                Err(CliError::PackageAudit(r))
+                    if r.check == Check::NativeBindingRegen
+                        && r.message.contains("declares a `rust` table")
+            ),
+            "a sibling `rust` table must be a NativeBindingRegen reject: {:?}",
+            result.as_ref().err()
         );
     }
 
@@ -2840,9 +2902,9 @@ mod tests {
     }
 
     /// A manifest with no FFI sections (pure Ipê) is not affected by the wrapper
-    /// guard and must parse with `has_rust_wrapper = false`.
+    /// guard and parses with no Rust FFI.
     #[test]
-    fn pure_ipe_manifest_has_rust_wrapper_is_false() {
+    fn pure_ipe_manifest_carries_no_rust_ffi() {
         use std::io::Write as _;
 
         let dir = make_test_dir("pure-ipe");
@@ -2864,14 +2926,14 @@ mod tests {
             crate::project::parse_manifest(&manifest_path).expect("pure manifest must parse");
         let _ = std::fs::remove_dir_all(&dir);
         assert!(
-            !manifest.has_rust_wrapper,
-            "has_rust_wrapper must be false for a pure-Ipê manifest"
+            manifest.rust_ffi.is_empty(),
+            "a pure-Ipê manifest carries no Rust FFI"
         );
     }
 
     /// `ffi_cache_path_or_reject` refuses a cache path whose `.ipe` component
     /// is a symlink, preventing a delete-through-symlink attack — the same
-    /// containment that guards `[rust.dependencies]` regeneration.
+    /// containment that guards `rustDependencies` regeneration.
     #[test]
     #[cfg(unix)]
     fn ffi_cache_path_or_reject_refuses_symlinked_cache_component() {
@@ -3754,11 +3816,10 @@ mod tests {
             static_request: crate::build_plan::StaticRequestLayer::default(),
             wasm: crate::project::WasmConfig::default(),
             dependencies: crate::project::DeclaredDeps::default(),
-            rust_dependencies: BTreeMap::new(),
+            rust_ffi: crate::project::RustFfi::default(),
             capabilities: BTreeSet::new(),
             capabilities_accept: BTreeSet::new(),
             control_models_accept: BTreeSet::new(),
-            has_rust_wrapper: false,
             programs: Vec::new(),
             exposed_modules: Vec::new(),
             delivery: crate::project::DeliveryConfig::default(),

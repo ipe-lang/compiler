@@ -32,11 +32,6 @@ use crate::text;
 /// The project manifest that bounds the upward cache-discovery walk.
 const PROJECT_MANIFEST: &str = crate::package_manifest::PACKAGE_IPE;
 
-/// The legacy TOML manifest name the `ipe rust install` text inspector reads
-/// for `[rust.dependencies]` / `[rust.wrapper]`, pending the ergonomic Rust-FFI
-/// work that lifts those bindings out of a `package.ipe`.
-const PROJECT_MANIFEST_TOML: &str = crate::project::IPE_TOML;
-
 /// The most entries one source-tree read lists, across every level, before it is refused.
 const TREE_ENTRY_CAP: EntryCap = EntryCap::from_nonzero(NonZeroU32::MIN.saturating_add(65_535));
 
@@ -2224,24 +2219,21 @@ fn inspect_unsandboxed(
     String::from_utf8(captured.stdout).map_err(|_| InspectorFailure::NotUtf8)
 }
 
-/// Inspect + install a `[rust.wrapper]` local wrapper crate.
+/// Inspect + install the `package.ipe` `wrapper` local wrapper crate.
 ///
-/// The path is decode-jailed to the package tree by
-/// [`ipe_ffi::wrapper::WrapperManifest`], then canonicalized under the project
-/// root; the inspector binds only the exposed symbols and reports the crate's
+/// The path was decode-jailed to the package tree when the manifest was read
+/// into [`ipe_ffi::wrapper::WrapperManifest`], then is canonicalized under the
+/// project root here; the inspector binds only the exposed symbols and reports the crate's
 /// absolute path as `wrapperPath`, so the emitted app crate depends on it by
 /// `path`. The wrapper's build runs in the same RCE jail as a crate's build
 /// script — the whole-`/` read-only bind makes the local source readable, and
 /// the sandboxed build catches a non-compiling wrapper BEFORE exit 0.
 fn install_wrapper(
     cache: &FfiCache,
-    raw: &RawWrapperTable,
+    manifest: &ipe_ffi::wrapper::WrapperManifest,
     assume_yes: bool,
     allow_build_scripts: bool,
 ) -> Result<(), CliError> {
-    let manifest =
-        ipe_ffi::wrapper::WrapperManifest::parse(&raw.path, &raw.expose, &raw.capabilities)
-            .map_err(|diag| CliError::Usage(crate::text::Message::relay(&diag)))?;
     // Resolve the package-jailed relative path under the cache's project root
     // through the SAME jail the build-time load re-proves: canonicalization
     // resolves symlinks (so a checked-in symlink cannot lead out of the
@@ -2734,21 +2726,11 @@ fn add_one(
     // into the inspection document before the driver decodes it, so each
     // author-declared adapter/struct/enum flows through the same `PkgInfo` gate
     // and the unforgeable `FfiInterface` module as an inspected binding.
-    let doc_text = match read_project_file(Path::new(""), &[], PROJECT_MANIFEST, MANIFEST_CAP)? {
-        Some(text) => {
-            reject_legacy_define_tables(&text)?;
-            let src_root = Path::new("src");
-            let (closures, structs, enums, opaques) = scan_foreign_defines(src_root)?;
-            let sole_dep = rust_dependencies_from_manifest(&text).len() <= 1;
-            merge_provides(
-                &doc_text,
-                krate.name().as_str(),
-                &closures,
-                &structs,
-                &enums,
-                &opaques,
-                sole_dep,
-            )?
+    let project_root = Path::new(".");
+    let doc_text = match project_rust_ffi(project_root)? {
+        Some(rust_ffi) => {
+            let defines = scan_foreign_defines(&project_root.join("src"))?;
+            merge_project_provides(&defines, &rust_ffi, &doc_text, krate.name().as_str())?
         }
         // No manifest (a bare `ipe add` outside a project) ⇒ nothing to merge.
         None => doc_text,
@@ -2785,54 +2767,111 @@ fn add_one(
     }
 }
 
-/// The file the FFI text inspector reads the `[rust.dependencies]` vocabulary
-/// from.
+/// The project's parsed Rust-FFI vocabulary: its `package.ipe`
+/// `rustDependencies` and `wrapper`.
 ///
-/// `package.ipe` cannot yet express `[rust.dependencies]` (the outstanding
-/// ergonomic Rust-FFI work), so a native `package.ipe` keeps that vocabulary in
-/// a sibling `ipe.toml` sidecar, which is read here. A path that is already an
-/// `ipe.toml` (or any non-`package.ipe`) is read as-is, and a `package.ipe`
-/// with no sidecar falls back to itself so a pure-Ipê manifest stays a no-op.
-/// Both are read from one held handle on the manifest's directory, never
-/// following a link and never blocking on a FIFO.
+/// `None` when `project_root` holds no `package.ipe`. The manifest is read by
+/// the one typed reader, and a sibling `ipe.toml` carrying a `rust` table is
+/// refused first, so no second format can add to or hide the declared set.
 ///
 /// # Errors
-/// [`CliError::Io`] when the manifest is absent; the [`refusal_error`] of a
-/// manifest path that does not end in one plain UTF-8 entry name, or of a
-/// sidecar or manifest that is a link, not a regular file, past
-/// [`MANIFEST_CAP`], or unreadable.
-fn read_ffi_vocabulary(manifest_path: &Path) -> Result<String, CliError> {
-    let (Some(dir), Some(name)) = (
-        manifest_path.parent(),
-        manifest_path.file_name().and_then(OsStr::to_str),
-    ) else {
-        return Err(refusal_error(manifest_path, OpenRefusal::BadName));
+/// As [`refuse_sidecar_rust_ffi`] and [`crate::project::parse_manifest`].
+fn project_rust_ffi(project_root: &Path) -> Result<Option<crate::project::RustFfi>, CliError> {
+    let Some(manifest_path) = crate::project::manifest_in_dir(project_root) else {
+        return Ok(None);
     };
-    let absent = || refusal_error(manifest_path, OpenRefusal::Absent);
-    let held = open_project_dir(dir, &[])?.ok_or_else(absent)?;
-    if name == PROJECT_MANIFEST
-        && let Some(sidecar) = read_held_file(&held, dir, PROJECT_MANIFEST_TOML, MANIFEST_CAP)?
-    {
-        return Ok(sidecar);
-    }
-    read_held_file(&held, dir, name, MANIFEST_CAP)?.ok_or_else(absent)
+    refuse_sidecar_rust_ffi(project_root)?;
+    crate::project::parse_manifest(&manifest_path).map(|manifest| Some(manifest.rust_ffi))
 }
 
-/// Returns an error if `text` contains a legacy `[[rust.define.*]]` TOML table.
+/// Refuse an `ipe.toml` beside `package.ipe` that declares a `rust` table.
 ///
-/// `[[rust.define.*]]` is no longer supported; declare FFI types via `foreign`
-/// in `src/Ffi/<Crate>.ipe` instead.
-fn reject_legacy_define_tables(text: &str) -> Result<(), CliError> {
-    if text.contains("[[rust.define.") {
-        return Err(CliError::ProjectRefused(
-            crate::text::msg::ffi_legacy_define_removed(),
-        ));
+/// Rust FFI is declared only in `package.ipe`. The sibling file is parsed as
+/// TOML, so a `rust` table in any spelling (`[rust.dependencies]`,
+/// `["rust.dependencies"]`, `rust = { … }`) is found, and a file that is not
+/// TOML is refused rather than skipped. An absent `ipe.toml`, or one holding
+/// only other tables, passes.
+///
+/// # Errors
+/// [`CliError::ProjectRefused`] for a `rust` table or unparseable TOML; the
+/// [`refusal_error`] of an `ipe.toml` that is a link, not a regular file, past
+/// [`MANIFEST_CAP`], or unreadable.
+pub fn refuse_sidecar_rust_ffi(project_root: &Path) -> Result<(), CliError> {
+    let Some(held) = open_project_dir(project_root, &[])? else {
+        return Ok(());
+    };
+    let name = crate::project::IPE_TOML;
+    let Some(body) = read_held_file(&held, project_root, name, MANIFEST_CAP)? else {
+        return Ok(());
+    };
+    let path = project_root.join(name);
+    let table = body.parse::<toml::Table>().map_err(|e| {
+        CliError::ProjectRefused(text::msg::rust_ffi_ipe_toml_unparseable(
+            &path.display(),
+            &e.message(),
+        ))
+    })?;
+    if table
+        .keys()
+        .any(|key| key == "rust" || key.starts_with("rust."))
+    {
+        return Err(CliError::ProjectRefused(text::msg::rust_ffi_in_ipe_toml(
+            &path.display(),
+        )));
     }
     Ok(())
 }
 
-/// Install the registry FFI dependencies declared in `manifest_path`'s
-/// `[rust.dependencies]` into the project root's `.ipe/cache/ffi/rust`.
+/// The inspector job entries for every declared crate: its name, pin and
+/// features, exactly as `package.ipe` declares them.
+fn inspector_entries(rust_ffi: &crate::project::RustFfi) -> Vec<(CrateSpec, Vec<String>)> {
+    rust_ffi
+        .dependencies
+        .iter()
+        .map(|(name, dep)| {
+            (
+                CrateSpec::new(name.clone(), dep.pin.clone()),
+                dep.feature_names(),
+            )
+        })
+        .collect()
+}
+
+/// Merge the project's `foreign` declarations into one crate's inspection
+/// document.
+///
+/// An unqualified declaration attaches only when `rust_ffi` declares at most
+/// one crate; under several it is refused as ambiguous.
+///
+/// # Errors
+/// As [`merge_provides`].
+fn merge_project_provides(
+    defines: &ForeignDefines,
+    rust_ffi: &crate::project::RustFfi,
+    doc_text: &str,
+    crate_name: &str,
+) -> Result<String, CliError> {
+    let (closures, structs, enums, opaques) = defines;
+    merge_provides(
+        doc_text,
+        crate_name,
+        closures,
+        structs,
+        enums,
+        opaques,
+        rust_ffi.dependencies.len() <= 1,
+    )
+}
+
+/// The crate an inspection item names: its `name`, else its `pkg`.
+fn inspection_item_crate(item: &serde_json::Value) -> Option<&str> {
+    item.get("name")
+        .or_else(|| item.get("pkg"))
+        .and_then(serde_json::Value::as_str)
+}
+
+/// Install the registry FFI dependencies `rust_ffi` declares into the project
+/// root's `.ipe/cache/ffi/rust`.
 ///
 /// Used by the package audit gate to regenerate bindings from the pinned crates
 /// rather than trusting any committed cache. The generated artifacts are written
@@ -2847,47 +2886,24 @@ fn reject_legacy_define_tables(text: &str) -> Result<(), CliError> {
 /// would silently omit bindings for crates that require them to generate their
 /// API surface. The jail, not pre-verification, is the confinement boundary.
 ///
-/// Pure-Ipê manifests without `[rust.dependencies]` or `[rust.wrapper]` are a
-/// no-op: the function returns `Ok(())` immediately.
+/// The crate set is the parsed `package.ipe` set, the same value the audit
+/// discloses; a sibling `ipe.toml` with a `rust` table is refused. A manifest
+/// declaring no crate is a no-op.
 ///
 /// # Errors
-/// [`CliError::Io`] when the manifest cannot be read; [`CliError::Usage`]
-/// when the jailed inspector fails or produces an undecodable result.
+/// As [`refuse_sidecar_rust_ffi`]; [`CliError::Usage`] when the jailed
+/// inspector fails or produces an undecodable result.
 pub fn install_registry_deps_for_project(
-    manifest_path: &Path,
+    project_root: &Path,
+    rust_ffi: &crate::project::RustFfi,
     allow_build_scripts: bool,
 ) -> Result<(), CliError> {
-    let project_root = manifest_path.parent().unwrap_or_else(|| Path::new("."));
-    // The `[rust.dependencies]` FFI vocabulary lives in the `ipe.toml` sidecar
-    // for a native `package.ipe`, so read the source that actually carries it
-    // before scanning for dependencies.
-    let text = read_ffi_vocabulary(manifest_path)?;
-    let deps = rust_dependencies_from_manifest(&text);
-    if deps.is_empty() {
+    refuse_sidecar_rust_ffi(project_root)?;
+    let entries = inspector_entries(rust_ffi);
+    if entries.is_empty() {
         return Ok(());
     }
     let cache = FfiCache::at_project_root(project_root);
-    let mut entries: Vec<(CrateSpec, Vec<String>)> = Vec::with_capacity(deps.len());
-    for dep in &deps {
-        let name = CrateName::parse(&dep.name)
-            .map_err(|diag| CliError::Usage(crate::text::Message::relay(&diag)))?;
-        let version = match dep.version.trim() {
-            "" | "*" => None,
-            pin => Some(
-                VersionPin::parse(pin)
-                    .map_err(|diag| CliError::Usage(crate::text::Message::relay(&diag)))?,
-            ),
-        };
-        let mut features = Vec::with_capacity(dep.features.len());
-        for feat in &dep.features {
-            features.push(
-                FeatureName::parse(feat)
-                    .map_err(|defect| CliError::Usage(crate::text::Message::relay(&defect)))?,
-            );
-        }
-        let features: Vec<String> = features.iter().map(|f| f.as_str().to_owned()).collect();
-        entries.push((CrateSpec::new(name, version), features));
-    }
     let json = run_inspector_job(
         &InspectorJob::Manifest { entries: &entries },
         allow_build_scripts,
@@ -2907,27 +2923,12 @@ pub fn install_registry_deps_for_project(
             )));
         }
     };
-    reject_legacy_define_tables(&text)?;
     // Lift `foreign` declarations from the project's source files.
-    let src_root = project_root.join("src");
-    let (closures, structs, enums, opaques) = scan_foreign_defines(&src_root)?;
-    let sole_dep = deps.len() <= 1;
+    let defines = scan_foreign_defines(&project_root.join("src"))?;
     for item in &items {
-        let item_crate = item
-            .get("name")
-            .or_else(|| item.get("pkg"))
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| CliError::Usage(text::msg::ffi_regen_item_unnamed(&item)))?
-            .to_owned();
-        let merged = merge_provides(
-            &item.to_string(),
-            &item_crate,
-            &closures,
-            &structs,
-            &enums,
-            &opaques,
-            sole_dep,
-        )?;
+        let item_crate = inspection_item_crate(item)
+            .ok_or_else(|| CliError::Usage(text::msg::ffi_regen_item_unnamed(&item)))?;
+        let merged = merge_project_provides(&defines, rust_ffi, &item.to_string(), item_crate)?;
         ipe_ffi::driver::install_from_inspection(&cache, &merged).map_err(ffi_build_error)?;
     }
     Ok(())
@@ -3044,12 +3045,9 @@ pub fn run_remove(rest: &[String]) -> Result<(), CliError> {
 /// rust-dependency crate the project's manifest binds, honouring each entry's
 /// version pin and feature list.
 ///
-/// The manifest's rust-dependency + wrapper vocabulary is read from a legacy
-/// `ipe.toml`'s `[rust.dependencies]` / `[rust.wrapper]` TOML sections, the only
-/// format the text inspector understands. Reading those bindings out of a
-/// `package.ipe` is part of the outstanding ergonomic Rust-FFI work, so a
-/// `package.ipe`-only project is refused with that pointer rather than silently
-/// installing nothing.
+/// The crate and wrapper set is the project's parsed `package.ipe`
+/// `rustDependencies` and `wrapper`; a sibling `ipe.toml` with a `rust` table is
+/// refused.
 ///
 /// # Errors
 /// [`CliError`] on misuse, a missing manifest, or any per-crate failure.
@@ -3068,35 +3066,28 @@ pub fn run_install(rest: &[String]) -> Result<(), CliError> {
             }
         }
     }
-    if crate::project::manifest_in_dir(Path::new(".")).is_some() {
-        return Err(CliError::Usage(
-            text::msg::rust_install_package_ipe_unsupported(),
-        ));
-    }
-    let text = match read_project_file(Path::new(""), &[], PROJECT_MANIFEST_TOML, MANIFEST_CAP) {
-        Ok(Some(text)) => text,
-        Ok(None) => return Err(CliError::Usage(text::msg::rust_install_no_manifest())),
-        Err(e) => return Err(CliError::Usage(text::msg::command_refusal(&"install", &e))),
+    let project_root = Path::new(".");
+    let Some(rust_ffi) = project_rust_ffi(project_root)? else {
+        return Err(CliError::Usage(text::msg::rust_install_no_manifest()));
     };
-    let deps = rust_dependencies_from_manifest(&text);
-    let wrapper = rust_wrapper_from_manifest(&text);
-    if deps.is_empty() && wrapper.is_none() {
+    if rust_ffi.is_empty() {
         crate::screen::Screen::new(crate::screen::Stream::Stdout)
             .line(
                 crate::screen::Tone::Text,
-                "ipe install: no [rust.dependencies] or [rust.wrapper] entries",
+                text::msg::rust_install_no_manifest().as_str(),
             )
             .emit();
         return Ok(());
     }
-    let cache = FfiCache::at_project_root(Path::new("."));
-    // A `[rust.wrapper]` local crate is inspected + bound like any dependency,
-    // from its package-jailed path. Processed before the registry deps so a
+    let cache = FfiCache::at_project_root(project_root);
+    // The `wrapper` local crate is inspected + bound like any dependency, from
+    // its package-jailed path. Processed before the registry deps so a
     // wrapper-only manifest still installs.
-    if let Some(w) = &wrapper {
-        install_wrapper(&cache, w, assume_yes, allow_build_scripts)?;
+    if let Some(wrapper) = &rust_ffi.wrapper {
+        install_wrapper(&cache, wrapper, assume_yes, allow_build_scripts)?;
     }
-    if deps.is_empty() {
+    let entries = inspector_entries(&rust_ffi);
+    if entries.is_empty() {
         return Ok(());
     }
     // Bare `ipe install` COMPILES every listed untrusted crate — the same
@@ -3104,7 +3095,11 @@ pub fn run_install(rest: &[String]) -> Result<(), CliError> {
     // whole list; reserve the silent path for an explicit `--yes`.
     if !assume_yes {
         use std::io::Write as _;
-        let names: Vec<&str> = deps.iter().map(|d| d.name.as_str()).collect();
+        let names: Vec<&str> = rust_ffi
+            .dependencies
+            .keys()
+            .map(CrateName::as_str)
+            .collect();
         crate::screen::chatter(
             crate::screen::Stream::Stderr,
             crate::screen::Tone::Text,
@@ -3120,31 +3115,6 @@ pub fn run_install(rest: &[String]) -> Result<(), CliError> {
         if !crate::read_yes_no() {
             return Err(CliError::Usage(text::msg::install_aborted()));
         }
-    }
-    let mut entries: Vec<(CrateSpec, Vec<String>)> = Vec::with_capacity(deps.len());
-    for dep in &deps {
-        let name = CrateName::parse(&dep.name)
-            .map_err(|diag| CliError::Usage(crate::text::Message::relay(&diag)))?;
-        // `*` / empty keep the historical latest-stable resolution; anything
-        // else pins the inspector's probe (a prerelease NEEDS an exact `=`).
-        let version = match dep.version.trim() {
-            "" | "*" => None,
-            pin => Some(
-                VersionPin::parse(pin)
-                    .map_err(|diag| CliError::Usage(crate::text::Message::relay(&diag)))?,
-            ),
-        };
-        // Parse, don't validate: every feature name is gated at the boundary
-        // (it is later spliced into the emitted manifest's `features` array).
-        let mut features = Vec::with_capacity(dep.features.len());
-        for feat in &dep.features {
-            features.push(
-                FeatureName::parse(feat)
-                    .map_err(|defect| CliError::Usage(crate::text::Message::relay(&defect)))?,
-            );
-        }
-        let features: Vec<String> = features.iter().map(|f| f.as_str().to_owned()).collect();
-        entries.push((CrateSpec::new(name, version), features));
     }
     // ONE inspector invocation for the whole list: the cross-crate impl
     // index is process-global, so a trait method defined in one dependency
@@ -3169,33 +3139,16 @@ pub fn run_install(rest: &[String]) -> Result<(), CliError> {
             )));
         }
     };
-    reject_legacy_define_tables(&text)?;
     // Lift `foreign` declarations from the project's source files; merge them
-    // per-crate below. `sole_dep` decides whether an unqualified entry attaches.
-    let (closures, structs, enums, opaques) = scan_foreign_defines(Path::new("src"))?;
-    let sole_dep = deps.len() <= 1;
+    // per-crate below.
+    let defines = scan_foreign_defines(&project_root.join("src"))?;
     for item in items {
-        // The crate's own name, from its inspection document, is the key an
-        // unqualified `[[rust.define.closure]]` attaches to under `sole_dep`
-        // and a qualified one matches against.
-        // The manifest's `[rust.dependencies]` key is the crates.io name (the
-        // inspection `name`), so match on it; `pkg` (the lib ident) is the
-        // fallback for a legacy document that omits `name`.
-        let item_crate = item
-            .get("name")
-            .or_else(|| item.get("pkg"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let merged = merge_provides(
-            &item.to_string(),
-            &item_crate,
-            &closures,
-            &structs,
-            &enums,
-            &opaques,
-            sole_dep,
-        )?;
+        // The crate's own name, from its inspection document, is the key a
+        // qualified `foreign` declaration matches against: the crates.io name
+        // (`name`), or the lib ident (`pkg`) for a document that omits it.
+        let item_crate = inspection_item_crate(&item)
+            .ok_or_else(|| CliError::Usage(text::msg::ffi_regen_item_unnamed(&item)))?;
+        let merged = merge_project_provides(&defines, &rust_ffi, &item.to_string(), item_crate)?;
         let (pkg, paths) =
             ipe_ffi::driver::install_from_inspection(&cache, &merged).map_err(|diag| {
                 if verbose {
@@ -3218,17 +3171,6 @@ pub fn run_install(rest: &[String]) -> Result<(), CliError> {
         );
     }
     Ok(())
-}
-
-/// One `[rust.dependencies]` manifest entry.
-#[derive(Debug, PartialEq, Eq)]
-struct ManifestDep {
-    /// The dependency key (the crates.io package name).
-    name: String,
-    /// The version requirement (empty when unspecified).
-    version: String,
-    /// The requested feature list (empty when unspecified).
-    features: Vec<String>,
 }
 
 /// One `[[rust.define.closure]]` manifest entry — the author-declared surface
@@ -3306,160 +3248,6 @@ pub(crate) struct ManifestDefineEnum {
     /// The requested derive tokens (validated against the closed allowlist in
     /// the driver, never rendered raw).
     pub(crate) derives: Vec<String>,
-}
-
-/// Extract the manifest's `[rust.dependencies]` / `["rust.dependencies"]`
-/// entries. Values may be a bare version string (`uuid = "1"`) or an inline
-/// table (`stripe = { version = "=1.0.0-rc.6", features = ["a", "b"] }`).
-/// A raw `[rust.wrapper]` manifest table: the local wrapper-crate path, the
-/// public symbols to bind, and the (accepted-but-not-enforced) capability set.
-/// Every field is carried verbatim; `ipe_ffi::wrapper::WrapperManifest::parse`
-/// is the gate that validates the path (package-jailed) and each symbol.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct RawWrapperTable {
-    pub(crate) path: String,
-    pub(crate) expose: Vec<String>,
-    pub(crate) capabilities: Vec<String>,
-}
-
-/// Read the single `[rust.wrapper]` table from a manifest, or `None` when the
-/// package declares no wrapper crate. Line-based, matching the other
-/// `[rust.*]` readers here (no TOML dependency in this crate).
-pub(crate) fn rust_wrapper_from_manifest(text: &str) -> Option<RawWrapperTable> {
-    let mut in_table = false;
-    let mut table = RawWrapperTable::default();
-    let mut found = false;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_table = crate::project::is_rust_wrapper_header(line);
-            if in_table {
-                found = true;
-            }
-            continue;
-        }
-        if !in_table || line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((k, v)) = line.split_once('=') else {
-            continue;
-        };
-        let key = k.trim().trim_matches('"');
-        let value = v.trim();
-        match key {
-            "path" => value.trim_matches('"').clone_into(&mut table.path),
-            "expose" => table.expose = parse_string_array(value),
-            "capabilities" => table.capabilities = parse_string_array(value),
-            _ => {}
-        }
-    }
-    found.then_some(table)
-}
-
-/// Parse a `["a", "b"]` inline array into its string elements.
-fn parse_string_array(value: &str) -> Vec<String> {
-    let inner = value
-        .trim()
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-        .unwrap_or(value);
-    inner
-        .split(',')
-        .map(|s| s.trim().trim_matches('"').to_owned())
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
-fn rust_dependencies_from_manifest(text: &str) -> Vec<ManifestDep> {
-    let mut in_table = false;
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_table = line == "[rust.dependencies]" || line == "[\"rust.dependencies\"]";
-            continue;
-        }
-        if !in_table || line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=') {
-            let name = k.trim().trim_matches('"').to_owned();
-            let value = v.trim();
-            if let Some(body) = value
-                .strip_prefix('{')
-                .and_then(|rest| rest.strip_suffix('}'))
-            {
-                out.push(ManifestDep {
-                    name,
-                    version: inline_table_string(body, "version").unwrap_or_default(),
-                    features: inline_table_string_array(body, "features"),
-                });
-            } else {
-                out.push(ManifestDep {
-                    name,
-                    version: value.trim_matches('"').to_owned(),
-                    features: Vec::new(),
-                });
-            }
-        }
-    }
-    out
-}
-
-/// Read `key = "value"` out of an inline-table body.
-fn inline_table_string(body: &str, key: &str) -> Option<String> {
-    let at = find_inline_key(body, key)?;
-    let rest = body.get(at..)?;
-    let (_, after_eq) = rest.split_once('=')?;
-    let after_quote = after_eq.trim_start().strip_prefix('"')?;
-    after_quote.split_once('"').map(|(v, _)| v.to_owned())
-}
-
-/// Read `key = ["a", "b"]` out of an inline-table body.
-fn inline_table_string_array(body: &str, key: &str) -> Vec<String> {
-    let Some(at) = find_inline_key(body, key) else {
-        return Vec::new();
-    };
-    let Some(rest) = body.get(at..) else {
-        return Vec::new();
-    };
-    let Some((_, after_eq)) = rest.split_once('=') else {
-        return Vec::new();
-    };
-    let Some(after_bracket) = after_eq.trim_start().strip_prefix('[') else {
-        return Vec::new();
-    };
-    let Some((inner, _)) = after_bracket.split_once(']') else {
-        return Vec::new();
-    };
-    inner
-        .split(',')
-        .map(|s| s.trim().trim_matches('"').to_owned())
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
-/// The byte offset of `key` as a whole word in an inline-table body (so
-/// `version` never matches inside `some_version_like_name`).
-fn find_inline_key(body: &str, key: &str) -> Option<usize> {
-    let bytes = body.as_bytes();
-    let mut from = 0;
-    while let Some(rel) = body.get(from..)?.find(key) {
-        let at = from + rel;
-        let before_ok = at == 0
-            || bytes
-                .get(at.wrapping_sub(1))
-                .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_');
-        let after = at + key.len();
-        let after_ok = bytes
-            .get(after)
-            .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_');
-        if before_ok && after_ok {
-            return Some(at);
-        }
-        from = at + key.len();
-    }
-    None
 }
 
 /// The `snake_case` of a Rust type name (`CounterState` → `counter_state`), for
@@ -4421,13 +4209,6 @@ fn line_col_from_span(src: &str, off: u32) -> (usize, usize) {
 }
 
 #[cfg(test)]
-/// Test-only re-export so `project.rs` tests can verify that the ffi.rs
-/// wrapper-header reader uses the same predicate as `is_rust_wrapper_header`.
-pub(crate) fn rust_wrapper_header_accepted_by_ffi_reader(line: &str) -> bool {
-    crate::project::is_rust_wrapper_header(line)
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -4584,55 +4365,197 @@ mod tests {
         assert_eq!(confined, from_axes);
     }
 
+    /// A fresh project root holding `src/Main.ipe` and a `package.ipe` whose
+    /// record carries `fields` after its `name`.
+    fn package_ipe_project(tag: &str, fields: &str) -> PathBuf {
+        let root = ipe_test_temp::temp_root()
+            .join(format!("ipe-ffi-package-ipe-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).expect("mk src");
+        std::fs::write(
+            root.join("src").join("Main.ipe"),
+            "module Main exposing (main)\nmain = 0\n",
+        )
+        .expect("write Main.ipe");
+        std::fs::write(
+            root.join(PROJECT_MANIFEST),
+            format!(
+                "module Package exposing (package)\n\npackage =\n    {{ name = \"ffi-fixture\"{fields}\n    }}\n"
+            ),
+        )
+        .expect("write package.ipe");
+        root
+    }
+
+    /// The parsed Rust-FFI vocabulary of the `package.ipe` project at `root`.
+    fn read_rust_ffi(root: &Path) -> Result<crate::project::RustFfi, CliError> {
+        project_rust_ffi(root).map(Option::unwrap_or_default)
+    }
+
+    /// `ipe rust install`'s inspector job is the typed `package.ipe` set: every
+    /// crate with its pin and features, nothing from any other file.
     #[test]
-    fn manifest_rust_dependencies_table_parses_both_spellings() {
-        let text = "[project]\nname = \"x\"\n\n[\"rust.dependencies\"]\nsemver = \"1\"\n\n[live]\nport = 1\n";
-        assert_eq!(
-            rust_dependencies_from_manifest(text),
-            vec![ManifestDep {
-                name: "semver".to_owned(),
-                version: "1".to_owned(),
-                features: Vec::new(),
-            }]
+    fn install_reads_package_ipe_rust_dependencies() {
+        let root = package_ipe_project(
+            "install-set",
+            "\n    , rustDependencies =\n        [ rustDepWith \"async-stripe-checkout\" \"=1.0.0-rc.6\" [ \"checkout_session\" ]\n        , rustDep \"firestore\" \"0.49\"\n        , rustDep \"plain\" \"*\"\n        ]",
         );
-        let text2 = "[rust.dependencies]\nuuid = \"1.10\"\n";
+        let rust_ffi = read_rust_ffi(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        let rust_ffi = rust_ffi.expect("a package.ipe with rustDependencies parses");
+        let spec = |raw: &str| CrateSpec::parse(raw).expect("fixture spec");
         assert_eq!(
-            rust_dependencies_from_manifest(text2),
-            vec![ManifestDep {
-                name: "uuid".to_owned(),
-                version: "1.10".to_owned(),
-                features: Vec::new(),
-            }]
+            inspector_entries(&rust_ffi),
+            vec![
+                (
+                    spec("async-stripe-checkout@=1.0.0-rc.6"),
+                    vec!["checkout_session".to_owned()]
+                ),
+                (spec("firestore@0.49"), Vec::new()),
+                (spec("plain"), Vec::new()),
+            ]
+        );
+        assert!(rust_ffi.wrapper.is_none());
+    }
+
+    /// A project without `package.ipe` has no Rust-FFI vocabulary to install.
+    #[test]
+    fn a_dir_without_package_ipe_has_no_rust_ffi() {
+        let root = ipe_test_temp::temp_root()
+            .join(format!("ipe-ffi-no-package-ipe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("mk root");
+        let got = project_rust_ffi(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(matches!(got, Ok(None)), "{got:?}");
+    }
+
+    /// A `[rust.dependencies]` table in an `ipe.toml` beside `package.ipe` is
+    /// refused, never ignored and never merged, in each TOML spelling.
+    #[test]
+    fn install_refuses_rust_table_in_sibling_ipe_toml() {
+        for (tag, sidecar) in [
+            ("bare", "[rust.dependencies]\nuuid = \"1\"\n"),
+            ("quoted", "[\"rust.dependencies\"]\nuuid = \"1\"\n"),
+            ("inline", "rust = { wrapper = { path = \"w\" } }\n"),
+            ("define", "[[rust.define.struct]]\nname = \"Counter\"\n"),
+        ] {
+            let root = package_ipe_project(&format!("sidecar-{tag}"), "");
+            std::fs::write(root.join(crate::project::IPE_TOML), sidecar).expect("write ipe.toml");
+            let got = read_rust_ffi(&root);
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(
+                matches!(&got, Err(CliError::ProjectRefused(m)) if m.contains("declares a `rust` table")),
+                "{tag}: a sibling `rust` table must be refused: {got:?}"
+            );
+        }
+    }
+
+    /// An `ipe.toml` beside `package.ipe` that is not TOML is refused rather
+    /// than skipped, so a `rust` table cannot hide behind a syntax error.
+    #[test]
+    fn install_refuses_unparseable_sibling_ipe_toml() {
+        let root = package_ipe_project("sidecar-unparseable", "");
+        std::fs::write(
+            root.join(crate::project::IPE_TOML),
+            "[rust.dependencies\nuuid = \"1\"\n",
+        )
+        .expect("write ipe.toml");
+        let got = read_rust_ffi(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            matches!(&got, Err(CliError::ProjectRefused(m)) if m.contains("is not valid TOML")),
+            "an unparseable sibling ipe.toml must be refused: {got:?}"
         );
     }
 
+    /// An `ipe.toml` holding only the registry trust table passes: the
+    /// refusal is scoped to the `rust` table.
     #[test]
-    fn manifest_rust_wrapper_table_reads_path_expose_and_capabilities() {
-        let text = "[project]\nname = \"app\"\n\n\
-                    [rust.wrapper]\n\
-                    path = \"wrappers/engine\"\n\
-                    expose = [\"make\", \"describe\", \"Engine\"]\n\
-                    capabilities = [\"network\"]\n";
-        let w = rust_wrapper_from_manifest(text).expect("wrapper table present");
-        assert_eq!(w.path, "wrappers/engine");
-        assert_eq!(w.expose, ["make", "describe", "Engine"]);
-        assert_eq!(w.capabilities, ["network"]);
-        // The typed gate accepts it (path is package-jailed, symbols validate)
-        // and parses the declared capability into the closed vocabulary.
-        let parsed = ipe_ffi::wrapper::WrapperManifest::parse(&w.path, &w.expose, &w.capabilities)
-            .expect("typed decode accepts a jailed relative path + valid symbols");
-        assert_eq!(parsed.path().as_str(), "wrappers/engine");
+    fn install_accepts_registry_trust_only_ipe_toml() {
+        let root = package_ipe_project(
+            "sidecar-trust-only",
+            "\n    , rustDependencies = [ rustDep \"uuid\" \"1\" ]",
+        );
+        std::fs::write(
+            root.join(crate::project::IPE_TOML),
+            "[registry.trust]\nowners = [\"github:example\"]\n",
+        )
+        .expect("write ipe.toml");
+        let got = read_rust_ffi(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        let rust_ffi = got.expect("a trust-only sibling ipe.toml passes");
+        assert_eq!(rust_ffi.dependencies.len(), 1);
+    }
+
+    /// The `package.ipe` `wrapper` reaches install as the parsed manifest:
+    /// its jailed path, exposed symbols and capabilities.
+    #[test]
+    fn package_ipe_wrapper_reads_path_expose_and_capabilities() {
+        let root = package_ipe_project(
+            "wrapper",
+            "\n    , wrapper = Wrapper { path = \"wrappers/engine\", expose = [ \"make\", \"describe\", \"Engine\" ], capabilities = [ Network ] }",
+        );
+        let rust_ffi = read_rust_ffi(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        let rust_ffi = rust_ffi.expect("a jailed wrapper parses");
+        let wrapper = rust_ffi.wrapper.expect("wrapper present");
+        assert_eq!(wrapper.path().as_str(), "wrappers/engine");
         assert!(
-            parsed
+            wrapper
                 .capabilities()
                 .contains(&ipe_ffi::capability_scan::Capability::Network)
         );
+        assert!(rust_ffi.dependencies.is_empty());
     }
 
+    /// A `package.ipe` without a `wrapper` reports none.
     #[test]
-    fn manifest_without_a_wrapper_table_reports_none() {
-        let text = "[rust.dependencies]\nsemver = \"1\"\n";
-        assert!(rust_wrapper_from_manifest(text).is_none());
+    fn package_ipe_without_a_wrapper_reports_none() {
+        let root = package_ipe_project(
+            "no-wrapper",
+            "\n    , rustDependencies = [ rustDep \"semver\" \"1\" ]",
+        );
+        let rust_ffi = read_rust_ffi(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(rust_ffi.expect("parses").wrapper.is_none());
+    }
+
+    /// An unqualified `foreign` declaration is refused as ambiguous when the
+    /// project's `package.ipe` declares two crates, and attaches under one.
+    #[test]
+    fn add_refuses_ambiguous_unqualified_record_with_two_rust_deps() {
+        let opaque = "module Ffi.Pg exposing (..)\n\nforeign Connection =\n    { crate = \"\"\n    , kind = Opaque \"Client\"\n    }\n";
+        let run = |tag: &str, deps: &str| {
+            let root = package_ipe_project(tag, deps);
+            std::fs::create_dir_all(root.join("src").join("Ffi")).expect("mk Ffi");
+            std::fs::write(root.join("src").join("Ffi").join("Pg.ipe"), opaque)
+                .expect("write Ffi/Pg.ipe");
+            let merged = read_rust_ffi(&root).and_then(|rust_ffi| {
+                let defines = scan_foreign_defines(&root.join("src"))?;
+                merge_project_provides(
+                    &defines,
+                    &rust_ffi,
+                    &doc_reporting_opaque_client(),
+                    "postgres",
+                )
+            });
+            let _ = std::fs::remove_dir_all(&root);
+            merged
+        };
+        let two = run(
+            "ambiguous-two",
+            "\n    , rustDependencies = [ rustDep \"postgres\" \"*\", rustDep \"tokio\" \"1\" ]",
+        );
+        assert!(
+            matches!(two, Err(CliError::ProjectRefused(_))),
+            "an unqualified declaration under two crates must be refused: {two:?}"
+        );
+        let one = run(
+            "ambiguous-one",
+            "\n    , rustDependencies = [ rustDep \"postgres\" \"*\" ]",
+        );
+        assert!(one.is_ok(), "it attaches under one crate: {one:?}");
     }
 
     #[test]
@@ -4740,39 +4663,15 @@ version = \"1\"
 
     #[test]
     fn a_wrapper_path_escape_is_refused_by_the_typed_gate() {
-        let text = "[rust.wrapper]\npath = \"../evil\"\nexpose = [\"f\"]\n";
-        let w = rust_wrapper_from_manifest(text).expect("table present");
-        assert!(
-            ipe_ffi::wrapper::WrapperManifest::parse(&w.path, &w.expose, &w.capabilities).is_err(),
-            "a `..` escape must be refused at decode"
+        let root = package_ipe_project(
+            "wrapper-escape",
+            "\n    , wrapper = Wrapper { path = \"../evil\", expose = [ \"f\" ] }",
         );
-    }
-
-    #[test]
-    fn manifest_rust_dependencies_inline_table_carries_pin_and_features() {
-        let text = "[rust.dependencies]\n\
-                    async-stripe-checkout = { version = \"=1.0.0-rc.6\", features = [\"checkout_session\"] }\n\
-                    firestore = { version = \"0.49\" }\n\
-                    plain = \"2\"\n";
-        assert_eq!(
-            rust_dependencies_from_manifest(text),
-            vec![
-                ManifestDep {
-                    name: "async-stripe-checkout".to_owned(),
-                    version: "=1.0.0-rc.6".to_owned(),
-                    features: vec!["checkout_session".to_owned()],
-                },
-                ManifestDep {
-                    name: "firestore".to_owned(),
-                    version: "0.49".to_owned(),
-                    features: Vec::new(),
-                },
-                ManifestDep {
-                    name: "plain".to_owned(),
-                    version: "2".to_owned(),
-                    features: Vec::new(),
-                },
-            ]
+        let got = read_rust_ffi(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            got.is_err(),
+            "a `..` escape must be refused at decode: {got:?}"
         );
     }
 
@@ -4874,7 +4773,7 @@ version = \"1\"
     }
 
     #[test]
-    fn cache_root_walk_stops_at_the_ipe_toml_project_root() {
+    fn cache_root_walk_stops_at_the_package_ipe_project_root() {
         let tmp =
             ipe_test_temp::temp_root().join(format!("ipe-t1-cacheroot-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -7024,23 +6923,6 @@ version = \"1\"
         );
     }
 
-    /// A manifest path with no entry name is refused as not a regular file, the one mapping every held read shares.
-    #[cfg(unix)]
-    #[test]
-    fn a_manifest_path_without_an_entry_name_is_refused_as_not_a_regular_file() {
-        let refused = read_ffi_vocabulary(Path::new("/"));
-        assert!(
-            matches!(
-                refused,
-                Err(CliError::SourceRefused {
-                    reason: crate::io_bounded::SourceRefusal::NotRegularFile,
-                    ..
-                })
-            ),
-            "a nameless manifest path is refused as not a regular file, got: {refused:?}"
-        );
-    }
-
     /// The wrapper capability scan refuses a linked source directory instead
     /// of passing over it: a `.rs` reached only through a link is still code
     /// the wrapper's build compiles, so leaving it out would let it reach a
@@ -7081,46 +6963,6 @@ version = \"1\"
             ),
             "a linked wrapper source directory is refused as a symlink, got: {refused:?}"
         );
-    }
-
-    #[test]
-    fn legacy_define_tables_are_rejected() {
-        let toml_with_define = r#"
-[package]
-name = "my-pkg"
-
-[[rust.define.struct]]
-name = "Counter"
-fields = { value = "i64" }
-"#;
-        let err = reject_legacy_define_tables(toml_with_define)
-            .expect_err("must reject legacy [[rust.define.*]]");
-        assert!(
-            matches!(err, CliError::ProjectRefused(_)),
-            "a legacy table is project state: {err:?}"
-        );
-        let msg = err.to_string();
-        assert!(
-            msg.contains("[[rust.define.*]] is no longer supported"),
-            "diagnostic must say what is rejected: {msg}"
-        );
-        assert!(
-            msg.contains("foreign"),
-            "diagnostic must point to the replacement surface: {msg}"
-        );
-    }
-
-    #[test]
-    fn clean_manifest_passes_the_define_table_guard() {
-        let toml_clean = r#"
-[package]
-name = "my-pkg"
-
-[rust.dependencies]
-iced = "=0.12.1"
-"#;
-        reject_legacy_define_tables(toml_clean)
-            .expect("manifest without [[rust.define.*]] must pass");
     }
 
     /// Parse `src` and lift its first `foreign` declaration through the record

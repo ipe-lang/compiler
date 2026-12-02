@@ -25,7 +25,7 @@ use ipe_diagnostics::terminal::TerminalLine;
 
 /// A validated crate name (`^[A-Za-z0-9_-]+$`, non-empty) — the only form
 /// that can reach an inspector argv.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CrateName(String);
 
 impl CrateName {

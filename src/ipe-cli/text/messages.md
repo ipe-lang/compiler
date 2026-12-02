@@ -176,10 +176,6 @@ ipe add
 
 ipe install: aborted
 
-## ffi-legacy-define-removed
-
-[[rust.define.*]] is no longer supported — declare FFI types via `foreign` in `src/Ffi/<Crate>.ipe`
-
 ## rust-usage
 
 usage: ipe rust <add|remove|install> <crate>[@<version>] [flags]
@@ -200,13 +196,17 @@ usage: ipe rust remove <crate>
 
 usage: ipe rust install [--yes] [--allow-build-scripts] [--verbose]
 
-## rust-install-package-ipe-unsupported
-
-ipe rust install: reading `[rust.dependencies]` / `[rust.wrapper]` bindings out of a package.ipe is not yet wired (part of the outstanding ergonomic Rust-FFI work) — the text inspector reads only a legacy ipe.toml
-
 ## rust-install-no-manifest
 
-ipe rust install: no manifest with `[rust.dependencies]` in the current directory
+ipe rust install: no `rustDependencies` or `wrapper` in package.ipe
+
+## rust-ffi-in-ipe-toml
+
+{path} declares a `rust` table; Rust FFI is declared only in package.ipe (`rustDependencies`, `wrapper`) — move the entries there and delete the `rust` table
+
+## rust-ffi-ipe-toml-unparseable
+
+{path} beside package.ipe is not valid TOML ({reason}); it is refused so a `rust` table in it cannot go unread — fix or delete it
 
 ## pkg-no-manifest
 
@@ -2231,7 +2231,7 @@ ffi regen: unexpected inspector output shape: {output}
 
 ## ffi-regen-item-unnamed
 
-ffi regen: inspector item has no `name` or `pkg` field: {item}
+the FFI inspector returned an item with no `name` or `pkg` field: {item}
 
 ## ffi-install-invalid-json
 
