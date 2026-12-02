@@ -752,7 +752,11 @@ fn ir_type_holds_function(ty: &IrType) -> bool {
 /// against the callee's signature ([`generic_instances`]); an instance that
 /// is a function would cross from the decoder's `FnOnce` chain to another
 /// carrier. Fail-closed: a released generic with no readable instance is
-/// refused too.
+/// refused too, and an instance naming no lowered callee is a compiler bug.
+///
+/// Runs before [`instance_bounds::check_user_instances`], whose `Clone`
+/// demand on every generic would otherwise refuse the same reference with the
+/// less specific IPE-L0164.
 fn reject_user_decoder_function_release(
     funcs: &[Func],
     instances: &std::collections::HashMap<FuncId, Vec<CalleeInstance>>,
@@ -764,7 +768,13 @@ fn reject_user_decoder_function_release(
         };
         for instance in refs {
             let Some(callee) = by_id.get(&instance.callee) else {
-                continue;
+                return Err((
+                    caller.id,
+                    bug(
+                        "ipe_lower::reject_user_decoder_function_release",
+                        "a callee instance names no lowered function",
+                    ),
+                ));
             };
             let released =
                 decoder_released_generics(callee.params.iter().map(|p| &p.ty).chain([&callee.ret]));
@@ -17861,8 +17871,10 @@ impl<'a> Lowerer<'a> {
         propagate_call_site_bounds(&mut funcs, &callee_instances);
         // Every reference instantiates its callee's generics with types that
         // meet their finalized bounds, or is refused (IPE-L0164).
-        instance_bounds::check_user_instances(&funcs, &callee_instances, self.clone_env())
-            .and_then(|()| reject_user_decoder_function_release(&funcs, &callee_instances))
+        reject_user_decoder_function_release(&funcs, &callee_instances)
+            .and_then(|()| {
+                instance_bounds::check_user_instances(&funcs, &callee_instances, self.clone_env())
+            })
             .map_err(|(id, d)| {
                 let home = usize::try_from(id.as_raw())
                     .ok()
@@ -45293,5 +45305,45 @@ mod select_to_tests {
                 ..KernelUsage::default()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod decoder_release_tests {
+    use std::collections::HashMap;
+
+    use ipe_diagnostics::{Diagnostic, Span};
+    use ipe_intern::Interner;
+    use ipe_ir::{Expr, Func, FuncId, IrType, ModPath};
+
+    use super::{CalleeInstance, reject_user_decoder_function_release};
+
+    /// An instance naming a callee absent from the lowered functions is a compiler bug, never skipped.
+    #[test]
+    fn instance_of_an_unlowered_callee_is_a_compiler_bug() {
+        let mut interner = Interner::new();
+        let caller = Func {
+            id: FuncId::from_raw(0),
+            name: interner.intern("caller").expect("intern caller name"),
+            home: ModPath(vec![interner.intern("Main").expect("intern home")]),
+            type_params: Vec::new(),
+            row_params: Vec::new(),
+            params: Vec::new(),
+            ret: IrType::Unit,
+            body: Expr::Unit,
+        };
+        let instance = CalleeInstance {
+            callee: FuncId::from_raw(1),
+            span: Span::new(0, 1),
+            params: Vec::new(),
+            tails: Vec::new(),
+        };
+        let instances = HashMap::from([(caller.id, vec![instance])]);
+        let refused =
+            reject_user_decoder_function_release(std::slice::from_ref(&caller), &instances);
+        assert!(
+            matches!(refused, Err((id, Diagnostic::CompilerBug { .. })) if id == caller.id),
+            "{refused:?}"
+        );
     }
 }
