@@ -1149,7 +1149,7 @@ fn infer_core(
         if !super_bounds_satisfied(interner, orig_bounds, &ty, &enum_embeds) {
             let mut namer = lift!(unify::labelled_namer(&uf, interner, &[&ty]));
             return Err(InferError::sited(
-                super_unsatisfied(interner, orig_bounds, &ty, &mut namer, |b| {
+                super_unsatisfied(interner, orig_bounds, &ty, site, &mut namer, |b| {
                     super_bounds_satisfied(interner, b, &ty, &enum_embeds)
                 }),
                 site.home,
@@ -1176,7 +1176,7 @@ fn infer_core(
             };
             let mut namer = lift!(unify::labelled_namer(&uf, interner, &[&ty]));
             return Err(InferError::sited(
-                duty_refusal(interner, Owed::PlainCallbackResult, &ty, &mut namer),
+                duty_refusal(interner, Owed::PlainCallbackResult, &ty, site, &mut namer),
                 home,
             ));
         }
@@ -2914,7 +2914,7 @@ pub(crate) fn super_unsatisfied(
     namer: &mut VarNamer,
     ok: impl Fn(TyBounds) -> bool,
 ) -> Diagnostic {
-    refusal_of_duty(interner, bounds, first_unmet(bounds, ok), ty, namer)
+    refusal_of_duty(interner, bounds, first_unmet(bounds, ok), ty, site, namer)
 }
 
 /// The IPE-T0014 refusal of `ty` for `unmet`, the duty among `bounds` it
@@ -2933,7 +2933,7 @@ fn refusal_of_duty(
             detail: format!("refused {ty:?} meets every obligation in {bounds:?}"),
         };
     };
-    duty_refusal(interner, owed, ty, namer)
+    duty_refusal(interner, owed, ty, site, namer)
 }
 
 /// Where a refusal of a duty is sited: `span` in `home`'s file, and the kernel
@@ -9312,7 +9312,7 @@ mod tests {
                 !super_bounds_satisfied(&i, show, &ty, &embeds),
                 "a Stringify obligation on {ty:?} must be refused"
             );
-            let refusal = super_unsatisfied(&i, show, &ty, &mut VarNamer::new(), |b| {
+            let refusal = super_unsatisfied(&i, show, &ty, site, &mut VarNamer::new(), |b| {
                 super_bounds_satisfied(&i, b, &ty, &embeds)
             });
             assert_eq!(refusal.code().as_str(), "IPE-T0014");
@@ -9394,25 +9394,12 @@ mod tests {
         let nested = Ty::Tuple(vec![int_ty, open.clone()]);
         assert!(!ty_is_equatable(&i, &nested, &embeds));
         assert!(!ty_is_showable(&i, &nested, &embeds));
-        assert!(super_bounds_satisfied(
-            &i,
-            TyBounds::eq(),
-            &closed,
-            site,
-            &embeds
-        ));
-        assert!(!super_bounds_satisfied(
-            &i,
-            TyBounds::eq(),
-            &open,
-            site,
-            &embeds
-        ));
+        assert!(super_bounds_satisfied(&i, TyBounds::eq(), &closed, &embeds));
+        assert!(!super_bounds_satisfied(&i, TyBounds::eq(), &open, &embeds));
         assert!(!super_bounds_satisfied(
             &i,
             TyBounds::show(),
             &open,
-            site,
             &embeds
         ));
     }
@@ -10828,7 +10815,7 @@ h x =
         };
         for bounds in TyBounds::ALL_BITS {
             assert_eq!(first_unmet(*bounds, |_| true), None);
-            let refusal = super_unsatisfied(&i, *bounds, &ty, &mut VarNamer::new(), |_| true);
+            let refusal = super_unsatisfied(&i, *bounds, &ty, site, &mut VarNamer::new(), |_| true);
             assert!(
                 matches!(refusal, Diagnostic::CompilerBug { .. }),
                 "{bounds:?} met in full must be a compiler bug, got {refusal:?}"
