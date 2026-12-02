@@ -4316,7 +4316,7 @@ coalesce =
 --     |> Store.selectToList db
 --     -- SQL: SELECT (a0.price + ?) AS p0 FROM …
 -- ```
-add : a -> a -> a
+add : number -> number -> number
 add =
     Kernel.kernel "Store_add"
 
@@ -4324,7 +4324,7 @@ add =
 -- | `sub left right` — subtraction counterpart to `add`: emits `(a - b) AS pN`.
 -- The same shared numeric type (`Int` or `Float`), type-check-time rejection,
 -- and lowering-time computed-operand rejection (IPE-L0149) apply.
-sub : a -> a -> a
+sub : number -> number -> number
 sub =
     Kernel.kernel "Store_sub"
 
@@ -4333,7 +4333,7 @@ sub =
 -- `(a * b) AS pN`. The same shared numeric type (`Int` or `Float`),
 -- type-check-time rejection, and lowering-time computed-operand rejection
 -- (IPE-L0149) apply.
-mul : a -> a -> a
+mul : number -> number -> number
 mul =
     Kernel.kernel "Store_mul"
 

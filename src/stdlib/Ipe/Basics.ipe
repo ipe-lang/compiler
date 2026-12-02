@@ -108,7 +108,7 @@ clamp 0 100 200 --> 100
 clamp "a" "z" "m" --> "m"
 ```
 -}
-clamp : a -> a -> a -> a
+clamp : comparable -> comparable -> comparable -> comparable
 clamp = Kernel.kernel "Basics_clamp"
 
 
@@ -144,7 +144,7 @@ negate 2.5 --> -2.5
 `negate` of the least `Int`, `-9223372036854775808`, has no `Int` result and
 ends in a typed `InvalidInput` error.
 -}
-negate : a -> a
+negate : number -> number
 negate = Kernel.kernel "Basics_negate"
 
 
@@ -162,7 +162,7 @@ abs (-3.14) --> 3.14
 `abs` of the least `Int`, `-9223372036854775808`, has no `Int` result and
 ends in a typed `InvalidInput` error.
 -}
-abs : a -> a
+abs : number -> number
 abs = Kernel.kernel "Basics_abs"
 
 
@@ -211,7 +211,7 @@ min 5 3 --> 3
 min "apple" "banana" --> "apple"
 ```
 -}
-min : a -> a -> a
+min : comparable -> comparable -> comparable
 min = Kernel.kernel "Basics_min"
 
 
@@ -227,7 +227,7 @@ max 5 3 --> 5
 max "apple" "banana" --> "banana"
 ```
 -}
-max : a -> a -> a
+max : comparable -> comparable -> comparable
 max = Kernel.kernel "Basics_max"
 
 
@@ -247,5 +247,5 @@ compare 3 2 --> GT
 compare "abc" "abd" --> LT
 ```
 -}
-compare : a -> a -> Order
+compare : comparable -> comparable -> Order
 compare = Kernel.kernel "Basics_compare"
