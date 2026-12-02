@@ -13,7 +13,7 @@ module Main exposing (main)
 -- That emitted Rust cargo-builds against real Iced — the SEAL for the forms.
 --
 -- The Ipê-side FORWARDER plumbing for define-defined TYPES is now wired: after
--- `ipe install`, the `Rust.Iced` interface admits an opaque `Counter` / `Message`
+-- `ipe rust install`, the `Rust.Iced` interface admits an opaque `Counter` / `Message`
 -- nominal plus a constructor forwarder for each —
 --
 --     type Counter
@@ -33,7 +33,7 @@ module Main exposing (main)
 -- own event loop is not yet handed our closure. See README.md for the status.
 --
 -- This Main stays a placeholder rather than importing `Rust.Iced`: the interface
--- module only exists after `ipe install` runs the sandboxed inspector over real
+-- module only exists after `ipe rust install` runs the sandboxed inspector over real
 -- `iced` (network-gated), so a checked-in import of it could not be built in CI.
 
 import Ipe.Io as Io

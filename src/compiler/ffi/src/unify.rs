@@ -123,7 +123,7 @@ fn decide(
     if surfacers.iter().any(|s| s.defid.is_none()) {
         return Err(
             "a member has no defining-path identity for this type (older cache — \
-             re-run `ipe install` to enable unification)"
+             re-run `ipe rust install` to enable unification)"
                 .to_owned(),
         );
     }

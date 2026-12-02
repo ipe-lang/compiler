@@ -831,7 +831,7 @@ edition = "2021"
                 // transient cargo error). Floor-safe for the PORTABLE
                 // artifact: drop to default rather than risk propagating a
                 // nightly-only feature we couldn't rule out. Self-heals on
-                // the next `ipe install` once the check can run. NOT
+                // the next `ipe rust install` once the check can run. NOT
                 // mislabelled as nightly (distinct message + reason).
                 StableCheck::Unverifiable(why) => {
                     eprintln!(

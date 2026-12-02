@@ -174,7 +174,7 @@ ipe add
 
 ## install-aborted
 
-ipe install: aborted
+ipe rust install: aborted
 
 ## rust-usage
 
@@ -2215,11 +2215,11 @@ ipe add: {detail} — set HOME, CARGO_HOME, and RUSTUP_HOME to absolute paths
 
 ## ffi-install-manifest-write-failed
 
-ipe install: manifest write failed: {detail}
+ipe rust install: manifest write failed: {detail}
 
 ## ffi-install-manifest-chunk-write-failed
 
-ipe install: manifest chunk write failed: {detail}
+ipe rust install: manifest chunk write failed: {detail}
 
 ## ffi-regen-invalid-json
 
@@ -2247,11 +2247,11 @@ the FFI inspector returned no description of crate `{name}`; no crate from this 
 
 ## ffi-install-invalid-json
 
-ipe install: invalid inspector JSON: {detail}
+ipe rust install: invalid inspector JSON: {detail}
 
 ## ffi-install-unexpected-shape
 
-ipe install: unexpected inspector output shape: {output}
+ipe rust install: unexpected inspector output shape: {output}
 
 ## ffi-define-crate-ambiguous
 
