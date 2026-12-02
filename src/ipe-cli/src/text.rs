@@ -711,6 +711,10 @@ messages! {
     rust_ffi_in_ipe_toml(path) = "rust-ffi-in-ipe-toml";
     /// An `ipe.toml` beside `package.ipe` is not valid TOML.
     rust_ffi_ipe_toml_unparseable(path, reason) = "rust-ffi-ipe-toml-unparseable";
+    /// `ipe rust add` or `ipe rust remove` ran outside a project with a `package.ipe`.
+    rust_ffi_no_manifest = "rust-ffi-no-manifest";
+    /// The FFI cache holds a crate `package.ipe` does not declare.
+    ffi_cache_crate_undeclared(slug, cache) = "ffi-cache-crate-undeclared";
     /// `ipe add`/`ipe remove` outside a package.
     pkg_no_manifest = "pkg-no-manifest";
     /// `ipe package publish` given more than one path.
@@ -771,8 +775,8 @@ messages! {
     package_manifest_no_package_binding_edit = "package-manifest-no-package-binding-edit";
     /// `ipe add`/`ipe remove` found a non-record `package` value.
     package_manifest_package_not_record = "package-manifest-package-not-record";
-    /// `ipe add`/`ipe remove` found a non-list `dependencies` field.
-    package_manifest_deps_not_list = "package-manifest-deps-not-list";
+    /// A manifest writer found a non-list dependency field.
+    package_manifest_deps_not_list(field, verb) = "package-manifest-deps-not-list";
     /// `ipe add` could not locate the `package` record's closing brace.
     package_manifest_deps_brace_not_found = "package-manifest-deps-brace-not-found";
     /// `ipe add` found the `package` record's closing brace out of range.

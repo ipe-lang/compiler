@@ -12,7 +12,7 @@
 //! The CLI owns the interactive trust confirmation; this module supplies
 //! the gate, the summary text, and the file-level operations.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -798,13 +798,14 @@ impl CacheDir {
         Ok(InstallLock { _held: held })
     }
 
-    /// Replace the entry `name` with a new owner-only file holding `contents`.
+    /// Write `contents` to a new owner-only temporary sibling of the entry `name`, returning the sibling's name.
     ///
-    /// The bytes go to a temporary sibling ([`temp_name`]) created exclusively
-    /// and never through a link; a rename then replaces the entry `name`
-    /// itself, so a link planted there is replaced, never written through, and
-    /// an existing artifact never keeps a wider mode than [`PRIVATE_FILE_MODE`].
-    fn replace(&self, name: &str, contents: &str) -> std::io::Result<()> {
+    /// The sibling ([`temp_name`]) is created exclusively and never through a
+    /// link, so [`CacheDir::commit`] later replaces the entry `name` itself: a
+    /// link planted there is replaced, never written through, and an existing
+    /// artifact never keeps a wider mode than [`PRIVATE_FILE_MODE`]. A failed
+    /// write leaves no sibling.
+    fn stage(&self, name: &str, contents: &str) -> std::io::Result<String> {
         use std::io::Write as _;
 
         use rustix::fs::{AtFlags, Mode, OFlags};
@@ -822,15 +823,41 @@ impl CacheDir {
             }
             Err(e) => return Err(e.into()),
         };
-        let written = std::fs::File::from(fd)
-            .write_all(contents.as_bytes())
-            .and_then(|()| {
-                rustix::fs::renameat(&self.dir, temp.as_str(), &self.dir, name).map_err(Into::into)
-            });
-        if written.is_err() {
-            let _ = rustix::fs::unlinkat(&self.dir, temp.as_str(), AtFlags::empty());
+        match std::fs::File::from(fd).write_all(contents.as_bytes()) {
+            Ok(()) => Ok(temp),
+            Err(e) => {
+                self.discard(&temp);
+                Err(e)
+            }
         }
-        written
+    }
+
+    /// Rename the staged sibling `temp` over the entry `name`; a failed rename removes the sibling.
+    fn commit(&self, temp: &str, name: &str) -> std::io::Result<()> {
+        let renamed = rustix::fs::renameat(&self.dir, temp, &self.dir, name).map_err(Into::into);
+        if renamed.is_err() {
+            self.discard(temp);
+        }
+        renamed
+    }
+
+    /// Remove the staged sibling `temp`, best effort.
+    fn discard(&self, temp: &str) {
+        let _ = rustix::fs::unlinkat(&self.dir, temp, rustix::fs::AtFlags::empty());
+    }
+
+    /// Refuse the entry `name` when it is a directory, which no rename can replace; any other entry, or none, passes.
+    fn judge_replaceable(&self, name: &str) -> std::io::Result<()> {
+        use rustix::fs::{AtFlags, FileType};
+        use rustix::io::Errno;
+        match rustix::fs::statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(entry) if FileType::from_raw_mode(entry.st_mode) == FileType::Directory => {
+                Err(std::io::ErrorKind::IsADirectory.into())
+            }
+            Ok(_) => Ok(()),
+            Err(e) if e == Errno::NOENT => Ok(()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// The text of the regular file `name`, read never through a link; `None` when no regular file is there.
@@ -938,21 +965,46 @@ impl CacheDir {
         Ok(InstallLock { _held: held })
     }
 
-    /// Replace the entry `name` with a new file holding `contents`, through a temporary sibling and a rename.
-    fn replace(&self, name: &str, contents: &str) -> std::io::Result<()> {
+    /// Write `contents` to a new temporary sibling of the entry `name`, returning the sibling's name; a failed write leaves no sibling.
+    fn stage(&self, name: &str, contents: &str) -> std::io::Result<String> {
         use std::io::Write as _;
-        let temp = self.dir.join(temp_name(name));
+        let temp = temp_name(name);
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&temp)?;
-        let written = file
-            .write_all(contents.as_bytes())
-            .and_then(|()| std::fs::rename(&temp, self.dir.join(name)));
-        if written.is_err() {
-            let _ = std::fs::remove_file(&temp);
+            .open(self.dir.join(&temp))?;
+        match file.write_all(contents.as_bytes()) {
+            Ok(()) => Ok(temp),
+            Err(e) => {
+                drop(file);
+                self.discard(&temp);
+                Err(e)
+            }
         }
-        written
+    }
+
+    /// Rename the staged sibling `temp` over the entry `name`; a failed rename removes the sibling.
+    fn commit(&self, temp: &str, name: &str) -> std::io::Result<()> {
+        let renamed = std::fs::rename(self.dir.join(temp), self.dir.join(name));
+        if renamed.is_err() {
+            self.discard(temp);
+        }
+        renamed
+    }
+
+    /// Remove the staged sibling `temp`, best effort.
+    fn discard(&self, temp: &str) {
+        let _ = std::fs::remove_file(self.dir.join(temp));
+    }
+
+    /// Refuse the entry `name` when it is a directory, which no rename can replace; any other entry, or none, passes.
+    fn judge_replaceable(&self, name: &str) -> std::io::Result<()> {
+        match std::fs::symlink_metadata(self.dir.join(name)) {
+            Ok(meta) if meta.file_type().is_dir() => Err(std::io::ErrorKind::IsADirectory.into()),
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// The text of the regular file `name`, never through a link; `None` when no regular file is there.
@@ -997,6 +1049,33 @@ impl CacheDir {
             Err(e) => Err(e),
         }
     }
+}
+
+#[cfg(test)]
+impl CacheDir {
+    /// Replace the entry `name` with a new owner-only file holding `contents`, through a staged sibling and a rename.
+    fn replace(&self, name: &str, contents: &str) -> std::io::Result<()> {
+        let temp = self.stage(name, contents)?;
+        self.commit(&temp, name)
+    }
+}
+
+/// Why the pre-write probe refused a planned package.
+enum Probe {
+    /// An entry could not be judged: its reported path and the cause.
+    Io(PathBuf, std::io::Error),
+    /// The slug is held by another package.
+    Refused(Diagnostic),
+}
+
+/// One package's seven artifacts, emitted in memory before any is written.
+struct PlannedPackage {
+    /// The slug the package is cached under.
+    slug: FfiSlug,
+    /// The artifact paths, as reported.
+    paths: ArtifactPaths,
+    /// Each artifact's entry name, reported path and contents, `<slug>.pkg.json` last.
+    writes: [(String, PathBuf, String); 7],
 }
 
 /// The most bytes the write-time occupant probe reads of a held `<slug>.pkg.json`.
@@ -1116,12 +1195,41 @@ impl FfiCache {
         }
     }
 
-    /// Emit and write all artifacts for a validated package. `inspection_json`
-    /// is the raw inspector wire text that decoded into `pkg`; it is persisted
-    /// as `<slug>.pkg.json`, the sole source `load_catalog_from` re-derives the
-    /// whole consumer-side view from through the validated decode gate. The
-    /// other six artifacts are debug/watch projections the loader never
-    /// trusts.
+    /// Emit and write all artifacts for a validated package (see [`FfiCache::write_packages`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`FfiCache::write_packages`].
+    pub fn write_package(
+        &self,
+        pkg: &PkgInfo,
+        inspection_json: &str,
+    ) -> Result<ArtifactPaths, Diagnostic> {
+        self.write_packages(&[(pkg, inspection_json)])?
+            .pop()
+            .ok_or_else(|| Diagnostic::ArtifactIo {
+                path: self.root.to_string_lossy().into_owned(),
+                detail: "no artifact was written".to_owned(),
+            })
+    }
+
+    /// Emit and write every artifact of a set of validated packages, all of them or none.
+    ///
+    /// Each `inspection_json` is the raw inspector wire text that decoded into
+    /// its package; it is persisted as `<slug>.pkg.json`, the sole source
+    /// `load_catalog_from` re-derives the whole consumer-side view from through
+    /// the validated decode gate. The other six artifacts are debug/watch
+    /// projections the loader never trusts.
+    ///
+    /// Every refusal is decided before the first write: each slug is derived
+    /// and must be distinct within the set, every artifact is emitted in
+    /// memory, and under the install lock every slug's occupant is probed (a
+    /// slug another package holds is refused, never overwritten) and every
+    /// artifact entry is judged replaceable (a directory there is refused).
+    /// Every artifact is then staged as a temporary sibling, a failed stage
+    /// removing every staged one, and only then renamed into place, each
+    /// package's `<slug>.pkg.json` last. A rename that still fails removes the
+    /// artifacts of every slug in the set, so no package is left half-written.
     ///
     /// Each level of the cache is opened, or created owner-only, beneath the
     /// project root without following a link (see [`CacheDir`]).
@@ -1129,84 +1237,154 @@ impl FfiCache {
     /// # Errors
     ///
     /// `IPE-F4412` naming a cache level that is a link or not a directory, the
-    /// first path that could not be written, or the cache root when another
-    /// install holds the install lock past [`INSTALL_LOCK_WAIT`]; a wire-defect
-    /// diagnostic when the cache is not anchored at a project root; `IPE-F4416` when the
-    /// package name folds to no legal slug; `IPE-F4416` when another package
-    /// already holds the slug, or its occupant's inspection document does not
-    /// decode.
-    pub fn write_package(
+    /// first path that could not be judged, staged or renamed, or the cache
+    /// root when another install holds the install lock past
+    /// [`INSTALL_LOCK_WAIT`]; a wire-defect diagnostic when the cache is not
+    /// anchored at a project root; `IPE-F4416` when a package name folds to no
+    /// legal slug, when two packages of the set fold to one slug, or when
+    /// another package already holds a slug or its occupant's inspection
+    /// document does not decode.
+    pub fn write_packages(
         &self,
-        pkg: &PkgInfo,
-        inspection_json: &str,
-    ) -> Result<ArtifactPaths, Diagnostic> {
+        packages: &[(&PkgInfo, &str)],
+    ) -> Result<Vec<ArtifactPaths>, Diagnostic> {
         let io_err = |path: &Path, e: &std::io::Error| Diagnostic::ArtifactIo {
             path: path.to_string_lossy().into_owned(),
             detail: e.to_string(),
         };
         let level_err = |e: LevelError| io_err(&e.path, &e.source);
-        let slug = FfiSlug::of(pkg.name_pkg()).map_err(|defect| Diagnostic::SlugRefused {
-            name: pkg.name().to_owned(),
-            defect,
-        })?;
+        let mut planned: Vec<PlannedPackage> = Vec::with_capacity(packages.len());
+        let mut holders: BTreeMap<FfiSlug, &str> = BTreeMap::new();
+        for (pkg, inspection_json) in packages {
+            let slug = FfiSlug::of(pkg.name_pkg()).map_err(|defect| Diagnostic::SlugRefused {
+                name: pkg.name().to_owned(),
+                defect,
+            })?;
+            if let Some(first) = holders.insert(slug.clone(), pkg.name()) {
+                return Err(Diagnostic::SlugCollision {
+                    slug: slug.as_str().to_owned(),
+                    installed: Some(first.to_owned()),
+                    incoming: pkg.name().to_owned(),
+                });
+            }
+            planned.push(self.plan_package(slug, pkg, inspection_json)?);
+        }
         let dir = CacheDir::open(self.project_root()?, true)
             .map_err(level_err)?
             .ok_or_else(|| io_err(&self.root, &std::io::ErrorKind::NotFound.into()))?;
         let _install = dir
             .lock(INSTALL_LOCK_WAIT)
             .map_err(|e| io_err(&self.root, &e))?;
+        for (plan, (pkg, _)) in planned.iter().zip(packages) {
+            Self::probe_occupant(&dir, plan, pkg).map_err(|e| match e {
+                Probe::Io(path, e) => io_err(&path, &e),
+                Probe::Refused(diag) => diag,
+            })?;
+        }
+        let mut staged: Vec<(String, &str, &Path)> = Vec::new();
+        for plan in &planned {
+            for (name, path, contents) in &plan.writes {
+                match dir.stage(name, contents) {
+                    Ok(temp) => staged.push((temp, name.as_str(), path.as_path())),
+                    Err(e) => {
+                        for (temp, _, _) in &staged {
+                            dir.discard(temp);
+                        }
+                        return Err(io_err(path, &e));
+                    }
+                }
+            }
+        }
+        let mut pending = staged.iter();
+        while let Some((temp, name, path)) = pending.next() {
+            if let Err(e) = dir.commit(temp, name) {
+                for (rest, _, _) in pending {
+                    dir.discard(rest);
+                }
+                for plan in &planned {
+                    for (written, _, _) in &plan.writes {
+                        let _ = dir.remove(written);
+                    }
+                }
+                return Err(io_err(path, &e));
+            }
+        }
+        Ok(planned.into_iter().map(|plan| plan.paths).collect())
+    }
+
+    /// Emit one package's seven artifacts in memory, `<slug>.pkg.json` last.
+    fn plan_package(
+        &self,
+        slug: FfiSlug,
+        pkg: &PkgInfo,
+        inspection_json: &str,
+    ) -> Result<PlannedPackage, Diagnostic> {
         let names = ArtifactNames::for_slug(&slug);
         let paths = self.artifact_paths(&slug);
-        // The occupant probe reads the exact `<slug>.pkg.json` the write below
-        // replaces: a slug another package holds is refused, never overwritten.
-        // A link there is no package's record: the rename below replaces the
-        // link itself, never writing through it.
+        let iface = crate::interface::crate_interface(pkg);
+        let consumer_json = emit_consumer_json(pkg, &iface, self)?;
+        let writes = [
+            (
+                names.ipei,
+                paths.ipei.clone(),
+                crate::emit::emit_ipei(pkg, &iface.transparent_types),
+            ),
+            (
+                names.kernel_json,
+                paths.kernel_json.clone(),
+                crate::emit::emit_kernel_json(pkg),
+            ),
+            (
+                names.bindings,
+                paths.bindings.clone(),
+                crate::bindings::emit_bindings(pkg),
+            ),
+            (
+                names.coverage,
+                paths.coverage.clone(),
+                emit_coverage(pkg, &iface.skipped),
+            ),
+            (names.interface, paths.interface.clone(), iface.source),
+            (names.consumer, paths.consumer.clone(), consumer_json),
+            (
+                names.pkg_json,
+                paths.pkg_json.clone(),
+                inspection_json.to_owned(),
+            ),
+        ];
+        Ok(PlannedPackage {
+            slug,
+            paths,
+            writes,
+        })
+    }
+
+    /// Refuse a planned package whose slug another package holds, or whose artifact entry no rename can replace.
+    ///
+    /// The occupant probe reads the exact `<slug>.pkg.json` the commit
+    /// replaces; a link there is no package's record, so the rename replaces
+    /// the link itself, never writing through it.
+    fn probe_occupant(dir: &CacheDir, plan: &PlannedPackage, pkg: &PkgInfo) -> Result<(), Probe> {
+        for (name, path, _) in &plan.writes {
+            dir.judge_replaceable(name)
+                .map_err(|e| Probe::Io(path.clone(), e))?;
+        }
         let occupant = dir
-            .read(&names.pkg_json)
-            .map_err(|e| io_err(&paths.pkg_json, &e))?;
+            .read(&ArtifactNames::for_slug(&plan.slug).pkg_json)
+            .map_err(|e| Probe::Io(plan.paths.pkg_json.clone(), e))?;
         if let Some(occupant) = occupant {
             let installed = PkgInfo::decode_json(&occupant)
                 .ok()
                 .map(|held| held.name().to_owned());
             if installed.as_deref() != Some(pkg.name()) {
-                return Err(Diagnostic::SlugCollision {
-                    slug: slug.as_str().to_owned(),
+                return Err(Probe::Refused(Diagnostic::SlugCollision {
+                    slug: plan.slug.as_str().to_owned(),
                     installed,
                     incoming: pkg.name().to_owned(),
-                });
+                }));
             }
         }
-        let iface = crate::interface::crate_interface(pkg);
-        let consumer_json = emit_consumer_json(pkg, &iface, self)?;
-        let writes: [(&str, &Path, String); 7] = [
-            (
-                &names.ipei,
-                &paths.ipei,
-                crate::emit::emit_ipei(pkg, &iface.transparent_types),
-            ),
-            (
-                &names.kernel_json,
-                &paths.kernel_json,
-                crate::emit::emit_kernel_json(pkg),
-            ),
-            (
-                &names.bindings,
-                &paths.bindings,
-                crate::bindings::emit_bindings(pkg),
-            ),
-            (
-                &names.coverage,
-                &paths.coverage,
-                emit_coverage(pkg, &iface.skipped),
-            ),
-            (&names.interface, &paths.interface, iface.source),
-            (&names.consumer, &paths.consumer, consumer_json),
-            (&names.pkg_json, &paths.pkg_json, inspection_json.to_owned()),
-        ];
-        for (name, path, contents) in &writes {
-            dir.replace(name, contents).map_err(|e| io_err(path, &e))?;
-        }
-        Ok(paths)
+        Ok(())
     }
 
     /// Delete a slug's artifacts (`ipe rust remove`), never through a link.
@@ -1562,7 +1740,69 @@ pub fn install_from_inspection(
     cache: &FfiCache,
     inspection_json: &str,
 ) -> Result<(PkgInfo, ArtifactPaths), Diagnostic> {
-    let pkg = PkgInfo::decode_json(inspection_json)?;
+    let item = Installable::decode(inspection_json)?;
+    let paths = cache.write_package(&item.pkg, &item.json)?;
+    Ok((item.pkg, paths))
+}
+
+/// Write every proven-installable inspection of `items` into `cache`, all of them or none (see [`FfiCache::write_packages`]).
+///
+/// # Errors
+///
+/// As [`FfiCache::write_packages`].
+pub fn install_set(
+    cache: &FfiCache,
+    items: Vec<Installable>,
+) -> Result<Vec<(PkgInfo, ArtifactPaths)>, Diagnostic> {
+    let packages: Vec<(&PkgInfo, &str)> = items
+        .iter()
+        .map(|item| (&item.pkg, item.json.as_str()))
+        .collect();
+    let paths = cache.write_packages(&packages)?;
+    Ok(items.into_iter().map(|item| item.pkg).zip(paths).collect())
+}
+
+/// An inspection document proven installable: it decoded through the [`PkgInfo`] gate and its error channel is empty.
+///
+/// Only [`Installable::decode`] mints one, so a set handed to [`install_set`]
+/// was wholly decoded and checked before any of it is written.
+#[derive(Debug, Clone)]
+pub struct Installable {
+    /// The decoded package.
+    pkg: PkgInfo,
+    /// The wire text it decoded from, persisted as `<slug>.pkg.json`.
+    json: String,
+}
+
+impl Installable {
+    /// Decode `inspection_json` and refuse it when the inspector reported an error.
+    ///
+    /// The error channel is parsed at the boundary: a pkg-config missing-library
+    /// signature becomes a typed [`Diagnostic::SystemLibraryNotFound`] carrying
+    /// an actionable install hint; all other failures become a summarised
+    /// [`Diagnostic::WireMalformed`].
+    ///
+    /// # Errors
+    ///
+    /// The decode diagnostic, or the inspector's fail-closed refusal.
+    pub fn decode(inspection_json: &str) -> Result<Self, Diagnostic> {
+        let pkg = PkgInfo::decode_json(inspection_json)?;
+        refuse_inspector_errors(&pkg)?;
+        Ok(Self {
+            pkg,
+            json: inspection_json.to_owned(),
+        })
+    }
+
+    /// The decoded package.
+    #[must_use]
+    pub const fn pkg(&self) -> &PkgInfo {
+        &self.pkg
+    }
+}
+
+/// Refuse a package whose inspector error channel is non-empty: an unusable inspection never seeds a cache.
+fn refuse_inspector_errors(pkg: &PkgInfo) -> Result<(), Diagnostic> {
     if !pkg.errors().is_empty() {
         // Parse the error channel at the boundary — the typed value is what the
         // caller and the CLI act on, not the raw string.
@@ -1585,8 +1825,7 @@ pub fn install_from_inspection(
             },
         });
     }
-    let paths = cache.write_package(&pkg, inspection_json)?;
-    Ok((pkg, paths))
+    Ok(())
 }
 
 // ── consumer manifest + installed-crate catalog ─────────────────────────────
@@ -2833,6 +3072,95 @@ mod tests {
             matches!(refused, Err(Diagnostic::ArtifactIo { .. })),
             "{refused:?}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The installable inspection of the package `name`.
+    #[cfg(unix)]
+    fn installable(name: &str) -> Installable {
+        Installable::decode(&named_json(name)).expect("a fixture document is installable")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_set_whose_second_slug_is_held_writes_none_of_it() {
+        let root = scratch_dir("set-held-slug");
+        let cache = FfiCache::at_project_root(&root);
+        install_set(&cache, vec![installable("serde_json")]).expect("the occupant installs");
+        let before = names_under(cache.root());
+        let refused = install_set(
+            &cache,
+            vec![installable("alpha"), installable("Serde-Json")],
+        );
+        assert!(
+            matches!(refused, Err(Diagnostic::SlugCollision { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(
+            names_under(cache.root()),
+            before,
+            "the first package of a refused set is never written"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_set_naming_one_slug_twice_is_refused_before_any_write() {
+        let root = scratch_dir("set-twice");
+        let cache = FfiCache::at_project_root(&root);
+        let refused = install_set(
+            &cache,
+            vec![installable("Serde-Json"), installable("serde_json")],
+        );
+        assert!(
+            matches!(refused, Err(Diagnostic::SlugCollision { .. })),
+            "{refused:?}"
+        );
+        assert!(
+            names_under(cache.root()).is_empty(),
+            "nothing is written: {:?}",
+            names_under(cache.root())
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_set_whose_second_artifact_entry_is_a_directory_writes_none_of_it() {
+        let root = scratch_dir("set-dir-occupant");
+        let cache = FfiCache::at_project_root(&root);
+        let beta =
+            FfiSlug::of(&PackageName::parse("beta").expect("a package name")).expect("a slug");
+        std::fs::create_dir_all(cache.root().join(ArtifactNames::for_slug(&beta).interface))
+            .expect("a directory where an artifact belongs");
+        let before = names_under(cache.root());
+        let refused = install_set(&cache, vec![installable("alpha"), installable("beta")]);
+        assert!(
+            matches!(refused, Err(Diagnostic::ArtifactIo { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(
+            names_under(cache.root()),
+            before,
+            "no artifact and no staged sibling is left behind"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_set_installs_every_package_it_names() {
+        let root = scratch_dir("set-whole");
+        let cache = FfiCache::at_project_root(&root);
+        let installed = install_set(&cache, vec![installable("alpha"), installable("beta")])
+            .expect("the set installs");
+        assert_eq!(installed.len(), 2, "control: both packages are reported");
+        for (_, paths) in &installed {
+            for artifact in every_artifact(paths) {
+                assert!(artifact.is_file(), "{} is written", artifact.display());
+            }
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

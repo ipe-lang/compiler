@@ -2142,8 +2142,12 @@ fn render_dependencies(deps: &crate::project::DeclaredDeps) -> String {
 /// The identity crates.io gives a crate name: ASCII case and `-`/`_` do not
 /// distinguish two crates, so `Foo-bar` and `foo_bar` name one crate.
 fn crate_registry_identity(name: &ipe_ffi::driver::CrateName) -> String {
-    name.as_str()
-        .chars()
+    registry_fold(name.as_str())
+}
+
+/// The crates.io identity of the crate spelled `name`: ASCII case folded, `-` read as `_`.
+fn registry_fold(name: &str) -> String {
+    name.chars()
         .map(|c| {
             if c == '-' {
                 '_'
@@ -2160,32 +2164,37 @@ fn crate_registry_identity(name: &ipe_ffi::driver::CrateName) -> String {
 fn render_rust_dependencies(deps: &BTreeMap<ipe_ffi::driver::CrateName, RustDepSpec>) -> String {
     let items: Vec<String> = deps
         .iter()
-        .map(|(name, dep)| {
-            let pin = dep
-                .pin
-                .as_ref()
-                .map_or("*", ipe_ffi::driver::VersionPin::as_str);
-            if dep.features.is_empty() {
-                format!("rustDep {} {}", quote(name.as_str()), quote(pin))
-            } else {
-                let features = dep
-                    .features
-                    .iter()
-                    .map(|f| quote(f.as_str()))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!(
-                    "rustDepWith {} {} [ {features} ]",
-                    quote(name.as_str()),
-                    quote(pin)
-                )
-            }
-        })
+        .map(|(name, dep)| render_rust_dependency(name, dep))
         .collect();
     format!(
         "rustDependencies =\n        [ {} ]",
         items.join("\n        , ")
     )
+}
+
+/// Render one `rustDep name pin` or `rustDepWith name pin [ features ]` entry.
+///
+/// An absent pin renders as `"*"`, the spelling that reads back as `None`.
+fn render_rust_dependency(name: &ipe_ffi::driver::CrateName, dep: &RustDepSpec) -> String {
+    let pin = dep
+        .pin
+        .as_ref()
+        .map_or("*", ipe_ffi::driver::VersionPin::as_str);
+    if dep.features.is_empty() {
+        format!("rustDep {} {}", quote(name.as_str()), quote(pin))
+    } else {
+        let features = dep
+            .features
+            .iter()
+            .map(|f| quote(f.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "rustDepWith {} {} [ {features} ]",
+            quote(name.as_str()),
+            quote(pin)
+        )
+    }
 }
 
 /// Render the `capabilities = { declares = …, accepts = …[, acceptsControl = …] }`
@@ -2527,7 +2536,8 @@ pub(crate) fn upsert_index_dependency(
     let (judged, id) = read_judged_manifest(project)?;
     let entry = format!("dep {} {}", quote(name), quote(&req.to_string()));
     let manifest_path = project.path().join(PACKAGE_IPE);
-    let updated = edit_dependencies_list(&judged, &manifest_path, name, Some(&entry))?;
+    let updated =
+        edit_dependencies_list(&judged, &manifest_path, DepList::Index, name, Some(&entry))?;
     Ok(ManifestEdit {
         id,
         judged,
@@ -2550,12 +2560,109 @@ pub(crate) fn remove_manifest_dependency(
 ) -> Result<ManifestEdit, CliError> {
     let (judged, id) = read_judged_manifest(project)?;
     let manifest_path = project.path().join(PACKAGE_IPE);
-    let updated = edit_dependencies_list(&judged, &manifest_path, name, None)?;
+    let updated = edit_dependencies_list(&judged, &manifest_path, DepList::Index, name, None)?;
     Ok(ManifestEdit {
         id,
         judged,
         updated,
     })
+}
+
+/// Plan the crate `name` recorded in a `package.ipe`'s `rustDependencies` list as `dep`, preserving the author's formatting.
+///
+/// An absent `rustDependencies` field gains one holding the entry; a crate
+/// already listed under any spelling crates.io resolves to the same crate is
+/// rewritten in place, never duplicated. An absent pin renders as `"*"`, the
+/// spelling that reads back as no pin. The manifest is read once through
+/// `project`, never through a link; nothing is written until the returned
+/// edit is applied.
+///
+/// # Errors
+/// As [`upsert_index_dependency`]; the author-owned refusal names a
+/// `rustDependencies` entry that is not a `rustDep`/`rustDepWith` call.
+pub(crate) fn upsert_rust_dependency(
+    project: &HeldDir,
+    name: &ipe_ffi::driver::CrateName,
+    dep: &RustDepSpec,
+) -> Result<ManifestEdit, CliError> {
+    let (judged, id) = read_judged_manifest(project)?;
+    let entry = render_rust_dependency(name, dep);
+    let manifest_path = project.path().join(PACKAGE_IPE);
+    let updated = edit_dependencies_list(
+        &judged,
+        &manifest_path,
+        DepList::Rust,
+        name.as_str(),
+        Some(&entry),
+    )?;
+    Ok(ManifestEdit {
+        id,
+        judged,
+        updated,
+    })
+}
+
+/// Plan the crate `name` dropped from a `package.ipe`'s `rustDependencies` list, matched under its crates.io identity.
+///
+/// A crate that is not listed is a no-op (the edit writes nothing).
+///
+/// # Errors
+/// As [`remove_manifest_dependency`].
+pub(crate) fn remove_rust_dependency(
+    project: &HeldDir,
+    name: &str,
+) -> Result<ManifestEdit, CliError> {
+    let (judged, id) = read_judged_manifest(project)?;
+    let manifest_path = project.path().join(PACKAGE_IPE);
+    let updated = edit_dependencies_list(&judged, &manifest_path, DepList::Rust, name, None)?;
+    Ok(ManifestEdit {
+        id,
+        judged,
+        updated,
+    })
+}
+
+/// The `package` record list a located manifest edit targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DepList {
+    /// The `dependencies` list of Ipê package requirements.
+    Index,
+    /// The `rustDependencies` list of Rust FFI crates.
+    Rust,
+}
+
+impl DepList {
+    /// The record field holding the list.
+    const fn field(self) -> &'static str {
+        match self {
+            Self::Index => "dependencies",
+            Self::Rust => "rustDependencies",
+        }
+    }
+
+    /// The command whose edit a refusal names.
+    const fn verb(self) -> &'static str {
+        match self {
+            Self::Index => "ipe add",
+            Self::Rust => "ipe rust add",
+        }
+    }
+
+    /// Whether `builder` builds an entry the writer never rewrites.
+    fn is_author_owned(self, builder: &str) -> bool {
+        match self {
+            Self::Index => builder != "dep",
+            Self::Rust => !matches!(builder, "rustDep" | "rustDepWith"),
+        }
+    }
+
+    /// Whether the entry spelled `entry_name` names the dependency `name`.
+    fn names(self, entry_name: &str, name: &str) -> bool {
+        match self {
+            Self::Index => entry_name == name,
+            Self::Rust => registry_fold(entry_name) == registry_fold(name),
+        }
+    }
 }
 
 /// The located byte span of a dependency entry inside the `dependencies` list,
@@ -2586,6 +2693,7 @@ impl LocatedDep {
 fn edit_dependencies_list(
     text: &str,
     manifest_path: &Path,
+    list: DepList,
     name: &str,
     entry: Option<&str>,
 ) -> Result<String, CliError> {
@@ -2601,7 +2709,7 @@ fn edit_dependencies_list(
     let deps_field = record.iter().find(|(fname, _)| {
         interner
             .resolve(fname.value)
-            .is_some_and(|n| n == "dependencies")
+            .is_some_and(|n| n == list.field())
     });
 
     // No `dependencies` field yet: a remove is a no-op; an add inserts a new
@@ -2609,15 +2717,18 @@ fn edit_dependencies_list(
     let Some((_, deps_expr)) = deps_field else {
         return entry.map_or_else(
             || Ok(text.to_owned()),
-            |entry| insert_new_dependencies_field(text, record, name, entry, manifest_path),
+            |entry| insert_new_dependencies_field(text, record, list, entry),
         );
     };
 
     let Expr_::List(items) = &deps_expr.value else {
-        return Err(refused(text::msg::package_manifest_deps_not_list()));
+        return Err(refused(text::msg::package_manifest_deps_not_list(
+            &list.field(),
+            &list.verb(),
+        )));
     };
 
-    let existing = locate_dep_entry(items, &interner, name);
+    let existing = locate_dep_entry(items, &interner, list, name);
     match (entry, existing) {
         // Update in place: an index entry is rewritten to the canonical
         // `dep "…" "…"`; an escape is author-owned and never overwritten.
@@ -2659,7 +2770,12 @@ fn locate_package_record<'m>(
 /// classifying it as an index `dep` or an author-written escape. A malformed
 /// entry is skipped — the reader validates entries at read time; the writer only
 /// needs to find the same-named one to edit.
-fn locate_dep_entry(items: &[Expr], interner: &Interner, name: &str) -> Option<LocatedDep> {
+fn locate_dep_entry(
+    items: &[Expr],
+    interner: &Interner,
+    list: DepList,
+    name: &str,
+) -> Option<LocatedDep> {
     for item in items {
         let Expr_::Call(callee, args) = &item.value else {
             continue;
@@ -2675,7 +2791,7 @@ fn locate_dep_entry(items: &[Expr], interner: &Interner, name: &str) -> Option<L
             Some(Expr_::Str(s)) => s.as_str(),
             _ => continue,
         };
-        if entry_name != name {
+        if !list.names(entry_name, name) {
             continue;
         }
         // The index `dep` builder carries a version requirement; the escapes
@@ -2683,7 +2799,7 @@ fn locate_dep_entry(items: &[Expr], interner: &Interner, name: &str) -> Option<L
         // index-rewritten. Any non-`dep` builder is treated as an escape.
         return Some(LocatedDep {
             entry: item.span,
-            is_escape: builder != "dep",
+            is_escape: list.is_author_owned(builder),
         });
     }
     None
@@ -2798,9 +2914,8 @@ fn remove_from_list(text: &str, items: &[Expr], found: &LocatedDep) -> String {
 fn insert_new_dependencies_field(
     text: &str,
     record: &[(Located<ipe_intern::Symbol>, Expr)],
-    _name: &str,
+    list: DepList,
     entry: &str,
-    _manifest_path: &Path,
 ) -> Result<String, CliError> {
     // The record's own closing brace: the last field's value ends before it, so
     // find the first `}` at or after the last field's end.
@@ -2820,7 +2935,7 @@ fn insert_new_dependencies_field(
     // Align the new field to the last field's indentation. Elm-style manifests
     // indent record fields and the closing brace to a common column; reuse the
     // brace's own indentation for the `,` opener.
-    let field = format!("dependencies =\n        [ {entry} ]");
+    let field = format!("{} =\n        [ {entry} ]", list.field());
     let indent = entry_line_indent(text, close_idx);
     let opener = ensure_trailing_newline(before, &indent);
     Ok(format!("{opener}, {field}\n{indent}{after}"))
@@ -5223,6 +5338,108 @@ mod tests {
         assert_eq!(text, source, "removing an absent dep changes nothing");
         let m = reparsed.expect("re-parses");
         assert_eq!(m.declared().len(), 1);
+    }
+
+    /// The `rustDependencies` spec pinned at `pin` with `features`.
+    fn rust_dep(pin: &str, features: &[&str]) -> RustDepSpec {
+        RustDepSpec {
+            pin: Some(ipe_ffi::driver::VersionPin::parse(pin).expect("valid pin")),
+            features: features
+                .iter()
+                .map(|f| ipe_ffi::pkginfo::FeatureName::parse(f).expect("valid feature"))
+                .collect(),
+        }
+    }
+
+    /// The crate name `name`.
+    fn crate_name(name: &str) -> ipe_ffi::driver::CrateName {
+        ipe_ffi::driver::CrateName::parse(name).expect("valid crate name")
+    }
+
+    /// A recorded crate lands in a new `rustDependencies` field with its pin and features, and re-reads as the same typed entry.
+    #[test]
+    fn rust_upsert_records_the_crate_with_its_pin_and_features() {
+        let source = format!(
+            "{MANIFEST_HEADER}package : Package\npackage =\n    {{ name = \"app\"\n\
+             \x20   , dependencies = [ dep \"keep\" \"^1\" ]\n    }}\n"
+        );
+        let dep = rust_dep("=1.0.0", &["std", "derive"]);
+        let (text, reparsed) = write_and_read_manifest("writer_rust_create", &source, |p| {
+            upsert_rust_dependency(p, &crate_name("serde"), &dep)
+        });
+        assert!(
+            text.contains("rustDepWith \"serde\" \"=1.0.0\" [ \"std\", \"derive\" ]"),
+            "the entry carries the pin and features: {text}"
+        );
+        let m = reparsed.expect("the recorded crate re-parses");
+        assert_eq!(
+            m.rust_ffi.dependencies.get(&crate_name("serde")),
+            Some(&dep),
+            "the re-read entry is the recorded one"
+        );
+        assert!(m.declared().contains("keep"), "index deps are untouched");
+    }
+
+    /// Re-recording a crate under another crates.io spelling rewrites its entry in place, never adding a duplicate the reader would refuse.
+    #[test]
+    fn rust_upsert_rewrites_the_same_crate_under_another_spelling() {
+        let source = format!(
+            "{MANIFEST_HEADER}package : Package\npackage =\n    {{ name = \"app\"\n\
+             \x20   , rustDependencies =\n\
+             \x20       [ rustDep \"serde-json\" \"1\"\n\
+             \x20       , rustDep \"libc\" \"0.2\"\n\
+             \x20       ]\n    }}\n"
+        );
+        let dep = rust_dep("=1.0.140", &[]);
+        let (text, reparsed) = write_and_read_manifest("writer_rust_respell", &source, |p| {
+            upsert_rust_dependency(p, &crate_name("serde_json"), &dep)
+        });
+        assert!(
+            !text.contains("serde-json"),
+            "the old entry is rewritten: {text}"
+        );
+        let m = reparsed.expect("one entry per crate re-parses");
+        assert_eq!(m.rust_ffi.dependencies.len(), 2, "no duplicate: {text}");
+        assert_eq!(
+            m.rust_ffi.dependencies.get(&crate_name("serde_json")),
+            Some(&dep)
+        );
+        assert!(m.rust_ffi.dependencies.contains_key(&crate_name("libc")));
+    }
+
+    /// Dropping a crate removes only its `rustDependencies` entry, matched under its crates.io identity.
+    #[test]
+    fn rust_remove_drops_only_the_named_crate() {
+        let source = format!(
+            "{MANIFEST_HEADER}package : Package\npackage =\n    {{ name = \"app\"\n\
+             \x20   , dependencies = [ dep \"serde\" \"^1\" ]\n\
+             \x20   , rustDependencies =\n\
+             \x20       [ rustDep \"serde\" \"1\"\n\
+             \x20       , rustDep \"Serde_Json\" \"1\"\n\
+             \x20       ]\n    }}\n"
+        );
+        let (text, reparsed) = write_and_read_manifest("writer_rust_remove", &source, |p| {
+            remove_rust_dependency(p, "serde-json")
+        });
+        assert!(!text.contains("Serde_Json"), "the entry is gone: {text}");
+        let m = reparsed.expect("re-parses after remove");
+        assert_eq!(m.rust_ffi.dependencies.len(), 1);
+        assert!(m.rust_ffi.dependencies.contains_key(&crate_name("serde")));
+        assert!(
+            m.declared().contains("serde"),
+            "the same-named index dependency is not a Rust crate and stays"
+        );
+    }
+
+    /// Dropping a crate the manifest does not list writes nothing.
+    #[test]
+    fn rust_remove_of_an_unlisted_crate_is_a_no_op() {
+        let source =
+            format!("{MANIFEST_HEADER}package : Package\npackage =\n    {{ name = \"app\" }}\n");
+        let (text, _) = write_and_read_manifest("writer_rust_remove_absent", &source, |p| {
+            remove_rust_dependency(p, "serde")
+        });
+        assert_eq!(text, source, "removing an unlisted crate changes nothing");
     }
 
     #[test]

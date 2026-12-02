@@ -208,6 +208,14 @@ ipe rust install: no `rustDependencies` or `wrapper` in package.ipe
 
 {path} beside package.ipe is not valid TOML ({reason}); it is refused so a `rust` table in it cannot go unread — fix or delete it
 
+## rust-ffi-no-manifest
+
+ipe rust add/remove: no `package.ipe` in the current directory; Rust crates are recorded in its `rustDependencies` (run inside an Ipê project)
+
+## ffi-cache-crate-undeclared
+
+the FFI cache {cache} holds crate `{slug}`, which package.ipe declares in neither `rustDependencies` nor `wrapper`; declare it and run `ipe rust install`, or run `ipe rust remove {slug}`
+
 ## pkg-no-manifest
 
 ipe add/remove: no `package.ipe` in the current directory (run inside an Ipê project)
@@ -322,7 +330,7 @@ package.ipe: the `package` value must be a record literal `{ … }` for `ipe add
 
 ## package-manifest-deps-not-list
 
-package.ipe: `dependencies` must be a list literal `[ … ]` for `ipe add` to edit it
+package.ipe: `{field}` must be a list literal `[ … ]` for `{verb}` to edit it
 
 ## package-manifest-deps-brace-not-found
 
