@@ -2862,7 +2862,8 @@ fn held_rust_project(project_root: &Path) -> Result<crate::output_dir::held::Hel
 /// the inspector injected included), so the manifest discloses exactly the
 /// dependency the emitted `Cargo.toml` builds. The edit is planned before the
 /// cache is written; a cache write that fails leaves `package.ipe` untouched,
-/// and an edit that then fails removes the crate from the cache again.
+/// and an edit that then fails undoes the install, putting back any earlier
+/// install of the same crate.
 ///
 /// # Errors
 /// [`CliError::Usage`] when the project has no `package.ipe` or the resolved
@@ -2873,6 +2874,24 @@ fn record_added_crate(
     krate: &CrateName,
     item: ipe_ffi::driver::Installable,
 ) -> Result<(ipe_ffi::pkginfo::PkgInfo, ipe_ffi::driver::ArtifactPaths), CliError> {
+    record_added_crate_with(project_root, krate, item, |edit, project| {
+        edit.apply(project)
+    })
+}
+
+/// [`record_added_crate`], the planned `package.ipe` edit written through `apply`.
+fn record_added_crate_with<A>(
+    project_root: &Path,
+    krate: &CrateName,
+    item: ipe_ffi::driver::Installable,
+    apply: A,
+) -> Result<(ipe_ffi::pkginfo::PkgInfo, ipe_ffi::driver::ArtifactPaths), CliError>
+where
+    A: FnOnce(
+        crate::package_manifest::ManifestEdit,
+        &crate::output_dir::held::HeldDir,
+    ) -> Result<(), CliError>,
+{
     let project = held_rust_project(project_root)?;
     let pkg = item.pkg();
     let pin = ipe_ffi::driver::VersionPin::parse(&format!("={}", pkg.version()))
@@ -2881,21 +2900,16 @@ fn record_added_crate(
         pin: Some(pin),
         features: pkg.features().to_vec(),
     };
-    let slug = ipe_ffi::driver::FfiSlug::of(pkg.name_pkg()).map_err(|defect| {
-        ffi_build_error(ipe_ffi::diag::Diagnostic::SlugRefused {
-            name: pkg.name().to_owned(),
-            defect,
-        })
-    })?;
     let edit = crate::package_manifest::upsert_rust_dependency(&project, krate, &dep)?;
     let cache = FfiCache::at_project_root(project_root);
-    let mut installed =
-        ipe_ffi::driver::install_set(&cache, vec![item]).map_err(ffi_build_error)?;
-    if let Err(refused) = edit.apply(&project) {
-        let _ = cache.remove_package(&slug);
+    let (mut pkgs, install) =
+        ipe_ffi::driver::install_set_pending(&cache, vec![item]).map_err(ffi_build_error)?;
+    if let Err(refused) = apply(edit, &project) {
+        install.undo();
         return Err(refused);
     }
-    installed.pop().ok_or_else(|| {
+    let paths = install.keep();
+    pkgs.pop().zip(paths.into_iter().next()).ok_or_else(|| {
         ffi_build_error(ipe_ffi::diag::Diagnostic::ArtifactIo {
             path: cache.root().to_string_lossy().into_owned(),
             detail: "no artifact was written".to_owned(),
@@ -4899,6 +4913,59 @@ mod tests {
             features,
             ["with-chrono"],
             "the injected feature is recorded"
+        );
+    }
+
+    /// Every cache entry of the project at `root` with its text.
+    fn cache_texts(root: &Path) -> std::collections::BTreeMap<String, String> {
+        let dir = FfiCache::at_project_root(root).root().to_path_buf();
+        std::fs::read_dir(&dir)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|entry| {
+                        let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
+                        (entry.file_name().to_string_lossy().into_owned(), text)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Re-adding an installed crate whose `package.ipe` edit then fails puts the earlier install back, never removing it.
+    #[test]
+    fn rust_add_whose_edit_fails_keeps_the_earlier_install() {
+        let root = package_ipe_project("add-edit-fails", "");
+        let krate = CrateName::parse("postgres").expect("a crate name");
+        let first = record_added_crate(&root, &krate, installable_doc(&inspection_doc("postgres")));
+        let before = cache_texts(&root);
+        let manifest_before = std::fs::read_to_string(root.join(PROJECT_MANIFEST));
+        let mut upgrade = inspection_doc("postgres");
+        upgrade["version"] = serde_json::json!("0.2.0");
+        let refused = record_added_crate_with(&root, &krate, installable_doc(&upgrade), |_, _| {
+            Err(CliError::ProjectRefused(
+                text::msg::package_manifest_changed(),
+            ))
+        });
+        let after = cache_texts(&root);
+        let manifest_after = std::fs::read_to_string(root.join(PROJECT_MANIFEST));
+        let loaded = load_located_catalog(&root.join("src").join("Main.ipe"));
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(first.is_ok(), "control: the first add installs: {first:?}");
+        assert!(refused.is_err(), "the failed edit refuses the add");
+        assert!(
+            !before.is_empty(),
+            "control: the first add cached artifacts"
+        );
+        assert_eq!(after, before, "the earlier install is back byte for byte");
+        assert_eq!(
+            manifest_after.ok(),
+            manifest_before.ok(),
+            "package.ipe is untouched"
+        );
+        assert!(
+            loaded.is_ok(),
+            "the declared crate still loads from the cache: {loaded:?}"
         );
     }
 

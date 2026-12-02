@@ -1468,6 +1468,8 @@ messages! {
     ship_retired_builder(got, now) = "ship-retired-builder";
     /// `ipe add` found the package already declared as an escape dependency.
     pkg_add_escape_dependency(name) = "pkg-add-escape-dependency";
+    /// `ipe rust add` found the crate already declared by an entry it never rewrites.
+    rust_add_author_owned_dependency(name) = "rust-add-author-owned-dependency";
     /// A declared dependency the compiling commands do not compile.
     dependency_not_compiled(kind, name) = "dependency-not-compiled";
     /// A dependency declared twice in `package.ipe`.

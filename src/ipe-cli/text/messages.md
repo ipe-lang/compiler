@@ -1761,6 +1761,10 @@ package.ipe declares `{delivery}`, but `main` is a `{shape}` app. The web hosts 
 
 package.ipe: `{name}` is already a git/path escape dependency — `ipe add` records only an index requirement and never rewrites an author-written `depGit`/`depGitRev`/`depPath` entry. Edit the escape by hand, or remove it first.
 
+## rust-add-author-owned-dependency
+
+package.ipe: `{name}` is already in `rustDependencies` as an entry other than `rustDep`/`rustDepWith` — `ipe rust add` records only a `rustDep`/`rustDepWith` entry and never rewrites another. Edit the entry by hand, or remove it first.
+
 ## dependency-not-compiled
 
 package.ipe declares the {kind} dependency `{name}`, but ipe does not compile dependencies yet, so this package cannot build. Copy the library's modules into this package's `src/` and remove `{name}` from `dependencies`.

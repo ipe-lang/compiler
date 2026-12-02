@@ -846,6 +846,41 @@ impl CacheDir {
         let _ = rustix::fs::unlinkat(&self.dir, temp, rustix::fs::AtFlags::empty());
     }
 
+    /// Keep the regular file at the entry `name` aside under a new temporary sibling, returning the sibling's name.
+    ///
+    /// The sibling is a second link to the same file, made without following
+    /// a link at `name`, so the entry stays in place until a commit replaces
+    /// it and [`PendingInstall`] can rename the sibling back. `None` when no
+    /// regular file is there: a link or other entry is no artifact to restore.
+    fn backup(&self, name: &str) -> std::io::Result<Option<String>> {
+        use rustix::fs::{AtFlags, FileType};
+        use rustix::io::Errno;
+        match rustix::fs::statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(entry) if FileType::from_raw_mode(entry.st_mode) == FileType::RegularFile => {}
+            Ok(_) => return Ok(None),
+            Err(e) if e == Errno::NOENT => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+        let kept = temp_name(name);
+        let link =
+            || rustix::fs::linkat(&self.dir, name, &self.dir, kept.as_str(), AtFlags::empty());
+        match link() {
+            Ok(()) => {}
+            // Left by a dead process that ran under this pid: the name is this call's alone.
+            Err(e) if e == Errno::EXIST => {
+                rustix::fs::unlinkat(&self.dir, kept.as_str(), AtFlags::empty())?;
+                link()?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+        Ok(Some(kept))
+    }
+
+    /// Rename the kept sibling `kept` back over the entry `name`.
+    fn restore(&self, kept: &str, name: &str) -> std::io::Result<()> {
+        rustix::fs::renameat(&self.dir, kept, &self.dir, name).map_err(Into::into)
+    }
+
     /// Refuse the entry `name` when it is a directory, which no rename can replace; any other entry, or none, passes.
     fn judge_replaceable(&self, name: &str) -> std::io::Result<()> {
         use rustix::fs::{AtFlags, FileType};
@@ -997,6 +1032,37 @@ impl CacheDir {
         let _ = std::fs::remove_file(self.dir.join(temp));
     }
 
+    /// Keep the regular file at the entry `name` aside under a new temporary sibling, returning the sibling's name.
+    ///
+    /// The sibling is a second link to the same file, so the entry stays in
+    /// place until a commit replaces it and [`PendingInstall`] can rename the
+    /// sibling back. `None` when no regular file is there: a link or other
+    /// entry is no artifact to restore.
+    fn backup(&self, name: &str) -> std::io::Result<Option<String>> {
+        match std::fs::symlink_metadata(self.dir.join(name)) {
+            Ok(meta) if meta.file_type().is_file() => {}
+            Ok(_) => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        let kept = temp_name(name);
+        match std::fs::hard_link(self.dir.join(name), self.dir.join(&kept)) {
+            Ok(()) => {}
+            // Left by a dead process that ran under this pid: the name is this call's alone.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                std::fs::remove_file(self.dir.join(&kept))?;
+                std::fs::hard_link(self.dir.join(name), self.dir.join(&kept))?;
+            }
+            Err(e) => return Err(e),
+        }
+        Ok(Some(kept))
+    }
+
+    /// Rename the kept sibling `kept` back over the entry `name`.
+    fn restore(&self, kept: &str, name: &str) -> std::io::Result<()> {
+        std::fs::rename(self.dir.join(kept), self.dir.join(name))
+    }
+
     /// Refuse the entry `name` when it is a directory, which no rename can replace; any other entry, or none, passes.
     fn judge_replaceable(&self, name: &str) -> std::io::Result<()> {
         match std::fs::symlink_metadata(self.dir.join(name)) {
@@ -1076,6 +1142,80 @@ struct PlannedPackage {
     paths: ArtifactPaths,
     /// Each artifact's entry name, reported path and contents, `<slug>.pkg.json` last.
     writes: [(String, PathBuf, String); 7],
+}
+
+/// A set of packages written into the FFI cache, the artifacts they replaced kept aside until it is kept or undone.
+///
+/// The cache's install lock is held for its whole life. Dropping it unkept
+/// undoes it, so an install whose follow-up change failed never stays half
+/// recorded.
+#[must_use = "an install neither kept nor undone is undone when dropped"]
+pub struct PendingInstall {
+    /// The cache the artifacts were written into.
+    dir: CacheDir,
+    /// The install lock, released after the install is kept or undone.
+    _lock: InstallLock,
+    /// Each entry renamed into place, in order, with the sibling keeping the regular file it replaced.
+    committed: Vec<(String, Option<String>)>,
+    /// Each package's artifact paths, in the order the set named them.
+    paths: Vec<ArtifactPaths>,
+    /// Whether the install was kept or undone.
+    settled: bool,
+}
+
+impl PendingInstall {
+    /// Keep the install: the replaced artifacts are dropped and each package's artifact paths returned.
+    #[must_use]
+    pub fn keep(mut self) -> Vec<ArtifactPaths> {
+        for kept in self.committed.iter().filter_map(|(_, kept)| kept.as_ref()) {
+            self.dir.discard(kept);
+        }
+        self.committed.clear();
+        self.settled = true;
+        std::mem::take(&mut self.paths)
+    }
+
+    /// Undo the install: every entry it placed is put back as it was, best effort, newest first.
+    ///
+    /// An entry that replaced a regular file gets that file back; an entry
+    /// that replaced nothing, or a link, is removed.
+    pub fn undo(mut self) {
+        self.roll_back();
+    }
+
+    /// Put back every placed entry, newest first, and mark the install settled.
+    fn roll_back(&mut self) {
+        while let Some((name, kept)) = self.committed.pop() {
+            match kept {
+                Some(kept) => {
+                    if self.dir.restore(&kept, &name).is_err() {
+                        self.dir.discard(&kept);
+                    }
+                }
+                None => {
+                    let _ = self.dir.remove(&name);
+                }
+            }
+        }
+        self.settled = true;
+    }
+}
+
+impl Drop for PendingInstall {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.roll_back();
+        }
+    }
+}
+
+impl std::fmt::Debug for PendingInstall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingInstall")
+            .field("paths", &self.paths)
+            .field("settled", &self.settled)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The most bytes the write-time occupant probe reads of a held `<slug>.pkg.json`.
@@ -1228,8 +1368,10 @@ impl FfiCache {
     /// artifact entry is judged replaceable (a directory there is refused).
     /// Every artifact is then staged as a temporary sibling, a failed stage
     /// removing every staged one, and only then renamed into place, each
-    /// package's `<slug>.pkg.json` last. A rename that still fails removes the
-    /// artifacts of every slug in the set, so no package is left half-written.
+    /// package's `<slug>.pkg.json` last, the regular file each one replaces
+    /// first kept aside as a second link. A rename that still fails puts every
+    /// entry already placed back as it was (an earlier install of a slug in the
+    /// set is restored, never removed), so no package is left half-written.
     ///
     /// Each level of the cache is opened, or created owner-only, beneath the
     /// project root without following a link (see [`CacheDir`]).
@@ -1248,6 +1390,34 @@ impl FfiCache {
         &self,
         packages: &[(&PkgInfo, &str)],
     ) -> Result<Vec<ArtifactPaths>, Diagnostic> {
+        Ok(self.write_pending(packages)?.keep())
+    }
+
+    /// Write every artifact of a set of validated packages as [`FfiCache::write_packages`] does, keeping what they replaced aside until the returned install is kept or undone.
+    ///
+    /// The install lock is held until then, so the caller can make a second
+    /// change (a `package.ipe` edit) and undo the whole install when that
+    /// change fails.
+    ///
+    /// # Errors
+    ///
+    /// As [`FfiCache::write_packages`].
+    pub fn write_pending(
+        &self,
+        packages: &[(&PkgInfo, &str)],
+    ) -> Result<PendingInstall, Diagnostic> {
+        self.write_pending_with(packages, CacheDir::commit)
+    }
+
+    /// [`FfiCache::write_pending`], each staged sibling renamed into place through `commit`.
+    fn write_pending_with<C>(
+        &self,
+        packages: &[(&PkgInfo, &str)],
+        mut commit: C,
+    ) -> Result<PendingInstall, Diagnostic>
+    where
+        C: FnMut(&CacheDir, &str, &str) -> std::io::Result<()>,
+    {
         let io_err = |path: &Path, e: &std::io::Error| Diagnostic::ArtifactIo {
             path: path.to_string_lossy().into_owned(),
             detail: e.to_string(),
@@ -1272,7 +1442,7 @@ impl FfiCache {
         let dir = CacheDir::open(self.project_root()?, true)
             .map_err(level_err)?
             .ok_or_else(|| io_err(&self.root, &std::io::ErrorKind::NotFound.into()))?;
-        let _install = dir
+        let lock = dir
             .lock(INSTALL_LOCK_WAIT)
             .map_err(|e| io_err(&self.root, &e))?;
         for (plan, (pkg, _)) in planned.iter().zip(packages) {
@@ -1281,11 +1451,11 @@ impl FfiCache {
                 Probe::Refused(diag) => diag,
             })?;
         }
-        let mut staged: Vec<(String, &str, &Path)> = Vec::new();
+        let mut staged: Vec<(String, String, PathBuf)> = Vec::new();
         for plan in &planned {
             for (name, path, contents) in &plan.writes {
                 match dir.stage(name, contents) {
-                    Ok(temp) => staged.push((temp, name.as_str(), path.as_path())),
+                    Ok(temp) => staged.push((temp, name.clone(), path.clone())),
                     Err(e) => {
                         for (temp, _, _) in &staged {
                             dir.discard(temp);
@@ -1295,21 +1465,38 @@ impl FfiCache {
                 }
             }
         }
-        let mut pending = staged.iter();
+        let mut install = PendingInstall {
+            dir,
+            _lock: lock,
+            committed: Vec::new(),
+            paths: Vec::new(),
+            settled: false,
+        };
+        let mut pending = staged.into_iter();
         while let Some((temp, name, path)) = pending.next() {
-            if let Err(e) = dir.commit(temp, name) {
-                for (rest, _, _) in pending {
-                    dir.discard(rest);
-                }
-                for plan in &planned {
-                    for (written, _, _) in &plan.writes {
-                        let _ = dir.remove(written);
+            let placed = install.dir.backup(&name).and_then(|kept| {
+                commit(&install.dir, &temp, &name)
+                    .map(|()| kept.clone())
+                    .inspect_err(|_| {
+                        if let Some(kept) = &kept {
+                            install.dir.discard(kept);
+                        }
+                    })
+            });
+            match placed {
+                Ok(kept) => install.committed.push((name, kept)),
+                Err(e) => {
+                    install.dir.discard(&temp);
+                    for (rest, _, _) in pending {
+                        install.dir.discard(&rest);
                     }
+                    install.undo();
+                    return Err(io_err(&path, &e));
                 }
-                return Err(io_err(path, &e));
             }
         }
-        Ok(planned.into_iter().map(|plan| plan.paths).collect())
+        install.paths = planned.into_iter().map(|plan| plan.paths).collect();
+        Ok(install)
     }
 
     /// Emit one package's seven artifacts in memory, `<slug>.pkg.json` last.
@@ -1760,6 +1947,23 @@ pub fn install_set(
         .collect();
     let paths = cache.write_packages(&packages)?;
     Ok(items.into_iter().map(|item| item.pkg).zip(paths).collect())
+}
+
+/// Write every proven-installable inspection of `items` into `cache` as [`install_set`] does, keeping what it replaced aside until the returned install is kept or undone (see [`FfiCache::write_pending`]).
+///
+/// # Errors
+///
+/// As [`FfiCache::write_packages`].
+pub fn install_set_pending(
+    cache: &FfiCache,
+    items: Vec<Installable>,
+) -> Result<(Vec<PkgInfo>, PendingInstall), Diagnostic> {
+    let packages: Vec<(&PkgInfo, &str)> = items
+        .iter()
+        .map(|item| (&item.pkg, item.json.as_str()))
+        .collect();
+    let install = cache.write_pending(&packages)?;
+    Ok((items.into_iter().map(|item| item.pkg).collect(), install))
 }
 
 /// An inspection document proven installable: it decoded through the [`PkgInfo`] gate and its error channel is empty.
@@ -3161,6 +3365,109 @@ mod tests {
                 assert!(artifact.is_file(), "{} is written", artifact.display());
             }
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Every entry under `dir` with its text, so a restored cache compares byte for byte.
+    #[cfg(unix)]
+    fn texts_under(dir: &Path) -> BTreeMap<String, String> {
+        names_under(dir)
+            .into_iter()
+            .map(|name| {
+                let text = std::fs::read_to_string(dir.join(&name)).expect("read an entry");
+                (name, text)
+            })
+            .collect()
+    }
+
+    /// The inspection document of the package `name` at `version`.
+    #[cfg(unix)]
+    fn versioned_json(name: &str, version: &str) -> String {
+        json!({
+            "pkg": name, "name": name, "version": version,
+            "functions": [], "errors": []
+        })
+        .to_string()
+    }
+
+    /// A rename failing midway through a set puts back the earlier install of a slug in the set, never removing it.
+    #[cfg(unix)]
+    #[test]
+    fn a_rename_failing_mid_set_restores_the_earlier_install() {
+        let root = scratch_dir("set-mid-rename");
+        let cache = FfiCache::at_project_root(&root);
+        install_set(&cache, vec![installable("alpha")]).expect("the earlier install");
+        let before = texts_under(cache.root());
+        let upgraded = PkgInfo::decode_json(&versioned_json("alpha", "0.2.0")).expect("decodes");
+        let upgraded_json = versioned_json("alpha", "0.2.0");
+        let beta = PkgInfo::decode_json(&named_json("beta")).expect("decodes");
+        let beta_json = named_json("beta");
+        let mut renames = 0_u32;
+        let refused = cache.write_pending_with(
+            &[
+                (&upgraded, upgraded_json.as_str()),
+                (&beta, beta_json.as_str()),
+            ],
+            |dir: &CacheDir, temp: &str, name: &str| {
+                renames = renames.saturating_add(1);
+                if renames == 10 {
+                    dir.discard(temp);
+                    return Err(std::io::ErrorKind::Other.into());
+                }
+                dir.commit(temp, name)
+            },
+        );
+        assert!(
+            matches!(refused, Err(Diagnostic::ArtifactIo { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(
+            texts_under(cache.root()),
+            before,
+            "the earlier install is back byte for byte and nothing else is left"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An install undone, explicitly or by being dropped unkept, puts back what it replaced; a kept one leaves no kept-aside sibling.
+    #[cfg(unix)]
+    #[test]
+    fn a_pending_install_is_undone_unless_kept() {
+        let root = scratch_dir("set-pending");
+        let cache = FfiCache::at_project_root(&root);
+        install_set(&cache, vec![installable("alpha")]).expect("the earlier install");
+        let before = texts_under(cache.root());
+        let upgrade = || {
+            vec![
+                Installable::decode(&versioned_json("alpha", "0.2.0")).expect("installable"),
+                installable("beta"),
+            ]
+        };
+        let (_, undone) = install_set_pending(&cache, upgrade()).expect("the upgrade writes");
+        undone.undo();
+        assert_eq!(texts_under(cache.root()), before, "undo restores");
+        let (_, dropped) = install_set_pending(&cache, upgrade()).expect("the upgrade writes");
+        drop(dropped);
+        assert_eq!(texts_under(cache.root()), before, "drop unkept restores");
+        let (_, kept) = install_set_pending(&cache, upgrade()).expect("the upgrade writes");
+        let paths = kept.keep();
+        assert_eq!(paths.len(), 2, "control: both packages are reported");
+        let after = texts_under(cache.root());
+        assert!(
+            after.keys().all(|name| !name.ends_with(".tmp")),
+            "no kept-aside sibling outlives a kept install: {:?}",
+            after.keys()
+        );
+        assert_eq!(
+            after.get(
+                &ArtifactNames::for_slug(
+                    &FfiSlug::of(&PackageName::parse("alpha").expect("a name")).expect("a slug")
+                )
+                .pkg_json
+            ),
+            Some(&versioned_json("alpha", "0.2.0")),
+            "the kept install replaced the earlier one"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

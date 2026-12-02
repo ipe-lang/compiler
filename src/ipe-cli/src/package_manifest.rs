@@ -2734,7 +2734,10 @@ fn edit_dependencies_list(
         // `dep "…" "…"`; an escape is author-owned and never overwritten.
         (Some(entry), Some(found)) => {
             if found.is_escape() {
-                return Err(refused(text::msg::pkg_add_escape_dependency(&name)));
+                return Err(refused(match list {
+                    DepList::Index => text::msg::pkg_add_escape_dependency(&name),
+                    DepList::Rust => text::msg::rust_add_author_owned_dependency(&name),
+                }));
             }
             Ok(splice(text, found.entry, entry))
         }
@@ -5405,6 +5408,40 @@ mod tests {
             Some(&dep)
         );
         assert!(m.rust_ffi.dependencies.contains_key(&crate_name("libc")));
+    }
+
+    /// Recording a crate already listed by an entry the writer never rewrites is refused in `ipe rust add`'s own words, the manifest untouched.
+    #[test]
+    fn rust_upsert_over_an_author_owned_entry_is_refused_in_its_own_words() {
+        let source = format!(
+            "{MANIFEST_HEADER}package : Package\npackage =\n    {{ name = \"app\"\n\
+             \x20   , rustDependencies =\n\
+             \x20       [ vendoredRustDep \"postgres\" \"../postgres\"\n\
+             \x20       ]\n    }}\n"
+        );
+        let root = fresh_project("writer_rust_author_owned");
+        let path = root.join(PACKAGE_IPE);
+        std::fs::write(&path, &source).expect("write");
+        let planned = upsert_rust_dependency(
+            &held_project(&root),
+            &crate_name("postgres"),
+            &rust_dep("=0.19.0", &[]),
+        );
+        let after = std::fs::read_to_string(&path).expect("read back");
+        let _ = std::fs::remove_dir_all(&root);
+        let wording = match &planned {
+            Err(CliError::ProjectRefused(msg)) => Some(msg.to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            wording,
+            Some(text::msg::rust_add_author_owned_dependency(&"postgres").to_string()),
+            "the refusal names `ipe rust add` and its own entry shapes: {planned:?}"
+        );
+        assert_eq!(
+            after, source,
+            "a refused add leaves the manifest byte-identical"
+        );
     }
 
     /// Dropping a crate removes only its `rustDependencies` entry, matched under its crates.io identity.
