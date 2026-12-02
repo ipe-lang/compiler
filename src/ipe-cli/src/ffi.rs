@@ -329,16 +329,88 @@ pub enum FfiPresence {
     Present,
 }
 
-/// The catalog of the cache one discovery walk up from `blame_path` finds.
+/// The catalog of the cache one discovery walk up from `blame_path` finds, admitted against its project's `package.ipe`.
 ///
-/// Empty when no cache exists.
+/// Empty when no cache exists. The declared set is read from the nearest
+/// `package.ipe` at or above the directory the cache is anchored in; a cache
+/// no `package.ipe` governs declares nothing, so any crate it holds is refused.
 ///
 /// # Errors
 /// [`CliError::TrustRefused`] relaying the catalog loader's diagnostic (a
 /// tampered or half-written cache is refused, never silently skipped), or
-/// refusing a cache entry that fails the owner rule.
+/// refusing a cache entry that fails the owner rule; as [`project_rust_ffi`];
+/// [`CliError::ProjectRefused`] for a cached crate `package.ipe` does not declare.
 fn load_located_catalog(blame_path: &Path) -> Result<Catalog, CliError> {
-    load_catalog(find_cache_root(blame_path)?.as_ref())
+    let Some(cache) = find_cache_root(blame_path)? else {
+        return load_catalog(None, &crate::project::RustFfi::default(), blame_path);
+    };
+    let anchor = cache
+        .path()
+        .ancestors()
+        .nth(ipe_ffi::driver::FFI_CACHE_COMPONENTS.len())
+        .unwrap_or_else(|| cache.path());
+    let governed = anchor
+        .ancestors()
+        .find(|dir| crate::project::manifest_in_dir(dir).is_some());
+    let declared = match governed {
+        Some(project_root) => (
+            project_rust_ffi(project_root)?.unwrap_or_default(),
+            project_root,
+        ),
+        None => (crate::project::RustFfi::default(), anchor),
+    };
+    load_catalog(Some(&cache), &declared.0, declared.1)
+}
+
+/// The crates a project's `package.ipe` admits into its FFI cache.
+///
+/// A registry crate is admitted by its slug alone; the wrapper crate only
+/// when its jailed directory is the `wrapper` the manifest names, so a cached
+/// wrapper cannot stand in under a declared registry crate's slug.
+struct DeclaredFfi {
+    /// The slug of every `rustDependencies` crate.
+    slugs: BTreeSet<ipe_ffi::driver::FfiSlug>,
+    /// The manifest's `wrapper`, jailed under the project root; `None` when absent or not jailable.
+    wrapper: Option<ipe_ffi::pkginfo::JailedWrapperDir>,
+}
+
+impl DeclaredFfi {
+    /// The admitted set of `rust_ffi`, its wrapper jailed under `project_root`.
+    fn of(rust_ffi: &crate::project::RustFfi, project_root: &Path) -> Self {
+        let slugs = rust_ffi
+            .dependencies
+            .keys()
+            .filter_map(|name| {
+                ipe_ffi::pkginfo::PackageName::parse(name.as_str())
+                    .ok()
+                    .and_then(|pkg| ipe_ffi::driver::FfiSlug::of(&pkg).ok())
+            })
+            .collect();
+        let wrapper = rust_ffi.wrapper.as_ref().and_then(|wrapper| {
+            ipe_ffi::pkginfo::WrapperCratePath::parse(wrapper.path().as_str())
+                .and_then(|path| path.jail(project_root))
+                .ok()
+        });
+        Self { slugs, wrapper }
+    }
+
+    /// Whether `installed` is a crate this set declares.
+    fn admits(&self, installed: &InstalledCrate) -> bool {
+        let mut wrappers = installed
+            .cargo_deps
+            .iter()
+            .filter_map(|dep| match dep {
+                CargoDep::Wrapper { dir, .. } => Some(dir),
+                CargoDep::Registry { .. } => None,
+            })
+            .peekable();
+        if wrappers.peek().is_none() {
+            return self.slugs.contains(&installed.slug);
+        }
+        wrappers.all(|dir| {
+            self.wrapper.as_ref() == Some(dir) && dir.package() == &installed.package_name
+        })
+    }
 }
 
 /// The installed-crate catalog of one build, read once through a held cache directory.
@@ -362,23 +434,38 @@ impl Catalog {
     }
 }
 
-/// Read the catalog of the held cache `cache`; no cache reads as an empty catalog.
+/// Read the catalog of the held cache `cache`, every crate admitted against `rust_ffi`; no cache reads as an empty catalog.
 ///
 /// Every catalog read goes through here, from the handle the owner check
-/// opened: the cache is never found again by its path.
+/// opened: the cache is never found again by its path. Every cached crate must
+/// be one the project's `package.ipe` declares (`rust_ffi`, its wrapper jailed
+/// under `project_root`), so a crate left by an old install or planted by hand
+/// never injects a `Rust.*` module the manifest does not name.
 ///
 /// # Errors
 /// [`CliError::TrustRefused`] relaying the catalog loader's diagnostic (a
-/// tampered or half-written cache is refused, never silently skipped).
-pub fn load_catalog(cache: Option<&TrustedCache>) -> Result<Catalog, CliError> {
+/// tampered or half-written cache is refused, never silently skipped);
+/// [`CliError::ProjectRefused`] for a cached crate `rust_ffi` does not declare.
+pub fn load_catalog(
+    cache: Option<&TrustedCache>,
+    rust_ffi: &crate::project::RustFfi,
+    project_root: &Path,
+) -> Result<Catalog, CliError> {
     let Some(cache) = cache else {
         return Ok(Catalog {
             crates: Vec::new(),
             hint: PathBuf::new(),
         });
     };
+    let crates = ipe_ffi::driver::load_catalog_from(cache)?;
+    let declared = DeclaredFfi::of(rust_ffi, project_root);
+    if let Some(undeclared) = crates.iter().find(|c| !declared.admits(c)) {
+        return Err(CliError::ProjectRefused(
+            text::msg::ffi_cache_crate_undeclared(&undeclared.slug, &cache.path().display()),
+        ));
+    }
     Ok(Catalog {
-        crates: ipe_ffi::driver::load_catalog_from(cache)?,
+        crates,
         hint: cache.path().to_path_buf(),
     })
 }
@@ -2219,7 +2306,7 @@ fn inspect_unsandboxed(
     String::from_utf8(captured.stdout).map_err(|_| InspectorFailure::NotUtf8)
 }
 
-/// Inspect + install the `package.ipe` `wrapper` local wrapper crate.
+/// Inspect the `package.ipe` `wrapper` local wrapper crate into an installable document, writing nothing.
 ///
 /// The path was decode-jailed to the package tree when the manifest was read
 /// into [`ipe_ffi::wrapper::WrapperManifest`], then is canonicalized under the
@@ -2228,12 +2315,12 @@ fn inspect_unsandboxed(
 /// `path`. The wrapper's build runs in the same RCE jail as a crate's build
 /// script — the whole-`/` read-only bind makes the local source readable, and
 /// the sandboxed build catches a non-compiling wrapper BEFORE exit 0.
-fn install_wrapper(
+fn prepare_wrapper(
     cache: &FfiCache,
     manifest: &ipe_ffi::wrapper::WrapperManifest,
     assume_yes: bool,
     allow_build_scripts: bool,
-) -> Result<(), CliError> {
+) -> Result<ipe_ffi::driver::Installable, CliError> {
     // Resolve the package-jailed relative path under the cache's project root
     // through the SAME jail the build-time load re-proves: canonicalization
     // resolves symlinks (so a checked-in symlink cannot lead out of the
@@ -2300,22 +2387,35 @@ fn install_wrapper(
     })?;
     // The output must be one document describing the wrapper crate itself.
     let doc_text = single_inspection_doc(&json, &krate)?;
-    let (pkg, paths) = ipe_ffi::driver::install_from_inspection(cache, &doc_text)
-        .map_err(|diag| CliError::Usage(crate::text::Message::relay(&diag)))?;
-    let iface = ipe_ffi::interface::crate_interface(&pkg);
-    crate::screen::Screen::new(crate::screen::Stream::Stdout)
-        .line(
-            crate::screen::Tone::Text,
-            &format!(
-                "added wrapper `{}`: {} bindings ({} skipped) -> {}",
-                pkg.name(),
-                iface.bindings.len(),
-                iface.skipped.len(),
-                paths.interface.display()
-            ),
+    ipe_ffi::driver::Installable::decode(&doc_text)
+        .map_err(|diag| CliError::Usage(crate::text::Message::relay(&diag)))
+}
+
+/// The `added …` line for one installed package: `wrapper` marks the project's wrapper crate.
+fn added_line(
+    pkg: &ipe_ffi::pkginfo::PkgInfo,
+    paths: &ipe_ffi::driver::ArtifactPaths,
+    wrapper: bool,
+) -> String {
+    let iface = ipe_ffi::interface::crate_interface(pkg);
+    if wrapper {
+        format!(
+            "added wrapper `{}`: {} bindings ({} skipped) -> {}",
+            pkg.name(),
+            iface.bindings.len(),
+            iface.skipped.len(),
+            paths.interface.display()
         )
-        .emit();
-    Ok(())
+    } else {
+        format!(
+            "added `{}` v{}: {} bindings ({} skipped) -> {}",
+            pkg.name(),
+            pkg.version(),
+            iface.bindings.len(),
+            iface.skipped.len(),
+            paths.interface.display()
+        )
+    }
 }
 
 /// The capability gate for a `[rust.wrapper]` crate: scan its source, reconcile
@@ -2681,7 +2781,7 @@ impl std::fmt::Display for BuildScriptsBanner {
 /// Emits progress stage lines to stderr as each phase runs so the user can
 /// follow the long resolve → inspect → build sequence.
 fn add_one(
-    cache: &FfiCache,
+    project_root: &Path,
     krate: &CrateSpec,
     features: &[String],
     allow_build_scripts: bool,
@@ -2714,38 +2814,23 @@ fn add_one(
     // into the inspection document before the driver decodes it, so each
     // author-declared adapter/struct/enum flows through the same `PkgInfo` gate
     // and the unforgeable `FfiInterface` module as an inspected binding.
-    let project_root = Path::new(".");
-    let doc_text = match project_rust_ffi(project_root)? {
-        Some(rust_ffi) => {
-            let defines = scan_foreign_defines(&project_root.join("src"))?;
-            merge_project_provides(&defines, &rust_ffi, &doc_text, krate.name().as_str())?
-        }
-        // No manifest (a bare `ipe add` outside a project) ⇒ nothing to merge.
-        None => doc_text,
-    };
+    let rust_ffi = project_rust_ffi(project_root)?
+        .ok_or_else(|| CliError::Usage(text::msg::rust_ffi_no_manifest()))?;
+    let defines = scan_foreign_defines(&project_root.join("src"))?;
+    let doc_text = merge_project_provides(&defines, &rust_ffi, &doc_text, krate.name().as_str())?;
     let build_stage = Stage::with_mode(std::io::stderr(), mode, format!("building {crate_label}…"));
-    let install_result = ipe_ffi::driver::install_from_inspection(cache, &doc_text);
-    match install_result {
+    let installed = ipe_ffi::driver::Installable::decode(&doc_text)
+        .map_err(ffi_build_error)
+        .and_then(|item| record_added_crate(project_root, krate.name(), item));
+    match installed {
         Ok((pkg, paths)) => {
             build_stage.success(format!("built {crate_label}"));
-            let iface = ipe_ffi::interface::crate_interface(&pkg);
             crate::screen::Screen::new(crate::screen::Stream::Stdout)
-                .line(
-                    crate::screen::Tone::Text,
-                    &format!(
-                        "added `{}` v{}: {} bindings ({} skipped) -> {}",
-                        pkg.name(),
-                        pkg.version(),
-                        iface.bindings.len(),
-                        iface.skipped.len(),
-                        paths.interface.display()
-                    ),
-                )
+                .line(crate::screen::Tone::Text, &added_line(&pkg, &paths, false))
                 .emit();
             Ok(())
         }
-        Err(diag) => {
-            let err = ffi_build_error(diag);
+        Err(err) => {
             build_stage.failure(err.fault(), format!("build failed for {crate_label}"));
             if verbose {
                 emit_raw_inspector_log(&doc_text);
@@ -2753,6 +2838,90 @@ fn add_one(
             Err(err)
         }
     }
+}
+
+/// The project directory at `project_root`, held for a `package.ipe` edit.
+///
+/// # Errors
+/// [`CliError::Usage`] when `project_root` holds no `package.ipe`;
+/// [`CliError::Io`] when the directory cannot be opened.
+fn held_rust_project(project_root: &Path) -> Result<crate::output_dir::held::HeldDir, CliError> {
+    if crate::project::manifest_in_dir(project_root).is_none() {
+        return Err(CliError::Usage(text::msg::rust_ffi_no_manifest()));
+    }
+    crate::output_dir::held::HeldDir::open_following(project_root)?.ok_or_else(|| CliError::Io {
+        path: project_root.to_path_buf(),
+        source: std::io::ErrorKind::NotFound.into(),
+    })
+}
+
+/// Install the inspected crate `krate` into the project's FFI cache and record it in `package.ipe`, both or neither.
+///
+/// The recorded entry pins the exact resolved version and carries the
+/// effective feature set the inspection succeeded with (visibility features
+/// the inspector injected included), so the manifest discloses exactly the
+/// dependency the emitted `Cargo.toml` builds. The edit is planned before the
+/// cache is written; a cache write that fails leaves `package.ipe` untouched,
+/// and an edit that then fails removes the crate from the cache again.
+///
+/// # Errors
+/// [`CliError::Usage`] when the project has no `package.ipe` or the resolved
+/// version is no pin; the manifest edit's refusal; the cache write's
+/// diagnostic through [`ffi_build_error`].
+fn record_added_crate(
+    project_root: &Path,
+    krate: &CrateName,
+    item: ipe_ffi::driver::Installable,
+) -> Result<(ipe_ffi::pkginfo::PkgInfo, ipe_ffi::driver::ArtifactPaths), CliError> {
+    let project = held_rust_project(project_root)?;
+    let pkg = item.pkg();
+    let pin = ipe_ffi::driver::VersionPin::parse(&format!("={}", pkg.version()))
+        .map_err(|diag| CliError::Usage(crate::text::Message::relay(&diag)))?;
+    let dep = crate::project::RustDepSpec {
+        pin: Some(pin),
+        features: pkg.features().to_vec(),
+    };
+    let slug = ipe_ffi::driver::FfiSlug::of(pkg.name_pkg()).map_err(|defect| {
+        ffi_build_error(ipe_ffi::diag::Diagnostic::SlugRefused {
+            name: pkg.name().to_owned(),
+            defect,
+        })
+    })?;
+    let edit = crate::package_manifest::upsert_rust_dependency(&project, krate, &dep)?;
+    let cache = FfiCache::at_project_root(project_root);
+    let mut installed =
+        ipe_ffi::driver::install_set(&cache, vec![item]).map_err(ffi_build_error)?;
+    if let Err(refused) = edit.apply(&project) {
+        let _ = cache.remove_package(&slug);
+        return Err(refused);
+    }
+    installed.pop().ok_or_else(|| {
+        ffi_build_error(ipe_ffi::diag::Diagnostic::ArtifactIo {
+            path: cache.root().to_string_lossy().into_owned(),
+            detail: "no artifact was written".to_owned(),
+        })
+    })
+}
+
+/// Drop the crate spelled `raw` (cached under `slug`) from the project's `package.ipe` and its FFI cache.
+///
+/// The manifest edit is planned before the cache is touched, so a refused
+/// `package.ipe` leaves the cache as it was.
+///
+/// # Errors
+/// [`CliError::Usage`] when the project has no `package.ipe` or the cache
+/// removal fails; the manifest edit's refusal.
+fn drop_removed_crate(
+    project_root: &Path,
+    raw: &str,
+    slug: &ipe_ffi::driver::FfiSlug,
+) -> Result<(), CliError> {
+    let project = held_rust_project(project_root)?;
+    let edit = crate::package_manifest::remove_rust_dependency(&project, raw)?;
+    FfiCache::at_project_root(project_root)
+        .remove_package(slug)
+        .map_err(|diag| CliError::Usage(crate::text::Message::relay(&diag)))?;
+    edit.apply(&project)
 }
 
 /// The project's parsed Rust-FFI vocabulary: its `package.ipe`
@@ -2998,15 +3167,45 @@ fn install_regen_output(
             )));
         }
     };
-    let claimed = claim_inspection_items(&items, &declared_crate_names(rust_ffi))?;
+    install_project_set(project_root, rust_ffi, None, &items, false).map(drop)
+}
+
+/// Install the project's whole inspected set, the `wrapper` document first, all of it or none.
+///
+/// Every registry item is claimed against the declared crates, merged with the
+/// project's `foreign` declarations and decoded before anything is written;
+/// the set is then written in one [`ipe_ffi::driver::install_set`], so a later
+/// item's refusal never leaves an earlier one, or the wrapper, in the cache.
+///
+/// # Errors
+/// As [`claim_inspection_items`], [`scan_foreign_defines`] and
+/// [`merge_project_provides`]; an item's decode or the set's write diagnostic
+/// through [`ffi_build_error`] (the merged item's raw log first when `verbose`).
+fn install_project_set(
+    project_root: &Path,
+    rust_ffi: &crate::project::RustFfi,
+    wrapper: Option<ipe_ffi::driver::Installable>,
+    items: &[serde_json::Value],
+    verbose: bool,
+) -> Result<Vec<(ipe_ffi::pkginfo::PkgInfo, ipe_ffi::driver::ArtifactPaths)>, CliError> {
+    let claimed = claim_inspection_items(items, &declared_crate_names(rust_ffi))?;
     // Lift `foreign` declarations from the project's source files.
     let defines = scan_foreign_defines(&project_root.join("src"))?;
-    let cache = FfiCache::at_project_root(project_root);
+    let mut set: Vec<ipe_ffi::driver::Installable> = wrapper.into_iter().collect();
     for (item, item_crate) in claimed {
+        // The declared crate the item describes is the key a qualified
+        // `foreign` declaration matches against.
         let merged = merge_project_provides(&defines, rust_ffi, &item.to_string(), item_crate)?;
-        ipe_ffi::driver::install_from_inspection(&cache, &merged).map_err(ffi_build_error)?;
+        let decoded = ipe_ffi::driver::Installable::decode(&merged).map_err(|diag| {
+            if verbose {
+                emit_raw_inspector_log(&merged);
+            }
+            ffi_build_error(diag)
+        })?;
+        set.push(decoded);
     }
-    Ok(())
+    ipe_ffi::driver::install_set(&FfiCache::at_project_root(project_root), set)
+        .map_err(ffi_build_error)
 }
 
 /// `ipe rust <add|remove|install> …` — the Rust foreign-function group.
@@ -3072,6 +3271,9 @@ pub fn run_add(rest: &[String]) -> Result<(), CliError> {
     let raw = krate.ok_or(CliError::Usage(text::msg::rust_add_usage()))?;
     let spec = CrateSpec::parse(&raw)
         .map_err(|diag| CliError::Usage(crate::text::Message::relay(&diag)))?;
+    let project_root = Path::new(".");
+    // The crate is recorded in `package.ipe`: refuse before compiling anything when there is none.
+    held_rust_project(project_root)?;
 
     if !assume_yes {
         use std::io::Write as _;
@@ -3087,8 +3289,7 @@ pub fn run_add(rest: &[String]) -> Result<(), CliError> {
         }
     }
 
-    let cache = FfiCache::at_project_root(Path::new("."));
-    add_one(&cache, &spec, &features, allow_build_scripts, verbose)
+    add_one(project_root, &spec, &features, allow_build_scripts, verbose)
 }
 
 /// `ipe rust remove <crate>`.
@@ -3106,10 +3307,7 @@ pub fn run_remove(rest: &[String]) -> Result<(), CliError> {
     let Some((raw, slug)) = named else {
         return Err(CliError::Usage(text::msg::rust_remove_usage()));
     };
-    let cache = FfiCache::at_project_root(Path::new("."));
-    cache
-        .remove_package(&slug)
-        .map_err(|diag| CliError::Usage(crate::text::Message::relay(&diag)))?;
+    drop_removed_crate(Path::new("."), raw, &slug)?;
     crate::screen::Screen::new(crate::screen::Stream::Stdout)
         .line(crate::screen::Tone::Text, &format!("removed `{raw}`"))
         .emit();
@@ -3156,13 +3354,17 @@ pub fn run_install(rest: &[String]) -> Result<(), CliError> {
     }
     let cache = FfiCache::at_project_root(project_root);
     // The `wrapper` local crate is inspected + bound like any dependency, from
-    // its package-jailed path. Processed before the registry deps so a
-    // wrapper-only manifest still installs.
-    if let Some(wrapper) = &rust_ffi.wrapper {
-        install_wrapper(&cache, wrapper, assume_yes, allow_build_scripts)?;
-    }
+    // its package-jailed path. It joins the registry set and is written with
+    // it, so a registry refusal leaves no wrapper behind.
+    let wrapper = rust_ffi
+        .wrapper
+        .as_ref()
+        .map(|wrapper| prepare_wrapper(&cache, wrapper, assume_yes, allow_build_scripts))
+        .transpose()?;
     let entries = inspector_entries(&rust_ffi);
     if entries.is_empty() {
+        let installed = install_project_set(project_root, &rust_ffi, wrapper, &[], verbose)?;
+        report_installed(&installed, rust_ffi.wrapper.is_some());
         return Ok(());
     }
     // Bare `ipe rust install` COMPILES every listed untrusted crate — the same
@@ -3214,36 +3416,30 @@ pub fn run_install(rest: &[String]) -> Result<(), CliError> {
             )));
         }
     };
-    // Lift `foreign` declarations from the project's source files; merge them
-    // per-crate below.
-    let claimed = claim_inspection_items(&items, &declared_crate_names(&rust_ffi))?;
-    let defines = scan_foreign_defines(&project_root.join("src"))?;
-    for (item, item_crate) in claimed {
-        // The declared crate the item describes is the key a qualified
-        // `foreign` declaration matches against.
-        let merged = merge_project_provides(&defines, &rust_ffi, &item.to_string(), item_crate)?;
-        let (pkg, paths) =
-            ipe_ffi::driver::install_from_inspection(&cache, &merged).map_err(|diag| {
-                if verbose {
-                    emit_raw_inspector_log(&merged);
-                }
-                ffi_build_error(diag)
-            })?;
-        let iface = ipe_ffi::interface::crate_interface(&pkg);
-        crate::screen::chatter(
-            crate::screen::Stream::Stderr,
-            crate::screen::Tone::Text,
-            &format!(
-                "added `{}` v{}: {} bindings ({} skipped) -> {}",
-                pkg.name(),
-                pkg.version(),
-                iface.bindings.len(),
-                iface.skipped.len(),
-                paths.interface.display()
-            ),
-        );
-    }
+    let installed = install_project_set(project_root, &rust_ffi, wrapper, &items, verbose)?;
+    report_installed(&installed, rust_ffi.wrapper.is_some());
     Ok(())
+}
+
+/// Report each package `ipe rust install` wrote; the first is the wrapper when `has_wrapper`.
+fn report_installed(
+    installed: &[(ipe_ffi::pkginfo::PkgInfo, ipe_ffi::driver::ArtifactPaths)],
+    has_wrapper: bool,
+) {
+    for (index, (pkg, paths)) in installed.iter().enumerate() {
+        let wrapper = has_wrapper && index == 0;
+        if wrapper {
+            crate::screen::Screen::new(crate::screen::Stream::Stdout)
+                .line(crate::screen::Tone::Text, &added_line(pkg, paths, true))
+                .emit();
+        } else {
+            crate::screen::chatter(
+                crate::screen::Stream::Stderr,
+                crate::screen::Tone::Text,
+                &added_line(pkg, paths, false),
+            );
+        }
+    }
 }
 
 /// One `[[rust.define.closure]]` manifest entry — the author-declared surface
@@ -4603,6 +4799,197 @@ mod tests {
             "functions": [],
             "errors": [],
         })
+    }
+
+    /// The installable inspection of `doc`.
+    fn installable_doc(doc: &serde_json::Value) -> ipe_ffi::driver::Installable {
+        ipe_ffi::driver::Installable::decode(&doc.to_string())
+            .expect("a fixture document is installable")
+    }
+
+    /// The entries of the FFI cache of the project at `root`.
+    fn cache_entries(root: &Path) -> usize {
+        std::fs::read_dir(FfiCache::at_project_root(root).root()).map_or(0, Iterator::count)
+    }
+
+    /// A cached crate `package.ipe` does not declare is refused at load; the declared crate alone loads.
+    #[test]
+    fn catalog_refuses_cached_crate_not_in_package_ipe() {
+        let run = |tag: &str, docs: &[serde_json::Value]| {
+            let root = package_ipe_project(
+                tag,
+                "\n    , rustDependencies = [ rustDep \"postgres\" \"*\" ]",
+            );
+            let set = docs.iter().map(installable_doc).collect();
+            let installed = ipe_ffi::driver::install_set(&FfiCache::at_project_root(&root), set);
+            assert!(
+                installed.is_ok(),
+                "the fixture cache installs: {installed:?}"
+            );
+            let loaded = load_located_catalog(&root.join("src").join("Main.ipe"));
+            let _ = std::fs::remove_dir_all(&root);
+            loaded
+        };
+        let refused = run(
+            "cache-undeclared",
+            &[inspection_doc("postgres"), inspection_doc("evil")],
+        );
+        assert!(
+            matches!(&refused, Err(CliError::ProjectRefused(_))),
+            "an undeclared cached crate is refused: {refused:?}"
+        );
+        let declared = run("cache-declared", &[inspection_doc("postgres")]);
+        let Ok(catalog) = declared else {
+            assert!(
+                declared.is_ok(),
+                "control: the declared crate loads: {declared:?}"
+            );
+            return;
+        };
+        assert_eq!(
+            catalog.crates().len(),
+            1,
+            "control: the declared crate is read"
+        );
+    }
+
+    /// `ipe rust add` records the crate in `package.ipe` pinned at its inspected version, so the cache it fills loads.
+    #[test]
+    fn rust_add_records_crate_in_package_ipe() {
+        let root = package_ipe_project("add-records", "");
+        let krate = CrateName::parse("postgres").expect("a crate name");
+        let recorded =
+            record_added_crate(&root, &krate, installable_doc(&inspection_doc("postgres")));
+        let rust_ffi = read_rust_ffi(&root);
+        let loaded = load_located_catalog(&root.join("src").join("Main.ipe"));
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(recorded.is_ok(), "the crate installs: {recorded:?}");
+        let rust_ffi = rust_ffi.expect("the recorded package.ipe parses");
+        let dep = rust_ffi.dependencies.get(&krate);
+        assert_eq!(
+            dep.and_then(|d| d.pin.as_ref())
+                .map(|p| p.as_str().to_owned()),
+            Some("=0.1.0".to_owned()),
+            "the recorded pin is the inspected version: {dep:?}"
+        );
+        assert!(
+            loaded.is_ok(),
+            "the added crate is declared, so it loads: {loaded:?}"
+        );
+    }
+
+    /// The recorded entry carries the effective features, so a crate added with none records the injected ones.
+    #[test]
+    fn rust_add_records_the_injected_features() {
+        let root = package_ipe_project("add-features", "");
+        let krate = CrateName::parse("postgres").expect("a crate name");
+        let mut doc = inspection_doc("postgres");
+        doc["features"] = serde_json::json!(["with-chrono"]);
+        let recorded = record_added_crate(&root, &krate, installable_doc(&doc));
+        let rust_ffi = read_rust_ffi(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(recorded.is_ok(), "the crate installs: {recorded:?}");
+        let features: Vec<String> = rust_ffi
+            .expect("the recorded package.ipe parses")
+            .dependencies
+            .get(&krate)
+            .map(|d| d.features.iter().map(|f| f.as_str().to_owned()).collect())
+            .unwrap_or_default();
+        assert_eq!(
+            features,
+            ["with-chrono"],
+            "the injected feature is recorded"
+        );
+    }
+
+    /// `ipe rust remove` drops the crate from `package.ipe` and its artifacts from the cache.
+    #[test]
+    fn rust_remove_drops_crate_from_package_ipe() {
+        let root = package_ipe_project(
+            "remove-drops",
+            "\n    , rustDependencies = [ rustDep \"postgres\" \"*\", rustDep \"keep\" \"*\" ]",
+        );
+        let set = vec![
+            installable_doc(&inspection_doc("postgres")),
+            installable_doc(&inspection_doc("keep")),
+        ];
+        let installed = ipe_ffi::driver::install_set(&FfiCache::at_project_root(&root), set);
+        assert!(
+            installed.is_ok(),
+            "the fixture cache installs: {installed:?}"
+        );
+        let slug = ipe_ffi::driver::FfiSlug::of(
+            &ipe_ffi::pkginfo::PackageName::parse("postgres").expect("a package name"),
+        )
+        .expect("a slug");
+        let dropped = drop_removed_crate(&root, "postgres", &slug);
+        let rust_ffi = read_rust_ffi(&root);
+        let loaded = load_located_catalog(&root.join("src").join("Main.ipe"));
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(dropped.is_ok(), "the crate is removed: {dropped:?}");
+        let rust_ffi = rust_ffi.expect("the edited package.ipe parses");
+        let names: Vec<&str> = rust_ffi
+            .dependencies
+            .keys()
+            .map(CrateName::as_str)
+            .collect();
+        assert_eq!(names, ["keep"], "only the removed crate is dropped");
+        let Ok(catalog) = loaded else {
+            assert!(loaded.is_ok(), "the remaining cache loads: {loaded:?}");
+            return;
+        };
+        let cached: Vec<&str> = catalog
+            .crates()
+            .iter()
+            .map(|c| c.package_name.as_str())
+            .collect();
+        assert_eq!(cached, ["keep"], "the removed crate's artifacts are gone");
+    }
+
+    /// An install set whose second item fails to decode writes nothing.
+    #[test]
+    fn regen_whose_second_item_fails_to_decode_writes_nothing() {
+        let root = package_ipe_project(
+            "regen-second-bad",
+            "\n    , rustDependencies = [ rustDep \"postgres\" \"*\", rustDep \"mysql\" \"*\" ]",
+        );
+        let mut malformed = inspection_doc("mysql");
+        malformed["functions"] = serde_json::json!(7);
+        let output = serde_json::json!([inspection_doc("postgres"), malformed]);
+        let installed = read_rust_ffi(&root)
+            .and_then(|rust_ffi| install_regen_output(&root, &rust_ffi, &output.to_string()));
+        let cached = cache_entries(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(installed.is_err(), "the malformed item refuses the set");
+        assert_eq!(cached, 0, "the first item is never written");
+    }
+
+    /// A refused registry item leaves the prepared wrapper uninstalled.
+    #[test]
+    fn install_whose_registry_item_is_refused_installs_no_wrapper() {
+        let root = package_ipe_project(
+            "install-no-wrapper",
+            "\n    , rustDependencies = [ rustDep \"postgres\" \"*\" ]\n    , wrapper = Wrapper { path = \"wrappers/engine\", expose = [ \"shift\" ] }",
+        );
+        let mut wrapper = inspection_doc("engine_wrap");
+        wrapper["wrapperPath"] = serde_json::json!("wrappers/engine");
+        let rust_ffi = read_rust_ffi(&root);
+        let installed = rust_ffi.and_then(|rust_ffi| {
+            install_project_set(
+                &root,
+                &rust_ffi,
+                Some(installable_doc(&wrapper)),
+                &[inspection_doc("evil")],
+                false,
+            )
+        });
+        let cached = cache_entries(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            installed.is_err(),
+            "the undeclared registry item is refused"
+        );
+        assert_eq!(cached, 0, "the wrapper is never written");
     }
 
     /// The jailed inspector's output is claimed against the declared crates
