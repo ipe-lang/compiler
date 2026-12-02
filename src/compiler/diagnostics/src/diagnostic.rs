@@ -1999,6 +1999,13 @@ pub enum Feature {
     /// `Arc<dyn Fn>`), so the two cannot meet in one runtime state type.
     /// [IPE-L0114]
     TaskLoopFunctionState,
+    /// A function decoded by a `Decoder` leaves the decoder: a decode run's
+    /// result, a mapping callback's parameter or result, a collection or
+    /// `Maybe` decoder's element, or a pipeline field's value. A decoded
+    /// function is carried as a curried chain called once per decode, which
+    /// only a decode pipeline (`Json.Decode.Pipeline.required`,
+    /// `Db.Decode.required`) consumes. [IPE-L0114]
+    DecoderFunctionPayload,
 }
 }
 
@@ -3632,7 +3639,9 @@ const fn feature_code(f: Feature) -> Code {
         Feature::AliasOverRefutablePayload => IPE_L0128,
         Feature::WasmRoutedApp => IPE_L0129,
         Feature::CtorAsFunction => IPE_L0113,
-        Feature::CtorPayloadFunction | Feature::TaskLoopFunctionState => IPE_L0114,
+        Feature::CtorPayloadFunction
+        | Feature::TaskLoopFunctionState
+        | Feature::DecoderFunctionPayload => IPE_L0114,
         Feature::TuplePatternMatch => IPE_L0115,
         Feature::NestedCtorDiscrimination => IPE_L0116,
         Feature::FloatKeyedCollection => IPE_L0117,

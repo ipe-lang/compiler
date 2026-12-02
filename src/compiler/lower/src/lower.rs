@@ -512,6 +512,314 @@ fn scheme_var_instance<'t>(
     }
 }
 
+/// Where a type variable occurs relative to the decoders of a signature.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DecoderSlot {
+    /// A position a decoder's decoded value fills: a `Decoder` payload, or
+    /// the final result of a function that is one.
+    Payload,
+    /// Any other position: a function's parameter, a collection element, a
+    /// run's result, a pipeline field's value.
+    Outside,
+}
+
+/// How a kernel reference that may move a function into a decoder is used.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DecoderEntry {
+    /// The callee of a call, where a saturated `succeed` is converted onto the chain by its intercept.
+    SaturatedSucceed,
+    /// A reference named as a value, where no call converts its argument.
+    Value,
+}
+
+/// Whether `kernel` is one of the three `succeed` decoder kernels.
+const fn is_decoder_succeed(kernel: KernelFn) -> bool {
+    matches!(
+        kernel,
+        KernelFn::JsonDecSucceed | KernelFn::DbDecSucceed | KernelFn::ConfigSucceed
+    )
+}
+
+/// The scheme variables of `shape` that a decoder's decoded value leaves the decoder through.
+///
+/// A variable is released when it occurs both as a decoder payload
+/// ([`DecoderSlot::Payload`]) and at any other position, so a value of it
+/// crosses between the curried `FnOnce` chain a decoder carries a function
+/// on ([`IrType::decoder`]) and a position that carries a function on
+/// another carrier. The walk is bounded by the `'static` shape's depth.
+fn decoder_released_scheme_vars(shape: &ipe_kernels::TyShape) -> BTreeSet<u8> {
+    use ipe_kernels::TyShape;
+    fn walk(shape: &TyShape, slot: DecoderSlot, seen: &mut BTreeSet<(u8, bool)>) {
+        match shape {
+            TyShape::Var(v) => {
+                seen.insert((*v, slot == DecoderSlot::Payload));
+            }
+            TyShape::Con(ipe_kernels::BuiltinTag::Decoder, items) => {
+                for item in *items {
+                    walk(item, DecoderSlot::Payload, seen);
+                }
+            }
+            TyShape::Fun(arg, res) => {
+                walk(arg, DecoderSlot::Outside, seen);
+                walk(res, slot, seen);
+            }
+            TyShape::Con(_, items) | TyShape::Tuple(items) => {
+                for item in *items {
+                    walk(item, DecoderSlot::Outside, seen);
+                }
+            }
+            TyShape::Record { fields, .. } => {
+                for (_, field) in *fields {
+                    walk(field, DecoderSlot::Outside, seen);
+                }
+            }
+            TyShape::Unit => {}
+        }
+    }
+    let mut seen = BTreeSet::new();
+    walk(shape, DecoderSlot::Outside, &mut seen);
+    seen.iter()
+        .filter(|(v, payload)| *payload && seen.contains(&(*v, false)))
+        .map(|(v, _)| *v)
+        .collect()
+}
+
+/// The generics of a lowered signature that a decoder's decoded value leaves the decoder through.
+///
+/// The [`decoder_released_scheme_vars`] rule over the lowered parameter and
+/// result types `sig`: a generic is released when it occurs both as a
+/// `Decoder` payload (or the final result of a function payload's chain) and
+/// at any other position.
+fn decoder_released_generics<'s>(sig: impl IntoIterator<Item = &'s IrType>) -> BTreeSet<Symbol> {
+    fn walk(ty: &IrType, slot: DecoderSlot, seen: &mut BTreeSet<(Symbol, bool)>) {
+        match ty {
+            IrType::Generic(g) | IrType::RowGeneric(g) => {
+                seen.insert((*g, slot == DecoderSlot::Payload));
+            }
+            IrType::Decoder(inner) => walk(inner, DecoderSlot::Payload, seen),
+            IrType::Fun(params, ret)
+            | IrType::SharedFun(params, ret)
+            | IrType::FnOnceChain(params, ret) => {
+                for param in params {
+                    walk(param, DecoderSlot::Outside, seen);
+                }
+                walk(ret, slot, seen);
+            }
+            IrType::Record(fields) => {
+                for field in fields.values() {
+                    walk(field, DecoderSlot::Outside, seen);
+                }
+            }
+            other => {
+                if let Some(children) = ipe_ir::paired_children(other, other) {
+                    for (child, _) in children {
+                        walk(child, DecoderSlot::Outside, seen);
+                    }
+                }
+            }
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for ty in sig {
+        walk(ty, DecoderSlot::Outside, &mut seen);
+    }
+    seen.iter()
+        .filter(|(g, payload)| *payload && seen.contains(&(*g, false)))
+        .map(|(g, _)| *g)
+        .collect()
+}
+
+/// Collect into `out` every part of `site` the generic `target` of `sig` is instantiated with.
+///
+/// Walks `sig` alongside `site` through the shapes they share: the three
+/// function carriers pair with one another, every other shape through
+/// [`ipe_ir::paired_children`]. `false` when `target` sits under a `sig`
+/// shape `site` does not share.
+fn generic_instances<'s>(
+    sig: &'s IrType,
+    target: Symbol,
+    site: &'s IrType,
+    out: &mut Vec<&'s IrType>,
+) -> bool {
+    if !ir_type_mentions_generic(sig, target) {
+        return true;
+    }
+    if matches!(sig, IrType::Generic(_) | IrType::RowGeneric(_)) {
+        out.push(site);
+        return true;
+    }
+    match (sig, site) {
+        (IrType::Record(a), IrType::Record(b)) => a.iter().all(|(field, ca)| {
+            b.get(field)
+                .is_some_and(|cb| generic_instances(ca, target, cb, out))
+        }),
+        (
+            IrType::Fun(pa, ra) | IrType::SharedFun(pa, ra) | IrType::FnOnceChain(pa, ra),
+            IrType::Fun(pb, rb) | IrType::SharedFun(pb, rb) | IrType::FnOnceChain(pb, rb),
+        ) => {
+            pa.len() == pb.len()
+                && pa
+                    .iter()
+                    .zip(pb)
+                    .all(|(ca, cb)| generic_instances(ca, target, cb, out))
+                && generic_instances(ra, target, rb, out)
+        }
+        _ => ipe_ir::paired_children(sig, site)
+            .is_some_and(|mut pairs| pairs.all(|(ca, cb)| generic_instances(ca, target, cb, out))),
+    }
+}
+
+/// The type parameters of `defs`, as `(home, enum, position)`, whose argument a decoder's payload holds.
+///
+/// A parameter is held when a field names it under a `Decoder`, or as an
+/// argument of a program enum at a held position. An application of a held
+/// position to a function type would spell the decoder's payload on the
+/// `Arc` carrier every enum argument takes
+/// ([`normalize_enum_payload_fun_carrier`]), while every decoder value carries
+/// its function on the `FnOnce` chain ([`IrType::decoder`]).
+///
+/// A fixpoint over the declarations: each round marks at least one new
+/// parameter or stops, so it runs at most once per declared parameter.
+fn decoder_held_enum_params<'d>(
+    defs: impl IntoIterator<Item = &'d EnumDef>,
+) -> BTreeSet<(ModPath, Symbol, usize)> {
+    fn walk(
+        ty: &IrType,
+        under: bool,
+        def: &EnumDef,
+        held: &BTreeSet<(ModPath, Symbol, usize)>,
+        out: &mut BTreeSet<(ModPath, Symbol, usize)>,
+    ) {
+        match ty {
+            IrType::Generic(g) | IrType::RowGeneric(g) => {
+                if under && let Some(position) = def.type_params.iter().position(|p| p == g) {
+                    out.insert((def.home.clone(), def.name, position));
+                }
+            }
+            IrType::Decoder(inner) => walk(inner, true, def, held, out),
+            IrType::Enum { home, name, args } => {
+                for (position, arg) in args.iter().enumerate() {
+                    let arg_held = under || held.contains(&(home.clone(), *name, position));
+                    walk(arg, arg_held, def, held, out);
+                }
+            }
+            IrType::Record(fields) => {
+                for field in fields.values() {
+                    walk(field, under, def, held, out);
+                }
+            }
+            other => {
+                if let Some(children) = ipe_ir::paired_children(other, other) {
+                    for (child, _) in children {
+                        walk(child, under, def, held, out);
+                    }
+                }
+            }
+        }
+    }
+    let defs: Vec<&EnumDef> = defs.into_iter().collect();
+    let rounds = defs.iter().map(|d| d.type_params.len()).sum::<usize>();
+    let mut held = BTreeSet::new();
+    for _ in 0..=rounds {
+        let mut next = held.clone();
+        for def in &defs {
+            for field in def.variants.iter().flat_map(|v| v.fields.iter()) {
+                walk(field, false, def, &held, &mut next);
+            }
+        }
+        if next.len() == held.len() {
+            break;
+        }
+        held = next;
+    }
+    held
+}
+
+/// Whether a value of `ty` holds a function on any carrier.
+fn ir_type_holds_function(ty: &IrType) -> bool {
+    match ty {
+        IrType::Fun(..) | IrType::SharedFun(..) | IrType::FnOnceChain(..) => true,
+        IrType::Record(fields) => fields.values().any(ir_type_holds_function),
+        other => ipe_ir::paired_children(other, other)
+            .is_some_and(|mut children| children.any(|(child, _)| ir_type_holds_function(child))),
+    }
+}
+
+/// Refuse a reference to a user function that takes a decoded function out of a decoder (IPE-L0114).
+///
+/// A generic [`decoder_released_generics`] names is instantiated at the
+/// reference by reading each lowered slot of the reference's solved type
+/// against the callee's signature ([`generic_instances`]); an instance that
+/// is a function would cross from the decoder's `FnOnce` chain to another
+/// carrier. Fail-closed: a released generic with no readable instance is
+/// refused too, and an instance naming no lowered callee is a compiler bug.
+///
+/// Runs before [`instance_bounds::check_user_instances`], whose `Clone`
+/// demand on every generic would otherwise refuse the same reference with the
+/// less specific IPE-L0164.
+fn reject_user_decoder_function_release(
+    funcs: &[Func],
+    instances: &std::collections::HashMap<FuncId, Vec<CalleeInstance>>,
+) -> Result<(), (FuncId, Diagnostic)> {
+    let by_id: std::collections::HashMap<FuncId, &Func> = funcs.iter().map(|f| (f.id, f)).collect();
+    for caller in funcs {
+        let Some(refs) = instances.get(&caller.id) else {
+            continue;
+        };
+        for instance in refs {
+            let Some(callee) = by_id.get(&instance.callee) else {
+                return Err((
+                    caller.id,
+                    bug(
+                        "ipe_lower::reject_user_decoder_function_release",
+                        "a callee instance names no lowered function",
+                    ),
+                ));
+            };
+            let released =
+                decoder_released_generics(callee.params.iter().map(|p| &p.ty).chain([&callee.ret]));
+            if released.is_empty() {
+                continue;
+            }
+            let slots: Vec<(&IrType, Option<&SiteSlot>)> = callee
+                .params
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (&p.ty, instance.params.get(i)))
+                .chain(std::iter::once((
+                    &callee.ret,
+                    instance.tails.get(callee.params.len()),
+                )))
+                .collect();
+            for target in released {
+                let mut found: Vec<&IrType> = Vec::new();
+                for (sig, site) in &slots {
+                    if let Some(SiteSlot::Lowered(site) | SiteSlot::Unlowered(_, Some(site))) = site
+                    {
+                        let mut here = Vec::new();
+                        if generic_instances(sig, target, site, &mut here) {
+                            found.extend(here);
+                        }
+                    }
+                }
+                let releases_fn = found.iter().any(|ty| {
+                    matches!(
+                        ty,
+                        IrType::Fun(..) | IrType::SharedFun(..) | IrType::FnOnceChain(..)
+                    )
+                });
+                if found.is_empty() || releases_fn {
+                    return Err((
+                        caller.id,
+                        unsupported(instance.span, Feature::DecoderFunctionPayload),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The `Maybe a` type carries exactly one argument; an arity-1 guard cleared it,
 /// so a missing first argument here is an unreachable internal invariant.
 fn maybe_arg_bug() -> Diagnostic {
@@ -7932,19 +8240,21 @@ impl FnCarrier {
             CarrierShape::Fn(FnCarrierKind::Shared, params, ret) => {
                 Some(Self::Shared(params.to_vec(), ret.clone()))
             }
-            CarrierShape::Fn(FnCarrierKind::Direct, ..) => Some(Self::Direct),
+            CarrierShape::Fn(FnCarrierKind::Direct | FnCarrierKind::Once, ..) => Some(Self::Direct),
             CarrierShape::Branchable(_) | CarrierShape::Fixed => None,
         }
     }
 }
 
-/// Which of the two function carriers a function type is emitted on.
+/// Which of the three function carriers a function type is emitted on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FnCarrierKind {
-    /// A `Box`/`impl Fn` closure ([`IrType::Fun`], [`IrType::FnOnceChain`]).
+    /// A `Box`/`impl Fn` closure ([`IrType::Fun`]).
     Direct,
     /// An `Arc<dyn Fn>` value ([`IrType::SharedFun`]).
     Shared,
+    /// A decoder's curried `FnOnce` chain ([`IrType::FnOnceChain`]), called once per decode.
+    Once,
 }
 
 /// What a lowered type says about the function carriers a value of it decides.
@@ -7953,7 +8263,9 @@ enum CarrierShape<'a> {
     Fn(FnCarrierKind, &'a [IrType], &'a IrType),
     /// A `Maybe`/`Result`, whose payloads are on the carrier of the value built into them.
     Branchable(Vec<&'a IrType>),
-    /// Any other type: a leaf, or a storage container on `Arc` in every value alike.
+    /// Any other type: a leaf, a storage container on `Arc` in every value
+    /// alike, or a `Decoder`, whose function payload is on the `FnOnce` chain
+    /// in every value alike ([`IrType::decoder`]).
     Fixed,
 }
 
@@ -7965,10 +8277,9 @@ enum CarrierShape<'a> {
 #[allow(clippy::too_many_lines)] // one exhaustive `IrType` match
 fn carrier_shape(ty: &IrType) -> CarrierShape<'_> {
     match ty {
-        IrType::Fun(params, ret) | IrType::FnOnceChain(params, ret) => {
-            CarrierShape::Fn(FnCarrierKind::Direct, params, ret)
-        }
+        IrType::Fun(params, ret) => CarrierShape::Fn(FnCarrierKind::Direct, params, ret),
         IrType::SharedFun(params, ret) => CarrierShape::Fn(FnCarrierKind::Shared, params, ret),
+        IrType::FnOnceChain(params, ret) => CarrierShape::Fn(FnCarrierKind::Once, params, ret),
         IrType::Maybe(item) => CarrierShape::Branchable(vec![item.as_ref()]),
         IrType::Result(err, ok) => CarrierShape::Branchable(vec![err.as_ref(), ok.as_ref()]),
         IrType::Task(_)
@@ -8068,24 +8379,48 @@ enum CarrierDiff<'a> {
     ToShared(&'a [IrType], &'a IrType),
     /// The carriers differ under a `Maybe`/`Result` payload, where no conversion reaches.
     Nested,
+    /// A decoder's `FnOnce` chain meets another carrier, at the top or under a
+    /// payload: a decoded function leaving its decoder, or a function entering
+    /// one anywhere but a saturated `succeed` (whose intercept is the one
+    /// `curryN` conversion onto the chain).
+    Released,
+}
+
+impl CarrierDiff<'_> {
+    /// The refusal of a carrier mismatch no conversion reconciles.
+    const fn refusal(&self) -> Feature {
+        match self {
+            Self::Released => Feature::DecoderFunctionPayload,
+            Self::Same | Self::ToDirect(..) | Self::ToShared(..) | Self::Nested => {
+                Feature::FnCarrierConflict
+            }
+        }
+    }
 }
 
 /// The conversion a value of type `from` needs to fill a position of type `to`.
 ///
 /// Only the carriers a value decides are compared: a top-level function, and
 /// a `Maybe`/`Result` payload. A storage container is on `Arc` in every value
-/// alike, and a pair of different shapes is no carrier question.
+/// alike, a `Decoder` payload is on the `FnOnce` chain in every value alike,
+/// and a pair of different shapes is no carrier question. Any mismatch with
+/// the `FnOnce` chain is [`CarrierDiff::Released`].
 fn carrier_diff<'a>(from: &IrType, to: &'a IrType) -> CarrierDiff<'a> {
     match (carrier_shape(from), carrier_shape(to)) {
         (CarrierShape::Fn(from_kind, ..), CarrierShape::Fn(to_kind, params, ret)) => {
             match (from_kind, to_kind) {
                 (FnCarrierKind::Direct, FnCarrierKind::Direct)
-                | (FnCarrierKind::Shared, FnCarrierKind::Shared) => CarrierDiff::Same,
+                | (FnCarrierKind::Shared, FnCarrierKind::Shared)
+                | (FnCarrierKind::Once, FnCarrierKind::Once) => CarrierDiff::Same,
                 (FnCarrierKind::Shared, FnCarrierKind::Direct) => {
                     CarrierDiff::ToDirect(params, ret)
                 }
                 (FnCarrierKind::Direct, FnCarrierKind::Shared) => {
                     CarrierDiff::ToShared(params, ret)
+                }
+                (FnCarrierKind::Once, FnCarrierKind::Direct | FnCarrierKind::Shared)
+                | (FnCarrierKind::Direct | FnCarrierKind::Shared, FnCarrierKind::Once) => {
+                    CarrierDiff::Released
                 }
             }
         }
@@ -8093,11 +8428,17 @@ fn carrier_diff<'a>(from: &IrType, to: &'a IrType) -> CarrierDiff<'a> {
             if std::mem::discriminant(from) == std::mem::discriminant(to)
                 && from_items.len() == to_items.len() =>
         {
-            if from_items
+            let diffs: Vec<CarrierDiff<'_>> = from_items
                 .iter()
                 .zip(&to_items)
-                .all(|(f, t)| matches!(carrier_diff(f, t), CarrierDiff::Same))
+                .map(|(f, t)| carrier_diff(f, t))
+                .collect();
+            if diffs
+                .iter()
+                .any(|diff| matches!(diff, CarrierDiff::Released))
             {
+                CarrierDiff::Released
+            } else if diffs.iter().all(|diff| matches!(diff, CarrierDiff::Same)) {
                 CarrierDiff::Same
             } else {
                 CarrierDiff::Nested
@@ -8244,15 +8585,15 @@ enum JoinCarrier {
     Agreed(Option<IrType>),
     /// Every emitted branch converts to this type.
     Converted(IrType),
-    /// The branches disagree where no conversion reaches; the join is refused.
-    Conflict,
+    /// The branches disagree where no conversion reaches; the join is refused with this feature.
+    Conflict(Feature),
 }
 
 impl JoinCarrier {
-    /// Refuse a [`Self::Conflict`] with IPE-L0107 [`Feature::FnCarrierConflict`] at the join's `span`.
+    /// Refuse a [`Self::Conflict`] with its feature at the join's `span`.
     const fn admit(&self, span: Span) -> DResult<()> {
         match self {
-            Self::Conflict => Err(unsupported(span, Feature::FnCarrierConflict)),
+            Self::Conflict(refusal) => Err(unsupported(span, *refusal)),
             Self::Agreed(_) | Self::Converted(_) => Ok(()),
         }
     }
@@ -8638,8 +8979,15 @@ fn direct_carriers(ty: &IrType) -> IrType {
 }
 
 /// The arguments of a kernel call bind one scheme variable to function carriers no conversion reconciles.
+///
+/// Carries the refusal of the mismatch ([`CarrierDiff::refusal`]).
 #[derive(Debug, PartialEq, Eq)]
-struct CarrierConflict;
+struct CarrierConflict(Feature);
+
+/// The [`CarrierConflict`] between two bindings of one scheme variable.
+fn carrier_conflict(a: &IrType, b: &IrType) -> CarrierConflict {
+    CarrierConflict(carrier_diff(a, b).refusal())
+}
 
 /// The carrier each scheme variable of one kernel call takes, read by its prediction and its lowering alike.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -8759,17 +9107,19 @@ fn planned_target(
     let mut nested = of_var.iter().filter(|binding| !binding.bare);
     let first_nested = nested.next();
     if let Some(first) = first_nested
-        && nested.any(|binding| !carriers_agree(&binding.ty, &first.ty))
+        && let Some(other) = nested.find(|binding| !carriers_agree(&binding.ty, &first.ty))
     {
-        return Err(CarrierConflict);
+        return Err(carrier_conflict(&other.ty, &first.ty));
     }
     if opaque {
         let Some(seed) = first_nested.or_else(|| of_var.first()) else {
             return Ok(None);
         };
         let target = direct_carriers(&seed.ty);
-        if first_nested.is_some_and(|binding| !carriers_agree(&binding.ty, &target)) {
-            return Err(CarrierConflict);
+        if let Some(binding) = first_nested
+            && !carriers_agree(&binding.ty, &target)
+        {
+            return Err(carrier_conflict(&binding.ty, &target));
         }
         return Ok(Some(target));
     }
@@ -12464,6 +12814,10 @@ pub struct Lowerer<'a> {
     /// parameter is erased from the declaration and from every application,
     /// so no emitted enum declares a parameter rustc refuses (E0392).
     enum_param_use: ipe_ir::EnumParamUse,
+    /// The enum type parameters a decoder payload holds
+    /// ([`decoder_held_enum_params`]), filled with [`Self::enum_param_use`]:
+    /// an application of one to a function is refused (IPE-L0114).
+    decoder_held_params: BTreeSet<(ModPath, Symbol, usize)>,
     /// The constructors of those transparent unions, keyed `(home, ctor)` —
     /// the one `Rust.*` constructor set a user program may legitimately
     /// construct and match.
@@ -14930,6 +15284,7 @@ impl<'a> Lowerer<'a> {
             enum_payloads: EnumPayloadTable::new(),
             enum_derivable: BTreeMap::new(),
             enum_param_use: ipe_ir::EnumParamUse::default(),
+            decoder_held_params: BTreeSet::new(),
             transparent_ffi_ctors,
             eta_params,
             eta_base: Cell::new(0),
@@ -15177,9 +15532,7 @@ impl<'a> Lowerer<'a> {
                 }
                 Ok(IrType::Fun(out, Box::new(Self::map_ir_generics(*ret, f)?)))
             }
-            IrType::Decoder(inner) => {
-                Ok(IrType::Decoder(Box::new(Self::map_ir_generics(*inner, f)?)))
-            }
+            IrType::Decoder(inner) => Ok(IrType::decoder(Self::map_ir_generics(*inner, f)?)),
             IrType::Cmd(inner) => Ok(IrType::Cmd(Box::new(Self::map_ir_generics(*inner, f)?))),
             IrType::Sub(inner) => Ok(IrType::Sub(Box::new(Self::map_ir_generics(*inner, f)?))),
             IrType::Enum { home, name, args } => {
@@ -17392,6 +17745,15 @@ impl<'a> Lowerer<'a> {
             types_ir.push(TypeDef::Enum(def));
         }
         let prelude_enums = self.synthetic_prelude_enums();
+        self.decoder_held_params = decoder_held_enum_params(
+            types_ir
+                .iter()
+                .map(|td| {
+                    let TypeDef::Enum(def) = td;
+                    def
+                })
+                .chain(prelude_enums.iter()),
+        );
         // A parameter no field uses, directly or through a used parameter of
         // another enum, carries nothing: erase it from every declaration here
         // and, through `enum_param_use`, from every application lowered after.
@@ -17509,7 +17871,10 @@ impl<'a> Lowerer<'a> {
         propagate_call_site_bounds(&mut funcs, &callee_instances);
         // Every reference instantiates its callee's generics with types that
         // meet their finalized bounds, or is refused (IPE-L0164).
-        instance_bounds::check_user_instances(&funcs, &callee_instances, self.clone_env())
+        reject_user_decoder_function_release(&funcs, &callee_instances)
+            .and_then(|()| {
+                instance_bounds::check_user_instances(&funcs, &callee_instances, self.clone_env())
+            })
             .map_err(|(id, d)| {
                 let home = usize::try_from(id.as_raw())
                     .ok()
@@ -20197,6 +20562,29 @@ impl<'a> Lowerer<'a> {
         ))
     }
 
+    /// Refuse a function-holding argument `arg` at a decoder-held parameter of program union `(home, name)` (IPE-L0114).
+    ///
+    /// The argument would be stored on the `Arc` carrier while the decoder
+    /// field it fills carries the function on its `FnOnce` chain
+    /// ([`decoder_held_enum_params`]).
+    fn refuse_decoder_held_function(
+        &self,
+        home: &[Symbol],
+        name: Symbol,
+        position: usize,
+        arg: &IrType,
+        at: Span,
+    ) -> DResult<()> {
+        if ir_type_holds_function(arg)
+            && self
+                .decoder_held_params
+                .contains(&(ModPath(home.to_vec()), name, position))
+        {
+            return Err(unsupported(at, Feature::DecoderFunctionPayload));
+        }
+        Ok(())
+    }
+
     /// Lower an annotated program-union application to its `IrType::Enum`.
     fn program_enum_from_canon(
         &self,
@@ -20207,7 +20595,7 @@ impl<'a> Lowerer<'a> {
         at: Span,
     ) -> DResult<IrType> {
         let mut ir_args = Vec::with_capacity(args.len());
-        for a in self.emitted_type_args(home, name, args)? {
+        for (position, a) in self.emitted_type_args(home, name, args)? {
             // A type argument filling a generic payload slot that
             // instantiates to a function takes the same `Arc<dyn Fn>`
             // carrier the decl-side flip
@@ -20219,9 +20607,9 @@ impl<'a> Lowerer<'a> {
             // an `Arc`, an `Arc`-vs-`Box` E0308 (and the composite's
             // derived `Clone` fails on the non-`Clone` `Box`). The
             // flip is a no-op for every non-function argument.
-            ir_args.push(normalize_enum_payload_fun_carrier(
-                self.ir_type_from_canon(a, generics, at)?,
-            ));
+            let arg = self.ir_type_from_canon(a, generics, at)?;
+            self.refuse_decoder_held_function(home, name, position, &arg, at)?;
+            ir_args.push(normalize_enum_payload_fun_carrier(arg));
         }
         let home = ModPath(home.to_vec());
         Ok(IrType::Enum {
@@ -20232,7 +20620,8 @@ impl<'a> Lowerer<'a> {
     }
 
     /// The arguments of an application of program union `(home, name)` its
-    /// emitted enum keeps, in order: those [`Self::type_arg_fates`] keeps.
+    /// emitted enum keeps, in order: those [`Self::type_arg_fates`] keeps,
+    /// each with its source parameter position.
     ///
     /// # Errors
     ///
@@ -20242,11 +20631,12 @@ impl<'a> Lowerer<'a> {
         home: &[Symbol],
         name: Symbol,
         args: &'args [A],
-    ) -> DResult<impl Iterator<Item = &'args A>> {
+    ) -> DResult<impl Iterator<Item = (usize, &'args A)>> {
         Ok(self
             .fated_type_args(home, name, args)?
-            .filter(|(_, fate)| *fate == TypeArgFate::Kept)
-            .map(|(a, _)| a))
+            .enumerate()
+            .filter(|(_, (_, fate))| *fate == TypeArgFate::Kept)
+            .map(|(position, (a, _))| (position, a)))
     }
 
     /// Each argument of an application of program union `(home, name)`
@@ -20399,7 +20789,7 @@ impl<'a> Lowerer<'a> {
         //
         // The arguments the emitted enum keeps ([`Self::emitted_type_args`]).
         let mut ir_args = Vec::with_capacity(args.len());
-        for a in self.emitted_type_args(module, name, args)? {
+        for (position, a) in self.emitted_type_args(module, name, args)? {
             // A generic payload slot instantiated to a function takes
             // the `Arc<dyn Fn>` carrier, matching the decl-side flip
             // ([`normalize_enum_payload_fun_carrier`]) and the
@@ -20408,9 +20798,9 @@ impl<'a> Lowerer<'a> {
             // [`Self::ir_type_from_canon`]; both spellings of the enum
             // type argument must agree or the emitted slot is an
             // `Arc`-vs-`Box` E0308. A no-op for a non-function argument.
-            ir_args.push(normalize_enum_payload_fun_carrier(
-                self.ir_type_from_ty(a, span)?,
-            ));
+            let arg = self.ir_type_from_ty(a, span)?;
+            self.refuse_decoder_held_function(module, name, position, &arg, span)?;
+            ir_args.push(normalize_enum_payload_fun_carrier(arg));
         }
         Ok(IrType::Enum {
             home: ModPath(module.to_vec()),
@@ -20667,7 +21057,7 @@ impl<'a> Lowerer<'a> {
                         generics,
                         at,
                     )?;
-                    Ok(IrType::Decoder(Box::new(inner)))
+                    Ok(IrType::decoder(inner))
                 }
                 // `Db` — opaque connection pool handle.
                 "Db" => Ok(IrType::Db),
@@ -22758,7 +23148,7 @@ impl<'a> Lowerer<'a> {
                         })?,
                         span,
                     )?;
-                    Ok(IrType::Decoder(Box::new(inner)))
+                    Ok(IrType::decoder(inner))
                 }
                 // `Db` — the opaque connection pool handle.
                 // Zero type arguments; maps to `ipe_runtime::Db`.
@@ -23470,7 +23860,7 @@ impl<'a> Lowerer<'a> {
                             })?,
                             span,
                         )?;
-                        Ok(IrType::Decoder(Box::new(inner)))
+                        Ok(IrType::decoder(inner))
                     }
                     // All other compound constructors (user enum types with
                     // type args, opaque types, etc.) delegate to the strict
@@ -23483,104 +23873,6 @@ impl<'a> Lowerer<'a> {
             // opaque types, etc.), delegate to the strict helper.
             _ => self.ir_type_from_ty(t, span),
         }
-    }
-
-    // (`f7_succeed_curried`): render the `next_decoder` argument type
-    /// (or the return type) of a `JsonDec.Pipeline` / `Db.Decode` curried-
-    /// combinator kernel (`JsonDecPRequired` / `JsonDecPOptional` /
-    /// `JsonDecPRequiredAt` / `DbDecRequired` / `DbDecOptional`) as
-    /// `Decoder<FnOnceChain>` instead of the flattened `Decoder<Fun>`
-    /// [`Self::ir_type_from_ty_json`] would produce.
-    ///
-    /// These five kernels' hand-written Rust signatures deliberately require
-    /// a curried chain of ONE-SHOT closures — `Box<dyn FnOnce(T) -> F>`,
-    /// where `F` may itself be another such box — matching exactly what the
-    /// `curryN` runtime helpers construct. The GENERIC `Ty::Fun` → `IrType`
-    /// path ([`Self::ir_type_from_ty_json`] / [`Self::ir_type_from_ty`])
-    /// always FLATTENS a curried arrow chain into one multi-parameter
-    /// `IrType::Fun`, which the backend renders as a re-callable
-    /// `Box<dyn Fn(T0, T1, ...) -> R>` — the right shape for an ordinary
-    /// first-class Ipê function value, but the WRONG shape here: it does
-    /// not satisfy `decode_pipeline_required`'s (etc.) `Box<dyn FnOnce>`
-    /// parameter, an E0308 cargo-fail invisible to `ipe` because eta-lambda
-    /// parameter/return types are ANNOTATED (Rust cannot infer a boxed
-    /// trait-object closure's signature from later use), unlike a fully-
-    /// applied direct call to the same kernel (whose argument type Rust
-    /// infers from the argument expression itself — already correct, since
-    /// `decode_succeed(curryN(...))` already produces a real `FnOnce` chain).
-    ///
-    /// Every other `Decoder`-wrapping type position in the compiler keeps
-    /// the ordinary, flattened `Fun` shape; [`Self::eta_param_type`] (with
-    /// [`Self::eta_expand_partial`]'s return type) is the caller, gated to
-    /// exactly the missing-arg slot (and return type) of these five kernels.
-    ///
-    /// Falls back to [`Self::ir_type_from_ty_json`] unchanged when `t` is
-    /// not `Decoder _` at all (defensive — should not occur for these
-    /// kernels' well-typed HM signatures, but never panics on the
-    /// unexpected shape).
-    fn ir_type_from_ty_pipeline_decoder(&self, t: &Ty, span: Span) -> DResult<IrType> {
-        let Ty::Con { name, args, .. } = t else {
-            return self.ir_type_from_ty_json(t, span);
-        };
-        if args.len() != 1 || self.resolve(*name)? != "Decoder" {
-            return self.ir_type_from_ty_json(t, span);
-        }
-        let inner = args.first().ok_or_else(|| {
-            bug(
-                "ipe_lower::ir_type_from_ty_pipeline_decoder",
-                "Decoder applied without its element type",
-            )
-        })?;
-        // Peel EVERY leading arrow of the decoder's payload type — not the
-        // ordinary single-level flattening — so a multi-stage pipeline
-        // (`Decoder (String -> Int -> String)`, mid-pipeline) curries one
-        // FnOnce level per remaining arg, terminating at the first
-        // non-function type.
-        let mut params = Vec::new();
-        let mut cur = inner;
-        while let Ty::Fun(arg, rest) = cur {
-            params.push(self.ir_type_from_ty_json(arg, span)?);
-            cur = rest.as_ref();
-        }
-        let ret = self.ir_type_from_ty_json(cur, span)?;
-        if params.is_empty() {
-            // The decoder's payload was not itself a function (the
-            // pipeline's terminal step) — identical to the ordinary
-            // Decoder rendering.
-            Ok(IrType::Decoder(Box::new(ret)))
-        } else {
-            Ok(IrType::Decoder(Box::new(IrType::FnOnceChain(
-                params,
-                Box::new(ret),
-            ))))
-        }
-    }
-
-    // (`f7_succeed_curried`; follow-up `f11_pipeline_custom_curried`):
-    /// does `resolved` name one of the SIX `JsonDec.Pipeline` / `Db.Decode`
-    /// curried-combinator kernels whose LAST parameter (`next_decoder` /
-    /// `ctor_dec`) needs the [`Self::ir_type_from_ty_pipeline_decoder`]
-    /// treatment rather than the ordinary flattened `Fun` rendering?
-    ///
-    /// Audited exhaustively against every `Decoder<E, Box<dyn FnOnce(_) -> _>>`-
-    /// shaped kernel parameter in `src/runtime/rust/src/{json,db}.rs`
-    /// (`decode_pipeline_required` / `_optional` / `_required_at` / `_custom`
-    /// in `json.rs`; `db_decode_required` / `_optional` in `db.rs`) — these six
-    /// are the complete set. `json.rs::decode_and_map` (the helper the two
-    /// `db_decode_*` kernels delegate to) has the same shape but is not itself
-    /// exposed as a Ipê kernel, so it needs no gate entry.
-    const fn is_pipeline_next_decoder_kernel(resolved: &Callee) -> bool {
-        matches!(
-            resolved,
-            Callee::Kernel(
-                KernelFn::JsonDecPRequired
-                    | KernelFn::JsonDecPOptional
-                    | KernelFn::JsonDecPRequiredAt
-                    | KernelFn::JsonDecPCustom
-                    | KernelFn::DbDecRequired
-                    | KernelFn::DbDecOptional
-            )
-        )
     }
 
     /// Element-capability soundness gate: reject a `List`/`Dict`/`Set` kernel
@@ -24368,6 +24660,7 @@ impl<'a> Lowerer<'a> {
             // its zero-argument call.
             canon::Expr_::VarTopLevel { .. } | canon::Expr_::VarKernel { .. } => {
                 let callee = self.lower_callee(e)?;
+                self.reject_decoder_function_release(&callee, e, DecoderEntry::Value)?;
                 // Arity-0 kernels (nullary constants such as `JsonEnc.null`)
                 // are zero-argument calls regardless of the solved return type.
                 // Bypassing `ir_type_from_ty` avoids a `Polymorphism` error
@@ -24713,6 +25006,60 @@ impl<'a> Lowerer<'a> {
             Some(state) if !ty_contains_fun(state) => Ok(()),
             Some(_) | None => Err(unsupported(callee.span, Feature::TaskLoopFunctionState)),
         }
+    }
+
+    /// Refuse a kernel reference that takes a decoded function out of a decoder (IPE-L0114).
+    ///
+    /// A decoder carries a function payload on the curried `FnOnce` chain
+    /// ([`IrType::decoder`]) its run calls once, and only the decode-pipeline
+    /// kernels consume that chain. A scheme variable
+    /// [`decoder_released_scheme_vars`] names crosses between a decoder
+    /// payload and another position (a run's result, a mapping callback's
+    /// parameter, a collection element, a pipeline field's value), so an
+    /// instance of it that is a function is refused, read off the
+    /// reference's own solved type ([`scheme_var_instance`]).
+    ///
+    /// `entry` admits the one sanctioned crossing: a saturated `succeed`
+    /// call, whose function argument the call's intercept converts onto the
+    /// chain (`decode_succeed(curryN(..))`). Every other reference, a bare or
+    /// partially applied `succeed` included, is checked. Fail-closed: an
+    /// unrecorded or unaligned instance of a released variable is refused.
+    fn reject_decoder_function_release(
+        &self,
+        resolved: &Callee,
+        callee: &canon::Expr,
+        entry: DecoderEntry,
+    ) -> DResult<()> {
+        let Callee::Kernel(kernel) = resolved else {
+            return Ok(());
+        };
+        if entry == DecoderEntry::SaturatedSucceed && is_decoder_succeed(*kernel) {
+            return Ok(());
+        }
+        let Some(shape) = kernel.scheme_shape() else {
+            return Ok(());
+        };
+        let released = decoder_released_scheme_vars(shape);
+        if released.is_empty() {
+            return Ok(());
+        }
+        let solved = self.callee_ty(callee.span);
+        let Some(solved) = solved.as_deref() else {
+            return Err(unsupported(callee.span, Feature::DecoderFunctionPayload));
+        };
+        let heads = SchemeHeads {
+            builtins: &self.builtins.kernel_types,
+            interner: self.interner,
+        };
+        if released.into_iter().any(|var| {
+            matches!(
+                scheme_var_instance(shape, solved, var, heads),
+                None | Some(Ty::Fun(..))
+            )
+        }) {
+            return Err(unsupported(callee.span, Feature::DecoderFunctionPayload));
+        }
+        Ok(())
     }
 
     /// Lower the `Web.tea` cfg record literal, intentionally omitting the
@@ -26225,75 +26572,6 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Re-type a decode-combinator mapper lambda's function-typed
-    /// parameter from the SHARED-callback [`IrType::Fun`] shape to the OWNED,
-    /// Send-only [`IrType::FnOnceChain`] shape when that parameter IS a decoder
-    /// payload that happens to be a function.
-    ///
-    /// A `Decoder (a -> b)` payload is represented at runtime as an owned,
-    /// linear curry chain — `Box<dyn FnOnce(a) -> b + Send>` (what `curryN`
-    /// builds and `decode_succeed`'s `A` is inferred to), never the re-callable
-    /// `Box<dyn Fn(a) -> b + Send + Sync>`. `render_type` already renders that
-    /// shape at the `Decoder<Fun>` TYPE position (the producer side —
-    /// `emit_types::render_type`'s `Decoder(Fun)` arm). But when the payload
-    /// flows OUT of the decoder into a mapper's parameter — `JsonDec.map (\f ->
-    /// f x) d`, `map2 (\g h -> …) da db`, `andThen (\f -> …) d` — that
-    /// parameter's inferred type is a bare `Ty::Fun`, so [`Self::lower_lambda`]
-    /// stamps it as [`IrType::Fun`], which `render_type` emits as the SHARED
-    /// `Box<dyn Fn + Send + Sync>`. The producer supplies `FnOnce + Send`; the
-    /// consumer expects `Fn + Send + Sync` → wrong trait (`Fn` vs `FnOnce`) AND
-    /// an unsatisfiable `+ Sync` → ipe-0-then-cargo-fail (E0308 / E0277).
-    ///
-    /// In every `map` / `map2` / `map3` / `map4` / `andThen` combinator the
-    /// mapper's PARAMETERS are exactly the decoded payload value(s), so any
-    /// parameter whose IR type is a function type is, by construction, a decoder
-    /// payload and must carry the owned `FnOnceChain` shape to match the
-    /// producer. This is the same owned-fn-value-vs-shared-callback
-    /// classification as the type-position render, applied at the lambda-PARAM emission site rather
-    /// than the `Decoder<T>` type site — closing the whole class, not the one
-    /// failing program.
-    ///
-    /// The mapper is always the FIRST argument in these combinators (canon arg
-    /// order `[fn, decoders…]`). Only single-parameter payloads are retyped: a
-    /// `FnOnceChain` is a NESTED curry chain (`Box<FnOnce(a) -> Box<FnOnce(b) ->
-    /// r>>`), which a body applying the value with all args at once (`(f)(a,
-    /// b)`, `emit_apply`'s flat call) would not match; a multi-parameter payload
-    /// therefore stays untouched (a distinct, rarer surface) rather than being
-    /// silently mis-lowered.
-    fn retype_decoder_payload_mapper(resolved: &Callee, lowered_args: &mut [Expr]) {
-        if !matches!(
-            resolved,
-            Callee::Kernel(
-                KernelFn::JsonDecMap
-                    | KernelFn::JsonDecMap2
-                    | KernelFn::JsonDecMap3
-                    | KernelFn::JsonDecMap4
-                    | KernelFn::JsonDecAndThen
-                    | KernelFn::DbDecMap
-                    | KernelFn::DbDecMap2
-                    | KernelFn::DbDecMap3
-                    | KernelFn::DbDecMap4
-                    | KernelFn::DbDecAndThen
-                    // Ipe.Config shares the decoder carrier + `decode_map` /
-                    // `decode_and_then` runtime fns, so its single-parameter
-                    // payload mappers need the same `Fun` → `FnOnceChain` retype.
-                    | KernelFn::ConfigMap
-                    | KernelFn::ConfigAndThen
-            )
-        ) {
-            return;
-        }
-        if let Some(Expr::Lambda { params, .. }) = lowered_args.first_mut() {
-            for (_, ty) in params.iter_mut() {
-                if let IrType::Fun(fn_params, ret) = ty
-                    && fn_params.len() == 1
-                {
-                    *ty = IrType::FnOnceChain(fn_params.clone(), ret.clone());
-                }
-            }
-        }
-    }
-
     /// Align every mapper argument of a higher-order kernel with the carrier of
     /// the STORED element it binds: the single choke point every route by which
     /// a kernel receives a mapper passes through — a saturated, partial, or
@@ -26824,7 +27102,6 @@ impl<'a> Lowerer<'a> {
                         // an exit-0-then-cargo-fail SEAL breach).
                         let mut lowered_args = lowered_args;
                         Self::retype_result_map_error_handler(&resolved, &mut lowered_args);
-                        Self::retype_decoder_payload_mapper(&resolved, &mut lowered_args);
                         // Close the same frontier at a `Dict.singleton`/`insert`
                         // whose function VALUE argument is stored on the `Arc`
                         // carrier (see method doc).
@@ -27070,7 +27347,10 @@ impl<'a> Lowerer<'a> {
     /// position is wrapped on `Arc` ([`Self::shared_eta_wrapper`]). A
     /// mismatch under a `Maybe`/`Result` payload, and a once closure that an
     /// `Arc` wrapper could call more than once, are refused with IPE-L0107
-    /// [`Feature::FnCarrierConflict`] at `span`. Each conversion draws its eta
+    /// [`Feature::FnCarrierConflict`] at `span`. A decoder's `FnOnce` chain
+    /// meeting another carrier is refused with IPE-L0114
+    /// [`Feature::DecoderFunctionPayload`]: the one conversion onto the chain
+    /// is a saturated `succeed`'s `curryN`, which its intercept emits. Each conversion draws its eta
     /// names on `site`; a site past [`MAX_ETA_PER_SITE`] fails closed with
     /// IPE-L0155.
     fn fn_carrier_coerce(
@@ -27106,7 +27386,9 @@ impl<'a> Lowerer<'a> {
                     }
                 }
             }
-            CarrierDiff::Nested => Err(unsupported(span, Feature::FnCarrierConflict)),
+            diff @ (CarrierDiff::Nested | CarrierDiff::Released) => {
+                Err(unsupported(span, diff.refusal()))
+            }
         }
     }
 
@@ -27297,13 +27579,13 @@ impl<'a> Lowerer<'a> {
         let carried: Vec<Carried> = (0..arity)
             .map(|slot| {
                 canon_args.get(slot).map_or_else(
-                    || Carried::typed(self.eta_slot_type(resolved, callee.span, slot, arity)),
+                    || Carried::typed(self.eta_slot_type(callee.span, slot, arity)),
                     |arg| self.carried(arg),
                 )
             })
             .collect();
         let plan = SchemeVarCarriers::plan(shape, &carried, &clone_row_vars(*kernel))
-            .map_err(|CarrierConflict| unsupported(span, Feature::FnCarrierConflict))?;
+            .map_err(|CarrierConflict(refusal)| unsupported(span, refusal))?;
         // A pending variable is discharged once the plan puts it on the
         // shared carrier and every bare slot of it is an argument the plan
         // converts; a slot a partial application leaves to an eta binder is
@@ -27563,7 +27845,7 @@ impl<'a> Lowerer<'a> {
         let ty = match self.join_plan(span, branches) {
             JoinCarrier::Agreed(ty) => ty.or_else(lowered),
             JoinCarrier::Converted(target) => Some(target),
-            JoinCarrier::Conflict => lowered(),
+            JoinCarrier::Conflict(_) => lowered(),
         };
         Carried {
             ty,
@@ -27597,22 +27879,23 @@ impl<'a> Lowerer<'a> {
             .region_ty(span)
             .and_then(|ty| self.ir_type_from_ty(ty, span).ok())
         else {
-            return JoinCarrier::Conflict;
+            return JoinCarrier::Conflict(Feature::FnCarrierConflict);
         };
-        if branches
+        if let Some(diff) = branches
             .iter()
             .filter_map(Carried::emitted)
-            .any(|ty| matches!(carrier_diff(ty, &target), CarrierDiff::Nested))
+            .map(|ty| carrier_diff(ty, &target))
+            .find(|diff| matches!(diff, CarrierDiff::Nested | CarrierDiff::Released))
         {
-            return JoinCarrier::Conflict;
+            return JoinCarrier::Conflict(diff.refusal());
         }
         JoinCarrier::Converted(target)
     }
 
     /// Convert the lowered branch `value`, which carries `branch`, to the carrier its join plan `join` decided.
     ///
-    /// A [`JoinCarrier::Conflict`] is refused with IPE-L0107
-    /// [`Feature::FnCarrierConflict`] at the join's `join_span`; a conversion
+    /// A [`JoinCarrier::Conflict`] is refused with its feature at the join's
+    /// `join_span`; a conversion
     /// failure is reported at the branch's `span`.
     fn coerce_join_branch(
         &self,
@@ -27626,7 +27909,7 @@ impl<'a> Lowerer<'a> {
             (JoinCarrier::Converted(target), Some(from)) => self
                 .fn_carrier_coerce(value, from, target, EtaDemand::EMPTY, span)
                 .map(|(value, _)| value),
-            (JoinCarrier::Conflict, _) => Err(unsupported(join_span, Feature::FnCarrierConflict)),
+            (JoinCarrier::Conflict(refusal), _) => Err(unsupported(join_span, *refusal)),
             (JoinCarrier::Agreed(_) | JoinCarrier::Converted(_), _) => Ok(value),
         }
     }
@@ -27730,7 +28013,6 @@ impl<'a> Lowerer<'a> {
             return true;
         }
         let arity = usize::from(kernel.decl().arity);
-        let resolved = Callee::Kernel(kernel);
         (0..outer_len).any(|j| {
             let slot = offset.saturating_add(j);
             match kernel.fn_slot_carrier(slot) {
@@ -27741,7 +28023,7 @@ impl<'a> Lowerer<'a> {
                 None => {
                     let found = carried(j);
                     found.emitted().is_some_and(|emitted| {
-                        self.eta_slot_type(&resolved, head.span, slot, arity)
+                        self.eta_slot_type(head.span, slot, arity)
                             .is_some_and(|binder| !carriers_agree(emitted, &binder))
                     })
                 }
@@ -28289,7 +28571,6 @@ impl<'a> Lowerer<'a> {
     /// `supplied..arity` of a partially-applied callee.
     fn eta_missing_params(
         &self,
-        resolved: &Callee,
         arg_tys: &[&Ty],
         supplied: usize,
         arity: usize,
@@ -28301,19 +28582,13 @@ impl<'a> Lowerer<'a> {
             // eta cursor; `advance_eta` below reserves the whole block so a
             // subsequently-lowered nested eta-lambda never reuses these names.
             let sym = self.eta_sym(offset)?;
-            let ir = self.eta_param_type(
-                resolved,
-                arg_ty,
-                supplied.saturating_add(offset),
-                arity,
-                call_span,
-            )?;
+            let ir = self.eta_param_type(arg_ty, call_span)?;
             params.push((sym, ir));
         }
         Ok(params)
     }
 
-    /// The IR type of the eta binder for argument slot `slot`, of solved type `arg_ty`, of a partial application of `resolved`.
+    /// The IR type of the eta binder of solved type `arg_ty` for a missing argument slot of a partial application.
     ///
     /// The one source of an eta binder's annotation: the partial's own
     /// binders ([`Self::eta_missing_params`]) and the carrier plan of the
@@ -28326,35 +28601,16 @@ impl<'a> Lowerer<'a> {
     /// IPE-L0102. The binder is only forwarded verbatim to the full kernel
     /// call; its concrete Rust type is unified by the compiler from the call
     /// site, so `JsonVal` is a sound stand-in for any unconstrained `Ty::Var`.
-    /// The `next_decoder` slot (the last argument) of the five
-    /// `JsonDec.Pipeline` / `Db.Decode` curried-combinator kernels instead
-    /// takes the curried `FnOnce`-chain shape
-    /// ([`Self::ir_type_from_ty_pipeline_decoder`]).
-    fn eta_param_type(
-        &self,
-        resolved: &Callee,
-        arg_ty: &Ty,
-        slot: usize,
-        arity: usize,
-        span: Span,
-    ) -> DResult<IrType> {
-        if Self::is_pipeline_next_decoder_kernel(resolved) && slot.saturating_add(1) == arity {
-            self.ir_type_from_ty_pipeline_decoder(arg_ty, span)
-        } else {
-            self.ir_type_from_ty_json(arg_ty, span)
-        }
+    /// A `Decoder` slot carries its function payload as the curried
+    /// `FnOnce` chain [`IrType::decoder`] builds.
+    fn eta_param_type(&self, arg_ty: &Ty, span: Span) -> DResult<IrType> {
+        self.ir_type_from_ty_json(arg_ty, span)
     }
 
-    /// The eta binder type of argument slot `slot` of a partial application of `resolved`, whose `arity`-arrow callee is at `callee_span`.
+    /// The eta binder type of argument slot `slot` of a partial application whose `arity`-arrow callee is at `callee_span`.
     ///
     /// `None` when the callee's solved type or the slot type does not lower.
-    fn eta_slot_type(
-        &self,
-        resolved: &Callee,
-        callee_span: Span,
-        slot: usize,
-        arity: usize,
-    ) -> Option<IrType> {
+    fn eta_slot_type(&self, callee_span: Span, slot: usize, arity: usize) -> Option<IrType> {
         let (arg_tys, _) = self
             .callee_arrow(
                 callee_span,
@@ -28366,8 +28622,7 @@ impl<'a> Lowerer<'a> {
                 ),
             )
             .ok()?;
-        self.eta_param_type(resolved, arg_tys.get(slot)?, slot, arity, callee_span)
-            .ok()
+        self.eta_param_type(arg_tys.get(slot)?, callee_span).ok()
     }
 
     /// Eta-expand a partial application `f a0 … a_{k-1}` (with `k < arity`) into a
@@ -28505,8 +28760,7 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
-        let mut params =
-            self.eta_missing_params(&resolved, &arg_tys, supplied, arity, call_span)?;
+        let mut params = self.eta_missing_params(&arg_tys, supplied, arity, call_span)?;
         call_args.extend(params.iter().map(|&(sym, _)| Expr::Var(sym)));
         self.advance_eta(arity.saturating_sub(supplied));
         let (pad, ret_ty) =
@@ -28546,21 +28800,7 @@ impl<'a> Lowerer<'a> {
         // `ir_type_from_ty_json` maps the free `Ty::Var` to `IrType::Json`
         // instead — a sound stand-in since the eta-lambda's return slot is
         // type-unified by the kernel signature at the call site.
-        //
-        // the SAME five pipeline kernels also need this treatment on
-        // the wrapper's OWN return type (`Decoder b`) whenever the pipeline
-        // has more `required`/`optional` stages after this one — `b` is
-        // then itself a function type, and this wrapper's return value
-        // becomes the NEXT stage's `next_decoder` argument, so it must
-        // already carry the curried `FnOnce`-chain shape (a terminal `b`
-        // that is not a function degrades to the identical `Decoder<ret>`
-        // either helper would produce — see the empty-`params` branch of
-        // `ir_type_from_ty_pipeline_decoder`).
-        let ret = if Self::is_pipeline_next_decoder_kernel(&resolved) {
-            self.ir_type_from_ty_pipeline_decoder(ret_ty, call_span)?
-        } else {
-            self.ir_type_from_ty_json(ret_ty, call_span)?
-        };
+        let ret = self.ir_type_from_ty_json(ret_ty, call_span)?;
         let call = Expr::Call {
             callee: resolved,
             args: call_args,
@@ -31146,6 +31386,7 @@ impl<'a> Lowerer<'a> {
     /// obligation's wiring cannot reopen the hazard.
     fn lower_callee(&self, callee: &canon::Expr) -> DResult<Callee> {
         let resolved = self.lower_callee_resolve(callee)?;
+        self.reject_decoder_function_release(&resolved, callee, DecoderEntry::SaturatedSucceed)?;
         self.reject_hof_callback_function_result(&resolved, callee)?;
         self.reject_task_loop_function_state(&resolved, callee)?;
         self.reject_input_sub_outside_its_surface(&resolved, callee.span)?;
@@ -36482,7 +36723,7 @@ mod tests {
         lowerer.enum_param_use = ipe_ir::EnumParamUse::of([&def]);
         let kept = lowerer
             .emitted_type_args(&[main], pair, &[1u8, 2][..])
-            .map(|args| args.copied().collect::<Vec<u8>>());
+            .map(|args| args.map(|(_, a)| *a).collect::<Vec<u8>>());
         assert_eq!(kept, Ok(vec![1, 2]));
         let short: &[u8] = &[1];
         let long: &[u8] = &[1, 2, 3];
@@ -36566,7 +36807,7 @@ mod tests {
         lowerer.enum_param_use = ipe_ir::EnumParamUse::of([&phantom, &nongeneric]);
         let kept = lowerer
             .emitted_type_args(&home, cond, &[1u8][..])
-            .map(|args| args.copied().collect::<Vec<u8>>());
+            .map(|args| args.map(|(_, a)| *a).collect::<Vec<u8>>());
         assert_eq!(kept, Ok(vec![]));
         let refused = lowerer
             .emitted_type_args(&home, plain, &[1u8][..])
@@ -36637,7 +36878,7 @@ mod tests {
         assert!(lowerer.is_cache_handle_con(&home, cache));
         let kept = lowerer
             .emitted_type_args(&home, cache, &[1u8, 2u8][..])
-            .map(|args| args.copied().collect::<Vec<u8>>());
+            .map(|args| args.map(|(_, a)| *a).collect::<Vec<u8>>());
         assert_eq!(kept, Ok(vec![]));
     }
 
@@ -44080,15 +44321,40 @@ mod tests {
             assert!(matches!(carrier_diff(&from, &from), CarrierDiff::Same));
             assert!(matches!(carrier_diff(&to, &to), CarrierDiff::Same));
         }
+        let chain = IrType::FnOnceChain(vec![IrType::Int], Box::new(IrType::Bool));
+        for other in [&shared, &direct] {
+            for (a, b) in [(&chain, other), (other, &chain)] {
+                let diff = carrier_diff(a, b);
+                assert!(
+                    matches!(diff, CarrierDiff::Released),
+                    "a decoder chain meeting {b:?} is {diff:?}, not Released"
+                );
+            }
+            for ((shape, from), (_, to)) in branchable_containers(&chain)
+                .into_iter()
+                .zip(branchable_containers(other))
+            {
+                for (a, b) in [(&from, &to), (&to, &from)] {
+                    let diff = carrier_diff(a, b);
+                    assert!(
+                        matches!(diff, CarrierDiff::Released),
+                        "a decoder chain mismatch under `{shape}` is {diff:?}, not Released"
+                    );
+                }
+            }
+        }
+        assert!(matches!(carrier_diff(&chain, &chain), CarrierDiff::Same));
     }
 
-    /// No container mismatch converts: every one is refused with `FnCarrierConflict`.
+    /// No container mismatch converts: each is refused, a decoder chain's with `DecoderFunctionPayload`.
     ///
     /// Every pair of the function carriers under every container shape goes
     /// through [`Lowerer::fn_carrier_coerce`]: an agreeing pair is kept, a
     /// top-level pair converts, and a pair that differs under a `Maybe`/`Result`
-    /// payload is the conflict refusal, never an `Ok` the emitter would carry
-    /// to an E0308.
+    /// payload is refused, never an `Ok` the emitter would carry to an E0308:
+    /// with `DecoderFunctionPayload` when one side is a decoder's `FnOnce`
+    /// chain, else with `FnCarrierConflict`. A chain meeting another carrier
+    /// at the top is refused with `DecoderFunctionPayload` too.
     #[test]
     fn fn_carrier_coerce_never_admits_a_payload_mismatch() {
         use super::{CarrierDiff, Feature, carrier_diff, unsupported};
@@ -44119,7 +44385,10 @@ mod tests {
                         );
                         let diff = carrier_diff(&from, &to);
                         assert!(
-                            matches!(diff, CarrierDiff::Same | CarrierDiff::Nested),
+                            matches!(
+                                diff,
+                                CarrierDiff::Same | CarrierDiff::Nested | CarrierDiff::Released
+                            ),
                             "a value under `{shape}` reaches a top-level conversion"
                         );
                         if matches!(diff, CarrierDiff::Same) {
@@ -44128,12 +44397,35 @@ mod tests {
                                 "agreeing carriers under `{shape}` are not kept as is"
                             );
                         } else {
+                            let once = |ty: &IrType| matches!(ty, IrType::FnOnceChain(..));
+                            let refusal = if once(from_fn) || once(to_fn) {
+                                Feature::DecoderFunctionPayload
+                            } else {
+                                Feature::FnCarrierConflict
+                            };
                             assert_eq!(
                                 result.err(),
-                                Some(unsupported(span, Feature::FnCarrierConflict)),
+                                Some(unsupported(span, refusal)),
                                 "a carrier mismatch under `{shape}` is not refused"
                             );
                         }
+                    }
+                    if from_fn != to_fn
+                        && (matches!(from_fn, IrType::FnOnceChain(..))
+                            || matches!(to_fn, IrType::FnOnceChain(..)))
+                    {
+                        let result = lowerer.fn_carrier_coerce(
+                            Expr::Unit,
+                            from_fn,
+                            to_fn,
+                            EtaDemand::EMPTY,
+                            span,
+                        );
+                        assert_eq!(
+                            result.err(),
+                            Some(unsupported(span, Feature::DecoderFunctionPayload)),
+                            "a decoder chain meeting {to_fn:?} at the top is not refused"
+                        );
                     }
                 }
             }
@@ -44168,12 +44460,19 @@ mod tests {
     /// Two payload bindings of one scheme variable on different carriers have no conversion, so the call is refused.
     #[test]
     fn scheme_var_plan_refuses_container_conflict() {
-        use super::{CarrierConflict, SchemeVarCarriers};
+        use super::{CarrierConflict, Feature, SchemeVarCarriers};
         let conflict = [typed_maybe(shared_fn()), typed_maybe(direct_fn())];
         assert_eq!(
             SchemeVarCarriers::plan(&MAYBE_A_TWICE, &conflict, &[]),
-            Err(CarrierConflict),
+            Err(CarrierConflict(Feature::FnCarrierConflict)),
             "payload bindings on `Arc` and `Box` are not refused"
+        );
+        let chain = IrType::FnOnceChain(vec![IrType::Int], Box::new(IrType::Bool));
+        let released = [typed_maybe(chain), typed_maybe(direct_fn())];
+        assert_eq!(
+            SchemeVarCarriers::plan(&MAYBE_A_TWICE, &released, &[]),
+            Err(CarrierConflict(Feature::DecoderFunctionPayload)),
+            "a decoder chain binding meeting a `Box` one is not refused as a decoder release"
         );
         let agree = [typed_maybe(shared_fn()), typed_maybe(shared_fn())];
         let plan = SchemeVarCarriers::plan(&MAYBE_A_TWICE, &agree, &[]);
@@ -44229,7 +44528,7 @@ mod tests {
     /// A variable the result holds under an opaque constructor takes the direct carrier.
     #[test]
     fn opaque_result_forces_direct() {
-        use super::{Carried, CarrierConflict, SchemeVarCarriers};
+        use super::{Carried, CarrierConflict, Feature, SchemeVarCarriers};
         let args = [Carried::typed(Some(shared_fn()))];
         let plan = KernelFn::TaskSucceed
             .scheme_shape()
@@ -44242,7 +44541,7 @@ mod tests {
         let nested = [typed_maybe(shared_fn())];
         assert_eq!(
             SchemeVarCarriers::plan(&MAYBE_A_TO_TASK_A, &nested, &[]),
-            Err(CarrierConflict),
+            Err(CarrierConflict(Feature::FnCarrierConflict)),
             "an `Arc` payload bound under an opaque result is not refused"
         );
     }
@@ -45006,5 +45305,45 @@ mod select_to_tests {
                 ..KernelUsage::default()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod decoder_release_tests {
+    use std::collections::HashMap;
+
+    use ipe_diagnostics::{Diagnostic, Span};
+    use ipe_intern::Interner;
+    use ipe_ir::{Expr, Func, FuncId, IrType, ModPath};
+
+    use super::{CalleeInstance, reject_user_decoder_function_release};
+
+    /// An instance naming a callee absent from the lowered functions is a compiler bug, never skipped.
+    #[test]
+    fn instance_of_an_unlowered_callee_is_a_compiler_bug() {
+        let mut interner = Interner::new();
+        let caller = Func {
+            id: FuncId::from_raw(0),
+            name: interner.intern("caller").expect("intern caller name"),
+            home: ModPath(vec![interner.intern("Main").expect("intern home")]),
+            type_params: Vec::new(),
+            row_params: Vec::new(),
+            params: Vec::new(),
+            ret: IrType::Unit,
+            body: Expr::Unit,
+        };
+        let instance = CalleeInstance {
+            callee: FuncId::from_raw(1),
+            span: Span::new(0, 1),
+            params: Vec::new(),
+            tails: Vec::new(),
+        };
+        let instances = HashMap::from([(caller.id, vec![instance])]);
+        let refused =
+            reject_user_decoder_function_release(std::slice::from_ref(&caller), &instances);
+        assert!(
+            matches!(refused, Err((id, Diagnostic::CompilerBug { .. })) if id == caller.id),
+            "{refused:?}"
+        );
     }
 }

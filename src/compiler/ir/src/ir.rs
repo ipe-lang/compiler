@@ -1299,18 +1299,12 @@ pub enum IrType {
     /// Distinct from [`Self::Fun`] (a flattened, re-callable
     /// `Box<dyn Fn(T0, T1, ...) -> R>`): this variant renders as NESTED
     /// `Box<dyn FnOnce(Ti) -> { next level or R } + Send>` boxes, one level
-    /// of currying per parameter. Types the `next_decoder` slot of the
-    /// `JsonDec.Pipeline`/`Db.Decode`
-    /// curried-combinator kernels (`decode_pipeline_required` /
-    /// `decode_pipeline_optional` / `decode_pipeline_required_at` /
-    /// `db_decode_required` / `db_decode_optional`), whose hand-written Rust
-    /// signatures deliberately require a `Box<dyn FnOnce>` chain — each
-    /// level is consumed exactly once per pipeline `run` (matching the
-    /// `curryN` runtime helpers' factory-produced chains) — never the
-    /// re-callable `Fn` boxing the generic [`Self::Fun`] path emits. Only
-    /// ever produced by `eta_expand_partial`'s special-cased handling of
-    /// those five kernels; every other position keeps the ordinary,
-    /// flattened [`Self::Fun`] shape.
+    /// of currying per parameter. It is the carrier of a function payload
+    /// of a decoder: `decode_succeed(curryN(..))` builds it, and the
+    /// pipeline kernels (`decode_pipeline_required` and its siblings,
+    /// `db_decode_required`/`db_decode_optional`) consume one level per
+    /// stage, each exactly once per `run`. Built only by [`Self::decoder`];
+    /// every other position keeps the flattened [`Self::Fun`] shape.
     ///
     /// Invariant: `params` is non-empty (a chain of zero levels is just
     /// `ret` itself, never constructed as `FnOnceChain`).
@@ -1404,6 +1398,8 @@ pub enum IrType {
     /// Backs `Ipe.Json.Decode`.  Renders as
     /// `Decoder<T>` using the emitted project's preamble type alias:
     /// `pub type Decoder<T> = ipe_runtime::json::Decoder<IpeError, T>`.
+    /// Built only through [`Self::decoder`], which puts a function payload
+    /// on its [`Self::FnOnceChain`] carrier.
     Decoder(Box<Self>),
     /// The `Db` connection pool type — an opaque handle to an open database
     /// connection pool (`Ipe.Db`).
@@ -1989,6 +1985,46 @@ pub enum IrType {
     /// Rendered as `ipe_runtime::tea::WorkerApp`. Opaque, non-derivable,
     /// non-serde: the handle wraps a live runtime event loop.
     WorkerApp,
+}
+
+impl IrType {
+    /// The `Decoder` type over `inner`: the only constructor of a Decoder IR type.
+    ///
+    /// A decoder's runtime consumes each curried level of a function payload
+    /// exactly once (`decode_succeed(curryN(..))`, the pipeline kernels'
+    /// `Box<dyn FnOnce>` chain), so a payload that is a function on any
+    /// carrier ([`Self::Fun`], [`Self::SharedFun`]) is carried as one
+    /// [`Self::FnOnceChain`] with every curried level peeled into its
+    /// parameters. An arrow with no parameter is no curried level and stays
+    /// as it is, which the backend refuses. Every other payload passes through.
+    #[must_use]
+    pub fn decoder(inner: Self) -> Self {
+        let payload = match inner {
+            Self::Fun(params, ret)
+            | Self::SharedFun(params, ret)
+            | Self::FnOnceChain(params, ret)
+                if !params.is_empty() =>
+            {
+                let mut params = params;
+                let mut ret = *ret;
+                loop {
+                    match ret {
+                        Self::Fun(more, rest)
+                        | Self::SharedFun(more, rest)
+                        | Self::FnOnceChain(more, rest)
+                            if !more.is_empty() =>
+                        {
+                            params.extend(more);
+                            ret = *rest;
+                        }
+                        last => break Self::FnOnceChain(params, Box::new(last)),
+                    }
+                }
+            }
+            other => other,
+        };
+        Self::Decoder(Box::new(payload))
+    }
 }
 
 /// Tag enum for the message-parametric `Ipe.Ui` / `Ipe.Html` types.
@@ -4726,6 +4762,47 @@ mod tests {
         let inc = i.intern("Increment")?;
         let dec = i.intern("Decrement")?;
         Ok((ty, inc, dec))
+    }
+
+    /// A function payload of a decoder is carried as one curried `FnOnce` chain; any other payload is kept.
+    #[test]
+    fn decoder_carries_a_function_payload_as_a_once_chain() {
+        let chain = |params: Vec<IrType>, ret: IrType| {
+            IrType::Decoder(Box::new(IrType::FnOnceChain(params, Box::new(ret))))
+        };
+        assert_eq!(
+            IrType::decoder(IrType::Int),
+            IrType::Decoder(Box::new(IrType::Int))
+        );
+        assert_eq!(
+            IrType::decoder(IrType::Fun(vec![IrType::Str], Box::new(IrType::Int))),
+            chain(vec![IrType::Str], IrType::Int),
+        );
+        assert_eq!(
+            IrType::decoder(IrType::SharedFun(vec![IrType::Str], Box::new(IrType::Int))),
+            chain(vec![IrType::Str], IrType::Int),
+        );
+        let curried = IrType::Fun(
+            vec![IrType::Str],
+            Box::new(IrType::Fun(
+                vec![IrType::Int, IrType::Bool],
+                Box::new(IrType::Unit),
+            )),
+        );
+        assert_eq!(
+            IrType::decoder(curried),
+            chain(vec![IrType::Str, IrType::Int, IrType::Bool], IrType::Unit),
+        );
+        let held = chain(vec![IrType::Str], IrType::Int);
+        let IrType::Decoder(payload) = held.clone() else {
+            return;
+        };
+        assert_eq!(IrType::decoder(*payload), held);
+        let thunk = IrType::Fun(Vec::new(), Box::new(IrType::Int));
+        assert_eq!(
+            IrType::decoder(thunk.clone()),
+            IrType::Decoder(Box::new(thunk))
+        );
     }
 
     // ── ir_type_feature_requirement (Phase 1 SSOT) ─────────────────────────
