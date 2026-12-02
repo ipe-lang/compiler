@@ -451,7 +451,13 @@ pub(super) fn check_user_instances(
         };
         for instance in refs {
             let Some(callee) = by_id.get(&instance.callee) else {
-                continue;
+                return Err((
+                    caller.id,
+                    super::bug(
+                        "ipe_lower::check_user_instances",
+                        "a callee instance names no lowered function",
+                    ),
+                ));
             };
             check_instance(callee, instance, env).map_err(|d| (caller.id, d))?;
         }
@@ -564,7 +570,7 @@ mod tests {
     use ipe_intern::Interner;
     use ipe_ir::{BoundSet, EnumPayloadTable, IrType, ModPath};
 
-    use super::{Bound, CloneEnv, Supply, bound_met_by, role_blame};
+    use super::{Bound, CloneEnv, Supply, bound_met_by, check_user_instances, role_blame};
 
     /// Run `check` with an empty classification context.
     fn with_env(check: impl FnOnce(CloneEnv<'_>)) {
@@ -618,6 +624,41 @@ mod tests {
             (bound, other),
             (Bound::Send, Bound::Static) | (Bound::Sync, Bound::Send | Bound::Static)
         )
+    }
+
+    /// A reference to a function the lowering never produced is an internal
+    /// bug, never a reference with nothing to check.
+    #[test]
+    fn an_instance_of_an_unlowered_callee_is_a_compiler_bug() {
+        let caller = ipe_ir::Func {
+            id: ipe_ir::FuncId::from_raw(0),
+            name: ipe_intern::Symbol::from_raw(0),
+            home: ModPath(vec![]),
+            type_params: vec![],
+            row_params: vec![],
+            params: vec![],
+            ret: IrType::Unit,
+            body: ipe_ir::Expr::Unit,
+        };
+        let instances = std::collections::HashMap::from([(
+            caller.id,
+            vec![super::CalleeInstance {
+                callee: ipe_ir::FuncId::from_raw(1),
+                span: ipe_diagnostics::Span::new(3, 5),
+                params: vec![],
+                tails: vec![],
+            }],
+        )]);
+        with_env(|env| {
+            let checked = check_user_instances(std::slice::from_ref(&caller), &instances, env);
+            assert!(
+                matches!(
+                    checked,
+                    Err((id, ipe_diagnostics::Diagnostic::CompilerBug { .. })) if id == caller.id
+                ),
+                "an unlowered callee must fail closed: {checked:?}"
+            );
+        });
     }
 
     /// Each bound reads its own bit and the bits it implies, and every bit has a bound.
