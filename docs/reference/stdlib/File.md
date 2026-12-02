@@ -7,9 +7,13 @@
 Ipe.File -- filesystem I/O.
 
 Every path argument is a typed `Ipe.Path.Path`, not a raw `String`: build
-one with `Path.fromString` (which rejects `..` traversal escapes and NUL
-bytes) before handing it to any function here, so an unvalidated string can
-never reach a filesystem syscall.
+one with `Path.fromString`, which refuses a NUL byte and a relative path
+that starts with `..`. It accepts an absolute path, so it does not confine.
+For a path from an untrusted source, read with `readBytesBeneath`, or join
+it beneath a root with `Path.under` first: each refuses an absolute or
+`..`-bearing child. Only `readBytesBeneath` also refuses a symbolic link;
+`Path.under` is lexical, so a link beneath the root is still followed when
+the joined path is opened.
 
 Every function is effectful (touches the disk) so the return is
 always `Task Error _`.

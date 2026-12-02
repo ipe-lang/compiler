@@ -4,7 +4,7 @@
         {
             "args": [],
             "expectExit": 0,
-            "expectStdoutContains": ["listening on 8080", "rejected 70000", "rejected notaport"]
+            "expectStdout": "listening on 8080\nrejected 70000: not a port in 1..65535\nrejected notaport: not a port in 1..65535\n"
         }
     ]
 }

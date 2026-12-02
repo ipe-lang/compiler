@@ -4,7 +4,7 @@
         {
             "args": [],
             "expectExit": 0,
-            "expectStdoutContains": ["base=report.csv", "REJECTED (traversal or NUL)", "abs=yes", "ext=(none)"]
+            "expectStdout": "report.csv  ->  uploads/report.csv\n../../etc/passwd  ->  REFUSED (starts above its directory, or holds a NUL byte)\n/var/log/app.log  ->  REFUSED (absolute child)\nfixtures/cpf.json beside the working directory  abs=yes\n"
         }
     ]
 }

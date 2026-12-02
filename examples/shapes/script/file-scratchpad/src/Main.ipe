@@ -13,8 +13,9 @@ import Ipe.Task as Task
 -- read one back, and list the directory. Every filesystem call is a
 -- `Task Error _`, so the `do` block sequences them top to bottom, threading the
 -- success values with `<-`. Every path is a typed `Ipe.Path.Path`, built by
--- `Path.fromString` — the one place a raw string is checked for `..` traversal
--- and NUL bytes — so no unvalidated string reaches a syscall.
+-- `Path.fromString`, the lexical seal that refuses a NUL byte and a relative path
+-- that starts with `..`. The seal accepts absolute paths and confines nothing;
+-- the directory here comes from `File.tempDir`, not from an untrusted source.
 
 
 main =
@@ -22,9 +23,9 @@ main =
         -- `File.tempDir` returns the new directory's absolute path as a String.
         dir <- File.tempDir "scratchpad"
         Io.println ("scratch dir: " ++ dir)
-        -- Build validated paths under it. `toPath` lifts the `Result` from
+        -- Build sealed paths under it. `toPath` lifts the `Result` from
         -- `Path.fromString` into the task chain with `Task.fromResult`, so a
-        -- bad path fails the whole task rather than slipping through.
+        -- refused path fails the whole task.
         notePath <- toPath (dir ++ "/note.txt")
         todoPath <- toPath (dir ++ "/todo.txt")
         -- Write two files. `writeFile` overwrites; both return `Task Error ()`.
@@ -43,7 +44,7 @@ main =
 
 -- The parse-don't-validate boundary: a raw string becomes a `Path` or the task
 -- fails. `Task.fromResult` turns the `Ok`/`Err` of `Path.fromString` into a
--- task success/failure, so downstream steps only ever see a validated `Path`.
+-- task success/failure, so downstream steps only ever see a sealed `Path`.
 toPath : String -> Task Error Path
 toPath raw =
     Task.fromResult (Path.fromString raw)

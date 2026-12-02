@@ -6170,6 +6170,7 @@ TOOL_INVOCATIONS: dict[str, dict[Argv, ToolRole]] = {
     "test_ipe_fmt_check.py": _SELF_TEST,
     "test_cache_prune.py": _SELF_TEST,
     "test_supply_chain_scope.py": _SELF_TEST,
+    "test_example_contract.py": _SELF_TEST,
     "supply_chain_scope.py": {(): _V},
     "rerun_policy.py": {("--lint",): _V, ("--decide",): _O, ("--proven-test-red",): _O},
     "nightly_green.py": {("--lint",): _V, ("--verdict",): _V},

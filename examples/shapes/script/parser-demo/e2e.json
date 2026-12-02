@@ -4,7 +4,7 @@
         {
             "args": [],
             "expectExit": 0,
-            "expectStdoutContains": ["Move (3,4)", "Ping", "Move (12,0)", "(parse error)"]
+            "expectStdout": "Parsing commands:\n  move (3,4)  ->  Move (3,4)\n  ping  ->  Ping\n  move (12,0)  ->  Move (12,0)\n  spin  ->  (parse error)\n"
         }
     ]
 }

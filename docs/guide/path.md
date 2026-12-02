@@ -1,85 +1,107 @@
 # Filesystem paths
 
-`Ipe.Path` is the opaque, validated filesystem path — the small type that stops a
-`..` traversal or a NUL byte from ever reaching a syscall. Every `Ipe.File` entry
-point takes a `Path`, not a raw `String`, so the validation happens once, at
-construction, and no file operation re-checks it.
+`Ipe.Path` is the opaque, lexically sealed filesystem path. Every `Ipe.File`
+entry point takes a `Path`, not a raw `String`, so a NUL byte or a relative
+climb is refused once, at construction. A `Path` is not confined to any
+directory: confinement is a separate operation that takes the root as an
+argument.
 
 ## The mental model
 
-Four knots.
+Three knots.
 
-- **`Path` is opaque — `fromString` is the only door, and it rejects.** The single
-  constructor is `Path.fromString`, which normalises separators and returns `Err`
-  for a path containing a NUL byte or one that escapes its root via `..`. The
-  constructor for the type is not exported, so a value of type `Path` is *proof*
-  it is a clean, in-root path — there is no unchecked `Path`.
-- **The accessors are total.** `base`, `dir`, `ext`, and `isAbsolute` take a
-  `Path` and return a component with no failure case, because the value is already
-  known clean. `ext` returns `""` (no extension) rather than a `Maybe` — absence
-  is the empty string, and there is nothing to fail.
-- **`Path` is the currency of the filesystem API.** `Ipe.File` reads and writes
-  take a `Path`, and `Ipe.Process.runWith` takes a `Path` for its working
-  directory. So the traversal check moves to the boundary where a raw string
-  enters the program, and everything downstream holds an already-safe value.
-- **Compose with `under`, never with `++`.** `Path.under root child` joins a
-  relative `child` beneath `root` and returns `Err` when the child is empty,
-  absolute, carries a `..` element, or the join would not lie below the root —
-  `/repo2/x` is not under `/repo`, because containment is checked per component,
-  not as a string prefix. `Path.absolute` resolves a relative path against the
-  working directory through the same join (a `filesystem` read). Both are
-  lexical: they never follow or forbid a symlink, so a link below the root can
-  still point outside it; confining a program against links is the capability
-  jail's job.
+- **`fromString` seals; it does not confine.** `Path.fromString` is the only
+  constructor. It cleans the text and returns `Err` for a NUL byte or for a
+  relative path whose cleaned form starts with `..` (one that would climb above
+  the directory it is resolved against). It accepts an absolute path:
+  `/etc/passwd` is a valid `Path`. So a `Path` proves the text is clean, never
+  that it stays inside some directory. The accessors (`base`, `dir`, `ext`,
+  `isAbsolute`) are total, because the value is already clean.
+- **A root is an argument.** `Path.under root child` joins a relative `child`
+  beneath `root` and returns `Err` when the child is empty, absolute, carries a
+  `..` element, or the join would not lie below the root (`/repo2/x` is not
+  under `/repo`: containment is per component, not a string prefix).
+  `File.readBytesBeneath root rel cap` reads beneath `root` and refuses a
+  symbolic link at any component. Text from an untrusted source reaches a file
+  through one of these two, never through `fromString` alone. Compose with
+  `under`, never with `++`.
+- **The jail is the only process-wide root, and only for native-bearing
+  release runs.** The `filesystem` capability says whether a program may touch
+  the disk at all; it carries no path scope. `under` and `absolute` are
+  lexical: a symbolic link below the root can still point outside it when the
+  path is opened.
 
-## A worked example: parsing upload paths
+## A worked example: joining untrusted names
 
 The example under
 [`examples/shapes/script/path-safe-join`](https://github.com/ipe-lang/compiler/blob/main/examples/shapes/script/path-safe-join/src/Main.ipe)
-runs a mix of candidate strings — some clean, one a traversal attack — through the
-single gate, then reads components off the parsed paths.
-
-`fromString` is the one gate: a clean string becomes `Ok Path`, a traversal
-escape a typed `Err`, and only a parsed `Path` reaches the accessors:
+joins candidate names beneath an `uploads` directory. Each name is sealed with
+`fromString`, then confined with `under`:
 
 ```ipe ipe:excerpt examples/shapes/script/path-safe-join/src/Main.ipe
-describe raw =
+join : Path -> String -> String
+join uploads raw =
     case Path.fromString raw of
-        Ok path ->
-            String.join "  "
-                [ Path.toString path
-                , "base=" ++ Path.base path
-                , "ext=" ++ ext path
-                , "abs=" ++ boolString (Path.isAbsolute path)
-                ]
-
         Err _ ->
-            raw ++ "  ->  REJECTED (traversal or NUL)"
+            raw ++ "  ->  REFUSED (starts above its directory, or holds a NUL byte)"
+
+        Ok child ->
+            case Path.under uploads child of
+                Ok joined ->
+                    raw ++ "  ->  " ++ Path.toString joined
+
+                Err _ ->
+                    raw ++ "  ->  REFUSED (" ++ reason child ++ ")"
 ```
 
-Running it (`ipe dev run`) accepts the clean paths, reads their components, and
-rejects the `..` escape:
+The seal refuses `../../etc/passwd` but accepts `/var/log/app.log`; only
+`under` refuses the absolute name. Running it (`ipe dev run`) prints:
 
 ```text
-uploads/report.csv  base=report.csv  ext=.csv  abs=no
-uploads/../../etc/passwd  ->  REJECTED (traversal or NUL)
-/var/log/app.log  base=app.log  ext=.log  abs=yes
-notes  base=notes  ext=(none)  abs=no
+report.csv  ->  uploads/report.csv
+../../etc/passwd  ->  REFUSED (starts above its directory, or holds a NUL byte)
+/var/log/app.log  ->  REFUSED (absolute child)
+fixtures/cpf.json beside the working directory  abs=yes
 ```
+
+## Reading a file outside the package
+
+Trusted code sometimes needs a file above the directory it runs in, such as a
+fixture shared by sibling packages. `Path.fromString "../fixtures/cpf.json"` is
+refused, because a relative path may not start above its directory. Name the
+directory instead: resolve the working directory with `Path.absolute`, take its
+parent with `Path.dir`, and join the relative name beneath that parent with
+`Path.under`:
+
+```ipe ipe:excerpt examples/shapes/script/path-safe-join/src/Main.ipe
+besideWorkingDir : String -> Task Error Path
+besideWorkingDir name =
+    do
+        here <- Task.fromResult (Path.fromString ".")
+        cwd <- Path.absolute here
+        parent <- Task.fromResult (Path.fromString (Path.dir cwd))
+        rel <- Task.fromResult (Path.fromString name)
+        Task.fromResult (Path.under parent rel)
+```
+
+Every step is typed, and the name still passes through `under`, so it cannot be
+absolute or climb further. `Path.absolute` reads the working directory, so it
+needs the `filesystem` capability.
 
 ## The why
 
 The opaque `Path` is [parse, don't validate][principles] applied to the
-filesystem: the traversal and NUL checks happen once, in `fromString`, and produce
-a type that *cannot* hold an unsafe path — so `Ipe.File` never re-checks and can
-never be handed a `../../etc/passwd`. A bare-`String` path passed to a read would
-force every file-facing function to re-validate or trust; the opaque type removes
-that ambiguity.
+filesystem: the NUL and relative-climb checks happen once, in `fromString`, and
+`Ipe.File` never re-checks them. Confinement is a different fact with a
+different input, the root, so it lives in the operations that take one. A type
+that claimed to confine without knowing its root would be a promise nothing
+enforces.
 
-Rejecting the escape at construction rather than at open time is
-[deny-by-default][principles]: the failure surfaces where the untrusted string
-*enters*, close to the handler that received it, not deep in a syscall that is
-harder to trace back to its source.
+Refusing at construction rather than at open time is
+[deny-by-default][principles]: the failure surfaces where the string *enters*,
+close to the code that received it, not deep in a syscall. Keeping the `..`
+refusal is fail-closed too: every root-taking operation checks its child again,
+independently of the seal.
 
 [principles]: https://github.com/ipe-lang/compiler/blob/main/PRINCIPLES.md
 
@@ -87,8 +109,10 @@ harder to trace back to its source.
 
 - **Per-symbol reference:** `ipe doc Ipe.Path` — `fromString`, `toString`, `base`,
   `dir`, `ext`, `isAbsolute`, `under`, `absolute`, and the opaque `Path` type.
+  `ipe doc Ipe.File` covers `readBytesBeneath`, the confining read.
 - **Sibling guides:** [Files](file.md) — the effectful read/write side that takes a
   `Path`. [Subprocesses](process.md) — `runWith` takes a `Path` for the child's
   working directory. [Results](result.md) — what `fromString` returns.
 - **Concepts:** [The parse-don't-validate idiom](../idioms/parse-dont-validate.md)
-  — the discipline the opaque `Path` embodies.
+  — the discipline the opaque `Path` embodies. `ipe doc IPE-P0063` — the
+  compile-time check on a widget-hook path literal.
