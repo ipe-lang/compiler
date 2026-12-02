@@ -418,6 +418,7 @@ mod tests {
     use crate::{IpeError, IpeErrorKind};
 
     /// The `Key` a test built; a refused construction fails the test.
+    #[allow(clippy::expect_used)] // a refused test key fails the test
     fn built(key: IpeMaybe<Key>) -> Key {
         match key {
             IpeMaybe::Just(k) => Some(k),
@@ -432,6 +433,7 @@ mod tests {
     }
 
     /// The ciphertext or plaintext of `r`; an `Err` fails the test.
+    #[allow(clippy::expect_used)] // a refused AEAD call fails the test
     fn sealed_text(r: IpeResult<IpeError, String>) -> String {
         match r {
             IpeResult::Ok(text) => Ok(text),
