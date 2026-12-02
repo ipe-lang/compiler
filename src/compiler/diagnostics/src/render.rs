@@ -3250,6 +3250,11 @@ pub const fn feature_remedy(f: Feature) -> Option<&'static str> {
         | Feature::StreamHandlerCapture
         | Feature::RebuiltClosureMovesCapture
         | Feature::TaskLoopFunctionState => None,
+        Feature::DecoderFunctionPayload => Some(
+            "decode plain data, then apply the function after decoding; to build a \
+             record from decoded fields, start from `succeed` and add each field with \
+             `Json.Decode.Pipeline.required` or `Db.Decode.required`",
+        ),
     }
 }
 
@@ -3449,6 +3454,13 @@ const fn feature_label(f: Feature) -> &'static str {
              payload, and a function cannot take one representation in both; keep \
              the state plain data and call the function from the step instead \
              [feature: task-loop-function-state]"
+        }
+        Feature::DecoderFunctionPayload => {
+            "a decoder whose decoded value is a function can only feed a decode \
+             pipeline (`Json.Decode.Pipeline.required` for `Json.Decode` and `Config` \
+             decoders, or `Db.Decode.required`); a function cannot leave the decoder. \
+             Decode plain data, then apply the function after decoding \
+             [feature: decoder-function-payload]"
         }
         Feature::StreamHandlerCapture => {
             "this handler (a `Stream.stream` request handler or a `Ui`/`Html` \

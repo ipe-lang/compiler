@@ -21,8 +21,8 @@ mod golden_clone_relay_intermediate_eta;
 mod golden_config_decoder_combinators;
 #[path = "g_fn_pattern/golden_cross_module_poly_recursion.rs"]
 mod golden_cross_module_poly_recursion;
-#[path = "g_fn_pattern/golden_decoder_payload_mapper.rs"]
-mod golden_decoder_payload_mapper;
+#[path = "g_fn_pattern/golden_decoder_function_payload_chain.rs"]
+mod golden_decoder_function_payload_chain;
 #[path = "g_fn_pattern/golden_depth0_no_overclone.rs"]
 mod golden_depth0_no_overclone;
 #[path = "g_fn_pattern/golden_error_adt_roundtrip.rs"]
