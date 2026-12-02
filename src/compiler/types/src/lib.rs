@@ -9375,6 +9375,71 @@ mod tests {
         assert!(!ty_is_showable(&i, &too_wide, &embeds));
     }
 
+    /// The types with an equality but no rendering are exactly the tuples wider than the widest shown.
+    ///
+    /// `equatable` declares both `==` and a rendering, so a type in this set
+    /// is refused at `equatable` although it compares. The corpus is every
+    /// leaf of the show table, each as a list element, a closed record field
+    /// and a tuple element, plus every tuple width up to two past the widest
+    /// shown; the residual may only shrink.
+    #[test]
+    fn equatable_but_not_showable_is_only_a_wide_tuple() {
+        let mut i = Interner::new();
+        let embeds = EnumEmbeds::default();
+        let int_ty = con_ty(&mut i, &[], "Int");
+        let x = i.intern("x").expect("intern a field name");
+        let list = i.intern("List").expect("intern List");
+        let mut corpus: Vec<Ty> = Vec::new();
+        for (leaf, policy) in ipe_ir::SHOWN_LEAVES {
+            let leaf_ty = match (policy == ipe_ir::ShowPolicy::Refused, leaf) {
+                (true, "Fun" | "SharedFun" | "FnOnceChain") => int_fn_ty(&mut i),
+                (true, _) => con_ty(&mut i, &["Rust", "Zstd"], "Encoder"),
+                (false, _) => con_ty(&mut i, &[], leaf),
+            };
+            corpus.push(Ty::Con {
+                module: Vec::new(),
+                name: list,
+                args: vec![leaf_ty.clone()],
+            });
+            corpus.push(Ty::Record(
+                BTreeMap::from([(x, leaf_ty.clone())]),
+                RowTail::Closed,
+            ));
+            corpus.push(Ty::Tuple(vec![int_ty.clone(), leaf_ty.clone()]));
+            corpus.push(leaf_ty);
+        }
+        corpus.extend((0..=MAX_SHOWN_TUPLE_ARITY + 2).map(|n| Ty::Tuple(vec![int_ty.clone(); n])));
+
+        let residual: Vec<&Ty> = corpus
+            .iter()
+            .filter(|ty| ty_is_equatable(&i, ty, &embeds) && !ty_is_showable(&i, ty, &embeds))
+            .collect();
+        let widths: Vec<Option<usize>> = residual
+            .iter()
+            .map(|ty| match ty {
+                Ty::Tuple(elems) => Some(elems.len()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            widths,
+            vec![
+                Some(MAX_SHOWN_TUPLE_ARITY + 1),
+                Some(MAX_SHOWN_TUPLE_ARITY + 2)
+            ],
+            "the equatable-but-not-showable residual grew or changed: {residual:?}"
+        );
+        assert!(
+            residual.iter().all(|ty| !super_bounds_satisfied(
+                &i,
+                TyBounds::closure(TypeClass::Equatable),
+                ty,
+                &embeds
+            )),
+            "a residual type must be refused at `equatable`"
+        );
+    }
+
     /// A record whose row tail is open has an unknown rest, so neither the
     /// equality nor the show obligation admits it; the same fields over a
     /// closed tail satisfy both.
