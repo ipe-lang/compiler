@@ -3435,19 +3435,29 @@ mod veneer_class_tests {
     /// duty behind a plain name nor declare one its kernel does not impose.
     /// `Set`, `Dict` and `Cache` keys are out of scope: their key class is its
     /// own design. The listed kernels must each be checked with a class, so
-    /// the walk cannot pass vacuously.
+    /// the walk cannot pass vacuously; a stub-bearing module that does not
+    /// parse, an unannotated stub, and a kernel that does not constrain are
+    /// each a failure, never a skip.
     #[test]
     fn kernel_veneer_declares_the_class_its_kernel_owes() {
         let mut interner = Interner::new();
         let builtins = Builtins::new(&mut interner).expect("Builtins::new must not fail in tests");
         let dummy = interner.intern("_").expect("intern placeholder symbol");
+        let mut failures: Vec<String> = Vec::new();
         let mut parsed = Vec::new();
         for module in ipe_stdlib::STDLIB {
             let Some(source) = module.source() else {
                 continue;
             };
-            if let Ok(ast) = ipe_parse::parse_module(source, &mut interner) {
-                parsed.push((module.dotted, ast));
+            match ipe_parse::parse_module(source, &mut interner) {
+                Ok(ast) => parsed.push((module.dotted, ast)),
+                Err(_) if source.contains("Kernel.kernel") => {
+                    failures.push(format!(
+                        "{}: a module holding kernel stubs must parse",
+                        module.dotted
+                    ));
+                }
+                Err(_) => {}
             }
         }
 
@@ -3455,14 +3465,17 @@ mod veneer_class_tests {
         let mut builder = Builder::for_scheme_table(&mut uf, &interner, builtins);
         builder.current_home = crate::ModuleHome::new(vec![dummy]);
 
-        let mut failures: Vec<String> = Vec::new();
         let mut classed: Vec<StdlibKernel> = Vec::new();
         for (dotted, ast) in &parsed {
             for value in ast.values.iter().map(|loc| &loc.value) {
                 let Some(kernel) = aliased_kernel(&value.body.value) else {
                     continue;
                 };
+                let stub = interner.resolve(value.name.value).unwrap_or_default();
                 let Some(ann) = &value.type_annotation else {
+                    failures.push(format!(
+                        "{dotted}.{stub}: a {kernel:?} stub must be annotated"
+                    ));
                     continue;
                 };
                 if Builder::key_obligation_for(kernel).is_some() {
@@ -3471,6 +3484,7 @@ mod veneer_class_tests {
                 let Ok(reference) =
                     builder.constrain_var_kernel(Some(kernel), dummy, dummy, Span::DUMMY)
                 else {
+                    failures.push(format!("{dotted}.{stub}: {kernel:?} must constrain"));
                     continue;
                 };
                 let ties = std::mem::take(&mut builder.constraints);
@@ -3482,7 +3496,6 @@ mod veneer_class_tests {
                     hidden: TyBounds::EMPTY,
                 };
                 walk.walk(reference, &ann.value, WALK_DEPTH);
-                let stub = interner.resolve(value.name.value).unwrap_or_default();
                 if !walk.hidden.is_empty() {
                     failures.push(format!(
                         "{dotted}.{stub}: {kernel:?} owes {:?} under a position its \

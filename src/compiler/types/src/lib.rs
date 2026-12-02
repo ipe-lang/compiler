@@ -2578,15 +2578,16 @@ fn head_refuses_eq(
 
 /// Does canonical payload type `t` hold a leaf with no `PartialEq` anywhere?
 ///
-/// The canonical twin of [`ty_is_equatable`]: a function, a builtin row whose
-/// [`HeadEq`] refuses, and a head [`head_refuses_eq`] refuses. A type
-/// variable is decided where the enum is applied, by the argument walk.
+/// The canonical twin of [`ty_is_equatable`]: a function, a tuple wider than
+/// [`MAX_SHOWN_TUPLE_ARITY`], a builtin row whose [`HeadEq`] refuses, and a
+/// head [`head_refuses_eq`] refuses. A type variable is decided where the enum
+/// is applied, by the argument walk.
 fn canon_type_lacks_eq(interner: &Interner, embeds: &EnumEmbeds, t: &canon::Type) -> bool {
     let walk = |t: &canon::Type| canon_type_lacks_eq(interner, embeds, t);
     match t {
         canon::Type::Lambda(_, _) => true,
         canon::Type::Var(_) | canon::Type::Wildcard | canon::Type::Unit => false,
-        canon::Type::Tuple(elems) => elems.iter().any(walk),
+        canon::Type::Tuple(elems) => elems.len() > MAX_SHOWN_TUPLE_ARITY || elems.iter().any(walk),
         canon::Type::Con { home, name, args } => match builtin_head_eq(interner, home, *name) {
             Some(HeadEq::Never) => true,
             Some(HeadEq::Erased) => false,
@@ -2599,21 +2600,6 @@ fn canon_type_lacks_eq(interner: &Interner, embeds: &EnumEmbeds, t: &canon::Type
         },
         canon::Type::Record(fields) | canon::Type::RecordOpen(_, fields) => {
             fields.iter().any(|(_, f)| walk(f))
-        }
-    }
-}
-
-/// Does canonical type `t` embed a function arrow anywhere — a direct `Lambda`,
-/// or one nested in a tuple / record / type-constructor argument?
-fn canon_type_embeds_lambda(t: &canon::Type) -> bool {
-    match t {
-        canon::Type::Lambda(_, _) => true,
-        canon::Type::Var(_) | canon::Type::Wildcard | canon::Type::Unit => false,
-        canon::Type::Tuple(elems) => elems.iter().any(canon_type_embeds_lambda),
-        canon::Type::Con { args, .. } => args.iter().any(canon_type_embeds_lambda),
-        canon::Type::Record(fields) => fields.iter().any(|(_, f)| canon_type_embeds_lambda(f)),
-        canon::Type::RecordOpen(_, fields) => {
-            fields.iter().any(|(_, f)| canon_type_embeds_lambda(f))
         }
     }
 }
@@ -2649,20 +2635,23 @@ fn reachable_dep_unions(
     by_id.into_values().collect()
 }
 
-/// Does canonical type `t` name an opaque FFI handle anywhere
-/// ([`EnumEmbeds::is_opaque_handle`])?
-fn canon_type_embeds_opaque_handle(
-    interner: &Interner,
-    embeds: &EnumEmbeds,
-    t: &canon::Type,
-) -> bool {
-    let walk = |t: &canon::Type| canon_type_embeds_opaque_handle(interner, embeds, t);
+/// Does canonical payload type `t` hold a leaf with no rendering anywhere?
+///
+/// The canonical twin of [`ty_is_showable`]: a function, a tuple wider than
+/// [`MAX_SHOWN_TUPLE_ARITY`], an opaque FFI handle
+/// ([`EnumEmbeds::is_opaque_handle`]), and an enum already refused
+/// ([`EnumEmbeds::refuses_show`]). A type variable is decided where the enum is
+/// applied, by the argument walk.
+fn canon_type_lacks_show(interner: &Interner, embeds: &EnumEmbeds, t: &canon::Type) -> bool {
+    let walk = |t: &canon::Type| canon_type_lacks_show(interner, embeds, t);
     match t {
-        canon::Type::Lambda(a, b) => walk(a) || walk(b),
+        canon::Type::Lambda(_, _) => true,
         canon::Type::Var(_) | canon::Type::Wildcard | canon::Type::Unit => false,
-        canon::Type::Tuple(elems) => elems.iter().any(walk),
+        canon::Type::Tuple(elems) => elems.len() > MAX_SHOWN_TUPLE_ARITY || elems.iter().any(walk),
         canon::Type::Con { home, name, args } => {
-            embeds.is_opaque_handle(interner, home, *name) || args.iter().any(walk)
+            embeds.is_opaque_handle(interner, home, *name)
+                || embeds.refuses_show(home, *name)
+                || args.iter().any(walk)
         }
         canon::Type::Record(fields) | canon::Type::RecordOpen(_, fields) => {
             fields.iter().any(|(_, f)| walk(f))
@@ -2687,7 +2676,8 @@ pub(crate) struct EnumEmbeds {
     /// Enums with a leaf with no `PartialEq` in a payload, directly or
     /// through another such enum ([`canon_type_lacks_eq`]).
     eq_refused: BTreeSet<(Vec<Symbol>, Symbol)>,
-    /// Enums with a function or an opaque FFI handle in a payload.
+    /// Enums with a leaf with no rendering in a payload, directly or through
+    /// another such enum ([`canon_type_lacks_show`]).
     show_refused: BTreeSet<(Vec<Symbol>, Symbol)>,
     /// The transparent FFI unions ([`ipe_ir::FfiUnion::Transparent`]): each
     /// lowers to an app enum with an emitted `IpeStringify` impl.
@@ -2715,17 +2705,26 @@ impl EnumEmbeds {
                 .collect(),
             ..Self::default()
         };
-        for u in unions() {
-            let payloads = || u.ctors.iter().flat_map(|c| c.args.iter());
-            let fun = payloads().any(canon_type_embeds_lambda);
-            if fun || payloads().any(|t| canon_type_embeds_opaque_handle(interner, &facts, t)) {
-                facts.show_refused.insert((u.home.clone(), u.name));
+        // The least fixpoints of `show_refused` and `eq_refused`: a union is
+        // refused once a payload lacks the trait, which may be another union
+        // refused in an earlier pass. Each pass refuses at least one more union
+        // or stops, so at most one pass per union plus the final one runs.
+        loop {
+            let refused: Vec<(Vec<Symbol>, Symbol)> = unions()
+                .filter(|u| !facts.refuses_show(&u.home, u.name))
+                .filter(|u| {
+                    u.ctors
+                        .iter()
+                        .flat_map(|c| c.args.iter())
+                        .any(|t| canon_type_lacks_show(interner, &facts, t))
+                })
+                .map(|u| (u.home.clone(), u.name))
+                .collect();
+            if refused.is_empty() {
+                break;
             }
+            facts.show_refused.extend(refused);
         }
-        // The least fixpoint of `eq_refused`: a union is refused once a payload
-        // lacks `PartialEq`, which may be another union refused in an earlier
-        // pass. Each pass refuses at least one more union or stops, so at most
-        // one pass per union plus the final one runs.
         loop {
             let refused: Vec<(Vec<Symbol>, Symbol)> = unions()
                 .filter(|u| !facts.refuses_eq(&u.home, u.name))
@@ -2767,7 +2766,9 @@ impl EnumEmbeds {
 }
 
 /// The widest tuple the runtime renders; `ipe-cli` asserts it equal to the
-/// compiler's and the runtime's show tables.
+/// compiler's and the runtime's show tables. It is also the widest tuple Rust
+/// gives `PartialEq` and `Debug`, so a wider one is neither equatable nor
+/// showable.
 pub const MAX_SHOWN_TUPLE_ARITY: usize = 12;
 
 /// Whether a resolved type has a rendering: every leaf of it has a runtime
@@ -2777,7 +2778,7 @@ pub const MAX_SHOWN_TUPLE_ARITY: usize = 12;
 /// rest of the record; fail-closed, like every sibling obligation), a
 /// function, a tuple wider than [`MAX_SHOWN_TUPLE_ARITY`], an opaque FFI
 /// handle ([`EnumEmbeds::is_opaque_handle`]), and an enum whose definition
-/// embeds a function or a handle ([`EnumEmbeds`]). A transparent FFI union is
+/// embeds any of these ([`EnumEmbeds`]). A transparent FFI union is
 /// shown like any user union. Every type argument is walked.
 fn ty_is_showable(interner: &Interner, ty: &Ty, enum_embeds: &EnumEmbeds) -> bool {
     match ty {
@@ -2803,7 +2804,8 @@ fn ty_is_showable(interner: &Interner, ty: &Ty, enum_embeds: &EnumEmbeds) -> boo
 }
 
 /// Whether a resolved type derives Rust's `PartialEq`: true for every fully
-/// concrete type containing no function, no builtin head whose [`HeadEq`]
+/// concrete type containing no function, no tuple wider than
+/// [`MAX_SHOWN_TUPLE_ARITY`], no builtin head whose [`HeadEq`]
 /// refuses (an effect carrier, a decoder, a handle), no opaque FFI handle and
 /// no enum whose definition holds one of those. A
 /// bare type variable, and a record whose open row tail leaves the rest of the
@@ -2817,9 +2819,12 @@ fn ty_is_equatable(interner: &Interner, ty: &Ty, enum_embeds: &EnumEmbeds) -> bo
     match ty {
         Ty::Var(_) | Ty::Wildcard | Ty::Fun(_, _) | Ty::Record(_, RowTail::Open(_)) => false,
         Ty::Unit => true,
-        Ty::Tuple(elems) => elems
-            .iter()
-            .all(|e| ty_is_equatable(interner, e, enum_embeds)),
+        Ty::Tuple(elems) => {
+            elems.len() <= MAX_SHOWN_TUPLE_ARITY
+                && elems
+                    .iter()
+                    .all(|e| ty_is_equatable(interner, e, enum_embeds))
+        }
         Ty::Record(fields, RowTail::Closed) => fields
             .values()
             .all(|f| ty_is_equatable(interner, f, enum_embeds)),
@@ -9375,15 +9380,17 @@ mod tests {
         assert!(!ty_is_showable(&i, &too_wide, &embeds));
     }
 
-    /// The types with an equality but no rendering are exactly the tuples wider than the widest shown.
+    /// Every type with an equality also has a rendering.
     ///
-    /// `equatable` declares both `==` and a rendering, so a type in this set
-    /// is refused at `equatable` although it compares. The corpus is every
-    /// leaf of the show table, each as a list element, a closed record field
-    /// and a tuple element, plus every tuple width up to two past the widest
-    /// shown; the residual may only shrink.
+    /// `equatable` declares both `==` and a rendering, so a type with one and
+    /// not the other would be refused at `equatable` although it compares. A
+    /// tuple wider than [`MAX_SHOWN_TUPLE_ARITY`] has neither: Rust gives it
+    /// no `PartialEq`, so admitting its `==` emits Rust that does not build.
+    /// The corpus is every leaf of the show table, each as a list element, a
+    /// closed record field and a tuple element, plus every tuple width up to
+    /// two past the widest shown.
     #[test]
-    fn equatable_but_not_showable_is_only_a_wide_tuple() {
+    fn every_equatable_type_is_showable() {
         let mut i = Interner::new();
         let embeds = EnumEmbeds::default();
         let int_ty = con_ty(&mut i, &[], "Int");
@@ -9414,29 +9421,16 @@ mod tests {
             .iter()
             .filter(|ty| ty_is_equatable(&i, ty, &embeds) && !ty_is_showable(&i, ty, &embeds))
             .collect();
-        let widths: Vec<Option<usize>> = residual
-            .iter()
-            .map(|ty| match ty {
-                Ty::Tuple(elems) => Some(elems.len()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            widths,
-            vec![
-                Some(MAX_SHOWN_TUPLE_ARITY + 1),
-                Some(MAX_SHOWN_TUPLE_ARITY + 2)
-            ],
-            "the equatable-but-not-showable residual grew or changed: {residual:?}"
-        );
         assert!(
-            residual.iter().all(|ty| !super_bounds_satisfied(
-                &i,
-                TyBounds::closure(TypeClass::Equatable),
-                ty,
-                &embeds
-            )),
-            "a residual type must be refused at `equatable`"
+            residual.is_empty(),
+            "a type compares but has no rendering: {residual:?}"
+        );
+        let widest = Ty::Tuple(vec![int_ty.clone(); MAX_SHOWN_TUPLE_ARITY]);
+        let too_wide = Ty::Tuple(vec![int_ty; MAX_SHOWN_TUPLE_ARITY + 1]);
+        assert!(ty_is_equatable(&i, &widest, &embeds));
+        assert!(
+            !ty_is_equatable(&i, &too_wide, &embeds),
+            "a tuple one past the widest Rust `PartialEq` must have no `==`"
         );
     }
 
@@ -9519,6 +9513,87 @@ mod tests {
         assert!(!ty_is_equatable(&i, &holds_fn, &embeds));
         assert!(ty_is_showable(&i, &holds_int, &embeds));
         assert!(ty_is_equatable(&i, &holds_int, &embeds));
+    }
+
+    /// An enum whose definition holds a tuple wider than
+    /// [`MAX_SHOWN_TUPLE_ARITY`], directly or through another enum, is neither
+    /// equatable nor showable; one holding the widest shown tuple is both.
+    ///
+    /// Rust derives no `PartialEq` and no `Debug` past that width, and the
+    /// tuple is invisible in the enum's `Ty::Con` arguments, so only the
+    /// definition lookup refuses it. The nested case pins the show fixpoint.
+    #[test]
+    fn an_enum_holding_a_wide_tuple_is_neither_equatable_nor_showable() {
+        let mut i = Interner::new();
+        let canon_con = |i: &mut Interner, name: &str| canon::Type::Con {
+            home: vec![i.intern("Main").expect("intern Main")],
+            name: i.intern(name).expect("intern type name"),
+            args: Vec::new(),
+        };
+        let int = canon::Type::Con {
+            home: Vec::new(),
+            name: i.intern("Int").expect("intern Int"),
+            args: Vec::new(),
+        };
+        let wide = canon::Type::Tuple(vec![int.clone(); MAX_SHOWN_TUPLE_ARITY + 1]);
+        let widest = canon::Type::Tuple(vec![int; MAX_SHOWN_TUPLE_ARITY]);
+        let holds_wide = canon_con(&mut i, "HoldsWide");
+        let unions = vec![
+            union_of(&mut i, "WrapsWide", holds_wide),
+            union_of(&mut i, "HoldsWide", wide),
+            union_of(&mut i, "HoldsWidest", widest),
+        ];
+        let embeds = EnumEmbeds::of(&i, &unions, &[]);
+        for name in ["HoldsWide", "WrapsWide"] {
+            let ty = con_ty(&mut i, &["Main"], name);
+            assert!(
+                !ty_is_equatable(&i, &ty, &embeds),
+                "{name} must have no `==`"
+            );
+            assert!(
+                !ty_is_showable(&i, &ty, &embeds),
+                "{name} must have no rendering"
+            );
+        }
+        let widest_ty = con_ty(&mut i, &["Main"], "HoldsWidest");
+        assert!(ty_is_equatable(&i, &widest_ty, &embeds));
+        assert!(ty_is_showable(&i, &widest_ty, &embeds));
+    }
+
+    /// An enum holding an enum whose definition holds a function or a handle
+    /// has no rendering, through any depth of nesting.
+    #[test]
+    fn show_follows_nested_definitions() {
+        let mut i = Interner::new();
+        let canon_con = |i: &mut Interner, home: &[&str], name: &str| canon::Type::Con {
+            home: home
+                .iter()
+                .map(|seg| i.intern(seg).expect("intern home segment"))
+                .collect(),
+            name: i.intern(name).expect("intern type name"),
+            args: Vec::new(),
+        };
+        let int = canon_con(&mut i, &[], "Int");
+        let func = canon::Type::Lambda(Box::new(int.clone()), Box::new(int));
+        let handle = canon_con(&mut i, &["Rust", "Zstd"], "Encoder");
+        let holds_fn = canon_con(&mut i, &["Main"], "HoldsFn");
+        let wraps_fn = canon_con(&mut i, &["Main"], "WrapsFn");
+        let holds_handle = canon_con(&mut i, &["Main"], "HoldsHandle");
+        let unions = vec![
+            union_of(&mut i, "WrapsWrapsFn", wraps_fn),
+            union_of(&mut i, "WrapsFn", holds_fn),
+            union_of(&mut i, "HoldsFn", func),
+            union_of(&mut i, "WrapsHandle", holds_handle),
+            union_of(&mut i, "HoldsHandle", handle),
+        ];
+        let embeds = EnumEmbeds::of(&i, &unions, &[]);
+        for name in ["WrapsWrapsFn", "WrapsFn", "WrapsHandle"] {
+            let ty = con_ty(&mut i, &["Main"], name);
+            assert!(
+                !ty_is_showable(&i, &ty, &embeds),
+                "{name} must have no rendering"
+            );
+        }
     }
 
     /// The phantom `row` of an `Ipe.Db.Store` predicate is not walked for equality.

@@ -2323,7 +2323,11 @@ pub fn ir_type_is_derivable(
         IrType::Result(a, b) | IrType::Dict(a, b) => {
             ir_type_is_derivable(a, enum_derivable) && ir_type_is_derivable(b, enum_derivable)
         }
-        IrType::Tuple(es) => es.iter().all(|e| ir_type_is_derivable(e, enum_derivable)),
+        // Rust gives a tuple `Debug` and `PartialEq` only up to the widest shown arity.
+        IrType::Tuple(es) => {
+            es.len() <= crate::MAX_SHOWN_TUPLE_ARITY
+                && es.iter().all(|e| ir_type_is_derivable(e, enum_derivable))
+        }
         IrType::Record(fields) => fields
             .values()
             .all(|f| ir_type_is_derivable(f, enum_derivable)),
@@ -2553,7 +2557,11 @@ pub fn ir_type_is_serde(ty: &IrType, enum_serde: &impl Fn(&ModPath, Symbol) -> b
         IrType::Result(a, b) | IrType::Dict(a, b) => {
             ir_type_is_serde(a, enum_serde) && ir_type_is_serde(b, enum_serde)
         }
-        IrType::Tuple(es) => es.iter().all(|e| ir_type_is_serde(e, enum_serde)),
+        // Kept within the derivable width, so serde-OK still implies derivable.
+        IrType::Tuple(es) => {
+            es.len() <= crate::MAX_SHOWN_TUPLE_ARITY
+                && es.iter().all(|e| ir_type_is_serde(e, enum_serde))
+        }
         IrType::Record(fields) => fields.values().all(|f| ir_type_is_serde(f, enum_serde)),
         IrType::Enum { home, name, args } => {
             enum_serde(home, *name) && args.iter().all(|a| ir_type_is_serde(a, enum_serde))
@@ -6253,6 +6261,31 @@ mod tests {
             !ir_type_is_serde(&t, &all_serde),
             "SqlFragment must NOT be serde"
         );
+    }
+
+    /// A tuple one past [`crate::MAX_SHOWN_TUPLE_ARITY`] is neither derivable
+    /// nor serde, bare or inside a carrier: Rust gives it no `Debug` and no
+    /// `PartialEq`, so a derive over it does not build. The widest shown
+    /// tuple is both.
+    #[test]
+    fn a_tuple_past_the_widest_shown_is_not_derivable() {
+        let widest = IrType::Tuple(vec![IrType::Int; crate::MAX_SHOWN_TUPLE_ARITY]);
+        let wide = IrType::Tuple(vec![IrType::Int; crate::MAX_SHOWN_TUPLE_ARITY + 1]);
+        assert!(ir_type_is_derivable(&widest, &all_serde));
+        assert!(ir_type_is_serde(&widest, &all_serde));
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert(Symbol::from_raw(0), wide.clone());
+        for t in [
+            IrType::List(Box::new(wide.clone())),
+            IrType::Record(fields),
+            wide,
+        ] {
+            assert!(
+                !ir_type_is_derivable(&t, &all_serde),
+                "{t:?} must NOT be derivable"
+            );
+            assert!(!ir_type_is_serde(&t, &all_serde), "{t:?} must NOT be serde");
+        }
     }
 
     /// `Secret`: fully derivable (Clone + `PartialEq`) but
