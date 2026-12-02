@@ -723,7 +723,7 @@ where
     // Depth-bounded parse: reject malformed / deeply-nested JSON.
     let s = core::str::from_utf8(bytes).ok()?;
 
-    let msgs: Vec<Msg> = match serde_json::from_str(s) {
+    let msgs: Vec<Msg> = match crate::json_text::from_str(s) {
         Ok(v) => v,
         Err(_) => return None,
     };

@@ -83,10 +83,7 @@ pub fn config_decode_json<E: DecodeErrorSink + 'static, T>(
     decoder: Decoder<E, T>,
 ) -> IpeResult<E, T> {
     run_decoder(
-        serde_json::from_str(&s).map_err(|e| {
-            let IpeError::Error(_, info) = super::json::json_failure(&e);
-            info.message
-        }),
+        super::json_text::parse_str(&s).map_err(|e| e.render()),
         decoder,
     )
 }
@@ -96,10 +93,33 @@ pub fn config_decode_toml<E: DecodeErrorSink + 'static, T>(
     s: String,
     decoder: Decoder<E, T>,
 ) -> IpeResult<E, T> {
-    run_decoder(
-        toml::from_str(&s).map_err(|e| toml_failure(&s, &e)),
-        decoder,
-    )
+    run_decoder(toml_to_value(&s), decoder)
+}
+
+/// Parse a TOML source into a JSON value; a refusal names its category and
+/// position, never the input.
+fn toml_to_value(source: &str) -> Result<JsonVal, String> {
+    use serde::de::DeserializeSeed as _;
+    let parse = crate::json_val::TreeParse::new();
+    let result = parse.seed().deserialize(toml::Deserializer::new(source));
+    parse.settle(result).map_err(|error| match error {
+        crate::json_val::TreeParseError::Tree { refusal, cause } => {
+            let at = cause
+                .as_ref()
+                .and_then(toml::de::Error::span)
+                .and_then(|span| line_column(source, span.start));
+            at.map_or_else(
+                || format!("toml parse: {}", refusal.text()),
+                |(line, column)| {
+                    format!(
+                        "toml parse: {} at line {line} column {column}",
+                        refusal.text()
+                    )
+                },
+            )
+        }
+        crate::json_val::TreeParseError::Format(error) => toml_failure(source, &error),
+    })
 }
 
 /// Every static grammar label the TOML parser names in an `invalid <label>`
@@ -315,8 +335,35 @@ fn yaml_to_value(source: &str, options: serde_saphyr::Options) -> Result<JsonVal
     let options = options.with_budget_report(move |report: serde_saphyr::budget::BudgetReport| {
         *sink.borrow_mut() = report.breached;
     });
-    serde_saphyr::from_str_with_options::<JsonVal>(source, options)
-        .map_err(|error| classify_yaml_error(&error, breach.borrow().as_ref()))
+    let parse = crate::json_val::TreeParse::new();
+    let result = serde_saphyr::with_deserializer_from_str_with_options(source, options, |de| {
+        serde::de::DeserializeSeed::deserialize(parse.seed(), de)
+    });
+    parse.settle(result).map_err(|error| match error {
+        crate::json_val::TreeParseError::Tree { refusal, cause } => {
+            let kind = match refusal {
+                crate::json_val::TreeRefusal::DuplicateKey => YamlRefusalKind::DuplicateKey,
+                crate::json_val::TreeRefusal::NestingBackstop => {
+                    YamlRefusalKind::Limit(YamlLimit::Depth)
+                }
+            };
+            YamlRefusal {
+                kind,
+                at: cause.as_ref().and_then(yaml_location),
+            }
+        }
+        crate::json_val::TreeParseError::Format(error) => {
+            classify_yaml_error(&error, breach.borrow().as_ref())
+        }
+    })
+}
+
+/// The line and column a parser error names, when it names one.
+fn yaml_location(error: &serde_saphyr::Error) -> Option<(u64, u64)> {
+    error
+        .without_snippet()
+        .location()
+        .map(|location| (location.line(), location.column()))
 }
 
 /// Why a YAML source was refused, and where.
@@ -542,9 +589,7 @@ fn classify_yaml_error(
     };
     YamlRefusal {
         kind,
-        at: error
-            .location()
-            .map(|location| (location.line(), location.column())),
+        at: yaml_location(error),
     }
 }
 
@@ -1150,11 +1195,44 @@ mod yaml_tests {
 
     #[test]
     fn duplicate_key_refused() {
-        assert_eq!(kind("a: 1\na: 2"), Some(YamlRefusalKind::DuplicateKey));
-        let last_wins = lifted(|options| {
+        let src = "a: 1\na: 2";
+        assert_eq!(kind(src), Some(YamlRefusalKind::DuplicateKey));
+        let last_wins = || {
+            lifted(|options| {
+                options.duplicate_keys = serde_saphyr::DuplicateKeyPolicy::LastWins;
+            })
+        };
+        // Each boundary refuses alone. The parser, under the pinned policy, into
+        // a target that would keep the last key:
+        let parser_alone =
+            serde_saphyr::from_str_with_options::<serde_json::Value>(src, yaml_options());
+        assert!(
+            parser_alone.is_err_and(|e| classify_yaml_error(&e, None).kind == YamlRefusalKind::DuplicateKey)
+        );
+        // The tree reader, with the parser's policy lifted, by the typed kind:
+        assert_eq!(
+            yaml_to_value(src, last_wins()).map_err(|refusal| refusal.kind),
+            Err(YamlRefusalKind::DuplicateKey)
+        );
+        // Control: the lifted policy does let a repeat through the parser.
+        let lenient = serde_saphyr::from_str_with_options::<serde_json::Value>(src, last_wins());
+        assert_eq!(lenient.ok(), Some(serde_json::json!({"a": 2})));
+    }
+
+    #[test]
+    fn nested_duplicate_key_refused_by_the_tree_reader() {
+        // `LastWins` is the parser policy that hands both keys to the tree, so
+        // the refusal and its position come from the tree reader alone.
+        let lifted_policy = lifted(|options| {
             options.duplicate_keys = serde_saphyr::DuplicateKeyPolicy::LastWins;
         });
-        assert_eq!(yaml_to_value("a: 1\na: 2", last_wins), Ok(json!({"a": 2})));
+        assert_eq!(
+            yaml_to_value("outer:\n  - k: 1\n    k: 1\n", lifted_policy),
+            Err(YamlRefusal {
+                kind: YamlRefusalKind::DuplicateKey,
+                at: Some((2, 5)),
+            })
+        );
     }
 
     #[test]

@@ -61,9 +61,9 @@ pub use ty::{
 };
 
 use constrain::{
-    Builder, FieldAccess, RecordUpdate, RouteWitnessCheck, RoutedWebCheck, SchemeApp, SuperVar,
-    measure_type_depth, promote_untyped_boundaries, reify_scheme, zonk, zonk_emitted,
-    zonk_reported,
+    Builder, CallbackResultCheck, FieldAccess, RecordUpdate, RouteWitnessCheck, RoutedWebCheck,
+    SchemeApp, SuperVar, measure_type_depth, promote_untyped_boundaries, reify_scheme, zonk,
+    zonk_emitted, zonk_reported,
 };
 use solve::solve_attributed;
 use ty::{Content, DutyOrigin, FlatType};
@@ -1135,6 +1135,30 @@ fn infer_core(
                     concrete_super_ok(interner, b, &ty, &enum_embeds)
                 }),
                 site.home,
+            ));
+        }
+    }
+    // A concrete-strength callback result is judged on its solved type: a
+    // function, or the wildcard (no known type), fails; a variable still
+    // generic passes, its instances reaching lowering's carrier check.
+    for CallbackResultCheck {
+        var,
+        span,
+        home,
+        origin,
+    } in &generated.callback_result_checks
+    {
+        let ty = lift!(zonk_emitted(&mut uf, budget, *var));
+        if matches!(ty, Ty::Fun(_, _) | Ty::Wildcard) {
+            let site = RefusalSite {
+                span: *span,
+                home,
+                origin: Some(origin),
+            };
+            let mut namer = lift!(unify::labelled_namer(&uf, interner, &[&ty]));
+            return Err(InferError::sited(
+                duty_refusal(interner, Owed::PlainCallbackResult, &ty, site, &mut namer),
+                home,
             ));
         }
     }
@@ -10481,6 +10505,236 @@ h x =
         let deferred = duty_refusal(deferred).map(|(owed, _)| owed);
         assert_eq!(eager, Some(Owed::PlainCallbackResult), "eager");
         assert_eq!(deferred, eager, "deferred must match eager");
+    }
+
+    /// The boxed-wrapper kernels the wrapper-duty tests call, each declared
+    /// over its kernel's own scheme.
+    const WRAPPER_STDLIB: [(&str, &str); 3] = [
+        (
+            "Ipe.Config",
+            "module Ipe.Config exposing (Decoder, string, int, field, succeed, map, andThen, map3)\n\n\
+             import Ipe.Ffi.Kernel as Kernel\n\n\
+             type Decoder a\n    = Decoder\n\n\
+             string : Decoder String\nstring = Kernel.kernel \"Config_string\"\n\n\
+             int : Decoder Int\nint = Kernel.kernel \"Config_int\"\n\n\
+             field : String -> Decoder a -> Decoder a\nfield = Kernel.kernel \"Config_field\"\n\n\
+             succeed : a -> Decoder a\nsucceed = Kernel.kernel \"Config_succeed\"\n\n\
+             map : (a -> b) -> Decoder a -> Decoder b\nmap = Kernel.kernel \"Config_map\"\n\n\
+             andThen : (a -> Decoder b) -> Decoder a -> Decoder b\n\
+             andThen = Kernel.kernel \"Config_andThen\"\n\n\
+             map3 : (a -> b -> c -> d) -> Decoder a -> Decoder b -> Decoder c -> Decoder d\n\
+             map3 = Kernel.kernel \"Config_map3\"\n",
+        ),
+        (
+            "Ipe.Task",
+            "module Ipe.Task exposing (succeed, map)\n\n\
+             import Ipe.Ffi.Kernel as Kernel\n\n\
+             succeed : a -> Task Error a\nsucceed = Kernel.kernel \"Task_succeed\"\n\n\
+             map : (a -> b) -> Task Error a -> Task Error b\nmap = Kernel.kernel \"Task_map\"\n",
+        ),
+        (
+            "Ipe.Cmd",
+            "module Ipe.Cmd exposing (map)\n\n\
+             import Ipe.Ffi.Kernel as Kernel\n\n\
+             map : (a -> b) -> Cmd a -> Cmd b\nmap = Kernel.kernel \"Cmd_map\"\n",
+        ),
+    ];
+
+    /// Infer `src` as module `Main` linked over [`WRAPPER_STDLIB`].
+    fn infer_over_wrapper_stdlib(src: &str) -> Option<DResult<SolvedTypes>> {
+        infer_over_wrapper_stdlib_with(&[("Main", src)])
+    }
+
+    /// Infer the user `modules`, the entry last, linked over [`WRAPPER_STDLIB`].
+    fn infer_over_wrapper_stdlib_with(modules: &[(&str, &str)]) -> Option<DResult<SolvedTypes>> {
+        let mut modules_src = WRAPPER_STDLIB.to_vec();
+        modules_src.extend_from_slice(modules);
+        let modules = modules_src;
+        let mut i = Interner::new();
+        let canon = canon_with_stdlib_origin(&modules, &mut i)?;
+        let entry = canon.last().map(|(path, _, _)| path.clone())?;
+        let linked =
+            ipe_canon::link::link(entry, canon.into_iter().map(|(_, cm, _)| cm).collect(), &i)
+                .ok()?;
+        Some(infer(&linked, &mut i))
+    }
+
+    /// The header every wrapper-duty case shares.
+    const WRAPPER_HDR: &str = "module Main exposing (main)\n\n\
+         import Ipe.Config as Config exposing (Decoder)\n\
+         import Ipe.Json.Decode as JD\n\
+         import Ipe.Json.Decode.Pipeline as JDP\n\
+         import Ipe.Db.Decode as DbD\n\
+         import Ipe.Cmd as Cmd\n\
+         import Ipe.Task as Task\n\n";
+
+    /// Wrapper and handler-class kernels whose callback returns a function, as `(what, body)`.
+    const WRAPPER_DUTY_CASES: [(&str, &str); 8] = [
+        (
+            "Config.map3 arrow result",
+            "main : Decoder (String -> String)\nmain =\n    \
+             Config.map3 (\\a b c -> \\n -> a ++ b ++ c ++ n)\n        \
+             (Config.field \"a\" Config.string) (Config.field \"b\" Config.string) \
+             (Config.field \"c\" Config.string)\n",
+        ),
+        (
+            "Config.map arrow result",
+            "main : Decoder (String -> String)\nmain =\n    \
+             Config.map (\\a -> \\n -> a ++ n) Config.string\n",
+        ),
+        (
+            "Json.Decode.map2 arrow result",
+            "main : JD.Decoder (String -> String)\nmain =\n    \
+             JD.map2 (\\a b -> \\n -> a ++ b ++ n) (JD.field \"a\" JD.string) \
+             (JD.field \"b\" JD.string)\n",
+        ),
+        (
+            "Json.Decode.map2 of a three-field constructor",
+            "type alias R =\n    { a : String, b : String, c : String }\n\n\
+             main : JD.Decoder R\nmain =\n    \
+             JD.map2 R (JD.field \"a\" JD.string) (JD.field \"b\" JD.string)\n        \
+             |> JDP.required \"c\" JD.string\n",
+        ),
+        (
+            "Task.map arrow result",
+            "main : Task Error (String -> String)\nmain =\n    \
+             Task.map (\\x -> \\y -> x ++ y) (Task.succeed \"a\")\n",
+        ),
+        (
+            "Db.Decode.map3 arrow result",
+            "main : DbD.Decoder (String -> String)\nmain =\n    \
+             DbD.map3 (\\a b c -> \\n -> a ++ b ++ c ++ n) (DbD.string \"a\") \
+             (DbD.string \"b\") (DbD.string \"c\")\n",
+        ),
+        (
+            "Cmd.map arrow message",
+            "main : Cmd msg -> Cmd (Int -> Int)\nmain c =\n    \
+             Cmd.map (\\m -> \\n -> n) c\n",
+        ),
+        (
+            "Config succeed-andThen pipeline over a curried constructor",
+            "type alias DbCfg =\n    { host : String, port : Int, name : String }\n\n\
+             main : Decoder DbCfg\nmain =\n    \
+             Config.succeed (\\h p n -> { host = h, port = p, name = n })\n        \
+             |> Config.andThen (\\f -> Config.map f (Config.field \"host\" Config.string))\n        \
+             |> Config.andThen (\\f -> Config.map f (Config.field \"port\" Config.int))\n        \
+             |> Config.andThen (\\f -> Config.map f (Config.field \"name\" Config.string))\n",
+        ),
+    ];
+
+    /// A callback returning a function to a wrapper or handler-class kernel is refused as IPE-T0014.
+    ///
+    /// The runtime `decode_mapN`, `task_map`, and `cmd_map` slots apply their
+    /// callback at its exact arity just as `List.map` does, so a boxed-wrapper
+    /// result or a non-`Pure` class exempts no kernel from the duty.
+    #[test]
+    fn a_wrapper_kernel_callback_returning_a_function_is_refused() {
+        for (what, body) in WRAPPER_DUTY_CASES {
+            let src = format!("{WRAPPER_HDR}{body}");
+            let solved = infer_over_wrapper_stdlib(&src);
+            let refused = matches!(
+                &solved,
+                Some(Err(Diagnostic::Type {
+                    msg: TypeError::SuperTypeUnsatisfied {
+                        owed: Owed::PlainCallbackResult,
+                        ..
+                    },
+                    ..
+                }))
+            );
+            assert!(
+                refused,
+                "{what} must be refused as IPE-T0014, got {solved:?}"
+            );
+        }
+    }
+
+    /// A generic forwarder over a wrapper or handler-class kernel still type-checks.
+    ///
+    /// The concrete strength lets a bare variable through, so `Codec.map`-style
+    /// forwarders stay accepted; a function reaching the variable through one
+    /// is refused at lowering instead.
+    #[test]
+    fn a_generic_forwarder_over_a_wrapper_kernel_type_checks() {
+        let body = "myMap : (a -> b) -> Decoder a -> Decoder b\nmyMap f d =\n    Config.map f d\n\n\
+                    tmap : (a -> b) -> Task Error a -> Task Error b\ntmap f t =\n    Task.map f t\n\n\
+                    cmap : (a -> b) -> Cmd a -> Cmd b\ncmap f c =\n    Cmd.map f c\n\n\
+                    main : Decoder Int\nmain =\n    myMap (\\s -> 1) Config.string\n";
+        let src = format!("{WRAPPER_HDR}{body}");
+        let solved = infer_over_wrapper_stdlib(&src);
+        assert!(
+            matches!(solved, Some(Ok(_))),
+            "a generic forwarder must type-check: {solved:?}"
+        );
+    }
+
+    /// A typed forwarder over a wrapper kernel, used at a function, is no type error.
+    ///
+    /// The concrete duty judges the kernel reference's own solved result, the
+    /// forwarder's rigid `b`, which passes; the function reaching `b` through
+    /// the use is lowering's generic-parameter carrier refusal. A duty carried
+    /// as a bound would ride the rigid into the forwarder's scheme and pre-empt
+    /// that refusal at the use.
+    #[test]
+    fn a_typed_wrapper_forwarder_used_at_a_function_is_left_to_lowering() {
+        let body = "tmap : (a -> b) -> Task Error a -> Task Error b\ntmap f t =\n    Task.map f t\n\n\
+                    main : Task Error (Int -> Int)\nmain =\n    tmap (\\x y -> x + y) (Task.succeed 1)\n";
+        let src = format!("{WRAPPER_HDR}{body}");
+        let solved = infer_over_wrapper_stdlib(&src);
+        assert!(
+            matches!(solved, Some(Ok(_))),
+            "the forwarder's use must reach lowering: {solved:?}"
+        );
+    }
+
+    /// An untyped binding over a wrapper kernel stays generic across modules.
+    ///
+    /// The concrete duty leaves the callback result a plain variable, so the
+    /// boundary promotion quantifies it and each importer instantiates it at
+    /// its own message type.
+    #[test]
+    fn an_untyped_wrapper_helper_generalizes_across_modules() {
+        let lib = "module Lib exposing (lift)\n\n\
+                   import Ipe.Cmd as Cmd\n\n\
+                   lift =\n    \\toMsg c -> Cmd.map toMsg c\n";
+        let main = "module Main exposing (main, other)\n\n\
+                    import Lib\n\n\
+                    type Msg\n    = Got Int\n\n\
+                    type Other\n    = Took Int\n\n\
+                    main : Cmd Int -> Cmd Msg\nmain c =\n    Lib.lift Got c\n\n\
+                    other : Cmd Int -> Cmd Other\nother c =\n    Lib.lift Took c\n";
+        let solved = infer_over_wrapper_stdlib_with(&[("Lib", lib), ("Main", main)]);
+        assert!(
+            matches!(solved, Some(Ok(_))),
+            "an untyped wrapper helper must generalize: {solved:?}"
+        );
+    }
+
+    /// A wrapper kernel's callback result solved to a function through an untyped binding is refused.
+    ///
+    /// The concrete duty reads the solved type wherever the reference sits:
+    /// the binding's own callback is a curried lambda, so no generalization
+    /// leaves it generic.
+    #[test]
+    fn an_untyped_wrapper_binding_returning_a_function_is_refused() {
+        let body = "curried =\n    Task.map (\\x y -> x + y) (Task.succeed 1)\n\n\
+                    main : Int\nmain =\n    1\n";
+        let src =
+            format!("module Main exposing (main, curried)\n\nimport Ipe.Task as Task\n\n{body}");
+        let solved = infer_over_wrapper_stdlib(&src);
+        assert!(
+            matches!(
+                &solved,
+                Some(Err(Diagnostic::Type {
+                    msg: TypeError::SuperTypeUnsatisfied {
+                        owed: Owed::PlainCallbackResult,
+                        ..
+                    },
+                    ..
+                }))
+            ),
+            "an untyped curried wrapper callback must be IPE-T0014: {solved:?}"
+        );
     }
 
     /// A type that meets every obligation it is checked against has no duty

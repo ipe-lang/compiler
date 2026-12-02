@@ -204,7 +204,7 @@ where
     // catch (e.g. `Set` writing a string into an int field) is rejected HERE, so
     // the result is either a well-typed `Model` or `None` (refuse), never a
     // coerced value.
-    serde_json::from_slice(&bytes).ok()
+    crate::json_text::from_slice(&bytes).ok()
 }
 
 /// Compute the field's next JSON value under the closed op: `Ok(None)`
@@ -387,7 +387,7 @@ where
     // Decode the baked datum. A decode failure is unreachable for
     // compiler-emitted JSON; it fails closed (model unchanged) rather than
     // panicking, so even a corrupt constant can never tear the Model.
-    match serde_json::from_str::<Transition>(default_json) {
+    match crate::json_text::from_str::<Transition>(default_json) {
         Ok(baked) => apply_transition(&baked, model),
         Err(_) => model,
     }
