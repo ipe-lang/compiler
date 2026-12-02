@@ -29,7 +29,7 @@ The per-shape demos linked from [`docs/shapes/`](../docs/shapes/) live under
 | web | `shapes/web/server-mount` | A plain-`main` `Task` `Ipe.Server.Http` server that answers a JSON `/health` route AND mounts a full `Ipe.Tea.Web` (TEA) app at `/` behind the same `Server.listen`. `Web.embed` yields a mountable `WebApp` and `Server.mountApp` serves it beside ordinary `Server.get` handlers — one binary, an API and an interactive UI. |
 | script | `shapes/script/release-preflight` | A plain-`main` batch program (no TEA loop): a release-preflight check run to completion. The worked example for the `Ipe.Task` guide and the `do`-notation idiom. |
 | script | `shapes/script/word-frequency` | A plain-`main` batch program: a paragraph reduced to its three most common words via one `List` pipeline (tokenize, tally, rank, take). The worked example for the `Ipe.List` and `Ipe.String` guides and the pipe idiom. |
-| script | `shapes/script/parse-port` | A plain-`main` batch program demonstrating parse-don't-validate: a `String -> Maybe Port` boundary parser so no downstream code re-checks the range. The worked example for the parse-don't-validate idiom. |
+| script | `shapes/script/parse-port` | A plain-`main` batch program demonstrating parse-don't-validate: a `String -> Maybe Net.Port` boundary parser through the opaque `Ipe.Net` port, so no downstream code re-checks the range. The worked example for the parse-don't-validate idiom. |
 
 ## FFI examples
 
