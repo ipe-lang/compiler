@@ -1996,7 +1996,10 @@ pub fn install_set(
     Ok(items.into_iter().map(|item| item.pkg).zip(paths).collect())
 }
 
-/// Write every proven-installable inspection of `items` into `cache` as [`install_set`] does, keeping what it replaced aside until the returned install is kept or undone (see [`FfiCache::write_pending`]).
+/// Write every proven-installable inspection of `items` into `cache` as [`install_set`] does.
+///
+/// What the write replaced is kept aside until the returned install is kept
+/// or undone (see [`FfiCache::write_pending`]).
 ///
 /// # Errors
 ///
@@ -2920,6 +2923,13 @@ pub fn shake_bindings(source: &str, reached: &BTreeSet<String>) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Whether the cache entry `name` is a write-in-progress `.tmp` file.
+    fn is_tmp(name: &str) -> bool {
+        std::path::Path::new(name)
+            .extension()
+            .is_some_and(|ext| ext == "tmp")
+    }
+
     use super::*;
     use serde_json::json;
 
@@ -3487,7 +3497,7 @@ mod tests {
             vec![Installable::decode(&versioned_json("alpha", "0.2.0")).expect("installable")];
         let (_, undone) = install_set_pending(&cache, upgrade).expect("the upgrade writes");
         for name in names_under(cache.root()) {
-            if name.ends_with(".tmp") {
+            if is_tmp(&name) {
                 std::fs::remove_file(cache.root().join(&name)).expect("drop a kept-aside sibling");
             }
         }
@@ -3525,9 +3535,7 @@ mod tests {
             .expect("removes")
             .expect("a cache");
         assert!(
-            texts_under(cache.root())
-                .keys()
-                .all(|name| name.ends_with(".tmp")),
+            texts_under(cache.root()).keys().all(|name| is_tmp(name)),
             "control: every artifact is removed while pending"
         );
         undone.undo();
@@ -3571,7 +3579,7 @@ mod tests {
         assert_eq!(paths.len(), 2, "control: both packages are reported");
         let after = texts_under(cache.root());
         assert!(
-            after.keys().all(|name| !name.ends_with(".tmp")),
+            after.keys().all(|name| !is_tmp(name)),
             "no kept-aside sibling outlives a kept install: {:?}",
             after.keys()
         );

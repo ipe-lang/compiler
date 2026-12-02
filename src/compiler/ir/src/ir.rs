@@ -2009,13 +2009,13 @@ impl IrType {
                 let mut ret = *ret;
                 loop {
                     match ret {
-                        Self::Fun(more, rest)
-                        | Self::SharedFun(more, rest)
-                        | Self::FnOnceChain(more, rest)
+                        Self::Fun(more, next_ret)
+                        | Self::SharedFun(more, next_ret)
+                        | Self::FnOnceChain(more, next_ret)
                             if !more.is_empty() =>
                         {
                             params.extend(more);
-                            ret = *rest;
+                            ret = *next_ret;
                         }
                         last => break Self::FnOnceChain(params, Box::new(last)),
                     }

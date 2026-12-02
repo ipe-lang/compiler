@@ -4475,9 +4475,9 @@ fn case_with_todo_arm_still_requires_all_constructors() {
 
 /// The applicative record-codec builder seed — `object ctor` for a `Builder`
 /// wrapping a `{} -> Decoder ctor` factory — routes a curried constructor
-/// through a decoder field by a type variable. The generic accumulator emits a
-/// `Clone`-bounded carrier the boxed constructor cannot satisfy, so it must
-/// fail closed with IPE-L0107 (the sanctioned form is the direct
+/// through a decoder field by a type variable: a function entering a decoder
+/// anywhere but a saturated `succeed`, so it must fail closed with IPE-L0114
+/// (the sanctioned form is the direct
 /// `Decode.succeed ctor |> Pipeline.required …` pipeline, covered by the
 /// `lower_pipeline_curried_constructor_compiles` contrapositive below).
 #[test]
@@ -4503,15 +4503,15 @@ fn lower_codec_builder_seed_fn_through_type_var_gated() {
          personBuilder =\n    object mkPerson\n\
          main =\n    personBuilder\n"
     );
-    assert_rejected("lower_codec_builder_seed", &src, "IPE-L0107");
+    assert_rejected("lower_codec_builder_seed", &src, "IPE-L0114");
 }
 
 /// The full applicative builder chain — `object ctor |> field … |> field …`
 /// applying the curried constructor one argument at a time through the
 /// accumulator's decoder — requires nested-closure lowering of a curried
 /// constructor across a generic carrier frontier that is not implemented (the
-/// `and_map_curried_stays_gated` boundary). It must fail closed with IPE-L0107,
-/// never a silent accept that later `cargo`-fails (probed: bypassing the gate
+/// `and_map_curried_stays_gated` boundary). The constructor is a function in a
+/// decoder's payload, so it must fail closed with IPE-L0114, never a silent accept that later `cargo`-fails (probed: bypassing the gate
 /// emits a curry-arity `E0308` plus a `Box`/`Arc` decoder-payload frontier
 /// `E0308`).
 #[test]
@@ -4551,7 +4551,7 @@ fn lower_codec_builder_field_chain_gated() {
          \x20       |> field \"b\" .b intCodec\n\
          main =\n    acc\n"
     );
-    assert_rejected("lower_codec_builder_chain", &src, "IPE-L0107");
+    assert_rejected("lower_codec_builder_chain", &src, "IPE-L0114");
 }
 
 /// CONTRAPOSITIVE: the sanctioned record-codec decode form — a monomorphic

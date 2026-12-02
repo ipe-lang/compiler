@@ -2507,6 +2507,11 @@ fn lower_bare_kernel(
     i: &mut Interner,
 ) -> DResult<(DResult<ipe_ir::Program>, Span)> {
     let body_span = Span::new(90, 98);
+    // The registry id the resolver pre-resolves, so a registered kernel takes the fast path.
+    let id = KernelFn::ALL.iter().copied().find(|k| {
+        let def = k.def();
+        def.qualifier == module && def.name == name
+    });
     let f = i.intern("f")?;
     let module = i.intern(module)?;
     let name = i.intern(name)?;
@@ -2515,14 +2520,7 @@ fn lower_bare_kernel(
         name: Located::new(Span::new(88, 89), f),
         free_vars: Vec::new(),
         patterns: Vec::new(),
-        body: Located::new(
-            body_span,
-            canon::Expr_::VarKernel {
-                id: None,
-                module,
-                name,
-            },
-        ),
+        body: Located::new(body_span, canon::Expr_::VarKernel { id, module, name }),
         ty: con_int(i)?,
     };
     let mut regions = BTreeMap::new();

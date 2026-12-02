@@ -2815,7 +2815,7 @@ fn add_one(
     // author-declared adapter/struct/enum flows through the same `PkgInfo` gate
     // and the unforgeable `FfiInterface` module as an inspected binding.
     let rust_ffi = project_rust_ffi(project_root)?
-        .ok_or_else(|| CliError::Usage(text::msg::rust_ffi_no_manifest()))?;
+        .ok_or_else(|| CliError::ProjectRefused(text::msg::rust_ffi_no_manifest()))?;
     let defines = scan_foreign_defines(&project_root.join("src"))?;
     let doc_text = merge_project_provides(&defines, &rust_ffi, &doc_text, krate.name().as_str())?;
     let build_stage = Stage::with_mode(std::io::stderr(), mode, format!("building {crate_label}…"));
@@ -2843,11 +2843,11 @@ fn add_one(
 /// The project directory at `project_root`, held for a `package.ipe` edit.
 ///
 /// # Errors
-/// [`CliError::Usage`] when `project_root` holds no `package.ipe`;
+/// [`CliError::ProjectRefused`] when `project_root` holds no `package.ipe`;
 /// [`CliError::Io`] when the directory cannot be opened.
 fn held_rust_project(project_root: &Path) -> Result<crate::output_dir::held::HeldDir, CliError> {
     if crate::project::manifest_in_dir(project_root).is_none() {
-        return Err(CliError::Usage(text::msg::rust_ffi_no_manifest()));
+        return Err(CliError::ProjectRefused(text::msg::rust_ffi_no_manifest()));
     }
     crate::output_dir::held::HeldDir::open_following(project_root)?.ok_or_else(|| CliError::Io {
         path: project_root.to_path_buf(),
@@ -2932,7 +2932,12 @@ fn drop_removed_crate(
     raw: &str,
     slug: &ipe_ffi::driver::FfiSlug,
 ) -> Result<(), CliError> {
-    drop_removed_crate_with(project_root, raw, slug, |edit, project| edit.apply(project))
+    drop_removed_crate_with(
+        project_root,
+        raw,
+        slug,
+        crate::package_manifest::ManifestEdit::apply,
+    )
 }
 
 /// [`drop_removed_crate`], the planned `package.ipe` edit written through `apply`.
@@ -4925,7 +4930,9 @@ mod tests {
         let root = package_ipe_project("add-features", "");
         let krate = CrateName::parse("postgres").expect("a crate name");
         let mut doc = inspection_doc("postgres");
-        doc["features"] = serde_json::json!(["with-chrono"]);
+        doc.as_object_mut()
+            .expect("an inspection doc is an object")
+            .insert("features".into(), serde_json::json!(["with-chrono"]));
         let recorded = record_added_crate(&root, &krate, installable_doc(&doc));
         let rust_ffi = read_rust_ffi(&root);
         let _ = std::fs::remove_dir_all(&root);
@@ -4968,7 +4975,10 @@ mod tests {
         let before = cache_texts(&root);
         let manifest_before = std::fs::read_to_string(root.join(PROJECT_MANIFEST));
         let mut upgrade = inspection_doc("postgres");
-        upgrade["version"] = serde_json::json!("0.2.0");
+        upgrade
+            .as_object_mut()
+            .expect("an inspection doc is an object")
+            .insert("version".into(), serde_json::json!("0.2.0"));
         let refused = record_added_crate_with(&root, &krate, installable_doc(&upgrade), |_, _| {
             Err(CliError::ProjectRefused(
                 text::msg::package_manifest_changed(),
@@ -5086,7 +5096,10 @@ mod tests {
             "\n    , rustDependencies = [ rustDep \"postgres\" \"*\", rustDep \"mysql\" \"*\" ]",
         );
         let mut malformed = inspection_doc("mysql");
-        malformed["functions"] = serde_json::json!(7);
+        malformed
+            .as_object_mut()
+            .expect("an inspection doc is an object")
+            .insert("functions".into(), serde_json::json!(7));
         let output = serde_json::json!([inspection_doc("postgres"), malformed]);
         let installed = read_rust_ffi(&root)
             .and_then(|rust_ffi| install_regen_output(&root, &rust_ffi, &output.to_string()));
@@ -5104,7 +5117,10 @@ mod tests {
             "\n    , rustDependencies = [ rustDep \"postgres\" \"*\" ]\n    , wrapper = Wrapper { path = \"wrappers/engine\", expose = [ \"shift\" ] }",
         );
         let mut wrapper = inspection_doc("engine_wrap");
-        wrapper["wrapperPath"] = serde_json::json!("wrappers/engine");
+        wrapper
+            .as_object_mut()
+            .expect("an inspection doc is an object")
+            .insert("wrapperPath".into(), serde_json::json!("wrappers/engine"));
         let rust_ffi = read_rust_ffi(&root);
         let installed = rust_ffi.and_then(|rust_ffi| {
             install_project_set(

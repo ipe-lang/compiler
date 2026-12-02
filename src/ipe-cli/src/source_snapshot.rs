@@ -1865,6 +1865,7 @@ mod tests {
         let moved = base.path().join("moved");
         std::fs::rename(&project, &moved).expect("rename the project away");
         std::fs::create_dir(&project).expect("plant a project at the old path");
+        std::fs::create_dir(project.join("src")).expect("the planted project has a source root");
         std::fs::write(
             project.join(crate::package_manifest::PACKAGE_IPE),
             "module Package exposing (package)\n\npackage =\n    { name = \"planted\", rustDependencies = [ rustDep \"planted\" \"*\" ] }\n",
