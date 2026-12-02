@@ -562,13 +562,13 @@ const UNROUTED: &[(&str, &str, usize, &str)] = &[
     (
         "ffi.rs",
         "install_registry_deps_for_project",
-        6,
+        3,
         "an inspector, jail, toolchain, or scratch-space failure: neither an argument nor the project",
     ),
     (
         "ffi.rs",
         "install_wrapper",
-        5,
+        4,
         "an inspector, jail, toolchain, or scratch-space failure: neither an argument nor the project",
     ),
     (
@@ -616,7 +616,7 @@ const UNROUTED: &[(&str, &str, usize, &str)] = &[
     (
         "ffi.rs",
         "run_install",
-        10,
+        6,
         "argument misuse, a refused manifest, and an inspector failure in one command body",
     ),
     (

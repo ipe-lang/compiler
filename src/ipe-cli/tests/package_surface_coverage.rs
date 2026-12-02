@@ -19,7 +19,19 @@ use ipe::coverage::package_surface::{
     CapabilityDeclaredColumn, DepKindLabel, PackageItem, PackageSurface, PinnedAndHashedColumn,
     ProvenanceScannedColumn, SemverSatisfiedColumn,
 };
-use ipe::project::{IpeDep, RustDep};
+use ipe::project::{IpeDep, RustDepSpec};
+
+/// The fixture version pin `raw`.
+#[allow(clippy::expect_used)] // test fixture: a literal pin that fails to parse IS the failure
+fn pin(raw: &str) -> ipe_ffi::driver::VersionPin {
+    ipe_ffi::driver::VersionPin::parse(raw).expect("fixture pin")
+}
+
+/// The fixture crate feature `raw`.
+#[allow(clippy::expect_used)] // test fixture: a literal feature that fails to parse IS the failure
+fn feature(raw: &str) -> ipe_ffi::pkginfo::FeatureName {
+    ipe_ffi::pkginfo::FeatureName::parse(raw).expect("fixture feature")
+}
 
 /// Path to the `sp2_manifest` fixture project, which has index/git/path/native
 /// deps in one manifest and no `ipe.lock`.
@@ -126,9 +138,9 @@ fn pinned_and_hashed_is_not_applicable_for_native_dep() {
         name: "stripe".to_owned(),
         kind: DepKindLabel::Native,
         ipe_dep: None,
-        rust_dep: Some(RustDep {
-            version: "=1.0.0".to_owned(),
-            features: vec!["blocking".to_owned()],
+        rust_dep: Some(RustDepSpec {
+            pin: Some(pin("=1.0.0")),
+            features: vec![feature("blocking")],
         }),
     };
     assert!(
@@ -199,9 +211,9 @@ fn semver_satisfied_is_not_applicable_for_native_dep() {
         name: "uuid".to_owned(),
         kind: DepKindLabel::Native,
         ipe_dep: None,
-        rust_dep: Some(RustDep {
-            version: "1.10".to_owned(),
-            features: vec![],
+        rust_dep: Some(RustDepSpec {
+            pin: Some(pin("1.10")),
+            features: Vec::new(),
         }),
     };
     assert!(
@@ -235,9 +247,9 @@ fn capability_declared_is_ok_when_manifest_declares_capabilities() {
         name: "stripe".to_owned(),
         kind: DepKindLabel::Native,
         ipe_dep: None,
-        rust_dep: Some(RustDep {
-            version: "=1.0.0".to_owned(),
-            features: vec![],
+        rust_dep: Some(RustDepSpec {
+            pin: Some(pin("=1.0.0")),
+            features: Vec::new(),
         }),
     };
     assert!(
@@ -272,9 +284,9 @@ fn provenance_scanned_is_not_applicable_for_native_dep() {
         name: "uuid".to_owned(),
         kind: DepKindLabel::Native,
         ipe_dep: None,
-        rust_dep: Some(RustDep {
-            version: "1.10".to_owned(),
-            features: vec![],
+        rust_dep: Some(RustDepSpec {
+            pin: Some(pin("1.10")),
+            features: Vec::new(),
         }),
     };
     assert!(

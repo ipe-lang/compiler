@@ -236,7 +236,11 @@ impl SourceSnapshot {
             .keys()
             .map(|module| (module.clone(), SourceDir::Src))
             .collect();
-        let catalog = load_catalog(root.cache_dir()?.as_ref())?;
+        let catalog = load_catalog(
+            root.cache_dir()?.as_ref(),
+            &root.manifest().rust_ffi,
+            root.path(),
+        )?;
         let (modules, ffi) = universe(sources, &own, &catalog)?;
         let tests = tests
             .into_iter()
@@ -987,6 +991,10 @@ mod tests {
         view.module(&path(module))
             .map(|held| (held.text(), held.origin()))
     }
+
+    /// The `package.ipe` field declaring the crate `tm`, which a cached `tm` must be.
+    #[cfg(unix)]
+    const TM_DEP: &str = "rustDependencies = [ rustDep \"tm\" \"*\" ]";
 
     /// Install the crate `slug` in the FFI cache of the project at `project`.
     #[cfg(unix)]
@@ -1805,6 +1813,7 @@ mod tests {
         let spec = module_source("Spec", &[]);
         let claimed = resolve(
             &SourceTree::main(MAIN)
+                .field(TM_DEP)
                 .test_module("Spec", &spec)
                 .test_module("Rust.Tm", &module_source("Rust.Tm", &[])),
         );
@@ -1822,7 +1831,11 @@ mod tests {
             ),
             "{refused:?}"
         );
-        let clean = resolve(&SourceTree::main(MAIN).test_module("Spec", &spec));
+        let clean = resolve(
+            &SourceTree::main(MAIN)
+                .field(TM_DEP)
+                .test_module("Spec", &spec),
+        );
         install_crate(clean.root().path(), "tm");
         let snapshot = read(&clean, Limits::DEFAULT).expect("the build reads");
         let view = test_view(&snapshot, "Spec").expect("the test view prepares");
@@ -1843,6 +1856,7 @@ mod tests {
     fn cache_planted_at_the_old_path_is_never_read() {
         let base = crate::scratch::ScratchDir::new("ipe-snapshot-cache").expect("scratch base");
         let scratch = SourceTree::main(MAIN)
+            .field(TM_DEP)
             .test_module("Spec", &module_source("Spec", &[]))
             .resolve_under(base.path())
             .expect("resolve the tree");
@@ -1851,6 +1865,11 @@ mod tests {
         let moved = base.path().join("moved");
         std::fs::rename(&project, &moved).expect("rename the project away");
         std::fs::create_dir(&project).expect("plant a project at the old path");
+        std::fs::write(
+            project.join(crate::package_manifest::PACKAGE_IPE),
+            "module Package exposing (package)\n\npackage =\n    { name = \"planted\", rustDependencies = [ rustDep \"planted\" \"*\" ] }\n",
+        )
+        .expect("the planted project declares its crate");
         install_crate(&project, "planted");
         let snapshot = read(&scratch, Limits::DEFAULT).expect("read through the held root");
         assert_eq!(slugs(snapshot.ffi()), ["tm"]);

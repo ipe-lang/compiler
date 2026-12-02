@@ -46,12 +46,22 @@ fn full_manifest_round_trips_every_section() {
         "local should be the path escape",
     );
 
-    // [rust.dependencies]: a bare version and an inline table with features.
-    let uuid = m.rust_dependencies.get("uuid").expect("uuid present");
-    assert_eq!(uuid.version, "1.10");
-    let stripe = m.rust_dependencies.get("stripe").expect("stripe present");
-    assert_eq!(stripe.version, "=1.0.0");
-    assert_eq!(stripe.features, vec!["blocking", "webhooks"]);
+    // rustDependencies: a bare version and a pin with features, parsed typed.
+    let crate_dep = |raw: &str| {
+        let name = ipe_ffi::driver::CrateName::parse(raw).expect("fixture crate name");
+        m.rust_ffi.dependencies.get(&name).cloned()
+    };
+    let uuid = crate_dep("uuid").expect("uuid present");
+    assert_eq!(
+        uuid.pin.as_ref().map(ipe_ffi::driver::VersionPin::as_str),
+        Some("1.10")
+    );
+    let stripe = crate_dep("stripe").expect("stripe present");
+    assert_eq!(
+        stripe.pin.as_ref().map(ipe_ffi::driver::VersionPin::as_str),
+        Some("=1.0.0")
+    );
+    assert_eq!(stripe.feature_names(), vec!["blocking", "webhooks"]);
 
     // [capabilities]: parsed into the same typed set the compiler infers.
     assert_eq!(
