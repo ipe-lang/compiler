@@ -21,9 +21,31 @@ pub enum JsonTextError {
         at: Option<(usize, usize)>,
     },
     /// The text is not one JSON value.
-    Text(serde_json::Error),
+    Text(SerdeFailure),
     /// The JSON value does not have the target type's shape.
-    Shape(serde_json::Error),
+    Shape(SerdeFailure),
+}
+
+/// A `serde_json` failure, sealed: it reads out only as
+/// [`JsonTextError::render`]'s fixed text, its end-of-input kind, or (through
+/// `Debug`) its category — never the input it refused, which a `serde_json`
+/// data error quotes in its own `Display` and `Debug`.
+pub struct SerdeFailure(serde_json::Error);
+
+impl SerdeFailure {
+    /// Whether the text ended before one JSON value was complete.
+    #[must_use]
+    pub fn is_eof(&self) -> bool {
+        self.0.is_eof()
+    }
+}
+
+impl std::fmt::Debug for SerdeFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SerdeFailure")
+            .field(&self.0.classify())
+            .finish()
+    }
 }
 
 impl JsonTextError {
@@ -49,8 +71,8 @@ impl JsonTextError {
                 refusal.text()
             ),
             Self::Tree { refusal, at: None } => format!("json parse: {}", refusal.text()),
-            Self::Text(error) => json_failure_text(error, JsonSource::Text),
-            Self::Shape(error) => json_failure_text(error, JsonSource::Value),
+            Self::Text(SerdeFailure(error)) => json_failure_text(error, JsonSource::Text),
+            Self::Shape(SerdeFailure(error)) => json_failure_text(error, JsonSource::Value),
         }
     }
 }
@@ -105,7 +127,7 @@ fn parse<'de, R: serde_json::de::Read<'de>>(
             refusal,
             at: cause.map(|cause| (cause.line(), cause.column())),
         },
-        TreeParseError::Format(error) => JsonTextError::Text(error),
+        TreeParseError::Format(error) => JsonTextError::Text(SerdeFailure(error)),
     })
 }
 
@@ -116,10 +138,10 @@ fn from_tree<T: DeserializeOwned>(tree: &JsonVal) -> Result<T, JsonTextError> {
         refusal: TreeRefusal::NestingBackstop,
         at: None,
     })?;
-    serde_json::from_value(value).map_err(JsonTextError::Shape)
+    serde_json::from_value(value).map_err(|error| JsonTextError::Shape(SerdeFailure(error)))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
 
@@ -170,5 +192,17 @@ mod tests {
         assert_eq!(value.ok().map(|m| m.len()), Some(2));
         let shape = from_str::<Vec<i64>>("{\"a\":1}");
         assert!(matches!(shape, Err(JsonTextError::Shape(_))));
+    }
+
+    /// A `serde_json` data error quotes the value it refused; neither the
+    /// error's `Debug` nor its rendered text may carry it.
+    #[test]
+    fn a_shape_failure_never_echoes_the_refused_value() {
+        let error = from_str::<Vec<i64>>("[\"SENTINEL-SECRET\"]").err();
+        assert!(matches!(error, Some(JsonTextError::Shape(_))), "{error:?}");
+        let debug = format!("{error:?}");
+        let rendered = error.map(|e| e.render()).unwrap_or_default();
+        assert!(!debug.contains("SENTINEL"), "{debug}");
+        assert!(!rendered.contains("SENTINEL"), "{rendered}");
     }
 }

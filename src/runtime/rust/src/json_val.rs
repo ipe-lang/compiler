@@ -1108,7 +1108,7 @@ impl TreeParse {
     /// [`TreeParseError::Tree`] when the reader refused, otherwise
     /// [`TreeParseError::Format`] carrying the format's own error.
     pub fn settle<E>(self, result: Result<JsonVal, E>) -> Result<JsonVal, TreeParseError<E>> {
-        match (self.refused.get(), result) {
+        match (self.refused.into_inner(), result) {
             (Some(refusal), Ok(_)) => Err(TreeParseError::Tree {
                 refusal,
                 cause: None,
