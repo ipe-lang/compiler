@@ -2887,6 +2887,10 @@
         "members": [
           {
             "type": "PATTERN",
+            "value": "0x[0-9a-fA-F]+"
+          },
+          {
+            "type": "PATTERN",
             "value": "\\d+\\.\\d+([eE][+-]?\\d+)?"
           },
           {

@@ -320,6 +320,58 @@ fn parse_integer_out_of_range() {
     assert_rejected("parse_int_range", &src, "IPE-P0013");
 }
 
+/// A hex Int literal past `i64::MAX` is out of range, never a wrapped value.
+#[test]
+fn parse_hex_out_of_range() {
+    for (name, lit) in [
+        ("parse_hex_range_2p63", "0x8000000000000000"),
+        ("parse_hex_range_max_u64", "0xFFFFFFFFFFFFFFFF"),
+        ("parse_hex_range_binary_minus", "1 - 0x8000000000000000"),
+    ] {
+        let src = format!("{HEAD}main =\n    {lit}\n");
+        assert_rejected(name, &src, "IPE-P0013");
+    }
+}
+
+/// Every malformed hex literal is IPE-P0078: no digit, a glued name
+/// character, an uppercase marker, a seventeenth digit, a fraction.
+#[test]
+fn parse_hex_malformed() {
+    for (name, lit) in [
+        ("parse_hex_no_digits", "0x"),
+        ("parse_hex_not_digit", "0xFG"),
+        ("parse_hex_separator", "0xFF_FF"),
+        ("parse_hex_upper_marker", "0XFF"),
+        ("parse_hex_too_many", "0x00000000000000001"),
+        ("parse_hex_fraction", "0x1.5"),
+    ] {
+        let src = format!("{HEAD}main =\n    {lit}\n");
+        assert_rejected(name, &src, "IPE-P0078");
+    }
+}
+
+/// Each IPE-P0078 remedy compiles: the literal written the way the fix says.
+#[test]
+fn parse_hex_remedies_compile() {
+    for (name, lit) in [
+        ("parse_hex_remedy_digit", "0x0"),
+        ("parse_hex_remedy_lower", "0xFF"),
+        ("parse_hex_remedy_sixteen", "0x0000000000000001"),
+        ("parse_hex_remedy_max", "0x7FFFFFFFFFFFFFFF"),
+        ("parse_hex_remedy_min", "(-0x8000000000000000)"),
+        ("parse_hex_remedy_separator", "0xFFFF"),
+    ] {
+        let src = format!(
+            "{HEAD}import Ipe.Io as Io\nimport Ipe.String\nmain =\n    Io.println (String.fromInt {lit})\n"
+        );
+        assert_compiles(name, &src);
+    }
+    let fraction = format!(
+        "{HEAD}import Ipe.Io as Io\nimport Ipe.String\nmain =\n    Io.println (String.fromFloat 1.5)\n"
+    );
+    assert_compiles("parse_hex_remedy_fraction", &fraction);
+}
+
 /// An unterminated block comment (`{-` never closed).
 #[test]
 fn parse_unterminated_block_comment() {

@@ -36,7 +36,8 @@ bound would accept the same input. Both surface the same way — see
 ## `Int` arithmetic
 
 `Int` ranges from `-9223372036854775808` to `9223372036854775807` (64-bit
-two's-complement). `+`, `-`, `*`, and `//` either return the exact result or
+two's-complement), spelled `-0x8000000000000000` to `0x7FFFFFFFFFFFFFFF` in
+hex. `+`, `-`, `*`, and `//` either return the exact result or
 end in a typed `IntOverflow` error — never a wrapped number. This also covers
 the least `Int` divided by `-1`, and `negate` or `abs` of the least `Int`,
 each of which has no result in range:

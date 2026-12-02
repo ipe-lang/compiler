@@ -839,3 +839,28 @@ fn a_web_first_two_program_project_builds_its_web_entry() -> Result<(), Box<dyn 
     }
     Ok(())
 }
+
+/// Hex Int literals in expression and pattern position, `i64::MIN` included,
+/// emit decimal Rust that builds and runs.
+#[test]
+fn hex_literal_builds() {
+    let src = "module Main exposing (main)\n\
+        import Ipe.Io as Io\n\
+        import Ipe.String\n\
+        minInt : Int\n\
+        minInt =\n\
+        \x20   -0x8000000000000000\n\
+        classify : Int -> Int\n\
+        classify n =\n\
+        \x20   case n of\n\
+        \x20       0x0A ->\n\
+        \x20           1\n\
+        \n\
+        \x20       -0x10 ->\n\
+        \x20           2\n\
+        \n\
+        \x20       _ ->\n\
+        \x20           0\n\
+        main = Io.println (String.fromInt (0x0663 + classify 10 + classify (-16) + classify minInt))\n";
+    assert_accepted("hex_literal", src, "1638\n");
+}

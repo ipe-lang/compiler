@@ -72,7 +72,7 @@
     ;; Module paths, types and constructors all start upper-case.
     ("\\_<[A-Z][A-Za-z0-9_']*\\_>" . font-lock-type-face)
     ("'\\(?:\\\\.\\|[^'\\\\\n]\\)'" . font-lock-string-face)
-    ("\\_<[0-9]+\\(?:\\.[0-9]+\\)?\\_>" . font-lock-constant-face))
+    ("\\_<\\(?:0x[0-9A-Fa-f]+\\|[0-9]+\\(?:\\.[0-9]+\\)?\\)\\_>" . font-lock-constant-face))
   "Highlighting rules for `ipe-mode'.")
 
 (defvar ipe-mode-map
