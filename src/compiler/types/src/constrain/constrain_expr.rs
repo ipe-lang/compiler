@@ -1,6 +1,6 @@
 use super::{
     BTreeMap, Builder, CallSite, CalleeName, Content, DResult, Diagnostic, FieldAccess, FlatType,
-    RecordUpdate, STAGE, Span, Symbol, TyBounds, VarId, canon,
+    RecordUpdate, STAGE, Span, Symbol, VarId, canon,
 };
 
 impl Builder<'_> {

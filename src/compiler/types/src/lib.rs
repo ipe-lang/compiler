@@ -1009,12 +1009,12 @@ fn infer_core(
             Content::Super {
                 rigid: Some(name), ..
             } if *literal
-                && VarName::of_skolem(interner, *name).class() == Some(TypeClass::Number) =>
+                && VarName::of_skolem(interner, name).class() == Some(TypeClass::Number) =>
             {
                 return Err(InferError::sited(
                     declared_class_refusal(
                         interner,
-                        *name,
+                        name,
                         ipe_diagnostics::ClassRefusal::NumberLiteral,
                         *span,
                     ),

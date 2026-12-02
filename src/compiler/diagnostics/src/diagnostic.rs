@@ -3966,7 +3966,7 @@ fn type_help(msg: &TypeError) -> Vec<HelpLine> {
                 .into(),
         )],
         TypeError::DeclaredClassRefusal { var, reason } => {
-            vec![HelpLine::Note(class_refusal_help(var, *reason))]
+            vec![HelpLine::Note(class_refusal_help(var, *reason).into())]
         }
         TypeError::SuperTypeUnsatisfied {
             origin: Some(origin),
