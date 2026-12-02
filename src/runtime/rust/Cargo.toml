@@ -380,13 +380,13 @@ uuid = ["dep:uuid"]
 random = []
 # The cryptographic floor: `crypto_core.rs` (SHA-2 hash + HMAC + RSA-gated arm +
 # constant-time compare + entropy pair + typed Key/Mac). Pulls `sha2` / `hmac` /
-# `subtle` and their subtrees (`getrandom` is always present), plus `encoding` (the floor's inline
+# `subtle` / `zeroize` (a `Key`'s raw bytes are scrubbed on drop) and their subtrees (`getrandom` is always present), plus `encoding` (the floor's inline
 # base64url encoder is crate-free, but the heavy `crypto`/`jwt` consumers that
 # imply `crypto-core` also need the codec crates, so folding `encoding` here keeps
 # the graph closed at `--no-default-features`). Every heavier crypto surface
 # (`crypto`/`jwt`) and every floor-reaching surface (`db`/`web`/`email`/`server`)
 # implies this.
-crypto-core = ["dep:sha2", "dep:hmac", "dep:subtle", "encoding"]
+crypto-core = ["dep:sha2", "dep:hmac", "dep:subtle", "dep:zeroize", "encoding"]
 # `Ipe.Secret` opaque secret-string module (`secret.rs` + `zeroize`). Implies
 # `crypto-core` for the shared `subtle` constant-time compare. A program that
 # reaches no `Secret` drops `secret.rs` + `zeroize`.

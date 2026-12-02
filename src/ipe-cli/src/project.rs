@@ -79,9 +79,10 @@ pub struct ProjectManifest {
     /// reader reaches it only through [`Self::compiled_dependencies`]; a
     /// non-compiling reader (formatting, coverage) reads [`Self::declared`].
     pub(crate) dependencies: DeclaredDeps,
-    /// The `[rust.dependencies]` section: crates.io crates bound as
-    /// foreign-function dependencies. Empty when the section is absent.
-    pub rust_dependencies: BTreeMap<String, RustDep>,
+    /// The `rustDependencies` and `wrapper` fields: the Rust foreign-function
+    /// vocabulary, parsed once. Every FFI consumer (install, the audit's binding
+    /// regeneration and disclosure, `ipe rust add`) reads this value.
+    pub rust_ffi: RustFfi,
     /// The `[capabilities] declared = […]` set: the security capabilities the
     /// author declares the program exercises. Empty when the section is absent.
     /// Verifying this against the compiler's inferred set is SP4.
@@ -100,11 +101,6 @@ pub struct ProjectManifest {
     /// or the control-model consent gate refuses the build fail-closed. Empty when
     /// the section is absent — the strict default that admits only managed models.
     pub control_models_accept: BTreeSet<crate::delivery::ControlModel>,
-    /// Whether the manifest contains a `[rust.wrapper]` section. The audit gate
-    /// reads this to detect author-asserted wrapper bindings that it cannot
-    /// regenerate from an independent pinned source (there is no registry pin,
-    /// rev, or hash for a local wrapper path — only the author's local source).
-    pub has_rust_wrapper: bool,
     /// The `programs` list: named build targets, each with its entry module file
     /// and an optional declared shape. Empty when the manifest declares no
     /// `programs` field — the entry then defaults to `Main` and the shape
@@ -1491,25 +1487,48 @@ impl CompiledDeps {
     }
 }
 
-/// One `package.ipe` Rust-dependency entry: a crates.io crate bound as a
-/// foreign-function dependency, with its version requirement and feature list.
+/// The Rust foreign-function vocabulary of a `package.ipe`, parsed once.
+///
+/// The single reader of this fact: every crate name, version pin and feature
+/// passed its gate when the manifest was read, so no consumer sees an
+/// unvalidated spelling, and no second manifest format can supply it.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub struct RustDep {
-    /// The version requirement string (empty when unspecified). Left as the raw
-    /// string the crate ecosystem's own resolver consumes, not a parsed
-    /// [`semver::VersionReq`] — it is handed verbatim to cargo.
-    pub version: String,
-    /// The requested crate features (empty when unspecified).
-    pub features: Vec<String>,
+pub struct RustFfi {
+    /// The `rustDependencies` list: crates.io crates bound as foreign-function
+    /// dependencies, by crate name. Empty when the field is absent.
+    pub dependencies: BTreeMap<ipe_ffi::driver::CrateName, RustDepSpec>,
+    /// The `wrapper` field: the validated local wrapper crate, `None` for
+    /// `NoWrapper` or an absent field.
+    pub wrapper: Option<ipe_ffi::wrapper::WrapperManifest>,
 }
 
-/// Whether a manifest section-header line names the `[rust.wrapper]` table.
-///
-/// Both the bare and the quoted spellings are accepted. This is the single
-/// source of truth for the accepted header spellings — used by every reader
-/// that needs to detect the wrapper table, so the two cannot drift apart.
-pub(crate) fn is_rust_wrapper_header(line: &str) -> bool {
-    line == "[rust.wrapper]" || line == "[\"rust.wrapper\"]"
+impl RustFfi {
+    /// Whether the manifest declares no Rust crate and no wrapper.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.dependencies.is_empty() && self.wrapper.is_none()
+    }
+}
+
+/// One `rustDependencies` entry's version pin and requested features.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct RustDepSpec {
+    /// The version requirement; `None` resolves the latest stable release
+    /// (written `"*"` or `""` in the manifest).
+    pub pin: Option<ipe_ffi::driver::VersionPin>,
+    /// The requested crate features (empty when unspecified).
+    pub features: Vec<ipe_ffi::pkginfo::FeatureName>,
+}
+
+impl RustDepSpec {
+    /// The feature names as the inspector job takes them.
+    #[must_use]
+    pub fn feature_names(&self) -> Vec<String> {
+        self.features
+            .iter()
+            .map(|f| f.as_str().to_owned())
+            .collect()
+    }
 }
 
 /// The filename of the legacy TOML manifest (`ipe.toml`).
@@ -3346,60 +3365,6 @@ import String
             !WasmConfig::default().implies_wasm_target(),
             "the default config must not imply wasm target"
         );
-    }
-
-    /// `is_rust_wrapper_header` is the single source of truth for accepted
-    /// `[rust.wrapper]` spellings. This test pins the full acceptance corpus
-    /// so any change to accepted spellings is explicit and reviewed here.
-    #[test]
-    fn rust_wrapper_header_spelling_corpus() {
-        let accepted = ["[rust.wrapper]", "[\"rust.wrapper\"]"];
-        let rejected = [
-            "[rust]",
-            "[rust.dependencies]",
-            "[\"rust.dependencies\"]",
-            "[project]",
-            "",
-            "rust.wrapper",
-            "[RUST.WRAPPER]",
-            "[rust.wrapper] ",
-        ];
-        for s in &accepted {
-            assert!(
-                is_rust_wrapper_header(s),
-                "expected {s:?} to be accepted as a rust.wrapper header"
-            );
-        }
-        for s in &rejected {
-            assert!(
-                !is_rust_wrapper_header(s),
-                "expected {s:?} to be rejected as a rust.wrapper header"
-            );
-        }
-    }
-
-    /// Both readers (`scan_raw_manifest` in project.rs, `rust_wrapper_from_manifest`
-    /// in ffi.rs) must agree on every spelling in the corpus. This test fails if
-    /// ffi.rs's reader drifts from the shared predicate.
-    #[test]
-    fn rust_wrapper_header_ssot_both_readers_agree() {
-        use crate::ffi::rust_wrapper_header_accepted_by_ffi_reader;
-
-        let corpus = [
-            "[rust.wrapper]",
-            "[\"rust.wrapper\"]",
-            "[rust.dependencies]",
-            "[project]",
-            "",
-            "[RUST.WRAPPER]",
-        ];
-        for s in &corpus {
-            assert_eq!(
-                is_rust_wrapper_header(s),
-                rust_wrapper_header_accepted_by_ffi_reader(s),
-                "project.rs and ffi.rs disagree on spelling {s:?}"
-            );
-        }
     }
 
     // ── Discovery (package.ipe is the sole project manifest) ──────────────────

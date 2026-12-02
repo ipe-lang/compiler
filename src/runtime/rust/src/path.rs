@@ -35,10 +35,13 @@
 //!
 //! `Path` is a LEXICAL guard, not a jail. It guarantees the string contains no
 //! NUL byte and does not `..`-escape *lexically*. It deliberately does NOT:
-//! * forbid ABSOLUTE paths — `/etc/passwd` is a valid `Path`. Confining a
-//!   program to a subtree is the job of the runtime capability jail (whether a
-//!   program may touch the filesystem AT ALL is the `Filesystem` capability),
-//!   not of this lexical constructor.
+//! * forbid ABSOLUTE paths — `/etc/passwd` is a valid `Path`, so a `Path` is
+//!   never proof of confinement. A root is always an explicit argument:
+//!   [`path_under`] confines a child lexically beneath its root, and
+//!   `Ipe.File.readBytesBeneath` confines a read handle-relative beneath its
+//!   root. The process-wide run jail confines only a native-bearing release
+//!   run; whether a program may touch the filesystem AT ALL is the
+//!   `Filesystem` capability, which carries no path scope.
 //! * resolve or forbid SYMLINKS — a validated `Path` may still point through a
 //!   symlink that leaves any intended root. Symlink containment is an OS/jail
 //!   concern (`openat2(RESOLVE_BENEATH)` / a chroot), out of lexical scope.
@@ -63,9 +66,10 @@
 //! into a wider path than the text names. Holding the root as a directory
 //! handle (`openat`-style resolution) is the `Ipe.File` boundary's concern.
 //!
-//! In short: `Path` closes the raw-string traversal/NUL-injection hole at the
-//! type boundary; it is not a substitute for the capability jail's authority
-//! decision about which paths a program is allowed to reach.
+//! In short: `Path` closes the NUL-injection and relative-climb holes of a raw
+//! string at the type boundary; it does not decide which paths a program may
+//! reach. Untrusted text reaches a file confined only through a root-taking
+//! operation ([`path_under`], `Ipe.File.readBytesBeneath`).
 
 use super::{IpeError, IpeResult, IpeTask, ok_res};
 // The lexical seal lives once in the sibling `path_core` module (shared with
@@ -1784,9 +1788,63 @@ mod tests {
                 .map(|e| e.to_string())
                 .as_deref(),
             Some(
-                "Ipe.Path: path escapes its root via `..` traversal: \"../x\" (cleaned: \"../x\")"
+                "Ipe.Path: a relative path cannot start above the directory it is resolved \
+                 against: \"../x\" (cleaned: \"../x\"); to name a file outside that \
+                 directory, resolve an absolute directory with `Path.absolute` and join a \
+                 relative child beneath it with `Path.under`"
             )
         );
+    }
+
+    #[test]
+    fn escape_refusal_names_the_anchor_and_the_fix() {
+        let r = path_from_string::<IpeError>("../cases/base/cpf.json".to_string());
+        let IpeResult::Err(e) = r else {
+            assert!(
+                matches!(r, IpeResult::Err(_)),
+                "a leading `..` must be refused"
+            );
+            return;
+        };
+        let text = e.to_string();
+        assert!(
+            text.contains("above the directory it is resolved against"),
+            "names the anchor: {text}"
+        );
+        assert!(
+            text.contains("`Path.absolute`") && text.contains("`Path.under`"),
+            "names the fix: {text}"
+        );
+        assert!(
+            !text.contains("root"),
+            "a bare `Path` has no root to name: {text}"
+        );
+    }
+
+    #[test]
+    fn under_refuses_an_absolute_child_from_text() {
+        // The seal accepts an absolute path: it is lexical and confines nothing.
+        let raw = host_abs("etc/passwd");
+        let child = sealed(&raw);
+        assert!(child.is_some(), "the seal accepts {raw:?}");
+        let Some(child) = child else { return };
+        let sealed_text = child.as_str().to_string();
+        // `under` is the confining operation: it refuses the absolute child.
+        let r = path_under::<IpeError>(mk("uploads"), child);
+        let IpeResult::Err(e) = r else {
+            assert!(
+                matches!(r, IpeResult::Err(_)),
+                "`under` must refuse the absolute child {raw:?}"
+            );
+            return;
+        };
+        let text = e.to_string();
+        assert_eq!(ipe_error_kind(e), IpeErrorKind::InvalidInput);
+        let expected = format!(
+            "Ipe.Path.under: child path {sealed_text:?} is absolute or volume-prefixed (it \
+             would replace the root)"
+        );
+        assert!(text.ends_with(&expected), "{text} must end with {expected}");
     }
 
     #[test]

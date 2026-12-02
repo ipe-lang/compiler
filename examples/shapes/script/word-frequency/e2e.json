@@ -4,7 +4,7 @@
         {
             "args": [],
             "expectExit": 0,
-            "expectStdoutContains": ["the", "dog", "fox"]
+            "expectStdout": "the     4\ndog     2\nfox     2\n"
         }
     ]
 }

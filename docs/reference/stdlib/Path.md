@@ -4,28 +4,31 @@
 
 [Back to stdlib index](../stdlib.md)
 
-Ipe.Path — typed, validated filesystem paths.
+Ipe.Path — typed, lexically sealed filesystem paths.
 
-`Path` is opaque: the ONLY way to build one is `fromString`, which
-normalises the path and REJECTS a NUL byte or a `..` traversal escape.
-Because a `Path` is validated at construction, the helpers (`base` / `dir`
-/ `ext` / `isAbsolute`) and every `Ipe.File` entry point take a `Path`, not
-a raw `String` — an unvalidated string can never reach a filesystem syscall.
-Use `Ipe.File` for the effectful side (read / write / exists).
+`Path` is opaque: the ONLY way to build one is `fromString`, a lexical
+seal. It cleans the path and refuses a NUL byte and a RELATIVE path that
+starts with `..` (one that would climb above the directory it is resolved
+against). It accepts an absolute path such as `/etc/passwd`, so a `Path`
+is not confined to any directory. The helpers (`base` / `dir` / `ext` /
+`isAbsolute`) and every `Ipe.File` entry point take a `Path`, not a raw
+`String`. Use `Ipe.File` for the effectful side (read / write / exists).
 
-Compose paths with `under root child`, never by string concatenation: it
-refuses an empty, absolute, or NUL-bearing child, and checks that the
-result lies component-wise below the root (`/repo2/x` is not under
-`/repo`). A child cannot climb out through `..`: `fromString` folds an
-in-bounds `..` (`a/../b` is `b`) and refuses one that escapes.
-`absolute` resolves a relative path against the working directory
-through the same join (it needs the `filesystem` capability).
+A root is always an explicit argument. `under root child` is the
+confining join: it refuses an empty, absolute, `..`-bearing, or
+NUL-bearing child, and checks that the result lies component-wise below
+the root (`/repo2/x` is not under `/repo`). `File.readBytesBeneath` is
+the confining read. Text from an untrusted source reaches a file through
+one of these two, never through `fromString` alone. Compose paths with
+`under`, never by string concatenation. `absolute` resolves a relative
+path against the working directory through the same join (it needs the
+`filesystem` capability); `absolute` then `under` names a file outside
+the starting directory.
 
 Symlinks: `under` and `absolute` are lexical. They never touch the
 filesystem, so they neither follow nor forbid a symlink; a joined path
 whose ancestor is a link can still reach outside the root when opened.
-Confining a program against links is the capability jail's job, not
-this module's.
+`File.readBytesBeneath` refuses a link at any component.
 
 ## `fromString`
 
@@ -33,9 +36,11 @@ this module's.
 fromString : String -> Result Error Path
 ```
 
-`fromString raw` — the parse-don't-validate seal: the only `Path`
-constructor. Normalises separators and returns `Err` when `raw` contains a
-NUL byte or escapes its root via `..`; otherwise `Ok` the cleaned `Path`.
+`fromString raw` — the lexical seal: the only `Path` constructor.
+Normalises separators and returns `Err` when `raw` contains a NUL byte or
+is a relative path whose cleaned form starts with `..`; otherwise `Ok` the
+cleaned `Path`. An absolute path is accepted, so this does not confine:
+join untrusted text beneath a root with `under`.
 
 ## `toString`
 
@@ -86,7 +91,7 @@ under : Path -> Path -> Result Error Path
 `under root child` — join the relative `child` beneath `root`. Returns
 `Err` when `child` is empty or absolute, or the join would not lie below
 `root`; otherwise `Ok` the cleaned joined `Path`. A `child` built by
-`fromString` never holds a `..` that escapes, so `a/../b` joins as `b`.
+`fromString` folds an in-bounds `..`, so `a/../b` joins as `b`.
 On Windows, a `child` element containing `:` (a drive or an alternate data
 stream), made only of dots and spaces (which Windows strips to `.` or
 `..`), naming a reserved device (`CON`, `NUL`, `COM1`, `nul.txt`, ...), or

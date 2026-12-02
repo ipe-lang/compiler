@@ -81,7 +81,8 @@ pub enum SealRefusal {
     Nul,
     /// An element Windows strips to `..` (trailing dots / spaces).
     DisguisedParent,
-    /// The cleaned form climbs above its root.
+    /// The cleaned form of a relative path climbs above the directory it is
+    /// resolved against.
     Escape {
         /// The cleaned form whose first element is the climb.
         cleaned: String,
@@ -119,7 +120,10 @@ impl std::fmt::Display for SealRefusalText<'_> {
             ),
             SealRefusal::Escape { cleaned } => write!(
                 f,
-                "Ipe.Path: path escapes its root via `..` traversal: {path:?} (cleaned: {cleaned:?})"
+                "Ipe.Path: a relative path cannot start above the directory it is resolved \
+                 against: {path:?} (cleaned: {cleaned:?}); to name a file outside that \
+                 directory, resolve an absolute directory with `Path.absolute` and join a \
+                 relative child beneath it with `Path.under`"
             ),
         }
     }
@@ -139,8 +143,10 @@ pub fn has_nul(s: &str) -> bool {
 /// Seal `text` into a path's one representation under `regime`.
 ///
 /// Refuses a NUL byte, (under Windows) an element Windows strips to `..`, and a
-/// cleaned form that climbs above its root; otherwise returns the cleaned form.
-/// The empty text cleans to `"."`.
+/// relative cleaned form that starts with `..` (it would climb above the
+/// directory it is resolved against); otherwise returns the cleaned form. The
+/// empty text cleans to `"."`. A rooted path is accepted: the seal is lexical
+/// and confines nothing; `Path.under` and `File.readBytesBeneath` confine.
 ///
 /// # Errors
 ///

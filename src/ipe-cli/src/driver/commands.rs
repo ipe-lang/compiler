@@ -6399,7 +6399,7 @@ mod parsed_manifest_tests {
         std::fs::create_dir_all(project.join("src")).expect("project src/");
         std::fs::write(
             project.join("package.ipe"),
-            "module Package exposing (package)\n\npackage =\n    { name = \"app\" }\n",
+            "module Package exposing (package)\n\npackage =\n    { name = \"app\", wrapper = Wrapper { path = \"wrappers/engine\", expose = [ \"shift\" ] } }\n",
         )
         .expect("package.ipe");
         std::fs::write(

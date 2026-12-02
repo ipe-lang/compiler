@@ -478,27 +478,20 @@ pub fn render_type_at(
         IrType::Json => "JsonVal".to_owned(),
         // `Decoder<T>` is the JSON decoder type, aliased in the emitted project's
         // preamble as `pub type Decoder<T> = ipe_runtime::json::Decoder<IpeError, T>`.
-        //
-        // when the DECODED VALUE is itself a function (`Decoder (a -> b)` —
-        // e.g. the accumulator of a `succeed Ctor |> required …` pipeline, or a
-        // `succeed (partiallyApplied x)` payload), the runtime represents that
-        // payload as an owned/linear curry chain, `Box<dyn FnOnce(a) -> b + Send>`
-        // (what `curryN` builds and `decode_succeed`'s `A` is inferred to). A bare
-        // `render_type` would render the `IrType::Fun` payload as the SHARED
-        // callback form `Box<dyn Fn(a) -> b + Send + Sync>` — the wrong trait
-        // (`Fn` vs `FnOnce`) AND an over-constrained `+ Sync` the curry chain does
-        // not satisfy → ipe-0-then-cargo-fail (E0308/E0277). A decoder payload
-        // never flows into an `Arc<dyn Fn + Send + Sync>` slot, so it is always the
-        // Send-only owned shape. Render it as the `FnOnceChain` the runtime uses.
-        IrType::Decoder(inner) => {
-            let inner_s = match inner.as_ref() {
-                IrType::Fun(params, ret) => {
-                    render_fn_once_chain(ctx, params, ret, generics, depth.descend()?)?
-                }
-                other => render_type_at(ctx, other, generics, depth.descend()?)?,
-            };
-            format!("Decoder<{inner_s}>")
-        }
+        // The lowerer decides the payload's carrier (`IrType::decoder` puts a
+        // function payload on its `FnOnceChain`); the payload renders as it is.
+        IrType::Decoder(inner) => match inner.as_ref() {
+            IrType::Fun(..) | IrType::SharedFun(..) => {
+                return Err(Diagnostic::CompilerBug {
+                    where_: "ipe_backend_rust::render_type",
+                    detail: "decoder payload function not on its FnOnce chain carrier".to_owned(),
+                });
+            }
+            other => format!(
+                "Decoder<{}>",
+                render_type_at(ctx, other, generics, depth.descend()?)?
+            ),
+        },
         // `Db` is the opaque database connection pool type, re-exported from the
         // runtime as `pub use ipe_runtime::Db;` in the emitted crate preamble.
         IrType::Db => "Db".to_owned(),
@@ -2231,5 +2224,47 @@ mod stringify_lexed {
         assert!(wrapped.is_ok_and(|arm| arm.ends_with("{}\", a)\n            }")));
         let long = ["a".to_owned(), "c".repeat(64)];
         assert!(render_stringify_enum_arm(&head("V"), fmt, &long).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod decoder_payload_render {
+    use super::{GenericScope, render_type};
+    use crate::RustBackend;
+    use ipe_diagnostics::Diagnostic;
+    use ipe_intern::Interner;
+    use ipe_ir::{IrType, Program};
+
+    /// A decoder renders its payload as the lowerer carried it, and a function payload off its chain is a compiler bug.
+    #[test]
+    #[allow(clippy::expect_used)] // the test fixture's context must build
+    fn decoder_renders_its_payload_carrier_and_refuses_a_function_off_its_chain() {
+        let interner = Interner::new();
+        let program = Program {
+            modules: vec![],
+            imports_unsafe_submodule: false,
+            imported_web_capabilities: std::collections::BTreeSet::new(),
+        };
+        let backend = RustBackend::new(&interner);
+        let ctx = backend.emit_ctx_for_tests(&program).expect("build EmitCtx");
+        let render = |ty: IrType| render_type(&ctx, &ty, GenericScope::new(&[]));
+        let chain = IrType::decoder(IrType::Fun(vec![IrType::Str], Box::new(IrType::Int)));
+        assert_eq!(
+            render(chain).ok().as_deref(),
+            Some("Decoder<Box<dyn FnOnce(String) -> i64 + Send + 'static>>"),
+        );
+        assert_eq!(
+            render(IrType::decoder(IrType::Int)).ok().as_deref(),
+            Some("Decoder<i64>"),
+        );
+        for off_chain in [
+            IrType::Fun(vec![IrType::Str], Box::new(IrType::Int)),
+            IrType::SharedFun(vec![IrType::Str], Box::new(IrType::Int)),
+        ] {
+            assert!(matches!(
+                render(IrType::Decoder(Box::new(off_chain))),
+                Err(Diagnostic::CompilerBug { .. })
+            ));
+        }
     }
 }

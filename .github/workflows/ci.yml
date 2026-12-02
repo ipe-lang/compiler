@@ -218,6 +218,8 @@ jobs:
         run: python3 .github/ci/test_cache_prune.py -v
       - name: Prove the release supply-chain scope refusals (unit tests)
         run: python3 .github/ci/test_supply_chain_scope.py -v
+      - name: Prove the example run-contract refusals (unit tests)
+        run: python3 .github/ci/test_example_contract.py -v
       - name: The derived required-set is in sync with the manifest
         run: python3 .github/ci/check_required_set.py
 
@@ -1132,8 +1134,10 @@ jobs:
   # every code change. This is the fast, non-flaky core of the examples proof: it catches
   # a compiler change that makes a shipped example stop type-checking or emit a
   # crate that no longer compiles — the two ways a user first feels a regression.
-  # Interactive RUN coverage (browser round-trips, pty-driven tui) is outside
-  # this build gate.
+  # Every tracked `e2e.json` run contract is then judged: its natively built
+  # example runs through `ipe dev run`, and its exit code and whole stdout must
+  # equal the contract. Interactive RUN coverage (browser round-trips,
+  # pty-driven tui) is outside this build gate.
   shapes-examples:
     name: first-party shapes (build gate)
     runs-on: ubuntu-latest
@@ -1145,6 +1149,10 @@ jobs:
       # Shared emitted-crate target (kept out of the workspace target/): the
       # runtime dep tree compiles once, later shape builds go incremental.
       IPE_SHAPES_TARGET: ${{ github.workspace }}/.cache/shapes-shared-target
+      # One example directory per line, appended only after its native build
+      # and cargo build both pass; the run-contract judge refuses any contract
+      # whose directory is absent.
+      SHAPES_BUILT_LEDGER: ${{ runner.temp }}/shapes-native-built.txt
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/rust-toolchain-pinned
@@ -1209,7 +1217,9 @@ jobs:
             # ways a user first feels an emit regression. Release optimisation adds
             # minutes here without strengthening that proof; the full release SEAL
             # (the e2e goldens) runs in the tests phase.
-            if ! ( cd "$dir/out/rust" && cargo build ); then
+            if ( cd "$dir/out/rust" && cargo build ); then
+              echo "$dir" >> "$SHAPES_BUILT_LEDGER"
+            else
               echo "::error::emitted cargo build regressed: $dir"; fail=1
             fi
             echo "::endgroup::"
@@ -1219,6 +1229,11 @@ jobs:
             exit 1
           fi
           echo "all first-party shape examples check + build + emit cleanly."
+      - name: Judge every example run contract (e2e.json)
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/.cache/shapes-shared-target
+          IPE_BIN: ${{ runner.temp }}/ipe-release/ipe
+        run: python3 tools/scripts/example-contract.py --run
 
   # `ipe type-check`-only FLOOR over the WHOLE first-party example set — the cheap,
   # gating compile floor (scripts/first-party-check-floor.sh, set derived in

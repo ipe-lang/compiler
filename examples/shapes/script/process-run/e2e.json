@@ -4,7 +4,7 @@
         {
             "args": [],
             "expectExit": 0,
-            "expectStdoutContains": ["run -> hello from a child", "exit=0", "$HOME is not expanded"]
+            "expectStdout": "run -> hello from a child\nexit=0\nstdout -> $HOME is not expanded\n"
         }
     ]
 }

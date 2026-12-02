@@ -1,0 +1,112 @@
+module Main exposing (main)
+
+-- A decoded function stays on its decoder's curried chain from `succeed` to
+-- the pipeline that consumes it: chosen by `andThen` returning `succeed`,
+-- picked by `oneOf`, nested under `field`, consumed by
+-- `Json.Decode.Pipeline.required`/`custom` and by `Db.Decode.required`, and
+-- each decoder value decoded more than once.
+
+import Ipe.Io as Io
+import Ipe.Db
+import Ipe.Db.Location as Location
+import Ipe.Db.Unsafe
+import Ipe.Db.Decode
+import Ipe.Json.Decode
+import Ipe.Json.Decode.Pipeline
+import Ipe.String
+import Ipe.Result as Result
+import Ipe.Task
+
+
+label : String -> Int -> String
+label name age =
+    name ++ "|" ++ String.fromInt age
+
+
+shout : String -> Int -> String
+shout name age =
+    String.toUpper name ++ "!" ++ String.fromInt age
+
+
+-- The decoded `kind` picks the function: `andThen` returns a `succeed`.
+byKind : Decoder (String -> Int -> String)
+byKind =
+    JsonDec.andThen
+        (\kind ->
+            if kind == "loud" then
+                JsonDec.succeed shout
+
+            else
+                JsonDec.succeed label
+        )
+        (JsonDec.field "kind" JsonDec.string)
+
+
+-- A `loud` key picks `shout`; any other object falls through to `label`.
+chosen : Decoder (String -> Int -> String)
+chosen =
+    JsonDec.oneOf
+        [ JsonDec.field "loud" (JsonDec.succeed shout)
+        , JsonDec.succeed label
+        ]
+
+
+person : Decoder (String -> Int -> String) -> Decoder String
+person start =
+    start
+        |> JsonDecP.required "name" JsonDec.string
+        |> JsonDecP.custom (JsonDec.field "age" JsonDec.int)
+
+
+report : Result Error String -> String
+report res =
+    case res of
+        Ok text ->
+            text
+
+        Err _ ->
+            "err"
+
+
+decodeWith : Decoder (String -> Int -> String) -> String -> String
+decodeWith start json =
+    report (JsonDec.decodeString (person start) json)
+
+
+rowDecoder =
+    Db.Decode.succeed label
+        |> Db.Decode.required "name" (Db.Decode.string "name")
+        |> Db.Decode.required "age" (Db.Decode.int "age")
+
+
+main =
+    Task.andThen
+        (\conn ->
+            Db.withTransaction conn
+                (\txconn ->
+                    do
+                        Unsafe.unsafeExecRaw txconn
+                            "CREATE TABLE people (name TEXT, age INT)"
+                        Db.exec txconn
+                            "INSERT INTO people VALUES (?, ?), (?, ?)"
+                            [ SqlString "Gil", SqlInt 8, SqlString "Fay", SqlInt 7 ]
+                        j1 = decodeWith byKind "{\"kind\":\"quiet\",\"name\":\"Ann\",\"age\":3}"
+                        j2 = decodeWith byKind "{\"kind\":\"loud\",\"name\":\"Bo\",\"age\":4}"
+                        j3 = decodeWith chosen "{\"loud\":1,\"name\":\"Cy\",\"age\":5}"
+                        j4 = decodeWith chosen "{\"name\":\"Di\",\"age\":6}"
+                        j5 = decodeWith byKind "{\"kind\":\"quiet\",\"name\":\"Ed\"}"
+                        Task.andThen
+                            (\rows ->
+                                Io.println
+                                    (String.join "\n"
+                                        [ j1, j2, j3, j4, j5, String.join "," rows ]
+                                    )
+                            )
+                            (Db.queryDecode txconn
+                                "SELECT name, age FROM people ORDER BY name"
+                                []
+                                rowDecoder
+                            )
+                )
+        )
+        (Db.open Location.memory)

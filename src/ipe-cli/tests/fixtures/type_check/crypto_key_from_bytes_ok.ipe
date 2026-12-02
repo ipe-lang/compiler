@@ -1,0 +1,19 @@
+module Main exposing (main)
+
+import Ipe.Bytes as Bytes
+import Ipe.Crypto as Crypto
+import Ipe.Io as Io
+import Ipe.List as List
+import Ipe.Maybe as Maybe
+
+-- SECURITY: the raw-bytes key path. `keyFromBytes : Bytes -> Maybe Key` takes
+-- any byte values, including ones no UTF-8 string can spell (0xaa), and the
+-- resulting `Key` flows into HMAC. This program must type-check.
+main : Task ()
+main =
+    case Bytes.fromList (List.repeat 131 170) |> Maybe.andThen Crypto.keyFromBytes of
+        Just key ->
+            Io.println (Crypto.macToHex (Crypto.hmacSha256 key (Bytes.fromString "message")))
+
+        Nothing ->
+            Io.println "empty key rejected at the boundary"

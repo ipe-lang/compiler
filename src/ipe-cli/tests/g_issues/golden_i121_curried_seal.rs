@@ -496,12 +496,10 @@ fn f10_generic_curried_capture_builds_and_runs() {
 // ── F11 — curried fn in `JsonDecP.custom` pipeline step ─────
 
 /// `mkPair : String -> (Int -> String)`, def-arity 1, same shape as F7 but the
-/// pipeline's second step is `Pipe.custom` (not `Pipe.required`).  Reproduces
-/// the independent-review-found gap: `is_pipeline_next_decoder_kernel`
-/// (`crates/ipe_lower/src/lower.rs`) listed only five of the six
-/// `Decoder<E, Box<dyn FnOnce(_) -> _>>`-shaped kernels, omitting
-/// `KernelFn::JsonDecPCustom`.  Without the fix, `ipe dev build` exits 0 but the emitted
-/// `decode_pipeline_custom` call site fails `cargo build` with 2×E0308
+/// pipeline's second step is `Pipe.custom` (not `Pipe.required`).  The step's
+/// `Decoder (a -> b)` argument is built through `IrType::decoder`, so it is the
+/// same `Decoder<E, Box<dyn FnOnce(_) -> _>>` chain `decode_pipeline_custom`
+/// takes; a `Box<dyn Fn>` payload there would fail `cargo build` with E0308
 /// (`expected trait 'Fn', found trait 'FnOnce'`).
 #[test]
 fn f11_pipeline_custom_curried() {

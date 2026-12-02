@@ -601,7 +601,9 @@ pub fn scan_qualifier_prefix(src: &str, byte: u32) -> Option<QualifierPrefix> {
 #[allow(clippy::indexing_slicing)]
 mod tests {
     use super::*;
-    use ipe_syntax::{Exposed, Exposing, Expr, Expr_, Pattern_, TypeAnnotation, Value};
+    use ipe_syntax::{
+        Exposed, Exposing, Expr, Expr_, IntLiteral, IntRadix, Pattern_, TypeAnnotation, Value,
+    };
 
     const GOLDEN: &str = include_str!("../../../../tests/golden/basics/src/Main.ipe");
 
@@ -1303,7 +1305,12 @@ mod tests {
     #[test]
     fn float_literals_lex_to_float_tokens() {
         use lexer::{IntMagnitude, Tok, lex};
-        let int = |digits: &str| Tok::Int(IntMagnitude::from_digits(digits).unwrap());
+        let int = |digits: &str| {
+            Tok::Int(
+                IntMagnitude::from_digits(digits, IntRadix::Decimal).unwrap(),
+                IntRadix::Decimal,
+            )
+        };
         let kinds = |src: &str| -> Vec<Tok> {
             lex(src).map_or_else(
                 |_| Vec::new(),
@@ -1630,7 +1637,7 @@ mod tests {
             v.is_some_and(|v| matches!(&v.body.value, Expr_::Let(b, body)
                 if b.len() == 1
                     && b.first().is_some_and(|bb| matches!(&bb.pat.value, Pattern_::PVar(s) if i.resolve(*s) == Some("x")))
-                    && b.first().is_some_and(|bb| matches!(bb.body.value, Expr_::Int(2)))
+                    && b.first().is_some_and(|bb| matches!(bb.body.value, Expr_::Int(lit) if lit.value() == 2))
                     && matches!(body.value, Expr_::Binops(_, _)))),
             "v body is `let x = 2 in x + x`, got {:?}",
             v.map(|v| &v.body.value)
@@ -1752,11 +1759,11 @@ mod tests {
         let kinds: Vec<&Pattern_> = arms.iter().map(|(p, _)| &p.value).collect();
         assert!(
             matches!(kinds.as_slice(), [
-                Pattern_::PInt(0),
+                Pattern_::PInt(zero),
                 Pattern_::PBool(true),
                 Pattern_::PStr(s),
                 Pattern_::PAnything,
-            ] if s == "hi"),
+            ] if zero.value() == 0 && s == "hi"),
             "arm heads are 0 / True / \"hi\" / _, got {kinds:?}"
         );
     }
@@ -1978,8 +1985,8 @@ mod tests {
         assert!(
             v.is_some_and(|v| matches!(&v.body.value, Expr_::If(branches, els)
                 if branches.len() == 1
-                    && branches.first().is_some_and(|(_, b)| matches!(b.value, Expr_::Int(1)))
-                    && matches!(els.value, Expr_::Int(0)))),
+                    && branches.first().is_some_and(|(_, b)| matches!(b.value, Expr_::Int(lit) if lit.value() == 1))
+                    && matches!(els.value, Expr_::Int(lit) if lit.value() == 0))),
             "v body is `if v < 0 then 1 else 0`, got {:?}",
             v.map(|v| &v.body.value)
         );
@@ -1997,9 +2004,10 @@ mod tests {
         assert!(m.is_ok(), "else-if chain must parse: {m:?}");
         let Ok(m) = m else { return };
         let shape = match find_value(&m, &i, "v").map(|v| &v.body.value) {
-            Some(Expr_::If(branches, els)) => {
-                Some((branches.len(), matches!(els.value, Expr_::Int(0))))
-            }
+            Some(Expr_::If(branches, els)) => Some((
+                branches.len(),
+                matches!(els.value, Expr_::Int(lit) if lit.value() == 0),
+            )),
             _ => None,
         };
         assert_eq!(
@@ -2020,8 +2028,8 @@ mod tests {
         assert!(
             find_value(&m, &i, "v").is_some_and(|v| matches!(&v.body.value, Expr_::Tuple(es)
                 if es.len() == 2
-                    && matches!(es.first().map(|e| &e.value), Some(Expr_::Int(1)))
-                    && matches!(es.get(1).map(|e| &e.value), Some(Expr_::Int(2))))),
+                    && matches!(es.first().map(|e| &e.value), Some(Expr_::Int(lit)) if lit.value() == 1)
+                    && matches!(es.get(1).map(|e| &e.value), Some(Expr_::Int(lit)) if lit.value() == 2))),
             "v body is the 2-tuple `(1, 2)`"
         );
 
@@ -2046,7 +2054,8 @@ mod tests {
         assert!(m.is_ok(), "paren group must parse: {m:?}");
         let Ok(m) = m else { return };
         assert!(
-            find_value(&m, &i, "v").is_some_and(|v| matches!(v.body.value, Expr_::Int(1))),
+            find_value(&m, &i, "v")
+                .is_some_and(|v| matches!(v.body.value, Expr_::Int(lit) if lit.value() == 1)),
             "v body is the unwrapped `Int(1)`, not a Tuple"
         );
     }
@@ -2750,7 +2759,7 @@ mod tests {
         let Ok(m) = result else { return };
         let v = find_value(&m, &i, "v");
         assert!(
-            v.is_some_and(|val| matches!(val.body.value, Expr_::Int(-5))),
+            v.is_some_and(|val| matches!(val.body.value, Expr_::Int(lit) if lit.value() == -5)),
             "body must be Int(-5)"
         );
     }
@@ -2788,7 +2797,7 @@ mod tests {
         let v = find_value(&m, &i, "v");
         let is_call_neg = v.is_some_and(|val| match &val.body.value {
             Expr_::Call(_, args) => {
-                args.len() == 1 && matches!(args.first().map(|a| &a.value), Some(Expr_::Int(-5)))
+                args.len() == 1 && matches!(args.first().map(|a| &a.value), Some(Expr_::Int(lit)) if lit.value() == -5)
             }
             _ => false,
         });
@@ -3897,7 +3906,7 @@ mod tests {
         };
         assert!(
             arms.first()
-                .is_some_and(|(p, _)| matches!(p.value, Pattern_::PInt(-3))),
+                .is_some_and(|(p, _)| matches!(p.value, Pattern_::PInt(lit) if lit.value() == -3)),
             "first arm head is `PInt(-3)`, got {:?}",
             arms.first().map(|(p, _)| &p.value)
         );
@@ -3925,7 +3934,8 @@ mod tests {
         assert!(m.is_ok(), "adjacent `-3` expression must parse: {m:?}");
         let Ok(m) = m else { return };
         assert!(
-            find_value(&m, &i, "v").is_some_and(|v| matches!(v.body.value, Expr_::Int(-3))),
+            find_value(&m, &i, "v")
+                .is_some_and(|v| matches!(v.body.value, Expr_::Int(lit) if lit.value() == -3)),
             "v body is `Int(-3)`"
         );
     }
@@ -3941,7 +3951,7 @@ mod tests {
         if let Ok(m) = m {
             let body = find_value(&m, &i, "v").map(|v| &v.body.value);
             assert!(
-                !matches!(body, Some(Expr_::Int(-3))),
+                !matches!(body, Some(Expr_::Int(lit)) if lit.value() == -3),
                 "`- 3` (spaced) must not fold to `Int(-3)`, got {body:?}"
             );
         }
@@ -4013,8 +4023,9 @@ mod tests {
             return;
         };
         assert!(
-            arms.first()
-                .is_some_and(|(p, _)| matches!(p.value, Pattern_::PInt(v) if v == i64::MIN + 1)),
+            arms.first().is_some_and(
+                |(p, _)| matches!(p.value, Pattern_::PInt(v) if v.value() == i64::MIN + 1)
+            ),
             "first arm head is `PInt(i64::MIN + 1)`"
         );
     }
@@ -4121,23 +4132,23 @@ mod tests {
         };
         let [expr_src, pat_src] = in_both_positions("-9223372036854775808");
         assert!(
-            matches!(body(&expr_src), Some(Expr_::Int(i64::MIN))),
+            matches!(body(&expr_src), Some(Expr_::Int(lit)) if lit.value() == i64::MIN),
             "`-9223372036854775808` is Int(i64::MIN)"
         );
         let pat = body(&pat_src);
         assert!(
             matches!(&pat, Some(Expr_::Case(_, arms))
-                if arms.first().is_some_and(|(p, _)| matches!(p.value, Pattern_::PInt(i64::MIN)))),
+                if arms.first().is_some_and(|(p, _)| matches!(p.value, Pattern_::PInt(lit) if lit.value() == i64::MIN))),
             "`-9223372036854775808` pattern is PInt(i64::MIN): {pat:?}"
         );
         assert!(
-            matches!(body(&format!("{HDR}v =\n    -0\n")), Some(Expr_::Int(0))),
+            matches!(body(&format!("{HDR}v =\n    -0\n")), Some(Expr_::Int(lit)) if lit.value() == 0),
             "`-0` is Int(0)"
         );
         assert!(
             matches!(
                 body(&format!("{HDR}v =\n    9223372036854775807\n")),
-                Some(Expr_::Int(i64::MAX))
+                Some(Expr_::Int(lit)) if lit.value() == i64::MAX
             ),
             "`9223372036854775807` is Int(i64::MAX)"
         );
@@ -4148,17 +4159,301 @@ mod tests {
     #[test]
     fn int_magnitude_bounds() {
         use lexer::IntMagnitude;
-        let two_pow_63 = IntMagnitude::from_digits("9223372036854775808");
+        let two_pow_63 = IntMagnitude::from_digits("9223372036854775808", IntRadix::Decimal);
         assert_eq!(two_pow_63.map(IntMagnitude::positive), Some(None));
         assert_eq!(two_pow_63.map(IntMagnitude::negated), Some(i64::MIN));
-        assert_eq!(IntMagnitude::from_digits("9223372036854775809"), None);
-        assert_eq!(IntMagnitude::from_digits("18446744073709551616"), None);
-        let zero = IntMagnitude::from_digits("0");
+        assert_eq!(
+            IntMagnitude::from_digits("9223372036854775809", IntRadix::Decimal),
+            None
+        );
+        assert_eq!(
+            IntMagnitude::from_digits("18446744073709551616", IntRadix::Decimal),
+            None
+        );
+        let zero = IntMagnitude::from_digits("0", IntRadix::Decimal);
         assert_eq!(zero.map(IntMagnitude::negated), Some(0));
         assert_eq!(zero.map(IntMagnitude::positive), Some(Some(0)));
-        let max = IntMagnitude::from_digits("9223372036854775807");
+        let max = IntMagnitude::from_digits("9223372036854775807", IntRadix::Decimal);
         assert_eq!(max.map(IntMagnitude::positive), Some(Some(i64::MAX)));
         assert_eq!(max.map(IntMagnitude::negated), Some(i64::MIN + 1));
+    }
+
+    // ---- hexadecimal Int literals (IPE-P0078) -------------------------------
+
+    /// The lexer's refusal of `src`: its message and span, or `None` when it lexes.
+    fn lex_refusal(src: &str) -> Option<(ipe_diagnostics::ParseError, Span)> {
+        match lexer::lex(src) {
+            Err(ipe_diagnostics::Diagnostic::Parse { span, msg }) => Some((msg, span)),
+            Ok(_) | Err(_) => None,
+        }
+    }
+
+    /// The token kinds of `src`, or none when it is refused.
+    fn hex_kinds(src: &str) -> Vec<lexer::Tok> {
+        lexer::lex(src).map_or_else(
+            |_| Vec::new(),
+            |toks| toks.into_iter().map(|t| t.kind).collect(),
+        )
+    }
+
+    /// The value `v`'s body parses to.
+    fn hex_body(src: &str) -> Option<Expr_> {
+        let mut i = Interner::new();
+        let m = parse_module(src, &mut i).ok()?;
+        find_value(&m, &i, "v").map(|v| v.body.value.clone())
+    }
+
+    /// The first arm head of `v`'s `case` body.
+    fn hex_first_arm(src: &str) -> Option<Pattern_> {
+        let Some(Expr_::Case(_, arms)) = hex_body(src) else {
+            return None;
+        };
+        arms.first().map(|(p, _)| p.value.clone())
+    }
+
+    /// `0x` with no digit is `NoDigits` over `0x`, at end of input, before a
+    /// space and before a closer.
+    #[test]
+    fn hex_with_no_digit_is_refused() {
+        use ipe_diagnostics::{HexDefect, ParseError};
+        for src in ["0x", "0x ", "0x)"] {
+            assert_eq!(
+                lex_refusal(src),
+                Some((ParseError::HexLiteral(HexDefect::NoDigits), Span::new(0, 2))),
+                "{src}"
+            );
+        }
+        assert_eq!(err_code(&format!("{HDR}v =\n    0x\n")), "IPE-P0078");
+    }
+
+    /// A name character glued to the digits is `NotHexDigit` at that character.
+    #[test]
+    fn hex_glued_to_a_name_char_is_refused_at_it() {
+        use ipe_diagnostics::{HexDefect, ParseError};
+        for (src, c, at) in [
+            ("0xg1", 'g', 2),
+            ("0x1G", 'G', 3),
+            ("0x1_0", '_', 3),
+            ("0xFFz", 'z', 4),
+        ] {
+            assert_eq!(
+                lex_refusal(src),
+                Some((
+                    ParseError::HexLiteral(HexDefect::NotHexDigit(c)),
+                    Span::new(at, at + 1)
+                )),
+                "{src}"
+            );
+        }
+    }
+
+    /// A `_` or a non-ASCII character right after `0x` is a typed refusal,
+    /// never a panic: `_` is a glued name character, and a non-ASCII digit
+    /// or letter is not a hex digit, so the `0x` has none.
+    #[test]
+    fn hex_marker_before_underscore_or_non_ascii_is_typed() {
+        use ipe_diagnostics::{HexDefect, ParseError};
+        assert_eq!(
+            lex_refusal("0x_1"),
+            Some((
+                ParseError::HexLiteral(HexDefect::NotHexDigit('_')),
+                Span::new(2, 3)
+            ))
+        );
+        for src in ["0x\u{e9}", "0x\u{663}", "0x\u{ff10}", "0x\u{1f600}"] {
+            assert_eq!(
+                lex_refusal(src),
+                Some((ParseError::HexLiteral(HexDefect::NoDigits), Span::new(0, 2))),
+                "{src}"
+            );
+        }
+        assert!(
+            !matches!(
+                lex_refusal("0x1\u{e9}"),
+                Some((ParseError::HexLiteral(_), _))
+            ),
+            "a non-ASCII char after a digit ends the literal; the char is lexed on its own"
+        );
+        assert_eq!(
+            lex_refusal("-0X1"),
+            Some((
+                ParseError::HexLiteral(HexDefect::UppercaseMarker),
+                Span::new(1, 3)
+            ))
+        );
+    }
+
+    /// An uppercase marker `0X` is refused over `0X`.
+    #[test]
+    fn hex_uppercase_marker_is_refused() {
+        use ipe_diagnostics::{HexDefect, ParseError};
+        assert_eq!(
+            lex_refusal("0X1F"),
+            Some((
+                ParseError::HexLiteral(HexDefect::UppercaseMarker),
+                Span::new(0, 2)
+            ))
+        );
+    }
+
+    /// Seventeen digits are refused at the seventeenth, leading zeros
+    /// included; sixteen are accepted.
+    #[test]
+    fn hex_digit_ceiling_is_sixteen() {
+        use ipe_diagnostics::{HexDefect, ParseError};
+        for src in [
+            "0x00000000000000001",
+            "0x10000000000000000",
+            "0x100000000000000000000",
+        ] {
+            assert_eq!(
+                lex_refusal(src),
+                Some((
+                    ParseError::HexLiteral(HexDefect::TooManyDigits),
+                    Span::new(0, 19)
+                )),
+                "{src}"
+            );
+        }
+        assert!(matches!(
+            hex_kinds("0x0000000000000001").as_slice(),
+            [lexer::Tok::Int(m, IntRadix::Hex)] if m.positive() == Some(1)
+        ));
+    }
+
+    /// A `.` and a digit after the digits is `Fraction` at the `.`; a `.` and a
+    /// name keeps its own token.
+    #[test]
+    fn hex_fraction_is_refused() {
+        use ipe_diagnostics::{HexDefect, ParseError};
+        assert_eq!(
+            lex_refusal("0x1.5"),
+            Some((ParseError::HexLiteral(HexDefect::Fraction), Span::new(3, 4)))
+        );
+        assert!(matches!(
+            hex_kinds("0x1.foo").first(),
+            Some(lexer::Tok::Int(m, IntRadix::Hex)) if m.positive() == Some(1)
+        ));
+    }
+
+    /// Hex shares the decimal range: `0x7FFFFFFFFFFFFFFF` is `i64::MAX`,
+    /// `-0x8000000000000000` is `i64::MIN`, and every magnitude past
+    /// `i64::MAX` without a minus is IPE-P0013, never a wrapped value.
+    #[test]
+    fn hex_range_is_the_int_range() {
+        let [max_expr, max_pat] = in_both_positions("0x7FFFFFFFFFFFFFFF");
+        let max = IntLiteral::new(i64::MAX, IntRadix::Hex);
+        assert_eq!(hex_body(&max_expr), Some(Expr_::Int(max)));
+        assert_eq!(hex_first_arm(&max_pat), Some(Pattern_::PInt(max)));
+        let [min_expr, min_pat] = in_both_positions("-0x8000000000000000");
+        let min = IntLiteral::new(i64::MIN, IntRadix::Hex);
+        assert_eq!(hex_body(&min_expr), Some(Expr_::Int(min)));
+        assert_eq!(hex_first_arm(&min_pat), Some(Pattern_::PInt(min)));
+        for lit in [
+            "0x8000000000000000",
+            "0xFFFFFFFFFFFFFFFF",
+            "-0xFFFFFFFFFFFFFFFF",
+            "-0x8000000000000001",
+        ] {
+            for src in in_both_positions(lit) {
+                assert_eq!(err_code(&src), "IPE-P0013", "{lit}");
+            }
+        }
+    }
+
+    /// `e` is a hex digit, never an exponent, and digits read in either case.
+    #[test]
+    fn hex_digits_are_case_blind_and_never_a_float() {
+        assert!(matches!(
+            hex_kinds("0x1e5").as_slice(),
+            [lexer::Tok::Int(m, IntRadix::Hex)] if m.positive() == Some(485)
+        ));
+        assert!(matches!(
+            hex_kinds("0xaBcD").as_slice(),
+            [lexer::Tok::Int(m, IntRadix::Hex)] if m.positive() == Some(43981)
+        ));
+    }
+
+    /// Hex starts only after a lone `0`: other radix prefixes and a `x` after
+    /// any other digit run stay a number joined to a name.
+    #[test]
+    fn non_hex_prefixes_stay_number_joined_to_name() {
+        for lit in ["10x5", "00x1", "0b101", "0o17"] {
+            assert_eq!(
+                err_code(&format!("{HDR}v =\n    {lit}\n")),
+                "IPE-P0012",
+                "{lit}"
+            );
+        }
+    }
+
+    /// The one magnitude constructor refuses a sign and an empty run in both radixes.
+    #[test]
+    fn int_magnitude_refuses_sign_and_empty() {
+        use lexer::IntMagnitude;
+        for radix in [IntRadix::Decimal, IntRadix::Hex] {
+            assert_eq!(IntMagnitude::from_digits("+1", radix), None);
+            assert_eq!(IntMagnitude::from_digits("-1", radix), None);
+            assert_eq!(IntMagnitude::from_digits("", radix), None);
+        }
+        assert_eq!(IntMagnitude::from_digits("ff", IntRadix::Decimal), None);
+        assert_eq!(
+            IntMagnitude::from_digits("8000000000000001", IntRadix::Hex),
+            None
+        );
+        assert_eq!(
+            IntMagnitude::from_digits("8000000000000000", IntRadix::Hex).map(IntMagnitude::negated),
+            Some(i64::MIN)
+        );
+    }
+
+    /// Every rendered literal parses back to itself, so the formatter's
+    /// spelling always re-lexes.
+    #[test]
+    fn rendered_int_literals_parse_back() {
+        let values = [
+            0,
+            0xF,
+            0xFF,
+            0x100,
+            0xFFFF,
+            0x1_0000,
+            0xFFFF_FFFF,
+            0x1_0000_0000,
+            i64::MAX,
+            i64::MIN,
+            -1,
+            -0x10,
+            -0x1_0000_0000,
+        ];
+        for value in values {
+            for radix in [IntRadix::Decimal, IntRadix::Hex] {
+                let lit = IntLiteral::new(value, radix);
+                let src = format!("{HDR}v =\n    {}\n", lit.render());
+                assert_eq!(hex_body(&src), Some(Expr_::Int(lit)), "{}", lit.render());
+            }
+        }
+    }
+
+    /// A hex literal is an Int pattern, signed or not.
+    #[test]
+    fn hex_literal_patterns_parse() {
+        let src = format!(
+            "{HDR}v : Int\nv =\n    case n of\n        0x0A -> 1\n        -0x10 -> 2\n        _ -> 0\n"
+        );
+        let Some(Expr_::Case(_, arms)) = hex_body(&src) else {
+            assert!(black_box_false(), "v body is a Case");
+            return;
+        };
+        let heads: Vec<Pattern_> = arms.iter().map(|(p, _)| p.value.clone()).collect();
+        assert_eq!(
+            heads.first(),
+            Some(&Pattern_::PInt(IntLiteral::new(10, IntRadix::Hex)))
+        );
+        assert_eq!(
+            heads.get(1),
+            Some(&Pattern_::PInt(IntLiteral::new(-16, IntRadix::Hex)))
+        );
     }
 
     // ---- doc-string tests --------------------------------------------------

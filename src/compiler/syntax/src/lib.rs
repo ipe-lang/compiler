@@ -13,7 +13,9 @@ pub use ast::{
     Pattern, Pattern_, Privacy, Template, TemplatePart, TypeAlias, TypeAnnotation, Union, Value,
 };
 pub use fixity::{Assoc, BinOp, Fixity};
-pub use literal::{ESCAPES, escape_char_body, escape_str_body};
+pub use literal::{
+    ESCAPES, HEX_MAX_DIGITS, IntLiteral, IntRadix, escape_char_body, escape_str_body, hex_pad_width,
+};
 pub use triple::{
     Column, Judged, Opener, Segment, TripleRefusal, TripleStr, extent, judge, mapped_span, segments,
 };
@@ -97,14 +99,14 @@ mod tests {
             loc(Pattern_::PCtor(increment, Vec::new(), Vec::new())),
             loc(Expr_::Binops(
                 vec![(loc(Expr_::VarLocal(count)), loc(plus))],
-                Box::new(loc(Expr_::Int(1))),
+                Box::new(loc(Expr_::Int(IntLiteral::decimal(1)))),
             )),
         );
         let arm_dec = (
             loc(Pattern_::PCtor(decrement, Vec::new(), Vec::new())),
             loc(Expr_::Binops(
                 vec![(loc(Expr_::VarLocal(count)), loc(minus))],
-                Box::new(loc(Expr_::Int(1))),
+                Box::new(loc(Expr_::Int(IntLiteral::decimal(1)))),
             )),
         );
         let update_body = loc(Expr_::Case(
@@ -122,7 +124,10 @@ mod tests {
         // main = Io.println (String.fromInt (update Increment 0))
         let inner_call = loc(Expr_::Call(
             Box::new(loc(Expr_::VarLocal(update))),
-            vec![loc(Expr_::VarLocal(increment)), loc(Expr_::Int(0))],
+            vec![
+                loc(Expr_::VarLocal(increment)),
+                loc(Expr_::Int(IntLiteral::decimal(0))),
+            ],
         ));
         let from_int_call = loc(Expr_::Call(
             Box::new(loc(Expr_::VarQual(string_mod, from_int))),

@@ -368,7 +368,7 @@ fn erase(uses: &EnumParamUse, ty: IrType) -> IrType {
         IrType::Set(t) => IrType::Set(one(t)),
         IrType::Cmd(t) => IrType::Cmd(one(t)),
         IrType::Sub(t) => IrType::Sub(one(t)),
-        IrType::Decoder(t) => IrType::Decoder(one(t)),
+        IrType::Decoder(t) => IrType::decoder(erase(uses, *t)),
         IrType::WebRoute(t) => IrType::WebRoute(one(t)),
         IrType::Ui { ctor, msg } => IrType::Ui {
             ctor,

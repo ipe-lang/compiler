@@ -34,12 +34,12 @@ use crate::diagnostic::{
     AppShape, Applicability, ArgCount, BindingSite, CaseDefect, CodecAutoRejection, ConsentError,
     CtorWithheld, CustomElementRefusal, CustomElementShape, Diagnostic, Expected, ExpectedSet,
     ExposingDefect, Feature, FfiError, GenericAppEntryReach, HazardRefusal, HeaderDefect, HelpLine,
-    Hint, IfDefect, ImportedAs, InterpolationDefect, LetDefect, LookedIn, LowerError, ModuleSpace,
-    MountPrefixFault, NameError, OpenerText, ParseError, Refutation, RoutePatternDefect,
-    SandboxError, SealRejection, SpanRole, StoreEqAccessorDefect, StoreSelectProjectionDefect,
-    Suggestion, TokenKind, TripleStringDefect, TyDoc, TypeDeclDefect, TypeError, TypeSizeOrigin,
-    WidgetFileRefusal, WidgetPathEscape, WidgetUnreadable, WildcardDependence,
-    intercept_context_phrase,
+    HexDefect, Hint, IfDefect, ImportedAs, InterpolationDefect, LetDefect, LookedIn, LowerError,
+    ModuleSpace, MountPrefixFault, NameError, OpenerText, ParseError, Refutation,
+    RoutePatternDefect, SandboxError, SealRejection, SpanRole, StoreEqAccessorDefect,
+    StoreSelectProjectionDefect, Suggestion, TokenKind, TripleStringDefect, TyDoc, TypeDeclDefect,
+    TypeError, TypeSizeOrigin, WidgetFileRefusal, WidgetPathEscape, WidgetUnreadable,
+    WildcardDependence, intercept_context_phrase,
 };
 use crate::span::Span;
 use crate::terminal::BIDI_ISOLATE_CLOSER;
@@ -485,7 +485,54 @@ fn parse_prose(msg: &ParseError) -> String {
         ),
         ParseError::MalformedTripleString(defect) => triple_string_prose(*defect),
         ParseError::MalformedInterpolation(defect) => interpolation_prose(*defect),
+        ParseError::HexLiteral(defect) => hex_prose(*defect),
     }
+}
+
+/// The prose band for a malformed hex literal.
+fn hex_prose(defect: HexDefect) -> String {
+    const RULE: &str = "A hexadecimal `Int` is a lone `0`, a lowercase `x`, then one to \
+         sixteen hex digits `0-9`, `a-f`, `A-F`.";
+    let what = match defect {
+        HexDefect::NoDigits => "This `0x` has no hex digit after it.",
+        HexDefect::NotHexDigit(_) => {
+            "This hex literal runs into a character that is not a hex digit."
+        }
+        HexDefect::UppercaseMarker => "This hex literal spells its marker `0X`.",
+        HexDefect::TooManyDigits => "This hex literal has more digits than an `Int` holds.",
+        HexDefect::Fraction => {
+            "This hex literal has a fraction, but hex spells only whole numbers."
+        }
+    };
+    format!("{what} {RULE}")
+}
+
+/// The primary label for a malformed hex literal.
+fn hex_label(defect: HexDefect) -> String {
+    match defect {
+        HexDefect::NoDigits => "no hex digit after `0x`".to_string(),
+        HexDefect::NotHexDigit(c) => format!("{} is not a hex digit", char_repr(c)),
+        HexDefect::UppercaseMarker => "the marker must be `0x`".to_string(),
+        HexDefect::TooManyDigits => "more than sixteen hex digits".to_string(),
+        HexDefect::Fraction => "a hex literal has no fraction".to_string(),
+    }
+}
+
+/// The one fix for a malformed hex literal.
+fn hex_fix(defect: HexDefect) -> String {
+    match defect {
+        HexDefect::NoDigits => "write at least one hex digit after `0x`, e.g. `0x0`",
+        HexDefect::NotHexDigit(_) => {
+            "hex digits are `0-9`, `a-f`, `A-F`; Ipê has no `_` separators; put a space \
+             before a following name"
+        }
+        HexDefect::UppercaseMarker => "write the marker as lowercase `0x`",
+        HexDefect::TooManyDigits => {
+            "an `Int` has at most 16 hex digits; the largest is `0x7FFFFFFFFFFFFFFF`"
+        }
+        HexDefect::Fraction => "a hex literal is always an `Int`; write a `Float` in decimal",
+    }
+    .to_string()
 }
 
 /// The prose band for a malformed `{{…}}` interpolation.
@@ -735,7 +782,8 @@ fn lexical_prose(msg: &ParseError) -> String {
         | ParseError::DuplicateAnnotation { .. }
         | ParseError::QualifiedCtorInPattern { .. }
         | ParseError::MalformedTripleString(_)
-        | ParseError::MalformedInterpolation(_) => {
+        | ParseError::MalformedInterpolation(_)
+        | ParseError::HexLiteral(_) => {
             "I couldn't make sense of this part of the file.".to_string()
         }
     }
@@ -1924,12 +1972,14 @@ fn parse_label(msg: &ParseError) -> Option<String> {
                     "an element of the path becomes `..` once Windows strips its trailing \
                      dots / spaces (a traversal disguise): {literal:?}"
                 ),
-                (Regime::Unix, SealRefusal::Escape { .. }) => {
-                    format!("the path escapes its root via `..` traversal: {literal:?}")
-                }
+                (Regime::Unix, SealRefusal::Escape { .. }) => format!(
+                    "the path starts above the project directory it is resolved against: \
+                     {literal:?}; name a file inside the project"
+                ),
                 (Regime::Windows, SealRefusal::Escape { .. }) => format!(
-                    "the path escapes its root via `..` traversal on Windows, where `\\` \
-                     also separates elements: {literal:?}"
+                    "the path starts above the project directory it is resolved against on \
+                     Windows, where `\\` also separates elements: {literal:?}; name a file \
+                     inside the project"
                 ),
             };
             Some(detail)
@@ -1955,6 +2005,7 @@ fn parse_label(msg: &ParseError) -> Option<String> {
         )),
         ParseError::MalformedTripleString(defect) => Some(triple_string_label(*defect)),
         ParseError::MalformedInterpolation(defect) => Some(interpolation_label(*defect)),
+        ParseError::HexLiteral(defect) => Some(hex_label(*defect)),
         ParseError::Unexpected
         | ParseError::TooDeep
         | ParseError::SteplessDo
@@ -3184,6 +3235,7 @@ fn hint_text(hint: Hint) -> String {
             .to_string(),
         Hint::TripleStringFix(defect) => triple_string_fix(defect),
         Hint::InterpolationFix(defect) => interpolation_fix(defect),
+        Hint::HexFix(defect) => hex_fix(defect),
     }
 }
 
@@ -3250,6 +3302,11 @@ pub const fn feature_remedy(f: Feature) -> Option<&'static str> {
         | Feature::StreamHandlerCapture
         | Feature::RebuiltClosureMovesCapture
         | Feature::TaskLoopFunctionState => None,
+        Feature::DecoderFunctionPayload => Some(
+            "decode plain data, then apply the function after decoding; to build a \
+             record from decoded fields, start from `succeed` and add each field with \
+             `Json.Decode.Pipeline.required` or `Db.Decode.required`",
+        ),
     }
 }
 
@@ -3449,6 +3506,13 @@ const fn feature_label(f: Feature) -> &'static str {
              payload, and a function cannot take one representation in both; keep \
              the state plain data and call the function from the step instead \
              [feature: task-loop-function-state]"
+        }
+        Feature::DecoderFunctionPayload => {
+            "a decoder whose decoded value is a function can only feed a decode \
+             pipeline (`Json.Decode.Pipeline.required` for `Json.Decode` and `Config` \
+             decoders, or `Db.Decode.required`); a function cannot leave the decoder. \
+             Decode plain data, then apply the function after decoding \
+             [feature: decoder-function-payload]"
         }
         Feature::StreamHandlerCapture => {
             "this handler (a `Stream.stream` request handler or a `Ui`/`Html` \
@@ -5124,8 +5188,9 @@ mod tests {
         };
         let out = plain_message(&diag, "");
         assert!(
-            out.contains("traversal") || out.contains(".."),
-            "Traversal rejection must mention traversal in plain_message output:\n{out}"
+            out.contains("starts above the project directory it is resolved against")
+                && out.contains("name a file inside the project"),
+            "a traversal rejection must name the anchor and the fix in plain_message output:\n{out}"
         );
     }
 
@@ -5141,6 +5206,7 @@ mod tests {
             ),
             ("...", ipe_path_core::SealRefusal::DisguisedParent),
         ] {
+            let escape = matches!(why, ipe_path_core::SealRefusal::Escape { .. });
             let diag = Diagnostic::Parse {
                 span: crate::span::Span::DUMMY,
                 msg: ParseError::InvalidPathLiteral {
@@ -5155,6 +5221,10 @@ mod tests {
             assert!(
                 out.contains("Windows"),
                 "a Windows-only refusal must name Windows:\n{out}"
+            );
+            assert!(
+                !escape || out.contains("name a file inside the project"),
+                "a Windows traversal rejection must name the fix:\n{out}"
             );
         }
     }

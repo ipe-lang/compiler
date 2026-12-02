@@ -63,7 +63,7 @@ cross-link where topics meet.
   storage; the round-trip law by construction), [Database codecs](db-codec.md)
   (that one codec as a database row and back).
 - **Files and configuration** — [Files](file.md) (typed paths, effects as tasks),
-  [Paths](path.md) (opaque, traversal-safe filesystem paths),
+  [Paths](path.md) (opaque, lexically sealed filesystem paths),
   [Configuration](config.md) (typed TOML/YAML/JSON decoders), [CSV](csv.md).
 - **Parsing structured text** — [Parser combinators](parser.md) (build a total
   `String -> Result` parser for a DSL or token stream, no regex).
