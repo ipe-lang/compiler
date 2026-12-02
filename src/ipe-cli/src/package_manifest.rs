@@ -1087,15 +1087,17 @@ impl Reader<'_> {
     /// Read the `rustDependencies = [ … ]` list into the typed crate map.
     ///
     /// Each element is a `rustDep name version` or `rustDepWith name version
-    /// [ features ]` builder call; a crate listed twice is refused.
+    /// [ features ]` builder call; a crate listed twice is refused, under any
+    /// spelling crates.io resolves to the same crate.
     fn read_rust_dependencies(
         &self,
         expr: &Expr,
     ) -> Result<BTreeMap<ipe_ffi::driver::CrateName, RustDepSpec>, CliError> {
         let mut deps = BTreeMap::new();
+        let mut registry_names = BTreeSet::new();
         for item in self.expect_list(expr)? {
             let (name, dep) = self.read_one_rust_dep(item)?;
-            if deps.contains_key(&name) {
+            if !registry_names.insert(crate_registry_identity(&name)) {
                 return Err(
                     self.reject(item.span, &text::msg::duplicate_dependency(&name.as_str()))
                 );
@@ -2135,6 +2137,21 @@ fn render_dependencies(deps: &crate::project::DeclaredDeps) -> String {
         })
         .collect();
     format!("dependencies =\n        [ {} ]", items.join("\n        , "))
+}
+
+/// The identity crates.io gives a crate name: ASCII case and `-`/`_` do not
+/// distinguish two crates, so `Foo-bar` and `foo_bar` name one crate.
+fn crate_registry_identity(name: &ipe_ffi::driver::CrateName) -> String {
+    name.as_str()
+        .chars()
+        .map(|c| {
+            if c == '-' {
+                '_'
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect()
 }
 
 /// Render the `rustDependencies = [ … ]` field from the typed map.
@@ -4301,6 +4318,10 @@ mod tests {
             (
                 "duplicate_crate",
                 "rustDep \"uuid\" \"1\", rustDep \"uuid\" \"2\"",
+            ),
+            (
+                "duplicate_crate_registry_spelling",
+                "rustDep \"serde-json\" \"1\", rustDep \"Serde_Json\" \"1\"",
             ),
         ] {
             let r = read(
