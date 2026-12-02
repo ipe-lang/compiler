@@ -2231,7 +2231,19 @@ ffi regen: unexpected inspector output shape: {output}
 
 ## ffi-regen-item-unnamed
 
-the FFI inspector returned an item with no `name` or `pkg` field: {item}
+the FFI inspector returned an item with no `name` field: {item}
+
+## ffi-inspection-crate-undeclared
+
+the FFI inspector described crate `{name}`, which was not asked for; no crate from this inspection was installed
+
+## ffi-inspection-crate-repeated
+
+the FFI inspector described crate `{name}` more than once; no crate from this inspection was installed
+
+## ffi-inspection-crate-missing
+
+the FFI inspector returned no description of crate `{name}`; no crate from this inspection was installed
 
 ## ffi-install-invalid-json
 

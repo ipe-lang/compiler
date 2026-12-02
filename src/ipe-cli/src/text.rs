@@ -1695,6 +1695,12 @@ messages! {
     ffi_regen_unexpected_shape(output) = "ffi-regen-unexpected-shape";
     /// FFI regeneration read an inspector item with no name.
     ffi_regen_item_unnamed(item) = "ffi-regen-item-unnamed";
+    /// The inspector described a crate the project does not declare.
+    ffi_inspection_crate_undeclared(name) = "ffi-inspection-crate-undeclared";
+    /// The inspector described one crate twice.
+    ffi_inspection_crate_repeated(name) = "ffi-inspection-crate-repeated";
+    /// The inspector did not describe a declared crate.
+    ffi_inspection_crate_missing(name) = "ffi-inspection-crate-missing";
     /// `ipe install` read malformed inspector JSON.
     ffi_install_invalid_json(detail) = "ffi-install-invalid-json";
     /// `ipe install` read inspector output of an unexpected shape.

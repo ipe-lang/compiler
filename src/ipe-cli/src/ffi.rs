@@ -2298,14 +2298,8 @@ fn install_wrapper(
         CliError::Usage(msg) => map_inspector_error(msg),
         other => other,
     })?;
-    // A single-crate inspector run may emit a singleton array; unwrap it.
-    let doc_text = match serde_json::from_str::<serde_json::Value>(&json) {
-        Ok(serde_json::Value::Array(items)) if items.len() == 1 => items
-            .first()
-            .map(serde_json::Value::to_string)
-            .unwrap_or(json),
-        _ => json,
-    };
+    // The output must be one document describing the wrapper crate itself.
+    let doc_text = single_inspection_doc(&json, &krate)?;
     let (pkg, paths) = ipe_ffi::driver::install_from_inspection(cache, &doc_text)
         .map_err(|diag| CliError::Usage(crate::text::Message::relay(&diag)))?;
     let iface = ipe_ffi::interface::crate_interface(&pkg);
@@ -2713,15 +2707,9 @@ fn add_one(
             });
         }
     };
-    // A multi-crate inspector run emits a JSON array; `ipe add` runs one
-    // crate, but tolerate the array wrapper by unwrapping a singleton.
-    let doc_text = match serde_json::from_str::<serde_json::Value>(&json) {
-        Ok(serde_json::Value::Array(items)) if items.len() == 1 => items
-            .first()
-            .map(serde_json::Value::to_string)
-            .unwrap_or(json),
-        _ => json,
-    };
+    // `ipe add` inspects one crate: the output must be one document
+    // describing exactly that crate.
+    let doc_text = single_inspection_doc(&json, krate.name())?;
     // Lift `foreign` declarations from the project's source files and merge them
     // into the inspection document before the driver decodes it, so each
     // author-declared adapter/struct/enum flows through the same `PkgInfo` gate
@@ -2863,11 +2851,82 @@ fn merge_project_provides(
     )
 }
 
-/// The crate an inspection item names: its `name`, else its `pkg`.
-fn inspection_item_crate(item: &serde_json::Value) -> Option<&str> {
-    item.get("name")
-        .or_else(|| item.get("pkg"))
-        .and_then(serde_json::Value::as_str)
+/// Pair every inspection item with the declared crate it describes.
+///
+/// The inspector runs in the jail beside the inspected crates' build scripts
+/// and proc-macros, so the crate an item names is untrusted. Each item must
+/// carry the `name` of one `declared` crate, no crate may be described twice,
+/// and every declared crate must be described; an undeclared, repeated or
+/// missing crate is refused before anything reaches the cache.
+///
+/// # Errors
+/// [`CliError::Usage`] naming the unnamed item, or the undeclared, repeated or
+/// missing crate.
+fn claim_inspection_items<'v>(
+    items: &'v [serde_json::Value],
+    declared: &BTreeSet<&str>,
+) -> Result<Vec<(&'v serde_json::Value, &'v str)>, CliError> {
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut claimed = Vec::with_capacity(items.len());
+    for item in items {
+        let name = item
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| CliError::Usage(text::msg::ffi_regen_item_unnamed(&item)))?;
+        if !declared.contains(name) {
+            return Err(CliError::Usage(text::msg::ffi_inspection_crate_undeclared(
+                &name,
+            )));
+        }
+        if !seen.insert(name) {
+            return Err(CliError::Usage(text::msg::ffi_inspection_crate_repeated(
+                &name,
+            )));
+        }
+        claimed.push((item, name));
+    }
+    if let Some(missing) = declared.difference(&seen).next() {
+        return Err(CliError::Usage(text::msg::ffi_inspection_crate_missing(
+            missing,
+        )));
+    }
+    Ok(claimed)
+}
+
+/// The one inspection document a single-crate inspector run describes.
+///
+/// A singleton array is unwrapped; the document must describe `expected`.
+///
+/// # Errors
+/// [`CliError::Usage`] when the output is not one document, or it describes
+/// another crate (see [`claim_inspection_items`]).
+fn single_inspection_doc(json: &str, expected: &CrateName) -> Result<String, CliError> {
+    let val: serde_json::Value = serde_json::from_str(json)
+        .map_err(|e| CliError::Usage(text::msg::ffi_regen_invalid_json(&e)))?;
+    let items = match val {
+        serde_json::Value::Array(items) => items,
+        one @ serde_json::Value::Object(_) => vec![one],
+        other => {
+            return Err(CliError::Usage(text::msg::ffi_regen_unexpected_shape(
+                &other,
+            )));
+        }
+    };
+    let declared = BTreeSet::from([expected.as_str()]);
+    let claimed = claim_inspection_items(&items, &declared)?;
+    claimed
+        .first()
+        .map(|(item, _)| item.to_string())
+        .ok_or_else(|| CliError::Usage(text::msg::ffi_inspection_crate_missing(&expected.as_str())))
+}
+
+/// The declared crate names of `rust_ffi`, the set an inspection must describe.
+fn declared_crate_names(rust_ffi: &crate::project::RustFfi) -> BTreeSet<&str> {
+    rust_ffi
+        .dependencies
+        .keys()
+        .map(CrateName::as_str)
+        .collect()
 }
 
 /// Install the registry FFI dependencies `rust_ffi` declares into the project
@@ -2903,7 +2962,6 @@ pub fn install_registry_deps_for_project(
     if entries.is_empty() {
         return Ok(());
     }
-    let cache = FfiCache::at_project_root(project_root);
     let json = run_inspector_job(
         &InspectorJob::Manifest { entries: &entries },
         allow_build_scripts,
@@ -2912,7 +2970,24 @@ pub fn install_registry_deps_for_project(
         CliError::Usage(msg) => map_inspector_error(msg),
         other => other,
     })?;
-    let val: serde_json::Value = serde_json::from_str(&json)
+    install_regen_output(project_root, rust_ffi, &json)
+}
+
+/// Install the jailed inspector's `json` output for the crates `rust_ffi`
+/// declares into the project root's FFI cache.
+///
+/// Every item is claimed against the declared set before any is installed.
+///
+/// # Errors
+/// [`CliError::Usage`] on undecodable output or an undeclared, repeated or
+/// missing crate (see [`claim_inspection_items`]); the merge and install
+/// errors otherwise.
+fn install_regen_output(
+    project_root: &Path,
+    rust_ffi: &crate::project::RustFfi,
+    json: &str,
+) -> Result<(), CliError> {
+    let val: serde_json::Value = serde_json::from_str(json)
         .map_err(|e| CliError::Usage(text::msg::ffi_regen_invalid_json(&e)))?;
     let items: Vec<serde_json::Value> = match val {
         serde_json::Value::Array(items) => items,
@@ -2923,11 +2998,11 @@ pub fn install_registry_deps_for_project(
             )));
         }
     };
+    let claimed = claim_inspection_items(&items, &declared_crate_names(rust_ffi))?;
     // Lift `foreign` declarations from the project's source files.
     let defines = scan_foreign_defines(&project_root.join("src"))?;
-    for item in &items {
-        let item_crate = inspection_item_crate(item)
-            .ok_or_else(|| CliError::Usage(text::msg::ffi_regen_item_unnamed(&item)))?;
+    let cache = FfiCache::at_project_root(project_root);
+    for (item, item_crate) in claimed {
         let merged = merge_project_provides(&defines, rust_ffi, &item.to_string(), item_crate)?;
         ipe_ffi::driver::install_from_inspection(&cache, &merged).map_err(ffi_build_error)?;
     }
@@ -3141,13 +3216,11 @@ pub fn run_install(rest: &[String]) -> Result<(), CliError> {
     };
     // Lift `foreign` declarations from the project's source files; merge them
     // per-crate below.
+    let claimed = claim_inspection_items(&items, &declared_crate_names(&rust_ffi))?;
     let defines = scan_foreign_defines(&project_root.join("src"))?;
-    for item in items {
-        // The crate's own name, from its inspection document, is the key a
-        // qualified `foreign` declaration matches against: the crates.io name
-        // (`name`), or the lib ident (`pkg`) for a document that omits it.
-        let item_crate = inspection_item_crate(&item)
-            .ok_or_else(|| CliError::Usage(text::msg::ffi_regen_item_unnamed(&item)))?;
+    for (item, item_crate) in claimed {
+        // The declared crate the item describes is the key a qualified
+        // `foreign` declaration matches against.
         let merged = merge_project_provides(&defines, &rust_ffi, &item.to_string(), item_crate)?;
         let (pkg, paths) =
             ipe_ffi::driver::install_from_inspection(&cache, &merged).map_err(|diag| {
@@ -4519,6 +4592,102 @@ mod tests {
         let rust_ffi = read_rust_ffi(&root);
         let _ = std::fs::remove_dir_all(&root);
         assert!(rust_ffi.expect("parses").wrapper.is_none());
+    }
+
+    /// An inspection document describing crate `name`.
+    fn inspection_doc(name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "pkg": name,
+            "name": name,
+            "version": "0.1.0",
+            "functions": [],
+            "errors": [],
+        })
+    }
+
+    /// The jailed inspector's output is claimed against the declared crates
+    /// before anything is installed: an undeclared, repeated or missing crate
+    /// leaves the cache empty, and the declared crate installs.
+    #[test]
+    fn regen_installs_only_the_declared_crates_the_inspector_describes() {
+        let run = |tag: &str, output: &serde_json::Value| {
+            let root = package_ipe_project(
+                tag,
+                "\n    , rustDependencies = [ rustDep \"postgres\" \"*\" ]",
+            );
+            let installed = read_rust_ffi(&root)
+                .and_then(|rust_ffi| install_regen_output(&root, &rust_ffi, &output.to_string()));
+            let cache = FfiCache::at_project_root(&root).root().to_path_buf();
+            let cached = std::fs::read_dir(&cache).map_or(0, Iterator::count);
+            let _ = std::fs::remove_dir_all(&root);
+            (installed, cached)
+        };
+        let refused = [
+            ("undeclared", serde_json::json!([inspection_doc("evil")])),
+            (
+                "smuggled",
+                serde_json::json!([inspection_doc("postgres"), inspection_doc("evil")]),
+            ),
+            (
+                "repeated",
+                serde_json::json!([inspection_doc("postgres"), inspection_doc("postgres")]),
+            ),
+            ("missing", serde_json::json!([])),
+            ("unnamed", serde_json::json!([{ "pkg": "postgres" }])),
+        ];
+        for (tag, output) in &refused {
+            let (installed, cached) = run(&format!("regen-{tag}"), output);
+            assert!(
+                matches!(installed, Err(CliError::Usage(_))),
+                "{tag}: the inspection must be refused: {installed:?}"
+            );
+            assert_eq!(cached, 0, "{tag}: nothing may reach the cache");
+        }
+        let (installed, cached) = run(
+            "regen-declared",
+            &serde_json::json!([inspection_doc("postgres")]),
+        );
+        assert!(
+            installed.is_ok(),
+            "the declared crate installs: {installed:?}"
+        );
+        assert!(cached > 0, "the declared crate reaches the cache");
+    }
+
+    /// A single-crate inspection must describe exactly the crate asked for.
+    #[test]
+    fn single_inspection_doc_must_describe_the_expected_crate() {
+        let expected = CrateName::parse("postgres").expect("fixture crate");
+        let doc = |v: serde_json::Value| single_inspection_doc(&v.to_string(), &expected);
+        for (tag, output) in [
+            ("other", inspection_doc("evil")),
+            (
+                "other-in-array",
+                serde_json::json!([inspection_doc("evil")]),
+            ),
+            (
+                "extra",
+                serde_json::json!([inspection_doc("postgres"), inspection_doc("evil")]),
+            ),
+            ("empty", serde_json::json!([])),
+            ("scalar", serde_json::json!("postgres")),
+        ] {
+            let got = doc(output);
+            assert!(
+                matches!(got, Err(CliError::Usage(_))),
+                "{tag}: must be refused: {got:?}"
+            );
+        }
+        for output in [
+            inspection_doc("postgres"),
+            serde_json::json!([inspection_doc("postgres")]),
+        ] {
+            let got = doc(output).expect("the expected crate is accepted");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&got).ok(),
+                Some(inspection_doc("postgres"))
+            );
+        }
     }
 
     /// An unqualified `foreign` declaration is refused as ambiguous when the
