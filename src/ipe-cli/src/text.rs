@@ -1685,9 +1685,9 @@ messages! {
     ffi_cargo_home_unresolved = "ffi-cargo-home-unresolved";
     /// `ipe add` refused a jail path that does not resolve or a home it cannot mask.
     ffi_jail_path_refused(detail) = "ffi-jail-path-refused";
-    /// `ipe install` could not write the manifest.
+    /// `ipe rust install` could not write the manifest.
     ffi_install_manifest_write_failed(detail) = "ffi-install-manifest-write-failed";
-    /// `ipe install` could not write a manifest chunk.
+    /// `ipe rust install` could not write a manifest chunk.
     ffi_install_manifest_chunk_write_failed(detail) = "ffi-install-manifest-chunk-write-failed";
     /// FFI regeneration read malformed inspector JSON.
     ffi_regen_invalid_json(detail) = "ffi-regen-invalid-json";
@@ -1695,9 +1695,9 @@ messages! {
     ffi_regen_unexpected_shape(output) = "ffi-regen-unexpected-shape";
     /// FFI regeneration read an inspector item with no name.
     ffi_regen_item_unnamed(item) = "ffi-regen-item-unnamed";
-    /// `ipe install` read malformed inspector JSON.
+    /// `ipe rust install` read malformed inspector JSON.
     ffi_install_invalid_json(detail) = "ffi-install-invalid-json";
-    /// `ipe install` read inspector output of an unexpected shape.
+    /// `ipe rust install` read inspector output of an unexpected shape.
     ffi_install_unexpected_shape(output) = "ffi-install-unexpected-shape";
     /// A legacy define table names no crate among several.
     ffi_define_crate_ambiguous(kind, name) = "ffi-define-crate-ambiguous";

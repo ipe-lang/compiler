@@ -1671,7 +1671,7 @@ enum InspectorJob<'a> {
         /// The requested feature list.
         features: &'a [String],
     },
-    /// `ipe install` — every `[rust.dependencies]` entry in one run.
+    /// `ipe rust install` — every `[rust.dependencies]` entry in one run.
     Manifest {
         /// Per-crate (spec, features) pairs.
         entries: &'a [(CrateSpec, Vec<String>)],
@@ -2375,7 +2375,7 @@ impl std::fmt::Display for WrapperRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         writeln!(
             f,
-            "ipe install: the wrapper crate cannot be admitted — its capabilities cannot be \
+            "ipe rust install: the wrapper crate cannot be admitted — its capabilities cannot be \
              enforced in this release."
         )?;
         for reason in &self.reasons {
@@ -3090,7 +3090,7 @@ pub fn run_install(rest: &[String]) -> Result<(), CliError> {
     if entries.is_empty() {
         return Ok(());
     }
-    // Bare `ipe install` COMPILES every listed untrusted crate — the same
+    // Bare `ipe rust install` COMPILES every listed untrusted crate — the same
     // build-script/proc-macro RCE surface `ipe add` gates. Prompt once for the
     // whole list; reserve the silent path for an explicit `--yes`.
     if !assume_yes {

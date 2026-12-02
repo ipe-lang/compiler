@@ -13,7 +13,7 @@ Ipê's, so each piece maps to one `foreign` record in `src/Ffi/Iced.ipe`:
 
 ## What binds today (the SEAL that holds)
 
-`ipe install` runs the sandboxed inspector over `iced = 0.12.1` and merges the
+`ipe rust install` runs the sandboxed inspector over `iced = 0.12.1` and merges the
 `foreign` records into the generated `_bindings.rs`. For the Model + the
 Message, the driver emits **real, self-contained Rust**:
 
@@ -39,7 +39,7 @@ closed carrier, so it carries no IEEE-754 hazard (unlike `Eq`/`Ord`/`Hash`).
 ## What's wired now (the forwarder plumbing)
 
 The Ipê-side **forwarder plumbing** for define-defined TYPES is wired. After
-`ipe install`, the `Rust.Iced` interface admits — for the `Counter` struct and
+`ipe rust install`, the `Rust.Iced` interface admits — for the `Counter` struct and
 the `Message` enum — an Ipê-held opaque nominal plus a constructor forwarder the
 Ipê program can call:
 
@@ -88,14 +88,14 @@ Two Iced-specific gaps sit on top of that:
   until the opaque-map is threaded into the definition emitter.
 
 `Main.ipe` deliberately stays a placeholder rather than importing `Rust.Iced`:
-the interface module only exists after `ipe install` runs the sandboxed inspector
+the interface module only exists after `ipe rust install` runs the sandboxed inspector
 over real `iced` (network-gated), so a checked-in import of it could not build in
 CI. These remaining gaps are filed to the FFI backlog (see the PR body).
 
 ## Regenerating the bindings
 
 The workflow below is the standard define-surface flow (as used by
-`bevy-game`). It is shown for reference: `ipe install` emits the
+`bevy-game`). It is shown for reference: `ipe rust install` emits the
 `_bindings.rs` shown above, but `ipe dev build` currently stops at the forwarder gap
 documented above — the emitted definitions compile, but `Main.ipe` cannot yet
 drive the Iced loop. The definitions' cargo-build against real Iced was proven
@@ -104,6 +104,6 @@ output), not by the `ipe dev build` path.
 
 ```
 cd examples/ffi/iced-counter
-ipe install --yes --allow-build-scripts   # sandboxed; writes .ipe/cache/ffi/rust (gitignored)
+ipe rust install --yes --allow-build-scripts   # sandboxed; writes .ipe/cache/ffi/rust (gitignored)
 ipe dev build                             # blocked at the forwarder gap (see above)
 ```

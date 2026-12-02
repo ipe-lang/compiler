@@ -1,4 +1,4 @@
-//! The `ipe add` / `ipe install` / `ipe remove` driver: source gating,
+//! The `ipe rust add` / `ipe rust install` / `ipe rust remove` driver: source gating,
 //! cache-artifact management, dynamic manifest lines, and sentinel DCE.
 //!
 //! Everything that touches an untrusted input is a parse-don't-validate
@@ -118,7 +118,7 @@ impl CrateSpec {
         }
     }
 
-    /// Build from already-validated halves (the `ipe install` manifest path).
+    /// Build from already-validated halves (the `ipe rust install` manifest path).
     #[must_use]
     pub const fn new(name: CrateName, version: Option<VersionPin>) -> Self {
         Self { name, version }
@@ -1546,7 +1546,7 @@ pub fn summarise_inspector_errors(errors: &[String]) -> String {
 }
 
 /// Decode one inspection document and write its artifacts — the shared
-/// tail of `ipe add` and `ipe install`.
+/// tail of `ipe rust add` and `ipe rust install`.
 ///
 /// A package whose inspector error channel is non-empty is refused: an
 /// unusable inspection must never seed a cache. The error is parsed at the

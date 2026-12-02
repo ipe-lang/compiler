@@ -291,7 +291,7 @@ static HAND_TABLE: &[EnvVar] = &[
         name: "IPE_INDEX_DIR",
         default: Cow::Borrowed("unset ($XDG_CACHE_HOME/ipe/index, then $HOME/.cache/ipe/index)"),
         purpose: "Override the root directory of the package-index checkout used by \
-                  `ipe add` / `ipe install`. Points to a local mirror of the \
+                  `ipe add` / `ipe rust install`. Points to a local mirror of the \
                   ipe-registry index. Useful for air-gapped environments. Must be an \
                   absolute path.",
         subsystem: Subsystem::Build,
@@ -615,7 +615,7 @@ static HAND_TABLE: &[EnvVar] = &[
     EnvVar {
         name: "IPE_FFI_ALLOW_UNSANDBOXED",
         default: Cow::Borrowed("unset (false)"),
-        purpose: "Set to `1` to allow `ipe add` / `ipe install` to run the FFI \
+        purpose: "Set to `1` to allow `ipe rust add` / `ipe rust install` to run the FFI \
                   inspector without a bubblewrap (`bwrap`) sandbox. Widens the trust \
                   boundary — untrusted build scripts execute without confinement. \
                   Never set in CI or production.",
