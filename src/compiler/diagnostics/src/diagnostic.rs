@@ -2122,6 +2122,8 @@ pub enum CalleeDemand {
     SharesAcrossThreads,
     /// The function reads the value as a database row.
     ReadsAsRow,
+    /// The function uses the value as a `Set` element or a `Dict` key.
+    Keys,
 }
 
 impl CalleeDemand {
@@ -2133,6 +2135,7 @@ impl CalleeDemand {
             Self::Compares => "compares",
             Self::SharesAcrossThreads => "shares across threads",
             Self::ReadsAsRow => "reads as a database row",
+            Self::Keys => "keys a Set or Dict by",
         }
     }
 
@@ -2144,6 +2147,7 @@ impl CalleeDemand {
             Self::Compares => "compared",
             Self::SharesAcrossThreads => "shared across threads",
             Self::ReadsAsRow => "read as a database row",
+            Self::Keys => "used as a Set element or Dict key",
         }
     }
 }

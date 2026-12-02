@@ -6274,6 +6274,25 @@ fn lower_list_repeat_task_refused() {
     assert_rejected("list_repeat_task", &src, "IPE-L0164");
 }
 
+/// A generic that keys a `Set` by its element is built `Ord`; instantiating it
+/// at `Float` (`f64` has no total order) is refused at `ipe` time rather than
+/// failing `cargo` with E0277.
+#[test]
+fn lower_user_generic_set_key_at_float_refused() {
+    let src = format!(
+        "{HEAD}import Ipe.Io as Io\n\
+         import Ipe.Set as Set\n\
+         import Ipe.String as String\n\
+         count : List a -> Int\n\
+         count xs =\n\
+         \x20   Set.size (Set.fromList xs)\n\
+         main : Task Error ()\n\
+         main =\n\
+         \x20   Io.println (String.fromInt (count [ 1.5, 2.5 ]))\n"
+    );
+    assert_rejected("user_generic_set_key_at_float", &src, "IPE-L0164");
+}
+
 /// Every emitted user generic is `Clone`; instantiating one with a `Task` is refused.
 #[test]
 fn lower_user_generic_task_refused() {
