@@ -5,6 +5,16 @@
 `DISK_FLOOR_BYTES`, the sum of the named terms below, so a runner that cannot
 hold the shard is a named refusal before any test runs.
 
+`--floor-gib <job>` prints, in whole GiB rounded UP, the `FLOOR_TABLE` row for
+`job` (one of `test-prep`, `wasi-run`, `e2e`) — the value `ci.yml` passes as
+`./.github/actions/free-disk-space`'s `floor-gib` input before that job's own
+disk-hungry step, so the pre-build floor and this script's own post-unpack
+`--disk-floor` are read from the same table (BUG-CLASS 8cc: the two ceilings
+on this one resource state their relation — rounding up can only raise the
+pre-build floor above the post-unpack one, never below it, never the other
+way). An unknown job name refuses (fail closed on absent, BUG-CLASS 3)
+instead of silently printing a default.
+
 `--census <root>...` lists every cargo target directory (cargo writes
 `CACHEDIR.TAG` at each target root) left under the roots, apart from the
 declared shared target and the unpacked archive, prints the largest, and exits
@@ -45,6 +55,21 @@ DISK_FLOOR_TERMS = (
     ("results slack", RESULTS_SLACK_BYTES),
 )
 DISK_FLOOR_BYTES = sum(b for _, b in DISK_FLOOR_TERMS)
+# `./.github/actions/free-disk-space`'s pre-build floor for every job that
+# calls it (test-prep, wasi-run, e2e): one table, one row per caller job, read
+# by `--floor-gib <job>`. test-prep and wasi-run do not build the isolated
+# cold tree or the per-thread app crates DISK_FLOOR_TERMS sums for e2e, so
+# e2e's floor — already measured, already the post-unpack refusal `--disk-
+# floor` enforces — is also a safe (if not minimal) pre-build floor for them:
+# reusing it, rather than a distinct constant "sized from a measured peak"
+# neither job's CI log currently records (no `df` runs after either job's
+# build step), keeps every row of this table grounded in the one number this
+# repo has actually measured instead of a second, invented one.
+FLOOR_TABLE = {
+    "test-prep": DISK_FLOOR_BYTES,
+    "wasi-run": DISK_FLOOR_BYTES,
+    "e2e": DISK_FLOOR_BYTES,
+}
 SHARED_TARGET_VAR = "IPE_ORACLE_SHARED_TARGET"
 CENSUS_MAX_DEPTH = 16
 CENSUS_MAX_ENTRIES = 2_000_000
@@ -78,6 +103,15 @@ def disk_floor(paths: list[str], reader=free_bytes) -> int:
         else:
             print(f"e2e disk floor: {path} has {free} bytes free (floor {DISK_FLOOR_BYTES}).")
     return 1 if failed else 0
+
+
+def floor_gib(job: str, table: dict[str, int] | None = None) -> int:
+    """Return `table`'s (default `FLOOR_TABLE`) row for `job`, in whole GiB
+    rounded up. Raise `KeyError` for a job the table does not name — the
+    caller refuses rather than guessing a default (fail closed on absent)."""
+    table = FLOOR_TABLE if table is None else table
+    floor_bytes = table[job]
+    return -(-floor_bytes // GIB)  # ceil division: never round a floor down
 
 
 def _excluded(path: str, excluded: set[str]) -> bool:
@@ -163,9 +197,16 @@ def census(roots: list[str], env: dict[str, str]) -> int:
 def main(argv: list[str]) -> int:
     if argv == ["--disk-floor"]:
         return disk_floor([os.environ.get("GITHUB_WORKSPACE") or os.getcwd(), os.environ.get("TMPDIR") or "/tmp"])
+    if len(argv) == 2 and argv[0] == "--floor-gib":
+        try:
+            print(floor_gib(argv[1]))
+        except KeyError:
+            print(f"e2e disk floor: no FLOOR_TABLE row for job {argv[1]!r} (have {sorted(FLOOR_TABLE)})", file=sys.stderr)
+            return 1
+        return 0
     if len(argv) >= 2 and argv[0] == "--census":
         return census(argv[1:], dict(os.environ))
-    print("usage: e2e-disk.py --disk-floor | --census <root>...", file=sys.stderr)
+    print("usage: e2e-disk.py --disk-floor | --floor-gib <job> | --census <root>...", file=sys.stderr)
     return 2
 
 

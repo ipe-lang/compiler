@@ -1,20 +1,63 @@
 name: Free runner disk space
 description: >-
-  Reclaim preinstalled toolchains the workspace's own build never uses
+  Free preinstalled toolchains the workspace's own build never uses
   (the Android SDK, the .NET SDK, GHC, the CodeQL bundle) plus any cached
-  Docker images, so a disk-hungry step later in the same job (a nextest
-  archive, a feature-combo build) has headroom on a stock GitHub-hosted
-  runner. Each reclaim is independent and non-fatal: a toolchain a future
-  runner image drops or relocates must not fail the job over space that is
-  already gone.
+  Docker images, but ONLY when the workspace mount is already below the
+  caller's floor. The decision and the freeing live in one script step, never
+  a step `if:` (a conditional step is invisible to the phase-verdict checks
+  that gate on whether this job ran, not on whether this step did). A job
+  whose own disk floor step runs after this action (e.g. the e2e shard's
+  `tools/scripts/e2e-disk.py --disk-floor`) still re-checks the same floor
+  independently (defend in depth): this action's floor is never the only
+  gate, only the one that can skip wasted work.
+
+inputs:
+  floor-gib:
+    description: >-
+      The caller's required free gibibytes on the workspace mount. Freeing
+      runs only when the mount already holds less than this; the action
+      refuses (non-zero exit) if freeing cannot bring it back up to the
+      floor.
+    required: true
+
+outputs:
+  freed:
+    description: "\"true\" if this run actually freed space, \"false\" if the mount was already at or above the floor."
+    value: ${{ steps.free.outputs.freed }}
 
 runs:
   using: composite
   steps:
-    - name: Remove unused preinstalled toolchains and prune Docker images
+    - name: Free disk space only below the caller's floor
+      id: free
       shell: bash
+      env:
+        FLOOR_GIB: ${{ inputs.floor-gib }}
       run: |
+        set -euo pipefail
+        case "$FLOOR_GIB" in
+          ''|*[!0-9]*)
+            echo "::error::free-disk-space: floor-gib must be a positive integer, got '${FLOOR_GIB}'"
+            exit 1
+            ;;
+        esac
+        floor_bytes=$(( FLOOR_GIB * 1024 * 1024 * 1024 ))
+        avail_bytes=$(df --output=avail -B1 "$GITHUB_WORKSPACE" | tail -n1 | tr -d ' ')
+        echo "free-disk-space: floor ${FLOOR_GIB} GiB (${floor_bytes} bytes), ${GITHUB_WORKSPACE} has ${avail_bytes} bytes free"
+        if [ "$avail_bytes" -ge "$floor_bytes" ]; then
+          echo "free-disk-space: already at or above the floor, nothing to free"
+          echo "freed=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        echo "free-disk-space: below the floor, freeing unused preinstalled toolchains and Docker images"
         df -h /
         sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
         sudo docker image prune --all --force || true
         df -h /
+        avail_bytes=$(df --output=avail -B1 "$GITHUB_WORKSPACE" | tail -n1 | tr -d ' ')
+        echo "free-disk-space: after freeing, ${GITHUB_WORKSPACE} has ${avail_bytes} bytes free"
+        if [ "$avail_bytes" -lt "$floor_bytes" ]; then
+          echo "::error::free-disk-space: still below the floor after freeing (${avail_bytes} bytes free, floor ${floor_bytes} bytes); this runner cannot hold the job"
+          exit 1
+        fi
+        echo "freed=true" >> "$GITHUB_OUTPUT"
