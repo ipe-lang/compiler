@@ -18,25 +18,38 @@ test-group override keyed by a binary or module that moved is caught on the
 run that moves it. The full sorted test-id list is written to `test-ids.txt`
 for the job to upload, so two runs' test sets can be compared id by id.
 
+One archive identity backs every listing in a run: its sha256 is checked
+against the digest `test-prep` uploaded beside it (fail closed on a mismatch),
+then it is extracted exactly once into `e2e_shard.EXTRACT_DIR` (imported, never
+restated — the same directory and the same `ARCHIVE_ARGS` the `e2e` shards
+read from). Every listing after that reads the extracted binaries' metadata
+directly, so a 16-listing run decompresses the archive once, not 16 times.
+
 Every failure exits non-zero; a malformed plan, a malformed listing, a
-malformed override table, or an empty archive is a failure, never a pass.
+malformed override table, a digest mismatch, a non-empty extract directory, or
+an empty archive is a failure, never a pass.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
 import sys
 from collections import Counter
 
-ARCHIVE_ARGS = ("--archive-file", "nextest.tar.zst", "--workspace-remap", ".", "--profile", "ci")
 MAX_SHARDS = 256
 MAX_PLAN_CHARS = 64 * 1024
 LIST_TIMEOUT_S = 300
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 NEXTEST_CONFIG = os.path.join(REPO, ".config", "nextest.toml")
 TEST_IDS_FILE = "test-ids.txt"
+
+sys.path.insert(0, os.path.join(REPO, ".github", "ci"))
+import e2e_shard  # noqa: E402  # SSOT for ARCHIVE_FILE/EXTRACT_DIR/ARCHIVE_ARGS: imported, never restated (8ap2)
+
+DIGEST_FILE = f"{e2e_shard.ARCHIVE_FILE}.sha256"
 # Override filters whose tests are `cfg`-gated off Linux, so the archive this
 # job lists holds none of them.
 PLATFORM_ONLY = frozenset({"package(ipe) & kind(lib) & test(/junction/)"})
@@ -180,11 +193,74 @@ def group_errors(plan: dict[int, tuple[str, str]], shards: dict[int, list[str]])
     return [f"the shard group {filt!r} selects no archived test" for filt, total in totals.items() if total == 0]
 
 
-def _list(extra: list[str]) -> list[str]:
-    cmd = ["cargo", "nextest", "list", *ARCHIVE_ARGS, "--message-format", "json", *extra]
-    proc = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=LIST_TIMEOUT_S)
+def archive_digest(path: str = e2e_shard.ARCHIVE_FILE) -> str:
+    """Return `path`'s sha256 hex digest, read in fixed-size chunks."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_digest(digest_path: str = DIGEST_FILE, archive_path: str = e2e_shard.ARCHIVE_FILE) -> None:
+    """Raise unless `digest_path` (`sha256sum` output) records `archive_path`'s own digest."""
+    try:
+        with open(digest_path, encoding="utf-8") as handle:
+            recorded = handle.read()
+    except OSError as exc:
+        raise CoverError(f"{digest_path} is unreadable: {exc}") from exc
+    expected = next(iter(recorded.split()), "")
+    if len(expected) != 64 or any(c not in "0123456789abcdef" for c in expected):
+        raise CoverError(f"{digest_path} does not record a sha256 hex digest: {recorded!r}")
+    actual = archive_digest(archive_path)
+    if actual != expected:
+        raise CoverError(f"{archive_path} sha256 is {actual}, the uploaded digest ({digest_path}) says {expected}")
+
+
+def extract_once(extract_dir: str = e2e_shard.EXTRACT_DIR, archive_path: str = e2e_shard.ARCHIVE_FILE) -> None:
+    """Extract `archive_path` once into `extract_dir`, refusing a non-empty target."""
+    runner_temp = os.environ.get("RUNNER_TEMP") or os.path.dirname(os.path.abspath(archive_path)) or "."
+    real_dir = extract_dir.replace("$RUNNER_TEMP", runner_temp)
+    if os.path.isdir(real_dir) and os.listdir(real_dir):
+        raise CoverError(f"{real_dir} is not empty before extraction: a stale extraction would hide a fresh archive's tests")
+    os.makedirs(real_dir, exist_ok=True)
+    cmd = " ".join(
+        (
+            "cargo nextest list --archive-file",
+            archive_path,
+            "--workspace-remap . --extract-to",
+            f'"{extract_dir}"',
+            "--extract-overwrite --profile ci -E 'none()'",
+        )
+    )
+    # `extract_dir` carries `$RUNNER_TEMP`, the same shell-expanded form `e2e_shard.py`
+    # itself embeds into its `EXTRACT_COMMAND`/`RUN_COMMAND`; a shell, not Python, must
+    # expand it, so this call is `shell=True` with no dynamic/untrusted content in `cmd`.
+    proc = subprocess.run(cmd, shell=True, check=False, capture_output=True, text=True, timeout=LIST_TIMEOUT_S)  # noqa: S602
     if proc.returncode != 0:
-        raise CoverError(f"`{' '.join(cmd)}` exited {proc.returncode}:\n{proc.stderr}")
+        raise CoverError(f"`{cmd}` exited {proc.returncode}:\n{proc.stderr}")
+
+
+def _list(extra: list[str]) -> list[str]:
+    """List the already-extracted binaries, `extra`'s `-E`/`--partition` pairs appended.
+
+    `extra`'s values ride environment variables quoted in the shell command text
+    (`e2e_shard.py`'s own `$SHARD_FILTER` pattern), so a filterset expression's
+    `&`/`|`/`(`/`)` characters are never re-parsed by the shell.
+    """
+    env = dict(os.environ)
+    tail: list[str] = []
+    for i, token in enumerate(extra):
+        if i % 2 == 0:
+            tail.append(token)
+        else:
+            var = f"COVER_LIST_ARG_{i}"
+            env[var] = token
+            tail.append(f'"${var}"')
+    cmd = " ".join(("cargo", "nextest", "list", *e2e_shard.ARCHIVE_ARGS, "--message-format", "json", *tail))
+    proc = subprocess.run(cmd, shell=True, check=False, capture_output=True, text=True, timeout=LIST_TIMEOUT_S, env=env)  # noqa: S602
+    if proc.returncode != 0:
+        raise CoverError(f"`{cmd}` exited {proc.returncode}:\n{proc.stderr}")
     return matched_tests(proc.stdout)
 
 
@@ -193,6 +269,8 @@ def cover(plan_text: str) -> int:
     plan = parse_plan(plan_text)
     with open(NEXTEST_CONFIG, encoding="utf-8") as handle:
         filters = list(dict.fromkeys(override_filters(handle.read())))
+    verify_digest()
+    extract_once()
     full = _list([])
     with open(TEST_IDS_FILE, "w", encoding="utf-8") as handle:
         handle.writelines(f"{test}\n" for test in sorted(full))

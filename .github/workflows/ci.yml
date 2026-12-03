@@ -881,13 +881,19 @@ jobs:
           tool: nextest@0.9.146
       # Compile every test binary ONCE into a self-contained archive.
       - run: cargo nextest archive --workspace --archive-file nextest.tar.zst
+      # `seal-slice-cover` asserts this digest against its own download before
+      # extracting (one archive identity per cover run, fail closed on a
+      # mismatch) — a cache or transfer corruption is refused, not listed from.
+      - run: sha256sum nextest.tar.zst > nextest.tar.zst.sha256
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: nextest-archive
-          path: nextest.tar.zst
+          path: |
+            nextest.tar.zst
+            nextest.tar.zst.sha256
           retention-days: 1
       # Already uploaded; the doctest step below never reads the archive.
-      - run: rm nextest.tar.zst
+      - run: rm nextest.tar.zst nextest.tar.zst.sha256
       # Doctests can't be archived/partitioned by nextest, so they run here once
       # against the just-warmed target (rustdoc drives them separately).
       - run: cargo test --doc --workspace
