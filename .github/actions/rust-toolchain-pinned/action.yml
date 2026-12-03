@@ -56,3 +56,33 @@ runs:
     - name: Materialise the rust-toolchain.toml components and targets
       shell: bash
       run: rustc --version
+
+    # The hosted runner image ships its own pre-installed toolchain,
+    # independent of anything this repository declares. `Swatinem/rust-cache`
+    # folds `rustc -vV` of EVERY rustup-installed toolchain into its cache
+    # key's env-hash segment, so that image-provided toolchain's own version
+    # bumps — on the image's schedule, not a commit here — churn the key for
+    # every job that never even invokes it. Removing every toolchain but the
+    # one just pinned leaves exactly one `rustc -vV` for rust-cache to hash, so
+    # the key depends only on what this repository actually declares. Safe
+    # for every caller: `RUSTUP_TOOLCHAIN` (set above) selects the pinned
+    # toolchain regardless of rustup's own default, and the two jobs that
+    # install a second toolchain on purpose (asan, tsan) never call this
+    # action; a job that installs one afterward (toolchain-emit's stable/beta
+    # leg) still gets it, since this step only removes what is ALREADY
+    # installed at this point.
+    - name: Remove every toolchain but the one just pinned
+      shell: bash
+      env:
+        PINNED_CHANNEL: ${{ steps.channel.outputs.channel }}
+      run: |
+        set -euo pipefail
+        pinned="$PINNED_CHANNEL"
+        while IFS= read -r installed; do
+          [[ -z "$installed" ]] && continue
+          case "$installed" in
+            "$pinned"|"${pinned}-"*) continue ;;
+          esac
+          echo "Removing stray pre-installed toolchain: ${installed}"
+          rustup toolchain uninstall "$installed"
+        done < <(rustup toolchain list | awk '{print $1}')
