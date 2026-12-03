@@ -58,9 +58,9 @@ fn isolated_tests_table(py: &str) -> BTreeSet<(String, String)> {
         .map(|(tuple, _)| {
             tuple
                 .lines()
-                .filter_map(|line| {
-                    let q = quoted(line);
-                    (q.len() == 2).then(|| (q[0].to_owned(), q[1].to_owned()))
+                .filter_map(|line| match quoted(line).as_slice() {
+                    [a, b] => Some(((*a).to_owned(), (*b).to_owned())),
+                    _ => None,
                 })
                 .collect()
         })
@@ -74,9 +74,9 @@ fn isolated_tests_table(py: &str) -> BTreeSet<(String, String)> {
 fn isolated_one_tests(py: &str) -> BTreeSet<(String, String)> {
     py.lines()
         .filter(|line| line.contains("OneTest(\"isolated"))
-        .filter_map(|line| {
-            let q = quoted(line);
-            (q.len() == 3).then(|| (q[1].to_owned(), q[2].to_owned()))
+        .filter_map(|line| match quoted(line).as_slice() {
+            [_, a, b] => Some(((*a).to_owned(), (*b).to_owned())),
+            _ => None,
         })
         .collect()
 }
@@ -118,7 +118,7 @@ struct CallGraph {
 impl CallGraph {
     /// Visit one file under module prefix `prefix` (empty for a target root).
     fn scan(&mut self, prefix: &str, file: &syn::File) {
-        self.current_prefix = prefix.to_owned();
+        prefix.clone_into(&mut self.current_prefix);
         self.visit_file(file);
     }
 
@@ -178,11 +178,12 @@ impl<'ast> Visit<'ast> for CallGraph {
             }
             if let syn::Expr::Path(p) = call.func.as_ref()
                 && p.path.segments.len() == 1
+                && let Some(seg) = p.path.segments.first()
             {
                 self.calls
                     .entry(caller)
                     .or_default()
-                    .insert(p.path.segments[0].ident.to_string());
+                    .insert(seg.ident.to_string());
             }
         }
         syn::visit::visit_expr_call(self, call);
@@ -197,8 +198,8 @@ impl<'ast> Visit<'ast> for CallGraph {
 fn scan_texts(texts: &[(&str, &str)]) -> BTreeSet<String> {
     let mut graph = CallGraph::default();
     for (prefix, src) in texts {
-        let file = syn::parse_file(src)
-            .unwrap_or_else(|e| panic!("isolated-scan source under {prefix:?} must parse: {e}"));
+        let msg = format!("isolated-scan source under {prefix:?} must parse");
+        let file = syn::parse_file(src).expect(&msg);
         graph.scan(prefix, &file);
     }
     graph.reaching_tests()
@@ -309,8 +310,8 @@ fn every_isolated_target_construction_is_tabled() {
             .iter()
             .map(|file| {
                 let prefix = module_prefix(target, file);
-                let text = std::fs::read_to_string(workspace.root.join(file))
-                    .unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
+                let msg = format!("read {}", file.display());
+                let text = std::fs::read_to_string(workspace.root.join(file)).expect(&msg);
                 (prefix, text)
             })
             .collect();
