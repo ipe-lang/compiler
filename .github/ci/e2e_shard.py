@@ -80,11 +80,45 @@ HEAVY_BINARIES = (
     "stdlib_coverage_dynamic",
 )
 HEAVY = " | ".join(f"binary({b})" for b in HEAVY_BINARIES)
+# Every test that builds a `BuildTarget::Isolated` tree: `tools/e2e-support`'s
+# `target::isolated` serializes every reason behind the one `isolated/.lock`
+# file under the runner's shared target, so two such tests running at once on
+# one shard stall each other for up to `ISOLATED_LOCK_WAIT` (270 s) apiece,
+# whichever `IsolationReason` either names. Grouped onto one `max-threads = 1`
+# nextest group (`.config/nextest.toml`'s `isolated-target`) and this one
+# `in_flight = 1` shard filter, so the lock-holders form one ordered queue and
+# the allocator sizes them as serial work. `isolated_scan.rs`
+# (`tools/e2e-support`) proves this tuple exact against every such call in any
+# workspace package's test targets — never a hand-kept guess.
+ISOLATED_TESTS: tuple[tuple[str, str], ...] = (
+    ("run_subcommand", "run_subcommand_builds_and_executes_hello_program"),
+    ("run_subcommand", "run_without_cargo_reports_the_missing_toolchain"),
+    ("build_artifact_copy", "build_copies_the_artifact_into_project_out_bin"),
+    ("build_artifact_copy", "a_second_same_named_project_does_not_clobber_the_first_out_bin"),
+    ("unsafe_import_acknowledgment", "dev_build_asks_no_consent"),
+    ("unsafe_import_acknowledgment", "release_build_still_asks_consent"),
+    ("build_streams_cargo_progress", "build_streams_the_emitted_cargo_progress"),
+    ("build_streams_cargo_progress", "run_streams_the_emitted_cargo_progress"),
+    ("build_streams_cargo_progress", "build_refuses_a_rustc_below_the_pin_before_cargo_builds"),
+    ("build_streams_cargo_progress", "build_refuses_a_missing_rustc_before_cargo_builds"),
+    ("probe_shared_target_soundness", "probe_shared_target_never_masks_a_broken_emit"),
+    ("build_propagates_cargo_failure", "build_propagates_a_failed_emitted_cargo_build"),
+    ("build_registry_unreachable", "build_registry_unreachable_renders_ipe_e0001_not_ice"),
+    ("build_no_arg", "build_no_arg_in_project_dir_succeeds"),
+    ("build_no_arg", "build_flag_first_no_entry_resolves_default"),
+    ("postgres_driver_reachability", "postgres_driver_project_cargo_builds"),
+    ("emit_settings_paths", "eject_inside_a_foreign_runtime_tree_vendors_the_embedded_runtime"),
+    ("wasm_target_gate", "hydrate_glue_type_name_matches_emitted_struct_and_compiles_for_wasm"),
+    ("wasm_target_gate", "routed_web_app_compiles_for_wasm"),
+    ("suite", "build_warnings::a_runtime_warning_under_an_emitted_feature_fails_the_build"),
+    ("suite", "build_warnings::the_same_pair_without_the_dead_fn_builds"),
+    ("cargo_name", "sanitized_name_project_cargo_builds"),
+)
 COMPLEMENT = "all()"
 # Every e2e shard runs nextest with `--test-threads=TEST_THREADS`.
 TEST_THREADS = 2
 # The `e2e` matrix width: the shard groups share exactly this many shards.
-TOTAL_SHARDS = 14
+TOTAL_SHARDS = 18
 
 
 @dataclass(frozen=True)
@@ -113,7 +147,18 @@ class Rest:
     in_flight: int
 
 
-GroupSpec = OneTest | Binaries | Rest
+@dataclass(frozen=True)
+class Filter:
+    """A group of specific `(binary, test)` pairs, `in_flight` of them at a
+    time, wherever each binary lives — tests that share one scarce resource
+    (e.g. an exclusive lock) rather than a whole binary each."""
+
+    name: str
+    tests: tuple[tuple[str, str], ...]
+    in_flight: int
+
+
+GroupSpec = OneTest | Binaries | Rest | Filter
 
 # The shard groups, in order. Group i selects its own filter minus every
 # earlier group's (`effective_filters`), and the last group is the complement,
@@ -134,8 +179,10 @@ GroupSpec = OneTest | Binaries | Rest
 SPECS: tuple[GroupSpec, ...] = (
     OneTest("coverage-build-run", "stdlib_coverage_dynamic", "build_run_column_over_a_representative_slice"),
     OneTest("coverage-dynamic-columns", "stdlib_coverage_dynamic", "dynamic_columns_pass_over_the_whole_surface"),
+    OneTest("isolated-init-scaffold", "init_subcommand", "init_scaffold_builds"),
     Binaries("heavy", HEAVY_BINARIES, 1),
     Binaries("db-issues", ("g_db", "g_issues"), TEST_THREADS),
+    Filter("isolated", ISOLATED_TESTS, 1),
     Rest("light", TEST_THREADS),
 )
 
@@ -149,6 +196,12 @@ MAX_TIMES_BYTES = 1024 * 1024
 MAX_TIMES_ROWS = 20_000
 _BINARY_ID = re.compile(r"[A-Za-z0-9_-]+(::(bin/)?[A-Za-z0-9_-]+)?\Z")
 _TEST_NAME = re.compile(r"[A-Za-z0-9_:]+\Z")
+# The declared ceiling on the heaviest balanced group's own per-shard estimate
+# (`max_shard_seconds`), pinned now that the isolated-target rebalance (S3)
+# proves every sized group's own weight/in_flight/shards estimate stays at or
+# under 11.5 min. A regression that pushes any sized group's estimate back
+# over this is refused at `--lint`, not discovered after the fact on a run.
+TARGET_SHARD_SECONDS = 690
 
 
 class ShardError(Exception):
@@ -273,6 +326,8 @@ def spec_filter(spec: GroupSpec) -> str:
         return f"binary({spec.binary}) & test(={spec.test})"
     if isinstance(spec, Binaries):
         return " | ".join(f"binary({b})" for b in spec.binaries)
+    if isinstance(spec, Filter):
+        return " | ".join(f"binary({b}) & test(={t})" for b, t in spec.tests)
     return COMPLEMENT
 
 
@@ -282,12 +337,14 @@ def spec_errors(specs: object) -> list[str]:
         return ["the group specs must be a non-empty tuple"]
     errors: list[str] = []
     for i, spec in enumerate(specs, start=1):
-        if not isinstance(spec, (OneTest, Binaries, Rest)):
-            errors.append(f"group spec {i} is not a OneTest, Binaries, or Rest")
+        if not isinstance(spec, (OneTest, Binaries, Rest, Filter)):
+            errors.append(f"group spec {i} is not a OneTest, Binaries, Rest, or Filter")
         elif isinstance(spec, Rest) != (i == len(specs)):
             errors.append(f"group spec {i} ({spec.name!r}): the complement must be the last group, and only it")
         elif isinstance(spec, Binaries) and not spec.binaries:
             errors.append(f"group spec {i} ({spec.name!r}) names no binary")
+        elif isinstance(spec, Filter) and not spec.tests:
+            errors.append(f"group spec {i} ({spec.name!r}) names no test")
         elif not isinstance(spec, OneTest) and (
             isinstance(spec.in_flight, bool) or not isinstance(spec.in_flight, int) or spec.in_flight < 1
         ):
@@ -306,6 +363,13 @@ def group_weights(specs: tuple[GroupSpec, ...], times: Times) -> list[int]:
     for spec in specs:
         if isinstance(spec, OneTest):
             keys = {k for k in times.tests if binary_name(k[0]) == spec.binary and k[1] == spec.test}
+            keys -= claimed_tests
+            out.append(sum(times.tests[k] for k in keys))
+            claimed_tests |= keys
+            continue
+        if isinstance(spec, Filter):
+            wanted = set(spec.tests)
+            keys = {k for k in times.tests if (binary_name(k[0]), k[1]) in wanted}
             keys -= claimed_tests
             out.append(sum(times.tests[k] for k in keys))
             claimed_tests |= keys
@@ -344,6 +408,53 @@ def allocate(specs: tuple[GroupSpec, ...], times: Times, total: int = TOTAL_SHAR
         longest, _ = max(sized, key=lambda g: weights[g[0]] / g[1] / shards[g[0]])
         shards[longest] += 1
     return tuple((s.name, spec_filter(s), n) for s, n in zip(specs, shards, strict=True))
+
+
+def max_shard_seconds(specs: tuple[GroupSpec, ...], times: Times, groups: tuple[tuple[str, str, int], ...]) -> float:
+    """The longest per-shard second estimate implied by `group_weights`, over
+    every non-`OneTest` group (a `OneTest` group is one test alone on one
+    shard, not a balanced group `TARGET_SHARD_SECONDS` governs)."""
+    weights = group_weights(specs, times)
+    longest = 0.0
+    for i, (spec, group) in enumerate(zip(specs, groups, strict=True)):
+        if isinstance(spec, OneTest):
+            continue
+        longest = max(longest, weights[i] / spec.in_flight / group[2])
+    return longest
+
+
+def unmeasured_test_errors(specs: tuple[GroupSpec, ...], times: Times) -> list[str]:
+    """Return every `OneTest`/`Filter` test the time table has no per-test row
+    for, or []. Such a group weighs only its measured tests, so an unmeasured
+    one would size it as lighter than it runs and slip past
+    `TARGET_SHARD_SECONDS` unseen."""
+    measured = {(binary_name(b), t) for b, t in times.tests}
+    errors: list[str] = []
+    for spec in specs:
+        if isinstance(spec, OneTest):
+            wanted: tuple[tuple[str, str], ...] = ((spec.binary, spec.test),)
+        elif isinstance(spec, Filter):
+            wanted = spec.tests
+        else:
+            continue
+        errors.extend(
+            f"group {spec.name!r}: {b} {t} has no per-test row in {os.path.basename(TIMES_FILE)}"
+            for b, t in wanted
+            if (b, t) not in measured
+        )
+    return errors
+
+
+def isolated_spec_errors(specs: tuple[GroupSpec, ...]) -> list[str]:
+    """Return why `specs` does not carry exactly one `isolated` `Filter` group
+    whose tests are exactly `ISOLATED_TESTS` — the one source both the nextest
+    group and the shard allocator must read — or []."""
+    isolated = [s for s in specs if isinstance(s, Filter) and s.name == "isolated"]
+    if len(isolated) != 1:
+        return ["SPECS must carry exactly one Filter group named 'isolated' (ISOLATED_TESTS's own group)"]
+    if isolated[0].tests != ISOLATED_TESTS:
+        return ["the 'isolated' Filter group's tests must be exactly ISOLATED_TESTS, not a hand-kept copy"]
+    return []
 
 
 GROUPS = allocate(SPECS, load_times())
@@ -694,6 +805,62 @@ def disk_script_errors(load=load_disk_script) -> list[str]:
     return []
 
 
+NEXTEST_TOML = os.path.join(REPO, ".config", "nextest.toml")
+ISOLATED_GROUP = "isolated-target"
+_QUOTED = re.compile(r"'([^']*)'|\"([^\"]*)\"")
+
+
+def _quoted(text: str) -> list[str]:
+    """Every single- or double-quoted run in `text`."""
+    return [a or b for a, b in _QUOTED.findall(text)]
+
+
+def _override_blocks(text: str) -> list[dict[str, str]]:
+    """Every `[[profile.*.overrides]]` block of `.config/nextest.toml`, as a
+    flat `{key: value}` of its `key = '...'`/`"..."` lines (a non-string value,
+    e.g. `max-threads = 1`, is skipped: no override this lint reads needs one).
+    A key repeated within one block keeps its first value."""
+    blocks: list[dict[str, str]] = []
+    current: dict[str, str] | None = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("[[") and line.endswith("overrides]]"):
+            current = {}
+            blocks.append(current)
+            continue
+        if current is None or not line or line.startswith("#"):
+            continue
+        if line.startswith("["):
+            current = None
+            continue
+        key, sep, rest = line.partition("=")
+        if not sep:
+            continue
+        key = key.strip()
+        q = _quoted(rest)
+        if len(q) == 1:
+            current.setdefault(key, q[0])
+    return blocks
+
+
+def isolated_group_errors(text: str) -> list[str]:
+    """Return why `.config/nextest.toml`'s `{ISOLATED_GROUP!r}` overrides do
+    not each carry exactly `ISOLATED_TESTS`'s own rendering as their filter —
+    the one source for both, so neither can drift from the other — or []."""
+    expected = spec_filter(Filter("isolated", ISOLATED_TESTS, 1))
+    blocks = [b for b in _override_blocks(text) if b.get("test-group") == ISOLATED_GROUP]
+    if not blocks:
+        return [f"no [[profile.*.overrides]] in nextest.toml names test-group '{ISOLATED_GROUP}'"]
+    errors: list[str] = []
+    for b in blocks:
+        if b.get("filter") != expected:
+            errors.append(
+                f"a '{ISOLATED_GROUP}' override's filter does not equal e2e_shard.py's ISOLATED_TESTS "
+                f"rendering (got {b.get('filter')!r})"
+            )
+    return errors
+
+
 def _load_workflows() -> dict[str, dict]:
     sys.path.insert(0, HERE)
     import strict_yaml  # noqa: PLC0415  # PyYAML-backed; only `--lint` needs it
@@ -720,10 +887,22 @@ def lint(path: str = CI_WORKFLOW) -> int:
         return 1
     errors = [*group_errors(GROUPS), *wiring_errors(workflow)]
     errors += shared_target_errors(workflow) + disk_order_errors(workflow) + disk_script_errors() + free_disk_action_errors()
+    errors += isolated_spec_errors(SPECS)
     try:
         errors += nextest_pin_errors(_load_workflows())
     except Exception as exc:  # noqa: BLE001  # any read or parse failure is a refusal
         errors.append(f"a workflow is unreadable: {exc}")
+    try:
+        with open(NEXTEST_TOML, encoding="utf-8") as fh:
+            errors += isolated_group_errors(fh.read())
+    except OSError as exc:
+        errors.append(f"nextest.toml is unreadable: {exc}")
+    errors += unmeasured_test_errors(SPECS, load_times())
+    longest = max_shard_seconds(SPECS, load_times(), GROUPS)
+    if longest > TARGET_SHARD_SECONDS:
+        errors.append(
+            f"the heaviest shard group is an estimated {longest:.0f}s, over the {TARGET_SHARD_SECONDS}s target"
+        )
     for err in errors:
         print(f"e2e shard lint: {err}", file=sys.stderr)
     if errors:
