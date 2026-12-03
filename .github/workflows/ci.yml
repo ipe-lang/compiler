@@ -1526,7 +1526,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/rust-toolchain-pinned
@@ -1579,7 +1579,7 @@ jobs:
       # test runs (`e2e_shard.py` `DISK_FLOOR_BYTES`, summed from its terms).
       - name: Check the shard's disk floor
         run: python3 tools/scripts/e2e-disk.py --disk-floor
-      - name: E2E shard ${{ matrix.shard }}/14 (THE SEAL — build+run emitted Rust)
+      - name: E2E shard ${{ matrix.shard }} (THE SEAL — build+run emitted Rust)
         env:
           IPE_E2E: "1"
           IPE_RUNTIME_DIR: ${{ github.workspace }}/src/runtime/rust/src

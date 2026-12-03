@@ -83,7 +83,7 @@ class SelectionTest(unittest.TestCase):
         self.assertEqual([es.selection(k) for k in range(1, es.SHARDS + 1)], want)
 
     def test_groups_are_sized_to_the_matrix_width(self) -> None:
-        self.assertEqual(es.TOTAL_SHARDS, 14)
+        self.assertEqual(es.TOTAL_SHARDS, 18)
         self.assertEqual(es.SHARDS, es.TOTAL_SHARDS)
         self.assertEqual(es.shard_total(es.GROUPS), es.TOTAL_SHARDS)
 

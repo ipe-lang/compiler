@@ -117,7 +117,7 @@ COMPLEMENT = "all()"
 # Every e2e shard runs nextest with `--test-threads=TEST_THREADS`.
 TEST_THREADS = 2
 # The `e2e` matrix width: the shard groups share exactly this many shards.
-TOTAL_SHARDS = 14
+TOTAL_SHARDS = 18
 
 
 @dataclass(frozen=True)
