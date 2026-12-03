@@ -216,6 +216,8 @@ jobs:
         run: python3 .github/ci/test_ipe_fmt_check.py -v
       - name: Prove the static cache-prune refusals (unit tests)
         run: python3 .github/ci/test_cache_prune.py -v
+      - name: Prove the cache-budget refusals (unit tests)
+        run: python3 .github/ci/test_cache_budget.py -v
       - name: Prove the release supply-chain scope refusals (unit tests)
         run: python3 .github/ci/test_supply_chain_scope.py -v
       - name: The derived required-set is in sync with the manifest
@@ -874,8 +876,20 @@ jobs:
       - uses: ./.github/actions/rust-toolchain-pinned
       - uses: ./.github/actions/mold
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        id: rust-cache
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Record the resolved cache key for drift comparison across nightlies
+        if: always()
+        env:
+          CACHE_PRIMARY_KEY: ${{ steps.rust-cache.outputs.cache-primary-key }}
+          CACHE_HIT: ${{ steps.rust-cache.outputs.cache-hit }}
+        run: |
+          {
+            echo "### rust-cache (test-prep)"
+            echo "- cache-primary-key: \`$CACHE_PRIMARY_KEY\`"
+            echo "- cache-hit: \`$CACHE_HIT\`"
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: taiki-e/install-action@23d41aa71228a2692ee31bb433f070fd4bdc6661 # nextest
         with:
           tool: nextest@0.9.146
@@ -953,8 +967,20 @@ jobs:
       - uses: ./.github/actions/rust-toolchain-pinned
       - uses: ./.github/actions/mold
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        id: rust-cache
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Record the resolved cache key for drift comparison across nightlies
+        if: always()
+        env:
+          CACHE_PRIMARY_KEY: ${{ steps.rust-cache.outputs.cache-primary-key }}
+          CACHE_HIT: ${{ steps.rust-cache.outputs.cache-hit }}
+        run: |
+          {
+            echo "### rust-cache (wasi-run)"
+            echo "- cache-primary-key: \`$CACHE_PRIMARY_KEY\`"
+            echo "- cache-hit: \`$CACHE_HIT\`"
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: taiki-e/install-action@23d41aa71228a2692ee31bb433f070fd4bdc6661 # nextest
         with:
           tool: nextest@0.9.146
@@ -1560,13 +1586,29 @@ jobs:
           mkdir -p "$RUNNER_TEMP/nextest-x"
           cargo nextest list --archive-file nextest.tar.zst --workspace-remap . --extract-to "$RUNNER_TEMP/nextest-x" --extract-overwrite -E 'none()'
           rm -- nextest.tar.zst
-      # Cache the shared emitted-crate target across runs so the runtime dep tree
-      # (axum/tokio/sqlx/serde) stays warm and each shard's goldens link
-      # incrementally instead of cold-building it. Keyed per shard by rust-cache.
+      # No `cache-directories` save of the shared emitted-crate target here: a
+      # raw, unpruned save of `.cache/oracle-shared-target` can outlive the
+      # dependency bump that invalidated its contents (the restored tree would
+      # then serve a stale runtime behind THE SEAL), and its ~1.26 GB already
+      # pushed the repository's cache store over budget, evicting entries this
+      # very key needs to survive to be hit. A pruned, bounded entry belongs
+      # here instead; until it lands, each shard pays this build cold.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        id: rust-cache
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-directories: ${{ github.workspace }}/.cache/oracle-shared-target
+      - name: Record the resolved cache key for drift comparison across nightlies
+        if: always()
+        env:
+          SHARD: ${{ matrix.shard }}
+          CACHE_PRIMARY_KEY: ${{ steps.rust-cache.outputs.cache-primary-key }}
+          CACHE_HIT: ${{ steps.rust-cache.outputs.cache-hit }}
+        run: |
+          {
+            echo "### rust-cache (e2e, shard $SHARD)"
+            echo "- cache-primary-key: \`$CACHE_PRIMARY_KEY\`"
+            echo "- cache-hit: \`$CACHE_HIT\`"
+          } >> "$GITHUB_STEP_SUMMARY"
       # wry 0.55 (Webview runtime) requires GLib/GTK/WebKitGTK on Linux.
       # Without these the `bare_html_view_cargo_builds` E2E golden fails when
       # cargo tries to link the emitted Webview project — pkg-config cannot find
@@ -3107,3 +3149,27 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: python3 .github/ci/check_required_set.py --fetch
+
+  # The repository-wide Actions cache store stays inside its 10 GB cap with
+  # one live key family per `Swatinem/rust-cache` job (.github/ci/cache_budget.py):
+  # proof that a cache key is a function of declared inputs alone, and that
+  # our own growth never evicts an entry that would otherwise still be hit. A
+  # red on the nightly makes `nightly-green` hold every merge until the
+  # drifting input or the oversized entry is found and removed.
+  cache-budget:
+    name: cache-budget
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/ci/cache_budget.py
+          sparse-checkout-cone-mode: false
+      - name: The repository's Actions-cache store is under budget, one key family per job
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: python3 .github/ci/cache_budget.py
