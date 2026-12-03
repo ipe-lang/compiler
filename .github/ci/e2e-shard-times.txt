@@ -14,6 +14,8 @@
 # `classname`, round up, and keep the per-test lines for the isolated tests.
 e2e-support 7
 e2e-support::suite 4
+e2e-support::suite build_warnings::a_runtime_warning_under_an_emitted_feature_fails_the_build 2
+e2e-support::suite build_warnings::the_same_pair_without_the_dead_fn_builds 2
 ipe 307
 ipe-ffi-inspector::bin/ipe-ffi-inspector 2
 ipe-runtime-rust 35
@@ -59,10 +61,20 @@ ipe::argv_decode_scan 1
 ipe::argv_non_utf8 1
 ipe::audit_native 27
 ipe::build_artifact_copy 19
+ipe::build_artifact_copy build_copies_the_artifact_into_project_out_bin 10
+ipe::build_artifact_copy a_second_same_named_project_does_not_clobber_the_first_out_bin 9
 ipe::build_no_arg 53
+ipe::build_no_arg build_no_arg_in_project_dir_succeeds 30
+ipe::build_no_arg build_flag_first_no_entry_resolves_default 20
 ipe::build_propagates_cargo_failure 1
+ipe::build_propagates_cargo_failure build_propagates_a_failed_emitted_cargo_build 1
 ipe::build_registry_unreachable 1
+ipe::build_registry_unreachable build_registry_unreachable_renders_ipe_e0001_not_ice 1
 ipe::build_streams_cargo_progress 1
+ipe::build_streams_cargo_progress build_streams_the_emitted_cargo_progress 1
+ipe::build_streams_cargo_progress run_streams_the_emitted_cargo_progress 0
+ipe::build_streams_cargo_progress build_refuses_a_rustc_below_the_pin_before_cargo_builds 0
+ipe::build_streams_cargo_progress build_refuses_a_missing_rustc_before_cargo_builds 0
 ipe::capabilities 2
 ipe::capability_inference 11
 ipe::cargo_step_scan 1
@@ -91,6 +103,7 @@ ipe::doc_subcommand 12
 ipe::e2e_scratch_dir_scan 1
 ipe::elm_coverage_additions 4
 ipe::emit_settings_paths 25
+ipe::emit_settings_paths eject_inside_a_foreign_runtime_tree_vendors_the_embedded_runtime 10
 ipe::emit_settings_scan 2
 ipe::emitted_cargo_build_scan 1
 ipe::env_read_scan 14
@@ -125,6 +138,7 @@ ipe::home_read_scan 6
 ipe::html_entity_owner_scan 1
 ipe::http_e2e 48
 ipe::init_subcommand 122
+ipe::init_subcommand init_scaffold_builds 60
 ipe::install_messages 3
 ipe::install_private_scratch 2
 ipe::install_style_drift 1
@@ -154,7 +168,9 @@ ipe::per_module_typecheck_parity 17
 ipe::permission_changes_filter 1
 ipe::pkg_stub 1
 ipe::postgres_driver_reachability 20
+ipe::postgres_driver_reachability postgres_driver_project_cargo_builds 20
 ipe::probe_shared_target_soundness 15
+ipe::probe_shared_target_soundness probe_shared_target_never_masks_a_broken_emit 15
 ipe::publish_fork_write_scan 1
 ipe::raw_print_ratchet 1
 ipe::registry_admission 1
@@ -164,6 +180,8 @@ ipe::render_layout_budget 23
 ipe::repo_url_drift 1
 ipe::root_fixture_build 1
 ipe::run_subcommand 4
+ipe::run_subcommand run_subcommand_builds_and_executes_hello_program 3
+ipe::run_subcommand run_without_cargo_reports_the_missing_toolchain 1
 ipe::rust_group 1
 ipe::seal_modset 274
 ipe::seal_regression 153
@@ -191,10 +209,14 @@ ipe::type_depth_ceiling 140
 ipe::ui_cells_shape_gate 1
 ipe::ui_widget_shape_gate 1
 ipe::unsafe_import_acknowledgment 11
+ipe::unsafe_import_acknowledgment dev_build_asks_no_consent 6
+ipe::unsafe_import_acknowledgment release_build_still_asks_consent 5
 ipe::verb_prose_ratchet 1
 ipe::verify 30
 ipe::wasi_target_seal 17
 ipe::wasm_target_gate 30
+ipe::wasm_target_gate hydrate_glue_type_name_matches_emitted_struct_and_compiles_for_wasm 15
+ipe::wasm_target_gate routed_web_app_compiles_for_wasm 15
 ipe::wasm_widget_adapter 1
 ipe::watch_bluegreen 66
 ipe::watch_cancellation 1

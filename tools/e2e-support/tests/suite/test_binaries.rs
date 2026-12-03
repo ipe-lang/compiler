@@ -40,7 +40,7 @@ const DEGRADED_SCAN_FILE: &str = concat!("src/ipe-cli/tests/", "lsp", "_degraded
 
 /// Why a test target is its own binary rather than a module of a harness.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Reason {
+pub(crate) enum Reason {
     /// The target is a harness: its root is `tests/<name>/main.rs`, or a
     /// `tests/g_*.rs` golden root.
     AreaHarness,
@@ -183,7 +183,7 @@ const UNCONSOLIDATED_CEILINGS: &[(&str, usize)] = &[
 ];
 
 /// Every test target of the workspace: `(package, target, reason)`.
-const TEST_BINARIES: &[(&str, &str, Reason)] = &[
+pub(crate) const TEST_BINARIES: &[(&str, &str, Reason)] = &[
     ("e2e-support", "suite", Reason::AreaHarness),
     ("ipe", "add_resolve", Reason::Unconsolidated),
     (

@@ -825,6 +825,48 @@ class NextestPinLintTest(unittest.TestCase):
                 self.assertEqual(es.nextest_pin_errors(self._wf(step)), [])
 
 
+class IsolatedTargetLintTest(unittest.TestCase):
+    """S3: every test that takes the exclusive `isolated/.lock` is placed by
+    the allocator as one serial unit, derived from `ISOLATED_TESTS` alone."""
+
+    def test_lint_refuses_a_missing_isolated_filter_spec(self) -> None:
+        specs = tuple(s for s in es.SPECS if not (isinstance(s, es.Filter) and s.name == "isolated"))
+        self.assertTrue(es.isolated_spec_errors(specs))
+
+    def test_lint_refuses_an_isolated_filter_whose_tests_drift_from_isolated_tests(self) -> None:
+        specs = tuple(
+            es.Filter("isolated", es.ISOLATED_TESTS[:-1], 1)
+            if isinstance(s, es.Filter) and s.name == "isolated"
+            else s
+            for s in es.SPECS
+        )
+        self.assertTrue(es.isolated_spec_errors(specs))
+
+    def test_the_real_specs_pass(self) -> None:
+        self.assertEqual(es.isolated_spec_errors(es.SPECS), [])
+
+    def test_lint_refuses_a_nextest_filter_not_equal_to_the_rendering(self) -> None:
+        text = "[[profile.ci.overrides]]\nfilter = 'binary(x) & test(=y)'\ntest-group = 'isolated-target'\n"
+        self.assertTrue(es.isolated_group_errors(text))
+
+    def test_lint_refuses_no_override_naming_the_isolated_group(self) -> None:
+        self.assertTrue(es.isolated_group_errors(""))
+
+    def test_the_real_nextest_toml_passes(self) -> None:
+        with open(os.path.join(REPO, ".config", "nextest.toml"), encoding="utf-8") as fh:
+            self.assertEqual(es.isolated_group_errors(fh.read()), [])
+
+    def test_a_shard_group_over_the_target_seconds_is_detected(self) -> None:
+        times = es.Times({"ipe::heavy_fake": 10_000}, {})
+        specs = (es.Binaries("heavy_fake", ("heavy_fake",), 1), es.Rest("light", 1))
+        groups = es.allocate(specs, times, total=2)
+        self.assertGreater(es.max_shard_seconds(specs, times, groups), es.TARGET_SHARD_SECONDS)
+
+    def test_the_real_specs_stay_at_or_under_the_target_seconds(self) -> None:
+        longest = es.max_shard_seconds(es.SPECS, es.load_times(), es.GROUPS)
+        self.assertLessEqual(longest, es.TARGET_SHARD_SECONDS)
+
+
 def _tree(root: str, *dirs: str) -> None:
     for d in dirs:
         os.makedirs(os.path.join(root, d), exist_ok=True)
