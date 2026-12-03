@@ -11,6 +11,7 @@ mod common;
 
 mod build_warnings;
 mod crate_scope_scan;
+mod isolated_scan;
 mod resolve;
 mod skip_scan;
 mod target_scan;
