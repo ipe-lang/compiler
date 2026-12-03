@@ -862,6 +862,21 @@ class IsolatedTargetLintTest(unittest.TestCase):
         groups = es.allocate(specs, times, total=2)
         self.assertGreater(es.max_shard_seconds(specs, times, groups), es.TARGET_SHARD_SECONDS)
 
+    def test_an_unmeasured_filter_test_is_refused(self) -> None:
+        times = es.Times({"ipe::a": 50}, {("ipe::a", "t1"): 20})
+        specs = (es.Filter("isolated", (("a", "t1"), ("a", "t2")), 1), es.Rest("light", 1))
+        errors = es.unmeasured_test_errors(specs, times)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("a t2", errors[0])
+
+    def test_an_unmeasured_one_test_is_refused(self) -> None:
+        times = es.Times({"ipe::a": 50}, {})
+        specs = (es.OneTest("alone", "a", "t1"), es.Rest("light", 1))
+        self.assertTrue(es.unmeasured_test_errors(specs, times))
+
+    def test_the_real_specs_are_fully_measured(self) -> None:
+        self.assertEqual(es.unmeasured_test_errors(es.SPECS, es.load_times()), [])
+
     def test_the_real_specs_stay_at_or_under_the_target_seconds(self) -> None:
         longest = es.max_shard_seconds(es.SPECS, es.load_times(), es.GROUPS)
         self.assertLessEqual(longest, es.TARGET_SHARD_SECONDS)

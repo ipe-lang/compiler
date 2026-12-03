@@ -2,16 +2,18 @@
 //! Set guard for the exclusive `isolated/.lock` the shard allocator places
 //! as one serial unit (`.github/ci/e2e_shard.py` `ISOLATED_TESTS`).
 //!
-//! Walks every `cargo metadata` test target of the `ipe` and `e2e-support`
-//! packages (`tools/e2e-support` and `src/ipe-cli/tests`, the spec's two
-//! scan roots) and, per target, builds one call graph over every file its
-//! module graph reaches. A `BuildTarget::Isolated(..)` tuple-variant call
-//! (`syn::Expr::Call`, never a `syn::Pat::TupleStruct` destructuring, which
-//! this scan's expression-only visitor never descends into) marks its
-//! enclosing `fn` as a lock-taker; the fixed-point closure over same-name
-//! calls within the target then carries that mark to every `#[test]` fn that
-//! reaches it, directly or through any chain of same-file or sibling-file
-//! helpers — never just the construction's own one-hop caller.
+//! Walks every `cargo metadata` test target of every workspace package (any
+//! package's test may call `e2e_support::target::isolated`, so none is exempt
+//! by where it lives) and, per target, builds one call graph over every file
+//! its module graph reaches. A `BuildTarget::Isolated(..)` tuple-variant call
+//! or a `target::isolated(..)` call (`syn::Expr::Call`, never a
+//! `syn::Pat::TupleStruct` destructuring, which this scan's expression-only
+//! visitor never descends into) marks its enclosing `fn` as a lock-taker; the
+//! fixed-point closure over calls within the target (a path call by its last
+//! segment, a method call by its name: an over-approximation that can only
+//! flag more tests, never fewer) then carries that mark to every `#[test]` fn
+//! that reaches it, directly or through any chain of same-file or
+//! sibling-file helpers — never just the construction's own one-hop caller.
 //!
 //! The discovered `(binary, qualified test)` set must equal `ISOLATED_TESTS`
 //! (plus the `"isolated-"`-named `OneTest` row) read live from
@@ -31,9 +33,6 @@ use syn::visit::Visit;
 
 use crate::common;
 use crate::test_binaries::{Reason, TEST_BINARIES};
-
-/// The packages this scan's two roots belong to.
-const SCANNED_PACKAGES: &[&str] = &["ipe", "e2e-support"];
 
 /// Every double-quoted string literal on `line`.
 fn quoted(line: &str) -> Vec<&str> {
@@ -173,12 +172,13 @@ impl<'ast> Visit<'ast> for CallGraph {
 
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
         if let Some(caller) = self.stack.last().cloned() {
-            if path_ends(&call.func, &["BuildTarget", "Isolated"]) {
+            if path_ends(&call.func, &["BuildTarget", "Isolated"])
+                || path_ends(&call.func, &["target", "isolated"])
+            {
                 self.constructs.insert(caller.clone());
             }
             if let syn::Expr::Path(p) = call.func.as_ref()
-                && p.path.segments.len() == 1
-                && let Some(seg) = p.path.segments.first()
+                && let Some(seg) = p.path.segments.last()
             {
                 self.calls
                     .entry(caller)
@@ -187,6 +187,16 @@ impl<'ast> Visit<'ast> for CallGraph {
             }
         }
         syn::visit::visit_expr_call(self, call);
+    }
+
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        if let Some(caller) = self.stack.last().cloned() {
+            self.calls
+                .entry(caller)
+                .or_default()
+                .insert(call.method.to_string());
+        }
+        syn::visit::visit_expr_method_call(self, call);
     }
 }
 
@@ -251,6 +261,30 @@ fn an_unreached_helper_leaves_its_test_untouched() {
 }
 
 #[test]
+fn a_target_isolated_call_without_the_wrapper_is_detected() {
+    let src = "#[test] fn t() { let _held = e2e_support::target::isolated(r); }";
+    assert_eq!(scan_texts(&[("", src)]), BTreeSet::from(["t".to_owned()]));
+}
+
+#[test]
+fn a_construction_reached_through_a_module_path_call_is_detected() {
+    let root = "#[test] fn t() { support::helper(); }";
+    let sibling = "pub fn helper() { let _x = BuildTarget::Isolated(y); }";
+    assert_eq!(
+        scan_texts(&[("", root), ("support", sibling)]),
+        BTreeSet::from(["t".to_owned()])
+    );
+}
+
+#[test]
+fn a_construction_reached_through_a_method_call_is_detected() {
+    let src = "#[test] fn t() { Fixture::new().build(); }\n\
+               struct Fixture;\n\
+               impl Fixture { fn build(&self) { let _x = BuildTarget::Isolated(y); } }\n";
+    assert_eq!(scan_texts(&[("", src)]), BTreeSet::from(["t".to_owned()]));
+}
+
+#[test]
 fn a_module_qualified_test_carries_its_file_prefix() {
     let src = "#[test] fn t() { BuildTarget::Isolated(y); }";
     assert_eq!(
@@ -269,8 +303,8 @@ fn a_construction_reached_through_a_sibling_file_helper_is_detected() {
     );
 }
 
-/// Every `BuildTarget::Isolated(..)` construction under `tools/e2e-support`
-/// and `src/ipe-cli/tests` is a row of `e2e_shard.py`'s `ISOLATED_TESTS`
+/// Every `BuildTarget::Isolated(..)`/`target::isolated(..)` call in any
+/// workspace package's test targets is a row of `e2e_shard.py`'s `ISOLATED_TESTS`
 /// (or its `init_scaffold_builds` `OneTest`), unless its binary already runs
 /// serialized whole as a [`HEAVY_BINARIES`] member or a [`Reason::DedicatedJob`]
 /// target; every such row still constructs. `e2e-support::suite` (this scan's
@@ -301,10 +335,7 @@ fn every_isolated_target_construction_is_tabled() {
         .collect();
 
     let mut discovered: BTreeSet<(String, String)> = BTreeSet::new();
-    for target in targets
-        .iter()
-        .filter(|t| SCANNED_PACKAGES.contains(&t.package.as_str()))
-    {
+    for target in &targets {
         let texts: Vec<(String, String)> = target
             .files
             .iter()

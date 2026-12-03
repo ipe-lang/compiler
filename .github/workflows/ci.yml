@@ -12,7 +12,7 @@ name: Build & test
 #     first-party check-floor + shapes build gate, wasm-floor, editors-configure.
 #     A pull request runs only this phase.
 #   • TESTS (`tests`: merge queue, dispatch) — test (nextest, with the `ipe`
-#     feature job wasi-run and the Windows job windows-test), the 14-shard e2e
+#     feature job wasi-run and the Windows job windows-test), the sharded e2e
 #     SEAL and its coverage proof (seal-slice-cover), seal-smoke, seal-modset (vendored),
 #     the runtime feature-combo / full-feature builds, registry-admission, the
 #     release-target checks, the Linux x64 Tier-2 jail, browser-e2e and
@@ -1053,7 +1053,7 @@ jobs:
   # take ONE small `cli` example end to end: `ipe dev build` → `cargo build` the
   # emitted crate → run it → assert its expected stdout. This proves the
   # emit→build→run floor holds in ~a couple of minutes, apart from the full
-  # 14-shard `e2e` below. A break here means
+  # sharded `e2e` below. A break here means
   # the compiler emits a crate that no longer builds or runs — a hard stop.
   seal-smoke-run:
     runs-on: ubuntu-latest
@@ -1735,7 +1735,7 @@ jobs:
   # is a vendored-manifest feature-flag drift, but a canon/types/lower acceptance
   # change can equally make a program ipe-accept-then-cargo-fail under the
   # vendored model, so keying on the `code` superset (not `emit`) closes that
-  # SEAL blind spot. It is a single `seal_modset` nextest run (not the 14-shard
+  # SEAL blind spot. It is a single `seal_modset` nextest run (not the sharded
   # matrix).
   seal-modset-vendored:
     name: seal-modset (vendored emit model)

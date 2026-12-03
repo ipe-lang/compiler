@@ -82,14 +82,14 @@ HEAVY_BINARIES = (
 HEAVY = " | ".join(f"binary({b})" for b in HEAVY_BINARIES)
 # Every test that builds a `BuildTarget::Isolated` tree: `tools/e2e-support`'s
 # `target::isolated` serializes every reason behind the one `isolated/.lock`
-# file, so two such tests on different shards contend on it regardless of
-# which `IsolationReason` either names. Grouped onto one `max-threads = 1`
+# file under the runner's shared target, so two such tests running at once on
+# one shard stall each other for up to `ISOLATED_LOCK_WAIT` (270 s) apiece,
+# whichever `IsolationReason` either names. Grouped onto one `max-threads = 1`
 # nextest group (`.config/nextest.toml`'s `isolated-target`) and this one
-# `in_flight = 1` shard filter, so the lock serializes a shard's own queue
-# instead of two shards' runners blocking each other on it for up to
-# `ISOLATED_LOCK_WAIT` (270 s) apiece. `isolated_scan.rs` (`tools/e2e-support`)
-# proves this tuple exact against every such construction under
-# `tools/e2e-support` and `src/ipe-cli/tests` — never a hand-kept guess.
+# `in_flight = 1` shard filter, so the lock-holders form one ordered queue and
+# the allocator sizes them as serial work. `isolated_scan.rs`
+# (`tools/e2e-support`) proves this tuple exact against every such call in any
+# workspace package's test targets — never a hand-kept guess.
 ISOLATED_TESTS: tuple[tuple[str, str], ...] = (
     ("run_subcommand", "run_subcommand_builds_and_executes_hello_program"),
     ("run_subcommand", "run_without_cargo_reports_the_missing_toolchain"),
@@ -112,6 +112,7 @@ ISOLATED_TESTS: tuple[tuple[str, str], ...] = (
     ("wasm_target_gate", "routed_web_app_compiles_for_wasm"),
     ("suite", "build_warnings::a_runtime_warning_under_an_emitted_feature_fails_the_build"),
     ("suite", "build_warnings::the_same_pair_without_the_dead_fn_builds"),
+    ("cargo_name", "sanitized_name_project_cargo_builds"),
 )
 COMPLEMENT = "all()"
 # Every e2e shard runs nextest with `--test-threads=TEST_THREADS`.
@@ -420,6 +421,28 @@ def max_shard_seconds(specs: tuple[GroupSpec, ...], times: Times, groups: tuple[
             continue
         longest = max(longest, weights[i] / spec.in_flight / group[2])
     return longest
+
+
+def unmeasured_test_errors(specs: tuple[GroupSpec, ...], times: Times) -> list[str]:
+    """Return every `OneTest`/`Filter` test the time table has no per-test row
+    for, or []. Such a group weighs only its measured tests, so an unmeasured
+    one would size it as lighter than it runs and slip past
+    `TARGET_SHARD_SECONDS` unseen."""
+    measured = {(binary_name(b), t) for b, t in times.tests}
+    errors: list[str] = []
+    for spec in specs:
+        if isinstance(spec, OneTest):
+            wanted: tuple[tuple[str, str], ...] = ((spec.binary, spec.test),)
+        elif isinstance(spec, Filter):
+            wanted = spec.tests
+        else:
+            continue
+        errors.extend(
+            f"group {spec.name!r}: {b} {t} has no per-test row in {os.path.basename(TIMES_FILE)}"
+            for b, t in wanted
+            if (b, t) not in measured
+        )
+    return errors
 
 
 def isolated_spec_errors(specs: tuple[GroupSpec, ...]) -> list[str]:
@@ -874,6 +897,7 @@ def lint(path: str = CI_WORKFLOW) -> int:
             errors += isolated_group_errors(fh.read())
     except OSError as exc:
         errors.append(f"nextest.toml is unreadable: {exc}")
+    errors += unmeasured_test_errors(SPECS, load_times())
     longest = max_shard_seconds(SPECS, load_times(), GROUPS)
     if longest > TARGET_SHARD_SECONDS:
         errors.append(

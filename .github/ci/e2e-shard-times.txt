@@ -257,6 +257,7 @@ ipe_backend_rust::bound_render_only_scan 1
 ipe_backend_rust::boxed_field_funnel_scan 1
 ipe_backend_rust::caf_share_once 1
 ipe_backend_rust::cargo_name 35
+ipe_backend_rust::cargo_name sanitized_name_project_cargo_builds 35
 ipe_backend_rust::dep_manifest_selfcontained 1
 ipe_backend_rust::display_hazard_parity 1
 ipe_backend_rust::emit_layout_normal_form 1
