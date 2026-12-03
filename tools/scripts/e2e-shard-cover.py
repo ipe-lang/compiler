@@ -219,7 +219,12 @@ def verify_digest(digest_path: str = DIGEST_FILE, archive_path: str = e2e_shard.
 
 def extract_once(extract_dir: str = e2e_shard.EXTRACT_DIR, archive_path: str = e2e_shard.ARCHIVE_FILE) -> None:
     """Extract `archive_path` once into `extract_dir`, refusing a non-empty target."""
-    runner_temp = os.environ.get("RUNNER_TEMP") or os.path.dirname(os.path.abspath(archive_path)) or "."
+    # The shell expands `$RUNNER_TEMP` in `cmd` and in every `_list` call; the
+    # emptiness check must judge that same directory, so an unset or relative
+    # value is refused rather than replaced by a guess the shell never sees.
+    runner_temp = os.environ.get("RUNNER_TEMP", "")
+    if not os.path.isabs(runner_temp):
+        raise CoverError(f"RUNNER_TEMP is {runner_temp!r}, not an absolute directory: the extract target is unknown")
     real_dir = extract_dir.replace("$RUNNER_TEMP", runner_temp)
     if os.path.isdir(real_dir) and os.listdir(real_dir):
         raise CoverError(f"{real_dir} is not empty before extraction: a stale extraction would hide a fresh archive's tests")

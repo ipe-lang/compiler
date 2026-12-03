@@ -222,6 +222,43 @@ class ExtractOnce(unittest.TestCase):
             self.assertIn("not empty", str(ctx.exception))
 
 
+class ExtractTarget(unittest.TestCase):
+    """The emptiness check must judge the directory the shell extracts into:
+    an unset or relative `RUNNER_TEMP` is refused, never replaced by a guess."""
+
+    def _with_runner_temp(self, value: str | None) -> Exception:
+        old_env = os.environ.get("RUNNER_TEMP")
+        if value is None:
+            os.environ.pop("RUNNER_TEMP", None)
+        else:
+            os.environ["RUNNER_TEMP"] = value
+        old_run = ec.subprocess.run
+        ran: list[object] = []
+        # A run the refusal must pre-empt: were it reached, the extraction
+        # would "succeed" into a directory the emptiness check never judged.
+        ec.subprocess.run = lambda cmd, **kw: ran.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", "")
+        try:
+            with tempfile.TemporaryDirectory() as tmp, self.assertRaises(ec.CoverError) as ctx:
+                ec.extract_once("$RUNNER_TEMP/nextest-x", os.path.join(tmp, "missing.tar.zst"))
+        finally:
+            ec.subprocess.run = old_run
+            if old_env is None:
+                os.environ.pop("RUNNER_TEMP", None)
+            else:
+                os.environ["RUNNER_TEMP"] = old_env
+        self.assertEqual(ran, [], "the extraction ran before the refusal")
+        return ctx.exception
+
+    def test_an_unset_runner_temp_is_refused(self) -> None:
+        self.assertIn("not an absolute directory", str(self._with_runner_temp(None)))
+
+    def test_an_empty_runner_temp_is_refused(self) -> None:
+        self.assertIn("not an absolute directory", str(self._with_runner_temp("")))
+
+    def test_a_relative_runner_temp_is_refused(self) -> None:
+        self.assertIn("not an absolute directory", str(self._with_runner_temp("rel/tmp")))
+
+
 class ArchiveArgsIdentity(unittest.TestCase):
     """8ap2: the cover's listing argument vector must be the object `e2e_shard` owns,
     read live by `_list`, never a value restated into a local copy."""
