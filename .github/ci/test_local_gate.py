@@ -391,16 +391,27 @@ class CompleteMirror(Fixture):
     def test_complete_only_on_run(self) -> None:
         self.refuses("are not exactly one disposition", gate("fmt", {"ci-only": "platform", "complete": True}))
 
-    def test_runtime_feature_combos_is_one_set_at_quick(self) -> None:
-        """The lean gate runs exactly CI's runtime feature-combination clippy set."""
+    def test_runtime_feature_combos_is_one_set_at_affected(self) -> None:
+        """The pre-PR tier runs exactly CI's runtime feature-combination clippy set; `quick` skips it."""
         errs: list[str] = []
         parsed = lg.parse_manifest_locals(lg.load_manifest_entries(), errs)
         self.assertEqual(errs, [])
         disp = parsed["runtime-feature-combos"]
         assert isinstance(disp, lg.RunLocal)
-        self.assertIs(disp.tier, lg.Tier.QUICK)
+        self.assertIs(disp.tier, lg.Tier.AFFECTED)
         self.assertTrue(disp.complete)
         self.assertIn(("--features", "full"), {c.argv[4:6] for c in disp.commands})
+
+    def test_runtime_feature_combos_plan_only_at_affected(self) -> None:
+        """`gate quick` omits the combos; `gate affected` carries them."""
+        errs: list[str] = []
+        entries = lg.load_manifest_entries()
+        parsed = lg.parse_manifest_locals(entries, errs)
+        self.assertEqual(errs, [])
+        quick = lg.plan(lg.Tier.QUICK, entries, parsed, [], workspace())
+        affected = lg.plan(lg.Tier.AFFECTED, entries, parsed, [], workspace())
+        self.assertNotIn("runtime-feature-combos", {s.context for s in quick})
+        self.assertIn("runtime-feature-combos", {s.context for s in affected})
 
 
 def workspace() -> lg.Workspace:

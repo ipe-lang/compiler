@@ -73,7 +73,13 @@ checks:
     disposition: gate
     producer: ci.yml
     local:
-      tier: quick
+      # `affected`, not `quick`: these 48 feature-combination clippy builds
+      # dominate the fast tier's wall clock, so the inner-loop tier
+      # (`gate quick`) skips them; the pre-PR tier (`gate affected`) runs the
+      # full set CI mirrors. Follow-up (Option B): a gate-level `packages:`
+      # set would let `affected` skip them too when no crate that owns the
+      # feature graph changed.
+      tier: affected
       complete: true
       run:
         - cargo clippy -p ipe-runtime-rust --no-default-features --features db --all-targets -- -D warnings
