@@ -10909,5 +10909,72 @@ class TestPhaseVerdictAction(unittest.TestCase):
                 self.assertNotEqual(self.verdict("changes=success a=success m=success", scopes=scopes), 0)
 
 
+class TestEnvContexts(unittest.TestCase):
+    """A workflow- or job-level `env:` reads only the contexts GitHub
+    evaluates there; any other context makes the file invalid and no job starts."""
+
+    def errors(self, text: str) -> list[str]:
+        with tempfile.TemporaryDirectory() as root:
+            _write(os.path.join(root, "workflows", "ci.yml"), textwrap.dedent(text))
+            errors: list[str] = []
+            verify_manifest.check_env_contexts(_load(root, errors), errors)
+            return [e for e in errors if "[ENV_CONTEXT_UNAVAILABLE]" in e]
+
+    def test_job_env_runner_context_refused(self) -> None:
+        errors = self.errors("""\
+            on: push
+            jobs:
+              a:
+                runs-on: ubuntu-latest
+                env:
+                  LEDGER: ${{ runner.temp }}/built.txt
+                steps:
+                  - run: "true"
+            """)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("`runner`", errors[0])
+
+    def test_workflow_env_matrix_context_refused(self) -> None:
+        errors = self.errors("""\
+            on: push
+            env:
+              X: ${{ matrix.shard }}
+            jobs:
+              a:
+                runs-on: ubuntu-latest
+                steps:
+                  - run: "true"
+            """)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("`matrix`", errors[0])
+
+    def test_allowed_contexts_and_step_env_pass(self) -> None:
+        self.assertEqual(self.errors("""\
+            on: push
+            env:
+              W: ${{ github.workspace }}/x
+            jobs:
+              a:
+                runs-on: ubuntu-latest
+                strategy:
+                  matrix:
+                    shard: [1]
+                env:
+                  L: ${{ github.workspace }}/.cache/built.txt
+                  S: ${{ matrix.shard }}
+                  N: ${{ needs.b.outputs.x || 'none' }}
+                steps:
+                  - run: "true"
+                    env:
+                      T: ${{ runner.temp }}
+            """), [])
+
+    def test_repo_workflows_pass(self) -> None:
+        errors: list[str] = []
+        verify_manifest.check_env_contexts(_load(verify_manifest.REPO_ROOT, errors), errors)
+        self.assertEqual([e for e in errors if "[ENV_CONTEXT_UNAVAILABLE]" in e], [])
+
+
 if __name__ == "__main__":
     unittest.main()
+

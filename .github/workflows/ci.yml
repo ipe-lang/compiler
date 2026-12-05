@@ -1152,7 +1152,7 @@ jobs:
       # One example directory per line, appended only after its native build
       # and cargo build both pass; the run-contract judge refuses any contract
       # whose directory is absent.
-      SHAPES_BUILT_LEDGER: ${{ runner.temp }}/shapes-native-built.txt
+      SHAPES_BUILT_LEDGER: ${{ github.workspace }}/.cache/shapes-native-built.txt
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/rust-toolchain-pinned
