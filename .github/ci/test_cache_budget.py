@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for `cache_budget`: the listing must be read in full, the total must
-stay under budget, and one rust-cache job prefix must carry one key family —
+stay under budget, and one rust-cache key family (job prefix + lock_hash)
+must carry one env_hash —
 each a fail-CLOSED refusal (the opposite of `cache_prune`'s fail-open "delete
 nothing")."""
 
@@ -37,15 +38,28 @@ class TestKeyFamilies(unittest.TestCase):
         ]
         self.assertEqual(cache_budget.unstable_families(entries), {})
 
-    def test_two_env_hashes_for_one_prefix_is_unstable(self) -> None:
+    def test_two_env_hashes_for_one_lock_hash_is_unstable(self) -> None:
+        # The live shape a stray runner-image toolchain produced: every
+        # committed input (lock_hash 9e22855b) held still, the env_hash moved.
+        entries = [
+            Entry(1, "v0-rust-e2e-Linux-x64-0a77d23d-9e22855b", MAIN, 1),
+            Entry(2, "v0-rust-e2e-Linux-x64-ce837e4a-9e22855b", MAIN, 1),
+        ]
+        self.assertEqual(
+            cache_budget.unstable_families(entries),
+            {("v0-rust-e2e-Linux-x64", "9e22855b"): {"0a77d23d", "ce837e4a"}},
+        )
+
+    def test_a_pin_bump_is_two_families_not_a_drift(self) -> None:
+        # A `rust-toolchain.toml` bump moves `rustc -vV` (env_hash) AND the
+        # committed file (lock_hash): the old and new entries coexist until LRU
+        # eviction and are two declared generations, never a red.
         entries = [
             Entry(1, "v0-rust-e2e-Linux-x64-0a77d23d-9e22855b", MAIN, 1),
             Entry(2, "v0-rust-e2e-Linux-x64-ce837e4a-aaaaaaaa", MAIN, 1),
         ]
-        self.assertEqual(
-            cache_budget.unstable_families(entries),
-            {"v0-rust-e2e-Linux-x64": {"0a77d23d", "ce837e4a"}},
-        )
+        self.assertEqual(cache_budget.unstable_families(entries), {})
+        self.assertIn("one env_hash per rust-cache key family", cache_budget.check(entries))
 
     def test_different_job_prefixes_are_judged_apart(self) -> None:
         entries = [
@@ -62,7 +76,7 @@ class TestKeyFamilies(unittest.TestCase):
 class TestCheck(unittest.TestCase):
     def test_under_budget_one_family_passes(self) -> None:
         entries = [Entry(1, "v0-rust-test-prep-Linux-x64-ce837e4a-9e22855b", MAIN, 5 * GiB)]
-        self.assertIn("one key family per rust-cache job prefix", cache_budget.check(entries))
+        self.assertIn("one env_hash per rust-cache key family", cache_budget.check(entries))
 
     def test_over_budget_is_refused(self) -> None:
         entries = [Entry(1, "k", MAIN, int(9.1 * GiB))]
@@ -81,10 +95,64 @@ class TestCheck(unittest.TestCase):
     def test_unstable_family_is_refused_even_under_budget(self) -> None:
         entries = [
             Entry(1, "v0-rust-e2e-Linux-x64-0a77d23d-9e22855b", MAIN, 1),
-            Entry(2, "v0-rust-e2e-Linux-x64-ce837e4a-aaaaaaaa", MAIN, 1),
+            Entry(2, "v0-rust-e2e-Linux-x64-ce837e4a-9e22855b", MAIN, 1),
         ]
         with self.assertRaises(Refused):
             cache_budget.check(entries)
+
+
+PINNED = {"uses": "./.github/actions/rust-toolchain-pinned"}
+CACHE = {"uses": "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0", "with": {"save-if": "x"}}
+
+
+def wf(*steps: dict) -> dict[str, object]:
+    return {"ci.yml": {"jobs": {"j": {"steps": list(steps)}}}}
+
+
+class TestToolchainWiring(unittest.TestCase):
+    def test_real_workflows_are_wired(self) -> None:
+        import strict_yaml  # noqa: PLC0415
+
+        wf_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "workflows")
+        workflows = {}
+        for name in sorted(os.listdir(wf_dir)):
+            if name.endswith((".yml", ".yaml")):
+                with open(os.path.join(wf_dir, name), encoding="utf-8") as fh:
+                    workflows[name] = strict_yaml.safe_load(fh)
+        self.assertIn("ci.yml", workflows)
+        self.assertEqual(cache_budget.toolchain_wiring_errors(workflows), [])
+
+    def test_pinned_then_cache_passes(self) -> None:
+        self.assertEqual(cache_budget.toolchain_wiring_errors(wf(PINNED, CACHE)), [])
+        release = {"uses": "./.github/actions/release-target-toolchain"}
+        self.assertEqual(cache_budget.toolchain_wiring_errors(wf(release, CACHE)), [])
+
+    def test_cache_without_a_pinned_toolchain_is_refused(self) -> None:
+        errs = cache_budget.toolchain_wiring_errors(wf(CACHE))
+        self.assertTrue(any("before any" in e for e in errs), errs)
+        errs = cache_budget.toolchain_wiring_errors(wf(CACHE, PINNED))
+        self.assertTrue(any("before any" in e for e in errs), errs)
+
+    def test_a_floating_installer_before_the_cache_is_refused(self) -> None:
+        for stray in (
+            {"uses": "dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296"},
+            {"uses": "DTolnay/Rust-Toolchain@x"},
+            {"run": "rustup toolchain install nightly --component rust-src"},
+            {"run": "rustup default stable"},
+        ):
+            with self.subTest(stray=stray):
+                for steps in ((stray, CACHE), (PINNED, stray, CACHE), (stray, PINNED, CACHE)):
+                    errs = cache_budget.toolchain_wiring_errors(wf(*steps))
+                    self.assertTrue(any("outside" in e for e in errs), errs)
+
+    def test_an_installer_after_the_cache_is_not_hashed(self) -> None:
+        stray = {"uses": "dtolnay/rust-toolchain@x"}
+        self.assertEqual(cache_budget.toolchain_wiring_errors(wf(PINNED, CACHE, stray)), [])
+
+    def test_malformed_jobs_are_refused(self) -> None:
+        for bad in ({"ci.yml": {}}, {"ci.yml": {"jobs": {"j": {"steps": "x"}}}}, {"ci.yml": {"jobs": {"j": {"steps": ["x"]}}}}):
+            with self.subTest(bad=bad):
+                self.assertTrue(cache_budget.toolchain_wiring_errors(bad))
 
 
 class TestRefusals(unittest.TestCase):
@@ -176,7 +244,7 @@ class TestMain(unittest.TestCase):
     def test_unstable_family_exits_one(self) -> None:
         self.replies["repos/o/r/actions/caches"] = page(
             (1, "v0-rust-e2e-Linux-x64-0a77d23d-9e22855b", MAIN, 1),
-            (2, "v0-rust-e2e-Linux-x64-ce837e4a-aaaaaaaa", MAIN, 1),
+            (2, "v0-rust-e2e-Linux-x64-ce837e4a-9e22855b", MAIN, 1),
         )
         self.assertEqual(cache_budget.main([], self.env()), 1)
 

@@ -1448,9 +1448,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296 # nightly
         with:
           components: rust-src
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # No `Swatinem/rust-cache`: its key hashes this floating `nightly`'s
+      # `rustc -vV` (and the runner image's own stable), so it moves every
+      # day with no committed change — a cache that rarely hits and a key the
+      # cache-budget check refuses (`cache_budget.toolchain_wiring_errors`).
       - uses: taiki-e/install-action@23d41aa71228a2692ee31bb433f070fd4bdc6661 # nextest
         with:
           tool: nextest@0.9.146
@@ -1512,9 +1513,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296 # nightly
         with:
           components: rust-src
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # No `Swatinem/rust-cache`: its key hashes this floating `nightly`'s
+      # `rustc -vV` (and the runner image's own stable), so it moves every
+      # day with no committed change — a cache that rarely hits and a key the
+      # cache-budget check refuses (`cache_budget.toolchain_wiring_errors`).
       - uses: taiki-e/install-action@23d41aa71228a2692ee31bb433f070fd4bdc6661 # nextest
         with:
           tool: nextest@0.9.146
