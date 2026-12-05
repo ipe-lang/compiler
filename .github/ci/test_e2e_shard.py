@@ -718,6 +718,62 @@ class DiskOrderLintTest(unittest.TestCase):
             self.assertTrue(any("must run" in e for e in es.free_disk_action_errors(path)))
             self.assertTrue(any("unloadable" in e for e in es.free_disk_action_errors(os.path.join(d, "missing.yml"))))
 
+    def _run_free_disk(self, floor: str, avail: int, avail_after: int | None = None) -> tuple[int, str, bool]:
+        """Run the action's own `run:` body under bash with `df`, `sudo` and
+        `docker` replaced by fakes first on PATH (the real `sudo` never runs):
+        `df` reports `avail` bytes, or `avail_after` once the fake `sudo rm`
+        has run. Return (exit code, GITHUB_OUTPUT text, whether sudo ran)."""
+        sys.path.insert(0, HERE)
+        import strict_yaml  # noqa: PLC0415
+
+        with open(os.path.join(REPO, ".github", "actions", "free-disk-space", "action.yml"), encoding="utf-8") as fh:
+            body = strict_yaml.safe_load(fh)["runs"]["steps"][0]["run"]
+        with tempfile.TemporaryDirectory() as d:
+            bin_dir = os.path.join(d, "bin")
+            os.mkdir(bin_dir)
+            flag = os.path.join(d, "sudo-ran")
+            after = avail if avail_after is None else avail_after
+            fakes = {
+                "sudo": f'#!/bin/sh\necho "$*" >> "{flag}"\nexit 0\n',
+                "docker": "#!/bin/sh\nexit 0\n",
+                "df": f'#!/bin/sh\nn={avail}\n[ -e "{flag}" ] && n={after}\necho Avail\necho " $n"\n',
+            }
+            for name, text in fakes.items():
+                path = os.path.join(bin_dir, name)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                os.chmod(path, 0o755)
+            out = os.path.join(d, "out")
+            open(out, "w").close()
+            env = {
+                "PATH": f"{bin_dir}:/usr/bin:/bin",
+                "FLOOR_GIB": floor,
+                "GITHUB_OUTPUT": out,
+                "GITHUB_WORKSPACE": d,
+            }
+            proc = subprocess.run(["bash", "-c", body], env=env, capture_output=True, text=True, timeout=30, check=False)
+            with open(out, encoding="utf-8") as fh:
+                return proc.returncode, fh.read(), os.path.exists(flag)
+
+    def test_free_disk_refuses_every_malformed_floor(self) -> None:
+        for floor in ("", "0", "00", "015", "123456", "12a", "-1", " 5", "5 ", "1.5", "UNMEASURED", "unmeasured "):
+            with self.subTest(floor=floor):
+                rc, out, sudo_ran = self._run_free_disk(floor, avail=1)
+                self.assertEqual((rc, out, sudo_ran), (1, "", False))
+
+    def test_free_disk_unmeasured_always_frees(self) -> None:
+        self.assertEqual(self._run_free_disk("unmeasured", avail=1 << 50), (0, "freed=true\n", True))
+
+    def test_free_disk_at_the_floor_frees_nothing(self) -> None:
+        gib = 1 << 30
+        self.assertEqual(self._run_free_disk("1", avail=gib), (0, "freed=false\n", False))
+        self.assertEqual(self._run_free_disk("99999", avail=99999 * gib), (0, "freed=false\n", False))
+
+    def test_free_disk_below_the_floor_frees_then_rechecks(self) -> None:
+        gib = 1 << 30
+        self.assertEqual(self._run_free_disk("28", avail=28 * gib - 1, avail_after=28 * gib), (0, "freed=true\n", True))
+        self.assertEqual(self._run_free_disk("28", avail=1, avail_after=28 * gib - 1), (1, "", True))
+
     def test_lint_refuses_step_order_drift(self) -> None:
         self.assertTrue(_order_refused(lambda s: s.insert(5, s.pop(4)) or s.insert(1, s.pop(4)), "out of order"))
         self.assertTrue(_order_refused(lambda s: s.insert(1, s.pop(2)), "out of order"))
