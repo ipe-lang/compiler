@@ -6,14 +6,13 @@
 hold the shard is a named refusal before any test runs.
 
 `--floor-gib <job>` prints, in whole GiB rounded UP, the `FLOOR_TABLE` row for
-`job` (one of `test-prep`, `wasi-run`, `e2e`) — the value `ci.yml` passes as
-`./.github/actions/free-disk-space`'s `floor-gib` input before that job's own
-disk-hungry step, so the pre-build floor and this script's own post-unpack
-`--disk-floor` are read from the same table (BUG-CLASS 8cc: the two ceilings
-on this one resource state their relation — rounding up can only raise the
-pre-build floor above the post-unpack one, never below it, never the other
-way). An unknown job name refuses (fail closed on absent, BUG-CLASS 3)
-instead of silently printing a default.
+`job` — the value `ci.yml` passes as `./.github/actions/free-disk-space`'s
+`floor-gib` input before that job's own disk-hungry steps. The e2e row is the
+post-unpack `DISK_FLOOR_BYTES` plus every measured byte the job writes between
+the two checks (BUG-CLASS 8cc: the relation between the two ceilings is
+stated and linted). A job with no measured peak has no row and frees
+unconditionally. An unknown job name refuses (fail closed on absent, BUG-CLASS
+3) instead of silently printing a default.
 
 `--census <root>...` lists every cargo target directory (cargo writes
 `CACHEDIR.TAG` at each target root) left under the roots, apart from the
@@ -55,20 +54,29 @@ DISK_FLOOR_TERMS = (
     ("results slack", RESULTS_SLACK_BYTES),
 )
 DISK_FLOOR_BYTES = sum(b for _, b in DISK_FLOOR_TERMS)
-# `./.github/actions/free-disk-space`'s pre-build floor for every job that
-# calls it (test-prep, wasi-run, e2e): one table, one row per caller job, read
-# by `--floor-gib <job>`. test-prep and wasi-run do not build the isolated
-# cold tree or the per-thread app crates DISK_FLOOR_TERMS sums for e2e, so
-# e2e's floor — already measured, already the post-unpack refusal `--disk-
-# floor` enforces — is also a safe (if not minimal) pre-build floor for them:
-# reusing it, rather than a distinct constant "sized from a measured peak"
-# neither job's CI log currently records (no `df` runs after either job's
-# build step), keeps every row of this table grounded in the one number this
-# repo has actually measured instead of a second, invented one.
+# The e2e job checks `./.github/actions/free-disk-space`'s floor BEFORE it
+# downloads and unpacks the archive and restores its cache; `--disk-floor`
+# checks DISK_FLOOR_BYTES only AFTER those writes. So the pre-download floor is
+# the post-unpack floor plus every byte written between the two checks (8cc:
+# the relation is "pre >= post + the writes between them", never "pre >=
+# post"). Each term is a measured CI value plus 25% slack, rounded up:
+# the unpacked archive measured 9.6G (`du -sh "$RUNNER_TEMP/nextest-x"`, the
+# shard's own disk report); the cache restore (61 MB) plus the webview and musl
+# apt installs are under 1 GiB together. The 2.3 GiB compressed archive is
+# deleted before `--disk-floor`, and while it coexists with the unpacked tree
+# the DISK_FLOOR_BYTES headroom still holds it, so it adds no term.
+UNPACKED_ARCHIVE_BYTES = 12 * GIB  # 9.6G measured + 25%
+RESTORE_AND_APT_BYTES = 1 * GIB  # rust-cache restore + webview/musl apt
+E2E_PRE_FLOOR_TERMS = (
+    ("unpacked test archive", UNPACKED_ARCHIVE_BYTES),
+    ("cache restore and apt installs", RESTORE_AND_APT_BYTES),
+)
+# One row per job that passes `--floor-gib <job>` to the free-disk action,
+# and ONLY jobs whose peak is measured. A job with no measured peak has no row:
+# it passes `floor-gib: unmeasured` and the action frees unconditionally (fail
+# closed: no proof the runner holds the job means take the branch that frees).
 FLOOR_TABLE = {
-    "test-prep": DISK_FLOOR_BYTES,
-    "wasi-run": DISK_FLOOR_BYTES,
-    "e2e": DISK_FLOOR_BYTES,
+    "e2e": DISK_FLOOR_BYTES + sum(b for _, b in E2E_PRE_FLOOR_TERMS),
 }
 SHARED_TARGET_VAR = "IPE_ORACLE_SHARED_TARGET"
 CENSUS_MAX_DEPTH = 16

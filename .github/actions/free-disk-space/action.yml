@@ -14,10 +14,13 @@ description: >-
 inputs:
   floor-gib:
     description: >-
-      The caller's required free gibibytes on the workspace mount. Freeing
-      runs only when the mount already holds less than this; the action
-      refuses (non-zero exit) if freeing cannot bring it back up to the
-      floor.
+      The caller's required free gibibytes on the workspace mount, or the
+      literal `unmeasured` for a job whose disk peak no CI log has measured.
+      With a number, freeing runs only when the mount already holds less
+      than it, and the action refuses (non-zero exit) if freeing cannot
+      bring it back up to the floor. With `unmeasured`, freeing always runs
+      (fail closed: no proof the runner holds the job means free). Anything
+      else, including an empty value, refuses.
     required: true
 
 outputs:
@@ -35,9 +38,21 @@ runs:
         FLOOR_GIB: ${{ inputs.floor-gib }}
       run: |
         set -euo pipefail
+        free_now() {
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          df -h /
+        }
+        if [ "$FLOOR_GIB" = "unmeasured" ]; then
+          echo "free-disk-space: no measured floor for this job, freeing unconditionally"
+          free_now
+          echo "freed=true" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
         case "$FLOOR_GIB" in
-          ''|*[!0-9]*)
-            echo "::error::free-disk-space: floor-gib must be a positive integer, got '${FLOOR_GIB}'"
+          ''|*[!0-9]*|0*|??????*)
+            echo "::error::free-disk-space: floor-gib must be a positive integer of at most 5 digits (no leading zero) or 'unmeasured', got '${FLOOR_GIB}'"
             exit 1
             ;;
         esac
@@ -50,10 +65,7 @@ runs:
           exit 0
         fi
         echo "free-disk-space: below the floor, freeing unused preinstalled toolchains and Docker images"
-        df -h /
-        sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
-        sudo docker image prune --all --force || true
-        df -h /
+        free_now
         avail_bytes=$(df --output=avail -B1 "$GITHUB_WORKSPACE" | tail -n1 | tr -d ' ')
         echo "free-disk-space: after freeing, ${GITHUB_WORKSPACE} has ${avail_bytes} bytes free"
         if [ "$avail_bytes" -lt "$floor_bytes" ]; then

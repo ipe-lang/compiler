@@ -966,10 +966,17 @@ class DiskFloorTest(unittest.TestCase):
 
 
 class FloorGibTest(unittest.TestCase):
-    def test_every_caller_job_has_a_row(self) -> None:
-        for job in ("test-prep", "wasi-run", "e2e"):
-            with self.subTest(job):
-                self.assertIsInstance(ed.floor_gib(job), int)
+    def test_only_measured_jobs_have_a_row(self) -> None:
+        self.assertIsInstance(ed.floor_gib("e2e"), int)
+        # No CI log measured these jobs' peaks: no row, so they free unconditionally.
+        for job in ("test-prep", "wasi-run"):
+            with self.subTest(job), self.assertRaises(KeyError):
+                ed.floor_gib(job)
+
+    def test_e2e_row_covers_the_writes_before_the_post_unpack_floor(self) -> None:
+        pre = sum(b for _, b in ed.E2E_PRE_FLOOR_TERMS)
+        self.assertGreaterEqual(ed.floor_gib("e2e") * ed.GIB, ed.DISK_FLOOR_BYTES + pre)
+        self.assertGreaterEqual(pre, ed.UNPACKED_ARCHIVE_BYTES)
 
     def test_rounds_up_never_down(self) -> None:
         table = {"j": 3 * ed.GIB + 1}
@@ -997,7 +1004,7 @@ FLOOR_WITH = {"floor-gib": "${{ steps.floor.outputs.gib }}"}
 
 def _floor_gib_wf(free_disk_step: dict, extra_steps: list[dict] | None = None) -> dict:
     steps = [copy.deepcopy(FLOOR_STEP), free_disk_step, *(extra_steps or [])]
-    return {"jobs": {"some-job": {"steps": steps}}}
+    return {"jobs": {"e2e": {"steps": steps}}}
 
 
 class FreeDiskFloorGibWiringTest(unittest.TestCase):
@@ -1025,13 +1032,13 @@ class FreeDiskFloorGibWiringTest(unittest.TestCase):
 
     def test_source_step_without_the_invocation_refused(self) -> None:
         wf = _floor_gib_wf({"uses": es.FREE_DISK_ACTION, "with": dict(FLOOR_WITH)})
-        wf["jobs"]["some-job"]["steps"][0] = {"id": "floor", "run": "echo gib=15 >> \"$GITHUB_OUTPUT\""}
+        wf["jobs"]["e2e"]["steps"][0] = {"id": "floor", "run": "echo gib=15 >> \"$GITHUB_OUTPUT\""}
         errs = es.free_disk_floor_gib_errors(wf)
         self.assertTrue(any("must run" in e for e in errs), errs)
 
     def test_unknown_floor_table_job_refused(self) -> None:
         wf = _floor_gib_wf({"uses": es.FREE_DISK_ACTION, "with": dict(FLOOR_WITH)})
-        wf["jobs"]["some-job"]["steps"][0]["run"] = f'echo "gib=$(python3 {es.DISK_SCRIPT} --floor-gib bogus-job)" >> "$GITHUB_OUTPUT"'
+        wf["jobs"]["e2e"]["steps"][0]["run"] = f'echo "gib=$(python3 {es.DISK_SCRIPT} --floor-gib bogus-job)" >> "$GITHUB_OUTPUT"'
         errs = es.free_disk_floor_gib_errors(wf)
         self.assertTrue(any("does not have" in e for e in errs), errs)
 
@@ -1041,9 +1048,25 @@ class FreeDiskFloorGibWiringTest(unittest.TestCase):
         errs = es.free_disk_floor_gib_errors(wf)
         self.assertTrue(any("must run before this step" in e for e in errs), errs)
 
+    def test_unmeasured_job_without_a_row_passes(self) -> None:
+        step = {"uses": es.FREE_DISK_ACTION, "with": {"floor-gib": es.FLOOR_UNMEASURED}}
+        self.assertEqual(es.free_disk_floor_gib_errors({"jobs": {"test-prep": {"steps": [step]}}}), [])
+
+    def test_unmeasured_job_with_a_row_refused(self) -> None:
+        step = {"uses": es.FREE_DISK_ACTION, "with": {"floor-gib": es.FLOOR_UNMEASURED}}
+        errs = es.free_disk_floor_gib_errors({"jobs": {"e2e": {"steps": [step]}}})
+        self.assertTrue(any("must pass it" in e for e in errs), errs)
+
+    def test_another_jobs_row_refused(self) -> None:
+        wf = _floor_gib_wf({"uses": es.FREE_DISK_ACTION, "with": dict(FLOOR_WITH)})
+        self.assertEqual(es.free_disk_floor_gib_errors(wf), [])
+        wf = {"jobs": {"test-prep": wf["jobs"]["e2e"]}}
+        errs = es.free_disk_floor_gib_errors(wf)
+        self.assertTrue(any("not this job's" in e for e in errs), errs)
+
     def test_conditional_source_step_refused(self) -> None:
         wf = _floor_gib_wf({"uses": es.FREE_DISK_ACTION, "with": dict(FLOOR_WITH)})
-        wf["jobs"]["some-job"]["steps"][0]["if"] = "always()"
+        wf["jobs"]["e2e"]["steps"][0]["if"] = "always()"
         errs = es.free_disk_floor_gib_errors(wf)
         self.assertTrue(any("no `if:`" in e for e in errs), errs)
 
@@ -1060,6 +1083,7 @@ class FreeDiskActionBodyTest(unittest.TestCase):
                     "runs:\n  using: composite\n  steps:\n    - shell: bash\n      run: |\n"
                     f"        {es.FREE_DISK_MEASURE_MARKER}\n        {es.FREE_DISK_MARKER}\n"
                     f"        echo {es.FREE_DISK_SKIP_MARKER}\n        echo {es.FREE_DISK_REFUSAL_MARKER}\n        exit 1\n"
+                    f"        [ {es.FREE_DISK_UNMEASURED_MARKER} ]\n"
                 )
             self.assertTrue(any("floor-gib" in e for e in es.free_disk_action_errors(path)))
 
@@ -1085,6 +1109,7 @@ class FreeDiskActionBodyTest(unittest.TestCase):
             body = (
                 f"{es.FREE_DISK_MEASURE_MARKER}\n{es.FREE_DISK_MARKER}\n"
                 f"echo {es.FREE_DISK_SKIP_MARKER}\necho {es.FREE_DISK_REFUSAL_MARKER}\nexit 1\n"
+                f"[ {es.FREE_DISK_UNMEASURED_MARKER} ]\n"
             )
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write(self._action(body).replace("- shell: bash", "- shell: bash\n      if: always()"))
@@ -1122,28 +1147,39 @@ class ArchiveUploadCompressionTest(unittest.TestCase):
 
 
 class DiskScriptFloorRelationTest(unittest.TestCase):
+    @staticmethod
+    def _disk(**over: object) -> type:
+        attrs = {
+            "TEST_THREADS": es.TEST_THREADS,
+            "EXTRACT_DIR": es.EXTRACT_DIR,
+            "GIB": ed.GIB,
+            "DISK_FLOOR_BYTES": ed.DISK_FLOOR_BYTES,
+            "E2E_PRE_FLOOR_TERMS": ed.E2E_PRE_FLOOR_TERMS,
+            "FLOOR_TABLE": dict(ed.FLOOR_TABLE),
+        }
+        attrs.update(over)
+        return type("Disk", (), attrs)
+
     def test_real_table_satisfies_8cc(self) -> None:
         self.assertEqual(es.disk_script_errors(), [])
 
     def test_a_row_below_the_post_unpack_floor_is_refused(self) -> None:
-        class Low:
-            TEST_THREADS = es.TEST_THREADS
-            EXTRACT_DIR = es.EXTRACT_DIR
-            GIB = ed.GIB
-            DISK_FLOOR_BYTES = ed.DISK_FLOOR_BYTES
-            FLOOR_TABLE = {"test-prep": ed.DISK_FLOOR_BYTES, "wasi-run": ed.DISK_FLOOR_BYTES, "e2e": ed.GIB}
+        self.assertTrue(es.disk_script_errors(lambda: self._disk(FLOOR_TABLE={"e2e": ed.GIB})))
 
-        self.assertTrue(es.disk_script_errors(lambda: Low))
+    def test_a_row_equal_to_the_post_unpack_floor_is_refused(self) -> None:
+        # The job downloads and unpacks the archive between the two floors, so
+        # an action floor of DISK_FLOOR_BYTES alone skips freeing on a runner
+        # that `--disk-floor` then refuses.
+        errs = es.disk_script_errors(lambda: self._disk(FLOOR_TABLE={"e2e": ed.DISK_FLOOR_BYTES}))
+        self.assertTrue(any("written before" in e for e in errs), errs)
+
+    def test_missing_or_empty_pre_floor_terms_refused(self) -> None:
+        self.assertTrue(es.disk_script_errors(lambda: self._disk(E2E_PRE_FLOOR_TERMS=())))
+        self.assertTrue(es.disk_script_errors(lambda: self._disk(E2E_PRE_FLOOR_TERMS=(("x", 0),))))
+        self.assertTrue(es.disk_script_errors(lambda: self._disk(E2E_PRE_FLOOR_TERMS=None)))
 
     def test_a_missing_row_is_refused(self) -> None:
-        class Missing:
-            TEST_THREADS = es.TEST_THREADS
-            EXTRACT_DIR = es.EXTRACT_DIR
-            GIB = ed.GIB
-            DISK_FLOOR_BYTES = ed.DISK_FLOOR_BYTES
-            FLOOR_TABLE = {"test-prep": ed.DISK_FLOOR_BYTES, "wasi-run": ed.DISK_FLOOR_BYTES}
-
-        self.assertTrue(es.disk_script_errors(lambda: Missing))
+        self.assertTrue(es.disk_script_errors(lambda: self._disk(FLOOR_TABLE={"test-prep": ed.DISK_FLOOR_BYTES})))
 
 
 if __name__ == "__main__":

@@ -23,7 +23,8 @@ Modes:
             workspace shared target, the `e2e` job frees disk, unpacks and
             deletes the archive and checks the floor before its shard, every
             `free-disk-space` call site passes a `floor-gib` generated from
-            `e2e-disk.py`'s own `FLOOR_TABLE` (never a hand-typed number), the
+            its own job's `e2e-disk.py` `FLOOR_TABLE` row (never a hand-typed
+            number), or `unmeasured` for a job with no row, the
             nextest archive upload sets `compression-level: 0`, and every
             nextest install pins `NEXTEST_VERSION`.
 
@@ -659,6 +660,7 @@ FREE_DISK_MARKER = "sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/gh
 FREE_DISK_MEASURE_MARKER = 'df --output=avail -B1 "$GITHUB_WORKSPACE"'
 FREE_DISK_SKIP_MARKER = "freed=false"
 FREE_DISK_REFUSAL_MARKER = "freed=true"
+FREE_DISK_UNMEASURED_MARKER = '"$FLOOR_GIB" = "unmeasured"'
 # Every job frees runner disk through this one composite action, which runs
 # `FREE_DISK_MARKER`; `--lint` pins both the step and the action's body.
 FREE_DISK_ACTION = "./.github/actions/free-disk-space"
@@ -667,6 +669,9 @@ FREE_DISK_ACTION_FILE = os.path.join(REPO, ".github", "actions", "free-disk-spac
 # one step shape — never a hand-typed number (BUG-CLASS 3: an absent or
 # unparsed floor must refuse, never default) — naming the step that computed
 # it and the output it read.
+# The one other `floor-gib` value: a job with no measured peak (no FLOOR_TABLE
+# row) frees unconditionally — fail closed, never a guessed floor (SIZEVAC-A).
+FLOOR_UNMEASURED = "unmeasured"
 FLOOR_GIB_EXPR = re.compile(r"^\$\{\{ steps\.([A-Za-z0-9_-]+)\.outputs\.gib \}\}$")
 FLOOR_GIB_STEP_RUN = re.compile(rf"python3 {re.escape(DISK_SCRIPT)} --floor-gib ([A-Za-z0-9_-]+)")
 ARCHIVE_UPLOAD_NAME = "nextest-archive"
@@ -815,7 +820,13 @@ def free_disk_action_errors(path: str = FREE_DISK_ACTION_FILE) -> list[str]:
         return [*errors, f"{FREE_DISK_ACTION} has no `runs.steps`"]
     bodies = [st.get("run", "") for st in steps if isinstance(st, dict) and isinstance(st.get("run"), str)]
     whole = "\n".join(bodies)
-    for marker in (FREE_DISK_MEASURE_MARKER, FREE_DISK_MARKER, FREE_DISK_SKIP_MARKER, FREE_DISK_REFUSAL_MARKER):
+    for marker in (
+        FREE_DISK_MEASURE_MARKER,
+        FREE_DISK_MARKER,
+        FREE_DISK_SKIP_MARKER,
+        FREE_DISK_REFUSAL_MARKER,
+        FREE_DISK_UNMEASURED_MARKER,
+    ):
         if marker not in whole:
             errors.append(f"{FREE_DISK_ACTION} must run `{marker}`")
     if "exit 1" not in whole:
@@ -846,9 +857,18 @@ def free_disk_floor_gib_errors(workflow: dict) -> list[str]:
             where = f"job {job_id!r} step {i}"
             with_ = step.get("with") if isinstance(step.get("with"), dict) else {}
             value = with_.get("floor-gib")
+            if value == FLOOR_UNMEASURED:
+                # A job with a measured row must use it; `unmeasured` (free
+                # unconditionally) is only for a job the table has no row for.
+                if job_id in table:
+                    errors.append(f"{where}: job {job_id!r} has a FLOOR_TABLE row, so it must pass it, not {FLOOR_UNMEASURED!r}")
+                continue
             m = FLOOR_GIB_EXPR.match(value) if isinstance(value, str) else None
             if m is None:
-                errors.append(f"{where}: free-disk-space's `floor-gib` must be `${{{{ steps.<id>.outputs.gib }}}}`, got {value!r}")
+                errors.append(
+                    f"{where}: free-disk-space's `floor-gib` must be `${{{{ steps.<id>.outputs.gib }}}}` "
+                    f"or {FLOOR_UNMEASURED!r}, got {value!r}"
+                )
                 continue
             step_id = m.group(1)
             source_idx = next((j for j, s in enumerate(steps) if isinstance(s, dict) and s.get("id") == step_id), None)
@@ -865,6 +885,8 @@ def free_disk_floor_gib_errors(workflow: dict) -> list[str]:
                 errors.append(f"{where}: step {step_id!r} must run `python3 {DISK_SCRIPT} --floor-gib <job>` to compute `floor-gib`")
             elif run_m.group(1) not in table:
                 errors.append(f"{where}: step {step_id!r} reads a FLOOR_TABLE row {run_m.group(1)!r} that {DISK_SCRIPT} does not have (have {sorted(table)})")
+            elif run_m.group(1) != job_id:
+                errors.append(f"{where}: step {step_id!r} reads job {run_m.group(1)!r}'s FLOOR_TABLE row, not this job's ({job_id!r})")
     return errors
 
 
@@ -892,8 +914,9 @@ def archive_upload_errors(workflow: dict) -> list[str]:
 
 def disk_script_errors(load=load_disk_script) -> list[str]:
     """Return why the disk floor could budget a thread count other than the
-    shard's, or why the pre-build `e2e` floor (BUG-CLASS 8cc's action floor)
-    could sit below the post-unpack `--disk-floor` it is meant to cover."""
+    shard's, or why the pre-download `e2e` floor (BUG-CLASS 8cc's action floor)
+    could sit below the post-unpack `--disk-floor` plus the bytes the job
+    writes between the two."""
     try:
         disk = load()
     except Exception as exc:  # noqa: BLE001  # any load failure is a refusal
@@ -905,17 +928,23 @@ def disk_script_errors(load=load_disk_script) -> list[str]:
     table = getattr(disk, "FLOOR_TABLE", None)
     floor_bytes = getattr(disk, "DISK_FLOOR_BYTES", None)
     gib = getattr(disk, "GIB", None)
-    if not isinstance(table, dict) or floor_bytes is None or gib is None:
-        return [f"{DISK_SCRIPT} must define FLOOR_TABLE, DISK_FLOOR_BYTES and GIB"]
-    for job in ("test-prep", "wasi-run", E2E_JOB):
-        if job not in table:
-            return [f"{DISK_SCRIPT} FLOOR_TABLE is missing a {job!r} row"]
-        action_floor_bytes = -(-table[job] // gib) * gib  # the GiB value --floor-gib prints, back in bytes
-        if action_floor_bytes < floor_bytes:
-            return [
-                f"{DISK_SCRIPT} FLOOR_TABLE[{job!r}] rounds to {action_floor_bytes} bytes, "
-                f"below the post-unpack DISK_FLOOR_BYTES={floor_bytes} (8cc: action floor must be >= post-unpack floor)"
-            ]
+    pre_terms = getattr(disk, "E2E_PRE_FLOOR_TERMS", None)
+    if not isinstance(table, dict) or floor_bytes is None or gib is None or not isinstance(pre_terms, tuple):
+        return [f"{DISK_SCRIPT} must define FLOOR_TABLE, DISK_FLOOR_BYTES, GIB and E2E_PRE_FLOOR_TERMS"]
+    if E2E_JOB not in table:
+        return [f"{DISK_SCRIPT} FLOOR_TABLE is missing a {E2E_JOB!r} row"]
+    # The e2e job downloads, unpacks and restores BETWEEN the action's floor
+    # and `--disk-floor` (the order `wiring_errors` pins), so the action floor
+    # must hold the post-unpack floor plus those writes, each a positive term.
+    if not pre_terms or any(not isinstance(b, int) or b <= 0 for _, b in pre_terms):
+        return [f"{DISK_SCRIPT} E2E_PRE_FLOOR_TERMS must name every write between the two floors, each a positive byte count"]
+    required = floor_bytes + sum(b for _, b in pre_terms)
+    action_floor_bytes = -(-table[E2E_JOB] // gib) * gib  # the GiB value --floor-gib prints, back in bytes
+    if action_floor_bytes < required:
+        return [
+            f"{DISK_SCRIPT} FLOOR_TABLE[{E2E_JOB!r}] rounds to {action_floor_bytes} bytes, below DISK_FLOOR_BYTES={floor_bytes} "
+            f"plus the {sum(b for _, b in pre_terms)} bytes written before `--disk-floor` (8cc: pre >= post + the writes between)"
+        ]
     return []
 
 

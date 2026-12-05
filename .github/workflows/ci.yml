@@ -872,12 +872,12 @@ jobs:
       RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Read this job's disk floor
-        id: floor
-        run: echo "gib=$(python3 tools/scripts/e2e-disk.py --floor-gib test-prep)" >> "$GITHUB_OUTPUT"
+      # No CI log has measured this job's disk peak, so it has no
+      # `e2e-disk.py` FLOOR_TABLE row and frees unconditionally (fail closed);
+      # the closing disk report is the measurement a row would be sized from.
       - uses: ./.github/actions/free-disk-space
         with:
-          floor-gib: ${{ steps.floor.outputs.gib }}
+          floor-gib: unmeasured
       - uses: ./.github/actions/rust-toolchain-pinned
       - uses: ./.github/actions/mold
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -920,6 +920,11 @@ jobs:
       # Doctests can't be archived/partitioned by nextest, so they run here once
       # against the just-warmed target (rustdoc drives them separately).
       - run: cargo test --doc --workspace
+      # Evidence only: the disk this job used, the input a measured
+      # `e2e-disk.py` FLOOR_TABLE row for it would be sized from.
+      - name: Report the job's disk use
+        if: always()
+        run: df -B1 --output=size,used,avail "$GITHUB_WORKSPACE"
 
   test-run:
     runs-on: ubuntu-latest
@@ -972,12 +977,12 @@ jobs:
       IPE_RUNTIME_DIR: ${{ github.workspace }}/src/runtime/rust/src
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Read this job's disk floor
-        id: floor
-        run: echo "gib=$(python3 tools/scripts/e2e-disk.py --floor-gib wasi-run)" >> "$GITHUB_OUTPUT"
+      # No CI log has measured this job's disk peak, so it has no
+      # `e2e-disk.py` FLOOR_TABLE row and frees unconditionally (fail closed);
+      # the closing disk report is the measurement a row would be sized from.
       - uses: ./.github/actions/free-disk-space
         with:
-          floor-gib: ${{ steps.floor.outputs.gib }}
+          floor-gib: unmeasured
       - uses: ./.github/actions/rust-toolchain-pinned
       - uses: ./.github/actions/mold
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -1007,6 +1012,11 @@ jobs:
           IPE_E2E: "1"
           IPE_ORACLE_SHARED_TARGET: ${{ github.workspace }}/.cache/oracle-shared-target
         run: cargo nextest run --locked -p ipe --features wasi_run --profile ci --test wasi_target_seal
+      # Evidence only: the disk this job used, the input a measured
+      # `e2e-disk.py` FLOOR_TABLE row for it would be sized from.
+      - name: Report the job's disk use
+        if: always()
+        run: df -B1 --output=size,used,avail "$GITHUB_WORKSPACE"
 
   # The WASI preopen confines a guest to the working tree it is handed. Linux
   # resolves every guest path beneath the preopen in the kernel (`openat2`), so
