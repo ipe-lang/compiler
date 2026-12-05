@@ -38,15 +38,12 @@ runs:
         FLOOR_GIB: ${{ inputs.floor-gib }}
       run: |
         set -euo pipefail
-        free_now() {
+        if [ "$FLOOR_GIB" = "unmeasured" ]; then
+          echo "free-disk-space: no measured floor for this job, freeing unconditionally"
           df -h /
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
           sudo docker image prune --all --force || true
           df -h /
-        }
-        if [ "$FLOOR_GIB" = "unmeasured" ]; then
-          echo "free-disk-space: no measured floor for this job, freeing unconditionally"
-          free_now
           echo "freed=true" >> "$GITHUB_OUTPUT"
           exit 0
         fi
@@ -65,7 +62,10 @@ runs:
           exit 0
         fi
         echo "free-disk-space: below the floor, freeing unused preinstalled toolchains and Docker images"
-        free_now
+        df -h /
+        sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+        sudo docker image prune --all --force || true
+        df -h /
         avail_bytes=$(df --output=avail -B1 "$GITHUB_WORKSPACE" | tail -n1 | tr -d ' ')
         echo "free-disk-space: after freeing, ${GITHUB_WORKSPACE} has ${avail_bytes} bytes free"
         if [ "$avail_bytes" -lt "$floor_bytes" ]; then
