@@ -59,12 +59,15 @@ DISK_FLOOR_BYTES = sum(b for _, b in DISK_FLOOR_TERMS)
 # checks DISK_FLOOR_BYTES only AFTER those writes. So the pre-download floor is
 # the post-unpack floor plus every byte written between the two checks (8cc:
 # the relation is "pre >= post + the writes between them", never "pre >=
-# post"). Each term is a measured CI value plus 25% slack, rounded up:
-# the unpacked archive measured 9.6G (`du -sh "$RUNNER_TEMP/nextest-x"`, the
-# shard's own disk report); the cache restore (61 MB) plus the webview and musl
-# apt installs are under 1 GiB together. The 2.3 GiB compressed archive is
-# deleted before `--disk-floor`, and while it coexists with the unpacked tree
-# the DISK_FLOOR_BYTES headroom still holds it, so it adds no term.
+# post"). Each term is a measured CI value plus 25% slack, rounded up, read
+# from the merge-group run 46727111524 (e2e shards 3, 11 and 14): the unpacked
+# archive is 9.6G in every shard (`du -sh "$RUNNER_TEMP/nextest-x"`, the
+# shard's own disk report); the rust-cache restore (197 MB, then still
+# carrying the oracle target), the apt cache restore (61 MB) and the webview
+# and musl apt installs (261 MB + 4 MB) total under 1 GiB. The compressed
+# archive (2,472,219,173 bytes, the download step's reported size) is deleted
+# before `--disk-floor`, and while it coexists with the unpacked tree the
+# DISK_FLOOR_BYTES headroom still holds it, so it adds no term.
 UNPACKED_ARCHIVE_BYTES = 12 * GIB  # 9.6G measured + 25%
 RESTORE_AND_APT_BYTES = 1 * GIB  # rust-cache restore + webview/musl apt
 E2E_PRE_FLOOR_TERMS = (
