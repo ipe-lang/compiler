@@ -190,7 +190,7 @@ pub fn decode_msg_set(body: &[u8]) -> Option<MsgSet> {
     if body.len() > MAX_MSG_SET_BYTES {
         return None;
     }
-    let set: MsgSet = serde_json::from_slice(body).ok()?;
+    let set: MsgSet = crate::json_text::from_slice(body).ok()?;
     Some(set)
 }
 

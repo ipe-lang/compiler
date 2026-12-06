@@ -1414,6 +1414,7 @@ impl<'a> Builder<'a> {
             typed_rigids: Vec::new(),
             scheme_apps: Vec::new(),
             super_vars: Vec::new(),
+            callback_result_checks: Vec::new(),
             signature_wildcards: Vec::new(),
             typed_wildcards: Vec::new(),
             wildcard_log: None,

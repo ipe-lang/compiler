@@ -1,12 +1,13 @@
 name: Release-target toolchain
 description: >-
   The one copy of what a release target's cargo command runs under: the
-  pinned toolchain with the target installed, the dependency cache, and the
-  musl tools on a musl target. release.yml's `build`, ci.yml's
-  `release-targets-run` and release-targets.yml's `release-targets-native`
-  each run it straight after their checkout and right before their cargo
-  command; ci/verify-manifest.py check 23 pins all three steps and this
-  action's body.
+  pinned toolchain with the target installed and the musl tools on a musl
+  target. It caches nothing: a release-target check is warm within a minute
+  of cold, so a cache would spend the store's budget for no queue time.
+  release.yml's `build`, ci.yml's `release-targets-run` and
+  release-targets.yml's `release-targets-native` each run it straight after
+  their checkout and right before their cargo command;
+  ci/verify-manifest.py check 23 pins all three steps and this action's body.
 
 inputs:
   target:
@@ -19,9 +20,6 @@ runs:
     - uses: ./.github/actions/rust-toolchain-pinned
       with:
         targets: ${{ inputs.target }}
-    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      with:
-        save-if: ${{ github.ref == 'refs/heads/main' }}
     - name: Install musl toolchain (linux)
       if: contains(inputs.target, 'musl')
       uses: ./.github/actions/apt-install

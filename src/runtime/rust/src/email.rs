@@ -472,7 +472,7 @@ fn accepted_body<E: FromIpeError>(status: u16, body: Vec<u8>) -> Result<Vec<u8>,
 /// read as "no id". Only a provider whose API answers with JSON reads its body:
 /// SendGrid's accepted answer has none.
 fn provider_json<E: FromDecodeFailure>(body: &[u8]) -> Result<serde_json::Value, E> {
-    serde_json::from_slice(body)
+    crate::json_text::from_slice(body)
         .map_err(|_| E::from_decode_failure("email: provider response is not JSON".to_owned()))
 }
 

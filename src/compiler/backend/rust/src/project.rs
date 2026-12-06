@@ -416,6 +416,7 @@ pub mod http_method;
 pub mod inbound_authority;
 pub mod io;
 pub mod json;
+pub mod json_text;
 pub mod json_val;
 pub mod seal_codec;
 pub mod list;

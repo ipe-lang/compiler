@@ -3061,7 +3061,8 @@ pub struct KernelDocSource {
 ///
 /// `Cmd` and `Sub` annotate the member set every `Ipe.Tea.<Shape>.Cmd` and
 /// `Ipe.Tea.<Shape>.Sub` module re-exports; `TeaTuiSub` and `TeaCliSub` annotate
-/// the input subscriptions only one shape exposes.
+/// the input subscriptions only one shape exposes; `JsonEnc` annotates
+/// `Ipe.Json.Encode`, a pure-kernel module with no stdlib veneer at all.
 pub const KERNEL_DOC_SOURCES: &[KernelDocSource] = &[
     KernelDocSource {
         qualifier: "Cmd",
@@ -3078,6 +3079,10 @@ pub const KERNEL_DOC_SOURCES: &[KernelDocSource] = &[
     KernelDocSource {
         qualifier: "TeaCliSub",
         source: include_str!("../kernel-docs/CliSub.ipe"),
+    },
+    KernelDocSource {
+        qualifier: "JsonEnc",
+        source: include_str!("../kernel-docs/JsonEnc.ipe"),
     },
 ];
 

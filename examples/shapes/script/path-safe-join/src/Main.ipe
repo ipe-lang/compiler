@@ -1,42 +1,53 @@
 module Main exposing (main)
 
+import Ipe.Error exposing (Error)
 import Ipe.Io as Io
 import Ipe.Path as Path exposing (Path)
-import Ipe.String as String
+import Ipe.Task as Task
 
 
--- Parse, don't validate, for filesystem paths. `Path` is opaque: the only way to
--- build one is `Path.fromString`, which normalises separators and REJECTS a NUL
--- byte or a `..` traversal escape. A value of type `Path` is therefore proof that
--- it is a clean, in-root path — so every `Ipe.File` entry point takes a `Path`,
--- never a raw `String`, and an unvalidated string can never reach a syscall.
-
--- On a parsed `Path`, the accessors are total: `base`, `dir`, `ext`, and
--- `isAbsolute` each read a component with no re-checking, because the value is
--- already known clean. A traversal attack or NUL byte fails at `fromString`.
-describe : String -> String
-describe raw =
+-- Joining untrusted names beneath a directory. `Path.fromString` is a lexical
+-- seal: it cleans the text and refuses a NUL byte or a RELATIVE path that starts
+-- with `..`, but it accepts an absolute path such as `/var/log/app.log`, so a
+-- `Path` alone is not confined anywhere. A root is always an explicit argument:
+-- `Path.under root child` refuses an absolute child and any `..` element, and
+-- checks that the join lies below `root`. Untrusted text reaches a file only
+-- through `Path.under` (or `File.readBytesBeneath`).
+join : Path -> String -> String
+join uploads raw =
     case Path.fromString raw of
-        Ok path ->
-            String.join "  "
-                [ Path.toString path
-                , "base=" ++ Path.base path
-                , "ext=" ++ ext path
-                , "abs=" ++ boolString (Path.isAbsolute path)
-                ]
-
         Err _ ->
-            raw ++ "  ->  REJECTED (traversal or NUL)"
+            raw ++ "  ->  REFUSED (starts above its directory, or holds a NUL byte)"
+
+        Ok child ->
+            case Path.under uploads child of
+                Ok joined ->
+                    raw ++ "  ->  " ++ Path.toString joined
+
+                Err _ ->
+                    raw ++ "  ->  REFUSED (" ++ reason child ++ ")"
 
 
-ext : Path -> String
-ext path =
-    case Path.ext path of
-        "" ->
-            "(none)"
+reason : Path -> String
+reason child =
+    if Path.isAbsolute child then
+        "absolute child"
 
-        e ->
-            e
+    else
+        "not beneath uploads"
+
+
+-- A file beside the working directory, named without `..` and without `++` on
+-- a path: resolve the working directory to an absolute path, take its parent,
+-- and join the relative name beneath that parent with `Path.under`.
+besideWorkingDir : String -> Task Error Path
+besideWorkingDir name =
+    do
+        here <- Task.fromResult (Path.fromString ".")
+        cwd <- Path.absolute here
+        parent <- Task.fromResult (Path.fromString (Path.dir cwd))
+        rel <- Task.fromResult (Path.fromString name)
+        Task.fromResult (Path.under parent rel)
 
 
 boolString : Bool -> String
@@ -50,7 +61,9 @@ boolString b =
 
 main =
     do
-        Io.println (describe "uploads/report.csv")
-        Io.println (describe "uploads/../../etc/passwd")
-        Io.println (describe "/var/log/app.log")
-        Io.println (describe "notes")
+        uploads <- Task.fromResult (Path.fromString "uploads")
+        Io.println (join uploads "report.csv")
+        Io.println (join uploads "../../etc/passwd")
+        Io.println (join uploads "/var/log/app.log")
+        fixture <- besideWorkingDir "fixtures/cpf.json"
+        Io.println ("fixtures/cpf.json beside the working directory  abs=" ++ boolString (Path.isAbsolute fixture))

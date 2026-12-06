@@ -8263,6 +8263,32 @@ mod tests {
         }
     }
 
+    /// Every `JsonEnc` member's `ipe doc` page carries non-empty prose.
+    #[test]
+    #[allow(clippy::panic)] // a missing page or member, named, IS the failure
+    fn json_encode_members_carry_prose() {
+        let docs = build_kernel_module_docs().expect("the live kernel docs must build");
+        let page = "Ipe.Json.Encode";
+        let doc = docs
+            .get(page)
+            .unwrap_or_else(|| panic!("{page} must have a kernel-doc page"));
+        assert!(!doc.comment.is_empty(), "{page} has no module comment");
+        let expected: BTreeSet<&str> = [
+            "string", "int", "float", "bool", "null", "list", "object", "encode",
+        ]
+        .into_iter()
+        .collect();
+        let listed: BTreeSet<&str> = doc.values.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(listed, expected, "{page} member set drifted");
+        for value in &doc.values {
+            assert!(
+                !value.comment.is_empty(),
+                "{page}.{} has no comment",
+                value.name
+            );
+        }
+    }
+
     /// The bindings of a kernel prose source naming no registry kernel.
     fn orphan_kernel_prose(qualifier: &str, source: &str) -> Vec<String> {
         scan_doc_comments(source)

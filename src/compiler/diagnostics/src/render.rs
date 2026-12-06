@@ -1927,12 +1927,14 @@ fn parse_label(msg: &ParseError) -> Option<String> {
                     "an element of the path becomes `..` once Windows strips its trailing \
                      dots / spaces (a traversal disguise): {literal:?}"
                 ),
-                (Regime::Unix, SealRefusal::Escape { .. }) => {
-                    format!("the path escapes its root via `..` traversal: {literal:?}")
-                }
+                (Regime::Unix, SealRefusal::Escape { .. }) => format!(
+                    "the path starts above the project directory it is resolved against: \
+                     {literal:?}; name a file inside the project"
+                ),
                 (Regime::Windows, SealRefusal::Escape { .. }) => format!(
-                    "the path escapes its root via `..` traversal on Windows, where `\\` \
-                     also separates elements: {literal:?}"
+                    "the path starts above the project directory it is resolved against on \
+                     Windows, where `\\` also separates elements: {literal:?}; name a file \
+                     inside the project"
                 ),
             };
             Some(detail)
@@ -5131,8 +5133,9 @@ mod tests {
         };
         let out = plain_message(&diag, "");
         assert!(
-            out.contains("traversal") || out.contains(".."),
-            "Traversal rejection must mention traversal in plain_message output:\n{out}"
+            out.contains("starts above the project directory it is resolved against")
+                && out.contains("name a file inside the project"),
+            "a traversal rejection must name the anchor and the fix in plain_message output:\n{out}"
         );
     }
 
@@ -5148,6 +5151,7 @@ mod tests {
             ),
             ("...", ipe_path_core::SealRefusal::DisguisedParent),
         ] {
+            let escape = matches!(why, ipe_path_core::SealRefusal::Escape { .. });
             let diag = Diagnostic::Parse {
                 span: crate::span::Span::DUMMY,
                 msg: ParseError::InvalidPathLiteral {
@@ -5162,6 +5166,10 @@ mod tests {
             assert!(
                 out.contains("Windows"),
                 "a Windows-only refusal must name Windows:\n{out}"
+            );
+            assert!(
+                !escape || out.contains("name a file inside the project"),
+                "a Windows traversal rejection must name the fix:\n{out}"
             );
         }
     }

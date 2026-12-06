@@ -113,14 +113,19 @@ Checks performed
      GitHub Actions expression function (`format(`, `join(`, `toJSON(`, or
      `fromJSON(` over a literal; any letter case) instead of naming it
      literally; and a step running a `CACHE_WRITERS` action that is not held
-     to saving only on `main` (an input pinned to `MAIN_ONLY_EXPR` /
-     `OFF_MAIN_EXPR`, a caching input absent, or an `if:` conjoining
+     to saving only on `main` (an input pinned to `MAIN_ONLY_EXPR`, to
+     `VM_CACHE_OFF`, a caching input absent, or an `if:` conjoining
      `github.ref == DEFAULT_BRANCH_REF`), or a subpath of a listed repo no
      row models, so every other ref restores `main`'s caches without
      evicting them; and such a saving step, direct or through a local
      composite, in a workflow with a trigger outside `CACHE_SAVE_TRIGGERS`
      (there `github.ref` is the default branch while the run handles a pull
-     request's content). Every workflow,
+     request's content), or in a job not proven to run on a
+     `CACHE_SERVED_EVENTS` run (`pull_request`, `merge_group`): the
+     workflow's triggers and the job's `if:` and `needs:` are evaluated per
+     event (phase outputs and `github.event_name` resolved, other `changes`
+     outputs unknown), and a condition outside that grammar is refused, so
+     only the runs the cache store serves can fill it. Every workflow,
      manifest, and local action is loaded through `strict_yaml` (see that
      module), so a duplicate mapping key, a `<<` merge key, an anchor/alias,
      or an explicit tag — each legal to a plain YAML loader but resolved
@@ -470,7 +475,9 @@ skipped. Limits are listed on `check_workflow_steps`. Likewise mold is
       release.yml's side `with: ref: ${{ needs.resolve-tag.outputs.tag }}`
       and nothing else, in a job that needs `resolve-tag`); `uses:
       ./.github/actions/release-target-toolchain` with `target: ${{
-      matrix.target }}`; and a `shell: bash` step whose `env` is exactly
+      matrix.target }}` and nothing else (the action caches nothing: a
+      release-target check gains under a minute warm, CI-wide budget lost);
+      and a `shell: bash` step whose `env` is exactly
       `TARGET: ${{ matrix.target }}` and whose `run` is exactly the one
       cargo line, `cargo <verb> --release --locked --features wasi_run
       --target "$TARGET" -p ipe -p ipe-ffi-inspector` (`check` in the
@@ -751,10 +758,13 @@ TEST_WATCHER_PRODUCER_MARKER = "needs.changes.outputs.tests == 'true'"
 # pull request, a merge group, a tag) is readable by no later run of another
 # ref, and it evicts the ones `main` saved from the shared budget; every
 # other ref restores `main`'s caches and saves none. SSOT: the ref and the
-# two expressions every cache-writing step is pinned to.
+# expression every cache-writing step is pinned to.
 DEFAULT_BRANCH_REF = "refs/heads/main"
 MAIN_ONLY_EXPR = "${{ github.ref == '" + DEFAULT_BRANCH_REF + "' }}"
-OFF_MAIN_EXPR = "${{ github.ref != '" + DEFAULT_BRANCH_REF + "' }}"
+# The FreeBSD VM action's `disable-cache` on every ref: its ~1 GB image would
+# evict the merge queue's caches for jobs that run only on the schedule, a
+# release, or an `install.sh` change, so it is never cached.
+VM_CACHE_OFF = "true"
 RUST_CACHE_REPO = "Swatinem/rust-cache"
 RUST_CACHE_SAVE_IF = MAIN_ONLY_EXPR
 # mold is installed only by the local composite, which pins the release digest.
@@ -5872,7 +5882,7 @@ class CacheWriter:
     @property
     def saves(self) -> bool:
         """The row lets the step save on `main` (otherwise it saves nowhere)."""
-        return self.main_if or any(want in (MAIN_ONLY_EXPR, OFF_MAIN_EXPR) for _, want in self.inputs)
+        return self.main_if or any(want == MAIN_ONLY_EXPR for _, want in self.inputs)
 
 
 # Every remote action that can save a cache, keyed by (`owner/repo`,
@@ -5885,8 +5895,9 @@ CACHE_WRITERS: dict[tuple[str, str], CacheWriter] = {
     # Saves from every ref unless `save-if` says otherwise.
     ("swatinem/rust-cache", "*"): CacheWriter(RUST_CACHE_REPO, (("save-if", RUST_CACHE_SAVE_IF),)),
     # `disable-cache` turns off both the restore and the save of the VM
-    # image and apt cache; the action has no save-only switch.
-    ("vmactions/freebsd-vm", "*"): CacheWriter("vmactions/freebsd-vm", (("disable-cache", OFF_MAIN_EXPR),)),
+    # image and apt cache; the action has no save-only switch, so it is
+    # pinned off on every ref (`VM_CACHE_OFF`).
+    ("vmactions/freebsd-vm", "*"): CacheWriter("vmactions/freebsd-vm", (("disable-cache", VM_CACHE_OFF),)),
     # Restores, then saves in a post step on a miss.
     ("actions/cache", ""): CacheWriter("actions/cache", main_if=True),
     ("actions/cache", "save"): CacheWriter("actions/cache/save", main_if=True),
@@ -5921,6 +5932,19 @@ CACHE_FREE: frozenset[tuple[str, str]] = frozenset({
 CACHE_SAVE_TRIGGERS: frozenset[str] = frozenset(
     {"push", "pull_request", "merge_group", "schedule", "workflow_dispatch", "release"}
 )
+# The events whose runs a cache exists to speed up. The store is one LRU under
+# the 10 GB cap, so a save from a job that never runs on one of these (a
+# push-only or post-merge job, a scheduled or manual one) evicts entries the
+# pull-request and merge-queue runs read on every run. Check 6 refuses a cache
+# save in a job it cannot prove runs on one of them.
+CACHE_SERVED_EVENTS: frozenset[str] = frozenset({"pull_request", "merge_group"})
+# Job-level status functions that start a job whatever its needs concluded;
+# `success()` is the implicit default and keeps the needs in force.
+_NEEDS_BYPASS_CALLS: frozenset[str] = frozenset({"always", "failure", "cancelled"})
+_STATUS_CALLS: frozenset[str] = _NEEDS_BYPASS_CALLS | {"success"}
+# A local composite step skipped unless the caller passes `"true"`: the one
+# `if:` shape `_reaches_cache_save` evaluates against the calling step's `with:`.
+_INPUT_TRUE_IF_RE = re.compile(r"inputs\.(?P<input>[A-Za-z0-9_-]+) == 'true'\Z")
 # `owner/repo` and the subpath (empty at the root) of a remote `uses:`.
 USES_SUBPATH_RE = re.compile(r"([^/@]+/[^/@]+)(?:/([^@]*))?(?:@|$)")
 
@@ -5978,9 +6002,8 @@ def _refuse_cache_save(st: Step, loc: str, errors: list[str]) -> None:
         got = w.get(key) if isinstance(w, dict) else None
         if got != want:
             must = "absent" if want is None else f"exactly {want!r}"
-            errors.append(
-                f"{loc} uses {row.name} with {key} {got!r} — it must be {must}, so only main writes the cache; refused"
-            )
+            goal = "no ref writes the cache" if want == VM_CACHE_OFF else "only main writes the cache"
+            errors.append(f"{loc} uses {row.name} with {key} {got!r} — it must be {must}, so {goal}; refused")
     why = _main_conjunct(st.raw.get("if")) if row.main_if else None
     if why is not None:
         errors.append(f"{loc} uses {row.name}, which saves a cache, but its {why}, so only main writes the cache; refused")
@@ -5989,14 +6012,158 @@ def _refuse_cache_save(st: Step, loc: str, errors: list[str]) -> None:
 def _reaches_cache_save(st: Step, actions: LocalActions, depth: int = 0) -> bool:
     """`st` runs a `CACHE_WRITERS` action that saves on `main`, itself or
     through the local composites it reaches (a chain past
-    `LOCAL_ACTION_DEPTH_LIMIT` is refused on its own)."""
+    `LOCAL_ACTION_DEPTH_LIMIT` is refused on its own). A composite step whose
+    `if:` is exactly `inputs.<name> == 'true'` is skipped only when `st`
+    passes `<name>` as a string other than `"true"`; any other `if:` is
+    assumed to run."""
     row = cache_writer(st.uses)
     if isinstance(row, CacheWriter) and row.saves:
         return True
     local = actions.lookup(st.uses)
     if local is None or depth >= LOCAL_ACTION_DEPTH_LIMIT:
         return False
-    return any(_reaches_cache_save(s, actions, depth + 1) for s in local.steps)
+    with_ = st.raw.get("with")
+    return any(
+        _reaches_cache_save(s, actions, depth + 1) for s in local.steps if not _skipped_by_caller(s, with_)
+    )
+
+
+def _skipped_by_caller(inner: Step, with_: object) -> bool:
+    """The composite step `inner` never runs under the caller's `with_`."""
+    cond = inner.raw.get("if")
+    m = _INPUT_TRUE_IF_RE.match(cond) if isinstance(cond, str) else None
+    if m is None or not isinstance(with_, dict):
+        return False
+    passed = with_.get(m["input"])
+    return isinstance(passed, str) and passed != "true"
+
+
+def _kleene_not(v: bool | None) -> bool | None:
+    return None if v is None else not v
+
+
+def _kleene(op: str, left: bool | None, right: bool | None) -> bool | None:
+    """`&&` / `||` over true, false and unknown (None)."""
+    absorbing = op == "||"
+    if left is absorbing or right is absorbing:
+        return absorbing
+    if left is None or right is None:
+        return None
+    return not absorbing
+
+
+def _calls(e: gha_expr.Expr) -> set[str]:
+    """The case-folded names of every function `e` calls, at any depth."""
+    if isinstance(e, gha_expr.Call):
+        return {e.name.casefold()}.union(*(_calls(a) for a in e.args))
+    if isinstance(e, gha_expr.Unary):
+        return _calls(e.operand)
+    if isinstance(e, gha_expr.Binary):
+        return _calls(e.left) | _calls(e.right)
+    return set()
+
+
+def _job_if_holds(e: gha_expr.Expr, event: str, wf: Workflow) -> bool | None:
+    """Whether the job `if:` expression `e` holds on an `event` run: True,
+    False, or None when it depends on what the run's changes are. Resolved:
+    `github.event_name`, a phase output of the `changes` job (only while that
+    output is exactly its `PHASE_OUTPUTS` text), boolean literals, `!`, `&&`,
+    `||` and the status functions (`always()` holds; the others are unknown).
+    Unknown: a declared non-phase `changes` output compared to a string.
+    Anything else raises `_Unevaluable`, so the save is refused."""
+    if isinstance(e, gha_expr.Literal) and isinstance(e.value, bool):
+        return e.value
+    if isinstance(e, gha_expr.Call) and not e.args and e.name.casefold() in _STATUS_CALLS:
+        return True if e.name.casefold() == "always" else None
+    if isinstance(e, gha_expr.Unary) and e.op == "!":
+        return _kleene_not(_job_if_holds(e.operand, event, wf))
+    if isinstance(e, gha_expr.Binary) and e.op in ("&&", "||"):
+        return _kleene(e.op, _job_if_holds(e.left, event, wf), _job_if_holds(e.right, event, wf))
+    if (
+        isinstance(e, gha_expr.Binary)
+        and e.op in ("==", "!=")
+        and isinstance(e.left, gha_expr.ContextRef)
+        and isinstance(e.right, gha_expr.Literal)
+        and e.right.is_string
+        and all(isinstance(s, gha_expr.Prop) for s in e.left.path)
+    ):
+        path = (e.left.ctx.casefold(), *(s.name.casefold() for s in e.left.path))  # type: ignore[union-attr]
+        value = _job_context_value(path, event, wf)
+        if value is None:
+            return None
+        return (value.casefold() == str(e.right.value).casefold()) == (e.op == "==")
+    raise _Unevaluable(f"`{_render(e)}` is outside what this check evaluates")
+
+
+def _job_context_value(path: tuple[str, ...], event: str, wf: Workflow) -> str | None:
+    """The value a job `if:` reads at `path` on an `event` run, or None when
+    it depends on the run's changes; raises `_Unevaluable` otherwise."""
+    if path == ("github", "event_name"):
+        return event
+    if len(path) == 4 and path[:3] == ("needs", CLASSIFIER_JOB, "outputs"):
+        changes = wf.job(CLASSIFIER_JOB)
+        outputs = changes.raw.get("outputs") if changes is not None else None
+        declared = outputs.get(path[3]) if isinstance(outputs, dict) else None
+        if declared is None:
+            raise _Unevaluable(f"reads `changes` output {path[3]!r}, which the workflow's `changes` job does not declare")
+        if path[3] not in PHASE_EXCLUDES:
+            return None
+        if declared != PHASE_OUTPUTS[path[3]]:
+            raise _Unevaluable(f"reads phase output {path[3]!r}, whose `changes` text is not {PHASE_OUTPUTS[path[3]]!r}")
+        return "false" if event in PHASE_EXCLUDES[path[3]] else "true"
+    raise _Unevaluable(f"reads `{'.'.join(path)}`, which this check does not resolve")
+
+
+def _job_may_run(wf: Workflow, job: WorkflowJob, event: str, seen: tuple[str, ...] = ()) -> bool:
+    """Whether `job` can start on an `event` run of `wf`: its `if:` may hold
+    and, unless that `if:` calls a status function that ignores the needs,
+    every job it needs may run too (a skipped need skips it). Raises
+    `_Unevaluable` when that cannot be decided."""
+    if job.job_id in seen:
+        raise _Unevaluable(f"`needs:` cycles through {job.job_id!r}")
+    raw = job.raw.get("if")
+    bypass = False
+    if isinstance(raw, bool):
+        if not raw:
+            return False
+    elif raw is not None:
+        e = _one_condition(raw)
+        if isinstance(e, str):
+            raise _Unevaluable(f"job {job.job_id!r} `if:` {e}")
+        try:
+            holds = _job_if_holds(e, event, wf)
+        except _Unevaluable as exc:
+            raise _Unevaluable(f"job {job.job_id!r} `if:` {raw!r}: {exc}") from None
+        if holds is False:
+            return False
+        bypass = bool(_calls(e) & _NEEDS_BYPASS_CALLS)
+    if bypass:
+        return True
+    for need in job.needs:
+        dep = wf.job(need)
+        if dep is None:
+            raise _Unevaluable(f"job {job.job_id!r} needs {need!r}, which the workflow does not define")
+        if not _job_may_run(wf, dep, event, (*seen, job.job_id)):
+            return False
+    return True
+
+
+def _off_cache_path(wf: Workflow, job: WorkflowJob, triggers: set[str] | None) -> str | None:
+    """Why a cache save in `job` would not serve a `CACHE_SERVED_EVENTS` run,
+    or None when the job provably may run on one. Fails closed: an
+    unrecognised `on:` or a job condition this check cannot evaluate is a
+    reason."""
+    if triggers is None:
+        return "the workflow's `on:` is unrecognised"
+    served = sorted(triggers & CACHE_SERVED_EVENTS)
+    if not served:
+        return f"the workflow runs only on {', '.join(sorted(triggers))}"
+    try:
+        if any(_job_may_run(wf, job, event) for event in served):
+            return None
+    except _Unevaluable as exc:
+        return f"whether the job runs on {' or '.join(served)} cannot be decided ({exc})"
+    return f"the job runs on neither {' nor '.join(served)} (its `if:` or a job it needs excludes them)"
 
 
 def _audit_step(st: Step, loc: str, policy: StepPolicy, errors: list[str]) -> None:
@@ -6180,7 +6347,7 @@ TOOL_INVOCATIONS: dict[str, dict[Argv, ToolRole]] = {
     "ci_health_surface.py": {(): _V},
     "deterministic_checks_output.py": {(): _O},
     "cache_prune.py": {(): _O},
-    "cache_budget.py": {(): _V},
+    "cache_budget.py": {(): _V, ("--prune",): _O},
 }
 # Maintainer-only invocations, each a tool and its leading flag (the words
 # after it are the maintainer's operands): each rewrites a committed file or
@@ -7362,11 +7529,20 @@ def check_workflow_steps(wfs: WorkflowSet, errors: list[str]) -> LocalActions:
                 action = actions.resolve(st.uses, stloc)
                 if action is not None:
                     actions.close(action, stloc)
-                if foreign and _reaches_cache_save(st, actions):
+                if not _reaches_cache_save(st, actions):
+                    continue
+                if foreign:
                     errors.append(
                         f"{stloc} saves a cache on `main`, but the workflow also runs on {foreign}, where "
                         "`github.ref` is the default branch while the run handles content no push to it made, "
                         "so the save writes the cache `main` and release runs restore; refused"
+                    )
+                off_path = _off_cache_path(wf, job, triggers)
+                if off_path is not None:
+                    errors.append(
+                        f"{stloc} saves a cache off the pull-request and merge-queue path: {off_path}; "
+                        "its entry evicts the caches those runs read on every run (one LRU store under "
+                        "the 10 GB cap); refused"
                     )
             _check_tool_job(wf, job, steps, jloc, root, errors)
 
@@ -8072,7 +8248,7 @@ MANUAL_RELEASE_FREEBSD_JOB = "release-targets-freebsd"
 _LINUX_RUNNER_PREFIX = "ubuntu-"
 _TOOLCHAIN_ACTION = "./.github/actions/rust-toolchain-pinned"
 # The one step both native jobs run between their checkout and their cargo
-# command: the toolchain, the dependency cache and the musl tools.
+# command: the toolchain and the musl tools.
 RELEASE_TARGET_ACTION = "./.github/actions/release-target-toolchain"
 # The one action every CI apt package install runs (check 27).
 APT_INSTALL_ACTION = "./.github/actions/apt-install"
@@ -8098,10 +8274,9 @@ _RELEASE_TARGET_SHELL = "bash"
 # 40-hex commit, case included): a case variant is another spelling no pin
 # names, so it is refused rather than read.
 _VM_ACTION_RE = re.compile(r"vmactions/freebsd-vm@[0-9a-f]{40}")
-_RUST_CACHE_PIN_RE = re.compile(r"Swatinem/rust-cache@[0-9a-f]{40}")
 _DTOLNAY_PIN_RE = re.compile(r"dtolnay/rust-toolchain@[0-9a-f]{40}")
 # The FreeBSD VM step's inputs but `run`.
-_VM_PRELUDE = {"disable-cache": OFF_MAIN_EXPR, "prepare": "pkg install -y rust"}
+_VM_PRELUDE = {"disable-cache": VM_CACHE_OFF, "prepare": "pkg install -y rust"}
 # A matrix `os` or `target`: a runner label or a target triple, nothing a
 # shell or an expression can read as syntax.
 _MATRIX_WORD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -8352,7 +8527,7 @@ _APT_INSTALL_RUN = (
 
 
 class _Pin:
-    """A `uses:` value matched by an exact pattern, not by equality."""
+    """A `uses:` or `with:` value matched by an exact pattern, not by equality."""
 
     def __init__(self, pattern: re.Pattern[str]) -> None:
         self.pattern = pattern
@@ -8608,8 +8783,8 @@ def _check_native_job(side: _Side, job: dict, where: str, errors: list[str]) -> 
     pins = _native_pins(side)
     whys = (
         "a release-target job's first step is its one checkout, of the tag on release.yml's side",
-        f"the second step is exactly `uses: {RELEASE_TARGET_ACTION}` with `target: {_MATRIX_TARGET}`, so "
-        "nothing runs between the checkout and the shared step",
+        f"the second step is exactly `uses: {RELEASE_TARGET_ACTION}` with `target: {_MATRIX_TARGET}`, "
+        "so nothing runs between the checkout and the shared step",
         "the third step runs exactly the job's one cargo line under bash, so nothing runs between the shared "
         "step and the cargo command",
     )
@@ -8695,7 +8870,6 @@ _LOCAL_ACTION_PINS: dict[str, tuple[dict, list[dict]]] = {
         {"target": {"required": True}},
         [
             {"uses": _TOOLCHAIN_ACTION, "with": {"targets": "${{ inputs.target }}"}},
-            {"uses": _Pin(_RUST_CACHE_PIN_RE), "with": {"save-if": RUST_CACHE_SAVE_IF}},
             {"if": "contains(inputs.target, 'musl')", "uses": APT_INSTALL_ACTION, "with": {"packages": "musl-tools"}},
         ],
     ),

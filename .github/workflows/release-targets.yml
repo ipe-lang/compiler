@@ -6,7 +6,8 @@
 # ci.yml's merge-queue `release-targets-run`. ci/verify-manifest.py check 23
 # holds the two workflows' legs, together, equal to release.yml's, each target
 # in exactly one of them, and pins every job's checkout, shared toolchain step
-# and cargo line, nothing between them. `cargo check` does not link.
+# and cargo line, nothing between them. `cargo check` does not link. Neither
+# job caches: a run a day would only evict the merge queue's caches.
 name: Release targets
 
 on:
@@ -56,8 +57,8 @@ jobs:
       - name: Check in FreeBSD VM
         uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
         with:
-          # The VM image and apt cache are saved only on `main`; off it the action
-          # neither saves nor restores (verify-manifest check 6).
-          disable-cache: ${{ github.ref != 'refs/heads/main' }}
+          # The VM image and apt cache are never cached: the ~1 GB image would
+          # evict the merge queue's caches (verify-manifest check 6).
+          disable-cache: "true"
           prepare: pkg install -y rust
           run: cargo check --release --locked --features wasi_run -p ipe -p ipe-ffi-inspector
