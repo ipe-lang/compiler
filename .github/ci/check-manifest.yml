@@ -662,6 +662,15 @@ checks:
       has no bypass actor; a token that cannot see `bypass_actors` fails the
       read instead of passing it.
 
+  # ── Cache budget — nightly-gate ────────────────────────────────────────────
+  - context: cache-budget
+    disposition: nightly-gate
+    producer: ci.yml
+    guards: >-
+      Efficiency — the repository's Actions cache store stays under its 10 GB
+      cap with one live key family per rust-cache job, so a cache hit is
+      reproducible and never evicted by our own unbudgeted growth.
+
   # ── Cross-platform jail proofs — nightly-gate (Security §1) ───────────────
   # The post-merge jail proofs (the linux-x64 Tier-2 proof is a tests-phase job
   # `e2e-all` aggregates). macOS/Windows/FreeBSD Tier-2 jails need real-OS substrate a

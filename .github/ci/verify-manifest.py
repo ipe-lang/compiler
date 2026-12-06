@@ -6170,6 +6170,7 @@ TOOL_INVOCATIONS: dict[str, dict[Argv, ToolRole]] = {
     "test_check_required_set.py": _SELF_TEST,
     "test_ipe_fmt_check.py": _SELF_TEST,
     "test_cache_prune.py": _SELF_TEST,
+    "test_cache_budget.py": _SELF_TEST,
     "test_supply_chain_scope.py": _SELF_TEST,
     "supply_chain_scope.py": {(): _V},
     "rerun_policy.py": {("--lint",): _V, ("--decide",): _O, ("--proven-test-red",): _O},
@@ -6179,6 +6180,7 @@ TOOL_INVOCATIONS: dict[str, dict[Argv, ToolRole]] = {
     "ci_health_surface.py": {(): _V},
     "deterministic_checks_output.py": {(): _O},
     "cache_prune.py": {(): _O},
+    "cache_budget.py": {(): _V},
 }
 # Maintainer-only invocations, each a tool and its leading flag (the words
 # after it are the maintainer's operands): each rewrites a committed file or
@@ -8148,6 +8150,20 @@ _TOOLCHAIN_CHANNEL_RUN = (
     'echo "Pinned toolchain channel: ${channel}"',
     'echo "channel=${channel}" >> "$GITHUB_OUTPUT"',
 )
+# `rust-toolchain-pinned`'s last step: every rustup-installed toolchain but
+# the one just pinned, so `Swatinem/rust-cache` hashes exactly one `rustc -vV`.
+_REMOVE_STRAY_TOOLCHAINS_RUN = (
+    "set -euo pipefail",
+    'pinned="$PINNED_CHANNEL"',
+    "while IFS= read -r installed; do",
+    '  [[ -z "$installed" ]] && continue',
+    '  case "$installed" in',
+    '    "$pinned"|"${pinned}-"*) continue ;;',
+    "  esac",
+    '  echo "Removing stray pre-installed toolchain: ${installed}"',
+    '  rustup toolchain uninstall "$installed"',
+    "done < <(rustup toolchain list | awk '{print $1}')",
+)
 # The body of `APT_INSTALL_ACTION`, which `RELEASE_TARGET_ACTION` runs on a
 # musl target: its `run` text line for line.
 _APT_INSTALL_RUN = (
@@ -8714,6 +8730,11 @@ _LOCAL_ACTION_PINS: dict[str, tuple[dict, list[dict]]] = {
                 },
             },
             {"shell": _RELEASE_TARGET_SHELL, "run": _Lines(("rustc --version",))},
+            {
+                "shell": _RELEASE_TARGET_SHELL,
+                "env": {"PINNED_CHANNEL": "${{ steps.channel.outputs.channel }}"},
+                "run": _Lines(_REMOVE_STRAY_TOOLCHAINS_RUN),
+            },
         ],
     ),
 }
