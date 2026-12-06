@@ -4561,6 +4561,67 @@ impl ExampleTier {
     }
 }
 
+/// The environment variable naming the one slice of the doc-example gate this
+/// process judges; unset, the gate judges every block. CI's
+/// `doc-examples-run` matrix sets it to its `shard`, so its jobs partition the
+/// blocks by construction.
+const EXAMPLE_SHARD_VAR: &str = "IPE_DOC_EXAMPLES_SHARD";
+
+/// Every spelling [`EXAMPLE_SHARD_VAR`] admits, in slice order. Their count
+/// is the slice count, and the `doc-examples-run` matrix lists exactly these.
+const EXAMPLE_SHARD_SPELLINGS: [&str; 6] = ["1", "2", "3", "4", "5", "6"];
+
+/// Which blocks of the doc-example gate one process judges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExampleShard {
+    /// Every block.
+    Whole,
+    /// The blocks whose ordinal within their class is this position of
+    /// [`EXAMPLE_SHARD_SPELLINGS`] modulo its length.
+    Slice(usize),
+}
+
+impl ExampleShard {
+    /// The slice the raw [`EXAMPLE_SHARD_VAR`] value names; unset is
+    /// [`ExampleShard::Whole`].
+    ///
+    /// # Errors
+    /// [`CliError::EnvSwitchNotRecognised`] for a set value outside
+    /// [`EXAMPLE_SHARD_SPELLINGS`], the empty and the non-UTF-8 value
+    /// included: a malformed slice never falls back to judging every block or
+    /// none.
+    fn parse(raw: Option<&std::ffi::OsStr>) -> Result<Self, CliError> {
+        let Some(raw) = raw else {
+            return Ok(Self::Whole);
+        };
+        EXAMPLE_SHARD_SPELLINGS
+            .iter()
+            .position(|spelling| raw == std::ffi::OsStr::new(spelling))
+            .map(Self::Slice)
+            .ok_or_else(|| CliError::EnvSwitchNotRecognised {
+                var: EXAMPLE_SHARD_VAR,
+                got: crate::style::TerminalSafe::sanitize(&raw.to_string_lossy()),
+                admitted: EXAMPLE_SHARD_SPELLINGS.to_vec(),
+            })
+    }
+
+    /// Whether the block with `ordinal` within its class is this slice's.
+    fn owns(self, ordinal: usize) -> bool {
+        match self {
+            Self::Whole => true,
+            Self::Slice(index) => ordinal.checked_rem(EXAMPLE_SHARD_SPELLINGS.len()) == Some(index),
+        }
+    }
+
+    /// The slice's spelling, for the summary line; `None` for every block.
+    fn spelling(self) -> Option<&'static str> {
+        match self {
+            Self::Whole => None,
+            Self::Slice(index) => EXAMPLE_SHARD_SPELLINGS.get(index).copied(),
+        }
+    }
+}
+
 /// What a compiled doc-comment block asks of the type-checker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ExampleExpect {
@@ -4584,6 +4645,21 @@ enum ExampleVerdict {
     },
     /// The block can meet no verdict as written; the text says why.
     Mismatch(String),
+}
+
+impl ExampleVerdict {
+    /// Whether the run tier builds and runs the block: an accepted block
+    /// with `-->` claims.
+    const fn is_runnable(&self) -> bool {
+        matches!(
+            self,
+            Self::Compile {
+                expect: ExampleExpect::Accepted,
+                expected_results,
+                ..
+            } if !expected_results.is_empty()
+        )
+    }
 }
 
 /// One code block a stdlib doc page serves, awaiting its verdict.
@@ -5205,6 +5281,9 @@ fn run_example(root: &crate::project_root::ProjectRoot, label: &str) -> Option<S
 struct ExampleRun {
     /// Blocks judged.
     total: usize,
+    /// The key of every block another slice of the gate judges: a ledger
+    /// line naming one is that slice's to reconcile.
+    elsewhere: BTreeSet<String>,
     /// Whether the run tier ran (`IPE_E2E=1`).
     ran: bool,
     /// `(key, why)` for each block that missed its compile verdict.
@@ -5293,17 +5372,23 @@ fn judge_example_compile(
     })
 }
 
-/// Judge every code block every stdlib doc page serves; with `IPE_E2E=1` the
-/// run tier runs too.
-fn run_stdlib_examples() -> Result<ExampleRun, CliError> {
+/// Judge every code block of `shard` every stdlib doc page serves; with
+/// `IPE_E2E=1` the run tier runs too.
+fn run_stdlib_examples(shard: ExampleShard) -> Result<ExampleRun, CliError> {
     let mut run = ExampleRun {
         total: 0,
+        elsewhere: BTreeSet::new(),
         ran: ipe_env::var_os("IPE_E2E").is_some_and(|v| v == "1"),
         failures: Vec::new(),
         run_failures: Vec::new(),
     };
+    let mut deal = ExampleDeal::default();
     for (module_name, src) in stdlib_example_sources() {
         for example in doc_examples(module_name, src) {
+            if !shard.owns(deal.ordinal(&example.verdict)) {
+                run.elsewhere.insert(example.key);
+                continue;
+            }
             run.total += 1;
             let miss = match &example.verdict {
                 ExampleVerdict::Mismatch(why) => Some((ExampleTier::Compile, why.clone())),
@@ -5333,6 +5418,31 @@ fn run_stdlib_examples() -> Result<ExampleRun, CliError> {
         }
     }
     Ok(run)
+}
+
+/// Deals blocks to slices round-robin, the runnable blocks (the costly ones)
+/// and the rest each counted on their own, so every slice gets an even share
+/// of the run tier.
+#[derive(Default)]
+struct ExampleDeal {
+    /// Runnable blocks dealt so far.
+    runnable: usize,
+    /// Other blocks dealt so far.
+    other: usize,
+}
+
+impl ExampleDeal {
+    /// The ordinal of the next block with `verdict` within its class.
+    const fn ordinal(&mut self, verdict: &ExampleVerdict) -> usize {
+        let seen = if verdict.is_runnable() {
+            &mut self.runnable
+        } else {
+            &mut self.other
+        };
+        let ordinal = *seen;
+        *seen = seen.saturating_add(1);
+        ordinal
+    }
 }
 
 /// The ledger's `Module:line` keys, comments and blank lines dropped.
@@ -5372,16 +5482,21 @@ fn reconcile_rot(
 /// Every reason `run` disagrees with the ledgers. The run ledger is judged
 /// only when the run tier ran: a run that never built a program proves no
 /// listed block now passes.
+///
+/// A ledger line naming a block another slice judges is that slice's; every
+/// other line, one naming no block included, is this run's.
 fn ledger_problems(run: &ExampleRun, compile_rot: &str, run_rot: &str) -> Vec<String> {
-    let mut problems = reconcile_rot(
-        &run.failures,
-        &rot_ledger(compile_rot),
-        ExampleTier::Compile,
-    );
+    let ours = |text| -> BTreeSet<&str> {
+        rot_ledger(text)
+            .into_iter()
+            .filter(|key| !run.elsewhere.contains(*key))
+            .collect()
+    };
+    let mut problems = reconcile_rot(&run.failures, &ours(compile_rot), ExampleTier::Compile);
     if run.ran {
         problems.extend(reconcile_rot(
             &run.run_failures,
-            &rot_ledger(run_rot),
+            &ours(run_rot),
             ExampleTier::Run,
         ));
     }
@@ -5401,7 +5516,8 @@ fn ledger_problems(run: &ExampleRun, compile_rot: &str, run_rot: &str) -> Vec<St
 /// # Errors
 /// [`CliError::DocExamplesFailed`] when the run disagrees with a ledger.
 fn check_examples() -> Result<(), CliError> {
-    let run = run_stdlib_examples()?;
+    let shard = ExampleShard::parse(ipe_env::var_os(EXAMPLE_SHARD_VAR).as_deref())?;
+    let run = run_stdlib_examples(shard)?;
     let problems = ledger_problems(&run, DOC_EXAMPLES_ROT, DOC_EXAMPLES_RUN_ROT);
     let compile_rot = rot_ledger(DOC_EXAMPLES_ROT);
     let run_rot = rot_ledger(DOC_EXAMPLES_RUN_ROT);
@@ -5422,7 +5538,11 @@ fn check_examples() -> Result<(), CliError> {
         .line(
             crate::screen::Tone::Text,
             &format!(
-                "doc-example gate: {} of {} block(s) meet their verdict, {known} known to fail",
+                "doc-example gate{}: {} of {} block(s) meet their verdict, {known} known to fail",
+                shard.spelling().map_or_else(String::new, |n| format!(
+                    " (slice {n} of {})",
+                    EXAMPLE_SHARD_SPELLINGS.len()
+                )),
                 run.total.saturating_sub(missed),
                 run.total
             ),
@@ -10010,6 +10130,7 @@ serve app
     fn the_run_ledger_is_judged_only_when_the_run_tier_ran() {
         let mut run = ExampleRun {
             total: 2,
+            elsewhere: BTreeSet::new(),
             ran: true,
             failures: vec![],
             run_failures: vec![("Ipe.A:3".to_owned(), "exited non-zero".to_owned())],
@@ -10035,6 +10156,126 @@ serve app
         );
         run.ran = false;
         assert!(ledger_problems(&run, compile_rot, "Ipe.A:3\n").is_empty());
+    }
+
+    /// A set shard variable outside its spellings is refused, never read as
+    /// every block or none; unset is every block.
+    #[test]
+    fn a_malformed_example_shard_is_refused() {
+        use std::ffi::OsStr;
+        assert_eq!(ExampleShard::parse(None).ok(), Some(ExampleShard::Whole));
+        assert_eq!(
+            ExampleShard::parse(Some(OsStr::new("1"))).ok(),
+            Some(ExampleShard::Slice(0))
+        );
+        assert_eq!(
+            ExampleShard::parse(Some(OsStr::new("6"))).ok(),
+            Some(ExampleShard::Slice(5))
+        );
+        for raw in ["", "0", "7", "01", " 1", "1/6", "-1", "one"] {
+            assert!(
+                matches!(
+                    ExampleShard::parse(Some(OsStr::new(raw))),
+                    Err(CliError::EnvSwitchNotRecognised {
+                        var: EXAMPLE_SHARD_VAR,
+                        ..
+                    })
+                ),
+                "{raw:?} must be refused"
+            );
+        }
+    }
+
+    /// The slices partition the stdlib's blocks: each block is judged by
+    /// exactly one slice, and the runnable blocks are dealt evenly.
+    #[test]
+    fn the_example_slices_partition_every_block() -> Result<(), String> {
+        let blocks: Vec<DocExample> = stdlib_example_sources()
+            .into_iter()
+            .flat_map(|(module, src)| doc_examples(module, src))
+            .collect();
+        let slices: Vec<ExampleShard> = (0..EXAMPLE_SHARD_SPELLINGS.len())
+            .map(ExampleShard::Slice)
+            .collect();
+        let mut runnable_per_slice = vec![0usize; slices.len()];
+        let mut deal = ExampleDeal::default();
+        for block in &blocks {
+            let ordinal = deal.ordinal(&block.verdict);
+            if !ExampleShard::Whole.owns(ordinal) {
+                return Err(format!("{} is outside the whole gate", block.key));
+            }
+            let owners: Vec<usize> = (0..slices.len())
+                .filter(|&i| slices.get(i).is_some_and(|slice| slice.owns(ordinal)))
+                .collect();
+            let [owner] = owners.as_slice() else {
+                return Err(format!("{} is judged by slices {owners:?}", block.key));
+            };
+            if block.verdict.is_runnable() {
+                let count = runnable_per_slice
+                    .get_mut(*owner)
+                    .ok_or("a slice index is out of range")?;
+                *count += 1;
+            }
+        }
+        let most = runnable_per_slice.iter().max().copied().unwrap_or_default();
+        let least = runnable_per_slice.iter().min().copied().unwrap_or_default();
+        if most.saturating_sub(least) > 1 {
+            return Err(format!("uneven run-tier deal {runnable_per_slice:?}"));
+        }
+        Ok(())
+    }
+
+    /// A slice reconciles only its own ledger lines: a line naming a block
+    /// another slice judges is not reported, while a failure, and a line
+    /// naming no block at all, still are.
+    #[test]
+    fn a_slice_judges_only_its_own_ledger_lines() {
+        let run = ExampleRun {
+            total: 1,
+            elsewhere: BTreeSet::from(["Ipe.B:4".to_owned()]),
+            ran: true,
+            failures: vec![],
+            run_failures: vec![("Ipe.C:5".to_owned(), "exited non-zero".to_owned())],
+        };
+        assert!(ledger_problems(&run, "Ipe.B:4\n", "Ipe.B:4\nIpe.C:5\n").is_empty());
+        assert_eq!(
+            ledger_problems(&run, "", "Ipe.Gone:9\nIpe.C:5\n"),
+            vec!["Ipe.Gone:9: no longer fails; remove it from doc_examples_run_rot.txt".to_owned()],
+            "a line naming no block is every slice's"
+        );
+        assert_eq!(
+            ledger_problems(&run, "", "Ipe.B:4\n"),
+            vec!["Ipe.C:5: exited non-zero".to_owned()],
+            "another slice's line never excuses this slice's failure"
+        );
+    }
+
+    /// The `doc-examples-run` CI matrix lists exactly
+    /// [`EXAMPLE_SHARD_SPELLINGS`], so every slice runs and no job is refused.
+    #[test]
+    fn the_ci_matrix_runs_every_example_slice() -> Result<(), String> {
+        let workflow = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/ci.yml");
+        let text = std::fs::read_to_string(&workflow).map_err(|e| e.to_string())?;
+        let job = text
+            .split("\n  doc-examples-run:\n")
+            .nth(1)
+            .ok_or("ci.yml has no doc-examples-run job")?;
+        let job = job.split("\n  # ").next().unwrap_or(job);
+        let shards: Vec<&str> = job
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("shard: ["))
+            .filter_map(|l| l.strip_suffix(']'))
+            .flat_map(|l| l.split(", "))
+            .collect();
+        if shards != EXAMPLE_SHARD_SPELLINGS {
+            return Err(format!(
+                "doc-examples-run matrix {shards:?}, expected {EXAMPLE_SHARD_SPELLINGS:?}"
+            ));
+        }
+        if !job.contains("IPE_DOC_EXAMPLES_SHARD: ${{ matrix.shard }}") {
+            return Err("doc-examples-run does not hand its shard to the gate".to_owned());
+        }
+        Ok(())
     }
 
     /// Every key of `ledger` names a stdlib module and a source line, once.
@@ -10096,7 +10337,8 @@ serve app
     #[test]
     #[ignore = "writes doc_examples_rot.txt; run by hand after a stdlib doc edit"]
     fn dump_doc_examples_rot() -> Result<(), &'static str> {
-        let run = run_stdlib_examples().map_err(|_| "a doc example could not be judged")?;
+        let run = run_stdlib_examples(ExampleShard::Whole)
+            .map_err(|_| "a doc example could not be judged")?;
         dump_ledger(
             DOC_EXAMPLES_ROT,
             &run.failures,
@@ -10110,7 +10352,8 @@ serve app
     #[test]
     #[ignore = "writes doc_examples_run_rot.txt; run by hand with IPE_E2E=1"]
     fn dump_doc_examples_run_rot() -> Result<(), &'static str> {
-        let run = run_stdlib_examples().map_err(|_| "a doc example could not be judged")?;
+        let run = run_stdlib_examples(ExampleShard::Whole)
+            .map_err(|_| "a doc example could not be judged")?;
         if !run.ran {
             return Err("the run tier needs IPE_E2E=1");
         }

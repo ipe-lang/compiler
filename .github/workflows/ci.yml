@@ -449,15 +449,21 @@ jobs:
   # (`-->`) stdlib example is built and run to a clean exit, so an example the
   # type checker accepts but whose emitted Rust `cargo` refuses (the SEAL)
   # reddens a check. One cargo build per example makes it heavy: tests phase
-  # (the merge queue), reporting through `e2e-all` and sharing one warm oracle
-  # target across examples, while `doc-examples` keeps the per-PR type-check
-  # tier.
+  # (the merge queue), reporting through `e2e-all`, while `doc-examples` keeps
+  # the per-PR type-check tier. Each shard judges the blocks
+  # IPE_DOC_EXAMPLES_SHARD deals it (round-robin over the runnable blocks,
+  # `EXAMPLE_SHARD_SPELLINGS` in src/ipe-cli/src/doc.rs, which a test pins to
+  # this matrix) and shares one warm oracle target across them.
   doc-examples-run:
-    name: doc-string example run (IPE_E2E)
+    name: doc-string example run (IPE_E2E, shard ${{ matrix.shard }})
     runs-on: ubuntu-latest
     needs: [changes, build-tools]
     if: needs.changes.outputs.tests == 'true' && needs.changes.outputs.code == 'true'
-    timeout-minutes: 150
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
     env:
       RUSTFLAGS: -C link-arg=-fuse-ld=mold
       IPE_RUNTIME_DIR: ${{ github.workspace }}/src/runtime/rust/src
@@ -474,6 +480,7 @@ jobs:
       - name: Build and run every annotated doc-string example
         env:
           IPE_E2E: "1"
+          IPE_DOC_EXAMPLES_SHARD: ${{ matrix.shard }}
           IPE_BIN: ${{ runner.temp }}/ipe-release/ipe
           IPE_ORACLE_SHARED_TARGET: ${{ github.workspace }}/.cache/oracle-shared-target
         run: bash tools/scripts/check-doc-examples.sh

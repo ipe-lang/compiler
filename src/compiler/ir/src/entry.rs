@@ -37,19 +37,6 @@ impl EntryRun {
             _ => None,
         }
     }
-
-    /// Whether some module of `program` names an entry function whose run form
-    /// is `self`.
-    #[must_use]
-    pub fn is_entry_of(self, program: &Program) -> bool {
-        program.modules.iter().any(|m| {
-            m.entry.is_some_and(|eid| {
-                m.funcs
-                    .iter()
-                    .any(|f| f.id == eid && Self::of(&f.ret) == Some(self))
-            })
-        })
-    }
 }
 
 /// The program's one entry: the function the emitted `fn main` runs, and how.
