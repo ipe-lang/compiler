@@ -1,0 +1,52 @@
+module Main exposing (main)
+
+import Ipe.Bytes as Bytes exposing (Bytes)
+import Ipe.Io as Io
+import Ipe.List as List
+import Ipe.Maybe exposing (Maybe(..))
+import Ipe.String as String
+
+-- `Bytes.toBase32` encodes upper-case and unpadded (RFC 4648 §6);
+-- `Bytes.fromBase32` decodes either case, unpadded or canonically padded, and
+-- refuses every other spelling: a symbol outside the alphabet, whitespace, a
+-- misplaced or miscounted `=`, a final group of 1, 3 or 6 symbols, and
+-- non-zero trailing bits.
+
+
+shownDecode : String -> String
+shownDecode text =
+    case Bytes.fromBase32 text of
+        Just bytes ->
+            Bytes.toHex bytes
+
+        Nothing ->
+            "refused"
+
+
+main =
+    let
+        vectors =
+            [ "", "f", "fo", "foo", "foob", "fooba", "foobar" ]
+
+        encoded =
+            List.map (\plain -> Bytes.toBase32 (Bytes.fromString plain)) vectors
+    in
+    Io.println
+        (String.join " "
+            (encoded
+                ++ [ Bytes.toBase32 (Bytes.fromString "12345678901234567890")
+                   , shownDecode "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+                   , shownDecode "MZXW6YTBOI======"
+                   , shownDecode "mzxw6ytboi"
+                   , shownDecode "MZXW6YQ="
+                   , shownDecode "MZ"
+                   , shownDecode "MZX"
+                   , shownDecode "MY====="
+                   , shownDecode "MY=Y"
+                   , shownDecode "MY "
+                   , shownDecode "0"
+                   , shownDecode "1"
+                   , shownDecode "8"
+                   ]
+            )
+        )
