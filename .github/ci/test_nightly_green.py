@@ -1315,6 +1315,20 @@ class RunCommitGatesTest(unittest.TestCase):
         with _patched(PRODUCERS=on_main):
             self.assertEqual(_verdict(api), [])
 
+    def test_producer_the_run_commit_lacks_is_judged_by_main_gates(self) -> None:
+        # A run commit whose table has no entry for the workflow declares no
+        # gate set; its absence is no proof a gate could not have run, so
+        # main's full gate set judges the run (fail closed).
+        missing = sorted(CI.gates)[0]
+        without = tuple(p for p in ng.PRODUCERS if p.workflow != CI.workflow)
+        api = FakeApi(
+            _listing(_run()),
+            jobs=self.ci_jobs(*(CI.gates - {missing})),
+            run_tables={OTHER: _contents(_table_source(without))},
+        )
+        reasons = _verdict(api)
+        self.assertTrue(any(f"nightly-gate job {missing!r} did not run" in r for r in reasons), reasons)
+
     def test_unreadable_run_commit_table_stays_red(self) -> None:
         for failure in (
             ng.NightlyError("`gh api ...` exited 1: gh: Not Found (HTTP 404)"),

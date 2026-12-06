@@ -725,6 +725,22 @@ class TestPrune(unittest.TestCase):
         self.assertEqual(self.run_prune(), (0, "ids=\n"))
         self.assertFalse(any("repos/o/r/actions/caches?per_page=100" in a for c in self.calls for a in c))
 
+    def test_main_moving_during_the_listing_prunes_nothing(self) -> None:
+        # A newer main commit can save under a prefix-key this tree does not
+        # declare while the listing is read; its fresh entries must not be
+        # picked as unreachable.
+        heads = iter([SHA + "\n", "d" * 40 + "\n"])
+        fake = cache_budget._gh
+
+        def moving(args: list[str]) -> str:
+            if any(a.startswith("repos/o/r/commits/main") for a in args):
+                self.calls.append(args)
+                return next(heads)
+            return fake(args)
+
+        cache_budget._gh = moving
+        self.assertEqual(self.run_prune(), (0, "ids=\n"))
+
     def test_every_refusal_prunes_nothing(self) -> None:
         cases: list[tuple[str, object]] = [
             ("listing", "garbage"),

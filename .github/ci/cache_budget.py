@@ -82,9 +82,9 @@ default by refusing to certify).
 Run by static.yml's `cache-prune` on `main`. Reads `$REPO`, `$GITHUB_SHA` and
 the tree, and writes `ids=<id> <id> ...` to `$GITHUB_OUTPUT`: the `main`
 entries `superseded` names. It writes `ids=` (nothing to delete) when
-`main`'s head is not `$GITHUB_SHA` (an older tree would delete a newer
-tree's entries) and on any refusal; an unset or unwritable `$GITHUB_OUTPUT`
-exits 1 with no output set.
+`main`'s head is not `$GITHUB_SHA` before and after the listing is read
+(an older tree would delete a newer tree's entries) and on any refusal; an
+unset or unwritable `$GITHUB_OUTPUT` exits 1 with no output set.
 """
 
 from __future__ import annotations
@@ -648,11 +648,22 @@ def pick(env: dict[str, str], root: str) -> list[int]:
     if not _SHA.match(sha):
         raise Refused(f"GITHUB_SHA {sha!r} is not a commit id")
     declared = declared_prefix_keys(*load_tree(root))
-    head = _gh([f"repos/{repo}/commits/main", "--jq", ".sha"]).strip()
-    if head != sha:
-        print(f"cache budget: main is at {head!r}, not {sha}; pruning nothing", file=sys.stderr)
+
+    def main_moved() -> bool:
+        head = _gh([f"repos/{repo}/commits/main", "--jq", ".sha"]).strip()
+        if head != sha:
+            print(f"cache budget: main is at {head!r}, not {sha}; pruning nothing", file=sys.stderr)
+        return head != sha
+
+    if main_moved():
         return []
-    return [e.id for e in superseded(fetch_listing(repo), declared)]
+    listing = fetch_listing(repo)
+    # A newer main commit pushed while the listing was read can already have
+    # saved under a prefix-key this tree does not declare; only a head that
+    # held across the whole read proves every listed entry predates it.
+    if main_moved():
+        return []
+    return [e.id for e in superseded(listing, declared)]
 
 
 def write_output(path: str, line: str) -> int:

@@ -618,9 +618,11 @@ def _proof_errors(
         if errors:
             return errors
         # Main's table can be newer than the run's commit: a gate added since
-        # never ran there. The run's own table says which gates it ran.
+        # never ran there. The run's own table says which gates it ran; a
+        # table with no entry for this workflow declares none, so main's
+        # full gate set judges the run (None), never an empty one.
         at_run = producers_at(repo, run["head_sha"], "the run commit")
-        ran = next((p.gates for p in at_run if p.workflow == producer.workflow), frozenset())
+        ran = next((p.gates for p in at_run if p.workflow == producer.workflow), None)
         return job_errors(_jobs(repo, run), producer, ran)
     return job_errors(_jobs(repo, run), producer)
 
