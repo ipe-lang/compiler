@@ -92,8 +92,12 @@ fn program(name: Symbol, funcs: Vec<Func>, records: Vec<IrType>, entry: Option<F
     }
 }
 
-fn emit(interner: &Interner, prog: &Program) -> DResult<String> {
-    let emitted = RustBackend::new(interner).emit(prog)?;
+fn emit(interner: &mut Interner, prog: &Program) -> DResult<String> {
+    let emitted = {
+        let mut prog = prog.clone();
+        entry::give_main(&mut prog, interner)?;
+        RustBackend::new(interner).emit(&prog)
+    }?;
     emitted
         .files
         .get("src/main.rs")
@@ -116,6 +120,7 @@ fn value_record(value: Symbol, ty: IrType) -> IrType {
 /// `unwrap`) to exercise alpha-equivalent template selection.
 fn wrap_unwrap_program(interner: &mut Interner) -> DResult<Program> {
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let value = interner.intern("value")?;
     let a = interner.intern("a")?;
     let b = interner.intern("b")?;
@@ -201,7 +206,7 @@ fn wrap_unwrap_program(interner: &mut Interner) -> DResult<Program> {
 fn synthesises_generic_struct_and_signatures() -> DResult<()> {
     let mut interner = Interner::new();
     let prog = wrap_unwrap_program(&mut interner)?;
-    let out = emit(&interner, &prog)?;
+    let out = emit(&mut interner, &prog)?;
 
     // The struct is generic over T1, the `value` field typed by it.
     assert!(
@@ -251,6 +256,7 @@ fn merges_generic_and_concrete_field_set() -> DResult<()> {
     // struct instantiated at `i64`.
     let mut interner = Interner::new();
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let value = interner.intern("value")?;
     let a = interner.intern("a")?;
     let x = interner.intern("x")?;
@@ -287,7 +293,7 @@ fn merges_generic_and_concrete_field_set() -> DResult<()> {
         },
     };
     let prog = program(main_mod, vec![wrap_fn, mk_box_fn], vec![], None);
-    let out = emit(&interner, &prog)?;
+    let out = emit(&mut interner, &prog)?;
 
     // ONE struct, generic.
     assert_eq!(
@@ -313,6 +319,7 @@ fn two_type_parameter_record() -> DResult<()> {
     // field-name order (first → T1, second → T2).
     let mut interner = Interner::new();
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let first = interner.intern("first")?;
     let second = interner.intern("second")?;
     let a = interner.intern("a")?;
@@ -347,7 +354,7 @@ fn two_type_parameter_record() -> DResult<()> {
         },
     };
     let prog = program(main_mod, vec![pair_fn], vec![], None);
-    let out = emit(&interner, &prog)?;
+    let out = emit(&mut interner, &prog)?;
 
     assert!(
         out.contains("pub struct RecFirstSecond<T1, T2> {\n    first: T1,\n    second: T2,\n}"),
@@ -374,6 +381,7 @@ fn monomorphic_record_stays_byte_identical() -> DResult<()> {
     // struct (no `<..>` clause, concrete field type).
     let mut interner = Interner::new();
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let value = interner.intern("value")?;
     let n = interner.intern("n")?;
     let mk_box = interner.intern("mkBox")?;
@@ -392,7 +400,7 @@ fn monomorphic_record_stays_byte_identical() -> DResult<()> {
         },
     };
     let prog = program(main_mod, vec![mk_box_fn], vec![], None);
-    let out = emit(&interner, &prog)?;
+    let out = emit(&mut interner, &prog)?;
 
     assert!(
         out.contains(
@@ -422,7 +430,7 @@ fn end_to_end_builds_and_prints_forty_two() -> DResult<()> {
 
     let mut interner = Interner::new();
     let prog = wrap_unwrap_program(&mut interner)?;
-    let emitted = RustBackend::new(&interner).emit(&prog)?;
+    let emitted = RustBackend::new(&interner).emit(&entry::with_main(&prog, &interner))?;
 
     let run =
         seal_e2e::build_and_run_emitted(&emitted, &runtime, "ipe_backend_generic_records_e2e")?
@@ -452,6 +460,7 @@ fn q_record(q: Symbol, ty: IrType) -> IrType {
 /// (0 = first, 2 = last).  The concrete use site is `{ q : ((Int,Int),(Int,Int)) }`.
 fn three_template_program(interner: &mut Interner, deepest_pos: usize) -> DResult<Program> {
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let q = interner.intern("q")?;
     let a = interner.intern("a")?;
     let f0 = interner.intern("f0")?;
@@ -532,7 +541,7 @@ fn three_template_program(interner: &mut Interner, deepest_pos: usize) -> DResul
 fn unifiable_templates_share_one_struct_deepest_last() -> DResult<()> {
     let mut interner = Interner::new();
     let prog = three_template_program(&mut interner, 2)?;
-    let out = emit(&interner, &prog)?;
+    let out = emit(&mut interner, &prog)?;
     assert_eq!(
         out.matches("pub struct RecQ").count(),
         1,
@@ -546,11 +555,11 @@ fn unifiable_templates_share_one_struct_deepest_last() -> DResult<()> {
 fn unifiable_templates_share_one_struct_order_independent() -> DResult<()> {
     let mut interner_first = Interner::new();
     let prog_first = three_template_program(&mut interner_first, 0)?;
-    let out_first = emit(&interner_first, &prog_first)?;
+    let out_first = emit(&mut interner_first, &prog_first)?;
 
     let mut interner_last = Interner::new();
     let prog_last = three_template_program(&mut interner_last, 2)?;
-    let out_last = emit(&interner_last, &prog_last)?;
+    let out_last = emit(&mut interner_last, &prog_last)?;
 
     assert_eq!(
         out_first.matches("pub struct RecQ").count(),
@@ -574,6 +583,7 @@ fn unifiable_templates_share_one_struct_order_independent() -> DResult<()> {
 fn crossed_templates_fold_into_their_least_general_generalization() -> DResult<()> {
     let mut interner = Interner::new();
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let q = interner.intern("q")?;
     let a = interner.intern("a")?;
     let fa = interner.intern("fa")?;
@@ -620,7 +630,7 @@ fn crossed_templates_fold_into_their_least_general_generalization() -> DResult<(
     };
 
     let prog = program(main_mod, vec![fn_a, fn_b, fn_conc], vec![], None);
-    let out = emit(&interner, &prog)?;
+    let out = emit(&mut interner, &prog)?;
     assert_eq!(
         out.matches("pub struct RecQ").count(),
         1,
@@ -632,3 +642,6 @@ fn crossed_templates_fold_into_their_least_general_generalization() -> DResult<(
     );
     Ok(())
 }
+
+#[path = "support/entry.rs"]
+mod entry;

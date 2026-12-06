@@ -4111,6 +4111,17 @@ fn lower_parameterised_main_rejected() {
     assert_rejected("lower_parameterised_main", &src, "IPE-L0136");
 }
 
+/// A `Main` that defines no `main` has nothing to run: its emitted `fn main`
+/// would call an `ipe_main` the crate never defines (cargo E0425). Emit refuses
+/// it with IPE-L0136 at `ipe` time, on the native and the wasm epilogue alike.
+#[test]
+fn lower_main_module_without_main_rejected() {
+    let src =
+        "module Main exposing (..)\n\nimport Ipe.String as String\n\nx = String.length \"abc\"\n";
+    assert_rejected("lower_main_module_without_main", src, "IPE-L0136");
+    assert_rejected_wasm("lower_main_module_without_main_wasm", src, "IPE-L0136");
+}
+
 /// CONTRAPOSITIVE: a `main : Task Error ()` script is a runnable entry and must be
 /// accepted — the gate rejects only a `main` that is NOT a `Task` (nor an app
 /// entry, which is itself a `Task`), never a genuine effect entry.

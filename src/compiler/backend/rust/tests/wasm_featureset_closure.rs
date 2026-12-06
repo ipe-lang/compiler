@@ -300,7 +300,7 @@ fn emitted_module_references(
         modules: vec![wasm_module_for_mask(main, mask)],
     };
     let emitted = wasm_backend(interner)
-        .emit(&prog)
+        .emit(&entry::with_main(&prog, interner))
         .expect("wasm emit must succeed for a body-free program");
     let mut refs = BTreeSet::new();
     for (path, text) in &emitted.files {
@@ -357,7 +357,7 @@ fn assert_mask_closed(fx: &SealFixtures, interner: &Interner, main: ipe_intern::
 fn each_wasm_flag_is_self_consistent() {
     let fx = load_fixtures();
     let mut interner = Interner::new();
-    let main = interner.intern("Main").expect("intern Main");
+    let main = entry::intern_main(&mut interner);
     assert_mask_closed(&fx, &interner, main, 0);
     for bit in 0..FLAG_COUNT {
         assert_mask_closed(&fx, &interner, main, 1u32 << bit);
@@ -372,7 +372,7 @@ fn each_wasm_flag_is_self_consistent() {
 fn all_wasm_flags_composed_is_closed() {
     let fx = load_fixtures();
     let mut interner = Interner::new();
-    let main = interner.intern("Main").expect("intern Main");
+    let main = entry::intern_main(&mut interner);
     let all: u32 = (1u32 << FLAG_COUNT) - 1;
     assert_mask_closed(&fx, &interner, main, all);
 }
@@ -384,7 +384,7 @@ fn all_wasm_flags_composed_is_closed() {
 fn wasm_reference_gap_fails_closed() {
     let fx = load_fixtures();
     let mut interner = Interner::new();
-    let main = interner.intern("Main").expect("intern Main");
+    let main = entry::intern_main(&mut interner);
 
     // A TEA wasm program emits `ipe_runtime::wasm::…`, gated on
     // `all(target_arch = "wasm32", feature = "wasm-client")`.
@@ -434,3 +434,6 @@ fn native_only_module_is_refused_on_wasm() {
         ],
     );
 }
+
+#[path = "support/entry.rs"]
+mod entry;

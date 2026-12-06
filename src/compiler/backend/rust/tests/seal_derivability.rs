@@ -102,16 +102,19 @@ fn derive_flavours(src: &str, name: &str) -> (bool, bool) {
     (src.contains(&cdpeq_only), src.contains(&with_serde))
 }
 
-fn emit(interner: &Interner, prog: &Program) -> DResult<String> {
-    RustBackend::new(interner)
-        .emit(prog)?
-        .files
-        .get("src/main.rs")
-        .cloned()
-        .ok_or_else(|| Diagnostic::CompilerBug {
-            where_: "seal_derivability test",
-            detail: "no src/main.rs".to_owned(),
-        })
+fn emit(interner: &mut Interner, prog: &Program) -> DResult<String> {
+    {
+        let mut prog = prog.clone();
+        entry::give_main(&mut prog, interner)?;
+        RustBackend::new(interner).emit(&prog)
+    }?
+    .files
+    .get("src/main.rs")
+    .cloned()
+    .ok_or_else(|| Diagnostic::CompilerBug {
+        where_: "seal_derivability test",
+        detail: "no src/main.rs".to_owned(),
+    })
 }
 
 /// The emitter only ever writes the full `#[derive(Clone, Debug, PartialEq)]`
@@ -172,7 +175,7 @@ fn decoder_field_record_has_no_derive() -> DResult<()> {
             field_ty: IrType::Int,
         },
     };
-    let src = emit(&interner, &program(main_mod, vec![], vec![func]))?;
+    let src = emit(&mut interner, &program(main_mod, vec![], vec![func]))?;
 
     assert!(
         src.contains("dec: Decoder<i64>"),
@@ -226,7 +229,7 @@ fn normal_record_keeps_full_derive() -> DResult<()> {
             field_ty: IrType::Int,
         },
     };
-    let src = emit(&interner, &program(main_mod, vec![], vec![func]))?;
+    let src = emit(&mut interner, &program(main_mod, vec![], vec![func]))?;
     let name = rec_struct_name(&src).unwrap_or_default();
     assert!(!name.is_empty(), "a Rec struct must be synthesised:\n{src}");
     assert!(
@@ -268,7 +271,7 @@ fn enum_with_function_payload_has_no_derive() -> DResult<()> {
         home: ModPath(vec![]),
     };
     let src = emit(
-        &interner,
+        &mut interner,
         &program(main_mod, vec![TypeDef::Enum(def)], vec![]),
     )?;
 
@@ -318,7 +321,7 @@ fn record_fields_render_through_their_show_rows() -> DResult<()> {
             field_ty: IrType::Bytes,
         },
     };
-    let src = emit(&interner, &program(main_mod, vec![], vec![func]))?;
+    let src = emit(&mut interner, &program(main_mod, vec![], vec![func]))?;
 
     for field in ["b", "u"] {
         assert!(
@@ -411,7 +414,7 @@ fn web_html_helper_record_gets_cdpeq_without_serde() -> DResult<()> {
     };
 
     let prog = program_with_web(main_mod, vec![], vec![helper_func, model_func], true);
-    let src = emit(&interner, &prog)?;
+    let src = emit(&mut interner, &prog)?;
 
     // The helper renders its Html field type — sanity that the shape survived.
     assert!(
@@ -566,7 +569,7 @@ fn on_key_down_capture_clone_peeled_outside_arc() -> DResult<()> {
     let mut interner = Interner::new();
     let src = {
         let prog = build_capture_clone_on_key_down(&mut interner)?;
-        emit(&interner, &prog)?
+        emit(&mut interner, &prog)?
     };
 
     // The peel produces `{ let pfx = pfx.clone(); <Arc expr> }` — the `let`
@@ -669,7 +672,7 @@ fn on_key_up_capture_clone_peeled_outside_arc() -> DResult<()> {
             uses_async_runtime: false,
         }],
     };
-    let src = emit(&interner, &prog)?;
+    let src = emit(&mut interner, &prog)?;
 
     let let_pos = src.find("let pfx = pfx.clone()");
     let arc_pos = src.find("::std::sync::Arc::new(");
@@ -763,7 +766,7 @@ fn on_file_capture_clone_peeled_outside_arc() -> DResult<()> {
             uses_async_runtime: false,
         }],
     };
-    let src = emit(&interner, &prog)?;
+    let src = emit(&mut interner, &prog)?;
 
     let let_pos = src.find("let pfx = pfx.clone()");
     let arc_pos = src.find("::std::sync::Arc::new(");
@@ -857,7 +860,7 @@ fn on_bool_capture_clone_peeled_outside_arc() -> DResult<()> {
             uses_async_runtime: false,
         }],
     };
-    let src = emit(&interner, &prog)?;
+    let src = emit(&mut interner, &prog)?;
 
     let let_pos = src.find("let pfx = pfx.clone()");
     let arc_pos = src.find("::std::sync::Arc::new(");
@@ -1003,7 +1006,7 @@ fn on_submit_capture_clone_peeled_outside_closure() -> DResult<()> {
         vec![],
     )?;
     let prog = ui_view_program(&mut interner, IrType::Str, body)?;
-    let src = emit(&interner, &prog)?;
+    let src = emit(&mut interner, &prog)?;
     assert_peeled_before_move(&src, "ipe_runtime::ui::helpers::ui_on_submit_(");
     Ok(())
 }
@@ -1030,7 +1033,7 @@ fn html_on_string_capture_clone_peeled_outside_closure() -> DResult<()> {
         vec![],
     )?;
     let prog = ui_view_program(&mut interner, IrType::Str, body)?;
-    let src = emit(&interner, &prog)?;
+    let src = emit(&mut interner, &prog)?;
     assert_peeled_before_move(&src, "ipe_runtime::html::html_on_string_(");
     Ok(())
 }
@@ -1058,7 +1061,7 @@ fn html_on_bool_capture_clone_peeled_outside_closure() -> DResult<()> {
         IrType::Tuple(vec![IrType::Str, IrType::Bool]),
         body,
     )?;
-    let src = emit(&interner, &prog)?;
+    let src = emit(&mut interner, &prog)?;
     assert_peeled_before_move(&src, "ipe_runtime::html::html_on_bool_(");
     Ok(())
 }
@@ -1085,7 +1088,7 @@ fn html_on_raw_capture_clone_peeled_outside_closure() -> DResult<()> {
         vec![],
     )?;
     let prog = ui_view_program(&mut interner, IrType::Str, body)?;
-    let src = emit(&interner, &prog)?;
+    let src = emit(&mut interner, &prog)?;
     assert_peeled_before_move(&src, "ipe_runtime::html::html_on_raw_(");
     Ok(())
 }
@@ -1115,7 +1118,7 @@ fn lazy_capture_clone_peeled_outside_closure() -> DResult<()> {
         vec![Expr::Var(pfx)],
     )?;
     let prog = ui_view_program(&mut interner, IrType::Str, body)?;
-    let src = emit(&interner, &prog)?;
+    let src = emit(&mut interner, &prog)?;
     assert_peeled_before_move(&src, "ipe_runtime::ui::lazy::lazy_lazy_(");
     Ok(())
 }
@@ -1279,7 +1282,7 @@ fn computed_capture_let_is_emitted_outside_every_adapted_closure() -> DResult<()
         };
         let call = adapted_call(kernel, handler, on_form, pfx, tail);
         let prog = ui_view_program(&mut interner, ret, call)?;
-        let src = emit(&interner, &prog)?;
+        let src = emit(&mut interner, &prog)?;
         let (_, after) = src.split_once(runtime_path).unwrap_or(("", ""));
         let (head, tail_text) = after.split_once("move |").unwrap_or(("", ""));
         assert!(
@@ -1302,7 +1305,7 @@ fn adapted_slot_outside_handler_normal_form_fails_closed() -> DResult<()> {
         let pfx = interner.intern("pfx")?;
         let call = adapted_call(kernel, Expr::Var(pfx), on_form, pfx, tail);
         let prog = ui_view_program(&mut interner, ret, call)?;
-        let emitted = emit(&interner, &prog);
+        let emitted = emit(&mut interner, &prog);
         assert!(
             matches!(emitted, Err(Diagnostic::CompilerBug { .. })),
             "{kernel:?}: a bare-variable handler slot must be refused at ipe time, got \
@@ -1311,3 +1314,6 @@ fn adapted_slot_outside_handler_normal_form_fails_closed() -> DResult<()> {
     }
     Ok(())
 }
+
+#[path = "support/entry.rs"]
+mod entry;

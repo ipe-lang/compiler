@@ -678,6 +678,22 @@ mod tests {
     }
 
     #[test]
+    fn missing_entry_main_is_l0136_with_see_explain_main() {
+        let d = Diagnostic::Lower {
+            span: Span::DUMMY,
+            msg: LowerError::MissingEntryMain,
+        };
+        assert_eq!(d.code(), IPE_L0136);
+        let help = d.help();
+        assert!(
+            help.iter().any(|h| h == &HelpLine::SeeExplain("main")),
+            "a missing `main` must carry SeeExplain(\"main\"); got: {help:?}"
+        );
+        let msg = plain_message(&d, "");
+        assert!(msg.contains("no `main`"), "{msg:?}");
+    }
+
+    #[test]
     fn function_in_record_carries_see_explain_state() {
         let d = Diagnostic::Lower {
             span: Span::DUMMY,

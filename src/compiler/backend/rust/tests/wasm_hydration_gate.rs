@@ -48,6 +48,7 @@ fn hydrate_program_named(
     fields: Vec<IrType>,
 ) -> DResult<Program> {
     let main = interner.intern("Main")?;
+    interner.intern("main")?;
     let hs_name = interner.intern(type_name)?;
     let hs_def = EnumDef {
         name: hs_name,
@@ -147,7 +148,7 @@ fn hydration_state_secret_field_is_compile_error() -> DResult<()> {
     let mut interner = Interner::new();
     let prog = hydrate_program(&mut interner, vec![IrType::Secret])?;
     let err = hydrate_backend(&interner)
-        .emit_spine(&prog)
+        .emit_spine(&entry::with_main(&prog, &interner))
         .expect_err("Secret-fielded HydrationState must be rejected");
     let msg = format!("{err:?}");
     assert!(
@@ -163,7 +164,7 @@ fn hydration_state_db_field_is_compile_error() -> DResult<()> {
     let mut interner = Interner::new();
     let prog = hydrate_program(&mut interner, vec![IrType::Db])?;
     let err = hydrate_backend(&interner)
-        .emit_spine(&prog)
+        .emit_spine(&entry::with_main(&prog, &interner))
         .expect_err("Db-fielded HydrationState must be rejected");
     let msg = format!("{err:?}");
     assert!(
@@ -178,7 +179,9 @@ fn hydration_state_db_field_is_compile_error() -> DResult<()> {
 fn hydration_state_primitive_fields_compile_clean() -> DResult<()> {
     let mut interner = Interner::new();
     let prog = hydrate_program(&mut interner, vec![IrType::Int, IrType::Str])?;
-    hydrate_backend(&interner).emit_spine(&prog).map(|_| ())
+    hydrate_backend(&interner)
+        .emit_spine(&entry::with_main(&prog, &interner))
+        .map(|_| ())
 }
 
 /// The gate keys on the real parse target, NOT a literal `HydrationState` name:
@@ -192,7 +195,7 @@ fn aliased_target_name_with_secret_field_is_still_rejected() -> DResult<()> {
     let mut interner = Interner::new();
     let prog = hydrate_program_named(&mut interner, "AppState", vec![IrType::Secret])?;
     let err = hydrate_backend(&interner)
-        .emit_spine(&prog)
+        .emit_spine(&entry::with_main(&prog, &interner))
         .expect_err("a Secret-fielded island target must be rejected whatever its name");
     let msg = format!("{err:?}");
     assert!(
@@ -208,6 +211,7 @@ fn aliased_target_name_with_secret_field_is_still_rejected() -> DResult<()> {
 fn no_hydration_state_type_passes_gate() -> DResult<()> {
     let mut interner = Interner::new();
     let main = interner.intern("Main")?;
+    interner.intern("main")?;
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
@@ -256,7 +260,9 @@ fn no_hydration_state_type_passes_gate() -> DResult<()> {
             uses_async_runtime: false,
         }],
     };
-    hydrate_backend(&interner).emit_spine(&prog).map(|_| ())
+    hydrate_backend(&interner)
+        .emit_spine(&entry::with_main(&prog, &interner))
+        .map(|_| ())
 }
 
 /// The gate is a no-op for native mode: the same `Secret`-fielded
@@ -266,7 +272,9 @@ fn gate_is_noop_for_native_mode() -> DResult<()> {
     let mut interner = Interner::new();
     let prog = hydrate_program(&mut interner, vec![IrType::Secret])?;
     // Native mode, no hydrate flag — gate must not fire.
-    RustBackend::new(&interner).emit_spine(&prog).map(|_| ())
+    RustBackend::new(&interner)
+        .emit_spine(&entry::with_main(&prog, &interner))
+        .map(|_| ())
 }
 
 /// Build a wasm-hydrate `Program` whose `Main` module declares a
@@ -276,6 +284,7 @@ fn gate_is_noop_for_native_mode() -> DResult<()> {
 /// struct (NOT `MainHydrationState`) — the exact regression of issue #224.
 fn hydrate_program_with_record_projection(interner: &mut Interner) -> DResult<Program> {
     let main = interner.intern("Main")?;
+    interner.intern("main")?;
     let count = interner.intern("count")?;
     let hs = interner.intern("hs")?;
     let from_hs = interner.intern("fromHydrationState")?;
@@ -352,7 +361,7 @@ fn hydrate_program_with_record_projection(interner: &mut Interner) -> DResult<Pr
 fn hydrate_glue_references_the_emitted_record_struct_name() -> DResult<()> {
     let mut interner = Interner::new();
     let prog = hydrate_program_with_record_projection(&mut interner)?;
-    let spine = hydrate_backend(&interner).emit_spine(&prog)?;
+    let spine = hydrate_backend(&interner).emit_spine(&entry::with_main(&prog, &interner))?;
 
     assert!(
         spine.contains("pub fn hydrate(model_json: &str)"),
@@ -390,6 +399,7 @@ fn hydrate_glue_references_the_emitted_record_struct_name() -> DResult<()> {
 fn no_projection_emits_no_hydrate_glue() -> DResult<()> {
     let mut interner = Interner::new();
     let main = interner.intern("Main")?;
+    interner.intern("main")?;
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
@@ -438,7 +448,7 @@ fn no_projection_emits_no_hydrate_glue() -> DResult<()> {
             uses_async_runtime: false,
         }],
     };
-    let spine = hydrate_backend(&interner).emit_spine(&prog)?;
+    let spine = hydrate_backend(&interner).emit_spine(&entry::with_main(&prog, &interner))?;
     assert!(
         spine.contains("pub fn ipe_start()"),
         "ipe_start export must still be present:\n{spine}"
@@ -462,6 +472,7 @@ fn hydrate_program_with_nested_adt(
     inner_fields: Vec<IrType>,
 ) -> DResult<Program> {
     let main = interner.intern("Main")?;
+    interner.intern("main")?;
     let hs_name = interner.intern("HydrationState")?;
     let inner_name = interner.intern("Inner")?;
 
@@ -574,7 +585,7 @@ fn single_module_emit_rejects_secret_hydration_field() -> DResult<()> {
     let mut interner = Interner::new();
     let prog = hydrate_program(&mut interner, vec![IrType::Secret])?;
     let err = hydrate_backend(&interner)
-        .emit(&prog)
+        .emit(&entry::with_main(&prog, &interner))
         .expect_err("single-module emit() must reject a Secret-fielded hydration island");
     let msg = format!("{err:?}");
     assert!(
@@ -593,7 +604,9 @@ fn single_module_emit_accepts_primitive_hydration_fields() -> DResult<()> {
 
     let mut interner = Interner::new();
     let prog = hydrate_program(&mut interner, vec![IrType::Int, IrType::Str])?;
-    hydrate_backend(&interner).emit(&prog).map(|_| ())
+    hydrate_backend(&interner)
+        .emit(&entry::with_main(&prog, &interner))
+        .map(|_| ())
 }
 
 /// A `Secret` buried in a nested user ADT field must be REJECTED by the gate
@@ -607,7 +620,7 @@ fn nested_adt_with_secret_field_is_rejected() -> DResult<()> {
     let mut interner = Interner::new();
     let prog = hydrate_program_with_nested_adt(&mut interner, vec![IrType::Secret])?;
     let err = hydrate_backend(&interner)
-        .emit_spine(&prog)
+        .emit_spine(&entry::with_main(&prog, &interner))
         .expect_err("Secret in nested ADT must be rejected by the gate");
     let msg = format!("{err:?}");
     assert!(
@@ -624,5 +637,10 @@ fn nested_adt_with_serde_only_fields_is_accepted() -> DResult<()> {
     let mut interner = Interner::new();
     // `Inner` carries only `Int` and `Str` — both serde-safe.
     let prog = hydrate_program_with_nested_adt(&mut interner, vec![IrType::Int, IrType::Str])?;
-    hydrate_backend(&interner).emit_spine(&prog).map(|_| ())
+    hydrate_backend(&interner)
+        .emit_spine(&entry::with_main(&prog, &interner))
+        .map(|_| ())
 }
+
+#[path = "support/entry.rs"]
+mod entry;

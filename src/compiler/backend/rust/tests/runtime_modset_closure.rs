@@ -1872,7 +1872,7 @@ fn declared_for_mask(interner: &Interner, main: ipe_intern::Symbol, mask: u32) -
         modules: vec![module_for_mask(main, mask)],
     };
     let emitted = RustBackend::new(interner)
-        .emit(&prog)
+        .emit(&entry::with_main(&prog, interner))
         .expect("emit must succeed for a body-free program");
     let mod_rs = emitted
         .files
@@ -1891,7 +1891,7 @@ fn mod_rs_for_mask(interner: &Interner, main: ipe_intern::Symbol, mask: u32) -> 
         modules: vec![module_for_mask(main, mask)],
     };
     let emitted = RustBackend::new(interner)
-        .emit(&prog)
+        .emit(&entry::with_main(&prog, interner))
         .expect("emit must succeed for a body-free program");
     emitted
         .files
@@ -2083,7 +2083,7 @@ fn emit_module(interner: &Interner, module: Module, target: Target, intent: Buil
     let emitted = RustBackend::new(interner)
         .with_target(target)
         .with_build_intent(intent)
-        .emit(&prog)
+        .emit(&entry::with_main(&prog, interner))
         .expect("emit must succeed for a body-free program");
     let mut runtime_files = BTreeMap::new();
     let mut program_files = Vec::new();
@@ -2161,7 +2161,7 @@ struct ScanCache {
 fn each_flag_declares_a_closed_modset() {
     let runtime_root = e2e_support::require_runtime().into_path_buf();
     let mut interner = Interner::new();
-    let main = interner.intern("Main").expect("intern Main");
+    let main = entry::intern_main(&mut interner);
     let mut dep_cache = ScanCache::default();
     assert_mask_closed(&runtime_root, &interner, main, 0, &mut dep_cache);
     for bit in 0..FLAG_COUNT {
@@ -2179,7 +2179,7 @@ fn each_flag_declares_a_closed_modset() {
 #[test]
 fn declared_modset_is_monotone() {
     let mut interner = Interner::new();
-    let main = interner.intern("Main").expect("intern Main");
+    let main = entry::intern_main(&mut interner);
     for a in sampled_masks(SAMPLE_MASKS) {
         for bit in 0..FLAG_COUNT {
             let b = 1u32 << bit;
@@ -2210,7 +2210,7 @@ fn declared_modset_is_monotone() {
 fn composed_full_modset_is_closed() {
     let runtime_root = e2e_support::require_runtime().into_path_buf();
     let mut interner = Interner::new();
-    let main = interner.intern("Main").expect("intern Main");
+    let main = entry::intern_main(&mut interner);
     let all: u32 = (1u32 << FLAG_COUNT) - 1;
 
     let mut composed: BTreeSet<String> = BTreeSet::new();
@@ -2239,7 +2239,7 @@ fn composed_full_modset_is_closed() {
 fn sampled_full_masks_are_closed() {
     let runtime_root = e2e_support::require_runtime().into_path_buf();
     let mut interner = Interner::new();
-    let main = interner.intern("Main").expect("intern Main");
+    let main = entry::intern_main(&mut interner);
     let all: u32 = (1u32 << FLAG_COUNT) - 1;
     let mut dep_cache = ScanCache::default();
 
@@ -2273,7 +2273,7 @@ fn sampled_full_masks_are_closed() {
 #[test]
 fn emitted_mod_rs_declares_no_module_twice() {
     let mut interner = Interner::new();
-    let main = interner.intern("Main").expect("intern Main");
+    let main = entry::intern_main(&mut interner);
     let all: u32 = (1u32 << FLAG_COUNT) - 1;
 
     let mut masks: BTreeSet<u32> = sampled_masks(SAMPLE_MASKS).into_iter().collect();
@@ -2309,7 +2309,7 @@ fn emitted_mod_rs_declares_no_module_twice() {
 fn base_modules_do_not_reach_gated_modules() {
     let runtime_root = e2e_support::require_runtime().into_path_buf();
     let mut interner = Interner::new();
-    let main = interner.intern("Main").expect("intern Main");
+    let main = entry::intern_main(&mut interner);
     let emit = emit_mask(&interner, main, 0, Target::Native, BuildIntent::Release);
     let env = manifest_env(&emit.cargo_toml, false);
     let violations = closure_violations(&runtime_root, &emit, &env, &mut ScanCache::default());
@@ -2332,7 +2332,7 @@ fn base_modules_do_not_reach_gated_modules() {
 #[test]
 fn base_declares_ct_eq_with_crypto_core_and_secret() {
     let mut interner = Interner::new();
-    let main = interner.intern("Main").expect("intern Main");
+    let main = entry::intern_main(&mut interner);
     // The featureless base (mask 0) emits `crypto_core` and `secret` from the
     // base template; `ct_eq` must accompany both.
     let declared = declared_for_mask(&interner, main, 0);
@@ -2361,14 +2361,16 @@ fn base_declares_ct_eq_with_crypto_core_and_secret() {
 #[test]
 fn web_shape_declares_tea() {
     let mut interner = Interner::new();
-    let main = interner.intern("Main").expect("intern Main");
+    let main = entry::intern_main(&mut interner);
     // uses_web only (bit 3).
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
         modules: vec![module_for_mask(main, 1 << 3)],
     };
-    let emitted = RustBackend::new(&interner).emit(&prog).expect("emit");
+    let emitted = RustBackend::new(&interner)
+        .emit(&entry::with_main(&prog, &interner))
+        .expect("emit");
     let mod_rs = emitted.files.get("src/ipe_runtime/mod.rs").expect("mod.rs");
     let declared = declared_modules(mod_rs);
     assert!(
@@ -2385,7 +2387,7 @@ fn web_shape_declares_tea() {
 fn async_spine_alone_declares_a_closed_manifest() {
     let runtime_root = e2e_support::require_runtime().into_path_buf();
     let mut interner = Interner::new();
-    let main = interner.intern("Main").expect("intern Main");
+    let main = entry::intern_main(&mut interner);
     for intent in EMIT_INTENTS {
         let mut module = module_for_mask(main, 0);
         module.uses_async_runtime = true;
@@ -2415,7 +2417,7 @@ fn async_spine_alone_declares_a_closed_manifest() {
 #[test]
 fn on_demand_crates_stay_off_without_their_modules() {
     let mut interner = Interner::new();
-    let main = interner.intern("Main").expect("intern Main");
+    let main = entry::intern_main(&mut interner);
     for (mask, absent) in [
         (
             0,
@@ -2449,14 +2451,16 @@ fn on_demand_crates_stay_off_without_their_modules() {
 #[test]
 fn server_shape_declares_tea_without_http_stream() {
     let mut interner = Interner::new();
-    let main = interner.intern("Main").expect("intern Main");
+    let main = entry::intern_main(&mut interner);
     // uses_server only (bit 1) — no HTTP kernel, no email.
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
         modules: vec![module_for_mask(main, 1 << 1)],
     };
-    let emitted = RustBackend::new(&interner).emit(&prog).expect("emit");
+    let emitted = RustBackend::new(&interner)
+        .emit(&entry::with_main(&prog, &interner))
+        .expect("emit");
     let mod_rs = emitted.files.get("src/ipe_runtime/mod.rs").expect("mod.rs");
     let declared = declared_modules(mod_rs);
     assert!(
@@ -2473,14 +2477,16 @@ fn server_shape_declares_tea_without_http_stream() {
 #[test]
 fn http_kernel_shape_declares_http_stream() {
     let mut interner = Interner::new();
-    let main = interner.intern("Main").expect("intern Main");
+    let main = entry::intern_main(&mut interner);
     // uses_http (bit 11) — the outbound HTTP client kernel.
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
         modules: vec![module_for_mask(main, 1 << 11)],
     };
-    let emitted = RustBackend::new(&interner).emit(&prog).expect("emit");
+    let emitted = RustBackend::new(&interner)
+        .emit(&entry::with_main(&prog, &interner))
+        .expect("emit");
     let mod_rs = emitted.files.get("src/ipe_runtime/mod.rs").expect("mod.rs");
     let declared = declared_modules(mod_rs);
     assert!(
@@ -2509,7 +2515,7 @@ fn http_kernel_shape_declares_http_stream() {
 fn wasm_vendored_modset_is_closed() {
     let runtime_root = e2e_support::require_runtime().into_path_buf();
     let mut interner = Interner::new();
-    let main = interner.intern("Main").expect("intern Main");
+    let main = entry::intern_main(&mut interner);
     let mut cache = ScanCache::default();
     for intent in EMIT_INTENTS {
         let emit = emit_mask(&interner, main, 0, Target::WasmClient, intent);
@@ -2539,7 +2545,7 @@ fn wasm_vendored_modset_is_closed() {
 #[test]
 fn wasm_vendored_modset_declares_app_config() {
     let mut interner = Interner::new();
-    let main = interner.intern("Main").expect("intern Main");
+    let main = entry::intern_main(&mut interner);
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
@@ -2547,7 +2553,7 @@ fn wasm_vendored_modset_declares_app_config() {
     };
     let emitted = RustBackend::new(&interner)
         .with_target(Target::WasmClient)
-        .emit(&prog)
+        .emit(&entry::with_main(&prog, &interner))
         .expect("wasm vendored emit must succeed");
     let mod_rs = emitted
         .files
@@ -2581,7 +2587,7 @@ fn wasm_vendored_modset_declares_app_config() {
 #[test]
 fn wasm_vendored_modset_declares_seal_codec() {
     let mut interner = Interner::new();
-    let main = interner.intern("Main").expect("intern Main");
+    let main = entry::intern_main(&mut interner);
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
@@ -2589,7 +2595,7 @@ fn wasm_vendored_modset_declares_seal_codec() {
     };
     let emitted = RustBackend::new(&interner)
         .with_target(Target::WasmClient)
-        .emit(&prog)
+        .emit(&entry::with_main(&prog, &interner))
         .expect("wasm vendored emit must succeed");
     let mod_rs = emitted
         .files
@@ -2623,7 +2629,7 @@ fn wasm_vendored_modset_declares_seal_codec() {
 #[test]
 fn every_emitted_modset_declares_narrow() {
     let mut interner = Interner::new();
-    let main = interner.intern("Main").expect("intern Main");
+    let main = entry::intern_main(&mut interner);
     let base = declared_for_mask(&interner, main, 0);
     assert!(
         base.contains("narrow"),
@@ -2637,7 +2643,7 @@ fn every_emitted_modset_declares_narrow() {
     };
     let emitted = RustBackend::new(&interner)
         .with_target(Target::WasmClient)
-        .emit(&prog)
+        .emit(&entry::with_main(&prog, &interner))
         .expect("wasm vendored emit must succeed");
     let mod_rs = emitted
         .files
@@ -3102,7 +3108,7 @@ fn scanner_detects_log_rs_dep_on_app_config() {
 fn flag_pairs_declare_a_closed_modset() {
     let runtime_root = e2e_support::require_runtime().into_path_buf();
     let mut interner = Interner::new();
-    let main = interner.intern("Main").expect("intern Main");
+    let main = entry::intern_main(&mut interner);
     let mut cache = ScanCache::default();
     for a in 0..FLAG_COUNT {
         for b in (a + 1)..FLAG_COUNT {
@@ -3119,7 +3125,7 @@ fn flag_pairs_declare_a_closed_modset() {
 #[test]
 fn web_shape_declares_bundle_route() {
     let mut interner = Interner::new();
-    let main = interner.intern("Main").expect("intern Main");
+    let main = entry::intern_main(&mut interner);
     for intent in EMIT_INTENTS {
         let emit = emit_mask(&interner, main, 1 << 3, Target::Native, intent);
         let env = manifest_env(&emit.cargo_toml, false);
@@ -3944,3 +3950,6 @@ fn grouped_renamed_macro_and_attribute_tokio_paths_are_read() {
     }
     assert!(full.is_empty(), "every feature declared: {full:?}");
 }
+
+#[path = "support/entry.rs"]
+mod entry;

@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use ipe_backend::{EmittedProject, RelPath};
-use ipe_diagnostics::{DResult, Diagnostic};
+use ipe_diagnostics::{DResult, Diagnostic, LowerError, Span};
 use ipe_ir::{IrType, ModPath, Program};
 use ipe_runtime_rust::csp::{BundleWorker, ContentSecurityPolicy};
 use ipe_runtime_rust::encoding::{BundlePath, FrameOriginEntries, MountBase, ServerOrigins};
@@ -27,6 +27,7 @@ use crate::crate_specs::{self, TokioFeature};
 use crate::emit_expr::emit_func;
 use crate::emit_types::{emit_enum, emit_record_struct, emit_row_witnesses};
 use crate::items::Items;
+use crate::naming;
 use crate::preamble::{epilogue, preamble};
 use crate::rust_file;
 use crate::rust_file::{Partitioned, RustFileId, partition_items};
@@ -2094,12 +2095,55 @@ fn open_main_with(fixed: &str, statement: &str) -> DResult<String> {
     Ok(format!("{head}{statement}{tail}"))
 }
 
+/// The program's one entry, the fact the epilogue's `fn main` is rendered from.
+///
+/// Two witnesses must agree: the IR's [`ipe_ir::ProgramEntry`] (from
+/// `Module.entry`) and the function rendered as [`naming::ENTRY_FN`], the
+/// name the epilogue calls. A program with neither has no `main`: the user
+/// is told so ([`LowerError::MissingEntryMain`], `IPE-L0136`) at `ipe` time,
+/// never by `cargo` failing to find `ipe_main`.
+///
+/// # Errors
+/// [`LowerError::MissingEntryMain`] for a program with no entry and no
+/// function rendered as `ipe_main`; [`Diagnostic::CompilerBug`] when the two
+/// witnesses disagree or the IR entry is malformed.
+pub fn program_entry(ctx: &EmitCtx, program: &Program) -> DResult<ipe_ir::ProgramEntry> {
+    let rendered_entry = program
+        .modules
+        .iter()
+        .flat_map(|module| &module.funcs)
+        .find(|func| ctx.func_names.get(&func.id).map(String::as_str) == Some(naming::ENTRY_FN))
+        .map(|func| func.id);
+    let bug = |detail: String| Diagnostic::CompilerBug {
+        where_: "ipe_backend_rust::project::program_entry",
+        detail,
+    };
+    match (ipe_ir::ProgramEntry::of(program), rendered_entry) {
+        (Ok(entry), Some(rendered)) if rendered == entry.func() => Ok(entry),
+        (Ok(entry), rendered) => Err(bug(format!(
+            "the IR entry {:?} is not the function rendered as `{}` ({rendered:?})",
+            entry.func(),
+            naming::ENTRY_FN
+        ))),
+        (Err(ipe_ir::EntryRefusal::Missing), None) => Err(Diagnostic::Lower {
+            span: Span::DUMMY,
+            msg: LowerError::MissingEntryMain,
+        }),
+        (Err(refusal), rendered) => Err(bug(format!(
+            "the program entry is refused ({refusal:?}) while the function rendered as \
+             `{}` is {rendered:?}",
+            naming::ENTRY_FN
+        ))),
+    }
+}
+
 /// The fixed epilogue for the program's target: the native `fn main`, or the
 /// wasm-bindgen entry.
 ///
 /// The `ipe test` runner's `fn main` opens with [`test_run_key_statement`];
-/// every other crate's epilogue is the fixed one.
-fn epilogue_for_target(ctx: &EmitCtx) -> DResult<String> {
+/// every other crate's epilogue is the fixed one. Rendered only for a proven
+/// [`ipe_ir::ProgramEntry`]: the `ipe_main` it calls is that entry's function.
+fn epilogue_for_target(ctx: &EmitCtx, _entry: ipe_ir::ProgramEntry) -> DResult<String> {
     let is_test = matches!(ctx.crate_name, crate::CrateName::Test);
     match ctx.target {
         ipe_ir::Target::Native | ipe_ir::Target::WasmWasi if is_test => {
@@ -2125,6 +2169,9 @@ pub fn emit_program(ctx: &EmitCtx, program: &Program) -> DResult<EmittedProject>
     // path that renders the spine directly); the check is a no-op unless
     // `ctx.wasm_hydrate_mode` is set.
     check_hydration_state_fields(ctx, program)?;
+    // The one entry fact both layouts render `fn main` from; a program with
+    // no `main` stops here, before any Rust is written.
+    let entry = program_entry(ctx, program)?;
 
     // Partition every user item by the Rust file it belongs in. The
     // number of DISTINCT `RustFileId::IpeModule` buckets — NEVER counting the
@@ -2287,7 +2334,7 @@ pub fn emit_program(ctx: &EmitCtx, program: &Program) -> DResult<EmittedProject>
             }
         }
 
-        file.push(&epilogue_for_target(ctx)?);
+        file.push(&epilogue_for_target(ctx, entry)?);
         let mut out = file.render();
 
         // Shape-app entry switch (Native and WASI): an entry whose run form is
@@ -2299,7 +2346,7 @@ pub fn emit_program(ctx: &EmitCtx, program: &Program) -> DResult<EmittedProject>
             ctx.target,
             ipe_ir::Target::Native | ipe_ir::Target::WasmWasi
         ) {
-            let shape_app = ipe_ir::EntryRun::ShapeApp.is_entry_of(program);
+            let shape_app = entry.run() == ipe_ir::EntryRun::ShapeApp;
             let renders_shape_app = SHAPE_APP_RETURN_TYPES.iter().any(|sig| out.contains(sig));
             if shape_app != renders_shape_app {
                 return Err(Diagnostic::CompilerBug {
@@ -4090,6 +4137,7 @@ fn hydration_target_field_types<'p>(
 /// `epilogue` rendering, and the shape-app entry-switch assertion.
 pub fn emit_spine(ctx: &EmitCtx, program: &Program) -> DResult<String> {
     check_hydration_state_fields(ctx, program)?;
+    let entry = program_entry(ctx, program)?;
 
     // The same one-joiner layout as the single-file path, minus the user
     // functions (they are `emit_module_file`'s).
@@ -4116,7 +4164,7 @@ pub fn emit_spine(ctx: &EmitCtx, program: &Program) -> DResult<String> {
 
     file.push(&prelude_section(ctx)?);
     file.push(crate::emit_web::page_renderer_item(ctx));
-    file.push(&epilogue_for_target(ctx)?);
+    file.push(&epilogue_for_target(ctx, entry)?);
     let mut out = file.render();
 
     // Shape-app entry switch in the spine (Native and WASI): `ipe_main` lives
@@ -4128,7 +4176,7 @@ pub fn emit_spine(ctx: &EmitCtx, program: &Program) -> DResult<String> {
         ctx.target,
         ipe_ir::Target::Native | ipe_ir::Target::WasmWasi
     ) {
-        let main_returns_shape_leaf = ipe_ir::EntryRun::ShapeApp.is_entry_of(program);
+        let main_returns_shape_leaf = entry.run() == ipe_ir::EntryRun::ShapeApp;
         // The independent second witness, as in the single-file layout: the
         // run form of the function rendered as `ipe_main`, found by its
         // emitted name rather than through `Module.entry`.

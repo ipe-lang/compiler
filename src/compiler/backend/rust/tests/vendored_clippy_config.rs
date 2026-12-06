@@ -18,11 +18,12 @@ use ipe_ir::{ModPath, Module, Program, Target};
 const RUNTIME_CLIPPY_TOML: &str = include_str!("../../../../runtime/rust/clippy.toml");
 
 /// Build a body-free single-module `Program` plus the `Interner` that names it.
+#[allow(clippy::expect_used)] // a fixed fixture cannot fail
 fn minimal_program() -> (Program, Interner) {
     let mut interner = Interner::new();
     #[allow(clippy::expect_used)] // interning a fixed literal cannot fail
     let main = interner.intern("Main").expect("intern");
-    let program = Program {
+    let mut program = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
         modules: vec![Module {
@@ -70,6 +71,7 @@ fn minimal_program() -> (Program, Interner) {
             uses_async_runtime: false,
         }],
     };
+    entry::give_main(&mut program, &mut interner).expect("a `Main` fixture takes a `main`");
     (program, interner)
 }
 
@@ -123,3 +125,6 @@ fn dep_model_emits_carry_no_root_clippy_toml() {
         );
     }
 }
+
+#[path = "support/entry.rs"]
+mod entry;

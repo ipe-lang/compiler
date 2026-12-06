@@ -86,6 +86,21 @@ fn enum_def(name: ipe_intern::Symbol, variant: ipe_intern::Symbol, home: ModPath
     }
 }
 
+/// A zero-param `-> ()` function returning `()`, owned by `home`: a runnable
+/// program entry.
+const fn unit_main(id: u32, name: ipe_intern::Symbol, home: ModPath) -> Func {
+    Func {
+        id: FuncId::from_raw(id),
+        name,
+        home,
+        type_params: vec![],
+        row_params: vec![],
+        params: vec![],
+        ret: IrType::Unit,
+        body: Expr::Unit,
+    }
+}
+
 /// A zero-param `-> Int` function returning `0`, owned by `home`.
 const fn int_func(id: u32, name: ipe_intern::Symbol, home: ModPath) -> Func {
     Func {
@@ -122,8 +137,9 @@ fn build_two_module(interner: &mut Interner) -> DResult<(Program, ModPath, ModPa
     ];
     module.funcs = vec![
         int_func(0, lib_helper, lib_home.clone()),
-        int_func(1, main_fn, main_home.clone()),
+        unit_main(1, main_fn, main_home.clone()),
     ];
+    module.entry = Some(FuncId::from_raw(1));
 
     Ok((
         Program {
@@ -167,8 +183,9 @@ fn build_two_module_db(interner: &mut Interner) -> DResult<(Program, ModPath, Mo
     ];
     module.funcs = vec![
         int_func(0, lib_helper, lib_home.clone()),
-        int_func(1, main_fn, main_home.clone()),
+        unit_main(1, main_fn, main_home.clone()),
     ];
+    module.entry = Some(FuncId::from_raw(1));
 
     Ok((
         Program {
@@ -327,9 +344,7 @@ fn entry_main_rs(ret: &IrType, split: bool, entry: bool) -> DResult<String> {
     let mut interner = Interner::new();
     let (mut program, lib_home, main_home) = build_two_module(&mut interner)?;
     for module in &mut program.modules {
-        if entry {
-            module.entry = Some(FuncId::from_raw(1));
-        }
+        module.entry = entry.then_some(FuncId::from_raw(1));
         for func in &mut module.funcs {
             if func.id == FuncId::from_raw(1) {
                 func.ret = ret.clone();
@@ -392,21 +407,77 @@ fn a_task_entry_blocks_on_in_both_layouts() -> DResult<()> {
     Ok(())
 }
 
-/// The spine emit refuses an `ipe_main` that returns a shape app the IR names
-/// no entry for, the same two-witness check the single-file layout makes.
+/// An `ipe_main` the IR names no entry for is refused in both layouts, for
+/// every run form: the epilogue would call a function the program does not
+/// name as its entry. The refusal is an `ipe`-time `CompilerBug`, never a
+/// crate `cargo` refuses.
 #[test]
-fn a_spine_shape_main_without_an_ir_entry_is_a_compiler_bug() {
-    let got = entry_main_rs(&IrType::WorkerApp, true, false);
-    assert!(
-        matches!(
-            got,
-            Err(ipe_diagnostics::Diagnostic::CompilerBug {
-                where_: "ipe_backend_rust::project::emit_spine::shape_app_entry_switch",
-                ..
-            })
-        ),
-        "an IR/`ipe_main` disagreement must be refused: {got:?}"
-    );
+fn an_ipe_main_without_an_ir_entry_is_a_compiler_bug() {
+    for ret in [IrType::WorkerApp, IrType::Unit] {
+        for split in [true, false] {
+            let got = entry_main_rs(&ret, split, false);
+            assert!(
+                matches!(
+                    got,
+                    Err(ipe_diagnostics::Diagnostic::CompilerBug {
+                        where_: "ipe_backend_rust::project::program_entry",
+                        ..
+                    })
+                ),
+                "an IR/`ipe_main` disagreement must be refused ({ret:?}, split: {split}): {got:?}"
+            );
+        }
+    }
+}
+
+/// A program with no `main` at all is refused at `ipe` time with IPE-L0136
+/// in both layouts and through the spine entry point: the epilogue's
+/// `fn main` calls `ipe_main`, which such a crate never defines, so emitting
+/// it would hand `cargo` an `E0425`.
+#[test]
+fn a_program_without_main_is_refused_with_l0136() -> DResult<()> {
+    for split in [true, false] {
+        let mut interner = Interner::new();
+        let (mut program, lib_home, main_home) = build_two_module(&mut interner)?;
+        let value = interner.intern("value")?;
+        for module in &mut program.modules {
+            module.entry = None;
+            for func in &mut module.funcs {
+                if func.id == FuncId::from_raw(1) {
+                    func.name = value;
+                }
+                if !split && func.home == lib_home {
+                    func.home = main_home.clone();
+                }
+            }
+        }
+        let backend = RustBackend::new(&interner);
+        let refused = |got: Option<&ipe_diagnostics::Diagnostic>| {
+            matches!(
+                got,
+                Some(ipe_diagnostics::Diagnostic::Lower {
+                    msg: ipe_diagnostics::LowerError::MissingEntryMain,
+                    ..
+                })
+            )
+        };
+        let emitted = backend.emit(&program);
+        assert!(
+            refused(emitted.as_ref().err()),
+            "emit (split: {split}): {:?}",
+            emitted.err()
+        );
+        let spine = backend.emit_spine(&program);
+        assert!(
+            refused(spine.as_ref().err()),
+            "emit_spine (split: {split}): {:?}",
+            spine.err()
+        );
+        if let Err(diag) = emitted {
+            assert_eq!(diag.code(), ipe_diagnostics::IPE_L0136);
+        }
+    }
+    Ok(())
 }
 
 /// A lowered entry that is not the function rendered as `ipe_main` is refused
@@ -454,7 +525,7 @@ fn a_shape_signature_without_an_ir_entry_is_a_compiler_bug() {
         matches!(
             got,
             Err(ipe_diagnostics::Diagnostic::CompilerBug {
-                where_: "ipe_backend_rust::project::emit_program::shape_app_entry_switch",
+                where_: "ipe_backend_rust::project::program_entry",
                 ..
             })
         ),

@@ -29,11 +29,12 @@ use ipe_ir::{ModPath, Module, Program, Target};
 
 /// Build the minimal `Program` + the `Interner` used to construct it.
 /// Returns both because `RustBackend` borrows the interner for symbol resolution.
+#[allow(clippy::expect_used)] // a fixed fixture cannot fail
 fn minimal_wasm_program() -> (Program, Interner) {
     let mut interner = Interner::new();
     #[allow(clippy::expect_used)]
     let main = interner.intern("Main").expect("intern");
-    let program = Program {
+    let mut program = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
         modules: vec![Module {
@@ -81,6 +82,7 @@ fn minimal_wasm_program() -> (Program, Interner) {
             uses_async_runtime: false,
         }],
     };
+    entry::give_main(&mut program, &mut interner).expect("a `Main` fixture takes a `main`");
     (program, interner)
 }
 
@@ -253,3 +255,6 @@ fn wasm_vendored_manifest_excludes_server_db_web_features() {
         );
     }
 }
+
+#[path = "support/entry.rs"]
+mod entry;

@@ -1,0 +1,35 @@
+# Stdlib doc-comment blocks that meet their compile verdict but whose runnable
+# program (`IPE_E2E=1`) does not yet build and exit cleanly, one `Module:line`
+# key per line (the block's first source line). This list may only shrink: an
+# unlisted failing block is red, and so is a listed block that now runs. Fix
+# the compiler, then delete its line here. The list is generated, never
+# hand-edited:
+#   IPE_E2E=1 cargo nextest run -p ipe --lib doc::tests::dump_doc_examples_run_rot --run-ignored only
+Ipe.List:153
+Ipe.List:166
+Ipe.List:207
+Ipe.List:233
+Ipe.List:270
+Ipe.List:309
+Ipe.List:364
+Ipe.List:379
+Ipe.List:503
+Ipe.List:518
+Ipe.List:531
+Ipe.List:572
+Ipe.Maybe:165
+Ipe.Maybe:176
+Ipe.Parser:222
+Ipe.Result:110
+Ipe.Result:121
+Ipe.Result:132
+Ipe.Result:145
+Ipe.Result:170
+Ipe.Result:181
+Ipe.Result:51
+Ipe.Result:75
+Ipe.Result:87
+Ipe.Result:99
+Ipe.Set:68
+Ipe.Task:364
+Ipe.Task:60

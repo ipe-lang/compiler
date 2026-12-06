@@ -37,8 +37,12 @@ use ipe_ir::{
     OnFormKind, Pat, Program, TypeDef, Variant,
 };
 
-fn emit(interner: &Interner, prog: &Program) -> DResult<String> {
-    let emitted = RustBackend::new(interner).emit(prog)?;
+fn emit(interner: &mut Interner, prog: &Program) -> DResult<String> {
+    let emitted = {
+        let mut prog = prog.clone();
+        entry::give_main(&mut prog, interner)?;
+        RustBackend::new(interner).emit(&prog)
+    }?;
     emitted
         .files
         .get("src/main.rs")
@@ -188,7 +192,7 @@ fn wrap_program(i: &mut Interner) -> DResult<Program> {
 fn tuple_subpattern_in_ctor_arm_renders() -> DResult<()> {
     let mut i = Interner::new();
     let prog = wrap_program(&mut i)?;
-    let src = emit(&i, &prog)?;
+    let src = emit(&mut i, &prog)?;
 
     // The constructor pattern's tuple sub-pattern renders as `(a, b)`.
     assert!(
@@ -272,7 +276,7 @@ fn unit_value_and_type_render() -> DResult<()> {
             uses_async_runtime: false,
         }],
     };
-    let src = emit(&i, &prog)?;
+    let src = emit(&mut i, &prog)?;
 
     // A zero-parameter binding is a CAF (constant applicative form): its body is
     // evaluated once behind a share-once cell, so the unit value `()` is produced
@@ -312,7 +316,7 @@ fn build_and_assert(
     }
     let runtime = e2e_support::require_runtime().into_path_buf();
 
-    let emitted = RustBackend::new(interner).emit(prog)?;
+    let emitted = RustBackend::new(interner).emit(&entry::with_main(prog, interner))?;
 
     let run =
         seal_e2e::build_and_run_emitted(&emitted, &runtime, slot)?.map_err(seal_e2e::build_bug)?;
@@ -323,3 +327,6 @@ fn build_and_assert(
     );
     Ok(())
 }
+
+#[path = "support/entry.rs"]
+mod entry;

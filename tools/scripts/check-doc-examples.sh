@@ -7,12 +7,13 @@
 # FENCE MARKERS
 # ─────────────
 # Blocks are read by the same fence scan the doc renderer uses. A block with
-# `-->` annotations on expression lines is also used for result-assertion in
-# the E2E tier (when IPE_E2E=1).
+# `-->` annotations on expression lines is also built and run to a clean exit
+# in the E2E tier (when IPE_E2E=1); its `-->` claims are not yet compared.
 #
 # EXIT
-#   0 — every block agrees with src/ipe-cli/src/doc_examples_rot.txt
-#   1 — a block disagrees with the ledger
+#   0 — every block agrees with src/ipe-cli/src/doc_examples_rot.txt and, in
+#       the E2E tier, src/ipe-cli/src/doc_examples_run_rot.txt
+#   1 — a block disagrees with a ledger
 #   2 — setup error (missing ipe binary)
 #
 set -euo pipefail
