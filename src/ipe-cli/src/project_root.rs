@@ -455,9 +455,10 @@ impl ProjectRoot {
     /// What the `dir` module `module` is to this project's builds.
     ///
     /// A program root is a module a build emits a `fn main` for: a `src/`
-    /// program [`EntrySet::Programs`] names, which `ipe build` builds, or the
-    /// test program `tests/Main.ipe`, which `ipe test` builds. Every other
-    /// module, a library's exposed modules included, is judged on its own.
+    /// program [`EntrySet::Programs`] names, which `ipe dev build` and
+    /// `ipe release build` build, or the test program `tests/Main.ipe`, which
+    /// `ipe test` builds. Every other module, a library's exposed modules
+    /// included, is judged on its own.
     #[must_use]
     pub fn entry_role(&self, dir: SourceDir, module: &[String]) -> ipe_db::EntryRole {
         let is_root = match dir {

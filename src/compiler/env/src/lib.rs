@@ -17,6 +17,7 @@
 //! value out under its own name.
 
 pub mod artifact;
+pub mod doc_example_shard;
 pub mod oracle_target;
 
 use std::env::VarError;

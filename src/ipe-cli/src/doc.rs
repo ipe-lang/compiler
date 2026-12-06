@@ -116,6 +116,7 @@ use std::sync::OnceLock;
 
 use ipe_diagnostics::TyDoc;
 use ipe_docs::{CommandInfo, Index, html};
+use ipe_env::doc_example_shard::{self as example_shard, Shard as ExampleShard};
 use ipe_intern::Interner;
 use ipe_types::{Ty, VarNamer, ty_to_doc};
 
@@ -4561,67 +4562,6 @@ impl ExampleTier {
     }
 }
 
-/// The environment variable naming the one slice of the doc-example gate this
-/// process judges; unset, the gate judges every block. CI's
-/// `doc-examples-run` matrix sets it to its `shard`, so its jobs partition the
-/// blocks by construction.
-const EXAMPLE_SHARD_VAR: &str = "IPE_DOC_EXAMPLES_SHARD";
-
-/// Every spelling [`EXAMPLE_SHARD_VAR`] admits, in slice order. Their count
-/// is the slice count, and the `doc-examples-run` matrix lists exactly these.
-const EXAMPLE_SHARD_SPELLINGS: [&str; 6] = ["1", "2", "3", "4", "5", "6"];
-
-/// Which blocks of the doc-example gate one process judges.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ExampleShard {
-    /// Every block.
-    Whole,
-    /// The blocks whose ordinal within their class is this position of
-    /// [`EXAMPLE_SHARD_SPELLINGS`] modulo its length.
-    Slice(usize),
-}
-
-impl ExampleShard {
-    /// The slice the raw [`EXAMPLE_SHARD_VAR`] value names; unset is
-    /// [`ExampleShard::Whole`].
-    ///
-    /// # Errors
-    /// [`CliError::EnvSwitchNotRecognised`] for a set value outside
-    /// [`EXAMPLE_SHARD_SPELLINGS`], the empty and the non-UTF-8 value
-    /// included: a malformed slice never falls back to judging every block or
-    /// none.
-    fn parse(raw: Option<&std::ffi::OsStr>) -> Result<Self, CliError> {
-        let Some(raw) = raw else {
-            return Ok(Self::Whole);
-        };
-        EXAMPLE_SHARD_SPELLINGS
-            .iter()
-            .position(|spelling| raw == std::ffi::OsStr::new(spelling))
-            .map(Self::Slice)
-            .ok_or_else(|| CliError::EnvSwitchNotRecognised {
-                var: EXAMPLE_SHARD_VAR,
-                got: crate::style::TerminalSafe::sanitize(&raw.to_string_lossy()),
-                admitted: EXAMPLE_SHARD_SPELLINGS.to_vec(),
-            })
-    }
-
-    /// Whether the block with `ordinal` within its class is this slice's.
-    fn owns(self, ordinal: usize) -> bool {
-        match self {
-            Self::Whole => true,
-            Self::Slice(index) => ordinal.checked_rem(EXAMPLE_SHARD_SPELLINGS.len()) == Some(index),
-        }
-    }
-
-    /// The slice's spelling, for the summary line; `None` for every block.
-    fn spelling(self) -> Option<&'static str> {
-        match self {
-            Self::Whole => None,
-            Self::Slice(index) => EXAMPLE_SHARD_SPELLINGS.get(index).copied(),
-        }
-    }
-}
-
 /// What a compiled doc-comment block asks of the type-checker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ExampleExpect {
@@ -5516,7 +5456,11 @@ fn ledger_problems(run: &ExampleRun, compile_rot: &str, run_rot: &str) -> Vec<St
 /// # Errors
 /// [`CliError::DocExamplesFailed`] when the run disagrees with a ledger.
 fn check_examples() -> Result<(), CliError> {
-    let shard = ExampleShard::parse(ipe_env::var_os(EXAMPLE_SHARD_VAR).as_deref())?;
+    let shard = example_shard::from_env().map_err(|refused| CliError::EnvSwitchNotRecognised {
+        var: example_shard::SHARD_VAR,
+        got: crate::style::TerminalSafe::sanitize(&refused.raw().to_string_lossy()),
+        admitted: example_shard::SPELLINGS.to_vec(),
+    })?;
     let run = run_stdlib_examples(shard)?;
     let problems = ledger_problems(&run, DOC_EXAMPLES_ROT, DOC_EXAMPLES_RUN_ROT);
     let compile_rot = rot_ledger(DOC_EXAMPLES_ROT);
@@ -5541,7 +5485,7 @@ fn check_examples() -> Result<(), CliError> {
                 "doc-example gate{}: {} of {} block(s) meet their verdict, {known} known to fail",
                 shard.spelling().map_or_else(String::new, |n| format!(
                     " (slice {n} of {})",
-                    EXAMPLE_SHARD_SPELLINGS.len()
+                    example_shard::SPELLINGS.len()
                 )),
                 run.total.saturating_sub(missed),
                 run.total
@@ -10158,34 +10102,6 @@ serve app
         assert!(ledger_problems(&run, compile_rot, "Ipe.A:3\n").is_empty());
     }
 
-    /// A set shard variable outside its spellings is refused, never read as
-    /// every block or none; unset is every block.
-    #[test]
-    fn a_malformed_example_shard_is_refused() {
-        use std::ffi::OsStr;
-        assert_eq!(ExampleShard::parse(None).ok(), Some(ExampleShard::Whole));
-        assert_eq!(
-            ExampleShard::parse(Some(OsStr::new("1"))).ok(),
-            Some(ExampleShard::Slice(0))
-        );
-        assert_eq!(
-            ExampleShard::parse(Some(OsStr::new("6"))).ok(),
-            Some(ExampleShard::Slice(5))
-        );
-        for raw in ["", "0", "7", "01", " 1", "1/6", "-1", "one"] {
-            assert!(
-                matches!(
-                    ExampleShard::parse(Some(OsStr::new(raw))),
-                    Err(CliError::EnvSwitchNotRecognised {
-                        var: EXAMPLE_SHARD_VAR,
-                        ..
-                    })
-                ),
-                "{raw:?} must be refused"
-            );
-        }
-    }
-
     /// The slices partition the stdlib's blocks: each block is judged by
     /// exactly one slice, and the runnable blocks are dealt evenly.
     #[test]
@@ -10194,9 +10110,7 @@ serve app
             .into_iter()
             .flat_map(|(module, src)| doc_examples(module, src))
             .collect();
-        let slices: Vec<ExampleShard> = (0..EXAMPLE_SHARD_SPELLINGS.len())
-            .map(ExampleShard::Slice)
-            .collect();
+        let slices: Vec<ExampleShard> = ExampleShard::slices().collect();
         let mut runnable_per_slice = vec![0usize; slices.len()];
         let mut deal = ExampleDeal::default();
         for block in &blocks {
@@ -10251,7 +10165,7 @@ serve app
     }
 
     /// The `doc-examples-run` CI matrix lists exactly
-    /// [`EXAMPLE_SHARD_SPELLINGS`], so every slice runs and no job is refused.
+    /// [`example_shard::SPELLINGS`], so every slice runs and no job is refused.
     #[test]
     fn the_ci_matrix_runs_every_example_slice() -> Result<(), String> {
         let workflow = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/ci.yml");
@@ -10267,12 +10181,16 @@ serve app
             .filter_map(|l| l.strip_suffix(']'))
             .flat_map(|l| l.split(", "))
             .collect();
-        if shards != EXAMPLE_SHARD_SPELLINGS {
+        if shards != example_shard::SPELLINGS {
             return Err(format!(
-                "doc-examples-run matrix {shards:?}, expected {EXAMPLE_SHARD_SPELLINGS:?}"
+                "doc-examples-run matrix {shards:?}, expected {:?}",
+                example_shard::SPELLINGS
             ));
         }
-        if !job.contains("IPE_DOC_EXAMPLES_SHARD: ${{ matrix.shard }}") {
+        if !job.contains(&format!(
+            "{}: ${{{{ matrix.shard }}}}",
+            example_shard::SHARD_VAR
+        )) {
             return Err("doc-examples-run does not hand its shard to the gate".to_owned());
         }
         Ok(())
