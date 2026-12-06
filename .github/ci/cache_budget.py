@@ -26,8 +26,10 @@ segment; it is judged by the same rule.
 
 The 10 GB repository cap evicts by LRU irrespective of whether the evicted
 entry would otherwise still be reachable, so our own growth can silently
-re-cost a key that would have hit; `BUDGET_BYTES` leaves 1 GB of headroom for
-one key rotation (8cg: the budget is the SUM ceiling, not a per-entry cap).
+re-cost a key that would have hit; `BUDGET_BYTES` is that cap, the SUM
+ceiling and not a per-entry cap (8cg). A job that runs only on the schedule
+saves no cache (its one run a day would evict entries the merge queue reads),
+so what counts toward the cap is the merge-queue and `main` path.
 
 Only `main` saves a rust-cache entry, so the store is evidence of what `main`
 saved, never of what a pull request changed. A `pull_request` or
@@ -123,10 +125,11 @@ _RUST_CACHE_SCHEME = re.compile(r"v[0-9]+-rust-")
 MAX_LISTING_BYTES = 8 * 1024 * 1024
 MAX_ENTRIES = 20_000
 GH_TIMEOUT_S = 120
-# 9 GiB: 1 GiB of headroom under GitHub's ~10 GiB repository cache cap, so one
-# key rotation (an old and a new generation briefly coexisting) never trips
-# LRU eviction of an entry that would otherwise still be hit.
-BUDGET_BYTES = 9 * 1024**3
+# GitHub's default repository cache limit, in decimal bytes: "By default, the
+# limit is 10 GB per repository" (docs.github.com/en/actions/reference/
+# workflows-and-actions/dependency-caching, "Usage limits and eviction
+# policy"; the page writes GB, never GiB).
+BUDGET_BYTES = 10_000_000_000
 # One line per listing page: its `total_count` and its entries, each carrying
 # the size a budget must sum.
 PAGE_JQ = "{total_count, actions_caches: [.actions_caches[] | {id, key, ref, size_in_bytes, created_at}]} | @json"

@@ -22,6 +22,9 @@ from cache_budget import Entry, Refused  # noqa: E402
 
 MAIN = "refs/heads/main"
 GiB = 1024**3
+# One byte over the budget, and a tenth of it.
+OVER = cache_budget.BUDGET_BYTES + 1
+SHARE = cache_budget.BUDGET_BYTES // 10
 STAMP = "2026-12-06T13:19:17.066417Z"
 T0 = cache_budget.parse_created(STAMP, "test")
 # Every prefix-key the fixtures below save under, so `check` judges them all live.
@@ -149,9 +152,16 @@ class TestCheck(unittest.TestCase):
         self.assertIn("one env_hash per rust-cache key family", cache_budget.check(entries, EVERY))
 
     def test_over_budget_is_refused(self) -> None:
-        entries = [Entry(1, "k", MAIN, int(9.1 * GiB), T0)]
+        entries = [Entry(1, "k", MAIN, OVER, T0)]
         with self.assertRaises(Refused):
             cache_budget.check(entries, EVERY)
+
+    def test_the_budget_is_githubs_decimal_10_gb(self) -> None:
+        # GitHub documents the cap as 10 GB; a GiB reading would certify a
+        # store GitHub is already evicting from, a 9 GiB one refuse a legal one.
+        cache_budget.check([Entry(1, "k", MAIN, 10_000_000_000, T0)], EVERY)  # does not raise
+        with self.assertRaises(Refused):
+            cache_budget.check([Entry(1, "k", MAIN, 10_000_000_001, T0)], EVERY)
 
     def test_exactly_at_budget_passes(self) -> None:
         entries = [Entry(1, "k", MAIN, cache_budget.BUDGET_BYTES, T0)]
@@ -471,9 +481,9 @@ class TestMain(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_unreachable_entries_are_not_footprint(self) -> None:
-        # The same 9.1 GiB is over budget while a step saves under its prefix,
+        # The same store is over budget while a step saves under its prefix,
         # and not footprint once no step does (the v0 -> v1 switch).
-        self.replies["repos/o/r/actions/caches"] = line(1, "v0-rust-e2e-Linux-x64-30002078-364ed4c0", int(9.1 * GiB))
+        self.replies["repos/o/r/actions/caches"] = line(1, "v0-rust-e2e-Linux-x64-30002078-364ed4c0", OVER)
         self.assertEqual(cache_budget.main([], self.env()), 1)
         shutil.rmtree(cache_budget.GITHUB_DIR)
         write_tree(cache_budget.GITHUB_DIR, *declared(*site_tree()))
@@ -494,7 +504,7 @@ class TestMain(unittest.TestCase):
         self.assertNotIn("ref=", listing_args[1])
 
     def test_over_budget_exits_one(self) -> None:
-        self.replies["repos/o/r/actions/caches"] = line(1, "k", int(9.1 * GiB))
+        self.replies["repos/o/r/actions/caches"] = line(1, "k", OVER)
         self.assertEqual(cache_budget.main([], self.env()), 1)
 
     def test_unstable_family_exits_one(self) -> None:
@@ -612,20 +622,20 @@ class TestSuperseded(unittest.TestCase):
     def test_the_v0_to_v1_switch_does_not_count_twice(self) -> None:
         # Every v0 entry of a full generation plus a full v1 generation is
         # twice the budget; only the generation a step restores is footprint.
-        jobs = [f"job{n}" for n in range(9)]
-        entries = [entry(n + 1, f"v0-rust-{j}-Linux-x64-30002078-364ed4c0", size=GiB) for n, j in enumerate(jobs)]
-        entries += [entry(n + 100, f"{V1}-{j}-Linux-x64-30002078-364ed4c0", size=GiB) for n, j in enumerate(jobs)]
-        self.assertIn("9 live entries", cache_budget.check(entries, frozenset({V1})))
+        jobs = [f"job{n}" for n in range(10)]
+        entries = [entry(n + 1, f"v0-rust-{j}-Linux-x64-30002078-364ed4c0", size=SHARE) for n, j in enumerate(jobs)]
+        entries += [entry(n + 100, f"{V1}-{j}-Linux-x64-30002078-364ed4c0", size=SHARE) for n, j in enumerate(jobs)]
+        self.assertIn("10 live entries", cache_budget.check(entries, frozenset({V1})))
         with self.assertRaises(Refused):
             cache_budget.check(entries, frozenset({V1, cache_budget.LEGACY_PREFIX_KEY}))
 
     def test_a_lock_bump_does_not_count_twice(self) -> None:
-        old = [entry(n + 1, f"{V1}-job{n}-Linux-x64-30002078-9e22855b", "2026-12-05T00:00:00Z", size=GiB) for n in range(9)]
-        new = [entry(n + 100, f"{V1}-job{n}-Linux-x64-30002078-364ed4c0", "2026-12-06T00:00:00Z", size=GiB) for n in range(9)]
-        self.assertIn("9 unreachable", cache_budget.check(old + new, frozenset({V1})))
+        old = [entry(n + 1, f"{V1}-job{n}-Linux-x64-30002078-9e22855b", "2026-12-05T00:00:00Z", size=SHARE) for n in range(10)]
+        new = [entry(n + 100, f"{V1}-job{n}-Linux-x64-30002078-364ed4c0", "2026-12-06T00:00:00Z", size=SHARE) for n in range(10)]
+        self.assertIn("10 unreachable", cache_budget.check(old + new, frozenset({V1})))
 
     def test_live_overflow_is_still_refused(self) -> None:
-        entries = [entry(n + 1, f"{V1}-job{n}-Linux-x64-30002078-364ed4c0", size=GiB) for n in range(9)]
+        entries = [entry(n + 1, f"{V1}-job{n}-Linux-x64-30002078-364ed4c0", size=SHARE) for n in range(10)]
         entries.append(entry(50, "freebsd-15.1-2.2.9-amd64-v3", size=1))
         with self.assertRaises(Refused):
             cache_budget.check(entries, frozenset({V1}))
@@ -832,7 +842,7 @@ class TestEvents(unittest.TestCase):
 
         def fake(args: list[str]) -> str:
             self.calls.append(args)
-            return line(1, "v0-rust-e2e-Linux-x64-30002078-364ed4c0", int(9.1 * GiB))
+            return line(1, "v0-rust-e2e-Linux-x64-30002078-364ed4c0", OVER)
 
         cache_budget._gh = fake
         self.tmp = tempfile.TemporaryDirectory()

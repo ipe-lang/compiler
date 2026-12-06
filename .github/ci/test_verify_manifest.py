@@ -1065,15 +1065,26 @@ class TestCacheWritersSaveMainOnly(unittest.TestCase):
         self.fx.workflow("ci.yml", _ci(step))
 
     def refusals(self) -> list[str]:
-        return [e for e in self.fx.errors() if "only main writes the cache" in e or "no `CACHE_WRITERS` row" in e]
+        return [
+            e
+            for e in self.fx.errors()
+            if "only main writes the cache" in e or "no ref writes the cache" in e or "no `CACHE_WRITERS` row" in e
+        ]
 
     def assertOneRefusal(self) -> None:
         self.assertEqual(len(self.refusals()), 1, self.fx.errors())
 
-    def test_freebsd_vm_disables_its_cache_off_main(self) -> None:
-        self.step("vmactions/freebsd-vm", "disable-cache: ${{ github.ref != 'refs/heads/main' }}\n")
+    def test_freebsd_vm_never_caches(self) -> None:
+        self.step("vmactions/freebsd-vm", 'disable-cache: "true"\n')
         self.assertEqual(self.fx.errors(), [])
-        for with_ in (None, "run: x\n", "disable-cache: true\n", "disable-cache: ${{ github.ref == 'refs/heads/main' }}\n"):
+        for with_ in (
+            None,
+            "run: x\n",
+            "disable-cache: true\n",
+            'disable-cache: "false"\n',
+            "disable-cache: ${{ github.ref != 'refs/heads/main' }}\n",
+            "disable-cache: ${{ github.ref == 'refs/heads/main' }}\n",
+        ):
             with self.subTest(with_=with_):
                 self.step("vmactions/freebsd-vm", with_)
                 self.assertOneRefusal()
@@ -1129,12 +1140,62 @@ class TestCacheWritersSaveMainOnly(unittest.TestCase):
         (e,) = self.refusals()
         self.assertIn("./.github/actions/c/action.yml", e)
 
+    def _schedule_only_hits(self, on: str, body: str) -> list[str]:
+        self.fx.workflow("ci.yml", _ci(body).replace("on: push\n", f"on: {on}\n"))
+        return [e for e in self.fx.errors() if "the workflow runs only on" in e]
+
+    def test_save_in_a_schedule_only_workflow_refused(self) -> None:
+        saving = (
+            f"steps:\n  - uses: actions/cache/save@{_SHA40}\n    if: {_MAIN}\n",
+            f"steps:\n  - uses: actions/cache@{_SHA40}\n    if: {_MAIN}\n",
+            f"steps:\n  - uses: Swatinem/rust-cache@{_SHA40}\n    with:\n      save-if: ${{{{ {_MAIN} }}}}\n",
+            "steps:\n  - uses: ./.github/actions/c\n",
+        )
+        self.fx.composite("c", f"runs:\n  using: composite\n  steps:\n    - uses: actions/cache/save@{_SHA40}\n      if: {_MAIN}\n")
+        for on in ("schedule", "workflow_dispatch", "[schedule, workflow_dispatch]", "{schedule: [{cron: '0 0 * * *'}]}"):
+            for body in saving:
+                with self.subTest(on=on, body=body):
+                    self.assertEqual(len(self._schedule_only_hits(on, body)), 1, self.fx.errors())
+        # One trigger on the merge-queue or `main` path and the cache serves it.
+        for on in ("[schedule, push]", "[schedule, workflow_dispatch, merge_group]", "[workflow_dispatch, pull_request]"):
+            for body in saving:
+                with self.subTest(on=on, body=body):
+                    self.assertEqual(self._schedule_only_hits(on, body), [])
+                    self.assertEqual(self.fx.errors(), [])
+        # A restore saves nothing.
+        restore = f"steps:\n  - uses: actions/cache/restore@{_SHA40}\n"
+        self.assertEqual(self._schedule_only_hits("schedule", restore), [])
+        self.assertEqual(self.fx.errors(), [])
+
+    def test_schedule_only_caller_turns_off_a_composite_cache(self) -> None:
+        self.fx.composite(
+            "c",
+            "inputs:\n  dep:\n    required: true\nruns:\n  using: composite\n  steps:\n"
+            f"    - if: inputs.dep == 'true'\n      uses: Swatinem/rust-cache@{_SHA40}\n"
+            f"      with:\n        save-if: ${{{{ {_MAIN} }}}}\n",
+        )
+        call = "steps:\n  - uses: ./.github/actions/c\n"
+        self.assertEqual(self._schedule_only_hits("schedule", call + '    with:\n      dep: "false"\n'), [])
+        self.assertEqual(self.fx.errors(), [])
+        # Passing "true", omitting the input, or passing a non-string runs the save.
+        for with_ in ('    with:\n      dep: "true"\n', "", "    with:\n      dep: false\n", '    with:\n      other: "false"\n'):
+            with self.subTest(with_=with_):
+                self.assertEqual(len(self._schedule_only_hits("schedule", call + with_)), 1, self.fx.errors())
+        # Any `if:` but the exact `inputs.<name> == 'true'` shape is assumed to run.
+        for cond in ("inputs.dep != 'false'", "inputs.dep == 'true' || true", "${{ inputs.dep == 'true' }}"):
+            with self.subTest(cond=cond):
+                self.fx.composite(
+                    "c",
+                    "inputs:\n  dep:\n    required: true\nruns:\n  using: composite\n  steps:\n"
+                    f'    - if: "{cond}"\n      uses: Swatinem/rust-cache@{_SHA40}\n'
+                    f"      with:\n        save-if: ${{{{ {_MAIN} }}}}\n",
+                )
+                self.assertEqual(len(self._schedule_only_hits("schedule", call + '    with:\n      dep: "false"\n')), 1)
+
     def test_save_under_a_default_ref_trigger_refused(self) -> None:
         saving = (
             f"steps:\n  - uses: actions/cache/save@{_SHA40}\n    if: {_MAIN}\n",
             f"steps:\n  - uses: Swatinem/rust-cache@{_SHA40}\n    with:\n      save-if: ${{{{ {_MAIN} }}}}\n",
-            f"steps:\n  - uses: vmactions/freebsd-vm@{_SHA40}\n    with:\n"
-            "      disable-cache: ${{ github.ref != 'refs/heads/main' }}\n",
             "steps:\n  - uses: ./.github/actions/c\n",
         )
         self.fx.composite("c", "runs:\n  using: composite\n  steps:\n    - uses: ./.github/actions/d\n")
@@ -1145,6 +1206,10 @@ class TestCacheWritersSaveMainOnly(unittest.TestCase):
                     self.fx.workflow("ci.yml", _ci(body).replace("on: push\n", f"on: {on}\n"))
                     hits = [e for e in self.fx.errors() if "the workflow also runs on" in e]
                     self.assertEqual(len(hits), 1, self.fx.errors())
+        # The FreeBSD VM step caches on no ref, so it saves nothing a foreign trigger could poison.
+        vm = f'steps:\n  - uses: vmactions/freebsd-vm@{_SHA40}\n    with:\n      disable-cache: "true"\n'
+        self.fx.workflow("ci.yml", _ci(vm).replace("on: push\n", "on: pull_request_target\n"))
+        self.assertEqual([e for e in self.fx.errors() if "the workflow also runs on" in e], [])
         for on in ("push", "[pull_request, merge_group, schedule, workflow_dispatch, release]"):
             for body in saving:
                 with self.subTest(on=on, body=body):
@@ -1711,7 +1776,7 @@ class TestTypedExpressionAndShellReads(unittest.TestCase):
             _ci(
                 f"steps:\n  - name: V\n    uses: vmactions/freebsd-vm@{_PINNED_SHA}\n"
                 "    env:\n      TAG: ${{ github.head_ref }}\n"
-                f"    with:\n      envs: 'TAG'\n      disable-cache: ${{{{ github.ref != 'refs/heads/main' }}}}\n{with_}"
+                f"    with:\n      envs: 'TAG'\n      disable-cache: \"true\"\n{with_}"
             ),
         )
 
@@ -7443,6 +7508,7 @@ jobs:
       - uses: ./.github/actions/release-target-toolchain
         with:
           target: ${{ matrix.target }}
+          dependency-cache: "true"
       - name: Check ipe + ipe-ffi-inspector
         shell: bash
         env:
@@ -7465,6 +7531,7 @@ jobs:
       - uses: ./.github/actions/release-target-toolchain
         with:
           target: ${{ matrix.target }}
+          dependency-cache: "false"
       - name: Check ipe + ipe-ffi-inspector
         shell: bash
         env:
@@ -7476,7 +7543,7 @@ jobs:
       - uses: actions/checkout@0000000000000000000000000000000000000000
       - uses: vmactions/freebsd-vm@0000000000000000000000000000000000000000
         with:
-          disable-cache: ${{ github.ref != 'refs/heads/main' }}
+          disable-cache: "true"
           prepare: pkg install -y rust
           run: |
             cargo check --release --locked --features wasi_run -p ipe -p ipe-ffi-inspector
@@ -7510,6 +7577,7 @@ jobs:
       - uses: ./.github/actions/release-target-toolchain
         with:
           target: ${{ matrix.target }}
+          dependency-cache: "true"
       - name: Build ipe + ipe-ffi-inspector
         shell: bash
         env:
@@ -7532,7 +7600,7 @@ jobs:
           ref: ${{ needs.resolve-tag.outputs.tag }}
       - uses: vmactions/freebsd-vm@0000000000000000000000000000000000000000
         with:
-          disable-cache: ${{ github.ref != 'refs/heads/main' }}
+          disable-cache: "true"
           prepare: pkg install -y rust
           run: |
             cargo build --release --locked --features wasi_run -p ipe -p ipe-ffi-inspector
@@ -7839,6 +7907,33 @@ class TestReleaseTargetParity(unittest.TestCase):
         head, _, _ = _RT_MANUAL.partition("  release-targets-freebsd:\n")
         self.assertRefused("release-targets.yml has no job 'release-targets-freebsd'", manual=head)
 
+    def test_dependency_cache_per_side_refused(self) -> None:
+        # The schedule-only legs cache nothing; the merge-queue and release legs keep theirs.
+        self.assertRefused(
+            "release-targets.yml job 'release-targets-native' step 2.with.dependency-cache is",
+            manual=self.swap(_RT_MANUAL, 'dependency-cache: "false"', 'dependency-cache: "true"'),
+        )
+        self.assertRefused(
+            "ci.yml job 'release-targets-run' step 2.with.dependency-cache is",
+            ci=self.swap(_RT_CI, 'dependency-cache: "true"', 'dependency-cache: "false"'),
+        )
+        self.assertRefused(
+            "release.yml job 'build' step 2.with.dependency-cache is",
+            release=self.swap(_RT_RELEASE, 'dependency-cache: "true"', 'dependency-cache: "false"'),
+        )
+        self.assertRefused(
+            "release-targets.yml job 'release-targets-native' step 2.with has keys",
+            manual=self.swap(_RT_MANUAL, '          dependency-cache: "false"\n', ""),
+        )
+        self.assertRefused(
+            "release-target-toolchain' step 2.if is",
+            toolchain=self.swap(_RT_TOOLCHAIN, "if: inputs.dependency-cache == 'true'", "if: inputs.dependency-cache != 'false'"),
+        )
+        self.assertRefused(
+            "release-target-toolchain' step 2 has keys",
+            toolchain=self.swap(_RT_TOOLCHAIN, "    - if: inputs.dependency-cache == 'true'\n      uses: Swatinem", "    - uses: Swatinem"),
+        )
+
     def test_freebsd_prelude_drift_refused(self) -> None:
         self.assertRefused(
             "release-targets.yml job 'release-targets-freebsd' step 2.with.prepare is",
@@ -7846,11 +7941,11 @@ class TestReleaseTargetParity(unittest.TestCase):
         )
         self.assertRefused(
             "release-targets.yml job 'release-targets-freebsd' step 2.with.disable-cache is",
-            manual=self.swap(_RT_MANUAL, "disable-cache: ${{ github.ref != 'refs/heads/main' }}", "disable-cache: false"),
+            manual=self.swap(_RT_MANUAL, 'disable-cache: "true"', "disable-cache: ${{ github.ref != 'refs/heads/main' }}"),
         )
         self.assertRefused(
             "release-targets.yml job 'release-targets-freebsd' step 2.with has keys",
-            manual=self.swap(_RT_MANUAL, "          disable-cache: ${{ github.ref != 'refs/heads/main' }}\n", ""),
+            manual=self.swap(_RT_MANUAL, '          disable-cache: "true"\n', ""),
         )
         self.assertRefused(
             "release-targets.yml job 'release-targets-freebsd' step 2.with has keys",
