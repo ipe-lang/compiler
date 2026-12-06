@@ -215,7 +215,7 @@ mod tests {
             ),
             top_level(task.clone(), map, Expr_::Unit),
             top_level(
-                task.clone(),
+                task,
                 backoff,
                 Expr_::VarKernel {
                     id: None,
