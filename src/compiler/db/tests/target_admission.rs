@@ -156,6 +156,9 @@ fn dotted(db: &IpeDatabase, home: &[Symbol]) -> String {
         .join(".")
 }
 
+/// One emit query's outcome, its emitted value dropped.
+type QueryOutcome = Result<(), (Diagnostic, Vec<Symbol>)>;
+
 /// The result of each of the four emit queries, by query name, with the error
 /// kept and the emitted value dropped.
 #[allow(clippy::expect_used)] // a test helper: a program that does not lower has no homes to emit
@@ -164,7 +167,7 @@ fn every_emit_query(
     root: SourceRoot,
     entry: SourceFile,
     config: BuildConfig,
-) -> Vec<(String, Result<(), (Diagnostic, Vec<Symbol>)>)> {
+) -> Vec<(String, QueryOutcome)> {
     let mut results = vec![
         (
             "emit_manifest".to_owned(),
