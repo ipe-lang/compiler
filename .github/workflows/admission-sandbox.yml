@@ -445,9 +445,9 @@ jobs:
       - name: Run admission jail inside FreeBSD VM
         uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
         with:
-          # The VM image and apt cache are saved only on `main`; off it the action
-          # neither saves nor restores (verify-manifest check 6).
-          disable-cache: ${{ github.ref != 'refs/heads/main' }}
+          # The VM image and apt cache are never cached: the ~1 GB image would
+          # evict the merge queue's caches (verify-manifest check 6).
+          disable-cache: "true"
           # `sync-time: false` passes `--sync-time off`, so the VM boot does
           # not wait on an NTP sync (an absent key passes no flag and leaves
           # the VM's own default); clock drift does not matter for the jail

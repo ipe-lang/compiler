@@ -113,8 +113,8 @@ Checks performed
      GitHub Actions expression function (`format(`, `join(`, `toJSON(`, or
      `fromJSON(` over a literal; any letter case) instead of naming it
      literally; and a step running a `CACHE_WRITERS` action that is not held
-     to saving only on `main` (an input pinned to `MAIN_ONLY_EXPR` /
-     `OFF_MAIN_EXPR`, a caching input absent, or an `if:` conjoining
+     to saving only on `main` (an input pinned to `MAIN_ONLY_EXPR`, to
+     `VM_CACHE_OFF`, a caching input absent, or an `if:` conjoining
      `github.ref == DEFAULT_BRANCH_REF`), or a subpath of a listed repo no
      row models, so every other ref restores `main`'s caches without
      evicting them; and such a saving step, direct or through a local
@@ -470,7 +470,9 @@ skipped. Limits are listed on `check_workflow_steps`. Likewise mold is
       release.yml's side `with: ref: ${{ needs.resolve-tag.outputs.tag }}`
       and nothing else, in a job that needs `resolve-tag`); `uses:
       ./.github/actions/release-target-toolchain` with `target: ${{
-      matrix.target }}`; and a `shell: bash` step whose `env` is exactly
+      matrix.target }}` and `dependency-cache: "false"` in release-targets.yml
+      (a job run only on the schedule saves no cache), `"true"` elsewhere;
+      and a `shell: bash` step whose `env` is exactly
       `TARGET: ${{ matrix.target }}` and whose `run` is exactly the one
       cargo line, `cargo <verb> --release --locked --features wasi_run
       --target "$TARGET" -p ipe -p ipe-ffi-inspector` (`check` in the
@@ -751,10 +753,13 @@ TEST_WATCHER_PRODUCER_MARKER = "needs.changes.outputs.tests == 'true'"
 # pull request, a merge group, a tag) is readable by no later run of another
 # ref, and it evicts the ones `main` saved from the shared budget; every
 # other ref restores `main`'s caches and saves none. SSOT: the ref and the
-# two expressions every cache-writing step is pinned to.
+# expression every cache-writing step is pinned to.
 DEFAULT_BRANCH_REF = "refs/heads/main"
 MAIN_ONLY_EXPR = "${{ github.ref == '" + DEFAULT_BRANCH_REF + "' }}"
-OFF_MAIN_EXPR = "${{ github.ref != '" + DEFAULT_BRANCH_REF + "' }}"
+# The FreeBSD VM action's `disable-cache` on every ref: its ~1 GB image would
+# evict the merge queue's caches for jobs that run only on the schedule, a
+# release, or an `install.sh` change, so it is never cached.
+VM_CACHE_OFF = "true"
 RUST_CACHE_REPO = "Swatinem/rust-cache"
 RUST_CACHE_SAVE_IF = MAIN_ONLY_EXPR
 # mold is installed only by the local composite, which pins the release digest.
@@ -5871,7 +5876,7 @@ class CacheWriter:
     @property
     def saves(self) -> bool:
         """The row lets the step save on `main` (otherwise it saves nowhere)."""
-        return self.main_if or any(want in (MAIN_ONLY_EXPR, OFF_MAIN_EXPR) for _, want in self.inputs)
+        return self.main_if or any(want == MAIN_ONLY_EXPR for _, want in self.inputs)
 
 
 # Every remote action that can save a cache, keyed by (`owner/repo`,
@@ -5884,8 +5889,9 @@ CACHE_WRITERS: dict[tuple[str, str], CacheWriter] = {
     # Saves from every ref unless `save-if` says otherwise.
     ("swatinem/rust-cache", "*"): CacheWriter(RUST_CACHE_REPO, (("save-if", RUST_CACHE_SAVE_IF),)),
     # `disable-cache` turns off both the restore and the save of the VM
-    # image and apt cache; the action has no save-only switch.
-    ("vmactions/freebsd-vm", "*"): CacheWriter("vmactions/freebsd-vm", (("disable-cache", OFF_MAIN_EXPR),)),
+    # image and apt cache; the action has no save-only switch, so it is
+    # pinned off on every ref (`VM_CACHE_OFF`).
+    ("vmactions/freebsd-vm", "*"): CacheWriter("vmactions/freebsd-vm", (("disable-cache", VM_CACHE_OFF),)),
     # Restores, then saves in a post step on a miss.
     ("actions/cache", ""): CacheWriter("actions/cache", main_if=True),
     ("actions/cache", "save"): CacheWriter("actions/cache/save", main_if=True),
@@ -5920,6 +5926,14 @@ CACHE_FREE: frozenset[tuple[str, str]] = frozenset({
 CACHE_SAVE_TRIGGERS: frozenset[str] = frozenset(
     {"push", "pull_request", "merge_group", "schedule", "workflow_dispatch", "release"}
 )
+# A workflow whose every trigger is one of these runs once a day at most: a
+# cache it saved would be read by its next run alone, while it evicts (the
+# store is one LRU under the 10 GB cap) entries the merge queue reads on every
+# run. Check 6 refuses a cache save in it.
+SCHEDULE_ONLY_TRIGGERS: frozenset[str] = frozenset({"schedule", "workflow_dispatch"})
+# A local composite step skipped unless the caller passes `"true"`: the one
+# `if:` shape `_reaches_cache_save` evaluates against the calling step's `with:`.
+_INPUT_TRUE_IF_RE = re.compile(r"inputs\.(?P<input>[A-Za-z0-9_-]+) == 'true'\Z")
 # `owner/repo` and the subpath (empty at the root) of a remote `uses:`.
 USES_SUBPATH_RE = re.compile(r"([^/@]+/[^/@]+)(?:/([^@]*))?(?:@|$)")
 
@@ -5977,9 +5991,8 @@ def _refuse_cache_save(st: Step, loc: str, errors: list[str]) -> None:
         got = w.get(key) if isinstance(w, dict) else None
         if got != want:
             must = "absent" if want is None else f"exactly {want!r}"
-            errors.append(
-                f"{loc} uses {row.name} with {key} {got!r} — it must be {must}, so only main writes the cache; refused"
-            )
+            goal = "no ref writes the cache" if want == VM_CACHE_OFF else "only main writes the cache"
+            errors.append(f"{loc} uses {row.name} with {key} {got!r} — it must be {must}, so {goal}; refused")
     why = _main_conjunct(st.raw.get("if")) if row.main_if else None
     if why is not None:
         errors.append(f"{loc} uses {row.name}, which saves a cache, but its {why}, so only main writes the cache; refused")
@@ -5988,14 +6001,30 @@ def _refuse_cache_save(st: Step, loc: str, errors: list[str]) -> None:
 def _reaches_cache_save(st: Step, actions: LocalActions, depth: int = 0) -> bool:
     """`st` runs a `CACHE_WRITERS` action that saves on `main`, itself or
     through the local composites it reaches (a chain past
-    `LOCAL_ACTION_DEPTH_LIMIT` is refused on its own)."""
+    `LOCAL_ACTION_DEPTH_LIMIT` is refused on its own). A composite step whose
+    `if:` is exactly `inputs.<name> == 'true'` is skipped only when `st`
+    passes `<name>` as a string other than `"true"`; any other `if:` is
+    assumed to run."""
     row = cache_writer(st.uses)
     if isinstance(row, CacheWriter) and row.saves:
         return True
     local = actions.lookup(st.uses)
     if local is None or depth >= LOCAL_ACTION_DEPTH_LIMIT:
         return False
-    return any(_reaches_cache_save(s, actions, depth + 1) for s in local.steps)
+    with_ = st.raw.get("with")
+    return any(
+        _reaches_cache_save(s, actions, depth + 1) for s in local.steps if not _skipped_by_caller(s, with_)
+    )
+
+
+def _skipped_by_caller(inner: Step, with_: object) -> bool:
+    """The composite step `inner` never runs under the caller's `with_`."""
+    cond = inner.raw.get("if")
+    m = _INPUT_TRUE_IF_RE.match(cond) if isinstance(cond, str) else None
+    if m is None or not isinstance(with_, dict):
+        return False
+    passed = with_.get(m["input"])
+    return isinstance(passed, str) and passed != "true"
 
 
 def _audit_step(st: Step, loc: str, policy: StepPolicy, errors: list[str]) -> None:
@@ -6179,7 +6208,7 @@ TOOL_INVOCATIONS: dict[str, dict[Argv, ToolRole]] = {
     "ci_health_surface.py": {(): _V},
     "deterministic_checks_output.py": {(): _O},
     "cache_prune.py": {(): _O},
-    "cache_budget.py": {(): _V},
+    "cache_budget.py": {(): _V, ("--prune",): _O},
 }
 # Maintainer-only invocations, each a tool and its leading flag (the words
 # after it are the maintainer's operands): each rewrites a committed file or
@@ -7337,6 +7366,7 @@ def check_workflow_steps(wfs: WorkflowSet, errors: list[str]) -> LocalActions:
         policy = replace(base_policy, workspace=wf.workspace)
         triggers = _triggers(wf.doc)
         foreign = "an unrecognised `on:`" if triggers is None else ", ".join(sorted(triggers - CACHE_SAVE_TRIGGERS))
+        schedule_only = "" if triggers is None or not triggers <= SCHEDULE_ONLY_TRIGGERS else ", ".join(sorted(triggers))
         wloc = f"{wf.fname}: workflow-level"
         _refuse_env_keys(_scoped_env(wf.doc, f"{wloc} env", errors), wloc, errors)
         _audit_defaults(wf.doc, wf.fname, policy.repo_top, errors)
@@ -7366,6 +7396,11 @@ def check_workflow_steps(wfs: WorkflowSet, errors: list[str]) -> LocalActions:
                         f"{stloc} saves a cache on `main`, but the workflow also runs on {foreign}, where "
                         "`github.ref` is the default branch while the run handles content no push to it made, "
                         "so the save writes the cache `main` and release runs restore; refused"
+                    )
+                if schedule_only and _reaches_cache_save(st, actions):
+                    errors.append(
+                        f"{stloc} saves a cache, but the workflow runs only on {schedule_only}: the one run a "
+                        "day that could read it evicts the caches the merge queue reads on every run; refused"
                     )
             _check_tool_job(wf, job, steps, jloc, root, errors)
 
@@ -8098,9 +8133,12 @@ _RELEASE_TARGET_SHELL = "bash"
 # names, so it is refused rather than read.
 _VM_ACTION_RE = re.compile(r"vmactions/freebsd-vm@[0-9a-f]{40}")
 _RUST_CACHE_PIN_RE = re.compile(r"Swatinem/rust-cache@[0-9a-f]{40}")
+# A rust-cache `prefix-key`: the key scheme and the step's composition digest,
+# whose value `cache_budget.prefix_key_errors` proves.
+_RUST_CACHE_PREFIX_KEY_RE = re.compile(r"v1-rust-[0-9a-f]{8}")
 _DTOLNAY_PIN_RE = re.compile(r"dtolnay/rust-toolchain@[0-9a-f]{40}")
 # The FreeBSD VM step's inputs but `run`.
-_VM_PRELUDE = {"disable-cache": OFF_MAIN_EXPR, "prepare": "pkg install -y rust"}
+_VM_PRELUDE = {"disable-cache": VM_CACHE_OFF, "prepare": "pkg install -y rust"}
 # A matrix `os` or `target`: a runner label or a target triple, nothing a
 # shell or an expression can read as syntax.
 _MATRIX_WORD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -8351,7 +8389,7 @@ _APT_INSTALL_RUN = (
 
 
 class _Pin:
-    """A `uses:` value matched by an exact pattern, not by equality."""
+    """A `uses:` or `with:` value matched by an exact pattern, not by equality."""
 
     def __init__(self, pattern: re.Pattern[str]) -> None:
         self.pattern = pattern
@@ -8586,11 +8624,17 @@ def _check_tag_need(job: dict, where: str, errors: list[str]) -> None:
         errors.append(f"check 23: {where} must need `{RELEASE_TAG_JOB}`, whose tag its checkout builds; refused")
 
 
+# The shared step's `dependency-cache` per side: release-targets.yml runs only
+# on the schedule and a dispatch, so its one run a day caches nothing that
+# would evict the merge queue's entries.
+_DEPENDENCY_CACHE = {_Side.CI: "true", _Side.MANUAL: "false", _Side.RELEASE: "true"}
+
+
 def _native_pins(side: _Side) -> tuple[dict, dict, dict]:
     verb = "build" if side is _Side.RELEASE else "check"
     return (
         _checkout_pin(side),
-        {"uses": RELEASE_TARGET_ACTION, "with": {"target": _MATRIX_TARGET}},
+        {"uses": RELEASE_TARGET_ACTION, "with": {"target": _MATRIX_TARGET, "dependency-cache": _DEPENDENCY_CACHE[side]}},
         {
             "shell": _RELEASE_TARGET_SHELL,
             "env": {"TARGET": _MATRIX_TARGET},
@@ -8607,8 +8651,8 @@ def _check_native_job(side: _Side, job: dict, where: str, errors: list[str]) -> 
     pins = _native_pins(side)
     whys = (
         "a release-target job's first step is its one checkout, of the tag on release.yml's side",
-        f"the second step is exactly `uses: {RELEASE_TARGET_ACTION}` with `target: {_MATRIX_TARGET}`, so "
-        "nothing runs between the checkout and the shared step",
+        f"the second step is exactly `uses: {RELEASE_TARGET_ACTION}` with `target: {_MATRIX_TARGET}` and "
+        f"`dependency-cache: {_DEPENDENCY_CACHE[side]!r}`, so nothing runs between the checkout and the shared step",
         "the third step runs exactly the job's one cargo line under bash, so nothing runs between the shared "
         "step and the cargo command",
     )
@@ -8691,10 +8735,14 @@ def _refuse_once(errors: list[str], message: str) -> None:
 # table is never reached before a cargo command.
 _LOCAL_ACTION_PINS: dict[str, tuple[dict, list[dict]]] = {
     RELEASE_TARGET_ACTION: (
-        {"target": {"required": True}},
+        {"target": {"required": True}, "dependency-cache": {"required": True}},
         [
             {"uses": _TOOLCHAIN_ACTION, "with": {"targets": "${{ inputs.target }}"}},
-            {"uses": _Pin(_RUST_CACHE_PIN_RE), "with": {"save-if": RUST_CACHE_SAVE_IF}},
+            {
+                "if": "inputs.dependency-cache == 'true'",
+                "uses": _Pin(_RUST_CACHE_PIN_RE),
+                "with": {"prefix-key": _Pin(_RUST_CACHE_PREFIX_KEY_RE), "save-if": RUST_CACHE_SAVE_IF},
+            },
             {"if": "contains(inputs.target, 'musl')", "uses": APT_INSTALL_ACTION, "with": {"packages": "musl-tools"}},
         ],
     ),

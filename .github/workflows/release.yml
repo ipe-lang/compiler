@@ -89,6 +89,7 @@ jobs:
       - uses: ./.github/actions/release-target-toolchain
         with:
           target: ${{ matrix.target }}
+          dependency-cache: "true"
       - name: Build ipe + ipe-ffi-inspector
         shell: bash
         env:
@@ -142,9 +143,9 @@ jobs:
       - name: Build in FreeBSD VM
         uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
         with:
-          # The VM image and apt cache are saved only on `main`; off it the action
-          # neither saves nor restores (verify-manifest check 6).
-          disable-cache: ${{ github.ref != 'refs/heads/main' }}
+          # The VM image and apt cache are never cached: the ~1 GB image would
+          # evict the merge queue's caches (verify-manifest check 6).
+          disable-cache: "true"
           prepare: pkg install -y rust
           run: |
             cargo build --release --locked --features wasi_run -p ipe -p ipe-ffi-inspector
