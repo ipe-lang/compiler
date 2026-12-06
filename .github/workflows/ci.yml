@@ -3207,9 +3207,15 @@ jobs:
   # The repository-wide Actions cache store stays inside its 10 GB cap with
   # one live key family per `Swatinem/rust-cache` job (.github/ci/cache_budget.py):
   # proof that a cache key is a function of declared inputs alone, and that
-  # our own growth never evicts an entry that would otherwise still be hit. A
-  # red on the nightly makes `nightly-green` hold every merge until the
-  # drifting input or the oversized entry is found and removed.
+  # our own growth never evicts an entry that would otherwise still be hit.
+  # Only `main` saves a rust-cache entry, so the store is evidence of `main`
+  # alone: a `pull_request` or `merge_group` run judges the committed half
+  # (every rust-cache step's `prefix-key` and toolchain wiring), every other
+  # run the live store. An entry no step of this tree can restore (an
+  # undeclared `prefix-key`, an older lock generation) is not footprint, so a
+  # legitimate re-key never counts twice; static.yml's `cache-prune` deletes
+  # it. A red on the nightly makes `nightly-green` hold every merge until the
+  # drifting input or the oversized entry is removed.
   cache-budget:
     name: cache-budget
     runs-on: ubuntu-latest
@@ -3220,8 +3226,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-          sparse-checkout: .github/ci/cache_budget.py
+          sparse-checkout: |
+            .github/workflows
+            .github/actions
+            .github/ci/cache_budget.py
+            .github/ci/strict_yaml.py
+            .github/ci/gha_expr.py
+            .github/ci/requirements.txt
           sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install PyYAML
+        run: 'PIP_CONFIG_FILE=/dev/null python3 -m pip install --isolated --require-hashes --only-binary :all: -r "$GITHUB_WORKSPACE/.github/ci/requirements.txt"'
       - name: The repository's Actions-cache store is under budget, one key family per job
         env:
           GH_TOKEN: ${{ github.token }}

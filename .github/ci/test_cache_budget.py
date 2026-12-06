@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -20,10 +22,18 @@ from cache_budget import Entry, Refused  # noqa: E402
 
 MAIN = "refs/heads/main"
 GiB = 1024**3
+STAMP = "2026-12-06T13:19:17.066417Z"
+T0 = cache_budget.parse_created(STAMP, "test")
+# Every prefix-key the fixtures below save under, so `check` judges them all live.
+EVERY = frozenset({"v0-rust", "v1-rust-aaaaaaaa", "v1-rust-bbbbbbbb"})
+
+
+def at(stamp: str) -> cache_budget.Created:
+    return cache_budget.parse_created(stamp, "test")
 
 
 def page(*entries: tuple[int, str, str, int], total: int | None = None) -> str:
-    caches = [{"id": i, "key": k, "ref": r, "size_in_bytes": s} for i, k, r, s in entries]
+    caches = [{"id": i, "key": k, "ref": r, "size_in_bytes": s, "created_at": STAMP} for i, k, r, s in entries]
     return json.dumps({"total_count": len(caches) if total is None else total, "actions_caches": caches})
 
 
@@ -34,8 +44,8 @@ def line(eid: int, key: str, size: int, ref: str = MAIN) -> str:
 class TestKeyFamilies(unittest.TestCase):
     def test_one_env_hash_per_prefix_is_stable(self) -> None:
         entries = [
-            Entry(1, "v0-rust-test-prep-Linux-x64-ce837e4a-9e22855b", MAIN, 1),
-            Entry(2, "v0-rust-test-prep-Linux-x64-ce837e4a-aaaaaaaa", MAIN, 1),
+            Entry(1, "v0-rust-test-prep-Linux-x64-ce837e4a-9e22855b", MAIN, 1, T0),
+            Entry(2, "v0-rust-test-prep-Linux-x64-ce837e4a-aaaaaaaa", MAIN, 1, T0),
         ]
         self.assertEqual(cache_budget.unstable_families(entries), {})
 
@@ -43,8 +53,8 @@ class TestKeyFamilies(unittest.TestCase):
         # The live shape a stray runner-image toolchain produced: every
         # committed input (lock_hash 9e22855b) held still, the env_hash moved.
         entries = [
-            Entry(1, "v0-rust-e2e-Linux-x64-0a77d23d-9e22855b", MAIN, 1),
-            Entry(2, "v0-rust-e2e-Linux-x64-ce837e4a-9e22855b", MAIN, 1),
+            Entry(1, "v0-rust-e2e-Linux-x64-0a77d23d-9e22855b", MAIN, 1, T0),
+            Entry(2, "v0-rust-e2e-Linux-x64-ce837e4a-9e22855b", MAIN, 1, T0),
         ]
         self.assertEqual(
             cache_budget.unstable_families(entries),
@@ -56,21 +66,21 @@ class TestKeyFamilies(unittest.TestCase):
         # committed file (lock_hash): the old and new entries coexist until LRU
         # eviction and are two declared generations, never a red.
         entries = [
-            Entry(1, "v0-rust-e2e-Linux-x64-0a77d23d-9e22855b", MAIN, 1),
-            Entry(2, "v0-rust-e2e-Linux-x64-ce837e4a-aaaaaaaa", MAIN, 1),
+            Entry(1, "v0-rust-e2e-Linux-x64-0a77d23d-9e22855b", MAIN, 1, T0),
+            Entry(2, "v0-rust-e2e-Linux-x64-ce837e4a-aaaaaaaa", MAIN, 1, T0),
         ]
         self.assertEqual(cache_budget.unstable_families(entries), {})
-        self.assertIn("one env_hash per rust-cache key family", cache_budget.check(entries))
+        self.assertIn("one env_hash per rust-cache key family", cache_budget.check(entries, EVERY))
 
     def test_different_job_prefixes_are_judged_apart(self) -> None:
         entries = [
-            Entry(1, "v0-rust-e2e-Linux-x64-0a77d23d-9e22855b", MAIN, 1),
-            Entry(2, "v0-rust-test-prep-Linux-x64-ce837e4a-aaaaaaaa", MAIN, 1),
+            Entry(1, "v0-rust-e2e-Linux-x64-0a77d23d-9e22855b", MAIN, 1, T0),
+            Entry(2, "v0-rust-test-prep-Linux-x64-ce837e4a-aaaaaaaa", MAIN, 1, T0),
         ]
         self.assertEqual(cache_budget.unstable_families(entries), {})
 
     def test_keys_outside_the_rust_cache_scheme_carry_no_family(self) -> None:
-        entries = [Entry(1, "Linux-static-dlmalloc-" + "a" * 64, MAIN, 1)]
+        entries = [Entry(1, "Linux-static-dlmalloc-" + "a" * 64, MAIN, 1, T0)]
         self.assertEqual(cache_budget.key_families(entries), {})
 
 
@@ -87,16 +97,16 @@ class TestCompositionTransition(unittest.TestCase):
         # share job and lock_hash, differ in env_hash, and coexist until LRU
         # eviction. Their prefixes name two compositions, so no family drifts.
         entries = [
-            Entry(1, f"{OLD}-849359f8-364ed4c0", MAIN, 1),
-            Entry(2, f"{NEW}-c3f45a1c-364ed4c0", MAIN, 1),
+            Entry(1, f"{OLD}-849359f8-364ed4c0", MAIN, 1, T0),
+            Entry(2, f"{NEW}-c3f45a1c-364ed4c0", MAIN, 1, T0),
         ]
         self.assertEqual(cache_budget.unstable_families(entries), {})
-        self.assertIn("one env_hash per rust-cache key family", cache_budget.check(entries))
+        self.assertIn("one env_hash per rust-cache key family", cache_budget.check(entries, EVERY))
 
     def test_legacy_key_beside_its_successor_is_two_families(self) -> None:
         entries = [
-            Entry(1, "v0-rust-linux-arm64-tier2-Linux-arm64-849359f8-364ed4c0", MAIN, 1),
-            Entry(2, f"{NEW}-c3f45a1c-364ed4c0", MAIN, 1),
+            Entry(1, "v0-rust-linux-arm64-tier2-Linux-arm64-849359f8-364ed4c0", MAIN, 1, T0),
+            Entry(2, f"{NEW}-c3f45a1c-364ed4c0", MAIN, 1, T0),
         ]
         self.assertEqual(cache_budget.unstable_families(entries), {})
 
@@ -104,24 +114,24 @@ class TestCompositionTransition(unittest.TestCase):
         # Every committed input held still (one composition, one lock_hash)
         # and env_hash moved: an undeclared input (a runner-image variable).
         entries = [
-            Entry(1, f"{NEW}-849359f8-364ed4c0", MAIN, 1),
-            Entry(2, f"{NEW}-c3f45a1c-364ed4c0", MAIN, 1),
+            Entry(1, f"{NEW}-849359f8-364ed4c0", MAIN, 1, T0),
+            Entry(2, f"{NEW}-c3f45a1c-364ed4c0", MAIN, 1, T0),
         ]
         self.assertEqual(cache_budget.unstable_families(entries), {(NEW, "364ed4c0"): {"849359f8", "c3f45a1c"}})
         with self.assertRaises(Refused):
-            cache_budget.check(entries)
+            cache_budget.check(entries, EVERY)
 
     def test_alternation_is_refused(self) -> None:
         # Two runner images alternating under one composition: A, then B, then
         # A again on another ref (a key is unique per ref, so a re-save of A
         # surfaces on a second ref). However ordered, one family holds two.
         entries = [
-            Entry(1, f"{NEW}-0a77d23d-364ed4c0", MAIN, 1),
-            Entry(2, f"{NEW}-ce837e4a-364ed4c0", MAIN, 1),
-            Entry(3, f"{NEW}-0a77d23d-364ed4c0", "refs/heads/release", 1),
+            Entry(1, f"{NEW}-0a77d23d-364ed4c0", MAIN, 1, T0),
+            Entry(2, f"{NEW}-ce837e4a-364ed4c0", MAIN, 1, T0),
+            Entry(3, f"{NEW}-0a77d23d-364ed4c0", "refs/heads/release", 1, T0),
         ]
         with self.assertRaises(Refused):
-            cache_budget.check(entries)
+            cache_budget.check(entries, EVERY)
 
     def test_a_scheme_key_of_unknown_shape_is_refused(self) -> None:
         for key in (
@@ -130,35 +140,35 @@ class TestCompositionTransition(unittest.TestCase):
             "v1-rust-bbbbbbbb-e2e-Linux-x64-849359f8",  # no lock_hash
         ):
             with self.subTest(key=key), self.assertRaises(Refused):
-                cache_budget.check([Entry(1, key, MAIN, 1)])
+                cache_budget.check([Entry(1, key, MAIN, 1, T0)], EVERY)
 
 
 class TestCheck(unittest.TestCase):
     def test_under_budget_one_family_passes(self) -> None:
-        entries = [Entry(1, "v0-rust-test-prep-Linux-x64-ce837e4a-9e22855b", MAIN, 5 * GiB)]
-        self.assertIn("one env_hash per rust-cache key family", cache_budget.check(entries))
+        entries = [Entry(1, "v0-rust-test-prep-Linux-x64-ce837e4a-9e22855b", MAIN, 5 * GiB, T0)]
+        self.assertIn("one env_hash per rust-cache key family", cache_budget.check(entries, EVERY))
 
     def test_over_budget_is_refused(self) -> None:
-        entries = [Entry(1, "k", MAIN, int(9.1 * GiB))]
+        entries = [Entry(1, "k", MAIN, int(9.1 * GiB), T0)]
         with self.assertRaises(Refused):
-            cache_budget.check(entries)
+            cache_budget.check(entries, EVERY)
 
     def test_exactly_at_budget_passes(self) -> None:
-        entries = [Entry(1, "k", MAIN, cache_budget.BUDGET_BYTES)]
-        cache_budget.check(entries)  # does not raise
+        entries = [Entry(1, "k", MAIN, cache_budget.BUDGET_BYTES, T0)]
+        cache_budget.check(entries, EVERY)  # does not raise
 
     def test_one_byte_over_budget_is_refused(self) -> None:
-        entries = [Entry(1, "k", MAIN, cache_budget.BUDGET_BYTES + 1)]
+        entries = [Entry(1, "k", MAIN, cache_budget.BUDGET_BYTES + 1, T0)]
         with self.assertRaises(Refused):
-            cache_budget.check(entries)
+            cache_budget.check(entries, EVERY)
 
     def test_unstable_family_is_refused_even_under_budget(self) -> None:
         entries = [
-            Entry(1, "v0-rust-e2e-Linux-x64-0a77d23d-9e22855b", MAIN, 1),
-            Entry(2, "v0-rust-e2e-Linux-x64-ce837e4a-9e22855b", MAIN, 1),
+            Entry(1, "v0-rust-e2e-Linux-x64-0a77d23d-9e22855b", MAIN, 1, T0),
+            Entry(2, "v0-rust-e2e-Linux-x64-ce837e4a-9e22855b", MAIN, 1, T0),
         ]
         with self.assertRaises(Refused):
-            cache_budget.check(entries)
+            cache_budget.check(entries, EVERY)
 
 
 PINNED = {"uses": "./.github/actions/rust-toolchain-pinned"}
@@ -238,20 +248,7 @@ class TestPrefixKeyComposition(unittest.TestCase):
 
     @staticmethod
     def real_tree() -> tuple[dict, dict]:
-        import strict_yaml  # noqa: PLC0415
-
-        root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-        workflows, actions = {}, {}
-        for name in sorted(os.listdir(os.path.join(root, "workflows"))):
-            if name.endswith((".yml", ".yaml")):
-                with open(os.path.join(root, "workflows", name), encoding="utf-8") as fh:
-                    workflows[name] = strict_yaml.safe_load(fh)
-        for name in sorted(os.listdir(os.path.join(root, "actions"))):
-            path = os.path.join(root, "actions", name, "action.yml")
-            if os.path.exists(path):
-                with open(path, encoding="utf-8") as fh:
-                    actions[name] = strict_yaml.safe_load(fh)
-        return workflows, actions
+        return cache_budget.load_tree(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
     def test_real_steps_declare_their_composition(self) -> None:
         workflows, actions = self.real_tree()
@@ -373,14 +370,31 @@ class TestRefusals(unittest.TestCase):
             json.dumps({"total_count": True, "actions_caches": []}),
             json.dumps({"total_count": -1, "actions_caches": []}),
             json.dumps({"total_count": 1, "actions_caches": {}}),
-            json.dumps({"total_count": 1, "actions_caches": [{"id": 1, "key": "k", "ref": MAIN}]}),
-            json.dumps({"total_count": 1, "actions_caches": [{"id": 1, "key": "k", "ref": MAIN, "size_in_bytes": 1, "x": 0}]}),
-            json.dumps({"total_count": 1, "actions_caches": [{"id": "1", "key": "k", "ref": MAIN, "size_in_bytes": 1}]}),
-            json.dumps({"total_count": 1, "actions_caches": [{"id": 1, "key": "", "ref": MAIN, "size_in_bytes": 1}]}),
-            json.dumps({"total_count": 1, "actions_caches": [{"id": 1, "key": "k", "ref": None, "size_in_bytes": 1}]}),
-            json.dumps({"total_count": 1, "actions_caches": [{"id": 1, "key": "k", "ref": MAIN, "size_in_bytes": -1}]}),
-            json.dumps({"total_count": 1, "actions_caches": [{"id": 1, "key": "k", "ref": MAIN, "size_in_bytes": True}]}),
+            json.dumps({"total_count": 1, "actions_caches": [{"created_at": STAMP, "id": 1, "key": "k", "ref": MAIN}]}),
+            json.dumps({"total_count": 1, "actions_caches": [{"created_at": STAMP, "id": 1, "key": "k", "ref": MAIN, "size_in_bytes": 1, "x": 0}]}),
+            json.dumps({"total_count": 1, "actions_caches": [{"created_at": STAMP, "id": "1", "key": "k", "ref": MAIN, "size_in_bytes": 1}]}),
+            json.dumps({"total_count": 1, "actions_caches": [{"created_at": STAMP, "id": 1, "key": "", "ref": MAIN, "size_in_bytes": 1}]}),
+            json.dumps({"total_count": 1, "actions_caches": [{"created_at": STAMP, "id": 1, "key": "k", "ref": None, "size_in_bytes": 1}]}),
+            json.dumps({"total_count": 1, "actions_caches": [{"created_at": STAMP, "id": 1, "key": "k", "ref": MAIN, "size_in_bytes": -1}]}),
+            json.dumps({"total_count": 1, "actions_caches": [{"created_at": STAMP, "id": 1, "key": "k", "ref": MAIN, "size_in_bytes": True}]}),
             page((1, "a", MAIN, 1), total=2) + "\n" + page((1, "b", MAIN, 1), total=2),
+            json.dumps({"total_count": 1, "actions_caches": [{"id": 1, "key": "k", "ref": MAIN, "size_in_bytes": 1}]}),
+            *(
+                json.dumps({"total_count": 1, "actions_caches": [{"created_at": stamp, "id": 1, "key": "k", "ref": MAIN, "size_in_bytes": 1}]})
+                for stamp in (
+                    None,
+                    1765000000,
+                    "",
+                    "2026-12-06T13:19:17",
+                    "2026-12-06T13:19:17+00:00",
+                    "2026-12-06 13:19:17Z",
+                    "2026-13-06T13:19:17Z",
+                    "2026-02-30T13:19:17Z",
+                    "2026-12-06T13:19:17.Z",
+                    "2026-12-06T13:19:17.0123456789Z",
+                    "2026-12-06T13:19:17Z\n",
+                )
+            ),
         ):
             with self.subTest(bad=bad), self.assertRaises(Refused):
                 cache_budget.parse_listing(bad)
@@ -412,11 +426,24 @@ class TestRefusals(unittest.TestCase):
 SHA = "c" * 40
 
 
+def write_tree(root: str, workflows: dict, actions: dict) -> None:
+    """`workflows` and `actions` as a `.github` directory under `root` (JSON is YAML)."""
+    os.makedirs(os.path.join(root, "workflows"))
+    for name, doc in workflows.items():
+        with open(os.path.join(root, "workflows", name), "w", encoding="utf-8") as fh:
+            json.dump(doc, fh)
+    for name, doc in actions.items():
+        os.makedirs(os.path.join(root, "actions", name))
+        with open(os.path.join(root, "actions", name, "action.yml"), "w", encoding="utf-8") as fh:
+            json.dump(doc, fh)
+
+
 class TestMain(unittest.TestCase):
     def setUp(self) -> None:
         self.replies: dict[str, str | Refused] = {}
         self.calls: list[list[str]] = []
         self._gh = cache_budget._gh
+        self._dir = cache_budget.GITHUB_DIR
 
         def fake(args: list[str]) -> str:
             self.calls.append(args)
@@ -427,9 +454,30 @@ class TestMain(unittest.TestCase):
             return reply
 
         cache_budget._gh = fake
+        # A tree whose one rust-cache step still saves under the v0 default,
+        # so the v0 fixtures below are live footprint.
+        self.tmp = tempfile.TemporaryDirectory()
+        cache_budget.GITHUB_DIR = os.path.join(self.tmp.name, "github")
+        write_tree(cache_budget.GITHUB_DIR, *site_tree())
 
     def tearDown(self) -> None:
         cache_budget._gh = self._gh
+        cache_budget.GITHUB_DIR = self._dir
+        self.tmp.cleanup()
+
+    def test_an_unreadable_tree_exits_one_before_listing(self) -> None:
+        os.remove(os.path.join(cache_budget.GITHUB_DIR, "workflows", "ci.yml"))
+        self.assertEqual(cache_budget.main([], self.env()), 1)
+        self.assertEqual(self.calls, [])
+
+    def test_unreachable_entries_are_not_footprint(self) -> None:
+        # The same 9.1 GiB is over budget while a step saves under its prefix,
+        # and not footprint once no step does (the v0 -> v1 switch).
+        self.replies["repos/o/r/actions/caches"] = line(1, "v0-rust-e2e-Linux-x64-30002078-364ed4c0", int(9.1 * GiB))
+        self.assertEqual(cache_budget.main([], self.env()), 1)
+        shutil.rmtree(cache_budget.GITHUB_DIR)
+        write_tree(cache_budget.GITHUB_DIR, *declared(*site_tree()))
+        self.assertEqual(cache_budget.main([], self.env()), 0)
 
     def env(self, **over: str) -> dict[str, str]:
         base = {"REPO": "o/r"}
@@ -469,6 +517,338 @@ class TestMain(unittest.TestCase):
 
     def test_arguments_are_refused(self) -> None:
         self.assertEqual(cache_budget.main(["--help"], self.env()), 2)
+
+
+V1 = "v1-rust-0123abcd"
+V1_OLD = "v1-rust-feedbeef"
+
+
+def entry(eid: int, key: str, stamp: str = STAMP, ref: str = MAIN, size: int = 1) -> Entry:
+    return Entry(eid, key, ref, size, at(stamp))
+
+
+class TestCreated(unittest.TestCase):
+    def test_instants_order_exactly_whatever_the_fraction_width(self) -> None:
+        self.assertLess(at("2026-12-06T13:19:17Z"), at("2026-12-06T13:19:17.5Z"))
+        self.assertLess(at("2026-12-06T13:19:17.066417Z"), at("2026-12-06T13:19:17.0665Z"))
+        self.assertEqual(at("2026-12-06T13:19:17.5Z"), at("2026-12-06T13:19:17.500000000Z"))
+        self.assertLess(at("2026-12-06T13:19:17.999999999Z"), at("2026-12-06T13:19:18Z"))
+
+
+class TestSuperseded(unittest.TestCase):
+    """`--prune` picks exactly the `main` rust-cache entries no current step
+    can restore, and never one of a family's newest lock generation."""
+
+    def ids(self, entries: list[Entry], declared: set[str]) -> list[int]:
+        return [e.id for e in cache_budget.superseded(entries, frozenset(declared))]
+
+    def test_v0_entries_go_once_every_step_is_v1(self) -> None:
+        entries = [
+            entry(1, "v0-rust-e2e-Linux-x64-30002078-364ed4c0"),
+            entry(2, f"{V1}-e2e-Linux-x64-30002078-364ed4c0"),
+            entry(3, "Linux-cfree-" + "e" * 64),
+        ]
+        self.assertEqual(self.ids(entries, {V1}), [1])
+
+    def test_v0_entries_stay_while_a_step_still_saves_under_v0(self) -> None:
+        entries = [entry(1, "v0-rust-e2e-Linux-x64-30002078-364ed4c0"), entry(2, f"{V1}-e2e-Linux-x64-30002078-364ed4c0")]
+        self.assertEqual(self.ids(entries, {V1, cache_budget.LEGACY_PREFIX_KEY}), [])
+
+    def test_a_superseded_composition_goes(self) -> None:
+        entries = [entry(1, f"{V1_OLD}-e2e-Linux-x64-30002078-364ed4c0"), entry(2, f"{V1}-e2e-Linux-x64-30002078-364ed4c0")]
+        self.assertEqual(self.ids(entries, {V1}), [1])
+
+    def test_an_older_lock_generation_goes(self) -> None:
+        entries = [
+            entry(1, f"{V1}-e2e-Linux-x64-30002078-364ed4c0", "2026-12-06T13:00:00Z"),
+            entry(2, f"{V1}-e2e-Linux-x64-30002078-9e22855b", "2026-12-05T13:00:00Z"),
+            entry(3, f"{V1}-e2e-Linux-x64-0a77d23d-9e22855b", "2026-12-04T13:00:00Z"),
+            entry(4, f"{V1}-clippy-Linux-x64-30002078-9e22855b", "2026-12-04T13:00:00Z"),
+        ]
+        # The newest e2e entry is lock 364ed4c0: both 9e22855b e2e entries go;
+        # clippy is its own family and keeps its only generation.
+        self.assertEqual(self.ids(entries, {V1}), [2, 3])
+
+    def test_newest_is_by_created_at_not_by_id(self) -> None:
+        entries = [
+            entry(9, f"{V1}-e2e-Linux-x64-30002078-9e22855b", "2026-12-05T13:00:00Z"),
+            entry(2, f"{V1}-e2e-Linux-x64-30002078-364ed4c0", "2026-12-05T13:00:00.5Z"),
+        ]
+        self.assertEqual(self.ids(entries, {V1}), [9])
+
+    def test_the_newest_generation_keeps_every_env_hash_for_check(self) -> None:
+        entries = [
+            entry(1, f"{V1}-e2e-Linux-x64-0a77d23d-364ed4c0", "2026-12-06T13:00:00Z"),
+            entry(2, f"{V1}-e2e-Linux-x64-ce837e4a-364ed4c0", "2026-12-06T12:00:00Z"),
+            entry(3, f"{V1}-e2e-Linux-x64-ce837e4a-9e22855b", "2026-12-05T12:00:00Z"),
+        ]
+        self.assertEqual(self.ids(entries, {V1}), [3])
+        with self.assertRaises(Refused) as caught:
+            cache_budget.check(entries, frozenset({V1}))
+        self.assertIn("unstable", str(caught.exception))
+
+    def test_only_main_entries_are_picked(self) -> None:
+        entries = [
+            entry(1, "v0-rust-e2e-Linux-x64-30002078-364ed4c0", ref="refs/heads/release"),
+            entry(2, "v0-rust-e2e-Linux-x64-30002078-364ed4c0", ref="refs/pull/7/merge"),
+        ]
+        self.assertEqual(self.ids(entries, {V1}), [])
+
+    def test_a_malformed_scheme_key_is_refused(self) -> None:
+        with self.assertRaises(Refused):
+            cache_budget.superseded([entry(1, "v2-rust-e2e-Linux-x64-30002078-364ed4c0")], frozenset({V1}))
+
+    def test_the_measured_store_after_the_v1_switch(self) -> None:
+        # The listing that refused PR #4299: every rust entry is v0, and one
+        # shapes-examples entry is an older lock generation.
+        entries = [
+            entry(1, "v0-rust-shapes-examples-Linux-x64-30002078-364ed4c0", "2026-12-06T13:18:30.219585Z", size=1116355853),
+            entry(2, "v0-rust-shapes-examples-Linux-x64-0a77d23d-9e22855b", "2026-12-06T05:25:43.324677Z", size=1116410331),
+            entry(3, "freebsd-15.1-2.2.9-amd64-v3", "2026-12-06T12:00:36.347795Z", size=1044757181),
+        ]
+        self.assertEqual(self.ids(entries, {cache_budget.LEGACY_PREFIX_KEY}), [2])
+        self.assertEqual(self.ids(entries, {V1}), [1, 2])
+
+    def test_the_v0_to_v1_switch_does_not_count_twice(self) -> None:
+        # Every v0 entry of a full generation plus a full v1 generation is
+        # twice the budget; only the generation a step restores is footprint.
+        jobs = [f"job{n}" for n in range(9)]
+        entries = [entry(n + 1, f"v0-rust-{j}-Linux-x64-30002078-364ed4c0", size=GiB) for n, j in enumerate(jobs)]
+        entries += [entry(n + 100, f"{V1}-{j}-Linux-x64-30002078-364ed4c0", size=GiB) for n, j in enumerate(jobs)]
+        self.assertIn("9 live entries", cache_budget.check(entries, frozenset({V1})))
+        with self.assertRaises(Refused):
+            cache_budget.check(entries, frozenset({V1, cache_budget.LEGACY_PREFIX_KEY}))
+
+    def test_a_lock_bump_does_not_count_twice(self) -> None:
+        old = [entry(n + 1, f"{V1}-job{n}-Linux-x64-30002078-9e22855b", "2026-12-05T00:00:00Z", size=GiB) for n in range(9)]
+        new = [entry(n + 100, f"{V1}-job{n}-Linux-x64-30002078-364ed4c0", "2026-12-06T00:00:00Z", size=GiB) for n in range(9)]
+        self.assertIn("9 unreachable", cache_budget.check(old + new, frozenset({V1})))
+
+    def test_live_overflow_is_still_refused(self) -> None:
+        entries = [entry(n + 1, f"{V1}-job{n}-Linux-x64-30002078-364ed4c0", size=GiB) for n in range(9)]
+        entries.append(entry(50, "freebsd-15.1-2.2.9-amd64-v3", size=1))
+        with self.assertRaises(Refused):
+            cache_budget.check(entries, frozenset({V1}))
+
+
+class TestDeclaredPrefixKeys(unittest.TestCase):
+    def test_a_literal_and_the_v0_default(self) -> None:
+        workflows, actions = declared(*site_tree())
+        (want,) = cache_budget.declared_prefix_keys(workflows, actions)
+        self.assertTrue(want.startswith("v1-rust-"))
+        self.assertEqual(cache_budget.declared_prefix_keys(*site_tree()), frozenset({cache_budget.LEGACY_PREFIX_KEY}))
+
+    def test_a_non_string_literal_is_refused(self) -> None:
+        for bad in (7, "", ["v1"], "v1-rust-${{ env.KEY }}", "${{ matrix.key }}"):
+            with self.subTest(bad=bad), self.assertRaises(Refused):
+                cache_budget.declared_prefix_keys(*site_tree({"prefix-key": bad}))
+
+
+class TestLoadTree(unittest.TestCase):
+    """A local action is read from `action.yml` or `action.yaml`, never neither silently."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = os.path.join(self.tmp.name, "github")
+        self.workflows, self.actions = declared(*site_tree())
+        write_tree(self.root, self.workflows, self.actions)
+        (self.name,) = self.actions
+        self.dir = os.path.join(self.root, "actions", self.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_action_yaml_is_read(self) -> None:
+        os.rename(os.path.join(self.dir, "action.yml"), os.path.join(self.dir, "action.yaml"))
+        self.assertEqual(cache_budget.load_tree(self.root), (self.workflows, self.actions))
+
+    def test_both_spellings_are_refused(self) -> None:
+        shutil.copy(os.path.join(self.dir, "action.yml"), os.path.join(self.dir, "action.yaml"))
+        with self.assertRaises(Refused):
+            cache_budget.load_tree(self.root)
+
+    def test_the_real_tree_declares_only_v1(self) -> None:
+        keys = cache_budget.declared_prefix_keys(*TestPrefixKeyComposition.real_tree())
+        self.assertTrue(keys)
+        self.assertTrue(all(k.startswith(f"{cache_budget.KEY_SCHEME}-") for k in keys), keys)
+
+
+class TestPrune(unittest.TestCase):
+    """`--prune` fails open to `ids=` (delete nothing) on every refusal."""
+
+    def setUp(self) -> None:
+        self.replies: dict[str, str | Refused] = {}
+        self.calls: list[list[str]] = []
+        self._gh = cache_budget._gh
+
+        def fake(args: list[str]) -> str:
+            self.calls.append(args)
+            path = next(a for a in args if a.startswith("repos/"))
+            reply = self.replies[path.split("?")[0]]
+            if isinstance(reply, Refused):
+                raise reply
+            return reply
+
+        cache_budget._gh = fake
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = os.path.join(self.tmp.name, "github")
+        workflows, actions = declared(*site_tree())
+        write_tree(self.root, workflows, actions)
+        (self.prefix,) = cache_budget.declared_prefix_keys(workflows, actions)
+        self.out = os.path.join(self.tmp.name, "out")
+        self.replies["repos/o/r/commits/main"] = SHA + "\n"
+        self.replies["repos/o/r/actions/caches"] = page(
+            (1, "v0-rust-e2e-Linux-x64-30002078-364ed4c0", MAIN, 1),
+            (2, f"{self.prefix}-e2e-Linux-x64-30002078-364ed4c0", MAIN, 1),
+            (3, "v0-rust-e2e-Linux-x64-30002078-364ed4c0", "refs/pull/1/merge", 1),
+        )
+
+    def tearDown(self) -> None:
+        cache_budget._gh = self._gh
+        self.tmp.cleanup()
+
+    def run_prune(self, **over: str) -> tuple[int, str]:
+        env = {"REPO": "o/r", "GITHUB_SHA": SHA, "GITHUB_OUTPUT": self.out}
+        env.update(over)
+        code = cache_budget.prune(env, self.root)
+        try:
+            with open(self.out, encoding="utf-8") as fh:
+                return code, fh.read()
+        except FileNotFoundError:
+            return code, ""
+
+    def test_main_head_prunes_the_undeclared_main_entries(self) -> None:
+        self.assertEqual(self.run_prune(), (0, "ids=1\n"))
+
+    def test_a_run_main_moved_past_prunes_nothing(self) -> None:
+        self.replies["repos/o/r/commits/main"] = "d" * 40 + "\n"
+        self.assertEqual(self.run_prune(), (0, "ids=\n"))
+        self.assertFalse(any("repos/o/r/actions/caches?per_page=100" in a for c in self.calls for a in c))
+
+    def test_every_refusal_prunes_nothing(self) -> None:
+        cases: list[tuple[str, object]] = [
+            ("listing", "garbage"),
+            ("listing", Refused("gh api exited 1")),
+            ("listing", page((1, "v2-rust-e2e-Linux-x64-30002078-364ed4c0", MAIN, 1))),
+            ("head", Refused("gh api exited 1")),
+            ("repo", "o/r; rm"),
+            ("sha", "HEAD"),
+        ]
+        good = dict(self.replies)
+        for what, bad in cases:
+            with self.subTest(what=what, bad=bad):
+                self.replies.update(good)
+                if os.path.exists(self.out):
+                    os.remove(self.out)
+                if what == "listing":
+                    self.replies["repos/o/r/actions/caches"] = bad
+                    result = self.run_prune()
+                elif what == "head":
+                    self.replies["repos/o/r/commits/main"] = bad
+                    result = self.run_prune()
+                elif what == "repo":
+                    result = self.run_prune(REPO=bad)
+                else:
+                    result = self.run_prune(GITHUB_SHA=bad)
+                self.assertEqual(result, (0, "ids=\n"))
+
+    def test_an_unreadable_tree_prunes_nothing(self) -> None:
+        with open(os.path.join(self.root, "workflows", "ci.yml"), "w", encoding="utf-8") as fh:
+            fh.write("jobs: {j: {steps: [")
+        self.assertEqual(self.run_prune(), (0, "ids=\n"))
+        os.remove(os.path.join(self.root, "workflows", "ci.yml"))
+        self.assertEqual(self.run_prune()[1], "ids=\nids=\n")
+
+    def test_an_unset_output_exits_one(self) -> None:
+        self.assertEqual(self.run_prune(GITHUB_OUTPUT="")[0], 1)
+
+    def test_main_dispatches_prune(self) -> None:
+        old = cache_budget.GITHUB_DIR
+        cache_budget.GITHUB_DIR = self.root
+        try:
+            code = cache_budget.main(["--prune"], {"REPO": "o/r", "GITHUB_SHA": SHA, "GITHUB_OUTPUT": self.out})
+        finally:
+            cache_budget.GITHUB_DIR = old
+        self.assertEqual(code, 0)
+        with open(self.out, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "ids=1\n")
+
+
+class TestJobScope(unittest.TestCase):
+    """The gate never skips; the deletion runs on `main` alone, picks before deleting."""
+
+    @staticmethod
+    def job(workflow: str, name: str) -> dict:
+        import strict_yaml  # noqa: PLC0415
+
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "workflows", workflow)
+        with open(path, encoding="utf-8") as fh:
+            return strict_yaml.safe_load(fh)["jobs"][name]
+
+    def test_the_gate_runs_on_every_event_read_only(self) -> None:
+        job = self.job("ci.yml", "cache-budget")
+        self.assertNotIn("if", job)
+        self.assertNotIn("needs", job)
+        self.assertEqual(job["permissions"], {"actions": "read"})
+        runs = [str(st.get("run", "")).strip() for st in job["steps"]]
+        self.assertEqual(runs[-1], "python3 .github/ci/cache_budget.py")
+
+    def test_the_prune_runs_on_main_and_picks_before_deleting(self) -> None:
+        job = self.job("static.yml", "cache-prune")
+        self.assertIn("github.ref == 'refs/heads/main'", job["if"])
+        runs = [str(st.get("run", "")) for st in job["steps"]]
+        pick = next(i for i, r in enumerate(runs) if r.strip() == "python3 .github/ci/cache_budget.py --prune")
+        deletes = [i for i, r in enumerate(runs) if "-X DELETE" in r]
+        self.assertTrue(deletes)
+        self.assertLess(pick, min(deletes))
+        guarded = [st for st in job["steps"] if "pick-rust" in str(st.get("env", {}).get("IDS", ""))]
+        self.assertEqual(len(guarded), 1)
+        self.assertEqual(guarded[0]["if"], "${{ steps.pick-rust.outputs.ids != '' }}")
+
+
+class TestEvents(unittest.TestCase):
+    """A pull request or merge-queue run is never judged by `main`'s store."""
+
+    def setUp(self) -> None:
+        self.calls: list[list[str]] = []
+        self._gh = cache_budget._gh
+        self._dir = cache_budget.GITHUB_DIR
+
+        def fake(args: list[str]) -> str:
+            self.calls.append(args)
+            return line(1, "v0-rust-e2e-Linux-x64-30002078-364ed4c0", int(9.1 * GiB))
+
+        cache_budget._gh = fake
+        self.tmp = tempfile.TemporaryDirectory()
+        cache_budget.GITHUB_DIR = os.path.join(self.tmp.name, "github")
+
+    def tearDown(self) -> None:
+        cache_budget._gh = self._gh
+        cache_budget.GITHUB_DIR = self._dir
+        self.tmp.cleanup()
+
+    def run_main(self, tree: tuple[dict, dict], event: str | None) -> int:
+        shutil.rmtree(cache_budget.GITHUB_DIR, ignore_errors=True)
+        write_tree(cache_budget.GITHUB_DIR, *tree)
+        env = {"REPO": "o/r"}
+        if event is not None:
+            env["GITHUB_EVENT_NAME"] = event
+        return cache_budget.main([], env)
+
+    def test_pr_and_queue_runs_judge_the_committed_half_alone(self) -> None:
+        # The listing is over budget under v0, yet a PR caused none of it.
+        for event in ("pull_request", "merge_group"):
+            with self.subTest(event=event):
+                self.assertEqual(self.run_main(site_tree(), event), 1)  # no prefix-key: committed half refused
+                self.assertEqual(self.run_main(declared(*site_tree()), event), 0)
+        self.assertEqual(self.calls, [])
+
+    def test_every_other_event_judges_the_live_store(self) -> None:
+        for event in ("push", "workflow_dispatch", "schedule", "", None, "pull_request_target"):
+            with self.subTest(event=event):
+                self.calls.clear()
+                self.assertEqual(self.run_main(site_tree(), event), 1)
+                self.assertTrue(self.calls)
 
 
 if __name__ == "__main__":

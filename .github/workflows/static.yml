@@ -591,7 +591,19 @@ jobs:
           sparse-checkout: |
             Cargo.lock
             .github/ci/cache_prune.py
+            .github/workflows
+            .github/actions
+            .github/ci/cache_budget.py
+            .github/ci/strict_yaml.py
+            .github/ci/gha_expr.py
+            .github/ci/requirements.txt
           sparse-checkout-cone-mode: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install PyYAML
+        run: 'PIP_CONFIG_FILE=/dev/null python3 -m pip install --isolated --require-hashes --only-binary :all: -r "$GITHUB_WORKSPACE/.github/ci/requirements.txt"'
 
       # Writes `ids=` (nothing) on any refusal or when main moved past this
       # run; a crash leaves the output unset, which also deletes nothing.
@@ -602,6 +614,19 @@ jobs:
           REPO: ${{ github.repository }}
           CACHE_LOCK: ${{ hashFiles('Cargo.lock') }}
         run: python3 .github/ci/cache_prune.py
+
+      # The `main` rust-cache entries no rust-cache step of this tree can
+      # restore: an undeclared `prefix-key` (`v0` once every step is `v1`, a
+      # superseded composition) or an older lock generation of a family
+      # (`cache_budget.py`, whose budget already leaves them uncounted). Same
+      # fail-open contract as the pick above. Both picks run before either
+      # delete, so each judges the listing as the run found it.
+      - name: Pick the rust-cache entries no current step can restore
+        id: pick-rust
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: python3 .github/ci/cache_budget.py --prune
 
       - name: Delete the superseded caches
         if: ${{ steps.pick.outputs.ids != '' }}
@@ -614,5 +639,19 @@ jobs:
           for id in $IDS; do
             [[ "$id" =~ ^[1-9][0-9]*$ ]] || { echo "refusing cache id '$id'"; exit 1; }
             echo "deleting superseded cache $id"
+            timeout 60 gh api -X DELETE "repos/$REPO/actions/caches/$id"
+          done
+
+      - name: Delete the unreachable rust-cache entries
+        if: ${{ steps.pick-rust.outputs.ids != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          IDS: ${{ steps.pick-rust.outputs.ids }}
+        run: |
+          set -euo pipefail
+          for id in $IDS; do
+            [[ "$id" =~ ^[1-9][0-9]*$ ]] || { echo "refusing cache id '$id'"; exit 1; }
+            echo "deleting unreachable rust-cache $id"
             timeout 60 gh api -X DELETE "repos/$REPO/actions/caches/$id"
           done

@@ -6179,7 +6179,7 @@ TOOL_INVOCATIONS: dict[str, dict[Argv, ToolRole]] = {
     "ci_health_surface.py": {(): _V},
     "deterministic_checks_output.py": {(): _O},
     "cache_prune.py": {(): _O},
-    "cache_budget.py": {(): _V},
+    "cache_budget.py": {(): _V, ("--prune",): _O},
 }
 # Maintainer-only invocations, each a tool and its leading flag (the words
 # after it are the maintainer's operands): each rewrites a committed file or
