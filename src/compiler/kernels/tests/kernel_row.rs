@@ -237,3 +237,69 @@ fn remote_call_is_not_available_on_wasi() {
         }
     }
 }
+
+/// No native-only `Crypto` digest, MAC, cipher or key kernel has a wasm denotation.
+///
+/// Both wasm allowlists admit exactly the entropy pair from the crypto
+/// families; every other kernel the runtime classifies as `crypto` or
+/// `crypto-core` (or that the def table files under `Crypto`) is refused on
+/// both targets. Quantified over `ALL`, so a new crypto kernel is covered the
+/// moment it is classified.
+#[test]
+fn browser_target_refuses_native_only_digest() {
+    use ipe_kernels::Target;
+
+    const BROWSER_ENTROPY: [StdlibKernel; 2] = [
+        StdlibKernel::CryptoRandomBytes,
+        StdlibKernel::CryptoRandomToken,
+    ];
+
+    for target in [Target::WasmClient, Target::WasmWasi] {
+        assert!(
+            !StdlibKernel::CryptoSha1.available_on(target),
+            "sha1 on {target:?}"
+        );
+        assert!(
+            !StdlibKernel::CryptoMd5.available_on(target),
+            "md5 on {target:?}"
+        );
+        for kernel in BROWSER_ENTROPY {
+            assert!(
+                kernel.available_on(target),
+                "{kernel:?} is the allowlisted entropy pair on {target:?}; drop it from this exemption if that changes"
+            );
+        }
+    }
+
+    let mut covered = 0_usize;
+    for &kernel in StdlibKernel::ALL {
+        let crypto =
+            kernel.is_crypto() || kernel.is_crypto_core() || kernel.def().qualifier == "Crypto";
+        if !crypto || BROWSER_ENTROPY.contains(&kernel) {
+            continue;
+        }
+        covered += 1;
+        for target in [Target::WasmClient, Target::WasmWasi] {
+            assert!(
+                !kernel.available_on(target),
+                "{kernel:?} is a native-only crypto kernel and must have no {target:?} denotation"
+            );
+        }
+    }
+    assert!(
+        covered >= 2,
+        "the crypto family must hold the native-only kernels sha1 and md5"
+    );
+}
+
+/// `Bytes.fromBase32` / `Bytes.toBase32` live in `bytes.rs`, which compiles on every target.
+#[test]
+fn base32_kernels_are_available_on_every_target() {
+    use ipe_kernels::Target;
+
+    for kernel in [StdlibKernel::BytesFromBase32, StdlibKernel::BytesToBase32] {
+        for target in [Target::Native, Target::WasmClient, Target::WasmWasi] {
+            assert!(kernel.available_on(target), "{kernel:?} on {target:?}");
+        }
+    }
+}
