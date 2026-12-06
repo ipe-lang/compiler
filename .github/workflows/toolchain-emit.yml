@@ -47,20 +47,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/rust-toolchain-pinned
 
-      # Restore only: static.yml's `cfree` build saves the target this restores
-      # from. A job run only on the schedule saves no cache of its own, which
-      # would evict the merge queue's caches.
-      - name: Restore cargo target
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ${{ github.workspace }}/.cache/ipe-lang-target
-          key: ${{ runner.os }}-toolchain-emit-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-toolchain-emit-
-            ${{ runner.os }}-cfree-
-
       - name: Build ipe on the pinned toolchain
         run: cargo build --release -p ipe
 
