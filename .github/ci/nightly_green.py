@@ -180,6 +180,7 @@ PRODUCERS: tuple[Producer, ...] = (
                 "asan-all",
                 "tsan",
                 "ruleset-drift",
+                "cache-budget",
                 "linux-arm64-tier2 (fifth platform — fail-closed refuse-to-certify proof)",
             }
         ),
