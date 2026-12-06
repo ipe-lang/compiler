@@ -216,6 +216,8 @@ jobs:
         run: python3 .github/ci/test_ipe_fmt_check.py -v
       - name: Prove the static cache-prune refusals (unit tests)
         run: python3 .github/ci/test_cache_prune.py -v
+      - name: Prove the cache-budget refusals (unit tests)
+        run: python3 .github/ci/test_cache_budget.py -v
       - name: Prove the release supply-chain scope refusals (unit tests)
         run: python3 .github/ci/test_supply_chain_scope.py -v
       - name: Prove the example run-contract refusals (unit tests)
@@ -259,6 +261,7 @@ jobs:
           targets: x86_64-unknown-freebsd
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          prefix-key: v1-rust-16b7d975
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Fetch crates
         run: cargo fetch
@@ -345,6 +348,7 @@ jobs:
       - uses: ./.github/actions/rust-toolchain-pinned
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          prefix-key: v1-rust-7a258134
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo check --locked -p ipe -p ipe_fs_open -p ipe_sandbox --all-targets
       - run: cargo check --locked -p ipe-runtime-rust --lib --tests --no-default-features
@@ -412,6 +416,7 @@ jobs:
       # same toolchain, RUSTFLAGS and features, so their dependencies match.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          prefix-key: v1-rust-04875f10
           shared-key: ipe-nextest-deps
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@23d41aa71228a2692ee31bb433f070fd4bdc6661 # nextest
@@ -471,6 +476,7 @@ jobs:
       # same toolchain, RUSTFLAGS and features, so their dependencies match.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          prefix-key: v1-rust-04875f10
           shared-key: ipe-nextest-deps
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@23d41aa71228a2692ee31bb433f070fd4bdc6661 # nextest
@@ -538,6 +544,7 @@ jobs:
       - uses: ./.github/actions/release-target-toolchain
         with:
           target: ${{ matrix.target }}
+          dependency-cache: "true"
       - name: Check ipe + ipe-ffi-inspector
         shell: bash
         env:
@@ -579,6 +586,7 @@ jobs:
       - uses: ./.github/actions/rust-toolchain-pinned
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          prefix-key: v1-rust-16b7d975
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Fetch crates
         run: cargo fetch
@@ -607,6 +615,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          prefix-key: v1-rust-16b7d975
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # db WITHOUT web — the load-bearing invariant.
       - run: cargo clippy -p ipe-runtime-rust --no-default-features --features db --all-targets -- -D warnings
@@ -733,6 +742,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: needs.changes.outputs.release_only != 'true'
         with:
+          prefix-key: v1-rust-16b7d975
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - if: needs.changes.outputs.release_only != 'true'
         run: cargo build -p ipe-runtime-rust --target wasm32-unknown-unknown
@@ -872,12 +882,30 @@ jobs:
       RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      # No CI log has measured this job's disk peak, so it has no
+      # `e2e-disk.py` FLOOR_TABLE row and frees unconditionally (fail closed);
+      # the closing disk report is the measurement a row would be sized from.
       - uses: ./.github/actions/free-disk-space
+        with:
+          floor-gib: unmeasured
       - uses: ./.github/actions/rust-toolchain-pinned
       - uses: ./.github/actions/mold
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        id: rust-cache
         with:
+          prefix-key: v1-rust-82d7cf48
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Record the resolved cache key for drift comparison across nightlies
+        if: always()
+        env:
+          CACHE_PRIMARY_KEY: ${{ steps.rust-cache.outputs.cache-primary-key }}
+          CACHE_HIT: ${{ steps.rust-cache.outputs.cache-hit }}
+        run: |
+          {
+            echo "### rust-cache (test-prep)"
+            echo "- cache-primary-key: \`$CACHE_PRIMARY_KEY\`"
+            echo "- cache-hit: \`$CACHE_HIT\`"
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: taiki-e/install-action@23d41aa71228a2692ee31bb433f070fd4bdc6661 # nextest
         with:
           tool: nextest@0.9.146
@@ -893,12 +921,21 @@ jobs:
           path: |
             nextest.tar.zst
             nextest.tar.zst.sha256
+          # `nextest.tar.zst` is already zstd-compressed; re-deflating it in
+          # the upload buys back no bytes for real CPU time (`e2e_shard.py
+          # --lint` pins this).
+          compression-level: 0
           retention-days: 1
       # Already uploaded; the doctest step below never reads the archive.
       - run: rm nextest.tar.zst nextest.tar.zst.sha256
       # Doctests can't be archived/partitioned by nextest, so they run here once
       # against the just-warmed target (rustdoc drives them separately).
       - run: cargo test --doc --workspace
+      # Evidence only: the disk this job used, the input a measured
+      # `e2e-disk.py` FLOOR_TABLE row for it would be sized from.
+      - name: Report the job's disk use
+        if: always()
+        run: df -B1 --output=size,used,avail "$GITHUB_WORKSPACE"
 
   test-run:
     runs-on: ubuntu-latest
@@ -951,12 +988,30 @@ jobs:
       IPE_RUNTIME_DIR: ${{ github.workspace }}/src/runtime/rust/src
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      # No CI log has measured this job's disk peak, so it has no
+      # `e2e-disk.py` FLOOR_TABLE row and frees unconditionally (fail closed);
+      # the closing disk report is the measurement a row would be sized from.
       - uses: ./.github/actions/free-disk-space
+        with:
+          floor-gib: unmeasured
       - uses: ./.github/actions/rust-toolchain-pinned
       - uses: ./.github/actions/mold
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        id: rust-cache
         with:
+          prefix-key: v1-rust-82d7cf48
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Record the resolved cache key for drift comparison across nightlies
+        if: always()
+        env:
+          CACHE_PRIMARY_KEY: ${{ steps.rust-cache.outputs.cache-primary-key }}
+          CACHE_HIT: ${{ steps.rust-cache.outputs.cache-hit }}
+        run: |
+          {
+            echo "### rust-cache (wasi-run)"
+            echo "- cache-primary-key: \`$CACHE_PRIMARY_KEY\`"
+            echo "- cache-hit: \`$CACHE_HIT\`"
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: taiki-e/install-action@23d41aa71228a2692ee31bb433f070fd4bdc6661 # nextest
         with:
           tool: nextest@0.9.146
@@ -969,6 +1024,11 @@ jobs:
           IPE_E2E: "1"
           IPE_ORACLE_SHARED_TARGET: ${{ github.workspace }}/.cache/oracle-shared-target
         run: cargo nextest run --locked -p ipe --features wasi_run --profile ci --test wasi_target_seal
+      # Evidence only: the disk this job used, the input a measured
+      # `e2e-disk.py` FLOOR_TABLE row for it would be sized from.
+      - name: Report the job's disk use
+        if: always()
+        run: df -B1 --output=size,used,avail "$GITHUB_WORKSPACE"
 
   # The WASI preopen confines a guest to the working tree it is handed. Linux
   # resolves every guest path beneath the preopen in the kernel (`openat2`), so
@@ -985,6 +1045,7 @@ jobs:
       - uses: ./.github/actions/rust-toolchain-pinned
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          prefix-key: v1-rust-b5b56698
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@23d41aa71228a2692ee31bb433f070fd4bdc6661 # nextest
         with:
@@ -1012,6 +1073,7 @@ jobs:
       - uses: ./.github/actions/rust-toolchain-pinned
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          prefix-key: v1-rust-7a258134
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@23d41aa71228a2692ee31bb433f070fd4bdc6661 # nextest
         with:
@@ -1077,6 +1139,7 @@ jobs:
       # incremental.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          prefix-key: v1-rust-668a6f1e
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-directories: ${{ github.workspace }}/.cache/seal-shared-target
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -1172,6 +1235,7 @@ jobs:
           tool: wasm-bindgen@0.2.126
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          prefix-key: v1-rust-907bf14f
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-directories: ${{ github.workspace }}/.cache/shapes-shared-target
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -1312,6 +1376,7 @@ jobs:
       - uses: ./.github/actions/rust-toolchain-pinned
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          prefix-key: v1-rust-16b7d975
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@23d41aa71228a2692ee31bb433f070fd4bdc6661 # nextest
         with:
@@ -1413,9 +1478,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296 # nightly
         with:
           components: rust-src
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # No `Swatinem/rust-cache`: its key hashes this floating `nightly`'s
+      # `rustc -vV` (and the runner image's own stable), so it moves every
+      # day with no committed change — a cache that rarely hits and a key the
+      # cache-budget check refuses (`cache_budget.toolchain_wiring_errors`).
       - uses: taiki-e/install-action@23d41aa71228a2692ee31bb433f070fd4bdc6661 # nextest
         with:
           tool: nextest@0.9.146
@@ -1477,9 +1543,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296 # nightly
         with:
           components: rust-src
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # No `Swatinem/rust-cache`: its key hashes this floating `nightly`'s
+      # `rustc -vV` (and the runner image's own stable), so it moves every
+      # day with no committed change — a cache that rarely hits and a key the
+      # cache-budget check refuses (`cache_budget.toolchain_wiring_errors`).
       - uses: taiki-e/install-action@23d41aa71228a2692ee31bb433f070fd4bdc6661 # nextest
         with:
           tool: nextest@0.9.146
@@ -1563,8 +1630,14 @@ jobs:
       - uses: taiki-e/install-action@23d41aa71228a2692ee31bb433f070fd4bdc6661 # nextest
         with:
           tool: nextest@0.9.146
-      # Raises the disk ceiling the shard's bounded peak must fit under.
+      - name: Read this job's disk floor
+        id: floor
+        run: echo "gib=$(python3 tools/scripts/e2e-disk.py --floor-gib e2e)" >> "$GITHUB_OUTPUT"
+      # Raises the disk ceiling the shard's bounded peak must fit under, only
+      # when the runner is already below that floor.
       - uses: ./.github/actions/free-disk-space
+        with:
+          floor-gib: ${{ steps.floor.outputs.gib }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nextest-archive
@@ -1575,13 +1648,30 @@ jobs:
           mkdir -p "$RUNNER_TEMP/nextest-x"
           cargo nextest list --archive-file nextest.tar.zst --workspace-remap . --extract-to "$RUNNER_TEMP/nextest-x" --extract-overwrite -E 'none()'
           rm -- nextest.tar.zst
-      # Cache the shared emitted-crate target across runs so the runtime dep tree
-      # (axum/tokio/sqlx/serde) stays warm and each shard's goldens link
-      # incrementally instead of cold-building it. Keyed per shard by rust-cache.
+      # No `cache-directories` save of the shared emitted-crate target here: a
+      # raw, unpruned save of `.cache/oracle-shared-target` can outlive the
+      # dependency bump that invalidated its contents (the restored tree would
+      # then serve a stale runtime behind THE SEAL), and its ~1.26 GB already
+      # pushed the repository's cache store over budget, evicting entries this
+      # very key needs to survive to be hit. A pruned, bounded entry belongs
+      # here instead; until it lands, each shard pays this build cold.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        id: rust-cache
         with:
+          prefix-key: v1-rust-c65b5b2a
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-directories: ${{ github.workspace }}/.cache/oracle-shared-target
+      - name: Record the resolved cache key for drift comparison across nightlies
+        if: always()
+        env:
+          SHARD: ${{ matrix.shard }}
+          CACHE_PRIMARY_KEY: ${{ steps.rust-cache.outputs.cache-primary-key }}
+          CACHE_HIT: ${{ steps.rust-cache.outputs.cache-hit }}
+        run: |
+          {
+            echo "### rust-cache (e2e, shard $SHARD)"
+            echo "- cache-primary-key: \`$CACHE_PRIMARY_KEY\`"
+            echo "- cache-hit: \`$CACHE_HIT\`"
+          } >> "$GITHUB_STEP_SUMMARY"
       # wry 0.55 (Webview runtime) requires GLib/GTK/WebKitGTK on Linux.
       # Without these the `bare_html_view_cargo_builds` E2E golden fails when
       # cargo tries to link the emitted Webview project — pkg-config cannot find
@@ -1772,6 +1862,7 @@ jobs:
       # same toolchain, RUSTFLAGS and features, so their dependencies match.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          prefix-key: v1-rust-04875f10
           shared-key: ipe-nextest-deps
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@23d41aa71228a2692ee31bb433f070fd4bdc6661 # nextest
@@ -1818,6 +1909,7 @@ jobs:
       - uses: ./.github/actions/rust-toolchain-pinned
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          prefix-key: v1-rust-16b7d975
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@23d41aa71228a2692ee31bb433f070fd4bdc6661 # nextest
         with:
@@ -1924,6 +2016,7 @@ jobs:
       - uses: ./.github/actions/rust-toolchain-pinned
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          prefix-key: v1-rust-0f851eec
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@23d41aa71228a2692ee31bb433f070fd4bdc6661 # nextest
         with:
@@ -1983,6 +2076,7 @@ jobs:
       - uses: ./.github/actions/mold
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          prefix-key: v1-rust-82d7cf48
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # `-p ipe` alone first, so the compiler resolves exactly the features a
       # standalone `cargo build --release -p ipe` does; it also builds the
@@ -2199,6 +2293,7 @@ jobs:
       - uses: ./.github/actions/rust-toolchain-pinned
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          prefix-key: v1-rust-16b7d975
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Regenerate the Markdown parity snapshot via an ipe dev run
         run: tools/scripts/regen-markdown-parity.sh
@@ -2637,6 +2732,7 @@ jobs:
       - uses: ./.github/actions/mold
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          prefix-key: v1-rust-cd3d2f54
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-directories: ${{ github.workspace }}/.cache/browser-e2e-target
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -3083,6 +3179,7 @@ jobs:
           tool: wasm-bindgen@0.2.126
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          prefix-key: v1-rust-29e105e4
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-directories: |
             ${{ github.workspace }}/.cache/android-shell-target
@@ -3122,3 +3219,44 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: python3 .github/ci/check_required_set.py --fetch
+
+  # The repository-wide Actions cache store stays inside its 10 GB cap with
+  # one live key family per `Swatinem/rust-cache` job (.github/ci/cache_budget.py):
+  # proof that a cache key is a function of declared inputs alone, and that
+  # our own growth never evicts an entry that would otherwise still be hit.
+  # Only `main` saves a rust-cache entry, so the store is evidence of `main`
+  # alone: a `pull_request` or `merge_group` run judges the committed half
+  # (every rust-cache step's `prefix-key` and toolchain wiring), every other
+  # run the live store. An entry no step of this tree can restore (an
+  # undeclared `prefix-key`, an older lock generation) is not footprint, so a
+  # legitimate re-key never counts twice; static.yml's `cache-prune` deletes
+  # it. A red on the nightly makes `nightly-green` hold every merge until the
+  # drifting input or the oversized entry is removed.
+  cache-budget:
+    name: cache-budget
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/workflows
+            .github/actions
+            .github/ci/cache_budget.py
+            .github/ci/strict_yaml.py
+            .github/ci/gha_expr.py
+            .github/ci/requirements.txt
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install PyYAML
+        run: 'PIP_CONFIG_FILE=/dev/null python3 -m pip install --isolated --require-hashes --only-binary :all: -r "$GITHUB_WORKSPACE/.github/ci/requirements.txt"'
+      - name: The repository's Actions-cache store is under budget, one key family per job
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: python3 .github/ci/cache_budget.py

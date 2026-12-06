@@ -161,25 +161,6 @@ pub(crate) fn json_failure_text(error: &serde_json::Error, source: JsonSource) -
     }
 }
 
-/// The single source for a json decode failure as an [`IpeError`]: a typed
-/// kind plus [`json_failure_text`]'s text, never the input.
-///
-/// `Category::Io` wraps a host `std::io::Error` raised by the reader a caller
-/// supplied; it is classified through the io table rather than forced to
-/// `Decode`.
-pub(crate) fn json_failure(error: &serde_json::Error) -> IpeError {
-    use serde_json::error::Category;
-    match error.classify() {
-        Category::Syntax | Category::Eof | Category::Data => {
-            IpeError::decode(json_failure_text(error, JsonSource::Text))
-        }
-        Category::Io => {
-            let kind = error.io_error_kind().unwrap_or(std::io::ErrorKind::Other);
-            IoFailure::without_path("json parse", &std::io::Error::from(kind)).into()
-        }
-    }
-}
-
 // --- Encode ---
 /// `Json.Encode.encode`: `indent` 0 (or below) is compact JSON, `N` is
 /// `N`-space pretty JSON with the width saturating at
@@ -220,12 +201,19 @@ pub fn json_enc_object(pairs: Vec<(String, JsonVal)>) -> JsonVal {
     JsonVal::Object(pairs.into_iter().collect())
 }
 
-/// Serialize a value to deterministic sorted-key canonical JSON: object keys are
-/// sorted ascending at every nesting depth, then encoded through the standard
-/// compact encoder. Two values with the same key/value content always produce
-/// identical bytes, which signed payloads (JWT, auth tokens) depend on for a
-/// stable signature — a property proven here rather than inherited from a global
-/// encoder-ordering setting.
+/// Internal deterministic form for the JWT/seal wire — NOT RFC 8785 (JCS).
+///
+/// Object keys are sorted ascending by Rust code-point order (`str::cmp`) at
+/// every nesting depth, then written with [`json_enc_encode`]'s compact
+/// (`indent = 0`) rule — the same five script-embedding escapes and the same
+/// float form `Json.Encode.encode` uses. JCS instead sorts keys by UTF-16
+/// code unit (differs from code-point order only above U+FFFF) and escapes
+/// none of the five. Two values with the same key/value content always
+/// produce identical bytes, which signed payloads (JWT, auth tokens) depend
+/// on for a stable signature — a property proven here rather than inherited
+/// from a global encoder-ordering setting. Internal use only — called from
+/// `jwt.rs` and from `seal_codec::seal_encode` (which the browser `js_port`
+/// wire calls in turn for its seal-encoded messages).
 pub fn json_enc_canonical(val: &JsonVal) -> String {
     json_enc_encode(0, crate::json_val::sorted_keys(val))
 }
@@ -908,12 +896,9 @@ pub fn decode_from_json_string<E: crate::DecodeErrorSink + 'static, T>(
     decoder: Decoder<E, T>,
     json: String,
 ) -> IpeResult<E, T> {
-    match serde_json::from_str(&json) {
+    match crate::json_text::parse_str(&json) {
         Ok(val) => (decoder.run)(&val),
-        Err(e) => {
-            let IpeError::Error(_, info) = json_failure(&e);
-            decode_err_str(info.message)
-        }
+        Err(e) => decode_err_str(e.render()),
     }
 }
 
@@ -1679,7 +1664,7 @@ mod enc_tests {
     }
 
     /// `Category::Data` is a type mismatch whose `Display` quotes the
-    /// offending value — `json_failure` must keep only the position, never
+    /// offending value — `json_failure_text` must keep only the position, never
     /// that value, so a decode failure can never echo input content (e.g. a
     /// secret) back into a log or diagnostic.
     #[test]
@@ -1690,12 +1675,10 @@ mod enc_tests {
             matches!(err.classify(), serde_json::error::Category::Data),
             "{err:?}"
         );
-        let IpeError::Error(kind, info) = json_failure(&err);
-        assert!(matches!(kind, crate::IpeErrorKind::Decode), "{kind:?}");
+        let message = json_failure_text(&err, JsonSource::Text);
         assert!(
-            !info.message.contains("SENTINEL"),
-            "decode message echoed the input value: {}",
-            info.message
+            !message.contains("SENTINEL"),
+            "decode message echoed the input value: {message}"
         );
     }
 
@@ -1714,31 +1697,6 @@ mod enc_tests {
             json_failure_text(&err, JsonSource::Value),
             "json decode: invalid value"
         );
-    }
-
-    /// A `Category::Io` failure wraps a host `std::io::Error` raised by the
-    /// reader a caller supplied; `json_failure` must classify it through the
-    /// shared io table rather than forcing `Decode`.
-    struct FailingReader;
-    impl std::io::Read for FailingReader {
-        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "simulated io failure",
-            ))
-        }
-    }
-
-    #[test]
-    fn json_io_category_uses_io_table() {
-        let err = serde_json::from_reader::<_, serde_json::Value>(FailingReader)
-            .expect_err("the reader always fails");
-        assert!(
-            matches!(err.classify(), serde_json::error::Category::Io),
-            "{err:?}"
-        );
-        let IpeError::Error(kind, _) = json_failure(&err);
-        assert_eq!(kind, io_error_kind(std::io::ErrorKind::TimedOut));
     }
 }
 
@@ -1948,6 +1906,67 @@ mod elm_behaviour_verdicts {
         ]);
         let out = json_enc_encode(0, val);
         assert_eq!(out, r#"{"second":false,"first":{"zeta":1,"alpha":2}}"#);
+    }
+
+    // A repeated key keeps its first position but its last value --
+    // `IndexMap::insert` on an existing key overwrites the value without
+    // moving it, the same rule a JavaScript object literal follows.
+    #[test]
+    fn object_repeated_key_keeps_first_position_last_value() {
+        let val = json_enc_object(vec![
+            ("b".to_string(), json_enc_int(1)),
+            ("a".to_string(), json_enc_int(2)),
+            ("b".to_string(), json_enc_int(3)),
+        ]);
+        let out = json_enc_encode(0, val);
+        assert_eq!(out, r#"{"b":3,"a":2}"#);
+    }
+
+    // Every escape, number, and empty-container rule `kernel-docs/JsonEnc.ipe`
+    // documents, pinned together so a drift in any one goes red.
+    #[test]
+    fn encode_writes_the_documented_rules() {
+        // `"` / `\` short forms; `\b \f \n \r \t` short forms; every other C0
+        // control as lowercase `\u00xx`; the five script-embedding escapes
+        // (`<`, `>`, `&`, U+2028, U+2029); raw UTF-8 everywhere else.
+        let s = "a\"b\\c\u{8}\u{c}\n\r\t\u{1}<>&\u{2028}\u{2029}\u{e9}";
+        assert_eq!(
+            json_enc_encode(0, json_enc_string(s.to_string())),
+            "\"a\\\"b\\\\c\\b\\f\\n\\r\\t\\u0001\\u003c\\u003e\\u0026\\u2028\\u2029\u{e9}\""
+        );
+
+        // `int`: exact decimal digits across the full `i64` range, no
+        // exponent form, no precision loss.
+        assert_eq!(
+            json_enc_encode(0, json_enc_int(i64::MIN)),
+            i64::MIN.to_string()
+        );
+        assert_eq!(
+            json_enc_encode(0, json_enc_int(i64::MAX)),
+            i64::MAX.to_string()
+        );
+
+        // `float`: decimal form inside `[1e-6, 1e21)`, exponent form outside
+        // it, shortest round-trip digits either way.
+        assert_eq!(json_enc_encode(0, json_enc_float(1.5)), "1.5");
+        assert_eq!(json_enc_encode(0, json_enc_float(1e-6)), "0.000001");
+        assert_eq!(json_enc_encode(0, json_enc_float(1e-7)), "1e-7");
+        assert_eq!(json_enc_encode(0, json_enc_float(1e21)), "1e+21");
+        // NaN and the infinities encode `null`; a negative zero encodes `-0`.
+        assert_eq!(json_enc_encode(0, json_enc_float(f64::NAN)), "null");
+        assert_eq!(json_enc_encode(0, json_enc_float(f64::INFINITY)), "null");
+        assert_eq!(
+            json_enc_encode(0, json_enc_float(f64::NEG_INFINITY)),
+            "null"
+        );
+        assert_eq!(json_enc_encode(0, json_enc_float(-0.0)), "-0");
+
+        // An empty array or object still writes as `[]`/`{}`.
+        assert_eq!(
+            json_enc_encode(0, json_enc_list(json_enc_int, Vec::<i64>::new())),
+            "[]"
+        );
+        assert_eq!(json_enc_encode(0, json_enc_object(vec![])), "{}");
     }
 
     // Verdict: keep-Elm (already matches). `nullable` yields `Nothing` on JSON

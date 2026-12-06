@@ -221,7 +221,7 @@ pub fn decode_frame(bytes: &[u8]) -> Result<(ControlFrame, usize), FrameError> {
 /// Fail-closed: a body that is not a valid frame is `Malformed` — no partial
 /// value, no panic.
 pub fn decode_frame_body(body: &[u8]) -> Result<ControlFrame, FrameError> {
-    serde_json::from_slice(body).map_err(|_| FrameError::Malformed)
+    crate::json_text::from_slice(body).map_err(|_| FrameError::Malformed)
 }
 
 /// The fail-closed security core of the tui/cli/worker loopback control

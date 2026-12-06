@@ -1014,6 +1014,8 @@ Ipe.Bytes — raw byte buffers for binary data.
 | `toHex` | Hex-encode a byte buffer (lowercase output, two hex digits per byte). |
 | `fromBase64` | Standard (RFC 4648) base-64 decode. |
 | `toBase64` | Standard (RFC 4648) base-64 encode. |
+| `fromBase32` | Strict RFC 4648 base-32 decode — the encoding of `otpauth://` secrets. |
+| `toBase32` | RFC 4648 base-32 encode: upper-case and unpadded. |
 | `fromList` | Build a buffer from a list of byte values, in order. |
 | `toList` | Every byte of the buffer as an `Int` in `0..255`, in order. |
 | `get` | `get i bytes` — the byte at the 0-based index `i`, as an `Int` in `0..255`. |

@@ -82,7 +82,7 @@ mod registry_phase_c_tests {
             // Result (2)
             K::ResultWithDefault,
             K::ResultMap,
-            // Bytes (15)
+            // Bytes (17)
             K::BytesEmpty,
             K::BytesLength,
             K::BytesIsEmpty,
@@ -92,6 +92,8 @@ mod registry_phase_c_tests {
             K::BytesToHex,
             K::BytesFromBase64,
             K::BytesToBase64,
+            K::BytesFromBase32,
+            K::BytesToBase32,
             K::BytesFromList,
             K::BytesToList,
             K::BytesGet,

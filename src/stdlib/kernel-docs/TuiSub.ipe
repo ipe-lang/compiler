@@ -29,7 +29,9 @@ import Ipe.Ffi.Kernel as Kernel
 --     Ctrl-J and Ctrl-M as `"enter"`.
 --   * `"paste-start"`, `"paste-end"` — the edges of a bracketed paste.
 --   * `"other"` — any sequence not listed above, Shift-Tab and a control
---     character such as Ctrl-Space included; `value` is its raw text.
+--     character such as Ctrl-Space included; `value` is its raw text, or,
+--     when its bytes are not UTF-8, every byte spelled `\xNN` in uppercase
+--     hex (`"\x80"`), so no two byte sequences share a `value`.
 --
 -- The record carries no modifier flags: Shift shows only in the character it
 -- produces, Alt with a character arrives as `"escape"` and then that
