@@ -128,13 +128,21 @@ fn char_is_alpha_ascii_x() {
     assert_runs_and_matches_oracle("char_is_alpha");
 }
 
-// ── Predicate golden-verified edges (exact General_Category, not Rust's broader std) ──
+// ── Predicate golden-verified edges (exact domains, not Rust's broader std) ──
 
-/// `Char.isDigit '²'` → `False`. U+00B2 SUPERSCRIPT TWO is category No, not Nd
-/// (Rust's `char::is_numeric` would accept it, but Ipê uses the stricter Nd gate).
+/// `Char.isDigit '²'` → `False`. U+00B2 SUPERSCRIPT TWO is not an ASCII digit
+/// (Rust's `char::is_numeric` would accept it; `isDigit` is ASCII `0-9` only).
 #[test]
 fn char_is_digit_superscript_two_is_false() {
     assert_runs_and_matches_oracle("char_is_digit_superscript");
+}
+
+/// `Char.isDigit '٣'` → `False`. U+0663 ARABIC-INDIC DIGIT THREE is a decimal
+/// digit (Nd) but not ASCII: `isDigit` admits only the digits `String.toInt`
+/// parses, so a string passing `String.all Char.isDigit` always parses.
+#[test]
+fn char_is_digit_arabic_indic_is_false() {
+    assert_runs_and_matches_oracle("char_is_digit_arabic_indic");
 }
 
 /// `Char.isLower 'ª'` → `False`. U+00AA FEMININE ORDINAL INDICATOR is category

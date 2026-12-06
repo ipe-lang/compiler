@@ -2464,6 +2464,7 @@ pub enum StdlibKernel {
     CharIsAlphaNum,
     CharIsHexDigit,
     CharIsOctDigit,
+    CharIsUnicodeDigit,
     // ── List ────────────────────────────────────────────────────────────────
     ListMap,
     ListFilter,
@@ -4988,6 +4989,14 @@ impl StdlibKernel {
             Self::CharIsAlphaNum => d("Char", "isAlphaNum", 1, Pure, "char_is_alpha_num", IpeOrder),
             Self::CharIsHexDigit => d("Char", "isHexDigit", 1, Pure, "char_is_hex_digit", IpeOrder),
             Self::CharIsOctDigit => d("Char", "isOctDigit", 1, Pure, "char_is_oct_digit", IpeOrder),
+            Self::CharIsUnicodeDigit => d(
+                "Char",
+                "isUnicodeDigit",
+                1,
+                Pure,
+                "char_is_unicode_digit",
+                IpeOrder,
+            ),
             // ── List ────────────────────────────────────────────────────────
             Self::ListMap => d("List", "map", 2, Pure, "list_map_consume", IpeOrder),
             Self::ListFilter => d("List", "filter", 2, Pure, "list_filter", IpeOrder),
@@ -8567,6 +8576,7 @@ impl StdlibKernel {
         Self::CharIsAlphaNum,
         Self::CharIsHexDigit,
         Self::CharIsOctDigit,
+        Self::CharIsUnicodeDigit,
         // List
         Self::ListMap,
         Self::ListFilter,
@@ -12885,7 +12895,8 @@ impl StdlibKernel {
             | Self::CharIsUpper
             | Self::CharIsAlphaNum
             | Self::CharIsHexDigit
-            | Self::CharIsOctDigit => Some(&CHAR_TO_BOOL),
+            | Self::CharIsOctDigit
+            | Self::CharIsUnicodeDigit => Some(&CHAR_TO_BOOL),
             Self::CharToCode => Some(&CHAR_TO_INT),
             Self::CharFromCode => Some(&INT_TO_CHAR),
 
@@ -14847,6 +14858,7 @@ impl StdlibKernel {
             | Self::CharIsAlphaNum
             | Self::CharIsHexDigit
             | Self::CharIsOctDigit
+            | Self::CharIsUnicodeDigit
             | Self::StoreJoin
             | Self::StoreSelect
             | Self::StoreLiteral
@@ -16092,6 +16104,7 @@ impl StdlibKernel {
             | Self::CharIsAlphaNum
             | Self::CharIsHexDigit
             | Self::CharIsOctDigit
+            | Self::CharIsUnicodeDigit
             | Self::StoreJoin
             | Self::StoreSelect
             | Self::StoreLiteral
@@ -17718,15 +17731,15 @@ impl StdlibKernel {
 
     /// `true` when this variant reaches the `char_category.rs` runtime module —
     /// the `Ipe.Char` predicates keyed off the Unicode `General_Category`
-    /// (`isAlpha` / `isDigit` / `isLower` / `isUpper` / `isAlphaNum`). That module
-    /// is the sole consumer of the `unicode-general-category` table, so it — and
-    /// the crate — is behind the `char-category` feature. Used by `ipe_lower` to
+    /// (`isAlpha` / `isUnicodeDigit` / `isLower` / `isUpper` / `isAlphaNum`).
+    /// That module is the sole consumer of the `unicode-general-category` table,
+    /// so it — and the crate — is behind the `char-category` feature. Used by `ipe_lower` to
     /// detect `uses_char_category` and by the backend to declare the module and
     /// add the crate. A standalone leaf: no surface implies it.
     ///
-    /// The std-only `Ipe.Char` kernels (`isHexDigit` / `isOctDigit` / `toLower` /
-    /// `toUpper` / `toCode` / `fromCode`) are deliberately NOT here: their
-    /// `char_kernel.rs` bodies resolve through Rust std alone (ASCII ranges +
+    /// The std-only `Ipe.Char` kernels (`isDigit` / `isHexDigit` / `isOctDigit` /
+    /// `toLower` / `toUpper` / `toCode` / `fromCode`) are deliberately NOT here:
+    /// their `char_kernel.rs` bodies resolve through Rust std alone (ASCII ranges +
     /// `char::to_lowercase`/`to_uppercase`/`from_u32`), so that module is always
     /// compiled and a program using only them drops `unicode-general-category`.
     #[must_use]
@@ -17734,7 +17747,7 @@ impl StdlibKernel {
         matches!(
             self,
             Self::CharIsAlpha
-                | Self::CharIsDigit
+                | Self::CharIsUnicodeDigit
                 | Self::CharIsLower
                 | Self::CharIsUpper
                 | Self::CharIsAlphaNum
@@ -18381,6 +18394,7 @@ impl StdlibKernel {
             | Self::CharIsAlphaNum
             | Self::CharIsHexDigit
             | Self::CharIsOctDigit
+            | Self::CharIsUnicodeDigit
             | Self::ListMap
             | Self::ListFilter
             | Self::ListFoldl
@@ -21187,12 +21201,12 @@ mod tests {
     }
 
     /// Exactly the five `Ipe.Char` `General_Category` predicates
-    /// (`isAlpha`/`isDigit`/`isLower`/`isUpper`/`isAlphaNum`) reach the
+    /// (`isAlpha`/`isUnicodeDigit`/`isLower`/`isUpper`/`isAlphaNum`) reach the
     /// `char_category.rs` runtime module — the sole consumer of the
     /// `unicode-general-category` table, gated behind the `char-category` feature.
     /// So `is_char_category()` MUST report exactly those five and NO other kernel —
-    /// in particular NOT the std-only `Char` kernels (`isHexDigit`/`isOctDigit`/
-    /// `toLower`/`toUpper`/`toCode`/`fromCode`), whose `char_kernel.rs` bodies use
+    /// in particular NOT the std-only `Char` kernels (`isDigit`/`isHexDigit`/
+    /// `isOctDigit`/`toLower`/`toUpper`/`toCode`/`fromCode`), whose `char_kernel.rs` bodies use
     /// Rust std alone. Both directions asserted, so a category predicate the
     /// method forgets drops `unicode-general-category` a program needs (E0433), or
     /// a std-only `Char` kernel wrongly claimed pulls the crate into a program that
@@ -21203,7 +21217,7 @@ mod tests {
             let is_category = matches!(
                 k,
                 StdlibKernel::CharIsAlpha
-                    | StdlibKernel::CharIsDigit
+                    | StdlibKernel::CharIsUnicodeDigit
                     | StdlibKernel::CharIsLower
                     | StdlibKernel::CharIsUpper
                     | StdlibKernel::CharIsAlphaNum

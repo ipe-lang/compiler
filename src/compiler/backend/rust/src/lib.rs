@@ -1259,7 +1259,7 @@ pub(crate) struct EmitCtx<'a> {
     /// is `uses_decimal || uses_db`. A program that reaches neither drops the crate.
     pub(crate) uses_decimal: bool,
     /// `true` when the program reaches an `Ipe.Char` `General_Category` predicate
-    /// (`isAlpha`/`isDigit`/`isLower`/`isUpper`/`isAlphaNum`). The `char-category`
+    /// (`isAlpha`/`isUnicodeDigit`/`isLower`/`isUpper`/`isAlphaNum`). The `char-category`
     /// runtime feature gates the `char_category.rs` module and the
     /// `unicode-general-category` crate. A standalone leaf: only such a predicate
     /// reaches it ([`Self::reaches_char_category`] is exactly this flag). The

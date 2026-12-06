@@ -456,7 +456,7 @@ mod registry_phase_c_tests {
             K::StringFoldr,
             K::StringAny,
             K::StringAll,
-            // Char (8)
+            // Char (12)
             K::CharIsAlpha,
             K::CharIsDigit,
             K::CharIsLower,
@@ -468,6 +468,7 @@ mod registry_phase_c_tests {
             K::CharIsAlphaNum,
             K::CharIsHexDigit,
             K::CharIsOctDigit,
+            K::CharIsUnicodeDigit,
             // Error (19 — Ipe.Error real `Error ErrorKind ErrorInfo` ADT:
             // constructors, modifiers, render, classification, inspectors)
             K::ErrorUnexpected,
