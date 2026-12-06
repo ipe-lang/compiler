@@ -128,13 +128,32 @@ fn char_is_alpha_ascii_x() {
     assert_runs_and_matches_oracle("char_is_alpha");
 }
 
-// ── Predicate golden-verified edges (exact General_Category, not Rust's broader std) ──
+// ── Predicate golden-verified edges (exact domains, not Rust's broader std) ──
 
-/// `Char.isDigit '²'` → `False`. U+00B2 SUPERSCRIPT TWO is category No, not Nd
-/// (Rust's `char::is_numeric` would accept it, but Ipê uses the stricter Nd gate).
+/// `Char.isDigit '²'` → `False`. U+00B2 SUPERSCRIPT TWO is not an ASCII digit
+/// (Rust's `char::is_numeric` would accept it; `isDigit` is ASCII `0-9` only).
 #[test]
 fn char_is_digit_superscript_two_is_false() {
     assert_runs_and_matches_oracle("char_is_digit_superscript");
+}
+
+/// `Char.isDigit '٣'` → `False`. U+0663 ARABIC-INDIC DIGIT THREE is a decimal
+/// digit (Nd) but not ASCII: `isDigit` admits only the digits `String.toInt`
+/// parses, so no character passing `Char.isDigit` is one the parse refuses.
+#[test]
+fn char_is_digit_arabic_indic_is_false() {
+    assert_runs_and_matches_oracle("char_is_digit_arabic_indic");
+}
+
+/// `Char.isUnicodeDigit` builds and runs, called directly and passed as a
+/// function value, beside the std-only `isDigit` and no other category
+/// predicate: it alone must select the `char-category` runtime feature.
+/// Over `"7٣߀０²Ⅷa"`: `isUnicodeDigit` admits the four `Nd` digits and refuses
+/// `'²'` (No), `'Ⅷ'` (Nl) and `'a'`; `isDigit` admits only `'7'`.
+/// Output: `"4 1 1"`.
+#[test]
+fn char_is_unicode_digit_nd_only() {
+    assert_runs_and_matches_oracle("char_is_unicode_digit");
 }
 
 /// `Char.isLower 'ª'` → `False`. U+00AA FEMININE ORDINAL INDICATOR is category

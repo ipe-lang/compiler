@@ -5,16 +5,26 @@
 //! resolves through Rust std alone (ASCII ranges + `char::to_lowercase` /
 //! `to_uppercase` / `from_u32`), so the module is always compiled.
 //!
-//! The `General_Category`-keyed predicates (`isAlpha` / `isDigit` / `isLower` /
-//! `isUpper` / `isAlphaNum`) — the only `Ipe.Char` kernels that need the
-//! `unicode-general-category` table — live in the feature-gated `char_category`
-//! sibling. A program that reaches none of them drops that crate.
+//! The `General_Category`-keyed predicates (`isAlpha` / `isUnicodeDigit` /
+//! `isLower` / `isUpper` / `isAlphaNum`) — the only `Ipe.Char` kernels that need
+//! the `unicode-general-category` table — live in the feature-gated
+//! `char_category` sibling. A program that reaches none of them drops that crate.
 //!
+//! * `isDigit` is ASCII `0-9` only: the alphabet `String.toInt` parses, so a
+//!   character that passes the check is one the parse accepts.
 //! * `toLower`/`toUpper` return a single-rune **String** (the kernel registry
 //!   shape is `Char -> String`).
 //! * `fromCode` out of the valid scalar range (negative, > 0x10FFFF, or a
 //!   surrogate D800–DFFF that `char` cannot hold) yields the Unicode
 //!   replacement character `'\u{FFFD}'`.
+
+/// `isDigit` — an ASCII decimal digit (`0-9`), exactly the digit alphabet
+/// `String.toInt` / `String.toFloat` parse. A Unicode decimal digit outside
+/// ASCII (`'٣'`, `'０'`) is `isUnicodeDigit`, never `isDigit`.
+#[must_use]
+pub fn char_is_digit(c: char) -> bool {
+    c.is_ascii_digit()
+}
 
 /// `isHexDigit` — an ASCII hexadecimal digit (`0-9`, `a-f`, `A-F`). Matches
 /// Elm's code-point ranges exactly (ASCII only, never Unicode digits).
@@ -86,6 +96,38 @@ mod tests {
         assert_eq!(char_from_code((1_i64 << 32) + 65), '\u{FFFD}');
         assert_eq!(char_from_code(i64::MAX), '\u{FFFD}');
         assert_eq!(char_from_code(i64::MIN + 65), '\u{FFFD}');
+    }
+
+    /// `isDigit` admits exactly ASCII `0-9`: the neighbours `'/'` and `':'`, the
+    /// Arabic-Indic `'٣'` and fullwidth `'０'` (both `Nd`), and the superscript
+    /// `'²'` (`No`) are all refused.
+    #[test]
+    fn digit_is_ascii_only() {
+        assert!(char_is_digit('0'));
+        assert!(char_is_digit('9'));
+        assert!(!char_is_digit('/'));
+        assert!(!char_is_digit(':'));
+        assert!(!char_is_digit('\u{0663}'));
+        assert!(!char_is_digit('\u{FF10}'));
+        assert!(!char_is_digit('\u{00B2}'));
+    }
+
+    /// The check alphabet is the parse alphabet: over every Unicode scalar,
+    /// `isDigit c` holds exactly when `String.toInt` parses the one-character
+    /// string `c`.
+    #[test]
+    fn digit_alphabet_is_the_to_int_alphabet() {
+        let disagreements = (0..=u32::from(char::MAX))
+            .filter_map(char::from_u32)
+            .filter(|c| {
+                let parses = matches!(
+                    super::super::string::string_to_int(c.to_string()),
+                    super::super::IpeMaybe::Just(_)
+                );
+                char_is_digit(*c) != parses
+            })
+            .count();
+        assert_eq!(disagreements, 0);
     }
 
     #[test]
