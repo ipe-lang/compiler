@@ -20,6 +20,9 @@
 use ipe_diagnostics::IPE_P0003;
 use nesting_shapes::{AtCeiling, shapes};
 
+/// The in-browser compiler admits the program for the browser target.
+mod target_gate;
+
 /// The shadow stack the test harness may already hold when a test body starts.
 #[cfg(target_arch = "wasm32")]
 const HARNESS_FRAMES: usize = 128 << 10;

@@ -25,6 +25,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use ipe_backend_rust::DbDriver;
 use ipe_db::{BuildConfig, IpeDatabase, ModuleOrigin, SourceFile, SourceRoot};
 
+/// Every emit query admits the build's delivery target first.
+mod target_admission;
+
 /// A shared, poison-safe log of executed-query debug keys.
 #[derive(Clone, Default)]
 struct EventLog(Arc<Mutex<Vec<String>>>);

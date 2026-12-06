@@ -27,6 +27,9 @@ use ipe_backend_rust::{RuntimeContentId, RuntimeDep, RustBackend};
 use ipe_intern::Interner;
 use ipe_ir::{ModPath, Module, Program, Target};
 
+/// The emitter refuses a kernel its target has no denotation for.
+mod target_kernel_backstop;
+
 /// Build the minimal `Program` + the `Interner` used to construct it.
 /// Returns both because `RustBackend` borrows the interner for symbol resolution.
 fn minimal_wasm_program() -> (Program, Interner) {

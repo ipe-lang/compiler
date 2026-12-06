@@ -1,4 +1,3 @@
-#![forbid(unsafe_code)]
 //! Every emit query admits the build's delivery target first.
 //!
 //! `target_admission` judges the linked program for the config's target, and
@@ -222,15 +221,18 @@ fn every_emit_query_refuses_a_denied_kernel_on_wasm_client() {
     let root = root_of(&db, &[("Main", main)]);
     let wasm = config(&db, Target::WasmClient, BuildIntent::Release);
     for (query, result) in every_emit_query(&db, root, main, wasm) {
+        let refusal = result.err();
         assert!(
-            result.is_err(),
-            "{query} emitted a WasmClient program naming Crypto.sha1"
+            refusal
+                .as_ref()
+                .is_some_and(|(diag, _)| is_server_only_kernel(diag)),
+            "{query} must refuse Crypto.sha1 with IPE-N0029: {refusal:?}"
         );
-        let Err((diag, home)) = result else {
-            return;
-        };
-        assert!(is_server_only_kernel(&diag), "{query}: {diag:?}");
-        assert_eq!(dotted(&db, &home), "Main", "{query}: the refusal's home");
+        assert_eq!(
+            refusal.map(|(_, home)| dotted(&db, &home)).as_deref(),
+            Some("Main"),
+            "{query}: the refusal's home"
+        );
     }
     let native = config(&db, Target::Native, BuildIntent::Release);
     for (query, result) in every_emit_query(&db, root, main, native) {
@@ -273,24 +275,22 @@ fn a_cross_module_route_is_refused_with_the_server_module_home() {
                 .map(drop),
         ),
     ] {
+        let refusal = result.err();
         assert!(
-            result.is_err(),
-            "{query} admitted a client reaching a server module"
-        );
-        let Err((diag, home)) = result else {
-            return;
-        };
-        assert!(
-            matches!(
+            refusal.as_ref().is_some_and(|(diag, _)| matches!(
                 diag,
                 Diagnostic::Name {
                     msg: NameError::ServerModuleReachableFromWasmClient { .. },
                     ..
                 }
-            ),
-            "{query}: expected IPE-N0030, got {diag:?}"
+            )),
+            "{query} must refuse the server module with IPE-N0030: {refusal:?}"
         );
-        assert_eq!(dotted(&db, &home), "Helper", "{query}: the refusal's home");
+        assert_eq!(
+            refusal.map(|(_, home)| dotted(&db, &home)).as_deref(),
+            Some("Helper"),
+            "{query}: the refusal's home"
+        );
     }
 
     let plain_helper = file(&db, &["Helper"], PLAIN_HELPER);
@@ -361,7 +361,7 @@ fn query_body<'s>(source: &'s str, name: &str) -> Option<&'s str> {
 
 #[test]
 fn emit_queries_read_only_the_admitted_program() {
-    let source = include_str!("../src/lib.rs");
+    let source = include_str!("../../src/lib.rs");
     for name in [
         "emit_project",
         "emit_spine_file",
