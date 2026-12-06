@@ -107,7 +107,7 @@ where
     // Strict decode is the fail-closed backstop: a body whose field set or types
     // do not match `Model` is rejected HERE → `None` → the caller returns the
     // compiled fallback, never a coerced or torn Model.
-    serde_json::from_slice(&bytes).ok()
+    crate::json_text::from_slice(&bytes).ok()
 }
 
 #[cfg(test)]
@@ -299,7 +299,7 @@ where
     // Decode the baked datum. A decode failure is unreachable for
     // compiler-emitted JSON; it fails closed (compiled fallback) rather than
     // panicking, so even a corrupt constant can never tear the Model.
-    match serde_json::from_str::<InitDatum>(default_json) {
+    match crate::json_text::from_str::<InitDatum>(default_json) {
         Ok(baked) => apply_init(&baked, compiled),
         Err(_) => compiled,
     }
@@ -381,6 +381,16 @@ mod hot_tests {
 
         // A datum that does not decode returns the compiled fallback — no panic.
         assert_eq!(apply_init_hot("not json", compiled()).count, 0);
+        // A datum naming a field twice has no one reading: the compiled
+        // fallback, never the last value.
+        assert_eq!(
+            apply_init_hot(r#"{"model":{"count":5}}"#, compiled()).count,
+            5
+        );
+        assert_eq!(
+            apply_init_hot(r#"{"model":{"count":5,"count":6}}"#, compiled()).count,
+            0
+        );
 
         set_dev_overlay_active_for_test(None);
     }

@@ -483,7 +483,7 @@ where
     if &tag == schema_tag {
         // Fast path: exact schema match, decode verbatim. `init` is never
         // invoked here — an unchanged-schema restore pays no `init` cost.
-        return serde_json::from_slice(&body)
+        return crate::json_text::from_slice(&body)
             .ok()
             .map(|model| Decoded::Verbatim { model, section });
     }
@@ -1315,7 +1315,7 @@ fn read_map(path: &std::path::Path, cap: u64) -> HashMap<String, (String, i64)> 
     if !u64::try_from(read).is_ok_and(|read| read <= cap) {
         return over_cap_map();
     }
-    serde_json::from_str(&text).unwrap_or_default()
+    crate::json_text::from_str(&text).unwrap_or_default()
 }
 
 /// The empty map an over-cap session map starts as, its fixed line logged.

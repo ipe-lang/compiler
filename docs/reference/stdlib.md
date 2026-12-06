@@ -2598,11 +2598,11 @@ Ipe.Palette — colour shades and spacing values.
 
 [Full reference](stdlib/Path.md)
 
-Ipe.Path — typed, validated filesystem paths.
+Ipe.Path — typed, lexically sealed filesystem paths.
 
 | Export | Summary |
 |--------|----------|
-| `fromString` | `fromString raw` — the parse-don't-validate seal: the only `Path` |
+| `fromString` | `fromString raw` — the lexical seal: the only `Path` constructor. |
 | `toString` | `toString path` — recover the cleaned path string. |
 | `base` | `base path` — the final path component. |
 | `dir` | `dir path` — everything but the final component. |

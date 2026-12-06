@@ -1,0 +1,87 @@
+-- | JSON values, built bottom-up and written to text by `encode`.
+--
+-- Build a `Value` with `string`, `int`, `float`, `bool`, `null`, `list`, or
+-- `object`, then call `encode n value` to write it. The output is valid
+-- JSON, but it is not byte-equal to `JSON.stringify` or RFC 8785 canonical
+-- JSON (JCS): `encode` escapes five characters JCS and `JSON.stringify`
+-- leave raw, keeps the caller's key order, and writes a negative zero as
+-- `-0`. Do not hash `encode`'s output to compare it with another language's
+-- JSON writer.
+module JsonEnc exposing
+    ( string
+    , int
+    , float
+    , bool
+    , null
+    , list
+    , object
+    , encode
+    )
+
+
+import Ipe.Ffi.Kernel as Kernel
+
+
+-- | A JSON string.
+--
+-- `encode` escapes `"` and `\` as `\"`/`\\`; `\b \f \n \r \t` as their short
+-- forms; every other C0 control as lowercase `\u00xx`; and `<`, `>`, `&`,
+-- U+2028, U+2029 as `\u003c`, `\u003e`, `\u0026`, `\u2028`, `\u2029` so the
+-- text stays safe inside a `<script>` element. Every other character — DEL,
+-- the C1 controls, astral code points — is written raw UTF-8.
+string =
+    Kernel.kernel "JsonEnc_string"
+
+
+-- | A JSON number from an `Int`.
+--
+-- Written as the exact decimal digits of the full `Int` range: no exponent
+-- form, no precision loss.
+int =
+    Kernel.kernel "JsonEnc_int"
+
+
+-- | A JSON number from a `Float`.
+--
+-- Written with the shortest round-trip digits. Exponent form
+-- (`1e+NN`/`1e-N`) only below `1e-6` or at/above `1e21`; decimal form in
+-- between. `NaN` and the infinities encode `null` (JSON has no non-finite
+-- number); a negative zero encodes `-0`.
+float =
+    Kernel.kernel "JsonEnc_float"
+
+
+-- | A JSON boolean.
+bool =
+    Kernel.kernel "JsonEnc_bool"
+
+
+-- | The JSON `null` value.
+null =
+    Kernel.kernel "JsonEnc_null"
+
+
+-- | A JSON array, encoding every element of the list with the given
+-- function.
+--
+-- `list int [ 1, 2, 3 ]` builds the array `[1,2,3]`.
+list =
+    Kernel.kernel "JsonEnc_list"
+
+
+-- | A JSON object from a list of key/value pairs, in the order given.
+--
+-- A repeated key keeps its first position but its last value — the same
+-- rule a JavaScript object literal follows. For a stable, sorted key order
+-- build the list from a `Dict`: `Dict.toList` is ascending.
+object =
+    Kernel.kernel "JsonEnc_object"
+
+
+-- | Write a `Value` as JSON text.
+--
+-- `n <= 0` writes compact JSON with no whitespace; `n > 0` writes one member
+-- per line, `n` spaces per level, saturating at 16; an empty array or object
+-- still writes as `[]`/`{}`.
+encode =
+    Kernel.kernel "JsonEnc_encode"
