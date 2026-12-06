@@ -1738,6 +1738,39 @@ fn clone_under(
     }
 }
 
+/// The emitter's backstop for the front end's development-only refusal
+/// (`IPE-L0140`): a module using `Debug.*` never reaches a Release emit. The
+/// front end refuses it with a homed diagnostic before emission, so one
+/// arriving here is a disagreement between that gate and this emitter.
+fn refuse_dev_only_in_release(
+    program: &Program,
+    interner: &Interner,
+    intent: BuildIntent,
+) -> DResult<()> {
+    match intent {
+        BuildIntent::Development => Ok(()),
+        BuildIntent::Release => match program.modules.iter().find(|m| m.uses_debug) {
+            None => Ok(()),
+            Some(module) => {
+                let segs = module
+                    .name
+                    .0
+                    .iter()
+                    .map(|seg| resolve_sym(interner, *seg))
+                    .collect::<DResult<Vec<&str>>>()?;
+                Err(Diagnostic::CompilerBug {
+                    where_: "ipe_backend_rust::EmitCtx::build::dev_only",
+                    detail: format!(
+                        "module `{}` uses `Debug.*` in a Release emit; the front \
+                         end's IPE-L0140 gate should have refused it",
+                        segs.join(".")
+                    ),
+                })
+            }
+        },
+    }
+}
+
 impl<'a> EmitCtx<'a> {
     #[allow(clippy::too_many_lines)]
     #[allow(clippy::similar_names)] // `uses_ui` / `uses_tui` are intentionally similar
@@ -1786,6 +1819,7 @@ impl<'a> EmitCtx<'a> {
             attr_names::refuse_reserved_attr_site(site)?;
             target_kernels::refuse_unavailable_site(site, target)
         })?;
+        refuse_dev_only_in_release(program, interner, build_intent)?;
         let mut enum_names: BTreeMap<(ModPath, Symbol), String> = BTreeMap::new();
         // Generated Rust type name -> the first Ipê type (dotted) that claimed
         // it. Keyed by the emitted name so a fold collision is an O(1) lookup

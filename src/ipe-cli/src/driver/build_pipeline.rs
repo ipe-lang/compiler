@@ -1403,30 +1403,11 @@ fn compile_source_set_here(
             std::sync::Arc::new(std::sync::Mutex::new(ipe_intern::Interner::new()));
         if let Some(program) = cache::try_load_ir(site, epoch, &ir_key, &fresh_interner) {
             use ipe_backend::Backend as _;
-            // Production gate on the IR-cache fast path: this path bypasses
-            // `emit_project` (the DB layer where the gate normally runs), so a
-            // cached IR that uses a development-only `Debug.*` escape hatch must
-            // be rejected here too (IPE-L0140) — otherwise a cached dev artifact
-            // could slip through a release build that hits this tier.
-            if settings.intent == ipe_backend_rust::BuildIntent::Release
-                && program.modules.iter().any(|m| m.uses_debug)
-            {
-                let diag = Diagnostic::Lower {
-                    span: ipe_diagnostics::Span::DUMMY,
-                    msg: ipe_diagnostics::LowerError::DevOnlyKernelInProduction {
-                        kernel: "Debug.*".into(),
-                    },
-                };
-                let (file, src) = entry_blame_source(sources, entry_path, blame_path);
-                return (
-                    Err(CliError::Pipeline {
-                        file,
-                        src,
-                        diag: Box::new(diag),
-                    }),
-                    CacheOutcome::IrHit,
-                );
-            }
+            // The `ir_key` excludes the build intent, so a development build's
+            // IR can be hit by a release build. `EmitCtx::build` refuses a
+            // `Debug.*` module in a Release emit, and that refusal falls
+            // through to the full pipeline below, whose front end refuses the
+            // program with its homed `IPE-L0140`.
             let emit_result = {
                 let guard = fresh_interner
                     .lock()

@@ -39,11 +39,12 @@ const PLAIN_MAIN: &str = "module Main exposing (answer)\n\n\
     answer : String\n\
     answer = String.fromInt 41\n";
 
-/// `Main` imports `Helper` and reaches its `digest`.
-const HELPER_USER: &str = "module Main exposing (answer)\n\n\
+/// `Main`'s entry `main` imports `Helper` and reaches its `digest`, so the
+/// entry closure leaves `Main` on its way to the denied kernel.
+const HELPER_USER: &str = "module Main exposing (main)\n\n\
     import Helper exposing (digest)\n\n\
-    answer : String\n\
-    answer = digest\n";
+    main : String\n\
+    main = digest\n";
 
 /// `Helper` names the server-only `Crypto.sha1` kernel.
 const SHA1_HELPER: &str = "module Helper exposing (digest)\n\n\
@@ -351,12 +352,44 @@ fn release_debug_is_refused_by_every_emit_query() {
     }
 }
 
-/// The body of `pub fn <name>(` in `source`, up to the next top-level `}`.
+/// The body of the one `pub fn <name>` in `source` (its parameter list or
+/// its generics opening right after the name), up to the next top-level `}`.
+/// `None` when no such fn, or more than one, is found.
 fn query_body<'s>(source: &'s str, name: &str) -> Option<&'s str> {
-    let start = source.find(&format!("pub fn {name}("))?;
+    let head = format!("pub fn {name}");
+    let mut starts = source.match_indices(&head).filter(|(at, _)| {
+        source
+            .get(at + head.len()..)
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(|next| next == '(' || next == '<')
+    });
+    let (start, _) = starts.next()?;
+    if starts.next().is_some() {
+        return None;
+    }
     let rest = source.get(start..)?;
     let end = rest.find("\n}\n")?;
     rest.get(..end)
+}
+
+/// The scan finds a generic query's body and refuses a name it cannot pin
+/// to one fn, so `emit_queries_read_only_the_admitted_program` cannot pass
+/// on a body it never read.
+#[test]
+fn query_body_finds_generic_fns_and_refuses_ambiguity() {
+    let source = "pub fn emit_rust_file<'db>(db: &'db ()) {\n    admitted_program(db);\n}\n\
+        pub fn emit_rust_file_ids(db: &()) {\n    folded_program(db);\n}\n";
+    assert_eq!(
+        query_body(source, "emit_rust_file"),
+        Some("pub fn emit_rust_file<'db>(db: &'db ()) {\n    admitted_program(db);")
+    );
+    assert_eq!(
+        query_body(source, "emit_rust"),
+        None,
+        "a name prefix is no fn"
+    );
+    let twice = "pub fn a() {\n}\npub fn a() {\n}\n";
+    assert_eq!(query_body(twice, "a"), None, "two fns of one name");
 }
 
 #[test]

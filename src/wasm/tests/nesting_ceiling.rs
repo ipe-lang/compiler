@@ -20,7 +20,7 @@
 use ipe_diagnostics::IPE_P0003;
 use nesting_shapes::{AtCeiling, shapes};
 
-/// The in-browser compiler admits the program for the browser target.
+/// The in-browser compiler admits the program for the target the jail builds.
 mod target_gate;
 
 /// The shadow stack the test harness may already hold when a test body starts.

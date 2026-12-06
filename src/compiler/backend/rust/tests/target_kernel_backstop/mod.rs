@@ -4,9 +4,10 @@
 //! backstop re-judges every kernel site in `EmitCtx::build`, the one context
 //! every emission entry builds, so a program that reaches the backend without
 //! that gate still emits no Rust naming a runtime symbol the target lacks.
+//! The same context refuses a development-only module in a Release emit.
 
 use ipe_backend::Backend;
-use ipe_backend_rust::RustBackend;
+use ipe_backend_rust::{BuildIntent, RustBackend};
 use ipe_diagnostics::{DResult, Diagnostic};
 use ipe_intern::{Interner, Symbol};
 use ipe_ir::{
@@ -134,6 +135,55 @@ fn the_emitter_refuses_an_unavailable_kernel_on_each_entry() -> DResult<()> {
     assert!(
         !is_backstop(&native.emit_module_file(&program, &home)),
         "emit_module_file under Native"
+    );
+    Ok(())
+}
+
+/// The `where_` the development-only backstop's refusal names.
+const DEV_ONLY: &str = "ipe_backend_rust::EmitCtx::build::dev_only";
+
+/// Whether `result` failed with the development-only backstop's refusal.
+fn is_dev_only<T>(result: &DResult<T>) -> bool {
+    matches!(result, Err(Diagnostic::CompilerBug { where_, .. }) if *where_ == DEV_ONLY)
+}
+
+/// A module using `Debug.*` never reaches a Release emit on any entry: the
+/// front end's `IPE-L0140` refuses it, and an emit reached without that gate
+/// (the IR-cache tier) is refused by `EmitCtx::build`. A development build
+/// of the same program is not refused.
+#[test]
+fn the_emitter_refuses_debug_in_a_release_emit_on_each_entry() -> DResult<()> {
+    let mut interner = Interner::new();
+    let (mut program, home) = sha1_program(&mut interner)?;
+    for module in &mut program.modules {
+        module.uses_debug = true;
+    }
+
+    let release = RustBackend::new(&interner).with_build_intent(BuildIntent::Release);
+    let emit = release.emit(&program);
+    assert!(is_dev_only(&emit), "emit under Release: {:?}", emit.err());
+    let spine = release.emit_spine(&program);
+    assert!(
+        is_dev_only(&spine),
+        "emit_spine under Release: {:?}",
+        spine.err()
+    );
+    let file = release.emit_module_file(&program, &home);
+    assert!(
+        is_dev_only(&file),
+        "emit_module_file under Release: {:?}",
+        file.err()
+    );
+
+    let dev = RustBackend::new(&interner).with_build_intent(BuildIntent::Development);
+    assert!(!is_dev_only(&dev.emit(&program)), "emit under Development");
+    assert!(
+        !is_dev_only(&dev.emit_spine(&program)),
+        "emit_spine under Development"
+    );
+    assert!(
+        !is_dev_only(&dev.emit_module_file(&program, &home)),
+        "emit_module_file under Development"
     );
     Ok(())
 }
