@@ -1,8 +1,8 @@
 //! Whole-project diagnostics collection over the `ipe_db` query graph.
 //!
 //! [`collect`] demands the same memoized queries the batch driver runs —
-//! `parse` → `canonicalize` (dep-first) → `typecheck` → `lower_program` —
-//! and returns every resulting compiler [`Diagnostic`] attributed to the
+//! `parse` → `canonicalize` (dep-first) → `typecheck` → `admit_entry`
+//! (`lower_program`, then a program root's entry rule) — and returns every resulting compiler [`Diagnostic`] attributed to the
 //! module that owns it. The attribution rules mirror the driver's blame
 //! logic exactly:
 //!
@@ -41,11 +41,16 @@ pub struct ModuleDiagnostics {
 
 /// Collect every current diagnostic for the project rooted at `root` with
 /// entry module `entry`, one entry per module (empty when clean).
+///
+/// `role` is what the entry is to the project's builds: a
+/// [`ipe_db::EntryRole::ProgramRoot`] with no `main` carries the `IPE-L0136`
+/// `ipe type-check` and the build give it.
 #[must_use]
 pub fn collect(
     db: &IpeDatabase,
     root: SourceRoot,
     entry: ipe_db::SourceFile,
+    role: ipe_db::EntryRole,
 ) -> Vec<ModuleDiagnostics> {
     let files = root.files(db).clone();
     let entry_module: Vec<String> = entry.module_path(db).clone();
@@ -128,7 +133,7 @@ pub fn collect(
                 );
                 push(&mut by_module, &owner, diag.clone());
             }
-            match ipe_db::lower_program(db, root, entry) {
+            match &ipe_db::admit_entry(db, root, entry, role) {
                 Ok(_) => {}
                 Err(ipe_db::PipelineError::Infer(err)) => {
                     let (owner, diag) = attribute_infer(db, &by_module, err, &entry_module);

@@ -25,6 +25,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use ipe_backend_rust::DbDriver;
 use ipe_db::{BuildConfig, IpeDatabase, ModuleOrigin, SourceFile, SourceRoot};
 
+#[path = "support/std_root.rs"]
+mod std_root;
+
 /// A shared, poison-safe log of executed-query debug keys.
 #[derive(Clone, Default)]
 struct EventLog(Arc<Mutex<Vec<String>>>);
@@ -76,19 +79,15 @@ fn file(db: &IpeDatabase, path: &[&str], text: &str) -> SourceFile {
     )
 }
 
+/// The root over `files` and the stdlib they import: an emitted program names
+/// a `main`, a `Task` the compiled-source `Ipe.Task` builds.
 fn root_of(db: &IpeDatabase, files: &[(&[&str], SourceFile)]) -> SourceRoot {
-    SourceRoot::new(
-        db,
-        files
-            .iter()
-            .map(|(path, f)| (path.iter().map(|s| (*s).to_owned()).collect(), *f))
-            .collect(),
-    )
+    std_root::root_with_std(db, files)
 }
 
 const DEP_A: &str = "module A exposing (visible)\n\nvisible = 1\n\nhidden = 2\n";
 const DEP_A_BODY_EDIT: &str = "module A exposing (visible)\n\nvisible = 1\n\nhidden = 3\n";
-const IMPORTER_B: &str = "module B exposing (b)\n\nimport A exposing (visible)\n\nb = visible\n";
+const IMPORTER_B: &str = "module Main exposing (b, main)\n\nimport A exposing (visible)\nimport Ipe.Task as Task\n\nb = visible\n\nmain : Task Error ()\nmain =\n    Task.map (\\_ -> ()) (Task.succeed b)\n";
 
 // ---------------------------------------------------------------------------
 // emit_project — the coarse per-program SEAM over `RustBackend::emit`
@@ -98,8 +97,8 @@ const IMPORTER_B: &str = "module B exposing (b)\n\nimport A exposing (visible)\n
 fn emit_project_memoized_coarse_floor() {
     let (mut db, log) = logged_db();
     let a = file(&db, &["A"], DEP_A);
-    let b = file(&db, &["B"], IMPORTER_B);
-    let root = root_of(&db, &[(&["A"], a), (&["B"], b)]);
+    let b = file(&db, &["Main"], IMPORTER_B);
+    let root = root_of(&db, &[(&["A"], a), (&["Main"], b)]);
     let config = BuildConfig::new(
         &db,
         ipe_backend_rust::EmitSettings {
@@ -167,8 +166,8 @@ fn emit_project_memoized_coarse_floor() {
 fn emit_project_config_change_does_not_retrigger_lower() {
     let (mut db, log) = logged_db();
     let a = file(&db, &["A"], DEP_A);
-    let b = file(&db, &["B"], IMPORTER_B);
-    let root = root_of(&db, &[(&["A"], a), (&["B"], b)]);
+    let b = file(&db, &["Main"], IMPORTER_B);
+    let root = root_of(&db, &[(&["A"], a), (&["Main"], b)]);
     let config = BuildConfig::new(
         &db,
         ipe_backend_rust::EmitSettings {
@@ -238,8 +237,8 @@ fn emit_project_config_change_does_not_retrigger_lower() {
 fn emit_project_source_edit_retriggers_lower_and_emit() {
     let (mut db, log) = logged_db();
     let a = file(&db, &["A"], DEP_A);
-    let b = file(&db, &["B"], IMPORTER_B);
-    let root = root_of(&db, &[(&["A"], a), (&["B"], b)]);
+    let b = file(&db, &["Main"], IMPORTER_B);
+    let root = root_of(&db, &[(&["A"], a), (&["Main"], b)]);
     let config = BuildConfig::new(
         &db,
         ipe_backend_rust::EmitSettings {

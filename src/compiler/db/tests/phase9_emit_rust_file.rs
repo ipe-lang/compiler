@@ -15,6 +15,9 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ipe_db::{BuildConfig, Db as _, IpeDatabase, ModuleOrigin, RustFileId, SourceFile, SourceRoot};
+
+#[path = "support/std_root.rs"]
+mod std_root;
 use ipe_ir::ModPath;
 
 /// A shared, poison-safe log of executed-query debug keys — the same
@@ -68,14 +71,10 @@ fn file(db: &IpeDatabase, path: &[&str], text: &str) -> SourceFile {
     )
 }
 
+/// The root over `files` and the stdlib they import: an emitted program names
+/// a `main`, a `Task` the compiled-source `Ipe.Task` builds.
 fn root_of(db: &IpeDatabase, files: &[(&[&str], SourceFile)]) -> SourceRoot {
-    SourceRoot::new(
-        db,
-        files
-            .iter()
-            .map(|(path, f)| (path.iter().map(|s| (*s).to_owned()).collect(), *f))
-            .collect(),
-    )
+    std_root::root_with_std(db, files)
 }
 
 /// Intern a `ModPath` through the database's shared interner — the same table
@@ -139,13 +138,25 @@ fn rust_file_id_interns_distinct_homes_distinctly() {
 // built on.
 const LIB: &str = "module Lib exposing (helper)\n\nhelper : Int\nhelper = 41\n";
 const LIB_BODY_EDIT: &str = "module Lib exposing (helper)\n\nhelper : Int\nhelper = 40\n";
-const MAIN_IMPORTS_LIB: &str = "module Main exposing (answer)\n\nimport Lib exposing (helper)\n\nanswer : Int\nanswer = helper + 1\n";
-const MAIN_EDIT: &str = "module Main exposing (answer)\n\nimport Lib exposing (helper)\n\nanswer : Int\nanswer = helper + 2\n";
+const MAIN_IMPORTS_LIB: &str = "module Main exposing (answer, main)\n\nimport Lib exposing (helper)\nimport Ipe.Task as Task\n\nanswer : Int\nanswer = helper + 1\n\nmain : Task Error ()\nmain =\n    Task.map (\\_ -> ()) (Task.succeed answer)\n";
+const MAIN_EDIT: &str = "module Main exposing (answer, main)\n\nimport Lib exposing (helper)\nimport Ipe.Task as Task\n\nanswer : Int\nanswer = helper + 2\n\nmain : Task Error ()\nmain =\n    Task.map (\\_ -> ()) (Task.succeed answer)\n";
 const EXTRA: &str = "module Extra exposing (bonus)\n\nbonus : Int\nbonus = 7\n";
-const MAIN_IMPORTS_BOTH: &str = "module Main exposing (answer)\n\n\
+const MAIN_IMPORTS_BOTH: &str = "module Main exposing (answer, main)\n\n\
     import Lib exposing (helper)\n\
-    import Extra exposing (bonus)\n\n\
-    answer : Int\nanswer = helper + bonus\n";
+    import Extra exposing (bonus)\n\
+    import Ipe.Task as Task\n\n\
+    answer : Int\nanswer = helper + bonus\n\nmain : Task Error ()\nmain =\n    Task.map (\\_ -> ()) (Task.succeed answer)\n";
+
+/// Set the fresh-name universe to the program's identifier words, as the
+/// build driver does before every lowering, so a warm database mints the
+/// same synthesized binders a cold one does.
+fn avoid_like_the_driver(db: &IpeDatabase, root: SourceRoot) {
+    let mut words = std::collections::BTreeSet::new();
+    for file in root.files(db).values() {
+        words.extend(ipe_db::identifier_words(db, *file).iter().cloned());
+    }
+    db.interner().lock().set_fresh_avoid(words);
+}
 
 fn two_module_root(db: &IpeDatabase) -> (SourceRoot, SourceFile, SourceFile) {
     let lib = file(db, &["Lib"], LIB);
@@ -271,6 +282,8 @@ fn emit_rust_file_memoized_per_file() {
         },
     );
 
+    avoid_like_the_driver(&db, root);
+
     // Interned ids carry `db`'s borrow, so they cannot be held across a
     // `&mut db` edit — but interning is stable (same `home` -> same id across
     // revisions), so re-deriving after the edit yields the SAME salsa key. We
@@ -294,6 +307,7 @@ fn emit_rust_file_memoized_per_file() {
 
     // Edit ONLY Lib's body (helper = 41 -> 40): no signature/export change.
     assert!(ipe_db::set_text_if_changed(&mut db, lib, LIB_BODY_EDIT));
+    avoid_like_the_driver(&db, root);
 
     let file_lib = file_id_for(&db, root, main, &["Lib"]);
     let file_main = file_id_for(&db, root, main, &["Main"]);
@@ -374,7 +388,7 @@ fn emit_manifest_matches_emit_project_for_single_module() {
     let main = file(
         &db,
         &["Main"],
-        "module Main exposing (answer)\n\nanswer : Int\nanswer = 42\n",
+        "module Main exposing (answer, main)\n\nimport Ipe.Task as Task\n\nanswer : Int\nanswer = 42\n\nmain : Task Error ()\nmain =\n    Task.map (\\_ -> ()) (Task.succeed answer)\n",
     );
     let root = root_of(&db, &[(&["Main"], main)]);
     let config = BuildConfig::new(

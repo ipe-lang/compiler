@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use ipe_backend::{EmittedProject, RelPath};
-use ipe_diagnostics::{DResult, Diagnostic, LowerError, Span};
+use ipe_diagnostics::{DResult, Diagnostic};
 use ipe_ir::{IrType, ModPath, Program};
 use ipe_runtime_rust::csp::{BundleWorker, ContentSecurityPolicy};
 use ipe_runtime_rust::encoding::{BundlePath, FrameOriginEntries, MountBase, ServerOrigins};
@@ -2100,13 +2100,15 @@ fn open_main_with(fixed: &str, statement: &str) -> DResult<String> {
 /// Two witnesses must agree: the IR's [`ipe_ir::ProgramEntry`] (from
 /// `Module.entry`) and the function rendered as [`naming::ENTRY_FN`], the
 /// name the epilogue calls. A program with neither has no `main`: the user
-/// is told so ([`LowerError::MissingEntryMain`], `IPE-L0136`) at `ipe` time,
-/// never by `cargo` failing to find `ipe_main`.
+/// is told so at `ipe` time by [`ipe_ir::EntryRefusal::diagnostic`]
+/// (`IPE-L0136`), the refusal `ipe type-check` gives a program root through
+/// [`ipe_ir::ProgramEntry::of_root`], never by `cargo` failing to find
+/// `ipe_main`.
 ///
 /// # Errors
-/// [`LowerError::MissingEntryMain`] for a program with no entry and no
-/// function rendered as `ipe_main`; [`Diagnostic::CompilerBug`] when the two
-/// witnesses disagree or the IR entry is malformed.
+/// `IPE-L0136` for a program with no entry and no function rendered as
+/// `ipe_main`; [`Diagnostic::CompilerBug`] when the two witnesses disagree or
+/// the IR entry is malformed.
 pub fn program_entry(ctx: &EmitCtx, program: &Program) -> DResult<ipe_ir::ProgramEntry> {
     let rendered_entry = program
         .modules
@@ -2125,10 +2127,7 @@ pub fn program_entry(ctx: &EmitCtx, program: &Program) -> DResult<ipe_ir::Progra
             entry.func(),
             naming::ENTRY_FN
         ))),
-        (Err(ipe_ir::EntryRefusal::Missing), None) => Err(Diagnostic::Lower {
-            span: Span::DUMMY,
-            msg: LowerError::MissingEntryMain,
-        }),
+        (Err(refusal @ ipe_ir::EntryRefusal::Missing), None) => Err(refusal.diagnostic()),
         (Err(refusal), rendered) => Err(bug(format!(
             "the program entry is refused ({refusal:?}) while the function rendered as \
              `{}` is {rendered:?}",

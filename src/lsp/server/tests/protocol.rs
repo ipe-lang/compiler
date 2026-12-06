@@ -56,6 +56,7 @@ impl ProjectLoader for WorkspaceLoader {
         Ok(LoadedProject {
             files,
             entry_module: vec!["Main".to_owned()],
+            entry_role: ipe_db::EntryRole::Module,
             anchors: Anchors::EveryUserModule,
             // `lint.ipe` is discovered at the workspace folder, not next to
             // the (possibly virtual) open file — matching the real driver,
@@ -217,6 +218,7 @@ impl ProjectLoader for FixtureLoader {
         Ok(LoadedProject {
             files,
             entry_module: vec!["Main".to_owned()],
+            entry_role: ipe_db::EntryRole::Module,
             anchors: Anchors::EveryUserModule,
             lint_config_dir: ipe_lint::lint_config_dir(open_file),
         })
@@ -600,6 +602,7 @@ impl ProjectLoader for CyclicLoader {
         Ok(LoadedProject {
             files,
             entry_module,
+            entry_role: ipe_db::EntryRole::Module,
             anchors: Anchors::EveryUserModule,
             lint_config_dir: ipe_lint::lint_config_dir(open_file),
         })

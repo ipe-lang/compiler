@@ -2751,7 +2751,8 @@ fn lower_label(msg: &LowerError) -> String {
             format!("this `main` is {type_phrase}, not a `Task Error ()`")
         }
         LowerError::MissingEntryMain => {
-            "the `Main` module defines no `main`, the `Task Error ()` a program runs".to_string()
+            "the program's entry module defines no `main`, the `Task Error ()` a program runs"
+                .to_string()
         }
         LowerError::UndeterminableReturnAny => {
             "a wildcard `any` in the return type is pinned by no body — a caller could \

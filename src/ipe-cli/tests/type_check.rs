@@ -912,6 +912,102 @@ fn type_check_refuses_a_non_runnable_entry_main() -> TestResult {
     Ok(())
 }
 
+/// A well-typed program root that defines no `main`: nothing for the program to run.
+const MAIN_LESS_ROOT: &str = "module Main exposing (..)\n\nimport Ipe.String as String\n\n\nx =\n    String.length \"abc\"\n";
+
+/// A well-typed module with no `main`, as a library exposes or a program imports.
+const MAIN_LESS_MODULE: &str = "module Util exposing (..)\n\nimport Ipe.String as String\n\n\nx =\n    String.length \"abc\"\n";
+
+/// A program root whose `main` runs.
+const RUNNABLE_MAIN: &str =
+    "module Main exposing (main)\n\nimport Ipe.Io as Io\n\n\nmain =\n    Io.println \"app\"\n";
+
+/// `ipe type-check` refuses a program root that defines no `main` with
+/// IPE-L0136, the entry rule the build refuses it under.
+#[test]
+fn type_check_refuses_a_main_less_program_root() -> TestResult {
+    let project = SourceTree::main(MAIN_LESS_ROOT).resolve()?;
+    let (ok, stdout, stderr) = type_check_in(&project_dir(&project)?)?;
+    assert!(
+        !ok,
+        "a program root with no `main` must fail type-check, got:\n{stdout}"
+    );
+    assert_eq!(
+        first_code(&stderr),
+        Some("IPE-L0136"),
+        "the refusal must carry the entry rule's code, got:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("src/Main.ipe"),
+        "the refusal must be blamed on the program root, got:\n{stderr}"
+    );
+    Ok(())
+}
+
+/// `ipe type-check tests/Main.ipe` refuses a test program root that defines no
+/// `main`: `ipe test` builds it under the same entry rule.
+#[test]
+fn type_check_refuses_a_main_less_test_entry() -> TestResult {
+    let project = SourceTree::main(RUNNABLE_MAIN)
+        .test_module("Main", MAIN_LESS_ROOT)
+        .resolve()?;
+    let out = Command::new(support::ipe_bin())
+        .args(["type-check", "tests/Main.ipe"])
+        .current_dir(project_dir(&project)?)
+        .output()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "a test entry with no `main` must fail type-check, got:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        first_code(&stderr),
+        Some("IPE-L0136"),
+        "the refusal must carry the entry rule's code, got:\n{stderr}"
+    );
+    Ok(())
+}
+
+/// A library's exposed module is no program root: with no `main` it passes
+/// type-check, and the build front end judges it alike.
+#[test]
+fn type_check_accepts_a_main_less_library_module() -> TestResult {
+    let project = SourceTree::new()
+        .module("Util", MAIN_LESS_MODULE)
+        .field("exposedModules = [ \"Util\" ]")
+        .resolve()?;
+    let (ok, stdout, stderr) = type_check_in(&project_dir(&project)?)?;
+    assert!(
+        ok,
+        "a library module needs no `main`, got:\n{stdout}\n{stderr}"
+    );
+    if let Err(e) = ipe::front_check(project.root()) {
+        return Err(format!("the build front end refused a main-less library module: {e}").into());
+    }
+    Ok(())
+}
+
+/// A module file no program enters at is judged on its own: with no `main` it
+/// passes `ipe type-check <file>`, inside a program project as well.
+#[test]
+fn type_check_accepts_a_main_less_module_file() -> TestResult {
+    let project = SourceTree::main(RUNNABLE_MAIN)
+        .module("Util", MAIN_LESS_MODULE)
+        .resolve()?;
+    let out = Command::new(support::ipe_bin())
+        .args(["type-check", "src/Util.ipe"])
+        .current_dir(project_dir(&project)?)
+        .output()?;
+    assert!(
+        out.status.success(),
+        "a module no program enters at needs no `main`, got:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+
 /// `ipe type-check tests/Main.ipe` refuses a test entry whose `main` is not
 /// runnable with IPE-L0136: `ipe test` builds `tests/Main.ipe` as the test
 /// program's entry, under the same entry rule.
@@ -1114,6 +1210,7 @@ fn type_check_and_build_agree() -> TestResult {
     let programs = [
         ("lowering refusal", LOWERING_REFUSAL.to_owned()),
         ("non-runnable entry main", NON_RUNNABLE_MAIN.to_owned()),
+        ("main-less program root", MAIN_LESS_ROOT.to_owned()),
         (
             "hand-nested decoder",
             std::fs::read_to_string(fixture("decoder_nested_direct.ipe"))?,

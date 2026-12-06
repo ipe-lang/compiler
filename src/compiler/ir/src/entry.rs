@@ -5,6 +5,8 @@
 //! emitted entry line from the same form in every layout, so the admitted set
 //! and the emitted set cannot drift apart.
 
+use ipe_diagnostics::{Diagnostic, LowerError, Span};
+
 use crate::{FuncId, IrType, Program};
 
 /// The run form of an entry function.
@@ -63,6 +65,28 @@ pub enum EntryRefusal {
     NotRunnable(FuncId),
 }
 
+impl EntryRefusal {
+    /// The diagnostic a program root refused for this reason gets.
+    ///
+    /// [`EntryRefusal::Missing`] is the user's: the program's entry module
+    /// defines no `main` (`IPE-L0136`). Every other refusal names a lowered
+    /// program lowering never builds (lowering selects one entry, by home, and
+    /// refuses a non-runnable `main` itself), so it is a compiler bug.
+    #[must_use]
+    pub fn diagnostic(self) -> Diagnostic {
+        match self {
+            Self::Missing => Diagnostic::Lower {
+                span: Span::DUMMY,
+                msg: LowerError::MissingEntryMain,
+            },
+            Self::Several | Self::Dangling(_) | Self::NotRunnable(_) => Diagnostic::CompilerBug {
+                where_: "ipe_ir::ProgramEntry::of_root",
+                detail: format!("the lowered program's entry is refused: {self:?}"),
+            },
+        }
+    }
+}
+
 impl ProgramEntry {
     /// The one entry of `program`.
     ///
@@ -88,6 +112,18 @@ impl ProgramEntry {
             Some(run) if func.params.is_empty() => Ok(Self { func: id, run }),
             _ => Err(EntryRefusal::NotRunnable(id)),
         }
+    }
+
+    /// The one entry of a program root: a program the build emits a `fn main` for.
+    ///
+    /// The single rule both `ipe type-check` and emit refuse a program root
+    /// by: [`ProgramEntry::of`], each refusal read as
+    /// [`EntryRefusal::diagnostic`].
+    ///
+    /// # Errors
+    /// [`EntryRefusal::diagnostic`] of the refusal [`ProgramEntry::of`] gives.
+    pub fn of_root(program: &Program) -> Result<Self, Diagnostic> {
+        Self::of(program).map_err(EntryRefusal::diagnostic)
     }
 
     /// The entry function.
@@ -206,6 +242,36 @@ mod tests {
             None,
         )]);
         assert_eq!(ProgramEntry::of(&p), Err(EntryRefusal::Missing));
+        Ok(())
+    }
+
+    /// A program root naming no entry is refused with `IPE-L0136`; any other
+    /// refusal of the entry rule is a compiler bug, never a user diagnostic.
+    #[test]
+    fn of_root_refuses_a_missing_entry_with_l0136() -> DResult<()> {
+        let mut i = Interner::new();
+        let (main_mod, x) = (i.intern("Main")?, i.intern("x")?);
+        let missing = program(vec![module(
+            main_mod,
+            vec![func(0, x, vec![], IrType::Int)],
+            None,
+        )]);
+        let code = ProgramEntry::of_root(&missing)
+            .map(|_| ())
+            .map_err(|d| d.code());
+        assert_eq!(code, Err(ipe_diagnostics::IPE_L0136));
+        for refusal in [
+            EntryRefusal::Several,
+            EntryRefusal::Dangling(FuncId::from_raw(1)),
+        ] {
+            assert!(
+                matches!(
+                    refusal.diagnostic(),
+                    ipe_diagnostics::Diagnostic::CompilerBug { .. }
+                ),
+                "{refusal:?} is a lowering invariant, not a user refusal"
+            );
+        }
         Ok(())
     }
 

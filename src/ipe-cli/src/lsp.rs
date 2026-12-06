@@ -734,6 +734,7 @@ impl ProjectLoader for DriverLoader {
         // root: held-handle reads, a link anywhere refused, the summed size
         // capped, and the FFI catalog read through the held cache directory.
         let watch::ResolvedProject {
+            root,
             snapshot,
             entry_path,
             ..
@@ -745,7 +746,7 @@ impl ProjectLoader for DriverLoader {
         // One layout per universe, never merged: a `tests/` file is served in
         // the test program that checks it, any other file in the build's.
         let cache = stdlib_cache.as_ref();
-        let (entry_module, files, anchors) = test_view_of(&snapshot, open_file)
+        let (entry_module, entry_role, files, anchors) = test_view_of(&snapshot, open_file)
             .map_err(|e| load_error(&e))?
             .map_or_else(
                 || {
@@ -755,16 +756,24 @@ impl ProjectLoader for DriverLoader {
                         .filter(|(_, held)| held.origin() == SourceOrigin::Own(SourceDir::Src))
                         .map(|(module, _)| module.clone())
                         .collect();
-                    (entry_path, loaded_files(snapshot.modules(), cache), src)
+                    let role = root.entry_role(SourceDir::Src, &entry_path);
+                    (
+                        entry_path,
+                        role,
+                        loaded_files(snapshot.modules(), cache),
+                        src,
+                    )
                 },
                 |(view, reached)| {
                     let files = loaded_files(view.modules(), cache);
-                    (view.entry().clone(), files, reached)
+                    let role = root.entry_role(SourceDir::Tests, view.entry());
+                    (view.entry().clone(), role, files, reached)
                 },
             );
         Ok(LoadedProject {
             files,
             entry_module,
+            entry_role,
             anchors: Anchors::Only(anchors),
             lint_config_dir: ipe_lint::lint_config_dir(&manifest_path),
         })
@@ -1266,6 +1275,41 @@ mod tests {
             err.as_ref().map(LoadError::disposition),
             Some(ipe_lsp_server::LoadDisposition::Degrade)
         );
+    }
+
+    /// The loader names each entry's role as the build does: a program's
+    /// `src/` entry and the test program `tests/Main.ipe` are program roots,
+    /// so a missing `main` is refused in the editor as `ipe type-check`
+    /// refuses it; a library's module is no program root.
+    #[test]
+    #[allow(clippy::expect_used)] // test fixture: a failed fixture or load IS the failure
+    fn the_loaded_entry_role_is_the_builds() {
+        let main_less = "module Main exposing (..)\n\nx =\n    0\n";
+        let program =
+            RootFixture::from_tree(&SourceTree::main(main_less).test_module("Main", main_less))
+                .expect("program fixture");
+        for (file, label) in [
+            ("src/Main.ipe", "program entry"),
+            ("tests/Main.ipe", "test entry"),
+        ] {
+            let open = program.path().join(file);
+            let loaded = NO_STDLIB_CACHE
+                .load(&[program.path().to_path_buf()], &open, Some(main_less))
+                .expect("the program loads");
+            assert_eq!(loaded.entry_role, ipe_db::EntryRole::ProgramRoot, "{label}");
+        }
+        let util = "module Util exposing (..)\n\nx =\n    0\n";
+        let library = RootFixture::from_tree(
+            &SourceTree::new()
+                .module("Util", util)
+                .field("exposedModules = [ \"Util\" ]"),
+        )
+        .expect("library fixture");
+        let open = library.path().join("src").join("Util.ipe");
+        let loaded = NO_STDLIB_CACHE
+            .load(&[library.path().to_path_buf()], &open, Some(util))
+            .expect("the library loads");
+        assert_eq!(loaded.entry_role, ipe_db::EntryRole::Module);
     }
 
     /// A module that is a link refuses the LSP load and the watch resolution

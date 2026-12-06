@@ -33,6 +33,9 @@ pub struct LoadedProject {
     pub files: BTreeMap<Vec<String>, LoadedFile>,
     /// The entry module's path segments (e.g. `["Main"]`).
     pub entry_module: Vec<String>,
+    /// What the entry is to the project's builds: a program root must name its
+    /// `main` (`IPE-L0136`), as `ipe type-check` and the build refuse it.
+    pub entry_role: ipe_db::EntryRole,
     /// The user modules this universe is the one the compiler checks them in.
     ///
     /// A universe can hold a user module it is not the check of: the test

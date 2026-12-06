@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use ipe_db::{Db as _, IpeDatabase, ModuleOrigin, SourceFile, SourceRoot};
+use ipe_db::{Db as _, EntryRole, IpeDatabase, ModuleOrigin, SourceFile, SourceRoot};
 use ipe_lint::{LintConfig, NeverCancel};
 use ipe_lsp_features::PositionEncoding;
 use ipe_lsp_features::code_actions::{DbView, code_actions};
@@ -62,10 +62,40 @@ fn clean_project_yields_empty_lists_for_every_module() {
     let entry = file(&db, &["Main"], ENTRY_OK);
     let root = root_of(&db, &[(&["A"], a), (&["Main"], entry)]);
 
-    let all = collect(&db, root, entry);
+    let all = collect(&db, root, entry, EntryRole::ProgramRoot);
     assert_eq!(all.len(), 2, "every module gets an entry");
     assert!(diags_for(&all, &["A"]).diagnostics.is_empty());
     assert!(diags_for(&all, &["Main"]).diagnostics.is_empty());
+}
+
+/// A well-typed `Main` that defines no `main`.
+const ENTRY_MAIN_LESS: &str =
+    "module Main exposing (..)\n\nimport A exposing (visible)\n\nx : Int\nx = visible\n";
+
+/// A program root with no `main` carries the `IPE-L0136` `ipe type-check` and
+/// the build give it, on the entry module; the same module judged as a module
+/// no program enters at is clean.
+#[test]
+fn main_less_program_root_is_refused_on_the_entry_module() {
+    let db = IpeDatabase::new();
+    let a = file(&db, &["A"], DEP_A);
+    let entry = file(&db, &["Main"], ENTRY_MAIN_LESS);
+    let root = root_of(&db, &[(&["A"], a), (&["Main"], entry)]);
+
+    let all = collect(&db, root, entry, EntryRole::ProgramRoot);
+    assert!(diags_for(&all, &["A"]).diagnostics.is_empty());
+    let codes: Vec<&str> = diags_for(&all, &["Main"])
+        .diagnostics
+        .iter()
+        .map(|d| d.code().as_str())
+        .collect();
+    assert_eq!(codes, ["IPE-L0136"], "the program root's refusal");
+
+    let all = collect(&db, root, entry, EntryRole::Module);
+    assert!(
+        diags_for(&all, &["Main"]).diagnostics.is_empty(),
+        "a module no program enters at needs no `main`"
+    );
 }
 
 #[test]
@@ -75,7 +105,7 @@ fn type_error_is_attributed_to_the_entry_module() {
     let entry = file(&db, &["Main"], ENTRY_TYPE_ERROR);
     let root = root_of(&db, &[(&["A"], a), (&["Main"], entry)]);
 
-    let all = collect(&db, root, entry);
+    let all = collect(&db, root, entry, EntryRole::Module);
     assert!(diags_for(&all, &["A"]).diagnostics.is_empty());
     let main = diags_for(&all, &["Main"]);
     assert_eq!(main.diagnostics.len(), 1);
@@ -111,7 +141,7 @@ fn field_mismatch_attributes_to_owning_module() {
     let entry = file(&db, &["Main"], ENTRY_OVER_DEP);
     let root = root_of(&db, &[(&["Dep"], dep), (&["Main"], entry)]);
 
-    let all = collect(&db, root, entry);
+    let all = collect(&db, root, entry, EntryRole::Module);
     let dep_diags = &diags_for(&all, &["Dep"]).diagnostics;
     assert!(
         dep_diags.iter().any(|d| d.code().as_str() == "IPE-T0001"),
@@ -147,7 +177,7 @@ fn nested_decoder_pipeline_publishes_n0040() {
     let entry = file(&db, &["Main"], ENTRY_NESTED_DECODER);
     let root = root_of(&db, &[(&["Main"], entry)]);
 
-    let all = collect(&db, root, entry);
+    let all = collect(&db, root, entry, EntryRole::Module);
     assert!(
         diags_for(&all, &["Main"])
             .diagnostics
@@ -168,7 +198,7 @@ fn dep_parse_error_is_blamed_on_the_dep_not_the_importer() {
     let entry = file(&db, &["Main"], ENTRY_OK);
     let root = root_of(&db, &[(&["A"], a), (&["Main"], entry)]);
 
-    let all = collect(&db, root, entry);
+    let all = collect(&db, root, entry, EntryRole::Module);
     assert_eq!(diags_for(&all, &["A"]).diagnostics.len(), 1);
     assert!(
         diags_for(&all, &["Main"]).diagnostics.is_empty(),
@@ -231,7 +261,7 @@ fn add_import_quick_fix_inserts_the_missing_import_and_clears_the_diagnostic() {
     let root = root_of(&db, &[(&["Main"], entry)]);
 
     // The real compiler diagnostic must be IPE-N0034.
-    let all = collect(&db, root, entry);
+    let all = collect(&db, root, entry, EntryRole::Module);
     let main = diags_for(&all, &["Main"]);
     assert_eq!(main.diagnostics.len(), 1, "one diagnostic on Main");
     let diag = main.diagnostics.first().expect("one diagnostic");
@@ -288,7 +318,7 @@ fn add_import_quick_fix_inserts_the_missing_import_and_clears_the_diagnostic() {
         "the fixed source carries the import: {fixed:?}"
     );
     assert!(ipe_db::set_text_if_changed(&mut db, entry, &fixed));
-    let all = collect(&db, root, entry);
+    let all = collect(&db, root, entry, EntryRole::Module);
     assert!(
         diags_for(&all, &["Main"]).diagnostics.is_empty(),
         "after applying the quick-fix the module is clean, got {:?}",
@@ -316,7 +346,7 @@ fn add_import_quick_fix_sorts_among_existing_imports() {
     let entry = file(&db, &["Main"], src);
     let root = root_of(&db, &[(&["Main"], entry)]);
 
-    let all = collect(&db, root, entry);
+    let all = collect(&db, root, entry, EntryRole::Module);
     let main = diags_for(&all, &["Main"]);
     let diag = main
         .diagnostics
@@ -372,7 +402,7 @@ fn add_import_quick_fix_sorts_among_existing_imports() {
 
     // SEAL: the sorted insert also compiles.
     assert!(ipe_db::set_text_if_changed(&mut db, entry, &fixed));
-    let all = collect(&db, root, entry);
+    let all = collect(&db, root, entry, EntryRole::Module);
     assert!(
         diags_for(&all, &["Main"]).diagnostics.is_empty(),
         "sorted insert compiles, got {:?}",
@@ -391,7 +421,7 @@ fn aliased_import_offers_no_add_import_action() {
     let db = IpeDatabase::new();
     let entry = file(&db, &["Main"], src);
     let root = root_of(&db, &[(&["Main"], entry)]);
-    let all = collect(&db, root, entry);
+    let all = collect(&db, root, entry, EntryRole::Module);
     let diag = diags_for(&all, &["Main"])
         .diagnostics
         .iter()
@@ -462,7 +492,7 @@ fn wrong_shape_cmd_quick_fix_repoints_the_import_and_clears_the_diagnostic() {
     let root = root_of(&db, &[(&["Main"], entry)]);
 
     // The real compiler diagnostic must be IPE-N0035.
-    let all = collect(&db, root, entry);
+    let all = collect(&db, root, entry, EntryRole::Module);
     let main = diags_for(&all, &["Main"]);
     let diag = main
         .diagnostics
@@ -520,7 +550,7 @@ fn wrong_shape_cmd_quick_fix_repoints_the_import_and_clears_the_diagnostic() {
         "the wrong-shape import is gone: {fixed:?}"
     );
     assert!(ipe_db::set_text_if_changed(&mut db, entry, &fixed));
-    let all = collect(&db, root, entry);
+    let all = collect(&db, root, entry, EntryRole::Module);
     assert!(
         !diags_for(&all, &["Main"])
             .diagnostics
@@ -544,7 +574,7 @@ fn n0023_quick_fix_renames_module_declaration_to_expected_name() {
     let entry = file(&db, &["Main"], src);
     let root = root_of(&db, &[(&["Main"], entry)]);
 
-    let all = collect(&db, root, entry);
+    let all = collect(&db, root, entry, EntryRole::Module);
     let diag = diags_for(&all, &["Main"])
         .diagnostics
         .iter()
@@ -615,7 +645,7 @@ fn n0036_quick_fix_replaces_removed_surface_with_migration_target() {
     let entry = file(&db, &["Main"], src);
     let root = root_of(&db, &[(&["Main"], entry)]);
 
-    let all = collect(&db, root, entry);
+    let all = collect(&db, root, entry, EntryRole::Module);
     let diag = diags_for(&all, &["Main"])
         .diagnostics
         .iter()
@@ -671,7 +701,7 @@ fn n0036_no_replacement_produces_no_action() {
     let entry = file(&db, &["Main"], src);
     let root = root_of(&db, &[(&["Main"], entry)]);
 
-    let all = collect(&db, root, entry);
+    let all = collect(&db, root, entry, EntryRole::Module);
     let diag = diags_for(&all, &["Main"])
         .diagnostics
         .iter()
@@ -1914,11 +1944,11 @@ fn edit_converges_error_then_clean() {
     let entry = file(&db, &["Main"], ENTRY_PARSE_ERROR);
     let root = root_of(&db, &[(&["A"], a), (&["Main"], entry)]);
 
-    let all = collect(&db, root, entry);
+    let all = collect(&db, root, entry, EntryRole::Module);
     assert_eq!(diags_for(&all, &["Main"]).diagnostics.len(), 1);
 
     assert!(ipe_db::set_text_if_changed(&mut db, entry, ENTRY_OK));
-    let all = collect(&db, root, entry);
+    let all = collect(&db, root, entry, EntryRole::Module);
     assert!(diags_for(&all, &["Main"]).diagnostics.is_empty());
     assert!(diags_for(&all, &["A"]).diagnostics.is_empty());
 }

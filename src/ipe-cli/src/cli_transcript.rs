@@ -176,9 +176,14 @@ fn volatile_path_prefixes(repo_root: &Path) -> Vec<VolatilePrefix> {
     if let Ok(canon) = repo_root.canonicalize() {
         prefixes.push(VolatilePrefix::Text(canon.to_string_lossy().into_owned()));
     }
-    prefixes.push(VolatilePrefix::Text(
-        repo_root.to_string_lossy().into_owned(),
-    ));
+    // Only an absolute spelling is a path prefix: a relative root such as `.`
+    // would redact every occurrence of its text, and its canonical form above
+    // already covers the paths it names.
+    if repo_root.is_absolute() {
+        prefixes.push(VolatilePrefix::Text(
+            repo_root.to_string_lossy().into_owned(),
+        ));
+    }
     if let Some(temp_root) = ipe_sandbox::scratch::TempRootRedactor::current() {
         prefixes.push(VolatilePrefix::TempRoot(temp_root));
     }
@@ -330,6 +335,14 @@ mod tests {
             out.starts_with("<TMP>"),
             "path prefix must be redacted: {out}"
         );
+    }
+
+    /// A relative repo root redacts the paths it names, never its spelling's
+    /// text: `--repo-root .` must leave every other `.` in the transcript.
+    #[test]
+    fn a_relative_repo_root_redacts_no_bare_text() {
+        let out = redact("see github.com/ipe-lang (out/, .ipe/).", Path::new("."));
+        assert_eq!(out, "see github.com/ipe-lang (out/, .ipe/).");
     }
 
     /// The classification must cover exactly the `help::COMMANDS` set — no

@@ -4612,10 +4612,10 @@ fn non_entry_main_help() -> Vec<HelpLine> {
 fn missing_entry_main_help() -> Vec<HelpLine> {
     vec![
         HelpLine::Note(
-            "a program runs its `Main` module's `main`, and this `Main` defines none. \
+            "a program runs its entry module's `main`, and this one defines none. \
              Add one — `main = Io.println \"hello\"` prints a line, `main = someTask` runs \
-             any task you built. `ipe type-check` accepts a module with no `main`; only a \
-             build needs one."
+             any task you built. `ipe type-check` refuses it as the build does; only a \
+             module no program enters at, like a library's, needs no `main`."
                 .into(),
         ),
         HelpLine::SeeExplain("main"),
