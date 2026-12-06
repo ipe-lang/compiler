@@ -95,6 +95,96 @@ pub fn bytes_to_base64(b: Vec<u8>) -> String {
     B64.encode(b)
 }
 
+/// The RFC 4648 §6 base-32 alphabet; a symbol's index is its 5-bit value.
+const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+/// `Bytes.fromBase32 : String -> Maybe Bytes` — strict RFC 4648 §6 base-32 decode.
+///
+/// Every accepted string has exactly one byte meaning. Letters are read
+/// case-insensitively (the alphabet has no case-distinct symbols). The input
+/// is either unpadded or carries exactly the canonical `=` run for its final
+/// group. Returns `Nothing` for any other byte (whitespace, `0`, `1`, `8`, `9`,
+/// `=` before the end), a final group of 1, 3 or 6 symbols, a wrong `=` count,
+/// and non-zero trailing bits in the final symbol.
+#[must_use]
+pub fn bytes_from_base32(s: String) -> IpeMaybe<Vec<u8>> {
+    base32_decode(s.as_bytes()).map_or(IpeMaybe::Nothing, IpeMaybe::Just)
+}
+
+/// `Bytes.toBase32 : Bytes -> String` — RFC 4648 §6 base-32 encode, upper-case and unpadded.
+#[must_use]
+pub fn bytes_to_base32(b: Vec<u8>) -> String {
+    let mut out = String::with_capacity(b.len().div_ceil(5).saturating_mul(8));
+    for group in b.chunks(5) {
+        let filled = group
+            .iter()
+            .fold(0_u64, |acc, &byte| (acc << 8) | u64::from(byte));
+        // Left-align the group in 40 bits, so symbol `i` is the 5 bits at `35 - 5i`.
+        let aligned = filled << (8 * (5 - group.len()));
+        let symbols = (8 * group.len()).div_ceil(5);
+        out.extend((0..symbols).filter_map(|i| base32_symbol((aligned >> (35 - 5 * i)) & 0x1f)));
+    }
+    out
+}
+
+/// The alphabet symbol for a 5-bit value.
+fn base32_symbol(value: u64) -> Option<char> {
+    usize::try_from(value)
+        .ok()
+        .and_then(|i| BASE32_ALPHABET.get(i))
+        .map(|&b| char::from(b))
+}
+
+/// The 5-bit value of an alphabet symbol in either case; `None` for any other byte.
+const fn base32_value(symbol: u8) -> Option<u8> {
+    match symbol {
+        b'A'..=b'Z' => Some(symbol - b'A'),
+        b'a'..=b'z' => Some(symbol - b'a'),
+        b'2'..=b'7' => Some(symbol - b'2' + 26),
+        _ => None,
+    }
+}
+
+/// The canonical decode behind [`bytes_from_base32`]; `None` for any non-canonical spelling.
+fn base32_decode(input: &[u8]) -> Option<Vec<u8>> {
+    let data = input
+        .iter()
+        .rposition(|&b| b != b'=')
+        .and_then(|last| input.get(..=last))
+        .unwrap_or_default();
+    let pad = input.len() - data.len();
+    // Padding completes the final group to 8 symbols with the one count its
+    // data length fixes: 2 symbols + 6, 4 + 4, 5 + 3, 7 + 1.
+    if pad > 0 && !matches!((data.len() % 8, pad), (2, 6) | (4, 4) | (5, 3) | (7, 1)) {
+        return None;
+    }
+    let mut out = Vec::with_capacity((data.len() / 8).saturating_add(1).saturating_mul(5));
+    for group in data.chunks(8) {
+        // A final group of 1, 3 or 6 symbols holds a whole symbol no encoder emits.
+        let bytes = match group.len() {
+            2 => 1,
+            4 => 2,
+            5 => 3,
+            7 => 4,
+            8 => 5,
+            _ => return None,
+        };
+        let mut acc = 0_u64;
+        for &symbol in group {
+            acc = (acc << 5) | u64::from(base32_value(symbol)?);
+        }
+        let trailing = 5 * group.len() - 8 * bytes;
+        if acc & ((1_u64 << trailing) - 1) != 0 {
+            return None;
+        }
+        // Left-align the value bits in 40 bits; the group's bytes are then
+        // bytes 3.. of the big-endian `u64`.
+        let aligned = (acc >> trailing) << (8 * (5 - bytes));
+        out.extend(aligned.to_be_bytes().iter().skip(3).take(bytes));
+    }
+    Some(out)
+}
+
 /// `Bytes.fromList : List Int -> Maybe Bytes` — one byte per element, in order.
 ///
 /// Returns `Nothing` when any element lies outside `0..=255`; a byte is never
@@ -273,6 +363,140 @@ mod tests {
                 assert_eq!(bytes_to_hex(v), "9efe");
             }
             IpeMaybe::Nothing => panic!("expected Just"),
+        }
+    }
+
+    // ── fromBase32 / toBase32 ────────────────────────────────────────────
+
+    /// RFC 4648 §10 base-32 test vectors (unpadded encoder form, padded form).
+    const BASE32_RFC4648: [(&str, &str, &str); 7] = [
+        ("", "", ""),
+        ("f", "MY", "MY======"),
+        ("fo", "MZXQ", "MZXQ===="),
+        ("foo", "MZXW6", "MZXW6==="),
+        ("foob", "MZXW6YQ", "MZXW6YQ="),
+        ("fooba", "MZXW6YTB", "MZXW6YTB"),
+        ("foobar", "MZXW6YTBOI", "MZXW6YTBOI======"),
+    ];
+
+    fn decoded(s: &str) -> Option<Vec<u8>> {
+        match bytes_from_base32(s.to_string()) {
+            IpeMaybe::Just(v) => Some(v),
+            IpeMaybe::Nothing => None,
+        }
+    }
+
+    #[test]
+    fn base32_rfc4648_vectors_encode_unpadded() {
+        for (plain, unpadded, _) in BASE32_RFC4648 {
+            assert_eq!(
+                bytes_to_base32(plain.as_bytes().to_vec()),
+                unpadded,
+                "{plain:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn base32_rfc4648_vectors_decode_padded_and_unpadded() {
+        for (plain, unpadded, padded) in BASE32_RFC4648 {
+            assert_eq!(
+                decoded(unpadded).as_deref(),
+                Some(plain.as_bytes()),
+                "{unpadded:?}"
+            );
+            assert_eq!(
+                decoded(padded).as_deref(),
+                Some(plain.as_bytes()),
+                "{padded:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn base32_rfc6238_secret_round_trips() {
+        let secret = b"12345678901234567890".to_vec();
+        assert_eq!(
+            bytes_to_base32(secret.clone()),
+            "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+        );
+        assert_eq!(decoded("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"), Some(secret));
+    }
+
+    #[test]
+    fn base32_round_trips_every_byte_and_length() {
+        let all: Vec<u8> = (0..=255).collect();
+        for len in 0..=all.len() {
+            let Some(prefix) = all.get(..len) else {
+                return;
+            };
+            let text = bytes_to_base32(prefix.to_vec());
+            assert_eq!(decoded(&text).as_deref(), Some(prefix), "{len}");
+        }
+    }
+
+    #[test]
+    fn base32_decodes_lower_case_as_upper_case() {
+        assert_eq!(decoded("my"), Some(b"f".to_vec()));
+        assert_eq!(decoded("mzXw6"), decoded("MZXW6"));
+    }
+
+    #[test]
+    fn base32_refuses_bad_alphabet_and_bad_padding() {
+        let refused = [
+            // Symbols outside the alphabet: digits 0, 1, 8, 9 and other bytes.
+            "0",
+            "1",
+            "8",
+            "9",
+            "MZ0W6",
+            "MZ1W6",
+            "MZ8W6",
+            "MY+",
+            "MY/",
+            "MY-",
+            "MY_",
+            "MY\u{e9}",
+            // Whitespace anywhere.
+            "MY ",
+            " MY",
+            "M Y",
+            "MY\n",
+            "MZXW6\tYQ",
+            // `=` before the end, or a padded run that is not the canonical count.
+            "MY=Y",
+            "=MY",
+            "MY=",
+            "MY==",
+            "MY=====",
+            "MY=======",
+            "MZXQ===",
+            "MZXQ=====",
+            "MZXW6==",
+            "MZXW6====",
+            "MZXW6YQ==",
+            "MZXW6YTB========",
+            "========",
+            "=",
+            "MY======MY======",
+            // A final group of 1, 3 or 6 symbols.
+            "M",
+            "MZX",
+            "MZXW6Y",
+            "MZXW6YTBO",
+            "M=======",
+            "MZX=====",
+            "MZXW6Y==",
+            // Non-zero trailing bits in the final symbol.
+            "MZ",
+            "MZ======",
+            "MZXR",
+            "MZXW7",
+            "MZXW6YR",
+            "MZXW6YTBOJ",
+        ];
+        for text in refused {
+            assert_eq!(decoded(text), None, "{text:?} must be refused");
         }
     }
 

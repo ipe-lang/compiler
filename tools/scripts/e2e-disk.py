@@ -5,6 +5,15 @@
 `DISK_FLOOR_BYTES`, the sum of the named terms below, so a runner that cannot
 hold the shard is a named refusal before any test runs.
 
+`--floor-gib <job>` prints, in whole GiB rounded UP, the `FLOOR_TABLE` row for
+`job` — the value `ci.yml` passes as `./.github/actions/free-disk-space`'s
+`floor-gib` input before that job's own disk-hungry steps. The e2e row is the
+post-unpack `DISK_FLOOR_BYTES` plus every measured byte the job writes between
+the two checks (BUG-CLASS 8cc: the relation between the two ceilings is
+stated and linted). A job with no measured peak has no row and frees
+unconditionally. An unknown job name refuses (fail closed on absent, BUG-CLASS
+3) instead of silently printing a default.
+
 `--census <root>...` lists every cargo target directory (cargo writes
 `CACHEDIR.TAG` at each target root) left under the roots, apart from the
 declared shared target and the unpacked archive, prints the largest, and exits
@@ -45,6 +54,33 @@ DISK_FLOOR_TERMS = (
     ("results slack", RESULTS_SLACK_BYTES),
 )
 DISK_FLOOR_BYTES = sum(b for _, b in DISK_FLOOR_TERMS)
+# The e2e job checks `./.github/actions/free-disk-space`'s floor BEFORE it
+# downloads and unpacks the archive and restores its cache; `--disk-floor`
+# checks DISK_FLOOR_BYTES only AFTER those writes. So the pre-download floor is
+# the post-unpack floor plus every byte written between the two checks (8cc:
+# the relation is "pre >= post + the writes between them", never "pre >=
+# post"). Each term is a measured CI value plus 25% slack, rounded up, read
+# from the merge-group run 46727111524 (e2e shards 3, 11 and 14): the unpacked
+# archive is 9.6G in every shard (`du -sh "$RUNNER_TEMP/nextest-x"`, the
+# shard's own disk report); the rust-cache restore (197 MB, then still
+# carrying the oracle target), the apt cache restore (61 MB) and the webview
+# and musl apt installs (261 MB + 4 MB) total under 1 GiB. The compressed
+# archive (2,472,219,173 bytes, the download step's reported size) is deleted
+# before `--disk-floor`, and while it coexists with the unpacked tree the
+# DISK_FLOOR_BYTES headroom still holds it, so it adds no term.
+UNPACKED_ARCHIVE_BYTES = 12 * GIB  # 9.6G measured + 25%
+RESTORE_AND_APT_BYTES = 1 * GIB  # rust-cache restore + webview/musl apt
+E2E_PRE_FLOOR_TERMS = (
+    ("unpacked test archive", UNPACKED_ARCHIVE_BYTES),
+    ("cache restore and apt installs", RESTORE_AND_APT_BYTES),
+)
+# One row per job that passes `--floor-gib <job>` to the free-disk action,
+# and ONLY jobs whose peak is measured. A job with no measured peak has no row:
+# it passes `floor-gib: unmeasured` and the action frees unconditionally (fail
+# closed: no proof the runner holds the job means take the branch that frees).
+FLOOR_TABLE = {
+    "e2e": DISK_FLOOR_BYTES + sum(b for _, b in E2E_PRE_FLOOR_TERMS),
+}
 SHARED_TARGET_VAR = "IPE_ORACLE_SHARED_TARGET"
 CENSUS_MAX_DEPTH = 16
 CENSUS_MAX_ENTRIES = 2_000_000
@@ -78,6 +114,15 @@ def disk_floor(paths: list[str], reader=free_bytes) -> int:
         else:
             print(f"e2e disk floor: {path} has {free} bytes free (floor {DISK_FLOOR_BYTES}).")
     return 1 if failed else 0
+
+
+def floor_gib(job: str, table: dict[str, int] | None = None) -> int:
+    """Return `table`'s (default `FLOOR_TABLE`) row for `job`, in whole GiB
+    rounded up. Raise `KeyError` for a job the table does not name — the
+    caller refuses rather than guessing a default (fail closed on absent)."""
+    table = FLOOR_TABLE if table is None else table
+    floor_bytes = table[job]
+    return -(-floor_bytes // GIB)  # ceil division: never round a floor down
 
 
 def _excluded(path: str, excluded: set[str]) -> bool:
@@ -163,9 +208,16 @@ def census(roots: list[str], env: dict[str, str]) -> int:
 def main(argv: list[str]) -> int:
     if argv == ["--disk-floor"]:
         return disk_floor([os.environ.get("GITHUB_WORKSPACE") or os.getcwd(), os.environ.get("TMPDIR") or "/tmp"])
+    if len(argv) == 2 and argv[0] == "--floor-gib":
+        try:
+            print(floor_gib(argv[1]))
+        except KeyError:
+            print(f"e2e disk floor: no FLOOR_TABLE row for job {argv[1]!r} (have {sorted(FLOOR_TABLE)})", file=sys.stderr)
+            return 1
+        return 0
     if len(argv) >= 2 and argv[0] == "--census":
         return census(argv[1:], dict(os.environ))
-    print("usage: e2e-disk.py --disk-floor | --census <root>...", file=sys.stderr)
+    print("usage: e2e-disk.py --disk-floor | --floor-gib <job> | --census <root>...", file=sys.stderr)
     return 2
 
 

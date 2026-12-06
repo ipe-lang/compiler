@@ -2747,6 +2747,8 @@ pub enum StdlibKernel {
     BytesToHex,
     BytesFromBase64,
     BytesToBase64,
+    BytesFromBase32,
+    BytesToBase32,
     BytesAppend,
     BytesFromList,
     BytesToList,
@@ -5454,6 +5456,15 @@ impl StdlibKernel {
                 IpeOrder,
             ),
             Self::BytesToBase64 => d("Bytes", "toBase64", 1, Pure, "bytes_to_base64", IpeOrder),
+            Self::BytesFromBase32 => d(
+                "Bytes",
+                "fromBase32",
+                1,
+                Pure,
+                "bytes_from_base32",
+                IpeOrder,
+            ),
+            Self::BytesToBase32 => d("Bytes", "toBase32", 1, Pure, "bytes_to_base32", IpeOrder),
             Self::BytesFromList => d("Bytes", "fromList", 1, Pure, "bytes_from_list", IpeOrder),
             Self::BytesToList => d("Bytes", "toList", 1, Pure, "bytes_to_list", IpeOrder),
             Self::BytesGet => d("Bytes", "get", 2, Pure, "bytes_get", IpeOrder),
@@ -8787,6 +8798,8 @@ impl StdlibKernel {
         Self::BytesToHex,
         Self::BytesFromBase64,
         Self::BytesToBase64,
+        Self::BytesFromBase32,
+        Self::BytesToBase32,
         Self::BytesAppend,
         Self::BytesFromList,
         Self::BytesToList,
@@ -10336,7 +10349,7 @@ impl StdlibKernel {
         // toString : Bytes -> Maybe String
         const MAYBE_STRING: TyShape = TyShape::Con(BuiltinTag::Maybe, &[STRING]);
         const BYTES_TO_MAYBE_STRING: TyShape = TyShape::Fun(&BYTES, &MAYBE_STRING);
-        // fromHex / fromBase64 : String -> Maybe Bytes
+        // fromHex / fromBase64 / fromBase32 : String -> Maybe Bytes
         const MAYBE_BYTES: TyShape = TyShape::Con(BuiltinTag::Maybe, &[BYTES]);
         const STRING_TO_MAYBE_BYTES: TyShape = TyShape::Fun(&STRING, &MAYBE_BYTES);
         // fromList : List Int -> Maybe Bytes / toList : Bytes -> List Int
@@ -12905,7 +12918,7 @@ impl StdlibKernel {
             Self::BytesLength => Some(&BYTES_TO_INT),
             Self::BytesIsEmpty => Some(&BYTES_TO_BOOL),
             Self::BytesFromString => Some(&STRING_TO_BYTES),
-            Self::BytesToHex | Self::BytesToBase64 => Some(&BYTES_TO_STRING),
+            Self::BytesToHex | Self::BytesToBase64 | Self::BytesToBase32 => Some(&BYTES_TO_STRING),
             Self::BytesAppend => Some(&BYTES_TO_BYTES_TO_BYTES),
             Self::BytesFromList => Some(&LIST_INT_TO_MAYBE_BYTES),
             Self::BytesToList => Some(&BYTES_TO_LIST_INT),
@@ -13056,7 +13069,9 @@ impl StdlibKernel {
 
             // ── Bytes decode / codec. ──
             Self::BytesToString => Some(&BYTES_TO_MAYBE_STRING),
-            Self::BytesFromHex | Self::BytesFromBase64 => Some(&STRING_TO_MAYBE_BYTES),
+            Self::BytesFromHex | Self::BytesFromBase64 | Self::BytesFromBase32 => {
+                Some(&STRING_TO_MAYBE_BYTES)
+            }
 
             // ── List higher-arity mappers (rank-1 polymorphic, arrow-only). ──
             Self::ListIndexedMap => Some(&LIST_INDEXED_MAP),
@@ -15104,6 +15119,8 @@ impl StdlibKernel {
             | Self::BytesToHex
             | Self::BytesFromBase64
             | Self::BytesToBase64
+            | Self::BytesFromBase32
+            | Self::BytesToBase32
             | Self::BytesAppend
             | Self::BytesFromList
             | Self::BytesToList
@@ -16347,6 +16364,8 @@ impl StdlibKernel {
             | Self::BytesToHex
             | Self::BytesFromBase64
             | Self::BytesToBase64
+            | Self::BytesFromBase32
+            | Self::BytesToBase32
             | Self::BytesAppend
             | Self::BytesFromList
             | Self::BytesToList
@@ -17497,6 +17516,8 @@ impl StdlibKernel {
                 | Self::BytesToHex
                 | Self::BytesFromBase64
                 | Self::BytesToBase64
+                | Self::BytesFromBase32
+                | Self::BytesToBase32
                 | Self::BytesAppend
                 | Self::BytesFromList
                 | Self::BytesToList
@@ -18594,6 +18615,8 @@ impl StdlibKernel {
             | Self::BytesToHex
             | Self::BytesFromBase64
             | Self::BytesToBase64
+            | Self::BytesFromBase32
+            | Self::BytesToBase32
             | Self::BytesAppend
             | Self::BytesFromList
             | Self::BytesToList

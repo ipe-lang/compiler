@@ -8115,7 +8115,7 @@ class TestReleaseTargetParity(unittest.TestCase):
         defaults = self.swap(_RT_ACTION, '    required: false\n    default: ""\n\nruns:', '    required: false\n    default: ${{ github.ref_name }}\n\nruns:')
         self.assertRefused("rust-toolchain-pinned' inputs (descriptions aside).targets.default is", action=defaults)
         spliced = _RT_ACTION + "    - shell: bash\n      run: echo ${{ steps.channel.outputs.channel }}\n"
-        self.assertRefused("rust-toolchain-pinned' has 4 steps where its pin has 3", action=spliced)
+        self.assertRefused("rust-toolchain-pinned' has 5 steps where its pin has 4", action=spliced)
         default = self.swap(_RT_TOOLCHAIN, "    required: true\n", "    required: true\n    default: x86_64-unknown-linux-musl\n")
         self.assertRefused("release-target-toolchain' inputs (descriptions aside).target has keys", toolchain=default)
         top = _RT_TOOLCHAIN + "outputs:\n  x:\n    value: y\n"
@@ -8245,7 +8245,7 @@ class TestReleaseTargetParity(unittest.TestCase):
         )
         self.assertRefused(
             "release.yml job 'build' step 2 -> ./.github/actions/release-target-toolchain step 1 -> "
-            "./.github/actions/rust-toolchain-pinned step 4 runs `actions/checkout@",
+            "./.github/actions/rust-toolchain-pinned step 5 runs `actions/checkout@",
             action=_RT_ACTION + checkout,
         )
         ci = self.swap(_RT_CI, "      - uses: actions/checkout@0000000000000000000000000000000000000000\n      - uses: ./", "      - uses: ./")
@@ -8293,7 +8293,7 @@ class TestReleaseTargetParity(unittest.TestCase):
         ci, release = self.before_cargo("      - shell: bash\n        env:\n          GH_TOKEN: x\n        run: ls .github\n")
         self.assertRefused("release.yml job 'build' step 3.env has keys", ci, release)
         action = self.swap(_RT_ACTION, "      run: rustc --version\n", "      run: rustc --version\n\n    - shell: bash\n      run: rustc --version\n")
-        self.assertRefused("rust-toolchain-pinned' has 4 steps where its pin has 3", action=action)
+        self.assertRefused("rust-toolchain-pinned' has 5 steps where its pin has 4", action=action)
 
     def test_program_named_at_run_time_before_cargo_refused(self) -> None:
         for line in ("\"$(printf '\\x67it')\" checkout main", "$TOOL checkout main", "env $TOOL checkout main", 'eval "$TOOL"'):
@@ -8345,7 +8345,7 @@ class TestReleaseTargetParity(unittest.TestCase):
         self.assertRefused("release.yml job 'build' step 5 run: runs `cargo` after the cargo command", release=release)
         # Before the cargo step rustc only reports its version, in the one pinned step.
         action = _RT_ACTION + "    - shell: bash\n      run: rustc -O src/main.rs\n"
-        self.assertRefused("rust-toolchain-pinned' has 4 steps where its pin has 3", action=action)
+        self.assertRefused("rust-toolchain-pinned' has 5 steps where its pin has 4", action=action)
         action = self.swap(_RT_ACTION, "      run: rustc --version\n", "      run: rustc -O src/main.rs\n")
         self.assertRefused("rust-toolchain-pinned' step 3.run is", action=action)
 
