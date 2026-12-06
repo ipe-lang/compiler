@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Tests for `cache_budget`: the listing must be read in full, the total must
 stay under budget, and one rust-cache key family (job prefix + lock_hash)
-must carry one env_hash —
+must carry one env_hash, and every rust-cache step's `prefix-key` must name
+the composition of its committed `env_hash` inputs —
 each a fail-CLOSED refusal (the opposite of `cache_prune`'s fail-open "delete
 nothing")."""
 
@@ -71,6 +72,65 @@ class TestKeyFamilies(unittest.TestCase):
     def test_keys_outside_the_rust_cache_scheme_carry_no_family(self) -> None:
         entries = [Entry(1, "Linux-static-dlmalloc-" + "a" * 64, MAIN, 1)]
         self.assertEqual(cache_budget.key_families(entries), {})
+
+
+OLD = "v1-rust-aaaaaaaa-linux-arm64-tier2-Linux-arm64"
+NEW = "v1-rust-bbbbbbbb-linux-arm64-tier2-Linux-arm64"
+
+
+class TestCompositionTransition(unittest.TestCase):
+    """A committed change to an `env_hash` input moves the composition digest
+    in the prefix: a new family, never a second `env_hash` in the old one."""
+
+    def test_declared_composition_change_is_two_families(self) -> None:
+        # The live shape of a toolchain-action change: the old and new entries
+        # share job and lock_hash, differ in env_hash, and coexist until LRU
+        # eviction. Their prefixes name two compositions, so no family drifts.
+        entries = [
+            Entry(1, f"{OLD}-849359f8-364ed4c0", MAIN, 1),
+            Entry(2, f"{NEW}-c3f45a1c-364ed4c0", MAIN, 1),
+        ]
+        self.assertEqual(cache_budget.unstable_families(entries), {})
+        self.assertIn("one env_hash per rust-cache key family", cache_budget.check(entries))
+
+    def test_legacy_key_beside_its_successor_is_two_families(self) -> None:
+        entries = [
+            Entry(1, "v0-rust-linux-arm64-tier2-Linux-arm64-849359f8-364ed4c0", MAIN, 1),
+            Entry(2, f"{NEW}-c3f45a1c-364ed4c0", MAIN, 1),
+        ]
+        self.assertEqual(cache_budget.unstable_families(entries), {})
+
+    def test_same_composition_two_env_hashes_is_refused(self) -> None:
+        # Every committed input held still (one composition, one lock_hash)
+        # and env_hash moved: an undeclared input (a runner-image variable).
+        entries = [
+            Entry(1, f"{NEW}-849359f8-364ed4c0", MAIN, 1),
+            Entry(2, f"{NEW}-c3f45a1c-364ed4c0", MAIN, 1),
+        ]
+        self.assertEqual(cache_budget.unstable_families(entries), {(NEW, "364ed4c0"): {"849359f8", "c3f45a1c"}})
+        with self.assertRaises(Refused):
+            cache_budget.check(entries)
+
+    def test_alternation_is_refused(self) -> None:
+        # Two runner images alternating under one composition: A, then B, then
+        # A again on another ref (a key is unique per ref, so a re-save of A
+        # surfaces on a second ref). However ordered, one family holds two.
+        entries = [
+            Entry(1, f"{NEW}-0a77d23d-364ed4c0", MAIN, 1),
+            Entry(2, f"{NEW}-ce837e4a-364ed4c0", MAIN, 1),
+            Entry(3, f"{NEW}-0a77d23d-364ed4c0", "refs/heads/release", 1),
+        ]
+        with self.assertRaises(Refused):
+            cache_budget.check(entries)
+
+    def test_a_scheme_key_of_unknown_shape_is_refused(self) -> None:
+        for key in (
+            "v1-rust-linux-arm64-tier2-Linux-arm64-849359f8-364ed4c0",  # no composition digest
+            "v2-rust-bbbbbbbb-e2e-Linux-x64-849359f8-364ed4c0",  # a scheme this check does not know
+            "v1-rust-bbbbbbbb-e2e-Linux-x64-849359f8",  # no lock_hash
+        ):
+            with self.subTest(key=key), self.assertRaises(Refused):
+                cache_budget.check([Entry(1, key, MAIN, 1)])
 
 
 class TestCheck(unittest.TestCase):
@@ -153,6 +213,154 @@ class TestToolchainWiring(unittest.TestCase):
         for bad in ({"ci.yml": {}}, {"ci.yml": {"jobs": {"j": {"steps": "x"}}}}, {"ci.yml": {"jobs": {"j": {"steps": ["x"]}}}}):
             with self.subTest(bad=bad):
                 self.assertTrue(cache_budget.toolchain_wiring_errors(bad))
+
+
+TOOLCHAIN = {"runs": {"using": "composite", "steps": [{"name": "Install", "uses": "dtolnay/rust-toolchain@x", "with": {"toolchain": "1.0"}}]}}
+
+
+def site_tree(cache_with: dict | None = None, job_env: dict | None = None, runs_on: str = "ubuntu-latest") -> tuple[dict, dict]:
+    step = {"uses": CACHE["uses"], "with": dict(cache_with if cache_with is not None else {"save-if": "x"})}
+    job: dict = {"runs-on": runs_on, "steps": [PINNED, step]}
+    if job_env is not None:
+        job["env"] = job_env
+    return {"ci.yml": {"jobs": {"j": job}}}, {"rust-toolchain-pinned": TOOLCHAIN}
+
+
+def declared(workflows: dict, actions: dict) -> tuple[dict, dict]:
+    """`workflows` with every rust-cache step's prefix-key set to its digest."""
+    (site,) = cache_budget.cache_sites(workflows, actions)
+    workflows["ci.yml"]["jobs"]["j"]["steps"][1]["with"]["prefix-key"] = cache_budget.expected_prefix_key(site)
+    return workflows, actions
+
+
+class TestPrefixKeyComposition(unittest.TestCase):
+    """Every committed `env_hash` input is in the step's `prefix-key`."""
+
+    @staticmethod
+    def real_tree() -> tuple[dict, dict]:
+        import strict_yaml  # noqa: PLC0415
+
+        root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+        workflows, actions = {}, {}
+        for name in sorted(os.listdir(os.path.join(root, "workflows"))):
+            if name.endswith((".yml", ".yaml")):
+                with open(os.path.join(root, "workflows", name), encoding="utf-8") as fh:
+                    workflows[name] = strict_yaml.safe_load(fh)
+        for name in sorted(os.listdir(os.path.join(root, "actions"))):
+            path = os.path.join(root, "actions", name, "action.yml")
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as fh:
+                    actions[name] = strict_yaml.safe_load(fh)
+        return workflows, actions
+
+    def test_real_steps_declare_their_composition(self) -> None:
+        workflows, actions = self.real_tree()
+        self.assertGreater(len(cache_budget.cache_sites(workflows, actions)), 1)
+        self.assertEqual(cache_budget.prefix_key_errors(workflows, actions), [])
+
+    def test_declared_step_passes(self) -> None:
+        self.assertEqual(cache_budget.prefix_key_errors(*declared(*site_tree())), [])
+
+    def test_missing_prefix_key_is_refused(self) -> None:
+        errs = cache_budget.prefix_key_errors(*site_tree())
+        self.assertEqual(len(errs), 1, errs)
+        self.assertIn("prefix-key: v1-rust-", errs[0])
+
+    def test_an_undeclared_composition_change_is_refused(self) -> None:
+        # Each committed input of env_hash, changed while the literal holds
+        # still, must be refused: the change would otherwise land as a second
+        # env_hash inside the old family.
+        workflows, actions = declared(*site_tree(job_env={"CARGO_TERM_COLOR": "always"}))
+        stale = workflows["ci.yml"]["jobs"]["j"]["steps"][1]["with"]["prefix-key"]
+        changes = {
+            "hashed job env": lambda w, a: w["ci.yml"]["jobs"]["j"].__setitem__("env", {"CARGO_TERM_COLOR": "never"}),
+            "hashed workflow env": lambda w, a: w["ci.yml"].__setitem__("env", {"RUSTFLAGS": "-Dwarnings"}),
+            "hashed step env": lambda w, a: w["ci.yml"]["jobs"]["j"]["steps"][1].__setitem__("env", {"CC": "clang"}),
+            "runner": lambda w, a: w["ci.yml"]["jobs"]["j"].__setitem__("runs-on", "ubuntu-24.04"),
+            "matrix": lambda w, a: w["ci.yml"]["jobs"]["j"].__setitem__("strategy", {"matrix": {"os": ["a"]}}),
+            "toolchain action": lambda w, a: a["rust-toolchain-pinned"]["runs"]["steps"].append({"run": "rustup toolchain uninstall stable"}),
+            "rust-cache pin": lambda w, a: w["ci.yml"]["jobs"]["j"]["steps"][1].__setitem__("uses", "Swatinem/rust-cache@" + "e" * 40),
+            "rust-cache env-vars input": lambda w, a: w["ci.yml"]["jobs"]["j"]["steps"][1]["with"].__setitem__("env-vars", "IPE"),
+        }
+        for what, change in changes.items():
+            with self.subTest(what=what):
+                import copy  # noqa: PLC0415
+
+                w, a = copy.deepcopy(workflows), copy.deepcopy(actions)
+                change(w, a)
+                self.assertEqual(w["ci.yml"]["jobs"]["j"]["steps"][1]["with"]["prefix-key"], stale)
+                errs = cache_budget.prefix_key_errors(w, a)
+                self.assertEqual(len(errs), 1, errs)
+                self.assertIn(repr(stale), errs[0])
+
+    def test_inputs_env_hash_never_reads_keep_the_composition(self) -> None:
+        import copy  # noqa: PLC0415
+
+        workflows, actions = declared(*site_tree(job_env={"CARGO_TERM_COLOR": "always"}))
+        for change in (
+            lambda w, a: w["ci.yml"]["jobs"]["j"]["env"].__setitem__("GH_TOKEN", "x"),
+            lambda w, a: a["rust-toolchain-pinned"]["runs"]["steps"][0].__setitem__("name", "Renamed"),
+            lambda w, a: w["ci.yml"]["jobs"]["j"]["steps"].append({"run": "cargo build"}),
+        ):
+            w, a = copy.deepcopy(workflows), copy.deepcopy(actions)
+            change(w, a)
+            self.assertEqual(cache_budget.prefix_key_errors(w, a), [])
+
+    def test_composite_cache_carries_its_callers(self) -> None:
+        cache = {"uses": CACHE["uses"], "with": {"save-if": "x"}}
+        actions = {
+            "rust-toolchain-pinned": TOOLCHAIN,
+            "rt": {"runs": {"using": "composite", "steps": [PINNED, cache]}},
+        }
+        workflows = {"ci.yml": {"jobs": {"j": {"runs-on": "a", "env": {"RUSTFLAGS": "1"}, "steps": [{"uses": "./.github/actions/rt"}]}}}}
+        (site,) = cache_budget.cache_sites(workflows, actions)
+        cache["with"]["prefix-key"] = cache_budget.expected_prefix_key(site)
+        self.assertEqual(cache_budget.prefix_key_errors(workflows, actions), [])
+        workflows["ci.yml"]["jobs"]["j"]["env"]["RUSTFLAGS"] = "2"
+        self.assertEqual(len(cache_budget.prefix_key_errors(workflows, actions)), 1)
+
+    def test_env_exported_before_the_cache_is_refused(self) -> None:
+        # A variable a prior step writes to $GITHUB_ENV reaches env_hash without
+        # any `env:` naming it, so the digest cannot carry it.
+        for exporter, actions_extra in (
+            ({"run": 'echo "RUSTFLAGS=-Dwarnings" >> "$GITHUB_ENV"'}, {}),
+            ({"uses": "./.github/actions/exp"}, {"exp": {"runs": {"using": "composite", "steps": [{"run": "echo X >> $GITHUB_ENV"}]}}}),
+        ):
+            with self.subTest(exporter=exporter):
+                workflows, actions = declared(*site_tree())
+                workflows["ci.yml"]["jobs"]["j"]["steps"].insert(1, exporter)
+                actions.update(actions_extra)
+                errs = cache_budget.prefix_key_errors(workflows, actions)
+                self.assertTrue(any("GITHUB_ENV" in e for e in errs), errs)
+
+    def test_env_exported_inside_the_composite_is_refused(self) -> None:
+        actions = {
+            "rust-toolchain-pinned": TOOLCHAIN,
+            "rt": {"runs": {"using": "composite", "steps": [PINNED, {"run": "echo CC=x >> $GITHUB_ENV"}, {"uses": CACHE["uses"], "with": {}}]}},
+        }
+        errs = cache_budget.prefix_key_errors({"ci.yml": {"jobs": {}}}, actions)
+        self.assertTrue(any("GITHUB_ENV" in e for e in errs), errs)
+
+    def test_composite_reached_from_a_composite_is_refused(self) -> None:
+        actions = {
+            "rust-toolchain-pinned": TOOLCHAIN,
+            "rt": {"runs": {"using": "composite", "steps": [PINNED, {"uses": CACHE["uses"], "with": {}}]}},
+            "outer": {"runs": {"using": "composite", "steps": [{"uses": "./.github/actions/rt"}]}},
+        }
+        errs = cache_budget.prefix_key_errors({"ci.yml": {"jobs": {}}}, actions)
+        self.assertTrue(any("unmodelled" in e for e in errs), errs)
+
+    def test_malformed_trees_are_refused(self) -> None:
+        good_w, good_a = site_tree()
+        for w, a in (
+            ({"ci.yml": {}}, good_a),
+            ({"ci.yml": {"jobs": {"j": {"steps": "x"}}}}, good_a),
+            ({"ci.yml": {"jobs": {"j": {"env": ["x"], "steps": []}}}}, good_a),
+            ({"ci.yml": {"jobs": {"j": {"strategy": "x", "steps": []}}}}, good_a),
+            (good_w, {}),
+        ):
+            with self.subTest(w=w, a=a):
+                self.assertTrue(cache_budget.prefix_key_errors(w, a))
 
 
 class TestRefusals(unittest.TestCase):

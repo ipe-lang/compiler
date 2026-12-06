@@ -1,21 +1,27 @@
 #!/usr/bin/env python3
 """Fail the nightly when the repository's Actions cache store is over budget,
-or when one `Swatinem/rust-cache` job holds more than one live key family.
+or when one `Swatinem/rust-cache` key family holds more than one `env_hash`.
 
-A `v0-rust-<job>-<os>-<arch>-<env_hash>-<lock_hash>` key's `env_hash` folds
-the env (`CARGO_*`, `RUST*`, `CC`/`CFLAGS`) and `rustc -vV` of every
-rustup-installed toolchain; its `lock_hash` folds the committed files
-(`rust-toolchain.toml`, `.cargo/config.toml`, every `Cargo.toml`,
-`Cargo.lock`). A key family is one job prefix plus one `lock_hash`: two live
-entries of one family with different `env_hash` values prove the key changed
-while every committed input held still — the defect
-`.github/actions/rust-toolchain-pinned` closes by removing every toolchain
-but the one it pins, so `Swatinem/rust-cache` never hashes an undeclared
-`rustc -vV`. A pin bump changes `rust-toolchain.toml`, so its old and new
-entries sit in two families and are not a drift. This check is the standing
-proof that the fix holds (6o-analog). A workflow `env:` edit is the one
-declared change the `lock_hash` cannot see; its remedy is deleting the
-superseded entry (`gh cache delete <key>`).
+A rust-cache key is `<prefix-key>-<job>-<os>-<arch>-<env_hash>-<lock_hash>`.
+Its `lock_hash` folds the committed lock inputs (`rust-toolchain.toml`,
+`.cargo/config.toml`, every `Cargo.toml`, `Cargo.lock`); its `env_hash` folds
+`rustc -vV` of every rustup-installed toolchain and every `CARGO*`/`CC*`/
+`CFLAGS*`/`CXX*`/`CMAKE*`/`RUST*` variable of the step's environment. Part of
+what moves `env_hash` is committed too, yet invisible to `lock_hash`: the
+workflow `env:` the step sees, its job's runner and matrix, the toolchain
+action that decides which toolchains are installed, and the rust-cache pin and
+inputs. So every rust-cache step passes `prefix-key: v1-rust-<composition>`,
+where `<composition>` is `composition_digest` of exactly those committed
+inputs (`prefix_key_errors` refuses a step whose literal disagrees). A key
+family — the full prefix up to `env_hash`, and one `lock_hash` — therefore
+names every committed input of its `env_hash`: a deliberate change to any of
+them is a new prefix, a new family, and never a drift; two live `env_hash`
+values in ONE family prove the key moved while every committed input held
+still (an undeclared runner-image input, a second toolchain, an alternation).
+That is the defect `.github/actions/rust-toolchain-pinned` closes by
+removing every toolchain but the one it pins; this check is the standing
+proof the fix holds (6o-analog). A `v0-rust-...` key predates the composition
+segment; it is judged by the same rule.
 
 The 10 GB repository cap evicts by LRU irrespective of whether the evicted
 entry would otherwise still be reachable, so our own growth can silently
@@ -32,8 +38,9 @@ the 10 GB cap is repository-wide, not keyed per branch):
     timeout, a page over its size ceiling, a page not the documented shape, a
     duplicate id, or pages whose entry count or `total_count` disagree;
   - the sum of every entry's `size_in_bytes` exceeds `BUDGET_BYTES`;
-  - one key family's live entries (a `v0-rust-...` job prefix and one
-    `lock_hash`) carry more than one distinct `env_hash`.
+  - a key opens with this scheme's `v<n>-rust-` yet is not a `v0` or `v1`
+    key of the documented shape;
+  - one key family's live entries carry more than one distinct `env_hash`.
 
 Exit 0 only when the listing is read in full, is under budget, and every
 rust-cache key family holds exactly one `env_hash`. A refused listing is
@@ -45,6 +52,7 @@ the safe default by refusing to certify).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -53,7 +61,20 @@ import sys
 from dataclasses import dataclass
 
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
-_RUST_CACHE_KEY = re.compile(r"(?P<job_prefix>v0-rust-[A-Za-z0-9_.-]+)-(?P<env_hash>[0-9a-f]{8})-(?P<lock_hash>[0-9a-f]{8})\Z")
+# The key scheme every rust-cache step's `prefix-key` opens with; the eight
+# hex digits after it are `composition_digest` of the step's committed
+# `env_hash` inputs.
+KEY_SCHEME = "v1-rust"
+_RUST_CACHE_KEY = re.compile(
+    r"(?P<job_prefix>v1-rust-[0-9a-f]{8}-[A-Za-z0-9_.-]+)-(?P<env_hash>[0-9a-f]{8})-(?P<lock_hash>[0-9a-f]{8})\Z"
+)
+# The action's default `prefix-key`, before the composition segment existed.
+_LEGACY_RUST_CACHE_KEY = re.compile(
+    r"(?P<job_prefix>v0-rust-[A-Za-z0-9_.-]+)-(?P<env_hash>[0-9a-f]{8})-(?P<lock_hash>[0-9a-f]{8})\Z"
+)
+# Any key of this scheme family; one matching neither shape above is refused,
+# never left out of the judgement.
+_RUST_CACHE_SCHEME = re.compile(r"v[0-9]+-rust-")
 # The repository holds at most 10 GB of caches; no listing of it comes near
 # these, so reaching one means the input is not that listing.
 MAX_LISTING_BYTES = 8 * 1024 * 1024
@@ -136,13 +157,17 @@ def parse_listing(text: str) -> list[Entry]:
 
 
 def key_families(entries: list[Entry]) -> dict[tuple[str, str], set[str]]:
-    """Map each key family — a `v0-rust-...` job prefix and one `lock_hash` —
-    to the set of `env_hash` values its listed entries carry; entries outside
-    that naming scheme are not a rust-cache job and carry no family here."""
+    """Map each key family — everything before `env_hash` (scheme, composition
+    digest, job, OS, arch) and one `lock_hash` — to the set of `env_hash`
+    values its listed entries carry. A key outside the `v<n>-rust-` scheme is
+    not a rust-cache job and carries no family; one inside it that is not a
+    `v0` or `v1` key of the documented shape is refused."""
     families: dict[tuple[str, str], set[str]] = {}
     for e in entries:
-        m = _RUST_CACHE_KEY.match(e.key)
+        m = _RUST_CACHE_KEY.match(e.key) or _LEGACY_RUST_CACHE_KEY.match(e.key)
         if not m:
+            if _RUST_CACHE_SCHEME.match(e.key):
+                raise Refused(f"cache entry {e.id} key {e.key!r} opens the rust-cache scheme but is not a v0 or v1 key of its shape")
             continue
         families.setdefault((m["job_prefix"], m["lock_hash"]), set()).add(m["env_hash"])
     return families
@@ -150,8 +175,8 @@ def key_families(entries: list[Entry]) -> dict[tuple[str, str], set[str]]:
 
 def unstable_families(entries: list[Entry]) -> dict[tuple[str, str], set[str]]:
     """Key families whose entries disagree on `env_hash` while every committed
-    input (`lock_hash`) is the same — a key that is not a function of declared
-    inputs alone."""
+    input (the composition digest and `lock_hash`) is the same — a key that is
+    not a function of declared inputs alone."""
     return {family: hashes for family, hashes in key_families(entries).items() if len(hashes) > 1}
 
 
@@ -169,7 +194,11 @@ def check(entries: list[Entry]) -> str:
     unstable = unstable_families(entries)
     if unstable:
         detail = "; ".join(f"{prefix} lock {lock}: {sorted(hashes)}" for (prefix, lock), hashes in sorted(unstable.items()))
-        raise Refused(f"unstable cache key(s) (more than one env_hash for one job prefix and lock_hash): {detail}")
+        raise Refused(
+            f"unstable cache key(s) (more than one env_hash for one key prefix and lock_hash): {detail}; "
+            "every committed input of env_hash is in the prefix, so an undeclared input moved it "
+            "(a runner-image variable, a second toolchain) or a step's prefix-key is not its composition"
+        )
     return f"cache store is {total} of {BUDGET_BYTES} budget bytes across {len(entries)} entries, one env_hash per rust-cache key family"
 
 
@@ -224,6 +253,195 @@ def toolchain_wiring_errors(workflows: dict[str, object]) -> list[str]:
                         errors.append(f"{where}: Swatinem/rust-cache follows a toolchain installed outside {PINNED_TOOLCHAIN_ACTIONS[0]} ({stray}); its key hashes that toolchain's `rustc -vV`")
                     elif not pinned:
                         errors.append(f"{where}: Swatinem/rust-cache runs before any {PINNED_TOOLCHAIN_ACTIONS[0]} step; its key hashes whatever toolchain the runner image ships")
+    return errors
+
+
+# The environment-variable prefixes `Swatinem/rust-cache` folds into
+# `env_hash` (its `config.ts` `envPrefixes`); a step's `env-vars` input adds
+# more, and is itself part of the composition.
+RUST_CACHE_ENV_PREFIXES = ("CARGO", "CC", "CFLAGS", "CXX", "CMAKE", "RUST")
+PREFIX_KEY_INPUT = "prefix-key"
+LOCAL_ACTION_PREFIX = "./.github/actions/"
+_COMPOSITION_DIGEST_HEX = 8
+
+
+def _canonical(value: object, where: str) -> str:
+    try:
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    except (TypeError, ValueError) as e:
+        raise Refused(f"{where} is not a plain YAML document: {e}") from None
+
+
+def _hashed_env(env: object, where: str) -> dict[str, str]:
+    """The entries of one `env:` mapping that rust-cache folds into `env_hash`."""
+    if env is None:
+        return {}
+    if not isinstance(env, dict):
+        raise Refused(f"{where}: `env` is not a mapping")
+    out: dict[str, str] = {}
+    for k, v in env.items():
+        if not isinstance(k, str):
+            raise Refused(f"{where}: env key {k!r} is not a string")
+        if k.startswith(RUST_CACHE_ENV_PREFIXES):
+            out[k] = _canonical(v, f"{where} env {k}")
+    return out
+
+
+def _toolchain_body(actions: dict[str, object]) -> object:
+    """`rust-toolchain-pinned`'s `runs`, step names aside: what decides which
+    toolchains are installed when rust-cache hashes `rustc -vV`."""
+    name = PINNED_TOOLCHAIN_ACTIONS[0].removeprefix(LOCAL_ACTION_PREFIX)
+    doc = actions.get(name)
+    runs = doc.get("runs") if isinstance(doc, dict) else None
+    steps = runs.get("steps") if isinstance(runs, dict) else None
+    if not isinstance(steps, list) or not all(isinstance(st, dict) for st in steps):
+        raise Refused(f"action {name!r} has no `runs.steps` list of mappings")
+    return {**runs, "steps": [{k: v for k, v in st.items() if k != "name"} for st in steps]}
+
+
+def _is_rust_cache(step: dict) -> bool:
+    return str(step.get("uses", "")).lower().startswith(RUST_CACHE_ACTION)
+
+
+def _cache_input(step: dict, where: str) -> dict[str, object]:
+    """A rust-cache step's `with:` but its `prefix-key` (the digest's own output)."""
+    with_ = step.get("with", {})
+    if not isinstance(with_, dict):
+        raise Refused(f"{where}: `with` is not a mapping")
+    return {"uses": step.get("uses"), "with": {k: v for k, v in with_.items() if k != PREFIX_KEY_INPUT}}
+
+
+def _prefix_key(step: dict) -> object:
+    with_ = step.get("with")
+    return with_.get(PREFIX_KEY_INPUT) if isinstance(with_, dict) else None
+
+
+ENV_FILE = "GITHUB_ENV"
+
+
+def _writes_env_file(step: dict, actions: dict[str, object]) -> bool:
+    """Whether `step` (or the local composite it uses) can export a variable to
+    later steps: such a variable reaches `env_hash` without being in any `env:`."""
+    texts = [step]
+    uses = str(step.get("uses", ""))
+    if uses.startswith(LOCAL_ACTION_PREFIX):
+        texts.append(actions.get(uses.removeprefix(LOCAL_ACTION_PREFIX)))
+    return any(ENV_FILE in _canonical(t, "a step") for t in texts)
+
+
+def _steps(doc: object, where: str) -> list[dict]:
+    steps = doc if isinstance(doc, list) else None
+    if steps is None or not all(isinstance(st, dict) for st in steps):
+        raise Refused(f"{where}: `steps` is not a list of mappings")
+    return steps
+
+
+@dataclass(frozen=True)
+class CacheSite:
+    """One rust-cache step and the `prefix-key` its composition demands."""
+
+    where: str
+    prefix_key: object
+    composition: str
+
+
+def cache_sites(workflows: dict[str, object], actions: dict[str, object]) -> list[CacheSite]:
+    """Every rust-cache step of `workflows` and of the local composite
+    `actions` (keyed by directory name), each with its canonical composition:
+    the toolchain action body, the step's pin and inputs, and — per job that
+    reaches it — the runner (`runs-on`, `container`, `strategy.matrix`) and
+    the hashed variables of every `env:` in scope. A composite's step is
+    reached through every workflow step that uses the composite; a composite
+    holding a rust-cache step reached from another composite is refused
+    (unmodelled)."""
+    toolchain = _toolchain_body(actions)
+    contexts: dict[str, list[object]] = {}
+    sites: list[tuple[str, object, dict, dict[str, object] | None]] = []
+    for name, wf in sorted(workflows.items()):
+        jobs = wf.get("jobs") if isinstance(wf, dict) else None
+        if not isinstance(jobs, dict):
+            raise Refused(f"{name}: no `jobs` mapping")
+        wf_env = _hashed_env(wf.get("env"), name)
+        for job_id, job in jobs.items():
+            where = f"{name} job {job_id!r}"
+            if not isinstance(job, dict):
+                raise Refused(f"{where}: not a mapping")
+            if "uses" in job:
+                continue  # a reusable-workflow call runs no step here
+            strategy = job.get("strategy", {})
+            if not isinstance(strategy, dict):
+                raise Refused(f"{where}: `strategy` is not a mapping")
+            runner = {"runs-on": job.get("runs-on"), "container": job.get("container"), "matrix": strategy.get("matrix")}
+            job_env = {**wf_env, **_hashed_env(job.get("env"), where)}
+            exports: str | None = None
+            for i, step in enumerate(_steps(job.get("steps", []), where)):
+                at = f"{where} step {i}"
+                env = {**job_env, **_hashed_env(step.get("env"), at)}
+                uses = str(step.get("uses", ""))
+                if _is_rust_cache(step) and exports is not None:
+                    raise Refused(f"{at}: {exports} writes `{ENV_FILE}` before rust-cache hashes the env; that input is unmodelled")
+                if exports is None and _writes_env_file(step, actions):
+                    exports = f"step {i}"
+                if _is_rust_cache(step):
+                    sites.append((at, _prefix_key(step), _cache_input(step, at), {"runner": runner, "env": env}))
+                elif uses.startswith(LOCAL_ACTION_PREFIX):
+                    contexts.setdefault(uses.removeprefix(LOCAL_ACTION_PREFIX), []).append({"runner": runner, "env": env})
+    for action_name, doc in sorted(actions.items()):
+        runs = doc.get("runs") if isinstance(doc, dict) else None
+        if not isinstance(runs, dict) or runs.get("using") != "composite":
+            continue
+        steps = _steps(runs.get("steps"), f"action {action_name!r}")
+        for i, step in enumerate(steps):
+            if not _is_rust_cache(step):
+                continue
+            at = f"action {action_name!r} step {i}"
+            if any(_writes_env_file(st, actions) for st in steps[:i]):
+                raise Refused(f"{at}: a prior step writes `{ENV_FILE}` before rust-cache hashes the env; that input is unmodelled")
+            for other, other_doc in actions.items():
+                other_runs = other_doc.get("runs") if isinstance(other_doc, dict) else None
+                other_steps = other_runs.get("steps") if isinstance(other_runs, dict) else None
+                if isinstance(other_steps, list) and any(
+                    isinstance(st, dict) and st.get("uses") == f"{LOCAL_ACTION_PREFIX}{action_name}" for st in other_steps
+                ):
+                    raise Refused(f"{at}: the composite is reached from composite {other!r}; its composition is unmodelled")
+            body = {k: v for k, v in runs.items() if k != "steps"}
+            body["steps"] = [_cache_input(st, at) if _is_rust_cache(st) else {k: v for k, v in st.items() if k != "name"} for st in steps]
+            own_env = _hashed_env(step.get("env"), at)
+            reached = [{**ctx, "env": {**ctx["env"], **own_env}} for ctx in contexts.get(action_name, []) if isinstance(ctx, dict)]
+            reached.sort(key=lambda c: _canonical(c, at))
+            sites.append((at, _prefix_key(step), {"action": body}, {"reached": reached}))
+    out: list[CacheSite] = []
+    for at, prefix_key, step_part, ctx in sites:
+        out.append(CacheSite(at, prefix_key, _canonical({"toolchain": toolchain, "step": step_part, "context": ctx}, at)))
+    return out
+
+
+def composition_digest(composition: str) -> str:
+    return hashlib.sha256(composition.encode()).hexdigest()[:_COMPOSITION_DIGEST_HEX]
+
+
+def expected_prefix_key(site: CacheSite) -> str:
+    return f"{KEY_SCHEME}-{composition_digest(site.composition)}"
+
+
+def prefix_key_errors(workflows: dict[str, object], actions: dict[str, object]) -> list[str]:
+    """Why a rust-cache step's `prefix-key` is not `v1-rust-<composition>` of
+    the committed inputs its `env_hash` folds, or []. A deliberate change to
+    any of them moves the literal, so it opens a new key family rather than a
+    second `env_hash` in the old one; an unparseable workflow is a refusal."""
+    try:
+        sites = cache_sites(workflows, actions)
+    except Refused as e:
+        return [str(e)]
+    errors: list[str] = []
+    for site in sites:
+        want = expected_prefix_key(site)
+        if site.prefix_key != want:
+            errors.append(
+                f"{site.where}: Swatinem/rust-cache `prefix-key` is {site.prefix_key!r}, not {want!r} "
+                "(the digest of its toolchain action, pin, inputs, runner, matrix and hashed env): "
+                f"set `{PREFIX_KEY_INPUT}: {want}`"
+            )
     return errors
 
 

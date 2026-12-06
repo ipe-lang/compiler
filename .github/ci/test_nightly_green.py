@@ -164,6 +164,7 @@ class FakeApi:
         on_main: tuple[ng.Producer, ...] | None = None,
         main_ref: object = None,
         main_table: object = None,
+        run_tables: dict | None = None,
     ) -> None:
         self.workflow = workflow
         on_main = ng.PRODUCERS if on_main is None else on_main
@@ -172,6 +173,8 @@ class FakeApi:
             {"ref": "refs/heads/main", "object": {"type": "commit", "sha": MAIN_TIP}} if main_ref is None else main_ref
         )
         self.main_table = _contents(_table_source(on_main)) if main_table is None else main_table
+        self.run_tables = run_tables or {}
+        self.table_refs: list[str] = []
         self.by_id = by_id or {}
         self.jobs = jobs or {}
         self.served: list[object] = []
@@ -247,11 +250,16 @@ class FakeApi:
                 raise self.main_ref
             return self.main_ref
         if path.startswith(f"repos/{REPO}/contents/"):
-            if path != f"repos/{REPO}/contents/{ng.SELF_PATH}?ref={MAIN_TIP}":
-                raise AssertionError(f"main table read not pinned to main's commit: {path}")
-            if isinstance(self.main_table, Exception):
-                raise self.main_table
-            return self.main_table
+            prefix = f"repos/{REPO}/contents/{ng.SELF_PATH}?ref="
+            ref = path.removeprefix(prefix)
+            if not path.startswith(prefix) or not ng._SHA.fullmatch(ref):
+                raise AssertionError(f"table read not pinned to a commit: {path}")
+            self.table_refs.append(ref)
+            # A run commit's table defaults to main's: a run on main's own tip.
+            table = self.run_tables.get(ref, self.main_table) if ref != MAIN_TIP else self.main_table
+            if isinstance(table, Exception):
+                raise table
+            return table
         if "/pulls/" in path:
             if self.pr is None:
                 raise ng.NightlyError("no such PR")
@@ -1235,6 +1243,92 @@ RETIRED = ng.Producer(
 
 def _red(producer: ng.Producer, rid: int) -> dict:
     return _listing(_prun(producer, id=rid, conclusion="failure"))
+
+
+NEW_GATE = "cache-budget"
+CI_ID = 1
+
+
+def _without_gate(producers: tuple[ng.Producer, ...], workflow: str, gate: str) -> tuple[ng.Producer, ...]:
+    """`producers` as a commit before `gate` joined `workflow`'s nightly-gate set held them."""
+    return tuple(
+        dataclasses.replace(p, gates=p.gates - {gate}) if p.workflow == workflow else p for p in producers
+    )
+
+
+class RunCommitGatesTest(unittest.TestCase):
+    """A gate main added after its newest nightly is not refused as "did not run": that run's own
+    commit never declared it. A gate the run's commit declared and the run lacks stays red."""
+
+    BEFORE = _without_gate(ng.PRODUCERS, CI.workflow, NEW_GATE)
+
+    @staticmethod
+    def ci_jobs(*gates: str, **over: str) -> dict:
+        return {CI_ID: [_jobs_page(CI_ID, *((g, over.get(g, "success")) for g in sorted(gates)))]}
+
+    def test_gate_added_after_the_nightly_is_not_required_of_it(self) -> None:
+        # The live shape: main gained `cache-budget` after its newest ci.yml
+        # nightly ran, so that run has no such job.
+        api = FakeApi(
+            _listing(_run()),
+            jobs=self.ci_jobs(*(CI.gates - {NEW_GATE})),
+            run_tables={OTHER: _contents(_table_source(self.BEFORE))},
+        )
+        self.assertIn(NEW_GATE, CI.gates)
+        self.assertEqual(_verdict(api), [])
+        self.assertIn(OTHER, api.table_refs)
+
+    def test_gate_the_run_commit_declared_and_the_run_lacks_is_refused(self) -> None:
+        api = FakeApi(_listing(_run()), jobs=self.ci_jobs(*(CI.gates - {NEW_GATE})))
+        reasons = _verdict(api)
+        self.assertTrue(any(f"nightly-gate job {NEW_GATE!r} did not run" in r for r in reasons), reasons)
+
+    def test_new_gate_that_ran_is_judged(self) -> None:
+        api = FakeApi(
+            _listing(_run()),
+            jobs=self.ci_jobs(*CI.gates, **{NEW_GATE: "failure"}),
+            run_tables={OTHER: _contents(_table_source(self.BEFORE))},
+        )
+        reasons = _verdict(api)
+        self.assertTrue(any(NEW_GATE in r and "failure" in r for r in reasons), reasons)
+
+    def test_older_gates_still_required(self) -> None:
+        older = sorted(CI.gates - {NEW_GATE})[0]
+        api = FakeApi(
+            _listing(_run()),
+            jobs=self.ci_jobs(*(CI.gates - {NEW_GATE, older})),
+            run_tables={OTHER: _contents(_table_source(self.BEFORE))},
+        )
+        reasons = _verdict(api)
+        self.assertTrue(any(f"nightly-gate job {older!r} did not run" in r for r in reasons), reasons)
+
+    def test_gate_main_dropped_is_not_required(self) -> None:
+        # A gate the run's commit declared but main has since dropped is main's
+        # call: main's table is what the change must keep green.
+        on_main = self.BEFORE
+        api = FakeApi(
+            _listing(_run()),
+            on_main=on_main,
+            jobs=self.ci_jobs(*(CI.gates - {NEW_GATE})),
+            run_tables={OTHER: _contents(_table_source(ng.PRODUCERS))},
+        )
+        with _patched(PRODUCERS=on_main):
+            self.assertEqual(_verdict(api), [])
+
+    def test_unreadable_run_commit_table_stays_red(self) -> None:
+        for failure in (
+            ng.NightlyError("`gh api ...` exited 1: gh: Not Found (HTTP 404)"),
+            ng.GhTransient("`gh api ...` failed transiently 3 times"),
+            {"type": "dir", "path": ng.SELF_PATH},
+            _contents("PRODUCERS = ()\nPRODUCERS = ()\n"),
+            _contents("PRODUCERS = (\n"),
+        ):
+            with self.subTest(failure=str(failure)[:60]), self.assertRaises(ng.NightlyError):
+                _verdict(FakeApi(_listing(_run()), run_tables={OTHER: failure}))
+
+    def test_run_commit_that_is_not_a_commit_is_refused(self) -> None:
+        with self.assertRaises(ng.NightlyError):
+            ng.producers_at(REPO, "b" * 39, "the run commit")
 
 
 class MainTableTest(unittest.TestCase):

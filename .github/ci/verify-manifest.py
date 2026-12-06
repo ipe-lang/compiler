@@ -8098,6 +8098,9 @@ _RELEASE_TARGET_SHELL = "bash"
 # names, so it is refused rather than read.
 _VM_ACTION_RE = re.compile(r"vmactions/freebsd-vm@[0-9a-f]{40}")
 _RUST_CACHE_PIN_RE = re.compile(r"Swatinem/rust-cache@[0-9a-f]{40}")
+# A rust-cache `prefix-key`: the key scheme and the step's composition digest,
+# whose value `cache_budget.prefix_key_errors` proves.
+_RUST_CACHE_PREFIX_KEY_RE = re.compile(r"v1-rust-[0-9a-f]{8}")
 _DTOLNAY_PIN_RE = re.compile(r"dtolnay/rust-toolchain@[0-9a-f]{40}")
 # The FreeBSD VM step's inputs but `run`.
 _VM_PRELUDE = {"disable-cache": OFF_MAIN_EXPR, "prepare": "pkg install -y rust"}
@@ -8351,7 +8354,7 @@ _APT_INSTALL_RUN = (
 
 
 class _Pin:
-    """A `uses:` value matched by an exact pattern, not by equality."""
+    """A `uses:` or `with:` value matched by an exact pattern, not by equality."""
 
     def __init__(self, pattern: re.Pattern[str]) -> None:
         self.pattern = pattern
@@ -8694,7 +8697,7 @@ _LOCAL_ACTION_PINS: dict[str, tuple[dict, list[dict]]] = {
         {"target": {"required": True}},
         [
             {"uses": _TOOLCHAIN_ACTION, "with": {"targets": "${{ inputs.target }}"}},
-            {"uses": _Pin(_RUST_CACHE_PIN_RE), "with": {"save-if": RUST_CACHE_SAVE_IF}},
+            {"uses": _Pin(_RUST_CACHE_PIN_RE), "with": {"prefix-key": _Pin(_RUST_CACHE_PREFIX_KEY_RE), "save-if": RUST_CACHE_SAVE_IF}},
             {"if": "contains(inputs.target, 'musl')", "uses": APT_INSTALL_ACTION, "with": {"packages": "musl-tools"}},
         ],
     ),
