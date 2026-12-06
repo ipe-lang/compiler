@@ -12,7 +12,7 @@ name: Build & test
 #     first-party check-floor + shapes build gate, wasm-floor, editors-configure.
 #     A pull request runs only this phase.
 #   • TESTS (`tests`: merge queue, dispatch) — test (nextest, with the `ipe`
-#     feature job wasi-run and the Windows job windows-test), the 14-shard e2e
+#     feature job wasi-run and the Windows job windows-test), the sharded e2e
 #     SEAL and its coverage proof (seal-slice-cover), seal-smoke, seal-modset (vendored),
 #     the runtime feature-combo / full-feature builds, registry-admission, the
 #     release-target checks, the Linux x64 Tier-2 jail, browser-e2e and
@@ -883,13 +883,19 @@ jobs:
           tool: nextest@0.9.146
       # Compile every test binary ONCE into a self-contained archive.
       - run: cargo nextest archive --workspace --archive-file nextest.tar.zst
+      # `seal-slice-cover` asserts this digest against its own download before
+      # extracting (one archive identity per cover run, fail closed on a
+      # mismatch) — a cache or transfer corruption is refused, not listed from.
+      - run: sha256sum nextest.tar.zst > nextest.tar.zst.sha256
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: nextest-archive
-          path: nextest.tar.zst
+          path: |
+            nextest.tar.zst
+            nextest.tar.zst.sha256
           retention-days: 1
       # Already uploaded; the doctest step below never reads the archive.
-      - run: rm nextest.tar.zst
+      - run: rm nextest.tar.zst nextest.tar.zst.sha256
       # Doctests can't be archived/partitioned by nextest, so they run here once
       # against the just-warmed target (rustdoc drives them separately).
       - run: cargo test --doc --workspace
@@ -1049,7 +1055,7 @@ jobs:
   # take ONE small `cli` example end to end: `ipe dev build` → `cargo build` the
   # emitted crate → run it → assert its expected stdout. This proves the
   # emit→build→run floor holds in ~a couple of minutes, apart from the full
-  # 14-shard `e2e` below. A break here means
+  # sharded `e2e` below. A break here means
   # the compiler emits a crate that no longer builds or runs — a hard stop.
   seal-smoke-run:
     runs-on: ubuntu-latest
@@ -1541,7 +1547,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/rust-toolchain-pinned
@@ -1594,7 +1600,7 @@ jobs:
       # test runs (`e2e_shard.py` `DISK_FLOOR_BYTES`, summed from its terms).
       - name: Check the shard's disk floor
         run: python3 tools/scripts/e2e-disk.py --disk-floor
-      - name: E2E shard ${{ matrix.shard }}/14 (THE SEAL — build+run emitted Rust)
+      - name: E2E shard ${{ matrix.shard }} (THE SEAL — build+run emitted Rust)
         env:
           IPE_E2E: "1"
           IPE_RUNTIME_DIR: ${{ github.workspace }}/src/runtime/rust/src
@@ -1744,7 +1750,7 @@ jobs:
   # is a vendored-manifest feature-flag drift, but a canon/types/lower acceptance
   # change can equally make a program ipe-accept-then-cargo-fail under the
   # vendored model, so keying on the `code` superset (not `emit`) closes that
-  # SEAL blind spot. It is a single `seal_modset` nextest run (not the 14-shard
+  # SEAL blind spot. It is a single `seal_modset` nextest run (not the sharded
   # matrix).
   seal-modset-vendored:
     name: seal-modset (vendored emit model)
