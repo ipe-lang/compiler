@@ -139,10 +139,21 @@ fn char_is_digit_superscript_two_is_false() {
 
 /// `Char.isDigit '٣'` → `False`. U+0663 ARABIC-INDIC DIGIT THREE is a decimal
 /// digit (Nd) but not ASCII: `isDigit` admits only the digits `String.toInt`
-/// parses, so a string passing `String.all Char.isDigit` always parses.
+/// parses, so no character passing `Char.isDigit` is one the parse refuses.
 #[test]
 fn char_is_digit_arabic_indic_is_false() {
     assert_runs_and_matches_oracle("char_is_digit_arabic_indic");
+}
+
+/// `Char.isUnicodeDigit` builds and runs, called directly and passed as a
+/// function value, beside the std-only `isDigit` and no other category
+/// predicate: it alone must select the `char-category` runtime feature.
+/// Over `"7٣߀０²Ⅷa"`: `isUnicodeDigit` admits the four `Nd` digits and refuses
+/// `'²'` (No), `'Ⅷ'` (Nl) and `'a'`; `isDigit` admits only `'7'`.
+/// Output: `"4 1 1"`.
+#[test]
+fn char_is_unicode_digit_nd_only() {
+    assert_runs_and_matches_oracle("char_is_unicode_digit");
 }
 
 /// `Char.isLower 'ª'` → `False`. U+00AA FEMININE ORDINAL INDICATOR is category

@@ -233,13 +233,13 @@ fromCode : Int -> Char
 The round-trip `fromCode (toCode c) == c` holds for all valid code points.
 An `n` that names no Unicode scalar value — negative, above `0x10FFFF`
 (1114111), or a surrogate in `0xD800`–`0xDFFF` (55296–57343) — yields the
-replacement character U+FFFD, `'�'`.
+replacement character U+FFFD (code 65533), `'�'`.
 
 ```ipe
 fromCode 65 --> 'A'
 fromCode 97 --> 'a'
 fromCode 48 --> '0'
 fromCode 128512 --> '😀'
-fromCode 55296 --> '�'
+toCode (fromCode 55296) --> 65533
 ```
 

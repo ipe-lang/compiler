@@ -112,6 +112,24 @@ mod tests {
         assert!(!char_is_digit('\u{00B2}'));
     }
 
+    /// The check alphabet is the parse alphabet: over every Unicode scalar,
+    /// `isDigit c` holds exactly when `String.toInt` parses the one-character
+    /// string `c`.
+    #[test]
+    fn digit_alphabet_is_the_to_int_alphabet() {
+        let disagreements = (0..=u32::from(char::MAX))
+            .filter_map(char::from_u32)
+            .filter(|c| {
+                let parses = matches!(
+                    super::super::string::string_to_int(c.to_string()),
+                    super::super::IpeMaybe::Just(_)
+                );
+                char_is_digit(*c) != parses
+            })
+            .count();
+        assert_eq!(disagreements, 0);
+    }
+
     #[test]
     fn hex_oct_match_elm() {
         // isHexDigit: 0-9 a-f A-F only (ASCII).
