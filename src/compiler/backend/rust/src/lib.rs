@@ -69,6 +69,7 @@ pub use runtime_features::{TokioProjection, tokio_projection_table};
 pub mod runtime_items;
 mod rust_file;
 pub mod static_build;
+mod target_kernels;
 // The `update`-arm → transition-datum classifier: the compile-time half of the
 // dev-loop's logic hot-swap (the counterpart of `emit_template`'s static
 // partition). Public API — consumed by the hot-logic update emitter and
@@ -1777,11 +1778,13 @@ impl<'a> EmitCtx<'a> {
             EmitHost::WebView(window) => (Some(window), ServedInstall::Off),
         };
         // Every emission entry builds its context here, so a malformed literal
-        // route path or a runtime-owned literal attribute name is refused
-        // whether or not emission reaches the site.
+        // route path, a runtime-owned literal attribute name, or a kernel with
+        // no denotation on the target is refused whether or not emission
+        // reaches the site.
         kernel_walk::each_kernel_site(program, &mut |site| {
             route_grammar::refuse_route_site(site)?;
-            attr_names::refuse_reserved_attr_site(site)
+            attr_names::refuse_reserved_attr_site(site)?;
+            target_kernels::refuse_unavailable_site(site, target)
         })?;
         let mut enum_names: BTreeMap<(ModPath, Symbol), String> = BTreeMap::new();
         // Generated Rust type name -> the first Ipê type (dotted) that claimed

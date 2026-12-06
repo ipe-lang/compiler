@@ -191,7 +191,9 @@ fn compile_inner(source: &str) -> Result<ipe_backend::EmittedProject, Playground
         return Err(PlaygroundFailure::EntryMissing);
     };
 
-    // Compile target = WasmClient so the browser-bundle security gates run.
+    // Compile target = WasmClient, so `ipe_db::emit_manifest`'s target
+    // admission and the emitter's kernel backstop judge the program as a
+    // browser bundle.
     // FFI disabled (no on-disk crate catalog in a browser); the db driver only
     // affects emitted text (no rusqlite is linked into this crate).
     let config = ipe_db::BuildConfig::new(

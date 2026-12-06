@@ -17,13 +17,13 @@
 //! naming case (IPE-N0029); this layer leaves it there and keeps walking, so
 //! the same violation never surfaces under two diagnostics.
 
-use ipe_diagnostics::{DResult, Diagnostic, NameError, Span};
+use ipe_diagnostics::{Diagnostic, NameError, Span};
 use ipe_intern::{Interner, Symbol};
 use ipe_kernels::Target;
 
 use crate::ast::Module;
 use crate::reach::{EntryClosure, Roots, def_body, module_display_name};
-use crate::target_gate::{Denied, first_denied};
+use crate::target_gate::{Denied, TargetRefusal, first_denied};
 
 /// Reject a wasm client entry whose closure reaches a server-only def in
 /// another module.
@@ -35,13 +35,14 @@ use crate::target_gate::{Denied, first_denied};
 /// from the entry leaves the entry module.
 ///
 /// # Errors
-/// [`Diagnostic::Name`] (IPE-N0030) naming the exact module chain from `entry`
-/// to the first such def, in breadth-first (shortest-chain) order.
+/// [`TargetRefusal`] carrying [`Diagnostic::Name`] (IPE-N0030) naming the
+/// exact module chain from `entry` to the first such def, in breadth-first
+/// (shortest-chain) order, homed at that def's module (the chain's last).
 pub fn check_client_reachability(
     linked: &Module,
     entry: &[Symbol],
     interner: &Interner,
-) -> DResult<()> {
+) -> Result<(), TargetRefusal> {
     let closure = EntryClosure::of(linked, interner, Roots::Entry);
     for i in closure.breadth_first() {
         let Some(def) = linked.defs.get(i) else {
@@ -59,7 +60,10 @@ pub fn check_client_reachability(
         let leaves_entry = homes.first().copied() == Some(entry)
             && homes.last().copied().is_some_and(|home| home != entry);
         if leaves_entry {
-            return Err(chain_error(&homes, denied, interner));
+            return Err(TargetRefusal {
+                diag: chain_error(&homes, denied, interner),
+                home: def.home().to_vec(),
+            });
         }
     }
     Ok(())
@@ -165,7 +169,8 @@ mod tests {
         };
 
         let err = check_client_reachability(&linked, &main, &interner)
-            .expect_err("Data is server-classified and reachable from Main");
+            .expect_err("Data is server-classified and reachable from Main")
+            .diag;
         let chain = match err {
             Diagnostic::Name {
                 msg: NameError::ServerModuleReachableFromWasmClient { chain },
@@ -210,7 +215,7 @@ mod tests {
             ),
             top_level(task.clone(), map, Expr_::Unit),
             top_level(
-                task,
+                task.clone(),
                 backoff,
                 Expr_::VarKernel {
                     id: None,
@@ -274,8 +279,13 @@ mod tests {
             defs,
         };
 
-        let err = check_client_reachability(&linked, &main, &interner)
+        let refusal = check_client_reachability(&linked, &main, &interner)
             .expect_err("a reached server-only def in an imported module is refused");
+        assert_eq!(
+            refusal.home, task,
+            "the chain refusal is homed at the server def's module"
+        );
+        let err = refusal.diag;
         assert!(
             format!("{err:?}")
                 .contains("Main(client) -> Task(server: imports Ipe.Task.linearBackoffKernel)"),
@@ -324,7 +334,8 @@ mod tests {
         check_client_reachability(&linked, &main, &interner)
             .expect("an entry-module offender is not a transitive chain");
         let err = crate::target_gate::check_wasm_client(&linked, &interner)
-            .expect_err("a helper main calls is refused by Layer 1");
+            .expect_err("a helper main calls is refused by Layer 1")
+            .diag;
         assert!(
             matches!(
                 err,
@@ -492,7 +503,8 @@ mod tests {
             };
 
             let err = check_client_reachability(&linked, &main, &interner)
-                .expect_err("both siblings reach a server module");
+                .expect_err("both siblings reach a server module")
+                .diag;
             let chain = match err {
                 Diagnostic::Name {
                     msg: NameError::ServerModuleReachableFromWasmClient { chain },

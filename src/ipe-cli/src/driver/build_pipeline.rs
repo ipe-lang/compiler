@@ -2237,92 +2237,6 @@ pub fn compile_prepared(
         source_for_span_in_linked(linked, &home_to_source, &entry, span)
     };
 
-    // Layer-2 wasm security gate (IPE-N0030, M5): the client entry's closure
-    // (`ipe_canon::reach::EntryClosure`, the defs the emitted crate is cut down
-    // to) must not reach a server-only def in another module. Runs BEFORE
-    // Layer 1 so a reachability violation gets the friendlier exact-chain
-    // message; Layer 1 judges the same closure at each reference (e.g. a server
-    // kernel named directly in the entry's own module). `linked.name` is the
-    // client entry's module path for the single-entry `web client` build.
-    if config.settings(db).target == ipe_ir::Target::WasmClient {
-        let gate_result = {
-            let interner = shared_interner.lock();
-            ipe_canon::module_classify::check_client_reachability(linked, &linked.name, &interner)
-        };
-        gate_result.map_err(|diag| {
-            let span = diag_span(&diag);
-            let (file, src) = source_for_span(span);
-            CliError::Pipeline {
-                file,
-                src,
-                diag: Box::new(diag),
-            }
-        })?;
-    }
-
-    // Layer-1 wasm security gate (IPE-N0029): on the `WasmClient` target, every
-    // kernel named in a def the entry can reach must be on the WasmClient
-    // allowlist (a reached denied kernel would otherwise become a cargo
-    // failure — THE SEAL — or a secret consumer in a public bundle). A def the
-    // entry cannot reach is pruned before emit, and the emitted set is
-    // re-judged after lowering below. Blame via the same span→file heuristic
-    // the type errors use.
-    if config.settings(db).target == ipe_ir::Target::WasmClient {
-        let gate_result = {
-            let interner = shared_interner.lock();
-            ipe_canon::target_gate::check_wasm_client(linked, &interner)
-        };
-        gate_result.map_err(|diag| {
-            let span = diag_span(&diag);
-            let (file, src) = source_for_span(span);
-            CliError::Pipeline {
-                file,
-                src,
-                diag: Box::new(diag),
-            }
-        })?;
-    }
-
-    // Co-located WASI (`wasm32-wasip1`) sealed-floor gate: the build-boundary
-    // backstop to the delivery matrix's shape gate. Every kernel named in a def
-    // the entry can reach must be on the WASI-viable sealed floor
-    // (`available_on(WasmWasi)`); a kernel outside it has no wasip1 runtime
-    // symbol, so this refusal replaces a `cargo build --target wasm32-wasip1`
-    // failure (THE SEAL). Defense in depth: even a kernel reached through a path
-    // the shape gate does not model is turned back here at `ipe` time.
-    if config.settings(db).target == ipe_ir::Target::WasmWasi {
-        let gate_result = {
-            let interner = shared_interner.lock();
-            ipe_canon::target_gate::check_wasm_wasi(linked, &interner)
-        };
-        gate_result.map_err(|diag| {
-            let span = diag_span(&diag);
-            let (file, src) = source_for_span(span);
-            CliError::Pipeline {
-                file,
-                src,
-                diag: Box::new(diag),
-            }
-        })?;
-    }
-
-    // Every type-checker error names its owning module by construction, so it
-    // is framed by an exact `home_to_source` lookup; a span's byte offsets are
-    // shared by every linked module and never select its file.
-    //
-    // `ipe_db::typecheck` is the memoized
-    // SEAM over `ipe_types::infer_attributed`: same whole-program computation,
-    // skippable on a warm no-op rebuild. No interner guard is held across
-    // this demand — the query takes its own lock internally.
-    let types = ipe_db::typecheck(db, source_root, entry_file)
-        .clone()
-        .map_err(|err| attribute_post_link_error(linked, &home_to_source, &entry, err.into()))?;
-    // Print non-fatal warnings (e.g. IPE-T0011 RedundantCaseBranch) to stderr,
-    // each framed against its home module's file. These are Severity::Warning:
-    // the build continues and exit code stays 0.
-    for rendered in render_homed_warnings(&home_to_source, &entry, &types.warnings)? {
-        crate::screen::chatter_styled(crate::screen::Stream::Stderr, &rendered);
-    }
     // Attribute lower / backend diagnostics to the source file that OWNS the
     // failing span, not blindly to the entry file. After link, every module's
     // defs keep their original `home` byte-namespace, so a bare `pipeline_err`
@@ -2332,7 +2246,7 @@ pub fn compile_prepared(
     // span back to its owning def's file, the same heuristic already used for
     // homeless constraint-gen type errors.
     // Lowering (and emit) errors carry the owning def's `home`,
-    // exactly like `typecheck` above. When `home` is non-empty we resolve the
+    // exactly like `typecheck` below. When `home` is non-empty we resolve the
     // source file DIRECTLY via `home_to_source` (O(log N), exact) — this is what
     // makes a Server.ipe IPE-L0126 render against Server.ipe, not against a
     // Main.ipe def whose byte range coincidentally overlaps the failing span.
@@ -2355,6 +2269,32 @@ pub fn compile_prepared(
         _ => span_attributed_err(ipe_db::PipelineError::Lower(diag, home)),
     };
 
+    // Delivery-target admission (IPE-N0030, IPE-N0029): `ipe_db::target_admission`
+    // judges the linked program for the build's target before type-checking,
+    // and every emit query below re-demands it through `admitted_program`, so
+    // no route can emit for a target this refuses. A refusal names the module
+    // of the def that holds the refused reference.
+    ipe_db::target_admission(db, source_root, entry_file, config)
+        .clone()
+        .map_err(homed_err)?;
+
+    // Every type-checker error names its owning module by construction, so it
+    // is framed by an exact `home_to_source` lookup; a span's byte offsets are
+    // shared by every linked module and never select its file.
+    //
+    // `ipe_db::typecheck` is the memoized
+    // SEAM over `ipe_types::infer_attributed`: same whole-program computation,
+    // skippable on a warm no-op rebuild. No interner guard is held across
+    // this demand — the query takes its own lock internally.
+    let types = ipe_db::typecheck(db, source_root, entry_file)
+        .clone()
+        .map_err(|err| attribute_post_link_error(linked, &home_to_source, &entry, err.into()))?;
+    // Print non-fatal warnings (e.g. IPE-T0011 RedundantCaseBranch) to stderr,
+    // each framed against its home module's file. These are Severity::Warning:
+    // the build continues and exit code stays 0.
+    for rendered in render_homed_warnings(&home_to_source, &entry, &types.warnings)? {
+        crate::screen::chatter_styled(crate::screen::Stream::Stderr, &rendered);
+    }
     // Decoder-pipeline direction gate (IPE-N0040): reject the hand-nested
     // `required`/`optional`/`requiredAt`/`custom` spelling that silently
     // reverses field→constructor binding. Runs on the linked module, framed
@@ -2436,45 +2376,14 @@ pub fn compile_prepared(
         }
     }
 
-    // Post-lowering wasm gate (IPE-N0029): re-judge every function lowering
-    // kept, the exact set the emitted crate contains, against the target's
-    // allowlist. The pre-lowering layers judge the canonical entry closure;
-    // this second, independent boundary holds even where the lowerer keeps a
-    // function that closure does not model. `folded_program` is the memoized
-    // program every emit below reads, so the demand adds no work.
-    let wasm_target = config.settings(db).target;
-    if matches!(
-        wasm_target,
-        ipe_ir::Target::WasmClient | ipe_ir::Target::WasmWasi
-    ) {
-        let program = ipe_db::folded_program(db, source_root, entry_file)
-            .clone()
-            .map_err(span_attributed_err)?;
-        let emitted: Vec<(&[ipe_intern::Symbol], ipe_intern::Symbol)> = program
-            .modules
-            .iter()
-            .flat_map(|module| module.funcs.iter())
-            .map(|func| (func.home.0.as_slice(), func.name))
-            .collect();
-        let gate_result = {
-            let interner = shared_interner.lock();
-            ipe_canon::target_gate::check_emitted_for_target(
-                linked,
-                &emitted,
-                &interner,
-                wasm_target,
-            )
-        };
-        gate_result.map_err(|diag| {
-            let span = diag_span(&diag);
-            let (file, src) = source_for_span(span);
-            CliError::Pipeline {
-                file,
-                src,
-                diag: Box::new(diag),
-            }
-        })?;
-    }
+    // The admitted program (`ipe_db::admitted_program`): the post-lowering
+    // re-judge of every function the emitted crate contains against the
+    // target's allowlist, and the production `Debug.*` gate (IPE-L0140). It is
+    // the one read `emit_manifest` makes of the program, so the demand here
+    // only fixes the order of these refusals ahead of the frame gate.
+    ipe_db::admitted_program(db, source_root, entry_file, config)
+        .clone()
+        .map_err(homed_err)?;
 
     // Frame-list shape gate: a listed origin on a program that registers no
     // frame list (no served `Web.tea`/`Web.embed` leaf, no browser client) is
