@@ -14,7 +14,9 @@
 #   5. supply-chain: `cargo audit` over the emitted crate's lockfile — static
 #      linking freezes every dep into the artifact, so the advisory gate must
 #      cover the exact frozen set — with the lockfile uploaded as the
-#      version-manifest artifact.
+#      version-manifest artifact. The x64 legs are `nightly-gate` guarding
+#      Security; the required-path audit is security.yml's over the root
+#      `Cargo.lock`, the set every emitted lock is seeded from.
 #
 # Matrix: dlmalloc (the pure-Rust default) and mimalloc (the explicit C
 # opt-in — kept green so the acknowledged path cannot rot).
@@ -138,10 +140,11 @@ jobs:
       - name: Install cargo-audit
         uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
         with:
-          tool: cargo-audit
+          tool: cargo-audit@0.22.2
+          fallback: none
 
       - name: cargo audit (emitted lockfile)
-        run: cargo audit --file examples/shapes/non-tea/hello-world/out/rust/Cargo.lock
+        run: cargo audit --deny warnings --file examples/shapes/non-tea/hello-world/out/rust/Cargo.lock
 
       - name: Upload frozen-deps manifest
         if: always()

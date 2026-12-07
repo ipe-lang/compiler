@@ -1,23 +1,24 @@
 # cargo-deny configuration — supply-chain gate (RustSec advisories + license
-# compliance + dependency-source pinning). Read by `cargo deny check` in
-# .github/workflows/security.yml. See docs/architecture/ci-and-hosting.md for
-# how this fits the rest of the CI posture (fmt/clippy/test/miri/e2e in ci.yml).
+# compliance + dependency-source pinning). Read by `cargo deny check` in the
+# `cargo-deny` job of .github/workflows/security.yml, whose header states how it
+# splits the work with `cargo audit` over the whole root `Cargo.lock`; the CI
+# posture of every job is .github/ci/check-manifest.yml.
 #
-# The judged graph is the shipped feature surface: `full` (the runtime's
-# optional deployment dependencies — rsa, sqlx, redis, ... — which the default
-# feature set leaves out) plus the release build's feature set, so every crate a
-# release binary links is judged. The release features are named once in
-# .github/ci/release_build.py; verify-manifest.py check 28 refuses a graph that
-# lacks them, and .github/ci/supply_chain_scope.py proves in security.yml that
-# every registry crate the release build links is in the judged graph.
-# Deliberately NOT `all-features = true`: `webview` (wry/tao) is excluded from
-# `full` (see runtime/Cargo.toml's `[features]`) because it pulls a
-# platform-gated GTK3/WebKitGTK binding surface no release or generated project
-# builds by default.
+# The judged graph is every dependency an Ipê program can ship: `full` (the
+# runtime's optional deployment dependencies — rsa, sqlx, redis, ... — which the
+# default feature set leaves out), the release build's feature set, and the
+# runtime features `full` leaves out that the emitter still turns on —
+# `webview` (an `Ipe.Webview` program: wry/tao/GTK3), `locale` (ICU4X case
+# mapping) and `wasm-client` (the browser WASM sink). The release features are
+# named once in .github/ci/release_build.py; verify-manifest.py check 28
+# refuses a graph that lacks them, check 33 refuses one that leaves out a
+# dependency edge any runtime feature adds, and .github/ci/supply_chain_scope.py
+# proves in security.yml that every registry crate the release build links is
+# in the judged graph.
 [graph]
 all-features = false
 no-default-features = false
-features = ["full", "wasi_run"]
+features = ["full", "wasi_run", "webview", "locale", "wasm-client"]
 
 # https://embarkstudios.github.io/cargo-deny/checks/advisories/cfg.html
 [advisories]
@@ -26,6 +27,11 @@ features = ["full", "wasi_run"]
 # entry the judged graph no longer encounters is an error in security.yml
 # (`-D advisory-not-detected`, verify-manifest.py check 31), so a dropped
 # exposure takes its ignore with it and a returning one is judged afresh.
+# `unsound` and `unmaintained` judge the whole graph, not only workspace
+# members' direct dependencies: an unsound or unmaintained crate ships whether a
+# workspace crate or a dependency names it (verify-manifest.py check 33).
+unsound = "all"
+unmaintained = "all"
 ignore = [
     # RUSTSEC-2023-0071 — rsa 0.9.x "Marvin Attack" (PKCS#1 v1.5 timing
     # sidechannel). No fixed upstream release exists (the advisory's own
@@ -54,6 +60,18 @@ ignore = [
     # reaches those surfaces depends on it. Accepted until the runtime moves to
     # a maintained date/time crate behind the unchanged Ipe.Time API.
     "RUSTSEC-2026-0543",
+    # RUSTSEC-2024-0429 — glib 0.18 `VariantStrIter` iterator impls are
+    # unsound. Reached through the `webview` feature on Linux: wry's GTK
+    # backend pins webkit2gtk 2.0 / gtk 0.18, the gtk3 line, and the fix lives
+    # only in glib >= 0.20 (gtk4). The runtime never iterates a `Variant`
+    # (its one glib use is `glib::BoolError` from `gtk::init`). Ignore now,
+    # replace later: drop this line when wry's Linux backend leaves gtk3.
+    "RUSTSEC-2024-0429",
+    # RUSTSEC-2024-0370 — proc-macro-error is unmaintained. A build-time
+    # proc-macro dependency of glib-macros / gtk3-macros on the same gtk3
+    # line (`webview` on Linux); it links into no shipped binary and has no
+    # replacement on that line. Drop this line with RUSTSEC-2024-0429.
+    "RUSTSEC-2024-0370",
 ]
 
 # https://embarkstudios.github.io/cargo-deny/checks/licenses/cfg.html
@@ -80,6 +98,35 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.8
+
+# MPL-2.0 is allowed per crate, never globally: each exception names the one
+# crate the judged graph reaches it through, so a new MPL-2.0 crate fails this
+# gate until a reviewed exception names it (verify-manifest.py check 33 pins
+# this set; an exception the graph no longer meets fails security.yml through
+# `-D license-exception-not-encountered`). MPL-2.0 is file-level copyleft: an
+# unmodified crate used as a dependency imposes nothing on the program.
+# All five arrive through wry (`webview`): cssparser, cssparser-macros,
+# dtoa-short and selectors are the CSS selector stack of its `dom_query` HTML
+# rewriting; option-ext comes through `dirs` -> `dirs-sys`.
+[[licenses.exceptions]]
+crate = "cssparser"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "cssparser-macros"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "dtoa-short"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "option-ext"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "selectors"
+allow = ["MPL-2.0"]
 
 [licenses.private]
 ignore = false
