@@ -232,6 +232,42 @@ fn crypto_typed_key_path_type_checks() -> TestResult {
     Ok(())
 }
 
+/// SECURITY: `keyFromBytes` takes raw `Bytes`; a `String` in that slot is a
+/// compile-time TYPE MISMATCH, so text reaches a key only through
+/// `keyFromString`, which names its UTF-8 encoding.
+#[test]
+fn crypto_string_to_key_from_bytes_is_a_type_error() -> TestResult {
+    let (ok, _, stderr) = check_fixture("crypto_string_to_key_from_bytes_is_type_error.ipe")?;
+    assert!(
+        !ok,
+        "a String passed to Crypto.keyFromBytes must NOT type-check"
+    );
+    assert!(
+        stderr.contains("IPE-T0001") && stderr.contains("TYPE MISMATCH"),
+        "the raw-bytes key-slot mismatch diagnostic must be shown, got:\n{stderr}"
+    );
+    Ok(())
+}
+
+/// SECURITY: the raw-bytes key path type-checks.
+///
+/// `Bytes` holding byte values no UTF-8 string can spell become a `Key`
+/// through `keyFromBytes` and feed HMAC. Positive counterpart to
+/// `crypto_string_to_key_from_bytes_is_a_type_error`.
+#[test]
+fn crypto_key_from_bytes_path_type_checks() -> TestResult {
+    let (ok, stdout, stderr) = check_fixture("crypto_key_from_bytes_ok.ipe")?;
+    assert!(
+        ok,
+        "the raw-bytes key path must type-check, got stderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("type-checks"),
+        "a clean check prints a friendly success message, got:\n{stdout}"
+    );
+    Ok(())
+}
+
 /// SECURITY: a digest, its raw bytes, and a hash input are three distinct
 /// roles. A `Digest` where `Bytes` belongs, `Bytes` where a `Digest` belongs,
 /// and a `String` as an HMAC message are each a compile-time TYPE MISMATCH, so
@@ -937,6 +973,110 @@ fn type_check_refuses_a_non_runnable_test_entry_main() -> TestResult {
         Some("IPE-L0136"),
         "the refusal must carry the entry rule's code, got:\n{stderr}"
     );
+    Ok(())
+}
+
+/// A `Util` module exposing one value, as either `src/Util.ipe` or `tests/Util.ipe`.
+const UTIL: &str = "module Util exposing (x)\n\n\nx : Int\nx =\n    1\n";
+
+/// A project whose `tests/Util.ipe` has the module path of its `src/Util.ipe`, beside a test program.
+fn shadowed_tests_project() -> Result<ScratchRoot, Box<dyn Error>> {
+    Ok(SourceTree::main(
+        "module Main exposing (main)\n\nimport Ipe.Io as Io\n\n\nmain =\n    Io.println \"app\"\n",
+    )
+    .module("Util", UTIL)
+    .test_module(
+        "Main",
+        "module Main exposing (main)\n\nimport Ipe.Io as Io\nimport Util\n\n\ncount : Int\ncount =\n    Util.x\n\n\nmain =\n    Io.println \"tests\"\n",
+    )
+    .test_module("Util", UTIL)
+    .resolve()?)
+}
+
+/// Whether `stderr` is the IPE-E0015 refusal naming both `Util.ipe` files.
+fn names_the_shadowed_pair(stderr: &str) -> bool {
+    first_code(stderr) == Some("IPE-E0015")
+        && stderr.contains(&Path::new("tests").join("Util.ipe").display().to_string())
+        && stderr.contains(&Path::new("src").join("Util.ipe").display().to_string())
+}
+
+/// `ipe type-check` of a project refuses a `tests/` module at a `src/` module's
+/// path with IPE-E0015, naming both files, rather than check one and skip the other.
+#[test]
+fn type_check_refuses_a_tests_module_shadowed_by_src() -> TestResult {
+    let project = shadowed_tests_project()?;
+    let (ok, stdout, stderr) = type_check_in(&project_dir(&project)?)?;
+    assert!(
+        !ok,
+        "a shadowed tests/ module must fail type-check, got:\n{stdout}"
+    );
+    assert!(names_the_shadowed_pair(&stderr), "got:\n{stderr}");
+    Ok(())
+}
+
+/// `ipe type-check tests/Util.ipe` refuses the shadowed file itself with IPE-E0015.
+#[test]
+fn type_check_of_a_shadowed_tests_file_is_refused() -> TestResult {
+    let project = shadowed_tests_project()?;
+    let out = Command::new(support::ipe_bin())
+        .args(["type-check", "tests/Util.ipe"])
+        .current_dir(project_dir(&project)?)
+        .output()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "a shadowed tests/ file must fail type-check, got:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(names_the_shadowed_pair(&stderr), "got:\n{stderr}");
+    Ok(())
+}
+
+/// `ipe type-check src/Main.ipe` checks the build's universe, which never reads `tests/`, so the pair never refuses it.
+#[test]
+fn a_shadowed_tests_module_never_refuses_the_build_check() -> TestResult {
+    let project = shadowed_tests_project()?;
+    let out = Command::new(support::ipe_bin())
+        .args(["type-check", "src/Main.ipe"])
+        .current_dir(project_dir(&project)?)
+        .output()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "src/Main.ipe checks clean, got:\n{stderr}"
+    );
+    assert!(!stderr.contains("IPE-E0015"), "got:\n{stderr}");
+    Ok(())
+}
+
+/// `ipe type-check` refuses a `tests/` module on a dependency's reserved
+/// path — a stdlib module (`Ipe.*`) or the FFI namespace (`Rust.*`) — with
+/// IPE-N0025: the test program keeps it as the project's own module, never
+/// the dependency's, so its reserved namespace is refused.
+#[test]
+fn type_check_refuses_a_tests_module_on_a_dependency_path() -> TestResult {
+    for module in ["Ipe.Palette", "Rust.Ffi"] {
+        let entry = format!(
+            "module Main exposing (main)\n\nimport Ipe.Io as Io\nimport {module}\n\n\nmain =\n    Io.println \"tests\"\n"
+        );
+        let squat = format!("module {module} exposing (x)\n\n\nx : Int\nx =\n    1\n");
+        let project = SourceTree::main(
+            "module Main exposing (main)\n\nimport Ipe.Io as Io\n\n\nmain =\n    Io.println \"app\"\n",
+        )
+        .test_module("Main", entry.as_str())
+        .test_module(module, squat.as_str())
+        .resolve()?;
+        let (ok, stdout, stderr) = type_check_in(&project_dir(&project)?)?;
+        assert!(
+            !ok,
+            "{module}: a tests/ module on a dependency path must fail type-check, got:\n{stdout}"
+        );
+        assert_eq!(
+            first_code(&stderr),
+            Some("IPE-N0025"),
+            "{module}: got:\n{stderr}"
+        );
+    }
     Ok(())
 }
 

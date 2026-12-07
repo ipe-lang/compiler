@@ -82,7 +82,7 @@ mod registry_phase_c_tests {
             // Result (2)
             K::ResultWithDefault,
             K::ResultMap,
-            // Bytes (15)
+            // Bytes (17)
             K::BytesEmpty,
             K::BytesLength,
             K::BytesIsEmpty,
@@ -92,6 +92,8 @@ mod registry_phase_c_tests {
             K::BytesToHex,
             K::BytesFromBase64,
             K::BytesToBase64,
+            K::BytesFromBase32,
+            K::BytesToBase32,
             K::BytesFromList,
             K::BytesToList,
             K::BytesGet,
@@ -456,7 +458,7 @@ mod registry_phase_c_tests {
             K::StringFoldr,
             K::StringAny,
             K::StringAll,
-            // Char (8)
+            // Char (12)
             K::CharIsAlpha,
             K::CharIsDigit,
             K::CharIsLower,
@@ -468,6 +470,7 @@ mod registry_phase_c_tests {
             K::CharIsAlphaNum,
             K::CharIsHexDigit,
             K::CharIsOctDigit,
+            K::CharIsUnicodeDigit,
             // Error (19 — Ipe.Error real `Error ErrorKind ErrorInfo` ADT:
             // constructors, modifiers, render, classification, inspectors)
             K::ErrorUnexpected,

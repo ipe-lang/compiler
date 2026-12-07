@@ -371,6 +371,7 @@ int : Parser Int
 
 ```ipe
 run int "42" --> Ok 42
+run int "4٣" --> Ok 4
 run int "x" --> Err [ { row = 1, col = 1, problem = ExpectingInt } ]
 ```
 

@@ -384,6 +384,28 @@ impl std::fmt::Display for SsrfRefusal {
 
 impl std::error::Error for SsrfRefusal {}
 
+impl SsrfRefusal {
+    /// This refusal as the program's error, carrying `message`.
+    ///
+    /// The kind says what a retry can do: a refused target stays refused
+    /// (`PermissionDenied`); a failed or slow lookup may answer next time
+    /// (`Network`, `Timeout`); a malformed deadline setting is the
+    /// operator's to fix (`InvalidInput`).
+    #[must_use]
+    pub fn error_with(&self, message: String) -> crate::error::IpeError {
+        use crate::error::IpeError;
+        match self {
+            Self::Blocked { .. }
+            | Self::LocalSocket
+            | Self::UnprovenTarget
+            | Self::UnpinnableTlsName { .. } => IpeError::permission_denied().with_message(message),
+            Self::Unresolvable { .. } | Self::NoAddresses { .. } => IpeError::network(message),
+            Self::Timeout { .. } => IpeError::timeout().with_message(message),
+            Self::Deadline(_) => IpeError::invalid_input(message),
+        }
+    }
+}
+
 /// Name resolution the SSRF gate vets.
 pub trait HostResolver: Sync {
     /// Every address `host:port` resolves to.
@@ -904,6 +926,22 @@ impl std::fmt::Display for UrlRefusal {
 }
 
 impl std::error::Error for UrlRefusal {}
+
+impl UrlRefusal {
+    /// This refusal as the program's error, carrying `message`.
+    ///
+    /// A URL the gate cannot read is `InvalidInput`; a refused host takes its
+    /// refusal's kind.
+    #[must_use]
+    pub fn error_with(&self, message: String) -> crate::error::IpeError {
+        match self {
+            Self::MisplacedUserinfo | Self::Invalid { .. } | Self::Scheme { .. } | Self::NoHost => {
+                crate::error::IpeError::invalid_input(message)
+            }
+            Self::Host(refusal) => refusal.error_with(message),
+        }
+    }
+}
 
 /// Stands in for the part of a URL an error message cannot show safely.
 const WITHHELD_URL_TAIL: &str = "<withheld: may hold credentials>";

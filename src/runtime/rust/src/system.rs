@@ -1,5 +1,6 @@
 // System helpers — some generic over E (when returning IpeTask).
 use super::path::{OsOrigin, from_os};
+use super::string::{ForeignText, NotUtf8, foreign_text};
 use super::{
     IpeError, IpeMaybe, IpeResult, IpeTask, KernelFailure, LimitRefusal, TimeoutRefusal, ok_res,
     str_err,
@@ -1122,8 +1123,8 @@ impl ScrubbedLine {
     /// whole.
     #[must_use]
     #[cfg_attr(
-        not(feature = "web-core"),
-        allow(dead_code) // only the web render core renders a refusal
+        not(any(feature = "web-core", feature = "db")),
+        allow(dead_code) // only the web render core and the db reports render a refusal
     )]
     pub(crate) fn of_refusal<R: ScrubbedDisplay + ?Sized>(refusal: &R) -> Self {
         let shown = render(refusal, Quote::Scrubbed);
@@ -1313,8 +1314,8 @@ pub(crate) fn emit_runtime_log(tag: &str, msg: &str) {
 /// [`emit_runtime_log`] for a message already scrubbed: written as is, never
 /// scrubbed again.
 #[cfg_attr(
-    not(feature = "web"),
-    allow(dead_code) // only a mounted web app logs a scrubbed refusal
+    not(any(feature = "web", feature = "db")),
+    allow(dead_code) // only a mounted web app and the db reports log a scrubbed refusal
 )]
 pub(crate) fn emit_runtime_log_scrubbed(tag: &str, msg: &ScrubbedLine) {
     let stream = LogStream::Stderr;
@@ -1881,6 +1882,8 @@ enum ProcessRefusal {
     Panicked { cmd: String, stream: &'static str },
     /// Reaping the exited child failed.
     Wait { cmd: String, error: std::io::Error },
+    /// A captured stream is not UTF-8 text; it never reaches the program.
+    NotText { cmd: String, refusal: NotUtf8 },
     /// One step of the pseudo-terminal setup failed.
     #[cfg(unix)]
     Pty {
@@ -1921,6 +1924,9 @@ impl From<ProcessRefusal> for KernelFailure {
                 Self::Unexpected(format!("{cmd}: {stream} capture thread panicked"))
             }
             ProcessRefusal::Wait { cmd, error } => Self::Unexpected(format!("{cmd}: {error}")),
+            ProcessRefusal::NotText { cmd, refusal } => {
+                Self::Decode(format!("{cmd}: {}", refusal.into_error::<String>()))
+            }
             #[cfg(unix)]
             ProcessRefusal::Pty { cmd, step, error } => {
                 Self::Unexpected(format!("{cmd}: pty {step} failed: {error}"))
@@ -1975,11 +1981,12 @@ impl Deadline {
 /// not exited.
 const REAP_POLL_CEILING: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// The captured result of a subprocess: its combined stdout+stderr (bounded)
-/// and whether it exited successfully. `status` is the display form of the exit
-/// status so the sync helper needs no `std::process` types in its signature.
+/// The captured result of a subprocess: its combined stdout+stderr (bounded,
+/// strictly decoded) and whether it exited successfully. `status` is the display
+/// form of the exit status so the sync helper needs no `std::process` types in
+/// its signature.
 struct ProcessCapture {
-    combined: Vec<u8>,
+    text: String,
     success: bool,
     status: String,
 }
@@ -3371,6 +3378,17 @@ fn run_piped(
     })
 }
 
+/// One captured stream as the program's `String` text.
+///
+/// The one text view of child output: bytes that are not UTF-8 are refused as
+/// `Decode`, never rewritten, whatever the exit status.
+fn process_text(cmd: &str, source: ForeignText, bytes: Vec<u8>) -> Result<String, ProcessRefusal> {
+    foreign_text(source, bytes).map_err(|refusal| ProcessRefusal::NotText {
+        cmd: cmd.to_owned(),
+        refusal,
+    })
+}
+
 fn process_run_sync(
     cmd: &str,
     args: &[String],
@@ -3392,7 +3410,7 @@ fn process_run_sync(
     combined.extend_from_slice(&streams.stderr);
 
     Ok(ProcessCapture {
-        combined,
+        text: process_text(cmd, ForeignText::CombinedOutput, combined)?,
         success: streams.status.success(),
         status: format!("{}", streams.status),
     })
@@ -3403,8 +3421,9 @@ fn process_run_sync(
 /// passed to `sh -c`, so a caller-controlled argument can never be reinterpreted
 /// as shell syntax — no command injection). Returns the child's combined
 /// stdout+stderr on a clean exit; a non-zero exit or a spawn failure is `Err`
-/// carrying the captured output + the status. Total — every failure maps to
-/// `Err`, never a panic.
+/// carrying the captured output + the status. Output that is not UTF-8 is a
+/// `Decode` error naming the offset of the first invalid byte, whatever the
+/// exit status. Total — every failure maps to `Err`, never a panic.
 ///
 /// SECURITY: `Process.run` is a server-only capability (`subprocess`):
 /// default-denied under `--target wasm`, and a program that reaches it is tagged
@@ -3450,8 +3469,7 @@ fn process_run_with_bounds<E: crate::KernelErrorSink + Send + 'static>(
         .await
         {
             Ok(out) => {
-                #[allow(clippy::disallowed_methods)] // process output reaches Ipê as `String` text
-                let text = String::from_utf8_lossy(&out.combined).into_owned();
+                let text = out.text;
                 if out.success {
                     ok_res(text)
                 } else {
@@ -3530,10 +3548,8 @@ fn process_run_with_sync(
 
     let streams = run_piped(cmd, builder, bounds, OutputCeiling::PerStream)?;
 
-    #[allow(clippy::disallowed_methods)] // process output reaches Ipê as `String` text
-    let stdout = String::from_utf8_lossy(&streams.stdout).into_owned();
-    #[allow(clippy::disallowed_methods)] // process output reaches Ipê as `String` text
-    let stderr = String::from_utf8_lossy(&streams.stderr).into_owned();
+    let stdout = process_text(cmd, ForeignText::Stdout, streams.stdout)?;
+    let stderr = process_text(cmd, ForeignText::Stderr, streams.stderr)?;
 
     #[allow(non_snake_case)]
     Ok(ProcessRunOutput {
@@ -3546,9 +3562,10 @@ fn process_run_with_sync(
 /// `Ipe.Process.runWith` — spawn a child process with per-child cwd and env
 /// overrides, capturing exit code, stdout, and stderr independently.
 ///
-/// A non-zero exit is a NORMAL result carried in `exitCode`; only a spawn
-/// failure fails the Task. Both streams are bounded by `IPE_PROCESS_OUTPUT_MAX`
-/// (default 16 MiB) and drained concurrently (no pipe-deadlock). The blocking
+/// A non-zero exit is a NORMAL result carried in `exitCode`; a spawn failure
+/// fails the Task, and so does a stream that is not UTF-8 (`Decode`, naming the
+/// stream and the offset of the first invalid byte). Both streams are bounded
+/// by `IPE_PROCESS_OUTPUT_MAX` (default 16 MiB) and drained concurrently (no pipe-deadlock). The blocking
 /// spawn+wait is offloaded via `run_blocking` so a long-running child cannot
 /// stall the tokio worker thread.
 ///
@@ -3683,6 +3700,8 @@ pub struct ProcessPtyOutput {
 /// output read from the pty master until EOF, bounded by the same capture ceiling
 /// as `Process.run` (`IPE_PROCESS_OUTPUT_MAX`, default 16 MiB) — a child that
 /// floods the pty past the ceiling is an `Err`, never an unbounded allocation.
+/// Output that is not UTF-8 is a `Decode` error naming the offset of the first
+/// invalid byte.
 ///
 /// SECURITY: same `subprocess` capability gate as `Process.run` — the pty is an
 /// implementation detail of running a child, not a new external reach. Every
@@ -3875,8 +3894,7 @@ fn process_run_in_pty_sync(
     within_cap(cmd, "pty output", byte_len(&combined), cap)?;
 
     let status = reap_within(cmd, &deadline, &mut guard)?;
-    #[allow(clippy::disallowed_methods)] // process output reaches Ipê as `String` text
-    let output = String::from_utf8_lossy(&combined).into_owned();
+    let output = process_text(cmd, ForeignText::PtyOutput, combined)?;
 
     #[allow(non_snake_case)]
     Ok(ProcessPtyOutput {
@@ -7845,9 +7863,9 @@ mod home_dir_tests {
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod parent_death_floor_tests {
-    use super::{
-        NamedSet, SpawnJob, SpawnRefusal, run_spawn_jobs, spawn_hardened, spawn_hardened_on,
-    };
+    #[cfg(unix)]
+    use super::{NamedSet, spawn_hardened_on};
+    use super::{SpawnJob, SpawnRefusal, run_spawn_jobs, spawn_hardened};
     use std::time::Duration;
 
     /// The floor installs a fork-time `pre_exec` (Linux `PR_SET_PDEATHSIG`); a
@@ -8692,6 +8710,36 @@ mod process_run_tests {
         );
     }
 
+    /// Output that is not UTF-8 is a `Decode` refusal naming only the offset,
+    /// never text with U+FFFD in place of the bytes; the refusal precedes the
+    /// exit status, so a failed child's output is refused the same way.
+    #[cfg(unix)]
+    #[test]
+    fn process_non_utf8_stdout_is_decode() {
+        let refused = || {
+            IpeResult::Err(IpeError::decode(
+                "sh: process: output is not UTF-8 text (invalid byte at offset 2)".to_owned(),
+            ))
+        };
+        for script in ["printf 'ok\\377'", "printf 'ok\\377'; exit 3"] {
+            let res: IpeResult<IpeError, String> = block(process_run::<IpeError>(
+                "sh".to_owned(),
+                vec!["-c".to_owned(), script.to_owned()],
+            ));
+            assert_eq!(res, refused(), "{script}");
+        }
+        let stderr_only: IpeResult<IpeError, String> = block(process_run::<IpeError>(
+            "sh".to_owned(),
+            vec!["-c".to_owned(), "printf 'ok\\377' >&2".to_owned()],
+        ));
+        assert_eq!(stderr_only, refused(), "stderr is captured text too");
+        let valid: IpeResult<IpeError, String> = block(process_run::<IpeError>(
+            "printf".to_owned(),
+            vec!["%s".to_owned(), "aé€😀".to_owned()],
+        ));
+        assert_eq!(valid, IpeResult::Ok("aé€😀".to_owned()));
+    }
+
     /// Whether a live process's command line carries `marker`.
     #[cfg(target_os = "linux")]
     fn a_process_carries(marker: &str) -> bool {
@@ -9154,6 +9202,27 @@ mod process_run_with_tests {
         );
     }
 
+    /// Either captured stream that is not UTF-8 refuses the call as `Decode`
+    /// naming the stream and the offset; the exit code does not rescue it.
+    #[cfg(unix)]
+    #[test]
+    fn process_run_with_non_utf8_stream_is_decode() {
+        for (script, stream) in [
+            ("printf 'ok\\377'", "stdout"),
+            ("printf 'ok\\377' >&2; exit 4", "stderr"),
+        ] {
+            let res: IpeResult<IpeError, ProcessRunOutput> =
+                block(process_run_with::<IpeError>(cfg("sh", &["-c", script])));
+            let expected = IpeError::decode(format!(
+                "sh: process: {stream} is not UTF-8 text (invalid byte at offset 2)"
+            ));
+            assert!(
+                matches!(&res, IpeResult::Err(e) if *e == expected),
+                "{script}: a non-UTF-8 {stream} must be a Decode refusal"
+            );
+        }
+    }
+
     /// No-shell guard: a shell-metacharacter argument is passed verbatim.
     #[test]
     fn args_passed_literally_no_shell() {
@@ -9286,6 +9355,21 @@ mod process_run_in_pty_tests {
                 IpeResult::Err(e) if crate::ipe_error_kind(e.clone()) == crate::IpeErrorKind::Timeout
             ),
             "a pty call past its wall ceiling must fail with a Timeout error"
+        );
+    }
+
+    /// Pty output that is not UTF-8 is a `Decode` refusal, never U+FFFD text.
+    #[test]
+    fn pty_non_utf8_output_is_decode() {
+        let res: IpeResult<IpeError, ProcessPtyOutput> = block(process_run_in_pty::<IpeError>(
+            pty_cfg("sh", &["-c", "printf 'ok\\377'"]),
+        ));
+        let expected = IpeError::decode(
+            "sh: process: pty output is not UTF-8 text (invalid byte at offset 2)".to_owned(),
+        );
+        assert!(
+            matches!(&res, IpeResult::Err(e) if *e == expected),
+            "non-UTF-8 pty output must be a Decode refusal"
         );
     }
 
@@ -9453,8 +9537,7 @@ mod system_load_env_spawn_blocking_tests {
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod argv_tests {
-    use super::super::IpeErrorKind;
-    use super::{IpeError, IpeMaybe, decode_arg_at, decode_args};
+    use super::{IpeMaybe, decode_arg_at, decode_args};
     use std::ffi::OsString;
 
     fn argv(items: &[&str]) -> Vec<OsString> {
@@ -9494,6 +9577,8 @@ mod argv_tests {
     #[cfg(unix)]
     #[test]
     fn non_utf8_arguments_are_refused_without_echoing_their_bytes() {
+        use super::super::IpeErrorKind;
+        use super::IpeError;
         use std::os::unix::ffi::OsStringExt;
         let bad = || {
             vec![
@@ -9504,16 +9589,21 @@ mod argv_tests {
         let all = decode_args(bad().into_iter()).map(|_| ());
         let one = decode_arg_at(bad().into_iter(), 1).map(|_| ());
         for refused in [all, one] {
-            match refused {
-                Err(IpeError::Error(IpeErrorKind::InvalidInput, info)) => {
-                    assert!(
-                        !info.message.contains("secret"),
-                        "refusal echoed argv bytes: {}",
-                        info.message
-                    );
-                }
-                other => panic!("non-UTF-8 argument must be refused, got {other:?}"),
-            }
+            assert!(
+                matches!(
+                    &refused,
+                    Err(IpeError::Error(IpeErrorKind::InvalidInput, _))
+                ),
+                "non-UTF-8 argument must be refused, got {refused:?}"
+            );
+            let Err(IpeError::Error(_, info)) = refused else {
+                return;
+            };
+            assert!(
+                !info.message.contains("secret"),
+                "refusal echoed argv bytes: {}",
+                info.message
+            );
         }
         assert!(matches!(
             decode_arg_at(bad().into_iter(), 0),

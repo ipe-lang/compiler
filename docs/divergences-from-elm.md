@@ -57,6 +57,16 @@ and is exercised by the first-party examples sweep.
   only up to `2^53`; past that it rounds to the nearest `Float`, ties to even.
   `toFloat` is still total — it never fails and never panics.
 
+## Hexadecimal literals (vs the Elm compiler)
+
+- **A hex literal is bounded to the 64-bit `Int`.** The Elm compiler accepts
+  a hex literal of any length and the JavaScript number it compiles to loses
+  precision past `2^53`. In Ipê a hex literal past `0x7FFFFFFFFFFFFFFF` is
+  refused at compile time (IPE-P0013), never wrapped: `0xFFFFFFFFFFFFFFFF` is
+  an error, not `-1`. `-0x8000000000000000` is the least `Int`.
+- **A hex literal has at most sixteen digits**, leading zeros included
+  (IPE-P0078), so its length is bounded before its value is read.
+
 ## `List.range` and `List.repeat` ceilings (vs `elm/core` `List`)
 
 - **A list builder refuses more than 10000000 elements.** Elm builds whatever

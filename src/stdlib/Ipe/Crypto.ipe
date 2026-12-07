@@ -22,6 +22,13 @@
 --     `String`.  Construct a `Key` via `keyFromString`, `keyFromBytes`, or a
 --     password-derivation function; there is no way to encrypt or derive with a
 --     bare `String` key.
+--   * A `Key` holds raw key bytes and nothing else, scrubbed from memory when
+--     dropped.  Refusals: `keyFromString`/`keyFromBytes` return `Nothing` for
+--     an empty key; every AEAD function returns `Err` unless the key is exactly
+--     32 raw bytes, and that error names the length, never a key byte.
+--   * Two `Mac`s, or two `Digest`s, are equal only when they come from the
+--     same algorithm and hold the same bytes; the bytes compare in constant
+--     time.
 module Ipe.Crypto exposing
     ( sha256, sha512, sha1, md5
     , rsaSha256Sign, rsaSha256Verify
@@ -136,7 +143,10 @@ constantTimeEqual = Kernel.kernel "Crypto_constantTimeEqual"
 -- Every AEAD entry point requires a typed `Key` in the key role.  A bare
 -- `String` (a message, a password, a plaintext) is a compile error where a
 -- `Key` is expected, so key/message role confusion is unrepresentable.  A fresh
--- random nonce is generated per call and prepended to the ciphertext.
+-- random nonce is generated per call and prepended to the ciphertext.  The key
+-- must be exactly 32 raw bytes (`aesKeyFromPassword`/`chachaKeyFromPassword`
+-- always derive 32); any other length is refused with an `Err` naming the
+-- length.
 
 -- | `aesGcmEncrypt key plaintext` — AES-256-GCM encrypt with a typed `Key`.
 aesGcmEncrypt : Key -> String -> Result Error String
@@ -194,15 +204,17 @@ type Key = Key
 -- recomputes it and compares in constant time.
 type Mac = Mac
 
--- | Wrap a string as a `Key`: the string's bytes are the key material as
--- given, with no hex or other decoding.  Returns `Nothing` for an empty
+-- | Wrap a string as a `Key`: the string's UTF-8 bytes are the key material
+-- as given, with no hex or other decoding.  Returns `Nothing` for an empty
 -- key; a wrong-length key for a given algorithm fails closed at that
--- algorithm's boundary (e.g. AEAD requires a 32-byte key).
+-- algorithm's boundary (AEAD requires exactly 32 bytes).
 keyFromString : String -> Maybe Key
 keyFromString = Kernel.kernel "Key_fromString"
 
--- | Parse raw bytes (as Ipe `String`/`Bytes`) into a `Key`.
-keyFromBytes : String -> Maybe Key
+-- | Wrap raw bytes as a `Key`, any byte values.  Returns `Nothing` when
+-- empty; a wrong-length key fails closed at the algorithm's boundary, as for
+-- `keyFromString`.
+keyFromBytes : Bytes -> Maybe Key
 keyFromBytes = Kernel.kernel "Key_fromBytes"
 
 -- | Render a `Mac` as a lowercase hex string for storage or display.

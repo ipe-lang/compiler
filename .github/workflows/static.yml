@@ -86,18 +86,6 @@ jobs:
         with:
           packages: musl-tools bubblewrap util-linux
 
-      - name: Restore cargo target
-        id: cargo-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ${{ github.workspace }}/.cache/ipe-lang-target
-          key: ${{ runner.os }}-static-${{ matrix.allocator }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-static-${{ matrix.allocator }}-
-            ${{ runner.os }}-static-
-
       - name: Build ipe
         run: cargo build --release -p ipe
 
@@ -163,17 +151,6 @@ jobs:
           path: examples/shapes/non-tea/hello-world/out/rust/Cargo.lock
           if-no-files-found: warn
 
-      # Only `main` saves: a cache saved under any other ref is one no later run
-      # reads, and it evicts the ones `main` wrote (verify-manifest check 6).
-      - name: Save cargo target
-        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ${{ github.workspace }}/.cache/ipe-lang-target
-          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
-
   # ─── aarch64 static gate ───────────────────────────────────────────────────
   # Builds the emitted example crate for aarch64-unknown-linux-musl on a native
   # aarch64 host, with the packages the target toolchain table
@@ -214,18 +191,6 @@ jobs:
         uses: ./.github/actions/apt-install
         with:
           packages: musl-tools
-
-      - name: Restore cargo target
-        id: cargo-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ${{ github.workspace }}/.cache/ipe-lang-target
-          key: ${{ runner.os }}-static-arm64-${{ matrix.allocator }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-static-arm64-${{ matrix.allocator }}-
-            ${{ runner.os }}-static-arm64-
 
       - name: Build ipe
         run: cargo build --release -p ipe
@@ -273,17 +238,6 @@ jobs:
           path: examples/shapes/non-tea/hello-world/out/rust/Cargo.lock
           if-no-files-found: warn
 
-      # Only `main` saves: a cache saved under any other ref is one no later run
-      # reads, and it evicts the ones `main` wrote (verify-manifest check 6).
-      - name: Save cargo target
-        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ${{ github.workspace }}/.cache/ipe-lang-target
-          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
-
   # ─── C-free build axis gate ────────────────────────────────────────────────
   # The `--cfree` axis models "link no C". Its ADT (`CProfile`) makes the
   # contradiction {c-free, C-requiring-allocator} unrepresentable, and the
@@ -307,18 +261,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/rust-toolchain-pinned
-
-      - name: Restore cargo target
-        id: cargo-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ${{ github.workspace }}/.cache/ipe-lang-target
-          key: ${{ runner.os }}-cfree-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cfree-
-            ${{ runner.os }}-static-
 
       - name: Build ipe
         run: cargo build --release -p ipe
@@ -371,17 +313,6 @@ jobs:
               )
           PY
 
-      # Only `main` saves: a cache saved under any other ref is one no later run
-      # reads, and it evicts the ones `main` wrote (verify-manifest check 6).
-      - name: Save cargo target
-        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ${{ github.workspace }}/.cache/ipe-lang-target
-          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
-
   # ─── Windows static gate ───────────────────────────────────────────────────
   # `ipe dev build` on Windows emits a standard Cargo project; then `cargo build
   # --release` with `RUSTFLAGS=-C target-feature=+crt-static` links the MSVC
@@ -422,17 +353,6 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
-      - name: Restore cargo target
-        id: cargo-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ${{ github.workspace }}/.cache/ipe-lang-target
-          key: windows-static-dlmalloc-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            windows-static-dlmalloc-
-
       - name: Build ipe
         run: cargo build --release -p ipe
 
@@ -470,17 +390,6 @@ jobs:
           path: examples/shapes/non-tea/hello-world/out/rust/Cargo.lock
           if-no-files-found: warn
 
-      # Only `main` saves: a cache saved under any other ref is one no later run
-      # reads, and it evicts the ones `main` wrote (verify-manifest check 6).
-      - name: Save cargo target
-        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ${{ github.workspace }}/.cache/ipe-lang-target
-          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
-
   # ─── FreeBSD cross-compile gate ────────────────────────────────────────────
   # Cross-compiles the emitted example crate for `x86_64-unknown-freebsd` from
   # an ubuntu host. This is a BUILD-ONLY gate: GitHub has no native FreeBSD
@@ -516,17 +425,6 @@ jobs:
         with:
           targets: x86_64-unknown-freebsd
 
-      - name: Restore cargo target
-        id: cargo-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ${{ github.workspace }}/.cache/ipe-lang-target
-          key: freebsd-cross-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            freebsd-cross-
-
       - name: Install cross
         uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
         with:
@@ -555,31 +453,22 @@ jobs:
           path: examples/shapes/non-tea/hello-world/out/rust/Cargo.lock
           if-no-files-found: warn
 
-      # Only `main` saves: a cache saved under any other ref is one no later run
-      # reads, and it evicts the ones `main` wrote (verify-manifest check 6).
-      - name: Save cargo target
-        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ${{ github.workspace }}/.cache/ipe-lang-target
-          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
-
-  # ─── One lock generation per cache ─────────────────────────────────────────
-  # Every job above keys its cache on `hashFiles('Cargo.lock')`, so each lock
-  # change leaves the previous generation in the repository cache until it
-  # ages out, and that dead weight evicts the caches CI reads. Once the jobs
-  # finish, a run on main's head deletes each entry a current-lock entry of
-  # the same key family superseded (`.github/ci/cache_prune.py` picks them). A
-  # family whose job saved nothing on this lock keeps its old entry, a listing
-  # that cannot be read in full deletes nothing, and a run that is no longer
-  # main's head deletes nothing (it would judge against an older lock).
+  # ─── Prune the caches no step can restore ──────────────────────────────────
+  # The jobs above cache nothing: they run only after a merge or on the
+  # schedule, and a cache they saved would evict the ones pull-request and
+  # merge-queue runs read (verify-manifest check 6). This job deletes every
+  # cache entry `.github/ci/cache_budget.py` judges unreachable from this
+  # tree's restore declarations: one saved off main, a rust-cache entry under
+  # an undeclared `prefix-key` or of an older lock generation, a key no
+  # restore template of the tree produces, an older generation of a template
+  # family. It needs no other job, so it starts with the push while main's
+  # head is still this run's commit; a listing that cannot be read in full
+  # deletes nothing, and a run that is no longer main's head deletes nothing
+  # (it would judge against an older tree).
   cache-prune:
-    name: static cache prune (one lock generation)
+    name: static cache prune (unreachable entries)
     runs-on: ubuntu-latest
-    needs: [linux-static-x64, linux-static-arm64, linux-cfree-gate, windows-static, freebsd-cross]
-    if: always() && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main'
     timeout-minutes: 10
     permissions:
       actions: write
@@ -589,21 +478,31 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: |
-            Cargo.lock
-            .github/ci/cache_prune.py
+            .github/workflows
+            .github/actions
+            .github/ci/cache_budget.py
+            .github/ci/cache_keys.py
+            .github/ci/strict_yaml.py
+            .github/ci/gha_expr.py
+            .github/ci/requirements.txt
           sparse-checkout-cone-mode: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install PyYAML
+        run: 'PIP_CONFIG_FILE=/dev/null python3 -m pip install --isolated --require-hashes --only-binary :all: -r "$GITHUB_WORKSPACE/.github/ci/requirements.txt"'
 
       # Writes `ids=` (nothing) on any refusal or when main moved past this
       # run; a crash leaves the output unset, which also deletes nothing.
-      - name: Pick the caches a newer Cargo.lock superseded
+      - name: Pick the caches no step of this tree can restore
         id: pick
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          CACHE_LOCK: ${{ hashFiles('Cargo.lock') }}
-        run: python3 .github/ci/cache_prune.py
+        run: python3 .github/ci/cache_budget.py --prune
 
-      - name: Delete the superseded caches
+      - name: Delete the unreachable caches
         if: ${{ steps.pick.outputs.ids != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
@@ -613,6 +512,6 @@ jobs:
           set -euo pipefail
           for id in $IDS; do
             [[ "$id" =~ ^[1-9][0-9]*$ ]] || { echo "refusing cache id '$id'"; exit 1; }
-            echo "deleting superseded cache $id"
+            echo "deleting unreachable cache $id"
             timeout 60 gh api -X DELETE "repos/$REPO/actions/caches/$id"
           done

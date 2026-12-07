@@ -382,6 +382,35 @@ fn is_module_path(text: &str) -> bool {
 /// Lint findings as LSP diagnostics, one entry per owning module.
 pub type LintDiagnostics = Vec<(Vec<String>, Vec<lsp_types::Diagnostic>)>;
 
+/// The project resolver's answers for each module of `user_texts`, for the linter.
+///
+/// The import graph is checked first: on a cycle every module is left out,
+/// since the resolver must never be demanded on a cyclic graph. A module the
+/// resolver refuses is left out too. Each answer is projected over the text
+/// the database holds for that module, the text `user_texts` copied out of it.
+#[must_use]
+pub fn lint_resolutions(
+    db: &IpeDatabase,
+    root: SourceRoot,
+    entry: ipe_db::SourceFile,
+    user_texts: &BTreeMap<Vec<String>, String>,
+) -> BTreeMap<Vec<String>, ipe_lint::Resolution> {
+    if ipe_db::topo_order(db, root, entry).is_err() {
+        return BTreeMap::new();
+    }
+    let files = root.files(db);
+    user_texts
+        .iter()
+        .filter_map(|(module, text)| {
+            let file = files.get(module)?;
+            let canonical = ipe_db::canonicalize(db, root, *file).as_ref().ok()?;
+            let names =
+                ipe_lint::ResolvedNames::project(&canonical.names, &db.interner().lock(), text);
+            Some((module.clone(), ipe_lint::Resolution::Resolved(names)))
+        })
+        .collect()
+}
+
 /// Run the linter over the project's user modules and return each finding as an
 /// LSP diagnostic, keyed by owning module.
 ///
@@ -391,7 +420,9 @@ pub type LintDiagnostics = Vec<(Vec<String>, Vec<lsp_types::Diagnostic>)>;
 ///
 /// `user_texts` is the source of each module the editor owns a file for
 /// (injected stdlib is excluded — the linter reasons over the user's code).
-/// `config` is the resolved `lint.ipe` (or defaults). The message reuses the
+/// `resolutions` holds the project resolver's answers for each module it
+/// resolved; a module it lacks lints unresolved, and a rule needing resolution
+/// stays silent there. `config` is the resolved `lint.ipe` (or defaults). The message reuses the
 /// finding's own prose; the help lines are appended so the editor shows the same
 /// teaching the CLI does. `probe` is polled through the lint run and before
 /// each finding's position conversion, so a superseded worker stops between
@@ -403,6 +434,7 @@ pub type LintDiagnostics = Vec<(Vec<String>, Vec<lsp_types::Diagnostic>)>;
 /// finding set is never returned as complete.
 pub fn collect_lint<P: ipe_lint::CancelProbe>(
     user_texts: &BTreeMap<Vec<String>, String>,
+    resolutions: &BTreeMap<Vec<String>, ipe_lint::Resolution>,
     config: &ipe_lint::LintConfig,
     encoding: PositionEncoding,
     probe: &P,
@@ -412,6 +444,10 @@ pub fn collect_lint<P: ipe_lint::CancelProbe>(
         .map(|(module, source)| ipe_lint::SourceModule {
             module: module.clone(),
             source: source.clone(),
+            resolution: resolutions
+                .get(module)
+                .cloned()
+                .unwrap_or(ipe_lint::Resolution::Unresolved),
         })
         .collect();
     let report = ipe_lint::run(&modules, config, probe)?;

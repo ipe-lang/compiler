@@ -32,8 +32,10 @@
 //! `Char.fromCode`.
 
 use ipe_diagnostics::terminal::{SourceHazard, ends_bidi_paragraph};
-use ipe_diagnostics::{DResult, Diagnostic, HazardRefusal, InterpolationDefect, ParseError, Span};
-use ipe_syntax::{Column, ESCAPES, Segment, TripleRefusal, TripleStr};
+use ipe_diagnostics::{
+    DResult, Diagnostic, HazardRefusal, HexDefect, InterpolationDefect, ParseError, Span,
+};
+use ipe_syntax::{Column, ESCAPES, HEX_MAX_DIGITS, IntRadix, Segment, TripleRefusal, TripleStr};
 use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::ops::Range;
@@ -41,8 +43,9 @@ use std::ops::Range;
 /// Unsigned magnitude of an integer literal as lexed, bounded to `0 ..= 2^63`.
 ///
 /// The sign is not yet known at lex time, so the bound admits `2^63`, the
-/// magnitude of `i64::MIN`. The parser turns a magnitude into an `i64` only
-/// through [`IntMagnitude::positive`] (partial: `None` exactly for `2^63`) or
+/// magnitude of `i64::MIN`; the bound is the same for both radixes. The
+/// parser turns a magnitude into an `i64` only through
+/// [`IntMagnitude::positive`] (partial: `None` exactly for `2^63`) or
 /// [`IntMagnitude::negated`] (total). The field is private, so
 /// [`IntMagnitude::from_digits`] is the only constructor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,9 +55,16 @@ impl IntMagnitude {
     /// The largest magnitude a literal may spell: `2^63`, which is `i64::MIN` negated.
     const LIMIT: u64 = i64::MIN.unsigned_abs();
 
-    /// The magnitude ASCII `digits` spell, or `None` when it exceeds `2^63`.
-    pub fn from_digits(digits: &str) -> Option<Self> {
-        let magnitude = digits.parse::<u64>().ok()?;
+    /// The magnitude `digits` spell in `radix`.
+    ///
+    /// `None` when `digits` is empty, holds a character that is not a digit
+    /// of `radix` (a sign included), or spells more than `2^63`.
+    pub fn from_digits(digits: &str, radix: IntRadix) -> Option<Self> {
+        let base = radix.base();
+        if digits.is_empty() || !digits.chars().all(|c| c.is_digit(base)) {
+            return None;
+        }
+        let magnitude = u64::from_str_radix(digits, base).ok()?;
         (magnitude <= Self::LIMIT).then_some(Self(magnitude))
     }
 
@@ -170,8 +180,9 @@ pub enum Tok {
     // Literals / names.
     /// A (possibly dotted) identifier, e.g. `count`, `Msg`, `String.fromInt`.
     Ident(String),
-    /// An integer literal's unsigned magnitude; the parser applies the sign.
-    Int(IntMagnitude),
+    /// An integer literal's unsigned magnitude and the radix it was spelled
+    /// in; the parser applies the sign.
+    Int(IntMagnitude, IntRadix),
     /// A floating-point literal `1.5`, `3.0`, `1.5e3`, `2e-2`. The carried
     /// [`f64`] is the parsed value; the lexer only builds well-formed Elm-style
     /// float lexemes (a leading digit is required, so `.5` is not a float), so
@@ -1099,7 +1110,24 @@ fn consume_digits(lx: &mut Lexer) {
 /// `e`/`E` is taken as an exponent only when a digit (after an optional sign)
 /// follows, so a trailing `e` falls through to the joined-name check. A literal
 /// with a fraction OR an exponent is a [`Tok::Float`]; otherwise a [`Tok::Int`].
+///
+/// A lone `0` then `x` opens a hex literal ([`lex_hex`]); `0X` is refused.
 fn lex_number(lx: &mut Lexer, lo: u32) -> DResult<Tok> {
+    if lx.peek() == Some('0') {
+        match lx.peek2() {
+            Some('x') => return lex_hex(lx, lo),
+            Some('X') => {
+                lx.advance(); // consume `0`
+                lx.advance(); // consume `X`
+                return Err(Diagnostic::Parse {
+                    span: Span::new(lo, lx.offset()),
+                    msg: ParseError::HexLiteral(HexDefect::UppercaseMarker),
+                });
+            }
+            _ => {}
+        }
+    }
+
     let mut is_float = false;
 
     // Integer part: one or more ASCII digits (the caller guaranteed the first).
@@ -1172,14 +1200,64 @@ fn lex_number(lx: &mut Lexer, lo: u32) -> DResult<Tok> {
     } else {
         // The integer part only pushed ASCII digits, so the sole refusal is a
         // magnitude past `2^63` — never an empty or malformed literal.
-        let Some(magnitude) = IntMagnitude::from_digits(text) else {
+        let Some(magnitude) = IntMagnitude::from_digits(text, IntRadix::Decimal) else {
             return Err(Diagnostic::Parse {
                 span: Span::new(lo, hi),
                 msg: ParseError::IntLiteralOutOfRange,
             });
         };
-        Ok(Tok::Int(magnitude))
+        Ok(Tok::Int(magnitude, IntRadix::Decimal))
     }
+}
+
+/// Lex a hexadecimal Int literal `0x0663`; the caller peeked `0` then `x`.
+///
+/// The digit run is read at most [`HEX_MAX_DIGITS`] digits deep: one more is
+/// [`HexDefect::TooManyDigits`]. A run with no digit, a name character glued
+/// after it, or a `.` and a digit after it is refused; a magnitude past `2^63`
+/// is [`ParseError::IntLiteralOutOfRange`], the decimal bound.
+fn lex_hex(lx: &mut Lexer, lo: u32) -> DResult<Tok> {
+    let refuse = |span: Span, defect: HexDefect| Diagnostic::Parse {
+        span,
+        msg: ParseError::HexLiteral(defect),
+    };
+    lx.advance(); // consume `0`
+    lx.advance(); // consume `x`
+    let digits_lo = lx.offset();
+    for _ in 0..HEX_MAX_DIGITS {
+        if !lx.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
+            break;
+        }
+        lx.advance();
+    }
+    if lx.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
+        lx.advance();
+        return Err(refuse(Span::new(lo, lx.offset()), HexDefect::TooManyDigits));
+    }
+    let hi = lx.offset();
+    let digits = lx.slice(digits_lo, hi);
+    match lx.peek() {
+        Some(c) if is_ident_start(c) => {
+            return Err(refuse(
+                Span::from_start_width(hi, char_width(c)),
+                HexDefect::NotHexDigit(c),
+            ));
+        }
+        _ if digits.is_empty() => return Err(refuse(Span::new(lo, hi), HexDefect::NoDigits)),
+        Some('.') if lx.peek2().is_some_and(|c| c.is_ascii_digit()) => {
+            return Err(refuse(Span::from_start_width(hi, 1), HexDefect::Fraction));
+        }
+        _ => {}
+    }
+    // The run holds only hex digits, at most sixteen, so the sole refusal is a
+    // magnitude past `2^63`.
+    let Some(magnitude) = IntMagnitude::from_digits(digits, IntRadix::Hex) else {
+        return Err(Diagnostic::Parse {
+            span: Span::new(lo, hi),
+            msg: ParseError::IntLiteralOutOfRange,
+        });
+    };
+    Ok(Tok::Int(magnitude, IntRadix::Hex))
 }
 
 /// Lex a string literal.  The opening `"` is the current character.

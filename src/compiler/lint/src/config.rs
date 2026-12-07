@@ -8,7 +8,8 @@
 //! unknown rule name fails closed with a `file:line:col` message.
 //!
 //! Inline suppression is a source comment `-- ipe-lint: allow <rule>`; a finding
-//! whose rule matches a suppression on (or just above) its line is dropped.
+//! whose rule matches a suppression inside its span, or in the leading block of
+//! comment lines right above it, is dropped.
 
 use std::collections::BTreeMap;
 
@@ -348,13 +349,18 @@ fn line_col(src: &str, byte: u32) -> (usize, usize) {
 
 /// The inline `-- ipe-lint: allow <rule>` suppressions of one source, by line.
 ///
-/// A suppression silences a finding on its own line and on the next
-/// source line — so a comment placed on the line above a signature suppresses a
-/// finding that points at the signature. `all` suppresses every rule on the line.
+/// A suppression silences a finding whose span holds its line, or whose first
+/// line it leads: the directive sits in the [`LeadingBlock`] of comment lines
+/// right above that line, the same block whose doc comment `ipe doc` attaches
+/// there. `all` suppresses every rule.
+///
+/// [`LeadingBlock`]: ipe_parse::LeadingBlock
 #[derive(Clone, Debug, Default)]
 pub struct Suppressions {
     /// 0-based line number → the scope of the directive on that line.
     by_line: BTreeMap<usize, Scope>,
+    /// The source's leading blocks; `None` when it does not lex.
+    blocks: Option<ipe_parse::LeadingBlocks>,
     /// Every `ipe-lint:` comment refused as a directive, in source order.
     ///
     /// A refused directive suppresses nothing (fail-closed); the caller turns
@@ -385,11 +391,11 @@ impl Suppressions {
     /// comment is real, the finding stands.
     #[must_use]
     pub fn scan(src: &str) -> Self {
-        let Some(comments) = ipe_parse::try_line_comment_spans(src) else {
+        let Some(blocks) = ipe_parse::try_leading_blocks(src) else {
             return Self::default();
         };
         let mut found = Self::default();
-        for span in comments {
+        for &span in blocks.line_comments() {
             let body = src
                 .get(span.lo as usize..span.hi as usize)
                 .and_then(|comment| comment.strip_prefix("--"))
@@ -397,13 +403,12 @@ impl Suppressions {
             match directive::parse(body) {
                 None => {}
                 Some(Ok(parsed)) => {
-                    found
-                        .by_line
-                        .insert(crate::zero_based_line(src, span.lo), parsed.scope);
+                    found.by_line.insert(blocks.line_of(span.lo), parsed.scope);
                 }
                 Some(Err(error)) => found.refusals.push(RefusedDirective { span, error }),
             }
         }
+        found.blocks = Some(blocks);
         found
     }
 
@@ -411,13 +416,16 @@ impl Suppressions {
     /// `lo_line..=hi_line` (0-based) is suppressed.
     ///
     /// A suppression comment silences a finding when it appears:
-    /// - on the line immediately above the span's first line (`lo_line - 1`),
+    /// - in the leading block of the span's first line: the contiguous comment
+    ///   lines right above it, one `{-| -}` doc comment included, up to a blank
+    ///   line or code,
     /// - on any line within the span (`lo_line ..= hi_line`), including
     ///   suppression comments embedded inside a multi-line type annotation.
     ///
     /// This covers the common patterns:
     /// ```text
-    /// -- ipe-lint: allow prim-param   ← above the annotation
+    /// -- ipe-lint: allow prim-param   ← in the leading block
+    /// {-| Open a connection. -}
     /// connect : String -> Int -> Task Error Conn
     /// ```
     /// and
@@ -428,20 +436,123 @@ impl Suppressions {
     /// ```
     #[must_use]
     pub fn suppresses(&self, rule: &str, lo_line: usize, hi_line: usize) -> bool {
-        // Line above the span start.
-        if lo_line
-            .checked_sub(1)
-            .is_some_and(|above| self.line_suppresses(rule, above))
-        {
-            return true;
-        }
-        // Any line within the span.
-        (lo_line..=hi_line).any(|l| self.line_suppresses(rule, l))
+        let leading = self
+            .blocks
+            .as_ref()
+            .map_or(lo_line..lo_line, |blocks| blocks.above(lo_line).lines);
+        leading
+            .chain(lo_line..=hi_line)
+            .any(|l| self.line_suppresses(rule, l))
     }
 
     fn line_suppresses(&self, rule: &str, line: usize) -> bool {
         self.by_line
             .get(&line)
             .is_some_and(|scope| scope.covers(rule))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Suppressions;
+
+    /// The 0-based line of the first line of `src` that starts with `head`.
+    fn line_of(src: &str, head: &str) -> usize {
+        src.lines()
+            .position(|l| l.starts_with(head))
+            .unwrap_or(usize::MAX)
+    }
+
+    /// Whether `rule`, reported on `render`'s signature line, is suppressed.
+    fn render_suppressed(src: &str, rule: &str) -> bool {
+        let sig = line_of(src, "render :");
+        assert_ne!(sig, usize::MAX, "fixture has no `render` signature");
+        Suppressions::scan(src).suppresses(rule, sig, sig)
+    }
+
+    /// The module source with `block` written right above `render`'s signature.
+    fn render_under(block: &str) -> String {
+        format!(
+            "module Main exposing (render)\n\n{block}\nrender : Bool -> Bool -> String\nrender a b =\n    \"x\"\n"
+        )
+    }
+
+    /// A directive above the doc comment reaches the declaration the doc leads.
+    #[test]
+    fn suppression_above_doc_comment_applies() {
+        let src = render_under("-- ipe-lint: allow adjacent-bools\n{-| Render two flags. -}");
+        assert!(render_suppressed(&src, "adjacent-bools"));
+    }
+
+    /// A directive between the doc comment and the signature applies too.
+    #[test]
+    fn suppression_between_doc_and_signature_applies() {
+        let src = render_under("{-| Render\n    two flags.\n-}\n-- ipe-lint: allow adjacent-bools");
+        assert!(render_suppressed(&src, "adjacent-bools"));
+    }
+
+    /// A directive among prose comment lines and a doc comment applies.
+    #[test]
+    fn suppression_anywhere_in_the_block_applies() {
+        let src = render_under(
+            "-- Why: the flags mirror the wire format.\n-- ipe-lint: allow adjacent-bools\n-- more prose\n{-| Render. -}\n-- trailing prose",
+        );
+        assert!(render_suppressed(&src, "adjacent-bools"));
+    }
+
+    /// A blank line ends the block: a directive above it leads nothing.
+    #[test]
+    fn a_blank_line_ends_the_block() {
+        let src = render_under("-- ipe-lint: allow adjacent-bools\n\n{-| Render. -}");
+        assert!(!render_suppressed(&src, "adjacent-bools"));
+        let bare = render_under("-- ipe-lint: allow adjacent-bools\n");
+        assert!(!render_suppressed(&bare, "adjacent-bools"));
+    }
+
+    /// A directive leads only the line under its block, never code past it.
+    #[test]
+    fn a_suppression_above_code_does_not_reach_past_it() {
+        let src = render_under("-- ipe-lint: allow adjacent-bools\nlimit = 1");
+        assert!(!render_suppressed(&src, "adjacent-bools"));
+        let limit = line_of(&src, "limit =");
+        assert!(
+            Suppressions::scan(&src).suppresses("adjacent-bools", limit, limit),
+            "the directive leads the code right under it"
+        );
+    }
+
+    /// A directive ending a code line leads no line below it.
+    #[test]
+    fn a_trailing_directive_does_not_lead_the_next_line() {
+        let src = render_under("limit = 1 -- ipe-lint: allow adjacent-bools");
+        assert!(!render_suppressed(&src, "adjacent-bools"));
+        let limit = line_of(&src, "limit =");
+        assert!(
+            Suppressions::scan(&src).suppresses("adjacent-bools", limit, limit),
+            "a directive inside the span still applies"
+        );
+    }
+
+    /// A second doc comment ends the block before a directive above it.
+    #[test]
+    fn a_second_doc_comment_ends_the_block() {
+        let src = render_under("-- ipe-lint: allow adjacent-bools\n{-| One. -}\n{-| Two. -}");
+        assert!(!render_suppressed(&src, "adjacent-bools"));
+    }
+
+    /// A block directive suppresses only the rules it names.
+    #[test]
+    fn a_block_directive_suppresses_only_its_rules() {
+        let src = render_under("-- ipe-lint: allow prim-param\n{-| Render. -}");
+        assert!(!render_suppressed(&src, "adjacent-bools"));
+        assert!(render_suppressed(&src, "prim-param"));
+    }
+
+    /// A source that does not lex proves no comment, so nothing is suppressed.
+    #[test]
+    fn an_unlexable_source_suppresses_nothing() {
+        let src =
+            render_under("-- ipe-lint: allow adjacent-bools\n{-| Render. -}") + "x = \"open\n";
+        assert!(!render_suppressed(&src, "adjacent-bools"));
     }
 }

@@ -69,6 +69,7 @@ pub use runtime_features::{TokioProjection, tokio_projection_table};
 pub mod runtime_items;
 mod rust_file;
 pub mod static_build;
+mod target_kernels;
 // The `update`-arm → transition-datum classifier: the compile-time half of the
 // dev-loop's logic hot-swap (the counterpart of `emit_template`'s static
 // partition). Public API — consumed by the hot-logic update emitter and
@@ -1259,7 +1260,7 @@ pub(crate) struct EmitCtx<'a> {
     /// is `uses_decimal || uses_db`. A program that reaches neither drops the crate.
     pub(crate) uses_decimal: bool,
     /// `true` when the program reaches an `Ipe.Char` `General_Category` predicate
-    /// (`isAlpha`/`isDigit`/`isLower`/`isUpper`/`isAlphaNum`). The `char-category`
+    /// (`isAlpha`/`isUnicodeDigit`/`isLower`/`isUpper`/`isAlphaNum`). The `char-category`
     /// runtime feature gates the `char_category.rs` module and the
     /// `unicode-general-category` crate. A standalone leaf: only such a predicate
     /// reaches it ([`Self::reaches_char_category`] is exactly this flag). The
@@ -1737,6 +1738,39 @@ fn clone_under(
     }
 }
 
+/// The emitter's backstop for the front end's development-only refusal
+/// (`IPE-L0140`): a module using `Debug.*` never reaches a Release emit. The
+/// front end refuses it with a homed diagnostic before emission, so one
+/// arriving here is a disagreement between that gate and this emitter.
+fn refuse_dev_only_in_release(
+    program: &Program,
+    interner: &Interner,
+    intent: BuildIntent,
+) -> DResult<()> {
+    match intent {
+        BuildIntent::Development => Ok(()),
+        BuildIntent::Release => match program.modules.iter().find(|m| m.uses_debug) {
+            None => Ok(()),
+            Some(module) => {
+                let segs = module
+                    .name
+                    .0
+                    .iter()
+                    .map(|seg| resolve_sym(interner, *seg))
+                    .collect::<DResult<Vec<&str>>>()?;
+                Err(Diagnostic::CompilerBug {
+                    where_: "ipe_backend_rust::EmitCtx::build::dev_only",
+                    detail: format!(
+                        "module `{}` uses `Debug.*` in a Release emit; the front \
+                         end's IPE-L0140 gate should have refused it",
+                        segs.join(".")
+                    ),
+                })
+            }
+        },
+    }
+}
+
 impl<'a> EmitCtx<'a> {
     #[allow(clippy::too_many_lines)]
     #[allow(clippy::similar_names)] // `uses_ui` / `uses_tui` are intentionally similar
@@ -1777,12 +1811,15 @@ impl<'a> EmitCtx<'a> {
             EmitHost::WebView(window) => (Some(window), ServedInstall::Off),
         };
         // Every emission entry builds its context here, so a malformed literal
-        // route path or a runtime-owned literal attribute name is refused
-        // whether or not emission reaches the site.
+        // route path, a runtime-owned literal attribute name, or a kernel with
+        // no denotation on the target is refused whether or not emission
+        // reaches the site.
         kernel_walk::each_kernel_site(program, &mut |site| {
             route_grammar::refuse_route_site(site)?;
-            attr_names::refuse_reserved_attr_site(site)
+            attr_names::refuse_reserved_attr_site(site)?;
+            target_kernels::refuse_unavailable_site(site, target)
         })?;
+        refuse_dev_only_in_release(program, interner, build_intent)?;
         let mut enum_names: BTreeMap<(ModPath, Symbol), String> = BTreeMap::new();
         // Generated Rust type name -> the first Ipê type (dotted) that claimed
         // it. Keyed by the emitted name so a fold collision is an O(1) lookup

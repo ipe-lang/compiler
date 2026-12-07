@@ -84,7 +84,9 @@ formatISO8601 : Timestamp -> String
 
 `formatISO8601 t` — format `t` as an ISO 8601 string in UTC.  Renders
 instants in the calendar years -262143 to 262142; an instant outside them
-ends in a typed `InvalidInput` error naming the function.
+ends in a typed `InvalidInput` error naming the function.  The string
+carries a `+00:00` offset and a `.mmm` millisecond fraction only when `t` has
+one: `2024-02-29T12:00:00+00:00`, `1970-01-01T00:00:01.500+00:00`.
 
 ## `formatRFC3339`
 
@@ -94,7 +96,9 @@ formatRFC3339 : Timestamp -> String
 
 `formatRFC3339 t` — format `t` as an RFC 3339 string in UTC.  Renders
 instants in the calendar years -262143 to 262142; an instant outside them
-ends in a typed `InvalidInput` error naming the function.
+ends in a typed `InvalidInput` error naming the function.  The string
+carries a `+00:00` offset and a `.mmm` millisecond fraction only when `t` has
+one: `2024-02-29T14:00:00+00:00`, `1970-01-01T00:00:01.500+00:00`.
 
 ## `add`
 

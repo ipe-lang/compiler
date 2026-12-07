@@ -1166,6 +1166,13 @@ mod tests {
                 },
                 ipe_diagnostics::IPE_E0012,
             ),
+            (
+                CliError::TestsModuleShadowed {
+                    test_file: p.join("tests/Util.ipe"),
+                    src_file: p.join("src/Util.ipe"),
+                },
+                ipe_diagnostics::IPE_E0015,
+            ),
         ];
         for (err, code) in cases {
             let shown = err.to_string();

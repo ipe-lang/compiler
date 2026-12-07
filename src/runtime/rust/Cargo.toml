@@ -130,8 +130,8 @@ redis = { version = "0.27", features = ["tokio-comp"], optional = true }
 # / regex-syntax subtree.
 regex = { version = "1", optional = true }
 # Exact Unicode General_Category lookup. Optional, behind the `char-category`
-# feature: the `char_category.rs` module (the `Ipe.Char` `isAlpha`/`isDigit`/
-# `isLower`/`isUpper`/`isAlphaNum` predicates) is its sole consumer. Those
+# feature: the `char_category.rs` module (the `Ipe.Char` `isAlpha`/
+# `isUnicodeDigit`/`isLower`/`isUpper`/`isAlphaNum` predicates) is its sole consumer. Those
 # predicates key off precise GCs (Nd / L* / Ll / Lu), narrower than Rust std's
 # `char::is_numeric`/`is_lowercase`/`is_uppercase` (which fold in No/Nl,
 # Other_Lowercase, Other_Uppercase). A program that reaches none of them drops
@@ -380,13 +380,13 @@ uuid = ["dep:uuid"]
 random = []
 # The cryptographic floor: `crypto_core.rs` (SHA-2 hash + HMAC + RSA-gated arm +
 # constant-time compare + entropy pair + typed Key/Mac). Pulls `sha2` / `hmac` /
-# `subtle` and their subtrees (`getrandom` is always present), plus `encoding` (the floor's inline
+# `subtle` / `zeroize` (a `Key`'s raw bytes are scrubbed on drop) and their subtrees (`getrandom` is always present), plus `encoding` (the floor's inline
 # base64url encoder is crate-free, but the heavy `crypto`/`jwt` consumers that
 # imply `crypto-core` also need the codec crates, so folding `encoding` here keeps
 # the graph closed at `--no-default-features`). Every heavier crypto surface
 # (`crypto`/`jwt`) and every floor-reaching surface (`db`/`web`/`email`/`server`)
 # implies this.
-crypto-core = ["dep:sha2", "dep:hmac", "dep:subtle", "encoding"]
+crypto-core = ["dep:sha2", "dep:hmac", "dep:subtle", "dep:zeroize", "encoding"]
 # `Ipe.Secret` opaque secret-string module (`secret.rs` + `zeroize`). Implies
 # `crypto-core` for the shared `subtle` constant-time compare. A program that
 # reaches no `Secret` drops `secret.rs` + `zeroize`.
@@ -397,8 +397,8 @@ secret = ["dep:zeroize", "dep:subtle", "crypto-core"]
 # numeric SQL columns through `rust_decimal`, so `db` implies this. A program
 # that reaches no `Decimal.*`/`Money.*` kernel and no `Db` surface drops the crate.
 decimal = ["dep:rust_decimal"]
-# `Ipe.Char` General_Category predicates (`isAlpha`/`isDigit`/`isLower`/`isUpper`/
-# `isAlphaNum`): the `unicode-general-category` crate + the `char_category.rs`
+# `Ipe.Char` General_Category predicates (`isAlpha`/`isUnicodeDigit`/`isLower`/
+# `isUpper`/`isAlphaNum`): the `unicode-general-category` crate + the `char_category.rs`
 # module. A standalone leaf — no surface implies it. A program that reaches only
 # the std-only `Ipe.Char` kernels (or none) drops the crate.
 char-category = ["dep:unicode-general-category"]

@@ -1,7 +1,8 @@
 module Main exposing (main)
 import Ipe.Io as Io
+import Ipe.List as List
+import Ipe.Maybe as Maybe
 import Ipe.Bytes as Bytes
-import Ipe.Char
 import Ipe.Crypto as Crypto
 import Ipe.String
 
@@ -10,9 +11,9 @@ import Ipe.String
 -- msg = "Hi There"
 main =
     let
-        rawKey = String.repeat 20 (String.fromChar (Char.fromCode 11))
+        rawKey = Bytes.fromList (List.repeat 20 11)
     in
-    case Crypto.keyFromBytes rawKey of
+    case Maybe.andThen Crypto.keyFromBytes rawKey of
         Nothing ->
             Io.println "error: key construction failed"
 

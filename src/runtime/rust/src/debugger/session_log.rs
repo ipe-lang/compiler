@@ -469,8 +469,8 @@ impl serde_json::ser::Formatter for ControlEscaping {
 }
 
 /// Classify a JSON decode failure: an early end is a truncation.
-fn json_refusal(err: &serde_json::Error) -> ReplayError {
-    if err.is_eof() {
+fn json_refusal(err: &crate::json_text::JsonTextError) -> ReplayError {
+    if matches!(err, crate::json_text::JsonTextError::Text(text) if text.is_eof()) {
         ReplayError::Truncated
     } else {
         ReplayError::Malformed
@@ -487,7 +487,7 @@ fn checked_header(bytes: &[u8], tags: Tags) -> Result<&str, ReplayError> {
         });
     }
     let text = core::str::from_utf8(bytes).map_err(|_| ReplayError::NotUtf8)?;
-    let header: WireHeader = serde_json::from_str(text).map_err(|e| json_refusal(&e))?;
+    let header: WireHeader = crate::json_text::from_str(text).map_err(|e| json_refusal(&e))?;
     if header.format != FORMAT {
         return Err(ReplayError::UnsupportedFormat(header.format));
     }
@@ -506,7 +506,7 @@ fn checked_header(bytes: &[u8], tags: Tags) -> Result<&str, ReplayError> {
 
 /// Decode the typed body of a log whose header already checked out.
 fn decode_body<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, ReplayError> {
-    serde_json::from_str(text).map_err(|e| json_refusal(&e))
+    crate::json_text::from_str(text).map_err(|e| json_refusal(&e))
 }
 
 /// Build a plan, refusing more messages than a recorder retains.

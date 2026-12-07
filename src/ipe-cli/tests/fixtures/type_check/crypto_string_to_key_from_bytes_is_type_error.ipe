@@ -1,0 +1,17 @@
+module Main exposing (main)
+
+import Ipe.Bytes as Bytes
+import Ipe.Crypto as Crypto
+import Ipe.Io as Io
+
+-- SECURITY: `Crypto.keyFromBytes` takes raw `Bytes`, never a `String`. A text
+-- string in the raw-bytes slot must be a compile error: the text path is
+-- `keyFromString`, which names its UTF-8 encoding.
+main : Task ()
+main =
+    case Crypto.keyFromBytes "abc" of
+        Just key ->
+            Io.println (Crypto.macToHex (Crypto.hmacSha256 key (Bytes.fromString "message")))
+
+        Nothing ->
+            Io.println "empty key rejected at the boundary"

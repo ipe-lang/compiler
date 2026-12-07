@@ -40,22 +40,6 @@ fn write_package(pkg: &Path, manifest: &str, main: &str) {
     std::fs::write(pkg.join("src").join("Main.ipe"), main).expect("write Main.ipe");
 }
 
-/// Write a native-FFI package: the `package.ipe` project manifest plus the legacy
-/// `ipe.toml` sidecar carrying the `[rust.dependencies]` / `[[rust.define.*]]`
-/// FFI vocabulary the binding-regeneration inspector reads (that vocabulary is
-/// not yet expressible in `package.ipe` — the outstanding ergonomic Rust-FFI
-/// work — so a native package keeps it in a sidecar).
-fn write_native_package(pkg: &Path, manifest: &str, sidecar: &str, main: &str) {
-    std::fs::write(pkg.join("package.ipe"), manifest).expect("write package.ipe");
-    std::fs::write(pkg.join("ipe.toml"), sidecar).expect("write ipe.toml sidecar");
-    std::fs::write(pkg.join("src").join("Main.ipe"), main).expect("write Main.ipe");
-}
-
-/// The `[rust.dependencies]` sidecar for the nonexistent-crate regen tests.
-const NONEXISTENT_NATIVE_SIDECAR: &str = "\
-[rust.dependencies]\n\
-ipe_does_not_exist_xyz_q9z = \"*\"\n";
-
 /// Run `ipe package audit <pkg>` with an isolated (empty) index directory unless
 /// `index` overrides it, returning `(success, stdout, stderr)`.
 fn run_audit(pkg: &Path, index: &Path) -> (bool, String, String) {
@@ -445,7 +429,7 @@ fn a_committed_ffi_cache_is_never_loaded_by_the_audit() {
     );
 }
 
-/// A native-bearing manifest with a nonexistent crate in `[rust.dependencies]`.
+/// A native-bearing manifest with a nonexistent crate in `rustDependencies`.
 /// Used to verify that regeneration failure maps to the typed
 /// `NativeBindingRegen` check, never leaks through as a capability or build error.
 const NONEXISTENT_NATIVE_MANIFEST: &str = "\
@@ -467,20 +451,15 @@ main =\n\
 \x20   Io.println \"native\"\n";
 
 #[test]
-fn native_package_regeneration_failure_is_a_typed_reject() {
-    // A package that declares `[rust.dependencies]` for a crate that does not
+fn package_ipe_only_unknown_crate_is_a_typed_reject() {
+    // A package whose `package.ipe` declares `rustDependencies` for a crate that does not
     // exist on crates.io. The audit gate must:
     //  (a) attempt sandboxed regeneration (same path as `ipe rust install`),
     //  (b) fail closed when the inspector errors,
     //  (c) name the `native FFI binding regeneration` check in the diagnostic,
     //  (d) never reach provenance / capability / Tier-2 checks.
     let pkg = temp_pkg("regen-fail");
-    write_native_package(
-        &pkg,
-        NONEXISTENT_NATIVE_MANIFEST,
-        NONEXISTENT_NATIVE_SIDECAR,
-        NONEXISTENT_NATIVE_MAIN,
-    );
+    write_package(&pkg, NONEXISTENT_NATIVE_MANIFEST, NONEXISTENT_NATIVE_MAIN);
     let index = empty_index("regen-fail");
 
     let (ok, stdout, stderr) = run_audit(&pkg, &index);
@@ -501,9 +480,36 @@ fn native_package_regeneration_failure_is_a_typed_reject() {
     );
 }
 
+/// The regeneration set is `package.ipe`'s: a `rust` table in a sibling
+/// `ipe.toml` is refused as a `NativeBindingRegen` reject before any crate is
+/// inspected, never read beside or instead of `rustDependencies`.
+#[test]
+fn regeneration_set_is_the_package_ipe_set() {
+    let pkg = temp_pkg("regen-set-sidecar");
+    write_package(&pkg, NONEXISTENT_NATIVE_MANIFEST, NONEXISTENT_NATIVE_MAIN);
+    std::fs::write(
+        pkg.join("ipe.toml"),
+        "[rust.dependencies]\nother_crate = \"*\"\n",
+    )
+    .expect("write sibling ipe.toml");
+    let index = empty_index("regen-set-sidecar");
+
+    let (ok, stdout, stderr) = run_audit(&pkg, &index);
+    assert!(
+        !ok,
+        "a sibling `rust` table must reject; stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("native FFI binding regeneration")
+            && stderr.contains("declares a `rust` table"),
+        "the reject names NativeBindingRegen and the sibling table; got:\n{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&pkg);
+}
+
 #[test]
 fn pure_package_skips_regeneration_and_certifies() {
-    // A pure Ipê package (no `[rust.dependencies]`) must skip the binding
+    // A pure Ipê package (no `rustDependencies`) must skip the binding
     // regeneration step entirely and pass all Tier-1 checks unchanged. This
     // guards against a regression where the regen gate fires for pure packages
     // and either adds latency or spuriously fails.
@@ -540,12 +546,7 @@ fn committed_bindings_are_ignored_for_native_packages() {
     // step first, the reject is `NativeBindingRegen`, NOT `provenance panic-scan`.
     // This proves the gate discards committed bindings before Tier-1 runs.
     let pkg = temp_pkg("committed-bindings");
-    write_native_package(
-        &pkg,
-        NONEXISTENT_NATIVE_MANIFEST,
-        NONEXISTENT_NATIVE_SIDECAR,
-        NONEXISTENT_NATIVE_MAIN,
-    );
+    write_package(&pkg, NONEXISTENT_NATIVE_MANIFEST, NONEXISTENT_NATIVE_MAIN);
     // Plant a committed `_bindings.rs` with a panic — what a hostile publisher
     // might submit to slip past the provenance scan if committed bindings were trusted.
     let cache = pkg.join(ipe_ffi::driver::FFI_CACHE_REL);
@@ -655,7 +656,7 @@ fn git_stdout(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// A native-bearing manifest whose `[rust.dependencies]` lists a nonexistent
+/// A native-bearing manifest whose `rustDependencies` lists a nonexistent
 /// crate, used in the symlink containment tests to trigger early-reject paths.
 const SYMLINK_NATIVE_MANIFEST: &str = "\
 module Package exposing (package)\n\n\n\
@@ -688,12 +689,7 @@ fn intermediate_symlink_in_cache_path_rejects_and_does_not_delete_out_of_tree() 
     std::fs::write(&sentinel, b"must survive").expect("write sentinel");
 
     let pkg = temp_pkg("intermediate-symlink");
-    write_native_package(
-        &pkg,
-        SYMLINK_NATIVE_MANIFEST,
-        NONEXISTENT_NATIVE_SIDECAR,
-        NONEXISTENT_NATIVE_MAIN,
-    );
+    write_package(&pkg, SYMLINK_NATIVE_MANIFEST, NONEXISTENT_NATIVE_MAIN);
 
     // Create the `.ipe/cache` directory and plant `.ipe/cache/ffi` as a
     // symlink pointing at the out-of-tree victim.
@@ -739,12 +735,7 @@ fn intermediate_symlink_in_cache_path_rejects_and_does_not_delete_out_of_tree() 
 #[test]
 fn leaf_symlink_in_cache_path_rejects() {
     let pkg = temp_pkg("leaf-symlink");
-    write_native_package(
-        &pkg,
-        SYMLINK_NATIVE_MANIFEST,
-        NONEXISTENT_NATIVE_SIDECAR,
-        NONEXISTENT_NATIVE_MAIN,
-    );
+    write_package(&pkg, SYMLINK_NATIVE_MANIFEST, NONEXISTENT_NATIVE_MAIN);
 
     // Plant `.ipe/cache/ffi/rust` as a symlink (leaf).
     let cache_ffi = pkg.join(".ipe").join("cache").join("ffi");
@@ -775,12 +766,7 @@ fn leaf_symlink_in_cache_path_rejects() {
 #[test]
 fn normal_cache_dir_is_deleted_before_regen() {
     let pkg = temp_pkg("normal-cache-delete");
-    write_native_package(
-        &pkg,
-        SYMLINK_NATIVE_MANIFEST,
-        NONEXISTENT_NATIVE_SIDECAR,
-        NONEXISTENT_NATIVE_MAIN,
-    );
+    write_package(&pkg, SYMLINK_NATIVE_MANIFEST, NONEXISTENT_NATIVE_MAIN);
 
     // Plant a real (no symlink) committed cache dir.
     let cache = pkg.join(".ipe").join("cache").join("ffi").join("rust");

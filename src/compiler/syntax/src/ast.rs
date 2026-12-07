@@ -14,6 +14,7 @@ use std::borrow::Cow;
 use ipe_diagnostics::{Diagnostic, Located, Span};
 use ipe_intern::Symbol;
 
+use crate::literal::IntLiteral;
 use crate::triple::{Segment, TripleStr, mapped_span};
 
 /// A doc-string attached to a top-level declaration.
@@ -287,8 +288,8 @@ pub enum Expr_ {
     /// imports give `Task`, so an alias can never retarget `do`. Only the
     /// parser builds it; no source text spells it.
     TaskAndThen,
-    /// An integer literal.
-    Int(i64),
+    /// An integer literal: its value and the radix it was spelled in.
+    Int(IntLiteral),
     /// A floating-point literal `1.5`, `3.0`, `1.5e3`, `2e-2`. The carried
     /// [`f64`] is the parsed value (the lexer resolves the lexeme), mirroring
     /// the reference compiler's `Src.Float`.
@@ -519,7 +520,7 @@ pub enum Pattern_ {
     /// An integer literal pattern `0`, `42`. Refutable. Int is an OPEN
     /// (infinite) type, so a `case` over int literals needs a wildcard / var
     /// catch-all to be exhaustive. Mirrors the reference compiler's `Src.PInt`.
-    PInt(i64),
+    PInt(IntLiteral),
     /// A boolean literal pattern `True` / `False`. Refutable in
     /// isolation, but a `True` + `False` pair is an exhaustive cover of `Bool`
     /// (a closed two-constructor type). Mirrors the reference compiler's `Src.PBool`.

@@ -524,6 +524,7 @@ pub const fn appearance_literal_args(k: KernelFn) -> &'static [(usize, LitKind)]
         | KernelFn::CharIsAlphaNum
         | KernelFn::CharIsHexDigit
         | KernelFn::CharIsOctDigit
+        | KernelFn::CharIsUnicodeDigit
         | KernelFn::ListMap
         | KernelFn::ListFilter
         | KernelFn::ListFoldl
@@ -723,6 +724,8 @@ pub const fn appearance_literal_args(k: KernelFn) -> &'static [(usize, LitKind)]
         | KernelFn::BytesToHex
         | KernelFn::BytesFromBase64
         | KernelFn::BytesToBase64
+        | KernelFn::BytesFromBase32
+        | KernelFn::BytesToBase32
         | KernelFn::BytesFromList
         | KernelFn::BytesToList
         | KernelFn::BytesGet

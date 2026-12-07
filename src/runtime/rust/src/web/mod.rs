@@ -6380,7 +6380,7 @@ mod handlers {
         FView: Send + Sync + 'static,
         FSubs: Send + Sync + 'static,
     {
-        let parsed: EventBody = match serde_json::from_slice(&body) {
+        let parsed: EventBody = match crate::json_text::from_slice(&body) {
             Ok(b) => b,
             Err(_) => return (StatusCode::BAD_REQUEST, "bad body").into_response(),
         };
@@ -6563,7 +6563,7 @@ mod handlers {
         // The body is the shared control wire's appearance patch — one wire
         // definition (`control::AppearancePatch`) for every dev-loop shape,
         // parsed once at the boundary into its typed form.
-        let parsed: crate::control::AppearancePatch = match serde_json::from_slice(&body) {
+        let parsed: crate::control::AppearancePatch = match crate::json_text::from_slice(&body) {
             Ok(b) => b,
             Err(_) => return (StatusCode::BAD_REQUEST, "bad body").into_response(),
         };
@@ -6633,14 +6633,15 @@ mod handlers {
             /// The edited transition's JSON — strict-decoded into a `Transition`.
             new_json: String,
         }
-        let parsed: HotTransitionBody = match serde_json::from_slice(&body) {
+        let parsed: HotTransitionBody = match crate::json_text::from_slice(&body) {
             Ok(b) => b,
             Err(_) => return (StatusCode::BAD_REQUEST, "bad body").into_response(),
         };
         // Parse, don't validate: the replacement must be a well-formed
         // `Transition` or the request is rejected. A registered transition can
         // therefore drive nothing but the bounded `apply_transition`.
-        let replacement: transition::Transition = match serde_json::from_str(&parsed.new_json) {
+        let replacement: transition::Transition = match crate::json_text::from_str(&parsed.new_json)
+        {
             Ok(t) => t,
             Err(_) => return (StatusCode::BAD_REQUEST, "bad transition").into_response(),
         };
@@ -6709,7 +6710,7 @@ mod handlers {
             /// The edited program's `Msg` set descriptor JSON — the candidate.
             candidate_json: String,
         }
-        let parsed: HotMsgBody = match serde_json::from_slice(&body) {
+        let parsed: HotMsgBody = match crate::json_text::from_slice(&body) {
             Ok(b) => b,
             Err(_) => return (StatusCode::BAD_REQUEST, "bad body").into_response(),
         };
@@ -6797,17 +6798,18 @@ mod handlers {
             /// `SubDescription`.
             new_json: String,
         }
-        let parsed: HotSubsBody = match serde_json::from_slice(&body) {
+        let parsed: HotSubsBody = match crate::json_text::from_slice(&body) {
             Ok(b) => b,
             Err(_) => return (StatusCode::BAD_REQUEST, "bad body").into_response(),
         };
         // Parse, don't validate: the replacement must be a well-formed
         // `SubDescription` or the request is rejected. A registered description can
         // therefore drive nothing but the bounded `sub_every_hot`.
-        let replacement: sub_desc::SubDescription = match serde_json::from_str(&parsed.new_json) {
-            Ok(d) => d,
-            Err(_) => return (StatusCode::BAD_REQUEST, "bad sub description").into_response(),
-        };
+        let replacement: sub_desc::SubDescription =
+            match crate::json_text::from_str(&parsed.new_json) {
+                Ok(d) => d,
+                Err(_) => return (StatusCode::BAD_REQUEST, "bad sub description").into_response(),
+            };
         sub_desc::register_dev_sub(&parsed.old_json, replacement);
         StatusCode::OK.into_response()
     }
@@ -6873,14 +6875,15 @@ mod handlers {
             /// The edited init datum's JSON — strict-decoded into an `InitDatum`.
             new_json: String,
         }
-        let parsed: HotInitBody = match serde_json::from_slice(&body) {
+        let parsed: HotInitBody = match crate::json_text::from_slice(&body) {
             Ok(b) => b,
             Err(_) => return (StatusCode::BAD_REQUEST, "bad body").into_response(),
         };
         // Parse, don't validate: the replacement must be a well-formed
         // `InitDatum` or the request is rejected. A registered datum can therefore
         // drive nothing but the bounded, fail-closed `apply_init`.
-        let replacement: init_datum::InitDatum = match serde_json::from_str(&parsed.new_json) {
+        let replacement: init_datum::InitDatum = match crate::json_text::from_str(&parsed.new_json)
+        {
             Ok(d) => d,
             Err(_) => return (StatusCode::BAD_REQUEST, "bad init datum").into_response(),
         };
@@ -6950,14 +6953,15 @@ mod handlers {
             /// The edited wiring's JSON — strict-decoded into a `CmdWiring`.
             new_json: String,
         }
-        let parsed: HotWiringBody = match serde_json::from_slice(&body) {
+        let parsed: HotWiringBody = match crate::json_text::from_slice(&body) {
             Ok(b) => b,
             Err(_) => return (StatusCode::BAD_REQUEST, "bad body").into_response(),
         };
         // Parse, don't validate: the replacement must be a well-formed `CmdWiring`
         // or the request is rejected. A registered wiring can drive nothing but the
         // bounded, fail-closed `select_cmd_hot`.
-        let replacement: cmd_wiring::CmdWiring = match serde_json::from_str(&parsed.new_json) {
+        let replacement: cmd_wiring::CmdWiring = match crate::json_text::from_str(&parsed.new_json)
+        {
             Ok(w) => w,
             Err(_) => return (StatusCode::BAD_REQUEST, "bad wiring").into_response(),
         };
@@ -7003,7 +7007,7 @@ mod handlers {
             _ => return StatusCode::FORBIDDEN.into_response(),
         }
         // Parse and bound-check the body.
-        let parsed: WatchStatusBody = match serde_json::from_slice(&body) {
+        let parsed: WatchStatusBody = match crate::json_text::from_slice(&body) {
             Ok(b) => b,
             Err(_) => return (StatusCode::BAD_REQUEST, "bad body").into_response(),
         };
@@ -7089,7 +7093,7 @@ mod handlers {
             #[serde(default)]
             payload: String,
         }
-        let parsed: PortBody = match serde_json::from_slice(&body) {
+        let parsed: PortBody = match crate::json_text::from_slice(&body) {
             Ok(b) => b,
             Err(_) => return (StatusCode::BAD_REQUEST, "bad body").into_response(),
         };
@@ -7204,6 +7208,39 @@ mod handlers {
         }
     }
 
+    /// A debugger request body read as JSON through the strict reader.
+    ///
+    /// # Errors
+    ///
+    /// 415 when the content type is not JSON; 400 when the body is not one
+    /// JSON value or an object in it names a key twice.
+    #[cfg(feature = "debugger")]
+    fn strict_json_body(
+        headers: &axum::http::HeaderMap,
+        body: &[u8],
+    ) -> Result<serde_json::Value, (axum::http::StatusCode, &'static str)> {
+        let is_json = headers
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .and_then(|mime| mime.trim().split_once('/'))
+            .is_some_and(|(kind, subtype)| {
+                kind.eq_ignore_ascii_case("application")
+                    && (subtype.eq_ignore_ascii_case("json")
+                        || subtype
+                            .rsplit_once('+')
+                            .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case("json")))
+            });
+        if !is_json {
+            return Err((
+                axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "expected a JSON body",
+            ));
+        }
+        crate::json_text::from_slice(body)
+            .map_err(|_| (axum::http::StatusCode::BAD_REQUEST, "bad body"))
+    }
+
     // ── POST /_ipe/debug/scrub ────────────────────────────────────────
     // Session-scoped time-travel scrub endpoint. Registered only when the
     // `debugger` feature is active. The CSRF middleware (wrapped around
@@ -7219,7 +7256,7 @@ mod handlers {
     pub(super) async fn scrub_handler<Model, Msg, FInit, FUpdate, FView, FSubs>(
         State(st): State<WebState<Model, Msg, FInit, FUpdate, FView, FSubs>>,
         headers: axum::http::HeaderMap,
-        axum::Json(body): axum::Json<serde_json::Value>,
+        body: axum::body::Bytes,
     ) -> axum::response::Response
     where
         Model: RetainedBytes + Clone + PartialEq + Send + 'static,
@@ -7230,6 +7267,10 @@ mod handlers {
         FSubs: Send + Sync + 'static,
     {
         use axum::response::IntoResponse;
+        let body = match strict_json_body(&headers, &body) {
+            Ok(body) => body,
+            Err(refused) => return refused.into_response(),
+        };
         let sid = match sid_from_cookie(&headers, st.mount.base()) {
             Some(s) => s,
             None => {
@@ -7539,7 +7580,7 @@ mod handlers {
     pub(super) async fn step_to_handler<Model, Msg, FInit, FUpdate, FView, FSubs>(
         State(st): State<WebState<Model, Msg, FInit, FUpdate, FView, FSubs>>,
         headers: axum::http::HeaderMap,
-        axum::Json(body): axum::Json<serde_json::Value>,
+        body: axum::body::Bytes,
     ) -> axum::response::Response
     where
         Model: RetainedBytes + Clone + PartialEq + Send + 'static,
@@ -7550,6 +7591,10 @@ mod handlers {
         FSubs: Send + Sync + 'static,
     {
         use axum::response::IntoResponse;
+        let body = match strict_json_body(&headers, &body) {
+            Ok(body) => body,
+            Err(refused) => return refused.into_response(),
+        };
         let sid = match sid_from_cookie(&headers, st.mount.base()) {
             Some(s) => s,
             None => {
@@ -15087,7 +15132,13 @@ mod emitted_router_behavior_tests {
 
             let bad_epoch = click_body(&plus, Some("not-an-epoch"), None);
             let bad_tab = click_body(&plus, Some(&first), Some(("NOT-A-TAB", 1)));
-            for event in [bad_epoch, bad_tab] {
+            // An object naming a key twice, at the top or inside an argument,
+            // has no one reading.
+            let good = click_body(&plus, Some(&first), None);
+            let repeated_top = good.replacen('{', r#"{"msg":"input","#, 1);
+            let repeated_arg = good.replacen(r#""args":[]"#, r#""args":[{"a":1,"a":2}]"#, 1);
+            assert_ne!(repeated_arg, good, "the fixture carries an empty `args`");
+            for event in [bad_epoch, bad_tab, repeated_top, repeated_arg] {
                 let (status, _, reply) =
                     post_event_full(make_router(store.clone()), &sid, &event).await;
                 assert_eq!(status, StatusCode::BAD_REQUEST, "{event}");
@@ -15539,9 +15590,86 @@ mod emitted_router_behavior_tests {
                 r#"{"index":-1}"#,
                 r#"{"newest":false}"#,
                 r#"{"index":0,"newest":true}"#,
+                // Read last-wins, this names one field and step 1.
+                r#"{"index":0,"index":1}"#,
             ] {
                 let (status, _) = post_scrub(&store, &sid, refused).await;
                 assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+            }
+        });
+    }
+
+    /// Each debugger body endpoint reads its body only under a JSON content
+    /// type, as axum's `Json` extractor does: no type, or a type that is not
+    /// `application/json` or an `application/*+json`, is `415` before the body
+    /// is read, and a JSON type with a key named twice is `400`.
+    #[cfg(feature = "debugger")]
+    #[test]
+    #[allow(clippy::expect_used)] // the requests are fixtures
+    fn a_debugger_body_needs_a_json_content_type() {
+        with_csrf_off(|| async {
+            let store = Arc::new(Store::new(Duration::from_secs(60)));
+            let (sid, _) = get(make_router(store.clone()), "/", None).await;
+            let cookie = format!(
+                "{}={sid}",
+                cookie_name_for(&crate::encoding::MountBase::root())
+            );
+            let post =
+                |endpoint: &'static str, content_type: Option<&'static str>, body: &'static str| {
+                    let mut request = Request::builder()
+                        .method("POST")
+                        .uri(endpoint)
+                        .header(header::COOKIE, cookie.clone());
+                    if let Some(content_type) = content_type {
+                        request = request.header(header::CONTENT_TYPE, content_type);
+                    }
+                    let router = make_router(store.clone());
+                    async move {
+                        router
+                            .oneshot(request.body(Body::from(body)).expect("build POST"))
+                            .await
+                            .expect("router responds")
+                            .status()
+                    }
+                };
+            for endpoint in ["/_ipe/debug/step-to", "/_ipe/debug/scrub"] {
+                // No step is retained yet, so a body that is read names a
+                // missing step.
+                for json in [
+                    "application/json",
+                    "Application/JSON; charset=utf-8",
+                    "application/vnd.ipe+json",
+                ] {
+                    assert_eq!(
+                        post(endpoint, Some(json), r#"{"index":0}"#).await,
+                        StatusCode::NOT_FOUND,
+                        "{endpoint} {json}"
+                    );
+                }
+                for refused in [
+                    None,
+                    Some("text/plain"),
+                    Some("application/jsonx"),
+                    Some("application/json+x"),
+                    Some("text/json"),
+                    Some(""),
+                ] {
+                    assert_eq!(
+                        post(endpoint, refused, r#"{"index":0}"#).await,
+                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                        "{endpoint} {refused:?}"
+                    );
+                }
+                assert_eq!(
+                    post(
+                        endpoint,
+                        Some("application/json"),
+                        r#"{"index":0,"index":0}"#
+                    )
+                    .await,
+                    StatusCode::BAD_REQUEST,
+                    "{endpoint}"
+                );
             }
         });
     }

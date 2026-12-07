@@ -25,7 +25,11 @@ declares non-blocking (`NON_BLOCKING_DISPOSITIONS`). A job the manifest does not
 unknown job is never assumed harmless.
 
 Absence is not a pass: no run, a missing gate job, an unreadable listing, an
-unexpected shape, a cancelled or stale nightly — each is a red.
+unexpected shape, a cancelled or stale nightly — each is a red. A gate job is
+missing when main's table and the table at the run's own commit both declare
+it (`job_errors`): a gate main gained after its newest nightly never existed at
+that run's commit, so its absence there is no red; the next nightly, within
+MAX_AGE_H, runs it. An unreadable table at the run's commit is a red.
 
 The producers judged are those main already has, read from main's own copy of
 this file at main's resolved commit (`main_producers`). Main's nightly ran
@@ -180,6 +184,7 @@ PRODUCERS: tuple[Producer, ...] = (
                 "asan-all",
                 "tsan",
                 "ruleset-drift",
+                "cache-budget",
                 "linux-arm64-tier2 (fifth platform — fail-closed refuse-to-certify proof)",
             }
         ),
@@ -218,7 +223,7 @@ PRODUCERS: tuple[Producer, ...] = (
                 "linux-static-arm64 (mimalloc)",
                 "windows-static (dlmalloc, MSVC +crt-static)",
                 "freebsd-cross (x86_64-unknown-freebsd, build-only)",
-                "static cache prune (one lock generation)",
+                "static cache prune (unreachable entries)",
             }
         ),
     ),
@@ -408,8 +413,16 @@ def jobs_of(pages: list[object], rid: int, attempt: int) -> list[dict]:
     return jobs
 
 
-def job_errors(jobs: list[dict], producer: Producer) -> list[str]:
-    """Return why `jobs` (one run's latest job results) do not prove `producer` green, or []."""
+def job_errors(jobs: list[dict], producer: Producer, ran: frozenset[str] | None = None) -> list[str]:
+    """Return why `jobs` (one run's latest job results) do not prove `producer` green, or [].
+
+    `ran` is the gate set the run's own commit declares (None: the run's
+    commit is the commit `producer` was read from). A gate job present is
+    always judged; a gate job absent is refused when that commit declared it
+    too. A gate the run's commit did not declare yet cannot have run there, so
+    its absence is the run predating the gate, not the gate failing; the next
+    nightly, at most `MAX_AGE_H` hours later, runs and judges it.
+    """
     errors: list[str] = []
     seen: set[str] = set()
     for job in jobs:
@@ -421,7 +434,8 @@ def job_errors(jobs: list[dict], producer: Producer) -> list[str]:
         allowed = ("success",) if name in producer.gates else ("success", "skipped")
         if status != "completed" or conclusion not in allowed:
             errors.append(f"job {name!r} is {status!r}/{conclusion!r}, not {'/'.join(allowed)}")
-    errors += [f"nightly-gate job {name!r} did not run" for name in sorted(producer.gates - seen)]
+    required = producer.gates if ran is None else producer.gates.intersection(ran)
+    errors += [f"nightly-gate job {name!r} did not run" for name in sorted(required - seen)]
     return errors
 
 
@@ -603,6 +617,13 @@ def _proof_errors(
         errors = on_main_errors(repo, run)
         if errors:
             return errors
+        # Main's table can be newer than the run's commit: a gate added since
+        # never ran there. The run's own table says which gates it ran; a
+        # table with no entry for this workflow declares none, so main's
+        # full gate set judges the run (None), never an empty one.
+        at_run = producers_at(repo, run["head_sha"], "the run commit")
+        ran = next((p.gates for p in at_run if p.workflow == producer.workflow), None)
+        return job_errors(_jobs(repo, run), producer, ran)
     return job_errors(_jobs(repo, run), producer)
 
 
@@ -700,7 +721,13 @@ def main_commit(repo: str) -> str:
 
 def main_producers(repo: str) -> tuple[Producer, ...]:
     """Return the `PRODUCERS` table of this file as main's resolved commit holds it."""
-    sha = main_commit(repo)
+    return producers_at(repo, main_commit(repo), MAIN)
+
+
+def producers_at(repo: str, sha: str, where: str) -> tuple[Producer, ...]:
+    """Return the `PRODUCERS` table of this file as commit `sha` (described as `where`) holds it."""
+    if not _SHA.fullmatch(sha):
+        raise NightlyError(f"{where} {sha!r} is not a 40-hex commit")
     doc = _gh_json(f"repos/{repo}/contents/{SELF_PATH}?ref={sha}")
     content = doc.get("content") if isinstance(doc, dict) else None
     if (
@@ -710,15 +737,15 @@ def main_producers(repo: str) -> tuple[Producer, ...]:
         or doc.get("encoding") != "base64"
         or not isinstance(content, str)
     ):
-        raise NightlyError(f"{SELF_PATH} at {MAIN} ({sha[:12]}) is not an inlined base64 file")
+        raise NightlyError(f"{SELF_PATH} at {where} ({sha[:12]}) is not an inlined base64 file")
     packed = "".join(content.split())
     if len(packed) > (MAX_SOURCE_BYTES + 2) // 3 * 4:
-        raise NightlyError(f"{SELF_PATH} at {MAIN} exceeds {MAX_SOURCE_BYTES} bytes")
+        raise NightlyError(f"{SELF_PATH} at {where} exceeds {MAX_SOURCE_BYTES} bytes")
     try:
         source = base64.b64decode(packed, validate=True).decode("utf-8")
     except (binascii.Error, UnicodeDecodeError) as exc:
-        raise NightlyError(f"{SELF_PATH} at {MAIN} ({sha[:12]}) is not base64 UTF-8: {exc}") from exc
-    return parse_producers(source)
+        raise NightlyError(f"{SELF_PATH} at {where} ({sha[:12]}) is not base64 UTF-8: {exc}") from exc
+    return parse_producers(source, where)
 
 
 _PRODUCER_FIELDS = ("workflow", "events", "recovery", "gates", "non_blocking")
@@ -815,7 +842,7 @@ def _binding_sites(module: ast.Module) -> int:
     return sites
 
 
-def parse_producers(source: str) -> tuple[Producer, ...]:
+def parse_producers(source: str, where: str = MAIN) -> tuple[Producer, ...]:
     """Read the one module-level `PRODUCERS` assignment of `source` as literals, never executing it.
 
     Any other shape (no table, two tables, a computed entry, a repeated
@@ -824,7 +851,7 @@ def parse_producers(source: str) -> tuple[Producer, ...]:
     try:
         module = ast.parse(source)
     except (SyntaxError, ValueError) as exc:
-        raise NightlyError(f"{SELF_PATH} at {MAIN} does not parse: {exc}") from exc
+        raise NightlyError(f"{SELF_PATH} at {where} does not parse: {exc}") from exc
     def binds(target: ast.expr) -> bool:
         return isinstance(target, ast.Name) and target.id == "PRODUCERS"
 
@@ -835,11 +862,11 @@ def parse_producers(source: str) -> tuple[Producer, ...]:
         or (isinstance(stmt, ast.Assign) and any(binds(t) for t in stmt.targets))
     ]
     if len(values) != 1 or not isinstance(values[0], ast.Tuple) or _binding_sites(module) != 1:
-        raise NightlyError(f"{SELF_PATH} at {MAIN} does not assign PRODUCERS one tuple literal")
+        raise NightlyError(f"{SELF_PATH} at {where} does not assign PRODUCERS one tuple literal")
     producers = tuple(_literal_producer(e) for e in values[0].elts)
     names = [p.workflow for p in producers]
     if len(set(names)) != len(names):
-        raise NightlyError(f"{SELF_PATH} at {MAIN} lists a producer twice")
+        raise NightlyError(f"{SELF_PATH} at {where} lists a producer twice")
     return producers
 
 

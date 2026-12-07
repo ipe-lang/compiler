@@ -131,7 +131,7 @@ fn a_pure_ipe_package_skips_tier2_while_tier1_still_gates() {
 fn a_native_bearing_package_with_no_probeable_entrypoint_fails_closed() {
     // A package binding a Rust dependency is native-bearing. The audit gate must
     // refuse to certify it — fail-closed — rather than admit it un-observed.
-    // The gate first regenerates FFI bindings from the pinned `[rust.dependencies]`
+    // The gate first regenerates FFI bindings from the pinned `package.ipe` `rustDependencies`
     // (sandboxed), then runs Tier-1 (including provenance), then Tier-2. The check
     // that fires depends on the generated bindings, the platform, and whether the
     // binding generator is reachable:
@@ -838,7 +838,7 @@ mod real_jail {
     //
     // The canaries above drive `reconcile_native` / `JailProbeRunner` directly.
     // This exercise drives the WHOLE `native_tier2` entry: a real
-    // `[rust.dependencies]` package with a genuine probeable binding is built to
+    // `package.ipe` `rustDependencies` package with a genuine probeable binding is built to
     // its emitted app crate, then `native_tier2` emits the Tier-2 probe crate,
     // builds it under the declared-scoped jail as the wrapper's child, and
     // reconciles it — asserting the single `Tier2Outcome::Certified`. It is the
@@ -982,7 +982,7 @@ mod real_jail {
         dir
     }
 
-    /// Set up a real `[rust.dependencies]` package that CALLS its binding, emit
+    /// Set up a real `package.ipe` `rustDependencies` package that CALLS its binding, emit
     /// its app crate under `base/out`, and repoint the bound-crate pin at the
     /// local fixture crate so an offline probe build resolves it, then
     /// provision its dependency universe. Returns the package root and the
@@ -1188,7 +1188,7 @@ mod real_jail {
     fn a_real_native_package_with_a_probeable_binding_certifies_end_to_end() {
         // A legitimate native package must be REACHABLY certifiable, not only
         // fail-closed-rejectable: drive the whole `native_tier2` entry over a real
-        // `[rust.dependencies]` package with a probeable binding and assert it
+        // `package.ipe` `rustDependencies` package with a probeable binding and assert it
         // reaches `Certified`.
         let Some(_tools) = e2e_tools() else { return };
         let base = non_tmp_base("certify");

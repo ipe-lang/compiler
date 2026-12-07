@@ -216,7 +216,7 @@ pub struct Module {
     /// neither a `Decimal.*`/`Money.*` kernel nor a `Db` surface drops the crate.
     pub uses_decimal: bool,
     /// `true` when the lowerer detected an `Ipe.Char` `General_Category` predicate
-    /// (`isAlpha`/`isDigit`/`isLower`/`isUpper`/`isAlphaNum`,
+    /// (`isAlpha`/`isUnicodeDigit`/`isLower`/`isUpper`/`isAlphaNum`,
     /// `KernelFn::is_char_category()`). The backend reads this to declare the
     /// `char_category.rs` module behind the `char-category` feature and add the
     /// `unicode-general-category` crate. A standalone leaf — no surface implies it.
@@ -2009,13 +2009,13 @@ impl IrType {
                 let mut ret = *ret;
                 loop {
                     match ret {
-                        Self::Fun(more, rest)
-                        | Self::SharedFun(more, rest)
-                        | Self::FnOnceChain(more, rest)
+                        Self::Fun(more, next_ret)
+                        | Self::SharedFun(more, next_ret)
+                        | Self::FnOnceChain(more, next_ret)
                             if !more.is_empty() =>
                         {
                             params.extend(more);
-                            ret = *rest;
+                            ret = *next_ret;
                         }
                         last => break Self::FnOnceChain(params, Box::new(last)),
                     }

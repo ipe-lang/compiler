@@ -320,6 +320,58 @@ fn parse_integer_out_of_range() {
     assert_rejected("parse_int_range", &src, "IPE-P0013");
 }
 
+/// A hex Int literal past `i64::MAX` is out of range, never a wrapped value.
+#[test]
+fn parse_hex_out_of_range() {
+    for (name, lit) in [
+        ("parse_hex_range_2p63", "0x8000000000000000"),
+        ("parse_hex_range_max_u64", "0xFFFFFFFFFFFFFFFF"),
+        ("parse_hex_range_binary_minus", "1 - 0x8000000000000000"),
+    ] {
+        let src = format!("{HEAD}main =\n    {lit}\n");
+        assert_rejected(name, &src, "IPE-P0013");
+    }
+}
+
+/// Every malformed hex literal is IPE-P0078: no digit, a glued name
+/// character, an uppercase marker, a seventeenth digit, a fraction.
+#[test]
+fn parse_hex_malformed() {
+    for (name, lit) in [
+        ("parse_hex_no_digits", "0x"),
+        ("parse_hex_not_digit", "0xFG"),
+        ("parse_hex_separator", "0xFF_FF"),
+        ("parse_hex_upper_marker", "0XFF"),
+        ("parse_hex_too_many", "0x00000000000000001"),
+        ("parse_hex_fraction", "0x1.5"),
+    ] {
+        let src = format!("{HEAD}main =\n    {lit}\n");
+        assert_rejected(name, &src, "IPE-P0078");
+    }
+}
+
+/// Each IPE-P0078 remedy compiles: the literal written the way the fix says.
+#[test]
+fn parse_hex_remedies_compile() {
+    for (name, lit) in [
+        ("parse_hex_remedy_digit", "0x0"),
+        ("parse_hex_remedy_lower", "0xFF"),
+        ("parse_hex_remedy_sixteen", "0x0000000000000001"),
+        ("parse_hex_remedy_max", "0x7FFFFFFFFFFFFFFF"),
+        ("parse_hex_remedy_min", "(-0x8000000000000000)"),
+        ("parse_hex_remedy_separator", "0xFFFF"),
+    ] {
+        let src = format!(
+            "{HEAD}import Ipe.Io as Io\nimport Ipe.String\nmain =\n    Io.println (String.fromInt {lit})\n"
+        );
+        assert_compiles(name, &src);
+    }
+    let fraction = format!(
+        "{HEAD}import Ipe.Io as Io\nimport Ipe.String\nmain =\n    Io.println (String.fromFloat 1.5)\n"
+    );
+    assert_compiles("parse_hex_remedy_fraction", &fraction);
+}
+
 /// An unterminated block comment (`{-` never closed).
 #[test]
 fn parse_unterminated_block_comment() {
@@ -4439,9 +4491,9 @@ fn case_with_todo_arm_still_requires_all_constructors() {
 
 /// The applicative record-codec builder seed — `object ctor` for a `Builder`
 /// wrapping a `{} -> Decoder ctor` factory — routes a curried constructor
-/// through a decoder field by a type variable. The generic accumulator emits a
-/// `Clone`-bounded carrier the boxed constructor cannot satisfy, so it must
-/// fail closed with IPE-L0107 (the sanctioned form is the direct
+/// through a decoder field by a type variable: a function entering a decoder
+/// anywhere but a saturated `succeed`, so it must fail closed with IPE-L0114
+/// (the sanctioned form is the direct
 /// `Decode.succeed ctor |> Pipeline.required …` pipeline, covered by the
 /// `lower_pipeline_curried_constructor_compiles` contrapositive below).
 #[test]
@@ -4467,15 +4519,15 @@ fn lower_codec_builder_seed_fn_through_type_var_gated() {
          personBuilder =\n    object mkPerson\n\
          main =\n    personBuilder\n"
     );
-    assert_rejected("lower_codec_builder_seed", &src, "IPE-L0107");
+    assert_rejected("lower_codec_builder_seed", &src, "IPE-L0114");
 }
 
 /// The full applicative builder chain — `object ctor |> field … |> field …`
 /// applying the curried constructor one argument at a time through the
 /// accumulator's decoder — requires nested-closure lowering of a curried
 /// constructor across a generic carrier frontier that is not implemented (the
-/// `and_map_curried_stays_gated` boundary). It must fail closed with IPE-L0107,
-/// never a silent accept that later `cargo`-fails (probed: bypassing the gate
+/// `and_map_curried_stays_gated` boundary). The constructor is a function in a
+/// decoder's payload, so it must fail closed with IPE-L0114, never a silent accept that later `cargo`-fails (probed: bypassing the gate
 /// emits a curry-arity `E0308` plus a `Box`/`Arc` decoder-payload frontier
 /// `E0308`).
 #[test]
@@ -4515,7 +4567,7 @@ fn lower_codec_builder_field_chain_gated() {
          \x20       |> field \"b\" .b intCodec\n\
          main =\n    acc\n"
     );
-    assert_rejected("lower_codec_builder_chain", &src, "IPE-L0107");
+    assert_rejected("lower_codec_builder_chain", &src, "IPE-L0114");
 }
 
 /// CONTRAPOSITIVE: the sanctioned record-codec decode form — a monomorphic

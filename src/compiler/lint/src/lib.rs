@@ -24,6 +24,7 @@ mod directive;
 mod finding;
 mod registry;
 mod render;
+mod resolved;
 mod rules;
 mod source_actions;
 
@@ -43,18 +44,25 @@ pub use directive::DirectiveError;
 pub use finding::{Finding, Fix, Severity};
 pub use registry::{Fixability, RULES, RuleInfo, is_known, lookup};
 pub use render::{LineRole, render_finding, render_finding_lines};
+pub use resolved::{Resolution, Resolved, ResolvedNames};
+pub use rules::prim_param;
 pub use rules::unused_imports::RULE as UNUSED_IMPORTS;
 pub use source_actions::{
     BlockEdit, FIX_ALL_MAX_ROUNDS, fix_all, fix_all_bounded, minimal_edit, organize_imports,
 };
 
-/// One module handed to the linter: its dotted path and its source text.
+/// One module handed to the linter: its path, its source, and its resolution.
+///
+/// The resolution is what the project resolver decided the module's names mean.
 #[derive(Clone, Debug)]
 pub struct SourceModule {
     /// Dotted module-path segments, e.g. `["Main"]`.
     pub module: Vec<String>,
     /// The module's full source text.
     pub source: String,
+    /// The project resolver's answers for [`SourceModule::source`]; a rule that
+    /// needs them is silent on [`Resolution::Unresolved`].
+    pub resolution: Resolution,
 }
 
 /// The outcome of a lint run: the surviving findings (config- and
@@ -104,12 +112,13 @@ pub fn run<P: CancelProbe>(
     // both borrow the same owned data. Modules that fail to parse are skipped
     // (the compiler surfaces parse errors; the linter reasons only over valid
     // code).
-    struct Parsed {
+    struct Parsed<'m> {
         module: Vec<String>,
         source: String,
         interner: Interner,
         ast: ipe_syntax::Module,
         suppressions: Suppressions,
+        resolution: &'m Resolution,
     }
 
     let mut parsed_modules: Vec<Parsed> = Vec::with_capacity(modules.len());
@@ -126,6 +135,7 @@ pub fn run<P: CancelProbe>(
             interner,
             ast,
             suppressions,
+            resolution: &m.resolution,
         });
     }
 
@@ -138,6 +148,7 @@ pub fn run<P: CancelProbe>(
             source: &pm.source,
             interner: &pm.interner,
             ast: &pm.ast,
+            resolution: pm.resolution,
         };
 
         // Emit one advisory finding per refused inline directive, so the user
@@ -176,6 +187,7 @@ pub fn run<P: CancelProbe>(
             source: &pm.source,
             interner: &pm.interner,
             ast: &pm.ast,
+            resolution: pm.resolution,
         })
         .collect();
     let ctx_refs: Vec<&rules::Ctx<'_>> = ctxs.iter().collect();
@@ -381,7 +393,15 @@ mod tests {
         SourceModule {
             module: vec!["Main".to_owned()],
             source: source.to_owned(),
+            resolution: Resolution::Unresolved,
         }
+    }
+
+    /// The span of the `nth` whole-name occurrence (from zero) of `needle` in
+    /// `text`; a row naming an occurrence the text lacks fails the test.
+    fn span_of(text: &str, needle: &str, nth: usize) -> ipe_diagnostics::Span {
+        crate::resolved::word_span(text, needle, nth)
+            .expect("every fixture row names a whole-name occurrence of its text")
     }
 
     // ── zero_based_line line-ending tests ────────────────────────────────────
@@ -791,13 +811,13 @@ mod tests {
     /// below and every finding it yields is advisory.
     #[test]
     fn not_fixable_rules_never_carry_a_fix() {
-        let main = SourceModule {
-            module: vec!["Main".to_owned()],
-            source: "module Main exposing (listen, render, encode, pack, raw)\n\
+        let source = "module Main exposing (listen, render, encode, pack, raw)\n\
+                     \n\
+                     import Ipe.Net as Net\n\
                      \n\
                      listen : Int -> String\n\
                      listen port =\n\
-                     \x20   \"ok\"\n\
+                     \x20   Net.fromInt port\n\
                      \n\
                      render : Bool -> Bool -> String\n\
                      render a b =\n\
@@ -813,8 +833,26 @@ mod tests {
                      \n\
                      raw : String -> String\n\
                      raw data =\n\
-                     \x20   \"ok\"\n"
-                .to_owned(),
+                     \x20   \"ok\"\n";
+        let binder = span_of(source, "port", 0);
+        let names = ResolvedNames::from_rows(
+            source,
+            [
+                (
+                    span_of(source, "Net.fromInt", 0),
+                    Resolved::Decl {
+                        module: vec!["Ipe".to_owned(), "Net".to_owned()],
+                        name: "fromInt".to_owned(),
+                    },
+                ),
+                (binder, Resolved::Local { binder }),
+                (span_of(source, "port", 1), Resolved::Local { binder }),
+            ],
+        );
+        let main = SourceModule {
+            module: vec!["Main".to_owned()],
+            source: source.to_owned(),
+            resolution: Resolution::Resolved(names),
         };
         let mut modules = Vec::from(cross_linted_modules());
         modules.push(main);
@@ -900,33 +938,6 @@ mod tests {
                 .get(["Main".to_owned()].as_slice())
                 .map(String::as_str),
             Some("module Main exposing (x)\n\nx : Int\nx =\n    (1)\n")
-        );
-    }
-
-    /// A bare-`String` param NAMED `src` must NOT be flagged by `prim-param`.
-    /// `src` is overloaded — here it is parser source text (`Parser.run`'s
-    /// shape), not a media source. Steering it to a `MediaTarget` would be a
-    /// false positive, exactly what this conservative rule refuses. Pinning this
-    /// refusal keeps a future `src` name-hint from silently misfiring on
-    /// legitimate source-text APIs. (The media-`src` boundary is closed in the
-    /// type surface: `Html.Attributes.src` / `Ui.image` take a `MediaTarget`.)
-    #[test]
-    fn prim_param_does_not_flag_source_text_src() {
-        let src = "module Main exposing (run)\n\
-                   \n\
-                   run : String -> String\n\
-                   run src =\n\
-                   \x20   src\n";
-        let Ok(report) = run(&[module(src)], &LintConfig::default(), &crate::NeverCancel);
-        assert!(
-            !report.findings.iter().any(|f| f.rule == "prim-param"),
-            "a source-text `src : String` param must not be mis-steered to a media \
-             carrier, got: {:?}",
-            report
-                .findings
-                .iter()
-                .filter(|f| f.rule == "prim-param")
-                .collect::<Vec<_>>()
         );
     }
 
@@ -1278,6 +1289,7 @@ mod tests {
             SourceModule {
                 module: vec![name.to_owned()],
                 source: source.to_owned(),
+                resolution: Resolution::Unresolved,
             }
         }
         let m_a = named_module(
@@ -1331,6 +1343,7 @@ mod tests {
             SourceModule {
                 module: vec![name.to_owned()],
                 source: source.to_owned(),
+                resolution: Resolution::Unresolved,
             }
         }
         let m_a = named_module(
@@ -1361,208 +1374,6 @@ mod tests {
             "one wrap module is insufficient to set a convention; cross rule must not fire, \
              got {:?}",
             report.findings
-        );
-    }
-
-    // ── prim-param new domains tests ──────────────────────────────────────────
-
-    /// A bare `String` param named `email` must be flagged by `prim-param`
-    /// (maps to the `EmailAddress` newtype).
-    #[test]
-    fn prim_param_flags_email_param() {
-        let src = concat!(
-            "module Main exposing (send)\n\n",
-            "send : String -> String\n",
-            "send email =\n",
-            "    email\n",
-        );
-        let Ok(report) = run(&[module(src)], &LintConfig::default(), &crate::NeverCancel);
-        assert!(
-            report.findings.iter().any(|f| f.rule == "prim-param"),
-            "bare `email : String` param must be flagged, got {:?}",
-            report.findings
-        );
-    }
-
-    /// A bare `String` param named `filepath` must be flagged by `prim-param`
-    /// (maps to the `Path` newtype).
-    #[test]
-    fn prim_param_flags_filepath_param() {
-        let src = concat!(
-            "module Main exposing (read)\n\n",
-            "read : String -> String\n",
-            "read filepath =\n",
-            "    filepath\n",
-        );
-        let Ok(report) = run(&[module(src)], &LintConfig::default(), &crate::NeverCancel);
-        assert!(
-            report.findings.iter().any(|f| f.rule == "prim-param"),
-            "bare `filepath : String` param must be flagged, got {:?}",
-            report.findings
-        );
-    }
-
-    /// A bare `Int` param named `timeout` must be flagged by `prim-param`
-    /// (maps to the `Duration` newtype).
-    #[test]
-    fn prim_param_flags_timeout_param() {
-        let src = concat!(
-            "module Main exposing (wait)\n\n",
-            "wait : Int -> String\n",
-            "wait timeout =\n",
-            "    \"ok\"\n",
-        );
-        let Ok(report) = run(&[module(src)], &LintConfig::default(), &crate::NeverCancel);
-        assert!(
-            report.findings.iter().any(|f| f.rule == "prim-param"),
-            "bare `timeout : Int` param must be flagged, got {:?}",
-            report.findings
-        );
-    }
-
-    /// A bare `String` param named `payload` must be flagged by `prim-param`
-    /// (maps to the `Bytes` newtype via the payload name-hint).
-    #[test]
-    fn prim_param_flags_payload_param() {
-        let src = concat!(
-            "module Main exposing (dispatch)\n\n",
-            "dispatch : String -> String\n",
-            "dispatch payload =\n",
-            "    payload\n",
-        );
-        let Ok(report) = run(&[module(src)], &LintConfig::default(), &crate::NeverCancel);
-        assert!(
-            report.findings.iter().any(|f| f.rule == "prim-param"),
-            "bare `payload : String` param must be flagged, got {:?}",
-            report.findings
-        );
-    }
-
-    // ── prim-param token-boundary matching ────────────────────────────────────
-    // A `name_hint` matches a WHOLE tokenized segment, never a raw substring, so
-    // short hints (`ttl`, `email`, `port`) no longer collide inside longer names.
-
-    /// Build a single-param module whose exported binding takes `ty` named `pname`.
-    fn prim_param_module(pname: &str, ty: &str) -> String {
-        format!(
-            "module Main exposing (f)\n\n\
-             f : {ty} -> String\n\
-             f {pname} =\n\
-             \x20   \"ok\"\n"
-        )
-    }
-
-    fn flags_prim_param(pname: &str, ty: &str) -> bool {
-        let src = prim_param_module(pname, ty);
-        let Ok(report) = run(&[module(&src)], &LintConfig::default(), &crate::NeverCancel);
-        report.findings.iter().any(|f| f.rule == "prim-param")
-    }
-
-    /// `ttl ⊂ throttle` must NOT fire — `throttle` tokenizes to [`throttle`].
-    #[test]
-    fn prim_param_does_not_flag_throttle() {
-        assert!(
-            !flags_prim_param("throttle", "Int"),
-            "`throttle : Int` must not be flagged (ttl is a substring, not a token)"
-        );
-    }
-
-    /// `ttl ⊂ settling` must NOT fire — `settling` tokenizes to [`settling`].
-    #[test]
-    fn prim_param_does_not_flag_settling() {
-        assert!(
-            !flags_prim_param("settling", "Int"),
-            "`settling : Int` must not be flagged (ttl is a substring, not a token)"
-        );
-    }
-
-    /// `email ⊂ emailBody` must NOT fire — `emailBody` → [`email`, `body`] and
-    /// there is no `body : String` domain, so no whole-token hint matches.
-    #[test]
-    fn prim_param_does_not_flag_email_body() {
-        // `emailBody` → [`email`, `body`]; the head noun is `body`, not `email` —
-        // the value is the body OF an email, not an email address. Matching the
-        // head (not any token) is what distinguishes it from `userEmail`.
-        assert!(
-            !flags_prim_param("emailBody", "String"),
-            "`emailBody : String` must not be flagged; its head noun is `body`, not `email`"
-        );
-    }
-
-    /// A compound whose hint is only a MODIFIER, not the head, is not flagged:
-    /// `pathSegment` → head `segment` — a segment is not a full path.
-    #[test]
-    fn prim_param_does_not_flag_path_segment() {
-        assert!(
-            !flags_prim_param("pathSegment", "String"),
-            "`pathSegment : String` must not be flagged; head noun is `segment`, not `path`"
-        );
-    }
-
-    /// camelCase: `httpTimeout` → [`http`, `timeout`] matches the `timeout` hint.
-    #[test]
-    fn prim_param_flags_http_timeout_camel() {
-        assert!(
-            flags_prim_param("httpTimeout", "Int"),
-            "`httpTimeout : Int` must be flagged (timeout token)"
-        );
-    }
-
-    /// Acronym run inside a (lowercase-first, so valid) param name:
-    /// `myHTTPTimeout` → [`my`, `http`, `timeout`] — the fused acronym splits
-    /// before the word that follows it, so `timeout` is still the head noun. A
-    /// leading acronym (`HTTPTimeout`) can't occur: params are lowercase-first.
-    #[test]
-    fn prim_param_flags_acronym_run_head() {
-        assert!(
-            flags_prim_param("myHTTPTimeout", "Int"),
-            "`myHTTPTimeout : Int` must be flagged (acronym run splits to head `timeout`)"
-        );
-    }
-
-    /// camelCase: `readTtl` → [`read`, `ttl`] matches the re-enabled `ttl` hint.
-    #[test]
-    fn prim_param_flags_read_ttl_camel() {
-        assert!(
-            flags_prim_param("readTtl", "Int"),
-            "`readTtl : Int` must be flagged (ttl token, short hint re-enabled)"
-        );
-    }
-
-    /// `snake_case`: `read_ttl` → [`read`, `ttl`] matches the `ttl` hint.
-    #[test]
-    fn prim_param_flags_read_ttl_snake() {
-        assert!(
-            flags_prim_param("read_ttl", "Int"),
-            "`read_ttl : Int` must be flagged (ttl token, snake_case)"
-        );
-    }
-
-    /// camelCase: `userEmail` → [`user`, `email`] matches the `email` hint.
-    #[test]
-    fn prim_param_flags_user_email_camel() {
-        assert!(
-            flags_prim_param("userEmail", "String"),
-            "`userEmail : String` must be flagged (email token)"
-        );
-    }
-
-    /// Trailing-digit boundary: `timeout2` → [`timeout`, `2`] still matches
-    /// `timeout` (the digit boundary splits the token but keeps the word whole).
-    #[test]
-    fn prim_param_flags_timeout_trailing_digit() {
-        assert!(
-            flags_prim_param("timeout2", "Int"),
-            "`timeout2 : Int` must be flagged (timeout token before digit boundary)"
-        );
-    }
-
-    /// `snake_case` with a trailing digit: `http_timeout_2` → [`http`,`timeout`,`2`].
-    #[test]
-    fn prim_param_flags_snake_trailing_digit() {
-        assert!(
-            flags_prim_param("http_timeout_2", "Int"),
-            "`http_timeout_2 : Int` must be flagged (timeout token, snake + digit)"
         );
     }
 
@@ -1654,6 +1465,7 @@ mod tests {
         let named = |name: &str| SourceModule {
             module: vec![name.to_owned()],
             source: format!("module {name} exposing (x)\n\nimport Unused\n\nx : Int\nx = 1\n"),
+            resolution: Resolution::Unresolved,
         };
         [named("Alpha"), named("Beta")]
     }
@@ -1668,6 +1480,7 @@ mod tests {
             module: vec!["Main".to_owned()],
             source: "module Main exposing (x)\n\n-- ipe-lint: allow not-a-rule\nx : Int\nx = 1\n"
                 .to_owned(),
+            resolution: Resolution::Unresolved,
         }];
         let Ok(report) = run(&modules, &LintConfig::default(), &NeverCancel);
         assert!(
@@ -1729,6 +1542,7 @@ mod tests {
                 "module {name} exposing ({binding})\n\n\
                  {binding} : {ty} -> String\n{binding} payload =\n    \"ok\"\n"
             ),
+            resolution: Resolution::Unresolved,
         };
         [
             named("Api", "send", "Bytes"),

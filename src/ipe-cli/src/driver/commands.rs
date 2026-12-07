@@ -4818,6 +4818,48 @@ pub fn module_missing(root: &ProjectRoot, dir: SourceDir, module: &[String]) -> 
     }
 }
 
+/// A compiler database holding every module of one snapshot, each under its origin.
+pub struct SnapshotRoot {
+    /// The database the root lives in.
+    pub db: ipe_db::IpeDatabase,
+    /// The root naming every module of the snapshot.
+    pub source_root: ipe_db::SourceRoot,
+    /// Each module's path and text, as the root was built from.
+    pub sources: BTreeMap<Vec<String>, (PathBuf, String)>,
+}
+
+/// The compiler root over `modules`, each keeping the origin the snapshot gave it.
+///
+/// A stdlib module is the embedded stdlib and an FFI interface module is an
+/// FFI interface; every other module is the project's own.
+pub fn snapshot_root(modules: &BTreeMap<ModulePath, SnapshotModule>) -> SnapshotRoot {
+    let mut sources = BTreeMap::new();
+    let mut stdlib = std::collections::BTreeSet::new();
+    let mut ffi_injected = std::collections::BTreeSet::new();
+    for (module, held) in modules {
+        match held.origin() {
+            SourceOrigin::Own(_) => {}
+            SourceOrigin::Stdlib => {
+                stdlib.insert(module.clone());
+            }
+            SourceOrigin::FfiInterface => {
+                ffi_injected.insert(module.clone());
+            }
+        }
+        sources.insert(
+            module.clone(),
+            (held.path().to_path_buf(), held.text().to_owned()),
+        );
+    }
+    let db = ipe_db::IpeDatabase::new();
+    let source_root = create_source_root(&db, &sources, &stdlib, &ffi_injected);
+    SnapshotRoot {
+        db,
+        source_root,
+        sources,
+    }
+}
+
 /// The source graph of `entry` over `modules`, each keeping the origin the snapshot gave it.
 ///
 /// The entry must be a module of the project's own `dir`: a stdlib or FFI
@@ -4839,26 +4881,11 @@ pub fn graph_over(
         return Err(module_missing(root, dir, entry));
     };
     let entry_path = held_entry.path().to_path_buf();
-    let mut sources = BTreeMap::new();
-    let mut stdlib = std::collections::BTreeSet::new();
-    let mut ffi_injected = std::collections::BTreeSet::new();
-    for (module, held) in modules {
-        match held.origin() {
-            SourceOrigin::Own(_) => {}
-            SourceOrigin::Stdlib => {
-                stdlib.insert(module.clone());
-            }
-            SourceOrigin::FfiInterface => {
-                ffi_injected.insert(module.clone());
-            }
-        }
-        sources.insert(
-            module.clone(),
-            (held.path().to_path_buf(), held.text().to_owned()),
-        );
-    }
-    let db = ipe_db::IpeDatabase::new();
-    let source_root = create_source_root(&db, &sources, &stdlib, &ffi_injected);
+    let SnapshotRoot {
+        db,
+        source_root,
+        sources,
+    } = snapshot_root(modules);
     let Some(entry_file) = source_root.files(&db).get(entry).copied() else {
         return Err(module_missing(root, dir, entry));
     };
@@ -6372,7 +6399,7 @@ mod parsed_manifest_tests {
         std::fs::create_dir_all(project.join("src")).expect("project src/");
         std::fs::write(
             project.join("package.ipe"),
-            "module Package exposing (package)\n\npackage =\n    { name = \"app\" }\n",
+            "module Package exposing (package)\n\npackage =\n    { name = \"app\", wrapper = Wrapper { path = \"wrappers/engine\", expose = [ \"shift\" ] } }\n",
         )
         .expect("package.ipe");
         std::fs::write(

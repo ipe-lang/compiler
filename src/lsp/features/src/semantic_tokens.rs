@@ -252,7 +252,7 @@ mod tests {
     use ipe_db::{IpeDatabase, ModuleOrigin, SourceFile};
     use lsp_types::{Position, Range};
 
-    use super::{legend, semantic_tokens_full, semantic_tokens_range};
+    use super::{TT_NUMBER, legend, semantic_tokens_full, semantic_tokens_range};
     use crate::offset::PositionEncoding;
 
     fn file(db: &IpeDatabase, path: &[&str], text: &str) -> SourceFile {
@@ -278,6 +278,22 @@ mod tests {
     #[test]
     fn legend_has_ten_token_types() {
         assert_eq!(legend().token_types.len(), 10);
+    }
+
+    /// A hex literal is one number token spanning its whole spelling.
+    #[test]
+    fn hex_literal_is_one_number_token() {
+        let db = IpeDatabase::new();
+        let src = "module Main exposing (main)\n\nmain : Int\nmain =\n    0x0663\n";
+        let f = file(&db, &["Main"], src);
+        let tokens = tokens_of(semantic_tokens_full(&db, f, PositionEncoding::Utf16));
+        let numbers: Vec<u32> = tokens
+            .data
+            .iter()
+            .filter(|t| t.token_type == TT_NUMBER)
+            .map(|t| t.length)
+            .collect();
+        assert_eq!(numbers, vec![6], "`0x0663` is one 6-wide number token");
     }
 
     #[test]

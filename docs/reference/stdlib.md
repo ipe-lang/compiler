@@ -1014,6 +1014,8 @@ Ipe.Bytes — raw byte buffers for binary data.
 | `toHex` | Hex-encode a byte buffer (lowercase output, two hex digits per byte). |
 | `fromBase64` | Standard (RFC 4648) base-64 decode. |
 | `toBase64` | Standard (RFC 4648) base-64 encode. |
+| `fromBase32` | Strict RFC 4648 base-32 decode — the encoding of `otpauth://` secrets. |
+| `toBase32` | RFC 4648 base-32 encode: upper-case and unpadded. |
 | `fromList` | Build a buffer from a list of byte values, in order. |
 | `toList` | Every byte of the buffer as an `Int` in `0..255`, in order. |
 | `get` | `get i bytes` — the byte at the 0-based index `i`, as an `Int` in `0..255`. |
@@ -1052,13 +1054,14 @@ Ipe.Char — single-character helpers.
 
 | Export | Summary |
 |--------|----------|
-| `isAlpha` | `isAlpha c` — `True` when `c` is a Unicode letter. |
+| `isAlpha` | `isAlpha c` — `True` when `c` is a Unicode letter (General Category `L*`). |
 | `isDigit` | `isDigit c` — `True` when `c` is an ASCII decimal digit (`0`–`9`). |
-| `isLower` | `isLower c` — `True` when `c` is a Unicode lowercase letter. |
-| `isUpper` | `isUpper c` — `True` when `c` is a Unicode uppercase letter. |
-| `isAlphaNum` | `isAlphaNum c` — `True` when `c` is a Unicode letter or an ASCII digit. |
+| `isLower` | `isLower c` — `True` when `c` is a Unicode lowercase letter (General Category `Ll`). |
+| `isUpper` | `isUpper c` — `True` when `c` is a Unicode uppercase letter (General Category `Lu`). |
+| `isAlphaNum` | `isAlphaNum c` — `True` when `c` is a Unicode letter (General Category `L*`) or an ASCII digit. |
 | `isHexDigit` | `isHexDigit c` — `True` when `c` is an ASCII hexadecimal digit. |
 | `isOctDigit` | `isOctDigit c` — `True` when `c` is an ASCII octal digit (`0`–`7`). |
+| `isUnicodeDigit` | `isUnicodeDigit c` — `True` when `c` is a Unicode decimal digit (General Category `Nd`). |
 | `toLower` | `toLower c` — the lowercase version of `c`, as a `String`. |
 | `toUpper` | `toUpper c` — the uppercase version of `c`, as a `String`. |
 | `toCode` | `toCode c` — the Unicode code point of `c` as an `Int`. |
@@ -1259,8 +1262,8 @@ Ipe.Crypto — cryptographic primitives.
 | `digestToHex` | The output of a digest rendered as lowercase hex. |
 | `Key` | An opaque cryptographic key.  Construct only via `keyFromString` |
 | `Mac` | An opaque message authentication code (HMAC output).  Inspect via |
-| `keyFromString` | Wrap a string as a `Key`: the string's bytes are the key material as |
-| `keyFromBytes` | Parse raw bytes (as Ipe `String`/`Bytes`) into a `Key`. |
+| `keyFromString` | Wrap a string as a `Key`: the string's UTF-8 bytes are the key material |
+| `keyFromBytes` | Wrap raw bytes as a `Key`, any byte values.  Returns `Nothing` when |
 | `macToHex` | Render a `Mac` as a lowercase hex string for storage or display. |
 | `macFromHex` | Parse a stored hex tag back into a `Mac`: exactly 64 hex digits (an |
 | `hmacSha256` | `hmacSha256 key message` — HMAC-SHA-256.  Returns a typed `Mac`. |
@@ -2596,11 +2599,11 @@ Ipe.Palette — colour shades and spacing values.
 
 [Full reference](stdlib/Path.md)
 
-Ipe.Path — typed, validated filesystem paths.
+Ipe.Path — typed, lexically sealed filesystem paths.
 
 | Export | Summary |
 |--------|----------|
-| `fromString` | `fromString raw` — the parse-don't-validate seal: the only `Path` |
+| `fromString` | `fromString raw` — the lexical seal: the only `Path` constructor. |
 | `toString` | `toString path` — recover the cleaned path string. |
 | `base` | `base path` — the final path component. |
 | `dir` | `dir path` — everything but the final component. |

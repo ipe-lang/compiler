@@ -225,7 +225,7 @@ fn parse_attrs(raw: &str) -> HashMap<String, String> {
     if raw.len() > ATTRS_MAX_BYTES {
         return HashMap::new();
     }
-    serde_json::from_str(raw).unwrap_or_default()
+    crate::json_text::from_str(raw).unwrap_or_default()
 }
 
 /// Build the `LogEntry`-shaped JSON array applying query/session filters.
@@ -981,6 +981,17 @@ where
 /// The most connections one console read of the spill holds.
 const SPILL_READ_MAX_CONNECTIONS: u32 = 4;
 
+/// The most spill-open refusals the runtime log carries per process: every
+/// console read reopens the spill, so a missing file would otherwise log once
+/// per request.
+const SPILL_OPEN_REPORT_LIMIT: usize = 8;
+
+/// The process's spill-open refusal budget.
+static SPILL_OPEN_REPORTS: crate::db::LineBudget = crate::db::LineBudget::new(
+    SPILL_OPEN_REPORT_LIMIT,
+    "further refusals to open the telemetry spill are not reported",
+);
+
 /// Open the telemetry spill for reading. `None` (never an error) when the path is
 /// empty or the file can't be opened — callers map that to an empty result so a
 /// fresh/absent DB renders as "no telemetry yet" — a graceful empty result.
@@ -1008,8 +1019,10 @@ async fn open_spill(db_path: &str) -> Option<SqlitePool> {
     match opened {
         Ok(pool) => Some(pool),
         Err(e) => {
-            let shown = crate::error::shown_path(db_path);
-            crate::system::emit_runtime_log("hub", &format!("open_spill {shown}: {e}"));
+            SPILL_OPEN_REPORTS.emit(
+                "hub",
+                crate::db::PathRefusal::new("open_spill", db_path, &e).line(),
+            );
             None
         }
     }
@@ -1077,6 +1090,19 @@ mod tests {
     }
 
     const SENTINEL: &str = "SENTINEL-row-value";
+
+    /// An `attrs` blob naming a key twice has no one reading, so it reads as
+    /// no attributes rather than the last value.
+    #[test]
+    fn attrs_naming_a_key_twice_read_as_none() {
+        assert_eq!(
+            parse_attrs(r#"{"role":"user"}"#)
+                .get("role")
+                .map(String::as_str),
+            Some("user")
+        );
+        assert!(parse_attrs(r#"{"role":"user","role":"admin"}"#).is_empty());
+    }
 
     #[test]
     fn a_refused_row_value_is_not_echoed() {

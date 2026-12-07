@@ -2466,6 +2466,7 @@ pub enum StdlibKernel {
     CharIsAlphaNum,
     CharIsHexDigit,
     CharIsOctDigit,
+    CharIsUnicodeDigit,
     // ── List ────────────────────────────────────────────────────────────────
     ListMap,
     ListFilter,
@@ -2748,6 +2749,8 @@ pub enum StdlibKernel {
     BytesToHex,
     BytesFromBase64,
     BytesToBase64,
+    BytesFromBase32,
+    BytesToBase32,
     BytesAppend,
     BytesFromList,
     BytesToList,
@@ -4990,6 +4993,14 @@ impl StdlibKernel {
             Self::CharIsAlphaNum => d("Char", "isAlphaNum", 1, Pure, "char_is_alpha_num", IpeOrder),
             Self::CharIsHexDigit => d("Char", "isHexDigit", 1, Pure, "char_is_hex_digit", IpeOrder),
             Self::CharIsOctDigit => d("Char", "isOctDigit", 1, Pure, "char_is_oct_digit", IpeOrder),
+            Self::CharIsUnicodeDigit => d(
+                "Char",
+                "isUnicodeDigit",
+                1,
+                Pure,
+                "char_is_unicode_digit",
+                IpeOrder,
+            ),
             // ── List ────────────────────────────────────────────────────────
             Self::ListMap => d("List", "map", 2, Pure, "list_map_consume", IpeOrder),
             Self::ListFilter => d("List", "filter", 2, Pure, "list_filter", IpeOrder),
@@ -5447,6 +5458,15 @@ impl StdlibKernel {
                 IpeOrder,
             ),
             Self::BytesToBase64 => d("Bytes", "toBase64", 1, Pure, "bytes_to_base64", IpeOrder),
+            Self::BytesFromBase32 => d(
+                "Bytes",
+                "fromBase32",
+                1,
+                Pure,
+                "bytes_from_base32",
+                IpeOrder,
+            ),
+            Self::BytesToBase32 => d("Bytes", "toBase32", 1, Pure, "bytes_to_base32", IpeOrder),
             Self::BytesFromList => d("Bytes", "fromList", 1, Pure, "bytes_from_list", IpeOrder),
             Self::BytesToList => d("Bytes", "toList", 1, Pure, "bytes_to_list", IpeOrder),
             Self::BytesGet => d("Bytes", "get", 2, Pure, "bytes_get", IpeOrder),
@@ -8569,6 +8589,7 @@ impl StdlibKernel {
         Self::CharIsAlphaNum,
         Self::CharIsHexDigit,
         Self::CharIsOctDigit,
+        Self::CharIsUnicodeDigit,
         // List
         Self::ListMap,
         Self::ListFilter,
@@ -8779,6 +8800,8 @@ impl StdlibKernel {
         Self::BytesToHex,
         Self::BytesFromBase64,
         Self::BytesToBase64,
+        Self::BytesFromBase32,
+        Self::BytesToBase32,
         Self::BytesAppend,
         Self::BytesFromList,
         Self::BytesToList,
@@ -10328,7 +10351,7 @@ impl StdlibKernel {
         // toString : Bytes -> Maybe String
         const MAYBE_STRING: TyShape = TyShape::Con(BuiltinTag::Maybe, &[STRING]);
         const BYTES_TO_MAYBE_STRING: TyShape = TyShape::Fun(&BYTES, &MAYBE_STRING);
-        // fromHex / fromBase64 : String -> Maybe Bytes
+        // fromHex / fromBase64 / fromBase32 : String -> Maybe Bytes
         const MAYBE_BYTES: TyShape = TyShape::Con(BuiltinTag::Maybe, &[BYTES]);
         const STRING_TO_MAYBE_BYTES: TyShape = TyShape::Fun(&STRING, &MAYBE_BYTES);
         // fromList : List Int -> Maybe Bytes / toList : Bytes -> List Int
@@ -11203,6 +11226,7 @@ impl StdlibKernel {
         // Crypto typed-key.
         const MAYBE_CRYPTO_KEY: TyShape = TyShape::Con(BuiltinTag::Maybe, &[CRYPTO_KEY]);
         const STRING_TO_MAYBE_CRYPTO_KEY: TyShape = TyShape::Fun(&STRING, &MAYBE_CRYPTO_KEY);
+        const BYTES_TO_MAYBE_CRYPTO_KEY: TyShape = TyShape::Fun(&BYTES, &MAYBE_CRYPTO_KEY);
         const STRING_TO_CRYPTO_KEY: TyShape = TyShape::Fun(&STRING, &CRYPTO_KEY);
         const CRYPTO_MAC_TO_STRING: TyShape = TyShape::Fun(&CRYPTO_MAC, &STRING);
         const BYTES_TO_CRYPTO_MAC: TyShape = TyShape::Fun(&BYTES, &CRYPTO_MAC);
@@ -12887,7 +12911,8 @@ impl StdlibKernel {
             | Self::CharIsUpper
             | Self::CharIsAlphaNum
             | Self::CharIsHexDigit
-            | Self::CharIsOctDigit => Some(&CHAR_TO_BOOL),
+            | Self::CharIsOctDigit
+            | Self::CharIsUnicodeDigit => Some(&CHAR_TO_BOOL),
             Self::CharToCode => Some(&CHAR_TO_INT),
             Self::CharFromCode => Some(&INT_TO_CHAR),
 
@@ -12896,7 +12921,7 @@ impl StdlibKernel {
             Self::BytesLength => Some(&BYTES_TO_INT),
             Self::BytesIsEmpty => Some(&BYTES_TO_BOOL),
             Self::BytesFromString => Some(&STRING_TO_BYTES),
-            Self::BytesToHex | Self::BytesToBase64 => Some(&BYTES_TO_STRING),
+            Self::BytesToHex | Self::BytesToBase64 | Self::BytesToBase32 => Some(&BYTES_TO_STRING),
             Self::BytesAppend => Some(&BYTES_TO_BYTES_TO_BYTES),
             Self::BytesFromList => Some(&LIST_INT_TO_MAYBE_BYTES),
             Self::BytesToList => Some(&BYTES_TO_LIST_INT),
@@ -13047,7 +13072,9 @@ impl StdlibKernel {
 
             // ── Bytes decode / codec. ──
             Self::BytesToString => Some(&BYTES_TO_MAYBE_STRING),
-            Self::BytesFromHex | Self::BytesFromBase64 => Some(&STRING_TO_MAYBE_BYTES),
+            Self::BytesFromHex | Self::BytesFromBase64 | Self::BytesFromBase32 => {
+                Some(&STRING_TO_MAYBE_BYTES)
+            }
 
             // ── List higher-arity mappers (rank-1 polymorphic, arrow-only). ──
             Self::ListIndexedMap => Some(&LIST_INDEXED_MAP),
@@ -13326,9 +13353,8 @@ impl StdlibKernel {
             Self::StringToUpperIn | Self::StringToLowerIn => Some(&LOCALE_TO_STRING_TO_STRING),
 
             // ── Crypto typed-key newtypes + AEAD/HMAC/sign. ──
-            Self::CryptoKeyFromString | Self::CryptoKeyFromBytes => {
-                Some(&STRING_TO_MAYBE_CRYPTO_KEY)
-            }
+            Self::CryptoKeyFromString => Some(&STRING_TO_MAYBE_CRYPTO_KEY),
+            Self::CryptoKeyFromBytes => Some(&BYTES_TO_MAYBE_CRYPTO_KEY),
             Self::CryptoMacToHex => Some(&CRYPTO_MAC_TO_STRING),
             Self::CryptoSha256 | Self::CryptoSha512 | Self::CryptoSha1 | Self::CryptoMd5 => {
                 Some(&BYTES_TO_CRYPTO_DIGEST)
@@ -14853,6 +14879,7 @@ impl StdlibKernel {
             | Self::CharIsAlphaNum
             | Self::CharIsHexDigit
             | Self::CharIsOctDigit
+            | Self::CharIsUnicodeDigit
             | Self::StoreJoin
             | Self::StoreSelect
             | Self::StoreLiteral
@@ -15098,6 +15125,8 @@ impl StdlibKernel {
             | Self::BytesToHex
             | Self::BytesFromBase64
             | Self::BytesToBase64
+            | Self::BytesFromBase32
+            | Self::BytesToBase32
             | Self::BytesAppend
             | Self::BytesFromList
             | Self::BytesToList
@@ -16098,6 +16127,7 @@ impl StdlibKernel {
             | Self::CharIsAlphaNum
             | Self::CharIsHexDigit
             | Self::CharIsOctDigit
+            | Self::CharIsUnicodeDigit
             | Self::StoreJoin
             | Self::StoreSelect
             | Self::StoreLiteral
@@ -16340,6 +16370,8 @@ impl StdlibKernel {
             | Self::BytesToHex
             | Self::BytesFromBase64
             | Self::BytesToBase64
+            | Self::BytesFromBase32
+            | Self::BytesToBase32
             | Self::BytesAppend
             | Self::BytesFromList
             | Self::BytesToList
@@ -17490,6 +17522,8 @@ impl StdlibKernel {
                 | Self::BytesToHex
                 | Self::BytesFromBase64
                 | Self::BytesToBase64
+                | Self::BytesFromBase32
+                | Self::BytesToBase32
                 | Self::BytesAppend
                 | Self::BytesFromList
                 | Self::BytesToList
@@ -17724,15 +17758,15 @@ impl StdlibKernel {
 
     /// `true` when this variant reaches the `char_category.rs` runtime module —
     /// the `Ipe.Char` predicates keyed off the Unicode `General_Category`
-    /// (`isAlpha` / `isDigit` / `isLower` / `isUpper` / `isAlphaNum`). That module
-    /// is the sole consumer of the `unicode-general-category` table, so it — and
-    /// the crate — is behind the `char-category` feature. Used by `ipe_lower` to
+    /// (`isAlpha` / `isUnicodeDigit` / `isLower` / `isUpper` / `isAlphaNum`).
+    /// That module is the sole consumer of the `unicode-general-category` table,
+    /// so it — and the crate — is behind the `char-category` feature. Used by `ipe_lower` to
     /// detect `uses_char_category` and by the backend to declare the module and
     /// add the crate. A standalone leaf: no surface implies it.
     ///
-    /// The std-only `Ipe.Char` kernels (`isHexDigit` / `isOctDigit` / `toLower` /
-    /// `toUpper` / `toCode` / `fromCode`) are deliberately NOT here: their
-    /// `char_kernel.rs` bodies resolve through Rust std alone (ASCII ranges +
+    /// The std-only `Ipe.Char` kernels (`isDigit` / `isHexDigit` / `isOctDigit` /
+    /// `toLower` / `toUpper` / `toCode` / `fromCode`) are deliberately NOT here:
+    /// their `char_kernel.rs` bodies resolve through Rust std alone (ASCII ranges +
     /// `char::to_lowercase`/`to_uppercase`/`from_u32`), so that module is always
     /// compiled and a program using only them drops `unicode-general-category`.
     #[must_use]
@@ -17740,7 +17774,7 @@ impl StdlibKernel {
         matches!(
             self,
             Self::CharIsAlpha
-                | Self::CharIsDigit
+                | Self::CharIsUnicodeDigit
                 | Self::CharIsLower
                 | Self::CharIsUpper
                 | Self::CharIsAlphaNum
@@ -18387,6 +18421,7 @@ impl StdlibKernel {
             | Self::CharIsAlphaNum
             | Self::CharIsHexDigit
             | Self::CharIsOctDigit
+            | Self::CharIsUnicodeDigit
             | Self::ListMap
             | Self::ListFilter
             | Self::ListFoldl
@@ -18586,6 +18621,8 @@ impl StdlibKernel {
             | Self::BytesToHex
             | Self::BytesFromBase64
             | Self::BytesToBase64
+            | Self::BytesFromBase32
+            | Self::BytesToBase32
             | Self::BytesAppend
             | Self::BytesFromList
             | Self::BytesToList
@@ -21193,12 +21230,12 @@ mod tests {
     }
 
     /// Exactly the five `Ipe.Char` `General_Category` predicates
-    /// (`isAlpha`/`isDigit`/`isLower`/`isUpper`/`isAlphaNum`) reach the
+    /// (`isAlpha`/`isUnicodeDigit`/`isLower`/`isUpper`/`isAlphaNum`) reach the
     /// `char_category.rs` runtime module — the sole consumer of the
     /// `unicode-general-category` table, gated behind the `char-category` feature.
     /// So `is_char_category()` MUST report exactly those five and NO other kernel —
-    /// in particular NOT the std-only `Char` kernels (`isHexDigit`/`isOctDigit`/
-    /// `toLower`/`toUpper`/`toCode`/`fromCode`), whose `char_kernel.rs` bodies use
+    /// in particular NOT the std-only `Char` kernels (`isDigit`/`isHexDigit`/
+    /// `isOctDigit`/`toLower`/`toUpper`/`toCode`/`fromCode`), whose `char_kernel.rs` bodies use
     /// Rust std alone. Both directions asserted, so a category predicate the
     /// method forgets drops `unicode-general-category` a program needs (E0433), or
     /// a std-only `Char` kernel wrongly claimed pulls the crate into a program that
@@ -21209,7 +21246,7 @@ mod tests {
             let is_category = matches!(
                 k,
                 StdlibKernel::CharIsAlpha
-                    | StdlibKernel::CharIsDigit
+                    | StdlibKernel::CharIsUnicodeDigit
                     | StdlibKernel::CharIsLower
                     | StdlibKernel::CharIsUpper
                     | StdlibKernel::CharIsAlphaNum

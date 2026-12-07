@@ -41,7 +41,7 @@ still drive the ecosystem toward "invalid states unrepresentable".
 
 | Rule | What it flags | Auto-fix |
 | --- | --- | --- |
-| `prim-param` | An exported signature takes a bare primitive (`Int`, `String`) at an API edge where a domain newtype fits (`Ipe.Net.Port`, `Ipe.Url.Url`). | advisory |
+| `prim-param` | An exported signature takes a bare primitive (`Int`, `String`) where a stdlib entry function parses it inside (`Ipe.Net.fromInt`, `Ipe.Url.fromString`); it names the newtype to take instead. | advisory |
 | `adjacent-bools` | Two or more adjacent `Bool` parameters that call sites cannot tell apart (`render True False` — which flag is which?). | advisory |
 | `wrapper-consistency` | A parameter that sibling exported APIs wrap as a newtype, but one signature leaves bare. | advisory |
 | `unsafe-convention` | A call to an `unsafe*` / `.Unsafe` escape hatch, surfaced so its use is deliberate and reviewed. | advisory |
@@ -99,11 +99,14 @@ no-op.
 
 ## Suppressing one site
 
-Silence a single occurrence with a source comment on the line, or on the line
-directly above it:
+Silence a single occurrence with a source comment on the line, or in the
+declaration's leading block: the comment lines directly above its first line,
+up to a blank line or code. The doc comment belongs to the same block, so the
+directive may sit above the doc or between the doc and the signature:
 
 ```ipe
 -- ipe-lint: allow adjacent-bools
+{-| Render two flags as one word. -}
 render : Bool -> Bool -> String
 render loud shout =
     if loud then

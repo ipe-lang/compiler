@@ -363,6 +363,8 @@ code! {
     IPE_P0076 = "IPE-P0076", "a triple-quoted string line left of its margin", "IPE-P0076";
     /// a `{{…}}` interpolation body that is not one whole expression, or one in a pattern
     IPE_P0077 = "IPE-P0077", "a malformed string interpolation", "IPE-P0077";
+    /// a `0x` literal with no digit, a non-hex digit, an uppercase `0X`, over sixteen digits, or a fraction
+    IPE_P0078 = "IPE-P0078", "a malformed hexadecimal literal", "IPE-P0078";
 
     // -----------------------------------------------------------------------
     // Name resolution (IPE-N####)
@@ -808,6 +810,8 @@ code! {
     /// the Rust toolchain a build would use is one the emitted crates do not
     /// support: older than the pinned release, or one whose release cannot be read
     IPE_E0014 = "IPE-E0014", "unsupported host Rust toolchain", "IPE-E0014";
+    /// a `tests/` module has the module path of a `src/` module
+    IPE_E0015 = "IPE-E0015", "a tests module shadowed by a src module", "IPE-E0015";
 
     // -----------------------------------------------------------------------
     // Internal (IPE-I####)

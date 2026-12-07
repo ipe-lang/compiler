@@ -66,7 +66,7 @@ where
     if persisted_body.len() > MAX_ADDITIVE_BODY_BYTES {
         return None;
     }
-    let persisted: serde_json::Value = serde_json::from_slice(persisted_body).ok()?;
+    let persisted: serde_json::Value = crate::json_text::from_slice(persisted_body).ok()?;
     let live: serde_json::Value = serde_json::to_value(init_model).ok()?;
     let merged = merge_additive(&persisted, &live)?;
     // Strict decode into the real Model is the soundness backstop: a retyped
@@ -152,6 +152,22 @@ mod tests {
             name: "alice".to_string(),
         })
         .expect("serializing the old model cannot fail")
+    }
+
+    /// A checkpoint naming a field twice has no one reading, so it is a
+    /// corrupt blob: `None`, never the last value.
+    #[test]
+    fn a_checkpoint_naming_a_field_twice_is_refused() {
+        let init = NewAdditive {
+            count: 0,
+            name: String::new(),
+            scroll: 99,
+        };
+        let control: Option<NewAdditive> = reconstruct(br#"{"count":7,"name":"alice"}"#, &init);
+        assert!(control.is_some());
+        let repeated: Option<NewAdditive> =
+            reconstruct(br#"{"count":7,"count":8,"name":"alice"}"#, &init);
+        assert_eq!(repeated, None);
     }
 
     /// (a) Additive: an old checkpoint restores into the new Model with every

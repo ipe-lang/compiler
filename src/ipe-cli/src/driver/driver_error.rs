@@ -667,6 +667,16 @@ pub enum CliError {
         /// The directory to pass instead.
         parent: PathBuf,
     },
+    /// A `tests/` module has the module path of a `src/` module (`IPE-E0015`).
+    ///
+    /// The test program would read one of the two files and never the other,
+    /// so the pair is refused rather than resolved by order.
+    TestsModuleShadowed {
+        /// The `tests/` file.
+        test_file: PathBuf,
+        /// The `src/` file of the same module path.
+        src_file: PathBuf,
+    },
     /// A build-output location was refused because ipe cannot prove it owns it.
     ///
     /// A symlink, a directory holding user files, or a path overlapping the
@@ -996,6 +1006,7 @@ impl CliError {
             Self::SymlinkInSource { .. } => "symlink-in-source",
             Self::FileOutsideRoot { .. } => "file-outside-root",
             Self::DirectoryExpected { .. } => "directory-expected",
+            Self::TestsModuleShadowed { .. } => "tests-module-shadowed",
             Self::OutputRefused(_) => "output-refused",
             Self::DiscoveryLimitReached { .. } => "discovery-limit-reached",
             Self::TrustRefused(_) => "trust-refused",
@@ -1106,6 +1117,7 @@ impl CliError {
             | Self::SymlinkInSource { .. }
             | Self::FileOutsideRoot { .. }
             | Self::DirectoryExpected { .. }
+            | Self::TestsModuleShadowed { .. }
             | Self::OutputRefused(_)
             | Self::DiscoveryLimitReached { .. }
             | Self::TrustRefused(_)
@@ -1484,6 +1496,13 @@ impl std::fmt::Display for CliError {
             Self::DirectoryExpected { verb, arg, parent } => f.write_str(
                 &text::project_directory_expected(&arg.display(), &verb.name(), &parent.display()),
             ),
+            Self::TestsModuleShadowed {
+                test_file,
+                src_file,
+            } => f.write_str(&text::project_tests_module_shadowed(
+                &test_file.display(),
+                &src_file.display(),
+            )),
             Self::OutputRefused(refusal) => f.write_str(&text::cli_output_refused(refusal)),
             Self::DiscoveryLimitReached { detail } => {
                 f.write_str(&text::cli_discovery_limit_reached(detail))

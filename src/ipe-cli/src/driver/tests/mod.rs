@@ -2880,16 +2880,18 @@ fn shipped_artifact_builds_are_release() {
     );
 }
 
-/// A production IR-cache hit on a `Debug.*` program blames the in-memory entry text.
+/// A release build hitting a development build's cached `Debug.*` IR is
+/// refused with the front end's homed IPE-L0140.
 ///
-/// The IR tier's key omits the build intent, so a development build
-/// seeds it and a release build of the same source hits it, then refuses
-/// with IPE-L0140. The refusal renders against the entry source the build
-/// already holds, never a fresh read of `blame_path`, whose disk bytes here
-/// differ.
+/// The IR tier's key omits the build intent, so a development build seeds
+/// it and a release build of the same source hits it. The emitter refuses a
+/// `Debug.*` module in a Release emit, so the hit falls through to the full
+/// pipeline, which refuses with IPE-L0140 rendered against the entry source
+/// the build already holds, never a fresh read of `blame_path`, whose disk
+/// bytes here differ.
 #[cfg(unix)] // a cache hit needs a file identity check
 #[test]
-fn production_ir_cache_hit_blames_the_in_memory_entry_source() {
+fn a_release_ir_cache_hit_on_debug_falls_through_to_the_homed_refusal() {
     let runtime = RuntimeSource::Embedded;
     let tmp =
         ipe_test_temp::temp_root().join(format!("ipec-ir-cache-blame-{}", std::process::id()));
@@ -2953,8 +2955,9 @@ fn production_ir_cache_hit_blames_the_in_memory_entry_source() {
     assert_eq!(dev_outcome, CacheOutcome::Miss);
     assert_eq!(
         release_outcome,
-        CacheOutcome::IrHit,
-        "the release build must take the IR-cache fast path under test"
+        CacheOutcome::Miss,
+        "the emitter refuses the cached development IR, so the release build \
+         falls through to the full pipeline"
     );
     assert!(
         matches!(release, Err(CliError::Pipeline { .. })),
@@ -4018,8 +4021,9 @@ fn type_check_checks_programs_before_the_test_program() {
 }
 
 /// An ill-typed `tests/Other.ipe` beside a clean `src/Other.ipe` never enters
-/// the build universe: the program lowers over the clean `src/` text, and the
-/// whole-project check, test program included, passes.
+/// the build universe: the program lowers over the clean `src/` text. The
+/// whole-project check, test program included, refuses the pair rather than
+/// read one file and never the other.
 #[test]
 fn a_tests_module_never_reaches_the_build_universe() {
     let other = "module Other exposing (x)\n\n\nx : Int\nx =\n    1\n";
@@ -4038,7 +4042,14 @@ fn a_tests_module_never_reaches_the_build_universe() {
     let ir = emit_ir_in(dir, None);
     assert!(ir.is_ok(), "the program reads src/Other.ipe: {ir:?}");
     let whole = typecheck_in(dir, None);
-    assert!(whole.is_ok(), "no graph reads tests/Other.ipe: {whole:?}");
+    assert!(
+        matches!(
+            &whole,
+            Err(CliError::TestsModuleShadowed { test_file, src_file })
+                if test_file.ends_with("tests/Other.ipe") && src_file.ends_with("src/Other.ipe")
+        ),
+        "the test program refuses the shadowed pair: {whole:?}"
+    );
 }
 
 /// A capability only the test program reaches is not one the project's program uses.

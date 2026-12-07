@@ -13,8 +13,9 @@
 //! browser-admissible flag combination), by:
 //!
 //! 1. asking the real backend for the wasm SSOT feature set
-//!    (`with_target(WasmClient).runtime_feature_names`) — always exactly
-//!    `["wasm-client"]`, the fail-closed browser floor;
+//!    (`with_target(WasmClient).runtime_feature_names`) — exactly
+//!    `["wasm-client"]`, the fail-closed browser floor, plus `dev-posture`
+//!    when the mask uses `Debug.*` (a development emit);
 //! 2. checking `wasm-client` is declared in the runtime crate's `[features]`
 //!    universe and resolves closed;
 //! 3. statically scanning the EMITTED wasm user files for every
@@ -32,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use ipe_backend::Backend;
-use ipe_backend_rust::{RuntimeContentId, RuntimeDep, RustBackend};
+use ipe_backend_rust::{BuildIntent, RuntimeContentId, RuntimeDep, RustBackend};
 use ipe_intern::Interner;
 use ipe_ir::{ModPath, Module, Program, Target};
 
@@ -109,7 +110,7 @@ fn wasm_module_for_mask(name: ipe_intern::Symbol, mask: u32) -> Module {
         uses_crypto: false,
         uses_jwt: false,
         uses_url: f(4),
-        uses_debug: f(19),
+        uses_debug: mask & (1 << DEBUG_BIT) != 0,
         uses_ffi: false,
         uses_async_runtime: false,
     }
@@ -263,10 +264,26 @@ fn load_fixtures() -> SealFixtures {
     SealFixtures { table, gates }
 }
 
-/// The wasm dependency-model backend the emit exercises.
-const fn wasm_backend(interner: &Interner) -> RustBackend<'_> {
+/// The mask bit that turns on `uses_debug` in [`wasm_module_for_mask`].
+const DEBUG_BIT: u32 = 19;
+
+/// The build intent a mask is emitted under: development exactly when it
+/// uses `Debug.*`.
+const fn intent_for_mask(mask: u32) -> BuildIntent {
+    if mask & (1 << DEBUG_BIT) == 0 {
+        BuildIntent::Release
+    } else {
+        BuildIntent::Development
+    }
+}
+
+/// The wasm dependency-model backend the emit exercises. `Debug.*` is
+/// development-only (a Release emit refuses it), so a mask using it is
+/// emitted as the development build that reaches it.
+const fn wasm_backend(interner: &Interner, mask: u32) -> RustBackend<'_> {
     RustBackend::new(interner)
         .with_target(Target::WasmClient)
+        .with_build_intent(intent_for_mask(mask))
         .with_runtime_dep(Some(RuntimeDep {
             content: RuntimeContentId::from_digest_bytes([0; 16]),
         }))
@@ -283,7 +300,7 @@ fn selected_features(
         imported_web_capabilities: std::collections::BTreeSet::new(),
         modules: vec![wasm_module_for_mask(main, mask)],
     };
-    wasm_backend(interner)
+    wasm_backend(interner, mask)
         .runtime_feature_names(&prog)
         .expect("runtime_feature_names must succeed for a body-free wasm program")
 }
@@ -299,7 +316,7 @@ fn emitted_module_references(
         imported_web_capabilities: std::collections::BTreeSet::new(),
         modules: vec![wasm_module_for_mask(main, mask)],
     };
-    let emitted = wasm_backend(interner)
+    let emitted = wasm_backend(interner, mask)
         .emit(&prog)
         .expect("wasm emit must succeed for a body-free program");
     let mut refs = BTreeSet::new();
@@ -316,11 +333,15 @@ fn emitted_module_references(
 }
 
 fn assert_mask_closed(fx: &SealFixtures, interner: &Interner, main: ipe_intern::Symbol, mask: u32) {
-    // (1) the wasm SSOT feature set — always exactly the `wasm-client` floor.
+    // (1) the wasm SSOT feature set — always exactly the `wasm-client` floor,
+    // plus `dev-posture` for a development build.
     let selected = selected_features(interner, main, mask);
+    let floor = match intent_for_mask(mask) {
+        BuildIntent::Release => vec!["wasm-client"],
+        BuildIntent::Development => vec!["wasm-client", "dev-posture"],
+    };
     assert_eq!(
-        selected,
-        vec!["wasm-client"],
+        selected, floor,
         "wasm SSOT must select exactly the `wasm-client` floor for mask {mask:#b}: {selected:?}"
     );
 

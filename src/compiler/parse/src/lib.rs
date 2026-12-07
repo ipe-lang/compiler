@@ -132,6 +132,188 @@ pub fn try_source_tokens(src: &str) -> Option<Vec<SourceToken>> {
     )
 }
 
+/// The word that opens a lint directive in a `--` line comment's body.
+const LINT_DIRECTIVE_KEYWORD: &str = "ipe-lint:";
+
+/// The text after `ipe-lint:` when a line comment's body opens a lint directive.
+///
+/// `comment_body` is the text after the comment's `--`. Leading spaces and
+/// tabs are skipped; any other body is prose and gives `None`. This is the one
+/// test of "is this comment a directive": the lint parses what follows, and
+/// the doc extractor keeps a directive line out of a doc body.
+#[must_use]
+pub fn lint_directive_body(comment_body: &str) -> Option<&str> {
+    comment_body
+        .trim_start_matches([' ', '\t'])
+        .strip_prefix(LINT_DIRECTIVE_KEYWORD)
+}
+
+/// What one source line holds, as the leading-block walk reads it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LineClass {
+    /// Only whitespace.
+    Blank,
+    /// Only one `--` line comment (and whitespace).
+    LineComment(Span),
+    /// Only part of one `{-| -}` doc comment (and whitespace).
+    DocComment(Span),
+    /// Anything else: code, a literal, a `{- -}` block comment, or a mix.
+    Other,
+}
+
+impl LineClass {
+    /// The class of a line holding `self` that also holds a region of class `seen`.
+    const fn with(self, seen: Self) -> Self {
+        match (self, seen) {
+            (Self::Blank, next) => next,
+            (Self::DocComment(held), Self::DocComment(next)) if held.lo == next.lo => self,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// The comment block directly above one source line.
+///
+/// The doc comment and every lint directive written in it attach to the
+/// declaration on that line, and to nothing else.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct LeadingBlock {
+    /// The block's 0-based lines; the range ends right above the line it leads.
+    pub lines: std::ops::Range<usize>,
+    /// The block's `{-| -}` doc comment, delimiters included.
+    pub doc: Option<Span>,
+    /// The block's `--` line comments, in source order.
+    pub line_comments: Vec<Span>,
+}
+
+/// Every line of one source, classified once.
+///
+/// Each line's [`LeadingBlock`] is then read without lexing again.
+#[derive(Clone, Debug)]
+pub struct LeadingBlocks {
+    /// Byte offset of each 0-based line's first byte.
+    line_starts: Vec<u32>,
+    /// The class of each 0-based line.
+    classes: Vec<LineClass>,
+    /// Every `--` line comment of the source, in source order.
+    line_comments: Vec<Span>,
+}
+
+impl LeadingBlocks {
+    /// The 0-based line holding byte `offset`; lines end at `\n`.
+    #[must_use]
+    pub fn line_of(&self, offset: u32) -> usize {
+        self.line_starts
+            .partition_point(|&start| start <= offset)
+            .saturating_sub(1)
+    }
+
+    /// Every `--` line comment of the source, in source order.
+    #[must_use]
+    pub fn line_comments(&self) -> &[Span] {
+        &self.line_comments
+    }
+
+    /// The leading block of 0-based `line`.
+    ///
+    /// The block is the contiguous run of lines right above `line` that hold
+    /// only a `--` line comment or part of a `{-| -}` doc comment. A blank
+    /// line, any other line (code, a literal, a `{- -}` block comment, or a
+    /// comment sharing its line with anything else), the first line, or a
+    /// second doc comment ends it. The walk reads each line at most once.
+    #[must_use]
+    pub fn above(&self, line: usize) -> LeadingBlock {
+        let mut block = LeadingBlock {
+            lines: line..line,
+            ..LeadingBlock::default()
+        };
+        let mut cursor = line.min(self.classes.len());
+        while let Some(prev) = cursor.checked_sub(1) {
+            match self.classes.get(prev) {
+                Some(LineClass::LineComment(span)) => block.line_comments.push(*span),
+                Some(LineClass::DocComment(span)) => match block.doc {
+                    None => block.doc = Some(*span),
+                    Some(held) if held.lo == span.lo => {}
+                    Some(_) => break,
+                },
+                Some(LineClass::Blank | LineClass::Other) | None => break,
+            }
+            cursor = prev;
+        }
+        block.lines.start = cursor;
+        block.line_comments.reverse();
+        block
+    }
+
+    /// Record that every line `span` covers also holds a region of class `class`.
+    fn mark(&mut self, span: Span, class: LineClass) {
+        let first = self.line_of(span.lo);
+        let last = self.line_of(span.hi.saturating_sub(1).max(span.lo));
+        for line in first..=last {
+            if let Some(held) = self.classes.get_mut(line) {
+                *held = held.with(class);
+            }
+        }
+    }
+}
+
+/// The leading blocks of `src`, or `None` when `src` does not lex.
+///
+/// Each line is classified from the lexer's own regions, so a `{-|` or `--`
+/// spelled inside a string is literal content, never a comment. `None` means
+/// the lexer refused the source: no comment can be proven to lead anything,
+/// so a consumer attaches no doc and honours no directive.
+#[must_use]
+pub fn try_leading_blocks(src: &str) -> Option<LeadingBlocks> {
+    lexer::lex(src).ok()?;
+    let line_starts: Vec<u32> = std::iter::once(0)
+        .chain(
+            src.bytes()
+                .enumerate()
+                .filter(|&(_, b)| b == b'\n')
+                .filter_map(|(at, _)| u32::try_from(at + 1).ok()),
+        )
+        .collect();
+    let mut blocks = LeadingBlocks {
+        classes: vec![LineClass::Blank; line_starts.len()],
+        line_starts,
+        line_comments: Vec::new(),
+    };
+    for region in lexical_regions(src) {
+        let text = src
+            .get(region.span.lo as usize..region.span.hi as usize)
+            .unwrap_or("");
+        // A code region carries the whitespace around it, line ends included;
+        // only its visible extent occupies a line.
+        let after_lead = text.trim_start();
+        let visible = after_lead.trim_end();
+        if visible.is_empty() {
+            continue;
+        }
+        let (Ok(lead), Ok(width)) = (
+            u32::try_from(text.len() - after_lead.len()),
+            u32::try_from(visible.len()),
+        ) else {
+            continue;
+        };
+        let lo = region.span.lo.saturating_add(lead);
+        let extent = Span::new(lo, lo.saturating_add(width));
+        let class = match region.context {
+            PositionContext::LineComment => {
+                blocks.line_comments.push(region.span);
+                LineClass::LineComment(region.span)
+            }
+            PositionContext::DocComment => LineClass::DocComment(region.span),
+            PositionContext::Code
+            | PositionContext::BlockComment
+            | PositionContext::String
+            | PositionContext::Char => LineClass::Other,
+        };
+        blocks.mark(extent, class);
+    }
+    Some(blocks)
+}
+
 pub use lexer::{
     KEYWORDS, LexicalRegion, LexicalRegions, PositionContext, is_ident_continue, is_ident_start,
     lexical_regions, position_context,
@@ -419,7 +601,9 @@ pub fn scan_qualifier_prefix(src: &str, byte: u32) -> Option<QualifierPrefix> {
 #[allow(clippy::indexing_slicing)]
 mod tests {
     use super::*;
-    use ipe_syntax::{Exposed, Exposing, Expr, Expr_, Pattern_, TypeAnnotation, Value};
+    use ipe_syntax::{
+        Exposed, Exposing, Expr, Expr_, IntLiteral, IntRadix, Pattern_, TypeAnnotation, Value,
+    };
 
     const GOLDEN: &str = include_str!("../../../../tests/golden/basics/src/Main.ipe");
 
@@ -1121,7 +1305,12 @@ mod tests {
     #[test]
     fn float_literals_lex_to_float_tokens() {
         use lexer::{IntMagnitude, Tok, lex};
-        let int = |digits: &str| Tok::Int(IntMagnitude::from_digits(digits).unwrap());
+        let int = |digits: &str| {
+            Tok::Int(
+                IntMagnitude::from_digits(digits, IntRadix::Decimal).unwrap(),
+                IntRadix::Decimal,
+            )
+        };
         let kinds = |src: &str| -> Vec<Tok> {
             lex(src).map_or_else(
                 |_| Vec::new(),
@@ -1448,7 +1637,7 @@ mod tests {
             v.is_some_and(|v| matches!(&v.body.value, Expr_::Let(b, body)
                 if b.len() == 1
                     && b.first().is_some_and(|bb| matches!(&bb.pat.value, Pattern_::PVar(s) if i.resolve(*s) == Some("x")))
-                    && b.first().is_some_and(|bb| matches!(bb.body.value, Expr_::Int(2)))
+                    && b.first().is_some_and(|bb| matches!(bb.body.value, Expr_::Int(lit) if lit.value() == 2))
                     && matches!(body.value, Expr_::Binops(_, _)))),
             "v body is `let x = 2 in x + x`, got {:?}",
             v.map(|v| &v.body.value)
@@ -1570,11 +1759,11 @@ mod tests {
         let kinds: Vec<&Pattern_> = arms.iter().map(|(p, _)| &p.value).collect();
         assert!(
             matches!(kinds.as_slice(), [
-                Pattern_::PInt(0),
+                Pattern_::PInt(zero),
                 Pattern_::PBool(true),
                 Pattern_::PStr(s),
                 Pattern_::PAnything,
-            ] if s == "hi"),
+            ] if zero.value() == 0 && s == "hi"),
             "arm heads are 0 / True / \"hi\" / _, got {kinds:?}"
         );
     }
@@ -1796,8 +1985,8 @@ mod tests {
         assert!(
             v.is_some_and(|v| matches!(&v.body.value, Expr_::If(branches, els)
                 if branches.len() == 1
-                    && branches.first().is_some_and(|(_, b)| matches!(b.value, Expr_::Int(1)))
-                    && matches!(els.value, Expr_::Int(0)))),
+                    && branches.first().is_some_and(|(_, b)| matches!(b.value, Expr_::Int(lit) if lit.value() == 1))
+                    && matches!(els.value, Expr_::Int(lit) if lit.value() == 0))),
             "v body is `if v < 0 then 1 else 0`, got {:?}",
             v.map(|v| &v.body.value)
         );
@@ -1815,9 +2004,10 @@ mod tests {
         assert!(m.is_ok(), "else-if chain must parse: {m:?}");
         let Ok(m) = m else { return };
         let shape = match find_value(&m, &i, "v").map(|v| &v.body.value) {
-            Some(Expr_::If(branches, els)) => {
-                Some((branches.len(), matches!(els.value, Expr_::Int(0))))
-            }
+            Some(Expr_::If(branches, els)) => Some((
+                branches.len(),
+                matches!(els.value, Expr_::Int(lit) if lit.value() == 0),
+            )),
             _ => None,
         };
         assert_eq!(
@@ -1838,8 +2028,8 @@ mod tests {
         assert!(
             find_value(&m, &i, "v").is_some_and(|v| matches!(&v.body.value, Expr_::Tuple(es)
                 if es.len() == 2
-                    && matches!(es.first().map(|e| &e.value), Some(Expr_::Int(1)))
-                    && matches!(es.get(1).map(|e| &e.value), Some(Expr_::Int(2))))),
+                    && matches!(es.first().map(|e| &e.value), Some(Expr_::Int(lit)) if lit.value() == 1)
+                    && matches!(es.get(1).map(|e| &e.value), Some(Expr_::Int(lit)) if lit.value() == 2))),
             "v body is the 2-tuple `(1, 2)`"
         );
 
@@ -1864,7 +2054,8 @@ mod tests {
         assert!(m.is_ok(), "paren group must parse: {m:?}");
         let Ok(m) = m else { return };
         assert!(
-            find_value(&m, &i, "v").is_some_and(|v| matches!(v.body.value, Expr_::Int(1))),
+            find_value(&m, &i, "v")
+                .is_some_and(|v| matches!(v.body.value, Expr_::Int(lit) if lit.value() == 1)),
             "v body is the unwrapped `Int(1)`, not a Tuple"
         );
     }
@@ -2568,7 +2759,7 @@ mod tests {
         let Ok(m) = result else { return };
         let v = find_value(&m, &i, "v");
         assert!(
-            v.is_some_and(|val| matches!(val.body.value, Expr_::Int(-5))),
+            v.is_some_and(|val| matches!(val.body.value, Expr_::Int(lit) if lit.value() == -5)),
             "body must be Int(-5)"
         );
     }
@@ -2606,7 +2797,7 @@ mod tests {
         let v = find_value(&m, &i, "v");
         let is_call_neg = v.is_some_and(|val| match &val.body.value {
             Expr_::Call(_, args) => {
-                args.len() == 1 && matches!(args.first().map(|a| &a.value), Some(Expr_::Int(-5)))
+                args.len() == 1 && matches!(args.first().map(|a| &a.value), Some(Expr_::Int(lit)) if lit.value() == -5)
             }
             _ => false,
         });
@@ -3136,6 +3327,139 @@ mod tests {
         assert_eq!(try_line_comment_spans("-- c\nx = \"open"), None);
     }
 
+    /// The 0-based line of the first line of `src` that starts with `head`.
+    fn line_starting(src: &str, head: &str) -> usize {
+        src.lines()
+            .position(|l| l.starts_with(head))
+            .unwrap_or(usize::MAX)
+    }
+
+    /// The leading block of the line starting with `head`.
+    fn block_above(src: &str, head: &str) -> Option<LeadingBlock> {
+        let blocks = try_leading_blocks(src)?;
+        Some(blocks.above(line_starting(src, head)))
+    }
+
+    /// The text of each span in `spans`.
+    fn texts<'s>(src: &'s str, spans: &[Span]) -> Vec<&'s str> {
+        spans
+            .iter()
+            .filter_map(|s| src.get(s.lo as usize..s.hi as usize))
+            .collect()
+    }
+
+    /// The block holds every comment line above a declaration, one doc
+    /// comment among them, in source order.
+    #[test]
+    fn leading_block_holds_the_contiguous_comment_lines() {
+        let src = "x = 1\n-- a\n{-| Doc\n  more -}\n-- b\nf = 2\n";
+        let found = block_above(src, "f =");
+        assert!(found.is_some(), "source lexes");
+        let Some(block) = found else { return };
+        assert_eq!(block.lines, 1..5);
+        assert_eq!(texts(src, &block.line_comments), ["-- a", "-- b"]);
+        let doc = block
+            .doc
+            .and_then(|d| src.get(d.lo as usize..d.hi as usize));
+        assert_eq!(doc, Some("{-| Doc\n  more -}"));
+    }
+
+    /// A blank line ends the block.
+    #[test]
+    fn a_blank_line_ends_the_leading_block() {
+        let src = "-- far\n{-| Far. -}\n\n-- near\nf = 2\n";
+        let found = block_above(src, "f =");
+        assert!(found.is_some(), "source lexes");
+        let Some(block) = found else { return };
+        assert_eq!(block.lines, 3..4);
+        assert_eq!(block.doc, None);
+        assert_eq!(texts(src, &block.line_comments), ["-- near"]);
+    }
+
+    /// A second doc comment above the first ends the block.
+    #[test]
+    fn a_second_doc_comment_ends_the_leading_block() {
+        let src = "-- far\n{-| One. -}\n{-| Two. -}\nf = 2\n";
+        let found = block_above(src, "f =");
+        assert!(found.is_some(), "source lexes");
+        let Some(block) = found else { return };
+        assert_eq!(block.lines, 2..3);
+        let doc = block
+            .doc
+            .and_then(|d| src.get(d.lo as usize..d.hi as usize));
+        assert_eq!(doc, Some("{-| Two. -}"));
+        assert!(block.line_comments.is_empty());
+    }
+
+    /// Code, a plain block comment, or a line mixing code and a comment ends
+    /// the block.
+    #[test]
+    fn code_and_block_comments_end_the_leading_block() {
+        for above in ["y = 1", "{- note -}", "y = 1 -- note", "{- a\n-- b -}"] {
+            let src = format!("{above}\nf = 2\n");
+            let found = block_above(&src, "f =");
+            assert!(found.is_some(), "source lexes: {src:?}");
+            let Some(block) = found else { return };
+            assert!(block.lines.is_empty(), "{above:?} led f: {block:?}");
+        }
+    }
+
+    /// Doc and comment markers inside a string are code, never a block.
+    #[test]
+    fn a_string_holding_doc_markers_is_not_a_block() {
+        let src = "s = \"{-| Doc. -} -- c\"\nf = 2\n";
+        let found = block_above(src, "f =");
+        assert!(found.is_some(), "source lexes");
+        let Some(block) = found else { return };
+        assert_eq!(
+            block,
+            LeadingBlock {
+                lines: 1..1,
+                ..LeadingBlock::default()
+            }
+        );
+    }
+
+    /// A source the lexer refuses has no leading blocks at all.
+    #[test]
+    fn leading_blocks_of_an_unlexable_source_is_none() {
+        assert!(try_leading_blocks("-- c\nf = \"open").is_none());
+        assert!(try_leading_blocks("-- c\rf = 1").is_none());
+    }
+
+    /// The doc comment the parser attaches to a declaration is the leading
+    /// block's doc, whichever side of it a directive line sits on.
+    #[test]
+    fn the_parser_attaches_the_leading_block_doc() {
+        for block in [
+            "{-| Render two flags. -}",
+            "-- ipe-lint: allow adjacent-bools\n{-| Render two flags. -}",
+            "{-| Render\n    two flags.\n-}\n-- ipe-lint: allow adjacent-bools",
+            "-- note\n{-| Render. -}\n-- ipe-lint: allow adjacent-bools\n-- more",
+        ] {
+            let src = format!(
+                "module Main exposing (render)\n\n{block}\nrender : Bool -> Bool -> String\nrender a b =\n    \"x\"\n"
+            );
+            let mut i = Interner::new();
+            let parsed_module = parse_module(&src, &mut i);
+            assert!(parsed_module.is_ok(), "fixture parses: {parsed_module:?}");
+            let Ok(module) = parsed_module else { return };
+            let parsed = module
+                .values
+                .first()
+                .and_then(|v| v.value.doc.as_ref())
+                .map(|d| d.body.clone());
+            let leading = block_above(&src, "render :")
+                .and_then(|b| b.doc)
+                .and_then(|d| src.get(d.lo as usize..d.hi as usize))
+                .and_then(|t| t.strip_prefix("{-|"))
+                .and_then(|t| t.strip_suffix("-}"))
+                .map(|t| t.trim().to_owned());
+            assert!(parsed.is_some(), "parser attached no doc: {src:?}");
+            assert_eq!(parsed, leading, "{src:?}");
+        }
+    }
+
     /// A `"""` string refused for its shape is one closed region through its
     /// closing `"""`, and the code after it is read as code.
     #[test]
@@ -3582,7 +3906,7 @@ mod tests {
         };
         assert!(
             arms.first()
-                .is_some_and(|(p, _)| matches!(p.value, Pattern_::PInt(-3))),
+                .is_some_and(|(p, _)| matches!(p.value, Pattern_::PInt(lit) if lit.value() == -3)),
             "first arm head is `PInt(-3)`, got {:?}",
             arms.first().map(|(p, _)| &p.value)
         );
@@ -3610,7 +3934,8 @@ mod tests {
         assert!(m.is_ok(), "adjacent `-3` expression must parse: {m:?}");
         let Ok(m) = m else { return };
         assert!(
-            find_value(&m, &i, "v").is_some_and(|v| matches!(v.body.value, Expr_::Int(-3))),
+            find_value(&m, &i, "v")
+                .is_some_and(|v| matches!(v.body.value, Expr_::Int(lit) if lit.value() == -3)),
             "v body is `Int(-3)`"
         );
     }
@@ -3626,7 +3951,7 @@ mod tests {
         if let Ok(m) = m {
             let body = find_value(&m, &i, "v").map(|v| &v.body.value);
             assert!(
-                !matches!(body, Some(Expr_::Int(-3))),
+                !matches!(body, Some(Expr_::Int(lit)) if lit.value() == -3),
                 "`- 3` (spaced) must not fold to `Int(-3)`, got {body:?}"
             );
         }
@@ -3698,8 +4023,9 @@ mod tests {
             return;
         };
         assert!(
-            arms.first()
-                .is_some_and(|(p, _)| matches!(p.value, Pattern_::PInt(v) if v == i64::MIN + 1)),
+            arms.first().is_some_and(
+                |(p, _)| matches!(p.value, Pattern_::PInt(v) if v.value() == i64::MIN + 1)
+            ),
             "first arm head is `PInt(i64::MIN + 1)`"
         );
     }
@@ -3806,23 +4132,23 @@ mod tests {
         };
         let [expr_src, pat_src] = in_both_positions("-9223372036854775808");
         assert!(
-            matches!(body(&expr_src), Some(Expr_::Int(i64::MIN))),
+            matches!(body(&expr_src), Some(Expr_::Int(lit)) if lit.value() == i64::MIN),
             "`-9223372036854775808` is Int(i64::MIN)"
         );
         let pat = body(&pat_src);
         assert!(
             matches!(&pat, Some(Expr_::Case(_, arms))
-                if arms.first().is_some_and(|(p, _)| matches!(p.value, Pattern_::PInt(i64::MIN)))),
+                if arms.first().is_some_and(|(p, _)| matches!(p.value, Pattern_::PInt(lit) if lit.value() == i64::MIN))),
             "`-9223372036854775808` pattern is PInt(i64::MIN): {pat:?}"
         );
         assert!(
-            matches!(body(&format!("{HDR}v =\n    -0\n")), Some(Expr_::Int(0))),
+            matches!(body(&format!("{HDR}v =\n    -0\n")), Some(Expr_::Int(lit)) if lit.value() == 0),
             "`-0` is Int(0)"
         );
         assert!(
             matches!(
                 body(&format!("{HDR}v =\n    9223372036854775807\n")),
-                Some(Expr_::Int(i64::MAX))
+                Some(Expr_::Int(lit)) if lit.value() == i64::MAX
             ),
             "`9223372036854775807` is Int(i64::MAX)"
         );
@@ -3833,17 +4159,301 @@ mod tests {
     #[test]
     fn int_magnitude_bounds() {
         use lexer::IntMagnitude;
-        let two_pow_63 = IntMagnitude::from_digits("9223372036854775808");
+        let two_pow_63 = IntMagnitude::from_digits("9223372036854775808", IntRadix::Decimal);
         assert_eq!(two_pow_63.map(IntMagnitude::positive), Some(None));
         assert_eq!(two_pow_63.map(IntMagnitude::negated), Some(i64::MIN));
-        assert_eq!(IntMagnitude::from_digits("9223372036854775809"), None);
-        assert_eq!(IntMagnitude::from_digits("18446744073709551616"), None);
-        let zero = IntMagnitude::from_digits("0");
+        assert_eq!(
+            IntMagnitude::from_digits("9223372036854775809", IntRadix::Decimal),
+            None
+        );
+        assert_eq!(
+            IntMagnitude::from_digits("18446744073709551616", IntRadix::Decimal),
+            None
+        );
+        let zero = IntMagnitude::from_digits("0", IntRadix::Decimal);
         assert_eq!(zero.map(IntMagnitude::negated), Some(0));
         assert_eq!(zero.map(IntMagnitude::positive), Some(Some(0)));
-        let max = IntMagnitude::from_digits("9223372036854775807");
+        let max = IntMagnitude::from_digits("9223372036854775807", IntRadix::Decimal);
         assert_eq!(max.map(IntMagnitude::positive), Some(Some(i64::MAX)));
         assert_eq!(max.map(IntMagnitude::negated), Some(i64::MIN + 1));
+    }
+
+    // ---- hexadecimal Int literals (IPE-P0078) -------------------------------
+
+    /// The lexer's refusal of `src`: its message and span, or `None` when it lexes.
+    fn lex_refusal(src: &str) -> Option<(ipe_diagnostics::ParseError, Span)> {
+        match lexer::lex(src) {
+            Err(ipe_diagnostics::Diagnostic::Parse { span, msg }) => Some((msg, span)),
+            Ok(_) | Err(_) => None,
+        }
+    }
+
+    /// The token kinds of `src`, or none when it is refused.
+    fn hex_kinds(src: &str) -> Vec<lexer::Tok> {
+        lexer::lex(src).map_or_else(
+            |_| Vec::new(),
+            |toks| toks.into_iter().map(|t| t.kind).collect(),
+        )
+    }
+
+    /// The value `v`'s body parses to.
+    fn hex_body(src: &str) -> Option<Expr_> {
+        let mut i = Interner::new();
+        let m = parse_module(src, &mut i).ok()?;
+        find_value(&m, &i, "v").map(|v| v.body.value.clone())
+    }
+
+    /// The first arm head of `v`'s `case` body.
+    fn hex_first_arm(src: &str) -> Option<Pattern_> {
+        let Some(Expr_::Case(_, arms)) = hex_body(src) else {
+            return None;
+        };
+        arms.first().map(|(p, _)| p.value.clone())
+    }
+
+    /// `0x` with no digit is `NoDigits` over `0x`, at end of input, before a
+    /// space and before a closer.
+    #[test]
+    fn hex_with_no_digit_is_refused() {
+        use ipe_diagnostics::{HexDefect, ParseError};
+        for src in ["0x", "0x ", "0x)"] {
+            assert_eq!(
+                lex_refusal(src),
+                Some((ParseError::HexLiteral(HexDefect::NoDigits), Span::new(0, 2))),
+                "{src}"
+            );
+        }
+        assert_eq!(err_code(&format!("{HDR}v =\n    0x\n")), "IPE-P0078");
+    }
+
+    /// A name character glued to the digits is `NotHexDigit` at that character.
+    #[test]
+    fn hex_glued_to_a_name_char_is_refused_at_it() {
+        use ipe_diagnostics::{HexDefect, ParseError};
+        for (src, c, at) in [
+            ("0xg1", 'g', 2),
+            ("0x1G", 'G', 3),
+            ("0x1_0", '_', 3),
+            ("0xFFz", 'z', 4),
+        ] {
+            assert_eq!(
+                lex_refusal(src),
+                Some((
+                    ParseError::HexLiteral(HexDefect::NotHexDigit(c)),
+                    Span::new(at, at + 1)
+                )),
+                "{src}"
+            );
+        }
+    }
+
+    /// A `_` or a non-ASCII character right after `0x` is a typed refusal,
+    /// never a panic: `_` is a glued name character, and a non-ASCII digit
+    /// or letter is not a hex digit, so the `0x` has none.
+    #[test]
+    fn hex_marker_before_underscore_or_non_ascii_is_typed() {
+        use ipe_diagnostics::{HexDefect, ParseError};
+        assert_eq!(
+            lex_refusal("0x_1"),
+            Some((
+                ParseError::HexLiteral(HexDefect::NotHexDigit('_')),
+                Span::new(2, 3)
+            ))
+        );
+        for src in ["0x\u{e9}", "0x\u{663}", "0x\u{ff10}", "0x\u{1f600}"] {
+            assert_eq!(
+                lex_refusal(src),
+                Some((ParseError::HexLiteral(HexDefect::NoDigits), Span::new(0, 2))),
+                "{src}"
+            );
+        }
+        assert!(
+            !matches!(
+                lex_refusal("0x1\u{e9}"),
+                Some((ParseError::HexLiteral(_), _))
+            ),
+            "a non-ASCII char after a digit ends the literal; the char is lexed on its own"
+        );
+        assert_eq!(
+            lex_refusal("-0X1"),
+            Some((
+                ParseError::HexLiteral(HexDefect::UppercaseMarker),
+                Span::new(1, 3)
+            ))
+        );
+    }
+
+    /// An uppercase marker `0X` is refused over `0X`.
+    #[test]
+    fn hex_uppercase_marker_is_refused() {
+        use ipe_diagnostics::{HexDefect, ParseError};
+        assert_eq!(
+            lex_refusal("0X1F"),
+            Some((
+                ParseError::HexLiteral(HexDefect::UppercaseMarker),
+                Span::new(0, 2)
+            ))
+        );
+    }
+
+    /// Seventeen digits are refused at the seventeenth, leading zeros
+    /// included; sixteen are accepted.
+    #[test]
+    fn hex_digit_ceiling_is_sixteen() {
+        use ipe_diagnostics::{HexDefect, ParseError};
+        for src in [
+            "0x00000000000000001",
+            "0x10000000000000000",
+            "0x100000000000000000000",
+        ] {
+            assert_eq!(
+                lex_refusal(src),
+                Some((
+                    ParseError::HexLiteral(HexDefect::TooManyDigits),
+                    Span::new(0, 19)
+                )),
+                "{src}"
+            );
+        }
+        assert!(matches!(
+            hex_kinds("0x0000000000000001").as_slice(),
+            [lexer::Tok::Int(m, IntRadix::Hex)] if m.positive() == Some(1)
+        ));
+    }
+
+    /// A `.` and a digit after the digits is `Fraction` at the `.`; a `.` and a
+    /// name keeps its own token.
+    #[test]
+    fn hex_fraction_is_refused() {
+        use ipe_diagnostics::{HexDefect, ParseError};
+        assert_eq!(
+            lex_refusal("0x1.5"),
+            Some((ParseError::HexLiteral(HexDefect::Fraction), Span::new(3, 4)))
+        );
+        assert!(matches!(
+            hex_kinds("0x1.foo").first(),
+            Some(lexer::Tok::Int(m, IntRadix::Hex)) if m.positive() == Some(1)
+        ));
+    }
+
+    /// Hex shares the decimal range: `0x7FFFFFFFFFFFFFFF` is `i64::MAX`,
+    /// `-0x8000000000000000` is `i64::MIN`, and every magnitude past
+    /// `i64::MAX` without a minus is IPE-P0013, never a wrapped value.
+    #[test]
+    fn hex_range_is_the_int_range() {
+        let [max_expr, max_pat] = in_both_positions("0x7FFFFFFFFFFFFFFF");
+        let max = IntLiteral::new(i64::MAX, IntRadix::Hex);
+        assert_eq!(hex_body(&max_expr), Some(Expr_::Int(max)));
+        assert_eq!(hex_first_arm(&max_pat), Some(Pattern_::PInt(max)));
+        let [min_expr, min_pat] = in_both_positions("-0x8000000000000000");
+        let min = IntLiteral::new(i64::MIN, IntRadix::Hex);
+        assert_eq!(hex_body(&min_expr), Some(Expr_::Int(min)));
+        assert_eq!(hex_first_arm(&min_pat), Some(Pattern_::PInt(min)));
+        for lit in [
+            "0x8000000000000000",
+            "0xFFFFFFFFFFFFFFFF",
+            "-0xFFFFFFFFFFFFFFFF",
+            "-0x8000000000000001",
+        ] {
+            for src in in_both_positions(lit) {
+                assert_eq!(err_code(&src), "IPE-P0013", "{lit}");
+            }
+        }
+    }
+
+    /// `e` is a hex digit, never an exponent, and digits read in either case.
+    #[test]
+    fn hex_digits_are_case_blind_and_never_a_float() {
+        assert!(matches!(
+            hex_kinds("0x1e5").as_slice(),
+            [lexer::Tok::Int(m, IntRadix::Hex)] if m.positive() == Some(485)
+        ));
+        assert!(matches!(
+            hex_kinds("0xaBcD").as_slice(),
+            [lexer::Tok::Int(m, IntRadix::Hex)] if m.positive() == Some(43981)
+        ));
+    }
+
+    /// Hex starts only after a lone `0`: other radix prefixes and a `x` after
+    /// any other digit run stay a number joined to a name.
+    #[test]
+    fn non_hex_prefixes_stay_number_joined_to_name() {
+        for lit in ["10x5", "00x1", "0b101", "0o17"] {
+            assert_eq!(
+                err_code(&format!("{HDR}v =\n    {lit}\n")),
+                "IPE-P0012",
+                "{lit}"
+            );
+        }
+    }
+
+    /// The one magnitude constructor refuses a sign and an empty run in both radixes.
+    #[test]
+    fn int_magnitude_refuses_sign_and_empty() {
+        use lexer::IntMagnitude;
+        for radix in [IntRadix::Decimal, IntRadix::Hex] {
+            assert_eq!(IntMagnitude::from_digits("+1", radix), None);
+            assert_eq!(IntMagnitude::from_digits("-1", radix), None);
+            assert_eq!(IntMagnitude::from_digits("", radix), None);
+        }
+        assert_eq!(IntMagnitude::from_digits("ff", IntRadix::Decimal), None);
+        assert_eq!(
+            IntMagnitude::from_digits("8000000000000001", IntRadix::Hex),
+            None
+        );
+        assert_eq!(
+            IntMagnitude::from_digits("8000000000000000", IntRadix::Hex).map(IntMagnitude::negated),
+            Some(i64::MIN)
+        );
+    }
+
+    /// Every rendered literal parses back to itself, so the formatter's
+    /// spelling always re-lexes.
+    #[test]
+    fn rendered_int_literals_parse_back() {
+        let values = [
+            0,
+            0xF,
+            0xFF,
+            0x100,
+            0xFFFF,
+            0x1_0000,
+            0xFFFF_FFFF,
+            0x1_0000_0000,
+            i64::MAX,
+            i64::MIN,
+            -1,
+            -0x10,
+            -0x1_0000_0000,
+        ];
+        for value in values {
+            for radix in [IntRadix::Decimal, IntRadix::Hex] {
+                let lit = IntLiteral::new(value, radix);
+                let src = format!("{HDR}v =\n    {}\n", lit.render());
+                assert_eq!(hex_body(&src), Some(Expr_::Int(lit)), "{}", lit.render());
+            }
+        }
+    }
+
+    /// A hex literal is an Int pattern, signed or not.
+    #[test]
+    fn hex_literal_patterns_parse() {
+        let src = format!(
+            "{HDR}v : Int\nv =\n    case n of\n        0x0A -> 1\n        -0x10 -> 2\n        _ -> 0\n"
+        );
+        let Some(Expr_::Case(_, arms)) = hex_body(&src) else {
+            assert!(black_box_false(), "v body is a Case");
+            return;
+        };
+        let heads: Vec<Pattern_> = arms.iter().map(|(p, _)| p.value.clone()).collect();
+        assert_eq!(
+            heads.first(),
+            Some(&Pattern_::PInt(IntLiteral::new(10, IntRadix::Hex)))
+        );
+        assert_eq!(
+            heads.get(1),
+            Some(&Pattern_::PInt(IntLiteral::new(-16, IntRadix::Hex)))
+        );
     }
 
     // ---- doc-string tests --------------------------------------------------

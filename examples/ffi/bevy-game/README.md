@@ -13,7 +13,7 @@ Every `World.*` call in `src/Main.ipe` is a generated binding.
 
 ```sh
 # 1. Generate the bindings (sandboxed inspection of the real crate).
-ipe install --yes --allow-build-scripts
+ipe rust install --yes --allow-build-scripts
 
 # 2. Build + run.
 ipe dev run .

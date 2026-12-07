@@ -9,7 +9,7 @@ Ipe.Bytes — raw byte buffers for binary data.
 `Bytes` is an opaque sequence of bytes, distinct from `String` (which is
 always valid UTF-8). Use this module when you need to work with arbitrary
 binary payloads: reading files, decoding network responses, or working with
-hex / base-64 encodings.
+hex / base-64 / base-32 encodings.
 
 String ↔ Bytes conversions are always explicit: `fromString` UTF-8-encodes an
 Ipê `String` into bytes; `toString` UTF-8-decodes bytes back, returning
@@ -97,6 +97,38 @@ toBase64 : Bytes -> String
 ```
 
 Standard (RFC 4648) base-64 encode.
+
+## `fromBase32`
+
+```ipe
+fromBase32 : String -> Maybe Bytes
+```
+
+Strict RFC 4648 base-32 decode — the encoding of `otpauth://` secrets.
+
+Letters read in either case. Padding is optional, but when present it must
+be the exact `=` run that completes the final group of 8. Each accepted
+string has exactly one byte meaning, so `Nothing` is returned for:
+
+- any byte outside `A`–`Z`, `a`–`z`, `2`–`7` (including `0`, `1`, `8`, `9`
+  and whitespace) or a `=` before the padding run;
+- a padding run of the wrong length;
+- a final group of 1, 3 or 6 symbols;
+- non-zero unused bits in the final symbol.
+
+    fromBase32 "MZXW6" == Just (fromString "foo")
+    fromBase32 "mzxw6===" == Just (fromString "foo")
+    fromBase32 "MZXW7" == Nothing
+
+## `toBase32`
+
+```ipe
+toBase32 : Bytes -> String
+```
+
+RFC 4648 base-32 encode: upper-case and unpadded.
+
+    toBase32 (fromString "foo") == "MZXW6"
 
 ## `fromList`
 

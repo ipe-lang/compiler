@@ -12,7 +12,9 @@ mod cfg_scan;
 mod source_tree;
 
 mod db_manifest_ctor_agreement;
+mod examples_remedy;
 mod lower_span_homing;
 mod request_target_log;
 mod sql_value_keyword_agreement;
+mod strict_json_decode;
 mod web_store_var_agreement;

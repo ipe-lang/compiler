@@ -83,9 +83,6 @@ jobs:
       - uses: ./.github/actions/rust-toolchain-pinned
         with:
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build ipe-wasm (wasm32-unknown-unknown)
         run: cargo build -p ipe-wasm --target wasm32-unknown-unknown --release
@@ -101,7 +98,7 @@ jobs:
         shell: bash
         env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
-        run: cargo test -p ipe-wasm --target wasm32-unknown-unknown --release --test nesting_ceiling | python3 tools/scripts/wasm-test/wasm_test_count.py 5
+        run: cargo test -p ipe-wasm --target wasm32-unknown-unknown --release --test nesting_ceiling | python3 tools/scripts/wasm-test/wasm_test_count.py 8
 
       - name: Build playground-jail-runner
         run: cargo build -p playground-jail-runner
@@ -118,9 +115,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/rust-toolchain-pinned
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@23d41aa71228a2692ee31bb433f070fd4bdc6661 # nextest
         with:
           tool: nextest@0.9.146

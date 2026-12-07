@@ -8650,24 +8650,53 @@ fn ty_mentions_var(ty: &Ty, var: u32) -> bool {
 /// The refusal of a call that binds a variable of the declared type `declared` to a function, per `subst`.
 ///
 /// `None` when no binding breaks the generic `Clone` slot. A variable a
-/// record field holds is refused as a function in a record field
-/// ([`Feature::FirstClassFunctions`]); any other as a function meeting a
-/// generic parameter ([`Feature::FnCarrierConflict`]).
+/// decoder's payload holds is refused as a decoded function
+/// ([`Feature::DecoderFunctionPayload`]); one a record field holds as a
+/// function in a record field ([`Feature::FirstClassFunctions`]); any other
+/// as a function meeting a generic parameter ([`Feature::FnCarrierConflict`]).
 fn generic_slot_refusal(
     interner: &Interner,
     declared: &Ty,
     subst: &BTreeMap<u32, Ty>,
 ) -> Option<Feature> {
-    let mut broken = subst
+    let broken: Vec<u32> = subst
         .iter()
         .filter(|(_, bound)| generic_binding_breaks_clone(interner, bound))
         .map(|(var, _)| *var)
-        .peekable();
-    broken.peek()?;
-    if broken.any(|var| var_in_record_field(declared, var)) {
+        .collect();
+    if broken.is_empty() {
+        None
+    } else if broken
+        .iter()
+        .any(|var| var_in_decoder_payload(interner, declared, *var))
+    {
+        Some(Feature::DecoderFunctionPayload)
+    } else if broken.iter().any(|var| var_in_record_field(declared, *var)) {
         Some(Feature::FirstClassFunctions)
     } else {
         Some(Feature::FnCarrierConflict)
+    }
+}
+
+/// Whether type variable `var` occurs inside the payload of a `Decoder` in `ty`.
+fn var_in_decoder_payload(interner: &Interner, ty: &Ty, var: u32) -> bool {
+    match ty {
+        Ty::Con { name, args, .. }
+            if args.len() == 1 && interner.resolve(*name) == Some("Decoder") =>
+        {
+            args.iter().any(|arg| ty_mentions_var(arg, var))
+        }
+        Ty::Con { args, .. } | Ty::Tuple(args) => args
+            .iter()
+            .any(|arg| var_in_decoder_payload(interner, arg, var)),
+        Ty::Record(fields, _) => fields
+            .values()
+            .any(|field| var_in_decoder_payload(interner, field, var)),
+        Ty::Fun(param, ret) => {
+            var_in_decoder_payload(interner, param, var)
+                || var_in_decoder_payload(interner, ret, var)
+        }
+        Ty::Var(_) | Ty::Wildcard | Ty::Unit => false,
     }
 }
 
@@ -9913,9 +9942,9 @@ struct KernelUsage {
     /// `Db` surface also decodes numeric columns through `rust_decimal`, so the
     /// assembly site keeps `decimal` under `uses_decimal || uses_db`.
     decimal: bool,
-    /// Any `Ipe.Char` `General_Category` predicate (`isAlpha`/`isDigit`/`isLower`/
-    /// `isUpper`/`isAlphaNum`) — gates the `char_category.rs` runtime module (the
-    /// `char-category` feature) and the `unicode-general-category` crate. A
+    /// Any `Ipe.Char` `General_Category` predicate (`isAlpha`/`isUnicodeDigit`/
+    /// `isLower`/`isUpper`/`isAlphaNum`) — gates the `char_category.rs` runtime
+    /// module (the `char-category` feature) and the `unicode-general-category` crate. A
     /// standalone leaf. The std-only `Ipe.Char` kernels stay in `char_kernel.rs`.
     char_category: bool,
     /// Any crypto-FLOOR kernel (SHA-2 hash, the HMAC family, RSA sign/verify,
@@ -29576,6 +29605,7 @@ impl<'a> Lowerer<'a> {
                 | KernelFn::CharIsAlphaNum
                 | KernelFn::CharIsHexDigit
                 | KernelFn::CharIsOctDigit
+                | KernelFn::CharIsUnicodeDigit
                 | KernelFn::LogInfo
                 | KernelFn::LogDebug
                 | KernelFn::LogWarn
@@ -29634,6 +29664,8 @@ impl<'a> Lowerer<'a> {
                 | KernelFn::BytesToHex
                 | KernelFn::BytesFromBase64
                 | KernelFn::BytesToBase64
+                | KernelFn::BytesFromBase32
+                | KernelFn::BytesToBase32
                 | KernelFn::BytesFromList
                 | KernelFn::BytesToList
                 | KernelFn::BytesConcat
@@ -32105,6 +32137,7 @@ impl<'a> Lowerer<'a> {
                     ("Char", "isAlphaNum") => Ok(Callee::Kernel(KernelFn::CharIsAlphaNum)),
                     ("Char", "isHexDigit") => Ok(Callee::Kernel(KernelFn::CharIsHexDigit)),
                     ("Char", "isOctDigit") => Ok(Callee::Kernel(KernelFn::CharIsOctDigit)),
+                    ("Char", "isUnicodeDigit") => Ok(Callee::Kernel(KernelFn::CharIsUnicodeDigit)),
                     // ── List kernels ───────────────────────────────────────
                     ("List", "map") => Ok(Callee::Kernel(KernelFn::ListMap)),
                     ("List", "filter") => Ok(Callee::Kernel(KernelFn::ListFilter)),
@@ -32353,6 +32386,8 @@ impl<'a> Lowerer<'a> {
                     ("Bytes", "toHex") => Ok(Callee::Kernel(KernelFn::BytesToHex)),
                     ("Bytes", "fromBase64") => Ok(Callee::Kernel(KernelFn::BytesFromBase64)),
                     ("Bytes", "toBase64") => Ok(Callee::Kernel(KernelFn::BytesToBase64)),
+                    ("Bytes", "fromBase32") => Ok(Callee::Kernel(KernelFn::BytesFromBase32)),
+                    ("Bytes", "toBase32") => Ok(Callee::Kernel(KernelFn::BytesToBase32)),
                     ("Bytes", "fromList") => Ok(Callee::Kernel(KernelFn::BytesFromList)),
                     ("Bytes", "toList") => Ok(Callee::Kernel(KernelFn::BytesToList)),
                     ("Bytes", "get") => Ok(Callee::Kernel(KernelFn::BytesGet)),
@@ -38638,13 +38673,20 @@ mod tests {
             // higher-order kernel (no solved type proves its callback results
             // non-functional) and every plain-data-state kernel (no solved type
             // proves its state function-free), every kernel with a runtime-bound
-            // row (no solved type proves its instance meets the bound), and
-            // pass every other kernel through unchanged.
+            // row (no solved type proves its instance meets the bound), every
+            // decoder kernel but `succeed` that releases a payload variable (no
+            // solved type proves the payload function-free), and pass every
+            // other kernel through unchanged.
             let gated = lowerer.lower_callee(&node).ok();
+            let releases_payload = !crate::lower::is_decoder_succeed(sk)
+                && sk.scheme_shape().is_some_and(|shape| {
+                    !crate::lower::decoder_released_scheme_vars(shape).is_empty()
+                });
             let expected = (sk.hof_result_vars().is_empty()
                 && sk.plain_data_scheme_var().is_none()
-                && sk.runtime_bounds().is_empty())
-            .then_some(Callee::Kernel(sk));
+                && sk.runtime_bounds().is_empty()
+                && !releases_payload)
+                .then_some(Callee::Kernel(sk));
             assert_eq!(
                 gated, expected,
                 "lower_callee on KernelFn::{sk:?} with no solved type returned {gated:?}",
