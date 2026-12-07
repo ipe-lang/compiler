@@ -45,6 +45,7 @@ import json
 import os
 import re
 import sys
+import textwrap
 from dataclasses import dataclass
 
 CI_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -75,6 +76,8 @@ CLASSIFIER_JOB = "changes"
 # and its `tier` read.
 VERDICT_PHASES = ("tests", "post_merge")
 COUNT_SCRIPT = "tools/scripts/wasm-test/wasm_test_count.py"
+# The generated regions of a workflow that hold something other than whole jobs.
+NON_JOB_REGIONS = frozenset({f"region {CHEAP_RED_LABEL!r}"})
 
 _JOB_ID = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*\Z")
 _BEGIN = re.compile(r"( *)# >>> generated: (\S.*?) \(python3 \.github/ci/generate_wiring\.py --write\)\n?\Z")
@@ -293,6 +296,17 @@ def watcher_job(producer: str, context: str, checkout: str) -> str:
         "          RUN_ID: ${{ github.run_id }}\n"
         '        run: gh run cancel "$RUN_ID" --repo "$REPO" || echo "::warning::gh run cancel failed for run $RUN_ID."\n'
     )
+
+
+def generated_jobs(text: str) -> dict:
+    """The jobs a generated region's text holds, as YAML loads them."""
+    try:
+        doc = strict_yaml.safe_load(textwrap.dedent(text))
+    except yaml.YAMLError as e:
+        raise Refused(f"generated text is not strict YAML: {e}") from e
+    if not isinstance(doc, dict):
+        raise Refused("generated text is not a mapping of jobs")
+    return doc
 
 
 def verdict_phase(aggregates: tuple[str, ...], jobs: dict, where: str) -> tuple[str, str, list[tuple[str, str]]]:

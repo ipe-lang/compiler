@@ -182,8 +182,8 @@ class TestRefusals(_Scratch):
         self.assertRefused("generated region 'test-watchers' is not marked")
 
     def test_unknown_label(self) -> None:
-        self.edit(CI, self.BEGIN, self.BEGIN.replace("test-watchers", "test-watcher"))
-        self.edit(CI, self.END, self.END.replace("test-watchers", "test-watcher"))
+        extra = self.BEGIN.replace("test-watchers", "test-watcher") + self.END.replace("test-watchers", "test-watcher")
+        self.edit(CI, self.END, self.END + extra)
         self.assertRefused("region 'test-watcher' has no source to generate it from")
 
     def test_unclosed_marker(self) -> None:
@@ -191,10 +191,9 @@ class TestRefusals(_Scratch):
         self.assertRefused("region 'test-watchers' is never closed")
 
     def test_nested_marker(self) -> None:
-        self.edit(CI, self.END, "")
-        self.edit(CI, "  # <<< generated: verdict seal-slice\n",
-                  "  # <<< generated: verdict seal-slice\n" + self.END)
-        self.assertRefused("opens inside region 'test-watchers'")
+        begin = self.BEGIN.replace("test-watchers", "verdict seal-slice")
+        self.edit(CI, begin, begin + self.BEGIN)
+        self.assertRefused("region 'test-watchers' opens inside region 'verdict seal-slice'")
 
     def test_duplicate_marker(self) -> None:
         self.edit(CI, self.END, self.END + self.BEGIN + self.END)

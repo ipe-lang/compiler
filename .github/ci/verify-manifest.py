@@ -730,7 +730,6 @@ import re
 import shlex
 import subprocess
 import sys
-import textwrap
 from dataclasses import dataclass, replace
 from typing import NewType
 
@@ -1409,7 +1408,7 @@ def check_test_watchers(wfs: WorkflowSet, errors: list[str]) -> None:
         first = steps[0] if isinstance(steps, list) and steps and isinstance(steps[0], dict) else {}
         uses = first.get("uses")
         pin = uses if isinstance(uses, str) and _CHECKOUT_PIN.fullmatch(uses) else "actions/checkout@<unpinned>"
-        want = strict_yaml.safe_load(generate_wiring.watcher_job(producer_id, base, pin))[watcher_id]
+        want = generate_wiring.generated_jobs(generate_wiring.watcher_job(producer_id, base, pin))[watcher_id]
         diff = generated_job_diff(job, want)
         if diff:
             errors.append(
@@ -10106,18 +10105,19 @@ def check_generated_wiring(wfs: WorkflowSet, errors: list[str]) -> None:
     except generate_wiring.Refused as e:
         errors.append(f"check 34: generate_wiring: {e}; refused")
         return
-    for u in plan.drift():
+    drift = plan.drift()
+    for u in drift:
         errors.append(f"check 34: {u.path}: {u.where} differs from its generated text; {generate_wiring.FIX}")
     prefix = f".github/{generate_wiring.WORKFLOWS}/"
     for u in plan.units:
-        if not u.path.startswith(prefix) or not u.where.startswith("region "):
+        if u in drift or not u.path.startswith(prefix) or not u.where.startswith("region "):
+            continue
+        if u.where in generate_wiring.NON_JOB_REGIONS:
             continue
         try:
-            generated = strict_yaml.safe_load(textwrap.dedent(u.generated))
-        except yaml.YAMLError as e:
-            errors.append(f"check 34: {u.path}: {u.where} generates unreadable YAML: {e}; refused")
-            continue
-        if not isinstance(generated, dict):
+            generated = generate_wiring.generated_jobs(u.generated)
+        except generate_wiring.Refused as e:
+            errors.append(f"check 34: {u.path}: {u.where}: {e}; refused")
             continue
         wf = wfs.get(u.path.removeprefix(prefix))
         for job_id, want in generated.items():
