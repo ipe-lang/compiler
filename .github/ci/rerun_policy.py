@@ -1,24 +1,33 @@
 #!/usr/bin/env python3
-"""SSOT for the automatic-rerun policy: a failed run is retried only on infra.
+"""SSOT for the automatic-recovery policy: a failed run recovers only on infra.
 
-`rerun-failed-once.yml` re-runs a failed "Build & test" run's failed jobs once,
-and only when this module proves every failed job died of infrastructure: its
-log or annotations match an infrastructure signature below AND carry no test
-failure marker. Anything else — a test failure, a lint, an unknown red, an
-unreadable log, a listing error — is `false`: no rerun. A retry that turns a
-flaky test green would hide nondeterminism the language forbids (PRINCIPLES.md
-principle 2), so the default is the red, never the retry.
+`rerun-failed-once.yml` watches the workflows `WATCHED` lists. A failed run of
+one recovers once, by the action its row names, and only when this module
+proves the failure came from infrastructure: the run is a first attempt of an
+eligible event, the failed job's log or annotations match one of the row's
+signatures, none of the row's vetoes appears, and the failure has the shape
+the row requires. Anything else — a test failure, a lint, an unknown red, an
+unreadable log, a listing error, an unknown workflow or event — is `none`. A
+retry that turns a flaky test green would hide nondeterminism the language
+forbids (PRINCIPLES.md principle 2), so the default is the red, never the
+retry.
+
+`ci.yml` recovers by `gh run rerun --failed`. The Pages deploy recovers by
+dispatching its workflow on the default branch: a rerun would re-upload the
+`github-pages` artifact into the same run (refused as a duplicate) and could
+deploy an older commit over a newer one, while a dispatch builds the current
+default branch and is itself no eligible event, so it never recovers again.
 
 The same rule holds inside a run: no nextest profile, workflow, or composite
 action may set a test retry, so a flaky test fails its shard instead of
-reporting FLAKY and passing. `--lint` proves both halves (the signature table's
-shape and the absence of any retry setting) and the workflow's wiring.
+reporting FLAKY and passing. `--lint` proves both halves (the tables' shape and
+the absence of any retry setting) and the workflow's wiring.
 
 Modes:
-  --decide  write `rerun=true` to $GITHUB_OUTPUT iff every failed job of
-            $RUN_ID (attempt 1) in $REPO is infra-only, `rerun=false`
-            otherwise, and exit 0; the workflow reruns only on the exact word
-            `true`. An unwritable $GITHUB_OUTPUT exits 1 with no output set.
+  --decide  write `action=rerun-failed|dispatch|none` to $GITHUB_OUTPUT for
+            run $RUN_ID in $REPO (with `workflow=` and `default_branch=` for
+            a dispatch), and exit 0; each acting step fires only on its exact
+            word. An unwritable $GITHUB_OUTPUT exits 1 with no output set.
   --proven-test-red
             write `cancel=true` to $GITHUB_OUTPUT iff some failed leg of the
             job $PRODUCER names, in attempt $RUN_ATTEMPT of run $RUN_ID, is a
@@ -27,8 +36,8 @@ Modes:
             run only on the exact word `true`, so an unknown, infra-only, or
             unreadable red never cancels. An unwritable $GITHUB_OUTPUT exits
             1 with no output set.
-  --lint    fail unless the signature table, the retry ban, and
-            rerun-failed-once.yml's wiring all hold. artifact-guard runs it.
+  --lint    fail unless the tables, the retry ban, and rerun-failed-once.yml's
+            wiring all hold. artifact-guard runs it.
 """
 
 from __future__ import annotations
@@ -39,8 +48,9 @@ import re
 import subprocess
 import sys
 from collections.abc import Callable, Iterable
-from typing import IO
 from dataclasses import dataclass
+from enum import Enum
+from typing import IO
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -92,9 +102,106 @@ MAX_LOG_CHARS = 256 * 1024 * 1024
 MAX_FAILED_JOBS = 256
 GH_TIMEOUT_S = 180
 
-_SIGNATURE_RES = tuple((sid, re.compile(p)) for sid, p in SIGNATURES)
-_MARKER_RES = tuple(re.compile(p) for p in TEST_FAILURE_MARKERS)
+# The Pages deploy's outcome lines (deploy-pages annotations). The generic
+# "Fetching artifact metadata failed" advice that accompanies them is no
+# outcome and proves nothing alone.
+PAGES_SIGNATURES: tuple[tuple[str, str], ...] = (
+    ("pages-no-artifact", r'No artifacts named "github-pages" were found for this workflow run'),
+    ("pages-try-again", r"Deployment failed, try again later\."),
+)
+
+# A duplicate artifact (a replayed upload) or a refused deployment is never
+# infrastructure: either vetoes the recovery even beside a signature.
+PAGES_VETOES: tuple[str, ...] = (
+    r"Multiple artifacts named",
+    r"could not be deployed",
+)
+
 _PROVEN_RES = tuple(re.compile(p) for p, _ in PROVEN_TEST_RED_MARKERS)
+
+
+class Event(Enum):
+    """A run's triggering event, as the runs API names it. Any other name is
+    no `Event`, so the run proves nothing."""
+
+    PUSH = "push"
+    PULL_REQUEST = "pull_request"
+    PULL_REQUEST_TARGET = "pull_request_target"
+    MERGE_GROUP = "merge_group"
+    WORKFLOW_DISPATCH = "workflow_dispatch"
+    WORKFLOW_RUN = "workflow_run"
+    SCHEDULE = "schedule"
+
+
+class Action(Enum):
+    """How a watched workflow recovers; its value is the step-output word."""
+
+    RERUN_FAILED = "rerun-failed"
+    DISPATCH = "dispatch"
+
+
+@dataclass(frozen=True)
+class SoleFailure:
+    """The one failed job and, in it, the one failed step a recovery needs."""
+
+    job: str
+    step: str
+
+
+@dataclass(frozen=True)
+class Watched:
+    """One watched workflow, identified by its path, never its display name."""
+
+    path: str
+    events: frozenset[Event]
+    action: Action
+    signatures: tuple[tuple[str, str], ...]
+    vetoes: tuple[str, ...]
+    sole_failure: SoleFailure | None
+
+    @property
+    def file(self) -> str:
+        return os.path.basename(self.path)
+
+
+# The one table: which workflow recovers, on which events, by which action,
+# on which proof. A `DISPATCH` row's events never include `workflow_dispatch`,
+# so the run a recovery dispatches is never itself recovered.
+WATCHED: tuple[Watched, ...] = (
+    Watched(
+        ".github/workflows/ci.yml",
+        frozenset({Event.PULL_REQUEST, Event.PUSH, Event.WORKFLOW_DISPATCH}),
+        Action.RERUN_FAILED,
+        SIGNATURES,
+        TEST_FAILURE_MARKERS,
+        None,
+    ),
+    Watched(
+        ".github/workflows/docs-pages.yml",
+        frozenset({Event.PUSH}),
+        Action.DISPATCH,
+        PAGES_SIGNATURES,
+        PAGES_VETOES,
+        SoleFailure("deploy", "Deploy to GitHub Pages"),
+    ),
+)
+
+
+@dataclass(frozen=True)
+class Classifier:
+    """A row's signatures and vetoes, compiled once."""
+
+    signatures: tuple[tuple[str, re.Pattern[str]], ...]
+    vetoes: tuple[re.Pattern[str], ...]
+
+    @staticmethod
+    def of(signatures: tuple[tuple[str, str], ...], vetoes: tuple[str, ...]) -> Classifier:
+        return Classifier(
+            tuple((sid, re.compile(p)) for sid, p in signatures), tuple(re.compile(v) for v in vetoes)
+        )
+
+
+CI_CLASSIFIER = Classifier.of(SIGNATURES, TEST_FAILURE_MARKERS)
 
 # Terminal control sequences (ci.yml sets `CARGO_TERM_COLOR: always`, so nextest
 # and cargo wrap `FAIL` / `error` in SGR codes). They are removed before any
@@ -127,8 +234,9 @@ class Evidence:
         return bool(self.infra) and not self.test_failure
 
 
-def scan(lines: Iterable[str]) -> Evidence:
-    """Classify a job's log/annotation lines. Too many lines is a refusal."""
+def scan(lines: Iterable[str], classifier: Classifier = CI_CLASSIFIER) -> Evidence:
+    """Classify a job's log/annotation lines against a row's signatures and
+    vetoes (by default ci.yml's). Too many lines is a refusal."""
     infra: set[str] = set()
     test_failure = False
     test_red = False
@@ -137,10 +245,10 @@ def scan(lines: Iterable[str]) -> Evidence:
             raise PolicyError(f"log exceeds {MAX_LOG_LINES} lines")
         line = _CONTROL_SEQ.sub("", raw[:MAX_LINE_CHARS])
         if not _RECOVERED_RETRY.search(line):
-            for sid, rx in _SIGNATURE_RES:
+            for sid, rx in classifier.signatures:
                 if sid not in infra and rx.search(line):
                     infra.add(sid)
-        if not test_failure and any(rx.search(line) for rx in _MARKER_RES):
+        if not test_failure and any(rx.search(line) for rx in classifier.vetoes):
             test_failure = True
         if not test_red and any(rx.search(line) for rx in _PROVEN_RES):
             test_red = True
@@ -287,47 +395,263 @@ def _gh_text(args: list[str]) -> str:
     return proc.stdout
 
 
-def _job_evidence(repo: str, job_id: int) -> Evidence | None:
-    log, notes = _job_sources(repo, job_id)
+def _job_evidence(repo: str, job_id: int, classifier: Classifier = CI_CLASSIFIER) -> Evidence | None:
+    log, notes = _job_sources(repo, job_id, classifier)
     if log is None and notes is None:
         return None
     parts = [e for e in (log, notes) if e is not None]
     # A lost runner often leaves no readable log; its annotation alone is the
-    # evidence. A test marker in either source still vetoes.
+    # evidence. A veto in either source still vetoes.
     return Evidence(
         frozenset().union(*(e.infra for e in parts)),
         any(e.test_failure for e in parts),
     )
 
 
-def run_decide(repo: str, run_id: str) -> bool:
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+_REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+# A branch name safe to write as a step output and pass as one argv word.
+_BRANCH_RE = re.compile(r"[A-Za-z0-9._/][A-Za-z0-9._/-]{0,254}")
+
+
+@dataclass(frozen=True)
+class RunFacts:
+    """A run, read once from `GET /repos/{repo}/actions/runs/{id}`."""
+
+    path: str
+    event: Event
+    run_attempt: int
+    head_branch: str
+    head_repository_id: int
+    repository_id: int
+
+
+def _get(obj: object, *keys: str) -> object:
+    cur = obj
+    for k in keys:
+        if not isinstance(cur, dict) or k not in cur:
+            raise PolicyError(f"run lacks `{'.'.join(keys)}`")
+        cur = cur[k]
+    return cur
+
+
+def _pos_int(obj: object, *keys: str) -> int:
+    v = _get(obj, *keys)
+    if not isinstance(v, int) or isinstance(v, bool) or v < 1:
+        raise PolicyError(f"run `{'.'.join(keys)}` is not a positive integer")
+    return v
+
+
+def _text(obj: object, *keys: str) -> str:
+    v = _get(obj, *keys)
+    if not isinstance(v, str) or not v:
+        raise PolicyError(f"run `{'.'.join(keys)}` is not a non-empty string")
+    return v
+
+
+def parse_run(obj: object) -> RunFacts:
+    """The run's facts; an absent or malformed field, or an event no `Event`
+    names, is a refusal."""
+    name = _text(obj, "event")
+    try:
+        event = Event(name)
+    except ValueError as exc:
+        raise PolicyError(f"run event {name!r} is not a known event") from exc
+    return RunFacts(
+        _text(obj, "path"),
+        event,
+        _pos_int(obj, "run_attempt"),
+        _text(obj, "head_branch"),
+        _pos_int(obj, "head_repository", "id"),
+        _pos_int(obj, "repository", "id"),
+    )
+
+
+def watched_for(path: str) -> Watched | None:
+    """The table row whose path is exactly `path`."""
+    rows = [w for w in WATCHED if w.path == path]
+    return rows[0] if len(rows) == 1 else None
+
+
+def eligible(facts: RunFacts, row: Watched, default_branch: str | None) -> bool:
+    """A first attempt of one of the row's events, never a merge-group run;
+    a dispatch also needs the default branch of this repository."""
+    if facts.run_attempt != 1 or facts.event is Event.MERGE_GROUP or facts.event not in row.events:
+        return False
+    match row.action:
+        case Action.RERUN_FAILED:
+            return True
+        case Action.DISPATCH:
+            return (
+                default_branch is not None
+                and facts.head_branch == default_branch
+                and facts.head_repository_id == facts.repository_id
+            )
+
+
+@dataclass(frozen=True)
+class JobRow:
+    """One job of an attempt's listing, with each step's (name, conclusion)."""
+
+    id: int
+    name: str
+    conclusion: str | None
+    steps: tuple[tuple[str, str | None], ...]
+
+
+JOB_STEPS_JQ = ".jobs[] | {id, name, conclusion, steps: [(.steps // [])[] | {name, conclusion}]}"
+
+
+def parse_job_rows(text: str) -> list[JobRow]:
+    """Parse one JSON object per line (`JOB_STEPS_JQ`); anything else is refused."""
+    rows: list[JobRow] = []
+    for line in text.splitlines():
+        try:
+            obj = json.loads(line)
+        except (ValueError, RecursionError) as exc:
+            raise PolicyError(f"job listing has a non-JSON line {line[:200]!r}") from exc
+        job_id, name, conclusion, steps = (
+            obj.get(k) if isinstance(obj, dict) else None for k in ("id", "name", "conclusion", "steps")
+        )
+        if not isinstance(job_id, int) or isinstance(job_id, bool) or job_id < 1:
+            raise PolicyError("job listing has a malformed job id")
+        if not isinstance(name, str) or not name or not (conclusion is None or isinstance(conclusion, str)):
+            raise PolicyError(f"job {job_id} has a malformed name or conclusion")
+        if not isinstance(steps, list):
+            raise PolicyError(f"job {job_id} has no steps list")
+        parsed: list[tuple[str, str | None]] = []
+        for st in steps:
+            sname = st.get("name") if isinstance(st, dict) else None
+            sconc = st.get("conclusion") if isinstance(st, dict) else None
+            if not isinstance(sname, str) or not (sconc is None or isinstance(sconc, str)):
+                raise PolicyError(f"job {job_id} has a malformed step")
+            parsed.append((sname, sconc))
+        rows.append(JobRow(job_id, name, conclusion, tuple(parsed)))
+    if len(rows) != len({r.id for r in rows}):
+        raise PolicyError("job listing repeats an id")
+    return rows
+
+
+def sole_failed_job(rows: list[JobRow], sole: SoleFailure) -> int | None:
+    """The id of the one failed job, when exactly one job failed, it is
+    `sole.job`, and its one unpassed step is `sole.step` concluding `failure`
+    (every other step passed). Any other shape proves nothing."""
+    failed = [r for r in rows if r.conclusion not in PASSED_CONCLUSIONS]
+    if len(failed) != 1 or failed[0].name != sole.job:
+        return None
+    unpassed = [st for st in failed[0].steps if st[1] not in PASSED_CONCLUSIONS]
+    if unpassed != [(sole.step, "failure")]:
+        return None
+    return failed[0].id
+
+
+@dataclass(frozen=True)
+class Decision:
+    """The verdict: an action and, for a dispatch, what to dispatch where.
+    `action is None` is no recovery."""
+
+    action: Action | None
+    workflow: str = ""
+    default_branch: str = ""
+
+
+NO_ACTION = Decision(None)
+
+
+def render(decision: Decision) -> str:
+    """The step-output lines for a decision; the one place a verdict becomes text."""
+    match decision.action:
+        case None:
+            return "action=none"
+        case Action.RERUN_FAILED:
+            return f"action={Action.RERUN_FAILED.value}"
+        case Action.DISPATCH:
+            return (
+                f"action={Action.DISPATCH.value}\n"
+                f"workflow={decision.workflow}\n"
+                f"default_branch={decision.default_branch}"
+            )
+
+
+def decide_run(
+    facts: RunFacts,
+    default_branch: str | None,
+    failed_ids: Callable[[], list[int]],
+    job_rows: Callable[[], list[JobRow]],
+    evidence: Callable[[int, Classifier], Evidence | None],
+) -> Decision:
+    """The decision for one run: its row by path, its eligibility, the
+    failure's shape, then the evidence of every failed job."""
+    row = watched_for(facts.path)
+    if row is None or not eligible(facts, row, default_branch):
+        return NO_ACTION
+    classifier = Classifier.of(row.signatures, row.vetoes)
+    if row.sole_failure is None:
+        ids = failed_ids()
+    else:
+        sole = sole_failed_job(job_rows(), row.sole_failure)
+        ids = [] if sole is None else [sole]
+    if not ids or len(ids) > MAX_FAILED_JOBS or not decide([evidence(j, classifier) for j in ids]):
+        return NO_ACTION
+    match row.action:
+        case Action.RERUN_FAILED:
+            return Decision(Action.RERUN_FAILED)
+        case Action.DISPATCH:
+            if default_branch is None:
+                return NO_ACTION
+            return Decision(Action.DISPATCH, row.file, default_branch)
+
+
+def _gh_json(args: list[str]) -> object:
+    try:
+        return json.loads(_gh_text(args))
+    except (ValueError, RecursionError) as exc:
+        raise PolicyError(f"`gh api {args[0]}` did not answer JSON") from exc
+
+
+def _default_branch(repo: str) -> str:
+    branch = _get(_gh_json([f"repos/{repo}"]), "default_branch")
+    if not isinstance(branch, str) or not _BRANCH_RE.fullmatch(branch):
+        raise PolicyError("repository default_branch is not a plain branch name")
+    return branch
+
+
+def run_decide(repo: str, run_id: str) -> Decision:
+    if not _REPO_RE.fullmatch(repo):
         raise PolicyError(f"REPO {repo!r} is not owner/name")
     if not run_id.isascii() or not run_id.isdigit():
         raise PolicyError(f"RUN_ID {run_id!r} is not a decimal id")
-    listing = _gh_text(
-        [
-            f"repos/{repo}/actions/runs/{run_id}/attempts/1/jobs",
-            "--paginate",
-            "--jq",
-            JOBS_JQ,
-        ]
+    facts = parse_run(_gh_json([f"repos/{repo}/actions/runs/{run_id}"]))
+    row = watched_for(facts.path)
+    if row is None:
+        return NO_ACTION
+    default_branch: str | None = None
+    match row.action:
+        case Action.RERUN_FAILED:
+            pass
+        case Action.DISPATCH:
+            default_branch = _default_branch(repo)
+    jobs = f"repos/{repo}/actions/runs/{run_id}/attempts/1/jobs"
+    return decide_run(
+        facts,
+        default_branch,
+        lambda: failed_job_ids(_gh_text([jobs, "--paginate", "--jq", JOBS_JQ])),
+        lambda: parse_job_rows(_gh_text([jobs, "--paginate", "--jq", JOB_STEPS_JQ])),
+        lambda j, c: _job_evidence(repo, j, c),
     )
-    ids = failed_job_ids(listing)
-    if not ids or len(ids) > MAX_FAILED_JOBS:
-        return False
-    return decide([_job_evidence(repo, j) for j in ids])
 
 
-def _job_sources(repo: str, job_id: int) -> tuple[Evidence | None, Evidence | None]:
+def _job_sources(
+    repo: str, job_id: int, classifier: Classifier = CI_CLASSIFIER
+) -> tuple[Evidence | None, Evidence | None]:
     """The scanned log and annotations of one job, each None when unreadable."""
     try:
-        log = scan(_gh_lines([f"repos/{repo}/actions/jobs/{job_id}/logs"]))
+        log = scan(_gh_lines([f"repos/{repo}/actions/jobs/{job_id}/logs"]), classifier)
     except (PolicyError, OSError, subprocess.SubprocessError):
         log = None
     try:
         notes = scan(
-            _gh_lines([f"repos/{repo}/check-runs/{job_id}/annotations", "--paginate", "--jq", ".[].message"])
+            _gh_lines([f"repos/{repo}/check-runs/{job_id}/annotations", "--paginate", "--jq", ".[].message"]),
+            classifier,
         )
     except (PolicyError, OSError, subprocess.SubprocessError):
         notes = None
@@ -370,7 +694,15 @@ def run_cancel_decision(repo: str, run_id: str, attempt: str, producer: str) -> 
 def signature_errors(signatures: tuple[tuple[str, str], ...], markers: tuple[str, ...]) -> list[str]:
     """Return why the signature/marker tables could fail open, or []."""
     errors: list[str] = []
-    probes = ("", " ", "error", "FAIL", "test failed", "error: could not compile `ipe`")
+    probes = (
+        "",
+        " ",
+        "error",
+        "FAIL",
+        "test failed",
+        "error: could not compile `ipe`",
+        "Fetching artifact metadata failed. Is githubstatus.com reporting issues",
+    )
     for where, table in (("signature", [p for _, p in signatures]), ("marker", list(markers))):
         if not table:
             errors.append(f"the {where} table is empty")
@@ -392,6 +724,37 @@ def signature_errors(signatures: tuple[tuple[str, str], ...], markers: tuple[str
     for sid, _ in signatures:
         if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", sid or ""):
             errors.append(f"signature id {sid!r} is not kebab-case")
+    for _, pat in signatures:
+        for veto in markers:
+            if isinstance(pat, str) and isinstance(veto, str) and pat and veto and (pat in veto or veto in pat):
+                errors.append(f"signature {pat!r} and veto {veto!r} overlap; a veto must stay distinguishable")
+    return errors
+
+
+def table_errors(table: tuple[Watched, ...] = WATCHED) -> list[str]:
+    """Return why the watched table could recover a run it must not, or []."""
+    errors: list[str] = []
+    paths = [w.path for w in table]
+    if not table:
+        errors.append("the watched table is empty")
+    if len(paths) != len(set(paths)):
+        errors.append("the watched table repeats a path")
+    for w in table:
+        if not re.fullmatch(r"\.github/workflows/[a-z0-9][a-z0-9-]*\.yml", w.path):
+            errors.append(f"watched path {w.path!r} is not a .github/workflows/*.yml file")
+        if not w.events:
+            errors.append(f"{w.path}: no eligible event")
+        if Event.MERGE_GROUP in w.events:
+            errors.append(f"{w.path}: a merge-group run is never recovered")
+        errors += [f"{w.path}: {e}" for e in signature_errors(w.signatures, w.vetoes)]
+        match w.action:
+            case Action.RERUN_FAILED:
+                pass
+            case Action.DISPATCH:
+                if Event.WORKFLOW_DISPATCH in w.events:
+                    errors.append(f"{w.path}: a dispatch row admitting `workflow_dispatch` would recover its own recovery")
+                if w.sole_failure is None:
+                    errors.append(f"{w.path}: a dispatch row names no sole failed step")
     return errors
 
 
@@ -460,13 +823,43 @@ def retry_errors(root: str = REPO_ROOT) -> list[str]:
     return errors
 
 
-RERUN_IF = "steps.gate.outputs.rerun == 'true'"
 DECIDE_INVOCATION = "python3 .github/ci/rerun_policy.py --decide"
 DECIDE_ENV = {
     "GH_TOKEN": "${{ secrets.PROMOTE_TOKEN || secrets.GITHUB_TOKEN }}",
     "REPO": "${{ github.repository }}",
     "RUN_ID": "${{ github.event.workflow_run.id }}",
 }
+
+
+@dataclass(frozen=True)
+class ActingStep:
+    """The one step that carries out an action: its gate, its command, and
+    the exact env it reads. Every value comes from the decide step's outputs
+    or the repository, never from the triggering event's display fields."""
+
+    verb: str
+    command: str
+    env: dict[str, str]
+
+    def gate(self, action: Action) -> str:
+        return f"steps.gate.outputs.action == '{action.value}'"
+
+
+def acting_step(action: Action) -> ActingStep:
+    match action:
+        case Action.RERUN_FAILED:
+            return ActingStep("gh run rerun", 'gh run rerun --failed "$RUN_ID" --repo "$REPO"', DECIDE_ENV)
+        case Action.DISPATCH:
+            return ActingStep(
+                "gh workflow run",
+                'gh workflow run "$WORKFLOW_FILE" --ref "$DEFAULT_BRANCH" --repo "$REPO"',
+                {
+                    "GH_TOKEN": DECIDE_ENV["GH_TOKEN"],
+                    "REPO": DECIDE_ENV["REPO"],
+                    "WORKFLOW_FILE": "${{ steps.gate.outputs.workflow }}",
+                    "DEFAULT_BRANCH": "${{ steps.gate.outputs.default_branch }}",
+                },
+            )
 
 
 def _strip_expr(text: str) -> str:
@@ -477,13 +870,13 @@ def _strip_expr(text: str) -> str:
 
 
 def wiring_errors(workflow: dict) -> list[str]:
-    """Return why rerun-failed-once.yml could rerun without a `true` verdict, or []."""
+    """Return why rerun-failed-once.yml could act without its exact verdict, or []."""
     jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
     if not isinstance(jobs, dict) or not jobs:
         return ["rerun-failed-once.yml has no jobs"]
     errors: list[str] = []
     decide_steps: list[dict] = []
-    rerun_steps: list[tuple[str, dict]] = []
+    acting: dict[Action, list[dict]] = {a: [] for a in Action}
     for job_id, job in jobs.items():
         steps = job.get("steps") if isinstance(job, dict) else None
         if not isinstance(steps, list):
@@ -495,8 +888,9 @@ def wiring_errors(workflow: dict) -> list[str]:
                 continue
             if DECIDE_INVOCATION in run:
                 decide_steps.append(step)
-            if "gh run rerun" in run:
-                rerun_steps.append((job_id, step))
+            for action in Action:
+                if acting_step(action).verb in run:
+                    acting[action].append(step)
     if len(decide_steps) != 1:
         errors.append(f"exactly one step must run `{DECIDE_INVOCATION}`, found {len(decide_steps)}")
     elif decide_steps[0].get("id") != "gate":
@@ -510,15 +904,100 @@ def wiring_errors(workflow: dict) -> list[str]:
         for key in ("if", "continue-on-error"):
             if key in gate:
                 errors.append(f"the decide step must not set `{key}`")
-    if len(rerun_steps) != 1:
-        errors.append(f"exactly one step may run `gh run rerun`, found {len(rerun_steps)}")
-    else:
-        _, step = rerun_steps[0]
+    for action, steps in acting.items():
+        want = acting_step(action)
+        if len(steps) != 1:
+            errors.append(f"exactly one step may run `{want.verb}`, found {len(steps)}")
+            continue
+        step = steps[0]
         cond = step.get("if")
-        if not isinstance(cond, str) or _strip_expr(cond) != RERUN_IF:
-            errors.append(f"the rerun step's `if:` must be exactly `{RERUN_IF}`, got {cond!r}")
+        if not isinstance(cond, str) or _strip_expr(cond) != want.gate(action):
+            errors.append(f"the `{want.verb}` step's `if:` must be exactly `{want.gate(action)}`, got {cond!r}")
         if "continue-on-error" in step:
-            errors.append("the rerun step must not set `continue-on-error`")
+            errors.append(f"the `{want.verb}` step must not set `continue-on-error`")
+        if step.get("env") != want.env:
+            errors.append(f"the `{want.verb}` step's env must be exactly {want.env}")
+        lines = [ln.strip() for ln in step.get("run", "").splitlines() if want.verb in ln]
+        if lines != [want.command]:
+            errors.append(f"the `{want.verb}` step must run exactly `{want.command}`, got {lines!r}")
+    return errors
+
+
+def _triggers(doc: object) -> object:
+    """A workflow's `on:` mapping (PyYAML reads the bare key `on` as `True`)."""
+    if not isinstance(doc, dict):
+        return None
+    return doc.get(True, doc.get("on"))
+
+
+def trigger_errors(rerun_workflow: dict, watched_docs: dict[str, object]) -> list[str]:
+    """The trigger's `workflow_run.workflows` must name exactly the watched
+    workflows, each by the `name:` of the file at its table path."""
+    on = _triggers(rerun_workflow)
+    wr = on.get("workflow_run") if isinstance(on, dict) else None
+    listed = wr.get("workflows") if isinstance(wr, dict) else None
+    if not isinstance(listed, list) or not all(isinstance(n, str) for n in listed):
+        return ["rerun-failed-once.yml's `on.workflow_run.workflows` is not a list of names"]
+    errors: list[str] = []
+    names: list[str] = []
+    for w in WATCHED:
+        doc = watched_docs.get(w.path)
+        name = doc.get("name") if isinstance(doc, dict) else None
+        if not isinstance(name, str) or not name:
+            errors.append(f"{w.path} has no `name:`; the trigger cannot key on it")
+            continue
+        names.append(name)
+    if len(listed) != len(set(listed)) or set(listed) != set(names):
+        errors.append(f"`on.workflow_run.workflows` must equal the watched names {sorted(names)}, got {listed!r}")
+    return errors
+
+
+PAGES_ACTIONS = ("actions/upload-pages-artifact@", "actions/deploy-pages@")
+
+
+def dispatch_target_errors(row: Watched, doc: object) -> list[str]:
+    """A dispatch target is latest-wins and its failure shape means what it says."""
+    where = row.path
+    errors: list[str] = []
+    if not isinstance(doc, dict):
+        return [f"{where} is not a workflow mapping"]
+    on = _triggers(doc)
+    if not isinstance(on, dict) or "workflow_dispatch" not in on:
+        errors.append(f"{where} does not declare `workflow_dispatch`; a recovery cannot dispatch it")
+    conc = doc.get("concurrency")
+    group = conc.get("group") if isinstance(conc, dict) else None
+    if not isinstance(group, str) or not group or "${{" in group:
+        errors.append(f"{where}: `concurrency.group` must be one literal, so the newest run wins")
+    if not isinstance(conc, dict) or conc.get("cancel-in-progress") is not False:
+        errors.append(f"{where}: `concurrency.cancel-in-progress` must be literal false")
+    sole = row.sole_failure
+    if sole is None:
+        return errors + [f"{where}: a dispatch row names no sole failed step"]
+    jobs = doc.get("jobs")
+    job = jobs.get(sole.job) if isinstance(jobs, dict) else None
+    steps = job.get("steps") if isinstance(job, dict) else None
+    if not isinstance(steps, list):
+        return errors + [f"{where}: job {sole.job!r} has no steps list"]
+    for key in ("if", "continue-on-error"):
+        if key in job:
+            errors.append(f"{where}: job {sole.job!r} must not set `{key}`")
+    named = [st for st in steps if isinstance(st, dict) and st.get("name") == sole.step]
+    if len(named) != 1:
+        errors.append(f"{where}: job {sole.job!r} must hold exactly one step named {sole.step!r}")
+    for prefix in PAGES_ACTIONS:
+        users = [st for st in steps if isinstance(st, dict) and str(st.get("uses", "")).startswith(prefix)]
+        if len(users) != 1:
+            errors.append(f"{where}: job {sole.job!r} must use {prefix.rstrip('@')} exactly once")
+        for st in users:
+            with_ = st.get("with")
+            for key in ("name", "artifact_name"):
+                if isinstance(with_, dict) and key in with_:
+                    errors.append(f"{where}: {prefix.rstrip('@')} must not override `{key}`")
+            for key in ("if", "continue-on-error"):
+                if key in st:
+                    errors.append(f"{where}: {prefix.rstrip('@')} must not set `{key}`")
+    if len(named) == 1 and not str(named[0].get("uses", "")).startswith(PAGES_ACTIONS[1]):
+        errors.append(f"{where}: step {sole.step!r} must be the deploy-pages step")
     return errors
 
 
@@ -527,21 +1006,39 @@ def lint(root: str = REPO_ROOT) -> int:
     import strict_yaml  # noqa: PLC0415  # PyYAML-backed; only `lint` needs it
 
     errors = (
-        signature_errors(SIGNATURES, TEST_FAILURE_MARKERS)
+        table_errors()
         + proven_marker_errors(PROVEN_TEST_RED_MARKERS, TEST_FAILURE_MARKERS)
         + retry_errors(root)
     )
+    docs: dict[str, object] = {}
+    for w in WATCHED:
+        try:
+            with open(os.path.join(root, w.path), encoding="utf-8") as fh:
+                docs[w.path] = strict_yaml.safe_load(fh)
+        except Exception as exc:  # noqa: BLE001  # any read or parse failure is a refusal
+            errors.append(f"{w.path} is unreadable: {exc}")
+    for w in WATCHED:
+        match w.action:
+            case Action.RERUN_FAILED:
+                pass
+            case Action.DISPATCH:
+                if w.path in docs:
+                    errors += dispatch_target_errors(w, docs[w.path])
     path = os.path.join(root, ".github", "workflows", "rerun-failed-once.yml")
     try:
         with open(path, encoding="utf-8") as fh:
-            errors += wiring_errors(strict_yaml.safe_load(fh))
+            rerun_doc = strict_yaml.safe_load(fh)
+        errors += wiring_errors(rerun_doc) + trigger_errors(rerun_doc, docs)
     except Exception as exc:  # noqa: BLE001  # any read or parse failure is a refusal
         errors.append(f"rerun-failed-once.yml is unreadable: {exc}")
     for err in errors:
         print(f"rerun policy: {err}", file=sys.stderr)
     if errors:
         return 1
-    print(f"rerun policy: {len(SIGNATURES)} infra signatures, no test retries, rerun gated on `true`.")
+    print(
+        f"rerun policy: {len(WATCHED)} watched workflows, no test retries, "
+        "each recovery gated on its exact action word."
+    )
     return 0
 
 
@@ -563,13 +1060,13 @@ def main(argv: list[str]) -> int:
     if argv == ["--decide"]:
         run_id = os.environ.get("RUN_ID", "")
         try:
-            verdict = run_decide(os.environ.get("REPO", ""), run_id)
+            decision = run_decide(os.environ.get("REPO", ""), run_id)
         except (PolicyError, OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
-            print(f"rerun policy: {exc} — no rerun", file=sys.stderr)
-            verdict = False
-        word = "true" if verdict else "false"
-        print(f"rerun policy: run {run_id!r} infra-only verdict: {word}")
-        return write_output(os.environ.get("GITHUB_OUTPUT", ""), f"rerun={word}")
+            print(f"rerun policy: {exc} — no recovery", file=sys.stderr)
+            decision = NO_ACTION
+        out = render(decision)
+        print(f"rerun policy: run {run_id!r} verdict: {out.splitlines()[0]}")
+        return write_output(os.environ.get("GITHUB_OUTPUT", ""), out)
     if argv == ["--proven-test-red"]:
         run_id = os.environ.get("RUN_ID", "")
         producer = os.environ.get("PRODUCER", "")
