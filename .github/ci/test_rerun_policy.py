@@ -574,7 +574,7 @@ WORKFLOW = {
     "name": "rerun-failed-once",
     "on": {"workflow_run": {"workflows": ["Build & test"], "types": ["completed"]}},
     "permissions": dict(rp.WORKFLOW_PERMISSIONS),
-    "jobs": {"rerun": {"runs-on": rp.JOB_RUNNER, "steps": [CHECKOUT, GATE, RERUN, DISPATCH]}},
+    "jobs": {"rerun": {"runs-on": rp.JOB_RUNNER, "if": rp.JOB_IF, "steps": [CHECKOUT, GATE, RERUN, DISPATCH]}},
 }
 
 
@@ -750,6 +750,34 @@ class WiringTest(unittest.TestCase):
                 put(wf, value)
                 self.assertTrue(rp.wiring_errors(wf))
 
+    def test_type_confused_or_ungated_shape_refused(self) -> None:
+        # `1 == True` and `0 == False` in Python: an integer key or value
+        # compares equal to the boolean the closed set names, yet GitHub reads
+        # it as other text. The job's own eligibility `if:` is pinned too.
+        def on_as_int(wf: dict) -> None:
+            wf[1] = wf.pop("on")
+
+        def with_int(wf: dict) -> None:
+            wf["jobs"]["rerun"]["steps"][0]["with"]["persist-credentials"] = 0
+
+        def cone_int(wf: dict) -> None:
+            wf["jobs"]["rerun"]["steps"][0]["with"]["sparse-checkout-cone-mode"] = 0
+
+        def job_if_widened(wf: dict) -> None:
+            wf["jobs"]["rerun"]["if"] = "github.event.workflow_run.run_attempt == 1"
+
+        def job_if_absent(wf: dict) -> None:
+            del wf["jobs"]["rerun"]["if"]
+
+        def job_if_true(wf: dict) -> None:
+            wf["jobs"]["rerun"]["if"] = "${{ true }}"
+
+        for mutate in (on_as_int, with_int, cone_int, job_if_widened, job_if_absent, job_if_true):
+            with self.subTest(mutate.__name__):
+                wf = copy.deepcopy(WORKFLOW)
+                mutate(wf)
+                self.assertTrue(rp.wiring_errors(wf))
+
     def test_line_split_divergence_refused(self) -> None:
         # Python's `splitlines`/`strip` break or trim on characters bash keeps
         # inside one line; the lint's lines must be bash's lines.
@@ -760,7 +788,7 @@ class WiringTest(unittest.TestCase):
                 self.assertTrue(rp.wiring_errors(wf))
 
     def test_acting_echo_secret_or_workflow_command_refused(self) -> None:
-        for line in ('echo "$GH_TOKEN"', 'echo "::add-mask::$REPO"', 'echo "$GITHUB_ENV"', 'echo "$WORKFLOW_FILE"'):
+        for line in ('echo "$GH_TOKEN"', 'echo "::add-mask::$REPO"', 'echo "##[add-mask]$REPO"', 'echo "$GITHUB_ENV"', 'echo "$WORKFLOW_FILE"'):
             with self.subTest(line):
                 wf = copy.deepcopy(WORKFLOW)
                 wf["jobs"]["rerun"]["steps"][2]["run"] += line + "\n"
