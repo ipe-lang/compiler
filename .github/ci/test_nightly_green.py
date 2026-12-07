@@ -141,7 +141,7 @@ class FakeApi:
     Every other producer's main listing is `others[workflow]`, by default one green run;
     `others_own[workflow]` is its commit listing, empty by default.
     `by_id` answers a run's own document, by default its most recently served listed copy.
-    `jobs[rid]` answers run rid's job listing pages; by default one page holding every
+    `jobs[(rid, attempt)]`, else `jobs[rid]`, answers run rid's job listing pages; by default one page holding every
     nightly-gate job of its producer, concluded as the run's freshest copy concluded,
     stamped with that copy's attempt. `job_attempts` records the attempt every jobs read names.
     `annotations[job_id]` answers that job's check-run annotation listing (an exception is
@@ -238,9 +238,9 @@ class FakeApi:
             self.judged[rid] = judged
         return doc
 
-    def _job_pages(self, rid: int, page: int) -> object:
-        if rid in self.jobs:
-            pages = self.jobs[rid]
+    def _job_pages(self, rid: int, page: int, attempt: int) -> object:
+        if (rid, attempt) in self.jobs or rid in self.jobs:
+            pages = self.jobs[(rid, attempt)] if (rid, attempt) in self.jobs else self.jobs[rid]
             return pages[page - 1] if page <= len(pages) else {"total_count": pages[0].get("total_count"), "jobs": []}
         run = self.judged[rid]
         (producer,) = [p for p in self.known.values() if p.path == run.get("path")]
@@ -283,8 +283,9 @@ class FakeApi:
             rid, rest = path.split("/actions/runs/", 1)[1].split("/", 1)
             if not rest.startswith("attempts/"):
                 raise AssertionError(f"jobs read not bound to an attempt: {path}")
-            self.job_attempts.append(int(rest.split("/", 2)[1]))
-            return self._job_pages(int(rid), int(path.rsplit("page=", 1)[-1]))
+            attempt = int(rest.split("/", 2)[1])
+            self.job_attempts.append(attempt)
+            return self._job_pages(int(rid), int(path.rsplit("page=", 1)[-1]), attempt)
         if path.startswith(f"repos/{REPO}/actions/runs/"):
             return self._reread(int(path.rsplit("/", 1)[-1]))
         if f"repos/{REPO}/actions/runs?" in path:
@@ -1795,6 +1796,52 @@ class NotAcquiredRunTest(unittest.TestCase):
         real = _jobs_page(10, (ASAN, "failure"))["jobs"][0]
         reasons = _verdict(_unacquired_api(rerun, _green(9, 20), odd={10: (real,)}))
         self.assertTrue(any("status is 'in_progress'" in r for r in reasons), reasons)
+
+    def test_unacquired_rerun_never_erases_an_earlier_real_red(self) -> None:
+        # Attempt 1 failed for real; its re-run was never acquired. The red at this commit stands.
+        real = _jobs_page(10, (ASAN, "failure"))["jobs"][0]
+        again = _unacquired_job(10, ASAN, attempt=2)
+        completed = _failed(10, 2, run_attempt=2)
+        in_flight = _run(id=10, run_attempt=3, status="in_progress", conclusion=None, created_at=_stamp(timedelta(hours=2)))
+        for what, run in (("completed", completed), ("re-run in flight", in_flight)):
+            with self.subTest(what):
+                api = _unacquired_api(run, _green(9, 20), odd={10: (again,)})
+                api.jobs[(10, 1)] = _ci_page(10, real)
+                reasons = _verdict(api)
+                self.assertTrue(reasons)
+                self.assertFalse(any("passed over" in r for r in reasons), reasons)
+                self.assertTrue(any("/runs/10/attempts/1/" in c for c in api.calls), api.calls)
+                # Control: an earlier attempt also never acquired is passed over.
+                api = _unacquired_api(run, _green(9, 20), odd={10: (again,)})
+                first = _unacquired_job(10, ASAN, attempt=1)
+                api.jobs[(10, 1)] = _ci_page(10, first)
+                api.annotations[first["id"]] = copy.deepcopy(NOT_ACQUIRED_ANNOTATIONS)
+                self.assertEqual(_verdict(api), [])
+
+    def test_earlier_attempt_unreadable_or_too_many_stands(self) -> None:
+        again = _unacquired_job(10, ASAN, attempt=2)
+        api = _unacquired_api(_failed(10, 2, run_attempt=2), _green(9, 20), odd={10: (again,)})
+        api.jobs[(10, 1)] = [{"total_count": 1, "jobs": []}]
+        reasons = _verdict(api)
+        self.assertTrue(reasons)
+        self.assertFalse(any("passed over" in r for r in reasons), reasons)
+        many = ng.MAX_PROBED_ATTEMPTS + 1
+        last = _unacquired_job(10, ASAN, attempt=many)
+        api = _unacquired_api(_failed(10, 2, run_attempt=many), _green(9, 20), odd={10: (last,)})
+        for attempt in range(1, many):
+            job = _unacquired_job(10, ASAN, attempt=attempt)
+            api.jobs[(10, attempt)] = _ci_page(10, job, attempt=attempt)
+            api.annotations[job["id"]] = copy.deepcopy(NOT_ACQUIRED_ANNOTATIONS)
+        reasons = _verdict(api)
+        self.assertTrue(reasons)
+        self.assertFalse(any("passed over" in r for r in reasons), reasons)
+        self.assertFalse(any("/runs/10/attempts/1/" in c for c in api.calls), api.calls)
+
+    def test_unknown_annotation_level_is_acquired(self) -> None:
+        odd = [*copy.deepcopy(NOT_ACQUIRED_ANNOTATIONS), {**NOT_ACQUIRED_ANNOTATIONS[0], "annotation_level": "error"}]
+        self.assertEqual(ng.acquisition(_unacquired_job(5, ASAN), odd), ng.Acquired())
+        absent = [*copy.deepcopy(NOT_ACQUIRED_ANNOTATIONS), {"message": "x"}]
+        self.assertEqual(ng.acquisition(_unacquired_job(5, ASAN), absent), ng.Acquired())
 
     def test_first_attempt_in_flight_never_selected(self) -> None:
         # An attempt-1 run in flight has no earlier attempt to probe; it is not a candidate at all (unchanged).

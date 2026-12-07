@@ -29,7 +29,11 @@ never counted green, and only on positive proof (`Acquisition`). Every job the
 rules above refuse — in the attempt a re-run in flight replaces, for such a
 run — must be `NotAcquired`: concluded `cancelled` with no steps, no runner id
 and no runner name, its check run carrying the failure annotation
-`NOT_ACQUIRED_MESSAGE` and no other failure annotation. A missing, unreadable,
+`NOT_ACQUIRED_MESSAGE` and no other failure annotation. Every earlier attempt
+of the run must refuse nothing but `NotAcquired` jobs too: a real red in an
+earlier attempt is evidence a later unacquired re-run does not erase, and a
+run with more than `MAX_PROBED_ATTEMPTS` attempts to read is never passed
+over. A missing, unreadable,
 truncated or malformed piece leaves the job acquired, and the run is judged as
 it stands (red). A passed-over run hands the verdict to the next older run of
 the same filter, judged by every rule here, `MAX_AGE_H` included; more than
@@ -122,6 +126,10 @@ NOT_ACQUIRED_MESSAGE = "The job was not acquired by Runner of type hosted even a
 ANNOTATIONS_PAGE = 100
 # Runs in a row one producer's verdict may pass over as never acquired.
 MAX_EVIDENCE_FREE_SKIPS = 3
+# Attempts of one run read to prove it never acquired; a run re-run more often is judged as it stands.
+MAX_PROBED_ATTEMPTS = 4
+# The check-run annotation levels GitHub serves; any other level is an unknown shape, never a proof.
+ANNOTATION_LEVELS = frozenset({"notice", "warning", "failure"})
 VERDICT_INVOCATION = "python3 .github/ci/nightly_green.py --verdict"
 EXPECTED_ENV = {
     "EVENT_NAME": "${{ github.event_name }}",
@@ -340,7 +348,8 @@ def newest_run(
     completion are matched client-side, and the newest by `created_at` is
     chosen. A run re-running (attempt above 1, not completed) already
     concluded once, so it is a candidate: it shadows every older run and is
-    judged unfinished, never skipped for an older green. A listing only ever
+    judged unfinished, skipped for an older run only when the attempts it
+    replaces are proven never acquired (`attempts_evidence_free`). A listing only ever
     omits runs, so the union is at least as fresh as any one listing. Any
     malformed listing or entry refuses.
     """
@@ -526,7 +535,7 @@ def acquisition(job: object, annotations: object) -> Acquisition:
         or len(annotations) >= ANNOTATIONS_PAGE
     ):
         return Acquired()
-    if not all(isinstance(a, dict) for a in annotations):
+    if not all(isinstance(a, dict) and a.get("annotation_level") in ANNOTATION_LEVELS for a in annotations):
         return Acquired()
     failures = [a for a in annotations if a.get("annotation_level") == "failure"]
     if not failures or any(a.get("message") != NOT_ACQUIRED_MESSAGE for a in failures):
@@ -543,9 +552,33 @@ def evidence_free(
     `classify` proves every refused job `NotAcquired`.
     """
     refused = [job for job in jobs if job_refusal(job, producer) is not None]
-    if not refused or missing_gates(jobs, producer, ran) or not all(_unacquired_shape(job) for job in refused):
+    return bool(refused) and not missing_gates(jobs, producer, ran) and only_unacquired(refused, classify)
+
+
+def only_unacquired(refused: list[dict], classify: Callable[[dict], Acquisition]) -> bool:
+    """Whether every job in `refused` is proven `NotAcquired` (vacuously true for none)."""
+    if not all(_unacquired_shape(job) for job in refused):
         return False
     return all(isinstance(classify(job), NotAcquired) for job in refused)
+
+
+def attempts_evidence_free(
+    attempts: list[list[dict]], producer: Producer, ran: frozenset[str] | None, classify: Callable[[dict], Acquisition]
+) -> bool:
+    """Whether a run whose attempts 1..n are `attempts` (oldest first) is proven never acquired.
+
+    The last attempt must be `evidence_free`; every earlier one may refuse
+    only `NotAcquired` jobs, since a real red there is evidence about the
+    run's commit that an unacquired re-run leaves standing.
+    """
+    if not attempts or len(attempts) > MAX_PROBED_ATTEMPTS:
+        return False
+    *earlier, last = attempts
+    if not evidence_free(last, producer, ran, classify):
+        return False
+    return all(
+        only_unacquired([job for job in jobs if job_refusal(job, producer) is not None], classify) for jobs in earlier
+    )
 
 
 def ancestry_errors(sha: object, compare: object, repo: str, run_repo: object) -> list[str]:
@@ -765,7 +798,17 @@ def _judge(
             return errors, False  # the run is red as it stands; unread evidence never passes it over
         raise
     errors = errors or job_errors(jobs, producer, ran)
-    return errors, bool(errors) and evidence_free(jobs, producer, ran, lambda job: _acquisition(repo, job))
+
+    def classify(job: dict) -> Acquisition:
+        return _acquisition(repo, job)
+
+    if not errors or probe > MAX_PROBED_ATTEMPTS or not evidence_free(jobs, producer, ran, classify):
+        return errors, False
+    try:
+        earlier = [_jobs(repo, run, attempt) for attempt in range(1, probe)]
+    except NightlyError:
+        return errors, False  # an earlier attempt unread may hold a real red: the run stands
+    return errors, attempts_evidence_free([*earlier, jobs], producer, ran, classify)
 
 
 def _proof_errors(
