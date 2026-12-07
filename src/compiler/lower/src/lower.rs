@@ -555,7 +555,7 @@ const fn succeed_family(kernel: KernelFn) -> Option<ipe_diagnostics::DecodeFamil
 ///
 /// These are exactly the payload shapes the backend hands to a runtime
 /// `curryN` helper; any other payload is reproduced by `.clone()`, uncurried.
-fn curried_succeed_arity(payload: &Expr) -> Option<usize> {
+const fn curried_succeed_arity(payload: &Expr) -> Option<usize> {
     match payload {
         Expr::FuncValue {
             ty: IrType::Fun(params, _),
