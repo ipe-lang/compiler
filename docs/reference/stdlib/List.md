@@ -216,7 +216,7 @@ concat [ [], [], [ 1 ] ] --> [ 1 ]
 ## `member`
 
 ```ipe
-member : a -> List a -> Bool
+member : equatable -> List equatable -> Bool
 ```
 
 `member x list` — `True` when `x` equals at least one element of `list`.
@@ -426,7 +426,7 @@ filterMap (\_ -> Nothing) [ 1, 2, 3 ] --> []
 ## `sortBy`
 
 ```ipe
-sortBy : (a -> b) -> List a -> List a
+sortBy : (a -> comparable) -> List a -> List a
 ```
 
 `sortBy key list` — stable ascending sort, comparing `key element`.
@@ -462,7 +462,7 @@ sortWith compare [ 3, 1, 2 ] --> [ 1, 2, 3 ]
 ## `sort`
 
 ```ipe
-sort : List a -> List a
+sort : List comparable -> List comparable
 ```
 
 `sort list` — stable ascending sort by the natural order of the elements.
@@ -480,7 +480,7 @@ sort [ "banana", "apple", "cherry" ] --> [ "apple", "banana", "cherry" ]
 ## `sum`
 
 ```ipe
-sum : List a -> a
+sum : List number -> number
 ```
 
 `sum list` — the arithmetic sum of all elements; `0` for the empty list.
@@ -499,7 +499,7 @@ An `Int` partial result outside the 64-bit range ends in a typed
 ## `product`
 
 ```ipe
-product : List a -> a
+product : List number -> number
 ```
 
 `product list` — the multiplicative product of all elements; `1` for the
@@ -517,7 +517,7 @@ An `Int` partial result outside the 64-bit range ends in a typed
 ## `maximum`
 
 ```ipe
-maximum : List a -> Maybe a
+maximum : List comparable -> Maybe comparable
 ```
 
 `maximum list` — `Just` the largest element, or `Nothing` for the empty list.
@@ -534,7 +534,7 @@ maximum [ "banana", "apple" ] --> Just "banana"
 ## `minimum`
 
 ```ipe
-minimum : List a -> Maybe a
+minimum : List comparable -> Maybe comparable
 ```
 
 `minimum list` — `Just` the smallest element, or `Nothing` for the empty list.
@@ -551,7 +551,7 @@ minimum [ "banana", "apple" ] --> Just "apple"
 ## `unique`
 
 ```ipe
-unique : List a -> List a
+unique : List equatable -> List equatable
 ```
 
 `unique list` — remove duplicate elements, keeping the first occurrence

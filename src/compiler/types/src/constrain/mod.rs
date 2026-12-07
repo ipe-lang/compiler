@@ -287,6 +287,11 @@ pub struct Builder<'a> {
     /// occurrence's fresh flex here, in traversal order. Scoped to exactly one
     /// signature instantiation by [`Builder::instantiate_logging_wildcards`].
     pub wildcard_log: Option<Vec<VarId>>,
+    /// While `Some`, [`Builder::instantiate_in`] gives each class-named
+    /// annotation variable of a flexible instantiation its class closure,
+    /// blamed at the span. Scoped to exactly one use of a typed binding by
+    /// [`Builder::instantiate_annotation_use`].
+    pub annotated_use: Option<Span>,
     /// One entry per *cross-module* reference to an untyped top-level binding
     /// (`Builder::current_home != source.0`). A same-module reference keeps
     /// sharing `untyped[key]` directly (unchanged monomorphic-within-module
@@ -522,13 +527,15 @@ pub struct SuperVar {
     pub home: ModuleHome,
     /// The kernel reference that imposed `bounds`, when one did.
     pub origin: Option<DutyOrigin>,
+    /// Whether the variable is a number literal's, which no generic type
+    /// can hold.
+    pub literal: bool,
 }
 
-/// A concrete-strength callback-result duty a kernel reference imposed.
+/// A callback-result duty a higher-order kernel reference imposed.
 ///
-/// The duty of [`ipe_kernels::HofResultDuty::Concrete`]: once solving ends,
-/// `var` must not be a function (or the wildcard); a variable that is still
-/// generic passes.
+/// Once solving ends, `var` must not be a function (or the wildcard); a
+/// variable that is still generic passes.
 pub struct CallbackResultCheck {
     /// The callback's final-result variable, minted for this kernel reference.
     pub var: VarId,
@@ -538,6 +545,9 @@ pub struct CallbackResultCheck {
     pub home: ModuleHome,
     /// The kernel reference that imposed the duty.
     pub origin: DutyOrigin,
+    /// The argument position of the callback returning `var`, the expression
+    /// a refusal blames when the reference is called directly.
+    pub callback_arg: Option<u8>,
 }
 
 /// A reference to a wildcard-`any`-return binding, tied to its body later.

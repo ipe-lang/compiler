@@ -4,7 +4,7 @@ use ipe_diagnostics::Located;
 
 use std::sync::Arc;
 
-use crate::ty::{DutyOrigin, SkolemName};
+use crate::ty::{Duty, DutyOrigin, SkolemName, VarName};
 
 use super::{
     BTreeMap, BTreeSet, BinopClass, Builder, Builtins, CallSite, Constraint, ConstraintOrigin,
@@ -85,6 +85,7 @@ impl<'a> Builder<'a> {
             signature_wildcards: Vec::new(),
             typed_wildcards: Vec::new(),
             wildcard_log: None,
+            annotated_use: None,
             pending_instantiations: Vec::new(),
             scheme_cache: RefCell::new(vec![SchemeSlot::Unresolved; StdlibKernel::COUNT]),
         };
@@ -259,9 +260,22 @@ impl<'a> Builder<'a> {
     /// named after the variable; any other instantiation mints a flex. A
     /// solver-tagged raw names no annotation variable, so a rigid for it is an
     /// internal bug, never an unnamed rigid.
+    ///
+    /// A class-named variable (`number`, `comparable1`) carries its class
+    /// closure from the start: rigid, it is a rigid super owing exactly the
+    /// closure; at a use of a typed binding, a super owing it. Its bounds are
+    /// the name's, never the body's.
     fn annotation_var(&mut self, raw: u32, rigid: bool) -> DResult<VarId> {
         if !rigid {
-            return self.flex();
+            let use_span = self.annotated_use;
+            let class = use_span.and_then(|_| {
+                SkolemName::of_annotation_var(raw)
+                    .and_then(|name| VarName::of_skolem(self.interner, name).class())
+            });
+            return match (class, use_span) {
+                (Some(class), Some(span)) => self.super_var(TyBounds::closure(class), span),
+                _ => self.flex(),
+            };
         }
         let name = SkolemName::of_annotation_var(raw).ok_or_else(|| Diagnostic::CompilerBug {
             where_: super::STAGE,
@@ -269,7 +283,14 @@ impl<'a> Builder<'a> {
                 "a signature's rigid type variable carries a solver id, not its annotation name"
                     .to_owned(),
         })?;
-        self.rigid(name)
+        match VarName::of_skolem(self.interner, name) {
+            VarName::Class(class) => self.uf.fresh(Content::Super {
+                rigid: Some(name),
+                bounds: TyBounds::closure(class),
+                origin: None,
+            }),
+            VarName::Plain | VarName::CompAppend => self.rigid(name),
+        }
     }
 
     pub fn structure(&mut self, f: FlatType) -> DResult<VarId> {
@@ -356,7 +377,13 @@ impl<'a> Builder<'a> {
     /// `span` is the operand span blamed if the variable later pins to a
     /// concrete type that does not actually support the operation.
     pub fn super_var(&mut self, bounds: TyBounds, span: Span) -> DResult<VarId> {
-        self.obligated_var(bounds, span, None)
+        self.obligated_var(bounds, span, None, false)
+    }
+
+    /// Mint the variable of the number literal at `span`: a number that is
+    /// `Int` or `Float` once solved, and never a generic `number`.
+    pub fn number_literal_var(&mut self, span: Span) -> DResult<VarId> {
+        self.obligated_var(TyBounds::add(), span, None, true)
     }
 
     /// Mint a super-typed flexible variable carrying the duty `bounds` the
@@ -369,7 +396,12 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> DResult<VarId> {
         let home = Arc::new(self.home()?);
-        self.obligated_var(bounds, span, Some(DutyOrigin::new(k, bounds, home, span)))
+        self.obligated_var(
+            bounds,
+            span,
+            Some(DutyOrigin::new(k, Duty::Bounds(bounds), home, span)),
+            false,
+        )
     }
 
     /// Mint a super-typed flexible variable owing `bounds`, imposed by
@@ -379,6 +411,7 @@ impl<'a> Builder<'a> {
         bounds: TyBounds,
         span: Span,
         origin: Option<DutyOrigin>,
+        literal: bool,
     ) -> DResult<VarId> {
         let v = self.uf.fresh(Content::Super {
             rigid: None,
@@ -392,6 +425,7 @@ impl<'a> Builder<'a> {
             span,
             home,
             origin,
+            literal,
         });
         Ok(v)
     }
@@ -665,6 +699,21 @@ impl<'a> Builder<'a> {
         Ok((var, vars, wildcards))
     }
 
+    /// [`Self::instantiate_tracked`] for a use, at `span`, of a typed binding.
+    ///
+    /// Each class-named variable of the annotation becomes a super owing its
+    /// class closure, so the type the use settles on is held to the name.
+    pub fn instantiate_annotation_use(
+        &mut self,
+        ty: &Ty,
+        span: Span,
+    ) -> DResult<(VarId, BTreeMap<u32, VarId>, Vec<VarId>)> {
+        let outer = self.annotated_use.replace(span);
+        let tracked = self.instantiate_tracked(ty);
+        self.annotated_use = outer;
+        tracked
+    }
+
     /// [`Self::instantiate_in`], appending the fresh flex of every wildcard
     /// `any` occurrence of `ty` to `wildcards` in traversal order. The log is
     /// active for this one instantiation only, so a constructor or pattern
@@ -787,6 +836,30 @@ impl<'a> Builder<'a> {
 }
 
 impl Builder<'_> {
+    /// The first annotation variable of `ty` named for `compappend`, a class
+    /// Ipê does not have.
+    fn compappend_var(&self, ty: &Ty) -> Option<SkolemName> {
+        let named = |raw: u32| {
+            SkolemName::of_annotation_var(raw)
+                .filter(|name| VarName::of_skolem(self.interner, *name) == VarName::CompAppend)
+        };
+        match ty {
+            Ty::Unit | Ty::Wildcard => None,
+            Ty::Var(raw) => named(*raw),
+            Ty::Fun(a, b) => self.compappend_var(a).or_else(|| self.compappend_var(b)),
+            Ty::Tuple(elems) | Ty::Con { args: elems, .. } => {
+                elems.iter().find_map(|e| self.compappend_var(e))
+            }
+            Ty::Record(fields, tail) => fields
+                .values()
+                .find_map(|f| self.compappend_var(f))
+                .or_else(|| match tail {
+                    RowTail::Open(raw) => named(*raw),
+                    RowTail::Closed => None,
+                }),
+        }
+    }
+
     /// Record a typed binding's annotation as its scheme in the top-level table.
     ///
     /// # Errors
@@ -828,6 +901,17 @@ impl Builder<'_> {
         let normalized = self
             .normalize_annotation_ty(expanded, name.span)
             .map_err(|d| InferError::sited_at_path(d, &home))?;
+        if let Some(compappend) = self.compappend_var(&normalized) {
+            return Err(InferError::sited_at_path(
+                crate::declared_class_refusal(
+                    self.interner,
+                    compappend,
+                    ipe_diagnostics::ClassRefusal::CompAppend,
+                    name.span,
+                ),
+                &home,
+            ));
+        }
         // A bare wildcard `any` in the annotation's RETURN position
         // severs the body from every use (see
         // [`Builder::tie_wildcard_any_uses_to_bodies`]); record the

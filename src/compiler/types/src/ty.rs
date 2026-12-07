@@ -30,8 +30,8 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use ipe_canon::ast as canon;
-use ipe_diagnostics::Span;
-use ipe_intern::Symbol;
+use ipe_diagnostics::{Span, TypeClass};
+use ipe_intern::{Interner, Symbol};
 use ipe_kernels::StdlibKernel;
 
 use crate::homed::ModuleHome;
@@ -287,11 +287,13 @@ pub struct TyBounds(u16);
 
 /// Declare every obligation flag of [`TyBounds`] exactly once.
 ///
-/// Each `NAME = n;` row becomes the private flag const `NAME = 1 << n`, an entry
-/// of [`TyBounds::ALL_BITS`] and a term of the `ALL` union, so a flag cannot be
-/// declared without entering both coverage lists the build-time proofs walk.
+/// Each `Variant => NAME = n;` row becomes the private flag const
+/// `NAME = 1 << n`, an entry of [`TyBounds::ALL_BITS`], a term of the `ALL`
+/// union and the [`ObligationBit`] variant `Variant`, so a flag cannot be
+/// declared without entering every coverage list the build-time proofs walk,
+/// nor without a row in the exhaustive [`obligation_class`] match.
 macro_rules! obligation_flags {
-    ($($(#[$doc:meta])* $name:ident = $bit:literal;)+) => {
+    ($($(#[$doc:meta])* $variant:ident => $name:ident = $bit:literal;)+) => {
         impl TyBounds {
             $($(#[$doc])* const $name: u16 = 1 << $bit;)+
 
@@ -306,43 +308,39 @@ macro_rules! obligation_flags {
             /// The OR of every declared obligation flag.
             const ALL: u16 = $(Self::$name)|+;
         }
+
+        /// One obligation flag of [`TyBounds`], by name.
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub enum ObligationBit {
+            $(#[doc = concat!("The `", stringify!($name), "` flag.")] $variant,)+
+        }
+
+        impl ObligationBit {
+            /// Every obligation flag, in declaration order.
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+
+            /// The single-bit obligation set this flag stands for.
+            #[must_use]
+            pub const fn bounds(self) -> TyBounds {
+                match self {
+                    $(Self::$variant => TyBounds(TyBounds::$name),)+
+                }
+            }
+        }
     };
 }
 
 obligation_flags! {
-    ADD = 0;
-    SUB = 1;
-    MUL = 2;
-    ORD = 3;
-    EQ = 4;
-    SET_ELEM = 5;
-    DICT_KEY = 6;
-    SHOW = 7;
+    Add => ADD = 0;
+    Sub => SUB = 1;
+    Mul => MUL = 2;
+    Ord => ORD = 3;
+    Eq => EQ = 4;
+    SetElem => SET_ELEM = 5;
+    DictKey => DICT_KEY = 6;
+    Show => SHOW = 7;
     /// The append obligation (`++` → `Appendable a ⊇ { String, List a }`).
-    APPEND = 8;
-    /// The higher-order-kernel callback-result obligation.
-    ///
-    /// This variable is the final RESULT of a callback arrow that a
-    /// higher-order kernel FULLY APPLIES at runtime — `b` in `List.map`'s
-    /// `(a -> b)`, the accumulator in `foldl`'s `(a -> b -> b)`, `v` in
-    /// `map2..5`'s `(a -> … -> v)`, and `b` in `andMap`'s payload
-    /// `Con (a -> b)`. `StdlibKernel::hof_result_vars` derives the set from
-    /// each kernel's scheme shape. It must not itself be a function: every
-    /// such runtime kernel takes an exact-arity closure, while the IR
-    /// FLATTENS a curried Ipê function into one multi-parameter `Fun` — so a
-    /// callback with residual arity (its result is another arrow) has no
-    /// sound lowering and would reach `cargo build` as E0593/E0277/E0308.
-    /// A callback whose result is `Con`-headed in the scheme (`andThen`,
-    /// `traverse`) needs no bit: a curried callback there is already a plain
-    /// type mismatch. Deliberately SHALLOW on structure (only the head,
-    /// never nested — see [`Self::has_hof_kernel_result`]): a
-    /// collection-of-functions payload is a different, already-gated hazard.
-    /// Fails CLOSED on a bare variable, exactly like every sibling bit. Tied
-    /// only for a kernel whose `StdlibKernel::hof_result_duty` is `Strict`;
-    /// the `Concrete` strength judges the solved type after solving instead
-    /// (`constrain::CallbackResultCheck`). See
-    /// `docs/adr/0001-language-semantics-and-types.md`.
-    HOF_KERNEL_RESULT = 9;
+    Append => APPEND = 8;
     /// The SQL-bind-parameter obligation: this variable is the ELEMENT type of
     /// a `List a` argument bound into `Db.exec` / `Db.query` / `Db.queryDecode`'s
     /// params position (raw scheme-var 0 for `exec`/`query`, var 1 for
@@ -356,7 +354,7 @@ obligation_flags! {
     /// call-site instantiation is left completely unconstrained (an empty
     /// `List a` argument) — see the `sql_param` arm of the numeric-defaulting
     /// loop in `crate::lib`.
-    SQL_PARAM = 10;
+    SqlParam => SQL_PARAM = 10;
     /// The interpolation obligation: this variable is rendered by `{{…}}`
     /// string interpolation or passed as a `Log.*With` attribute. Satisfied by
     /// exactly the closed scalar set in `crate::super_bounds::INTERPOLABLE`
@@ -364,7 +362,7 @@ obligation_flags! {
     /// the sealed runtime trait `IpeInterpolate`, implemented for those five
     /// types only. Defaulted to `String` when a call-site instantiation is
     /// left completely unconstrained (an empty `Log.*With` attribute list).
-    INTERPOLABLE = 11;
+    Interpolable => INTERPOLABLE = 11;
 }
 
 impl TyBounds {
@@ -431,12 +429,6 @@ impl TyBounds {
     pub const fn appendable() -> Self {
         Self(Self::APPEND)
     }
-    /// The higher-order-kernel callback-result obligation — see
-    /// [`Self::HOF_KERNEL_RESULT`].
-    #[must_use]
-    pub const fn hof_kernel_result() -> Self {
-        Self(Self::HOF_KERNEL_RESULT)
-    }
     /// The SQL-bind-parameter obligation — see [`Self::SQL_PARAM`].
     #[must_use]
     pub const fn sql_param() -> Self {
@@ -492,12 +484,6 @@ impl TyBounds {
     #[must_use]
     pub const fn has_append(self) -> bool {
         self.0 & Self::APPEND != 0
-    }
-    /// Whether the higher-order-kernel callback-result obligation is set —
-    /// see [`Self::HOF_KERNEL_RESULT`].
-    #[must_use]
-    pub const fn has_hof_kernel_result(self) -> bool {
-        self.0 & Self::HOF_KERNEL_RESULT != 0
     }
     /// Whether the SQL-bind-parameter obligation is set — see
     /// [`Self::SQL_PARAM`].
@@ -565,6 +551,228 @@ const _: () = {
     );
 };
 
+/// How a generic emission discharges one obligation bit.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ObligationClass {
+    /// A Rust trait bound on the emitted type parameter discharges it, so an
+    /// annotation variable may carry it.
+    Traited,
+    /// No Rust trait expresses it: lowering dispatches on the concrete type,
+    /// so only a variable that solves to a concrete type may owe it, never an
+    /// annotation variable.
+    ConcreteOnly,
+}
+
+/// The class of the obligation `bit`, decided once for every bit.
+///
+/// An exhaustive match with no wildcard: declaring a new flag without
+/// classifying it is a build error.
+#[must_use]
+pub const fn obligation_class(bit: ObligationBit) -> ObligationClass {
+    match bit {
+        ObligationBit::Add
+        | ObligationBit::Sub
+        | ObligationBit::Mul
+        | ObligationBit::Ord
+        | ObligationBit::Eq
+        | ObligationBit::SetElem
+        | ObligationBit::DictKey
+        | ObligationBit::Show
+        | ObligationBit::SqlParam
+        | ObligationBit::Interpolable => ObligationClass::Traited,
+        ObligationBit::Append => ObligationClass::ConcreteOnly,
+    }
+}
+
+impl TyBounds {
+    /// Every bit a Rust trait bound discharges ([`ObligationClass::Traited`]).
+    pub const TRAITED: Self = Self::of_class(ObligationClass::Traited);
+
+    /// Every bit only a concrete type meets ([`ObligationClass::ConcreteOnly`]).
+    pub const CONCRETE_ONLY: Self = Self::of_class(ObligationClass::ConcreteOnly);
+
+    /// The bits of `class`, folded from [`obligation_class`].
+    const fn of_class(class: ObligationClass) -> Self {
+        let mut acc = 0u16;
+        let mut rest = ObligationBit::ALL;
+        while let [bit, tail @ ..] = rest {
+            let same = matches!(
+                (obligation_class(*bit), class),
+                (ObligationClass::Traited, ObligationClass::Traited)
+                    | (ObligationClass::ConcreteOnly, ObligationClass::ConcreteOnly)
+            );
+            if same {
+                acc |= bit.bounds().0;
+            }
+            rest = tail;
+        }
+        Self(acc)
+    }
+
+    /// The bits of this set only a concrete type meets.
+    #[must_use]
+    pub const fn concrete_only(self) -> Self {
+        Self(self.0 & Self::CONCRETE_ONLY.0)
+    }
+}
+
+/// Build-time partition: the obligation classes cover every declared bit, and
+/// no bit sits in two.
+const _: () = {
+    let traited = TyBounds::TRAITED.0;
+    let concrete = TyBounds::CONCRETE_ONLY.0;
+    // IPE-RUST-AUDIT:ACCEPTED compile-time partition assert — evaluated by the
+    // build, never a runtime panic path.
+    assert!(
+        traited | concrete == TyBounds::ALL
+            && traited & concrete == 0
+            && ObligationBit::ALL.len() == TyBounds::ALL_BITS.len(),
+        "the obligation classes must partition TyBounds::ALL"
+    );
+};
+
+/// What an annotation variable's spelling declares about its bound.
+///
+/// Decided once per spelling by [`VarName::of_spelling`]; no other site reads
+/// the text of a type-variable name.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VarName {
+    /// No class prefix: a fully parametric variable.
+    Plain,
+    /// A class prefix (`number`, `comparable1`, `equatableKey`): the variable
+    /// carries exactly [`TyBounds::closure`] of the class.
+    Class(TypeClass),
+    /// The `compappend` prefix, which Ipê refuses: its `comparable` is
+    /// scalar-only, so the name would admit only `String`.
+    CompAppend,
+}
+
+/// The class prefixes, one row per [`TypeClass`] plus `compappend`.
+///
+/// A spelling declares the row whose prefix it starts with, so `number1` and
+/// `comparableKey` are distinct variables of their class (the Elm rule).
+const CLASS_PREFIXES: [(&str, VarName); 5] = [
+    ("number", VarName::Class(TypeClass::Number)),
+    ("comparable", VarName::Class(TypeClass::Comparable)),
+    ("appendable", VarName::Class(TypeClass::Appendable)),
+    ("equatable", VarName::Class(TypeClass::Equatable)),
+    ("compappend", VarName::CompAppend),
+];
+
+/// The bit a declaration occupies in the prefix-table coverage mask.
+const fn declaration_slot(name: VarName) -> u8 {
+    match name {
+        VarName::Plain => 0,
+        VarName::Class(TypeClass::Number) => 1,
+        VarName::Class(TypeClass::Comparable) => 2,
+        VarName::Class(TypeClass::Appendable) => 3,
+        VarName::Class(TypeClass::Equatable) => 4,
+        VarName::CompAppend => 5,
+    }
+}
+
+/// Build-time coverage: the prefix table names every class and `compappend`
+/// exactly once, and never `Plain`.
+const _: () = {
+    let mut mask = 0u8;
+    let mut rest: &[(&str, VarName)] = &CLASS_PREFIXES;
+    while let [(_, name), tail @ ..] = rest {
+        mask |= 1 << declaration_slot(*name);
+        rest = tail;
+    }
+    // IPE-RUST-AUDIT:ACCEPTED compile-time coverage assert — evaluated by the
+    // build, never a runtime panic path.
+    assert!(
+        mask == 0b11_1110 && CLASS_PREFIXES.len() == 5,
+        "CLASS_PREFIXES must hold one row per TypeClass plus compappend"
+    );
+};
+
+impl VarName {
+    /// The declaration the type-variable spelling `name` makes.
+    #[must_use]
+    pub fn of_spelling(name: &str) -> Self {
+        CLASS_PREFIXES
+            .iter()
+            .find(|(prefix, _)| name.starts_with(prefix))
+            .map_or(Self::Plain, |(_, declared)| *declared)
+    }
+
+    /// The declaration the annotation variable `name` makes.
+    #[must_use]
+    pub fn of_skolem(interner: &Interner, name: SkolemName) -> Self {
+        interner
+            .resolve(name.symbol())
+            .map_or(Self::Plain, Self::of_spelling)
+    }
+
+    /// The class this declaration fixes, if any.
+    #[must_use]
+    pub const fn class(self) -> Option<TypeClass> {
+        match self {
+            Self::Class(class) => Some(class),
+            Self::Plain | Self::CompAppend => None,
+        }
+    }
+}
+
+impl TyBounds {
+    /// Every obligation a variable named for `class` carries.
+    ///
+    /// The set depends on the name alone, never on a body, so the Rust bound
+    /// set the name emits is fixed and every admitted type meets all of it.
+    #[must_use]
+    pub const fn closure(class: TypeClass) -> Self {
+        match class {
+            TypeClass::Number => {
+                Self(Self::ADD | Self::SUB | Self::MUL | Self::ORD | Self::EQ | Self::SHOW)
+            }
+            TypeClass::Comparable => Self(Self::ORD | Self::EQ | Self::SHOW),
+            TypeClass::Equatable => Self(Self::EQ | Self::SHOW),
+            TypeClass::Appendable => Self(Self::APPEND),
+        }
+    }
+
+    /// Whether every obligation of `other` is in this set.
+    #[must_use]
+    pub const fn covers(self, other: Self) -> bool {
+        other.0 & !self.0 == 0
+    }
+
+    /// The narrowest class whose closure covers this set, if one does.
+    #[must_use]
+    pub const fn narrowest_class(self) -> Option<TypeClass> {
+        let mut rest: &[TypeClass] = &CLASS_ORDER;
+        while let [class, tail @ ..] = rest {
+            if Self::closure(*class).covers(self) {
+                return Some(*class);
+            }
+            rest = tail;
+        }
+        None
+    }
+}
+
+/// The classes from narrowest to widest, the order a fix names one in.
+const CLASS_ORDER: [TypeClass; 4] = [
+    TypeClass::Equatable,
+    TypeClass::Comparable,
+    TypeClass::Number,
+    TypeClass::Appendable,
+];
+
+/// Build-time lattice: `equatable` within `comparable` within `number`, as in Elm.
+const _: () = {
+    // IPE-RUST-AUDIT:ACCEPTED compile-time lattice assert — evaluated by the
+    // build, never a runtime panic path.
+    assert!(
+        TyBounds::closure(TypeClass::Number).covers(TyBounds::closure(TypeClass::Comparable))
+            && TyBounds::closure(TypeClass::Comparable)
+                .covers(TyBounds::closure(TypeClass::Equatable)),
+        "class closures must nest: equatable within comparable within number"
+    );
+};
+
 /// The annotation type variable a rigid (skolem) solver variable stands for.
 ///
 /// Built only from an annotation-space raw ([`Ty::Var`] or an open row tail of
@@ -593,12 +801,22 @@ impl SkolemName {
     }
 }
 
-/// The kernel reference that imposed a duty on a super-typed variable.
+/// What a kernel reference owes on one of its scheme variables.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Duty {
+    /// The obligation bits a super-typed variable carries.
+    Bounds(TyBounds),
+    /// A higher-order kernel's callback result must not be a function. It is
+    /// judged on the solved type after solving, never a bit a variable carries.
+    CallbackResult,
+}
+
+/// The kernel reference that imposed a duty on a variable.
 ///
 /// Minted only where a kernel reference ties one of its scheme variables to an
 /// obligation, so an operator or literal obligation carries none. `owes` is the
-/// obligation that kernel imposed, which a merge never widens: a refusal names
-/// the kernel only for a duty in `owes`. `home` is the module whose file `at`
+/// duty that kernel imposed, which a merge never widens: a refusal names the
+/// kernel only for a duty in `owes`. `home` is the module whose file `at`
 /// and `blame` frame against: a linked program's spans are offsets every
 /// module shares, so a span without its home names no place. `blame` is the
 /// first expression in `home` the duty attached to apart from the reference
@@ -606,7 +824,7 @@ impl SkolemName {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct DutyOrigin {
     kernel: StdlibKernel,
-    owes: TyBounds,
+    owes: Duty,
     home: Arc<ModuleHome>,
     at: Span,
     blame: Option<Span>,
@@ -616,12 +834,7 @@ impl DutyOrigin {
     /// The duty `owes` imposed by the reference to `kernel` at `at` in
     /// `home`, blamed on no expression yet.
     #[must_use]
-    pub const fn new(
-        kernel: StdlibKernel,
-        owes: TyBounds,
-        home: Arc<ModuleHome>,
-        at: Span,
-    ) -> Self {
+    pub const fn new(kernel: StdlibKernel, owes: Duty, home: Arc<ModuleHome>, at: Span) -> Self {
         Self {
             kernel,
             owes,
@@ -637,9 +850,9 @@ impl DutyOrigin {
         self.kernel
     }
 
-    /// The obligation the kernel imposed.
+    /// The duty the kernel imposed.
     #[must_use]
-    pub const fn owes(&self) -> TyBounds {
+    pub const fn owes(&self) -> Duty {
         self.owes
     }
 
@@ -907,7 +1120,6 @@ mod obligation_flag_tests {
             TyBounds::dict_key(),
             TyBounds::show(),
             TyBounds::appendable(),
-            TyBounds::hof_kernel_result(),
             TyBounds::sql_param(),
             TyBounds::interpolable(),
         ];

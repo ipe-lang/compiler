@@ -5,16 +5,10 @@ import Ipe.Math
 import Ipe.Result
 import Ipe.String
 
--- #90 T3, documented PRECISION LOSS (design doc §3.3, extended in the 5th
--- attempt): an annotated double forwarder whose eventual payload is a SAFE
--- arity-1 function is nonetheless rejected, because the obligation fails
--- closed on the bare annotation skolem it escapes into at the `am1`
--- reference inside `am2` — cross-binding obligation propagation is not yet
--- supported for ANY bound (`Math.min`'s `ord` behaves identically on this
--- shape). Workarounds: call the kernel (or the single forwarder `am1`)
--- directly, or pin the intermediate forwarder to concrete types. This
--- fixture pins the CLEAN diagnostic — the alternative (fail-open) was a
--- cargo-fail on the curried sibling, and soundness outranks completeness.
+-- An annotated double forwarder at a SAFE arity-1 payload: neither
+-- forwarder's signature carries a hidden requirement, so the use is
+-- accepted, the emitted crate builds, and it prints 42. The curried sibling
+-- `and_map_annotated_double_forwarder_curried` is refused at its use.
 am1 : Result e a -> Result e (a -> b) -> Result e b
 am1 x f =
     Result.andMap x f

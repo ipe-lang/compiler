@@ -34,7 +34,7 @@ use crate::constrain::zonk_reported;
 use crate::doc::{VarLabel, VarNamer, ty_to_doc};
 use crate::homed::{InferError, ModuleHome};
 use crate::solve::{Budget, CalleeName, Constraint, ConstraintOrigin};
-use crate::ty::{Content, FlatType, SolverVar, Ty, TyBounds, merged_origin};
+use crate::ty::{Content, FlatType, SkolemName, SolverVar, Ty, TyBounds, VarName, merged_origin};
 use crate::unionfind::{UnionFind, VarId};
 
 /// Whether a concrete structure `flat` satisfies a variable's super-type
@@ -51,7 +51,7 @@ use crate::unionfind::{UnionFind, VarId};
 /// is not a function head (tuples, records, enums, and the primitives all derive
 /// Rust's `PartialEq`). A *nested* function inside such a structure still makes
 /// it non-equatable, but that is caught by the post-solve deep gate
-/// ([`crate::concrete_super_ok`]), which has the resolved type in hand; here at
+/// ([`crate::super_bounds_satisfied`]), which has the resolved type in hand; here at
 /// the head a function is the only outright rejection for equality.
 fn super_concrete_ok(interner: &Interner, bounds: TyBounds, flat: &FlatType) -> bool {
     super_head_ok(bounds, SuperHead::of(interner, flat))
@@ -111,10 +111,7 @@ pub fn super_head_ok(bounds: TyBounds, head: SuperHead<'_>) -> bool {
         SuperHead::List | SuperHead::Other => None,
     };
     let number_ok = crate::super_bounds::prim_satisfies_number(prim);
-    // Head-pin unification uses `ConcretePin`: `String` satisfies ordering
-    // here (borrows; no `Copy` constraint at the unifier level).
-    let ord_ok =
-        crate::super_bounds::prim_satisfies_ord(prim, crate::super_bounds::BoundSite::ConcretePin);
+    let ord_ok = crate::super_bounds::prim_satisfies_ord(prim);
     // `++` accepts `String` (bare scalar) or `List _` (one type arg).
     let appendable_ok =
         crate::super_bounds::prim_satisfies_append_prim(prim) || matches!(head, SuperHead::List);
@@ -333,11 +330,7 @@ fn callee_label(interner: &Interner, callee: CalleeName) -> Option<Box<str>> {
 fn owed_class(bounds: TyBounds) -> Option<TypeClass> {
     match crate::first_unmet(bounds, |_| false)? {
         Owed::Class(class) => Some(class),
-        Owed::GenericOrdering
-        | Owed::Stringify
-        | Owed::PlainCallbackResult
-        | Owed::SqlParam
-        | Owed::Interpolable => None,
+        Owed::Stringify | Owed::PlainCallbackResult | Owed::SqlParam | Owed::Interpolable => None,
     }
 }
 
@@ -624,43 +617,19 @@ fn unify_nonstructure(
                 bounds: b2,
                 origin: o2,
             },
-        ) => {
-            // Two RIGID supers are two distinct annotation skolems — a same-class
-            // pair already short-circuited at the `ra == rb` root check above, so
-            // any rigid/rigid pair here promised the body two independently
-            // generic variables. Merging them conflates the two, accepting a
-            // program whose emitted Rust then fails to type-check (one type
-            // parameter used where the other is expected). They never unify,
-            // exactly as the plain `Rigid` vs `Rigid` path rejects.
-            //
-            // Number (`+ - *`) and Append (`++`) require the variable to resolve
-            // to a concrete type at monomorphisation / lowering. Letting either
-            // cross onto a rigid annotation var would pin an annotation-generic
-            // to a concrete representation — the exact unsoundness we guard
-            // against. All other obligations (Eq, Ord, Stringify, comparable-key)
-            // lower as pure generic trait bounds, always valid Rust, so they may
-            // accumulate across rigidity and survive as trait bounds on the param.
-            let concrete_dispatch =
-                b1.has_number() || b2.has_number() || b1.has_append() || b2.has_append();
-            let can_union = !(r1.is_some() && r2.is_some())
-                && ((r1.is_some() == r2.is_some()) || !concrete_dispatch);
-            if can_union {
-                uf.union(
-                    ra,
-                    rb,
-                    Content::Super {
-                        rigid: r1.or(*r2),
-                        bounds: b1.union(*b2),
-                        origin: merged_origin(o1.as_ref(), o2.as_ref(), span, home),
-                    },
-                )
-            } else {
-                Err(mismatch(uf, budget, interner, span, ra, rb))
-            }
-        }
+        ) => unify_supers(
+            uf,
+            budget,
+            interner,
+            RefusalAt { home, span },
+            SuperSide::new(ra, *r1, *b1, o1.as_ref()),
+            SuperSide::new(rb, *r2, *b2, o2.as_ref()),
+        ),
         // A super-typed FLEX meeting a rigid skolem: the rigid adopts the
-        // obligations and stays rigid, so the body's super-typed use of an
-        // annotated `a` becomes a trait bound on `a` rather than a rejection.
+        // traited obligations and stays rigid, so the body's super-typed use of
+        // an annotated `a` becomes a trait bound on `a` rather than a rejection.
+        // A concrete-only obligation has no trait bound to become, so the
+        // annotation variable is refused it at the definition.
         (
             Content::Super {
                 rigid: None,
@@ -676,15 +645,34 @@ fn unify_nonstructure(
                 bounds,
                 origin,
             },
-        ) => uf.union(
-            ra,
-            rb,
-            Content::Super {
-                rigid: Some(*name),
-                bounds: *bounds,
-                origin: origin.as_ref().map(|o| o.met_at(span, home)),
-            },
-        ),
+        ) => {
+            if bounds.concrete_only().is_empty() {
+                uf.union(
+                    ra,
+                    rb,
+                    Content::Super {
+                        rigid: Some(*name),
+                        bounds: *bounds,
+                        origin: origin.as_ref().map(|o| o.met_at(span, home)),
+                    },
+                )
+            } else {
+                let rigid_var = if matches!(ca, Content::Rigid(_)) {
+                    ra
+                } else {
+                    rb
+                };
+                Err(concrete_only_on_rigid(
+                    uf,
+                    budget,
+                    interner,
+                    RefusalAt { home, span },
+                    rigid_var,
+                    *bounds,
+                    origin.as_ref(),
+                ))
+            }
+        }
         // Mismatch for everything left: two distinct rigid skolems (a same-class
         // pair short-circuited at the root check) or a super-typed RIGID meeting a
         // plain rigid — the annotation promised a fully parametric variable the
@@ -693,6 +681,192 @@ fn unify_nonstructure(
         // rejecting it fails closed rather than mis-merging.
         _ => Err(mismatch(uf, budget, interner, span, ra, rb)),
     }
+}
+
+/// One side of two super-typed variables meeting: its root, rigidity,
+/// obligations and duty origin.
+#[derive(Clone, Copy)]
+struct SuperSide<'a> {
+    var: VarId,
+    rigid: Option<SkolemName>,
+    bounds: TyBounds,
+    origin: Option<&'a crate::ty::DutyOrigin>,
+}
+
+impl<'a> SuperSide<'a> {
+    const fn new(
+        var: VarId,
+        rigid: Option<SkolemName>,
+        bounds: TyBounds,
+        origin: Option<&'a crate::ty::DutyOrigin>,
+    ) -> Self {
+        Self {
+            var,
+            rigid,
+            bounds,
+            origin,
+        }
+    }
+}
+
+/// Merge two super-typed variables.
+///
+/// Same rigidity merges, the survivor owing the union of both obligation
+/// sets; a class-named annotation variable keeps exactly its name's closure.
+fn unify_supers(
+    uf: &mut UnionFind<Content>,
+    budget: &mut Budget,
+    interner: &Interner,
+    at: RefusalAt<'_>,
+    a: SuperSide<'_>,
+    b: SuperSide<'_>,
+) -> DResult<()> {
+    let RefusalAt { home, span } = at;
+    let (ra, r1, b1, o1) = (a.var, &a.rigid, &a.bounds, a.origin);
+    let (rb, r2, b2, o2) = (b.var, &b.rigid, &b.bounds, b.origin);
+    // Two RIGID supers are two distinct annotation skolems — a same-class
+    // pair already short-circuited at the `ra == rb` root check above, so
+    // any rigid/rigid pair here promised the body two independently
+    // generic variables. Merging them conflates the two, accepting a
+    // program whose emitted Rust then fails to type-check (one type
+    // parameter used where the other is expected). They never unify,
+    // exactly as the plain `Rigid` vs `Rigid` path rejects.
+    //
+    // Number (`+ - *`) and Append (`++`) require the variable to resolve
+    // to a concrete type at monomorphisation / lowering. Letting either
+    // cross onto a rigid annotation var would pin an annotation-generic
+    // to a concrete representation — the exact unsoundness we guard
+    // against. All other obligations (Eq, Ord, Stringify, comparable-key)
+    // lower as pure generic trait bounds, always valid Rust, so they may
+    // accumulate across rigidity and survive as trait bounds on the param.
+    // A concrete-only obligation offered to an annotation variable is
+    // the definition's own refusal, named for its class.
+    match (r1.is_some(), r2.is_some()) {
+        (true, false) if !b2.concrete_only().is_empty() => {
+            return Err(concrete_only_on_rigid(
+                uf,
+                budget,
+                interner,
+                RefusalAt { home, span },
+                ra,
+                *b2,
+                o2,
+            ));
+        }
+        (false, true) if !b1.concrete_only().is_empty() => {
+            return Err(concrete_only_on_rigid(
+                uf,
+                budget,
+                interner,
+                RefusalAt { home, span },
+                rb,
+                *b1,
+                o1,
+            ));
+        }
+        _ => {}
+    }
+    // A class-named annotation variable owes exactly its name's
+    // closure: an inference super meets it only when the closure
+    // covers every duty the super owes, and the variable keeps its
+    // closure unchanged. A duty past the closure is refused at the
+    // definition, naming the class that would declare it.
+    let declared = |r: Option<SkolemName>| {
+        r.and_then(|name| {
+            VarName::of_skolem(interner, name)
+                .class()
+                .map(|class| (name, class))
+        })
+    };
+    let declared_meets_flex = match (declared(*r1), r2.is_none(), declared(*r2), r1.is_none()) {
+        (Some(decl), true, _, _) => Some((decl, *b1, o1, *b2)),
+        (_, _, Some(decl), true) => Some((decl, *b2, o2, *b1)),
+        _ => None,
+    };
+    if let Some(((name, class), closure, closure_origin, offered)) = declared_meets_flex {
+        if !closure.covers(offered) {
+            return Err(crate::declared_class_refusal(
+                interner,
+                name,
+                ipe_diagnostics::ClassRefusal::Undeclared {
+                    declared: class,
+                    write: closure.union(offered).narrowest_class(),
+                },
+                span,
+            ));
+        }
+        return uf.union(
+            ra,
+            rb,
+            Content::Super {
+                rigid: Some(name),
+                bounds: closure,
+                origin: closure_origin.cloned(),
+            },
+        );
+    }
+    let concrete_dispatch =
+        b1.has_number() || b2.has_number() || b1.has_append() || b2.has_append();
+    let can_union =
+        !(r1.is_some() && r2.is_some()) && ((r1.is_some() == r2.is_some()) || !concrete_dispatch);
+    if can_union {
+        uf.union(
+            ra,
+            rb,
+            Content::Super {
+                rigid: r1.or(*r2),
+                bounds: b1.union(*b2),
+                origin: merged_origin(o1, o2, span, home),
+            },
+        )
+    } else {
+        Err(mismatch(uf, budget, interner, span, ra, rb))
+    }
+}
+
+/// The module and span a unification refusal frames against.
+#[derive(Clone, Copy)]
+struct RefusalAt<'a> {
+    home: &'a ModuleHome,
+    span: Span,
+}
+
+/// The IPE-T0014 refusal of a concrete-only obligation in `bounds` offered to
+/// the annotation variable `rigid_var`.
+///
+/// Such an obligation has no Rust trait bound, so the generic the annotation
+/// promises could never discharge it: the refusal names the class the variable
+/// is not.
+fn concrete_only_on_rigid(
+    uf: &mut UnionFind<Content>,
+    budget: &mut Budget,
+    interner: &Interner,
+    at: RefusalAt<'_>,
+    rigid_var: VarId,
+    bounds: TyBounds,
+    origin: Option<&crate::ty::DutyOrigin>,
+) -> Diagnostic {
+    let ty = match zonk_reported(uf, budget, rigid_var, at.span) {
+        Ok(ty) => ty,
+        Err(bug) => return bug,
+    };
+    let mut namer = match labelled_namer(uf, interner, &[&ty]) {
+        Ok(namer) => namer,
+        Err(bug) => return bug,
+    };
+    let site = crate::RefusalSite {
+        span: at.span,
+        home: at.home,
+        origin,
+    };
+    crate::super_unsatisfied(
+        interner,
+        bounds.concrete_only(),
+        &ty,
+        site,
+        &mut namer,
+        |_| false,
+    )
 }
 
 /// Whether two constructor heads `m1.n1` and `m2.n2` name the same type constructor.
@@ -1399,7 +1573,6 @@ mod tests {
             TyBounds::dict_key(),
             TyBounds::show(),
             TyBounds::appendable(),
-            TyBounds::hof_kernel_result(),
             TyBounds::sql_param(),
             TyBounds::interpolable(),
         ] {
@@ -1409,7 +1582,7 @@ mod tests {
                 "{bounds:?}"
             );
         }
-        assert!(super_admits_record(TyBounds::hof_kernel_result()));
+        assert!(super_admits_record(TyBounds::eq()));
         assert!(!super_admits_record(TyBounds::add()));
     }
 
@@ -1457,7 +1630,7 @@ mod tests {
             bounds,
             origin: Some(crate::ty::DutyOrigin::new(
                 kernel,
-                bounds,
+                crate::ty::Duty::Bounds(bounds),
                 std::sync::Arc::new(test_home()),
                 at,
             )),
@@ -1496,8 +1669,8 @@ mod tests {
         let met = Span::new(20, 30);
         let duty = kernel_duty(
             &mut uf,
-            ipe_kernels::StdlibKernel::DictMap,
-            TyBounds::hof_kernel_result(),
+            ipe_kernels::StdlibKernel::DebugLog,
+            TyBounds::show(),
             at,
         );
         let flex = uf.fresh(Content::Flex).expect("fresh var");
@@ -1508,9 +1681,9 @@ mod tests {
         assert_eq!(
             refusal,
             Some((
-                Owed::PlainCallbackResult,
+                Owed::Stringify,
                 Some(ipe_diagnostics::DutyOrigin {
-                    kernel_label: "Dict.map".into(),
+                    kernel_label: "Debug.log".into(),
                     at,
                 }),
                 met,
@@ -1521,14 +1694,17 @@ mod tests {
     /// Two kernel duties merge keeping the first kernel's origin; a refusal of
     /// the merged variable whose unmet duty is the second kernel's names no
     /// kernel and blames the refused expression.
+    ///
+    /// Both duties are kernel duties, not classes: an unmet class is refused
+    /// as a mismatch naming the class, never as an IPE-T0014.
     #[test]
     fn a_merged_duty_names_no_kernel_for_a_duty_its_origin_does_not_owe() {
         let mut uf = UnionFind::new();
         let refused = Span::new(40, 48);
-        let callback = kernel_duty(
+        let bound_first = kernel_duty(
             &mut uf,
-            ipe_kernels::StdlibKernel::DictMap,
-            TyBounds::hof_kernel_result(),
+            ipe_kernels::StdlibKernel::DbQuery,
+            TyBounds::sql_param(),
             Span::new(10, 18),
         );
         let shown = kernel_duty(
@@ -1540,15 +1716,59 @@ mod tests {
         let mut budget = Budget::unbounded();
         let interner = Interner::new();
         let met = Span::new(20, 30);
-        assert!(unify(&mut uf, &mut budget, &interner, met, callback, shown).is_ok());
+        assert!(unify(&mut uf, &mut budget, &interner, met, bound_first, shown).is_ok());
         let rep = uf.find(shown).expect("find");
         let kept = match uf.content(rep).expect("content") {
             Content::Super { origin, .. } => origin.as_ref().map(crate::ty::DutyOrigin::kernel),
             _ => None,
         };
-        assert_eq!(kept, Some(ipe_kernels::StdlibKernel::DictMap));
+        assert_eq!(kept, Some(ipe_kernels::StdlibKernel::DbQuery));
         let refusal = refuse_with_function(&mut uf, shown, refused);
         assert_eq!(refusal, Some((Owed::Stringify, None, refused)));
+    }
+
+    /// An unmet class among merged kernel duties is refused as a mismatch
+    /// naming the class, never as a kernel-duty IPE-T0014.
+    #[test]
+    fn a_merged_class_duty_is_refused_as_a_class_mismatch() {
+        let mut uf = UnionFind::new();
+        let shown_first = kernel_duty(
+            &mut uf,
+            ipe_kernels::StdlibKernel::DebugLog,
+            TyBounds::show(),
+            Span::new(10, 18),
+        );
+        let compared = kernel_duty(
+            &mut uf,
+            ipe_kernels::StdlibKernel::ListMember,
+            TyBounds::eq(),
+            Span::new(50, 59),
+        );
+        let mut budget = Budget::unbounded();
+        let interner = Interner::new();
+        let met = Span::new(20, 30);
+        assert!(unify(&mut uf, &mut budget, &interner, met, shown_first, compared).is_ok());
+        let unit = uf
+            .fresh(Content::Structure(FlatType::Unit))
+            .expect("fresh var");
+        let fun = uf
+            .fresh(Content::Structure(FlatType::Fun(unit, unit)))
+            .expect("fresh var");
+        let refused = Span::new(40, 48);
+        let refusal = unify(&mut uf, &mut budget, &interner, refused, compared, fun);
+        assert!(
+            matches!(
+                refusal,
+                Err(Diagnostic::Type {
+                    msg: TypeError::TypeMismatch {
+                        unmet_class: Some(TypeClass::Equatable),
+                        ..
+                    },
+                    ..
+                })
+            ),
+            "an unmet class must be a mismatch naming it, got {refusal:?}"
+        );
     }
 
     /// Add (rigid) ∪ Add (flex) — Add is a concrete-dispatch (Number) obligation.

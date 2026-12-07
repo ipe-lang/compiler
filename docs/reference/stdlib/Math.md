@@ -48,7 +48,7 @@ typed `InvalidInput` error, never `minInt` unchanged.
 ## `min`
 
 ```ipe
-min : a -> a -> a
+min : comparable -> comparable -> comparable
 ```
 
 `min a b` — the smaller of two comparable values.
@@ -64,7 +64,7 @@ Math.min 3.0 3.0 --> 3.0
 ## `max`
 
 ```ipe
-max : a -> a -> a
+max : comparable -> comparable -> comparable
 ```
 
 `max a b` — the larger of two comparable values.

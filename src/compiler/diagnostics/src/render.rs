@@ -31,12 +31,12 @@ use core::fmt::Write as _;
 
 use crate::code::{Severity, issue_tracker_url, title};
 use crate::diagnostic::{
-    AppShape, Applicability, ArgCount, BindingSite, CaseDefect, CodecAutoRejection, ConsentError,
-    CtorWithheld, CustomElementRefusal, CustomElementShape, Diagnostic, Expected, ExpectedSet,
-    ExposingDefect, Feature, FfiError, GenericAppEntryReach, HazardRefusal, HeaderDefect, HelpLine,
-    HexDefect, Hint, IfDefect, ImportedAs, InterpolationDefect, LetDefect, LookedIn, LowerError,
-    ModuleSpace, MountPrefixFault, NameError, OpenerText, ParseError, Refutation,
-    RoutePatternDefect, SandboxError, SealRejection, SpanRole, StoreEqAccessorDefect,
+    AppShape, Applicability, ArgCount, BindingSite, CaseDefect, ClassRefusal, CodecAutoRejection,
+    ConsentError, CtorWithheld, CustomElementRefusal, CustomElementShape, Diagnostic, Expected,
+    ExpectedSet, ExposingDefect, Feature, FfiError, GenericAppEntryReach, HazardRefusal,
+    HeaderDefect, HelpLine, HexDefect, Hint, IfDefect, ImportedAs, InterpolationDefect, LetDefect,
+    LookedIn, LowerError, ModuleSpace, MountPrefixFault, NameError, OpenerText, ParseError,
+    Refutation, RoutePatternDefect, SandboxError, SealRejection, SpanRole, StoreEqAccessorDefect,
     StoreSelectProjectionDefect, Suggestion, TokenKind, TripleStringDefect, TyDoc, TypeDeclDefect,
     TypeError, TypeSizeOrigin, WidgetFileRefusal, WidgetPathEscape, WidgetUnreadable,
     WildcardDependence, intercept_context_phrase,
@@ -1119,6 +1119,10 @@ fn type_prose(msg: &TypeError) -> String {
         TypeError::SuperTypeUnsatisfied { .. } => {
             "This type doesn't support the operation you're using here.".to_string()
         }
+        TypeError::DeclaredClassRefusal { var, .. } => format!(
+            "The name `{var}` declares what this type variable supports, and this use goes \
+             beyond it."
+        ),
         TypeError::RefutablePatternParameter { site, cause } => refutation_prose(*site, cause),
         TypeError::OrPatternBindingMismatch { .. } => {
             "Each option in a `|` pattern has to bind the same names, but these options don't \
@@ -2448,6 +2452,33 @@ fn import_required_label(qualifier: &str, candidates: &[Box<str>]) -> String {
     }
 }
 
+/// The label of an IPE-T0014 class-name refusal of `var`.
+fn class_refusal_label(var: &str, reason: ClassRefusal) -> String {
+    match reason {
+        ClassRefusal::Undeclared {
+            declared,
+            write: Some(class),
+        } => format!(
+            "`{var}` is declared `{}`, but this use needs `{}`",
+            declared.stem(),
+            class.stem()
+        ),
+        ClassRefusal::Undeclared {
+            declared,
+            write: None,
+        } => format!(
+            "`{var}` is declared `{}`, but this use needs more than any class declares",
+            declared.stem()
+        ),
+        ClassRefusal::NumberLiteral => {
+            format!("a number literal cannot have the generic type `{var}`")
+        }
+        ClassRefusal::CompAppend => {
+            format!("`{var}` names the `compappend` class, which Ipê does not have")
+        }
+    }
+}
+
 /// The label of an IPE-T0014 refusal: the duty `owed`, stated against the
 /// offending type `found` and naming the function `imposer` that imposed it
 /// when the refusal knows it.
@@ -2465,9 +2496,7 @@ fn unmet_duty_label(owed: crate::diagnostic::Owed, found: &str, imposer: Option<
 
 /// The duty `owed`, stated against the offending type `found`.
 fn duty_label(owed: crate::diagnostic::Owed, found: &str) -> String {
-    use crate::diagnostic::{
-        GENERIC_ORDERED_TYPES, INTERPOLABLE_TYPES, Owed, SQL_PARAM_TYPES, TypeClass,
-    };
+    use crate::diagnostic::{INTERPOLABLE_TYPES, Owed, SQL_PARAM_TYPES, TypeClass};
     match owed {
         Owed::Class(class) => {
             let article = match class {
@@ -2476,11 +2505,6 @@ fn duty_label(owed: crate::diagnostic::Owed, found: &str) -> String {
             };
             format!("`{found}` is not {article} `{}` type", class.stem())
         }
-        Owed::GenericOrdering => format!(
-            "`{found}` is `comparable`, but a generic function orders its type variable \
-             only at {}; give the ordered value the concrete type `{found}`",
-            GENERIC_ORDERED_TYPES.join(", ")
-        ),
         Owed::Stringify => {
             format!("`{found}` has no text rendering, so it cannot be shown as text")
         }
@@ -2565,6 +2589,7 @@ fn type_label(msg: &TypeError) -> Option<String> {
             &ty_to_string(found),
             origin.as_ref().map(|o| o.kernel_label.as_ref()),
         )),
+        TypeError::DeclaredClassRefusal { var, reason } => Some(class_refusal_label(var, *reason)),
         TypeError::RefutablePatternParameter { cause, .. } => Some(refutation_label(cause)),
         TypeError::OrPatternBindingMismatch { names } => {
             // The payload carries only the *difference* — the names bound by some
@@ -4164,21 +4189,6 @@ mod tests {
             !out.contains("quatable"),
             "a SQL refusal names no class:\n{out}"
         );
-    }
-
-    /// The generic-ordering duty grants the class the type has and names the
-    /// types a generic orders, never "is not a `comparable` type".
-    #[test]
-    fn generic_ordering_duty_grants_the_class_and_lists_the_types() {
-        let out = unmet_duty(crate::diagnostic::Owed::GenericOrdering, con("String"));
-        assert!(
-            out.contains("`String` is `comparable`, but a generic function orders"),
-            "generic-ordering label missing:\n{out}"
-        );
-        for ty in crate::diagnostic::GENERIC_ORDERED_TYPES {
-            assert!(out.contains(ty), "ordered type `{ty}` not named:\n{out}");
-        }
-        assert!(!out.contains("is not a `comparable`"), "{out}");
     }
 
     /// The interpolation duty names the accepted scalars and the conversions.

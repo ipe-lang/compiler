@@ -22,12 +22,12 @@ pub mod terminal;
 pub use code::*;
 pub use diagnostic::{
     AliasExpansionKind, AliasRowFault, AppShape, Applicability, ArgCount, BindingSite,
-    COMPARABLE_TYPES, CalleeDemand, Candidates, CaseDefect, CmdSubShapeMismatch,
+    COMPARABLE_TYPES, CalleeDemand, Candidates, CaseDefect, ClassRefusal, CmdSubShapeMismatch,
     CodecAutoRejection, ConsentError, Construct, CtorWithheld, CustomElementRefusal,
     CustomElementShape, DResult, Diagnostic, DutyOrigin, EditTarget, EmitSite, Expected,
-    ExpectedSet, ExposingDefect, Feature, FfiError, GENERIC_ORDERED_TYPES, GenericAppEntryReach,
-    HazardRefusal, HeaderDefect, HelpLine, HexDefect, Hint, INTERPOLABLE_TYPES, IfDefect,
-    ImportedAs, InterceptContext, InterpolationDefect, LetDefect, LookedIn, LowerError, MODULE_EXT,
+    ExpectedSet, ExposingDefect, Feature, FfiError, GenericAppEntryReach, HazardRefusal,
+    HeaderDefect, HelpLine, HexDefect, Hint, INTERPOLABLE_TYPES, IfDefect, ImportedAs,
+    InterceptContext, InterpolationDefect, LetDefect, LookedIn, LowerError, MODULE_EXT,
     MainRetName, ModelLeaf, ModuleFile, ModulePlacementReason, ModulePlacementRejection,
     ModuleSpace, MountPrefixFault, NUMBER_TYPES, NameError, NonWebShape, OpenerText, Owed,
     ParseError, ROUTABLE_METHOD_NAMES, Refutation, RoutePatternDefect, RustNameFoldKind,

@@ -1,0 +1,19 @@
+module Main exposing (main)
+
+import Ipe.Io as Io
+import Ipe.List as List
+import Ipe.String as String
+
+-- A typed forwarder over `List.map` used at a plain callback: the
+-- forwarder's signature carries no hidden requirement, so the use is
+-- accepted and the emitted crate builds.
+mapIt : (a -> b) -> List a -> List b
+mapIt f xs =
+    List.map f xs
+
+main : Task Error ()
+main =
+    mapIt (\x -> x + 1) [ 1, 2 ]
+        |> List.map String.fromInt
+        |> String.join ","
+        |> Io.println
