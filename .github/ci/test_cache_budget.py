@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Tests for `cache_budget`: the listing must be read in full, the total must
-stay under budget, and one rust-cache key family (job prefix + lock_hash)
-must carry one env_hash, and every rust-cache step's `prefix-key` must name
-the composition of its committed `env_hash` inputs —
-each a fail-CLOSED refusal (the opposite of `cache_prune`'s fail-open "delete
-nothing")."""
+"""Tests for `cache_budget`: the listing must be read in full, every entry
+gets one verdict from the tree's declarations, the live total must stay under
+budget, one rust-cache key family (job prefix + lock_hash) must carry one
+env_hash, and every rust-cache step's `prefix-key` must name the composition
+of its committed `env_hash` inputs — each a fail-CLOSED refusal (the opposite
+of `--prune`'s fail-open "delete nothing")."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import cache_budget  # noqa: E402
-from cache_budget import Entry, Refused  # noqa: E402
+from cache_budget import Entry, Refused, total_bytes  # noqa: E402
 
 MAIN = "refs/heads/main"
 GiB = 1024**3
@@ -28,7 +28,9 @@ SHARE = cache_budget.BUDGET_BYTES // 10
 STAMP = "2026-12-06T13:19:17.066417Z"
 T0 = cache_budget.parse_created(STAMP, "test")
 # Every prefix-key the fixtures below save under, so `check` judges them all live.
-EVERY = frozenset({"v0-rust", "v1-rust-aaaaaaaa", "v1-rust-bbbbbbbb"})
+EVERY = cache_budget.Declared(frozenset({"v0-rust", "v1-rust-aaaaaaaa", "v1-rust-bbbbbbbb"}))
+# A live rust-cache key under the `v0-rust` default `site_tree` saves under.
+K = "v0-rust-k-Linux-x64-ce837e4a-9e22855b"
 
 
 def at(stamp: str) -> cache_budget.Created:
@@ -136,14 +138,26 @@ class TestCompositionTransition(unittest.TestCase):
         with self.assertRaises(Refused):
             cache_budget.check(entries, EVERY, reserved=0)
 
-    def test_a_scheme_key_of_unknown_shape_is_refused(self) -> None:
+    def test_rust_scheme_off_shape_under_declared_prefix_is_undecided(self) -> None:
+        for key in (
+            "v1-rust-bbbbbbbb-e2e-Linux-x64-849359f8",  # no lock_hash
+            "v1-rust-bbbbbbbb-e2e-Linux-x64-849359f8-364ed4cZ",  # a lock_hash that is not hex
+        ):
+            with self.subTest(key=key):
+                (verdict,) = cache_budget.classify([Entry(1, key, MAIN, 1, T0)], EVERY).values()
+                self.assertIsInstance(verdict, cache_budget.Undecided)
+                with self.assertRaisesRegex(Refused, "do not decide"):
+                    cache_budget.check([Entry(1, key, MAIN, 1, T0)], EVERY, reserved=0)
+
+    def test_rust_scheme_off_shape_under_undeclared_prefix_is_unreachable(self) -> None:
         for key in (
             "v1-rust-linux-arm64-tier2-Linux-arm64-849359f8-364ed4c0",  # no composition digest
-            "v2-rust-bbbbbbbb-e2e-Linux-x64-849359f8-364ed4c0",  # a scheme this check does not know
-            "v1-rust-bbbbbbbb-e2e-Linux-x64-849359f8",  # no lock_hash
+            "v2-rust-bbbbbbbb-e2e-Linux-x64-849359f8-364ed4c0",  # a scheme no step saves under
         ):
-            with self.subTest(key=key), self.assertRaises(Refused):
-                cache_budget.check([Entry(1, key, MAIN, 1, T0)], EVERY, reserved=0)
+            with self.subTest(key=key):
+                verdicts = cache_budget.classify([Entry(1, key, MAIN, OVER, T0)], EVERY)
+                self.assertEqual(verdicts, {1: cache_budget.Unreachable(cache_budget.Reason.UNDECLARED_PREFIX)})
+                cache_budget.check([Entry(1, key, MAIN, OVER, T0)], EVERY, reserved=0)  # does not raise
 
 
 class TestCheck(unittest.TestCase):
@@ -152,23 +166,23 @@ class TestCheck(unittest.TestCase):
         self.assertIn("one env_hash per rust-cache key family", cache_budget.check(entries, EVERY, reserved=0))
 
     def test_over_budget_is_refused(self) -> None:
-        entries = [Entry(1, "k", MAIN, OVER, T0)]
+        entries = [Entry(1, K, MAIN, OVER, T0)]
         with self.assertRaises(Refused):
             cache_budget.check(entries, EVERY, reserved=0)
 
     def test_the_budget_is_githubs_decimal_10_gb(self) -> None:
         # GitHub documents the cap as 10 GB; a GiB reading would certify a
         # store GitHub is already evicting from, a 9 GiB one refuse a legal one.
-        cache_budget.check([Entry(1, "k", MAIN, 10_000_000_000, T0)], EVERY, reserved=0)  # does not raise
+        cache_budget.check([Entry(1, K, MAIN, 10_000_000_000, T0)], EVERY, reserved=0)  # does not raise
         with self.assertRaises(Refused):
-            cache_budget.check([Entry(1, "k", MAIN, 10_000_000_001, T0)], EVERY, reserved=0)
+            cache_budget.check([Entry(1, K, MAIN, 10_000_000_001, T0)], EVERY, reserved=0)
 
     def test_exactly_at_budget_passes(self) -> None:
-        entries = [Entry(1, "k", MAIN, cache_budget.BUDGET_BYTES, T0)]
+        entries = [Entry(1, K, MAIN, cache_budget.BUDGET_BYTES, T0)]
         cache_budget.check(entries, EVERY, reserved=0)  # does not raise
 
     def test_one_byte_over_budget_is_refused(self) -> None:
-        entries = [Entry(1, "k", MAIN, cache_budget.BUDGET_BYTES + 1, T0)]
+        entries = [Entry(1, K, MAIN, cache_budget.BUDGET_BYTES + 1, T0)]
         with self.assertRaises(Refused):
             cache_budget.check(entries, EVERY, reserved=0)
 
@@ -194,24 +208,29 @@ class TestOracleReservation(unittest.TestCase):
     a step saves it, by the listing alone."""
 
     ORACLE = cache_budget.ORACLE_RESERVED_BYTES
+    SAVING_USES = (
+        CACHE["uses"],
+        "actions/cache@0000000000000000000000000000000000000000",
+        "actions/cache/save@0000000000000000000000000000000000000000",
+    )
     ROOM = cache_budget.BUDGET_BYTES - cache_budget.ORACLE_RESERVED_BYTES
 
     def test_live_plus_reservation_at_budget_passes(self) -> None:
-        cache_budget.check([Entry(1, "k", MAIN, self.ROOM, T0)], EVERY, reserved=self.ORACLE)  # does not raise
+        cache_budget.check([Entry(1, K, MAIN, self.ROOM, T0)], EVERY, reserved=self.ORACLE)  # does not raise
 
     def test_live_plus_reservation_one_byte_over_is_refused(self) -> None:
         with self.assertRaisesRegex(Refused, "reserved, over"):
-            cache_budget.check([Entry(1, "k", MAIN, self.ROOM + 1, T0)], EVERY, reserved=self.ORACLE)
+            cache_budget.check([Entry(1, K, MAIN, self.ROOM + 1, T0)], EVERY, reserved=self.ORACLE)
 
     def test_negative_reservation_is_refused(self) -> None:
         with self.assertRaisesRegex(Refused, "negative"):
-            cache_budget.check([Entry(1, "k", MAIN, 1, T0)], EVERY, reserved=-1)
+            cache_budget.check([Entry(1, K, MAIN, 1, T0)], EVERY, reserved=-1)
 
     def test_reserved_while_no_step_saves_the_oracle(self) -> None:
         self.assertEqual(cache_budget.oracle_reservation(*site_tree()), self.ORACLE)
 
     def test_released_once_a_step_saves_the_oracle(self) -> None:
-        for uses in (CACHE["uses"], "actions/cache/save@0000000000000000000000000000000000000000"):
+        for uses in self.SAVING_USES:
             with self.subTest(uses=uses):
                 workflows, actions = site_tree()
                 step = {"uses": uses, "with": {"path": "${{ github.workspace }}/" + cache_budget.ORACLE_TARGET_DIR}}
@@ -432,17 +451,17 @@ class TestRefusals(unittest.TestCase):
             json.dumps({"total_count": True, "actions_caches": []}),
             json.dumps({"total_count": -1, "actions_caches": []}),
             json.dumps({"total_count": 1, "actions_caches": {}}),
-            json.dumps({"total_count": 1, "actions_caches": [{"created_at": STAMP, "id": 1, "key": "k", "ref": MAIN}]}),
-            json.dumps({"total_count": 1, "actions_caches": [{"created_at": STAMP, "id": 1, "key": "k", "ref": MAIN, "size_in_bytes": 1, "x": 0}]}),
-            json.dumps({"total_count": 1, "actions_caches": [{"created_at": STAMP, "id": "1", "key": "k", "ref": MAIN, "size_in_bytes": 1}]}),
+            json.dumps({"total_count": 1, "actions_caches": [{"created_at": STAMP, "id": 1, "key": K, "ref": MAIN}]}),
+            json.dumps({"total_count": 1, "actions_caches": [{"created_at": STAMP, "id": 1, "key": K, "ref": MAIN, "size_in_bytes": 1, "x": 0}]}),
+            json.dumps({"total_count": 1, "actions_caches": [{"created_at": STAMP, "id": "1", "key": K, "ref": MAIN, "size_in_bytes": 1}]}),
             json.dumps({"total_count": 1, "actions_caches": [{"created_at": STAMP, "id": 1, "key": "", "ref": MAIN, "size_in_bytes": 1}]}),
-            json.dumps({"total_count": 1, "actions_caches": [{"created_at": STAMP, "id": 1, "key": "k", "ref": None, "size_in_bytes": 1}]}),
-            json.dumps({"total_count": 1, "actions_caches": [{"created_at": STAMP, "id": 1, "key": "k", "ref": MAIN, "size_in_bytes": -1}]}),
-            json.dumps({"total_count": 1, "actions_caches": [{"created_at": STAMP, "id": 1, "key": "k", "ref": MAIN, "size_in_bytes": True}]}),
+            json.dumps({"total_count": 1, "actions_caches": [{"created_at": STAMP, "id": 1, "key": K, "ref": None, "size_in_bytes": 1}]}),
+            json.dumps({"total_count": 1, "actions_caches": [{"created_at": STAMP, "id": 1, "key": K, "ref": MAIN, "size_in_bytes": -1}]}),
+            json.dumps({"total_count": 1, "actions_caches": [{"created_at": STAMP, "id": 1, "key": K, "ref": MAIN, "size_in_bytes": True}]}),
             page((1, "a", MAIN, 1), total=2) + "\n" + page((1, "b", MAIN, 1), total=2),
-            json.dumps({"total_count": 1, "actions_caches": [{"id": 1, "key": "k", "ref": MAIN, "size_in_bytes": 1}]}),
+            json.dumps({"total_count": 1, "actions_caches": [{"id": 1, "key": K, "ref": MAIN, "size_in_bytes": 1}]}),
             *(
-                json.dumps({"total_count": 1, "actions_caches": [{"created_at": stamp, "id": 1, "key": "k", "ref": MAIN, "size_in_bytes": 1}]})
+                json.dumps({"total_count": 1, "actions_caches": [{"created_at": stamp, "id": 1, "key": K, "ref": MAIN, "size_in_bytes": 1}]})
                 for stamp in (
                     None,
                     1765000000,
@@ -478,7 +497,7 @@ class TestRefusals(unittest.TestCase):
         self.assertEqual(cache_budget.parse_listing(page()), [])
 
     def test_listing_past_its_ceilings_is_refused(self) -> None:
-        over = [(i, "k", MAIN, 1) for i in range(1, cache_budget.MAX_ENTRIES + 2)]
+        over = [(i, K, MAIN, 1) for i in range(1, cache_budget.MAX_ENTRIES + 2)]
         with self.assertRaises(Refused):
             cache_budget.parse_listing(page(*over))
         with self.assertRaises(Refused):
@@ -558,13 +577,13 @@ class TestMain(unittest.TestCase):
     def test_reservation_counts_in_main(self) -> None:
         # Under the cap alone, over it once the oracle's room is reserved.
         room = cache_budget.BUDGET_BYTES - cache_budget.ORACLE_RESERVED_BYTES
-        self.replies["repos/o/r/actions/caches"] = line(1, "k", room + 1)
+        self.replies["repos/o/r/actions/caches"] = line(1, K, room + 1)
         self.assertEqual(cache_budget.main([], self.env()), 1)
-        self.replies["repos/o/r/actions/caches"] = line(1, "k", room)
+        self.replies["repos/o/r/actions/caches"] = line(1, K, room)
         self.assertEqual(cache_budget.main([], self.env()), 0)
 
     def test_over_budget_exits_one(self) -> None:
-        self.replies["repos/o/r/actions/caches"] = line(1, "k", OVER)
+        self.replies["repos/o/r/actions/caches"] = line(1, K, OVER)
         self.assertEqual(cache_budget.main([], self.env()), 1)
 
     def test_unstable_family_exits_one(self) -> None:
@@ -605,12 +624,17 @@ class TestCreated(unittest.TestCase):
         self.assertLess(at("2026-12-06T13:19:17.999999999Z"), at("2026-12-06T13:19:18Z"))
 
 
-class TestSuperseded(unittest.TestCase):
-    """`--prune` picks exactly the `main` rust-cache entries no current step
-    can restore, and never one of a family's newest lock generation."""
+def unreachable(entries: list[Entry], declared: cache_budget.Declared) -> list[int]:
+    verdicts = cache_budget.classify(entries, declared)
+    return [e.id for e in entries if isinstance(verdicts[e.id], cache_budget.Unreachable)]
+
+
+class TestRustCacheVerdicts(unittest.TestCase):
+    """A `main` rust-cache entry is unreachable exactly when no current step
+    can restore it, and never when it is its family's newest lock generation."""
 
     def ids(self, entries: list[Entry], declared: set[str]) -> list[int]:
-        return [e.id for e in cache_budget.superseded(entries, frozenset(declared))]
+        return unreachable(entries, cache_budget.Declared(frozenset(declared)))
 
     def test_v0_entries_go_once_every_step_is_v1(self) -> None:
         entries = [
@@ -618,7 +642,8 @@ class TestSuperseded(unittest.TestCase):
             entry(2, f"{V1}-e2e-Linux-x64-30002078-364ed4c0"),
             entry(3, "Linux-cfree-" + "e" * 64),
         ]
-        self.assertEqual(self.ids(entries, {V1}), [1])
+        # The cfree key matches no template of this tree either.
+        self.assertEqual(self.ids(entries, {V1}), [1, 3])
 
     def test_v0_entries_stay_while_a_step_still_saves_under_v0(self) -> None:
         entries = [entry(1, "v0-rust-e2e-Linux-x64-30002078-364ed4c0"), entry(2, f"{V1}-e2e-Linux-x64-30002078-364ed4c0")]
@@ -654,30 +679,32 @@ class TestSuperseded(unittest.TestCase):
         ]
         self.assertEqual(self.ids(entries, {V1}), [3])
         with self.assertRaises(Refused) as caught:
-            cache_budget.check(entries, frozenset({V1}), reserved=0)
+            cache_budget.check(entries, cache_budget.Declared(frozenset({V1})), reserved=0)
         self.assertIn("unstable", str(caught.exception))
 
-    def test_only_main_entries_are_picked(self) -> None:
+    def test_off_main_entry_is_unreachable_and_pruned(self) -> None:
+        # No step of the tree saves off `main`, and served runs restore
+        # `main`'s scope: an entry of any other ref is never restored, under
+        # a declared prefix-key or not.
         entries = [
             entry(1, "v0-rust-e2e-Linux-x64-30002078-364ed4c0", ref="refs/heads/release"),
-            entry(2, "v0-rust-e2e-Linux-x64-30002078-364ed4c0", ref="refs/pull/7/merge"),
+            entry(2, f"{V1}-e2e-Linux-x64-30002078-364ed4c0", ref="refs/pull/7/merge"),
+            entry(3, "Linux-static-arm64-mimalloc-" + "a" * 64, ref="refs/pull/7/merge"),
         ]
-        self.assertEqual(self.ids(entries, {V1}), [])
-
-    def test_a_malformed_scheme_key_is_refused(self) -> None:
-        with self.assertRaises(Refused):
-            cache_budget.superseded([entry(1, "v2-rust-e2e-Linux-x64-30002078-364ed4c0")], frozenset({V1}))
+        verdicts = cache_budget.classify(entries, cache_budget.Declared(frozenset({V1})))
+        self.assertEqual(set(verdicts.values()), {cache_budget.Unreachable(cache_budget.Reason.OFF_MAIN)})
+        self.assertEqual(self.ids(entries, {V1}), [1, 2, 3])
 
     def test_the_measured_store_after_the_v1_switch(self) -> None:
-        # The listing that refused PR #4299: every rust entry is v0, and one
-        # shapes-examples entry is an older lock generation.
+        # Every rust entry is v0, one shapes-examples entry is an older lock
+        # generation, and no step of the tree saves the freebsd key.
         entries = [
             entry(1, "v0-rust-shapes-examples-Linux-x64-30002078-364ed4c0", "2026-12-06T13:18:30.219585Z", size=1116355853),
             entry(2, "v0-rust-shapes-examples-Linux-x64-0a77d23d-9e22855b", "2026-12-06T05:25:43.324677Z", size=1116410331),
             entry(3, "freebsd-15.1-2.2.9-amd64-v3", "2026-12-06T12:00:36.347795Z", size=1044757181),
         ]
-        self.assertEqual(self.ids(entries, {cache_budget.LEGACY_PREFIX_KEY}), [2])
-        self.assertEqual(self.ids(entries, {V1}), [1, 2])
+        self.assertEqual(self.ids(entries, {cache_budget.LEGACY_PREFIX_KEY}), [2, 3])
+        self.assertEqual(self.ids(entries, {V1}), [1, 2, 3])
 
     def test_the_v0_to_v1_switch_does_not_count_twice(self) -> None:
         # Every v0 entry of a full generation plus a full v1 generation is
@@ -685,20 +712,229 @@ class TestSuperseded(unittest.TestCase):
         jobs = [f"job{n}" for n in range(10)]
         entries = [entry(n + 1, f"v0-rust-{j}-Linux-x64-30002078-364ed4c0", size=SHARE) for n, j in enumerate(jobs)]
         entries += [entry(n + 100, f"{V1}-{j}-Linux-x64-30002078-364ed4c0", size=SHARE) for n, j in enumerate(jobs)]
-        self.assertIn("10 live entries", cache_budget.check(entries, frozenset({V1}), reserved=0))
+        self.assertIn("10 live entries", cache_budget.check(entries, cache_budget.Declared(frozenset({V1})), reserved=0))
         with self.assertRaises(Refused):
-            cache_budget.check(entries, frozenset({V1, cache_budget.LEGACY_PREFIX_KEY}), reserved=0)
+            cache_budget.check(entries, cache_budget.Declared(frozenset({V1, cache_budget.LEGACY_PREFIX_KEY})), reserved=0)
 
     def test_a_lock_bump_does_not_count_twice(self) -> None:
         old = [entry(n + 1, f"{V1}-job{n}-Linux-x64-30002078-9e22855b", "2026-12-05T00:00:00Z", size=SHARE) for n in range(10)]
         new = [entry(n + 100, f"{V1}-job{n}-Linux-x64-30002078-364ed4c0", "2026-12-06T00:00:00Z", size=SHARE) for n in range(10)]
-        self.assertIn("10 unreachable", cache_budget.check(old + new, frozenset({V1}), reserved=0))
+        self.assertIn("older lock generation 10 entries", cache_budget.check(old + new, cache_budget.Declared(frozenset({V1})), reserved=0))
 
     def test_live_overflow_is_still_refused(self) -> None:
         entries = [entry(n + 1, f"{V1}-job{n}-Linux-x64-30002078-364ed4c0", size=SHARE) for n in range(10)]
-        entries.append(entry(50, "freebsd-15.1-2.2.9-amd64-v3", size=1))
+        entries.append(entry(50, f"{V1}-extra-Linux-x64-30002078-364ed4c0", size=1))
         with self.assertRaises(Refused):
-            cache_budget.check(entries, frozenset({V1}), reserved=0)
+            cache_budget.check(entries, cache_budget.Declared(frozenset({V1})), reserved=0)
+
+RESTORE = "actions/cache/restore@" + "0" * 40
+SAVE = "actions/cache/save@" + "0" * 40
+ACTIONS_CACHE = "actions/cache@" + "0" * 40
+HEX_A = "a" * 64
+HEX_B = "b" * 64
+
+
+def cache_tree(*steps: dict, strategy: dict | None = None) -> tuple[dict, dict]:
+    """One workflow job running `steps`, with no rust-cache step."""
+    job: dict = {"runs-on": "ubuntu-latest", "steps": list(steps)}
+    if strategy is not None:
+        job["strategy"] = strategy
+    return {"ci.yml": {"jobs": {"j": job}}}, {"rust-toolchain-pinned": TOOLCHAIN}
+
+
+def restore(key: str, restore_keys: str | None = None, sid: str = "r") -> dict:
+    w = {"path": "p", "key": key}
+    if restore_keys is not None:
+        w["restore-keys"] = restore_keys
+    return {"id": sid, "uses": RESTORE, "with": w}
+
+
+def real_declared() -> cache_budget.Declared:
+    return cache_budget.declared_families(*TestPrefixKeyComposition.real_tree())
+
+
+def verdict(entries: list[Entry], declared: cache_budget.Declared, eid: int) -> cache_budget.Verdict:
+    return cache_budget.classify(entries, declared)[eid]
+
+
+NO_TEMPLATE = cache_budget.Unreachable(cache_budget.Reason.NO_TEMPLATE)
+OLDER_GENERATION = cache_budget.Unreachable(cache_budget.Reason.OLDER_GENERATION)
+WEBVIEW = "Linux-X64-apt-webview-v2-ubuntu24"
+
+
+class TestDeclaredLiveness(unittest.TestCase):
+    """Every listed entry gets one verdict from the tree's restore
+    declarations, for every key family; none is live by default."""
+
+    def test_a_removed_save_family_is_unreachable_not_footprint(self) -> None:
+        # A static-binary cache no step of the tree restores any more, beside
+        # live rust-cache entries the budget still holds.
+        declared = cache_budget.declared_families(*site_tree())
+        removed = entry(1, "Linux-static-arm64-mimalloc-" + HEX_A, size=1_760_000_000)
+        live = entry(2, K, size=cache_budget.BUDGET_BYTES - 1_000_000_000)
+        self.assertEqual(verdict([removed, live], declared, 1), NO_TEMPLATE)
+        summary = cache_budget.check([removed, live], declared, reserved=0)
+        self.assertIn("no declared key template 1 entries 1760000000 bytes", summary)
+
+    def test_older_hashfiles_generation_goes_newest_stays(self) -> None:
+        declared = cache_budget.declared_families(
+            *cache_tree(restore("cargo-x-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}"))
+        )
+        entries = [
+            entry(1, "cargo-x-Linux-" + HEX_A, "2026-12-05T00:00:00Z"),
+            entry(2, "cargo-x-Linux-" + HEX_B, "2026-12-06T00:00:00Z"),
+            entry(3, "cargo-x-Windows-" + HEX_A, "2026-12-04T00:00:00Z"),
+            # Equal instants: the greater id is the newer save.
+            entry(5, "cargo-x-macOS-" + HEX_A, "2026-12-06T00:00:00Z"),
+            entry(4, "cargo-x-macOS-" + HEX_B, "2026-12-06T00:00:00Z"),
+        ]
+        self.assertEqual(
+            cache_budget.classify(entries, declared),
+            {1: OLDER_GENERATION, 2: cache_budget.Live(), 3: cache_budget.Live(), 4: OLDER_GENERATION, 5: cache_budget.Live()},
+        )
+
+    def test_restore_keys_prefix_splits_family_from_generation(self) -> None:
+        declared = real_declared()
+        variant, other = "0123456789abcdef", "fedcba9876543210"
+        entries = [
+            entry(1, f"{WEBVIEW}-{variant}-20261124.1", "2026-12-05T00:00:00Z"),
+            entry(2, f"{WEBVIEW}-{variant}-20261201.1", "2026-12-06T00:00:00Z"),
+            entry(3, f"{WEBVIEW}-{other}-20261124.1", "2026-12-04T00:00:00Z"),
+        ]
+        # A newer image restores an older one's entry by the restore-keys
+        # prefix (os, arch, image os, variant): two images of one variant are
+        # one family; another variant is its own family.
+        self.assertEqual(
+            cache_budget.classify(entries, declared),
+            {1: OLDER_GENERATION, 2: cache_budget.Live(), 3: cache_budget.Live()},
+        )
+
+    def test_opaque_claim_violation_is_undecided_and_refuses(self) -> None:
+        declared = real_declared()
+        entries = [entry(1, f"{WEBVIEW}-0123456789abcdef-22-04")]
+        self.assertIsInstance(verdict(entries, declared, 1), cache_budget.Undecided)
+        with self.assertRaisesRegex(Refused, r"do not decide.*steps\.apt-image\.outputs\.image = '22-04'"):
+            cache_budget.check(entries, declared, reserved=0)
+        self.assertEqual(unreachable(entries, declared), [])
+
+    def test_narrowed_matrix_value_is_unreachable_not_undecided(self) -> None:
+        step = restore("tool-${{ matrix.k }}-v1")
+        before = cache_budget.declared_families(*cache_tree(step, strategy={"matrix": {"k": ["a", "b"]}}))
+        after = cache_budget.declared_families(*cache_tree(step, strategy={"matrix": {"k": ["a"]}}))
+        entries = [entry(1, "tool-a-v1"), entry(2, "tool-b-v1", size=OVER)]
+        self.assertEqual(verdict(entries, before, 2), cache_budget.Live())
+        self.assertEqual(cache_budget.classify(entries, after), {1: cache_budget.Live(), 2: NO_TEMPLATE})
+        cache_budget.check(entries, after, reserved=0)  # does not raise
+
+    def test_changed_literal_is_unreachable(self) -> None:
+        declared = cache_budget.declared_families(*cache_tree(restore("tree-sitter-cli-0.28.0")))
+        entries = [entry(1, "tree-sitter-cli-0.27.0"), entry(2, "tree-sitter-cli-0.28.0")]
+        self.assertEqual(cache_budget.classify(entries, declared), {1: NO_TEMPLATE, 2: cache_budget.Live()})
+
+    def test_two_templates_parsing_one_key_is_undecided(self) -> None:
+        declared = cache_budget.declared_families(
+            *cache_tree(
+                restore("tool-${{ runner.os }}-v1", sid="a"),
+                restore("tool-Linux-${{ matrix.v }}", sid="b"),
+                strategy={"matrix": {"v": ["v1"]}},
+            )
+        )
+        entries = [entry(1, "tool-Linux-v1"), entry(2, "tool-Windows-v1")]
+        self.assertIsInstance(verdict(entries, declared, 1), cache_budget.Undecided)
+        self.assertEqual(verdict(entries, declared, 2), cache_budget.Live())
+        with self.assertRaisesRegex(Refused, "2 parses under templates"):
+            cache_budget.check(entries, declared, reserved=0)
+
+    def test_key_over_512_chars_refuses_the_listing(self) -> None:
+        at_cap = "k" * cache_budget.MAX_KEY_CHARS
+        self.assertEqual(len(cache_budget.parse_listing(line(1, at_cap, 1))), 1)
+        with self.assertRaisesRegex(Refused, "over GitHub's 512"):
+            cache_budget.parse_listing(line(1, at_cap + "k", 1))
+
+    def test_real_tree_templates_all_parse(self) -> None:
+        workflows, actions = TestPrefixKeyComposition.real_tree()
+        self.assertEqual(cache_budget.cache_keys.key_template_errors(workflows, actions), [])
+        declared = cache_budget.declared_families(workflows, actions)
+        texts = {t.text: t for t in declared.templates}
+        self.assertEqual(len(texts), 2, sorted(texts))
+        self.assertIn("tree-sitter-cli-0.27.0", texts)
+        (webview,) = (t for t in declared.templates if "apt-webview" in t.text)
+        self.assertEqual(len(webview.holes), 5)
+        self.assertEqual([webview.is_family(i) for i in range(5)], [True, True, True, True, False])
+        sites = cache_budget.cache_sites(workflows, actions)
+        self.assertEqual(declared.prefix_keys, {cache_budget.expected_prefix_key(s) for s in sites})
+        self.assertEqual(len(declared.prefix_keys), 6)
+
+    def test_every_writer_row_has_a_key_model(self) -> None:
+        keys = cache_budget.cache_keys
+        rows = list(keys.CACHE_WRITERS.values())
+        self.assertTrue(all(isinstance(r.key_model, keys.KeyModel) for r in rows))
+        self.assertEqual({r.key_model for r in rows}, set(keys.KeyModel))
+        # Each saving model is a `uses:` the oracle-release test drives.
+        saving = {r.key_model for r in rows if r.key_model.saves}
+        driven = {keys.cache_writer(u).key_model for u in TestOracleReservation.SAVING_USES}
+        self.assertEqual(saving, driven)
+        with self.assertRaises(TypeError):
+            keys.CacheWriter("x")  # type: ignore[call-arg]
+
+
+class TestKeyTemplateRefusals(unittest.TestCase):
+    """The committed half refuses every cache key the classifier could not judge."""
+
+    def errors(self, *steps: dict, strategy: dict | None = None, actions: dict | None = None) -> str:
+        workflows, _ = cache_tree(*steps, strategy=strategy)
+        return "; ".join(cache_budget.cache_keys.key_template_errors(workflows, actions or {}))
+
+    def test_a_clean_template_passes(self) -> None:
+        self.assertEqual(self.errors(restore("tool-${{ runner.os }}-v1", "tool-${{ runner.os }}-")), "")
+
+    def test_a_commit_sha_hole_is_refused(self) -> None:
+        self.assertIn("github.sha", self.errors(restore("tool-${{ github.sha }}")))
+
+    def test_an_env_hole_is_refused(self) -> None:
+        self.assertIn("env.X", self.errors(restore("tool-${{ env.X }}")))
+
+    def test_a_computed_matrix_is_refused(self) -> None:
+        got = self.errors(restore("tool-${{ matrix.k }}"), strategy={"matrix": "${{ fromJSON(needs.a.outputs.m) }}"})
+        self.assertIn("is an expression, not a literal matrix", got)
+
+    def test_a_non_literal_caller_input_is_refused(self) -> None:
+        action = {
+            "inputs": {"v": {"required": True}},
+            "runs": {"using": "composite", "steps": [restore("tool-${{ inputs.v }}")]},
+        }
+        workflows, _ = cache_tree({"uses": "./.github/actions/a", "with": {"v": "${{ matrix.v }}"}})
+        got = "; ".join(cache_budget.cache_keys.key_template_errors(workflows, {"a": action}))
+        self.assertIn("not a literal", got)
+
+    def test_adjacent_holes_are_refused(self) -> None:
+        self.assertIn("touch with no literal", self.errors(restore("tool-${{ runner.os }}${{ runner.arch }}")))
+
+    def test_a_short_stem_is_refused(self) -> None:
+        self.assertIn("no literal run of 4", self.errors(restore("ab-${{ runner.os }}")))
+
+    def test_a_restore_key_that_is_not_a_prefix_is_refused(self) -> None:
+        self.assertIn("is not a prefix of key", self.errors(restore("tool-${{ runner.os }}-v1", "other-")))
+
+    def test_a_save_with_no_restore_is_refused(self) -> None:
+        save = {"uses": SAVE, "if": "github.ref == 'refs/heads/main'", "with": {"path": "p", "key": "tool-${{ runner.os }}"}}
+        self.assertIn("no step restores what it saves", self.errors(save))
+
+    def test_a_matched_key_alias_is_refused(self) -> None:
+        save = {"uses": SAVE, "with": {"path": "p", "key": "${{ steps.r.outputs.cache-matched-key }}"}}
+        self.assertIn("cache-matched-key", self.errors(restore("tool-${{ runner.os }}"), save))
+
+    def test_holes_over_the_ceiling_are_refused(self) -> None:
+        key = "tool" + "-${{ runner.os }}" * (cache_budget.cache_keys.MAX_TEMPLATE_HOLES + 1)
+        self.assertIn("holes, over", self.errors(restore(key)))
+
+    def test_the_committed_half_carries_the_refusals(self) -> None:
+        workflows, actions = site_tree()
+        workflows["ci.yml"]["jobs"]["k"] = {"runs-on": "x", "steps": [restore("tool-${{ github.sha }}")]}
+        with self.assertRaisesRegex(Refused, "github.sha"):
+            cache_budget.check_committed(workflows, actions, "pull_request")
+        with self.assertRaisesRegex(Refused, "github.sha"):
+            cache_budget.declared_families(workflows, actions)
 
 
 class TestDeclaredPrefixKeys(unittest.TestCase):
@@ -787,8 +1023,35 @@ class TestPrune(unittest.TestCase):
         except FileNotFoundError:
             return code, ""
 
-    def test_main_head_prunes_the_undeclared_main_entries(self) -> None:
-        self.assertEqual(self.run_prune(), (0, "ids=1\n"))
+    def test_main_head_prunes_every_unreachable_entry(self) -> None:
+        # 1: an undeclared prefix-key on main; 3: saved off main.
+        self.assertEqual(self.run_prune(), (0, "ids=1 3\n"))
+
+    def test_prune_picks_every_unreachable_family(self) -> None:
+        self.replies["repos/o/r/actions/caches"] = page(
+            (1, "Linux-static-arm64-mimalloc-" + "a" * 64, MAIN, 1_760_000_000),
+            (2, "freebsd-cross-x86_64-" + "b" * 64, MAIN, 1),
+            (3, "Linux-cfree-" + "e" * 64, MAIN, 1),
+            (4, f"{self.prefix}-e2e-Linux-x64-30002078-364ed4c0", MAIN, 1),
+            (5, f"{self.prefix}-e2e-Linux-x64-30002078-364ed4c0", "refs/pull/1/merge", 1),
+        )
+        self.assertEqual(self.run_prune(), (0, "ids=1 2 3 5\n"))
+
+    def test_gate_and_prune_share_one_classifier(self) -> None:
+        self.replies["repos/o/r/actions/caches"] = page(
+            (1, "v0-rust-e2e-Linux-x64-30002078-364ed4c0", MAIN, 10),
+            (2, f"{self.prefix}-e2e-Linux-x64-30002078-364ed4c0", MAIN, 200),
+            (3, "Linux-static-arm64-mimalloc-" + "a" * 64, MAIN, 3000),
+            (4, f"{self.prefix}-e2e-Linux-x64-30002078-364ed4c0", "refs/pull/1/merge", 40000),
+        )
+        listing = cache_budget.parse_listing(self.replies["repos/o/r/actions/caches"])
+        declared = cache_budget.declared_families(*cache_budget.load_tree(self.root))
+        picked = cache_budget.pick({"REPO": "o/r", "GITHUB_SHA": SHA}, self.root)
+        self.assertEqual(picked, unreachable(listing, declared))
+        self.assertEqual(picked, [1, 3, 4])
+        summary = cache_budget.check(listing, declared, reserved=0)
+        excluded = sum(e.size_in_bytes for e in listing if e.id in picked)
+        self.assertIn(f"cache demand is {total_bytes(listing) - excluded} live", summary)
 
     def test_a_run_main_moved_past_prunes_nothing(self) -> None:
         self.replies["repos/o/r/commits/main"] = "d" * 40 + "\n"
@@ -815,7 +1078,7 @@ class TestPrune(unittest.TestCase):
         cases: list[tuple[str, object]] = [
             ("listing", "garbage"),
             ("listing", Refused("gh api exited 1")),
-            ("listing", page((1, "v2-rust-e2e-Linux-x64-30002078-364ed4c0", MAIN, 1))),
+            ("listing", page((1, "v0-rust-" + "a" * cache_budget.MAX_KEY_CHARS, MAIN, 1))),
             ("head", Refused("gh api exited 1")),
             ("repo", "o/r; rm"),
             ("sha", "HEAD"),
@@ -857,7 +1120,7 @@ class TestPrune(unittest.TestCase):
             cache_budget.GITHUB_DIR = old
         self.assertEqual(code, 0)
         with open(self.out, encoding="utf-8") as fh:
-            self.assertEqual(fh.read(), "ids=1\n")
+            self.assertEqual(fh.read(), "ids=1 3\n")
 
 
 class TestJobScope(unittest.TestCase):
@@ -881,15 +1144,30 @@ class TestJobScope(unittest.TestCase):
 
     def test_the_prune_runs_on_main_and_picks_before_deleting(self) -> None:
         job = self.job("static.yml", "cache-prune")
-        self.assertIn("github.ref == 'refs/heads/main'", job["if"])
         runs = [str(st.get("run", "")) for st in job["steps"]]
-        pick = next(i for i, r in enumerate(runs) if r.strip() == "python3 .github/ci/cache_budget.py --prune")
+        picks = [i for i, r in enumerate(runs) if r.strip() == "python3 .github/ci/cache_budget.py --prune"]
         deletes = [i for i, r in enumerate(runs) if "-X DELETE" in r]
-        self.assertTrue(deletes)
-        self.assertLess(pick, min(deletes))
-        guarded = [st for st in job["steps"] if "pick-rust" in str(st.get("env", {}).get("IDS", ""))]
-        self.assertEqual(len(guarded), 1)
-        self.assertEqual(guarded[0]["if"], "${{ steps.pick-rust.outputs.ids != '' }}")
+        self.assertEqual(len(picks), 1)
+        self.assertEqual(len(deletes), 1)
+        self.assertLess(picks[0], deletes[0])
+        self.assertEqual(job["steps"][picks[0]]["id"], "pick")
+        delete = job["steps"][deletes[0]]
+        self.assertEqual(delete["env"]["IDS"], "${{ steps.pick.outputs.ids }}")
+        self.assertEqual(delete["if"], "${{ steps.pick.outputs.ids != '' }}")
+
+    def test_prune_job_has_no_needs_and_runs_on_push(self) -> None:
+        # The prune starts with the push, while main's head is still the run's
+        # commit; waiting on the slow static jobs left it judging a moved head.
+        job = self.job("static.yml", "cache-prune")
+        self.assertNotIn("needs", job)
+        self.assertEqual(job["if"], "github.ref == 'refs/heads/main'")
+        import strict_yaml  # noqa: PLC0415
+
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "workflows", "static.yml")
+        with open(path, encoding="utf-8") as fh:
+            doc = strict_yaml.safe_load(fh)
+        triggers = doc["on"] if "on" in doc else doc[True]
+        self.assertIn("main", triggers["push"]["branches"])
 
 
 class TestEvents(unittest.TestCase):

@@ -1,7 +1,30 @@
 #!/usr/bin/env python3
 """Fail the nightly when the repository's Actions cache store is over budget,
-or when one `Swatinem/rust-cache` key family holds more than one `env_hash`;
-pick the rust-cache entries no current step can restore.
+when one `Swatinem/rust-cache` key family holds more than one `env_hash`, or
+when a listed entry's reachability cannot be decided; pick the entries no step
+of the tree can restore.
+
+Every listed entry gets exactly one verdict from the committed tree's
+declarations (`classify`), with no default:
+  - `Unreachable(OFF_MAIN)`: saved under a ref other than `main`. Only `main`
+    saves (verify-manifest check 6) and every run restores `main`'s scope.
+  - a `v<n>-rust-` key is a rust-cache key: `Unreachable(UNDECLARED_PREFIX)`
+    when no rust-cache step of the tree declares its `prefix-key`,
+    `Unreachable(OLDER_LOCK)` when its family (prefix, job, OS, arch) holds a
+    newer `lock_hash`, `Live` otherwise; one of the scheme but not of its
+    shape is `Undecided` under a declared `prefix-key`, else
+    `Unreachable(UNDECLARED_PREFIX)`.
+  - any other key is judged against every `actions/cache` restore template of
+    the tree (`cache_keys.KeyTemplate`): one typed parse under one template is
+    `Live` when it is its family's newest entry (by `created_at`, then id) and
+    `Unreachable(OLDER_GENERATION)` otherwise; parses under two templates, or
+    two under one, are `Undecided`; a key only a run step's output outside its
+    claimed token class produces is `Undecided`; a key no template produces
+    is `Unreachable(NO_TEMPLATE)`.
+A legitimate transition — a removed save, a changed literal, a narrowed
+matrix, a new lock or composition digest — leaves the old entries
+`Unreachable`, so the gate never fails on its own transition; `Undecided`
+names a declaration of the tree that does not hold.
 
 A rust-cache key is `<prefix-key>-<job>-<os>-<arch>-<env_hash>-<lock_hash>`.
 Its `lock_hash` folds the committed lock inputs (`rust-toolchain.toml`,
@@ -21,76 +44,64 @@ values in ONE family prove the key moved while every committed input held
 still (an undeclared runner-image input, a second toolchain, an alternation).
 That is the defect `.github/actions/rust-toolchain-pinned` closes by
 removing every toolchain but the one it pins; this check is the standing
-proof the fix holds (6o-analog). A `v0-rust-...` key predates the composition
-segment; it is judged by the same rule.
+proof the fix holds (6o-analog). A `v0-rust-...` key is the action's default
+`prefix-key`; it is judged by the same rule.
 
 The 10 GB repository cap evicts by LRU irrespective of whether the evicted
 entry would otherwise still be reachable, so our own growth can silently
 re-cost a key that would have hit; `BUDGET_BYTES` is that cap, the SUM
-ceiling and not a per-entry cap (8cg). Only a job that runs on a pull
-request or in the merge queue saves a cache (verify-manifest check 6), so
-what counts toward the cap is what those runs read. The demand judged is the
-live store plus `ORACLE_RESERVED_BYTES` while no cache step of the tree saves
+ceiling and not a per-entry cap (8cg). The demand judged is the `Live` bytes
+plus `ORACLE_RESERVED_BYTES` while no cache step of the tree saves
 `ORACLE_TARGET_DIR`: the emitted-crate target the e2e shards build cold is
 the next entry that path takes, so the budget keeps its room rather than
 letting today's entries grow into it.
 
-Only `main` saves a rust-cache entry, so the store is evidence of what `main`
+Only `main` saves a cache entry, so the store is evidence of what `main`
 saved, never of what a pull request changed. A `pull_request` or
 `merge_group` run therefore judges the committed half alone; every other run
 judges the live store.
-
-A legitimate transition on `main` — a new composition digest, a new
-`Cargo.lock` — leaves the previous generation behind until GitHub's LRU
-reaches it; counting it would fail the gate on its own transition. An entry
-no step of the checked-out tree can restore is therefore not footprint
-(`superseded`):
-  - an entry whose `prefix-key` no rust-cache step of the tree declares (a
-    `v0` key once every step is `v1`, a superseded composition): every
-    restore key a step tries opens with its own `prefix-key`;
-  - in a family (one `prefix-key`, job, OS and arch) holding more than one
-    `lock_hash`, every entry whose `lock_hash` is not that of the family's
-    newest entry (by `created_at`): the older lock generation.
-An entry of the newest lock generation is never superseded, so two
-`env_hash` values in one family stay live and are still refused.
 
     cache_budget.py
 
 Reads the workflows and local actions under `.github/` and
 `$GITHUB_EVENT_NAME`. On `pull_request` and `merge_group` it refuses (exit
 1) when a rust-cache step's `prefix-key` is not its composition
-(`prefix_key_errors`) or follows no pinned toolchain
-(`toolchain_wiring_errors`). On any other event, an unset one included, it
-reads `$REPO`, fetches the full, repository-wide cache listing (every ref —
-the 10 GB cap is repository-wide, not keyed per branch):
+(`prefix_key_errors`), follows no pinned toolchain
+(`toolchain_wiring_errors`), or a cache key of the tree cannot be judged
+(`cache_keys.key_template_errors`). On any other event, an unset one
+included, it reads `$REPO`, fetches the full, repository-wide cache listing
+(every ref — the 10 GB cap is repository-wide, not keyed per branch):
 `gh api --paginate repos/$REPO/actions/caches?per_page=100`, and refuses
 (exit 1) when:
-  - the tree cannot be read, or a step's `prefix-key` is not a string;
+  - the tree cannot be read, a step's `prefix-key` is not a string, or a
+    cache key of the tree cannot be judged;
   - the listing cannot be read in full (3, 3a, 3b): a `gh api` failure or
     timeout, a page over its size ceiling, a page not the documented shape
-    (a `created_at` that is not a UTC calendar instant included), a
-    duplicate id, or pages whose entry count or `total_count` disagree;
-  - the sum of the `size_in_bytes` of every entry not superseded, plus the
-    oracle reservation while it applies, exceeds `BUDGET_BYTES`;
-  - a key opens with this scheme's `v<n>-rust-` yet is not a `v0` or `v1`
-    key of the documented shape;
-  - one live key family's entries carry more than one distinct `env_hash`.
+    (a `created_at` that is not a UTC calendar instant, a key over
+    `MAX_KEY_CHARS` included), a duplicate id, or pages whose entry count or
+    `total_count` disagree;
+  - any entry is `Undecided`;
+  - the `Live` bytes, plus the oracle reservation while it applies, exceed
+    `BUDGET_BYTES`;
+  - one live rust-cache key family's entries carry more than one distinct
+    `env_hash`.
 
-Exit 0 only when the listing is read in full, is under budget, and every
-rust-cache key family holds exactly one `env_hash`. A refused listing is
-never treated as "under budget" — this is a gate, so an unreadable input
-fails closed, the opposite of `--prune`'s fail-open-to-"delete nothing" (a
-destructive picker keeps the safe default; this certifier keeps the safe
-default by refusing to certify).
+Exit 0 only when the listing is read in full, every entry is decided, the
+demand is under budget, and every rust-cache key family holds exactly one
+`env_hash`. A refused listing is never treated as "under budget" — this is a
+gate, so an unreadable input fails closed, the opposite of `--prune`'s
+fail-open-to-"delete nothing" (a destructive picker keeps the safe default;
+this certifier keeps the safe default by refusing to certify).
 
     cache_budget.py --prune
 
 Run by static.yml's `cache-prune` on `main`. Reads `$REPO`, `$GITHUB_SHA` and
-the tree, and writes `ids=<id> <id> ...` to `$GITHUB_OUTPUT`: the `main`
-entries `superseded` names. It writes `ids=` (nothing to delete) when
-`main`'s head is not `$GITHUB_SHA` before and after the listing is read
-(an older tree would delete a newer tree's entries) and on any refusal; an
-unset or unwritable `$GITHUB_OUTPUT` exits 1 with no output set.
+the tree, and writes `ids=<id> <id> ...` to `$GITHUB_OUTPUT`: every entry, on
+any ref, `classify` marks `Unreachable` (an `Undecided` entry is kept). It
+writes `ids=` (nothing to delete) when `main`'s head is not `$GITHUB_SHA`
+before and after the listing is read (an older tree would delete a newer
+tree's entries) and on any refusal; an unset or unwritable `$GITHUB_OUTPUT`
+exits 1 with no output set.
 """
 
 from __future__ import annotations
@@ -99,10 +110,14 @@ import hashlib
 import json
 import os
 import re
+import enum
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cache_keys  # noqa: E402  # the one cache-writer table and key-template model
 
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 # The key scheme every rust-cache step's `prefix-key` opens with; the eight
@@ -117,17 +132,20 @@ LEGACY_PREFIX_KEY = "v0-rust"
 _LEGACY_RUST_CACHE_KEY = re.compile(
     r"(?P<job_prefix>(?P<prefix>v0-rust)-[A-Za-z0-9_.-]+)-(?P<env_hash>[0-9a-f]{8})-(?P<lock_hash>[0-9a-f]{8})\Z"
 )
-MAIN_REF = "refs/heads/main"
+MAIN_REF = cache_keys.DEFAULT_BRANCH_REF
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
 # `created_at` as the cache API writes it: UTC, `Z`, optional fraction.
 _TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z\Z")
-# Any key of this scheme family; one matching neither shape above is refused,
-# never left out of the judgement.
+# Any key of this scheme family; one matching neither shape above gets its
+# own verdict, never one of another family's.
 _RUST_CACHE_SCHEME = re.compile(r"v[0-9]+-rust-")
 # The repository holds at most 10 GB of caches; no listing of it comes near
 # these, so reaching one means the input is not that listing.
 MAX_LISTING_BYTES = 8 * 1024 * 1024
 MAX_ENTRIES = 20_000
+# GitHub's documented maximum cache key length; a longer listed key is not
+# the store's, and it bounds the work of matching one key.
+MAX_KEY_CHARS = 512
 GH_TIMEOUT_S = 120
 # GitHub's default repository cache limit, in decimal bytes: "By default, the
 # limit is 10 GB per repository" (docs.github.com/en/actions/reference/
@@ -193,6 +211,8 @@ def _parse_entry(raw: object, where: str) -> Entry:
         raise Refused(f"{where}: id {eid!r} is not a positive integer")
     if not isinstance(key, str) or not key or not isinstance(ref, str):
         raise Refused(f"{where}: key or ref is not a string")
+    if len(key) > MAX_KEY_CHARS:
+        raise Refused(f"{where}: key of {len(key)} characters is over GitHub's {MAX_KEY_CHARS}")
     if not isinstance(size, int) or isinstance(size, bool) or size < 0:
         raise Refused(f"{where}: size_in_bytes {size!r} is not a non-negative integer")
     return Entry(eid, key, ref, size, parse_created(raw["created_at"], where))
@@ -248,24 +268,25 @@ class RustCacheKey:
     lock_hash: str
 
 
+def in_rust_cache_scheme(key: str) -> bool:
+    """`key` opens the `v<n>-rust-` scheme every rust-cache `prefix-key` opens with."""
+    return _RUST_CACHE_SCHEME.match(key) is not None
+
+
 def parse_rust_cache_key(entry: Entry) -> RustCacheKey | None:
-    """`entry`'s key as a `RustCacheKey`; None outside the `v<n>-rust-`
-    scheme (not a rust-cache job); refused inside it unless it is a `v0` or
-    `v1` key of the documented shape."""
+    """`entry`'s key as a `RustCacheKey`, or None unless it is a `v0` or `v1`
+    key of the documented shape."""
     m = _RUST_CACHE_KEY.match(entry.key) or _LEGACY_RUST_CACHE_KEY.match(entry.key)
     if m:
         return RustCacheKey(m["prefix"], m["job_prefix"], m["env_hash"], m["lock_hash"])
-    if _RUST_CACHE_SCHEME.match(entry.key):
-        raise Refused(f"cache entry {entry.id} key {entry.key!r} opens the rust-cache scheme but is not a v0 or v1 key of its shape")
     return None
 
 
 def key_families(entries: list[Entry]) -> dict[tuple[str, str], set[str]]:
     """Map each key family — everything before `env_hash` (scheme, composition
     digest, job, OS, arch) and one `lock_hash` — to the set of `env_hash`
-    values its listed entries carry. A key outside the `v<n>-rust-` scheme is
-    not a rust-cache job and carries no family; one inside it that is not a
-    `v0` or `v1` key of the documented shape is refused."""
+    values its listed entries carry. A key that is not a `v0` or `v1`
+    rust-cache key of the documented shape carries no family."""
     families: dict[tuple[str, str], set[str]] = {}
     for e in entries:
         k = parse_rust_cache_key(e)
@@ -285,22 +306,138 @@ def total_bytes(entries: list[Entry]) -> int:
     return sum(e.size_in_bytes for e in entries)
 
 
-def check(entries: list[Entry], declared: frozenset[str], *, reserved: int) -> str:
-    """A one-line summary when the entries a step of the tree declaring
-    `declared` can still restore, plus the `reserved` bytes of a planned
-    cache, are under budget with one key family per job prefix; raises
-    `Refused` naming the measured violation otherwise. An entry `superseded`
-    names is not live footprint: no current step restores it, so LRU eviction
-    of it costs no hit, and `--prune` deletes it."""
+class Reason(enum.Enum):
+    """Why no step of the tree can restore an entry."""
+
+    OFF_MAIN = "saved off main"
+    UNDECLARED_PREFIX = "undeclared prefix-key"
+    OLDER_LOCK = "older lock generation"
+    NO_TEMPLATE = "no declared key template"
+    OLDER_GENERATION = "older generation"
+
+
+@dataclass(frozen=True)
+class Live:
+    """A step of the tree can restore the entry."""
+
+
+@dataclass(frozen=True)
+class Unreachable:
+    """No step of the tree can restore the entry, whatever the run-time values."""
+
+    reason: Reason
+
+
+@dataclass(frozen=True)
+class Undecided:
+    """The tree's declarations do not decide the entry: `why` names the claim
+    that failed or the templates that overlap."""
+
+    why: str
+
+
+Verdict = Live | Unreachable | Undecided
+
+
+@dataclass(frozen=True)
+class Declared:
+    """What the committed tree can restore: every rust-cache `prefix-key` and
+    every `actions/cache` restore template."""
+
+    prefix_keys: frozenset[str]
+    templates: tuple[cache_keys.KeyTemplate, ...] = field(default=())
+
+
+def _template_verdict(
+    entry: Entry, templates: tuple[cache_keys.KeyTemplate, ...]
+) -> Verdict | tuple[str, cache_keys.Binding]:
+    """The verdict of a key outside the rust-cache scheme, or the (template,
+    family binding) its one typed parse names, for the generation rule."""
+    typed = [(t, b) for t in templates for b in t.parses(entry.key)]
+    if len(typed) == 1:
+        t, binding = typed[0]
+        return t.text, t.split(binding)[0]
+    if typed:
+        names = sorted({t.text for t, _ in typed})
+        return Undecided(f"{len(typed)} parses under templates {names}")
+    widened = [(t, b) for t in templates for b in t.claim_widened_parses(entry.key)]
+    if not widened:
+        return Unreachable(Reason.NO_TEMPLATE)
+    claims = sorted({
+        f"{h.name} = {v!r} in {t.text!r}"
+        for t, b in widened
+        for h, v in zip(t.holes, b)
+        if h.kind is cache_keys.HoleKind.OPAQUE and cache_keys.OPAQUE_TOKEN.fullmatch(v) is None
+    })
+    return Undecided(f"a step output outside its token class {cache_keys.OPAQUE_TOKEN.pattern}: {'; '.join(claims)}")
+
+
+def classify(entries: list[Entry], declared: Declared) -> dict[int, Verdict]:
+    """Exactly one verdict per entry id, from `declared` alone: the one
+    predicate the budget and the prune both read."""
+    verdicts: dict[int, Verdict] = {}
+    rust: list[tuple[Entry, RustCacheKey]] = []
+    families: dict[tuple[str, cache_keys.Binding], list[Entry]] = {}
+    for e in entries:
+        if e.ref != MAIN_REF:
+            verdicts[e.id] = Unreachable(Reason.OFF_MAIN)
+        elif in_rust_cache_scheme(e.key):
+            k = parse_rust_cache_key(e)
+            if k is not None and k.prefix_key in declared.prefix_keys:
+                rust.append((e, k))
+            elif k is None and any(e.key.startswith(p + "-") for p in declared.prefix_keys):
+                verdicts[e.id] = Undecided("opens a declared rust-cache prefix-key but is not a v0 or v1 key of its shape")
+            else:
+                verdicts[e.id] = Unreachable(Reason.UNDECLARED_PREFIX)
+        else:
+            v = _template_verdict(e, declared.templates)
+            if isinstance(v, tuple):
+                families.setdefault(v, []).append(e)
+            else:
+                verdicts[e.id] = v
+    newest: dict[str, tuple[Created, int, str]] = {}
+    for e, k in rust:
+        mark = (e.created_at, e.id, k.lock_hash)
+        if k.job_prefix not in newest or mark > newest[k.job_prefix]:
+            newest[k.job_prefix] = mark
+    for e, k in rust:
+        verdicts[e.id] = Live() if newest[k.job_prefix][2] == k.lock_hash else Unreachable(Reason.OLDER_LOCK)
+    for members in families.values():
+        top = max(members, key=lambda m: (m.created_at, m.id))
+        for e in members:
+            verdicts[e.id] = Live() if e is top else Unreachable(Reason.OLDER_GENERATION)
+    return verdicts
+
+
+def check(entries: list[Entry], declared: Declared, *, reserved: int) -> str:
+    """A one-line summary when every entry is decided and the `Live` entries
+    plus the `reserved` bytes of a planned cache are under budget with one
+    `env_hash` per rust-cache key family; raises `Refused` naming the measured
+    violation otherwise. An `Unreachable` entry is not footprint: no step of
+    the tree restores it, so LRU eviction of it costs no hit, and `--prune`
+    deletes it."""
     if reserved < 0:
         raise Refused(f"reservation {reserved} is negative")
-    gone = {e.id for e in superseded(entries, declared)}
-    live = [e for e in entries if e.id not in gone]
+    verdicts = classify(entries, declared)
+    undecided = [f"entry {e.id} key {e.key!r}: {v.why}" for e in entries if isinstance(v := verdicts[e.id], Undecided)]
+    if undecided:
+        raise Refused(
+            f"{len(undecided)} cache entries the tree's declarations do not decide: {'; '.join(undecided)}"
+        )
+    live = [e for e in entries if isinstance(verdicts[e.id], Live)]
     total = total_bytes(live)
+    by_reason: dict[Reason, list[Entry]] = {}
+    for e in entries:
+        v = verdicts[e.id]
+        if isinstance(v, Unreachable):
+            by_reason.setdefault(v.reason, []).append(e)
+    gone = ", ".join(
+        f"{r.value} {len(es)} entries {total_bytes(es)} bytes" for r, es in sorted(by_reason.items(), key=lambda kv: kv[0].name)
+    ) or "none"
     if total + reserved > BUDGET_BYTES:
         raise Refused(
             f"cache demand is {total} live bytes plus {reserved} reserved, over the {BUDGET_BYTES} byte budget "
-            f"({len(gone)} unreachable rust-cache entries, {total_bytes(entries) - total} bytes, not counted)"
+            f"(unreachable, not counted: {gone})"
         )
     unstable = unstable_families(live)
     if unstable:
@@ -312,7 +449,7 @@ def check(entries: list[Entry], declared: frozenset[str], *, reserved: int) -> s
         )
     return (
         f"cache demand is {total} live plus {reserved} reserved of {BUDGET_BYTES} budget bytes across {len(live)} live entries "
-        f"({len(gone)} unreachable not counted), one env_hash per rust-cache key family"
+        f"(unreachable, not counted: {gone}), one env_hash per rust-cache key family"
     )
 
 
@@ -576,14 +713,20 @@ def declared_prefix_keys(workflows: dict[str, object], actions: dict[str, object
     return frozenset(keys)
 
 
-_CACHE_ACTIONS = (RUST_CACHE_ACTION, "actions/cache@", "actions/cache/save@")
+def declared_families(workflows: dict[str, object], actions: dict[str, object]) -> Declared:
+    """Every rust-cache `prefix-key` and `actions/cache` restore template the
+    tree declares; refused when a key of the tree cannot be judged."""
+    templates, errors = cache_keys.declared_templates(workflows, actions)
+    if errors:
+        raise Refused("; ".join(str(e) for e in errors))
+    return Declared(declared_prefix_keys(workflows, actions), templates)
 
 
 def oracle_reservation(workflows: dict[str, object], actions: dict[str, object]) -> int:
-    """`ORACLE_RESERVED_BYTES` unless a cache step of the tree (a rust-cache,
-    `actions/cache` or `actions/cache/save` step of a workflow job or a local
-    composite) names `ORACLE_TARGET_DIR` in its inputs; then 0, as the listing
-    counts that entry. A step this cannot read keeps the reservation."""
+    """`ORACLE_RESERVED_BYTES` unless a step of the tree (of a workflow job or
+    a local composite) running a `cache_keys.CACHE_WRITERS` action whose
+    `key_model` saves names `ORACLE_TARGET_DIR` in its inputs; then 0, as the
+    listing counts that entry. A step this cannot read keeps the reservation."""
     steps: list[object] = []
     for wf in workflows.values():
         jobs = wf.get("jobs") if isinstance(wf, dict) else None
@@ -595,31 +738,12 @@ def oracle_reservation(workflows: dict[str, object], actions: dict[str, object])
         if isinstance(runs, dict) and isinstance(runs.get("steps"), list):
             steps.extend(runs["steps"])
     for st in steps:
-        if not isinstance(st, dict) or not str(st.get("uses", "")).lower().startswith(_CACHE_ACTIONS):
+        row = cache_keys.cache_writer(st.get("uses")) if isinstance(st, dict) else None
+        if not isinstance(row, cache_keys.CacheWriter) or not row.key_model.saves:
             continue
         if ORACLE_TARGET_DIR in _canonical(st.get("with"), "a cache step"):
             return 0
     return ORACLE_RESERVED_BYTES
-
-
-def superseded(entries: list[Entry], declared: frozenset[str]) -> list[Entry]:
-    """The `main` rust-cache entries no step of the tree that declares
-    `declared` can restore, in listing order: an undeclared `prefix-key`, or a
-    `lock_hash` other than that of its family's newest entry (by `created_at`,
-    then id). An entry of the newest lock generation is never returned, so
-    its `env_hash` values stay in the listing `check` judges."""
-    keyed = [(e, k) for e in entries if e.ref == MAIN_REF and (k := parse_rust_cache_key(e)) is not None]
-    newest: dict[str, tuple[Created, int, str]] = {}
-    for e, k in keyed:
-        if k.prefix_key in declared:
-            mark = (e.created_at, e.id, k.lock_hash)
-            if k.job_prefix not in newest or mark > newest[k.job_prefix]:
-                newest[k.job_prefix] = mark
-    return [
-        e
-        for e, k in keyed
-        if k.prefix_key not in declared or (k.job_prefix in newest and newest[k.job_prefix][2] != k.lock_hash)
-    ]
 
 
 def _gh(args: list[str]) -> str:
@@ -689,7 +813,7 @@ def pick(env: dict[str, str], root: str) -> list[int]:
     sha = env.get("GITHUB_SHA", "")
     if not _SHA.match(sha):
         raise Refused(f"GITHUB_SHA {sha!r} is not a commit id")
-    declared = declared_prefix_keys(*load_tree(root))
+    declared = declared_families(*load_tree(root))
 
     def main_moved() -> bool:
         head = _gh([f"repos/{repo}/commits/main", "--jq", ".sha"]).strip()
@@ -701,11 +825,12 @@ def pick(env: dict[str, str], root: str) -> list[int]:
         return []
     listing = fetch_listing(repo)
     # A newer main commit pushed while the listing was read can already have
-    # saved under a prefix-key this tree does not declare; only a head that
-    # held across the whole read proves every listed entry predates it.
+    # saved under a key this tree does not declare; only a head that held
+    # across the whole read proves every listed entry predates it.
     if main_moved():
         return []
-    return [e.id for e in superseded(listing, declared)]
+    verdicts = classify(listing, declared)
+    return [e.id for e in listing if isinstance(verdicts[e.id], Unreachable)]
 
 
 def write_output(path: str, line: str) -> int:
@@ -731,7 +856,7 @@ def prune(env: dict[str, str], root: str) -> int:
     return write_output(env.get("GITHUB_OUTPUT", ""), "ids=" + " ".join(str(i) for i in ids))
 
 
-# The events whose run saves no rust-cache entry and so cannot move the store:
+# The events whose run saves no cache entry and so cannot move the store:
 # their verdict is the committed half alone. Any other event, an unset one
 # included, judges the live store.
 COMMITTED_ONLY_EVENTS = frozenset({"pull_request", "merge_group"})
@@ -739,12 +864,17 @@ COMMITTED_ONLY_EVENTS = frozenset({"pull_request", "merge_group"})
 
 def check_committed(workflows: dict[str, object], actions: dict[str, object], event: str) -> str:
     """A one-line summary when every rust-cache step of the tree declares its
-    composition and follows the pinned toolchain; raises `Refused` otherwise."""
-    errors = prefix_key_errors(workflows, actions) + toolchain_wiring_errors(workflows)
+    composition and follows the pinned toolchain and every other cache key of
+    the tree is a judgeable template; raises `Refused` otherwise."""
+    errors = (
+        prefix_key_errors(workflows, actions)
+        + toolchain_wiring_errors(workflows)
+        + cache_keys.key_template_errors(workflows, actions)
+    )
     if errors:
         raise Refused("; ".join(errors))
     return (
-        f"{event}: every rust-cache step declares its composition and pinned toolchain; "
+        f"{event}: every rust-cache step declares its composition and pinned toolchain, every cache key is a judged template; "
         "the live store is main's evidence and is judged on main's runs"
     )
 
@@ -766,7 +896,7 @@ def main(argv: list[str], env: dict[str, str]) -> int:
         else:
             summary = check(
                 fetch_listing(env.get("REPO", "")),
-                declared_prefix_keys(workflows, actions),
+                declared_families(workflows, actions),
                 reserved=oracle_reservation(workflows, actions),
             )
     except Refused as e:

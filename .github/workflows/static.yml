@@ -453,21 +453,22 @@ jobs:
           path: examples/shapes/non-tea/hello-world/out/rust/Cargo.lock
           if-no-files-found: warn
 
-  # ─── One lock generation per cache ─────────────────────────────────────────
+  # ─── Prune the caches no step can restore ──────────────────────────────────
   # The jobs above cache nothing: they run only after a merge or on the
   # schedule, and a cache they saved would evict the ones pull-request and
-  # merge-queue runs read (verify-manifest check 6). This job prunes the
-  # store on main: a `<family>-<lock>` entry a current-lock entry of the same
-  # family superseded (`.github/ci/cache_prune.py`), and the rust-cache
-  # entries no current step can restore. A family with no current-lock entry
-  # keeps its old one until it ages out, a listing that cannot be read in full
+  # merge-queue runs read (verify-manifest check 6). This job deletes every
+  # cache entry `.github/ci/cache_budget.py` judges unreachable from this
+  # tree's restore declarations: one saved off main, a rust-cache entry under
+  # an undeclared `prefix-key` or of an older lock generation, a key no
+  # restore template of the tree produces, an older generation of a template
+  # family. It needs no other job, so it starts with the push while main's
+  # head is still this run's commit; a listing that cannot be read in full
   # deletes nothing, and a run that is no longer main's head deletes nothing
-  # (it would judge against an older lock).
+  # (it would judge against an older tree).
   cache-prune:
     name: static cache prune (one lock generation)
     runs-on: ubuntu-latest
-    needs: [linux-static-x64, linux-static-arm64, linux-cfree-gate, windows-static, freebsd-cross]
-    if: always() && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main'
     timeout-minutes: 10
     permissions:
       actions: write
@@ -477,11 +478,10 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: |
-            Cargo.lock
-            .github/ci/cache_prune.py
             .github/workflows
             .github/actions
             .github/ci/cache_budget.py
+            .github/ci/cache_keys.py
             .github/ci/strict_yaml.py
             .github/ci/gha_expr.py
             .github/ci/requirements.txt
@@ -495,28 +495,14 @@ jobs:
 
       # Writes `ids=` (nothing) on any refusal or when main moved past this
       # run; a crash leaves the output unset, which also deletes nothing.
-      - name: Pick the caches a newer Cargo.lock superseded
+      - name: Pick the caches no step of this tree can restore
         id: pick
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          CACHE_LOCK: ${{ hashFiles('Cargo.lock') }}
-        run: python3 .github/ci/cache_prune.py
-
-      # The `main` rust-cache entries no rust-cache step of this tree can
-      # restore: an undeclared `prefix-key` (`v0` once every step is `v1`, a
-      # superseded composition) or an older lock generation of a family
-      # (`cache_budget.py`, whose budget already leaves them uncounted). Same
-      # fail-open contract as the pick above. Both picks run before either
-      # delete, so each judges the listing as the run found it.
-      - name: Pick the rust-cache entries no current step can restore
-        id: pick-rust
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: python3 .github/ci/cache_budget.py --prune
 
-      - name: Delete the superseded caches
+      - name: Delete the unreachable caches
         if: ${{ steps.pick.outputs.ids != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
@@ -526,20 +512,6 @@ jobs:
           set -euo pipefail
           for id in $IDS; do
             [[ "$id" =~ ^[1-9][0-9]*$ ]] || { echo "refusing cache id '$id'"; exit 1; }
-            echo "deleting superseded cache $id"
-            timeout 60 gh api -X DELETE "repos/$REPO/actions/caches/$id"
-          done
-
-      - name: Delete the unreachable rust-cache entries
-        if: ${{ steps.pick-rust.outputs.ids != '' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          IDS: ${{ steps.pick-rust.outputs.ids }}
-        run: |
-          set -euo pipefail
-          for id in $IDS; do
-            [[ "$id" =~ ^[1-9][0-9]*$ ]] || { echo "refusing cache id '$id'"; exit 1; }
-            echo "deleting unreachable rust-cache $id"
+            echo "deleting unreachable cache $id"
             timeout 60 gh api -X DELETE "repos/$REPO/actions/caches/$id"
           done

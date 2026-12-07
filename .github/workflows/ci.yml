@@ -221,8 +221,6 @@ jobs:
         run: python3 .github/ci/test_check_required_set.py -v
       - name: Prove the in-repo ipe-fmt check refusals (unit tests)
         run: python3 .github/ci/test_ipe_fmt_check.py -v
-      - name: Prove the static cache-prune refusals (unit tests)
-        run: python3 .github/ci/test_cache_prune.py -v
       - name: Prove the cache-budget refusals (unit tests)
         run: python3 .github/ci/test_cache_budget.py -v
       - name: Prove the release supply-chain scope refusals (unit tests)
@@ -3120,12 +3118,15 @@ jobs:
   # our own growth never evicts an entry that would otherwise still be hit.
   # Only `main` saves a rust-cache entry, so the store is evidence of `main`
   # alone: a `pull_request` or `merge_group` run judges the committed half
-  # (every rust-cache step's `prefix-key` and toolchain wiring), every other
-  # run the live store. An entry no step of this tree can restore (an
-  # undeclared `prefix-key`, an older lock generation) is not footprint, so a
-  # legitimate re-key never counts twice; static.yml's `cache-prune` deletes
-  # it. A red on the nightly makes `nightly-green` hold every merge until the
-  # drifting input or the oversized entry is removed.
+  # (every rust-cache step's `prefix-key` and toolchain wiring, every other
+  # cache key a template the budget can judge), every other run the live
+  # store. Every listed entry gets one verdict from this tree's restore
+  # declarations: live, unreachable (saved off main, an undeclared
+  # `prefix-key`, an older generation, a key no restore template produces) or
+  # undecided, which refuses. An unreachable entry is not footprint, so a
+  # legitimate re-key or a removed cache never counts; static.yml's
+  # `cache-prune` deletes it. A red on the nightly makes `nightly-green` hold
+  # every merge until the drifting input or the oversized entry is removed.
   cache-budget:
     name: cache-budget
     runs-on: ubuntu-latest
@@ -3140,6 +3141,7 @@ jobs:
             .github/workflows
             .github/actions
             .github/ci/cache_budget.py
+            .github/ci/cache_keys.py
             .github/ci/strict_yaml.py
             .github/ci/gha_expr.py
             .github/ci/requirements.txt
