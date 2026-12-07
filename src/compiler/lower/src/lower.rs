@@ -8678,6 +8678,75 @@ fn generic_slot_refusal(
     }
 }
 
+/// The declared type `declared` with every parameter wildcard the body left
+/// free renamed to a variable of its own, so a generic-slot match binds it.
+///
+/// A free parameter `any` lowers to a generic exactly as a named variable
+/// does, so a function reaching it breaks the same `Clone` slot. Wildcards
+/// are numbered as the checker numbers them, parameter by parameter in
+/// pre-order: index `i` below `sig`'s parameter total is a parameter
+/// wildcard, and one `sig` pins is that ground type, which every use is
+/// already held to, so it stays a wildcard. With no `sig` every wildcard is
+/// renamed: absent the checker's facts, the generic reading is the one that
+/// refuses. `None` only when no variable id is left to rename with.
+fn free_wildcards_as_vars(declared: &Ty, sig: Option<&SignatureWildcards>) -> Option<Ty> {
+    /// Walk state: the next wildcard index and the unused variable ids.
+    struct Renamer<'s, I> {
+        sig: Option<&'s SignatureWildcards>,
+        param_total: usize,
+        index: usize,
+        unused: I,
+    }
+    impl<I: Iterator<Item = u32>> Renamer<'_, I> {
+        fn walk(&mut self, ty: &Ty) -> Option<Ty> {
+            Some(match ty {
+                Ty::Wildcard => {
+                    let i = self.index;
+                    self.index = self.index.saturating_add(1);
+                    let slot = self
+                        .sig
+                        .is_none_or(|sig| i < self.param_total && !sig.pins.contains_key(&i));
+                    if slot {
+                        Ty::Var(self.unused.next()?)
+                    } else {
+                        Ty::Wildcard
+                    }
+                }
+                Ty::Var(_) | Ty::Unit => ty.clone(),
+                Ty::Fun(arg, ret) => {
+                    let arg = self.walk(arg)?;
+                    let ret = self.walk(ret)?;
+                    Ty::Fun(Box::new(arg), Box::new(ret))
+                }
+                Ty::Con { module, name, args } => Ty::Con {
+                    module: module.clone(),
+                    name: *name,
+                    args: args.iter().map(|a| self.walk(a)).collect::<Option<_>>()?,
+                },
+                Ty::Tuple(elems) => {
+                    Ty::Tuple(elems.iter().map(|e| self.walk(e)).collect::<Option<_>>()?)
+                }
+                Ty::Record(fields, tail) => Ty::Record(
+                    fields
+                        .iter()
+                        .map(|(k, f)| Some((*k, self.walk(f)?)))
+                        .collect::<Option<_>>()?,
+                    tail.clone(),
+                ),
+            })
+        }
+    }
+    let mut renamer = Renamer {
+        sig,
+        param_total: sig.map_or(0, |sig| sig.param_counts.iter().sum()),
+        index: 0,
+        unused: (0..=u32::MAX)
+            .rev()
+            .filter(|raw| !ty_mentions_var(declared, *raw)),
+    };
+    renamer.walk(declared)
+}
+
 /// Whether type variable `var` occurs inside the payload of a `Decoder` in `ty`.
 fn var_in_decoder_payload(interner: &Interner, ty: &Ty, var: u32) -> bool {
     match ty {
@@ -24090,6 +24159,24 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    /// The top-level `module.name`'s declared type as a generic-slot template:
+    /// every free parameter `any` a variable of its own
+    /// ([`free_wildcards_as_vars`]). `None` when no type is declared.
+    fn generic_slot_template(&self, module: &[Symbol], name: Symbol) -> DResult<Option<Ty>> {
+        let key = (module.to_vec(), name);
+        let Some(declared) = self.types.env.get(&key) else {
+            return Ok(None);
+        };
+        free_wildcards_as_vars(declared, self.types.signature_wildcards.get(&key))
+            .map(Some)
+            .ok_or_else(|| {
+                bug(
+                    "ipe_lower::generic_slot_template",
+                    "a declared type names every type variable id",
+                )
+            })
+    }
+
     /// Reject a function value that instantiates a top-level callee's declared
     /// *type variable* (a generic slot), which the region-based gate cannot see.
     ///
@@ -24135,9 +24222,10 @@ impl<'a> Lowerer<'a> {
         args: &[canon::Expr],
         call_span: Span,
     ) -> DResult<()> {
-        let Some(declared) = self.types.env.get(&(module.to_vec(), name)) else {
+        let Some(declared) = self.generic_slot_template(module, name)? else {
             return Ok(());
         };
+        let declared = &declared;
         let mut subst: BTreeMap<u32, Ty> = BTreeMap::new();
         let mut cur = declared;
         for arg in args {
@@ -24305,9 +24393,10 @@ impl<'a> Lowerer<'a> {
         reified: &Ty,
         span: Span,
     ) -> DResult<()> {
-        let Some(declared) = self.types.env.get(&(module.to_vec(), name)) else {
+        let Some(declared) = self.generic_slot_template(module, name)? else {
             return Ok(());
         };
+        let declared = &declared;
         let mut subst: BTreeMap<u32, Ty> = BTreeMap::new();
         match_signature_template(declared, reified, &mut subst, self.interner);
         generic_slot_refusal(self.interner, declared, &subst)

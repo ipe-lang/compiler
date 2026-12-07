@@ -143,3 +143,75 @@ fn typed_any_at_a_strict_callback_result_is_refused() {
     );
     assert_eq!(lowered_code(&src), Ok(Some(IPE_L0142)), "{src}");
 }
+
+/// A free `any` the signature leaves generic is a generic slot like a named
+/// variable: a function reaching it, at a kernel callback's result or at a
+/// plain call, is IPE-L0107, never an exact-arity `cargo` mismatch.
+#[test]
+fn a_function_at_a_free_any_slot_is_refused() {
+    let at_callback = "go : (Int -> any) -> List Int -> Int\ngo f xs =\n    \
+                       List.length (List.map f xs)\n\n";
+    let at_call = "app : (Int -> any) -> Int -> Int\napp f x =\n    let\n        \
+                   r =\n            f x\n    in\n    x\n\n";
+    let cases = [
+        (
+            "callback result, curried lambda",
+            format!(
+                "{PRELUDE}{at_callback}main =\n    \
+                 Io.println (String.fromInt (go (\\x -> \\y -> y + x) [ 1, 2 ]))\n"
+            ),
+        ),
+        (
+            "callback result, named function",
+            format!(
+                "{PRELUDE}{at_callback}main =\n    \
+                 Io.println (String.fromInt (go add [ 1, 2 ]))\n"
+            ),
+        ),
+        (
+            "plain call",
+            format!(
+                "{PRELUDE}{at_call}main =\n    \
+                 Io.println (String.fromInt (app (\\a -> \\b -> a + b) 3))\n"
+            ),
+        ),
+        (
+            "reified as a value",
+            format!(
+                "{PRELUDE}{at_call}applyTo : ((Int -> Int -> Int) -> Int -> Int) -> Int\n\
+                 applyTo h =\n    h add 3\n\n\
+                 main =\n    Io.println (String.fromInt (applyTo app))\n"
+            ),
+        ),
+    ];
+    let admitted: Vec<_> = cases
+        .iter()
+        .filter(|(_, src)| lowered_code(src) != Ok(Some(IPE_L0107)))
+        .map(|(what, src)| format!("{what}:\n{src}"))
+        .collect();
+    assert!(
+        admitted.is_empty(),
+        "a function at a free `any` slot must be IPE-L0107:\n{}",
+        admitted.join("\n")
+    );
+}
+
+/// The same free `any` slot at a plain value lowers, and an `any` the body
+/// pins to a function type is that concrete type, not a generic slot.
+#[test]
+fn a_plain_value_at_a_free_any_slot_and_a_pinned_function_any_lower() {
+    let cases = [
+        format!(
+            "{PRELUDE}go : (Int -> any) -> List Int -> Int\ngo f xs =\n    \
+             List.length (List.map f xs)\n\n\
+             main =\n    Io.println (String.fromInt (go (\\x -> x + 1) [ 1, 2 ]))\n"
+        ),
+        format!(
+            "{PRELUDE}go : any -> Int\ngo f =\n    f 1\n\n\
+             main =\n    Io.println (String.fromInt (go (\\x -> x + 1)))\n"
+        ),
+    ];
+    for src in cases {
+        assert_eq!(lowered_code(&src), Ok(None), "{src}");
+    }
+}
