@@ -21,10 +21,11 @@ declarations (`classify`), with no default:
     two under one, are `Undecided`; a key only a run step's output outside its
     claimed token class produces is `Undecided`; a key no template produces
     is `Unreachable(NO_TEMPLATE)`.
-  - a restore that misses its `key` takes the newest `main` entry one of its
-    `restore-keys` lines opens, whatever saved it, so that entry is `Live`
-    where the rules above found it `Unreachable`; a line that opens a key more than one way
-    makes it `Undecided`. A `v<n>-rust-` key a restore template also produces
+  - a restore that misses its `key` exactly takes the newest `main` entry its
+    `key` opens as a prefix, then per `restore-keys` line the entry equal to
+    the line or the newest one the line opens, whatever saved it, so that
+    entry is `Live` where the rules above found it `Unreachable`; a line that
+    opens a key `MAX_PREFIX_PARSES` ways or more makes it `Undecided`. A `v<n>-rust-` key a restore template also produces
     is `Undecided`.
 A legitimate transition — a removed save, a changed literal, a narrowed
 matrix, a new lock or composition digest — leaves the old entries
@@ -118,6 +119,7 @@ import re
 import enum
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -424,35 +426,71 @@ def classify(entries: list[Entry], declared: Declared) -> dict[int, Verdict]:
 def _restore_prefix_pass(
     entries: list[Entry], templates: tuple[cache_keys.KeyTemplate, ...], verdicts: dict[int, Verdict]
 ) -> None:
-    """A restore that misses its `key` takes the newest `main` entry whose key
-    opens with the text one of its `restore-keys` lines renders to, whatever
-    saved it: that entry is `Live`, so no reachable entry stays `Unreachable`.
-    An entry is in the group of every text a line can render to that opens
-    it; one a line opens `MAX_PREFIX_PARSES` ways or more, or only past its
-    token-class claim, is `Undecided`."""
-    groups: dict[str, list[Entry]] = {}
+    """A restore that misses its `key` exactly takes the newest `main` entry
+    whose key opens with the text `key` renders to, and failing that, per
+    `restore-keys` line, the entry whose key IS the text the line renders to
+    or else the newest one opening with it — whatever saved it. Each such
+    entry is `Live`, so no reachable entry stays `Unreachable`. An entry is
+    in the group of every text a line can render to that opens it; one a
+    line opens `MAX_PREFIX_PARSES` ways or more, or only past its token-class
+    claim, is `Undecided`. A rendered `key` some entry equals is an exact hit,
+    which the template rules above already judged."""
+    key_groups: dict[str, list[Entry]] = {}
+    restore_groups: dict[str, list[Entry]] = {}
+
+    def undecided(e: Entry, why: str) -> None:
+        verdicts[e.id] = Undecided(why)
+
     for e in entries:
         if e.ref != MAIN_REF:
             continue
-        opened: set[str] = set()
+        by_key: set[str] = set()
+        by_restore: set[str] = set()
         for t in templates:
+            lines: list[
+                tuple[str, list[cache_keys.Binding], Callable[[], bool], tuple[cache_keys.Segment, ...], set[str]]
+            ] = [
+                (
+                    "its key",
+                    t.key_prefix_parses(e.key, cap=MAX_PREFIX_PARSES),
+                    lambda t=t, k=e.key: bool(t.claim_widened_key_prefix_parses(k, cap=1)),
+                    t.segments,
+                    by_key,
+                )
+            ]
             for j, segs in enumerate(t.restore_prefixes):
-                bindings = t.prefix_parses(j, e.key, cap=MAX_PREFIX_PARSES)
+                lines.append((
+                    f"restore key {j}",
+                    t.prefix_parses(j, e.key, cap=MAX_PREFIX_PARSES),
+                    lambda t=t, j=j, k=e.key: bool(t.claim_widened_prefix_parses(j, k, cap=1)),
+                    segs,
+                    by_restore,
+                ))
+            for name, bindings, widened, segs, opened in lines:
                 if len(bindings) >= MAX_PREFIX_PARSES:
-                    verdicts[e.id] = Undecided(f"restore key {j} of {t.text!r} opens it {MAX_PREFIX_PARSES} ways or more")
+                    undecided(e, f"{name} of {t.text!r} opens it {MAX_PREFIX_PARSES} ways or more")
                 elif bindings:
                     opened.update(cache_keys.render(segs, b) for b in bindings)
-                elif t.claim_widened_prefix_parses(j, e.key, cap=1) and not isinstance(verdicts[e.id], Live):
-                    verdicts[e.id] = Undecided(
-                        f"restore key {j} of {t.text!r} opens it only with a step output outside its token class "
-                        f"{cache_keys.OPAQUE_TOKEN.pattern}"
+                elif not isinstance(verdicts[e.id], Live) and widened():
+                    undecided(
+                        e,
+                        f"{name} of {t.text!r} opens it only with a step output outside its token class "
+                        f"{cache_keys.OPAQUE_TOKEN.pattern}",
                     )
-        for text in opened:
-            groups.setdefault(text, []).append(e)
-    for members in groups.values():
-        top = max(members, key=lambda m: (m.created_at, m.id))
-        if isinstance(verdicts[top.id], Unreachable):
-            verdicts[top.id] = Live()
+        for text in by_key:
+            key_groups.setdefault(text, []).append(e)
+        for text in by_restore:
+            restore_groups.setdefault(text, []).append(e)
+    reached: list[Entry] = []
+    for text, members in key_groups.items():
+        if not any(m.key == text for m in members):
+            reached.append(max(members, key=lambda m: (m.created_at, m.id)))
+    for text, members in restore_groups.items():
+        reached.append(max(members, key=lambda m: (m.created_at, m.id)))
+        reached.extend(m for m in members if m.key == text)
+    for e in reached:
+        if isinstance(verdicts[e.id], Unreachable):
+            verdicts[e.id] = Live()
 
 
 def check(entries: list[Entry], declared: Declared, *, reserved: int) -> str:

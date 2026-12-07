@@ -282,12 +282,25 @@ class KeyTemplate:
         """`prefix_parses` with the token-class claim removed, as `claim_widened_parses`."""
         return _match(self.restore_prefixes[prefix_index], key, cap, widened=True, anchored=False)
 
+    def key_prefix_parses(self, key: str, *, cap: int = 2) -> list[Binding]:
+        """Up to `cap` distinct ways the tree's values make this `key` itself
+        open `key` as a prefix (a restore that misses `key` exactly searches
+        for prefix matches of it before any `restore-keys` line). A trailing
+        step-output hole renders the whole token it opens: its value is one
+        generation's, never a strict prefix of another's."""
+        return _match(self.segments, key, cap, widened=False, anchored=False, maximal_tail=True)
+
+    def claim_widened_key_prefix_parses(self, key: str, *, cap: int = 2) -> list[Binding]:
+        """`key_prefix_parses` with the token-class claim removed."""
+        return _match(self.segments, key, cap, widened=True, anchored=False)
+
     def _parses(self, key: str, cap: int, widened: bool) -> list[Binding]:
         return _match(self.segments, key, cap, widened=widened, anchored=True)
 
 
-def _ends(hole: Hole, key: str, off: int, widened: bool) -> list[int]:
-    """Every offset at which `hole`, starting at `off`, can end in `key`."""
+def _ends(hole: Hole, key: str, off: int, widened: bool, maximal: bool = False) -> list[int]:
+    """Every offset at which `hole`, starting at `off`, can end in `key`
+    (`maximal`: a step-output hole ends only where its token does)."""
     if hole.kind.enumerated:
         return sorted({off + len(v) for v in hole.domain if key.startswith(v, off)})
     if hole.kind is HoleKind.HASH_FILES:
@@ -298,13 +311,22 @@ def _ends(hole: Hole, key: str, off: int, widened: bool) -> list[int]:
     if widened:
         return list(range(off + 1, len(key) + 1))
     m = OPAQUE_TOKEN.match(key, off)
-    return [] if m is None else list(range(off + 1, m.end() + 1))
+    if m is None:
+        return []
+    return [m.end()] if maximal else list(range(off + 1, m.end() + 1))
 
 
-def _match(segs: tuple[Segment, ...], key: str, cap: int, *, widened: bool, anchored: bool) -> list[Binding]:
+def _match(
+    segs: tuple[Segment, ...], key: str, cap: int, *, widened: bool, anchored: bool, maximal_tail: bool = False
+) -> list[Binding]:
     """Up to `cap` distinct bindings of `segs`' holes that render `key`
-    (`anchored`) or a prefix of it (not `anchored`, a `restore-keys` line)."""
+    (`anchored`) or a prefix of it (not `anchored`, a `restore-keys` line or
+    the `key` itself); `maximal_tail` makes a last step-output hole end only
+    where its token does."""
     memo: dict[tuple[int, int], int] = {}
+
+    def ends(i: int, seg: Hole, off: int) -> list[int]:
+        return _ends(seg, key, off, widened, maximal_tail and i == len(segs) - 1)
 
     def count(i: int, off: int) -> int:
         if i == len(segs):
@@ -317,7 +339,7 @@ def _match(segs: tuple[Segment, ...], key: str, cap: int, *, widened: bool, anch
             if key.startswith(seg.text, off):
                 n = count(i + 1, off + len(seg.text))
         else:
-            for end in _ends(seg, key, off, widened):
+            for end in ends(i, seg, off):
                 n = min(cap, n + count(i + 1, end))
                 if n >= cap:
                     break
@@ -336,7 +358,7 @@ def _match(segs: tuple[Segment, ...], key: str, cap: int, *, widened: bool, anch
         if isinstance(seg, Lit):
             walk(i + 1, off + len(seg.text), acc)
             return
-        for end in _ends(seg, key, off, widened):
+        for end in ends(i, seg, off):
             walk(i + 1, end, acc + (key[off:end],))
             if len(out) >= cap:
                 return

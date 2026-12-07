@@ -943,6 +943,40 @@ class TestDeclaredLiveness(unittest.TestCase):
         self.assertIsInstance(verdict(entries, declared, 1), cache_budget.Undecided)
         self.assertEqual(verdict(entries, declared, 2), cache_budget.Live())
 
+    def test_a_key_opens_a_longer_entry_as_a_prefix_on_an_exact_miss(self) -> None:
+        # GitHub searches prefix matches of `key` itself before `restore-keys`:
+        # with no `tool-Linux-v1` entry, the newest one it opens is restored.
+        declared = cache_budget.declared_families(*cache_tree(restore("tool-${{ runner.os }}-v1")))
+        older = entry(1, "tool-Linux-v1-a", "2026-12-04T00:00:00Z")
+        newer = entry(2, "tool-Linux-v1.b", "2026-12-05T00:00:00Z")
+        self.assertEqual(cache_budget.classify([older, newer], declared), {1: NO_TEMPLATE, 2: cache_budget.Live()})
+        self.assertEqual(unreachable([older, newer], declared), [1])
+        hit = entry(3, "tool-Linux-v1", "2026-12-03T00:00:00Z")
+        self.assertEqual(
+            cache_budget.classify([older, newer, hit], declared), {1: NO_TEMPLATE, 2: NO_TEMPLATE, 3: cache_budget.Live()}
+        )
+
+    def test_a_restore_line_restores_the_entry_it_equals_before_the_newest(self) -> None:
+        declared = cache_budget.declared_families(
+            *cache_tree(restore("tool-${{ runner.os }}-v2-${{ hashFiles('x') }}", "tool-${{ runner.os }}-"))
+        )
+        exact = entry(1, "tool-Linux-", "2026-12-03T00:00:00Z")
+        newer = entry(2, "tool-Linux-v1-" + HEX_A, "2026-12-05T00:00:00Z")
+        self.assertEqual(cache_budget.classify([exact, newer], declared), {1: cache_budget.Live(), 2: cache_budget.Live()})
+        self.assertEqual(unreachable([exact, newer], declared), [])
+
+    def test_a_trailing_step_output_in_a_key_opens_only_its_whole_token(self) -> None:
+        # The runner image is one token: a strict prefix of an older image is
+        # not a value the key renders, so the older generation stays prunable.
+        run = {"id": "s", "run": "echo v=x >> \"$GITHUB_OUTPUT\""}
+        declared = cache_budget.declared_families(
+            *cache_tree(run, restore("tool-${{ runner.os }}-${{ steps.s.outputs.v }}", "tool-${{ runner.os }}-"))
+        )
+        older = entry(1, "tool-Linux-img20240101", "2026-12-04T00:00:00Z")
+        newer = entry(2, "tool-Linux-img20240201", "2026-12-05T00:00:00Z")
+        self.assertEqual(cache_budget.classify([older, newer], declared), {1: OLDER_GENERATION, 2: cache_budget.Live()})
+        self.assertEqual(unreachable([older, newer], declared), [1])
+
     def test_a_composite_input_counts_every_caller_spelling(self) -> None:
         # `./.github/actions/a/` runs `a`, and `with: {V: ...}` sets input `v`:
         # the value it passes is in the hole's domain, so its entry is live.
