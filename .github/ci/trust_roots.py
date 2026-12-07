@@ -26,9 +26,9 @@ with write access can set, and the workflow bot and `web-flow` stand for any
 write principal (a workflow granted `contents: write`, an API caller naming
 any author). The exemption therefore trusts every write principal alike; it
 separates owners from forks and from outside accounts, not from collaborators.
-Keep write access to the code owners. Every ambiguity (a file list the API truncated, a
-PR that moved since the event, an unparseable merge-queue ref, an HTTP error)
-fails closed.
+Keep write access to the code owners. Every ambiguity (a file list the API
+truncated, a PR whose head or base moved since the event, an unparseable
+merge-queue ref, an HTTP error) fails closed.
 
 Pure stdlib. Exit 0 = pass, 1 = refused, 2 = usage / malformed input.
 """
@@ -366,18 +366,68 @@ def decide(roots: TrustRoots, pr: dict, files: list, reviews: list, commits: lis
     )
 
 
-def pr_number_for_event(event_name: str, event: dict) -> tuple[int, str | None]:
-    """The PR number to judge and, for `pull_request_target`, the head sha the
-    event was raised for (the live PR must still be at it)."""
+# A git ref name as the API reports it: non-empty printable ASCII, no space.
+_REF_RE = re.compile(r"^[!-~]{1,255}$")
+
+
+def _ref(obj: object, *keys: str) -> str:
+    v = _field(obj, *keys)
+    if not isinstance(v, str) or not _REF_RE.match(v):
+        raise Refused(f"`{'.'.join(keys)}` is not a branch name")
+    return v
+
+
+@dataclass(frozen=True)
+class PrEvent:
+    """A `pull_request_target` payload: the PR it names and the head and base
+    it was raised for. The live PR must still be at both."""
+
+    number: int
+    head: str
+    base: str
+
+
+@dataclass(frozen=True)
+class QueueEvent:
+    """A `merge_group` payload: the PR its queue ref names."""
+
+    number: int
+
+
+EventTarget = PrEvent | QueueEvent
+
+
+def parse_event(event_name: str, event: dict) -> EventTarget:
+    """The PR to judge, read once from the event payload."""
     if event_name == "pull_request_target":
-        return _int(event, "pull_request", "number"), _sha(event, "pull_request", "head", "sha")
+        return PrEvent(
+            _int(event, "pull_request", "number"),
+            _sha(event, "pull_request", "head", "sha"),
+            _ref(event, "pull_request", "base", "ref"),
+        )
     if event_name == "merge_group":
         ref = _field(event, "merge_group", "head_ref")
         m = _QUEUE_REF_RE.match(ref) if isinstance(ref, str) else None
         if m is None:
             raise Refused(f"merge-queue ref {ref!r} does not name a PR")
-        return int(m.group(1)), None
+        return QueueEvent(int(m.group(1)))
     raise Refused(f"event {event_name!r} is not judged by this check")
+
+
+def _require_described(target: EventTarget, pr: dict, when: str) -> None:
+    """Refuse unless a `pull_request_target` payload still describes the live
+    PR: the same head and the same base branch. A retargeted PR changes which
+    trust roots apply, so a run raised for the old base never judges it."""
+    match target:
+        case PrEvent(head=head, base=base):
+            live_head = _sha(pr, "head", "sha")
+            if live_head != head:
+                raise Refused(f"PR head moved from {head} to {live_head}{when}; the newer run decides")
+            live_base = _ref(pr, "base", "ref")
+            if live_base != base:
+                raise Refused(f"PR base moved from {base} to {live_base}{when}; the newer run decides")
+        case QueueEvent():
+            pass
 
 
 # ------------------------------------------------------------------- HTTP --
@@ -527,19 +577,21 @@ class Api:
 
 
 def run_check(roots: TrustRoots, event_name: str, event: dict, api: Api) -> str:
-    number, event_head = pr_number_for_event(event_name, event)
+    target = parse_event(event_name, event)
+    number = target.number
     pr = api.get(f"pulls/{number}")
     head_sha = _sha(pr, "head", "sha")
-    if event_head is not None and head_sha != event_head:
-        raise Refused(f"PR head moved from {event_head} to {head_sha}; the newer run decides")
+    _require_described(target, pr, "")
     files = api.get_all(f"pulls/{number}/files")
     reviews = api.get_all(f"pulls/{number}/reviews")
     commits = api.get_all(f"pulls/{number}/commits")
     # The file list, reviews, and commits are read after the PR: a push in between
     # would pair the older head (and an approval of it) with newer files.
-    after = _sha(api.get(f"pulls/{number}"), "head", "sha")
+    again = api.get(f"pulls/{number}")
+    after = _sha(again, "head", "sha")
     if after != head_sha:
         raise Refused(f"PR head moved from {head_sha} to {after} while it was read; the newer run decides")
+    _require_described(target, again, " while it was read")
     return decide(roots, pr, files, reviews, commits)
 
 

@@ -1,24 +1,33 @@
 name: rerun-failed-once
 
-# Infrastructure-only retry for the heavy gate: when a "Build & test" run
-# finishes FAILED on its FIRST attempt, re-run its failed jobs ONCE — but only
-# when `.github/ci/rerun_policy.py` proves every failed job died of
-# infrastructure (a lost runner, ENOSPC, a cache HTTP 5xx, a tool or
-# crate download failure) and none shows a test failure. A test failure, a lint
-# red, or any failure the policy cannot classify stays red: a retry that turns
-# a flaky test green hides nondeterminism, so no evidence means no rerun.
+# Infrastructure-only recovery for the workflows `.github/ci/rerun_policy.py`
+# lists in `WATCHED`: when a watched run finishes FAILED on its FIRST attempt,
+# it recovers ONCE — but only when the policy proves the failure came from
+# infrastructure (a lost runner, ENOSPC, a cache HTTP 5xx, a tool or crate
+# download failure, a Pages artifact or deployment service fault) and no veto
+# (a test failure, a duplicate artifact, a refused deployment) appears. A test
+# failure, a lint red, or any failure the policy cannot classify stays red: a
+# retry that turns a flaky test green hides nondeterminism, so no evidence
+# means no recovery.
 #
-# The "once" guard is the run's own attempt counter: `gh run rerun --failed`
-# starts attempt 2, which re-triggers this workflow_run event with
-# run_attempt == 2; the guard below only acts when run_attempt == 1, so the
-# rerun is issued at most once per originating run.
+# "Build & test" recovers by re-running its failed jobs; `gh run rerun
+# --failed` starts attempt 2, which re-triggers this workflow with
+# run_attempt == 2, and only attempt 1 is eligible. The Pages deploy recovers
+# by dispatching its workflow on the default branch: a rerun would re-upload
+# its artifact into the same run and could deploy an older commit, while the
+# dispatched run builds the current branch, wins through the deploy's own
+# latest-wins group, and is a `workflow_dispatch` run the policy never
+# recovers. Each recovery happens at most once per originating run.
+#
+# The `workflows:` list holds the exact `name:` of each watched file;
+# `rerun_policy.py --lint` asserts it equals the table.
 on:
   workflow_run:
-    workflows: ["Build & test"]
+    workflows: ["Build & test", "Deploy stdlib API docs to GitHub Pages"]
     types: [completed]
 
 permissions:
-  actions: write    # read job logs; rerun failed jobs
+  actions: write    # read job logs; rerun failed jobs; dispatch a watched workflow
   checks: read      # read a failed job's annotations (a lost runner's only trace)
   contents: read
 
@@ -50,10 +59,11 @@ jobs:
           sparse-checkout: .github/ci/rerun_policy.py
           sparse-checkout-cone-mode: false
 
-      # Sets `rerun=true` only on a positive infra-only proof for EVERY failed
-      # job; any listing, log, or classification failure sets `false`. A crash
-      # of the step itself leaves the output unset — also no rerun.
-      - name: Classify the failed jobs (rerun only on infrastructure)
+      # Sets `action=rerun-failed` or `action=dispatch` only on a positive
+      # infra-only proof; any run, listing, log, or classification failure
+      # sets `action=none`. A crash of the step itself leaves the output unset
+      # — also no recovery.
+      - name: Classify the failed run (recover only on infrastructure)
         id: gate
         env:
           GH_TOKEN: ${{ secrets.PROMOTE_TOKEN || secrets.GITHUB_TOKEN }}
@@ -61,14 +71,28 @@ jobs:
           RUN_ID: ${{ github.event.workflow_run.id }}
         run: python3 .github/ci/rerun_policy.py --decide
 
-      # Fail toward NOT rerunning: only the exact verdict `true` fires it.
+      # Fail toward NOT acting: each step fires only on its exact action word.
       - name: Re-run the infrastructure-failed jobs once
-        if: ${{ steps.gate.outputs.rerun == 'true' }}
+        if: ${{ steps.gate.outputs.action == 'rerun-failed' }}
         env:
           GH_TOKEN: ${{ secrets.PROMOTE_TOKEN || secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.event.workflow_run.id }}
         run: |
           set -euo pipefail
-          echo "Build & test run $RUN_ID failed on infrastructure on attempt 1 — re-running its failed jobs once."
+          echo "Run $RUN_ID failed on infrastructure on attempt 1 — re-running its failed jobs once."
           gh run rerun --failed "$RUN_ID" --repo "$REPO"
+
+      # The workflow file and branch come from the policy's table and the
+      # repository's default branch, never from the triggering event.
+      - name: Dispatch the infrastructure-failed deploy once on the default branch
+        if: ${{ steps.gate.outputs.action == 'dispatch' }}
+        env:
+          GH_TOKEN: ${{ secrets.PROMOTE_TOKEN || secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          WORKFLOW_FILE: ${{ steps.gate.outputs.workflow }}
+          DEFAULT_BRANCH: ${{ steps.gate.outputs.default_branch }}
+        run: |
+          set -euo pipefail
+          echo "$WORKFLOW_FILE failed on infrastructure on attempt 1 — dispatching it once on $DEFAULT_BRANCH."
+          gh workflow run "$WORKFLOW_FILE" --ref "$DEFAULT_BRANCH" --repo "$REPO"
