@@ -136,16 +136,33 @@ pub fn decode_component(raw: &str, grammar: UrlGrammar) -> Result<String, Decode
 ///
 /// `DecodeRefusal::TooLong` for a path over `MAX_URL_COMPONENT_LEN` bytes.
 pub fn raw_path_segments(path: &str) -> Result<Vec<&str>, DecodeRefusal> {
+    located_path_segments(path).map(|pieces| pieces.map(|(_, raw)| raw).collect())
+}
+
+/// Split a URL path as [`raw_path_segments`] does, each raw segment paired
+/// with the byte offset in `path` where it starts.
+///
+/// # Errors
+///
+/// `DecodeRefusal::TooLong` for a path over `MAX_URL_COMPONENT_LEN` bytes.
+fn located_path_segments(
+    path: &str,
+) -> Result<impl Iterator<Item = (ByteOffset, &str)>, DecodeRefusal> {
     if path.len() > MAX_URL_COMPONENT_LEN.get() {
         return Err(DecodeRefusal::TooLong {
             cap: MAX_URL_COMPONENT_LEN,
         });
     }
+    let lead = path
+        .len()
+        .saturating_sub(path.trim_start_matches('/').len());
     let trimmed = path.trim_matches('/');
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
-    }
-    Ok(trimmed.split('/').collect())
+    let pieces = (!trimmed.is_empty()).then(|| trimmed.split('/'));
+    Ok(pieces.into_iter().flatten().scan(lead, |next, raw| {
+        let start = *next;
+        *next = next.saturating_add(raw.len()).saturating_add(1);
+        Some((ByteOffset(start), raw))
+    }))
 }
 
 /// Decode one raw path segment under the path grammar (`+` stays literal).
@@ -1779,13 +1796,20 @@ impl RoutePattern {
     /// The refusal of the first malformed segment, or `TooLong` for an
     /// oversized pattern.
     pub fn parse(pattern: &str) -> Result<Self, RouteSegmentRefusal> {
-        let mut names = ParamNames::default();
-        raw_path_segments(pattern)
-            .map_err(RouteSegmentRefusal::Decode)?
-            .into_iter()
-            .map(|raw| route_segment(raw, &mut names))
-            .collect::<Result<Vec<_>, _>>()
-            .map(Self)
+        Self::parse_located(pattern).map_err(|located| located.refusal)
+    }
+
+    /// Parse `pattern` as [`RoutePattern::parse`] does, naming the segment a
+    /// refusal was found in.
+    ///
+    /// # Errors
+    ///
+    /// As [`RoutePattern::parse`]; the segment is absent for an oversized
+    /// pattern.
+    pub fn parse_located(pattern: &str) -> Result<Self, LocatedRefusal<RouteSegmentRefusal>> {
+        let pieces = located_path_segments(pattern)
+            .map_err(|refusal| LocatedRefusal::whole(RouteSegmentRefusal::Decode(refusal)))?;
+        classify_segments(pieces).map(Self)
     }
 
     /// The parsed segments, in pattern order.
@@ -1801,6 +1825,74 @@ impl RoutePattern {
             PatternSeg::Literal(_) => None,
         })
     }
+}
+
+/// Where one segment lies in the route pattern it was split from: the
+/// offset of its first byte and the offset just past its last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SegmentSpan {
+    start: ByteOffset,
+    end: ByteOffset,
+}
+
+impl SegmentSpan {
+    /// The span of `raw`, a segment starting at `start`.
+    const fn of(start: ByteOffset, raw: &str) -> Self {
+        Self {
+            start,
+            end: ByteOffset(start.0.saturating_add(raw.len())),
+        }
+    }
+
+    /// The offset of the segment's first byte in the pattern.
+    #[must_use]
+    pub const fn start(self) -> ByteOffset {
+        self.start
+    }
+
+    /// The segment's raw text in `pattern`, the text it was located in.
+    #[must_use]
+    pub fn text(self, pattern: &str) -> Option<&str> {
+        pattern.get(self.start.0..self.end.0)
+    }
+}
+
+/// A route pattern refusal and the segment it was found in.
+///
+/// `segment` is absent for a refusal of the whole pattern (its length, its
+/// leading `/`, its parameter count, its router spelling).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocatedRefusal<R> {
+    /// The refused segment, when one segment is refused.
+    pub segment: Option<SegmentSpan>,
+    /// Why the pattern was refused.
+    pub refusal: R,
+}
+
+impl<R> LocatedRefusal<R> {
+    /// A refusal of the whole pattern, which no one segment carries.
+    const fn whole(refusal: R) -> Self {
+        Self {
+            segment: None,
+            refusal,
+        }
+    }
+}
+
+/// Classify each located raw segment by [`route_segment`] under one set of
+/// parameter names, the first refusal located at its segment.
+fn classify_segments<'a>(
+    pieces: impl Iterator<Item = (ByteOffset, &'a str)>,
+) -> Result<Vec<PatternSeg>, LocatedRefusal<RouteSegmentRefusal>> {
+    let mut names = ParamNames::default();
+    pieces
+        .map(|(start, raw)| {
+            route_segment(raw, &mut names).map_err(|refusal| LocatedRefusal {
+                segment: Some(SegmentSpan::of(start, raw)),
+                refusal,
+            })
+        })
+        .collect()
 }
 
 /// Classify one raw segment of a route pattern.
@@ -2066,6 +2158,21 @@ impl EndpointMethod {
     }
 }
 
+/// Split a `Server.api` spec `"METHOD /path"` into its method text and its
+/// trimmed path.
+///
+/// The method is the trimmed text before the first space; a spec with no text
+/// before its first space names no method (`None`) and its path is the whole
+/// trimmed spec. The server splits every spec here at listen and the compiler
+/// splits every literal spec here, so both read one method and one path.
+#[must_use]
+pub fn api_spec_split(spec: &str) -> (Option<&str>, &str) {
+    match spec.split_once(' ') {
+        Some((method, path)) if !method.is_empty() => (Some(method.trim()), path.trim()),
+        _ => (None, spec.trim()),
+    }
+}
+
 /// The most parameters one `Ipe.Server` route pattern holds.
 ///
 /// A ceiling on the parameters of one pattern, so its captures and its
@@ -2114,31 +2221,42 @@ impl ServerPattern {
     /// `TooManyParams` past [`MAX_SERVER_PARAMS`] parameters, then `Render`
     /// when the router spelling is oversized.
     pub fn parse(raw: &str) -> Result<Self, ServerPatternRefusal> {
-        let raws = raw_path_segments(raw).map_err(|refusal| {
-            ServerPatternRefusal::Segment(RouteSegmentRefusal::Decode(refusal))
+        Self::parse_located(raw).map_err(|located| located.refusal)
+    }
+
+    /// Parse `raw` as [`ServerPattern::parse`] does, naming the segment a
+    /// `Segment` refusal was found in.
+    ///
+    /// # Errors
+    ///
+    /// As [`ServerPattern::parse`]; the segment is present exactly for a
+    /// `Segment` refusal of one segment.
+    pub fn parse_located(raw: &str) -> Result<Self, LocatedRefusal<ServerPatternRefusal>> {
+        let pieces = located_path_segments(raw).map_err(|refusal| {
+            LocatedRefusal::whole(ServerPatternRefusal::Segment(RouteSegmentRefusal::Decode(
+                refusal,
+            )))
         })?;
         if !raw.starts_with('/') {
-            return Err(ServerPatternRefusal::NotAbsolute);
+            return Err(LocatedRefusal::whole(ServerPatternRefusal::NotAbsolute));
         }
-        let mut names = ParamNames::default();
-        let segments = raws
-            .into_iter()
-            .map(|seg| route_segment(seg, &mut names))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(ServerPatternRefusal::Segment)?;
+        let segments = classify_segments(pieces).map_err(|located| LocatedRefusal {
+            segment: located.segment,
+            refusal: ServerPatternRefusal::Segment(located.refusal),
+        })?;
         let pattern = RoutePattern(segments);
         if pattern.param_names().count() > MAX_SERVER_PARAMS {
-            return Err(ServerPatternRefusal::TooManyParams {
+            return Err(LocatedRefusal::whole(ServerPatternRefusal::TooManyParams {
                 cap: MAX_SERVER_PARAMS,
-            });
+            }));
         }
         let trailing = if !pattern.0.is_empty() && raw.ends_with('/') {
             TrailingSlash::Present
         } else {
             TrailingSlash::Absent
         };
-        let router_path =
-            router_spelling(&pattern, trailing).map_err(ServerPatternRefusal::Render)?;
+        let router_path = router_spelling(&pattern, trailing)
+            .map_err(|refusal| LocatedRefusal::whole(ServerPatternRefusal::Render(refusal)))?;
         Ok(Self {
             pattern,
             trailing,
@@ -2315,26 +2433,6 @@ const ROUTER_PARAM_OPEN: &str = "{p";
 
 /// What closes a parameter's router spelling, after its ordinal.
 const ROUTER_PARAM_CLOSE: &str = "}";
-
-/// The bytes the router spelling of the parameter numbered `ordinal` takes
-/// ([`ServerPattern::router_path`]): the opener, the ordinal's decimal digits
-/// and the closer.
-///
-/// The compiler measures a literal `Server.*` path's router spelling with it,
-/// so its length ceiling and the runtime's agree on every parameter spelling.
-#[must_use]
-pub const fn router_param_len(ordinal: usize) -> usize {
-    let mut digits: usize = 1;
-    let mut rest = ordinal / 10;
-    while rest > 0 {
-        digits = digits.saturating_add(1);
-        rest /= 10;
-    }
-    ROUTER_PARAM_OPEN
-        .len()
-        .saturating_add(digits)
-        .saturating_add(ROUTER_PARAM_CLOSE.len())
-}
 
 /// The router spelling of `pattern` ([`ServerPattern::router_path`]).
 fn router_spelling(
@@ -3638,6 +3736,105 @@ mod server_pattern_tests {
         ServerPattern::parse(raw).err()
     }
 
+    /// The raw text of the segment a located refusal names, `None` for a
+    /// refusal of the whole pattern.
+    fn located_text<R>(raw: &str, located: &LocatedRefusal<R>) -> Option<String> {
+        located
+            .segment
+            .and_then(|span| span.text(raw))
+            .map(str::to_owned)
+    }
+
+    /// A segment refusal names the segment it was found in, wherever that
+    /// segment stands: after repeated or leading separators, behind a segment
+    /// spelled the same, or last before a trailing `/`.
+    #[test]
+    fn a_segment_refusal_names_its_segment() {
+        for (pattern, segment, start) in [
+            ("/:", ":", 1),
+            ("//a/:1x", ":1x", 4),
+            ("///a//%", "%", 6),
+            ("/ok/x%4/", "x%4", 4),
+            ("/a/:id/b/:id", ":id", 9),
+            ("/f/*rest", "*rest", 3),
+            ("/a/b:c", "b:c", 3),
+            ("/ok/%ff/:n", "%ff", 4),
+        ] {
+            let Err(web) = RoutePattern::parse_located(pattern) else {
+                assert!(RoutePattern::parse_located(pattern).is_err(), "{pattern:?}");
+                return;
+            };
+            assert_eq!(
+                located_text(pattern, &web).as_deref(),
+                Some(segment),
+                "{pattern:?}"
+            );
+            assert_eq!(
+                web.segment.map(|s| s.start().get()),
+                Some(start),
+                "{pattern:?}"
+            );
+            assert_eq!(
+                RoutePattern::parse(pattern).err(),
+                Some(web.refusal.clone())
+            );
+            let Err(server) = ServerPattern::parse_located(pattern) else {
+                assert!(
+                    ServerPattern::parse_located(pattern).is_err(),
+                    "{pattern:?}"
+                );
+                return;
+            };
+            assert_eq!(server.segment, web.segment, "{pattern:?}");
+            assert_eq!(
+                server.refusal,
+                ServerPatternRefusal::Segment(web.refusal),
+                "{pattern:?}"
+            );
+        }
+    }
+
+    /// Prove the refusals: a refusal of the whole pattern (its length, its
+    /// leading `/`, its parameter count, its router spelling) names no
+    /// segment.
+    #[test]
+    fn a_whole_pattern_refusal_names_no_segment() {
+        let past = "a".repeat(MAX_URL_COMPONENT_LEN.get() + 1);
+        let Err(web) = RoutePattern::parse_located(&past) else {
+            assert!(RoutePattern::parse_located(&past).is_err());
+            return;
+        };
+        assert_eq!(web.segment, None);
+        let params: String = (0..=MAX_SERVER_PARAMS).map(|i| format!("/:v{i}")).collect();
+        let grows = format!("/{}", "+".repeat(MAX_URL_COMPONENT_LEN.get() / 2));
+        for raw in [past.as_str(), "api", params.as_str(), grows.as_str()] {
+            let Err(server) = ServerPattern::parse_located(raw) else {
+                assert!(ServerPattern::parse_located(raw).is_err(), "{}", raw.len());
+                return;
+            };
+            assert_eq!(server.segment, None, "{}", raw.len());
+        }
+    }
+
+    /// A `Server.api` spec splits into the trimmed method before its first
+    /// space and the trimmed path after it; a spec with nothing before its
+    /// first space names no method.
+    #[test]
+    fn an_api_spec_splits_at_its_first_space() {
+        for (spec, method, path) in [
+            ("POST /u/:id", Some("POST"), "/u/:id"),
+            (" /u/:id ", None, "/u/:id"),
+            ("/u/:id", None, "/u/:id"),
+            ("GET  /a ", Some("GET"), "/a"),
+            ("GET\t /a", Some("GET"), "/a"),
+            ("", None, ""),
+            (" ", None, ""),
+            ("PUT", None, "PUT"),
+        ] {
+            assert_eq!(api_spec_split(spec), (method, path), "{spec:?}");
+        }
+    }
+
     /// Prove the refusals: the wire method is one of the nine RFC 9110
     /// methods byte for byte, and only seven of them are routable.
     #[test]
@@ -3889,23 +4086,6 @@ mod server_pattern_tests {
         let root = ServerPattern::parse("/").expect("well-formed pattern");
         assert_eq!(root.trailing(), TrailingSlash::Absent);
         assert!(root.pattern().segments().is_empty());
-    }
-
-    /// `router_param_len` measures exactly the spelling the router registers
-    /// for every parameter ordinal a pattern may hold.
-    #[test]
-    #[allow(clippy::expect_used)] // test table: every pattern is well-formed
-    fn router_param_len_measures_the_registered_spelling() {
-        for n in 1..=MAX_SERVER_PARAMS {
-            let raw: String = (0..n).map(|i| format!("/:v{i}")).collect();
-            let pattern = ServerPattern::parse(&raw).expect("well-formed pattern");
-            let measured: usize = (0..n).map(|i| 1 + router_param_len(i)).sum();
-            assert_eq!(pattern.router_path().len(), measured, "{n} params");
-        }
-        assert_eq!(router_param_len(0), "{p0}".len());
-        assert_eq!(router_param_len(10), "{p10}".len());
-        assert_eq!(router_param_len(99), "{p99}".len());
-        assert_eq!(router_param_len(100), "{p100}".len());
     }
 
     /// The router spelling of a literal pattern is the canonical spelling of
