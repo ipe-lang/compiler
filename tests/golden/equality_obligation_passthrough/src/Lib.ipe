@@ -1,0 +1,16 @@
+module Lib exposing (Shape(..), sameAs)
+
+-- The far side of a cross-module hop: `sameAs` owes `equatable` to
+-- `Test.equal`, and `Main.crossCheck` forwards its own `equatable` into it.
+
+import Ipe.Test as Test exposing (TestResult)
+
+
+type Shape
+    = Circle Int
+    | Square Int
+
+
+sameAs : equatable -> equatable -> TestResult
+sameAs expected actual =
+    Test.equal expected actual

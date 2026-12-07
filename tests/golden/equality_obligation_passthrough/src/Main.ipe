@@ -1,0 +1,133 @@
+module Main exposing (main)
+
+-- A typed generic forwards the obligation its constrained name carries to a
+-- typed callee that owes the same class: `equatable` into `Test.equal`
+-- directly, through a 3-hop chain, across a module, and through two mutually
+-- recursive forwarders; `number` into `+`; `comparable` into `Basics.max`.
+-- Each `equatable` forwarder is used at `Int`, `String`, a record and a custom
+-- type; `number` at `Int` and `Float`; `comparable` at `Int` and `String`, so
+-- the ordering bound carries no `Copy`.
+--
+-- Output: one line per check, `name: pass` or `name: fail <reason>`, then the
+-- `number` and `comparable` results.
+
+import Ipe.Basics as Basics
+import Ipe.Error exposing (Error)
+import Ipe.Io as Io
+import Ipe.List as List
+import Ipe.String as String
+import Ipe.Task exposing (Task)
+import Ipe.Test as Test exposing (Test, TestResult(..))
+import Lib exposing (Shape(..))
+
+
+type alias Point =
+    { x : Int, y : Int }
+
+
+check : String -> equatable -> equatable -> Test
+check label expected actual =
+    Test.test label (\_ -> Test.equal expected actual)
+
+
+hopOne : equatable -> equatable -> TestResult
+hopOne expected actual =
+    hopTwo expected actual
+
+
+hopTwo : equatable -> equatable -> TestResult
+hopTwo expected actual =
+    hopThree expected actual
+
+
+hopThree : equatable -> equatable -> TestResult
+hopThree expected actual =
+    Test.equal expected actual
+
+
+crossCheck : equatable -> equatable -> TestResult
+crossCheck expected actual =
+    Lib.sameAs expected actual
+
+
+evenSame : Int -> equatable -> equatable -> TestResult
+evenSame n expected actual =
+    if n <= 0 then
+        Test.equal expected actual
+
+    else
+        oddSame (n - 1) expected actual
+
+
+oddSame : Int -> equatable -> equatable -> TestResult
+oddSame n expected actual =
+    if n <= 0 then
+        Test.equal expected actual
+
+    else
+        evenSame (n - 1) expected actual
+
+
+double : number -> number
+double x =
+    x + x
+
+
+quadruple : number -> number
+quadruple x =
+    double (double x)
+
+
+larger : comparable -> comparable -> comparable
+larger a b =
+    Basics.max a b
+
+
+origin : Point
+origin =
+    { x = 0, y = 0 }
+
+
+tests : List Test
+tests =
+    [ check "eq5 int" 3 3
+    , check "eq5 string" "ipe" "ipe"
+    , check "eq5 record" origin { x = 0, y = 0 }
+    , check "eq5 custom" (Circle 2) (Circle 2)
+    , Test.test "chain int" (\_ -> hopOne 4 4)
+    , Test.test "chain string" (\_ -> hopOne "a" "a")
+    , Test.test "chain record" (\_ -> hopOne origin origin)
+    , Test.test "chain custom" (\_ -> hopOne (Square 1) (Square 1))
+    , Test.test "cross int" (\_ -> crossCheck 5 5)
+    , Test.test "cross string" (\_ -> crossCheck "b" "b")
+    , Test.test "cross record" (\_ -> crossCheck origin origin)
+    , Test.test "cross custom" (\_ -> crossCheck (Circle 3) (Circle 3))
+    , Test.test "mutual int" (\_ -> evenSame 3 6 6)
+    , Test.test "mutual string" (\_ -> evenSame 3 "c" "c")
+    , Test.test "mutual record" (\_ -> oddSame 2 origin origin)
+    , Test.test "mutual custom" (\_ -> oddSame 2 (Square 4) (Square 4))
+    ]
+
+
+render : ( String, TestResult ) -> String
+render ( name, result ) =
+    case result of
+        Passed ->
+            name ++ ": pass"
+
+        Failed reason ->
+            name ++ ": fail " ++ reason
+
+
+main : Task Error ()
+main =
+    Io.println
+        (String.join "\n"
+            (List.map render (Test.run tests)
+                ++ [ String.fromInt (quadruple 3)
+                   , String.fromFloat (quadruple 1.5)
+                   , larger "apple" "pear"
+                   , String.fromInt (larger 3 7)
+                   ]
+            )
+        )
