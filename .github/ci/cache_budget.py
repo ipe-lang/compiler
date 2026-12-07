@@ -27,9 +27,13 @@ segment; it is judged by the same rule.
 The 10 GB repository cap evicts by LRU irrespective of whether the evicted
 entry would otherwise still be reachable, so our own growth can silently
 re-cost a key that would have hit; `BUDGET_BYTES` is that cap, the SUM
-ceiling and not a per-entry cap (8cg). A job that runs only on the schedule
-saves no cache (its one run a day would evict entries the merge queue reads),
-so what counts toward the cap is the merge-queue and `main` path.
+ceiling and not a per-entry cap (8cg). Only a job that runs on a pull
+request or in the merge queue saves a cache (verify-manifest check 6), so
+what counts toward the cap is what those runs read. The demand judged is the
+live store plus `ORACLE_RESERVED_BYTES` while no cache step of the tree saves
+`ORACLE_TARGET_DIR`: the emitted-crate target the e2e shards build cold is
+the next entry that path takes, so the budget keeps its room rather than
+letting today's entries grow into it.
 
 Only `main` saves a rust-cache entry, so the store is evidence of what `main`
 saved, never of what a pull request changed. A `pull_request` or
@@ -66,8 +70,8 @@ the 10 GB cap is repository-wide, not keyed per branch):
     timeout, a page over its size ceiling, a page not the documented shape
     (a `created_at` that is not a UTC calendar instant included), a
     duplicate id, or pages whose entry count or `total_count` disagree;
-  - the sum of the `size_in_bytes` of every entry not superseded exceeds
-    `BUDGET_BYTES`;
+  - the sum of the `size_in_bytes` of every entry not superseded, plus the
+    oracle reservation while it applies, exceeds `BUDGET_BYTES`;
   - a key opens with this scheme's `v<n>-rust-` yet is not a `v0` or `v1`
     key of the documented shape;
   - one live key family's entries carry more than one distinct `env_hash`.
@@ -130,6 +134,12 @@ GH_TIMEOUT_S = 120
 # workflows-and-actions/dependency-caching, "Usage limits and eviction
 # policy"; the page writes GB, never GiB).
 BUDGET_BYTES = 10_000_000_000
+# The emitted-crate oracle target the e2e shards share
+# (`IPE_ORACLE_SHARED_TARGET`), and the bytes a cache of it is measured to
+# hold. Reserved in the demand until a cache step saves that directory; from
+# then on its entry is in the listing and counted there instead, never twice.
+ORACLE_TARGET_DIR = ".cache/oracle-shared-target"
+ORACLE_RESERVED_BYTES = 1_260_000_000
 # One line per listing page: its `total_count` and its entries, each carrying
 # the size a budget must sum.
 PAGE_JQ = "{total_count, actions_caches: [.actions_caches[] | {id, key, ref, size_in_bytes, created_at}]} | @json"
@@ -275,18 +285,21 @@ def total_bytes(entries: list[Entry]) -> int:
     return sum(e.size_in_bytes for e in entries)
 
 
-def check(entries: list[Entry], declared: frozenset[str]) -> str:
+def check(entries: list[Entry], declared: frozenset[str], *, reserved: int) -> str:
     """A one-line summary when the entries a step of the tree declaring
-    `declared` can still restore are under budget with one key family per job
-    prefix; raises `Refused` naming the measured violation otherwise. An entry
-    `superseded` names is not live footprint: no current step restores it,
-    so LRU eviction of it costs no hit, and `--prune` deletes it."""
+    `declared` can still restore, plus the `reserved` bytes of a planned
+    cache, are under budget with one key family per job prefix; raises
+    `Refused` naming the measured violation otherwise. An entry `superseded`
+    names is not live footprint: no current step restores it, so LRU eviction
+    of it costs no hit, and `--prune` deletes it."""
+    if reserved < 0:
+        raise Refused(f"reservation {reserved} is negative")
     gone = {e.id for e in superseded(entries, declared)}
     live = [e for e in entries if e.id not in gone]
     total = total_bytes(live)
-    if total > BUDGET_BYTES:
+    if total + reserved > BUDGET_BYTES:
         raise Refused(
-            f"cache store is {total} live bytes, over the {BUDGET_BYTES} byte budget "
+            f"cache demand is {total} live bytes plus {reserved} reserved, over the {BUDGET_BYTES} byte budget "
             f"({len(gone)} unreachable rust-cache entries, {total_bytes(entries) - total} bytes, not counted)"
         )
     unstable = unstable_families(live)
@@ -298,7 +311,7 @@ def check(entries: list[Entry], declared: frozenset[str]) -> str:
             "(a runner-image variable, a second toolchain) or a step's prefix-key is not its composition"
         )
     return (
-        f"cache store is {total} of {BUDGET_BYTES} budget bytes across {len(live)} live entries "
+        f"cache demand is {total} live plus {reserved} reserved of {BUDGET_BYTES} budget bytes across {len(live)} live entries "
         f"({len(gone)} unreachable not counted), one env_hash per rust-cache key family"
     )
 
@@ -563,6 +576,32 @@ def declared_prefix_keys(workflows: dict[str, object], actions: dict[str, object
     return frozenset(keys)
 
 
+_CACHE_ACTIONS = (RUST_CACHE_ACTION, "actions/cache@", "actions/cache/save@")
+
+
+def oracle_reservation(workflows: dict[str, object], actions: dict[str, object]) -> int:
+    """`ORACLE_RESERVED_BYTES` unless a cache step of the tree (a rust-cache,
+    `actions/cache` or `actions/cache/save` step of a workflow job or a local
+    composite) names `ORACLE_TARGET_DIR` in its inputs; then 0, as the listing
+    counts that entry. A step this cannot read keeps the reservation."""
+    steps: list[object] = []
+    for wf in workflows.values():
+        jobs = wf.get("jobs") if isinstance(wf, dict) else None
+        for job in jobs.values() if isinstance(jobs, dict) else ():
+            if isinstance(job, dict) and isinstance(job.get("steps"), list):
+                steps.extend(job["steps"])
+    for doc in actions.values():
+        runs = doc.get("runs") if isinstance(doc, dict) else None
+        if isinstance(runs, dict) and isinstance(runs.get("steps"), list):
+            steps.extend(runs["steps"])
+    for st in steps:
+        if not isinstance(st, dict) or not str(st.get("uses", "")).lower().startswith(_CACHE_ACTIONS):
+            continue
+        if ORACLE_TARGET_DIR in _canonical(st.get("with"), "a cache step"):
+            return 0
+    return ORACLE_RESERVED_BYTES
+
+
 def superseded(entries: list[Entry], declared: frozenset[str]) -> list[Entry]:
     """The `main` rust-cache entries no step of the tree that declares
     `declared` can restore, in listing order: an undeclared `prefix-key`, or a
@@ -725,7 +764,11 @@ def main(argv: list[str], env: dict[str, str]) -> int:
         if event in COMMITTED_ONLY_EVENTS:
             summary = check_committed(workflows, actions, event)
         else:
-            summary = check(fetch_listing(env.get("REPO", "")), declared_prefix_keys(workflows, actions))
+            summary = check(
+                fetch_listing(env.get("REPO", "")),
+                declared_prefix_keys(workflows, actions),
+                reserved=oracle_reservation(workflows, actions),
+            )
     except Refused as e:
         print(f"cache budget: refused: {e}", file=sys.stderr)
         return 1

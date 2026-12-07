@@ -73,7 +73,7 @@ class TestKeyFamilies(unittest.TestCase):
             Entry(2, "v0-rust-e2e-Linux-x64-ce837e4a-aaaaaaaa", MAIN, 1, T0),
         ]
         self.assertEqual(cache_budget.unstable_families(entries), {})
-        self.assertIn("one env_hash per rust-cache key family", cache_budget.check(entries, EVERY))
+        self.assertIn("one env_hash per rust-cache key family", cache_budget.check(entries, EVERY, reserved=0))
 
     def test_different_job_prefixes_are_judged_apart(self) -> None:
         entries = [
@@ -104,7 +104,7 @@ class TestCompositionTransition(unittest.TestCase):
             Entry(2, f"{NEW}-c3f45a1c-364ed4c0", MAIN, 1, T0),
         ]
         self.assertEqual(cache_budget.unstable_families(entries), {})
-        self.assertIn("one env_hash per rust-cache key family", cache_budget.check(entries, EVERY))
+        self.assertIn("one env_hash per rust-cache key family", cache_budget.check(entries, EVERY, reserved=0))
 
     def test_legacy_key_beside_its_successor_is_two_families(self) -> None:
         entries = [
@@ -122,7 +122,7 @@ class TestCompositionTransition(unittest.TestCase):
         ]
         self.assertEqual(cache_budget.unstable_families(entries), {(NEW, "364ed4c0"): {"849359f8", "c3f45a1c"}})
         with self.assertRaises(Refused):
-            cache_budget.check(entries, EVERY)
+            cache_budget.check(entries, EVERY, reserved=0)
 
     def test_alternation_is_refused(self) -> None:
         # Two runner images alternating under one composition: A, then B, then
@@ -134,7 +134,7 @@ class TestCompositionTransition(unittest.TestCase):
             Entry(3, f"{NEW}-0a77d23d-364ed4c0", "refs/heads/release", 1, T0),
         ]
         with self.assertRaises(Refused):
-            cache_budget.check(entries, EVERY)
+            cache_budget.check(entries, EVERY, reserved=0)
 
     def test_a_scheme_key_of_unknown_shape_is_refused(self) -> None:
         for key in (
@@ -143,34 +143,34 @@ class TestCompositionTransition(unittest.TestCase):
             "v1-rust-bbbbbbbb-e2e-Linux-x64-849359f8",  # no lock_hash
         ):
             with self.subTest(key=key), self.assertRaises(Refused):
-                cache_budget.check([Entry(1, key, MAIN, 1, T0)], EVERY)
+                cache_budget.check([Entry(1, key, MAIN, 1, T0)], EVERY, reserved=0)
 
 
 class TestCheck(unittest.TestCase):
     def test_under_budget_one_family_passes(self) -> None:
         entries = [Entry(1, "v0-rust-test-prep-Linux-x64-ce837e4a-9e22855b", MAIN, 5 * GiB, T0)]
-        self.assertIn("one env_hash per rust-cache key family", cache_budget.check(entries, EVERY))
+        self.assertIn("one env_hash per rust-cache key family", cache_budget.check(entries, EVERY, reserved=0))
 
     def test_over_budget_is_refused(self) -> None:
         entries = [Entry(1, "k", MAIN, OVER, T0)]
         with self.assertRaises(Refused):
-            cache_budget.check(entries, EVERY)
+            cache_budget.check(entries, EVERY, reserved=0)
 
     def test_the_budget_is_githubs_decimal_10_gb(self) -> None:
         # GitHub documents the cap as 10 GB; a GiB reading would certify a
         # store GitHub is already evicting from, a 9 GiB one refuse a legal one.
-        cache_budget.check([Entry(1, "k", MAIN, 10_000_000_000, T0)], EVERY)  # does not raise
+        cache_budget.check([Entry(1, "k", MAIN, 10_000_000_000, T0)], EVERY, reserved=0)  # does not raise
         with self.assertRaises(Refused):
-            cache_budget.check([Entry(1, "k", MAIN, 10_000_000_001, T0)], EVERY)
+            cache_budget.check([Entry(1, "k", MAIN, 10_000_000_001, T0)], EVERY, reserved=0)
 
     def test_exactly_at_budget_passes(self) -> None:
         entries = [Entry(1, "k", MAIN, cache_budget.BUDGET_BYTES, T0)]
-        cache_budget.check(entries, EVERY)  # does not raise
+        cache_budget.check(entries, EVERY, reserved=0)  # does not raise
 
     def test_one_byte_over_budget_is_refused(self) -> None:
         entries = [Entry(1, "k", MAIN, cache_budget.BUDGET_BYTES + 1, T0)]
         with self.assertRaises(Refused):
-            cache_budget.check(entries, EVERY)
+            cache_budget.check(entries, EVERY, reserved=0)
 
     def test_unstable_family_is_refused_even_under_budget(self) -> None:
         entries = [
@@ -178,7 +178,7 @@ class TestCheck(unittest.TestCase):
             Entry(2, "v0-rust-e2e-Linux-x64-ce837e4a-9e22855b", MAIN, 1, T0),
         ]
         with self.assertRaises(Refused):
-            cache_budget.check(entries, EVERY)
+            cache_budget.check(entries, EVERY, reserved=0)
 
 
 PINNED = {"uses": "./.github/actions/rust-toolchain-pinned"}
@@ -187,6 +187,58 @@ CACHE = {"uses": "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
 
 def wf(*steps: dict) -> dict[str, object]:
     return {"ci.yml": {"jobs": {"j": {"steps": list(steps)}}}}
+
+
+class TestOracleReservation(unittest.TestCase):
+    """The planned oracle-target cache is counted before it exists, and once
+    a step saves it, by the listing alone."""
+
+    ORACLE = cache_budget.ORACLE_RESERVED_BYTES
+    ROOM = cache_budget.BUDGET_BYTES - cache_budget.ORACLE_RESERVED_BYTES
+
+    def test_live_plus_reservation_at_budget_passes(self) -> None:
+        cache_budget.check([Entry(1, "k", MAIN, self.ROOM, T0)], EVERY, reserved=self.ORACLE)  # does not raise
+
+    def test_live_plus_reservation_one_byte_over_is_refused(self) -> None:
+        with self.assertRaisesRegex(Refused, "reserved, over"):
+            cache_budget.check([Entry(1, "k", MAIN, self.ROOM + 1, T0)], EVERY, reserved=self.ORACLE)
+
+    def test_negative_reservation_is_refused(self) -> None:
+        with self.assertRaisesRegex(Refused, "negative"):
+            cache_budget.check([Entry(1, "k", MAIN, 1, T0)], EVERY, reserved=-1)
+
+    def test_reserved_while_no_step_saves_the_oracle(self) -> None:
+        self.assertEqual(cache_budget.oracle_reservation(*site_tree()), self.ORACLE)
+
+    def test_released_once_a_step_saves_the_oracle(self) -> None:
+        for uses in (CACHE["uses"], "actions/cache/save@0000000000000000000000000000000000000000"):
+            with self.subTest(uses=uses):
+                workflows, actions = site_tree()
+                step = {"uses": uses, "with": {"path": "${{ github.workspace }}/" + cache_budget.ORACLE_TARGET_DIR}}
+                workflows["ci.yml"]["jobs"]["j"]["steps"].append(step)
+                self.assertEqual(cache_budget.oracle_reservation(workflows, actions), 0)
+
+    def test_a_restore_only_or_non_cache_step_keeps_the_reservation(self) -> None:
+        for uses in ("actions/cache/restore@0000000000000000000000000000000000000000", "actions/upload-artifact@v7"):
+            with self.subTest(uses=uses):
+                workflows, actions = site_tree()
+                step = {"uses": uses, "with": {"path": cache_budget.ORACLE_TARGET_DIR}}
+                workflows["ci.yml"]["jobs"]["j"]["steps"].append(step)
+                self.assertEqual(cache_budget.oracle_reservation(workflows, actions), self.ORACLE)
+
+    def test_the_reserved_dir_is_the_one_the_e2e_shards_share(self) -> None:
+        workflows, _ = cache_budget.load_tree(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+        values = {
+            str(env["IPE_ORACLE_SHARED_TARGET"])
+            for job in workflows["ci.yml"]["jobs"].values()
+            for env in [job.get("env") or {}, *((st.get("env") or {}) for st in job.get("steps", []))]
+            if "IPE_ORACLE_SHARED_TARGET" in env
+        }
+        self.assertEqual(values, {"${{ github.workspace }}/" + cache_budget.ORACLE_TARGET_DIR})
+
+    def test_the_real_tree_reserves_the_oracle(self) -> None:
+        tree = cache_budget.load_tree(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+        self.assertEqual(cache_budget.oracle_reservation(*tree), self.ORACLE)
 
 
 class TestToolchainWiring(unittest.TestCase):
@@ -503,6 +555,14 @@ class TestMain(unittest.TestCase):
         # Every ref, not filtered to main: the 10 GB cap is repository-wide.
         self.assertNotIn("ref=", listing_args[1])
 
+    def test_reservation_counts_in_main(self) -> None:
+        # Under the cap alone, over it once the oracle's room is reserved.
+        room = cache_budget.BUDGET_BYTES - cache_budget.ORACLE_RESERVED_BYTES
+        self.replies["repos/o/r/actions/caches"] = line(1, "k", room + 1)
+        self.assertEqual(cache_budget.main([], self.env()), 1)
+        self.replies["repos/o/r/actions/caches"] = line(1, "k", room)
+        self.assertEqual(cache_budget.main([], self.env()), 0)
+
     def test_over_budget_exits_one(self) -> None:
         self.replies["repos/o/r/actions/caches"] = line(1, "k", OVER)
         self.assertEqual(cache_budget.main([], self.env()), 1)
@@ -594,7 +654,7 @@ class TestSuperseded(unittest.TestCase):
         ]
         self.assertEqual(self.ids(entries, {V1}), [3])
         with self.assertRaises(Refused) as caught:
-            cache_budget.check(entries, frozenset({V1}))
+            cache_budget.check(entries, frozenset({V1}), reserved=0)
         self.assertIn("unstable", str(caught.exception))
 
     def test_only_main_entries_are_picked(self) -> None:
@@ -625,20 +685,20 @@ class TestSuperseded(unittest.TestCase):
         jobs = [f"job{n}" for n in range(10)]
         entries = [entry(n + 1, f"v0-rust-{j}-Linux-x64-30002078-364ed4c0", size=SHARE) for n, j in enumerate(jobs)]
         entries += [entry(n + 100, f"{V1}-{j}-Linux-x64-30002078-364ed4c0", size=SHARE) for n, j in enumerate(jobs)]
-        self.assertIn("10 live entries", cache_budget.check(entries, frozenset({V1})))
+        self.assertIn("10 live entries", cache_budget.check(entries, frozenset({V1}), reserved=0))
         with self.assertRaises(Refused):
-            cache_budget.check(entries, frozenset({V1, cache_budget.LEGACY_PREFIX_KEY}))
+            cache_budget.check(entries, frozenset({V1, cache_budget.LEGACY_PREFIX_KEY}), reserved=0)
 
     def test_a_lock_bump_does_not_count_twice(self) -> None:
         old = [entry(n + 1, f"{V1}-job{n}-Linux-x64-30002078-9e22855b", "2026-12-05T00:00:00Z", size=SHARE) for n in range(10)]
         new = [entry(n + 100, f"{V1}-job{n}-Linux-x64-30002078-364ed4c0", "2026-12-06T00:00:00Z", size=SHARE) for n in range(10)]
-        self.assertIn("10 unreachable", cache_budget.check(old + new, frozenset({V1})))
+        self.assertIn("10 unreachable", cache_budget.check(old + new, frozenset({V1}), reserved=0))
 
     def test_live_overflow_is_still_refused(self) -> None:
         entries = [entry(n + 1, f"{V1}-job{n}-Linux-x64-30002078-364ed4c0", size=SHARE) for n in range(10)]
         entries.append(entry(50, "freebsd-15.1-2.2.9-amd64-v3", size=1))
         with self.assertRaises(Refused):
-            cache_budget.check(entries, frozenset({V1}))
+            cache_budget.check(entries, frozenset({V1}), reserved=0)
 
 
 class TestDeclaredPrefixKeys(unittest.TestCase):

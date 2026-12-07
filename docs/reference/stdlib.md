@@ -1054,13 +1054,14 @@ Ipe.Char — single-character helpers.
 
 | Export | Summary |
 |--------|----------|
-| `isAlpha` | `isAlpha c` — `True` when `c` is a Unicode letter. |
+| `isAlpha` | `isAlpha c` — `True` when `c` is a Unicode letter (General Category `L*`). |
 | `isDigit` | `isDigit c` — `True` when `c` is an ASCII decimal digit (`0`–`9`). |
-| `isLower` | `isLower c` — `True` when `c` is a Unicode lowercase letter. |
-| `isUpper` | `isUpper c` — `True` when `c` is a Unicode uppercase letter. |
-| `isAlphaNum` | `isAlphaNum c` — `True` when `c` is a Unicode letter or an ASCII digit. |
+| `isLower` | `isLower c` — `True` when `c` is a Unicode lowercase letter (General Category `Ll`). |
+| `isUpper` | `isUpper c` — `True` when `c` is a Unicode uppercase letter (General Category `Lu`). |
+| `isAlphaNum` | `isAlphaNum c` — `True` when `c` is a Unicode letter (General Category `L*`) or an ASCII digit. |
 | `isHexDigit` | `isHexDigit c` — `True` when `c` is an ASCII hexadecimal digit. |
 | `isOctDigit` | `isOctDigit c` — `True` when `c` is an ASCII octal digit (`0`–`7`). |
+| `isUnicodeDigit` | `isUnicodeDigit c` — `True` when `c` is a Unicode decimal digit (General Category `Nd`). |
 | `toLower` | `toLower c` — the lowercase version of `c`, as a `String`. |
 | `toUpper` | `toUpper c` — the uppercase version of `c`, as a `String`. |
 | `toCode` | `toCode c` — the Unicode code point of `c` as an `Int`. |

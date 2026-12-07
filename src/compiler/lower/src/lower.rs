@@ -9942,9 +9942,9 @@ struct KernelUsage {
     /// `Db` surface also decodes numeric columns through `rust_decimal`, so the
     /// assembly site keeps `decimal` under `uses_decimal || uses_db`.
     decimal: bool,
-    /// Any `Ipe.Char` `General_Category` predicate (`isAlpha`/`isDigit`/`isLower`/
-    /// `isUpper`/`isAlphaNum`) — gates the `char_category.rs` runtime module (the
-    /// `char-category` feature) and the `unicode-general-category` crate. A
+    /// Any `Ipe.Char` `General_Category` predicate (`isAlpha`/`isUnicodeDigit`/
+    /// `isLower`/`isUpper`/`isAlphaNum`) — gates the `char_category.rs` runtime
+    /// module (the `char-category` feature) and the `unicode-general-category` crate. A
     /// standalone leaf. The std-only `Ipe.Char` kernels stay in `char_kernel.rs`.
     char_category: bool,
     /// Any crypto-FLOOR kernel (SHA-2 hash, the HMAC family, RSA sign/verify,
@@ -29557,6 +29557,7 @@ impl<'a> Lowerer<'a> {
                 | KernelFn::CharIsAlphaNum
                 | KernelFn::CharIsHexDigit
                 | KernelFn::CharIsOctDigit
+                | KernelFn::CharIsUnicodeDigit
                 | KernelFn::LogInfo
                 | KernelFn::LogDebug
                 | KernelFn::LogWarn
@@ -32088,6 +32089,7 @@ impl<'a> Lowerer<'a> {
                     ("Char", "isAlphaNum") => Ok(Callee::Kernel(KernelFn::CharIsAlphaNum)),
                     ("Char", "isHexDigit") => Ok(Callee::Kernel(KernelFn::CharIsHexDigit)),
                     ("Char", "isOctDigit") => Ok(Callee::Kernel(KernelFn::CharIsOctDigit)),
+                    ("Char", "isUnicodeDigit") => Ok(Callee::Kernel(KernelFn::CharIsUnicodeDigit)),
                     // ── List kernels ───────────────────────────────────────
                     ("List", "map") => Ok(Callee::Kernel(KernelFn::ListMap)),
                     ("List", "filter") => Ok(Callee::Kernel(KernelFn::ListFilter)),

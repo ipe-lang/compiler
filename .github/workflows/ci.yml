@@ -38,6 +38,13 @@ name: Build & test
 #
 # Compiled dependencies are cached by `Swatinem/rust-cache` alone, saved only
 # from `main` so pull request runs restore the main cache without evicting it.
+# The store is one LRU under a 10 GB cap, so only a job that runs on a pull
+# request or in the merge queue may save (verify-manifest check 6), and only a
+# job whose warm start shortens that path keeps a cache: one on the critical
+# path (changes -> build-tools -> shapes-examples on a pull request; changes ->
+# test-prep -> e2e in the queue) or one whose warm start saves minutes. A job
+# whose dependency build is a minute or less runs cold, and the demand stays
+# under the budget (.github/ci/cache_budget.py).
 
 on:
   push:
@@ -259,10 +266,6 @@ jobs:
         with:
           components: clippy
           targets: x86_64-unknown-freebsd
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          prefix-key: v1-rust-16b7d975
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Fetch crates
         run: cargo fetch
       - name: Run clippy
@@ -346,10 +349,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/rust-toolchain-pinned
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          prefix-key: v1-rust-7a258134
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo check --locked -p ipe -p ipe_fs_open -p ipe_sandbox --all-targets
       - run: cargo check --locked -p ipe-runtime-rust --lib --tests --no-default-features
       - run: cargo check --locked -p ipe-runtime-rust --lib --tests --features tui
@@ -411,14 +410,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/rust-toolchain-pinned
       - uses: ./.github/actions/mold
-      # `ipe-nextest-deps` is shared by explain-examples, registry-admission-run
-      # and seal-modset-vendored: each runs `cargo nextest run -p ipe` with the
-      # same toolchain, RUSTFLAGS and features, so their dependencies match.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          prefix-key: v1-rust-04875f10
-          shared-key: ipe-nextest-deps
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@23d41aa71228a2692ee31bb433f070fd4bdc6661 # nextest
         with:
           tool: nextest@0.9.146
@@ -471,14 +462,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/rust-toolchain-pinned
       - uses: ./.github/actions/mold
-      # `ipe-nextest-deps` is shared by explain-examples, registry-admission-run
-      # and seal-modset-vendored: each runs `cargo nextest run -p ipe` with the
-      # same toolchain, RUSTFLAGS and features, so their dependencies match.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          prefix-key: v1-rust-04875f10
-          shared-key: ipe-nextest-deps
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@23d41aa71228a2692ee31bb433f070fd4bdc6661 # nextest
         with:
           tool: nextest@0.9.146
@@ -544,7 +527,6 @@ jobs:
       - uses: ./.github/actions/release-target-toolchain
         with:
           target: ${{ matrix.target }}
-          dependency-cache: "true"
       - name: Check ipe + ipe-ffi-inspector
         shell: bash
         env:
@@ -584,10 +566,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/rust-toolchain-pinned
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          prefix-key: v1-rust-16b7d975
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Fetch crates
         run: cargo fetch
       - name: Check the workspace compiles
@@ -739,11 +717,6 @@ jobs:
         if: needs.changes.outputs.release_only != 'true'
         with:
           targets: wasm32-unknown-unknown, wasm32-wasip1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        if: needs.changes.outputs.release_only != 'true'
-        with:
-          prefix-key: v1-rust-16b7d975
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - if: needs.changes.outputs.release_only != 'true'
         run: cargo build -p ipe-runtime-rust --target wasm32-unknown-unknown
       - if: needs.changes.outputs.release_only != 'true'
@@ -1134,14 +1107,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/rust-toolchain-pinned
       - uses: ./.github/actions/mold
-      # Cache the shared emitted-crate target (keyed on this job), so the
-      # runtime + its deps stay warm across runs and later emitted builds are
-      # incremental.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          prefix-key: v1-rust-668a6f1e
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-directories: ${{ github.workspace }}/.cache/seal-shared-target
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ci-ipe-release
@@ -1150,8 +1115,8 @@ jobs:
         run: chmod +x "$RUNNER_TEMP/ipe-release/ipe"
       # Pre-warm the shared emitted-crate target with the runtime + a trivial
       # emitted crate BEFORE the per-example build below, so the cold runtime dep
-      # build lands once (and in cache) rather than on the tested hot path. Does
-      # not change WHAT is tested.
+      # build lands once rather than on the tested hot path. Does not change
+      # WHAT is tested.
       - name: Pre-warm the shared emitted-crate target (runtime + deps)
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/.cache/seal-shared-target
@@ -1374,10 +1339,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/rust-toolchain-pinned
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          prefix-key: v1-rust-16b7d975
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@23d41aa71228a2692ee31bb433f070fd4bdc6661 # nextest
         with:
           tool: nextest@0.9.146
@@ -1648,30 +1609,6 @@ jobs:
           mkdir -p "$RUNNER_TEMP/nextest-x"
           cargo nextest list --archive-file nextest.tar.zst --workspace-remap . --extract-to "$RUNNER_TEMP/nextest-x" --extract-overwrite -E 'none()'
           rm -- nextest.tar.zst
-      # No `cache-directories` save of the shared emitted-crate target here: a
-      # raw, unpruned save of `.cache/oracle-shared-target` can outlive the
-      # dependency bump that invalidated its contents (the restored tree would
-      # then serve a stale runtime behind THE SEAL), and its ~1.26 GB already
-      # pushed the repository's cache store over budget, evicting entries this
-      # very key needs to survive to be hit. A pruned, bounded entry belongs
-      # here instead; until it lands, each shard pays this build cold.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        id: rust-cache
-        with:
-          prefix-key: v1-rust-c65b5b2a
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Record the resolved cache key for drift comparison across nightlies
-        if: always()
-        env:
-          SHARD: ${{ matrix.shard }}
-          CACHE_PRIMARY_KEY: ${{ steps.rust-cache.outputs.cache-primary-key }}
-          CACHE_HIT: ${{ steps.rust-cache.outputs.cache-hit }}
-        run: |
-          {
-            echo "### rust-cache (e2e, shard $SHARD)"
-            echo "- cache-primary-key: \`$CACHE_PRIMARY_KEY\`"
-            echo "- cache-hit: \`$CACHE_HIT\`"
-          } >> "$GITHUB_STEP_SUMMARY"
       # wry 0.55 (Webview runtime) requires GLib/GTK/WebKitGTK on Linux.
       # Without these the `bare_html_view_cargo_builds` E2E golden fails when
       # cargo tries to link the emitted Webview project — pkg-config cannot find
@@ -1857,14 +1794,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/rust-toolchain-pinned
       - uses: ./.github/actions/mold
-      # `ipe-nextest-deps` is shared by explain-examples, registry-admission-run
-      # and seal-modset-vendored: each runs `cargo nextest run -p ipe` with the
-      # same toolchain, RUSTFLAGS and features, so their dependencies match.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          prefix-key: v1-rust-04875f10
-          shared-key: ipe-nextest-deps
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@23d41aa71228a2692ee31bb433f070fd4bdc6661 # nextest
         with:
           tool: nextest@0.9.146
@@ -1907,10 +1836,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/rust-toolchain-pinned
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          prefix-key: v1-rust-16b7d975
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@23d41aa71228a2692ee31bb433f070fd4bdc6661 # nextest
         with:
           tool: nextest@0.9.146
@@ -2014,10 +1939,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/rust-toolchain-pinned
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          prefix-key: v1-rust-0f851eec
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@23d41aa71228a2692ee31bb433f070fd4bdc6661 # nextest
         with:
           tool: nextest@0.9.146
@@ -2291,10 +2212,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/rust-toolchain-pinned
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          prefix-key: v1-rust-16b7d975
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Regenerate the Markdown parity snapshot via an ipe dev run
         run: tools/scripts/regen-markdown-parity.sh
       - name: Fail if the regenerated snapshot differs from the committed one
@@ -3177,14 +3094,6 @@ jobs:
       - uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
         with:
           tool: wasm-bindgen@0.2.126
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          prefix-key: v1-rust-29e105e4
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-directories: |
-            ${{ github.workspace }}/.cache/android-shell-target
-            ~/.gradle/caches
-            ~/.gradle/wrapper
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ci-ipe-release

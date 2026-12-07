@@ -120,7 +120,12 @@ Checks performed
      evicting them; and such a saving step, direct or through a local
      composite, in a workflow with a trigger outside `CACHE_SAVE_TRIGGERS`
      (there `github.ref` is the default branch while the run handles a pull
-     request's content). Every workflow,
+     request's content), or in a job not proven to run on a
+     `CACHE_SERVED_EVENTS` run (`pull_request`, `merge_group`): the
+     workflow's triggers and the job's `if:` and `needs:` are evaluated per
+     event (phase outputs and `github.event_name` resolved, other `changes`
+     outputs unknown), and a condition outside that grammar is refused, so
+     only the runs the cache store serves can fill it. Every workflow,
      manifest, and local action is loaded through `strict_yaml` (see that
      module), so a duplicate mapping key, a `<<` merge key, an anchor/alias,
      or an explicit tag — each legal to a plain YAML loader but resolved
@@ -470,8 +475,8 @@ skipped. Limits are listed on `check_workflow_steps`. Likewise mold is
       release.yml's side `with: ref: ${{ needs.resolve-tag.outputs.tag }}`
       and nothing else, in a job that needs `resolve-tag`); `uses:
       ./.github/actions/release-target-toolchain` with `target: ${{
-      matrix.target }}` and `dependency-cache: "false"` in release-targets.yml
-      (a job run only on the schedule saves no cache), `"true"` elsewhere;
+      matrix.target }}` and nothing else (the action caches nothing: a
+      release-target check gains under a minute warm, CI-wide budget lost);
       and a `shell: bash` step whose `env` is exactly
       `TARGET: ${{ matrix.target }}` and whose `run` is exactly the one
       cargo line, `cargo <verb> --release --locked --features wasi_run
@@ -5960,11 +5965,16 @@ CACHE_FREE: frozenset[tuple[str, str]] = frozenset({
 CACHE_SAVE_TRIGGERS: frozenset[str] = frozenset(
     {"push", "pull_request", "merge_group", "schedule", "workflow_dispatch", "release"}
 )
-# A workflow whose every trigger is one of these runs once a day at most: a
-# cache it saved would be read by its next run alone, while it evicts (the
-# store is one LRU under the 10 GB cap) entries the merge queue reads on every
-# run. Check 6 refuses a cache save in it.
-SCHEDULE_ONLY_TRIGGERS: frozenset[str] = frozenset({"schedule", "workflow_dispatch"})
+# The events whose runs a cache exists to speed up. The store is one LRU under
+# the 10 GB cap, so a save from a job that never runs on one of these (a
+# push-only or post-merge job, a scheduled or manual one) evicts entries the
+# pull-request and merge-queue runs read on every run. Check 6 refuses a cache
+# save in a job it cannot prove runs on one of them.
+CACHE_SERVED_EVENTS: frozenset[str] = frozenset({"pull_request", "merge_group"})
+# Job-level status functions that start a job whatever its needs concluded;
+# `success()` is the implicit default and keeps the needs in force.
+_NEEDS_BYPASS_CALLS: frozenset[str] = frozenset({"always", "failure", "cancelled"})
+_STATUS_CALLS: frozenset[str] = _NEEDS_BYPASS_CALLS | {"success"}
 # A local composite step skipped unless the caller passes `"true"`: the one
 # `if:` shape `_reaches_cache_save` evaluates against the calling step's `with:`.
 _INPUT_TRUE_IF_RE = re.compile(r"inputs\.(?P<input>[A-Za-z0-9_-]+) == 'true'\Z")
@@ -6059,6 +6069,134 @@ def _skipped_by_caller(inner: Step, with_: object) -> bool:
         return False
     passed = with_.get(m["input"])
     return isinstance(passed, str) and passed != "true"
+
+
+def _kleene_not(v: bool | None) -> bool | None:
+    return None if v is None else not v
+
+
+def _kleene(op: str, left: bool | None, right: bool | None) -> bool | None:
+    """`&&` / `||` over true, false and unknown (None)."""
+    absorbing = op == "||"
+    if left is absorbing or right is absorbing:
+        return absorbing
+    if left is None or right is None:
+        return None
+    return not absorbing
+
+
+def _calls(e: gha_expr.Expr) -> set[str]:
+    """The case-folded names of every function `e` calls, at any depth."""
+    if isinstance(e, gha_expr.Call):
+        return {e.name.casefold()}.union(*(_calls(a) for a in e.args))
+    if isinstance(e, gha_expr.Unary):
+        return _calls(e.operand)
+    if isinstance(e, gha_expr.Binary):
+        return _calls(e.left) | _calls(e.right)
+    return set()
+
+
+def _job_if_holds(e: gha_expr.Expr, event: str, wf: Workflow) -> bool | None:
+    """Whether the job `if:` expression `e` holds on an `event` run: True,
+    False, or None when it depends on what the run's changes are. Resolved:
+    `github.event_name`, a phase output of the `changes` job (only while that
+    output is exactly its `PHASE_OUTPUTS` text), boolean literals, `!`, `&&`,
+    `||` and the status functions (`always()` holds; the others are unknown).
+    Unknown: a declared non-phase `changes` output compared to a string.
+    Anything else raises `_Unevaluable`, so the save is refused."""
+    if isinstance(e, gha_expr.Literal) and isinstance(e.value, bool):
+        return e.value
+    if isinstance(e, gha_expr.Call) and not e.args and e.name.casefold() in _STATUS_CALLS:
+        return True if e.name.casefold() == "always" else None
+    if isinstance(e, gha_expr.Unary) and e.op == "!":
+        return _kleene_not(_job_if_holds(e.operand, event, wf))
+    if isinstance(e, gha_expr.Binary) and e.op in ("&&", "||"):
+        return _kleene(e.op, _job_if_holds(e.left, event, wf), _job_if_holds(e.right, event, wf))
+    if (
+        isinstance(e, gha_expr.Binary)
+        and e.op in ("==", "!=")
+        and isinstance(e.left, gha_expr.ContextRef)
+        and isinstance(e.right, gha_expr.Literal)
+        and e.right.is_string
+        and all(isinstance(s, gha_expr.Prop) for s in e.left.path)
+    ):
+        path = (e.left.ctx.casefold(), *(s.name.casefold() for s in e.left.path))  # type: ignore[union-attr]
+        value = _job_context_value(path, event, wf)
+        if value is None:
+            return None
+        return (value.casefold() == str(e.right.value).casefold()) == (e.op == "==")
+    raise _Unevaluable(f"`{_render(e)}` is outside what this check evaluates")
+
+
+def _job_context_value(path: tuple[str, ...], event: str, wf: Workflow) -> str | None:
+    """The value a job `if:` reads at `path` on an `event` run, or None when
+    it depends on the run's changes; raises `_Unevaluable` otherwise."""
+    if path == ("github", "event_name"):
+        return event
+    if len(path) == 4 and path[:3] == ("needs", CLASSIFIER_JOB, "outputs"):
+        changes = wf.job(CLASSIFIER_JOB)
+        outputs = changes.raw.get("outputs") if changes is not None else None
+        declared = outputs.get(path[3]) if isinstance(outputs, dict) else None
+        if declared is None:
+            raise _Unevaluable(f"reads `changes` output {path[3]!r}, which the workflow's `changes` job does not declare")
+        if path[3] not in PHASE_EXCLUDES:
+            return None
+        if declared != PHASE_OUTPUTS[path[3]]:
+            raise _Unevaluable(f"reads phase output {path[3]!r}, whose `changes` text is not {PHASE_OUTPUTS[path[3]]!r}")
+        return "false" if event in PHASE_EXCLUDES[path[3]] else "true"
+    raise _Unevaluable(f"reads `{'.'.join(path)}`, which this check does not resolve")
+
+
+def _job_may_run(wf: Workflow, job: WorkflowJob, event: str, seen: tuple[str, ...] = ()) -> bool:
+    """Whether `job` can start on an `event` run of `wf`: its `if:` may hold
+    and, unless that `if:` calls a status function that ignores the needs,
+    every job it needs may run too (a skipped need skips it). Raises
+    `_Unevaluable` when that cannot be decided."""
+    if job.job_id in seen:
+        raise _Unevaluable(f"`needs:` cycles through {job.job_id!r}")
+    raw = job.raw.get("if")
+    bypass = False
+    if isinstance(raw, bool):
+        if not raw:
+            return False
+    elif raw is not None:
+        e = _one_condition(raw)
+        if isinstance(e, str):
+            raise _Unevaluable(f"job {job.job_id!r} `if:` {e}")
+        try:
+            holds = _job_if_holds(e, event, wf)
+        except _Unevaluable as exc:
+            raise _Unevaluable(f"job {job.job_id!r} `if:` {raw!r}: {exc}") from None
+        if holds is False:
+            return False
+        bypass = bool(_calls(e) & _NEEDS_BYPASS_CALLS)
+    if bypass:
+        return True
+    for need in job.needs:
+        dep = wf.job(need)
+        if dep is None:
+            raise _Unevaluable(f"job {job.job_id!r} needs {need!r}, which the workflow does not define")
+        if not _job_may_run(wf, dep, event, (*seen, job.job_id)):
+            return False
+    return True
+
+
+def _off_cache_path(wf: Workflow, job: WorkflowJob, triggers: set[str] | None) -> str | None:
+    """Why a cache save in `job` would not serve a `CACHE_SERVED_EVENTS` run,
+    or None when the job provably may run on one. Fails closed: an
+    unrecognised `on:` or a job condition this check cannot evaluate is a
+    reason."""
+    if triggers is None:
+        return "the workflow's `on:` is unrecognised"
+    served = sorted(triggers & CACHE_SERVED_EVENTS)
+    if not served:
+        return f"the workflow runs only on {', '.join(sorted(triggers))}"
+    try:
+        if any(_job_may_run(wf, job, event) for event in served):
+            return None
+    except _Unevaluable as exc:
+        return f"whether the job runs on {' or '.join(served)} cannot be decided ({exc})"
+    return f"the job runs on neither {' nor '.join(served)} (its `if:` or a job it needs excludes them)"
 
 
 def _audit_step(st: Step, loc: str, policy: StepPolicy, errors: list[str]) -> None:
@@ -7401,7 +7539,6 @@ def check_workflow_steps(wfs: WorkflowSet, errors: list[str]) -> LocalActions:
         policy = replace(base_policy, workspace=wf.workspace)
         triggers = _triggers(wf.doc)
         foreign = "an unrecognised `on:`" if triggers is None else ", ".join(sorted(triggers - CACHE_SAVE_TRIGGERS))
-        schedule_only = "" if triggers is None or not triggers <= SCHEDULE_ONLY_TRIGGERS else ", ".join(sorted(triggers))
         wloc = f"{wf.fname}: workflow-level"
         _refuse_env_keys(_scoped_env(wf.doc, f"{wloc} env", errors), wloc, errors)
         _audit_defaults(wf.doc, wf.fname, policy.repo_top, errors)
@@ -7426,16 +7563,20 @@ def check_workflow_steps(wfs: WorkflowSet, errors: list[str]) -> LocalActions:
                 action = actions.resolve(st.uses, stloc)
                 if action is not None:
                     actions.close(action, stloc)
-                if foreign and _reaches_cache_save(st, actions):
+                if not _reaches_cache_save(st, actions):
+                    continue
+                if foreign:
                     errors.append(
                         f"{stloc} saves a cache on `main`, but the workflow also runs on {foreign}, where "
                         "`github.ref` is the default branch while the run handles content no push to it made, "
                         "so the save writes the cache `main` and release runs restore; refused"
                     )
-                if schedule_only and _reaches_cache_save(st, actions):
+                off_path = _off_cache_path(wf, job, triggers)
+                if off_path is not None:
                     errors.append(
-                        f"{stloc} saves a cache, but the workflow runs only on {schedule_only}: the one run a "
-                        "day that could read it evicts the caches the merge queue reads on every run; refused"
+                        f"{stloc} saves a cache off the pull-request and merge-queue path: {off_path}; "
+                        "its entry evicts the caches those runs read on every run (one LRU store under "
+                        "the 10 GB cap); refused"
                     )
             _check_tool_job(wf, job, steps, jloc, root, errors)
 
@@ -8141,7 +8282,7 @@ MANUAL_RELEASE_FREEBSD_JOB = "release-targets-freebsd"
 _LINUX_RUNNER_PREFIX = "ubuntu-"
 _TOOLCHAIN_ACTION = "./.github/actions/rust-toolchain-pinned"
 # The one step both native jobs run between their checkout and their cargo
-# command: the toolchain, the dependency cache and the musl tools.
+# command: the toolchain and the musl tools.
 RELEASE_TARGET_ACTION = "./.github/actions/release-target-toolchain"
 # The one action every CI apt package install runs (check 27).
 APT_INSTALL_ACTION = "./.github/actions/apt-install"
@@ -8167,10 +8308,6 @@ _RELEASE_TARGET_SHELL = "bash"
 # 40-hex commit, case included): a case variant is another spelling no pin
 # names, so it is refused rather than read.
 _VM_ACTION_RE = re.compile(r"vmactions/freebsd-vm@[0-9a-f]{40}")
-_RUST_CACHE_PIN_RE = re.compile(r"Swatinem/rust-cache@[0-9a-f]{40}")
-# A rust-cache `prefix-key`: the key scheme and the step's composition digest,
-# whose value `cache_budget.prefix_key_errors` proves.
-_RUST_CACHE_PREFIX_KEY_RE = re.compile(r"v1-rust-[0-9a-f]{8}")
 _DTOLNAY_PIN_RE = re.compile(r"dtolnay/rust-toolchain@[0-9a-f]{40}")
 # The FreeBSD VM step's inputs but `run`.
 _VM_PRELUDE = {"disable-cache": VM_CACHE_OFF, "prepare": "pkg install -y rust"}
@@ -8659,17 +8796,11 @@ def _check_tag_need(job: dict, where: str, errors: list[str]) -> None:
         errors.append(f"check 23: {where} must need `{RELEASE_TAG_JOB}`, whose tag its checkout builds; refused")
 
 
-# The shared step's `dependency-cache` per side: release-targets.yml runs only
-# on the schedule and a dispatch, so its one run a day caches nothing that
-# would evict the merge queue's entries.
-_DEPENDENCY_CACHE = {_Side.CI: "true", _Side.MANUAL: "false", _Side.RELEASE: "true"}
-
-
 def _native_pins(side: _Side) -> tuple[dict, dict, dict]:
     verb = "build" if side is _Side.RELEASE else "check"
     return (
         _checkout_pin(side),
-        {"uses": RELEASE_TARGET_ACTION, "with": {"target": _MATRIX_TARGET, "dependency-cache": _DEPENDENCY_CACHE[side]}},
+        {"uses": RELEASE_TARGET_ACTION, "with": {"target": _MATRIX_TARGET}},
         {
             "shell": _RELEASE_TARGET_SHELL,
             "env": {"TARGET": _MATRIX_TARGET},
@@ -8686,8 +8817,8 @@ def _check_native_job(side: _Side, job: dict, where: str, errors: list[str]) -> 
     pins = _native_pins(side)
     whys = (
         "a release-target job's first step is its one checkout, of the tag on release.yml's side",
-        f"the second step is exactly `uses: {RELEASE_TARGET_ACTION}` with `target: {_MATRIX_TARGET}` and "
-        f"`dependency-cache: {_DEPENDENCY_CACHE[side]!r}`, so nothing runs between the checkout and the shared step",
+        f"the second step is exactly `uses: {RELEASE_TARGET_ACTION}` with `target: {_MATRIX_TARGET}`, "
+        "so nothing runs between the checkout and the shared step",
         "the third step runs exactly the job's one cargo line under bash, so nothing runs between the shared "
         "step and the cargo command",
     )
@@ -8770,14 +8901,9 @@ def _refuse_once(errors: list[str], message: str) -> None:
 # table is never reached before a cargo command.
 _LOCAL_ACTION_PINS: dict[str, tuple[dict, list[dict]]] = {
     RELEASE_TARGET_ACTION: (
-        {"target": {"required": True}, "dependency-cache": {"required": True}},
+        {"target": {"required": True}},
         [
             {"uses": _TOOLCHAIN_ACTION, "with": {"targets": "${{ inputs.target }}"}},
-            {
-                "if": "inputs.dependency-cache == 'true'",
-                "uses": _Pin(_RUST_CACHE_PIN_RE),
-                "with": {"prefix-key": _Pin(_RUST_CACHE_PREFIX_KEY_RE), "save-if": RUST_CACHE_SAVE_IF},
-            },
             {"if": "contains(inputs.target, 'musl')", "uses": APT_INSTALL_ACTION, "with": {"packages": "musl-tools"}},
         ],
     ),

@@ -89,7 +89,6 @@ jobs:
       - uses: ./.github/actions/release-target-toolchain
         with:
           target: ${{ matrix.target }}
-          dependency-cache: "true"
       - name: Build ipe + ipe-ffi-inspector
         shell: bash
         env:
