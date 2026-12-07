@@ -5,7 +5,8 @@
 # - `cargo deny check` judges the ACTIVATED graph `deny.toml [graph]` names
 #   (advisories, licenses, bans, sources).
 # - `cargo audit --file Cargo.lock` judges the WHOLE pinned set: every package
-#   the root lockfile records, lockfile-only optional packages included. The
+#   the root lockfile records, lockfile-only optional packages included, with
+#   `--deny warnings` so an unsound, unmaintained or yanked package fails too. The
 #   root `Cargo.lock` is the pinned set every emitted project's lock is seeded
 #   from (an emitted lock admits no registry package outside it), so this one
 #   audit judges every emitted lock's advisories before a change merges.
@@ -64,8 +65,8 @@ jobs:
   # `full` (ci.yml's `runtime-full-features` job) plus the release build's
   # features (`.github/ci/release_build.py`) — the shipped feature surface, not
   # the narrow default-feature slice `cargo test` alone would see.
-  # `webview` is emitted for `Ipe.Webview` programs and is judged
-  # lockfile-wide by cargo audit. Its activated graph is outside deny's graph.
+  # It also names the runtime features `full` leaves out that the emitter
+  # turns on (`webview`, `locale`, `wasm-client`; verify-manifest.py check 33).
   # `deny.toml` at the repo root carries the full rationale per section.
   #
   # Part of the FAST required PR gate — job name `cargo-deny` is a required
@@ -93,4 +94,4 @@ jobs:
         with:
           tool: cargo-audit@0.22.2
           fallback: none
-      - run: cargo audit --file Cargo.lock
+      - run: cargo audit --deny warnings --file Cargo.lock

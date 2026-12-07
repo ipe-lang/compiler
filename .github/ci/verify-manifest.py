@@ -676,7 +676,25 @@ skipped. Limits are listed on `check_workflow_steps`. Likewise mold is
       (c) A context whose producer job runs a supply-chain judge (`cargo
       audit`, or `cargo deny` with `check`) guards Security, so it is never
       `informational`: its red is a shipped advisory, license or ban, and
-      must reach the merge decision or the nightly verdict.
+      must reach the merge decision or the nightly verdict.  A judge is
+      read in a step's `run:` and in an action's `with.run` script, on a
+      line `shlex` cannot split as well (read whitespace-split), and as a
+      `uses:` of a supply-chain judge action
+      (`_SUPPLY_CHAIN_JUDGE_ACTIONS`).  The gating audit also carries
+      `--deny warnings` (an unsound, unmaintained or yanked package fails
+      it), its job carries no `if:` at all (a skipped required check reads
+      as passing), and `.cargo/audit.toml` holds nothing but
+      `[advisories].ignore`.
+  33. deny.toml judges every dependency an emitted program can link, under
+      consented licenses.  Every dependency edge a feature of
+      `RUNTIME_MANIFEST` turns on (`dep:x`, an optional dependency, `x/f`,
+      `x?/f`) is turned on by `[graph].features`.  `[advisories]` holds
+      only `ignore`, `unsound` and `unmaintained`, the two scopes `"all"`
+      (cargo-deny's default reports them for workspace members' direct
+      dependencies only).  `[licenses].allow` equals `DENY_LICENSE_ALLOW`
+      and the `[[licenses.exceptions]]` are one `{ crate, allow }` entry
+      per crate equal to `DENY_LICENSE_EXCEPTIONS`: a license allowance is
+      a maintainer decision recorded in both places.
   LIMIT (checks 15, 16, 20, 22): a cargo line is read as run, not proven
   to reach its step's exit status — `cargo .. || true`, an `exit 0` before
   it, `set +e`, `if ! cargo ..` or a pipeline without `pipefail` are not
@@ -9704,15 +9722,48 @@ def check_deny_refuses_stale_exemptions(wfs: WorkflowSet, entries: object, error
 
 
 
-# Check 32: the one lockfile the pinned dependency set lives in, and the only
-# `cargo audit` arguments a gating audit step may carry: a `--file` naming it.
+# Check 32: the one lockfile the pinned dependency set lives in, and the
+# `cargo audit` options a gating audit step may carry: a `--file` naming it
+# (optional, the default) and the `--deny warnings` it must carry, so an
+# unsound, unmaintained or yanked package fails the gate like a vulnerability.
 PINNED_SET_LOCK = "Cargo.lock"
-_AUDIT_FILE_ARGS = frozenset({
-    ("--file", PINNED_SET_LOCK),
-    (f"--file={PINNED_SET_LOCK}",),
-    ("-f", PINNED_SET_LOCK),
-    (),
+AUDIT_DENY_LEVEL = "warnings"
+_AUDIT_OPTIONS = {"--file": "file", "-f": "file", "--deny": "deny", "-D": "deny"}
+# The only `.cargo/audit.toml` content: `[advisories].ignore`. Every other
+# key (`severity_threshold`, `informational_warnings`, `[database]`,
+# `[output]`, `[yanked]`, ...) re-levels or narrows what the gating audit
+# reports.
+_AUDIT_CONFIG_KEYS = {"advisories": frozenset({"ignore"})}
+# Third-party actions that judge supply chain without a `run:` line.
+_SUPPLY_CHAIN_JUDGE_ACTIONS = frozenset({
+    "rustsec/audit-check",
+    "actions-rs/audit-check",
+    "embarkstudios/cargo-deny-action",
 })
+
+
+def _gating_audit_options(args: list[str]) -> dict[str, str] | None:
+    """`args` (the words after `cargo audit`) read as options, or None when a
+    word is no `_AUDIT_OPTIONS` option, lacks its value, or repeats one."""
+    seen: dict[str, str] = {}
+    at = 0
+    while at < len(args):
+        word = args[at]
+        name, eq, value = word.partition("=")
+        if not eq:
+            name = word
+            if at + 1 >= len(args):
+                return None
+            value = args[at + 1]
+            at += 1
+        at += 1
+        key = _AUDIT_OPTIONS.get(name)
+        if key is None or key in seen or (eq and name.startswith("-") and not name.startswith("--")):
+            return None
+        seen[key] = value
+    return seen
+
+
 # The keys a gating audit step may carry: no `if:`, `continue-on-error:`,
 # `env:`, `shell:` or `working-directory:`, so it runs whenever its job does,
 # at the repository root, as the one command its `run:` names.
@@ -9767,6 +9818,8 @@ def _gating_audit_refusal(wf: Workflow, job: WorkflowJob, step: dict) -> str | N
         return f"the step carries {extra}, which may skip it, mask its failure or move it off the root"
     if not _always_runs(job.raw):
         return "the job carries `continue-on-error:` or a literal-false `if:`, which reports a failure as passing"
+    if "if" in job.raw:
+        return "the job carries an `if:`, so it can be skipped, and a skipped required check reads as passing"
     for scope, node in (("job", job.raw), ("workflow", wf.doc)):
         if _working_directory(node) is not None:
             return f"the {scope} sets `defaults.run.working-directory`, so the audit does not run at the root"
@@ -9778,17 +9831,69 @@ def _gating_audit_refusal(wf: Workflow, job: WorkflowJob, step: dict) -> str | N
     if commands is None or len(commands) != 1:
         return f"`{lines[0].strip()}` is not one command, so the audit's exit status may not be the step's"
     words = commands[0]
-    if words[:2] != ["cargo", "audit"] or tuple(words[2:]) not in _AUDIT_FILE_ARGS:
+    options = _gating_audit_options(words[2:]) if words[:2] == ["cargo", "audit"] else None
+    if (
+        options is None
+        or options.get("deny") != AUDIT_DENY_LEVEL
+        or options.get("file", PINNED_SET_LOCK) != PINNED_SET_LOCK
+    ):
         return (
-            f"`{lines[0].strip()}` is not `cargo audit` with at most `--file {PINNED_SET_LOCK}`, so it "
-            "may judge another lockfile, ignore an advisory outside `.cargo/audit.toml`, or skip the "
-            "advisory fetch"
+            f"`{lines[0].strip()}` is not `cargo audit --deny {AUDIT_DENY_LEVEL}` with at most "
+            f"`--file {PINNED_SET_LOCK}`, so it may judge another lockfile, pass an unsound, "
+            "unmaintained or yanked package, ignore an advisory outside `.cargo/audit.toml`, or skip "
+            "the advisory fetch"
         )
     return None
 
 
-def check_pinned_set_audited(wfs: WorkflowSet, typed_entries: list[ManifestEntry], errors: list[str]) -> None:
+def _step_scripts(step: object) -> list[str]:
+    """The shell texts `step` runs: its `run:`, and the `with.run` script an
+    action such as a VM runner executes."""
+    if not isinstance(step, dict):
+        return []
+    with_ = step.get("with")
+    texts = [step.get("run"), with_.get("run") if isinstance(with_, dict) else None]
+    return [t for t in texts if isinstance(t, str)]
+
+
+def _line_commands(line: str) -> list[list[str]]:
+    """The commands of one shell line; a line `shlex` cannot split is read
+    as one whitespace-split command, so a judge on it is still seen."""
+    commands = _shell_commands(line)
+    return [line.split()] if commands is None else commands
+
+
+def _uses_judge_action(step: object) -> bool:
+    """`step` runs a third-party supply-chain judge action."""
+    uses = step.get("uses") if isinstance(step, dict) else None
+    return isinstance(uses, str) and uses.split("@", 1)[0].lower() in _SUPPLY_CHAIN_JUDGE_ACTIONS
+
+
+def _audit_config_refusals(repo: str) -> list[str]:
+    """Why `.cargo/audit.toml` re-levels the audit (each key outside
+    `[advisories].ignore`), empty when it only ignores."""
+    doc = _load_toml(os.path.join(repo, ".cargo", "audit.toml"))
+    if isinstance(doc, str):
+        return [f".cargo/audit.toml {doc}"]
+    out: list[str] = []
+    for key, value in sorted(doc.items()):
+        allowed = _AUDIT_CONFIG_KEYS.get(key)
+        if allowed is None or not isinstance(value, dict):
+            out.append(f".cargo/audit.toml holds `{key}`")
+            continue
+        out.extend(f".cargo/audit.toml holds `{key}.{sub}`" for sub in sorted(set(value) - allowed))
+    return out
+
+
+def check_pinned_set_audited(
+    wfs: WorkflowSet, typed_entries: list[ManifestEntry], errors: list[str], root: str = REPO_ROOT
+) -> None:
     """Check 32 (see the module docstring)."""
+    for why in _audit_config_refusals(os.path.dirname(root)):
+        errors.append(
+            f"check 32: {why}; only `[advisories].ignore` may live there, since any other key "
+            "re-levels, narrows or un-fetches what the gating audit reports; refused"
+        )
     gates = {e.context for e in typed_entries if e.disposition == "gate"}
     gating = 0
     refusals: list[str] = []
@@ -9797,13 +9902,10 @@ def check_pinned_set_audited(wfs: WorkflowSet, typed_entries: list[ManifestEntry
             is_gate = any(ctx in gates for ctx in job.contexts)
             steps = job.raw.get("steps")
             for n, step in enumerate(steps if isinstance(steps, list) else []):
-                run = step.get("run") if isinstance(step, dict) else None
-                if not isinstance(run, str):
-                    continue
                 where = f"{wf.fname} job `{job.job_id}` step {n}"
                 audits = False
-                for line in _joined_lines(run):
-                    for words in _shell_commands(line) or []:
+                for line in (ln for text in _step_scripts(step) for ln in _joined_lines(text)):
+                    for words in _line_commands(line):
                         args = _audit_args(words)
                         if args is None:
                             continue
@@ -9833,11 +9935,14 @@ def check_pinned_set_audited(wfs: WorkflowSet, typed_entries: list[ManifestEntry
         for job in wf.jobs:
             steps = job.raw.get("steps")
             judges = any(
-                _judges_supply_chain(words)
+                _uses_judge_action(step)
+                or any(
+                    _judges_supply_chain(words)
+                    for text in _step_scripts(step)
+                    for line in _joined_lines(text)
+                    for words in _line_commands(line)
+                )
                 for step in (steps if isinstance(steps, list) else [])
-                if isinstance(step, dict) and isinstance(step.get("run"), str)
-                for line in _joined_lines(step["run"])
-                for words in _shell_commands(line) or []
             )
             if not judges:
                 continue
@@ -9868,6 +9973,168 @@ def check_pinned_set_audited(wfs: WorkflowSet, typed_entries: list[ManifestEntry
                 f"{entry.producer!r} names its job in `aggregates:`, so its result reaches no "
                 "surface at all; refused"
             )
+
+
+# Check 33: the runtime manifest whose features name every dependency an
+# emitted program can link, the license set deny.toml may allow outright, and
+# the per-crate exceptions it may grant (crate -> licenses), each a maintainer
+# decision. A new allowance edits deny.toml and this table together.
+RUNTIME_MANIFEST = "src/runtime/rust/Cargo.toml"
+DENY_LICENSE_ALLOW = frozenset({
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+})
+DENY_LICENSE_EXCEPTIONS: dict[str, frozenset[str]] = {
+    "cssparser": frozenset({"MPL-2.0"}),
+    "cssparser-macros": frozenset({"MPL-2.0"}),
+    "dtoa-short": frozenset({"MPL-2.0"}),
+    "option-ext": frozenset({"MPL-2.0"}),
+    "selectors": frozenset({"MPL-2.0"}),
+}
+# The `[advisories]` scopes deny.toml must widen to the whole graph (the
+# default reports only workspace members' direct dependencies), and the
+# `[advisories]` / `[licenses]` keys it may hold at all.
+DENY_ADVISORY_SCOPES = {"unsound": "all", "unmaintained": "all"}
+_DENY_ADVISORY_KEYS = frozenset({"ignore", *DENY_ADVISORY_SCOPES})
+_DENY_LICENSE_KEYS = frozenset({"allow", "exceptions", "confidence-threshold", "private"})
+_DENY_EXCEPTION_KEYS = frozenset({"crate", "allow"})
+
+
+def _feature_edges(features: dict[str, object], optional: set[str], roots: list[str]) -> set[str] | None:
+    """The dependency edges `roots` turn on through `features`: each `dep:x`
+    or optional dependency as `x`, each `x/f` or `x?/f` as `x` and `x/f`.
+    None when a feature value is not a list of strings."""
+    seen: set[str] = set()
+    edges: set[str] = set()
+    stack = list(roots)
+    while stack:
+        name = stack.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        if name not in features:
+            if name in optional:
+                edges.add(name)
+            continue
+        value = features[name]
+        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+            return None
+        for item in value:
+            if item.startswith("dep:"):
+                edges.add(item[4:])
+            elif "/" in item:
+                dep, sub = item.split("/", 1)
+                dep = dep.removesuffix("?")
+                edges.update((dep, f"{dep}/{sub}"))
+            else:
+                stack.append(item)
+    return edges
+
+
+def _optional_deps(doc: dict[str, object]) -> set[str]:
+    """The names of `doc`'s optional dependencies, target tables included."""
+    tables = [doc.get("dependencies")]
+    targets = doc.get("target")
+    if isinstance(targets, dict):
+        tables += [t.get("dependencies") for t in targets.values() if isinstance(t, dict)]
+    return {
+        name
+        for table in tables
+        if isinstance(table, dict)
+        for name, spec in table.items()
+        if isinstance(spec, dict) and spec.get("optional") is True
+    }
+
+
+def check_deny_judges_emittable(errors: list[str], root: str = REPO_ROOT) -> None:
+    """Check 33 (see the module docstring)."""
+    repo = os.path.dirname(root)
+    deny = _load_toml(os.path.join(repo, "deny.toml"))
+    runtime = _load_toml(os.path.join(repo, RUNTIME_MANIFEST))
+    for name, doc in (("deny.toml", deny), (RUNTIME_MANIFEST, runtime)):
+        if isinstance(doc, str):
+            errors.append(f"check 33: {name} {doc}; refused")
+    if isinstance(deny, str) or isinstance(runtime, str):
+        return
+    graph = deny.get("graph")
+    judged = graph.get("features") if isinstance(graph, dict) else None
+    features = runtime.get("features")
+    if not isinstance(judged, list) or not all(isinstance(f, str) for f in judged) or not isinstance(features, dict):
+        errors.append(f"check 33: deny.toml `[graph].features` or {RUNTIME_MANIFEST} `[features]` is unreadable; refused")
+        return
+    optional = _optional_deps(runtime)
+    covered = _feature_edges(features, optional, list(judged))
+    reach = {feature: _feature_edges(features, optional, [feature]) for feature in features}
+    if covered is None or any(edges is None for edges in reach.values()):
+        errors.append(f"check 33: {RUNTIME_MANIFEST} `[features]` holds a value that is not a list of names; refused")
+        return
+    for feature, edges in sorted(reach.items()):
+        missing = sorted((edges or set()) - covered)
+        if missing:
+            errors.append(
+                f"check 33: runtime feature {feature!r} turns on {missing}, which the deny.toml graph "
+                f"({judged}) never reaches, so an emitted program that selects it links crates whose "
+                f"licenses, bans and sources no gate judges; add {feature!r} to `[graph].features`; refused"
+            )
+    advisories = deny.get("advisories")
+    advisories = advisories if isinstance(advisories, dict) else {}
+    for key in sorted(set(advisories) - _DENY_ADVISORY_KEYS):
+        errors.append(f"check 33: deny.toml `[advisories].{key}` is outside {sorted(_DENY_ADVISORY_KEYS)}; refused")
+    for key, want in DENY_ADVISORY_SCOPES.items():
+        if advisories.get(key) != want:
+            errors.append(
+                f"check 33: deny.toml `[advisories].{key}` is {advisories.get(key)!r}, not {want!r}, so a "
+                f"dependency's {key} advisory goes unreported; refused"
+            )
+    licenses = deny.get("licenses")
+    licenses = licenses if isinstance(licenses, dict) else {}
+    for key in sorted(set(licenses) - _DENY_LICENSE_KEYS):
+        errors.append(f"check 33: deny.toml `[licenses].{key}` is outside {sorted(_DENY_LICENSE_KEYS)}; refused")
+    allow = licenses.get("allow")
+    allowed = set(allow) if isinstance(allow, list) and all(isinstance(a, str) for a in allow) else None
+    if allowed != DENY_LICENSE_ALLOW:
+        extra = sorted(allowed - DENY_LICENSE_ALLOW) if allowed is not None else allow
+        errors.append(
+            f"check 33: deny.toml `[licenses].allow` is not `DENY_LICENSE_ALLOW` (extra {extra}, missing "
+            f"{sorted(DENY_LICENSE_ALLOW - (allowed or set()))}); a license allowed outright covers every "
+            "crate, so it is a maintainer decision recorded in both places; refused"
+        )
+    exceptions = licenses.get("exceptions", [])
+    granted: dict[str, frozenset[str]] = {}
+    for entry in exceptions if isinstance(exceptions, list) else [exceptions]:
+        crate = entry.get("crate") if isinstance(entry, dict) else None
+        licenses_ = entry.get("allow") if isinstance(entry, dict) else None
+        if (
+            not isinstance(entry, dict)
+            or set(entry) != _DENY_EXCEPTION_KEYS
+            or not isinstance(crate, str)
+            or not isinstance(licenses_, list)
+            or not all(isinstance(x, str) for x in licenses_)
+            or crate in granted
+        ):
+            errors.append(
+                f"check 33: deny.toml license exception {entry!r} is not one `{{ crate, allow }}` entry "
+                "per crate; refused"
+            )
+            continue
+        granted[crate] = frozenset(licenses_)
+    if granted != DENY_LICENSE_EXCEPTIONS:
+        diff = sorted(set(granted.items()) ^ set(DENY_LICENSE_EXCEPTIONS.items()))
+        errors.append(
+            f"check 33: deny.toml `[[licenses.exceptions]]` differ from `DENY_LICENSE_EXCEPTIONS` at "
+            f"{[(c, sorted(l)) for c, l in diff]}; a per-crate license allowance is a maintainer decision "
+            "recorded in both places; refused"
+        )
 
 
 def main() -> int:
@@ -10054,6 +10321,10 @@ def main() -> int:
     # ---- 32. a gate audits the pinned set lockfile-wide; no internal entry
     # is left without an aggregator ----
     check_pinned_set_audited(workflows, typed_entries, errors)
+
+    # ---- 33. deny.toml judges every emittable dependency, under the
+    # consented licenses and whole-graph advisory scopes ----
+    check_deny_judges_emittable(errors)
 
     # ---- 3. fail-closed dependency surfacing ----
     def surfaced_dispositions(job: Job) -> set[str]:

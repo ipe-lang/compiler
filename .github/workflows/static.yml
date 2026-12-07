@@ -144,7 +144,7 @@ jobs:
           fallback: none
 
       - name: cargo audit (emitted lockfile)
-        run: cargo audit --file examples/shapes/non-tea/hello-world/out/rust/Cargo.lock
+        run: cargo audit --deny warnings --file examples/shapes/non-tea/hello-world/out/rust/Cargo.lock
 
       - name: Upload frozen-deps manifest
         if: always()
