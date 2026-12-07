@@ -863,10 +863,94 @@ def acting_step(action: Action) -> ActingStep:
 
 
 CHECKOUT_ACTION = "actions/checkout@"
+# The checkout is pinned to a commit and materialises only the policy module
+# from the default branch: a `ref:`/`repository:` override would run a fork's
+# policy with the write token.
+_CHECKOUT_USES_RE = re.compile(r"actions/checkout@[0-9a-f]{40}")
+CHECKOUT_WITH = {
+    "persist-credentials": False,
+    "sparse-checkout": ".github/ci/rerun_policy.py",
+    "sparse-checkout-cone-mode": False,
+}
+# The job's whole shape is closed: no workflow/job `env:` (`BASH_ENV` runs a
+# file before every shell), no `defaults:`/`shell:` (a custom shell is an
+# arbitrary command), no `container:`/`services:`, no widened token, no
+# self-hosted runner, no second job.
+WORKFLOW_KEYS = frozenset({"name", "on", True, "permissions", "concurrency", "jobs"})
+WORKFLOW_PERMISSIONS = {"actions": "write", "checks": "read", "contents": "read"}
+JOB_KEYS = frozenset({"runs-on", "timeout-minutes", "if", "steps"})
+JOB_RUNNER = "ubuntu-latest"
+CHECKOUT_KEYS = frozenset({"uses", "with"})
+DECIDE_KEYS = frozenset({"name", "id", "env", "run"})
+ACTING_KEYS = frozenset({"name", "if", "env", "run"})
 # Besides its one command, an acting step may only set strict mode or print a
 # line: an `echo` of a double-quoted string expanding only plain `$NAME`
 # variables, with no command substitution, redirection, or second command.
 _ACTING_LINE_RE = re.compile(r'set -euo pipefail|echo "[^"`$\\;|&<>]*(?:\$[A-Z_]+[^"`$\\;|&<>]*)*"')
+_ECHO_VAR_RE = re.compile(r"\$([A-Z_]+)")
+
+
+def _shell_lines(run: str) -> list[str] | None:
+    """The non-blank lines bash reads from `run`, or None when `run` holds a
+    character that splits or trims a line for Python but not for bash (a
+    control, a Unicode line or space separator, a tab)."""
+    if not all(c == "\n" or c.isprintable() for c in run):
+        return None
+    return [ln.strip(" ") for ln in run.split("\n") if ln.strip(" ")]
+
+
+def _keys_errors(where: str, node: dict, allowed: frozenset) -> list[str]:
+    extra = sorted(repr(k) for k in node if k not in allowed)
+    return [f"{where} sets {', '.join(extra)}; only {sorted(map(str, allowed))} are allowed"] if extra else []
+
+
+def structure_errors(workflow: dict) -> list[str]:
+    """The write-token workflow's closed shape: one GitHub-hosted job of
+    checkout, decide, then one acting step per action, each with only its
+    own keys."""
+    errors = _keys_errors("rerun-failed-once.yml", workflow, WORKFLOW_KEYS)
+    if workflow.get("permissions") != WORKFLOW_PERMISSIONS:
+        errors.append(f"rerun-failed-once.yml `permissions:` must be exactly {WORKFLOW_PERMISSIONS}")
+    on = _triggers(workflow)
+    wr = on.get("workflow_run") if isinstance(on, dict) else None
+    if not isinstance(on, dict) or set(on) != {"workflow_run"} or not isinstance(wr, dict):
+        errors.append("rerun-failed-once.yml must trigger on `workflow_run` alone")
+    elif set(wr) - {"workflows", "types"} or wr.get("types") != ["completed"]:
+        errors.append("rerun-failed-once.yml `on.workflow_run` must be exactly `workflows` and `types: [completed]`")
+    jobs = workflow.get("jobs")
+    if not isinstance(jobs, dict) or len(jobs) != 1:
+        return errors + ["rerun-failed-once.yml must hold exactly one job"]
+    for job_id, job in jobs.items():
+        if not isinstance(job, dict):
+            return errors + [f"job {job_id!r} is not a mapping"]
+        errors += _keys_errors(f"job {job_id!r}", job, JOB_KEYS)
+        if job.get("runs-on") != JOB_RUNNER:
+            errors.append(f"job {job_id!r} must run on `{JOB_RUNNER}`")
+        steps = job.get("steps")
+        if not isinstance(steps, list) or len(steps) != 2 + len(Action):
+            errors.append(f"job {job_id!r} must hold exactly the checkout, the decide step, and one step per action")
+            continue
+        if not all(isinstance(st, dict) for st in steps):
+            continue
+        checkout, decide, *acts = steps
+        errors += _keys_errors(f"job {job_id!r} checkout step", checkout, CHECKOUT_KEYS)
+        if not isinstance(checkout.get("uses"), str) or not _CHECKOUT_USES_RE.fullmatch(checkout["uses"]):
+            errors.append(f"job {job_id!r} step 1 must be `actions/checkout` pinned to a commit")
+        if checkout.get("with") != CHECKOUT_WITH:
+            errors.append(f"job {job_id!r} checkout `with:` must be exactly {CHECKOUT_WITH}")
+        errors += _keys_errors(f"job {job_id!r} decide step", decide, DECIDE_KEYS)
+        decide_run = decide.get("run")
+        if not isinstance(decide_run, str) or decide_run.strip() != DECIDE_INVOCATION:
+            errors.append(f"job {job_id!r} step 2 must be the decide step")
+        for action, step in zip(Action, acts, strict=True):
+            want = acting_step(action)
+            errors += _keys_errors(f"the `{want.verb}` step", step, ACTING_KEYS)
+            if not isinstance(step.get("run"), str) or want.command not in step["run"]:
+                errors.append(f"job {job_id!r} must run `{want.verb}` in its acting step for {action.value!r}, in table order")
+        for st in (decide, *acts):
+            if "name" in st and not isinstance(st["name"], str):
+                errors.append(f"job {job_id!r} has a step whose `name:` is not text")
+    return errors
 
 
 def _strip_expr(text: str) -> str:
@@ -881,7 +965,7 @@ def wiring_errors(workflow: dict) -> list[str]:
     jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
     if not isinstance(jobs, dict) or not jobs:
         return ["rerun-failed-once.yml has no jobs"]
-    errors: list[str] = []
+    errors: list[str] = structure_errors(workflow)
     decide_steps: list[dict] = []
     acting: dict[Action, list[dict]] = {a: [] for a in Action}
     for job_id, job in jobs.items():
@@ -906,6 +990,8 @@ def wiring_errors(workflow: dict) -> list[str]:
                 errors.append(f"job {job_id!r} step {n} sets both `run` and `uses`")
             if "${{" in run:
                 errors.append(f"job {job_id!r} step {n} interpolates an expression into its shell; pass it through `env:`")
+            if _shell_lines(run) is None:
+                errors.append(f"job {job_id!r} step {n} holds a control, tab, or Unicode separator in its shell")
             hits = [a for a in Action if acting_step(a).verb in run]
             if DECIDE_INVOCATION in run:
                 decide_steps.append(step)
@@ -941,13 +1027,20 @@ def wiring_errors(workflow: dict) -> list[str]:
             errors.append(f"the `{want.verb}` step must not set `continue-on-error`")
         if step.get("env") != want.env:
             errors.append(f"the `{want.verb}` step's env must be exactly {want.env}")
-        body = [ln.strip() for ln in step.get("run", "").splitlines() if ln.strip()]
+        body = _shell_lines(step.get("run", "")) or []
         lines = [ln for ln in body if want.verb in ln]
         if lines != [want.command]:
             errors.append(f"the `{want.verb}` step must run exactly `{want.command}`, got {lines!r}")
+        # An echo names only the step's non-secret env and never opens a
+        # `::` workflow command on stdout.
+        printable = set(want.env) - {"GH_TOKEN"}
         for ln in body:
-            if ln != want.command and not _ACTING_LINE_RE.fullmatch(ln):
-                errors.append(f"the `{want.verb}` step may add only `set -euo pipefail` or a plain `echo`, got {ln!r}")
+            if ln == want.command:
+                continue
+            if not _ACTING_LINE_RE.fullmatch(ln) or "::" in ln or not set(_ECHO_VAR_RE.findall(ln)) <= printable:
+                errors.append(
+                    f"the `{want.verb}` step may add only `set -euo pipefail` or a plain `echo` of its non-secret env, got {ln!r}"
+                )
     return errors
 
 

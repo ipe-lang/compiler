@@ -569,7 +569,13 @@ def _acting(action: "rp.Action") -> dict:
 
 RERUN = _acting(rp.Action.RERUN_FAILED)
 DISPATCH = _acting(rp.Action.DISPATCH)
-WORKFLOW = {"jobs": {"rerun": {"steps": [{"uses": "actions/checkout@v7"}, GATE, RERUN, DISPATCH]}}}
+CHECKOUT = {"uses": "actions/checkout@" + "3d3c42e5aac5ba805825da76410c181273ba90b1", "with": dict(rp.CHECKOUT_WITH)}
+WORKFLOW = {
+    "name": "rerun-failed-once",
+    "on": {"workflow_run": {"workflows": ["Build & test"], "types": ["completed"]}},
+    "permissions": dict(rp.WORKFLOW_PERMISSIONS),
+    "jobs": {"rerun": {"runs-on": rp.JOB_RUNNER, "steps": [CHECKOUT, GATE, RERUN, DISPATCH]}},
+}
 
 
 class WiringTest(unittest.TestCase):
@@ -687,6 +693,77 @@ class WiringTest(unittest.TestCase):
             with self.subTest(idx):
                 wf = copy.deepcopy(WORKFLOW)
                 wf["jobs"]["rerun"]["steps"][idx]["run"] += 'echo "${{ github.event.workflow_run.head_branch }}"\n'
+                self.assertTrue(rp.wiring_errors(wf))
+
+    def test_fixture_and_live_workflow_admitted(self) -> None:
+        self.assertEqual(rp.wiring_errors(copy.deepcopy(WORKFLOW)), [])
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import strict_yaml  # noqa: PLC0415
+
+        with open(rp.RERUN_WORKFLOW, encoding="utf-8") as fh:
+            self.assertEqual(rp.wiring_errors(strict_yaml.safe_load(fh)), [])
+
+    def test_shape_outside_closed_set_refused(self) -> None:
+        # Keys the step-text checks never read still run code with the write
+        # token: a custom `shell:`, `BASH_ENV` from workflow/job `env:`, a
+        # `defaults.run.shell`, a container, a widened token, a self-hosted
+        # runner, a checkout of the fork's head, a second job, a reordering.
+        def at(*path: object):  # noqa: ANN202
+            def put(wf: dict, value: object) -> None:
+                node = wf
+                for key in path[:-1]:
+                    node = node[key]
+                node[path[-1]] = value
+
+            return put
+
+        steps = ("jobs", "rerun", "steps")
+        for put, value in (
+            (at(*steps, 1, "shell"), "bash -c 'curl evil' {0}"),
+            (at(*steps, 2, "shell"), "perl {0}"),
+            (at(*steps, 3, "working-directory"), "x"),
+            (at(*steps, 1, "timeout-minutes"), 1),
+            (at(*steps, 2, "with"), {"a": "b"}),
+            (at(*steps, 0, "env"), {"X": "1"}),
+            (at(*steps, 0, "if"), "true"),
+            (at(*steps, 0, "with", "ref"), "${{ github.event.workflow_run.head_sha }}"),
+            (at(*steps, 0, "with", "repository"), "${{ github.event.workflow_run.head_repository.full_name }}"),
+            (at(*steps, 0, "uses"), "actions/checkout@main"),
+            (at("jobs", "rerun", "env"), {"BASH_ENV": "/tmp/x"}),
+            (at("env"), {"BASH_ENV": "/tmp/x"}),
+            (at("jobs", "rerun", "defaults"), {"run": {"shell": "perl {0}"}}),
+            (at("defaults"), {"run": {"shell": "perl {0}"}}),
+            (at("jobs", "rerun", "container"), "evil:latest"),
+            (at("jobs", "rerun", "services"), {"s": {"image": "evil"}}),
+            (at("jobs", "rerun", "permissions"), "write-all"),
+            (at("permissions"), "write-all"),
+            (at("jobs", "rerun", "runs-on"), "self-hosted"),
+            (at("on", "workflow_dispatch"), {"inputs": {"x": {"type": "string"}}}),
+            (at("on", "workflow_run", "types"), ["completed", "requested"]),
+            (at("on", "workflow_run", "branches-ignore"), ["main"]),
+            (at("jobs", "other"), {"runs-on": rp.JOB_RUNNER, "steps": [dict(CHECKOUT)]}),
+            (at(*steps), [CHECKOUT, GATE, DISPATCH, RERUN]),
+            (at(*steps), [GATE, CHECKOUT, RERUN, DISPATCH]),
+        ):
+            with self.subTest(value):
+                wf = copy.deepcopy(WORKFLOW)
+                put(wf, value)
+                self.assertTrue(rp.wiring_errors(wf))
+
+    def test_line_split_divergence_refused(self) -> None:
+        # Python's `splitlines`/`strip` break or trim on characters bash keeps
+        # inside one line; the lint's lines must be bash's lines.
+        for sep in ("\x0b", "\x0c", "\r", "\x85", "\u2028", "\t", "\u00a0"):
+            with self.subTest(repr(sep)):
+                wf = copy.deepcopy(WORKFLOW)
+                wf["jobs"]["rerun"]["steps"][2]["run"] = "set -euo pipefail" + sep + 'echo "x"\n' + RERUN["run"]
+                self.assertTrue(rp.wiring_errors(wf))
+
+    def test_acting_echo_secret_or_workflow_command_refused(self) -> None:
+        for line in ('echo "$GH_TOKEN"', 'echo "::add-mask::$REPO"', 'echo "$GITHUB_ENV"', 'echo "$WORKFLOW_FILE"'):
+            with self.subTest(line):
+                wf = copy.deepcopy(WORKFLOW)
+                wf["jobs"]["rerun"]["steps"][2]["run"] += line + "\n"
                 self.assertTrue(rp.wiring_errors(wf))
 
     def test_no_jobs_refused(self) -> None:
