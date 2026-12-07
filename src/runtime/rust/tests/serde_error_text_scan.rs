@@ -2,8 +2,7 @@
 //!
 //! A `serde_json` data error quotes the input value it refused, so its
 //! `Display` or `Debug` text can carry a secret into a log line or a returned
-//! error. The one renderer is `json::json_failure_text` (and `json_failure`,
-//! built on it). Every `.rs` file under `src/`, `json.rs` included, is parsed
+//! error. The one renderer is `json::json_failure_text`. Every `.rs` file under `src/`, `json.rs` included, is parsed
 //! with `syn`, and four kinds of site are counted in its production syntax,
 //! keyed by the function they are written in:
 //!
@@ -101,6 +100,22 @@ const ADMITTED_SITES: &[Admitted] = &[
                  `Display` is a fixed grammar phrase and a position, never input bytes",
     },
     Admitted {
+        file: "config_decode.rs",
+        function: "toml_to_value",
+        kind: SiteKind::Forwarded,
+        count: 1,
+        reason: "the outcome is the TOML reader's own error, not `serde_json`'s: `settle` \
+                 hands it back to `toml_failure`, which names a grammar label and a position",
+    },
+    Admitted {
+        file: "config_decode.rs",
+        function: "yaml_to_value",
+        kind: SiteKind::Forwarded,
+        count: 1,
+        reason: "the outcome is the YAML reader's own error, not `serde_json`'s: `settle` \
+                 hands it back to `classify_yaml_error`, which keeps a kind and a location",
+    },
+    Admitted {
         file: "debugger/mod.rs",
         function: "export_msgs",
         kind: SiteKind::Rendered,
@@ -165,6 +180,43 @@ const ADMITTED_SITES: &[Admitted] = &[
                  received input",
     },
     Admitted {
+        file: "json_text.rs",
+        function: OUTSIDE_FN,
+        kind: SiteKind::Carrier,
+        count: 1,
+        reason: "`SerdeFailure` seals the error in a private field: it reads out only through \
+                 `render` (the renderer), `is_eof`, and a `Debug` naming its category",
+    },
+    Admitted {
+        file: "json_text.rs",
+        function: "from_tree",
+        kind: SiteKind::Rendered,
+        count: 1,
+        reason: "the shape error moves into the sealed `SerdeFailure`; nothing reads its text",
+    },
+    Admitted {
+        file: "json_text.rs",
+        function: "parse",
+        kind: SiteKind::Forwarded,
+        count: 1,
+        reason: "the parse outcome goes to `TreeParse::settle`, whose format error is sealed \
+                 into `SerdeFailure` in the same function",
+    },
+    Admitted {
+        file: "json_text.rs",
+        function: "parse_slice",
+        kind: SiteKind::Forwarded,
+        count: 1,
+        reason: "hands the byte stream to `parse`, which seals its failure",
+    },
+    Admitted {
+        file: "json_text.rs",
+        function: "parse_str",
+        kind: SiteKind::Forwarded,
+        count: 1,
+        reason: "hands the text stream to `parse`, which seals its failure",
+    },
+    Admitted {
         file: "jwt.rs",
         function: "jwt_decode_hs256",
         kind: SiteKind::Rendered,
@@ -205,7 +257,7 @@ const OUTSIDE_FN: &str = "<item>";
 const RENDERER: &str = "json.rs";
 
 /// The renderer's functions; a failure passed to one is not a site.
-const RENDERER_FNS: &[&str] = &["json_failure", "json_failure_text"];
+const RENDERER_FNS: &[&str] = &["json_failure_text"];
 
 const SERDE_JSON: &str = "serde_json";
 
@@ -1502,10 +1554,9 @@ fn a() -> serde_json::Result<V> { load() }
 #[test]
 fn admitted_shapes_are_not_sites() {
     let src = r#"
-fn json_failure(_: &serde_json::Error) -> IpeError { IpeError::opaque() }
 fn json_failure_text(_: &serde_json::Error, _: JsonSource) -> String { String::new() }
-fn a(s: &str) -> IpeError {
-    match serde_json::from_str::<V>(s) { Ok(_) => ok(), Err(e) => json_failure(&e) }
+fn a(s: &str) -> String {
+    match serde_json::from_str::<V>(s) { Ok(_) => ok(), Err(e) => json_failure_text(&e, JsonSource::Text) }
 }
 fn b(s: &str) -> Result<V, String> {
     serde_json::from_str(s).map_err(|e| json_failure_text(&e, JsonSource::Text))
@@ -1737,8 +1788,7 @@ fn serde_error_text_sites_are_admitted() {
         .collect();
     assert!(
         found.is_empty(),
-        "a `serde_json::Error` becomes text only through `json::json_failure_text` (or \
-         `json_failure`): a data error quotes the input it refused. Route the failure \
+        "a `serde_json::Error` becomes text only through `json::json_failure_text`: a data error quotes the input it refused. Route the failure \
          through the renderer, or list a site that cannot carry input in \
          `ADMITTED_SITES` with its reason; a listed site must still exist:\n{}\n\n\
          every observed site:\n{}",

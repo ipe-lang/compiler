@@ -262,6 +262,12 @@ pub struct Builder<'a> {
     /// time); a post-solve obligation failure (`super_unsatisfied`) is sited
     /// there, so it frames against its own source file.
     pub super_vars: Vec<SuperVar>,
+    /// Every concrete-strength callback-result check, judged on the solved type.
+    ///
+    /// Kept apart from [`Self::super_vars`] so the checked variable stays a
+    /// plain flex: an untyped binding still generalizes over it, and a rigid
+    /// it meets adopts no bound its typed scheme would carry to every use.
+    pub callback_result_checks: Vec<CallbackResultCheck>,
     /// The fresh flex of every wildcard `any` occurrence in a typed binding's
     /// OWN checked signature. Each is a generic parameter of that binding (the
     /// lowerer emits it as a bounded type parameter, and each use site
@@ -518,6 +524,22 @@ pub struct SuperVar {
     pub origin: Option<DutyOrigin>,
 }
 
+/// A concrete-strength callback-result duty a kernel reference imposed.
+///
+/// The duty of [`ipe_kernels::HofResultDuty::Concrete`]: once solving ends,
+/// `var` must not be a function (or the wildcard); a variable that is still
+/// generic passes.
+pub struct CallbackResultCheck {
+    /// The callback's final-result variable, minted for this kernel reference.
+    pub var: VarId,
+    /// The kernel reference.
+    pub span: Span,
+    /// The module owning `span`.
+    pub home: ModuleHome,
+    /// The kernel reference that imposed the duty.
+    pub origin: DutyOrigin,
+}
+
 /// A reference to a wildcard-`any`-return binding, tied to its body later.
 pub struct WildcardAnyUse {
     /// The use's instantiated arrow variable.
@@ -556,6 +578,12 @@ pub struct Generated {
     pub typed_rigids: Vec<PolyVarEntry>,
     pub scheme_apps: Vec<SchemeApp>,
     pub super_vars: Vec<SuperVar>,
+    /// Every concrete-strength callback-result check, judged on the solved type.
+    ///
+    /// Kept apart from [`Self::super_vars`] so the checked variable stays a
+    /// plain flex: an untyped binding still generalizes over it, and a rigid
+    /// it meets adopts no bound its typed scheme would carry to every use.
+    pub callback_result_checks: Vec<CallbackResultCheck>,
     /// The fresh flex of every wildcard `any` occurrence in a typed binding's
     /// OWN checked signature. Each is a generic parameter of that binding (the
     /// lowerer emits it as a bounded type parameter, and each use site

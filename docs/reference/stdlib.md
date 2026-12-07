@@ -1014,6 +1014,8 @@ Ipe.Bytes — raw byte buffers for binary data.
 | `toHex` | Hex-encode a byte buffer (lowercase output, two hex digits per byte). |
 | `fromBase64` | Standard (RFC 4648) base-64 decode. |
 | `toBase64` | Standard (RFC 4648) base-64 encode. |
+| `fromBase32` | Strict RFC 4648 base-32 decode — the encoding of `otpauth://` secrets. |
+| `toBase32` | RFC 4648 base-32 encode: upper-case and unpadded. |
 | `fromList` | Build a buffer from a list of byte values, in order. |
 | `toList` | Every byte of the buffer as an `Int` in `0..255`, in order. |
 | `get` | `get i bytes` — the byte at the 0-based index `i`, as an `Int` in `0..255`. |
@@ -2596,11 +2598,11 @@ Ipe.Palette — colour shades and spacing values.
 
 [Full reference](stdlib/Path.md)
 
-Ipe.Path — typed, validated filesystem paths.
+Ipe.Path — typed, lexically sealed filesystem paths.
 
 | Export | Summary |
 |--------|----------|
-| `fromString` | `fromString raw` — the parse-don't-validate seal: the only `Path` |
+| `fromString` | `fromString raw` — the lexical seal: the only `Path` constructor. |
 | `toString` | `toString path` — recover the cleaned path string. |
 | `base` | `base path` — the final path component. |
 | `dir` | `dir path` — everything but the final component. |

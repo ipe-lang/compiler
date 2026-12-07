@@ -1212,7 +1212,7 @@ fn materialize_children<M: Clone>(
 #[cfg(feature = "json")]
 #[must_use]
 pub fn materialize_str<M: Clone>(json: &str, fills: TemplateFills<M>) -> Element<M> {
-    let Ok(template) = serde_json::from_str::<UiTemplate>(json) else {
+    let Ok(template) = crate::json_text::from_str::<UiTemplate>(json) else {
         return Element::Empty;
     };
     if template.check_bounds().is_err() {

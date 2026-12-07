@@ -18,8 +18,9 @@
 //!   (`json_enc_float`)
 //!
 //! * `JsonEnc.string` over a value carrying `"`, `<`, `>`, `&`, U+2028, and
-//!   U+2029 — HTML-escaped by default (`\"`, `<`, `>`, `&`, `\\u2028`,
-//!   `\\u2029`).  serde escapes only `\"`, so this pins the HTML-escape pass.
+//!   U+2029 — HTML-escaped by default: `\"`, `\u003c`, `\u003e`,
+//!   `\u0026`, `\u2028`, `\u2029`.  serde escapes only `\"`, so this pins
+//!   the HTML-escape pass.
 //!   (`json_enc_escape`)
 //!
 //! Every test is gated on `IPE_E2E=1`; without it the test returns early.  Run:

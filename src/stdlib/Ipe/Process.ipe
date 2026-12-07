@@ -10,7 +10,8 @@
 -- `Process.runWith` is the richer variant: it captures exit code, stdout, and
 -- stderr independently, supports a per-child working directory and environment
 -- overrides, and treats a non-zero exit as a NORMAL result (carried in
--- `exitCode`) rather than a Task failure. Only a spawn failure fails the Task.
+-- `exitCode`) rather than a Task failure. Only a spawn failure or captured
+-- output that is not UTF-8 text fails the Task.
 --
 -- `Process.runInPty` runs the child under a real pseudo-terminal instead of
 -- piped stdio, so a TUI/interactive child sees `isatty == true`, sizes to the
@@ -24,6 +25,12 @@
 -- killed and fails with a `Timeout` error; and a child dies with the Ipê
 -- process that started it (guaranteed on Linux, best effort elsewhere), so a
 -- killed server leaves no orphan behind.
+--
+-- Captured output reaches the program only as exact text: a captured stream
+-- that is not UTF-8 fails the Task with a `Decode` error naming the stream and
+-- the offset of the first invalid byte, never text with bytes replaced. The
+-- refusal comes before the exit status, so a failed child whose output is not
+-- UTF-8 reports the `Decode` error, not its exit code.
 --
 -- This is a server-only capability (`subprocess`): it is DEFAULT-DENIED under
 -- `--target wasm` (a browser bundle has no process surface), and a program
@@ -45,7 +52,8 @@ import Ipe.Error exposing (Error)
 -- fails with a typed `Error` on a non-zero exit or a spawn failure, with a
 -- `LimitExceeded` error when the output passes `IPE_PROCESS_OUTPUT_MAX`, and
 -- with a `Timeout` error when the child outlives `IPE_PROCESS_TIMEOUT` (it is
--- killed first).
+-- killed first). Captured stdout or stderr that is not UTF-8 fails it with a
+-- `Decode` error, whatever the exit status.
 run : String -> List String -> Task Error String
 run =
     Kernel.kernel "Process_run"
@@ -64,8 +72,10 @@ run =
 --   - `env` — per-child environment overrides applied on top of the parent
 --     environment; pairs are `(key, value)`.
 --
--- A non-zero exit is a NORMAL result carried in `exitCode`; only a spawn
--- failure (e.g. the executable does not exist) fails the Task.
+-- A non-zero exit is a NORMAL result carried in `exitCode`; a spawn failure
+-- (e.g. the executable does not exist) fails the Task, and so does a `stdout`
+-- or `stderr` that is not UTF-8 (a `Decode` error naming the stream and the
+-- offset of the first invalid byte), whatever the exit code.
 -- `stdout` and `stderr` are each captured independently (no pipe-deadlock
 -- risk) and bounded by `IPE_PROCESS_OUTPUT_MAX` (default 16 MiB per stream);
 -- a stream past it fails the Task with a `LimitExceeded` error. A child still
@@ -98,7 +108,9 @@ runWith =
 --
 -- Captured `output` is bounded (`IPE_PROCESS_OUTPUT_MAX`, default 16 MiB); a
 -- child that floods the pty past the ceiling fails the Task with a
--- `LimitExceeded` error rather than allocating without bound, and a child
+-- `LimitExceeded` error rather than allocating without bound, `output` that
+-- is not UTF-8 fails the Task with a `Decode` error naming the offset of the
+-- first invalid byte, and a child
 -- still running after `IPE_PROCESS_TIMEOUT` (default 1 h) is killed and fails
 -- the Task with a `Timeout` error. This is the same `subprocess` capability as
 -- `run` (the pty is an implementation detail of running a child, not a new

@@ -28,7 +28,7 @@ use super::focus::{
     Focusable, InputRegistry, clamp_focus, edit_input, ensure_focus_visible, extract_click_msg,
     extract_input_msg, extract_msg_named, hit_test, parse_mouse,
 };
-use super::key::{TuiKey, decode_key, wire_key};
+use super::key::{TuiKey, decode_key, is_back_tab, wire_key};
 use super::layout::render_with_focus;
 use std::io::{Read, Write};
 
@@ -1495,7 +1495,7 @@ where
                             .get(focus_idx)
                             .map(|f| f.is_input)
                             .unwrap_or(false);
-                        let is_shift_tab = kind == "other" && value.contains('Z');
+                        let is_shift_tab = is_back_tab(&kind, &value);
                         let nav_fwd = kind == "tab" || (kind == "down" && !focused_input);
                         let nav_back = is_shift_tab || (kind == "up" && !focused_input);
                         // A focused <textarea>'s Enter inserts a newline (multiline

@@ -22,13 +22,10 @@ Example:
 
     dbDecoder : Decoder DbCfg
     dbDecoder =
-        Config.succeed (\h p n -> { host = h, port = p, name = n })
-            |> Config.andThen
-                (\f -> Config.map f (Config.field "host" Config.string))
-            |> Config.andThen
-                (\f -> Config.map f (Config.field "port" Config.int))
-            |> Config.andThen
-                (\f -> Config.map f (Config.field "name" Config.string))
+        Config.map3 (\h p n -> { host = h, port = p, name = n })
+            (Config.field "host" Config.string)
+            (Config.field "port" Config.int)
+            (Config.field "name" Config.string)
 
     loadDb : Task Error DbCfg
     loadDb =

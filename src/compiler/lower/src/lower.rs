@@ -29346,6 +29346,8 @@ impl<'a> Lowerer<'a> {
                 | KernelFn::BytesToHex
                 | KernelFn::BytesFromBase64
                 | KernelFn::BytesToBase64
+                | KernelFn::BytesFromBase32
+                | KernelFn::BytesToBase32
                 | KernelFn::BytesFromList
                 | KernelFn::BytesToList
                 | KernelFn::BytesConcat
@@ -32064,6 +32066,8 @@ impl<'a> Lowerer<'a> {
                     ("Bytes", "toHex") => Ok(Callee::Kernel(KernelFn::BytesToHex)),
                     ("Bytes", "fromBase64") => Ok(Callee::Kernel(KernelFn::BytesFromBase64)),
                     ("Bytes", "toBase64") => Ok(Callee::Kernel(KernelFn::BytesToBase64)),
+                    ("Bytes", "fromBase32") => Ok(Callee::Kernel(KernelFn::BytesFromBase32)),
+                    ("Bytes", "toBase32") => Ok(Callee::Kernel(KernelFn::BytesToBase32)),
                     ("Bytes", "fromList") => Ok(Callee::Kernel(KernelFn::BytesFromList)),
                     ("Bytes", "toList") => Ok(Callee::Kernel(KernelFn::BytesToList)),
                     ("Bytes", "get") => Ok(Callee::Kernel(KernelFn::BytesGet)),

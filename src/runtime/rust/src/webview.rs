@@ -805,7 +805,7 @@ mod imp {
 
     /// Parse `{ipeId, event, args}` (from the bridge) without serde.
     fn parse_ipc(body: &str) -> Option<(String, String, Vec<String>)> {
-        let v: serde_json::Value = serde_json::from_str(body).ok()?;
+        let v: serde_json::Value = crate::json_text::from_str(body).ok()?;
         let ipe_id = v.get("ipeId")?.as_str()?.to_string();
         let event = v.get("event")?.as_str()?.to_string();
         let args = v

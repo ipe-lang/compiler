@@ -47,18 +47,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/rust-toolchain-pinned
 
-      - name: Restore cargo target
-        id: cargo-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ${{ github.workspace }}/.cache/ipe-lang-target
-          key: ${{ runner.os }}-toolchain-emit-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-toolchain-emit-
-            ${{ runner.os }}-cfree-
-
       - name: Build ipe on the pinned toolchain
         run: cargo build --release -p ipe
 
@@ -100,15 +88,3 @@ jobs:
             cargo "+$CHANNEL" build
             echo "::endgroup::"
           done
-
-      # Only `main` saves: a cache saved under any other ref is one no later run
-      # reads, and it evicts the ones `main` wrote (verify-manifest check 6).
-      # Both legs build the same pinned `ipe`, so whichever saves first serves both.
-      - name: Save cargo target
-        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ${{ github.workspace }}/.cache/ipe-lang-target
-          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}

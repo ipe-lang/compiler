@@ -82,7 +82,7 @@ mod registry_phase_c_tests {
             // Result (2)
             K::ResultWithDefault,
             K::ResultMap,
-            // Bytes (15)
+            // Bytes (17)
             K::BytesEmpty,
             K::BytesLength,
             K::BytesIsEmpty,
@@ -92,6 +92,8 @@ mod registry_phase_c_tests {
             K::BytesToHex,
             K::BytesFromBase64,
             K::BytesToBase64,
+            K::BytesFromBase32,
+            K::BytesToBase32,
             K::BytesFromList,
             K::BytesToList,
             K::BytesGet,
@@ -2083,14 +2085,17 @@ mod registry_phase_c_tests {
     /// [`StdlibKernel::hof_result_vars`] reads the kernel's `TyShape`; this
     /// oracle re-derives the same set from the scheme [`Builder::resolve_scheme`]
     /// resolves, walking the first `arity` parameters for callbacks whose final
-    /// result is a bare variable. A kernel the oracle finds callbacks in but the
-    /// classifier leaves unobliged must carry a stated exemption: a non-`Pure`
-    /// class, or an applied result that is an opaque boxed wrapper. A classifier
-    /// that drifted from the schemes would tie the obligation to the wrong
-    /// variable, letting the hazard variable escape unchecked.
+    /// result is a bare variable. Every kernel's classified set equals the
+    /// oracle's, whatever its class or result: no kernel is exempt, since every
+    /// runtime slot applies its callback at an exact arity. The duty strength
+    /// is strict exactly for a `Pure` kernel whose applied result is not an
+    /// opaque boxed wrapper. A classifier that drifted from the schemes would
+    /// tie the obligation to the wrong variable, letting the hazard variable
+    /// escape unchecked.
     #[test]
     fn hof_result_vars_match_scheme_shapes() {
-        use ipe_kernels::{KernelClass, TyShape, applied_result};
+        use ipe_intern::Symbol;
+        use ipe_kernels::{BuiltinTag, HofResultDuty, KernelClass, TyShape, applied_result};
         use std::collections::BTreeSet;
 
         fn arrow_final(mut t: &Ty) -> &Ty {
@@ -2099,32 +2104,34 @@ mod registry_phase_c_tests {
             }
             t
         }
-        fn collect(t: &Ty, found: &mut BTreeSet<u32>) {
+        // An opaque boxed wrapper's argument is its payload, not a callback.
+        fn collect(t: &Ty, wrappers: &[Symbol], found: &mut BTreeSet<u32>) {
             match t {
                 Ty::Fun(..) => {
                     if let Ty::Var(v) = arrow_final(t) {
                         found.insert(*v);
                     }
                 }
+                Ty::Con { name, .. } if wrappers.contains(name) => {}
                 Ty::Con { args, .. } | Ty::Tuple(args) => {
                     for a in args {
-                        collect(a, found);
+                        collect(a, wrappers, found);
                     }
                 }
                 Ty::Record(fields, _) => {
                     for f in fields.values() {
-                        collect(f, found);
+                        collect(f, wrappers, found);
                     }
                 }
                 Ty::Var(_) | Ty::Wildcard | Ty::Unit => {}
             }
         }
-        fn oracle(scheme: &Ty, arity: u8) -> BTreeSet<u32> {
+        fn oracle(scheme: &Ty, arity: u8, wrappers: &[Symbol]) -> BTreeSet<u32> {
             let mut found = BTreeSet::new();
             let mut cur = scheme;
             for _ in 0..arity {
                 let Ty::Fun(param, rest) = cur else { break };
-                collect(param, &mut found);
+                collect(param, wrappers, &mut found);
                 cur = rest;
             }
             found
@@ -2132,6 +2139,13 @@ mod registry_phase_c_tests {
 
         let mut interner = Interner::new();
         let builtins = make_builder(&mut interner);
+        let wrappers = [
+            BuiltinTag::Task,
+            BuiltinTag::Cmd,
+            BuiltinTag::Sub,
+            BuiltinTag::Decoder,
+        ]
+        .map(|tag| builtins.builtin_symbol(tag));
         let mut uf = UnionFind::<Content>::new();
         let builder = Builder::for_scheme_table(&mut uf, &interner, builtins);
 
@@ -2146,34 +2160,33 @@ mod registry_phase_c_tests {
                 continue;
             };
             let decl = k.decl();
-            let derived = oracle(&scheme, decl.arity);
-            if classified == derived {
-                continue;
-            }
-            assert!(
-                classified.is_empty(),
-                "{k:?}: classifier {classified:?} disagrees with the scheme's \
-                 callback results {derived:?}",
+            let derived = oracle(&scheme, decl.arity, &wrappers);
+            assert_eq!(
+                classified, derived,
+                "{k:?}: classifier disagrees with the scheme's callback results",
             );
             let boxed = matches!(
                 applied_result(shape, decl.arity),
                 Some(TyShape::Con(tag, _)) if tag.is_opaque_boxed_wrapper()
             );
-            let pure = matches!(decl.class, KernelClass::Pure);
-            assert!(
-                boxed || !pure,
-                "{k:?}: callbacks return {derived:?} but carry no \
-                 hof_kernel_result obligation and no stated exemption",
+            let strict = matches!(decl.class, KernelClass::Pure) && !boxed;
+            assert_eq!(
+                k.hof_result_duty() == HofResultDuty::Strict,
+                strict,
+                "{k:?}: duty strength disagrees with its class and applied result",
             );
         }
     }
 
-    /// Obliged kernels sit at their callback's final-result variable; exempt ones stay empty.
+    /// Obliged kernels sit at their callback's final-result variable at the derived strength.
     ///
-    /// Pins the `Maybe`/`Result` family and the collection HOFs, and the
-    /// boxed-wrapper and handler-class exemptions.
+    /// Pins the `Maybe`/`Result` family and the collection HOFs as strict, the
+    /// boxed-wrapper and handler-class kernels as concrete-obliged, and a
+    /// structured callback result as unobliged.
     #[test]
     fn hof_result_vars_pins_and_exemptions() {
+        use ipe_kernels::HofResultDuty;
+
         let mut interner = Interner::new();
         let builtins = make_builder(&mut interner);
         let mut uf = UnionFind::<Content>::new();
@@ -2205,20 +2218,41 @@ mod registry_phase_c_tests {
             );
             let got: Vec<u8> = k.hof_result_vars().vars().collect();
             assert_eq!(got, want, "{k:?}: callback-result obligation moved");
+            assert_eq!(k.hof_result_duty(), HofResultDuty::Strict, "{k:?}");
         }
 
-        // Exemptions: boxed wrappers defer their callbacks; handler classes
-        // and structured callback results carry no bare result variable.
+        // The concrete-obliged set, computed from the registry: every kernel
+        // whose callback results are obliged at the concrete strength.
+        let concrete: Vec<StdlibKernel> = StdlibKernel::ALL
+            .iter()
+            .copied()
+            .filter(|k| {
+                !k.hof_result_vars().is_empty() && k.hof_result_duty() == HofResultDuty::Concrete
+            })
+            .collect();
         for k in [
             StdlibKernel::TaskMap,
             StdlibKernel::CmdMap,
             StdlibKernel::SubMap,
             StdlibKernel::JsonDecMap,
             StdlibKernel::JsonDecMap2,
+            StdlibKernel::ConfigMap3,
+            StdlibKernel::DbDecMap3,
             StdlibKernel::UiOnInput,
-            StdlibKernel::MaybeAndThen,
         ] {
-            assert!(k.hof_result_vars().is_empty(), "{k:?} must stay exempt");
+            assert!(
+                concrete.contains(&k),
+                "{k:?} must be obliged at the concrete strength",
+            );
+        }
+        // A structured callback result (`a -> Maybe b`) carries no bare result variable.
+        assert!(StdlibKernel::MaybeAndThen.hof_result_vars().is_empty());
+        // A pipeline's `Decoder (a -> b)` is the chain payload, not a callback.
+        for k in [StdlibKernel::JsonDecPRequired, StdlibKernel::DbDecRequired] {
+            assert!(
+                k.hof_result_vars().is_empty(),
+                "{k:?}: a payload is no callback"
+            );
         }
     }
 

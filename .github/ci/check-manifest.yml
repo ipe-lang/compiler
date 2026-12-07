@@ -660,6 +660,20 @@ checks:
       has no bypass actor; a token that cannot see `bypass_actors` fails the
       read instead of passing it.
 
+  # ── Cache budget — nightly-gate ────────────────────────────────────────────
+  - context: cache-budget
+    disposition: nightly-gate
+    producer: ci.yml
+    guards: >-
+      Efficiency — the repository's Actions cache store stays under its 10 GB
+      cap with one env_hash per rust-cache key family (each step's
+      `prefix-key` names its composition), so a cache hit is reproducible and
+      never evicted by our own unbudgeted growth. Only `main` saves, so a
+      pull request or merge-queue run judges the committed `prefix-key`
+      wiring alone and every other run the live store, where an entry no
+      current step can restore is not footprint (static.yml `cache-prune`
+      deletes it), so a re-key never counts twice.
+
   # ── Cross-platform jail proofs — nightly-gate (Security §1) ───────────────
   # The post-merge jail proofs (the linux-x64 Tier-2 proof is a tests-phase job
   # `e2e-all` aggregates). macOS/Windows/FreeBSD Tier-2 jails need real-OS substrate a
