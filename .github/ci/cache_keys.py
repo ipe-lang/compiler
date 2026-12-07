@@ -278,9 +278,10 @@ class KeyTemplate:
         """Up to `cap` distinct ways the tree's values make `restore_prefixes[prefix_index]` open `key`."""
         return _match(self.restore_prefixes[prefix_index], key, cap, widened=False, anchored=False)
 
-    def claim_widened_prefix_parses(self, prefix_index: int, key: str, *, cap: int = 2) -> list[Binding]:
-        """`prefix_parses` with the token-class claim removed, as `claim_widened_parses`."""
-        return _match(self.restore_prefixes[prefix_index], key, cap, widened=True, anchored=False)
+    def prefix_opens_past_claim(self, prefix_index: int, key: str) -> bool:
+        """Whether `restore_prefixes[prefix_index]` opens `key` with some
+        step-output value outside its token class, whatever else opens it."""
+        return _opens_past_claim(self.restore_prefixes[prefix_index], key)
 
     def key_prefix_parses(self, key: str, *, cap: int = 2) -> list[Binding]:
         """Up to `cap` distinct ways the tree's values make this `key` itself
@@ -290,9 +291,9 @@ class KeyTemplate:
         generation's, never a strict prefix of another's."""
         return _match(self.segments, key, cap, widened=False, anchored=False, maximal_tail=True)
 
-    def claim_widened_key_prefix_parses(self, key: str, *, cap: int = 2) -> list[Binding]:
-        """`key_prefix_parses` with the token-class claim removed."""
-        return _match(self.segments, key, cap, widened=True, anchored=False)
+    def key_opens_past_claim(self, key: str) -> bool:
+        """`prefix_opens_past_claim` for this `key` itself."""
+        return _opens_past_claim(self.segments, key)
 
     def _parses(self, key: str, cap: int, widened: bool) -> list[Binding]:
         return _match(self.segments, key, cap, widened=widened, anchored=True)
@@ -314,6 +315,33 @@ def _ends(hole: Hole, key: str, off: int, widened: bool, maximal: bool = False) 
     if m is None:
         return []
     return [m.end()] if maximal else list(range(off + 1, m.end() + 1))
+
+
+def _opens_past_claim(segs: tuple[Segment, ...], key: str) -> bool:
+    """Whether `segs` render a prefix of `key` with at least one step-output
+    hole bound outside `OPAQUE_TOKEN`: a restore the token-class claim alone
+    keeps from opening `key`, even where an in-class binding opens it too."""
+    memo: dict[tuple[int, int, bool], bool] = {}
+
+    def reach(i: int, off: int, past: bool) -> bool:
+        if i == len(segs):
+            return past
+        if (i, off, past) in memo:
+            return memo[(i, off, past)]
+        seg = segs[i]
+        hit = False
+        if isinstance(seg, Lit):
+            hit = key.startswith(seg.text, off) and reach(i + 1, off + len(seg.text), past)
+        elif seg.kind is HoleKind.OPAQUE:
+            m = OPAQUE_TOKEN.match(key, off)
+            in_class_end = off if m is None else m.end()
+            hit = any(reach(i + 1, end, past or end > in_class_end) for end in range(off + 1, len(key) + 1))
+        else:
+            hit = any(reach(i + 1, end, past) for end in _ends(seg, key, off, widened=False))
+        memo[(i, off, past)] = hit
+        return hit
+
+    return reach(0, 0, False)
 
 
 def _match(

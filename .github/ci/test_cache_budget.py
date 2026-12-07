@@ -977,6 +977,17 @@ class TestDeclaredLiveness(unittest.TestCase):
         self.assertEqual(cache_budget.classify([older, newer], declared), {1: OLDER_GENERATION, 2: cache_budget.Live()})
         self.assertEqual(unreachable([older, newer], declared), [1])
 
+    def test_an_in_class_opening_does_not_hide_one_past_the_token_class(self) -> None:
+        # `v` = `a` opens `tool-a-x` only within the token class; `v` = `a-x-b`
+        # (outside it) makes `key` open the entry too, so the claim decides it.
+        run = {"id": "s", "run": "echo v=x >> \"$GITHUB_OUTPUT\""}
+        declared = cache_budget.declared_families(*cache_tree(run, restore("tool-${{ steps.s.outputs.v }}-x")))
+        past = entry(1, "tool-a-x-b-x-more", "2026-12-05T00:00:00Z")
+        newer = entry(2, "tool-a-x-zzz", "2026-12-06T00:00:00Z")
+        self.assertIsInstance(verdict([past, newer], declared, 1), cache_budget.Undecided)
+        self.assertEqual(verdict([past, newer], declared, 2), cache_budget.Live())
+        self.assertEqual(unreachable([past, newer], declared), [])
+
     def test_a_composite_input_counts_every_caller_spelling(self) -> None:
         # `./.github/actions/a/` runs `a`, and `with: {V: ...}` sets input `v`:
         # the value it passes is in the hole's domain, so its entry is live.

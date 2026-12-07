@@ -432,8 +432,8 @@ def _restore_prefix_pass(
     or else the newest one opening with it — whatever saved it. Each such
     entry is `Live`, so no reachable entry stays `Unreachable`. An entry is
     in the group of every text a line can render to that opens it; one a
-    line opens `MAX_PREFIX_PARSES` ways or more, or only past its token-class
-    claim, is `Undecided`. A rendered `key` some entry equals is an exact hit,
+    line opens `MAX_PREFIX_PARSES` ways or more, or with a step output past its
+    token-class claim (even beside an in-class opening), is `Undecided`. A rendered `key` some entry equals is an exact hit,
     which the template rules above already judged."""
     key_groups: dict[str, list[Entry]] = {}
     restore_groups: dict[str, list[Entry]] = {}
@@ -453,7 +453,7 @@ def _restore_prefix_pass(
                 (
                     "its key",
                     t.key_prefix_parses(e.key, cap=MAX_PREFIX_PARSES),
-                    lambda t=t, k=e.key: bool(t.claim_widened_key_prefix_parses(k, cap=1)),
+                    lambda t=t, k=e.key: t.key_opens_past_claim(k),
                     t.segments,
                     by_key,
                 )
@@ -462,19 +462,19 @@ def _restore_prefix_pass(
                 lines.append((
                     f"restore key {j}",
                     t.prefix_parses(j, e.key, cap=MAX_PREFIX_PARSES),
-                    lambda t=t, j=j, k=e.key: bool(t.claim_widened_prefix_parses(j, k, cap=1)),
+                    lambda t=t, j=j, k=e.key: t.prefix_opens_past_claim(j, k),
                     segs,
                     by_restore,
                 ))
-            for name, bindings, widened, segs, opened in lines:
+            for name, bindings, past_claim, segs, opened in lines:
                 if len(bindings) >= MAX_PREFIX_PARSES:
                     undecided(e, f"{name} of {t.text!r} opens it {MAX_PREFIX_PARSES} ways or more")
-                elif bindings:
-                    opened.update(cache_keys.render(segs, b) for b in bindings)
-                elif not isinstance(verdicts[e.id], Live) and widened():
+                    continue
+                opened.update(cache_keys.render(segs, b) for b in bindings)
+                if isinstance(verdicts[e.id], Unreachable) and past_claim():
                     undecided(
                         e,
-                        f"{name} of {t.text!r} opens it only with a step output outside its token class "
+                        f"{name} of {t.text!r} opens it with a step output outside its token class "
                         f"{cache_keys.OPAQUE_TOKEN.pattern}",
                     )
         for text in by_key:
