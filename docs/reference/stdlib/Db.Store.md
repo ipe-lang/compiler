@@ -2179,7 +2179,7 @@ Store.join books .authorId authors .id
 ## `add`
 
 ```ipe
-add : a -> a -> a
+add : number -> number -> number
 ```
 
 `add left right` — inside a `Store.select` projection lambda, emits
@@ -2204,7 +2204,7 @@ Store.join lineItems .orderId orders .id
 ## `sub`
 
 ```ipe
-sub : a -> a -> a
+sub : number -> number -> number
 ```
 
 `sub left right` — subtraction counterpart to `add`: emits `(a - b) AS pN`.
@@ -2214,7 +2214,7 @@ and lowering-time computed-operand rejection (IPE-L0149) apply.
 ## `mul`
 
 ```ipe
-mul : a -> a -> a
+mul : number -> number -> number
 ```
 
 `mul left right` — multiplication counterpart to `add`: emits

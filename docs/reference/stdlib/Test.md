@@ -35,13 +35,13 @@ fail : String -> TestResult
 ## `equal`
 
 ```ipe
-equal : a -> a -> TestResult
+equal : equatable -> equatable -> TestResult
 ```
 
 ## `notEqual`
 
 ```ipe
-notEqual : a -> a -> TestResult
+notEqual : equatable -> equatable -> TestResult
 ```
 
 ## `ok`

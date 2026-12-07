@@ -94,7 +94,7 @@ snd ( "hello", True ) --> True
 ## `clamp`
 
 ```ipe
-clamp : a -> a -> a -> a
+clamp : comparable -> comparable -> comparable -> comparable
 ```
 
 `clamp lo hi x` — constrain `x` to the range `[lo, hi]`.
@@ -132,7 +132,7 @@ modBy 5 0 --> 0
 ## `negate`
 
 ```ipe
-negate : a -> a
+negate : number -> number
 ```
 
 `negate x` — arithmetic negation.
@@ -152,7 +152,7 @@ ends in a typed `InvalidInput` error.
 ## `abs`
 
 ```ipe
-abs : a -> a
+abs : number -> number
 ```
 
 `abs x` — absolute value.
@@ -209,7 +209,7 @@ toFloat 9007199254740993 == 9007199254740992.0 --> True
 ## `min`
 
 ```ipe
-min : a -> a -> a
+min : comparable -> comparable -> comparable
 ```
 
 `min a b` — the smaller of two comparable values.
@@ -227,7 +227,7 @@ min "apple" "banana" --> "apple"
 ## `max`
 
 ```ipe
-max : a -> a -> a
+max : comparable -> comparable -> comparable
 ```
 
 `max a b` — the larger of two comparable values.
@@ -245,7 +245,7 @@ max "apple" "banana" --> "banana"
 ## `compare`
 
 ```ipe
-compare : a -> a -> Order
+compare : comparable -> comparable -> Order
 ```
 
 `compare a b` — the `Order` relation between two comparable values.
