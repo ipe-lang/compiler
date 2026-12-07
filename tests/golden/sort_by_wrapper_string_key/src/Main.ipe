@@ -1,9 +1,10 @@
 module Main exposing (main)
 
 -- `byKey` forwards to `List.sortBy` over a generic key `b`. An ordering generic
--- is emitted with a `Copy` bound, which `String` does not meet, so a `String`
--- key through the wrapper is rejected at type-check (IPE-T0014). The direct
--- `List.sortBy` call with a `String` key is accepted.
+-- is emitted `PartialOrd + Clone`, never `Copy`, so a `String` key through the
+-- wrapper is accepted exactly as the direct `List.sortBy` call accepts it.
+--
+-- Output: the names in key order.
 
 import Ipe.Io as Io
 import Ipe.List
@@ -25,8 +26,4 @@ people =
 
 
 main =
-    let
-        _unused =
-            byKey (\p -> p.name) people
-    in
-    Io.println (String.fromInt 0)
+    Io.println (String.join " " (List.map (\p -> p.name) (byKey (\p -> p.name) people)))

@@ -1,47 +1,22 @@
 //! Typed tables for super-type prim-set membership.
 //!
 //! Each primitive obligation (Number, Ord, `ComparableKey`, `SqlParam`, Append,
-//! Interpolable) is
-//! declared once here. Call sites in `unify`, `lib` (emitted-bound gate), and
-//! `lib` (concrete-pin gate) all read from this table via [`prim_satisfies`]
-//! instead of restating the literal `matches!` arms independently.
+//! Interpolable) is declared once here. The unifier's head pin and the
+//! resolved-type gate (`super_bounds_satisfied`, shared by a concrete pin and a
+//! generic's use) read these tables through the `prim_satisfies_*` predicates
+//! instead of restating the literal `matches!` arms.
 //!
-//! The one sanctioned axis of variation — ordering over `String` — is encoded
-//! as a [`BoundSite`] parameter: at an *emitted-generic* site `String` is
-//! excluded from Ord (the Rust backend requires `Copy` for ordering generics);
-//! at a *concrete-pin* site `String` is included (direct comparison borrows).
-
-/// Which call-site context is checking the bound.
-///
-/// The only obligation that varies between sites is `Ord` over `String`:
-/// the generic-emission gate excludes `String` (Rust `Copy` restriction),
-/// while the concrete-pin gate includes it (borrow-based direct comparison).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum BoundSite {
-    /// A generic type-parameter emission (the `emitted_bound_satisfied` gate).
-    EmittedGeneric,
-    /// A concrete type pinned directly (the `concrete_super_ok` and
-    /// `super_concrete_ok` head-pin gates).
-    ConcretePin,
-}
+//! No obligation varies by site: an emitted ordering generic is
+//! `PartialOrd + Clone` (no `Copy`), so every `comparable` type it admits at a
+//! concrete pin it also admits through a type variable.
 
 /// Prim names that satisfy the `number` super-type (`+`, `-`, `*`) — exactly
 /// [`ipe_diagnostics::NUMBER_TYPES`], the table the help line names.
 pub const NUMBER: &[&str] = &ipe_diagnostics::NUMBER_TYPES;
 
-/// Prim names that satisfy `ord` at an **emitted-generic** site.
-///
-/// `String` is excluded: Rust ordering generics require `Copy`, which `String`
-/// does not implement. A direct `"a" > "b"` (concrete-pin) borrows, so
-/// `String` is admitted there via [`ORD_BORROW`].
-pub const ORD_COPY: &[&str] = &ipe_diagnostics::GENERIC_ORDERED_TYPES;
-
-/// Prim names that satisfy `ord` at a **concrete-pin** site.
-///
-/// `String` is included: direct comparison borrows operands and needs no
-/// `Copy`. Differs from [`ORD_COPY`] only in the `String` slot. Exactly
+/// Prim names that satisfy `ord` (`< > <= >=`, sorting) — exactly
 /// [`ipe_diagnostics::COMPARABLE_TYPES`], the table the help line names.
-pub const ORD_BORROW: &[&str] = &ipe_diagnostics::COMPARABLE_TYPES;
+pub const ORD: &[&str] = &ipe_diagnostics::COMPARABLE_TYPES;
 
 /// Prim names that satisfy the `comparable` key constraint (`Set` element /
 /// `Dict` key at the Ipê type level).
@@ -80,12 +55,8 @@ pub fn prim_satisfies_number(prim: Option<&str>) -> bool {
 
 #[must_use]
 #[inline]
-pub fn prim_satisfies_ord(prim: Option<&str>, site: BoundSite) -> bool {
-    let table = match site {
-        BoundSite::EmittedGeneric => ORD_COPY,
-        BoundSite::ConcretePin => ORD_BORROW,
-    };
-    prim.is_some_and(|p| table.contains(&p))
+pub fn prim_satisfies_ord(prim: Option<&str>) -> bool {
+    prim.is_some_and(|p| ORD.contains(&p))
 }
 
 #[must_use]
@@ -132,25 +103,16 @@ mod tests {
         }
         assert!(!prim_satisfies_number(None));
 
-        // ORD: EmittedGeneric (Copy-restricted — no String)
+        // ORD
         for p in ALL_PRIMS {
-            let expected = ORD_COPY.contains(p);
+            let expected = ORD.contains(p);
             assert_eq!(
-                prim_satisfies_ord(Some(p), BoundSite::EmittedGeneric),
+                prim_satisfies_ord(Some(p)),
                 expected,
-                "ORD_COPY mismatch for {p}"
+                "ORD mismatch for {p}"
             );
         }
-
-        // ORD: ConcretePin (borrow — String ok)
-        for p in ALL_PRIMS {
-            let expected = ORD_BORROW.contains(p);
-            assert_eq!(
-                prim_satisfies_ord(Some(p), BoundSite::ConcretePin),
-                expected,
-                "ORD_BORROW mismatch for {p}"
-            );
-        }
+        assert!(!prim_satisfies_ord(None));
 
         // COMPARABLE_KEY
         for p in ALL_PRIMS {
@@ -209,16 +171,16 @@ mod tests {
         }
     }
 
-    /// The one sanctioned divergence: ORD over "String" differs by site.
+    /// The ordering set is exactly the `comparable` scalars: `String` is in it
+    /// (an ordering generic is `PartialOrd + Clone`, never `Copy`), and `Unit`
+    /// and `SqlValue` are not.
     #[test]
-    fn ord_string_diverges_by_site() {
-        assert!(
-            !prim_satisfies_ord(Some("String"), BoundSite::EmittedGeneric),
-            "String must NOT satisfy ORD at EmittedGeneric (Copy required)"
-        );
-        assert!(
-            prim_satisfies_ord(Some("String"), BoundSite::ConcretePin),
-            "String MUST satisfy ORD at ConcretePin (borrow ok)"
-        );
+    fn ord_is_exactly_the_comparable_scalars() {
+        for p in ["Int", "Float", "Char", "String", "Bool"] {
+            assert!(prim_satisfies_ord(Some(p)), "{p} must order");
+        }
+        for p in ["Unit", "SqlValue", "List", "Maybe"] {
+            assert!(!prim_satisfies_ord(Some(p)), "{p} must not order");
+        }
     }
 }

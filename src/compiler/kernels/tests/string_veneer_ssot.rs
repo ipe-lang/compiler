@@ -96,6 +96,9 @@ fn string_veneer_annotation_matches_kernel_scheme_shape() {
             }
         };
 
+        if let Some(mismatch) = conv.element_class_mismatch(kernel) {
+            failures.push(format!("{fn_name}: {mismatch}"));
+        }
         if from_annotation != from_shape {
             failures.push(format!(
                 "{fn_name}: annotation {from_annotation:?} ≠ scheme_shape {from_shape:?}"

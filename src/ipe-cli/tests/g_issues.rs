@@ -19,6 +19,8 @@ mod golden_alpha_equivalent_record_templates_seal;
 mod golden_any_return_slot_pin_seal;
 #[path = "g_issues/golden_closure_capture_update_base_seal.rs"]
 mod golden_closure_capture_update_base_seal;
+#[path = "g_issues/golden_comparable_string_generic_seal.rs"]
+mod golden_comparable_string_generic_seal;
 #[path = "g_issues/golden_cross_module_chained_msg_slot_seal.rs"]
 mod golden_cross_module_chained_msg_slot_seal;
 #[path = "g_issues/golden_declared_any_param_seal.rs"]

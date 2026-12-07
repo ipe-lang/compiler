@@ -40,4 +40,11 @@ ignore = [
     # runtime's calendar and clock (Ipe.Time, Log, Db, Web). Accepted and
     # tracked in deny.toml.
     "RUSTSEC-2026-0543",
+    # RUSTSEC-2024-0429 — glib 0.18 unsound `VariantStrIter` (`webview` on
+    # Linux, gtk3 line, fixed only in gtk4's glib >= 0.20). Accepted and
+    # tracked in deny.toml.
+    "RUSTSEC-2024-0429",
+    # RUSTSEC-2024-0370 — proc-macro-error unmaintained (build-time only,
+    # glib-macros / gtk3-macros). Accepted and tracked in deny.toml.
+    "RUSTSEC-2024-0370",
 ]

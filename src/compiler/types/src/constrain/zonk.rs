@@ -1418,6 +1418,7 @@ impl<'a> Builder<'a> {
             signature_wildcards: Vec::new(),
             typed_wildcards: Vec::new(),
             wildcard_log: None,
+            annotated_use: None,
             pending_instantiations: Vec::new(),
             // Empty: this minimal builder reads the scheme table directly; an
             // empty cache is an all-miss cache, so `resolve_scheme` still

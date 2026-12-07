@@ -2088,15 +2088,14 @@ mod registry_phase_c_tests {
     /// resolves, walking the first `arity` parameters for callbacks whose final
     /// result is a bare variable. Every kernel's classified set equals the
     /// oracle's, whatever its class or result: no kernel is exempt, since every
-    /// runtime slot applies its callback at an exact arity. The duty strength
-    /// is strict exactly for a `Pure` kernel whose applied result is not an
-    /// opaque boxed wrapper. A classifier that drifted from the schemes would
+    /// runtime slot applies its callback at an exact arity. A classifier that
+    /// drifted from the schemes would
     /// tie the obligation to the wrong variable, letting the hazard variable
     /// escape unchecked.
     #[test]
     fn hof_result_vars_match_scheme_shapes() {
         use ipe_intern::Symbol;
-        use ipe_kernels::{BuiltinTag, HofResultDuty, KernelClass, TyShape, applied_result};
+        use ipe_kernels::BuiltinTag;
         use std::collections::BTreeSet;
 
         fn arrow_final(mut t: &Ty) -> &Ty {
@@ -2152,10 +2151,10 @@ mod registry_phase_c_tests {
 
         for &k in StdlibKernel::ALL {
             let classified: BTreeSet<u32> = k.hof_result_vars().vars().map(u32::from).collect();
-            let Some(shape) = k.scheme_shape() else {
+            if k.scheme_shape().is_none() {
                 assert!(classified.is_empty(), "{k:?}: unschemed yet obliged");
                 continue;
-            };
+            }
             // An unresolvable kernel fails closed at every reference.
             let Some(scheme) = builder.resolve_scheme(k.def().scheme) else {
                 continue;
@@ -2166,28 +2165,16 @@ mod registry_phase_c_tests {
                 classified, derived,
                 "{k:?}: classifier disagrees with the scheme's callback results",
             );
-            let boxed = matches!(
-                applied_result(shape, decl.arity),
-                Some(TyShape::Con(tag, _)) if tag.is_opaque_boxed_wrapper()
-            );
-            let strict = matches!(decl.class, KernelClass::Pure) && !boxed;
-            assert_eq!(
-                k.hof_result_duty() == HofResultDuty::Strict,
-                strict,
-                "{k:?}: duty strength disagrees with its class and applied result",
-            );
         }
     }
 
-    /// Obliged kernels sit at their callback's final-result variable at the derived strength.
+    /// Obliged kernels sit at their callback's final-result variable, one duty for every class.
     ///
-    /// Pins the `Maybe`/`Result` family and the collection HOFs as strict, the
-    /// boxed-wrapper and handler-class kernels as concrete-obliged, and a
+    /// Pins the `Maybe`/`Result` family and the collection HOFs, the
+    /// boxed-wrapper and handler-class kernels as obliged alike, and a
     /// structured callback result as unobliged.
     #[test]
     fn hof_result_vars_pins_and_exemptions() {
-        use ipe_kernels::HofResultDuty;
-
         let mut interner = Interner::new();
         let builtins = make_builder(&mut interner);
         let mut uf = UnionFind::<Content>::new();
@@ -2219,18 +2206,8 @@ mod registry_phase_c_tests {
             );
             let got: Vec<u8> = k.hof_result_vars().vars().collect();
             assert_eq!(got, want, "{k:?}: callback-result obligation moved");
-            assert_eq!(k.hof_result_duty(), HofResultDuty::Strict, "{k:?}");
         }
 
-        // The concrete-obliged set, computed from the registry: every kernel
-        // whose callback results are obliged at the concrete strength.
-        let concrete: Vec<StdlibKernel> = StdlibKernel::ALL
-            .iter()
-            .copied()
-            .filter(|k| {
-                !k.hof_result_vars().is_empty() && k.hof_result_duty() == HofResultDuty::Concrete
-            })
-            .collect();
         for k in [
             StdlibKernel::TaskMap,
             StdlibKernel::CmdMap,
@@ -2242,8 +2219,8 @@ mod registry_phase_c_tests {
             StdlibKernel::UiOnInput,
         ] {
             assert!(
-                concrete.contains(&k),
-                "{k:?} must be obliged at the concrete strength",
+                !k.hof_result_vars().is_empty(),
+                "{k:?} must owe the callback duty",
             );
         }
         // A structured callback result (`a -> Maybe b`) carries no bare result variable.
@@ -3284,5 +3261,447 @@ mod scheme_home_and_field_text_tests {
             };
             assert_eq!(minted, expected, "{tag:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod veneer_class_tests {
+    use super::super::{Builder, Builtins, Content, FlatType, UnionFind, VarId};
+    use crate::solve::Constraint;
+    use crate::{TyBounds, VarName};
+    use ipe_diagnostics::{Span, TypeClass};
+    use ipe_intern::Interner;
+    use ipe_kernels::StdlibKernel;
+    use ipe_syntax::{Expr_, TypeAnnotation};
+    use std::collections::BTreeMap;
+
+    /// How deep the walk follows one instantiated kernel type.
+    const WALK_DEPTH: u8 = 16;
+
+    /// The bits that decide a variable's class: arithmetic, ordering, equality and append.
+    fn class_bits(bounds: TyBounds) -> TyBounds {
+        [
+            (bounds.has_add(), TyBounds::add()),
+            (bounds.has_sub(), TyBounds::sub()),
+            (bounds.has_mul(), TyBounds::mul()),
+            (bounds.has_ord(), TyBounds::ord()),
+            (bounds.has_eq(), TyBounds::eq()),
+            (bounds.has_append(), TyBounds::appendable()),
+        ]
+        .into_iter()
+        .filter(|(set, _)| *set)
+        .fold(TyBounds::EMPTY, |owed, (_, bit)| owed.union(bit))
+    }
+
+    /// The bounds `var` carries when it is a super-typed variable.
+    fn super_bounds(uf: &mut UnionFind<Content>, var: VarId) -> TyBounds {
+        match uf.content(var) {
+            Ok(Content::Super { bounds, .. }) => bounds,
+            _ => TyBounds::EMPTY,
+        }
+    }
+
+    /// The class bits `var` owes: its own super bounds and those of every super it is tied to.
+    fn owed(uf: &mut UnionFind<Content>, ties: &[Constraint], var: VarId) -> TyBounds {
+        let Ok(root) = uf.find(var) else {
+            return TyBounds::EMPTY;
+        };
+        let mut owed = super_bounds(uf, root);
+        for tie in ties {
+            let (Ok(lhs), Ok(rhs)) = (uf.find(tie.lhs), uf.find(tie.rhs)) else {
+                continue;
+            };
+            if lhs == root {
+                owed = owed.union(super_bounds(uf, rhs));
+            }
+            if rhs == root {
+                owed = owed.union(super_bounds(uf, lhs));
+            }
+        }
+        class_bits(owed)
+    }
+
+    /// The class bits owed anywhere under `var`.
+    fn subtree_owed(
+        uf: &mut UnionFind<Content>,
+        ties: &[Constraint],
+        var: VarId,
+        depth: u8,
+    ) -> TyBounds {
+        let here = owed(uf, ties, var);
+        let Some(next) = depth.checked_sub(1) else {
+            return here;
+        };
+        let children: Vec<VarId> = match uf.content(var) {
+            Ok(Content::Structure(FlatType::Fun(arg, res))) => vec![arg, res],
+            Ok(Content::Structure(FlatType::Con { args, .. } | FlatType::Tuple(args))) => args,
+            Ok(Content::Structure(FlatType::Record(fields, ext))) => {
+                fields.into_values().chain([ext]).collect()
+            }
+            _ => Vec::new(),
+        };
+        children.into_iter().fold(here, |acc, child| {
+            acc.union(subtree_owed(uf, ties, child, next))
+        })
+    }
+
+    /// One veneer annotation walked alongside the kernel reference it stands for.
+    struct Walk<'w> {
+        uf: &'w mut UnionFind<Content>,
+        ties: &'w [Constraint],
+        interner: &'w Interner,
+        /// Annotation variable spelling → the class bits its positions owe.
+        owed: BTreeMap<String, TyBounds>,
+        /// Class bits owed under a position the annotation cannot name.
+        hidden: TyBounds,
+    }
+
+    impl Walk<'_> {
+        fn hide(&mut self, var: VarId) {
+            let found = subtree_owed(self.uf, self.ties, var, WALK_DEPTH);
+            self.hidden = self.hidden.union(found);
+        }
+
+        fn walk(&mut self, var: VarId, ann: &TypeAnnotation, depth: u8) {
+            let Some(next) = depth.checked_sub(1) else {
+                self.hide(var);
+                return;
+            };
+            match ann {
+                TypeAnnotation::TVar(sym) => {
+                    let name = self.interner.resolve(*sym).unwrap_or_default().to_owned();
+                    let found = subtree_owed(self.uf, self.ties, var, WALK_DEPTH);
+                    let slot = self.owed.entry(name).or_insert(TyBounds::EMPTY);
+                    *slot = slot.union(found);
+                }
+                TypeAnnotation::TLambda(arg, res) => match self.uf.content(var) {
+                    Ok(Content::Structure(FlatType::Fun(x, y))) => {
+                        self.walk(x, arg, next);
+                        self.walk(y, res, next);
+                    }
+                    _ => self.hide(var),
+                },
+                TypeAnnotation::TType(_, _, args) => match self.uf.content(var) {
+                    Ok(Content::Structure(FlatType::Con { args: items, .. }))
+                        if items.len() == args.len() =>
+                    {
+                        for (item, arg) in items.into_iter().zip(args) {
+                            self.walk(item, arg, next);
+                        }
+                    }
+                    Ok(Content::Structure(_)) => self.hide(var),
+                    // A concrete annotation over a kernel variable is the
+                    // shape tests' concern, not a class declaration.
+                    _ => {}
+                },
+                TypeAnnotation::TTuple(elems) => match self.uf.content(var) {
+                    Ok(Content::Structure(FlatType::Tuple(items)))
+                        if items.len() == elems.len() =>
+                    {
+                        for (item, elem) in items.into_iter().zip(elems) {
+                            self.walk(item, elem, next);
+                        }
+                    }
+                    _ => self.hide(var),
+                },
+                TypeAnnotation::TUnit => {}
+                TypeAnnotation::TRecord(_) | TypeAnnotation::TRecordOpen(..) => self.hide(var),
+            }
+        }
+    }
+
+    /// Every type-variable spelling in `ann`, row variables included.
+    fn annotation_vars(interner: &Interner, ann: &TypeAnnotation) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut stack = vec![ann];
+        while let Some(node) = stack.pop() {
+            match node {
+                TypeAnnotation::TVar(sym) => {
+                    names.push(interner.resolve(*sym).unwrap_or_default().to_owned());
+                }
+                TypeAnnotation::TLambda(arg, res) => stack.extend([arg.as_ref(), res.as_ref()]),
+                TypeAnnotation::TType(_, _, args) | TypeAnnotation::TTuple(args) => {
+                    stack.extend(args);
+                }
+                TypeAnnotation::TRecord(fields) => stack.extend(fields.iter().map(|(_, t)| t)),
+                TypeAnnotation::TRecordOpen(row, fields) => {
+                    names.push(interner.resolve(*row).unwrap_or_default().to_owned());
+                    stack.extend(fields.iter().map(|(_, t)| t));
+                }
+                TypeAnnotation::TUnit => {}
+            }
+        }
+        names
+    }
+
+    /// What is wrong with the `site` stub of the known-unbacked `kernel`.
+    ///
+    /// An unbacked kernel has no scheme, so it owes no class: every reference
+    /// to it must stay refused until it is backed, and its annotation `ann`
+    /// must declare no class.
+    fn unbacked_failures(
+        builder: &mut Builder<'_>,
+        site: &str,
+        (kernel, dummy): (StdlibKernel, ipe_intern::Symbol),
+        ann: &TypeAnnotation,
+    ) -> Vec<String> {
+        let mut failures = Vec::new();
+        let constrained = builder.constrain_var_kernel(Some(kernel), dummy, dummy, Span::DUMMY);
+        builder.constraints.clear();
+        if constrained.is_ok() {
+            failures.push(format!(
+                "{site}: {kernel:?} is unbacked and must stay refused"
+            ));
+        }
+        for name in annotation_vars(builder.interner, ann) {
+            if let Some(class) = VarName::of_spelling(&name).class() {
+                failures.push(format!(
+                    "{site}: `{name}` declares {class:?}, but the unbacked {kernel:?} \
+                     owes no class"
+                ));
+            }
+        }
+        failures
+    }
+
+    /// The kernel a `name = Kernel.kernel "Module_fn"` stub aliases.
+    fn aliased_kernel(body: &Expr_) -> Option<StdlibKernel> {
+        let Expr_::Call(_, args) = body else {
+            return None;
+        };
+        let [arg] = args.as_slice() else {
+            return None;
+        };
+        let Expr_::Str(raw) = &arg.value else {
+            return None;
+        };
+        let (module, function) = raw.split_once('_')?;
+        StdlibKernel::ALL
+            .iter()
+            .copied()
+            .find(|k| k.decl().qualifier == module && k.decl().name == function)
+    }
+
+    /// Every parsable stdlib module with its dotted name.
+    ///
+    /// A module holding kernel stubs that does not parse is a failure, never
+    /// a skip.
+    fn parse_stdlib_modules(
+        interner: &mut Interner,
+        failures: &mut Vec<String>,
+    ) -> Vec<(&'static str, ipe_syntax::Module)> {
+        let mut parsed = Vec::new();
+        for module in ipe_stdlib::STDLIB {
+            let Some(source) = module.source() else {
+                continue;
+            };
+            match ipe_parse::parse_module(source, interner) {
+                Ok(ast) => parsed.push((module.dotted, ast)),
+                Err(_) if source.contains("Kernel.kernel") => {
+                    failures.push(format!(
+                        "{}: a module holding kernel stubs must parse",
+                        module.dotted
+                    ));
+                }
+                Err(_) => {}
+            }
+        }
+        parsed
+    }
+
+    /// Kernels whose stubs the veneer walk must check with a class, so the
+    /// walk cannot pass vacuously.
+    const CLASSED_KERNELS: [StdlibKernel; 19] = [
+        StdlibKernel::ListSort,
+        StdlibKernel::ListSortBy,
+        StdlibKernel::ListMaximum,
+        StdlibKernel::ListMinimum,
+        StdlibKernel::ListSum,
+        StdlibKernel::ListProduct,
+        StdlibKernel::ListMember,
+        StdlibKernel::ListUnique,
+        StdlibKernel::BasicsCompare,
+        StdlibKernel::BasicsMin,
+        StdlibKernel::BasicsMax,
+        StdlibKernel::BasicsClamp,
+        StdlibKernel::BasicsNegate,
+        StdlibKernel::BasicsAbs,
+        StdlibKernel::MathMin,
+        StdlibKernel::MathMax,
+        StdlibKernel::StoreAdd,
+        StdlibKernel::StoreSub,
+        StdlibKernel::StoreMul,
+    ];
+
+    /// Every kernel stub in the stdlib declares exactly the class its kernel owes.
+    ///
+    /// Each `name = Kernel.kernel "Module_fn"` stub's annotation is walked
+    /// alongside the constrained kernel reference. A variable whose positions
+    /// owe arithmetic, ordering or equality must be spelled for the narrowest
+    /// class covering those bits (`number`, `comparable`, `equatable`), and a
+    /// variable that owes none must stay plain, so a stub can neither hide a
+    /// duty behind a plain name nor declare one its kernel does not impose.
+    /// `Set`, `Dict` and `Cache` keys are out of scope: their key class is its
+    /// own design. The listed kernels must each be checked with a class, so
+    /// the walk cannot pass vacuously; a stub-bearing module that does not
+    /// parse, an unannotated stub, and a kernel that does not constrain are
+    /// each a failure, never a skip.
+    #[test]
+    fn kernel_veneer_declares_the_class_its_kernel_owes() {
+        let mut interner = Interner::new();
+        let builtins = Builtins::new(&mut interner).expect("Builtins::new must not fail in tests");
+        let dummy = interner.intern("_").expect("intern placeholder symbol");
+        let mut failures: Vec<String> = Vec::new();
+        let parsed = parse_stdlib_modules(&mut interner, &mut failures);
+
+        let mut uf = UnionFind::<Content>::new();
+        let mut builder = Builder::for_scheme_table(&mut uf, &interner, builtins);
+        builder.current_home = crate::ModuleHome::new(vec![dummy]);
+
+        let mut classed: Vec<StdlibKernel> = Vec::new();
+        for (dotted, ast) in &parsed {
+            for value in ast.values.iter().map(|loc| &loc.value) {
+                let Some(kernel) = aliased_kernel(&value.body.value) else {
+                    continue;
+                };
+                let stub = interner.resolve(value.name.value).unwrap_or_default();
+                let Some(ann) = &value.type_annotation else {
+                    failures.push(format!(
+                        "{dotted}.{stub}: a {kernel:?} stub must be annotated"
+                    ));
+                    continue;
+                };
+                if Builder::key_obligation_for(kernel).is_some() {
+                    continue;
+                }
+                if StdlibKernel::REMOTE_INTERCEPTED.contains(&kernel) {
+                    let site = format!("{dotted}.{stub}");
+                    let found = unbacked_failures(&mut builder, &site, (kernel, dummy), &ann.value);
+                    failures.extend(found);
+                    continue;
+                }
+                let Ok(reference) =
+                    builder.constrain_var_kernel(Some(kernel), dummy, dummy, Span::DUMMY)
+                else {
+                    failures.push(format!("{dotted}.{stub}: {kernel:?} must constrain"));
+                    continue;
+                };
+                let ties = std::mem::take(&mut builder.constraints);
+                let mut walk = Walk {
+                    uf: &mut *builder.uf,
+                    ties: &ties,
+                    interner: &interner,
+                    owed: BTreeMap::new(),
+                    hidden: TyBounds::EMPTY,
+                };
+                walk.walk(reference, &ann.value, WALK_DEPTH);
+                if !walk.hidden.is_empty() {
+                    failures.push(format!(
+                        "{dotted}.{stub}: {kernel:?} owes {:?} under a position its \
+                         annotation cannot name",
+                        walk.hidden
+                    ));
+                }
+                for (name, owes) in &walk.owed {
+                    let declared = VarName::of_spelling(name).class();
+                    let narrowest = if owes.is_empty() {
+                        None
+                    } else {
+                        owes.narrowest_class()
+                    };
+                    if declared != narrowest {
+                        failures.push(format!(
+                            "{dotted}.{stub}: `{name}` declares {declared:?}, but {kernel:?} \
+                             owes {owes:?} there (narrowest class {narrowest:?})"
+                        ));
+                    }
+                    if narrowest.is_some() && !classed.contains(&kernel) {
+                        classed.push(kernel);
+                    }
+                }
+            }
+        }
+
+        for kernel in CLASSED_KERNELS {
+            if !classed.contains(&kernel) {
+                failures.push(format!(
+                    "{kernel:?} must be checked as a stub owing a class"
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "stdlib stub class / kernel duty divergence:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    /// A stub whose variable is plain while its kernel owes a class is caught.
+    ///
+    /// Pins the walk's refusal: `sort : List a -> List a` over `List.sort`
+    /// owes ordering under `a`, so `a` must be reported, and `comparable`
+    /// must not be.
+    #[test]
+    fn a_plain_name_over_a_classed_kernel_is_caught() {
+        let mut interner = Interner::new();
+        let builtins = Builtins::new(&mut interner).expect("Builtins::new must not fail in tests");
+        let dummy = interner.intern("_").expect("intern placeholder symbol");
+        let plain = ipe_parse::parse_module(
+            "module M exposing (sort)\n\nimport Ipe.Ffi.Kernel as Kernel\n\n\
+             sort : List a -> List a\nsort = Kernel.kernel \"List_sort\"\n",
+            &mut interner,
+        )
+        .expect("the plain stub must parse");
+        let classed = ipe_parse::parse_module(
+            "module M exposing (sort)\n\nimport Ipe.Ffi.Kernel as Kernel\n\n\
+             sort : List comparable -> List comparable\nsort = Kernel.kernel \"List_sort\"\n",
+            &mut interner,
+        )
+        .expect("the classed stub must parse");
+
+        let mut uf = UnionFind::<Content>::new();
+        let mut builder = Builder::for_scheme_table(&mut uf, &interner, builtins);
+        builder.current_home = crate::ModuleHome::new(vec![dummy]);
+
+        let mut verdicts = Vec::new();
+        for ast in [&plain, &classed] {
+            let value = ast.values.first().map(|loc| &loc.value);
+            let ann = value.and_then(|v| v.type_annotation.as_ref());
+            let (Some(value), Some(ann)) = (value, ann) else {
+                verdicts.push(None);
+                continue;
+            };
+            assert_eq!(
+                aliased_kernel(&value.body.value),
+                Some(StdlibKernel::ListSort),
+                "the stub must alias `List.sort`"
+            );
+            let reference = builder
+                .constrain_var_kernel(Some(StdlibKernel::ListSort), dummy, dummy, Span::DUMMY)
+                .expect("`List.sort` must constrain");
+            let ties = std::mem::take(&mut builder.constraints);
+            let mut walk = Walk {
+                uf: &mut *builder.uf,
+                ties: &ties,
+                interner: &interner,
+                owed: BTreeMap::new(),
+                hidden: TyBounds::EMPTY,
+            };
+            walk.walk(reference, &ann.value, WALK_DEPTH);
+            verdicts.push(walk.owed.iter().next().map(|(name, owes)| {
+                (
+                    VarName::of_spelling(name).class() == owes.narrowest_class(),
+                    owes.narrowest_class(),
+                )
+            }));
+        }
+        assert_eq!(
+            verdicts,
+            vec![
+                Some((false, Some(TypeClass::Comparable))),
+                Some((true, Some(TypeClass::Comparable))),
+            ],
+            "a plain `a` over `List.sort` must diverge and `comparable` must match"
+        );
     }
 }

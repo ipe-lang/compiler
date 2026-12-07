@@ -19,6 +19,9 @@ use ipe_ir::{BoundSet, Callee, Expr, FuncId, IrType, KernelFn};
 use ipe_lower::lower;
 use ipe_types::{SolvedTypes, Ty};
 
+#[path = "unsupported/typed_forwarder_generic_slot.rs"]
+mod typed_forwarder_generic_slot;
+
 /// Extract the single lowered function from a one-binding program, or `None` if
 /// the shape is unexpected (the caller asserts on the `Option`).
 fn single_func(res: &DResult<ipe_ir::Program>) -> Option<&ipe_ir::Func> {

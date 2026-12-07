@@ -23,7 +23,7 @@
 //!   instead. Ipê's `Dict`-key / `Set`-element / ordering (`<`/`>`) bounds are
 //!   ALREADY rejected with zero new type-checker code — `Secret` is a bare
 //!   `Ty::Con` outside the 4-5-scalar `comparable`/`Ord` allowlist in
-//!   `ipe_types::concrete_super_ok` / `emitted_bound_satisfied`.
+//!   `ipe_types::super_bounds_satisfied`.
 //! * `Debug` — hand-written, ALWAYS returns the fixed redacted placeholder,
 //!   regardless of the wrapped value.
 //! * `IpeStringify` — a `Redacted` show row, ALWAYS returns the same redacted

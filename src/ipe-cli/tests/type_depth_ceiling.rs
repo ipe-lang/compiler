@@ -843,13 +843,13 @@ fn a_bounded_generic_only_an_erased_parameter_names_is_refused_where_it_is_read(
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
-/// `empties` returns a `Set` of a variable no argument names: its one use
-/// leaves an order-classed variable unresolved.
-const ORDERED_FREE_PIN: &str = "module Main exposing (main)\n\nimport Ipe.Io as Io\nimport Ipe.Set as Set\n\n\nempties : Int -> Set comparable\nempties _ =\n    Set.fromList []\n\n\nmain =\n    Io.println (if Set.size (empties 1) == 0 then \"zero\" else \"other\")\n";
+/// `empties` returns a list of a `comparable` no argument names: its one use
+/// leaves the declared order-classed variable unresolved.
+const ORDERED_FREE_PIN: &str = "module Main exposing (main)\n\nimport Ipe.Io as Io\nimport Ipe.List as List\n\n\nempties : Int -> List comparable\nempties _ =\n    []\n\n\nmain =\n    Io.println (if List.length (empties 1) == 0 then \"zero\" else \"other\")\n";
 
-/// A free variable under an order class (`comparable`, `Ord` for a `Set`
-/// element) never reaches lowering: inference refuses it at the use with
-/// IPE-T0014, so no turbofish cargo refuses (E0277) can be emitted. The
+/// A free variable under an order class (a declared `comparable`, `Ord` in
+/// the emitted Rust) never reaches lowering: inference refuses it at the use
+/// with IPE-T0014, so no turbofish cargo refuses (E0277) can be emitted. The
 /// lowering's own refusal for a bound `JsonVal` lacks is proved by the
 /// `ipe_lower` unit test `a_json_reading_on_an_ordered_parameter_becomes_the_refusal`.
 /// Read in the CI `test-run` job.
@@ -874,6 +874,27 @@ fn a_free_variable_under_an_order_class_is_refused_by_inference_at_its_use() {
     let emitted = rust_sources(&scratch);
     assert!(emitted.is_empty(), "no Rust may be emitted: {emitted:?}");
     let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// A `Set` element owes more than `comparable` declares, so a signature
+/// promising a `Set comparable` is broken by the body that builds one.
+const SET_OF_DECLARED_COMPARABLE: &str = "module Main exposing (main)\n\nimport Ipe.Io as Io\nimport Ipe.Set as Set\n\n\nempties : Int -> Set comparable\nempties _ =\n    Set.fromList []\n\n\nmain =\n    Io.println (if Set.size (empties 1) == 0 then \"zero\" else \"other\")\n";
+
+/// The signature is the contract: a body using a declared `comparable` beyond
+/// its class is refused with IPE-T0014 at that use inside the definition,
+/// before any caller is checked, never through a bound the body adds to the
+/// name. Read in the CI `test-run` job.
+#[test]
+fn a_set_built_at_a_declared_comparable_is_refused_in_its_definition() {
+    let checked = front_check(SET_OF_DECLARED_COMPARABLE);
+    let diag = refusal(&checked);
+    assert_eq!(diag.map(Diagnostic::code), Some(IPE_T0014), "{checked:?}");
+    let body = span_of(SET_OF_DECLARED_COMPARABLE, "Set.fromList []", 0);
+    assert_eq!(
+        diag.map(Diagnostic::primary_span),
+        Some(body),
+        "refused away from the body's `Set.fromList []`: {checked:?}"
+    );
 }
 
 /// An unannotated helper returns a `Set` of a variable no argument names, so

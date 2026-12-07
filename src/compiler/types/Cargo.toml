@@ -22,6 +22,8 @@ ipe_ir = { path = "../ir" }
 [dev-dependencies]
 ipe_parse = { path = "../parse" }
 ipe_stdlib = { path = "../../stdlib" }
+# Reads the stdlib veneer annotations the kernel-class test compares.
+ipe_syntax = { path = "../syntax" }
 
 [lints]
 workspace = true

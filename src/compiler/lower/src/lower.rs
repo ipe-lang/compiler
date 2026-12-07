@@ -8732,6 +8732,75 @@ fn generic_slot_refusal(
     }
 }
 
+/// The declared type `declared` with every parameter wildcard the body left
+/// free renamed to a variable of its own, so a generic-slot match binds it.
+///
+/// A free parameter `any` lowers to a generic exactly as a named variable
+/// does, so a function reaching it breaks the same `Clone` slot. Wildcards
+/// are numbered as the checker numbers them, parameter by parameter in
+/// pre-order: index `i` below `sig`'s parameter total is a parameter
+/// wildcard, and one `sig` pins is that ground type, which every use is
+/// already held to, so it stays a wildcard. With no `sig` every wildcard is
+/// renamed: absent the checker's facts, the generic reading is the one that
+/// refuses. `None` only when no variable id is left to rename with.
+fn free_wildcards_as_vars(declared: &Ty, sig: Option<&SignatureWildcards>) -> Option<Ty> {
+    /// Walk state: the next wildcard index and the unused variable ids.
+    struct Renamer<'s, I> {
+        sig: Option<&'s SignatureWildcards>,
+        param_total: usize,
+        index: usize,
+        unused: I,
+    }
+    impl<I: Iterator<Item = u32>> Renamer<'_, I> {
+        fn walk(&mut self, ty: &Ty) -> Option<Ty> {
+            Some(match ty {
+                Ty::Wildcard => {
+                    let i = self.index;
+                    self.index = self.index.saturating_add(1);
+                    let slot = self
+                        .sig
+                        .is_none_or(|sig| i < self.param_total && !sig.pins.contains_key(&i));
+                    if slot {
+                        Ty::Var(self.unused.next()?)
+                    } else {
+                        Ty::Wildcard
+                    }
+                }
+                Ty::Var(_) | Ty::Unit => ty.clone(),
+                Ty::Fun(arg, ret) => {
+                    let arg = self.walk(arg)?;
+                    let ret = self.walk(ret)?;
+                    Ty::Fun(Box::new(arg), Box::new(ret))
+                }
+                Ty::Con { module, name, args } => Ty::Con {
+                    module: module.clone(),
+                    name: *name,
+                    args: args.iter().map(|a| self.walk(a)).collect::<Option<_>>()?,
+                },
+                Ty::Tuple(elems) => {
+                    Ty::Tuple(elems.iter().map(|e| self.walk(e)).collect::<Option<_>>()?)
+                }
+                Ty::Record(fields, tail) => Ty::Record(
+                    fields
+                        .iter()
+                        .map(|(k, f)| Some((*k, self.walk(f)?)))
+                        .collect::<Option<_>>()?,
+                    tail.clone(),
+                ),
+            })
+        }
+    }
+    let mut renamer = Renamer {
+        sig,
+        param_total: sig.map_or(0, |sig| sig.param_counts.iter().sum()),
+        index: 0,
+        unused: (0..=u32::MAX)
+            .rev()
+            .filter(|raw| !ty_mentions_var(declared, *raw)),
+    };
+    renamer.walk(declared)
+}
+
 /// Whether type variable `var` occurs inside the payload of a `Decoder` in `ty`.
 fn var_in_decoder_payload(interner: &Interner, ty: &Ty, var: u32) -> bool {
     match ty {
@@ -15233,6 +15302,55 @@ impl EmittedHeads for Lowerer<'_> {
     }
 }
 
+/// Whether every traited obligation bit emits a non-empty Rust bound set.
+///
+/// A traited bit an annotation variable may carry must become a trait bound
+/// on the emitted type parameter; one mapping to nothing would emit an
+/// unbounded generic whose body cargo refuses.
+const fn every_traited_bit_has_a_bound() -> bool {
+    let mut rest = ipe_types::ObligationBit::ALL;
+    while let [bit, tail @ ..] = rest {
+        if matches!(
+            ipe_types::obligation_class(*bit),
+            ipe_types::ObligationClass::Traited
+        ) && Lowerer::bound_set_of(bit.bounds()).is_unbounded()
+        {
+            return false;
+        }
+        rest = tail;
+    }
+    true
+}
+
+/// Whether an ordering or equality obligation emits no `Copy` bound.
+///
+/// The type gate admits `String` under `comparable` and `equatable` at a
+/// generic's use as at a concrete pin, so the emitted bound must not demand a
+/// trait `String` lacks.
+const fn ordering_is_never_copy() -> bool {
+    let ord = Lowerer::bound_set_of(TyBounds::ord());
+    let comparable =
+        Lowerer::bound_set_of(TyBounds::closure(ipe_diagnostics::TypeClass::Comparable));
+    let eq = Lowerer::bound_set_of(TyBounds::eq());
+    ord.has_ord() && !ord.has_copy() && !comparable.has_copy() && !eq.has_copy()
+}
+
+const _: () = {
+    // IPE-RUST-AUDIT:ACCEPTED compile-time agreement assert between the
+    // obligation classes and `bound_set_of` — evaluated by the build, never a
+    // runtime panic path.
+    assert!(
+        every_traited_bit_has_a_bound(),
+        "every traited obligation bit must map to a non-empty Rust bound set"
+    );
+    // IPE-RUST-AUDIT:ACCEPTED compile-time agreement assert between the type
+    // gate's ordering table and the emitted ordering bound.
+    assert!(
+        ordering_is_never_copy(),
+        "an ordering or equality generic must not emit `Copy`"
+    );
+};
+
 impl<'a> Lowerer<'a> {
     #[allow(clippy::too_many_lines)] // builtin-table seeding and the lowerer state literal push it over 100
     pub fn new(
@@ -20087,14 +20205,13 @@ impl<'a> Lowerer<'a> {
     /// to `Ord` (`BTreeSet`); a `Dict`-key obligation to `Hash + Ord + Clone`
     /// (`HashMap` + sorted key ops + key-duplicating merges).
     ///
-    /// A `Number` / `Comparable` variable also gains `Copy`: those operations
-    /// consume their operands by value (Rust's `Add` takes `self`), and a body
-    /// that adds or orders a value reuses it, so the parameter must be
-    /// bit-copyable. Equality is the exception — `PartialEq::eq` takes `&self`,
-    /// so an *equality-only* variable borrows its operands and needs no `Copy`
-    /// (which would also wrongly exclude `String`, a non-`Copy` but equatable
-    /// type). A variable with no obligation (or a binding with no recorded
-    /// bounds) is unbounded — a bare `T{n}`, byte-identical to a
+    /// A `Number` variable also gains `Copy`: arithmetic consumes its operands
+    /// by value (Rust's `Add` takes `self`), and a body that adds a value reuses
+    /// it. Ordering and equality borrow (`PartialOrd::partial_cmp` and
+    /// `PartialEq::eq` take `&self`), so a `comparable` or `equatable` variable
+    /// adds no `Copy` and admits `String`; a reused value is cloned through the
+    /// `Clone` every generic carries. A variable with no obligation (or a binding
+    /// with no recorded bounds) is unbounded — a bare `T{n}`, byte-identical to a
     /// structurally-parametric generic.
     fn bounds_for(var_bounds: Option<&BTreeMap<Symbol, TyBounds>>, var: Symbol) -> BoundSet {
         var_bounds
@@ -20157,11 +20274,11 @@ impl<'a> Lowerer<'a> {
         if b.has_sql_param() {
             set = set.with_sql_param();
         }
-        // Number / Comparable operations move their operand (`Add::add(self)`,
-        // and the body reuses it), so the parameter must be `Copy`. Equality
-        // borrows (`PartialEq::eq(&self)`), so an equality-only variable adds no
-        // `Copy`.
-        if b.has_number() || b.has_ord() {
+        // Arithmetic moves its operand (`Add::add(self)`, and the body reuses
+        // it), so a numeric variable is `Copy`. Ordering and equality borrow, so
+        // neither adds `Copy`: the bound a generic emits is the one the type
+        // gate judges, which admits `String` (`ordering_is_never_copy`).
+        if b.has_number() {
             set = set.with_copy();
         }
         set
@@ -24096,6 +24213,24 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    /// The top-level `module.name`'s declared type as a generic-slot template:
+    /// every free parameter `any` a variable of its own
+    /// ([`free_wildcards_as_vars`]). `None` when no type is declared.
+    fn generic_slot_template(&self, module: &[Symbol], name: Symbol) -> DResult<Option<Ty>> {
+        let key = (module.to_vec(), name);
+        let Some(declared) = self.types.env.get(&key) else {
+            return Ok(None);
+        };
+        free_wildcards_as_vars(declared, self.types.signature_wildcards.get(&key))
+            .map(Some)
+            .ok_or_else(|| {
+                bug(
+                    "ipe_lower::generic_slot_template",
+                    "a declared type names every type variable id",
+                )
+            })
+    }
+
     /// Reject a function value that instantiates a top-level callee's declared
     /// *type variable* (a generic slot), which the region-based gate cannot see.
     ///
@@ -24141,9 +24276,10 @@ impl<'a> Lowerer<'a> {
         args: &[canon::Expr],
         call_span: Span,
     ) -> DResult<()> {
-        let Some(declared) = self.types.env.get(&(module.to_vec(), name)) else {
+        let Some(declared) = self.generic_slot_template(module, name)? else {
             return Ok(());
         };
+        let declared = &declared;
         let mut subst: BTreeMap<u32, Ty> = BTreeMap::new();
         let mut cur = declared;
         for arg in args {
@@ -24311,9 +24447,10 @@ impl<'a> Lowerer<'a> {
         reified: &Ty,
         span: Span,
     ) -> DResult<()> {
-        let Some(declared) = self.types.env.get(&(module.to_vec(), name)) else {
+        let Some(declared) = self.generic_slot_template(module, name)? else {
             return Ok(());
         };
+        let declared = &declared;
         let mut subst: BTreeMap<u32, Ty> = BTreeMap::new();
         match_signature_template(declared, reified, &mut subst, self.interner);
         generic_slot_refusal(self.interner, declared, &subst)
@@ -25020,8 +25157,8 @@ impl<'a> Lowerer<'a> {
     /// The reference's solved type is the fully unified signature for every
     /// use, since solving completes before lowering, so no argument or use
     /// site needs inspecting: every syntactic spelling and aliasing hop is
-    /// covered. The type checker's `hof_kernel_result` obligation (IPE-T0014)
-    /// is the primary gate; this is its independent backstop. A reference
+    /// covered. The type checker's callback-result duty (IPE-T0014) is the
+    /// primary gate; this is its independent backstop. A reference
     /// with no recorded solved type, or whose solved type does not align with
     /// the scheme at a classified variable, carries no proof of safety and is
     /// refused too.
@@ -31466,11 +31603,11 @@ impl<'a> Lowerer<'a> {
     /// kernel occurrence is checked exactly once, in any syntactic position.
     ///
     /// [`Self::reject_hof_callback_function_result`] runs here as the lowering
-    /// backstop behind the type checker's `hof_kernel_result` obligation
-    /// (IPE-T0014, see `docs/adr/0001-language-semantics-and-types.md` §3.2):
-    /// both derive their positions from [`KernelFn::hof_result_vars`], but the
-    /// backstop reads the solved type independently, so a fault in the
-    /// obligation's wiring cannot reopen the hazard.
+    /// backstop behind the type checker's callback-result duty (IPE-T0014,
+    /// see `docs/adr/0001-language-semantics-and-types.md` §3.2): both derive
+    /// their positions from [`KernelFn::hof_result_vars`], but the backstop
+    /// reads the solved type independently, so a fault in the duty's wiring
+    /// cannot reopen the hazard.
     fn lower_callee(&self, callee: &canon::Expr) -> DResult<Callee> {
         let resolved = self.lower_callee_resolve(callee)?;
         self.reject_decoder_function_release(&resolved, callee, DecoderEntry::SaturatedSucceed)?;
