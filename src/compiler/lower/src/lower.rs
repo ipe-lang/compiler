@@ -540,6 +540,60 @@ const fn is_decoder_succeed(kernel: KernelFn) -> bool {
     )
 }
 
+/// The decoder family of a `succeed` kernel; `None` for every other kernel.
+const fn succeed_family(kernel: KernelFn) -> Option<ipe_diagnostics::DecodeFamily> {
+    use ipe_diagnostics::DecodeFamily;
+    match kernel {
+        KernelFn::JsonDecSucceed => Some(DecodeFamily::JsonDecode),
+        KernelFn::ConfigSucceed => Some(DecodeFamily::Config),
+        KernelFn::DbDecSucceed => Some(DecodeFamily::DbDecode),
+        _ => None,
+    }
+}
+
+/// The parameter count a lowered `succeed` payload is curried over: a function reference or lambda of at least one parameter.
+///
+/// These are exactly the payload shapes the backend hands to a runtime
+/// `curryN` helper; any other payload is reproduced by `.clone()`, uncurried.
+fn curried_succeed_arity(payload: &Expr) -> Option<usize> {
+    match payload {
+        Expr::FuncValue {
+            ty: IrType::Fun(params, _),
+            ..
+        } if !params.is_empty() => Some(params.len()),
+        Expr::Lambda { params, .. } | Expr::SharedLambda { params, .. } if !params.is_empty() => {
+            Some(params.len())
+        }
+        _ => None,
+    }
+}
+
+/// Refuse a `succeed` call whose curried constructor has no runtime `curryN` helper.
+///
+/// # Errors
+/// IPE-L0121 ([`LowerError::DecodeSucceedArityTooHigh`]) at `at`, the
+/// `succeed` call, when `payload` is curried over more than
+/// [`ipe_kernels::DECODE_SUCCEED_MAX_ARITY`] parameters.
+fn refuse_uncurriable_succeed(callee: &Callee, payload: &Expr, at: Span) -> DResult<()> {
+    let Callee::Kernel(kernel) = callee else {
+        return Ok(());
+    };
+    let (Some(family), Some(n)) = (succeed_family(*kernel), curried_succeed_arity(payload)) else {
+        return Ok(());
+    };
+    if ipe_kernels::decode_succeed_curry_fn(n).is_some() {
+        return Ok(());
+    }
+    Err(Diagnostic::Lower {
+        span: at,
+        msg: LowerError::DecodeSucceedArityTooHigh {
+            n,
+            max: ipe_kernels::DECODE_SUCCEED_MAX_ARITY,
+            family,
+        },
+    })
+}
+
 /// The scheme variables of `shape` that a decoder's decoded value leaves the decoder through.
 ///
 /// A variable is released when it occurs both as a decoder payload
@@ -25741,6 +25795,7 @@ impl<'a> Lowerer<'a> {
                     if let Some(arg0) = args.first() {
                         let lowered_arg = self.lower_expr(arg0)?;
                         let normalized = self.eta_expand_succeed_fn_value(arg0, lowered_arg)?;
+                        refuse_uncurriable_succeed(&peek, &normalized, call_span)?;
                         return Ok(Intercepted::Done(Expr::Call {
                             callee: peek,
                             args: vec![normalized],
