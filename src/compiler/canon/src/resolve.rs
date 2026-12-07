@@ -4006,7 +4006,7 @@ fn canonicalise_codec_auto(
     // range that no real source offset reaches, seeded from the call site so two
     // `auto` calls in one module never overlap.
     let mut sg = SynSpan::seeded(span);
-    derive_record_codec(fields, &mut sg, env, interner).map(Some)
+    derive_record_codec("", fields, &mut sg, env, interner).map(Some)
 }
 
 /// A generator of unique synthetic spans for the nodes a canon rewrite mints.
@@ -4178,23 +4178,52 @@ fn field_leaf_codecs(
         // A nested closed record — derive its codec inline and project the enc/dec
         // out of the `Codec { enc, mkDec }` it produces.
         canon::Type::Record(fields) => {
-            let codec = derive_record_codec(fields, sg, env, interner)?;
+            let codec = derive_record_codec(&field_name, fields, sg, env, interner)?;
             project_codec_enc_dec(&codec, sg, env, interner)
         }
         _ => Err(bad(CodecAutoRejection::UnsupportedField, &field_name)),
     }
 }
 
+/// A derived record of `fields` fields is decoded by one `succeed` constructor.
+///
+/// # Errors
+/// IPE-N0041 ([`CodecAutoRejection::TooManyFields`]) at `at` (the `Codec.auto`
+/// call) when `fields` exceeds [`ipe_kernels::DECODE_SUCCEED_MAX_ARITY`];
+/// `owner` names the nested record field (empty for the witness record).
+fn refuse_wider_than_one_decoder(owner: &str, fields: usize, at: Span) -> DResult<()> {
+    let max = ipe_kernels::DECODE_SUCCEED_MAX_ARITY;
+    if fields > max {
+        return Err(Diagnostic::Name {
+            span: at,
+            msg: NameError::CodecAutoUnderivable {
+                reason: CodecAutoRejection::TooManyFields { fields, max },
+                field: owner.into(),
+            },
+        });
+    }
+    Ok(())
+}
+
 /// Build the direct-form record codec `Codec { enc, mkDec }` for a closed
 /// record's fields. The encoder is an `Encode.object` over the field encoders;
 /// the decoder factory a `Decode.succeed <ctorLambda> |> Pipeline.required key
 /// leafDec |> …` chain — each field appearing once on each side.
+///
+/// `owner` names the record field holding a nested record (empty for the
+/// witness record).
+///
+/// # Errors
+/// [`refuse_wider_than_one_decoder`]; a non-derivable field as
+/// [`field_leaf_codecs`] refuses it.
 fn derive_record_codec(
+    owner: &str,
     fields: &[(Symbol, canon::Type)],
     sg: &mut SynSpan,
     env: &Env,
     interner: &mut Interner,
 ) -> DResult<canon::Expr_> {
+    refuse_wider_than_one_decoder(owner, fields.len(), sg.diag)?;
     // Per-field leaf codecs (rejects a non-derivable field fail-closed).
     let mut leaves: Vec<(Symbol, canon::Expr, canon::Expr)> = Vec::with_capacity(fields.len());
     for (fname, fty) in fields {

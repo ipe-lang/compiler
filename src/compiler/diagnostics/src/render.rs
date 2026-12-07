@@ -2355,6 +2355,18 @@ fn name_label(msg: &NameError) -> Option<String> {
                      handle, or an effect/decoder carrier). Write the codec explicitly — use \
                      `Codec.taggedUnion` / `varN` for a data ADT"
                 ),
+                CodecAutoRejection::TooManyFields { fields, max } => {
+                    let record = if field.is_empty() {
+                        "the witness record".to_string()
+                    } else {
+                        format!("the record in field `{field}`")
+                    };
+                    format!(
+                        "{record} has {fields} fields, and a derived codec decodes at most {max} \
+                         fields per record. Group the fields into nested records of at most \
+                         {max} fields each: `Codec.auto` derives a nested record field too"
+                    )
+                }
             };
             Some(why)
         }

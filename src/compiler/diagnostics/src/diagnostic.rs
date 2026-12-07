@@ -1194,6 +1194,14 @@ pub enum CodecAutoRejection {
     /// carrier, or otherwise has no derivable leaf codec. The escape is an
     /// explicit `Codec` (`taggedUnion`/`varN` for a data ADT).
     UnsupportedField,
+    /// A derived record holds more fields than one decoder pipeline feeds its
+    /// constructor. The escape is grouping the fields into nested records.
+    TooManyFields {
+        /// The record's field count.
+        fields: usize,
+        /// The widest record one derived decoder builds.
+        max: usize,
+    },
 }
 
 /// Why an IPE-N0044 `CustomElement.fromFile` use is refused.
