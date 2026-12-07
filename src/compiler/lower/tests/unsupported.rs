@@ -825,7 +825,7 @@ fn bare_kernel_reference_lowers_to_a_saturated_eta_closure() -> DResult<()> {
     let body = Located::new(
         body_span,
         canon::Expr_::VarKernel {
-            id: None,
+            id: Some(KernelFn::StringFromInt),
             module,
             name: fname,
         },
@@ -894,7 +894,7 @@ fn function_value_in_record_field_is_accepted() -> DResult<()> {
     let field_value = Located::new(
         field_span,
         canon::Expr_::VarKernel {
-            id: None,
+            id: Some(KernelFn::StringFromInt),
             module,
             name: fname,
         },
@@ -1728,8 +1728,7 @@ fn value_callee_lowers_to_apply() -> DResult<()> {
 
 #[test]
 fn unknown_kernel_call() -> DResult<()> {
-    // M5a wired `Time.now` and many other kernels. Use a genuinely-unwired
-    // module name (`UnknownMod`) so the catch-all arm still fires IPE-L0108.
+    // A kernel-shaped name with no registry id is refused with IPE-L0108.
     let mut i = Interner::new();
     let f = i.intern("f")?;
     let module = i.intern("UnknownMod")?;
@@ -1761,6 +1760,69 @@ fn unknown_kernel_call() -> DResult<()> {
         IPE_L0108,
         Span::new(92, 100),
     );
+    Ok(())
+}
+
+/// A def `f : Int` whose body is `body`, for the kernel-identity refusals.
+fn int_def(i: &mut Interner, body: canon::Expr) -> DResult<canon::Def> {
+    let f = i.intern("f")?;
+    Ok(canon::Def::Typed {
+        home: vec![],
+        name: Located::new(Span::new(90, 91), f),
+        free_vars: Vec::new(),
+        patterns: Vec::new(),
+        body,
+        ty: con_int(i)?,
+    })
+}
+
+/// A kernel var spelled exactly as a registry kernel but carrying no id.
+fn spelled_kernel_var(i: &mut Interner, kernel: KernelFn, span: Span) -> DResult<canon::Expr> {
+    let def = kernel.def();
+    Ok(Located::new(
+        span,
+        canon::Expr_::VarKernel {
+            id: None,
+            module: i.intern(def.qualifier)?,
+            name: i.intern(def.name)?,
+        },
+    ))
+}
+
+/// Lowering takes a kernel's identity from its resolved id alone, never from its spelling.
+///
+/// Every registry kernel's own `(qualifier, name)` spelling, reaching lowering
+/// with no id (a reserved member name resolution found no kernel behind), is
+/// refused with IPE-L0108 at the var, both as a call head and as a bare value:
+/// no spelling lowers to the kernel it names.
+#[test]
+fn a_registry_kernel_spelling_without_its_id_is_refused() -> DResult<()> {
+    let var_span = Span::new(92, 100);
+    for &kernel in KernelFn::ALL {
+        let mut i = Interner::new();
+        let head = spelled_kernel_var(&mut i, kernel, var_span)?;
+        let call = Located::new(
+            Span::new(92, 104),
+            canon::Expr_::Call(Box::new(head), vec![int(Span::new(101, 104), 1)]),
+        );
+        let def = int_def(&mut i, call)?;
+        assert_unsupported(
+            run(Vec::new(), vec![def], BTreeMap::new(), &mut i),
+            Feature::Kernels,
+            IPE_L0108,
+            var_span,
+        );
+
+        let mut i = Interner::new();
+        let value = spelled_kernel_var(&mut i, kernel, var_span)?;
+        let def = int_def(&mut i, value)?;
+        assert_unsupported(
+            run(Vec::new(), vec![def], BTreeMap::new(), &mut i),
+            Feature::Kernels,
+            IPE_L0108,
+            var_span,
+        );
+    }
     Ok(())
 }
 
@@ -2450,7 +2512,7 @@ fn let_bound_live_app_cfg_is_unsupported() -> DResult<()> {
     let callee = Located::new(
         Span::new(10, 18),
         canon::Expr_::VarKernel {
-            id: None,
+            id: Some(KernelFn::WebApp),
             module: live,
             name: tea,
         },

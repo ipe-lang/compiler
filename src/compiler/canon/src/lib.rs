@@ -2939,9 +2939,9 @@ mod tests {
         // hole cannot arise for the gate to catch.
         //
         // SCOPE: verifies propagation wiring. It does NOT verify injectivity of
-        // decl() (covered by ipe_kernels::tests::no_colliding_qualifier_name_pairs)
-        // nor decl-equiv-legacy equivalence (covered by
-        // ipe_lower::tests::decl_equiv_legacy_match).
+        // decl() (covered by ipe_kernels::tests::no_colliding_qualifier_name_pairs).
+        // Lowering reads the carried kernel id and refuses a `ReservedKernel`
+        // member with IPE-L0108; it never re-matches a kernel by spelling.
         for (module, members) in env.kernel_members.iter() {
             let qual_str = interner.resolve(module.symbol()).unwrap_or("<unknown>");
             for (name_sym, home) in members {
