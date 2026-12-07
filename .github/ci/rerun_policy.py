@@ -862,6 +862,13 @@ def acting_step(action: Action) -> ActingStep:
             )
 
 
+CHECKOUT_ACTION = "actions/checkout@"
+# Besides its one command, an acting step may only set strict mode or print a
+# line: an `echo` of a double-quoted string expanding only plain `$NAME`
+# variables, with no command substitution, redirection, or second command.
+_ACTING_LINE_RE = re.compile(r'set -euo pipefail|echo "[^"`$\\;|&<>]*(?:\$[A-Z_]+[^"`$\\;|&<>]*)*"')
+
+
 def _strip_expr(text: str) -> str:
     text = text.strip()
     if text.startswith("${{") and text.endswith("}}"):
@@ -882,15 +889,32 @@ def wiring_errors(workflow: dict) -> list[str]:
         if not isinstance(steps, list):
             errors.append(f"job {job_id!r} has no steps list")
             continue
-        for step in steps:
-            run = step.get("run") if isinstance(step, dict) else None
-            if not isinstance(run, str):
+        for n, step in enumerate(steps, start=1):
+            if not isinstance(step, dict):
+                errors.append(f"job {job_id!r} step {n} is not a mapping")
                 continue
+            run = step.get("run")
+            uses = step.get("uses")
+            # The job holds a write token: its steps are a closed set (the
+            # checkout, the decide step, one step per action), so no other
+            # step reaches the write API by a spelling the verbs miss.
+            if not isinstance(run, str):
+                if run is not None or not isinstance(uses, str) or not uses.startswith(CHECKOUT_ACTION):
+                    errors.append(f"job {job_id!r} step {n} is neither a run step nor the `actions/checkout` step")
+                continue
+            if uses is not None:
+                errors.append(f"job {job_id!r} step {n} sets both `run` and `uses`")
+            if "${{" in run:
+                errors.append(f"job {job_id!r} step {n} interpolates an expression into its shell; pass it through `env:`")
+            hits = [a for a in Action if acting_step(a).verb in run]
             if DECIDE_INVOCATION in run:
                 decide_steps.append(step)
-            for action in Action:
-                if acting_step(action).verb in run:
-                    acting[action].append(step)
+                if hits:
+                    errors.append(f"job {job_id!r} step {n} both decides and acts")
+            elif not hits:
+                errors.append(f"job {job_id!r} step {n} is neither the decide step nor an acting step")
+            for action in hits:
+                acting[action].append(step)
     if len(decide_steps) != 1:
         errors.append(f"exactly one step must run `{DECIDE_INVOCATION}`, found {len(decide_steps)}")
     elif decide_steps[0].get("id") != "gate":
@@ -917,9 +941,13 @@ def wiring_errors(workflow: dict) -> list[str]:
             errors.append(f"the `{want.verb}` step must not set `continue-on-error`")
         if step.get("env") != want.env:
             errors.append(f"the `{want.verb}` step's env must be exactly {want.env}")
-        lines = [ln.strip() for ln in step.get("run", "").splitlines() if want.verb in ln]
+        body = [ln.strip() for ln in step.get("run", "").splitlines() if ln.strip()]
+        lines = [ln for ln in body if want.verb in ln]
         if lines != [want.command]:
             errors.append(f"the `{want.verb}` step must run exactly `{want.command}`, got {lines!r}")
+        for ln in body:
+            if ln != want.command and not _ACTING_LINE_RE.fullmatch(ln):
+                errors.append(f"the `{want.verb}` step may add only `set -euo pipefail` or a plain `echo`, got {ln!r}")
     return errors
 
 

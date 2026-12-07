@@ -646,6 +646,49 @@ class WiringTest(unittest.TestCase):
         wf["jobs"]["other"] = {"steps": [{"run": "gh run rerun 1"}]}
         self.assertTrue(rp.wiring_errors(wf))
 
+    def test_step_outside_closed_set_refused(self) -> None:
+        # The job holds a write token: a step reaching the write API by a
+        # spelling neither verb names (`gh api`, `curl`, an action) is refused.
+        for extra in (
+            {"run": 'gh api -X POST "repos/$REPO/actions/workflows/x.yml/dispatches" -f ref=main'},
+            {"run": 'curl -X POST -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/x'},
+            {"uses": "some/action@v1"},
+            {"uses": "actions/checkout@v7", "run": "echo x"},
+            {"name": "empty"},
+            "not a mapping",
+        ):
+            with self.subTest(extra):
+                wf = copy.deepcopy(WORKFLOW)
+                wf["jobs"]["rerun"]["steps"].append(extra)
+                self.assertTrue(rp.wiring_errors(wf))
+
+    def test_acting_step_extra_command_refused(self) -> None:
+        for idx, extra in (
+            (2, 'echo "$(gh api repos/$REPO)"'),
+            (2, "gh api -X POST repos/$REPO/dispatches"),
+            (3, 'echo "x" > "$GITHUB_ENV"'),
+            (3, 'echo "x"; curl evil'),
+            (3, "echo `id`"),
+        ):
+            with self.subTest(extra):
+                wf = copy.deepcopy(WORKFLOW)
+                wf["jobs"]["rerun"]["steps"][idx]["run"] += extra + "\n"
+                self.assertTrue(rp.wiring_errors(wf))
+
+    def test_acting_step_plain_echo_admitted(self) -> None:
+        wf = copy.deepcopy(WORKFLOW)
+        wf["jobs"]["rerun"]["steps"][3]["run"] += 'echo "$WORKFLOW_FILE dispatched once on $DEFAULT_BRANCH."\n'
+        self.assertEqual(rp.wiring_errors(wf), [])
+
+    def test_expression_in_shell_refused(self) -> None:
+        # `head_branch` is fork-authored on a pull_request run: an expression
+        # spliced into a write-token step's shell is script injection.
+        for idx in (2, 3):
+            with self.subTest(idx):
+                wf = copy.deepcopy(WORKFLOW)
+                wf["jobs"]["rerun"]["steps"][idx]["run"] += 'echo "${{ github.event.workflow_run.head_branch }}"\n'
+                self.assertTrue(rp.wiring_errors(wf))
+
     def test_no_jobs_refused(self) -> None:
         self.assertTrue(rp.wiring_errors({}))
         self.assertTrue(rp.wiring_errors({"jobs": {"a": {}}}))
