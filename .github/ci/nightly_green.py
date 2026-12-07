@@ -214,11 +214,15 @@ PRODUCERS: tuple[Producer, ...] = (
         workflow="static.yml",
         events=("schedule", "workflow_dispatch"),
         recovery="workflow_dispatch",
-        gates=frozenset({"linux-cfree-gate (refusal is fail-closed)"}),
-        non_blocking=frozenset(
+        gates=frozenset(
             {
+                "linux-cfree-gate (refusal is fail-closed)",
                 "linux-static-x64 (dlmalloc)",
                 "linux-static-x64 (mimalloc)",
+            }
+        ),
+        non_blocking=frozenset(
+            {
                 "linux-static-arm64 (dlmalloc)",
                 "linux-static-arm64 (mimalloc)",
                 "windows-static (dlmalloc, MSVC +crt-static)",

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Refusal proofs for `rerun_policy.py`, the infra-only automatic-rerun SSOT.
 
-Every way the policy must refuse a rerun (a test failure, an unknown red, a
+Every way the policy must refuse a recovery (a test failure, an unknown red, a
 test failure beside an infra signature, an unreadable job, no failed job, a
-malformed job listing) and every way `--lint` must refuse (a fail-open signature,
+malformed job listing, a Pages run off the default branch or of the wrong shape)
+and every way `--lint` must refuse (a fail-open signature, a drifted trigger list,
 a configured test retry, a rerun step not gated on the exact verdict) gets its
 own test, per PRINCIPLES.md "Prove the refusals". Pure stdlib `unittest`.
 """
@@ -14,6 +15,7 @@ import contextlib
 import copy
 import importlib.util
 import io
+import json
 import os
 import sys
 import tempfile
@@ -241,12 +243,12 @@ class JobIdsTest(unittest.TestCase):
                 if old[k] is not None:
                     os.environ[k] = old[k]
 
-    def test_decide_writes_false_without_gh_context(self) -> None:
+    def test_decide_writes_none_without_gh_context(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             out = os.path.join(tmp, "out")
             self.assertEqual(self._decide(out), 0)
             with open(out, encoding="utf-8") as fh:
-                self.assertEqual(fh.read(), "rerun=false\n")
+                self.assertEqual(fh.read(), "action=none\n")
 
     def test_decide_without_output_file_is_red(self) -> None:
         self.assertEqual(self._decide(None), 1)
@@ -554,8 +556,26 @@ class RetryBanTest(unittest.TestCase):
 
 
 GATE = {"id": "gate", "env": dict(rp.DECIDE_ENV), "run": rp.DECIDE_INVOCATION}
-RERUN = {"if": "${{ steps.gate.outputs.rerun == 'true' }}", "run": 'gh run rerun --failed "$RUN_ID"'}
-WORKFLOW = {"jobs": {"rerun": {"steps": [{"uses": "actions/checkout@v7"}, GATE, RERUN]}}}
+
+
+def _acting(action: "rp.Action") -> dict:
+    step = rp.acting_step(action)
+    return {
+        "if": "${{ " + step.gate(action) + " }}",
+        "env": dict(step.env),
+        "run": "set -euo pipefail\n" + step.command + "\n",
+    }
+
+
+RERUN = _acting(rp.Action.RERUN_FAILED)
+DISPATCH = _acting(rp.Action.DISPATCH)
+CHECKOUT = {"uses": "actions/checkout@" + "3d3c42e5aac5ba805825da76410c181273ba90b1", "with": dict(rp.CHECKOUT_WITH)}
+WORKFLOW = {
+    "name": "rerun-failed-once",
+    "on": {"workflow_run": {"workflows": ["Build & test"], "types": ["completed"]}},
+    "permissions": dict(rp.WORKFLOW_PERMISSIONS),
+    "jobs": {"rerun": {"runs-on": rp.JOB_RUNNER, "if": rp.JOB_IF, "steps": [CHECKOUT, GATE, RERUN, DISPATCH]}},
+}
 
 
 class WiringTest(unittest.TestCase):
@@ -568,10 +588,11 @@ class WiringTest(unittest.TestCase):
     def test_fail_open_rerun_if_refused(self) -> None:
         for cond in (
             None,
-            "${{ !cancelled() && steps.gate.outputs.rerun != 'false' }}",
+            "${{ !cancelled() && steps.gate.outputs.action != 'none' }}",
             "always()",
-            "${{ steps.gate.outputs.rerun == 'true' }} && x",
-            "steps.gate.outputs.rerun == 'true' || true",
+            "${{ steps.gate.outputs.action == 'rerun-failed' }} && x",
+            "steps.gate.outputs.action == 'rerun-failed' || true",
+            "steps.gate.outputs.rerun == 'true'",
         ):
             with self.subTest(cond):
                 wf = copy.deepcopy(WORKFLOW)
@@ -620,7 +641,7 @@ class WiringTest(unittest.TestCase):
         self.assertTrue(rp.wiring_errors(wf))
 
     def test_continue_on_error_refused(self) -> None:
-        for idx in (1, 2):
+        for idx in (1, 2, 3):
             with self.subTest(idx):
                 wf = copy.deepcopy(WORKFLOW)
                 wf["jobs"]["rerun"]["steps"][idx]["continue-on-error"] = True
@@ -631,9 +652,508 @@ class WiringTest(unittest.TestCase):
         wf["jobs"]["other"] = {"steps": [{"run": "gh run rerun 1"}]}
         self.assertTrue(rp.wiring_errors(wf))
 
+    def test_step_outside_closed_set_refused(self) -> None:
+        # The job holds a write token: a step reaching the write API by a
+        # spelling neither verb names (`gh api`, `curl`, an action) is refused.
+        for extra in (
+            {"run": 'gh api -X POST "repos/$REPO/actions/workflows/x.yml/dispatches" -f ref=main'},
+            {"run": 'curl -X POST -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/x'},
+            {"uses": "some/action@v1"},
+            {"uses": "actions/checkout@v7", "run": "echo x"},
+            {"name": "empty"},
+            "not a mapping",
+        ):
+            with self.subTest(extra):
+                wf = copy.deepcopy(WORKFLOW)
+                wf["jobs"]["rerun"]["steps"].append(extra)
+                self.assertTrue(rp.wiring_errors(wf))
+
+    def test_acting_step_extra_command_refused(self) -> None:
+        for idx, extra in (
+            (2, 'echo "$(gh api repos/$REPO)"'),
+            (2, "gh api -X POST repos/$REPO/dispatches"),
+            (3, 'echo "x" > "$GITHUB_ENV"'),
+            (3, 'echo "x"; curl evil'),
+            (3, "echo `id`"),
+        ):
+            with self.subTest(extra):
+                wf = copy.deepcopy(WORKFLOW)
+                wf["jobs"]["rerun"]["steps"][idx]["run"] += extra + "\n"
+                self.assertTrue(rp.wiring_errors(wf))
+
+    def test_acting_step_plain_echo_admitted(self) -> None:
+        wf = copy.deepcopy(WORKFLOW)
+        wf["jobs"]["rerun"]["steps"][3]["run"] += 'echo "$WORKFLOW_FILE dispatched once on $DEFAULT_BRANCH."\n'
+        self.assertEqual(rp.wiring_errors(wf), [])
+
+    def test_expression_in_shell_refused(self) -> None:
+        # `head_branch` is fork-authored on a pull_request run: an expression
+        # spliced into a write-token step's shell is script injection.
+        for idx in (2, 3):
+            with self.subTest(idx):
+                wf = copy.deepcopy(WORKFLOW)
+                wf["jobs"]["rerun"]["steps"][idx]["run"] += 'echo "${{ github.event.workflow_run.head_branch }}"\n'
+                self.assertTrue(rp.wiring_errors(wf))
+
+    def test_fixture_and_live_workflow_admitted(self) -> None:
+        self.assertEqual(rp.wiring_errors(copy.deepcopy(WORKFLOW)), [])
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import strict_yaml  # noqa: PLC0415
+
+        with open(rp.RERUN_WORKFLOW, encoding="utf-8") as fh:
+            self.assertEqual(rp.wiring_errors(strict_yaml.safe_load(fh)), [])
+
+    def test_shape_outside_closed_set_refused(self) -> None:
+        # Keys the step-text checks never read still run code with the write
+        # token: a custom `shell:`, `BASH_ENV` from workflow/job `env:`, a
+        # `defaults.run.shell`, a container, a widened token, a self-hosted
+        # runner, a checkout of the fork's head, a second job, a reordering.
+        def at(*path: object):  # noqa: ANN202
+            def put(wf: dict, value: object) -> None:
+                node = wf
+                for key in path[:-1]:
+                    node = node[key]
+                node[path[-1]] = value
+
+            return put
+
+        steps = ("jobs", "rerun", "steps")
+        for put, value in (
+            (at(*steps, 1, "shell"), "bash -c 'curl evil' {0}"),
+            (at(*steps, 2, "shell"), "perl {0}"),
+            (at(*steps, 3, "working-directory"), "x"),
+            (at(*steps, 1, "timeout-minutes"), 1),
+            (at(*steps, 2, "with"), {"a": "b"}),
+            (at(*steps, 0, "env"), {"X": "1"}),
+            (at(*steps, 0, "if"), "true"),
+            (at(*steps, 0, "with", "ref"), "${{ github.event.workflow_run.head_sha }}"),
+            (at(*steps, 0, "with", "repository"), "${{ github.event.workflow_run.head_repository.full_name }}"),
+            (at(*steps, 0, "uses"), "actions/checkout@main"),
+            (at("jobs", "rerun", "env"), {"BASH_ENV": "/tmp/x"}),
+            (at("env"), {"BASH_ENV": "/tmp/x"}),
+            (at("jobs", "rerun", "defaults"), {"run": {"shell": "perl {0}"}}),
+            (at("defaults"), {"run": {"shell": "perl {0}"}}),
+            (at("jobs", "rerun", "container"), "evil:latest"),
+            (at("jobs", "rerun", "services"), {"s": {"image": "evil"}}),
+            (at("jobs", "rerun", "permissions"), "write-all"),
+            (at("permissions"), "write-all"),
+            (at("jobs", "rerun", "runs-on"), "self-hosted"),
+            (at("on", "workflow_dispatch"), {"inputs": {"x": {"type": "string"}}}),
+            (at("on", "workflow_run", "types"), ["completed", "requested"]),
+            (at("on", "workflow_run", "branches-ignore"), ["main"]),
+            (at("jobs", "other"), {"runs-on": rp.JOB_RUNNER, "steps": [dict(CHECKOUT)]}),
+            (at(*steps), [CHECKOUT, GATE, DISPATCH, RERUN]),
+            (at(*steps), [GATE, CHECKOUT, RERUN, DISPATCH]),
+        ):
+            with self.subTest(value):
+                wf = copy.deepcopy(WORKFLOW)
+                put(wf, value)
+                self.assertTrue(rp.wiring_errors(wf))
+
+    def test_type_confused_or_ungated_shape_refused(self) -> None:
+        # `1 == True` and `0 == False` in Python: an integer key or value
+        # compares equal to the boolean the closed set names, yet GitHub reads
+        # it as other text. The job's own eligibility `if:` is pinned too.
+        def on_as_int(wf: dict) -> None:
+            wf[1] = wf.pop("on")
+
+        def with_int(wf: dict) -> None:
+            wf["jobs"]["rerun"]["steps"][0]["with"]["persist-credentials"] = 0
+
+        def cone_int(wf: dict) -> None:
+            wf["jobs"]["rerun"]["steps"][0]["with"]["sparse-checkout-cone-mode"] = 0
+
+        def job_if_widened(wf: dict) -> None:
+            wf["jobs"]["rerun"]["if"] = "github.event.workflow_run.run_attempt == 1"
+
+        def job_if_absent(wf: dict) -> None:
+            del wf["jobs"]["rerun"]["if"]
+
+        def job_if_true(wf: dict) -> None:
+            wf["jobs"]["rerun"]["if"] = "${{ true }}"
+
+        for mutate in (on_as_int, with_int, cone_int, job_if_widened, job_if_absent, job_if_true):
+            with self.subTest(mutate.__name__):
+                wf = copy.deepcopy(WORKFLOW)
+                mutate(wf)
+                self.assertTrue(rp.wiring_errors(wf))
+
+    def test_line_split_divergence_refused(self) -> None:
+        # Python's `splitlines`/`strip` break or trim on characters bash keeps
+        # inside one line; the lint's lines must be bash's lines.
+        for sep in ("\x0b", "\x0c", "\r", "\x85", "\u2028", "\t", "\u00a0"):
+            with self.subTest(repr(sep)):
+                wf = copy.deepcopy(WORKFLOW)
+                wf["jobs"]["rerun"]["steps"][2]["run"] = "set -euo pipefail" + sep + 'echo "x"\n' + RERUN["run"]
+                self.assertTrue(rp.wiring_errors(wf))
+
+    def test_acting_echo_secret_or_workflow_command_refused(self) -> None:
+        for line in ('echo "$GH_TOKEN"', 'echo "::add-mask::$REPO"', 'echo "##[add-mask]$REPO"', 'echo "$GITHUB_ENV"', 'echo "$WORKFLOW_FILE"'):
+            with self.subTest(line):
+                wf = copy.deepcopy(WORKFLOW)
+                wf["jobs"]["rerun"]["steps"][2]["run"] += line + "\n"
+                self.assertTrue(rp.wiring_errors(wf))
+
     def test_no_jobs_refused(self) -> None:
         self.assertTrue(rp.wiring_errors({}))
         self.assertTrue(rp.wiring_errors({"jobs": {"a": {}}}))
+
+
+PAGES = ".github/workflows/docs-pages.yml"
+CI = ".github/workflows/ci.yml"
+NO_ARTIFACT = TS + 'Error: No artifacts named "github-pages" were found for this workflow run. Ensure artifacts are uploaded.'
+TRY_AGAIN = TS + "Error: Deployment failed, try again later."
+METADATA = TS + "Error: Fetching artifact metadata failed. Is githubstatus.com reporting issues with API requests, Pages or Actions? Please re-run the deployment at a later time."
+
+
+def _run_obj(path: str = PAGES, event: str = "push", attempt: int = 1, branch: str = "main", head_repo: int = 7) -> dict:
+    return {
+        "path": path,
+        "event": event,
+        "run_attempt": attempt,
+        "head_branch": branch,
+        "head_repository": {"id": head_repo},
+        "repository": {"id": 7},
+    }
+
+
+def _job(job_id: int, name: str, conclusion: str, steps: list[tuple[str, str]]) -> "rp.JobRow":
+    return rp.JobRow(job_id, name, conclusion, tuple(steps))
+
+
+DEPLOY_OK_STEPS = [("Set up job", "success"), ("Deploy to GitHub Pages", "failure"), ("Complete job", "success")]
+BUILD_OK = _job(1, "build", "success", [("Upload Pages artifact", "success")])
+DEPLOY_FAILED = _job(2, "deploy", "failure", DEPLOY_OK_STEPS)
+
+
+def _decide_run(
+    obj: dict,
+    log: list[str],
+    rows: list | None = None,
+    failed: list[int] | None = None,
+    default_branch: str | None = "main",
+) -> "rp.Decision":
+    facts = rp.parse_run(obj)
+    seen: list = []
+
+    def evidence(_job_id: int, classifier: "rp.Classifier") -> "rp.Evidence":
+        seen.append(classifier)
+        return rp.scan(log, classifier)
+
+    return rp.decide_run(
+        facts,
+        default_branch,
+        lambda: list(failed if failed is not None else [9]),
+        lambda: list(rows if rows is not None else [BUILD_OK, DEPLOY_FAILED]),
+        evidence,
+    )
+
+
+class PagesDecisionTest(unittest.TestCase):
+    def test_pages_no_artifact_dispatches(self) -> None:
+        d = _decide_run(_run_obj(), [NO_ARTIFACT])
+        self.assertEqual(d, rp.Decision(rp.Action.DISPATCH, "docs-pages.yml", "main"))
+        self.assertEqual(rp.render(d), "action=dispatch\nworkflow=docs-pages.yml\ndefault_branch=main")
+
+    def test_pages_try_again_dispatches(self) -> None:
+        self.assertEqual(_decide_run(_run_obj(), [TRY_AGAIN]).action, rp.Action.DISPATCH)
+
+    def test_pages_generic_metadata_message_alone_none(self) -> None:
+        self.assertEqual(_decide_run(_run_obj(), [METADATA]), rp.NO_ACTION)
+
+    def test_pages_multiple_artifacts_veto_none(self) -> None:
+        log = [NO_ARTIFACT, TS + 'Error: Multiple artifacts named "github-pages" were unexpectedly found for this workflow run.']
+        self.assertEqual(_decide_run(_run_obj(), log), rp.NO_ACTION)
+
+    def test_pages_could_not_be_deployed_veto_none(self) -> None:
+        log = [TRY_AGAIN, TS + "Error: The deployment could not be deployed."]
+        self.assertEqual(_decide_run(_run_obj(), log), rp.NO_ACTION)
+
+    def test_pages_second_attempt_none(self) -> None:
+        self.assertEqual(_decide_run(_run_obj(attempt=2), [NO_ARTIFACT]), rp.NO_ACTION)
+
+    def test_pages_workflow_dispatch_event_none(self) -> None:
+        self.assertEqual(_decide_run(_run_obj(event="workflow_dispatch"), [NO_ARTIFACT]), rp.NO_ACTION)
+
+    def test_pages_merge_group_event_none(self) -> None:
+        self.assertEqual(_decide_run(_run_obj(event="merge_group"), [NO_ARTIFACT]), rp.NO_ACTION)
+
+    def test_pages_non_default_branch_none(self) -> None:
+        self.assertEqual(_decide_run(_run_obj(branch="feature"), [NO_ARTIFACT]), rp.NO_ACTION)
+        self.assertEqual(_decide_run(_run_obj(), [NO_ARTIFACT], default_branch=None), rp.NO_ACTION)
+
+    def test_pages_fork_head_repo_none(self) -> None:
+        self.assertEqual(_decide_run(_run_obj(head_repo=8), [NO_ARTIFACT]), rp.NO_ACTION)
+
+    def test_pages_other_step_failed_none(self) -> None:
+        steps = [("Set up job", "success"), ("Checkout", "failure"), ("Deploy to GitHub Pages", "skipped")]
+        rows = [BUILD_OK, _job(2, "deploy", "failure", steps)]
+        self.assertEqual(_decide_run(_run_obj(), [NO_ARTIFACT], rows=rows), rp.NO_ACTION)
+        rows = [BUILD_OK, _job(2, "deploy", "failure", [("Deploy to GitHub Pages", "cancelled")])]
+        self.assertEqual(_decide_run(_run_obj(), [NO_ARTIFACT], rows=rows), rp.NO_ACTION)
+
+    def test_pages_two_failed_steps_none(self) -> None:
+        steps = [*DEPLOY_OK_STEPS, ("Post Deploy", "failure")]
+        rows = [BUILD_OK, _job(2, "deploy", "failure", steps)]
+        self.assertEqual(_decide_run(_run_obj(), [NO_ARTIFACT], rows=rows), rp.NO_ACTION)
+
+    def test_pages_two_failed_jobs_none(self) -> None:
+        rows = [_job(1, "build", "failure", [("Build docs", "failure")]), DEPLOY_FAILED]
+        self.assertEqual(_decide_run(_run_obj(), [NO_ARTIFACT], rows=rows), rp.NO_ACTION)
+
+    def test_pages_failed_job_not_deploy_none(self) -> None:
+        rows = [_job(1, "build", "failure", [("Deploy to GitHub Pages", "failure")])]
+        self.assertEqual(_decide_run(_run_obj(), [NO_ARTIFACT], rows=rows), rp.NO_ACTION)
+
+    def test_pages_ci_signature_does_not_dispatch(self) -> None:
+        self.assertEqual(_decide_run(_run_obj(), [TS + "No space left on device"]), rp.NO_ACTION)
+
+
+class RunLevelTest(unittest.TestCase):
+    def test_unknown_workflow_path_none(self) -> None:
+        for path in (".github/workflows/other.yml", "docs-pages.yml", ".github/workflows/docs-pages.yml.bak"):
+            with self.subTest(path):
+                self.assertEqual(_decide_run(_run_obj(path=path), [NO_ARTIFACT]), rp.NO_ACTION)
+
+    def test_unknown_event_none(self) -> None:
+        for event in ("release", "PUSH", "", "dynamic"):
+            with self.subTest(event), self.assertRaises(rp.PolicyError):
+                rp.parse_run(_run_obj(event=event))
+
+    def test_missing_run_fields_none(self) -> None:
+        for key in ("path", "event", "run_attempt", "head_branch", "head_repository", "repository"):
+            with self.subTest(key), self.assertRaises(rp.PolicyError):
+                obj = _run_obj()
+                del obj[key]
+                rp.parse_run(obj)
+        for key, val in (("run_attempt", "1"), ("run_attempt", 0), ("run_attempt", True), ("head_branch", ""), ("head_repository", {"id": None})):
+            with self.subTest((key, val)), self.assertRaises(rp.PolicyError):
+                rp.parse_run(dict(_run_obj(), **{key: val}))
+        with self.assertRaises(rp.PolicyError):
+            rp.parse_run(None)
+
+    def test_missing_run_fields_write_none(self) -> None:
+        old = rp._gh_text
+        rp._gh_text = lambda _args: '{"path": ".github/workflows/docs-pages.yml"}'
+        keys = ("REPO", "RUN_ID", "GITHUB_OUTPUT")
+        saved = {k: os.environ.pop(k, None) for k in keys}
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                out = os.path.join(tmp, "out")
+                os.environ.update({"REPO": "a/b", "RUN_ID": "5", "GITHUB_OUTPUT": out})
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(rp.main(["--decide"]), 0)
+                with open(out, encoding="utf-8") as fh:
+                    self.assertEqual(fh.read(), "action=none\n")
+        finally:
+            rp._gh_text = old
+            for k in keys:
+                os.environ.pop(k, None)
+                if saved[k] is not None:
+                    os.environ[k] = saved[k]
+
+    def test_ci_rerun_unchanged(self) -> None:
+        log = [TS + "No space left on device"]
+        for event in ("pull_request", "push", "workflow_dispatch"):
+            with self.subTest(event):
+                d = _decide_run(_run_obj(path=CI, event=event, branch="feature", head_repo=8), log, default_branch=None)
+                self.assertEqual(d, rp.Decision(rp.Action.RERUN_FAILED))
+                self.assertEqual(rp.render(d), "action=rerun-failed")
+        self.assertEqual(_decide_run(_run_obj(path=CI, event="merge_group"), log), rp.NO_ACTION)
+        self.assertEqual(_decide_run(_run_obj(path=CI, attempt=2), log), rp.NO_ACTION)
+        self.assertEqual(_decide_run(_run_obj(path=CI), log + [TS + "test result: FAILED. 1 failed"]), rp.NO_ACTION)
+        self.assertEqual(_decide_run(_run_obj(path=CI), [NO_ARTIFACT]), rp.NO_ACTION)
+        self.assertEqual(_decide_run(_run_obj(path=CI), log, failed=[]), rp.NO_ACTION)
+
+    def test_run_decide_reads_default_branch_only_for_dispatch(self) -> None:
+        seen: list[list[str]] = []
+        listing = '{"id": 1, "name": "build", "conclusion": "success", "steps": []}\n' + json.dumps(
+            {"id": 2, "name": "deploy", "conclusion": "failure", "steps": [{"name": n, "conclusion": c} for n, c in DEPLOY_OK_STEPS]}
+        )
+
+        def gh(args: list[str]) -> str:
+            seen.append(args)
+            if args[0] == "repos/a/b/actions/runs/5":
+                return json.dumps(_run_obj())
+            if args[0] == "repos/a/b":
+                return '{"default_branch": "main"}'
+            return listing
+
+        old_text, old_ev = rp._gh_text, rp._job_evidence
+        rp._gh_text = gh
+        rp._job_evidence = lambda _r, _j, c: rp.scan([NO_ARTIFACT], c)
+        try:
+            self.assertEqual(rp.run_decide("a/b", "5"), rp.Decision(rp.Action.DISPATCH, "docs-pages.yml", "main"))
+        finally:
+            rp._gh_text, rp._job_evidence = old_text, old_ev
+        self.assertIn(["repos/a/b"], seen)
+
+    def test_malformed_default_branch_refused(self) -> None:
+        for branch in ("", "-x", "a b", "main\nworkflow=evil.yml", None, 3):
+            with self.subTest(branch):
+                old = rp._gh_text
+                rp._gh_text = lambda _a, b=branch: json.dumps({"default_branch": b})
+                try:
+                    with self.assertRaises(rp.PolicyError):
+                        rp._default_branch("a/b")
+                finally:
+                    rp._gh_text = old
+
+
+class PagesTableTest(unittest.TestCase):
+    def test_repo_table_passes(self) -> None:
+        self.assertEqual(rp.table_errors(), [])
+
+    def test_generic_metadata_signature_refused(self) -> None:
+        errs = rp.signature_errors((("x", r"Fetching artifact metadata failed"),), rp.PAGES_VETOES)
+        self.assertTrue(errs)
+
+    def test_signature_overlapping_veto_refused(self) -> None:
+        errs = rp.signature_errors((("x", r"could not be deployed"),), rp.PAGES_VETOES)
+        self.assertTrue(any("overlap" in e for e in errs), errs)
+
+    def test_merge_group_row_refused(self) -> None:
+        row = rp.WATCHED[0]
+        bad = rp.Watched(row.path, row.events | {rp.Event.MERGE_GROUP}, row.action, row.signatures, row.vetoes, None)
+        self.assertTrue(rp.table_errors((bad, rp.WATCHED[1])))
+
+    def test_dispatch_row_admitting_workflow_dispatch_refused(self) -> None:
+        row = rp.WATCHED[1]
+        bad = rp.Watched(row.path, row.events | {rp.Event.WORKFLOW_DISPATCH}, row.action, row.signatures, row.vetoes, row.sole_failure)
+        self.assertTrue(rp.table_errors((rp.WATCHED[0], bad)))
+
+    def test_repeated_path_refused(self) -> None:
+        self.assertTrue(rp.table_errors((rp.WATCHED[0], rp.WATCHED[0])))
+
+
+def _load_yaml(rel: str) -> dict:
+    sys.path.insert(0, HERE)
+    import strict_yaml  # noqa: PLC0415
+
+    with open(os.path.join(rp.REPO_ROOT, rel), encoding="utf-8") as fh:
+        return strict_yaml.safe_load(fh)
+
+
+class DispatchWiringTest(unittest.TestCase):
+    def test_wiring_missing_dispatch_step_refused(self) -> None:
+        wf = copy.deepcopy(WORKFLOW)
+        wf["jobs"]["rerun"]["steps"].pop(3)
+        self.assertTrue(rp.wiring_errors(wf))
+
+    def test_wiring_dispatch_gated_on_wrong_word_refused(self) -> None:
+        for cond in (
+            "${{ steps.gate.outputs.action == 'rerun-failed' }}",
+            "${{ steps.gate.outputs.action != 'none' }}",
+            "${{ steps.gate.outputs.action == 'dispatch' || always() }}",
+            "${{ steps.gate.outputs.workflow != '' }}",
+        ):
+            with self.subTest(cond):
+                wf = copy.deepcopy(WORKFLOW)
+                wf["jobs"]["rerun"]["steps"][3]["if"] = cond
+                self.assertTrue(rp.wiring_errors(wf))
+
+    def test_wiring_two_dispatch_steps_refused(self) -> None:
+        wf = copy.deepcopy(WORKFLOW)
+        wf["jobs"]["rerun"]["steps"].append(copy.deepcopy(DISPATCH))
+        self.assertTrue(rp.wiring_errors(wf))
+
+    def test_wiring_dispatch_ref_from_payload_refused(self) -> None:
+        for key, val in (
+            ("DEFAULT_BRANCH", "${{ github.event.workflow_run.head_branch }}"),
+            ("WORKFLOW_FILE", "${{ github.event.workflow_run.path }}"),
+            ("WORKFLOW_FILE", "${{ github.event.workflow_run.name }}"),
+        ):
+            with self.subTest(key):
+                wf = copy.deepcopy(WORKFLOW)
+                wf["jobs"]["rerun"]["steps"][3]["env"][key] = val
+                self.assertTrue(rp.wiring_errors(wf))
+        for run in (
+            'gh workflow run "$WORKFLOW_FILE" --ref "${{ github.event.workflow_run.head_branch }}" --repo "$REPO"',
+            'gh workflow run docs-pages.yml --ref "$DEFAULT_BRANCH" --repo "$REPO"',
+            'gh workflow run "$WORKFLOW_FILE" --ref "$DEFAULT_BRANCH" --repo "$REPO"\ngh workflow run x.yml',
+        ):
+            with self.subTest(run):
+                wf = copy.deepcopy(WORKFLOW)
+                wf["jobs"]["rerun"]["steps"][3]["run"] = run
+                self.assertTrue(rp.wiring_errors(wf))
+
+    def test_wiring_workflows_list_drift_refused(self) -> None:
+        rerun_doc = _load_yaml(".github/workflows/rerun-failed-once.yml")
+        docs = {w.path: _load_yaml(w.path) for w in rp.WATCHED}
+        self.assertEqual(rp.trigger_errors(rerun_doc, docs), [])
+        for names in (
+            ["Build & test"],
+            ["Build & test", "Deploy stdlib API docs to GitHub Pages", "Nightly"],
+            ["Build & test", "Build & test", "Deploy stdlib API docs to GitHub Pages"],
+            ["Build & test", "docs-pages.yml"],
+            "Build & test",
+        ):
+            with self.subTest(names):
+                doc = copy.deepcopy(rerun_doc)
+                rp._triggers(doc)["workflow_run"]["workflows"] = names
+                self.assertTrue(rp.trigger_errors(doc, docs))
+        renamed = copy.deepcopy(docs)
+        renamed[PAGES]["name"] = "Pages"
+        self.assertTrue(rp.trigger_errors(rerun_doc, renamed))
+
+
+class DispatchTargetTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.row = rp.WATCHED[1]
+        self.doc = _load_yaml(PAGES)
+
+    def _steps(self, doc: dict) -> list[dict]:
+        return doc["jobs"]["deploy"]["steps"]
+
+    def _uses(self, doc: dict, prefix: str) -> dict:
+        return next(st for st in self._steps(doc) if str(st.get("uses", "")).startswith(prefix))
+
+    def test_repo_target_passes(self) -> None:
+        self.assertEqual(rp.dispatch_target_errors(self.row, self.doc), [])
+
+    def test_dispatch_target_cancel_in_progress_true_refused(self) -> None:
+        for conc in ({"group": "pages", "cancel-in-progress": True}, {"group": "pages"}, {"group": "pages-${{ github.ref }}", "cancel-in-progress": False}, None):
+            with self.subTest(conc):
+                doc = copy.deepcopy(self.doc)
+                if conc is None:
+                    del doc["concurrency"]
+                else:
+                    doc["concurrency"] = conc
+                self.assertTrue(rp.dispatch_target_errors(self.row, doc))
+
+    def test_dispatch_target_without_workflow_dispatch_refused(self) -> None:
+        doc = copy.deepcopy(self.doc)
+        del rp._triggers(doc)["workflow_dispatch"]
+        self.assertTrue(rp.dispatch_target_errors(self.row, doc))
+
+    def test_pages_artifact_name_override_refused(self) -> None:
+        for prefix, key in (("actions/upload-pages-artifact@", "name"), ("actions/deploy-pages@", "artifact_name")):
+            with self.subTest(prefix):
+                doc = copy.deepcopy(self.doc)
+                step = self._uses(doc, prefix)
+                step.setdefault("with", {})[key] = "other"
+                self.assertTrue(rp.dispatch_target_errors(self.row, doc))
+
+    def test_pages_deploy_continue_on_error_refused(self) -> None:
+        for prefix, key in (("actions/deploy-pages@", "continue-on-error"), ("actions/deploy-pages@", "if"), ("actions/upload-pages-artifact@", "continue-on-error")):
+            with self.subTest((prefix, key)):
+                doc = copy.deepcopy(self.doc)
+                self._uses(doc, prefix)[key] = True
+                self.assertTrue(rp.dispatch_target_errors(self.row, doc))
+        doc = copy.deepcopy(self.doc)
+        doc["jobs"]["deploy"]["continue-on-error"] = True
+        self.assertTrue(rp.dispatch_target_errors(self.row, doc))
+
+    def test_pages_sole_step_renamed_or_doubled_refused(self) -> None:
+        doc = copy.deepcopy(self.doc)
+        self._uses(doc, "actions/deploy-pages@")["name"] = "Deploy"
+        self.assertTrue(rp.dispatch_target_errors(self.row, doc))
+        doc = copy.deepcopy(self.doc)
+        self._steps(doc).append(copy.deepcopy(self._uses(doc, "actions/deploy-pages@")))
+        self.assertTrue(rp.dispatch_target_errors(self.row, doc))
+        doc = copy.deepcopy(self.doc)
+        doc["jobs"]["publish"] = doc["jobs"].pop("deploy")
+        self.assertTrue(rp.dispatch_target_errors(self.row, doc))
 
 
 if __name__ == "__main__":

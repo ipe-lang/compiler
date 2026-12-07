@@ -177,3 +177,39 @@ its result must equal the normalized whole-program projection. Bounded-scheme
 generalization of obligation-carrying exports was rejected: it would redefine the
 language (the joint solve gives every importer the one pinned type), and a scoped
 tier must not redefine the language.
+
+### Constrained type-variable names carry their bound
+A type variable's name declares the operations its body may perform, as in
+Elm: `equatable` (`==`, `/=`), `comparable` (adds the orderings), `number`
+(adds `+`, `-`, `*`), and `appendable` (`++`). A name is parsed once, from
+the interned spelling, against one prefix table, so a suffix keeps the class
+(`comparable1` is a second, independent comparable variable) and no other
+site reads the text of a variable name. Each class has a fixed closure of
+duties that depends on the name only, never on the body:
+`equatable` ⊂ `comparable` ⊂ `number`, and each of the three also carries a
+text rendering, as Rust's `assert_eq!` bundles `PartialEq` with `Debug`. A
+`compappend` name is refused: comparable types are scalars, so it would
+admit only `String`.
+
+The signature is the contract. A class-named rigid meeting an inferred duty
+accepts it only when its closure covers the duty, and otherwise refuses at
+the definition, naming the narrowest class that would declare it. A use
+instantiates the declared closure as a flexible super, so a caller of a
+`comparable` function owes ordering by plain unification, with no
+cross-binding transfer. Because every admitted type meets the whole closure,
+the Rust bound set a generic emits is fixed by its name: `comparable` emits
+`PartialOrd + Clone`, never `Copy`, which is what lets `String` order through
+a type variable exactly as at a concrete type. A number literal at a
+`number` variable is refused, since Rust has no literal at an arbitrary
+number type. Every stdlib kernel stub spells the class its kernel's duties
+demand, and a test derives that class from the constrained kernel reference.
+
+`Set` element and `Dict` key duties are judged where the key type is
+concrete, by the lowering's key check (IPE-L0164), not by the variable's
+name.
+
+Rejected: a hidden inferred bound on a plain name (the obligation is checked
+at one use and never reaches the enclosing generic, and a reader cannot see
+it); a separate `showable` name (with no way to conjoin names it still could
+not annotate `Test.equal`); and admitting a literal at `number` before a
+sealed literal conversion exists for exactly `Int` and `Float`.

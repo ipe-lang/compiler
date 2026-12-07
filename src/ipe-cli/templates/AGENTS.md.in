@@ -69,6 +69,8 @@ area shape =
 - No custom operators. No higher-kinded types.
 - `Maybe` for absence, `Result Error a` for fallible pure code, `Task Error a` for effects.
 - A negative literal argument needs parentheses: `f (-1)`.
+- A type variable's name declares what the body may do with it. A plain name (`a`, `msg`) is passed through only. `equatable` admits `==` and `/=`; `comparable` adds `<`, `>`, `compare`, `List.sort`; `number` adds `+`, `-`, `*`. A suffix keeps the class: `comparable1` is a second, independent comparable variable. A body that uses more than its name declares is IPE-T0014, naming the class to write: `larger : comparable -> comparable -> comparable`.
+- A number literal never takes a `number` type: `inc : number -> number; inc n = n + 1` is IPE-T0014. Write `Int` or `Float`.
 - Int literals: `1635` or `0x0663` (lowercase `x`, Int only, no `_`/octal/binary, at most 16 hex digits).
 
 ## 4. Effects: Task, not I/O in disguise

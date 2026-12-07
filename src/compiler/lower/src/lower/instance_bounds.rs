@@ -153,7 +153,10 @@ pub(super) enum Supply {
 /// - `PartialEq`: the type is derivable by the predicate the backend derives
 ///   by ([`eq_supplied`]); the type checker's `Equatable` obligation refuses
 ///   the same types first (IPE-T0014), so this is the second boundary.
-/// - Arithmetic, ordering, hashing, rendering, interpolation and SQL
+/// - `Ord` and `Hash`, a `Set` element's or a `Dict` key's: judged here
+///   ([`key_supplied`]), since the type checker admits `Float` as a key and
+///   `f64` has neither.
+/// - Arithmetic, partial ordering, rendering, interpolation and SQL
 ///   parameters are proven by the type checker's obligations before
 ///   lowering (`TyBounds`, IPE-T0014), so they are met here.
 pub(super) fn bound_met_by(env: CloneEnv<'_>, bound: Bound, ty: &IrType) -> Supply {
@@ -198,6 +201,7 @@ pub(super) fn bound_met_by(env: CloneEnv<'_>, bound: Bound, ty: &IrType) -> Supp
             }
         }
         Bound::Eq => eq_supplied(env, None, ty),
+        Bound::OrdTotal | Bound::Hash => key_supplied(bound, ty),
         Bound::Static
         | Bound::Send
         | Bound::Sync
@@ -205,8 +209,6 @@ pub(super) fn bound_met_by(env: CloneEnv<'_>, bound: Bound, ty: &IrType) -> Supp
         | Bound::Sub
         | Bound::Mul
         | Bound::Ord
-        | Bound::OrdTotal
-        | Bound::Hash
         | Bound::Show
         | Bound::SqlParam
         | Bound::Interpolable => Supply::Met,
@@ -242,6 +244,34 @@ pub(super) fn eq_supplied(
         Supply::Unmet {
             demand: CalleeDemand::Compares,
             leaf: whole_type_name(env.interner, ty),
+        }
+    }
+}
+
+/// Whether a value of `ty` supplies `bound`, the `Ord` or the `Hash` a `Set` element or `Dict` key needs.
+///
+/// Closed set: the key scalars the type checker admits (`Int`, `String`,
+/// `Char`, `Bool`) and `()`; `JsonVal` (the reading of an unfixed variable)
+/// supplies `Hash` only. `Float` is a key to the type checker but `f64` has
+/// neither, so a generic keyed by `comparable` and instantiated at `Float` is
+/// refused here, at the reference, never by `cargo`.
+fn key_supplied(bound: Bound, ty: &IrType) -> Supply {
+    let met = match ty {
+        IrType::Int | IrType::Str | IrType::Char | IrType::Bool | IrType::Unit => true,
+        IrType::Json => bound == Bound::Hash,
+        _ => false,
+    };
+    if met {
+        Supply::Met
+    } else {
+        let leaf: Box<str> = match ty {
+            IrType::Float => "Float".into(),
+            IrType::Json => "value of unknown type".into(),
+            _ => "value".into(),
+        };
+        Supply::Unmet {
+            demand: CalleeDemand::Keys,
+            leaf,
         }
     }
 }
@@ -451,7 +481,13 @@ pub(super) fn check_user_instances(
         };
         for instance in refs {
             let Some(callee) = by_id.get(&instance.callee) else {
-                continue;
+                return Err((
+                    caller.id,
+                    super::bug(
+                        "ipe_lower::check_user_instances",
+                        "a callee instance names no lowered function",
+                    ),
+                ));
             };
             check_instance(callee, instance, env).map_err(|d| (caller.id, d))?;
         }
@@ -564,7 +600,7 @@ mod tests {
     use ipe_intern::Interner;
     use ipe_ir::{BoundSet, EnumPayloadTable, IrType, ModPath};
 
-    use super::{Bound, CloneEnv, Supply, bound_met_by, role_blame};
+    use super::{Bound, CloneEnv, Supply, bound_met_by, check_user_instances, role_blame};
 
     /// Run `check` with an empty classification context.
     fn with_env(check: impl FnOnce(CloneEnv<'_>)) {
@@ -605,7 +641,7 @@ mod tests {
     const fn decided_here(bound: Bound) -> bool {
         matches!(
             bound,
-            Bound::Clone | Bound::Copy | Bound::IpeRow | Bound::Eq
+            Bound::Clone | Bound::Copy | Bound::IpeRow | Bound::Eq | Bound::OrdTotal | Bound::Hash
         )
     }
 
@@ -618,6 +654,41 @@ mod tests {
             (bound, other),
             (Bound::Send, Bound::Static) | (Bound::Sync, Bound::Send | Bound::Static)
         )
+    }
+
+    /// A reference to a function the lowering never produced is an internal
+    /// bug, never a reference with nothing to check.
+    #[test]
+    fn an_instance_of_an_unlowered_callee_is_a_compiler_bug() {
+        let caller = ipe_ir::Func {
+            id: ipe_ir::FuncId::from_raw(0),
+            name: ipe_intern::Symbol::from_raw(0),
+            home: ModPath(vec![]),
+            type_params: vec![],
+            row_params: vec![],
+            params: vec![],
+            ret: IrType::Unit,
+            body: ipe_ir::Expr::Unit,
+        };
+        let instances = std::collections::HashMap::from([(
+            caller.id,
+            vec![super::CalleeInstance {
+                callee: ipe_ir::FuncId::from_raw(1),
+                span: ipe_diagnostics::Span::new(3, 5),
+                params: vec![],
+                tails: vec![],
+            }],
+        )]);
+        with_env(|env| {
+            let checked = check_user_instances(std::slice::from_ref(&caller), &instances, env);
+            assert!(
+                matches!(
+                    checked,
+                    Err((id, ipe_diagnostics::Diagnostic::CompilerBug { .. })) if id == caller.id
+                ),
+                "an unlowered callee must fail closed: {checked:?}"
+            );
+        });
     }
 
     /// Each bound reads its own bit and the bits it implies, and every bit has a bound.
@@ -866,6 +937,32 @@ mod tests {
         );
         let plain = IrType::Record(BTreeMap::from([(count, IrType::Int)]));
         assert_eq!(role_blame(env, &derivable, Bound::Eq, &plain), None);
+    }
+
+    /// A `Set` element's or `Dict` key's `Ord` and `Hash` are supplied by the
+    /// key scalars only; `Float` is refused with the key demand.
+    #[test]
+    fn keys_are_a_closed_set_without_float() {
+        with_env(|env| {
+            for bound in [Bound::OrdTotal, Bound::Hash] {
+                for ty in [IrType::Int, IrType::Str, IrType::Char, IrType::Bool] {
+                    assert_eq!(bound_met_by(env, bound, &ty), Supply::Met, "{bound:?}");
+                }
+                assert_eq!(
+                    bound_met_by(env, bound, &IrType::Float),
+                    Supply::Unmet {
+                        demand: CalleeDemand::Keys,
+                        leaf: "Float".into(),
+                    },
+                    "{bound:?}"
+                );
+                let pair = IrType::Tuple(vec![IrType::Int, IrType::Float]);
+                assert!(
+                    matches!(bound_met_by(env, bound, &pair), Supply::Unmet { .. }),
+                    "{bound:?}"
+                );
+            }
+        });
     }
 
     /// `Copy` is supplied by the scalars only; `IpeRow` by its two runtime rows only.

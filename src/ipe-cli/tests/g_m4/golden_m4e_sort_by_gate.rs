@@ -11,9 +11,9 @@
 //!   which reads by its class stem (`comparable`).
 //! * **Through a generic forwarder** (`byKey : (a -> b) -> List a -> List a`):
 //!   `IPE-T0014`, the forwarder's key variable inherits the obligation and its
-//!   instantiation does not meet it. A generic orders only the types it can
-//!   copy, so a `String` key is refused here, as the generic-ordering duty and
-//!   never as a missing `comparable`, while the direct call accepts it.
+//!   instantiation does not meet it. An ordering generic is emitted
+//!   `PartialOrd + Clone`, never `Copy`, so a `String` key is accepted here
+//!   exactly as the direct call accepts it.
 //! * **Non-equatable element** (a record holding a function): `IPE-T0014`, the
 //!   deep equality check over the pinned element.
 //!
@@ -154,15 +154,40 @@ fn sort_by_forwarder_record_key_is_ipe_t0014() {
     );
 }
 
-/// `byKey (\p -> p.name) people` — an ordering generic is emitted with a `Copy`
-/// bound, which `String` does not meet.
+/// `byKey (\p -> p.name) people` — an ordering generic is emitted
+/// `PartialOrd + Clone`, never `Copy`, so a `String` key through the forwarder
+/// is accepted, the emitted crate builds, and the sort orders the names.
 #[test]
-fn sort_by_forwarder_string_key_is_ipe_t0014() {
-    assert_gate(
-        "sort_by_wrapper_string_gate",
-        "m4e_sort_by_wrapper_string_gate_emit",
-        ipe_diagnostics::IPE_T0014,
-        "`String` is `comparable`, but a generic function orders its type variable only at",
+fn sort_by_forwarder_string_key_builds_and_orders() {
+    let name = "sort_by_wrapper_string_key";
+    let out = crate::support::scratch_root().join(format!("ipec_{name}_emit"));
+    e2e_support::scratch::fresh(&out);
+    let runtime = e2e_support::require_runtime().into_path_buf();
+    let built = crate::support::build_golden(&fixture_project(name), &out, &runtime);
+    assert!(
+        built.is_ok(),
+        "a `String` key through a generic forwarder must be accepted, got: {built:?}"
+    );
+    assert_forwarder_orders_names(name, &out);
+}
+
+/// Build and run the emitted `sort_by_wrapper_string_key` crate and assert the
+/// forwarder ordered the names. Gated on `IPE_E2E=1`.
+fn assert_forwarder_orders_names(name: &str, out: &std::path::Path) {
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        return;
+    }
+    let run = crate::support::build_and_run_emitted(name, out);
+    assert_eq!(
+        run.exit_code,
+        Some(0),
+        "must exit 0; got {:?}",
+        run.exit_code
+    );
+    assert!(
+        run.stdout.contains("a b"),
+        "the forwarder must order the names by key; got: {:?}",
+        run.stdout,
     );
 }
 

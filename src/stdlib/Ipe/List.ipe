@@ -181,7 +181,7 @@ member 9 [ 1, 2, 3 ] --> False
 member "hi" [] --> False
 ```
 -}
-member : a -> List a -> Bool
+member : equatable -> List equatable -> Bool
 member = Kernel.kernel "List_member"
 
 
@@ -402,7 +402,7 @@ sortBy identity [ 3, 1, 2 ] --> [ 1, 2, 3 ]
 sortBy Tuple.first [ ( 2, "b" ), ( 1, "a" ) ] --> [ ( 1, "a" ), ( 2, "b" ) ]
 ```
 -}
-sortBy : (a -> b) -> List a -> List a
+sortBy : (a -> comparable) -> List a -> List a
 sortBy = Kernel.kernel "List_sortBy"
 
 
@@ -418,7 +418,7 @@ sort [ 3, 1, 4, 1, 5 ] --> [ 1, 1, 3, 4, 5 ]
 sort [ "banana", "apple", "cherry" ] --> [ "apple", "banana", "cherry" ]
 ```
 -}
-sort : List a -> List a
+sort : List comparable -> List comparable
 sort = Kernel.kernel "List_sort"
 
 
@@ -475,7 +475,7 @@ sum [ 1.5, 2.5 ] --> 4.0
 An `Int` partial result outside the 64-bit range ends in a typed
 `InvalidInput` error, like the `Int` operator it folds.
 -}
-sum : List a -> a
+sum : List number -> number
 sum = Kernel.kernel "List_sum"
 
 
@@ -491,7 +491,7 @@ product [ 2.0, 0.5 ] --> 1.0
 An `Int` partial result outside the 64-bit range ends in a typed
 `InvalidInput` error, like the `Int` operator it folds.
 -}
-product : List a -> a
+product : List number -> number
 product = Kernel.kernel "List_product"
 
 
@@ -506,7 +506,7 @@ maximum [] --> Nothing
 maximum [ "banana", "apple" ] --> Just "banana"
 ```
 -}
-maximum : List a -> Maybe a
+maximum : List comparable -> Maybe comparable
 maximum = Kernel.kernel "List_maximum"
 
 
@@ -521,7 +521,7 @@ minimum [] --> Nothing
 minimum [ "banana", "apple" ] --> Just "apple"
 ```
 -}
-minimum : List a -> Maybe a
+minimum : List comparable -> Maybe comparable
 minimum = Kernel.kernel "List_minimum"
 
 
@@ -534,7 +534,7 @@ unique [] --> []
 unique [ "a", "b", "a" ] --> [ "a", "b" ]
 ```
 -}
-unique : List a -> List a
+unique : List equatable -> List equatable
 unique = Kernel.kernel "List_unique"
 
 

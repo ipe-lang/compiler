@@ -20,7 +20,7 @@ Example:
 
     import Ipe.Set as Set
 
-    unique : List comparable -> List comparable
+    unique : List Int -> List Int
     unique =
         Set.fromList >> Set.toList
 

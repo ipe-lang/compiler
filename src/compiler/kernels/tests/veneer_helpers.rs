@@ -12,7 +12,7 @@
 //! table is what must agree with it.
 
 use ipe_intern::Interner;
-use ipe_kernels::{BuiltinTag, TyShape};
+use ipe_kernels::{BuiltinTag, ElementCapability, StdlibKernel, TyShape};
 use ipe_syntax::TypeAnnotation;
 
 // ── Owned scheme representation ─────────────────────────────────────────────
@@ -146,6 +146,36 @@ impl<'i> AnnConverter<'i> {
             self.vars.push(name.to_owned());
             u8::try_from(idx).map_err(|_| format!("too many type variables: index {idx}"))
         }
+    }
+
+    /// The annotation's type-variable spellings, in first-occurrence order.
+    #[must_use]
+    pub fn var_names(&self) -> &[String] {
+        &self.vars
+    }
+
+    /// Where the converted annotation spells a class other than its kernel's element duty.
+    ///
+    /// A kernel that compares its element (`RequiresPartialEq`) must spell
+    /// every variable `equatable`; one that orders it (`RequiresOrd`) must
+    /// spell it `comparable`. Run after [`Self::convert`]. A kernel with no
+    /// element duty has nothing to check here: its other class duties live in
+    /// the type checker and are pinned there.
+    #[must_use]
+    pub fn element_class_mismatch(&self, kernel: StdlibKernel) -> Option<String> {
+        let demanded = match kernel.element_capability() {
+            Some(ElementCapability::RequiresPartialEq) => "equatable",
+            Some(ElementCapability::RequiresOrd) => "comparable",
+            _ => return None,
+        };
+        let vars = self.var_names();
+        if !vars.is_empty() && vars.iter().all(|name| name == demanded) {
+            return None;
+        }
+        Some(format!(
+            "{kernel:?} owes `{demanded}` on its element, but {m}.ipe spells {vars:?}",
+            m = self.module,
+        ))
     }
 
     /// Convert a `TypeAnnotation` to [`OwnedScheme`].

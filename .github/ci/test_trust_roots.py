@@ -156,6 +156,7 @@ def _pr(
     state: str = "open",
     login: str = "someone",
     kind: str = "User",
+    base: str = "main",
 ) -> dict:
     return {
         "state": state,
@@ -163,7 +164,7 @@ def _pr(
         "commits": 1,
         "changed_files": changed,
         "head": {"sha": head, "repo": {"id": 2 if outside else 1}},
-        "base": {"repo": {"id": 1}},
+        "base": {"repo": {"id": 1}, "ref": base},
     }
 
 
@@ -345,14 +346,42 @@ class Decision(unittest.TestCase):
         self.assertIn("no trust root", _decide(self.roots, pr, [{"filename": "src/x.rs"}], []))
 
 
+def _event(base: object = "main") -> dict:
+    """A `pull_request_target` payload for PR 7 at `HEAD`; `_ABSENT` drops `base.ref`."""
+    pr: dict = {"number": 7, "head": {"sha": HEAD}, "base": {"repo": {"id": 1}}}
+    if base is not _ABSENT:
+        pr["base"]["ref"] = base
+    return {"pull_request": pr}
+
+
+_ABSENT = object()
+
+
+class _LiveApi:
+    """A PR API whose successive `get`s return `prs` in turn (the last repeats)."""
+
+    def __init__(self, *prs: dict, files: list | None = None):
+        self.prs = list(prs)
+        self.calls = 0
+        self.files = [{"filename": "src/x.rs"}] if files is None else files
+
+    def get(self, path: str) -> dict:
+        pr = self.prs[min(self.calls, len(self.prs) - 1)]
+        self.calls += 1
+        return pr
+
+    def get_all(self, path: str) -> list:
+        return self.files if path.endswith("files") else []
+
+
 class EventRouting(unittest.TestCase):
     def test_pull_request_target(self) -> None:
-        ev = {"pull_request": {"number": 7, "head": {"sha": HEAD}}}
-        self.assertEqual(tr.pr_number_for_event("pull_request_target", ev), (7, HEAD))
+        ev = _event()
+        self.assertEqual(tr.parse_event("pull_request_target", ev), tr.PrEvent(7, HEAD, "main"))
 
     def test_merge_group(self) -> None:
         ev = {"merge_group": {"head_ref": f"refs/heads/gh-readonly-queue/main/pr-3134-{HEAD}"}}
-        self.assertEqual(tr.pr_number_for_event("merge_group", ev), (3134, None))
+        self.assertEqual(tr.parse_event("merge_group", ev), tr.QueueEvent(3134))
 
     def test_unparseable_queue_ref_fails_closed(self) -> None:
         for ref in (
@@ -362,12 +391,12 @@ class EventRouting(unittest.TestCase):
             None,
         ):
             with self.assertRaises(tr.Refused):
-                tr.pr_number_for_event("merge_group", {"merge_group": {"head_ref": ref}})
+                tr.parse_event("merge_group", {"merge_group": {"head_ref": ref}})
 
     def test_other_event_is_refused(self) -> None:
         for name in ("pull_request", "push", "pull_request_review"):
             with self.assertRaises(tr.Refused):
-                tr.pr_number_for_event(name, {"pull_request": {"number": 1, "head": {"sha": HEAD}}})
+                tr.parse_event(name, _event())
 
     def test_moved_head_fails_closed(self) -> None:
         class FakeApi:
@@ -377,7 +406,7 @@ class EventRouting(unittest.TestCase):
             def get_all(self, path: str) -> list:
                 return []
 
-        ev = {"pull_request": {"number": 7, "head": {"sha": HEAD}}}
+        ev = _event()
         with self.assertRaises(tr.Refused) as cm:
             tr.run_check(_roots(ROOTS), "pull_request_target", ev, FakeApi())  # type: ignore[arg-type]
         self.assertIn("moved", str(cm.exception))
@@ -393,10 +422,49 @@ class EventRouting(unittest.TestCase):
             def get_all(self, path: str) -> list:
                 return [{"filename": "Cargo.toml"}] if path.endswith("files") else [_review("owner", "APPROVED")]
 
-        ev = {"pull_request": {"number": 7, "head": {"sha": HEAD}}}
+        ev = _event()
         with self.assertRaises(tr.Refused) as cm:
             tr.run_check(_roots(ROOTS), "pull_request_target", ev, FakeApi())  # type: ignore[arg-type]
         self.assertIn("while it was read", str(cm.exception))
+
+    def test_moved_base_fails_closed(self) -> None:
+        with self.assertRaises(tr.Refused) as cm:
+            tr.run_check(_roots(ROOTS), "pull_request_target", _event("main"), _LiveApi(_pr(base="release")))  # type: ignore[arg-type]
+        self.assertIn("PR base moved from main to release; the newer run decides", str(cm.exception))
+
+    def test_base_moved_while_reading_fails_closed(self) -> None:
+        api = _LiveApi(_pr(base="main"), _pr(base="release"))
+        with self.assertRaises(tr.Refused) as cm:
+            tr.run_check(_roots(ROOTS), "pull_request_target", _event("main"), api)  # type: ignore[arg-type]
+        self.assertIn("base moved from main to release while it was read", str(cm.exception))
+
+    def test_unmoved_base_and_head_pass(self) -> None:
+        reason = tr.run_check(_roots(ROOTS), "pull_request_target", _event("main"), _LiveApi(_pr()))  # type: ignore[arg-type]
+        self.assertIn("no trust root", reason)
+
+    def test_absent_event_base_fails_closed(self) -> None:
+        for base in (_ABSENT, None, "", 7, "has space", "line\nbreak"):
+            with self.subTest(base=base), self.assertRaises(tr.Refused) as cm:
+                tr.run_check(_roots(ROOTS), "pull_request_target", _event(base), _LiveApi(_pr()))  # type: ignore[arg-type]
+            self.assertIn("pull_request.base.ref", str(cm.exception))
+
+    def test_absent_live_base_fails_closed(self) -> None:
+        for live in (_ABSENT, None, ""):
+            pr = _pr()
+            if live is _ABSENT:
+                del pr["base"]["ref"]
+            else:
+                pr["base"]["ref"] = live
+            for api in (_LiveApi(pr), _LiveApi(_pr(), pr)):
+                with self.subTest(live=live, second_read=len(api.prs) == 2), self.assertRaises(tr.Refused) as cm:
+                    tr.run_check(_roots(ROOTS), "pull_request_target", _event(), api)  # type: ignore[arg-type]
+                self.assertIn("base.ref", str(cm.exception))
+
+    def test_merge_group_ignores_base(self) -> None:
+        pr = _pr()
+        del pr["base"]["ref"]
+        ev = {"merge_group": {"head_ref": f"refs/heads/gh-readonly-queue/main/pr-7-{HEAD}"}}
+        self.assertIn("no trust root", tr.run_check(_roots(ROOTS), "merge_group", ev, _LiveApi(pr, _pr(base="other"))))  # type: ignore[arg-type]
 
     def test_owner_pass_reads_the_commits_endpoint(self) -> None:
         def run(commits: list) -> str:
@@ -407,7 +475,7 @@ class EventRouting(unittest.TestCase):
                 def get_all(self, path: str) -> list:
                     return {"files": [{"filename": "Cargo.toml"}], "reviews": [], "commits": commits}[path.rsplit("/", 1)[1]]
 
-            ev = {"pull_request": {"number": 7, "head": {"sha": HEAD}}}
+            ev = _event()
             return tr.run_check(_roots(ROOTS), "pull_request_target", ev, FakeApi())  # type: ignore[arg-type]
 
         self.assertIn("code owner Owner", run([_commit("owner")]))

@@ -3116,7 +3116,7 @@ fn hof_program(expr: &str) -> String {
 
 /// `List.map add xs`: each element would be the partial application `Int -> Int`,
 /// which the exact-arity runtime kernel cannot build — the callback-result
-/// obligation (`hof_kernel_result`) refuses it at type time.
+/// duty refuses it at type time.
 #[test]
 fn type_list_map_curried_callback_refused() {
     let src = hof_program("List.map add [ 1, 2, 3 ]");
@@ -3128,6 +3128,22 @@ fn type_list_map_curried_callback_refused() {
 fn type_list_map_curried_lambda_refused() {
     let src = hof_program("List.map (\\n -> \\x -> x + n) [ 1, 2, 3 ]");
     assert_rejected("type_list_map_curried_lambda", &src, "IPE-T0014");
+}
+
+/// `++` on an annotation variable has no Rust trait to become, so the whole
+/// pipeline refuses the definition (IPE-T0014) and emits no crate.
+#[test]
+fn append_on_rigid_is_refused_end_to_end() {
+    let src = format!(
+        "{HEAD}import Ipe.Io as Io\n\
+         cat : a -> a -> a\n\
+         cat x y =\n\
+         \x20   x ++ y\n\
+         main : Task Error ()\n\
+         main =\n\
+         \x20   Io.println (cat \"a\" \"b\")\n"
+    );
+    assert_rejected("append_on_rigid", &src, "IPE-T0014");
 }
 
 /// A fold whose accumulator is a function returns an arrow from its step callback.
@@ -6319,6 +6335,25 @@ fn lower_list_repeat_task_refused() {
          \x20   Task.map (\\_ -> ()) (Task.sequence (List.repeat 3 (Io.println \"x\")))\n"
     );
     assert_rejected("list_repeat_task", &src, "IPE-L0164");
+}
+
+/// A generic that keys a `Set` by its element is built `Ord`; instantiating it
+/// at `Float` (`f64` has no total order) is refused at `ipe` time rather than
+/// failing `cargo` with E0277.
+#[test]
+fn lower_user_generic_set_key_at_float_refused() {
+    let src = format!(
+        "{HEAD}import Ipe.Io as Io\n\
+         import Ipe.Set as Set\n\
+         import Ipe.String as String\n\
+         count : List a -> Int\n\
+         count xs =\n\
+         \x20   Set.size (Set.fromList xs)\n\
+         main : Task Error ()\n\
+         main =\n\
+         \x20   Io.println (String.fromInt (count [ 1.5, 2.5 ]))\n"
+    );
+    assert_rejected("user_generic_set_key_at_float", &src, "IPE-L0164");
 }
 
 /// Every emitted user generic is `Clone`; instantiating one with a `Task` is refused.

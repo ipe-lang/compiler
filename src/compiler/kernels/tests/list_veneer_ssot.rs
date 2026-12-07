@@ -54,7 +54,9 @@ const LIST_KERNELS: &[(StdlibKernel, &str)] = &[
     (StdlibKernel::ListZip, "zip"),
     (StdlibKernel::ListSortBy, "sortBy"),
     (StdlibKernel::ListSortWith, "sortWith"),
+    (StdlibKernel::ListSort, "sort"),
     (StdlibKernel::ListSum, "sum"),
+    (StdlibKernel::ListProduct, "product"),
     (StdlibKernel::ListMaximum, "maximum"),
     (StdlibKernel::ListMinimum, "minimum"),
     (StdlibKernel::ListUnique, "unique"),
@@ -118,6 +120,9 @@ fn list_veneer_annotation_matches_kernel_scheme_shape() {
             }
         };
 
+        if let Some(mismatch) = conv.element_class_mismatch(kernel) {
+            failures.push(format!("{fn_name}: {mismatch}"));
+        }
         if from_annotation != from_shape {
             failures.push(format!(
                 "{fn_name}: annotation {from_annotation:?} ≠ scheme_shape {from_shape:?}"

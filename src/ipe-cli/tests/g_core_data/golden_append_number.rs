@@ -7,7 +7,7 @@
 //! (it does not). ipe accepted (exit 0) and emitted Rust that `cargo`
 //! rejected — a seal violation.
 //!
-//! Fix: before pinning to `Int`, call `concrete_super_ok(interner, bounds,
+//! Fix: before pinning to `Int`, call `super_bounds_satisfied(interner, bounds,
 //! &int_ty)`. If it returns false, emit `super_unsatisfied` (IPE-T0014)
 //! instead of the structural pin.
 

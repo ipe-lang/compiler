@@ -61,7 +61,7 @@ fail msg =
     Failed msg
 
 
-equal : a -> a -> TestResult
+equal : equatable -> equatable -> TestResult
 equal expected actual =
     if expected == actual then
         Passed
@@ -75,7 +75,7 @@ equal expected actual =
             )
 
 
-notEqual : a -> a -> TestResult
+notEqual : equatable -> equatable -> TestResult
 notEqual expected actual =
     if expected /= actual then
         Passed

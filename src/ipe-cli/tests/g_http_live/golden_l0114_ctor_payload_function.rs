@@ -15,20 +15,15 @@
 //!   (`Maybe`/`Result` `map`, `map2..5`, `mapError`, `andMap`, and the
 //!   collection HOFs — derived by `StdlibKernel::hof_result_vars`, checked by
 //!   `hof_result_vars_match_scheme_shapes` in `ipe_types`) to a
-//!   `TyBounds::hof_kernel_result()` obligation, checked at type-check time
-//!   (`ipe_types::infer`) BEFORE lowering ever runs. The obligation covers the
-//!   whole kernel set (a `Result.map` bypass otherwise slips through) and fails
-//!   CLOSED on a bare `Ty::Var` (an annotated double forwarder's skolem
-//!   otherwise escapes). Scoping it to `andMap` alone, or failing OPEN on a
-//!   variable, reopens those bypasses.
+//!   callback-result duty, judged on the solved type at type-check time
+//!   (`ipe_types::infer`) BEFORE lowering ever runs. The duty covers the
+//!   whole kernel set (a `Result.map` bypass otherwise slips through).
 //!   This is a TYPE-LEVEL check, so it survives arbitrary Ipê-level
-//!   aliasing by construction. It
-//!   surfaces as ONE diagnostic, `IPE-T0014` (`SuperTypeUnsatisfied`, the
-//!   plain-callback-result duty), whether `andMap` is called directly — the
-//!   obligated variable meets a concrete `Fun` at the unifier's head check —
-//!   or through an annotated generic forwarder, where the obligation lifts
-//!   onto the forwarder's skolem and is re-checked at each external call
-//!   site. Never a cargo failure.
+//!   aliasing by construction. A direct call surfaces as `IPE-T0014`
+//!   (`SuperTypeUnsatisfied`, the plain-callback-result duty); a function
+//!   reaching the callback through an annotated generic forwarder is refused
+//!   where it instantiates the forwarder's generic slot (`IPE-L0107`). Never a
+//!   cargo failure.
 //! * T3 Tier 1 (backstop) — `reject_hof_callback_function_result`
 //!   (`IPE-L0154`), inside `lower_callee` itself (the single funnel every
 //!   kernel/top-level reference resolves through). It reads the kernel
@@ -43,7 +38,9 @@
 //!
 //! Every shape the incident history found (or the revised design's fixture
 //! matrix names) gets its own red (still correctly rejected) fixture, each
-//! going through `assert_hof_curried_rejected` (IPE-T0014 only):
+//! pinned to the code the front end refuses it with: IPE-T0014 where the
+//! kernel reference's own callback result solves to a function, IPE-L0107
+//! where a function instantiates a typed forwarder's generic slot:
 //!
 //! | Shape | Fixture | Observed code |
 //! |---|---|---|
@@ -52,19 +49,19 @@
 //! | Bare, point-free top-level re-export | `and_map_bare_alias_stays_gated` | IPE-T0014 |
 //! | Higher-order argument | `and_map_higher_order_arg_stays_gated` | IPE-T0014 |
 //! | Record-field extraction | `and_map_record_field_stays_gated` | IPE-T0014 (Tier 2 fires before the pipeline reaches the unrelated IPE-L0107 record-field gate — see the test's own doc comment) |
-//! | Annotated generic forwarder | `and_map_forwarder_curried_is_t0014` | IPE-T0014 |
-//! | **Annotated DOUBLE forwarder** | `and_map_annotated_double_forwarder_curried` | IPE-T0014 (fail-closed at the inner `am1` reference) |
-//! | Annotated double forwarder, SAFE arity-1 payload | `and_map_annotated_double_forwarder_arity1` | IPE-T0014 (conservative reject; a documented precision loss matching `Math.min`'s conservatism on the identical shape) |
-//! | Annotated TRIPLE forwarder | `and_map_triple_forwarder_curried` | IPE-T0014 (rejected at the first hop) |
-//! | Eta-reduced annotated forwarder (`am2 = am1`) | `and_map_eta_reduced_forwarder_curried` | IPE-T0014 |
-//! | Unannotated same-module double forwarder | `and_map_untyped_double_forwarder_curried` (+ green twin `…_arity1`) | IPE-T0014 (concrete found-type via `CLocal`; green twin ACCEPTED, runs, prints 42) |
-//! | Cross-module UNANNOTATED double forwarder | `and_map_cross_module_untyped_forwarder_curried` | IPE-T0014 |
+//! | Annotated generic forwarder | `and_map_forwarder_curried_is_t0014` | IPE-L0107 |
+//! | **Annotated DOUBLE forwarder** | `and_map_annotated_double_forwarder_curried` | IPE-L0107 (at `main`'s use of `am2`) |
+//! | Annotated double forwarder, SAFE arity-1 payload | `and_map_annotated_double_forwarder_arity1` | ACCEPTED, runs, prints 42 |
+//! | Annotated TRIPLE forwarder | `and_map_triple_forwarder_curried` | IPE-L0107 |
+//! | Eta-reduced annotated forwarder (`am2 = am1`) | `and_map_eta_reduced_forwarder_curried` | IPE-L0107 |
+//! | Unannotated same-module double forwarder | `and_map_untyped_double_forwarder_curried` (+ green twin `…_arity1`) | IPE-L0107 (at `am2`'s use of the typed `am1`; green twin ACCEPTED, runs, prints 42) |
+//! | Cross-module UNANNOTATED double forwarder | `and_map_cross_module_untyped_forwarder_curried` | IPE-L0107 |
 //! | **`Result.map` curried callback** | `map_curried_stays_gated` (Maybe variant) | IPE-T0014 (`map`/`map2..5`/`mapError` share the same FnOnce-vs-flattened hazard as `andMap`, otherwise reaching cargo as E0277) |
 //! | `Maybe.map2` arity-3 callback | `map2_extra_arity_stays_gated` (+ exact-arity green twin) | IPE-T0014 |
 //! | `Result.mapError` curried callback | `map_error_curried_stays_gated` (+ arity-1 green twin) | IPE-T0014 |
 //! | Bare re-export of `Result.map` | `map_bare_alias_stays_gated` | IPE-T0014 |
 //! | **User applicative `map2` via `Result.map`+`andMap`** | `user_map2_via_andmap_stays_gated` | IPE-T0014 (cargo-fails even at a SAFE arity-2 use without the generalized obligation) |
-//! | Annotated `map` forwarder, curried | `map_annotated_forwarder_curried_is_t0014` (+ arity-1 green twin) | IPE-T0014 |
+//! | Annotated `map` forwarder, curried | `map_annotated_forwarder_curried_is_t0014` (+ arity-1 green twin) | IPE-L0107 |
 //! | `Result.andThen` returning `Ok fn` | `and_then_fn_payload_accepted` | n/a — accepted (`andThen` needs NO obligation, Con-headed callback result; a callback legitimately returning `Ok fn` stays ACCEPTED and computes 42) |
 //! | Import alias | *(not constructible)* | n/a (`Result`/`Maybe` are compiler-kernel qualifiers in `ipe-lang`, not backed by an importable Ipe-source module — `crates/ipe_canon/src/resolve.rs`'s fixed kernel-qualifier list — so there is no module to `import … as …`) |
 //! | Cross-module annotated wrapper, reused at 2 different arity-1 types | `and_map_cross_module_wrapper_accepted` | design doc's `T3.residual` row — must stay ACCEPTED (proves Tier 2 does not over-reject) | n/a — accepted |
@@ -353,13 +350,11 @@ fn and_map_cross_module_annotated_wrapper_accepted() {
 
 /// The "forwarder" companion of `and_map_cross_module_annotated_wrapper_accepted`:
 /// the SAME annotated `andMapAlias` wrapper, this time instantiated at a
-/// CURRIED (arity >= 3) payload. Proves the deferred
-/// `SuperTypeUnsatisfied` (`IPE-T0014`) path fires with the same code the
-/// direct-call fixtures above get — the obligation propagates onto the wrapper's own annotation skolem and
-/// is re-verified at THIS external call site, exactly like `Math.min`'s
-/// `pickMin` forwarder gate.
+/// CURRIED (arity >= 3) payload. The wrapper's signature carries no hidden
+/// bound; the function binding its generic `b` at THIS external call site is
+/// refused there as IPE-L0107.
 #[test]
-fn and_map_forwarder_curried_is_ipe_t0014() {
+fn and_map_forwarder_curried_is_refused_at_the_use() {
     let root = repo_root();
     let golden_project = fixture_src_dir(&root, "and_map_forwarder_curried_is_t0014");
     let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
@@ -373,9 +368,9 @@ fn and_map_forwarder_curried_is_ipe_t0014() {
     };
     assert_eq!(
         code,
-        Some(ipe_diagnostics::IPE_T0014),
-        "a curried payload through an ANNOTATED andMap forwarder must surface \
-         the SuperTypeUnsatisfied diagnostic (IPE-T0014), got: {built:?}"
+        Some(ipe_diagnostics::IPE_L0107),
+        "a curried payload through an ANNOTATED andMap forwarder must be \
+         refused at the use as IPE-L0107, got: {built:?}"
     );
 }
 
@@ -451,10 +446,9 @@ fn fn_carrier_reuse_gated() {
 
 // ── T3: forwarder-escape family ──
 
-/// Assert `name` is rejected with IPE-T0014 specifically (the deferred
-/// `check_scheme_applications` path — the fail-closed `Ty::Var` arm or a
-/// concrete `Fun` found at a forwarder's own external call site).
-fn assert_rejected_t0014(name: &str) {
+/// Assert `name` is rejected with IPE-L0107: a function instantiating a
+/// typed forwarder's generic slot, refused at the use that binds it.
+fn assert_rejected_l0107(name: &str) {
     let root = repo_root();
     let (built, _out) = built_code(&root, name);
     let code = match &built {
@@ -463,9 +457,9 @@ fn assert_rejected_t0014(name: &str) {
     };
     assert_eq!(
         code,
-        Some(ipe_diagnostics::IPE_T0014),
-        "{name}: must be rejected with IPE-T0014 (fail-closed forwarder-escape \
-         path), got: {built:?}"
+        Some(ipe_diagnostics::IPE_L0107),
+        "{name}: must be rejected with IPE-L0107 (a function at a forwarder's \
+         generic slot), got: {built:?}"
     );
 }
 
@@ -496,65 +490,62 @@ fn assert_accepted_runs(name: &str, expected_stdout: &str) {
 
 /// An ANNOTATED double forwarder (`am2 x f = am1 x f` over
 /// `am1 x f = Result.andMap x f`, both with explicit signatures) applied to
-/// an arity-2 payload. `am1`'s obligated `b` instantiates to `am2`'s own
-/// annotation skolem; `check_scheme_applications` is one-shot (no bound
-/// transfer), so a fail-OPEN `Ty::Var` arm would let the payload
-/// flow unguarded to `main`'s call of `am2` — reaching `cargo build` as
-/// E0308. The fail-closed arm rejects the inner `am1` reference, exactly as
-/// `Math.min`'s `ord` obligation does on the identical shape.
+/// an arity-2 payload. Inside each forwarder the kernel's callback result is
+/// the rigid `b`, which discharges the callback duty; the function binding
+/// `am2`'s `b` at `main`'s use is refused there, never reaching `cargo build`.
 #[test]
 fn and_map_annotated_double_forwarder_curried_rejected() {
-    assert_rejected_t0014("and_map_annotated_double_forwarder_curried");
+    assert_rejected_l0107("and_map_annotated_double_forwarder_curried");
 }
 
-/// Documented PRECISION LOSS companion: the same annotated double forwarder
-/// at a SAFE arity-1 payload is conservatively rejected too (fail-closed on
-/// the escaped skolem — cross-binding obligation propagation is not yet
-/// supported for ANY bound; `Math.min` behaves identically). This test pins
-/// the CLEAN diagnostic: the two sound outcomes are reject-both (this) or a
-/// genuine bound-transfer accepting arity-1 and rejecting arity-2 at
-/// `main`; accept-both is a seal violation. If this test
-/// ever starts FAILING because the program is ACCEPTED, that is only
-/// correct if cross-binding propagation is implemented — in that case the curried
-/// sibling above MUST still be rejected AND this fixture's emitted crate
-/// MUST build and print 42; anything else is this shape regressing.
+/// The same annotated double forwarder at a SAFE arity-1 payload is
+/// accepted, and its emitted crate builds and prints 42: no hidden bound
+/// rides the forwarders' signatures, and the curried sibling above stays
+/// refused at its use.
 #[test]
-fn and_map_annotated_double_forwarder_arity1_conservatively_rejected() {
-    assert_rejected_t0014("and_map_annotated_double_forwarder_arity1");
+fn and_map_annotated_double_forwarder_arity1_accepted() {
+    assert_accepted_runs("and_map_annotated_double_forwarder_arity1", "42");
 }
 
-/// Triple forwarder — escape depth is irrelevant; rejected at the first hop.
+/// A typed forwarder over `List.map` (`mapIt : (a -> b) -> List a -> List b`)
+/// at a plain callback is accepted, and its emitted crate builds and prints
+/// `2,3`: the forwarder's signature carries no hidden requirement.
+#[test]
+fn typed_strict_forwarder_builds_and_runs() {
+    assert_accepted_runs("typed_strict_forwarder", "2,3");
+}
+
+/// Triple forwarder — escape depth is irrelevant; refused at the outer use.
 #[test]
 fn and_map_triple_forwarder_curried_rejected() {
-    assert_rejected_t0014("and_map_triple_forwarder_curried");
+    assert_rejected_l0107("and_map_triple_forwarder_curried");
 }
 
-/// Eta-reduced annotated forwarder (`am2 = am1`, bare reference) — the
-/// `SchemeApp` records at the bare reference; same fail-closed rejection.
+/// Eta-reduced annotated forwarder (`am2 = am1`, bare reference) — refused
+/// where `main` binds `am2`'s generic slot to a function.
 #[test]
 fn and_map_eta_reduced_forwarder_curried_rejected() {
-    assert_rejected_t0014("and_map_eta_reduced_forwarder_curried");
+    assert_rejected_l0107("and_map_eta_reduced_forwarder_curried");
 }
 
-/// Unannotated same-module double forwarder, arity-2 — `CLocal` sharing
-/// keeps the solved type CONCRETE at the check, so this rejects with the
-/// precise found-type (no precision loss where the solver can see through).
+/// Unannotated same-module double forwarder, arity-2 — the untyped `am2`
+/// stays monomorphic, so its use of the typed `am1` binds `am1`'s generic
+/// slot to the function and is refused there.
 #[test]
 fn and_map_untyped_double_forwarder_curried_rejected() {
-    assert_rejected_t0014("and_map_untyped_double_forwarder_curried");
+    assert_rejected_l0107("and_map_untyped_double_forwarder_curried");
 }
 
 /// GREEN twin: the same unannotated same-module double forwarder at an
-/// arity-1 payload stays ACCEPTED and computes 42 — proves the fail-closed
-/// `Ty::Var` arm did not over-reject the concretely-solvable path.
+/// arity-1 payload stays ACCEPTED and computes 42.
 #[test]
 fn and_map_untyped_double_forwarder_arity1_accepted() {
     assert_accepted_runs("and_map_untyped_double_forwarder_arity1", "42");
 }
 
-/// Cross-module UNANNOTATED double forwarder — the Boundary-Scheme-Promotion
-/// escape (the quantified var is a bare `Ty::Var` at the check inside `Lib`);
-/// fail-closed rejects it.
+/// Cross-module UNANNOTATED double forwarder — Boundary Scheme Promotion
+/// quantifies `am2` inside `Lib`, so `Main`'s use instantiates its generic
+/// slot at the function and is refused there.
 #[test]
 fn and_map_cross_module_untyped_forwarder_curried_rejected() {
     let root = repo_root();
@@ -570,9 +561,9 @@ fn and_map_cross_module_untyped_forwarder_curried_rejected() {
     };
     assert_eq!(
         code,
-        Some(ipe_diagnostics::IPE_T0014),
+        Some(ipe_diagnostics::IPE_L0107),
         "cross-module unannotated double forwarder at a curried payload must \
-         be rejected with IPE-T0014, got: {built:?}"
+         be rejected with IPE-L0107, got: {built:?}"
     );
 }
 
@@ -627,28 +618,24 @@ fn map_bare_alias_stays_gated() {
 }
 
 /// A user-written applicative `map2` over `Result.map` + `Result.andMap`.
-/// Without the generalized obligation this cargo-fails as E0277 even at a SAFE
-/// arity-2 use — `Result.map`'s callback result escapes into the annotation
-/// skolem chain unchecked, and `myMap2` itself carries no obligation. The
-/// generalized `Result.map` obligation rejects the definition's kernel
-/// reference itself (conservative: the same fail-closed treatment as every
-/// other forwarder-escape; the workaround is the built-in `Result.map2`).
+/// Without the callback duty this cargo-fails as E0277 even at a SAFE arity-2
+/// use. Inside `myMap2`, `Result.map`'s callback `f` returns `b -> c`, a
+/// function at the definition itself, so the duty refuses the kernel
+/// reference there (the workaround is the built-in `Result.map2`).
 #[test]
 fn user_map2_via_andmap_stays_gated() {
     assert_hof_curried_rejected("user_map2_via_andmap_stays_gated");
 }
 
 /// Annotated generic forwarder around `Result.map` at a curried callback —
-/// the deferred `SchemeApp` path, map-family mirror of
-/// `and_map_forwarder_curried_is_ipe_t0014`.
+/// map-family mirror of `and_map_forwarder_curried_is_refused_at_the_use`.
 #[test]
-fn map_annotated_forwarder_curried_is_ipe_t0014() {
-    assert_rejected_t0014("map_annotated_forwarder_curried_is_t0014");
+fn map_annotated_forwarder_curried_is_refused_at_the_use() {
+    assert_rejected_l0107("map_annotated_forwarder_curried_is_t0014");
 }
 
 /// GREEN twin: the same annotated map forwarder at an arity-1 callback stays
-/// accepted — the obligation lifts onto the forwarder's own skolem and
-/// re-verifies concretely (at `Int`) at the external call site.
+/// accepted — the forwarder's `b` binds `Int` at the external call site.
 #[test]
 fn map_annotated_forwarder_arity1_accepted() {
     assert_accepted_runs("map_annotated_forwarder_arity1_accepted", "42");
