@@ -54,10 +54,11 @@ fn record_alias(name: &str, names: &[String]) -> String {
 
 /// `decoder : Decode.Decoder ty`, a `succeed ctor` pipeline over `names` with `module`'s `int`.
 fn pipeline(decoder: &str, ty: &str, ctor: &str, module: &str, names: &[String]) -> String {
-    let steps: String = names
+    let steps = names
         .iter()
         .map(|n| format!("\n        |> Pipeline.required \"{n}\" {module}.int"))
-        .collect();
+        .collect::<Vec<_>>()
+        .concat();
     format!(
         "{decoder} : {module}.Decoder {ty}\n{decoder} =\n    {module}.succeed {ctor}{steps}\n\n\n"
     )
