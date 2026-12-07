@@ -10,7 +10,7 @@ use ipe_intern::Interner;
 use ipe_syntax::TypeAnnotation;
 
 /// The veneer source, read at compile time so the test is hermetic.
-const TEST_IPE: &str = include_str!("../../../stdlib/Ipe/Test.ipe");
+const TEST_IPE: &str = include_str!("../../../../stdlib/Ipe/Test.ipe");
 
 /// The comparing assertions in `Test.ipe`.
 const COMPARING: &[&str] = &["equal", "notEqual"];

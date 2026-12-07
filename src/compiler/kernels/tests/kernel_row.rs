@@ -13,8 +13,13 @@ use std::path::PathBuf;
 
 use ipe_kernels::{RuntimeModule, StdlibKernel};
 
+#[path = "kernel_row/basics_veneer_ssot.rs"]
+mod basics_veneer_ssot;
 #[path = "kernel_row/runtime_bounds.rs"]
 mod runtime_bounds;
+#[path = "kernel_row/test_veneer_ssot.rs"]
+mod test_veneer_ssot;
+mod veneer_helpers;
 
 /// `def()` is a pure projection: every field must equal what the authoritative
 /// method it delegates to returns.

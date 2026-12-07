@@ -11,14 +11,12 @@
 //! `kernel_veneer_declares_the_class_its_kernel_owes` derives the same classes
 //! from the kernel duties themselves.
 
-mod veneer_helpers;
-
+use crate::veneer_helpers::{AnnConverter, shape_to_owned};
 use ipe_intern::Interner;
 use ipe_kernels::StdlibKernel;
-use veneer_helpers::{AnnConverter, shape_to_owned};
 
 /// The veneer source, read at compile time so the test is hermetic.
-const BASICS_IPE: &str = include_str!("../../../stdlib/Ipe/Basics.ipe");
+const BASICS_IPE: &str = include_str!("../../../../stdlib/Ipe/Basics.ipe");
 
 /// Each Basics kernel, its name in `Basics.ipe`, and the variable spellings
 /// its annotation must carry in first-occurrence order.

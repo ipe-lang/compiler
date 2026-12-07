@@ -168,10 +168,16 @@ fn sort_by_forwarder_string_key_builds_and_orders() {
         built.is_ok(),
         "a `String` key through a generic forwarder must be accepted, got: {built:?}"
     );
+    assert_forwarder_orders_names(name, &out);
+}
+
+/// Build and run the emitted `sort_by_wrapper_string_key` crate and assert the
+/// forwarder ordered the names. Gated on `IPE_E2E=1`.
+fn assert_forwarder_orders_names(name: &str, out: &std::path::Path) {
     if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
         return;
     }
-    let run = crate::support::build_and_run_emitted(name, &out);
+    let run = crate::support::build_and_run_emitted(name, out);
     assert_eq!(
         run.exit_code,
         Some(0),
