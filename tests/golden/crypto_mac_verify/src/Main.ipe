@@ -1,9 +1,10 @@
 module Main exposing (main)
 
 import Ipe.Bytes as Bytes
-import Ipe.Char
 import Ipe.Crypto as Crypto
 import Ipe.Io as Io
+import Ipe.List as List
+import Ipe.Maybe as Maybe
 import Ipe.String
 
 -- `Crypto.macFromHex` + `Crypto.verifyHmacSha256` — RFC 4231 test case 1.
@@ -40,9 +41,9 @@ verdict key message hex =
 
 main =
     let
-        rawKey = String.repeat 20 (String.fromChar (Char.fromCode 11))
+        rawKey = Bytes.fromList (List.repeat 20 11)
     in
-    case Crypto.keyFromBytes rawKey of
+    case Maybe.andThen Crypto.keyFromBytes rawKey of
         Nothing ->
             Io.println "error: key construction failed"
 

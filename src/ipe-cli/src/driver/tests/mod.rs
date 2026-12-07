@@ -2880,16 +2880,18 @@ fn shipped_artifact_builds_are_release() {
     );
 }
 
-/// A production IR-cache hit on a `Debug.*` program blames the in-memory entry text.
+/// A release build hitting a development build's cached `Debug.*` IR is
+/// refused with the front end's homed IPE-L0140.
 ///
-/// The IR tier's key omits the build intent, so a development build
-/// seeds it and a release build of the same source hits it, then refuses
-/// with IPE-L0140. The refusal renders against the entry source the build
-/// already holds, never a fresh read of `blame_path`, whose disk bytes here
-/// differ.
+/// The IR tier's key omits the build intent, so a development build seeds
+/// it and a release build of the same source hits it. The emitter refuses a
+/// `Debug.*` module in a Release emit, so the hit falls through to the full
+/// pipeline, which refuses with IPE-L0140 rendered against the entry source
+/// the build already holds, never a fresh read of `blame_path`, whose disk
+/// bytes here differ.
 #[cfg(unix)] // a cache hit needs a file identity check
 #[test]
-fn production_ir_cache_hit_blames_the_in_memory_entry_source() {
+fn a_release_ir_cache_hit_on_debug_falls_through_to_the_homed_refusal() {
     let runtime = RuntimeSource::Embedded;
     let tmp =
         ipe_test_temp::temp_root().join(format!("ipec-ir-cache-blame-{}", std::process::id()));
@@ -2953,8 +2955,9 @@ fn production_ir_cache_hit_blames_the_in_memory_entry_source() {
     assert_eq!(dev_outcome, CacheOutcome::Miss);
     assert_eq!(
         release_outcome,
-        CacheOutcome::IrHit,
-        "the release build must take the IR-cache fast path under test"
+        CacheOutcome::Miss,
+        "the emitter refuses the cached development IR, so the release build \
+         falls through to the full pipeline"
     );
     assert!(
         matches!(release, Err(CliError::Pipeline { .. })),

@@ -28,6 +28,13 @@ Security notes:
     `String`.  Construct a `Key` via `keyFromString`, `keyFromBytes`, or a
     password-derivation function; there is no way to encrypt or derive with a
     bare `String` key.
+  * A `Key` holds raw key bytes and nothing else, scrubbed from memory when
+    dropped.  Refusals: `keyFromString`/`keyFromBytes` return `Nothing` for
+    an empty key; every AEAD function returns `Err` unless the key is exactly
+    32 raw bytes, and that error names the length, never a key byte.
+  * Two `Mac`s, or two `Digest`s, are equal only when they come from the
+    same algorithm and hold the same bytes; the bytes compare in constant
+    time.
 
 ## `sha256`
 
@@ -187,18 +194,20 @@ recomputes it and compares in constant time.
 keyFromString : String -> Maybe Key
 ```
 
-Wrap a string as a `Key`: the string's bytes are the key material as
-given, with no hex or other decoding.  Returns `Nothing` for an empty
+Wrap a string as a `Key`: the string's UTF-8 bytes are the key material
+as given, with no hex or other decoding.  Returns `Nothing` for an empty
 key; a wrong-length key for a given algorithm fails closed at that
-algorithm's boundary (e.g. AEAD requires a 32-byte key).
+algorithm's boundary (AEAD requires exactly 32 bytes).
 
 ## `keyFromBytes`
 
 ```ipe
-keyFromBytes : String -> Maybe Key
+keyFromBytes : Bytes -> Maybe Key
 ```
 
-Parse raw bytes (as Ipe `String`/`Bytes`) into a `Key`.
+Wrap raw bytes as a `Key`, any byte values.  Returns `Nothing` when
+empty; a wrong-length key fails closed at the algorithm's boundary, as for
+`keyFromString`.
 
 ## `macToHex`
 

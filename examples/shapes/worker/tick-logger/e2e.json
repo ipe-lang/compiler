@@ -4,7 +4,7 @@
         {
             "args": [],
             "expectExit": 0,
-            "expectStdoutContains": ["tick 1", "tick 2", "tick 3"]
+            "expectStdout": "tick 1\ntick 2\ntick 3\n"
         }
     ]
 }

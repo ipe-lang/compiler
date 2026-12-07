@@ -464,6 +464,12 @@ const DEBUG_SITES: &[DebugSite] = &[
         why: DIAGNOSTIC,
     },
     DebugSite {
+        file: "rust/src/target_kernels.rs",
+        func: "refuse_unavailable_site",
+        count: 1,
+        why: DIAGNOSTIC,
+    },
+    DebugSite {
         file: "src/lib.rs",
         func: NO_FUNC,
         count: 1,

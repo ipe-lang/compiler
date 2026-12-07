@@ -19,19 +19,35 @@ pub fn ct_bytes_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && bool::from(a.ct_eq(b))
 }
 
-/// Emit a constant-time `PartialEq` impl for a newtype `$t` whose inner field
-/// exposes `.as_bytes()` (a `String` or a `MacTag`).
+/// Emit a constant-time `PartialEq` impl for a newtype `$t` over its inner field `self.0`.
 ///
-/// The generated impl delegates to [`ct_bytes_eq`] over the `.as_bytes()`
-/// of the inner field (accessed as `self.0`). A type that invokes
-/// this macro MUST NOT also carry `#[derive(PartialEq)]`: the two impls
-/// conflict (E0119), making the timing-unsafe derive a hard compile error —
-/// the structural guarantee that the class stays closed.
+/// Two forms:
+/// - `impl_ct_eq!(T)`: the inner field is a byte carrier (`AsRef<[u8]>`: a
+///   `String`, a `Zeroizing<Vec<u8>>`); equality is [`ct_bytes_eq`] over it.
+/// - `impl_ct_eq!(tagged T)`: the inner field is an algorithm-tagged enum with
+///   an `as_bytes()` accessor (`MacTag`, `DigestTag`). The variant (public
+///   metadata) is compared first, then the bytes in constant time, so two
+///   outputs of different algorithms are unequal whatever their widths.
+///
+/// A type that invokes this macro MUST NOT also carry `#[derive(PartialEq)]`:
+/// the two impls conflict (E0119), making the timing-unsafe derive a hard
+/// compile error — the structural guarantee that the class stays closed.
 macro_rules! impl_ct_eq {
+    (tagged $t:ty) => {
+        impl PartialEq for $t {
+            fn eq(&self, other: &Self) -> bool {
+                ::core::mem::discriminant(&self.0) == ::core::mem::discriminant(&other.0)
+                    && $crate::ct_eq::ct_bytes_eq(self.0.as_bytes(), other.0.as_bytes())
+            }
+        }
+    };
     ($t:ty) => {
         impl PartialEq for $t {
             fn eq(&self, other: &Self) -> bool {
-                $crate::ct_eq::ct_bytes_eq(self.0.as_bytes(), other.0.as_bytes())
+                $crate::ct_eq::ct_bytes_eq(
+                    ::core::convert::AsRef::<[u8]>::as_ref(&self.0),
+                    ::core::convert::AsRef::<[u8]>::as_ref(&other.0),
+                )
             }
         }
     };
@@ -80,5 +96,34 @@ mod tests {
             other[i] = other[i].wrapping_add(1);
             assert!(!ct_bytes_eq(base, &other));
         }
+    }
+
+    /// Same-width outputs of two algorithms, the shape `tagged` equality must tell apart.
+    #[derive(Clone)]
+    enum ProbeTag {
+        First([u8; 4]),
+        Second([u8; 4]),
+    }
+
+    impl ProbeTag {
+        fn as_bytes(&self) -> &[u8] {
+            match self {
+                Self::First(b) | Self::Second(b) => b,
+            }
+        }
+    }
+
+    struct Probe(ProbeTag);
+
+    crate::ct_eq::impl_ct_eq!(tagged Probe);
+
+    /// Equal bytes under different algorithm tags are unequal: the tag decides,
+    /// never the width.
+    #[test]
+    fn tagged_equality_refuses_equal_bytes_under_another_tag() {
+        let bytes = [1, 2, 3, 4];
+        assert!(Probe(ProbeTag::First(bytes)) != Probe(ProbeTag::Second(bytes)));
+        assert!(Probe(ProbeTag::First(bytes)) == Probe(ProbeTag::First(bytes)));
+        assert!(Probe(ProbeTag::Second(bytes)) != Probe(ProbeTag::Second([1, 2, 3, 5])));
     }
 }

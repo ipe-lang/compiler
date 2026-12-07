@@ -2,45 +2,41 @@ module Main exposing (main)
 
 import Ipe.Io as Io
 import Ipe.Maybe as Maybe exposing (Maybe(..))
+import Ipe.Net as Net
+import Ipe.Result as Result
 import Ipe.String as String
 
 
 -- Parse, don't validate: turn untyped input into a typed value ONCE, at the
--- boundary. A `Port` cannot be built out of range, so every function downstream
--- that holds one already knows it is 1..65535 — no re-checking, no invalid state.
-type alias Port =
-    { number : Int }
-
-
--- The boundary parser: `String -> Maybe Port`. The `Maybe` in the return type is
--- the whole point — an un-parsable or out-of-range string cannot produce a `Port`,
--- so a caller must handle the `Nothing` before it can touch a `.number`.
-parsePort : String -> Maybe Port
+-- boundary. `Net.Port` is opaque and `Net.fromInt` is its only constructor, so
+-- every function downstream that holds one already knows it is 1..65535 — no
+-- re-checking, no invalid state.
+--
+-- The boundary parser: `String -> Maybe Net.Port`. `String.toInt` refuses text
+-- that is not a number and `Net.fromInt` refuses a number outside 1..65535, so a
+-- caller must handle the `Nothing` before it holds a port.
+parsePort : String -> Maybe Net.Port
 parsePort raw =
     case String.toInt raw of
         Nothing ->
             Nothing
 
         Just n ->
-            if n > 0 && n <= 65535 then
-                Just { number = n }
-
-            else
-                Nothing
+            Result.toMaybe (Net.fromInt n)
 
 
--- Downstream code takes a `Port`, never a raw `String` or `Int`. It cannot be
+-- Downstream code takes a `Net.Port`, never a raw `String` or `Int`. It cannot be
 -- handed an invalid port, so it does no checking of its own.
-describe : Port -> String
-describe port_ =
-    "listening on " ++ String.fromInt port_.number
+describe : Net.Port -> String
+describe port =
+    "listening on " ++ String.fromInt (Net.toInt port)
 
 
 report : String -> String
 report raw =
     case parsePort raw of
-        Just port_ ->
-            describe port_
+        Just port ->
+            describe port
 
         Nothing ->
             "rejected " ++ raw ++ ": not a port in 1..65535"

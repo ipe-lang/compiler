@@ -5869,7 +5869,7 @@ fn canonicalise_pattern(
             // (the binding of each as a local happens in `bind_pattern_names`).
             canon::Pattern_::PRecord(fields.clone())
         }
-        src::Pattern_::PInt(n) => canon::Pattern_::PInt(*n),
+        src::Pattern_::PInt(n) => canon::Pattern_::PInt(n.value()),
         src::Pattern_::PBool(b) => canon::Pattern_::PBool(*b),
         src::Pattern_::PChar(c) => canon::Pattern_::PChar(c.clone()),
         src::Pattern_::PStr(s) => canon::Pattern_::PStr(s.clone()),
@@ -5936,7 +5936,7 @@ fn canonicalise_pattern(
 fn canonicalise_expr(e: &src::Expr, env: &Env, cx: &mut ResolveCx<'_>) -> DResult<canon::Expr> {
     let span = e.span;
     let node = match &e.value {
-        src::Expr_::Int(n) => canon::Expr_::Int(*n),
+        src::Expr_::Int(n) => canon::Expr_::Int(n.value()),
         src::Expr_::Float(f) => canon::Expr_::Float(*f),
         src::Expr_::Str(s) => canon::Expr_::Str(s.clone()),
         src::Expr_::Template(template) => desugar_template(template, env, cx)?,

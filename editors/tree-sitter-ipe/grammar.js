@@ -448,11 +448,13 @@ module.exports = grammar({
       ),
 
     // ── Literals & lexical tokens ─────────────────────────────────────────
-    // Numbers: integer or Elm-style float (lexer.rs lex_number). A leading
-    // digit is required (`.5` is not a float).
+    // Numbers: decimal or hex integer, or Elm-style float (lexer.rs
+    // lex_number). A leading digit is required (`.5` is not a float); hex is
+    // a lowercase `0x` and is always an integer.
     number_literal: ($) =>
       token(
         choice(
+          /0x[0-9a-fA-F]+/, // hex integer
           /\d+\.\d+([eE][+-]?\d+)?/, // float with fraction
           /\d+[eE][+-]?\d+/, // float with exponent only
           /\d+/, // integer

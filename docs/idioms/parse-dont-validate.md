@@ -15,51 +15,38 @@ when the check passed. The proof of validity travels in the type.
 ## Why prefer it
 
 From [`examples/shapes/script/parse-port`](https://github.com/ipe-lang/compiler/tree/main/examples/shapes/script/parse-port).
-The boundary parser turns a `String` into a `Maybe Port`:
+The boundary parser turns a `String` into a `Maybe Net.Port`:
 
-```ipe
-import Ipe.String as String
-
-
-type alias Port =
-    { number : Int }
-
-
-parsePort : String -> Maybe Port
+```ipe ipe:excerpt examples/shapes/script/parse-port/src/Main.ipe
+parsePort : String -> Maybe Net.Port
 parsePort raw =
     case String.toInt raw of
         Nothing ->
             Nothing
 
         Just n ->
-            if n > 0 && n <= 65535 then
-                Just { number = n }
-
-            else
-                Nothing
+            Result.toMaybe (Net.fromInt n)
 ```
 
-The `Maybe` in the return type is the whole point: an un-parsable or out-of-range
-string *cannot* produce a `Port`. Downstream code takes a `Port`, never a raw
-`String` or `Int`, so it does no checking of its own:
+`Net.Port` is opaque: `Net.fromInt` is its only constructor, and it refuses any
+number outside `1..65535`. So an un-parsable or out-of-range string *cannot*
+produce a port. Downstream code takes a `Net.Port`, never a raw `String` or `Int`,
+so it does no checking of its own:
 
-```ipe
-import Ipe.String as String
-
-
-type alias Port =
-    { number : Int }
-
-
-describe : Port -> String
-describe port_ =
-    "listening on " ++ String.fromInt port_.number
+```ipe ipe:excerpt examples/shapes/script/parse-port/src/Main.ipe
+describe : Net.Port -> String
+describe port =
+    "listening on " ++ String.fromInt (Net.toInt port)
 ```
 
 `describe` cannot be handed an invalid port — there is no way to construct one. The
-range check exists in exactly one place; every function that holds a `Port` already
-knows it is `1..65535`. This is
+range check exists in exactly one place; every function that holds a `Net.Port`
+already knows it is `1..65535`. This is
 [make invalid states unrepresentable](../guide/types.md) applied at the input edge.
+
+The opacity is what makes the proof hold. With a transparent record alias such as
+`type alias Port = { number : Int }`, any module could write `{ number = 70000 }`
+and skip the parser, so the type would prove nothing.
 
 ## When not to reach for it
 
@@ -74,5 +61,6 @@ clothing: if the function returns the input unchanged, it is still a validator.
   states unrepresentable.
 - [`Ipe.String`](https://github.com/ipe-lang/compiler/blob/main/docs/reference/stdlib/String.md) — the `toInt` / `toFloat` / `isEmail`
   parsers this idiom builds on.
+- [`Ipe.Net`](https://github.com/ipe-lang/compiler/blob/main/docs/reference/stdlib/Net.md) — the opaque `Port` and its `fromInt` parser.
 - [`PRINCIPLES.md`](https://github.com/ipe-lang/compiler/blob/main/PRINCIPLES.md) — parse-don't-validate as a project
   principle.

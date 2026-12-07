@@ -695,8 +695,6 @@ messages! {
     ffi_add_no_payload = "ffi-add-no-payload";
     /// A confirmation prompt was declined.
     install_aborted = "install-aborted";
-    /// A legacy `[[rust.define.*]]` TOML table is no longer supported.
-    ffi_legacy_define_removed = "ffi-legacy-define-removed";
     /// Bare `ipe rust`.
     rust_usage = "rust-usage";
     /// `ipe rust add` misuse.
@@ -707,10 +705,16 @@ messages! {
     rust_remove_usage = "rust-remove-usage";
     /// `ipe rust install` misuse.
     rust_install_usage = "rust-install-usage";
-    /// `ipe rust install` found only a `package.ipe` manifest.
-    rust_install_package_ipe_unsupported = "rust-install-package-ipe-unsupported";
-    /// `ipe rust install` found no legacy manifest.
+    /// `ipe rust install` found no `rustDependencies` or `wrapper` to install.
     rust_install_no_manifest = "rust-install-no-manifest";
+    /// An `ipe.toml` beside `package.ipe` declares a `rust` table.
+    rust_ffi_in_ipe_toml(path) = "rust-ffi-in-ipe-toml";
+    /// An `ipe.toml` beside `package.ipe` is not valid TOML.
+    rust_ffi_ipe_toml_unparseable(path, reason) = "rust-ffi-ipe-toml-unparseable";
+    /// `ipe rust add` or `ipe rust remove` ran outside a project with a `package.ipe`.
+    rust_ffi_no_manifest = "rust-ffi-no-manifest";
+    /// The FFI cache holds a crate `package.ipe` does not declare.
+    ffi_cache_crate_undeclared(slug, cache) = "ffi-cache-crate-undeclared";
     /// `ipe add`/`ipe remove` outside a package.
     pkg_no_manifest = "pkg-no-manifest";
     /// `ipe package publish` given more than one path.
@@ -771,8 +775,8 @@ messages! {
     package_manifest_no_package_binding_edit = "package-manifest-no-package-binding-edit";
     /// `ipe add`/`ipe remove` found a non-record `package` value.
     package_manifest_package_not_record = "package-manifest-package-not-record";
-    /// `ipe add`/`ipe remove` found a non-list `dependencies` field.
-    package_manifest_deps_not_list = "package-manifest-deps-not-list";
+    /// A manifest writer found a non-list dependency field.
+    package_manifest_deps_not_list(field, verb) = "package-manifest-deps-not-list";
     /// `ipe add` could not locate the `package` record's closing brace.
     package_manifest_deps_brace_not_found = "package-manifest-deps-brace-not-found";
     /// `ipe add` found the `package` record's closing brace out of range.
@@ -1464,6 +1468,8 @@ messages! {
     ship_retired_builder(got, now) = "ship-retired-builder";
     /// `ipe add` found the package already declared as an escape dependency.
     pkg_add_escape_dependency(name) = "pkg-add-escape-dependency";
+    /// `ipe rust add` found the crate already declared by an entry it never rewrites.
+    rust_add_author_owned_dependency(name) = "rust-add-author-owned-dependency";
     /// A declared dependency the compiling commands do not compile.
     dependency_not_compiled(kind, name) = "dependency-not-compiled";
     /// A dependency declared twice in `package.ipe`.
@@ -1685,9 +1691,9 @@ messages! {
     ffi_cargo_home_unresolved = "ffi-cargo-home-unresolved";
     /// `ipe add` refused a jail path that does not resolve or a home it cannot mask.
     ffi_jail_path_refused(detail) = "ffi-jail-path-refused";
-    /// `ipe install` could not write the manifest.
+    /// `ipe rust install` could not write the manifest.
     ffi_install_manifest_write_failed(detail) = "ffi-install-manifest-write-failed";
-    /// `ipe install` could not write a manifest chunk.
+    /// `ipe rust install` could not write a manifest chunk.
     ffi_install_manifest_chunk_write_failed(detail) = "ffi-install-manifest-chunk-write-failed";
     /// FFI regeneration read malformed inspector JSON.
     ffi_regen_invalid_json(detail) = "ffi-regen-invalid-json";
@@ -1695,9 +1701,15 @@ messages! {
     ffi_regen_unexpected_shape(output) = "ffi-regen-unexpected-shape";
     /// FFI regeneration read an inspector item with no name.
     ffi_regen_item_unnamed(item) = "ffi-regen-item-unnamed";
-    /// `ipe install` read malformed inspector JSON.
+    /// The inspector described a crate the project does not declare.
+    ffi_inspection_crate_undeclared(name) = "ffi-inspection-crate-undeclared";
+    /// The inspector described one crate twice.
+    ffi_inspection_crate_repeated(name) = "ffi-inspection-crate-repeated";
+    /// The inspector did not describe a declared crate.
+    ffi_inspection_crate_missing(name) = "ffi-inspection-crate-missing";
+    /// `ipe rust install` read malformed inspector JSON.
     ffi_install_invalid_json(detail) = "ffi-install-invalid-json";
-    /// `ipe install` read inspector output of an unexpected shape.
+    /// `ipe rust install` read inspector output of an unexpected shape.
     ffi_install_unexpected_shape(output) = "ffi-install-unexpected-shape";
     /// A legacy define table names no crate among several.
     ffi_define_crate_ambiguous(kind, name) = "ffi-define-crate-ambiguous";

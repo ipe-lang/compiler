@@ -27,6 +27,8 @@ use ipe_db::{BuildConfig, IpeDatabase, ModuleOrigin, SourceFile, SourceRoot};
 
 #[path = "support/std_root.rs"]
 mod std_root;
+/// Every emit query admits the build's delivery target first.
+mod target_admission;
 
 /// A shared, poison-safe log of executed-query debug keys.
 #[derive(Clone, Default)]

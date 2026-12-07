@@ -19,6 +19,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use ipe::RootFixture;
+use ipe::project_root::SourceTree;
 use ipe_ffi::driver::{FfiCache, install_from_inspection};
 
 use crate::support;
@@ -68,11 +69,15 @@ fn seed_nonclone_ffi_cache(project_root: &Path) -> bool {
     install_from_inspection(&cache, &doc.to_string()).is_ok()
 }
 
+/// The `package.ipe` field declaring `handle-demo`, which its cached crate must be.
+const HANDLE_DEMO_DEPENDENCY: &str = "rustDependencies = [ rustDep \"handle-demo\" \"=0.1.0\" ]";
+
 /// A project fixture whose `Main` holds `main` and whose FFI cache is seeded
 /// with the non-`Clone` `handle-demo` crate.
 #[allow(clippy::expect_used)] // fixture-setup failure must fail the seal test loudly
 pub fn ffi_fixture(main: &str) -> RootFixture {
-    let fixture = RootFixture::main(main).expect("the fixture project resolves");
+    let fixture = RootFixture::from_tree(&SourceTree::main(main).field(HANDLE_DEMO_DEPENDENCY))
+        .expect("the fixture project resolves");
     assert!(
         seed_nonclone_ffi_cache(fixture.path()),
         "must seed the fixture project's FFI cache"

@@ -561,15 +561,39 @@ const UNROUTED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "ffi.rs",
-        "install_registry_deps_for_project",
-        6,
+        "prepare_wrapper",
+        4,
         "an inspector, jail, toolchain, or scratch-space failure: neither an argument nor the project",
     ),
     (
         "ffi.rs",
-        "install_wrapper",
-        5,
+        "claim_inspection_items",
+        4,
         "an inspector, jail, toolchain, or scratch-space failure: neither an argument nor the project",
+    ),
+    (
+        "ffi.rs",
+        "single_inspection_doc",
+        3,
+        "an inspector, jail, toolchain, or scratch-space failure: neither an argument nor the project",
+    ),
+    (
+        "ffi.rs",
+        "install_regen_output",
+        2,
+        "an inspector, jail, toolchain, or scratch-space failure: neither an argument nor the project",
+    ),
+    (
+        "ffi.rs",
+        "record_added_crate_with",
+        1,
+        "an inspector, jail, toolchain, or scratch-space failure: neither an argument nor the project",
+    ),
+    (
+        "ffi.rs",
+        "drop_removed_crate_with",
+        1,
+        "a cache-delete failure: neither an argument nor the project",
     ),
     (
         "ffi.rs",
@@ -616,7 +640,7 @@ const UNROUTED: &[(&str, &str, usize, &str)] = &[
     (
         "ffi.rs",
         "run_install",
-        10,
+        5,
         "argument misuse, a refused manifest, and an inspector failure in one command body",
     ),
     (
@@ -631,12 +655,7 @@ const UNROUTED: &[(&str, &str, usize, &str)] = &[
         1,
         "an inspector, jail, toolchain, or scratch-space failure: neither an argument nor the project",
     ),
-    (
-        "ffi.rs",
-        "run_remove",
-        2,
-        "argument misuse and a cache-delete failure in one command body",
-    ),
+    ("ffi.rs", "run_remove", 1, "argument misuse"),
     (
         "ffi.rs",
         "toolchain_binds_from",

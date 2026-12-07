@@ -174,11 +174,7 @@ ipe add
 
 ## install-aborted
 
-ipe install: aborted
-
-## ffi-legacy-define-removed
-
-[[rust.define.*]] is no longer supported — declare FFI types via `foreign` in `src/Ffi/<Crate>.ipe`
+ipe rust install: aborted
 
 ## rust-usage
 
@@ -200,13 +196,25 @@ usage: ipe rust remove <crate>
 
 usage: ipe rust install [--yes] [--allow-build-scripts] [--verbose]
 
-## rust-install-package-ipe-unsupported
-
-ipe rust install: reading `[rust.dependencies]` / `[rust.wrapper]` bindings out of a package.ipe is not yet wired (part of the outstanding ergonomic Rust-FFI work) — the text inspector reads only a legacy ipe.toml
-
 ## rust-install-no-manifest
 
-ipe rust install: no manifest with `[rust.dependencies]` in the current directory
+ipe rust install: no `rustDependencies` or `wrapper` in package.ipe
+
+## rust-ffi-in-ipe-toml
+
+{path} declares a `rust` table; Rust FFI is declared only in package.ipe (`rustDependencies`, `wrapper`) — move the entries there and delete the `rust` table
+
+## rust-ffi-ipe-toml-unparseable
+
+{path} beside package.ipe is not valid TOML ({reason}); it is refused so a `rust` table in it cannot go unread — fix or delete it
+
+## rust-ffi-no-manifest
+
+ipe rust add/remove: no `package.ipe` in the current directory; Rust crates are recorded in its `rustDependencies` (run inside an Ipê project)
+
+## ffi-cache-crate-undeclared
+
+the FFI cache {cache} holds crate `{slug}`, which package.ipe declares in neither `rustDependencies` nor `wrapper`; declare it and run `ipe rust install`, or run `ipe rust remove {slug}`
 
 ## pkg-no-manifest
 
@@ -322,7 +330,7 @@ package.ipe: the `package` value must be a record literal `{ … }` for `ipe add
 
 ## package-manifest-deps-not-list
 
-package.ipe: `dependencies` must be a list literal `[ … ]` for `ipe add` to edit it
+package.ipe: `{field}` must be a list literal `[ … ]` for `{verb}` to edit it
 
 ## package-manifest-deps-brace-not-found
 
@@ -1753,6 +1761,10 @@ package.ipe declares `{delivery}`, but `main` is a `{shape}` app. The web hosts 
 
 package.ipe: `{name}` is already a git/path escape dependency — `ipe add` records only an index requirement and never rewrites an author-written `depGit`/`depGitRev`/`depPath` entry. Edit the escape by hand, or remove it first.
 
+## rust-add-author-owned-dependency
+
+package.ipe: `{name}` is already in `rustDependencies` as an entry other than `rustDep`/`rustDepWith` — `ipe rust add` records only a `rustDep`/`rustDepWith` entry and never rewrites another. Edit the entry by hand, or remove it first.
+
 ## dependency-not-compiled
 
 package.ipe declares the {kind} dependency `{name}`, but ipe does not compile dependencies yet, so this package cannot build. Copy the library's modules into this package's `src/` and remove `{name}` from `dependencies`.
@@ -2215,11 +2227,11 @@ ipe add: {detail} — set HOME, CARGO_HOME, and RUSTUP_HOME to absolute paths
 
 ## ffi-install-manifest-write-failed
 
-ipe install: manifest write failed: {detail}
+ipe rust install: manifest write failed: {detail}
 
 ## ffi-install-manifest-chunk-write-failed
 
-ipe install: manifest chunk write failed: {detail}
+ipe rust install: manifest chunk write failed: {detail}
 
 ## ffi-regen-invalid-json
 
@@ -2231,15 +2243,27 @@ ffi regen: unexpected inspector output shape: {output}
 
 ## ffi-regen-item-unnamed
 
-ffi regen: inspector item has no `name` or `pkg` field: {item}
+the FFI inspector returned an item with no `name` field: {item}
+
+## ffi-inspection-crate-undeclared
+
+the FFI inspector described crate `{name}`, which was not asked for; no crate from this inspection was installed
+
+## ffi-inspection-crate-repeated
+
+the FFI inspector described crate `{name}` more than once; no crate from this inspection was installed
+
+## ffi-inspection-crate-missing
+
+the FFI inspector returned no description of crate `{name}`; no crate from this inspection was installed
 
 ## ffi-install-invalid-json
 
-ipe install: invalid inspector JSON: {detail}
+ipe rust install: invalid inspector JSON: {detail}
 
 ## ffi-install-unexpected-shape
 
-ipe install: unexpected inspector output shape: {output}
+ipe rust install: unexpected inspector output shape: {output}
 
 ## ffi-define-crate-ambiguous
 

@@ -9,7 +9,7 @@
 //! guarantees ADR 0007 mandates for every entry admitted to the package index.
 //!
 //! A [`PackageItem`] is either an Ipê dependency (`[dependencies]`) or a native
-//! Rust crate (`[rust.dependencies]`). Columns that do not apply to one kind
+//! Rust crate (`rustDependencies`). Columns that do not apply to one kind
 //! return [`Cell::NotApplicable`] for items of the other kind, so the runner
 //! never hides a gap behind a column that silently skips it.
 //!
@@ -44,7 +44,7 @@ use std::sync::OnceLock;
 use crate::coverage::contract::{AspectCheck, Cell, Surface};
 use crate::coverage::error::CoverageError;
 use crate::lockfile::{LockedOrigin, Lockfile};
-use crate::project::{IpeDep, ProjectManifest, RustDep};
+use crate::project::{IpeDep, ProjectManifest, RustDepSpec};
 
 // ── item type ─────────────────────────────────────────────────────────────────
 
@@ -54,7 +54,7 @@ use crate::project::{IpeDep, ProjectManifest, RustDep};
 pub enum DepKindLabel {
     /// A pure Ipê package from `[dependencies]`.
     Ipe,
-    /// A native Rust crate from `[rust.dependencies]`.
+    /// A native Rust crate from `rustDependencies`.
     Native,
 }
 
@@ -68,7 +68,7 @@ pub struct PackageItem {
     /// The Ipê dep entry (present iff `kind == Ipe`).
     pub ipe_dep: Option<IpeDep>,
     /// The Rust dep entry (present iff `kind == Native`).
-    pub rust_dep: Option<RustDep>,
+    pub rust_dep: Option<RustDepSpec>,
 }
 
 impl PackageItem {
@@ -123,9 +123,9 @@ impl Surface for PackageSurface {
             });
         }
 
-        for (name, dep) in &manifest.rust_dependencies {
+        for (name, dep) in &manifest.rust_ffi.dependencies {
             items.push(PackageItem {
-                name: name.clone(),
+                name: name.as_str().to_owned(),
                 kind: DepKindLabel::Native,
                 ipe_dep: None,
                 rust_dep: Some(dep.clone()),

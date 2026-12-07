@@ -11252,6 +11252,7 @@ impl StdlibKernel {
         // Crypto typed-key.
         const MAYBE_CRYPTO_KEY: TyShape = TyShape::Con(BuiltinTag::Maybe, &[CRYPTO_KEY]);
         const STRING_TO_MAYBE_CRYPTO_KEY: TyShape = TyShape::Fun(&STRING, &MAYBE_CRYPTO_KEY);
+        const BYTES_TO_MAYBE_CRYPTO_KEY: TyShape = TyShape::Fun(&BYTES, &MAYBE_CRYPTO_KEY);
         const STRING_TO_CRYPTO_KEY: TyShape = TyShape::Fun(&STRING, &CRYPTO_KEY);
         const CRYPTO_MAC_TO_STRING: TyShape = TyShape::Fun(&CRYPTO_MAC, &STRING);
         const BYTES_TO_CRYPTO_MAC: TyShape = TyShape::Fun(&BYTES, &CRYPTO_MAC);
@@ -13378,9 +13379,8 @@ impl StdlibKernel {
             Self::StringToUpperIn | Self::StringToLowerIn => Some(&LOCALE_TO_STRING_TO_STRING),
 
             // ── Crypto typed-key newtypes + AEAD/HMAC/sign. ──
-            Self::CryptoKeyFromString | Self::CryptoKeyFromBytes => {
-                Some(&STRING_TO_MAYBE_CRYPTO_KEY)
-            }
+            Self::CryptoKeyFromString => Some(&STRING_TO_MAYBE_CRYPTO_KEY),
+            Self::CryptoKeyFromBytes => Some(&BYTES_TO_MAYBE_CRYPTO_KEY),
             Self::CryptoMacToHex => Some(&CRYPTO_MAC_TO_STRING),
             Self::CryptoSha256 | Self::CryptoSha512 | Self::CryptoSha1 | Self::CryptoMd5 => {
                 Some(&BYTES_TO_CRYPTO_DIGEST)

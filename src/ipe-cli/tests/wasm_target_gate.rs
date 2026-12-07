@@ -939,19 +939,40 @@ fn server_only_kernel_still_builds_natively() {
         .expect("native build of the same program must stay green");
 }
 
-/// The post-lowering re-judge is the backstop for edges the lowerer synthesises
-/// with no canonical reference; it must run on the program the manifest is cut
-/// from, before any file is emitted.
+/// `compile_prepared` admits the target only through the db queries: it runs no
+/// canonical gate of its own, demands `target_admission` before type-checking,
+/// and demands `admitted_program` before the manifest is emitted.
 #[test]
-fn the_emitted_set_is_rejudged_before_the_manifest_is_emitted() {
+fn compile_prepared_admits_through_the_db_query() {
     let source = include_str!("../src/driver/build_pipeline.rs");
     let body = source
         .split_once("pub fn compile_prepared(")
-        .map_or("", |(_, rest)| rest);
-    let judged = body.find("check_emitted_for_target(");
-    let emitted = body.find("ipe_db::emit_manifest(");
+        .and_then(|(_, rest)| rest.split_once("\n}\n"))
+        .map(|(body, _)| body.split_whitespace().collect::<Vec<_>>().join(" "));
     assert!(
-        judged.is_some() && emitted.is_some() && judged < emitted,
-        "compile_prepared must call check_emitted_for_target before emit_manifest"
+        body.is_some(),
+        "the body of `compile_prepared` was not found"
+    );
+    let body = body.unwrap_or_default();
+    assert!(
+        !body.contains("ipe_canon::target_gate::"),
+        "compile_prepared must not run a canonical target gate itself"
+    );
+    assert!(
+        !body.contains("check_client_reachability"),
+        "compile_prepared must not run the reachability gate itself"
+    );
+    let ordered = |first: &str, then: &str| {
+        let a = body.find(first);
+        let b = body.find(then);
+        a.is_some() && b.is_some() && a < b
+    };
+    assert!(
+        ordered("ipe_db::target_admission(", "ipe_db::typecheck("),
+        "compile_prepared must demand target_admission before typecheck"
+    );
+    assert!(
+        ordered("ipe_db::admitted_program(", "ipe_db::emit_manifest("),
+        "compile_prepared must demand admitted_program before emit_manifest"
     );
 }

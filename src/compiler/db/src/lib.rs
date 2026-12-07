@@ -1948,9 +1948,10 @@ fn entry_shape(
 /// registry recognises.
 ///
 /// Every emit entry ([`emit_project`], [`emit_spine_file`], [`emit_rust_file`],
-/// [`emit_manifest`]) reads THIS query rather than [`lower_program`] directly,
-/// so the fold applies uniformly across the single-file and the multi-module
-/// split paths — the two paths render from the identical folded IR.
+/// [`emit_manifest`]) reads THIS query, only through [`admitted_program`],
+/// rather than [`lower_program`] directly, so the fold applies uniformly
+/// across the single-file and the multi-module split paths — the two paths
+/// render from the identical folded IR.
 #[salsa::tracked]
 pub fn folded_program(db: &dyn Db, root: SourceRoot, entry: SourceFile) -> LowerResult {
     let lowered = lower_program(db, root, entry).clone()?;
@@ -2024,12 +2025,9 @@ pub type EmitResult = Result<Arc<ipe_backend::EmittedProject>, (Diagnostic, Vec<
 /// (DCE-reachable) IR names a dev-only kernel, so a dead-code `Debug.*` that
 /// prunes away never trips it.
 ///
-/// This is the SINGLE gate site, called from every emit route: the
-/// single-home collapse ([`emit_project`]) AND the multi-home split assembly
-/// ([`emit_manifest`]). Both must gate — a program that pulls in a
-/// compiled-source stdlib module (`Ipe.Ui`, `Ipe.Tea.Web`, …) has two or more
-/// emitted homes and takes the split path, so gating only the collapse path
-/// would let a reachable `Debug.explain` in a rendered view ship.
+/// Its single call site is [`admitted_program`], the one read every emit query
+/// makes of the program, so the single-home collapse, the multi-home split and
+/// each per-file query all refuse a reachable `Debug.*` in a release build.
 fn reject_dev_only_in_production(
     db: &dyn Db,
     program: &ipe_ir::Program,
@@ -2051,6 +2049,84 @@ fn reject_dev_only_in_production(
         return Err((diag, home));
     }
     Ok(())
+}
+
+/// The memoized result of a target's canonical admission.
+pub type TargetAdmissionResult = Result<(), (Diagnostic, Vec<Symbol>)>;
+
+/// Admit the linked program for the build's delivery target.
+///
+/// Runs [`ipe_canon::target_gate::check_target`] over [`linked_program`] for
+/// `config`'s target: on `WasmClient` the reachability chain (IPE-N0030) then
+/// every reached kernel (IPE-N0029), on `WasmWasi` the sealed floor
+/// (IPE-N0029), on `Native` nothing. It depends on the link and the config
+/// only, so it runs before type-checking and a reached denied kernel is the
+/// refusal even when the program also has a type error.
+///
+/// A link refusal is returned verbatim with an empty home; a gate refusal
+/// carries the module of the def that holds the refused reference.
+#[salsa::tracked]
+pub fn target_admission(
+    db: &dyn Db,
+    root: SourceRoot,
+    entry: SourceFile,
+    config: BuildConfig,
+) -> TargetAdmissionResult {
+    let linked = linked_program(db, root, entry)
+        .clone()
+        .map_err(|d| (d, Vec::new()))?;
+    let interner = db.interner().lock();
+    ipe_canon::target_gate::check_target(&linked.module, &interner, config.settings(db).target)
+        .map_err(|refusal| (refusal.diag, refusal.home))
+}
+
+/// The memoized program every emit query reads, admitted for the build.
+pub type EmitProgramResult = Result<Arc<ipe_ir::Program>, (Diagnostic, Vec<Symbol>)>;
+
+/// [`folded_program`] admitted for `config`: the ONLY read of the program an
+/// emit query makes.
+///
+/// Admission runs in order: [`target_admission`], then type-check and
+/// lowering (through [`folded_program`]), then the post-lowering re-judge of
+/// every function the emitted crate contains against the target's
+/// allowlist, then the production `Debug.*` gate (IPE-L0140). Every emit
+/// query ([`emit_project`], [`emit_spine_file`], [`emit_rust_file`],
+/// [`emit_manifest`]) demands this query instead of [`folded_program`], so no
+/// consumer can obtain emitted Rust for a target its admission refuses.
+#[salsa::tracked]
+pub fn admitted_program(
+    db: &dyn Db,
+    root: SourceRoot,
+    entry: SourceFile,
+    config: BuildConfig,
+) -> EmitProgramResult {
+    target_admission(db, root, entry, config).clone()?;
+    let program = folded_program(db, root, entry).clone()?;
+    let target = config.settings(db).target;
+    match target {
+        ipe_ir::Target::Native => {}
+        ipe_ir::Target::WasmClient | ipe_ir::Target::WasmWasi => {
+            let linked = linked_program(db, root, entry)
+                .clone()
+                .map_err(|d| (d, Vec::new()))?;
+            let emitted: Vec<(&[Symbol], Symbol)> = program
+                .modules
+                .iter()
+                .flat_map(|module| module.funcs.iter())
+                .map(|func| (func.home.0.as_slice(), func.name))
+                .collect();
+            let interner = db.interner().lock();
+            ipe_canon::target_gate::check_emitted_for_target(
+                &linked.module,
+                &emitted,
+                &interner,
+                target,
+            )
+            .map_err(|refusal| (refusal.diag, refusal.home))?;
+        }
+    }
+    reject_dev_only_in_production(db, &program, config)?;
+    Ok(program)
 }
 
 /// Emit [`lower_program`]'s IR to a Rust [`ipe_backend::EmittedProject`].
@@ -2078,9 +2154,7 @@ pub fn emit_project(
 ) -> EmitResult {
     use ipe_backend::Backend as _;
 
-    let program = folded_program(db, root, entry).clone()?;
-
-    reject_dev_only_in_production(db, &program, config)?;
+    let program = admitted_program(db, root, entry, config).clone()?;
 
     let interner = db.interner().lock();
     ipe_backend_rust::RustBackend::configured(&interner, config.settings(db))
@@ -2160,7 +2234,7 @@ pub fn emit_spine_file(
     entry: SourceFile,
     config: BuildConfig,
 ) -> EmitTextResult {
-    let program = folded_program(db, root, entry).clone()?;
+    let program = admitted_program(db, root, entry, config).clone()?;
     let interner = db.interner().lock();
     ipe_backend_rust::RustBackend::configured(&interner, config.settings(db))
         .emit_spine(&program)
@@ -2189,7 +2263,7 @@ pub fn emit_rust_file<'db>(
     config: BuildConfig,
     file: RustFileId<'db>,
 ) -> EmitTextResult {
-    let program = folded_program(db, root, entry).clone()?;
+    let program = admitted_program(db, root, entry, config).clone()?;
     let home = file.home(db);
     let interner = db.interner().lock();
     ipe_backend_rust::RustBackend::configured(&interner, config.settings(db))
@@ -2225,6 +2299,9 @@ pub fn emit_manifest(
     entry: SourceFile,
     config: BuildConfig,
 ) -> EmitResult {
+    // Admission runs before the home split, so every route out of this query
+    // (the collapse and the split) is refused for a program its target bars.
+    let program = admitted_program(db, root, entry, config).clone()?;
     let homes = program_rust_file_ids(db, root, entry).clone()?;
 
     // Spine-collapse: 0 or 1 distinct IpeModule home → the byte-identical
@@ -2236,15 +2313,6 @@ pub fn emit_manifest(
     // Real split: demand the per-file query outputs (creating the salsa
     // dependency edges that make the §4.3 early-cut observable), then hand the
     // verbatim texts to the backend's file-count-agnostic assembler.
-    let program = folded_program(db, root, entry).clone()?;
-
-    // The production `Debug.*` gate must fire on this multi-home path too, not
-    // only on the single-home collapse: a program that pulls in a
-    // compiled-source stdlib module (`Ipe.Ui`, `Ipe.Tea.Web`, …) has two or
-    // more emitted homes and reaches here, so a reachable `Debug.explain` in a
-    // rendered view would otherwise ship past the gate.
-    reject_dev_only_in_production(db, &program, config)?;
-
     let spine = emit_spine_file(db, root, entry, config).clone()?;
     let mut module_texts: BTreeMap<ipe_ir::ModPath, String> = BTreeMap::new();
     for home in homes.iter() {

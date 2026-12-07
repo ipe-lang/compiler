@@ -18,20 +18,59 @@
 
 use std::collections::HashMap;
 
-use ipe_diagnostics::{DResult, Diagnostic, NameError, Span};
+use ipe_diagnostics::{Diagnostic, NameError, Span};
 use ipe_intern::{Interner, Symbol};
 use ipe_kernels::Target;
 
 use crate::ast::{CaseBranch, Def, Expr, Expr_, LetBinding, Module};
 use crate::reach::{EntryClosure, Roots, def_body, module_display_name};
 
+/// A target-gate refusal and the module that owns it.
+///
+/// `home` is the module path of the def whose body holds the refused
+/// reference, so a driver frames the diagnostic against that module's file
+/// exactly; a span's byte offsets are shared by every linked module and never
+/// pick it. An empty `home` is a homeless [`Diagnostic::CompilerBug`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetRefusal {
+    /// The refusal itself (IPE-N0029, IPE-N0030, or a compiler bug).
+    pub diag: Diagnostic,
+    /// The owning def's module path; empty for a homeless compiler bug.
+    pub home: Vec<Symbol>,
+}
+
+/// Run every canonical admission layer of `target` over the linked program.
+///
+/// `WasmClient` judges the reachability chain (IPE-N0030) first, so a route
+/// into a server module gets the exact-chain message, then every reached
+/// kernel (IPE-N0029). `WasmWasi` judges the sealed floor (IPE-N0029).
+/// `Native` admits every kernel.
+///
+/// # Errors
+/// The first [`TargetRefusal`] in that order.
+pub fn check_target(
+    linked: &Module,
+    interner: &Interner,
+    target: Target,
+) -> Result<(), TargetRefusal> {
+    match target {
+        Target::Native => Ok(()),
+        Target::WasmClient => {
+            crate::module_classify::check_client_reachability(linked, &linked.name, interner)?;
+            check_wasm_client(linked, interner)
+        }
+        Target::WasmWasi => check_wasm_wasi(linked, interner),
+    }
+}
+
 /// Reject every kernel/FFI reference reachable from the entry of `module` that
 /// has no `WasmClient` denotation.
 ///
 /// # Errors
-/// [`Diagnostic::Name`] (IPE-N0029) at the first offending reference, in
-/// source order within each reached def, defs in linked order.
-pub fn check_wasm_client(module: &Module, interner: &Interner) -> DResult<()> {
+/// [`TargetRefusal`] carrying [`Diagnostic::Name`] (IPE-N0029) at the first
+/// offending reference, in source order within each reached def, defs in
+/// linked order, homed at that def's module.
+pub fn check_wasm_client(module: &Module, interner: &Interner) -> Result<(), TargetRefusal> {
     check_wasm_target(module, interner, Target::WasmClient)
 }
 
@@ -48,9 +87,10 @@ pub fn check_wasm_client(module: &Module, interner: &Interner) -> DResult<()> {
 /// not model is turned back here.
 ///
 /// # Errors
-/// [`Diagnostic::Name`] (IPE-N0029) at the first offending reference, in
-/// source order within each reached def, defs in linked order.
-pub fn check_wasm_wasi(module: &Module, interner: &Interner) -> DResult<()> {
+/// [`TargetRefusal`] carrying [`Diagnostic::Name`] (IPE-N0029) at the first
+/// offending reference, in source order within each reached def, defs in
+/// linked order, homed at that def's module.
+pub fn check_wasm_wasi(module: &Module, interner: &Interner) -> Result<(), TargetRefusal> {
     check_wasm_target(module, interner, Target::WasmWasi)
 }
 
@@ -63,8 +103,9 @@ pub fn check_wasm_wasi(module: &Module, interner: &Interner) -> DResult<()> {
 /// still cannot ship a server-only kernel.
 ///
 /// # Errors
-/// [`Diagnostic::Name`] (IPE-N0029) at the first offending reference of the
-/// first offending function, in `emitted` order; [`Diagnostic::CompilerBug`]
+/// [`TargetRefusal`] carrying [`Diagnostic::Name`] (IPE-N0029) at the first
+/// offending reference of the first offending function, in `emitted` order,
+/// homed at that function's module; a homeless [`Diagnostic::CompilerBug`]
 /// for an emitted function no canonical def accounts for, which the gate
 /// cannot judge and so refuses.
 pub fn check_emitted_for_target(
@@ -72,7 +113,7 @@ pub fn check_emitted_for_target(
     emitted: &[(&[Symbol], Symbol)],
     interner: &Interner,
     target: Target,
-) -> DResult<()> {
+) -> Result<(), TargetRefusal> {
     let mut by_name: HashMap<Symbol, Vec<&Def>> = HashMap::new();
     for def in &linked.defs {
         by_name.entry(def.name().value).or_default().push(def);
@@ -86,19 +127,22 @@ pub fn check_emitted_for_target(
             .filter(|def| def.home() == home)
             .collect();
         if sources.is_empty() {
-            return Err(Diagnostic::CompilerBug {
-                where_: "ipe_canon::target_gate::check_emitted_for_target",
-                detail: format!(
-                    "the emitted function `{}.{}` has no canonical definition, so \
-                     the wasm gate cannot judge it",
-                    module_display_name(home, interner),
-                    interner.resolve(name).unwrap_or("?"),
-                ),
+            return Err(TargetRefusal {
+                diag: Diagnostic::CompilerBug {
+                    where_: "ipe_canon::target_gate::check_emitted_for_target",
+                    detail: format!(
+                        "the emitted function `{}.{}` has no canonical definition, so \
+                         the wasm gate cannot judge it",
+                        module_display_name(home, interner),
+                        interner.resolve(name).unwrap_or("?"),
+                    ),
+                },
+                home: Vec::new(),
             });
         }
         for def in sources {
             if let Some(denied) = first_denied(def_body(def), interner, target) {
-                return Err(denied.into_diagnostic());
+                return Err(denied.refusal_in(def));
             }
         }
     }
@@ -110,11 +154,15 @@ pub fn check_emitted_for_target(
 /// admission. One walker, two targets — the SSOT for "a kernel with no
 /// denotation on this wasm target is rejected before it can become a cargo
 /// failure".
-fn check_wasm_target(module: &Module, interner: &Interner, target: Target) -> DResult<()> {
+fn check_wasm_target(
+    module: &Module,
+    interner: &Interner,
+    target: Target,
+) -> Result<(), TargetRefusal> {
     let closure = EntryClosure::of(module, interner, Roots::Entry);
     for def in closure.defs(module) {
         if let Some(denied) = first_denied(def_body(def), interner, target) {
-            return Err(denied.into_diagnostic());
+            return Err(denied.refusal_in(def));
         }
     }
     Ok(())
@@ -129,6 +177,14 @@ pub(crate) struct Denied<'i> {
 }
 
 impl Denied<'_> {
+    /// The refusal of this reference, homed at `def`, the def that holds it.
+    fn refusal_in(self, def: &Def) -> TargetRefusal {
+        TargetRefusal {
+            diag: self.into_diagnostic(),
+            home: def.home().to_vec(),
+        }
+    }
+
     fn into_diagnostic(self) -> Diagnostic {
         Diagnostic::Name {
             span: self.span,
@@ -277,7 +333,8 @@ mod tests {
         };
         let module = single_def_module(&mut interner, body);
         let err = check_wasm_client(&module, &interner)
-            .expect_err("Ipe.Db.query must be denied under --target wasm");
+            .expect_err("Ipe.Db.query must be denied under --target wasm")
+            .diag;
         let (qualifier, name) = match err {
             Diagnostic::Name {
                 msg: NameError::ServerOnlyKernelForWasm { qualifier, name },
@@ -349,7 +406,8 @@ mod tests {
         };
         let module = single_def_module(&mut interner, body);
         let err = check_wasm_client(&module, &interner)
-            .expect_err("FFI calls must be denied under --target wasm");
+            .expect_err("FFI calls must be denied under --target wasm")
+            .diag;
         assert!(
             matches!(
                 err,
@@ -396,7 +454,8 @@ mod tests {
         };
         let module = single_def_module(&mut interner, body);
         let err = check_wasm_wasi(&module, &interner)
-            .expect_err("Server.listen must be refused on the wasm32-wasip1 target");
+            .expect_err("Server.listen must be refused on the wasm32-wasip1 target")
+            .diag;
         assert!(
             matches!(
                 err,
@@ -473,7 +532,8 @@ mod tests {
         let body = Expr_::Call(Box::new(callee), vec![arg0, arg1, arg2]);
         let module = single_def_module(&mut interner, body);
         let err = check_wasm_client(&module, &interner)
-            .expect_err("at least one denied kernel must be reported");
+            .expect_err("at least one denied kernel must be reported")
+            .diag;
         let (name, span) = match err {
             Diagnostic::Name {
                 span,
@@ -506,8 +566,9 @@ mod tests {
         let els = unit_at(50);
         let body = Expr_::If(vec![(c0, b0), (c1, b1)], Box::new(els));
         let module = single_def_module(&mut interner, body);
-        let err =
-            check_wasm_client(&module, &interner).expect_err("first condition must be denied");
+        let err = check_wasm_client(&module, &interner)
+            .expect_err("first condition must be denied")
+            .diag;
         let span = name_span(&err, "if_reports_first_condition_offender");
         assert_eq!(
             span.lo, 10,
@@ -535,7 +596,9 @@ mod tests {
         let let_body = unit_at(30);
         let body = Expr_::Let(vec![bind0, bind1], Box::new(let_body));
         let module = single_def_module(&mut interner, body);
-        let err = check_wasm_client(&module, &interner).expect_err("first binding must be denied");
+        let err = check_wasm_client(&module, &interner)
+            .expect_err("first binding must be denied")
+            .diag;
         let span = name_span(&err, "let_reports_first_binding_offender");
         assert_eq!(span.lo, 10, "must report first binding (lo=10), not lo=20");
     }
@@ -549,8 +612,9 @@ mod tests {
         let t1 = denied_kernel_at(&mut interner, 20);
         let body = Expr_::Tuple(vec![t0, t1]);
         let module = single_def_module(&mut interner, body);
-        let err =
-            check_wasm_client(&module, &interner).expect_err("first tuple field must be denied");
+        let err = check_wasm_client(&module, &interner)
+            .expect_err("first tuple field must be denied")
+            .diag;
         let span = name_span(&err, "tuple");
         assert_eq!(span.lo, 10, "tuple: first field (lo=10) must be reported");
 
@@ -558,8 +622,9 @@ mod tests {
         let l1 = denied_kernel_at(&mut interner, 20);
         let body2 = Expr_::List(vec![l0, l1]);
         let module2 = single_def_module(&mut interner, body2);
-        let err2 =
-            check_wasm_client(&module2, &interner).expect_err("first list element must be denied");
+        let err2 = check_wasm_client(&module2, &interner)
+            .expect_err("first list element must be denied")
+            .diag;
         let span2 = name_span(&err2, "list");
         assert_eq!(span2.lo, 10, "list: first element (lo=10) must be reported");
     }
@@ -574,8 +639,9 @@ mod tests {
         let v1 = denied_kernel_at(&mut interner, 20);
         let body = Expr_::Record(vec![(f0, v0), (f1, v1)]);
         let module = single_def_module(&mut interner, body);
-        let err =
-            check_wasm_client(&module, &interner).expect_err("first record field must be denied");
+        let err = check_wasm_client(&module, &interner)
+            .expect_err("first record field must be denied")
+            .diag;
         let span = name_span(&err, "record_reports_first_field_offender");
         assert_eq!(span.lo, 10, "record: first field (lo=10) must be reported");
     }
@@ -589,7 +655,9 @@ mod tests {
         let fv = denied_kernel_at(&mut interner, 20);
         let body = Expr_::Update(Box::new(base), vec![(f0, fv)]);
         let module = single_def_module(&mut interner, body);
-        let err = check_wasm_client(&module, &interner).expect_err("base must be denied first");
+        let err = check_wasm_client(&module, &interner)
+            .expect_err("base must be denied first")
+            .diag;
         let span = name_span(&err, "update_reports_base_before_fields");
         assert_eq!(
             span.lo, 10,
@@ -694,12 +762,16 @@ mod tests {
             main_mod.clone(),
             vec![
                 plain_def(task_mod.clone(), backoff, kernel),
-                plain_def(main_mod, main_fn, call_top(task_mod, backoff)),
+                plain_def(main_mod, main_fn, call_top(task_mod.clone(), backoff)),
             ],
         );
-        let err = check_wasm_client(&linked, &interner)
+        let refusal = check_wasm_client(&linked, &interner)
             .expect_err("a reached server-only stdlib def must be refused");
-        match err {
+        assert_eq!(
+            refusal.home, task_mod,
+            "the refusal is homed at the def that names the kernel"
+        );
+        match refusal.diag {
             Diagnostic::Name {
                 span,
                 msg: NameError::ServerOnlyKernelForWasm { qualifier, name },
@@ -741,7 +813,8 @@ mod tests {
             ],
         );
         let err = check_wasm_client(&called, &interner)
-            .expect_err("a helper main calls is in the bundle and must be refused");
+            .expect_err("a helper main calls is in the bundle and must be refused")
+            .diag;
         assert_eq!(name_span(&err, "called helper").lo, 10);
 
         let uncalled = linked_module(
@@ -774,8 +847,9 @@ mod tests {
                 denied_kernel_at(&mut interner, 10),
             )],
         );
-        check_wasm_client(&linked, &interner)
+        let refusal = check_wasm_client(&linked, &interner)
             .expect_err("with no entry every def ships, so every def is judged");
+        assert!(!refusal.home.is_empty(), "a kernel refusal names its home");
     }
 
     /// The post-lowering backstop judges what lowering kept, whatever the
@@ -819,7 +893,8 @@ mod tests {
             &interner,
             Target::WasmClient,
         )
-        .expect_err("an emitted server-only def is refused after lowering");
+        .expect_err("an emitted server-only def is refused after lowering")
+        .diag;
         assert_eq!(name_span(&err, "emitted helper").lo, 10);
 
         let err = check_emitted_for_target(
@@ -828,7 +903,8 @@ mod tests {
             &interner,
             Target::WasmClient,
         )
-        .expect_err("an emitted function the gate cannot judge is refused");
+        .expect_err("an emitted function the gate cannot judge is refused")
+        .diag;
         assert!(
             matches!(err, Diagnostic::CompilerBug { .. }),
             "expected CompilerBug, got {err:?}"
@@ -855,7 +931,8 @@ mod tests {
         let body = Expr_::If(vec![(clean_cond, call_body)], Box::new(unit_at(50)));
         let module = single_def_module(&mut interner, body);
         let err = check_wasm_client(&module, &interner)
-            .expect_err("denied kernel inside nested call must be found");
+            .expect_err("denied kernel inside nested call must be found")
+            .diag;
         let span = name_span(&err, "nested_deep_body_still_finds_first");
         assert_eq!(span.lo, 5, "first offender is the call arg at lo=5");
     }

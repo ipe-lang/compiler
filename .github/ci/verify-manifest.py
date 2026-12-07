@@ -1529,6 +1529,7 @@ class ErrorKind(enum.Enum):
     AGGREGATOR_NOT_ALWAYS = "aggregator-not-always"
     CONTEXT_DUPLICATE = "context-duplicate"
     CONTEXT_STEM_SHARED = "context-stem-shared"
+    ENV_CONTEXT_UNAVAILABLE = "env-context-unavailable"
     JOB_GUARD_UNADMITTED = "job-guard-unadmitted"
     STEP_GUARD_UNADMITTED = "step-guard-unadmitted"
     CLASSIFIER_UNPAIRED = "classifier-unpaired"
@@ -2054,6 +2055,39 @@ def check_context_stems(wfs: WorkflowSet, errors: list[str]) -> None:
                 f"is the name of {len(jobs)} jobs ({', '.join(jobs)}); a context stem names one job "
                 "across every workflow — give each job a unique `name:`",
             ).render())
+
+
+# The contexts GitHub evaluates in a workflow-level `env:` and in a job-level
+# `env:`. Any other context there (`runner`, `steps`, `env`, `job`) makes the
+# workflow file invalid: GitHub refuses to start it, so no job runs and no
+# required context is ever produced.
+_WORKFLOW_ENV_CONTEXTS = frozenset({"github", "secrets", "inputs", "vars"})
+_JOB_ENV_CONTEXTS = _WORKFLOW_ENV_CONTEXTS | {"needs", "strategy", "matrix"}
+_EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
+_CONTEXT_REF = re.compile(r"(?<![\w.'\"])([A-Za-z_][\w-]*)\s*[.\[]")
+
+
+def _env_context_refusals(fname: str, where: str, env: object, allowed: frozenset[str], errors: list[str]) -> None:
+    if not isinstance(env, dict):
+        return
+    for key, value in env.items():
+        for expr in _EXPRESSION.findall(value if isinstance(value, str) else ""):
+            for ctx in sorted({m.group(1) for m in _CONTEXT_REF.finditer(expr)} - allowed):
+                errors.append(ManifestError(
+                    ErrorKind.ENV_CONTEXT_UNAVAILABLE, fname, f"{where} env {key!r}",
+                    f"reads the `{ctx}` context, which GitHub does not evaluate there (only "
+                    f"{', '.join(sorted(allowed))}); the workflow file is invalid and no job starts — "
+                    "move the value to a step-level `env:` or derive it inside the step",
+                ).render())
+
+
+def check_env_contexts(wfs: WorkflowSet, errors: list[str]) -> None:
+    """Every workflow-level and job-level `env:` value reads only the contexts
+    GitHub evaluates at that level."""
+    for wf in wfs.workflows:
+        _env_context_refusals(wf.fname, "workflow", wf.doc.get("env"), _WORKFLOW_ENV_CONTEXTS, errors)
+        for wj in wf.jobs:
+            _env_context_refusals(wf.fname, f"job {wj.job_id!r}", wj.raw.get("env"), _JOB_ENV_CONTEXTS, errors)
 
 
 # ---- Check 1c: a required context reads green only if its decider ran ----
@@ -6339,6 +6373,7 @@ TOOL_INVOCATIONS: dict[str, dict[Argv, ToolRole]] = {
     "test_cache_prune.py": _SELF_TEST,
     "test_cache_budget.py": _SELF_TEST,
     "test_supply_chain_scope.py": _SELF_TEST,
+    "test_example_contract.py": _SELF_TEST,
     "supply_chain_scope.py": {(): _V},
     "rerun_policy.py": {("--lint",): _V, ("--decide",): _O, ("--proven-test-red",): _O},
     "nightly_green.py": {("--lint",): _V, ("--verdict",): _V},
@@ -9802,6 +9837,7 @@ def main() -> int:
     # context names are unique over every workflow ----
     typed_entries = check_manifest_references(workflows, entries, errors)
     check_context_stems(workflows, errors)
+    check_env_contexts(workflows, errors)
 
     # ---- 1c. every required job's guards are closed and it holds a decider;
     # 1d. every tool a step runs is a listed invocation ----

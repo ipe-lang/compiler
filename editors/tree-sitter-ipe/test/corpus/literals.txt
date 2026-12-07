@@ -118,3 +118,49 @@ v =
   (value_declaration
     name: (lower_identifier)
     body: (triple_string_literal (interpolation))))
+
+================================================================================
+Hexadecimal Int literals in expression and pattern position
+================================================================================
+
+module M exposing (v, f)
+
+v =
+    { code = 0x0663
+    , neg = -0xFF
+    }
+
+f n =
+    case n of
+        0x0A ->
+            1
+
+        _ ->
+            0
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (module_declaration
+    name: (module_name (upper_identifier))
+    exposing: (exposing_list
+      (exposed_item (lower_identifier))
+      (exposed_item (lower_identifier))))
+  (value_declaration
+    name: (lower_identifier)
+    body: (record_expr
+      (record_field name: (lower_identifier) value: (number_literal))
+      (record_field
+        name: (lower_identifier)
+        value: (negation (number_literal)))))
+  (value_declaration
+    name: (lower_identifier)
+    parameter: (var_pattern (lower_identifier))
+    body: (case_expr
+      scrutinee: (value_reference (lower_identifier))
+      (case_branch
+        pattern: (number_literal)
+        body: (number_literal))
+      (case_branch
+        pattern: (wildcard_pattern)
+        body: (number_literal)))))

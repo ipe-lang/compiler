@@ -31,9 +31,9 @@ use ipe_diagnostics::{
 };
 use ipe_intern::{Interner, Symbol};
 use ipe_syntax::{
-    BinOp, Ctor, DocString, Exposed, Exposing, Expr, Expr_, ForeignDecl, Import, LetBinding,
-    Module, Pattern, Pattern_, Privacy, Segment, Template, TripleStr, TypeAlias, TypeAnnotation,
-    Union, Value,
+    BinOp, Ctor, DocString, Exposed, Exposing, Expr, Expr_, ForeignDecl, Import, IntLiteral,
+    IntRadix, LetBinding, Module, Pattern, Pattern_, Privacy, Segment, Template, TripleStr,
+    TypeAlias, TypeAnnotation, Union, Value,
 };
 
 use crate::layout;
@@ -183,7 +183,7 @@ pub const fn tok_kind(t: &Tok) -> TokenKind {
         Tok::GtGt => TokenKind::GtGt,
         Tok::LtLt => TokenKind::LtLt,
         Tok::Ident(_) => TokenKind::Ident,
-        Tok::Int(_) => TokenKind::Int,
+        Tok::Int(..) => TokenKind::Int,
         Tok::Float(_) => TokenKind::Float,
         Tok::Str(_) | Tok::TripleStr { .. } => TokenKind::Str,
         Tok::Char(_) => TokenKind::Char,
@@ -234,9 +234,9 @@ enum DoStmt {
 /// the token immediately after the `-`, together with its span. The caller
 /// is responsible for negating the value and for consuming the token.
 enum NegLeaf {
-    /// Magnitude from an adjacent `Int` token; [`int_value`] with
-    /// [`Sign::Minus`] gives the final integer.
-    Int(IntMagnitude, Span),
+    /// Magnitude and radix from an adjacent `Int` token; [`int_literal`] with
+    /// [`Sign::Minus`] gives the final literal.
+    Int(IntMagnitude, IntRadix, Span),
     /// Raw `f64` magnitude from an adjacent `Float` token. Caller negates it.
     Float(f64, Span),
 }
@@ -250,19 +250,25 @@ enum Sign {
     Minus,
 }
 
-/// The `i64` an integer literal denotes: the single conversion from a lexed
-/// [`IntMagnitude`], shared by expression and pattern position.
+/// The literal an integer token denotes: the single conversion from a lexed
+/// [`IntMagnitude`], shared by expression and pattern position and by both radixes.
 ///
 /// Under [`Sign::Minus`] every magnitude fits (`2^63` is `i64::MIN`); under
 /// [`Sign::Plus`] `2^63` is refused with `IntLiteralOutOfRange` at `span`.
-fn int_value(magnitude: IntMagnitude, sign: Sign, span: Span) -> DResult<i64> {
-    match sign {
-        Sign::Minus => Ok(magnitude.negated()),
+fn int_literal(
+    magnitude: IntMagnitude,
+    radix: IntRadix,
+    sign: Sign,
+    span: Span,
+) -> DResult<IntLiteral> {
+    let value = match sign {
+        Sign::Minus => magnitude.negated(),
         Sign::Plus => magnitude.positive().ok_or(Diagnostic::Parse {
             span,
             msg: ParseError::IntLiteralOutOfRange,
-        }),
-    }
+        })?,
+    };
+    Ok(IntLiteral::new(value, radix))
 }
 
 /// The frames from a chain's expression to a bare operand's atom.
@@ -1637,7 +1643,7 @@ impl<'a> Parser<'a> {
             Tok::LParen
                 | Tok::LBrace
                 | Tok::LBracket
-                | Tok::Int(_)
+                | Tok::Int(..)
                 | Tok::Float(_)
                 | Tok::Str(_)
                 | Tok::TripleStr { .. }
@@ -1775,9 +1781,9 @@ impl<'a> Parser<'a> {
             Tok::LParen => self.parse_paren_or_tuple(span, depth + 1),
             Tok::LBrace => self.parse_record(span, depth + 1),
             Tok::LBracket => self.parse_list(span, depth + 1),
-            Tok::Int(n) => Ok(Located::new(
+            Tok::Int(n, radix) => Ok(Located::new(
                 span,
-                Expr_::Int(int_value(n, Sign::Plus, span)?),
+                Expr_::Int(int_literal(n, radix, Sign::Plus, span)?),
             )),
             Tok::Float(f) => Ok(Located::new(span, Expr_::Float(f))),
             // String payloads move directly into the AST node — no secondary copy.
@@ -1952,12 +1958,12 @@ impl<'a> Parser<'a> {
     ) -> DResult<Expr> {
         // ── Attempt 1: adjacent numeric literal ──────────────────────────────
         match self.peek_adjacent_neg_literal(minus_span) {
-            Some(NegLeaf::Int(n, lit_span)) => {
+            Some(NegLeaf::Int(n, radix, lit_span)) => {
                 self.bump(Construct::Expression)?;
                 let span = Self::span_merge(minus_span, lit_span);
                 return Ok(Located::new(
                     span,
-                    Expr_::Int(int_value(n, Sign::Minus, span)?),
+                    Expr_::Int(int_literal(n, radix, Sign::Minus, span)?),
                 ));
             }
             Some(NegLeaf::Float(f, lit_span)) => {
@@ -3092,9 +3098,9 @@ impl<'a> Parser<'a> {
             // literal is intentionally NOT a pattern leaf — equality on `f64`
             // is unsound to match on (Rust forbids float patterns), so a
             // `Tok::Float` falls through to the fail-closed catch-all below.
-            Tok::Int(n) => Ok(Located::new(
+            Tok::Int(n, radix) => Ok(Located::new(
                 tok.span,
-                Pattern_::PInt(int_value(*n, Sign::Plus, tok.span)?),
+                Pattern_::PInt(int_literal(*n, *radix, Sign::Plus, tok.span)?),
             )),
             Tok::Str(s) => Ok(Located::new(tok.span, Pattern_::PStr(s.clone()))),
             Tok::TripleStr {
@@ -3106,12 +3112,12 @@ impl<'a> Parser<'a> {
             // or a non-integer token is a parse error, matching the expression
             // grammar enforced by `peek_adjacent_neg_literal`.
             Tok::Minus => match self.peek_adjacent_neg_literal(tok.span) {
-                Some(NegLeaf::Int(n, lit_span)) => {
+                Some(NegLeaf::Int(n, radix, lit_span)) => {
                     self.bump(Construct::Pattern)?;
                     let span = Self::span_merge(tok.span, lit_span);
                     Ok(Located::new(
                         span,
-                        Pattern_::PInt(int_value(n, Sign::Minus, span)?),
+                        Pattern_::PInt(int_literal(n, radix, Sign::Minus, span)?),
                     ))
                 }
                 // Float patterns are unsound (f64 equality is not well-defined
@@ -3275,7 +3281,7 @@ impl<'a> Parser<'a> {
                     | Tok::LBrace
                     | Tok::LBracket
                     | Tok::Ident(_)
-                    | Tok::Int(_)
+                    | Tok::Int(..)
                     | Tok::Str(_)
                     | Tok::TripleStr { .. }
                     | Tok::Char(_)
@@ -3320,7 +3326,7 @@ impl<'a> Parser<'a> {
             return None; // whitespace between `-` and the token
         }
         match &t.kind {
-            Tok::Int(n) => Some(NegLeaf::Int(*n, t.span)),
+            Tok::Int(n, radix) => Some(NegLeaf::Int(*n, *radix, t.span)),
             Tok::Float(f) => Some(NegLeaf::Float(*f, t.span)),
             _ => None,
         }
