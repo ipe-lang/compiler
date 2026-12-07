@@ -258,7 +258,7 @@ pub fn file_rename(src: ipe_runtime::path::Path, dst: ipe_runtime::path::Path) -
     ipe_runtime::file::file_rename(src, dst)
 }
 
-pub fn main_max_of<T1: PartialOrd + Copy + Clone>(p: T1, q: T1) -> T1 {
+pub fn main_max_of<T1: PartialOrd + Clone>(p: T1, q: T1) -> T1 {
     let _ipe_recursion_guard = crate::recursion_guard();
     (if (p.clone() > q.clone()) { p } else { q })
 }
