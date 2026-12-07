@@ -23,13 +23,15 @@ See also: `Ipe.String` (sequences of characters).
 isAlpha : Char -> Bool
 ```
 
-`isAlpha c` — `True` when `c` is a Unicode letter.
+`isAlpha c` — `True` when `c` is a Unicode letter (General Category `L*`).
 
-Covers the full Unicode `Letter` category (L), not just ASCII a–z / A–Z.
+Covers every letter category — `Lu`, `Ll`, `Lt`, `Lm` and `Lo` — not just
+ASCII a–z / A–Z.
 
 ```ipe
 isAlpha 'a' --> True
 isAlpha 'Z' --> True
+isAlpha 'é' --> True
 isAlpha '3' --> False
 isAlpha ' ' --> False
 ```
@@ -42,11 +44,18 @@ isDigit : Char -> Bool
 
 `isDigit c` — `True` when `c` is an ASCII decimal digit (`0`–`9`).
 
+These are exactly the digits `String.toInt` parses, so a string that passes
+`String.all isDigit` holds no digit the parse refuses. A decimal digit from
+another script, such as Arabic-Indic `'٣'` or fullwidth `'０'`, is not
+`isDigit`; use `isUnicodeDigit` for those.
+
 ```ipe
 isDigit '7' --> True
 isDigit '0' --> True
 isDigit 'a' --> False
 isDigit ' ' --> False
+isDigit '٣' --> False
+isDigit '０' --> False
 ```
 
 ## `isLower`
@@ -55,13 +64,17 @@ isDigit ' ' --> False
 isLower : Char -> Bool
 ```
 
-`isLower c` — `True` when `c` is a Unicode lowercase letter.
+`isLower c` — `True` when `c` is a Unicode lowercase letter (General Category `Ll`).
+
+Only `Ll` counts: the feminine ordinal `'ª'` is an other letter (`Lo`), so
+it is not lowercase.
 
 ```ipe
 isLower 'a' --> True
 isLower 'z' --> True
 isLower 'A' --> False
 isLower '3' --> False
+isLower 'ª' --> False
 ```
 
 ## `isUpper`
@@ -70,13 +83,16 @@ isLower '3' --> False
 isUpper : Char -> Bool
 ```
 
-`isUpper c` — `True` when `c` is a Unicode uppercase letter.
+`isUpper c` — `True` when `c` is a Unicode uppercase letter (General Category `Lu`).
+
+Only `Lu` counts: the titlecase `'ǅ'` is `Lt`, so it is not uppercase.
 
 ```ipe
 isUpper 'A' --> True
 isUpper 'Z' --> True
 isUpper 'a' --> False
 isUpper '3' --> False
+isUpper 'ǅ' --> False
 ```
 
 ## `isAlphaNum`
@@ -85,15 +101,17 @@ isUpper '3' --> False
 isAlphaNum : Char -> Bool
 ```
 
-`isAlphaNum c` — `True` when `c` is a Unicode letter or an ASCII digit.
+`isAlphaNum c` — `True` when `c` is a Unicode letter (General Category `L*`) or an ASCII digit.
 
-Equivalent to `isAlpha c || isDigit c`.
+Equivalent to `isAlpha c || isDigit c`, so a decimal digit from another
+script, such as `'٣'`, is not alphanumeric.
 
 ```ipe
 isAlphaNum 'a' --> True
 isAlphaNum '5' --> True
 isAlphaNum '_' --> False
 isAlphaNum ' ' --> False
+isAlphaNum '٣' --> False
 ```
 
 ## `isHexDigit`
@@ -126,6 +144,26 @@ isOctDigit '0' --> True
 isOctDigit '7' --> True
 isOctDigit '8' --> False
 isOctDigit 'a' --> False
+```
+
+## `isUnicodeDigit`
+
+```ipe
+isUnicodeDigit : Char -> Bool
+```
+
+`isUnicodeDigit c` — `True` when `c` is a Unicode decimal digit (General Category `Nd`).
+
+Covers the decimal digits of every script — ASCII `0`–`9`, Arabic-Indic
+`'٣'`, NKo `'߀'`, fullwidth `'０'`, and so on. Superscripts such as `'²'`
+(`No`) and Roman numerals such as `'Ⅷ'` (`Nl`) are not decimal digits.
+`String.toInt` parses only the ASCII digits; check those with `isDigit`.
+
+```ipe
+isUnicodeDigit '7' --> True
+isUnicodeDigit '٣' --> True
+isUnicodeDigit '²' --> False
+isUnicodeDigit 'Ⅷ' --> False
 ```
 
 ## `toLower`
@@ -193,13 +231,15 @@ fromCode : Int -> Char
 `fromCode n` — the `Char` whose Unicode code point is `n`.
 
 The round-trip `fromCode (toCode c) == c` holds for all valid code points.
-An out-of-range `n` (negative or above `0x10FFFF`) yields the Unicode
-replacement character `'\u{FFFD}'` (`'<27>'`).
+An `n` that names no Unicode scalar value — negative, above `0x10FFFF`
+(1114111), or a surrogate in `0xD800`–`0xDFFF` (55296–57343) — yields the
+replacement character U+FFFD (code 65533), `'�'`.
 
 ```ipe
 fromCode 65 --> 'A'
 fromCode 97 --> 'a'
 fromCode 48 --> '0'
 fromCode 128512 --> '😀'
+toCode (fromCode 55296) --> 65533
 ```
 

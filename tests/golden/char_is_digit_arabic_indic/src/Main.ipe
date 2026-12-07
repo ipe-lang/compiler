@@ -1,0 +1,9 @@
+module Main exposing (main)
+import Ipe.Io as Io
+import Ipe.Char
+
+main =
+    if Char.isDigit '٣' then
+        Io.println "True"
+    else
+        Io.println "False"

@@ -1,0 +1,35 @@
+module Main exposing (main)
+
+import Ipe.Char as Char
+import Ipe.String as String
+import Ipe.List as List
+import Ipe.Io as Io
+
+
+-- Count the chars in a string that satisfy a predicate.
+countBy : (Char -> Bool) -> String -> Int
+countBy pred s =
+    List.length (List.filter pred (String.toList s))
+
+
+main =
+    let
+        -- ASCII 7, Arabic-Indic 3, NKo 0, fullwidth 0 (all Nd); superscript
+        -- two (No); Roman numeral eight (Nl); a letter.
+        sample =
+            "7٣߀０²Ⅷa"
+
+        unicode =
+            countBy Char.isUnicodeDigit sample
+
+        ascii =
+            countBy Char.isDigit sample
+
+        direct =
+            if Char.isUnicodeDigit '٣' then
+                1
+
+            else
+                0
+    in
+    Io.println (String.join " " (List.map String.fromInt [ unicode, ascii, direct ]))

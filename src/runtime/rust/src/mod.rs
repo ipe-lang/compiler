@@ -817,7 +817,7 @@ pub use http_method::*;
 pub mod char_kernel;
 pub use char_kernel::*;
 
-// `Ipe.Char` General_Category predicates (`isAlpha`/`isDigit`/`isLower`/
+// `Ipe.Char` General_Category predicates (`isAlpha`/`isUnicodeDigit`/`isLower`/
 // `isUpper`/`isAlphaNum`). Behind the `char-category` feature (the sole consumer
 // of the `unicode-general-category` table): a program that reaches none of these
 // predicates drops the crate. The std-only `Ipe.Char` kernels stay in the
