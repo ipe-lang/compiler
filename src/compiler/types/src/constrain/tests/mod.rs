@@ -3410,6 +3410,60 @@ mod veneer_class_tests {
         }
     }
 
+    /// Every type-variable spelling in `ann`, row variables included.
+    fn annotation_vars(interner: &Interner, ann: &TypeAnnotation) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut stack = vec![ann];
+        while let Some(node) = stack.pop() {
+            match node {
+                TypeAnnotation::TVar(sym) => {
+                    names.push(interner.resolve(*sym).unwrap_or_default().to_owned());
+                }
+                TypeAnnotation::TLambda(arg, res) => stack.extend([arg.as_ref(), res.as_ref()]),
+                TypeAnnotation::TType(_, _, args) | TypeAnnotation::TTuple(args) => {
+                    stack.extend(args);
+                }
+                TypeAnnotation::TRecord(fields) => stack.extend(fields.iter().map(|(_, t)| t)),
+                TypeAnnotation::TRecordOpen(row, fields) => {
+                    names.push(interner.resolve(*row).unwrap_or_default().to_owned());
+                    stack.extend(fields.iter().map(|(_, t)| t));
+                }
+                TypeAnnotation::TUnit => {}
+            }
+        }
+        names
+    }
+
+    /// What is wrong with the `site` stub of the known-unbacked `kernel`.
+    ///
+    /// An unbacked kernel has no scheme, so it owes no class: every reference
+    /// to it must stay refused until it is backed, and its annotation `ann`
+    /// must declare no class.
+    fn unbacked_failures(
+        builder: &mut Builder<'_>,
+        site: &str,
+        (kernel, dummy): (StdlibKernel, ipe_intern::Symbol),
+        ann: &TypeAnnotation,
+    ) -> Vec<String> {
+        let mut failures = Vec::new();
+        let constrained = builder.constrain_var_kernel(Some(kernel), dummy, dummy, Span::DUMMY);
+        builder.constraints.clear();
+        if constrained.is_ok() {
+            failures.push(format!(
+                "{site}: {kernel:?} is unbacked and must stay refused"
+            ));
+        }
+        for name in annotation_vars(builder.interner, ann) {
+            if let Some(class) = VarName::of_spelling(&name).class() {
+                failures.push(format!(
+                    "{site}: `{name}` declares {class:?}, but the unbacked {kernel:?} \
+                     owes no class"
+                ));
+            }
+        }
+        failures
+    }
+
     /// The kernel a `name = Kernel.kernel "Module_fn"` stub aliases.
     fn aliased_kernel(body: &Expr_) -> Option<StdlibKernel> {
         let Expr_::Call(_, args) = body else {
@@ -3455,6 +3509,30 @@ mod veneer_class_tests {
         parsed
     }
 
+    /// Kernels whose stubs the veneer walk must check with a class, so the
+    /// walk cannot pass vacuously.
+    const CLASSED_KERNELS: [StdlibKernel; 19] = [
+        StdlibKernel::ListSort,
+        StdlibKernel::ListSortBy,
+        StdlibKernel::ListMaximum,
+        StdlibKernel::ListMinimum,
+        StdlibKernel::ListSum,
+        StdlibKernel::ListProduct,
+        StdlibKernel::ListMember,
+        StdlibKernel::ListUnique,
+        StdlibKernel::BasicsCompare,
+        StdlibKernel::BasicsMin,
+        StdlibKernel::BasicsMax,
+        StdlibKernel::BasicsClamp,
+        StdlibKernel::BasicsNegate,
+        StdlibKernel::BasicsAbs,
+        StdlibKernel::MathMin,
+        StdlibKernel::MathMax,
+        StdlibKernel::StoreAdd,
+        StdlibKernel::StoreSub,
+        StdlibKernel::StoreMul,
+    ];
+
     /// Every kernel stub in the stdlib declares exactly the class its kernel owes.
     ///
     /// Each `name = Kernel.kernel "Module_fn"` stub's annotation is walked
@@ -3494,6 +3572,12 @@ mod veneer_class_tests {
                     continue;
                 };
                 if Builder::key_obligation_for(kernel).is_some() {
+                    continue;
+                }
+                if StdlibKernel::REMOTE_INTERCEPTED.contains(&kernel) {
+                    let site = format!("{dotted}.{stub}");
+                    let found = unbacked_failures(&mut builder, &site, (kernel, dummy), &ann.value);
+                    failures.extend(found);
                     continue;
                 }
                 let Ok(reference) =
@@ -3538,27 +3622,7 @@ mod veneer_class_tests {
             }
         }
 
-        for kernel in [
-            StdlibKernel::ListSort,
-            StdlibKernel::ListSortBy,
-            StdlibKernel::ListMaximum,
-            StdlibKernel::ListMinimum,
-            StdlibKernel::ListSum,
-            StdlibKernel::ListProduct,
-            StdlibKernel::ListMember,
-            StdlibKernel::ListUnique,
-            StdlibKernel::BasicsCompare,
-            StdlibKernel::BasicsMin,
-            StdlibKernel::BasicsMax,
-            StdlibKernel::BasicsClamp,
-            StdlibKernel::BasicsNegate,
-            StdlibKernel::BasicsAbs,
-            StdlibKernel::MathMin,
-            StdlibKernel::MathMax,
-            StdlibKernel::StoreAdd,
-            StdlibKernel::StoreSub,
-            StdlibKernel::StoreMul,
-        ] {
+        for kernel in CLASSED_KERNELS {
             if !classed.contains(&kernel) {
                 failures.push(format!(
                     "{kernel:?} must be checked as a stub owing a class"
