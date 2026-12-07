@@ -10417,7 +10417,7 @@ h x =
             (
                 "List.foldl curried accumulator",
                 "module Main exposing (main)\n\nimport Ipe.List as List\n\n\
-                 main =\n    List.foldl (\\x acc -> \\y -> acc)\n",
+                 main =\n    List.foldl (\\x acc -> \\y -> y) (\\z -> z) [ 1 ]\n",
                 Owed::PlainCallbackResult,
             ),
             (
@@ -10672,16 +10672,21 @@ h x =
         assert_eq!(refusal, Some(Owed::PlainCallbackResult));
     }
 
-    /// A strict kernel's callback result solved to the wildcard is refused.
-    ///
-    /// The wildcard names no type the exact-arity runtime slot can hold as a
-    /// plain value, so the post-solve check fails closed on it as on a function.
+    /// A signature's `any` at a strict kernel's callback result is a generic,
+    /// never the wildcard: each occurrence is an independent fresh variable,
+    /// so the callback result solves to a type variable and owes no
+    /// callback-result refusal here. Lowering refuses the undeterminable
+    /// return-position `any` (IPE-L0142), pinned in the lower crate's
+    /// `typed_forwarder_generic_slot` table.
     #[test]
-    fn strict_kernel_wildcard_callback_result_refused() {
+    fn typed_any_callback_result_is_a_generic_not_the_wildcard() {
         let src = "module Main exposing (go)\n\nimport Ipe.List as List\n\n\
              go : List any -> List any\ngo xs =\n    List.map (\\x -> x) xs\n";
-        let refusal = duty_refusal(src).map(|(owed, _)| owed);
-        assert_eq!(refusal, Some(Owed::PlainCallbackResult));
+        let solved = infer_over_duty_stdlib(src);
+        assert!(
+            matches!(solved, Some(Ok(_))),
+            "a typed `any` at a callback result must type-check as a generic: {solved:?}"
+        );
     }
 
     /// The refusal of `List.map add xs` names `List.map` as the duty's origin.
@@ -11686,7 +11691,9 @@ h x =
     }
 
     /// A use holds the type it passes to the class the name declares, not the
-    /// duties the body happens to exercise.
+    /// duties the body happens to exercise: the body only compares for
+    /// equality, which a list meets, yet the use is refused for `comparable`.
+    /// An unmet class is a mismatch naming that class, never an IPE-T0014.
     #[test]
     fn a_use_is_held_to_the_declared_class() {
         let src = "f : comparable -> comparable -> Bool\nf a b =\n    a == b\n\nmain =\n    f [ 1 ] [ 2 ]\n";
@@ -11694,7 +11701,10 @@ h x =
         assert!(
             is_type_error(&solved, |m| matches!(
                 m,
-                TypeError::SuperTypeUnsatisfied { .. }
+                TypeError::TypeMismatch {
+                    unmet_class: Some(ipe_diagnostics::TypeClass::Comparable),
+                    ..
+                }
             )),
             "a list is not comparable: {solved:?}"
         );

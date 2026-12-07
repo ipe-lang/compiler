@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 
 use ipe_canon::{ModuleExports, ModuleOrigin, canonicalise_module_with_origin};
-use ipe_diagnostics::{Code, IPE_L0107};
+use ipe_diagnostics::{Code, IPE_L0107, IPE_L0142};
 use ipe_intern::{Interner, Symbol};
 use ipe_lower::{Roots, lower};
 
@@ -130,4 +130,16 @@ fn typed_strict_forwarder_at_a_function_is_refused() {
 fn typed_strict_forwarder_at_a_plain_callback_lowers() {
     let src = program("mapIt (\\x -> x + 1) [ 1, 2 ]");
     assert_eq!(lowered_code(&src), Ok(None), "{src}");
+}
+
+/// A signature's `any` at a strict kernel's callback result type-checks as
+/// a generic, so the return-position `any` no argument determines is
+/// refused here, at lowering, as IPE-L0142.
+#[test]
+fn typed_any_at_a_strict_callback_result_is_refused() {
+    let src = format!(
+        "{PRELUDE}go : List any -> List any\ngo xs =\n    List.map (\\x -> x) xs\n\n\
+         main =\n    Io.println (String.fromInt (List.length (go [ 1, 2 ])))\n"
+    );
+    assert_eq!(lowered_code(&src), Ok(Some(IPE_L0142)), "{src}");
 }
