@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """The one reader of `test-claims.yml`, the non-host test cell table.
 
-`verify-manifest` check 20 reads the table through `load_cells`; the Rust
-scanner `src/runtime/rust/tests/wasm_cell_scan.rs` reads the same file with
-its own line parser and is pinned to it by its own tests.
+`verify-manifest` check 20 reads the table through `load_cells`; it and
+`generate_wiring` key a count line's cargo command to its cell through
+`cell_key`. The Rust scanner `src/runtime/rust/tests/wasm_cell_scan.rs` reads
+the same file with its own line parser and is pinned to it by its own tests.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import os
 import re
 from dataclasses import dataclass
 
+import cargo_invocation
 import strict_yaml
 import yaml
 
@@ -65,6 +67,24 @@ def _cell(raw: object, at: str) -> Cell | str:
     if not isinstance(expect, int) or isinstance(expect, bool) or expect < 1:
         return f"{at}: expect_tests {expect!r} is not a positive integer"
     return Cell(package, key, platform, frozenset(features), owner, expect)
+
+
+def cell_key(inv: cargo_invocation.CargoInvocation) -> tuple[str, str, str] | str:
+    """The `(package, target, platform)` cell `inv` tests, else why it names
+    none: exactly one `-p` package, one target (`--lib` or one `--test`), and
+    a `--target` triple."""
+    if len(inv.packages) != 1 or inv.workspace:
+        return "it does not select exactly one package by `-p`"
+    sel = inv.selection
+    if sel == cargo_invocation.ExplicitTargets(lib=True):
+        target = "lib"
+    elif isinstance(sel, cargo_invocation.ExplicitTargets) and len(sel.tests) == 1 and sel == cargo_invocation.ExplicitTargets(tests=sel.tests):
+        target = "test:" + next(iter(sel.tests))
+    else:
+        return "it does not select exactly one target (`--lib` or one `--test`)"
+    if not inv.target:
+        return "it names no `--target`, so it tests the host"
+    return (inv.packages[0], target, inv.target)
 
 
 def load_cells(path: str = CLAIMS) -> list[Cell] | str:

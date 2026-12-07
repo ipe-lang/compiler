@@ -21,7 +21,9 @@
 # they are covered by their `aggregator` (the single promotable context) so the
 # matrix legs are marked `internal: true` and excluded from the required set.
 # `aggregates` names job ids of the producer (never context names): exactly the
-# aggregator job's `needs:` minus `changes`, under an `if: always()` aggregator.
+# aggregator job's `needs:` minus `changes`, in order, under an `if: always()`
+# aggregator. `.github/ci/generate_wiring.py` generates that aggregator job
+# from the entry; `job` names its job id when the context is not one.
 #
 # `owner` is required for every `informational` entry (who watches its surface).
 # `guards` records the Security / Soundness / SEAL invariant a check protects;
@@ -213,6 +215,8 @@ checks:
         - python3 .github/ci/test_supply_chain_scope.py -v
         - python3 .github/ci/test_example_contract.py -v
         - python3 .github/ci/check_required_set.py
+        - python3 .github/ci/generate_wiring.py --check
+        - python3 .github/ci/test_generate_wiring.py -v
   - context: manifest-lock-consistency
     disposition: gate
     producer: ci.yml
@@ -545,6 +549,7 @@ checks:
     guards: Security
     aggregates: [build, playground-jail-run]
   - context: "linux-x64 (seccomp socket-deny + bubblewrap)"
+    job: linux-x64
     disposition: gate
     producer: admission-sandbox.yml
     local:
@@ -552,6 +557,7 @@ checks:
     guards: Security
     aggregates: [linux-x64-jail]
   - context: "linux-arm64 (seccomp socket-deny + bubblewrap)"
+    job: linux-arm64
     disposition: gate
     producer: admission-sandbox.yml
     local:
@@ -559,6 +565,7 @@ checks:
     guards: Security
     aggregates: [linux-arm64-jail]
   - context: "macos-arm64 (sandbox-exec / Seatbelt)"
+    job: macos-arm64
     disposition: gate
     producer: admission-sandbox.yml
     local:
@@ -627,7 +634,7 @@ checks:
       and the stdlib doc-example run tier (every annotated example `ipe`
       accepts is built by `cargo` and runs to a clean exit) report through
       this verdict, so a red in any of them blocks a landing.
-    aggregates: [test-prep, e2e, seal-modset-vendored, linux-x64-tier2, browser-e2e, android-shell-build, doc-examples-run]
+    aggregates: [e2e, test-prep, seal-modset-vendored, linux-x64-tier2, browser-e2e, android-shell-build, doc-examples-run]
   - context: seal-slice
     disposition: gate
     producer: ci.yml
