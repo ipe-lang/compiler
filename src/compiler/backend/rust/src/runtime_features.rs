@@ -1568,12 +1568,20 @@ mod tests {
     ) -> (ipe_backend::EmittedProject, Vec<&'static str>) {
         let mut interner = Interner::new();
         let main = interner.intern("Main").expect("intern Main");
+        let module = ctx_module(main, configure);
+        // `Debug.*` is development-only: a Release emit refuses it, so the
+        // debug surface is selected as the development build that reaches it.
+        let intent = if module.uses_debug {
+            crate::BuildIntent::Development
+        } else {
+            crate::BuildIntent::Release
+        };
         let prog = Program {
             imports_unsafe_submodule: false,
             imported_web_capabilities: BTreeSet::new(),
-            modules: vec![ctx_module(main, configure)],
+            modules: vec![module],
         };
-        let backend = RustBackend::new(&interner);
+        let backend = RustBackend::new(&interner).with_build_intent(intent);
         let ctx = backend.emit_ctx_for_tests(&prog).expect("build EmitCtx");
         let project = crate::project::assemble_project_files(&ctx, Vec::new())
             .expect("a vendored native emit assembles");

@@ -23,8 +23,9 @@
 //! embedded-stdlib closure (the `Ipe.*` modules embedded via `include_str!` in
 //! [`ipe_stdlib`]). FFI is disabled: an FFI-backed import surfaces as an
 //! ordinary compiler diagnostic, never a crash. The compile target is
-//! [`ipe_ir::Target::WasmClient`] so the browser-bundle security gates
-//! (server-effect kernels denied) are exactly the ones exercised.
+//! [`ipe_ir::Target::Native`]: the emitted crate is the program the
+//! playground's jail-runner builds for the host and runs, so the front end
+//! admits it for the target it is actually built for.
 //!
 //! ## The stack it runs on
 //!
@@ -62,7 +63,8 @@ pub struct CompileOutcome {
 /// over the source set, and demand the emit query — which transitively runs
 /// parse → canon → link → typecheck → lower → emit. The compile is a pure
 /// function of `source` (no hidden inputs); FFI is disabled and the target is
-/// [`ipe_ir::Target::WasmClient`].
+/// [`ipe_ir::Target::Native`], the host build the jail-runner makes of the
+/// emitted crate.
 ///
 /// Every refusal — a compiler diagnostic, a stack the door cannot provide, an
 /// internal inconsistency — maps to a rendered [`CompileOutcome`] with
@@ -191,7 +193,9 @@ fn compile_inner(source: &str) -> Result<ipe_backend::EmittedProject, Playground
         return Err(PlaygroundFailure::EntryMissing);
     };
 
-    // Compile target = WasmClient so the browser-bundle security gates run.
+    // Compile target = Native: the emitted crate is what the playground's
+    // jail-runner `cargo build`s for the host and runs, so
+    // `ipe_db::emit_manifest`'s target admission judges it for that target.
     // FFI disabled (no on-disk crate catalog in a browser); the db driver only
     // affects emitted text (no rusqlite is linked into this crate).
     let config = ipe_db::BuildConfig::new(
@@ -199,20 +203,21 @@ fn compile_inner(source: &str) -> Result<ipe_backend::EmittedProject, Playground
         ipe_backend_rust::EmitSettings {
             db_driver: ipe_backend_rust::DbDriver::Sqlite,
             ffi: None,
-            target: ipe_ir::Target::WasmClient,
+            target: ipe_ir::Target::Native,
             wasm_public_env: Vec::new(),
             mount_base: ipe_backend_rust::MountBase::root(),
             server_origins: ipe_backend_rust::ServerOrigins::none(),
             frame_origins: ipe_backend_rust::FrameOriginEntries::none(),
             wasm_hydrate_mode: false,
-            // Wasm always vendors its runtime (closed template); dep model is a no-op.
+            // The jail builds offline against its warm cache: the runtime is
+            // vendored into the emitted crate, never a registry dependency.
             runtime_dep: None,
             // The browser playground does not expose `--debugger`; never record.
             debugger: false,
             crate_name: ipe_backend_rust::CrateName::SingleFile,
             // The browser playground is not the dev watch loop; no appearance hoist.
             hot_appearance: false,
-            // The browser playground is a wasm SPA, never a webview-native delivery.
+            // The jail runs the emitted program headless, never in a webview.
             host: ipe_backend_rust::EmitHost::Served(ipe_backend_rust::ServedInstall::Off),
             // The browser playground is a development surface — Debug.* is allowed.
             intent: ipe_backend_rust::BuildIntent::Development,
