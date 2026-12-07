@@ -8,8 +8,11 @@
 //! These run the real front end (parse, canonicalise, infer) before lowering,
 //! so each case also proves the type checker leaves the use to this gate.
 
+use std::collections::BTreeMap;
+
+use ipe_canon::{ModuleExports, ModuleOrigin, canonicalise_module_with_origin};
 use ipe_diagnostics::{Code, IPE_L0107};
-use ipe_intern::Interner;
+use ipe_intern::{Interner, Symbol};
 use ipe_lower::{Roots, lower};
 
 /// The program prefix every case shares: the typed forwarder and a two-argument function.
@@ -22,14 +25,62 @@ const PRELUDE: &str = "module Main exposing (main)\n\n\
      add : Int -> Int -> Int\n\
      add x y =\n    x + y\n\n";
 
+/// The stdlib stubs the programs import, each a kernel binding exactly as
+/// the shipped stdlib declares it.
+const STUBS: [(&str, &str); 3] = [
+    (
+        "Ipe.List",
+        "module Ipe.List exposing (map, length)\n\n\
+         import Ipe.Ffi.Kernel as Kernel\n\n\
+         map : (a -> b) -> List a -> List b\nmap = Kernel.kernel \"List_map\"\n\n\
+         length : List a -> Int\nlength = Kernel.kernel \"List_length\"\n",
+    ),
+    (
+        "Ipe.String",
+        "module Ipe.String exposing (fromInt)\n\n\
+         import Ipe.Ffi.Kernel as Kernel\n\n\
+         fromInt : Int -> String\nfromInt = Kernel.kernel \"String_fromInt\"\n",
+    ),
+    (
+        "Ipe.Io",
+        "module Ipe.Io exposing (println)\n\n\
+         import Ipe.Ffi.Kernel as Kernel\n\n\
+         println : String -> Task Error ()\nprintln = Kernel.kernel \"Io_println\"\n",
+    ),
+];
+
 /// What lowering `src` yields: `Ok(None)` when it lowers, `Ok(Some(code))`
 /// when it is refused, and `Err(stage)` when an earlier stage refused it.
+///
+/// `src` is module `Main`, canonicalised over [`STUBS`] with their
+/// embedded-stdlib origin and linked into one program, as a project build
+/// links the modules it imports.
 fn lowered_code(src: &str) -> Result<Option<Code>, &'static str> {
     let mut i = Interner::new();
-    let parsed = ipe_parse::parse_module(src, &mut i).map_err(|_| "parse")?;
-    let m = ipe_canon::canonicalise(&parsed, &mut i).map_err(|_| "canonicalise")?;
-    let types = ipe_types::infer(&m, &mut i).map_err(|_| "infer")?;
-    Ok(lower(&m, &types, &mut i, "", "", Roots::Entry)
+    let mut exports: BTreeMap<Vec<Symbol>, ModuleExports> = BTreeMap::new();
+    let mut modules = Vec::with_capacity(STUBS.len() + 1);
+    for (dotted, source) in STUBS.iter().copied().chain([("Main", src)]) {
+        let path = dotted
+            .split('.')
+            .map(|seg| i.intern(seg))
+            .collect::<Result<Vec<Symbol>, _>>()
+            .map_err(|_| "intern")?;
+        let origin = if dotted == "Main" {
+            ModuleOrigin::User
+        } else {
+            ModuleOrigin::EmbeddedStdlib
+        };
+        let parsed = ipe_parse::parse_module(source, &mut i).map_err(|_| "parse")?;
+        let (module, exported) =
+            canonicalise_module_with_origin(&parsed, &path, &exports, origin, &mut i)
+                .map_err(|_| "canonicalise")?;
+        exports.insert(path, exported);
+        modules.push(module);
+    }
+    let entry = modules.last().map(|m| m.name.clone()).ok_or("no module")?;
+    let linked = ipe_canon::link::link(entry, modules, &i).map_err(|_| "link")?;
+    let types = ipe_types::infer(&linked, &mut i).map_err(|_| "infer")?;
+    Ok(lower(&linked, &types, &mut i, "", "", Roots::Entry)
         .err()
         .map(|(d, _)| d.code()))
 }
