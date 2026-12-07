@@ -15,6 +15,10 @@ Irrelevance is proven one of two ways, and never by absence from an allowlist:
 Every path outside PROSE and SCOPED_ROOTS (tools/, tests/, examples/, dotfile
 configs, root files, a new top-level directory) runs every scope.
 
+The scopes feed `relevance.py`, which maps a change to the gate contexts it
+forces by evaluating each workflow job's `if:` over these verdicts; the local
+gate reads the same mapping.
+
 Usage: `change_class.py --SCOPE...` writes `SCOPE=true|false` per scope to
 "$GITHUB_OUTPUT" (a flag names its scope with `-` for `_`: `--panic-scan`). It
 is an advisory tool: a usage error or a crash leaves every output unset, which

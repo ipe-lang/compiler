@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import os
 import shutil
 import subprocess
@@ -28,6 +29,8 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import local_gate as lg  # noqa: E402
+import relevance  # noqa: E402
+from test_change_class import RELEVANCE_CASES  # noqa: E402  # the shared case table
 
 WORKFLOW = textwrap.dedent(
     """\
@@ -1014,6 +1017,88 @@ class GeneratedUnchanged(_TmpRepo):
     def test_outside_a_repository_refused(self) -> None:
         with tempfile.TemporaryDirectory() as bare:
             self.assertNotEqual(self.status("docs/a.md", cwd=bare), 0)
+
+
+class PlanSkipsWhatCiSkips(unittest.TestCase):
+    """The gate drops exactly the contexts `relevance.py` proves CI skips."""
+
+    def setUp(self) -> None:
+        self.parsed_plan = lg.parse_manifest_locals(PLAN_ENTRIES + [gate("cov", {"covered-by": "e2e"})], [])
+
+    def contexts(self, skipped: frozenset[str]) -> list[str]:
+        steps = lg.plan(lg.Tier.FULL, PLAN_ENTRIES, self.parsed_plan, ["src/core/a.rs"], workspace(), skipped=skipped)
+        return list(dict.fromkeys(s.context for s in steps))
+
+    def test_default_skips_nothing(self) -> None:
+        self.assertEqual(self.contexts(frozenset()), ["fmt", "clippy", "test", "e2e"])
+
+    def test_skipped_context_is_dropped(self) -> None:
+        self.assertNotIn("clippy", self.contexts(frozenset({"clippy", "cov"})))
+
+    def test_covering_context_runs_while_a_context_it_covers_is_forced(self) -> None:
+        self.assertIn("e2e", self.contexts(frozenset({"e2e"})))
+        self.assertNotIn("e2e", self.contexts(frozenset({"e2e", "cov"})))
+
+    def test_live_plan_agrees_with_ci_on_every_case(self) -> None:
+        entries = lg.load_manifest_entries()
+        errs: list[str] = []
+        parsed = lg.check_local_dispositions(entries, errs)
+        self.assertEqual(errs, [])
+        ws = lg.Workspace(lg.REPO_ROOT, "/t", {}, frozenset(), {})
+        for name, paths, _, _ in RELEVANCE_CASES:
+            with self.subTest(case=name):
+                rel = relevance.decide(paths, entries)
+                every = lg.plan(lg.Tier.FULL, entries, parsed, list(paths), ws)
+                kept = lg.plan(lg.Tier.FULL, entries, parsed, list(paths), ws, skipped=rel.skipped())
+                covering = {d.context for c, d in parsed.items() if isinstance(d, lg.CoveredBy) and c in rel.forced()}
+                expect = [s for s in every if s.context not in rel.skipped() or s.context in covering]
+                self.assertEqual(kept, expect)
+                if not rel.skipped():
+                    self.assertEqual(kept, every)
+
+
+class GateNamesWhatCiAlsoRuns(unittest.TestCase):
+    """`tools/scripts/gate` names each forced check its tier does not run."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.runner = _load_gate_runner()
+
+    def output(self, tier: str, changed: list[str]) -> str:
+        r = self.runner.local_gate
+        buf = io.StringIO()
+        ws = lg.Workspace(lg.REPO_ROOT, "/t", {}, frozenset(), {})
+        with (
+            mock.patch.object(r, "load_workspace", return_value=ws),
+            mock.patch.object(r, "changed_files", return_value=changed),
+            mock.patch.object(sys, "argv", ["gate", tier, "--plan"]),
+            contextlib.redirect_stdout(buf),
+        ):
+            self.assertEqual(self.runner.main(), 0)
+        return buf.getvalue()
+
+    def test_jail_path_names_tier2_and_its_command(self) -> None:
+        out = self.output("quick", ["src/compiler/sandbox/src/lib.rs"])
+        self.assertIn("CI will also run", out)
+        self.assertIn("[e2e-all] not reproduced locally", out)
+        self.assertIn("linux-x64-tier2:", out)
+        self.assertIn("cargo nextest run -p ipe --test audit_native --profile ci", out)
+
+    def test_browser_path_names_browser_e2e_even_at_full(self) -> None:
+        out = self.output("full", ["src/runtime/rust/src/browser_open.rs"])
+        self.assertIn("browser-e2e: no local command mirrors it", out)
+
+    def test_registry_path_names_the_manifest_command(self) -> None:
+        out = self.output("quick", ["src/ipe-cli/src/registry.rs"])
+        self.assertIn("[registry-admission] not reproduced locally: `gate affected` runs it", out)
+        self.assertIn("cargo nextest run -p ipe --test registry_admission --profile ci", out)
+
+    def test_prose_only_change_plans_no_code_check(self) -> None:
+        prose = next(paths for name, paths, _, _ in RELEVANCE_CASES if name == "prose only")
+        out = self.output("full", list(prose))
+        self.assertNotIn("[clippy]", out)
+        self.assertNotIn("[e2e-all]", out)
+        self.assertIn("CI skips for this change", out)
 
 
 if __name__ == "__main__":

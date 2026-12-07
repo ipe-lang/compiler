@@ -786,18 +786,27 @@ def expand(cmd: Command, ctx: str, sel: Selection, ws: Workspace) -> Step | None
 
 
 def plan(
-    tier: Tier, entries: list[dict], parsed: dict[str, LocalDisposition], changed: list[str], ws: Workspace
+    tier: Tier,
+    entries: list[dict],
+    parsed: dict[str, LocalDisposition],
+    changed: list[str],
+    ws: Workspace,
+    skipped: frozenset[str] = frozenset(),
 ) -> list[Step]:
     """The ordered commands `tier` runs, in manifest order, lowest tier first.
 
     A command identical to an earlier one (same words, env and cwd, such as a
     shared `cargo build --release -p ipe`) runs once, at its first position.
+    A context in `skipped` (one the change provably does not run in CI, from
+    `relevance.py`) is left out, unless a context `covered-by` it is not.
     """
     sel = select_packages(tier, changed, ws)
+    needed = {d.context for ctx, d in parsed.items() if isinstance(d, CoveredBy) and ctx not in skipped}
     runs = [
         (e["context"], parsed[e["context"]])
         for e in entries
         if isinstance(parsed.get(e.get("context")), RunLocal)
+        and (e["context"] not in skipped or e["context"] in needed)
     ]
     steps: list[Step] = []
     seen: set[tuple[tuple[str, ...], tuple[tuple[str, str], ...], str]] = set()
