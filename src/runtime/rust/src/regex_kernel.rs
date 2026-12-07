@@ -20,7 +20,7 @@ use std::sync::{Arc, OnceLock};
 /// present value must be a positive decimal byte count; anything else (`0`
 /// included) makes [`regex_compile`] return `Err` naming the variable.
 const REGEX_INPUT_CEILING: EnvCeiling = EnvCeiling::new(
-    "IPE_REGEX_MAX_INPUT_BYTES",
+    crate::env_registry::limits::REGEX_MAX_INPUT_BYTES.name(),
     16 * 1024 * 1024,
     ZeroCeiling::Refused,
     "decimal byte count",

@@ -39,7 +39,7 @@ pub(crate) fn gate_allows(mount: &super::MountContext) -> bool {
         return false;
     }
     if matches!(
-        crate::system::read_env_var("IPE_CONSOLE_EMBED").as_deref(),
+        crate::env_registry::observe::CONSOLE_EMBED.raw().as_deref(),
         Ok("off") | Ok("0") | Ok("false")
     ) {
         return false;
@@ -436,8 +436,12 @@ fn gate_decision(
         ConsoleAuthMode::App => Some(
             (
                 StatusCode::NOT_IMPLEMENTED,
-                "IPE_CONSOLE_AUTH=app (row-poly consoleAuth callback) is not yet \
-                 supported on the Rust runtime; use token/off or IPE_ADMIN_TOKEN",
+                format!(
+                    "{console_auth}=app (row-poly consoleAuth callback) is not yet \
+                     supported on the Rust runtime; use token/off or {admin_token}",
+                    console_auth = crate::env_registry::security::CONSOLE_AUTH.name(),
+                    admin_token = crate::env_registry::security::ADMIN_TOKEN.name(),
+                ),
             )
                 .into_response(),
         ),
@@ -585,7 +589,10 @@ fn ingest_token_blocked(head: &axum::http::request::Parts) -> Option<axum::respo
             return Some(
                 (
                     StatusCode::UNAUTHORIZED,
-                    "observability ingest: IPE_INGEST_TOKEN is refused",
+                    format!(
+                        "observability ingest: {ingest_token} is refused",
+                        ingest_token = crate::env_registry::security::INGEST_TOKEN.name(),
+                    ),
                 )
                     .into_response(),
             );
@@ -626,7 +633,10 @@ pub(super) fn ingest_decision(
                 return Some(
                     (
                         StatusCode::UNAUTHORIZED,
-                        "observability ingest requires IPE_INGEST_TOKEN outside a loopback dev build",
+                        format!(
+                            "observability ingest requires {ingest_token} outside a loopback dev build",
+                            ingest_token = crate::env_registry::security::INGEST_TOKEN.name(),
+                        ),
                     )
                         .into_response(),
                 );
@@ -642,7 +652,10 @@ pub(super) fn ingest_decision(
                 return Some(
                     (
                         StatusCode::FORBIDDEN,
-                        "observability ingest: cross-origin request rejected (set IPE_INGEST_TOKEN to allow federated pushes)",
+                        format!(
+                            "observability ingest: cross-origin request rejected (set {ingest_token} to allow federated pushes)",
+                            ingest_token = crate::env_registry::security::INGEST_TOKEN.name(),
+                        ),
                     )
                         .into_response(),
                 );

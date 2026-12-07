@@ -36,8 +36,10 @@ const EMBED: &str = "runtime_embed";
 /// The runtime variables, as the literal that names each.
 const VAR_LITERALS: &[&str] = &["IPE_RUNTIME_DIR", "IPE_RUNTIME_VENDORED"];
 
-/// The constants that carry the runtime variable names.
-const VAR_CONSTS: &[&str] = &["RUNTIME_DIR_VAR", "RUNTIME_VENDORED_VAR"];
+/// The registry keys of the runtime variables (`ipe_env::registry`), the one
+/// spelling a reader names a variable by; the name literals live in the
+/// registry, outside the scanned trees.
+const VAR_CONSTS: &[&str] = &["RUNTIME_DIR", "RUNTIME_VENDORED"];
 
 /// The two readers, guarded as `<type>::<fn>`.
 const READERS: &[(&str, &str)] = &[("RuntimeSource", "resolve"), ("RuntimeEmit", "from_env")];
@@ -150,11 +152,9 @@ const ADMITTED: &[(&str, &str, &str, usize)] = &[
     ("RuntimeEmit::from_env", COMMANDS, "run_build_body", 1),
     ("RuntimeEmit::from_env", COMMANDS, "release_pipeline", 2),
     ("RuntimeEmit::from_env", COMMANDS, "run_run_with_args", 1),
-    ("\"IPE_RUNTIME_DIR\"", EMBED_MODULE, "<file>", 1),
-    ("\"IPE_RUNTIME_VENDORED\"", EMBED_MODULE, "<file>", 1),
-    ("RUNTIME_DIR_VAR", EMBED_MODULE, "resolve", 1),
-    ("RUNTIME_VENDORED_VAR", EMBED_MODULE, "from_env", 1),
-    ("RUNTIME_VENDORED_VAR", EMBED_MODULE, "parse", 1),
+    ("RUNTIME_DIR", EMBED_MODULE, "resolve", 1),
+    ("RUNTIME_VENDORED", EMBED_MODULE, "from_env", 1),
+    ("RUNTIME_VENDORED", EMBED_MODULE, "parse", 1),
     (ANCESTORS, EMBED_MODULE, "ancestors", 1),
     (ANCESTORS, HARNESS, HARNESS_LOCATOR, 1),
     (LOCATOR_DEF, HARNESS, "<file>", 1),
@@ -717,11 +717,9 @@ fn baseline(rel: &str) -> &'static str {
              fn require_runtime() { in_repo_runtime_src(&anchor); }\n"
         }
         EMBED_MODULE => {
-            "pub const RUNTIME_DIR_VAR: &str = \"IPE_RUNTIME_DIR\";\n\
-             pub const RUNTIME_VENDORED_VAR: &str = \"IPE_RUNTIME_VENDORED\";\n\
-             fn from_env() { parse(ipe_env::var_os(RUNTIME_VENDORED_VAR)); }\n\
-             fn parse() { refuse(RUNTIME_VENDORED_VAR); }\n\
-             fn resolve() { resolve_from(ipe_env::var_os(RUNTIME_DIR_VAR)); }\n\
+            "fn from_env() { parse(ipe_env::registry::RUNTIME_VENDORED.var_os()); }\n\
+             fn parse() { refuse(ipe_env::registry::RUNTIME_VENDORED.name()); }\n\
+             fn resolve() { resolve_from(ipe_env::registry::RUNTIME_DIR.var_os()); }\n\
              fn ancestors(start: &Path) { start.ancestors().take(64) }\n\
              fn prove(p: &Path) { for d in CEILING.ancestors(p) {} }\n"
         }
@@ -773,12 +771,13 @@ fn a_planted_runtime_read_is_refused() -> Result<(), String> {
         ),
         (
             cli,
-            "fn other() { ipe_env::var_os(crate::runtime_embed::RUNTIME_DIR_VAR); }\n",
+            "fn other() { ipe_env::registry::RUNTIME_DIR.var_os(); }\n",
         ),
-        (cli, "use crate::runtime_embed::RUNTIME_VENDORED_VAR;\n"),
+        (cli, "use ipe_env::registry::RUNTIME_VENDORED;\n"),
+        (cli, "use ipe_env::registry::RUNTIME_VENDORED as Switch;\n"),
         (
             EMBED_MODULE,
-            "fn other() { ipe_env::var_os(RUNTIME_DIR_VAR); }\n",
+            "fn other() { ipe_env::registry::RUNTIME_DIR.var_os(); }\n",
         ),
         (EMBED_MODULE, "const SECOND: &str = \"IPE_RUNTIME_DIR\";\n"),
         // A reader reached from a second site, or twice at an admitted one.

@@ -133,7 +133,8 @@ pub fn dev_overlay_active() -> bool {
     }
     static ACTIVE: OnceLock<bool> = OnceLock::new();
     *ACTIVE.get_or_init(|| {
-        let flag_on = crate::system::read_env_var("IPE_WATCH_HOT_APPEARANCE")
+        let flag_on = crate::env_registry::observe::WATCH_HOT_APPEARANCE
+            .raw()
             .ok()
             .is_some_and(|v| !v.is_empty() && v != "0");
         overlay_gate(flag_on, crate::telemetry::dev_intent_from_env().as_ref())

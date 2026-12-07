@@ -11,7 +11,7 @@ use std::ffi::{OsStr, OsString};
 
 /// The variable naming the one slice of the doc-example gate this process
 /// judges; unset, the gate judges every block.
-pub const SHARD_VAR: &str = "IPE_DOC_EXAMPLES_SHARD";
+pub const SHARD_VAR: &str = crate::registry::DOC_EXAMPLES_SHARD.name();
 
 /// Every spelling [`SHARD_VAR`] admits, in slice order. Their count is the
 /// slice count, and the `doc-examples-run` matrix lists exactly these.
@@ -94,7 +94,7 @@ pub fn parse(raw: Option<&OsStr>) -> Result<Shard, Unrecognised> {
 ///
 /// [`Unrecognised`] as [`parse`].
 pub fn from_env() -> Result<Shard, Unrecognised> {
-    parse(crate::var_os(SHARD_VAR).as_deref())
+    parse(crate::registry::DOC_EXAMPLES_SHARD.var_os().as_deref())
 }
 
 #[cfg(test)]

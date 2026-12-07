@@ -27,7 +27,7 @@ use std::io::{Read, Write};
 /// The decompression output cap: `IPE_DECOMPRESS_MAX_BYTES`, default 256 MiB;
 /// `0` admits only empty output.
 const DECOMPRESS_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    "IPE_DECOMPRESS_MAX_BYTES",
+    crate::env_registry::limits::DECOMPRESS_MAX_BYTES.name(),
     256 * 1024 * 1024,
     crate::system::ZeroCeiling::Accepted,
     "decimal byte count",
@@ -79,7 +79,8 @@ fn gunzip_capped(data: &[u8], max: u64) -> Result<Vec<u8>, KernelFailure> {
 fn refuse_past_cap(out: Vec<u8>, max: u64) -> Result<Vec<u8>, KernelFailure> {
     if out.len() as u64 > max {
         return Err(LimitRefusal::new(format!(
-            "decompressed output exceeds {max} bytes (IPE_DECOMPRESS_MAX_BYTES)"
+            "decompressed output exceeds {max} bytes ({decompress_max_bytes_var})",
+            decompress_max_bytes_var = crate::env_registry::limits::DECOMPRESS_MAX_BYTES.name()
         ))
         .into());
     }

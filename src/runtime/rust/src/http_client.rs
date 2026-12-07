@@ -616,7 +616,7 @@ fn response_header_dict(
     all(target_arch = "wasm32", feature = "wasm-client")
 ))]
 const HTTP_BODY_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    "IPE_HTTP_MAX_BODY_BYTES",
+    crate::env_registry::limits::HTTP_MAX_BODY_BYTES.name(),
     100 * 1024 * 1024,
     crate::system::ZeroCeiling::Refused,
     "decimal byte count",
@@ -661,8 +661,8 @@ async fn read_body_within<E: From<String> + FromLimitExceeded + Send + 'static>(
     {
         return IpeResult::Err(
                 LimitRefusal::new(format!(
-                    "http: response body too large ({} > {} bytes; raise IPE_HTTP_MAX_BODY_BYTES or use Http.Stream)",
-                    len, cap
+                    "http: response body too large ({} > {} bytes; raise {http_max_body_bytes_var} or use Http.Stream)",
+                    len, cap, http_max_body_bytes_var = crate::env_registry::limits::HTTP_MAX_BODY_BYTES.name()
                 ))
                 .into_error(),
             );
@@ -678,8 +678,8 @@ async fn read_body_within<E: From<String> + FromLimitExceeded + Send + 'static>(
         if buf.len().saturating_add(bytes.len()) > cap {
             return IpeResult::Err(
                 LimitRefusal::new(format!(
-                    "http: response body too large (> {} bytes; raise IPE_HTTP_MAX_BODY_BYTES or use Http.Stream)",
-                    cap
+                    "http: response body too large (> {} bytes; raise {http_max_body_bytes_var} or use Http.Stream)",
+                    cap, http_max_body_bytes_var = crate::env_registry::limits::HTTP_MAX_BODY_BYTES.name()
                 ))
                 .into_error(),
             );
@@ -1125,7 +1125,7 @@ async fn read_wasm_body_capped<E: From<String> + FromLimitExceeded>(
                 // Release the underlying connection before bailing.
                 let _ = reader.cancel();
                 return Err(LimitRefusal::new(format!(
-                    "http: response body too large (> {cap} bytes; raise IPE_HTTP_MAX_BODY_BYTES)"
+                    "http: response body too large (> {cap} bytes; raise {http_max_body_bytes_var})", http_max_body_bytes_var = crate::env_registry::limits::HTTP_MAX_BODY_BYTES.name()
                 ))
                 .into_error());
             }

@@ -2853,14 +2853,14 @@ pub const INSTALL_SH_URL: &str =
 ///
 /// A direct `curl | sh` never sets it. `pub` so the install-drift test can
 /// assert `install.sh` reads the same name — see [`run_installer`].
-pub const UPGRADE_WRAPPED_ENV: &str = "IPE_UPGRADE_WRAPPED";
+pub const UPGRADE_WRAPPED_ENV: &str = ipe_env::registry::UPGRADE_WRAPPED.name();
 
 /// The env var naming the private file a wrapped `install.sh` writes its
 /// resolved release tag into when no prebuilt binary exists.
 ///
 /// `pub` so the install-drift test can assert `install.sh` reads the same
 /// name — see [`run_installer`].
-pub const UPGRADE_TAG_FILE_ENV: &str = "IPE_UPGRADE_TAG_FILE";
+pub const UPGRADE_TAG_FILE_ENV: &str = ipe_env::registry::UPGRADE_TAG_FILE.name();
 
 /// Byte ceiling on the tag file `install.sh` hands back; a longer file is
 /// refused, never parsed.

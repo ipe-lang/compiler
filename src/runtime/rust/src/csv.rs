@@ -77,7 +77,7 @@ fn validated_delimiter<E: FromIpeError>(delim: &str) -> IpeResult<E, AsciiDelimi
 /// accumulate rows unbounded; past the cap the parse `Err`s rather than OOMs.
 /// Overridable via `IPE_CSV_MAX_ROWS`.
 const CSV_ROWS_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    "IPE_CSV_MAX_ROWS",
+    crate::env_registry::limits::CSV_MAX_ROWS.name(),
     10_000_000,
     crate::system::ZeroCeiling::Refused,
     "decimal row count",
@@ -96,7 +96,7 @@ fn csv_max_rows() -> Result<usize, crate::system::EnvCeilingRefusal> {
 /// decoded field bytes is tracked and the parse `Err`s the moment it exceeds the
 /// ceiling, never OOMs. Overridable via `IPE_CSV_MAX_BYTES`.
 const CSV_BYTES_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    "IPE_CSV_MAX_BYTES",
+    crate::env_registry::limits::CSV_MAX_BYTES.name(),
     512 * 1024 * 1024,
     crate::system::ZeroCeiling::Refused,
     "decimal byte count",
@@ -121,7 +121,8 @@ fn accrue_record_bytes(
     *seen = seen.saturating_add(record_bytes);
     if *seen > cap {
         return Err(LimitRefusal::new(format!(
-            "exceeds byte cap of {cap} (raise IPE_CSV_MAX_BYTES)"
+            "exceeds byte cap of {cap} (raise {csv_max_bytes_var})",
+            csv_max_bytes_var = crate::env_registry::limits::CSV_MAX_BYTES.name()
         )));
     }
     Ok(())
@@ -130,7 +131,8 @@ fn accrue_record_bytes(
 /// The row-count ceiling refusal, shared by the in-memory and the streaming parse.
 fn row_cap_refusal(max_rows: usize) -> LimitRefusal {
     LimitRefusal::new(format!(
-        "exceeds row cap of {max_rows} (raise IPE_CSV_MAX_ROWS)"
+        "exceeds row cap of {max_rows} (raise {csv_max_rows_var})",
+        csv_max_rows_var = crate::env_registry::limits::CSV_MAX_ROWS.name()
     ))
 }
 

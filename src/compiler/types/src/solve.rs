@@ -27,7 +27,7 @@ use crate::unionfind::{UnionFind, VarId};
 pub const DEFAULT_SOLVER_BUDGET: u64 = 5_000_000;
 
 /// Environment variable that overrides [`DEFAULT_SOLVER_BUDGET`].
-pub const BUDGET_ENV: &str = "IPE_SOLVER_BUDGET";
+pub const BUDGET_ENV: &str = ipe_env::registry::SOLVER_BUDGET.name();
 
 /// A single constraint: the types of two solver variables must unify.
 ///
@@ -138,7 +138,7 @@ impl SolverSteps {
     /// # Errors
     /// [`SolverStepsError::Zero`] when the variable is `0`.
     pub fn from_env() -> Result<Self, SolverStepsError> {
-        Self::from_setting(ipe_env::var(BUDGET_ENV).ok().as_deref())
+        Self::from_setting(ipe_env::registry::SOLVER_BUDGET.var().ok().as_deref())
     }
 
     /// The ceiling a raw setting names: unset is the default, `0` is refused.

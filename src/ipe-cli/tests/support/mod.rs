@@ -309,7 +309,7 @@ pub fn assert_emitted_project_matches_golden_dir(emitted_out: &Path, golden_dir:
         ));
     }
 
-    if ipe_env::var_os("IPE_BLESS").is_some() {
+    if ipe_env::registry::BLESS.var_os().is_some() {
         bless_golden_dir(golden_dir, &pairs, &emitted_mod_names);
         return;
     }
@@ -1089,7 +1089,7 @@ pub fn assert_self_regression(golden_name: &str, golden_dir: &Path, ipe_stdout: 
     // instead of asserting. The counterpart to `IPE_BLESS` in the byte-diff
     // golden path, so an intentional render change is re-captured with the same
     // tooling — never hand-edited bytes.
-    if ipe_env::var_os("IPE_BLESS").is_some() {
+    if ipe_env::registry::BLESS.var_os().is_some() {
         let path = golden_dir.join(e2e_support::EXPECTED_FILE);
         let wrote = std::fs::write(&path, ipe_stdout);
         assert!(

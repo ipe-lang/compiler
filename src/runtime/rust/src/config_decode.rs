@@ -244,7 +244,7 @@ fn line_column(source: &str, offset: usize) -> Option<(usize, usize)> {
 /// (the file-load path enforces its own `IPE_CONFIG_MAX_BYTES` cap before reading).
 /// 4 MiB; override via `IPE_YAML_MAX_BYTES`.
 const YAML_SOURCE_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    "IPE_YAML_MAX_BYTES",
+    crate::env_registry::limits::YAML_MAX_BYTES.name(),
     4 * 1024 * 1024,
     crate::system::ZeroCeiling::Refused,
     "decimal byte count",
@@ -252,7 +252,7 @@ const YAML_SOURCE_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling
 
 /// Cap on a file read by `Config.loadFromFile`: `IPE_CONFIG_MAX_BYTES`, default 16 MiB.
 const CONFIG_FILE_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    "IPE_CONFIG_MAX_BYTES",
+    crate::env_registry::limits::CONFIG_MAX_BYTES.name(),
     16 * 1024 * 1024,
     crate::system::ZeroCeiling::Refused,
     "decimal byte count",
@@ -277,9 +277,10 @@ pub fn config_decode_yaml<E: DecodeErrorSink + FromLimitExceeded + FromIpeError 
     if s.len() > cap {
         return IpeResult::Err(
             LimitRefusal::new(format!(
-                "yaml parse: input is {} bytes, over the {} byte cap (IPE_YAML_MAX_BYTES)",
+                "yaml parse: input is {} bytes, over the {} byte cap ({yaml_max_bytes_var})",
                 s.len(),
-                cap
+                cap,
+                yaml_max_bytes_var = crate::env_registry::limits::YAML_MAX_BYTES.name()
             ))
             .into_error(),
         );
@@ -625,10 +626,11 @@ fn config_read_capped(path: &str, cap: u64) -> Result<String, KernelFailure> {
     }
     if meta.len() > cap {
         return Err(LimitRefusal::new(format!(
-            "config file {} is {} bytes, over the {} byte cap (IPE_CONFIG_MAX_BYTES)",
+            "config file {} is {} bytes, over the {} byte cap ({config_max_bytes_var})",
             crate::error::shown_path(path),
             meta.len(),
-            cap
+            cap,
+            config_max_bytes_var = crate::env_registry::limits::CONFIG_MAX_BYTES.name()
         ))
         .into());
     }
@@ -640,9 +642,10 @@ fn config_read_capped(path: &str, cap: u64) -> Result<String, KernelFailure> {
         .map_err(failed)?;
     if contents.len() as u64 > cap {
         return Err(LimitRefusal::new(format!(
-            "config file {} exceeds the {} byte cap (IPE_CONFIG_MAX_BYTES)",
+            "config file {} exceeds the {} byte cap ({config_max_bytes_var})",
             crate::error::shown_path(path),
-            cap
+            cap,
+            config_max_bytes_var = crate::env_registry::limits::CONFIG_MAX_BYTES.name()
         ))
         .into());
     }

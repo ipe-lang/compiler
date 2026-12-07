@@ -585,7 +585,7 @@ impl RuntimeTree {
 ///   `XDG_DATA_HOME`, and no absolute home are set.
 pub fn ipe_home() -> Result<PathBuf, CliError> {
     ipe_home_from(
-        ipe_env::var_os("IPE_HOME"),
+        ipe_env::registry::HOME.var_os(),
         ipe_env::var_os("XDG_DATA_HOME"),
         crate::env_dir::home().ok().as_ref(),
     )
@@ -597,7 +597,8 @@ fn ipe_home_from(
     xdg_data_home: Option<std::ffi::OsString>,
     home: Option<&crate::env_dir::HomeDir>,
 ) -> Result<PathBuf, CliError> {
-    if let Some(dir) = crate::env_dir::explicit_override("IPE_HOME", ipe_home)? {
+    if let Some(dir) = crate::env_dir::explicit_override(ipe_env::registry::HOME.name(), ipe_home)?
+    {
         return Ok(dir);
     }
     crate::env_dir::absolute(xdg_data_home)
@@ -958,12 +959,9 @@ impl RuntimeOrigin {
     }
 }
 
-/// The variable that selects the runtime source an emit carries.
-pub const RUNTIME_VENDORED_VAR: &str = "IPE_RUNTIME_VENDORED";
-
 /// What runtime source an emit carries.
 ///
-/// Parsed once from [`RUNTIME_VENDORED_VAR`] by [`RuntimeEmit::from_env`], the
+/// Parsed once from [`ipe_env::registry::RUNTIME_VENDORED`] by [`RuntimeEmit::from_env`], the
 /// variable's one reader, so no second reader can give it another grammar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuntimeEmit {
@@ -974,7 +972,7 @@ pub enum RuntimeEmit {
     Vendored,
 }
 
-/// Every admitted spelling of [`RUNTIME_VENDORED_VAR`] and the emit it names.
+/// Every admitted spelling of [`ipe_env::registry::RUNTIME_VENDORED`] and the emit it names.
 ///
 /// The table is the whole grammar: a match is exact (no case folding, no
 /// trimming), and a set value outside it is refused.
@@ -988,10 +986,10 @@ impl RuntimeEmit {
     /// [`CliError::EnvSwitchNotRecognised`] for a set value outside
     /// [`RUNTIME_VENDORED_SPELLINGS`], the empty and the non-UTF-8 value included.
     pub fn from_env() -> Result<Self, CliError> {
-        Self::parse(ipe_env::var_os(RUNTIME_VENDORED_VAR).as_deref())
+        Self::parse(ipe_env::registry::RUNTIME_VENDORED.var_os().as_deref())
     }
 
-    /// The emit a raw [`RUNTIME_VENDORED_VAR`] value names; unset is `Linked`.
+    /// The emit a raw [`ipe_env::registry::RUNTIME_VENDORED`] value names; unset is `Linked`.
     ///
     /// # Errors
     /// [`CliError::EnvSwitchNotRecognised`] for a set value outside
@@ -1005,7 +1003,7 @@ impl RuntimeEmit {
             .find(|(spelling, _)| raw == std::ffi::OsStr::new(spelling))
             .map(|&(_, emit)| emit)
             .ok_or_else(|| CliError::EnvSwitchNotRecognised {
-                var: RUNTIME_VENDORED_VAR,
+                var: ipe_env::registry::RUNTIME_VENDORED.name(),
                 got: crate::style::TerminalSafe::sanitize(&raw.to_string_lossy()),
                 admitted: RUNTIME_VENDORED_SPELLINGS
                     .iter()
@@ -1014,9 +1012,6 @@ impl RuntimeEmit {
             })
     }
 }
-
-/// The variable naming an operator's runtime crate root.
-pub const RUNTIME_DIR_VAR: &str = "IPE_RUNTIME_DIR";
 
 /// Which remedy a runtime refusal offers, by the surface that reached it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1080,7 +1075,7 @@ impl RuntimeSource {
         explicit: Option<&Path>,
         remedy: RuntimeRemedy,
     ) -> Result<Self, CliError> {
-        let ambient = ipe_env::var_os(RUNTIME_DIR_VAR);
+        let ambient = ipe_env::registry::RUNTIME_DIR.var_os();
         Self::resolve_from(origin, explicit, ambient.as_deref(), remedy)
     }
 
@@ -2173,7 +2168,7 @@ mod tests {
                 matches!(
                     &parsed,
                     Err(CliError::EnvSwitchNotRecognised { var, admitted, .. })
-                        if *var == RUNTIME_VENDORED_VAR && *admitted == ["0", "1"]
+                        if *var == ipe_env::registry::RUNTIME_VENDORED.name() && *admitted == ["0", "1"]
                 ),
                 "{raw:?} must be refused, got {parsed:?}"
             );

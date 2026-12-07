@@ -528,7 +528,7 @@ impl Producers {
             Claim::EnvVar(name) => held(
                 ipe_docs::env_vars::ENV_VARS
                     .iter()
-                    .any(|var| var.name == name),
+                    .any(|var| var.name() == name),
                 &format!("`{name}` is no registered environment variable"),
             ),
             Claim::Unqualified { name, basics } => held(

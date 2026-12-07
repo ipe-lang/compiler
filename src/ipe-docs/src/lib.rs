@@ -557,18 +557,18 @@ impl IndexBuilder {
         for var in env_vars::ENV_VARS.iter() {
             let text = format!(
                 "Name:      {}\nDefault:   {}\nSubsystem: {}\nClass:     {}\n\n{}",
-                var.name,
-                var.default,
-                var.subsystem.display(),
-                var.class.badge(),
-                var.purpose,
+                var.name(),
+                var.default_text(),
+                var.subsystem().display(),
+                var.class().badge(),
+                var.purpose(),
             );
             let entry = Entry {
                 kind: EntryKind::EnvVar,
-                source_key: var.name.to_owned(),
+                source_key: var.name().to_owned(),
                 text,
             };
-            self.entries.insert(var.name.to_owned(), entry);
+            self.entries.insert(var.name().to_owned(), entry);
         }
     }
 

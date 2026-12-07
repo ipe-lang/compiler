@@ -35,6 +35,8 @@ ipe_parse     = { path = "../compiler/parse" }
 ipe_stdlib    = { path = "../stdlib" }
 # The runtime's operator env registry, projected into the env reference.
 ipe-runtime-rust = { path = "../runtime/rust", default-features = false }
+# The toolchain's env registry, projected into the env reference.
+ipe_env = { path = "../compiler/env" }
 
 [dev-dependencies]
 ipe_fmt = { path = "../ipe-fmt" }

@@ -40,8 +40,8 @@ pub fn home() -> Result<HomeDir, HomeRefusal> {
 /// For XDG-style variables, whose spec says a relative value is ignored; a
 /// tool override is resolved by [`tool_home`] instead.
 #[must_use]
-pub fn ambient_home(var: &str, fallback: &'static str) -> Option<PathBuf> {
-    ambient_home_from(ipe_env::var_os(var), home().ok().as_ref(), fallback)
+pub fn ambient_home(var: ipe_env::registry::HostKey, fallback: &'static str) -> Option<PathBuf> {
+    ambient_home_from(var.var_os(), home().ok().as_ref(), fallback)
 }
 
 /// Resolve an ambient base directory from the raw variable value and the home.
@@ -69,7 +69,7 @@ pub fn ambient_home_from(
 /// # Errors
 /// [`CliError::EnvDirNotAbsolute`] when `var` is set, non-empty, and relative.
 pub fn tool_home(
-    var: &'static str,
+    var: ipe_env::registry::HostKey,
     home: Option<&HomeDir>,
     fallback: &'static str,
 ) -> Result<Option<ToolHome>, CliError> {

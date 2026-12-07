@@ -16,11 +16,6 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
 
-/// Override for the pre-built console binary path. When unset, the cache path
-/// `~/.cache/ipe/rust-console/<ipe-version>/ipe-console` is used if a binary is
-/// present there. No build step writes that path.
-const CONSOLE_BIN_ENV: &str = "IPE_CONSOLE_BIN";
-
 /// The child's ingest-token variable (the one its ingest gate reads).
 const INGEST_TOKEN_ENV: &str = super::push_exporter::ExporterEnv::IngestToken.name();
 
@@ -55,7 +50,7 @@ static CONSOLE_SCRATCH: Mutex<Option<crate::scratch_core::ScratchDir>> = Mutex::
 /// version-keyed cache path. `None` when neither names a file (→ the caller
 /// falls back to the in-process console).
 pub fn console_bin_path() -> Option<std::path::PathBuf> {
-    if let Ok(p) = crate::system::read_env_var(CONSOLE_BIN_ENV)
+    if let Ok(p) = crate::env_registry::observe::CONSOLE_BIN.raw()
         && !p.is_empty()
     {
         let pb = std::path::PathBuf::from(p);
@@ -65,7 +60,9 @@ pub fn console_bin_path() -> Option<std::path::PathBuf> {
     // the generated crate's CARGO_PKG_VERSION (always "0.1.0"). The ipe dev build
     // sets IPE_VERSION when compiling this app, so a console binary placed for
     // one ipe version is never exec'd by an app built with another.
-    let ver = option_env!("IPE_VERSION").unwrap_or("dev");
+    let ver = crate::env_registry::observe::VERSION
+        .value()
+        .unwrap_or("dev");
     let pb = crate::system::home_dir()
         .ok()?
         .join(".cache/ipe/rust-console")
@@ -101,28 +98,31 @@ fn console_command(
 ) -> Command {
     let mut cmd = Command::new(bin);
     cmd.env(crate::LISTEN_PORT_RELOCATION_ENV, child_port.to_string())
-        .env("IPE_WEB_BASE_PATH", "/_ipe/console")
-        .env("IPE_HTTP_BIND", "127.0.0.1")
+        .env(
+            crate::env_registry::web_tuning::WEB_BASE_PATH.name(),
+            "/_ipe/console",
+        )
+        .env(crate::env_registry::limits::HTTP_BIND.name(), "127.0.0.1")
         .env(INGEST_TOKEN_ENV, token.expose())
         // Belt-and-braces: suppress the child's own console auto-mount + banner.
-        .env("IPE_CONSOLE_EMBED", "off")
+        .env(crate::env_registry::observe::CONSOLE_EMBED.name(), "off")
         .kill_on_drop(true);
     for name in super::push_exporter::ExporterEnv::egress() {
         cmd.env_remove(name);
     }
     // hubStore read source.
     if store.is_empty() {
-        cmd.env_remove("IPE_CONSOLE_HUB_DB");
+        cmd.env_remove(crate::env_registry::observe::CONSOLE_HUB_DB.name());
     } else {
-        cmd.env("IPE_CONSOLE_HUB_DB", store);
+        cmd.env(crate::env_registry::observe::CONSOLE_HUB_DB.name(), store);
     }
     // Collector write source: only when the child collects (parent pushes).
     // env_remove otherwise so an inherited IPE_CONSOLE_DB_PATH (the parent's own
     // spill path) doesn't make the child double-write it.
     if child_collects && !store.is_empty() {
-        cmd.env("IPE_CONSOLE_DB_PATH", store);
+        cmd.env(crate::env_registry::observe::CONSOLE_DB_PATH.name(), store);
     } else {
-        cmd.env_remove("IPE_CONSOLE_DB_PATH");
+        cmd.env_remove(crate::env_registry::observe::CONSOLE_DB_PATH.name());
     }
     cmd
 }
@@ -419,7 +419,7 @@ fn pick_free_port() -> Option<u16> {
 /// serves the in-process console rather than a store another local user could
 /// predict, pre-create, or redirect.
 fn console_store_path() -> Option<String> {
-    match crate::system::read_env_var("IPE_CONSOLE_DB_PATH") {
+    match crate::env_registry::observe::CONSOLE_DB_PATH.raw() {
         Ok(p) if !p.is_empty() => Some(p),
         _ => {
             let leaf = crate::scratch_core::LeafName::new("console.db").ok()?;
@@ -625,17 +625,23 @@ mod tests {
 
     #[test]
     fn bin_path_none_when_absent() {
-        crate::system::locked_set_var(CONSOLE_BIN_ENV, "/nonexistent/ipe-console-xyz");
+        crate::system::locked_set_var(
+            crate::env_registry::observe::CONSOLE_BIN.name(),
+            "/nonexistent/ipe-console-xyz",
+        );
         assert!(console_bin_path().is_none());
-        crate::system::locked_remove_var(CONSOLE_BIN_ENV);
+        crate::system::locked_remove_var(crate::env_registry::observe::CONSOLE_BIN.name());
     }
 
     #[test]
     fn spawn_returns_none_without_binary() {
         // No binary at the override path → None (caller falls back), no panic.
-        crate::system::locked_set_var(CONSOLE_BIN_ENV, "/nonexistent/ipe-console-xyz");
+        crate::system::locked_set_var(
+            crate::env_registry::observe::CONSOLE_BIN.name(),
+            "/nonexistent/ipe-console-xyz",
+        );
         assert!(spawn_console(9931, "", false).is_none());
-        crate::system::locked_remove_var(CONSOLE_BIN_ENV);
+        crate::system::locked_remove_var(crate::env_registry::observe::CONSOLE_BIN.name());
     }
 
     // The unauthenticated console child binds loopback on every spawn shape,

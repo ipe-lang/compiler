@@ -90,7 +90,7 @@ const DEFAULT_EXHAUST_BUDGET: u64 = 2_000_000;
 
 /// Environment override for [`DEFAULT_EXHAUST_BUDGET`], mirroring the solver's
 /// three-mode resolution (unset → default; `0` → unbounded; `N` → absolute).
-const EXHAUST_BUDGET_ENV: &str = "IPE_EXHAUST_BUDGET";
+const EXHAUST_BUDGET_ENV: &str = ipe_env::registry::EXHAUST_BUDGET.name();
 
 /// Ceiling on the length of a list-literal pattern (`[e0, e1, …]`).
 ///
@@ -137,7 +137,7 @@ impl ExhaustBudget {
     /// A fresh per-`case` budget resolved from the environment (unset → default;
     /// `0` → unbounded; `N` → absolute; malformed → default).
     fn from_env() -> Self {
-        ipe_env::var(EXHAUST_BUDGET_ENV).map_or_else(
+        ipe_env::registry::EXHAUST_BUDGET.var().map_or_else(
             |_| Self::with_limit(DEFAULT_EXHAUST_BUDGET),
             |raw| match raw.trim().parse::<u64>() {
                 Ok(0) => Self::unbounded(),

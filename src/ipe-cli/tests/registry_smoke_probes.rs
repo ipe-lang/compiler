@@ -400,7 +400,7 @@ fn askpass_template_is_static() -> TestResult {
     command
         .env_clear()
         .env("PATH", ipe_env::var_os("PATH").unwrap_or_default())
-        .env("IPE_SMOKE_ASKPASS_USER", &hostile)
+        .env(ipe_env::registry::SMOKE_ASKPASS_USER.name(), &hostile)
         .arg("Username for 'https://github.com':");
     let asked = run_with_deadline(&mut command)?;
     assert!(asked.status.success(), "askpass: {}", stderr_of(&asked));
@@ -429,8 +429,8 @@ fn askpass_text_never_carries_the_token() -> TestResult {
         "write_askpass \"$1\"",
         &[&primed_arg],
         &[
-            ("IPE_SMOKE_TOKEN", token),
-            ("IPE_SMOKE_ASKPASS_USER", "someone"),
+            (ipe_env::registry::SMOKE_TOKEN.name(), token),
+            (ipe_env::registry::SMOKE_ASKPASS_USER.name(), "someone"),
         ],
     )?;
     assert!(out.status.success(), "write_askpass: {}", stderr_of(&out));
@@ -454,7 +454,7 @@ fn askpass_text_never_carries_the_token() -> TestResult {
     command
         .env_clear()
         .env("PATH", ipe_env::var_os("PATH").unwrap_or_default())
-        .env("IPE_SMOKE_TOKEN", token)
+        .env(ipe_env::registry::SMOKE_TOKEN.name(), token)
         .arg("Password for 'https://someone@github.com':");
     let asked = run_with_deadline(&mut command)?;
     assert!(asked.status.success(), "askpass: {}", stderr_of(&asked));

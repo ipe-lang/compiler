@@ -534,7 +534,8 @@ where
     Model: Clone + Send + IpeStringify + 'static,
     C: SessionCodec<Msg, Model> + Send + 'static,
 {
-    let dest = crate::system::read_env_var(RECORD_ENV)
+    let dest = crate::env_registry::observe::DEBUGGER_RECORD
+        .raw()
         .ok()
         .map(|raw| RecordDest::parse(&raw));
     match start_in(crate::system::pre_exit::stages(), dest, initial, codec) {

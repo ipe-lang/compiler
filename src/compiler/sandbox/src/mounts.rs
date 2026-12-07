@@ -415,8 +415,9 @@ impl HomeMasks {
     /// `CARGO_HOME` is set to a relative path.
     pub fn of_invoker() -> Result<Self, JailPathError> {
         let home = crate::home::home_dir();
-        let cargo_home = crate::home::tool_home("CARGO_HOME", home.as_ref().ok(), ".cargo")
-            .map_err(JailPathError::ToolHomeRelative)?;
+        let cargo_home =
+            crate::home::tool_home(ipe_env::registry::CARGO_HOME, home.as_ref().ok(), ".cargo")
+                .map_err(JailPathError::ToolHomeRelative)?;
         Self::resolve(
             home.as_ref().map_err(|refusal| *refusal),
             cargo_home.as_ref(),

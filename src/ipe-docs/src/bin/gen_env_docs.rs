@@ -1,8 +1,10 @@
 //! Generator for `docs/reference/env.md`.
 //!
-//! Reads the `ENV_VARS` registry in `ipe_docs::env_vars` and renders a
-//! reference page grouped by subsystem, with a badge per variable indicating
-//! its operational class (Tunable / Secret / `SecurityTunable`).
+//! Renders `ipe_docs::env_vars::ENV_VARS`, the projection of the runtime and
+//! toolchain env registries, as a reference page grouped by subsystem, with a
+//! badge per variable indicating its operational class (Tunable / Secret /
+//! `SecurityTunable`). A documented declaration the rendered page lacks fails
+//! the generation.
 //!
 //! The output is deterministic: subsystems and variables appear in registry
 //! order, so the same registry always produces byte-identical output.
@@ -22,7 +24,7 @@ use std::fmt::Write as FmtWrite;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use ipe_docs::env_vars::{Class, ENV_VARS, EnvVar, Subsystem};
+use ipe_docs::env_vars::{Class, ENV_VARS, EnvVar, Subsystem, documented_declared_names};
 
 fn main() -> ExitCode {
     match run() {
@@ -37,8 +39,32 @@ fn main() -> ExitCode {
 fn run() -> Result<(), String> {
     let repo_root = find_repo_root()?;
     let content = render_env_docs(&ENV_VARS);
+    covers_every_declaration(&content, documented_declared_names())?;
     write_file(&repo_root.join("docs/reference/env.md"), &content)?;
     Ok(())
+}
+
+/// Refuses a rendered page that lacks a row for any of `declared`.
+///
+/// # Errors
+///
+/// The names of the documented declarations with no row, one per line.
+fn covers_every_declaration<'a>(
+    rendered: &str,
+    declared: impl IntoIterator<Item = &'a str>,
+) -> Result<(), String> {
+    let missing: Vec<&str> = declared
+        .into_iter()
+        .filter(|name| !rendered.contains(&format!("\n| `{name}` |")))
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "declared variables with no row in the reference:\n{}",
+            missing.join("\n")
+        ))
+    }
 }
 
 // ── Renderer ─────────────────────────────────────────────────────────────────
@@ -81,7 +107,7 @@ pub fn render_env_docs(vars: &[EnvVar]) -> String {
 
     // Per-subsystem sections.
     for sub in &subsystems {
-        let sub_vars: Vec<&EnvVar> = vars.iter().filter(|v| v.subsystem == *sub).collect();
+        let sub_vars: Vec<&EnvVar> = vars.iter().filter(|v| v.subsystem() == *sub).collect();
         emit_subsystem_section(&mut out, *sub, &sub_vars);
     }
 
@@ -94,14 +120,17 @@ fn emit_subsystem_section(out: &mut String, sub: Subsystem, vars: &[&EnvVar]) {
     out.push_str("| Variable | Default | Effect | Class |\n");
     out.push_str("|----------|---------|--------|-------|\n");
     for v in vars {
-        let class_badge = class_badge(v.class);
+        let class_badge = class_badge(v.class());
         // Escape pipe characters in cell text so Markdown tables stay valid.
-        let purpose = v.purpose.replace('|', "\\|");
-        let default = v.default.replace('|', "\\|");
+        let purpose = v.purpose().replace('|', "\\|");
+        let default = v.default_text().replace('|', "\\|");
         let _ = writeln!(
             out,
             "| `{}` | {} | {} | {} |",
-            v.name, default, purpose, class_badge
+            v.name(),
+            default,
+            purpose,
+            class_badge
         );
     }
     out.push('\n');
@@ -121,8 +150,8 @@ fn collect_subsystems(vars: &[EnvVar]) -> Vec<Subsystem> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for v in vars {
-        if seen.insert(v.subsystem) {
-            out.push(v.subsystem);
+        if seen.insert(v.subsystem()) {
+            out.push(v.subsystem());
         }
     }
     out
@@ -188,7 +217,7 @@ fn write_file(path: &Path, content: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ipe_docs::env_vars::{ENV_VARS, EXCLUDED_NAMES};
+    use ipe_docs::env_vars::ENV_VARS;
 
     /// Resolve a workspace-root-relative path.
     fn workspace_path(rel: &str) -> PathBuf {
@@ -246,41 +275,28 @@ mod tests {
         );
     }
 
-    /// Drift gate: every `IPE_*` string literal read in the codebase must
-    /// appear in `ENV_VARS` or `EXCLUDED_NAMES`.
-    ///
-    /// The gate scans `src/` for patterns matching `"IPE_[A-Z_]+"` and
-    /// verifies coverage. A variable that is read but undocumented fails the
-    /// build, making the reference unable to drift.
+    /// The page rendered from every row covers every documented declaration.
     #[test]
-    fn all_runtime_env_vars_are_documented() {
-        // Collect literals from the source tree.
-        let src_root = workspace_path("src");
-        let tools_root = workspace_path("tools");
+    fn the_rendered_page_covers_every_declaration() {
+        let out = render_env_docs(&ENV_VARS);
+        assert_eq!(
+            covers_every_declaration(&out, documented_declared_names()),
+            Ok(())
+        );
+    }
 
-        let found = scan_ipe_literals(&src_root)
-            .into_iter()
-            .chain(scan_ipe_literals(&tools_root));
-
-        let registered: std::collections::HashSet<&str> = ENV_VARS.iter().map(|v| v.name).collect();
-        let excluded: std::collections::HashSet<&str> = EXCLUDED_NAMES.iter().copied().collect();
-
-        let mut undocumented: Vec<String> = Vec::new();
-        for name in found {
-            if !registered.contains(name.as_str()) && !excluded.contains(name.as_str()) {
-                undocumented.push(name);
-            }
-        }
-        undocumented.sort();
-        undocumented.dedup();
-
+    /// Prove the refusal: a page missing one documented declaration's row
+    /// fails the generation, naming it.
+    #[test]
+    fn a_declared_but_undocumented_variable_fails_generation() {
+        let Some((dropped, kept)) = ENV_VARS.split_first() else {
+            return;
+        };
+        let out = render_env_docs(kept);
+        let refused = covers_every_declaration(&out, documented_declared_names());
         assert!(
-            undocumented.is_empty(),
-            "These `IPE_*` variables are read in the codebase but not documented in \
-             ENV_VARS or EXCLUDED_NAMES:\n{}\n\n\
-             Add each to `src/ipe-docs/src/env_vars.rs` (either `ENV_VARS` for \
-             operator-facing vars, or `EXCLUDED_NAMES` for test/internal-only ones).",
-            undocumented.join("\n")
+            matches!(&refused, Err(msg) if msg.lines().skip(1).eq([dropped.name()])),
+            "{refused:?}"
         );
     }
 
@@ -300,101 +316,5 @@ mod tests {
             "docs/reference/env.md is out of date.\n\
              Run `cargo run -p ipe_docs --bin gen-env-docs` to regenerate it."
         );
-    }
-
-    // ── Helpers ──────────────────────────────────────────────────────────────
-
-    /// Walk a directory tree and collect all `IPE_[A-Z_]+` string literals
-    /// found in `.rs` files (excluding test files `tests/` and `*_test.rs`).
-    fn scan_ipe_literals(root: &std::path::Path) -> std::collections::HashSet<String> {
-        let mut found = std::collections::HashSet::new();
-        if let Ok(entries) = walkdir(root) {
-            for path in entries {
-                // Skip non-Rust files.
-                if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                    continue;
-                }
-                // Skip pure test files (test support, golden harness, etc.).
-                // We still scan test files that are part of a crate (the drift
-                // gate is about what the crate READS, including test helpers).
-                let Ok(src) = std::fs::read_to_string(&path) else {
-                    continue;
-                };
-                for cap in extract_ipe_literals(&src) {
-                    found.insert(cap);
-                }
-            }
-        }
-        found
-    }
-
-    /// Extract all `"IPE_[A-Z_]+"` string literals from a Rust source string.
-    fn extract_ipe_literals(src: &str) -> Vec<String> {
-        let mut out = Vec::new();
-        let mut rest = src;
-        while let Some(pos) = rest.find("\"IPE_") {
-            rest = &rest[pos + 1..]; // skip the opening quote
-            let end = rest.find('"').unwrap_or(rest.len());
-            let candidate = &rest[..end];
-            if is_valid_ipe_name(candidate) {
-                out.push(candidate.to_owned());
-            }
-            rest = &rest[end..];
-        }
-        out
-    }
-
-    /// Return true when `s` matches `IPE_[A-Z][A-Z0-9_]*` (non-empty suffix) and
-    /// is not a diagnostic-code token.
-    ///
-    /// A diagnostic code has the shape `IPE_<letter><digits>` (e.g. `IPE_N0028`) —
-    /// a single uppercase letter followed only by digits. Those are never
-    /// environment-variable names (real ones carry more structure, e.g.
-    /// `IPE_E2E`, `IPE_RUNTIME_DIR`), so they are excluded to keep the two
-    /// `IPE_`-prefixed vocabularies from colliding in this scan.
-    fn is_valid_ipe_name(s: &str) -> bool {
-        let Some(suffix) = s.strip_prefix("IPE_") else {
-            return false;
-        };
-        if suffix.is_empty() {
-            return false;
-        }
-        if !suffix
-            .chars()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-        {
-            return false;
-        }
-        let first_is_letter = suffix
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_uppercase());
-        let rest_all_digits =
-            suffix.len() > 1 && suffix.chars().skip(1).all(|c| c.is_ascii_digit());
-        !(first_is_letter && rest_all_digits)
-    }
-
-    /// Collect all regular-file paths under `root` recursively.
-    fn walkdir(root: &std::path::Path) -> std::io::Result<Vec<std::path::PathBuf>> {
-        let mut result = Vec::new();
-        if !root.exists() {
-            return Ok(result);
-        }
-        let mut stack = vec![root.to_owned()];
-        while let Some(dir) = stack.pop() {
-            for entry in std::fs::read_dir(&dir)?.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    // Skip hidden dirs and target dirs.
-                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                    if !name.starts_with('.') && name != "target" {
-                        stack.push(path);
-                    }
-                } else {
-                    result.push(path);
-                }
-            }
-        }
-        Ok(result)
     }
 }

@@ -27,12 +27,13 @@ const fn as_registered(item: &EnvItem) -> Option<&'static EnvVar> {
 
 // ── registered ────────────────────────────────────────────────────────────────
 
-/// Column **registered**: every `IPE_*` read in the tree has a registry (or
+/// Column **registered**: every `IPE_*` read in the tree has a declaration (or
 /// exclusion) home — no orphan read.
 ///
-/// An orphan read is a variable a code path reads but that the
-/// [`ipe_docs::env_vars`] registry does not know, so it drifts undocumented and
-/// unaudited. A registry entry passes trivially here; the orphan is the hole.
+/// An orphan read is a variable a code path reads but that neither registry
+/// (the runtime's `env_registry`, the toolchain's `ipe_env::registry`)
+/// declares, so it drifts undocumented and unaudited. A documented row passes
+/// trivially here; the orphan is the hole.
 pub struct RegisteredColumn;
 
 impl AspectCheck<EnvItem> for RegisteredColumn {
@@ -44,9 +45,11 @@ impl AspectCheck<EnvItem> for RegisteredColumn {
         match item {
             EnvItem::Registered(_) => Cell::Ok,
             EnvItem::OrphanRead(name) => Cell::Hole(format!(
-                "`{name}` is read in the source but is in neither ENV_VARS nor \
-                 EXCLUDED_NAMES — register it (operator-facing) or exclude it \
-                 (test/internal)"
+                "`{name}` is read in the source but no registry declares it — \
+                 declare it as a key in the runtime's `env_registry` (a variable \
+                 an emitted program reads) or in `ipe_env::registry` (one only \
+                 the toolchain or a test harness reads), and read it through \
+                 that key"
             )),
         }
     }
@@ -58,9 +61,9 @@ impl AspectCheck<EnvItem> for RegisteredColumn {
 /// somewhere — no dead registry entry.
 ///
 /// A registry entry no code reads is documentation for a knob that does nothing;
-/// it drifts as a promise the runtime never keeps. The scan excludes the registry
-/// authoring files (the declaration is not a read), so a name found only there is
-/// a genuine dead entry.
+/// it drifts as a promise the runtime never keeps. A read is a use of the
+/// variable's registry key outside the registries (the declaration is not a
+/// read), so a key used only where it is declared is a genuine dead entry.
 pub struct ReadInCodeColumn {
     reads: SourceReads,
 }
@@ -88,17 +91,17 @@ impl AspectCheck<EnvItem> for ReadInCodeColumn {
             Err(refusal) => {
                 return Cell::Hole(format!(
                     "`{}` cannot be checked for a read in the source: {refusal}",
-                    var.name
+                    var.name()
                 ));
             }
         };
-        if reads.contains(var.name) {
+        if reads.contains(var.name()) {
             Cell::Ok
         } else {
             Cell::Hole(format!(
-                "`{}` is registered in ENV_VARS but is read nowhere in the source \
-                 — remove the dead entry or wire the read",
-                var.name
+                "`{}` is declared in a registry but its key is read nowhere in \
+                 the source — remove the dead entry or wire the read",
+                var.name()
             ))
         }
     }
@@ -152,14 +155,14 @@ impl AspectCheck<EnvItem> for DocumentedColumn {
                 return Cell::Hole(format!(
                     "docs/reference/env.md cannot be read ({kind}), so `{}` cannot be \
                      shown documented",
-                    var.name
+                    var.name()
                 ));
             }
         };
         // The reference renders each name inside backticks (`IPE_WEB_PORT`); match
         // that exact token so a name that is a prefix of another (IPE_WEB_STORE vs
         // IPE_WEB_STORE_PATH) is not falsely counted as documented.
-        let token = format!("`{}`", var.name);
+        let token = format!("`{}`", var.name());
         if reference.contains(&token) {
             Cell::Ok
         } else {
@@ -167,7 +170,7 @@ impl AspectCheck<EnvItem> for DocumentedColumn {
                 "`{}` is registered but absent from docs/reference/env.md — \
                  regenerate the reference (`cargo run -p ipe_docs --bin \
                  gen-env-docs`)",
-                var.name
+                var.name()
             ))
         }
     }
@@ -232,7 +235,7 @@ impl AspectCheck<EnvItem> for TruthyParseColumn {
             Err(refusal) => {
                 return Cell::Hole(format!(
                     "`{}` cannot be checked for a hand-rolled truthy table: {refusal}",
-                    var.name
+                    var.name()
                 ));
             }
         };
@@ -242,7 +245,7 @@ impl AspectCheck<EnvItem> for TruthyParseColumn {
                  `matches!(v, \"1\" | \"true\" | …)` truthy table rather than \
                  routing every boolean var through one canonical parser \
                  (cleanup tracked)",
-                var.name
+                var.name()
             ))
         } else {
             Cell::Ok
@@ -253,7 +256,7 @@ impl AspectCheck<EnvItem> for TruthyParseColumn {
 /// Whether a variable is boolean-style: its purpose describes an on/off toggle
 /// keyed on truthy tokens.
 fn is_boolean_style(var: &EnvVar) -> bool {
-    let p = var.purpose;
+    let p = var.purpose();
     let mentions_truthy = p.contains("`1`")
         || p.contains("`true`")
         || p.contains("`on`")
@@ -292,7 +295,7 @@ impl AspectCheck<EnvItem> for ProdSafetyColumn {
             Cell::Warn(format!(
                 "`{}` is a dev-only var; its inertness in a release build is \
                  asserted in prose but not yet proven by a prod-build probe",
-                var.name
+                var.name()
             ))
         } else {
             Cell::not_applicable(
@@ -305,7 +308,7 @@ impl AspectCheck<EnvItem> for ProdSafetyColumn {
 /// Whether a variable is dev-only: its purpose declares it has no effect in a
 /// release build or must never be set in production.
 fn is_dev_only(var: &EnvVar) -> bool {
-    let p = var.purpose;
+    let p = var.purpose();
     p.contains("Dev-only")
         || p.contains("dev-only")
         || p.contains("never set in production")

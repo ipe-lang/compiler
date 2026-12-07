@@ -1790,8 +1790,9 @@ pub(crate) fn log_runtime_failure(
     message: &str,
 ) -> String {
     let err_id = short_err_id();
-    let json =
-        crate::system::read_env_var("IPE_LOG_FORMAT").is_ok_and(|v| v.eq_ignore_ascii_case("json"));
+    let json = crate::env_registry::observe::LOG_FORMAT
+        .raw()
+        .is_ok_and(|v| v.eq_ignore_ascii_case("json"));
     crate::system::write_stderr_line(&failure_line(json, kind, &err_id, site, message));
     err_id
 }

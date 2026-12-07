@@ -1738,7 +1738,7 @@ where
 /// past the ceiling is an `Err`, never a silent truncation of a returned success
 /// value.
 const PROCESS_OUTPUT_CEILING: EnvCeiling = EnvCeiling::new(
-    "IPE_PROCESS_OUTPUT_MAX",
+    crate::env_registry::limits::PROCESS_OUTPUT_MAX.name(),
     16 * 1024 * 1024,
     ZeroCeiling::Refused,
     "decimal byte count",
@@ -1751,7 +1751,7 @@ const PROCESS_OUTPUT_CEILING: EnvCeiling = EnvCeiling::new(
 /// (its whole process group on Linux), reaped, and reported as a `Timeout`
 /// error, so no subprocess kernel can hold a blocking-pool thread without end.
 pub const PROCESS_WALL_CEILING: EnvDuration = EnvDuration::new(
-    "IPE_PROCESS_TIMEOUT",
+    crate::env_registry::limits::PROCESS_TIMEOUT.name(),
     3600,
     "duration (whole seconds, or h/m/s segments such as 30m or 1h30m)",
 )

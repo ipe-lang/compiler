@@ -143,7 +143,7 @@ impl OutTarget<'_> {
 /// each app crate its own fingerprint, so a broken emit still fails to build
 /// even against a warm target. This is the one read of the variable.
 fn single_file_crate_name() -> ipe_backend_rust::CrateName {
-    ipe_env::var("IPE_EMIT_PACKAGE_NAME").ok().map_or(
+    ipe_env::registry::EMIT_PACKAGE_NAME.var().ok().map_or(
         ipe_backend_rust::CrateName::SingleFile,
         |name| {
             ipe_backend_rust::CrateName::Pinned(ipe_backend_rust::CargoPackageName::sanitize(&name))
@@ -538,8 +538,15 @@ fn canonical_project_dir(manifest_path: &Path) -> PathBuf {
 #[must_use]
 pub fn hot_appearance_enabled() -> bool {
     hot_appearance_from_env(
-        ipe_env::var("IPE_WATCH_NO_HOT_APPEARANCE").ok().as_deref(),
-        ipe_env::var("IPE_WATCH_HOT_APPEARANCE").ok().as_deref(),
+        ipe_env::registry::WATCH_NO_HOT_APPEARANCE
+            .var()
+            .ok()
+            .as_deref(),
+        ipe_runtime_rust::env_registry::observe::WATCH_HOT_APPEARANCE
+            .entry()
+            .raw()
+            .ok()
+            .as_deref(),
     )
 }
 
@@ -564,10 +571,13 @@ pub fn hot_appearance_from_env(no_var: Option<&str>, hot_var: Option<&str>) -> b
 /// error whenever the banner is on, even with appearance hot-swap off.
 #[must_use]
 pub fn watch_banner_enabled() -> bool {
-    ipe_env::var("IPE_WEB_BANNER").map_or(true, |v| {
-        let v = v.trim().to_ascii_lowercase();
-        !(v == "off" || v == "0" || v == "false")
-    })
+    ipe_runtime_rust::env_registry::web_tuning::WEB_BANNER
+        .entry()
+        .raw()
+        .map_or(true, |v| {
+            let v = v.trim().to_ascii_lowercase();
+            !(v == "off" || v == "0" || v == "false")
+        })
 }
 
 /// Whether the DEV-ONLY blue-green front proxy is enabled for `ipe dev watch`.
@@ -584,8 +594,8 @@ pub fn watch_banner_enabled() -> bool {
 #[must_use]
 pub fn bluegreen_enabled() -> bool {
     bluegreen_from_env_values(
-        ipe_env::var("IPE_WATCH_NO_BLUEGREEN").ok().as_deref(),
-        ipe_env::var("IPE_WATCH_BLUEGREEN").ok().as_deref(),
+        ipe_env::registry::WATCH_NO_BLUEGREEN.var().ok().as_deref(),
+        ipe_env::registry::WATCH_BLUEGREEN.var().ok().as_deref(),
     )
 }
 

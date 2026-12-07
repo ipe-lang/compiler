@@ -11,7 +11,8 @@ use std::time::Instant;
 use crate::system::scrub_log_controls as scrub;
 
 fn trace_enabled() -> bool {
-    crate::system::read_env_var("IPE_TRACE")
+    crate::env_registry::observe::TRACE
+        .raw()
         .map(|v| !v.is_empty() && v != "0" && v != "false")
         .unwrap_or(false)
 }

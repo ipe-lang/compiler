@@ -50,7 +50,7 @@ pub const READ_FILE_DEFAULT_CEILING: u64 = 512 * 1024 * 1024;
 
 /// The operator's `IPE_FILE_READ_MAX` setting; `0` refuses every non-empty file.
 const FILE_READ_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    "IPE_FILE_READ_MAX",
+    crate::env_registry::limits::FILE_READ_MAX.name(),
     READ_FILE_DEFAULT_CEILING,
     crate::system::ZeroCeiling::Accepted,
     "decimal byte count",
@@ -77,8 +77,9 @@ fn file_read_file_sync(path: &str, cap: u64) -> Result<String, KernelFailure> {
         .map_err(|e| IoFailure::on_path("read file", path, &e))?;
     if read as u64 > cap {
         return Err(LimitRefusal::new(format!(
-            "file exceeds read ceiling of {cap} bytes (raise IPE_FILE_READ_MAX): {}",
-            crate::error::shown_path(path)
+            "file exceeds read ceiling of {cap} bytes (raise {file_read_max_var}): {}",
+            crate::error::shown_path(path),
+            file_read_max_var = crate::env_registry::limits::FILE_READ_MAX.name()
         ))
         .into());
     }

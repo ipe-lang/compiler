@@ -569,12 +569,18 @@ fn emit_web_app_inner(
 /// Both reads go through the runtime's overlay-first accessor
 /// (`system::system_getenv_or`, the one `System.getenvOr` uses), so a value the
 /// program set or loaded is observed and no emitted read bypasses the runtime's
-/// env policy.
-const WEB_STORE_ARGS: &str = "ipe_runtime::system::system_getenv_or(\
-     ::std::string::String::from(\"IPE_WEB_STORE\"), ::std::string::String::from(\"memory\")), \
-     ipe_runtime::system::system_getenv_or(\
-     ::std::string::String::from(\"IPE_WEB_STORE_PATH\"), ::std::string::String::new()), \
-     IPE_WEB_MODEL_SCHEMA_TAG";
+/// env policy. The variable names come from the runtime's registry keys.
+fn web_store_args() -> String {
+    format!(
+        "ipe_runtime::system::system_getenv_or(\
+         ::std::string::String::from(\"{store}\"), ::std::string::String::from(\"memory\")), \
+         ipe_runtime::system::system_getenv_or(\
+         ::std::string::String::from(\"{store_path}\"), ::std::string::String::new()), \
+         IPE_WEB_MODEL_SCHEMA_TAG",
+        store = ipe_runtime_rust::env_registry::web::WEB_STORE.name(),
+        store_path = ipe_runtime_rust::env_registry::web::WEB_STORE_PATH.name(),
+    )
+}
 
 /// Emit the routed (`Model` has a `page` field) `WebApp` leaf.
 ///
@@ -626,7 +632,8 @@ fn emit_routed_web_leaf(
     let page_of = page_of_closure(&model_ty_s);
     let args = format!(
         "{init_s}, {handler}, {view_s}, {subs_s}, {routes_s}, {not_found_s}, {set_page}, \
-         {page_of}, {render_s}, {WEB_STORE_ARGS}"
+         {page_of}, {render_s}, {store_args}",
+        store_args = web_store_args()
     );
     let handle = if mountable {
         let embed = ctx.use_item(RuntimeItem::WebEmbedRouted);
@@ -667,7 +674,10 @@ fn emit_single_page_web_leaf(
     view_s: &str,
     subs_s: &str,
 ) -> String {
-    let args = format!("{init_s}, {update_s}, {view_s}, {subs_s}, {WEB_STORE_ARGS}");
+    let args = format!(
+        "{init_s}, {update_s}, {view_s}, {subs_s}, {store_args}",
+        store_args = web_store_args()
+    );
     let handle = if mountable {
         let embed = ctx.use_item(RuntimeItem::WebEmbed);
         format!("{embed}({args})")
@@ -4288,22 +4298,22 @@ mod route_table_tests {
 
 #[cfg(test)]
 mod web_store_args_tests {
-    use super::WEB_STORE_ARGS;
+    use super::web_store_args;
 
     /// The served entry's store reads go through the runtime's overlay-first
     /// accessor; a raw process-environment read would bypass the overlay.
     #[test]
     fn web_store_reads_route_through_the_runtime_accessor() {
+        let args = web_store_args();
         assert!(
-            !WEB_STORE_ARGS.contains("std::env::"),
-            "an emitted store read bypasses the runtime env accessor: {WEB_STORE_ARGS}"
+            !args.contains("std::env::"),
+            "an emitted store read bypasses the runtime env accessor: {args}"
         );
         assert_eq!(
-            WEB_STORE_ARGS
-                .matches("ipe_runtime::system::system_getenv_or(")
+            args.matches("ipe_runtime::system::system_getenv_or(")
                 .count(),
             2,
-            "both store reads must use `system::system_getenv_or`: {WEB_STORE_ARGS}"
+            "both store reads must use `system::system_getenv_or`: {args}"
         );
     }
 }

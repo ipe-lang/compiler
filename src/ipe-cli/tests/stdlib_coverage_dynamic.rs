@@ -36,7 +36,7 @@ fn embedded_runtime() -> ipe::runtime_embed::RuntimeModuleTree {
 /// machine's available parallelism capped at 8 — high enough to fit the deadline,
 /// bounded so a shared build host is not swamped.
 fn build_run_jobs() -> usize {
-    if let Ok(raw) = ipe_env::var("IPE_COVERAGE_BUILD_JOBS")
+    if let Ok(raw) = ipe_env::registry::COVERAGE_BUILD_JOBS.var()
         && let Ok(n) = raw.trim().parse::<usize>()
         && n >= 1
     {

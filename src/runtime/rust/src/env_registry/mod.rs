@@ -9,11 +9,14 @@
 pub mod data;
 pub mod email;
 pub mod io;
+pub mod limits;
 pub mod listen;
 pub mod log;
+pub mod observe;
 pub mod security;
 pub mod telemetry;
 pub mod web;
+pub mod web_tuning;
 
 use crate::env_grammar::{Class, EnvFlag, EnvRefusal, Grammar, HttpUrl, ListenPort, judge};
 
@@ -78,6 +81,9 @@ pub enum Lifetime {
 /// The runtime subsystem that reads a variable, as the reference groups it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Subsystem {
+    /// The build and the dev loop: a value the build bakes in or `ipe dev`
+    /// hands the program it runs.
+    Build,
     /// The developer console and its proxy.
     Console,
     /// CSV serialisation.
@@ -251,6 +257,16 @@ impl EnvEntry {
             )
     }
 
+    /// The live value (overlay first), uninterpreted, for a reader that judges
+    /// the form itself.
+    ///
+    /// # Errors
+    ///
+    /// [`std::env::VarError`] when the variable is unset or not Unicode.
+    pub fn raw(&self) -> Result<String, std::env::VarError> {
+        crate::system::read_env_var(self.name)
+    }
+
     /// Judges the live value (overlay first) against this entry's grammar.
     ///
     /// # Errors
@@ -264,6 +280,98 @@ impl EnvEntry {
         )
     }
 }
+
+/// A variable whose form its one reader judges where it reads it, so startup
+/// never refuses it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextKey(EnvEntry);
+
+impl TextKey {
+    /// A variable named `name`, documented with `default` while unset.
+    #[must_use]
+    pub const fn new(name: &'static str, default: &'static str, doc: Doc) -> Self {
+        Self(EnvEntry {
+            name,
+            grammar: Grammar::Reader,
+            default: DefaultValue::Text(default),
+            doc,
+        })
+    }
+
+    /// The registry entry.
+    #[must_use]
+    pub const fn entry(self) -> EnvEntry {
+        self.0
+    }
+
+    /// The variable's name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        self.0.name
+    }
+
+    /// The live value (overlay first), uninterpreted.
+    ///
+    /// # Errors
+    ///
+    /// [`std::env::VarError`] when the variable is unset or not Unicode.
+    pub fn raw(self) -> Result<String, std::env::VarError> {
+        self.0.raw()
+    }
+
+    /// The live value (overlay first), not required to be Unicode.
+    #[cfg(any(feature = "debugger", feature = "webview-shell"))]
+    #[must_use]
+    pub fn raw_os(self) -> Option<std::ffi::OsString> {
+        crate::system::read_env_var_os(self.0.name)
+    }
+}
+
+/// A variable the build bakes into the binary, read at compile time only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BakedKey {
+    key: TextKey,
+    value: Option<&'static str>,
+}
+
+impl BakedKey {
+    /// The variable `key` with the value the build baked in, when it set one.
+    /// Declared through [`baked`], which spells the name once for both.
+    #[must_use]
+    pub const fn new(key: TextKey, value: Option<&'static str>) -> Self {
+        Self { key, value }
+    }
+
+    /// The registry entry.
+    #[must_use]
+    pub const fn entry(self) -> EnvEntry {
+        self.key.entry()
+    }
+
+    /// The variable's name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        self.key.name()
+    }
+
+    /// The value the build baked in, when it set one.
+    #[must_use]
+    pub const fn value(self) -> Option<&'static str> {
+        self.value
+    }
+}
+
+/// Declares a [`BakedKey`] whose name the registry entry and `option_env!`
+/// share, so the two can never name different variables.
+macro_rules! baked {
+    ($name:literal, $default:literal, $doc:expr $(,)?) => {
+        $crate::env_registry::BakedKey::new(
+            $crate::env_registry::TextKey::new($name, $default, $doc),
+            option_env!($name),
+        )
+    };
+}
+pub(crate) use baked;
 
 /// A variable holding a TCP port a listener binds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -852,7 +960,7 @@ impl JailRootsKey {
 }
 
 /// Every subsystem's entries, in reference order.
-const SUBSYSTEMS: [&[EnvEntry]; 8] = [
+const SUBSYSTEMS: [&[EnvEntry]; 11] = [
     listen::ENTRIES,
     web::ENTRIES,
     security::ENTRIES,
@@ -861,7 +969,76 @@ const SUBSYSTEMS: [&[EnvEntry]; 8] = [
     data::ENTRIES,
     email::ENTRIES,
     io::ENTRIES,
+    limits::ENTRIES,
+    observe::ENTRIES,
+    web_tuning::ENTRIES,
 ];
+
+/// Whether `a` and `b` are the same name, for a `const` check.
+const fn same_name(a: &str, b: &str) -> bool {
+    let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
+    while let ([x, a_rest @ ..], [y, b_rest @ ..]) = (a, b) {
+        if *x != *y {
+            return false;
+        }
+        a = a_rest;
+        b = b_rest;
+    }
+    a.is_empty() && b.is_empty()
+}
+
+/// Whether `name` is `IPE_` followed by at least one of `A-Z`, `0-9`, `_`.
+const fn is_ipe_name(name: &str) -> bool {
+    let [b'I', b'P', b'E', b'_', mut rest @ ..] = name.as_bytes() else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    while let [b, more @ ..] = rest {
+        if !(b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_') {
+            return false;
+        }
+        rest = more;
+    }
+    true
+}
+
+/// Whether `name` is declared by any entry of `subsystems`.
+const fn declared_in(name: &str, mut subsystems: &[&[EnvEntry]]) -> bool {
+    while let [entries, rest @ ..] = subsystems {
+        let mut entries: &[EnvEntry] = entries;
+        while let [entry, more @ ..] = entries {
+            if same_name(name, entry.name) {
+                return true;
+            }
+            entries = more;
+        }
+        subsystems = rest;
+    }
+    false
+}
+
+/// Whether every entry's name is an `IPE_` name no later entry declares again.
+const fn names_unique_and_prefixed(mut subsystems: &[&[EnvEntry]]) -> bool {
+    while let [entries, rest @ ..] = subsystems {
+        let mut entries: &[EnvEntry] = entries;
+        while let [entry, more @ ..] = entries {
+            if !is_ipe_name(entry.name)
+                || declared_in(entry.name, &[more])
+                || declared_in(entry.name, rest)
+            {
+                return false;
+            }
+            entries = more;
+        }
+        subsystems = rest;
+    }
+    true
+}
+
+// IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — compile-time `const` assertion (not a runtime panic); fails the BUILD if two entries declare one name or a name is not `IPE_[A-Z0-9_]+`, so each variable has exactly one declaration [ledger #boundary]
+const _: () = assert!(names_unique_and_prefixed(&SUBSYSTEMS));
 
 /// Whether every entry of every subsystem has a default of its grammar's kind.
 const fn defaults_fit_grammars(mut subsystems: &[&[EnvEntry]]) -> bool {

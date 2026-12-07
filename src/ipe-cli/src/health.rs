@@ -172,10 +172,13 @@ pub enum ConfigTarget {
 
 impl ConfigTarget {
     /// A short label for the preview and reports.
-    const fn label(self) -> &'static str {
+    fn label(self) -> String {
         match self {
-            Self::IpeHome => "$IPE_HOME/config.toml",
-            Self::Cargo => "~/.cargo/config.toml",
+            Self::IpeHome => format!(
+                "${ipe_home}/config.toml",
+                ipe_home = ipe_env::registry::HOME.name()
+            ),
+            Self::Cargo => "~/.cargo/config.toml".to_owned(),
         }
     }
 
@@ -1782,7 +1785,7 @@ fn fix_change(fix: &Fix) -> FixChange {
 fn config_path_label(target: ConfigTarget) -> String {
     target
         .path()
-        .map_or_else(|_| target.label().to_owned(), |p| p.display().to_string())
+        .map_or_else(|_| target.label(), |p| p.display().to_string())
 }
 
 /// Apply one fix, returning a one-line outcome for the report. A

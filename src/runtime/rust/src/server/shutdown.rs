@@ -82,7 +82,7 @@ const _: () = assert!(WORK_CEILING < CLOSING_BIT);
 ///
 /// Zero is accepted and means the drain does not wait.
 pub const SHUTDOWN_GRACE_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    "IPE_WEB_SHUTDOWN_GRACE_MS",
+    crate::env_registry::web_tuning::WEB_SHUTDOWN_GRACE_MS.name(),
     1500,
     crate::system::ZeroCeiling::Accepted,
     "decimal millisecond count",

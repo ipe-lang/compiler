@@ -82,11 +82,7 @@ fn threshold_from(raw: Result<String, std::env::VarError>) -> EnvThreshold {
 /// `IPE_LOG_LEVEL`, read and parsed once per process.
 fn env_threshold() -> &'static EnvThreshold {
     static ENV_THRESHOLD: std::sync::OnceLock<EnvThreshold> = std::sync::OnceLock::new();
-    ENV_THRESHOLD.get_or_init(|| {
-        threshold_from(crate::system::read_env_var(
-            crate::env_registry::log::LOG_LEVEL.name(),
-        ))
-    })
+    ENV_THRESHOLD.get_or_init(|| threshold_from(crate::env_registry::log::LOG_LEVEL.entry().raw()))
 }
 
 /// Fixes the `IPE_LOG_LEVEL` snapshot before any line is logged.
@@ -133,7 +129,10 @@ fn threshold_under(env: &EnvThreshold, setting: Option<i64>) -> i32 {
 }
 
 fn log_json() -> bool {
-    crate::system::read_env_var("IPE_LOG_FORMAT").unwrap_or_default() == "json"
+    crate::env_registry::observe::LOG_FORMAT
+        .raw()
+        .unwrap_or_default()
+        == "json"
 }
 
 /// Current UTC instant in  `time.RFC3339Nano` layout

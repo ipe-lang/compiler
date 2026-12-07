@@ -52,9 +52,15 @@ pub async fn readyz() -> impl IntoResponse {
 /// `GET /_ipe/buildinfo` — build provenance. Values come from compile-time env
 /// (`IPE_BUILD_COMMIT` / `IPE_BUILD_AT` / `IPE_VERSION`), defaulting to `dev`.
 pub async fn buildinfo() -> impl IntoResponse {
-    let commit = option_env!("IPE_BUILD_COMMIT").unwrap_or("dev");
-    let built_at = option_env!("IPE_BUILD_AT").unwrap_or("unknown");
-    let version = option_env!("IPE_VERSION").unwrap_or("dev");
+    let commit = crate::env_registry::observe::BUILD_COMMIT
+        .value()
+        .unwrap_or("dev");
+    let built_at = crate::env_registry::observe::BUILD_AT
+        .value()
+        .unwrap_or("unknown");
+    let version = crate::env_registry::observe::VERSION
+        .value()
+        .unwrap_or("dev");
     let body =
         format!(r#"{{"commit":"{commit}","builtAt":"{built_at}","ipeVersion":"{version}"}}"#);
     (StatusCode::OK, [JSON], body)

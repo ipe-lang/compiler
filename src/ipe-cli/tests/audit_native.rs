@@ -1458,9 +1458,10 @@ mod real_jail {
         );
 
         let user_home = ipe::env_dir::home().ok();
-        let real_cargo = ipe::env_dir::tool_home("CARGO_HOME", user_home.as_ref(), ".cargo")
-            .expect("an absolute CARGO_HOME")
-            .expect("a cargo home");
+        let real_cargo =
+            ipe::env_dir::tool_home(ipe_env::registry::CARGO_HOME, user_home.as_ref(), ".cargo")
+                .expect("an absolute CARGO_HOME")
+                .expect("a cargo home");
         // The staged cache holds only what the build reads, under the lock
         // production derives: a fresh resolve's versions, a member's dev
         // dependencies or an unreached optional allocator are absent, as from a

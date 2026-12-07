@@ -42,6 +42,9 @@ pub enum Grammar {
         /// The variable that replaced it, if any.
         use_instead: Option<&'static str>,
     },
+    /// A form its one reader judges where it reads it, never refused at
+    /// startup.
+    Reader,
     /// A jail launcher's attested roots, never refused.
     ///
     /// A value [`crate::scratch_core::JailAttestation::parse`] cannot read
@@ -88,6 +91,7 @@ impl Grammar {
                 crate::scratch_core::JAIL_ATTESTATION_MAX_ROOTS
             ),
             Self::Paired { rule, .. } => (*rule).to_owned(),
+            Self::Reader => "a value its reader accepts".to_owned(),
         }
     }
 
@@ -99,7 +103,7 @@ impl Grammar {
     #[must_use]
     pub const fn may_carry_credential(self) -> bool {
         match self {
-            Self::Secret | Self::HttpUrl | Self::Paired { .. } => true,
+            Self::Secret | Self::HttpUrl | Self::Paired { .. } | Self::Reader => true,
             Self::Port
             | Self::Flag
             | Self::Choice(_)
@@ -145,7 +149,7 @@ impl Grammar {
                 }),
                 Ok(_) | Err(std::env::VarError::NotPresent) => Ok(()),
             },
-            Self::JailRoots => Ok(()),
+            Self::JailRoots | Self::Reader => Ok(()),
         }
     }
 }

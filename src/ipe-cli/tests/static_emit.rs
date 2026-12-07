@@ -1415,7 +1415,7 @@ fn roots_ban_is_spelled_name_colon_req() {
 /// static (`ldd`) and runs. Gated: `IPE_E2E_STATIC=1`.
 #[test]
 fn end_to_end_static_binary_is_static_and_runs() {
-    if ipe_env::var("IPE_E2E_STATIC").is_err() {
+    if ipe_env::registry::E2E_STATIC.var().is_err() {
         return;
     }
     let root = repo_root();
@@ -1492,7 +1492,7 @@ fn end_to_end_static_binary_is_static_and_runs() {
 /// static binary. Gated: `IPE_E2E_STATIC=1`.
 #[test]
 fn ipe_run_static_builds_and_executes_a_static_binary() {
-    if ipe_env::var("IPE_E2E_STATIC").is_err() {
+    if ipe_env::registry::E2E_STATIC.var().is_err() {
         return;
     }
     let root = repo_root();

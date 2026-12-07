@@ -54,7 +54,7 @@ pub const TEST_CRATE_NAME: &str = "ipe-test";
 /// environment dependency of the crate: a build under a different value always
 /// recompiles the runner, and the value lands in the binary for the driver to
 /// find before it runs it.
-pub const TEST_RUN_KEY_ENV: &str = "IPE_TEST_RUN_KEY";
+pub const TEST_RUN_KEY_ENV: &str = ipe_env::registry::TEST_RUN_KEY.name();
 
 /// How the emitted program is hosted.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

@@ -1544,8 +1544,16 @@ fn jail_path_refused(e: &ipe_sandbox::JailPathError) -> CliError {
 ///   [`toolchain_binds_from`]).
 fn toolchain_binds(inspector: &Path) -> Result<ToolchainBinds, CliError> {
     let user_home = crate::env_dir::home();
-    let cargo_home = crate::env_dir::tool_home("CARGO_HOME", user_home.as_ref().ok(), ".cargo")?;
-    let rustup_home = crate::env_dir::tool_home("RUSTUP_HOME", user_home.as_ref().ok(), ".rustup")?;
+    let cargo_home = crate::env_dir::tool_home(
+        ipe_env::registry::CARGO_HOME,
+        user_home.as_ref().ok(),
+        ".cargo",
+    )?;
+    let rustup_home = crate::env_dir::tool_home(
+        ipe_env::registry::RUSTUP_HOME,
+        user_home.as_ref().ok(),
+        ".rustup",
+    )?;
     toolchain_binds_from(
         inspector,
         cargo_home.as_ref(),
@@ -1647,8 +1655,9 @@ fn proc_cap_override(
 /// A refused `IPE_FFI_PROC_CAP` (see [`proc_cap_override`]) refuses the run.
 fn jail_limits() -> Result<ipe_sandbox::ResourceLimits, CliError> {
     let mut limits = ipe_sandbox::ResourceLimits::default();
-    let with_override = |var: &str, slot: &mut u64, scale: u64| {
-        if let Ok(raw) = ipe_env::var(var) {
+    let with_override = |key: ipe_env::registry::EnvKey, slot: &mut u64, scale: u64| {
+        let var = key.name();
+        if let Ok(raw) = key.var() {
             if let Ok(v) = raw.parse::<u64>().map(|v| v.saturating_mul(scale))
                 && v > 0
             {
@@ -1667,26 +1676,40 @@ fn jail_limits() -> Result<ipe_sandbox::ResourceLimits, CliError> {
             }
         }
     };
-    with_override("IPE_FFI_RSS_MB", &mut limits.rss_bytes, 1024 * 1024);
-    with_override("IPE_FFI_CPU_SECS", &mut limits.cpu_secs, 1);
-    with_override("IPE_FFI_WALL_SECS", &mut limits.wall_secs, 1);
-    with_override("IPE_FFI_FD_CAP", &mut limits.fd_cap, 1);
-    with_override("IPE_FFI_OUT_CAP_MB", &mut limits.out_cap_bytes, 1024 * 1024);
-    let proc_cap = ipe_env::var_os("IPE_FFI_PROC_CAP");
+    with_override(
+        ipe_env::registry::FFI_RSS_MB,
+        &mut limits.rss_bytes,
+        1024 * 1024,
+    );
+    with_override(ipe_env::registry::FFI_CPU_SECS, &mut limits.cpu_secs, 1);
+    with_override(ipe_env::registry::FFI_WALL_SECS, &mut limits.wall_secs, 1);
+    with_override(ipe_env::registry::FFI_FD_CAP, &mut limits.fd_cap, 1);
+    with_override(
+        ipe_env::registry::FFI_OUT_CAP_MB,
+        &mut limits.out_cap_bytes,
+        1024 * 1024,
+    );
+    let proc_cap = ipe_env::registry::FFI_PROC_CAP.var_os();
     match proc_cap_override(proc_cap.as_deref()) {
         Ok(None) => {}
         Ok(Some(cap)) => {
             crate::screen::chatter(
                 crate::screen::Stream::Stderr,
                 crate::screen::Tone::UserError,
-                &format!("WARNING: jail cap override IPE_FFI_PROC_CAP={cap}"),
+                &format!(
+                    "WARNING: jail cap override {ffi_proc_cap_var}={cap}",
+                    ffi_proc_cap_var = ipe_env::registry::FFI_PROC_CAP.name()
+                ),
             );
             limits.proc_cap = cap;
         }
         Err(refused) => {
             return Err(CliError::Usage(text::msg::command_refusal(
                 &"add",
-                &crate::style::TerminalSafe::sanitize(&format!("IPE_FFI_PROC_CAP: {refused}")),
+                &crate::style::TerminalSafe::sanitize(&format!(
+                    "{ffi_proc_cap_var}: {refused}",
+                    ffi_proc_cap_var = ipe_env::registry::FFI_PROC_CAP.name()
+                )),
             )));
         }
     }
@@ -1910,9 +1933,10 @@ fn run_inspector_job(job: &InspectorJob, allow_build_scripts: bool) -> Result<St
         SandboxRoute::RefuseMissingCaps { missing } => {
             return Err(io_err(format!(
                 "missing mandatory sandbox cap helper(s): {} — install coreutils \
-                 (timeout) and util-linux (prlimit), or set IPE_FFI_ALLOW_UNSANDBOXED=1 \
+                 (timeout) and util-linux (prlimit), or set {allow_unsandboxed}=1 \
                  (dangerous)",
-                missing.join(", ")
+                missing.join(", "),
+                allow_unsandboxed = ipe_env::registry::FFI_ALLOW_UNSANDBOXED.name()
             )));
         }
         SandboxRoute::Unsandboxed => {
@@ -2189,7 +2213,10 @@ fn run_inspector_job_unsandboxed(
     crate::screen::chatter(
         crate::screen::Stream::Stderr,
         crate::screen::Tone::UserError,
-        "WARNING: running the FFI inspector UNSANDBOXED (IPE_FFI_ALLOW_UNSANDBOXED=1)",
+        &format!(
+            "WARNING: running the FFI inspector UNSANDBOXED ({allow_unsandboxed}=1)",
+            allow_unsandboxed = ipe_env::registry::FFI_ALLOW_UNSANDBOXED.name()
+        ),
     );
     let scoped_tmp = make_scratch_dir(scratch_hint)?;
     let manifest_path = match job {
@@ -4569,8 +4596,8 @@ mod tests {
     fn the_proc_cap_env_doc_states_the_typed_range() {
         let doc = ipe_docs::env_vars::ENV_VARS
             .iter()
-            .find(|v| v.name == "IPE_FFI_PROC_CAP")
-            .map(|v| v.purpose);
+            .find(|v| v.name() == ipe_env::registry::FFI_PROC_CAP.name())
+            .map(ipe_docs::env_vars::EnvVar::purpose);
         let range = format!("1 to {}", ipe_sandbox::run_jail::ProcCap::MAX);
         assert!(
             doc.is_some_and(|purpose| purpose.contains(&range)),

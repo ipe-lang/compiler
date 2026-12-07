@@ -34,7 +34,7 @@ use crate::index::{self, IndexEntry};
 use crate::net::{HttpsUrl, UrlError};
 
 /// The environment variable naming the registry's static Pages read API base URL.
-const REGISTRY_URL_ENV: &str = "IPE_REGISTRY_URL";
+const REGISTRY_URL_ENV: &str = ipe_env::registry::REGISTRY_URL.name();
 
 /// The default registry Pages read API base URL when [`REGISTRY_URL_ENV`] is
 /// unset — the GitHub Pages site generated from `arthurmaciel/ipe-registry`.
@@ -188,7 +188,7 @@ impl From<RegistryUrlError> for CliError {
 /// base URL: an explicit override is refused, never silently replaced by the
 /// default or by the git checkout.
 pub fn registry_source() -> Result<RegistrySource, CliError> {
-    match ipe_env::var(REGISTRY_URL_ENV) {
+    match ipe_env::registry::REGISTRY_URL.var() {
         Ok(value) => RegistrySource::parse(&value).map_err(CliError::from),
         Err(std::env::VarError::NotPresent) => RegistryBase::parse(DEFAULT_REGISTRY_URL)
             .map(RegistrySource::Pages)

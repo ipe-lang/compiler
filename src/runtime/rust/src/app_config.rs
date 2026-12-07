@@ -458,7 +458,7 @@ pub fn install_web(settings: Vec<Setting>) {
 
 /// The variable that overrides the bind host.
 #[cfg(feature = "server")]
-pub(crate) const HTTP_BIND_VAR: &str = "IPE_HTTP_BIND";
+pub(crate) const HTTP_BIND_VAR: &str = crate::env_registry::limits::HTTP_BIND.name();
 
 /// What an `IPE_HTTP_BIND` value must be.
 #[cfg(feature = "server")]
@@ -675,7 +675,7 @@ const AUTH_SECONDS_BOUND: u64 = 365 * 24 * 60 * 60;
 /// The absolute-lifetime cap of a signed session token, from `IPE_AUTH_MAX_LIFETIME`.
 #[cfg(feature = "jwt")]
 const AUTH_MAX_LIFETIME_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    "IPE_AUTH_MAX_LIFETIME",
+    crate::env_registry::web_tuning::AUTH_MAX_LIFETIME.name(),
     8 * 60 * 60,
     crate::system::ZeroCeiling::Refused,
     "decimal second count",
@@ -685,7 +685,7 @@ const AUTH_MAX_LIFETIME_CEILING: crate::system::EnvCeiling = crate::system::EnvC
 /// The rolling re-issue window of a signed session token, from `IPE_AUTH_SLIDE_WINDOW`.
 #[cfg(all(feature = "jwt", feature = "server"))]
 const AUTH_SLIDE_WINDOW_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    "IPE_AUTH_SLIDE_WINDOW",
+    crate::env_registry::web_tuning::AUTH_SLIDE_WINDOW.name(),
     30 * 60,
     crate::system::ZeroCeiling::Refused,
     "decimal second count",
@@ -771,7 +771,7 @@ fn slide_window_from(
 
 /// The variable that arms the per-request revocation gate.
 #[cfg(any(feature = "server", feature = "jwt"))]
-const REVOCATION_VAR: &str = "IPE_AUTH_REVOCATION";
+const REVOCATION_VAR: &str = crate::env_registry::web_tuning::AUTH_REVOCATION.name();
 
 /// What an `IPE_AUTH_REVOCATION` value must be.
 #[cfg(any(feature = "server", feature = "jwt"))]
@@ -867,9 +867,10 @@ impl crate::system::ScrubbedDisplay for AuthStartupRefusal {
         use std::fmt::Write as _;
         match self {
             Self::Revocation(refusal) => refusal.render(out),
-            Self::RevocationUnbound => out.write_str(
-                "Web.withRevocation / IPE_AUTH_REVOCATION=store needs Ipe.Auth (no token \
-                 verifier is compiled into this app)",
+            Self::RevocationUnbound => write!(
+                out,
+                "Web.withRevocation / {REVOCATION_VAR}=store needs Ipe.Auth (no token \
+                 verifier is compiled into this app)"
             ),
         }
     }
@@ -932,7 +933,7 @@ pub const REVOCATION_STORE_CAPACITY: usize = 1 << 20; // 1,048,576
 /// The bound is 2^24 entries, about 1 GiB per map at the per-entry cost above.
 #[cfg(feature = "jwt")]
 const REVOCATION_CAPACITY_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    "IPE_REVOCATION_CAPACITY",
+    crate::env_registry::web_tuning::REVOCATION_CAPACITY.name(),
     REVOCATION_STORE_CAPACITY as u64,
     crate::system::ZeroCeiling::Refused,
     "decimal entry count",

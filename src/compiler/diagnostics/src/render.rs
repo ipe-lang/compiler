@@ -3251,7 +3251,10 @@ fn hint_text(hint: Hint) -> String {
         Hint::FloatLiteralRange => {
             "float literals must not exceed f64's maximum magnitude (~1.8e308)".to_string()
         }
-        Hint::RaiseSolverBudget => "raise the budget with `IPE_SOLVER_BUDGET=<n>`".to_string(),
+        Hint::RaiseSolverBudget => format!(
+            "raise the budget with `{solver_budget_var}=<n>`",
+            solver_budget_var = ipe_env::registry::SOLVER_BUDGET.name()
+        ),
         Hint::NestingBoundDeliberate => {
             "this limit is deliberate, to fail fast on pathologically nested input".to_string()
         }

@@ -167,7 +167,7 @@ pub enum GitPin {
 }
 
 /// The git hosts a source may name. Defaults to the public forges; the
-/// operator extends or replaces it via `IPE_FFI_GIT_HOSTS`.
+/// caller extends or replaces it through [`HostAllowlist::from_override`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostAllowlist(Vec<String>);
 
@@ -182,7 +182,7 @@ impl Default for HostAllowlist {
 }
 
 impl HostAllowlist {
-    /// Parse a comma-separated override (the `IPE_FFI_GIT_HOSTS` value);
+    /// Parse a comma-separated host list;
     /// empty/whitespace-only input keeps the default list.
     #[must_use]
     pub fn from_override(raw: &str) -> Self {

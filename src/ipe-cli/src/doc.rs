@@ -5318,7 +5318,7 @@ fn run_stdlib_examples(shard: ExampleShard) -> Result<ExampleRun, CliError> {
     let mut run = ExampleRun {
         total: 0,
         elsewhere: BTreeSet::new(),
-        ran: ipe_env::var_os("IPE_E2E").is_some_and(|v| v == "1"),
+        ran: ipe_env::registry::E2E.var_os().is_some_and(|v| v == "1"),
         failures: Vec::new(),
         run_failures: Vec::new(),
     };
@@ -7242,7 +7242,8 @@ fn serve(path: &Path, port: Option<u16>) -> Result<(), CliError> {
     // A headless caller (CI, a test, a remote shell) opts out of the browser pop
     // with `IPE_DOC_NO_OPEN`; the URL is printed either way, so the preview
     // stays reachable.
-    let opener = ipe_env::var_os("IPE_DOC_NO_OPEN")
+    let opener = ipe_env::registry::DOC_NO_OPEN
+        .var_os()
         .is_none()
         .then_some(crate::browser::open_url);
     crate::loopback_http::announce(

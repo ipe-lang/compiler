@@ -1646,8 +1646,16 @@ impl ToolchainRoots {
     fn of_invoker() -> Result<Self, CliError> {
         let user_home = crate::env_dir::home().ok();
         Ok(Self {
-            cargo: crate::env_dir::tool_home("CARGO_HOME", user_home.as_ref(), ".cargo")?,
-            rustup: crate::env_dir::tool_home("RUSTUP_HOME", user_home.as_ref(), ".rustup")?,
+            cargo: crate::env_dir::tool_home(
+                ipe_env::registry::CARGO_HOME,
+                user_home.as_ref(),
+                ".cargo",
+            )?,
+            rustup: crate::env_dir::tool_home(
+                ipe_env::registry::RUSTUP_HOME,
+                user_home.as_ref(),
+                ".rustup",
+            )?,
             user: user_home,
         })
     }

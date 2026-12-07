@@ -26,10 +26,6 @@ use sqlx::SqlitePool;
 use std::sync::OnceLock;
 use tokio::sync::mpsc;
 
-/// Env var that turns the spill on .
-const SPILL_ENV: &str = "IPE_CONSOLE_DB_PATH";
-/// Service-name env (the hub schema groups by `service_name`).
-const SERVICE_ENV: &str = "IPE_SERVICE_NAME";
 /// Bounded queue depth (~1 s of telemetry at peak; overflow drops + warns).
 const QUEUE_CAP: usize = 1024;
 /// Retention: logs/spans older than this are pruned hourly .
@@ -79,7 +75,7 @@ pub fn is_enabled() -> bool {
 }
 
 fn service_name() -> String {
-    match crate::system::read_env_var(SERVICE_ENV) {
+    match crate::env_registry::observe::SERVICE_NAME.raw() {
         Ok(s) if !s.is_empty() => s,
         _ => "app".to_string(),
     }
@@ -103,7 +99,7 @@ fn rfc3339(ts_ms: u64) -> String {
 /// missing env var or any open/schema failure leaves the in-RAM sink untouched.
 /// Call once from the runtime entry boot path (db-gated).
 pub async fn enable_from_env() {
-    let path = match crate::system::read_env_var(SPILL_ENV) {
+    let path = match crate::env_registry::observe::CONSOLE_DB_PATH.raw() {
         Ok(p) if !p.is_empty() => p,
         _ => return,
     };

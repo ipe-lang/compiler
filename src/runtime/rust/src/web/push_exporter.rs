@@ -71,15 +71,22 @@ impl ExporterEnv {
     ];
 
     pub(crate) const fn name(self) -> &'static str {
+        self.entry().name()
+    }
+
+    /// The registry entry of this variable.
+    pub(crate) const fn entry(self) -> crate::env_registry::EnvEntry {
         match self {
-            Self::ParentUrl => "IPE_PARENT_URL",
-            Self::PushInterval => "IPE_OBSERVABILITY_PUSH_INTERVAL_MS",
-            Self::PushBuffer => "IPE_OBSERVABILITY_BUFFER",
-            Self::IngestToken => "IPE_INGEST_TOKEN",
-            Self::HubUrl => "IPE_CONSOLE_HUB",
-            Self::HubToken => "IPE_CONSOLE_HUB_TOKEN",
-            Self::HubInterval => "IPE_CONSOLE_BATCH_INTERVAL_MS",
-            Self::ServiceName => "IPE_SERVICE_NAME",
+            Self::ParentUrl => crate::env_registry::observe::PARENT_URL.entry(),
+            Self::PushInterval => {
+                crate::env_registry::observe::OBSERVABILITY_PUSH_INTERVAL_MS.entry()
+            }
+            Self::PushBuffer => crate::env_registry::observe::OBSERVABILITY_BUFFER.entry(),
+            Self::IngestToken => crate::env_registry::security::INGEST_TOKEN.entry(),
+            Self::HubUrl => crate::env_registry::observe::CONSOLE_HUB.entry(),
+            Self::HubToken => crate::env_registry::observe::CONSOLE_HUB_TOKEN.entry(),
+            Self::HubInterval => crate::env_registry::observe::CONSOLE_BATCH_INTERVAL_MS.entry(),
+            Self::ServiceName => crate::env_registry::observe::SERVICE_NAME.entry(),
         }
     }
 
@@ -145,7 +152,7 @@ impl ExporterEnv {
     }
 
     fn raw(self) -> Result<String, std::env::VarError> {
-        crate::system::read_env_var(self.name())
+        self.entry().raw()
     }
 }
 

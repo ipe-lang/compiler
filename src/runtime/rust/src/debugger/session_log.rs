@@ -555,7 +555,9 @@ where
 /// The typed log a replay run reads, when `IPE_DEBUGGER_REPLAY` is set.
 #[must_use]
 pub fn replay_request() -> Option<PathBuf> {
-    crate::system::read_env_var_os(crate::REPLAY_ENV).map(PathBuf::from)
+    crate::env_registry::observe::DEBUGGER_REPLAY
+        .raw_os()
+        .map(PathBuf::from)
 }
 
 /// Read at most the session-log cap from `path`.
