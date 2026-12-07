@@ -138,7 +138,8 @@ jobs:
       - name: Install cargo-audit
         uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
         with:
-          tool: cargo-audit
+          tool: cargo-audit@0.22.2
+          fallback: none
 
       - name: cargo audit (emitted lockfile)
         run: cargo audit --file examples/shapes/non-tea/hello-world/out/rust/Cargo.lock

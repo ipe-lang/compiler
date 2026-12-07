@@ -535,6 +535,7 @@ checks:
       tier: affected
       run:
         - cargo deny check -D advisory-not-detected -D yanked-not-detected -D unknown-advisory -D unmatched-skip -D unnecessary-skip -D unused-wrapper -D unmatched-wrapper -D unmatched-skip-root -D unmatched-bypass -D unmatched-path-bypass -D unmatched-glob -D unmatched-replacement-ignore -D license-not-encountered -D license-exception-not-encountered -D unmatched-source -D unmatched-organization advisories bans licenses sources
+        - cargo audit --file Cargo.lock
     guards: Security
   - context: playground-jail
     disposition: gate
@@ -703,13 +704,11 @@ checks:
     disposition: informational
     producer: static.yml
     owner: release
-    internal: true
     note: portability build (matrix leg); a red is a build-portability regression, not a guarantee.
   - context: "linux-static-x64 (mimalloc)"
     disposition: informational
     producer: static.yml
     owner: release
-    internal: true
     note: portability build (matrix leg).
   - context: "linux-static-arm64 (dlmalloc)"
     disposition: informational

@@ -657,6 +657,22 @@ skipped. Limits are listed on `check_workflow_steps`. Likewise mold is
       `deny.toml` policy keeps these codes at warn level because `ipe
       audit` embeds it for a package's narrower graph, where most
       exemptions legitimately go unmet.
+  32. The pinned dependency set is judged lockfile-wide on the required
+      path, and every check reaches a surface.  (a) Some `gate` context's
+      producer job runs `cargo audit` over the root `Cargo.lock` — the set
+      every emitted project's lock is seeded from — as a step that runs
+      whenever its job does: its keys are drawn from `name`, `id`, `run`
+      and `timeout-minutes` only (no `if:`, `continue-on-error:`, `env:`,
+      `shell:` or `working-directory:`), its `run:` is one line holding one
+      command, exactly `cargo audit` with at most `--file Cargo.lock`
+      (`--file=`, `-f`), and neither its job (no `continue-on-error:`) nor
+      the job's or workflow's `defaults.run.working-directory` moves or
+      masks it.  An audit in an `informational` or `nightly-gate` job does
+      not count.  No `cargo audit` line of any workflow passes `--ignore`:
+      an advisory is ignored only through `.cargo/audit.toml` (check 29).
+      (b) Every `internal: true` entry's job is named in the `aggregates:`
+      of another, non-internal entry of the same producer, else its result
+      reaches no surface at all.
   LIMIT (checks 15, 16, 20, 22): a cargo line is read as run, not proven
   to reach its step's exit status — `cargo .. || true`, an `exit 0` before
   it, `set +e`, `if ! cargo ..` or a pipeline without `pipefail` are not
@@ -9682,6 +9698,139 @@ def check_deny_refuses_stale_exemptions(wfs: WorkflowSet, entries: object, error
                     errors.append(why)
 
 
+
+# Check 32: the one lockfile the pinned dependency set lives in, and the only
+# `cargo audit` arguments a gating audit step may carry: a `--file` naming it.
+PINNED_SET_LOCK = "Cargo.lock"
+_AUDIT_FILE_ARGS = frozenset({
+    ("--file", PINNED_SET_LOCK),
+    (f"--file={PINNED_SET_LOCK}",),
+    ("-f", PINNED_SET_LOCK),
+    (),
+})
+# The keys a gating audit step may carry: no `if:`, `continue-on-error:`,
+# `env:`, `shell:` or `working-directory:`, so it runs whenever its job does,
+# at the repository root, as the one command its `run:` names.
+_AUDIT_STEP_KEYS = frozenset({"name", "id", "run", "timeout-minutes"})
+
+
+def _audit_args(words: list[str]) -> list[str] | None:
+    """The words after `audit` when `words` runs cargo-audit, else None.
+
+    Read wherever the command sits in `words`: any `audit` word after a
+    `cargo` word, or any `cargo-audit` word (its own `audit` word skipped)."""
+    for at, word in enumerate(words):
+        base = posixpath.basename(word)
+        if base == "cargo-audit":
+            rest = words[at + 1 :]
+            return rest[1:] if rest[:1] == ["audit"] else rest
+        if base == "cargo" and "audit" in words[at + 1 :]:
+            after = words[at + 1 :]
+            return after[after.index("audit") + 1 :]
+    return None
+
+
+def _is_audit_ignore(word: str) -> bool:
+    """`word` passes cargo-audit an advisory to ignore on the command line."""
+    return word == "--ignore" or word.startswith("--ignore=")
+
+
+def _working_directory(node: object) -> object:
+    """A job's or workflow's `defaults.run.working-directory`, or None."""
+    defaults = node.get("defaults") if isinstance(node, dict) else None
+    run = defaults.get("run") if isinstance(defaults, dict) else None
+    return run.get("working-directory") if isinstance(run, dict) else None
+
+
+def _gating_audit_refusal(wf: Workflow, job: WorkflowJob, step: dict) -> str | None:
+    """Why `step` (a step of a `gate` producer job that runs cargo-audit) does
+    not judge the whole pinned set on every run, or None when it does."""
+    extra = sorted(set(step) - _AUDIT_STEP_KEYS)
+    if extra:
+        return f"the step carries {extra}, which may skip it, mask its failure or move it off the root"
+    if not _always_runs(job.raw):
+        return "the job carries `continue-on-error:` or a literal-false `if:`, which reports a failure as passing"
+    for scope, node in (("job", job.raw), ("workflow", wf.doc)):
+        if _working_directory(node) is not None:
+            return f"the {scope} sets `defaults.run.working-directory`, so the audit does not run at the root"
+    run = step.get("run")
+    lines = _joined_lines(run) if isinstance(run, str) else []
+    if len(lines) != 1:
+        return "the `run:` holds more than one shell line, so the audit's exit status may not be the step's"
+    commands = _shell_commands(lines[0])
+    if commands is None or len(commands) != 1:
+        return f"`{lines[0].strip()}` is not one command, so the audit's exit status may not be the step's"
+    words = commands[0]
+    if words[:2] != ["cargo", "audit"] or tuple(words[2:]) not in _AUDIT_FILE_ARGS:
+        return (
+            f"`{lines[0].strip()}` is not `cargo audit` with at most `--file {PINNED_SET_LOCK}`, so it "
+            "may judge another lockfile, ignore an advisory outside `.cargo/audit.toml`, or skip the "
+            "advisory fetch"
+        )
+    return None
+
+
+def check_pinned_set_audited(wfs: WorkflowSet, typed_entries: list[ManifestEntry], errors: list[str]) -> None:
+    """Check 32 (see the module docstring)."""
+    gates = {e.context for e in typed_entries if e.disposition == "gate"}
+    gating = 0
+    refusals: list[str] = []
+    for wf in wfs.workflows:
+        for job in wf.jobs:
+            is_gate = any(ctx in gates for ctx in job.contexts)
+            steps = job.raw.get("steps")
+            for n, step in enumerate(steps if isinstance(steps, list) else []):
+                run = step.get("run") if isinstance(step, dict) else None
+                if not isinstance(run, str):
+                    continue
+                where = f"{wf.fname} job `{job.job_id}` step {n}"
+                audits = False
+                for line in _joined_lines(run):
+                    for words in _shell_commands(line) or []:
+                        args = _audit_args(words)
+                        if args is None:
+                            continue
+                        audits = True
+                        if any(_is_audit_ignore(w) for w in args):
+                            errors.append(
+                                f"check 32: {where}: `{line.strip()}` ignores an advisory on the command "
+                                "line; an advisory is ignored only through `.cargo/audit.toml` (check 29); "
+                                "refused"
+                            )
+                if not (audits and is_gate):
+                    continue
+                why = _gating_audit_refusal(wf, job, step)
+                if why is None:
+                    gating += 1
+                else:
+                    refusals.append(f"{where}: {why}")
+    if gating == 0:
+        detail = "; ".join(refusals) if refusals else "no `gate` producer job runs `cargo audit`"
+        errors.append(
+            f"check 32: no `gate` context's producer job audits the pinned set `{PINNED_SET_LOCK}` "
+            f"lockfile-wide as an unconditional root step ({detail}); every emitted lock is seeded "
+            "from it, so its advisories would ship unjudged; refused"
+        )
+    for entry in typed_entries:
+        if not entry.internal:
+            continue
+        wf = next((w for w in wfs.workflows if w.fname == entry.producer), None)
+        job_ids = {j.job_id for j in wf.jobs if entry.context in j.contexts} if wf is not None else set()
+        covered = any(
+            other is not entry
+            and not other.internal
+            and other.producer == entry.producer
+            and job_ids.intersection(other.aggregates)
+            for other in typed_entries
+        )
+        if not covered:
+            errors.append(
+                f"check 32: {entry.context!r} is `internal: true` but no aggregator of "
+                f"{entry.producer!r} names its job in `aggregates:`, so its result reaches no "
+                "surface at all; refused"
+            )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.parse_args()
@@ -9862,6 +10011,10 @@ def main() -> int:
 
     # ---- 31. every `cargo deny check` fails on a stale exemption ----
     check_deny_refuses_stale_exemptions(workflows, entries, errors)
+
+    # ---- 32. a gate audits the pinned set lockfile-wide; no internal entry
+    # is left without an aggregator ----
+    check_pinned_set_audited(workflows, typed_entries, errors)
 
     # ---- 3. fail-closed dependency surfacing ----
     def surfaced_dispositions(job: Job) -> set[str]:

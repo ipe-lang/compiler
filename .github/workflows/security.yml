@@ -1,11 +1,18 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # Supply-chain security gate — RustSec advisories + license compliance +
-# dependency-source pinning against Cargo.lock. ONE tool: `cargo-deny`.
+# dependency-source pinning against Cargo.lock. Two judges, two scopes:
 #
-# `cargo-deny`'s `advisories` check subsumes `cargo-audit` (both read the same
-# RustSec advisory-db against Cargo.lock), and deny additionally covers
-# licenses / bans / sources in one pass — so this is the single supply-chain
-# gate. It is lockfile/metadata-only (no compilation), so it runs in seconds
+# - `cargo deny check` judges the ACTIVATED graph `deny.toml [graph]` names
+#   (advisories, licenses, bans, sources).
+# - `cargo audit --file Cargo.lock` judges the WHOLE pinned set: every package
+#   the root lockfile records, lockfile-only optional packages included. The
+#   root `Cargo.lock` is the pinned set every emitted project's lock is seeded
+#   from (an emitted lock admits no registry package outside it), so this one
+#   audit judges every emitted lock's advisories before a change merges.
+#   Its ignore list is `.cargo/audit.toml` (verify-manifest.py check 29 keeps
+#   it one set with deny.toml's).
+#
+# Both are lockfile/metadata-only (no compilation), so the job runs in seconds
 # and needs no target caching.
 #
 # On the REQUIRED PR gate: `cargo-deny` is one of the fast checks branch
@@ -13,12 +20,10 @@
 # push-to-main and nightly, offset from ci.yml's 04:00 UTC sweep so a newly
 # published advisory against an unchanged tree is still caught.
 #
-# GATING, not advisory. A real finding fails the workflow. Prior art ran this
-# advisory-only (fearing a fix-less CVE pins CI red forever) — but `deny.toml`
-# supports a documented, justified ignore-list for exactly that case (see the
-# repo-root `deny.toml`), so a real unfixable advisory is an explicit, reviewed
-# exception, not a downgraded gate. A silently-ignored NEW vulnerability is
-# worse than an occasionally-red CI run.
+# GATING, not advisory. A real finding fails the workflow. A fix-less advisory
+# is an explicit, reviewed entry in the documented ignore-lists (the repo-root
+# `deny.toml` and `.cargo/audit.toml`), never a downgraded gate. A
+# silently-ignored NEW vulnerability is worse than an occasionally-red CI run.
 #
 # Why NOT Miri here: cargo-deny checks third-party dependency metadata
 # (advisories/licenses/registry provenance), orthogonal to Miri (UB in OUR
@@ -37,8 +42,9 @@ on:
 
 # Least-privilege GITHUB_TOKEN, capped at the top so a fork PR run cannot inherit
 # a broader default. The one job here only reads Cargo.lock/metadata and runs
-# `cargo-deny` — no API write, no checkout of PR-head code beyond the standard
-# read — so read-only `contents` is the whole need and the only scope reachable.
+# `cargo-deny` and `cargo-audit` — no API write, no checkout of PR-head code
+# beyond the standard read — so read-only `contents` is the whole need and the
+# only scope reachable.
 permissions:
   contents: read
 
@@ -58,10 +64,9 @@ jobs:
   # `full` (ci.yml's `runtime-full-features` job) plus the release build's
   # features (`.github/ci/release_build.py`) — the shipped feature surface, not
   # the narrow default-feature slice `cargo test` alone would see.
-  # Deliberately NOT `--all-features`: `webview` (wry/tao/GTK3) is excluded
-  # from `full` by design (runtime/Cargo.toml) and would inject a large, noisy,
-  # platform-gated dependency surface that no CI job or generated project
-  # builds. `deny.toml` at the repo root carries the full rationale per section.
+  # `webview` is emitted for `Ipe.Webview` programs and is judged
+  # lockfile-wide by cargo audit. Its activated graph is outside deny's graph.
+  # `deny.toml` at the repo root carries the full rationale per section.
   #
   # Part of the FAST required PR gate — job name `cargo-deny` is a required
   # status check under branch protection.
@@ -83,3 +88,9 @@ jobs:
       # an exemption outlives its cause only until the next run
       # (verify-manifest.py check 31 names the codes).
       - run: cargo deny check -D advisory-not-detected -D yanked-not-detected -D unknown-advisory -D unmatched-skip -D unnecessary-skip -D unused-wrapper -D unmatched-wrapper -D unmatched-skip-root -D unmatched-bypass -D unmatched-path-bypass -D unmatched-glob -D unmatched-replacement-ignore -D license-not-encountered -D license-exception-not-encountered -D unmatched-source -D unmatched-organization advisories bans licenses sources
+      # The whole pinned set, lockfile-only packages included (see the header).
+      - uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
+        with:
+          tool: cargo-audit@0.22.2
+          fallback: none
+      - run: cargo audit --file Cargo.lock
