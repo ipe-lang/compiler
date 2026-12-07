@@ -1694,10 +1694,44 @@ mod tests {
     /// Two kernel duties merge keeping the first kernel's origin; a refusal of
     /// the merged variable whose unmet duty is the second kernel's names no
     /// kernel and blames the refused expression.
+    ///
+    /// Both duties are kernel duties, not classes: an unmet class is refused
+    /// as a mismatch naming the class, never as an IPE-T0014.
     #[test]
     fn a_merged_duty_names_no_kernel_for_a_duty_its_origin_does_not_owe() {
         let mut uf = UnionFind::new();
         let refused = Span::new(40, 48);
+        let bound_first = kernel_duty(
+            &mut uf,
+            ipe_kernels::StdlibKernel::DbQuery,
+            TyBounds::sql_param(),
+            Span::new(10, 18),
+        );
+        let shown = kernel_duty(
+            &mut uf,
+            ipe_kernels::StdlibKernel::DebugLog,
+            TyBounds::show(),
+            Span::new(50, 59),
+        );
+        let mut budget = Budget::unbounded();
+        let interner = Interner::new();
+        let met = Span::new(20, 30);
+        assert!(unify(&mut uf, &mut budget, &interner, met, bound_first, shown).is_ok());
+        let rep = uf.find(shown).expect("find");
+        let kept = match uf.content(rep).expect("content") {
+            Content::Super { origin, .. } => origin.as_ref().map(crate::ty::DutyOrigin::kernel),
+            _ => None,
+        };
+        assert_eq!(kept, Some(ipe_kernels::StdlibKernel::DbQuery));
+        let refusal = refuse_with_function(&mut uf, shown, refused);
+        assert_eq!(refusal, Some((Owed::Stringify, None, refused)));
+    }
+
+    /// An unmet class among merged kernel duties is refused as a mismatch
+    /// naming the class, never as a kernel-duty IPE-T0014.
+    #[test]
+    fn a_merged_class_duty_is_refused_as_a_class_mismatch() {
+        let mut uf = UnionFind::new();
         let shown_first = kernel_duty(
             &mut uf,
             ipe_kernels::StdlibKernel::DebugLog,
@@ -1714,16 +1748,26 @@ mod tests {
         let interner = Interner::new();
         let met = Span::new(20, 30);
         assert!(unify(&mut uf, &mut budget, &interner, met, shown_first, compared).is_ok());
-        let rep = uf.find(compared).expect("find");
-        let kept = match uf.content(rep).expect("content") {
-            Content::Super { origin, .. } => origin.as_ref().map(crate::ty::DutyOrigin::kernel),
-            _ => None,
-        };
-        assert_eq!(kept, Some(ipe_kernels::StdlibKernel::DebugLog));
-        let refusal = refuse_with_function(&mut uf, compared, refused);
-        assert_eq!(
-            refusal,
-            Some((Owed::Class(TypeClass::Equatable), None, refused))
+        let unit = uf
+            .fresh(Content::Structure(FlatType::Unit))
+            .expect("fresh var");
+        let fun = uf
+            .fresh(Content::Structure(FlatType::Fun(unit, unit)))
+            .expect("fresh var");
+        let refused = Span::new(40, 48);
+        let refusal = unify(&mut uf, &mut budget, &interner, refused, compared, fun);
+        assert!(
+            matches!(
+                refusal,
+                Err(Diagnostic::Type {
+                    msg: TypeError::TypeMismatch {
+                        unmet_class: Some(TypeClass::Equatable),
+                        ..
+                    },
+                    ..
+                })
+            ),
+            "an unmet class must be a mismatch naming it, got {refusal:?}"
         );
     }
 
