@@ -15,27 +15,39 @@ use ipe_intern::Symbol;
 use ipe_ir::Target;
 
 /// `Main` reaches the server-only `Crypto.sha1` kernel.
-const SHA1_MAIN: &str = "module Main exposing (main)\n\n\
+const SHA1_MAIN: &str = "module Main exposing (answer, main)\n\n\
     import Ipe.Bytes as Bytes\n\
-    import Ipe.Crypto as Crypto\n\n\
-    main : String\n\
-    main = Crypto.digestToHex (Crypto.sha1 (Bytes.fromString \"x\"))\n";
+    import Ipe.Crypto as Crypto\n\
+    import Ipe.Task as Task\n\n\
+    answer : String\n\
+    answer = Crypto.digestToHex (Crypto.sha1 (Bytes.fromString \"x\"))\n\n\
+    main : Task Error ()\n\
+    main =\n\
+    \x20   Task.map (\\_ -> ()) (Task.succeed answer)\n";
 
 /// `Main` reaches the `String.toUpperIn` kernel, outside the WASI floor.
-const UPPER_IN_MAIN: &str = "module Main exposing (main)\n\n\
+const UPPER_IN_MAIN: &str = "module Main exposing (answer, main)\n\n\
     import Ipe.Locale as Locale\n\
-    import Ipe.String as String\n\n\
-    main : String\n\
-    main =\n\
+    import Ipe.String as String\n\
+    import Ipe.Task as Task\n\n\
+    answer : String\n\
+    answer =\n\
     \x20   case Locale.fromTag \"tr\" of\n\
     \x20       Just tr -> String.toUpperIn tr \"istanbul\"\n\
-    \x20       Nothing -> String.toUpper \"istanbul\"\n";
+    \x20       Nothing -> String.toUpper \"istanbul\"\n\n\
+    main : Task Error ()\n\
+    main =\n\
+    \x20   Task.map (\\_ -> ()) (Task.succeed answer)\n";
 
 /// `Main` reaches only kernels every target admits.
-const PLAIN_MAIN: &str = "module Main exposing (main)\n\n\
-    import Ipe.String as String\n\n\
-    main : String\n\
-    main = String.fromInt 41\n";
+const PLAIN_MAIN: &str = "module Main exposing (answer, main)\n\n\
+    import Ipe.String as String\n\
+    import Ipe.Task as Task\n\n\
+    answer : String\n\
+    answer = String.fromInt 41\n\n\
+    main : Task Error ()\n\
+    main =\n\
+    \x20   Task.map (\\_ -> ()) (Task.succeed answer)\n";
 
 /// `Main`'s entry `main` imports `Helper` and reaches its `digest`, so the
 /// entry closure leaves `Main` on its way to the denied kernel.
@@ -71,10 +83,14 @@ const TYPE_ERROR_ONLY: &str = "module Main exposing (broken)\n\n\
     broken = \"not an int\"\n";
 
 /// `Main` reaches the development-only `Debug.log`.
-const DEBUG_MAIN: &str = "module Main exposing (main)\n\n\
-    import Ipe.Debug as Debug\n\n\
-    main : Int\n\
-    main = Debug.log \"answer\" 41\n";
+const DEBUG_MAIN: &str = "module Main exposing (answer, main)\n\n\
+    import Ipe.Debug as Debug\n\
+    import Ipe.Task as Task\n\n\
+    answer : Int\n\
+    answer = Debug.log \"answer\" 41\n\n\
+    main : Task Error ()\n\
+    main =\n\
+    \x20   Task.map (\\_ -> ()) (Task.succeed answer)\n";
 
 fn file(db: &IpeDatabase, path: &[&str], text: &str) -> SourceFile {
     SourceFile::new(
