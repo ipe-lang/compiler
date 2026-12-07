@@ -19,11 +19,12 @@ use ipe_ir::{ModPath, Module, Program, Target};
 
 // ── minimal program helpers ───────────────────────────────────────────────────
 
+#[allow(clippy::expect_used)] // a fixed fixture cannot fail
 fn minimal_native_program() -> (Program, Interner) {
     let mut interner = Interner::new();
     #[allow(clippy::expect_used)]
     let main = interner.intern("Main").expect("intern");
-    let program = Program {
+    let mut program = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
         modules: vec![Module {
@@ -71,6 +72,7 @@ fn minimal_native_program() -> (Program, Interner) {
             uses_async_runtime: false,
         }],
     };
+    entry::give_main(&mut program, &mut interner).expect("a `Main` fixture takes a `main`");
     (program, interner)
 }
 
@@ -217,3 +219,6 @@ fn native_dep_manifest_detaches_from_workspace() {
         "native dep-model Cargo.toml must include a bare [workspace] section;\ngot:\n{toml}"
     );
 }
+
+#[path = "support/entry.rs"]
+mod entry;

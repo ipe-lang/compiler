@@ -1169,14 +1169,15 @@ pub static EXCLUDED_NAMES: &[&str] = &[
     "IPE_CAPABILITY_FLOOR", // a linker-retained static symbol, not an env var
     "IPE_COVERAGE_BUILD_JOBS", // coverage test harness: parallel build+run job count
     "IPE_DEBUG_TODO_SUBPROCESS",
-    "IPE_E2E",                              // CI gate for enabling e2e test suites
+    "IPE_DOC_EXAMPLES_SHARD", // CI doc-examples-run matrix: the doc-example gate slice one job judges
+    "IPE_E2E",                // CI gate for enabling e2e test suites
     "IPE_E2E_BUILD_IDLE_SECS", // golden E2E harness: emitted-crate build idle-inactivity cap
     "IPE_E2E_BUILD_TIMEOUT_SECS", // golden E2E harness: emitted-crate build fail-fast cap
-    "IPE_E2E_SECRET",          // macOS jail e2e test sentinel
-    "IPE_E2E_STATIC",          // CI gate for static-binary e2e tests
-    "IPE_FB_JAIL_BASE_CHILD",  // FreeBSD build-jail e2e: hands the re-exec child its expected home
-    "IPE_FUZZ_ITERS",          // fuzz template harness: random-run iteration count
-    "IPE_FUZZ_SEED",           // fuzz template harness: random-run seed
+    "IPE_E2E_SECRET",         // macOS jail e2e test sentinel
+    "IPE_E2E_STATIC",         // CI gate for static-binary e2e tests
+    "IPE_FB_JAIL_BASE_CHILD", // FreeBSD build-jail e2e: hands the re-exec child its expected home
+    "IPE_FUZZ_ITERS",         // fuzz template harness: random-run iteration count
+    "IPE_FUZZ_SEED",          // fuzz template harness: random-run seed
     "IPE_GETENV_KIND_ABSENT", // runtime getenv failure-kind tests: a fixed name, never read in production
     "IPE_GETENV_KIND_BAD_BOOL", // runtime getenv failure-kind tests: a fixed name, never read in production
     "IPE_GETENV_KIND_BAD_INT", // runtime getenv failure-kind tests: a fixed name, never read in production

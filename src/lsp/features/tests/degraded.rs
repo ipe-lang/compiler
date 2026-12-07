@@ -3,7 +3,7 @@
 //! withholds only itself and the declarations that read it, a reference to it
 //! answers nothing, and diagnostics still report the module's first error.
 
-use ipe_db::{IpeDatabase, ModuleOrigin, SourceFile, SourceRoot};
+use ipe_db::{EntryRole, IpeDatabase, ModuleOrigin, SourceFile, SourceRoot};
 use ipe_lsp_features::db_access::{analysis, module_types};
 use ipe_lsp_features::diagnostics::collect;
 use ipe_lsp_features::hover::hover;
@@ -371,7 +371,7 @@ const TWO_FAILURES: &str = "module Main exposing (main)\n\n\
 fn diagnostics_report_the_first_error_only() -> Result<(), &'static str> {
     let db = IpeDatabase::new();
     let (root, main) = single(&db, TWO_FAILURES);
-    let all = collect(&db, root, main);
+    let all = collect(&db, root, main, EntryRole::Module);
     let module = all
         .iter()
         .find(|m| m.module == main_path())

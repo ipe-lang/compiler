@@ -2319,6 +2319,7 @@ INLINE_DECIDERS: dict[tuple[str, str], str] = {
     ("ci.yml", "asan"): "ASAN shard ${{ matrix.shard }}/6 (build-std, instrumented std)",
     ("ci.yml", "browser-e2e"): "Run Playwright specs (geo + clipboard, layout fill, focus across patch, csp styles, install offer)",
     ("ci.yml", "build-tools"): "Build ipe and the doc/golden regenerator binaries",
+    ("ci.yml", "doc-examples-run"): "Build and run every annotated doc-string example",
     ("ci.yml", "e2e"): "E2E shard ${{ matrix.shard }} (THE SEAL — build+run emitted Rust)",
     ("ci.yml", "linux-arm64-tier2"): "audit_native fail-closed refuse-to-certify on aarch64",
     ("ci.yml", "linux-x64-tier2"): "audit_native E2E through the real Linux jail",

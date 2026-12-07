@@ -4255,6 +4255,8 @@ pub struct SourceGraph {
     entry_path: PathBuf,
     /// The directories the project's modules were read from, in search order.
     looked_in: ipe_diagnostics::LookedIn,
+    /// What the entry is to the project's builds ([`ProjectRoot::entry_role`]).
+    role: ipe_db::EntryRole,
 }
 
 impl SourceGraph {
@@ -4634,13 +4636,15 @@ pub fn lowering_check_query(
 /// Judge every entry of `root` through the whole build front end, short of cargo.
 ///
 /// Each entry's source graph is the one [`analysis_graphs`] reads from the
-/// project's snapshot, run through [`compile_prepared`], the same canonicalise,
-/// link, target-gate, type-check, decoder-direction-gate, lower and emit
-/// pipeline `ipe dev build` runs, under the manifest's settings for a native
-/// development build of the served host. A refusal from any stage, lowering and
-/// emit included, surfaces as the first diagnostic, so a caller comparing its
-/// code sees the stage that actually refused the program. No project is written
-/// and cargo never runs.
+/// project's snapshot. A program root runs through [`compile_prepared`], the
+/// same canonicalise, link, target-gate, type-check, decoder-direction-gate,
+/// lower and emit pipeline `ipe dev build` runs, under the manifest's settings
+/// for a native development build of the served host. A library's exposed
+/// module is no program and no build emits it: it runs through
+/// [`ipe_db::admit_entry`], every stage short of the entry rule and emit, as
+/// `ipe type-check` judges it. A refusal from any stage surfaces as the first
+/// diagnostic, so a caller comparing its code sees the stage that actually
+/// refused the program. No project is written and cargo never runs.
 ///
 /// # Errors
 /// [`CliError::Pipeline`] carrying the first compiler diagnostic; every
@@ -4653,6 +4657,15 @@ pub fn front_check(root: &ProjectRoot) -> Result<(), CliError> {
             whole: WholeProject::Programs,
         };
         for graph in analysis_graphs(&programs)? {
+            match graph.role {
+                ipe_db::EntryRole::ProgramRoot => {}
+                role @ ipe_db::EntryRole::Module => {
+                    graph.run_attributed(graph.entry_path(), |db, root, file| {
+                        ipe_db::admit_entry(db, root, file, role).map(|_| ())
+                    })?;
+                    continue;
+                }
+            }
             let config = ipe_db::BuildConfig::new(
                 &graph.db,
                 super::build_pipeline::served_dev_settings(root, &base),
@@ -4897,6 +4910,7 @@ pub fn graph_over(
         entry_module_path: entry.to_vec(),
         entry_path,
         looked_in: dir.looked_in(),
+        role: root.entry_role(dir, entry),
     })
 }
 
@@ -4915,18 +4929,28 @@ pub fn typecheck_stage_target(target: &AnalysisTarget<'_>) -> Result<(), CliErro
 
 /// Judge every entry `target` names through the build front end short of emit.
 ///
-/// Each graph runs [`lowering_check_query`], so a program this accepts has
-/// passed every settings-free stage `ipe dev build` runs: link, type-check,
-/// the decoder-direction gate and lowering. Libraries are judged the same way.
+/// Each graph runs [`ipe_db::admit_entry`] under its entry's role, so a
+/// program this accepts has passed every settings-free stage `ipe dev build`
+/// runs: link, type-check, the decoder-direction gate, lowering, and, for a
+/// program root, the entry rule emit refuses a program with no `main` by
+/// (`IPE-L0136`). Libraries are judged the same way, short of the entry rule.
 ///
 /// # Errors
 /// [`CliError::Pipeline`] carrying the first compiler diagnostic; every
 /// refusal of [`analysis_graphs`].
 pub fn lowering_check_target(target: &AnalysisTarget<'_>) -> Result<(), CliError> {
-    run_each_graph(target, lowering_check_query)
+    crate::threads::run_compile(|| {
+        for graph in analysis_graphs(target)? {
+            let role = graph.role;
+            graph.run_attributed(graph.entry_path(), |db, root, file| {
+                ipe_db::admit_entry(db, root, file, role).map(|_| ())
+            })?;
+        }
+        Ok(())
+    })?
 }
 
-/// A whole-graph admission query: [`typecheck_query`] or [`lowering_check_query`].
+/// A whole-graph stage query: [`typecheck_query`].
 type GraphQuery = fn(
     &ipe_db::IpeDatabase,
     ipe_db::SourceRoot,

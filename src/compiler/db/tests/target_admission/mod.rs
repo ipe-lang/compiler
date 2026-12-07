@@ -5,8 +5,6 @@
 //! so no query yields emitted Rust for a program its target refuses. Each
 //! refusal here has a control that drops the guarded element and is admitted.
 
-use std::collections::{BTreeMap, VecDeque};
-
 use ipe_backend_rust::{
     BuildIntent, CrateName, DbDriver, EmitHost, EmitSettings, FrameOriginEntries, MountBase,
     ServedInstall, ServerOrigins,
@@ -17,27 +15,39 @@ use ipe_intern::Symbol;
 use ipe_ir::Target;
 
 /// `Main` reaches the server-only `Crypto.sha1` kernel.
-const SHA1_MAIN: &str = "module Main exposing (answer)\n\n\
+const SHA1_MAIN: &str = "module Main exposing (answer, main)\n\n\
     import Ipe.Bytes as Bytes\n\
-    import Ipe.Crypto as Crypto\n\n\
+    import Ipe.Crypto as Crypto\n\
+    import Ipe.Task as Task\n\n\
     answer : String\n\
-    answer = Crypto.digestToHex (Crypto.sha1 (Bytes.fromString \"x\"))\n";
+    answer = Crypto.digestToHex (Crypto.sha1 (Bytes.fromString \"x\"))\n\n\
+    main : Task Error ()\n\
+    main =\n\
+    \x20   Task.map (\\_ -> ()) (Task.succeed answer)\n";
 
 /// `Main` reaches the `String.toUpperIn` kernel, outside the WASI floor.
-const UPPER_IN_MAIN: &str = "module Main exposing (answer)\n\n\
+const UPPER_IN_MAIN: &str = "module Main exposing (answer, main)\n\n\
     import Ipe.Locale as Locale\n\
-    import Ipe.String as String\n\n\
+    import Ipe.String as String\n\
+    import Ipe.Task as Task\n\n\
     answer : String\n\
     answer =\n\
     \x20   case Locale.fromTag \"tr\" of\n\
     \x20       Just tr -> String.toUpperIn tr \"istanbul\"\n\
-    \x20       Nothing -> String.toUpper \"istanbul\"\n";
+    \x20       Nothing -> String.toUpper \"istanbul\"\n\n\
+    main : Task Error ()\n\
+    main =\n\
+    \x20   Task.map (\\_ -> ()) (Task.succeed answer)\n";
 
 /// `Main` reaches only kernels every target admits.
-const PLAIN_MAIN: &str = "module Main exposing (answer)\n\n\
-    import Ipe.String as String\n\n\
+const PLAIN_MAIN: &str = "module Main exposing (answer, main)\n\n\
+    import Ipe.String as String\n\
+    import Ipe.Task as Task\n\n\
     answer : String\n\
-    answer = String.fromInt 41\n";
+    answer = String.fromInt 41\n\n\
+    main : Task Error ()\n\
+    main =\n\
+    \x20   Task.map (\\_ -> ()) (Task.succeed answer)\n";
 
 /// `Main`'s entry `main` imports `Helper` and reaches its `digest`, so the
 /// entry closure leaves `Main` on its way to the denied kernel.
@@ -73,10 +83,14 @@ const TYPE_ERROR_ONLY: &str = "module Main exposing (broken)\n\n\
     broken = \"not an int\"\n";
 
 /// `Main` reaches the development-only `Debug.log`.
-const DEBUG_MAIN: &str = "module Main exposing (answer)\n\n\
-    import Ipe.Debug as Debug\n\n\
+const DEBUG_MAIN: &str = "module Main exposing (answer, main)\n\n\
+    import Ipe.Debug as Debug\n\
+    import Ipe.Task as Task\n\n\
     answer : Int\n\
-    answer = Debug.log \"answer\" 41\n";
+    answer = Debug.log \"answer\" 41\n\n\
+    main : Task Error ()\n\
+    main =\n\
+    \x20   Task.map (\\_ -> ()) (Task.succeed answer)\n";
 
 fn file(db: &IpeDatabase, path: &[&str], text: &str) -> SourceFile {
     SourceFile::new(
@@ -88,39 +102,11 @@ fn file(db: &IpeDatabase, path: &[&str], text: &str) -> SourceFile {
 }
 
 /// A source root of the user `files` and the compiled-source stdlib closure
-/// they import, each stdlib file under the driver-vouched origin.
+/// they import.
 fn root_of(db: &IpeDatabase, files: &[(&str, SourceFile)]) -> SourceRoot {
-    let mut all: BTreeMap<Vec<String>, SourceFile> = BTreeMap::new();
-    let mut work: VecDeque<Vec<String>> = VecDeque::new();
-    for (name, sf) in files {
-        all.insert(vec![(*name).to_owned()], *sf);
-        work.extend(
-            ipe_db::extract_imports_from_source(sf.text(db))
-                .into_iter()
-                .filter(|imp| ipe_stdlib::is_compiled_source_segments(imp)),
-        );
-    }
-    while let Some(path) = work.pop_front() {
-        if all.contains_key(&path) {
-            continue;
-        }
-        let Some(source) = ipe_stdlib::compiled_std_source_segments(&path) else {
-            continue;
-        };
-        let sf = SourceFile::new(
-            db,
-            path.clone(),
-            source.to_owned(),
-            ModuleOrigin::EmbeddedStdlib,
-        );
-        all.insert(path, sf);
-        for imp in ipe_db::extract_imports_from_source(source) {
-            if ipe_stdlib::is_compiled_source_segments(&imp) && !all.contains_key(&imp) {
-                work.push_back(imp);
-            }
-        }
-    }
-    SourceRoot::new(db, all)
+    let paths: Vec<([&str; 1], SourceFile)> = files.iter().map(|(n, f)| ([*n], *f)).collect();
+    let files: Vec<(&[&str], SourceFile)> = paths.iter().map(|(p, f)| (p.as_slice(), *f)).collect();
+    super::std_root::root_with_std(db, &files)
 }
 
 /// A build config for `target` and `intent`, every other setting at its

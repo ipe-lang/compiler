@@ -101,6 +101,8 @@ const TEST_DATA_DIRS: &[&str] = &[
 const SHARED_MODULES: &[&str] = &[
     "src/compiler/backend/rust/tests/seal_e2e/mod.rs",
     "src/compiler/backend/rust/tests/support/cfg.rs",
+    "src/compiler/backend/rust/tests/support/entry.rs",
+    "src/compiler/db/tests/support/std_root.rs",
     "src/compiler/kernels/tests/veneer_helpers.rs",
     "src/ipe-cli/tests/parity_shards/mod.rs",
     "src/ipe-cli/tests/support/mod.rs",

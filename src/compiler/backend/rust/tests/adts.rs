@@ -44,8 +44,12 @@ use ipe_ir::{
     Module, OnFormKind, Pat, Program, TypeDef, Variant,
 };
 
-fn emit(interner: &Interner, prog: &Program) -> DResult<String> {
-    let emitted = RustBackend::new(interner).emit(prog)?;
+fn emit(interner: &mut Interner, prog: &Program) -> DResult<String> {
+    let emitted = {
+        let mut prog = prog.clone();
+        entry::give_main(&mut prog, interner)?;
+        RustBackend::new(interner).emit(&prog)
+    }?;
     emitted
         .files
         .get("src/main.rs")
@@ -423,7 +427,7 @@ fn tree_program(interner: &mut Interner) -> DResult<Program> {
 fn generic_enum_def_construction_and_pattern_emit() -> DResult<()> {
     let mut interner = Interner::new();
     let prog = maybe_program(&mut interner)?;
-    let out = emit(&interner, &prog)?;
+    let out = emit(&mut interner, &prog)?;
 
     // Generic enum definition, derived, with a payload tuple variant and a
     // nullary variant.
@@ -495,7 +499,7 @@ fn an_enum_parameter_no_field_uses_is_refused() -> DResult<()> {
         name,
         args: vec![IrType::Generic(param)],
     }];
-    let emitted = emit(&interner, &prog);
+    let emitted = emit(&mut interner, &prog);
     assert!(
         matches!(
             emitted,
@@ -628,7 +632,7 @@ fn concrete_multi_field_enum_emits() -> DResult<()> {
             uses_async_runtime: false,
         }],
     };
-    let out = emit(&interner, &prog)?;
+    let out = emit(&mut interner, &prog)?;
 
     // Tuple variants with concrete field types; non-generic → no generic clause.
     assert!(
@@ -660,7 +664,7 @@ fn concrete_multi_field_enum_emits() -> DResult<()> {
 fn recursive_enum_boxes_self_edges() -> DResult<()> {
     let mut interner = Interner::new();
     let prog = tree_program(&mut interner)?;
-    let out = emit(&interner, &prog)?;
+    let out = emit(&mut interner, &prog)?;
 
     // The self-recursive payload fields are boxed; the Int field is not.
     assert!(
@@ -720,7 +724,7 @@ fn build_and_assert(
     }
     let runtime = e2e_support::require_runtime().into_path_buf();
 
-    let emitted = RustBackend::new(interner).emit(prog)?;
+    let emitted = RustBackend::new(interner).emit(&entry::with_main(prog, interner))?;
 
     let run =
         seal_e2e::build_and_run_emitted(&emitted, &runtime, slot)?.map_err(seal_e2e::build_bug)?;
@@ -790,8 +794,8 @@ fn every_stringify_impl_has_its_retained_twin() -> DResult<()> {
     ));
     let mut tree_interner = Interner::new();
     let tree = tree_program(&mut tree_interner)?;
-    let out = emit(&interner, &prog)?;
-    let tree_out = emit(&tree_interner, &tree)?;
+    let out = emit(&mut interner, &prog)?;
+    let tree_out = emit(&mut tree_interner, &tree)?;
 
     for emitted in [&out, &tree_out] {
         let shown = impl_targets(emitted, "IpeStringify");
@@ -856,7 +860,7 @@ fn a_wide_tuple_field_measures_none() -> DResult<()> {
     module.records.push(IrType::Record(
         std::iter::once((keep_name, widest)).collect(),
     ));
-    let out = emit(&interner, &prog)?;
+    let out = emit(&mut interner, &prog)?;
     assert_eq!(
         impl_targets(&out, "IpeStringify"),
         impl_targets(&out, "RetainedBytes"),
@@ -874,3 +878,6 @@ fn a_wide_tuple_field_measures_none() -> DResult<()> {
     );
     Ok(())
 }
+
+#[path = "support/entry.rs"]
+mod entry;

@@ -375,6 +375,12 @@ const DEBUG_SITES: &[DebugSite] = &[
     },
     DebugSite {
         file: "rust/src/project.rs",
+        func: "program_entry",
+        count: 2,
+        why: DIAGNOSTIC,
+    },
+    DebugSite {
+        file: "rust/src/project.rs",
         func: "refuse_lexer_hazards",
         count: 1,
         why: DIAGNOSTIC,

@@ -560,7 +560,7 @@ fn a_manifest_command_outside_the_context_does_not_count() {
 #[allow(clippy::expect_used)] // the interner refusing a fixed name is a broken fixture
 fn the_watch_mode_terminal_build_needs_no_web_runtime() {
     let mut interner = Interner::new();
-    let main = interner.intern("Main").expect("intern Main");
+    let main = crate::entry::intern_main(&mut interner);
     let selected = hot_tui_case(main).features(&interner);
     let names: Vec<&str> = selected.iter().map(String::as_str).collect();
     let resolved = crate::resolve_features(&names, &crate::load_fixtures().table);
@@ -572,7 +572,10 @@ fn the_watch_mode_terminal_build_needs_no_web_runtime() {
     }
     let items = hot_tui_case(main)
         .backend(&interner)
-        .emitted_runtime_items(&hot_tui_case(main).program())
+        .emitted_runtime_items(&crate::entry::with_main(
+            &hot_tui_case(main).program(),
+            &interner,
+        ))
         .expect("a body-free hot tui program emits");
     assert!(items.is_empty(), "the hot tui emit records {items:?}");
 }

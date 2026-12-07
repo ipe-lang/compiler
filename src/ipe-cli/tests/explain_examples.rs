@@ -25,10 +25,12 @@
 //! A check or error block is the one module of a scratch project, judged
 //! in-process through the build front end (`ipe::front_check`: type-check,
 //! decoder gate, lowering, emit; no cargo). No import is ever injected; a
-//! block with no module header is only wrapped in `module Main exposing
-//! (..)`. A block with a header lies at the file its header names: `Main` is
-//! the project's entry, any other module its one exposed module. Every
-//! mismatch is reported at once.
+//! block with no module header is wrapped in `module Main exposing (..)`,
+//! and given a `main` when it defines none, since a program root must name
+//! its entry. A block with a header is judged as written, at the file its
+//! header names: `Main` is the project's entry, any other module a library's
+//! one exposed module (judged short of emit, as no build emits a library
+//! module). Every mismatch is reported at once.
 //!
 //! `explain_examples/known_rot.txt` lists the `page:line` blocks still
 //! failing: a listed block must still mismatch, so the ledger can only shrink.
@@ -64,17 +66,51 @@ struct Mismatch {
     detail: String,
 }
 
-/// The full program for a block body: as-is with a module header, else wrapped.
+/// The `main` a fragment writing none is judged with: the program root a
+/// fragment is wrapped into must name its entry (`IPE-L0136`). A unit `main`
+/// names no module, so the fragment's own imports stay its whole inventory.
+const FRAGMENT_MAIN: &str = "\nmain : ()\nmain =\n    ()\n";
+
+/// The full program for a block body: as-is with a module header, else
+/// wrapped, with [`FRAGMENT_MAIN`] placed after its imports when the
+/// fragment defines no top-level `main`.
 fn program_source(body: &str) -> String {
     let has_header = body
         .lines()
         .find(|l| !l.trim().is_empty())
         .is_some_and(|l| l.trim_start().starts_with("module "));
-    if has_header {
-        format!("{body}\n")
-    } else {
-        format!("module Main exposing (..)\n\n{body}\n")
+    let writes_main = body.lines().any(|l| {
+        l.strip_prefix("main")
+            .is_some_and(|rest| rest.trim_start().starts_with([':', '=']))
+    });
+    match (has_header, writes_main) {
+        (true, _) => format!("{body}\n"),
+        (false, true) => format!("module Main exposing (..)\n\n{body}\n"),
+        (false, false) => {
+            let (imports, rest) = split_imports(body);
+            format!("module Main exposing (..)\n\n{imports}{FRAGMENT_MAIN}\n{rest}\n")
+        }
     }
+}
+
+/// `body` split after its leading import section (imports, their indented
+/// continuation lines, blank lines and comments), so a declaration placed
+/// between the halves keeps the fragment's own end of file: a fragment that
+/// ends mid-definition still ends there.
+fn split_imports(body: &str) -> (&str, &str) {
+    let mut cut = 0;
+    let mut in_import = false;
+    for line in body.split_inclusive('\n') {
+        let starts_import = line.starts_with("import ");
+        let continues = in_import && line.starts_with([' ', '\t']);
+        let filler = line.trim().is_empty() || line.trim_start().starts_with("--");
+        if !(starts_import || continues || filler) {
+            break;
+        }
+        in_import = starts_import || continues || (in_import && filler);
+        cut += line.len();
+    }
+    body.split_at(cut)
 }
 
 /// The module a program's header names, when its first line is a header

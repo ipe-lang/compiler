@@ -100,8 +100,12 @@ fn program(name: Symbol, funcs: Vec<Func>, entry: Option<FuncId>) -> Program {
     }
 }
 
-fn emit(interner: &Interner, prog: &Program) -> DResult<String> {
-    let emitted = RustBackend::new(interner).emit(prog)?;
+fn emit(interner: &mut Interner, prog: &Program) -> DResult<String> {
+    let emitted = {
+        let mut prog = prog.clone();
+        entry::give_main(&mut prog, interner)?;
+        RustBackend::new(interner).emit(&prog)
+    }?;
     emitted
         .files
         .get("src/main.rs")
@@ -125,6 +129,7 @@ fn xy_record(x: Symbol, y: Symbol) -> IrType {
 /// that prints `getX { x = 7, y = 2 }`.
 fn getx_program(interner: &mut Interner) -> DResult<Program> {
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let x = interner.intern("x")?;
     let y = interner.intern("y")?;
     let par = interner.intern("p")?;
@@ -190,7 +195,7 @@ fn getx_program(interner: &mut Interner) -> DResult<Program> {
 fn record_pattern_emits_struct_pattern_with_shorthand_and_wildcard() -> DResult<()> {
     let mut interner = Interner::new();
     let prog = getx_program(&mut interner)?;
-    let out = emit(&interner, &prog)?;
+    let out = emit(&mut interner, &prog)?;
 
     // The record destructure renders as a Rust struct pattern: `x` punned to its
     // own name (shorthand), `y` wildcard-ignored, trailing `..`.
@@ -210,6 +215,7 @@ fn record_pattern_emits_struct_pattern_with_shorthand_and_wildcard() -> DResult<
 fn nested_tuple_in_record_field_renders_recursively() -> DResult<()> {
     let mut interner = Interner::new();
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let point = interner.intern("point")?;
     let tag = interner.intern("tag")?;
     let a = interner.intern("a")?;
@@ -243,7 +249,7 @@ fn nested_tuple_in_record_field_renders_recursively() -> DResult<()> {
         },
     };
     let prog = program(main_mod, vec![sx_fn], None);
-    let out = emit(&interner, &prog)?;
+    let out = emit(&mut interner, &prog)?;
 
     // The renderer recurses through the record field into the tuple sub-pattern;
     // `tag` is punned to shorthand. Rustfmt may split the struct pattern across
@@ -271,6 +277,7 @@ fn record_pattern_with_unknown_shape_fails_fast() -> DResult<()> {
     // not a silent mis-emit.
     let mut interner = Interner::new();
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let x = interner.intern("x")?;
     let func = interner.intern("f")?;
     let par = interner.intern("p")?;
@@ -292,7 +299,7 @@ fn record_pattern_with_unknown_shape_fails_fast() -> DResult<()> {
         },
     };
     let prog = program(main_mod, vec![f_fn], None);
-    let res = emit(&interner, &prog);
+    let res = emit(&mut interner, &prog);
     assert!(
         matches!(res, Err(Diagnostic::CompilerBug { .. })),
         "unsurfaced record-pattern shape must be a CompilerBug, got {res:?}"
@@ -313,7 +320,7 @@ fn end_to_end_builds_and_prints_seven() -> DResult<()> {
 
     let mut interner = Interner::new();
     let prog = getx_program(&mut interner)?;
-    let emitted = RustBackend::new(&interner).emit(&prog)?;
+    let emitted = RustBackend::new(&interner).emit(&entry::with_main(&prog, &interner))?;
 
     let run =
         seal_e2e::build_and_run_emitted(&emitted, &runtime, "ipe_backend_record_patterns_e2e")?
@@ -322,3 +329,6 @@ fn end_to_end_builds_and_prints_seven() -> DResult<()> {
     assert_eq!(run.stdout, "7\n", "record-pattern program prints 7");
     Ok(())
 }
+
+#[path = "support/entry.rs"]
+mod entry;

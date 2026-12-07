@@ -583,7 +583,7 @@ fn emitted_module_references(
         modules: vec![module_for_mask(main, mask)],
     };
     let emitted = RustBackend::new(interner)
-        .emit(&prog)
+        .emit(&entry::with_main(&prog, interner))
         .expect("emit must succeed for a body-free program");
     let mut refs = BTreeSet::new();
     for (path, text) in &emitted.files {
@@ -673,7 +673,7 @@ fn assert_mask_closed(fx: &SealFixtures, interner: &Interner, main: ipe_intern::
 fn each_flag_is_self_consistent() {
     let fx = load_fixtures();
     let mut interner = Interner::new();
-    let main = interner.intern("Main").expect("intern Main");
+    let main = entry::intern_main(&mut interner);
     assert_mask_closed(&fx, &interner, main, 0);
     for bit in 0..FLAG_COUNT {
         assert_mask_closed(&fx, &interner, main, 1u32 << bit);
@@ -691,7 +691,7 @@ fn each_flag_is_self_consistent() {
 #[test]
 fn feature_selection_is_monotone() {
     let mut interner = Interner::new();
-    let main = interner.intern("Main").expect("intern Main");
+    let main = entry::intern_main(&mut interner);
     let as_set = |mask: u32| -> BTreeSet<&'static str> {
         selected_features(&interner, main, mask)
             .into_iter()
@@ -733,7 +733,7 @@ fn feature_selection_is_monotone() {
 #[test]
 fn emitted_references_are_monotone() {
     let mut interner = Interner::new();
-    let main = interner.intern("Main").expect("intern Main");
+    let main = entry::intern_main(&mut interner);
     for a in sampled_masks(SAMPLE_MASKS) {
         for bit in 0..FLAG_COUNT {
             let b = 1u32 << bit;
@@ -771,7 +771,7 @@ fn emitted_references_are_monotone() {
 fn composed_full_universe_is_closed() {
     let fx = load_fixtures();
     let mut interner = Interner::new();
-    let main = interner.intern("Main").expect("intern Main");
+    let main = entry::intern_main(&mut interner);
     let all: u32 = (1u32 << FLAG_COUNT) - 1;
 
     // Compose per-flag features + references.
@@ -830,7 +830,7 @@ fn composed_full_universe_is_closed() {
 fn sampled_full_masks_are_closed() {
     let fx = load_fixtures();
     let mut interner = Interner::new();
-    let main = interner.intern("Main").expect("intern Main");
+    let main = entry::intern_main(&mut interner);
     let all: u32 = (1u32 << FLAG_COUNT) - 1;
 
     let mut masks: BTreeSet<u32> = sampled_masks(SAMPLE_MASKS).into_iter().collect();
@@ -857,7 +857,7 @@ fn prelude_reference_gap_fails_closed() {
     let gates = runtime_module_gates(&crate_root);
 
     let mut interner = Interner::new();
-    let main = interner.intern("Main").expect("intern Main");
+    let main = entry::intern_main(&mut interner);
     // A `uses_auth` program: its emitted prelude hard-references
     // `ipe_runtime::auth::…`, and `mod auth` is gated on `feature = "jwt"`.
     let prog = Program {
@@ -866,7 +866,9 @@ fn prelude_reference_gap_fails_closed() {
         modules: vec![module_for_mask(main, 1 << 7)],
     };
     let backend = RustBackend::new(&interner);
-    let emitted = backend.emit(&prog).expect("emit");
+    let emitted = backend
+        .emit(&entry::with_main(&prog, &interner))
+        .expect("emit");
 
     // The correct set covers the `auth` reference; the mutated set drops `jwt`
     // (auth's gating feature).
@@ -922,7 +924,7 @@ fn ssot_selects_a_meaningful_subset_of_the_universe() {
     let table = parse_feature_table(&cargo_toml);
 
     let mut interner = Interner::new();
-    let main = interner.intern("Main").expect("intern Main");
+    let main = entry::intern_main(&mut interner);
 
     let mut union: BTreeSet<String> = BTreeSet::new();
     // A representative slice of the sweep (full sweep is exercised by the
@@ -974,7 +976,7 @@ fn ssot_selects_a_meaningful_subset_of_the_universe() {
 #[test]
 fn uses_locale_selects_locale_feature() {
     let mut interner = Interner::new();
-    let main = interner.intern("Main").expect("intern Main");
+    let main = entry::intern_main(&mut interner);
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
@@ -1042,7 +1044,7 @@ fn uses_locale_selects_locale_feature() {
 #[test]
 fn uses_email_selects_email_feature() {
     let mut interner = Interner::new();
-    let main = interner.intern("Main").expect("intern Main");
+    let main = entry::intern_main(&mut interner);
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
@@ -1122,6 +1124,7 @@ fn email_parse_address_only_cargo_builds() -> DResult<()> {
 
     let mut interner = Interner::new();
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let main_sym = interner.intern("main")?;
     let s_sym = interner.intern("s")?;
 
@@ -1210,7 +1213,7 @@ fn email_parse_address_only_cargo_builds() -> DResult<()> {
         }],
     };
 
-    let emitted = RustBackend::new(&interner).emit(&prog)?;
+    let emitted = RustBackend::new(&interner).emit(&entry::with_main(&prog, &interner))?;
     let built = seal_e2e::build_emitted(&emitted, &runtime, "ipe_email_parse_only_e2e")?;
     assert!(
         built.is_ok(),
@@ -1242,6 +1245,7 @@ fn webview_vendored_cargo_builds() -> DResult<()> {
 
     let mut interner = Interner::new();
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let main_sym = interner.intern("main")?;
     let main_fn = Func {
         id: FuncId::from_raw(0),
@@ -1268,7 +1272,7 @@ fn webview_vendored_cargo_builds() -> DResult<()> {
         modules: vec![module],
     };
 
-    let emitted = RustBackend::new(&interner).emit(&prog)?;
+    let emitted = RustBackend::new(&interner).emit(&entry::with_main(&prog, &interner))?;
     match seal_e2e::build_emitted(&emitted, &runtime, "ipe_webview_vendored_e2e")? {
         Ok(_) => Ok(()),
         Err(e) if e.contains("pkg-config exited with status code 1") => {
@@ -1598,7 +1602,7 @@ fn time_program_cargo_toml(
         backend
     };
     backend
-        .emit(prog)
+        .emit(&entry::with_main(prog, interner))
         .expect("emit must succeed for a body-free program")
         .cargo_toml
 }
@@ -1615,7 +1619,7 @@ fn time_programs_emit_no_dead_feature_or_chrono_tz() {
     let dead = dead_features(&cargo_toml, &code);
     let table = parse_feature_table(&cargo_toml);
     let mut interner = Interner::new();
-    let main = interner.intern("Main").expect("intern Main");
+    let main = entry::intern_main(&mut interner);
     let native = (0..FLAG_COUNT).map(|bit| (Target::Native, 1u32 << bit));
     let cases = std::iter::once((Target::Native, 0))
         .chain(native)
@@ -1871,7 +1875,7 @@ fn links_web_runtime_is_the_widget_registration_target() {
     let fx = load_fixtures();
     let reexport = web_widget_assets_reexport(&e2e_support::require_runtime_crate());
     let mut interner = Interner::new();
-    let main = interner.intern("Main").expect("intern Main");
+    let main = entry::intern_main(&mut interner);
     let mut seen = BTreeSet::new();
     for mask in std::iter::once(0).chain((0..FLAG_COUNT).map(|bit| 1u32 << bit)) {
         let prog = Program {
@@ -1880,7 +1884,7 @@ fn links_web_runtime_is_the_widget_registration_target() {
             modules: vec![module_for_mask(main, mask)],
         };
         let emitted = RustBackend::new(&interner)
-            .emit(&prog)
+            .emit(&entry::with_main(&prog, &interner))
             .expect("emit must succeed for a body-free program");
         let selected = selected_features(&interner, main, mask);
         let env = native_env(&resolve_features(&selected, &fx.table));
@@ -2262,3 +2266,6 @@ fn with_row(
         .map(|&(name, old)| (name, if name == leaf { row } else { old }))
         .collect()
 }
+
+#[path = "support/entry.rs"]
+mod entry;

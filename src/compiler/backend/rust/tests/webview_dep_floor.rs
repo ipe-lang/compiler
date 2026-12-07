@@ -23,10 +23,11 @@ use ipe_ir::{Expr, Func, FuncId, IrType, ModPath, Module, Param, Program};
 /// backend forces the async spine for the webview event loop; a webview view is a
 /// render surface). The one built module carries the flags the lowerer would set
 /// for a `web desktop` entry.
+#[allow(clippy::expect_used)] // a fixed fixture cannot fail
 fn webview_program(interner: &mut Interner) -> Program {
     #[allow(clippy::expect_used)]
     let main = interner.intern("Main").expect("intern");
-    Program {
+    let mut program = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
         modules: vec![Module {
@@ -73,7 +74,9 @@ fn webview_program(interner: &mut Interner) -> Program {
             uses_ffi: false,
             uses_async_runtime: true,
         }],
-    }
+    };
+    entry::give_main(&mut program, interner).expect("a `Main` fixture takes a `main`");
+    program
 }
 
 /// The dependency-model native manifest — the DEFAULT `ipe dev build` shape: the app
@@ -183,8 +186,17 @@ fn with_http_method_param(mut program: Program, interner: &mut Interner) -> Prog
     let main = interner.intern("Main").expect("intern");
     let describe = interner.intern("describe").expect("intern");
     let method = interner.intern("method").expect("intern");
+    // After the fixture's `main`, so the entry keeps its own id.
+    let id = program
+        .modules
+        .iter()
+        .flat_map(|module| &module.funcs)
+        .map(|func| func.id.as_raw())
+        .max()
+        .map_or(Some(0), |max| max.checked_add(1))
+        .expect("a fixture leaves a free `FuncId`");
     let func = Func {
-        id: FuncId::from_raw(0),
+        id: FuncId::from_raw(id),
         name: describe,
         home: ModPath(vec![main]),
         type_params: vec![],
@@ -262,3 +274,6 @@ fn an_http_method_mention_pulls_no_http_client() {
         );
     }
 }
+
+#[path = "support/entry.rs"]
+mod entry;

@@ -82,8 +82,12 @@ fn program(name: Symbol, types: Vec<TypeDef>, funcs: Vec<Func>) -> Program {
     }
 }
 
-fn emit(interner: &Interner, program: &Program) -> DResult<String> {
-    let emitted = RustBackend::new(interner).emit(program)?;
+fn emit(interner: &mut Interner, program: &Program) -> DResult<String> {
+    let emitted = {
+        let mut prog = program.clone();
+        entry::give_main(&mut prog, interner)?;
+        RustBackend::new(interner).emit(&prog)
+    }?;
     emitted
         .files
         .get("src/main.rs")
@@ -101,6 +105,7 @@ fn emit(interner: &Interner, program: &Program) -> DResult<String> {
 fn reserved_names_are_mangled_in_emitted_output() -> DResult<()> {
     let mut interner = Interner::new();
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let kw_ty = interner.intern("Kw")?;
     // Lowercase Rust keywords used as a variant and a parameter name.
     let variant = interner.intern("type")?;
@@ -128,7 +133,7 @@ fn reserved_names_are_mangled_in_emitted_output() -> DResult<()> {
     };
 
     let prog = program(main_mod, vec![TypeDef::Enum(en)], vec![render_fn]);
-    let out = emit(&interner, &prog)?;
+    let out = emit(&mut interner, &prog)?;
 
     // Variant declared and matched under its mangled Rust name…
     assert!(out.contains("    type_,\n"), "variant not mangled:\n{out}");
@@ -178,6 +183,7 @@ fn deeply_nested_expr_fails_fast_not_stack_overflow() -> DResult<()> {
 fn deeply_nested_expr_fails_fast() -> DResult<()> {
     let mut interner = Interner::new();
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let func = interner.intern("deep")?;
 
     // 4096 left-nested additions: (((… + 1) + 1) + 1). The leaf sits far below
@@ -202,7 +208,7 @@ fn deeply_nested_expr_fails_fast() -> DResult<()> {
     };
 
     let prog = program(main_mod, vec![], vec![deep_fn]);
-    let res = emit(&interner, &prog);
+    let res = emit(&mut interner, &prog);
     assert!(res.is_err(), "deep nesting must error, got {res:?}");
     if let Err(err) = res {
         assert_eq!(err.code(), IPE_L0200, "wrong code for over-deep nesting");
@@ -237,6 +243,7 @@ fn nesting_at_the_bound_still_emits() -> DResult<()> {
 fn nesting_at_the_bound_emits() -> DResult<()> {
     let mut interner = Interner::new();
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let func = interner.intern("ok")?;
 
     let mut body = Expr::Int(0);
@@ -258,7 +265,10 @@ fn nesting_at_the_bound_emits() -> DResult<()> {
         body,
     };
     let prog = program(main_mod, vec![], vec![ok_fn]);
-    assert!(emit(&interner, &prog).is_ok(), "in-bound nesting must emit");
+    assert!(
+        emit(&mut interner, &prog).is_ok(),
+        "in-bound nesting must emit"
+    );
     Ok(())
 }
 
@@ -274,6 +284,7 @@ fn nested_lists(levels: u16, inner: IrType) -> IrType {
 fn emit_returning(ret: IrType) -> DResult<String> {
     let mut interner = Interner::new();
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let func = interner.intern("deepType")?;
     let deep_fn = Func {
         id: FuncId::from_raw(0),
@@ -285,7 +296,7 @@ fn emit_returning(ret: IrType) -> DResult<String> {
         ret,
         body: Expr::Int(0),
     };
-    emit(&interner, &program(main_mod, vec![], vec![deep_fn]))
+    emit(&mut interner, &program(main_mod, vec![], vec![deep_fn]))
 }
 
 /// The backstop refusal naming `Main.deepType`.
@@ -350,6 +361,7 @@ fn fn_once_chain_charges_one_arrow_unit_per_parameter() {
 fn empty_intended_symbol_is_rejected() -> DResult<()> {
     let mut interner = Interner::new();
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let func = interner.intern("f")?;
     // An interned *empty* identifier — a dangling/empty-intended symbol the
     // lowerer must never produce.
@@ -366,7 +378,7 @@ fn empty_intended_symbol_is_rejected() -> DResult<()> {
         body: Expr::Int(0),
     };
     let prog = program(main_mod, vec![], vec![f]);
-    let res = emit(&interner, &prog);
+    let res = emit(&mut interner, &prog);
     assert!(res.is_err(), "empty ident must error, got {res:?}");
     if let Err(err) = res {
         assert_eq!(err.code(), IPE_I0201, "wrong code for dangling symbol");
@@ -382,6 +394,7 @@ fn empty_intended_symbol_is_rejected() -> DResult<()> {
 fn cross_module_type_name_collision_is_rejected() -> DResult<()> {
     let mut interner = Interner::new();
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let other_mod = interner.intern("Other")?;
     // Same Ipê type name in both modules → the *same* interned Symbol.
     let msg = interner.intern("Msg")?;
@@ -493,7 +506,7 @@ fn cross_module_type_name_collision_is_rejected() -> DResult<()> {
         ],
     };
 
-    let res = RustBackend::new(&interner).emit(&prog);
+    let res = RustBackend::new(&interner).emit(&entry::with_main(&prog, &interner));
     assert!(res.is_err(), "type-name collision must error, got {res:?}");
     if let Err(err) = res {
         // Pre-Defect-2-fix: IPE-I0202 (CompilerBug). Post-fix: clean IPE-N0012
@@ -511,6 +524,7 @@ fn cross_module_type_name_collision_is_rejected() -> DResult<()> {
 fn let_if_and_extended_binops_emit_total_rust() -> DResult<()> {
     let mut interner = Interner::new();
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let f = interner.intern("f")?;
     let n = interner.intern("n")?;
     let x = interner.intern("x")?;
@@ -562,7 +576,7 @@ fn let_if_and_extended_binops_emit_total_rust() -> DResult<()> {
         body,
     };
 
-    let out = emit(&interner, &program(main_mod, vec![], vec![f_fn]))?;
+    let out = emit(&mut interner, &program(main_mod, vec![], vec![f_fn]))?;
     // Rustfmt reformats the emitted let/if block onto multiple lines; assert the
     // key semantic fragments rather than a single-line snapshot.
     // Int `*` emits via the wrapping helper; Float `/` stays infix.
@@ -587,6 +601,7 @@ fn let_if_and_extended_binops_emit_total_rust() -> DResult<()> {
 fn tuple_type_and_expr_emit_as_rust_tuples() -> DResult<()> {
     let mut interner = Interner::new();
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let f = interner.intern("pair")?;
     let n = interner.intern("n")?;
 
@@ -602,7 +617,7 @@ fn tuple_type_and_expr_emit_as_rust_tuples() -> DResult<()> {
         body: Expr::Tuple(vec![Expr::Var(n), Expr::Int(1)]),
     };
 
-    let out = emit(&interner, &program(main_mod, vec![], vec![f_fn]))?;
+    let out = emit(&mut interner, &program(main_mod, vec![], vec![f_fn]))?;
     assert!(
         out.contains("-> (i64, i64)"),
         "tuple return type did not emit:\n{out}"
@@ -620,6 +635,7 @@ fn tuple_type_and_expr_emit_as_rust_tuples() -> DResult<()> {
 fn malformed_char_literal_fails_closed_not_invalid_rust() -> DResult<()> {
     let mut interner = Interner::new();
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let f = interner.intern("bad")?;
 
     let f_fn = Func {
@@ -635,7 +651,7 @@ fn malformed_char_literal_fails_closed_not_invalid_rust() -> DResult<()> {
         body: Expr::Char("ab".to_owned()),
     };
 
-    let res = emit(&interner, &program(main_mod, vec![], vec![f_fn]));
+    let res = emit(&mut interner, &program(main_mod, vec![], vec![f_fn]));
     assert!(
         res.is_err(),
         "a malformed char literal must fail closed, got {res:?}"
@@ -657,6 +673,7 @@ fn malformed_char_literal_fails_closed_not_invalid_rust() -> DResult<()> {
 fn malformed_char_pattern_fails_closed_not_invalid_rust() -> DResult<()> {
     let mut interner = Interner::new();
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let tag_sym = interner.intern("Tag")?;
     let a_sym = interner.intern("A")?;
     let b_sym = interner.intern("B")?;
@@ -721,7 +738,7 @@ fn malformed_char_pattern_fails_closed_not_invalid_rust() -> DResult<()> {
     };
 
     let res = emit(
-        &interner,
+        &mut interner,
         &program(main_mod, vec![TypeDef::Enum(def)], vec![f_fn]),
     );
     assert!(
@@ -743,6 +760,7 @@ fn malformed_char_pattern_fails_closed_not_invalid_rust() -> DResult<()> {
 fn valid_char_pattern_emits_char_literal() -> DResult<()> {
     let mut interner = Interner::new();
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let tag_sym = interner.intern("Tag")?;
     let a_sym = interner.intern("A")?;
     let b_sym = interner.intern("B")?;
@@ -805,7 +823,7 @@ fn valid_char_pattern_emits_char_literal() -> DResult<()> {
     };
 
     let src = emit(
-        &interner,
+        &mut interner,
         &program(main_mod, vec![TypeDef::Enum(def)], vec![f_fn]),
     )?;
     assert!(
@@ -821,6 +839,7 @@ fn valid_char_pattern_emits_char_literal() -> DResult<()> {
 fn ffi_callee_illegal_ident_fails_closed() -> DResult<()> {
     let mut interner = Interner::new();
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let f_sym = interner.intern("f")?;
     // A shell-injection-shaped string that is not a valid Rust identifier.
     let bad_ident = interner.intern("; std::process::exit(1)")?;
@@ -844,7 +863,7 @@ fn ffi_callee_illegal_ident_fails_closed() -> DResult<()> {
         },
     };
 
-    let res = emit(&interner, &program(main_mod, vec![], vec![f_fn]));
+    let res = emit(&mut interner, &program(main_mod, vec![], vec![f_fn]));
     assert!(
         res.is_err(),
         "an illegal FFI callee ident must fail closed, got {res:?}"
@@ -864,6 +883,7 @@ fn ffi_callee_illegal_ident_fails_closed() -> DResult<()> {
 fn ffi_callee_valid_ident_emits_crate_ffi_path() -> DResult<()> {
     let mut interner = Interner::new();
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let f_sym = interner.intern("f")?;
     let good_ident = interner.intern("semver_parse")?;
 
@@ -886,7 +906,7 @@ fn ffi_callee_valid_ident_emits_crate_ffi_path() -> DResult<()> {
         },
     };
 
-    let src = emit(&interner, &program(main_mod, vec![], vec![f_fn]))?;
+    let src = emit(&mut interner, &program(main_mod, vec![], vec![f_fn]))?;
     assert!(
         src.contains("crate::ffi::semver_parse"),
         "valid FFI callee must emit `crate::ffi::semver_parse`; got:\n{src}"
@@ -908,6 +928,7 @@ fn ffi_callee_valid_ident_emits_crate_ffi_path() -> DResult<()> {
 fn glued_ffi_wrapper_with_illegal_ident_fails_closed() -> DResult<()> {
     let mut interner = Interner::new();
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let func_name = interner.intern("call_bad_ffi")?;
     // An ident that starts with a digit is never a legal Rust identifier.
     let bad_ident_str = "2bad";
@@ -950,7 +971,9 @@ fn glued_ffi_wrapper_with_illegal_ident_fails_closed() -> DResult<()> {
     };
 
     let prog = program(main_mod, vec![], vec![f_fn]);
-    let res = RustBackend::new(&interner).with_ffi(Some(ffi)).emit(&prog);
+    let res = RustBackend::new(&interner)
+        .with_ffi(Some(ffi))
+        .emit(&entry::with_main(&prog, &interner));
 
     assert!(
         res.is_err(),
@@ -976,6 +999,7 @@ fn glued_ffi_wrapper_with_illegal_ident_fails_closed() -> DResult<()> {
 fn tuple_arm_wider_than_column_table_fails_closed() -> DResult<()> {
     let mut interner = Interner::new();
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let func = interner.intern("bad")?;
     let narrow0 = interner.intern("narrow0")?;
     let narrow1 = interner.intern("narrow1")?;
@@ -1007,7 +1031,7 @@ fn tuple_arm_wider_than_column_table_fails_closed() -> DResult<()> {
         body: Expr::Match(Match::new_flat(scrutinee, arms)?),
     };
 
-    let res = emit(&interner, &program(main_mod, vec![], vec![f_fn]));
+    let res = emit(&mut interner, &program(main_mod, vec![], vec![f_fn]));
     assert!(
         res.is_err(),
         "a wider-than-scrutinee arm must fail closed, got {res:?}"
@@ -1030,6 +1054,7 @@ fn tuple_arm_wider_than_column_table_fails_closed() -> DResult<()> {
 fn colliding_value_fold_disambiguates_and_emits() -> DResult<()> {
     let mut interner = Interner::new();
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let camel = interner.intern("firstName")?;
     let snake = interner.intern("first_name")?;
 
@@ -1044,7 +1069,7 @@ fn colliding_value_fold_disambiguates_and_emits() -> DResult<()> {
         body: Expr::Int(0),
     };
     let prog = program(main_mod, vec![], vec![mk(0, camel), mk(1, snake)]);
-    let src = emit(&interner, &prog)?;
+    let src = emit(&mut interner, &prog)?;
     // Both functions are present under distinct names: the base name and its
     // deterministic `_2` disambiguation.
     assert!(
@@ -1064,6 +1089,7 @@ fn colliding_value_fold_disambiguates_and_emits() -> DResult<()> {
 #[allow(clippy::too_many_lines)] // two full body-free Module literals inline
 fn colliding_type_fold_disambiguates_and_emits() -> DResult<()> {
     let mut interner = Interner::new();
+    let main_mod = entry::intern_main(&mut interner);
     let std_palette = interner.intern("StdPalette")?;
     let std_mod = interner.intern("Std")?;
     let color = interner.intern("Color")?;
@@ -1130,10 +1156,17 @@ fn colliding_type_fold_disambiguates_and_emits() -> DResult<()> {
     let prog = Program {
         imports_unsafe_submodule: false,
         imported_web_capabilities: std::collections::BTreeSet::new(),
-        modules: vec![module(std_palette, color), module(std_mod, palette_color)],
+        modules: vec![
+            module(std_palette, color),
+            module(std_mod, palette_color),
+            Module {
+                types: vec![],
+                ..module(main_mod, unit)
+            },
+        ],
     };
     // Previously rejected with IPE-N0048; the injective fold now emits both.
-    let emitted = RustBackend::new(&interner).emit(&prog)?;
+    let emitted = RustBackend::new(&interner).emit(&entry::with_main(&prog, &interner))?;
     let all: String = emitted.files.values().cloned().collect();
     assert!(
         all.contains("enum StdPaletteColor ") && all.contains("enum StdPaletteColor2 "),
@@ -1189,6 +1222,7 @@ fn fn_text<'s>(src: &'s str, marker: &str) -> &'s str {
 fn owned_move_list_case_copies_no_binder() -> DResult<()> {
     let mut interner = Interner::new();
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let func = interner.intern("shape")?;
     let xs = interner.intern("xs")?;
     let x = interner.intern("x")?;
@@ -1215,7 +1249,7 @@ fn owned_move_list_case_copies_no_binder() -> DResult<()> {
     ];
     let task = IrType::Task(Box::new(IrType::Int));
     let f = list_case_fn(func, xs, task, arms)?;
-    let src = emit(&interner, &program(main_mod, vec![], vec![f]))?;
+    let src = emit(&mut interner, &program(main_mod, vec![], vec![f]))?;
     assert!(
         src.contains("ipe_runtime::list::ipe_list_view_owned::<_, 3>("),
         "an owned list case matches through the owned view, got:\n{src}"
@@ -1240,6 +1274,7 @@ fn owned_move_list_case_copies_no_binder() -> DResult<()> {
 fn mixed_slice_ownership_fails_closed() -> DResult<()> {
     let mut interner = Interner::new();
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let func = interner.intern("mixed")?;
     let xs = interner.intern("xs")?;
     let x = interner.intern("x")?;
@@ -1260,7 +1295,7 @@ fn mixed_slice_ownership_fails_closed() -> DResult<()> {
         Arm::new(Pat::Wildcard, Expr::Int(2)),
     ];
     let f = list_case_fn(func, xs, IrType::Task(Box::new(IrType::Int)), arms)?;
-    let res = emit(&interner, &program(main_mod, vec![], vec![f]));
+    let res = emit(&mut interner, &program(main_mod, vec![], vec![f]));
     assert!(
         matches!(res, Err(Diagnostic::CompilerBug { .. })),
         "mixed slice ownership must fail closed, got {res:?}"
@@ -1274,6 +1309,7 @@ fn mixed_slice_ownership_fails_closed() -> DResult<()> {
 fn owned_view_scrutinee_reuse_fails_closed() -> DResult<()> {
     let mut interner = Interner::new();
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let func = interner.intern("reuse")?;
     let xs = interner.intern("xs")?;
     let x = interner.intern("x")?;
@@ -1290,7 +1326,7 @@ fn owned_view_scrutinee_reuse_fails_closed() -> DResult<()> {
         Arm::new(Pat::Wildcard, Expr::Int(0)),
     ];
     let f = list_case_fn(func, xs, IrType::Task(Box::new(IrType::Int)), arms)?;
-    let res = emit(&interner, &program(main_mod, vec![], vec![f]));
+    let res = emit(&mut interner, &program(main_mod, vec![], vec![f]));
     assert!(
         matches!(res, Err(Diagnostic::CompilerBug { .. })),
         "an owned view whose scrutinee an arm rereads must fail closed, got {res:?}"
@@ -1305,6 +1341,7 @@ fn owned_view_scrutinee_reuse_fails_closed() -> DResult<()> {
 fn binder_free_owned_list_case_borrows_the_scrutinee() -> DResult<()> {
     let mut interner = Interner::new();
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let func = interner.intern("probe")?;
     let xs = interner.intern("xs")?;
     let own = SliceOwnership::OwnedMove;
@@ -1317,7 +1354,7 @@ fn binder_free_owned_list_case_borrows_the_scrutinee() -> DResult<()> {
         Arm::new(Pat::Wildcard, Expr::Int(2)),
     ];
     let f = list_case_fn(func, xs, IrType::Task(Box::new(IrType::Int)), arms)?;
-    let src = emit(&interner, &program(main_mod, vec![], vec![f]))?;
+    let src = emit(&mut interner, &program(main_mod, vec![], vec![f]))?;
     assert!(
         src.contains("match (xs).as_slice() {"),
         "a binder-free list case matches the borrowed slice, got:\n{src}"
@@ -1339,6 +1376,7 @@ fn binder_free_owned_list_case_borrows_the_scrutinee() -> DResult<()> {
 fn borrow_clone_list_case_keeps_slice_emission() -> DResult<()> {
     let mut interner = Interner::new();
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let func = interner.intern("heads")?;
     let xs = interner.intern("xs")?;
     let x = interner.intern("x")?;
@@ -1352,7 +1390,7 @@ fn borrow_clone_list_case_keeps_slice_emission() -> DResult<()> {
         ),
     ];
     let f = list_case_fn(func, xs, IrType::Str, arms)?;
-    let src = emit(&interner, &program(main_mod, vec![], vec![f]))?;
+    let src = emit(&mut interner, &program(main_mod, vec![], vec![f]))?;
     let body = fn_text(&src, "match (xs).as_slice()");
     assert!(
         body.contains("match (xs).as_slice() {"),
@@ -1391,6 +1429,7 @@ fn is_elem_clone_refusal(res: &DResult<String>) -> bool {
 fn borrow_clone_binder_over_nonclone_elem_fails_closed() -> DResult<()> {
     let mut interner = Interner::new();
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let func = interner.intern("heads")?;
     let xs = interner.intern("xs")?;
     let x = interner.intern("x")?;
@@ -1409,7 +1448,7 @@ fn borrow_clone_binder_over_nonclone_elem_fails_closed() -> DResult<()> {
     ];
     for arms in [elem_binder, whole_binder] {
         let f = list_case_fn(func, xs, task_int(), arms)?;
-        let res = emit(&interner, &program(main_mod, vec![], vec![f]));
+        let res = emit(&mut interner, &program(main_mod, vec![], vec![f]));
         assert!(
             is_elem_clone_refusal(&res),
             "a copy-out over a non-`Clone` element must fail closed, got {res:?}"
@@ -1425,6 +1464,7 @@ fn borrow_clone_binder_over_nonclone_elem_fails_closed() -> DResult<()> {
 fn list_index_clone_proves_its_element_clone() -> DResult<()> {
     let mut interner = Interner::new();
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let func = interner.intern("pick")?;
     let xs = interner.intern("xs")?;
     let rust = interner.intern("Rust")?;
@@ -1453,14 +1493,14 @@ fn list_index_clone_proves_its_element_clone() -> DResult<()> {
         },
     };
     for elem in [task_int(), handle] {
-        let res = emit(&interner, &program(main_mod, vec![], vec![pick(elem)]));
+        let res = emit(&mut interner, &program(main_mod, vec![], vec![pick(elem)]));
         assert!(
             is_elem_clone_refusal(&res),
             "an index clone over a non-`Clone` element must fail closed, got {res:?}"
         );
     }
     let src = emit(
-        &interner,
+        &mut interner,
         &program(main_mod, vec![], vec![pick(IrType::Int)]),
     )?;
     assert!(
@@ -1531,8 +1571,8 @@ fn a_forged_borrowed_param_is_refused_at_emit() -> DResult<()> {
         serde_json::from_value(json).map_err(|e| bug(e.to_string()))?
     };
     let (accepted, refused) = {
-        let interner = shared.lock().map_err(|e| bug(e.to_string()))?;
-        (emit(&interner, &honest), emit(&interner, &forged))
+        let mut interner = shared.lock().map_err(|e| bug(e.to_string()))?;
+        (emit(&mut interner, &honest), emit(&mut interner, &forged))
     };
     accepted?;
     assert!(
@@ -1547,3 +1587,6 @@ fn a_forged_borrowed_param_is_refused_at_emit() -> DResult<()> {
     );
     Ok(())
 }
+
+#[path = "support/entry.rs"]
+mod entry;

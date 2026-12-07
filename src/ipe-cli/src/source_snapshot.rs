@@ -517,7 +517,7 @@ impl std::fmt::Debug for TestView {
 }
 
 /// Whether `module` is the path of the project's test entry, `tests/Main.ipe`.
-fn is_test_entry_module(module: &[String]) -> bool {
+pub fn is_test_entry_module(module: &[String]) -> bool {
     matches!(module, [only] if only == TEST_ENTRY_MODULE)
 }
 

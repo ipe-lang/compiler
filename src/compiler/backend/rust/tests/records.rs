@@ -94,8 +94,12 @@ fn program(name: Symbol, funcs: Vec<Func>, entry: Option<FuncId>) -> Program {
     }
 }
 
-fn emit(interner: &Interner, prog: &Program) -> DResult<String> {
-    let emitted = RustBackend::new(interner).emit(prog)?;
+fn emit(interner: &mut Interner, prog: &Program) -> DResult<String> {
+    let emitted = {
+        let mut prog = prog.clone();
+        entry::give_main(&mut prog, interner)?;
+        RustBackend::new(interner).emit(&prog)
+    }?;
     emitted
         .files
         .get("src/main.rs")
@@ -118,6 +122,7 @@ fn xy_record(x: Symbol, y: Symbol) -> IrType {
 /// sharing the `{ x, y }` shape, plus `main` chaining them. Returns the program.
 fn record_trio(interner: &mut Interner) -> DResult<Program> {
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let x = interner.intern("x")?;
     let y = interner.intern("y")?;
     let arg = interner.intern("a")?;
@@ -220,7 +225,7 @@ fn record_trio(interner: &mut Interner) -> DResult<Program> {
 fn synthesises_struct_literal_access_and_update() -> DResult<()> {
     let mut interner = Interner::new();
     let prog = record_trio(&mut interner)?;
-    let out = emit(&interner, &prog)?;
+    let out = emit(&mut interner, &prog)?;
 
     // One struct definition, derived + field-typed.
     assert!(
@@ -278,7 +283,7 @@ fn synthesises_struct_literal_access_and_update() -> DResult<()> {
 fn deduplicates_identical_shapes() -> DResult<()> {
     let mut interner = Interner::new();
     let prog = record_trio(&mut interner)?;
-    let out = emit(&interner, &prog)?;
+    let out = emit(&mut interner, &prog)?;
     // The `{ x, y }` shape appears in three signatures; exactly one struct.
     let defs = out.matches("pub struct RecXY {").count();
     assert_eq!(defs, 1, "shape must be deduplicated to one struct:\n{out}");
@@ -289,6 +294,7 @@ fn deduplicates_identical_shapes() -> DResult<()> {
 fn synthesises_nested_record_structs() -> DResult<()> {
     let mut interner = Interner::new();
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let x = interner.intern("x")?;
     let y = interner.intern("y")?;
     let inner = interner.intern("inner")?;
@@ -317,7 +323,7 @@ fn synthesises_nested_record_structs() -> DResult<()> {
         },
     };
     let prog = program(main_mod, vec![f_fn], None);
-    let out = emit(&interner, &prog)?;
+    let out = emit(&mut interner, &prog)?;
 
     // Both the outer and inner record shapes synthesise a struct.
     assert!(
@@ -343,6 +349,7 @@ fn literal_with_unknown_shape_fails_fast() -> DResult<()> {
     // internal invariant violation — a `CompilerBug`, not a silent mis-emit.
     let mut interner = Interner::new();
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let x = interner.intern("x")?;
     let func = interner.intern("f")?;
 
@@ -364,7 +371,7 @@ fn literal_with_unknown_shape_fails_fast() -> DResult<()> {
         },
     };
     let prog = program(main_mod, vec![f_fn], None);
-    let res = emit(&interner, &prog);
+    let res = emit(&mut interner, &prog);
     assert!(
         matches!(res, Err(Diagnostic::CompilerBug { .. })),
         "uncollected literal shape must be a CompilerBug, got {res:?}"
@@ -380,6 +387,7 @@ fn distinct_shapes_sharing_a_field_set_emit_two_structs() -> DResult<()> {
     // matching struct by their solved shape (no internal error, no `E0308`).
     let mut interner = Interner::new();
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let x = interner.intern("x")?;
     let fsym = interner.intern("f")?;
     let gsym = interner.intern("g")?;
@@ -422,7 +430,7 @@ fn distinct_shapes_sharing_a_field_set_emit_two_structs() -> DResult<()> {
         },
     };
     let prog = program(main_mod, vec![f_fn, g_fn], None);
-    let out = emit(&interner, &prog)?;
+    let out = emit(&mut interner, &prog)?;
 
     // Two distinct structs are synthesised for the shared `{ x }` field set.
     let struct_defs = out.matches("pub struct RecX").count();
@@ -464,6 +472,7 @@ fn end_to_end_distinct_shapes_cargo_check() -> DResult<()> {
 
     let mut interner = Interner::new();
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let x = interner.intern("x")?;
     let fsym = interner.intern("f")?;
     let gsym = interner.intern("g")?;
@@ -542,7 +551,7 @@ fn end_to_end_distinct_shapes_cargo_check() -> DResult<()> {
         vec![f_fn, g_fn, main_fn],
         Some(FuncId::from_raw(2)),
     );
-    let emitted = RustBackend::new(&interner).emit(&prog)?;
+    let emitted = RustBackend::new(&interner).emit(&entry::with_main(&prog, &interner))?;
 
     let runtime = e2e_support::require_runtime().into_path_buf();
     let built = seal_e2e::build_emitted(&emitted, &runtime, "ipe_backend_distinct_shapes_e2e")?;
@@ -567,7 +576,7 @@ fn end_to_end_builds_and_prints_five() -> DResult<()> {
 
     let mut interner = Interner::new();
     let prog = record_trio(&mut interner)?;
-    let emitted = RustBackend::new(&interner).emit(&prog)?;
+    let emitted = RustBackend::new(&interner).emit(&entry::with_main(&prog, &interner))?;
 
     let run = seal_e2e::build_and_run_emitted(&emitted, &runtime, "ipe_backend_records_e2e")?
         .map_err(seal_e2e::build_bug)?;
@@ -575,3 +584,6 @@ fn end_to_end_builds_and_prints_five() -> DResult<()> {
     assert_eq!(run.stdout, "5\n", "record program prints 5");
     Ok(())
 }
+
+#[path = "support/entry.rs"]
+mod entry;

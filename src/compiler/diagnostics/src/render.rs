@@ -1277,6 +1277,9 @@ fn lower_prose(msg: &LowerError) -> String {
                  This `main` is {type_phrase}."
             )
         }
+        LowerError::MissingEntryMain => {
+            "This program has no `main`, so there is nothing for it to run.".to_string()
+        }
         LowerError::UndeterminableReturnAny => {
             "This signature's return `any` can't be worked out — nothing pins it to a \
              concrete type."
@@ -2797,6 +2800,10 @@ fn lower_label(msg: &LowerError) -> String {
                 MainRetName::Phrase(p) => (*p).to_string(),
             };
             format!("this `main` is {type_phrase}, not a `Task Error ()`")
+        }
+        LowerError::MissingEntryMain => {
+            "the program's entry module defines no `main`, the `Task Error ()` a program runs"
+                .to_string()
         }
         LowerError::UndeterminableReturnAny => {
             "a wildcard `any` in the return type is pinned by no body — a caller could \

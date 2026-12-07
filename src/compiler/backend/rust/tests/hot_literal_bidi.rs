@@ -112,9 +112,10 @@ const fn cmd_none() -> Expr {
 
 /// Emit `prog` under the hot-appearance flag and return its `src/main.rs` text.
 fn emit_hot(interner: &Interner, prog: &Program) -> DResult<String> {
+    let prog = entry::with_main(prog, interner);
     let emitted = RustBackend::new(interner)
         .with_hot_appearance(true)
-        .emit(prog)?;
+        .emit(&prog)?;
     emitted
         .files
         .get("src/main.rs")
@@ -137,6 +138,7 @@ fn name_record(name_sym: Symbol) -> IrType {
 /// of this return shape, not only one literally named `init`.
 fn init_hot_program(interner: &mut Interner) -> DResult<Program> {
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let name_sym = interner.intern("name")?;
     let init_name = interner.intern("mkInit")?;
     let rec = name_record(name_sym);
@@ -191,6 +193,7 @@ fn init_datum_escapes_bidi_override() -> DResult<()> {
 /// on any function of this return shape, keyed off the last parameter.
 fn update_hot_program(interner: &mut Interner) -> DResult<Program> {
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let name_sym = interner.intern("name")?;
     let model_sym = interner.intern("model")?;
     let update_name = interner.intern("upd")?;
@@ -324,7 +327,7 @@ fn end_to_end_hot_init_renders_bidi_string() -> DResult<()> {
     let prog = tea_program(main_mod, vec![init_fn, main_fn], Some(FuncId::from_raw(1)));
     let emitted = RustBackend::new(&interner)
         .with_hot_appearance(true)
-        .emit(&prog)?;
+        .emit(&entry::with_main(&prog, &interner))?;
 
     let run =
         seal_e2e::build_and_run_emitted(&emitted, &runtime, "ipe_backend_hot_literal_bidi_e2e")?
@@ -353,6 +356,7 @@ fn reshaped(mut prog: Program, shape: Shape) -> Program {
 /// arm fires a literal `Cmd.perform t f`: the Cmd-wiring shape.
 fn wiring_hot_program(interner: &mut Interner) -> DResult<Program> {
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let name_sym = interner.intern("name")?;
     let [model, task, to_msg] = [
         interner.intern("model")?,
@@ -390,6 +394,7 @@ fn wiring_hot_program(interner: &mut Interner) -> DResult<Program> {
 /// tick-source shape.
 fn subs_hot_program(interner: &mut Interner) -> DResult<Program> {
     let main_mod = interner.intern("Main")?;
+    interner.intern("main")?;
     let name_sym = interner.intern("name")?;
     let model = interner.intern("model")?;
     let msg = interner.intern("Msg")?;
@@ -434,7 +439,7 @@ fn subs_hot_program(interner: &mut Interner) -> DResult<Program> {
 
 /// Each logic hot-swap shape with the one runtime item its rewrite names.
 fn logic_cases(interner: &mut Interner) -> DResult<Vec<(Program, RuntimeItem)>> {
-    Ok(vec![
+    let cases = vec![
         (init_hot_program(interner)?, RuntimeItem::ApplyInitHot),
         (
             update_hot_program(interner)?,
@@ -442,7 +447,14 @@ fn logic_cases(interner: &mut Interner) -> DResult<Vec<(Program, RuntimeItem)>> 
         ),
         (wiring_hot_program(interner)?, RuntimeItem::FireCmdWiring),
         (subs_hot_program(interner)?, RuntimeItem::SubEveryHot),
-    ])
+    ];
+    cases
+        .into_iter()
+        .map(|(mut program, item)| {
+            entry::give_main(&mut program, interner)?;
+            Ok((program, item))
+        })
+        .collect()
 }
 
 /// The hot logic readers are compiled only into a served web runtime, so a
@@ -486,3 +498,6 @@ fn a_tui_hot_build_names_no_web_logic_reader() -> DResult<()> {
     }
     Ok(())
 }
+
+#[path = "support/entry.rs"]
+mod entry;

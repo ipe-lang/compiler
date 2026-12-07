@@ -17,6 +17,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use ipe_db::{BuildConfig, IpeDatabase, ModuleOrigin, SourceFile, SourceRoot};
 
+#[path = "support/std_root.rs"]
+mod std_root;
+
 /// A shared, poison-safe log of executed-query debug keys.
 #[derive(Clone, Default)]
 struct EventLog(Arc<Mutex<Vec<String>>>);
@@ -66,20 +69,16 @@ fn file(db: &IpeDatabase, path: &[&str], text: &str) -> SourceFile {
     )
 }
 
+/// The root over `files` and the stdlib they import: an emitted program names
+/// a `main`, a `Task` the compiled-source `Ipe.Task` builds.
 fn root_of(db: &IpeDatabase, files: &[(&[&str], SourceFile)]) -> SourceRoot {
-    SourceRoot::new(
-        db,
-        files
-            .iter()
-            .map(|(path, f)| (path.iter().map(|s| (*s).to_owned()).collect(), *f))
-            .collect(),
-    )
+    std_root::root_with_std(db, files)
 }
 
 // A genuine two-module program (two distinct homes -> the real split path).
 const LIB: &str = "module Lib exposing (helper)\n\nhelper : Int\nhelper = 41\n";
 const LIB_BODY_EDIT: &str = "module Lib exposing (helper)\n\nhelper : Int\nhelper = 40\n";
-const MAIN: &str = "module Main exposing (answer)\n\nimport Lib exposing (helper)\n\nanswer : Int\nanswer = helper + 1\n";
+const MAIN: &str = "module Main exposing (answer, main)\n\nimport Lib exposing (helper)\nimport Ipe.Task as Task\n\nanswer : Int\nanswer = helper + 1\n\nmain : Task Error ()\nmain =\n    Task.map (\\_ -> ()) (Task.succeed answer)\n";
 
 #[test]
 #[allow(clippy::expect_used)]

@@ -2377,6 +2377,11 @@ pub enum LowerError {
     /// site, which needs a `Task`, so a non-`Task` `main` would otherwise ship a
     /// crate that cannot build. [IPE-L0136]
     NonEntryMain { found: MainRetName },
+    /// The program has no `main` at all: the demanded `Main` module defines
+    /// none, so the emitted `fn main` would call an entry the crate does not
+    /// define. Fails closed at `ipe` time, before any Rust is built.
+    /// [IPE-L0136]
+    MissingEntryMain,
     /// A wildcard `any` in the RETURN type of a signature contributes a generic
     /// that no parameter type carries and the body does not pin to a concrete
     /// type. A wildcard `any` promises exactly one concrete type per position,
@@ -3631,7 +3636,7 @@ const fn lower_code(msg: &LowerError) -> Code {
         LowerError::UiWidgetInNonWebShape { .. } => IPE_L0147,
         LowerError::LawlessEffectDiscard => IPE_L0141,
         LowerError::RoutedAppMissingPageField { .. } => IPE_L0124,
-        LowerError::NonEntryMain { .. } => IPE_L0136,
+        LowerError::NonEntryMain { .. } | LowerError::MissingEntryMain => IPE_L0136,
         LowerError::UndeterminableReturnAny => IPE_L0142,
         LowerError::WildcardAnyFieldTypeMismatch { .. } => IPE_L0143,
         LowerError::WildcardAnyArgNotRecord { .. } => IPE_L0144,
@@ -4297,6 +4302,7 @@ fn lower_help(msg: &LowerError) -> Vec<HelpLine> {
             routed_app_missing_page_field_help(*route_count)
         }
         LowerError::NonEntryMain { .. } => non_entry_main_help(),
+        LowerError::MissingEntryMain => missing_entry_main_help(),
         LowerError::UndeterminableReturnAny => undeterminable_return_any_help(),
         LowerError::WildcardAnyFieldTypeMismatch {
             field, required, ..
@@ -4629,6 +4635,21 @@ fn non_entry_main_help() -> Vec<HelpLine> {
              `Web.tea { … }`, `Tui.tea { … }`, or `Cli.tea { … }`, each \
              of which is itself a `Task Error ()`. To turn a plain value into an effect, \
              do something with it: `main = Io.println (String.fromInt 42)`."
+                .into(),
+        ),
+        HelpLine::SeeExplain("main"),
+    ]
+}
+
+/// The help lines for [`LowerError::MissingEntryMain`], factored out so
+/// [`lower_help`] stays a thin per-variant dispatcher.
+fn missing_entry_main_help() -> Vec<HelpLine> {
+    vec![
+        HelpLine::Note(
+            "a program runs its entry module's `main`, and this one defines none. \
+             Add one — `main = Io.println \"hello\"` prints a line, `main = someTask` runs \
+             any task you built. `ipe type-check` refuses it as the build does; only a \
+             module no program enters at, like a library's, needs no `main`."
                 .into(),
         ),
         HelpLine::SeeExplain("main"),

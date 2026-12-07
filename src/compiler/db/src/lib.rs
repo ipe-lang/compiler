@@ -1812,6 +1812,54 @@ pub fn lower_package_api(db: &dyn Db, root: SourceRoot, entry: SourceFile) -> Lo
     lower_rooted(db, root, entry, ipe_lower::Roots::WholeApi)
 }
 
+/// What an analysed entry module is to the build.
+///
+/// The caller that knows the project's manifest names it: a program root is a
+/// module the build emits a `fn main` for, so it must name its `main`; any
+/// other module is judged on its own and needs none.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EntryRole {
+    /// A program the build emits: one of the manifest's programs, or the
+    /// project's test program `tests/Main.ipe`.
+    ProgramRoot,
+    /// A module judged on its own: a library's exposed module, or a module file
+    /// no build enters at.
+    Module,
+}
+
+/// Admit `entry` through the build front end short of emit, as `role` demands.
+///
+/// Every stage of [`lower_program`]; then, for a [`EntryRole::ProgramRoot`],
+/// the entry rule emit refuses a program root by
+/// ([`ipe_ir::ProgramEntry::of_root`]), so a program root with no `main` is
+/// refused here with the `IPE-L0136` the build gives, blamed on the entry
+/// module.
+///
+/// # Errors
+/// The first refusal of [`lower_program`]; for a program root, the
+/// [`ipe_ir::ProgramEntry::of_root`] refusal.
+pub fn admit_entry(
+    db: &dyn Db,
+    root: SourceRoot,
+    entry: SourceFile,
+    role: EntryRole,
+) -> LowerResult {
+    let program = lower_program(db, root, entry).clone()?;
+    match role {
+        EntryRole::ProgramRoot => {
+            if let Err(diag) = ipe_ir::ProgramEntry::of_root(&program) {
+                let home = linked_program(db, root, entry)
+                    .as_ref()
+                    .map(|linked| linked.module.name.clone())
+                    .unwrap_or_default();
+                return Err(PipelineError::Lower(diag, home));
+            }
+        }
+        EntryRole::Module => {}
+    }
+    Ok(program)
+}
+
 /// The body of [`lower_program`] and [`lower_package_api`], lowered from `roots`.
 fn lower_rooted(
     db: &dyn Db,

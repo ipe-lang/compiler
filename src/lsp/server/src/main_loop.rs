@@ -71,6 +71,9 @@ struct Overlay {
 /// One adopted project layout: its module set and both path-module maps.
 struct Layout {
     entry_module: Vec<String>,
+    /// What the entry is to the project's builds; a fallback layout, which no
+    /// load resolved, judges its buffer as a module.
+    entry_role: ipe_db::EntryRole,
     /// The loaded modules (disk truth; overlays shadow it).
     disk: BTreeMap<Vec<String>, LoadedFile>,
     /// The module of each anchor's normalized path: the only files this
@@ -128,6 +131,7 @@ impl Layout {
         Self::index(
             project.files,
             project.entry_module,
+            project.entry_role,
             &project.anchors,
             LintSource::Project(project.lint_config_dir),
             loaded_from,
@@ -138,6 +142,7 @@ impl Layout {
     fn index(
         files: BTreeMap<Vec<String>, LoadedFile>,
         entry_module: Vec<String>,
+        entry_role: ipe_db::EntryRole,
         anchors: &Anchors,
         lint_source: LintSource,
         loaded_from: &Path,
@@ -164,6 +169,7 @@ impl Layout {
             .collect();
         Self {
             entry_module,
+            entry_role,
             disk: files,
             module_of_path,
             path_of_module,
@@ -299,6 +305,13 @@ impl State {
         self.served
             .layout()
             .map_or(none, |layout| layout.entry_module.as_slice())
+    }
+
+    /// What the served layout's entry is to the project's builds; a module when none is served.
+    fn entry_role(&self) -> ipe_db::EntryRole {
+        self.served
+            .layout()
+            .map_or(ipe_db::EntryRole::Module, |layout| layout.entry_role)
     }
 
     /// The module a normalized path maps to in the served layout.
@@ -1198,6 +1211,7 @@ fn single_file_layout(path: &Path, text: String) -> Layout {
     Layout::index(
         files,
         module,
+        ipe_db::EntryRole::Module,
         &Anchors::EveryUserModule,
         LintSource::Unresolved,
         path,
@@ -1352,6 +1366,7 @@ fn recompute(state: &mut State, diag_tx: &Sender<DiagnosticsBatch>) {
     let db = state.db.db().clone();
     let encoding = state.encoding;
     let entry_module = state.entry_module().to_vec();
+    let entry_role = state.entry_role();
     // Only an anchor is published on and linted: a context module is checked
     // in another universe, so a finding in it is re-attributed to the entry
     // as the program's own, never published on the context file.
@@ -1387,9 +1402,12 @@ fn recompute(state: &mut State, diag_tx: &Sender<DiagnosticsBatch>) {
                     demand_stage(
                         db,
                         root,
-                        entry_file,
+                        DemandEntry {
+                            file: entry_file,
+                            role: entry_role,
+                            module: &entry_module,
+                        },
                         &uri_of,
-                        &entry_module,
                         encoding,
                         &lint,
                     )
@@ -1504,6 +1522,17 @@ struct Demanded {
     resolutions: BTreeMap<Vec<String>, ipe_lint::Resolution>,
 }
 
+/// The entry a demand stage judges the project from.
+#[derive(Clone, Copy)]
+struct DemandEntry<'a> {
+    /// The entry module's input.
+    file: ipe_db::SourceFile,
+    /// What the entry is to the project's builds.
+    role: ipe_db::EntryRole,
+    /// The entry module's path segments.
+    module: &'a [String],
+}
+
 /// Worker stage that demands the database and maps its diagnostics to URIs.
 ///
 /// It consumes `db` and drops it before returning, so no clone outlives the
@@ -1513,15 +1542,14 @@ struct Demanded {
 fn demand_stage(
     db: ipe_db::IpeDatabase,
     root: ipe_db::SourceRoot,
-    entry_file: ipe_db::SourceFile,
+    entry: DemandEntry<'_>,
     uri_of: &BTreeMap<Vec<String>, Url>,
-    entry_module: &[String],
     encoding: PositionEncoding,
     lint: &LintPass,
 ) -> Demanded {
-    let collected = diagnostics::collect(&db, root, entry_file);
+    let collected = diagnostics::collect(&db, root, entry.file, entry.role);
     let files = root.files(&db);
-    let entry_uri = uri_of.get(entry_module).cloned();
+    let entry_uri = uri_of.get(entry.module).cloned();
     let mut per_uri: BTreeMap<Url, Vec<lsp_types::Diagnostic>> = uri_of
         .values()
         .map(|uri| (uri.clone(), Vec::new()))
@@ -1570,7 +1598,7 @@ fn demand_stage(
     let resolutions = if user_texts.is_empty() {
         BTreeMap::new()
     } else {
-        diagnostics::lint_resolutions(&db, root, entry_file, &user_texts)
+        diagnostics::lint_resolutions(&db, root, entry.file, &user_texts)
     };
     drop(db);
     Demanded {
@@ -2170,6 +2198,7 @@ mod tests {
             Ok(LoadedProject {
                 files,
                 entry_module: vec!["Main".to_owned()],
+                entry_role: ipe_db::EntryRole::Module,
                 anchors: Anchors::EveryUserModule,
                 lint_config_dir: self.root.clone(),
             })
@@ -2403,6 +2432,7 @@ mod tests {
             Ok(LoadedProject {
                 files,
                 entry_module: vec!["Main".to_owned()],
+                entry_role: ipe_db::EntryRole::Module,
                 anchors: Anchors::EveryUserModule,
                 lint_config_dir: ipe_lint::lint_config_dir(open_file),
             })
@@ -2581,6 +2611,7 @@ mod tests {
             Ok(LoadedProject {
                 files,
                 entry_module: vec!["Main".to_owned()],
+                entry_role: ipe_db::EntryRole::Module,
                 anchors: Anchors::EveryUserModule,
                 lint_config_dir: ipe_lint::lint_config_dir(open_file),
             })
@@ -2704,6 +2735,7 @@ mod tests {
             Ok(LoadedProject {
                 files,
                 entry_module: vec!["Main".to_owned()],
+                entry_role: ipe_db::EntryRole::Module,
                 anchors: Anchors::EveryUserModule,
                 lint_config_dir: ipe_lint::lint_config_dir(open_file),
             })
@@ -2941,6 +2973,7 @@ mod tests {
             Ok(LoadedProject {
                 files,
                 entry_module: vec!["Main".to_owned()],
+                entry_role: ipe_db::EntryRole::Module,
                 anchors: Anchors::EveryUserModule,
                 lint_config_dir: ipe_lint::lint_config_dir(open_file),
             })
@@ -3386,6 +3419,7 @@ mod tests {
         let project = LoadedProject {
             files,
             entry_module: vec!["Main".to_owned()],
+            entry_role: ipe_db::EntryRole::Module,
             anchors: Anchors::EveryUserModule,
             lint_config_dir: ipe_lint::lint_config_dir(&main_path),
         };
@@ -3815,9 +3849,12 @@ mod tests {
         let demanded = super::demand_stage(
             state.db.db().clone(),
             root,
-            entry_file,
+            super::DemandEntry {
+                file: entry_file,
+                role: state.entry_role(),
+                module: &entry_module,
+            },
             &uri_of,
-            &entry_module,
             state.encoding,
             lint,
         );
@@ -3971,6 +4008,7 @@ mod tests {
             Ok(LoadedProject {
                 files,
                 entry_module: main,
+                entry_role: ipe_db::EntryRole::Module,
                 anchors: Anchors::Only(anchors),
                 lint_config_dir: PathBuf::from("/lsp-two-universes-lint"),
             })

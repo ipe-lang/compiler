@@ -57,9 +57,9 @@
 //!   doc pages serve, from `{-| … -}` and `-- |` doc comments alike: an ` ```ipe `
 //!   fence or an indented block must type-check, an ` ```ipe ipe:error <CODE> `
 //!   fence must be refused with `CODE`. A block that carries `-->` result
-//!   annotations is also compiled and run (when `IPE_E2E=1` is set) and the
-//!   printed output is asserted against the annotation. Exits non-zero when the
-//!   run disagrees with the `doc_examples_rot.txt` ledger.
+//!   annotations is also built and run to a clean exit (when `IPE_E2E=1` is
+//!   set); its `-->` claims are not yet compared. Exits non-zero when the run
+//!   disagrees with the `doc_examples_rot.txt` ledger.
 //!
 //! The machine-readable [`docs.json`](DocsJson) is the source of truth — one
 //! record per exposed module, with the module's doc-comment and its exposed
@@ -116,6 +116,7 @@ use std::sync::OnceLock;
 
 use ipe_diagnostics::TyDoc;
 use ipe_docs::{CommandInfo, Index, html};
+use ipe_env::doc_example_shard::{self as example_shard, Shard as ExampleShard};
 use ipe_intern::Interner;
 use ipe_types::{Ty, VarNamer, ty_to_doc};
 
@@ -218,7 +219,7 @@ pub enum DocMode {
     },
     /// Type-check every fenced ` ```ipe ` block in every `{-| … -}` doc-string
     /// across the standard library. When `IPE_E2E=1` is set, blocks with `-->`
-    /// result annotations are also compiled, run, and their output asserted.
+    /// result annotations are also built and run to a clean exit.
     /// Exits non-zero when any block fails its expectation.
     CheckExamples,
     /// Look up any entity by key via the `ipe_docs` index.
@@ -4537,6 +4538,30 @@ fn coverage_report(gaps: &[Undocumented], exposed: usize) -> crate::style::Termi
 /// `Module:line` key per line; the ledger only shrinks.
 const DOC_EXAMPLES_ROT: &str = include_str!("doc_examples_rot.txt");
 
+/// The stdlib doc-comment blocks that meet their compile verdict but whose
+/// runnable program is known not to build and exit cleanly, one `Module:line`
+/// key per line; the ledger only shrinks. Judged only when the run tier runs.
+const DOC_EXAMPLES_RUN_ROT: &str = include_str!("doc_examples_run_rot.txt");
+
+/// Which tier of the doc-example gate judged a block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExampleTier {
+    /// The block was compiled against its verdict.
+    Compile,
+    /// The block's runnable program was built and run (`IPE_E2E=1`).
+    Run,
+}
+
+impl ExampleTier {
+    /// The ledger file this tier's known failures live in.
+    const fn ledger_file(self) -> &'static str {
+        match self {
+            Self::Compile => "doc_examples_rot.txt",
+            Self::Run => "doc_examples_run_rot.txt",
+        }
+    }
+}
+
 /// What a compiled doc-comment block asks of the type-checker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ExampleExpect {
@@ -4560,6 +4585,21 @@ enum ExampleVerdict {
     },
     /// The block can meet no verdict as written; the text says why.
     Mismatch(String),
+}
+
+impl ExampleVerdict {
+    /// Whether the run tier builds and runs the block: an accepted block
+    /// with `-->` claims.
+    const fn is_runnable(&self) -> bool {
+        matches!(
+            self,
+            Self::Compile {
+                expect: ExampleExpect::Accepted,
+                expected_results,
+                ..
+            } if !expected_results.is_empty()
+        )
+    }
 }
 
 /// One code block a stdlib doc page serves, awaiting its verdict.
@@ -4954,7 +4994,16 @@ fn import_alias(import: &str) -> Option<&str> {
 ///   the binding, so the type-checker infers its type without a `main`.
 ///
 /// No module is imported twice: a duplicate import is itself a type error.
-fn synthesize_module(body: &str, source_module: &str, module_imports: &[String]) -> String {
+///
+/// With [`ExampleEntry::Runnable`] the module also gets the `main` a build
+/// needs (see [`push_example_main`]); with [`ExampleEntry::None`] it has none,
+/// as `ipe type-check` needs none.
+fn synthesize_module(
+    body: &str,
+    source_module: &str,
+    module_imports: &[String],
+    entry: ExampleEntry,
+) -> String {
     if body.trim_start().starts_with("module ") {
         return body.to_owned();
     }
@@ -5034,6 +5083,9 @@ fn synthesize_module(body: &str, source_module: &str, module_imports: &[String])
             imported.push(module_for_prefix);
         }
     }
+    if entry == ExampleEntry::Runnable && !imported.contains(&"Ipe.Task") {
+        out.push_str("import Ipe.Task as Task\n");
+    }
 
     let mut check_idx = 0usize;
     for chunk in &chunks {
@@ -5060,25 +5112,70 @@ fn synthesize_module(body: &str, source_module: &str, module_imports: &[String])
             }
         }
     }
+    if entry == ExampleEntry::Runnable {
+        push_example_main(&mut out, &chunks, check_idx);
+    }
     out
 }
 
-/// Run the example project `root` and assert its output matches the `-->`
-/// annotated results (one per line, in order).
+/// Whether a synthesized example module carries a program entry.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ExampleEntry {
+    /// No `main`: the module is only type-checked.
+    None,
+    /// A `main` that evaluates every `docCheckN`, so a build emits each one.
+    Runnable,
+}
+
+/// Append the `main` of a runnable example: a `Task Error ()` that evaluates
+/// `docCheck1` … `docCheck{checks}` in order, so the emitted program holds
+/// every checked expression. An example that writes its own `main` keeps it.
+///
+/// The `Task` alias is the one the module's imports already give `Ipe.Task`.
+fn push_example_main(out: &mut String, chunks: &[ExampleChunk<'_>], checks: usize) {
+    let writes_main = chunks.iter().any(|c| {
+        c.kind == ChunkKind::Decl
+            && c.lines.first().is_some_and(|l| {
+                l.strip_prefix("main")
+                    .is_some_and(|rest| rest.starts_with([' ', ':', '=']))
+            })
+    });
+    if writes_main {
+        return;
+    }
+    let task = out
+        .lines()
+        .find(|l| import_line_module(l) == Some("Ipe.Task"))
+        .map_or("Ipe.Task", |l| import_alias(l).unwrap_or("Ipe.Task"))
+        .to_owned();
+    out.push_str("\nmain : Task Error ()\nmain =\n");
+    if checks == 0 {
+        let _ = writeln!(out, "    {task}.succeed ()");
+        return;
+    }
+    let _ = writeln!(out, "    {task}.succeed docCheck1");
+    for idx in 2..=checks {
+        let _ = writeln!(
+            out,
+            "        |> {task}.andThen (\\_ -> {task}.succeed docCheck{idx})"
+        );
+    }
+    let _ = writeln!(out, "        |> {task}.map (\\_ -> ())");
+}
+
+/// Build and run the runnable example project `root` to a clean exit.
 ///
 /// Runs the current binary as `ipe dev run <root>` from the project's own
-/// directory, held to
-/// [`crate::remote_ingest::SELF_RUN_LIMITS`], and compares stdout against the
-/// expected output. Returns `Err(description)` on a mismatch or
-/// subprocess failure; `Ok(())` when the output matches.
-fn run_example_and_check(
-    root: &crate::project_root::ProjectRoot,
-    label: &str,
-    expected: &[String],
-) -> Result<(), String> {
+/// directory, held to [`crate::remote_ingest::SELF_RUN_LIMITS`]. `None` when
+/// the program builds and exits zero; otherwise the text naming why. The
+/// `-->` result claims are not compared here: a claim's right-hand side is
+/// not yet a parsed value.
+fn run_example(root: &crate::project_root::ProjectRoot, label: &str) -> Option<String> {
     // Locate this binary (we re-invoke ourselves as `ipe dev run`).
-    let ipe_bin = std::env::current_exe()
-        .map_err(|e| format!("{label}: could not locate ipe binary: {e}"))?;
+    let ipe_bin = match std::env::current_exe() {
+        Ok(bin) => bin,
+        Err(e) => return Some(format!("{label}: could not locate ipe binary: {e}")),
+    };
 
     let mut cmd = crate::coverage::probe::dev_run_project(&ipe_bin, root);
     // Forward the warm shared target into the `ipe dev run` child's CARGO_TARGET_DIR.
@@ -5094,56 +5191,46 @@ fn run_example_and_check(
     // An unset shared target leaves the child's environment as inherited, so an
     // ambient `CARGO_TARGET_DIR` reaches it unchanged; a blank or relative one
     // is refused rather than read as "no shared target".
-    let shared = ipe_env::oracle_target::from_env()
-        .map_err(|e| format!("{label}: {}: {e}", ipe_env::oracle_target::SHARED_VAR))?;
-    if let Some(target) = shared {
-        cmd.env("CARGO_TARGET_DIR", target.into_path_buf());
-    }
-    let out = crate::remote_ingest::run_local(
-        cmd,
-        crate::remote_ingest::SELF_RUN_LIMITS,
-        crate::remote_ingest::LocalSource::SelfRun,
-    )
-    .map_err(|e| format!("{label}: ipe dev run failed: {e}"))?;
-
-    if !out.status.success() {
-        let stderr = out.stderr.to_terminal();
-        return Err(format!(
-            "{label}: ipe dev run exited non-zero\n       {stderr}"
-        ));
-    }
-
-    let actual = String::from_utf8_lossy(&out.stdout);
-    let actual_lines: Vec<&str> = actual.lines().filter(|l| !l.trim().is_empty()).collect();
-
-    if actual_lines.len() != expected.len() {
-        return Err(format!(
-            "{label}: expected {} output line(s) but got {}\n       expected: {:?}\n       actual:   {:?}",
-            expected.len(),
-            actual_lines.len(),
-            expected,
-            actual_lines,
-        ));
-    }
-
-    for (i, (exp, got)) in expected.iter().zip(actual_lines.iter()).enumerate() {
-        if exp.trim() != got.trim() {
-            return Err(format!(
-                "{label}: result line {} mismatch\n       expected: {exp}\n       actual:   {got}",
-                i + 1
+    match ipe_env::oracle_target::from_env() {
+        Ok(Some(target)) => {
+            cmd.env("CARGO_TARGET_DIR", target.into_path_buf());
+        }
+        Ok(None) => {}
+        Err(e) => {
+            return Some(format!(
+                "{label}: {}: {e}",
+                ipe_env::oracle_target::SHARED_VAR
             ));
         }
     }
-
-    Ok(())
+    match crate::remote_ingest::run_local(
+        cmd,
+        crate::remote_ingest::SELF_RUN_LIMITS,
+        crate::remote_ingest::LocalSource::SelfRun,
+    ) {
+        Ok(out) if out.status.success() => None,
+        Ok(out) => Some(format!(
+            "{label}: ipe dev run exited non-zero\n       {}",
+            out.stderr.to_terminal()
+        )),
+        Err(e) => Some(format!("{label}: ipe dev run failed: {e}")),
+    }
 }
 
 /// The outcome of judging every stdlib doc-comment block.
 struct ExampleRun {
     /// Blocks judged.
     total: usize,
-    /// `(key, why)` for each block that missed its verdict.
+    /// The key of every block another slice of the gate judges: a ledger
+    /// line naming one is that slice's to reconcile.
+    elsewhere: BTreeSet<String>,
+    /// Whether the run tier ran (`IPE_E2E=1`).
+    ran: bool,
+    /// `(key, why)` for each block that missed its compile verdict.
     failures: Vec<(String, String)>,
+    /// `(key, why)` for each block whose runnable program did not build and
+    /// exit cleanly.
+    run_failures: Vec<(String, String)>,
 }
 
 /// Every stdlib module's dotted name and source, each module once.
@@ -5159,7 +5246,8 @@ fn stdlib_example_sources() -> BTreeMap<&'static str, &'static str> {
         .collect()
 }
 
-/// The mismatch text for one compiled block, or `None` when it meets `expect`.
+/// The tier and mismatch text for one compiled block, or `None` when it meets
+/// `expect` (and, when `run` is set, its runnable program exits cleanly).
 fn judge_example_compile(
     module_name: &str,
     src: &str,
@@ -5167,8 +5255,14 @@ fn judge_example_compile(
     expect: ExampleExpect,
     body: &str,
     expected_results: &[String],
-) -> Result<Option<String>, CliError> {
-    let module_src = synthesize_module(body, module_name, &extract_module_imports(src));
+    run: bool,
+) -> Result<Option<(ExampleTier, String)>, CliError> {
+    let module_src = synthesize_module(
+        body,
+        module_name,
+        &extract_module_imports(src),
+        ExampleEntry::None,
+    );
     // The example is the `Main` module of its own scratch project, so no file
     // outside it is a module of the check; removed on drop.
     let scratch = crate::project_root::ProjectRoot::scratch(&module_src)?;
@@ -5179,43 +5273,65 @@ fn judge_example_compile(
         });
     Ok(match (expect, outcome) {
         (ExampleExpect::Accepted, Ok(())) => {
-            // Tier 2: with `IPE_E2E=1`, run an annotated example and assert
-            // its printed output.
-            if !expected_results.is_empty() && ipe_env::var_os("IPE_E2E").is_some_and(|v| v == "1")
-            {
-                run_example_and_check(scratch.root(), key, expected_results).err()
+            // Tier 2: with `IPE_E2E=1`, an annotated example is built with
+            // the `main` a program needs and run to a clean exit, so a block
+            // `ipe` accepts that `cargo` cannot build is red.
+            if run && !expected_results.is_empty() {
+                let runnable = synthesize_module(
+                    body,
+                    module_name,
+                    &extract_module_imports(src),
+                    ExampleEntry::Runnable,
+                );
+                let project = crate::project_root::ProjectRoot::scratch(&runnable)?;
+                run_example(project.root(), key).map(|why| (ExampleTier::Run, why))
             } else {
                 None
             }
         }
-        (ExampleExpect::Accepted, Err(err)) => Some(format!("does not type-check\n     {err}")),
-        (ExampleExpect::Refused(want), Ok(())) => Some(format!(
-            "expected a refusal with {}; the example type-checks",
-            want.as_str()
+        (ExampleExpect::Accepted, Err(err)) => Some((
+            ExampleTier::Compile,
+            format!("does not type-check\n     {err}"),
+        )),
+        (ExampleExpect::Refused(want), Ok(())) => Some((
+            ExampleTier::Compile,
+            format!(
+                "expected a refusal with {}; the example type-checks",
+                want.as_str()
+            ),
         )),
         (ExampleExpect::Refused(want), Err(CliError::Pipeline { diag, .. }))
             if diag.code() == want =>
         {
             None
         }
-        (ExampleExpect::Refused(want), Err(err)) => Some(format!(
-            "expected a refusal with {}; got\n     {err}",
-            want.as_str()
+        (ExampleExpect::Refused(want), Err(err)) => Some((
+            ExampleTier::Compile,
+            format!("expected a refusal with {}; got\n     {err}", want.as_str()),
         )),
     })
 }
 
-/// Judge every code block every stdlib doc page serves.
-fn run_stdlib_examples() -> Result<ExampleRun, CliError> {
+/// Judge every code block of `shard` every stdlib doc page serves; with
+/// `IPE_E2E=1` the run tier runs too.
+fn run_stdlib_examples(shard: ExampleShard) -> Result<ExampleRun, CliError> {
     let mut run = ExampleRun {
         total: 0,
+        elsewhere: BTreeSet::new(),
+        ran: ipe_env::var_os("IPE_E2E").is_some_and(|v| v == "1"),
         failures: Vec::new(),
+        run_failures: Vec::new(),
     };
+    let mut deal = ExampleDeal::default();
     for (module_name, src) in stdlib_example_sources() {
         for example in doc_examples(module_name, src) {
+            if !shard.owns(deal.ordinal(&example.verdict)) {
+                run.elsewhere.insert(example.key);
+                continue;
+            }
             run.total += 1;
             let miss = match &example.verdict {
-                ExampleVerdict::Mismatch(why) => Some(why.clone()),
+                ExampleVerdict::Mismatch(why) => Some((ExampleTier::Compile, why.clone())),
                 ExampleVerdict::Compile {
                     expect,
                     body,
@@ -5227,10 +5343,12 @@ fn run_stdlib_examples() -> Result<ExampleRun, CliError> {
                     *expect,
                     body,
                     expected_results,
+                    run.ran,
                 )?,
             };
             match miss {
-                Some(why) => run.failures.push((example.key, why)),
+                Some((ExampleTier::Compile, why)) => run.failures.push((example.key, why)),
+                Some((ExampleTier::Run, why)) => run.run_failures.push((example.key, why)),
                 None => crate::screen::chatter(
                     crate::screen::Stream::Stderr,
                     crate::screen::Tone::Success,
@@ -5242,6 +5360,31 @@ fn run_stdlib_examples() -> Result<ExampleRun, CliError> {
     Ok(run)
 }
 
+/// Deals blocks to slices round-robin, the runnable blocks (the costly ones)
+/// and the rest each counted on their own, so every slice gets an even share
+/// of the run tier.
+#[derive(Default)]
+struct ExampleDeal {
+    /// Runnable blocks dealt so far.
+    runnable: usize,
+    /// Other blocks dealt so far.
+    other: usize,
+}
+
+impl ExampleDeal {
+    /// The ordinal of the next block with `verdict` within its class.
+    const fn ordinal(&mut self, verdict: &ExampleVerdict) -> usize {
+        let seen = if verdict.is_runnable() {
+            &mut self.runnable
+        } else {
+            &mut self.other
+        };
+        let ordinal = *seen;
+        *seen = seen.saturating_add(1);
+        ordinal
+    }
+}
+
 /// The ledger's `Module:line` keys, comments and blank lines dropped.
 fn rot_ledger(text: &str) -> BTreeSet<&str> {
     text.lines()
@@ -5250,9 +5393,13 @@ fn rot_ledger(text: &str) -> BTreeSet<&str> {
         .collect()
 }
 
-/// Every reason `failures` is red against `ledger`: a failure the ledger does
-/// not list, and a listed key that no longer fails.
-fn reconcile_rot(failures: &[(String, String)], ledger: &BTreeSet<&str>) -> Vec<String> {
+/// Every reason `failures` is red against `ledger`, the ledger of `tier`: a
+/// failure the ledger does not list, and a listed key that no longer fails.
+fn reconcile_rot(
+    failures: &[(String, String)],
+    ledger: &BTreeSet<&str>,
+    tier: ExampleTier,
+) -> Vec<String> {
     let failing: BTreeSet<&str> = failures.iter().map(|(key, _)| key.as_str()).collect();
     failures
         .iter()
@@ -5262,9 +5409,38 @@ fn reconcile_rot(failures: &[(String, String)], ledger: &BTreeSet<&str>) -> Vec<
             ledger
                 .iter()
                 .filter(|key| !failing.contains(*key))
-                .map(|key| format!("{key}: no longer fails; remove it from doc_examples_rot.txt")),
+                .map(|key| {
+                    format!(
+                        "{key}: no longer fails; remove it from {}",
+                        tier.ledger_file()
+                    )
+                }),
         )
         .collect()
+}
+
+/// Every reason `run` disagrees with the ledgers. The run ledger is judged
+/// only when the run tier ran: a run that never built a program proves no
+/// listed block now passes.
+///
+/// A ledger line naming a block another slice judges is that slice's; every
+/// other line, one naming no block included, is this run's.
+fn ledger_problems(run: &ExampleRun, compile_rot: &str, run_rot: &str) -> Vec<String> {
+    let ours = |text| -> BTreeSet<&str> {
+        rot_ledger(text)
+            .into_iter()
+            .filter(|key| !run.elsewhere.contains(*key))
+            .collect()
+    };
+    let mut problems = reconcile_rot(&run.failures, &ours(compile_rot), ExampleTier::Compile);
+    if run.ran {
+        problems.extend(reconcile_rot(
+            &run.run_failures,
+            &ours(run_rot),
+            ExampleTier::Run,
+        ));
+    }
+    problems
 }
 
 /// Doc-test gate: judge every code block every stdlib doc page serves.
@@ -5274,27 +5450,44 @@ fn reconcile_rot(failures: &[(String, String)], ledger: &BTreeSet<&str>) -> Vec<
 /// `ipe ipe:error <CODE>` fence must be refused with `CODE`. A failure the
 /// [`DOC_EXAMPLES_ROT`] ledger lists is known; an unlisted failure, or a
 /// listed block that now passes, fails the gate. With `IPE_E2E=1`, a block
-/// with `-->` annotations is also run and its printed output asserted.
+/// with `-->` annotations is also built and run to a clean exit, judged the
+/// same way against [`DOC_EXAMPLES_RUN_ROT`].
 ///
 /// # Errors
-/// [`CliError::DocExamplesFailed`] when the run disagrees with the ledger.
+/// [`CliError::DocExamplesFailed`] when the run disagrees with a ledger.
 fn check_examples() -> Result<(), CliError> {
-    let run = run_stdlib_examples()?;
-    let ledger = rot_ledger(DOC_EXAMPLES_ROT);
-    let problems = reconcile_rot(&run.failures, &ledger);
+    let shard = example_shard::from_env().map_err(|refused| CliError::EnvSwitchNotRecognised {
+        var: example_shard::SHARD_VAR,
+        got: crate::style::TerminalSafe::sanitize(&refused.raw().to_string_lossy()),
+        admitted: example_shard::SPELLINGS.to_vec(),
+    })?;
+    let run = run_stdlib_examples(shard)?;
+    let problems = ledger_problems(&run, DOC_EXAMPLES_ROT, DOC_EXAMPLES_RUN_ROT);
+    let compile_rot = rot_ledger(DOC_EXAMPLES_ROT);
+    let run_rot = rot_ledger(DOC_EXAMPLES_RUN_ROT);
     let known = run
         .failures
         .iter()
-        .filter(|(key, _)| ledger.contains(key.as_str()))
+        .filter(|(key, _)| compile_rot.contains(key.as_str()))
+        .chain(
+            run.run_failures
+                .iter()
+                .filter(|(key, _)| run.ran && run_rot.contains(key.as_str())),
+        )
         .count();
+    let missed = run.failures.len().saturating_add(run.run_failures.len());
 
     crate::screen::Screen::new(crate::screen::Stream::Stderr)
         .blank()
         .line(
             crate::screen::Tone::Text,
             &format!(
-                "doc-example gate: {} of {} block(s) meet their verdict, {known} known to fail",
-                run.total.saturating_sub(run.failures.len()),
+                "doc-example gate{}: {} of {} block(s) meet their verdict, {known} known to fail",
+                shard.spelling().map_or_else(String::new, |n| format!(
+                    " (slice {n} of {})",
+                    example_shard::SPELLINGS.len()
+                )),
+                run.total.saturating_sub(missed),
                 run.total
             ),
         )
@@ -5321,7 +5514,7 @@ fn check_examples() -> Result<(), CliError> {
         }
         let _ = write!(
             report,
-            "fix each failing example or mark it with ` ```ipe ipe:skip <reason> ` to exempt it"
+            "fix the compiler or the example; a ledger only shrinks"
         );
         Err(CliError::DocExamplesFailed(
             crate::style::TerminalSafe::sanitize(&report),
@@ -9892,7 +10085,7 @@ serve app
         ];
         let ledger = rot_ledger("# header\n\nIpe.A:3\nIpe.B:4\n");
         assert_eq!(
-            reconcile_rot(&failures, &ledger),
+            reconcile_rot(&failures, &ledger, ExampleTier::Compile),
             vec![
                 "Ipe.A:9: does not type-check".to_owned(),
                 "Ipe.B:4: no longer fails; remove it from doc_examples_rot.txt".to_owned(),
@@ -9900,11 +10093,139 @@ serve app
         );
     }
 
-    /// Every ledger key names a stdlib module and a source line, once.
+    /// A run-tier failure is judged against the run ledger, never the
+    /// compile ledger; without the run tier the run ledger is not judged, so
+    /// its listed keys are not reported as passing.
     #[test]
-    fn the_rot_ledger_keys_name_stdlib_lines() -> Result<(), &'static str> {
+    fn the_run_ledger_is_judged_only_when_the_run_tier_ran() {
+        let mut run = ExampleRun {
+            total: 2,
+            elsewhere: BTreeSet::new(),
+            ran: true,
+            failures: vec![],
+            run_failures: vec![("Ipe.A:3".to_owned(), "exited non-zero".to_owned())],
+        };
+        let compile_rot = "# header\n";
+        assert_eq!(
+            ledger_problems(&run, compile_rot, "# header\n"),
+            vec!["Ipe.A:3: exited non-zero".to_owned()]
+        );
+        assert_eq!(
+            ledger_problems(&run, "Ipe.A:3\n", "# header\n"),
+            vec![
+                "Ipe.A:3: no longer fails; remove it from doc_examples_rot.txt".to_owned(),
+                "Ipe.A:3: exited non-zero".to_owned(),
+            ],
+            "the compile ledger does not excuse a run failure"
+        );
+        assert!(ledger_problems(&run, compile_rot, "Ipe.A:3\n").is_empty());
+        run.run_failures.clear();
+        assert_eq!(
+            ledger_problems(&run, compile_rot, "Ipe.A:3\n"),
+            vec!["Ipe.A:3: no longer fails; remove it from doc_examples_run_rot.txt".to_owned()]
+        );
+        run.ran = false;
+        assert!(ledger_problems(&run, compile_rot, "Ipe.A:3\n").is_empty());
+    }
+
+    /// The slices partition the stdlib's blocks: each block is judged by
+    /// exactly one slice, and the runnable blocks are dealt evenly.
+    #[test]
+    fn the_example_slices_partition_every_block() -> Result<(), String> {
+        let blocks: Vec<DocExample> = stdlib_example_sources()
+            .into_iter()
+            .flat_map(|(module, src)| doc_examples(module, src))
+            .collect();
+        let slices: Vec<ExampleShard> = ExampleShard::slices().collect();
+        let mut runnable_per_slice = vec![0usize; slices.len()];
+        let mut deal = ExampleDeal::default();
+        for block in &blocks {
+            let ordinal = deal.ordinal(&block.verdict);
+            if !ExampleShard::Whole.owns(ordinal) {
+                return Err(format!("{} is outside the whole gate", block.key));
+            }
+            let owners: Vec<usize> = (0..slices.len())
+                .filter(|&i| slices.get(i).is_some_and(|slice| slice.owns(ordinal)))
+                .collect();
+            let [owner] = owners.as_slice() else {
+                return Err(format!("{} is judged by slices {owners:?}", block.key));
+            };
+            if block.verdict.is_runnable() {
+                let count = runnable_per_slice
+                    .get_mut(*owner)
+                    .ok_or("a slice index is out of range")?;
+                *count += 1;
+            }
+        }
+        let most = runnable_per_slice.iter().max().copied().unwrap_or_default();
+        let least = runnable_per_slice.iter().min().copied().unwrap_or_default();
+        if most.saturating_sub(least) > 1 {
+            return Err(format!("uneven run-tier deal {runnable_per_slice:?}"));
+        }
+        Ok(())
+    }
+
+    /// A slice reconciles only its own ledger lines: a line naming a block
+    /// another slice judges is not reported, while a failure, and a line
+    /// naming no block at all, still are.
+    #[test]
+    fn a_slice_judges_only_its_own_ledger_lines() {
+        let run = ExampleRun {
+            total: 1,
+            elsewhere: BTreeSet::from(["Ipe.B:4".to_owned()]),
+            ran: true,
+            failures: vec![],
+            run_failures: vec![("Ipe.C:5".to_owned(), "exited non-zero".to_owned())],
+        };
+        assert!(ledger_problems(&run, "Ipe.B:4\n", "Ipe.B:4\nIpe.C:5\n").is_empty());
+        assert_eq!(
+            ledger_problems(&run, "", "Ipe.Gone:9\nIpe.C:5\n"),
+            vec!["Ipe.Gone:9: no longer fails; remove it from doc_examples_run_rot.txt".to_owned()],
+            "a line naming no block is every slice's"
+        );
+        assert_eq!(
+            ledger_problems(&run, "", "Ipe.B:4\n"),
+            vec!["Ipe.C:5: exited non-zero".to_owned()],
+            "another slice's line never excuses this slice's failure"
+        );
+    }
+
+    /// The `doc-examples-run` CI matrix lists exactly
+    /// [`example_shard::SPELLINGS`], so every slice runs and no job is refused.
+    #[test]
+    fn the_ci_matrix_runs_every_example_slice() -> Result<(), String> {
+        let workflow = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/ci.yml");
+        let text = std::fs::read_to_string(&workflow).map_err(|e| e.to_string())?;
+        let job = text
+            .split("\n  doc-examples-run:\n")
+            .nth(1)
+            .ok_or("ci.yml has no doc-examples-run job")?;
+        let job = job.split("\n  # ").next().unwrap_or(job);
+        let shards: Vec<&str> = job
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("shard: ["))
+            .filter_map(|l| l.strip_suffix(']'))
+            .flat_map(|l| l.split(", "))
+            .collect();
+        if shards != example_shard::SPELLINGS {
+            return Err(format!(
+                "doc-examples-run matrix {shards:?}, expected {:?}",
+                example_shard::SPELLINGS
+            ));
+        }
+        if !job.contains(&format!(
+            "{}: ${{{{ matrix.shard }}}}",
+            example_shard::SHARD_VAR
+        )) {
+            return Err("doc-examples-run does not hand its shard to the gate".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Every key of `ledger` names a stdlib module and a source line, once.
+    fn ledger_keys_name_stdlib_lines(ledger: &str) -> Result<(), &'static str> {
         let sources = stdlib_example_sources();
-        let keys: Vec<&str> = DOC_EXAMPLES_ROT
+        let keys: Vec<&str> = ledger
             .lines()
             .map(str::trim)
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
@@ -9917,30 +10238,74 @@ serve app
                 return Err("a key's line is outside its module");
             }
         }
-        if rot_ledger(DOC_EXAMPLES_ROT).len() != keys.len() {
+        if rot_ledger(ledger).len() != keys.len() {
             return Err("a ledger key is listed twice");
         }
         Ok(())
     }
 
-    /// Regenerates `doc_examples_rot.txt` from the current stdlib: its comment
-    /// header, then every failing block's key, sorted.
+    /// Every compile-ledger key names a stdlib module and a source line, once.
     #[test]
-    #[ignore = "writes doc_examples_rot.txt; run by hand after a stdlib doc edit"]
-    fn dump_doc_examples_rot() -> Result<(), &'static str> {
-        let run = run_stdlib_examples().map_err(|_| "a doc example could not be judged")?;
-        let header = DOC_EXAMPLES_ROT.lines().take_while(|l| l.starts_with('#'));
-        let keys: BTreeSet<&str> = run.failures.iter().map(|(key, _)| key.as_str()).collect();
+    fn the_rot_ledger_keys_name_stdlib_lines() -> Result<(), &'static str> {
+        ledger_keys_name_stdlib_lines(DOC_EXAMPLES_ROT)
+    }
+
+    /// Every run-ledger key names a stdlib module and a source line, once.
+    #[test]
+    fn the_run_rot_ledger_keys_name_stdlib_lines() -> Result<(), &'static str> {
+        ledger_keys_name_stdlib_lines(DOC_EXAMPLES_RUN_ROT)
+    }
+
+    /// `header` then every key of `failures`, sorted, written to `file`.
+    fn dump_ledger(
+        header: &str,
+        failures: &[(String, String)],
+        file: &str,
+    ) -> Result<(), &'static str> {
+        let header = header.lines().take_while(|l| l.starts_with('#'));
+        let keys: BTreeSet<&str> = failures.iter().map(|(key, _)| key.as_str()).collect();
         let mut out = String::new();
         for line in header.chain(keys) {
             out.push_str(line);
             out.push('\n');
         }
         std::fs::write(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/doc_examples_rot.txt"),
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(file),
             out,
         )
-        .map_err(|_| "could not write doc_examples_rot.txt")
+        .map_err(|_| "could not write the ledger")
+    }
+
+    /// Regenerates `doc_examples_rot.txt` from the current stdlib: its comment
+    /// header, then every block missing its compile verdict, sorted.
+    #[test]
+    #[ignore = "writes doc_examples_rot.txt; run by hand after a stdlib doc edit"]
+    fn dump_doc_examples_rot() -> Result<(), &'static str> {
+        let run = run_stdlib_examples(ExampleShard::Whole)
+            .map_err(|_| "a doc example could not be judged")?;
+        dump_ledger(
+            DOC_EXAMPLES_ROT,
+            &run.failures,
+            ExampleTier::Compile.ledger_file(),
+        )
+    }
+
+    /// Regenerates `doc_examples_run_rot.txt`: its comment header, then every
+    /// block whose runnable program did not build and exit cleanly, sorted.
+    /// Refuses to run without `IPE_E2E=1`, which would empty the ledger.
+    #[test]
+    #[ignore = "writes doc_examples_run_rot.txt; run by hand with IPE_E2E=1"]
+    fn dump_doc_examples_run_rot() -> Result<(), &'static str> {
+        let run = run_stdlib_examples(ExampleShard::Whole)
+            .map_err(|_| "a doc example could not be judged")?;
+        if !run.ran {
+            return Err("the run tier needs IPE_E2E=1");
+        }
+        dump_ledger(
+            DOC_EXAMPLES_RUN_ROT,
+            &run.run_failures,
+            ExampleTier::Run.ledger_file(),
+        )
     }
 
     /// The HTML command page renders the same command metadata as
@@ -11146,6 +11511,7 @@ withBaseMs = something
             "withBaseMs (Duration.millis 250) policy",
             "Ipe.Task",
             &imports,
+            ExampleEntry::None,
         );
         assert!(
             out.contains("import Ipe.Duration as Duration exposing (Duration)"),
@@ -11162,12 +11528,51 @@ withBaseMs = something
         // The documenting module's import list and the common-prefix fallback
         // must not both emit an import for the same module.
         let imports = s(&["import Ipe.List as List"]);
-        let out = synthesize_module("List.map f xs", "Ipe.Maybe", &imports);
+        let out = synthesize_module("List.map f xs", "Ipe.Maybe", &imports, ExampleEntry::None);
         assert_eq!(
             out.matches("import Ipe.List").count(),
             1,
             "Ipe.List must be imported exactly once:\n{out}"
         );
+    }
+
+    /// A runnable example has the `main` a build needs, evaluating every
+    /// checked expression; a type-checked one has none.
+    #[test]
+    fn a_runnable_example_has_a_main_reaching_every_check() {
+        let body = "List.length [ 1 ]\n\nList.isEmpty []";
+        let checked = synthesize_module(body, "Ipe.List", &[], ExampleEntry::None);
+        assert!(!checked.contains("\nmain"), "{checked}");
+        let runnable = synthesize_module(body, "Ipe.List", &[], ExampleEntry::Runnable);
+        assert_eq!(runnable.matches("import Ipe.Task").count(), 1, "{runnable}");
+        assert!(
+            runnable.ends_with(
+                "\nmain : Task Error ()\nmain =\n    Task.succeed docCheck1\n        \
+                 |> Task.andThen (\\_ -> Task.succeed docCheck2)\n        \
+                 |> Task.map (\\_ -> ())\n"
+            ),
+            "{runnable}"
+        );
+    }
+
+    /// The runnable `main` uses the alias the module already gives `Ipe.Task`,
+    /// and an example that writes its own `main` keeps it.
+    #[test]
+    fn a_runnable_example_reuses_the_task_alias_and_an_own_main() {
+        let aliased = synthesize_module("succeed 1", "Ipe.Task", &[], ExampleEntry::Runnable);
+        assert!(
+            aliased.contains("    Task.succeed docCheck1\n"),
+            "{aliased}"
+        );
+        assert_eq!(aliased.matches("import Ipe.Task").count(), 1, "{aliased}");
+        let own = synthesize_module(
+            "main =\n    Io.println \"hi\"",
+            "Ipe.Io",
+            &[],
+            ExampleEntry::Runnable,
+        );
+        assert_eq!(own.matches("\nmain =").count(), 1, "{own}");
+        assert!(!own.contains("main : Task Error ()"), "{own}");
     }
 
     /// Type-check `body` as a doc example of `module_name`: `None` when it is
@@ -11181,8 +11586,10 @@ withBaseMs = something
             ExampleExpect::Accepted,
             body,
             &expected,
+            false,
         )
         .expect("the example is judged")
+        .map(|(_, why)| why)
     }
 
     #[test]
