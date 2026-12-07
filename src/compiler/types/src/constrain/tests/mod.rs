@@ -3428,6 +3428,33 @@ mod veneer_class_tests {
             .find(|k| k.decl().qualifier == module && k.decl().name == function)
     }
 
+    /// Every parsable stdlib module with its dotted name.
+    ///
+    /// A module holding kernel stubs that does not parse is a failure, never
+    /// a skip.
+    fn parse_stdlib_modules(
+        interner: &mut Interner,
+        failures: &mut Vec<String>,
+    ) -> Vec<(&'static str, ipe_syntax::Module)> {
+        let mut parsed = Vec::new();
+        for module in ipe_stdlib::STDLIB {
+            let Some(source) = module.source() else {
+                continue;
+            };
+            match ipe_parse::parse_module(source, interner) {
+                Ok(ast) => parsed.push((module.dotted, ast)),
+                Err(_) if source.contains("Kernel.kernel") => {
+                    failures.push(format!(
+                        "{}: a module holding kernel stubs must parse",
+                        module.dotted
+                    ));
+                }
+                Err(_) => {}
+            }
+        }
+        parsed
+    }
+
     /// Every kernel stub in the stdlib declares exactly the class its kernel owes.
     ///
     /// Each `name = Kernel.kernel "Module_fn"` stub's annotation is walked
@@ -3447,22 +3474,7 @@ mod veneer_class_tests {
         let builtins = Builtins::new(&mut interner).expect("Builtins::new must not fail in tests");
         let dummy = interner.intern("_").expect("intern placeholder symbol");
         let mut failures: Vec<String> = Vec::new();
-        let mut parsed = Vec::new();
-        for module in ipe_stdlib::STDLIB {
-            let Some(source) = module.source() else {
-                continue;
-            };
-            match ipe_parse::parse_module(source, &mut interner) {
-                Ok(ast) => parsed.push((module.dotted, ast)),
-                Err(_) if source.contains("Kernel.kernel") => {
-                    failures.push(format!(
-                        "{}: a module holding kernel stubs must parse",
-                        module.dotted
-                    ));
-                }
-                Err(_) => {}
-            }
-        }
+        let parsed = parse_stdlib_modules(&mut interner, &mut failures);
 
         let mut uf = UnionFind::<Content>::new();
         let mut builder = Builder::for_scheme_table(&mut uf, &interner, builtins);

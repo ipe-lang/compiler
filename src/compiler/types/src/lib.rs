@@ -2765,10 +2765,11 @@ impl EnumEmbeds {
     }
 }
 
-/// The widest tuple the runtime renders; `ipe-cli` asserts it equal to the
-/// compiler's and the runtime's show tables. It is also the widest tuple Rust
-/// gives `PartialEq` and `Debug`, so a wider one is neither equatable nor
-/// showable.
+/// The widest tuple the runtime renders.
+///
+/// `ipe-cli` asserts it equal to the compiler's and the runtime's show
+/// tables. It is also the widest tuple Rust gives `PartialEq` and `Debug`,
+/// so a wider one is neither equatable nor showable.
 pub const MAX_SHOWN_TUPLE_ARITY: usize = 12;
 
 /// Whether a resolved type has a rendering: every leaf of it has a runtime
