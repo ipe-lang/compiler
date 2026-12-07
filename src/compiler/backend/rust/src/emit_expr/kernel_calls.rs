@@ -4577,4 +4577,44 @@ mod tests {
              in the Pure arm for it — revisit that probe (expr.rs + kernel_calls.rs).",
         );
     }
+
+    /// The runtime source the emitted `decode_succeed` curry helpers live in.
+    const RUNTIME_JSON_RS: &str = include_str!("../../../../../runtime/rust/src/json.rs");
+
+    /// Whether the runtime's `json.rs` defines the curry helper `name`, by hand or through `define_curry!`.
+    fn runtime_defines(name: &str) -> bool {
+        RUNTIME_JSON_RS.contains(&format!("pub fn {name}<"))
+            || RUNTIME_JSON_RS.contains(&format!("define_curry!({name};"))
+            || RUNTIME_JSON_RS.contains(&format!("define_curry!(\n    {name};"))
+    }
+
+    /// The runtime defines exactly the curry helpers the emitter names: every one in
+    /// `DECODE_SUCCEED_CURRY_FNS`, and none past `DECODE_SUCCEED_MAX_ARITY`.
+    #[test]
+    fn runtime_defines_exactly_the_succeed_curry_helpers() {
+        for name in ipe_kernels::DECODE_SUCCEED_CURRY_FNS {
+            assert!(
+                runtime_defines(name),
+                "ipe_runtime::json must define `{name}`, which the emitter names"
+            );
+        }
+        let past = format!("curry{}", ipe_kernels::DECODE_SUCCEED_MAX_ARITY + 1);
+        assert!(
+            !runtime_defines(&past),
+            "ipe_runtime::json defines `{past}`; raise DECODE_SUCCEED_MAX_ARITY with it"
+        );
+    }
+
+    /// The emitter names a helper for every arity up to the cap and fails closed past it.
+    #[test]
+    fn succeed_curry_fn_fails_closed_past_the_cap() {
+        let max = ipe_kernels::DECODE_SUCCEED_MAX_ARITY;
+        assert!(matches!(super::succeed_curry_fn(1), Ok("curry1")));
+        assert!(super::succeed_curry_fn(max).is_ok());
+        assert!(matches!(
+            super::succeed_curry_fn(max + 1),
+            Err(ipe_diagnostics::Diagnostic::CompilerBug { .. })
+        ));
+        assert!(super::succeed_curry_fn(0).is_err());
+    }
 }
