@@ -711,6 +711,7 @@ import claims_table  # noqa: E402  # the one reader of test-claims.yml, check 20
 import action_metadata  # noqa: E402  # proven declared inputs of every pinned action, check 24
 import rerun_policy  # noqa: E402  # the job-name leg rule the merge-group test watchers apply
 import release_build  # noqa: E402  # the release feature set and packages, checks 23 and 28
+import cache_keys  # noqa: E402  # the cache-writer table and key grammar, checks 6 and 24, shared with cache_budget
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # Both extensions: a workflow (or, for check 6, a local composite action) is a
@@ -754,19 +755,8 @@ TEST_WATCHER_PROOF_ID = "proof"
 TEST_WATCHER_CANCEL_IF = f"steps.{TEST_WATCHER_PROOF_ID}.outputs.cancel == 'true'"
 TEST_WATCHER_PRODUCER_MARKER = "needs.changes.outputs.tests == 'true'"
 
-# Caches are saved from `main` only. A cache saved under any other ref (a
-# pull request, a merge group, a tag) is readable by no later run of another
-# ref, and it evicts the ones `main` saved from the shared budget; every
-# other ref restores `main`'s caches and saves none. SSOT: the ref and the
-# expression every cache-writing step is pinned to.
-DEFAULT_BRANCH_REF = "refs/heads/main"
-MAIN_ONLY_EXPR = "${{ github.ref == '" + DEFAULT_BRANCH_REF + "' }}"
-# The FreeBSD VM action's `disable-cache` on every ref: its ~1 GB image would
-# evict the merge queue's caches for jobs that run only on the schedule, a
-# release, or an `install.sh` change, so it is never cached.
-VM_CACHE_OFF = "true"
-RUST_CACHE_REPO = "Swatinem/rust-cache"
-RUST_CACHE_SAVE_IF = MAIN_ONLY_EXPR
+# The ref every cache-writing step saves from (SSOT: `cache_keys`).
+DEFAULT_BRANCH_REF = cache_keys.DEFAULT_BRANCH_REF
 # mold is installed only by the local composite, which pins the release digest.
 RAW_MOLD_ACTION_REPO = "rui314/setup-mold"
 MOLD_COMPOSITE_USES = "./.github/actions/mold"
@@ -1830,7 +1820,7 @@ WRITE_GRANTS: dict[tuple[str, str | None, str], str] = {
     ("nightly-full-gate.yml", None, "actions"): "dispatches ci.yml",
     ("rerun-failed-once.yml", None, "actions"): "reads job logs and reruns failed jobs",
     ("ci.yml", "cancel-on-cheap-red", "actions"): "cancels the run once a cheap check is red",
-    ("static.yml", "cache-prune", "actions"): "deletes the static caches a newer Cargo.lock superseded",
+    ("static.yml", "cache-prune", "actions"): "deletes the cache entries no step of the tree can restore",
     ("ci-health.yml", None, "issues"): "opens and updates the CI health issue",
 }
 
@@ -2811,8 +2801,8 @@ def _is_phase_verdict(wj: WorkflowJob) -> bool:
 def _step_guard_context(g: StepGuard, wj: WorkflowJob, st: Step, earlier: list[Step]) -> str | None:
     """Why a parsed step guard does not fit where it stands, or None."""
     if g.kind is StepGuardKind.MAIN_SAVE:
-        row = cache_writer(st.uses)
-        if not isinstance(row, CacheWriter) or not row.main_if:
+        row = cache_keys.cache_writer(st.uses)
+        if not isinstance(row, cache_keys.CacheWriter) or not row.main_if:
             return "skips the step off `main`, which is admitted only on a step that saves a cache"
         if g.hit is not None and not any(
             e.raw.get("id") == g.hit and uses_action(e.uses, "actions/cache") for e in earlier
@@ -5901,60 +5891,6 @@ def _uses_repo(st: Step, owner_repo: str) -> bool:
     return uses_action(st.uses, owner_repo)
 
 
-@dataclass(frozen=True)
-class CacheWriter:
-    """How one remote action is held to saving only on `main`: each of
-    `inputs` is `with:` text the step passes exactly (`None`: the step must
-    not pass it), and `main_if` requires the step's `if:` to conjoin
-    `github.ref == DEFAULT_BRANCH_REF` at its top level."""
-
-    name: str
-    inputs: tuple[tuple[str, str | None], ...] = ()
-    main_if: bool = False
-
-    @property
-    def saves(self) -> bool:
-        """The row lets the step save on `main` (otherwise it saves nowhere)."""
-        return self.main_if or any(want == MAIN_ONLY_EXPR for _, want in self.inputs)
-
-
-# Every remote action that can save a cache, keyed by (`owner/repo`,
-# subpath) case-folded; subpath `""` is the action at the repo root and `"*"`
-# any subpath. A `uses:` of a listed repo at a subpath no row names is
-# refused (check 6), and a pinned action declaring an input whose name
-# contains `cache` that no row covers is refused (check 24): an unmodelled
-# cache writer fails closed.
-CACHE_WRITERS: dict[tuple[str, str], CacheWriter] = {
-    # Saves from every ref unless `save-if` says otherwise.
-    ("swatinem/rust-cache", "*"): CacheWriter(RUST_CACHE_REPO, (("save-if", RUST_CACHE_SAVE_IF),)),
-    # `disable-cache` turns off both the restore and the save of the VM
-    # image and apt cache; the action has no save-only switch, so it is
-    # pinned off on every ref (`VM_CACHE_OFF`).
-    ("vmactions/freebsd-vm", "*"): CacheWriter("vmactions/freebsd-vm", (("disable-cache", VM_CACHE_OFF),)),
-    # Restores, then saves in a post step on a miss.
-    ("actions/cache", ""): CacheWriter("actions/cache", main_if=True),
-    ("actions/cache", "save"): CacheWriter("actions/cache/save", main_if=True),
-    ("actions/cache", "restore"): CacheWriter("actions/cache/restore"),
-    # `package-manager-cache` defaults to on: it caches whenever the root
-    # `package.json` names a `packageManager`.
-    ("actions/setup-node", "*"): CacheWriter("actions/setup-node", (("cache", None), ("package-manager-cache", "false"))),
-    ("actions/setup-python", "*"): CacheWriter("actions/setup-python", (("cache", None),)),
-}
-# Every other pinned remote action, keyed like `CACHE_WRITERS` (no `"*"`),
-# each reviewed to save no cache (an artifact is not a cache). A pinned action
-# in neither table is refused (check 24), so an action that caches with no
-# input naming the cache fails closed until it is classified.
-CACHE_FREE: frozenset[tuple[str, str]] = frozenset({
-    ("actions/checkout", ""),
-    ("actions/configure-pages", ""),
-    ("actions/deploy-pages", ""),
-    ("actions/download-artifact", ""),
-    ("actions/upload-artifact", ""),
-    ("actions/upload-pages-artifact", ""),
-    ("dtolnay/rust-toolchain", ""),
-    ("googleapis/release-please-action", ""),
-    ("taiki-e/install-action", ""),
-})
 # Under these triggers `github.ref == DEFAULT_BRANCH_REF` holds only for a run
 # of the default branch's own code (a push to it, the schedule, a dispatch by a
 # writer); a pull request, merge group, or release run carries its own ref and
@@ -5978,35 +5914,6 @@ _STATUS_CALLS: frozenset[str] = _NEEDS_BYPASS_CALLS | {"success"}
 # A local composite step skipped unless the caller passes `"true"`: the one
 # `if:` shape `_reaches_cache_save` evaluates against the calling step's `with:`.
 _INPUT_TRUE_IF_RE = re.compile(r"inputs\.(?P<input>[A-Za-z0-9_-]+) == 'true'\Z")
-# `owner/repo` and the subpath (empty at the root) of a remote `uses:`.
-USES_SUBPATH_RE = re.compile(r"([^/@]+/[^/@]+)(?:/([^@]*))?(?:@|$)")
-
-
-def _remote_key(uses: object) -> tuple[str, str] | None:
-    """The case-folded (`owner/repo`, subpath) of a remote `uses:`, or None
-    (a local or `docker://` step, or no `owner/repo` shape)."""
-    if not isinstance(uses, str) or uses.startswith(("./", "docker://")):
-        return None
-    m = USES_SUBPATH_RE.match(uses.casefold())
-    return None if m is None else (m[1], m[2] or "")
-
-
-def cache_writer(uses: object) -> CacheWriter | str | None:
-    """The `CACHE_WRITERS` row a `uses:` runs under, a refusal when its repo
-    is listed but its subpath is not, or None for an action no row lists
-    (and for a local or `docker://` step)."""
-    key = _remote_key(uses)
-    if key is None:
-        return None
-    repo, sub = key
-    row = CACHE_WRITERS.get((repo, sub)) or CACHE_WRITERS.get((repo, "*"))
-    if row is not None:
-        return row
-    if any(r == repo for r, _ in CACHE_WRITERS):
-        return f"runs {uses!r}, a subpath of {repo!r} no `CACHE_WRITERS` row models"
-    return None
-
-
 def _main_conjunct(raw: object) -> str | None:
     """Why the `if:` `raw` does not skip its step off `main` — it must
     conjoin `github.ref == DEFAULT_BRANCH_REF` at its top level — or None."""
@@ -6024,7 +5931,7 @@ def _refuse_cache_save(st: Step, loc: str, errors: list[str]) -> None:
     """Rule (a): a step running a `CACHE_WRITERS` action saves only on
     `main`. Left to its defaults, such an action saves from every ref, and a
     cache saved off `main` no later run reads while it evicts `main`'s."""
-    row = cache_writer(st.uses)
+    row = cache_keys.cache_writer(st.uses)
     if row is None:
         return
     if isinstance(row, str):
@@ -6035,7 +5942,7 @@ def _refuse_cache_save(st: Step, loc: str, errors: list[str]) -> None:
         got = w.get(key) if isinstance(w, dict) else None
         if got != want:
             must = "absent" if want is None else f"exactly {want!r}"
-            goal = "no ref writes the cache" if want == VM_CACHE_OFF else "only main writes the cache"
+            goal = "no ref writes the cache" if want == cache_keys.VM_CACHE_OFF else "only main writes the cache"
             errors.append(f"{loc} uses {row.name} with {key} {got!r} — it must be {must}, so {goal}; refused")
     why = _main_conjunct(st.raw.get("if")) if row.main_if else None
     if why is not None:
@@ -6049,8 +5956,8 @@ def _reaches_cache_save(st: Step, actions: LocalActions, depth: int = 0) -> bool
     `if:` is exactly `inputs.<name> == 'true'` is skipped only when `st`
     passes `<name>` as a string other than `"true"`; any other `if:` is
     assumed to run."""
-    row = cache_writer(st.uses)
-    if isinstance(row, CacheWriter) and row.saves:
+    row = cache_keys.cache_writer(st.uses)
+    if isinstance(row, cache_keys.CacheWriter) and row.saves:
         return True
     local = actions.lookup(st.uses)
     if local is None or depth >= LOCAL_ACTION_DEPTH_LIMIT:
@@ -6369,7 +6276,6 @@ TOOL_INVOCATIONS: dict[str, dict[Argv, ToolRole]] = {
     "test_claims_table.py": _SELF_TEST,
     "test_check_required_set.py": _SELF_TEST,
     "test_ipe_fmt_check.py": _SELF_TEST,
-    "test_cache_prune.py": _SELF_TEST,
     "test_cache_budget.py": _SELF_TEST,
     "test_supply_chain_scope.py": _SELF_TEST,
     "test_example_contract.py": _SELF_TEST,
@@ -6380,7 +6286,6 @@ TOOL_INVOCATIONS: dict[str, dict[Argv, ToolRole]] = {
     "manifest-lock-consistency.sh": {(): _V},
     "ci_health_surface.py": {(): _V},
     "deterministic_checks_output.py": {(): _O},
-    "cache_prune.py": {(): _O},
     "cache_budget.py": {(): _V, ("--prune",): _O},
 }
 # Maintainer-only invocations, each a tool and its leading flag (the words
@@ -6614,9 +6519,6 @@ TOOL_ENV_ALLOWLIST: dict[str, frozenset[EnvScope]] = {
     # the producer context whose failed legs it classifies.
     "RUN_ATTEMPT": frozenset({EnvScope.STEP}),
     "PRODUCER": frozenset({EnvScope.STEP}),
-    # The `Cargo.lock` hash the static cache keys carry, read by the step that
-    # prunes the generations it superseded.
-    "CACHE_LOCK": frozenset({EnvScope.STEP}),
     "CARGO_TERM_COLOR": frozenset({EnvScope.WORKFLOW}),
     "CARGO_INCREMENTAL": frozenset({EnvScope.WORKFLOW}),
 }
@@ -7785,7 +7687,7 @@ def _check_cache_writer(fname: str, loc: str, uses: str, inputs: action_metadata
     input whose folded name contains `cache` must have a row (check 6 holds
     the step to it), any other one a `CACHE_FREE` row, and a row must name
     only inputs the action declares, or the rule it states pins nothing."""
-    row = cache_writer(uses)
+    row = cache_keys.cache_writer(uses)
     if isinstance(row, str):
         return  # refused by check 6
     if row is None:
@@ -7796,7 +7698,7 @@ def _check_cache_writer(fname: str, loc: str, uses: str, inputs: action_metadata
                 f"runs {uses!r}, which declares the cache inputs {cachey} but has no `CACHE_WRITERS` row holding "
                 "it to saving only on main; refused",
             )
-        elif _remote_key(uses) not in CACHE_FREE:
+        elif cache_keys.remote_key(uses) not in cache_keys.CACHE_FREE:
             refuse(
                 ErrorKind.CACHE_WRITER_UNMODELLED, fname, loc,
                 f"runs {uses!r}, which neither a `CACHE_WRITERS` row holds to saving only on main nor "
@@ -7806,7 +7708,7 @@ def _check_cache_writer(fname: str, loc: str, uses: str, inputs: action_metadata
     missing = sorted(k for k, _ in row.inputs if k not in inputs.declared)
     if missing:
         refuse(
-            ErrorKind.CACHE_WRITER_ROW_INVALID, "verify-manifest.py", "CACHE_WRITERS",
+            ErrorKind.CACHE_WRITER_ROW_INVALID, "cache_keys.py", "CACHE_WRITERS",
             f"the {row.name!r} row pins {missing}, which {uses!r} does not declare (it declares "
             f"{sorted(inputs.declared)}); refused",
         )
@@ -8310,7 +8212,7 @@ _RELEASE_TARGET_SHELL = "bash"
 _VM_ACTION_RE = re.compile(r"vmactions/freebsd-vm@[0-9a-f]{40}")
 _DTOLNAY_PIN_RE = re.compile(r"dtolnay/rust-toolchain@[0-9a-f]{40}")
 # The FreeBSD VM step's inputs but `run`.
-_VM_PRELUDE = {"disable-cache": VM_CACHE_OFF, "prepare": "pkg install -y rust"}
+_VM_PRELUDE = {"disable-cache": cache_keys.VM_CACHE_OFF, "prepare": "pkg install -y rust"}
 # A matrix `os` or `target`: a runner label or a target triple, nothing a
 # shell or an expression can read as syntax.
 _MATRIX_WORD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")

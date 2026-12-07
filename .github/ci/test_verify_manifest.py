@@ -48,6 +48,8 @@ verify_manifest = importlib.util.module_from_spec(_spec)
 sys.modules["verify_manifest"] = verify_manifest
 _spec.loader.exec_module(verify_manifest)
 
+import cache_keys  # noqa: E402  # the cache-writer table verify-manifest reads (sys.path set by its import)
+
 check_workflow_steps = verify_manifest.check_workflow_steps
 check_merge_queue = verify_manifest.check_merge_queue
 check_release_only_skips = verify_manifest.check_release_only_skips
@@ -8632,7 +8634,7 @@ class TestActionInputs(unittest.TestCase):
         # The fixture actions (`vendor/vm`, at the root and the two subpaths
         # the walk tests use) are classified as saving no cache.
         free = {("vendor/vm", ""), ("vendor/vm", "sub/dir"), ("vendor/vm", "sub/gone")}
-        patch = mock.patch.object(verify_manifest, "CACHE_FREE", verify_manifest.CACHE_FREE | free)
+        patch = mock.patch.object(cache_keys, "CACHE_FREE", cache_keys.CACHE_FREE | free)
         patch.start()
         self.addCleanup(patch.stop)
 
@@ -8723,13 +8725,13 @@ class TestActionInputs(unittest.TestCase):
 
     def test_modelled_cache_action_passes(self) -> None:
         yml = _VM_DECL.replace("inputs:\n", "inputs:\n  cache-dir:\n    description: c\n")
-        row = verify_manifest.CacheWriter("vendor/vm", (("cache-dir", None),))
-        with mock.patch.dict(verify_manifest.CACHE_WRITERS, {("vendor/vm", "*"): row}):
+        row = cache_keys.CacheWriter("vendor/vm", (("cache-dir", None),), key_model=cache_keys.KeyModel.FORCED_OFF)
+        with mock.patch.dict(cache_keys.CACHE_WRITERS, {("vendor/vm", "*"): row}):
             self.proven_step("run: echo\n", _PinObjects(yml))
             self.assertEqual(self.errors(), [])
 
     def test_unclassified_action_refused(self) -> None:
-        with mock.patch.object(verify_manifest, "CACHE_FREE", frozenset()):
+        with mock.patch.object(cache_keys, "CACHE_FREE", frozenset()):
             self.proven_step("run: echo\n")
             self.assertRefused("CACHE_WRITER_UNMODELLED", "'vendor/vm@", "`CACHE_FREE`")
         # A row classifies one subpath, not its siblings.
@@ -8742,8 +8744,8 @@ class TestActionInputs(unittest.TestCase):
         self.assertRefused("CACHE_WRITER_UNMODELLED", "'vendor/vm@", "['cache-dir']")
 
     def test_cache_writer_row_naming_an_undeclared_input_refused(self) -> None:
-        row = verify_manifest.CacheWriter("vendor/vm", (("save-if", None),))
-        with mock.patch.dict(verify_manifest.CACHE_WRITERS, {("vendor/vm", "*"): row}):
+        row = cache_keys.CacheWriter("vendor/vm", (("save-if", None),), key_model=cache_keys.KeyModel.FORCED_OFF)
+        with mock.patch.dict(cache_keys.CACHE_WRITERS, {("vendor/vm", "*"): row}):
             self.proven_step("run: echo\n")
             self.assertRefused("CACHE_WRITER_ROW_INVALID", "CACHE_WRITERS", "['save-if']")
 

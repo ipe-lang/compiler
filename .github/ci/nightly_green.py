@@ -223,7 +223,7 @@ PRODUCERS: tuple[Producer, ...] = (
                 "linux-static-arm64 (mimalloc)",
                 "windows-static (dlmalloc, MSVC +crt-static)",
                 "freebsd-cross (x86_64-unknown-freebsd, build-only)",
-                "static cache prune (one lock generation)",
+                "static cache prune (unreachable entries)",
             }
         ),
     ),
