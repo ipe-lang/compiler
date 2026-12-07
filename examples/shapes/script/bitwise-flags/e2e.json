@@ -4,7 +4,7 @@
         {
             "args": [],
             "expectExit": 0,
-            "expectStdoutContains": ["read write -", "read write exec", "revoke write -> read - exec"]
+            "expectStdout": "read|write   -> read write -\nread|write|x -> read write exec\nrevoke write -> read - exec\n"
         }
     ]
 }

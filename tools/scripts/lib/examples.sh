@@ -283,7 +283,7 @@ perf_set() { build_set; }
 #     `ipe type-check` clean; a non-compiling one is a shipped regression.
 #   • EXCLUDE an FFI-gated example — one that declares Rust FFI crates
 #     with no generated bindings cache (needs_ffi_install). Its `import Rust.<Crate>`
-#     modules are absent until `ipe install --allow-build-scripts` runs its
+#     modules are absent until `ipe rust install --allow-build-scripts` runs its
 #     sandboxed bindings generation, which the per-commit gate does not do
 #     (build-scripts / network / RCE-sandbox — the Rust-FFI subsystem). That is
 #     an install prerequisite, not a shipped-broken example.

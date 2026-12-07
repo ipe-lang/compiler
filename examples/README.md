@@ -29,7 +29,7 @@ The per-shape demos linked from [`docs/shapes/`](../docs/shapes/) live under
 | web | `shapes/web/server-mount` | A plain-`main` `Task` `Ipe.Server.Http` server that answers a JSON `/health` route AND mounts a full `Ipe.Tea.Web` (TEA) app at `/` behind the same `Server.listen`. `Web.embed` yields a mountable `WebApp` and `Server.mountApp` serves it beside ordinary `Server.get` handlers — one binary, an API and an interactive UI. |
 | script | `shapes/script/release-preflight` | A plain-`main` batch program (no TEA loop): a release-preflight check run to completion. The worked example for the `Ipe.Task` guide and the `do`-notation idiom. |
 | script | `shapes/script/word-frequency` | A plain-`main` batch program: a paragraph reduced to its three most common words via one `List` pipeline (tokenize, tally, rank, take). The worked example for the `Ipe.List` and `Ipe.String` guides and the pipe idiom. |
-| script | `shapes/script/parse-port` | A plain-`main` batch program demonstrating parse-don't-validate: a `String -> Maybe Port` boundary parser so no downstream code re-checks the range. The worked example for the parse-don't-validate idiom. |
+| script | `shapes/script/parse-port` | A plain-`main` batch program demonstrating parse-don't-validate: a `String -> Maybe Net.Port` boundary parser through the opaque `Ipe.Net` port, so no downstream code re-checks the range. The worked example for the parse-don't-validate idiom. |
 
 ## FFI examples
 
@@ -51,3 +51,15 @@ Each example is a self-contained Ipê project. Build it with
 
 For a WASM example, run `ipe dev build <dir> web client` and serve
 `out/www/` with any HTTP server.
+
+## Run contracts
+
+An example that runs to completion carries an `e2e.json` beside its
+`package.ipe`: the arguments of each run, the exit code it must end with, and
+the whole stdout it must print (`expectStdout`, matched byte for byte, final
+newline included). CI's `first-party shapes (build gate)` job builds the
+example, runs it with `ipe dev run`, and fails when either differs, so a
+contract never drifts from what the example prints. A file named like a
+contract but spelled otherwise (`E2E.json`, `e2e-smoke.json`) is refused, as
+is a contract whose example the job did not build. To check one locally, run
+`ipe dev run <dir> --quiet` and compare its output with `expectStdout`.

@@ -2237,7 +2237,7 @@ impl<'a> Printer<'a> {
             Pattern_::PDebugAnything => "Debug._".to_owned(),
             Pattern_::PUnit => "()".to_owned(),
             Pattern_::PVar(s) => self.sym(*s),
-            Pattern_::PInt(n) => n.to_string(),
+            Pattern_::PInt(n) => n.render(),
             Pattern_::PBool(b) => if *b { "True" } else { "False" }.to_owned(),
             Pattern_::PChar(c) => format!("'{}'", escape_char_body(c)),
             Pattern_::PStr(s) => format!("\"{}\"", escape_str_body(s)),
@@ -2512,7 +2512,7 @@ impl<'a> Printer<'a> {
             // projection, where it prints as a token no written callee shares,
             // so a `do` never compares equal to a spelled `Task.andThen` call.
             Expr_::TaskAndThen => "(<-)".to_owned(),
-            Expr_::Int(n) => n.to_string(),
+            Expr_::Int(n) => n.render(),
             Expr_::Float(f) => format_float(*f),
             Expr_::Str(s) => format!("\"{}\"", escape_str_body(s)),
             Expr_::Template(template) => self.triple_str(template.triple()),
@@ -3282,7 +3282,7 @@ impl<'a> Printer<'a> {
 /// literal follows another atom, so it must be parenthesised in atom position.
 const fn is_negative_literal(e: &Expr_) -> bool {
     match e {
-        Expr_::Int(n) => *n < 0,
+        Expr_::Int(n) => n.value() < 0,
         Expr_::Float(f) => f.is_sign_negative(),
         _ => false,
     }
@@ -5444,6 +5444,35 @@ mod tests {
         assert!(
             verify_rewrite(src, &edited).is_ok(),
             "the spliced segments verify"
+        );
+    }
+
+    /// The AST keeps a literal's radix: a rewrite that spells a hex literal's
+    /// value in decimal is refused, while a change of digit case or padding
+    /// is the same literal.
+    #[test]
+    fn verify_rewrite_refuses_a_radix_change() {
+        let src = "module M exposing (x)\n\n\nx =\n    0xff\n";
+        assert!(
+            verify_rewrite(src, &src.replace("0xff", "0x00FF")).is_ok(),
+            "case and padding keep the literal"
+        );
+        let refused = match verify_rewrite(src, &src.replace("0xff", "255")) {
+            Err(FmtError::RoundTrip(fault)) => fault.to_string(),
+            other => format!("not a refusal: {other:?}"),
+        };
+        assert_eq!(refused, "formatted output parsed to a different AST");
+    }
+
+    /// `ipe fmt` writes hex uppercase, padded to 2, 4, 8 or 16 digits.
+    #[test]
+    fn hex_literals_format_uppercase_padded() {
+        let src = "module M exposing (x)\n\n\nx =\n    0xf + 0x663 - 0x1\n";
+        let out = format_source(src);
+        assert!(
+            out.as_deref()
+                .is_ok_and(|o| o.contains("0x0F + 0x0663 - 0x01")),
+            "{out:?}"
         );
     }
 

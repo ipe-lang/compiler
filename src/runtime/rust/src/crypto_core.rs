@@ -20,24 +20,35 @@ use super::*;
 //
 // `Key` and `Mac` make distinct cryptographic roles distinct Rust types so a
 // role-swap (passing a message where a key is expected) is a compile error, not
-// a silent wrong answer. `Key` wraps an opaque `String` blob; `Mac` holds the raw
-// tag bytes tagged with their algorithm width. Callers never inspect either
-// directly; the role is what matters.
+// a silent wrong answer. `Key` holds the raw key bytes, zeroized on drop; `Mac`
+// holds the raw tag bytes tagged with their algorithm. Callers never inspect
+// either directly; the role is what matters.
 
 /// `Crypto.Key` — an opaque cryptographic key obtained from `Key.fromString`,
 /// `Key.fromBytes`, or `Crypto.aesKeyFromPassword` / `Crypto.chachaKeyFromPassword`.
+///
+/// Holds exactly the raw key bytes, non-empty by construction: every
+/// constructor produces raw bytes and every consumer (HMAC, AEAD) reads them,
+/// so a key has one encoding. The buffer is zeroized on drop, clones included.
 ///
 /// Distinct from `String`: passing a `Key` where a message is expected (or
 /// vice-versa) is a compile-time error, not a silent wrong MAC or ciphertext.
 ///
 /// `Clone`: keys are legitimately reused across multiple operations (the
 /// keyfrompassword golden fixture derives the same key twice and uses each once).
-/// NOT `Debug`/`Display`: prevents accidental key material appearing in log
-/// lines or panic messages. `PartialEq` via constant-time compare (same
-/// reasoning as `Secret`: the length check is metadata, but byte equality is
-/// timing-safe via `subtle`).
+/// `Debug` renders `<key>` and the show row withholds it, so key material never
+/// reaches a log line or panic message. `PartialEq` via constant-time compare
+/// (same reasoning as `Secret`: the length check is metadata, but byte equality
+/// is timing-safe via `subtle`).
 #[derive(Clone)]
-pub struct Key(String);
+pub struct Key(zeroize::Zeroizing<Vec<u8>>);
+
+impl Key {
+    /// The raw key bytes.
+    fn as_bytes(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
 
 crate::ct_eq::impl_ct_eq!(Key);
 
@@ -60,10 +71,10 @@ crate::stringify::show_row!("CryptoKey", Redacted(Withhold), [] Key, |_| crate::
 ///
 /// `Clone`: derived. `Debug`: hand-written, renders `Mac(<redacted>)`, the
 /// same marker as its show row, so neither rendering reveals the tag; only the
-/// dev view of `Debug.log` renders its hex. `PartialEq`: constant-time via
-/// [`crate::ct_eq::ct_bytes_eq`] over the raw bytes — same posture as `Key` and
-/// `Secret`. The derived early-exit `PartialEq` is structurally excluded: adding
-/// `#[derive(PartialEq)]` alongside the `impl_ct_eq!` invocation is a hard E0119
+/// dev view of `Debug.log` renders its hex. `PartialEq`: the algorithm tag
+/// first, then [`crate::ct_eq::ct_bytes_eq`] over the raw bytes in constant
+/// time — same posture as `Key` and `Secret`. The derived early-exit
+/// `PartialEq` is structurally excluded: adding `#[derive(PartialEq)]` alongside the `impl_ct_eq!` invocation is a hard E0119
 /// compile error (conflicting impls), so the class is closed by construction.
 #[derive(Clone)]
 pub struct Mac(MacTag);
@@ -105,7 +116,7 @@ impl std::fmt::Debug for Mac {
     }
 }
 
-crate::ct_eq::impl_ct_eq!(Mac);
+crate::ct_eq::impl_ct_eq!(tagged Mac);
 
 crate::stringify::show_row!(
     "CryptoMac",
@@ -122,11 +133,11 @@ crate::stringify::show_row!(
 /// representation and a digest-taking verifier reads its algorithm from the
 /// tag. `Crypto.digestToBytes` / `Crypto.digestToHex` are the only extraction
 /// paths. `Debug` renders `Digest(<redacted>)`, the same marker as its show row;
-/// only the dev view of `Debug.log` renders its hex. `PartialEq` is
-/// constant-time over the raw bytes (`impl_ct_eq!`), as for `Mac`: a digest is
-/// routinely compared against an expected value (a content hash, a PKCE
-/// challenge), and the widths of the four algorithms differ, so two digests of
-/// different algorithms are never equal.
+/// only the dev view of `Debug.log` renders its hex. `PartialEq` compares the
+/// algorithm tag first, then the raw bytes in constant time
+/// (`impl_ct_eq!(tagged …)`), as for `Mac`: a digest is routinely compared
+/// against an expected value (a content hash, a PKCE challenge), and two
+/// digests of different algorithms are never equal, whatever their widths.
 #[derive(Clone)]
 pub struct Digest(DigestTag);
 
@@ -192,7 +203,7 @@ impl std::fmt::Debug for Digest {
     }
 }
 
-crate::ct_eq::impl_ct_eq!(Digest);
+crate::ct_eq::impl_ct_eq!(tagged Digest);
 
 crate::stringify::show_row!(
     "CryptoDigest",
@@ -214,35 +225,39 @@ pub fn crypto_digest_to_hex(digest: Digest) -> String {
     digest.to_hex()
 }
 
-/// Crate-internal raw promotion of a `String` to a `Key`, with no validation.
-/// The ONLY sanctioned no-check path — the password-derivation kernels use it
-/// on PBKDF2 output (always a valid 32-byte blob). Public construction goes
-/// through `crypto_key_from_string` / `crypto_key_from_bytes`, which validate.
-/// Gated to `crypto`: its only callers are the password-derivation kernels,
-/// which are `crypto`-only, so it is absent (not dead) in a `crypto-core`-only build.
+/// Crate-internal promotion of a derived 32-byte key to a `Key`.
+///
+/// The ONLY sanctioned no-check path: the password-derivation kernels use it on
+/// PBKDF2 output. Typed over a fixed width so only a fixed-width derivation can
+/// promote; public construction goes through `crypto_key_from_string` /
+/// `crypto_key_from_bytes`. Gated to `crypto`: its only callers are the
+/// password-derivation kernels, so it is absent (not dead) in a
+/// `crypto-core`-only build.
 #[cfg(feature = "crypto")]
-pub(crate) fn crypto_key_promote(s: String) -> Key {
-    Key(s)
+pub(crate) fn crypto_key_promote(bytes: &[u8; 32]) -> Key {
+    Key(zeroize::Zeroizing::new(bytes.to_vec()))
 }
 
-/// `Key.fromString : String -> Maybe Key` — construction boundary: parse a
-/// candidate key `String` into a typed `Key`. An empty key is rejected
-/// (`Nothing`) — it is a valid key for no algorithm — so a caller cannot forge
-/// an empty-keyed MAC or cipher. The byte content is otherwise opaque; the role
-/// is distinct.
+/// `Key.fromString : String -> Maybe Key` — the UTF-8 bytes of `s` as a key.
+///
+/// An empty key is rejected (`Nothing`) — it is a valid key for no algorithm —
+/// so a caller cannot forge an empty-keyed MAC or cipher. The bytes are taken
+/// as given, with no hex or other decoding.
 #[must_use]
 pub fn crypto_key_from_string(s: String) -> IpeMaybe<Key> {
-    if s.is_empty() {
-        return IpeMaybe::Nothing;
-    }
-    IpeMaybe::Just(Key(s))
+    crypto_key_from_bytes(s.into_bytes())
 }
 
-/// `Key.fromBytes : String -> Maybe Key` — the byte-string construction
-/// boundary (Ipê `Bytes` is `String`). Same validation as `fromString`.
+/// `Key.fromBytes : Bytes -> Maybe Key` — the raw bytes as a key, any byte values.
+///
+/// An empty buffer is rejected (`Nothing`), as for `fromString`.
 #[must_use]
-pub fn crypto_key_from_bytes(s: String) -> IpeMaybe<Key> {
-    crypto_key_from_string(s)
+pub fn crypto_key_from_bytes(bytes: Vec<u8>) -> IpeMaybe<Key> {
+    let bytes = zeroize::Zeroizing::new(bytes);
+    if bytes.is_empty() {
+        return IpeMaybe::Nothing;
+    }
+    IpeMaybe::Just(Key(bytes))
 }
 
 /// `Mac.toHex : Mac -> String` — the single extraction boundary: render the
@@ -277,16 +292,15 @@ pub fn crypto_mac_from_hex(s: String) -> IpeMaybe<Mac> {
     IpeMaybe::Nothing
 }
 
-/// Crate-internal `Key` unwrap — the sibling `crypto` module's typed AEAD
-/// wrappers (`crypto_aes_gcm_encrypt_key` / `crypto_chacha20_encrypt_key` / …)
-/// recover the raw key blob to forward to the AEAD primitives. `pub(crate)` so the
-/// opaque key material still cannot escape the runtime crate. Gated to its only
-/// consumers, the native AEAD wrappers in `crypto.rs`; on wasm32 no
-/// caller can unwrap a key.
+/// Crate-internal borrow of a `Key`'s raw bytes for the AEAD wrappers in `crypto.rs`.
+///
+/// Borrowed, so no unscrubbed copy of the key escapes the zeroized buffer.
+/// Gated to its only consumers, the native AEAD wrappers; on wasm32 no caller
+/// can read a key.
 #[cfg(all(feature = "crypto", not(target_arch = "wasm32")))]
 #[must_use]
-pub(crate) fn crypto_key_reveal(key: Key) -> String {
-    key.0
+pub(crate) fn crypto_key_reveal(key: &Key) -> &[u8] {
+    key.as_bytes()
 }
 
 // `Crypto.randomBytes : Int -> Task Error String`. Returns entropy as a
@@ -487,7 +501,7 @@ pub fn crypto_hmac_sha256_key(key: Key, msg: Vec<u8>) -> Mac {
     // IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — structurally-dead HMAC InvalidLength; a loud .expect is safer than a dead Result Err a caller can mishandle into a wrong MAC [ledger #1]
     #[allow(clippy::expect_used)]
     let mut mac =
-        HmacSha256::new_from_slice(key.0.as_bytes()).expect("Hmac<Sha256> accepts any key length");
+        HmacSha256::new_from_slice(key.as_bytes()).expect("Hmac<Sha256> accepts any key length");
     mac.update(&msg);
     Mac(MacTag::HmacSha256(mac.finalize().into_bytes()))
 }
@@ -501,7 +515,7 @@ pub fn crypto_hmac_sha512_key(key: Key, msg: Vec<u8>) -> Mac {
     // IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — structurally-dead HMAC InvalidLength; a loud .expect is safer than a dead Result Err a caller can mishandle into a wrong MAC [ledger #1]
     #[allow(clippy::expect_used)]
     let mut mac =
-        HmacSha512::new_from_slice(key.0.as_bytes()).expect("Hmac<Sha512> accepts any key length");
+        HmacSha512::new_from_slice(key.as_bytes()).expect("Hmac<Sha512> accepts any key length");
     mac.update(&msg);
     Mac(MacTag::HmacSha512(mac.finalize().into_bytes()))
 }
@@ -690,9 +704,10 @@ mod tests_core {
     // test-setup error and fails the test rather than silently skipping.
     fn key_of(m: IpeMaybe<Key>) -> Key {
         match m {
-            IpeMaybe::Just(k) => k,
-            IpeMaybe::Nothing => panic!("test key construction returned Nothing"),
+            IpeMaybe::Just(k) => Some(k),
+            IpeMaybe::Nothing => None,
         }
+        .expect("test key construction returned Nothing")
     }
 
     const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -868,16 +883,64 @@ TsgxkiXH9sjXrPHT1hXn2tKCv9MkR8MD1Ndh6jo7inBZUK0YG7H6Jx0CAwEAAQ==
         );
     }
 
-    /// `crypto_key_from_bytes` is an alias for `crypto_key_from_string` with
-    /// identical byte semantics; both paths produce the same MAC.
+    /// `crypto_key_from_string` keys on the string's UTF-8 bytes: the same bytes
+    /// through `crypto_key_from_bytes` produce the same key and the same MAC.
     #[test]
     fn key_from_bytes_same_as_key_from_string() {
         let raw: String = (0..20).map(|_| '\u{000b}').collect();
         let k1 = key_of(crypto_key_from_string(raw.clone()));
-        let k2 = key_of(crypto_key_from_bytes(raw));
+        let k2 = key_of(crypto_key_from_bytes(raw.into_bytes()));
+        assert!(k1 == k2, "the same key bytes must build equal keys");
         let mac1 = crypto_hmac_sha256_key(k1, b"data".to_vec());
         let mac2 = crypto_hmac_sha256_key(k2, b"data".to_vec());
         assert_eq!(crypto_mac_to_hex(mac1), crypto_mac_to_hex(mac2));
+    }
+
+    /// An empty key is refused on both construction paths.
+    #[test]
+    fn empty_key_is_refused() {
+        assert!(matches!(
+            crypto_key_from_bytes(Vec::new()),
+            IpeMaybe::Nothing
+        ));
+        assert!(matches!(
+            crypto_key_from_string(String::new()),
+            IpeMaybe::Nothing
+        ));
+        assert!(matches!(crypto_key_from_bytes(vec![0]), IpeMaybe::Just(_)));
+    }
+
+    /// A key that is not valid UTF-8 is representable and keys HMAC on its raw
+    /// bytes: RFC 4231 case 6 (key `0xaa` × 131, larger than the block size).
+    #[test]
+    fn non_utf8_key_matches_rfc4231_case_6() {
+        let message = b"Test Using Larger Than Block-Size Key - Hash Key First".to_vec();
+        let mac256 = crypto_hmac_sha256_key(
+            key_of(crypto_key_from_bytes(vec![0xaa; 131])),
+            message.clone(),
+        );
+        assert_eq!(
+            crypto_mac_to_hex(mac256),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+        let mac512 =
+            crypto_hmac_sha512_key(key_of(crypto_key_from_bytes(vec![0xaa; 131])), message);
+        assert_eq!(
+            crypto_mac_to_hex(mac512),
+            "80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f3526b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598"
+        );
+    }
+
+    /// A key built from raw bytes renders as `<key>` in `Debug` and as the
+    /// redaction marker in its show row; neither carries the bytes.
+    #[test]
+    fn bytes_built_key_is_never_rendered() {
+        use crate::stringify::IpeStringify as _;
+        let key = key_of(crypto_key_from_bytes(vec![0xde, 0xad]));
+        assert_eq!(format!("{key:?}"), "<key>");
+        let shown = key.ipe_show();
+        assert_eq!(shown, crate::stringify::REDACTED_SHOW);
+        assert!(!shown.to_lowercase().contains("dead"), "{shown}");
     }
 
     /// `Key`'s `Debug` impl MUST redact key material — never "<key-bytes>".
@@ -1213,6 +1276,8 @@ TsgxkiXH9sjXrPHT1hXn2tKCv9MkR8MD1Ndh6jo7inBZUK0YG7H6Jx0CAwEAAQ==
                     "(String);",
                     "(Vec<u8>)",
                     "(Vec<u8>);",
+                    "(zeroize::Zeroizing<Vec<u8>>)",
+                    "(zeroize::Zeroizing<Vec<u8>>);",
                     "(MacTag)",
                     "(MacTag);",
                     "(DigestTag)",

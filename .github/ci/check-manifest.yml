@@ -212,6 +212,7 @@ checks:
         - python3 .github/ci/test_ipe_fmt_check.py -v
         - python3 .github/ci/test_cache_prune.py -v
         - python3 .github/ci/test_supply_chain_scope.py -v
+        - python3 .github/ci/test_example_contract.py -v
         - python3 .github/ci/check_required_set.py
   - context: manifest-lock-consistency
     disposition: gate
