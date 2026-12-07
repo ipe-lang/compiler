@@ -11246,9 +11246,10 @@ class TestPinnedSetAudited(unittest.TestCase):
             f"- run: {_AUDIT_RUN}\n- run: cargo audit --file other/Cargo.lock --ignore=RUSTSEC-2026-0001\n",
             disposition="informational",
         )
-        self.assertEqual(len(errors), 2, errors)
+        self.assertEqual(len(errors), 3, errors)
         self.assertIn("ignores an advisory on the command line", errors[0])
         self.assertIn("no `gate` producer job runs `cargo audit`", errors[1])
+        self.assertIn("runs a supply-chain judge", errors[2])
 
     def test_other_lockfile_refused(self) -> None:
         for run in ("cargo audit --file other/Cargo.lock", "cargo audit -f examples/out/Cargo.lock", "cargo audit --no-fetch"):
@@ -11277,10 +11278,12 @@ class TestPinnedSetAudited(unittest.TestCase):
         self.assert_refused(self.errors(f"- env:\n    CARGO_HOME: /tmp/x\n  run: {_AUDIT_RUN}\n"), "['env']")
         self.assert_refused(self.errors(f"- shell: sh\n  run: {_AUDIT_RUN}\n"), "['shell']")
 
-    def test_audit_only_in_informational_job_refused(self) -> None:
-        for disposition in ("informational", "nightly-gate"):
-            with self.subTest(disposition=disposition):
-                self.assert_refused(self.errors(disposition=disposition), "no `gate` producer job runs `cargo audit`")
+    def test_audit_only_in_a_non_gate_job_refused(self) -> None:
+        self.assert_refused(self.errors(disposition="nightly-gate"), "no `gate` producer job runs `cargo audit`")
+        errors = self.errors(disposition="informational")
+        self.assertEqual(len(errors), 2, errors)
+        self.assertIn("no `gate` producer job runs `cargo audit`", errors[0])
+        self.assertIn("runs a supply-chain judge", errors[1])
 
     def test_internal_without_aggregator_refused(self) -> None:
         leg = {"context": "cargo-deny-leg", "disposition": "informational", "producer": "security.yml", "internal": True}
@@ -11316,6 +11319,44 @@ class TestPinnedSetAudited(unittest.TestCase):
         raw = [{"context": "cargo-deny", "disposition": "gate", "producer": "security.yml"}, leg, agg]
         verify_manifest.check_pinned_set_audited(wfs, [verify_manifest.ManifestEntry.parse(e) for e in raw], found)
         self.assertEqual(found, [])
+
+    def _judge_leg(self, run: str, disposition: str) -> list[str]:
+        leg = {"context": "static-leg", "disposition": disposition, "producer": "security.yml"}
+        if disposition == "informational":
+            leg["owner"] = "release"
+        else:
+            leg["guards"] = "Security"
+        _write(
+            os.path.join(self.root, "workflows", "security.yml"),
+            "on: push\njobs:\n"
+            f"  cargo-deny:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {_AUDIT_RUN}\n"
+            f"  leg:\n    name: static-leg\n    runs-on: ubuntu-latest\n    steps:\n      - run: {run}\n",
+        )
+        found: list[str] = []
+        wfs = _load(self.root, found)
+        raw = [{"context": "cargo-deny", "disposition": "gate", "producer": "security.yml"}, leg]
+        verify_manifest.check_pinned_set_audited(wfs, [verify_manifest.ManifestEntry.parse(e) for e in raw], found)
+        return found
+
+    def test_informational_supply_chain_judge_refused(self) -> None:
+        for run in (
+            "cargo audit --file out/rust/Cargo.lock",
+            "cargo deny --all-features check advisories",
+            "cargo-deny check bans",
+            "cd out && cargo audit",
+        ):
+            with self.subTest(run=run):
+                self.assert_refused(self._judge_leg(run, "informational"), "runs a supply-chain judge")
+
+    def test_gated_supply_chain_judge_passes(self) -> None:
+        for disposition in ("nightly-gate", "gate"):
+            with self.subTest(disposition=disposition):
+                self.assertEqual(self._judge_leg("cargo audit --file out/rust/Cargo.lock", disposition), [])
+
+    def test_informational_without_a_judge_passes(self) -> None:
+        for run in ("cargo deny --version", "cargo build --release", "cargo-deny fetch"):
+            with self.subTest(run=run):
+                self.assertEqual(self._judge_leg(run, "informational"), [])
 
     def test_current_tree_passes(self) -> None:
         errors: list[str] = []

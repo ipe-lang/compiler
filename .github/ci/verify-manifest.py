@@ -673,6 +673,10 @@ skipped. Limits are listed on `check_workflow_steps`. Likewise mold is
       (b) Every `internal: true` entry's job is named in the `aggregates:`
       of another, non-internal entry of the same producer, else its result
       reaches no surface at all.
+      (c) A context whose producer job runs a supply-chain judge (`cargo
+      audit`, or `cargo deny` with `check`) guards Security, so it is never
+      `informational`: its red is a shipped advisory, license or ban, and
+      must reach the merge decision or the nightly verdict.
   LIMIT (checks 15, 16, 20, 22): a cargo line is read as run, not proven
   to reach its step's exit status — `cargo .. || true`, an `exit 0` before
   it, `set +e`, `if ! cargo ..` or a pipeline without `pipefail` are not
@@ -2352,6 +2356,7 @@ INLINE_DECIDERS: dict[tuple[str, str], str] = {
     ("playground.yml", "build"): "Build ipe-wasm (wasm32-unknown-unknown)",
     ("playground.yml", "playground-jail-run"): "Run jail-runner tests (unit + sandbox security proofs)",
     ("static.yml", "linux-cfree-gate"): "C-free refusal gates",
+    ("static.yml", "linux-static-x64"): "cargo audit (emitted lockfile)",
     ("toolchain-emit.yml", "toolchain-emit"): "Emit and build the default app on ${{ matrix.channel }}, warnings denied",
     ("trust-root-diff.yml", "trust-root-diff"): "Judge the PR against the trusted CODEOWNERS",
 }
@@ -9742,6 +9747,18 @@ def _working_directory(node: object) -> object:
     return run.get("working-directory") if isinstance(run, dict) else None
 
 
+def _judges_supply_chain(words: list[str]) -> bool:
+    """`words` runs `cargo audit` or `cargo deny ... check`."""
+    if _audit_args(words) is not None:
+        return True
+    for at, word in enumerate(words):
+        base = posixpath.basename(word)
+        rest = words[at + 1 :]
+        if base == "cargo-deny" or (base == "cargo" and "deny" in rest):
+            return "check" in rest
+    return False
+
+
 def _gating_audit_refusal(wf: Workflow, job: WorkflowJob, step: dict) -> str | None:
     """Why `step` (a step of a `gate` producer job that runs cargo-audit) does
     not judge the whole pinned set on every run, or None when it does."""
@@ -9811,6 +9828,28 @@ def check_pinned_set_audited(wfs: WorkflowSet, typed_entries: list[ManifestEntry
             f"lockfile-wide as an unconditional root step ({detail}); every emitted lock is seeded "
             "from it, so its advisories would ship unjudged; refused"
         )
+    by_context = {e.context: e for e in typed_entries}
+    for wf in wfs.workflows:
+        for job in wf.jobs:
+            steps = job.raw.get("steps")
+            judges = any(
+                _judges_supply_chain(words)
+                for step in (steps if isinstance(steps, list) else [])
+                if isinstance(step, dict) and isinstance(step.get("run"), str)
+                for line in _joined_lines(step["run"])
+                for words in _shell_commands(line) or []
+            )
+            if not judges:
+                continue
+            for ctx in job.contexts:
+                entry = by_context.get(ctx)
+                if entry is not None and entry.disposition == "informational":
+                    errors.append(
+                        f"check 32: {ctx!r} ({wf.fname} job `{job.job_id}`) runs a supply-chain judge "
+                        "(`cargo audit` / `cargo deny check`) but is `informational`, so its red reaches "
+                        "no merge decision and no nightly verdict; classify it `gate` or `nightly-gate` "
+                        "with `guards: Security`; refused"
+                    )
     for entry in typed_entries:
         if not entry.internal:
             continue

@@ -14,7 +14,9 @@
 #   5. supply-chain: `cargo audit` over the emitted crate's lockfile — static
 #      linking freezes every dep into the artifact, so the advisory gate must
 #      cover the exact frozen set — with the lockfile uploaded as the
-#      version-manifest artifact.
+#      version-manifest artifact. The x64 legs are `nightly-gate` guarding
+#      Security; the required-path audit is security.yml's over the root
+#      `Cargo.lock`, the set every emitted lock is seeded from.
 #
 # Matrix: dlmalloc (the pure-Rust default) and mimalloc (the explicit C
 # opt-in — kept green so the acknowledged path cannot rot).

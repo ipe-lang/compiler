@@ -701,15 +701,15 @@ checks:
     producer: static.yml
     guards: Security
   - context: "linux-static-x64 (dlmalloc)"
-    disposition: informational
+    disposition: nightly-gate
     producer: static.yml
-    owner: release
-    note: portability build (matrix leg); a red is a build-portability regression, not a guarantee.
+    guards: Security
+    note: static portability build plus `cargo audit` of the frozen emitted lockfile (matrix leg).
   - context: "linux-static-x64 (mimalloc)"
-    disposition: informational
+    disposition: nightly-gate
     producer: static.yml
-    owner: release
-    note: portability build (matrix leg).
+    guards: Security
+    note: static portability build plus `cargo audit` of the frozen emitted lockfile (matrix leg).
   - context: "linux-static-arm64 (dlmalloc)"
     disposition: informational
     producer: static.yml
