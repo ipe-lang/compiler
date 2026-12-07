@@ -130,8 +130,8 @@ redis = { version = "0.27", features = ["tokio-comp"], optional = true }
 # / regex-syntax subtree.
 regex = { version = "1", optional = true }
 # Exact Unicode General_Category lookup. Optional, behind the `char-category`
-# feature: the `char_category.rs` module (the `Ipe.Char` `isAlpha`/`isDigit`/
-# `isLower`/`isUpper`/`isAlphaNum` predicates) is its sole consumer. Those
+# feature: the `char_category.rs` module (the `Ipe.Char` `isAlpha`/
+# `isUnicodeDigit`/`isLower`/`isUpper`/`isAlphaNum` predicates) is its sole consumer. Those
 # predicates key off precise GCs (Nd / L* / Ll / Lu), narrower than Rust std's
 # `char::is_numeric`/`is_lowercase`/`is_uppercase` (which fold in No/Nl,
 # Other_Lowercase, Other_Uppercase). A program that reaches none of them drops
@@ -397,8 +397,8 @@ secret = ["dep:zeroize", "dep:subtle", "crypto-core"]
 # numeric SQL columns through `rust_decimal`, so `db` implies this. A program
 # that reaches no `Decimal.*`/`Money.*` kernel and no `Db` surface drops the crate.
 decimal = ["dep:rust_decimal"]
-# `Ipe.Char` General_Category predicates (`isAlpha`/`isDigit`/`isLower`/`isUpper`/
-# `isAlphaNum`): the `unicode-general-category` crate + the `char_category.rs`
+# `Ipe.Char` General_Category predicates (`isAlpha`/`isUnicodeDigit`/`isLower`/
+# `isUpper`/`isAlphaNum`): the `unicode-general-category` crate + the `char_category.rs`
 # module. A standalone leaf — no surface implies it. A program that reaches only
 # the std-only `Ipe.Char` kernels (or none) drops the crate.
 char-category = ["dep:unicode-general-category"]
