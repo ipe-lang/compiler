@@ -20,12 +20,16 @@ shape that would make that judgement ambiguous or unbounded, is a
 A hole is a family hole unless it is a `hashFiles` digest or lies past the
 longest `restore-keys` line of its step (a restore falls back to the newest
 entry under that prefix, so the holes past it pick a generation); within one
-family only the newest generation is restored.
+family only the newest generation is restored. Each `restore-keys` line is
+also kept typed: on a miss the restore takes the newest entry the line opens,
+whichever template (or none) saved it, so a line ending in a hole (which
+leaves unsaid where the hole ends) is refused.
 """
 
 from __future__ import annotations
 
 import enum
+import posixpath
 import re
 from dataclasses import dataclass, field
 
@@ -236,6 +240,10 @@ class KeyTemplate:
     segments: tuple[Segment, ...]
     family_end: int
     sites: tuple[str, ...]
+    # Every `restore-keys` line of every site, typed: a restore that misses
+    # `key` takes the newest `main` entry whose key opens with one of these,
+    # whichever template (or none) saved it.
+    restore_prefixes: tuple[tuple[Segment, ...], ...]
 
     @property
     def holes(self) -> tuple[Hole, ...]:
@@ -266,60 +274,91 @@ class KeyTemplate:
         the token-class claim removed, every enumerated domain kept."""
         return self._parses(key, cap, widened=True)
 
-    def _ends(self, hole: Hole, key: str, off: int, widened: bool) -> list[int]:
-        if hole.kind.enumerated:
-            return sorted({off + len(v) for v in hole.domain if key.startswith(v, off)})
-        if hole.kind is HoleKind.HASH_FILES:
-            ends = [off]
-            if _HEX64.match(key, off) is not None:
-                ends.append(off + _HASH_LEN)
-            return ends
-        if widened:
-            return list(range(off + 1, len(key) + 1))
-        m = OPAQUE_TOKEN.match(key, off)
-        return [] if m is None else list(range(off + 1, m.end() + 1))
+    def prefix_parses(self, prefix_index: int, key: str, *, cap: int = 2) -> list[Binding]:
+        """Up to `cap` distinct ways the tree's values make `restore_prefixes[prefix_index]` open `key`."""
+        return _match(self.restore_prefixes[prefix_index], key, cap, widened=False, anchored=False)
+
+    def claim_widened_prefix_parses(self, prefix_index: int, key: str, *, cap: int = 2) -> list[Binding]:
+        """`prefix_parses` with the token-class claim removed, as `claim_widened_parses`."""
+        return _match(self.restore_prefixes[prefix_index], key, cap, widened=True, anchored=False)
 
     def _parses(self, key: str, cap: int, widened: bool) -> list[Binding]:
-        segs = self.segments
-        memo: dict[tuple[int, int], int] = {}
+        return _match(self.segments, key, cap, widened=widened, anchored=True)
 
-        def count(i: int, off: int) -> int:
-            if i == len(segs):
-                return 1 if off == len(key) else 0
-            if (i, off) in memo:
-                return memo[(i, off)]
-            seg = segs[i]
-            n = 0
-            if isinstance(seg, Lit):
-                if key.startswith(seg.text, off):
-                    n = count(i + 1, off + len(seg.text))
-            else:
-                for end in self._ends(seg, key, off, widened):
-                    n = min(cap, n + count(i + 1, end))
-                    if n >= cap:
-                        break
-            memo[(i, off)] = n
-            return n
 
-        out: list[Binding] = []
+def _ends(hole: Hole, key: str, off: int, widened: bool) -> list[int]:
+    """Every offset at which `hole`, starting at `off`, can end in `key`."""
+    if hole.kind.enumerated:
+        return sorted({off + len(v) for v in hole.domain if key.startswith(v, off)})
+    if hole.kind is HoleKind.HASH_FILES:
+        ends = [off]
+        if _HEX64.match(key, off) is not None:
+            ends.append(off + _HASH_LEN)
+        return ends
+    if widened:
+        return list(range(off + 1, len(key) + 1))
+    m = OPAQUE_TOKEN.match(key, off)
+    return [] if m is None else list(range(off + 1, m.end() + 1))
 
-        def walk(i: int, off: int, acc: tuple[str, ...]) -> None:
-            if len(out) >= cap or count(i, off) == 0:
+
+def _match(segs: tuple[Segment, ...], key: str, cap: int, *, widened: bool, anchored: bool) -> list[Binding]:
+    """Up to `cap` distinct bindings of `segs`' holes that render `key`
+    (`anchored`) or a prefix of it (not `anchored`, a `restore-keys` line)."""
+    memo: dict[tuple[int, int], int] = {}
+
+    def count(i: int, off: int) -> int:
+        if i == len(segs):
+            return 1 if off == len(key) or not anchored else 0
+        if (i, off) in memo:
+            return memo[(i, off)]
+        seg = segs[i]
+        n = 0
+        if isinstance(seg, Lit):
+            if key.startswith(seg.text, off):
+                n = count(i + 1, off + len(seg.text))
+        else:
+            for end in _ends(seg, key, off, widened):
+                n = min(cap, n + count(i + 1, end))
+                if n >= cap:
+                    break
+        memo[(i, off)] = n
+        return n
+
+    out: list[Binding] = []
+
+    def walk(i: int, off: int, acc: tuple[str, ...]) -> None:
+        if len(out) >= cap or count(i, off) == 0:
+            return
+        if i == len(segs):
+            out.append(acc)
+            return
+        seg = segs[i]
+        if isinstance(seg, Lit):
+            walk(i + 1, off + len(seg.text), acc)
+            return
+        for end in _ends(seg, key, off, widened):
+            walk(i + 1, end, acc + (key[off:end],))
+            if len(out) >= cap:
                 return
-            if i == len(segs):
-                out.append(acc)
-                return
-            seg = segs[i]
-            if isinstance(seg, Lit):
-                walk(i + 1, off + len(seg.text), acc)
-                return
-            for end in self._ends(seg, key, off, widened):
-                walk(i + 1, end, acc + (key[off:end],))
-                if len(out) >= cap:
-                    return
 
-        walk(0, 0, ())
-        return out
+    walk(0, 0, ())
+    return out
+
+
+def render(segs: tuple[Segment, ...], binding: Binding) -> str:
+    """The text `segs` render to with their holes bound to `binding`, in order."""
+    holes = sum(isinstance(seg, Hole) for seg in segs)
+    if holes != len(binding):
+        raise ValueError(f"{len(binding)} values bind {holes} holes")
+    out: list[str] = []
+    n = 0
+    for seg in segs:
+        if isinstance(seg, Lit):
+            out.append(seg.text)
+        else:
+            out.append(binding[n])
+            n += 1
+    return "".join(out)
 
 
 @dataclass(frozen=True)
@@ -386,6 +425,16 @@ def _matrix_domains(strategy: object) -> dict[str, frozenset[str] | str] | str:
     return {k: (frozenset(v) if isinstance(v, set) else v) for k, v in axes.items()}
 
 
+def local_action_name(uses: object) -> str | None:
+    """The `.github/actions/<name>` directory a local `uses:` runs, however it
+    is spelled (`./.github/actions/x/` and `./.github/actions/./x` run `x`),
+    or None for any other `uses:`."""
+    if not isinstance(uses, str) or not uses.startswith("./"):
+        return None
+    head, _, name = posixpath.normpath(uses).rpartition("/")
+    return name if head == LOCAL_ACTION_PREFIX.removeprefix("./").rstrip("/") and name else None
+
+
 def _input_domains(action: dict, callers: list[tuple[str, dict]]) -> dict[str, frozenset[str] | str] | str:
     """Every declared input of a composite with each value a caller can give
     it: a literal `with:` value, or its `default` (`""` when it has none) when
@@ -399,7 +448,12 @@ def _input_domains(action: dict, callers: list[tuple[str, dict]]) -> dict[str, f
         values: set[str] = set()
         why: str | None = None
         for where, with_ in callers:
-            raw = with_.get(inp, default)
+            # Input names are case-insensitive: `with: {V: x}` sets input `v`.
+            given = [v for k, v in with_.items() if isinstance(k, str) and k.casefold() == str(inp).casefold()]
+            if len(given) > 1:
+                why = f"{where} passes input {inp!r} {len(given)} times under different cases"
+                break
+            raw = given[0] if given else default
             text = _scalar(raw)
             if text is None:
                 why = f"{where} passes input {inp!r} as {raw!r}, not a literal"
@@ -565,6 +619,7 @@ def _restore_template(
         errors.append(KeyRefusal(at, f"key {key!r}: {segs}"))
         return None
     family_end = len(segs)
+    prefixes: list[tuple[Segment, ...]] = []
     raw = step.get("with", {}).get("restore-keys")
     if raw is not None:
         if not isinstance(raw, str):
@@ -577,14 +632,18 @@ def _restore_template(
             if isinstance(pre, str):
                 errors.append(KeyRefusal(at, f"restore key {ln!r}: {pre}"))
                 return None
+            if isinstance(pre[-1], Hole):
+                errors.append(KeyRefusal(at, f"restore key {ln!r} ends in hole `{pre[-1].name}`, so the keys it opens do not say where the hole ends"))
+                return None
             n = _prefix_len(pre, segs)
             if n is None:
                 errors.append(KeyRefusal(at, f"restore key {ln!r} is not a prefix of key {key!r}"))
                 return None
             longest = max(longest, n)
+            prefixes.append(pre)
         if lines:
             family_end = longest
-    return KeyTemplate(key, segs, family_end, (at,))
+    return KeyTemplate(key, segs, family_end, (at,), tuple(prefixes))
 
 
 def _merge(templates: list[KeyTemplate], errors: list[KeyRefusal]) -> tuple[KeyTemplate, ...]:
@@ -602,7 +661,10 @@ def _merge(templates: list[KeyTemplate], errors: list[KeyRefusal]) -> tuple[KeyT
                 segs.append(Hole(a.kind, a.domain | b.domain, a.name))
             else:
                 segs.append(a)
-        by_text[t.text] = KeyTemplate(t.text, tuple(segs), max(seen.family_end, t.family_end), seen.sites + t.sites)
+        prefixes = seen.restore_prefixes + tuple(p for p in t.restore_prefixes if p not in seen.restore_prefixes)
+        by_text[t.text] = KeyTemplate(
+            t.text, tuple(segs), max(seen.family_end, t.family_end), seen.sites + t.sites, prefixes
+        )
     for t in by_text.values():
         for h in t.holes:
             if len(h.domain) > MAX_DOMAIN_VALUES:
@@ -633,10 +695,10 @@ def declared_templates(workflows: dict[str, object], actions: dict[str, object])
                 continue
             where = f"{name} job {job_id!r}"
             for i, st in enumerate(job["steps"]):
-                uses = st.get("uses") if isinstance(st, dict) else None
-                if isinstance(uses, str) and uses.startswith(LOCAL_ACTION_PREFIX):
+                local = local_action_name(st.get("uses")) if isinstance(st, dict) else None
+                if local is not None:
                     w = st.get("with")
-                    callers.setdefault(uses.removeprefix(LOCAL_ACTION_PREFIX), []).append(
+                    callers.setdefault(local, []).append(
                         (f"{where} step {i}", w if isinstance(w, dict) else {})
                     )
             if _has_cache_key_step(job["steps"]):
@@ -654,7 +716,7 @@ def declared_templates(workflows: dict[str, object], actions: dict[str, object])
             if isinstance(other_doc, dict)
             and isinstance(other_doc.get("runs"), dict)
             and isinstance(other_doc["runs"].get("steps"), list)
-            and any(isinstance(st, dict) and st.get("uses") == f"{LOCAL_ACTION_PREFIX}{name}" for st in other_doc["runs"]["steps"])
+            and any(isinstance(st, dict) and local_action_name(st.get("uses")) == name for st in other_doc["runs"]["steps"])
         )
         where = f"action {name!r}"
         if nested:

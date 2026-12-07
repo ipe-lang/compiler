@@ -877,6 +877,98 @@ class TestDeclaredLiveness(unittest.TestCase):
         with self.assertRaises(TypeError):
             keys.CacheWriter("x")  # type: ignore[call-arg]
 
+    def test_a_restore_prefix_reaches_an_entry_no_key_template_produces(self) -> None:
+        # The literal past the restore-keys prefix moved (v1 -> v2): until a
+        # v2 entry is saved, a miss restores the newest v1 entry by prefix.
+        declared = cache_budget.declared_families(
+            *cache_tree(restore("tool-${{ runner.os }}-v2-${{ hashFiles('x') }}", "tool-${{ runner.os }}-"))
+        )
+        old = entry(1, "tool-Linux-v1-" + HEX_A, "2026-12-04T00:00:00Z")
+        older = entry(2, "tool-Linux-v1-" + HEX_B, "2026-12-03T00:00:00Z")
+        self.assertEqual(cache_budget.classify([old, older], declared), {1: cache_budget.Live(), 2: NO_TEMPLATE})
+        new = entry(3, "tool-Linux-v2-" + HEX_A, "2026-12-05T00:00:00Z")
+        self.assertEqual(
+            cache_budget.classify([old, older, new], declared), {1: NO_TEMPLATE, 2: NO_TEMPLATE, 3: cache_budget.Live()}
+        )
+        self.assertEqual(unreachable([old, older], declared), [2])
+
+    def test_a_restore_prefix_reaches_another_templates_older_generation(self) -> None:
+        # Template `b`'s family is (os); its older generation is still the
+        # newest entry template `a`'s restore prefix opens under `tool-Linux-b0`.
+        declared = cache_budget.declared_families(
+            *cache_tree(
+                restore("tool-${{ runner.os }}-b0-a", "tool-${{ runner.os }}-b0", sid="a"),
+                restore("tool-${{ runner.os }}-b${{ hashFiles('y') }}", sid="b"),
+            )
+        )
+        b0 = "0" + "a" * 63
+        older, newer = entry(1, "tool-Linux-b" + b0, "2026-12-04T00:00:00Z"), entry(2, "tool-Linux-b" + HEX_B, "2026-12-05T00:00:00Z")
+        self.assertEqual(cache_budget.classify([older, newer], declared), {1: cache_budget.Live(), 2: cache_budget.Live()})
+
+    def test_an_entry_a_restore_line_opens_two_ways_is_in_both_groups(self) -> None:
+        # `tool-a-` and `tool-a-x-` are two run-time prefixes: a run with
+        # `k = a` restores the newest entry either opens.
+        declared = cache_budget.declared_families(
+            *cache_tree(restore("tool-${{ matrix.k }}-v-${{ hashFiles('x') }}", "tool-${{ matrix.k }}-"),
+                        strategy={"matrix": {"k": ["a", "a-x"]}})
+        )
+        under_ax = entry(1, "tool-a-x-old", "2026-12-04T00:00:00Z")
+        under_a = entry(2, "tool-a-old", "2026-12-05T00:00:00Z")
+        older = entry(3, "tool-a-older", "2026-12-03T00:00:00Z")
+        self.assertEqual(
+            cache_budget.classify([under_ax, under_a, older], declared),
+            {1: cache_budget.Live(), 2: cache_budget.Live(), 3: NO_TEMPLATE},
+        )
+
+    def test_an_entry_a_restore_line_opens_too_many_ways_is_undecided(self) -> None:
+        values = ["a" + "-a" * n for n in range(cache_budget.MAX_PREFIX_PARSES)]
+        declared = cache_budget.declared_families(
+            *cache_tree(restore("tool-${{ matrix.k }}-v-${{ hashFiles('x') }}", "tool-${{ matrix.k }}-"),
+                        strategy={"matrix": {"k": values}})
+        )
+        entries = [entry(1, "tool-" + values[-1] + "-old")]
+        self.assertIsInstance(verdict(entries, declared, 1), cache_budget.Undecided)
+        declared = cache_budget.declared_families(
+            *cache_tree(restore("tool-${{ matrix.k }}-v-${{ hashFiles('x') }}", "tool-${{ matrix.k }}-"),
+                        strategy={"matrix": {"k": values[:-1]}})
+        )
+        self.assertEqual(verdict(entries, declared, 1), cache_budget.Live())
+
+    def test_an_entry_a_restore_line_opens_only_past_its_claim_is_undecided(self) -> None:
+        run = {"id": "s", "run": "echo v=x >> \"$GITHUB_OUTPUT\""}
+        declared = cache_budget.declared_families(
+            *cache_tree(run, restore("tool-${{ steps.s.outputs.v }}-x-${{ hashFiles('x') }}", "tool-${{ steps.s.outputs.v }}-"))
+        )
+        entries = [entry(1, "tool-a b-old"), entry(2, "tool-ab-old")]
+        self.assertIsInstance(verdict(entries, declared, 1), cache_budget.Undecided)
+        self.assertEqual(verdict(entries, declared, 2), cache_budget.Live())
+
+    def test_a_composite_input_counts_every_caller_spelling(self) -> None:
+        # `./.github/actions/a/` runs `a`, and `with: {V: ...}` sets input `v`:
+        # the value it passes is in the hole's domain, so its entry is live.
+        action = {
+            "inputs": {"v": {"default": "d0"}},
+            "runs": {"using": "composite", "steps": [restore("tool-${{ inputs.v }}-v1")]},
+        }
+        workflows, _ = cache_tree(
+            {"uses": "./.github/actions/a/", "with": {"V": "x1"}},
+            {"uses": "./.github/actions/./a", "with": {"v": "y1"}},
+        )
+        declared = cache_budget.declared_families(workflows, {"a": action, "rust-toolchain-pinned": TOOLCHAIN})
+        entries = [entry(1, "tool-x1-v1"), entry(2, "tool-y1-v1"), entry(3, "tool-d0-v1")]
+        self.assertEqual(
+            cache_budget.classify(entries, declared), {1: cache_budget.Live(), 2: cache_budget.Live(), 3: NO_TEMPLATE}
+        )
+        workflows, _ = cache_tree({"uses": "./.github/actions/a", "with": {"V": "x1", "v": "y1"}})
+        got = "; ".join(cache_budget.cache_keys.key_template_errors(workflows, {"a": action}))
+        self.assertIn("2 times under different cases", got)
+
+    def test_a_rust_scheme_key_a_template_produces_is_undecided(self) -> None:
+        declared = cache_budget.declared_families(*cache_tree(restore("v9-rust-${{ runner.os }}-tool")))
+        entries = [entry(1, "v9-rust-Linux-tool")]
+        self.assertIsInstance(verdict(entries, declared, 1), cache_budget.Undecided)
+        self.assertEqual(unreachable(entries, declared), [])
+
 
 class TestKeyTemplateRefusals(unittest.TestCase):
     """The committed half refuses every cache key the classifier could not judge."""
@@ -915,6 +1007,10 @@ class TestKeyTemplateRefusals(unittest.TestCase):
 
     def test_a_restore_key_that_is_not_a_prefix_is_refused(self) -> None:
         self.assertIn("is not a prefix of key", self.errors(restore("tool-${{ runner.os }}-v1", "other-")))
+
+    def test_a_restore_key_ending_in_a_hole_is_refused(self) -> None:
+        got = self.errors(restore("tool-${{ runner.os }}-${{ hashFiles('x') }}", "tool-${{ runner.os }}"))
+        self.assertIn("ends in hole `runner.os`", got)
 
     def test_a_save_with_no_restore_is_refused(self) -> None:
         save = {"uses": SAVE, "if": "github.ref == 'refs/heads/main'", "with": {"path": "p", "key": "tool-${{ runner.os }}"}}

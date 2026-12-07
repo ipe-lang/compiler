@@ -466,7 +466,7 @@ jobs:
   # deletes nothing, and a run that is no longer main's head deletes nothing
   # (it would judge against an older tree).
   cache-prune:
-    name: static cache prune (one lock generation)
+    name: static cache prune (unreachable entries)
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main'
     timeout-minutes: 10

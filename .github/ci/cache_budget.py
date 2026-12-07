@@ -21,6 +21,11 @@ declarations (`classify`), with no default:
     two under one, are `Undecided`; a key only a run step's output outside its
     claimed token class produces is `Undecided`; a key no template produces
     is `Unreachable(NO_TEMPLATE)`.
+  - a restore that misses its `key` takes the newest `main` entry one of its
+    `restore-keys` lines opens, whatever saved it, so that entry is `Live`
+    where the rules above found it `Unreachable`; a line that opens a key more than one way
+    makes it `Undecided`. A `v<n>-rust-` key a restore template also produces
+    is `Undecided`.
 A legitimate transition — a removed save, a changed literal, a narrowed
 matrix, a new lock or composition digest — leaves the old entries
 `Unreachable`, so the gate never fails on its own transition; `Undecided`
@@ -146,6 +151,9 @@ MAX_ENTRIES = 20_000
 # GitHub's documented maximum cache key length; a longer listed key is not
 # the store's, and it bounds the work of matching one key.
 MAX_KEY_CHARS = 512
+# How many ways one `restore-keys` line may open one key before the entry is
+# `Undecided`: each way is a run-time prefix whose newest entry is restored.
+MAX_PREFIX_PARSES = 16
 GH_TIMEOUT_S = 120
 # GitHub's default repository cache limit, in decimal bytes: "By default, the
 # limit is 10 GB per repository" (docs.github.com/en/actions/reference/
@@ -383,7 +391,10 @@ def classify(entries: list[Entry], declared: Declared) -> dict[int, Verdict]:
             verdicts[e.id] = Unreachable(Reason.OFF_MAIN)
         elif in_rust_cache_scheme(e.key):
             k = parse_rust_cache_key(e)
-            if k is not None and k.prefix_key in declared.prefix_keys:
+            claimed = sorted({t.text for t in declared.templates if t.claim_widened_parses(e.key, cap=1)})
+            if claimed:
+                verdicts[e.id] = Undecided(f"a rust-cache scheme key restore templates {claimed} also produce")
+            elif k is not None and k.prefix_key in declared.prefix_keys:
                 rust.append((e, k))
             elif k is None and any(e.key.startswith(p + "-") for p in declared.prefix_keys):
                 verdicts[e.id] = Undecided("opens a declared rust-cache prefix-key but is not a v0 or v1 key of its shape")
@@ -406,7 +417,42 @@ def classify(entries: list[Entry], declared: Declared) -> dict[int, Verdict]:
         top = max(members, key=lambda m: (m.created_at, m.id))
         for e in members:
             verdicts[e.id] = Live() if e is top else Unreachable(Reason.OLDER_GENERATION)
+    _restore_prefix_pass(entries, declared.templates, verdicts)
     return verdicts
+
+
+def _restore_prefix_pass(
+    entries: list[Entry], templates: tuple[cache_keys.KeyTemplate, ...], verdicts: dict[int, Verdict]
+) -> None:
+    """A restore that misses its `key` takes the newest `main` entry whose key
+    opens with the text one of its `restore-keys` lines renders to, whatever
+    saved it: that entry is `Live`, so no reachable entry stays `Unreachable`.
+    An entry is in the group of every text a line can render to that opens
+    it; one a line opens `MAX_PREFIX_PARSES` ways or more, or only past its
+    token-class claim, is `Undecided`."""
+    groups: dict[str, list[Entry]] = {}
+    for e in entries:
+        if e.ref != MAIN_REF:
+            continue
+        opened: set[str] = set()
+        for t in templates:
+            for j, segs in enumerate(t.restore_prefixes):
+                bindings = t.prefix_parses(j, e.key, cap=MAX_PREFIX_PARSES)
+                if len(bindings) >= MAX_PREFIX_PARSES:
+                    verdicts[e.id] = Undecided(f"restore key {j} of {t.text!r} opens it {MAX_PREFIX_PARSES} ways or more")
+                elif bindings:
+                    opened.update(cache_keys.render(segs, b) for b in bindings)
+                elif t.claim_widened_prefix_parses(j, e.key, cap=1) and not isinstance(verdicts[e.id], Live):
+                    verdicts[e.id] = Undecided(
+                        f"restore key {j} of {t.text!r} opens it only with a step output outside its token class "
+                        f"{cache_keys.OPAQUE_TOKEN.pattern}"
+                    )
+        for text in opened:
+            groups.setdefault(text, []).append(e)
+    for members in groups.values():
+        top = max(members, key=lambda m: (m.created_at, m.id))
+        if isinstance(verdicts[top.id], Unreachable):
+            verdicts[top.id] = Live()
 
 
 def check(entries: list[Entry], declared: Declared, *, reserved: int) -> str:
