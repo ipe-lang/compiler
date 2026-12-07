@@ -1,4 +1,3 @@
-#![forbid(unsafe_code)]
 //! No shipped text names the nonexistent `ipe install` verb.
 //!
 //! The Rust-FFI install command is `ipe rust install`; a bare `ipe install`
@@ -11,8 +10,6 @@
 //! adjacent and separated by exactly one space, bounded by non-word
 //! characters on both ends. `install` directly followed by `.` (a filename
 //! like `install.sh`) is not a hit — that is a script name, not the verb.
-
-mod support;
 
 use std::path::{Path, PathBuf};
 
@@ -78,7 +75,8 @@ fn markdown_in(dir: &Path) -> Vec<PathBuf> {
 /// Every file this scan reads: READMEs the FFI examples ship, the explain
 /// pages, and the message catalog.
 fn scanned_files() -> Vec<PathBuf> {
-    let root = support::repo_root();
+    let joined = e2e_support::manifest_dir!().join("..").join("..");
+    let root = std::fs::canonicalize(&joined).unwrap_or(joined);
     let mut files = vec![
         root.join("src")
             .join("ipe-cli")
