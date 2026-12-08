@@ -1019,6 +1019,55 @@ class GeneratedUnchanged(_TmpRepo):
             self.assertNotEqual(self.status("docs/a.md", cwd=bare), 0)
 
 
+class ParseCache(unittest.TestCase):
+    """One strict parse per file content, never a shared or stale document."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.gh = tmp.name
+        os.makedirs(os.path.join(self.gh, "workflows"))
+        self.path = os.path.join(self.gh, "workflows", "w.yml")
+
+    def write(self, text: str) -> None:
+        with open(self.path, "w") as fh:
+            fh.write(text)
+
+    def test_a_reader_edit_never_reaches_the_next_reader(self) -> None:
+        self.write("jobs:\n  a:\n    runs-on: x\n")
+        first = lg.load_workflow("w.yml", self.gh)
+        first["jobs"]["a"]["runs-on"] = "edited"
+        del first["jobs"]
+        self.assertEqual(lg.load_workflow("w.yml", self.gh), {"jobs": {"a": {"runs-on": "x"}}})
+
+    def test_changed_content_is_parsed_again(self) -> None:
+        self.write("jobs:\n  a: {}\n")
+        self.assertEqual(lg.load_workflow("w.yml", self.gh), {"jobs": {"a": {}}})
+        self.write("jobs:\n  b: {}\n")
+        self.assertEqual(lg.load_workflow("w.yml", self.gh), {"jobs": {"b": {}}})
+
+    def test_same_content_parses_once(self) -> None:
+        self.write("jobs:\n  a: {}\n")
+        with mock.patch.object(lg.strict_yaml, "safe_load", wraps=lg.strict_yaml.safe_load) as load:
+            for _ in range(3):
+                lg.load_workflow("w.yml", self.gh)
+        self.assertLessEqual(load.call_count, 1)
+
+    def test_refused_content_stays_refused(self) -> None:
+        self.write("a: 1\na: 2\n")
+        self.assertIsNone(lg.load_workflow("w.yml", self.gh))
+        self.assertIsNone(lg.load_workflow("w.yml", self.gh))
+        with open(self.path, "wb") as fh:
+            fh.write(b"jobs: \xff\n")
+        self.assertIsNone(lg.load_workflow("w.yml", self.gh))
+
+    def test_the_cache_is_bounded(self) -> None:
+        for i in range(lg._YAML_CACHE_CEILING + 5):
+            self.write(f"n: {i}\n")
+            lg.load_workflow("w.yml", self.gh)
+        self.assertLessEqual(len(lg._YAML_CACHE), lg._YAML_CACHE_CEILING)
+
+
 class PlanSkipsWhatCiSkips(unittest.TestCase):
     """The gate drops exactly the contexts `relevance.py` proves CI skips."""
 
@@ -1083,6 +1132,20 @@ class GateNamesWhatCiAlsoRuns(unittest.TestCase):
         self.assertIn("[e2e-all] not reproduced locally", out)
         self.assertIn("linux-x64-tier2:", out)
         self.assertIn("cargo nextest run -p ipe --test audit_native --profile ci", out)
+
+    def test_jail_path_names_tier2_jail_steps_even_at_full(self) -> None:
+        # The workspace suite `gate full` runs stands in for the job's
+        # nextest line only; the sudo jail run has no local command.
+        out = self.output("full", ["src/compiler/sandbox/src/lib.rs"])
+        self.assertIn("linux-x64-tier2: its steps", out)
+        self.assertIn("'Admission enforce (jailed", out)
+
+    def test_ci_command_carries_the_env_ci_gives_it(self) -> None:
+        # Without IPE_E2E=1 audit_native passes without entering the jail.
+        out = self.output("quick", ["src/compiler/sandbox/src/lib.rs"])
+        line = next(ln for ln in out.splitlines() if "--test audit_native" in ln)
+        self.assertIn("IPE_E2E=1 ", line)
+        self.assertIn(f"IPE_RUNTIME_DIR={lg.REPO_ROOT}/src/runtime/rust/src ", line)
 
     def test_browser_path_names_browser_e2e_even_at_full(self) -> None:
         out = self.output("full", ["src/runtime/rust/src/browser_open.rs"])

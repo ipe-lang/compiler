@@ -47,7 +47,9 @@ check in CI. Pure stdlib plus the shared strict YAML loader.
 
 from __future__ import annotations
 
+import copy
 import enum
+import hashlib
 import json
 import os
 import re
@@ -524,14 +526,51 @@ def check_drift(ctx: str, run: RunLocal, lines: list[CiLine], errors: list[str])
                 )
 
 
+# A parsed YAML document per (real path, content digest): one strict parse per
+# file content per process, however many readers ask. Each reader gets its own
+# deep copy, so no reader sees another's edits. Bounded: past the ceiling the
+# oldest parse is dropped.
+_YAML_CACHE: dict[tuple[str, bytes], object] = {}
+_YAML_CACHE_CEILING = 64
+
+
+class _YamlRefused:
+    """A cached parse failure: the file's content is not loadable YAML."""
+
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+
+
+def _load_yaml_cached(path: str) -> object:
+    """The strict parse of `path`, memoized by its bytes.
+
+    OSError when unreadable; the loader's `yaml.YAMLError` (or a
+    UnicodeDecodeError) when the content does not load.
+    """
+    with open(path, "rb") as f:
+        raw = f.read()
+    key = (os.path.realpath(path), hashlib.sha256(raw).digest())
+    hit = _YAML_CACHE.get(key)
+    if hit is None:
+        try:
+            hit = strict_yaml.safe_load(raw.decode("utf-8"))
+        except (strict_yaml.yaml.YAMLError, UnicodeDecodeError) as e:
+            hit = _YamlRefused(e)
+        while len(_YAML_CACHE) >= _YAML_CACHE_CEILING:
+            del _YAML_CACHE[next(iter(_YAML_CACHE))]
+        _YAML_CACHE[key] = hit
+    if isinstance(hit, _YamlRefused):
+        raise hit.error
+    return copy.deepcopy(hit)
+
+
 def load_workflow(producer: str, github_dir: str) -> dict | None:
     path = os.path.join(github_dir, "workflows", producer)
     if not os.path.isfile(path):
         return None
     try:
-        with open(path) as f:
-            doc = strict_yaml.safe_load(f)
-    except (OSError, strict_yaml.yaml.YAMLError):
+        doc = _load_yaml_cached(path)
+    except (OSError, strict_yaml.yaml.YAMLError, UnicodeDecodeError):
         return None
     return doc if isinstance(doc, dict) else None
 
@@ -558,8 +597,7 @@ def check_local_dispositions(
 def load_manifest_entries(path: str = MANIFEST) -> list[dict]:
     """The manifest's `checks` list; ValueError when the document has none."""
     try:
-        with open(path) as f:
-            doc = strict_yaml.safe_load(f)
+        doc = _load_yaml_cached(path)
     except strict_yaml.yaml.YAMLError as e:
         raise ValueError(f"{path}: {e}") from e
     checks = doc.get("checks") if isinstance(doc, dict) else None

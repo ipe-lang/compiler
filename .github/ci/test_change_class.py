@@ -453,6 +453,10 @@ CHANGES_JOB = """\
     steps:
       - id: classify
         run: python3 .github/ci/change_class.py --code
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
 """
 
 
@@ -466,13 +470,19 @@ class RelevanceRefusalsTest(unittest.TestCase):
         os.makedirs(os.path.join(self.gh, "workflows"))
 
     def forced(self, job_if: str | None, paths: tuple[str, ...], on: str = "[pull_request, merge_group]",
-               changes: str = CHANGES_JOB, producer: str = "w.yml", context: str = "j") -> bool:
+               changes: str = CHANGES_JOB, producer: str = "w.yml", context: str = "j",
+               needs: str | None = "changes", aggregates: object = None) -> bool:
         cond = "" if job_if is None else f"    if: {job_if}\n"
+        need = "" if needs is None else f"    needs: {needs}\n"
         with open(os.path.join(self.gh, "workflows", "w.yml"), "w") as fh:
-            fh.write(f"on: {on}\njobs:\n{changes}  j:\n    needs: changes\n{cond}    runs-on: ubuntu-latest\n"
+            fh.write(f"on: {on}\njobs:\n{changes}  j:\n{need}{cond}    runs-on: ubuntu-latest\n"
                      "    steps:\n      - run: true\n")
-        entries = [{"context": context, "disposition": "gate", "producer": producer}]
-        return context in relevance.decide(paths, entries, github_dir=self.gh).forced()
+        entry: dict[str, object] = {"context": context, "disposition": "gate", "producer": producer}
+        if aggregates is not None:
+            entry["aggregates"] = aggregates
+        return context in relevance.decide(paths, [entry], github_dir=self.gh).forced()
+
+    PROSE = ("CONTRIBUTING.md",)
 
     CODE_IF = "needs.changes.outputs.code == 'true'"
 
@@ -514,7 +524,69 @@ class RelevanceRefusalsTest(unittest.TestCase):
         self.assertTrue(self.forced(None, ("CONTRIBUTING.md",), on="7"))
 
     def test_post_merge_only_workflow_is_not_forced(self) -> None:
-        self.assertFalse(self.forced(None, ("src/ipe-cli/src/main.rs",), on="[push]"))
+        for on in ("{push: {branches: [main]}}", "[schedule, workflow_dispatch]", "{push: {branches: [main]}, release: {}}"):
+            with self.subTest(on=on):
+                self.assertFalse(self.forced(None, ("src/ipe-cli/src/main.rs",), on=on))
+
+    def test_push_reaching_a_pr_branch_is_forced(self) -> None:
+        # A push to the PR's own branch reports its checks on the PR head.
+        for on in ("[push]", "{push: {branches: ['**']}}", "{push: {branches-ignore: [gh-pages]}}",
+                   "{push: {branches: [main, 'fix/*']}}"):
+            with self.subTest(on=on):
+                self.assertTrue(self.forced(None, self.PROSE, on=on))
+
+    def test_other_trigger_is_forced(self) -> None:
+        for on in ("[workflow_run]", "[pull_request_review]", "{workflow_call: {}}"):
+            with self.subTest(on=on):
+                self.assertTrue(self.forced(None, self.PROSE, on=on))
+
+    def test_classifier_on_a_non_diff_event_runs_every_scope(self) -> None:
+        # `change_class.read_diff` reads no diff on `pull_request_target`.
+        self.assertTrue(self.forced(self.CODE_IF, self.PROSE, on="[pull_request_target]"))
+        self.assertFalse(self.forced(self.CODE_IF, self.PROSE, on="[merge_group]"))
+
+    def test_classifier_without_its_event_env_runs_every_scope(self) -> None:
+        no_event = CHANGES_JOB.replace("          EVENT_NAME: ${{ github.event_name }}\n", "")
+        self.assertTrue(self.forced(self.CODE_IF, self.PROSE, changes=no_event))
+
+    def test_classifier_without_its_diff_base_runs_every_scope(self) -> None:
+        for line, on in (("          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}\n", "[pull_request]"),
+                         ("          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}\n", "[merge_group]")):
+            with self.subTest(on=on):
+                self.assertTrue(self.forced(self.CODE_IF, self.PROSE, changes=CHANGES_JOB.replace(line, ""), on=on))
+
+    def test_classifier_reading_another_event_or_base_is_forced(self) -> None:
+        pinned = CHANGES_JOB.replace("EVENT_NAME: ${{ github.event_name }}", "EVENT_NAME: pull_request")
+        self.assertTrue(self.forced(self.CODE_IF, self.PROSE, changes=pinned))
+        other_base = CHANGES_JOB.replace("${{ github.event.merge_group.base_sha }}", "${{ github.sha }}")
+        self.assertTrue(self.forced(self.CODE_IF, self.PROSE, changes=other_base, on="[merge_group]"))
+
+    def test_classifier_in_another_directory_is_forced(self) -> None:
+        moved = CHANGES_JOB.replace("        run: python3", "        working-directory: sub\n        run: python3")
+        self.assertTrue(self.forced(self.CODE_IF, self.PROSE, changes=moved))
+        shelled = CHANGES_JOB.replace("        run: python3", "        shell: pwsh\n        run: python3")
+        self.assertTrue(self.forced(self.CODE_IF, self.PROSE, changes=shelled))
+
+    def test_success_is_unknown_wherever_it_could_skip(self) -> None:
+        # `success()` is false once a needed job fails: `!success()` runs then.
+        self.assertTrue(self.forced("${{ !success() }}", self.PROSE))
+        self.assertTrue(self.forced("success() == false", self.PROSE))
+        self.assertTrue(self.forced("${{ !(success() && needs.changes.outputs.code == 'true') }}", self.PROSE))
+        self.assertFalse(self.forced(f"success() && {self.CODE_IF}", self.PROSE))
+        self.assertFalse(self.forced("${{ !always() }}", ("src/ipe-cli/src/main.rs",)))
+
+    def test_output_of_a_job_not_needed_is_forced(self) -> None:
+        # CI reads `needs.X` of a job `X` not in `needs` as empty.
+        self.assertTrue(self.forced(self.CODE_IF.replace("== 'true'", "!= ''"), self.PROSE, needs=None))
+        self.assertTrue(self.forced("needs.changes.outputs.code != 'false'", self.PROSE, needs="[]"))
+
+    def test_aggregate_no_job_produces_is_forced(self) -> None:
+        self.assertFalse(self.forced(self.CODE_IF, self.PROSE, aggregates=["j"]))
+        self.assertTrue(self.forced(self.CODE_IF, self.PROSE, aggregates=["j", "ghost"]))
+
+    def test_malformed_manifest_entry_is_forced(self) -> None:
+        self.assertTrue(self.forced(self.CODE_IF, self.PROSE, aggregates="j"))
+        self.assertTrue(self.forced(self.CODE_IF, self.PROSE, aggregates=["j", 7]))
 
     def test_release_only_output_is_unknown_while_the_change_may_qualify(self) -> None:
         manifest = release_only.MANIFEST
