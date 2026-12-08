@@ -1,6 +1,7 @@
 """Refusal proofs for `manifest_checks.registry` and the package's one-module-
 per-check shape: every check module declares its rows, every row sits in
-`ORDER` exactly once, and no check module imports another check module."""
+`ORDER` exactly once, no check module imports another check module, and no
+CI-tooling module shadows one of its own definitions."""
 
 from __future__ import annotations
 
@@ -126,6 +127,67 @@ class TestCheckModulesAreIsolated(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertEqual(_package_imports(f.name), ["deterministic"])
 
+
+
+def _rebound_names(source: str) -> list[str]:
+    """Each `def`/`class` that rebinds a name an earlier `def`/`class` of the
+    same body already bound: the earlier one is unreachable (a test class so
+    shadowed is never collected). A `@x.setter`-style or `@overload` def is a
+    deliberate rebinding, not one."""
+    out: list[str] = []
+
+    def deliberate(node: ast.AST) -> bool:
+        return any(
+            isinstance(d, ast.Attribute) or (isinstance(d, ast.Name) and d.id == "overload")
+            for d in getattr(node, "decorator_list", [])
+        )
+
+    def scan(body: list[ast.stmt], where: str) -> None:
+        seen: dict[str, int] = {}
+        for st in body:
+            if not isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if st.name in seen and not deliberate(st):
+                out.append(f"{where}{st.name} (line {seen[st.name]} rebound at line {st.lineno})")
+            seen[st.name] = st.lineno
+            if isinstance(st, ast.ClassDef):
+                scan(st.body, f"{where}{st.name}.")
+
+    scan(ast.parse(source).body, "")
+    return out
+
+
+class TestNoDefinitionShadowed(unittest.TestCase):
+    """No CI-tooling module binds one `def`/`class` name twice in one body,
+    so no refusal case is silently dropped by a later namesake."""
+
+    def test_no_ci_module_rebinds_a_definition(self) -> None:
+        ci = os.path.dirname(PKG)
+        bad: list[str] = []
+        for base, dirs, files in os.walk(ci):
+            dirs[:] = sorted(d for d in dirs if d != "__pycache__")
+            for name in sorted(files):
+                if name.endswith(".py"):
+                    path = os.path.join(base, name)
+                    with open(path, encoding="utf-8") as f:
+                        bad.extend(f"{os.path.relpath(path, ci)}: {r}" for r in _rebound_names(f.read()))
+        self.assertEqual(bad, [])
+
+    def test_scan_sees_a_shadowed_definition(self) -> None:
+        """The scan itself refuses a shadowed test class and a shadowed
+        method, and admits a property setter."""
+        self.assertEqual(
+            _rebound_names("class T:\n    def a(self): pass\n\nclass T:\n    pass\n"),
+            ["T (line 1 rebound at line 4)"],
+        )
+        self.assertEqual(
+            _rebound_names("class T:\n    def a(self): pass\n    def a(self): pass\n"),
+            ["T.a (line 2 rebound at line 3)"],
+        )
+        self.assertEqual(
+            _rebound_names("class T:\n    @property\n    def a(self): pass\n    @a.setter\n    def a(self, v): pass\n"),
+            [],
+        )
 
 if __name__ == "__main__":
     unittest.main()
