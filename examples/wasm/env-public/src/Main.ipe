@@ -2,9 +2,9 @@ module Main exposing (main)
 
 -- `Ipe.Env.public` — build-time-embedded public config, exercised end-to-end
 -- in a real browser: `API_BASE_URL` is allowlisted in this project's
--- `ipe.toml` `[wasm] publicEnv` and embedded at `cargo build` time via
+-- `package.ipe` `publicEnv` and embedded at `cargo build` time via
 -- `option_env!`; the secret `IPE_ADMIN_TOKEN` is named directly here (NOT
--- allowlisted — `ipe.toml` would refuse it at parse time if it were) to
+-- allowlisted — `package.ipe` would refuse it at parse time if it were) to
 -- prove the kernel returns `Nothing` for any key outside the allowlist,
 -- never a live read of the raw process/host environment.
 

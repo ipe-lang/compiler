@@ -42,8 +42,8 @@ mod test_path;
 mod walk;
 
 pub use bounded::{
-    Measure, NestDepth, ParseStack, ScanError, SourceBytes, SourceReadError, TokenCeiling, measure,
-    read_source, with_parsed, with_parsed_on,
+    CodeToken, Measure, NestDepth, ParseStack, ScanError, SourceBytes, SourceReadError,
+    TokenCeiling, code_tokens, measure, read_source, with_parsed, with_parsed_on,
 };
 pub use includes::{
     IncludeForm, IncludeTarget, IncludedSource, PathRefusal, TestPathInclude, judge_literal,

@@ -340,13 +340,171 @@ fn on_parse_thread<R: Send>(
 
 /// Lex `src` and measure its tokens; the token stream is dropped before returning.
 fn lex_and_measure(src: &str) -> Result<Measure, ScanError> {
-    let stream = without_shebang(src)
+    nest_depth(lex(src)?)
+}
+
+/// Lex `src` as a Rust file's token stream.
+fn lex(src: &str) -> Result<TokenStream, ScanError> {
+    without_shebang(src)
         .parse::<TokenStream>()
         .map_err(|lex| ScanError::Parse {
             line: lex.span().start().line,
             source: syn::Error::from(lex),
-        })?;
-    nest_depth(stream)
+        })
+}
+
+/// One identifier or string literal of a source's code, with its 1-based line.
+///
+/// A comment never yields one: the lexer drops a plain comment, and a doc
+/// comment (`///`, `//!`, or a written `#[doc = …]`) is prose, so its
+/// attribute is skipped whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodeToken {
+    /// An identifier; `qualified` when a `::` path separator directly
+    /// precedes it, `continued` when one directly follows it.
+    Ident {
+        line: usize,
+        text: String,
+        qualified: bool,
+        continued: bool,
+    },
+    /// A string literal (plain, raw, byte or C) as the source spells it:
+    /// prefix, delimiters and escapes included.
+    Str { line: usize, spelled: String },
+}
+
+impl CodeToken {
+    /// The 1-based line the token starts on.
+    #[must_use]
+    pub const fn line(&self) -> usize {
+        match self {
+            Self::Ident { line, .. } | Self::Str { line, .. } => *line,
+        }
+    }
+}
+
+/// Every identifier and string literal `src`'s code names, in source order,
+/// lexed on a sized thread under the source and token ceilings.
+///
+/// # Errors
+///
+/// [`ScanError::TooLarge`], [`ScanError::TooManyTokens`], [`ScanError::Parse`]
+/// when `src` does not lex, and [`ScanError::Thread`] or [`ScanError::Aborted`]
+/// when the lex thread fails.
+pub fn code_tokens(src: &str) -> Result<Vec<CodeToken>, ScanError> {
+    within_source_ceiling(src.len())?;
+    on_parse_thread(ParseStack::CEILING, move || code_tokens_of(lex(src)?))
+}
+
+/// The `::` path-separator state before a token.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Colons {
+    None,
+    /// After a joint `:`.
+    Half,
+    /// After a whole `::`.
+    Full,
+}
+
+/// Walk `stream` with an explicit worklist (any nest depth is safe), skipping
+/// every doc attribute, and refuse it past [`TokenCeiling::CEILING`] tokens.
+fn code_tokens_of(stream: TokenStream) -> Result<Vec<CodeToken>, ScanError> {
+    let ceiling = TokenCeiling::CEILING;
+    let mut count = 0usize;
+    let mut out = Vec::new();
+    // Each entry is one group's unread trees, reversed, so `pop` yields them in
+    // source order and a finished nested group resumes its parent.
+    let mut work: Vec<Vec<TokenTree>> = vec![reversed(stream)];
+    let mut colons = Colons::None;
+    while let Some(trees) = work.last_mut() {
+        let Some(tree) = trees.pop() else {
+            work.pop();
+            colons = Colons::None;
+            continue;
+        };
+        count = count.saturating_add(1);
+        if count > ceiling.get() {
+            return Err(ScanError::TooManyTokens { count, ceiling });
+        }
+        colons = match tree {
+            TokenTree::Ident(ident) => {
+                out.push(CodeToken::Ident {
+                    line: ident.span().start().line,
+                    text: ident.to_string(),
+                    qualified: colons == Colons::Full,
+                    continued: path_separator_next(trees),
+                });
+                Colons::None
+            }
+            TokenTree::Punct(punct) => match (punct.as_char(), punct.spacing(), colons) {
+                (':', Spacing::Joint, _) => Colons::Half,
+                (':', Spacing::Alone, Colons::Half) => Colons::Full,
+                _ => Colons::None,
+            },
+            TokenTree::Literal(literal) => {
+                let spelled = literal.to_string();
+                if is_string_literal(&spelled) {
+                    out.push(CodeToken::Str {
+                        line: literal.span().start().line,
+                        spelled,
+                    });
+                }
+                Colons::None
+            }
+            TokenTree::Group(group) => {
+                if !is_doc_attribute(&group) {
+                    work.push(reversed(group.stream()));
+                }
+                Colons::None
+            }
+        };
+    }
+    Ok(out)
+}
+
+/// Whether the next two of `reversed` trees (popped last-first) spell `::`.
+fn path_separator_next(reversed: &[TokenTree]) -> bool {
+    let mut next = reversed.iter().rev();
+    matches!(
+        (next.next(), next.next()),
+        (Some(TokenTree::Punct(first)), Some(TokenTree::Punct(second)))
+            if first.as_char() == ':'
+                && first.spacing() == Spacing::Joint
+                && second.as_char() == ':'
+    )
+}
+
+/// `stream`'s top-level trees in reverse source order.
+fn reversed(stream: TokenStream) -> Vec<TokenTree> {
+    let mut trees: Vec<TokenTree> = stream.into_iter().collect();
+    trees.reverse();
+    trees
+}
+
+/// Whether a literal's spelling is a string literal: plain, raw, byte or C.
+fn is_string_literal(spelled: &str) -> bool {
+    let unprefixed = spelled
+        .strip_prefix('b')
+        .or_else(|| spelled.strip_prefix('c'))
+        .unwrap_or(spelled);
+    let unraw = unprefixed
+        .strip_prefix('r')
+        .map_or(unprefixed, |raw| raw.trim_start_matches('#'));
+    unraw.starts_with('"')
+}
+
+/// Whether `group` is a doc attribute's bracket, `[doc = …]`: the form a
+/// `///` or `//!` comment lexes to.
+fn is_doc_attribute(group: &proc_macro2::Group) -> bool {
+    if group.delimiter() != Delimiter::Bracket {
+        return false;
+    }
+    let mut trees = group.stream().into_iter();
+    matches!(
+        (trees.next(), trees.next()),
+        (Some(TokenTree::Ident(name)), Some(TokenTree::Punct(eq)))
+            if name == "doc" && eq.as_char() == '=' && eq.spacing() == Spacing::Alone
+    )
 }
 
 /// `src` without the byte-order mark and the shebang line `syn::parse_file` skips.
