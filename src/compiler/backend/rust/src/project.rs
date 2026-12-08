@@ -4559,10 +4559,10 @@ impl<'a> CargoFeatureName<'a> {
 /// The universe is every feature `universe_manifest` (the vendored native
 /// template) declares, the set every vendored runtime source reads from. The
 /// on-set is `features`' vendored projection: for a wasm emit the runtime
-/// crate's own `wasm-client` closure (`web-core` for the render core, `serde` /
-/// `json` / `encoding` for the floor derives and codecs, `log` / `time-core` /
-/// `decimal` / `char-category` / `regex` / `secret` for the modules the wasm
-/// set vendors), plus `dev-posture` on a development emit. Each on-name is
+/// crate's own `wasm-client` closure limited to the universe (`web-core` for the
+/// render core, `serde` / `json` / `encoding` for the floor derives and codecs,
+/// `log` / `regex` / `secret` for the gates the wasm module set reads), plus
+/// `dev-posture` on a development emit. Each on-name is
 /// declared `name = []` and promoted into `default`; the template keeps every
 /// dependency non-optional, so a feature only selects source gates. Every
 /// other universe name joins the `[lints.rust]` check-cfg as a `feature`

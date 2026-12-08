@@ -94,21 +94,12 @@ control-wire = []
 # therefore stays off by declaration.
 db-sqlite = []
 db-postgres = []
-# Declared but inert in the vendored escape hatch: `chrono` stays non-optional
-# below and the template `ipe_runtime/mod.rs` declares `log` / `time` by
-# inclusion, not by `#[cfg]`. These entries only keep rustc's check-cfg quiet for
-# the `#[cfg(feature = "log")]` / `#[cfg(feature = "time-core")]` gates the
-# vendored runtime source carries.
+# Selects the vendored `log` startup check and the log-ceiling reads; the
+# template `ipe_runtime/mod.rs` declares the `log` module by inclusion. The
+# runtime crate's `time-core` / `decimal` / `char-category` gate only its own
+# `mod.rs`, which the vendored tree replaces, so this manifest declares none of
+# them: a declaration no vendored gate reads would select nothing.
 log = []
-time-core = []
-# Declared but inert in the vendored escape hatch: `rust_decimal` /
-# `unicode-general-category` stay non-optional below and the template
-# `ipe_runtime/mod.rs` declares `decimal` / `money` / `char_category` by
-# inclusion, not by `#[cfg]`. These entries only keep rustc's check-cfg quiet for
-# the `#[cfg(feature = "decimal")]` / `#[cfg(feature = "char-category")]` gates
-# the vendored runtime source carries.
-decimal = []
-char-category = []
 # Declared but inert on native targets: the vendored runtime gates its browser
 # sink on `cfg(all(target_arch = "wasm32", feature = "wasm-client"))`. Declaring
 # the feature keeps rustc's check-cfg quiet without pulling any wasm glue (only

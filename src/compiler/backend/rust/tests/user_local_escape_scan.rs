@@ -19,8 +19,10 @@
 //! go through a path (`ipe_runtime::json::curry2(`). Its sanctioned sites are
 //! the non-Rust text the backend emits, listed in `BARE_CALL_ALLOWED`. The
 //! emitted templates under `backend/rust/templates` are refused on any `__u_`.
+//! A file only a `#[cfg(test)] mod name;` declares is test code and is skipped,
+//! with every module file it declares in turn.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
@@ -36,10 +38,12 @@ type SiteCounts = Vec<(Site, usize)>;
 const ALLOWED: &[(&str, &str, usize)] = &[("naming.rs", "USER_LOCAL_ESCAPE", 1)];
 
 /// The sanctioned bare calls, none of them Rust: the wasm boot module's
-/// `init(` is JavaScript, and a tuple-arm diagnostic counts `column(s)`.
+/// `init(` is JavaScript, a tuple-arm diagnostic counts `column(s)`, and the
+/// wasm manifest's check-cfg entry is TOML (`values(`).
 const BARE_CALL_ALLOWED: &[(&str, &str, usize)] = &[
     ("emit_expr/patterns.rs", "emit_tuple_arm_head", 1),
     ("project.rs", "shell_boot_js", 1),
+    ("project.rs", "wasm_vendored_cargo_toml", 1),
 ];
 
 /// Words a literal may put before `(` that are no value-namespace call: Rust
@@ -115,6 +119,11 @@ fn spells_escaped(text: &str) -> bool {
     text.contains("__u_") || text.contains("__u{") || text.ends_with("__u")
 }
 
+/// Whether an attribute body is `path = ..`, which moves a module file.
+fn is_path_attr(body: &TokenStream) -> bool {
+    matches!(body.clone().into_iter().next(), Some(TokenTree::Ident(id)) if id == "path")
+}
+
 /// Whether `tok` is the punctuation `ch`.
 fn is_punct(tok: Option<&TokenTree>, ch: char) -> bool {
     matches!(tok, Some(TokenTree::Punct(p)) if p.as_char() == ch)
@@ -133,11 +142,23 @@ fn is_test_attr(body: &TokenStream) -> bool {
     }
 }
 
+/// A file-level out-of-line `mod name;` declaration.
+struct ChildMod {
+    name: String,
+    /// Gated by `#[test]` or `#[cfg(test)]`.
+    test: bool,
+    /// Carries `#[path]`, so its file is not the conventional child path.
+    moved: bool,
+}
+
 /// The refused-literal counter over one file's token tree.
 struct Scan<'a> {
     file: &'a str,
     hits: BTreeMap<Site, usize>,
     bare: BTreeMap<Site, usize>,
+    /// How many token streams enclose the one being scanned; 1 is the file.
+    depth: usize,
+    children: Vec<ChildMod>,
 }
 
 impl Scan<'_> {
@@ -145,8 +166,16 @@ impl Scan<'_> {
     /// attributes (doc comments included) and every item gated by `#[test]` or
     /// `#[cfg(test)]`.
     fn stream(&mut self, stream: &TokenStream, item: &str) {
+        self.depth += 1;
+        self.items(stream, item);
+        self.depth -= 1;
+    }
+
+    /// The body of [`Scan::stream`] at the current depth.
+    fn items(&mut self, stream: &TokenStream, item: &str) {
         let toks: Vec<TokenTree> = stream.clone().into_iter().collect();
         let mut test_gated = false;
+        let mut moved = false;
         let mut i = 0;
         while let Some(tok) = toks.get(i) {
             if is_punct(Some(tok), '#') {
@@ -157,6 +186,9 @@ impl Scan<'_> {
                 {
                     if !inner && is_test_attr(&g.stream()) {
                         test_gated = true;
+                    }
+                    if !inner && is_path_attr(&g.stream()) {
+                        moved = true;
                     }
                     i = at + 1;
                     continue;
@@ -196,6 +228,12 @@ impl Scan<'_> {
                         && g.delimiter() == Delimiter::Brace
                     {
                         body.extend([TokenTree::Group(g.clone())]);
+                    } else if word == "mod" && body.is_empty() && self.depth == 1 {
+                        self.children.push(ChildMod {
+                            name: name.to_string(),
+                            test: test_gated,
+                            moved,
+                        });
                     }
                     if !test_gated {
                         let name = name.to_string();
@@ -203,6 +241,7 @@ impl Scan<'_> {
                         self.stream(&body, inner_item);
                     }
                     test_gated = false;
+                    moved = false;
                     i = k + 1;
                     continue;
                 }
@@ -224,10 +263,12 @@ impl Scan<'_> {
                 }
                 if brace {
                     test_gated = false;
+                    moved = false;
                 }
             }
             if is_punct(Some(tok), ';') {
                 test_gated = false;
+                moved = false;
             }
             i += 1;
         }
@@ -240,6 +281,8 @@ struct Refused {
     escaped: BTreeMap<Site, usize>,
     /// The bare calls with an `_`-free head.
     bare: BTreeMap<Site, usize>,
+    /// The file-level out-of-line module declarations.
+    children: Vec<ChildMod>,
 }
 
 /// The refused sites in one source file.
@@ -251,12 +294,74 @@ fn scan_source(file: &str, src: &str) -> Result<Refused, String> {
         file,
         hits: BTreeMap::new(),
         bare: BTreeMap::new(),
+        depth: 0,
+        children: Vec::new(),
     };
     scan.stream(&stream, "<file>");
     Ok(Refused {
         escaped: scan.hits,
         bare: scan.bare,
+        children: scan.children,
     })
+}
+
+/// The `/`-joined files a `mod name;` in `file` may load: `dir/name.rs` and
+/// `dir/name/mod.rs`, where `dir` is `file`'s own directory for a `mod.rs` /
+/// `lib.rs` / `main.rs` and `file` minus `.rs` otherwise.
+fn child_files(file: &str, name: &str) -> [String; 2] {
+    let (dir, leaf) = file.rsplit_once('/').unwrap_or(("", file));
+    let base = if matches!(leaf, "mod.rs" | "lib.rs" | "main.rs") {
+        dir.to_owned()
+    } else {
+        file.strip_suffix(".rs").unwrap_or(file).to_owned()
+    };
+    let join = |tail: String| {
+        if base.is_empty() {
+            tail
+        } else {
+            format!("{base}/{tail}")
+        }
+    };
+    [join(format!("{name}.rs")), join(format!("{name}/mod.rs"))]
+}
+
+/// The files only test code declares: each conventional child of a
+/// `#[cfg(test)] mod name;`, and every child any such file declares.
+///
+/// A `#[path]` declaration resolves to no file here, so whatever it loads stays
+/// scanned.
+fn test_only_files(scanned: &BTreeMap<String, Refused>) -> BTreeSet<String> {
+    let mut skipped = BTreeSet::new();
+    loop {
+        let before = skipped.len();
+        for (file, refused) in scanned {
+            let all_test = skipped.contains(file);
+            for child in &refused.children {
+                if (child.test || all_test) && !child.moved {
+                    skipped.extend(child_files(file, &child.name));
+                }
+            }
+        }
+        if skipped.len() == before {
+            return skipped;
+        }
+    }
+}
+
+/// The refused sites of `scanned`, test-only files aside.
+fn non_test_sites(
+    scanned: BTreeMap<String, Refused>,
+) -> (BTreeMap<Site, usize>, BTreeMap<Site, usize>) {
+    let skipped = test_only_files(&scanned);
+    let mut escaped = BTreeMap::new();
+    let mut bare = BTreeMap::new();
+    for (file, refused) in scanned {
+        if !skipped.contains(&file) {
+            escaped.extend(refused.escaped);
+            bare.extend(refused.bare);
+        }
+    }
+    (escaped, bare)
 }
 
 /// The found sites that disagree with `allowed`, and the allowlist entries no site matches.
@@ -321,23 +426,22 @@ fn no_backend_name_enters_the_escaped_user_local_namespace() -> Result<(), Strin
     let src_root = manifest.join("src");
     let mut files = Vec::new();
     files_under(&src_root, &mut files)?;
-    let mut found = BTreeMap::new();
-    let mut bare = BTreeMap::new();
-    let mut scanned = 0usize;
+    let mut scanned = BTreeMap::new();
     for path in &files {
         if path.extension().is_some_and(|e| e == "rs") {
             let text =
                 std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let refused = scan_source(&rel(&src_root, path)?, &text)?;
-            found.extend(refused.escaped);
-            bare.extend(refused.bare);
-            scanned += 1;
+            let file = rel(&src_root, path)?;
+            let refused = scan_source(&file, &text)?;
+            scanned.insert(file, refused);
         }
     }
     assert!(
-        scanned > 20,
-        "the scan read only {scanned} backend source files"
+        scanned.len() > 20,
+        "the scan read only {} backend source files",
+        scanned.len()
     );
+    let (found, bare) = non_test_sites(scanned);
     let (unexpected, stale) = drift(&found, ALLOWED);
     assert!(
         unexpected.is_empty() && stale.is_empty(),
@@ -435,6 +539,52 @@ fn qualified_and_non_call_parentheses_are_accepted() -> Result<(), String> {
         r#"#[cfg(test)] mod tests { fn t() -> &'static str { "g(x)" } }"#,
     ] {
         assert_eq!(synthetic_bare(src)?, vec![], "{src}");
+    }
+    Ok(())
+}
+
+/// The bare calls of synthetic files, as `(file, count)`, test-only files aside.
+fn synthetic_tree(files: &[(&str, &str)]) -> Result<Vec<(String, usize)>, String> {
+    let mut scanned = BTreeMap::new();
+    for &(file, src) in files {
+        scanned.insert(file.to_owned(), scan_source(file, src)?);
+    }
+    Ok(non_test_sites(scanned)
+        .1
+        .into_iter()
+        .map(|((file, _), count)| (file, count))
+        .collect())
+}
+
+/// A file a `#[cfg(test)] mod` declares is skipped, and so is each file it
+/// declares; one step past, every other declaration form stays scanned.
+#[test]
+fn only_test_declared_module_files_are_skipped() -> Result<(), String> {
+    const CALL: &str = r#"fn emit() -> &'static str { "g(x)" }"#;
+    let skipped = [
+        ("a.rs", "#[cfg(test)]\nmod t;"),
+        ("a/t.rs", "mod deep;"),
+        ("a/t/deep.rs", CALL),
+        ("b/mod.rs", "#[cfg(test)] mod u;"),
+        ("b/u/mod.rs", CALL),
+        ("c.rs", "#[test] mod v;"),
+        ("c/v.rs", CALL),
+    ];
+    assert_eq!(synthetic_tree(&skipped)?, vec![]);
+    for tree in [
+        [("a.rs", "mod t;"), ("a/t.rs", CALL)],
+        [
+            ("a.rs", "#[cfg(test)] #[path = \"other.rs\"] mod t;"),
+            ("a/t.rs", CALL),
+        ],
+        [("a.rs", "#[cfg(test)] mod t;"), ("t.rs", CALL)],
+        [("a.rs", "mod m { #[cfg(test)] mod t; }"), ("a/t.rs", CALL)],
+        [("a.rs", "#[cfg(test)] fn f() {} mod t;"), ("a/t.rs", CALL)],
+        [("a.rs", "#[cfg(not(test))] mod t;"), ("a/t.rs", CALL)],
+    ] {
+        let calls = synthetic_tree(&tree)?;
+        let src = tree.first().map_or("", |&(_, s)| s);
+        assert!(calls.iter().any(|(f, _)| f.ends_with("t.rs")), "{src}");
     }
     Ok(())
 }

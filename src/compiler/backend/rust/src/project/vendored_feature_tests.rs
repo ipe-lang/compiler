@@ -391,7 +391,7 @@ fn cfg_scan_skips_test_only_items() {
 
 /// Every feature a vendored build reads in a `cfg`: the scanned runtime tree,
 /// the `mod.rs` / `config.rs` / `main.rs` templates, and every string the
-/// backend source emits outside its `#[cfg(test)]` items.
+/// backend source emits outside its `#[cfg(test)]` items, manifests aside.
 ///
 /// The vendored sources' own `#[cfg(test)]` items count: a test build of the
 /// emitted crate compiles them, and rustc's check-cfg reads their gates.
@@ -409,10 +409,40 @@ fn vendored_reads() -> BTreeSet<String> {
     for text in [RUNTIME_MOD_RS, RUNTIME_CONFIG_RS, MAIN_RS] {
         reads.extend(gate_features(text, true).into_iter().map(|(_, n)| n));
     }
-    for body in emitted_strings(PROJECT_RS) {
-        reads.extend(gate_features(&body, true).into_iter().map(|(_, n)| n));
-    }
+    reads.extend(emitted_rust_reads(
+        &emitted_strings(PROJECT_RS),
+        super::EMITTED_MANIFESTS,
+    ));
     reads
+}
+
+/// The features the Rust text among `strings` reads in a `cfg`.
+///
+/// A string equal to one of `manifests` is TOML, never compiled: a `cfg` its
+/// comments quote is prose, so it revives no declaration.
+fn emitted_rust_reads(strings: &[String], manifests: &[&[u8]]) -> BTreeSet<String> {
+    strings
+        .iter()
+        .filter(|body| !manifests.contains(&body.as_bytes()))
+        .flat_map(|body| gate_features(body, true).into_iter().map(|(_, n)| n))
+        .collect()
+}
+
+/// A manifest literal's comment quoting a `cfg` reads nothing; the same text
+/// in Rust reads its feature.
+#[test]
+fn manifest_literal_comments_are_no_reads() {
+    let manifest = "[features]\n# the `#[cfg(feature = \"inert\")]` gate\ninert = []\n";
+    let rust = "#[cfg(feature = \"live\")]\npub mod live;\n".to_owned();
+    let strings = [manifest.to_owned(), rust];
+    assert_eq!(
+        emitted_rust_reads(&strings, &[manifest.as_bytes()]),
+        BTreeSet::from(["live".to_owned()])
+    );
+    assert!(
+        emitted_rust_reads(&strings, &[]).contains("inert"),
+        "precondition: the lexer reads a quoted `cfg` as a gate"
+    );
 }
 
 /// The contents of every string literal in `src` outside a `#[cfg(test)]` item.
@@ -449,7 +479,7 @@ fn unread_features(manifest: &str, reads: &BTreeSet<String>) -> Vec<String> {
 fn app_manifest_features_are_read() {
     let reads = vendored_reads();
     assert!(
-        reads.contains("time-core") && reads.contains("alloc_mimalloc"),
+        reads.contains("secret") && reads.contains("alloc_mimalloc"),
         "precondition: the read scan sees runtime and `main.rs` gates: {reads:?}"
     );
     let async_base = async_runtime_cargo_toml(CARGO_TOML, &tokio_base_features())
