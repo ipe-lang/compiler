@@ -27,6 +27,9 @@ pub use served::{ServedListener, ServedListenerKind, ServedPort, SourcePortLiter
 
 mod rows;
 
+mod schemes;
+pub use schemes::SchemeStatus;
+
 pub mod css_value_safety;
 pub use css_value_safety::css_value_is_safe;
 
@@ -1726,6 +1729,77 @@ const _: () = assert!(
         StdlibKernel::ALL,
     ),
     "a Remote kernel lacks a role row, or REMOTE_ROLES drifted from REMOTE_INTERCEPTED",
+);
+
+/// Whether the [`SchemeStatus::Unbacked`] rows of `kernels` are exactly the
+/// members of `intercepted`.
+///
+/// The build-time tie between [`StdlibKernel::REMOTE_INTERCEPTED`] (the SSOT of
+/// `Remote` membership) and the scheme column: every member's row is
+/// `Unbacked`, and every `Unbacked` row of `kernels` is a member. A duplicated
+/// member is refused. One pass marks the members in a bitmask, one pass checks
+/// each row against it.
+///
+/// The exact table holds:
+///
+/// ```
+/// use ipe_kernels::{StdlibKernel, unbacked_rows_are_intercepted};
+/// const _: () = assert!(unbacked_rows_are_intercepted(
+///     StdlibKernel::ALL,
+///     &StdlibKernel::REMOTE_INTERCEPTED,
+/// ));
+/// ```
+///
+/// An `Unbacked` row left out of the exemption fails the build:
+///
+/// ```compile_fail
+/// use ipe_kernels::{StdlibKernel, unbacked_rows_are_intercepted};
+/// const _: () = assert!(unbacked_rows_are_intercepted(
+///     StdlibKernel::ALL,
+///     &[StdlibKernel::RemoteAuth],
+/// ));
+/// ```
+#[must_use]
+pub const fn unbacked_rows_are_intercepted(
+    kernels: &[StdlibKernel],
+    intercepted: &[StdlibKernel],
+) -> bool {
+    const WORDS: usize = StdlibKernel::COUNT.div_ceil(COVER_WORD_BITS);
+    let mut members = [0_u128; WORDS];
+    let mut rest = intercepted;
+    while let [kernel, tail @ ..] = rest {
+        let bit = *kernel as usize;
+        let Some(word) = members.get_mut(bit / COVER_WORD_BITS) else {
+            return false;
+        };
+        let mask = 1_u128 << (bit % COVER_WORD_BITS);
+        if *word & mask != 0 || !matches!(kernel.row().scheme, SchemeStatus::Unbacked) {
+            return false;
+        }
+        *word |= mask;
+        rest = tail;
+    }
+    let mut rest = kernels;
+    while let [kernel, tail @ ..] = rest {
+        let bit = *kernel as usize;
+        let Some(word) = members.get(bit / COVER_WORD_BITS) else {
+            return false;
+        };
+        let member = *word & (1_u128 << (bit % COVER_WORD_BITS)) != 0;
+        if member != matches!(kernel.row().scheme, SchemeStatus::Unbacked) {
+            return false;
+        }
+        rest = tail;
+    }
+    true
+}
+
+// IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — compile-time `const` assertion (not a runtime panic); fails the BUILD if an `Unbacked` scheme row falls outside `REMOTE_INTERCEPTED` or a member's row is not `Unbacked`, so the exemption stays keyed on the row's state [ledger #boundary]
+#[allow(clippy::assertions_on_constants)] // the constant IS the tripwire
+const _: () = assert!(
+    unbacked_rows_are_intercepted(StdlibKernel::ALL, &StdlibKernel::REMOTE_INTERCEPTED)
+        && unbacked_rows_are_intercepted(StdlibKernel::UNWIRED, &StdlibKernel::REMOTE_INTERCEPTED,),
+    "an Unbacked scheme row and REMOTE_INTERCEPTED disagree",
 );
 
 /// What a `Setting` kernel means on a split program's server.
@@ -6351,7 +6425,7 @@ impl StdlibKernel {
             runtime_module: row.runtime_module,
             adapted_slots: row.adapted_slots,
             scheme: SchemeKey(self),
-            shape: self.scheme_shape(),
+            shape: row.scheme.shape(),
         }
     }
 
@@ -6399,12 +6473,18 @@ impl StdlibKernel {
         }
     }
 
-    /// The structural [`TyShape`] encoding of this kernel's HM type scheme — the
-    /// single source `ipe_types` interprets into the concrete `Ty`.
+    /// This kernel's scheme status, read from its row.
+    #[must_use]
+    pub const fn scheme_status(self) -> SchemeStatus {
+        self.row().scheme
+    }
+
+    /// The structural [`TyShape`] encoding of this kernel's HM type scheme.
     ///
-    /// `Some` for every schemed kernel; `None` ONLY for a genuinely unschemed
-    /// kernel (a routed / unlowered bucket), whose caller fails closed rather than
-    /// type-checks. A shape may be **monomorphic** (an arrow spine over the
+    /// A projection of the row's scheme column, which `ipe_types` interprets
+    /// into the concrete `Ty`. `Some` for a [`SchemeStatus::Schemed`] row; `None`
+    /// for an [`SchemeStatus::Unbacked`] or [`SchemeStatus::Unlowered`] row,
+    /// whose caller fails closed rather than type-checks. A shape may be **monomorphic** (an arrow spine over the
     /// primitive built-ins) or **rank-1 polymorphic** (over [`TyShape::Var`]
     /// applied to the `List` / `Maybe` / `Dict` / `Set` and every opaque
     /// [`BuiltinTag`] constructor, tuples, records, and open rows). [`TyShape`]'s
@@ -6418,9 +6498,15 @@ impl StdlibKernel {
     /// is minted in `constrain_var_kernel`, which takes the base scheme by
     /// direct-build or by tying the base's var to a bounded super-var.
     #[must_use]
-    #[allow(clippy::too_many_lines)] // one flat declarative spine table per family
-    #[allow(clippy::match_same_arms)] // family-grouped spine table; merging cross-family arms with coincidentally-equal spines would obscure the per-family structure
     pub const fn scheme_shape(self) -> Option<&'static TyShape> {
+        self.row().scheme.shape()
+    }
+
+    /// The pre-row scheme table, kept for the one-time differential against the row column.
+    #[cfg(test)]
+    #[allow(clippy::too_many_lines)] // the whole pre-row table, verbatim
+    #[allow(clippy::match_same_arms)] // the whole pre-row table, verbatim
+    const fn legacy_scheme_shape(self) -> Option<&'static TyShape> {
         // ── Primitive leaves (nullary constructor applications). ──
         const INT: TyShape = TyShape::Con(BuiltinTag::Int, &[]);
         const FLOAT: TyShape = TyShape::Con(BuiltinTag::Float, &[]);
@@ -13245,6 +13331,45 @@ mod tests {
             !covers(&both, StdlibKernel::UNWIRED),
             "a kernel wired and excluded"
         );
+    }
+
+    /// The build-time `Unbacked` tie refuses every way the scheme column and
+    /// `REMOTE_INTERCEPTED` can disagree, and accepts the exact table.
+    #[test]
+    fn unbacked_tie_refuses_every_disagreement() {
+        use super::unbacked_rows_are_intercepted as tie;
+        let intercepted = StdlibKernel::REMOTE_INTERCEPTED;
+        assert!(tie(StdlibKernel::ALL, &intercepted));
+        let short = intercepted.get(1..).unwrap_or_default();
+        assert!(!tie(StdlibKernel::ALL, short), "an Unbacked row left out");
+        let mut schemed_member = intercepted.to_vec();
+        schemed_member.push(StdlibKernel::LogInfo);
+        assert!(
+            !tie(StdlibKernel::ALL, &schemed_member),
+            "a member whose row is Schemed"
+        );
+        let mut unlowered_member = intercepted.to_vec();
+        unlowered_member.push(StdlibKernel::WebAppRouted);
+        assert!(
+            !tie(StdlibKernel::ALL, &unlowered_member),
+            "a member whose row is Unlowered"
+        );
+        let mut doubled = intercepted.to_vec();
+        doubled.extend(intercepted.first());
+        assert!(!tie(StdlibKernel::ALL, &doubled), "a duplicated member");
+    }
+
+    /// Every row's scheme column resolves to the same shape as the pre-row
+    /// table, over every variant.
+    #[test]
+    fn scheme_column_matches_the_pre_row_table() {
+        for kernel in StdlibKernel::ALL.iter().chain(StdlibKernel::UNWIRED) {
+            assert_eq!(
+                kernel.scheme_shape(),
+                kernel.legacy_scheme_shape(),
+                "{kernel:?}"
+            );
+        }
     }
 
     /// `ALL` must cover every `StdlibKernel` variant except the documented
