@@ -360,15 +360,26 @@ impl TextKey {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BakedKey {
     key: TextKey,
+    default: &'static str,
     value: Option<&'static str>,
 }
 
 impl BakedKey {
-    /// The variable `key` with the value the build baked in, when it set one.
-    /// Declared through [`baked`], which spells the name once for both.
+    /// The variable `name`, documented and served as `default` when the build
+    /// baked no `value`. Declared through [`baked`], which spells the name once
+    /// for the entry and `option_env!`.
     #[must_use]
-    pub const fn new(key: TextKey, value: Option<&'static str>) -> Self {
-        Self { key, value }
+    pub const fn new(
+        name: &'static str,
+        default: &'static str,
+        doc: Doc,
+        value: Option<&'static str>,
+    ) -> Self {
+        Self {
+            key: TextKey::new(name, default, doc),
+            default,
+            value,
+        }
     }
 
     /// The registry entry.
@@ -383,10 +394,13 @@ impl BakedKey {
         self.key.name()
     }
 
-    /// The value the build baked in, when it set one.
+    /// The value the build baked in, else the default its entry documents.
     #[must_use]
-    pub const fn value(self) -> Option<&'static str> {
-        self.value
+    pub const fn text(self) -> &'static str {
+        match self.value {
+            Some(value) => value,
+            None => self.default,
+        }
     }
 }
 
@@ -394,10 +408,7 @@ impl BakedKey {
 /// share, so the two can never name different variables.
 macro_rules! baked {
     ($name:literal, $default:literal, $doc:expr $(,)?) => {
-        $crate::env_registry::BakedKey::new(
-            $crate::env_registry::TextKey::new($name, $default, $doc),
-            option_env!($name),
-        )
+        $crate::env_registry::BakedKey::new($name, $default, $doc, option_env!($name))
     };
 }
 pub(crate) use baked;

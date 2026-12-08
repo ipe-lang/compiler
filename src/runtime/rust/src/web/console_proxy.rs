@@ -59,34 +59,48 @@ pub fn console_bin_path() -> Option<std::path::PathBuf> {
     // Key on the baked `IPE_VERSION` (same source as `/_ipe/buildinfo`), NOT
     // the generated crate's CARGO_PKG_VERSION (always "0.1.0"), so a console
     // binary placed for one version is never exec'd by an app built under another.
-    let ver = crate::env_registry::observe::VERSION
-        .value()
-        .unwrap_or("dev");
-    let pb = cached_console_path(crate::system::home_dir().ok()?.as_path(), ver)?;
+    let version = CacheVersion::parse(crate::env_registry::observe::VERSION.text())?;
+    let pb = version.console_path(&crate::system::home_dir().ok()?);
     if pb.is_file() { Some(pb) } else { None }
 }
 
 /// The longest compiler version the console cache is keyed on.
 const CACHE_VERSION_MAX_BYTES: usize = 64;
 
-/// The cached console binary for compiler `version` under `home`, or `None`
-/// when `version` is not one plain directory name: ASCII letters, digits and
-/// `.`, `_`, `+`, `-`, at most [`CACHE_VERSION_MAX_BYTES`], never `.` or
-/// `..`. The version is baked from the build environment, so a separator or a
-/// parent step in it would name a binary outside the cache to execute.
-fn cached_console_path(home: &std::path::Path, version: &str) -> Option<std::path::PathBuf> {
-    let plain = !version.is_empty()
-        && version.len() <= CACHE_VERSION_MAX_BYTES
-        && version != "."
-        && version != ".."
-        && version
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'));
-    plain.then(|| {
+/// A compiler version that is one plain directory name of the console cache.
+///
+/// ASCII letters, digits and `.`, `_`, `+`, `-`, at most
+/// [`CACHE_VERSION_MAX_BYTES`], first and last byte a letter or digit. So it
+/// carries no separator, is never `.`, `..` or a hidden name, never reads as
+/// an option, and has no trailing dot a Windows path would drop (which would
+/// alias the directory of another version). The version is baked from the
+/// build environment; [`CacheVersion::parse`] is the only constructor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CacheVersion(&'static str);
+
+impl CacheVersion {
+    /// `text` as a cache version, or `None` when it is not one plain name.
+    fn parse(text: &'static str) -> Option<Self> {
+        let bytes = text.as_bytes();
+        let ends_plain = matches!(
+            (bytes.first(), bytes.last()),
+            (Some(first), Some(last))
+                if first.is_ascii_alphanumeric() && last.is_ascii_alphanumeric()
+        );
+        let plain = ends_plain
+            && bytes.len() <= CACHE_VERSION_MAX_BYTES
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'));
+        plain.then_some(Self(text))
+    }
+
+    /// The cached console binary for this version under `home`.
+    fn console_path(self, home: &crate::home_core::HomeDir) -> std::path::PathBuf {
         home.join(".cache/ipe/rust-console")
-            .join(version)
+            .join(self.0)
             .join("ipe-console")
-    })
+    }
 }
 
 /// The console child's command: its port, base path, data store, bind and
@@ -642,30 +656,53 @@ mod tests {
     }
 
     // The baked version keys the cache; one that is not a plain directory
-    // name finds no binary rather than one outside the cache.
+    // name is no cache version, so it names no binary outside the cache. Every
+    // wrongly admitted spelling is reported, so each clause of the parse has
+    // an input only it refuses.
     #[test]
     fn a_cache_version_that_is_not_one_plain_name_finds_no_binary() {
-        let home = std::path::Path::new("/home/u");
-        let long = "9".repeat(CACHE_VERSION_MAX_BYTES + 1);
-        for version in [
+        let long: &'static str = "9".repeat(CACHE_VERSION_MAX_BYTES + 1).leak();
+        let admitted: Vec<&str> = [
             "",
             ".",
             "..",
+            "...",
+            ".hidden",
+            "-v1",
+            "v1.",
+            "v1-",
             "../../../tmp/evil",
             "v1/../../x",
             "/abs",
             "v1\\x",
+            "C:x",
             "v 1",
             "v1\n",
-            long.as_str(),
-        ] {
-            assert_eq!(cached_console_path(home, version), None, "{version:?}");
-        }
-        for version in ["dev", "0.2.3", "v0.2.3-rc.1+abc", "..."] {
+            "v1\0",
+            "v\u{e9}1",
+            long,
+        ]
+        .into_iter()
+        .filter(|version| CacheVersion::parse(version).is_some())
+        .collect();
+        assert!(admitted.is_empty(), "admitted {admitted:?}");
+    }
+
+    // A plain version keys exactly one directory beneath the cache root.
+    #[test]
+    fn a_plain_cache_version_names_its_cache_binary() {
+        let longest: &'static str = "9".repeat(CACHE_VERSION_MAX_BYTES).leak();
+        let home = crate::home_core::HomeDir::try_parse(Some(
+            crate::scratch_core::test_temp_root().into_os_string(),
+        ));
+        assert!(home.is_ok(), "{home:?}");
+        let Ok(home) = home else { return };
+        for version in ["dev", "0", "0.2.3", "v0.2.3-rc.1+abc_2", longest] {
             assert_eq!(
-                cached_console_path(home, version),
+                CacheVersion::parse(version).map(|parsed| parsed.console_path(&home)),
                 Some(
-                    std::path::PathBuf::from("/home/u/.cache/ipe/rust-console")
+                    crate::scratch_core::test_temp_root()
+                        .join(".cache/ipe/rust-console")
                         .join(version)
                         .join("ipe-console")
                 ),

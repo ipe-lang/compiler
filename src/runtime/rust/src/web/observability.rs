@@ -50,21 +50,14 @@ pub async fn readyz() -> impl IntoResponse {
 }
 
 /// `GET /_ipe/buildinfo` — build provenance. Values come from compile-time env
-/// (`IPE_BUILD_COMMIT` / `IPE_BUILD_AT` / `IPE_VERSION`), defaulting to `dev`.
+/// (`IPE_BUILD_COMMIT` / `IPE_BUILD_AT` / `IPE_VERSION`), each defaulting to
+/// the value its registry entry documents.
 pub async fn buildinfo() -> impl IntoResponse {
-    let commit = crate::env_registry::observe::BUILD_COMMIT
-        .value()
-        .unwrap_or("dev");
-    let built_at = crate::env_registry::observe::BUILD_AT
-        .value()
-        .unwrap_or("unknown");
-    let version = crate::env_registry::observe::VERSION
-        .value()
-        .unwrap_or("dev");
+    use crate::env_registry::observe::{BUILD_AT, BUILD_COMMIT, VERSION};
     (
         StatusCode::OK,
         [JSON],
-        buildinfo_body(commit, built_at, version),
+        buildinfo_body(BUILD_COMMIT.text(), BUILD_AT.text(), VERSION.text()),
     )
 }
 
@@ -300,6 +293,28 @@ mod tests {
                 "commit": "c\"0",
                 "builtAt": "at\\",
                 "ipeVersion": "v1\",\"admin\":true,\"x\":\"",
+            }),
+            "{body}"
+        );
+    }
+
+    // Every build value the endpoint serves is the baked value or, when the
+    // build baked none, the default the variable reference documents for it.
+    #[tokio::test]
+    async fn buildinfo_serves_each_documented_default() {
+        use crate::env_registry::observe::{BUILD_AT, BUILD_COMMIT, VERSION};
+        let body = body_string(buildinfo().await.into_response()).await;
+        let parsed: serde_json::Value =
+            serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+        let documented = |baked: Option<&str>, key: crate::env_registry::BakedKey| {
+            baked.map_or_else(|| key.entry().default().to_string(), str::to_string)
+        };
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "commit": documented(option_env!("IPE_BUILD_COMMIT"), BUILD_COMMIT),
+                "builtAt": documented(option_env!("IPE_BUILD_AT"), BUILD_AT),
+                "ipeVersion": documented(option_env!("IPE_VERSION"), VERSION),
             }),
             "{body}"
         );
