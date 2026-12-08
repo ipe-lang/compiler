@@ -1469,6 +1469,179 @@ pub fn curry10<
     })
 }
 
+/// The curried chain a `curryN` factory yields: `A1`, then `A2`, ..., then `R`.
+macro_rules! curried_chain {
+    ($r:ty; $a:ident) => { Box<dyn FnOnce($a) -> $r + Send> };
+    ($r:ty; $a:ident, $($rest:ident),+) => {
+        Box<dyn FnOnce($a) -> curried_chain!($r; $($rest),+) + Send>
+    };
+}
+
+/// The closures of a curried chain over `f`, one per parameter, calling `f` with every parameter at the last.
+macro_rules! curried_body {
+    ($f:ident; ($($all:ident),+); $a:ident) => {
+        Box::new(move |$a| $f($($all),+))
+    };
+    ($f:ident; ($($all:ident),+); $a:ident, $($rest:ident),+) => {
+        Box::new(move |$a| {
+            let $f = $f;
+            curried_body!($f; ($($all),+); $($rest),+)
+        })
+    };
+}
+
+/// One `curryN` helper, the same shape as `curry1`..`curry10`, over the listed parameter types and names.
+macro_rules! define_curry {
+    ($name:ident; $($ty:ident $arg:ident),+) => {
+        pub fn $name<
+            $($ty: 'static + Send,)+
+            R: 'static + Send,
+            F: Fn($($ty),+) -> R + Clone + Send + Sync + 'static,
+        >(
+            f: F,
+        ) -> Box<dyn Fn() -> curried_chain!(R; $($ty),+) + Send + Sync> {
+            Box::new(move || {
+                let f = f.clone();
+                curried_body!(f; ($($arg),+); $($arg),+)
+            })
+        }
+    };
+}
+define_curry!(
+    curry11;
+    A1 a1, A2 a2, A3 a3, A4 a4, A5 a5, A6 a6, A7 a7, A8 a8,
+    A9 a9, A10 a10, A11 a11
+);
+define_curry!(
+    curry12;
+    A1 a1, A2 a2, A3 a3, A4 a4, A5 a5, A6 a6, A7 a7, A8 a8,
+    A9 a9, A10 a10, A11 a11, A12 a12
+);
+define_curry!(
+    curry13;
+    A1 a1, A2 a2, A3 a3, A4 a4, A5 a5, A6 a6, A7 a7, A8 a8,
+    A9 a9, A10 a10, A11 a11, A12 a12, A13 a13
+);
+define_curry!(
+    curry14;
+    A1 a1, A2 a2, A3 a3, A4 a4, A5 a5, A6 a6, A7 a7, A8 a8,
+    A9 a9, A10 a10, A11 a11, A12 a12, A13 a13, A14 a14
+);
+define_curry!(
+    curry15;
+    A1 a1, A2 a2, A3 a3, A4 a4, A5 a5, A6 a6, A7 a7, A8 a8,
+    A9 a9, A10 a10, A11 a11, A12 a12, A13 a13, A14 a14, A15 a15
+);
+define_curry!(
+    curry16;
+    A1 a1, A2 a2, A3 a3, A4 a4, A5 a5, A6 a6, A7 a7, A8 a8,
+    A9 a9, A10 a10, A11 a11, A12 a12, A13 a13, A14 a14, A15 a15, A16 a16
+);
+define_curry!(
+    curry17;
+    A1 a1, A2 a2, A3 a3, A4 a4, A5 a5, A6 a6, A7 a7, A8 a8,
+    A9 a9, A10 a10, A11 a11, A12 a12, A13 a13, A14 a14, A15 a15, A16 a16,
+    A17 a17
+);
+define_curry!(
+    curry18;
+    A1 a1, A2 a2, A3 a3, A4 a4, A5 a5, A6 a6, A7 a7, A8 a8,
+    A9 a9, A10 a10, A11 a11, A12 a12, A13 a13, A14 a14, A15 a15, A16 a16,
+    A17 a17, A18 a18
+);
+define_curry!(
+    curry19;
+    A1 a1, A2 a2, A3 a3, A4 a4, A5 a5, A6 a6, A7 a7, A8 a8,
+    A9 a9, A10 a10, A11 a11, A12 a12, A13 a13, A14 a14, A15 a15, A16 a16,
+    A17 a17, A18 a18, A19 a19
+);
+define_curry!(
+    curry20;
+    A1 a1, A2 a2, A3 a3, A4 a4, A5 a5, A6 a6, A7 a7, A8 a8,
+    A9 a9, A10 a10, A11 a11, A12 a12, A13 a13, A14 a14, A15 a15, A16 a16,
+    A17 a17, A18 a18, A19 a19, A20 a20
+);
+define_curry!(
+    curry21;
+    A1 a1, A2 a2, A3 a3, A4 a4, A5 a5, A6 a6, A7 a7, A8 a8,
+    A9 a9, A10 a10, A11 a11, A12 a12, A13 a13, A14 a14, A15 a15, A16 a16,
+    A17 a17, A18 a18, A19 a19, A20 a20, A21 a21
+);
+define_curry!(
+    curry22;
+    A1 a1, A2 a2, A3 a3, A4 a4, A5 a5, A6 a6, A7 a7, A8 a8,
+    A9 a9, A10 a10, A11 a11, A12 a12, A13 a13, A14 a14, A15 a15, A16 a16,
+    A17 a17, A18 a18, A19 a19, A20 a20, A21 a21, A22 a22
+);
+define_curry!(
+    curry23;
+    A1 a1, A2 a2, A3 a3, A4 a4, A5 a5, A6 a6, A7 a7, A8 a8,
+    A9 a9, A10 a10, A11 a11, A12 a12, A13 a13, A14 a14, A15 a15, A16 a16,
+    A17 a17, A18 a18, A19 a19, A20 a20, A21 a21, A22 a22, A23 a23
+);
+define_curry!(
+    curry24;
+    A1 a1, A2 a2, A3 a3, A4 a4, A5 a5, A6 a6, A7 a7, A8 a8,
+    A9 a9, A10 a10, A11 a11, A12 a12, A13 a13, A14 a14, A15 a15, A16 a16,
+    A17 a17, A18 a18, A19 a19, A20 a20, A21 a21, A22 a22, A23 a23, A24 a24
+);
+define_curry!(
+    curry25;
+    A1 a1, A2 a2, A3 a3, A4 a4, A5 a5, A6 a6, A7 a7, A8 a8,
+    A9 a9, A10 a10, A11 a11, A12 a12, A13 a13, A14 a14, A15 a15, A16 a16,
+    A17 a17, A18 a18, A19 a19, A20 a20, A21 a21, A22 a22, A23 a23, A24 a24,
+    A25 a25
+);
+define_curry!(
+    curry26;
+    A1 a1, A2 a2, A3 a3, A4 a4, A5 a5, A6 a6, A7 a7, A8 a8,
+    A9 a9, A10 a10, A11 a11, A12 a12, A13 a13, A14 a14, A15 a15, A16 a16,
+    A17 a17, A18 a18, A19 a19, A20 a20, A21 a21, A22 a22, A23 a23, A24 a24,
+    A25 a25, A26 a26
+);
+define_curry!(
+    curry27;
+    A1 a1, A2 a2, A3 a3, A4 a4, A5 a5, A6 a6, A7 a7, A8 a8,
+    A9 a9, A10 a10, A11 a11, A12 a12, A13 a13, A14 a14, A15 a15, A16 a16,
+    A17 a17, A18 a18, A19 a19, A20 a20, A21 a21, A22 a22, A23 a23, A24 a24,
+    A25 a25, A26 a26, A27 a27
+);
+define_curry!(
+    curry28;
+    A1 a1, A2 a2, A3 a3, A4 a4, A5 a5, A6 a6, A7 a7, A8 a8,
+    A9 a9, A10 a10, A11 a11, A12 a12, A13 a13, A14 a14, A15 a15, A16 a16,
+    A17 a17, A18 a18, A19 a19, A20 a20, A21 a21, A22 a22, A23 a23, A24 a24,
+    A25 a25, A26 a26, A27 a27, A28 a28
+);
+define_curry!(
+    curry29;
+    A1 a1, A2 a2, A3 a3, A4 a4, A5 a5, A6 a6, A7 a7, A8 a8,
+    A9 a9, A10 a10, A11 a11, A12 a12, A13 a13, A14 a14, A15 a15, A16 a16,
+    A17 a17, A18 a18, A19 a19, A20 a20, A21 a21, A22 a22, A23 a23, A24 a24,
+    A25 a25, A26 a26, A27 a27, A28 a28, A29 a29
+);
+define_curry!(
+    curry30;
+    A1 a1, A2 a2, A3 a3, A4 a4, A5 a5, A6 a6, A7 a7, A8 a8,
+    A9 a9, A10 a10, A11 a11, A12 a12, A13 a13, A14 a14, A15 a15, A16 a16,
+    A17 a17, A18 a18, A19 a19, A20 a20, A21 a21, A22 a22, A23 a23, A24 a24,
+    A25 a25, A26 a26, A27 a27, A28 a28, A29 a29, A30 a30
+);
+define_curry!(
+    curry31;
+    A1 a1, A2 a2, A3 a3, A4 a4, A5 a5, A6 a6, A7 a7, A8 a8,
+    A9 a9, A10 a10, A11 a11, A12 a12, A13 a13, A14 a14, A15 a15, A16 a16,
+    A17 a17, A18 a18, A19 a19, A20 a20, A21 a21, A22 a22, A23 a23, A24 a24,
+    A25 a25, A26 a26, A27 a27, A28 a28, A29 a29, A30 a30, A31 a31
+);
+define_curry!(
+    curry32;
+    A1 a1, A2 a2, A3 a3, A4 a4, A5 a5, A6 a6, A7 a7, A8 a8,
+    A9 a9, A10 a10, A11 a11, A12 a12, A13 a13, A14 a14, A15 a15, A16 a16,
+    A17 a17, A18 a18, A19 a19, A20 a20, A21 a21, A22 a22, A23 a23, A24 a24,
+    A25 a25, A26 a26, A27 a27, A28 a28, A29 a29, A30 a30, A31 a31, A32 a32
+);
+
 // --- Pipeline (curried decoder combinators) ---
 // Curried by design. Pipeline-decoder helpers
 // thread Box<dyn FnOnce> chains that Rust's static trait system can't

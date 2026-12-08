@@ -33,6 +33,37 @@ Example:
             Err e  -> Task.fail e
             Ok p   -> Config.loadFromFile p dbDecoder
 
+Records wider than `map8`: a `Config` decoder is a `Json.Decode`
+decoder, so the `Ipe.Json.Decode.Pipeline` steps `required`,
+`optional` and `custom` apply to it. Start the chain with
+`Config.succeed` and feed the constructor one field per step:
+
+    import Ipe.Json.Decode.Pipeline as Pipeline
+
+    type alias Server =
+        { host : String, port : Int, workers : Int, tls : Bool
+        , logLevel : String, timeout : Int, retries : Int
+        , region : String, zone : String, debug : Bool
+        }
+
+    serverDecoder : Decoder Server
+    serverDecoder =
+        Config.succeed Server
+            |> Pipeline.required "host" Config.string
+            |> Pipeline.required "port" Config.int
+            |> Pipeline.optional "workers" Config.int 4
+            |> Pipeline.required "tls" Config.bool
+            |> Pipeline.optional "logLevel" Config.string "info"
+            |> Pipeline.required "timeout" Config.int
+            |> Pipeline.optional "retries" Config.int 3
+            |> Pipeline.required "region" Config.string
+            |> Pipeline.required "zone" Config.string
+            |> Pipeline.optional "debug" Config.bool False
+
+A constructor given to `succeed` takes at most 32 fields. Split a
+wider record into sub-records, decode each with its own pipeline,
+and join them with `Config.map2`.
+
 ## `Decoder`
 
 Opaque decoder.  Construct with the combinators below.

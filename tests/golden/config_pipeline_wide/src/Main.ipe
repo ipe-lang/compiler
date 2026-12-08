@@ -1,0 +1,128 @@
+module Main exposing (main)
+
+import Ipe.Config as Config exposing (Decoder)
+import Ipe.Error as Error
+import Ipe.Io as Io
+import Ipe.Json.Decode.Pipeline as Pipeline
+import Ipe.String as String
+
+
+-- A record wider than `map8`, decoded by a pipeline: `Config.succeed` takes the
+-- constructor, and each `Pipeline.required` / `Pipeline.optional` step feeds it
+-- one field. A `Config` decoder is a `Json.Decode` decoder, so the pipeline
+-- steps apply to it unchanged, and the one decoder reads TOML, YAML and JSON.
+
+
+type alias Server =
+    { host : String
+    , port : Int
+    , workers : Int
+    , tls : Bool
+    , logLevel : String
+    , timeout : Int
+    , retries : Int
+    , region : String
+    , zone : String
+    , debug : Bool
+    }
+
+
+serverDecoder : Decoder Server
+serverDecoder =
+    Config.succeed Server
+        |> Pipeline.required "host" Config.string
+        |> Pipeline.required "port" Config.int
+        |> Pipeline.optional "workers" Config.int 4
+        |> Pipeline.required "tls" Config.bool
+        |> Pipeline.optional "logLevel" Config.string "info"
+        |> Pipeline.required "timeout" Config.int
+        |> Pipeline.optional "retries" Config.int 3
+        |> Pipeline.required "region" Config.string
+        |> Pipeline.required "zone" Config.string
+        |> Pipeline.optional "debug" Config.bool False
+
+
+toml : String
+toml =
+    String.join "\n"
+        [ "host = \"db.internal\""
+        , "port = 5432"
+        , "workers = 8"
+        , "tls = true"
+        , "timeout = 30"
+        , "region = \"sa-east\""
+        , "zone = \"b\""
+        ]
+
+
+yaml : String
+yaml =
+    String.join "\n"
+        [ "host: cache.internal"
+        , "port: 6379"
+        , "tls: false"
+        , "logLevel: warn"
+        , "timeout: 5"
+        , "retries: 1"
+        , "region: us-west"
+        , "zone: a"
+        , "debug: true"
+        ]
+
+
+json : String
+json =
+    "{ \"host\": \"api.internal\", \"port\": 8443, \"tls\": true, \"timeout\": 10, \"region\": \"eu-central\", \"zone\": \"c\" }"
+
+
+-- The same document as `toml`, missing the required `zone`.
+missingZone : String
+missingZone =
+    String.join "\n"
+        [ "host = \"db.internal\""
+        , "port = 5432"
+        , "tls = true"
+        , "timeout = 30"
+        , "region = \"sa-east\""
+        ]
+
+
+describe : Server -> String
+describe s =
+    String.join " "
+        [ s.host ++ ":" ++ String.fromInt s.port
+        , "workers=" ++ String.fromInt s.workers
+        , "tls=" ++ onOff s.tls
+        , "log=" ++ s.logLevel
+        , "timeout=" ++ String.fromInt s.timeout
+        , "retries=" ++ String.fromInt s.retries
+        , s.region ++ "/" ++ s.zone
+        , "debug=" ++ onOff s.debug
+        ]
+
+
+onOff : Bool -> String
+onOff b =
+    if b then
+        "on"
+
+    else
+        "off"
+
+
+report : String -> Result Error Server -> String
+report label decoded =
+    case decoded of
+        Ok s ->
+            label ++ ": " ++ describe s
+
+        Err e ->
+            label ++ ": " ++ Error.toString e
+
+
+main =
+    do
+        Io.println (report "toml" (Config.decodeToml toml serverDecoder))
+        Io.println (report "yaml" (Config.decodeYaml yaml serverDecoder))
+        Io.println (report "json" (Config.decodeJson json serverDecoder))
+        Io.println (report "missing" (Config.decodeToml missingZone serverDecoder))

@@ -19,6 +19,8 @@ mod golden_boundary_scheme_field_result;
 mod golden_clone_relay_intermediate_eta;
 #[path = "g_fn_pattern/golden_config_decoder_combinators.rs"]
 mod golden_config_decoder_combinators;
+#[path = "g_fn_pattern/golden_config_pipeline_wide.rs"]
+mod golden_config_pipeline_wide;
 #[path = "g_fn_pattern/golden_cross_module_poly_recursion.rs"]
 mod golden_cross_module_poly_recursion;
 #[path = "g_fn_pattern/golden_decoder_function_payload_chain.rs"]
