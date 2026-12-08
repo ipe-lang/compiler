@@ -28,6 +28,8 @@ assert _spec is not None and _spec.loader is not None
 rp = importlib.util.module_from_spec(_spec)
 sys.modules["rerun_policy"] = rp
 _spec.loader.exec_module(rp)
+sys.path.insert(0, HERE)
+import nightly_green as ng  # noqa: E402  # the module whose acquisition parse the Sandbox row shares
 
 TS = "2026-09-29T04:12:33.1234567Z "
 TEST_FAIL_LOG = [
@@ -832,6 +834,7 @@ def _decide_run(
     rows: list | None = None,
     failed: list[int] | None = None,
     default_branch: str | None = "main",
+    unacquired: bool = False,
 ) -> "rp.Decision":
     facts = rp.parse_run(obj)
     seen: list = []
@@ -846,6 +849,7 @@ def _decide_run(
         lambda: list(failed if failed is not None else [9]),
         lambda: list(rows if rows is not None else [BUILD_OK, DEPLOY_FAILED]),
         evidence,
+        lambda: unacquired,
     )
 
 
@@ -1014,12 +1018,12 @@ class PagesTableTest(unittest.TestCase):
 
     def test_merge_group_row_refused(self) -> None:
         row = rp.WATCHED[0]
-        bad = rp.Watched(row.path, row.events | {rp.Event.MERGE_GROUP}, row.action, row.signatures, row.vetoes, None)
+        bad = rp.Watched(row.path, row.events | {rp.Event.MERGE_GROUP}, row.action, row.proof)
         self.assertTrue(rp.table_errors((bad, rp.WATCHED[1])))
 
     def test_dispatch_row_admitting_workflow_dispatch_refused(self) -> None:
         row = rp.WATCHED[1]
-        bad = rp.Watched(row.path, row.events | {rp.Event.WORKFLOW_DISPATCH}, row.action, row.signatures, row.vetoes, row.sole_failure)
+        bad = rp.Watched(row.path, row.events | {rp.Event.WORKFLOW_DISPATCH}, row.action, row.proof)
         self.assertTrue(rp.table_errors((rp.WATCHED[0], bad)))
 
     def test_repeated_path_refused(self) -> None:
@@ -1154,6 +1158,186 @@ class DispatchTargetTest(unittest.TestCase):
         doc = copy.deepcopy(self.doc)
         doc["jobs"]["publish"] = doc["jobs"].pop("deploy")
         self.assertTrue(rp.dispatch_target_errors(self.row, doc))
+
+
+SANDBOX = ".github/workflows/admission-sandbox.yml"
+OK_JOB = {
+    "id": 10,
+    "status": "completed",
+    "conclusion": "success",
+    "steps": [{"name": "Run jail", "conclusion": "success"}],
+    "runner_id": 5,
+    "runner_name": "GitHub Actions 5",
+}
+# The observed shape of a job no hosted runner picked up.
+UNACQUIRED_JOB = {
+    "id": 11,
+    "status": "completed",
+    "conclusion": "cancelled",
+    "steps": [],
+    "runner_id": 0,
+    "runner_name": "",
+}
+CAPACITY_NOTICE = {
+    "annotation_level": "notice",
+    "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.",
+}
+UNACQUIRED_NOTES = [{"annotation_level": "failure", "message": ng.NOT_ACQUIRED_MESSAGE}, CAPACITY_NOTICE]
+
+
+def _sandbox(obj: dict, jobs: list, notes: dict[int, object] | None = None) -> "rp.Decision":
+    """Decide a Sandbox run whose attempt-1 jobs are `jobs` and whose annotations are `notes` (by job id)."""
+    listing = notes if notes is not None else {UNACQUIRED_JOB["id"]: UNACQUIRED_NOTES}
+    return rp.decide_run(
+        rp.parse_run(obj),
+        "main",
+        lambda: [9],
+        lambda: [],
+        lambda _j, c: rp.scan([TS + "No space left on device"], c),
+        lambda: rp.unacquired_only(copy.deepcopy(jobs), lambda j: copy.deepcopy(listing.get(j))),
+    )
+
+
+class SandboxUnacquiredTest(unittest.TestCase):
+    """Spec test 18: the scheduled Sandbox run is retried once, and only when never acquired."""
+
+    def test_unacquired_first_schedule_attempt_reruns(self) -> None:
+        d = _sandbox(_run_obj(path=SANDBOX, event="schedule"), [OK_JOB, UNACQUIRED_JOB])
+        self.assertEqual(d, rp.Decision(rp.Action.RERUN_FAILED))
+        self.assertEqual(rp.render(d), "action=rerun-failed")
+
+    def test_second_attempt_not_retried(self) -> None:
+        self.assertEqual(_sandbox(_run_obj(path=SANDBOX, event="schedule", attempt=2), [UNACQUIRED_JOB]), rp.NO_ACTION)
+
+    def test_other_events_not_retried(self) -> None:
+        for event in ("push", "pull_request", "merge_group", "workflow_dispatch"):
+            with self.subTest(event):
+                self.assertEqual(_sandbox(_run_obj(path=SANDBOX, event=event), [UNACQUIRED_JOB]), rp.NO_ACTION)
+
+    def test_real_red_not_retried(self) -> None:
+        red = dict(OK_JOB, id=12, conclusion="failure")
+        self.assertEqual(_sandbox(_run_obj(path=SANDBOX, event="schedule"), [OK_JOB, red]), rp.NO_ACTION)
+        timed_out = dict(UNACQUIRED_JOB, conclusion="timed_out")
+        self.assertEqual(_sandbox(_run_obj(path=SANDBOX, event="schedule"), [timed_out]), rp.NO_ACTION)
+        for key, val in (("steps", [{"name": "Set up job", "conclusion": "cancelled"}]), ("runner_id", 7), ("runner_name", "r")):
+            with self.subTest(key):
+                ran = dict(UNACQUIRED_JOB, **{key: val})
+                self.assertEqual(_sandbox(_run_obj(path=SANDBOX, event="schedule"), [ran]), rp.NO_ACTION)
+
+    def test_other_failure_annotation_not_retried(self) -> None:
+        jid = UNACQUIRED_JOB["id"]
+        off = ng.NOT_ACQUIRED_MESSAGE[:-1] + ng.NOT_ACQUIRED_MESSAGE[-1].upper()
+        for notes in (
+            [{"annotation_level": "failure", "message": off}],
+            [{"annotation_level": "failure", "message": "The operation was canceled."}],
+            [*UNACQUIRED_NOTES, {"annotation_level": "failure", "message": "Process completed with exit code 1."}],
+            [{"annotation_level": "notice", "message": ng.NOT_ACQUIRED_MESSAGE}],
+            [CAPACITY_NOTICE],
+            [],
+            None,
+            {"message": "Resource not accessible by integration"},
+        ):
+            with self.subTest(notes):
+                d = _sandbox(_run_obj(path=SANDBOX, event="schedule"), [UNACQUIRED_JOB], {jid: notes})
+                self.assertEqual(d, rp.NO_ACTION)
+
+    def test_mixed_failures_not_retried(self) -> None:
+        red = dict(OK_JOB, id=12, conclusion="failure")
+        self.assertEqual(_sandbox(_run_obj(path=SANDBOX, event="schedule"), [UNACQUIRED_JOB, red]), rp.NO_ACTION)
+        bare = dict(UNACQUIRED_JOB, id=13)
+        self.assertEqual(_sandbox(_run_obj(path=SANDBOX, event="schedule"), [UNACQUIRED_JOB, bare]), rp.NO_ACTION)
+
+    def test_no_failed_job_not_retried(self) -> None:
+        self.assertEqual(_sandbox(_run_obj(path=SANDBOX, event="schedule"), [OK_JOB]), rp.NO_ACTION)
+        self.assertEqual(_sandbox(_run_obj(path=SANDBOX, event="schedule"), []), rp.NO_ACTION)
+
+    def test_log_signature_alone_never_retries_sandbox(self) -> None:
+        d = rp.decide_run(
+            rp.parse_run(_run_obj(path=SANDBOX, event="schedule")),
+            "main",
+            lambda: [9],
+            lambda: [],
+            lambda _j, c: rp.scan([TS + "No space left on device"], c),
+            lambda: False,
+        )
+        self.assertEqual(d, rp.NO_ACTION)
+
+    def test_signature_is_nightly_greens_constant(self) -> None:
+        """The retry signature is `nightly_green.NOT_ACQUIRED_MESSAGE` itself, never a hand copy."""
+        # By file, not identity: another test module may load its own copy into `sys.modules`.
+        self.assertEqual(os.path.realpath(rp._nightly_green().__file__), os.path.realpath(ng.__file__))
+        with open(rp.__file__, encoding="utf-8") as fh:
+            source = fh.read()
+        self.assertNotIn(ng.NOT_ACQUIRED_MESSAGE, source)
+        self.assertNotIn("not acquired by Runner", source)
+        jid = UNACQUIRED_JOB["id"]
+        exact = [{"annotation_level": "failure", "message": ng.NOT_ACQUIRED_MESSAGE}]
+        self.assertTrue(rp.unacquired_only([UNACQUIRED_JOB], {jid: exact}.get))
+        padded = [{"annotation_level": "failure", "message": ng.NOT_ACQUIRED_MESSAGE + " "}]
+        self.assertFalse(rp.unacquired_only([UNACQUIRED_JOB], {jid: padded}.get))
+
+    def test_off_default_branch_or_fork_not_retried(self) -> None:
+        """A never-acquired run off the default branch, or from another repository, proves nothing about main."""
+        for obj in (
+            _run_obj(path=SANDBOX, event="schedule", branch="feature"),
+            _run_obj(path=SANDBOX, event="schedule", head_repo=8),
+        ):
+            with self.subTest(obj):
+                self.assertEqual(_sandbox(obj, [UNACQUIRED_JOB]), rp.NO_ACTION)
+        d = rp.decide_run(
+            rp.parse_run(_run_obj(path=SANDBOX, event="schedule")),
+            None,
+            lambda: [9],
+            lambda: [],
+            lambda _j, c: rp.scan([TS + "No space left on device"], c),
+            lambda: True,
+        )
+        self.assertEqual(d, rp.NO_ACTION)
+        self.assertTrue(rp.needs_default_branch([w for w in rp.WATCHED if w.path == SANDBOX][0]))
+        self.assertFalse(rp.needs_default_branch(rp.WATCHED[0]))
+
+    def test_sandbox_row_shape(self) -> None:
+        rows = [w for w in rp.WATCHED if w.path == SANDBOX]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].events, frozenset({rp.Event.SCHEDULE}))
+        self.assertIs(rows[0].action, rp.Action.RERUN_FAILED)
+        self.assertIsInstance(rows[0].proof, rp.UnacquiredProof)
+        self.assertIn(".github/ci/nightly_green.py", rp.CHECKOUT_FILES)
+
+    def test_unacquired_dispatch_row_refused(self) -> None:
+        bad = rp.Watched(SANDBOX, frozenset({rp.Event.SCHEDULE}), rp.Action.DISPATCH, rp.UnacquiredProof())
+        errors = rp.table_errors((rp.WATCHED[0], bad))
+        self.assertTrue(any("never-acquired run recovers only by re-running" in e for e in errors), errors)
+
+    def test_run_decide_reads_jobs_and_annotations(self) -> None:
+        seen: list[list[str]] = []
+        listing = json.dumps(OK_JOB) + "\n" + json.dumps(UNACQUIRED_JOB)
+
+        def gh(args: list[str]) -> str:
+            seen.append(args)
+            if args[0] == "repos/a/b":
+                return json.dumps({"default_branch": "main"})
+            if args[0] == "repos/a/b/actions/runs/5":
+                return json.dumps(_run_obj(path=SANDBOX, event="schedule"))
+            if args[0] == f"repos/a/b/check-runs/{UNACQUIRED_JOB['id']}/annotations?per_page={ng.ANNOTATIONS_PAGE}":
+                return json.dumps(UNACQUIRED_NOTES)
+            if args[0] == "repos/a/b/actions/runs/5/attempts/1/jobs" and args[-1] == rp.JOB_DOCS_JQ:
+                return listing
+            raise rp.PolicyError(f"unexpected read {args!r}")
+
+        old = rp._gh_text
+        rp._gh_text = gh
+        try:
+            self.assertEqual(rp.run_decide("a/b", "5"), rp.Decision(rp.Action.RERUN_FAILED))
+        finally:
+            rp._gh_text = old
+        self.assertIn(["repos/a/b"], seen)
+        self.assertIn([ng.annotations_path("a/b", UNACQUIRED_JOB["id"])], seen)
+
+    def test_malformed_job_docs_refused(self) -> None:
+        for text in ("not json", "[1]", '{"id": 0}', '{"id": true}', '{"name": "x"}', '{"id": 3}\n{"id": 3}'):
+            with self.subTest(text), self.assertRaises(rp.PolicyError):
+                rp.parse_job_docs(text)
 
 
 if __name__ == "__main__":
