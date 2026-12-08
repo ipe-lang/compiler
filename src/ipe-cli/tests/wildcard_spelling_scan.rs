@@ -39,8 +39,8 @@ const ROOTS: &[&str] = &[
 /// - the constant's definition and its one read in `is_wildcard_spelling`;
 /// - the renderings of the variant back to its source spelling;
 /// - the kernel value names `String.any`, `List.any`, `Server.any` (a value,
-///   never a type variable): their registry rows, callee tuples, and the
-///   `Server` module's export list;
+///   never a type variable): their registry rows and the `Server` module's
+///   export list;
 /// - the manifest's `Any` screen orientation, an unrelated word.
 const ALLOWED: &[(&str, &str)] = &[
     (
@@ -78,18 +78,6 @@ const ALLOWED: &[(&str, &str)] = &[
     (
         "kernels/src/lib.rs",
         r#"Self::ServerAny => d("Server", "any", 2, Server, "server_any", IpeOrder),"#,
-    ),
-    (
-        "lower/src/lower.rs",
-        r#"("String", "any") => Ok(Callee::Kernel(KernelFn::StringAny)),"#,
-    ),
-    (
-        "lower/src/lower.rs",
-        r#"("List", "any") => Ok(Callee::Kernel(KernelFn::ListAny)),"#,
-    ),
-    (
-        "lower/src/lower.rs",
-        r#"("Server", "any") => Ok(Callee::Kernel(KernelFn::ServerAny)),"#,
     ),
     (
         "ipe-cli/src/package_manifest.rs",
