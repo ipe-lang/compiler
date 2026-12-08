@@ -4,19 +4,22 @@
 `rerun-failed-once.yml` watches the workflows `WATCHED` lists. A failed run of
 one recovers once, by the action its row names, and only when this module
 proves the failure came from infrastructure: the run is a first attempt of an
-eligible event, the failed job's log or annotations match one of the row's
-signatures, none of the row's vetoes appears, and the failure has the shape
-the row requires. Anything else — a test failure, a lint, an unknown red, an
-unreadable log, a listing error, an unknown workflow or event — is `none`. A
-retry that turns a flaky test green would hide nondeterminism the language
-forbids (PRINCIPLES.md principle 2), so the default is the red, never the
-retry.
+eligible event and the row's proof holds. A `LogProof` row needs each failed
+job's log or annotations to match one of its signatures, none of its vetoes
+to appear, and the failure to have the shape it requires. An
+`UnacquiredProof` row needs every failed job to be one no hosted runner ever
+picked up, proven by `nightly_green`'s own acquisition parse. Anything else —
+a test failure, a lint, an unknown red, an unreadable log, a listing error,
+an unknown workflow or event — is `none`. A retry that turns a flaky test
+green would hide nondeterminism the language forbids (PRINCIPLES.md principle
+2), so the default is the red, never the retry.
 
-`ci.yml` recovers by `gh run rerun --failed`. The Pages deploy recovers by
-dispatching its workflow on the default branch: a rerun would re-upload the
-`github-pages` artifact into the same run (refused as a duplicate) and could
-deploy an older commit over a newer one, while a dispatch builds the current
-default branch and is itself no eligible event, so it never recovers again.
+`ci.yml` and the scheduled Sandbox run recover by `gh run rerun --failed`. The
+Pages deploy recovers by dispatching its workflow on the default branch: a
+rerun would re-upload the `github-pages` artifact into the same run (refused
+as a duplicate) and could deploy an older commit over a newer one, while a
+dispatch builds the current default branch and is itself no eligible event,
+so it never recovers again.
 
 The same rule holds inside a run: no nextest profile, workflow, or composite
 action may set a test retry, so a flaky test fails its shard instead of
@@ -50,6 +53,7 @@ import sys
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import Enum
+from types import ModuleType
 from typing import IO
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -149,15 +153,40 @@ class SoleFailure:
 
 
 @dataclass(frozen=True)
+class LogProof:
+    """Infra proven from each failed job's log and annotations by a signature, with no veto.
+
+    `sole_failure`, when set, also requires the run to have failed in exactly
+    that one job and step.
+    """
+
+    signatures: tuple[tuple[str, str], ...]
+    vetoes: tuple[str, ...]
+    sole_failure: SoleFailure | None
+
+
+@dataclass(frozen=True)
+class UnacquiredProof:
+    """Infra proven by every failed job being one no hosted runner ever picked up.
+
+    The proof is `nightly_green`'s acquisition parse, never a second copy: each
+    failed job has the unacquired job-document shape and its check run carries
+    the failure annotation `nightly_green.NOT_ACQUIRED_MESSAGE` and no other
+    failure annotation (`unacquired_only`).
+    """
+
+
+Proof = LogProof | UnacquiredProof
+
+
+@dataclass(frozen=True)
 class Watched:
     """One watched workflow, identified by its path, never its display name."""
 
     path: str
     events: frozenset[Event]
     action: Action
-    signatures: tuple[tuple[str, str], ...]
-    vetoes: tuple[str, ...]
-    sole_failure: SoleFailure | None
+    proof: Proof
 
     @property
     def file(self) -> str:
@@ -172,17 +201,22 @@ WATCHED: tuple[Watched, ...] = (
         ".github/workflows/ci.yml",
         frozenset({Event.PULL_REQUEST, Event.PUSH, Event.WORKFLOW_DISPATCH}),
         Action.RERUN_FAILED,
-        SIGNATURES,
-        TEST_FAILURE_MARKERS,
-        None,
+        LogProof(SIGNATURES, TEST_FAILURE_MARKERS, None),
     ),
     Watched(
         ".github/workflows/docs-pages.yml",
         frozenset({Event.PUSH}),
         Action.DISPATCH,
-        PAGES_SIGNATURES,
-        PAGES_VETOES,
-        SoleFailure("deploy", "Deploy to GitHub Pages"),
+        LogProof(PAGES_SIGNATURES, PAGES_VETOES, SoleFailure("deploy", "Deploy to GitHub Pages")),
+    ),
+    # The nightly macOS containment proof runs only here; a scheduled run no
+    # hosted runner picked up is retried the same morning, so `nightly-green`
+    # judges fresh evidence instead of passing over to the previous day's run.
+    Watched(
+        ".github/workflows/admission-sandbox.yml",
+        frozenset({Event.SCHEDULE}),
+        Action.RERUN_FAILED,
+        UnacquiredProof(),
     ),
 )
 
@@ -578,20 +612,21 @@ def decide_run(
     failed_ids: Callable[[], list[int]],
     job_rows: Callable[[], list[JobRow]],
     evidence: Callable[[int, Classifier], Evidence | None],
+    unacquired: Callable[[], bool],
 ) -> Decision:
-    """The decision for one run: its row by path, its eligibility, the
-    failure's shape, then the evidence of every failed job."""
+    """The decision for one run: its row by path, its eligibility, then the
+    row's proof (the failure's shape and the evidence of every failed job, or
+    `unacquired`'s proof that no failed job was ever picked up)."""
     row = watched_for(facts.path)
     if row is None or not eligible(facts, row, default_branch):
         return NO_ACTION
-    classifier = Classifier.of(row.signatures, row.vetoes)
-    if row.sole_failure is None:
-        ids = failed_ids()
-    else:
-        sole = sole_failed_job(job_rows(), row.sole_failure)
-        ids = [] if sole is None else [sole]
-    if not ids or len(ids) > MAX_FAILED_JOBS or not decide([evidence(j, classifier) for j in ids]):
-        return NO_ACTION
+    match row.proof:
+        case LogProof():
+            if not log_proven(row.proof, failed_ids, job_rows, evidence):
+                return NO_ACTION
+        case UnacquiredProof():
+            if not unacquired():
+                return NO_ACTION
     match row.action:
         case Action.RERUN_FAILED:
             return Decision(Action.RERUN_FAILED)
@@ -599,6 +634,77 @@ def decide_run(
             if default_branch is None:
                 return NO_ACTION
             return Decision(Action.DISPATCH, row.file, default_branch)
+
+
+def log_proven(
+    proof: LogProof,
+    failed_ids: Callable[[], list[int]],
+    job_rows: Callable[[], list[JobRow]],
+    evidence: Callable[[int, Classifier], Evidence | None],
+) -> bool:
+    """Whether the failure has `proof`'s shape and every failed job's evidence is infra-only."""
+    classifier = Classifier.of(proof.signatures, proof.vetoes)
+    if proof.sole_failure is None:
+        ids = failed_ids()
+    else:
+        sole = sole_failed_job(job_rows(), proof.sole_failure)
+        ids = [] if sole is None else [sole]
+    return bool(ids) and len(ids) <= MAX_FAILED_JOBS and decide([evidence(j, classifier) for j in ids])
+
+
+def _nightly_green() -> ModuleType:
+    """`nightly_green`, imported on first use: only an `UnacquiredProof` row needs it,
+    and the merge-group watchers' checkout carries this module alone."""
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import nightly_green  # noqa: PLC0415
+
+    return nightly_green
+
+
+def unacquired_only(jobs: list[dict], annotations: Callable[[int], object]) -> bool:
+    """Whether some job of `jobs` failed and every failed one is proven never acquired.
+
+    A job concluding a `PASSED_CONCLUSIONS` value needs no proof; every other
+    one must be `nightly_green.NotAcquired` under `nightly_green.acquisition`,
+    whose annotation listing `annotations(job_id)` reads (`None` when
+    unreadable, which proves nothing). One failed job without that proof — a
+    real red, another failure annotation, a mixed set — is no recovery.
+    """
+    ng = _nightly_green()
+    failed = [job for job in jobs if not isinstance(job, dict) or job.get("conclusion") not in PASSED_CONCLUSIONS]
+    if not failed or len(failed) > MAX_FAILED_JOBS:
+        return False
+    return ng.only_unacquired(failed, lambda job: ng.acquisition(job, annotations(job["id"])))
+
+
+JOB_DOCS_JQ = ".jobs[] | {id, status, conclusion, runner_id, runner_name, steps}"
+
+
+def parse_job_docs(text: str) -> list[dict]:
+    """Parse one JSON job document per line (`JOB_DOCS_JQ`); anything else is refused."""
+    docs: list[dict] = []
+    for line in text.splitlines():
+        try:
+            obj = json.loads(line)
+        except (ValueError, RecursionError) as exc:
+            raise PolicyError(f"job listing has a non-JSON line {line[:200]!r}") from exc
+        job_id = obj.get("id") if isinstance(obj, dict) else None
+        if not isinstance(obj, dict) or not isinstance(job_id, int) or isinstance(job_id, bool) or job_id < 1:
+            raise PolicyError("job listing has a malformed job document")
+        docs.append(obj)
+    if len(docs) != len({d["id"] for d in docs}):
+        raise PolicyError("job listing repeats an id")
+    return docs
+
+
+def _annotations(repo: str, job_id: int) -> object:
+    """One check run's annotation listing, or None when unreadable."""
+    path = f"repos/{repo}/check-runs/{job_id}/annotations?per_page={_nightly_green().ANNOTATIONS_PAGE}"
+    try:
+        return _gh_json([path])
+    except (PolicyError, OSError, subprocess.SubprocessError):
+        return None
 
 
 def _gh_json(args: list[str]) -> object:
@@ -637,6 +743,9 @@ def run_decide(repo: str, run_id: str) -> Decision:
         lambda: failed_job_ids(_gh_text([jobs, "--paginate", "--jq", JOBS_JQ])),
         lambda: parse_job_rows(_gh_text([jobs, "--paginate", "--jq", JOB_STEPS_JQ])),
         lambda j, c: _job_evidence(repo, j, c),
+        lambda: unacquired_only(
+            parse_job_docs(_gh_text([jobs, "--paginate", "--jq", JOB_DOCS_JQ])), lambda j: _annotations(repo, j)
+        ),
     )
 
 
@@ -746,14 +855,19 @@ def table_errors(table: tuple[Watched, ...] = WATCHED) -> list[str]:
             errors.append(f"{w.path}: no eligible event")
         if Event.MERGE_GROUP in w.events:
             errors.append(f"{w.path}: a merge-group run is never recovered")
-        errors += [f"{w.path}: {e}" for e in signature_errors(w.signatures, w.vetoes)]
+        match w.proof:
+            case LogProof():
+                errors += [f"{w.path}: {e}" for e in signature_errors(w.proof.signatures, w.proof.vetoes)]
+            case UnacquiredProof():
+                if w.action is not Action.RERUN_FAILED:
+                    errors.append(f"{w.path}: a never-acquired run recovers only by re-running its own failed jobs")
         match w.action:
             case Action.RERUN_FAILED:
                 pass
             case Action.DISPATCH:
                 if Event.WORKFLOW_DISPATCH in w.events:
                     errors.append(f"{w.path}: a dispatch row admitting `workflow_dispatch` would recover its own recovery")
-                if w.sole_failure is None:
+                if not isinstance(w.proof, LogProof) or w.proof.sole_failure is None:
                     errors.append(f"{w.path}: a dispatch row names no sole failed step")
     return errors
 
@@ -867,9 +981,11 @@ CHECKOUT_ACTION = "actions/checkout@"
 # from the default branch: a `ref:`/`repository:` override would run a fork's
 # policy with the write token.
 _CHECKOUT_USES_RE = re.compile(r"actions/checkout@[0-9a-f]{40}")
+# The policy module and the module whose acquisition parse an `UnacquiredProof` row shares.
+CHECKOUT_FILES = (".github/ci/rerun_policy.py", ".github/ci/nightly_green.py")
 CHECKOUT_WITH = {
     "persist-credentials": False,
-    "sparse-checkout": ".github/ci/rerun_policy.py",
+    "sparse-checkout": "".join(f + "\n" for f in CHECKOUT_FILES),
     "sparse-checkout-cone-mode": False,
 }
 # The job's whole shape is closed: no workflow/job `env:` (`BASH_ENV` runs a
@@ -1117,7 +1233,7 @@ def dispatch_target_errors(row: Watched, doc: object) -> list[str]:
         errors.append(f"{where}: `concurrency.group` must be one literal, so the newest run wins")
     if not isinstance(conc, dict) or conc.get("cancel-in-progress") is not False:
         errors.append(f"{where}: `concurrency.cancel-in-progress` must be literal false")
-    sole = row.sole_failure
+    sole = row.proof.sole_failure if isinstance(row.proof, LogProof) else None
     if sole is None:
         return errors + [f"{where}: a dispatch row names no sole failed step"]
     jobs = doc.get("jobs")
@@ -1157,6 +1273,11 @@ def lint(root: str = REPO_ROOT) -> int:
         + proven_marker_errors(PROVEN_TEST_RED_MARKERS, TEST_FAILURE_MARKERS)
         + retry_errors(root)
     )
+    if any(isinstance(w.proof, UnacquiredProof) for w in WATCHED):
+        try:
+            _nightly_green()
+        except Exception as exc:  # noqa: BLE001  # any import failure is a refusal
+            errors.append(f"nightly_green.py, which an unacquired-run proof shares, does not import: {exc}")
     docs: dict[str, object] = {}
     for w in WATCHED:
         try:

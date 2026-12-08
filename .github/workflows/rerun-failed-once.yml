@@ -4,26 +4,27 @@ name: rerun-failed-once
 # lists in `WATCHED`: when a watched run finishes FAILED on its FIRST attempt,
 # it recovers ONCE — but only when the policy proves the failure came from
 # infrastructure (a lost runner, ENOSPC, a cache HTTP 5xx, a tool or crate
-# download failure, a Pages artifact or deployment service fault) and no veto
-# (a test failure, a duplicate artifact, a refused deployment) appears. A test
-# failure, a lint red, or any failure the policy cannot classify stays red: a
-# retry that turns a flaky test green hides nondeterminism, so no evidence
-# means no recovery.
+# download failure, a Pages artifact or deployment service fault, a scheduled
+# Sandbox job no hosted runner ever picked up) and no veto (a test failure, a
+# duplicate artifact, a refused deployment) appears. A test failure, a lint
+# red, or any failure the policy cannot classify stays red: a retry that turns
+# a flaky test green hides nondeterminism, so no evidence means no recovery.
 #
-# "Build & test" recovers by re-running its failed jobs; `gh run rerun
-# --failed` starts attempt 2, which re-triggers this workflow with
-# run_attempt == 2, and only attempt 1 is eligible. The Pages deploy recovers
-# by dispatching its workflow on the default branch: a rerun would re-upload
-# its artifact into the same run and could deploy an older commit, while the
-# dispatched run builds the current branch, wins through the deploy's own
-# latest-wins group, and is a `workflow_dispatch` run the policy never
-# recovers. Each recovery happens at most once per originating run.
+# "Build & test" and the scheduled "Sandbox" run recover by re-running their
+# failed jobs; `gh run rerun --failed` starts attempt 2, which re-triggers
+# this workflow with run_attempt == 2, and only attempt 1 is eligible. The
+# Pages deploy recovers by dispatching its workflow on the default branch: a
+# rerun would re-upload its artifact into the same run and could deploy an
+# older commit, while the dispatched run builds the current branch, wins
+# through the deploy's own latest-wins group, and is a `workflow_dispatch` run
+# the policy never recovers. Each recovery happens at most once per
+# originating run.
 #
 # The `workflows:` list holds the exact `name:` of each watched file;
 # `rerun_policy.py --lint` asserts it equals the table.
 on:
   workflow_run:
-    workflows: ["Build & test", "Deploy stdlib API docs to GitHub Pages"]
+    workflows: ["Build & test", "Deploy stdlib API docs to GitHub Pages", "Sandbox"]
     types: [completed]
 
 permissions:
@@ -51,12 +52,15 @@ jobs:
       # No `ref:` override — this checks out the default branch (the ref that
       # triggered THIS workflow_run event), never the completed run's own
       # head. A fork PR's head content must never gate a decision made by a
-      # workflow holding write access. Only the policy module is materialised
-      # and no credential is left in the git config.
+      # workflow holding write access. Only the policy module and the
+      # acquisition parse it shares with nightly-green are materialised, and
+      # no credential is left in the git config.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-          sparse-checkout: .github/ci/rerun_policy.py
+          sparse-checkout: |
+            .github/ci/rerun_policy.py
+            .github/ci/nightly_green.py
           sparse-checkout-cone-mode: false
 
       # Sets `action=rerun-failed` or `action=dispatch` only on a positive
