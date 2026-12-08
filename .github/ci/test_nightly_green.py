@@ -1042,10 +1042,11 @@ class JobListingTest(unittest.TestCase):
 
     def test_every_page_read(self) -> None:
         names = sorted(SANDBOX.gates)
-        pages = [_jobs_page(SANDBOX_ID, (names[0], "success"), total=2), _jobs_page(SANDBOX_ID, (names[1], "success"), total=2)]
+        self.assertGreater(len(names), 1)
+        pages = [_jobs_page(SANDBOX_ID, (n, "success"), total=len(names)) for n in names]
         api = FakeApi(_listing(_run()), jobs={SANDBOX_ID: pages})
         self.assertEqual(_verdict(api), [])
-        self.assertIn(ng._jobs_path(REPO, SANDBOX_ID, 1, ng.JOBS_PAGES[0], 2), api.calls)
+        self.assertIn(ng._jobs_path(REPO, SANDBOX_ID, 1, ng.JOBS_PAGES[0], len(names)), api.calls)
 
     def test_jobs_read_the_judged_attempt_listing(self) -> None:
         path = ng._jobs_path(REPO, 5, 2, 30, 1)

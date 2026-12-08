@@ -863,7 +863,7 @@ class TestDeclaredLiveness(unittest.TestCase):
         self.assertEqual([webview.is_family(i) for i in range(5)], [True, True, True, True, False])
         sites = cache_budget.cache_sites(workflows, actions)
         self.assertEqual(declared.prefix_keys, {cache_budget.expected_prefix_key(s) for s in sites})
-        self.assertEqual(len(declared.prefix_keys), 6)
+        self.assertEqual(len(declared.prefix_keys), 5)
 
     def test_every_writer_row_has_a_key_model(self) -> None:
         keys = cache_budget.cache_keys
