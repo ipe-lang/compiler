@@ -42,9 +42,7 @@ impl Builder<'_> {
                 self.constrain_var_top_level(module, *name, span)?
             }
             canon::Expr_::VarKernel { id, module, name } => {
-                // the pre-resolved `id` selects the parse-once
-                // registry scheme (`stdlib_scheme`) for migrated families,
-                // falling back to the legacy symbol-keyed table otherwise.
+                // The pre-resolved `id` alone selects the registry scheme.
                 self.constrain_var_kernel(*id, *module, *name, span)?
             }
             canon::Expr_::ForeignCall { args, .. } => {

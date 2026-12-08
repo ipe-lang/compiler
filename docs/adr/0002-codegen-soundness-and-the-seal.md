@@ -107,7 +107,9 @@ structure enables but does not finish.
 ### Kernel schemes enter only on independent arity agreement
 A kernel joins the schemed set (`FIRST_SCHEMED`) only when its arity agrees
 across the independent sources: the registry `def().arity`, its scheme's arrow
-count, and the runtime function's parameter count. Every consumer reads arity
+count, and the runtime function's parameter count (a call its emitter rewrites,
+such as a record passed field by field, is pinned to the count it passes, and
+every other disagreement fails the kernel-row tests). Every consumer reads arity
 from the registry — the lowerer's `callee_arity` returns `def().arity` for a
 kernel — and none keeps a parallel table, so no second copy inside the compiler
 can drift. Lowering likewise takes a kernel's identity only from the id name
