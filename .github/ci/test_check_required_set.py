@@ -80,6 +80,26 @@ def _off_by_one(value: object) -> object:
     raise AssertionError(f"MERGE_QUEUE holds {value!r}, a type this suite cannot step")
 
 
+def _int_pin(key: str) -> int:
+    """The integer pin of queue parameter `key`."""
+    value = crs.MERGE_QUEUE[key]
+    if type(value) is not int:
+        raise AssertionError(f"MERGE_QUEUE[{key!r}] is {value!r}, not an integer")
+    return value
+
+
+def _drifted_queue(**over: object) -> dict:
+    """`MERGE_QUEUE` with `over` applied, asserted to differ from the pins in
+    every overridden key, so a drift derived from the pin can never equal it."""
+    drifted = dict(crs.MERGE_QUEUE) | over
+    for key in over:
+        if key not in crs.MERGE_QUEUE or drifted[key] == crs.MERGE_QUEUE[key]:
+            raise AssertionError(f"drift of {key!r} is not a drift from MERGE_QUEUE")
+    if drifted == crs.MERGE_QUEUE:
+        raise AssertionError("the drifted queue equals MERGE_QUEUE")
+    return drifted
+
+
 class _Refusals(unittest.TestCase):
     def assertRefused(self, body: dict, needle: str) -> None:
         for admin_read in (False, True):
@@ -234,7 +254,13 @@ class RenderPutWritesThePins(unittest.TestCase):
         crs.parse_ruleset({**body, "id": crs.RULESET_ID}, admin_read=True)
 
     def test_a_drifted_queue_is_rendered_back_to_the_pins(self) -> None:
-        drifted = dict(crs.MERGE_QUEUE) | {"max_entries_to_build": 5, "grouping_strategy": "HEADGREEN"}
+        drifted = _drifted_queue(
+            max_entries_to_build=_int_pin("max_entries_to_build") + 1,
+            max_entries_to_merge=_int_pin("max_entries_to_merge") + 1,
+            grouping_strategy="HEADGREEN",
+        )
+        with self.assertRaises(crs.Refused):
+            crs.parse_ruleset(_ruleset(drifted), admin_read=False)
         body = json.loads(crs.render_put(_ruleset(drifted), PAIRS))
         self.assertEqual(_queue_of(body), crs.MERGE_QUEUE)
         crs.parse_ruleset({**body, "id": crs.RULESET_ID}, admin_read=True)
@@ -250,8 +276,13 @@ class RenderPutWritesThePins(unittest.TestCase):
             crs.render_put(_ruleset(queue), PAIRS)
         self.assertIn("max_entries_to_queue", str(cm.exception))
 
+    def test_a_drift_equal_to_its_pin_is_not_a_drift(self) -> None:
+        for key in ("max_entries_to_build", "max_entries_to_merge"):
+            with self.subTest(key=key), self.assertRaises(AssertionError):
+                _drifted_queue(**{key: _int_pin(key)})
+
     def test_render_put_leaves_its_input_unchanged(self) -> None:
-        drifted = dict(crs.MERGE_QUEUE) | {"max_entries_to_merge": 5}
+        drifted = _drifted_queue(max_entries_to_merge=_int_pin("max_entries_to_merge") + 1)
         rs = _ruleset(drifted)
         before = copy.deepcopy(rs)
         crs.render_put(rs, PAIRS)

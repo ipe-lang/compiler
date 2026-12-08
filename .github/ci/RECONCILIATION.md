@@ -118,9 +118,9 @@ exactly this block (`test_check_required_set.py` proves it equals
 ```json
 {
   "merge_method": "SQUASH",
-  "max_entries_to_build": 2,
+  "max_entries_to_build": 5,
   "min_entries_to_merge": 1,
-  "max_entries_to_merge": 2,
+  "max_entries_to_merge": 5,
   "min_entries_to_merge_wait_minutes": 5,
   "grouping_strategy": "ALLGREEN",
   "check_response_timeout_minutes": 240
@@ -206,8 +206,13 @@ refreshes the run's age. The repository owner breaks the loop:
 - `windows-static` and `freebsd-cross` (`static.yml`) set
   `continue-on-error: true`, so a red reports green even to `ci-health`.
   Dropping `continue-on-error` is the fix; it is the `release` owner's.
-- The macOS, Windows, and FreeBSD Tier-2 jail proofs are not CI contexts:
-  they need a real-OS substrate a GitHub-hosted runner lacks, so their
-  containment is verified by the release checklist until such runners exist
-  (`#2247`, `#2248`, `#2249`). `macos-arm64` (Seatbelt) and the Linux Tier-2
-  jails are the containment proofs CI produces.
+- The macOS (Seatbelt), Windows and FreeBSD admission jail proofs
+  (`admission-sandbox.yml`) and the macOS WASI preopen confinement proof
+  (`wasi-confinement-macos`) are `nightly-gate` contexts: they run after the
+  merge, and a red one blocks every merge through `nightly-green`. The Linux
+  x64 and arm64 admission jails and the Linux x64 Tier-2 jail are per-change
+  proofs inside the required set; the arm64 Tier-2 refuse-to-certify proof is
+  a `nightly-gate` context.
+- The macOS, Windows and FreeBSD Tier-2 build and run jails are not CI
+  contexts: they need a real-OS substrate a GitHub-hosted runner lacks, so
+  their containment is verified by the release checklist.
