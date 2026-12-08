@@ -1,0 +1,15 @@
+module Package exposing (package)
+
+import Ipe.Package exposing (..)
+
+
+package : Package
+package =
+    { name = "pep-gaps-spec-ro"
+    , version = "0.1.0"
+    , delivery =
+        { desktop = { title = "pep-gaps-spec-ro", width = 1024, height = 768 }
+        , mobile = { bundleId = "com.ipe.pepgapsspecro", orientation = Any }
+        , browser = { basePath = "/" }
+        }
+    }

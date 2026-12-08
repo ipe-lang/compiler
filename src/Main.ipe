@@ -1,0 +1,87 @@
+module Main exposing (main)
+
+import Ipe.String as String
+import Ipe.Tea.Web exposing (tea)
+import Ipe.Tea.Web.Cmd as Cmd
+import Ipe.Tea.Web.Sub as Sub
+import Ipe.Ui as Ui
+import Ipe.Ui.Background as Background
+import Ipe.Ui.Border as Border
+import Ipe.Ui.Font as Font
+
+
+type Page
+    = CounterPage
+
+
+type Msg
+    = Increment
+    | Decrement
+
+
+type alias Model =
+    { count : Int
+    }
+
+
+init : WebReq -> ( Model, Cmd Msg )
+init _req =
+    ( { count = 0 }, Cmd.none )
+
+
+update : Msg -> Model -> ( Model, Cmd Msg )
+update msg model =
+    case msg of
+        Increment ->
+            ( { model | count = model.count + 1 }, Cmd.none )
+
+        Decrement ->
+            ( { model | count = model.count - 1 }, Cmd.none )
+
+
+subscriptions : Model -> Sub Msg
+subscriptions _model =
+    Sub.none
+
+
+view : Model -> Element Msg
+view model =
+    Ui.column
+        [ Ui.spacing 16, Ui.padding 32, Ui.centerX ]
+        [ Ui.el
+            [ Font.size 20, Font.bold ]
+            (Ui.text "Ipê counter")
+        , Ui.row
+            [ Ui.spacing 12 ]
+            [ Ui.button
+                [ Ui.padding 12
+                , Ui.width (Ui.px 44)
+                , Background.color (Ui.rgb 37 99 235)
+                , Font.color (Ui.rgb 255 255 255)
+                , Border.rounded 8
+                ]
+                { onPress = Just Decrement, label = Ui.el [ Ui.centerX ] (Ui.text "-") }
+            , Ui.el
+                [ Font.size 32, Font.bold ]
+                (Ui.text (String.fromInt model.count))
+            , Ui.button
+                [ Ui.padding 12
+                , Ui.width (Ui.px 44)
+                , Background.color (Ui.rgb 37 99 235)
+                , Font.color (Ui.rgb 255 255 255)
+                , Border.rounded 8
+                ]
+                { onPress = Just Increment, label = Ui.el [ Ui.centerX ] (Ui.text "+") }
+            ]
+        ]
+
+
+main =
+    tea
+        { init = init
+        , update = update
+        , view = view
+        , subscriptions = subscriptions
+        , routes = []
+        , notFound = CounterPage
+        }
