@@ -412,13 +412,12 @@ fn each_table_routes_its_paths() {
 }
 
 #[test]
+#[allow(clippy::panic)] // a PROSE inventory that fails to parse fails the test, never skips it
 fn every_prose_shape_is_set_aside() {
-    assert!(
-        PROSE.is_ok(),
-        "the PROSE inventory must parse: {:?}",
-        *PROSE
-    );
-    let Ok(prose) = PROSE.as_ref() else { return };
+    let prose = match PROSE.as_ref() {
+        Ok(prose) => prose,
+        Err(err) => panic!("the PROSE inventory must parse: {err:?}"),
+    };
     for entry in prose.entries() {
         let rel = if entry.ends_with('/') {
             format!("{entry}x.md")
