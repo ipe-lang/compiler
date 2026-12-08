@@ -70,10 +70,23 @@ if [ "${#ext_hits[@]}" -gt 0 ]; then
   fail=1
 fi
 
+# 4) No tracked file a `.gitignore` rule ignores. An ignored tree is local
+#    working state (the gitignored contributor tree among them) that a PROSE-only
+#    change may skip every check over; a force-add would ship it unchecked.
+#    Only the repository's own `.gitignore` files decide, never a machine's
+#    global excludes, so the verdict is the same on every host.
+ignored=()
+capture_nul ignored "ignored-tracked enumeration" -- git ls-files -z -c -i --exclude-per-directory=.gitignore
+if [ "${#ignored[@]}" -gt 0 ]; then
+  note "tracked files a .gitignore rule ignores (local state — untrack them with git rm --cached):"
+  printf '  %s\n' "${ignored[@]}" >&2
+  fail=1
+fi
+
 if [ "$fail" -ne 0 ]; then
   note "FAIL — remove the artifact from the index (git rm --cached <path>) and add a .gitignore rule."
   note "If a history rewrite is needed to purge it from past commits, that is a human-run step (git-filter-repo)."
   exit 1
 fi
 
-echo "artifact-guard: OK — no tracked build artifacts, and no tracked file over ${MAX_BYTES} bytes."
+echo "artifact-guard: OK — no tracked build artifacts, no tracked ignored file, and no tracked file over ${MAX_BYTES} bytes."

@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
+use e2e_support::prose::ProseSet;
 use ipe_diagnostics::ALL_CODES;
 
 /// Wire-shaped strings the production source prints that are deliberately not
@@ -467,14 +468,32 @@ fn collect_markdown(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     Ok(())
 }
 
+/// `files` under `root` minus the PROSE set, whose change skips this check; a
+/// file outside `root` is kept.
+fn outside_prose(root: &Path, files: Vec<PathBuf>, prose: &ProseSet) -> Vec<PathBuf> {
+    files
+        .into_iter()
+        .filter(|file| {
+            file.strip_prefix(root).ok().is_none_or(|rel| {
+                let rel: Vec<&str> = rel
+                    .components()
+                    .filter_map(|part| part.as_os_str().to_str())
+                    .collect();
+                !prose.covers(&rel.join("/"))
+            })
+        })
+        .collect()
+}
+
 /// User-facing docs and explain pages never carry the contributor-boilerplate
 /// sentence about code examples being illustrative snippets, not shell
 /// commands.
 ///
 /// That sentence is a leftover content bug, not a renderer concern: a reader
 /// is never told the obvious at every page's top. This test reads every
-/// Markdown page under the repository's `docs/` tree and this crate's
-/// `explain/` tree, and fails the moment the sentence reappears anywhere.
+/// Markdown page under the repository's `docs/` tree, the PROSE set aside, and
+/// this crate's `explain/` tree, and fails the moment the sentence reappears
+/// anywhere.
 #[test]
 fn docs_and_explain_pages_carry_no_boilerplate_sentence() -> Result<(), Box<dyn std::error::Error>>
 {
@@ -483,6 +502,7 @@ fn docs_and_explain_pages_carry_no_boilerplate_sentence() -> Result<(), Box<dyn 
     let mut files = Vec::new();
     collect_markdown(&root.join("docs"), &mut files)?;
     collect_markdown(&e2e_support::manifest_dir!().join("explain"), &mut files)?;
+    let mut files = outside_prose(&root, files, &ProseSet::read(&root)?);
     files.sort();
     assert!(
         !files.is_empty(),
@@ -511,4 +531,24 @@ fn the_banned_fragment_is_detected() {
     let hit = "The code examples in this page are illustrative Ipê source snippets, \
                not shell commands.";
     assert!(hit.contains(BANNED_FRAGMENT));
+}
+
+#[test]
+fn prose_pages_are_set_aside_from_the_boilerplate_scan() -> Result<(), String> {
+    let prose = ProseSet::parse("ALL_PROSE = (\"N.md\", \"d/h/\")\n")?;
+    let root = Path::new("r");
+    let files = ["N.md", "d/h/x.md", "d/hx/y.md", "d/g.md"].map(|rel| root.join(rel));
+    let kept = outside_prose(root, files.to_vec(), &prose);
+    assert_eq!(
+        kept,
+        [root.join("d/hx/y.md"), root.join("d/g.md")],
+        "exactly the PROSE files and trees are set aside"
+    );
+    let outside = Path::new("elsewhere/N.md").to_path_buf();
+    assert_eq!(
+        outside_prose(root, vec![outside.clone()], &prose),
+        [outside],
+        "a page outside the root is scanned"
+    );
+    Ok(())
 }

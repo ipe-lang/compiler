@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+"""Every tracked-tree walk in the repository, declared by its relation to PROSE.
+
+`change_class.guard()` refuses a file its detector flags as a tree walk unless
+the file has a row here, and refuses a row whose file no longer walks. Each row
+records the walk's root in a comment; the row review checks it against the
+code. The four declaration forms:
+
+  * `AlwaysRun(job)`: the walk runs in a `ci.yml` job with no `if:` that is a
+    required context, so no change can skip it;
+  * `Gated(reads, skips)`: the walk runs in a tier a change can skip; `reads`
+    is every path prefix it reads ('/'-terminated dirs, exact files, or
+    `WHOLE_TREE`), `skips` the prefixes its code sets aside. A path covered by
+    `reads` and not by `skips` is never PROSE;
+  * `Bounded(roots)`: the walk stays under `roots`, none of which is PROSE or
+    holds PROSE;
+  * `Helper(idents)`: the file defines a walk primitive; every file naming an
+    ident must have its own row.
+
+Pure data: stdlib only, imported by `change_class.py` (and so materialised by
+the nightly-green sparse checkout).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class AlwaysRun:
+    job: str
+
+
+@dataclass(frozen=True)
+class Gated:
+    reads: tuple[str, ...]
+    skips: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Bounded:
+    roots: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Helper:
+    idents: tuple[str, ...]
+
+
+Declaration = AlwaysRun | Gated | Bounded | Helper
+
+# A `Gated` read of every tracked path.
+WHOLE_TREE = ""
+
+# The PROSE set, as a walker that reads the whole tree sets it aside in code.
+# `change_class.guard()` asserts it equal to `change_class.prose_entries()`;
+# the Rust walkers read it through `e2e_support::prose`, which parses this one
+# line, so it stays on one line.
+ALL_PROSE = ("CONTRIBUTING.md", "LICENSE", "NOTICE", "docs/adr/", "docs/assets/", "misc/")
+
+# The history and asset trees under docs/ that a docs/ walker sets aside.
+DOCS_HISTORY = ("docs/adr/", "docs/assets/")
+
+# Reads no repository path in any CI check: an operator tool run by no
+# workflow, or a whole-set listing filtered to a name no PROSE path can carry
+# (guard() refuses a non-prose suffix under a PROSE dir).
+NO_PROSE_READ = Gated(reads=(), skips=())
+
+WALKERS: dict[str, Declaration] = {
+    # root: the tracked set; job step in artifact-guard.
+    ".github/ci/artifact-guard.sh": AlwaysRun("artifact-guard"),
+    # root: the PR diff and the tracked set; prose_guard.py in changes.
+    ".github/ci/change_class.py": AlwaysRun("changes"),
+    # root: the paths a drift assertion names; parsed in changes and artifact-guard.
+    ".github/ci/drift_assertion.py": AlwaysRun("changes"),
+    # root: the untracked set of the checkout; test_local_gate.py in artifact-guard.
+    ".github/ci/local_gate.py": AlwaysRun("artifact-guard"),
+    # root: the tracked set; verify-manifest.py in artifact-guard.
+    ".github/ci/manifest_checks/one_lock.py": AlwaysRun("artifact-guard"),
+    ".github/ci/manifest_checks/scoped_coverage.py": AlwaysRun("artifact-guard"),
+    ".github/ci/manifest_checks/shared.py": AlwaysRun("artifact-guard"),
+    ".github/ci/manifest_checks/test_claimed_tests.py": AlwaysRun("artifact-guard"),
+    ".github/ci/manifest_checks/test_drift_untracked.py": AlwaysRun("artifact-guard"),
+    ".github/ci/manifest_checks/trust_roots_live.py": AlwaysRun("artifact-guard"),
+    # root: the tracked set (every byte); job step in artifact-guard.
+    ".github/ci/repo_slug_drift.py": AlwaysRun("artifact-guard"),
+    # root: scratch fixture trees; job steps in artifact-guard.
+    ".github/ci/test_change_class.py": AlwaysRun("artifact-guard"),
+    ".github/ci/test_local_gate.py": AlwaysRun("artifact-guard"),
+    # root: the tracked set; job step in artifact-guard.
+    ".github/ci/verify-manifest.py": AlwaysRun("artifact-guard"),
+    # root: a scratch clone's editors/ tree.
+    "editors/tests/configure-test.sh": Bounded(("editors/",)),
+    # root: examples/ and src/stdlib/Ipe/ (PARITY_SCAN_ROOTS).
+    "editors/tree-sitter-ipe/scripts/parity-check.sh": Bounded(("examples/", "src/stdlib/Ipe/")),
+    # root: a fetched editors/ blob; no walk of this repository.
+    "editors/zed/configure.sh": Bounded(("editors/",)),
+    # root: src/runtime/rust/src/ (the manifests it reads are named files).
+    "src/compiler/backend/rust/src/project/emitted_lint_level_tests.rs": Bounded(("src/runtime/rust/src/",)),
+    # root: src/runtime/rust/src/.
+    "src/compiler/backend/rust/src/project/vendored_feature_tests.rs": Bounded(("src/runtime/rust/src/",)),
+    # no walk: D matches "find " and a test name ending `workspace()`.
+    "src/compiler/backend/rust/tests/dep_manifest_selfcontained.rs": Bounded(("src/compiler/backend/rust/",)),
+    # root: tests/golden/.
+    "src/compiler/backend/rust/tests/emit_layout_normal_form.rs": Bounded(("tests/golden/",)),
+    # root: docs/topics/ (each `SeeExplain` topic's page).
+    "src/compiler/diagnostics/src/diagnostic.rs": Gated(reads=("docs/topics/",), skips=()),
+    # roots: src/ (Rust sources, help, templates, stdlib) and docs/ minus the
+    # PROSE set (`outside_prose`, from `e2e_support::prose`).
+    "src/compiler/diagnostics/tests/printed_codes_registered.rs": Gated(
+        reads=("docs/", "src/"), skips=ALL_PROSE
+    ),
+    # root: src/compiler/diagnostics/tests/render_goldens/.
+    "src/compiler/diagnostics/tests/render_goldens.rs": Bounded(("src/compiler/diagnostics/tests/render_goldens/",)),
+    # root: src/runtime/rust/src/.
+    "src/compiler/lower/src/lower.rs": Bounded(("src/runtime/rust/src/",)),
+    # root: src/compiler/sandbox/src/.
+    "src/compiler/sandbox/src/lib.rs": Bounded(("src/compiler/sandbox/src/",)),
+    # no walk: D matches a `read_dir` needle; reads included sources.
+    "src/compiler/sandbox/tests/freebsd_root_acts_scan/mod.rs": Bounded(("src/compiler/sandbox/",)),
+    "src/compiler/sandbox/tests/vcs_metadata_handle_scan.rs": Bounded(("src/compiler/sandbox/",)),
+    # root: src/stdlib/.
+    "src/compiler/types/tests/stdlib_builtin_heads.rs": Bounded(("src/stdlib/",)),
+    # roots: tests/fixtures/admission/ and scratch dirs.
+    "src/ipe-cli/src/audit_native.rs": Bounded(("src/ipe-cli/", "tests/fixtures/admission/")),
+    # root: src/ipe-cli/ sources and tests.
+    "src/ipe-cli/src/coverage/columns_cli.rs": Bounded(("src/ipe-cli/",)),
+    # roots: src/, tools/, and the named root installers.
+    "src/ipe-cli/src/coverage/env_surface.rs": Bounded(("src/", "tools/", "install.sh", "install.ps1")),
+    # roots: runtime, sandbox and ffi sources; docs/reference/capabilities.md.
+    "src/ipe-cli/src/coverage/foreign_surface.rs": Bounded(("src/", "docs/reference/capabilities.md")),
+    # roots: docs/{constructs,idioms,topics,guide}/ (embedded and compared).
+    "src/ipe-cli/src/doc_bundle.rs": Gated(
+        reads=("docs/constructs/", "docs/guide/", "docs/idioms/", "docs/topics/"), skips=()
+    ),
+    # root: src/ipe-cli/src/.
+    "src/ipe-cli/src/driver/commands.rs": Bounded(("src/ipe-cli/src/",)),
+    # roots: scratch dirs; no walk of this repository.
+    "src/ipe-cli/src/driver/tests/mod.rs": Bounded(("src/ipe-cli/",)),
+    # root: src/ipe-cli/help/.
+    "src/ipe-cli/src/help.rs": Bounded(("src/ipe-cli/help/",)),
+    # root: src/ipe-cli/src/.
+    "src/ipe-cli/src/index.rs": Bounded(("src/ipe-cli/src/",)),
+    # root: a user project; no walk of this repository.
+    "src/ipe-cli/src/loose_file.rs": Bounded(("src/ipe-cli/",)),
+    "src/ipe-cli/src/lsp.rs": Bounded(("src/ipe-cli/",)),
+    # roots: docs/ minus its history trees (`markdown_files_under` sets them
+    # aside), README.md, the CLI help pages and the message catalog.
+    "src/ipe-cli/src/pack/mobile.rs": Gated(
+        reads=("docs/", "README.md", "src/ipe-cli/help/", "src/ipe-cli/text/messages.md"),
+        skips=DOCS_HISTORY,
+    ),
+    # no walk: D matches "find " in prose; reads src/stdlib/Ipe/Package.ipe.
+    "src/ipe-cli/src/package_manifest.rs": Bounded(("src/ipe-cli/",)),
+    # roots: src/compiler/backend/rust/ sources and templates.
+    "src/ipe-cli/src/pinned_deps/tests/closure.rs": Bounded(("src/compiler/backend/rust/",)),
+    # root: a user project; no walk of this repository.
+    "src/ipe-cli/src/project.rs": Bounded(("src/ipe-cli/",)),
+    # root: tests/golden/.
+    "src/ipe-cli/src/project_root/golden.rs": Bounded(("tests/golden/",)),
+    # root: src/ipe-cli/src/.
+    "src/ipe-cli/src/prompt_reply.rs": Bounded(("src/ipe-cli/src/",)),
+    # root: a user project; no walk of this repository.
+    "src/ipe-cli/src/publish.rs": Bounded(("src/ipe-cli/",)),
+    # roots: every workspace member's src/ and the named template dirs.
+    "src/ipe-cli/src/scratch.rs": Bounded(("src/", "tools/")),
+    # root: src/ipe-cli/src/; the D hit is a user-facing message.
+    "src/ipe-cli/src/text.rs": Bounded(("src/ipe-cli/",)),
+    # roots: src, tools, examples, editors, tests (SCANNED_ROOTS); the
+    # whole-set listing is filtered to `*.rs`, which no PROSE path carries.
+    "src/ipe-cli/tests/argv_decode_scan.rs": Bounded(("src/", "tools/", "examples/", "editors/", "tests/")),
+    # roots: scratch dirs and the cargo registry cache.
+    "src/ipe-cli/tests/audit_native.rs": Bounded(("src/ipe-cli/",)),
+    # root: the whole tracked set minus PROSE (`scanned`, from `e2e_support::prose`).
+    "src/ipe-cli/tests/child_runner_scan.rs": Gated(reads=(WHOLE_TREE,), skips=ALL_PROSE),
+    # root: tests/golden/.
+    "src/ipe-cli/tests/clean_vs_incremental_parity.rs": Bounded(("tests/golden/",)),
+    # root: src/ipe-cli/tests/.
+    "src/ipe-cli/tests/e2e_scratch_dir_scan.rs": Bounded(("src/ipe-cli/tests/",)),
+    # roots: src/compiler/db/src, src/ipe-cli/src, src/wasm/src (TREES).
+    "src/ipe-cli/tests/emit_settings_scan.rs": Bounded(("src/compiler/db/src/", "src/ipe-cli/src/", "src/wasm/src/")),
+    # root: tests/golden/.
+    "src/ipe-cli/tests/g_core_data/golden_list_ops_wiring.rs": Bounded(("tests/golden/",)),
+    "src/ipe-cli/tests/g_core_data/golden_poly_fn_attr_list.rs": Bounded(("tests/golden/",)),
+    "src/ipe-cli/tests/g_db/golden_app_settings_front_door.rs": Bounded(("tests/golden/",)),
+    "src/ipe-cli/tests/g_db/golden_i177_db_get_false_positive.rs": Bounded(("tests/golden/",)),
+    "src/ipe-cli/tests/g_issues/golden_i101_color_seal.rs": Bounded(("tests/golden/",)),
+    "src/ipe-cli/tests/g_issues/golden_i121_curried_seal.rs": Bounded(("tests/golden/",)),
+    "src/ipe-cli/tests/g_issues/golden_i142_access_copy_elision.rs": Bounded(("tests/golden/",)),
+    "src/ipe-cli/tests/g_issues/golden_i3332_stored_fn_kernel_args.rs": Bounded(("tests/golden/",)),
+    "src/ipe-cli/tests/g_issues/golden_i963_retry_policy_field_access_ice.rs": Bounded(("tests/golden/",)),
+    "src/ipe-cli/tests/g_misc/golden_email_send_nominal_fold_seal.rs": Bounded(("tests/golden/",)),
+    "src/ipe-cli/tests/g_misc/golden_lazy_emit_seal.rs": Bounded(("tests/golden/",)),
+    "src/ipe-cli/tests/g_misc/golden_multi_mod_split_pilot.rs": Bounded(("tests/golden/",)),
+    "src/ipe-cli/tests/g_misc/golden_region_seal.rs": Bounded(("tests/golden/",)),
+    "src/ipe-cli/tests/g_record_generic/golden_csv_record_nominal_fold_seal.rs": Bounded(("tests/golden/",)),
+    "src/ipe-cli/tests/g_record_generic/golden_runtime_shape_fold_seal.rs": Bounded(("tests/golden/",)),
+    "src/ipe-cli/tests/g_stdui/golden_stdui_input.rs": Bounded(("tests/golden/",)),
+    "src/ipe-cli/tests/golden_ffi_transparent_import_seal.rs": Bounded(("tests/golden/",)),
+    # roots: src, tools, examples (the listing's pathspec).
+    "src/ipe-cli/tests/home_read_scan.rs": Bounded(("src/", "tools/", "examples/")),
+    # roots: src, tools, examples, editors (the listing's pathspec).
+    "src/ipe-cli/tests/html_entity_owner_scan.rs": Bounded(("src/", "tools/", "examples/", "editors/")),
+    # root: docs/topics/shapes.md (one named page); the walks are scratch dirs.
+    "src/ipe-cli/tests/init_subcommand.rs": Gated(reads=("docs/topics/shapes.md",), skips=()),
+    # no walk: D matches "find " in assertion text.
+    "src/ipe-cli/tests/live_e2e.rs": Bounded(("src/ipe-cli/",)),
+    # roots: src, tools, examples, editors (the listing's pathspec).
+    "src/ipe-cli/tests/lsp_degraded_scan.rs": Bounded(("src/", "tools/", "examples/", "editors/")),
+    # root: tests/golden/.
+    "src/ipe-cli/tests/native_emit_corpus_sweep.rs": Bounded(("tests/golden/",)),
+    "src/ipe-cli/tests/per_module_typecheck_parity.rs": Bounded(("tests/golden/",)),
+    "src/ipe-cli/tests/render_layout_budget.rs": Bounded(("tests/golden/",)),
+    # roots: src/ipe-cli, docs/guide, docs/topics, README.md, examples.
+    "src/ipe-cli/tests/retired_delivery_words_scan.rs": Gated(
+        reads=("src/", "README.md", "docs/guide/", "docs/topics/", "examples/"), skips=()
+    ),
+    # roots: src/ipe-cli/src, tools/e2e-support/src, tools/regen-goldens/src
+    # (TREES) and the workspace members' src/.
+    "src/ipe-cli/tests/runtime_resolver_scan.rs": Bounded(("src/", "tools/")),
+    # whole-set listing filtered to `*Cargo.lock`.
+    "src/ipe-cli/tests/static_emit.rs": NO_PROSE_READ,
+    # root: tests/golden/.
+    "src/ipe-cli/tests/support/mod.rs": Bounded(("tests/golden/",)),
+    # roots: SCANNED_TREES, docs/{guide,reference,idioms,topics,constructs}
+    # and the SCANNED_ROOT_FILES; PROSE (`scope_of`, from `e2e_support::prose`)
+    # and every other tracked path is set aside.
+    "src/ipe-cli/tests/verb_prose_ratchet.rs": Gated(
+        reads=(
+            "src/",
+            "tests/",
+            "examples/",
+            "tools/",
+            ".github/",
+            "editors/",
+            "packages/",
+            ".config/",
+            ".cargo/",
+            "docs/constructs/",
+            "docs/guide/",
+            "docs/idioms/",
+            "docs/reference/",
+            "docs/topics/",
+            "AGENTS.md",
+            "PRINCIPLES.md",
+            "README.md",
+            "install.sh",
+        ),
+        skips=(),
+    ),
+    # writes docs/reference/; reads named root files only.
+    "src/ipe-docs/src/bin/gen_requirements_docs.rs": Bounded(("src/ipe-docs/",)),
+    "src/ipe-docs/src/bin/gen_stdlib_docs.rs": Bounded(("src/ipe-docs/",)),
+    # roots: src/compiler/diagnostics/explain/ and docs/constructs/.
+    "src/ipe-docs/src/lib.rs": Gated(reads=("src/compiler/diagnostics/explain/", "docs/constructs/"), skips=()),
+    # roots: src, examples, tools, tests, packages.
+    "src/ipe-fmt/tests/corpus_fixed_point.rs": Bounded(("src/", "examples/", "tools/", "tests/", "packages/")),
+    # root: src/lsp/features/src/.
+    "src/lsp/features/src/offset.rs": Bounded(("src/lsp/features/src/",)),
+    # roots: src/stdlib/ and examples/.
+    "src/lsp/features/tests/completion_context.rs": Bounded(("src/stdlib/", "examples/")),
+    # root: src/lsp/features/src/.
+    "src/lsp/features/tests/panic_guard.rs": Bounded(("src/lsp/features/src/",)),
+    # root: src/runtime/rust/src/.
+    "src/runtime/rust/src/auth.rs": Bounded(("src/runtime/rust/src/",)),
+    # root: src/runtime/rust/src/ (D's "docs" is a SQL table name).
+    "src/runtime/rust/src/db.rs": Bounded(("src/runtime/rust/src/",)),
+    "src/runtime/rust/src/env_registry/mod.rs": Bounded(("src/runtime/rust/src/",)),
+    "src/runtime/rust/src/error.rs": Bounded(("src/runtime/rust/src/",)),
+    "src/runtime/rust/src/system.rs": Bounded(("src/runtime/rust/src/",)),
+    "src/runtime/rust/src/tea.rs": Bounded(("src/runtime/rust/src/",)),
+    "src/runtime/rust/src/web/mod.rs": Bounded(("src/runtime/rust/src/",)),
+    # root: src/stdlib/Ipe/.
+    "src/stdlib/src/lib.rs": Bounded(("src/stdlib/Ipe/",)),
+    # roots: src, tools (ROOTS).
+    "tools/e2e-support/tests/suite/crate_scope_scan.rs": Bounded(("src/", "tools/")),
+    # root: a rustdoc JSON output dir; no walk of this repository.
+    "tools/ipe-ffi-inspector/src/main.rs": Bounded(("tools/ipe-ffi-inspector/",)),
+    # operator tool, run by no workflow: walks the repository it is pointed at.
+    "tools/ipe-index/src/diff.rs": NO_PROSE_READ,
+    # root: tools/ipe-index/src/.
+    "tools/ipe-index/src/extractor_digest.rs": Bounded(("tools/ipe-index/",)),
+    "tools/ipe-index/src/main.rs": NO_PROSE_READ,
+    "tools/ipe-index/src/refusal.rs": NO_PROSE_READ,
+    "tools/ipe-index/src/walk.rs": NO_PROSE_READ,
+    # root: src/.
+    "tools/panic-scan/src/manifest.rs": Bounded(("src/",)),
+    # root: src/ipe-cli/tests/golden/cli/ (writes; D matches its docs).
+    "tools/regen-cli-transcripts/src/main.rs": Bounded(("src/ipe-cli/tests/golden/",)),
+    # root: tests/golden/.
+    "tools/regen-goldens/src/main.rs": Bounded(("tests/golden/",)),
+    # whole-set listing minus PROSE (`discover` sets it aside), then the
+    # `e2e.json` contracts it finds.
+    "tools/scripts/example-contract.py": Gated(reads=(WHOLE_TREE,), skips=ALL_PROSE),
+    # reads only its argument paths; guard()'s drift-assertion scan holds them off PROSE.
+    "tools/scripts/generated-unchanged.sh": NO_PROSE_READ,
+    # whole-set listing filtered to `package.ipe`.
+    "tools/scripts/ipe-fmt-check.py": NO_PROSE_READ,
+    # roots: src/stdlib, ipe-stdlib (IPE_STDLIB_DIRS) and the example dirs it is given.
+    "tools/scripts/lib/examples.sh": Bounded(("examples/", "src/stdlib/", "ipe-stdlib/")),
+    # defines the walk primitive; callers carry their own rows.
+    "tools/scripts/lib/require-tool.sh": Helper(("enumerate_files",)),
+    # parses `git diff` text it is handed; no walk.
+    "tools/scripts/test-id-map.py": NO_PROSE_READ,
+    # roots: tools/scripts and .github/ci (the listing's pathspec).
+    "tools/scripts/tests/test-pinned-toolchain.sh": Bounded(("tools/scripts/", ".github/ci/")),
+    # root: scratch fixture dirs.
+    "tools/scripts/tests/test-require-tool.sh": Bounded(("tools/scripts/",)),
+    # roots: tools/scripts and .github/ci (the listing's pathspec).
+    "tools/scripts/tests/test-shared-tmp-paths.sh": Bounded(("tools/scripts/", ".github/ci/")),
+}
+
+
+def gated_reads() -> tuple[str, ...]:
+    """The union of every `Gated` declaration's read prefixes, sorted."""
+    return tuple(sorted({r for d in WALKERS.values() if isinstance(d, Gated) for r in d.reads}))

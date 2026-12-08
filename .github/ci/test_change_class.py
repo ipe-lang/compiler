@@ -14,6 +14,7 @@ plus the `git` CLI; each diff test builds a scratch repository.
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -289,8 +290,17 @@ class GuardTest(unittest.TestCase):
         _write(self.root, rel, text)
         self.files.append(rel)
 
-    def errors(self) -> list[str]:
-        return cc.guard(self.root, self.files)
+    def errors(self, walkers: dict[str, object] | None = None) -> list[str]:
+        return cc.guard(self.root, self.files, {} if walkers is None else walkers)
+
+    def assert_walker_refused(self, walkers: dict[str, object], fragment: str) -> None:
+        errors = self.errors(walkers)
+        self.assertTrue(any(fragment in e for e in errors), errors)
+
+    def seed_ci(self, job: str, header: str, required: tuple[str, ...]) -> None:
+        """A `ci.yml` holding one `job` whose header lines are `header`, and a required set."""
+        self.add(cc.CI_WORKFLOW, f"on: [pull_request]\njobs:\n  {job}:\n{header}    runs-on: x\n")
+        self.add(cc.REQUIRED_SET, json.dumps([{"context": c} for c in required]))
 
     def assert_refused(self, fragment: str) -> None:
         errors = self.errors()
@@ -375,6 +385,108 @@ class GuardTest(unittest.TestCase):
     def test_ci_consumed_dir_in_prose_is_refused(self) -> None:
         with mock.patch.object(cc, "PROSE_DIRS", (*cc.PROSE_DIRS, "tools/")):
             self.assert_refused("CI-consumed path 'tools/'")
+
+    def test_undeclared_ls_files_walker_refused(self) -> None:
+        self.add("tools/scan.sh", "git ls-files -z | xargs cat\n")
+        self.assert_walker_refused({}, "tools/scan.sh: walks a tree but has no row")
+
+    def test_undeclared_read_dir_of_docs_refused(self) -> None:
+        self.add("src/a/tests/t.rs", 'let d = std::fs::read_dir(manifest_dir!().join("..").join("docs"));\n')
+        self.assert_walker_refused({}, "src/a/tests/t.rs: walks a tree but has no row")
+
+    def test_undecodable_walker_is_still_detected(self) -> None:
+        self.add("tools/scan.sh")
+        with open(os.path.join(self.root, "tools/scan.sh"), "wb") as fh:
+            fh.write(b"\xff\xfe git ls-files\n")
+        self.assert_walker_refused({}, "tools/scan.sh: walks a tree but has no row")
+
+    def test_file_naming_a_helper_ident_must_be_declared(self) -> None:
+        self.add("tools/lib/h.sh", "list_tree() { git ls-files -z; }\n")
+        self.add("tools/caller.sh", "list_tree out\n")
+        walkers = {"tools/lib/h.sh": cc.tree_walkers.Helper(("list_tree",))}
+        self.assert_walker_refused(walkers, "tools/caller.sh: calls walk helper 'list_tree'")
+        walkers["tools/caller.sh"] = cc.tree_walkers.Bounded(("tools/",))
+        self.assertEqual(self.errors(walkers), [])
+
+    def test_stale_declaration_refused(self) -> None:
+        self.assert_walker_refused(
+            {"tools/gone.sh": cc.tree_walkers.NO_PROSE_READ}, "stale row 'tools/gone.sh' — no such tracked file"
+        )
+        self.add("tools/quiet.sh", "echo hi\n")
+        self.assert_walker_refused(
+            {"tools/quiet.sh": cc.tree_walkers.NO_PROSE_READ}, "stale row 'tools/quiet.sh' — it no longer walks a tree"
+        )
+
+    def test_always_run_job_with_if_refused(self) -> None:
+        self.add("tools/scan.sh", "git ls-files\n")
+        self.seed_ci("guard", "    name: guard\n    if: needs.changes.outputs.code == 'true'\n", ("guard",))
+        walkers = {"tools/scan.sh": cc.tree_walkers.AlwaysRun("guard")}
+        self.assert_walker_refused(walkers, "AlwaysRun job 'guard' carries an `if:`")
+
+    def test_always_run_job_absent_from_required_set_refused(self) -> None:
+        self.add("tools/scan.sh", "git ls-files\n")
+        self.seed_ci("guard", "    name: guard\n", ("other",))
+        walkers = {"tools/scan.sh": cc.tree_walkers.AlwaysRun("guard")}
+        self.assert_walker_refused(walkers, f"AlwaysRun job 'guard' is not in {cc.REQUIRED_SET}")
+        self.assert_walker_refused({"tools/scan.sh": cc.tree_walkers.AlwaysRun("absent")}, "is not a")
+
+    def test_unconditional_required_always_run_job_passes(self) -> None:
+        self.add("tools/scan.sh", "git ls-files\n")
+        self.seed_ci("guard", "    name: guard\n", ("guard",))
+        self.assertEqual(self.errors({"tools/scan.sh": cc.tree_walkers.AlwaysRun("guard")}), [])
+
+    def test_gated_reads_overlapping_tracked_prose_refused(self) -> None:
+        self.add("tools/scan.sh", "git ls-files\n")
+        for reads in (("docs/",), (cc.tree_walkers.WHOLE_TREE,), ("misc/notes.md",)):
+            with self.subTest(reads=reads):
+                walkers = {"tools/scan.sh": cc.tree_walkers.Gated(reads=reads, skips=())}
+                self.assert_walker_refused(walkers, "Gated reads cover tracked PROSE path")
+        skipped = {"tools/scan.sh": cc.tree_walkers.Gated(reads=(cc.tree_walkers.WHOLE_TREE,), skips=cc.tree_walkers.ALL_PROSE)}
+        self.assertEqual(self.errors(skipped), [])
+
+    def test_bounded_root_that_is_a_prose_ancestor_refused(self) -> None:
+        self.add("tools/scan.sh", "git ls-files\n")
+        for root in ("docs/", "misc/", "docs/adr/x/", cc.tree_walkers.WHOLE_TREE):
+            with self.subTest(root=root):
+                walkers = {"tools/scan.sh": cc.tree_walkers.Bounded((root,))}
+                self.assert_walker_refused(walkers, f"Bounded root {root!r} overlaps PROSE")
+
+    def test_is_prose_false_for_a_gated_read_path(self) -> None:
+        path = "docs/adr/0001-a.md"
+        self.assertTrue(cc.is_prose(path))
+        with mock.patch.dict(cc.tree_walkers.WALKERS, {"tools/x.sh": cc.tree_walkers.Gated(("docs/",), ())}):
+            self.assertFalse(cc.is_prose(path))
+        with mock.patch.dict(
+            cc.tree_walkers.WALKERS, {"tools/x.sh": cc.tree_walkers.Gated(("docs/",), cc.tree_walkers.DOCS_HISTORY)}
+        ):
+            self.assertTrue(cc.is_prose(path))
+
+    def test_tree_walkers_is_a_self_file(self) -> None:
+        self.assertIn(cc.WALKER_INVENTORY, cc.SELF_FILES)
+
+    def test_tracked_ignored_misc_path_refused(self) -> None:
+        with open(os.path.join(REPO, ".gitignore"), encoding="utf-8") as fh:
+            ignore = fh.read()
+        probe = [e for e in cc.prose_entries() if e.endswith("/")]
+        ignored_dirs = [e for e in probe if any(line.strip() == "/" + e.rstrip("/") for line in ignore.splitlines())]
+        self.assertTrue(ignored_dirs, "the real .gitignore ignores a PROSE directory")
+        check = subprocess.run(
+            ["git", "-C", REPO, "check-ignore", "-q", "--no-index", ignored_dirs[0] + "x.md"], check=False
+        )
+        self.assertEqual(check.returncode, 0)
+        with tempfile.TemporaryDirectory() as root:
+            _git(root, "init", "-q")
+            _write(root, ".gitignore", ignore)
+            _write(root, "src/a.rs")
+            _git(root, "add", ".gitignore", "src/a.rs")
+            guard = os.path.join(HERE, "artifact-guard.sh")
+            ok = subprocess.run(["bash", guard], cwd=root, capture_output=True, text=True, check=False)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            _write(root, ignored_dirs[0] + "x.md")
+            _git(root, "add", "-f", ignored_dirs[0] + "x.md")
+            bad = subprocess.run(["bash", guard], cwd=root, capture_output=True, text=True, check=False)
+            self.assertEqual(bad.returncode, 1, bad.stderr)
+            self.assertIn(ignored_dirs[0] + "x.md", bad.stderr)
 
     def test_foreign_path_filter_is_refused(self) -> None:
         self.add(".github/workflows/w.yml", "      - uses: dorny/paths-filter@v3\n")

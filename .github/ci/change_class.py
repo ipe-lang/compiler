@@ -35,11 +35,13 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Iterable, Sequence
+import json
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import drift_assertion  # noqa: E402  # the one drift-assertion parser, shared with verify-manifest
+import tree_walkers  # noqa: E402  # every tree walk's declared relation to PROSE
 
 # ── The PROSE set: the only paths `code` may skip on ─────────────────────────
 # Each entry is guarded (guard()): no crate, include!, drift check, script,
@@ -157,8 +159,29 @@ CODE_SUFFIXES = (
     ".rs", ".py", ".sh", ".yml", ".yaml", ".toml", ".json", ".js", ".mjs",
     ".ts", ".in", ".ipe", ".txt", ".cfg",
 )
-# This classifier and its tests name every PROSE entry by construction.
-SELF_FILES = frozenset({".github/ci/change_class.py", ".github/ci/test_change_class.py"})
+# This classifier, its tests and the walker inventory name every PROSE entry by
+# construction; an edit to any of them is CODE.
+SELF_FILES = frozenset(
+    {".github/ci/change_class.py", ".github/ci/test_change_class.py", ".github/ci/tree_walkers.py"}
+)
+
+# ── Detector D: the literal signature of a tree walk ─────────────────────────
+# A file is a walker when it holds a whole-tree primitive, or a
+# directory-enumeration primitive together with a repo-root marker. Matched on
+# bytes, so an undecodable file is scanned, never skipped.
+WALK_WHOLE = (b"ls-files", b"ls-tree", b"git grep", b"git diff", b"git status", b"git archive")
+WALK_ENUM = (
+    b"read_dir", b"os.walk", b"os.scandir", b"Path.iterdir", b"rglob", b"glob(",
+    b"WalkDir", b"find ", b"rust_sources(",
+)
+WALK_ROOT = (
+    b"CARGO_MANIFEST_DIR", b"repo_root", b"workspace()", b"workspace_root",
+    b"rev-parse --show-toplevel", b'"docs"', b"Path(__file__).parents",
+)
+# The inventory names primitives in its row comments; it walks nothing.
+WALKER_INVENTORY = ".github/ci/tree_walkers.py"
+CI_WORKFLOW = ".github/workflows/ci.yml"
+REQUIRED_SET = ".github/ci/required-set.json"
 
 _INCLUDE = re.compile(
     r"\binclude(?:_str|_bytes|_dir)?!\s*\(\s*(?:concat!\s*\(\s*env!\s*\(\s*\"CARGO_MANIFEST_DIR\"\s*\)\s*,\s*)?\"([^\"]+)\""
@@ -200,8 +223,33 @@ def glob_regex(pattern: str) -> re.Pattern[str]:
     return re.compile("".join(out) + r"\Z")
 
 
-def is_prose(path: str) -> bool:
+def in_prose_set(path: str) -> bool:
+    """`path` is a PROSE entry or lies under one."""
     return path in PROSE_FILES or path.startswith(PROSE_DIRS)
+
+
+def _prefix_covers(prefix: str, path: str) -> bool:
+    """`prefix` (a '/'-terminated dir, an exact file, or the whole tree) covers `path`."""
+    if prefix == tree_walkers.WHOLE_TREE:
+        return True
+    return path.startswith(prefix) if prefix.endswith("/") else path == prefix
+
+
+def gated_reader(path: str, walkers: Mapping[str, tree_walkers.Declaration]) -> str | None:
+    """The first `Gated` walker whose reads cover `path` and whose skips do not."""
+    for name, decl in sorted(walkers.items()):
+        if (
+            isinstance(decl, tree_walkers.Gated)
+            and any(_prefix_covers(r, path) for r in decl.reads)
+            and not any(_prefix_covers(s, path) for s in decl.skips)
+        ):
+            return name
+    return None
+
+
+def is_prose(path: str) -> bool:
+    """A PROSE path no skippable check reads: in the set and outside every gated read."""
+    return in_prose_set(path) and gated_reader(path, tree_walkers.WALKERS) is None
 
 
 def forces(scope: str, path: str) -> bool:
@@ -309,10 +357,119 @@ def _prose_tokens() -> tuple[str, ...]:
     return tuple(sorted(PROSE_FILES)) + tuple(d.rstrip("/") for d in PROSE_DIRS)
 
 
-def guard(root: str, tracked: Iterable[str]) -> list[str]:
+def walk_signature(data: bytes) -> bool:
+    """Detector D: `data` holds a tree-walk signature."""
+    if any(p in data for p in WALK_WHOLE):
+        return True
+    return any(p in data for p in WALK_ENUM) and any(p in data for p in WALK_ROOT)
+
+
+def _always_run_contexts(root: str) -> tuple[dict[str, str | None], frozenset[str]]:
+    """Each `ci.yml` job's required-check context (None when it carries `if:`),
+    and the contexts `required-set.json` lists."""
+    jobs: dict[str, str | None] = {}
+    with open(os.path.join(root, CI_WORKFLOW), encoding="utf-8") as fh:
+        lines = fh.read().splitlines()
+    in_jobs = False
+    job: str | None = None
+    for line in lines:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if not line.startswith(" "):
+            in_jobs = line.rstrip() == "jobs:"
+            job = None
+            continue
+        if not in_jobs:
+            continue
+        if (m := re.fullmatch(r"  ([A-Za-z0-9_-]+):\s*", line)) is not None:
+            job = m.group(1)
+            jobs[job] = job
+        elif job is not None and jobs[job] is not None:
+            if re.match(r"    if:", line):
+                jobs[job] = None
+            elif (m := re.match(r"    name:\s*(.+?)\s*$", line)) is not None:
+                jobs[job] = m.group(1).strip("'\"")
+    with open(os.path.join(root, REQUIRED_SET), encoding="utf-8") as fh:
+        required = frozenset(e["context"] for e in json.load(fh))
+    return jobs, required
+
+
+def _walker_errors(
+    root: str, files: Sequence[str], walkers: Mapping[str, tree_walkers.Declaration]
+) -> list[str]:
+    """Refusals 1-5: every tree walk is declared, live, and held off PROSE."""
+    errors: list[str] = []
+    idents = {
+        i.encode(): name
+        for name, decl in walkers.items()
+        if isinstance(decl, tree_walkers.Helper)
+        for i in decl.idents
+    }
+    walks: set[str] = set()
+    names_ident: set[str] = set()
+    for f in files:
+        if f == WALKER_INVENTORY or in_prose_set(f) or not f.endswith(CODE_SUFFIXES):
+            continue
+        try:
+            with open(os.path.join(root, f), "rb") as fh:
+                data = fh.read()
+        except OSError as err:
+            errors.append(f"{f}: unreadable for the tree-walk detector ({err.strerror})")
+            continue
+        if walk_signature(data):
+            walks.add(f)
+            if f not in walkers:
+                errors.append(f"{f}: walks a tree but has no row in {WALKER_INVENTORY}")
+        for ident, helper in sorted(idents.items()):
+            if ident in data:
+                names_ident.add(f)
+                if f not in walkers:
+                    errors.append(
+                        f"{f}: calls walk helper {ident.decode()!r} ({helper}) but has no row in {WALKER_INVENTORY}"
+                    )
+    tracked = frozenset(files)
+    for name in sorted(walkers):
+        if name not in tracked:
+            errors.append(f"{WALKER_INVENTORY}: stale row {name!r} — no such tracked file")
+        elif name not in walks and name not in names_ident:
+            errors.append(f"{WALKER_INVENTORY}: stale row {name!r} — it no longer walks a tree")
+
+    always = {n: d for n, d in walkers.items() if isinstance(d, tree_walkers.AlwaysRun)}
+    if always:
+        try:
+            jobs, required = _always_run_contexts(root)
+        except (OSError, ValueError, KeyError, TypeError) as err:
+            jobs, required = {}, frozenset()
+            errors.append(f"{CI_WORKFLOW} / {REQUIRED_SET}: unreadable for the AlwaysRun check ({err})")
+        for name, decl in sorted(always.items()):
+            if decl.job not in jobs:
+                errors.append(f"{name}: AlwaysRun job {decl.job!r} is not a {CI_WORKFLOW} job")
+            elif (context := jobs[decl.job]) is None:
+                errors.append(f"{name}: AlwaysRun job {decl.job!r} carries an `if:` — a change can skip it")
+            elif context not in required:
+                errors.append(f"{name}: AlwaysRun job {decl.job!r} is not in {REQUIRED_SET}")
+
+    for f in files:
+        if in_prose_set(f) and (reader := gated_reader(f, walkers)) is not None:
+            errors.append(f"{reader}: Gated reads cover tracked PROSE path {f!r} without a skip")
+    for name, decl in sorted(walkers.items()):
+        if isinstance(decl, tree_walkers.Bounded):
+            for r in decl.roots:
+                if r == tree_walkers.WHOLE_TREE or _overlaps_prose(r) is not None:
+                    errors.append(f"{name}: Bounded root {r!r} overlaps PROSE")
+    if tuple(sorted(tree_walkers.ALL_PROSE)) != tuple(sorted(prose_entries())):
+        errors.append(f"{WALKER_INVENTORY}: ALL_PROSE differs from the PROSE set {prose_entries()}")
+    return errors
+
+
+def guard(
+    root: str,
+    tracked: Iterable[str],
+    walkers: Mapping[str, tree_walkers.Declaration] | None = None,
+) -> list[str]:
     """Every reason the PROSE set is not provably unread (empty when sound)."""
     files = sorted(set(tracked))
-    errors: list[str] = []
+    errors: list[str] = _walker_errors(root, files, tree_walkers.WALKERS if walkers is None else walkers)
 
     for path in CI_CONSUMED:
         if (e := _overlaps_prose(path)) is not None:
@@ -326,7 +483,7 @@ def guard(root: str, tracked: Iterable[str]) -> list[str]:
             errors.append(f"crate {d!r} overlaps PROSE entry {e!r}")
 
     for f in files:
-        if is_prose(f) and f not in PROSE_FILES and not f.endswith(PROSE_SUFFIXES):
+        if in_prose_set(f) and f not in PROSE_FILES and not f.endswith(PROSE_SUFFIXES):
             errors.append(f"{f!r} under PROSE is not a prose file type {PROSE_SUFFIXES}")
 
     for pattern_scope, patterns in SCOPES.items():
@@ -339,7 +496,7 @@ def guard(root: str, tracked: Iterable[str]) -> list[str]:
     tokens = _prose_tokens()
     token_res = [(t, re.compile(r"(?<![\w.-])" + re.escape(t) + r"(?![\w-])")) for t in tokens]
     for f in files:
-        if f in SELF_FILES or is_prose(f) or not f.endswith(CODE_SUFFIXES):
+        if f in SELF_FILES or in_prose_set(f) or not f.endswith(CODE_SUFFIXES):
             continue
         try:
             with open(os.path.join(root, f), encoding="utf-8") as fh:

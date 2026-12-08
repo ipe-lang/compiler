@@ -347,7 +347,6 @@ pub const TEST_BINARIES: &[(&str, &str, Reason)] = &[
     ("ipe", "registry_smoke_probes", Reason::Unconsolidated),
     ("ipe", "release_subcommand", Reason::ProcessGlobalState),
     ("ipe", "render_layout_budget", Reason::Unconsolidated),
-    ("ipe", "repo_url_drift", Reason::Unconsolidated),
     ("ipe", "retired_delivery_words_scan", Reason::Unconsolidated),
     ("ipe", "root_fixture_build", Reason::Unconsolidated),
     ("ipe", "run_subcommand", Reason::Unconsolidated),

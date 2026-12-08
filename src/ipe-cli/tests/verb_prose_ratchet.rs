@@ -14,7 +14,9 @@
 //!
 //! The scan reads only the trees it lists. A tracked tree it neither lists nor
 //! sets aside is refused, so a new tree cannot slip past unscanned; the files
-//! it sets aside are history or licensing text that no build or test reads.
+//! it sets aside are history or licensing text that no build or test reads,
+//! the PROSE set (read from `e2e_support::prose`) first among them, since a
+//! PROSE-only change skips this check.
 //!
 //! The binary is every spelling a command line opens with: `ipe`, `ipe.exe`,
 //! a quoted one, and a shell variable naming it (`$IPE`, `"$ipe_bin"`,
@@ -28,7 +30,9 @@
 //! no refusal transcript spells a refused form and none is exempt.
 
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
+use e2e_support::prose::ProseSet;
 use ipe::CliError;
 use ipe::io_bounded::{SOURCE_READ_CAP, read_leaf_capped};
 
@@ -54,6 +58,9 @@ const DOCS_TREE: &str = "docs";
 /// licensing text, or the generated changelog.
 const SCANNED_ROOT_FILES: &[&str] = &["README.md", "AGENTS.md", "PRINCIPLES.md", "install.sh"];
 
+/// The PROSE set, read once from the workspace inventory.
+static PROSE: LazyLock<Result<ProseSet, String>> = LazyLock::new(|| ProseSet::read(&workspace()));
+
 /// What the scan does with one tracked path.
 #[derive(Debug, PartialEq, Eq)]
 enum Scope {
@@ -62,8 +69,12 @@ enum Scope {
     Unclassified,
 }
 
-/// The scan's decision for the workspace-relative `rel`.
+/// The scan's decision for the workspace-relative `rel`; a PROSE path is set
+/// aside before any table is consulted.
 fn scope_of(rel: &str) -> Scope {
+    if PROSE.as_ref().is_ok_and(|prose| prose.covers(rel)) {
+        return Scope::SetAside;
+    }
     let mut parts = rel.split('/');
     let (Some(top), second) = (parts.next(), parts.next()) else {
         return Scope::Unclassified;
@@ -265,6 +276,11 @@ fn workspace() -> PathBuf {
 
 /// Every tracked workspace-relative path the scan covers.
 fn tracked() -> Vec<String> {
+    assert!(
+        PROSE.is_ok(),
+        "the PROSE inventory must parse: {:?}",
+        *PROSE
+    );
     let listed = std::process::Command::new("git")
         .arg("-C")
         .arg(workspace())
@@ -393,6 +409,24 @@ fn each_table_routes_its_paths() {
         Scope::SetAside
     );
     assert_eq!(scope_of("Cargo.toml"), Scope::SetAside);
+}
+
+#[test]
+fn every_prose_shape_is_set_aside() {
+    assert!(
+        PROSE.is_ok(),
+        "the PROSE inventory must parse: {:?}",
+        *PROSE
+    );
+    let Ok(prose) = PROSE.as_ref() else { return };
+    for entry in prose.entries() {
+        let rel = if entry.ends_with('/') {
+            format!("{entry}x.md")
+        } else {
+            entry.clone()
+        };
+        assert_eq!(scope_of(&rel), Scope::SetAside, "{rel}");
+    }
 }
 
 #[test]

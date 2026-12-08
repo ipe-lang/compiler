@@ -196,6 +196,13 @@ class Discovery(unittest.TestCase):
         found, errors = ec.discover([f"{EX}/e2e.json", f"{EX}/package.json", "notes/be2e.json"])
         self.assertEqual((found, errors), ([f"{EX}/e2e.json"], []))
 
+    def test_prose_paths_are_set_aside(self) -> None:
+        prose = [f"{e}e2e.json.png" for e in ec.change_class.prose_entries() if e.endswith("/")]
+        self.assertTrue(prose)
+        found, errors = ec.discover([CONTRACT, *prose, f"{EX}/e2e.json.png"])
+        self.assertEqual(found, [CONTRACT])
+        self.assertEqual([(e.kind, e.path) for e in errors], [(E.MISNAMED, f"{EX}/e2e.json.png")])
+
     def test_empty_discovery_is_refused(self) -> None:
         found, errors = ec.discover(["README.md"])
         self.assertEqual(found, [])

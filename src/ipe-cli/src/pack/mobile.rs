@@ -5423,17 +5423,29 @@ mod tests {
     }
 
     /// `.md` files under `root` (or `root` itself, when it is already a file),
-    /// walked to a depth and count ceiling so a cyclic or runaway tree cannot
-    /// hang the scan.
+    /// minus the subtrees in `skip`, walked to a depth and count ceiling so a
+    /// cyclic or runaway tree cannot hang the scan.
     ///
     /// A directory or entry the walk cannot read (a missing `root` among them)
     /// lands in `unread`, never dropped: a scan over the result refuses while
-    /// `unread` is non-empty, so it never certifies a tree it did not read.
-    fn markdown_files_under(root: &Path, unread: &mut Vec<PathBuf>) -> Vec<PathBuf> {
+    /// `unread` is non-empty, so it never certifies a tree it did not read. A
+    /// symlink lands there too, never followed: it could lead the walk out of
+    /// the tree or back into a skipped subtree.
+    fn markdown_files_under(
+        root: &Path,
+        skip: &[PathBuf],
+        unread: &mut Vec<PathBuf>,
+    ) -> Vec<PathBuf> {
         const MAX_DEPTH: usize = 12;
         const MAX_FILES: usize = 4096;
 
-        fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, unread: &mut Vec<PathBuf>) {
+        fn walk(
+            dir: &Path,
+            depth: usize,
+            skip: &[PathBuf],
+            out: &mut Vec<PathBuf>,
+            unread: &mut Vec<PathBuf>,
+        ) {
             assert!(
                 depth <= MAX_DEPTH,
                 "android-build-steps scan: depth ceiling exceeded under {}",
@@ -5454,8 +5466,17 @@ mod tests {
                     continue;
                 };
                 let path = entry.path();
-                if path.is_dir() {
-                    walk(&path, depth.saturating_add(1), out, unread);
+                let Ok(kind) = entry.file_type() else {
+                    unread.push(path);
+                    continue;
+                };
+                if skip.contains(&path) {
+                    continue;
+                }
+                if kind.is_symlink() {
+                    unread.push(path);
+                } else if kind.is_dir() {
+                    walk(&path, depth.saturating_add(1), skip, out, unread);
                 } else if path.extension().is_some_and(|ext| ext == "md") {
                     out.push(path);
                 }
@@ -5466,7 +5487,7 @@ mod tests {
             return vec![root.to_path_buf()];
         }
         let mut out = Vec::new();
-        walk(root, 0, &mut out, unread);
+        walk(root, 0, skip, &mut out, unread);
         out
     }
 
@@ -5493,17 +5514,28 @@ mod tests {
         read
     }
 
-    /// Every file the hand-written-Gradle scan walks: the whole `docs/` tree,
-    /// the README, the CLI help pages, and the message catalog — every surface
-    /// a build procedure could be hand-copied into.
+    /// The `docs/` subtrees the scans set aside: the decision records and the
+    /// images, which a PROSE-only change may touch while these scans are
+    /// skipped.
+    const DOCS_HISTORY: [&str; 2] = ["adr", "assets"];
+
+    /// Every file the hand-written-Gradle scan walks: the `docs/` tree minus
+    /// [`DOCS_HISTORY`], the README, the CLI help pages, and the message
+    /// catalog — every surface a build procedure could be hand-copied into.
     fn gradle_scan_targets(
         repo_root: &Path,
         cli_manifest_dir: &Path,
         unread: &mut Vec<PathBuf>,
     ) -> Vec<PathBuf> {
-        let mut files = markdown_files_under(&repo_root.join("docs"), unread);
+        let docs = repo_root.join("docs");
+        let history = DOCS_HISTORY.map(|sub| docs.join(sub));
+        let mut files = markdown_files_under(&docs, &history, unread);
         files.push(repo_root.join("README.md"));
-        files.extend(markdown_files_under(&cli_manifest_dir.join("help"), unread));
+        files.extend(markdown_files_under(
+            &cli_manifest_dir.join("help"),
+            &[],
+            unread,
+        ));
         files.push(cli_manifest_dir.join("text/messages.md"));
         files
     }
@@ -5681,6 +5713,58 @@ mod tests {
         );
     }
 
+    /// The Gradle walk sets every [`DOCS_HISTORY`] subtree aside, and a
+    /// sibling whose name only starts like one is still read.
+    #[test]
+    fn gradle_walk_sets_aside_adr_and_assets() {
+        let root = scratch("scan-history");
+        let cli = root.join("cli");
+        let docs = root.join("docs");
+        let mut want: Vec<PathBuf> = [
+            "docs/guide/a.md",
+            "README.md",
+            "cli/help/h.md",
+            "cli/text/messages.md",
+        ]
+        .map(|rel| root.join(rel))
+        .to_vec();
+        let mut set_aside = Vec::new();
+        for sub in DOCS_HISTORY {
+            set_aside.push(docs.join(sub).join("x.md"));
+            want.push(docs.join(format!("{sub}s")).join("y.md"));
+        }
+        for path in want.iter().chain(&set_aside) {
+            let parent = path.parent().expect("a fixture path has a parent");
+            std::fs::create_dir_all(parent).expect("create the fixture dir");
+            std::fs::write(path, "text\n").expect("write the fixture");
+        }
+        let mut unread = Vec::new();
+        let mut targets = gradle_scan_targets(&root, &cli, &mut unread);
+        targets.sort();
+        want.sort();
+        assert!(unread.is_empty(), "unread: {unread:?}");
+        assert_eq!(targets, want);
+    }
+
+    /// A symlink inside a scanned tree is refused into `unread`, never
+    /// followed, so it cannot lead the walk into a skipped or outside tree.
+    #[cfg(unix)]
+    #[test]
+    fn gradle_walk_refuses_a_symlinked_dir() {
+        let root = scratch("scan-symlink");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).expect("create the outside dir");
+        std::fs::write(outside.join("o.md"), "text\n").expect("write the fixture");
+        let docs = root.join("docs");
+        std::fs::create_dir_all(&docs).expect("create the docs dir");
+        let link = docs.join("linked");
+        std::os::unix::fs::symlink(&outside, &link).expect("create the symlink");
+        let mut unread = Vec::new();
+        let found = markdown_files_under(&docs, &[], &mut unread);
+        assert!(found.is_empty(), "a symlinked dir was followed: {found:?}");
+        assert_eq!(unread, vec![link]);
+    }
+
     /// The prose scans refuse a target they cannot read: a missing directory
     /// and a missing file each land in `unread`, never in an empty, passing scan.
     #[test]
@@ -5688,7 +5772,7 @@ mod tests {
         let root = scratch("scan-unread");
         let missing_dir = root.join("no-such-docs");
         let mut unread = Vec::new();
-        assert!(markdown_files_under(&missing_dir, &mut unread).is_empty());
+        assert!(markdown_files_under(&missing_dir, &[], &mut unread).is_empty());
         assert_eq!(unread, vec![missing_dir]);
 
         let present = root.join("present.md");

@@ -51,6 +51,7 @@ jobs:
             .github/ci/change_class.py
             .github/ci/drift_assertion.py
             .github/ci/shell_lex.py
+            .github/ci/tree_walkers.py
           sparse-checkout-cone-mode: false
 
       - name: Require a green full gate (latest nightly, or this commit)
