@@ -458,6 +458,7 @@ fn the_repository_maximum_sits_under_the_ceilings() {
     for rel in [
         "src/compiler/backend/rust/src/emit_ui_plan.rs",
         "src/compiler/kernels/src/lib.rs",
+        "src/compiler/kernels/src/rows.rs",
         "src/compiler/lower/src/lower.rs",
     ] {
         let src = read_source(&root.join(rel)).expect(rel);
