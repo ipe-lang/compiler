@@ -4264,32 +4264,19 @@ enum WsOut {
 /// server buffer unboundedly (OOM) — the channel is bounded and a full queue drops
 /// the message (the send kernel returns Err), giving real backpressure. Override
 /// via `IPE_WS_SEND_BUFFER`; default 256 frames.
-const WS_SEND_BUFFER_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    crate::env_registry::limits::WS_SEND_BUFFER.name(),
-    256,
-    crate::system::ZeroCeiling::Refused,
-    "decimal frame count",
-)
-.at_most(tokio::sync::Semaphore::MAX_PERMITS as u64);
+const WS_SEND_BUFFER_CEILING: crate::system::EnvCeiling =
+    crate::env_registry::limits::WS_SEND_BUFFER.ceiling();
 
 /// Live-peer ceiling. Each accepted upgrade pins a registry slot, an mpsc
 /// channel, and a heartbeat task; without a ceiling a peer can open connections
 /// until FD/memory exhaustion. Override via `IPE_WS_MAX_CONNECTIONS`; default
 /// 1024, mirroring `http_stream`'s `CLIENT_STREAMS_MAX`.
-const WS_MAX_CONNECTIONS_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    crate::env_registry::limits::WS_MAX_CONNECTIONS.name(),
-    1024,
-    crate::system::ZeroCeiling::Refused,
-    "decimal connection count",
-);
+const WS_MAX_CONNECTIONS_CEILING: crate::system::EnvCeiling =
+    crate::env_registry::limits::WS_MAX_CONNECTIONS.ceiling();
 
 /// Heartbeat interval for WebSocket Ping frames: `IPE_WS_HEARTBEAT` seconds, default 30.
-const WS_HEARTBEAT_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    crate::env_registry::limits::WS_HEARTBEAT.name(),
-    30,
-    crate::system::ZeroCeiling::Refused,
-    "decimal second count",
-);
+const WS_HEARTBEAT_CEILING: crate::system::EnvCeiling =
+    crate::env_registry::limits::WS_HEARTBEAT.ceiling();
 
 /// The ceilings one WebSocket peer runs under, resolved at its upgrade.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

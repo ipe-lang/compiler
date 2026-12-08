@@ -26,12 +26,8 @@ use std::io::{Read, Write};
 
 /// The decompression output cap: `IPE_DECOMPRESS_MAX_BYTES`, default 256 MiB;
 /// `0` admits only empty output.
-const DECOMPRESS_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    crate::env_registry::limits::DECOMPRESS_MAX_BYTES.name(),
-    256 * 1024 * 1024,
-    crate::system::ZeroCeiling::Accepted,
-    "decimal byte count",
-);
+const DECOMPRESS_CEILING: crate::system::EnvCeiling =
+    crate::env_registry::limits::DECOMPRESS_MAX_BYTES.ceiling();
 
 /// Returns the decompression output cap in bytes.
 ///

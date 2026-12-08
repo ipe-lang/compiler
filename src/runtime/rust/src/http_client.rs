@@ -615,12 +615,8 @@ fn response_header_dict(
     not(target_arch = "wasm32"),
     all(target_arch = "wasm32", feature = "wasm-client")
 ))]
-const HTTP_BODY_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    crate::env_registry::limits::HTTP_MAX_BODY_BYTES.name(),
-    100 * 1024 * 1024,
-    crate::system::ZeroCeiling::Refused,
-    "decimal byte count",
-);
+const HTTP_BODY_CEILING: crate::system::EnvCeiling =
+    crate::env_registry::limits::HTTP_MAX_BODY_BYTES.ceiling();
 
 /// The buffered-body cap, refused as `http: …` when the variable is malformed.
 #[cfg(not(target_arch = "wasm32"))]

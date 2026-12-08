@@ -668,29 +668,18 @@ fn session_ttl_from(
         .transpose()
 }
 
-/// The longest an auth lifetime or window may be set to, in seconds (one year).
 #[cfg(feature = "jwt")]
-const AUTH_SECONDS_BOUND: u64 = 365 * 24 * 60 * 60;
+use crate::env_registry::web_tuning::AUTH_SECONDS_BOUND;
 
 /// The absolute-lifetime cap of a signed session token, from `IPE_AUTH_MAX_LIFETIME`.
 #[cfg(feature = "jwt")]
-const AUTH_MAX_LIFETIME_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    crate::env_registry::web_tuning::AUTH_MAX_LIFETIME.name(),
-    8 * 60 * 60,
-    crate::system::ZeroCeiling::Refused,
-    "decimal second count",
-)
-.at_most(AUTH_SECONDS_BOUND);
+const AUTH_MAX_LIFETIME_CEILING: crate::system::EnvCeiling =
+    crate::env_registry::web_tuning::AUTH_MAX_LIFETIME.ceiling();
 
 /// The rolling re-issue window of a signed session token, from `IPE_AUTH_SLIDE_WINDOW`.
 #[cfg(all(feature = "jwt", feature = "server"))]
-const AUTH_SLIDE_WINDOW_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    crate::env_registry::web_tuning::AUTH_SLIDE_WINDOW.name(),
-    30 * 60,
-    crate::system::ZeroCeiling::Refused,
-    "decimal second count",
-)
-.at_most(AUTH_SECONDS_BOUND);
+const AUTH_SLIDE_WINDOW_CEILING: crate::system::EnvCeiling =
+    crate::env_registry::web_tuning::AUTH_SLIDE_WINDOW.ceiling();
 
 /// One seconds value under the one precedence: `ceiling`'s variable, else the
 /// installed `setting`, else the default, each checked against the same bound.
@@ -932,13 +921,8 @@ pub const REVOCATION_STORE_CAPACITY: usize = 1 << 20; // 1,048,576
 ///
 /// The bound is 2^24 entries, about 1 GiB per map at the per-entry cost above.
 #[cfg(feature = "jwt")]
-const REVOCATION_CAPACITY_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    crate::env_registry::web_tuning::REVOCATION_CAPACITY.name(),
-    REVOCATION_STORE_CAPACITY as u64,
-    crate::system::ZeroCeiling::Refused,
-    "decimal entry count",
-)
-.at_most(1 << 24);
+const REVOCATION_CAPACITY_CEILING: crate::system::EnvCeiling =
+    crate::env_registry::web_tuning::REVOCATION_CAPACITY.ceiling();
 
 /// The resolved revocation store capacity, applying the one precedence:
 /// `IPE_REVOCATION_CAPACITY` (env) > [`REVOCATION_STORE_CAPACITY`] default.

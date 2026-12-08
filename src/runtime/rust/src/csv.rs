@@ -76,12 +76,8 @@ fn validated_delimiter<E: FromIpeError>(delim: &str) -> IpeResult<E, AsciiDelimi
 /// Row-count ceiling (default 10M). A large/untrusted input would otherwise
 /// accumulate rows unbounded; past the cap the parse `Err`s rather than OOMs.
 /// Overridable via `IPE_CSV_MAX_ROWS`.
-const CSV_ROWS_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    crate::env_registry::limits::CSV_MAX_ROWS.name(),
-    10_000_000,
-    crate::system::ZeroCeiling::Refused,
-    "decimal row count",
-);
+const CSV_ROWS_CEILING: crate::system::EnvCeiling =
+    crate::env_registry::limits::CSV_MAX_ROWS.ceiling();
 
 /// Resolves [`CSV_ROWS_CEILING`]; a malformed setting fails the parse closed.
 fn csv_max_rows() -> Result<usize, crate::system::EnvCeilingRefusal> {
@@ -95,12 +91,8 @@ fn csv_max_rows() -> Result<usize, crate::system::EnvCeilingRefusal> {
 /// and §1's exhaustion clause when the CSV arrives over the network): the sum of
 /// decoded field bytes is tracked and the parse `Err`s the moment it exceeds the
 /// ceiling, never OOMs. Overridable via `IPE_CSV_MAX_BYTES`.
-const CSV_BYTES_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    crate::env_registry::limits::CSV_MAX_BYTES.name(),
-    512 * 1024 * 1024,
-    crate::system::ZeroCeiling::Refused,
-    "decimal byte count",
-);
+const CSV_BYTES_CEILING: crate::system::EnvCeiling =
+    crate::env_registry::limits::CSV_MAX_BYTES.ceiling();
 
 /// Resolves [`CSV_BYTES_CEILING`]; a malformed setting fails the parse closed.
 fn csv_max_bytes() -> Result<u64, crate::system::EnvCeilingRefusal> {

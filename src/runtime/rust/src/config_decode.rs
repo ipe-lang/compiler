@@ -243,20 +243,12 @@ fn line_column(source: &str, offset: usize) -> Option<(usize, usize)> {
 /// Default cap on a YAML source string parsed directly via `Config.decodeYaml`
 /// (the file-load path enforces its own `IPE_CONFIG_MAX_BYTES` cap before reading).
 /// 4 MiB; override via `IPE_YAML_MAX_BYTES`.
-const YAML_SOURCE_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    crate::env_registry::limits::YAML_MAX_BYTES.name(),
-    4 * 1024 * 1024,
-    crate::system::ZeroCeiling::Refused,
-    "decimal byte count",
-);
+const YAML_SOURCE_CEILING: crate::system::EnvCeiling =
+    crate::env_registry::limits::YAML_MAX_BYTES.ceiling();
 
 /// Cap on a file read by `Config.loadFromFile`: `IPE_CONFIG_MAX_BYTES`, default 16 MiB.
-const CONFIG_FILE_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    crate::env_registry::limits::CONFIG_MAX_BYTES.name(),
-    16 * 1024 * 1024,
-    crate::system::ZeroCeiling::Refused,
-    "decimal byte count",
-);
+const CONFIG_FILE_CEILING: crate::system::EnvCeiling =
+    crate::env_registry::limits::CONFIG_MAX_BYTES.ceiling();
 
 // Config.decodeYaml : String -> Decoder a -> Result Error a
 pub fn config_decode_yaml<E: DecodeErrorSink + FromLimitExceeded + FromIpeError + 'static, T>(

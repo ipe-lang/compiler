@@ -1,14 +1,19 @@
 //! The byte, count and time limits the runtime's readers judge where they read them.
 
-use super::{Class, Doc, EnvEntry, Feature, Lifetime, Subsystem, TextKey};
+use super::{CeilingKey, Class, Doc, EnvEntry, Feature, Lifetime, Subsystem, TextKey};
+use crate::system::{EnvCeiling, ZeroCeiling};
 
 /// The `IPE_CONFIG_MAX_BYTES` setting.
-pub const CONFIG_MAX_BYTES: TextKey = TextKey::new(
-    "IPE_CONFIG_MAX_BYTES",
-    "16777216 (16 MiB)",
+pub const CONFIG_MAX_BYTES: CeilingKey = CeilingKey::new(
+    EnvCeiling::new(
+        "IPE_CONFIG_MAX_BYTES",
+        16 * 1024 * 1024,
+        ZeroCeiling::Refused,
+        "decimal byte count",
+    ),
     Doc {
         class: Class::Tunable,
-        feature: Feature::Always,
+        feature: Feature::Config,
         lifetime: Lifetime::AtUse,
         subsystem: Subsystem::Config,
         purpose: "Maximum size (bytes) of a config file loaded via `Config.load*`. \
@@ -17,12 +22,16 @@ pub const CONFIG_MAX_BYTES: TextKey = TextKey::new(
 );
 
 /// The `IPE_CSV_MAX_BYTES` setting.
-pub const CSV_MAX_BYTES: TextKey = TextKey::new(
-    "IPE_CSV_MAX_BYTES",
-    "536870912 (512 MiB)",
+pub const CSV_MAX_BYTES: CeilingKey = CeilingKey::new(
+    EnvCeiling::new(
+        "IPE_CSV_MAX_BYTES",
+        512 * 1024 * 1024,
+        ZeroCeiling::Refused,
+        "decimal byte count",
+    ),
     Doc {
         class: Class::Tunable,
-        feature: Feature::Always,
+        feature: Feature::Csv,
         lifetime: Lifetime::AtUse,
         subsystem: Subsystem::Csv,
         purpose: "Maximum total decoded field bytes parsed from a single CSV input. \
@@ -31,12 +40,16 @@ pub const CSV_MAX_BYTES: TextKey = TextKey::new(
 );
 
 /// The `IPE_CSV_MAX_ROWS` setting.
-pub const CSV_MAX_ROWS: TextKey = TextKey::new(
-    "IPE_CSV_MAX_ROWS",
-    "10000000 (10 M)",
+pub const CSV_MAX_ROWS: CeilingKey = CeilingKey::new(
+    EnvCeiling::new(
+        "IPE_CSV_MAX_ROWS",
+        10_000_000,
+        ZeroCeiling::Refused,
+        "decimal row count",
+    ),
     Doc {
         class: Class::Tunable,
-        feature: Feature::Always,
+        feature: Feature::Csv,
         lifetime: Lifetime::AtUse,
         subsystem: Subsystem::Csv,
         purpose: "Maximum rows parsed from a single CSV input. Prevents OOM from \
@@ -59,12 +72,16 @@ pub const DB_OP: TextKey = TextKey::new(
 );
 
 /// The `IPE_DECOMPRESS_MAX_BYTES` setting.
-pub const DECOMPRESS_MAX_BYTES: TextKey = TextKey::new(
-    "IPE_DECOMPRESS_MAX_BYTES",
-    "268435456 (256 MiB)",
+pub const DECOMPRESS_MAX_BYTES: CeilingKey = CeilingKey::new(
+    EnvCeiling::new(
+        "IPE_DECOMPRESS_MAX_BYTES",
+        256 * 1024 * 1024,
+        ZeroCeiling::Accepted,
+        "decimal byte count",
+    ),
     Doc {
         class: Class::Tunable,
-        feature: Feature::Always,
+        feature: Feature::Compression,
         lifetime: Lifetime::AtUse,
         subsystem: Subsystem::Compression,
         purpose: "Maximum number of bytes that may be produced by a single decompression \
@@ -89,9 +106,13 @@ pub const EXPLAIN_VERBOSE: TextKey = TextKey::new(
 );
 
 /// The `IPE_FILE_READ_MAX` setting.
-pub const FILE_READ_MAX: TextKey = TextKey::new(
-    "IPE_FILE_READ_MAX",
-    "536870912 (512 MiB)",
+pub const FILE_READ_MAX: CeilingKey = CeilingKey::new(
+    EnvCeiling::new(
+        "IPE_FILE_READ_MAX",
+        crate::file::READ_FILE_DEFAULT_CEILING,
+        ZeroCeiling::Accepted,
+        "decimal byte count",
+    ),
     Doc {
         class: Class::Tunable,
         feature: Feature::Always,
@@ -100,8 +121,10 @@ pub const FILE_READ_MAX: TextKey = TextKey::new(
         purpose: "Maximum bytes one `File` read takes in a single call: `File.readFile` \
                   reads at most this, and `File.readFileLimit`, `File.readBytes` and \
                   `File.readBytesBeneath` at most the smaller of this and their own cap; \
-                  0 refuses every non-empty file; a non-numeric value makes the read \
-                  fail. Prevents OOM from unexpectedly large files.",
+                  0 refuses every non-empty file. A value that is not a plain decimal \
+                  refuses the program before its first line, and a later read under \
+                  such a value fails, naming the variable. Prevents OOM from \
+                  unexpectedly large files.",
     },
 );
 
@@ -126,12 +149,17 @@ pub const HTTP_BIND: TextKey = TextKey::new(
 );
 
 /// The `IPE_HTTP_DNS_TIMEOUT_MS` setting.
-pub const HTTP_DNS_TIMEOUT_MS: TextKey = TextKey::new(
-    "IPE_HTTP_DNS_TIMEOUT_MS",
-    "5000 (5 s)",
+pub const HTTP_DNS_TIMEOUT_MS: CeilingKey = CeilingKey::new(
+    EnvCeiling::new(
+        "IPE_HTTP_DNS_TIMEOUT_MS",
+        5_000,
+        ZeroCeiling::Refused,
+        "decimal millisecond count",
+    )
+    .at_most(60_000),
     Doc {
         class: Class::SecurityTunable,
-        feature: Feature::Always,
+        feature: Feature::Dial,
         lifetime: Lifetime::AtUse,
         subsystem: Subsystem::Http,
         purpose: "Deadline (ms) for each SSRF-gate DNS resolve (HTTP, WebSocket, database, \
@@ -142,23 +170,31 @@ pub const HTTP_DNS_TIMEOUT_MS: TextKey = TextKey::new(
 );
 
 /// The `IPE_HTTP_MAX_BODY_BYTES` setting.
-pub const HTTP_MAX_BODY_BYTES: TextKey = TextKey::new(
-    "IPE_HTTP_MAX_BODY_BYTES",
-    "33554432 (32 MiB)",
+pub const HTTP_MAX_BODY_BYTES: CeilingKey = CeilingKey::new(
+    EnvCeiling::new(
+        "IPE_HTTP_MAX_BODY_BYTES",
+        100 * 1024 * 1024,
+        ZeroCeiling::Refused,
+        "decimal byte count",
+    ),
     Doc {
         class: Class::Tunable,
-        feature: Feature::Always,
+        feature: Feature::HttpClient,
         lifetime: Lifetime::AtUse,
         subsystem: Subsystem::Http,
-        purpose: "Maximum request-body size (bytes) for outbound `Http.*` calls. \
+        purpose: "Maximum response-body size (bytes) one outbound `Http.*` call reads. \
                   Prevents OOM from unexpectedly large responses.",
     },
 );
 
 /// The `IPE_PROCESS_OUTPUT_MAX` setting.
-pub const PROCESS_OUTPUT_MAX: TextKey = TextKey::new(
-    "IPE_PROCESS_OUTPUT_MAX",
-    "16777216 (16 MiB)",
+pub const PROCESS_OUTPUT_MAX: CeilingKey = CeilingKey::new(
+    EnvCeiling::new(
+        "IPE_PROCESS_OUTPUT_MAX",
+        16 * 1024 * 1024,
+        ZeroCeiling::Refused,
+        "decimal byte count",
+    ),
     Doc {
         class: Class::Tunable,
         feature: Feature::Always,
@@ -170,12 +206,16 @@ pub const PROCESS_OUTPUT_MAX: TextKey = TextKey::new(
 );
 
 /// The `IPE_REGEX_MAX_INPUT_BYTES` setting.
-pub const REGEX_MAX_INPUT_BYTES: TextKey = TextKey::new(
-    "IPE_REGEX_MAX_INPUT_BYTES",
-    "16777216 (16 MiB)",
+pub const REGEX_MAX_INPUT_BYTES: CeilingKey = CeilingKey::new(
+    EnvCeiling::new(
+        "IPE_REGEX_MAX_INPUT_BYTES",
+        16 * 1024 * 1024,
+        ZeroCeiling::Refused,
+        "decimal byte count",
+    ),
     Doc {
         class: Class::Tunable,
-        feature: Feature::Always,
+        feature: Feature::Regex,
         lifetime: Lifetime::AtUse,
         subsystem: Subsystem::Regex,
         purpose: "Maximum subject (input) size in bytes that any `Ipe.Regex` \
@@ -188,12 +228,16 @@ pub const REGEX_MAX_INPUT_BYTES: TextKey = TextKey::new(
 );
 
 /// The `IPE_WS_HEARTBEAT` setting.
-pub const WS_HEARTBEAT: TextKey = TextKey::new(
-    "IPE_WS_HEARTBEAT",
-    "30",
+pub const WS_HEARTBEAT: CeilingKey = CeilingKey::new(
+    EnvCeiling::new(
+        "IPE_WS_HEARTBEAT",
+        30,
+        ZeroCeiling::Refused,
+        "decimal second count",
+    ),
     Doc {
         class: Class::Tunable,
-        feature: Feature::Always,
+        feature: Feature::Server,
         lifetime: Lifetime::AtUse,
         subsystem: Subsystem::Ws,
         purpose: "WebSocket ping interval (seconds). A peer that does not respond \
@@ -202,12 +246,16 @@ pub const WS_HEARTBEAT: TextKey = TextKey::new(
 );
 
 /// The `IPE_WS_MAX_CONNECTIONS` setting.
-pub const WS_MAX_CONNECTIONS: TextKey = TextKey::new(
-    "IPE_WS_MAX_CONNECTIONS",
-    "1024",
+pub const WS_MAX_CONNECTIONS: CeilingKey = CeilingKey::new(
+    EnvCeiling::new(
+        "IPE_WS_MAX_CONNECTIONS",
+        1024,
+        ZeroCeiling::Refused,
+        "decimal connection count",
+    ),
     Doc {
         class: Class::SecurityTunable,
-        feature: Feature::Always,
+        feature: Feature::Server,
         lifetime: Lifetime::AtUse,
         subsystem: Subsystem::Ws,
         purpose: "Ceiling on simultaneously live server WebSocket peers. Each peer \
@@ -218,26 +266,36 @@ pub const WS_MAX_CONNECTIONS: TextKey = TextKey::new(
 );
 
 /// The `IPE_WS_MAX_MESSAGE_BYTES` setting.
-pub const WS_MAX_MESSAGE_BYTES: TextKey = TextKey::new(
-    "IPE_WS_MAX_MESSAGE_BYTES",
-    "1048576 (1 MiB)",
+pub const WS_MAX_MESSAGE_BYTES: CeilingKey = CeilingKey::new(
+    EnvCeiling::new(
+        "IPE_WS_MAX_MESSAGE_BYTES",
+        1024 * 1024,
+        ZeroCeiling::Refused,
+        "decimal byte count",
+    ),
     Doc {
         class: Class::Tunable,
-        feature: Feature::Always,
+        feature: Feature::WsClient,
         lifetime: Lifetime::AtUse,
         subsystem: Subsystem::Ws,
-        purpose: "Maximum WebSocket message size (bytes) for both client and server \
-                  connections. Messages larger than this limit are rejected.",
+        purpose: "Maximum inbound message and frame size (bytes) on an outbound \
+                  `WebSocket` client connection; a larger message is rejected. A served \
+                  socket's cap is its own `maxMessageBytes` setting, not this variable.",
     },
 );
 
 /// The `IPE_WS_SEND_BUFFER` setting.
-pub const WS_SEND_BUFFER: TextKey = TextKey::new(
-    "IPE_WS_SEND_BUFFER",
-    "256",
+pub const WS_SEND_BUFFER: CeilingKey = CeilingKey::new(
+    EnvCeiling::new(
+        "IPE_WS_SEND_BUFFER",
+        256,
+        ZeroCeiling::Refused,
+        "decimal frame count",
+    )
+    .at_most(super::listen::SEMAPHORE_MAX_PERMITS),
     Doc {
         class: Class::Tunable,
-        feature: Feature::Always,
+        feature: Feature::Server,
         lifetime: Lifetime::AtUse,
         subsystem: Subsystem::Ws,
         purpose: "Per-connection outbound frame buffer depth. A full buffer applies \
@@ -247,12 +305,16 @@ pub const WS_SEND_BUFFER: TextKey = TextKey::new(
 );
 
 /// The `IPE_YAML_MAX_BYTES` setting.
-pub const YAML_MAX_BYTES: TextKey = TextKey::new(
-    "IPE_YAML_MAX_BYTES",
-    "4194304 (4 MiB)",
+pub const YAML_MAX_BYTES: CeilingKey = CeilingKey::new(
+    EnvCeiling::new(
+        "IPE_YAML_MAX_BYTES",
+        4 * 1024 * 1024,
+        ZeroCeiling::Refused,
+        "decimal byte count",
+    ),
     Doc {
         class: Class::Tunable,
-        feature: Feature::Always,
+        feature: Feature::Config,
         lifetime: Lifetime::AtUse,
         subsystem: Subsystem::Config,
         purpose: "Maximum YAML source size (bytes) that `Config.decodeYaml` will parse, \

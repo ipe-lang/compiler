@@ -427,13 +427,8 @@ impl HostResolver for SystemResolver {
 }
 
 /// The deadline for one SSRF-gate name resolution, from `IPE_HTTP_DNS_TIMEOUT_MS`.
-const DNS_TIMEOUT_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    crate::env_registry::limits::HTTP_DNS_TIMEOUT_MS.name(),
-    5_000,
-    crate::system::ZeroCeiling::Refused,
-    "decimal millisecond count",
-)
-.at_most(60_000);
+const DNS_TIMEOUT_CEILING: crate::system::EnvCeiling =
+    crate::env_registry::limits::HTTP_DNS_TIMEOUT_MS.ceiling();
 
 /// The deadline for one SSRF-gate name resolution.
 ///

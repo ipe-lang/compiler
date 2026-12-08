@@ -8,7 +8,7 @@ use crate::system::{EnvCeiling, ZeroCeiling};
 
 /// The most permits a tokio semaphore holds, stated without tokio so every
 /// build declares the in-flight bound.
-const SEMAPHORE_MAX_PERMITS: u64 = (usize::MAX >> 3) as u64;
+pub(super) const SEMAPHORE_MAX_PERMITS: u64 = (usize::MAX >> 3) as u64;
 
 // IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — compile-time `const` assertion (not a runtime panic); fails the BUILD if the stated permit limit drifts from tokio's, so the in-flight bound the registry declares is the one the semaphore applies [ledger #boundary]
 #[cfg(feature = "server")]

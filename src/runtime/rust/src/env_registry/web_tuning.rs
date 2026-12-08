@@ -1,14 +1,23 @@
 //! The `Ipe.Web` session, client and serving variables the runtime reads.
 
-use super::{Class, Doc, EnvEntry, Feature, Lifetime, Subsystem, TextKey};
+use super::{CeilingKey, Class, Doc, EnvEntry, Feature, Lifetime, Subsystem, TextKey};
+use crate::system::{EnvCeiling, ZeroCeiling};
+
+/// The longest an auth lifetime or window may be set to, in seconds (one year).
+pub const AUTH_SECONDS_BOUND: u64 = 365 * 24 * 60 * 60;
 
 /// The `IPE_AUTH_MAX_LIFETIME` setting.
-pub const AUTH_MAX_LIFETIME: TextKey = TextKey::new(
-    "IPE_AUTH_MAX_LIFETIME",
-    "28800 (8 h)",
+pub const AUTH_MAX_LIFETIME: CeilingKey = CeilingKey::new(
+    EnvCeiling::new(
+        "IPE_AUTH_MAX_LIFETIME",
+        8 * 60 * 60,
+        ZeroCeiling::Refused,
+        "decimal second count",
+    )
+    .at_most(AUTH_SECONDS_BOUND),
     Doc {
         class: Class::Tunable,
-        feature: Feature::Always,
+        feature: Feature::Jwt,
         lifetime: Lifetime::AtUse,
         subsystem: Subsystem::Web,
         purpose: "Absolute lifetime cap (seconds) for a signed session token. A stolen \
@@ -45,12 +54,17 @@ pub const AUTH_REVOCATION: TextKey = TextKey::new(
 );
 
 /// The `IPE_AUTH_SLIDE_WINDOW` setting.
-pub const AUTH_SLIDE_WINDOW: TextKey = TextKey::new(
-    "IPE_AUTH_SLIDE_WINDOW",
-    "1800 (30 min)",
+pub const AUTH_SLIDE_WINDOW: CeilingKey = CeilingKey::new(
+    EnvCeiling::new(
+        "IPE_AUTH_SLIDE_WINDOW",
+        30 * 60,
+        ZeroCeiling::Refused,
+        "decimal second count",
+    )
+    .at_most(AUTH_SECONDS_BOUND),
     Doc {
         class: Class::Tunable,
-        feature: Feature::Always,
+        feature: Feature::Jwt,
         lifetime: Lifetime::AtUse,
         subsystem: Subsystem::Web,
         purpose: "Rolling re-issue window (seconds) for a signed session token. A \
@@ -70,19 +84,26 @@ pub const AUTH_TOKEN_SECRET: TextKey = TextKey::new(
         feature: Feature::Always,
         lifetime: Lifetime::AtUse,
         subsystem: Subsystem::Web,
-        purpose: "HMAC signing secret for session tokens. Must be at least 32 bytes. \
-                  Rotate with care — outstanding tokens signed with the old secret \
-                  become invalid. Provide via your secret manager; never commit.",
+        purpose: "Not read by the runtime. A session token is signed with the secret \
+                  the program passes to `Auth.signToken` and `Auth.verifyToken`, which \
+                  refuse one under 32 bytes; a program that sources it from this \
+                  variable reads it with `App.fromEnvRequired`. Provide it via your \
+                  secret manager; never commit.",
     },
 );
 
 /// The `IPE_REVOCATION_CAPACITY` setting.
-pub const REVOCATION_CAPACITY: TextKey = TextKey::new(
-    "IPE_REVOCATION_CAPACITY",
-    "1048576 (2^20)",
+pub const REVOCATION_CAPACITY: CeilingKey = CeilingKey::new(
+    EnvCeiling::new(
+        "IPE_REVOCATION_CAPACITY",
+        crate::app_config::REVOCATION_STORE_CAPACITY as u64,
+        ZeroCeiling::Refused,
+        "decimal entry count",
+    )
+    .at_most(1 << 24),
     Doc {
         class: Class::Tunable,
-        feature: Feature::Always,
+        feature: Feature::Jwt,
         lifetime: Lifetime::AtUse,
         subsystem: Subsystem::Web,
         purpose: "Maximum number of entries in the per-process token revocation store. \
@@ -295,12 +316,16 @@ pub const WEB_RETRY_MAX_MS: TextKey = TextKey::new(
 );
 
 /// The `IPE_WEB_SHUTDOWN_GRACE_MS` setting.
-pub const WEB_SHUTDOWN_GRACE_MS: TextKey = TextKey::new(
-    "IPE_WEB_SHUTDOWN_GRACE_MS",
-    "1500",
+pub const WEB_SHUTDOWN_GRACE_MS: CeilingKey = CeilingKey::new(
+    EnvCeiling::new(
+        "IPE_WEB_SHUTDOWN_GRACE_MS",
+        1500,
+        ZeroCeiling::Accepted,
+        "decimal millisecond count",
+    ),
     Doc {
         class: Class::Tunable,
-        feature: Feature::Always,
+        feature: Feature::Server,
         lifetime: Lifetime::AtUse,
         subsystem: Subsystem::Web,
         purpose: "Grace period (ms) a served app (`Http.Server` or `Ipe.Web`) gives \
@@ -311,12 +336,16 @@ pub const WEB_SHUTDOWN_GRACE_MS: TextKey = TextKey::new(
 );
 
 /// The `IPE_WEB_SSE_BUFFER` setting.
-pub const WEB_SSE_BUFFER: TextKey = TextKey::new(
-    "IPE_WEB_SSE_BUFFER",
-    "16",
+pub const WEB_SSE_BUFFER: CeilingKey = CeilingKey::new(
+    EnvCeiling::new(
+        "IPE_WEB_SSE_BUFFER",
+        16,
+        ZeroCeiling::Refused,
+        "decimal patch count",
+    ),
     Doc {
         class: Class::Tunable,
-        feature: Feature::Always,
+        feature: Feature::Web,
         lifetime: Lifetime::AtUse,
         subsystem: Subsystem::Web,
         purpose: "SSE channel buffer capacity per session (clamped 1–1024). A full \

@@ -1737,12 +1737,8 @@ where
 /// `Command::output()` buffers ALL of it in memory and can OOM the host. Reading
 /// past the ceiling is an `Err`, never a silent truncation of a returned success
 /// value.
-const PROCESS_OUTPUT_CEILING: EnvCeiling = EnvCeiling::new(
-    crate::env_registry::limits::PROCESS_OUTPUT_MAX.name(),
-    16 * 1024 * 1024,
-    ZeroCeiling::Refused,
-    "decimal byte count",
-);
+const PROCESS_OUTPUT_CEILING: EnvCeiling =
+    crate::env_registry::limits::PROCESS_OUTPUT_MAX.ceiling();
 
 /// The wall-clock ceiling on one `Process.run`/`runWith`/`runInPty` call.
 ///
@@ -6308,11 +6304,14 @@ mod env_ceiling_tests {
         ),
     ];
 
-    /// The environment reads the scan follows.
-    const ENV_READS: [&str; 3] = [
+    /// The environment reads the scan follows: the raw readers, and a
+    /// registry key's unparsed `raw`/`raw_os` answer.
+    const ENV_READS: [&str; 5] = [
         concat!("read_env_var", "("),
         concat!("read_env_var_os", "("),
         concat!("std::env::var", "("),
+        concat!(".raw", "()"),
+        concat!(".raw_os", "()"),
     ];
 
     /// The exporter registry reads its names through a method on the variant.
@@ -6447,6 +6446,25 @@ mod env_ceiling_tests {
             !calls(body(2), "helper"),
             "a method of the same name is not the helper"
         );
+    }
+
+    /// A registry key's unparsed answer is an environment read: parsing it
+    /// into a number outside [`EnvCeiling`] is the bypass the scan refuses.
+    #[test]
+    fn a_registry_raw_read_parsed_to_a_number_is_a_read() {
+        let text = concat!(
+            "fn limit() -> Option<u16> {\n    crate::env_registry::observe::CONTROL_PORT\n        ",
+            ".raw",
+            "()\n        .ok()\n        .and_then(|p| p",
+            ".parse",
+            "().ok())\n}\n\nfn os() -> bool {\n    KEY",
+            ".raw_os",
+            "().is_some()\n}\n",
+        );
+        let items = fn_items(text);
+        let body = |i: usize| items.get(i).map(|&(_, body)| body).unwrap_or_default();
+        assert!(reads_env(body(0)) && parses_number(body(0)));
+        assert!(reads_env(body(1)));
     }
 }
 

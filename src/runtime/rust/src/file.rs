@@ -49,12 +49,8 @@ where
 pub const READ_FILE_DEFAULT_CEILING: u64 = 512 * 1024 * 1024;
 
 /// The operator's `IPE_FILE_READ_MAX` setting; `0` refuses every non-empty file.
-const FILE_READ_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    crate::env_registry::limits::FILE_READ_MAX.name(),
-    READ_FILE_DEFAULT_CEILING,
-    crate::system::ZeroCeiling::Accepted,
-    "decimal byte count",
-);
+const FILE_READ_CEILING: crate::system::EnvCeiling =
+    crate::env_registry::limits::FILE_READ_MAX.ceiling();
 
 /// Resolves the `File.readFile` ceiling from `IPE_FILE_READ_MAX`.
 ///

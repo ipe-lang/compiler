@@ -322,10 +322,10 @@ mod tests {
     #[test]
     fn file_read_max_default_matches_runtime() {
         let entry = ENV_VARS.iter().find(|v| v.name() == "IPE_FILE_READ_MAX");
-        let expected = format!("{} ", ipe_runtime_rust::file::READ_FILE_DEFAULT_CEILING);
+        let expected = ipe_runtime_rust::file::READ_FILE_DEFAULT_CEILING.to_string();
         assert!(
-            entry.is_some_and(|v| v.default_text().starts_with(&expected)),
-            "IPE_FILE_READ_MAX default must start with {expected:?}: {entry:?}"
+            entry.is_some_and(|v| v.default_text() == expected),
+            "IPE_FILE_READ_MAX default must be {expected:?}: {entry:?}"
         );
     }
 

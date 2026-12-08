@@ -40,6 +40,18 @@ pub enum Feature {
     Dial,
     /// Read by a database driver's pools.
     Db,
+    /// Read by `Config` file and YAML decoding.
+    Config,
+    /// Read by `Compression` decoding.
+    Compression,
+    /// Read by the outbound `Http.*` client.
+    HttpClient,
+    /// Read by `Regex` matching.
+    Regex,
+    /// Read by the native outbound `WebSocket` client.
+    WsClient,
+    /// Read by signed session tokens (`Ipe.Auth`).
+    Jwt,
 }
 
 impl Feature {
@@ -65,6 +77,18 @@ impl Feature {
                 feature = "db-sqlite",
                 feature = "db-postgres",
             )),
+            Self::Config => cfg!(feature = "config"),
+            Self::Compression => cfg!(feature = "compression"),
+            Self::HttpClient => cfg!(any(
+                feature = "http_client",
+                all(target_arch = "wasm32", feature = "wasm-client")
+            )),
+            Self::Regex => cfg!(feature = "regex"),
+            Self::WsClient => cfg!(all(
+                feature = "websocket_client",
+                not(target_arch = "wasm32")
+            )),
+            Self::Jwt => cfg!(feature = "jwt"),
         }
     }
 }
@@ -830,6 +854,12 @@ impl CeilingKey {
     #[must_use]
     pub const fn entry(self) -> EnvEntry {
         self.entry
+    }
+
+    /// The variable's name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        self.entry.name
     }
 
     /// The ceiling that parses this variable.
