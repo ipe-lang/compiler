@@ -5,7 +5,7 @@
 
 use crate::{
     AdaptedSlot, ArgOrder, Capability, KernelClass, RuntimeModule, ServedListenerKind, StdlibDecl,
-    StdlibKernel,
+    StdlibKernel, WebCapability,
 };
 
 /// One kernel's complete, co-located fact set — the single exhaustive match
@@ -15,17 +15,17 @@ use crate::{
 /// that live outside this match ([`crate::SchemeKey`], the type-scheme
 /// shape); [`StdlibKernel::def`] combines the two.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Row {
-    pub(crate) qualifier: &'static str,
-    pub(crate) name: &'static str,
-    pub(crate) arity: u8,
-    pub(crate) class: KernelClass,
-    pub(crate) runtime_fn: &'static str,
-    pub(crate) arg_order: ArgOrder,
-    pub(crate) capability: Option<Capability>,
-    pub(crate) serves: Option<ServedListenerKind>,
-    pub(crate) runtime_module: Option<RuntimeModule>,
-    pub(crate) adapted_slots: &'static [AdaptedSlot],
+pub struct Row {
+    pub qualifier: &'static str,
+    pub name: &'static str,
+    pub arity: u8,
+    pub class: KernelClass,
+    pub runtime_fn: &'static str,
+    pub arg_order: ArgOrder,
+    pub capability: Option<Capability>,
+    pub serves: Option<ServedListenerKind>,
+    pub runtime_module: Option<RuntimeModule>,
+    pub adapted_slots: &'static [AdaptedSlot],
 }
 
 /// The capability column's value for a kernel that discloses none.
@@ -91,9 +91,10 @@ impl StdlibKernel {
     /// the identity subset.
     #[must_use]
     #[allow(clippy::too_many_lines)]
-    pub(crate) const fn row(self) -> Row {
+    pub const fn row(self) -> Row {
         use ArgOrder::{ContainerFirst, IpeOrder};
         use KernelClass::{Db, Pure, Server, Tea, Terminal, Ui, Web};
+        use WebCapability::Raw;
         match self {
             Self::LogInfo => row(
                 d("Log", "info", 1, Pure, "log_info", IpeOrder),
@@ -10625,18 +10626,17 @@ mod tests {
     fn print_kernel_rows() {
         for &k in StdlibKernel::ALL.iter().chain(StdlibKernel::UNWIRED.iter()) {
             let id = k.identity();
-            let capability = match k.capability_classification() {
-                Some(c) => format!("Some(Capability::{c:?})"),
-                None => "PURE".to_owned(),
-            };
-            let serves = match k.serves_classification() {
-                Some(s) => format!("Some(ServedListenerKind::{s:?})"),
-                None => "None".to_owned(),
-            };
-            let runtime_module = match k.required_runtime_module() {
-                Some(m) => format!("Some(RuntimeModule::{m:?})"),
-                None => "None".to_owned(),
-            };
+            let capability = k
+                .capability_classification()
+                .map_or_else(|| "PURE".to_owned(), |c| format!("Some(Capability::{c:?})"));
+            let serves = k.serves_classification().map_or_else(
+                || "None".to_owned(),
+                |s| format!("Some(ServedListenerKind::{s:?})"),
+            );
+            let runtime_module = k.required_runtime_module().map_or_else(
+                || "None".to_owned(),
+                |m| format!("Some(RuntimeModule::{m:?})"),
+            );
             let slots = k.adapted_slots();
             let adapted_slots = if slots.is_empty() {
                 "NO_SLOTS".to_owned()

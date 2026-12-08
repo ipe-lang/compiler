@@ -2464,36 +2464,48 @@ const _: () = assert!(serving_kernels_agree(StdlibKernel::ALL, &SERVING_KERNELS)
 /// by [`StdlibKernel::ALL`] plus [`StdlibKernel::UNWIRED`], with no gap and no
 /// double-count.
 ///
-/// One pass per slice folding each discriminant into a bitmask word, never a
-/// scan nested inside a scan: with over a thousand variants, a per-row scan
-/// here would trip `long_running_const_eval`.
+/// A fixed small number of passes (one per 64-bit word of the discriminant
+/// space), each folding both slices into one scalar bitmask — never a scan
+/// nested inside a scan over the variants themselves: with over a thousand
+/// variants, a per-row scan there would trip `long_running_const_eval`. A
+/// `const fn` cannot index a slice (panics on out-of-bounds) and slice
+/// `get_mut` is not yet callable in `const`, so the running bitmask is a
+/// single word, not an indexed array.
 #[must_use]
 const fn all_and_unwired_cover_every_variant_exactly_once() -> bool {
     use strum::EnumCount as _;
     const WORDS: usize = StdlibKernel::COUNT.div_ceil(u64::BITS as usize);
-    let mut seen = [0_u64; WORDS];
     let mut total: u32 = 0;
-    let mut rest = StdlibKernel::ALL;
-    while let [kernel, tail @ ..] = rest {
-        let bit = *kernel as usize;
-        let mask = 1_u64 << (bit % 64);
-        if seen[bit / 64] & mask != 0 {
-            return false;
+    let mut word = 0_usize;
+    while word < WORDS {
+        let mut seen_in_word: u64 = 0;
+        let mut rest = StdlibKernel::ALL;
+        while let [kernel, tail @ ..] = rest {
+            let bit = *kernel as usize;
+            if bit / 64 == word {
+                let mask = 1_u64 << (bit % 64);
+                if seen_in_word & mask != 0 {
+                    return false;
+                }
+                seen_in_word |= mask;
+                total += 1;
+            }
+            rest = tail;
         }
-        seen[bit / 64] |= mask;
-        total += 1;
-        rest = tail;
-    }
-    let mut rest = StdlibKernel::UNWIRED;
-    while let [kernel, tail @ ..] = rest {
-        let bit = *kernel as usize;
-        let mask = 1_u64 << (bit % 64);
-        if seen[bit / 64] & mask != 0 {
-            return false;
+        let mut rest = StdlibKernel::UNWIRED;
+        while let [kernel, tail @ ..] = rest {
+            let bit = *kernel as usize;
+            if bit / 64 == word {
+                let mask = 1_u64 << (bit % 64);
+                if seen_in_word & mask != 0 {
+                    return false;
+                }
+                seen_in_word |= mask;
+                total += 1;
+            }
+            rest = tail;
         }
-        seen[bit / 64] |= mask;
-        total += 1;
-        rest = tail;
+        word += 1;
     }
     total as usize == StdlibKernel::COUNT
 }
@@ -14703,9 +14715,12 @@ impl StdlibKernel {
     /// compile until it is classified here, so a program's inferred capability
     /// set cannot silently drift as the stdlib grows.
     ///
-    /// This is the single classifying match that populates [`KernelDef::capability`].
-    /// It is private: every consumer reads the capability off the [`KernelDef`]
-    /// row that [`Self::def`] returns, so the fact has exactly one public home.
+    /// This match built [`KernelDef::capability`] before [`Self::row`] took over;
+    /// every consumer reads the capability off the [`KernelDef`] row that
+    /// [`Self::def`] returns. Kept only so the test it feeds can prove `row`
+    /// agrees with it field-for-field; deleted alongside that test once that
+    /// proof has run.
+    #[cfg(test)]
     #[allow(clippy::too_many_lines)]
     const fn capability_classification(self) -> Option<Capability> {
         match self {
@@ -16003,9 +16018,10 @@ impl StdlibKernel {
     /// its first argument; the `Web` application hosts bind the web default
     /// port. A static render or an embed binds nothing.
     ///
-    /// This is the single classifying match that populates [`KernelDef::serves`];
-    /// [`SERVING_KERNELS`] lists the same kernels and a const assertion binds
-    /// the two.
+    /// This match built [`KernelDef::serves`] before [`Self::row`] took over.
+    /// Kept only so the test it feeds can prove `row` agrees with it
+    /// field-for-field; deleted alongside that test once that proof has run.
+    #[cfg(test)]
     #[allow(clippy::too_many_lines)] // one arm per listener kind; the exhaustive match IS the table
     #[allow(clippy::match_same_arms)] // the non-serving set is split so each or-pattern stays under the panic-scan nesting ceiling
     const fn serves_classification(self) -> Option<ServedListenerKind> {
