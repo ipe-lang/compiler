@@ -5,7 +5,7 @@ version.workspace = true
 license.workspace = true
 
 [dependencies]
-salsa = "=0.28.5"
+salsa = "=0.28.7"
 ipe_intern = { path = "../intern" }
 ipe_diagnostics = { path = "../diagnostics" }
 ipe_syntax = { path = "../syntax" }
