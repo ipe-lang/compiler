@@ -1804,7 +1804,7 @@ fn wasm_vendored_render_refuses_an_undeclared_projection() {
     const WHERE: &str = "ipe_backend_rust::project::wasm_vendored_cargo_toml";
     const CHECK_CFG_ANCHOR: &str =
         r#"unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ipe_asan)"] }"#;
-    let wasm: RuntimeFeatureSet = [RuntimeFeature::WasmClient].into_iter().collect();
+    let wasm: RuntimeFeatureSet = std::iter::once(RuntimeFeature::WasmClient).collect();
     let refused = |result: &DResult<String>| matches!(result, Err(Diagnostic::CompilerBug { where_, .. }) if *where_ == WHERE);
     let rendered = wasm_vendored_cargo_toml(WASM_CARGO_TOML, CARGO_TOML, &wasm);
     assert!(
