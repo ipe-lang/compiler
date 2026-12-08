@@ -58,13 +58,27 @@ there, and the first nightly after it lands is its proof. "Main lists it not"
 is proven from main's table, never inferred from a failed read: an unreadable
 or unparsable table is a red.
 
+A PROSE-only change is never held by a red nightly: no nightly can be red
+because of it, and holding it would hold the docs fix that explains the red.
+A `pull_request` or `merge_group` change passes when its file list is
+positively PROSE-only under `change_class.is_prose` (the one classifier the
+CI path scoping uses, imported, never restated). The list is the PR's
+`pulls/<n>/files` (bound to the PR's head commit and changed-file count), or a
+merge group's `compare/<main>...<group head>`, which holds every entry queued
+ahead of it, so a code entry ahead makes the list non-PROSE. A list that is
+empty, at or over `MAX_CHANGE_FILES` (possibly truncated), unreadable or
+malformed proves nothing, and the change is judged by the rules above. Every
+other event is judged by them alone.
+
 Modes:
   --verdict  exit 0 iff the proof above holds for $EVENT_NAME / $HEAD_SHA in
              $REPO (a merge-group change is read from the runner's own
              $GITHUB_REF, the queue ref); exit 1 otherwise, naming why.
-  --lint     fail unless nightly-green.yml runs `--verdict` unconditionally,
-             the manifest declares `nightly-green` a gate, and `PRODUCERS`
-             equals what the manifest and each producer's triggers derive.
+  --lint     fail unless nightly-green.yml runs `--verdict` unconditionally
+             from a sparse checkout of exactly `SPARSE_CHECKOUT` (this module's
+             local import closure), the manifest declares `nightly-green` a
+             gate, and `PRODUCERS` equals what the manifest and each
+             producer's triggers derive.
              artifact-guard runs it.
 """
 
@@ -75,6 +89,7 @@ import base64
 import binascii
 import json
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -86,10 +101,22 @@ from enum import Enum
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, HERE)
+import change_class  # noqa: E402  # the PROSE classifier SSOT; SPARSE_CHECKOUT materialises it
 CONTEXT = "nightly-green"
 WORKFLOW_FILE = "nightly-green.yml"
 WORKFLOWS_DIR = ".github/workflows"
 SELF_PATH = ".github/ci/nightly_green.py"
+CI_DIR = ".github/ci"
+# Every file the verdict's sparse checkout materialises: this module and the
+# `.github/ci` modules it imports at module level, transitively. `--lint`
+# asserts it equal to that import closure and to the workflow's list.
+SPARSE_CHECKOUT: tuple[str, ...] = (
+    SELF_PATH,
+    f"{CI_DIR}/change_class.py",
+    f"{CI_DIR}/drift_assertion.py",
+    f"{CI_DIR}/shell_lex.py",
+)
 # Largest copy of this file read back from main; the contents API inlines at most 1 MiB.
 MAX_SOURCE_BYTES = 1 << 20
 MAIN = "main"
@@ -130,6 +157,13 @@ MAX_EVIDENCE_FREE_SKIPS = 3
 MAX_PROBED_ATTEMPTS = 4
 # The check-run annotation levels GitHub serves; any other level is an unknown shape, never a proof.
 ANNOTATION_LEVELS = frozenset({"notice", "warning", "failure"})
+# The most entries a change's file listing may hold and still prove the change
+# PROSE-only: the compare API lists at most this many files, so a listing this
+# long may be truncated. A PR's listing is read in pages of `CHANGE_FILES_PAGE`.
+MAX_CHANGE_FILES = 300
+CHANGE_FILES_PAGE = 100
+if MAX_CHANGE_FILES % CHANGE_FILES_PAGE or not 0 < CHANGE_FILES_PAGE <= 100:
+    raise SystemExit("nightly_green.py: CHANGE_FILES_PAGE must lie within 1..100 and divide MAX_CHANGE_FILES")
 VERDICT_INVOCATION = "python3 .github/ci/nightly_green.py --verdict"
 EXPECTED_ENV = {
     "EVENT_NAME": "${{ github.event_name }}",
@@ -150,6 +184,7 @@ _SHA = re.compile(r"[0-9a-f]{40}")
 _WORKFLOW_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.ya?ml")
 _REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*")
 _QUEUE_REF = re.compile(r"refs/heads/gh-readonly-queue/main/pr-([1-9][0-9]{0,9})-[0-9a-f]{40}")
+_PR_REF = re.compile(r"refs/pull/([1-9][0-9]{0,9})/merge")
 
 
 class NightlyError(Exception):
@@ -187,7 +222,7 @@ class Producer:
 
 
 # Asserted equal to the manifest + trigger derivation by `--lint` (artifact-guard);
-# held here because the verdict runs from a sparse checkout of this file alone.
+# held here because the verdict runs from a sparse checkout that holds no manifest.
 PRODUCERS: tuple[Producer, ...] = (
     Producer(
         workflow="admission-sandbox.yml",
@@ -624,6 +659,88 @@ def change_sha_source(event: str, head_sha: str, head_ref: str) -> tuple[str, st
     raise NightlyError(f"event {event!r} is not one nightly-green judges")
 
 
+def change_paths(entries: object) -> tuple[str, ...] | None:
+    """Return every path a change's file entries name (a rename's old path too), or None when they prove nothing.
+
+    None for anything but a non-empty list below `MAX_CHANGE_FILES` entries
+    (a listing that long may be truncated) whose every entry is an object with
+    a normalised relative `filename` and, when present, `previous_filename`.
+    """
+    if not isinstance(entries, list) or not entries or len(entries) >= MAX_CHANGE_FILES:
+        return None
+    paths: list[str] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return None
+        names = [entry.get("filename")]
+        if "previous_filename" in entry:
+            names.append(entry.get("previous_filename"))
+        for name in names:
+            if not isinstance(name, str) or not name or name.startswith("/") or posixpath.normpath(name) != name:
+                return None
+            paths.append(name)
+    return tuple(paths)
+
+
+def prose_only(paths: tuple[str, ...] | None) -> bool:
+    """Whether `paths` is a non-empty list every member of which `change_class.is_prose` classifies PROSE."""
+    return bool(paths) and all(change_class.is_prose(path) for path in paths or ())
+
+
+def _pr_files(repo: str, number: str, head_sha: str) -> tuple[str, ...] | None:
+    """Return the paths PR `number` changes, read while its head is `head_sha`, or None.
+
+    The listing is read in pages up to `MAX_CHANGE_FILES`; the PR document read
+    after it must still name `head_sha` and count exactly the files listed.
+    """
+    entries: list[object] = []
+    for page in range(1, MAX_CHANGE_FILES // CHANGE_FILES_PAGE + 1):
+        listing = _gh_json(f"repos/{repo}/pulls/{number}/files?per_page={CHANGE_FILES_PAGE}&page={page}")
+        if not isinstance(listing, list):
+            return None
+        entries += listing
+        if len(listing) < CHANGE_FILES_PAGE:
+            break
+    pr = _gh_json(f"repos/{repo}/pulls/{number}")
+    head = pr.get("head") if isinstance(pr, dict) else None
+    count = pr.get("changed_files") if isinstance(pr, dict) else None
+    if not isinstance(head, dict) or head.get("sha") != head_sha or type(count) is not int or count != len(entries):
+        return None
+    return change_paths(entries)
+
+
+def _group_files(repo: str, head_sha: str) -> tuple[str, ...] | None:
+    """Return the paths merge-group commit `head_sha` changes against main, every entry queued ahead included, or None."""
+    compare = _gh_json(f"repos/{repo}/compare/{main_commit(repo)}...{head_sha}")
+    return change_paths(compare.get("files") if isinstance(compare, dict) else None)
+
+
+def prose_change(env: dict[str, str], repo: str) -> tuple[str, ...] | None:
+    """Return the change's paths when they are positively PROSE-only, else None (the nightly rules judge it).
+
+    Only a `pull_request` (its `refs/pull/<n>/merge` ref and head sha) or a
+    `merge_group` (its queue ref and group head `GITHUB_SHA`) has a change
+    file list; a malformed value, or a read that fails in any way, is None.
+    """
+    event, ref = env.get("EVENT_NAME", ""), env.get("GITHUB_REF", "")
+    try:
+        if event == "pull_request":
+            pr_ref, head = _PR_REF.fullmatch(ref), env.get("HEAD_SHA", "")
+            if pr_ref is None or not _SHA.fullmatch(head):
+                return None
+            paths = _pr_files(repo, pr_ref.group(1), head)
+        elif event == "merge_group":
+            head = env.get("GITHUB_SHA", "")
+            if not _QUEUE_REF.fullmatch(ref) or not _SHA.fullmatch(head):
+                return None
+            paths = _group_files(repo, head)
+        else:
+            return None
+    except (NightlyError, OSError, subprocess.SubprocessError):
+        return None
+    return paths if prose_only(paths) else None
+
+
 def classify(returncode: int, stderr: str) -> GhFailure:
     """Return whether a `gh api` exit is a transient gateway failure; anything unrecognised is final."""
     if returncode != 0 and _TRANSIENT.search(stderr):
@@ -886,6 +1003,13 @@ def verdict(env: dict[str, str], now: datetime) -> list[str]:
     if not _REPO.fullmatch(repo):
         raise NightlyError(f"REPO {repo!r} is not owner/name")
     source = change_sha_source(env.get("EVENT_NAME", ""), env.get("HEAD_SHA", ""), env.get("GITHUB_REF", ""))
+    prose = prose_change(env, repo)
+    if prose is not None:
+        _notice(
+            f"nightly-green: all {len(prose)} path(s) this change touches are PROSE (`change_class.is_prose`), "
+            "which no build, test or nightly reads; a red nightly does not hold a PROSE-only change."
+        )
+        return []
     sha: str | None = None
     if source is not None:
         kind, sha = source
@@ -1220,6 +1344,7 @@ def wiring_errors(
     for step in steps:
         if isinstance(step, dict) and ("continue-on-error" in step or "if" in step):
             errors.append(f"step {step.get('name', step.get('uses'))!r} must not set `if` or `continue-on-error`")
+    errors += checkout_errors(steps)
     if len(verdict_steps) == 1:
         env = verdict_steps[0].get("env")
         if not isinstance(env, dict) or {k: _strip_expr(str(v)) for k, v in env.items()} != EXPECTED_ENV:
@@ -1232,6 +1357,59 @@ def wiring_errors(
     if len(mine) != 1 or mine[0].get("disposition") != "gate" or mine[0].get("producer") != WORKFLOW_FILE:
         errors.append(f"check-manifest.yml must declare {CONTEXT!r} once as a `gate` produced by {WORKFLOW_FILE}")
     return errors + producers_errors(manifest, triggers, declared)
+
+
+def checkout_errors(steps: list[object]) -> list[str]:
+    """Return why the job's one checkout does not materialise exactly `SPARSE_CHECKOUT` without credentials, or []."""
+    checkouts = [s for s in steps if isinstance(s, dict) and str(s.get("uses", "")).startswith("actions/checkout@")]
+    if len(checkouts) != 1:
+        return ["exactly one step must be the `actions/checkout` sparse checkout"]
+    with_ = checkouts[0].get("with")
+    if not isinstance(with_, dict):
+        return [f"the checkout must set `with:` sparse-checkout {list(SPARSE_CHECKOUT)}"]
+    errors: list[str] = []
+    listed = with_.get("sparse-checkout")
+    if not isinstance(listed, str) or tuple(listed.split()) != SPARSE_CHECKOUT:
+        errors.append(f"the checkout's sparse-checkout must list exactly {list(SPARSE_CHECKOUT)}, got {listed!r}")
+    if with_.get("sparse-checkout-cone-mode") is not False:
+        errors.append("the checkout must set `sparse-checkout-cone-mode: false` (cone mode widens the list to directories)")
+    if with_.get("persist-credentials") is not False:
+        errors.append("the checkout must set `persist-credentials: false`")
+    return errors
+
+
+def import_closure(root: str, path: str = SELF_PATH) -> tuple[set[str], list[str]]:
+    """Return the `CI_DIR` modules `path` imports at module level, transitively (itself included), and any refusal.
+
+    A module-level import of a name with a file in `CI_DIR` is local; every
+    other name (the standard library) is not followed.
+    """
+    seen: set[str] = set()
+    errors: list[str] = []
+    pending = [path]
+    while pending:
+        current = pending.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        try:
+            with open(os.path.join(root, current), encoding="utf-8") as fh:
+                module = ast.parse(fh.read())
+        except (OSError, SyntaxError, ValueError) as exc:
+            errors.append(f"{current} is unreadable: {exc}")
+            continue
+        for stmt in module.body:
+            if isinstance(stmt, ast.Import):
+                names = [alias.name for alias in stmt.names]
+            elif isinstance(stmt, ast.ImportFrom) and stmt.level == 0 and stmt.module is not None:
+                names = [stmt.module]
+            else:
+                continue
+            for name in names:
+                local = f"{CI_DIR}/{name.split('.', 1)[0]}.py"
+                if os.path.isfile(os.path.join(root, local)):
+                    pending.append(local)
+    return seen, errors
 
 
 def table_errors(source: str, declared: tuple[Producer, ...] = PRODUCERS) -> list[str]:
@@ -1263,7 +1441,12 @@ def lint(root: str = REPO_ROOT) -> int:
     except Exception as exc:  # noqa: BLE001  # any read or parse failure is a refusal
         print(f"nightly-green lint: unreadable input: {exc}", file=sys.stderr)
         return 1
-    errors = wiring_errors(workflow, manifest, triggers) + table_errors(own)
+    closure, errors = import_closure(root)
+    if closure != set(SPARSE_CHECKOUT):
+        errors.append(
+            f"SPARSE_CHECKOUT {sorted(SPARSE_CHECKOUT)} is not the verdict's local import closure {sorted(closure)}"
+        )
+    errors += wiring_errors(workflow, manifest, triggers) + table_errors(own)
     for err in errors:
         print(f"nightly-green lint: {err}", file=sys.stderr)
     if errors:
@@ -1290,7 +1473,7 @@ def main(argv: list[str]) -> int:
                 file=sys.stderr,
             )
             return 1
-        print("nightly-green: every nightly-gate producer is green.")
+        print("nightly-green: passed.")
         return 0
     if argv == ["--lint"]:
         return lint()

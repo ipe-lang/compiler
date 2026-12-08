@@ -14,11 +14,13 @@ name: nightly-green
 # ever picked up is passed over for the next older one only on positive proof
 # (its refused jobs' shape and check-run annotation). A producer only
 # this change adds is judged from its first nightly on main; one it drops is
-# still judged by main's table. The rule and its
-# producer table live in `.github/ci/nightly_green.py`, the one file the sparse
-# checkout below materialises; its `--lint` (artifact-guard) pins this wiring
-# and asserts the table equal to what the manifest and each producer's
-# triggers derive.
+# still judged by main's table. A PROSE-only change (its whole file list
+# classified PROSE by `.github/ci/change_class.py`; a merge group's list holds
+# every entry queued ahead) is never held by a red nightly. The rule and its
+# producer table live in `.github/ci/nightly_green.py`, which the sparse
+# checkout below materialises with its local imports; its `--lint`
+# (artifact-guard) pins this wiring and asserts the table equal to what the
+# manifest and each producer's triggers derive.
 on:
   pull_request:
   merge_group:
@@ -39,11 +41,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      # Only the verdict module is materialised; no credential stays in git.
+      # Only the verdict module and its local imports (the PROSE classifier)
+      # are materialised; no credential stays in git.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-          sparse-checkout: .github/ci/nightly_green.py
+          sparse-checkout: |
+            .github/ci/nightly_green.py
+            .github/ci/change_class.py
+            .github/ci/drift_assertion.py
+            .github/ci/shell_lex.py
           sparse-checkout-cone-mode: false
 
       - name: Require a green full gate (latest nightly, or this commit)

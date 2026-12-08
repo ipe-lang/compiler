@@ -19,6 +19,7 @@ import itertools
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta, timezone
@@ -36,6 +37,7 @@ SHA = "a" * 40
 OTHER = "b" * 40
 REPO = "ipe-lang/compiler"
 MAIN_TIP = "c" * 40
+GROUP_HEAD = "d" * 40
 
 
 def _table_source(producers: tuple[ng.Producer, ...]) -> str:
@@ -168,6 +170,8 @@ class FakeApi:
         main_table: object = None,
         run_tables: dict | None = None,
         annotations: dict | None = None,
+        files: object = None,
+        group_compare: object = None,
     ) -> None:
         self.workflow = workflow
         on_main = ng.PRODUCERS if on_main is None else on_main
@@ -190,6 +194,8 @@ class FakeApi:
         self.repo_main = repo_main if repo_main is not None else _listing()
         self.repo_own = repo_own if repo_own is not None else _listing()
         self.compare = compare if compare is not None else {"status": "ahead"}
+        self.files = files
+        self.group_compare = group_compare
         self.others = {
             w: _listing(_prun(p, id=800 + i) if p not in ng.PRODUCERS else _prun(p))
             for i, (w, p) in enumerate(self.known.items())
@@ -263,6 +269,19 @@ class FakeApi:
             if isinstance(table, Exception):
                 raise table
             return table
+        if "/pulls/" in path and "/files?" in path:
+            if isinstance(self.files, Exception):
+                raise self.files
+            if self.files is None:
+                raise ng.NightlyError("no such PR file listing")
+            page = int(path.rsplit("page=", 1)[-1])
+            return self.files[page - 1] if page <= len(self.files) else []
+        if "/compare/" in path and path.endswith(f"...{GROUP_HEAD}"):
+            if not path.endswith(f"/compare/{MAIN_TIP}...{GROUP_HEAD}"):
+                raise AssertionError(f"group compare not based on main's tip: {path}")
+            if isinstance(self.group_compare, Exception):
+                raise self.group_compare
+            return self.group_compare
         if "/pulls/" in path:
             if self.pr is None:
                 raise ng.NightlyError("no such PR")
@@ -690,6 +709,129 @@ class VerdictTest(unittest.TestCase):
             self.assertEqual(ng.main(argv), 2, argv)
 
 
+PR_REF = "refs/pull/7/merge"
+QUEUE_REF = f"refs/heads/gh-readonly-queue/main/pr-7-{OTHER}"
+PROSE = ("CONTRIBUTING.md", "docs/adr/0001-x.md", "misc/notes/y.md", "docs/assets/logo.svg")
+
+
+def _entries(*paths: str) -> list[dict]:
+    return [{"filename": p, "status": "modified"} for p in paths]
+
+
+def _pr_api(*paths: str, entries: list[dict] | None = None, **over: object) -> FakeApi:
+    """A red ci.yml main nightly, and PR 7 at `SHA` changing `paths` (or `entries`), one page per 100 entries."""
+    listed = _entries(*paths) if entries is None else entries
+    pages = [listed[i : i + ng.CHANGE_FILES_PAGE] for i in range(0, len(listed), ng.CHANGE_FILES_PAGE)] or [[]]
+    kw: dict = {"files": pages, "pr": {"head": {"sha": SHA}, "changed_files": len(listed)}}
+    kw.update(over)
+    return FakeApi(_listing(_run(conclusion="failure")), **kw)
+
+
+def _group_api(*paths: str, **over: object) -> FakeApi:
+    """A red ci.yml main nightly, and a merge group whose compare against main's tip changes `paths`."""
+    kw: dict = {"group_compare": {"status": "ahead", "files": _entries(*paths)}, "pr": {"head": {"sha": SHA}}}
+    kw.update(over)
+    return FakeApi(_listing(_run(conclusion="failure")), **kw)
+
+
+def _pr_verdict(api: FakeApi) -> list[str]:
+    return _verdict(api, GITHUB_REF=PR_REF)
+
+
+def _group_verdict(api: FakeApi, head: str = GROUP_HEAD) -> list[str]:
+    return _verdict(api, EVENT_NAME="merge_group", HEAD_SHA="", GITHUB_REF=QUEUE_REF, GITHUB_SHA=head)
+
+
+class ProseChangeTest(unittest.TestCase):
+    """A positively PROSE-only change passes past a red nightly; anything short of that proof is judged normally."""
+
+    def _judged_normally(self, reasons: list[str]) -> None:
+        self.assertTrue(any("ci.yml main nightly" in r for r in reasons), reasons)
+
+    def test_prose_only_pr_passes_red_nightly(self) -> None:
+        api = _pr_api(*PROSE)
+        self.assertEqual(_pr_verdict(api), [])
+        self.assertTrue(any("PROSE" in n and "change_class.is_prose" in n for n in api.notices), api.notices)
+        self.assertTrue(any(f"/pulls/7/files?per_page={ng.CHANGE_FILES_PAGE}&page=1" in c for c in api.calls))
+
+    def test_bundled_docs_file_judged_normally(self) -> None:
+        for path in ("docs/guide/intro.md", "docs/topics/x.md", "docs/constructs/y.md", "docs/divergences-from-elm.md"):
+            with self.subTest(path):
+                self._judged_normally(_pr_verdict(_pr_api(*PROSE, path)))
+
+    def test_code_file_judged_normally(self) -> None:
+        for path in ("src/compiler/parse/src/lib.rs", "misc/../src/x.rs", "/misc/a.md", "README.md"):
+            with self.subTest(path):
+                self._judged_normally(_pr_verdict(_pr_api("misc/a.md", path)))
+
+    def test_rename_out_of_code_judged_normally(self) -> None:
+        moved = [{"filename": "misc/old.rs", "previous_filename": "src/runtime/rust/src/old.rs", "status": "renamed"}]
+        self._judged_normally(_pr_verdict(_pr_api(entries=_entries("misc/a.md") + moved)))
+        for bad in (None, "", 7):
+            with self.subTest(bad):
+                odd = [{"filename": "misc/b.md", "previous_filename": bad, "status": "renamed"}]
+                self._judged_normally(_pr_verdict(_pr_api(entries=odd)))
+
+    def test_pr_list_at_cap_judged_normally(self) -> None:
+        at_cap = [f"misc/n{i}.md" for i in range(ng.MAX_CHANGE_FILES)]
+        self._judged_normally(_pr_verdict(_pr_api(*at_cap)))
+        self.assertEqual(_pr_verdict(_pr_api(*at_cap[:-1])), [])
+
+    def test_unreadable_pr_list_judged_normally(self) -> None:
+        cases: dict[str, FakeApi] = {
+            "listing 404": _pr_api(*PROSE, files=ng.NightlyError("gh: Not Found (HTTP 404)")),
+            "listing transient": _pr_api(*PROSE, files=ng.GhTransient("502")),
+            "listing not a list": _pr_api(*PROSE, files=[{"files": []}]),
+            "entry not an object": _pr_api(entries=["misc/a.md"]),
+            "entry without filename": _pr_api(entries=[{"status": "added"}]),
+            "empty": _pr_api(),
+            "PR unreadable": _pr_api(*PROSE, pr=None),
+            "PR head moved": _pr_api(*PROSE, pr={"head": {"sha": OTHER}, "changed_files": len(PROSE)}),
+            "PR counts more files": _pr_api(*PROSE, pr={"head": {"sha": SHA}, "changed_files": len(PROSE) + 1}),
+            "PR count missing": _pr_api(*PROSE, pr={"head": {"sha": SHA}}),
+        }
+        for name, api in cases.items():
+            with self.subTest(name):
+                self._judged_normally(_pr_verdict(api))
+
+    def test_pr_without_pr_ref_judged_normally(self) -> None:
+        for ref in ("", "refs/pull/7/head", "refs/pull/0/merge", "refs/heads/main"):
+            with self.subTest(ref):
+                self._judged_normally(_verdict(_pr_api(*PROSE), GITHUB_REF=ref))
+
+    def test_prose_only_merge_group_passes(self) -> None:
+        self.assertEqual(_group_verdict(_group_api(*PROSE)), [])
+
+    def test_merge_group_with_code_entry_ahead_judged_normally(self) -> None:
+        # The compare against main holds every entry queued ahead; one code entry makes it non-PROSE.
+        self._judged_normally(_group_verdict(_group_api(*PROSE, "src/compiler/types/src/constrain.rs")))
+
+    def test_merge_group_at_cap_judged_normally(self) -> None:
+        at_cap = [f"misc/n{i}.md" for i in range(ng.MAX_CHANGE_FILES)]
+        self._judged_normally(_group_verdict(_group_api(*at_cap)))
+        self.assertEqual(_group_verdict(_group_api(*at_cap[:-1])), [])
+
+    def test_unreadable_merge_group_judged_normally(self) -> None:
+        cases: dict[str, FakeApi] = {
+            "compare refused": _group_api(group_compare=ng.NightlyError("gh: Not Found (HTTP 404)")),
+            "compare not an object": _group_api(group_compare=[]),
+            "compare without files": _group_api(group_compare={"status": "ahead"}),
+            "empty files": _group_api(),
+        }
+        for name, api in cases.items():
+            with self.subTest(name):
+                self._judged_normally(_group_verdict(api))
+        for head in ("", "zz", "A" * 40):
+            with self.subTest(head=head):
+                self._judged_normally(_group_verdict(_group_api(*PROSE), head=head))
+
+    def test_other_events_never_read_a_file_list(self) -> None:
+        for event in ("push", "workflow_dispatch", "schedule"):
+            with self.subTest(event):
+                env = {"EVENT_NAME": event, "GITHUB_REF": PR_REF, "HEAD_SHA": SHA, "GITHUB_SHA": GROUP_HEAD}
+                self.assertIsNone(ng.prose_change(env, REPO))
+
+
 STEP = {
     "name": "verdict",
     "env": dict(ng.EXPECTED_ENV),
@@ -700,7 +842,17 @@ WORKFLOW = {
         "nightly-green": {
             "name": "nightly-green",
             "runs-on": "ubuntu-latest",
-            "steps": [{"uses": "actions/checkout@v7"}, STEP],
+            "steps": [
+                {
+                    "uses": "actions/checkout@v7",
+                    "with": {
+                        "persist-credentials": False,
+                        "sparse-checkout": "\n".join(ng.SPARSE_CHECKOUT) + "\n",
+                        "sparse-checkout-cone-mode": False,
+                    },
+                },
+                STEP,
+            ],
         }
     }
 }
@@ -754,6 +906,55 @@ class WiringTest(unittest.TestCase):
         wf = copy.deepcopy(WORKFLOW)
         del _job(wf)["steps"][1]["env"]["REPO"]
         self.assertTrue(_wiring(wf, MANIFEST))
+
+    def test_sparse_checkout_drift_refused(self) -> None:
+        listed = list(ng.SPARSE_CHECKOUT)
+        for sparse in (
+            ng.SELF_PATH,
+            "\n".join(listed[:-1]),
+            "\n".join([*listed, ".github/ci/strict_yaml.py"]),
+            "\n".join(reversed(listed)),
+            ".github/ci",
+            None,
+        ):
+            with self.subTest(sparse):
+                wf = copy.deepcopy(WORKFLOW)
+                _job(wf)["steps"][0]["with"]["sparse-checkout"] = sparse
+                self.assertTrue(_wiring(wf, MANIFEST))
+        for key, val in (("sparse-checkout-cone-mode", True), ("persist-credentials", True)):
+            with self.subTest(key):
+                wf = copy.deepcopy(WORKFLOW)
+                _job(wf)["steps"][0]["with"][key] = val
+                self.assertTrue(_wiring(wf, MANIFEST))
+        wf = copy.deepcopy(WORKFLOW)
+        _job(wf)["steps"].insert(0, copy.deepcopy(_job(wf)["steps"][0]))
+        self.assertTrue(_wiring(wf, MANIFEST))
+
+    def test_sparse_checkout_is_the_import_closure(self) -> None:
+        closure, errors = ng.import_closure(ng.REPO_ROOT)
+        self.assertEqual(errors, [])
+        self.assertEqual(closure, set(ng.SPARSE_CHECKOUT))
+        self.assertIn(f"{ng.CI_DIR}/shell_lex.py", closure)
+
+    def test_lint_refuses_a_pin_off_the_import_closure(self) -> None:
+        # The workflow check is neutralised so only the closure comparison can refuse.
+        shorter = ng.SPARSE_CHECKOUT[:-1]
+        err = io.StringIO()
+        with _patched(SPARSE_CHECKOUT=shorter, checkout_errors=lambda steps: []), contextlib.redirect_stderr(err):
+            self.assertEqual(ng.lint(), 1)
+        self.assertIn("import closure", err.getvalue())
+
+    def test_import_closure_follows_a_new_local_import(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            ci = os.path.join(root, *ng.CI_DIR.split("/"))
+            os.makedirs(ci)
+            files = {"nightly_green.py": "import os\nimport a\n", "a.py": "from b import x\n", "b.py": "def f():\n    import c\n", "c.py": ""}
+            for name, text in files.items():
+                with open(os.path.join(ci, name), "w", encoding="utf-8") as fh:
+                    fh.write(text)
+            closure, errors = ng.import_closure(root)
+        self.assertEqual(errors, [])
+        self.assertEqual(closure, {f"{ng.CI_DIR}/{n}" for n in ("nightly_green.py", "a.py", "b.py")})
 
     def test_renamed_context_refused(self) -> None:
         wf = copy.deepcopy(WORKFLOW)
