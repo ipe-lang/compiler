@@ -30,6 +30,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -2718,7 +2719,10 @@ class TestToolOrderingAndClosedShells(unittest.TestCase):
             self.assertIs(vm.tool_role(verdict, argv), vm.ToolRole.VERDICT, verdict)
         self.assertTrue(vm.maintainer_tool("check_required_set.py", ("--render-put", "/tmp/rs.json")))
         self.assertFalse(vm.maintainer_tool("check_required_set.py", ("--fetch",)))
+        self.assertTrue(vm.maintainer_tool("generate_wiring.py", ("--write",)))
+        self.assertIs(vm.tool_role("generate_wiring.py", ("--check",)), vm.ToolRole.VERDICT)
         for name, argv in (("verify-manifest.py", ("--help",)), ("check_required_set.py", ("--write",)),
+                           ("generate_wiring.py", ("--write",)),
                            ("strict_yaml.py", ()), ("new.py", ())):
             self.assertIsNone(vm.tool_role(name, argv), (name, argv))
         for name, argv in vm.MAINTAINER_TOOLS:
@@ -3012,28 +3016,6 @@ class TestSsotOutputTools(unittest.TestCase):
                 self.put("required-set.json", content)
                 self.assertFailsClosed("check_required_set.py")
 
-
-    def test_check_required_set_writes_the_derived_pairs(self) -> None:
-        self.put(
-            "check-manifest.yml",
-            b"checks:\n- context: b\n  disposition: gate\n- context: x\n  disposition: informational\n"
-            b"- context: a\n  disposition: gate-external\n  integration_id: 7\n",
-        )
-        self.put("required-set.json", None)
-        self.assertEqual(self.run_tool("check_required_set.py", "--write")[0], 0)
-        with open(os.path.join(self.dir, "required-set.json"), encoding="utf-8") as f:
-            self.assertEqual(
-                json.load(f), [{"context": "a", "integration_id": 7}, {"context": "b", "integration_id": 15368}]
-            )
-        self.assertEqual(self.run_tool("check_required_set.py")[0], 0)
-
-    def test_check_required_set_write_refuses_an_unnamed_external_app(self) -> None:
-        for app in (b"", b"  integration_id: 0\n", b"  integration_id: '7'\n", b"  integration_id: true\n"):
-            with self.subTest(app=app):
-                self.put("check-manifest.yml", b"checks:\n- context: x\n  disposition: gate-external\n" + app)
-                self.put("required-set.json", None)
-                self.assertFailsClosed("check_required_set.py", "--write")
-                self.assertFalse(os.path.exists(os.path.join(self.dir, "required-set.json")))
 
     def test_check_required_set_matches_a_live_ruleset(self) -> None:
         self.put("check-manifest.yml", b"checks:\n- context: a\n  disposition: gate\n")
@@ -9426,6 +9408,20 @@ class TestAggregatesBound(_ManifestFixture):
                 ci = _MR_CI.replace("if: always()\n    ", guard)
                 self.assertKind("AGGREGATOR_NOT_ALWAYS", ci=ci)
 
+    def test_aggregator_job_is_the_entry_job_else_the_context(self) -> None:
+        ci = _MR_CI.replace("  verdict:\n", "  verdict-job:\n    name: verdict\n")
+        errors = self.assertKind("AGGREGATOR_JOB_MISMATCH", ci=ci)
+        self.assertTrue(any("is aggregated by job 'verdict-job'" in e for e in errors), errors)
+        self.assertEqual(self.errors(ci=ci, entries=self.with_entry("verdict", job="verdict-job")), [])
+        self.assertKind("AGGREGATOR_JOB_MISMATCH", entries=self.with_entry("verdict", job="other-job"))
+
+    def test_malformed_entry_job_refused(self) -> None:
+        for bad in ("", 3, "verdict", ["verdict-job"]):
+            with self.subTest(job=bad):
+                self.assertKind("ENTRY_MALFORMED", entries=self.with_entry("verdict", job=bad))
+        entries = [*_mr_entries(), {"context": "x", "disposition": "gate", "producer": "ci.yml", "job": "a"}]
+        self.assertKind("ENTRY_MALFORMED", entries=entries)
+
 
 _CS_MATRIX = """\
   build-m:
@@ -10019,7 +10015,8 @@ class TestToolInvocationsClosed(unittest.TestCase):
     def test_refusals(self) -> None:
         for run, kind in (
             ("python3 .github/ci/verify-manifest.py --help", "TOOL_ARGV_UNLISTED"),
-            ("python3 .github/ci/check_required_set.py --write", "MAINTAINER_TOOL_IN_WORKFLOW"),
+            ("python3 .github/ci/generate_wiring.py --write", "MAINTAINER_TOOL_IN_WORKFLOW"),
+            ("python3 .github/ci/check_required_set.py --write", "TOOL_ARGV_UNLISTED"),
             ("python3 .github/ci/check_required_set.py --render-put rs.json", "MAINTAINER_TOOL_IN_WORKFLOW"),
             ("python3 .github/ci/action_metadata.py --write", "MAINTAINER_TOOL_IN_WORKFLOW"),
             ("python3 .github/ci/strict_yaml.py", "TOOL_UNLISTED"),
@@ -10142,9 +10139,71 @@ class TestBrowserE2eRunScriptParity(unittest.TestCase):
         self.assertEqual(served_apps, built)
 
 
+class TestGeneratedWiring(unittest.TestCase):
+    """Check 34: the generated CI wiring equals its generated text, and each
+    generated job loads as exactly its generated mapping, so a key written
+    below an end marker (which YAML joins to the job above it) is refused."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = tmp.name
+        shutil.copytree(os.path.join(verify_manifest.REPO_ROOT, "workflows"), os.path.join(self.root, "workflows"))
+        os.makedirs(os.path.join(self.root, "ci"))
+        for name in ("check-manifest.yml", "deterministic-checks.json", "test-claims.yml", "required-set.json"):
+            shutil.copyfile(os.path.join(verify_manifest.REPO_ROOT, "ci", name), os.path.join(self.root, "ci", name))
+
+    def errors(self) -> list[str]:
+        errors: list[str] = []
+        verify_manifest.check_generated_wiring(_load(self.root, []), errors)
+        return errors
+
+    def edit(self, old: str, new: str) -> None:
+        path = os.path.join(self.root, "workflows", "ci.yml")
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        self.assertEqual(text.count(old), 1, old)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text.replace(old, new))
+
+    def test_live_tree_is_clean(self) -> None:
+        errors: list[str] = []
+        verify_manifest.check_generated_wiring(_load(verify_manifest.REPO_ROOT, []), errors)
+        self.assertEqual(errors, [])
+
+    def test_scratch_copy_is_clean(self) -> None:
+        self.assertEqual(self.errors(), [])
+
+    def test_region_drift_refused(self) -> None:
+        self.edit("    needs: [changes, test-prep, e2e, seal-slice-cover]\n", "    needs: [changes, test-prep, e2e]\n")
+        self.assertEqual(self.errors(), [
+            "check 34: .github/workflows/ci.yml: region 'verdict seal-slice' differs from its generated text; "
+            "regenerate it: python3 .github/ci/generate_wiring.py --write",
+        ])
+
+    def test_key_below_an_end_marker_refused(self) -> None:
+        for end, job in (("  # <<< generated: verdict seal-slice\n", "seal-slice"),
+                         ("  # <<< generated: test-watchers\n", None)):
+            with self.subTest(end=end):
+                self.setUp()
+                self.edit(end, end + "    continue-on-error: true\n")
+                errors = self.errors()
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn("does not load as its generated text (a key outside the markers joins it)", errors[0])
+                if job is not None:
+                    self.assertIn(f"job {job!r}", errors[0])
+
+    def test_generator_refusal_is_reported(self) -> None:
+        self.edit("  # <<< generated: test-watchers\n", "")
+        errors = self.errors()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertTrue(errors[0].startswith("check 34: generate_wiring: ") and errors[0].endswith("; refused"), errors)
+
+
 class TestMergeGroupTestWatchers(unittest.TestCase):
     """The merge-group fail-fast watchers are exactly the jobs generated from
-    `deterministic-checks.json`'s `test_watchers`, each in its pinned shape;
+    `deterministic-checks.json`'s `test_watchers`, each equal to
+    `generate_wiring.watcher_job` as loaded;
     every reshaping that could cancel a run on anything but a proven test red
     of its own producer, or outside the merge queue, is refused."""
 
@@ -10245,11 +10304,11 @@ class TestMergeGroupTestWatchers(unittest.TestCase):
     def test_extra_permission_refused(self) -> None:
         ci = self.mutate("      contents: read\n", "      contents: read\n      pull-requests: write\n")
         errors = self.run_checks(ci, self.ssot, also=True)
-        self.assertRefused(errors, "`permissions:` must be exactly", "[WRITE_GRANT_UNLISTED]")
+        self.assertRefused(errors, "is not its generated job (it differs at `permissions:`", "[WRITE_GRANT_UNLISTED]")
 
     def test_extra_job_key_refused(self) -> None:
         ci = self.mutate("    runs-on: ubuntu-latest\n", "    runs-on: ubuntu-latest\n    continue-on-error: true\n")
-        self.assertRefused(self.run_checks(ci, self.ssot), "carries keys")
+        self.assertRefused(self.run_checks(ci, self.ssot), "is not its generated job (it differs at extra `continue-on-error:`")
 
     def test_not_merge_group_only_refused(self) -> None:
         for cond in ("failure()", "failure() && needs.changes.outputs.tests == 'true'", "always() && needs.changes.outputs.merge_group == 'true'"):
@@ -10257,14 +10316,14 @@ class TestMergeGroupTestWatchers(unittest.TestCase):
                 ci = self.mutate(f"    if: {verify_manifest.TEST_WATCHER_IF}\n", f"    if: {cond}\n")
                 errors = self.run_checks(ci, self.ssot, also=True)
                 self.assertRefused(
-                    errors, "`if:` must be exactly",
+                    errors, "is not its generated job (it differs at `if:`",
                     f"job {self.WATCHER!r} holds a write scope in a merge_group workflow",
                 )
 
     def test_if_without_failure_refused(self) -> None:
         ci = self.mutate(f"    if: {verify_manifest.TEST_WATCHER_IF}\n", "    if: needs.changes.outputs.merge_group == 'true'\n")
         errors = self.run_checks(ci, self.ssot, also=True)
-        self.assertRefused(errors, "`if:` must be exactly", "routes by event outside the phase markers")
+        self.assertRefused(errors, "is not its generated job (it differs at `if:`", "routes by event outside the phase markers")
 
     def test_merge_group_marker_read_outside_a_watcher_refused(self) -> None:
         ci = self.ci.replace(f"\n  {self.WATCHER}:\n", "\n  watch-e2e:\n", 1)
@@ -10281,32 +10340,33 @@ class TestMergeGroupTestWatchers(unittest.TestCase):
 
     def test_needs_drift_refused(self) -> None:
         ci = self.mutate("    needs: [changes, e2e]\n", "    needs: [changes, e2e, test-run]\n")
-        self.assertRefused(self.run_checks(ci, self.ssot), "`needs:` must be exactly")
+        self.assertRefused(self.run_checks(ci, self.ssot), "is not its generated job (it differs at `needs:`")
 
     def test_cancel_on_an_unproven_red_refused(self) -> None:
-        gate = f"        if: {verify_manifest.TEST_WATCHER_CANCEL_IF}\n"
-        for old, new in (
-            (gate, ""),
-            (gate, "        if: steps.proof.outputs.cancel != 'false'\n"),
-            (gate, "        if: always()\n"),
-            ("--proven-test-red\n", "--decide\n"),
-            ("        id: proof\n", "        id: proof\n        continue-on-error: true\n"),
-            ("          PRODUCER: 'e2e'\n", "          PRODUCER: 'test-run'\n"),
+        gate = "        if: steps.proof.outputs.cancel == 'true'\n"
+        for old, new, step in (
+            (gate, "", 3),
+            (gate, "        if: steps.proof.outputs.cancel != 'false'\n", 3),
+            (gate, "        if: always()\n", 3),
+            ("--proven-test-red\n", "--decide\n", 2),
+            ("        id: proof\n", "        id: proof\n        continue-on-error: true\n", 2),
+            ("          PRODUCER: 'e2e'\n", "          PRODUCER: 'test-run'\n", 2),
         ):
             with self.subTest(old=old, new=new):
-                self.assertRefused(self.run_checks(self.mutate(old, new), self.ssot), "must be exactly the")
+                self.assertRefused(self.run_checks(self.mutate(old, new), self.ssot), f"is not its generated job (it differs at step {step})")
 
     def test_extra_step_refused(self) -> None:
         ci = self.mutate("    steps:\n", "    steps:\n      - run: gh run cancel \"$GITHUB_RUN_ID\"\n")
-        self.assertRefused(self.run_checks(ci, self.ssot), "exactly three steps")
+        self.assertRefused(self.run_checks(ci, self.ssot), "is not its generated job (it differs at `steps:`")
 
     def test_unpinned_checkout_refused(self) -> None:
         for old, new in (
             ("            .github/ci/rerun_policy.py\n", "            .github/ci/\n"),
             ("persist-credentials: false", "persist-credentials: true"),
+            ("actions/checkout@", "actions/checkout@v4 # "),
         ):
             with self.subTest(new=new):
-                self.assertRefused(self.run_checks(self.mutate(old, new), self.ssot), "step 1 must be the pinned sparse checkout")
+                self.assertRefused(self.run_checks(self.mutate(old, new), self.ssot), "is not its generated job (it differs at step 1)")
 
     def test_leg_rule_must_pick_only_the_producer(self) -> None:
         ci = self.ci + "  impostor:\n    name: e2e (impostor)\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo\n"

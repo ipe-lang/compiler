@@ -9,16 +9,18 @@
     "(its `name:`, or its job id when unset); step = that job's check step",
     "`name:` in ci.yml, byte-exact. The check step must be network-free: same",
     "input, same result, every attempt.",
-    "Consumer: ci.yml `cancel-on-cheap-red` (its `needs:` is exactly these jobs;",
-    "it cancels only on a matched pair). ci/verify-manifest.py validates shape,",
-    "the needs: set, and every step name against ci.yml.",
+    "Consumer: ci.yml `cancel-on-cheap-red` (its `needs:` is these jobs, in",
+    "order, written by ci/generate_wiring.py; it cancels only on a matched",
+    "pair). ci/verify-manifest.py validates shape and every step name against",
+    "ci.yml.",
     "test_watchers = the heavy tests-phase producers (ci.yml job ids) a",
     "merge-group fail-fast watcher follows: one `cancel-on-test-red-<id>` job",
     "per producer, which cancels a merge-group run only when",
     "`rerun_policy.py --proven-test-red` proves a failed leg of that producer",
     "is a test that ran and failed with no infrastructure signature.",
-    "ci/verify-manifest.py generates each watcher's exact job from this list",
-    "and refuses any watcher job that differs or is not listed."
+    "ci/generate_wiring.py --write writes each watcher's exact job from this",
+    "list; ci/verify-manifest.py refuses any watcher job that differs from it",
+    "or is not listed."
   ],
   "test_watchers": [
     "windows-test",
@@ -32,11 +34,11 @@
     "release-targets-run"
   ],
   "checks": [
-    {"context": "artifact-guard", "step": "Reject committed build artifacts"},
-    {"context": "manifest-lock-consistency", "step": "Check Cargo.lock agrees with Cargo.toml versions"},
     {"context": "fmt", "step": "Check formatting"},
     {"context": "clippy", "step": "Run clippy"},
     {"context": "quick-check", "step": "Check the workspace compiles"},
+    {"context": "artifact-guard", "step": "Reject committed build artifacts"},
+    {"context": "manifest-lock-consistency", "step": "Check Cargo.lock agrees with Cargo.toml versions"},
     {"context": "diagnostic-tone", "step": "Lint diagnostic tone"},
     {"context": "stdlib-docs-drift", "step": "Fail if generated docs differ from committed files"},
     {"context": "env-docs-drift", "step": "Fail if generated docs differ from committed files"},

@@ -3,8 +3,9 @@
 The status checks `main` requires are **derived from** `ci/check-manifest.yml`:
 one `{context, integration_id}` pair per `gate` and `gate-external` entry,
 sorted by context. `ci/check_required_set.py` is the one derivation;
-`ci/required-set.json` is its committed output, in the exact shape of a
-ruleset's `required_status_checks` parameter.
+`ci/required-set.json` is its committed output, written by
+`ci/generate_wiring.py --write`, in the exact shape of a ruleset's
+`required_status_checks` parameter.
 
 `integration_id` pins which GitHub App may satisfy a required check. A `gate`
 is posted by a workflow, so it carries the GitHub Actions app id
@@ -20,6 +21,7 @@ the pair, not the name, is what every comparison below checks.
 |----------|----------|------|
 | `verify-manifest.py` check 4 | manifest ⇄ `required-set.json` | `artifact-guard`, the local gate |
 | `check_required_set.py` | manifest ⇄ `required-set.json` | `artifact-guard` |
+| `generate_wiring.py --check` | manifest ⇄ `required-set.json`, byte for byte | `artifact-guard`, the local gate |
 | `check_required_set.py --fetch` | manifest ⇄ the live ruleset | `ruleset-drift` job in `ci.yml` |
 | `check_required_set.py --fetch-admin` | manifest ⇄ the live ruleset, `bypass_actors` included | `ruleset-admin-read` job in `ruleset-admin-read.yml`, nightly |
 
@@ -153,7 +155,7 @@ it sets the required pairs to `required-set.json`. Until the `PUT`,
 ## Changing the required set
 
 1. Change the entry's disposition in `ci/check-manifest.yml`.
-2. `python3 .github/ci/check_required_set.py --write` and commit the result
+2. `python3 .github/ci/generate_wiring.py --write` and commit the result
    with the manifest change.
 3. The repository owner applies the set to the live ruleset. Editing a
    ruleset is a security-relevant change, so no workflow token does it:
@@ -173,8 +175,8 @@ it sets the required pairs to `required-set.json`. Until the `PUT`,
    `required-set.json` that differs from the manifest, printing nothing; it
    prints the body only once that body, re-parsed, requires exactly
    `required-set.json`. Review `/tmp/rs-new.json` before the `PUT`: it
-   rewrites the whole ruleset. No workflow runs `--render-put` or `--write`
-   (`MAINTAINER_TOOLS` in `verify-manifest.py`).
+   rewrites the whole ruleset. No workflow runs `--render-put` or
+   `generate_wiring.py --write` (`MAINTAINER_TOOLS` in `verify-manifest.py`).
 
 ## Break glass: a red nightly that only a merge can fix
 
