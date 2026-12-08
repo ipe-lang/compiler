@@ -1,48 +1,34 @@
 //! The route grammar the runtime enforces at startup, applied to literal paths
 //! at `ipe` time.
 //!
-//! `Web.route` patterns are parsed by the runtime's `RoutePattern::parse` and
-//! `Server.*` paths by its `ServerPattern::parse`; a malformed literal would pass
-//! `ipe` and then refuse to start. The compiler cannot depend on the runtime,
-//! so this module restates the same grammar, and `agreement_tests` drives one
-//! case table through both sides and asserts identical verdicts.
+//! A literal `Web.route` pattern is judged by the runtime's own
+//! `RoutePattern::parse_located` and a literal `Server.*` path by its own
+//! `ServerPattern::parse_located`, the parsers the runtime runs on the same
+//! text at startup, so a literal `ipe` accepts is one the runtime accepts. This
+//! module holds no grammar: it maps each runtime refusal, with the segment it
+//! names, onto the IPE-L0156 `RoutePatternDefect`.
 //!
-//! - A parameter name is `[A-Za-z_][A-Za-z0-9_]*`, distinct within one path.
-//! - A `Web.route` pattern is split on raw `/` after trimming surrounding `/`,
-//!   and each segment follows one grammar: a segment led by `*` (a catch-all)
-//!   is refused, a segment led by `:` is a parameter, and any other segment
-//!   holds no `:` or `*` and must strictly percent-decode (`%` + two hex
-//!   digits, UTF-8 result, `+` literal).
-//! - A `Server.*` path starts with `/` and is split and its segments read like
-//!   a `Web.route` pattern's. It holds at most `MAX_SERVER_PARAMS` parameters,
-//!   and its router spelling (each literal re-escaped by the runtime's one
-//!   segment alphabet, each parameter measured by the runtime's own
-//!   `router_param_len`) is within the length ceiling.
-//! - A `Server.api` spec's method, when it names one, is a method the
-//!   runtime's own `EndpointMethod::parse` admits.
+//! - A `Server.api` spec is split by the runtime's `api_spec_split`, and its
+//!   method, when it names one, must be one the runtime's
+//!   `EndpointMethod::parse` admits.
 //! - A `Server.static` or `Server.mountApp` prefix is a string literal parsed
-//!   by the runtime's own `MountBase::parse`, and no two mounts of one literal
+//!   by the runtime's `MountBase::parse`, and no two mounts of one literal
 //!   `Server.listen` list share a prefix.
 
 use std::collections::HashSet;
 
 use ipe_diagnostics::terminal::is_display_hazard;
 use ipe_diagnostics::{
-    DResult, Diagnostic, LowerError, MountPrefixFault, RoutePatternDefect, Span,
+    DResult, Diagnostic, LowerError, MountPrefixFault, QuotedByte, RoutePatternDefect, Span,
 };
 use ipe_ir::{Callee, Expr, KernelFn};
 
 use crate::kernel_walk::KernelSite;
 use ipe_runtime_rust::encoding::{
-    EndpointMethod, MAX_MOUNT_BASE_LEN, MountBase, MountBaseRefusal, router_param_len,
+    DecodeRefusal, EncodeRefusal, EndpointMethod, MAX_MOUNT_BASE_LEN, MountBase, MountBaseRefusal,
+    ParamNameRefusal, PatternSeg, RoutePattern, RouteSegmentRefusal, SegmentSpan, ServerPattern,
+    ServerPatternRefusal, api_spec_split,
 };
-
-/// The runtime's `MAX_URL_COMPONENT_LEN`: the longest pattern it parses.
-pub const MAX_PATH_LEN: usize = 32 * 1024 * 1024;
-
-/// The runtime's `MAX_SERVER_PARAMS`: the most parameters a `Server.*` path
-/// holds.
-pub const MAX_SERVER_PARAMS: usize = 25;
 
 /// How many characters of an offending name or segment a diagnostic quotes.
 const EXCERPT_CHARS: usize = 64;
@@ -65,101 +51,61 @@ pub fn excerpt(raw: &str) -> Box<str> {
     out.into_boxed_str()
 }
 
-/// The parameter names one path has admitted so far.
-#[derive(Default)]
-struct Names<'a>(HashSet<&'a str>);
-
-impl<'a> Names<'a> {
-    /// Admit `raw` (the text after the sigil) as a new identifier name.
-    fn admit(&mut self, raw: &'a str) -> Result<(), RoutePatternDefect> {
-        let bytes = raw.as_bytes();
-        let Some(&first) = bytes.first() else {
-            return Err(RoutePatternDefect::ParamEmpty);
-        };
-        let bad = if first.is_ascii_alphabetic() || first == b'_' {
-            bytes
-                .iter()
-                .position(|&b| !(b.is_ascii_alphanumeric() || b == b'_'))
-        } else {
-            Some(0)
-        };
-        if let Some(at) = bad {
-            return Err(RoutePatternDefect::ParamNotIdentifier {
-                name: excerpt(raw),
-                at,
-            });
+/// The defect a runtime segment refusal names, quoting the refused segment
+/// of `pattern` that `segment` locates (the whole pattern when none is
+/// located).
+fn segment_defect(
+    pattern: &str,
+    segment: Option<SegmentSpan>,
+    refusal: RouteSegmentRefusal,
+) -> RoutePatternDefect {
+    let text = segment
+        .and_then(|span| span.text(pattern))
+        .unwrap_or(pattern);
+    match refusal {
+        RouteSegmentRefusal::Decode(DecodeRefusal::MalformedEscape { at }) => {
+            RoutePatternDefect::MalformedEscape {
+                segment: excerpt(text),
+                at: QuotedByte::new(at.get()),
+            }
         }
-        if self.0.insert(raw) {
-            Ok(())
-        } else {
-            Err(RoutePatternDefect::ParamDuplicate { name: excerpt(raw) })
+        RouteSegmentRefusal::Decode(DecodeRefusal::InvalidUtf8 { at }) => {
+            RoutePatternDefect::InvalidUtf8 {
+                segment: excerpt(text),
+                at: QuotedByte::new(at.get()),
+            }
         }
+        RouteSegmentRefusal::Decode(DecodeRefusal::TooLong { cap }) => {
+            RoutePatternDefect::TooLong { cap: cap.get() }
+        }
+        RouteSegmentRefusal::ParamName(ParamNameRefusal::Empty) => RoutePatternDefect::ParamEmpty,
+        RouteSegmentRefusal::ParamName(ParamNameRefusal::NotIdentifier { at }) => {
+            RoutePatternDefect::ParamNotIdentifier {
+                name: excerpt(text.strip_prefix(':').unwrap_or(text)),
+                at: QuotedByte::new(at.get()),
+            }
+        }
+        RouteSegmentRefusal::ParamName(ParamNameRefusal::Duplicate { name }) => {
+            RoutePatternDefect::ParamDuplicate {
+                name: excerpt(name.as_str()),
+            }
+        }
+        RouteSegmentRefusal::CatchAll => RoutePatternDefect::CatchAll {
+            segment: excerpt(text),
+        },
+        RouteSegmentRefusal::MidSegmentSigil { at } => RoutePatternDefect::MidSegmentSigil {
+            segment: excerpt(text),
+            at: QuotedByte::new(at.get()),
+        },
     }
 }
 
-/// The value of one ASCII hex digit, or `None` for any other byte.
-const fn hex_value(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-/// Strictly percent-decode one literal path segment (`+` stays literal).
-fn literal_segment(raw: &str) -> Result<String, RoutePatternDefect> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while let Some(&c) = bytes.get(i) {
-        if c == b'%' {
-            let hi = bytes.get(i + 1).copied().and_then(hex_value);
-            let lo = bytes.get(i + 2).copied().and_then(hex_value);
-            let (Some(hi), Some(lo)) = (hi, lo) else {
-                return Err(RoutePatternDefect::MalformedEscape {
-                    segment: excerpt(raw),
-                    at: i,
-                });
-            };
-            out.push((hi << 4) | lo);
-            i += 3;
-        } else {
-            out.push(c);
-            i += 1;
-        }
-    }
-    match String::from_utf8(out) {
-        Ok(decoded) => Ok(decoded),
-        Err(e) => Err(RoutePatternDefect::InvalidUtf8 {
-            segment: excerpt(raw),
-            at: raw_offset_of(bytes, e.utf8_error().valid_up_to()),
-        }),
-    }
-}
-
-/// The raw offset that produced decoded byte number `decoded`. Called only
-/// after every escape was accepted, so each `%` starts three raw bytes.
-fn raw_offset_of(raw: &[u8], decoded: usize) -> usize {
-    let mut i = 0;
-    let mut produced = 0;
-    while let Some(&c) = raw.get(i) {
-        if produced == decoded {
-            break;
-        }
-        i += if c == b'%' { 3 } else { 1 };
-        produced += 1;
-    }
-    i
-}
-
-/// Check a literal `Web.route` pattern against the runtime's `RoutePattern`
-/// grammar.
+/// Check a literal `Web.route` pattern with the runtime's `RoutePattern`
+/// parser.
 ///
 /// # Errors
 ///
-/// The defect of the first malformed segment, or `TooLong` for a pattern over
-/// [`MAX_PATH_LEN`] bytes.
+/// The defect of the runtime's refusal.
 pub fn web_route_pattern(pattern: &str) -> Result<(), RoutePatternDefect> {
     web_route_segments(pattern).map(drop)
 }
@@ -173,161 +119,72 @@ pub enum SegmentShape {
     Literal(String),
 }
 
-/// Split a literal `Web.route` pattern into the segments the runtime matches.
-/// A root pattern (`/`, or empty) has no segments.
+/// Parse a literal `Web.route` pattern with the runtime's `RoutePattern`
+/// parser into the segments it matches. A root pattern (`/`, or empty) has no
+/// segments.
 ///
 /// # Errors
 ///
 /// As [`web_route_pattern`].
 pub fn web_route_segments(pattern: &str) -> Result<Vec<SegmentShape>, RoutePatternDefect> {
-    if pattern.len() > MAX_PATH_LEN {
-        return Err(RoutePatternDefect::TooLong { cap: MAX_PATH_LEN });
-    }
-    let trimmed = pattern.trim_matches('/');
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut names = Names::default();
-    trimmed
-        .split('/')
-        .map(|raw| route_segment(raw, &mut names))
-        .collect()
+    let parsed = RoutePattern::parse_located(pattern)
+        .map_err(|located| segment_defect(pattern, located.segment, located.refusal))?;
+    Ok(parsed
+        .segments()
+        .iter()
+        .map(|seg| match seg {
+            PatternSeg::Param(_) => SegmentShape::Param,
+            PatternSeg::Literal(text) => SegmentShape::Literal(text.clone()),
+        })
+        .collect())
 }
 
-/// Read one raw segment of a route pattern or path, the grammar the
-/// runtime's route segment parser applies to both.
+/// Check a literal `Server.*` route path with the runtime's `ServerPattern`
+/// parser.
 ///
 /// # Errors
 ///
-/// `CatchAll` for a segment led by `*`, the name defect of a segment led by
-/// `:`, `MidSegmentSigil` for a `:` or `*` later in a literal, then the
-/// literal's decode defect.
-fn route_segment<'a>(
-    raw: &'a str,
-    names: &mut Names<'a>,
-) -> Result<SegmentShape, RoutePatternDefect> {
-    if raw.starts_with('*') {
-        return Err(RoutePatternDefect::CatchAll {
-            segment: excerpt(raw),
-        });
-    }
-    if let Some(name) = raw.strip_prefix(':') {
-        return names.admit(name).map(|()| SegmentShape::Param);
-    }
-    if let Some(at) = raw.find([':', '*']) {
-        return Err(RoutePatternDefect::MidSegmentSigil {
-            segment: excerpt(raw),
-            at,
-        });
-    }
-    literal_segment(raw).map(SegmentShape::Literal)
-}
-
-/// Check a literal `Server.*` route path against the runtime's
-/// `ServerPattern` grammar.
-///
-/// # Errors
-///
-/// `TooLong` for a path over [`MAX_PATH_LEN`] bytes, `NotAbsolute` for one
-/// without a leading `/`, then the defect of the first malformed segment, then
-/// `TooManyParams` past [`MAX_SERVER_PARAMS`] parameters, then `TooLong` when
-/// the router spelling (each parameter measured by the runtime's
-/// `router_param_len`) would pass the ceiling.
+/// The defect of the runtime's refusal.
 pub fn server_route_path(path: &str) -> Result<(), RoutePatternDefect> {
-    if path.len() > MAX_PATH_LEN {
-        return Err(RoutePatternDefect::TooLong { cap: MAX_PATH_LEN });
-    }
-    if !path.starts_with('/') {
-        return Err(RoutePatternDefect::NotAbsolute);
-    }
-    let trimmed = path.trim_matches('/');
-    if trimmed.is_empty() {
-        return Ok(());
-    }
-    let mut names = Names::default();
-    let mut spelled: usize = 0;
-    let mut params: usize = 0;
-    for raw in trimmed.split('/') {
-        let seg_len = match route_segment(raw, &mut names)? {
-            SegmentShape::Param => {
-                let spelled_param = router_param_len(params);
-                params = params.saturating_add(1);
-                spelled_param
+    ServerPattern::parse_located(path)
+        .map(drop)
+        .map_err(|located| match located.refusal {
+            ServerPatternRefusal::NotAbsolute => RoutePatternDefect::NotAbsolute,
+            ServerPatternRefusal::Segment(refusal) => {
+                segment_defect(path, located.segment, refusal)
             }
-            SegmentShape::Literal(decoded) => canonical_len(&decoded),
-        };
-        spelled = spelled.saturating_add(1).saturating_add(seg_len);
-    }
-    if params > MAX_SERVER_PARAMS {
-        return Err(RoutePatternDefect::TooManyParams {
-            cap: MAX_SERVER_PARAMS,
-        });
-    }
-    if path.len() > 1 && path.ends_with('/') {
-        spelled = spelled.saturating_add(1);
-    }
-    if spelled > MAX_PATH_LEN {
-        return Err(RoutePatternDefect::TooLong { cap: MAX_PATH_LEN });
-    }
-    Ok(())
-}
-
-/// The length of the runtime's canonical spelling of one decoded segment:
-/// `.` and `..` spell as `%2E` and `%2E%2E`; an ASCII alphanumeric or one of
-/// `-` `_` `.` `~` stays one byte; every other byte is a three-byte escape.
-fn canonical_len(decoded: &str) -> usize {
-    match decoded {
-        "." => 3,
-        ".." => 6,
-        _ => decoded
-            .bytes()
-            .map(|b| {
-                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-                    1
-                } else {
-                    3
+            ServerPatternRefusal::TooManyParams { cap } => {
+                RoutePatternDefect::TooManyParams { cap }
+            }
+            ServerPatternRefusal::Render(EncodeRefusal::TooLong { cap }) => {
+                RoutePatternDefect::TooLong { cap: cap.get() }
+            }
+            ServerPatternRefusal::Render(EncodeRefusal::Empty | EncodeRefusal::Dot) => {
+                RoutePatternDefect::UnrenderableLiteral {
+                    segment: excerpt(path),
                 }
-            })
-            .sum(),
-    }
+            }
+        })
 }
 
-/// The path part of a literal `Server.api` spec (`"METHOD /path"`, or a bare
-/// path matching any verb), split exactly as the runtime's `server_api` does.
-#[must_use]
-pub fn server_api_path(spec: &str) -> &str {
-    match spec.split_once(' ') {
-        Some((method, path)) if !method.is_empty() => path.trim(),
-        _ => spec.trim(),
-    }
-}
-
-/// The method of a literal `Server.api` spec, split as [`server_api_path`]
-/// splits it; `None` for a spec that names no method (every method).
-#[must_use]
-pub fn server_api_method(spec: &str) -> Option<&str> {
-    match spec.split_once(' ') {
-        Some((method, _)) if !method.is_empty() => Some(method.trim()),
-        _ => None,
-    }
-}
-
-/// Check a literal `Server.api` spec: its method against the runtime's own
-/// method grammar, then its path as a `Server.*` route path.
+/// Check a literal `Server.api` spec, split by the runtime's
+/// `api_spec_split`: its method against the runtime's method grammar, then
+/// its path as a `Server.*` route path.
 ///
 /// # Errors
 ///
 /// `UnknownMethod` for a method the server does not serve, else the defect
 /// of [`server_route_path`].
 pub fn server_api_spec(spec: &str) -> Result<(), RoutePatternDefect> {
-    if let Some(method) = server_api_method(spec)
+    let (method, path) = api_spec_split(spec);
+    if let Some(method) = method
         && EndpointMethod::parse(method).is_none()
     {
         return Err(RoutePatternDefect::UnknownMethod {
             method: excerpt(method),
         });
     }
-    server_route_path(server_api_path(spec))
+    server_route_path(path)
 }
 
 /// Turn a grammar verdict for a literal path passed to `call` into the
@@ -504,10 +361,15 @@ fn literal_routes(expr: &Expr) -> DResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use ipe_runtime_rust::encoding::{MAX_SERVER_PARAMS, MAX_URL_COMPONENT_LEN};
+
     use super::{
-        MAX_PATH_LEN, MAX_SERVER_PARAMS, RoutePatternDefect, excerpt, server_api_path,
-        server_api_spec, server_route_path, web_route_pattern,
+        QuotedByte, RoutePatternDefect, SegmentShape, excerpt, server_api_spec, server_route_path,
+        web_route_pattern, web_route_segments,
     };
+
+    /// The runtime's longest pattern, in bytes.
+    const MAX_PATH_LEN: usize = MAX_URL_COMPONENT_LEN.get();
 
     /// Prove the refusal: a `Server.api` method the server does not serve is
     /// refused at compile time, as the server refuses it at listen.
@@ -515,9 +377,11 @@ mod tests {
     fn a_server_api_spec_with_an_unknown_method_is_refused() {
         for (spec, method) in [
             ("FETCH /x", "FETCH"),
+            ("MOUNT /x", "MOUNT"),
             ("po\u{17f}t /x", "po\u{17f}t"),
             ("G-ET /x", "G-ET"),
             ("TRACE  /a/:id", "TRACE"),
+            ("trace /x", "trace"),
             ("connect /x", "connect"),
         ] {
             assert_eq!(
@@ -541,79 +405,122 @@ mod tests {
         }
     }
 
+    /// A `Server.api` spec's path is held to the `Server.*` path grammar.
+    #[test]
+    fn a_server_api_spec_path_is_a_server_path() {
+        assert_eq!(
+            server_api_spec("GET /v1/:id/:id"),
+            Err(RoutePatternDefect::ParamDuplicate { name: "id".into() })
+        );
+        assert_eq!(
+            server_api_spec("POST api"),
+            Err(RoutePatternDefect::NotAbsolute)
+        );
+    }
+
     #[test]
     fn web_patterns_the_runtime_serves_are_accepted() {
         for ok in [
             "/",
             "",
+            "//",
             "/posts/:id/:slug",
             "/a+b",
             "/caf%C3%A9",
             "/_x/:_y1",
+            "/:_/:__",
             "//a//",
+            "/a//b",
+            "/%2E/..",
+            "/a+b~c.d_e-f",
+            "/a%3Ab",
+            "/%2Arest",
+            "/%3Aid",
+            "/e/%00",
+            ":lead",
         ] {
             assert_eq!(web_route_pattern(ok), Ok(()), "{ok:?}");
         }
     }
 
+    /// The segments a pattern matches are the runtime's parse, decoded.
     #[test]
-    fn web_pattern_non_identifier_name_is_refused_at_the_bad_byte() {
+    fn web_pattern_segments_are_the_runtime_reading() {
+        assert_eq!(web_route_segments("/"), Ok(Vec::new()));
         assert_eq!(
-            web_route_pattern("/:post-id"),
-            Err(RoutePatternDefect::ParamNotIdentifier {
-                name: "post-id".into(),
-                at: 4
-            })
-        );
-        assert_eq!(
-            web_route_pattern("/:1st"),
-            Err(RoutePatternDefect::ParamNotIdentifier {
-                name: "1st".into(),
-                at: 0
-            })
+            web_route_segments("/a/%41/:x/caf%C3%A9/%2F"),
+            Ok(vec![
+                SegmentShape::Literal("a".to_owned()),
+                SegmentShape::Literal("A".to_owned()),
+                SegmentShape::Param,
+                SegmentShape::Literal("café".to_owned()),
+                SegmentShape::Literal("/".to_owned()),
+            ])
         );
     }
 
+    /// Prove the refusals: each segment defect is reported with the offending
+    /// segment (or name) quoted and the offset of the bad byte within it, the
+    /// same for a `Web.route` pattern and a `Server.*` path.
     #[test]
-    fn web_pattern_repeated_name_is_refused() {
-        assert_eq!(
-            web_route_pattern("/:id/:id"),
-            Err(RoutePatternDefect::ParamDuplicate { name: "id".into() })
-        );
-    }
-
-    #[test]
-    fn web_pattern_empty_name_is_refused() {
-        assert_eq!(web_route_pattern("/:"), Err(RoutePatternDefect::ParamEmpty));
-        assert_eq!(
-            web_route_pattern("/a/:/b"),
-            Err(RoutePatternDefect::ParamEmpty)
-        );
-    }
-
-    #[test]
-    fn web_pattern_literal_must_strictly_decode() {
-        assert_eq!(
-            web_route_pattern("/a%zz"),
-            Err(RoutePatternDefect::MalformedEscape {
-                segment: "a%zz".into(),
-                at: 1
-            })
-        );
-        assert_eq!(
-            web_route_pattern("/x/%4"),
-            Err(RoutePatternDefect::MalformedEscape {
-                segment: "%4".into(),
-                at: 0
-            })
-        );
-        assert_eq!(
-            web_route_pattern("/ab%C0%AF"),
-            Err(RoutePatternDefect::InvalidUtf8 {
-                segment: "ab%C0%AF".into(),
-                at: 2
-            })
-        );
+    fn each_segment_defect_names_its_segment_and_byte() {
+        use RoutePatternDefect as D;
+        let not_ident = |name: &str, at| D::ParamNotIdentifier {
+            name: name.into(),
+            at: QuotedByte::new(at),
+        };
+        let escape = |segment: &str, at| D::MalformedEscape {
+            segment: segment.into(),
+            at: QuotedByte::new(at),
+        };
+        let utf8 = |segment: &str, at| D::InvalidUtf8 {
+            segment: segment.into(),
+            at: QuotedByte::new(at),
+        };
+        let sigil = |segment: &str, at| D::MidSegmentSigil {
+            segment: segment.into(),
+            at: QuotedByte::new(at),
+        };
+        let catch_all = |segment: &str| D::CatchAll {
+            segment: segment.into(),
+        };
+        for (pattern, defect) in [
+            ("/:", D::ParamEmpty),
+            ("/a/:/b", D::ParamEmpty),
+            ("/:post-id", not_ident("post-id", 4)),
+            ("/:1st", not_ident("1st", 0)),
+            ("/x/:a-b", not_ident("a-b", 1)),
+            ("/u/:\u{e9}a", not_ident("\u{e9}a", 0)),
+            ("/:a*b", not_ident("a*b", 1)),
+            ("/:id/:id", D::ParamDuplicate { name: "id".into() }),
+            ("/a%zz", escape("a%zz", 1)),
+            ("/x/%4", escape("%4", 0)),
+            ("/x/%", escape("%", 0)),
+            ("///a//%", escape("%", 0)),
+            ("/ok/x%4/", escape("x%4", 1)),
+            ("/plain/100%zz", escape("100%zz", 3)),
+            ("/ab%C0%AF", utf8("ab%C0%AF", 2)),
+            ("/%E2%82", utf8("%E2%82", 0)),
+            ("/ok/%ff/:n", utf8("%ff", 0)),
+            ("/f/*rest", catch_all("*rest")),
+            ("/f/*", catch_all("*")),
+            ("/*", catch_all("*")),
+            ("/:id/*id", catch_all("*id")),
+            ("/v-:id", sigil("v-:id", 2)),
+            ("/a:b/c", sigil("a:b", 1)),
+            ("/tail:", sigil("tail:", 4)),
+            ("/x/ab*", sigil("ab*", 2)),
+            ("/q/a*:b", sigil("a*:b", 1)),
+            ("/a%3A:b", sigil("a%3A:b", 4)),
+            ("/f/%2A*", sigil("%2A*", 3)),
+        ] {
+            assert_eq!(
+                web_route_pattern(pattern),
+                Err(defect.clone()),
+                "{pattern:?}"
+            );
+            assert_eq!(server_route_path(pattern), Err(defect), "{pattern:?}");
+        }
     }
 
     #[test]
@@ -629,61 +536,30 @@ mod tests {
 
     #[test]
     fn server_paths_the_runtime_serves_are_accepted() {
-        for ok in ["/", "//", "/u/:id/f/:name", "/caf%C3%A9", "/a/%3Ax", "/a/"] {
+        for ok in [
+            "/",
+            "//",
+            "/u/:id/f/:name",
+            "/caf%C3%A9",
+            "/a/%3Ax",
+            "/a/",
+            "/%2E/..",
+        ] {
             assert_eq!(server_route_path(ok), Ok(()), "{ok:?}");
         }
     }
 
-    /// Prove the refusals: a catch-all, a mid-segment sigil, a relative path,
-    /// a malformed escape and every malformed parameter name.
+    /// Prove the refusals: a relative path, one past the parameter ceiling and
+    /// one past the length ceiling are each refused with their ceiling.
     #[test]
-    fn malformed_server_paths_are_refused() {
-        assert_eq!(
-            server_route_path("/u/:id/f/*rest"),
-            Err(RoutePatternDefect::CatchAll {
-                segment: "*rest".into()
-            })
-        );
-        assert_eq!(
-            server_route_path("/f/*"),
-            Err(RoutePatternDefect::CatchAll {
-                segment: "*".into()
-            })
-        );
-        assert_eq!(
-            server_route_path("/v-:id"),
-            Err(RoutePatternDefect::MidSegmentSigil {
-                segment: "v-:id".into(),
-                at: 2
-            })
-        );
-        assert_eq!(
-            server_route_path("api"),
-            Err(RoutePatternDefect::NotAbsolute)
-        );
-        assert_eq!(server_route_path(""), Err(RoutePatternDefect::NotAbsolute));
-        assert_eq!(
-            server_route_path("/plain/100%zz"),
-            Err(RoutePatternDefect::MalformedEscape {
-                segment: "100%zz".into(),
-                at: 3
-            })
-        );
-        assert_eq!(
-            server_route_path("/x/:a-b"),
-            Err(RoutePatternDefect::ParamNotIdentifier {
-                name: "a-b".into(),
-                at: 1
-            })
-        );
-        assert_eq!(
-            server_route_path("/:id/:id"),
-            Err(RoutePatternDefect::ParamDuplicate { name: "id".into() })
-        );
-        assert_eq!(
-            server_route_path("/f/:"),
-            Err(RoutePatternDefect::ParamEmpty)
-        );
+    fn whole_server_path_defects_are_refused() {
+        for relative in ["api", "", ":lead"] {
+            assert_eq!(
+                server_route_path(relative),
+                Err(RoutePatternDefect::NotAbsolute),
+                "{relative:?}"
+            );
+        }
         let params = |n: usize| -> String {
             (0..n)
                 .flat_map(|i| ["/:v".to_owned(), i.to_string()])
@@ -696,6 +572,11 @@ mod tests {
                 cap: MAX_SERVER_PARAMS
             })
         );
+        let past = "a".repeat(MAX_PATH_LEN + 1);
+        assert_eq!(
+            server_route_path(&past),
+            Err(RoutePatternDefect::TooLong { cap: MAX_PATH_LEN })
+        );
     }
 
     /// A path within the parse ceiling whose router spelling grows past it is
@@ -704,19 +585,31 @@ mod tests {
     fn server_path_spelled_past_the_ceiling_is_refused() {
         let at_cap = format!("/{}", "a".repeat(MAX_PATH_LEN - 1));
         assert_eq!(server_route_path(&at_cap), Ok(()));
-        let grows = format!("/{}", "+".repeat(MAX_PATH_LEN / 2));
-        assert_eq!(
-            server_route_path(&grows),
-            Err(RoutePatternDefect::TooLong { cap: MAX_PATH_LEN })
-        );
+        let past_by_slash = format!("/{}/", "a".repeat(MAX_PATH_LEN - 1));
+        let too_long = Err(RoutePatternDefect::TooLong { cap: MAX_PATH_LEN });
+        assert_eq!(server_route_path(&past_by_slash), too_long);
+        for grows in [
+            format!("/{}", "+".repeat(MAX_PATH_LEN / 2)),
+            format!("/{}", "%2E/".repeat(MAX_PATH_LEN / 4)),
+        ] {
+            assert_eq!(server_route_path(&grows), too_long, "{}", grows.len());
+        }
     }
 
+    /// The method names the IPE-L0156 hint offers are exactly the methods a
+    /// route may serve, so the hint never offers a refused method nor omits a
+    /// served one.
     #[test]
-    fn server_api_spec_splits_like_the_runtime() {
-        assert_eq!(server_api_path("POST /u/:id"), "/u/:id");
-        assert_eq!(server_api_path(" /u/:id "), "/u/:id");
-        assert_eq!(server_api_path("/u/:id"), "/u/:id");
-        assert_eq!(server_api_path("GET  /a "), "/a");
+    fn unknown_method_hint_names_the_routable_set() {
+        use ipe_runtime_rust::http_method::HttpMethod;
+        let mut hint = ipe_diagnostics::ROUTABLE_METHOD_NAMES.to_vec();
+        let mut served: Vec<&str> = HttpMethod::ALL
+            .into_iter()
+            .map(HttpMethod::as_str)
+            .collect();
+        hint.sort_unstable();
+        served.sort_unstable();
+        assert_eq!(hint, served);
     }
 
     #[test]
@@ -946,379 +839,5 @@ mod walk_tests {
             call(KernelFn::IoPrintln, "/:"),
         ]);
         assert_eq!(literal_routes(&ok).ok(), Some(()));
-    }
-}
-
-/// The compiler-side grammar and the runtime's parsers agree on every case: a
-/// pattern the runtime refuses is refused here with the same kind and offset,
-/// and a pattern it accepts is accepted here.
-#[cfg(test)]
-mod agreement_tests {
-    use ipe_runtime_rust::encoding::{
-        DecodeRefusal, EncodeRefusal, ParamNameRefusal, ServerPattern, ServerPatternRefusal,
-    };
-    use ipe_runtime_rust::server::api_spec_parts;
-    use ipe_runtime_rust::web::route::{
-        DecodedPath, RoutePattern, RouteSegmentRefusal, match_route,
-    };
-
-    use super::{
-        MAX_PATH_LEN, MAX_SERVER_PARAMS, RoutePatternDefect, SegmentShape, server_api_path,
-        server_route_path, web_route_pattern, web_route_segments,
-    };
-
-    /// Kind + offset of a verdict, erasing the excerpt text only this side keeps.
-    #[derive(Debug, PartialEq, Eq)]
-    enum Verdict {
-        Ok,
-        Empty,
-        NotIdentifier(usize),
-        Duplicate(String),
-        MalformedEscape(usize),
-        InvalidUtf8(usize),
-        TooLong(usize),
-        Unrenderable,
-        NotAbsolute,
-        CatchAll,
-        MidSegmentSigil(usize),
-        TooManyParams(usize),
-        /// A mount-prefix defect, which no route path parse yields.
-        Mount,
-        /// A `Server.api` method the server does not serve.
-        UnknownMethod,
-    }
-
-    fn ours(r: Result<(), RoutePatternDefect>) -> Verdict {
-        match r {
-            Ok(()) => Verdict::Ok,
-            Err(RoutePatternDefect::ParamEmpty) => Verdict::Empty,
-            Err(RoutePatternDefect::ParamNotIdentifier { at, .. }) => Verdict::NotIdentifier(at),
-            Err(RoutePatternDefect::ParamDuplicate { name }) => Verdict::Duplicate(name.into()),
-            Err(RoutePatternDefect::MalformedEscape { at, .. }) => Verdict::MalformedEscape(at),
-            Err(RoutePatternDefect::InvalidUtf8 { at, .. }) => Verdict::InvalidUtf8(at),
-            Err(RoutePatternDefect::TooLong { cap }) => Verdict::TooLong(cap),
-            Err(RoutePatternDefect::UnrenderableLiteral { .. }) => Verdict::Unrenderable,
-            Err(RoutePatternDefect::NotAbsolute) => Verdict::NotAbsolute,
-            Err(RoutePatternDefect::CatchAll { .. }) => Verdict::CatchAll,
-            Err(RoutePatternDefect::MidSegmentSigil { at, .. }) => Verdict::MidSegmentSigil(at),
-            Err(RoutePatternDefect::TooManyParams { cap }) => Verdict::TooManyParams(cap),
-            Err(
-                RoutePatternDefect::MountPrefixNotLiteral
-                | RoutePatternDefect::MountPrefix { .. }
-                | RoutePatternDefect::MountPrefixDuplicate { .. },
-            ) => Verdict::Mount,
-            Err(RoutePatternDefect::UnknownMethod { .. }) => Verdict::UnknownMethod,
-        }
-    }
-
-    fn name_verdict(r: ParamNameRefusal) -> Verdict {
-        match r {
-            ParamNameRefusal::Empty => Verdict::Empty,
-            ParamNameRefusal::NotIdentifier { at } => Verdict::NotIdentifier(at.get()),
-            ParamNameRefusal::Duplicate { name } => Verdict::Duplicate(name.as_str().to_owned()),
-        }
-    }
-
-    fn runtime_web(pattern: &str) -> Verdict {
-        RoutePattern::parse(pattern).map_or_else(segment_verdict, |_| Verdict::Ok)
-    }
-
-    fn segment_verdict(r: RouteSegmentRefusal) -> Verdict {
-        match r {
-            RouteSegmentRefusal::ParamName(r) => name_verdict(r),
-            RouteSegmentRefusal::Decode(DecodeRefusal::MalformedEscape { at }) => {
-                Verdict::MalformedEscape(at.get())
-            }
-            RouteSegmentRefusal::Decode(DecodeRefusal::InvalidUtf8 { at }) => {
-                Verdict::InvalidUtf8(at.get())
-            }
-            RouteSegmentRefusal::Decode(DecodeRefusal::TooLong { cap }) => {
-                Verdict::TooLong(cap.get())
-            }
-            RouteSegmentRefusal::CatchAll => Verdict::CatchAll,
-            RouteSegmentRefusal::MidSegmentSigil { at } => Verdict::MidSegmentSigil(at.get()),
-        }
-    }
-
-    fn runtime_server(path: &str) -> Verdict {
-        match ServerPattern::parse(path) {
-            Ok(_) => Verdict::Ok,
-            Err(ServerPatternRefusal::NotAbsolute) => Verdict::NotAbsolute,
-            Err(ServerPatternRefusal::Segment(r)) => segment_verdict(r),
-            Err(ServerPatternRefusal::TooManyParams { cap }) => Verdict::TooManyParams(cap),
-            Err(ServerPatternRefusal::Render(EncodeRefusal::TooLong { cap })) => {
-                Verdict::TooLong(cap.get())
-            }
-            Err(ServerPatternRefusal::Render(EncodeRefusal::Empty | EncodeRefusal::Dot)) => {
-                Verdict::Unrenderable
-            }
-        }
-    }
-
-    const CASES: &[&str] = &[
-        "",
-        "/",
-        "//",
-        "/posts/:id/:slug",
-        "/a+b",
-        "/caf%C3%A9",
-        "/:post-id",
-        "/:id/:id",
-        "/:",
-        "/:1st",
-        "/a/:/b",
-        "/a%zz",
-        "/x/%4",
-        "/x/%",
-        "/ab%C0%AF",
-        "/%E2%82",
-        "/ok/%ff/:n",
-        "/f/*rest",
-        "/f/*",
-        "/:id/*id",
-        "/x/:a-b",
-        "/a:b/c",
-        "/u/:éa",
-        "/:_/:__",
-        ":lead",
-        "/tail:",
-        "/e/%00",
-        "api",
-        "/*",
-        "/v-:id",
-        "/x/ab*",
-        "/q/a*:b",
-        "/:a*b",
-        "/a/",
-        "//a//",
-        "/a//b",
-        "/%2E/..",
-        "/a+b~c.d_e-f",
-        "/a%3Ab",
-        "/%2Arest",
-        "/%3Aid",
-        "/a%3A:b",
-        "/f/%2A*",
-    ];
-
-    #[test]
-    fn web_route_verdicts_match_runtime_route_pattern() {
-        for case in CASES {
-            assert_eq!(ours(web_route_pattern(case)), runtime_web(case), "{case:?}");
-        }
-    }
-
-    #[test]
-    fn server_path_verdicts_match_runtime_param_gate() {
-        for case in CASES {
-            assert_eq!(
-                ours(server_route_path(case)),
-                runtime_server(case),
-                "{case:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn server_api_split_matches_runtime() {
-        for spec in [
-            "POST /u/:id",
-            " /u/:id ",
-            "/u/:id",
-            "GET  /a ",
-            "",
-            " ",
-            "PUT",
-        ] {
-            let (_, path) = api_spec_parts(spec);
-            assert_eq!(server_api_path(spec), path, "{spec:?}");
-        }
-    }
-
-    /// The compiler admits a literal `Server.api` method exactly when the
-    /// server's listen-time parse does, whatever its case or bytes, and reads
-    /// the same method set from it.
-    #[test]
-    fn server_api_method_matches_runtime() {
-        use ipe_runtime_rust::encoding::EndpointMethod;
-        for spec in [
-            "POST /u/:id",
-            "post /u",
-            "FETCH /u",
-            "po\u{17f}t /u",
-            "GET\t /u",
-            "\tGET /u",
-            "Any /u",
-            "TRACE /u",
-            "connect /u",
-            "/u",
-            " /u",
-            "",
-        ] {
-            let (method, _) = api_spec_parts(spec);
-            let ours = super::server_api_method(spec)
-                .map_or(Some(EndpointMethod::Any), EndpointMethod::parse);
-            assert_eq!(ours, method.ok(), "{spec:?}");
-        }
-    }
-
-    /// The method names the IPE-L0156 hint offers are exactly the methods a
-    /// route may serve, so the hint never offers a refused method nor omits a
-    /// served one.
-    #[test]
-    fn unknown_method_hint_names_the_routable_set() {
-        use ipe_runtime_rust::http_method::HttpMethod;
-        let mut hint = ipe_diagnostics::ROUTABLE_METHOD_NAMES.to_vec();
-        let mut served: Vec<&str> = HttpMethod::ALL
-            .into_iter()
-            .map(HttpMethod::as_str)
-            .collect();
-        hint.sort_unstable();
-        served.sort_unstable();
-        assert_eq!(hint, served);
-    }
-
-    /// Prove the refusals: a literal `Server.api` method naming `TRACE`,
-    /// `CONNECT` or no method at all is refused at compile time, and the
-    /// server's listen-time parse refuses it with the matching cause.
-    #[test]
-    fn server_api_unknown_verb_refused() {
-        use ipe_runtime_rust::encoding::EndpointMethodRefusal as R;
-        for (spec, cause) in [
-            ("TRACE /x", R::NotRoutable),
-            ("CONNECT /x", R::NotRoutable),
-            ("trace /x", R::NotRoutable),
-            ("FETCH /x", R::Unknown),
-            ("MOUNT /x", R::Unknown),
-        ] {
-            assert!(
-                matches!(
-                    super::server_api_spec(spec),
-                    Err(RoutePatternDefect::UnknownMethod { .. })
-                ),
-                "{spec:?}"
-            );
-            let (method, _) = api_spec_parts(spec);
-            assert_eq!(method.err().map(|m| m.cause()), Some(cause), "{spec:?}");
-        }
-    }
-
-    /// Whether a pattern read as `segments` matches a path of `decoded`
-    /// segments, by shape alone: a parameter takes any one segment, a literal
-    /// its decoded text.
-    fn shape_matches(segments: &[SegmentShape], decoded: &[&str]) -> bool {
-        segments.len() == decoded.len()
-            && segments.iter().zip(decoded).all(|pair| match pair {
-                (SegmentShape::Param, _) => true,
-                (SegmentShape::Literal(l), seg) => l == seg,
-            })
-    }
-
-    /// The compiler's segment reading (which the routed-table equivalence and
-    /// coverage checks compare) matches exactly the paths the runtime's
-    /// `RoutePattern` matches.
-    #[test]
-    #[allow(clippy::expect_used)] // test table: every pattern and probe is well-formed
-    fn segment_reading_matches_runtime_matching() {
-        let patterns = [
-            "/",
-            "/a",
-            "/a/",
-            "/A",
-            "/a/:x",
-            "/a/%41",
-            "/a/A",
-            "/a/b",
-            "/:x",
-            "/:x/:y",
-            "/caf%C3%A9",
-            "/a+b",
-            "/%2F",
-            "/a/%3Ax",
-        ];
-        let probes: &[(&str, &[&str])] = &[
-            ("/", &[]),
-            ("/a", &["a"]),
-            ("/A", &["A"]),
-            ("/a/A", &["a", "A"]),
-            ("/a/%41", &["a", "A"]),
-            ("/a/b", &["a", "b"]),
-            ("/caf%C3%A9", &["café"]),
-            ("/a+b", &["a+b"]),
-            ("/%2F", &["/"]),
-            ("/a/%3Ax", &["a", ":x"]),
-            ("/x/y", &["x", "y"]),
-        ];
-        for pattern in patterns {
-            let ours = web_route_segments(pattern).expect("well-formed pattern");
-            let theirs = RoutePattern::parse(pattern).expect("well-formed pattern");
-            for (raw, decoded) in probes {
-                let path = DecodedPath::parse(raw).expect("well-formed probe");
-                assert_eq!(
-                    shape_matches(&ours, decoded),
-                    match_route(&theirs, &path).is_some(),
-                    "{pattern:?} against {raw:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn ceilings_agree() {
-        assert_eq!(
-            MAX_PATH_LEN,
-            ipe_runtime_rust::encoding::MAX_URL_COMPONENT_LEN.get()
-        );
-        assert_eq!(
-            MAX_SERVER_PARAMS,
-            ipe_runtime_rust::encoding::MAX_SERVER_PARAMS
-        );
-        let past = "a".repeat(MAX_PATH_LEN + 1);
-        assert_eq!(ours(web_route_pattern(&past)), runtime_web(&past));
-        assert_eq!(ours(server_route_path(&past)), runtime_server(&past));
-        let params = |n: usize| -> String {
-            (0..n)
-                .flat_map(|i| ["/:v".to_owned(), i.to_string()])
-                .collect()
-        };
-        for n in [MAX_SERVER_PARAMS, MAX_SERVER_PARAMS + 1] {
-            let path = params(n);
-            assert_eq!(ours(server_route_path(&path)), runtime_server(&path), "{n}");
-        }
-        let long_name = format!("/:{}", "a".repeat(MAX_PATH_LEN - 2));
-        assert_eq!(
-            ours(server_route_path(&long_name)),
-            runtime_server(&long_name)
-        );
-        let pad = |n: usize, tail: &str| format!("/{}{tail}", "a".repeat(n));
-        for tail in ["/:x", "/:a/:b/:c/:d/:e/:f/:g/:h/:i/:j/:k"] {
-            for n in [
-                MAX_PATH_LEN - 5,
-                MAX_PATH_LEN - 4,
-                MAX_PATH_LEN - 36,
-                MAX_PATH_LEN - 37,
-            ] {
-                let grows = pad(n, tail);
-                assert_eq!(
-                    ours(server_route_path(&grows)),
-                    runtime_server(&grows),
-                    "{n} {tail}"
-                );
-            }
-        }
-        for grows in [
-            format!("/{}", "+".repeat(MAX_PATH_LEN / 2)),
-            format!("/{}", "a".repeat(MAX_PATH_LEN - 1)),
-            format!("/{}/", "a".repeat(MAX_PATH_LEN - 2)),
-            format!("/{}/", "a".repeat(MAX_PATH_LEN - 1)),
-            format!("/{}", "%2E/".repeat(MAX_PATH_LEN / 4)),
-        ] {
-            assert_eq!(
-                ours(server_route_path(&grows)),
-                runtime_server(&grows),
-                "{}",
-                grows.len()
-            );
-        }
     }
 }
