@@ -25,6 +25,8 @@ pub use capability::{BridgeCap, Capability, ElementCapability, UnknownCapability
 mod served;
 pub use served::{ServedListener, ServedListenerKind, ServedPort, SourcePortLiteral};
 
+mod rows;
+
 pub mod css_value_safety;
 pub use css_value_safety::css_value_is_safe;
 
@@ -2394,6 +2396,9 @@ pub struct KernelDef {
     /// [`StdlibKernel::required_runtime_module`]. `None` when the symbol is in
     /// the class's own module.
     pub runtime_module: Option<RuntimeModule>,
+    /// The kernel argument positions the backend adapts into callback closures,
+    /// from [`StdlibKernel::adapted_slots`]. Empty when none are adapted.
+    pub adapted_slots: &'static [AdaptedSlot],
     /// A reference to this kernel's HM type scheme (see [`SchemeKey`]).
     pub scheme: SchemeKey,
     /// The structural encoding of this kernel's HM type scheme — the single
@@ -2454,6 +2459,48 @@ pub const fn serving_kernels_agree(kernels: &[StdlibKernel], serving: &[StdlibKe
 // IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — compile-time `const` assertion (not a runtime panic); fails the BUILD if a kernel's `serves` column and `SERVING_KERNELS` disagree, so a serving kernel could escape the backend's serve-entry check [ledger #boundary]
 #[allow(clippy::assertions_on_constants)] // the constant IS the tripwire
 const _: () = assert!(serving_kernels_agree(StdlibKernel::ALL, &SERVING_KERNELS));
+
+/// Whether every [`StdlibKernel`] variant discriminant is covered exactly once
+/// by [`StdlibKernel::ALL`] plus [`StdlibKernel::UNWIRED`], with no gap and no
+/// double-count.
+///
+/// One pass per slice folding each discriminant into a bitmask word, never a
+/// scan nested inside a scan: with over a thousand variants, a per-row scan
+/// here would trip `long_running_const_eval`.
+#[must_use]
+const fn all_and_unwired_cover_every_variant_exactly_once() -> bool {
+    use strum::EnumCount as _;
+    const WORDS: usize = StdlibKernel::COUNT.div_ceil(u64::BITS as usize);
+    let mut seen = [0_u64; WORDS];
+    let mut total: u32 = 0;
+    let mut rest = StdlibKernel::ALL;
+    while let [kernel, tail @ ..] = rest {
+        let bit = *kernel as usize;
+        let mask = 1_u64 << (bit % 64);
+        if seen[bit / 64] & mask != 0 {
+            return false;
+        }
+        seen[bit / 64] |= mask;
+        total += 1;
+        rest = tail;
+    }
+    let mut rest = StdlibKernel::UNWIRED;
+    while let [kernel, tail @ ..] = rest {
+        let bit = *kernel as usize;
+        let mask = 1_u64 << (bit % 64);
+        if seen[bit / 64] & mask != 0 {
+            return false;
+        }
+        seen[bit / 64] |= mask;
+        total += 1;
+        rest = tail;
+    }
+    total as usize == StdlibKernel::COUNT
+}
+
+// IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — compile-time `const` assertion (not a runtime panic); fails the BUILD if a kernel variant is missing from both `ALL` and `UNWIRED`, or double-listed, so a newly added kernel could silently fall outside every `ALL`-driven table [ledger #boundary]
+#[allow(clippy::assertions_on_constants)] // the constant IS the tripwire
+const _: () = assert!(all_and_unwired_cover_every_variant_exactly_once());
 
 /// Every stdlib kernel function known to the Ipê compiler.
 ///
@@ -9882,6 +9929,27 @@ impl StdlibKernel {
         Self::RemoteCall,
     ];
 
+    /// The kernel variants deliberately absent from [`Self::ALL`], each with
+    /// the reason it is not a wired row.
+    ///
+    /// `ALL` is the canonical *wired* slice — the variants that carry a kernel
+    /// id and whose scheme arm is consulted. Two `Task` aliases are intentionally
+    /// not wired:
+    ///
+    /// - [`Self::TaskRun`] and [`Self::TaskPerform`] are the auto-run entry
+    ///   aliases (both emit `task_run`, arity 1, class `Pure`, no capability, no
+    ///   runtime module). They are lowered and emitted through a dedicated
+    ///   whole-function-body path, not through `ALL`-driven kernel-id dispatch,
+    ///   so wiring them into `ALL` would assign them ids and pull them into
+    ///   every `ALL`-iterating consumer for no benefit. They are excluded here
+    ///   explicitly rather than silently missing.
+    ///
+    /// [`all_and_unwired_cover_every_variant_exactly_once`] fails the build if
+    /// the count of wired + excluded variants ever disagrees with the
+    /// compiler-maintained [`Self::COUNT`] — so a newly added variant forgotten
+    /// in both `ALL` and this list cannot slip through.
+    const UNWIRED: &[Self] = &[Self::TaskRun, Self::TaskPerform];
+
     // ── Classification predicates (moved from ipe_ir::KernelFn) ─────────────
     // These are the single authoritative classification lists.  `ipe_ir`
     // re-exports them through the `type KernelFn = StdlibKernel` alias.
@@ -9926,6 +9994,7 @@ impl StdlibKernel {
             capability: self.capability_classification(),
             serves: self.serves_classification(),
             runtime_module: self.required_runtime_module(),
+            adapted_slots: self.adapted_slots(),
             scheme: SchemeKey(self),
             shape: self.scheme_shape(),
         }
@@ -20423,30 +20492,9 @@ mod tests {
 
     use super::StdlibKernel;
     use super::{
-        EndpointKind, RemoteRole, remote_roles_cover_remote_kernels, shape_yields_setting,
+        EndpointKind, RemoteRole, UNWIRED, remote_roles_cover_remote_kernels, shape_yields_setting,
         split_settings_cover_setting_kernels,
     };
-
-    /// The kernel variants deliberately absent from [`StdlibKernel::ALL`], each
-    /// with the reason it is not a wired row.
-    ///
-    /// `ALL` is the canonical *wired* slice — the variants that carry a kernel
-    /// id and whose scheme arm is consulted. Two `Task` aliases are intentionally
-    /// not wired:
-    ///
-    /// - [`StdlibKernel::TaskRun`] and [`StdlibKernel::TaskPerform`] are the
-    ///   auto-run entry aliases (both emit `task_run`, arity 1, class `Pure`, no
-    ///   capability, no runtime module). They are lowered and emitted through a
-    ///   dedicated whole-function-body path, not through `ALL`-driven kernel-id
-    ///   dispatch, so wiring them into `ALL` would assign them ids and pull them
-    ///   into every `ALL`-iterating consumer for no benefit. They are excluded
-    ///   here explicitly rather than silently missing.
-    ///
-    /// The [`all_covers_every_variant_except_documented_exclusions`] guard fails
-    /// closed if the count of wired + excluded variants ever disagrees with the
-    /// compiler-maintained [`StdlibKernel::COUNT`] — so a newly added variant
-    /// forgotten in both `ALL` and this list cannot slip through.
-    const UNWIRED_VARIANTS: &[StdlibKernel] = &[StdlibKernel::TaskRun, StdlibKernel::TaskPerform];
 
     /// Whether `kernel`'s mapper argument `arg` binds a stored element at parameter `param`.
     fn binds(kernel: StdlibKernel, arg: usize, param: usize) -> bool {
@@ -20530,7 +20578,7 @@ mod tests {
     }
 
     /// `ALL` must cover every `StdlibKernel` variant except the documented
-    /// [`UNWIRED_VARIANTS`]. Both Kernel Row invariant suites iterate `ALL`, so
+    /// [`UNWIRED`]. Both Kernel Row invariant suites iterate `ALL`, so
     /// their whole safety rests on `ALL` being exhaustive; this guard is that
     /// safety net.
     ///
@@ -20571,21 +20619,21 @@ mod tests {
                 "{a:?} appears more than once in StdlibKernel::ALL"
             );
         }
-        for &excluded in UNWIRED_VARIANTS {
+        for &excluded in UNWIRED {
             assert!(
                 !StdlibKernel::ALL.contains(&excluded),
                 "{excluded:?} is listed as UNWIRED but is also present in ALL"
             );
         }
         assert_eq!(
-            StdlibKernel::ALL.len() + UNWIRED_VARIANTS.len(),
+            StdlibKernel::ALL.len() + UNWIRED.len(),
             StdlibKernel::COUNT,
             "ALL ({}) + UNWIRED ({}) != StdlibKernel::COUNT ({}) — a variant was \
              added to the enum but forgotten in ALL and not listed as an explicit \
              exclusion; every kernel must be either wired in ALL or documented in \
-             UNWIRED_VARIANTS",
+             UNWIRED",
             StdlibKernel::ALL.len(),
-            UNWIRED_VARIANTS.len(),
+            UNWIRED.len(),
             StdlibKernel::COUNT,
         );
     }
@@ -20594,7 +20642,7 @@ mod tests {
     /// clear of the user-local images exactly as the wired rows do.
     #[test]
     fn unwired_runtime_names_are_outside_user_locals() {
-        for &excluded in UNWIRED_VARIANTS {
+        for &excluded in UNWIRED {
             assert!(
                 super::outside_user_local_namespace(excluded.identity().emit),
                 "{excluded:?} has a runtime name a user local can spell"
@@ -20635,16 +20683,16 @@ mod tests {
 
     /// Every excluded variant carries no runtime-module requirement, closing the
     /// blind spot where a real wired kernel relocated from `ALL` to
-    /// `UNWIRED_VARIANTS` keeps the count equal and passes the count guard while
+    /// `UNWIRED` keeps the count equal and passes the count guard while
     /// silently escaping the scheme/coherence suites.
     #[test]
     fn unwired_variants_carry_no_runtime_module() {
-        for &k in UNWIRED_VARIANTS {
+        for &k in UNWIRED {
             assert!(
                 k.required_runtime_module().is_none(),
                 "{k:?} is listed as unwired but declares a runtime module — \
                  it looks like a wired kernel; either add it to ALL or document \
-                 the exception explicitly in UNWIRED_VARIANTS",
+                 the exception explicitly in UNWIRED",
             );
         }
     }
