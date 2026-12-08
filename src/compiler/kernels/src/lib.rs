@@ -2461,8 +2461,11 @@ pub const fn serving_kernels_agree(kernels: &[StdlibKernel], serving: &[StdlibKe
 const _: () = assert!(serving_kernels_agree(StdlibKernel::ALL, &SERVING_KERNELS));
 
 /// Whether every [`StdlibKernel`] variant discriminant is covered exactly once
-/// by [`StdlibKernel::ALL`] plus [`StdlibKernel::UNWIRED`], with no gap and no
-/// double-count.
+/// by `wired` plus `unwired`, with no gap and no double-count. The build-time
+/// assertion below applies it to [`StdlibKernel::ALL`] and
+/// [`StdlibKernel::UNWIRED`]; taking the slices as arguments lets a test drive
+/// the refusals (a missing, duplicated or double-listed kernel) through the
+/// same predicate.
 ///
 /// A fixed small number of passes (one per 64-bit word of the discriminant
 /// space), each folding both slices into one scalar bitmask — never a scan
@@ -2472,47 +2475,58 @@ const _: () = assert!(serving_kernels_agree(StdlibKernel::ALL, &SERVING_KERNELS)
 /// `get_mut` is not yet callable in `const`, so the running bitmask is a
 /// single word, not an indexed array.
 #[must_use]
-const fn all_and_unwired_cover_every_variant_exactly_once() -> bool {
+const fn covers_every_variant_exactly_once(
+    wired: &[StdlibKernel],
+    unwired: &[StdlibKernel],
+) -> bool {
     use strum::EnumCount as _;
     const WORDS: usize = StdlibKernel::COUNT.div_ceil(u64::BITS as usize);
-    let mut total: u32 = 0;
+    let mut total: usize = 0;
     let mut word = 0_usize;
     while word < WORDS {
-        let mut seen_in_word: u64 = 0;
-        let mut rest = StdlibKernel::ALL;
-        while let [kernel, tail @ ..] = rest {
-            let bit = *kernel as usize;
-            if bit / 64 == word {
-                let mask = 1_u64 << (bit % 64);
-                if seen_in_word & mask != 0 {
-                    return false;
-                }
-                seen_in_word |= mask;
-                total += 1;
-            }
-            rest = tail;
-        }
-        let mut rest = StdlibKernel::UNWIRED;
-        while let [kernel, tail @ ..] = rest {
-            let bit = *kernel as usize;
-            if bit / 64 == word {
-                let mask = 1_u64 << (bit % 64);
-                if seen_in_word & mask != 0 {
-                    return false;
-                }
-                seen_in_word |= mask;
-                total += 1;
-            }
-            rest = tail;
-        }
+        let Some((seen_in_word, counted)) = mark_word(wired, word, 0, 0) else {
+            return false;
+        };
+        let Some((_, counted)) = mark_word(unwired, word, seen_in_word, counted) else {
+            return false;
+        };
+        total += counted;
         word += 1;
     }
-    total as usize == StdlibKernel::COUNT
+    total == StdlibKernel::COUNT
+}
+
+/// Folds the kernels of `kernels` whose discriminant falls in 64-bit `word`
+/// into the running `seen` mask, adding one to `counted` per kernel; `None` the
+/// moment a kernel's bit is already set (a double-count).
+const fn mark_word(
+    kernels: &[StdlibKernel],
+    word: usize,
+    mut seen: u64,
+    mut counted: usize,
+) -> Option<(u64, usize)> {
+    let mut rest = kernels;
+    while let [kernel, tail @ ..] = rest {
+        let bit = *kernel as usize;
+        if bit / 64 == word {
+            let mask = 1_u64 << (bit % 64);
+            if seen & mask != 0 {
+                return None;
+            }
+            seen |= mask;
+            counted += 1;
+        }
+        rest = tail;
+    }
+    Some((seen, counted))
 }
 
 // IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — compile-time `const` assertion (not a runtime panic); fails the BUILD if a kernel variant is missing from both `ALL` and `UNWIRED`, or double-listed, so a newly added kernel could silently fall outside every `ALL`-driven table [ledger #boundary]
 #[allow(clippy::assertions_on_constants)] // the constant IS the tripwire
-const _: () = assert!(all_and_unwired_cover_every_variant_exactly_once());
+const _: () = assert!(covers_every_variant_exactly_once(
+    StdlibKernel::ALL,
+    StdlibKernel::UNWIRED
+));
 
 /// Every stdlib kernel function known to the Ipê compiler.
 ///
@@ -6284,7 +6298,7 @@ impl StdlibKernel {
     ///   every `ALL`-iterating consumer for no benefit. They are excluded here
     ///   explicitly rather than silently missing.
     ///
-    /// [`all_and_unwired_cover_every_variant_exactly_once`] fails the build if
+    /// [`covers_every_variant_exactly_once`] fails the build if
     /// the count of wired + excluded variants ever disagrees with the
     /// compiler-maintained [`Self::COUNT`] — so a newly added variant forgotten
     /// in both `ALL` and this list cannot slip through.
@@ -13169,17 +13183,6 @@ mod tests {
         }
     }
 
-    /// `ALL` must cover every `StdlibKernel` variant except the documented
-    /// [`UNWIRED`]. Both Kernel Row invariant suites iterate `ALL`, so
-    /// their whole safety rests on `ALL` being exhaustive; this guard is that
-    /// safety net.
-    ///
-    /// The count comes from `strum::EnumCount`, which the compiler regenerates
-    /// on every enum edit — a variant added but forgotten in `ALL` (and not
-    /// listed as an explicit exclusion) makes `ALL.len() + UNWIRED == COUNT`
-    /// false and fails here, before any downstream `ALL`-driven test can pass on
-    /// an incomplete registry. It also asserts `ALL` has no duplicate entries and
-    /// no exclusion is wrongly also present in `ALL`.
     /// `App.fromEnv` / `App.fromEnvRequired` READ a caller-named process
     /// environment variable at startup (`read_env_var` → `std::env::var`), the
     /// same enforceable env axis `System.getenv` / `Env.public` disclose. They
@@ -13202,6 +13205,54 @@ mod tests {
         );
     }
 
+    /// The build-time coverage predicate refuses every way `ALL` + `UNWIRED`
+    /// can fail to cover the enum: a dropped kernel, a dropped exclusion, a
+    /// duplicate that keeps the count equal, and a kernel both wired and
+    /// excluded. Driven through the same `const fn` the build asserts on, so a
+    /// weakened predicate (a bare count, or `true`) goes red here.
+    #[test]
+    fn coverage_predicate_refuses_a_gap_or_a_double_count() {
+        use super::covers_every_variant_exactly_once as covers;
+        assert!(covers(StdlibKernel::ALL, StdlibKernel::UNWIRED));
+        let wired_but_last = StdlibKernel::ALL
+            .split_last()
+            .map_or(StdlibKernel::UNWIRED, |(_, init)| init);
+        assert!(!covers(wired_but_last, StdlibKernel::UNWIRED), "a gap");
+        assert!(
+            !covers(
+                StdlibKernel::ALL,
+                StdlibKernel::UNWIRED.get(..1).unwrap_or_default()
+            ),
+            "an unlisted exclusion"
+        );
+        let mut swapped = StdlibKernel::ALL.to_vec();
+        if let Some(first) = swapped.first_mut() {
+            *first = StdlibKernel::LogDebug;
+        }
+        assert_ne!(StdlibKernel::ALL.first(), Some(&StdlibKernel::LogDebug));
+        assert!(
+            !covers(&swapped, StdlibKernel::UNWIRED),
+            "a duplicate that keeps the count"
+        );
+        let mut both = StdlibKernel::ALL.to_vec();
+        both.push(StdlibKernel::TaskRun);
+        assert!(
+            !covers(&both, StdlibKernel::UNWIRED),
+            "a kernel wired and excluded"
+        );
+    }
+
+    /// `ALL` must cover every `StdlibKernel` variant except the documented
+    /// [`UNWIRED`]. Both Kernel Row invariant suites iterate `ALL`, so
+    /// their whole safety rests on `ALL` being exhaustive; this guard is that
+    /// safety net.
+    ///
+    /// The count comes from `strum::EnumCount`, which the compiler regenerates
+    /// on every enum edit — a variant added but forgotten in `ALL` (and not
+    /// listed as an explicit exclusion) makes `ALL.len() + UNWIRED == COUNT`
+    /// false and fails here, before any downstream `ALL`-driven test can pass on
+    /// an incomplete registry. It also asserts `ALL` has no duplicate entries and
+    /// no exclusion is wrongly also present in `ALL`.
     #[test]
     fn all_covers_every_variant_except_documented_exclusions() {
         for (i, &a) in StdlibKernel::ALL.iter().enumerate() {
