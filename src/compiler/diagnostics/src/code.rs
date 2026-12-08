@@ -564,8 +564,6 @@ code! {
     IPE_L0116 = "IPE-L0116", "refutable pattern-discrimination shape not supported yet", "IPE-L0116";
     /// `Float` is not a valid `Set` element or `Dict` key on the Rust backend
     IPE_L0117 = "IPE-L0117", "Float is not a valid Set element or Dict key on the Rust backend", "IPE-L0117";
-    /// `Web.appRouted` is not yet supported — use `Web.tea` (non-routed) for now
-    IPE_L0118 = "IPE-L0118", "`Web.appRouted` is not yet supported — use `Web.tea` (non-routed) for now", "IPE-L0118";
     /// an app-entry cfg must be an inline record literal, not a let-bound variable
     IPE_L0119 = "IPE-L0119", "app entry cfg must be an inline record literal", "IPE-L0119";
     /// a Web/Terminal/WebView app Model is not admissible for that app shape's

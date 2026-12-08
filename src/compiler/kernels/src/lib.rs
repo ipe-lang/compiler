@@ -191,7 +191,7 @@ pub enum ArgOrder {
 /// `main` that heads on no app entry.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum AppSurface {
-    /// `Web.tea` / `Web.appRouted` / `Web.appWith` / `Web.embed`.
+    /// `Web.tea` / `Web.appWith` / `Web.embed`.
     Web,
     /// A `Web` app delivered to a desktop webview host.
     WebView,
@@ -624,8 +624,7 @@ pub enum BuiltinTag {
     /// runtime-backed enum instead of an unhomed unknown-builtin `Con`.
     EmailProvider,
     // ── Shape opaque app-leaf type constructors ──────────────────────────────
-    /// `WebApp` — opaque app handle returned by `Web.tea` / `Web.appRouted` /
-    /// `Web.appWith`. Nullary; backed by `ipe_runtime::tea::WebApp` (served) or
+    /// `WebApp` — opaque app handle returned by `Web.tea` / `Web.appWith`. Nullary; backed by `ipe_runtime::tea::WebApp` (served) or
     /// `ipe_runtime::tea::WebViewApp` (webview-native `web desktop` host).
     WebApp,
     /// `TuiApp` — opaque app handle returned by `Tui.tea`. Nullary;
@@ -2479,8 +2478,8 @@ pub struct KernelDef {
     /// The structural encoding of this kernel's HM type scheme — the single
     /// source `ipe_types` interprets into the concrete `Ty` (via [`Self::scheme`]
     /// / `resolve_scheme`). The projection of the row's [`SchemeStatus`]: `Some`
-    /// for a [`SchemeStatus::Schemed`] row; `None` for an `Unbacked` or
-    /// `Withheld` row, whose caller fails closed rather than type-checks. See
+    /// for a [`SchemeStatus::Schemed`] row; `None` for an `Unbacked` row, whose
+    /// caller fails closed rather than type-checks. See
     /// [`StdlibKernel::scheme_shape`].
     pub shape: Option<&'static TyShape>,
 }
@@ -2490,10 +2489,9 @@ pub struct KernelDef {
 /// A const assertion binds this list to [`KernelDef::serves`]: a kernel's row
 /// carries a listener kind if and only if it is listed here, so the backend's
 /// serve-entry check, which walks this list, cannot miss a serving kernel.
-pub const SERVING_KERNELS: [StdlibKernel; 4] = [
+pub const SERVING_KERNELS: [StdlibKernel; 3] = [
     StdlibKernel::ServerListen,
     StdlibKernel::WebApp,
-    StdlibKernel::WebAppRouted,
     StdlibKernel::WebAppWith,
 ];
 
@@ -3934,7 +3932,6 @@ pub enum StdlibKernel {
     HtmlNoAttr,        // `noAttr : Attribute msg`
     // ── Ipe.Web app-entry kernels ───────────────────────────────────────
     WebApp,
-    WebAppRouted,
     /// `Web.embed : { … } -> WebApp` — produce a mountable web-app handle from
     /// the same six-field cfg as `Web.tea`. The result is the opaque `WebApp`
     /// leaf; unlike `Web.tea` (a top-level entry that binds its own listener),
@@ -5930,7 +5927,6 @@ impl StdlibKernel {
         Self::HtmlScriptNode,
         // Web
         Self::WebApp,
-        Self::WebAppRouted,
         Self::WebEmbed,
         Self::WebRoute,
         Self::WebPageLink,
@@ -6485,7 +6481,7 @@ impl StdlibKernel {
     ///
     /// A projection of the row's scheme column, which `ipe_types` interprets
     /// into the concrete `Ty`. `Some` for a [`SchemeStatus::Schemed`] row; `None`
-    /// for an [`SchemeStatus::Unbacked`] or [`SchemeStatus::Withheld`] row,
+    /// for an [`SchemeStatus::Unbacked`] row,
     /// whose caller fails closed rather than type-checks. A shape may be **monomorphic** (an arrow spine over the
     /// primitive built-ins) or **rank-1 polymorphic** (over [`TyShape::Var`]
     /// applied to the `List` / `Maybe` / `Dict` / `Set` and every opaque
@@ -8353,7 +8349,6 @@ impl StdlibKernel {
             self,
             Self::WebApp
                 | Self::WebEmbed
-                | Self::WebAppRouted
                 | Self::WebAppWith
                 | Self::TerminalAppScreen
                 | Self::TerminalAppLines
@@ -8365,9 +8360,7 @@ impl StdlibKernel {
     #[must_use]
     pub const fn app_entry_surface(self) -> Option<AppSurface> {
         match self {
-            Self::WebApp | Self::WebAppRouted | Self::WebAppWith | Self::WebEmbed => {
-                Some(AppSurface::Web)
-            }
+            Self::WebApp | Self::WebAppWith | Self::WebEmbed => Some(AppSurface::Web),
             Self::TerminalAppScreen => Some(AppSurface::Tui),
             Self::TerminalAppLines => Some(AppSurface::Cli),
             Self::TeaWorker => Some(AppSurface::Worker),
@@ -9196,12 +9189,6 @@ mod tests {
             !tie(StdlibKernel::ALL, &schemed_member),
             "a member whose row is Schemed"
         );
-        let mut withheld_member = intercepted.to_vec();
-        withheld_member.push(StdlibKernel::WebAppRouted);
-        assert!(
-            !tie(StdlibKernel::ALL, &withheld_member),
-            "a member whose row is Withheld"
-        );
         let mut doubled = intercepted.to_vec();
         doubled.extend(intercepted.first());
         assert!(!tie(StdlibKernel::ALL, &doubled), "a duplicated member");
@@ -9486,11 +9473,7 @@ mod tests {
             StdlibKernel::ServerListen.def().serves,
             Some(ServedListenerKind::ServerPortArg)
         );
-        for web in [
-            StdlibKernel::WebApp,
-            StdlibKernel::WebAppRouted,
-            StdlibKernel::WebAppWith,
-        ] {
+        for web in [StdlibKernel::WebApp, StdlibKernel::WebAppWith] {
             assert_eq!(web.def().serves, Some(ServedListenerKind::WebHost));
         }
         // A static render and an embed bind nothing.
@@ -9500,18 +9483,13 @@ mod tests {
         assert!(serving_kernels_agree(StdlibKernel::ALL, &SERVING_KERNELS));
         assert!(!serving_kernels_agree(
             StdlibKernel::ALL,
-            &[
-                StdlibKernel::ServerListen,
-                StdlibKernel::WebApp,
-                StdlibKernel::WebAppRouted
-            ]
+            &[StdlibKernel::ServerListen, StdlibKernel::WebApp]
         ));
         assert!(!serving_kernels_agree(
             StdlibKernel::ALL,
             &[
                 StdlibKernel::ServerListen,
                 StdlibKernel::WebApp,
-                StdlibKernel::WebAppRouted,
                 StdlibKernel::WebAppWith,
                 StdlibKernel::WebEmbed
             ]
@@ -10697,7 +10675,6 @@ mod tests {
                 k,
                 StdlibKernel::WebApp
                     | StdlibKernel::WebEmbed
-                    | StdlibKernel::WebAppRouted
                     | StdlibKernel::WebAppWith
                     | StdlibKernel::WebRoute
                     | StdlibKernel::WebPageLink

@@ -1107,7 +1107,7 @@ impl Builder<'_> {
         // `stdlib_scheme` is TOTAL over the reachable kernel set and
         // WILDCARD-FREE, so every reachable kernel resolves via the
         // `StdlibKernel` id; a spelling never selects a scheme. A `None` id
-        // (a reserved member) or an `Unbacked` / `Withheld` row
+        // (a reserved member) or an `Unbacked` row
         // (`SchemeStatus`) misses the registry and is
         // fail-closed with IPE-L0108 (loud) via `kernel_scheme_or_unsupported`,
         // never silently typed as a free variable that `cargo` later rejects.
@@ -1128,7 +1128,7 @@ impl Builder<'_> {
     /// The registry scheme of a kernel reference, or IPE-L0108.
     ///
     /// A reference whose registry id types no scheme (`None` id, or an
-    /// `Unbacked` or `Withheld` row) fails closed with `Feature::Kernels`,
+    /// `Unbacked` row) fails closed with `Feature::Kernels`,
     /// the same shape lowering raises at `lower_callee`; there is no second
     /// source a scheme could come from. Extracted as a pure fn so the
     /// fail-closed arm is unit-testable — see `registry_miss_is_fail_closed`.

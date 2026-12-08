@@ -108,7 +108,7 @@ impl StdlibKernel {
     pub const fn row(self) -> Row {
         use ArgOrder::{ContainerFirst, IpeOrder};
         use KernelClass::{Db, Pure, Server, Tea, Terminal, Ui, Web};
-        use SchemeStatus::{Schemed, Unbacked, Withheld};
+        use SchemeStatus::{Schemed, Unbacked};
         use WebCapability::Raw;
         match self {
             Self::LogInfo => row!(
@@ -7587,14 +7587,6 @@ impl StdlibKernel {
                 None,
                 NO_SLOTS,
                 Schemed(&s::WEB_APP),
-            ),
-            Self::WebAppRouted => row!(
-                d("Web", "appRouted", 1, Web, "web_app_routed", IpeOrder),
-                PURE,
-                Some(ServedListenerKind::WebHost),
-                None,
-                NO_SLOTS,
-                Withheld,
             ),
             Self::WebEmbed => row!(
                 d("Web", "embed", 1, Web, "web_app", IpeOrder),
