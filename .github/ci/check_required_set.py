@@ -222,13 +222,16 @@ PULL_REQUEST: dict[str, object] = {
 MERGE_QUEUE: dict[str, object] = {
     # Each entry lands as one commit on `main`.
     "merge_method": "SQUASH",
-    # Every queued entry gets its own full run, so the runs in flight at once
-    # are this many; past what the runner pool carries, every run slows.
-    "max_entries_to_build": 2,
+    # Every queued entry gets its own full run on the combined tree of the
+    # entries ahead of it, so the runs in flight at once are this many. Under
+    # `ALLGREEN` the width changes throughput, never what is proven: the
+    # critical paths of this many entries overlap instead of running one after
+    # another, and an entry whose run outlasts the timeout is ejected.
+    "max_entries_to_build": 5,
     "min_entries_to_merge": 1,
-    # Under `ALLGREEN` a group merges only once each entry's own run is green,
-    # so a larger group than the build width buys nothing.
-    "max_entries_to_merge": 2,
+    # Under `ALLGREEN` a group merges only once each entry's own run is green;
+    # equal to the build width, so a green group is never split.
+    "max_entries_to_merge": 5,
     "min_entries_to_merge_wait_minutes": 5,
     # Each entry's own checks must pass: the strict policy stays off because
     # the queue builds every entry on the combined tree, and `HEADGREEN` would

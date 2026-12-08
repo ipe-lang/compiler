@@ -2352,6 +2352,7 @@ INLINE_DECIDERS: dict[tuple[str, str], str] = {
         'cargo nextest run --archive-file nextest.tar.zst --workspace-remap . --partition "count:$SHARD/4" --profile ci'
     ),
     ("ci.yml", "tsan"): "TSAN (build-std, concurrency-bearing crates)",
+    ("ci.yml", "wasi-confinement-macos"): "Run the WASI preopen confinement tests on macOS",
     ("ci.yml", "windows-check"): "cargo check --locked -p ipe -p ipe_fs_open -p ipe_sandbox --all-targets",
     ("ci.yml", "windows-test"): "Test the transfer containment and linkable build directory on Windows",
     ("playground.yml", "build"): "Build ipe-wasm (wasm32-unknown-unknown)",

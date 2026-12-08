@@ -195,6 +195,7 @@ PRODUCERS: tuple[Producer, ...] = (
         recovery="workflow_dispatch",
         gates=frozenset(
             {
+                "macos-arm64 (sandbox-exec / Seatbelt)",
                 "windows-x64 (Docker Windows container, process isolation)",
                 "freebsd-x64 (jail(8) inside vmactions VM)",
             }
@@ -212,6 +213,7 @@ PRODUCERS: tuple[Producer, ...] = (
                 "ruleset-drift",
                 "cache-budget",
                 "linux-arm64-tier2 (fifth platform — fail-closed refuse-to-certify proof)",
+                "wasi-confinement-macos",
             }
         ),
         non_blocking=frozenset(

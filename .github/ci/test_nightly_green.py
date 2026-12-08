@@ -786,6 +786,8 @@ SANDBOX_ID = 900 + ng.PRODUCERS.index(SANDBOX)
 STATIC_ID = 900 + ng.PRODUCERS.index(STATIC)
 RULESET_ID = 900 + ng.PRODUCERS.index(RULESET)
 WINDOWS = "windows-x64 (Docker Windows container, process isolation)"
+SEATBELT = "macos-arm64 (sandbox-exec / Seatbelt)"
+WASI_MACOS = "wasi-confinement-macos"
 
 
 class ProducerVerdictTest(unittest.TestCase):
@@ -809,6 +811,31 @@ class ProducerVerdictTest(unittest.TestCase):
                 jobs = {SANDBOX_ID: _gates_page(SANDBOX_ID, SANDBOX, **{WINDOWS: conclusion})}
                 reasons = _verdict(FakeApi(_listing(_run()), jobs=jobs))
                 self.assertTrue(any(WINDOWS in r and "admission-sandbox.yml" in r for r in reasons), reasons)
+
+    def test_macos_proofs_are_nightly_gates(self) -> None:
+        # The macOS proofs run after the merge, so `nightly-green` is the only
+        # place they block: each must be a gate of its producer.
+        self.assertIn(SEATBELT, SANDBOX.gates)
+        self.assertIn(WASI_MACOS, CI.gates)
+        self.assertNotIn(SEATBELT, SANDBOX.non_blocking)
+        self.assertNotIn(WASI_MACOS, CI.non_blocking)
+
+    def test_a_macos_proof_not_green_on_the_nightly_fails(self) -> None:
+        # A skipped, cancelled or red macOS proof is no proof: absent positive
+        # evidence of non-acquisition, the nightly is red.
+        for producer, rid, gate in ((SANDBOX, SANDBOX_ID, SEATBELT), (CI, 1, WASI_MACOS)):
+            for conclusion in ("skipped", "cancelled", "failure", "timed_out"):
+                with self.subTest(gate=gate, conclusion=conclusion):
+                    jobs = {rid: _gates_page(rid, producer, **{gate: conclusion})}
+                    reasons = _verdict(FakeApi(_listing(_run()), jobs=jobs))
+                    self.assertTrue(any(gate in r and producer.workflow in r for r in reasons), reasons)
+            with self.subTest(gate=gate, conclusion="absent"):
+                page = [_jobs_page(rid, *((g, "success") for g in sorted(producer.gates - {gate})))]
+                reasons = _verdict(FakeApi(_listing(_run()), jobs={rid: page}))
+                self.assertTrue(any(f"nightly-gate job {gate!r} did not run" in r for r in reasons), reasons)
+        # Control: the same pages with every gate green pass.
+        green = {SANDBOX_ID: _gates_page(SANDBOX_ID, SANDBOX), 1: _gates_page(1, CI)}
+        self.assertEqual(_verdict(FakeApi(_listing(_run()), jobs=green)), [])
 
     def test_stale_producer_fails(self) -> None:
         for producer in (SANDBOX, STATIC, RULESET):

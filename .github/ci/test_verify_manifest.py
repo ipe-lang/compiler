@@ -2864,6 +2864,13 @@ def _pr_rule(**over: object) -> dict:
     return {"type": "pull_request", "parameters": params}
 
 
+def _queue_pin(key: str) -> object:
+    """The pinned value of merge-queue parameter `key` (`check_required_set.MERGE_QUEUE`)."""
+    import check_required_set  # noqa: PLC0415  # sibling module; SSOT of the queue pins
+
+    return check_required_set.MERGE_QUEUE[key]
+
+
 def _queue_rule(**over: object) -> dict:
     """The pinned `merge_queue` rule (`check_required_set.MERGE_QUEUE`), with `over` applied."""
     import check_required_set  # noqa: PLC0415  # sibling module; SSOT of the queue pins
@@ -3038,6 +3045,10 @@ class TestSsotOutputTools(unittest.TestCase):
 
         rsc = _status_rule([])
         without_queue = _with_rules(("merge_queue", None))
+        # Derived from the pin, so raising the pin never turns a drift into
+        # the pinned value itself.
+        build_pin = _queue_pin("max_entries_to_build")
+        self.assertIsInstance(build_pin, int)
         for label, rs in (
             ("missing context", checks()),
             ("extra context", checks(_PAIR_A, {"context": "b", "integration_id": 15368})),
@@ -3066,8 +3077,9 @@ class TestSsotOutputTools(unittest.TestCase):
             ("status param missing", _with_rules(("required_status_checks", {"type": "required_status_checks", "parameters": {"required_status_checks": [_PAIR_A]}}))),
             ("head-green queue", _with_rules(("merge_queue", _queue_rule(grouping_strategy="HEADGREEN")))),
             ("queue param unread", _with_rules(("merge_queue", _queue_rule(frob=1)))),
-            ("queue param mistyped", _with_rules(("merge_queue", _queue_rule(max_entries_to_build="5")))),
-            ("queue built wider", _with_rules(("merge_queue", _queue_rule(max_entries_to_build=3)))),
+            ("queue param mistyped", _with_rules(("merge_queue", _queue_rule(max_entries_to_build=str(build_pin))))),
+            ("queue built wider", _with_rules(("merge_queue", _queue_rule(max_entries_to_build=build_pin + 1)))),
+            ("queue built narrower", _with_rules(("merge_queue", _queue_rule(max_entries_to_build=build_pin - 1)))),
             ("queue timeout changed", _with_rules(("merge_queue", _queue_rule(check_response_timeout_minutes=90)))),
             ("review param unread", _with_rules(("pull_request", _pr_rule(frob=True)))),
             ("review param mistyped", _with_rules(("pull_request", _pr_rule(required_approving_review_count=True)))),
@@ -4716,6 +4728,58 @@ class TestPhaseRouting(unittest.TestCase):
             "    needs: [changes, test]\n    if: needs.changes.outputs.post_merge == 'true'",
             "needs phase verdict 'test'",
         )
+
+    # The macOS proofs: post-merge `nightly-gate` jobs, never a required
+    # context themselves, never needing a cheap-phase job.
+    _MAC_SEATBELT = "macos-arm64 (sandbox-exec / Seatbelt)"
+
+    def _with_macos(self, job: str) -> str:
+        self.assertIn("  cancel:\n", _PH_OK)
+        quick = (
+            "  quick-check:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    needs: changes\n"
+            "    if: needs.changes.outputs.cheap == 'true'\n"
+            "    steps:\n      - run: echo check\n"
+        )
+        return _PH_OK.replace("  cancel:\n", quick + job + "  cancel:\n", 1)
+
+    def _macos_job(self, jid: str, *, phase: str, needs: str = "changes", name: str | None = None) -> str:
+        return (
+            f"  {jid}:\n"
+            + (f"    name: {name}\n" if name else "")
+            + "    runs-on: macos-latest\n"
+            f"    needs: {needs}\n"
+            f"    if: needs.changes.outputs.{phase} == 'true' && needs.changes.outputs.code == 'true'\n"
+            "    steps:\n      - run: echo proof\n"
+        )
+
+    def test_post_merge_macos_proofs_pass(self) -> None:
+        content = self._with_macos(
+            self._macos_job("macos-arm64-jail", phase="post_merge", name=self._MAC_SEATBELT)
+            + self._macos_job("wasi-confinement-macos", phase="post_merge")
+        )
+        self.assertEqual(self.errors(content), [])
+
+    def test_post_merge_macos_proof_reporting_a_gate_refused(self) -> None:
+        content = self._with_macos(self._macos_job("macos-arm64-jail", phase="post_merge", name=self._MAC_SEATBELT))
+        errors = self.errors(content, gates=_PH_GATES | {self._MAC_SEATBELT})
+        needle = f"reports required context {self._MAC_SEATBELT!r} from the post_merge phase"
+        self.assertTrue(any(needle in e for e in errors), errors)
+
+    def test_tests_phase_macos_proof_without_a_verdict_refused(self) -> None:
+        content = self._with_macos(self._macos_job("wasi-confinement-macos", phase="tests"))
+        errors = self.errors(content)
+        needle = "tests-phase job 'wasi-confinement-macos' is aggregated by no required phase verdict"
+        self.assertTrue(any(needle in e for e in errors), errors)
+
+    def test_post_merge_macos_proof_needing_quick_check_refused(self) -> None:
+        content = self._with_macos(
+            self._macos_job("wasi-confinement-macos", phase="post_merge", needs="[changes, quick-check]")
+        )
+        errors = self.errors(content)
+        needle = "job 'wasi-confinement-macos' (post_merge) needs 'quick-check' (cheap)"
+        self.assertTrue(any(needle in e for e in errors), errors)
 
     def test_check_8_still_refuses_a_bare_pr_tier(self) -> None:
         """The canonical phase outputs are exempt from check 8's bare-PR lint;

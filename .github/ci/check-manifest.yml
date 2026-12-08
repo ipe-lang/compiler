@@ -185,8 +185,7 @@ checks:
             IPE_E2E: "1"
             IPE_RUNTIME_DIR: "{repo_root}/src/runtime/rust/src"
             IPE_ORACLE_SHARED_TARGET: "{oracle_target}"
-        - cmd: cargo nextest run --locked -p ipe --features wasi_run --profile ci --test wasi_target_seal --no-tests=fail -E 'test(/^preopen_confinement_/)'
-    aggregates: [test-prep, test-run, wasi-run, wasi-confinement-macos, windows-test]
+    aggregates: [test-prep, test-run, wasi-run, windows-test]
   - context: artifact-guard
     disposition: gate
     producer: ci.yml
@@ -564,14 +563,6 @@ checks:
       ci-only: platform
     guards: Security
     aggregates: [linux-arm64-jail]
-  - context: "macos-arm64 (sandbox-exec / Seatbelt)"
-    job: macos-arm64
-    disposition: gate
-    producer: admission-sandbox.yml
-    local:
-      ci-only: platform
-    guards: Security
-    aggregates: [macos-arm64-jail]
 
   # ── Nightly enforcement (per-change gate) ─────────────────────────────────
   # Red unless the latest nightly on main is green and fresh, or this change's
@@ -690,10 +681,22 @@ checks:
   # hosted runner lacks, so those platforms' build/run-jail containment is
   # verified out-of-band (release checklist) rather than as a CI status context;
   # macos-arm64 (sandbox-exec / Seatbelt) in admission-sandbox.yml is the
-  # required macOS containment proof.
+  # nightly macOS containment proof, blocking every merge through
+  # `nightly-green` while it is red on main.
   - context: "linux-arm64-tier2 (fifth platform — fail-closed refuse-to-certify proof)"
     disposition: nightly-gate
     producer: ci.yml
+    guards: Security
+  - context: wasi-confinement-macos
+    disposition: nightly-gate
+    producer: ci.yml
+    guards: >-
+      Security — the WASI preopen confines a guest to the tree it is handed
+      under macOS, where the engine's userspace path resolver (not the
+      kernel's `openat2`) resolves every guest path.
+  - context: "macos-arm64 (sandbox-exec / Seatbelt)"
+    disposition: nightly-gate
+    producer: admission-sandbox.yml
     guards: Security
   - context: "windows-x64 (Docker Windows container, process isolation)"
     disposition: nightly-gate
