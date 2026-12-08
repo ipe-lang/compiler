@@ -1264,7 +1264,8 @@ class SandboxUnacquiredTest(unittest.TestCase):
 
     def test_signature_is_nightly_greens_constant(self) -> None:
         """The retry signature is `nightly_green.NOT_ACQUIRED_MESSAGE` itself, never a hand copy."""
-        self.assertIs(rp._nightly_green(), ng)
+        # By file, not identity: another test module may load its own copy into `sys.modules`.
+        self.assertEqual(os.path.realpath(rp._nightly_green().__file__), os.path.realpath(ng.__file__))
         with open(rp.__file__, encoding="utf-8") as fh:
             source = fh.read()
         self.assertNotIn(ng.NOT_ACQUIRED_MESSAGE, source)
@@ -1274,6 +1275,26 @@ class SandboxUnacquiredTest(unittest.TestCase):
         self.assertTrue(rp.unacquired_only([UNACQUIRED_JOB], {jid: exact}.get))
         padded = [{"annotation_level": "failure", "message": ng.NOT_ACQUIRED_MESSAGE + " "}]
         self.assertFalse(rp.unacquired_only([UNACQUIRED_JOB], {jid: padded}.get))
+
+    def test_off_default_branch_or_fork_not_retried(self) -> None:
+        """A never-acquired run off the default branch, or from another repository, proves nothing about main."""
+        for obj in (
+            _run_obj(path=SANDBOX, event="schedule", branch="feature"),
+            _run_obj(path=SANDBOX, event="schedule", head_repo=8),
+        ):
+            with self.subTest(obj):
+                self.assertEqual(_sandbox(obj, [UNACQUIRED_JOB]), rp.NO_ACTION)
+        d = rp.decide_run(
+            rp.parse_run(_run_obj(path=SANDBOX, event="schedule")),
+            None,
+            lambda: [9],
+            lambda: [],
+            lambda _j, c: rp.scan([TS + "No space left on device"], c),
+            lambda: True,
+        )
+        self.assertEqual(d, rp.NO_ACTION)
+        self.assertTrue(rp.needs_default_branch([w for w in rp.WATCHED if w.path == SANDBOX][0]))
+        self.assertFalse(rp.needs_default_branch(rp.WATCHED[0]))
 
     def test_sandbox_row_shape(self) -> None:
         rows = [w for w in rp.WATCHED if w.path == SANDBOX]
@@ -1294,6 +1315,8 @@ class SandboxUnacquiredTest(unittest.TestCase):
 
         def gh(args: list[str]) -> str:
             seen.append(args)
+            if args[0] == "repos/a/b":
+                return json.dumps({"default_branch": "main"})
             if args[0] == "repos/a/b/actions/runs/5":
                 return json.dumps(_run_obj(path=SANDBOX, event="schedule"))
             if args[0] == f"repos/a/b/check-runs/{UNACQUIRED_JOB['id']}/annotations?per_page={ng.ANNOTATIONS_PAGE}":
@@ -1308,7 +1331,8 @@ class SandboxUnacquiredTest(unittest.TestCase):
             self.assertEqual(rp.run_decide("a/b", "5"), rp.Decision(rp.Action.RERUN_FAILED))
         finally:
             rp._gh_text = old
-        self.assertNotIn(["repos/a/b"], seen)
+        self.assertIn(["repos/a/b"], seen)
+        self.assertIn([ng.annotations_path("a/b", UNACQUIRED_JOB["id"])], seen)
 
     def test_malformed_job_docs_refused(self) -> None:
         for text in ("not json", "[1]", '{"id": 0}', '{"id": true}', '{"name": "x"}', '{"id": 3}\n{"id": 3}'):

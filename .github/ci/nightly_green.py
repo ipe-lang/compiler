@@ -733,7 +733,8 @@ def _jobs_sized(repo: str, rid: int, attempt: int, size: int) -> list[dict]:
     return jobs_of(pages, rid, attempt)
 
 
-def _annotations_path(repo: str, job_id: int) -> str:
+def annotations_path(repo: str, job_id: int) -> str:
+    """The one annotation read of a check run; `rerun_policy.py` reads through it too."""
     return f"repos/{repo}/check-runs/{job_id}/annotations?per_page={ANNOTATIONS_PAGE}"
 
 
@@ -745,7 +746,7 @@ def _acquisition(repo: str, job: dict) -> Acquisition:
     if not _unacquired_shape(job):
         return Acquired()
     try:
-        annotations = _gh_json(_annotations_path(repo, job["id"]))
+        annotations = _gh_json(annotations_path(repo, job["id"]))
     except NightlyError:
         return Acquired()
     return acquisition(job, annotations)

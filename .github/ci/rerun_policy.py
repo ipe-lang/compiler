@@ -506,20 +506,26 @@ def watched_for(path: str) -> Watched | None:
     return rows[0] if len(rows) == 1 else None
 
 
+def needs_default_branch(row: Watched) -> bool:
+    """Whether `row` recovers only a run of this repository's default branch:
+    a dispatch, which builds that branch, and a never-acquired run, whose
+    retry exists to give `nightly-green` fresh evidence about it."""
+    return row.action is Action.DISPATCH or isinstance(row.proof, UnacquiredProof)
+
+
 def eligible(facts: RunFacts, row: Watched, default_branch: str | None) -> bool:
     """A first attempt of one of the row's events, never a merge-group run;
-    a dispatch also needs the default branch of this repository."""
+    a row that `needs_default_branch` also needs the default branch of this
+    repository."""
     if facts.run_attempt != 1 or facts.event is Event.MERGE_GROUP or facts.event not in row.events:
         return False
-    match row.action:
-        case Action.RERUN_FAILED:
-            return True
-        case Action.DISPATCH:
-            return (
-                default_branch is not None
-                and facts.head_branch == default_branch
-                and facts.head_repository_id == facts.repository_id
-            )
+    if not needs_default_branch(row):
+        return True
+    return (
+        default_branch is not None
+        and facts.head_branch == default_branch
+        and facts.head_repository_id == facts.repository_id
+    )
 
 
 @dataclass(frozen=True)
@@ -700,9 +706,8 @@ def parse_job_docs(text: str) -> list[dict]:
 
 def _annotations(repo: str, job_id: int) -> object:
     """One check run's annotation listing, or None when unreadable."""
-    path = f"repos/{repo}/check-runs/{job_id}/annotations?per_page={_nightly_green().ANNOTATIONS_PAGE}"
     try:
-        return _gh_json([path])
+        return _gh_json([_nightly_green().annotations_path(repo, job_id)])
     except (PolicyError, OSError, subprocess.SubprocessError):
         return None
 
@@ -730,12 +735,7 @@ def run_decide(repo: str, run_id: str) -> Decision:
     row = watched_for(facts.path)
     if row is None:
         return NO_ACTION
-    default_branch: str | None = None
-    match row.action:
-        case Action.RERUN_FAILED:
-            pass
-        case Action.DISPATCH:
-            default_branch = _default_branch(repo)
+    default_branch = _default_branch(repo) if needs_default_branch(row) else None
     jobs = f"repos/{repo}/actions/runs/{run_id}/attempts/1/jobs"
     return decide_run(
         facts,

@@ -1707,7 +1707,7 @@ class AcquisitionTest(unittest.TestCase):
             self.assertEqual(reads, [])
             job = _unacquired_job(5, ASAN)
             self.assertEqual(ng._acquisition(REPO, job), ng.NotAcquired(job["id"]))
-        self.assertEqual(reads, [ng._annotations_path(REPO, job["id"])])
+        self.assertEqual(reads, [ng.annotations_path(REPO, job["id"])])
 
     def test_unreadable_annotations_are_acquired(self) -> None:
         for failure in (
