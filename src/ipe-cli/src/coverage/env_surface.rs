@@ -127,10 +127,13 @@ const fn kind_rank(item: &EnvItem) -> u8 {
 ///   the registries names (its item path, or the bare key in a file that
 ///   imports from a registry) or a registry function's body names, plus
 ///   `rust_literals` and every shell reference (`$IPE_…`, `${IPE_…}`, or an
-///   `IPE_…=` assignment) under the trees or in a workspace-root script. A
-///   declaration a build or sweep script consumes is read by the tree even when no Rust reads it, so
-///   read-in-code checks against this wider set. Shell references do NOT widen
-///   the orphan scope: a script-local build variable is not an operator env var.
+///   `IPE_…=` assignment) under the trees or in a workspace-root script to a
+///   toolchain (`ipe_env`) entry. A toolchain declaration a build or sweep
+///   script consumes is read by the tree even when no Rust reads it; a runtime
+///   declaration is read only by the runtime or emitted code, so a script that
+///   merely exports it keeps no runtime entry alive. Shell references do NOT
+///   widen the orphan scope: a script-local build variable is not an operator
+///   env var.
 /// - `mentions` — every `IPE_*` token in a Rust file outside the authoring
 ///   files, in any position, so an exclusion naming an emitted symbol (no
 ///   literal of its own) is still seen in use.
@@ -159,19 +162,20 @@ impl SourceReads {
         Self::scan_in(
             &[workspace_path("src"), workspace_path("tools")],
             &workspace_path(""),
+            &toolchain_names(),
         )
     }
 
     /// Scan every `.rs`, `.sh`, and `.bash` file under `roots`, or refuse the scan.
     #[cfg(test)]
     fn scan_roots(roots: &[PathBuf]) -> Self {
-        Self::scan_in(roots, Path::new(""))
+        Self::scan_in(roots, Path::new(""), &toolchain_names())
     }
 
     /// Scan every `.rs`, `.sh`, and `.bash` file under `roots` and every shell
     /// script directly in `scripts_dir` (none when it is empty), or refuse the
-    /// scan.
-    fn scan_in(roots: &[PathBuf], scripts_dir: &Path) -> Self {
+    /// scan. A shell reference reads only a name `toolchain` declares.
+    fn scan_in(roots: &[PathBuf], scripts_dir: &Path, toolchain: &BTreeSet<&str>) -> Self {
         let mut acc = ScanAcc::default();
         let scanned = roots
             .iter()
@@ -180,6 +184,12 @@ impl SourceReads {
             .map(|()| {
                 acc.resolve_registry_aliases();
                 acc.all_reads.extend(acc.rust_literals.iter().cloned());
+                acc.all_reads.extend(
+                    acc.shell_refs
+                        .iter()
+                        .filter(|name| toolchain.contains(name.as_str()))
+                        .cloned(),
+                );
                 acc.all_reads.extend(
                     acc.key_names
                         .iter()
@@ -251,11 +261,22 @@ impl SourceReads {
     }
 }
 
+/// The names the toolchain registry (`ipe_env::registry`) declares: the only
+/// entries a shell script can read.
+fn toolchain_names() -> BTreeSet<&'static str> {
+    ipe_env::registry::ENTRIES
+        .iter()
+        .map(|key| key.name())
+        .collect()
+}
+
 /// A mutable accumulator threaded through the tree walk.
 #[derive(Default)]
 struct ScanAcc {
     rust_literals: BTreeSet<String>,
     all_reads: BTreeSet<String>,
+    /// Every `IPE_*` name a shell script references, of either registry.
+    shell_refs: BTreeSet<String>,
     mentions: BTreeSet<String>,
     /// Each registry key's item name with the variable it declares.
     key_names: Vec<(String, String)>,
@@ -312,7 +333,7 @@ fn scan_top_level_scripts(dir: &Path, acc: &mut ScanAcc) -> Result<(), TreeRefus
         );
         if is_script && path.is_file() {
             let src = std::fs::read_to_string(&path).map_err(refusal(&path))?;
-            acc.all_reads.extend(extract_ipe_shell_refs(&src));
+            acc.shell_refs.extend(extract_ipe_shell_refs(&src));
         }
     }
     Ok(())
@@ -386,9 +407,7 @@ fn scan_tree(root: &Path, acc: &mut ScanAcc) -> Result<(), TreeRefusal> {
                 }
             }
             Some("sh" | "bash") => {
-                for name in extract_ipe_shell_refs(src) {
-                    acc.all_reads.insert(name);
-                }
+                acc.shell_refs.extend(extract_ipe_shell_refs(src));
             }
             _ => {}
         }
@@ -826,8 +845,34 @@ mod tests {
         let missing = scan_top_level_scripts(&dir.join("absent"), &mut ScanAcc::default());
         let _ = std::fs::remove_dir_all(&dir);
         assert!(matches!(outcome, Ok(())));
-        assert!(acc.all_reads.contains(name));
-        assert!(!acc.all_reads.contains(nested));
+        assert!(acc.shell_refs.contains(name));
+        assert!(!acc.shell_refs.contains(nested));
         assert!(matches!(missing, Err(TreeRefusal::Read { .. })));
+    }
+
+    /// A shell reference reads a toolchain entry but never a runtime entry: a
+    /// script that only exports a runtime variable leaves it dead.
+    #[test]
+    fn a_shell_reference_reads_only_a_toolchain_entry() {
+        let dir = ipe_test_temp::temp_root()
+            .join(format!("ipe-env-surface-shell-kind-{}", std::process::id()));
+        let tool = concat!("IPE", "_PROBE_TOOLCHAIN");
+        let runtime = concat!("IPE", "_PROBE_RUNTIME_SECRET");
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        assert!(
+            std::fs::write(
+                dir.join("checks.sh"),
+                format!("export {runtime}=\"${{{runtime}:-x}}\"\necho ${tool}\n"),
+            )
+            .is_ok()
+        );
+        let toolchain = BTreeSet::from([tool]);
+        let reads = SourceReads::scan_in(std::slice::from_ref(&dir), Path::new(""), &toolchain);
+        let _ = std::fs::remove_dir_all(&dir);
+        let all = reads.all_reads();
+        assert!(all.is_ok(), "{all:?}");
+        let Ok(all) = all else { return };
+        assert!(all.contains(tool), "{all:?}");
+        assert!(!all.contains(runtime), "{all:?}");
     }
 }
