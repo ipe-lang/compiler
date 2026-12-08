@@ -4328,9 +4328,26 @@ pub fn emit_ui_plan(
     }
 }
 
-/// `decode_succeed` over an N-ary function, curried through the runtime's qualified `curry{n}`.
-fn decode_succeed_curried(n: usize, function: &str) -> String {
-    format!("decode_succeed(ipe_runtime::json::curry{n}({function}))")
+/// The runtime helper currying an `n`-parameter `succeed` constructor.
+///
+/// # Errors
+/// [`Diagnostic::CompilerBug`] when no helper exists: lowering refuses such a
+/// constructor first (IPE-L0121), so reaching here means that refusal was
+/// bypassed, and the emitter fails closed rather than name a missing helper.
+fn succeed_curry_fn(n: usize) -> DResult<&'static str> {
+    ipe_kernels::decode_succeed_curry_fn(n).ok_or_else(|| Diagnostic::CompilerBug {
+        where_: "ipe_backend_rust::succeed_curry_fn",
+        detail: format!(
+            "a `succeed` constructor of {n} parameters reached emit; lowering refuses \
+             more than {} (IPE-L0121)",
+            ipe_kernels::DECODE_SUCCEED_MAX_ARITY
+        ),
+    })
+}
+
+/// `decode_succeed` over a function, curried through the runtime's qualified `curry` helper.
+fn decode_succeed_curried(curry: &str, function: &str) -> String {
+    format!("decode_succeed(ipe_runtime::json::{curry}({function}))")
 }
 
 /// Handle JSON / Db decoder kernel calls that require custom argument wrapping.
@@ -4349,8 +4366,9 @@ fn decode_succeed_curried(n: usize, function: &str) -> String {
 ///   2. Lambda with N params → `decode_succeed(ipe_runtime::json::curry{n}(move |p1: T1, …| -> R { body }))`
 ///   3. Any other value → `decode_succeed({ let __ipe_succeed = <arg>; Box::new(move || __ipe_succeed.clone()) })`
 ///
-///   Cases 1+2 are fail-closed when N > 10 via [`LowerError::DecodeSucceedArityTooHigh`]
-///   (no `curry11` exists in the runtime).
+///   Cases 1+2 fail closed when the runtime has no `curry{n}` helper
+///   ([`ipe_kernels::DECODE_SUCCEED_CURRY_FNS`]); lowering refuses that constructor
+///   first (IPE-L0121).
 ///
 /// * **`JsonDecList`** — `decode_list` expects `impl Fn() -> Decoder<E, T> + Send`
 ///   (a factory) rather than the decoder value. Wraps the argument in a
@@ -4406,27 +4424,15 @@ pub fn emit_json_decoder_call(
                 callee: fn_callee,
                 ty: IrType::Fun(params, _),
             } if !params.is_empty() => {
-                let n = params.len();
-                if n > 10 {
-                    return Err(Diagnostic::Lower {
-                        span: Span::DUMMY,
-                        msg: LowerError::DecodeSucceedArityTooHigh { n },
-                    });
-                }
+                let curry = succeed_curry_fn(params.len())?;
                 let fn_name = func_value_name(ctx, fn_callee)?;
-                return Ok(Some(decode_succeed_curried(n, &fn_name)));
+                return Ok(Some(decode_succeed_curried(curry, &fn_name)));
             }
             // Case 2: lambda — curry{n}(move |params| -> ret { body })
             Expr::Lambda { params, ret, body } if !params.is_empty() => {
-                let n = params.len();
-                if n > 10 {
-                    return Err(Diagnostic::Lower {
-                        span: Span::DUMMY,
-                        msg: LowerError::DecodeSucceedArityTooHigh { n },
-                    });
-                }
+                let curry = succeed_curry_fn(params.len())?;
                 let closure = emit_lambda_unboxed(ctx, params, ret, body, indent, child, generics)?;
-                return Ok(Some(decode_succeed_curried(n, &closure)));
+                return Ok(Some(decode_succeed_curried(curry, &closure)));
             }
             // Case 2b: an `Arc`-carried function payload (the lowerer eta-expands
             // a non-literal function-value leaf here — a let-bound name, a field
@@ -4443,13 +4449,7 @@ pub fn emit_json_decoder_call(
             // Every function leaf renders with `+ Send + Sync` (`emit_types`
             // `IrType::Fun`), so this holds by construction.
             Expr::SharedLambda { params, ret, body } if !params.is_empty() => {
-                let n = params.len();
-                if n > 10 {
-                    return Err(Diagnostic::Lower {
-                        span: Span::DUMMY,
-                        msg: LowerError::DecodeSucceedArityTooHigh { n },
-                    });
-                }
+                let curry = succeed_curry_fn(params.len())?;
                 let arc = emit_shared_lambda(ctx, params, ret, body, indent, child, generics)?;
                 let mut param_decls = Vec::with_capacity(params.len());
                 let mut param_names = Vec::with_capacity(params.len());
@@ -4464,7 +4464,7 @@ pub fn emit_json_decoder_call(
                 let wrapper = format!(
                     "{{ let __ipe_succeed = {arc}; move |{params}| -> {ret_s} {{ (__ipe_succeed)({args}) }} }}"
                 );
-                return Ok(Some(decode_succeed_curried(n, &wrapper)));
+                return Ok(Some(decode_succeed_curried(curry, &wrapper)));
             }
             // Case 3: any other value — factory-wrap so it is called per run.
             // Turbofish `<IpeError, _>` pins the error type when there is no
@@ -4576,5 +4576,45 @@ mod tests {
             "DbDefaultMigration's class changed; the dispatcher probes emit_db_call \
              in the Pure arm for it — revisit that probe (expr.rs + kernel_calls.rs).",
         );
+    }
+
+    /// The runtime source the emitted `decode_succeed` curry helpers live in.
+    const RUNTIME_JSON_RS: &str = include_str!("../../../../../runtime/rust/src/json.rs");
+
+    /// Whether the runtime's `json.rs` defines the curry helper `name`, by hand or through `define_curry!`.
+    fn runtime_defines(name: &str) -> bool {
+        RUNTIME_JSON_RS.contains(&format!("pub fn {name}<"))
+            || RUNTIME_JSON_RS.contains(&format!("define_curry!({name};"))
+            || RUNTIME_JSON_RS.contains(&format!("define_curry!(\n    {name};"))
+    }
+
+    /// The runtime defines exactly the curry helpers the emitter names: every one in
+    /// `DECODE_SUCCEED_CURRY_FNS`, and none past `DECODE_SUCCEED_MAX_ARITY`.
+    #[test]
+    fn runtime_defines_exactly_the_succeed_curry_helpers() {
+        for name in ipe_kernels::DECODE_SUCCEED_CURRY_FNS {
+            assert!(
+                runtime_defines(name),
+                "ipe_runtime::json must define `{name}`, which the emitter names"
+            );
+        }
+        let past = format!("curry{}", ipe_kernels::DECODE_SUCCEED_MAX_ARITY + 1);
+        assert!(
+            !runtime_defines(&past),
+            "ipe_runtime::json defines `{past}`; raise DECODE_SUCCEED_MAX_ARITY with it"
+        );
+    }
+
+    /// The emitter names a helper for every arity up to the cap and fails closed past it.
+    #[test]
+    fn succeed_curry_fn_fails_closed_past_the_cap() {
+        let max = ipe_kernels::DECODE_SUCCEED_MAX_ARITY;
+        assert!(matches!(super::succeed_curry_fn(1), Ok("curry1")));
+        assert!(super::succeed_curry_fn(max).is_ok());
+        assert!(matches!(
+            super::succeed_curry_fn(max + 1),
+            Err(ipe_diagnostics::Diagnostic::CompilerBug { .. })
+        ));
+        assert!(super::succeed_curry_fn(0).is_err());
     }
 }

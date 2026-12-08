@@ -84,10 +84,6 @@
     "integration_id": 15368
   },
   {
-    "context": "macos-arm64 (sandbox-exec / Seatbelt)",
-    "integration_id": 15368
-  },
-  {
     "context": "manifest-lock-consistency",
     "integration_id": 15368
   },

@@ -3,8 +3,9 @@
 The status checks `main` requires are **derived from** `ci/check-manifest.yml`:
 one `{context, integration_id}` pair per `gate` and `gate-external` entry,
 sorted by context. `ci/check_required_set.py` is the one derivation;
-`ci/required-set.json` is its committed output, in the exact shape of a
-ruleset's `required_status_checks` parameter.
+`ci/required-set.json` is its committed output, written by
+`ci/generate_wiring.py --write`, in the exact shape of a ruleset's
+`required_status_checks` parameter.
 
 `integration_id` pins which GitHub App may satisfy a required check. A `gate`
 is posted by a workflow, so it carries the GitHub Actions app id
@@ -20,6 +21,7 @@ the pair, not the name, is what every comparison below checks.
 |----------|----------|------|
 | `verify-manifest.py` check 4 | manifest ⇄ `required-set.json` | `artifact-guard`, the local gate |
 | `check_required_set.py` | manifest ⇄ `required-set.json` | `artifact-guard` |
+| `generate_wiring.py --check` | manifest ⇄ `required-set.json`, byte for byte | `artifact-guard`, the local gate |
 | `check_required_set.py --fetch` | manifest ⇄ the live ruleset | `ruleset-drift` job in `ci.yml` |
 | `check_required_set.py --fetch-admin` | manifest ⇄ the live ruleset, `bypass_actors` included | `ruleset-admin-read` job in `ruleset-admin-read.yml`, nightly |
 
@@ -116,9 +118,9 @@ exactly this block (`test_check_required_set.py` proves it equals
 ```json
 {
   "merge_method": "SQUASH",
-  "max_entries_to_build": 2,
+  "max_entries_to_build": 5,
   "min_entries_to_merge": 1,
-  "max_entries_to_merge": 2,
+  "max_entries_to_merge": 5,
   "min_entries_to_merge_wait_minutes": 5,
   "grouping_strategy": "ALLGREEN",
   "check_response_timeout_minutes": 240
@@ -153,7 +155,7 @@ it sets the required pairs to `required-set.json`. Until the `PUT`,
 ## Changing the required set
 
 1. Change the entry's disposition in `ci/check-manifest.yml`.
-2. `python3 .github/ci/check_required_set.py --write` and commit the result
+2. `python3 .github/ci/generate_wiring.py --write` and commit the result
    with the manifest change.
 3. The repository owner applies the set to the live ruleset. Editing a
    ruleset is a security-relevant change, so no workflow token does it:
@@ -173,8 +175,8 @@ it sets the required pairs to `required-set.json`. Until the `PUT`,
    `required-set.json` that differs from the manifest, printing nothing; it
    prints the body only once that body, re-parsed, requires exactly
    `required-set.json`. Review `/tmp/rs-new.json` before the `PUT`: it
-   rewrites the whole ruleset. No workflow runs `--render-put` or `--write`
-   (`MAINTAINER_TOOLS` in `verify-manifest.py`).
+   rewrites the whole ruleset. No workflow runs `--render-put` or
+   `generate_wiring.py --write` (`MAINTAINER_TOOLS` in `verify-manifest.py`).
 
 ## Break glass: a red nightly that only a merge can fix
 
@@ -204,8 +206,13 @@ refreshes the run's age. The repository owner breaks the loop:
 - `windows-static` and `freebsd-cross` (`static.yml`) set
   `continue-on-error: true`, so a red reports green even to `ci-health`.
   Dropping `continue-on-error` is the fix; it is the `release` owner's.
-- The macOS, Windows, and FreeBSD Tier-2 jail proofs are not CI contexts:
-  they need a real-OS substrate a GitHub-hosted runner lacks, so their
-  containment is verified by the release checklist until such runners exist
-  (`#2247`, `#2248`, `#2249`). `macos-arm64` (Seatbelt) and the Linux Tier-2
-  jails are the containment proofs CI produces.
+- The macOS (Seatbelt), Windows and FreeBSD admission jail proofs
+  (`admission-sandbox.yml`) and the macOS WASI preopen confinement proof
+  (`wasi-confinement-macos`) are `nightly-gate` contexts: they run after the
+  merge, and a red one blocks every merge through `nightly-green`. The Linux
+  x64 and arm64 admission jails and the Linux x64 Tier-2 jail are per-change
+  proofs inside the required set; the arm64 Tier-2 refuse-to-certify proof is
+  a `nightly-gate` context.
+- The macOS, Windows and FreeBSD Tier-2 build and run jails are not CI
+  contexts: they need a real-OS substrate a GitHub-hosted runner lacks, so
+  their containment is verified by the release checklist.

@@ -507,12 +507,11 @@ where
 /// before the first space serves every routable method over the whole
 /// trimmed spec.
 pub fn api_spec_parts(spec: &str) -> (AuthorMethod, String) {
-    // split_once is total by construction — no raw `spec[..idx]` range slice
-    // (the restriction-lint footgun if the delimiter ever became multi-byte).
-    match spec.split_once(' ') {
-        Some((m, p)) if !m.is_empty() => (author_method(m.trim()), p.trim().to_string()),
-        _ => (Ok(EndpointMethod::Any), spec.trim().to_string()),
-    }
+    let (method, path) = crate::encoding::api_spec_split(spec);
+    (
+        method.map_or(Ok(EndpointMethod::Any), author_method),
+        path.to_owned(),
+    )
 }
 
 /// Server.static : String -> String -> Route  (urlPrefix, dir)

@@ -56,9 +56,10 @@ tools/scripts/gate full       # the whole CI mirror (`IPE_E2E=1` included)
 ```
 - The pre-PR gate is `gate affected`. CI's PR run and its merge-queue re-run on
   the combined tree are the full check, so `gate full` is not a pre-PR step.
-  A branch touching jail/sandbox, the browser runtime, or the registry also runs
-  the one full-tier job trusted-author PRs skip: `audit_native`
-  (`linux-x64-tier2`), `browser-e2e`, or `registry-admission`.
+  After its run the gate lists every check CI will run for your change that
+  the tier does not reproduce, with the command to run it locally when one
+  exists — run those it names. Which checks a path forces is one table,
+  `.github/ci/relevance.py`, read by CI's skip decision and the gate alike.
 - An infra-flake CI red is re-run with `gh run rerun <id> --failed`.
 - The commands are the `local:` blocks of `.github/ci/check-manifest.yml`, each
   verified against the CI step it mirrors; `--plan` prints them without running.

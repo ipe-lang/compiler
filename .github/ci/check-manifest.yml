@@ -21,7 +21,9 @@
 # they are covered by their `aggregator` (the single promotable context) so the
 # matrix legs are marked `internal: true` and excluded from the required set.
 # `aggregates` names job ids of the producer (never context names): exactly the
-# aggregator job's `needs:` minus `changes`, under an `if: always()` aggregator.
+# aggregator job's `needs:` minus `changes`, in order, under an `if: always()`
+# aggregator. `.github/ci/generate_wiring.py` generates that aggregator job
+# from the entry; `job` names its job id when the context is not one.
 #
 # `owner` is required for every `informational` entry (who watches its surface).
 # `guards` records the Security / Soundness / SEAL invariant a check protects;
@@ -183,8 +185,7 @@ checks:
             IPE_E2E: "1"
             IPE_RUNTIME_DIR: "{repo_root}/src/runtime/rust/src"
             IPE_ORACLE_SHARED_TARGET: "{oracle_target}"
-        - cmd: cargo nextest run --locked -p ipe --features wasi_run --profile ci --test wasi_target_seal --no-tests=fail -E 'test(/^preopen_confinement_/)'
-    aggregates: [test-prep, test-run, wasi-run, wasi-confinement-macos, windows-test]
+    aggregates: [test-prep, test-run, wasi-run, windows-test]
   - context: artifact-guard
     disposition: gate
     producer: ci.yml
@@ -213,6 +214,8 @@ checks:
         - python3 .github/ci/test_supply_chain_scope.py -v
         - python3 .github/ci/test_example_contract.py -v
         - python3 .github/ci/check_required_set.py
+        - python3 .github/ci/generate_wiring.py --check
+        - python3 .github/ci/test_generate_wiring.py -v
   - context: manifest-lock-consistency
     disposition: gate
     producer: ci.yml
@@ -545,6 +548,7 @@ checks:
     guards: Security
     aggregates: [build, playground-jail-run]
   - context: "linux-x64 (seccomp socket-deny + bubblewrap)"
+    job: linux-x64
     disposition: gate
     producer: admission-sandbox.yml
     local:
@@ -552,19 +556,13 @@ checks:
     guards: Security
     aggregates: [linux-x64-jail]
   - context: "linux-arm64 (seccomp socket-deny + bubblewrap)"
+    job: linux-arm64
     disposition: gate
     producer: admission-sandbox.yml
     local:
       ci-only: platform
     guards: Security
     aggregates: [linux-arm64-jail]
-  - context: "macos-arm64 (sandbox-exec / Seatbelt)"
-    disposition: gate
-    producer: admission-sandbox.yml
-    local:
-      ci-only: platform
-    guards: Security
-    aggregates: [macos-arm64-jail]
 
   # ── Nightly enforcement (per-change gate) ─────────────────────────────────
   # Red unless the latest nightly on main is green and fresh, or this change's
@@ -627,7 +625,7 @@ checks:
       and the stdlib doc-example run tier (every annotated example `ipe`
       accepts is built by `cargo` and runs to a clean exit) report through
       this verdict, so a red in any of them blocks a landing.
-    aggregates: [test-prep, e2e, seal-modset-vendored, linux-x64-tier2, browser-e2e, android-shell-build, doc-examples-run]
+    aggregates: [e2e, test-prep, seal-modset-vendored, linux-x64-tier2, browser-e2e, android-shell-build, doc-examples-run]
   - context: seal-slice
     disposition: gate
     producer: ci.yml
@@ -683,10 +681,22 @@ checks:
   # hosted runner lacks, so those platforms' build/run-jail containment is
   # verified out-of-band (release checklist) rather than as a CI status context;
   # macos-arm64 (sandbox-exec / Seatbelt) in admission-sandbox.yml is the
-  # required macOS containment proof.
+  # nightly macOS containment proof, blocking every merge through
+  # `nightly-green` while it is red on main.
   - context: "linux-arm64-tier2 (fifth platform — fail-closed refuse-to-certify proof)"
     disposition: nightly-gate
     producer: ci.yml
+    guards: Security
+  - context: wasi-confinement-macos
+    disposition: nightly-gate
+    producer: ci.yml
+    guards: >-
+      Security — the WASI preopen confines a guest to the tree it is handed
+      under macOS, where the engine's userspace path resolver (not the
+      kernel's `openat2`) resolves every guest path.
+  - context: "macos-arm64 (sandbox-exec / Seatbelt)"
+    disposition: nightly-gate
+    producer: admission-sandbox.yml
     guards: Security
   - context: "windows-x64 (Docker Windows container, process isolation)"
     disposition: nightly-gate

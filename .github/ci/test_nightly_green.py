@@ -141,9 +141,11 @@ class FakeApi:
     Every other producer's main listing is `others[workflow]`, by default one green run;
     `others_own[workflow]` is its commit listing, empty by default.
     `by_id` answers a run's own document, by default its most recently served listed copy.
-    `jobs[rid]` answers run rid's job listing pages; by default one page holding every
+    `jobs[(rid, attempt)]`, else `jobs[rid]`, answers run rid's job listing pages; by default one page holding every
     nightly-gate job of its producer, concluded as the run's freshest copy concluded,
     stamped with that copy's attempt. `job_attempts` records the attempt every jobs read names.
+    `annotations[job_id]` answers that job's check-run annotation listing (an exception is
+    raised); a job it lacks answers 404.
     """
 
     def __init__(
@@ -165,6 +167,7 @@ class FakeApi:
         main_ref: object = None,
         main_table: object = None,
         run_tables: dict | None = None,
+        annotations: dict | None = None,
     ) -> None:
         self.workflow = workflow
         on_main = ng.PRODUCERS if on_main is None else on_main
@@ -177,6 +180,7 @@ class FakeApi:
         self.table_refs: list[str] = []
         self.by_id = by_id or {}
         self.jobs = jobs or {}
+        self.annotations = annotations or {}
         self.served: list[object] = []
         self.batch: list[object] = []
         self.scope: tuple[str, str] | None = None
@@ -211,7 +215,7 @@ class FakeApi:
         return served
 
     def _copies(self, rid: int) -> list[dict]:
-        """Copies of run `rid` in the listings served since the last run was re-read."""
+        """Copies of run `rid` in the listings served for the current producer and scope."""
         return [
             run
             for listing in self.batch
@@ -232,12 +236,11 @@ class FakeApi:
             for copy_ in [*copies[1:], doc]:
                 judged = ng._fresher(judged, copy_)
             self.judged[rid] = judged
-        self.batch = []
         return doc
 
-    def _job_pages(self, rid: int, page: int) -> object:
-        if rid in self.jobs:
-            pages = self.jobs[rid]
+    def _job_pages(self, rid: int, page: int, attempt: int) -> object:
+        if (rid, attempt) in self.jobs or rid in self.jobs:
+            pages = self.jobs[(rid, attempt)] if (rid, attempt) in self.jobs else self.jobs[rid]
             return pages[page - 1] if page <= len(pages) else {"total_count": pages[0].get("total_count"), "jobs": []}
         run = self.judged[rid]
         (producer,) = [p for p in self.known.values() if p.path == run.get("path")]
@@ -266,12 +269,23 @@ class FakeApi:
             return self.pr
         if "/compare/" in path:
             return self.compare
+        if path.startswith(f"repos/{REPO}/check-runs/"):
+            job_id, rest = path.removeprefix(f"repos/{REPO}/check-runs/").split("/", 1)
+            if rest != f"annotations?per_page={ng.ANNOTATIONS_PAGE}":
+                raise AssertionError(f"unexpected check-run read {path}")
+            answer = self.annotations.get(int(job_id))
+            if answer is None:
+                raise ng.NightlyError(f"`gh api {path}` exited 1: gh: Not Found (HTTP 404)")
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
         if path.startswith(f"repos/{REPO}/actions/runs/") and "/jobs?" in path:
             rid, rest = path.split("/actions/runs/", 1)[1].split("/", 1)
             if not rest.startswith("attempts/"):
                 raise AssertionError(f"jobs read not bound to an attempt: {path}")
-            self.job_attempts.append(int(rest.split("/", 2)[1]))
-            return self._job_pages(int(rid), int(path.rsplit("page=", 1)[-1]))
+            attempt = int(rest.split("/", 2)[1])
+            self.job_attempts.append(attempt)
+            return self._job_pages(int(rid), int(path.rsplit("page=", 1)[-1]), attempt)
         if path.startswith(f"repos/{REPO}/actions/runs/"):
             return self._reread(int(path.rsplit("/", 1)[-1]))
         if f"repos/{REPO}/actions/runs?" in path:
@@ -772,6 +786,8 @@ SANDBOX_ID = 900 + ng.PRODUCERS.index(SANDBOX)
 STATIC_ID = 900 + ng.PRODUCERS.index(STATIC)
 RULESET_ID = 900 + ng.PRODUCERS.index(RULESET)
 WINDOWS = "windows-x64 (Docker Windows container, process isolation)"
+SEATBELT = "macos-arm64 (sandbox-exec / Seatbelt)"
+WASI_MACOS = "wasi-confinement-macos"
 
 
 class ProducerVerdictTest(unittest.TestCase):
@@ -795,6 +811,31 @@ class ProducerVerdictTest(unittest.TestCase):
                 jobs = {SANDBOX_ID: _gates_page(SANDBOX_ID, SANDBOX, **{WINDOWS: conclusion})}
                 reasons = _verdict(FakeApi(_listing(_run()), jobs=jobs))
                 self.assertTrue(any(WINDOWS in r and "admission-sandbox.yml" in r for r in reasons), reasons)
+
+    def test_macos_proofs_are_nightly_gates(self) -> None:
+        # The macOS proofs run after the merge, so `nightly-green` is the only
+        # place they block: each must be a gate of its producer.
+        self.assertIn(SEATBELT, SANDBOX.gates)
+        self.assertIn(WASI_MACOS, CI.gates)
+        self.assertNotIn(SEATBELT, SANDBOX.non_blocking)
+        self.assertNotIn(WASI_MACOS, CI.non_blocking)
+
+    def test_a_macos_proof_not_green_on_the_nightly_fails(self) -> None:
+        # A skipped, cancelled or red macOS proof is no proof: absent positive
+        # evidence of non-acquisition, the nightly is red.
+        for producer, rid, gate in ((SANDBOX, SANDBOX_ID, SEATBELT), (CI, 1, WASI_MACOS)):
+            for conclusion in ("skipped", "cancelled", "failure", "timed_out"):
+                with self.subTest(gate=gate, conclusion=conclusion):
+                    jobs = {rid: _gates_page(rid, producer, **{gate: conclusion})}
+                    reasons = _verdict(FakeApi(_listing(_run()), jobs=jobs))
+                    self.assertTrue(any(gate in r and producer.workflow in r for r in reasons), reasons)
+            with self.subTest(gate=gate, conclusion="absent"):
+                page = [_jobs_page(rid, *((g, "success") for g in sorted(producer.gates - {gate})))]
+                reasons = _verdict(FakeApi(_listing(_run()), jobs={rid: page}))
+                self.assertTrue(any(f"nightly-gate job {gate!r} did not run" in r for r in reasons), reasons)
+        # Control: the same pages with every gate green pass.
+        green = {SANDBOX_ID: _gates_page(SANDBOX_ID, SANDBOX), 1: _gates_page(1, CI)}
+        self.assertEqual(_verdict(FakeApi(_listing(_run()), jobs=green)), [])
 
     def test_stale_producer_fails(self) -> None:
         for producer in (SANDBOX, STATIC, RULESET):
@@ -1001,10 +1042,11 @@ class JobListingTest(unittest.TestCase):
 
     def test_every_page_read(self) -> None:
         names = sorted(SANDBOX.gates)
-        pages = [_jobs_page(SANDBOX_ID, (names[0], "success"), total=2), _jobs_page(SANDBOX_ID, (names[1], "success"), total=2)]
+        self.assertGreater(len(names), 1)
+        pages = [_jobs_page(SANDBOX_ID, (n, "success"), total=len(names)) for n in names]
         api = FakeApi(_listing(_run()), jobs={SANDBOX_ID: pages})
         self.assertEqual(_verdict(api), [])
-        self.assertIn(ng._jobs_path(REPO, SANDBOX_ID, 1, ng.JOBS_PAGES[0], 2), api.calls)
+        self.assertIn(ng._jobs_path(REPO, SANDBOX_ID, 1, ng.JOBS_PAGES[0], len(names)), api.calls)
 
     def test_jobs_read_the_judged_attempt_listing(self) -> None:
         path = ng._jobs_path(REPO, 5, 2, 30, 1)
@@ -1528,6 +1570,335 @@ class MainTableTest(unittest.TestCase):
             reasons = _verdict(api)
         self.assertTrue(any(RULESET.workflow in r and "main only" in r for r in reasons), reasons)
         self.assertFalse(any(f"/workflows/{RULESET.workflow}/" in c and "head_sha=" in c for c in api.calls))
+
+
+ASAN = "asan-all"
+NOT_ACQUIRED_ANNOTATIONS = [
+    {
+        "path": ".github",
+        "start_line": 1,
+        "end_line": 1,
+        "annotation_level": "notice",
+        "title": "",
+        "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.",
+        "raw_details": "",
+    },
+    {
+        "path": ".github",
+        "start_line": 1,
+        "end_line": 1,
+        "annotation_level": "failure",
+        "title": "",
+        "message": ng.NOT_ACQUIRED_MESSAGE,
+        "raw_details": "",
+    },
+]
+
+
+def _unacquired_job(rid: int, name: str, attempt: int = 1, **over: object) -> dict:
+    """A job document as GitHub serves one no hosted runner picked up: cancelled, no steps, no runner."""
+    job = {
+        "id": next(_JOB_IDS),
+        "run_id": rid,
+        "run_attempt": attempt,
+        "name": name,
+        "status": "completed",
+        "conclusion": "cancelled",
+        "steps": [],
+        "runner_id": 0,
+        "runner_name": "",
+        "runner_group_id": 0,
+        "runner_group_name": "",
+    }
+    job.update(over)
+    return job
+
+
+def _ci_page(rid: int, *odd: dict, attempt: int = 1) -> list[dict]:
+    """One job page of a ci.yml run: `odd` jobs, and every other ci.yml gate green."""
+    named = {job["name"] for job in odd}
+    green = _jobs_page(rid, *((g, "success") for g in sorted(CI.gates - named)), attempt=attempt)["jobs"]
+    jobs = [*green, *odd]
+    return [{"total_count": len(jobs), "jobs": jobs}]
+
+
+def _unacquired_api(*runs: dict, odd: dict[int, tuple[dict, ...]], notes: dict | None = None, **kw: object) -> FakeApi:
+    """A ci.yml main listing of `runs`; each `odd[rid]` job set replaces those gates in that run's listing.
+
+    Every job in `odd` with id in `notes` answers that annotation listing; by
+    default every unacquired-shaped job answers the observed not-acquired listing.
+    """
+    jobs = {rid: _ci_page(rid, *extra, attempt=extra[0]["run_attempt"] if extra else 1) for rid, extra in odd.items()}
+    annotations = {job["id"]: copy.deepcopy(NOT_ACQUIRED_ANNOTATIONS) for extra in odd.values() for job in extra}
+    annotations.update(notes or {})
+    return FakeApi(_listing(*runs), jobs=jobs, annotations=annotations, **kw)
+
+
+def _failed(rid: int, hours: float, **over: object) -> dict:
+    run = _run(id=rid, conclusion="failure", created_at=_stamp(timedelta(hours=hours)))
+    run.update(over)
+    return run
+
+
+def _green(rid: int, hours: float) -> dict:
+    return _run(id=rid, created_at=_stamp(timedelta(hours=hours)))
+
+
+class AcquisitionTest(unittest.TestCase):
+    """`acquisition` proves a job never acquired only with every mark at once."""
+
+    def test_observed_shape_is_not_acquired(self) -> None:
+        job = _unacquired_job(5, ASAN)
+        self.assertEqual(ng.acquisition(job, copy.deepcopy(NOT_ACQUIRED_ANNOTATIONS)), ng.NotAcquired(job["id"]))
+        nulls = _unacquired_job(5, ASAN, runner_id=None, runner_name=None)
+        self.assertIsInstance(ng.acquisition(nulls, NOT_ACQUIRED_ANNOTATIONS[1:]), ng.NotAcquired)
+
+    def test_each_missing_mark_is_acquired(self) -> None:
+        good = NOT_ACQUIRED_ANNOTATIONS
+        off_by_one = ng.NOT_ACQUIRED_MESSAGE[:-1] + "S"
+        jobs = {
+            "conclusion failure": _unacquired_job(5, ASAN, conclusion="failure"),
+            "conclusion timed_out": _unacquired_job(5, ASAN, conclusion="timed_out"),
+            "conclusion absent": {k: v for k, v in _unacquired_job(5, ASAN).items() if k != "conclusion"},
+            "status in_progress": _unacquired_job(5, ASAN, status="in_progress"),
+            "steps ran": _unacquired_job(5, ASAN, steps=[{"name": "Set up job", "status": "completed"}]),
+            "steps absent": {k: v for k, v in _unacquired_job(5, ASAN).items() if k != "steps"},
+            "steps not a list": _unacquired_job(5, ASAN, steps=None),
+            "runner id": _unacquired_job(5, ASAN, runner_id=17),
+            "runner id bool": _unacquired_job(5, ASAN, runner_id=False),
+            "runner id text": _unacquired_job(5, ASAN, runner_id="0"),
+            "runner name": _unacquired_job(5, ASAN, runner_name="GitHub Actions 17"),
+            "no job id": _unacquired_job(5, ASAN, id=0),
+        }
+        for what, job in jobs.items():
+            with self.subTest(what):
+                self.assertEqual(ng.acquisition(job, copy.deepcopy(good)), ng.Acquired())
+        failure = dict(good[1])
+        listings = {
+            "unread": None,
+            "not a list": {"annotations": good},
+            "empty": [],
+            "notice only": good[:1],
+            "level notice": [{**failure, "annotation_level": "notice"}],
+            "level warning": [{**failure, "annotation_level": "warning"}],
+            "message one byte off": [{**failure, "message": off_by_one}],
+            "message with a trailing newline": [{**failure, "message": ng.NOT_ACQUIRED_MESSAGE + "\n"}],
+            "message absent": [{k: v for k, v in failure.items() if k != "message"}],
+            "another failure beside it": [failure, {**failure, "message": "Process completed with exit code 1."}],
+            "a malformed entry": [failure, "x"],
+            "possibly truncated": [failure] + [dict(good[0]) for _ in range(ng.ANNOTATIONS_PAGE - 1)],
+        }
+        for what, listing in listings.items():
+            with self.subTest(what):
+                self.assertEqual(ng.acquisition(_unacquired_job(5, ASAN), listing), ng.Acquired())
+        # Control: one entry below the truncation bound still proves it.
+        under = [failure] + [dict(good[0]) for _ in range(ng.ANNOTATIONS_PAGE - 2)]
+        self.assertIsInstance(ng.acquisition(_unacquired_job(5, ASAN), under), ng.NotAcquired)
+
+    def test_annotations_read_only_for_an_unacquired_shape(self) -> None:
+        reads: list[str] = []
+
+        def answer(path: str) -> object:
+            reads.append(path)
+            return copy.deepcopy(NOT_ACQUIRED_ANNOTATIONS)
+
+        with _patched(_gh_json=answer):
+            self.assertEqual(ng._acquisition(REPO, _unacquired_job(5, ASAN, steps=[{}])), ng.Acquired())
+            self.assertEqual(reads, [])
+            job = _unacquired_job(5, ASAN)
+            self.assertEqual(ng._acquisition(REPO, job), ng.NotAcquired(job["id"]))
+        self.assertEqual(reads, [ng._annotations_path(REPO, job["id"])])
+
+    def test_unreadable_annotations_are_acquired(self) -> None:
+        for failure in (
+            ng.NightlyError("`gh api ...` exited 1: gh: Resource not accessible by integration (HTTP 403)"),
+            ng.NightlyError("`gh api ...` exited 1: gh: Not Found (HTTP 404)"),
+            ng.GhTransient("`gh api ...` failed transiently 3 times"),
+        ):
+
+            def refuse(path: str, failure: Exception = failure) -> object:
+                raise failure
+
+            with self.subTest(str(failure)), _patched(_gh_json=refuse):
+                self.assertEqual(ng._acquisition(REPO, _unacquired_job(5, ASAN)), ng.Acquired())
+
+
+class NotAcquiredRunTest(unittest.TestCase):
+    """A run no runner picked up is passed over only on proof, and only to a run inside `MAX_AGE_H`."""
+
+    def test_never_acquired_run_passed_over_to_older_green(self) -> None:
+        api = _unacquired_api(_failed(10, 2), _green(9, 20), odd={10: (_unacquired_job(10, ASAN),)})
+        self.assertEqual(_verdict(api), [])
+        self.assertTrue(any("check-runs/" in c for c in api.calls), api.calls)
+        self.assertTrue(any("passed over run(s) 10" in n for n in api.notices), api.notices)
+        # Control: the very same run with no older run is red, so the green above is the older run's.
+        self.assertTrue(_verdict(_unacquired_api(_failed(10, 2), odd={10: (_unacquired_job(10, ASAN),)})))
+
+    def test_cancelled_run_conclusion_passed_over_too(self) -> None:
+        cancelled = _failed(10, 2, conclusion="cancelled")
+        api = _unacquired_api(cancelled, _green(9, 20), odd={10: (_unacquired_job(10, ASAN),)})
+        self.assertEqual(_verdict(api), [])
+
+    def test_older_run_is_judged_by_every_rule(self) -> None:
+        odd = {10: (_unacquired_job(10, ASAN),), 9: (_jobs_page(9, (ASAN, "failure"))["jobs"][0],)}
+        reasons = _verdict(_unacquired_api(_failed(10, 2), _failed(9, 20), odd=odd))
+        self.assertTrue(any("'asan-all'" in r and "passed over run(s) 10" in r for r in reasons), reasons)
+
+    def test_without_the_annotation_proof_red(self) -> None:
+        off = [{**NOT_ACQUIRED_ANNOTATIONS[1], "message": ng.NOT_ACQUIRED_MESSAGE[:-1] + "S"}]
+        notice = [{**NOT_ACQUIRED_ANNOTATIONS[1], "annotation_level": "notice"}]
+        forbidden = ng.NightlyError("`gh api ...` exited 1: gh: Resource not accessible by integration (HTTP 403)")
+        for what, note in (("missing", []), ("403", forbidden), ("one byte off", off), ("level notice", notice)):
+            with self.subTest(what):
+                job = _unacquired_job(10, ASAN)
+                api = _unacquired_api(_failed(10, 2), _green(9, 20), odd={10: (job,)}, notes={job["id"]: note})
+                reasons = _verdict(api)
+                self.assertTrue(reasons)
+                self.assertFalse(any("passed over" in r for r in reasons), reasons)
+        # The default fixture with the annotation absent from the route (404) is red too.
+        job = _unacquired_job(10, ASAN)
+        api = _unacquired_api(_failed(10, 2), _green(9, 20), odd={10: (job,)})
+        del api.annotations[job["id"]]
+        self.assertTrue(_verdict(api))
+
+    def test_without_the_job_shape_proof_red(self) -> None:
+        for what, over in (
+            ("steps", {"steps": [{"name": "Set up job", "status": "completed", "conclusion": "success"}]}),
+            ("runner_id", {"runner_id": 17}),
+            ("runner_name", {"runner_name": "GitHub Actions 17"}),
+            ("failure", {"conclusion": "failure"}),
+            ("timed_out", {"conclusion": "timed_out"}),
+        ):
+            with self.subTest(what):
+                api = _unacquired_api(_failed(10, 2), _green(9, 20), odd={10: (_unacquired_job(10, ASAN, **over),)})
+                reasons = _verdict(api)
+                self.assertTrue(any("'asan-all'" in r for r in reasons), reasons)
+                self.assertFalse(any("check-runs/" in c for c in api.calls), api.calls)
+
+    def test_not_acquired_beside_a_real_red_is_red(self) -> None:
+        real = _jobs_page(10, ("tsan", "failure"))["jobs"][0]
+        api = _unacquired_api(_failed(10, 2), _green(9, 20), odd={10: (_unacquired_job(10, ASAN), real)})
+        reasons = _verdict(api)
+        self.assertTrue(any("'tsan'" in r for r in reasons), reasons)
+
+    def test_not_acquired_with_a_missing_gate_is_red(self) -> None:
+        page = _ci_page(10, _unacquired_job(10, ASAN))
+        page[0]["jobs"] = [j for j in page[0]["jobs"] if j["name"] != "tsan"]
+        page[0]["total_count"] = len(page[0]["jobs"])
+        api = _unacquired_api(_failed(10, 2), _green(9, 20), odd={10: (_unacquired_job(10, ASAN),)})
+        api.jobs[10] = page
+        for job in page[0]["jobs"]:
+            api.annotations.setdefault(job["id"], copy.deepcopy(NOT_ACQUIRED_ANNOTATIONS))
+        reasons = _verdict(api)
+        self.assertTrue(any("'tsan' did not run" in r for r in reasons), reasons)
+
+    def test_fallback_older_than_the_age_bound_red(self) -> None:
+        stale = _green(9, ng.MAX_AGE_H + 1)
+        reasons = _verdict(_unacquired_api(_failed(10, 2), stale, odd={10: (_unacquired_job(10, ASAN),)}))
+        self.assertTrue(any("older than" in r and "passed over run(s) 10" in r for r in reasons), reasons)
+        # Control: the same fallback inside the bound is green.
+        inside = _green(9, ng.MAX_AGE_H - 1)
+        self.assertEqual(_verdict(_unacquired_api(_failed(10, 2), inside, odd={10: (_unacquired_job(10, ASAN),)})), [])
+
+    def test_no_fallback_red(self) -> None:
+        reasons = _verdict(_unacquired_api(_failed(10, 2), odd={10: (_unacquired_job(10, ASAN),)}))
+        self.assertTrue(any("no completed" in r and "passed over run(s) 10" in r for r in reasons), reasons)
+
+    def test_skip_cap(self) -> None:
+        cap = ng.MAX_EVIDENCE_FREE_SKIPS
+        within = [_failed(20 + i, 1 + i) for i in range(cap)]
+        odd = {run["id"]: (_unacquired_job(run["id"], ASAN),) for run in within}
+        self.assertEqual(_verdict(_unacquired_api(*within, _green(9, 30), odd=odd)), [])
+        beyond = [_failed(20 + i, 1 + i) for i in range(cap + 1)]
+        odd = {run["id"]: (_unacquired_job(run["id"], ASAN),) for run in beyond}
+        reasons = _verdict(_unacquired_api(*beyond, _green(9, 30), odd=odd))
+        names = ", ".join(str(run["id"]) for run in beyond)
+        self.assertTrue(any(f"runs {names} in a row were never acquired" in r for r in reasons), reasons)
+
+    def test_rerun_in_flight_of_a_never_acquired_attempt_passed_over(self) -> None:
+        rerun = _run(id=10, run_attempt=2, status="in_progress", conclusion=None, created_at=_stamp(timedelta(hours=2)))
+        api = _unacquired_api(rerun, _green(9, 20), odd={10: (_unacquired_job(10, ASAN, attempt=1),)})
+        self.assertEqual(_verdict(api), [])
+        self.assertIn(1, api.job_attempts)
+        # A rerun in flight of a real red stays unfinished.
+        real = _jobs_page(10, (ASAN, "failure"))["jobs"][0]
+        reasons = _verdict(_unacquired_api(rerun, _green(9, 20), odd={10: (real,)}))
+        self.assertTrue(any("status is 'in_progress'" in r for r in reasons), reasons)
+
+    def test_unacquired_rerun_never_erases_an_earlier_real_red(self) -> None:
+        # Attempt 1 failed for real; its re-run was never acquired. The red at this commit stands.
+        real = _jobs_page(10, (ASAN, "failure"))["jobs"][0]
+        again = _unacquired_job(10, ASAN, attempt=2)
+        completed = _failed(10, 2, run_attempt=2)
+        in_flight = _run(id=10, run_attempt=3, status="in_progress", conclusion=None, created_at=_stamp(timedelta(hours=2)))
+        for what, run in (("completed", completed), ("re-run in flight", in_flight)):
+            with self.subTest(what):
+                api = _unacquired_api(run, _green(9, 20), odd={10: (again,)})
+                api.jobs[(10, 1)] = _ci_page(10, real)
+                reasons = _verdict(api)
+                self.assertTrue(reasons)
+                self.assertFalse(any("passed over" in r for r in reasons), reasons)
+                self.assertTrue(any("/runs/10/attempts/1/" in c for c in api.calls), api.calls)
+                # Control: an earlier attempt also never acquired is passed over.
+                api = _unacquired_api(run, _green(9, 20), odd={10: (again,)})
+                first = _unacquired_job(10, ASAN, attempt=1)
+                api.jobs[(10, 1)] = _ci_page(10, first)
+                api.annotations[first["id"]] = copy.deepcopy(NOT_ACQUIRED_ANNOTATIONS)
+                self.assertEqual(_verdict(api), [])
+
+    def test_earlier_attempt_unreadable_or_too_many_stands(self) -> None:
+        again = _unacquired_job(10, ASAN, attempt=2)
+        api = _unacquired_api(_failed(10, 2, run_attempt=2), _green(9, 20), odd={10: (again,)})
+        api.jobs[(10, 1)] = [{"total_count": 1, "jobs": []}]
+        reasons = _verdict(api)
+        self.assertTrue(reasons)
+        self.assertFalse(any("passed over" in r for r in reasons), reasons)
+        many = ng.MAX_PROBED_ATTEMPTS + 1
+        last = _unacquired_job(10, ASAN, attempt=many)
+        api = _unacquired_api(_failed(10, 2, run_attempt=many), _green(9, 20), odd={10: (last,)})
+        for attempt in range(1, many):
+            job = _unacquired_job(10, ASAN, attempt=attempt)
+            api.jobs[(10, attempt)] = _ci_page(10, job, attempt=attempt)
+            api.annotations[job["id"]] = copy.deepcopy(NOT_ACQUIRED_ANNOTATIONS)
+        reasons = _verdict(api)
+        self.assertTrue(reasons)
+        self.assertFalse(any("passed over" in r for r in reasons), reasons)
+        self.assertFalse(any("/runs/10/attempts/1/" in c for c in api.calls), api.calls)
+
+    def test_unknown_annotation_level_is_acquired(self) -> None:
+        odd = [*copy.deepcopy(NOT_ACQUIRED_ANNOTATIONS), {**NOT_ACQUIRED_ANNOTATIONS[0], "annotation_level": "error"}]
+        self.assertEqual(ng.acquisition(_unacquired_job(5, ASAN), odd), ng.Acquired())
+        absent = [*copy.deepcopy(NOT_ACQUIRED_ANNOTATIONS), {"message": "x"}]
+        self.assertEqual(ng.acquisition(_unacquired_job(5, ASAN), absent), ng.Acquired())
+
+    def test_first_attempt_in_flight_never_selected(self) -> None:
+        # An attempt-1 run in flight has no earlier attempt to probe; it is not a candidate at all (unchanged).
+        running = _run(id=10, status="in_progress", conclusion=None, created_at=_stamp(timedelta(hours=2)))
+        self.assertIsNone(ng._probe_attempt(running))
+        self.assertIsNone(ng._probe_attempt(_run(id=10)))
+        self.assertIsNone(ng._probe_attempt(_run(id=10, conclusion="timed_out")))
+
+    def test_sandbox_producer_gate_not_acquired_passed_over(self) -> None:
+        # The rule is generic: a scheduled admission-sandbox.yml run whose gate job was never acquired.
+        newest = _prun(SANDBOX, id=70, conclusion="failure", created_at=_stamp(timedelta(hours=2)))
+        older = _prun(SANDBOX, id=69, created_at=_stamp(timedelta(hours=26)))
+        job = _unacquired_job(70, WINDOWS)
+        others = [(g, "success") for g in sorted(SANDBOX.gates - {WINDOWS})]
+        page = _jobs_page(70, *others)
+        page["jobs"].append(job)
+        page["total_count"] = len(page["jobs"])
+        api = FakeApi(
+            _listing(_run()),
+            others={SANDBOX.workflow: _listing(newest, older)},
+            jobs={70: [page]},
+            annotations={job["id"]: copy.deepcopy(NOT_ACQUIRED_ANNOTATIONS)},
+        )
+        self.assertEqual(_verdict(api), [])
+        api.annotations[job["id"]] = []
+        reasons = _verdict(api)
+        head = "admission-sandbox.yml main nightly:"
+        self.assertTrue(any(r.startswith(head) and "70" in r for r in reasons), reasons)
+        self.assertFalse(any("passed over" in r for r in reasons), reasons)
 
 
 if __name__ == "__main__":

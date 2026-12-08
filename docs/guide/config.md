@@ -18,7 +18,8 @@ Three knots.
   record, apply its constructor to one decoder per field with `Config.map4`
   (or `map2`..`map8`). Every field decoder runs against the same document; the
   first one that fails — missing key, wrong type — short-circuits the whole decode
-  into one `Err`. You never get a half-filled record.
+  into one `Err`. You never get a half-filled record. A record wider than eight
+  fields takes a pipeline instead (below).
 - **`field` names a key, `at` drills a path.** `Config.field "port" int` decodes
   the `port` key at the current level; `Config.at [ "server", "host" ] string`
   drills into a nested table (the same as `field "server" (field "host"
@@ -101,6 +102,65 @@ valid : OK 0.0.0.0:8080 debug=on tags=web,api
 broken: rejected (typed decode error)
 ```
 
+### Records wider than `map8`
+
+A `Config` decoder is a `Json.Decode` decoder, so the
+`Ipe.Json.Decode.Pipeline` steps work on it. Start the chain with
+`Config.succeed` and the record's constructor, then feed the constructor one
+field per step: `required` for a field the document must hold, `optional` with
+a default for one it may leave out. The golden
+[`tests/golden/config_pipeline_wide`](https://github.com/ipe-lang/compiler/blob/main/tests/golden/config_pipeline_wide/src/Main.ipe)
+decodes a ten-field `Server` this way:
+
+```ipe
+import Ipe.Config as Config exposing (Decoder)
+import Ipe.Json.Decode.Pipeline as Pipeline
+
+
+type alias Server =
+    { host : String
+    , port : Int
+    , workers : Int
+    , tls : Bool
+    , logLevel : String
+    , timeout : Int
+    , retries : Int
+    , region : String
+    , zone : String
+    , debug : Bool
+    }
+
+
+serverDecoder : Decoder Server
+serverDecoder =
+    Config.succeed Server
+        |> Pipeline.required "host" Config.string
+        |> Pipeline.required "port" Config.int
+        |> Pipeline.optional "workers" Config.int 4
+        |> Pipeline.required "tls" Config.bool
+        |> Pipeline.optional "logLevel" Config.string "info"
+        |> Pipeline.required "timeout" Config.int
+        |> Pipeline.optional "retries" Config.int 3
+        |> Pipeline.required "region" Config.string
+        |> Pipeline.required "zone" Config.string
+        |> Pipeline.optional "debug" Config.bool False
+```
+
+The one decoder reads TOML, YAML and JSON alike, fills each `optional` field
+the document leaves out with its default, and names a missing `required` field
+in the error:
+
+```text
+toml: db.internal:5432 workers=8 tls=on log=info timeout=30 retries=3 sa-east/b debug=off
+yaml: cache.internal:6379 workers=4 tls=off log=warn timeout=5 retries=1 us-west/a debug=on
+json: api.internal:8443 workers=4 tls=on log=info timeout=10 retries=3 eu-central/c debug=off
+missing: Decode: missing required: zone
+```
+
+A constructor given to
+`succeed` takes at most 32 fields; split a wider record into sub-records, decode
+each with its own pipeline, and join them with `Config.map2`.
+
 ## The why
 
 A `Decoder` is [parse, don't validate][principles] for configuration. The one
@@ -169,3 +229,5 @@ environment variable reference.
   [Dictionaries](dict.md) — `Config.dict` decodes an object into one.
 - **Concepts:** [The parse-don't-validate idiom](../idioms/parse-dont-validate.md).
   [Types and inference](types.md) — how the decoded record's type is tracked.
+- **Diagnostics:** `ipe doc IPE-L0121` — a `succeed` constructor wider than a
+  decoder pipeline takes, and the sub-record split that fixes it.

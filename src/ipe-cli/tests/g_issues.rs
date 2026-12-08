@@ -181,3 +181,5 @@ mod golden_untyped_app_entry_row_seal;
 mod golden_untyped_helper_foreign_var;
 #[path = "g_issues/golden_use_site_msg_pin_seal.rs"]
 mod golden_use_site_msg_pin_seal;
+#[path = "g_issues/wide_record_decode.rs"]
+mod wide_record_decode;

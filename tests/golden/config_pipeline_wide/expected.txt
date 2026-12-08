@@ -1,0 +1,4 @@
+toml: db.internal:5432 workers=8 tls=on log=info timeout=30 retries=3 sa-east/b debug=off
+yaml: cache.internal:6379 workers=4 tls=off log=warn timeout=5 retries=1 us-west/a debug=on
+json: api.internal:8443 workers=4 tls=on log=info timeout=10 retries=3 eu-central/c debug=off
+missing: Decode: missing required: zone

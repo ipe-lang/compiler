@@ -104,14 +104,21 @@ polymorphic schemes still resolve through the `stdlib_scheme` table keyed by
 `SchemeKey`. Completing that migration is the outstanding follow-on this
 structure enables but does not finish.
 
-### Kernel schemes enter only on three-source arity agreement
-A kernel joins the schemed set (`FIRST_SCHEMED`) only when its arity triple-agrees
-across the registry `def().arity`, the lowerer `callee_arity`, and the runtime
-function's parameter count. `arrow-count == decl().arity == callee_arity` is the
-fail-closed tripwire: a runtime signature change not mirrored in the registry, or
-a dropped scheme arm, surfaces as a drift-test failure, never as a silent
-`Ty::Var(MAX)` hole. Enrollment is atomic — three-source agreement is the proof
-the batch is trustworthy by construction. This is why every list operation the
+### Kernel schemes enter only on independent arity agreement
+A kernel joins the schemed set (`FIRST_SCHEMED`) only when its arity agrees
+across the independent sources: the registry `def().arity`, its scheme's arrow
+count, and the runtime function's parameter count (a call its emitter rewrites,
+such as a record passed field by field, is pinned to the count it passes, and
+every other disagreement fails the kernel-row tests). Every consumer reads arity
+from the registry — the lowerer's `callee_arity` returns `def().arity` for a
+kernel — and none keeps a parallel table, so no second copy inside the compiler
+can drift. Lowering likewise takes a kernel's identity only from the id name
+resolution carried on the var: a kernel-shaped name with no id is refused with
+`IPE-L0108`, never matched again by its spelling. `arrow-count == def().arity`
+is the fail-closed tripwire: a dropped or mis-shaped scheme arm surfaces as a
+drift-test failure, never as a silent `Ty::Var(MAX)` hole. Enrollment is atomic
+— agreement of the independent sources is the proof the batch is trustworthy by
+construction. This is why every list operation the
 prelude exposes is wired as a kernel with a fail-closed scheme (a `List.x` name
 resolves to `VarHome::Kernel` unconditionally and never reaches compiled
 `Ipe.List` source, so a kernel is the only wiring that makes the name callable

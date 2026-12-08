@@ -10,8 +10,9 @@ use std::collections::BTreeMap;
 
 use ipe_canon::ast as canon;
 use ipe_diagnostics::{
-    Code, DResult, Diagnostic, Feature, IPE_L0101, IPE_L0102, IPE_L0107, IPE_L0108, IPE_L0114,
-    IPE_L0117, IPE_L0119, IPE_L0136, IPE_L0154, Located, LowerError, ModelLeaf, Span,
+    Code, DResult, DecodeFamily, Diagnostic, Feature, IPE_L0101, IPE_L0102, IPE_L0107, IPE_L0108,
+    IPE_L0114, IPE_L0117, IPE_L0119, IPE_L0121, IPE_L0136, IPE_L0154, Located, LowerError,
+    ModelLeaf, Span,
 };
 use ipe_intern::{Interner, Symbol};
 use ipe_ir::{BoundSet, Callee, Expr, FuncId, IrType, KernelFn};
@@ -825,7 +826,7 @@ fn bare_kernel_reference_lowers_to_a_saturated_eta_closure() -> DResult<()> {
     let body = Located::new(
         body_span,
         canon::Expr_::VarKernel {
-            id: None,
+            id: Some(KernelFn::StringFromInt),
             module,
             name: fname,
         },
@@ -894,7 +895,7 @@ fn function_value_in_record_field_is_accepted() -> DResult<()> {
     let field_value = Located::new(
         field_span,
         canon::Expr_::VarKernel {
-            id: None,
+            id: Some(KernelFn::StringFromInt),
             module,
             name: fname,
         },
@@ -1728,8 +1729,7 @@ fn value_callee_lowers_to_apply() -> DResult<()> {
 
 #[test]
 fn unknown_kernel_call() -> DResult<()> {
-    // M5a wired `Time.now` and many other kernels. Use a genuinely-unwired
-    // module name (`UnknownMod`) so the catch-all arm still fires IPE-L0108.
+    // A kernel-shaped name with no registry id is refused with IPE-L0108.
     let mut i = Interner::new();
     let f = i.intern("f")?;
     let module = i.intern("UnknownMod")?;
@@ -1761,6 +1761,69 @@ fn unknown_kernel_call() -> DResult<()> {
         IPE_L0108,
         Span::new(92, 100),
     );
+    Ok(())
+}
+
+/// A def `f : Int` whose body is `body`, for the kernel-identity refusals.
+fn int_def(i: &mut Interner, body: canon::Expr) -> DResult<canon::Def> {
+    let f = i.intern("f")?;
+    Ok(canon::Def::Typed {
+        home: vec![],
+        name: Located::new(Span::new(90, 91), f),
+        free_vars: Vec::new(),
+        patterns: Vec::new(),
+        body,
+        ty: con_int(i)?,
+    })
+}
+
+/// A kernel var spelled exactly as a registry kernel but carrying no id.
+fn spelled_kernel_var(i: &mut Interner, kernel: KernelFn, span: Span) -> DResult<canon::Expr> {
+    let def = kernel.def();
+    Ok(Located::new(
+        span,
+        canon::Expr_::VarKernel {
+            id: None,
+            module: i.intern(def.qualifier)?,
+            name: i.intern(def.name)?,
+        },
+    ))
+}
+
+/// Lowering takes a kernel's identity from its resolved id alone, never from its spelling.
+///
+/// Every registry kernel's own `(qualifier, name)` spelling, reaching lowering
+/// with no id (a reserved member name resolution found no kernel behind), is
+/// refused with IPE-L0108 at the var, both as a call head and as a bare value:
+/// no spelling lowers to the kernel it names.
+#[test]
+fn a_registry_kernel_spelling_without_its_id_is_refused() -> DResult<()> {
+    let var_span = Span::new(92, 100);
+    for &kernel in KernelFn::ALL {
+        let mut i = Interner::new();
+        let head = spelled_kernel_var(&mut i, kernel, var_span)?;
+        let call = Located::new(
+            Span::new(92, 104),
+            canon::Expr_::Call(Box::new(head), vec![int(Span::new(101, 104), 1)]),
+        );
+        let def = int_def(&mut i, call)?;
+        assert_unsupported(
+            run(Vec::new(), vec![def], BTreeMap::new(), &mut i),
+            Feature::Kernels,
+            IPE_L0108,
+            var_span,
+        );
+
+        let mut i = Interner::new();
+        let value = spelled_kernel_var(&mut i, kernel, var_span)?;
+        let def = int_def(&mut i, value)?;
+        assert_unsupported(
+            run(Vec::new(), vec![def], BTreeMap::new(), &mut i),
+            Feature::Kernels,
+            IPE_L0108,
+            var_span,
+        );
+    }
     Ok(())
 }
 
@@ -2450,7 +2513,7 @@ fn let_bound_live_app_cfg_is_unsupported() -> DResult<()> {
     let callee = Located::new(
         Span::new(10, 18),
         canon::Expr_::VarKernel {
-            id: None,
+            id: Some(KernelFn::WebApp),
             module: live,
             name: tea,
         },
@@ -3124,5 +3187,129 @@ fn decoder_of_plain_data_is_not_a_release() -> DResult<()> {
         !is_decoder_release(&res),
         "a `map2` over plain decoders releases no function: {res:?}"
     );
+    Ok(())
+}
+
+/// Lower `f = <module>.succeed (\a1 a2 ... aN -> a1)` and return the result with the `succeed` call's span.
+fn lower_succeed_of_lambda(
+    module: &str,
+    arity: usize,
+    i: &mut Interner,
+) -> DResult<(DResult<ipe_ir::Program>, Span)> {
+    let int = ty_int(i)?;
+    let mut params = Vec::new();
+    let mut first = None;
+    for k in 0..arity {
+        let at = 1000 + 10 * u32::try_from(k).unwrap_or(0);
+        let sym = i.intern(&format!("a{}", k + 1))?;
+        first.get_or_insert(sym);
+        params.push(Located::new(
+            Span::new(at, at + 2),
+            canon::Pattern_::PVar(sym),
+        ));
+    }
+    let lambda_ty = (0..arity).fold(int.clone(), |acc, _| arrow(int.clone(), acc));
+    let lambda_span = Span::new(995, 1990);
+    let body_var = first.map_or(canon::Expr_::Int(0), canon::Expr_::VarLocal);
+    let lambda = Located::new(
+        lambda_span,
+        canon::Expr_::Lambda(
+            params,
+            Box::new(Located::new(Span::new(1985, 1987), body_var)),
+        ),
+    );
+    let id = KernelFn::ALL.iter().copied().find(|k| {
+        let def = k.def();
+        def.qualifier == module && def.name == "succeed"
+    });
+    let callee_span = Span::new(980, 993);
+    let callee = Located::new(
+        callee_span,
+        canon::Expr_::VarKernel {
+            id,
+            module: i.intern(module)?,
+            name: i.intern("succeed")?,
+        },
+    );
+    let call_span = Span::new(980, 1991);
+    let decoder = ty_decoder(lambda_ty.clone(), i)?;
+    let f = i.intern("f")?;
+    let def = canon::Def::Typed {
+        home: vec![],
+        name: Located::new(Span::new(970, 971), f),
+        free_vars: Vec::new(),
+        patterns: Vec::new(),
+        body: Located::new(
+            call_span,
+            canon::Expr_::Call(Box::new(callee), vec![lambda]),
+        ),
+        ty: con_int(i)?,
+    };
+    let mut regions = BTreeMap::new();
+    regions.insert(lambda_span, lambda_ty.clone());
+    regions.insert(callee_span, arrow(lambda_ty, decoder.clone()));
+    regions.insert(call_span, decoder);
+    let res = run_with_regions(Vec::new(), vec![def], BTreeMap::new(), regions, i);
+    Ok((res, call_span))
+}
+
+/// The `succeed` kernel qualifier of each decoder family with the family IPE-L0121 names.
+const SUCCEED_FAMILIES: [(&str, DecodeFamily); 3] = [
+    ("JsonDec", DecodeFamily::JsonDecode),
+    ("Config", DecodeFamily::Config),
+    ("Db.Decode", DecodeFamily::DbDecode),
+];
+
+/// A constructor one parameter past `DECODE_SUCCEED_MAX_ARITY` is refused IPE-L0121 at the `succeed` call, in every family.
+#[test]
+fn succeed_arity_33_refused_l0121() -> DResult<()> {
+    let past = ipe_kernels::DECODE_SUCCEED_MAX_ARITY + 1;
+    for (module, family) in SUCCEED_FAMILIES {
+        let mut i = Interner::new();
+        let (res, call_span) = lower_succeed_of_lambda(module, past, &mut i)?;
+        let refused = res.as_ref().err();
+        assert_eq!(
+            refused.map(Diagnostic::code),
+            Some(IPE_L0121),
+            "{module}.succeed of {past} parameters must be refused IPE-L0121: {res:?}"
+        );
+        assert_eq!(
+            refused.map(Diagnostic::primary_span),
+            Some(call_span),
+            "{module}: IPE-L0121 must point at the `succeed` call: {res:?}"
+        );
+        assert!(
+            matches!(
+                refused,
+                Some(Diagnostic::Lower {
+                    msg: LowerError::DecodeSucceedArityTooHigh { n, max, family: f },
+                    ..
+                }) if *n == past && *max == ipe_kernels::DECODE_SUCCEED_MAX_ARITY && *f == family
+            ),
+            "{module}: the refusal names the arity, the cap and the family: {res:?}"
+        );
+        let help = refused.map(Diagnostic::help).unwrap_or_default();
+        let note = format!("{help:?}");
+        assert!(
+            note.contains(&format!("`{}.map2`", family.module())) && !note.contains("curry"),
+            "{module}: the remedy joins sub-records with the family's `map2` and names no runtime helper: {note}"
+        );
+    }
+    Ok(())
+}
+
+/// A constructor of exactly `DECODE_SUCCEED_MAX_ARITY` parameters is not refused IPE-L0121, in every family.
+#[test]
+fn succeed_arity_32_not_refused() -> DResult<()> {
+    let max = ipe_kernels::DECODE_SUCCEED_MAX_ARITY;
+    for (module, _) in SUCCEED_FAMILIES {
+        let mut i = Interner::new();
+        let (res, _) = lower_succeed_of_lambda(module, max, &mut i)?;
+        assert_ne!(
+            res.as_ref().err().map(Diagnostic::code),
+            Some(IPE_L0121),
+            "{module}.succeed of {max} parameters has a runtime helper: {res:?}"
+        );
+    }
     Ok(())
 }

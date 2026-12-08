@@ -11,9 +11,11 @@ its own `integration_id`. A required check without an integration is
 satisfied by a status any app — or any token with `statuses: write` — posts,
 so the pair, not the name, is the unit compared.
 
+`required-set.json` is written by `generate_wiring.py --write` from `derive`
+and `render` below.
+
 Modes:
   (none)      exit 0 iff `required-set.json` is the derived set.
-  --write     regenerate `required-set.json` from the manifest.
   --live FILE also compare the ruleset JSON in FILE (as
               `gh api repos/OWNER/REPO/rulesets/ID` returns it).
   --fetch     also compare ruleset `RULESET_ID` read from the REST API
@@ -220,13 +222,16 @@ PULL_REQUEST: dict[str, object] = {
 MERGE_QUEUE: dict[str, object] = {
     # Each entry lands as one commit on `main`.
     "merge_method": "SQUASH",
-    # Every queued entry gets its own full run, so the runs in flight at once
-    # are this many; past what the runner pool carries, every run slows.
-    "max_entries_to_build": 2,
+    # Every queued entry gets its own full run on the combined tree of the
+    # entries ahead of it, so the runs in flight at once are this many. Under
+    # `ALLGREEN` the width changes throughput, never what is proven: the
+    # critical paths of this many entries overlap instead of running one after
+    # another, and an entry whose run outlasts the timeout is ejected.
+    "max_entries_to_build": 5,
     "min_entries_to_merge": 1,
-    # Under `ALLGREEN` a group merges only once each entry's own run is green,
-    # so a larger group than the build width buys nothing.
-    "max_entries_to_merge": 2,
+    # Under `ALLGREEN` a group merges only once each entry's own run is green;
+    # equal to the build width, so a green group is never split.
+    "max_entries_to_merge": 5,
     "min_entries_to_merge_wait_minutes": 5,
     # Each entry's own checks must pass: the strict policy stays off because
     # the queue builds every entry on the combined tree, and `HEADGREEN` would
@@ -528,7 +533,6 @@ def _load_json(path: str, what: str) -> object:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     mode = ap.add_mutually_exclusive_group()
-    mode.add_argument("--write", action="store_true")
     mode.add_argument("--live", metavar="FILE")
     mode.add_argument("--fetch", action="store_true")
     mode.add_argument("--fetch-admin", action="store_true")
@@ -536,17 +540,12 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     try:
         required = derive(_load_manifest())
-        if args.write:
-            with open(REQUIRED_SET, "w", encoding="utf-8") as f:
-                f.write(render(required))
-            print(f"wrote .github/ci/required-set.json ({len(required)} required contexts).")
-            return 0
         on_disk = parse_pairs(
             _load_json(REQUIRED_SET, ".github/ci/required-set.json"), ".github/ci/required-set.json"
         )
         problems = diff(
             required, on_disk, ".github/ci/required-set.json",
-            "regenerate it: python3 .github/ci/check_required_set.py --write",
+            "regenerate it: python3 .github/ci/generate_wiring.py --write",
         )
         if args.render_put:
             if problems:

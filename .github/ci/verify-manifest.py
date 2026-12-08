@@ -90,7 +90,7 @@ Checks performed
      in ci.yml.  Its `test_watchers` list (ci.yml tests-phase job ids, unique)
      generates the merge-group fail-fast watchers: ci.yml holds exactly one
      job `cancel-on-test-red-<id>` per listed producer and no other job of
-     that prefix anywhere, each exactly `expected_test_watcher_steps`' shape —
+     that prefix anywhere, each exactly `generate_wiring.watcher_job` as loaded —
      `needs: [changes, <id>]`, `if:` exactly `TEST_WATCHER_IF` (`failure()`
      and the `changes` merge-group marker), `actions: write` and
      `contents: read` only, a pinned sparse checkout of `rerun_policy.py`, the
@@ -695,6 +695,17 @@ skipped. Limits are listed on `check_workflow_steps`. Likewise mold is
       and the `[[licenses.exceptions]]` are one `{ crate, allow }` entry
       per crate equal to `DENY_LICENSE_EXCEPTIONS`: a license allowance is
       a maintainer decision recorded in both places.
+  34. The CI wiring `generate_wiring.py` writes from check-manifest.yml,
+      deterministic-checks.json and test-claims.yml — the test watchers,
+      `cancel-on-cheap-red`'s `needs:`, every phase-verdict aggregator, every
+      wasm test count and `ci/required-set.json` — equals its generated
+      text, and every generated region loads, as YAML reads the whole file,
+      as exactly what its text generates — each generated job its mapping,
+      `cancel-on-cheap-red`'s `needs:` its list (a key written beside a
+      region joins it, which a text comparison of the region alone would
+      miss).  It is `generate_wiring.plan`'s own verdict, so `--check` and
+      this check cannot disagree.  A manifest entry's
+      aggregator job is its `job:`, else its context.
   LIMIT (checks 15, 16, 20, 22): a cargo line is read as run, not proven
   to reach its step's exit status — `cargo .. || true`, an `exit 0` before
   it, `set +e`, `if ! cargo ..` or a pipeline without `pipefail` are not
@@ -750,6 +761,7 @@ import action_metadata  # noqa: E402  # proven declared inputs of every pinned a
 import rerun_policy  # noqa: E402  # the job-name leg rule the merge-group test watchers apply
 import release_build  # noqa: E402  # the release feature set and packages, checks 23 and 28
 import cache_keys  # noqa: E402  # the cache-writer table and key grammar, checks 6 and 24, shared with cache_budget
+import generate_wiring  # noqa: E402  # the generated CI wiring: test watchers, verdicts, counts (checks 5, 11, 34)
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # Both extensions: a workflow (or, for check 6, a local composite action) is a
@@ -773,24 +785,16 @@ _STATUS_FN = re.compile(r"\b(always|failure|cancelled)\s*\(", re.IGNORECASE)
 CANCEL_WATCHER_JOB_ID = "cancel-on-cheap-red"
 # Merge-group fail-fast: `deterministic-checks.json`'s `test_watchers` lists
 # the heavy tests-phase producers (ci.yml job ids). Each gets exactly one
-# generated watcher job, `TEST_WATCHER_PREFIX + <id>`, whose whole shape
-# `expected_test_watcher` pins: it starts only on a red need of a merge-group
-# run and cancels only when `rerun_policy.py --proven-test-red` proves a
-# failed leg of its producer is a test red.
+# watcher job, `TEST_WATCHER_PREFIX + <id>`, whose whole shape
+# `generate_wiring.watcher_job` writes: it starts only on a red need of a
+# merge-group run and cancels only when `rerun_policy.py --proven-test-red`
+# proves a failed leg of its producer is a test red.
 TEST_WATCHERS_KEY = "test_watchers"
-TEST_WATCHER_WORKFLOW = "ci.yml"
-TEST_WATCHER_PREFIX = "cancel-on-test-red-"
+TEST_WATCHER_WORKFLOW = generate_wiring.WATCHER_WORKFLOW
+TEST_WATCHER_PREFIX = generate_wiring.WATCHER_PREFIX
 MERGE_GROUP_OUTPUT = "merge_group"
 MERGE_GROUP_OUTPUT_VALUE = "${{ github.event_name == 'merge_group' }}"
 TEST_WATCHER_IF = f"failure() && needs.changes.outputs.{MERGE_GROUP_OUTPUT} == 'true'"
-TEST_WATCHER_PERMISSIONS = {"actions": "write", "contents": "read"}
-TEST_WATCHER_CHECKOUT_WITH = {
-    "persist-credentials": False,
-    "sparse-checkout": ".github/ci/rerun_policy.py\n",
-    "sparse-checkout-cone-mode": False,
-}
-TEST_WATCHER_PROOF_ID = "proof"
-TEST_WATCHER_CANCEL_IF = f"steps.{TEST_WATCHER_PROOF_ID}.outputs.cancel == 'true'"
 TEST_WATCHER_PRODUCER_MARKER = "needs.changes.outputs.tests == 'true'"
 
 # The ref every cache-writing step saves from (SSOT: `cache_keys`).
@@ -1314,45 +1318,29 @@ def is_test_watcher(fname: str, wj: WorkflowJob) -> bool:
     )
 
 
-def expected_test_watcher_steps(producer_context: str) -> list[dict]:
-    """The proof and cancel steps of a test watcher, as YAML loads them; the
-    leading pinned checkout is compared apart (its pin moves)."""
-    return [
-        {
-            "name": "Prove a test red",
-            "id": TEST_WATCHER_PROOF_ID,
-            "env": {
-                "GH_TOKEN": "${{ github.token }}",
-                "REPO": "${{ github.repository }}",
-                "RUN_ID": "${{ github.run_id }}",
-                "RUN_ATTEMPT": "${{ github.run_attempt }}",
-                "PRODUCER": producer_context,
-            },
-            "run": "python3 .github/ci/rerun_policy.py --proven-test-red",
-        },
-        {
-            "name": "Cancel the run on a proven test red",
-            "if": TEST_WATCHER_CANCEL_IF,
-            "env": {
-                "GH_TOKEN": "${{ github.token }}",
-                "REPO": "${{ github.repository }}",
-                "RUN_ID": "${{ github.run_id }}",
-            },
-            "run": (
-                'gh run cancel "$RUN_ID" --repo "$REPO" || '
-                'echo "::warning::gh run cancel failed for run $RUN_ID."'
-            ),
-        },
-    ]
+def generated_job_diff(got: dict, want: dict) -> list[str]:
+    """Where a committed job differs from its generated form: each key one
+    side lacks or sets otherwise, and each differing step by its number."""
+    out: list[str] = []
+    for key in sorted(set(got) | set(want), key=str):
+        if key not in want:
+            out.append(f"extra `{key}:`")
+        elif key not in got:
+            out.append(f"missing `{key}:`")
+        elif got[key] != want[key]:
+            g, w = got[key], want[key]
+            if key == "steps" and isinstance(g, list) and isinstance(w, list) and len(g) == len(w):
+                out.extend(f"step {i}" for i, (a, b) in enumerate(zip(g, w), start=1) if a != b)
+            else:
+                out.append(f"`{key}:`")
+    return out
 
 
 def check_test_watchers(wfs: WorkflowSet, errors: list[str]) -> None:
     """The merge-group test watchers are exactly the jobs generated from
-    `test_watchers`: one per listed producer, none other, each in its pinned
-    shape — `needs: [changes, <producer>]`, `if:` exactly `TEST_WATCHER_IF`,
-    `actions: write` + `contents: read` only, a sparse checkout of the
-    classifier, the proof step, and a cancel step gated on the proof's exact
-    `true`. Each producer is a tests-phase ci.yml job whose failed legs the
+    `test_watchers`: one per listed producer, none other, each equal, as
+    loaded, to `generate_wiring.watcher_job` under its own pinned checkout.
+    Each producer is a tests-phase ci.yml job whose failed legs the
     classifier's leg rule picks out exactly, and `changes` publishes the
     merge-group marker the watchers read."""
     where = f"{DETERMINISTIC_CHECKS_FILE} {TEST_WATCHERS_KEY}"
@@ -1419,42 +1407,16 @@ def check_test_watchers(wfs: WorkflowSet, errors: list[str]) -> None:
             errors.append(f"{loc} is missing; {where} lists {producer_id!r}")
             continue
         job = wj.raw
-        keys = set(job)
-        if keys != {"runs-on", "needs", "if", "permissions", "steps"}:
-            errors.append(f"{loc} carries keys {sorted(keys)}; exactly runs-on, needs, if, permissions, steps")
-        if job.get("runs-on") != "ubuntu-latest":
-            errors.append(f"{loc} `runs-on:` must be `ubuntu-latest`")
-        if job.get("needs") != ["changes", producer_id]:
-            errors.append(f"{loc} `needs:` must be exactly [changes, {producer_id}], got {job.get('needs')!r}")
-        if job.get("if") != TEST_WATCHER_IF:
-            errors.append(
-                f"{loc} `if:` must be exactly {TEST_WATCHER_IF!r} — `failure()` and the "
-                f"merge-group marker, nothing else; got {job.get('if')!r}"
-            )
-        if job.get("permissions") != TEST_WATCHER_PERMISSIONS:
-            errors.append(
-                f"{loc} `permissions:` must be exactly {TEST_WATCHER_PERMISSIONS!r}, "
-                f"got {job.get('permissions')!r}"
-            )
         steps = job.get("steps")
-        if not isinstance(steps, list) or len(steps) != 3 or not all(isinstance(s, dict) for s in steps):
-            errors.append(f"{loc} must have exactly three steps: the checkout, the proof, the cancel")
-            continue
-        checkout = steps[0]
-        if (
-            set(checkout) != {"uses", "with"}
-            or not isinstance(checkout.get("uses"), str)
-            or not _CHECKOUT_PIN.fullmatch(checkout["uses"])
-            or checkout.get("with") != TEST_WATCHER_CHECKOUT_WITH
-        ):
-            errors.append(f"{loc} step 1 must be the pinned sparse checkout of `.github/ci/rerun_policy.py`")
-        proof, cancel = expected_test_watcher_steps(base)
-        if steps[1] != proof:
-            errors.append(f"{loc} step 2 must be exactly the proof step {proof!r}, got {steps[1]!r}")
-        if steps[2] != cancel:
+        first = steps[0] if isinstance(steps, list) and steps and isinstance(steps[0], dict) else {}
+        uses = first.get("uses")
+        pin = uses if isinstance(uses, str) and _CHECKOUT_PIN.fullmatch(uses) else "actions/checkout@<unpinned>"
+        want = generate_wiring.generated_jobs(generate_wiring.watcher_job(producer_id, base, pin))[watcher_id]
+        diff = generated_job_diff(job, want)
+        if diff:
             errors.append(
-                f"{loc} step 3 must be exactly the cancel step gated on {TEST_WATCHER_CANCEL_IF!r} "
-                f"(no cancel on an unproven red), got {steps[2]!r}"
+                f"{loc} is not its generated job (it differs at {', '.join(diff)}); "
+                f"{generate_wiring.FIX}"
             )
 
 
@@ -1553,6 +1515,7 @@ class ErrorKind(enum.Enum):
     AGGREGATE_IS_CONTEXT = "aggregate-is-context"
     AGGREGATE_UNKNOWN_JOB = "aggregate-unknown-job"
     AGGREGATOR_NOT_ONE_JOB = "aggregator-not-one-job"
+    AGGREGATOR_JOB_MISMATCH = "aggregator-job-mismatch"
     AGGREGATES_NEEDS_MISMATCH = "aggregates-needs-mismatch"
     AGGREGATOR_NOT_ALWAYS = "aggregator-not-always"
     CONTEXT_DUPLICATE = "context-duplicate"
@@ -1917,14 +1880,16 @@ def check_permissions(
 @dataclass(frozen=True)
 class ManifestEntry:
     """A `ci/check-manifest.yml` entry's references, typed: the context it
-    classifies, the workflow it says produces it, and the job ids (never
-    context names) whose outcome its verdict reports."""
+    classifies, the workflow it says produces it, the job ids (never
+    context names) whose outcome its verdict reports, and the id of the
+    verdict job itself when it is not the context."""
 
     context: ContextName
     disposition: str
     producer: str | None
     aggregates: tuple[JobId, ...]
     internal: bool
+    job: JobId | None = None
 
     @staticmethod
     def parse(raw: object) -> ManifestEntry | ManifestError:
@@ -1948,7 +1913,18 @@ class ManifestEntry:
         internal = raw.get("internal", False)
         if not isinstance(internal, bool):
             return refuse("`internal:` is not a boolean")
-        return ManifestEntry(ContextName(ctx), disp, producer, tuple(JobId(a) for a in aggs), internal)
+        job: str | None = None
+        if aggs:
+            try:
+                job = generate_wiring.aggregator_job(raw, "entry")
+            except generate_wiring.Refused as e:
+                return refuse(str(e))
+        elif "job" in raw:
+            return refuse("`job:` is set on an entry that aggregates nothing")
+        return ManifestEntry(
+            ContextName(ctx), disp, producer, tuple(JobId(a) for a in aggs), internal,
+            JobId(job) if job is not None else None,
+        )
 
 
 MANIFEST_NAME = "ci/check-manifest.yml"
@@ -2030,6 +2006,12 @@ def check_manifest_references(wfs: WorkflowSet, entries: list, errors: list[str]
             )
             continue
         agg_job = own[0]
+        if agg_job.job_id != entry.job:
+            refuse(
+                ErrorKind.AGGREGATOR_JOB_MISMATCH, ctx,
+                f"is aggregated by job {agg_job.job_id!r}, but its entry names "
+                f"{entry.job!r} (`job:`, else the context); refused",
+            )
         needed = set(agg_job.needs) - {CLASSIFIER_JOB}
         listed = set(entry.aggregates)
         if listed != needed:
@@ -2370,6 +2352,7 @@ INLINE_DECIDERS: dict[tuple[str, str], str] = {
         'cargo nextest run --archive-file nextest.tar.zst --workspace-remap . --partition "count:$SHARD/4" --profile ci'
     ),
     ("ci.yml", "tsan"): "TSAN (build-std, concurrency-bearing crates)",
+    ("ci.yml", "wasi-confinement-macos"): "Run the WASI preopen confinement tests on macOS",
     ("ci.yml", "windows-check"): "cargo check --locked -p ipe -p ipe_fs_open -p ipe_sandbox --all-targets",
     ("ci.yml", "windows-test"): "Test the transfer containment and linkable build directory on Windows",
     ("playground.yml", "build"): "Build ipe-wasm (wasm32-unknown-unknown)",
@@ -3395,7 +3378,7 @@ PHASE_EXCLUDES: dict[str, tuple[str, ...]] = {
     "post_merge": ("pull_request", "merge_group"),
 }
 # Phases whose required contexts go green only through a phase verdict.
-VERDICT_PHASES = ("tests", "post_merge")
+VERDICT_PHASES = generate_wiring.VERDICT_PHASES
 
 
 def _phase_output(phase: str) -> str:
@@ -3557,7 +3540,7 @@ def _check_aggregator(where: str, wf: Workflow, wj: WorkflowJob, errors: list[st
         dep = wf.job(n)
         if dep is None:
             continue
-        own = _aggregated_scope(dep.raw.get("if"), phase)
+        own = generate_wiring.aggregated_scope(dep.raw.get("if"), phase)
         if own is None or own in PHASE_EXCLUDES or own == _RELEASE_ONLY_OUTPUT or own not in declared:
             errors.append(
                 f"check 11: {where} (phase verdict) aggregates {n!r}, whose `if:` must be exactly "
@@ -3574,18 +3557,6 @@ def _check_aggregator(where: str, wf: Workflow, wj: WorkflowJob, errors: list[st
         )
     elif not narrowed and "scopes" in w:
         errors.append(f"check 11: {where} (phase verdict) sets `scopes` but every aggregated job keys on `scope`; drop it")
-
-
-def _aggregated_scope(cond: object, phase: str) -> str | None:
-    """`<scope>` of an aggregated job's `if:` exactly
-    `needs.changes.outputs.<phase> == 'true' && needs.changes.outputs.<scope> == 'true'`, else None."""
-    if not isinstance(cond, str):
-        return None
-    m = re.fullmatch(
-        rf"needs\.changes\.outputs\.{re.escape(phase)} == 'true' && needs\.changes\.outputs\.([a-z_]+) == 'true'",
-        cond,
-    )
-    return m.group(1) if m else None
 
 
 def check_phase_routing(wfs: WorkflowSet, gate_contexts: set[str], errors: list[str]) -> None:
@@ -4464,18 +4435,9 @@ def _claimed_cell(
         return f"it picks toolchain `+{inv.toolchain}`, whose cfgs and build scripts may differ from the pinned one"
     if inv.subcommand not in _TEST_RUNS:
         return f"`cargo {inv.subcommand}` runs no test"
-    if len(inv.packages) != 1 or inv.workspace:
-        return "it does not select exactly one package by `-p`"
-    sel = inv.selection
-    if sel == cargo_invocation.ExplicitTargets(lib=True):
-        target = "lib"
-    elif isinstance(sel, cargo_invocation.ExplicitTargets) and len(sel.tests) == 1 and sel == cargo_invocation.ExplicitTargets(tests=sel.tests):
-        target = "test:" + next(iter(sel.tests))
-    else:
-        return "it does not select exactly one target (`--lib` or one `--test`)"
-    if not inv.target:
-        return "it names no `--target`, so it tests the host"
-    key = (inv.packages[0], target, inv.target)
+    key = claims_table.cell_key(inv)
+    if isinstance(key, str):
+        return key
     cell = by_key.get(key)
     if cell is None:
         return f"it tests {' '.join(key)}, which no cell of test-claims.yml lists"
@@ -6315,6 +6277,7 @@ TOOL_INVOCATIONS: dict[str, dict[Argv, ToolRole]] = {
     "test_cargo_invocation.py": _SELF_TEST,
     "test_claims_table.py": _SELF_TEST,
     "test_check_required_set.py": _SELF_TEST,
+    "test_generate_wiring.py": _SELF_TEST,
     "test_ipe_fmt_check.py": _SELF_TEST,
     "test_cache_budget.py": _SELF_TEST,
     "test_supply_chain_scope.py": _SELF_TEST,
@@ -6323,6 +6286,7 @@ TOOL_INVOCATIONS: dict[str, dict[Argv, ToolRole]] = {
     "rerun_policy.py": {("--lint",): _V, ("--decide",): _O, ("--proven-test-red",): _O},
     "nightly_green.py": {("--lint",): _V, ("--verdict",): _V},
     "check_required_set.py": {(): _V, ("--fetch",): _V, ("--fetch-admin",): _V},
+    "generate_wiring.py": {("--check",): _V},
     "manifest-lock-consistency.sh": {(): _V},
     "ci_health_surface.py": {(): _V},
     "deterministic_checks_output.py": {(): _O},
@@ -6332,7 +6296,7 @@ TOOL_INVOCATIONS: dict[str, dict[Argv, ToolRole]] = {
 # after it are the maintainer's operands): each rewrites a committed file or
 # renders a body for an admin call, so no workflow step may run one.
 MAINTAINER_TOOLS: frozenset[tuple[str, Argv]] = frozenset({
-    ("check_required_set.py", ("--write",)),
+    ("generate_wiring.py", ("--write",)),
     ("check_required_set.py", ("--render-put",)),
     ("action_metadata.py", ("--write",)),
 })
@@ -10138,6 +10102,17 @@ def check_deny_judges_emittable(errors: list[str], root: str = REPO_ROOT) -> Non
         )
 
 
+def check_generated_wiring(wfs: WorkflowSet, errors: list[str]) -> None:
+    """Check 34 (see the module docstring): `generate_wiring --check`'s
+    verdict, text and loaded form alike."""
+    try:
+        plan = generate_wiring.plan(wfs.root)
+    except generate_wiring.Refused as e:
+        errors.append(f"check 34: generate_wiring: {e}; refused")
+        return
+    errors.extend(f"check 34: {u.message()}" for u in plan.drift())
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.parse_args()
@@ -10327,6 +10302,10 @@ def main() -> int:
     # consented licenses and whole-graph advisory scopes ----
     check_deny_judges_emittable(errors)
 
+    # ---- 34. the generated CI wiring equals its committed text, and each
+    # generated job loads exactly as generated ----
+    check_generated_wiring(workflows, errors)
+
     # ---- 3. fail-closed dependency surfacing ----
     def surfaced_dispositions(job: Job) -> set[str]:
         """Dispositions of the manifest entries this job's outcome reaches."""
@@ -10400,7 +10379,7 @@ def main() -> int:
             f"check 4: {line}"
             for line in check_required_set.diff(
                 derived, on_disk, "ci/required-set.json",
-                "regenerate it: python3 .github/ci/check_required_set.py --write",
+                "regenerate it: python3 .github/ci/generate_wiring.py --write",
             )
         )
 
