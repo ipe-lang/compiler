@@ -264,6 +264,11 @@ impl EnvEntry {
     ///
     /// [`std::env::VarError`] when the variable is unset or not Unicode.
     pub fn raw(&self) -> Result<String, std::env::VarError> {
+        self.read()
+    }
+
+    /// The one read of this entry's live value (overlay first).
+    fn read(&self) -> Result<String, std::env::VarError> {
         crate::system::read_env_var(self.name)
     }
 
@@ -320,7 +325,7 @@ impl TextKey {
     }
 
     /// The live value (overlay first), not required to be Unicode.
-    #[cfg(any(feature = "debugger", feature = "webview-shell"))]
+    #[cfg(feature = "debugger")]
     #[must_use]
     pub fn raw_os(self) -> Option<std::ffi::OsString> {
         crate::system::read_env_var_os(self.0.name)
@@ -989,9 +994,10 @@ const fn same_name(a: &str, b: &str) -> bool {
 
 /// Whether `name` is `IPE_` followed by at least one of `A-Z`, `0-9`, `_`.
 const fn is_ipe_name(name: &str) -> bool {
-    let [b'I', b'P', b'E', b'_', mut rest @ ..] = name.as_bytes() else {
+    let [b'I', b'P', b'E', b'_', suffix @ ..] = name.as_bytes() else {
         return false;
     };
+    let mut rest: &[u8] = suffix;
     if rest.is_empty() {
         return false;
     }

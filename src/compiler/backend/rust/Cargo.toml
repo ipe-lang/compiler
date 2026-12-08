@@ -13,6 +13,9 @@ ipe_kernels = { path = "../../kernels" }
 ipe_intern = { path = "../../intern" }
 ipe_backend = { path = ".." }
 ipe_diagnostics = { path = "../../diagnostics" }
+# The toolchain env registry: the build-environment variables the emitted
+# test runner reads through `env!` are declared there.
+ipe_env = { path = "../../env" }
 # Model schema tag (H24) — same pin as ipe_watch/ipec/runtime.
 sha2 = "0.10"
 # The exact float-to-shortest-decimal formatter `serde_json` uses internally
@@ -42,7 +45,6 @@ rust_decimal = { version = "1", features = ["serde"] }
 
 [dev-dependencies]
 ipe-test-temp = { path = "../../../../tools/test-temp" }
-ipe_env = { path = "../../env" }
 # The const-fold conformance test calls the REAL runtime string builders
 # (`string_from_int` / `string_from_float` / `string_join`) directly and asserts
 # they are byte-identical to `const_fold`'s reproductions — the dev == prod

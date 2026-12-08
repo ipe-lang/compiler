@@ -57,7 +57,7 @@ use crate::debugger::session_log::{ReplayError, SessionCodec};
 use crate::stringify::IpeStringify;
 use crate::system::pre_exit::{ExitDump, PreExitStages, Registration, StageRefused, StageTicket};
 use crate::tea::IpeCmd;
-use crate::{RECORD_ENV, TRACE_IN_FLIGHT, TYPED_LOG_EXTENSION};
+use crate::{TRACE_IN_FLIGHT, TYPED_LOG_EXTENSION};
 
 /// How long the dump waits for the recorder before it skips the session.
 pub const DUMP_LOCK_WAIT: Duration = Duration::from_millis(250);

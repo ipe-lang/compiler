@@ -125,9 +125,10 @@ const fn kind_rank(item: &EnvItem) -> u8 {
 ///   by its key, so a literal with no declaration home is a genuine orphan read.
 /// - `all_reads` — every declared name whose registry key a Rust file outside
 ///   the registries names (its item path, or the bare key in a file that
-///   imports from a registry), plus `rust_literals` and every shell reference
-///   (`$IPE_…`, `${IPE_…}`, or an `IPE_…=` assignment). A declaration a build or
-///   sweep script consumes is read by the tree even when no Rust reads it, so
+///   imports from a registry) or a registry function's body names, plus
+///   `rust_literals` and every shell reference (`$IPE_…`, `${IPE_…}`, or an
+///   `IPE_…=` assignment) under the trees or in a workspace-root script. A
+///   declaration a build or sweep script consumes is read by the tree even when no Rust reads it, so
 ///   read-in-code checks against this wider set. Shell references do NOT widen
 ///   the orphan scope: a script-local build variable is not an operator env var.
 /// - `mentions` — every `IPE_*` token in a Rust file outside the authoring
@@ -151,19 +152,33 @@ struct SourceReadsInner {
 }
 
 impl SourceReads {
-    /// Scan the `src/` and `tools/` trees for `IPE_*` variable use.
+    /// Scan the `src/` and `tools/` trees, and the scripts at the workspace
+    /// root (the installers), for `IPE_*` variable use.
     #[must_use]
     pub fn scan() -> Self {
-        Self::scan_roots(&[workspace_path("src"), workspace_path("tools")])
+        Self::scan_in(
+            &[workspace_path("src"), workspace_path("tools")],
+            &workspace_path(""),
+        )
     }
 
     /// Scan every `.rs`, `.sh`, and `.bash` file under `roots`, or refuse the scan.
+    #[cfg(test)]
     fn scan_roots(roots: &[PathBuf]) -> Self {
+        Self::scan_in(roots, Path::new(""))
+    }
+
+    /// Scan every `.rs`, `.sh`, and `.bash` file under `roots` and every shell
+    /// script directly in `scripts_dir` (none when it is empty), or refuse the
+    /// scan.
+    fn scan_in(roots: &[PathBuf], scripts_dir: &Path) -> Self {
         let mut acc = ScanAcc::default();
         let scanned = roots
             .iter()
             .try_for_each(|root| scan_tree(root, &mut acc))
+            .and_then(|()| scan_top_level_scripts(scripts_dir, &mut acc))
             .map(|()| {
+                acc.resolve_registry_aliases();
                 acc.all_reads.extend(acc.rust_literals.iter().cloned());
                 acc.all_reads.extend(
                     acc.key_names
@@ -244,9 +259,63 @@ struct ScanAcc {
     mentions: BTreeSet<String>,
     /// Each registry key's item name with the variable it declares.
     key_names: Vec<(String, String)>,
-    /// Item names a Rust file outside the registries uses as a registry key.
+    /// Item names a Rust file uses as a registry key: outside the registries,
+    /// or inside a registry's own function body.
     key_uses: BTreeSet<String>,
+    /// Each registry `const`/`static` item with the words its initializer
+    /// names.
+    registry_consts: Vec<(String, BTreeSet<String>)>,
     hand_rolled_truthy: bool,
+}
+
+impl ScanAcc {
+    /// Pair each registry item that spells no variable but is built from
+    /// exactly one key with that key's variable: a key defined through
+    /// another (a ceiling built by a registry function) declares the same
+    /// variable.
+    fn resolve_registry_aliases(&mut self) {
+        let aliases: Vec<(String, String)> = self
+            .registry_consts
+            .iter()
+            .filter(|(item, _)| !self.key_names.iter().any(|(key, _)| key == item))
+            .filter_map(|(item, words)| {
+                let mut named = self.key_names.iter().filter(|(key, _)| words.contains(key));
+                match (named.next(), named.next()) {
+                    (Some((_, name)), None) => Some((item.clone(), name.clone())),
+                    _ => None,
+                }
+            })
+            .collect();
+        self.key_names.extend(aliases);
+    }
+}
+
+/// Fold every `.sh`/`.bash` script directly in `dir` (not below it) into the
+/// accumulator; an empty `dir` names no scripts.
+///
+/// # Errors
+///
+/// A [`TreeRefusal`] when `dir` cannot be listed or a script cannot be read.
+fn scan_top_level_scripts(dir: &Path, acc: &mut ScanAcc) -> Result<(), TreeRefusal> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let refusal = |file: &Path| {
+        let file = file.to_path_buf();
+        move |error| TreeRefusal::Read { file, error }
+    };
+    for entry in std::fs::read_dir(dir).map_err(refusal(dir))? {
+        let path = entry.map_err(refusal(dir))?.path();
+        let is_script = matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("sh" | "bash")
+        );
+        if is_script && path.is_file() {
+            let src = std::fs::read_to_string(&path).map_err(refusal(&path))?;
+            acc.all_reads.extend(extract_ipe_shell_refs(&src));
+        }
+    }
+    Ok(())
 }
 
 /// Resolve a workspace-root-relative path from this crate's manifest directory.
@@ -291,6 +360,9 @@ fn scan_tree(root: &Path, acc: &mut ScanAcc) -> Result<(), TreeRefusal> {
             Some("rs") => {
                 if is_registry_source(path) {
                     acc.key_names.extend(registry_key_names(src));
+                    let uses = registry_item_uses(src);
+                    acc.key_uses.extend(uses.fn_words);
+                    acc.registry_consts.extend(uses.const_words);
                 }
                 let is_test_file = path
                     .strip_prefix(root)
@@ -401,6 +473,70 @@ fn registry_key_names(src: &str) -> Vec<(String, String)> {
     }
     if let (Some(key), Some((_, name))) = (current, literals.next()) {
         out.push((key, name));
+    }
+    out
+}
+
+/// What a registry source's own items name, comments and entries rows
+/// (`KEY.entry()`) aside.
+#[derive(Debug, Default)]
+struct RegistryItemUses {
+    /// Every word a production `fn` body names, its own name aside: a key a
+    /// registry function reads (a posture built from its keys).
+    fn_words: BTreeSet<String>,
+    /// Each `const`/`static` item with every word its initializer names.
+    const_words: Vec<(String, BTreeSet<String>)>,
+}
+
+/// The words each production item of a registry source names. An item runs
+/// from its `const`/`static`/`fn` keyword to the next one.
+fn registry_item_uses(src: &str) -> RegistryItemUses {
+    let code = without_line_comments(&production_text(src));
+    let mut out = RegistryItemUses::default();
+    let mut in_fn = false;
+    let mut current_const: Option<(String, BTreeSet<String>)> = None;
+    let mut words = identifiers(&code).peekable();
+    while let Some(word) = words.next() {
+        if matches!(word.text, "const" | "static" | "fn")
+            && let Some(next) = words.peek()
+            && next.text != "fn"
+        {
+            out.const_words.extend(current_const.take());
+            in_fn = word.text == "fn";
+            if let Some(name) = words.next()
+                && !in_fn
+            {
+                current_const = Some((name.text.to_owned(), BTreeSet::new()));
+            }
+            continue;
+        }
+        let is_entries_row = code
+            .get(word.at.saturating_add(word.text.len())..)
+            .is_some_and(|rest| rest.starts_with(".entry()"));
+        if is_entries_row {
+            continue;
+        }
+        if in_fn {
+            out.fn_words.insert(word.text.to_owned());
+        } else if let Some((_, named)) = current_const.as_mut() {
+            named.insert(word.text.to_owned());
+        }
+    }
+    out.const_words.extend(current_const);
+    out
+}
+
+/// `src` with every `//` comment cut from its line, so a doc link to a key is
+/// no use of it.
+fn without_line_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    for line in src.lines() {
+        out.push_str(
+            line.find("//")
+                .and_then(|at| line.get(..at))
+                .unwrap_or(line),
+        );
+        out.push('\n');
     }
     out
 }
@@ -615,5 +751,83 @@ mod tests {
         assert!(imported.contains("BLESS"));
         let unrelated = registry_key_uses("const PORT: u16 = 8;");
         assert!(!unrelated.contains("PORT"));
+    }
+
+    /// A registry function's body reads the keys it names; a key's own
+    /// declaration, its entries row, and a doc link to it read nothing.
+    #[test]
+    fn a_registry_function_body_reads_its_keys_and_a_declaration_does_not() {
+        let src = concat!(
+            "/// Built from [`DEAD`].\n",
+            "pub const DEAD: FlagKey = FlagKey::new(\"IPE",
+            "_PROBE_DEAD\");\n",
+            "pub const LIVE: FlagKey = FlagKey::new(\"IPE",
+            "_PROBE_LIVE\");\n",
+            "pub const ENTRIES: &[EnvEntry] = &[DEAD.entry(), LIVE.entry()];\n",
+            "pub fn posture() -> bool { LIVE.parse(lookup(LIVE.name())) }\n",
+        );
+        let uses = registry_item_uses(src);
+        assert!(uses.fn_words.contains("LIVE"));
+        assert!(!uses.fn_words.contains("DEAD"));
+        assert!(
+            uses.const_words
+                .iter()
+                .all(|(_, words)| !words.contains("DEAD") && !words.contains("LIVE"))
+        );
+    }
+
+    /// A key built from exactly one other key declares that key's variable;
+    /// one built from several, or from none, declares nothing.
+    #[test]
+    fn a_key_built_from_one_key_declares_its_variable() {
+        let mut acc = ScanAcc::default();
+        acc.key_names.extend(registry_key_names(concat!(
+            "pub const fn depth(b: Option<u64>) -> EnvCeiling {\n",
+            "    EnvCeiling::new(\"IPE",
+            "_PROBE_DEPTH\", 9)\n",
+            "}\n",
+            "pub const WIDTH: FlagKey = FlagKey::new(\"IPE",
+            "_PROBE_WIDTH\");\n",
+        )));
+        acc.registry_consts.extend(
+            registry_item_uses(concat!(
+                "pub const LIMIT: CeilingKey = CeilingKey::new(depth(None), DOC);\n",
+                "pub const BOTH: Pair = Pair(depth(None), WIDTH);\n",
+                "pub const NONE: u64 = 4;\n",
+            ))
+            .const_words,
+        );
+        acc.resolve_registry_aliases();
+        let declared = |item: &str| {
+            acc.key_names
+                .iter()
+                .filter(|(key, _)| key == item)
+                .map(|(_, name)| name.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(declared("LIMIT"), [concat!("IPE", "_PROBE_DEPTH")]);
+        assert!(declared("BOTH").is_empty());
+        assert!(declared("NONE").is_empty());
+    }
+
+    /// A shell script at the workspace root is read, one below it is the tree
+    /// walk's, and a directory that cannot be listed refuses the scan.
+    #[test]
+    fn a_top_level_script_reference_is_a_read() {
+        let dir = ipe_test_temp::temp_root()
+            .join(format!("ipe-env-surface-scripts-{}", std::process::id()));
+        let name = concat!("IPE", "_PROBE_INSTALL_DIR");
+        let nested = concat!("IPE", "_PROBE_NESTED");
+        assert!(std::fs::create_dir_all(dir.join("nested")).is_ok());
+        assert!(std::fs::write(dir.join("install.sh"), format!("D=${{{name}:-x}}\n")).is_ok());
+        assert!(std::fs::write(dir.join("nested/a.sh"), format!("echo ${nested}\n")).is_ok());
+        let mut acc = ScanAcc::default();
+        let outcome = scan_top_level_scripts(&dir, &mut acc);
+        let missing = scan_top_level_scripts(&dir.join("absent"), &mut ScanAcc::default());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(outcome, Ok(())));
+        assert!(acc.all_reads.contains(name));
+        assert!(!acc.all_reads.contains(nested));
+        assert!(matches!(missing, Err(TreeRefusal::Read { .. })));
     }
 }

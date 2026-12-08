@@ -1394,6 +1394,11 @@ mod lexical {
             reason: "reads one registry entry, and every registered name carries the `IPE_` prefix",
         },
         Allowed {
+            file: "src/runtime/rust/src/env_registry/mod.rs",
+            func: "raw_os",
+            reason: "reads one registry entry, and every registered name carries the `IPE_` prefix",
+        },
+        Allowed {
             file: "src/runtime/rust/src/log.rs",
             func: "env_threshold",
             reason: "reads the registered `IPE_LOG_LEVEL` entry named in its own body",

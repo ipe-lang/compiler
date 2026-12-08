@@ -1485,14 +1485,16 @@ mod tests {
             .collect()
     }
 
-    // Each exporter reads env only through `ExporterEnv`, and names no env
-    // var outside it, so `ExporterEnv::egress()` covers every egress reader.
+    // Each exporter reads env only through `ExporterEnv`'s one registry read,
+    // and names no env var outside it, so `ExporterEnv::egress()` covers every egress reader.
     #[test]
     fn exporters_read_env_only_through_exporter_env() {
         let push = production(include_str!("push_exporter.rs"));
         let hub = production(include_str!("hub_exporter.rs"));
-        assert_eq!(push.matches("read_env_var(").count(), 1);
-        assert_eq!(hub.matches("read_env_var(").count(), 0);
+        assert_eq!(push.matches(".entry().raw()").count(), 1);
+        assert_eq!(hub.matches(".entry().raw()").count(), 0);
+        assert_eq!(push.matches("read_env_var").count(), 0);
+        assert_eq!(hub.matches("read_env_var").count(), 0);
         assert_eq!(hub.matches("std::env::var").count(), 0);
         assert_eq!(push.matches("std::env::var").count(), 0);
         let known: Vec<&str> = ExporterEnv::ALL.iter().map(|e| e.name()).collect();

@@ -88,10 +88,6 @@ const WITNESS_CAP: usize = 32;
 /// a would-be out-of-memory death into a bounded diagnostic.
 const DEFAULT_EXHAUST_BUDGET: u64 = 2_000_000;
 
-/// Environment override for [`DEFAULT_EXHAUST_BUDGET`], mirroring the solver's
-/// three-mode resolution (unset → default; `0` → unbounded; `N` → absolute).
-const EXHAUST_BUDGET_ENV: &str = ipe_env::registry::EXHAUST_BUDGET.name();
-
 /// Ceiling on the length of a list-literal pattern (`[e0, e1, …]`).
 ///
 /// A flat `[e0, …, eN]` pattern desugars to a depth-`N` `Nil | Cons` spine, and

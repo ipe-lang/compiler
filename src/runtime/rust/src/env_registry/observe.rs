@@ -160,7 +160,7 @@ pub const DEV_BANNER: TextKey = TextKey::new(
 );
 
 /// The `IPE_ENV` setting.
-pub const ENV: TextKey = TextKey::new(
+pub const DEPLOYMENT_ENV: TextKey = TextKey::new(
     "IPE_ENV",
     "unset (development in a dev build, production in a release build)",
     Doc {
@@ -379,7 +379,7 @@ pub const ENTRIES: &[EnvEntry] = &[
     CONSOLE_HUB_TOKEN.entry(),
     CONSOLE_URL.entry(),
     DEV_BANNER.entry(),
-    ENV.entry(),
+    DEPLOYMENT_ENV.entry(),
     LOG_FORMAT.entry(),
     OBSERVABILITY_BUFFER.entry(),
     OBSERVABILITY_PUSH_INTERVAL_MS.entry(),

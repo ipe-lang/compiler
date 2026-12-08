@@ -377,7 +377,7 @@ fn deployment_reading() -> &'static DeploymentReading {
     static READING: std::sync::OnceLock<DeploymentReading> = std::sync::OnceLock::new();
     READING.get_or_init(|| {
         let env = crate::env_registry::observe::host_env_marker();
-        let ipe_env = crate::env_registry::observe::ENV.raw();
+        let ipe_env = crate::env_registry::observe::DEPLOYMENT_ENV.raw();
         let (env, ipe_env) = (RawEnv::from_read(&env), RawEnv::from_read(&ipe_env));
         DeploymentReading {
             posture: Posture::parse(env, ipe_env, BuildPosture::COMPILED),
@@ -395,7 +395,7 @@ pub fn fix_deployment_posture() {
 fn dev_marker_notice() -> String {
     format!(
         "ENV/{ipe_env} dev marker ignored: a release build always runs in production",
-        ipe_env = crate::env_registry::observe::ENV.name()
+        ipe_env = crate::env_registry::observe::DEPLOYMENT_ENV.name()
     )
 }
 

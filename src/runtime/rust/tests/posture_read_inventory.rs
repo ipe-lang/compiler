@@ -60,6 +60,10 @@ const POSTURE_TYPES: &[&str] = &["BuildPosture"];
 /// literals.
 const POSTURE_VARS: &[&str] = &["ENV", "IPE_ENV"];
 
+/// The registry key and reader the posture variables are read through,
+/// counted by name wherever they stand.
+const POSTURE_KEYS: &[&str] = &["DEPLOYMENT_ENV", "host_env_marker"];
+
 /// The field a resolved posture is carried in, counted as a field access.
 const POSTURE_FIELD: &str = "posture";
 
@@ -72,6 +76,13 @@ const POSTURE_OWNER: &str = "telemetry.rs";
 /// Every admitted posture read outside [`POSTURE_OWNER`]: file, counted form,
 /// count. Each closes a surface or only selects wording; none opens one.
 const ADMITTED: &[(&str, &str, usize)] = &[
+    // The declaration of the posture variables: each name, the `IPE_ENV` key
+    // and its row in the entries, and the `ENV` reader. Only `telemetry.rs`
+    // reads through them.
+    ("env_registry/observe.rs", "\"ENV\"", 1),
+    ("env_registry/observe.rs", "\"IPE_ENV\"", 1),
+    ("env_registry/observe.rs", "DEPLOYMENT_ENV", 2),
+    ("env_registry/observe.rs", "host_env_marker", 1),
     // The bind-refusal fix line names the relaunch command for the build posture.
     ("system.rs", "BuildPosture", 6),
     // `gate_allows`: a production posture needs an admin credential to mount.
@@ -95,7 +106,10 @@ impl Scan {
     /// Records a counted identifier.
     fn ident(&mut self, id: &Ident) {
         let name = id.unraw().to_string();
-        if POSTURE_FNS.contains(&name.as_str()) || POSTURE_TYPES.contains(&name.as_str()) {
+        if POSTURE_FNS.contains(&name.as_str())
+            || POSTURE_TYPES.contains(&name.as_str())
+            || POSTURE_KEYS.contains(&name.as_str())
+        {
             self.record(name);
         }
     }
@@ -447,6 +461,23 @@ fn unrelated() -> &'static str { "ENVIRONMENT" }
     assert_eq!(
         posture_reads("fixture", src),
         counted(&[("\"ENV\"", 2), ("\"IPE_ENV\"", 2), (".posture", 1)])
+    );
+}
+
+// A read through the registry's posture key or `ENV` reader opens on the
+// environment exactly as a raw read does.
+#[test]
+fn a_posture_read_through_the_registry_is_counted() {
+    let src = r#"
+use crate::env_registry::observe::host_env_marker as marker;
+fn open() -> bool {
+    crate::env_registry::observe::DEPLOYMENT_ENV.raw().as_deref() == Ok("dev")
+        || crate::env_registry::observe::host_env_marker().is_ok()
+}
+"#;
+    assert_eq!(
+        posture_reads("fixture", src),
+        counted(&[("DEPLOYMENT_ENV", 1), ("host_env_marker", 2)])
     );
 }
 

@@ -132,13 +132,13 @@ impl RunCaps {
 /// bind does not resolve, or a bind would expose the cargo home.
 fn toolchain_binds() -> Result<ToolchainBinds, SandboxDefect> {
     let user_home = ipe_sandbox::home::home_dir().ok();
-    let tool_home = |var: &'static str, fallback: &'static str| {
+    let tool_home = |var: ipe_env::registry::HostKey, fallback: &'static str| {
         ipe_sandbox::home::tool_home(var, user_home.as_ref(), fallback)
             .map_err(|e| SandboxDefect::Path(JailPathError::ToolHomeRelative(e)))
     };
     toolchain_binds_from(
-        tool_home("CARGO_HOME", ".cargo")?.as_ref(),
-        tool_home("RUSTUP_HOME", ".rustup")?,
+        tool_home(ipe_env::registry::CARGO_HOME, ".cargo")?.as_ref(),
+        tool_home(ipe_env::registry::RUSTUP_HOME, ".rustup")?,
     )
 }
 

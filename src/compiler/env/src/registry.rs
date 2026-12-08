@@ -126,9 +126,10 @@ const fn same_name(a: &str, b: &str) -> bool {
 
 /// Whether `name` is `IPE_` followed by at least one of `A-Z`, `0-9`, `_`.
 const fn is_ipe_name(name: &str) -> bool {
-    let [b'I', b'P', b'E', b'_', mut rest @ ..] = name.as_bytes() else {
+    let [b'I', b'P', b'E', b'_', suffix @ ..] = name.as_bytes() else {
         return false;
     };
+    let mut rest: &[u8] = suffix;
     if rest.is_empty() {
         return false;
     }
@@ -345,7 +346,7 @@ pub const FFI_INSPECTOR: EnvKey = EnvKey::new(
         default: "unset (auto-located beside test binary)",
         purpose: "Explicit path to the `ipe-ffi-inspector` binary used in integration \
                   tests. Not needed in normal use.",
-        class: Class::Tunable,
+        class: Class::Harness,
         subsystem: Subsystem::Ffi,
     },
 );

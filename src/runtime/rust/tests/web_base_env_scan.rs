@@ -5,7 +5,8 @@
 //! `IPE_WEB_BASE_PATH` is a second source of the base that can disagree with
 //! the app's state, and a write lets one app re-base every other app in the
 //! process. The scan counts, per file, every production-syntax string literal
-//! naming the variable and asserts the counts equal [`ADMITTED`]; under
+//! naming the variable and every use of its registry key ([`BASE_KEY`]), and
+//! asserts the counts equal [`ADMITTED`]; under
 //! `web/` it also counts every environment-writer identifier
 //! ([`ENV_WRITERS`]) and asserts there are none.
 //!
@@ -35,6 +36,9 @@ use source_tree::rust_sources;
 /// The variable a standalone app's base is read from.
 const BASE_VAR: &str = "IPE_WEB_BASE_PATH";
 
+/// The registry key [`BASE_VAR`] is read through.
+const BASE_KEY: &str = "WEB_BASE_PATH";
+
 /// The identifiers that write the process environment.
 const ENV_WRITERS: &[&str] = &[
     "set_var",
@@ -47,8 +51,11 @@ const ENV_WRITERS: &[&str] = &[
 /// The directory whose production code never writes the environment.
 const WEB_DIR: &str = "web/";
 
-/// Every admitted literal naming [`BASE_VAR`]: file, count.
+/// Every admitted literal naming [`BASE_VAR`] or use of [`BASE_KEY`]: file,
+/// count.
 const ADMITTED: &[(&str, usize)] = &[
+    // The declaration: the name, the key, and the key's row in the entries.
+    ("env_registry/web_tuning.rs", 3),
     // The parent hands the console child its base at spawn.
     ("web/console_proxy.rs", 1),
     // `MountContext::from_env`: the one read, at a standalone app's start.
@@ -58,7 +65,7 @@ const ADMITTED: &[(&str, usize)] = &[
 /// The counted forms in the production syntax of one file.
 #[derive(Default, Debug, PartialEq, Eq)]
 struct Scan {
-    /// String literals naming [`BASE_VAR`].
+    /// String literals naming [`BASE_VAR`] and uses of [`BASE_KEY`].
     base_reads: usize,
     /// Environment-writer identifiers, by name.
     writers: BTreeMap<String, usize>,
@@ -73,6 +80,9 @@ impl Scan {
 
     fn ident(&mut self, id: &Ident) {
         let name = id.unraw().to_string();
+        if name == BASE_KEY {
+            self.base_reads = self.base_reads.saturating_add(1);
+        }
         if ENV_WRITERS.contains(&name.as_str()) {
             let count = self.writers.entry(name).or_insert(0);
             *count = count.saturating_add(1);
@@ -237,6 +247,23 @@ fn base() -> Option<String> {
         Scan {
             base_reads: 2,
             writers: writers(&[("locked_set_var", 1), ("remove_var", 1)]),
+        }
+    );
+}
+
+#[test]
+fn a_base_read_through_the_registry_key_is_counted() {
+    let src = r#"
+use crate::env_registry::web_tuning::WEB_BASE_PATH as KEY;
+fn base() -> Option<String> {
+    crate::env_registry::web_tuning::WEB_BASE_PATH.raw().ok()
+}
+"#;
+    assert_eq!(
+        scan("fixture", src),
+        Scan {
+            base_reads: 2,
+            writers: writers(&[]),
         }
     );
 }

@@ -11826,7 +11826,9 @@ mod security_env_tests {
         // (a) set → value
         crate::system::locked_set_var("IPE_WEB_FRAME_ANCESTORS", "https://app.example.com");
         assert_eq!(
-            crate::system::read_env_var("IPE_WEB_FRAME_ANCESTORS").as_deref(),
+            crate::env_registry::web_tuning::WEB_FRAME_ANCESTORS
+                .raw()
+                .as_deref(),
             Ok("https://app.example.com"),
             "IPE_WEB_FRAME_ANCESTORS must be read"
         );
@@ -11834,7 +11836,9 @@ mod security_env_tests {
 
         // (b) unset → Err; frame_ancestors() returns None (same-origin mode).
         assert!(
-            crate::system::read_env_var("IPE_WEB_FRAME_ANCESTORS").is_err(),
+            crate::env_registry::web_tuning::WEB_FRAME_ANCESTORS
+                .raw()
+                .is_err(),
             "unset → Err; frame_ancestors defaults to None (same-origin mode)"
         );
     }
@@ -13930,7 +13934,10 @@ mod reset_state_tests {
         // by cargo nextest for unit tests). If it IS set, the test would wrongly
         // pass regardless of our logic — that is acceptable: the gate's behaviour
         // when set is correct by construction and the env is not unit-test-owned.
-        if crate::system::read_env_var("IPE_WEB_RESET_STATE").is_ok() {
+        if crate::env_registry::web_tuning::WEB_RESET_STATE
+            .raw()
+            .is_ok()
+        {
             return; // env is present — skip this particular assertion
         }
         assert!(

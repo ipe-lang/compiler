@@ -62,8 +62,9 @@ impl AspectCheck<EnvItem> for RegisteredColumn {
 ///
 /// A registry entry no code reads is documentation for a knob that does nothing;
 /// it drifts as a promise the runtime never keeps. A read is a use of the
-/// variable's registry key outside the registries (the declaration is not a
-/// read), so a key used only where it is declared is a genuine dead entry.
+/// variable's registry key outside the registries or in a registry function's
+/// body (the declaration and its entries row are not reads), so a key used
+/// only where it is declared is a genuine dead entry.
 pub struct ReadInCodeColumn {
     reads: SourceReads,
 }

@@ -3455,13 +3455,6 @@ const fn restart_outcome_kind(outcome: &ipe_watch::RestartOutcome) -> RestartOut
     }
 }
 
-/// Spawn `cargo build --message-format=json` in `out_dir` and a companion
-/// Opt-out env gate for the dev-loop incremental rebuild path. When set to any
-/// value other than `0`, `ipe dev watch` keeps the machine's normal build
-/// configuration (sccache wrapper, non-incremental) for the emitted-app rebuild
-/// instead of the fast incremental path.
-const NO_INCREMENTAL_ENV: &str = ipe_env::registry::WATCH_NO_INCREMENTAL.name();
-
 /// The build-acceleration strategy for one watch-mode `cargo build`, chosen from
 /// the target's warmth.
 ///
@@ -3482,7 +3475,7 @@ const NO_INCREMENTAL_ENV: &str = ipe_env::registry::WATCH_NO_INCREMENTAL.name();
 /// program semantics (enforced by the clean-vs-incremental parity gate) — and
 /// scoped to the watch child: `ipe dev build` (release / clean / CI) never calls this.
 pub(crate) enum BuildAccel {
-    /// Explicit opt-out ([`NO_INCREMENTAL_ENV`]): leave the machine's build
+    /// Explicit opt-out ([`ipe_env::registry::WATCH_NO_INCREMENTAL`]): leave the machine's build
     /// configuration untouched for the emitted-app rebuild.
     MachineDefault,
     /// Cold target — an `sccache` wrapper for a fast one-time dependency compile.

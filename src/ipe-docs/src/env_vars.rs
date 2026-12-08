@@ -221,7 +221,7 @@ fn project_runtime(entry: &ipe_runtime_rust::env_registry::EnvEntry) -> Option<E
 
 /// A toolchain registry key as a documented row; an internal or harness
 /// variable is not documented.
-fn project_toolchain(key: &ipe_env::registry::EnvKey) -> Option<EnvVar> {
+const fn project_toolchain(key: &ipe_env::registry::EnvKey) -> Option<EnvVar> {
     use ipe_env::registry::Class as ToolchainClass;
     let doc = key.doc();
     let class = match doc.class {
