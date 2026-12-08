@@ -671,12 +671,13 @@ def change_paths(entries: object) -> tuple[str, ...] | None:
     if not isinstance(entries, list) or not entries or len(entries) >= MAX_CHANGE_FILES:
         return None
     paths: list[str] = []
-    listed: set[object] = set()
+    listed: set[str] = set()
     for entry in entries:
-        if not isinstance(entry, dict) or entry.get("filename") in listed:
+        filename = entry.get("filename") if isinstance(entry, dict) else None
+        if not isinstance(entry, dict) or not isinstance(filename, str) or filename in listed:
             return None
-        listed.add(entry.get("filename"))
-        names = [entry.get("filename")]
+        listed.add(filename)
+        names: list[object] = [filename]
         if "previous_filename" in entry:
             names.append(entry.get("previous_filename"))
         for name in names:
@@ -1339,6 +1340,12 @@ def wiring_errors(
     for key in ("if", "continue-on-error", "needs", "strategy"):
         if key in job:
             errors.append(f"the job must not set `{key}` (the gate runs unconditionally, once)")
+    # The verdict reads the runner's own `GITHUB_REF` and `GITHUB_SHA` beside
+    # `EXPECTED_ENV`; a workflow- or job-level `env:` is the one declarative
+    # place that could shadow them, so neither may exist.
+    for where, holder in (("workflow", workflow), ("job", job)):
+        if isinstance(holder, dict) and "env" in holder:
+            errors.append(f"the {where} must not set `env` (it could shadow the runner's GITHUB_REF / GITHUB_SHA)")
     steps = job.get("steps")
     if not isinstance(steps, list):
         return errors + ["the job has no steps list"]

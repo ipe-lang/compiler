@@ -793,6 +793,8 @@ class ProseChangeTest(unittest.TestCase):
             "listing not a list": _pr_api(*PROSE, files=[{"files": []}]),
             "entry not an object": _pr_api(entries=[_prose("a.md")]),
             "entry without filename": _pr_api(entries=[{"status": "added"}]),
+            "entry filename not a string": _pr_api(entries=[{"filename": [_prose("a.md")], "status": "added"}]),
+            "entry filename a mapping": _pr_api(entries=[{"filename": {"p": _prose("a.md")}, "status": "added"}]),
             "entry listed twice": _pr_api(entries=_entries(_prose("a.md"), _prose("a.md"))),
             "empty": _pr_api(),
             "PR unreadable": _pr_api(*PROSE, pr=None),
@@ -827,6 +829,7 @@ class ProseChangeTest(unittest.TestCase):
             "compare not an object": _group_api(group_compare=[]),
             "compare without files": _group_api(group_compare={"status": "ahead"}),
             "empty files": _group_api(),
+            "filename not a string": _group_api(group_compare={"status": "ahead", "files": [{"filename": [_prose("a.md")]}]}),
         }
         for name, api in cases.items():
             with self.subTest(name):
@@ -916,6 +919,15 @@ class WiringTest(unittest.TestCase):
         wf = copy.deepcopy(WORKFLOW)
         del _job(wf)["steps"][1]["env"]["REPO"]
         self.assertTrue(_wiring(wf, MANIFEST))
+
+    def test_level_env_refused(self) -> None:
+        # A workflow- or job-level `env:` could shadow the runner's GITHUB_REF / GITHUB_SHA the verdict reads.
+        for var in ("GITHUB_REF", "GITHUB_SHA"):
+            for at in ("workflow", "job"):
+                with self.subTest(var=var, at=at):
+                    wf = copy.deepcopy(WORKFLOW)
+                    (wf if at == "workflow" else _job(wf))["env"] = {var: "x"}
+                    self.assertTrue(any("shadow" in e for e in _wiring(wf, MANIFEST)))
 
     def test_sparse_checkout_drift_refused(self) -> None:
         listed = list(ng.SPARSE_CHECKOUT)

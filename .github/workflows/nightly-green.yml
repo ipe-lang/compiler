@@ -29,7 +29,7 @@ permissions:
   actions: read     # list every producer's runs and read their jobs (repository-wide)
   checks: read      # read a job's check-run annotations: the proof a runner never picked it up
   contents: read    # compare a run's commit against main; read main's producer table
-  pull-requests: read  # merge_group: resolve the queued PR's head commit
+  pull-requests: read  # merge_group: resolve the queued PR's head commit; pull_request: list its changed files
 
 concurrency:
   group: nightly-green-${{ github.ref }}
