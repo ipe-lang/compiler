@@ -387,6 +387,38 @@ def verdict_job(v: Verdict, jobs: dict, checkout: str, where: str) -> str:
     return text
 
 
+# A job key of a generated region: the region holds whole jobs at this indent.
+_REGION_JOB = re.compile(r"  ([^\s#:][^:]*):[ \t]*\n?")
+
+
+def context_jobs(
+    jobs: dict, lines: list[str], spans: list[Region], verdicts: list[Verdict], producers: list[str]
+) -> dict[str, list[str]]:
+    """The non-matrix jobs of each context of a watcher workflow, read only
+    from what a run does not regenerate: the jobs outside every region
+    (`name:`, else the id) and the jobs the sources generate (each verdict's
+    manifest context; each watcher's id). A hand-edited job inside a region
+    names no context: it is drift, never an input."""
+    in_region = {
+        m.group(1)
+        for r in spans
+        for line in lines[r.start : r.stop]
+        if (m := _REGION_JOB.fullmatch(line))
+    }
+    by_ctx: dict[str, list[str]] = {}
+    for jid, job in jobs.items():
+        if str(jid) in in_region or not isinstance(job, dict) or isinstance(job.get("strategy"), dict):
+            continue
+        name_ = job.get("name", jid)
+        if isinstance(name_, str):
+            by_ctx.setdefault(name_, []).append(str(jid))
+    for v in verdicts:
+        by_ctx.setdefault(v.context, []).append(v.job)
+    for p in producers:
+        by_ctx.setdefault(f"{WATCHER_PREFIX}{p}", []).append(f"{WATCHER_PREFIX}{p}")
+    return by_ctx
+
+
 def regions(lines: list[str], path: str) -> list[Region]:
     """Every marked region of a file, in order; an unclosed, nested,
     misspelt or repeated marker is refused."""
@@ -503,12 +535,7 @@ def plan(root: str = GITHUB_ROOT) -> Plan:
                     parts.append(watcher_job(p, _context(p, jobs[p], where), checkout))
                 bodies[label] = "\n".join(parts)
             elif label == CHEAP_RED_LABEL:
-                by_ctx: dict[str, list[str]] = {}
-                for jid, job in jobs.items():
-                    if isinstance(job, dict) and not isinstance(job.get("strategy"), dict):
-                        name_ = job.get("name", jid)
-                        if isinstance(name_, str):
-                            by_ctx.setdefault(name_, []).append(str(jid))
+                by_ctx = context_jobs(jobs, lines, spans, [v for v in verdicts if v.producer == name], producers)
                 needs = []
                 for ctx in check_contexts:
                     hit = by_ctx.get(ctx, [])

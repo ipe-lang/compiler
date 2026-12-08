@@ -172,6 +172,13 @@ class TestHandEditsDrift(_Scratch):
         self.edit(CI, "      - quick-check\n      - artifact-guard\n", "      - artifact-guard\n")
         self.assertDrift(".github/workflows/ci.yml: region 'cheap-red-needs' differs from its generated text")
 
+    def test_hand_edited_verdict_name_feeds_no_cheap_red_context(self) -> None:
+        """A verdict's `name:` edited inside its region to a cheap-red
+        context is drift of that region; the cheap-red `needs:` still reads
+        the context's one job outside every region."""
+        self.edit(CI, "  seal-slice:\n    name: seal-slice\n", "  seal-slice:\n    name: quick-check\n")
+        self.assertDrift(".github/workflows/ci.yml: region 'verdict seal-slice' differs from its generated text")
+
     def test_hand_edited_required_set(self) -> None:
         self.edit(REQUIRED_SET, '"context": "fmt"', '"context": "fmt-renamed"')
         self.assertDrift(".github/ci/required-set.json: the required set differs from its generated text")
