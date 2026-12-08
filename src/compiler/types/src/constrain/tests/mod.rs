@@ -1927,24 +1927,18 @@ mod registry_phase_c_tests {
         }
     }
 
-    /// Condition 2 — the fail-closed path is REACHABLE. When the registry does
-    /// not type a kernel, `kernel_scheme_or_unsupported` raises the
-    /// IPE-L0108-shaped `Err` (loud), NOT a silent `Ty::Var`. Also checks
-    /// registry-first precedence and single-source resolution.
+    /// Condition 2 — the fail-closed path is REACHABLE.
     ///
-    /// The legacy string table is DELETED and
-    /// `constrain_var_kernel` passes `None` for the legacy slot, so a registry
-    /// miss (`None` id, or a `REACHABLE_BUT_UNLOWERED` bucket) reaches this exact
-    /// `Err` live in the constrain path — the seal that removed the exit-0 hole.
+    /// When the registry does not type a kernel, `kernel_scheme_or_unsupported`
+    /// raises the IPE-L0108-shaped `Err`, never a silent `Ty::Var`; a registry
+    /// scheme is returned unchanged. `constrain_var_kernel` reaches this `Err`
+    /// for every registry miss (a `None` id, or a `REACHABLE_BUT_UNLOWERED`
+    /// bucket).
     #[test]
-    fn both_miss_is_fail_closed() {
+    fn registry_miss_is_fail_closed() {
         let span = Span::DUMMY;
-        let a = Ty::Var(0);
-        let b = Ty::Var(1);
-
-        // BOTH miss → fail-closed IPE-L0108.
-        let err = Builder::kernel_scheme_or_unsupported(None, None, span)
-            .expect_err("both-miss must fail closed, not type as Ty::Var");
+        let err = Builder::kernel_scheme_or_unsupported(None, span)
+            .expect_err("a registry miss must fail closed, not type as Ty::Var");
         assert!(
             matches!(
                 err,
@@ -1955,21 +1949,9 @@ mod registry_phase_c_tests {
             ),
             "expected IPE-L0108 (Feature::Kernels), got {err:?}",
         );
-
-        // Registry present → used.
         assert_eq!(
-            Builder::kernel_scheme_or_unsupported(Some(a.clone()), None, span),
-            Ok(a.clone()),
-        );
-        // Only legacy present → used.
-        assert_eq!(
-            Builder::kernel_scheme_or_unsupported(None, Some(b.clone()), span),
-            Ok(b.clone()),
-        );
-        // Both present → registry wins (parse-once precedence).
-        assert_eq!(
-            Builder::kernel_scheme_or_unsupported(Some(a.clone()), Some(b), span),
-            Ok(a),
+            Builder::kernel_scheme_or_unsupported(Some(Ty::Var(0)), span),
+            Ok(Ty::Var(0)),
         );
     }
 

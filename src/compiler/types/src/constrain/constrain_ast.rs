@@ -1106,9 +1106,8 @@ impl Builder<'_> {
         //
         // `stdlib_scheme` is TOTAL over the reachable kernel set and
         // WILDCARD-FREE, so every reachable kernel resolves via the
-        // `StdlibKernel` id. There is no legacy string-keyed `kernel_ty`
-        // table carrying a `Ty::Var(u32::MAX)` exit-0 sentinel for un-typed
-        // kernels. A `None` id (FFI `Rust.*`) or an excluded bucket
+        // `StdlibKernel` id; a spelling never selects a scheme. A `None` id
+        // (a reserved member) or an excluded bucket
         // (`WebAppRouted` — unlowered) misses the registry and is
         // fail-closed with IPE-L0108 (loud) via `kernel_scheme_or_unsupported`,
         // never silently typed as a free variable that `cargo` later rejects.
@@ -1118,7 +1117,7 @@ impl Builder<'_> {
         // one without a shape resolves through the table — a single adapter, so
         // the two paths can never resolve to different types.
         let registry = id.and_then(|k| self.resolve_scheme(SchemeKey(k)));
-        let ty = Self::kernel_scheme_or_unsupported(registry, None, span)?;
+        let ty = Self::kernel_scheme_or_unsupported(registry, span)?;
         let (var, vars, _) = self.instantiate_tracked(&ty)?;
         if let Some(k) = id {
             self.tie_scheme_obligations(k, &vars, span)?;
@@ -1126,18 +1125,15 @@ impl Builder<'_> {
         Ok(var)
     }
 
-    /// Combine the parse-once registry scheme (`id` path) with the legacy
-    /// string-table scheme, failing closed with IPE-L0108 (`Feature::Kernels`,
-    /// the same shape lower raises at `lower_callee`) when NEITHER supplies a
-    /// type. Extracted as a pure fn so the fail-closed arm is unit-testable
-    /// independently of the (currently total) legacy table — see
-    /// `both_miss_is_fail_closed`.
-    pub fn kernel_scheme_or_unsupported(
-        registry: Option<Ty>,
-        legacy: Option<Ty>,
-        span: Span,
-    ) -> DResult<Ty> {
-        registry.or(legacy).ok_or(Diagnostic::Lower {
+    /// The registry scheme of a kernel reference, or IPE-L0108.
+    ///
+    /// A reference whose registry id types no scheme (`None` id, or a
+    /// `REACHABLE_BUT_UNLOWERED` bucket) fails closed with `Feature::Kernels`,
+    /// the same shape lowering raises at `lower_callee`; there is no second
+    /// source a scheme could come from. Extracted as a pure fn so the
+    /// fail-closed arm is unit-testable — see `registry_miss_is_fail_closed`.
+    pub fn kernel_scheme_or_unsupported(registry: Option<Ty>, span: Span) -> DResult<Ty> {
+        registry.ok_or(Diagnostic::Lower {
             span,
             msg: LowerError::Unsupported(Feature::Kernels),
         })

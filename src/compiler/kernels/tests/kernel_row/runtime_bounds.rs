@@ -22,7 +22,9 @@
 //!   other parameter shape (`Vec<T>`, `Element<M>`, a record expanded into
 //!   several parameters) is checked at the set level only; the per-family
 //!   refusal tests in `ipe-cli`'s `golden_list_repeat_clone_seal` cover it end
-//!   to end.
+//!   to end. A runtime function taking another count than the arity is
+//!   refused unless its call is listed in `REWRITTEN_CALLS` with the count it
+//!   takes.
 //! * **Reverse** — each declared bound is carried by some runtime generic, so
 //!   a stale row fails. A kernel whose `runtime_fn` names no bare `pub fn` (a
 //!   template-emitted or intercepted kernel; the runtime crate's
@@ -283,6 +285,16 @@ fn every_runtime_bound_is_declared() {
                 }
             }
             if signature.params.len() != arity {
+                // A rewritten call has no positional alignment; any other
+                // disagreement is refused by the arity check below.
+                if rewritten_count(kernel).is_none() {
+                    failures.push(format!(
+                        "{kernel:?}: `{}` takes {} parameters for arity {arity}, and its call \
+                         is not listed as rewritten",
+                        def.runtime_fn,
+                        signature.params.len()
+                    ));
+                }
                 continue;
             }
             let Some(shape) = kernel.scheme_shape() else {
@@ -439,4 +451,319 @@ fn a_record_only_variable_is_reached() {
     assert!(!ipe_kernels::shape_aligns_var(shape, 0));
     assert!(ipe_kernels::shape_reaches_var(shape, 0));
     assert!(!ipe_kernels::shape_reaches_var(shape, 9));
+}
+
+/// Kernels whose dedicated emitter spells a runtime call taking other than the kernel's arity of arguments.
+///
+/// Each row is the kernel, the parameter count every `cfg` variant of its
+/// runtime function takes, and the rewrite its emitter performs. A row whose
+/// count drifts from the runtime, or now equals the kernel's arity, is stale
+/// and refused, so the list names exactly the rewritten calls.
+const REWRITTEN_CALLS: &[(StdlibKernel, usize, &str)] = &[
+    (
+        StdlibKernel::TaskLoop,
+        4,
+        "the emitter appends the `Step` classifier closure",
+    ),
+    (
+        StdlibKernel::TaskRetryWith,
+        5,
+        "the policy record is passed field by field",
+    ),
+    (
+        StdlibKernel::DebugTodo,
+        2,
+        "lowering prepends the call's source location",
+    ),
+    (
+        StdlibKernel::UiButton,
+        3,
+        "the config record is passed field by field",
+    ),
+    (
+        StdlibKernel::UiLink,
+        3,
+        "the config record is passed field by field",
+    ),
+    (
+        StdlibKernel::UiImage,
+        3,
+        "the config record is passed field by field",
+    ),
+    (
+        StdlibKernel::UiPaddingEach,
+        4,
+        "the edges record is passed field by field",
+    ),
+    (
+        StdlibKernel::BorderWidthEach,
+        4,
+        "the edges record is passed field by field",
+    ),
+    (
+        StdlibKernel::BorderShadow,
+        5,
+        "the shadow record is passed field by field",
+    ),
+    (
+        StdlibKernel::BorderInnerShadow,
+        5,
+        "the shadow record is passed field by field",
+    ),
+    (
+        StdlibKernel::HtmlVoidNode,
+        3,
+        "the emitter passes an empty child list",
+    ),
+    (
+        StdlibKernel::WebApp,
+        7,
+        "the app record is passed field by field with the store and path",
+    ),
+    (
+        StdlibKernel::WebEmbed,
+        7,
+        "the app record is passed field by field with the store and path",
+    ),
+    (
+        StdlibKernel::WebPageLink,
+        4,
+        "the route table renders the cfg record's `to` and `current`",
+    ),
+    (
+        StdlibKernel::TerminalAppScreen,
+        4,
+        "the app record is passed field by field",
+    ),
+    (
+        StdlibKernel::HtmlOnClick,
+        2,
+        "the emitter prepends the event name",
+    ),
+    (
+        StdlibKernel::HtmlOnFocus,
+        2,
+        "the emitter prepends the event name",
+    ),
+    (
+        StdlibKernel::HtmlOnBlur,
+        2,
+        "the emitter prepends the event name",
+    ),
+    (
+        StdlibKernel::HtmlOnMouseOver,
+        2,
+        "the emitter prepends the event name",
+    ),
+    (
+        StdlibKernel::HtmlOnMouseOut,
+        2,
+        "the emitter prepends the event name",
+    ),
+    (
+        StdlibKernel::HtmlOnSubmit,
+        2,
+        "the emitter prepends the event name",
+    ),
+    (
+        StdlibKernel::HtmlOnInput,
+        2,
+        "the emitter prepends the event name",
+    ),
+    (
+        StdlibKernel::HtmlOnChange,
+        2,
+        "the emitter prepends the event name",
+    ),
+    (
+        StdlibKernel::HtmlOnKeyDown,
+        2,
+        "the emitter prepends the event name",
+    ),
+    (
+        StdlibKernel::HtmlOnKeyUp,
+        2,
+        "the emitter prepends the event name",
+    ),
+    (
+        StdlibKernel::HtmlOnBool,
+        2,
+        "the emitter prepends the event name",
+    ),
+    (
+        StdlibKernel::SubSubscribeWebSocket,
+        2,
+        "the literal kind selects one of four functions and is not passed",
+    ),
+    (
+        StdlibKernel::InputText,
+        5,
+        "the config record is passed field by field",
+    ),
+    (
+        StdlibKernel::InputMultiline,
+        6,
+        "the config record is passed field by field",
+    ),
+    (
+        StdlibKernel::InputEmail,
+        5,
+        "the config record is passed field by field",
+    ),
+    (
+        StdlibKernel::InputUsername,
+        5,
+        "the config record is passed field by field",
+    ),
+    (
+        StdlibKernel::InputSearch,
+        5,
+        "the config record is passed field by field",
+    ),
+    (
+        StdlibKernel::InputCurrentPassword,
+        5,
+        "the config record is passed field by field",
+    ),
+    (
+        StdlibKernel::InputNewPassword,
+        5,
+        "the config record is passed field by field",
+    ),
+    (
+        StdlibKernel::InputCheckbox,
+        5,
+        "the config record is passed field by field",
+    ),
+    (
+        StdlibKernel::InputSlider,
+        7,
+        "the config record is passed field by field",
+    ),
+    (
+        StdlibKernel::InputRadio,
+        5,
+        "the config record is passed field by field",
+    ),
+    (
+        StdlibKernel::InputRadioRow,
+        5,
+        "the config record is passed field by field",
+    ),
+];
+
+/// The runtime parameter count `kernel`'s call is rewritten to, when its emitter rewrites it.
+fn rewritten_count(kernel: StdlibKernel) -> Option<usize> {
+    REWRITTEN_CALLS
+        .iter()
+        .find(|(k, _, _)| *k == kernel)
+        .map(|(_, count, _)| *count)
+}
+
+/// Every disagreement between a kernel's arity, as `arity_of` reads it, and its runtime function's parameter count.
+///
+/// A kernel is held to `arity_of(kernel)` parameters unless it is refused
+/// before lowering or its call is rewritten ([`REWRITTEN_CALLS`]), in which
+/// case it is held to the rewritten count, and that count must differ from
+/// its arity. A rewritten row whose runtime function the scan cannot read is
+/// stale as well.
+fn arity_disagreements(
+    scanned: &BTreeMap<String, Vec<Signature>>,
+    arity_of: impl Fn(StdlibKernel) -> usize,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    for &kernel in StdlibKernel::ALL {
+        if refused_before_lowering(kernel) {
+            continue;
+        }
+        let def = kernel.def();
+        let arity = arity_of(kernel);
+        let Some(signatures) = scanned.get(def.runtime_fn) else {
+            if rewritten_count(kernel).is_some() {
+                failures.push(format!(
+                    "{kernel:?}: listed as rewritten, but `{}` is no runtime `pub fn`",
+                    def.runtime_fn
+                ));
+            }
+            continue;
+        };
+        let expected = match rewritten_count(kernel) {
+            Some(count) if count == arity => {
+                failures.push(format!(
+                    "{kernel:?}: listed as rewritten to {count} parameters, its arity; drop the row"
+                ));
+                count
+            }
+            Some(count) => count,
+            None => arity,
+        };
+        for signature in signatures {
+            let taken = signature.params.len();
+            if taken != expected {
+                failures.push(format!(
+                    "{kernel:?}: `{}` takes {taken} parameters, but the kernel's call passes \
+                     {expected} (arity {arity})",
+                    def.runtime_fn
+                ));
+            }
+        }
+    }
+    failures
+}
+
+/// A kernel's arity is the parameter count of the runtime function its call reaches.
+///
+/// `ipe` saturates a kernel call to its registry arity and the backend emits
+/// that many arguments, so a runtime function taking another count fails
+/// `cargo build` after `ipe` accepted the program. Only the calls listed in
+/// [`REWRITTEN_CALLS`] pass a different, pinned count.
+#[test]
+fn every_kernel_arity_is_its_runtime_parameter_count() {
+    let scanned = runtime_signatures().expect("the runtime source must parse");
+    let failures = arity_disagreements(&scanned, |kernel| usize::from(kernel.def().arity));
+    assert!(
+        failures.is_empty(),
+        "a kernel's arity disagrees with its runtime function:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// A wrong registry arity is refused, for a uniform call and for a rewritten one alike.
+#[test]
+fn a_planted_wrong_arity_is_refused() {
+    let scanned = runtime_signatures().expect("the runtime source must parse");
+    let uniform = arity_disagreements(&scanned, |kernel| {
+        let arity = usize::from(kernel.def().arity);
+        if kernel == StdlibKernel::StringFromInt {
+            arity.saturating_add(1)
+        } else {
+            arity
+        }
+    });
+    assert!(
+        uniform.iter().any(|f| f.starts_with("StringFromInt:")),
+        "a wrong uniform arity must be refused: {uniform:?}"
+    );
+    let rewritten = arity_disagreements(&scanned, |kernel| {
+        if kernel == StdlibKernel::TaskLoop {
+            4
+        } else {
+            usize::from(kernel.def().arity)
+        }
+    });
+    assert!(
+        rewritten.iter().any(|f| f.starts_with("TaskLoop:")),
+        "a rewritten row equal to the arity must be refused: {rewritten:?}"
+    );
+}
+
+#[test]
+fn every_rewritten_row_is_listed_once() {
+    for (at, (kernel, _, _)) in REWRITTEN_CALLS.iter().enumerate() {
+        let later = REWRITTEN_CALLS
+            .iter()
+            .skip(at.saturating_add(1))
+            .any(|(k, _, _)| k == kernel);
+        assert!(!later, "{kernel:?} is listed twice");
+    }
 }

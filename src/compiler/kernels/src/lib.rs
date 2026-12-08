@@ -2457,9 +2457,6 @@ const _: () = assert!(serving_kernels_agree(StdlibKernel::ALL, &SERVING_KERNELS)
 
 /// Every stdlib kernel function known to the Ipê compiler.
 ///
-/// Variant order matches `lower.rs` `lower_callee` declaration order so that
-/// the discriminant values are stable across a rename cycle.
-///
 /// # Registry invariant
 ///
 /// [`StdlibKernel::ALL`] is the canonical wired-variant slice.  Every variant

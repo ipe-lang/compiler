@@ -111,15 +111,15 @@ pub const STDLIB_MODULE_QUALIFIERS: &[(&[&str], &str)] = &[
     (&["Ipe", "Html", "Events"], "Event"),
     // ── Ipe.Tea.<Shape> managed-update-loop shapes (ADR 0005) ────────────────
     // The TEA shapes live under `Ipe.Tea.*`; the canonical short qualifier
-    // ("Web"/"Tui"/…) is preserved so every lower.rs kernel match arm is
-    // unchanged. Importing any `Ipe.Tea.*` module marks the module a TEA app —
+    // ("Web"/"Tui"/…) is the registry qualifier its kernels resolve under.
+    // Importing any `Ipe.Tea.*` module marks the module a TEA app —
     // a plain-`main` Program that imports one is rejected (IPE-N0033).
     (&["Ipe", "Tea", "Web"], "Web"),
     // `Ipe.Tea.Tui` / `Ipe.Tea.Cli` — the two app-entry surfaces over the one
     // terminal rendering family's two drive axes. `Tui.tea` is the full-screen
     // entry (view=Element, key input via `Tui.Sub.onKey`); `Cli.tea` is the
-    // line-oriented entry (view=Lines, line input via `Cli.Sub.onLine`). Both carry `KernelClass::Terminal` internally, so
-    // every lower.rs Terminal-family arm is unchanged. `Ipe.Tea.Terminal` (the
+    // line-oriented entry (view=Lines, line input via `Cli.Sub.onLine`). Both carry `KernelClass::Terminal` internally.
+    // `Ipe.Tea.Terminal` (the
     // bare app surface) is retired: the entries are `Tui.tea` / `Cli.tea`.
     (&["Ipe", "Tea", "Tui"], "Tui"),
     (&["Ipe", "Tea", "Cli"], "Cli"),
@@ -163,8 +163,8 @@ pub const STDLIB_MODULE_QUALIFIERS: &[(&[&str], &str)] = &[
     // ── Ipe.Server.* — the canonical-facing server namespace ─────────────────
     // Additional import paths onto the existing server canonicals (path→canonical
     // is many-to-one), so `import Ipe.Server.Http as Server` reaches the same
-    // members as `import Ipe.Http.Server`. lower.rs is untouched: the canonical
-    // qualifier symbols are unchanged.
+    // members as `import Ipe.Http.Server`; the canonical qualifier symbols
+    // are the registry's.
     (&["Ipe", "Server"], "Server"),
     (&["Ipe", "Server", "Http"], "Server"),
     (&["Ipe", "Server", "Middleware"], "Middleware"),
@@ -1285,8 +1285,8 @@ pub const KERNEL_QUALIFIERS: &[&str] = &[
     // cross-module pure-Ipê stdlib calls are not resolved by ipe, so the
     // builders cannot live as pure Ipê in Http.ipe. Every name below is
     // registered so `Http.foo` resolves during name-resolution and lands
-    // as `Callee::Kernel` (see lower.rs ("Http", _) arms + constrain.rs
-    // kernel_ty Http entries that give each its record type).
+    // as `Callee::Kernel` through its registry id (the type schemes give
+    // each its record type).
     "Http",
     // ── TEA Cmd / Sub kernels ───────────────────────────────────────────
     // `Cmd.publish` / `Cmd.publishNoEcho` are backed by runtime
@@ -2406,9 +2406,8 @@ impl Env {
             let qual_sym = interner.intern(qual)?;
             let alias_sym = interner.intern(alias)?;
             let canonical_sym = interner.intern(canonical)?;
-            // VarHome stores the CANONICAL module + fn symbols so lower.rs
-            // match arms (`("Html", "render")`) work without any changes.
-            // The backing kernel is resolved against the CANONICAL (qual, name)
+            // VarHome stores the CANONICAL module + fn symbols. The backing
+            // kernel is resolved against the CANONICAL (qual, name)
             // key.
             let home = kernel_home(&self.stdlib_index, qual_sym, canonical_sym);
             Rc::make_mut(&mut self.qual_vars)
