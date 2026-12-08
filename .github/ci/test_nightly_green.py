@@ -784,6 +784,7 @@ class ProseChangeTest(unittest.TestCase):
             "listing not a list": _pr_api(*PROSE, files=[{"files": []}]),
             "entry not an object": _pr_api(entries=["misc/a.md"]),
             "entry without filename": _pr_api(entries=[{"status": "added"}]),
+            "entry listed twice": _pr_api(entries=_entries("misc/a.md", "misc/a.md")),
             "empty": _pr_api(),
             "PR unreadable": _pr_api(*PROSE, pr=None),
             "PR head moved": _pr_api(*PROSE, pr={"head": {"sha": OTHER}, "changed_files": len(PROSE)}),

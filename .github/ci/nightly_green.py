@@ -664,14 +664,18 @@ def change_paths(entries: object) -> tuple[str, ...] | None:
 
     None for anything but a non-empty list below `MAX_CHANGE_FILES` entries
     (a listing that long may be truncated) whose every entry is an object with
-    a normalised relative `filename` and, when present, `previous_filename`.
+    a normalised relative `filename` and, when present, `previous_filename`,
+    no `filename` listed twice (a page that shifted under a paged read repeats
+    one entry where another stood).
     """
     if not isinstance(entries, list) or not entries or len(entries) >= MAX_CHANGE_FILES:
         return None
     paths: list[str] = []
+    listed: set[object] = set()
     for entry in entries:
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or entry.get("filename") in listed:
             return None
+        listed.add(entry.get("filename"))
         names = [entry.get("filename")]
         if "previous_filename" in entry:
             names.append(entry.get("previous_filename"))
