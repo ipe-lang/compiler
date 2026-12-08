@@ -1147,6 +1147,11 @@ fn type_prose(msg: &TypeError) -> String {
         TypeError::BudgetExceeded | TypeError::StepBudgetExceeded { .. } => {
             "Type checking this took longer than I'm allowed to spend on it.".to_string()
         }
+        TypeError::BudgetSettingMalformed { budget } => format!(
+            "`{variable}` is set, but not to a whole number, so I won't guess a budget \
+             for type checking.",
+            variable = budget.variable()
+        ),
         TypeError::TypeTooDeep { depth, limit } => {
             format!("The type of this value nests {depth} levels deep, past the limit of {limit}.")
         }
@@ -2671,9 +2676,10 @@ fn type_label(msg: &TypeError) -> Option<String> {
             "`{param}` grows each time this type refers to itself, which the generated \
              Rust cannot build"
         )),
-        TypeError::Mismatch | TypeError::BudgetExceeded | TypeError::StepBudgetExceeded { .. } => {
-            None
-        }
+        TypeError::Mismatch
+        | TypeError::BudgetExceeded
+        | TypeError::StepBudgetExceeded { .. }
+        | TypeError::BudgetSettingMalformed { .. } => None,
     }
 }
 

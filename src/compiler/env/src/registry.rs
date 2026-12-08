@@ -284,7 +284,9 @@ pub const EXHAUST_BUDGET: EnvKey = EnvKey::new(
         purpose: "Maximum work units the pattern-match exhaustiveness pass spends on a single \
                   `case` before giving up and emitting a budget-exceeded error. Set to `0` for \
                   no limit (escape hatch for a `case` with very many independent or-patterns). \
-                  Raise when the compiler reports an exhaustiveness budget-exceeded diagnostic.",
+                  A value that is not a whole number is refused with that error, never read \
+                  as the default. Raise when the compiler reports an exhaustiveness \
+                  budget-exceeded diagnostic.",
         class: Class::Tunable,
         subsystem: Subsystem::Compiler,
     },
@@ -546,8 +548,9 @@ pub const SOLVER_BUDGET: EnvKey = EnvKey::new(
     Doc {
         default: "5000000",
         purpose: "Maximum unification steps the type solver takes over the whole program \
-                  before giving up and emitting a budget-exceeded error. `0` is refused with \
-                  that error: the limit is always a positive step count. Each module's own \
+                  before giving up and emitting a budget-exceeded error. `0`, and a value that \
+                  is not a whole number, is refused with that error: the limit is always a \
+                  positive step count. Each module's own \
                   solve runs under the same limit, and a program whose modules together \
                   spend more than half of it is decided by the whole-program solve. Raise \
                   when the compiler reports a budget-exceeded diagnostic.",

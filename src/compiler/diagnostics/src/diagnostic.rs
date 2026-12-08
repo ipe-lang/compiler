@@ -1600,6 +1600,9 @@ pub enum TypeError {
     InfiniteType { var: Box<str>, ty: Box<TyDoc> },
     /// The solver step budget `budget` was exhausted. [IPE-T0003]
     StepBudgetExceeded { budget: u64 },
+    /// A step budget variable holds no whole number, so no ceiling is
+    /// guessed for it. [IPE-T0003]
+    BudgetSettingMalformed { budget: StepBudget },
     /// A typed binding has more parameter patterns than its annotation has
     /// arrows. [IPE-T0004]
     TooManyParameters {
@@ -1736,6 +1739,26 @@ pub enum TypeError {
     /// `union` names the custom type refused and `param` the parameter that
     /// grows on the way around the cycle.
     ExpansiveRecursion { union: Box<str>, param: Box<str> },
+}
+
+/// Which step budget a setting names, under [`TypeError::BudgetSettingMalformed`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StepBudget {
+    /// The whole-program constraint solver's step ceiling.
+    Solver,
+    /// The per-`case` exhaustiveness pass's work ceiling.
+    Exhaust,
+}
+
+impl StepBudget {
+    /// The environment variable that sets this budget.
+    #[must_use]
+    pub const fn variable(self) -> &'static str {
+        match self {
+            Self::Solver => ipe_env::registry::SOLVER_BUDGET.name(),
+            Self::Exhaust => ipe_env::registry::EXHAUST_BUDGET.name(),
+        }
+    }
 }
 
 /// What built a type past the size ceiling, under [`TypeError::TypeTooLarge`].
@@ -3329,6 +3352,7 @@ impl Diagnostic {
                 | TypeError::CallArity { .. }
                 | TypeError::InfiniteType { .. }
                 | TypeError::StepBudgetExceeded { .. }
+                | TypeError::BudgetSettingMalformed { .. }
                 | TypeError::TooManyParameters { .. }
                 | TypeError::NonExhaustiveCase { .. }
                 | TypeError::NoSuchField { .. }
@@ -3604,7 +3628,9 @@ const fn type_code(msg: &TypeError) -> Code {
             IPE_T0001
         }
         TypeError::InfiniteType { .. } => IPE_T0002,
-        TypeError::BudgetExceeded | TypeError::StepBudgetExceeded { .. } => IPE_T0003,
+        TypeError::BudgetExceeded
+        | TypeError::StepBudgetExceeded { .. }
+        | TypeError::BudgetSettingMalformed { .. } => IPE_T0003,
         TypeError::TooManyParameters { .. } => IPE_T0004,
         TypeError::NonExhaustiveCase { .. } => IPE_T0010,
         TypeError::RedundantCaseBranch { .. } => IPE_T0011,
@@ -3911,6 +3937,13 @@ fn type_help(msg: &TypeError) -> Vec<HelpLine> {
         TypeError::BudgetExceeded | TypeError::StepBudgetExceeded { .. } => {
             vec![HelpLine::Hint(Hint::RaiseSolverBudget)]
         }
+        TypeError::BudgetSettingMalformed { budget } => vec![HelpLine::Note(
+            format!(
+                "set `{variable}` to a whole number of steps, or unset it to use the default",
+                variable = budget.variable()
+            )
+            .into(),
+        )],
         TypeError::NonExhaustiveCase { missing } => missing
             .iter()
             .map(|c| HelpLine::MissingConstructor(c.clone()))

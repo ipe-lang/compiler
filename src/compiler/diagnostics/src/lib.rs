@@ -31,7 +31,7 @@ pub use diagnostic::{
     MainRetName, ModelLeaf, ModuleFile, ModulePlacementReason, ModulePlacementRejection,
     ModuleSpace, MountPrefixFault, NUMBER_TYPES, NameError, NonWebShape, OpenerText, Owed,
     ParseError, ROUTABLE_METHOD_NAMES, Refutation, RoutePatternDefect, RustNameFoldKind,
-    SQL_PARAM_TYPES, SandboxError, SealRejection, SortedNames, SpanRole, StdlibReach,
+    SQL_PARAM_TYPES, SandboxError, SealRejection, SortedNames, SpanRole, StdlibReach, StepBudget,
     StoreEqAccessorDefect, StoreSelectProjectionDefect, Suggestion, TokenKind, TripleStringDefect,
     TyDoc, TypeClass, TypeDeclDefect, TypeError, TypeSizeOrigin, WidgetFileRefusal,
     WidgetPathEscape, WidgetUnreadable, WildcardDependence,

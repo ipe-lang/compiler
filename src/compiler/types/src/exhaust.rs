@@ -38,7 +38,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ipe_canon::ast as canon;
-use ipe_diagnostics::{BindingSite, DResult, Diagnostic, Refutation, SortedNames, Span, TypeError};
+use ipe_diagnostics::{
+    BindingSite, DResult, Diagnostic, Refutation, SortedNames, Span, StepBudget, TypeError,
+};
 use ipe_intern::{Interner, Symbol};
 
 use crate::homed::{HomedWarning, InferError};
@@ -130,17 +132,33 @@ impl ExhaustBudget {
         }
     }
 
-    /// A fresh per-`case` budget resolved from the environment (unset → default;
-    /// `0` → unbounded; `N` → absolute; malformed → default).
-    fn from_env() -> Self {
-        ipe_env::registry::EXHAUST_BUDGET.var().map_or_else(
-            |_| Self::with_limit(DEFAULT_EXHAUST_BUDGET),
-            |raw| match raw.trim().parse::<u64>() {
-                Ok(0) => Self::unbounded(),
-                Ok(n) => Self::with_limit(n),
-                Err(_) => Self::with_limit(DEFAULT_EXHAUST_BUDGET),
-            },
-        )
+    /// A fresh per-`case` budget resolved from the environment.
+    ///
+    /// # Errors
+    /// [`TypeError::BudgetSettingMalformed`] when the variable is set to a
+    /// value that is not a whole number.
+    fn from_env() -> DResult<Self> {
+        Self::from_setting(ipe_env::registry::EXHAUST_BUDGET.var().ok().as_deref())
+    }
+
+    /// The budget a raw setting names: unset is the default, `0` is
+    /// unbounded, `N` is absolute.
+    ///
+    /// # Errors
+    /// [`TypeError::BudgetSettingMalformed`] when the trimmed setting parses
+    /// to no whole number; it is refused, never read as the default.
+    fn from_setting(raw: Option<&str>) -> DResult<Self> {
+        match raw.map(|raw| raw.trim().parse::<u64>()) {
+            None => Ok(Self::with_limit(DEFAULT_EXHAUST_BUDGET)),
+            Some(Ok(0)) => Ok(Self::unbounded()),
+            Some(Ok(steps)) => Ok(Self::with_limit(steps)),
+            Some(Err(_)) => Err(Diagnostic::Type {
+                span: Span::DUMMY,
+                msg: TypeError::BudgetSettingMalformed {
+                    budget: StepBudget::Exhaust,
+                },
+            }),
+        }
     }
 
     /// Consume `n` units of work.
@@ -831,7 +849,7 @@ fn check_case(
     // 2-alternative or-patterns whose product is exponential) would otherwise
     // allocate without ceiling and abort the process; exhausting the budget
     // instead surfaces IPE-T0003 (StepBudgetExceeded), fail-closed.
-    let mut budget = ExhaustBudget::from_env();
+    let mut budget = ExhaustBudget::from_env()?;
 
     // Redundancy: an arm is redundant when its pattern is not useful against the
     // arms before it (those already cover every value it would match). An
@@ -1463,6 +1481,53 @@ mod tests {
         canon::Pattern_::PTuple((0..n).map(|_| true_or_false()).collect())
     }
 
+    /// A malformed setting is refused, never read as the default; unset is
+    /// the default, `0` is the escape hatch, and the documented default is
+    /// the pass's own.
+    #[test]
+    fn malformed_exhaust_budget_is_refused() {
+        for raw in ["lots", "", "-1", "1e6"] {
+            assert!(
+                matches!(
+                    ExhaustBudget::from_setting(Some(raw)),
+                    Err(Diagnostic::Type {
+                        msg: TypeError::BudgetSettingMalformed {
+                            budget: StepBudget::Exhaust,
+                        },
+                        ..
+                    })
+                ),
+                "`{raw}` names no budget and must be refused"
+            );
+        }
+        assert!(matches!(
+            ExhaustBudget::from_setting(None),
+            Ok(ExhaustBudget {
+                remaining: Some(DEFAULT_EXHAUST_BUDGET),
+                ..
+            })
+        ));
+        assert!(matches!(
+            ExhaustBudget::from_setting(Some(" 0 ")),
+            Ok(ExhaustBudget {
+                remaining: None,
+                ..
+            })
+        ));
+        assert!(matches!(
+            ExhaustBudget::from_setting(Some("7")),
+            Ok(ExhaustBudget {
+                remaining: Some(7),
+                limit: 7,
+            })
+        ));
+        assert_eq!(
+            DEFAULT_EXHAUST_BUDGET.to_string(),
+            ipe_env::registry::EXHAUST_BUDGET.doc().default,
+            "the documented default is the pass's default"
+        );
+    }
+
     #[test]
     fn pathological_or_expansion_fails_closed_not_hangs() {
         // A 40-wide product is 2^40 rows — an out-of-memory abort without the
@@ -1545,7 +1610,7 @@ mod tests {
         // a trickle of the default budget, so accept/reject is unchanged. A
         // single `True | False` is two rows.
         let pat = true_or_false().value;
-        let mut budget = ExhaustBudget::from_env();
+        let mut budget = ExhaustBudget::from_setting(None).expect("unset is the default");
         let rows = expand_upats(&pat, &empty_sigs(), &mut budget)
             .expect("small pattern fits any default budget");
         assert_eq!(rows.len(), 2, "True | False expands to two rows");
