@@ -61,9 +61,22 @@ pub async fn buildinfo() -> impl IntoResponse {
     let version = crate::env_registry::observe::VERSION
         .value()
         .unwrap_or("dev");
-    let body =
-        format!(r#"{{"commit":"{commit}","builtAt":"{built_at}","ipeVersion":"{version}"}}"#);
-    (StatusCode::OK, [JSON], body)
+    (
+        StatusCode::OK,
+        [JSON],
+        buildinfo_body(commit, built_at, version),
+    )
+}
+
+/// The `/_ipe/buildinfo` document: each build value a JSON string, escaped,
+/// whatever the build environment baked in.
+fn buildinfo_body(commit: &str, built_at: &str, version: &str) -> String {
+    serde_json::json!({
+        "commit": commit,
+        "builtAt": built_at,
+        "ipeVersion": version,
+    })
+    .to_string()
 }
 
 /// `GET /_ipe/metrics` — full Prometheus 0.0.4 text exposition.
@@ -272,6 +285,24 @@ mod tests {
         let b = body_string(r).await;
         assert!(b.contains("\"commit\""), "{b}");
         assert!(b.contains("\"ipeVersion\""), "{b}");
+    }
+
+    // A baked value is whatever the build environment held; a quote or a
+    // backslash in it stays inside its JSON string.
+    #[test]
+    fn buildinfo_escapes_every_baked_value() {
+        let body = buildinfo_body("c\"0", "at\\", "v1\",\"admin\":true,\"x\":\"");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "commit": "c\"0",
+                "builtAt": "at\\",
+                "ipeVersion": "v1\",\"admin\":true,\"x\":\"",
+            }),
+            "{body}"
+        );
     }
 
     #[tokio::test]

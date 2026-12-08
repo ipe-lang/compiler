@@ -56,19 +56,37 @@ pub fn console_bin_path() -> Option<std::path::PathBuf> {
         let pb = std::path::PathBuf::from(p);
         return if pb.is_file() { Some(pb) } else { None };
     }
-    // Key on the IPE compiler version (same source as `/_ipe/buildinfo`), NOT
-    // the generated crate's CARGO_PKG_VERSION (always "0.1.0"). The ipe dev build
-    // sets IPE_VERSION when compiling this app, so a console binary placed for
-    // one ipe version is never exec'd by an app built with another.
+    // Key on the baked `IPE_VERSION` (same source as `/_ipe/buildinfo`), NOT
+    // the generated crate's CARGO_PKG_VERSION (always "0.1.0"), so a console
+    // binary placed for one version is never exec'd by an app built under another.
     let ver = crate::env_registry::observe::VERSION
         .value()
         .unwrap_or("dev");
-    let pb = crate::system::home_dir()
-        .ok()?
-        .join(".cache/ipe/rust-console")
-        .join(ver)
-        .join("ipe-console");
+    let pb = cached_console_path(crate::system::home_dir().ok()?.as_path(), ver)?;
     if pb.is_file() { Some(pb) } else { None }
+}
+
+/// The longest compiler version the console cache is keyed on.
+const CACHE_VERSION_MAX_BYTES: usize = 64;
+
+/// The cached console binary for compiler `version` under `home`, or `None`
+/// when `version` is not one plain directory name: ASCII letters, digits and
+/// `.`, `_`, `+`, `-`, at most [`CACHE_VERSION_MAX_BYTES`], never `.` or
+/// `..`. The version is baked from the build environment, so a separator or a
+/// parent step in it would name a binary outside the cache to execute.
+fn cached_console_path(home: &std::path::Path, version: &str) -> Option<std::path::PathBuf> {
+    let plain = !version.is_empty()
+        && version.len() <= CACHE_VERSION_MAX_BYTES
+        && version != "."
+        && version != ".."
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'));
+    plain.then(|| {
+        home.join(".cache/ipe/rust-console")
+            .join(version)
+            .join("ipe-console")
+    })
 }
 
 /// The console child's command: its port, base path, data store, bind and
@@ -621,6 +639,39 @@ mod tests {
             !dir.exists(),
             "the pre-exit stages leave the console store directory behind"
         );
+    }
+
+    // The baked version keys the cache; one that is not a plain directory
+    // name finds no binary rather than one outside the cache.
+    #[test]
+    fn a_cache_version_that_is_not_one_plain_name_finds_no_binary() {
+        let home = std::path::Path::new("/home/u");
+        let long = "9".repeat(CACHE_VERSION_MAX_BYTES + 1);
+        for version in [
+            "",
+            ".",
+            "..",
+            "../../../tmp/evil",
+            "v1/../../x",
+            "/abs",
+            "v1\\x",
+            "v 1",
+            "v1\n",
+            long.as_str(),
+        ] {
+            assert_eq!(cached_console_path(home, version), None, "{version:?}");
+        }
+        for version in ["dev", "0.2.3", "v0.2.3-rc.1+abc", "..."] {
+            assert_eq!(
+                cached_console_path(home, version),
+                Some(
+                    std::path::PathBuf::from("/home/u/.cache/ipe/rust-console")
+                        .join(version)
+                        .join("ipe-console")
+                ),
+                "{version:?}"
+            );
+        }
     }
 
     #[test]
