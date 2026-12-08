@@ -105,8 +105,8 @@ main =
         }
 ```
 
-`Web.appRouted` and `Web.appWith` (a `List (Setting Web)` prefix) are the same
-shape with URL routing / settings.
+`Web.appWith` (a `List (Setting Web)` prefix) is the same shape with
+settings.
 
 In a routed app (a non-empty `routes` list), the browser URL follows
 `model.page`. When `update` sets a new page, the runtime writes that page's
