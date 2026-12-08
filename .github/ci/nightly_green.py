@@ -24,6 +24,21 @@ concluded `success` or `skipped` — except a job whose context the manifest
 declares non-blocking (`NON_BLOCKING_DISPOSITIONS`). A job the manifest does not name blocks: an
 unknown job is never assumed harmless.
 
+A run no runner ever picked up proves nothing either way: it is passed over,
+never counted green, and only on positive proof (`Acquisition`). Every job the
+rules above refuse — in the attempt a re-run in flight replaces, for such a
+run — must be `NotAcquired`: concluded `cancelled` with no steps, no runner id
+and no runner name, its check run carrying the failure annotation
+`NOT_ACQUIRED_MESSAGE` and no other failure annotation. Every earlier attempt
+of the run must refuse nothing but `NotAcquired` jobs too: a real red in an
+earlier attempt is evidence a later unacquired re-run does not erase, and a
+run with more than `MAX_PROBED_ATTEMPTS` attempts to read is never passed
+over. A missing, unreadable,
+truncated or malformed piece leaves the job acquired, and the run is judged as
+it stands (red). A passed-over run hands the verdict to the next older run of
+the same filter, judged by every rule here, `MAX_AGE_H` included; more than
+`MAX_EVIDENCE_FREE_SKIPS` passed-over runs in a row are a red.
+
 Absence is not a pass: no run, a missing gate job, an unreadable listing, an
 unexpected shape, a cancelled or stale nightly — each is a red. A gate job is
 missing when main's table and the table at the run's own commit both declare
@@ -64,6 +79,7 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -104,6 +120,16 @@ GH_TRIES = 3
 GH_BACKOFF_S: tuple[int, ...] = (2, 5)
 if len(GH_BACKOFF_S) != GH_TRIES - 1:
     raise SystemExit("nightly_green.py: GH_BACKOFF_S must hold one pause per retry (GH_TRIES - 1)")
+# The failure annotation GitHub puts on a job no hosted runner ever picked up.
+NOT_ACQUIRED_MESSAGE = "The job was not acquired by Runner of type hosted even after multiple attempts"
+# Annotations read per check run; a listing this long may be truncated, so it proves nothing.
+ANNOTATIONS_PAGE = 100
+# Runs in a row one producer's verdict may pass over as never acquired.
+MAX_EVIDENCE_FREE_SKIPS = 3
+# Attempts of one run read to prove it never acquired; a run re-run more often is judged as it stands.
+MAX_PROBED_ATTEMPTS = 4
+# The check-run annotation levels GitHub serves; any other level is an unknown shape, never a proof.
+ANNOTATION_LEVELS = frozenset({"notice", "warning", "failure"})
 VERDICT_INVOCATION = "python3 .github/ci/nightly_green.py --verdict"
 EXPECTED_ENV = {
     "EVENT_NAME": "${{ github.event_name }}",
@@ -241,6 +267,21 @@ PRODUCERS: tuple[Producer, ...] = (
 )
 
 
+@dataclass(frozen=True)
+class Acquired:
+    """A job a runner picked up, or one without proof that none did: the job rules judge it."""
+
+
+@dataclass(frozen=True)
+class NotAcquired:
+    """A job proven never picked up by a runner: it is evidence neither way."""
+
+    job_id: int
+
+
+Acquisition = Acquired | NotAcquired
+
+
 def _parse_time(text: object) -> datetime:
     if not isinstance(text, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", text):
         raise NightlyError(f"run timestamp {text!r} is not an ISO-8601 UTC instant")
@@ -288,9 +329,17 @@ def _fresher(a: dict, b: dict) -> dict:
 
 
 def newest_run(
-    listings: list[object], producer: Producer, events: tuple[str, ...], *, branch: str | None, sha: str | None
+    listings: list[object],
+    producer: Producer,
+    events: tuple[str, ...],
+    *,
+    branch: str | None,
+    sha: str | None,
+    passed: frozenset[int] = frozenset(),
 ) -> dict | None:
     """Return the newest completed `producer` run of `events` on `branch` / at `sha` across `listings`, or None.
+
+    A run in `passed` (proven never acquired) is no candidate.
 
     No single listing is trusted to be complete, ordered, or filtered as asked:
     a server-side filter can serve a stale index or drop recent runs. Every
@@ -299,7 +348,8 @@ def newest_run(
     completion are matched client-side, and the newest by `created_at` is
     chosen. A run re-running (attempt above 1, not completed) already
     concluded once, so it is a candidate: it shadows every older run and is
-    judged unfinished, never skipped for an older green. A listing only ever
+    judged unfinished, skipped for an older run only when the attempts it
+    replaces are proven never acquired (`attempts_evidence_free`). A listing only ever
     omits runs, so the union is at least as fresh as any one listing. Any
     malformed listing or entry refuses.
     """
@@ -320,6 +370,7 @@ def newest_run(
     for run in union.values():
         if (
             (run.get("status") != "completed" and _attempt(run) == 1)
+            or _run_id(run) in passed
             or run.get("event") not in events
             or run.get("path") != producer.path
             or (branch is not None and run.get("head_branch") != branch)
@@ -340,12 +391,14 @@ def run_errors(
     branch: str | None,
     sha: str | None,
     now: datetime | None,
+    outcome: bool = True,
 ) -> list[str]:
     """Return why `run` is not a concluded `producer` run fit to be judged by its jobs, or [] when it is.
 
     `branch`/`sha` pin where it must have run; `now` (when given) bounds its
     age. A run may conclude `failure` only when the producer has a
     non-blocking job that could have failed it; its jobs then decide.
+    `outcome=False` leaves its status and conclusion unjudged.
     """
     if run is None:
         return [f"no completed {'/'.join(events)} run of {producer.workflow} exists"]
@@ -354,10 +407,10 @@ def run_errors(
         errors.append(f"run event is {run.get('event')!r}, not one of {list(events)}")
     if run.get("path") != producer.path:
         errors.append(f"run workflow is {run.get('path')!r}, not {producer.path!r}")
-    if run.get("status") != "completed":
+    if outcome and run.get("status") != "completed":
         errors.append(f"run status is {run.get('status')!r}, not 'completed'")
     concluded = ("success", "failure") if producer.non_blocking else ("success",)
-    if run.get("conclusion") not in concluded:
+    if outcome and run.get("conclusion") not in concluded:
         errors.append(f"run {run.get('html_url', run.get('id'))} concluded {run.get('conclusion')!r}")
     if branch is not None and run.get("head_branch") != branch:
         errors.append(f"run branch is {run.get('head_branch')!r}, not {branch!r}")
@@ -427,20 +480,105 @@ def job_errors(jobs: list[dict], producer: Producer, ran: frozenset[str] | None 
     its absence is the run predating the gate, not the gate failing; the next
     nightly, at most `MAX_AGE_H` hours later, runs and judges it.
     """
-    errors: list[str] = []
-    seen: set[str] = set()
-    for job in jobs:
-        name = job["name"]
-        seen.add(name)
-        if name in producer.non_blocking and name not in producer.gates:
-            continue
-        status, conclusion = job.get("status"), job.get("conclusion")
-        allowed = ("success",) if name in producer.gates else ("success", "skipped")
-        if status != "completed" or conclusion not in allowed:
-            errors.append(f"job {name!r} is {status!r}/{conclusion!r}, not {'/'.join(allowed)}")
-    required = producer.gates if ran is None else producer.gates.intersection(ran)
-    errors += [f"nightly-gate job {name!r} did not run" for name in sorted(required - seen)]
+    errors = [reason for job in jobs if (reason := job_refusal(job, producer)) is not None]
+    errors += [f"nightly-gate job {name!r} did not run" for name in missing_gates(jobs, producer, ran)]
     return errors
+
+
+def job_refusal(job: dict, producer: Producer) -> str | None:
+    """Return why the job rules refuse `job` (a `jobs_of` entry) for `producer`, or None."""
+    name = job["name"]
+    if name in producer.non_blocking and name not in producer.gates:
+        return None
+    status, conclusion = job.get("status"), job.get("conclusion")
+    allowed = ("success",) if name in producer.gates else ("success", "skipped")
+    if status != "completed" or conclusion not in allowed:
+        return f"job {name!r} is {status!r}/{conclusion!r}, not {'/'.join(allowed)}"
+    return None
+
+
+def missing_gates(jobs: list[dict], producer: Producer, ran: frozenset[str] | None) -> list[str]:
+    """Return the gate jobs `jobs` lack that the run's commit declared (`ran`; None: `producer`'s own)."""
+    required = producer.gates if ran is None else producer.gates.intersection(ran)
+    return sorted(required - {job["name"] for job in jobs})
+
+
+def _unacquired_shape(job: object) -> bool:
+    """Whether `job` has every job-document mark of a job no runner picked up."""
+    if not isinstance(job, dict):
+        return False
+    runner_id, runner_name = job.get("runner_id"), job.get("runner_name")
+    return (
+        _positive_int(job.get("id")) is not None
+        and job.get("status") == "completed"
+        and job.get("conclusion") == "cancelled"
+        and isinstance(job.get("steps"), list)
+        and job["steps"] == []
+        and (runner_id is None or (type(runner_id) is int and runner_id == 0))
+        and runner_name in (None, "")
+    )
+
+
+def acquisition(job: object, annotations: object) -> Acquisition:
+    """Parse one job document and its check run's annotation listing into an `Acquisition`.
+
+    `NotAcquired` needs every mark at once: the job shape `_unacquired_shape`
+    names, and a complete annotation listing holding a failure annotation whose
+    message is exactly `NOT_ACQUIRED_MESSAGE` and no other failure annotation.
+    Anything else — an unread, malformed or possibly truncated listing
+    included — is `Acquired`.
+    """
+    if (
+        not isinstance(job, dict)
+        or not _unacquired_shape(job)
+        or not isinstance(annotations, list)
+        or len(annotations) >= ANNOTATIONS_PAGE
+    ):
+        return Acquired()
+    if not all(isinstance(a, dict) and a.get("annotation_level") in ANNOTATION_LEVELS for a in annotations):
+        return Acquired()
+    failures = [a for a in annotations if a.get("annotation_level") == "failure"]
+    if not failures or any(a.get("message") != NOT_ACQUIRED_MESSAGE for a in failures):
+        return Acquired()
+    return NotAcquired(job["id"])
+
+
+def evidence_free(
+    jobs: list[dict], producer: Producer, ran: frozenset[str] | None, classify: Callable[[dict], Acquisition]
+) -> bool:
+    """Whether `jobs` (one attempt) are refused only for never having been picked up by a runner.
+
+    True only when some job is refused, no declared gate job is missing, and
+    `classify` proves every refused job `NotAcquired`.
+    """
+    refused = [job for job in jobs if job_refusal(job, producer) is not None]
+    return bool(refused) and not missing_gates(jobs, producer, ran) and only_unacquired(refused, classify)
+
+
+def only_unacquired(refused: list[dict], classify: Callable[[dict], Acquisition]) -> bool:
+    """Whether every job in `refused` is proven `NotAcquired` (vacuously true for none)."""
+    if not all(_unacquired_shape(job) for job in refused):
+        return False
+    return all(isinstance(classify(job), NotAcquired) for job in refused)
+
+
+def attempts_evidence_free(
+    attempts: list[list[dict]], producer: Producer, ran: frozenset[str] | None, classify: Callable[[dict], Acquisition]
+) -> bool:
+    """Whether a run whose attempts 1..n are `attempts` (oldest first) is proven never acquired.
+
+    The last attempt must be `evidence_free`; every earlier one may refuse
+    only `NotAcquired` jobs, since a real red there is evidence about the
+    run's commit that an unacquired re-run leaves standing.
+    """
+    if not attempts or len(attempts) > MAX_PROBED_ATTEMPTS:
+        return False
+    *earlier, last = attempts
+    if not evidence_free(last, producer, ran, classify):
+        return False
+    return all(
+        only_unacquired([job for job in jobs if job_refusal(job, producer) is not None], classify) for jobs in earlier
+    )
 
 
 def ancestry_errors(sha: object, compare: object, repo: str, run_repo: object) -> list[str]:
@@ -559,15 +697,15 @@ def _reread(repo: str, run: dict) -> dict:
     return _fresher(run, fresh)
 
 
-def _jobs(repo: str, run: dict) -> list[dict]:
-    """Read the jobs of the judged copy `run`'s own attempt at the first page size the gateway serves.
+def _jobs(repo: str, run: dict, attempt: int | None = None) -> list[dict]:
+    """Read the jobs of the judged copy `run`'s own attempt (or `attempt`) at the first page size the gateway serves.
 
     The attempt is the one the judged run document names, never "the latest at
     read time": a rerun started mid-read cannot substitute its jobs. Only a
     transient failure moves to the next size; a refusal, or a transient failure
     at the last size, stays red.
     """
-    rid, attempt = _run_id(run), _attempt(run)
+    rid, attempt = _run_id(run), _attempt(run) if attempt is None else attempt
     for size in JOBS_PAGES[:-1]:
         try:
             return _jobs_sized(repo, rid, attempt, size)
@@ -593,12 +731,84 @@ def _jobs_sized(repo: str, rid: int, attempt: int, size: int) -> list[dict]:
     return jobs_of(pages, rid, attempt)
 
 
-def _newest(
-    repo: str, producer: Producer, events: tuple[str, ...], scope: str, *, branch: str | None, sha: str | None
-) -> dict | None:
-    listings = [_gh_json(path) for event in events for path in _listing_paths(repo, producer, event, scope)]
-    chosen = newest_run(listings, producer, events, branch=branch, sha=sha)
-    return None if chosen is None else _reread(repo, chosen)
+def _annotations_path(repo: str, job_id: int) -> str:
+    return f"repos/{repo}/check-runs/{job_id}/annotations?per_page={ANNOTATIONS_PAGE}"
+
+
+def _acquisition(repo: str, job: dict) -> Acquisition:
+    """Classify `job`, reading its check run's annotations only when the job document already looks unacquired.
+
+    An annotation read that fails, transiently or not, leaves the job `Acquired`.
+    """
+    if not _unacquired_shape(job):
+        return Acquired()
+    try:
+        annotations = _gh_json(_annotations_path(repo, job["id"]))
+    except NightlyError:
+        return Acquired()
+    return acquisition(job, annotations)
+
+
+def _probe_attempt(run: dict) -> int | None:
+    """Return the attempt of `run` whose jobs may prove it never acquired, or None.
+
+    A concluded `failure`/`cancelled` run is probed at its own attempt; a re-run
+    in flight at the attempt it replaces. Any other run has no such attempt.
+    """
+    attempt = _attempt(run)
+    if run.get("status") == "completed":
+        return attempt if run.get("conclusion") in ("failure", "cancelled") else None
+    return attempt - 1 if attempt > 1 else None
+
+
+def _judge(
+    repo: str,
+    run: dict | None,
+    producer: Producer,
+    events: tuple[str, ...],
+    *,
+    branch: str | None,
+    sha: str | None,
+    now: datetime | None,
+) -> tuple[list[str], bool]:
+    """Return why `run` does not prove `producer` green ([] when it does), and whether it is proven never acquired."""
+    errors = run_errors(run, producer, events, branch=branch, sha=sha, now=now)
+    if run is None:
+        return errors, False
+    probe = _probe_attempt(run) if errors else _attempt(run)
+    if probe is None or run_errors(run, producer, events, branch=branch, sha=sha, now=now, outcome=False):
+        return errors, False
+    try:
+        ran: frozenset[str] | None = None
+        if branch == MAIN:
+            # `head_branch` is only a name: a tag or a fork branch called `main`
+            # carries it too. The run proves main only if its commit is on main.
+            on_main = on_main_errors(repo, run)
+            if on_main:
+                return errors or on_main, False
+            # Main's table can be newer than the run's commit: a gate added since
+            # never ran there. The run's own table says which gates it ran; a
+            # table with no entry for this workflow declares none, so main's
+            # full gate set judges the run (None), never an empty one.
+            at_run = producers_at(repo, run["head_sha"], "the run commit")
+            ran = next((p.gates for p in at_run if p.workflow == producer.workflow), None)
+        jobs = _jobs(repo, run, probe)
+    except NightlyError:
+        if errors:
+            return errors, False  # the run is red as it stands; unread evidence never passes it over
+        raise
+    errors = errors or job_errors(jobs, producer, ran)
+
+    def classify(job: dict) -> Acquisition:
+        return _acquisition(repo, job)
+
+    if not errors or probe > MAX_PROBED_ATTEMPTS or not evidence_free(jobs, producer, ran, classify):
+        return errors, False
+    try:
+        earlier = [_jobs(repo, run, attempt) for attempt in range(1, probe)]
+    except NightlyError:
+        return errors, False  # an earlier attempt unread may hold a real red: the run stands
+    return errors, attempts_evidence_free([*earlier, jobs], producer, ran, classify)
 
 
 def _proof_errors(
@@ -611,24 +821,28 @@ def _proof_errors(
     sha: str | None,
     now: datetime | None,
 ) -> list[str]:
-    run = _newest(repo, producer, events, scope, branch=branch, sha=sha)
-    errors = run_errors(run, producer, events, branch=branch, sha=sha, now=now)
-    if errors or run is None:
+    """Judge the newest run, passing over at most `MAX_EVIDENCE_FREE_SKIPS` runs proven never acquired."""
+    listings = [_gh_json(path) for event in events for path in _listing_paths(repo, producer, event, scope)]
+    passed: list[int] = []
+    while True:
+        chosen = newest_run(listings, producer, events, branch=branch, sha=sha, passed=frozenset(passed))
+        run = None if chosen is None else _reread(repo, chosen)
+        errors, unacquired = _judge(repo, run, producer, events, branch=branch, sha=sha, now=now)
+        if not unacquired or run is None:
+            break
+        passed.append(_run_id(run))
+        if len(passed) > MAX_EVIDENCE_FREE_SKIPS:
+            return [
+                f"runs {', '.join(map(str, passed))} in a row were never acquired by a runner, "
+                f"more than the {MAX_EVIDENCE_FREE_SKIPS} passed over at most"
+            ]
+    if not passed:
         return errors
-    if branch == MAIN:
-        # `head_branch` is only a name: a tag or a fork branch called `main`
-        # carries it too. The run proves main only if its commit is on main.
-        errors = on_main_errors(repo, run)
-        if errors:
-            return errors
-        # Main's table can be newer than the run's commit: a gate added since
-        # never ran there. The run's own table says which gates it ran; a
-        # table with no entry for this workflow declares none, so main's
-        # full gate set judges the run (None), never an empty one.
-        at_run = producers_at(repo, run["head_sha"], "the run commit")
-        ran = next((p.gates for p in at_run if p.workflow == producer.workflow), None)
-        return job_errors(_jobs(repo, run), producer, ran)
-    return job_errors(_jobs(repo, run), producer)
+    skipped = f"passed over run(s) {', '.join(map(str, passed))}, never acquired by a runner"
+    if errors:
+        return [f"{e} ({skipped})" for e in errors]
+    _notice(f"nightly-green: {producer.workflow}: {skipped}; an older run proves it.")
+    return []
 
 
 def producer_errors(
