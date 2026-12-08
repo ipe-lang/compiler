@@ -1471,6 +1471,62 @@ mod tests {
         src.split("#[cfg(test)]").next().unwrap_or(src)
     }
 
+    /// The registry items an exporter may name besides `ExporterEnv`'s keys:
+    /// the entry and secret types, and the security posture it is built from.
+    const REGISTRY_ITEMS: &[&str] = &[
+        "EnvEntry",
+        "SecretSetting",
+        "security_posture",
+        "fix_posture",
+    ];
+
+    /// The `env_registry` keys in `src` turned into their entry (`KEY.entry()`),
+    /// and every other `env_registry` path that is not one of
+    /// [`REGISTRY_ITEMS`]: a key read beside `ExporterEnv`, a key or module
+    /// imported under another name, or a glob.
+    fn registry_bypasses(src: &str) -> (usize, Vec<String>) {
+        let mut entries = 0usize;
+        let mut bypasses = Vec::new();
+        for rest in src.split("env_registry::").skip(1) {
+            let path: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == ':')
+                .collect();
+            let after = rest.get(path.len()..).unwrap_or("");
+            let last = path.rsplit("::").next().unwrap_or("");
+            let is_key = !last.is_empty()
+                && last
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+            if is_key && after.starts_with(".entry()") {
+                entries = entries.saturating_add(1);
+            } else if !REGISTRY_ITEMS.contains(&last) {
+                bypasses.push(format!("env_registry::{path}"));
+            }
+        }
+        (entries, bypasses)
+    }
+
+    // A key named in an exporter outside `ExporterEnv::entry` reads the
+    // environment beside the funnel, whatever form the name takes.
+    #[test]
+    fn a_registry_key_read_beside_exporter_env_is_a_bypass() {
+        for src in [
+            "crate::env_registry::observe::PARENT_URL.raw()",
+            "use crate::env_registry::observe::CONSOLE_HUB;",
+            "use crate::env_registry::observe::CONSOLE_HUB as HUB;",
+            "use crate::env_registry::observe;",
+            "use crate::env_registry::observe::*;",
+            "use crate::env_registry::{observe::SERVICE_NAME};",
+            "crate::env_registry::observe::host_env_marker()",
+        ] {
+            assert_eq!(registry_bypasses(src).1.len(), 1, "{src}");
+        }
+        let funnel = "crate::env_registry::observe::PARENT_URL.entry() \
+                      crate::env_registry::EnvEntry crate::env_registry::security::security_posture()";
+        assert_eq!(registry_bypasses(funnel), (1, Vec::new()));
+    }
+
     /// Every `"IPE_…"` string literal in `src`.
     fn ipe_literals(src: &str) -> Vec<String> {
         src.split("\"IPE_")
@@ -1493,6 +1549,11 @@ mod tests {
         let hub = production(include_str!("hub_exporter.rs"));
         assert_eq!(push.matches(".entry().raw()").count(), 1);
         assert_eq!(hub.matches(".entry().raw()").count(), 0);
+        assert_eq!(
+            registry_bypasses(push),
+            (ExporterEnv::ALL.len(), Vec::new())
+        );
+        assert_eq!(registry_bypasses(hub), (0, Vec::new()));
         assert_eq!(push.matches("read_env_var").count(), 0);
         assert_eq!(hub.matches("read_env_var").count(), 0);
         assert_eq!(hub.matches("std::env::var").count(), 0);
