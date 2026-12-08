@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
-//! Every operator environment variable is read through one typed registry key.
+//! Every `IPE_*` environment variable is read through one typed registry key.
 //!
 //! A variable read by more than one site, or by a site that interprets the
 //! text itself, drifts: two defaults, two grammars, a malformed value one site
-//! refuses and another silently ignores. The runtime's registry
-//! (`src/runtime/rust/src/env_registry/`, `env_grammar.rs`) is the one place a
-//! variable is named, parsed and documented.
+//! refuses and another silently ignores. A variable is named, parsed and
+//! documented in exactly one registry: the runtime's
+//! (`src/runtime/rust/src/env_registry/`, `env_grammar.rs`) for a variable an
+//! emitted program reads, the toolchain's (`src/compiler/env/src/registry.rs`)
+//! for one only the `ipe` CLI, the compiler or a test harness reads.
 //!
 //! The scan runs over every `.rs` file under `src/` and `tools/`, parsed with
 //! `syn` through `panic_scan`, the front-end `tools/panic-scan` uses. Test code
@@ -14,7 +16,8 @@
 //! production. Outside the registry it refuses, in production code:
 //!
 //! 1. a string, byte-string or C-string literal holding an `IPE_[A-Z0-9_]+`
-//!    token that is not an `EXCLUDED_NAMES` harness variable, a `concat!`
+//!    token, one no name character precedes, that is not one of the
+//!    `EXCLUDED_NAMES` non-variables, a `concat!`
 //!    being judged on the join of its literal arguments, and a doc attribute
 //!    being prose, never a read;
 //! 2. a `read_env_var`, `read_env_var_os`, `ipe_env::var` or `ipe_env::var_os`
@@ -24,16 +27,12 @@
 //!    the program chooses reaches the environment.
 //!
 //! Macro bodies are walked token by token under the same two rules. A file
-//! that does not parse is red, never skipped.
-//!
-//! The sites not yet moved into the registry are held to
-//! `env_read_scan/pending.txt`, a shrink-only ratchet: a file with more sites
-//! than its line allows is red, and so is a line that allows more than the file
-//! has.
+//! that does not parse is red, never skipped, and any refused site is red:
+//! no file is held to a count of sites still to move.
 
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use proc_macro2::{Delimiter, Span, TokenStream, TokenTree};
@@ -50,11 +49,12 @@ const ROOTS: &[&str] = &["src", "tools"];
 /// output (`.ipe`, `.ipe-cache`) or tool config, never a Rust module.
 const SKIPPED_DIRS: &[&str] = &["target", "out", "node_modules"];
 
-/// The registry: every path starting with one of these may name and read a
+/// The registries: every path starting with one of these may name and read a
 /// variable.
 const REGISTRY: &[&str] = &[
     "src/runtime/rust/src/env_registry/",
     "src/runtime/rust/src/env_grammar.rs",
+    "src/compiler/env/src/registry.rs",
 ];
 
 /// The program surface: files whose accessor calls read a name the Ipê
@@ -115,9 +115,6 @@ const HOST_NAMES: &[&str] = &[
 /// itself, the running cargo binary, is in [`HOST_NAMES`].
 const HOST_PREFIX: &str = "CARGO_";
 
-/// The ratchet of sites not yet moved into the registry.
-const PENDING: &str = include_str!("env_read_scan/pending.txt");
-
 /// Which rule a site breaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -143,10 +140,16 @@ fn is_host(name: &str) -> bool {
     HOST_NAMES.contains(&name) || name.starts_with(HOST_PREFIX)
 }
 
-/// Whether `text` holds an `IPE_[A-Z0-9_]+` token outside `excluded`.
+/// Whether `text` holds an `IPE_[A-Z0-9_]+` token outside `excluded`. A
+/// token a name character precedes (`__IPE_RUNTIME_PATH__`, a template anchor
+/// or a script global) is part of a longer identifier, never a variable.
 fn names_a_variable(text: &str, excluded: &[&str]) -> bool {
     let mut rest = text;
     while let Some(at) = rest.find("IPE_") {
+        let bounded = at
+            .checked_sub(1)
+            .and_then(|before| rest.as_bytes().get(before))
+            .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'));
         let Some(after) = rest.get(at.saturating_add(4)..) else {
             return false;
         };
@@ -155,7 +158,8 @@ fn names_a_variable(text: &str, excluded: &[&str]) -> bool {
             .take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
             .count();
         let end = at.saturating_add(4).saturating_add(len);
-        if len > 0
+        if bounded
+            && len > 0
             && rest
                 .get(at..end)
                 .is_some_and(|token| !excluded.contains(&token))
@@ -473,20 +477,6 @@ impl<'ast> Visit<'ast> for Reads<'_> {
     }
 }
 
-/// The `EXCLUDED_NAMES` a literal may name outside the registry: every one
-/// that is not also a registry entry's name. An internal registry entry is
-/// excluded from the operator docs, but its name is still spelled only by its
-/// key, so the docs exclusion never exempts it here.
-fn harness_names() -> Vec<&'static str> {
-    ipe_docs::env_vars::EXCLUDED_NAMES
-        .iter()
-        .copied()
-        .filter(|name| {
-            !ipe_runtime_rust::env_registry::registry().any(|entry| entry.name() == *name)
-        })
-        .collect()
-}
-
 /// The refused production sites of the file at `rel` holding `src`.
 ///
 /// # Errors
@@ -498,8 +488,7 @@ fn scan_source(rel: &str, src: &str) -> Result<Vec<Site>, String> {
     }
     let test_lines = panic_scan::test_only_item_lines(src)
         .map_err(|e| format!("{rel}: does not parse, so it cannot be judged: {e}"))?;
-    let excluded = harness_names();
-    let excluded = excluded.as_slice();
+    let excluded = ipe_docs::env_vars::EXCLUDED_NAMES;
     let sites = panic_scan::with_parsed(src, |file| {
         let mut reads = Reads {
             names: Names::of(file),
@@ -589,74 +578,6 @@ fn production_files(repo: &Path) -> (Vec<(String, PathBuf)>, Vec<String>) {
     (found, unjudged)
 }
 
-/// The ratchet: each file's allowed site count.
-///
-/// # Errors
-///
-/// A message naming the line when one is malformed, repeats a file, or allows
-/// zero sites.
-fn pending_counts(text: &str) -> Result<BTreeMap<String, usize>, String> {
-    let mut counts = BTreeMap::new();
-    for (index, line) in text.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let number = index.saturating_add(1);
-        let mut fields = line.split_whitespace();
-        let (Some(rel), Some(count), None) = (fields.next(), fields.next(), fields.next()) else {
-            return Err(format!("pending.txt:{number}: expected `<path> <count>`"));
-        };
-        let count: usize = count
-            .parse()
-            .map_err(|e| format!("pending.txt:{number}: count `{count}`: {e}"))?;
-        if count == 0 {
-            return Err(format!(
-                "pending.txt:{number}: a zero count is a stale line"
-            ));
-        }
-        if counts.insert(rel.to_owned(), count).is_some() {
-            return Err(format!("pending.txt:{number}: {rel} is listed twice"));
-        }
-    }
-    Ok(counts)
-}
-
-/// The ratchet's verdict on the sites found: one line per disagreeing file.
-fn ratchet_problems(
-    found: &BTreeMap<String, Vec<Site>>,
-    allowed: &BTreeMap<String, usize>,
-) -> Vec<String> {
-    let mut problems = Vec::new();
-    for (rel, sites) in found {
-        let limit = allowed.get(rel).copied().unwrap_or(0);
-        if sites.len() > limit {
-            let listed = sites
-                .iter()
-                .map(|site| format!("    {rel}:{} {:?} {}", site.line, site.kind, site.text))
-                .collect::<Vec<_>>()
-                .join("\n");
-            problems.push(format!(
-                "{rel}: {} site(s), pending.txt allows {limit}; read the variable through a \
-                 registry key in `env_registry`:\n{listed}",
-                sites.len()
-            ));
-        } else if sites.len() < limit {
-            problems.push(format!(
-                "{rel}: {} site(s) left; lower its pending.txt count to {}",
-                sites.len(),
-                sites.len()
-            ));
-        }
-    }
-    for rel in allowed.keys() {
-        if !found.contains_key(rel) {
-            problems.push(format!("{rel}: no site left; remove its pending.txt line"));
-        }
-    }
-    problems
-}
-
 #[test]
 fn every_operator_variable_is_read_through_the_registry() {
     let repo = e2e_support::manifest_dir!().join("../..");
@@ -667,9 +588,7 @@ fn every_operator_variable_is_read_through_the_registry() {
         files.len(),
         repo.display()
     );
-    let allowed = pending_counts(PENDING).expect("pending.txt parses");
-
-    let mut found = BTreeMap::new();
+    let mut found = Vec::new();
     for (rel, path) in &files {
         let src = match panic_scan::read_source(path) {
             Ok(src) => src,
@@ -680,9 +599,11 @@ fn every_operator_variable_is_read_through_the_registry() {
         };
         match scan_source(rel, &src) {
             Ok(sites) if sites.is_empty() => {}
-            Ok(sites) => {
-                found.insert(rel.clone(), sites);
-            }
+            Ok(sites) => found.extend(
+                sites
+                    .into_iter()
+                    .map(|site| format!("    {rel}:{} {:?} {}", site.line, site.kind, site.text)),
+            ),
             Err(e) => unjudged.push(e),
         }
     }
@@ -691,8 +612,12 @@ fn every_operator_variable_is_read_through_the_registry() {
         "a file the scan cannot judge is red:\n  {}",
         unjudged.join("\n  ")
     );
-    let problems = ratchet_problems(&found, &allowed);
-    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    assert!(
+        found.is_empty(),
+        "read each variable through its registry key, declaring it in the registry \
+         first if it is new:\n{}",
+        found.join("\n")
+    );
 }
 
 /// A fixture file under `env_read_scan/fixtures/`.
@@ -841,7 +766,7 @@ fn an_unlistable_root_is_unjudged() {
 }
 
 #[test]
-fn a_variable_token_needs_a_name_outside_the_harness_set() {
+fn a_variable_token_needs_a_name_outside_the_excluded_set() {
     assert!(names_a_variable("set IPE_WEB_PORT=1", &[]));
     assert!(!names_a_variable("IPE_WEB_PORT", &["IPE_WEB_PORT"]));
     assert!(!names_a_variable("IPE_ alone, ipe_web_port", &[]));
@@ -851,51 +776,53 @@ fn a_variable_token_needs_a_name_outside_the_harness_set() {
     ));
 }
 
+/// A token inside a longer identifier is no variable; the same token standing
+/// alone, or after a non-name character, still is.
 #[test]
-fn the_ratchet_refuses_new_and_stale_sites() {
-    let site = Site {
-        line: 1,
-        kind: Kind::Accessor,
-        text: String::from("read_env_var"),
-    };
-    let found = BTreeMap::from([(String::from("a.rs"), vec![site.clone(), site])]);
-    let exact = BTreeMap::from([(String::from("a.rs"), 2)]);
-    assert!(ratchet_problems(&found, &exact).is_empty());
-    let lower = BTreeMap::from([(String::from("a.rs"), 1)]);
-    assert_eq!(ratchet_problems(&found, &lower).len(), 1);
-    let higher = BTreeMap::from([(String::from("a.rs"), 3)]);
-    assert_eq!(ratchet_problems(&found, &higher).len(), 1);
-    let gone = BTreeMap::from([(String::from("a.rs"), 2), (String::from("b.rs"), 1)]);
-    assert_eq!(ratchet_problems(&found, &gone).len(), 1);
-    assert!(pending_counts("a.rs 0").is_err());
-    assert!(pending_counts("a.rs 1\na.rs 1").is_err());
-    assert!(pending_counts("a.rs").is_err());
+fn a_token_inside_a_longer_identifier_is_no_variable() {
+    assert!(!names_a_variable("__IPE_RUNTIME_PATH__", &[]));
+    assert!(!names_a_variable("var __IPE_SANDBOX_TOKENS = [];", &[]));
+    assert!(!names_a_variable("X_IPE_WEB_PORT", &[]));
+    assert!(names_a_variable("__IPE_RUNTIME_PATH__ IPE_WEB_PORT", &[]));
+    assert!(names_a_variable("$IPE_WEB_PORT", &[]));
+    assert!(names_a_variable("(IPE_WEB_PORT)", &[]));
+}
+
+/// Prove the refusal: a variable no registry declares, read by its literal in
+/// production code, is red whatever its spelling. Only the non-variables of
+/// `EXCLUDED_NAMES` pass.
+#[test]
+fn a_read_but_undeclared_variable_is_refused() {
+    let named = |name: &str| format!("pub fn f() -> &'static str {{ \"{name}\" }}\n");
+    let undeclared = concat!("IPE", "_UNDECLARED_PROBE");
+    assert!(!ipe_docs::env_vars::declared_names().any(|name| name == undeclared));
+    assert_eq!(kinds(FIXTURE_PATH, &named(undeclared)), [Kind::Literal]);
+    for excluded in ipe_docs::env_vars::EXCLUDED_NAMES {
+        assert_eq!(kinds(FIXTURE_PATH, &named(excluded)), Vec::<Kind>::new());
+    }
     assert_eq!(
-        pending_counts("# header\n\na.rs 2"),
-        Ok(BTreeMap::from([(String::from("a.rs"), 2)]))
+        kinds("src/compiler/env/src/registry.rs", &named(undeclared)),
+        Vec::<Kind>::new(),
+        "the toolchain registry names variables"
     );
 }
 
-/// A docs exclusion exempts a harness name, never a registry entry's name:
-/// the internal relocation port is excluded from the operator docs but is
-/// still spelled only by its key.
+/// A declared variable, internal or harness alike, is spelled only by its key:
+/// its literal outside the registries is refused.
 #[test]
-fn an_excluded_name_that_is_registered_is_still_refused() {
+fn a_declared_name_spelled_outside_its_key_is_refused() {
     let named = |name: &str| format!("pub fn f() -> &'static str {{ \"{name}\" }}\n");
-    assert_eq!(
-        kinds(FIXTURE_PATH, &named("IPE_INTERNAL_LISTEN_PORT")),
-        [Kind::Literal]
-    );
-    assert_eq!(
-        kinds(FIXTURE_PATH, &named(e2e_support::bin::E2E_VAR)),
-        Vec::<Kind>::new()
-    );
-    let harness = harness_names();
-    assert!(
-        !harness.contains(&"IPE_INTERNAL_LISTEN_PORT"),
-        "{harness:?}"
-    );
-    assert!(harness.contains(&e2e_support::bin::E2E_VAR), "{harness:?}");
+    for declared in [
+        ipe_runtime_rust::env_registry::listen::LISTEN_PORT_RELOCATION.name(),
+        e2e_support::bin::E2E_VAR,
+        ipe_env::registry::BLESS.name(),
+    ] {
+        assert_eq!(
+            kinds(FIXTURE_PATH, &named(declared)),
+            [Kind::Literal],
+            "{declared}"
+        );
+    }
 }
 
 /// A fresh tree holding `files` (path relative to the tree, contents).

@@ -19,6 +19,7 @@
 pub mod artifact;
 pub mod doc_example_shard;
 pub mod oracle_target;
+pub mod registry;
 
 use std::env::VarError;
 use std::ffi::{OsStr, OsString};

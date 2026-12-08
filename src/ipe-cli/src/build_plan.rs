@@ -102,12 +102,15 @@ impl StaticRequestLayer {
 /// # Errors
 /// [`Refusal::UnknownStaticTarget`] for a set value outside that vocabulary.
 pub fn env_target() -> Result<Option<TargetTriple>, Refusal> {
-    ipe_env::var("IPE_TARGET").ok().map_or(Ok(None), |raw| {
-        TargetTriple::from_flag(&raw)
-            .or_else(|| TargetTriple::parse(&raw))
-            .map(Some)
-            .ok_or(Refusal::UnknownStaticTarget { got: raw })
-    })
+    ipe_env::registry::TARGET
+        .var()
+        .ok()
+        .map_or(Ok(None), |raw| {
+            TargetTriple::from_flag(&raw)
+                .or_else(|| TargetTriple::parse(&raw))
+                .map(Some)
+                .ok_or(Refusal::UnknownStaticTarget { got: raw })
+        })
 }
 
 /// Read the env layer (`IPE_STATIC` / `IPE_TARGET` / `IPE_ALLOC`).
@@ -120,20 +123,20 @@ pub fn env_target() -> Result<Option<TargetTriple>, Refusal> {
 /// [`Refusal::UnknownStaticTarget`] — a set-but-malformed variable is
 /// refused, never silently ignored.
 pub fn env_layer() -> Result<StaticRequestLayer, Refusal> {
-    let static_build = match ipe_env::var("IPE_STATIC") {
-        Ok(v) => Some(parse_bool("IPE_STATIC", &v)?),
+    let static_build = match ipe_env::registry::STATIC.var() {
+        Ok(v) => Some(parse_bool(ipe_env::registry::STATIC.name(), &v)?),
         Err(_) => None,
     };
     let target = match env_target()? {
         Some(TargetTriple::Native(triple)) => Some(triple.as_str().to_owned()),
         Some(TargetTriple::BrowserWasm | TargetTriple::Wasm32Wasip1) | None => None,
     };
-    let allocator = match ipe_env::var("IPE_ALLOC") {
+    let allocator = match ipe_env::registry::ALLOC.var() {
         Ok(v) => Some(AllocatorChoice::parse(&v)?),
         Err(_) => None,
     };
-    let c_free = match ipe_env::var("IPE_CFREE") {
-        Ok(v) => Some(parse_bool("IPE_CFREE", &v)?),
+    let c_free = match ipe_env::registry::CFREE.var() {
+        Ok(v) => Some(parse_bool(ipe_env::registry::CFREE.name(), &v)?),
         Err(_) => None,
     };
     Ok(StaticRequestLayer {
@@ -331,7 +334,7 @@ pub fn preflight(plan: &StaticPlan) -> Result<(), Refusal> {
     let cc_present = c_compiler_reachable(
         plan.triple,
         CpuArch::HOST,
-        |name| ipe_env::var_os(name),
+        ipe_env::registry::c_compiler_override,
         path.iter().flat_map(std::env::split_paths),
         |dir, candidate| {
             host_tool::resolve_in_dirs(

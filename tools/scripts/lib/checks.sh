@@ -13,9 +13,9 @@
 # idempotent and side-effect-light at source time (a few exports).
 
 # ── Shared exercise env ─────────────────────────────────────────────────────
-# Server/live examples that use Ipe.Auth refuse to boot without a >=32-byte
-# secret (CORRECT production behaviour). Provide a test secret so those apps boot;
-# honoured only if the caller hasn't set their own.
+# A test value for the secret-class `IPE_AUTH_TOKEN_SECRET`, so the
+# `wasm/env-public` probe proves a set secret still reads as none in the
+# browser; honoured only if the caller hasn't set their own.
 export IPE_AUTH_TOKEN_SECRET="${IPE_AUTH_TOKEN_SECRET:-ipe-run-sweep-test-secret-0123456789-abcdef}"
 
 # ── Panic detection (shared) ────────────────────────────────────────────────

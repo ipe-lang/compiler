@@ -595,12 +595,8 @@ impl WsConnectError {
 
 /// Inbound WebSocket message and frame cap: `IPE_WS_MAX_MESSAGE_BYTES`, default 1 MiB.
 #[cfg(not(target_arch = "wasm32"))]
-const WS_MESSAGE_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    "IPE_WS_MAX_MESSAGE_BYTES",
-    1024 * 1024,
-    crate::system::ZeroCeiling::Refused,
-    "decimal byte count",
-);
+const WS_MESSAGE_CEILING: crate::system::EnvCeiling =
+    crate::env_registry::limits::WS_MAX_MESSAGE_BYTES.ceiling();
 
 /// The write-buffer fill tungstenite reaches before it writes to the socket.
 #[cfg(not(target_arch = "wasm32"))]

@@ -90,7 +90,7 @@ pub fn run_login(rest: &[String]) -> Result<(), CliError> {
             // reported distinctly, never as "logged in" — the two views of the
             // credential state must agree.
             let key_line = crate::ssh_signing_key::status_line(
-                ipe_env::var_os(crate::ssh_signing_key::SIGNING_KEY_ENV).as_deref(),
+                ipe_env::registry::PUBLISH_SIGNING_KEY.var_os().as_deref(),
                 config_dir().as_deref(),
             );
             crate::screen::Screen::new(crate::screen::Stream::Stdout)
@@ -492,7 +492,8 @@ fn str_field(json: &serde_json::Value, key: &str) -> Result<String, CliError> {
 /// holds the publish token and the generated signing key. `None` only when
 /// neither `XDG_CONFIG_HOME` nor the home names an absolute path.
 pub(crate) fn config_dir() -> Option<PathBuf> {
-    crate::env_dir::ambient_home("XDG_CONFIG_HOME", ".config").map(|base| base.join("ipe"))
+    crate::env_dir::ambient_home(ipe_env::registry::XDG_CONFIG_HOME, ".config")
+        .map(|base| base.join("ipe"))
 }
 
 /// The token file path (`<config dir>/token`).

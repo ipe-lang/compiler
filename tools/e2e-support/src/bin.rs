@@ -23,7 +23,7 @@ pub use ipe_env::artifact::{
 };
 
 /// The tier-selecting variable.
-pub const E2E_VAR: &str = "IPE_E2E";
+pub const E2E_VAR: &str = ipe_env::registry::E2E.name();
 
 /// The only value of [`E2E_VAR`] that selects the end-to-end tier.
 pub const E2E_ON: &str = "1";
@@ -58,7 +58,7 @@ pub fn parse_tier(raw: Option<&OsStr>) -> Result<Tier, OsString> {
 /// When `IPE_E2E` is set to anything but `1`: a malformed value fails the test.
 #[must_use]
 pub fn e2e_tier() -> Tier {
-    parse_tier(ipe_env::var_os(E2E_VAR).as_deref()).unwrap_or_else(|raw| {
+    parse_tier(ipe_env::registry::E2E.var_os().as_deref()).unwrap_or_else(|raw| {
         fail(format_args!(
             "{E2E_VAR}=`{}` is neither unset nor `{E2E_ON}`; refusing to guess the test tier",
             raw.display()
@@ -98,7 +98,7 @@ pub fn require_host<T, E: fmt::Debug>(what: &str, probe: Result<T, E>) -> T {
 /// With the [`ResolveError`] when neither path is an existing regular file.
 #[must_use]
 pub fn require_bin(name: &'static str, baked: &str) -> ProvenBin {
-    let runtime = ipe_env::var_os(format!("CARGO_BIN_EXE_{name}"));
+    let runtime = ipe_env::registry::cargo_bin_exe(name);
     resolve_bin(name, runtime, Path::new(baked)).unwrap_or_else(|e| fail(format_args!("{e}")))
 }
 

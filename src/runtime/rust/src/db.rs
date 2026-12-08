@@ -5515,7 +5515,8 @@ pub fn db_migrate_apply<E: Send + From<String> + crate::FromIpeError + 'static>(
 ) -> IpeTask<E, Vec<String>> {
     Box::pin(async move {
         // CLI op mode (empty when unset → library Task-return path, unchanged).
-        let op: String = crate::system::read_env_var("IPE_DB_OP")
+        let op: String = crate::env_registry::limits::DB_OP
+            .raw()
             .map(|v| v.trim().to_ascii_lowercase())
             .unwrap_or_default();
         // In `migrate` op mode an infra error prints context to stderr + exits 1;

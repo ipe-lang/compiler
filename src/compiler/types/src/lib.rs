@@ -460,7 +460,8 @@ pub fn canonicalize(
 ///   invariant (dangling union-find id, unbound local, arity mismatch — all
 ///   unreachable for well-canonicalised input).
 /// * [`ipe_diagnostics::TypeError::StepBudgetExceeded`] for a budget of `0`
-///   when [`BUDGET_ENV`] is `0`, before any solving.
+///   when [`BUDGET_ENV`] is `0`, or [`ipe_diagnostics::TypeError::BudgetSettingMalformed`]
+///   when it is not a whole number, before any solving.
 pub fn infer(m: &canon::Module, interner: &mut Interner) -> DResult<SolvedTypes> {
     let steps = SolverSteps::from_env().map_err(SolverStepsError::into_diagnostic)?;
     infer_with_budget(m, interner, &mut Budget::new(steps))
@@ -4667,7 +4668,8 @@ mod tests {
     }
 
     /// A zero setting is refused, never read as "no limit"; one past zero is
-    /// the least ceiling, and an unset or malformed setting is the default.
+    /// the least ceiling; an unset setting is the default, and a malformed one
+    /// is refused, never read as the default.
     #[test]
     fn zero_solver_budget_is_refused() {
         assert_eq!(
@@ -4685,7 +4687,29 @@ mod tests {
         assert_eq!(SolverSteps::from_setting(None), Ok(SolverSteps::DEFAULT));
         assert_eq!(
             SolverSteps::from_setting(Some("lots")),
-            Ok(SolverSteps::DEFAULT)
+            Err(SolverStepsError::Malformed)
+        );
+        assert_eq!(
+            SolverSteps::from_setting(Some("")),
+            Err(SolverStepsError::Malformed)
+        );
+        assert_eq!(
+            SolverSteps::from_setting(Some("-1")),
+            Err(SolverStepsError::Malformed)
+        );
+        assert!(matches!(
+            SolverStepsError::Malformed.into_diagnostic(),
+            Diagnostic::Type {
+                msg: TypeError::BudgetSettingMalformed {
+                    budget: ipe_diagnostics::StepBudget::Solver,
+                },
+                ..
+            }
+        ));
+        assert_eq!(
+            DEFAULT_SOLVER_BUDGET.to_string(),
+            ipe_env::registry::SOLVER_BUDGET.doc().default,
+            "the documented default is the solver's default"
         );
         assert_eq!(SolverSteps::DEFAULT.get(), DEFAULT_SOLVER_BUDGET);
         assert_eq!(SolverSteps::new(0), None);

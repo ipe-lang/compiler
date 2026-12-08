@@ -35,7 +35,7 @@ use crate::proven_dir::EntryName;
 use crate::secret_file::{DirRefusal, HOST_SECRET_STORE, OwnerDir, SecretFileError, SecretStore};
 
 /// The environment variable naming the SSH signing key's private-key file.
-pub const SIGNING_KEY_ENV: &str = "IPE_PUBLISH_SIGNING_KEY";
+pub const SIGNING_KEY_ENV: &str = ipe_env::registry::PUBLISH_SIGNING_KEY.name();
 
 /// File name of the generated private key inside the ipe config dir.
 const PRIVATE_KEY_FILE: &str = "signing_key";
@@ -200,7 +200,7 @@ fn lookup_in(
 #[must_use]
 pub fn configured() -> Option<PrivateKeyPath> {
     lookup(
-        ipe_env::var_os(SIGNING_KEY_ENV).as_deref(),
+        ipe_env::registry::PUBLISH_SIGNING_KEY.var_os().as_deref(),
         crate::login::config_dir().as_deref(),
     )
     .usable()
@@ -907,7 +907,7 @@ fn no_terminal_hint(
 /// [`CliError::Resolve`] when the user opted in and setup failed; no partial key
 /// is left behind.
 pub(crate) fn offer_after_login() -> Result<(), CliError> {
-    let env_value = ipe_env::var_os(SIGNING_KEY_ENV);
+    let env_value = ipe_env::registry::PUBLISH_SIGNING_KEY.var_os();
     let config_dir = crate::login::config_dir();
     if is_interactive() {
         return run_interactive(env_value.as_deref(), config_dir.as_deref());
@@ -932,7 +932,7 @@ pub(crate) fn run_setup_command() -> Result<(), CliError> {
         ));
     }
     run_interactive(
-        ipe_env::var_os(SIGNING_KEY_ENV).as_deref(),
+        ipe_env::registry::PUBLISH_SIGNING_KEY.var_os().as_deref(),
         crate::login::config_dir().as_deref(),
     )
 }

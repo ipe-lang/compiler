@@ -106,12 +106,12 @@ pub mod core;
 /// filesystem path). Ungated so the `ipe` CLI — which links the runtime WITHOUT
 /// the `debugger` feature and injects this var on the executed child — and the
 /// gated recorder that reads it share ONE wire name (single source of truth).
-pub const RECORD_ENV: &str = "IPE_DEBUGGER_RECORD";
+pub const RECORD_ENV: &str = crate::env_registry::observe::DEBUGGER_RECORD.name();
 /// Env var naming the typed session log an `ipe dev run --replay` child re-folds
 /// instead of running live.
 ///
 /// Ungated for the same single-wire-name reason as [`RECORD_ENV`].
-pub const REPLAY_ENV: &str = "IPE_DEBUGGER_REPLAY";
+pub const REPLAY_ENV: &str = crate::env_registry::observe::DEBUGGER_REPLAY.name();
 /// File extension of the typed session log written beside the [`RECORD_ENV`] trace.
 ///
 /// `session.ipelog` gets the sibling `session.ipemsgs`.

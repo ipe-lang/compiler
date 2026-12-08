@@ -344,22 +344,58 @@ const CLIENT_TUNING_CEILINGS: [(&str, crate::system::EnvCeiling); 8] = {
         )
     }
     [
-        ("RETRY_BASE_MS", tuning("IPE_WEB_RETRY_BASE_MS", 500)),
-        ("RETRY_MAX_MS", tuning("IPE_WEB_RETRY_MAX_MS", 16000)),
+        (
+            "RETRY_BASE_MS",
+            tuning(
+                crate::env_registry::web_tuning::WEB_RETRY_BASE_MS.name(),
+                500,
+            ),
+        ),
+        (
+            "RETRY_MAX_MS",
+            tuning(
+                crate::env_registry::web_tuning::WEB_RETRY_MAX_MS.name(),
+                16000,
+            ),
+        ),
         (
             "RETRY_MAX_ATTEMPTS",
-            tuning("IPE_WEB_RETRY_MAX_ATTEMPTS", 10),
+            tuning(
+                crate::env_registry::web_tuning::WEB_RETRY_MAX_ATTEMPTS.name(),
+                10,
+            ),
         ),
-        ("RETRY_FAST_MS", tuning("IPE_WEB_RETRY_FAST_MS", 200)),
+        (
+            "RETRY_FAST_MS",
+            tuning(
+                crate::env_registry::web_tuning::WEB_RETRY_FAST_MS.name(),
+                200,
+            ),
+        ),
         (
             "RETRY_FAST_WINDOW_MS",
-            tuning("IPE_WEB_RETRY_FAST_WINDOW_MS", 3000),
+            tuning(
+                crate::env_registry::web_tuning::WEB_RETRY_FAST_WINDOW_MS.name(),
+                3000,
+            ),
         ),
-        ("EVENT_QUEUE_MAX", tuning("IPE_WEB_QUEUE_MAX", 50)),
-        ("HELLO_TIMEOUT_MS", tuning("IPE_WEB_HELLO_TIMEOUT_MS", 8000)),
+        (
+            "EVENT_QUEUE_MAX",
+            tuning(crate::env_registry::web_tuning::WEB_QUEUE_MAX.name(), 50),
+        ),
+        (
+            "HELLO_TIMEOUT_MS",
+            tuning(
+                crate::env_registry::web_tuning::WEB_HELLO_TIMEOUT_MS.name(),
+                8000,
+            ),
+        ),
         (
             "HEARTBEAT_TTL_MS",
-            tuning("IPE_WEB_HEARTBEAT_TTL_MS", 35000),
+            tuning(
+                crate::env_registry::web_tuning::WEB_HEARTBEAT_TTL_MS.name(),
+                35000,
+            ),
         ),
     ]
 };
@@ -393,7 +429,7 @@ fn client_tuning() -> &'static Result<ClientTuning, crate::system::EnvCeilingRef
 #[cfg(feature = "web")]
 fn web_banner_enabled() -> bool {
     !matches!(
-        crate::system::read_env_var("IPE_WEB_BANNER")
+        crate::env_registry::web_tuning::WEB_BANNER.raw()
             .ok()
             .map(|s| s.trim().to_ascii_lowercase()),
         Some(ref v) if v == "off" || v == "0" || v == "false"
@@ -410,7 +446,7 @@ fn web_banner_enabled() -> bool {
 #[cfg(feature = "web")]
 fn web_swap_toast() -> bool {
     matches!(
-        crate::system::read_env_var("IPE_WEB_SWAP_TOAST")
+        crate::env_registry::web_tuning::WEB_SWAP_TOAST.raw()
             .ok()
             .map(|s| s.trim().to_string()),
         Some(ref v) if !v.is_empty() && v != "0"
@@ -3768,11 +3804,13 @@ impl MountContext {
 #[cfg(feature = "web")]
 fn launched_base_path() -> Option<&'static str> {
     static BASE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    BASE.get_or_init(|| match crate::system::read_env_var("IPE_WEB_BASE_PATH") {
-        Ok(raw) => Some(raw),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(std::env::VarError::NotUnicode(raw)) => Some(raw.to_string_lossy().into_owned()),
-    })
+    BASE.get_or_init(
+        || match crate::env_registry::web_tuning::WEB_BASE_PATH.raw() {
+            Ok(raw) => Some(raw),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(raw)) => Some(raw.to_string_lossy().into_owned()),
+        },
+    )
     .as_deref()
 }
 
@@ -4183,7 +4221,7 @@ mod page_headers_tests {
 /// (`server::MAX_BODY_CEILING`), whose default differs.
 #[cfg(feature = "web")]
 pub const WEB_MAX_BODY_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    "IPE_WEB_MAX_BODY_BYTES",
+    crate::env_registry::web_tuning::WEB_MAX_BODY_BYTES.name(),
     5 << 20,
     crate::system::ZeroCeiling::Refused,
     "decimal byte count",
@@ -4217,7 +4255,7 @@ mod web_max_body_bytes_tests {
 /// or `h` / `m` / `s` segments (`30m`, `1h30m`), at most 400 days.
 #[cfg(feature = "web")]
 const WEB_TTL: crate::system::EnvDuration = crate::system::EnvDuration::new(
-    "IPE_WEB_TTL",
+    crate::env_registry::web_tuning::WEB_TTL.name(),
     1800,
     "duration (whole seconds, or h/m/s segments such as 30m or 1h30m)",
 )
@@ -4270,7 +4308,8 @@ fn ttl_unavailable_response() -> axum::response::Response {
 /// silently corrupts state — it only fails to reset.
 #[cfg(feature = "web")]
 pub(crate) fn reset_state_from_env() -> bool {
-    crate::system::read_env_var("IPE_WEB_RESET_STATE")
+    crate::env_registry::web_tuning::WEB_RESET_STATE
+        .raw()
         .ok()
         .as_deref()
         .is_some_and(|v| matches!(v, "1" | "true" | "yes" | "on"))
@@ -5350,7 +5389,8 @@ fn is_browser_noise_path(p: &str) -> bool {
 fn launched_static_dir() -> Option<&'static str> {
     static DIR: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
-        crate::system::read_env_var("IPE_WEB_STATIC_DIR")
+        crate::env_registry::web_tuning::WEB_STATIC_DIR
+            .raw()
             .ok()
             .filter(|d| !d.is_empty())
     })
@@ -6245,7 +6285,8 @@ mod handlers {
         // already saw a prior `hello` this page-life), so a first page load is
         // silent. A release / `ipe dev run` server never sets the env, so this
         // frame is never emitted there.
-        if crate::system::read_env_var("IPE_WEB_SWAP_TOAST")
+        if crate::env_registry::web_tuning::WEB_SWAP_TOAST
+            .raw()
             .ok()
             .map(|s| s.trim().to_string())
             .is_some_and(|v| !v.is_empty() && v != "0")
@@ -11785,7 +11826,9 @@ mod security_env_tests {
         // (a) set → value
         crate::system::locked_set_var("IPE_WEB_FRAME_ANCESTORS", "https://app.example.com");
         assert_eq!(
-            crate::system::read_env_var("IPE_WEB_FRAME_ANCESTORS").as_deref(),
+            crate::env_registry::web_tuning::WEB_FRAME_ANCESTORS
+                .raw()
+                .as_deref(),
             Ok("https://app.example.com"),
             "IPE_WEB_FRAME_ANCESTORS must be read"
         );
@@ -11793,7 +11836,9 @@ mod security_env_tests {
 
         // (b) unset → Err; frame_ancestors() returns None (same-origin mode).
         assert!(
-            crate::system::read_env_var("IPE_WEB_FRAME_ANCESTORS").is_err(),
+            crate::env_registry::web_tuning::WEB_FRAME_ANCESTORS
+                .raw()
+                .is_err(),
             "unset → Err; frame_ancestors defaults to None (same-origin mode)"
         );
     }
@@ -13889,7 +13934,10 @@ mod reset_state_tests {
         // by cargo nextest for unit tests). If it IS set, the test would wrongly
         // pass regardless of our logic — that is acceptable: the gate's behaviour
         // when set is correct by construction and the env is not unit-test-owned.
-        if crate::system::read_env_var("IPE_WEB_RESET_STATE").is_ok() {
+        if crate::env_registry::web_tuning::WEB_RESET_STATE
+            .raw()
+            .is_ok()
+        {
             return; // env is present — skip this particular assertion
         }
         assert!(

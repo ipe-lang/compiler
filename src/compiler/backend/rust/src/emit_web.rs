@@ -569,12 +569,18 @@ fn emit_web_app_inner(
 /// Both reads go through the runtime's overlay-first accessor
 /// (`system::system_getenv_or`, the one `System.getenvOr` uses), so a value the
 /// program set or loaded is observed and no emitted read bypasses the runtime's
-/// env policy.
-const WEB_STORE_ARGS: &str = "ipe_runtime::system::system_getenv_or(\
-     ::std::string::String::from(\"IPE_WEB_STORE\"), ::std::string::String::from(\"memory\")), \
-     ipe_runtime::system::system_getenv_or(\
-     ::std::string::String::from(\"IPE_WEB_STORE_PATH\"), ::std::string::String::new()), \
-     IPE_WEB_MODEL_SCHEMA_TAG";
+/// env policy. The variable names come from the runtime's registry keys.
+fn web_store_args() -> String {
+    format!(
+        "ipe_runtime::system::system_getenv_or(\
+         ::std::string::String::from({store}), ::std::string::String::from(\"memory\")), \
+         ipe_runtime::system::system_getenv_or(\
+         ::std::string::String::from({store_path}), ::std::string::String::new()), \
+         IPE_WEB_MODEL_SCHEMA_TAG",
+        store = rust_str_lit(ipe_runtime_rust::env_registry::web::WEB_STORE.name()),
+        store_path = rust_str_lit(ipe_runtime_rust::env_registry::web::WEB_STORE_PATH.name()),
+    )
+}
 
 /// Emit the routed (`Model` has a `page` field) `WebApp` leaf.
 ///
@@ -626,7 +632,8 @@ fn emit_routed_web_leaf(
     let page_of = page_of_closure(&model_ty_s);
     let args = format!(
         "{init_s}, {handler}, {view_s}, {subs_s}, {routes_s}, {not_found_s}, {set_page}, \
-         {page_of}, {render_s}, {WEB_STORE_ARGS}"
+         {page_of}, {render_s}, {store_args}",
+        store_args = web_store_args()
     );
     let handle = if mountable {
         let embed = ctx.use_item(RuntimeItem::WebEmbedRouted);
@@ -667,7 +674,10 @@ fn emit_single_page_web_leaf(
     view_s: &str,
     subs_s: &str,
 ) -> String {
-    let args = format!("{init_s}, {update_s}, {view_s}, {subs_s}, {WEB_STORE_ARGS}");
+    let args = format!(
+        "{init_s}, {update_s}, {view_s}, {subs_s}, {store_args}",
+        store_args = web_store_args()
+    );
     let handle = if mountable {
         let embed = ctx.use_item(RuntimeItem::WebEmbed);
         format!("{embed}({args})")
@@ -4288,22 +4298,87 @@ mod route_table_tests {
 
 #[cfg(test)]
 mod web_store_args_tests {
-    use super::WEB_STORE_ARGS;
+    use super::web_store_args;
 
     /// The served entry's store reads go through the runtime's overlay-first
     /// accessor; a raw process-environment read would bypass the overlay.
     #[test]
     fn web_store_reads_route_through_the_runtime_accessor() {
+        let args = web_store_args();
         assert!(
-            !WEB_STORE_ARGS.contains("std::env::"),
-            "an emitted store read bypasses the runtime env accessor: {WEB_STORE_ARGS}"
+            !args.contains("std::env::"),
+            "an emitted store read bypasses the runtime env accessor: {args}"
         );
         assert_eq!(
-            WEB_STORE_ARGS
-                .matches("ipe_runtime::system::system_getenv_or(")
+            args.matches("ipe_runtime::system::system_getenv_or(")
                 .count(),
             2,
-            "both store reads must use `system::system_getenv_or`: {WEB_STORE_ARGS}"
+            "both store reads must use `system::system_getenv_or`: {args}"
         );
+    }
+
+    /// Each registry name reaches the emitted source as one Rust string
+    /// literal the literal owner renders from the registry key itself.
+    #[test]
+    fn web_store_names_are_the_registry_keys_as_literals() {
+        let args = web_store_args();
+        for name in [
+            ipe_runtime_rust::env_registry::web::WEB_STORE.name(),
+            ipe_runtime_rust::env_registry::web::WEB_STORE_PATH.name(),
+        ] {
+            let read = format!(
+                "::std::string::String::from({})",
+                ipe_intern::rust_str_lit(name)
+            );
+            assert_eq!(
+                args.matches(read.as_str()).count(),
+                1,
+                "{name} must be spliced once as `{read}`: {args}"
+            );
+        }
+    }
+
+    /// Whether `args` reads variable `name` through the overlay-first
+    /// accessor: `system_getenv_or` is fed exactly the literal of `name`.
+    fn reads_var(args: &str, name: &str) -> bool {
+        let read = format!(
+            "ipe_runtime::system::system_getenv_or(::std::string::String::from({}),",
+            ipe_intern::rust_str_lit(name)
+        );
+        args.matches(read.as_str()).count() == 1
+    }
+
+    /// Every variable a runtime session-store refusal names in its fix is one
+    /// the emitted web entry reads, judged on the runtime's own constants (no
+    /// spelling of either side is re-parsed): a drift would name a fix no
+    /// program honours.
+    #[test]
+    fn store_refusal_vars_are_emitted_reads() {
+        let args = web_store_args();
+        for name in [
+            ipe_runtime_rust::web::STORE_VAR,
+            ipe_runtime_rust::web::STORE_PATH_VAR,
+        ] {
+            assert!(
+                reads_var(&args, name),
+                "store refusal names {name}, which the emitted web entry does not read: {args}"
+            );
+        }
+    }
+
+    /// Prove the refusal: a variable the entry does not read, and an entry
+    /// that names the variable without passing it to the accessor, each fail.
+    #[test]
+    fn store_var_agreement_refuses_drift() {
+        let args = web_store_args();
+        assert!(!reads_var(
+            &args,
+            ipe_runtime_rust::env_registry::web::MAX_SESSIONS.name()
+        ));
+        let unread = format!(
+            "let x = ::std::string::String::from({});",
+            ipe_intern::rust_str_lit(ipe_runtime_rust::web::STORE_VAR)
+        );
+        assert!(!reads_var(&unread, ipe_runtime_rust::web::STORE_VAR));
     }
 }

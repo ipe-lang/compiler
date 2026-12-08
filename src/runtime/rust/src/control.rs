@@ -245,15 +245,10 @@ pub fn decode_frame_body(body: &[u8]) -> Result<ControlFrame, FrameError> {
 pub mod transport {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-    /// The env var carrying the loopback control-socket port `ipe dev watch`
-    /// allocated for the child, beside the listener relocation var
-    /// [`crate::LISTEN_PORT_RELOCATION_ENV`].
-    pub const CONTROL_PORT_ENV: &str = "IPE_CONTROL_PORT";
-
     /// The env var carrying the per-session control token. Reuses the same
     /// secret `ipe dev watch` already mints for the web hot-appearance endpoint, so
     /// one token authenticates every shape's control surface.
-    pub const CONTROL_TOKEN_ENV: &str = "IPE_WATCH_HOT_TOKEN";
+    pub const CONTROL_TOKEN_ENV: &str = crate::env_registry::observe::WATCH_HOT_TOKEN.name();
 
     /// The loopback socket address the child binds its control listener to.
     ///
@@ -301,7 +296,8 @@ pub mod transport {
         static TOKEN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
         TOKEN
             .get_or_init(|| {
-                crate::system::read_env_var(CONTROL_TOKEN_ENV)
+                crate::env_registry::observe::WATCH_HOT_TOKEN
+                    .raw()
                     .ok()
                     .filter(|t| !t.is_empty())
             })
@@ -313,7 +309,8 @@ pub mod transport {
     /// (fail-closed to "no control surface").
     #[must_use]
     pub fn control_port_from_env() -> Option<u16> {
-        crate::system::read_env_var(CONTROL_PORT_ENV)
+        crate::env_registry::observe::CONTROL_PORT
+            .raw()
             .ok()
             .and_then(|p| p.parse().ok())
     }

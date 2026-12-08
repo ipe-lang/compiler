@@ -12,7 +12,7 @@
 
 use std::num::NonZeroU64;
 
-use ipe_diagnostics::{DResult, Diagnostic, Span, TypeError};
+use ipe_diagnostics::{DResult, Diagnostic, Span, StepBudget, TypeError};
 use ipe_intern::{Interner, Symbol};
 
 use crate::homed::{InferError, ModuleHome};
@@ -27,7 +27,7 @@ use crate::unionfind::{UnionFind, VarId};
 pub const DEFAULT_SOLVER_BUDGET: u64 = 5_000_000;
 
 /// Environment variable that overrides [`DEFAULT_SOLVER_BUDGET`].
-pub const BUDGET_ENV: &str = "IPE_SOLVER_BUDGET";
+pub const BUDGET_ENV: &str = ipe_env::registry::SOLVER_BUDGET.name();
 
 /// A single constraint: the types of two solver variables must unify.
 ///
@@ -89,6 +89,8 @@ pub struct SolverSteps(NonZeroU64);
 pub enum SolverStepsError {
     /// The setting is `0`, which admits no step at all.
     Zero,
+    /// The setting is not a whole number, so it names no ceiling.
+    Malformed,
 }
 
 impl SolverStepsError {
@@ -102,6 +104,12 @@ impl SolverStepsError {
             Self::Zero => Diagnostic::Type {
                 span: Span::DUMMY,
                 msg: TypeError::StepBudgetExceeded { budget: 0 },
+            },
+            Self::Malformed => Diagnostic::Type {
+                span: Span::DUMMY,
+                msg: TypeError::BudgetSettingMalformed {
+                    budget: StepBudget::Solver,
+                },
             },
         }
     }
@@ -136,20 +144,22 @@ impl SolverSteps {
     /// The ceiling the solver budget variable ([`BUDGET_ENV`]) names.
     ///
     /// # Errors
-    /// [`SolverStepsError::Zero`] when the variable is `0`.
+    /// [`SolverStepsError::Zero`] when the variable is `0`;
+    /// [`SolverStepsError::Malformed`] when it is not a whole number.
     pub fn from_env() -> Result<Self, SolverStepsError> {
-        Self::from_setting(ipe_env::var(BUDGET_ENV).ok().as_deref())
+        Self::from_setting(ipe_env::registry::SOLVER_BUDGET.var().ok().as_deref())
     }
 
-    /// The ceiling a raw setting names: unset is the default, `0` is refused.
-    ///
-    /// A malformed value falls back to the default.
+    /// The ceiling a raw setting names: unset is the default; `0` and a
+    /// value that is not a whole number are refused, never guessed.
     ///
     /// # Errors
-    /// [`SolverStepsError::Zero`] when the trimmed setting parses to `0`.
+    /// [`SolverStepsError::Zero`] when the trimmed setting parses to `0`;
+    /// [`SolverStepsError::Malformed`] when it parses to no whole number.
     pub fn from_setting(raw: Option<&str>) -> Result<Self, SolverStepsError> {
         match raw.map(|raw| raw.trim().parse::<u64>()) {
-            None | Some(Err(_)) => Ok(Self::DEFAULT),
+            None => Ok(Self::DEFAULT),
+            Some(Err(_)) => Err(SolverStepsError::Malformed),
             Some(Ok(steps)) => Self::new(steps).ok_or(SolverStepsError::Zero),
         }
     }

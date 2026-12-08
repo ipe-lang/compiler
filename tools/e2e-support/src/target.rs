@@ -32,7 +32,7 @@ use ipe_env::oracle_target::{self, SHARED_VAR};
 use crate::bin::{Tier, e2e_tier};
 
 /// The cargo variable naming the target directory; set only in this module.
-const TARGET_DIR_VAR: &str = "CARGO_TARGET_DIR";
+const TARGET_DIR_VAR: &str = ipe_env::registry::CARGO_TARGET_DIR.name();
 
 /// The directory under the shared root that holds the one isolated tree.
 const ISOLATED_DIR: &str = "isolated";
@@ -210,8 +210,8 @@ pub fn resolve(
 ///
 /// As [`resolve`].
 pub fn shared() -> Result<Option<SharedTarget>, TargetError> {
-    let shared_raw = ipe_env::var(SHARED_VAR).ok();
-    let ambient_raw = ipe_env::var(TARGET_DIR_VAR).ok();
+    let shared_raw = ipe_env::registry::ORACLE_SHARED_TARGET.var().ok();
+    let ambient_raw = ipe_env::registry::CARGO_TARGET_DIR.var().ok();
     resolve(e2e_tier(), shared_raw.as_deref(), ambient_raw.as_deref())
 }
 

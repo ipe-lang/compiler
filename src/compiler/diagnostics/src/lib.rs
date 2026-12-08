@@ -32,8 +32,8 @@ pub use diagnostic::{
     ModuleSpace, MountPrefixFault, NUMBER_TYPES, NameError, NonWebShape, OpenerText, Owed,
     ParseError, QuotedByte, ROUTABLE_METHOD_NAMES, Refutation, RoutePatternDefect,
     RustNameFoldKind, SQL_PARAM_TYPES, SandboxError, SealRejection, SortedNames, SpanRole,
-    StdlibReach, StoreEqAccessorDefect, StoreSelectProjectionDefect, Suggestion, TokenKind,
-    TripleStringDefect, TyDoc, TypeClass, TypeDeclDefect, TypeError, TypeSizeOrigin,
+    StdlibReach, StepBudget, StoreEqAccessorDefect, StoreSelectProjectionDefect, Suggestion,
+    TokenKind, TripleStringDefect, TyDoc, TypeClass, TypeDeclDefect, TypeError, TypeSizeOrigin,
     WidgetFileRefusal, WidgetPathEscape, WidgetUnreadable, WildcardDependence,
 };
 pub use render::{

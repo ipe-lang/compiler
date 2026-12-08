@@ -550,7 +550,7 @@ impl fmt::Display for SourceDefect {
             }
             Self::HostNotAllowlisted { host, allowed } => write!(
                 f,
-                "git host {host:?} is not on the allowlist ({}); set IPE_FFI_GIT_HOSTS to extend it",
+                "git host {host:?} is not on the allowlist ({})",
                 allowed.join(", ")
             ),
             Self::MultiplePins { present } => write!(

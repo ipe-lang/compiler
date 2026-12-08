@@ -150,11 +150,11 @@ impl ToolHome {
 /// # Errors
 /// [`RelativeToolHome`] when `var` is set, non-empty, and relative.
 pub fn tool_home(
-    var: &'static str,
+    var: ipe_env::registry::HostKey,
     home: Option<&HomeDir>,
     fallback: &'static str,
 ) -> Result<Option<ToolHome>, RelativeToolHome> {
-    tool_home_from(var, ipe_env::var_os(var), home, fallback)
+    tool_home_from(var.name(), var.var_os(), home, fallback)
 }
 
 /// Resolve a tool home from the raw variable value and the parsed home.

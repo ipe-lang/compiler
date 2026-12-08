@@ -1127,20 +1127,29 @@ fn claims_text() -> String {
     std::fs::read_to_string(crate_dir().join(CLAIMS_PATH)).expect("read .github/ci/test-claims.yml")
 }
 
-/// Every test target of this crate: the library and each `tests/*.rs`.
-#[allow(clippy::expect_used)] // an unreadable tests directory must fail the scan
+/// Every test target of this crate: the library and each target under `tests/`.
 fn test_targets() -> Vec<(TargetName, PathBuf)> {
-    let dir = crate_dir().join("tests");
     let mut targets = vec![(TargetName::Lib, crate_dir().join("src/mod.rs"))];
-    for entry in std::fs::read_dir(&dir).expect("read tests/") {
+    targets.extend(tests_dir_targets(&crate_dir().join("tests")));
+    targets.sort();
+    targets
+}
+
+/// Every test target Cargo discovers in the tests directory `dir`: each
+/// `dir/*.rs`, rooted at itself, and each `dir/*/main.rs`, named by its
+/// directory and rooted at that `main.rs`.
+#[allow(clippy::expect_used)] // an unreadable tests directory must fail the scan
+fn tests_dir_targets(dir: &Path) -> Vec<(TargetName, PathBuf)> {
+    let mut targets = Vec::new();
+    for entry in std::fs::read_dir(dir).expect("read tests/") {
         let path = entry.expect("read a tests/ entry").path();
-        assert!(
-            !plain_file(&path.join("main.rs")),
-            "{}: a `tests/*/main.rs` target is not scanned",
-            path.display()
-        );
         let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned());
-        if let (Some(stem), true) = (stem, path.extension().is_some_and(|e| e == "rs")) {
+        let main = path.join("main.rs");
+        if plain_file(&main) {
+            let name = path.file_name().map(|s| s.to_string_lossy().into_owned());
+            let name = name.expect("a tests/ entry has a file name");
+            targets.push((TargetName::Test(name), main));
+        } else if let (Some(stem), true) = (stem, path.extension().is_some_and(|e| e == "rs")) {
             assert!(
                 plain_file(&path),
                 "{}: a test root must be a regular file",
@@ -1311,6 +1320,23 @@ fn a_macro_that_can_expand_to_a_test_is_refused() {
 #[test]
 fn a_cfg_attr_adding_a_test_harness_is_refused() {
     assert_fixture_refused("cfg_attr_test.rs", "conditionally adds an attribute");
+}
+
+/// A `tests/<dir>/main.rs` harness is a target named by its directory, and a
+/// `#[wasm_bindgen_test]` in one of its modules is discovered: an unclaimed
+/// one goes red exactly as a `tests/*.rs` one would.
+#[test]
+fn a_directory_harness_is_a_scanned_target() {
+    let dir = crate_dir().join(FIXTURE_DIR).join("dir_harness_tree");
+    let targets = tests_dir_targets(&dir);
+    let root = dir.join("area").join("main.rs");
+    assert_eq!(
+        targets,
+        vec![(TargetName::Test("area".to_owned()), root.clone())]
+    );
+    let found = scan_target(&root, Mode::Discover, discovery_env(), &dir);
+    assert!(found.refusals.is_empty(), "refusals: {:#?}", found.refusals);
+    assert_eq!(found.wasm_tests, 1);
 }
 
 #[test]

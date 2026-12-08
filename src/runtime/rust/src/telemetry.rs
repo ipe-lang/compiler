@@ -348,7 +348,7 @@ impl Posture {
         if reading.ignored_dev_marker {
             static DEV_MARKER_NOTICE: std::sync::Once = std::sync::Once::new();
             DEV_MARKER_NOTICE.call_once(|| {
-                crate::system::emit_runtime_log("posture", RELEASE_IGNORES_DEV_MARKER);
+                crate::system::emit_runtime_log("posture", &dev_marker_notice());
             });
         }
         reading.posture
@@ -376,8 +376,8 @@ struct DeploymentReading {
 fn deployment_reading() -> &'static DeploymentReading {
     static READING: std::sync::OnceLock<DeploymentReading> = std::sync::OnceLock::new();
     READING.get_or_init(|| {
-        let env = crate::system::read_env_var("ENV");
-        let ipe_env = crate::system::read_env_var("IPE_ENV");
+        let env = crate::env_registry::observe::host_env_marker();
+        let ipe_env = crate::env_registry::observe::DEPLOYMENT_ENV.raw();
         let (env, ipe_env) = (RawEnv::from_read(&env), RawEnv::from_read(&ipe_env));
         DeploymentReading {
             posture: Posture::parse(env, ipe_env, BuildPosture::COMPILED),
@@ -392,8 +392,12 @@ pub fn fix_deployment_posture() {
 }
 
 /// The one-line notice a release binary logs when it reads a dev marker.
-const RELEASE_IGNORES_DEV_MARKER: &str =
-    "ENV/IPE_ENV dev marker ignored: a release build always runs in production";
+fn dev_marker_notice() -> String {
+    format!(
+        "ENV/{ipe_env} dev marker ignored: a release build always runs in production",
+        ipe_env = crate::env_registry::observe::DEPLOYMENT_ENV.name()
+    )
+}
 
 /// What the first non-empty of `ENV` / `IPE_ENV` names.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -710,13 +714,13 @@ pub(crate) fn dev_console_banner_with(base: &str, dev: Option<&DevSurface>) -> S
         return String::new();
     }
     if matches!(
-        crate::system::read_env_var("IPE_DEV_BANNER").as_deref(),
+        crate::env_registry::observe::DEV_BANNER.raw().as_deref(),
         Ok("off" | "0")
     ) {
         return String::new();
     }
     if matches!(
-        crate::system::read_env_var("IPE_CONSOLE_EMBED").as_deref(),
+        crate::env_registry::observe::CONSOLE_EMBED.raw().as_deref(),
         Ok("off" | "0" | "false")
     ) || ConsoleAuthMode::from_env() == ConsoleAuthMode::Off
     {
@@ -726,7 +730,8 @@ pub(crate) fn dev_console_banner_with(base: &str, dev: Option<&DevSurface>) -> S
     // the `&#128269;` entity (NOT a literal emoji). href honours
     // `IPE_CONSOLE_URL` (default `/_ipe/console`), attribute-escaped against a
     // hostile env value.
-    let url = crate::system::read_env_var("IPE_CONSOLE_URL")
+    let url = crate::env_registry::observe::CONSOLE_URL
+        .raw()
         .map(|v| v.trim().to_string())
         .ok()
         .filter(|v| !v.is_empty())
@@ -774,7 +779,7 @@ pub fn inject_dev_banner(body: &str, banner: &str) -> String {
 }
 
 /// The environment variable holding the `frame-ancestors` source list.
-pub const FRAME_ANCESTORS_ENV: &str = "IPE_WEB_FRAME_ANCESTORS";
+pub const FRAME_ANCESTORS_ENV: &str = crate::env_registry::web_tuning::WEB_FRAME_ANCESTORS.name();
 
 /// The `frame-ancestors` sources of an operator-configured embed allow-list.
 ///
@@ -889,7 +894,7 @@ pub fn frame_ancestors_config() -> Result<Option<&'static FrameAncestors>, Frame
     use std::sync::OnceLock;
     static FA: OnceLock<Result<Option<FrameAncestors>, FrameAncestorsRefusal>> = OnceLock::new();
     match FA.get_or_init(|| {
-        FrameAncestors::from_lookup(&crate::system::read_env_var(FRAME_ANCESTORS_ENV))
+        FrameAncestors::from_lookup(&crate::env_registry::web_tuning::WEB_FRAME_ANCESTORS.raw())
     }) {
         Ok(fa) => Ok(fa.as_ref()),
         Err(refusal) => Err(*refusal),
@@ -1868,7 +1873,7 @@ mod tests {
                 "no dev marker is selected by {env:?} {ipe_env:?}"
             );
         }
-        assert!(!RELEASE_IGNORES_DEV_MARKER.contains('\n'));
+        assert!(!dev_marker_notice().contains('\n'));
     }
 
     #[test]

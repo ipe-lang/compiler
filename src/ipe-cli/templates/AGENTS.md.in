@@ -223,7 +223,7 @@ errorText err =
 | Secrets | typed; never `Debug` or log them |
 | Concurrency | `Ipe.Tea.Web.Cmd.batch` / `Task.parallel`; pub/sub via `Ipe.Tea.Web.Cmd.publish` + `Ipe.Tea.Web.Sub.subscribeTopic` |
 
-Production gate: set `IPE_ENV=production`; `IPE_AUTH_TOKEN_SECRET` >= 32 bytes; `IPE_ADMIN_TOKEN` set; session store not `memory` with more than one replica.
+Production gate: set `IPE_ENV=production`; the secret passed to `Auth.signToken` / `Auth.verifyToken` >= 32 bytes, from your secret manager; `IPE_ADMIN_TOKEN` set; session store not `memory` with more than one replica.
 
 ## 9. Commands
 

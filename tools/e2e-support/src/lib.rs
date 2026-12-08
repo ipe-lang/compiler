@@ -65,8 +65,9 @@ const DEFAULT_EMITTED_BUILD_IDLE_SECS: u64 = 180;
 /// A non-empty, parseable positive value wins; anything else (absent, empty,
 /// non-numeric, zero) uses the default — an unreadable override must never
 /// silently disable the guard.
-fn duration_env_or(var: &str, default_secs: u64) -> Duration {
-    let secs = ipe_env::var(var)
+fn duration_env_or(var: ipe_env::registry::EnvKey, default_secs: u64) -> Duration {
+    let secs = var
+        .var()
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())
         .filter(|&s| s > 0)
@@ -77,14 +78,17 @@ fn duration_env_or(var: &str, default_secs: u64) -> Duration {
 /// Resolve the emitted-build absolute backstop from the environment.
 fn emitted_build_timeout() -> Duration {
     duration_env_or(
-        "IPE_E2E_BUILD_TIMEOUT_SECS",
+        ipe_env::registry::E2E_BUILD_TIMEOUT_SECS,
         DEFAULT_EMITTED_BUILD_TIMEOUT_SECS,
     )
 }
 
 /// Resolve the emitted-build inactivity window from the environment.
 fn emitted_build_idle() -> Duration {
-    duration_env_or("IPE_E2E_BUILD_IDLE_SECS", DEFAULT_EMITTED_BUILD_IDLE_SECS)
+    duration_env_or(
+        ipe_env::registry::E2E_BUILD_IDLE_SECS,
+        DEFAULT_EMITTED_BUILD_IDLE_SECS,
+    )
 }
 
 /// Captured stdout + exit code from running a built program.
@@ -603,13 +607,15 @@ fn run_bounded_build(
             "{golden_name}: emitted `cargo build` produced no output for {window:?} \
              and was killed (inactivity watchdog: a wedged build, not a slow one — a \
              progressing build resets the window on every compile message; \
-             raise IPE_E2E_BUILD_IDLE_SECS if a single unit legitimately compiles \
-             longer in silence)"
+             raise {idle_var} if a single unit legitimately compiles \
+             longer in silence)",
+            idle_var = ipe_env::registry::E2E_BUILD_IDLE_SECS.name()
         ),
         BoundedRunError::Wall(ceiling) => format!(
             "{golden_name}: emitted `cargo build` exceeded the {ceiling:?} absolute \
              ceiling and was killed (liveness backstop; raise \
-             IPE_E2E_BUILD_TIMEOUT_SECS)"
+             {timeout_var})",
+            timeout_var = ipe_env::registry::E2E_BUILD_TIMEOUT_SECS.name()
         ),
         other @ (BoundedRunError::Drain(_) | BoundedRunError::OutputCap { .. }) => {
             format!("{golden_name}: emitted `cargo build` {other}")

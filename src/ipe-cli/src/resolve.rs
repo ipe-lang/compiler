@@ -34,7 +34,7 @@ use crate::remote_ingest::{
 /// The environment variable overriding the index checkout root; tests point it
 /// at a fixture index. Absent, the standard location ([`default_index_root`]) is
 /// used.
-const INDEX_DIR_ENV: &str = "IPE_INDEX_DIR";
+const INDEX_DIR_ENV: &str = ipe_env::registry::INDEX_DIR.name();
 
 /// Resolve an index dependency and record it: fetch the source at the pinned
 /// revision, verify its content hash, then write the lockfile and manifest.
@@ -222,7 +222,7 @@ pub fn default_index_root() -> Result<PathBuf, CliError> {
 /// - [`CliError::CacheHomeUnknown`] when `IPE_INDEX_DIR` is unset and no per-user
 ///   cache base can be resolved.
 pub fn index_root() -> Result<PathBuf, CliError> {
-    index_root_from(ipe_env::var_os(INDEX_DIR_ENV))
+    index_root_from(ipe_env::registry::INDEX_DIR.var_os())
 }
 
 /// Resolve the index root from the raw `IPE_INDEX_DIR` value.

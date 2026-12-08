@@ -664,6 +664,41 @@ fn task_main_vendored_builds() {
     );
 }
 
+/// A program reaching `Ipe.Regex` and `Ipe.Compression`.
+const REGEX_COMPRESSION: &str = "module Main exposing (main)\n\
+    import Ipe.Io as Io\n\
+    import Ipe.Task as Task\n\
+    import Ipe.Bytes as Bytes\n\
+    import Ipe.Regex as Regex\n\
+    import Ipe.Compression as Compression\n\
+    verdict : String\n\
+    verdict = case Regex.compile \"a+\" of\n\
+    \x20   Ok re -> if Regex.match re \"baa\" then \"MATCH\" else \"NOMATCH\"\n\
+    \x20   Err _ -> \"ERR\"\n\
+    main : Task Error ()\n\
+    main =\n\
+    \x20   Compression.gzip (Bytes.fromString verdict)\n\
+    \x20       |> Task.andThen Compression.gunzip\n\
+    \x20       |> Task.andThen (\\_ -> Io.println verdict)\n";
+
+/// Under the vendored emit model a `Regex` + `Compression` program must
+/// cargo-build without a warning.
+///
+/// The vendored `env_registry` reads `cfg!(feature = "regex")` and
+/// `cfg!(feature = "compression")` to decide whether the startup check judges
+/// each subsystem's variables; the vendored manifest declares both inert and
+/// promotes them with their modules, so the gates are known names and on.
+#[test]
+fn regex_compression_vendored_builds() {
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        return;
+    }
+    emit_and_build_vendored("regex_compression_vendored", REGEX_COMPRESSION).expect(
+        "a Regex + Compression program must cargo-build warning-free under the \
+         vendored emit model (both features declared and promoted)",
+    );
+}
+
 /// The runtime source tree the SEAL tests above vendor and build must resolve
 /// to the ACTUAL runtime module tree — not merely to some directory.
 /// `e2e_support::require_runtime` returns the module-tree root (the crate's `src/`), which

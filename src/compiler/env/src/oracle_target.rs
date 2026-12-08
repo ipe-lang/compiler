@@ -10,7 +10,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 /// The variable CI sets to the warm shared target every E2E build links from.
-pub const SHARED_VAR: &str = "IPE_ORACLE_SHARED_TARGET";
+pub const SHARED_VAR: &str = crate::registry::ORACLE_SHARED_TARGET.name();
 
 /// An absolute directory a build may share its dependency tree through.
 ///
@@ -73,7 +73,7 @@ pub fn parse(raw: &str) -> Result<SharedTarget, ParseError> {
 /// [`ParseError::NotAbsolute`] when it is set to a blank-but-not-empty or a
 /// relative value.
 pub fn from_env() -> Result<Option<SharedTarget>, ParseError> {
-    match crate::var(SHARED_VAR) {
+    match crate::registry::ORACLE_SHARED_TARGET.var() {
         Ok(raw) if !raw.is_empty() => parse(&raw).map(Some),
         _ => Ok(None),
     }

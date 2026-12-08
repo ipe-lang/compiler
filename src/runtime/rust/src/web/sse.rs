@@ -8,12 +8,8 @@ pub type SseTx = mpsc::Sender<SsePatch>;
 pub type SseRx = mpsc::Receiver<SsePatch>;
 
 /// Per-stream buffer depth: `IPE_WEB_SSE_BUFFER`, default 16.
-const BUFFER_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    "IPE_WEB_SSE_BUFFER",
-    16,
-    crate::system::ZeroCeiling::Refused,
-    "decimal patch count",
-);
+const BUFFER_CEILING: crate::system::EnvCeiling =
+    crate::env_registry::web_tuning::WEB_SSE_BUFFER.ceiling();
 
 /// The largest buffer depth applied; a larger setting is narrowed to it.
 const BUFFER_MAX: usize = 1024;

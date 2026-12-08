@@ -1574,7 +1574,7 @@ pub fn server_with_cookie(c: ServerCookie, mut r: ServerResponse) -> ServerRespo
 /// The same variable sets `Ipe.Web`'s `/_ipe/event` ceiling
 /// (`web::WEB_MAX_BODY_CEILING`), whose default differs.
 pub const MAX_BODY_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    "IPE_WEB_MAX_BODY_BYTES",
+    crate::env_registry::web_tuning::WEB_MAX_BODY_BYTES.name(),
     32 * 1024 * 1024,
     crate::system::ZeroCeiling::Refused,
     "decimal byte count",
@@ -3939,14 +3939,15 @@ pub(crate) fn exposure_warning(host: crate::app_config::ListenHost) -> Option<[S
     } else {
         ip.to_string()
     };
+    let http_bind = crate::env_registry::limits::HTTP_BIND.name();
     let (cause, keep_local) = match by {
         ExposedBy::EnvVar => (
-            format!("IPE_HTTP_BIND={ip}"),
-            "unset IPE_HTTP_BIND (the default is 127.0.0.1)",
+            format!("{http_bind}={ip}"),
+            format!("unset {http_bind} (the default is 127.0.0.1)"),
         ),
         ExposedBy::Setting => (
             "the app sets Host.bind Host.allInterfaces".to_owned(),
-            "set Host.bind Host.loopback, or IPE_HTTP_BIND=127.0.0.1",
+            format!("set Host.bind Host.loopback, or {http_bind}=127.0.0.1"),
         ),
     };
     Some([
@@ -4262,32 +4263,19 @@ enum WsOut {
 /// server buffer unboundedly (OOM) — the channel is bounded and a full queue drops
 /// the message (the send kernel returns Err), giving real backpressure. Override
 /// via `IPE_WS_SEND_BUFFER`; default 256 frames.
-const WS_SEND_BUFFER_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    "IPE_WS_SEND_BUFFER",
-    256,
-    crate::system::ZeroCeiling::Refused,
-    "decimal frame count",
-)
-.at_most(tokio::sync::Semaphore::MAX_PERMITS as u64);
+const WS_SEND_BUFFER_CEILING: crate::system::EnvCeiling =
+    crate::env_registry::limits::WS_SEND_BUFFER.ceiling();
 
 /// Live-peer ceiling. Each accepted upgrade pins a registry slot, an mpsc
 /// channel, and a heartbeat task; without a ceiling a peer can open connections
 /// until FD/memory exhaustion. Override via `IPE_WS_MAX_CONNECTIONS`; default
 /// 1024, mirroring `http_stream`'s `CLIENT_STREAMS_MAX`.
-const WS_MAX_CONNECTIONS_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    "IPE_WS_MAX_CONNECTIONS",
-    1024,
-    crate::system::ZeroCeiling::Refused,
-    "decimal connection count",
-);
+const WS_MAX_CONNECTIONS_CEILING: crate::system::EnvCeiling =
+    crate::env_registry::limits::WS_MAX_CONNECTIONS.ceiling();
 
 /// Heartbeat interval for WebSocket Ping frames: `IPE_WS_HEARTBEAT` seconds, default 30.
-const WS_HEARTBEAT_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    "IPE_WS_HEARTBEAT",
-    30,
-    crate::system::ZeroCeiling::Refused,
-    "decimal second count",
-);
+const WS_HEARTBEAT_CEILING: crate::system::EnvCeiling =
+    crate::env_registry::limits::WS_HEARTBEAT.ceiling();
 
 /// The ceilings one WebSocket peer runs under, resolved at its upgrade.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

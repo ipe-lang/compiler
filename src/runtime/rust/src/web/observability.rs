@@ -50,14 +50,26 @@ pub async fn readyz() -> impl IntoResponse {
 }
 
 /// `GET /_ipe/buildinfo` — build provenance. Values come from compile-time env
-/// (`IPE_BUILD_COMMIT` / `IPE_BUILD_AT` / `IPE_VERSION`), defaulting to `dev`.
+/// (`IPE_BUILD_COMMIT` / `IPE_BUILD_AT` / `IPE_VERSION`), each defaulting to
+/// the value its registry entry documents.
 pub async fn buildinfo() -> impl IntoResponse {
-    let commit = option_env!("IPE_BUILD_COMMIT").unwrap_or("dev");
-    let built_at = option_env!("IPE_BUILD_AT").unwrap_or("unknown");
-    let version = option_env!("IPE_VERSION").unwrap_or("dev");
-    let body =
-        format!(r#"{{"commit":"{commit}","builtAt":"{built_at}","ipeVersion":"{version}"}}"#);
-    (StatusCode::OK, [JSON], body)
+    use crate::env_registry::observe::{BUILD_AT, BUILD_COMMIT, VERSION};
+    (
+        StatusCode::OK,
+        [JSON],
+        buildinfo_body(BUILD_COMMIT.text(), BUILD_AT.text(), VERSION.text()),
+    )
+}
+
+/// The `/_ipe/buildinfo` document: each build value a JSON string, escaped,
+/// whatever the build environment baked in.
+fn buildinfo_body(commit: &str, built_at: &str, version: &str) -> String {
+    serde_json::json!({
+        "commit": commit,
+        "builtAt": built_at,
+        "ipeVersion": version,
+    })
+    .to_string()
 }
 
 /// `GET /_ipe/metrics` — full Prometheus 0.0.4 text exposition.
@@ -266,6 +278,46 @@ mod tests {
         let b = body_string(r).await;
         assert!(b.contains("\"commit\""), "{b}");
         assert!(b.contains("\"ipeVersion\""), "{b}");
+    }
+
+    // A baked value is whatever the build environment held; a quote or a
+    // backslash in it stays inside its JSON string.
+    #[test]
+    fn buildinfo_escapes_every_baked_value() {
+        let body = buildinfo_body("c\"0", "at\\", "v1\",\"admin\":true,\"x\":\"");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "commit": "c\"0",
+                "builtAt": "at\\",
+                "ipeVersion": "v1\",\"admin\":true,\"x\":\"",
+            }),
+            "{body}"
+        );
+    }
+
+    // Every build value the endpoint serves is the baked value or, when the
+    // build baked none, the default the variable reference documents for it.
+    #[tokio::test]
+    async fn buildinfo_serves_each_documented_default() {
+        use crate::env_registry::observe::{BUILD_AT, BUILD_COMMIT, VERSION};
+        let body = body_string(buildinfo().await.into_response()).await;
+        let parsed: serde_json::Value =
+            serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+        let documented = |baked: Option<&str>, key: crate::env_registry::BakedKey| {
+            baked.map_or_else(|| key.entry().default().to_string(), str::to_string)
+        };
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "commit": documented(option_env!("IPE_BUILD_COMMIT"), BUILD_COMMIT),
+                "builtAt": documented(option_env!("IPE_BUILD_AT"), BUILD_AT),
+                "ipeVersion": documented(option_env!("IPE_VERSION"), VERSION),
+            }),
+            "{body}"
+        );
     }
 
     #[tokio::test]

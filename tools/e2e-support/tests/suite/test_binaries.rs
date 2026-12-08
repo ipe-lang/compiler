@@ -160,7 +160,7 @@ const SYNTHETIC_PATHS: &[(&str, &str)] = &[
 /// a target into a harness lowers it and adding one cannot raise it unseen.
 const UNCONSOLIDATED_CEILINGS: &[(&str, usize)] = &[
     ("ipe", 141),
-    ("ipe-runtime-rust", 44),
+    ("ipe-runtime-rust", 42),
     ("ipe_backend_rust", 35),
     ("ipe_bindgen", 1),
     ("ipe_canon", 8),
@@ -422,6 +422,7 @@ pub const TEST_BINARIES: &[(&str, &str, Reason)] = &[
         "entropy_site_inventory",
         Reason::Unconsolidated,
     ),
+    ("ipe-runtime-rust", "env_scans", Reason::AreaHarness),
     (
         "ipe-runtime-rust",
         "error_bridge_scan",
@@ -488,11 +489,6 @@ pub const TEST_BINARIES: &[(&str, &str, Reason)] = &[
         Reason::Unconsolidated,
     ),
     ("ipe-runtime-rust", "money_parity", Reason::Unconsolidated),
-    (
-        "ipe-runtime-rust",
-        "no_color_env_reader_scan",
-        Reason::Unconsolidated,
-    ),
     (
         "ipe-runtime-rust",
         "no_panicking_print_macro",
@@ -583,11 +579,6 @@ pub const TEST_BINARIES: &[(&str, &str, Reason)] = &[
         "ipe-runtime-rust",
         "wasm_websocket_bridge",
         Reason::ForeignTarget,
-    ),
-    (
-        "ipe-runtime-rust",
-        "web_base_env_scan",
-        Reason::Unconsolidated,
     ),
     ("ipe-runtime-rust", "worker_scan", Reason::Unconsolidated),
     ("ipe-wasm", "nesting_ceiling", Reason::ForeignTarget),

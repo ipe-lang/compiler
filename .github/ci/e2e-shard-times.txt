@@ -26,6 +26,7 @@ ipe-runtime-rust::core_soundness 1
 ipe-runtime-rust::debug_behavior 1
 ipe-runtime-rust::dict_determinism 1
 ipe-runtime-rust::entropy_site_inventory 7
+ipe-runtime-rust::env_scans 3
 ipe-runtime-rust::error_bridge_scan 4
 ipe-runtime-rust::event_answer_single_table 1
 ipe-runtime-rust::fetch_error_text_scan 1
@@ -39,7 +40,6 @@ ipe-runtime-rust::lib_reexport_units 1
 ipe-runtime-rust::like_prefix_single_renderer 3
 ipe-runtime-rust::limit_message_kind 2
 ipe-runtime-rust::listen_site_inventory 2
-ipe-runtime-rust::no_color_env_reader_scan 1
 ipe-runtime-rust::no_panicking_print_macro 2
 ipe-runtime-rust::no_ungated_dial 2
 ipe-runtime-rust::parent_death_spawner 1
@@ -59,7 +59,6 @@ ipe-runtime-rust::sync_bound_registry 1
 ipe-runtime-rust::unwind_boundary_scan 4
 ipe-runtime-rust::wasm_cell_scan 2
 ipe-runtime-rust::wasm_floor_scope 1
-ipe-runtime-rust::web_base_env_scan 2
 ipe-runtime-rust::worker_scan 1
 ipe-test-temp 1
 ipe-wasm 1

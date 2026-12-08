@@ -1,14 +1,16 @@
-//! The env-var surface: one reconciled enumeration of every `IPE_*` variable the
-//! runtime reads, paired with a scan of the source tree for the read sites.
+//! The env-var surface: one reconciled enumeration of every documented `IPE_*`
+//! variable, paired with a scan of the source tree for the read sites.
 //!
-//! The `IPE_*` env vars drift the same way a stdlib symbol does: a variable read
-//! in code but absent from the [`ipe_docs::env_vars`] registry is an orphan read,
-//! and a registry entry no code reads is a dead entry. This surface fuses the
-//! registry with a one-time source scan so both drifts are named at their
-//! coordinate by the coverage columns.
+//! The `IPE_*` env vars drift the same way a stdlib symbol does: a variable
+//! named in code but declared by neither registry (the runtime's
+//! `env_registry`, the toolchain's `ipe_env::registry`) is an orphan read, and
+//! a declaration no code reads through its key is a dead entry. This surface
+//! fuses the declarations with a one-time source scan so both drifts are named
+//! at their coordinate by the coverage columns.
 //!
-//! An [`EnvItem`] is either a [`ipe_docs::env_vars::EnvVar`] registry entry or an
-//! orphan read literal found in the source with no registry (or exclusion) home.
+//! An [`EnvItem`] is either a documented [`ipe_docs::env_vars::EnvVar`] row or
+//! an orphan read literal found in the source with no declaration (or
+//! exclusion) home.
 //! The registered column judges orphan reads; the remaining columns apply only to
 //! registry entries (an orphan has no registry facets to judge).
 
@@ -16,7 +18,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ipe_docs::env_vars::{ENV_VARS, EXCLUDED_NAMES, EnvVar};
+use ipe_docs::env_vars::{ENV_VARS, EXCLUDED_NAMES, EnvVar, declared_names};
 
 use crate::coverage::contract::Surface;
 use crate::coverage::error::CoverageError;
@@ -29,7 +31,7 @@ use crate::coverage::source_tree::{TreeRefusal, for_each_source};
 /// treat an orphan as not applicable (it has no registry row to judge).
 #[derive(Clone, Debug)]
 pub enum EnvItem {
-    /// A variable declared in the [`ENV_VARS`] registry.
+    /// A documented variable, a row of [`ENV_VARS`].
     Registered(&'static EnvVar),
     /// An `IPE_*` literal read in the source with no registry or exclusion home.
     OrphanRead(String),
@@ -40,7 +42,7 @@ impl EnvItem {
     #[must_use]
     pub const fn name(&self) -> &str {
         match self {
-            Self::Registered(v) => v.name,
+            Self::Registered(v) => v.name(),
             Self::OrphanRead(name) => name.as_str(),
         }
     }
@@ -72,21 +74,22 @@ impl Surface for EnvVarSurface {
 /// # Errors
 /// [`CoverageError::EnvScan`] when `scan` could not read the tree whole.
 fn items_from(scan: &SourceReads) -> Result<Vec<EnvItem>, CoverageError> {
-    let registered: BTreeSet<&'static str> = ENV_VARS.iter().map(|v| v.name).collect();
-    let excluded: BTreeSet<&'static str> = EXCLUDED_NAMES.iter().copied().collect();
+    let homed: BTreeSet<&'static str> = declared_names()
+        .chain(EXCLUDED_NAMES.iter().copied())
+        .collect();
 
     let mut items: Vec<EnvItem> = ENV_VARS.iter().map(EnvItem::Registered).collect();
 
-    // Orphan reads: a variable a Rust `read_env_var`/`env::var` call reads
-    // that neither the registry nor the exclusion list homes. Scoped to Rust
-    // read *calls* (not every `IPE_*` mention) so a doc string, a template
-    // placeholder, or a build-script variable is not a false orphan. A tree
+    // Orphan reads: an `"IPE_…"` production Rust literal that no registry
+    // declares and the non-variable list does not home. Scoped to string
+    // literals (not every `IPE_*` mention) so a doc comment or a shell
+    // script-local is not a false orphan. A tree
     // that cannot be read whole must refuse the whole surface — silently
     // reporting zero orphans here would be a false "no orphan reads" pass
     // over a scan that never actually ran.
     let reads = scan.env_reads().map_err(CoverageError::EnvScan)?;
     for name in reads {
-        if !registered.contains(name.as_str()) && !excluded.contains(name.as_str()) {
+        if !homed.contains(name.as_str()) {
             items.push(EnvItem::OrphanRead(name.clone()));
         }
     }
@@ -111,18 +114,26 @@ const fn kind_rank(item: &EnvItem) -> u8 {
 
 /// The result of scanning the source tree for `IPE_*` variable use.
 ///
-/// Two name sets, because "read" means different things to two columns:
+/// Every Rust set is drawn from production code only: a test file, a test
+/// module and a test function are the harness, whose probe names are fixtures,
+/// never variables the codebase reads (the same scope `env_read_scan` judges).
+///
+/// Three name sets, because "read" means different things to three checks:
 ///
 /// - `rust_literals` — every `"IPE_…"` string literal in a Rust file that is not a
-///   registry-authoring file. A name is read via its literal whether the call is
-///   direct (`read_env_var("IPE_…")`) or bound to a `const NAME = "IPE_…"` the
-///   runtime then reads, so the literal is the read's fingerprint. A literal with
-///   no registry home is a genuine orphan read (the registry-drift-gate scope).
-/// - `all_reads` — `rust_literals` plus every shell reference (`$IPE_…`,
-///   `${IPE_…}`, or an `IPE_…=` assignment). A registry entry a build or sweep
-///   script consumes is read by the tree even when no Rust reads it, so
-///   read-in-code checks against this wider set. Shell references do NOT widen the
-///   orphan scope: a script-local build variable is not an operator env var.
+///   registry-authoring file. Outside a registry a declared variable is spelled
+///   by its key, so a literal with no declaration home is a genuine orphan read.
+/// - `all_reads` — every declared name whose registry key a Rust file outside
+///   the registries names (its item path, or the bare key in a file that
+///   imports from a registry) or a registry function's body names, plus
+///   `rust_literals` and every shell reference (`$IPE_…`, `${IPE_…}`, or an
+///   `IPE_…=` assignment) under the trees or in a workspace-root script. A
+///   declaration a build or sweep script consumes is read by the tree even when no Rust reads it, so
+///   read-in-code checks against this wider set. Shell references do NOT widen
+///   the orphan scope: a script-local build variable is not an operator env var.
+/// - `mentions` — every `IPE_*` token in a Rust file outside the authoring
+///   files, in any position, so an exclusion naming an emitted symbol (no
+///   literal of its own) is still seen in use.
 ///
 /// Plus whether any Rust file hand-rolls a truthy `matches!` table. Scanned once
 /// and cloned into each column so the tree is walked a single time per run. A
@@ -136,27 +147,49 @@ pub struct SourceReads {
 struct SourceReadsInner {
     rust_literals: BTreeSet<String>,
     all_reads: BTreeSet<String>,
+    mentions: BTreeSet<String>,
     hand_rolled_truthy: bool,
 }
 
 impl SourceReads {
-    /// Scan the `src/` and `tools/` trees for `IPE_*` variable use.
+    /// Scan the `src/` and `tools/` trees, and the scripts at the workspace
+    /// root (the installers), for `IPE_*` variable use.
     #[must_use]
     pub fn scan() -> Self {
-        Self::scan_roots(&[workspace_path("src"), workspace_path("tools")])
+        Self::scan_in(
+            &[workspace_path("src"), workspace_path("tools")],
+            &workspace_path(""),
+        )
     }
 
     /// Scan every `.rs`, `.sh`, and `.bash` file under `roots`, or refuse the scan.
+    #[cfg(test)]
     fn scan_roots(roots: &[PathBuf]) -> Self {
+        Self::scan_in(roots, Path::new(""))
+    }
+
+    /// Scan every `.rs`, `.sh`, and `.bash` file under `roots` and every shell
+    /// script directly in `scripts_dir` (none when it is empty), or refuse the
+    /// scan.
+    fn scan_in(roots: &[PathBuf], scripts_dir: &Path) -> Self {
         let mut acc = ScanAcc::default();
         let scanned = roots
             .iter()
             .try_for_each(|root| scan_tree(root, &mut acc))
+            .and_then(|()| scan_top_level_scripts(scripts_dir, &mut acc))
             .map(|()| {
+                acc.resolve_registry_aliases();
                 acc.all_reads.extend(acc.rust_literals.iter().cloned());
+                acc.all_reads.extend(
+                    acc.key_names
+                        .iter()
+                        .filter(|(key, _)| acc.key_uses.contains(key))
+                        .map(|(_, name)| name.clone()),
+                );
                 Arc::new(SourceReadsInner {
                     rust_literals: acc.rust_literals,
                     all_reads: acc.all_reads,
+                    mentions: acc.mentions,
                     hand_rolled_truthy: acc.hand_rolled_truthy,
                 })
             })
@@ -192,6 +225,18 @@ impl SourceReads {
         }
     }
 
+    /// Every `IPE_*` token named in a Rust file outside the authoring files.
+    ///
+    /// # Errors
+    ///
+    /// The [`TreeRefusal`] that kept the scan from reading every source file.
+    pub fn mentions(&self) -> Result<&BTreeSet<String>, Arc<TreeRefusal>> {
+        match &self.inner {
+            Ok(inner) => Ok(&inner.mentions),
+            Err(refusal) => Err(Arc::clone(refusal)),
+        }
+    }
+
     /// Whether any read site hand-rolls a `matches!(v, "1" | "true" | …)` truthy
     /// table rather than routing through a single canonical parser.
     ///
@@ -211,7 +256,66 @@ impl SourceReads {
 struct ScanAcc {
     rust_literals: BTreeSet<String>,
     all_reads: BTreeSet<String>,
+    mentions: BTreeSet<String>,
+    /// Each registry key's item name with the variable it declares.
+    key_names: Vec<(String, String)>,
+    /// Item names a Rust file uses as a registry key: outside the registries,
+    /// or inside a registry's own function body.
+    key_uses: BTreeSet<String>,
+    /// Each registry `const`/`static` item with the words its initializer
+    /// names.
+    registry_consts: Vec<(String, BTreeSet<String>)>,
     hand_rolled_truthy: bool,
+}
+
+impl ScanAcc {
+    /// Pair each registry item that spells no variable but is built from
+    /// exactly one key with that key's variable: a key defined through
+    /// another (a ceiling built by a registry function) declares the same
+    /// variable.
+    fn resolve_registry_aliases(&mut self) {
+        let aliases: Vec<(String, String)> = self
+            .registry_consts
+            .iter()
+            .filter(|(item, _)| !self.key_names.iter().any(|(key, _)| key == item))
+            .filter_map(|(item, words)| {
+                let mut named = self.key_names.iter().filter(|(key, _)| words.contains(key));
+                match (named.next(), named.next()) {
+                    (Some((_, name)), None) => Some((item.clone(), name.clone())),
+                    _ => None,
+                }
+            })
+            .collect();
+        self.key_names.extend(aliases);
+    }
+}
+
+/// Fold every `.sh`/`.bash` script directly in `dir` (not below it) into the
+/// accumulator; an empty `dir` names no scripts.
+///
+/// # Errors
+///
+/// A [`TreeRefusal`] when `dir` cannot be listed or a script cannot be read.
+fn scan_top_level_scripts(dir: &Path, acc: &mut ScanAcc) -> Result<(), TreeRefusal> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let refusal = |file: &Path| {
+        let file = file.to_path_buf();
+        move |error| TreeRefusal::Read { file, error }
+    };
+    for entry in std::fs::read_dir(dir).map_err(refusal(dir))? {
+        let path = entry.map_err(refusal(dir))?.path();
+        let is_script = matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("sh" | "bash")
+        );
+        if is_script && path.is_file() {
+            let src = std::fs::read_to_string(&path).map_err(refusal(&path))?;
+            acc.all_reads.extend(extract_ipe_shell_refs(&src));
+        }
+    }
+    Ok(())
 }
 
 /// Resolve a workspace-root-relative path from this crate's manifest directory.
@@ -221,13 +325,23 @@ fn workspace_path(rel: &str) -> PathBuf {
         .join(rel)
 }
 
-/// Files whose `IPE_*` literals declare or index the registry (or are this
+/// The registry sources: each declares variables as keys, the one place a
+/// variable's name is spelled.
+fn is_registry_source(path: &Path) -> bool {
+    let s = path.to_string_lossy().replace('\\', "/");
+    s.contains("runtime/rust/src/env_registry/")
+        || s.contains("runtime/rust/src/env_grammar.rs")
+        || s.contains("compiler/env/src/registry.rs")
+}
+
+/// Files whose `IPE_*` literals declare or index the registries (or are this
 /// surface's own test fixtures), not reads of a variable. Counting a declaration
-/// would make every registered name trivially "read", hiding a dead entry;
+/// would make every declared name trivially "read", hiding a dead entry;
 /// counting a fixture would make a probe name a false orphan.
 fn is_registry_authoring_file(path: &Path) -> bool {
     let s = path.to_string_lossy().replace('\\', "/");
-    s.contains("ipe-docs/src/env_vars.rs")
+    is_registry_source(path)
+        || s.contains("ipe-docs/src/env_vars.rs")
         || s.contains("ipe-docs/src/bin/gen_env_docs.rs")
         || s.contains("ipe-docs/src/lib.rs")
         || s.contains("ipe-cli/src/coverage/")
@@ -244,12 +358,29 @@ fn scan_tree(root: &Path, acc: &mut ScanAcc) -> Result<(), TreeRefusal> {
         let ext = path.extension().and_then(|e| e.to_str());
         match ext {
             Some("rs") => {
-                if is_registry_authoring_file(path) {
+                if is_registry_source(path) {
+                    acc.key_names.extend(registry_key_names(src));
+                    let uses = registry_item_uses(src);
+                    acc.key_uses.extend(uses.fn_words);
+                    acc.registry_consts.extend(uses.const_words);
+                }
+                let is_test_file = path
+                    .strip_prefix(root)
+                    .is_ok_and(|rel| panic_scan::is_verified_test_path(root, rel));
+                if is_registry_authoring_file(path) || is_test_file {
                     return;
                 }
+                let production = production_text(src);
+                let src = production.as_str();
                 for name in extract_ipe_literals(src) {
                     acc.rust_literals.insert(name);
                 }
+                acc.key_uses.extend(registry_key_uses(src));
+                acc.mentions.extend(
+                    identifiers(src)
+                        .filter(|word| is_valid_ipe_name(word.text))
+                        .map(|word| word.text.to_owned()),
+                );
                 if src.contains("matches!(v, \"1\" | \"true\"") {
                     acc.hand_rolled_truthy = true;
                 }
@@ -262,6 +393,185 @@ fn scan_tree(root: &Path, acc: &mut ScanAcc) -> Result<(), TreeRefusal> {
             _ => {}
         }
     })
+}
+
+/// `src` with every test-only item's lines blanked, so line structure stays.
+/// A file that does not parse is kept whole: judged as production, it can only
+/// widen what the scan sees, never hide a read.
+fn production_text(src: &str) -> String {
+    let Ok(test_lines) = panic_scan::test_only_item_lines(src) else {
+        return src.to_owned();
+    };
+    let mut out = String::with_capacity(src.len());
+    for (index, line) in src.lines().enumerate() {
+        let number = index + 1;
+        if !test_lines.iter().any(|span| span.contains(&number)) {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// An identifier-shaped word of a source: `[A-Za-z0-9_]+`, not starting with
+/// a digit.
+struct Word<'a> {
+    /// The byte offset of its first character.
+    at: usize,
+    /// Whether `::` precedes it, making it a path segment.
+    qualified: bool,
+    text: &'a str,
+}
+
+/// Every identifier-shaped word of `src`, in source order.
+fn identifiers(src: &str) -> impl Iterator<Item = Word<'_>> {
+    let mut start = None;
+    let mut words = Vec::new();
+    for (at, c) in src.char_indices().chain(std::iter::once((src.len(), ' '))) {
+        let is_name = c.is_ascii_alphanumeric() || c == '_';
+        match (start, is_name) {
+            (None, true) => start = Some(at),
+            (Some(from), false) => {
+                start = None;
+                if let Some(text) = src.get(from..at)
+                    && text.chars().next().is_some_and(|c| !c.is_ascii_digit())
+                {
+                    let qualified = src.get(..from).is_some_and(|head| head.ends_with("::"));
+                    words.push(Word {
+                        at: from,
+                        qualified,
+                        text,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    words.into_iter()
+}
+
+/// The keys a registry source declares: each `const`/`static` item or `fn`
+/// name paired with the first `"IPE_…"` literal that follows it before the
+/// next such item.
+fn registry_key_names(src: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut current: Option<String> = None;
+    let mut words = identifiers(src).peekable();
+    let mut literals = extract_ipe_literal_spans(src).into_iter().peekable();
+    while let Some(word) = words.next() {
+        while let Some((_, name)) = literals.next_if(|(quote, _)| *quote < word.at) {
+            if let Some(key) = current.take() {
+                out.push((key, name));
+            }
+        }
+        if matches!(word.text, "const" | "static" | "fn")
+            && let Some(next) = words.peek()
+            && next.text != "fn"
+        {
+            current = Some(next.text.to_owned());
+        }
+    }
+    if let (Some(key), Some((_, name))) = (current, literals.next()) {
+        out.push((key, name));
+    }
+    out
+}
+
+/// What a registry source's own items name, comments and entries rows
+/// (`KEY.entry()`) aside.
+#[derive(Debug, Default)]
+struct RegistryItemUses {
+    /// Every word a production `fn` body names, its own name aside: a key a
+    /// registry function reads (a posture built from its keys).
+    fn_words: BTreeSet<String>,
+    /// Each `const`/`static` item with every word its initializer names.
+    const_words: Vec<(String, BTreeSet<String>)>,
+}
+
+/// The words each production item of a registry source names. An item runs
+/// from its `const`/`static`/`fn` keyword to the next one.
+fn registry_item_uses(src: &str) -> RegistryItemUses {
+    let code = without_line_comments(&production_text(src));
+    let mut out = RegistryItemUses::default();
+    let mut in_fn = false;
+    let mut current_const: Option<(String, BTreeSet<String>)> = None;
+    let mut words = identifiers(&code).peekable();
+    while let Some(word) = words.next() {
+        if matches!(word.text, "const" | "static" | "fn")
+            && let Some(next) = words.peek()
+            && next.text != "fn"
+        {
+            out.const_words.extend(current_const.take());
+            in_fn = word.text == "fn";
+            if let Some(name) = words.next()
+                && !in_fn
+            {
+                current_const = Some((name.text.to_owned(), BTreeSet::new()));
+            }
+            continue;
+        }
+        let is_entries_row = code
+            .get(word.at.saturating_add(word.text.len())..)
+            .is_some_and(|rest| rest.starts_with(".entry()"));
+        if is_entries_row {
+            continue;
+        }
+        if in_fn {
+            out.fn_words.insert(word.text.to_owned());
+        } else if let Some((_, named)) = current_const.as_mut() {
+            named.insert(word.text.to_owned());
+        }
+    }
+    out.const_words.extend(current_const);
+    out
+}
+
+/// `src` with every `//` comment cut from its line, so a doc link to a key is
+/// no use of it.
+fn without_line_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    for line in src.lines() {
+        out.push_str(
+            line.find("//")
+                .and_then(|at| line.get(..at))
+                .unwrap_or(line),
+        );
+        out.push('\n');
+    }
+    out
+}
+
+/// The item names a Rust file outside the registries may use as a registry
+/// key: every word a `::` path names, and, in a file that names a registry
+/// module, every word.
+fn registry_key_uses(src: &str) -> BTreeSet<String> {
+    let names_registry = src.contains("env_registry") || src.contains("registry::");
+    identifiers(src)
+        .filter(|word| names_registry || word.qualified)
+        .map(|word| word.text.to_owned())
+        .collect()
+}
+
+/// Every `"IPE_[A-Z0-9_]+"` string literal of `src` with the byte offset of
+/// its opening quote.
+fn extract_ipe_literal_spans(src: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(pos) = src.get(from..).and_then(|rest| rest.find("\"IPE_")) {
+        let quote = from + pos;
+        let body = quote + 1;
+        let end = src
+            .get(body..)
+            .and_then(|rest| rest.find('"'))
+            .map_or(src.len(), |len| body + len);
+        if let Some(candidate) = src.get(body..end)
+            && is_valid_ipe_name(candidate)
+        {
+            out.push((quote, candidate.to_owned()));
+        }
+        from = end.max(body);
+    }
+    out
 }
 
 /// Extract every `"IPE_[A-Z0-9_]+"` string literal from a Rust source string.
@@ -382,5 +692,142 @@ mod tests {
             }
         }
         assert!(truthy_holes > 0, "no boolean-style variable was judged");
+    }
+
+    /// A test module's literals are blanked; the production lines around it
+    /// stay, each on its own line.
+    #[test]
+    fn production_text_blanks_only_test_items() {
+        let src = concat!(
+            "pub const A: &str = \"IPE",
+            "_PROD_PROBE\";\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    const B: &str = \"IPE",
+            "_TEST_PROBE\";\n",
+            "}\n",
+        );
+        let kept = production_text(src);
+        assert_eq!(
+            extract_ipe_literals(&kept),
+            [concat!("IPE", "_PROD_PROBE").to_owned()]
+        );
+        assert_eq!(kept.lines().count(), src.lines().count());
+    }
+
+    /// A registry source pairs each key item with the name its declaration
+    /// spells; an item declaring no variable pairs with nothing.
+    #[test]
+    fn a_registry_source_pairs_each_key_with_its_name() {
+        let src = concat!(
+            "pub const PORT: TextKey = TextKey::new(\"IPE",
+            "_PROBE_PORT\", \"8\");\n",
+            "const LIMIT: u64 = 4;\n",
+            "pub const fn depth(b: Option<u64>) -> EnvCeiling {\n",
+            "    EnvCeiling::new(\"IPE",
+            "_PROBE_DEPTH\", 9)\n",
+            "}\n",
+        );
+        assert_eq!(
+            registry_key_names(src),
+            [
+                ("PORT".to_owned(), concat!("IPE", "_PROBE_PORT").to_owned()),
+                (
+                    "depth".to_owned(),
+                    concat!("IPE", "_PROBE_DEPTH").to_owned()
+                ),
+            ]
+        );
+    }
+
+    /// A key counts as used through its item path, or bare in a file that
+    /// names a registry; a bare word elsewhere is no use of a key.
+    #[test]
+    fn a_key_is_used_through_its_path_or_a_registry_import() {
+        let pathed = registry_key_uses("let v = listen::PORT.read();");
+        assert!(pathed.contains("PORT"));
+        let imported =
+            registry_key_uses("use ipe_env::registry::{BLESS};\nfn f() { BLESS.var(); }");
+        assert!(imported.contains("BLESS"));
+        let unrelated = registry_key_uses("const PORT: u16 = 8;");
+        assert!(!unrelated.contains("PORT"));
+    }
+
+    /// A registry function's body reads the keys it names; a key's own
+    /// declaration, its entries row, and a doc link to it read nothing.
+    #[test]
+    fn a_registry_function_body_reads_its_keys_and_a_declaration_does_not() {
+        let src = concat!(
+            "/// Built from [`DEAD`].\n",
+            "pub const DEAD: FlagKey = FlagKey::new(\"IPE",
+            "_PROBE_DEAD\");\n",
+            "pub const LIVE: FlagKey = FlagKey::new(\"IPE",
+            "_PROBE_LIVE\");\n",
+            "pub const ENTRIES: &[EnvEntry] = &[DEAD.entry(), LIVE.entry()];\n",
+            "pub fn posture() -> bool { LIVE.parse(lookup(LIVE.name())) }\n",
+        );
+        let uses = registry_item_uses(src);
+        assert!(uses.fn_words.contains("LIVE"));
+        assert!(!uses.fn_words.contains("DEAD"));
+        assert!(
+            uses.const_words
+                .iter()
+                .all(|(_, words)| !words.contains("DEAD") && !words.contains("LIVE"))
+        );
+    }
+
+    /// A key built from exactly one other key declares that key's variable;
+    /// one built from several, or from none, declares nothing.
+    #[test]
+    fn a_key_built_from_one_key_declares_its_variable() {
+        let mut acc = ScanAcc::default();
+        acc.key_names.extend(registry_key_names(concat!(
+            "pub const fn depth(b: Option<u64>) -> EnvCeiling {\n",
+            "    EnvCeiling::new(\"IPE",
+            "_PROBE_DEPTH\", 9)\n",
+            "}\n",
+            "pub const WIDTH: FlagKey = FlagKey::new(\"IPE",
+            "_PROBE_WIDTH\");\n",
+        )));
+        acc.registry_consts.extend(
+            registry_item_uses(concat!(
+                "pub const LIMIT: CeilingKey = CeilingKey::new(depth(None), DOC);\n",
+                "pub const BOTH: Pair = Pair(depth(None), WIDTH);\n",
+                "pub const NONE: u64 = 4;\n",
+            ))
+            .const_words,
+        );
+        acc.resolve_registry_aliases();
+        let declared = |item: &str| {
+            acc.key_names
+                .iter()
+                .filter(|(key, _)| key == item)
+                .map(|(_, name)| name.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(declared("LIMIT"), [concat!("IPE", "_PROBE_DEPTH")]);
+        assert!(declared("BOTH").is_empty());
+        assert!(declared("NONE").is_empty());
+    }
+
+    /// A shell script at the workspace root is read, one below it is the tree
+    /// walk's, and a directory that cannot be listed refuses the scan.
+    #[test]
+    fn a_top_level_script_reference_is_a_read() {
+        let dir = ipe_test_temp::temp_root()
+            .join(format!("ipe-env-surface-scripts-{}", std::process::id()));
+        let name = concat!("IPE", "_PROBE_INSTALL_DIR");
+        let nested = concat!("IPE", "_PROBE_NESTED");
+        assert!(std::fs::create_dir_all(dir.join("nested")).is_ok());
+        assert!(std::fs::write(dir.join("install.sh"), format!("D=${{{name}:-x}}\n")).is_ok());
+        assert!(std::fs::write(dir.join("nested/a.sh"), format!("echo ${nested}\n")).is_ok());
+        let mut acc = ScanAcc::default();
+        let outcome = scan_top_level_scripts(&dir, &mut acc);
+        let missing = scan_top_level_scripts(&dir.join("absent"), &mut ScanAcc::default());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(outcome, Ok(())));
+        assert!(acc.all_reads.contains(name));
+        assert!(!acc.all_reads.contains(nested));
+        assert!(matches!(missing, Err(TreeRefusal::Read { .. })));
     }
 }

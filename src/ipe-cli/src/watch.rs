@@ -428,7 +428,7 @@ impl RebuildTimings {
     /// of exactly `1` enables the breakdown, anything else (unset included)
     /// leaves it off.
     fn start(settle: Option<Duration>) -> Self {
-        let enabled = ipe_env::var("IPE_WATCH_TIMING").as_deref() == Ok("1");
+        let enabled = ipe_env::registry::WATCH_TIMING.var().as_deref() == Ok("1");
         Self {
             enabled,
             cycle_start: enabled.then(Instant::now),
@@ -1863,7 +1863,11 @@ fn run_inner(
                         };
                         // The default dev session store lives beside the proven
                         // crate; a caller's own `IPE_WEB_STORE` is left alone.
-                        let store_path = if ipe_env::var("IPE_WEB_STORE").is_err() {
+                        let store_path = if ipe_runtime_rust::env_registry::web::WEB_STORE
+                            .entry()
+                            .raw()
+                            .is_err()
+                        {
                             match watch_store_path(built.path()) {
                                 Ok(path) => Some(path),
                                 Err(reason) => {
@@ -2360,33 +2364,58 @@ fn child_env(
     // only when BOTH this and `IPE_WATCH_HOT_TOKEN` are present (fail-closed to no
     // control surface). A release build's runtime never reads it.
     if let Some(cp) = control_port {
-        env.push(("IPE_CONTROL_PORT".to_owned(), cp.to_string()));
+        env.push((
+            ipe_runtime_rust::env_registry::observe::CONTROL_PORT
+                .name()
+                .to_owned(),
+            cp.to_string(),
+        ));
     }
     // Blue-green cutover: tell the emitted server it runs behind the watch
     // proxy so its client greets a reconnect with the positive "updated ✓"
     // toast instead of the "Reconnecting…" banner. Only the blue-green path
     // sets this; the direct-bind path (and any release build) leaves it unset.
     if bluegreen {
-        env.push(("IPE_WEB_SWAP_TOAST".to_owned(), "1".to_owned()));
+        env.push((
+            ipe_runtime_rust::env_registry::web_tuning::WEB_SWAP_TOAST
+                .name()
+                .to_owned(),
+            "1".to_owned(),
+        ));
     }
     // State-reset escape hatch: force every returning session to a fresh `init`
     // for the child's lifetime, bypassing additive-splice. Dev-only; a release
     // binary never receives this — `IPE_WEB_RESET_STATE` is a no-op unless
     // the emitted binary's runtime reads it via `reset_state_from_env`.
     if reset_state {
-        env.push(("IPE_WEB_RESET_STATE".to_owned(), "1".to_owned()));
+        env.push((
+            ipe_runtime_rust::env_registry::web_tuning::WEB_RESET_STATE
+                .name()
+                .to_owned(),
+            "1".to_owned(),
+        ));
     }
     // Under appearance hot-swap, hand the running app the per-session control
     // token so its `/_ipe/hot-appearance` endpoint accepts patches from THIS
     // watch (and nothing else). Absent ⇒ the endpoint fails closed.
     if let Some(tok) = hot_token {
-        env.push(("IPE_WATCH_HOT_TOKEN".to_owned(), tok.to_owned()));
+        env.push((
+            ipe_runtime_rust::env_registry::observe::WATCH_HOT_TOKEN
+                .name()
+                .to_owned(),
+            tok.to_owned(),
+        ));
         // The emitted app's runtime reads `IPE_WATCH_HOT_APPEARANCE` to activate
         // its overlay (see the runtime's `literal_table`). A hot token present
         // means this watch built with the hot-swap emit, so tell the child to
         // turn its overlay on — explicitly, so default-on works without the user
         // setting anything.
-        env.push(("IPE_WATCH_HOT_APPEARANCE".to_owned(), "1".to_owned()));
+        env.push((
+            ipe_runtime_rust::env_registry::observe::WATCH_HOT_APPEARANCE
+                .name()
+                .to_owned(),
+            "1".to_owned(),
+        ));
     }
     if let Some(store_path) = store_path {
         // `file`, not `sqlite`: a plain `Web.tea` reaches no DB kernel, so the
@@ -2396,15 +2425,34 @@ fn child_env(
         // `web` feature every web build already has, reusing the same
         // schema-tagged checkpoint codec, so the blue-green swap can rehydrate
         // the Model.
-        env.push(("IPE_WEB_STORE".to_owned(), "file".to_owned()));
-        env.push(("IPE_WEB_STORE_PATH".to_owned(), store_path.to_owned()));
+        env.push((
+            ipe_runtime_rust::env_registry::web::WEB_STORE
+                .name()
+                .to_owned(),
+            "file".to_owned(),
+        ));
+        env.push((
+            ipe_runtime_rust::env_registry::web::WEB_STORE_PATH
+                .name()
+                .to_owned(),
+            store_path.to_owned(),
+        ));
     }
     // A dev rebuild is down for seconds (the cargo relink dominates), so widen
     // the browser's fast-reconnect window past its default to cover it: the page
     // reconnects a fast-retry tick after the new server binds instead of waiting
     // out an exponential-backoff interval. The caller's own value wins.
-    if ipe_env::var("IPE_WEB_RETRY_FAST_WINDOW_MS").is_err() {
-        env.push(("IPE_WEB_RETRY_FAST_WINDOW_MS".to_owned(), "8000".to_owned()));
+    if ipe_runtime_rust::env_registry::web_tuning::WEB_RETRY_FAST_WINDOW_MS
+        .entry()
+        .raw()
+        .is_err()
+    {
+        env.push((
+            ipe_runtime_rust::env_registry::web_tuning::WEB_RETRY_FAST_WINDOW_MS
+                .name()
+                .to_owned(),
+            "8000".to_owned(),
+        ));
     }
     env
 }
@@ -3233,13 +3281,19 @@ fn post_to_watch_status(port: u16, token: &str, body: &str) -> std::io::Result<(
 /// plain function (not `Result`) so call sites don't need to thread an
 /// unused error channel.
 fn warn_if_memory_store() {
-    if ipe_env::var("IPE_WEB_STORE").as_deref() == Ok("memory") {
+    if ipe_runtime_rust::env_registry::web::WEB_STORE
+        .entry()
+        .raw()
+        .as_deref()
+        == Ok("memory")
+    {
         emit_watch_line(
-            &crate::style::TerminalSafe::sanitize(
-                "[ipe dev watch] warning: IPE_WEB_STORE=memory is set — session state will NOT \
+            &crate::style::TerminalSafe::sanitize(&format!(
+                "[ipe dev watch] warning: {store}=memory is set — session state will NOT \
                  survive a watch-triggered restart. Unset it (watch defaults to a file-backed \
-                 store) or set IPE_WEB_STORE=file explicitly to keep your session across rebuilds.",
-            ),
+                 store) or set {store}=file explicitly to keep your session across rebuilds.",
+                store = ipe_runtime_rust::env_registry::web::WEB_STORE.name()
+            )),
             WatchRole::Info,
         );
     }
@@ -3401,13 +3455,6 @@ const fn restart_outcome_kind(outcome: &ipe_watch::RestartOutcome) -> RestartOut
     }
 }
 
-/// Spawn `cargo build --message-format=json` in `out_dir` and a companion
-/// Opt-out env gate for the dev-loop incremental rebuild path. When set to any
-/// value other than `0`, `ipe dev watch` keeps the machine's normal build
-/// configuration (sccache wrapper, non-incremental) for the emitted-app rebuild
-/// instead of the fast incremental path.
-const NO_INCREMENTAL_ENV: &str = "IPE_WATCH_NO_INCREMENTAL";
-
 /// The build-acceleration strategy for one watch-mode `cargo build`, chosen from
 /// the target's warmth.
 ///
@@ -3428,7 +3475,7 @@ const NO_INCREMENTAL_ENV: &str = "IPE_WATCH_NO_INCREMENTAL";
 /// program semantics (enforced by the clean-vs-incremental parity gate) — and
 /// scoped to the watch child: `ipe dev build` (release / clean / CI) never calls this.
 pub(crate) enum BuildAccel {
-    /// Explicit opt-out ([`NO_INCREMENTAL_ENV`]): leave the machine's build
+    /// Explicit opt-out ([`ipe_env::registry::WATCH_NO_INCREMENTAL`]): leave the machine's build
     /// configuration untouched for the emitted-app rebuild.
     MachineDefault,
     /// Cold target — an `sccache` wrapper for a fast one-time dependency compile.
@@ -3514,8 +3561,13 @@ pub(crate) fn apply_build_accel_env(cmd: &mut Command, accel: &BuildAccel) {
 
 /// Read a boolean opt-out/opt-in env gate: true when the variable is set to any
 /// value other than empty or `0`.
-fn env_flag_on(name: &str) -> bool {
-    ipe_env::var(name).is_ok_and(|v| !v.is_empty() && v != "0")
+fn env_flag_on(key: ipe_env::registry::EnvKey) -> bool {
+    flag_on(key.var())
+}
+
+/// Whether a read flag value is on: set to anything other than empty or `0`.
+fn flag_on(raw: Result<String, std::env::VarError>) -> bool {
+    raw.is_ok_and(|v| !v.is_empty() && v != "0")
 }
 
 /// waiter thread that reports completion (or "killed — superseded")
@@ -3547,7 +3599,10 @@ fn spawn_cargo_build(
     quiet: bool,
     wall: crate::remote_ingest::LocalWall,
 ) -> std::io::Result<Arc<std::sync::Mutex<CargoChild>>> {
-    let accel = choose_build_accel(target_dir.path(), env_flag_on(NO_INCREMENTAL_ENV));
+    let accel = choose_build_accel(
+        target_dir.path(),
+        env_flag_on(ipe_env::registry::WATCH_NO_INCREMENTAL),
+    );
     let crate_path = krate.path().to_path_buf();
     let build = crate::cargo_step::WatchBuild {
         cargo: cargo_path,
@@ -3677,8 +3732,8 @@ mod tests {
         AppearanceRoute, BuildAccel, ChildSurface, Command, Duration, FallbackNote,
         OrchestratorEvent, RESOLVE_RETRY_DELAY, RebuildTimings, UpstreamRoute, WatchRole,
         WatchStoreRefusal, app_status_port, apply_build_accel_env, child_env, choose_build_accel,
-        compile_failed_frame, dir_has_dep_rlib, emitted_binds_http, entry_shape, env_flag_on,
-        first_error_line, mint_hot_token, mpsc, prove_green_crate, push_control_appearance,
+        compile_failed_frame, dir_has_dep_rlib, emitted_binds_http, entry_shape, first_error_line,
+        flag_on, mint_hot_token, mpsc, prove_green_crate, push_control_appearance,
         resolve_project_sources, schedule_resolve_retry, send_control_frame, stop_first_upstream,
         strip_ansi, surface_after, watch_emit_settings, watch_line, watch_runtime_dep,
         watch_status_body, watch_store_path,
@@ -4680,13 +4735,16 @@ mod tests {
     /// without mutating process env, which the workspace lints forbid.)
     #[test]
     fn env_flag_reader_treats_unset_as_off() {
-        // A non-`IPE_`-prefixed name no other code sets (so it is reliably
-        // unset in the test process, and the env-docs scanner does not treat it
-        // as an undocumented `IPE_*` variable).
         assert!(
-            !env_flag_on("WATCH_FLAG_READER_DEFINITELY_UNSET_PROBE"),
+            !flag_on(Err(std::env::VarError::NotPresent)),
             "an unset flag must read as off"
         );
+        assert!(
+            !flag_on(Ok(String::new())),
+            "an empty flag must read as off"
+        );
+        assert!(!flag_on(Ok("0".to_owned())), "`0` must read as off");
+        assert!(flag_on(Ok("1".to_owned())), "`1` must read as on");
     }
 
     /// The summed phases must equal the total when the total IS the sum plus a

@@ -5,7 +5,7 @@
 //! string (parse, don't validate).
 
 use super::{FromIpeError, IpeError, IpeMaybe, IpeResult};
-use crate::system::{EnvCeiling, EnvCeilingRefusal, ZeroCeiling};
+use crate::system::{EnvCeiling, EnvCeilingRefusal};
 use std::sync::{Arc, OnceLock};
 
 /// Subject-length ceiling (default 16 MiB) shared by every `Ipe.Regex`
@@ -19,12 +19,8 @@ use std::sync::{Arc, OnceLock};
 /// identity) rather than being driven through an unbounded scan-and-collect. A
 /// present value must be a positive decimal byte count; anything else (`0`
 /// included) makes [`regex_compile`] return `Err` naming the variable.
-const REGEX_INPUT_CEILING: EnvCeiling = EnvCeiling::new(
-    "IPE_REGEX_MAX_INPUT_BYTES",
-    16 * 1024 * 1024,
-    ZeroCeiling::Refused,
-    "decimal byte count",
-);
+const REGEX_INPUT_CEILING: EnvCeiling =
+    crate::env_registry::limits::REGEX_MAX_INPUT_BYTES.ceiling();
 
 /// The process's one snapshot of [`REGEX_INPUT_CEILING`], parsed at the first
 /// `Regex.compile`; a later `System.setenv` does not move it.

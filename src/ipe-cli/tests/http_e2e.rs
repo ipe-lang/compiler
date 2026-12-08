@@ -296,7 +296,7 @@ fn http_get_fixture() -> Result<(), BoxError> {
     )?;
 
     let out = Command::new(&exe)
-        .env("IPE_HTTP_TEST_URL", &url)
+        .env(ipe_env::registry::HTTP_TEST_URL.name(), &url)
         .output()
         .map_err(|e| -> BoxError { format!("http_get_fixture: cannot run binary: {e}").into() })?;
 
@@ -337,7 +337,7 @@ fn http_post_fixture() -> Result<(), BoxError> {
     )?;
 
     let out = Command::new(&exe)
-        .env("IPE_HTTP_TEST_URL", &url)
+        .env(ipe_env::registry::HTTP_TEST_URL.name(), &url)
         .output()
         .map_err(|e| -> BoxError { format!("http_post_fixture: cannot run binary: {e}").into() })?;
 
@@ -393,7 +393,7 @@ fn http_ssrf_deny_loopback() -> Result<(), BoxError> {
 
     let out = Command::new(&exe)
         .env("IPE_HTTP_DENY_PRIVATE", "1")
-        .env("IPE_HTTP_TEST_URL", &url)
+        .env(ipe_env::registry::HTTP_TEST_URL.name(), &url)
         .output()
         .map_err(|e| -> BoxError {
             format!("http_ssrf_deny_loopback: cannot run binary: {e}").into()

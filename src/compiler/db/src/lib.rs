@@ -234,7 +234,8 @@ impl SolveLimits {
     /// The limits the environment names, read once.
     ///
     /// # Errors
-    /// [`ipe_types::SolverStepsError::Zero`] when the solver budget is `0`.
+    /// [`ipe_types::SolverStepsError`] when the solver budget is `0` or not a
+    /// whole number.
     pub fn from_env() -> SolveSetting {
         ipe_types::SolverSteps::from_env().map(|steps| Self {
             steps,

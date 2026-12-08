@@ -81,12 +81,8 @@ const _: () = assert!(WORK_CEILING < CLOSING_BIT);
 /// The grace window a drain waits for in-flight work, from the first signal.
 ///
 /// Zero is accepted and means the drain does not wait.
-pub const SHUTDOWN_GRACE_CEILING: crate::system::EnvCeiling = crate::system::EnvCeiling::new(
-    "IPE_WEB_SHUTDOWN_GRACE_MS",
-    1500,
-    crate::system::ZeroCeiling::Accepted,
-    "decimal millisecond count",
-);
+pub const SHUTDOWN_GRACE_CEILING: crate::system::EnvCeiling =
+    crate::env_registry::web_tuning::WEB_SHUTDOWN_GRACE_MS.ceiling();
 
 /// The shutdown grace window, resolved by a serve site before it arms.
 ///

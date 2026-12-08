@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
-//! The env-var coverage-matrix gate: the env-var surface enumerates every `IPE_*`
-//! variable the runtime reads (plus any orphan read), and the aspect columns
+//! The env-var coverage-matrix gate: the env-var surface enumerates every
+//! documented `IPE_*` variable the registries declare (plus any orphan read),
+//! and the aspect columns
 //! judge each on registered, read-in-code, documented, truthy-parse-consistent,
 //! and prod-safety-gated.
 //!
@@ -14,7 +15,7 @@ use std::collections::BTreeSet;
 use ipe::coverage::contract::{Cell, Surface};
 use ipe::coverage::env_surface::{EnvItem, EnvVarSurface, SourceReads};
 use ipe::coverage::matrix;
-use ipe_docs::env_vars::{Class, ENV_VARS, EXCLUDED_NAMES, EnvVar, Subsystem};
+use ipe_docs::env_vars::{ENV_VARS, EXCLUDED_NAMES, declared_names};
 
 /// Allowlisted holes: a `(aspect, variable, reason)` coordinate that is a known,
 /// tracked gap rather than fresh drift. Empty means every column is green over
@@ -165,22 +166,20 @@ fn ipe_names_in(text: &str) -> impl Iterator<Item = &str> {
         })
 }
 
-/// The `IPE_*` names in registry text that have no home in the registry or the exclusion list.
-fn unhomed_names_in_text(vars: &[EnvVar], excluded: &[&str]) -> BTreeSet<String> {
-    let homed: BTreeSet<&str> = vars
-        .iter()
-        .map(|v| v.name)
-        .chain(excluded.iter().copied())
-        .collect();
-    vars.iter()
-        .flat_map(|v| [v.default.as_ref(), v.purpose])
+/// The `IPE_*` names in `texts` outside `homed`.
+fn unhomed_names_in_text<'a>(
+    texts: impl IntoIterator<Item = &'a str>,
+    homed: &BTreeSet<&str>,
+) -> BTreeSet<String> {
+    texts
+        .into_iter()
         .flat_map(ipe_names_in)
         .filter(|name| !homed.contains(name))
         .map(str::to_owned)
         .collect()
 }
 
-/// The excluded names that no source file reads.
+/// The excluded names that no source file names.
 fn unread_exclusions<'a>(excluded: &[&'a str], reads: &BTreeSet<String>) -> Vec<&'a str> {
     excluded
         .iter()
@@ -191,41 +190,50 @@ fn unread_exclusions<'a>(excluded: &[&'a str], reads: &BTreeSet<String>) -> Vec<
 
 #[test]
 fn registry_text_names_only_registered_or_excluded_variables() {
-    let unhomed = unhomed_names_in_text(&ENV_VARS, EXCLUDED_NAMES);
+    let homed: BTreeSet<&str> = declared_names()
+        .chain(EXCLUDED_NAMES.iter().copied())
+        .collect();
+    let unhomed = unhomed_names_in_text(
+        ENV_VARS
+            .iter()
+            .flat_map(|v| [v.default_text(), v.purpose()]),
+        &homed,
+    );
     assert!(
         unhomed.is_empty(),
-        "registry text mentions `IPE_*` names that are neither registered nor excluded (a \
+        "registry text mentions `IPE_*` names that are neither declared nor excluded (a \
          deprecated alias or rename nothing reads is a promise the runtime never keeps; delete \
-         the mention, or wire the read and register the name): {unhomed:?}",
+         the mention, or wire the read and declare the name): {unhomed:?}",
     );
 }
 
 #[test]
-fn every_excluded_name_is_read_in_the_source() {
+fn every_excluded_name_is_named_in_the_source() {
     let reads = SourceReads::scan();
-    let all_reads = reads
-        .all_reads()
+    let mentions = reads
+        .mentions()
         .map_err(|refusal| refusal.to_string())
         .expect("the source tree is read whole");
-    let unread = unread_exclusions(EXCLUDED_NAMES, all_reads);
+    let unread = unread_exclusions(EXCLUDED_NAMES, mentions);
     assert!(
         unread.is_empty(),
-        "EXCLUDED_NAMES lists names no source file reads; an exclusion covers a read, so a \
-         stale one only hides a name the registry no longer needs (remove them): {unread:?}",
+        "EXCLUDED_NAMES lists names no source file names; an exclusion covers a \
+         non-variable the source spells, so a stale one only widens what the read \
+         scan lets through (remove them): {unread:?}",
     );
 }
 
 #[test]
 fn a_documented_alias_with_no_registry_home_is_refused() {
     // The alias sits in backticked prose, the way the registry once wrote it.
-    let phantom = EnvVar {
-        name: REAL_PORT,
-        default: "unset".into(),
-        purpose: "Listen port. Deprecated alias: `IPE_PHANTOM_PORT`.",
-        subsystem: Subsystem::Web,
-        class: Class::Tunable,
-    };
-    let refused = unhomed_names_in_text(&[phantom], &[]);
+    let refused = unhomed_names_in_text(
+        [
+            REAL_PORT,
+            "unset",
+            "Listen port. Deprecated alias: `IPE_PHANTOM_PORT`.",
+        ],
+        &BTreeSet::from([REAL_PORT]),
+    );
     assert_eq!(
         refused.into_iter().collect::<Vec<_>>(),
         vec![concat!("IPE", "_PHANTOM_PORT").to_owned()],
@@ -235,35 +243,29 @@ fn a_documented_alias_with_no_registry_home_is_refused() {
 
 #[test]
 fn a_prose_mention_of_a_registered_or_excluded_name_is_accepted() {
-    let first = EnvVar {
-        name: REAL_PORT,
-        default: "unset".into(),
-        purpose: "Outranked by `IPE_SUPERVISOR_PORT`; see also `IPE_OTHER_PORT`.",
-        subsystem: Subsystem::Web,
-        class: Class::Tunable,
-    };
-    let second = EnvVar {
-        name: OTHER_PORT,
-        default: "unset".into(),
-        purpose: "The glob `IPE_*` and a lowercase `IPE_word` are not names.",
-        subsystem: Subsystem::Web,
-        class: Class::Tunable,
-    };
+    let texts = [
+        "Outranked by `IPE_SUPERVISOR_PORT`; see also `IPE_OTHER_PORT`.",
+        "The glob `IPE_*` and a lowercase `IPE_word` are not names.",
+    ];
     assert!(
-        unhomed_names_in_text(&[first, second], &[SUPERVISOR_PORT]).is_empty(),
+        unhomed_names_in_text(
+            texts,
+            &BTreeSet::from([REAL_PORT, OTHER_PORT, SUPERVISOR_PORT])
+        )
+        .is_empty(),
         "registered and excluded names are homed; `IPE_*` and `IPE_word` are not names",
     );
 }
 
 #[test]
-fn an_excluded_name_no_source_reads_is_refused() {
+fn an_excluded_name_no_source_names_is_refused() {
     let read = concat!("IPE", "_READ_PROBE");
     let unread = concat!("IPE", "_UNREAD_PROBE");
     let reads: BTreeSet<String> = BTreeSet::from([read.to_owned()]);
     assert_eq!(
         unread_exclusions(&[read, unread], &reads),
         vec![unread],
-        "only the exclusion no source reads is refused",
+        "only the exclusion no source names is refused",
     );
     assert_eq!(
         unread_exclusions(&[unread], &BTreeSet::new()),

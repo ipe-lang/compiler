@@ -69,10 +69,10 @@ pub const FIXED_SEED_ITERS: u32 = 2;
 pub const MAX_ITERS: u32 = 10_000;
 
 /// The environment variable naming a random run's start seed.
-pub const SEED_VAR: &str = "IPE_FUZZ_SEED";
+pub const SEED_VAR: &str = ipe_env::registry::FUZZ_SEED.name();
 
 /// The environment variable naming a random run's iteration count.
-pub const ITERS_VAR: &str = "IPE_FUZZ_ITERS";
+pub const ITERS_VAR: &str = ipe_env::registry::FUZZ_ITERS.name();
 
 /// The longest string or list a slot may declare.
 const MAX_LEN: u8 = 32;
@@ -1363,8 +1363,8 @@ pub fn parse_iters(raw: Option<&OsStr>) -> Result<FuzzIters, KnobError> {
 
 /// The random run's knobs, read from the environment.
 pub fn knobs_from_env() -> Result<(u32, FuzzIters), KnobError> {
-    let seed = parse_seed(ipe_env::var_os(SEED_VAR).as_deref())?;
-    let iters = parse_iters(ipe_env::var_os(ITERS_VAR).as_deref())?;
+    let seed = parse_seed(ipe_env::registry::FUZZ_SEED.var_os().as_deref())?;
+    let iters = parse_iters(ipe_env::registry::FUZZ_ITERS.var_os().as_deref())?;
     Ok((seed, iters))
 }
 

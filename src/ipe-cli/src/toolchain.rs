@@ -326,12 +326,13 @@ fn known_install_dirs() -> Vec<PathBuf> {
     // hint for the "not on the `PATH`" diagnosis, so it is skipped rather than
     // reported here.
     let home = crate::env_dir::home().ok();
-    let mut dirs: Vec<PathBuf> = crate::env_dir::tool_home("CARGO_HOME", home.as_ref(), ".cargo")
-        .ok()
-        .flatten()
-        .map(|cargo_home| cargo_home.join("bin"))
-        .into_iter()
-        .collect();
+    let mut dirs: Vec<PathBuf> =
+        crate::env_dir::tool_home(ipe_env::registry::CARGO_HOME, home.as_ref(), ".cargo")
+            .ok()
+            .flatten()
+            .map(|cargo_home| cargo_home.join("bin"))
+            .into_iter()
+            .collect();
     if let Some(default) = home.map(|home| home.join(".cargo").join("bin"))
         && !dirs.contains(&default)
     {

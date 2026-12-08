@@ -1061,10 +1061,10 @@ fn read_below(dir: &HeldDir, parts: &[&str], cap: u64) -> Option<Vec<u8>> {
 }
 
 /// The variable that switches the build cache on or off.
-const CACHE_SWITCH_VAR: &str = "IPE_BUILD_CACHE";
+const CACHE_SWITCH_VAR: &str = ipe_env::registry::BUILD_CACHE.name();
 
 /// The variable naming an explicit build-cache directory.
-const CACHE_DIR_VAR: &str = "IPE_BUILD_CACHE_DIR";
+const CACHE_DIR_VAR: &str = ipe_env::registry::BUILD_CACHE_DIR.name();
 
 /// Whether the build cache is on, as `IPE_BUILD_CACHE` names it.
 ///
@@ -1128,8 +1128,8 @@ impl CacheRequest {
     /// The request the process environment makes.
     fn from_env() -> Result<Self, crate::CliError> {
         Self::parse(
-            ipe_env::var_os(CACHE_SWITCH_VAR).as_deref(),
-            ipe_env::var_os(CACHE_DIR_VAR),
+            ipe_env::registry::BUILD_CACHE.var_os().as_deref(),
+            ipe_env::registry::BUILD_CACHE_DIR.var_os(),
         )
     }
 
@@ -2509,20 +2509,20 @@ mod tests {
     fn registry_names_exactly_the_spelling_table() {
         let entry = ipe_docs::env_vars::ENV_VARS
             .iter()
-            .find(|var| var.name == CACHE_SWITCH_VAR)
+            .find(|var| var.name() == CACHE_SWITCH_VAR)
             .expect("IPE_BUILD_CACHE is in the env-var registry");
-        let named: BTreeSet<&str> = entry.purpose.split('`').skip(1).step_by(2).collect();
+        let named: BTreeSet<&str> = entry.purpose().split('`').skip(1).step_by(2).collect();
         let table: BTreeSet<&str> = BUILD_CACHE_SPELLINGS.iter().map(|(s, _)| *s).collect();
         assert_eq!(named, table, "the documented grammar is the parsed grammar");
         assert_eq!(
-            BuildCacheSwitch::parse(Some(OsStr::new(&*entry.default))).ok(),
+            BuildCacheSwitch::parse(Some(OsStr::new(entry.default_text()))).ok(),
             Some(BuildCacheSwitch::On),
             "the documented default is a spelling of the unset default"
         );
         assert!(
             ipe_docs::env_vars::ENV_VARS
                 .iter()
-                .any(|var| var.name == CACHE_DIR_VAR),
+                .any(|var| var.name() == CACHE_DIR_VAR),
             "IPE_BUILD_CACHE_DIR is in the env-var registry"
         );
     }

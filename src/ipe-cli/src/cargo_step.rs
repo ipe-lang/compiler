@@ -516,8 +516,8 @@ impl CargoBuild<'_> {
                 if let Some(app) = embed {
                     // The wrapper's `build.rs` copies these into `OUT_DIR` and
                     // enables its `embed_mode` cfg.
-                    cmd.env("IPE_EMBED_APP", app.binary)
-                        .env("IPE_EMBED_PROFILE", app.profile);
+                    cmd.env(ipe_env::registry::EMBED_APP.name(), app.binary)
+                        .env(ipe_env::registry::EMBED_PROFILE.name(), app.profile);
                 }
             }
         }
