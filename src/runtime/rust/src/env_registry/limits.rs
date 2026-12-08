@@ -223,7 +223,8 @@ pub const REGEX_MAX_INPUT_BYTES: CeilingKey = CeilingKey::new(
                   operation returns its safe empty result, bounding untrusted-input \
                   work and allocation. Read once, at the first `Regex.compile`; a \
                   value that is not a positive decimal byte count (`0` included) \
-                  makes `Regex.compile` return `Err` naming the variable.",
+                  refuses startup; one set later through `System.setenv` makes \
+                  `Regex.compile` return `Err` naming the variable.",
     },
 );
 

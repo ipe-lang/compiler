@@ -4337,4 +4337,48 @@ mod web_store_args_tests {
             );
         }
     }
+
+    /// Whether `args` reads variable `name` through the overlay-first
+    /// accessor: `system_getenv_or` is fed exactly the literal of `name`.
+    fn reads_var(args: &str, name: &str) -> bool {
+        let read = format!(
+            "ipe_runtime::system::system_getenv_or(::std::string::String::from({}),",
+            ipe_intern::rust_str_lit(name)
+        );
+        args.matches(read.as_str()).count() == 1
+    }
+
+    /// Every variable a runtime session-store refusal names in its fix is one
+    /// the emitted web entry reads, judged on the runtime's own constants (no
+    /// spelling of either side is re-parsed): a drift would name a fix no
+    /// program honours.
+    #[test]
+    fn store_refusal_vars_are_emitted_reads() {
+        let args = web_store_args();
+        for name in [
+            ipe_runtime_rust::web::STORE_VAR,
+            ipe_runtime_rust::web::STORE_PATH_VAR,
+        ] {
+            assert!(
+                reads_var(&args, name),
+                "store refusal names {name}, which the emitted web entry does not read: {args}"
+            );
+        }
+    }
+
+    /// Prove the refusal: a variable the entry does not read, and an entry
+    /// that names the variable without passing it to the accessor, each fail.
+    #[test]
+    fn store_var_agreement_refuses_drift() {
+        let args = web_store_args();
+        assert!(!reads_var(
+            &args,
+            ipe_runtime_rust::env_registry::web::MAX_SESSIONS.name()
+        ));
+        let unread = format!(
+            "let x = ::std::string::String::from({});",
+            ipe_intern::rust_str_lit(ipe_runtime_rust::web::STORE_VAR)
+        );
+        assert!(!reads_var(&unread, ipe_runtime_rust::web::STORE_VAR));
+    }
 }

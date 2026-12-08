@@ -15,7 +15,8 @@
 -- `findAll` `[]`, `replace` the subject unchanged, `split` the subject as a
 -- single element — so an untrusted subject can never drive unbounded work.
 -- The ceiling is fixed when `compile` builds the `Regex`; a value that is not a
--- positive decimal byte count (`0` included) makes `compile` return `Err`.
+-- positive decimal byte count (`0` included) refuses startup, and one set later
+-- through `System.setenv` makes `compile` return `Err`.
 module Ipe.Regex exposing
     ( compile
     , match

@@ -17,4 +17,3 @@ mod lower_span_homing;
 mod request_target_log;
 mod sql_value_keyword_agreement;
 mod strict_json_decode;
-mod web_store_var_agreement;

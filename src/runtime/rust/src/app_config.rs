@@ -668,9 +668,6 @@ fn session_ttl_from(
         .transpose()
 }
 
-#[cfg(feature = "jwt")]
-use crate::env_registry::web_tuning::AUTH_SECONDS_BOUND;
-
 /// The absolute-lifetime cap of a signed session token, from `IPE_AUTH_MAX_LIFETIME`.
 #[cfg(feature = "jwt")]
 const AUTH_MAX_LIFETIME_CEILING: crate::system::EnvCeiling =
@@ -753,8 +750,11 @@ fn slide_window_from(
     raw: Result<String, std::env::VarError>,
     setting: Option<i64>,
 ) -> Result<u64, crate::system::EnvCeilingRefusal> {
-    let below_lifetime =
-        AUTH_SLIDE_WINDOW_CEILING.at_most(max_lifetime.saturating_sub(1).min(AUTH_SECONDS_BOUND));
+    let below_lifetime = AUTH_SLIDE_WINDOW_CEILING.at_most(
+        max_lifetime
+            .saturating_sub(1)
+            .min(crate::env_registry::web_tuning::AUTH_SECONDS_BOUND),
+    );
     seconds_from(below_lifetime, raw, "Web.authSlideWindow", setting)
 }
 

@@ -128,27 +128,56 @@ fn regex_builds_and_runs() {
     seal_module("regex", REGEX_MAIN, "MATCH INVALID a#b# 42 1,2,3 a|b|c");
 }
 
-/// `IPE_REGEX_MAX_INPUT_BYTES` reaches `Regex.compile` and every handle it builds.
+/// `IPE_REGEX_MAX_INPUT_BYTES` is judged before the program's first line and,
+/// well-formed, reaches `Regex.compile` and every handle it builds.
 ///
-/// A malformed or zero value makes each `Regex.compile` an `Err`; a one-byte
-/// ceiling turns back every subject the program scans. Both outputs differ from
-/// the default run's, so the variable is read and applied, never ignored.
+/// A malformed or zero value refuses startup like every other ceiling: exit 1,
+/// stderr naming the variable, none of the program's output. A one-byte
+/// ceiling turns back every subject the program scans and a roomy one changes
+/// nothing, so the variable is read and applied, never ignored.
 #[test]
 fn regex_ceiling_env_reaches_compile_and_the_handle() {
     if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
         return;
     }
     let dir = compile_module_probe("regex_ceiling", REGEX_MAIN);
-    for (raw, expected) in [
-        ("abc", "COMPILE-ERR INVALID - - - -"),
-        ("0", "COMPILE-ERR INVALID - - - -"),
-        ("1", "NOMATCH INVALID a1b2 -  a,b,c"),
-    ] {
-        let out = crate::support::build_and_run_emitted_capturing_stderr_with_env(
+    let run = |raw: &str| {
+        crate::support::build_and_run_emitted_capturing_stderr_with_env(
             "regex_ceiling",
             &dir,
             &[("IPE_REGEX_MAX_INPUT_BYTES", raw)],
+        )
+    };
+    for (raw, refusal) in [
+        (
+            "abc",
+            "IPE_REGEX_MAX_INPUT_BYTES must be a decimal byte count (got \"abc\")",
+        ),
+        ("0", "IPE_REGEX_MAX_INPUT_BYTES"),
+    ] {
+        let out = run(raw);
+        assert_eq!(
+            out.exit_code,
+            Some(1),
+            "IPE_REGEX_MAX_INPUT_BYTES={raw:?} must refuse startup\n--- stderr ---\n{}",
+            out.stderr
         );
+        assert!(
+            out.stderr.contains(refusal),
+            "IPE_REGEX_MAX_INPUT_BYTES={raw:?}: the refusal must say {refusal:?}\n--- stderr ---\n{}",
+            out.stderr
+        );
+        assert_eq!(
+            out.stdout.trim(),
+            "",
+            "IPE_REGEX_MAX_INPUT_BYTES={raw:?}: the program must not run past a refused ceiling"
+        );
+    }
+    for (raw, expected) in [
+        ("1", "NOMATCH INVALID a1b2 -  a,b,c"),
+        ("1048576", "MATCH INVALID a#b# 42 1,2,3 a|b|c"),
+    ] {
+        let out = run(raw);
         assert_eq!(
             out.exit_code,
             Some(0),
