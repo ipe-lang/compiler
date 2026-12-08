@@ -711,7 +711,16 @@ class VerdictTest(unittest.TestCase):
 
 PR_REF = "refs/pull/7/merge"
 QUEUE_REF = f"refs/heads/gh-readonly-queue/main/pr-7-{OTHER}"
-PROSE = ("CONTRIBUTING.md", "docs/adr/0001-x.md", "misc/notes/y.md", "docs/assets/logo.svg")
+CC = ng.change_class
+
+
+def _prose(name: str) -> str:
+    """A path under the first PROSE directory (derived, so no PROSE entry is named here)."""
+    return f"{CC.PROSE_DIRS[0]}{name}"
+
+
+# Every PROSE file, plus one file of a prose type under each PROSE directory.
+PROSE = (*sorted(CC.PROSE_FILES), *(f"{d}x{CC.PROSE_SUFFIXES[0]}" for d in CC.PROSE_DIRS))
 
 
 def _entries(*paths: str) -> list[dict]:
@@ -760,20 +769,20 @@ class ProseChangeTest(unittest.TestCase):
                 self._judged_normally(_pr_verdict(_pr_api(*PROSE, path)))
 
     def test_code_file_judged_normally(self) -> None:
-        for path in ("src/compiler/parse/src/lib.rs", "misc/../src/x.rs", "/misc/a.md", "README.md"):
+        for path in ("src/compiler/parse/src/lib.rs", _prose("../src/x.rs"), "/" + _prose("a.md"), "README.md"):
             with self.subTest(path):
-                self._judged_normally(_pr_verdict(_pr_api("misc/a.md", path)))
+                self._judged_normally(_pr_verdict(_pr_api(_prose("a.md"), path)))
 
     def test_rename_out_of_code_judged_normally(self) -> None:
-        moved = [{"filename": "misc/old.rs", "previous_filename": "src/runtime/rust/src/old.rs", "status": "renamed"}]
-        self._judged_normally(_pr_verdict(_pr_api(entries=_entries("misc/a.md") + moved)))
+        moved = [{"filename": _prose("old.rs"), "previous_filename": "src/runtime/rust/src/old.rs", "status": "renamed"}]
+        self._judged_normally(_pr_verdict(_pr_api(entries=_entries(_prose("a.md")) + moved)))
         for bad in (None, "", 7):
             with self.subTest(bad):
-                odd = [{"filename": "misc/b.md", "previous_filename": bad, "status": "renamed"}]
+                odd = [{"filename": _prose("b.md"), "previous_filename": bad, "status": "renamed"}]
                 self._judged_normally(_pr_verdict(_pr_api(entries=odd)))
 
     def test_pr_list_at_cap_judged_normally(self) -> None:
-        at_cap = [f"misc/n{i}.md" for i in range(ng.MAX_CHANGE_FILES)]
+        at_cap = [_prose(f"n{i}.md") for i in range(ng.MAX_CHANGE_FILES)]
         self._judged_normally(_pr_verdict(_pr_api(*at_cap)))
         self.assertEqual(_pr_verdict(_pr_api(*at_cap[:-1])), [])
 
@@ -782,9 +791,9 @@ class ProseChangeTest(unittest.TestCase):
             "listing 404": _pr_api(*PROSE, files=ng.NightlyError("gh: Not Found (HTTP 404)")),
             "listing transient": _pr_api(*PROSE, files=ng.GhTransient("502")),
             "listing not a list": _pr_api(*PROSE, files=[{"files": []}]),
-            "entry not an object": _pr_api(entries=["misc/a.md"]),
+            "entry not an object": _pr_api(entries=[_prose("a.md")]),
             "entry without filename": _pr_api(entries=[{"status": "added"}]),
-            "entry listed twice": _pr_api(entries=_entries("misc/a.md", "misc/a.md")),
+            "entry listed twice": _pr_api(entries=_entries(_prose("a.md"), _prose("a.md"))),
             "empty": _pr_api(),
             "PR unreadable": _pr_api(*PROSE, pr=None),
             "PR head moved": _pr_api(*PROSE, pr={"head": {"sha": OTHER}, "changed_files": len(PROSE)}),
@@ -808,7 +817,7 @@ class ProseChangeTest(unittest.TestCase):
         self._judged_normally(_group_verdict(_group_api(*PROSE, "src/compiler/types/src/constrain.rs")))
 
     def test_merge_group_at_cap_judged_normally(self) -> None:
-        at_cap = [f"misc/n{i}.md" for i in range(ng.MAX_CHANGE_FILES)]
+        at_cap = [_prose(f"n{i}.md") for i in range(ng.MAX_CHANGE_FILES)]
         self._judged_normally(_group_verdict(_group_api(*at_cap)))
         self.assertEqual(_group_verdict(_group_api(*at_cap[:-1])), [])
 
