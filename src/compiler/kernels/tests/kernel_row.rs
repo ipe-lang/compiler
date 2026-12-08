@@ -38,6 +38,12 @@ fn def_projects_the_authoritative_methods() {
             k.required_runtime_module(),
             "runtime_module drift for {k:?}"
         );
+        assert_eq!(def.capability, k.capability(), "capability drift for {k:?}");
+        assert_eq!(
+            def.adapted_slots,
+            k.adapted_slots(),
+            "adapted_slots drift for {k:?}"
+        );
         assert_eq!(def.scheme.0, k, "scheme key must point back at the variant");
     }
 }

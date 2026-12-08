@@ -9972,29 +9972,26 @@ impl StdlibKernel {
     /// The whole kernel row as one [`KernelDef`] descriptor — the authoritative
     /// source for the co-located per-kernel facts.
     ///
-    /// The identity + emit facts (qualifier / name / arity / class / `runtime_fn`)
-    /// come from the single [`Self::identity`] match; the security and
-    /// runtime-residency axes are aggregated from their own grouped sources
-    /// ([`Self::capability`], [`Self::required_runtime_module`]), each the
-    /// readable single-source-of-truth for its axis; the scheme is carried as a
-    /// [`SchemeKey`] pointing back at this variant. [`Self::decl`] projects this
-    /// row back down to the identity subset, so the row and its projection can
-    /// never disagree — that binding is what the coherence and
-    /// emit-symbol-defined invariant tests gate.
+    /// The identity, capability, serves, runtime-module, and adapted-slots
+    /// facts come from the single [`Self::row`] match; the scheme is carried
+    /// as a [`SchemeKey`] pointing back at this variant. [`Self::decl`]
+    /// projects this row back down to the identity subset, so the row and
+    /// its projection can never disagree — that binding is what the
+    /// coherence and emit-symbol-defined invariant tests gate.
     #[must_use]
     pub const fn def(self) -> KernelDef {
-        let identity = self.identity();
+        let row = self.row();
         KernelDef {
-            qualifier: identity.qualifier,
-            name: identity.name,
-            arity: identity.arity,
-            class: identity.class,
-            runtime_fn: identity.emit,
-            arg_order: identity.arg_order,
-            capability: self.capability_classification(),
-            serves: self.serves_classification(),
-            runtime_module: self.required_runtime_module(),
-            adapted_slots: self.adapted_slots(),
+            qualifier: row.qualifier,
+            name: row.name,
+            arity: row.arity,
+            class: row.class,
+            runtime_fn: row.runtime_fn,
+            arg_order: row.arg_order,
+            capability: row.capability,
+            serves: row.serves,
+            runtime_module: row.runtime_module,
+            adapted_slots: row.adapted_slots,
             scheme: SchemeKey(self),
             shape: self.scheme_shape(),
         }
@@ -14677,6 +14674,17 @@ impl StdlibKernel {
             | Self::RandomSeededChoice => Some(RuntimeModule::Random),
             _ => None,
         }
+    }
+
+    /// This kernel's declared security capability, or `None` when it is pure —
+    /// the fact capability inference reads to decide what a program using the
+    /// kernel discloses.
+    ///
+    /// A projection of [`Self::def`] onto [`KernelDef::capability`], mirroring
+    /// [`Self::decl`]'s projection onto the identity subset.
+    #[must_use]
+    pub const fn capability(self) -> Option<Capability> {
+        self.def().capability
     }
 
     /// The security-relevant capability this kernel exercises, or `None` when it
@@ -20492,7 +20500,7 @@ mod tests {
 
     use super::StdlibKernel;
     use super::{
-        EndpointKind, RemoteRole, UNWIRED, remote_roles_cover_remote_kernels, shape_yields_setting,
+        EndpointKind, RemoteRole, remote_roles_cover_remote_kernels, shape_yields_setting,
         split_settings_cover_setting_kernels,
     };
 
@@ -20619,21 +20627,21 @@ mod tests {
                 "{a:?} appears more than once in StdlibKernel::ALL"
             );
         }
-        for &excluded in UNWIRED {
+        for &excluded in StdlibKernel::UNWIRED {
             assert!(
                 !StdlibKernel::ALL.contains(&excluded),
                 "{excluded:?} is listed as UNWIRED but is also present in ALL"
             );
         }
         assert_eq!(
-            StdlibKernel::ALL.len() + UNWIRED.len(),
+            StdlibKernel::ALL.len() + StdlibKernel::UNWIRED.len(),
             StdlibKernel::COUNT,
             "ALL ({}) + UNWIRED ({}) != StdlibKernel::COUNT ({}) — a variant was \
              added to the enum but forgotten in ALL and not listed as an explicit \
              exclusion; every kernel must be either wired in ALL or documented in \
              UNWIRED",
             StdlibKernel::ALL.len(),
-            UNWIRED.len(),
+            StdlibKernel::UNWIRED.len(),
             StdlibKernel::COUNT,
         );
     }
@@ -20642,7 +20650,7 @@ mod tests {
     /// clear of the user-local images exactly as the wired rows do.
     #[test]
     fn unwired_runtime_names_are_outside_user_locals() {
-        for &excluded in UNWIRED {
+        for &excluded in StdlibKernel::UNWIRED {
             assert!(
                 super::outside_user_local_namespace(excluded.identity().emit),
                 "{excluded:?} has a runtime name a user local can spell"
@@ -20687,7 +20695,7 @@ mod tests {
     /// silently escaping the scheme/coherence suites.
     #[test]
     fn unwired_variants_carry_no_runtime_module() {
-        for &k in UNWIRED {
+        for &k in StdlibKernel::UNWIRED {
             assert!(
                 k.required_runtime_module().is_none(),
                 "{k:?} is listed as unwired but declares a runtime module — \

@@ -80,6 +80,18 @@ const ALLOWED: &[(&str, &str)] = &[
         r#"Self::ServerAny => d("Server", "any", 2, Server, "server_any", IpeOrder),"#,
     ),
     (
+        "kernels/src/rows.rs",
+        r#"d("String", "any", 2, Pure, "string_any", IpeOrder),"#,
+    ),
+    (
+        "kernels/src/rows.rs",
+        r#"d("List", "any", 2, Pure, "list_any", IpeOrder),"#,
+    ),
+    (
+        "kernels/src/rows.rs",
+        r#"d("Server", "any", 2, Server, "server_any", IpeOrder),"#,
+    ),
+    (
         "ipe-cli/src/package_manifest.rs",
         r#""Any" => Ok(ScreenOrientation::Any),"#,
     ),
