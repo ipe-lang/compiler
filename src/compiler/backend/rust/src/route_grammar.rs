@@ -19,7 +19,7 @@ use std::collections::HashSet;
 
 use ipe_diagnostics::terminal::is_display_hazard;
 use ipe_diagnostics::{
-    DResult, Diagnostic, LowerError, MountPrefixFault, RoutePatternDefect, Span,
+    DResult, Diagnostic, LowerError, MountPrefixFault, QuotedByte, RoutePatternDefect, Span,
 };
 use ipe_ir::{Callee, Expr, KernelFn};
 
@@ -66,13 +66,13 @@ fn segment_defect(
         RouteSegmentRefusal::Decode(DecodeRefusal::MalformedEscape { at }) => {
             RoutePatternDefect::MalformedEscape {
                 segment: excerpt(text),
-                at: at.get(),
+                at: QuotedByte::new(at.get()),
             }
         }
         RouteSegmentRefusal::Decode(DecodeRefusal::InvalidUtf8 { at }) => {
             RoutePatternDefect::InvalidUtf8 {
                 segment: excerpt(text),
-                at: at.get(),
+                at: QuotedByte::new(at.get()),
             }
         }
         RouteSegmentRefusal::Decode(DecodeRefusal::TooLong { cap }) => {
@@ -82,7 +82,7 @@ fn segment_defect(
         RouteSegmentRefusal::ParamName(ParamNameRefusal::NotIdentifier { at }) => {
             RoutePatternDefect::ParamNotIdentifier {
                 name: excerpt(text.strip_prefix(':').unwrap_or(text)),
-                at: at.get(),
+                at: QuotedByte::new(at.get()),
             }
         }
         RouteSegmentRefusal::ParamName(ParamNameRefusal::Duplicate { name }) => {
@@ -95,7 +95,7 @@ fn segment_defect(
         },
         RouteSegmentRefusal::MidSegmentSigil { at } => RoutePatternDefect::MidSegmentSigil {
             segment: excerpt(text),
-            at: at.get(),
+            at: QuotedByte::new(at.get()),
         },
     }
 }
@@ -364,7 +364,7 @@ mod tests {
     use ipe_runtime_rust::encoding::{MAX_SERVER_PARAMS, MAX_URL_COMPONENT_LEN};
 
     use super::{
-        RoutePatternDefect, SegmentShape, excerpt, server_api_spec, server_route_path,
+        QuotedByte, RoutePatternDefect, SegmentShape, excerpt, server_api_spec, server_route_path,
         web_route_pattern, web_route_segments,
     };
 
@@ -467,19 +467,19 @@ mod tests {
         use RoutePatternDefect as D;
         let not_ident = |name: &str, at| D::ParamNotIdentifier {
             name: name.into(),
-            at,
+            at: QuotedByte::new(at),
         };
         let escape = |segment: &str, at| D::MalformedEscape {
             segment: segment.into(),
-            at,
+            at: QuotedByte::new(at),
         };
         let utf8 = |segment: &str, at| D::InvalidUtf8 {
             segment: segment.into(),
-            at,
+            at: QuotedByte::new(at),
         };
         let sigil = |segment: &str, at| D::MidSegmentSigil {
             segment: segment.into(),
-            at,
+            at: QuotedByte::new(at),
         };
         let catch_all = |segment: &str| D::CatchAll {
             segment: segment.into(),

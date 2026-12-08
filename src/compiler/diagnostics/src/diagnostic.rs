@@ -2529,6 +2529,39 @@ pub enum LowerError {
     },
 }
 
+/// A byte position inside the source text a [`RoutePatternDefect`] quotes
+/// (a segment, or a parameter name), kept apart from the ceilings a defect
+/// carries so neither can stand in for the other.
+///
+/// ```compile_fail,E0308
+/// let _ = ipe_diagnostics::RoutePatternDefect::MalformedEscape {
+///     segment: "a%zz".into(),
+///     at: 1_usize,
+/// };
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct QuotedByte(usize);
+
+impl QuotedByte {
+    /// The position `at` bytes into the quoted source text.
+    #[must_use]
+    pub const fn new(at: usize) -> Self {
+        Self(at)
+    }
+
+    /// The position as a plain byte index.
+    #[must_use]
+    pub const fn get(self) -> usize {
+        self.0
+    }
+}
+
+impl std::fmt::Display for QuotedByte {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 /// Why a literal route pattern or server route path was refused under
 /// [IPE-L0156]. Every text field is a bounded, escaped excerpt of the source
 /// literal, never the whole literal.
@@ -2541,7 +2574,7 @@ pub enum RoutePatternDefect {
         /// The offending parameter name.
         name: Box<str>,
         /// Byte offset of the first non-identifier byte within the name.
-        at: usize,
+        at: QuotedByte,
     },
     /// Two parameters in one path share a name.
     ParamDuplicate {
@@ -2553,14 +2586,14 @@ pub enum RoutePatternDefect {
         /// The offending literal segment.
         segment: Box<str>,
         /// Byte offset of the `%` within the segment.
-        at: usize,
+        at: QuotedByte,
     },
     /// A literal segment percent-decodes to bytes that are not UTF-8.
     InvalidUtf8 {
         /// The offending literal segment.
         segment: Box<str>,
         /// Byte offset within the segment where the invalid sequence starts.
-        at: usize,
+        at: QuotedByte,
     },
     /// The whole path exceeds the runtime's component length ceiling.
     TooLong {
@@ -2594,7 +2627,7 @@ pub enum RoutePatternDefect {
         /// The offending segment.
         segment: Box<str>,
         /// Byte offset of the sigil within the segment.
-        at: usize,
+        at: QuotedByte,
     },
     /// A `Server.api` spec names a method the server does not serve.
     UnknownMethod {

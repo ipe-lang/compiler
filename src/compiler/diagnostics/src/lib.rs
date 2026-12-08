@@ -30,11 +30,11 @@ pub use diagnostic::{
     InterceptContext, InterpolationDefect, LetDefect, LookedIn, LowerError, MODULE_EXT,
     MainRetName, ModelLeaf, ModuleFile, ModulePlacementReason, ModulePlacementRejection,
     ModuleSpace, MountPrefixFault, NUMBER_TYPES, NameError, NonWebShape, OpenerText, Owed,
-    ParseError, ROUTABLE_METHOD_NAMES, Refutation, RoutePatternDefect, RustNameFoldKind,
-    SQL_PARAM_TYPES, SandboxError, SealRejection, SortedNames, SpanRole, StdlibReach,
-    StoreEqAccessorDefect, StoreSelectProjectionDefect, Suggestion, TokenKind, TripleStringDefect,
-    TyDoc, TypeClass, TypeDeclDefect, TypeError, TypeSizeOrigin, WidgetFileRefusal,
-    WidgetPathEscape, WidgetUnreadable, WildcardDependence,
+    ParseError, QuotedByte, ROUTABLE_METHOD_NAMES, Refutation, RoutePatternDefect,
+    RustNameFoldKind, SQL_PARAM_TYPES, SandboxError, SealRejection, SortedNames, SpanRole,
+    StdlibReach, StoreEqAccessorDefect, StoreSelectProjectionDefect, Suggestion, TokenKind,
+    TripleStringDefect, TyDoc, TypeClass, TypeDeclDefect, TypeError, TypeSizeOrigin,
+    WidgetFileRefusal, WidgetPathEscape, WidgetUnreadable, WildcardDependence,
 };
 pub use render::{
     DOC_HINT_CMD, display_width, expand_tabs, plain_message, render, render_json, render_ty,
