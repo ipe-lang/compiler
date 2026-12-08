@@ -1368,10 +1368,10 @@ pub const fn hof_result_vars_fit(kernels: &[StdlibKernel]) -> bool {
     let mut rest = kernels;
     while let Some((kernel, tail)) = rest.split_first() {
         if let Some(shape) = kernel.scheme_shape() {
-            if callback_result_vars(shape, kernel.decl().arity).overflowed() {
+            let results = kernel.hof_result_vars();
+            if results.overflowed() {
                 return false;
             }
-            let results = kernel.hof_result_vars();
             let mut var = 0;
             while var < CallbackResults::CAPACITY {
                 if results.contains(var) && !shape_aligns_var(shape, var) {
@@ -2033,7 +2033,7 @@ pub const fn mapper_capabilities_match_their_schemes(kernels: &[StdlibKernel]) -
     let mut rest = kernels;
     while let Some((kernel, tail)) = rest.split_first() {
         let open = match kernel.scheme_shape() {
-            Some(shape) => mapper_frontier_open(shape, kernel.def().arity),
+            Some(shape) => mapper_frontier_open(shape, kernel.row().arity),
             None => true,
         };
         match kernel.element_capability() {
@@ -2441,7 +2441,7 @@ const fn kernel_listed(kernel: StdlibKernel, list: &[StdlibKernel]) -> bool {
 pub const fn serving_kernels_agree(kernels: &[StdlibKernel], serving: &[StdlibKernel]) -> bool {
     let mut rest = kernels;
     while let [kernel, tail @ ..] = rest {
-        if kernel.def().serves.is_some() != kernel_listed(*kernel, serving) {
+        if kernel.row().serves.is_some() != kernel_listed(*kernel, serving) {
             return false;
         }
         rest = tail;
@@ -2467,8 +2467,8 @@ const _: () = assert!(serving_kernels_agree(StdlibKernel::ALL, &SERVING_KERNELS)
 /// the refusals (a missing, duplicated or double-listed kernel) through the
 /// same predicate.
 ///
-/// A fixed small number of passes (one per 64-bit word of the discriminant
-/// space), each folding both slices into one scalar bitmask — never a scan
+/// A fixed small number of passes (one per [`COVER_WORD_BITS`]-bit word of the
+/// discriminant space), each folding both slices into one scalar bitmask — never a scan
 /// nested inside a scan over the variants themselves: with over a thousand
 /// variants, a per-row scan there would trip `long_running_const_eval`. A
 /// `const fn` cannot index a slice (panics on out-of-bounds) and slice
@@ -2480,7 +2480,7 @@ const fn covers_every_variant_exactly_once(
     unwired: &[StdlibKernel],
 ) -> bool {
     use strum::EnumCount as _;
-    const WORDS: usize = StdlibKernel::COUNT.div_ceil(u64::BITS as usize);
+    const WORDS: usize = StdlibKernel::COUNT.div_ceil(COVER_WORD_BITS);
     let mut total: usize = 0;
     let mut word = 0_usize;
     while word < WORDS {
@@ -2496,20 +2496,24 @@ const fn covers_every_variant_exactly_once(
     total == StdlibKernel::COUNT
 }
 
-/// Folds the kernels of `kernels` whose discriminant falls in 64-bit `word`
+/// Width of one bitmask word in [`covers_every_variant_exactly_once`]; the
+/// widest scalar, so the pass count over the discriminant space is smallest.
+const COVER_WORD_BITS: usize = u128::BITS as usize;
+
+/// Folds the kernels of `kernels` whose discriminant falls in `word`
 /// into the running `seen` mask, adding one to `counted` per kernel; `None` the
 /// moment a kernel's bit is already set (a double-count).
 const fn mark_word(
     kernels: &[StdlibKernel],
     word: usize,
-    mut seen: u64,
+    mut seen: u128,
     mut counted: usize,
-) -> Option<(u64, usize)> {
+) -> Option<(u128, usize)> {
     let mut rest = kernels;
     while let [kernel, tail @ ..] = rest {
         let bit = *kernel as usize;
-        if bit / 64 == word {
-            let mask = 1_u64 << (bit % 64);
+        if bit / COVER_WORD_BITS == word {
+            let mask = 1_u128 << (bit % COVER_WORD_BITS);
             if seen & mask != 0 {
                 return None;
             }
@@ -10567,21 +10571,22 @@ impl StdlibKernel {
     }
 
     /// Canonical identity + emit metadata for this kernel variant — a projection
-    /// of [`Self::def`] onto the qualifier / name / arity / class / emit subset.
+    /// of [`Self::row`] onto the qualifier / name / arity / class / emit subset.
     ///
     /// The returned [`StdlibDecl`] is `'static` and `Copy` — safe to embed in
-    /// `const` contexts. `def()` is authoritative; this reads it, so the two can
-    /// never disagree.
+    /// `const` contexts. [`Self::def`] reads the same row, so the two can never
+    /// disagree; reading the row directly keeps the scheme axis out of every
+    /// identity lookup.
     #[must_use]
     pub const fn decl(self) -> StdlibDecl {
-        let def = self.def();
+        let row = self.row();
         StdlibDecl {
-            qualifier: def.qualifier,
-            name: def.name,
-            arity: def.arity,
-            class: def.class,
-            emit: def.runtime_fn,
-            arg_order: def.arg_order,
+            qualifier: row.qualifier,
+            name: row.name,
+            arity: row.arity,
+            class: row.class,
+            emit: row.runtime_fn,
+            arg_order: row.arg_order,
         }
     }
 
@@ -10962,7 +10967,7 @@ impl StdlibKernel {
     /// [`KernelClass`]. `None` for the common case (symbol lives in the module
     /// the class declares, or in the always-present base set).
     ///
-    /// A projection of [`Self::def`] onto [`KernelDef::runtime_module`],
+    /// A projection of [`Self::row`] onto its `runtime_module` column,
     /// mirroring [`Self::capability`]'s projection. This closes the module-set
     /// SEAL breach class: a kernel whose `rust_name` resolves to a
     /// feature-module the class does not declare MUST report that module here
@@ -10973,18 +10978,18 @@ impl StdlibKernel {
     /// never as a downstream `cargo` E0425/E0412.
     #[must_use]
     pub const fn required_runtime_module(self) -> Option<RuntimeModule> {
-        self.def().runtime_module
+        self.row().runtime_module
     }
 
     /// This kernel's declared security capability, or `None` when it is pure —
     /// the fact capability inference reads to decide what a program using the
     /// kernel discloses.
     ///
-    /// A projection of [`Self::def`] onto [`KernelDef::capability`], mirroring
+    /// A projection of [`Self::row`] onto its `capability` column, mirroring
     /// [`Self::decl`]'s projection onto the identity subset.
     #[must_use]
     pub const fn capability(self) -> Option<Capability> {
-        self.def().capability
+        self.row().capability
     }
 
     /// The ELEMENT trait bound this kernel imposes, when it is a
@@ -11106,7 +11111,7 @@ impl StdlibKernel {
             | Self::SetFoldr
             | Self::SetPartition => {
                 return Some(match self.scheme_shape() {
-                    Some(shape) if !mapper_frontier_open(shape, self.def().arity) => {
+                    Some(shape) if !mapper_frontier_open(shape, self.row().arity) => {
                         ElementCapability::CloneOk
                     }
                     _ => ElementCapability::MapperFrontierOpen,
@@ -12253,11 +12258,11 @@ impl StdlibKernel {
     /// shape, so no emitted callback re-runs an argument's code inside a closure
     /// the capture analysis never saw.
     ///
-    /// A projection of [`Self::def`] onto [`KernelDef::adapted_slots`],
+    /// A projection of [`Self::row`] onto its `adapted_slots` column,
     /// mirroring [`Self::capability`]'s projection.
     #[must_use]
     pub const fn adapted_slots(self) -> &'static [AdaptedSlot] {
-        self.def().adapted_slots
+        self.row().adapted_slots
     }
 
     /// Whether `slot` is one of [`Self::adapted_slots`].
