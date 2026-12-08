@@ -1764,12 +1764,13 @@ pub const fn unbacked_rows_are_intercepted(
     kernels: &[StdlibKernel],
     intercepted: &[StdlibKernel],
 ) -> bool {
+    use strum::EnumCount as _;
     const WORDS: usize = StdlibKernel::COUNT.div_ceil(COVER_WORD_BITS);
     let mut members = [0_u128; WORDS];
     let mut rest = intercepted;
     while let [kernel, tail @ ..] = rest {
         let bit = *kernel as usize;
-        let Some(word) = members.get_mut(bit / COVER_WORD_BITS) else {
+        let Some((_, [word, ..])) = members.split_at_mut_checked(bit / COVER_WORD_BITS) else {
             return false;
         };
         let mask = 1_u128 << (bit % COVER_WORD_BITS);
@@ -1782,7 +1783,7 @@ pub const fn unbacked_rows_are_intercepted(
     let mut rest = kernels;
     while let [kernel, tail @ ..] = rest {
         let bit = *kernel as usize;
-        let Some(word) = members.get(bit / COVER_WORD_BITS) else {
+        let Some((_, [word, ..])) = members.split_at_checked(bit / COVER_WORD_BITS) else {
             return false;
         };
         let member = *word & (1_u128 << (bit % COVER_WORD_BITS)) != 0;

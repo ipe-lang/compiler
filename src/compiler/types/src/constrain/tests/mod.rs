@@ -2056,7 +2056,7 @@ mod veneer_class_tests {
                 if Builder::key_obligation_for(kernel).is_some() {
                     continue;
                 }
-                if matches!(kernel.scheme_status(), SchemeStatus::Unbacked) {
+                if matches!(kernel.scheme_status(), ipe_kernels::SchemeStatus::Unbacked) {
                     let site = format!("{dotted}.{stub}");
                     let found = unbacked_failures(&mut builder, &site, (kernel, dummy), &ann.value);
                     failures.extend(found);
