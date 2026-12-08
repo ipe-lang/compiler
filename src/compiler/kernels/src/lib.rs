@@ -1752,7 +1752,7 @@ const _: () = assert!(
 ///
 /// An `Unbacked` row left out of the exemption fails the build:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0080
 /// use ipe_kernels::{StdlibKernel, unbacked_rows_are_intercepted};
 /// const _: () = assert!(unbacked_rows_are_intercepted(
 ///     StdlibKernel::ALL,
