@@ -458,13 +458,9 @@ impl RuntimeFeature {
     /// row against both manifests in both directions.
     pub const fn vendored_projection(self) -> &'static [&'static str] {
         match self {
-            Self::Async
-            | Self::Url
-            | Self::Compression
-            | Self::CacheKernel
-            | Self::Regex
-            | Self::Uuid
-            | Self::Random => &[],
+            Self::Async | Self::Url | Self::CacheKernel | Self::Uuid | Self::Random => &[],
+            Self::Compression => &["compression"],
+            Self::Regex => &["regex"],
             Self::Json => &["json", "serde"],
             Self::DbSqlite => &[
                 "db",
@@ -534,6 +530,7 @@ impl RuntimeFeature {
                 "encoding",
                 "json",
                 "log",
+                "regex",
                 "secret",
                 "serde",
                 "time-core",

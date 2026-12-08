@@ -25,13 +25,9 @@ use syn::{
     Arm, Attribute, Expr, Field, FieldValue, Ident, ImplItem, Item, Macro, Stmt, TraitItem, Variant,
 };
 
-#[path = "support/cfg_scan.rs"]
-mod cfg_scan;
-use cfg_scan::{cfg_test_only, expr_attrs, impl_item_attrs, item_attrs, trait_item_attrs};
+use crate::cfg_scan::{cfg_test_only, expr_attrs, impl_item_attrs, item_attrs, trait_item_attrs};
 
-#[path = "support/source_tree.rs"]
-mod source_tree;
-use source_tree::rust_sources;
+use crate::source_tree::rust_sources;
 
 /// The variable a standalone app's base is read from.
 const BASE_VAR: &str = "IPE_WEB_BASE_PATH";

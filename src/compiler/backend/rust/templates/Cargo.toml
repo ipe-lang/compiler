@@ -123,6 +123,13 @@ server = ["dep:futures-util"]
 jwt = []
 csv = []
 locale = []
+# Declared inert for the vendored `env_registry`'s `cfg!(feature = "compression")`
+# / `cfg!(feature = "regex")` reads, which decide whether the startup check
+# judges that subsystem's variables. The `compression` / `regex_kernel` modules
+# are declared by their `ipe_runtime/mod.rs` append and their crates added by
+# their augmenter; the last augmenter promotes the feature with them.
+compression = []
+regex = []
 alloc_dlmalloc = ["dep:dlmalloc"]
 alloc_mimalloc = ["dep:mimalloc"]
 

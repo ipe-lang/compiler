@@ -573,12 +573,12 @@ fn emit_web_app_inner(
 fn web_store_args() -> String {
     format!(
         "ipe_runtime::system::system_getenv_or(\
-         ::std::string::String::from(\"{store}\"), ::std::string::String::from(\"memory\")), \
+         ::std::string::String::from({store}), ::std::string::String::from(\"memory\")), \
          ipe_runtime::system::system_getenv_or(\
-         ::std::string::String::from(\"{store_path}\"), ::std::string::String::new()), \
+         ::std::string::String::from({store_path}), ::std::string::String::new()), \
          IPE_WEB_MODEL_SCHEMA_TAG",
-        store = ipe_runtime_rust::env_registry::web::WEB_STORE.name(),
-        store_path = ipe_runtime_rust::env_registry::web::WEB_STORE_PATH.name(),
+        store = rust_str_lit(ipe_runtime_rust::env_registry::web::WEB_STORE.name()),
+        store_path = rust_str_lit(ipe_runtime_rust::env_registry::web::WEB_STORE_PATH.name()),
     )
 }
 
@@ -4315,5 +4315,26 @@ mod web_store_args_tests {
             2,
             "both store reads must use `system::system_getenv_or`: {args}"
         );
+    }
+
+    /// Each registry name reaches the emitted source as one Rust string
+    /// literal the literal owner renders from the registry key itself.
+    #[test]
+    fn web_store_names_are_the_registry_keys_as_literals() {
+        let args = web_store_args();
+        for name in [
+            ipe_runtime_rust::env_registry::web::WEB_STORE.name(),
+            ipe_runtime_rust::env_registry::web::WEB_STORE_PATH.name(),
+        ] {
+            let read = format!(
+                "::std::string::String::from({})",
+                ipe_intern::rust_str_lit(name)
+            );
+            assert_eq!(
+                args.matches(read.as_str()).count(),
+                1,
+                "{name} must be spliced once as `{read}`: {args}"
+            );
+        }
     }
 }
