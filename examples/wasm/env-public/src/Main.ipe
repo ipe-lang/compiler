@@ -3,7 +3,7 @@ module Main exposing (main)
 -- `Ipe.Env.public` — build-time-embedded public config, exercised end-to-end
 -- in a real browser: `API_BASE_URL` is allowlisted in this project's
 -- `ipe.toml` `[wasm] publicEnv` and embedded at `cargo build` time via
--- `option_env!`; `IPE_AUTH_TOKEN_SECRET` is named directly here (NOT
+-- `option_env!`; the secret `IPE_ADMIN_TOKEN` is named directly here (NOT
 -- allowlisted — `ipe.toml` would refuse it at parse time if it were) to
 -- prove the kernel returns `Nothing` for any key outside the allowlist,
 -- never a live read of the raw process/host environment.
@@ -33,7 +33,7 @@ type alias Model =
 init : WebReq -> ( Model, Cmd Msg )
 init _req =
     ( { apiBaseUrl = Maybe.withDefault "(none)" (Env.public "API_BASE_URL")
-      , secretProbe = Maybe.withDefault "(none)" (Env.public "IPE_AUTH_TOKEN_SECRET")
+      , secretProbe = Maybe.withDefault "(none)" (Env.public "IPE_ADMIN_TOKEN")
       }
     , Cmd.none
     )
@@ -61,7 +61,7 @@ view model =
             ]
         , Ui.row
             [ Ui.spacing 12 ]
-            [ Ui.el [] (Ui.text "IPE_AUTH_TOKEN_SECRET (must read as none):")
+            [ Ui.el [] (Ui.text "IPE_ADMIN_TOKEN (must read as none):")
             , Ui.el [ Ui.htmlAttribute "id" "secret-probe" ] (Ui.text model.secretProbe)
             ]
         ]

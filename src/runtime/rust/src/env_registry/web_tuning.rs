@@ -75,23 +75,6 @@ pub const AUTH_SLIDE_WINDOW: CeilingKey = CeilingKey::new(
     },
 );
 
-/// The `IPE_AUTH_TOKEN_SECRET` setting.
-pub const AUTH_TOKEN_SECRET: TextKey = TextKey::new(
-    "IPE_AUTH_TOKEN_SECRET",
-    "unset",
-    Doc {
-        class: Class::Secret,
-        feature: Feature::Always,
-        lifetime: Lifetime::AtUse,
-        subsystem: Subsystem::Web,
-        purpose: "Not read by the runtime. A session token is signed with the secret \
-                  the program passes to `Auth.signToken` and `Auth.verifyToken`, which \
-                  refuse one under 32 bytes; a program that sources it from this \
-                  variable reads it with `App.fromEnvRequired`. Provide it via your \
-                  secret manager; never commit.",
-    },
-);
-
 /// The `IPE_REVOCATION_CAPACITY` setting.
 pub const REVOCATION_CAPACITY: CeilingKey = CeilingKey::new(
     EnvCeiling::new(
@@ -402,7 +385,6 @@ pub const ENTRIES: &[EnvEntry] = &[
     AUTH_MAX_LIFETIME.entry(),
     AUTH_REVOCATION.entry(),
     AUTH_SLIDE_WINDOW.entry(),
-    AUTH_TOKEN_SECRET.entry(),
     REVOCATION_CAPACITY.entry(),
     WEB_BANNER.entry(),
     WEB_BASE_PATH.entry(),
