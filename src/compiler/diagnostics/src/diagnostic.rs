@@ -1194,6 +1194,14 @@ pub enum CodecAutoRejection {
     /// carrier, or otherwise has no derivable leaf codec. The escape is an
     /// explicit `Codec` (`taggedUnion`/`varN` for a data ADT).
     UnsupportedField,
+    /// A derived record holds more fields than one decoder pipeline feeds its
+    /// constructor. The escape is grouping the fields into nested records.
+    TooManyFields {
+        /// The record's field count.
+        fields: usize,
+        /// The widest record one derived decoder builds.
+        max: usize,
+    },
 }
 
 /// Why an IPE-N0044 `CustomElement.fromFile` use is refused.
@@ -2161,6 +2169,41 @@ impl CalleeDemand {
     }
 }
 
+/// The decoder family whose `succeed` a refused constructor was given, as IPE-L0121 names it.
+///
+/// Each family names its own `succeed` and `map2`, so the remedy a refusal
+/// renders is one that type-checks in the user's family.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum DecodeFamily {
+    /// `Ipe.Json.Decode`, stepped by `Json.Decode.Pipeline.required`.
+    JsonDecode,
+    /// `Ipe.Config`, stepped by `Json.Decode.Pipeline.required` (one carrier with `Json.Decode`).
+    Config,
+    /// `Ipe.Db.Decode`, stepped by `Db.Decode.required`.
+    DbDecode,
+}
+
+impl DecodeFamily {
+    /// The family's module as user code names it: `Json.Decode`, `Config`, `Db.Decode`.
+    #[must_use]
+    pub const fn module(self) -> &'static str {
+        match self {
+            Self::JsonDecode => "Json.Decode",
+            Self::Config => "Config",
+            Self::DbDecode => "Db.Decode",
+        }
+    }
+
+    /// The pipeline step that feeds one field to a `succeed` constructor of this family.
+    #[must_use]
+    pub const fn pipeline_step(self) -> &'static str {
+        match self {
+            Self::JsonDecode | Self::Config => "Json.Decode.Pipeline.required",
+            Self::DbDecode => "Db.Decode.required",
+        }
+    }
+}
+
 /// Errors raised during lowering / emission: "not supported yet" or
 /// "inadmissible for the target" — distinct from `CompilerBug` ("the compiler is
 /// broken").
@@ -2209,10 +2252,17 @@ pub enum LowerError {
     /// for [`LowerError::BackendNestingTooDeep`]; it stays `None` for a type
     /// rendered outside any function body.
     BackendTypeTooDeep { limit: u16, func: Option<EmitSite> },
-    /// `JsonDec.succeed` / `Db.Decode.succeed` constructor has more than 10
-    /// parameters, which exceeds the `curry1`..`curry10` helpers in the runtime.
-    /// [IPE-L0121]
-    DecodeSucceedArityTooHigh { n: usize },
+    /// A `Json.Decode`, `Config` or `Db.Decode` `succeed` is given a constructor
+    /// of more parameters than a decoder pipeline takes. The span is the
+    /// `succeed` call. [IPE-L0121]
+    DecodeSucceedArityTooHigh {
+        /// The constructor's parameter count.
+        n: usize,
+        /// The widest constructor a pipeline takes.
+        max: usize,
+        /// The family whose `succeed` was called, naming the remedy's `map2`.
+        family: DecodeFamily,
+    },
     /// A `Web.route` pattern has a different number of `:param` segments than
     /// the page-constructor has payload fields. The extra params would be
     /// silently discarded or the constructor could never be fully applied.
@@ -4194,15 +4244,18 @@ fn lower_help(msg: &LowerError) -> Vec<HelpLine> {
                 )]
             })
         }
-        LowerError::DecodeSucceedArityTooHigh { n } => vec![HelpLine::Note(
-            format!(
-                "the constructor passed to `succeed` has {n} parameters; \
-                 the runtime's `curry1`..`curry10` helpers cap at 10. \
-                 Split the record into multiple smaller decoders and combine \
-                 them with `andThen`, or reduce the field count below 10."
-            )
-            .into_boxed_str(),
-        )],
+        LowerError::DecodeSucceedArityTooHigh { max, family, .. } => {
+            let module = family.module();
+            vec![HelpLine::Note(
+                format!(
+                    "split the record into sub-records of at most {max} fields each, \
+                     decode each sub-record with its own `{module}.succeed` pipeline \
+                     (`|> {step} ...`), and join the sub-records with `{module}.map2`",
+                    step = family.pipeline_step(),
+                )
+                .into_boxed_str(),
+            )]
+        }
         LowerError::RouteParamCountMismatch {
             pattern,
             param_count,

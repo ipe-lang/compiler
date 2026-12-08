@@ -571,9 +571,9 @@ code! {
     /// a Web/Terminal/WebView app Model is not admissible for that app shape's
     /// runtime bound (Web needs serde+Clone+PartialEq; Terminal/WebView need Clone)
     IPE_L0120 = "IPE-L0120", "app Model is not admissible for this app shape", "IPE-L0120";
-    /// `JsonDec.succeed` / `Db.Decode.succeed` constructor arity exceeds 10
-    /// (the maximum supported by `curry1`..`curry10` in the runtime)
-    IPE_L0121 = "IPE-L0121", "`JsonDec.succeed` / `Db.Decode.succeed` constructor arity exceeds 10", "IPE-L0121";
+    /// a `Json.Decode` / `Config` / `Db.Decode` `succeed` constructor takes more
+    /// fields than a decoder pipeline does
+    IPE_L0121 = "IPE-L0121", "`succeed` constructor takes more fields than a decoder pipeline", "IPE-L0121";
     /// `Web.route` pattern `:param` count does not match the page-constructor
     /// payload count; the route can never deliver the right number of arguments
     IPE_L0122 = "IPE-L0122", "`Web.route` `:param` count does not match page-constructor payload count", "IPE-L0122";

@@ -1828,6 +1828,86 @@ const _: () = assert!(
     "a kernel whose scheme yields a Program / WebApp carrier must be StdlibKernel::is_app_entry, and only those",
 );
 
+/// The widest constructor a decoder `succeed` takes (`Json.Decode`, `Config`, `Db.Decode`).
+///
+/// The runtime curries a `succeed` constructor through one helper per
+/// parameter count, named in [`DECODE_SUCCEED_CURRY_FNS`]; a wider constructor
+/// has no helper and is refused at lowering (IPE-L0121).
+pub const DECODE_SUCCEED_MAX_ARITY: usize = 32;
+
+/// The runtime `ipe_runtime::json` helper currying an N-parameter `succeed` constructor, at index N - 1.
+pub const DECODE_SUCCEED_CURRY_FNS: [&str; DECODE_SUCCEED_MAX_ARITY] = [
+    "curry1", "curry2", "curry3", "curry4", "curry5", "curry6", "curry7", "curry8", "curry9",
+    "curry10", "curry11", "curry12", "curry13", "curry14", "curry15", "curry16", "curry17",
+    "curry18", "curry19", "curry20", "curry21", "curry22", "curry23", "curry24", "curry25",
+    "curry26", "curry27", "curry28", "curry29", "curry30", "curry31", "curry32",
+];
+
+/// The runtime helper currying a `succeed` constructor of `arity` parameters, if one exists.
+#[must_use]
+pub fn decode_succeed_curry_fn(arity: usize) -> Option<&'static str> {
+    DECODE_SUCCEED_CURRY_FNS.get(arity.checked_sub(1)?).copied()
+}
+
+/// The ASCII decimal digit spelling `digit` (`0..=9`).
+const fn decimal_digit(digit: usize) -> u8 {
+    match digit {
+        0 => b'0',
+        1 => b'1',
+        2 => b'2',
+        3 => b'3',
+        4 => b'4',
+        5 => b'5',
+        6 => b'6',
+        7 => b'7',
+        8 => b'8',
+        _ => b'9',
+    }
+}
+
+/// Whether `digits` spell `value` in decimal, with no leading zero.
+const fn decimal_spells(digits: &[u8], value: usize) -> bool {
+    let mut rest = digits;
+    let mut left = value;
+    while let [head @ .., last] = rest {
+        if *last != decimal_digit(left % 10) {
+            return false;
+        }
+        rest = head;
+        left /= 10;
+        if left == 0 {
+            return rest.is_empty();
+        }
+    }
+    false
+}
+
+/// Whether `names` is `curry1`, `curry2`, ... in order, one per parameter count.
+#[must_use]
+pub const fn curry_fns_are_ordinal(names: &[&str]) -> bool {
+    let mut rest = names;
+    let mut arity = 1;
+    while let [name, tail @ ..] = rest {
+        let spelled = match name.as_bytes() {
+            [b'c', b'u', b'r', b'r', b'y', digits @ ..] => decimal_spells(digits, arity),
+            _ => false,
+        };
+        if !spelled {
+            return false;
+        }
+        rest = tail;
+        arity += 1;
+    }
+    true
+}
+
+// IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — compile-time `const` assertion (not a runtime panic); fails the BUILD if the `succeed` curry table drifts from `curry1`..`curryN` at `DECODE_SUCCEED_MAX_ARITY`, the decode-succeed arity SSOT [ledger #boundary]
+#[allow(clippy::assertions_on_constants)] // the constant IS the tripwire
+const _: () = assert!(
+    curry_fns_are_ordinal(&DECODE_SUCCEED_CURRY_FNS),
+    "DECODE_SUCCEED_CURRY_FNS must name curry1..curryN for N = DECODE_SUCCEED_MAX_ARITY, in order",
+);
+
 /// The scheme variable an app entry binds to its app's `Model`.
 pub const APP_MODEL_VAR: u8 = 0;
 

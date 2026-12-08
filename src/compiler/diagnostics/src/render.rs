@@ -1184,9 +1184,10 @@ fn lower_prose(msg: &LowerError) -> String {
         LowerError::BackendTypeTooDeep { .. } => {
             "A type here nests deeper than I can compile.".to_string()
         }
-        LowerError::DecodeSucceedArityTooHigh { .. } => {
-            "This decoder builds a value with more fields than I can wire up at once.".to_string()
-        }
+        LowerError::DecodeSucceedArityTooHigh { family, .. } => format!(
+            "This `{}.succeed` constructor takes more fields than a decoder pipeline can.",
+            family.module()
+        ),
         LowerError::RouteParamCountMismatch { .. } => {
             "This route's `:param` segments don't line up with its page constructor.".to_string()
         }
@@ -2358,6 +2359,18 @@ fn name_label(msg: &NameError) -> Option<String> {
                      handle, or an effect/decoder carrier). Write the codec explicitly — use \
                      `Codec.taggedUnion` / `varN` for a data ADT"
                 ),
+                CodecAutoRejection::TooManyFields { fields, max } => {
+                    let record = if field.is_empty() {
+                        "the witness record".to_string()
+                    } else {
+                        format!("the record in field `{field}`")
+                    };
+                    format!(
+                        "{record} has {fields} fields, and a derived codec decodes at most {max} \
+                         fields per record. Group the fields into nested records of at most \
+                         {max} fields each: `Codec.auto` derives a nested record field too"
+                    )
+                }
             };
             Some(why)
         }
@@ -2705,8 +2718,8 @@ fn lower_label(msg: &LowerError) -> String {
                 )
             },
         ),
-        LowerError::DecodeSucceedArityTooHigh { n } => {
-            format!("`succeed` constructor has {n} parameters; the `curry1`..`curry10` cap is 10")
+        LowerError::DecodeSucceedArityTooHigh { n, max, .. } => {
+            format!("this constructor takes {n} fields; a decoder pipeline takes at most {max}")
         }
         LowerError::RouteParamCountMismatch {
             pattern,
