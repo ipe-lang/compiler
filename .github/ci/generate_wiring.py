@@ -387,6 +387,33 @@ def verdict_job(v: Verdict, jobs: dict, checkout: str, where: str) -> str:
     return text
 
 
+# A job key of a generated region: the region holds whole jobs at this indent.
+_REGION_JOB = re.compile(r"  ([^\s#:][^:]*):[ \t]*\n?")
+
+
+def context_jobs(jobs: dict, lines: list[str], spans: list[Region], generated: dict) -> dict[str, list[str]]:
+    """The non-matrix jobs of each context of a watcher workflow, read only
+    from what a run does not regenerate: the committed jobs outside every
+    region and the jobs `generated` (the parsed text the run writes into the
+    regions), each under its `name:`, else its id. A hand-edited job inside a
+    region names no context: it is drift, never an input."""
+    in_region = {
+        m.group(1)
+        for r in spans
+        for line in lines[r.start : r.stop]
+        if (m := _REGION_JOB.fullmatch(line))
+    }
+    by_ctx: dict[str, list[str]] = {}
+    sources = [(jid, job) for jid, job in jobs.items() if str(jid) not in in_region]
+    for jid, job in [*sources, *generated.items()]:
+        if not isinstance(job, dict) or isinstance(job.get("strategy"), dict):
+            continue
+        name_ = job.get("name", jid)
+        if isinstance(name_, str):
+            by_ctx.setdefault(name_, []).append(str(jid))
+    return by_ctx
+
+
 def regions(lines: list[str], path: str) -> list[Region]:
     """Every marked region of a file, in order; an unclosed, nested,
     misspelt or repeated marker is refused."""
@@ -502,23 +529,24 @@ def plan(root: str = GITHUB_ROOT) -> Plan:
                         raise Refused(f"{where}: test_watchers names {p!r}, which is not a {WATCHER_WORKFLOW} producer job")
                     parts.append(watcher_job(p, _context(p, jobs[p], where), checkout))
                 bodies[label] = "\n".join(parts)
-            elif label == CHEAP_RED_LABEL:
-                by_ctx: dict[str, list[str]] = {}
-                for jid, job in jobs.items():
-                    if isinstance(job, dict) and not isinstance(job.get("strategy"), dict):
-                        name_ = job.get("name", jid)
-                        if isinstance(name_, str):
-                            by_ctx.setdefault(name_, []).append(str(jid))
-                needs = []
-                for ctx in check_contexts:
-                    hit = by_ctx.get(ctx, [])
-                    if len(hit) != 1:
-                        raise Refused(f"{where}: check context {ctx!r} is the context of {len(hit)} non-matrix jobs, not one")
-                    needs.append(f"      - {hit[0]}\n")
-                bodies[label] = "".join(needs)
-            else:
+            elif label != CHEAP_RED_LABEL:
                 v = next(v for v in verdicts if v.producer == name and label == f"{VERDICT_LABEL} {v.job}")
                 bodies[label] = verdict_job(v, jobs, checkout, where)
+        if CHEAP_RED_LABEL in got:
+            # After every other region: a generated job's context is read
+            # from the very text this run writes for it.
+            where = f"{rel}: region {CHEAP_RED_LABEL!r}"
+            generated = {
+                jid: job for body in bodies.values() if body for jid, job in generated_jobs(body).items()
+            }
+            by_ctx = context_jobs(jobs, lines, spans, generated)
+            needs = []
+            for ctx in check_contexts:
+                hit = by_ctx.get(ctx, [])
+                if len(hit) != 1:
+                    raise Refused(f"{where}: check context {ctx!r} is the context of {len(hit)} non-matrix jobs, not one")
+                needs.append(f"      - {hit[0]}\n")
+            bodies[CHEAP_RED_LABEL] = "".join(needs)
         for label, r in got.items():
             if "".join(lines[r.start : r.stop]) != bodies[label]:
                 continue

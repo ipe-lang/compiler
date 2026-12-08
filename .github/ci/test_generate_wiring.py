@@ -24,6 +24,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -171,6 +172,29 @@ class TestHandEditsDrift(_Scratch):
     def test_hand_edited_cheap_red_need(self) -> None:
         self.edit(CI, "      - quick-check\n      - artifact-guard\n", "      - artifact-guard\n")
         self.assertDrift(".github/workflows/ci.yml: region 'cheap-red-needs' differs from its generated text")
+
+    def test_hand_edited_verdict_name_feeds_no_cheap_red_context(self) -> None:
+        """A verdict's `name:` edited inside its region to a cheap-red
+        context is drift of that region; the cheap-red `needs:` still reads
+        the context's one job outside every region."""
+        self.edit(CI, "  seal-slice:\n    name: seal-slice\n", "  seal-slice:\n    name: quick-check\n")
+        self.assertDrift(".github/workflows/ci.yml: region 'verdict seal-slice' differs from its generated text")
+
+    def test_generated_job_context_is_read_from_its_generated_text(self) -> None:
+        """The cheap-red map reads a generated job's context from the text
+        the run writes for it, never from a second spelling of that rule: a
+        verdict generated under a cheap-red context's name makes that
+        context two jobs', refused."""
+        verdict_job = gw.verdict_job
+
+        def renamed(v: gw.Verdict, *a: object) -> str:
+            text = verdict_job(v, *a)  # type: ignore[arg-type]
+            if v.job != "seal-slice":
+                return text
+            return text.replace(f"    name: {gw.yaml_scalar(v.context)}\n", "    name: quick-check\n", 1)
+
+        with mock.patch.object(gw, "verdict_job", renamed):
+            self.assertRefused("check context 'quick-check' is the context of 2 non-matrix jobs, not one")
 
     def test_hand_edited_required_set(self) -> None:
         self.edit(REQUIRED_SET, '"context": "fmt"', '"context": "fmt-renamed"')

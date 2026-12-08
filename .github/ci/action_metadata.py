@@ -536,18 +536,13 @@ def fetch_record(key: RecordKey, paths: set[tuple[str, ...]]) -> dict[str, GitOb
 
 
 def _load_verifier():
-    """The verifier module, which owns the step traversal `remote_pins` reads."""
-    import importlib.util  # noqa: PLC0415
+    """The check module that owns the step traversal `remote_pins` reads."""
+    import importlib  # noqa: PLC0415
 
     sys.modules.setdefault("action_metadata", sys.modules[__name__])
-    if "verify_manifest" in sys.modules:
-        return sys.modules["verify_manifest"]
-    spec = importlib.util.spec_from_file_location("verify_manifest", os.path.join(HERE, "verify-manifest.py"))
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["verify_manifest"] = mod
-    spec.loader.exec_module(mod)
-    return mod
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    return importlib.import_module("manifest_checks.workflow_steps")
 
 
 def write(records_dir: str = RECORDS_DIR) -> int:
