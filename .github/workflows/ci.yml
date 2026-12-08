@@ -229,6 +229,10 @@ jobs:
         run: python3 .github/ci/test_example_contract.py -v
       - name: The derived required-set is in sync with the manifest
         run: python3 .github/ci/check_required_set.py
+      - name: The generated CI wiring matches its sources of truth
+        run: python3 .github/ci/generate_wiring.py --check
+      - name: Prove the CI wiring generator refusals (unit tests)
+        run: python3 .github/ci/test_generate_wiring.py -v
 
   # Cargo.lock must agree with the version Cargo.toml declares. Fail-closed
   # backstop to the release-please sync-cargo-lock job: a version-desynced tree
@@ -516,6 +520,7 @@ jobs:
         run: cargo nextest run -p ipe --test registry_admission --profile ci
 
   # Required context for `registry-admission-run`: the phase verdict (see the header).
+  # >>> generated: verdict registry-admission (python3 .github/ci/generate_wiring.py --write)
   registry-admission:
     name: registry-admission
     runs-on: ubuntu-latest
@@ -535,6 +540,7 @@ jobs:
           phase: tests
           tier: ${{ needs.changes.outputs.tests }}
           scope: ${{ needs.changes.outputs.code }}
+  # <<< generated: verdict registry-admission
 
   # The release workflow's Linux targets, type-checked before a release is cut:
   # each release leg's `cargo build` is a `cargo check` here, on the same runner,
@@ -572,6 +578,7 @@ jobs:
         run: cargo check --release --locked --features wasi_run --target "$TARGET" -p ipe -p ipe-ffi-inspector
 
   # Required context for the release-target jobs: the phase verdict (see the header).
+  # >>> generated: verdict release-targets (python3 .github/ci/generate_wiring.py --write)
   release-targets:
     name: release-targets
     runs-on: ubuntu-latest
@@ -591,6 +598,7 @@ jobs:
           phase: tests
           tier: ${{ needs.changes.outputs.tests }}
           scope: ${{ needs.changes.outputs.code }}
+  # <<< generated: verdict release-targets
 
   # Fast fail-fast compile check. A non-compiling PR turns this red in ~a minute
   # (no test link, no emit), so the expensive downstream jobs (seal-smoke and
@@ -713,7 +721,9 @@ jobs:
       - run: cargo clippy -p ipe-runtime-rust --no-default-features --features async,control-wire,dev-posture,random,tui --all-targets -- -D warnings
 
   # Required context for `runtime-feature-combos-run`: the phase verdict (see the header).
+  # >>> generated: verdict runtime-feature-combos (python3 .github/ci/generate_wiring.py --write)
   runtime-feature-combos:
+    name: runtime-feature-combos
     runs-on: ubuntu-latest
     needs: [changes, runtime-feature-combos-run]
     if: always()
@@ -731,6 +741,7 @@ jobs:
           phase: tests
           tier: ${{ needs.changes.outputs.tests }}
           scope: ${{ needs.changes.outputs.emit }}
+  # <<< generated: verdict runtime-feature-combos
 
   # WASM floor: the pure kernel set (incl. the whole Ipe.Ui render surface) and
   # the json leg must keep compiling to wasm32-unknown-unknown — the substrate
@@ -813,8 +824,9 @@ jobs:
           tool: wasm-bindgen@0.2.126
       # Each cell of .github/ci/test-claims.yml this job owns runs here, piped
       # into its count proof: the step is red unless the runner reports
-      # exactly the cell's `expect_tests` passing tests (verify-manifest check
-      # 20 proves each count equals its cell's).
+      # exactly the cell's `expect_tests` passing tests (`ci/generate_wiring.py
+      # --write` writes each count from its cell; verify-manifest check 20
+      # proves they agree).
       - name: Self-test the count proof
         if: needs.changes.outputs.release_only != 'true'
         run: python3 tools/scripts/wasm-test/test_wasm_test_count.py
@@ -1101,7 +1113,9 @@ jobs:
   # `wasi-confinement-macos` and the Windows job `windows-test` passed. Branch protection lists this job, so a
   # matrix expansion never silently drops a required check. The `always()` guard
   # makes a skipped/failed dependency a FAILURE here, never a false green.
+  # >>> generated: verdict test (python3 .github/ci/generate_wiring.py --write)
   test:
+    name: test
     runs-on: ubuntu-latest
     needs: [changes, test-prep, test-run, wasi-run, wasi-confinement-macos, windows-test]
     if: always()
@@ -1123,6 +1137,7 @@ jobs:
           phase: tests
           tier: ${{ needs.changes.outputs.tests }}
           scope: ${{ needs.changes.outputs.code }}
+  # <<< generated: verdict test
 
   # SEAL smoke — the fast required proxy for THE SEAL. Build the compiler, then
   # take ONE small `cli` example end to end: `ipe dev build` → `cargo build` the
@@ -1181,7 +1196,9 @@ jobs:
           echo "$OUT" | grep -q 'Hello, Ipê!'
 
   # Required context for `seal-smoke-run`: the phase verdict (see the header).
+  # >>> generated: verdict seal-smoke (python3 .github/ci/generate_wiring.py --write)
   seal-smoke:
+    name: seal-smoke
     runs-on: ubuntu-latest
     needs: [changes, seal-smoke-run]
     if: always()
@@ -1199,6 +1216,7 @@ jobs:
           phase: tests
           tier: ${{ needs.changes.outputs.tests }}
           scope: ${{ needs.changes.outputs.code }}
+  # <<< generated: verdict seal-smoke
 
   # First-party shape examples — the representative user-facing gate. Every
   # committed example under examples/shapes/ (one per shape: script, terminal,
@@ -1396,7 +1414,9 @@ jobs:
           retention-days: 14
 
   # Required context for `runtime-full-features-run`: the phase verdict (see the header).
+  # >>> generated: verdict runtime-full-features (python3 .github/ci/generate_wiring.py --write)
   runtime-full-features:
+    name: runtime-full-features
     runs-on: ubuntu-latest
     needs: [changes, runtime-full-features-run]
     if: always()
@@ -1414,6 +1434,7 @@ jobs:
           phase: tests
           tier: ${{ needs.changes.outputs.tests }}
           scope: ${{ needs.changes.outputs.emit }}
+  # <<< generated: verdict runtime-full-features
 
   # ── Sanitizers (the UB net) ─────────────────────────────────────────────────
   # ASAN (AddressSanitizer + LeakSanitizer): memory-safety UB — out-of-bounds,
@@ -1498,6 +1519,7 @@ jobs:
 
   # Stable aggregation gate for the sharded ASAN run: the post-merge phase
   # verdict over every shard.
+  # >>> generated: verdict asan-all (python3 .github/ci/generate_wiring.py --write)
   asan-all:
     name: asan-all
     runs-on: ubuntu-latest
@@ -1517,6 +1539,7 @@ jobs:
           phase: post_merge
           tier: ${{ needs.changes.outputs.post_merge }}
           scope: ${{ needs.changes.outputs.sanitize }}
+  # <<< generated: verdict asan-all
 
   # TSAN (ThreadSanitizer): data races / concurrency UB. Focused on the
   # concurrency-bearing crates — `ipe-runtime-rust` (the async task runtime,
@@ -1714,6 +1737,7 @@ jobs:
   # A bare, stable `name` so the required-check context is exactly `e2e-all`
   # (branch protection matches the check name literally; a parenthetical would
   # make the required-context string brittle).
+  # >>> generated: verdict e2e-all (python3 .github/ci/generate_wiring.py --write)
   e2e-all:
     name: e2e-all
     runs-on: ubuntu-latest
@@ -1740,6 +1764,7 @@ jobs:
           tier: ${{ needs.changes.outputs.tests }}
           scope: ${{ needs.changes.outputs.code }}
           scopes: android-shell-build=${{ needs.changes.outputs.mobile }}
+  # <<< generated: verdict e2e-all
 
   # ── SEAL slice ────────────────────────────────────────────────────────────
   # The e2e shard coverage proof: `tools/scripts/e2e-shard-cover.py` lists the
@@ -1782,6 +1807,7 @@ jobs:
   # shards, which run every archived test under IPE_E2E=1, and over
   # `seal-slice-cover`, the proof that they do. A red, cancelled or wrongly
   # skipped shard or cover fails it.
+  # >>> generated: verdict seal-slice (python3 .github/ci/generate_wiring.py --write)
   seal-slice:
     name: seal-slice
     runs-on: ubuntu-latest
@@ -1803,6 +1829,7 @@ jobs:
           phase: tests
           tier: ${{ needs.changes.outputs.tests }}
           scope: ${{ needs.changes.outputs.code }}
+  # <<< generated: verdict seal-slice
 
   # Vendored-emit SEAL gate: runs the `seal_modset` suite under the vendored
   # runtime-source emit model (`IPE_RUNTIME_VENDORED=1`). The normal e2e shards
@@ -2286,12 +2313,13 @@ jobs:
   # fork PR rather than attempted and denied.
   #
   # `.github/ci/deterministic-checks.json` is the SSOT of (job, check step)
-  # pairs; `ci/verify-manifest.py` (run in the
-  # required `artifact-guard` job) fails the build if this job's `needs:` differs from
-  # that file's job set or a listed step name is not in the job's steps.
+  # pairs; `ci/generate_wiring.py --write` writes this job's `needs:` from it,
+  # and the required `artifact-guard` job fails the build if they differ or a
+  # listed step name is not in the job's steps.
   cancel-on-cheap-red:
     runs-on: ubuntu-latest
     needs:
+      # >>> generated: cheap-red-needs (python3 .github/ci/generate_wiring.py --write)
       - fmt
       - clippy
       - quick-check
@@ -2304,6 +2332,7 @@ jobs:
       - cli-docs-drift
       - requirements-docs-drift
       - cli-transcripts-drift
+      # <<< generated: cheap-red-needs
     if: >-
       failure() &&
       github.event_name == 'pull_request' &&
@@ -2363,10 +2392,11 @@ jobs:
   # the queue sees a red, never a missing context. Under fail-fast a second,
   # unrelated red in the same entry may go unreported until the next entry.
   #
-  # `ci/verify-manifest.py` generates each watcher's exact job from the SSOT
-  # and refuses a missing, unlisted or reshaped one (an extra permission, an
-  # `if:` without `failure()` or the merge-group marker, a cancel not gated
-  # on the proof's exact `true`).
+  # `ci/generate_wiring.py --write` writes each watcher's exact job from the
+  # SSOT; `ci/verify-manifest.py` refuses a missing, unlisted or reshaped one
+  # (an extra permission, an `if:` without `failure()` or the merge-group
+  # marker, a cancel not gated on the proof's exact `true`).
+  # >>> generated: test-watchers (python3 .github/ci/generate_wiring.py --write)
   cancel-on-test-red-windows-test:
     runs-on: ubuntu-latest
     needs: [changes, windows-test]
@@ -2645,6 +2675,7 @@ jobs:
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
         run: gh run cancel "$RUN_ID" --repo "$REPO" || echo "::warning::gh run cancel failed for run $RUN_ID."
+  # <<< generated: test-watchers
 
   # Headless-browser behaviour gate for Ipe.Browser.Geolocation +
   # Ipe.Browser.Clipboard — the three flows a raw TcpStream HTTP test cannot
