@@ -26,7 +26,7 @@ mod registry_phase_c_tests {
     ) -> bool {
         let constrained = builder.constrain_var_kernel(Some(kernel), dummy, dummy, Span::DUMMY);
         builder.constraints.clear();
-        constrained.is_err_and(|err| err.code().as_str() == "IPE-L0108")
+        constrained.is_err_and(|err| err.code() == ipe_diagnostics::IPE_L0108)
     }
 
     /// The kernels of `ALL` whose scheme column matches `status`.
@@ -66,30 +66,30 @@ mod registry_phase_c_tests {
         );
     }
 
-    /// Every `Unlowered` row's reference is refused with IPE-L0108 before it
-    /// reaches lowering; a `Schemed` row constrains.
+    /// Every `Withheld` row's reference is refused with IPE-L0108 at type-check,
+    /// the only gate between it and its lowering arm; a `Schemed` row constrains.
     #[test]
     #[allow(clippy::expect_used)] // interning a fresh one-letter symbol cannot fail
-    fn unlowered_kernel_is_refused_l0108() {
+    fn withheld_kernel_is_refused_l0108() {
         let mut interner = Interner::new();
         let builtins = make_builder(&mut interner);
         let dummy = interner.intern("_").expect("intern placeholder symbol");
         let mut uf = UnionFind::<Content>::new();
         let mut builder = Builder::for_scheme_table(&mut uf, &interner, builtins);
         builder.current_home = crate::ModuleHome::new(vec![dummy]);
-        let unlowered = rows_with(|s| matches!(s, SchemeStatus::Unlowered));
+        let withheld = rows_with(|s| matches!(s, SchemeStatus::Withheld));
         assert!(
-            unlowered.contains(&StdlibKernel::WebAppRouted),
-            "Web.appRouted is an Unlowered row",
+            withheld.contains(&StdlibKernel::WebAppRouted),
+            "Web.appRouted is a Withheld row",
         );
-        let admitted: Vec<StdlibKernel> = unlowered
+        let admitted: Vec<StdlibKernel> = withheld
             .into_iter()
             .filter(|&k| !refused_l0108(&mut builder, k, dummy))
             .collect();
         assert_eq!(
             admitted,
             [],
-            "Unlowered rows that were not refused with IPE-L0108"
+            "Withheld rows that were not refused with IPE-L0108"
         );
         assert!(
             !refused_l0108(&mut builder, StdlibKernel::LogInfo, dummy),
@@ -222,7 +222,7 @@ mod registry_phase_c_tests {
 
     /// The registry-vs-table boundary: a table row is `Unschemed` exactly when
     /// the registry declares no scheme shape, and every `Unbacked` or
-    /// `Unlowered` row is an explicit `Unschemed` row.
+    /// `Withheld` row is an explicit `Unschemed` row.
     #[test]
     fn table_unschemed_iff_registry_shape_absent() {
         let mut interner = Interner::new();
@@ -432,7 +432,7 @@ mod registry_phase_c_tests {
     /// When the registry does not type a kernel, `kernel_scheme_or_unsupported`
     /// raises the IPE-L0108-shaped `Err`, never a silent `Ty::Var`; a registry
     /// scheme is returned unchanged. `constrain_var_kernel` reaches this `Err`
-    /// for every registry miss (a `None` id, or an `Unbacked` or `Unlowered`
+    /// for every registry miss (a `None` id, or an `Unbacked` or `Withheld`
     /// row).
     #[test]
     fn registry_miss_is_fail_closed() {

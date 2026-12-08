@@ -7,7 +7,7 @@
 //! (there is no `Ty::Var(u32::MAX)` fallback typing them as free variables).
 //!
 //! Each is wired as a kernel — `KernelFn` variant + `d(...)` decl + lower
-//! arm + fail-closed `stdlib_scheme` entry + `FIRST_SCHEMED` membership:
+//! arm + fail-closed `stdlib_scheme` entry + a `Schemed` row:
 //!
 //! * `Result.andThen` / `Result.mapError` reuse the container-first runtime
 //!   (`ipe_result_and_then(r, f)` / new `ipe_result_map_error(r, f)`); the

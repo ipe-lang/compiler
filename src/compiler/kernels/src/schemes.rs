@@ -17,10 +17,11 @@ pub enum SchemeStatus {
     ///
     /// Every reference is refused with IPE-L0108.
     Unbacked,
-    /// Has a runtime fn, but its lowering is unsupported.
+    /// Backed by a runtime fn, a lowering arm and an emit arm, but its scheme
+    /// is withheld from the surface.
     ///
-    /// Every reference is refused before it reaches the backend.
-    Unlowered,
+    /// Every reference is refused with IPE-L0108 at type-check.
+    Withheld,
 }
 
 impl SchemeStatus {
@@ -29,7 +30,7 @@ impl SchemeStatus {
     pub const fn shape(self) -> Option<&'static TyShape> {
         match self {
             Self::Schemed(shape) => Some(shape),
-            Self::Unbacked | Self::Unlowered => None,
+            Self::Unbacked | Self::Withheld => None,
         }
     }
 }

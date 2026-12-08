@@ -2478,9 +2478,10 @@ pub struct KernelDef {
     pub scheme: SchemeKey,
     /// The structural encoding of this kernel's HM type scheme — the single
     /// source `ipe_types` interprets into the concrete `Ty` (via [`Self::scheme`]
-    /// / `resolve_scheme`). `Some` for every schemed kernel; `None` ONLY for a
-    /// genuinely unschemed kernel (a routed / unlowered bucket), whose caller
-    /// fails closed rather than type-checks. See [`StdlibKernel::scheme_shape`].
+    /// / `resolve_scheme`). The projection of the row's [`SchemeStatus`]: `Some`
+    /// for a [`SchemeStatus::Schemed`] row; `None` for an `Unbacked` or
+    /// `Withheld` row, whose caller fails closed rather than type-checks. See
+    /// [`StdlibKernel::scheme_shape`].
     pub shape: Option<&'static TyShape>,
 }
 
@@ -6484,7 +6485,7 @@ impl StdlibKernel {
     ///
     /// A projection of the row's scheme column, which `ipe_types` interprets
     /// into the concrete `Ty`. `Some` for a [`SchemeStatus::Schemed`] row; `None`
-    /// for an [`SchemeStatus::Unbacked`] or [`SchemeStatus::Unlowered`] row,
+    /// for an [`SchemeStatus::Unbacked`] or [`SchemeStatus::Withheld`] row,
     /// whose caller fails closed rather than type-checks. A shape may be **monomorphic** (an arrow spine over the
     /// primitive built-ins) or **rank-1 polymorphic** (over [`TyShape::Var`]
     /// applied to the `List` / `Maybe` / `Dict` / `Set` and every opaque
@@ -9195,11 +9196,11 @@ mod tests {
             !tie(StdlibKernel::ALL, &schemed_member),
             "a member whose row is Schemed"
         );
-        let mut unlowered_member = intercepted.to_vec();
-        unlowered_member.push(StdlibKernel::WebAppRouted);
+        let mut withheld_member = intercepted.to_vec();
+        withheld_member.push(StdlibKernel::WebAppRouted);
         assert!(
-            !tie(StdlibKernel::ALL, &unlowered_member),
-            "a member whose row is Unlowered"
+            !tie(StdlibKernel::ALL, &withheld_member),
+            "a member whose row is Withheld"
         );
         let mut doubled = intercepted.to_vec();
         doubled.extend(intercepted.first());
