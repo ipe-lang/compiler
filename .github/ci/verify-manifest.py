@@ -699,9 +699,12 @@ skipped. Limits are listed on `check_workflow_steps`. Likewise mold is
       deterministic-checks.json and test-claims.yml — the test watchers,
       `cancel-on-cheap-red`'s `needs:`, every phase-verdict aggregator, every
       wasm test count and `ci/required-set.json` — equals its generated
-      text, and every generated job loads as exactly its generated mapping
-      (a key written below an end marker joins the job above it, which a
-      text comparison of the region alone would miss).  A manifest entry's
+      text, and every generated region loads, as YAML reads the whole file,
+      as exactly what its text generates — each generated job its mapping,
+      `cancel-on-cheap-red`'s `needs:` its list (a key written beside a
+      region joins it, which a text comparison of the region alone would
+      miss).  It is `generate_wiring.plan`'s own verdict, so `--check` and
+      this check cannot disagree.  A manifest entry's
       aggregator job is its `job:`, else its context.
   LIMIT (checks 15, 16, 20, 22): a cargo line is read as run, not proven
   to reach its step's exit status — `cargo .. || true`, an `exit 0` before
@@ -10099,34 +10102,14 @@ def check_deny_judges_emittable(errors: list[str], root: str = REPO_ROOT) -> Non
 
 
 def check_generated_wiring(wfs: WorkflowSet, errors: list[str]) -> None:
-    """Check 34 (see the module docstring)."""
+    """Check 34 (see the module docstring): `generate_wiring --check`'s
+    verdict, text and loaded form alike."""
     try:
         plan = generate_wiring.plan(wfs.root)
     except generate_wiring.Refused as e:
         errors.append(f"check 34: generate_wiring: {e}; refused")
         return
-    drift = plan.drift()
-    for u in drift:
-        errors.append(f"check 34: {u.path}: {u.where} differs from its generated text; {generate_wiring.FIX}")
-    prefix = f".github/{generate_wiring.WORKFLOWS}/"
-    for u in plan.units:
-        if u in drift or not u.path.startswith(prefix) or not u.where.startswith("region "):
-            continue
-        if u.where in generate_wiring.NON_JOB_REGIONS:
-            continue
-        try:
-            generated = generate_wiring.generated_jobs(u.generated)
-        except generate_wiring.Refused as e:
-            errors.append(f"check 34: {u.path}: {u.where}: {e}; refused")
-            continue
-        wf = wfs.get(u.path.removeprefix(prefix))
-        for job_id, want in generated.items():
-            wj = wf.job(str(job_id)) if wf is not None else None
-            if wj is None or wj.raw != want:
-                errors.append(
-                    f"check 34: {u.path}: job {job_id!r} of {u.where} does not load as its "
-                    f"generated job (a key outside the markers attaches to it); {generate_wiring.FIX}"
-                )
+    errors.extend(f"check 34: {u.message()}" for u in plan.drift())
 
 
 def main() -> int:

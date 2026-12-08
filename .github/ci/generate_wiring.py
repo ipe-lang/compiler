@@ -29,9 +29,13 @@ region, so a second run regenerates the first run's text byte for byte.
 
 Modes:
   --check   (default) exit 0 iff every generated region, count line and
-            `required-set.json` equals its generated text; otherwise name
-            each file and region that differs.
-  --write   rewrite them all from their sources.
+            `required-set.json` equals its generated text and every generated
+            region loads, as YAML reads the whole file, as exactly what its
+            text generates (a key below an end marker joins the job above
+            it); otherwise name each file and region that differs.
+  --write   rewrite them all from their sources; a region that loads
+            otherwise than its text is refused with nothing written, since
+            the key that changes it sits outside every region.
 
 Every unreadable, malformed or unmatched input — a missing, unknown or
 unclosed marker, a count line no cell claims, an aggregated job whose `if:`
@@ -76,8 +80,8 @@ CLASSIFIER_JOB = "changes"
 # and its `tier` read.
 VERDICT_PHASES = ("tests", "post_merge")
 COUNT_SCRIPT = "tools/scripts/wasm-test/wasm_test_count.py"
-# The generated regions of a workflow that hold something other than whole jobs.
-NON_JOB_REGIONS = frozenset({f"region {CHEAP_RED_LABEL!r}"})
+# The job whose `needs:` list the `cheap-red-needs` region holds.
+CHEAP_RED_JOB = "cancel-on-cheap-red"
 
 _JOB_ID = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*\Z")
 _BEGIN = re.compile(r"( *)# >>> generated: (\S.*?) \(python3 \.github/ci/generate_wiring\.py --write\)\n?\Z")
@@ -117,12 +121,26 @@ class Region:
 
 @dataclass(frozen=True)
 class Unit:
-    """One generated piece of one file: its committed and generated text."""
+    """One generated piece of one file: its committed and generated text.
+
+    A `loaded` unit compares, as YAML loads the committed file, what a
+    region's text generates: a key written below an end marker joins the
+    job above it, which the region's own text never shows. `--write`
+    cannot regenerate it — the key sits outside every region."""
 
     path: str
     where: str
     committed: str
     generated: str
+    loaded: bool = False
+
+    def message(self) -> str:
+        if self.loaded:
+            return (
+                f"{self.path}: {self.where} does not load as its generated text "
+                "(a key outside the markers joins it); move that key out of it or into its source"
+            )
+        return f"{self.path}: {self.where} differs from its generated text; {FIX}"
 
 
 @dataclass(frozen=True)
@@ -150,11 +168,15 @@ def _read(path: str) -> str:
         raise Refused(f"{path} is unreadable: {e}") from e
 
 
-def _load_yaml(path: str) -> object:
+def _parse_yaml(text: str, path: str) -> object:
     try:
-        return strict_yaml.safe_load(_read(path))
+        return strict_yaml.safe_load(text)
     except yaml.YAMLError as e:
         raise Refused(f"{path} is not strict YAML: {e}") from e
+
+
+def _load_yaml(path: str) -> object:
+    return _parse_yaml(_read(path), path)
 
 
 def aggregator_job(raw: dict, where: str) -> str:
@@ -300,10 +322,7 @@ def watcher_job(producer: str, context: str, checkout: str) -> str:
 
 def generated_jobs(text: str) -> dict:
     """The jobs a generated region's text holds, as YAML loads them."""
-    try:
-        doc = strict_yaml.safe_load(textwrap.dedent(text))
-    except yaml.YAMLError as e:
-        raise Refused(f"generated text is not strict YAML: {e}") from e
+    doc = _parse_yaml(textwrap.dedent(text), "generated text")
     if not isinstance(doc, dict):
         raise Refused("generated text is not a mapping of jobs")
     return doc
@@ -453,7 +472,7 @@ def plan(root: str = GITHUB_ROOT) -> Plan:
         rel = f".github/{WORKFLOWS}/{name}"
         path = os.path.join(wf_dir, name)
         text = _read(path)
-        doc = _load_yaml(path)
+        doc = _parse_yaml(text, path)
         jobs = doc.get("jobs") if isinstance(doc, dict) else None
         jobs = jobs if isinstance(jobs, dict) else {}
         lines = text.splitlines(keepends=True)
@@ -500,6 +519,20 @@ def plan(root: str = GITHUB_ROOT) -> Plan:
             else:
                 v = next(v for v in verdicts if v.producer == name and label == f"{VERDICT_LABEL} {v.job}")
                 bodies[label] = verdict_job(v, jobs, checkout, where)
+        for label, r in got.items():
+            if "".join(lines[r.start : r.stop]) != bodies[label]:
+                continue
+            where = f"region {label!r}"
+            if label == CHEAP_RED_LABEL:
+                want_needs = [line.strip().removeprefix("- ") for line in bodies[label].splitlines()]
+                owner = jobs.get(CHEAP_RED_JOB)
+                got_needs = owner.get("needs") if isinstance(owner, dict) else None
+                if got_needs != want_needs:
+                    units.append(Unit(rel, f"`{CHEAP_RED_JOB}` `needs:` of {where}", repr(got_needs), repr(want_needs), True))
+                continue
+            for jid, want_job in generated_jobs(bodies[label]).items():
+                if jobs.get(jid) != want_job:
+                    units.append(Unit(rel, f"job {jid!r} of {where}", repr(jobs.get(jid)), repr(want_job), True))
         counts = _count_lines(lines, rel, cells)
         out: list[str] = []
         i = 0
@@ -547,6 +580,11 @@ def main(argv: list[str] | None = None, root: str = GITHUB_ROOT) -> int:
         print(f"generate_wiring: {e}; refused", file=sys.stderr)
         return 1
     if args.write:
+        stuck = [u for u in p.drift() if u.loaded]
+        if stuck:
+            for u in stuck:
+                print(f"{u.message()}; refused, nothing written", file=sys.stderr)
+            return 1
         changed = 0
         for path, text in p.files.items():
             try:
@@ -563,7 +601,7 @@ def main(argv: list[str] | None = None, root: str = GITHUB_ROOT) -> int:
     drift = p.drift()
     if drift:
         for u in drift:
-            print(f"{u.path}: {u.where} differs from its generated text; {FIX}", file=sys.stderr)
+            print(u.message(), file=sys.stderr)
         return 1
     print(f"generate_wiring: {len(p.units)} generated units match their sources.")
     return 0

@@ -10189,7 +10189,7 @@ class TestGeneratedWiring(unittest.TestCase):
                 self.edit(end, end + "    continue-on-error: true\n")
                 errors = self.errors()
                 self.assertEqual(len(errors), 1, errors)
-                self.assertIn("does not load as its generated job", errors[0])
+                self.assertIn("does not load as its generated text (a key outside the markers joins it)", errors[0])
                 if job is not None:
                     self.assertIn(f"job {job!r}", errors[0])
 

@@ -7,7 +7,9 @@ the generator cannot read is refused with nothing written (PRINCIPLES.md
 "Prove the refusals").
 
 Each case runs on a scratch copy of the live `.github` inputs, so the
-committed tree is never touched.
+committed tree is never touched. A YAML text is parsed once per test run:
+`generate_wiring`'s parser is memoised on the exact text and hands each call
+its own deep copy, so a case still reads every byte of every file it edits.
 
 Pure stdlib `unittest` plus the module's own imports, no network.
 """
@@ -15,6 +17,7 @@ Pure stdlib `unittest` plus the module's own imports, no network.
 from __future__ import annotations
 
 import contextlib
+import copy
 import io
 import os
 import shutil
@@ -32,6 +35,22 @@ PLAYGROUND = os.path.join("workflows", "playground.yml")
 MANIFEST = os.path.join(*gw.MANIFEST)
 REQUIRED_SET = os.path.join(*gw.REQUIRED_SET)
 FIX = "regenerate it: python3 .github/ci/generate_wiring.py --write"
+LOADED = "does not load as its generated text (a key outside the markers joins it)"
+
+_PARSE = gw._parse_yaml
+_PARSED: dict[str, object] = {}
+
+
+def _parse_once(text: str, path: str) -> object:
+    """`gw._parse_yaml`, memoised on the exact text: every workflow is
+    parsed strictly once per run, not once per case. A refusal is never
+    memoised, so it is raised afresh on every call."""
+    if text not in _PARSED:
+        _PARSED[text] = _PARSE(text, path)
+    return copy.deepcopy(_PARSED[text])
+
+
+gw._parse_yaml = _parse_once
 
 
 class _Scratch(unittest.TestCase):
@@ -170,6 +189,50 @@ class TestHandEditsDrift(_Scratch):
         )
         self.assertEqual(self.run_main("--write")[0], 0)
         self.assertIn("    needs: [changes, test-prep, seal-slice-cover, e2e]\n", self.read(CI))
+
+
+class TestKeysOutsideTheMarkers(_Scratch):
+    """A key written beside a region joins what the region generates, as
+    YAML loads the file; the region's own text never shows it. `--check`
+    names it and `--write`, which cannot move it, refuses with nothing
+    written."""
+
+    def assertStuck(self, where: str) -> None:
+        line = f".github/workflows/ci.yml: {where} {LOADED}; move that key out of it or into its source\n"
+        self.assertEqual(self.run_main("--check")[1:], ("", line))
+        self.assertEqual(self.run_main("--check")[0], 1)
+        before = self.snapshot()
+        self.assertEqual(self.run_main("--write"), (1, "", line.replace("\n", "; refused, nothing written\n")))
+        self.assertEqual(self.snapshot(), before)
+
+    def test_key_below_a_verdict(self) -> None:
+        end = "  # <<< generated: verdict seal-slice\n"
+        self.edit(CI, end, end + "    continue-on-error: true\n")
+        self.assertStuck("job 'seal-slice' of region 'verdict seal-slice'")
+
+    def test_step_below_a_verdict(self) -> None:
+        end = "  # <<< generated: verdict seal-slice\n"
+        self.edit(CI, end, end + "      - run: exit 0\n")
+        self.assertStuck("job 'seal-slice' of region 'verdict seal-slice'")
+
+    def test_key_below_the_watchers(self) -> None:
+        end = "  # <<< generated: test-watchers\n"
+        self.edit(CI, end, end + "    continue-on-error: true\n")
+        text = self.read(CI)
+        last = text[: text.index(end)].rsplit("\n  cancel-on-test-red-", 1)[1].split(":", 1)[0]
+        self.assertStuck(f"job 'cancel-on-test-red-{last}' of region 'test-watchers'")
+
+    def test_need_beside_the_cheap_red_region(self) -> None:
+        for begin, end in ((True, False), (False, True)):
+            with self.subTest(before=begin):
+                self.setUp()
+                if begin:
+                    mark = "      # >>> generated: cheap-red-needs (python3 .github/ci/generate_wiring.py --write)\n"
+                    self.edit(CI, mark, "      - changes\n" + mark)
+                else:
+                    mark = "      # <<< generated: cheap-red-needs\n"
+                    self.edit(CI, mark, mark + "      - changes\n")
+                self.assertStuck("`cancel-on-cheap-red` `needs:` of region 'cheap-red-needs'")
 
 
 class TestRefusals(_Scratch):
