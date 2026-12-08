@@ -68,18 +68,6 @@ const ALLOWED: &[(&str, &str)] = &[
         "Type::Wildcard => Ok(ipe_canon::ast::WILDCARD_SPELLING.to_owned()),",
     ),
     (
-        "kernels/src/lib.rs",
-        r#"Self::StringAny => d("String", "any", 2, Pure, "string_any", IpeOrder),"#,
-    ),
-    (
-        "kernels/src/lib.rs",
-        r#"Self::ListAny => d("List", "any", 2, Pure, "list_any", IpeOrder),"#,
-    ),
-    (
-        "kernels/src/lib.rs",
-        r#"Self::ServerAny => d("Server", "any", 2, Server, "server_any", IpeOrder),"#,
-    ),
-    (
         "kernels/src/rows.rs",
         r#"d("String", "any", 2, Pure, "string_any", IpeOrder),"#,
     ),
