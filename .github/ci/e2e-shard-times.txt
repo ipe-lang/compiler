@@ -236,9 +236,9 @@ ipe::user_file_write_scan 2
 ipe::verb_prose_ratchet 1
 ipe::verify 34
 ipe::wasi_target_seal 17
-ipe::wasm_target_gate 68
+ipe::wasm_target_gate 102
 ipe::wasm_target_gate hydrate_glue_type_name_matches_emitted_struct_and_compiles_for_wasm 32
-ipe::wasm_target_gate routed_web_app_compiles_for_wasm 34
+ipe::wasm_target_gate routed_web_app_compiles_for_wasm 68
 ipe::wasm_widget_adapter 1
 ipe::watch_bluegreen 83
 ipe::watch_cancellation 1

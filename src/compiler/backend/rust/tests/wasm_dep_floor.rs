@@ -15,12 +15,17 @@
 //!   • the vendored fallback (`IPE_RUNTIME_VENDORED=1`): the closed
 //!     `WASM_CARGO_TOML` template declares every dependency non-optional, so the
 //!     browser-glue crates appear directly and the forbidden crates are absent by
-//!     construction.
+//!     construction. Its `[features]` table is rendered from the runtime feature
+//!     registry, and its `[lints.rust]` check-cfg list names every runtime
+//!     feature it leaves off — `server` among them — which cargo cannot select.
 //!
-//! These are enforced BY CONSTRUCTION (the manifest templates never include the
-//! forbidden crates), but construction alone is not an asserted contract — a
-//! future edit that inadvertently adds one would pass every other test. This file
-//! makes that contract machine-checked over BOTH shapes.
+//! The checks read the PARSED manifest: every dependency table (top-level and per
+//! target), every `package` rename, and the `[features]` table with its `default`
+//! and implication lists. A name in a comment or in the check-cfg list is no
+//! violation; a forbidden crate or native feature anywhere cargo would select it
+//! is. Construction alone is not an asserted contract — a future edit that
+//! inadvertently adds one would pass every other test — so this file makes that
+//! contract machine-checked over BOTH shapes.
 
 use ipe_backend::Backend;
 use ipe_backend_rust::{RuntimeContentId, RuntimeDep, RustBackend};
@@ -117,20 +122,138 @@ fn emit_wasm_vendored_cargo_toml() -> String {
         .cargo_toml
 }
 
-/// Strip `#`-comment lines so a feature/dep NAME mentioned in prose does not
-/// trigger a false positive in the forbidden-substring checks below.
-fn without_comments(toml: &str) -> String {
-    toml.lines()
-        .filter(|l| !l.trim_start().starts_with('#'))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 /// Every wasm-forbidden server-side crate — none may appear in EITHER emitted
 /// manifest. `tokio`/`mio` need OS threads + epoll; `axum`/`sqlx`/`reqwest` pull
 /// them transitively. Their presence would break the `wasm32-unknown-unknown`
 /// build (THE SEAL) and, for `sqlx`/`reqwest`, link a credential path.
 const FORBIDDEN_CRATES: &[&str] = &["tokio", "axum", "sqlx", "reqwest"];
+
+/// The runtime features no vendored wasm manifest may declare, default or imply.
+const VENDORED_NATIVE_FEATURES: &[&str] = &["server", "db", "live"];
+
+/// The runtime features the dep-model wasm manifest may never select: each is a
+/// native tokio/axum surface with no wasm denotation.
+const DEP_NATIVE_FEATURES: &[&str] = &["server", "web", "db", "async", "http_client"];
+
+/// The dependency-table kinds cargo reads, top-level and per target.
+const DEPENDENCY_KINDS: &[&str] = &["dependencies", "dev-dependencies", "build-dependencies"];
+
+/// Every dependency table of `doc`, each with the header naming it.
+///
+/// A dependency key holding anything but a table is an error, never skipped.
+fn dependency_tables(doc: &toml::Table) -> Result<Vec<(String, &toml::Table)>, String> {
+    fn as_table(header: String, value: &toml::Value) -> Result<(String, &toml::Table), String> {
+        value
+            .as_table()
+            .ok_or_else(|| format!("{header} is a table"))
+            .map(|table| (header, table))
+    }
+    let mut tables = Vec::new();
+    for kind in DEPENDENCY_KINDS {
+        if let Some(value) = doc.get(*kind) {
+            tables.push(as_table(format!("[{kind}]"), value)?);
+        }
+    }
+    if let Some(targets) = doc.get("target") {
+        let targets = targets.as_table().ok_or("`target` is a table")?;
+        for (cfg, body) in targets {
+            let body = body
+                .as_table()
+                .ok_or_else(|| format!("`target.{cfg}` is a table"))?;
+            for kind in DEPENDENCY_KINDS {
+                if let Some(value) = body.get(*kind) {
+                    tables.push(as_table(format!("[target.'{cfg}'.{kind}]"), value)?);
+                }
+            }
+        }
+    }
+    Ok(tables)
+}
+
+/// The native names one feature-list entry turns on: a `dep:` crate, the
+/// dependency of a `dep/feature` entry, and a feature.
+fn entry_violations(entry: &str, native_features: &[&str]) -> Vec<String> {
+    let mut found = Vec::new();
+    if let Some(krate) = entry.strip_prefix("dep:") {
+        if FORBIDDEN_CRATES.contains(&krate) {
+            found.push(format!("crate `{krate}`"));
+        }
+    } else if let Some((dep, feature)) = entry.split_once('/') {
+        let dep = dep.trim_end_matches('?');
+        if FORBIDDEN_CRATES.contains(&dep) {
+            found.push(format!("crate `{dep}`"));
+        }
+        if native_features.contains(&feature) {
+            found.push(format!("feature `{feature}`"));
+        }
+    } else if native_features.contains(&entry) {
+        found.push(format!("feature `{entry}`"));
+    }
+    found
+}
+
+/// The string entries of a feature list, or an error naming `owner`.
+fn feature_list<'a>(owner: &str, list: &'a toml::Value) -> Result<Vec<&'a str>, String> {
+    list.as_array()
+        .ok_or_else(|| format!("{owner} lists names"))?
+        .iter()
+        .map(|entry| {
+            entry
+                .as_str()
+                .ok_or_else(|| format!("{owner} lists only strings"))
+        })
+        .collect()
+}
+
+/// How a wasm manifest reaches a native surface, one line per violation.
+///
+/// Reads the parsed manifest, so a name in prose or in the `[lints.rust]`
+/// check-cfg list (known to rustc, never selectable) is no violation: a
+/// forbidden crate under any dependency table by key or `package` rename, a
+/// native feature a dependency selects, and a native feature `[features]`
+/// declares, lists in `default`, or implies.
+fn native_surface(manifest: &str, native_features: &[&str]) -> Result<Vec<String>, String> {
+    let doc: toml::Table = manifest
+        .parse()
+        .map_err(|e| format!("the manifest parses: {e}"))?;
+    let mut found = Vec::new();
+    for (header, deps) in dependency_tables(&doc)? {
+        for (key, spec) in deps {
+            if FORBIDDEN_CRATES.contains(&key.as_str()) {
+                found.push(format!("{header} names crate `{key}`"));
+            }
+            if let Some(package) = spec.get("package") {
+                let package = package
+                    .as_str()
+                    .ok_or_else(|| format!("{header} `{key}` names its package as a string"))?;
+                if FORBIDDEN_CRATES.contains(&package) {
+                    found.push(format!("{header} `{key}` renames crate `{package}`"));
+                }
+            }
+            if let Some(features) = spec.get("features") {
+                for entry in feature_list(&format!("{header} `{key}`"), features)? {
+                    if native_features.contains(&entry) {
+                        found.push(format!("{header} `{key}` selects feature `{entry}`"));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(features) = doc.get("features") {
+        let features = features.as_table().ok_or("`features` is a table")?;
+        for (name, list) in features {
+            if native_features.contains(&name.as_str()) {
+                found.push(format!("[features] declares `{name}`"));
+            }
+            for entry in feature_list(&format!("feature `{name}`"), list)? {
+                for what in entry_violations(entry, native_features) {
+                    found.push(format!("[features] `{name}` turns on {what}"));
+                }
+            }
+        }
+    }
+    Ok(found)
+}
 
 /// The dep-model wasm manifest keeps `wasm-bindgen` (the `#[wasm_bindgen(start)]`
 /// entry macro the app references by path) and selects the runtime's
@@ -159,13 +282,12 @@ fn wasm_dep_manifest_keeps_wasm_bindgen_and_selects_wasm_client() {
 /// `wasm-client` feature graph excludes tokio/axum/sqlx/reqwest entirely.
 #[test]
 fn wasm_dep_manifest_excludes_server_crates() {
-    let toml = without_comments(&emit_wasm_dep_cargo_toml());
-    for forbidden in FORBIDDEN_CRATES {
-        assert!(
-            !toml.contains(forbidden),
-            "wasm dep-model Cargo.toml must not contain `{forbidden}` (SEAL breach);\ngot:\n{toml}"
-        );
-    }
+    let toml = emit_wasm_dep_cargo_toml();
+    assert_eq!(
+        native_surface(&toml, &[]),
+        Ok(Vec::new()),
+        "wasm dep-model Cargo.toml must name no server-side crate (SEAL breach);\ngot:\n{toml}"
+    );
 }
 
 /// The dep-model wasm manifest must not select any server-side runtime feature.
@@ -174,20 +296,25 @@ fn wasm_dep_manifest_excludes_server_crates() {
 /// wasm32 build.
 #[test]
 fn wasm_dep_manifest_selects_only_the_wasm_floor() {
-    let toml = without_comments(&emit_wasm_dep_cargo_toml());
-    for forbidden in [
-        "\"server\"",
-        "\"web\"",
-        "\"db\"",
-        "\"async\"",
-        "\"http_client\"",
-    ] {
-        assert!(
-            !toml.contains(forbidden),
-            "wasm dep-model Cargo.toml must not select the {forbidden} feature (a native \
-             tokio/axum surface has no wasm denotation);\ngot:\n{toml}"
-        );
-    }
+    let toml = emit_wasm_dep_cargo_toml();
+    assert_eq!(
+        native_surface(&toml, DEP_NATIVE_FEATURES),
+        Ok(Vec::new()),
+        "wasm dep-model Cargo.toml must select no native runtime feature (a native \
+         tokio/axum surface has no wasm denotation);\ngot:\n{toml}"
+    );
+    let planted = toml.replacen("\"wasm-client\"", "\"wasm-client\", \"server\"", 1);
+    assert_ne!(
+        planted, toml,
+        "precondition: the manifest selects `wasm-client`"
+    );
+    let found = native_surface(&planted, DEP_NATIVE_FEATURES).unwrap_or_default();
+    assert!(
+        found
+            .iter()
+            .any(|line| line.ends_with("selects feature `server`")),
+        "a dependency selecting `server` is reported: {found:?}"
+    );
 }
 
 /// The emitted crate type must be `cdylib` — a native `bin` cannot be loaded by
@@ -228,33 +355,55 @@ fn wasm_vendored_manifest_contains_glue_crates() {
     }
 }
 
-/// No server-side crate may appear in the vendored fallback manifest either.
+/// The vendored fallback manifest selects no native surface: no server-side
+/// crate under any dependency table, by key or `package` rename, and no
+/// `server`/`db`/`live` feature declared, defaulted or implied.
+///
+/// The `[lints.rust]` check-cfg list names every runtime feature the crate
+/// leaves off, `server` and `tokio` among them; rustc knows those names and
+/// cargo cannot select them, so they are no violation.
 #[test]
-fn wasm_vendored_manifest_excludes_server_crates() {
-    let toml = without_comments(&emit_wasm_vendored_cargo_toml());
-    for forbidden in FORBIDDEN_CRATES {
+fn wasm_vendored_manifest_selects_no_native_surface() {
+    let toml = emit_wasm_vendored_cargo_toml();
+    assert!(
+        toml.contains("\"server\"") && toml.contains("\"tokio\""),
+        "precondition: the check-cfg list names the native features the crate leaves off:\n{toml}"
+    );
+    assert_eq!(
+        native_surface(&toml, VENDORED_NATIVE_FEATURES),
+        Ok(Vec::new()),
+        "wasm vendored Cargo.toml must select no native surface (SEAL breach);\ngot:\n{toml}"
+    );
+    let planted = [
+        (
+            format!("{toml}\n[target.'cfg(unix)'.dependencies]\ntokio = \"1\"\n"),
+            "[target.'cfg(unix)'.dependencies] names crate `tokio`",
+        ),
+        (
+            toml.replacen(
+                "\n[dependencies]\n",
+                "\n[dependencies]\nrt = { package = \"tokio\", version = \"1\" }\n",
+                1,
+            ),
+            "[dependencies] `rt` renames crate `tokio`",
+        ),
+        (
+            toml.replacen("\n[features]\n", "\n[features]\nserver = []\n", 1),
+            "[features] declares `server`",
+        ),
+        (
+            toml.replacen("\ndefault = [", "\ndefault = [\"server\", ", 1),
+            "[features] `default` turns on feature `server`",
+        ),
+    ];
+    for (manifest, want) in &planted {
+        assert_ne!(manifest, &toml, "precondition: the fixture plants `{want}`");
+        let found = native_surface(manifest, VENDORED_NATIVE_FEATURES);
         assert!(
-            !toml.contains(forbidden),
-            "wasm vendored Cargo.toml must not contain `{forbidden}` (SEAL breach);\ngot:\n{toml}"
-        );
-    }
-}
-
-/// The `server`, `db`, and `live` runtime features must not be declared or
-/// activated in the vendored fallback manifest.
-#[test]
-fn wasm_vendored_manifest_excludes_server_db_web_features() {
-    let toml = without_comments(&emit_wasm_vendored_cargo_toml());
-    for forbidden in ["server", "db", "live"] {
-        let declared = format!("{forbidden} = [");
-        let activated = format!("\"{forbidden}\"");
-        assert!(
-            !toml.contains(&declared),
-            "wasm vendored Cargo.toml must not declare the '{forbidden}' feature;\ngot:\n{toml}"
-        );
-        assert!(
-            !toml.contains(&activated),
-            "wasm vendored Cargo.toml must not activate the '{forbidden}' feature;\ngot:\n{toml}"
+            found
+                .as_ref()
+                .is_ok_and(|lines| lines.iter().any(|line| line == want)),
+            "a planted native surface is reported as `{want}`: {found:?}"
         );
     }
 }

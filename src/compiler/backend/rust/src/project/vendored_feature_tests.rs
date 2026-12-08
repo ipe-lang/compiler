@@ -23,8 +23,8 @@ use super::{
     config_cargo_toml, crypto_cargo_toml, crypto_core_heavy_cargo_toml, csv_cargo_toml,
     db_cargo_toml, dev_posture_cargo_toml, email_cargo_toml, http_client_cargo_toml,
     jwt_cargo_toml, locale_cargo_toml, promote_declared_feature, secret_cargo_toml,
-    server_cargo_toml, tui_cargo_toml, url_cargo_toml, vendored_tokio_for, web_cargo_toml,
-    websocket_cargo_toml, webview_cargo_toml,
+    server_cargo_toml, tui_cargo_toml, url_cargo_toml, vendored_tokio_for,
+    wasm_vendored_cargo_toml, web_cargo_toml, websocket_cargo_toml, webview_cargo_toml,
 };
 use crate::crate_specs::tokio_base_features;
 use crate::runtime_features::{RuntimeFeature, RuntimeFeatureSet};
@@ -454,7 +454,7 @@ fn app_manifest_features_are_read() {
     );
     let async_base = async_runtime_cargo_toml(CARGO_TOML, &tokio_base_features())
         .expect("async base must build");
-    let manifests = [
+    let mut manifests: Vec<(String, String)> = [
         ("templates/Cargo.toml", CARGO_TOML.to_owned()),
         (
             "server augmenter",
@@ -468,13 +468,20 @@ fn app_manifest_features_are_read() {
             "locale augmenter",
             locale_cargo_toml(CARGO_TOML).expect("locale manifest must build"),
         ),
-        ("WASM_CARGO_TOML", WASM_CARGO_TOML.to_owned()),
         ("templates/Cargo.dep.toml", CARGO_DEP_TOML.to_owned()),
         (
             "templates/Cargo.wasm-dep.toml",
             CARGO_WASM_DEP_TOML.to_owned(),
         ),
-    ];
+    ]
+    .into_iter()
+    .map(|(name, manifest)| (name.to_owned(), manifest))
+    .collect();
+    manifests.extend(
+        wasm_vendored_manifests()
+            .into_iter()
+            .map(|(shape, _, manifest)| (format!("vendored wasm ({shape})"), manifest)),
+    );
     let mut dead = Vec::new();
     for (name, manifest) in &manifests {
         assert!(
@@ -879,12 +886,17 @@ fn predicate_names(body: &[(usize, Tok)], found: &mut Vec<(usize, String)>) {
 
 /// The custom cfg names a manifest's `[lints.rust] unexpected_cfgs` entry
 /// declares through `check-cfg`.
+///
+/// Each `cfg(name)` or `cfg(name, values(..))` entry contributes its name.
+/// `feature` is cargo's own and is left out, so the entry naming the features a
+/// crate leaves off is no custom cfg.
 fn check_cfg_names(manifest: &str) -> BTreeSet<String> {
     manifest
         .lines()
         .filter(|l| l.trim_start().starts_with("unexpected_cfgs"))
         .flat_map(|l| l.split("cfg(").skip(1))
-        .filter_map(|rest| rest.split_once(')').map(|(name, _)| name.trim().to_owned()))
+        .filter_map(check_cfg_entry_name)
+        .filter(|name| name != "feature")
         .collect()
 }
 
@@ -923,12 +935,18 @@ fn vendored_custom_cfgs_are_declared() {
         from_build.contains("ipe_asan"),
         "precondition: the runtime build script declares `ipe_asan`: {from_build:?}"
     );
+    let rendered_wasm = wasm_vendored_manifests()
+        .into_iter()
+        .map(|(shape, _, manifest)| (format!("vendored wasm ({shape})"), manifest));
     for (name, manifest) in [
-        ("templates/Cargo.toml", CARGO_TOML),
-        ("WASM_CARGO_TOML", WASM_CARGO_TOML),
-    ] {
+        ("templates/Cargo.toml".to_owned(), CARGO_TOML.to_owned()),
+        ("WASM_CARGO_TOML".to_owned(), WASM_CARGO_TOML.to_owned()),
+    ]
+    .into_iter()
+    .chain(rendered_wasm)
+    {
         assert_eq!(
-            check_cfg_names(manifest),
+            check_cfg_names(&manifest),
             from_build,
             "{name}: the check-cfg list must equal the runtime build script's"
         );
@@ -1537,4 +1555,318 @@ fn feature_edge_drift_is_refused() {
             "a manifest without exactly one anchor line refuses: {refused:?}"
         );
     }
+}
+
+// ── the vendored wasm manifest is a projection of the runtime registry ─────
+
+/// The vendored feature universe: every feature the base vendored manifest
+/// declares, `default` aside.
+fn vendored_universe() -> BTreeSet<String> {
+    let mut universe = vendored_declared();
+    universe.remove("default");
+    universe
+}
+
+/// One vendored wasm emit's manifest per build intent and `Env.public` use,
+/// each labelled with its shape.
+#[allow(clippy::expect_used)] // a bare wasm fixture builds and assembles
+fn wasm_vendored_manifests() -> Vec<(String, crate::BuildIntent, String)> {
+    let interner = ipe_intern::Interner::new();
+    let program = ipe_ir::Program {
+        modules: vec![],
+        imports_unsafe_submodule: false,
+        imported_web_capabilities: BTreeSet::new(),
+    };
+    let mut manifests = Vec::new();
+    for intent in [crate::BuildIntent::Release, crate::BuildIntent::Development] {
+        for env_public in [false, true] {
+            let settings = crate::EmitSettings {
+                target: Target::WasmClient,
+                intent,
+                ..crate::EmitSettings::unconfigured()
+            };
+            let mut ctx = crate::EmitCtx::build(&interner, &program, settings)
+                .expect("a bare wasm emit context builds");
+            ctx.uses_env_public = env_public;
+            let project = super::assemble_project_files(&ctx, Vec::new())
+                .expect("a bare vendored wasm emit assembles");
+            manifests.push((
+                format!("{intent:?}, Env.public {env_public}"),
+                intent,
+                project.cargo_toml,
+            ));
+        }
+    }
+    manifests
+}
+
+/// The cfg name a `check-cfg` entry's body (the text after `cfg(`) declares.
+fn check_cfg_entry_name(body: &str) -> Option<String> {
+    let end = body.find([',', ')'])?;
+    body.get(..end).map(|name| name.trim().to_owned())
+}
+
+/// The feature names a manifest makes known to rustc: its `[features]` keys
+/// (`default` aside) and every value of its `cfg(feature, values(..))`
+/// check-cfg entries.
+///
+/// A check-cfg entry naming `feature` in any other shape is an error, never
+/// skipped, so a respelled entry cannot hide its names.
+fn known_features(manifest: &str) -> Result<BTreeSet<String>, String> {
+    let mut known: BTreeSet<String> = feature_edges(manifest)?
+        .into_keys()
+        .filter(|name| name != "default")
+        .collect();
+    let doc = manifest
+        .parse::<toml::Table>()
+        .map_err(|e| format!("the manifest parses: {e}"))?;
+    let entries = doc
+        .get("lints")
+        .and_then(|lints| lints.get("rust"))
+        .and_then(|rust| rust.get("unexpected_cfgs"))
+        .and_then(|cfgs| cfgs.get("check-cfg"))
+        .and_then(toml::Value::as_array)
+        .ok_or("the manifest has a `[lints.rust]` check-cfg list")?;
+    for entry in entries {
+        let entry = entry.as_str().ok_or("a check-cfg entry is a string")?;
+        let body = entry
+            .strip_prefix("cfg(")
+            .ok_or_else(|| format!("check-cfg entry {entry:?} opens with `cfg(`"))?;
+        if check_cfg_entry_name(body).as_deref() != Some("feature") {
+            continue;
+        }
+        let values = body
+            .strip_prefix("feature, values(")
+            .and_then(|rest| rest.strip_suffix("))"))
+            .ok_or_else(|| format!("feature check-cfg entry {entry:?} lists `values(..)`"))?;
+        for value in values.split(',') {
+            let name = value
+                .trim()
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .ok_or_else(|| format!("check-cfg value {value:?} is one quoted name"))?;
+            known.insert(name.to_owned());
+        }
+    }
+    Ok(known)
+}
+
+/// How the names `manifest` makes known to rustc depart from `universe`.
+fn known_drift(manifest: &str, universe: &BTreeSet<String>) -> Result<Vec<String>, String> {
+    let known = known_features(manifest)?;
+    let unknown = universe
+        .difference(&known)
+        .map(|name| format!("unknown {name:?}"));
+    let foreign = known
+        .difference(universe)
+        .map(|name| format!("outside the universe {name:?}"));
+    Ok(unknown.chain(foreign).collect())
+}
+
+/// Every vendored wasm emit makes known to rustc exactly the vendored universe,
+/// so no runtime gate the wasm sources carry names an unexpected cfg.
+#[test]
+fn wasm_vendored_manifest_knows_exactly_the_vendored_universe() {
+    let universe = vendored_universe();
+    assert!(
+        universe.contains("server") && universe.contains("wasm-client"),
+        "precondition: the vendored universe holds the native and browser names: {universe:?}"
+    );
+    let manifests = wasm_vendored_manifests();
+    assert_eq!(
+        manifests.len(),
+        4,
+        "both intents, with and without Env.public"
+    );
+    let mut drift = Vec::new();
+    for (shape, _, manifest) in &manifests {
+        match known_drift(manifest, &universe) {
+            Ok(lines) => drift.extend(lines.into_iter().map(|line| format!("{shape}: {line}"))),
+            Err(error) => drift.push(format!("{shape}: {error}")),
+        }
+    }
+    assert!(
+        drift.is_empty(),
+        "the vendored wasm manifest must know exactly the vendored universe:\n{}",
+        drift.join("\n")
+    );
+
+    let Some((_, _, manifest)) = manifests.first() else {
+        return;
+    };
+    let dropped = manifest.replacen("\"server\"", "\"tokio\"", 1);
+    assert_ne!(
+        &dropped, manifest,
+        "precondition: `server` is a check-cfg value"
+    );
+    assert_eq!(
+        known_drift(&dropped, &universe),
+        Ok(vec!["unknown \"server\"".to_owned()]),
+        "a name dropped from the check-cfg list is reported"
+    );
+    let added = manifest.replacen("values(", "values(\"not-a-runtime-feature\", ", 1);
+    assert_ne!(
+        &added, manifest,
+        "precondition: the manifest lists check-cfg values"
+    );
+    assert_eq!(
+        known_drift(&added, &universe),
+        Ok(vec![
+            "outside the universe \"not-a-runtime-feature\"".to_owned()
+        ]),
+        "a name outside the universe is reported"
+    );
+    let respelled = manifest.replacen("cfg(feature, values(", "cfg(feature,values(", 1);
+    assert_ne!(
+        &respelled, manifest,
+        "precondition: the manifest has a feature entry"
+    );
+    assert!(
+        known_drift(&respelled, &universe).is_err(),
+        "a feature check-cfg entry in another shape is refused, never skipped"
+    );
+}
+
+/// The feature names a manifest's `default` turns on, closed over its table.
+fn on_features(manifest: &str) -> Result<BTreeSet<String>, String> {
+    let edges = feature_edges(manifest)?;
+    let default = edges
+        .get("default")
+        .ok_or("the manifest declares `default`")?;
+    Ok(feature_closure(&edges, default.iter().map(String::as_str)))
+}
+
+/// How a vendored wasm manifest's on-set departs from the runtime crate's own
+/// `wasm-client` selection (with `dev-posture` on a development emit), limited
+/// to the vendored universe.
+fn on_drift(
+    manifest: &str,
+    intent: crate::BuildIntent,
+    universe: &BTreeSet<String>,
+) -> Result<Vec<String>, String> {
+    let roots: &[&str] = match intent {
+        crate::BuildIntent::Release => &["wasm-client"],
+        crate::BuildIntent::Development => &["wasm-client", "dev-posture"],
+    };
+    let expected: BTreeSet<String> =
+        feature_closure(&feature_edges(RUNTIME_CARGO_TOML)?, roots.iter().copied())
+            .into_iter()
+            .filter(|name| universe.contains(name))
+            .collect();
+    let on = on_features(manifest)?;
+    let off = expected
+        .difference(&on)
+        .map(|name| format!("the runtime turns on {name:?}, the manifest leaves it off"));
+    let extra = on
+        .difference(&expected)
+        .map(|name| format!("the manifest turns on {name:?}, the runtime does not"));
+    Ok(off.chain(extra).collect())
+}
+
+/// Every vendored wasm emit turns on exactly the runtime crate's wasm closure
+/// within the vendored universe, so no gate the browser runtime compiles is
+/// left off.
+#[test]
+fn wasm_vendored_on_set_is_the_runtime_wasm_closure() {
+    let universe = vendored_universe();
+    let manifests = wasm_vendored_manifests();
+    let mut drift = Vec::new();
+    for (shape, intent, manifest) in &manifests {
+        match on_drift(manifest, *intent, &universe) {
+            Ok(lines) => drift.extend(lines.into_iter().map(|line| format!("{shape}: {line}"))),
+            Err(error) => drift.push(format!("{shape}: {error}")),
+        }
+    }
+    assert!(
+        drift.is_empty(),
+        "the vendored wasm manifest's on-set must be the runtime's wasm closure:\n{}",
+        drift.join("\n")
+    );
+
+    let Some((_, intent, manifest)) = manifests.first() else {
+        return;
+    };
+    let dropped = manifest.replacen("\"regex\", ", "", 1);
+    assert_ne!(&dropped, manifest, "precondition: `regex` is in `default`");
+    assert_eq!(
+        on_drift(&dropped, *intent, &universe),
+        Ok(vec![
+            "the runtime turns on \"regex\", the manifest leaves it off".to_owned()
+        ]),
+        "a projected name dropped from `default` is reported"
+    );
+}
+
+/// The renderer refuses a projection the universe does not declare, a name
+/// outside cargo's feature grammar, and a template whose anchors drifted.
+#[test]
+fn wasm_vendored_render_refuses_an_undeclared_projection() {
+    const WHERE: &str = "ipe_backend_rust::project::wasm_vendored_cargo_toml";
+    const CHECK_CFG_ANCHOR: &str =
+        r#"unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ipe_asan)"] }"#;
+    let wasm: RuntimeFeatureSet = [RuntimeFeature::WasmClient].into_iter().collect();
+    let refused = |result: &DResult<String>| matches!(result, Err(Diagnostic::CompilerBug { where_, .. }) if *where_ == WHERE);
+    let rendered = wasm_vendored_cargo_toml(WASM_CARGO_TOML, CARGO_TOML, &wasm);
+    assert!(
+        rendered.is_ok(),
+        "the shipped templates render: {rendered:?}"
+    );
+
+    let no_regex = CARGO_TOML.replacen("\nregex = []\n", "\n", 1);
+    assert_ne!(
+        no_regex, CARGO_TOML,
+        "precondition: the universe declares `regex`"
+    );
+    let bad_name = CARGO_TOML.replacen("\nregex = []\n", "\nregex = []\n\"a\\\"b\" = []\n", 1);
+    let no_anchor = WASM_CARGO_TOML.replacen(CHECK_CFG_ANCHOR, "", 1);
+    assert_ne!(
+        no_anchor, WASM_CARGO_TOML,
+        "precondition: the template has its anchor"
+    );
+    let two_anchors = WASM_CARGO_TOML.replacen(
+        CHECK_CFG_ANCHOR,
+        &format!("{CHECK_CFG_ANCHOR}\n{CHECK_CFG_ANCHOR}"),
+        1,
+    );
+    let hand_feature =
+        WASM_CARGO_TOML.replacen("\ndefault = []\n", "\ndefault = []\nserver = []\n", 1);
+    assert_ne!(
+        hand_feature, WASM_CARGO_TOML,
+        "precondition: the template has its features anchor"
+    );
+    for (case, template, universe) in [
+        (
+            "a projected name the universe lacks",
+            WASM_CARGO_TOML,
+            no_regex.as_str(),
+        ),
+        (
+            "a universe name outside the grammar",
+            WASM_CARGO_TOML,
+            bad_name.as_str(),
+        ),
+        ("no check-cfg anchor", no_anchor.as_str(), CARGO_TOML),
+        ("two check-cfg anchors", two_anchors.as_str(), CARGO_TOML),
+        (
+            "a hand-declared template feature",
+            hand_feature.as_str(),
+            CARGO_TOML,
+        ),
+    ] {
+        let result = wasm_vendored_cargo_toml(template, universe, &wasm);
+        assert!(refused(&result), "{case} must be refused: {result:?}");
+    }
+}
+
+/// A check-cfg entry contributes its cfg name, and `feature` entries are no
+/// custom cfg.
+#[test]
+fn check_cfg_names_reads_each_entry_name() {
+    let manifest = "[lints.rust]\nunexpected_cfgs = { level = \"warn\", check-cfg = \
+                    [\"cfg(ipe_asan)\", 'cfg(feature, values(\"db\", \"server\"))', \
+                    'cfg(other, values(\"x\"))'] }\n";
+    assert_eq!(
+        check_cfg_names(manifest),
+        BTreeSet::from(["ipe_asan".to_owned(), "other".to_owned()])
+    );
 }

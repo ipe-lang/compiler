@@ -40,17 +40,26 @@ fn write_fixture(source: &str) -> ipe::RootFixture {
     ipe::RootFixture::main(source).expect("write the project fixture")
 }
 
-fn wasm_options() -> BuildOptions {
+fn wasm_options(intent: ipe_backend_rust::BuildIntent) -> BuildOptions {
     BuildOptions {
         target: ipe_ir::Target::WasmClient,
+        intent,
         ..BuildOptions::default()
     }
 }
 
-#[allow(clippy::expect_used)] // test helper: an unresolvable runtime IS the failure
 fn build_wasm(fixture: &ipe::RootFixture, out: &Path) -> Result<(), CliError> {
+    build_wasm_for(fixture, out, ipe_backend_rust::BuildIntent::Release)
+}
+
+/// Emit `fixture` for the browser under `intent`.
+fn build_wasm_for(
+    fixture: &ipe::RootFixture,
+    out: &Path,
+    intent: ipe_backend_rust::BuildIntent,
+) -> Result<(), CliError> {
     let runtime = e2e_support::require_runtime().into_path_buf();
-    ipe::build_fixture_with_options(fixture, out, &runtime, &wasm_options()).map(drop)
+    ipe::build_fixture_with_options(fixture, out, &runtime, &wasm_options(intent)).map(drop)
 }
 
 /// Every emitted `.rs` file under `out/src`, concatenated: a function lives in
@@ -71,9 +80,10 @@ fn emitted_sources(out: &Path) -> Result<String, Box<dyn std::error::Error>> {
     Ok(all)
 }
 
-/// Whether `rustc` lists `wasm32-unknown-unknown`. An emitted-crate check skips
-/// cleanly without it (a missing target is an environment gap, not a codegen
-/// defect); the pinned toolchain carries it in CI.
+/// Whether `rustc` lists `wasm32-unknown-unknown`.
+///
+/// An emitted-crate check under `IPE_E2E` asserts it: `rust-toolchain.toml`
+/// pins the target, so its absence is a broken environment, never a skip.
 fn wasm32_installed() -> bool {
     std::process::Command::new("rustc")
         .args(["--print", "target-list"])
@@ -81,23 +91,31 @@ fn wasm32_installed() -> bool {
         .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("wasm32-unknown-unknown"))
 }
 
-/// `cargo check --target wasm32-unknown-unknown` on the emitted crate at `out`.
+/// `cargo check --target wasm32-unknown-unknown` on the emitted crate at `out`,
+/// refusing a failure and every warning the runtime or the app crate prints.
 ///
-/// The external `cargo check` builds into `target` — the caller's own
-/// isolated tree, reused across every call it makes (e.g. a loop over several
-/// fixtures), so the wasm dependency graph compiles once and stays warm within
-/// that one test. Paired with the `wasm-external-cargo` serialization group
-/// (`.config/nextest.toml`) every caller joins, only one wasm `cargo check`
-/// runs at a time, so it never contends the global cargo registry lock with a
-/// concurrent build.
-#[allow(clippy::expect_used)] // test helper: a failed cargo spawn IS the failure
-fn cargo_check_wasm(out: &Path, runtime: &Path, target: &BuildTarget) -> std::process::ExitStatus {
-    target::cargo_command(target)
-        .args(["check", "--target", "wasm32-unknown-unknown"])
-        .current_dir(out)
-        .env("IPE_RUNTIME_DIR", runtime)
-        .status()
-        .expect("spawn cargo check")
+/// The check goes through [`e2e_support::checked_build`], so an
+/// `unexpected_cfgs` warning (a runtime gate naming a feature the manifest does
+/// not know) fails it like a type error. The external `cargo check` builds into
+/// `target` — the caller's own isolated tree, reused across every call it makes
+/// (e.g. a loop over several fixtures), so the wasm dependency graph compiles
+/// once and stays warm within that one test. Paired with the
+/// `wasm-external-cargo` serialization group (`.config/nextest.toml`) every
+/// caller joins, only one wasm `cargo check` runs at a time, so it never
+/// contends the global cargo registry lock with a concurrent build.
+///
+/// # Errors
+/// Returns the build's refusal: cargo's stderr, or every owned warning.
+fn cargo_check_wasm(
+    label: &str,
+    out: &Path,
+    runtime: &Path,
+    target: &BuildTarget,
+) -> Result<String, String> {
+    let mut cmd = target::cargo_command(target);
+    cmd.args(["check", "--target", "wasm32-unknown-unknown"])
+        .env("IPE_RUNTIME_DIR", runtime);
+    e2e_support::checked_build(cmd, label, out)
 }
 
 /// A pure `Ipe.Ui` TEA app: the smallest program the wasm target accepts.
@@ -202,8 +220,13 @@ fn build_shell(name: &str, base: &str) -> Result<PathBuf, Box<dyn std::error::Er
     let fixture = ipe::RootFixture::from_tree(&tree)?;
     let out = dir.join("out");
     let runtime = e2e_support::require_runtime().into_path_buf();
-    ipe::build_fixture_with_options(&fixture, &out, &runtime, &wasm_options())
-        .map_err(|e| format!("{e:?}"))?;
+    ipe::build_fixture_with_options(
+        &fixture,
+        &out,
+        &runtime,
+        &wasm_options(ipe_backend_rust::BuildIntent::Release),
+    )
+    .map_err(|e| format!("{e:?}"))?;
     Ok(out)
 }
 
@@ -465,7 +488,12 @@ fn routed_web_app_with_on_navigate_emits_update_once() {
 /// are built: the record update, and the shared `update` an `onNavigate`
 /// routes through.
 ///
-/// Gated on `IPE_E2E=1` (needs a working cargo) AND the wasm target.
+/// Each shape builds under both intents, so the development on-set
+/// (`dev-posture`) compiles too, and the check refuses every warning, so a
+/// runtime gate naming a feature the manifest does not know fails it.
+///
+/// Gated on `IPE_E2E=1` (needs a working cargo); under it a missing wasm target
+/// is a failure, never a skip.
 #[test]
 #[allow(clippy::expect_used)] // test setup: a failed emit IS the failure
 #[allow(clippy::panic)] // a test-environment setup failure fails the test with its cause
@@ -473,31 +501,40 @@ fn routed_web_app_compiles_for_wasm() {
     if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
         return;
     }
-    if !wasm32_installed() {
-        return;
-    }
+    assert!(
+        wasm32_installed(),
+        "IPE_E2E needs the `wasm32-unknown-unknown` target `rust-toolchain.toml` pins"
+    );
     let runtime = e2e_support::require_runtime().into_path_buf();
-    // ONE isolated tree, reused by both fixtures below: the wasm dependency
+    // ONE isolated tree, reused by every build below: the wasm dependency
     // graph compiles once and stays warm across this test's own loop.
     let isolated = target::isolated(IsolationReason::ForeignTriple);
     let Ok(isolated) = isolated else {
         panic!("isolated build target: {isolated:?}")
     };
     let build_target = BuildTarget::Isolated(isolated);
-    for (name, source) in [
-        ("wasm_routed_seal", ROUTED_APP),
-        ("wasm_routed_on_navigate_seal", ROUTED_ON_NAVIGATE_APP),
+    for intent in [
+        ipe_backend_rust::BuildIntent::Release,
+        ipe_backend_rust::BuildIntent::Development,
     ] {
-        let fixture = write_fixture(source);
-        let out = scratch_isolated(name).join("out");
-        build_wasm(&fixture, &out).expect("a routed Web.tea must emit under --target wasm");
-        let status = cargo_check_wasm(&out, &runtime, &build_target);
-        assert!(
-            status.success(),
-            "the emitted routed wasm crate `{name}` must `cargo check` for \
-             wasm32-unknown-unknown (the emitted `wasm_app_routed` call must match \
-             the runtime signature)"
-        );
+        for (name, source) in [
+            ("wasm_routed_seal", ROUTED_APP),
+            ("wasm_routed_on_navigate_seal", ROUTED_ON_NAVIGATE_APP),
+        ] {
+            let label = format!("{name}_{intent:?}");
+            let fixture = write_fixture(source);
+            let out = scratch_isolated(&label).join("out");
+            build_wasm_for(&fixture, &out, intent)
+                .expect("a routed Web.tea must emit under --target wasm");
+            let checked = cargo_check_wasm(&label, &out, &runtime, &build_target);
+            assert!(
+                checked.is_ok(),
+                "the emitted routed wasm crate `{label}` must `cargo check` for \
+                 wasm32-unknown-unknown without a warning (the emitted \
+                 `wasm_app_routed` call must match the runtime signature):\n{}",
+                checked.as_ref().err().map_or("", String::as_str)
+            );
+        }
     }
 }
 
@@ -623,8 +660,13 @@ fn transitive_server_import_fails_naming_the_exact_chain() {
     let fixture = ipe::RootFixture::from_tree(&tree).expect("write the project fixture");
     let out = dir.join("out");
     let runtime = e2e_support::require_runtime().into_path_buf();
-    let err = ipe::build_fixture_with_options(&fixture, &out, &runtime, &wasm_options())
-        .expect_err("View -> Data's File.readFile must be denied transitively");
+    let err = ipe::build_fixture_with_options(
+        &fixture,
+        &out,
+        &runtime,
+        &wasm_options(ipe_backend_rust::BuildIntent::Release),
+    )
+    .expect_err("View -> Data's File.readFile must be denied transitively");
     let CliError::Pipeline { diag, .. } = err else {
         panic!("expected a pipeline diagnostic, got: {err:?}");
     };
@@ -678,8 +720,13 @@ fn server_reachability_precedes_the_missing_widget_file() {
     let fixture = ipe::RootFixture::from_tree(&tree).expect("write the project fixture");
     let out = dir.join("out");
     let runtime = e2e_support::require_runtime().into_path_buf();
-    let err = ipe::build_fixture_with_options(&fixture, &out, &runtime, &wasm_options())
-        .expect_err("a client entry reaching Data's File.readFile must be refused");
+    let err = ipe::build_fixture_with_options(
+        &fixture,
+        &out,
+        &runtime,
+        &wasm_options(ipe_backend_rust::BuildIntent::Release),
+    )
+    .expect_err("a client entry reaching Data's File.readFile must be refused");
     let CliError::Pipeline { diag, .. } = err else {
         panic!("expected a pipeline diagnostic, got: {err:?}");
     };
@@ -863,19 +910,20 @@ fn server_only_kernel_behind_an_unreached_helper_builds_and_is_not_emitted()
 /// crate did not build. The fix threads the renderer-resolved type name into the
 /// glue; a reintroduced mismatch fails `cargo check` here.
 ///
-/// Gated on `IPE_E2E=1` (needs a working cargo) AND the `wasm32-unknown-unknown`
-/// target being installed; a missing target degrades to a clean skip, never a
-/// false red.
+/// Gated on `IPE_E2E=1` (needs a working cargo); under it a missing
+/// `wasm32-unknown-unknown` target is a failure, never a skip. The check refuses
+/// every warning the runtime or the app crate prints.
 #[test]
-#[allow(clippy::expect_used)] // test setup: a failed emit/cargo-spawn IS the failure
+#[allow(clippy::expect_used)] // test setup: a failed emit IS the failure
 #[allow(clippy::panic)] // a test-environment setup failure fails the test with its cause
 fn hydrate_glue_type_name_matches_emitted_struct_and_compiles_for_wasm() {
     if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
         return;
     }
-    if !wasm32_installed() {
-        return;
-    }
+    assert!(
+        wasm32_installed(),
+        "IPE_E2E needs the `wasm32-unknown-unknown` target `rust-toolchain.toml` pins"
+    );
     let runtime = e2e_support::require_runtime().into_path_buf();
 
     // Emit the REAL wasm-hydration example (single source of truth): the hydrate
@@ -909,11 +957,13 @@ fn hydrate_glue_type_name_matches_emitted_struct_and_compiles_for_wasm() {
         panic!("isolated build target: {isolated:?}")
     };
     let build_target = BuildTarget::Isolated(isolated);
-    let status = cargo_check_wasm(&out, &runtime, &build_target);
+    let checked = cargo_check_wasm("wasm_hydrate_seal", &out, &runtime, &build_target);
     assert!(
-        status.success(),
+        checked.is_ok(),
         "the emitted wasm-hydration crate must `cargo check` for wasm32-unknown-unknown \
-         (the hydrate glue and the emitted HydrationState struct must share ONE type name)"
+         without a warning (the hydrate glue and the emitted HydrationState struct must \
+         share ONE type name):\n{}",
+        checked.as_ref().err().map_or("", String::as_str)
     );
 }
 
