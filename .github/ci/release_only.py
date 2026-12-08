@@ -101,6 +101,21 @@ def cargo_lock_verdict() -> Verdict | None:
     return None
 
 
+def disqualifier(files: list[str] | tuple[str, ...]) -> str | None:
+    """Why a change of `files` cannot be release-only; None when it may be."""
+    outside = [f for f in files if f not in RELEASE_FILES]
+    if outside:
+        return f"changes {outside[0]!r}, outside the release file set"
+    if MANIFEST not in files:
+        return f"does not change {MANIFEST}"
+    return None
+
+
+def may_qualify(event: str, files: list[str] | tuple[str, ...]) -> bool:
+    """False on proof `classify` yields NotReleaseOnly for `event` and `files`."""
+    return event == "pull_request" and disqualifier(files) is None
+
+
 def classify() -> Verdict:
     if os.environ.get("EVENT_NAME") != "pull_request":
         return NotReleaseOnly("not a pull_request event")
@@ -114,11 +129,8 @@ def classify() -> Verdict:
         return NotReleaseOnly("tested commit is not the base + PR-head merge commit")
 
     files = changed_files()
-    outside = [f for f in files if f not in RELEASE_FILES]
-    if outside:
-        return NotReleaseOnly(f"changes {outside[0]!r}, outside the release file set")
-    if MANIFEST not in files:
-        return NotReleaseOnly(f"does not change {MANIFEST}")
+    if (reason := disqualifier(files)) is not None:
+        return NotReleaseOnly(reason)
 
     version = json.loads(read_at(HEAD, MANIFEST)).get(".")
     if not isinstance(version, str) or not version:

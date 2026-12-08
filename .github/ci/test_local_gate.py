@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import os
 import shutil
 import subprocess
@@ -28,6 +29,8 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import local_gate as lg  # noqa: E402
+import relevance  # noqa: E402
+from test_change_class import RELEVANCE_CASES  # noqa: E402  # the shared case table
 
 WORKFLOW = textwrap.dedent(
     """\
@@ -1014,6 +1017,151 @@ class GeneratedUnchanged(_TmpRepo):
     def test_outside_a_repository_refused(self) -> None:
         with tempfile.TemporaryDirectory() as bare:
             self.assertNotEqual(self.status("docs/a.md", cwd=bare), 0)
+
+
+class ParseCache(unittest.TestCase):
+    """One strict parse per file content, never a shared or stale document."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.gh = tmp.name
+        os.makedirs(os.path.join(self.gh, "workflows"))
+        self.path = os.path.join(self.gh, "workflows", "w.yml")
+
+    def write(self, text: str) -> None:
+        with open(self.path, "w") as fh:
+            fh.write(text)
+
+    def test_a_reader_edit_never_reaches_the_next_reader(self) -> None:
+        self.write("jobs:\n  a:\n    runs-on: x\n")
+        first = lg.load_workflow("w.yml", self.gh)
+        first["jobs"]["a"]["runs-on"] = "edited"
+        del first["jobs"]
+        self.assertEqual(lg.load_workflow("w.yml", self.gh), {"jobs": {"a": {"runs-on": "x"}}})
+
+    def test_changed_content_is_parsed_again(self) -> None:
+        self.write("jobs:\n  a: {}\n")
+        self.assertEqual(lg.load_workflow("w.yml", self.gh), {"jobs": {"a": {}}})
+        self.write("jobs:\n  b: {}\n")
+        self.assertEqual(lg.load_workflow("w.yml", self.gh), {"jobs": {"b": {}}})
+
+    def test_same_content_parses_once(self) -> None:
+        self.write("jobs:\n  a: {}\n")
+        with mock.patch.object(lg.strict_yaml, "safe_load", wraps=lg.strict_yaml.safe_load) as load:
+            for _ in range(3):
+                lg.load_workflow("w.yml", self.gh)
+        self.assertLessEqual(load.call_count, 1)
+
+    def test_refused_content_stays_refused(self) -> None:
+        self.write("a: 1\na: 2\n")
+        self.assertIsNone(lg.load_workflow("w.yml", self.gh))
+        self.assertIsNone(lg.load_workflow("w.yml", self.gh))
+        with open(self.path, "wb") as fh:
+            fh.write(b"jobs: \xff\n")
+        self.assertIsNone(lg.load_workflow("w.yml", self.gh))
+
+    def test_the_cache_is_bounded(self) -> None:
+        for i in range(lg._YAML_CACHE_CEILING + 5):
+            self.write(f"n: {i}\n")
+            lg.load_workflow("w.yml", self.gh)
+        self.assertLessEqual(len(lg._YAML_CACHE), lg._YAML_CACHE_CEILING)
+
+
+class PlanSkipsWhatCiSkips(unittest.TestCase):
+    """The gate drops exactly the contexts `relevance.py` proves CI skips."""
+
+    def setUp(self) -> None:
+        self.parsed_plan = lg.parse_manifest_locals(PLAN_ENTRIES + [gate("cov", {"covered-by": "e2e"})], [])
+
+    def contexts(self, skipped: frozenset[str]) -> list[str]:
+        steps = lg.plan(lg.Tier.FULL, PLAN_ENTRIES, self.parsed_plan, ["src/core/a.rs"], workspace(), skipped=skipped)
+        return list(dict.fromkeys(s.context for s in steps))
+
+    def test_default_skips_nothing(self) -> None:
+        self.assertEqual(self.contexts(frozenset()), ["fmt", "clippy", "test", "e2e"])
+
+    def test_skipped_context_is_dropped(self) -> None:
+        self.assertNotIn("clippy", self.contexts(frozenset({"clippy", "cov"})))
+
+    def test_covering_context_runs_while_a_context_it_covers_is_forced(self) -> None:
+        self.assertIn("e2e", self.contexts(frozenset({"e2e"})))
+        self.assertNotIn("e2e", self.contexts(frozenset({"e2e", "cov"})))
+
+    def test_live_plan_agrees_with_ci_on_every_case(self) -> None:
+        entries = lg.load_manifest_entries()
+        errs: list[str] = []
+        parsed = lg.check_local_dispositions(entries, errs)
+        self.assertEqual(errs, [])
+        ws = lg.Workspace(lg.REPO_ROOT, "/t", {}, frozenset(), {})
+        for name, paths, _, _ in RELEVANCE_CASES:
+            with self.subTest(case=name):
+                rel = relevance.decide(paths, entries)
+                every = lg.plan(lg.Tier.FULL, entries, parsed, list(paths), ws)
+                kept = lg.plan(lg.Tier.FULL, entries, parsed, list(paths), ws, skipped=rel.skipped())
+                covering = {d.context for c, d in parsed.items() if isinstance(d, lg.CoveredBy) and c in rel.forced()}
+                expect = [s for s in every if s.context not in rel.skipped() or s.context in covering]
+                self.assertEqual(kept, expect)
+                if not rel.skipped():
+                    self.assertEqual(kept, every)
+
+
+class GateNamesWhatCiAlsoRuns(unittest.TestCase):
+    """`tools/scripts/gate` names each forced check its tier does not run."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.runner = _load_gate_runner()
+
+    def output(self, tier: str, changed: list[str]) -> str:
+        r = self.runner.local_gate
+        buf = io.StringIO()
+        ws = lg.Workspace(lg.REPO_ROOT, "/t", {}, frozenset(), {})
+        with (
+            mock.patch.object(r, "load_workspace", return_value=ws),
+            mock.patch.object(r, "changed_files", return_value=changed),
+            mock.patch.object(sys, "argv", ["gate", tier, "--plan"]),
+            contextlib.redirect_stdout(buf),
+        ):
+            self.assertEqual(self.runner.main(), 0)
+        return buf.getvalue()
+
+    def test_jail_path_names_tier2_and_its_command(self) -> None:
+        out = self.output("quick", ["src/compiler/sandbox/src/lib.rs"])
+        self.assertIn("CI will also run", out)
+        self.assertIn("[e2e-all] not reproduced locally", out)
+        self.assertIn("linux-x64-tier2:", out)
+        self.assertIn("cargo nextest run -p ipe --test audit_native --profile ci", out)
+
+    def test_jail_path_names_tier2_jail_steps_even_at_full(self) -> None:
+        # The workspace suite `gate full` runs stands in for the job's
+        # nextest line only; the sudo jail run has no local command.
+        out = self.output("full", ["src/compiler/sandbox/src/lib.rs"])
+        self.assertIn("linux-x64-tier2: its steps", out)
+        self.assertIn("'Admission enforce (jailed", out)
+
+    def test_ci_command_carries_the_env_ci_gives_it(self) -> None:
+        # Without IPE_E2E=1 audit_native passes without entering the jail.
+        out = self.output("quick", ["src/compiler/sandbox/src/lib.rs"])
+        line = next(ln for ln in out.splitlines() if "--test audit_native" in ln)
+        self.assertIn("IPE_E2E=1 ", line)
+        self.assertIn(f"IPE_RUNTIME_DIR={lg.REPO_ROOT}/src/runtime/rust/src ", line)
+
+    def test_browser_path_names_browser_e2e_even_at_full(self) -> None:
+        out = self.output("full", ["src/runtime/rust/src/browser_open.rs"])
+        self.assertIn("browser-e2e: no local command mirrors it", out)
+
+    def test_registry_path_names_the_manifest_command(self) -> None:
+        out = self.output("quick", ["src/ipe-cli/src/registry.rs"])
+        self.assertIn("[registry-admission] not reproduced locally: `gate affected` runs it", out)
+        self.assertIn("cargo nextest run -p ipe --test registry_admission --profile ci", out)
+
+    def test_prose_only_change_plans_no_code_check(self) -> None:
+        prose = next(paths for name, paths, _, _ in RELEVANCE_CASES if name == "prose only")
+        out = self.output("full", list(prose))
+        self.assertNotIn("[clippy]", out)
+        self.assertNotIn("[e2e-all]", out)
+        self.assertIn("CI skips for this change", out)
 
 
 if __name__ == "__main__":

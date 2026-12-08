@@ -21,8 +21,12 @@ first, and a manifest whose `local:` blocks drift from CI refuses to run.
 
 Changed files are those differing from the merge-base with `--base`
 (default `origin/main`), plus untracked files. A changed file outside every
-workspace crate selects the whole workspace. CI stays authoritative: this is
-the same check list run earlier, not a replacement.
+workspace crate selects the whole workspace. A gate CI skips for the change
+(decided by `.github/ci/relevance.py`, the table CI's own skip decision reads)
+is skipped here too. CI stays authoritative: this is the same check list run
+earlier, not a replacement, and every check CI will run for the change that
+this tier does not reproduce is listed after the run, with the command that
+reproduces it when one exists.
 """
 
 from __future__ import annotations
@@ -37,6 +41,7 @@ import time
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(REPO_ROOT, ".github", "ci"))
 import local_gate  # noqa: E402  # the manifest's typed `local:` SSOT
+import relevance  # noqa: E402  # which checks a changed path forces
 
 
 def main() -> int:
@@ -69,7 +74,8 @@ def main() -> int:
         print(f"gate: cannot resolve the workspace or the changed files: {detail}", file=sys.stderr)
         return 2
 
-    steps = local_gate.plan(tier, entries, parsed, changed, ws)
+    rel = relevance.decide(changed, entries)
+    steps = local_gate.plan(tier, entries, parsed, changed, ws, skipped=rel.skipped())
     sel = local_gate.select_packages(tier, changed, ws)
     scope = "workspace" if sel.packages is None else (", ".join(sorted(sel.packages)) or "no crate changed")
     print(f"gate {args.tier}: {len(changed)} changed file(s) vs {args.base}; crates: {scope}")
@@ -79,6 +85,7 @@ def main() -> int:
             cwd = os.path.relpath(s.cwd, REPO_ROOT)
             prefix = f"(cd {cwd} && " if cwd != "." else ""
             print(f"  [{s.context}] {prefix}{env + ' ' if env else ''}{shlex.join(s.argv)}{')' if prefix else ''}")
+        report_ci_only(args.tier, tier, rel, parsed, ws)
         return 0
 
     failed: list[str] = []
@@ -95,6 +102,7 @@ def main() -> int:
             failed.append(f"[{s.context}] {shlex.join(s.argv)} (exit {code})")
             if not args.keep_going:
                 break
+    report_ci_only(args.tier, tier, rel, parsed, ws)
     if failed:
         print(f"\ngate {args.tier}: FAILED", file=sys.stderr)
         for f in failed:
@@ -102,6 +110,29 @@ def main() -> int:
         return 1
     print(f"\ngate {args.tier}: OK ({len(steps)} command(s))")
     return 0
+
+
+def report_ci_only(
+    name: str,
+    tier: local_gate.Tier,
+    rel: relevance.Relevance,
+    parsed: dict,
+    ws: local_gate.Workspace,
+) -> None:
+    """Name every check CI will run for the change that `tier` does not reproduce."""
+    gaps = relevance.unreproduced(tier, rel, parsed, ws=ws)
+    skipped = sorted(rel.skipped())
+    if skipped:
+        print(f"\ngate {name}: CI skips for this change, so skipped here: {', '.join(skipped)}")
+    if not gaps:
+        return
+    print(f"\nCI will also run (not reproduced locally by `gate {name}`):")
+    for g in gaps:
+        print(f"  [{g.context}] not reproduced locally: {g.reason or 'some of its jobs'}")
+        for j in g.jobs:
+            print(f"      {j.job}: {j.why}")
+            for text, source in j.commands:
+                print(f"        ({source}) {text}")
 
 
 if __name__ == "__main__":
