@@ -1,19 +1,19 @@
 //! One row per kernel: the fact table [`crate::StdlibKernel::row`] folds
-//! identity, capability, serves, the runtime-module override, and the
-//! adapted call-site slots into a single per-variant match, so every fact
-//! about one kernel sits on one line instead of scattered across five.
+//! identity, capability, serves, the runtime-module override, the adapted
+//! call-site slots, and the scheme status into a single per-variant match, so
+//! every fact about one kernel sits in one arm instead of scattered across six.
 
+use crate::schemes as s;
 use crate::{
-    AdaptedSlot, ArgOrder, Capability, KernelClass, RuntimeModule, ServedListenerKind, StdlibDecl,
-    StdlibKernel, WebCapability,
+    AdaptedSlot, ArgOrder, Capability, KernelClass, RuntimeModule, SchemeStatus,
+    ServedListenerKind, StdlibDecl, StdlibKernel, WebCapability,
 };
 
 /// One kernel's complete, co-located fact set — the single exhaustive match
 /// in [`StdlibKernel::row`] builds exactly one of these per variant.
 ///
-/// [`crate::KernelDef`] carries the same facts plus the scheme-axis fields
-/// that live outside this match ([`crate::SchemeKey`], the type-scheme
-/// shape); [`StdlibKernel::def`] combines the two.
+/// [`crate::KernelDef`] carries the same facts plus the [`crate::SchemeKey`]
+/// pointing back at the variant; [`StdlibKernel::def`] combines the two.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Row {
     pub qualifier: &'static str,
@@ -26,6 +26,7 @@ pub struct Row {
     pub serves: Option<ServedListenerKind>,
     pub runtime_module: Option<RuntimeModule>,
     pub adapted_slots: &'static [AdaptedSlot],
+    pub scheme: SchemeStatus,
 }
 
 /// The capability column's value for a kernel that discloses none.
@@ -55,15 +56,17 @@ const fn d(
     }
 }
 
-/// Assembles one [`Row`] from its identity subset plus the three
-/// independent axes ([`Row::capability`], [`Row::serves`],
-/// [`Row::runtime_module`]) and the adapted-slot list.
+/// Assembles one [`Row`] from its identity subset plus its independent axes.
+///
+/// The axes are [`Row::capability`], [`Row::serves`], [`Row::runtime_module`],
+/// the adapted-slot list, and [`Row::scheme`].
 const fn assemble(
     decl: StdlibDecl,
     capability: Option<Capability>,
     serves: Option<ServedListenerKind>,
     runtime_module: Option<RuntimeModule>,
     adapted_slots: &'static [AdaptedSlot],
+    scheme: SchemeStatus,
 ) -> Row {
     Row {
         qualifier: decl.qualifier,
@@ -76,6 +79,7 @@ const fn assemble(
         serves,
         runtime_module,
         adapted_slots,
+        scheme,
     }
 }
 
@@ -91,12 +95,11 @@ macro_rules! row {
 }
 
 impl StdlibKernel {
-    /// Every per-kernel fact `KernelDef` does not get from the scheme axis,
-    /// as one row per variant.
+    /// Every per-kernel fact, as one row per variant.
     ///
     /// This is the ONE authoritative `match self` over the whole registry for
-    /// the identity, capability, serves, runtime-module, and adapted-slots
-    /// facts. [`StdlibKernel::def`] combines it with the scheme-axis fields;
+    /// the identity, capability, serves, runtime-module, adapted-slots, and
+    /// scheme facts. [`StdlibKernel::def`] combines it with the scheme key;
     /// [`StdlibKernel::decl`], [`StdlibKernel::capability`],
     /// [`StdlibKernel::required_runtime_module`] and
     /// [`StdlibKernel::adapted_slots`] project single columns of it.
@@ -105,6 +108,7 @@ impl StdlibKernel {
     pub const fn row(self) -> Row {
         use ArgOrder::{ContainerFirst, IpeOrder};
         use KernelClass::{Db, Pure, Server, Tea, Terminal, Ui, Web};
+        use SchemeStatus::{Schemed, Unbacked, Withheld};
         use WebCapability::Raw;
         match self {
             Self::LogInfo => row!(
@@ -113,6 +117,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_TASK_UNIT),
             ),
             Self::LogDebug => row!(
                 d("Log", "debug", 1, Pure, "log_debug", IpeOrder),
@@ -120,6 +125,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_TASK_UNIT),
             ),
             Self::LogWarn => row!(
                 d("Log", "warn", 1, Pure, "log_warn", IpeOrder),
@@ -127,6 +133,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_TASK_UNIT),
             ),
             Self::LogError => row!(
                 d("Log", "error", 1, Pure, "log_error", IpeOrder),
@@ -134,6 +141,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_TASK_UNIT),
             ),
             Self::LogInfoWith => row!(
                 d("Log", "infoWith", 2, Pure, "log_info_with", IpeOrder),
@@ -141,6 +149,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LOG_WITH),
             ),
             Self::LogDebugWith => row!(
                 d("Log", "debugWith", 2, Pure, "log_debug_with", IpeOrder),
@@ -148,6 +157,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LOG_WITH),
             ),
             Self::LogWarnWith => row!(
                 d("Log", "warnWith", 2, Pure, "log_warn_with", IpeOrder),
@@ -155,6 +165,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LOG_WITH),
             ),
             Self::LogErrorWith => row!(
                 d("Log", "errorWith", 2, Pure, "log_error_with", IpeOrder),
@@ -162,6 +173,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LOG_WITH),
             ),
             Self::StringFromInt => row!(
                 d("String", "fromInt", 1, Pure, "string_from_int", IpeOrder),
@@ -169,6 +181,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_STRING),
             ),
             Self::StringFromFloat => row!(
                 d(
@@ -183,6 +196,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_STRING),
             ),
             Self::StringLength => row!(
                 d("String", "length", 1, Pure, "string_length", IpeOrder),
@@ -190,6 +204,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_INT),
             ),
             Self::StringIsEmpty => row!(
                 d("String", "isEmpty", 1, Pure, "string_is_empty", IpeOrder),
@@ -197,6 +212,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_BOOL),
             ),
             Self::StringReverse => row!(
                 d("String", "reverse", 1, Pure, "string_reverse", IpeOrder),
@@ -204,6 +220,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING),
             ),
             Self::StringToUpper => row!(
                 d("String", "toUpper", 1, Pure, "string_to_upper", IpeOrder),
@@ -211,6 +228,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING),
             ),
             Self::StringToLower => row!(
                 d("String", "toLower", 1, Pure, "string_to_lower", IpeOrder),
@@ -218,6 +236,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING),
             ),
             Self::StringCasefold => row!(
                 d("String", "casefold", 1, Pure, "string_casefold", IpeOrder),
@@ -225,6 +244,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING),
             ),
             Self::StringTrim => row!(
                 d("String", "trim", 1, Pure, "string_trim", IpeOrder),
@@ -232,6 +252,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING),
             ),
             Self::StringTrimStart => row!(
                 d(
@@ -246,6 +267,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING),
             ),
             Self::StringTrimEnd => row!(
                 d("String", "trimEnd", 1, Pure, "string_trim_end", IpeOrder),
@@ -253,6 +275,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING),
             ),
             Self::StringToInt => row!(
                 d("String", "toInt", 1, Pure, "string_to_int", IpeOrder),
@@ -260,6 +283,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_MAYBE_INT),
             ),
             Self::StringToFloat => row!(
                 d("String", "toFloat", 1, Pure, "string_to_float", IpeOrder),
@@ -267,6 +291,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_MAYBE_FLOAT),
             ),
             Self::StringFromChar => row!(
                 d("String", "fromChar", 1, Pure, "string_from_char", IpeOrder),
@@ -274,6 +299,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CHAR_TO_STRING),
             ),
             Self::StringFromBool => row!(
                 d("String", "fromBool", 1, Pure, "string_from_bool", IpeOrder),
@@ -281,6 +307,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::BOOL_TO_STRING),
             ),
             Self::StringFromList => row!(
                 d("String", "fromList", 1, Pure, "string_from_list", IpeOrder),
@@ -288,6 +315,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_FROM_LIST),
             ),
             Self::StringConcat => row!(
                 d("String", "concat", 1, Pure, "string_concat", IpeOrder),
@@ -295,6 +323,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_CONCAT),
             ),
             Self::StringWords => row!(
                 d("String", "words", 1, Pure, "string_words", IpeOrder),
@@ -302,6 +331,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_LIST_STRING),
             ),
             Self::StringLines => row!(
                 d("String", "lines", 1, Pure, "string_lines", IpeOrder),
@@ -309,6 +339,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_LIST_STRING),
             ),
             Self::StringToList => row!(
                 d("String", "toList", 1, Pure, "string_to_list", IpeOrder),
@@ -316,6 +347,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_LIST_CHAR),
             ),
             Self::StringIsEmail => row!(
                 d("String", "isEmail", 1, Pure, "string_is_email", IpeOrder),
@@ -323,6 +355,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_BOOL),
             ),
             Self::StringIsUrl => row!(
                 d("String", "isUrl", 1, Pure, "string_is_url", IpeOrder),
@@ -330,6 +363,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_BOOL),
             ),
             Self::StringAppend => row!(
                 d("String", "append", 2, Pure, "string_append", IpeOrder),
@@ -337,6 +371,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING_TO_STRING),
             ),
             Self::StringContains => row!(
                 d("String", "contains", 2, Pure, "string_contains", IpeOrder),
@@ -344,6 +379,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING_TO_BOOL),
             ),
             Self::StringStartsWith => row!(
                 d(
@@ -358,6 +394,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING_TO_BOOL),
             ),
             Self::StringEndsWith => row!(
                 d("String", "endsWith", 2, Pure, "string_ends_with", IpeOrder),
@@ -365,6 +402,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING_TO_BOOL),
             ),
             Self::StringEqualFold => row!(
                 d(
@@ -379,6 +417,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING_TO_BOOL),
             ),
             Self::StringJoin => row!(
                 d("String", "join", 2, Pure, "string_join", IpeOrder),
@@ -386,6 +425,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_JOIN),
             ),
             Self::StringSplit => row!(
                 d("String", "split", 2, Pure, "string_split", IpeOrder),
@@ -393,6 +433,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_SPLIT),
             ),
             Self::StringRepeat => row!(
                 d("String", "repeat", 2, Pure, "string_repeat", IpeOrder),
@@ -400,6 +441,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_STRING_TO_STRING),
             ),
             Self::StringDropLeft => row!(
                 d("String", "dropLeft", 2, Pure, "string_drop_left", IpeOrder),
@@ -407,6 +449,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_STRING_TO_STRING),
             ),
             Self::StringDropRight => row!(
                 d(
@@ -421,6 +464,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_STRING_TO_STRING),
             ),
             Self::StringReplace => row!(
                 d("String", "replace", 3, Pure, "string_replace", IpeOrder),
@@ -428,6 +472,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING_TO_STRING_TO_STRING),
             ),
             Self::StringSlice => row!(
                 d("String", "slice", 3, Pure, "string_slice", IpeOrder),
@@ -435,6 +480,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_INT_TO_STRING_TO_STRING),
             ),
             Self::StringPadLeft => row!(
                 d("String", "padLeft", 3, Pure, "string_pad_left", IpeOrder),
@@ -442,6 +488,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_CHAR_TO_STRING_TO_STRING),
             ),
             Self::StringPadRight => row!(
                 d("String", "padRight", 3, Pure, "string_pad_right", IpeOrder),
@@ -449,6 +496,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_CHAR_TO_STRING_TO_STRING),
             ),
             Self::StringContainsIn => row!(
                 d(
@@ -463,6 +511,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING_TO_BOOL),
             ),
             Self::StringStartsWithIn => row!(
                 d(
@@ -477,6 +526,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING_TO_BOOL),
             ),
             Self::StringEndsWithIn => row!(
                 d(
@@ -491,6 +541,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING_TO_BOOL),
             ),
             Self::StringLeft => row!(
                 d("String", "left", 2, Pure, "string_left", IpeOrder),
@@ -498,6 +549,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_STRING_TO_STRING),
             ),
             Self::StringRight => row!(
                 d("String", "right", 2, Pure, "string_right", IpeOrder),
@@ -505,6 +557,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_STRING_TO_STRING),
             ),
             Self::StringCons => row!(
                 d("String", "cons", 2, Pure, "string_cons", IpeOrder),
@@ -512,6 +565,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CHAR_TO_STRING_TO_STRING),
             ),
             Self::StringUncons => row!(
                 d("String", "uncons", 1, Pure, "string_uncons", IpeOrder),
@@ -519,6 +573,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_UNCONS),
             ),
             Self::StringPad => row!(
                 d("String", "pad", 3, Pure, "string_pad", IpeOrder),
@@ -526,6 +581,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_CHAR_TO_STRING_TO_STRING),
             ),
             Self::StringIndexes => row!(
                 d("String", "indexes", 2, Pure, "string_indexes", IpeOrder),
@@ -533,6 +589,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_INDEXES),
             ),
             Self::StringMap => row!(
                 d("String", "map", 2, Pure, "string_map", IpeOrder),
@@ -540,6 +597,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CHAR_TO_CHAR_ARROW),
             ),
             Self::StringFilter => row!(
                 d("String", "filter", 2, Pure, "string_filter", IpeOrder),
@@ -547,6 +605,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CHAR_TO_BOOL_TO_STRING_STRING),
             ),
             Self::StringFoldl => row!(
                 d("String", "foldl", 3, Pure, "string_foldl", IpeOrder),
@@ -554,6 +613,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_FOLD),
             ),
             Self::StringFoldr => row!(
                 d("String", "foldr", 3, Pure, "string_foldr", IpeOrder),
@@ -561,6 +621,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_FOLD),
             ),
             Self::StringAny => row!(
                 d("String", "any", 2, Pure, "string_any", IpeOrder),
@@ -568,6 +629,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CHAR_TO_BOOL_TO_STRING_BOOL),
             ),
             Self::StringAll => row!(
                 d("String", "all", 2, Pure, "string_all", IpeOrder),
@@ -575,6 +637,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CHAR_TO_BOOL_TO_STRING_BOOL),
             ),
             Self::CharIsAlpha => row!(
                 d("Char", "isAlpha", 1, Pure, "char_is_alpha", IpeOrder),
@@ -582,6 +645,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CHAR_TO_BOOL),
             ),
             Self::CharIsDigit => row!(
                 d("Char", "isDigit", 1, Pure, "char_is_digit", IpeOrder),
@@ -589,6 +653,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CHAR_TO_BOOL),
             ),
             Self::CharIsLower => row!(
                 d("Char", "isLower", 1, Pure, "char_is_lower", IpeOrder),
@@ -596,6 +661,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CHAR_TO_BOOL),
             ),
             Self::CharIsUpper => row!(
                 d("Char", "isUpper", 1, Pure, "char_is_upper", IpeOrder),
@@ -603,6 +669,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CHAR_TO_BOOL),
             ),
             Self::CharToLower => row!(
                 d("Char", "toLower", 1, Pure, "char_to_lower", IpeOrder),
@@ -610,6 +677,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CHAR_TO_STRING),
             ),
             Self::CharToUpper => row!(
                 d("Char", "toUpper", 1, Pure, "char_to_upper", IpeOrder),
@@ -617,6 +685,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CHAR_TO_STRING),
             ),
             Self::CharToCode => row!(
                 d("Char", "toCode", 1, Pure, "char_to_code", IpeOrder),
@@ -624,6 +693,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CHAR_TO_INT),
             ),
             Self::CharFromCode => row!(
                 d("Char", "fromCode", 1, Pure, "char_from_code", IpeOrder),
@@ -631,6 +701,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_CHAR),
             ),
             Self::CharIsAlphaNum => row!(
                 d("Char", "isAlphaNum", 1, Pure, "char_is_alpha_num", IpeOrder),
@@ -638,6 +709,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CHAR_TO_BOOL),
             ),
             Self::CharIsHexDigit => row!(
                 d("Char", "isHexDigit", 1, Pure, "char_is_hex_digit", IpeOrder),
@@ -645,6 +717,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CHAR_TO_BOOL),
             ),
             Self::CharIsOctDigit => row!(
                 d("Char", "isOctDigit", 1, Pure, "char_is_oct_digit", IpeOrder),
@@ -652,6 +725,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CHAR_TO_BOOL),
             ),
             Self::CharIsUnicodeDigit => row!(
                 d(
@@ -666,6 +740,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CHAR_TO_BOOL),
             ),
             Self::ListMap => row!(
                 d("List", "map", 2, Pure, "list_map_consume", IpeOrder),
@@ -673,6 +748,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_MAP),
             ),
             Self::ListFilter => row!(
                 d("List", "filter", 2, Pure, "list_filter", IpeOrder),
@@ -680,6 +756,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_FILTER),
             ),
             Self::ListFoldl => row!(
                 d("List", "foldl", 3, Pure, "list_foldl", IpeOrder),
@@ -687,6 +764,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_FOLD),
             ),
             Self::ListFoldr => row!(
                 d("List", "foldr", 3, Pure, "list_foldr", IpeOrder),
@@ -694,6 +772,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_FOLD),
             ),
             Self::ListLength => row!(
                 d("List", "length", 1, Pure, "list_length", IpeOrder),
@@ -701,6 +780,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_LENGTH),
             ),
             Self::ListHead => row!(
                 d("List", "head", 1, Pure, "list_head", IpeOrder),
@@ -708,6 +788,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_A_TO_MAYBE_A),
             ),
             Self::ListTail => row!(
                 d("List", "tail", 1, Pure, "list_tail", IpeOrder),
@@ -715,6 +796,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_TAIL),
             ),
             Self::ListMember => row!(
                 d("List", "member", 2, Pure, "list_member", IpeOrder),
@@ -722,6 +804,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_MEMBER),
             ),
             Self::ListRange => row!(
                 d("List", "range", 2, Pure, "list_range", IpeOrder),
@@ -729,6 +812,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_RANGE),
             ),
             Self::ListReverse => row!(
                 d("List", "reverse", 1, Pure, "list_reverse", IpeOrder),
@@ -736,6 +820,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_A_TO_LIST_A),
             ),
             Self::ListAppend => row!(
                 d("List", "append", 2, Pure, "list_append", IpeOrder),
@@ -743,6 +828,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_APPEND),
             ),
             Self::ListConcat => row!(
                 d("List", "concat", 1, Pure, "list_concat", IpeOrder),
@@ -750,6 +836,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_CONCAT),
             ),
             Self::ListTake => row!(
                 d("List", "take", 2, Pure, "list_take", IpeOrder),
@@ -757,6 +844,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_LIST_A_TO_LIST_A),
             ),
             Self::ListDrop => row!(
                 d("List", "drop", 2, Pure, "list_drop", IpeOrder),
@@ -764,6 +852,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_LIST_A_TO_LIST_A),
             ),
             Self::ListZip => row!(
                 d("List", "zip", 2, Pure, "list_zip", IpeOrder),
@@ -771,6 +860,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_ZIP),
             ),
             Self::ListCons => row!(
                 d("List", "cons", 2, Pure, "ipe_list_cons", IpeOrder),
@@ -778,6 +868,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_CONS),
             ),
             Self::ListIsEmpty => row!(
                 d("List", "isEmpty", 1, Pure, "list_is_empty", IpeOrder),
@@ -785,6 +876,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_A_TO_BOOL),
             ),
             Self::ListConcatMap => row!(
                 d("List", "concatMap", 2, Pure, "list_concat_map", IpeOrder),
@@ -792,6 +884,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_CONCAT_MAP),
             ),
             Self::ListIndexedMap => row!(
                 d("List", "indexedMap", 2, Pure, "list_indexed_map", IpeOrder),
@@ -799,6 +892,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_INDEXED_MAP),
             ),
             Self::ListAny => row!(
                 d("List", "any", 2, Pure, "list_any", IpeOrder),
@@ -806,6 +900,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_ANY),
             ),
             Self::ListAll => row!(
                 d("List", "all", 2, Pure, "list_all", IpeOrder),
@@ -813,6 +908,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_ANY),
             ),
             Self::ListFind => row!(
                 d("List", "find", 2, Pure, "list_find", IpeOrder),
@@ -820,6 +916,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_FIND),
             ),
             Self::ListFilterMap => row!(
                 d("List", "filterMap", 2, Pure, "list_filter_map", IpeOrder),
@@ -827,6 +924,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_FILTER_MAP),
             ),
             Self::ListSortBy => row!(
                 d("List", "sortBy", 2, Pure, "list_sort_by", IpeOrder),
@@ -834,6 +932,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_SORT_BY),
             ),
             Self::ListSort => row!(
                 d("List", "sort", 1, Pure, "list_sort", IpeOrder),
@@ -841,6 +940,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_SORT),
             ),
             Self::ListSortWith => row!(
                 d(
@@ -855,6 +955,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_SORT_WITH),
             ),
             Self::ListSingleton => row!(
                 d("List", "singleton", 1, Pure, "list_singleton", IpeOrder),
@@ -862,6 +963,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::A_TO_LIST_A),
             ),
             Self::ListRepeat => row!(
                 d("List", "repeat", 2, Pure, "list_repeat", IpeOrder),
@@ -869,6 +971,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_REPEAT),
             ),
             Self::ListSum => row!(
                 d("List", "sum", 1, Pure, "list_sum", IpeOrder),
@@ -876,6 +979,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_SUM),
             ),
             Self::ListProduct => row!(
                 d("List", "product", 1, Pure, "list_product", IpeOrder),
@@ -883,6 +987,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_SUM),
             ),
             Self::ListMaximum => row!(
                 d("List", "maximum", 1, Pure, "list_maximum", IpeOrder),
@@ -890,6 +995,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_MAX_MIN),
             ),
             Self::ListMinimum => row!(
                 d("List", "minimum", 1, Pure, "list_minimum", IpeOrder),
@@ -897,6 +1003,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_MAX_MIN),
             ),
             Self::ListUnique => row!(
                 d("List", "unique", 1, Pure, "list_unique", IpeOrder),
@@ -904,6 +1011,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_A_TO_LIST_A),
             ),
             Self::ListIntersperse => row!(
                 d("List", "intersperse", 2, Pure, "list_intersperse", IpeOrder),
@@ -911,6 +1019,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_CONS),
             ),
             Self::ListPartition => row!(
                 d("List", "partition", 2, Pure, "list_partition", IpeOrder),
@@ -918,6 +1027,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_PARTITION),
             ),
             Self::ListUnzip => row!(
                 d("List", "unzip", 1, Pure, "list_unzip", IpeOrder),
@@ -925,6 +1035,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_UNZIP),
             ),
             Self::ListMap2 => row!(
                 d("List", "map2", 3, Pure, "list_map2", IpeOrder),
@@ -932,6 +1043,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_MAP2),
             ),
             Self::ListMap3 => row!(
                 d("List", "map3", 4, Pure, "list_map3", IpeOrder),
@@ -939,6 +1051,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_MAP3),
             ),
             Self::ListMap4 => row!(
                 d("List", "map4", 5, Pure, "list_map4", IpeOrder),
@@ -946,6 +1059,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_MAP4),
             ),
             Self::ListMap5 => row!(
                 d("List", "map5", 6, Pure, "list_map5", IpeOrder),
@@ -953,6 +1067,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_MAP5),
             ),
             Self::BasicsNot => row!(
                 d("Basics", "not", 1, Pure, "basics_not", IpeOrder),
@@ -960,6 +1075,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::BOOL_TO_BOOL),
             ),
             Self::BasicsIdentity => row!(
                 d("Basics", "identity", 1, Pure, "basics_identity", IpeOrder),
@@ -967,6 +1083,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::A_TO_A),
             ),
             Self::BasicsAlways => row!(
                 d("Basics", "always", 2, Pure, "basics_always", IpeOrder),
@@ -974,6 +1091,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::BASICS_ALWAYS),
             ),
             Self::BasicsFst => row!(
                 d("Basics", "fst", 1, Pure, "basics_fst", IpeOrder),
@@ -981,6 +1099,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::BASICS_FST),
             ),
             Self::BasicsSnd => row!(
                 d("Basics", "snd", 1, Pure, "basics_snd", IpeOrder),
@@ -988,6 +1107,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::BASICS_SND),
             ),
             Self::BasicsModBy => row!(
                 d("Basics", "modBy", 2, Pure, "basics_mod_by", IpeOrder),
@@ -995,6 +1115,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_INT_TO_INT_LEAF),
             ),
             Self::BasicsClamp => row!(
                 d("Basics", "clamp", 3, Pure, "basics_clamp", IpeOrder),
@@ -1002,6 +1123,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::BASICS_CLAMP),
             ),
             Self::BasicsNegate => row!(
                 d("Basics", "negate", 1, Pure, "basics_negate", IpeOrder),
@@ -1009,6 +1131,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::A_TO_A),
             ),
             Self::BasicsAbs => row!(
                 d("Basics", "abs", 1, Pure, "basics_abs", IpeOrder),
@@ -1016,6 +1139,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::A_TO_A),
             ),
             Self::BasicsSqrt => row!(
                 d("Basics", "sqrt", 1, Pure, "math_sqrt", IpeOrder),
@@ -1023,6 +1147,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_FLOAT),
             ),
             Self::BasicsToFloat => row!(
                 d("Basics", "toFloat", 1, Pure, "int_to_float", IpeOrder),
@@ -1030,6 +1155,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_FLOAT),
             ),
             Self::BasicsMin => row!(
                 d("Basics", "min", 2, Pure, "math_min", IpeOrder),
@@ -1037,6 +1163,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::A_TO_A_TO_A),
             ),
             Self::BasicsMax => row!(
                 d("Basics", "max", 2, Pure, "math_max", IpeOrder),
@@ -1044,6 +1171,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::A_TO_A_TO_A),
             ),
             Self::BasicsCompare => row!(
                 d("Basics", "compare", 2, Pure, "basics_compare", IpeOrder),
@@ -1051,6 +1179,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::BASICS_COMPARE),
             ),
             Self::ErrorUnexpected => row!(
                 d(
@@ -1065,6 +1194,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_ERROR),
             ),
             Self::ErrorInvalidInput => row!(
                 d(
@@ -1079,6 +1209,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_ERROR),
             ),
             Self::ErrorIo => row!(
                 d("Error", "io", 1, Pure, "ipe_error_io", IpeOrder),
@@ -1086,6 +1217,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_ERROR),
             ),
             Self::ErrorNetwork => row!(
                 d("Error", "network", 1, Pure, "ipe_error_network", IpeOrder),
@@ -1093,6 +1225,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_ERROR),
             ),
             Self::ErrorFfi => row!(
                 d("Error", "ffi", 1, Pure, "ipe_error_ffi", IpeOrder),
@@ -1100,6 +1233,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_ERROR),
             ),
             Self::ErrorDecode => row!(
                 d("Error", "decode", 1, Pure, "ipe_error_decode", IpeOrder),
@@ -1107,6 +1241,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_ERROR),
             ),
             Self::ErrorConflict => row!(
                 d("Error", "conflict", 1, Pure, "ipe_error_conflict", IpeOrder),
@@ -1114,6 +1249,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_ERROR),
             ),
             Self::ErrorUnavailable => row!(
                 d(
@@ -1128,6 +1264,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_ERROR),
             ),
             Self::ErrorLimitExceeded => row!(
                 d(
@@ -1142,6 +1279,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_ERROR),
             ),
             Self::ErrorTimeout => row!(
                 d("Error", "timeout", 0, Pure, "ipe_error_timeout", IpeOrder),
@@ -1149,6 +1287,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::ERROR),
             ),
             Self::ErrorNotFound => row!(
                 d(
@@ -1163,6 +1302,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::ERROR),
             ),
             Self::ErrorPermissionDenied => row!(
                 d(
@@ -1177,6 +1317,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::ERROR),
             ),
             Self::ErrorToString => row!(
                 d(
@@ -1191,6 +1332,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::A_TO_STRING),
             ),
             Self::ErrorWithMessage => row!(
                 d(
@@ -1205,6 +1347,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_ERROR_TO_ERROR),
             ),
             Self::ErrorIsRetryable => row!(
                 d(
@@ -1219,6 +1362,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::ERROR_TO_BOOL),
             ),
             Self::ErrorWithDetails => row!(
                 d(
@@ -1233,6 +1377,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::ERRORDETAILS_TO_ERROR_TO_ERROR),
             ),
             Self::ErrorKind => row!(
                 d("Error", "kind", 1, Pure, "ipe_error_kind", IpeOrder),
@@ -1240,6 +1385,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::ERROR_TO_ERRORKIND),
             ),
             Self::ErrorMessage => row!(
                 d("Error", "message", 1, Pure, "ipe_error_message", IpeOrder),
@@ -1247,6 +1393,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::ERROR_TO_STRING),
             ),
             Self::ErrorKindName => row!(
                 d(
@@ -1261,6 +1408,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::ERRORKIND_TO_STRING),
             ),
             Self::CssSafetySafeValue => row!(
                 d("CssSafety", "safeValue", 1, Pure, "safe_value", IpeOrder),
@@ -1268,6 +1416,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_MAYBE_STRING),
             ),
             Self::CssSafetySafePropName => row!(
                 d(
@@ -1282,6 +1431,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_MAYBE_STRING),
             ),
             Self::CssSafetySafeSelector => row!(
                 d(
@@ -1296,6 +1446,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_MAYBE_STRING),
             ),
             Self::CssSafetyStripStyleClose => row!(
                 d(
@@ -1310,6 +1461,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING),
             ),
             Self::CssSafetySanitizeRawBody => row!(
                 d(
@@ -1324,6 +1476,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_MAYBE_STRING),
             ),
             Self::MaybeWithDefault => row!(
                 d(
@@ -1338,6 +1491,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::MAYBE_WITH_DEFAULT),
             ),
             Self::MaybeMap => row!(
                 d("Maybe", "map", 2, Pure, "ipe_maybe_map", ContainerFirst),
@@ -1345,6 +1499,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::MAYBE_MAP),
             ),
             Self::MaybeAndThen => row!(
                 d(
@@ -1359,6 +1514,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::MAYBE_AND_THEN),
             ),
             Self::MaybeMap2 => row!(
                 d("Maybe", "map2", 3, Pure, "maybe_map2", IpeOrder),
@@ -1366,6 +1522,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::MAYBE_MAP2),
             ),
             Self::MaybeMap3 => row!(
                 d("Maybe", "map3", 4, Pure, "maybe_map3", IpeOrder),
@@ -1373,6 +1530,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::MAYBE_MAP3),
             ),
             Self::MaybeMap4 => row!(
                 d("Maybe", "map4", 5, Pure, "maybe_map4", IpeOrder),
@@ -1380,6 +1538,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::MAYBE_MAP4),
             ),
             Self::MaybeMap5 => row!(
                 d("Maybe", "map5", 6, Pure, "maybe_map5", IpeOrder),
@@ -1387,6 +1546,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::MAYBE_MAP5),
             ),
             Self::MaybeAndMap => row!(
                 d("Maybe", "andMap", 2, Pure, "maybe_and_map", IpeOrder),
@@ -1394,6 +1554,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::MAYBE_AND_MAP),
             ),
             Self::MaybeCombine => row!(
                 d("Maybe", "combine", 1, Pure, "maybe_combine", IpeOrder),
@@ -1401,6 +1562,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::MAYBE_COMBINE),
             ),
             Self::MaybeIsJust => row!(
                 d("Maybe", "isJust", 1, Pure, "maybe_is_just", IpeOrder),
@@ -1408,6 +1570,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::MAYBE_IS_JUST),
             ),
             Self::MaybeIsNothing => row!(
                 d("Maybe", "isNothing", 1, Pure, "maybe_is_nothing", IpeOrder),
@@ -1415,6 +1578,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::MAYBE_IS_NOTHING),
             ),
             Self::ResultWithDefault => row!(
                 d(
@@ -1429,6 +1593,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::RESULT_WITH_DEFAULT),
             ),
             Self::ResultMap => row!(
                 d("Result", "map", 2, Pure, "ipe_result_map", ContainerFirst),
@@ -1436,6 +1601,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::RESULT_MAP),
             ),
             Self::ResultAndThen => row!(
                 d(
@@ -1450,6 +1616,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::RESULT_AND_THEN),
             ),
             Self::ResultMapError => row!(
                 d(
@@ -1464,6 +1631,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::RESULT_MAP_ERROR),
             ),
             Self::ResultMap2 => row!(
                 d("Result", "map2", 3, Pure, "result_map2", IpeOrder),
@@ -1471,6 +1639,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::RESULT_MAP2),
             ),
             Self::ResultMap3 => row!(
                 d("Result", "map3", 4, Pure, "result_map3", IpeOrder),
@@ -1478,6 +1647,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::RESULT_MAP3),
             ),
             Self::ResultMap4 => row!(
                 d("Result", "map4", 5, Pure, "result_map4", IpeOrder),
@@ -1485,6 +1655,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::RESULT_MAP4),
             ),
             Self::ResultMap5 => row!(
                 d("Result", "map5", 6, Pure, "result_map5", IpeOrder),
@@ -1492,6 +1663,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::RESULT_MAP5),
             ),
             Self::ResultAndMap => row!(
                 d("Result", "andMap", 2, Pure, "result_and_map", IpeOrder),
@@ -1499,6 +1671,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::RESULT_AND_MAP),
             ),
             Self::ResultCombine => row!(
                 d("Result", "combine", 1, Pure, "result_combine", IpeOrder),
@@ -1506,6 +1679,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::RESULT_COMBINE),
             ),
             Self::ResultTraverse => row!(
                 d("Result", "traverse", 2, Pure, "result_traverse", IpeOrder),
@@ -1513,6 +1687,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::RESULT_TRAVERSE),
             ),
             Self::ResultToMaybe => row!(
                 d(
@@ -1527,6 +1702,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::RESULT_TO_MAYBE),
             ),
             Self::ResultFromMaybe => row!(
                 d(
@@ -1541,6 +1717,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::RESULT_FROM_MAYBE),
             ),
             Self::ResultOkDefault => row!(
                 d("_internal_", "okDefault", 1, Pure, "ok_res", IpeOrder),
@@ -1548,6 +1725,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::RESULT_OK_DEFAULT),
             ),
             Self::Interpolate => row!(
                 d(
@@ -1562,6 +1740,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::A_TO_STRING),
             ),
             Self::MathMin => row!(
                 d("Math", "min", 2, Pure, "math_min", IpeOrder),
@@ -1569,6 +1748,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::A_TO_A_TO_A),
             ),
             Self::MathMax => row!(
                 d("Math", "max", 2, Pure, "math_max", IpeOrder),
@@ -1576,6 +1756,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::A_TO_A_TO_A),
             ),
             Self::MathPi => row!(
                 d("Math", "pi", 0, Pure, "math_pi", IpeOrder),
@@ -1583,6 +1764,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT),
             ),
             Self::MathE => row!(
                 d("Math", "e", 0, Pure, "math_e", IpeOrder),
@@ -1590,6 +1772,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT),
             ),
             Self::MathPhi => row!(
                 d("Math", "phi", 0, Pure, "math_phi", IpeOrder),
@@ -1597,6 +1780,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT),
             ),
             Self::MathSqrt2 => row!(
                 d("Math", "sqrt2", 0, Pure, "math_sqrt2", IpeOrder),
@@ -1604,6 +1788,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT),
             ),
             Self::MathInf => row!(
                 d("Math", "inf", 0, Pure, "math_inf", IpeOrder),
@@ -1611,6 +1796,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT),
             ),
             Self::MathNan => row!(
                 d("Math", "nan", 0, Pure, "math_nan", IpeOrder),
@@ -1618,6 +1804,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT),
             ),
             Self::MathIsNaN => row!(
                 d("Math", "isNaN", 1, Pure, "math_is_nan", IpeOrder),
@@ -1625,6 +1812,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_BOOL),
             ),
             Self::MathAbs => row!(
                 d("Math", "abs", 1, Pure, "math_abs", IpeOrder),
@@ -1632,6 +1820,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_INT),
             ),
             Self::MathSqrt => row!(
                 d("Math", "sqrt", 1, Pure, "math_sqrt", IpeOrder),
@@ -1639,6 +1828,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_FLOAT),
             ),
             Self::MathCbrt => row!(
                 d("Math", "cbrt", 1, Pure, "math_cbrt", IpeOrder),
@@ -1646,6 +1836,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_FLOAT),
             ),
             Self::MathExp => row!(
                 d("Math", "exp", 1, Pure, "math_exp", IpeOrder),
@@ -1653,6 +1844,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_FLOAT),
             ),
             Self::MathExp2 => row!(
                 d("Math", "exp2", 1, Pure, "math_exp2", IpeOrder),
@@ -1660,6 +1852,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_FLOAT),
             ),
             Self::MathLog => row!(
                 d("Math", "log", 1, Pure, "math_log", IpeOrder),
@@ -1667,6 +1860,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_FLOAT),
             ),
             Self::MathLog2 => row!(
                 d("Math", "log2", 1, Pure, "math_log2", IpeOrder),
@@ -1674,6 +1868,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_FLOAT),
             ),
             Self::MathLog10 => row!(
                 d("Math", "log10", 1, Pure, "math_log10", IpeOrder),
@@ -1681,6 +1876,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_FLOAT),
             ),
             Self::MathSin => row!(
                 d("Math", "sin", 1, Pure, "math_sin", IpeOrder),
@@ -1688,6 +1884,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_FLOAT),
             ),
             Self::MathCos => row!(
                 d("Math", "cos", 1, Pure, "math_cos", IpeOrder),
@@ -1695,6 +1892,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_FLOAT),
             ),
             Self::MathTan => row!(
                 d("Math", "tan", 1, Pure, "math_tan", IpeOrder),
@@ -1702,6 +1900,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_FLOAT),
             ),
             Self::MathAsin => row!(
                 d("Math", "asin", 1, Pure, "math_asin", IpeOrder),
@@ -1709,6 +1908,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_FLOAT),
             ),
             Self::MathAcos => row!(
                 d("Math", "acos", 1, Pure, "math_acos", IpeOrder),
@@ -1716,6 +1916,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_FLOAT),
             ),
             Self::MathAtan => row!(
                 d("Math", "atan", 1, Pure, "math_atan", IpeOrder),
@@ -1723,6 +1924,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_FLOAT),
             ),
             Self::MathSinh => row!(
                 d("Math", "sinh", 1, Pure, "math_sinh", IpeOrder),
@@ -1730,6 +1932,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_FLOAT),
             ),
             Self::MathCosh => row!(
                 d("Math", "cosh", 1, Pure, "math_cosh", IpeOrder),
@@ -1737,6 +1940,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_FLOAT),
             ),
             Self::MathTanh => row!(
                 d("Math", "tanh", 1, Pure, "math_tanh", IpeOrder),
@@ -1744,6 +1948,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_FLOAT),
             ),
             Self::MathAsinh => row!(
                 d("Math", "asinh", 1, Pure, "math_asinh", IpeOrder),
@@ -1751,6 +1956,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_FLOAT),
             ),
             Self::MathAcosh => row!(
                 d("Math", "acosh", 1, Pure, "math_acosh", IpeOrder),
@@ -1758,6 +1964,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_FLOAT),
             ),
             Self::MathAtanh => row!(
                 d("Math", "atanh", 1, Pure, "math_atanh", IpeOrder),
@@ -1765,6 +1972,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_FLOAT),
             ),
             Self::MathFloor => row!(
                 d("Math", "floor", 1, Pure, "math_floor", IpeOrder),
@@ -1772,6 +1980,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_INT),
             ),
             Self::MathCeil => row!(
                 d("Math", "ceil", 1, Pure, "math_ceil", IpeOrder),
@@ -1779,6 +1988,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_INT),
             ),
             Self::MathRound => row!(
                 d("Math", "round", 1, Pure, "math_round", IpeOrder),
@@ -1786,6 +1996,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_INT),
             ),
             Self::MathTrunc => row!(
                 d("Math", "trunc", 1, Pure, "math_trunc", IpeOrder),
@@ -1793,6 +2004,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_INT),
             ),
             Self::MathPow => row!(
                 d("Math", "pow", 2, Pure, "math_pow", IpeOrder),
@@ -1800,6 +2012,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_FLOAT_TO_FLOAT),
             ),
             Self::MathHypot => row!(
                 d("Math", "hypot", 2, Pure, "math_hypot", IpeOrder),
@@ -1807,6 +2020,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_FLOAT_TO_FLOAT),
             ),
             Self::MathAtan2 => row!(
                 d("Math", "atan2", 2, Pure, "math_atan2", IpeOrder),
@@ -1814,6 +2028,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_FLOAT_TO_FLOAT),
             ),
             Self::MathMod => row!(
                 d("Math", "mod", 2, Pure, "math_mod", IpeOrder),
@@ -1821,6 +2036,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_FLOAT_TO_FLOAT),
             ),
             Self::MathRemainder => row!(
                 d("Math", "remainder", 2, Pure, "math_remainder", IpeOrder),
@@ -1828,6 +2044,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_FLOAT_TO_FLOAT),
             ),
             Self::BitwiseAnd => row!(
                 d("Bitwise", "and", 2, Pure, "bitwise_and", IpeOrder),
@@ -1835,6 +2052,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_INT_TO_INT),
             ),
             Self::BitwiseOr => row!(
                 d("Bitwise", "or", 2, Pure, "bitwise_or", IpeOrder),
@@ -1842,6 +2060,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_INT_TO_INT),
             ),
             Self::BitwiseXor => row!(
                 d("Bitwise", "xor", 2, Pure, "bitwise_xor", IpeOrder),
@@ -1849,6 +2068,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_INT_TO_INT),
             ),
             Self::BitwiseComplement => row!(
                 d(
@@ -1863,6 +2083,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_INT),
             ),
             Self::BitwiseShiftLeftBy => row!(
                 d(
@@ -1877,6 +2098,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_INT_TO_INT),
             ),
             Self::BitwiseShiftRightBy => row!(
                 d(
@@ -1891,6 +2113,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_INT_TO_INT),
             ),
             Self::BitwiseShiftRightZfBy => row!(
                 d(
@@ -1905,6 +2128,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_INT_TO_INT),
             ),
             Self::DictEmpty => row!(
                 d("Dict", "empty", 0, Pure, "dict_empty", IpeOrder),
@@ -1912,6 +2136,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DICT_EMPTY),
             ),
             Self::DictIsEmpty => row!(
                 d("Dict", "isEmpty", 1, Pure, "dict_is_empty", IpeOrder),
@@ -1919,6 +2144,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DICT_IS_EMPTY),
             ),
             Self::DictSize => row!(
                 d("Dict", "size", 1, Pure, "dict_size", IpeOrder),
@@ -1926,6 +2152,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DICT_SIZE),
             ),
             Self::DictKeys => row!(
                 d("Dict", "keys", 1, Pure, "dict_keys", IpeOrder),
@@ -1933,6 +2160,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DICT_KEYS),
             ),
             Self::DictValues => row!(
                 d("Dict", "values", 1, Pure, "dict_values", IpeOrder),
@@ -1940,6 +2168,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DICT_VALUES),
             ),
             Self::DictToList => row!(
                 d("Dict", "toList", 1, Pure, "dict_to_list", IpeOrder),
@@ -1947,6 +2176,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DICT_TO_LIST),
             ),
             Self::DictFromList => row!(
                 d("Dict", "fromList", 1, Pure, "dict_from_list", IpeOrder),
@@ -1954,6 +2184,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DICT_FROM_LIST),
             ),
             Self::DictGet => row!(
                 d("Dict", "get", 2, Pure, "dict_get", IpeOrder),
@@ -1961,6 +2192,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DICT_GET),
             ),
             Self::DictMember => row!(
                 d("Dict", "member", 2, Pure, "dict_member", IpeOrder),
@@ -1968,6 +2200,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DICT_MEMBER),
             ),
             Self::DictRemove => row!(
                 d("Dict", "remove", 2, Pure, "dict_remove", IpeOrder),
@@ -1975,6 +2208,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DICT_REMOVE),
             ),
             Self::DictUnion => row!(
                 d("Dict", "union", 2, Pure, "dict_union", IpeOrder),
@@ -1982,6 +2216,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DICT_UNION),
             ),
             Self::DictMap => row!(
                 d("Dict", "map", 2, Pure, "dict_map", IpeOrder),
@@ -1989,6 +2224,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DICT_MAP),
             ),
             Self::DictInsert => row!(
                 d("Dict", "insert", 3, Pure, "dict_insert", IpeOrder),
@@ -1996,6 +2232,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DICT_INSERT),
             ),
             Self::DictFoldl => row!(
                 d("Dict", "foldl", 3, Pure, "dict_foldl", IpeOrder),
@@ -2003,6 +2240,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DICT_FOLD),
             ),
             Self::DictSingleton => row!(
                 d("Dict", "singleton", 2, Pure, "dict_singleton", IpeOrder),
@@ -2010,6 +2248,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DICT_SINGLETON),
             ),
             Self::DictFoldr => row!(
                 d("Dict", "foldr", 3, Pure, "dict_foldr", IpeOrder),
@@ -2017,6 +2256,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DICT_FOLD),
             ),
             Self::DictFilter => row!(
                 d("Dict", "filter", 2, Pure, "dict_filter", IpeOrder),
@@ -2024,6 +2264,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DICT_FILTER),
             ),
             Self::DictPartition => row!(
                 d("Dict", "partition", 2, Pure, "dict_partition", IpeOrder),
@@ -2031,6 +2272,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DICT_PARTITION),
             ),
             Self::DictIntersect => row!(
                 d("Dict", "intersect", 2, Pure, "dict_intersect", IpeOrder),
@@ -2038,6 +2280,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DICT_UNION),
             ),
             Self::DictDiff => row!(
                 d("Dict", "diff", 2, Pure, "dict_diff", IpeOrder),
@@ -2045,6 +2288,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DICT_UNION),
             ),
             Self::DictUpdate => row!(
                 d("Dict", "update", 3, Pure, "dict_update", IpeOrder),
@@ -2052,6 +2296,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DICT_UPDATE),
             ),
             Self::SetEmpty => row!(
                 d("Set", "empty", 0, Pure, "set_empty", IpeOrder),
@@ -2059,6 +2304,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SET_A),
             ),
             Self::SetSize => row!(
                 d("Set", "size", 1, Pure, "set_size", IpeOrder),
@@ -2066,6 +2312,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SET_SIZE),
             ),
             Self::SetToList => row!(
                 d("Set", "toList", 1, Pure, "set_to_list", IpeOrder),
@@ -2073,6 +2320,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SET_TO_LIST),
             ),
             Self::SetFromList => row!(
                 d("Set", "fromList", 1, Pure, "set_from_list", IpeOrder),
@@ -2080,6 +2328,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SET_FROM_LIST),
             ),
             Self::SetMember => row!(
                 d("Set", "member", 2, Pure, "set_member", IpeOrder),
@@ -2087,6 +2336,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SET_MEMBER),
             ),
             Self::SetInsert => row!(
                 d("Set", "insert", 2, Pure, "set_insert", IpeOrder),
@@ -2094,6 +2344,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SET_INSERT),
             ),
             Self::SetRemove => row!(
                 d("Set", "remove", 2, Pure, "set_remove", IpeOrder),
@@ -2101,6 +2352,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SET_INSERT),
             ),
             Self::SetUnion => row!(
                 d("Set", "union", 2, Pure, "set_union", IpeOrder),
@@ -2108,6 +2360,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SET_UNION),
             ),
             Self::SetIntersect => row!(
                 d("Set", "intersect", 2, Pure, "set_intersect", IpeOrder),
@@ -2115,6 +2368,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SET_UNION),
             ),
             Self::SetDiff => row!(
                 d("Set", "diff", 2, Pure, "set_diff", IpeOrder),
@@ -2122,6 +2376,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SET_UNION),
             ),
             Self::SetIsEmpty => row!(
                 d("Set", "isEmpty", 1, Pure, "set_is_empty", IpeOrder),
@@ -2129,6 +2384,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SET_IS_EMPTY),
             ),
             Self::SetSingleton => row!(
                 d("Set", "singleton", 1, Pure, "set_singleton", IpeOrder),
@@ -2136,6 +2392,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SET_SINGLETON),
             ),
             Self::SetFoldl => row!(
                 d("Set", "foldl", 3, Pure, "set_foldl", IpeOrder),
@@ -2143,6 +2400,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SET_FOLD),
             ),
             Self::SetFoldr => row!(
                 d("Set", "foldr", 3, Pure, "set_foldr", IpeOrder),
@@ -2150,6 +2408,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SET_FOLD),
             ),
             Self::SetMap => row!(
                 d("Set", "map", 2, Pure, "set_map", IpeOrder),
@@ -2157,6 +2416,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SET_MAP),
             ),
             Self::SetFilter => row!(
                 d("Set", "filter", 2, Pure, "set_filter", IpeOrder),
@@ -2164,6 +2424,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SET_FILTER),
             ),
             Self::SetPartition => row!(
                 d("Set", "partition", 2, Pure, "set_partition", IpeOrder),
@@ -2171,6 +2432,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SET_PARTITION),
             ),
             Self::BytesEmpty => row!(
                 d("Bytes", "empty", 0, Pure, "bytes_empty", IpeOrder),
@@ -2178,6 +2440,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::BYTES),
             ),
             Self::BytesLength => row!(
                 d("Bytes", "length", 1, Pure, "bytes_length", IpeOrder),
@@ -2185,6 +2448,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::BYTES_TO_INT),
             ),
             Self::BytesIsEmpty => row!(
                 d("Bytes", "isEmpty", 1, Pure, "bytes_is_empty", IpeOrder),
@@ -2192,6 +2456,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::BYTES_TO_BOOL),
             ),
             Self::BytesFromString => row!(
                 d(
@@ -2206,6 +2471,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_BYTES),
             ),
             Self::BytesToString => row!(
                 d("Bytes", "toString", 1, Pure, "bytes_to_string", IpeOrder),
@@ -2213,6 +2479,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::BYTES_TO_MAYBE_STRING),
             ),
             Self::BytesFromHex => row!(
                 d("Bytes", "fromHex", 1, Pure, "bytes_from_hex", IpeOrder),
@@ -2220,6 +2487,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_MAYBE_BYTES),
             ),
             Self::BytesToHex => row!(
                 d("Bytes", "toHex", 1, Pure, "bytes_to_hex", IpeOrder),
@@ -2227,6 +2495,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::BYTES_TO_STRING),
             ),
             Self::BytesFromBase64 => row!(
                 d(
@@ -2241,6 +2510,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_MAYBE_BYTES),
             ),
             Self::BytesToBase64 => row!(
                 d("Bytes", "toBase64", 1, Pure, "bytes_to_base64", IpeOrder),
@@ -2248,6 +2518,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::BYTES_TO_STRING),
             ),
             Self::BytesFromBase32 => row!(
                 d(
@@ -2262,6 +2533,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_MAYBE_BYTES),
             ),
             Self::BytesToBase32 => row!(
                 d("Bytes", "toBase32", 1, Pure, "bytes_to_base32", IpeOrder),
@@ -2269,6 +2541,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::BYTES_TO_STRING),
             ),
             Self::BytesAppend => row!(
                 d("Bytes", "append", 2, Pure, "bytes_append", IpeOrder),
@@ -2276,6 +2549,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::BYTES_TO_BYTES_TO_BYTES),
             ),
             Self::BytesFromList => row!(
                 d("Bytes", "fromList", 1, Pure, "bytes_from_list", IpeOrder),
@@ -2283,6 +2557,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_INT_TO_MAYBE_BYTES),
             ),
             Self::BytesToList => row!(
                 d("Bytes", "toList", 1, Pure, "bytes_to_list", IpeOrder),
@@ -2290,6 +2565,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::BYTES_TO_LIST_INT),
             ),
             Self::BytesGet => row!(
                 d("Bytes", "get", 2, Pure, "bytes_get", IpeOrder),
@@ -2297,6 +2573,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_BYTES_TO_MAYBE_INT),
             ),
             Self::BytesConcat => row!(
                 d("Bytes", "concat", 1, Pure, "bytes_concat", IpeOrder),
@@ -2304,6 +2581,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_BYTES_TO_BYTES),
             ),
             Self::BytesSlice => row!(
                 d("Bytes", "slice", 3, Pure, "bytes_slice", IpeOrder),
@@ -2311,6 +2589,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_INT_TO_BYTES_TO_BYTES),
             ),
             Self::EncodingBase64Encode => row!(
                 d(
@@ -2325,6 +2604,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING),
             ),
             Self::EncodingBase64Decode => row!(
                 d(
@@ -2339,6 +2619,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_RESULT_ERR_STRING),
             ),
             Self::EncodingUrlEncode => row!(
                 d("Encoding", "urlEncode", 1, Pure, "url_encode", IpeOrder),
@@ -2346,6 +2627,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING),
             ),
             Self::EncodingUrlDecode => row!(
                 d("Encoding", "urlDecode", 1, Pure, "ipe_url_decode", IpeOrder),
@@ -2353,6 +2635,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_RESULT_ERR_STRING),
             ),
             Self::EncodingPercentDecode => row!(
                 d(
@@ -2367,6 +2650,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_RESULT_ERR_STRING),
             ),
             Self::EncodingHexEncode => row!(
                 d(
@@ -2381,6 +2665,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING),
             ),
             Self::EncodingHexDecode => row!(
                 d(
@@ -2395,6 +2680,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_RESULT_ERR_STRING),
             ),
             Self::JsonEncString => row!(
                 d("JsonEnc", "string", 1, Pure, "json_enc_string", IpeOrder),
@@ -2402,6 +2688,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_VALUE),
             ),
             Self::JsonEncInt => row!(
                 d("JsonEnc", "int", 1, Pure, "json_enc_int", IpeOrder),
@@ -2409,6 +2696,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_VALUE),
             ),
             Self::JsonEncFloat => row!(
                 d("JsonEnc", "float", 1, Pure, "json_enc_float", IpeOrder),
@@ -2416,6 +2704,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_VALUE),
             ),
             Self::JsonEncBool => row!(
                 d("JsonEnc", "bool", 1, Pure, "json_enc_bool", IpeOrder),
@@ -2423,6 +2712,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::BOOL_TO_VALUE),
             ),
             Self::JsonEncNull => row!(
                 d("JsonEnc", "null", 0, Pure, "json_enc_null", IpeOrder),
@@ -2430,6 +2720,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::JSON_VALUE),
             ),
             Self::JsonEncList => row!(
                 d("JsonEnc", "list", 2, Pure, "json_enc_list", IpeOrder),
@@ -2437,6 +2728,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::JSON_ENC_LIST),
             ),
             Self::JsonEncObject => row!(
                 d("JsonEnc", "object", 1, Pure, "json_enc_object", IpeOrder),
@@ -2444,6 +2736,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::JSON_ENC_OBJECT),
             ),
             Self::JsonEncEncode => row!(
                 d("JsonEnc", "encode", 2, Pure, "json_enc_encode", IpeOrder),
@@ -2451,6 +2744,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::JSON_ENC_ENCODE),
             ),
             Self::JsonDecString => row!(
                 d("JsonDec", "string", 0, Pure, "json_decode_string", IpeOrder),
@@ -2458,6 +2752,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_STRING),
             ),
             Self::JsonDecInt => row!(
                 d("JsonDec", "int", 0, Pure, "json_decode_int", IpeOrder),
@@ -2465,6 +2760,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_INT),
             ),
             Self::JsonDecFloat => row!(
                 d("JsonDec", "float", 0, Pure, "json_decode_float", IpeOrder),
@@ -2472,6 +2768,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_FLOAT),
             ),
             Self::JsonDecBool => row!(
                 d("JsonDec", "bool", 0, Pure, "json_decode_bool", IpeOrder),
@@ -2479,6 +2776,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_BOOL),
             ),
             Self::JsonDecValue => row!(
                 d(
@@ -2493,6 +2791,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_JSON_VALUE),
             ),
             Self::JsonDecDecodeString => row!(
                 d(
@@ -2507,6 +2806,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_DECODE_STRING),
             ),
             Self::JsonDecDecodeValue => row!(
                 d(
@@ -2521,6 +2821,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_DECODE_VALUE),
             ),
             Self::JsonDecField => row!(
                 d("JsonDec", "field", 2, Pure, "decode_field", IpeOrder),
@@ -2528,6 +2829,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_DEC_A_TO_DEC_A),
             ),
             Self::JsonDecAt => row!(
                 d("JsonDec", "at", 2, Pure, "decode_at", IpeOrder),
@@ -2535,6 +2837,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_STRING_TO_DEC_A_TO_DEC_A),
             ),
             Self::JsonDecIndex => row!(
                 d("JsonDec", "index", 2, Pure, "decode_index", IpeOrder),
@@ -2542,6 +2845,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_DEC_A_TO_DEC_A),
             ),
             Self::JsonDecList => row!(
                 d("JsonDec", "list", 1, Pure, "decode_list", IpeOrder),
@@ -2549,6 +2853,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_LIST),
             ),
             Self::JsonDecNullable => row!(
                 d("JsonDec", "nullable", 1, Pure, "decode_nullable", IpeOrder),
@@ -2556,6 +2861,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_NULLABLE),
             ),
             Self::JsonDecMap => row!(
                 d("JsonDec", "map", 2, Pure, "decode_map", IpeOrder),
@@ -2563,6 +2869,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_MAP),
             ),
             Self::JsonDecAndThen => row!(
                 d(
@@ -2577,6 +2884,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_AND_THEN),
             ),
             Self::JsonDecSucceed => row!(
                 d("JsonDec", "succeed", 1, Pure, "decode_succeed", IpeOrder),
@@ -2584,6 +2892,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::A_TO_DEC_A),
             ),
             Self::JsonDecFail => row!(
                 d("JsonDec", "fail", 1, Pure, "decode_fail", IpeOrder),
@@ -2591,6 +2900,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_DEC_A),
             ),
             Self::JsonDecOneOf => row!(
                 d("JsonDec", "oneOf", 1, Pure, "decode_one_of", IpeOrder),
@@ -2598,6 +2908,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_ONE_OF),
             ),
             Self::JsonDecMap2 => row!(
                 d("JsonDec", "map2", 3, Pure, "decode_map2", IpeOrder),
@@ -2605,6 +2916,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_MAP2),
             ),
             Self::JsonDecMap3 => row!(
                 d("JsonDec", "map3", 4, Pure, "decode_map3", IpeOrder),
@@ -2612,6 +2924,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_MAP3),
             ),
             Self::JsonDecMap4 => row!(
                 d("JsonDec", "map4", 5, Pure, "decode_map4", IpeOrder),
@@ -2619,6 +2932,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_MAP4),
             ),
             Self::JsonDecPRequired => row!(
                 d(
@@ -2633,6 +2947,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_REQUIRED),
             ),
             Self::JsonDecPOptional => row!(
                 d(
@@ -2647,6 +2962,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_OPTIONAL),
             ),
             Self::JsonDecPCustom => row!(
                 d(
@@ -2661,6 +2977,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_CUSTOM),
             ),
             Self::JsonDecPRequiredAt => row!(
                 d(
@@ -2675,6 +2992,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_REQUIRED_AT),
             ),
             Self::CryptoSha256 => row!(
                 d("Crypto", "sha256", 1, Pure, "crypto_sha256", IpeOrder),
@@ -2682,6 +3000,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::BYTES_TO_CRYPTO_DIGEST),
             ),
             Self::CryptoSha512 => row!(
                 d("Crypto", "sha512", 1, Pure, "crypto_sha512", IpeOrder),
@@ -2689,6 +3008,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::BYTES_TO_CRYPTO_DIGEST),
             ),
             Self::CryptoSha1 => row!(
                 d("Crypto", "sha1", 1, Pure, "crypto_sha1", IpeOrder),
@@ -2696,6 +3016,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::BYTES_TO_CRYPTO_DIGEST),
             ),
             Self::CryptoMd5 => row!(
                 d("Crypto", "md5", 1, Pure, "crypto_md5", IpeOrder),
@@ -2703,6 +3024,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::BYTES_TO_CRYPTO_DIGEST),
             ),
             Self::CryptoRsaSha256Sign => row!(
                 d(
@@ -2717,6 +3039,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING_TO_RESULT_ERR_STRING),
             ),
             Self::CryptoRsaSha256Verify => row!(
                 d(
@@ -2731,6 +3054,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING_TO_STRING_TO_BOOL),
             ),
             Self::CryptoConstantTimeEqual => row!(
                 d(
@@ -2745,6 +3069,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING_TO_BOOL),
             ),
             Self::CryptoAesGcmEncrypt => row!(
                 d(
@@ -2759,6 +3084,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CRYPTO_KEY_TO_STRING_TO_RESULT_ERR_STRING),
             ),
             Self::CryptoAesGcmDecrypt => row!(
                 d(
@@ -2773,6 +3099,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CRYPTO_KEY_TO_STRING_TO_RESULT_ERR_STRING),
             ),
             Self::CryptoChacha20Encrypt => row!(
                 d(
@@ -2787,6 +3114,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CRYPTO_KEY_TO_STRING_TO_RESULT_ERR_STRING),
             ),
             Self::CryptoChacha20Decrypt => row!(
                 d(
@@ -2801,6 +3129,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CRYPTO_KEY_TO_STRING_TO_RESULT_ERR_STRING),
             ),
             Self::CryptoAesKeyFromPassword => row!(
                 d(
@@ -2815,6 +3144,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING_TO_CRYPTO_KEY),
             ),
             Self::CryptoChachaKeyFromPassword => row!(
                 d(
@@ -2829,6 +3159,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING_TO_CRYPTO_KEY),
             ),
             Self::CryptoRandomBytes => row!(
                 d(
@@ -2843,6 +3174,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_TASK_STRING_LEAF),
             ),
             Self::CryptoRandomToken => row!(
                 d(
@@ -2857,6 +3189,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_TASK_STRING_LEAF),
             ),
             Self::UuidV4 => row!(
                 d("Uuid", "v4", 1, Pure, "uuid_v4", IpeOrder),
@@ -2864,6 +3197,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UNIT_TO_TASK_STRING),
             ),
             Self::UuidV7 => row!(
                 d("Uuid", "v7", 1, Pure, "uuid_v7", IpeOrder),
@@ -2871,6 +3205,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UNIT_TO_TASK_STRING),
             ),
             Self::UuidParse => row!(
                 d("Uuid", "parse", 1, Pure, "uuid_parse", IpeOrder),
@@ -2878,6 +3213,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_MAYBE_STRING),
             ),
             Self::JwtEncodeHs256 => row!(
                 d(
@@ -2892,6 +3228,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING_TO_RESULT_ERR_STRING),
             ),
             Self::JwtDecodeHs256 => row!(
                 d(
@@ -2906,6 +3243,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING_TO_RESULT_ERR_STRING),
             ),
             Self::JwtEncodeRs256 => row!(
                 d(
@@ -2920,6 +3258,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING_TO_RESULT_ERR_STRING),
             ),
             Self::JwtDecodeRs256 => row!(
                 d(
@@ -2934,6 +3273,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING_TO_RESULT_ERR_STRING),
             ),
             Self::JwtClaims => row!(
                 d("Jwt", "claims", 0, Pure, "ipe_jwt_claims", IpeOrder),
@@ -2941,6 +3281,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CLAIMS),
             ),
             Self::JwtHs256 => row!(
                 d("Jwt", "hs256", 1, Pure, "ipe_jwt_hs256", IpeOrder),
@@ -2948,6 +3289,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_ALGORITHM),
             ),
             Self::JwtRs256 => row!(
                 d("Jwt", "rs256", 1, Pure, "ipe_jwt_rs256", IpeOrder),
@@ -2955,6 +3297,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_ALGORITHM),
             ),
             Self::JwtSubject => row!(
                 d("Jwt", "subject", 2, Pure, "ipe_jwt_subject", IpeOrder),
@@ -2962,6 +3305,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_CLAIMS_TO_CLAIMS),
             ),
             Self::JwtIssuer => row!(
                 d("Jwt", "issuer", 2, Pure, "ipe_jwt_issuer", IpeOrder),
@@ -2969,6 +3313,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_CLAIMS_TO_CLAIMS),
             ),
             Self::JwtAudience => row!(
                 d("Jwt", "audience", 2, Pure, "ipe_jwt_audience", IpeOrder),
@@ -2976,6 +3321,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_CLAIMS_TO_CLAIMS),
             ),
             Self::JwtExpiresAt => row!(
                 d("Jwt", "expiresAt", 2, Pure, "ipe_jwt_expires_at", IpeOrder),
@@ -2983,6 +3329,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_CLAIMS_TO_CLAIMS),
             ),
             Self::JwtNotBefore => row!(
                 d("Jwt", "notBefore", 2, Pure, "ipe_jwt_not_before", IpeOrder),
@@ -2990,6 +3337,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_CLAIMS_TO_CLAIMS),
             ),
             Self::JwtIssuedAt => row!(
                 d("Jwt", "issuedAt", 2, Pure, "ipe_jwt_issued_at", IpeOrder),
@@ -2997,6 +3345,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_CLAIMS_TO_CLAIMS),
             ),
             Self::JwtJwtId => row!(
                 d("Jwt", "jwtId", 2, Pure, "ipe_jwt_jwt_id", IpeOrder),
@@ -3004,6 +3353,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_CLAIMS_TO_CLAIMS),
             ),
             Self::JwtWithClaim => row!(
                 d("Jwt", "withClaim", 3, Pure, "ipe_jwt_with_claim", IpeOrder),
@@ -3011,6 +3361,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::JWT_WITH_CLAIM),
             ),
             Self::JwtEncode => row!(
                 d("Jwt", "encode", 2, Pure, "ipe_jwt_encode", IpeOrder),
@@ -3018,6 +3369,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::JWT_ENCODE),
             ),
             Self::JwtDecode => row!(
                 d("Jwt", "decode", 3, Pure, "ipe_jwt_decode", IpeOrder),
@@ -3025,6 +3377,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::JWT_DECODE),
             ),
             Self::TaskSucceed => row!(
                 d("Task", "succeed", 1, Pure, "task_succeed", IpeOrder),
@@ -3032,6 +3385,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::A_TO_TASK_A),
             ),
             Self::TaskFail => row!(
                 d("Task", "fail", 1, Pure, "task_fail", IpeOrder),
@@ -3039,6 +3393,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::ERROR_TO_TASK_A),
             ),
             Self::TaskMap => row!(
                 d("Task", "map", 2, Pure, "task_map", IpeOrder),
@@ -3046,6 +3401,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TASK_MAP),
             ),
             Self::TaskMap2 => row!(
                 d("Task", "map2", 3, Pure, "task_map2", IpeOrder),
@@ -3053,6 +3409,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TASK_MAP2),
             ),
             Self::TaskMap3 => row!(
                 d("Task", "map3", 4, Pure, "task_map3", IpeOrder),
@@ -3060,6 +3417,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TASK_MAP3),
             ),
             Self::TaskMap4 => row!(
                 d("Task", "map4", 5, Pure, "task_map4", IpeOrder),
@@ -3067,6 +3425,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TASK_MAP4),
             ),
             Self::TaskMap5 => row!(
                 d("Task", "map5", 6, Pure, "task_map5", IpeOrder),
@@ -3074,6 +3433,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TASK_MAP5),
             ),
             Self::TaskAttempt => row!(
                 d("Task", "attempt", 2, Tea, "cmd_perform", ContainerFirst),
@@ -3081,6 +3441,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TASK_ATTEMPT),
             ),
             Self::TaskAndThen => row!(
                 d("Task", "andThen", 2, Pure, "task_and_then", ContainerFirst),
@@ -3088,6 +3449,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TASK_AND_THEN),
             ),
             Self::TaskMapError => row!(
                 d("Task", "mapError", 2, Pure, "task_map_error", IpeOrder),
@@ -3095,6 +3457,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TASK_MAP_ERROR),
             ),
             Self::TaskOnError => row!(
                 d("Task", "onError", 2, Pure, "task_on_error", IpeOrder),
@@ -3102,6 +3465,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TASK_ON_ERROR),
             ),
             Self::TaskFromResult => row!(
                 d("Task", "fromResult", 1, Pure, "task_from_result", IpeOrder),
@@ -3109,6 +3473,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TASK_FROM_RESULT),
             ),
             Self::TaskAndThenResult => row!(
                 d(
@@ -3123,6 +3488,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TASK_AND_THEN_RESULT),
             ),
             Self::TaskSequence => row!(
                 d("Task", "sequence", 1, Pure, "task_sequence", IpeOrder),
@@ -3130,6 +3496,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TASK_SEQUENCE),
             ),
             Self::TaskParallel => row!(
                 d("Task", "parallel", 1, Pure, "task_parallel", IpeOrder),
@@ -3137,6 +3504,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TASK_SEQUENCE),
             ),
             Self::TaskLazy => row!(
                 d("Task", "lazy", 1, Pure, "task_lazy", IpeOrder),
@@ -3144,6 +3512,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TASK_LAZY),
             ),
             Self::TaskLoop => row!(
                 d("Task", "loop", 3, Pure, "task_loop", IpeOrder),
@@ -3151,6 +3520,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TASK_LOOP),
             ),
             Self::TaskRetryWith => row!(
                 d("Task", "retryWith", 2, Pure, "task_retry_with", IpeOrder),
@@ -3158,6 +3528,7 @@ impl StdlibKernel {
                 None,
                 None,
                 &[AdaptedSlot::Thunk(1)],
+                Schemed(&s::RETRY_WITH),
             ),
             Self::TaskLinearBackoff => row!(
                 d(
@@ -3172,6 +3543,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TASK_BACKOFF),
             ),
             Self::TaskExponentialBackoff => row!(
                 d(
@@ -3186,6 +3558,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TASK_BACKOFF),
             ),
             Self::TaskWithJitter => row!(
                 d("Task", "withJitter", 1, Pure, "task_with_jitter", IpeOrder),
@@ -3193,6 +3566,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::RETRY_POLICY_TO_RETRY_POLICY),
             ),
             Self::TaskRetryOn => row!(
                 d("Task", "retryOn", 2, Pure, "task_retry_on", IpeOrder),
@@ -3200,6 +3574,7 @@ impl StdlibKernel {
                 None,
                 None,
                 &[AdaptedSlot::Arg(0)],
+                Schemed(&s::RETRY_ON),
             ),
             Self::TaskWithRetryOn => row!(
                 d(
@@ -3214,6 +3589,7 @@ impl StdlibKernel {
                 None,
                 None,
                 &[AdaptedSlot::Arg(0)],
+                Schemed(&s::RETRY_ON),
             ),
             Self::TaskDefaultRetryPolicy => row!(
                 d(
@@ -3228,6 +3604,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::RETRY_POLICY),
             ),
             Self::TaskWithMaxAttempts => row!(
                 d(
@@ -3242,6 +3619,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_RETRY_TO_RETRY),
             ),
             Self::TaskWithBaseMs => row!(
                 d("Task", "withBaseMs", 2, Pure, "task_with_base_ms", IpeOrder),
@@ -3249,6 +3627,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_RETRY_TO_RETRY),
             ),
             Self::IoReadLine => row!(
                 d("Io", "readLine", 1, Pure, "io_read_line", IpeOrder),
@@ -3256,6 +3635,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UNIT_TO_TASK_STRING),
             ),
             Self::IoReadSecret => row!(
                 d("Io", "readSecret", 1, Pure, "io_read_secret", IpeOrder),
@@ -3263,6 +3643,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_TASK_SECRET),
             ),
             Self::IoWriteStdout => row!(
                 d("Io", "writeStdout", 1, Pure, "io_write_stdout", IpeOrder),
@@ -3270,6 +3651,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_TASK_UNIT),
             ),
             Self::IoWriteStderr => row!(
                 d("Io", "writeStderr", 1, Pure, "io_write_stderr", IpeOrder),
@@ -3277,6 +3659,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_TASK_UNIT),
             ),
             Self::IoPrintln => row!(
                 d("Io", "println", 1, Pure, "io_println", IpeOrder),
@@ -3284,6 +3667,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_TASK_UNIT),
             ),
             Self::IoEprintln => row!(
                 d("Io", "eprintln", 1, Pure, "io_eprintln", IpeOrder),
@@ -3291,6 +3675,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_TASK_UNIT),
             ),
             Self::DebugLog => row!(
                 d("Debug", "log", 2, Pure, "debug_log", IpeOrder),
@@ -3298,6 +3683,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_A_TO_A),
             ),
             Self::DebugTodo => row!(
                 d("Debug", "todo", 1, Pure, "debug_todo", IpeOrder),
@@ -3305,6 +3691,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_A),
             ),
             Self::DebugExplain => row!(
                 d("Debug", "explain", 0, Ui, "debug_explain_", IpeOrder),
@@ -3312,6 +3699,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::TimeNow => row!(
                 d("Time", "now", 1, Pure, "time_now", IpeOrder),
@@ -3319,6 +3707,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UNIT_TO_TASK_INT),
             ),
             Self::TimeSleep => row!(
                 d("Time", "sleep", 1, Pure, "time_sleep", IpeOrder),
@@ -3326,6 +3715,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_TASK_UNIT),
             ),
             Self::TimeUnixMillis => row!(
                 d("Time", "unixMillis", 1, Pure, "time_unix_millis", IpeOrder),
@@ -3333,6 +3723,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UNIT_TO_TASK_INT),
             ),
             Self::TimeTimeString => row!(
                 d("Time", "timeString", 1, Pure, "time_time_string", IpeOrder),
@@ -3340,6 +3731,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_STRING),
             ),
             Self::TimeIsLeapYear => row!(
                 d("Time", "isLeapYear", 1, Pure, "time_is_leap_year", IpeOrder),
@@ -3347,6 +3739,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_BOOL),
             ),
             Self::TimeDaysInMonth => row!(
                 d(
@@ -3361,6 +3754,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_INT_TO_INT),
             ),
             Self::TimeFormat => row!(
                 d("Time", "format", 2, Pure, "time_format", IpeOrder),
@@ -3368,6 +3762,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_INT_TO_STRING),
             ),
             Self::TimeFormatHTTP => row!(
                 d("Time", "formatHTTP", 1, Pure, "time_format_http", IpeOrder),
@@ -3375,6 +3770,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_STRING),
             ),
             Self::TimeFormatISO8601 => row!(
                 d(
@@ -3389,6 +3785,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_STRING),
             ),
             Self::TimeFormatRFC3339 => row!(
                 d(
@@ -3403,6 +3800,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_STRING),
             ),
             Self::TimeAddMillis => row!(
                 d("Time", "addMillis", 2, Pure, "time_add_millis", IpeOrder),
@@ -3410,6 +3808,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_INT_TO_INT),
             ),
             Self::TimeDiffMillis => row!(
                 d("Time", "diffMillis", 2, Pure, "time_diff_millis", IpeOrder),
@@ -3417,6 +3816,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_INT_TO_INT),
             ),
             Self::SystemArgs => row!(
                 d("System", "args", 1, Pure, "system_args", IpeOrder),
@@ -3424,6 +3824,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UNIT_TO_TASK_LIST_STRING),
             ),
             Self::SystemGetenv => row!(
                 d("System", "getenv", 1, Pure, "system_getenv", IpeOrder),
@@ -3431,6 +3832,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_TASK_STRING),
             ),
             Self::SystemGetenvOr => row!(
                 d("System", "getenvOr", 2, Pure, "system_getenv_or", IpeOrder),
@@ -3438,6 +3840,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING_TO_STRING),
             ),
             Self::SystemGetArg => row!(
                 d("System", "getArg", 1, Pure, "system_get_arg", IpeOrder),
@@ -3445,6 +3848,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_TASK_MAYBE_STRING),
             ),
             Self::SystemGetenvInt => row!(
                 d(
@@ -3459,6 +3863,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_TASK_INT),
             ),
             Self::SystemGetenvBool => row!(
                 d(
@@ -3473,6 +3878,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_TASK_BOOL),
             ),
             Self::SystemSetenv => row!(
                 d("System", "setenv", 2, Pure, "system_setenv", IpeOrder),
@@ -3480,6 +3886,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING_TO_TASK_UNIT),
             ),
             Self::SystemUnsetenv => row!(
                 d("System", "unsetenv", 1, Pure, "system_unsetenv", IpeOrder),
@@ -3487,6 +3894,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_TASK_UNIT),
             ),
             Self::SystemCwd => row!(
                 d("System", "cwd", 1, Pure, "system_cwd", IpeOrder),
@@ -3494,6 +3902,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UNIT_TO_TASK_STRING),
             ),
             Self::SystemGetcwd => row!(
                 d("System", "getcwd", 1, Pure, "system_getcwd", IpeOrder),
@@ -3501,6 +3910,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UNIT_TO_TASK_STRING),
             ),
             Self::SystemLoadEnv => row!(
                 d("System", "loadEnv", 1, Pure, "system_load_env", IpeOrder),
@@ -3508,6 +3918,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UNIT_TO_TASK_UNIT),
             ),
             Self::SystemExit => row!(
                 d("System", "exit", 1, Pure, "system_exit", IpeOrder),
@@ -3515,6 +3926,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_A),
             ),
             Self::RandomInt => row!(
                 d("Random", "int", 2, Pure, "random_int", IpeOrder),
@@ -3522,6 +3934,7 @@ impl StdlibKernel {
                 None,
                 Some(RuntimeModule::Random),
                 NO_SLOTS,
+                Schemed(&s::INT_TO_INT_TO_TASK_INT),
             ),
             Self::RandomFloat => row!(
                 d("Random", "float", 2, Pure, "random_float", IpeOrder),
@@ -3529,6 +3942,7 @@ impl StdlibKernel {
                 None,
                 Some(RuntimeModule::Random),
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_FLOAT_TO_TASK_FLOAT),
             ),
             Self::RandomChoice => row!(
                 d("Random", "choice", 1, Pure, "random_choice", IpeOrder),
@@ -3536,6 +3950,7 @@ impl StdlibKernel {
                 None,
                 Some(RuntimeModule::Random),
                 NO_SLOTS,
+                Schemed(&s::LIST_A_TO_TASK_A),
             ),
             Self::RandomChoiceMaybe => row!(
                 d(
@@ -3550,6 +3965,7 @@ impl StdlibKernel {
                 None,
                 Some(RuntimeModule::Random),
                 NO_SLOTS,
+                Schemed(&s::RANDOM_CHOICE_MAYBE),
             ),
             Self::RandomShuffle => row!(
                 d("Random", "shuffle", 1, Pure, "random_shuffle", IpeOrder),
@@ -3557,6 +3973,7 @@ impl StdlibKernel {
                 None,
                 Some(RuntimeModule::Random),
                 NO_SLOTS,
+                Schemed(&s::RANDOM_SHUFFLE),
             ),
             Self::RandomWeighted => row!(
                 d("Random", "weighted", 1, Pure, "random_weighted", IpeOrder),
@@ -3564,6 +3981,7 @@ impl StdlibKernel {
                 None,
                 Some(RuntimeModule::Random),
                 NO_SLOTS,
+                Schemed(&s::RANDOM_WEIGHTED),
             ),
             Self::RandomSeededInt => row!(
                 d(
@@ -3578,6 +3996,7 @@ impl StdlibKernel {
                 None,
                 Some(RuntimeModule::Random),
                 NO_SLOTS,
+                Schemed(&s::RANDOM_SEEDED_INT),
             ),
             Self::RandomSeededFloat => row!(
                 d(
@@ -3592,6 +4011,7 @@ impl StdlibKernel {
                 None,
                 Some(RuntimeModule::Random),
                 NO_SLOTS,
+                Schemed(&s::RANDOM_SEEDED_FLOAT),
             ),
             Self::RandomSeededChoice => row!(
                 d(
@@ -3606,6 +4026,7 @@ impl StdlibKernel {
                 None,
                 Some(RuntimeModule::Random),
                 NO_SLOTS,
+                Schemed(&s::RANDOM_SEEDED_CHOICE),
             ),
             Self::FileReadFile => row!(
                 d("File", "readFile", 1, Pure, "file_read_file", IpeOrder),
@@ -3613,6 +4034,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PATH_TO_TASK_STRING),
             ),
             Self::FileWriteFile => row!(
                 d("File", "writeFile", 2, Pure, "file_write_file", IpeOrder),
@@ -3620,6 +4042,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PATH_TO_STRING_TO_TASK_UNIT),
             ),
             Self::FileExists => row!(
                 d("File", "exists", 1, Pure, "file_exists", IpeOrder),
@@ -3627,6 +4050,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PATH_TO_TASK_BOOL),
             ),
             Self::FileRemove => row!(
                 d("File", "remove", 1, Pure, "file_remove", IpeOrder),
@@ -3634,6 +4058,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PATH_TO_TASK_UNIT),
             ),
             Self::FileMkdirAll => row!(
                 d("File", "mkdirAll", 1, Pure, "file_mkdir_all", IpeOrder),
@@ -3641,6 +4066,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PATH_TO_TASK_UNIT),
             ),
             Self::FileReadFileLimit => row!(
                 d(
@@ -3655,6 +4081,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PATH_TO_INT_TO_TASK_STRING),
             ),
             Self::FileReadBytes => row!(
                 d("File", "readBytes", 2, Pure, "file_read_bytes", IpeOrder),
@@ -3662,6 +4089,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PATH_TO_INT_TO_TASK_BYTES),
             ),
             Self::FileReadBytesBeneath => row!(
                 d(
@@ -3676,6 +4104,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PATH_TO_PATH_TO_INT_TO_TASK_BYTES),
             ),
             Self::FileWriteBytes => row!(
                 d("File", "writeBytes", 2, Pure, "file_write_bytes", IpeOrder),
@@ -3683,6 +4112,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PATH_TO_BYTES_TO_TASK_UNIT),
             ),
             Self::FileAppendBytes => row!(
                 d(
@@ -3697,6 +4127,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PATH_TO_BYTES_TO_TASK_UNIT),
             ),
             Self::FileAppend => row!(
                 d("File", "append", 2, Pure, "file_append", IpeOrder),
@@ -3704,6 +4135,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PATH_TO_STRING_TO_TASK_UNIT),
             ),
             Self::FileReadDir => row!(
                 d("File", "readDir", 1, Pure, "file_read_dir", IpeOrder),
@@ -3711,6 +4143,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PATH_TO_TASK_LIST_STRING),
             ),
             Self::FileIsDir => row!(
                 d("File", "isDir", 1, Pure, "file_is_dir", IpeOrder),
@@ -3718,6 +4151,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PATH_TO_TASK_BOOL),
             ),
             Self::FileTempFile => row!(
                 d("File", "tempFile", 1, Pure, "file_temp_file", IpeOrder),
@@ -3725,6 +4159,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_TASK_STRING),
             ),
             Self::FileTempDir => row!(
                 d("File", "tempDir", 1, Pure, "file_temp_dir", IpeOrder),
@@ -3732,6 +4167,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_TASK_STRING),
             ),
             Self::FileCopy => row!(
                 d("File", "copy", 2, Pure, "file_copy", IpeOrder),
@@ -3739,6 +4175,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PATH_TO_PATH_TO_TASK_UNIT),
             ),
             Self::FileRename => row!(
                 d("File", "rename", 2, Pure, "file_rename", IpeOrder),
@@ -3746,6 +4183,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PATH_TO_PATH_TO_TASK_UNIT),
             ),
             Self::FileDelete => row!(
                 d("File", "delete", 1, Pure, "file_delete", IpeOrder),
@@ -3753,6 +4191,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PATH_TO_TASK_UNIT),
             ),
             Self::FileWalk => row!(
                 d("File", "walk", 1, Pure, "file_walk", IpeOrder),
@@ -3760,6 +4199,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PATH_TO_TASK_LIST_PATH),
             ),
             Self::FileWalkMatching => row!(
                 d(
@@ -3774,6 +4214,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PATH_TO_BOOL_TO_TASK_LIST_PATH),
             ),
             Self::ProcessRun => row!(
                 d("Process", "run", 2, Pure, "process_run", IpeOrder),
@@ -3781,6 +4222,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PROCESS_RUN),
             ),
             Self::ProcessRunWith => row!(
                 d("Process", "runWith", 1, Pure, "process_run_with", IpeOrder),
@@ -3788,6 +4230,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PROCESS_RUN_WITH),
             ),
             Self::ProcessRunInPty => row!(
                 d(
@@ -3802,6 +4245,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PROCESS_RUN_IN_PTY),
             ),
             Self::HttpGet => row!(
                 d("Http", "get", 1, Pure, "http_get", IpeOrder),
@@ -3809,6 +4253,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::HTTP_GET),
             ),
             Self::HttpPost => row!(
                 d("Http", "post", 2, Pure, "http_post", IpeOrder),
@@ -3816,6 +4261,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::HTTP_POST),
             ),
             Self::HttpRequest => row!(
                 d("Http", "request", 1, Pure, "http_request", IpeOrder),
@@ -3823,6 +4269,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::HTTP_DO_REQUEST),
             ),
             Self::HttpParseQuery => row!(
                 d("Http", "parseQuery", 1, Pure, "http_parse_query", IpeOrder),
@@ -3830,6 +4277,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_RESULT_ERR_DICT_SS),
             ),
             Self::HttpDefaultRequest => row!(
                 d(
@@ -3844,6 +4292,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::HTTP_DEFAULT_REQUEST),
             ),
             Self::HttpDefaultRequestFromString => row!(
                 d(
@@ -3858,6 +4307,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::HTTP_DEFAULT_REQUEST_FROM_STRING),
             ),
             Self::HttpWithMethod => row!(
                 d("Http", "withMethod", 2, Pure, "http_with_method", IpeOrder),
@@ -3865,6 +4315,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::HTTP_WITH_METHOD),
             ),
             Self::HttpWithTimeout => row!(
                 d(
@@ -3879,6 +4330,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::HTTP_WITH_TIMEOUT),
             ),
             Self::HttpWithBody => row!(
                 d("Http", "withBody", 2, Pure, "http_with_body", IpeOrder),
@@ -3886,6 +4338,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::HTTP_WITH_BODY),
             ),
             Self::HttpWithHeader => row!(
                 d("Http", "withHeader", 3, Pure, "http_with_header", IpeOrder),
@@ -3893,6 +4346,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::HTTP_WITH_HEADER),
             ),
             Self::HttpWithUrl => row!(
                 d("Http", "withUrl", 2, Pure, "http_with_url", IpeOrder),
@@ -3900,6 +4354,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::HTTP_WITH_URL),
             ),
             Self::HttpWithRedirects => row!(
                 d(
@@ -3914,6 +4369,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::HTTP_WITH_REDIRECTS),
             ),
             Self::HttpMethodFromString => row!(
                 d(
@@ -3928,6 +4384,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_MAYBE_HTTP_METHOD),
             ),
             Self::HttpMethodToString => row!(
                 d(
@@ -3942,6 +4399,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::HTTP_METHOD_TO_STRING),
             ),
             Self::DbConnect => row!(
                 d("Db", "connect", 1, Db, "db_connect", IpeOrder),
@@ -3949,6 +4407,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UNIT_TO_TASK_DB),
             ),
             Self::DbOpen => row!(
                 d("Db", "open", 1, Db, "db_open", IpeOrder),
@@ -3956,6 +4415,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_LOCATION_TO_TASK_DB),
             ),
             Self::DbClose => row!(
                 d("Db", "close", 1, Db, "db_close", IpeOrder),
@@ -3963,6 +4423,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_TO_TASK_UNIT),
             ),
             Self::DbLocationFile => row!(
                 d("Db.Location", "file", 2, Db, "db_location_file", IpeOrder),
@@ -3970,6 +4431,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_PATH_TO_RESULT_ERR_DB_LOCATION),
             ),
             Self::DbLocationMemory => row!(
                 d(
@@ -3984,6 +4446,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_LOCATION),
             ),
             Self::DbLocationDsn => row!(
                 d("Db.Location", "dsn", 1, Db, "db_location_dsn", IpeOrder),
@@ -3991,6 +4454,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DSN_TO_DB_LOCATION),
             ),
             Self::DsnParse => row!(
                 d("Db.Dsn", "parse", 1, Db, "dsn_parse", IpeOrder),
@@ -3998,6 +4462,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_RESULT_ERR_DSN),
             ),
             Self::DsnBuild => row!(
                 d("Db.Dsn", "build", 7, Db, "dsn_build", IpeOrder),
@@ -4005,6 +4470,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DSN_BUILD),
             ),
             Self::DsnDriverTag => row!(
                 d("Db.Dsn", "driverTag", 1, Db, "dsn_driver", IpeOrder),
@@ -4012,6 +4478,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DSN_TO_INT),
             ),
             Self::DsnHost => row!(
                 d("Db.Dsn", "host", 1, Db, "dsn_host", IpeOrder),
@@ -4019,6 +4486,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DSN_TO_STRING),
             ),
             Self::DsnPort => row!(
                 d("Db.Dsn", "port", 1, Db, "dsn_port", IpeOrder),
@@ -4026,6 +4494,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DSN_TO_INT),
             ),
             Self::DsnDatabase => row!(
                 d("Db.Dsn", "database", 1, Db, "dsn_database", IpeOrder),
@@ -4033,6 +4502,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DSN_TO_STRING),
             ),
             Self::DsnUser => row!(
                 d("Db.Dsn", "user", 1, Db, "dsn_user", IpeOrder),
@@ -4040,6 +4510,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DSN_TO_STRING),
             ),
             Self::DsnTlsTag => row!(
                 d("Db.Dsn", "tlsTag", 1, Db, "dsn_tls", IpeOrder),
@@ -4047,6 +4518,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DSN_TO_INT),
             ),
             Self::DsnRedacted => row!(
                 d("Db.Dsn", "redacted", 1, Db, "dsn_redacted", IpeOrder),
@@ -4054,6 +4526,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DSN_TO_STRING),
             ),
             Self::DbConnOpen => row!(
                 d("Db.Dsn", "open", 1, Db, "db_conn_open", IpeOrder),
@@ -4061,6 +4534,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DSN_TO_TASK_CONN_RO),
             ),
             Self::DbConnClose => row!(
                 d("Db.Dsn", "close", 1, Db, "db_conn_close", IpeOrder),
@@ -4068,6 +4542,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CONN_MODE_TO_TASK_UNIT),
             ),
             Self::DbConnUnsafeExecRawOn => row!(
                 d(
@@ -4082,6 +4557,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CONN_RW_TO_STRING_TO_TASK_INT),
             ),
             Self::DbConnFindWhere => row!(
                 d("Db", "findWhereOn", 3, Db, "db_conn_find_where", IpeOrder),
@@ -4089,6 +4565,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CONN_FIND_WHERE),
             ),
             Self::DbConnQueryDecode => row!(
                 d(
@@ -4103,6 +4580,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CONN_QUERY_DECODE),
             ),
             Self::DbConnGetById => row!(
                 d("Db", "getByIdOn", 3, Db, "db_conn_get_by_id", IpeOrder),
@@ -4110,6 +4588,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CONN_GET_BY_ID),
             ),
             Self::DbExecRaw => row!(
                 d("Db", "unsafeExecRaw", 2, Db, "db_exec_raw", IpeOrder),
@@ -4117,6 +4596,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_EXEC_RAW),
             ),
             Self::DbExec => row!(
                 d("Db", "exec", 3, Db, "db_exec_params", IpeOrder),
@@ -4124,6 +4604,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_EXEC),
             ),
             Self::DbQuery => row!(
                 d("Db", "unsafeQuery", 3, Db, "db_query_params", IpeOrder),
@@ -4131,6 +4612,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_QUERY),
             ),
             Self::DbQueryDecode => row!(
                 d(
@@ -4145,6 +4627,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_QUERY_DECODE),
             ),
             Self::DbGetString => row!(
                 d("Db", "unsafeGetString", 2, Db, "db_get_string", IpeOrder),
@@ -4152,6 +4635,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_GET_STRING),
             ),
             Self::DbGetInt => row!(
                 d("Db", "unsafeGetInt", 2, Db, "db_get_int", IpeOrder),
@@ -4159,6 +4643,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_GET_INT),
             ),
             Self::DbGetBool => row!(
                 d("Db", "unsafeGetBool", 2, Db, "db_get_bool", IpeOrder),
@@ -4166,6 +4651,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_GET_BOOL),
             ),
             Self::DbGetField => row!(
                 d("Db", "unsafeGetField", 2, Db, "db_get_field", IpeOrder),
@@ -4173,6 +4659,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_GET_STRING),
             ),
             Self::DbInsertRow => row!(
                 d("Db", "insertRow", 3, Db, "db_insert_row", IpeOrder),
@@ -4180,6 +4667,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_INSERT_ROW),
             ),
             Self::DbGetById => row!(
                 d("Db", "getById", 3, Db, "db_get_by_id", IpeOrder),
@@ -4187,6 +4675,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_GET_BY_ID),
             ),
             Self::DbUpdateById => row!(
                 d("Db", "updateById", 4, Db, "db_update_by_id", IpeOrder),
@@ -4194,6 +4683,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_UPDATE_BY_ID),
             ),
             Self::DbDeleteById => row!(
                 d("Db", "deleteById", 3, Db, "db_delete_by_id", IpeOrder),
@@ -4201,6 +4691,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_DELETE_BY_ID),
             ),
             Self::DbFindOneByField => row!(
                 d(
@@ -4215,6 +4706,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_FIND_ONE_BY_FIELD),
             ),
             Self::DbFindManyByField => row!(
                 d(
@@ -4229,6 +4721,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_FIND_MANY_BY_FIELD),
             ),
             Self::DbFindByConditions => row!(
                 d(
@@ -4243,6 +4736,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_FIND_BY_CONDITIONS),
             ),
             Self::DbInsertFields => row!(
                 d("Db", "insertFields", 3, Db, "db_insert_fields", IpeOrder),
@@ -4250,6 +4744,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_INSERT_FIELDS),
             ),
             Self::DbUpdateFields => row!(
                 d("Db", "updateFields", 4, Db, "db_update_fields", IpeOrder),
@@ -4257,6 +4752,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_UPDATE_FIELDS),
             ),
             Self::DbInsertFieldsReturning => row!(
                 d(
@@ -4271,6 +4767,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_INSERT_FIELDS_RETURNING),
             ),
             Self::DbWithTransaction => row!(
                 d(
@@ -4285,6 +4782,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_WITH_TRANSACTION),
             ),
             Self::DbMigrate => row!(
                 d("Db", "migrate", 2, Db, "db_migrate_apply", IpeOrder),
@@ -4292,6 +4790,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_MIGRATE),
             ),
             Self::DbDefaultMigration => row!(
                 d(
@@ -4306,6 +4805,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_DEFAULT_MIGRATION),
             ),
             Self::StoreJoin => row!(
                 d("Store", "join", 4, Pure, "store_join", IpeOrder),
@@ -4313,6 +4813,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_JOIN),
             ),
             Self::StoreSelect => row!(
                 d("Store", "select", 2, Pure, "store_select", IpeOrder),
@@ -4320,6 +4821,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_SELECT),
             ),
             Self::StoreLiteral => row!(
                 d("Store", "literal", 1, Pure, "store_literal", IpeOrder),
@@ -4327,6 +4829,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::A_TO_A_IDENT),
             ),
             Self::StoreUpper => row!(
                 d("Store", "upper", 1, Pure, "store_upper", IpeOrder),
@@ -4334,6 +4837,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING),
             ),
             Self::StoreLower => row!(
                 d("Store", "lower", 1, Pure, "store_lower", IpeOrder),
@@ -4341,6 +4845,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING),
             ),
             Self::StoreCoalesce => row!(
                 d("Store", "coalesce", 2, Pure, "store_coalesce", IpeOrder),
@@ -4348,6 +4853,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::A_TO_A_TO_A_STORE),
             ),
             Self::StoreAdd => row!(
                 d("Store", "add", 2, Pure, "store_add", IpeOrder),
@@ -4355,6 +4861,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::A_TO_A_TO_A_STORE),
             ),
             Self::StoreSub => row!(
                 d("Store", "sub", 2, Pure, "store_sub", IpeOrder),
@@ -4362,6 +4869,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::A_TO_A_TO_A_STORE),
             ),
             Self::StoreMul => row!(
                 d("Store", "mul", 2, Pure, "store_mul", IpeOrder),
@@ -4369,6 +4877,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::A_TO_A_TO_A_STORE),
             ),
             Self::StoreEqCol => row!(
                 d("Store", "eq", 2, Pure, "store_eq_col", IpeOrder),
@@ -4376,6 +4885,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_EQ_COL),
             ),
             Self::StoreEqBy => row!(
                 d("Store", "eqBy", 3, Pure, "store_eq_by", IpeOrder),
@@ -4383,6 +4893,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_EQ_BY),
             ),
             Self::StoreNeqCol => row!(
                 d("Store", "neq", 2, Pure, "store_neq_col", IpeOrder),
@@ -4390,6 +4901,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_EQ_COL),
             ),
             Self::StoreNeqBy => row!(
                 d("Store", "neqBy", 3, Pure, "store_neq_by", IpeOrder),
@@ -4397,6 +4909,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_EQ_BY),
             ),
             Self::StoreGtCol => row!(
                 d("Store", "gt", 2, Pure, "store_gt_col", IpeOrder),
@@ -4404,6 +4917,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_EQ_COL),
             ),
             Self::StoreGtBy => row!(
                 d("Store", "gtBy", 3, Pure, "store_gt_by", IpeOrder),
@@ -4411,6 +4925,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_EQ_BY),
             ),
             Self::StoreGteCol => row!(
                 d("Store", "gte", 2, Pure, "store_gte_col", IpeOrder),
@@ -4418,6 +4933,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_EQ_COL),
             ),
             Self::StoreGteBy => row!(
                 d("Store", "gteBy", 3, Pure, "store_gte_by", IpeOrder),
@@ -4425,6 +4941,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_EQ_BY),
             ),
             Self::StoreLtCol => row!(
                 d("Store", "lt", 2, Pure, "store_lt_col", IpeOrder),
@@ -4432,6 +4949,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_EQ_COL),
             ),
             Self::StoreLtBy => row!(
                 d("Store", "ltBy", 3, Pure, "store_lt_by", IpeOrder),
@@ -4439,6 +4957,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_EQ_BY),
             ),
             Self::StoreLteCol => row!(
                 d("Store", "lte", 2, Pure, "store_lte_col", IpeOrder),
@@ -4446,6 +4965,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_EQ_COL),
             ),
             Self::StoreLteBy => row!(
                 d("Store", "lteBy", 3, Pure, "store_lte_by", IpeOrder),
@@ -4453,6 +4973,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_EQ_BY),
             ),
             Self::StoreLike => row!(
                 d("Store", "like", 2, Pure, "store_like", IpeOrder),
@@ -4460,6 +4981,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_LIKE),
             ),
             Self::StoreStartsWith => row!(
                 d(
@@ -4474,6 +4996,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_LIKE),
             ),
             Self::StoreIsNull => row!(
                 d("Store", "isNull", 1, Pure, "store_is_null", IpeOrder),
@@ -4481,6 +5004,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_IS_NULL),
             ),
             Self::StoreNotNull => row!(
                 d("Store", "notNull", 1, Pure, "store_not_null", IpeOrder),
@@ -4488,6 +5012,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_IS_NULL),
             ),
             Self::StoreInListCol => row!(
                 d("Store", "inList", 2, Pure, "store_in_list_col", IpeOrder),
@@ -4495,6 +5020,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_IN_LIST_COL),
             ),
             Self::StoreInListBy => row!(
                 d("Store", "inListBy", 3, Pure, "store_in_list_by", IpeOrder),
@@ -4502,6 +5028,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_IN_LIST_BY),
             ),
             Self::StorePrimaryKey => row!(
                 d(
@@ -4516,6 +5043,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_SCHEMA_BUILDER),
             ),
             Self::StoreSerial => row!(
                 d("Store", "serial", 2, Pure, "store_serial", IpeOrder),
@@ -4523,6 +5051,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_SCHEMA_BUILDER),
             ),
             Self::StoreUnique => row!(
                 d("Store", "unique", 2, Pure, "store_unique", IpeOrder),
@@ -4530,6 +5059,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_SCHEMA_BUILDER),
             ),
             Self::StoreDefaultNow => row!(
                 d(
@@ -4544,6 +5074,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_SCHEMA_BUILDER),
             ),
             Self::StoreTouchOnUpdate => row!(
                 d(
@@ -4558,6 +5089,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_SCHEMA_BUILDER),
             ),
             Self::StoreDefaultText => row!(
                 d(
@@ -4572,6 +5104,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_DEFAULT_TEXT),
             ),
             Self::StoreDefaultInt => row!(
                 d(
@@ -4586,6 +5119,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_DEFAULT_INT),
             ),
             Self::StoreCompositePrimaryKey2 => row!(
                 d(
@@ -4600,6 +5134,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_COMPOSITE_PK2),
             ),
             Self::StoreCompositePrimaryKey3 => row!(
                 d(
@@ -4614,6 +5149,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_COMPOSITE_PK3),
             ),
             Self::StoreOwnerColumn => row!(
                 d(
@@ -4628,6 +5164,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_POLICY_BUILDER),
             ),
             Self::StoreImmutable => row!(
                 d("Store", "immutable", 1, Pure, "store_immutable", IpeOrder),
@@ -4635,6 +5172,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_POLICY_BUILDER),
             ),
             Self::StoreMask => row!(
                 d("Store", "mask", 3, Pure, "store_mask", IpeOrder),
@@ -4642,6 +5180,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_MASK),
             ),
             Self::StoreCorrelate => row!(
                 d("Store", "correlate", 2, Pure, "store_correlate", IpeOrder),
@@ -4649,6 +5188,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_CORRELATE),
             ),
             Self::StoreExistsIn => row!(
                 d("Store", "existsIn", 2, Pure, "store_exists_in", IpeOrder),
@@ -4656,6 +5196,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_EXISTS_IN),
             ),
             Self::StoreOrderByLeft => row!(
                 d(
@@ -4670,6 +5211,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_ORDER_BY_LEFT),
             ),
             Self::StoreOrderByRight => row!(
                 d(
@@ -4684,6 +5226,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STORE_ORDER_BY_RIGHT),
             ),
             Self::DbDecString => row!(
                 d("Db.Decode", "string", 1, Db, "db_decode_string", IpeOrder),
@@ -4691,6 +5234,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_DEC_STRING),
             ),
             Self::DbDecInt => row!(
                 d("Db.Decode", "int", 1, Db, "db_decode_int", IpeOrder),
@@ -4698,6 +5242,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_DEC_INT),
             ),
             Self::DbDecFloat => row!(
                 d("Db.Decode", "float", 1, Db, "db_decode_float", IpeOrder),
@@ -4705,6 +5250,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_DEC_FLOAT),
             ),
             Self::DbDecBool => row!(
                 d("Db.Decode", "bool", 1, Db, "db_decode_bool", IpeOrder),
@@ -4712,6 +5258,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_DEC_BOOL),
             ),
             Self::DbDecNullable => row!(
                 d(
@@ -4726,6 +5273,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_NULLABLE),
             ),
             Self::DbDecMap => row!(
                 d("Db.Decode", "map", 2, Db, "decode_map", IpeOrder),
@@ -4733,6 +5281,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_MAP),
             ),
             Self::DbDecAndThen => row!(
                 d(
@@ -4747,6 +5296,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_AND_THEN),
             ),
             Self::DbDecSucceed => row!(
                 d("Db.Decode", "succeed", 1, Db, "decode_succeed", IpeOrder),
@@ -4754,6 +5304,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::A_TO_DEC_A),
             ),
             Self::DbDecFail => row!(
                 d("Db.Decode", "fail", 1, Db, "decode_fail", IpeOrder),
@@ -4761,6 +5312,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_DEC_A),
             ),
             Self::DbDecMap2 => row!(
                 d("Db.Decode", "map2", 3, Db, "decode_map2", IpeOrder),
@@ -4768,6 +5320,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_MAP2),
             ),
             Self::DbDecMap3 => row!(
                 d("Db.Decode", "map3", 4, Db, "decode_map3", IpeOrder),
@@ -4775,6 +5328,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_MAP3),
             ),
             Self::DbDecMap4 => row!(
                 d("Db.Decode", "map4", 5, Db, "decode_map4", IpeOrder),
@@ -4782,6 +5336,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_MAP4),
             ),
             Self::DbDecRequired => row!(
                 d(
@@ -4796,6 +5351,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_REQUIRED),
             ),
             Self::DbDecOptional => row!(
                 d(
@@ -4810,6 +5366,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_OPTIONAL),
             ),
             Self::DbDecMoney => row!(
                 d("Db.Decode", "money", 1, Db, "db_decode_money", IpeOrder),
@@ -4817,6 +5374,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_DEC_MONEY),
             ),
             Self::DbDecDecimal => row!(
                 d("Db.Decode", "decimal", 1, Db, "db_decode_decimal", IpeOrder),
@@ -4824,6 +5382,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_DEC_DECIMAL),
             ),
             Self::DbDecBytes => row!(
                 d("Db.Decode", "bytes", 1, Db, "db_decode_bytes", IpeOrder),
@@ -4831,6 +5390,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_DEC_BYTES),
             ),
             Self::CmdNone => row!(
                 d("Cmd", "none", 0, Tea, "cmd_none", IpeOrder),
@@ -4838,6 +5398,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CMD_A),
             ),
             Self::CmdBatch => row!(
                 d("Cmd", "batch", 1, Tea, "cmd_batch", IpeOrder),
@@ -4845,6 +5406,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CMD_BATCH),
             ),
             Self::CmdPerform => row!(
                 d("Cmd", "perform", 2, Tea, "cmd_perform", IpeOrder),
@@ -4852,6 +5414,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CMD_PERFORM),
             ),
             Self::CmdMap => row!(
                 d("Cmd", "map", 2, Tea, "cmd_map", ContainerFirst),
@@ -4859,6 +5422,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CMD_MAP),
             ),
             Self::CmdPublish => row!(
                 d("Cmd", "publish", 2, Tea, "cmd_publish", IpeOrder),
@@ -4866,6 +5430,7 @@ impl StdlibKernel {
                 None,
                 Some(RuntimeModule::Web),
                 NO_SLOTS,
+                Schemed(&s::CMD_PUBLISH),
             ),
             Self::CmdPublishNoEcho => row!(
                 d(
@@ -4880,6 +5445,7 @@ impl StdlibKernel {
                 None,
                 Some(RuntimeModule::Web),
                 NO_SLOTS,
+                Schemed(&s::CMD_PUBLISH),
             ),
             Self::SubNone => row!(
                 d("Sub", "none", 0, Tea, "sub_none", IpeOrder),
@@ -4887,6 +5453,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SUB_A),
             ),
             Self::SubBatch => row!(
                 d("Sub", "batch", 1, Tea, "sub_batch", IpeOrder),
@@ -4894,6 +5461,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SUB_BATCH),
             ),
             Self::SubEvery => row!(
                 d("Sub", "every", 2, Tea, "sub_every", IpeOrder),
@@ -4901,6 +5469,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_A_TO_SUB_A),
             ),
             Self::SubMap => row!(
                 d("Sub", "map", 2, Tea, "sub_map", ContainerFirst),
@@ -4908,6 +5477,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SUB_MAP),
             ),
             Self::SubSubscribeTopic => row!(
                 d(
@@ -4922,6 +5492,7 @@ impl StdlibKernel {
                 None,
                 Some(RuntimeModule::Web),
                 NO_SLOTS,
+                Schemed(&s::SUB_SUBSCRIBE_TOPIC),
             ),
             Self::TuiSubOnKey => row!(
                 d("TeaTuiSub", "onKey", 1, Tea, "tui_sub_on_key", IpeOrder),
@@ -4929,6 +5500,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TUI_SUB_ON_KEY),
             ),
             Self::CliSubOnLine => row!(
                 d("TeaCliSub", "onLine", 1, Tea, "cli_sub_on_line", IpeOrder),
@@ -4936,6 +5508,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CLI_SUB_ON_LINE),
             ),
             Self::TimeEvery => row!(
                 d("Time", "every", 2, Tea, "time_every", IpeOrder),
@@ -4943,6 +5516,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_A_TO_SUB_A),
             ),
             Self::PubSubPublish => row!(
                 d("PubSub", "publish", 2, Web, "pubsub_publish", IpeOrder),
@@ -4950,6 +5524,7 @@ impl StdlibKernel {
                 None,
                 Some(RuntimeModule::Web),
                 NO_SLOTS,
+                Schemed(&s::PUBSUB_PUBLISH),
             ),
             Self::PubSubPublishNoEcho => row!(
                 d(
@@ -4964,6 +5539,7 @@ impl StdlibKernel {
                 None,
                 Some(RuntimeModule::Web),
                 NO_SLOTS,
+                Schemed(&s::PUBSUB_PUBLISH),
             ),
             Self::PubSubTopic => row!(
                 d("PubSub", "topic", 1, Pure, "pubsub_topic", IpeOrder),
@@ -4971,6 +5547,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_TOPIC_A),
             ),
             Self::ServerGet => row!(
                 d("Server", "get", 2, Server, "server_get", IpeOrder),
@@ -4978,6 +5555,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SERVER_ROUTE_KERNEL),
             ),
             Self::ServerPost => row!(
                 d("Server", "post", 2, Server, "server_post", IpeOrder),
@@ -4985,6 +5563,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SERVER_ROUTE_KERNEL),
             ),
             Self::ServerPut => row!(
                 d("Server", "put", 2, Server, "server_put", IpeOrder),
@@ -4992,6 +5571,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SERVER_ROUTE_KERNEL),
             ),
             Self::ServerDelete => row!(
                 d("Server", "delete", 2, Server, "server_delete", IpeOrder),
@@ -4999,6 +5579,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SERVER_ROUTE_KERNEL),
             ),
             Self::ServerAny => row!(
                 d("Server", "any", 2, Server, "server_any", IpeOrder),
@@ -5006,6 +5587,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SERVER_ROUTE_KERNEL),
             ),
             Self::ServerApi => row!(
                 d("Server", "api", 2, Server, "server_api", IpeOrder),
@@ -5013,6 +5595,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SERVER_ROUTE_KERNEL),
             ),
             Self::ServerStatic => row!(
                 d("Server", "static", 2, Server, "server_static", IpeOrder),
@@ -5020,6 +5603,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING_TO_ROUTE),
             ),
             Self::ServerMountApp => row!(
                 d(
@@ -5034,6 +5618,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::MOUNT_APP),
             ),
             Self::ServerListen => row!(
                 d("Server", "listen", 2, Server, "server_listen", IpeOrder),
@@ -5041,6 +5626,7 @@ impl StdlibKernel {
                 Some(ServedListenerKind::ServerPortArg),
                 None,
                 NO_SLOTS,
+                Schemed(&s::SERVER_LISTEN),
             ),
             Self::ServerText => row!(
                 d("Server", "text", 1, Server, "server_text", IpeOrder),
@@ -5048,6 +5634,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_RESPONSE),
             ),
             Self::ServerJson => row!(
                 d("Server", "json", 1, Server, "server_json", IpeOrder),
@@ -5055,6 +5642,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_RESPONSE),
             ),
             Self::ServerHtml => row!(
                 d("Server", "html", 1, Server, "server_html", IpeOrder),
@@ -5062,6 +5650,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_RESPONSE),
             ),
             Self::ServerWithStatus => row!(
                 d(
@@ -5076,6 +5665,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SERVER_WITH_STATUS),
             ),
             Self::ServerWithHeader => row!(
                 d(
@@ -5090,6 +5680,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SERVER_WITH_HEADER),
             ),
             Self::ServerRedirect => row!(
                 d("Server", "redirect", 1, Server, "server_redirect", IpeOrder),
@@ -5097,6 +5688,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_RESPONSE),
             ),
             Self::ServerParam => row!(
                 d("Server", "param", 2, Server, "server_param", IpeOrder),
@@ -5104,6 +5696,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_REQ_TO_MAYBE_STRING),
             ),
             Self::ServerQueryParam => row!(
                 d(
@@ -5118,6 +5711,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_REQ_TO_MAYBE_STRING),
             ),
             Self::ServerHeader => row!(
                 d("Server", "header", 2, Server, "server_header", IpeOrder),
@@ -5125,6 +5719,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_REQ_TO_MAYBE_STRING),
             ),
             Self::ServerGetCookie => row!(
                 d(
@@ -5139,6 +5734,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_REQ_TO_MAYBE_STRING),
             ),
             Self::ServerBody => row!(
                 d("Server", "body", 1, Server, "server_body", IpeOrder),
@@ -5146,6 +5742,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::REQ_TO_STRING),
             ),
             Self::ServerPath => row!(
                 d("Server", "path", 1, Server, "server_path", IpeOrder),
@@ -5153,6 +5750,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::REQ_TO_STRING),
             ),
             Self::ServerMethod => row!(
                 d("Server", "method", 1, Server, "server_method", IpeOrder),
@@ -5160,6 +5758,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::REQ_TO_STRING),
             ),
             Self::ServerCookieNew => row!(
                 d("Server", "cookie", 2, Server, "server_cookie", IpeOrder),
@@ -5167,6 +5766,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING_TO_RESULT_COOKIE),
             ),
             Self::ServerWithCookie => row!(
                 d(
@@ -5181,6 +5781,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SERVER_WITH_COOKIE),
             ),
             Self::ServerAuthConfig => row!(
                 d(
@@ -5195,6 +5796,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SECRET_TO_TOKEN_SOURCE_TO_AUTH_CONFIG),
             ),
             Self::ServerTokenBearer => row!(
                 d(
@@ -5209,6 +5811,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TOKEN_SOURCE),
             ),
             Self::ServerCookieToken => row!(
                 d(
@@ -5223,6 +5826,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_RESULT_TOKEN_SOURCE),
             ),
             Self::ServerWithRevocation => row!(
                 d(
@@ -5237,6 +5841,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::REVOCATION_MODE_TO_AUTH_CONFIG_TO_AUTH_CONFIG),
             ),
             Self::ServerGetAuthed => row!(
                 d(
@@ -5251,6 +5856,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SERVER_AUTHED_ROUTE_KERNEL),
             ),
             Self::ServerPostAuthed => row!(
                 d(
@@ -5265,6 +5871,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SERVER_AUTHED_ROUTE_KERNEL),
             ),
             Self::ServerPutAuthed => row!(
                 d(
@@ -5279,6 +5886,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SERVER_AUTHED_ROUTE_KERNEL),
             ),
             Self::ServerDeleteAuthed => row!(
                 d(
@@ -5293,6 +5901,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SERVER_AUTHED_ROUTE_KERNEL),
             ),
             Self::MiddlewareWithCors => row!(
                 d(
@@ -5307,6 +5916,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::MIDDLEWARE_WITH_CORS),
             ),
             Self::MiddlewareWithLogging => row!(
                 d(
@@ -5321,6 +5931,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::MIDDLEWARE_TRANSFORM),
             ),
             Self::MiddlewareWithBasicAuth => row!(
                 d(
@@ -5335,6 +5946,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::MIDDLEWARE_WITH_BASIC_AUTH),
             ),
             Self::MiddlewareWithRateLimit => row!(
                 d(
@@ -5349,6 +5961,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::MIDDLEWARE_WITH_RATE_LIMIT),
             ),
             Self::MiddlewareWithCsrf => row!(
                 d(
@@ -5363,6 +5976,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::MIDDLEWARE_TRANSFORM),
             ),
             Self::RateLimitAllow => row!(
                 d(
@@ -5377,6 +5991,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING_TO_INT_TO_INT_TO_BOOL),
             ),
             Self::UiLayout => row!(
                 d("Ui", "layout", 2, Ui, "ui_layout", IpeOrder),
@@ -5384,6 +5999,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_LAYOUT),
             ),
             Self::UiLayoutWith => row!(
                 d("Ui", "layoutWith", 2, Ui, "ui_layout_with", IpeOrder),
@@ -5391,6 +6007,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LAYOUT_WITH),
             ),
             Self::HtmlRender => row!(
                 d("Html", "render", 1, Ui, "html_render_", IpeOrder),
@@ -5398,6 +6015,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::HTML_A_TO_STRING),
             ),
             Self::HtmlEscapeText => row!(
                 d("Html", "escapeHtml", 1, Ui, "html_escape_text_", IpeOrder),
@@ -5405,6 +6023,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING),
             ),
             Self::HtmlEscapeAttr => row!(
                 d("Html", "escapeAttr", 1, Ui, "html_escape_attr_", IpeOrder),
@@ -5412,6 +6031,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING),
             ),
             Self::HtmlAttrToString => row!(
                 d(
@@ -5426,6 +6046,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::HTML_ATTR_A_TO_STRING),
             ),
             Self::UiNone => row!(
                 d("Ui", "none", 0, Ui, "ui_none_", IpeOrder),
@@ -5433,6 +6054,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ELEM_A),
             ),
             Self::UiText => row!(
                 d("Ui", "text", 1, Ui, "ui_text_", IpeOrder),
@@ -5440,6 +6062,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_UI_ELEM_A),
             ),
             Self::UiHtml => row!(
                 d("Ui", "html", 1, Ui, "ui_html_", IpeOrder),
@@ -5447,6 +6070,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::HTML_A_TO_UI_ELEM_A),
             ),
             Self::UiCells => row!(
                 d("Ui", "cells", 1, Ui, "ui_cells_", IpeOrder),
@@ -5454,6 +6078,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_LIST_CHAR_TO_UI_ELEM_A),
             ),
             Self::UiCellsNone => row!(
                 d("UiCells", "none", 0, Ui, "cells_none_", IpeOrder),
@@ -5461,6 +6086,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CELLS_A),
             ),
             Self::UiCellsText => row!(
                 d("UiCells", "text", 1, Ui, "cells_text_", IpeOrder),
@@ -5468,6 +6094,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_CELLS_A),
             ),
             Self::UiCellsEl => row!(
                 d("UiCells", "el", 2, Ui, "cells_el_", IpeOrder),
@@ -5475,6 +6102,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CELLS_EL),
             ),
             Self::UiCellsRow => row!(
                 d("UiCells", "row", 2, Ui, "cells_row_", IpeOrder),
@@ -5482,6 +6110,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CELLS_CONTAINER),
             ),
             Self::UiCellsColumn => row!(
                 d("UiCells", "column", 2, Ui, "cells_column_", IpeOrder),
@@ -5489,6 +6118,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CELLS_CONTAINER),
             ),
             Self::UiCellsCells => row!(
                 d("UiCells", "cells", 1, Ui, "cells_cells_", IpeOrder),
@@ -5496,6 +6126,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_LIST_CHAR_TO_CELLS_A),
             ),
             Self::TuiUiSpacing => row!(
                 d("TuiUi", "spacing", 1, Ui, "tui_spacing_", IpeOrder),
@@ -5503,6 +6134,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_TUI_ATTR_A),
             ),
             Self::TuiUiPadding => row!(
                 d("TuiUi", "padding", 1, Ui, "tui_padding_", IpeOrder),
@@ -5510,6 +6142,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_TUI_ATTR_A),
             ),
             Self::TuiUiAlignLeft => row!(
                 d("TuiUi", "alignLeft", 0, Ui, "tui_align_left_", IpeOrder),
@@ -5517,6 +6150,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TUI_ATTR_A),
             ),
             Self::TuiUiAlignRight => row!(
                 d("TuiUi", "alignRight", 0, Ui, "tui_align_right_", IpeOrder),
@@ -5524,6 +6158,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TUI_ATTR_A),
             ),
             Self::TuiUiCenter => row!(
                 d("TuiUi", "center", 0, Ui, "tui_center_", IpeOrder),
@@ -5531,6 +6166,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TUI_ATTR_A),
             ),
             Self::TuiUiBold => row!(
                 d("TuiUi", "bold", 0, Ui, "tui_bold_", IpeOrder),
@@ -5538,6 +6174,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TUI_ATTR_A),
             ),
             Self::TuiUiUnderline => row!(
                 d("TuiUi", "underline", 0, Ui, "tui_underline_", IpeOrder),
@@ -5545,6 +6182,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TUI_ATTR_A),
             ),
             Self::TuiUiDim => row!(
                 d("TuiUi", "dim", 0, Ui, "tui_dim_", IpeOrder),
@@ -5552,6 +6190,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TUI_ATTR_A),
             ),
             Self::TuiUiReverse => row!(
                 d("TuiUi", "reverse", 0, Ui, "tui_reverse_", IpeOrder),
@@ -5559,6 +6198,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TUI_ATTR_A),
             ),
             Self::TuiUiColor => row!(
                 d("TuiUi", "color", 1, Ui, "tui_color_", IpeOrder),
@@ -5566,6 +6206,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR_TO_TUI_ATTR_A),
             ),
             Self::TuiUiBg => row!(
                 d("TuiUi", "bg", 1, Ui, "tui_bg_", IpeOrder),
@@ -5573,6 +6214,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR_TO_TUI_ATTR_A),
             ),
             Self::CliUiNone => row!(
                 d("CliUi", "none", 0, Ui, "cli_none_", IpeOrder),
@@ -5580,6 +6222,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LINES_A),
             ),
             Self::CliUiText => row!(
                 d("CliUi", "text", 1, Ui, "cli_text_", IpeOrder),
@@ -5587,6 +6230,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_LINES_A),
             ),
             Self::CliUiLine => row!(
                 d("CliUi", "line", 2, Ui, "cli_line_", IpeOrder),
@@ -5594,6 +6238,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CLI_LINE),
             ),
             Self::CliUiLines => row!(
                 d("CliUi", "lines", 1, Ui, "cli_lines_", IpeOrder),
@@ -5601,6 +6246,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_LINES_A_TO_LINES_A),
             ),
             Self::CliUiBold => row!(
                 d("CliUi", "bold", 0, Ui, "cli_bold_", IpeOrder),
@@ -5608,6 +6254,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CLI_ATTR_A),
             ),
             Self::CliUiUnderline => row!(
                 d("CliUi", "underline", 0, Ui, "cli_underline_", IpeOrder),
@@ -5615,6 +6262,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CLI_ATTR_A),
             ),
             Self::CliUiDim => row!(
                 d("CliUi", "dim", 0, Ui, "cli_dim_", IpeOrder),
@@ -5622,6 +6270,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CLI_ATTR_A),
             ),
             Self::CliUiReverse => row!(
                 d("CliUi", "reverse", 0, Ui, "cli_reverse_", IpeOrder),
@@ -5629,6 +6278,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CLI_ATTR_A),
             ),
             Self::CliUiColor => row!(
                 d("CliUi", "color", 1, Ui, "cli_color_", IpeOrder),
@@ -5636,6 +6286,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR_TO_CLI_ATTR_A),
             ),
             Self::CliUiBg => row!(
                 d("CliUi", "bg", 1, Ui, "cli_bg_", IpeOrder),
@@ -5643,6 +6294,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR_TO_CLI_ATTR_A),
             ),
             Self::TermColorBlack => row!(
                 d("TermColor", "black", 0, Pure, "term_color_black_", IpeOrder),
@@ -5650,6 +6302,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::ANSI_COLOR),
             ),
             Self::TermColorRed => row!(
                 d("TermColor", "red", 0, Pure, "term_color_red_", IpeOrder),
@@ -5657,6 +6310,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::ANSI_COLOR),
             ),
             Self::TermColorGreen => row!(
                 d("TermColor", "green", 0, Pure, "term_color_green_", IpeOrder),
@@ -5664,6 +6318,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::ANSI_COLOR),
             ),
             Self::TermColorYellow => row!(
                 d(
@@ -5678,6 +6333,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::ANSI_COLOR),
             ),
             Self::TermColorBlue => row!(
                 d("TermColor", "blue", 0, Pure, "term_color_blue_", IpeOrder),
@@ -5685,6 +6341,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::ANSI_COLOR),
             ),
             Self::TermColorMagenta => row!(
                 d(
@@ -5699,6 +6356,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::ANSI_COLOR),
             ),
             Self::TermColorCyan => row!(
                 d("TermColor", "cyan", 0, Pure, "term_color_cyan_", IpeOrder),
@@ -5706,6 +6364,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::ANSI_COLOR),
             ),
             Self::TermColorWhite => row!(
                 d("TermColor", "white", 0, Pure, "term_color_white_", IpeOrder),
@@ -5713,6 +6372,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::ANSI_COLOR),
             ),
             Self::TermColorBrightBlack => row!(
                 d(
@@ -5727,6 +6387,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::ANSI_COLOR),
             ),
             Self::TermColorBrightRed => row!(
                 d(
@@ -5741,6 +6402,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::ANSI_COLOR),
             ),
             Self::TermColorBrightGreen => row!(
                 d(
@@ -5755,6 +6417,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::ANSI_COLOR),
             ),
             Self::TermColorBrightYellow => row!(
                 d(
@@ -5769,6 +6432,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::ANSI_COLOR),
             ),
             Self::TermColorBrightBlue => row!(
                 d(
@@ -5783,6 +6447,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::ANSI_COLOR),
             ),
             Self::TermColorBrightMagenta => row!(
                 d(
@@ -5797,6 +6462,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::ANSI_COLOR),
             ),
             Self::TermColorBrightCyan => row!(
                 d(
@@ -5811,6 +6477,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::ANSI_COLOR),
             ),
             Self::TermColorBrightWhite => row!(
                 d(
@@ -5825,6 +6492,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::ANSI_COLOR),
             ),
             Self::TermColorDefault => row!(
                 d(
@@ -5839,6 +6507,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::ANSI_COLOR),
             ),
             Self::TermColorRgb => row!(
                 d("TermColor", "rgb", 3, Pure, "term_color_rgb_", IpeOrder),
@@ -5846,6 +6515,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_INT_TO_INT_TO_ANSI_COLOR),
             ),
             Self::TermColorRgba => row!(
                 d("TermColor", "rgba", 4, Pure, "term_color_rgba_", IpeOrder),
@@ -5853,6 +6523,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_INT_TO_INT_TO_FLOAT_TO_ANSI_COLOR),
             ),
             Self::ColorRgb => row!(
                 d("Color", "rgb", 3, Pure, "color_rgb", IpeOrder),
@@ -5860,6 +6531,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_INT_TO_INT_TO_COLOR),
             ),
             Self::ColorRgba => row!(
                 d("Color", "rgba", 4, Pure, "color_rgba", IpeOrder),
@@ -5867,6 +6539,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_INT_TO_INT_TO_FLOAT_TO_COLOR),
             ),
             Self::ColorHsl => row!(
                 d("Color", "hsl", 3, Pure, "color_hsl", IpeOrder),
@@ -5874,6 +6547,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_FLOAT_TO_FLOAT_TO_COLOR),
             ),
             Self::ColorHsla => row!(
                 d("Color", "hsla", 4, Pure, "color_hsla", IpeOrder),
@@ -5881,6 +6555,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_FLOAT_TO_FLOAT_TO_FLOAT_TO_COLOR),
             ),
             Self::ColorWhite => row!(
                 d("Color", "white", 0, Pure, "color_white", IpeOrder),
@@ -5888,6 +6563,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR),
             ),
             Self::ColorBlack => row!(
                 d("Color", "black", 0, Pure, "color_black", IpeOrder),
@@ -5895,6 +6571,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR),
             ),
             Self::ColorRed => row!(
                 d("Color", "red", 0, Pure, "color_red", IpeOrder),
@@ -5902,6 +6579,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR),
             ),
             Self::ColorGreen => row!(
                 d("Color", "green", 0, Pure, "color_green", IpeOrder),
@@ -5909,6 +6587,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR),
             ),
             Self::ColorBlue => row!(
                 d("Color", "blue", 0, Pure, "color_blue", IpeOrder),
@@ -5916,6 +6595,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR),
             ),
             Self::ColorTransparent => row!(
                 d(
@@ -5930,6 +6610,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR),
             ),
             Self::ColorToCss => row!(
                 d("Color", "toCss", 1, Pure, "color_to_css", IpeOrder),
@@ -5937,6 +6618,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR_TO_STRING),
             ),
             Self::ColorToCssRgba => row!(
                 d("Color", "toCssRgba", 1, Pure, "color_to_css_rgba", IpeOrder),
@@ -5944,6 +6626,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR_TO_STRING),
             ),
             Self::ColorToHex => row!(
                 d("Color", "toHex", 1, Pure, "color_to_hex", IpeOrder),
@@ -5951,6 +6634,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR_TO_STRING),
             ),
             Self::ColorLuminance => row!(
                 d("Color", "luminance", 1, Pure, "color_luminance", IpeOrder),
@@ -5958,6 +6642,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR_TO_FLOAT),
             ),
             Self::ColorWithAlpha => row!(
                 d("Color", "withAlpha", 2, Pure, "color_with_alpha", IpeOrder),
@@ -5965,6 +6650,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_COLOR_TO_COLOR),
             ),
             Self::ColorMix => row!(
                 d("Color", "mix", 3, Pure, "color_mix", IpeOrder),
@@ -5972,6 +6658,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_COLOR_TO_COLOR_TO_COLOR),
             ),
             Self::ColorBlend => row!(
                 d("Color", "blend", 2, Pure, "color_blend", IpeOrder),
@@ -5979,6 +6666,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR_TO_COLOR_TO_COLOR),
             ),
             Self::ColorLighten => row!(
                 d("Color", "lighten", 2, Pure, "color_lighten", IpeOrder),
@@ -5986,6 +6674,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_COLOR_TO_COLOR),
             ),
             Self::ColorDarken => row!(
                 d("Color", "darken", 2, Pure, "color_darken", IpeOrder),
@@ -5993,6 +6682,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_COLOR_TO_COLOR),
             ),
             Self::ColorSaturate => row!(
                 d("Color", "saturate", 2, Pure, "color_saturate", IpeOrder),
@@ -6000,6 +6690,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_COLOR_TO_COLOR),
             ),
             Self::ColorDesaturate => row!(
                 d("Color", "desaturate", 2, Pure, "color_desaturate", IpeOrder),
@@ -6007,6 +6698,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_COLOR_TO_COLOR),
             ),
             Self::ColorRotateHue => row!(
                 d("Color", "rotateHue", 2, Pure, "color_rotate_hue", IpeOrder),
@@ -6014,6 +6706,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_COLOR_TO_COLOR),
             ),
             Self::ColorComplementary => row!(
                 d(
@@ -6028,6 +6721,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR_TO_COLOR),
             ),
             Self::ColorGrayscale => row!(
                 d("Color", "grayscale", 1, Pure, "color_grayscale", IpeOrder),
@@ -6035,6 +6729,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR_TO_COLOR),
             ),
             Self::ColorFromHex => row!(
                 d("Color", "fromHex", 1, Pure, "color_from_hex", IpeOrder),
@@ -6042,6 +6737,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_RESULT_COLOR_ERROR_COLOR),
             ),
             Self::ColorFromName => row!(
                 d("Color", "fromName", 1, Pure, "color_from_name", IpeOrder),
@@ -6049,6 +6745,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_RESULT_COLOR_ERROR_COLOR),
             ),
             Self::ColorTrueColorProfile => row!(
                 d(
@@ -6063,6 +6760,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TERM_PROFILE),
             ),
             Self::ColorAnsi256Profile => row!(
                 d(
@@ -6077,6 +6775,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TERM_PROFILE),
             ),
             Self::ColorAnsi16Profile => row!(
                 d(
@@ -6091,6 +6790,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TERM_PROFILE),
             ),
             Self::ColorNoColorProfile => row!(
                 d(
@@ -6105,6 +6805,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TERM_PROFILE),
             ),
             Self::ColorToAnsi => row!(
                 d("Color", "toAnsi", 2, Pure, "color_to_ansi", IpeOrder),
@@ -6112,6 +6813,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TERM_PROFILE_TO_COLOR_TO_ANSI),
             ),
             Self::ColorWcagAa => row!(
                 d("Color", "wcagAa", 0, Pure, "color_wcag_aa", IpeOrder),
@@ -6119,6 +6821,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::WCAG_LEVEL),
             ),
             Self::ColorWcagAaa => row!(
                 d("Color", "wcagAaa", 0, Pure, "color_wcag_aaa", IpeOrder),
@@ -6126,6 +6829,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::WCAG_LEVEL),
             ),
             Self::ColorNormalText => row!(
                 d(
@@ -6140,6 +6844,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TEXT_SIZE),
             ),
             Self::ColorLargeText => row!(
                 d("Color", "largeText", 0, Pure, "color_large_text", IpeOrder),
@@ -6147,6 +6852,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TEXT_SIZE),
             ),
             Self::ColorContrastRatio => row!(
                 d(
@@ -6161,6 +6867,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR_TO_COLOR_TO_FLOAT),
             ),
             Self::ColorReadableTextOn => row!(
                 d(
@@ -6175,6 +6882,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR_TO_COLOR),
             ),
             Self::ColorMeetsWcag => row!(
                 d("Color", "meetsWcag", 4, Pure, "color_meets_wcag", IpeOrder),
@@ -6182,6 +6890,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::WCAG_LEVEL_TO_TEXT_SIZE_TO_COLOR_TO_COLOR_TO_BOOL),
             ),
             Self::ColorMaximumContrast => row!(
                 d(
@@ -6196,6 +6905,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR_TO_LIST_COLOR_TO_COLOR),
             ),
             Self::ColorProtanopia => row!(
                 d("Color", "protanopia", 0, Pure, "color_protanopia", IpeOrder),
@@ -6203,6 +6913,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEFICIENCY),
             ),
             Self::ColorDeuteranopia => row!(
                 d(
@@ -6217,6 +6928,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEFICIENCY),
             ),
             Self::ColorTritanopia => row!(
                 d("Color", "tritanopia", 0, Pure, "color_tritanopia", IpeOrder),
@@ -6224,6 +6936,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEFICIENCY),
             ),
             Self::ColorSimulate => row!(
                 d("Color", "simulate", 2, Pure, "color_simulate", IpeOrder),
@@ -6231,6 +6944,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEFICIENCY_TO_COLOR_TO_COLOR),
             ),
             Self::UiWidget => row!(
                 d("CustomElement", "node", 3, Ui, "ui_widget_", IpeOrder),
@@ -6238,6 +6952,7 @@ impl StdlibKernel {
                 None,
                 None,
                 &[AdaptedSlot::Arg(2)],
+                Schemed(&s::UI_WIDGET),
             ),
             Self::UiNode => row!(
                 d("Ui", "node", 3, Ui, "ui_node_", IpeOrder),
@@ -6245,6 +6960,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_NODE),
             ),
             Self::UiTaggedNode => row!(
                 d("Ui", "taggedNode", 4, Ui, "ui_tagged_node_", IpeOrder),
@@ -6252,6 +6968,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_TAGGED_NODE),
             ),
             Self::UiButton => row!(
                 d("Ui", "button", 2, Ui, "ui_button_", IpeOrder),
@@ -6259,6 +6976,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::BUTTON),
             ),
             Self::UiLink => row!(
                 d("Ui", "link", 2, Ui, "ui_link_", IpeOrder),
@@ -6266,6 +6984,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LINK),
             ),
             Self::UiImage => row!(
                 d("Ui", "image", 2, Ui, "ui_image_", IpeOrder),
@@ -6273,6 +6992,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::IMAGE),
             ),
             Self::UiAbove => row!(
                 d("Ui", "above", 1, Ui, "ui_above_", IpeOrder),
@@ -6280,6 +7000,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ELEM_A_TO_UI_ATTR_A),
             ),
             Self::UiBelow => row!(
                 d("Ui", "below", 1, Ui, "ui_below_", IpeOrder),
@@ -6287,6 +7008,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ELEM_A_TO_UI_ATTR_A),
             ),
             Self::UiOnLeft => row!(
                 d("Ui", "onLeft", 1, Ui, "ui_on_left_", IpeOrder),
@@ -6294,6 +7016,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ELEM_A_TO_UI_ATTR_A),
             ),
             Self::UiOnRight => row!(
                 d("Ui", "onRight", 1, Ui, "ui_on_right_", IpeOrder),
@@ -6301,6 +7024,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ELEM_A_TO_UI_ATTR_A),
             ),
             Self::UiInFront => row!(
                 d("Ui", "inFront", 1, Ui, "ui_in_front_", IpeOrder),
@@ -6308,6 +7032,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ELEM_A_TO_UI_ATTR_A),
             ),
             Self::UiBehind => row!(
                 d("Ui", "behind", 1, Ui, "ui_behind_", IpeOrder),
@@ -6315,6 +7040,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ELEM_A_TO_UI_ATTR_A),
             ),
             Self::UiSpacing => row!(
                 d("Ui", "spacing", 1, Ui, "ui_spacing_", IpeOrder),
@@ -6322,6 +7048,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_UI_ATTR_A),
             ),
             Self::UiPadding => row!(
                 d("Ui", "padding", 1, Ui, "ui_padding_", IpeOrder),
@@ -6329,6 +7056,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_UI_ATTR_A),
             ),
             Self::UiPaddingXY => row!(
                 d("Ui", "paddingXY", 2, Ui, "ui_padding_xy_", IpeOrder),
@@ -6336,6 +7064,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_INT_TO_UI_ATTR_A),
             ),
             Self::UiPaddingEach => row!(
                 d("Ui", "paddingEach", 1, Ui, "ui_padding_each_", IpeOrder),
@@ -6343,6 +7072,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PADDING_EACH),
             ),
             Self::UiWidth => row!(
                 d("Ui", "width", 1, Ui, "ui_width_", IpeOrder),
@@ -6350,6 +7080,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LENGTH_TO_UI_ATTR_A),
             ),
             Self::UiHeight => row!(
                 d("Ui", "height", 1, Ui, "ui_height_", IpeOrder),
@@ -6357,6 +7088,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LENGTH_TO_UI_ATTR_A),
             ),
             Self::UiCenterX => row!(
                 d("Ui", "centerX", 0, Ui, "ui_center_x_", IpeOrder),
@@ -6364,6 +7096,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::UiCenterY => row!(
                 d("Ui", "centerY", 0, Ui, "ui_center_y_", IpeOrder),
@@ -6371,6 +7104,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::UiAlignLeft => row!(
                 d("Ui", "alignLeft", 0, Ui, "ui_align_left_", IpeOrder),
@@ -6378,6 +7112,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::UiAlignRight => row!(
                 d("Ui", "alignRight", 0, Ui, "ui_align_right_", IpeOrder),
@@ -6385,6 +7120,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::UiAlignTop => row!(
                 d("Ui", "alignTop", 0, Ui, "ui_align_top_", IpeOrder),
@@ -6392,6 +7128,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::UiAlignBottom => row!(
                 d("Ui", "alignBottom", 0, Ui, "ui_align_bottom_", IpeOrder),
@@ -6399,6 +7136,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::UiPointer => row!(
                 d("Ui", "pointer", 0, Ui, "ui_pointer_", IpeOrder),
@@ -6406,6 +7144,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::UiClip => row!(
                 d("Ui", "clip", 0, Ui, "ui_clip_", IpeOrder),
@@ -6413,6 +7152,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::UiClipX => row!(
                 d("Ui", "clipX", 0, Ui, "ui_clip_x_", IpeOrder),
@@ -6420,6 +7160,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::UiClipY => row!(
                 d("Ui", "clipY", 0, Ui, "ui_clip_y_", IpeOrder),
@@ -6427,6 +7168,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::UiScrollbars => row!(
                 d("Ui", "scrollbars", 0, Ui, "ui_scrollbars_", IpeOrder),
@@ -6434,6 +7176,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::UiScrollbarX => row!(
                 d("Ui", "scrollbarX", 0, Ui, "ui_scrollbar_x_", IpeOrder),
@@ -6441,6 +7184,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::UiScrollbarY => row!(
                 d("Ui", "scrollbarY", 0, Ui, "ui_scrollbar_y_", IpeOrder),
@@ -6448,6 +7192,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::UiGridColumns => row!(
                 d("Ui", "gridColumns", 1, Ui, "ui_grid_columns_", IpeOrder),
@@ -6455,6 +7200,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_UI_ATTR_A),
             ),
             Self::UiPx => row!(
                 d("Ui", "px", 1, Ui, "ui_px_", IpeOrder),
@@ -6462,6 +7208,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_LENGTH),
             ),
             Self::UiFill => row!(
                 d("Ui", "fill", 0, Ui, "ui_fill_", IpeOrder),
@@ -6469,6 +7216,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LENGTH),
             ),
             Self::UiContent => row!(
                 d("Ui", "content", 0, Ui, "ui_content_", IpeOrder),
@@ -6476,6 +7224,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LENGTH),
             ),
             Self::UiShrink => row!(
                 d("Ui", "shrink", 0, Ui, "ui_shrink_", IpeOrder),
@@ -6483,6 +7232,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LENGTH),
             ),
             Self::UiFillPortion => row!(
                 d("Ui", "fillPortion", 1, Ui, "ui_fill_portion_", IpeOrder),
@@ -6490,6 +7240,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_LENGTH),
             ),
             Self::UiVh => row!(
                 d("Ui", "vh", 1, Ui, "ui_vh_", IpeOrder),
@@ -6497,6 +7248,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_LENGTH),
             ),
             Self::UiVw => row!(
                 d("Ui", "vw", 1, Ui, "ui_vw_", IpeOrder),
@@ -6504,6 +7256,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_LENGTH),
             ),
             Self::UiMinimum => row!(
                 d("Ui", "minimum", 2, Ui, "ui_minimum_", IpeOrder),
@@ -6511,6 +7264,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_LENGTH_TO_LENGTH),
             ),
             Self::UiMaximum => row!(
                 d("Ui", "maximum", 2, Ui, "ui_maximum_", IpeOrder),
@@ -6518,6 +7272,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_LENGTH_TO_LENGTH),
             ),
             Self::UiRgb => row!(
                 d("Ui", "rgb", 3, Ui, "ui_rgb_", IpeOrder),
@@ -6525,6 +7280,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_RGB),
             ),
             Self::UiRgba => row!(
                 d("Ui", "rgba", 4, Ui, "ui_rgba_", IpeOrder),
@@ -6532,6 +7288,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_RGBA),
             ),
             Self::UiWhite => row!(
                 d("Ui", "white", 0, Ui, "ui_white_", IpeOrder),
@@ -6539,6 +7296,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR),
             ),
             Self::UiBlack => row!(
                 d("Ui", "black", 0, Ui, "ui_black_", IpeOrder),
@@ -6546,6 +7304,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR),
             ),
             Self::UiTransparent => row!(
                 d("Ui", "transparent", 0, Ui, "ui_transparent_", IpeOrder),
@@ -6553,6 +7312,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR),
             ),
             Self::UiColorCss => row!(
                 d("Ui", "colorCss", 1, Ui, "ui_color_css_", IpeOrder),
@@ -6560,6 +7320,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR_TO_STRING),
             ),
             Self::BackgroundColor => row!(
                 d(
@@ -6574,6 +7335,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR_TO_UI_ATTR_A),
             ),
             Self::BackgroundImage => row!(
                 d(
@@ -6588,6 +7350,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_UI_ATTR_A),
             ),
             Self::BackgroundLinearGradient => row!(
                 d(
@@ -6602,6 +7365,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::BG_LINEAR_GRADIENT),
             ),
             Self::BorderWidth => row!(
                 d("Border", "width", 1, Ui, "ui_border_width_", IpeOrder),
@@ -6609,6 +7373,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_UI_ATTR_A),
             ),
             Self::BorderRounded => row!(
                 d("Border", "rounded", 1, Ui, "ui_border_rounded_", IpeOrder),
@@ -6616,6 +7381,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_UI_ATTR_A),
             ),
             Self::BorderColor => row!(
                 d("Border", "color", 1, Ui, "ui_border_color_", IpeOrder),
@@ -6623,6 +7389,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR_TO_UI_ATTR_A),
             ),
             Self::BorderWidthEach => row!(
                 d(
@@ -6637,6 +7404,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::WIDTH_EACH),
             ),
             Self::BorderShadow => row!(
                 d("Border", "shadow", 1, Ui, "ui_border_shadow_", IpeOrder),
@@ -6644,6 +7412,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SHADOW_ATTR),
             ),
             Self::BorderGlow => row!(
                 d("Border", "glow", 2, Ui, "ui_border_glow_", IpeOrder),
@@ -6651,6 +7420,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::BORDER_GLOW),
             ),
             Self::BorderInnerShadow => row!(
                 d(
@@ -6665,6 +7435,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SHADOW_ATTR),
             ),
             Self::FontSize => row!(
                 d("Font", "size", 1, Ui, "ui_font_size_", IpeOrder),
@@ -6672,6 +7443,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_UI_ATTR_A),
             ),
             Self::FontColor => row!(
                 d("Font", "color", 1, Ui, "ui_font_color_", IpeOrder),
@@ -6679,6 +7451,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR_TO_UI_ATTR_A),
             ),
             Self::FontFamily => row!(
                 d("Font", "family", 1, Ui, "ui_font_family_", IpeOrder),
@@ -6686,6 +7459,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_UI_ATTR_A),
             ),
             Self::FontBold => row!(
                 d("Font", "bold", 0, Ui, "ui_font_bold_", IpeOrder),
@@ -6693,6 +7467,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::FontItalic => row!(
                 d("Font", "italic", 0, Ui, "ui_font_italic_", IpeOrder),
@@ -6700,6 +7475,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::HtmlTextNode => row!(
                 d("Html", "text", 1, Ui, "html_text_node_", IpeOrder),
@@ -6707,6 +7483,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_HTML_A),
             ),
             Self::HtmlRawNode => row!(
                 d("Html", "unsafeRaw", 1, Ui, "html_raw_node_", IpeOrder),
@@ -6714,6 +7491,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_HTML_A),
             ),
             Self::HtmlNode => row!(
                 d("Html", "node", 3, Ui, "html_node_", IpeOrder),
@@ -6721,6 +7499,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::HTML_NODE),
             ),
             Self::HtmlVoidNode => row!(
                 d("Html", "voidNode", 2, Ui, "html_node_", IpeOrder),
@@ -6728,6 +7507,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_LIST_HTML_ATTR_A_TO_HTML_A),
             ),
             Self::HtmlDoctype => row!(
                 d("Html", "doctype", 1, Ui, "html_doctype_", IpeOrder),
@@ -6735,6 +7515,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_HTML_A_TO_HTML_A_TOP),
             ),
             Self::HtmlTitleNode => row!(
                 d("Html", "titleNode", 1, Ui, "html_title_node_", IpeOrder),
@@ -6742,6 +7523,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_HTML_A),
             ),
             Self::HtmlToString => row!(
                 d("Html", "toString", 1, Ui, "html_render_", IpeOrder),
@@ -6749,6 +7531,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::HTML_A_TO_STRING),
             ),
             Self::HtmlAttribute => row!(
                 d("Attr", "attribute", 2, Ui, "html_named_attr_", IpeOrder),
@@ -6756,6 +7539,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING_TO_HTML_ATTR_A),
             ),
             Self::HtmlBoolAttribute => row!(
                 d(
@@ -6770,6 +7554,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_BOOL_TO_HTML_ATTR_A),
             ),
             Self::HtmlNoAttr => row!(
                 d("Attr", "noAttr", 0, Ui, "html_no_attr_", IpeOrder),
@@ -6777,6 +7562,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::HTML_ATTR_A),
             ),
             Self::HtmlStyleNode => row!(
                 d("Html", "styleNode", 2, Ui, "html_style_node_", IpeOrder),
@@ -6784,6 +7570,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::HTML_STYLE_NODE),
             ),
             Self::HtmlScriptNode => row!(
                 d("Html", "unsafeScript", 1, Ui, "html_script_node_", IpeOrder),
@@ -6791,6 +7578,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_HTML_A),
             ),
             Self::WebApp => row!(
                 d("Web", "tea", 1, Web, "web_app", IpeOrder),
@@ -6798,6 +7586,7 @@ impl StdlibKernel {
                 Some(ServedListenerKind::WebHost),
                 None,
                 NO_SLOTS,
+                Schemed(&s::WEB_APP),
             ),
             Self::WebAppRouted => row!(
                 d("Web", "appRouted", 1, Web, "web_app_routed", IpeOrder),
@@ -6805,6 +7594,7 @@ impl StdlibKernel {
                 Some(ServedListenerKind::WebHost),
                 None,
                 NO_SLOTS,
+                Withheld,
             ),
             Self::WebEmbed => row!(
                 d("Web", "embed", 1, Web, "web_app", IpeOrder),
@@ -6812,6 +7602,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::WEB_EMBED),
             ),
             Self::WebRoute => row!(
                 d("Web", "route", 2, Web, "web_route", IpeOrder),
@@ -6819,6 +7610,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::WEB_ROUTE_KERNEL),
             ),
             Self::WebPageLink => row!(
                 d("Web", "pageLink", 3, Web, "web_page_link", IpeOrder),
@@ -6826,6 +7618,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::WEB_PAGE_LINK),
             ),
             Self::WebRenderStatic => row!(
                 d(
@@ -6840,6 +7633,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::WEB_RENDER_STATIC),
             ),
             Self::TerminalAppScreen => row!(
                 d("Tui", "tea", 1, Terminal, "tui_app_ui", IpeOrder),
@@ -6847,6 +7641,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TERMINAL_APP_SCREEN),
             ),
             Self::WebAppWith => row!(
                 d("Web", "appWith", 2, Web, "web_app_with", IpeOrder),
@@ -6854,6 +7649,7 @@ impl StdlibKernel {
                 Some(ServedListenerKind::WebHost),
                 None,
                 NO_SLOTS,
+                Schemed(&s::WEB_APP_WITH),
             ),
             Self::AppFromEnv => row!(
                 d("App", "fromEnv", 1, Pure, "ipe_app_from_env", IpeOrder),
@@ -6861,6 +7657,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_SECRET),
             ),
             Self::AppFromEnvRequired => row!(
                 d(
@@ -6875,6 +7672,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_SECRET),
             ),
             Self::HostBind => row!(
                 d("Host", "bind", 1, Pure, "ipe_setting_host_bind", IpeOrder),
@@ -6882,6 +7680,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::HOST_MODE_TO_SETTING_A),
             ),
             Self::LogLevelSetting => row!(
                 d("Log", "level", 1, Pure, "ipe_setting_log_level", IpeOrder),
@@ -6889,6 +7688,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LOG_LEVEL_TO_SETTING_A),
             ),
             Self::DbUrlSetting => row!(
                 d("Db", "url", 1, Pure, "ipe_setting_db_url", IpeOrder),
@@ -6896,6 +7696,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SECRET_TO_SETTING_A),
             ),
             Self::ConsoleAdminToken => row!(
                 d(
@@ -6910,6 +7711,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SECRET_TO_SETTING_A),
             ),
             Self::ConsoleIngestToken => row!(
                 d(
@@ -6924,6 +7726,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SECRET_TO_SETTING_A),
             ),
             Self::ConsoleMetricsToken => row!(
                 d(
@@ -6938,6 +7741,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SECRET_TO_SETTING_A),
             ),
             Self::WebCsrf => row!(
                 d("Web", "csrf", 1, Pure, "ipe_setting_web_csrf", IpeOrder),
@@ -6945,6 +7749,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CSRF_MODE_TO_SETTING_WEB),
             ),
             Self::WebSessionTtl => row!(
                 d(
@@ -6959,6 +7764,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_SETTING_WEB),
             ),
             Self::WebAuthMaxLifetime => row!(
                 d(
@@ -6973,6 +7779,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_SETTING_WEB),
             ),
             Self::WebAuthSlideWindow => row!(
                 d(
@@ -6987,6 +7794,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_SETTING_WEB),
             ),
             Self::WebAuthRevocationMode => row!(
                 d(
@@ -7001,6 +7809,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::REVOCATION_MODE_TO_SETTING_WEB),
             ),
             Self::HostLoopback => row!(
                 d(
@@ -7015,6 +7824,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::HOST_MODE),
             ),
             Self::HostAllInterfaces => row!(
                 d(
@@ -7029,6 +7839,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::HOST_MODE),
             ),
             Self::HostEnvDriven => row!(
                 d(
@@ -7043,6 +7854,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::HOST_MODE),
             ),
             Self::LevelDebug => row!(
                 d(
@@ -7057,6 +7869,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LOG_LEVEL),
             ),
             Self::LevelInfo => row!(
                 d("Level", "info", 0, Pure, "config_log_level_info", IpeOrder),
@@ -7064,6 +7877,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LOG_LEVEL),
             ),
             Self::LevelWarn => row!(
                 d("Level", "warn", 0, Pure, "config_log_level_warn", IpeOrder),
@@ -7071,6 +7885,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LOG_LEVEL),
             ),
             Self::LevelError => row!(
                 d(
@@ -7085,6 +7900,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LOG_LEVEL),
             ),
             Self::WebCsrfStrict => row!(
                 d(
@@ -7099,6 +7915,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CSRF_MODE),
             ),
             Self::WebCsrfInherit => row!(
                 d(
@@ -7113,6 +7930,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CSRF_MODE),
             ),
             Self::WebRevocationOff => row!(
                 d(
@@ -7127,6 +7945,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::REVOCATION_MODE),
             ),
             Self::WebRevocationStore => row!(
                 d(
@@ -7141,6 +7960,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::REVOCATION_MODE),
             ),
             Self::UiOnClick => row!(
                 d("Ui", "onClick", 1, Ui, "ui_on_click_", IpeOrder),
@@ -7148,6 +7968,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::A_TO_UI_ATTR_A),
             ),
             Self::UiOnFocus => row!(
                 d("Ui", "onFocus", 1, Ui, "ui_on_focus_", IpeOrder),
@@ -7155,6 +7976,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::A_TO_UI_ATTR_A),
             ),
             Self::UiOnBlur => row!(
                 d("Ui", "onBlur", 1, Ui, "ui_on_blur_", IpeOrder),
@@ -7162,6 +7984,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::A_TO_UI_ATTR_A),
             ),
             Self::UiOnMouseOver => row!(
                 d("Ui", "onMouseOver", 1, Ui, "ui_on_mouse_over_", IpeOrder),
@@ -7169,6 +7992,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::A_TO_UI_ATTR_A),
             ),
             Self::UiOnMouseOut => row!(
                 d("Ui", "onMouseOut", 1, Ui, "ui_on_mouse_out_", IpeOrder),
@@ -7176,6 +8000,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::A_TO_UI_ATTR_A),
             ),
             Self::UiOnInput => row!(
                 d("Ui", "onInput", 1, Ui, "ui_on_input_", IpeOrder),
@@ -7183,6 +8008,7 @@ impl StdlibKernel {
                 None,
                 None,
                 &[AdaptedSlot::Arg(0)],
+                Schemed(&s::STRING_TO_A_TO_UI_ATTR_A),
             ),
             Self::UiOnChange => row!(
                 d("Ui", "onChange", 1, Ui, "ui_on_change_", IpeOrder),
@@ -7190,6 +8016,7 @@ impl StdlibKernel {
                 None,
                 None,
                 &[AdaptedSlot::Arg(0)],
+                Schemed(&s::STRING_TO_A_TO_UI_ATTR_A),
             ),
             Self::UiOnKeyDown => row!(
                 d("Ui", "onKeyDown", 1, Ui, "ui_on_key_down_", IpeOrder),
@@ -7197,6 +8024,7 @@ impl StdlibKernel {
                 None,
                 None,
                 &[AdaptedSlot::Arg(0)],
+                Schemed(&s::STRING_TO_A_TO_UI_ATTR_A),
             ),
             Self::UiOnKeyUp => row!(
                 d("Ui", "onKeyUp", 1, Ui, "ui_on_key_up_", IpeOrder),
@@ -7204,6 +8032,7 @@ impl StdlibKernel {
                 None,
                 None,
                 &[AdaptedSlot::Arg(0)],
+                Schemed(&s::STRING_TO_A_TO_UI_ATTR_A),
             ),
             Self::UiOnBool => row!(
                 d("Ui", "onBool", 1, Ui, "ui_on_bool_", IpeOrder),
@@ -7211,6 +8040,7 @@ impl StdlibKernel {
                 None,
                 None,
                 &[AdaptedSlot::Arg(0)],
+                Schemed(&s::BOOL_TO_A_TO_UI_ATTR_A),
             ),
             Self::UiOnSubmit => row!(
                 d("Ui", "onSubmit", 1, Ui, "ui_on_submit_", IpeOrder),
@@ -7218,6 +8048,7 @@ impl StdlibKernel {
                 None,
                 None,
                 &[AdaptedSlot::FormHandler(0)],
+                Schemed(&s::B_TO_A_TO_UI_ATTR_A),
             ),
             Self::UiOnFile => row!(
                 d("Ui", "onFile", 1, Ui, "ui_on_file_", IpeOrder),
@@ -7225,6 +8056,7 @@ impl StdlibKernel {
                 None,
                 None,
                 &[AdaptedSlot::Arg(0)],
+                Schemed(&s::STRING_TO_A_TO_UI_ATTR_A),
             ),
             Self::HtmlOnClick => row!(
                 d("Event", "onClick", 1, Ui, "html_on_msg_", IpeOrder),
@@ -7232,6 +8064,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::A_TO_HTML_ATTR_A),
             ),
             Self::HtmlOnFocus => row!(
                 d("Event", "onFocus", 1, Ui, "html_on_msg_", IpeOrder),
@@ -7239,6 +8072,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::A_TO_HTML_ATTR_A),
             ),
             Self::HtmlOnBlur => row!(
                 d("Event", "onBlur", 1, Ui, "html_on_msg_", IpeOrder),
@@ -7246,6 +8080,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::A_TO_HTML_ATTR_A),
             ),
             Self::HtmlOnMouseOver => row!(
                 d("Event", "onMouseOver", 1, Ui, "html_on_msg_", IpeOrder),
@@ -7253,6 +8088,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::A_TO_HTML_ATTR_A),
             ),
             Self::HtmlOnMouseOut => row!(
                 d("Event", "onMouseOut", 1, Ui, "html_on_msg_", IpeOrder),
@@ -7260,6 +8096,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::A_TO_HTML_ATTR_A),
             ),
             Self::HtmlOnSubmit => row!(
                 d("Event", "onSubmit", 1, Ui, "html_on_raw_", IpeOrder),
@@ -7267,6 +8104,7 @@ impl StdlibKernel {
                 None,
                 None,
                 &[AdaptedSlot::FormHandler(0)],
+                Schemed(&s::B_TO_HTML_ATTR_A),
             ),
             Self::HtmlOnInput => row!(
                 d("Event", "onInput", 1, Ui, "html_on_string_", IpeOrder),
@@ -7274,6 +8112,7 @@ impl StdlibKernel {
                 None,
                 None,
                 &[AdaptedSlot::Arg(0)],
+                Schemed(&s::STRING_TO_A_TO_HTML_ATTR_A),
             ),
             Self::HtmlOnChange => row!(
                 d("Event", "onChange", 1, Ui, "html_on_string_", IpeOrder),
@@ -7281,6 +8120,7 @@ impl StdlibKernel {
                 None,
                 None,
                 &[AdaptedSlot::Arg(0)],
+                Schemed(&s::STRING_TO_A_TO_HTML_ATTR_A),
             ),
             Self::HtmlOnKeyDown => row!(
                 d("Event", "onKeyDown", 1, Ui, "html_on_string_", IpeOrder),
@@ -7288,6 +8128,7 @@ impl StdlibKernel {
                 None,
                 None,
                 &[AdaptedSlot::Arg(0)],
+                Schemed(&s::STRING_TO_A_TO_HTML_ATTR_A),
             ),
             Self::HtmlOnKeyUp => row!(
                 d("Event", "onKeyUp", 1, Ui, "html_on_string_", IpeOrder),
@@ -7295,6 +8136,7 @@ impl StdlibKernel {
                 None,
                 None,
                 &[AdaptedSlot::Arg(0)],
+                Schemed(&s::STRING_TO_A_TO_HTML_ATTR_A),
             ),
             Self::HtmlOnBool => row!(
                 d("Event", "onBool", 1, Ui, "html_on_bool_", IpeOrder),
@@ -7302,6 +8144,7 @@ impl StdlibKernel {
                 None,
                 None,
                 &[AdaptedSlot::Arg(0)],
+                Schemed(&s::BOOL_TO_A_TO_HTML_ATTR_A),
             ),
             Self::UiSquare => row!(
                 d("Ui", "square", 0, Ui, "ui_square_", IpeOrder),
@@ -7309,6 +8152,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::UiWidescreen => row!(
                 d("Ui", "widescreen", 0, Ui, "ui_widescreen_", IpeOrder),
@@ -7316,6 +8160,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::UiCinemascope => row!(
                 d("Ui", "cinemascope", 0, Ui, "ui_cinemascope_", IpeOrder),
@@ -7323,6 +8168,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::UiAspectRatio => row!(
                 d("Ui", "aspectRatio", 1, Ui, "ui_aspect_ratio_", IpeOrder),
@@ -7330,6 +8176,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_UI_ATTR_A),
             ),
             Self::UiAspectRatioWH => row!(
                 d(
@@ -7344,6 +8191,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_INT_TO_UI_ATTR_A),
             ),
             Self::UiHtmlAttribute => row!(
                 d("Ui", "htmlAttribute", 2, Ui, "ui_html_attribute_", IpeOrder),
@@ -7351,6 +8199,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING_TO_UI_ATTR_A),
             ),
             Self::UiName => row!(
                 d("Ui", "name", 1, Ui, "ui_name_", IpeOrder),
@@ -7358,6 +8207,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_UI_ATTR_A),
             ),
             Self::UiStyle => row!(
                 d("Ui", "style", 2, Ui, "ui_style_", IpeOrder),
@@ -7365,6 +8215,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING_TO_UI_ATTR_A),
             ),
             Self::UiTransitionRaw => row!(
                 d("Ui", "transition", 2, Ui, "ui_transition_raw_", IpeOrder),
@@ -7372,6 +8223,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_BOOL_TO_UI_ATTR_A),
             ),
             Self::UiGridTracksRaw => row!(
                 d("Ui", "gridTracks", 2, Ui, "ui_grid_tracks_raw_", IpeOrder),
@@ -7379,6 +8231,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING_TO_UI_ATTR_A),
             ),
             Self::UiAnimateRaw => row!(
                 d("Ui", "animate", 4, Ui, "ui_animate_raw_", IpeOrder),
@@ -7386,6 +8239,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ANIMATE_RAW),
             ),
             Self::UiBreakpoint => row!(
                 d("Ui", "breakpoint", 3, Ui, "ui_breakpoint_", IpeOrder),
@@ -7393,6 +8247,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_BREAKPOINT),
             ),
             Self::UiMediaQuery => row!(
                 d("Ui", "mediaQuery", 3, Ui, "ui_media_query_", IpeOrder),
@@ -7400,6 +8255,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_BREAKPOINT),
             ),
             Self::UiMobile => row!(
                 d("Ui", "mobile", 0, Ui, "ui_mobile_", IpeOrder),
@@ -7407,6 +8263,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING),
             ),
             Self::UiTablet => row!(
                 d("Ui", "tablet", 0, Ui, "ui_tablet_", IpeOrder),
@@ -7414,6 +8271,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING),
             ),
             Self::UiDesktop => row!(
                 d("Ui", "desktop", 0, Ui, "ui_desktop_", IpeOrder),
@@ -7421,6 +8279,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING),
             ),
             Self::UiDarkMode => row!(
                 d("Ui", "darkMode", 0, Ui, "ui_dark_mode_", IpeOrder),
@@ -7428,6 +8287,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING),
             ),
             Self::UiLightMode => row!(
                 d("Ui", "lightMode", 0, Ui, "ui_light_mode_", IpeOrder),
@@ -7435,6 +8295,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING),
             ),
             Self::UiReducedMotion => row!(
                 d("Ui", "reducedMotion", 0, Ui, "ui_reduced_motion_", IpeOrder),
@@ -7442,6 +8303,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING),
             ),
             Self::UiOnPseudo => row!(
                 d("Ui", "onPseudo", 2, Ui, "ui_on_pseudo_", IpeOrder),
@@ -7449,6 +8311,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ON_PSEUDO),
             ),
             Self::UiHover => row!(
                 d("Ui", "hover", 0, Ui, "ui_hover_", IpeOrder),
@@ -7456,6 +8319,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PSEUDO_CLASS),
             ),
             Self::UiFocus => row!(
                 d("Ui", "focus", 0, Ui, "ui_focus_", IpeOrder),
@@ -7463,6 +8327,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PSEUDO_CLASS),
             ),
             Self::UiFocusVisible => row!(
                 d("Ui", "focusVisible", 0, Ui, "ui_focus_visible_", IpeOrder),
@@ -7470,6 +8335,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PSEUDO_CLASS),
             ),
             Self::UiActive => row!(
                 d("Ui", "active", 0, Ui, "ui_active_", IpeOrder),
@@ -7477,6 +8343,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PSEUDO_CLASS),
             ),
             Self::UiDisabled => row!(
                 d("Ui", "disabled", 0, Ui, "ui_disabled_", IpeOrder),
@@ -7484,6 +8351,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PSEUDO_CLASS),
             ),
             Self::BackgroundHoverColor => row!(
                 d(
@@ -7498,6 +8366,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR_TO_UI_ATTR_A),
             ),
             Self::BackgroundFocusColor => row!(
                 d(
@@ -7512,6 +8381,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR_TO_UI_ATTR_A),
             ),
             Self::BackgroundActiveColor => row!(
                 d(
@@ -7526,6 +8396,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR_TO_UI_ATTR_A),
             ),
             Self::BackgroundDisabledColor => row!(
                 d(
@@ -7540,6 +8411,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR_TO_UI_ATTR_A),
             ),
             Self::BorderSolid => row!(
                 d("Border", "solid", 0, Ui, "ui_border_solid_", IpeOrder),
@@ -7547,6 +8419,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::BorderDashed => row!(
                 d("Border", "dashed", 0, Ui, "ui_border_dashed_", IpeOrder),
@@ -7554,6 +8427,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::BorderDotted => row!(
                 d("Border", "dotted", 0, Ui, "ui_border_dotted_", IpeOrder),
@@ -7561,6 +8435,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::BorderHoverColor => row!(
                 d(
@@ -7575,6 +8450,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR_TO_UI_ATTR_A),
             ),
             Self::BorderFocusColor => row!(
                 d(
@@ -7589,6 +8465,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR_TO_UI_ATTR_A),
             ),
             Self::BorderActiveColor => row!(
                 d(
@@ -7603,6 +8480,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR_TO_UI_ATTR_A),
             ),
             Self::BorderHoverWidth => row!(
                 d(
@@ -7617,6 +8495,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_UI_ATTR_A),
             ),
             Self::BorderHoverRounded => row!(
                 d(
@@ -7631,6 +8510,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_UI_ATTR_A),
             ),
             Self::FontWeight => row!(
                 d("Font", "weight", 1, Ui, "ui_font_weight_", IpeOrder),
@@ -7638,6 +8518,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_UI_ATTR_A),
             ),
             Self::FontSemiBold => row!(
                 d("Font", "semiBold", 0, Ui, "ui_font_semi_bold_", IpeOrder),
@@ -7645,6 +8526,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::FontRegular => row!(
                 d("Font", "regular", 0, Ui, "ui_font_regular_", IpeOrder),
@@ -7652,6 +8534,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::FontLight => row!(
                 d("Font", "light", 0, Ui, "ui_font_light_", IpeOrder),
@@ -7659,6 +8542,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::FontExtraBold => row!(
                 d("Font", "extraBold", 0, Ui, "ui_font_extra_bold_", IpeOrder),
@@ -7666,6 +8550,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::FontBlack => row!(
                 d("Font", "black", 0, Ui, "ui_font_black_", IpeOrder),
@@ -7673,6 +8558,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::FontUnderline => row!(
                 d("Font", "underline", 0, Ui, "ui_font_underline_", IpeOrder),
@@ -7680,6 +8566,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::FontNoDecoration => row!(
                 d(
@@ -7694,6 +8581,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::FontLineThrough => row!(
                 d(
@@ -7708,6 +8596,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::FontLetterSpacing => row!(
                 d(
@@ -7722,6 +8611,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_UI_ATTR_A),
             ),
             Self::FontWordSpacing => row!(
                 d(
@@ -7736,6 +8626,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_UI_ATTR_A),
             ),
             Self::FontAlignLeft => row!(
                 d("Font", "alignLeft", 0, Ui, "ui_font_align_left_", IpeOrder),
@@ -7743,6 +8634,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::FontAlignRight => row!(
                 d(
@@ -7757,6 +8649,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::FontAlignCenter => row!(
                 d(
@@ -7771,6 +8664,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::FontCenter => row!(
                 d("Font", "center", 0, Ui, "ui_font_center_", IpeOrder),
@@ -7778,6 +8672,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::FontJustify => row!(
                 d("Font", "justify", 0, Ui, "ui_font_justify_", IpeOrder),
@@ -7785,6 +8680,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::FontSansSerif => row!(
                 d("Font", "sansSerif", 0, Ui, "ui_font_sans_serif_", IpeOrder),
@@ -7792,6 +8688,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING),
             ),
             Self::FontSerif => row!(
                 d("Font", "serif", 0, Ui, "ui_font_serif_", IpeOrder),
@@ -7799,6 +8696,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING),
             ),
             Self::FontMonospace => row!(
                 d("Font", "monospace", 0, Ui, "ui_font_monospace_", IpeOrder),
@@ -7806,6 +8704,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING),
             ),
             Self::FontHoverColor => row!(
                 d(
@@ -7820,6 +8719,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR_TO_UI_ATTR_A),
             ),
             Self::FontFocusColor => row!(
                 d(
@@ -7834,6 +8734,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR_TO_UI_ATTR_A),
             ),
             Self::FontActiveColor => row!(
                 d(
@@ -7848,6 +8749,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR_TO_UI_ATTR_A),
             ),
             Self::FontDisabledColor => row!(
                 d(
@@ -7862,6 +8764,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::COLOR_TO_UI_ATTR_A),
             ),
             Self::FontHoverSize => row!(
                 d("Font", "hoverSize", 1, Ui, "ui_font_hover_size_", IpeOrder),
@@ -7869,6 +8772,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_UI_ATTR_A),
             ),
             Self::TerminalAppLines => row!(
                 d("Cli", "tea", 1, Terminal, "ipe_console_app_", IpeOrder),
@@ -7876,6 +8780,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TERMINAL_APP_LINES),
             ),
             Self::TeaWorker => row!(
                 d("Worker", "tea", 1, Tea, "ipe_worker_app_", IpeOrder),
@@ -7883,6 +8788,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::WORKER_APP),
             ),
             Self::AuthHashPassword => row!(
                 d(
@@ -7897,6 +8803,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_RESULT_ERR_STRING),
             ),
             Self::AuthHashPasswordCost => row!(
                 d(
@@ -7911,6 +8818,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_INT_TO_RESULT_ERR_STRING),
             ),
             Self::AuthVerifyPassword => row!(
                 d(
@@ -7925,6 +8833,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING_TO_RESULT_ERR_BOOL),
             ),
             Self::AuthPasswordStrength => row!(
                 d(
@@ -7939,6 +8848,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_RESULT_ERR_STRING),
             ),
             Self::AuthSignToken => row!(
                 d("Auth", "signToken", 3, Pure, "auth_sign_token", IpeOrder),
@@ -7946,6 +8856,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::AUTH_SIGN_TOKEN),
             ),
             Self::AuthVerifyToken => row!(
                 d(
@@ -7960,6 +8871,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::AUTH_VERIFY_TOKEN),
             ),
             Self::AuthRegister => row!(
                 d("Auth", "register", 3, Pure, "auth_register", IpeOrder),
@@ -7967,6 +8879,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_TO_STRING_TO_STRING_TO_TASK_INT),
             ),
             Self::AuthLogin => row!(
                 d("Auth", "login", 3, Pure, "auth_login", IpeOrder),
@@ -7974,6 +8887,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_TO_STRING_TO_STRING_TO_TASK_INT),
             ),
             Self::AuthSetRole => row!(
                 d("Auth", "setRole", 3, Pure, "auth_set_role", IpeOrder),
@@ -7981,6 +8895,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_TO_INT_TO_STRING_TO_TASK_UNIT),
             ),
             Self::AuthSubject => row!(
                 d("Auth", "subject", 1, Pure, "principal_subject", IpeOrder),
@@ -7988,6 +8903,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PRINCIPAL_TO_STRING),
             ),
             Self::AuthClaim => row!(
                 d("Auth", "claim", 2, Pure, "principal_claim", IpeOrder),
@@ -7995,6 +8911,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_PRINCIPAL_TO_MAYBE_STRING),
             ),
             Self::AuthHasRole => row!(
                 d("Auth", "hasRole", 2, Pure, "principal_has_role", IpeOrder),
@@ -8002,6 +8919,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_PRINCIPAL_TO_BOOL),
             ),
             Self::AuthMemberOf => row!(
                 d("Auth", "memberOf", 2, Pure, "principal_member_of", IpeOrder),
@@ -8009,6 +8927,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_PRINCIPAL_TO_BOOL),
             ),
             Self::AuthRevocationRevokeUser => row!(
                 d(
@@ -8023,6 +8942,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PRINCIPAL_TO_STRING_TO_TASK_UNIT),
             ),
             Self::AuthRevocationRevokeSession => row!(
                 d(
@@ -8037,6 +8957,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PRINCIPAL_TO_STRING_TO_INT_TO_TASK_UNIT),
             ),
             Self::AuthRevocationRestoreUser => row!(
                 d(
@@ -8051,6 +8972,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PRINCIPAL_TO_STRING_TO_TASK_UNIT),
             ),
             Self::AuthRevocationIsRevoked => row!(
                 d(
@@ -8065,6 +8987,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_TASK_BOOL_REVOKE),
             ),
             Self::StreamStream => row!(
                 d(
@@ -8079,6 +9002,7 @@ impl StdlibKernel {
                 None,
                 None,
                 &[AdaptedSlot::Arg(1)],
+                Schemed(&s::STREAM_STREAM),
             ),
             Self::StreamEmit => row!(
                 d("Stream", "emit", 2, Server, "server_stream_emit", IpeOrder),
@@ -8086,6 +9010,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_SW_TO_TASK_UNIT),
             ),
             Self::StreamFinish => row!(
                 d(
@@ -8100,6 +9025,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SW_TO_TASK_UNIT),
             ),
             Self::StreamWithContentType => row!(
                 d(
@@ -8114,6 +9040,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_SW_TO_TASK_UNIT),
             ),
             Self::HttpStreamOpen => row!(
                 d("HttpStream", "open", 1, Pure, "http_stream_open", IpeOrder),
@@ -8121,6 +9048,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::HTTP_STREAM_OPEN),
             ),
             Self::HttpStreamForEachChunk => row!(
                 d(
@@ -8135,6 +9063,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STREAM_ID_FOR_EACH),
             ),
             Self::HttpStreamClose => row!(
                 d(
@@ -8149,6 +9078,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STREAM_ID_TO_TASK_UNIT),
             ),
             Self::HttpStreamChunks => row!(
                 d(
@@ -8163,6 +9093,7 @@ impl StdlibKernel {
                 None,
                 Some(RuntimeModule::Server),
                 NO_SLOTS,
+                Schemed(&s::STREAM_ID_CHUNKS),
             ),
             Self::WsDefaultCfg => row!(
                 d(
@@ -8177,6 +9108,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::WS_SERVER_CFG),
             ),
             Self::WsWithOnConnect => row!(
                 d(
@@ -8191,6 +9123,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::WS_ON_CB_TO_CFG),
             ),
             Self::WsWithOnMessage => row!(
                 d(
@@ -8205,6 +9138,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::WS_ON_MESSAGE),
             ),
             Self::WsWithOnClose => row!(
                 d(
@@ -8219,6 +9153,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::WS_ON_CB_TO_CFG),
             ),
             Self::WsWithOnError => row!(
                 d(
@@ -8233,6 +9168,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::WS_ON_ERROR),
             ),
             Self::WsWithMaxMessageBytes => row!(
                 d(
@@ -8247,6 +9183,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_CFG_TO_CFG),
             ),
             Self::WsWithOriginPatterns => row!(
                 d(
@@ -8261,6 +9198,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_STRING_TO_CFG_TO_CFG),
             ),
             Self::WsUpgrade => row!(
                 d(
@@ -8275,6 +9213,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::WS_UPGRADE),
             ),
             Self::WsSendToClient => row!(
                 d(
@@ -8289,6 +9228,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::WS_SEND_TO_CLIENT),
             ),
             Self::WsSendBinaryToClient => row!(
                 d(
@@ -8303,6 +9243,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::WS_SEND_BINARY),
             ),
             Self::WsBroadcast => row!(
                 d(
@@ -8317,6 +9258,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::WS_BROADCAST),
             ),
             Self::WsCloseClient => row!(
                 d(
@@ -8331,6 +9273,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::WS_CLOSE_CLIENT),
             ),
             Self::WebSocketConnect => row!(
                 d(
@@ -8345,6 +9288,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_TASK_INT_LEAF),
             ),
             Self::WebSocketConnectWith => row!(
                 d(
@@ -8359,6 +9303,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::WS_CONNECT_WITH),
             ),
             Self::WebSocketSend => row!(
                 d("WebSocket", "send", 2, Pure, "web_socket_send", IpeOrder),
@@ -8366,6 +9311,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_STRING_TO_TASK_UNIT),
             ),
             Self::WebSocketSendBinary => row!(
                 d(
@@ -8380,6 +9326,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_BYTES_TO_TASK_UNIT),
             ),
             Self::WebSocketClose => row!(
                 d("WebSocket", "close", 1, Pure, "web_socket_close", IpeOrder),
@@ -8387,6 +9334,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_TASK_UNIT_LEAF),
             ),
             Self::WebSocketCloseWithCode => row!(
                 d(
@@ -8401,6 +9349,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::WS_CLOSE_WITH_CODE),
             ),
             Self::SubSubscribeWebSocket => row!(
                 d(
@@ -8415,6 +9364,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SUB_SUBSCRIBE_WS),
             ),
             Self::JsSend => row!(
                 d("Js", "send", 1, Tea, "js_send", IpeOrder),
@@ -8422,6 +9372,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::JS_SEND),
             ),
             Self::JsSubscribe => row!(
                 d("Js", "subscribe", 2, Tea, "js_subscribe", IpeOrder),
@@ -8429,6 +9380,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::JS_SUBSCRIBE),
             ),
             Self::JsRequest => row!(
                 d("Js", "request", 2, Tea, "js_request", IpeOrder),
@@ -8436,6 +9388,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::JS_REQUEST),
             ),
             Self::JsOpenSession => row!(
                 d("Js", "openSession", 2, Tea, "js_open_session", IpeOrder),
@@ -8443,6 +9396,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::JS_OPEN_SESSION),
             ),
             Self::JsSessionFrames => row!(
                 d("Js", "sessionFrames", 3, Tea, "js_session_frames", IpeOrder),
@@ -8450,6 +9404,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::JS_SESSION_FRAMES),
             ),
             Self::JsSendToSession => row!(
                 d(
@@ -8464,6 +9419,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::JS_SEND_TO_SESSION),
             ),
             Self::JsCloseSession => row!(
                 d("Js", "closeSession", 3, Tea, "js_close_session", IpeOrder),
@@ -8471,6 +9427,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::JS_CLOSE_SESSION),
             ),
             Self::EnvPublic => row!(
                 d("Env", "public", 1, Pure, "env_public", IpeOrder),
@@ -8478,6 +9435,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_MAYBE_STRING_ENV),
             ),
             Self::RegionMainContent => row!(
                 d(
@@ -8492,6 +9450,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::RegionNavigation => row!(
                 d(
@@ -8506,6 +9465,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::RegionFooter => row!(
                 d("Region", "footer", 0, Ui, "ui_region_footer_", IpeOrder),
@@ -8513,6 +9473,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::RegionAside => row!(
                 d("Region", "aside", 0, Ui, "ui_region_aside_", IpeOrder),
@@ -8520,6 +9481,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::RegionHeading => row!(
                 d("Region", "heading", 1, Ui, "ui_region_heading_", IpeOrder),
@@ -8527,6 +9489,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_UI_ATTR_A_REGION),
             ),
             Self::RegionLabel => row!(
                 d("Region", "label", 1, Ui, "ui_region_label_", IpeOrder),
@@ -8534,6 +9497,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_UI_ATTR_A_REGION),
             ),
             Self::RegionAnnounce => row!(
                 d("Region", "announce", 0, Ui, "ui_region_announce_", IpeOrder),
@@ -8541,6 +9505,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::RegionAnnounceUrgently => row!(
                 d(
@@ -8555,6 +9520,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UI_ATTR_A),
             ),
             Self::UiDescribe => row!(
                 d("Ui", "describe", 1, Ui, "ui_describe_", IpeOrder),
@@ -8562,6 +9528,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DESCRIPTION_TO_UI_ATTR_A),
             ),
             Self::UiDescNone => row!(
                 d("Ui", "descNone", 0, Ui, "ui_desc_none_", IpeOrder),
@@ -8569,6 +9536,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DESCRIPTION),
             ),
             Self::UiDescParagraph => row!(
                 d("Ui", "descParagraph", 0, Ui, "ui_desc_paragraph_", IpeOrder),
@@ -8576,6 +9544,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DESCRIPTION),
             ),
             Self::UiDescMain => row!(
                 d("Ui", "descMain", 0, Ui, "ui_desc_main_", IpeOrder),
@@ -8583,6 +9552,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DESCRIPTION),
             ),
             Self::UiDescNavigation => row!(
                 d(
@@ -8597,6 +9567,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DESCRIPTION),
             ),
             Self::UiDescContentInfo => row!(
                 d(
@@ -8611,6 +9582,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DESCRIPTION),
             ),
             Self::UiDescComplementary => row!(
                 d(
@@ -8625,6 +9597,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DESCRIPTION),
             ),
             Self::UiDescLivePolite => row!(
                 d(
@@ -8639,6 +9612,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DESCRIPTION),
             ),
             Self::UiDescLiveAssertive => row!(
                 d(
@@ -8653,6 +9627,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DESCRIPTION),
             ),
             Self::UiDescHeading => row!(
                 d("Ui", "descHeading", 1, Ui, "ui_desc_heading_", IpeOrder),
@@ -8660,6 +9635,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_DESCRIPTION),
             ),
             Self::UiDescLabel => row!(
                 d("Ui", "descLabel", 1, Ui, "ui_desc_label_", IpeOrder),
@@ -8667,6 +9643,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_DESCRIPTION),
             ),
             Self::InputLabelAbove => row!(
                 d("Input", "labelAbove", 2, Ui, "input_label_above_", IpeOrder),
@@ -8674,6 +9651,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INPUT_LABEL),
             ),
             Self::InputLabelBelow => row!(
                 d("Input", "labelBelow", 2, Ui, "input_label_below_", IpeOrder),
@@ -8681,6 +9659,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INPUT_LABEL),
             ),
             Self::InputLabelLeft => row!(
                 d("Input", "labelLeft", 2, Ui, "input_label_left_", IpeOrder),
@@ -8688,6 +9667,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INPUT_LABEL),
             ),
             Self::InputLabelRight => row!(
                 d("Input", "labelRight", 2, Ui, "input_label_right_", IpeOrder),
@@ -8695,6 +9675,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INPUT_LABEL),
             ),
             Self::InputLabelHidden => row!(
                 d(
@@ -8709,6 +9690,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_LABEL_A),
             ),
             Self::InputPlaceholder => row!(
                 d(
@@ -8723,6 +9705,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INPUT_PLACEHOLDER),
             ),
             Self::InputText => row!(
                 d("Input", "text", 2, Ui, "input_text_", IpeOrder),
@@ -8730,6 +9713,7 @@ impl StdlibKernel {
                 None,
                 None,
                 &[AdaptedSlot::Field { arg: 1 }],
+                Schemed(&s::INPUT_TEXT),
             ),
             Self::InputMultiline => row!(
                 d("Input", "multiline", 2, Ui, "input_multiline_", IpeOrder),
@@ -8737,6 +9721,7 @@ impl StdlibKernel {
                 None,
                 None,
                 &[AdaptedSlot::Field { arg: 1 }],
+                Schemed(&s::INPUT_MULTILINE),
             ),
             Self::InputEmail => row!(
                 d("Input", "email", 2, Ui, "input_email_", IpeOrder),
@@ -8744,6 +9729,7 @@ impl StdlibKernel {
                 None,
                 None,
                 &[AdaptedSlot::Field { arg: 1 }],
+                Schemed(&s::INPUT_TEXT),
             ),
             Self::InputUsername => row!(
                 d("Input", "username", 2, Ui, "input_username_", IpeOrder),
@@ -8751,6 +9737,7 @@ impl StdlibKernel {
                 None,
                 None,
                 &[AdaptedSlot::Field { arg: 1 }],
+                Schemed(&s::INPUT_TEXT),
             ),
             Self::InputSearch => row!(
                 d("Input", "search", 2, Ui, "input_search_", IpeOrder),
@@ -8758,6 +9745,7 @@ impl StdlibKernel {
                 None,
                 None,
                 &[AdaptedSlot::Field { arg: 1 }],
+                Schemed(&s::INPUT_TEXT),
             ),
             Self::InputCurrentPassword => row!(
                 d(
@@ -8772,6 +9760,7 @@ impl StdlibKernel {
                 None,
                 None,
                 &[AdaptedSlot::Field { arg: 1 }],
+                Schemed(&s::INPUT_TEXT),
             ),
             Self::InputNewPassword => row!(
                 d(
@@ -8786,6 +9775,7 @@ impl StdlibKernel {
                 None,
                 None,
                 &[AdaptedSlot::Field { arg: 1 }],
+                Schemed(&s::INPUT_TEXT),
             ),
             Self::InputCheckbox => row!(
                 d("Input", "checkbox", 2, Ui, "input_checkbox_", IpeOrder),
@@ -8793,6 +9783,7 @@ impl StdlibKernel {
                 None,
                 None,
                 &[AdaptedSlot::Field { arg: 1 }],
+                Schemed(&s::INPUT_CHECKBOX),
             ),
             Self::InputSlider => row!(
                 d("Input", "slider", 2, Ui, "input_slider_", IpeOrder),
@@ -8800,6 +9791,7 @@ impl StdlibKernel {
                 None,
                 None,
                 &[AdaptedSlot::Field { arg: 1 }],
+                Schemed(&s::INPUT_SLIDER),
             ),
             Self::InputOption => row!(
                 d("Input", "option", 2, Ui, "input_option_", IpeOrder),
@@ -8807,6 +9799,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INPUT_OPTION),
             ),
             Self::InputRadio => row!(
                 d("Input", "radio", 2, Ui, "input_radio_", IpeOrder),
@@ -8814,6 +9807,7 @@ impl StdlibKernel {
                 None,
                 None,
                 &[AdaptedSlot::Field { arg: 1 }],
+                Schemed(&s::INPUT_RADIO),
             ),
             Self::InputRadioRow => row!(
                 d("Input", "radioRow", 2, Ui, "input_radio_row_", IpeOrder),
@@ -8821,6 +9815,7 @@ impl StdlibKernel {
                 None,
                 None,
                 &[AdaptedSlot::Field { arg: 1 }],
+                Schemed(&s::INPUT_RADIO),
             ),
             Self::LazyLazy => row!(
                 d("Lazy", "lazy", 2, Ui, "lazy_lazy_", IpeOrder),
@@ -8828,6 +9823,7 @@ impl StdlibKernel {
                 None,
                 None,
                 &[AdaptedSlot::Arg(0)],
+                Schemed(&s::LAZY_LAZY),
             ),
             Self::LazyLazy2 => row!(
                 d("Lazy", "lazy2", 3, Ui, "lazy_lazy2_", IpeOrder),
@@ -8835,6 +9831,7 @@ impl StdlibKernel {
                 None,
                 None,
                 &[AdaptedSlot::Arg(0)],
+                Schemed(&s::LAZY_LAZY2),
             ),
             Self::LazyLazy3 => row!(
                 d("Lazy", "lazy3", 4, Ui, "lazy_lazy3_", IpeOrder),
@@ -8842,6 +9839,7 @@ impl StdlibKernel {
                 None,
                 None,
                 &[AdaptedSlot::Arg(0)],
+                Schemed(&s::LAZY_LAZY3),
             ),
             Self::LazyLazy4 => row!(
                 d("Lazy", "lazy4", 5, Ui, "lazy_lazy4_", IpeOrder),
@@ -8849,6 +9847,7 @@ impl StdlibKernel {
                 None,
                 None,
                 &[AdaptedSlot::Arg(0)],
+                Schemed(&s::LAZY_LAZY4),
             ),
             Self::LazyLazy5 => row!(
                 d("Lazy", "lazy5", 6, Ui, "lazy_lazy5_", IpeOrder),
@@ -8856,6 +9855,7 @@ impl StdlibKernel {
                 None,
                 None,
                 &[AdaptedSlot::Arg(0)],
+                Schemed(&s::LAZY_LAZY5),
             ),
             Self::KeyedColumn => row!(
                 d("Keyed", "column", 2, Ui, "keyed_column_", IpeOrder),
@@ -8863,6 +9863,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::KEYED_CONTAINER),
             ),
             Self::KeyedRow => row!(
                 d("Keyed", "row", 2, Ui, "keyed_row_", IpeOrder),
@@ -8870,6 +9871,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::KEYED_CONTAINER),
             ),
             Self::DecZero => row!(
                 d("Decimal", "zero", 0, Pure, "decimal_zero", IpeOrder),
@@ -8877,6 +9879,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DECIMAL),
             ),
             Self::DecOne => row!(
                 d("Decimal", "one", 0, Pure, "decimal_one", IpeOrder),
@@ -8884,6 +9887,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DECIMAL),
             ),
             Self::DecOneHundred => row!(
                 d(
@@ -8898,6 +9902,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DECIMAL),
             ),
             Self::DecFromString => row!(
                 d(
@@ -8912,6 +9917,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_RESULT_ERR_DECIMAL),
             ),
             Self::DecFromInt => row!(
                 d("Decimal", "fromInt", 1, Pure, "decimal_from_int", IpeOrder),
@@ -8919,6 +9925,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_DECIMAL),
             ),
             Self::DecFromFloat => row!(
                 d(
@@ -8933,6 +9940,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_DECIMAL),
             ),
             Self::DecFromMinor => row!(
                 d(
@@ -8947,6 +9955,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_INT_TO_DECIMAL),
             ),
             Self::DecToString => row!(
                 d(
@@ -8961,6 +9970,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DECIMAL_TO_STRING),
             ),
             Self::DecToStringFixed => row!(
                 d(
@@ -8975,6 +9985,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_DECIMAL_TO_STRING),
             ),
             Self::DecToFloat => row!(
                 d("Decimal", "toFloat", 1, Pure, "decimal_to_float", IpeOrder),
@@ -8982,6 +9993,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DECIMAL_TO_FLOAT),
             ),
             Self::DecToInt => row!(
                 d("Decimal", "toInt", 1, Pure, "decimal_to_int", IpeOrder),
@@ -8989,6 +10001,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DECIMAL_TO_INT),
             ),
             Self::DecToMinor => row!(
                 d("Decimal", "toMinor", 2, Pure, "decimal_to_minor", IpeOrder),
@@ -8996,6 +10009,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_DECIMAL_TO_INT),
             ),
             Self::DecAdd => row!(
                 d("Decimal", "add", 2, Pure, "decimal_add", IpeOrder),
@@ -9003,6 +10017,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DECIMAL_TO_DECIMAL_TO_DECIMAL),
             ),
             Self::DecSub => row!(
                 d("Decimal", "sub", 2, Pure, "decimal_sub", IpeOrder),
@@ -9010,6 +10025,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DECIMAL_TO_DECIMAL_TO_DECIMAL),
             ),
             Self::DecMul => row!(
                 d("Decimal", "mul", 2, Pure, "decimal_mul", IpeOrder),
@@ -9017,6 +10033,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DECIMAL_TO_DECIMAL_TO_DECIMAL),
             ),
             Self::DecDiv => row!(
                 d("Decimal", "div", 2, Pure, "decimal_div", IpeOrder),
@@ -9024,6 +10041,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DECIMAL_TO_DECIMAL_TO_RESULT_ERR_DECIMAL),
             ),
             Self::DecMod => row!(
                 d("Decimal", "mod", 2, Pure, "decimal_mod", IpeOrder),
@@ -9031,6 +10049,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DECIMAL_TO_DECIMAL_TO_RESULT_ERR_DECIMAL),
             ),
             Self::DecNeg => row!(
                 d("Decimal", "neg", 1, Pure, "decimal_neg", IpeOrder),
@@ -9038,6 +10057,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DECIMAL_TO_DECIMAL),
             ),
             Self::DecAbs => row!(
                 d("Decimal", "abs", 1, Pure, "decimal_abs", IpeOrder),
@@ -9045,6 +10065,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DECIMAL_TO_DECIMAL),
             ),
             Self::DecFloor => row!(
                 d("Decimal", "floor", 1, Pure, "decimal_floor", IpeOrder),
@@ -9052,6 +10073,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DECIMAL_TO_DECIMAL),
             ),
             Self::DecCeil => row!(
                 d("Decimal", "ceil", 1, Pure, "decimal_ceil", IpeOrder),
@@ -9059,6 +10081,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DECIMAL_TO_DECIMAL),
             ),
             Self::DecRound => row!(
                 d("Decimal", "round", 2, Pure, "decimal_round", IpeOrder),
@@ -9066,6 +10089,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_DECIMAL_TO_DECIMAL),
             ),
             Self::DecRoundHalfUp => row!(
                 d(
@@ -9080,6 +10104,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_DECIMAL_TO_DECIMAL),
             ),
             Self::DecTruncate => row!(
                 d("Decimal", "truncate", 2, Pure, "decimal_truncate", IpeOrder),
@@ -9087,6 +10112,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_DECIMAL_TO_DECIMAL),
             ),
             Self::DecCompare => row!(
                 d("Decimal", "compare", 2, Pure, "decimal_compare", IpeOrder),
@@ -9094,6 +10120,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DECIMAL_TO_DECIMAL_TO_INT),
             ),
             Self::DecEq => row!(
                 d("Decimal", "eq", 2, Pure, "decimal_eq", IpeOrder),
@@ -9101,6 +10128,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DECIMAL_TO_DECIMAL_TO_BOOL),
             ),
             Self::DecNeq => row!(
                 d("Decimal", "neq", 2, Pure, "decimal_neq", IpeOrder),
@@ -9108,6 +10136,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DECIMAL_TO_DECIMAL_TO_BOOL),
             ),
             Self::DecLt => row!(
                 d("Decimal", "lt", 2, Pure, "decimal_lt", IpeOrder),
@@ -9115,6 +10144,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DECIMAL_TO_DECIMAL_TO_BOOL),
             ),
             Self::DecLte => row!(
                 d("Decimal", "lte", 2, Pure, "decimal_lte", IpeOrder),
@@ -9122,6 +10152,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DECIMAL_TO_DECIMAL_TO_BOOL),
             ),
             Self::DecGt => row!(
                 d("Decimal", "gt", 2, Pure, "decimal_gt", IpeOrder),
@@ -9129,6 +10160,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DECIMAL_TO_DECIMAL_TO_BOOL),
             ),
             Self::DecGte => row!(
                 d("Decimal", "gte", 2, Pure, "decimal_gte", IpeOrder),
@@ -9136,6 +10168,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DECIMAL_TO_DECIMAL_TO_BOOL),
             ),
             Self::DecMin => row!(
                 d("Decimal", "min", 2, Pure, "decimal_min", IpeOrder),
@@ -9143,6 +10176,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DECIMAL_TO_DECIMAL_TO_DECIMAL),
             ),
             Self::DecMax => row!(
                 d("Decimal", "max", 2, Pure, "decimal_max", IpeOrder),
@@ -9150,6 +10184,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DECIMAL_TO_DECIMAL_TO_DECIMAL),
             ),
             Self::DecIsZero => row!(
                 d("Decimal", "isZero", 1, Pure, "decimal_is_zero", IpeOrder),
@@ -9157,6 +10192,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DECIMAL_TO_BOOL),
             ),
             Self::DecIsPositive => row!(
                 d(
@@ -9171,6 +10207,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DECIMAL_TO_BOOL),
             ),
             Self::DecIsNegative => row!(
                 d(
@@ -9185,6 +10222,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DECIMAL_TO_BOOL),
             ),
             Self::DecPercentOf => row!(
                 d(
@@ -9199,6 +10237,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DECIMAL_TO_DECIMAL_TO_DECIMAL),
             ),
             Self::DecAddPercent => row!(
                 d(
@@ -9213,6 +10252,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DECIMAL_TO_DECIMAL_TO_DECIMAL),
             ),
             Self::DecSubPercent => row!(
                 d(
@@ -9227,6 +10267,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DECIMAL_TO_DECIMAL_TO_DECIMAL),
             ),
             Self::DecFormatWith => row!(
                 d(
@@ -9241,6 +10282,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING_TO_INT_TO_DECIMAL_TO_STRING),
             ),
             Self::MoneyMinorUnits => row!(
                 d(
@@ -9255,6 +10297,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_INT),
             ),
             Self::MoneySymbol => row!(
                 d("Money", "symbol", 1, Pure, "money_symbol", IpeOrder),
@@ -9262,6 +10305,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING),
             ),
             Self::MoneyCurrencyName => row!(
                 d(
@@ -9276,6 +10320,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING),
             ),
             Self::MoneyIsKnownCurrency => row!(
                 d(
@@ -9290,6 +10335,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_BOOL),
             ),
             Self::MoneyFormat => row!(
                 d("Money", "format", 2, Pure, "money_format", IpeOrder),
@@ -9297,6 +10343,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_DECIMAL_TO_STRING),
             ),
             Self::MoneyFormatWithCode => row!(
                 d(
@@ -9311,6 +10358,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_DECIMAL_TO_STRING),
             ),
             Self::MoneyAllocate => row!(
                 d("Money", "allocate", 3, Pure, "money_allocate", IpeOrder),
@@ -9318,6 +10366,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::MONEY_ALLOCATE),
             ),
             Self::MoneySetRate => row!(
                 d("Money", "setRate", 3, Pure, "money_set_rate", IpeOrder),
@@ -9325,6 +10374,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::MONEY_SET_RATE),
             ),
             Self::MoneyGetRate => row!(
                 d("Money", "getRate", 2, Pure, "money_get_rate", IpeOrder),
@@ -9332,6 +10382,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::MONEY_GET_RATE),
             ),
             Self::MoneyHasRate => row!(
                 d("Money", "hasRate", 2, Pure, "money_has_rate", IpeOrder),
@@ -9339,6 +10390,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING_TO_BOOL),
             ),
             Self::MoneyClearRates => row!(
                 d(
@@ -9353,6 +10405,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::UNIT_TO_RESULT_ERR_UNIT),
             ),
             Self::SqlColumn => row!(
                 d("Sql", "column", 1, Db, "sql_column", IpeOrder),
@@ -9360,6 +10413,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_SQLFRAGMENT),
             ),
             Self::SqlUnsafeFragment => row!(
                 d(
@@ -9374,6 +10428,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_SQLFRAGMENT),
             ),
             Self::SqlParam => row!(
                 d("Sql", "param", 1, Db, "sql_param", IpeOrder),
@@ -9381,6 +10436,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SQLVALUE_TO_SQLFRAGMENT),
             ),
             Self::SqlInt => row!(
                 d("Sql", "int", 1, Db, "sql_param", IpeOrder),
@@ -9388,6 +10444,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_SQLFRAGMENT),
             ),
             Self::SqlString => row!(
                 d("Sql", "string", 1, Db, "sql_param", IpeOrder),
@@ -9395,6 +10452,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_SQLFRAGMENT),
             ),
             Self::SqlFloat => row!(
                 d("Sql", "float", 1, Db, "sql_param", IpeOrder),
@@ -9402,6 +10460,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::FLOAT_TO_SQLFRAGMENT),
             ),
             Self::SqlBool => row!(
                 d("Sql", "bool", 1, Db, "sql_param", IpeOrder),
@@ -9409,6 +10468,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::BOOL_TO_SQLFRAGMENT),
             ),
             Self::SqlEq => row!(
                 d("Sql", "eq", 2, Db, "sql_eq", IpeOrder),
@@ -9416,6 +10476,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SQLFRAGMENT_BINOP),
             ),
             Self::SqlNe => row!(
                 d("Sql", "ne", 2, Db, "sql_ne", IpeOrder),
@@ -9423,6 +10484,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SQLFRAGMENT_BINOP),
             ),
             Self::SqlGt => row!(
                 d("Sql", "gt", 2, Db, "sql_gt", IpeOrder),
@@ -9430,6 +10492,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SQLFRAGMENT_BINOP),
             ),
             Self::SqlLt => row!(
                 d("Sql", "lt", 2, Db, "sql_lt", IpeOrder),
@@ -9437,6 +10500,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SQLFRAGMENT_BINOP),
             ),
             Self::SqlGte => row!(
                 d("Sql", "gte", 2, Db, "sql_gte", IpeOrder),
@@ -9444,6 +10508,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SQLFRAGMENT_BINOP),
             ),
             Self::SqlLte => row!(
                 d("Sql", "lte", 2, Db, "sql_lte", IpeOrder),
@@ -9451,6 +10516,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SQLFRAGMENT_BINOP),
             ),
             Self::SqlAnd => row!(
                 d("Sql", "and", 2, Db, "sql_and", IpeOrder),
@@ -9458,6 +10524,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SQLFRAGMENT_BINOP),
             ),
             Self::SqlOr => row!(
                 d("Sql", "or", 2, Db, "sql_or", IpeOrder),
@@ -9465,6 +10532,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SQLFRAGMENT_BINOP),
             ),
             Self::SqlNot => row!(
                 d("Sql", "not", 1, Db, "sql_not", IpeOrder),
@@ -9472,6 +10540,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SQLFRAGMENT_TO_SQLFRAGMENT),
             ),
             Self::SqlIsNull => row!(
                 d("Sql", "isNull", 1, Db, "sql_is_null", IpeOrder),
@@ -9479,6 +10548,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SQLFRAGMENT_TO_SQLFRAGMENT),
             ),
             Self::SqlIsNotNull => row!(
                 d("Sql", "isNotNull", 1, Db, "sql_is_not_null", IpeOrder),
@@ -9486,6 +10556,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SQLFRAGMENT_TO_SQLFRAGMENT),
             ),
             Self::SqlInList => row!(
                 d("Sql", "inList", 2, Db, "sql_in_list", IpeOrder),
@@ -9493,6 +10564,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SQL_IN_LIST),
             ),
             Self::SqlLike => row!(
                 d("Sql", "like", 2, Db, "sql_like", IpeOrder),
@@ -9500,6 +10572,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SQL_LIKE),
             ),
             Self::SqlStartsWith => row!(
                 d("Sql", "startsWith", 2, Db, "sql_starts_with", IpeOrder),
@@ -9507,6 +10580,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SQL_LIKE),
             ),
             Self::SqlExists => row!(
                 d("Sql", "exists", 2, Db, "sql_exists", IpeOrder),
@@ -9514,6 +10588,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SQL_EXISTS),
             ),
             Self::SqlMaskedColumn => row!(
                 d("Sql", "maskedColumn", 2, Db, "sql_masked_column", IpeOrder),
@@ -9521,6 +10596,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SQL_MASKED_COLUMN),
             ),
             Self::DbFindWhere => row!(
                 d("Db", "findWhere", 3, Db, "db_find_where", IpeOrder),
@@ -9528,6 +10604,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_FIND_WHERE),
             ),
             Self::DbFindWhereMasked => row!(
                 d(
@@ -9542,6 +10619,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_FIND_WHERE_MASKED),
             ),
             Self::DbFindJoin => row!(
                 d("Db", "findJoin", 8, Db, "db_find_join", IpeOrder),
@@ -9549,6 +10627,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_FIND_JOIN),
             ),
             Self::DbFindProjection => row!(
                 d(
@@ -9563,6 +10642,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_FIND_PROJECTION),
             ),
             Self::DbFindJoinOrdered => row!(
                 d(
@@ -9577,6 +10657,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_FIND_JOIN_ORDERED),
             ),
             Self::DbFindProjectionOrdered => row!(
                 d(
@@ -9591,6 +10672,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_FIND_PROJECTION_ORDERED),
             ),
             Self::DbDeleteWhere => row!(
                 d("Db", "deleteWhere", 3, Db, "db_delete_where", IpeOrder),
@@ -9598,6 +10680,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_DELETE_WHERE),
             ),
             Self::DbUpdateWhere => row!(
                 d("Db", "updateWhere", 4, Db, "db_update_where", IpeOrder),
@@ -9605,6 +10688,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_UPDATE_WHERE),
             ),
             Self::DbUpsertFields => row!(
                 d("Db", "upsertFields", 4, Db, "db_upsert_fields", IpeOrder),
@@ -9612,6 +10696,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_UPSERT_FIELDS),
             ),
             Self::DbInsertFieldsChecked => row!(
                 d(
@@ -9626,6 +10711,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_UPDATE_WHERE),
             ),
             Self::DbUpdateWhereChecked => row!(
                 d(
@@ -9640,6 +10726,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DB_UPDATE_WHERE_CHECKED),
             ),
             Self::SecretFromString => row!(
                 d(
@@ -9654,6 +10741,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_SECRET),
             ),
             Self::SecretReveal => row!(
                 d("Secret", "reveal", 1, Pure, "secret_reveal", IpeOrder),
@@ -9661,6 +10749,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SECRET_TO_STRING),
             ),
             Self::SecretUse => row!(
                 d("Secret", "use", 2, Pure, "secret_use", IpeOrder),
@@ -9668,6 +10757,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SECRET_USE),
             ),
             Self::SecretRedacted => row!(
                 d("Secret", "redacted", 1, Pure, "secret_redacted", IpeOrder),
@@ -9675,6 +10765,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::SECRET_TO_STRING),
             ),
             Self::RegexCompile => row!(
                 d("Regex", "compile", 1, Pure, "regex_compile", IpeOrder),
@@ -9682,6 +10773,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_RESULT_ERR_REGEX),
             ),
             Self::RegexMatch => row!(
                 d("Regex", "match", 2, Pure, "regex_match", IpeOrder),
@@ -9689,6 +10781,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::REGEX_TO_STRING_TO_BOOL),
             ),
             Self::RegexFind => row!(
                 d("Regex", "find", 2, Pure, "regex_find", IpeOrder),
@@ -9696,6 +10789,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::REGEX_TO_STRING_TO_MAYBE_STRING),
             ),
             Self::RegexFindAll => row!(
                 d("Regex", "findAll", 2, Pure, "regex_find_all", IpeOrder),
@@ -9703,6 +10797,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::REGEX_TO_STRING_TO_LIST_STRING),
             ),
             Self::RegexReplace => row!(
                 d("Regex", "replace", 3, Pure, "regex_replace", IpeOrder),
@@ -9710,6 +10805,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::REGEX_TO_STRING_TO_STRING_TO_STRING),
             ),
             Self::RegexSplit => row!(
                 d("Regex", "split", 2, Pure, "regex_split", IpeOrder),
@@ -9717,6 +10813,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::REGEX_TO_STRING_TO_LIST_STRING),
             ),
             Self::PathFromString => row!(
                 d("Path", "fromString", 1, Pure, "path_from_string", IpeOrder),
@@ -9724,6 +10821,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_RESULT_ERR_PATH),
             ),
             Self::PathToString => row!(
                 d("Path", "toString", 1, Pure, "path_to_string", IpeOrder),
@@ -9731,6 +10829,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PATH_TO_STRING),
             ),
             Self::PathBase => row!(
                 d("Path", "base", 1, Pure, "path_base", IpeOrder),
@@ -9738,6 +10837,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PATH_TO_STRING),
             ),
             Self::PathDir => row!(
                 d("Path", "dir", 1, Pure, "path_dir", IpeOrder),
@@ -9745,6 +10845,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PATH_TO_STRING),
             ),
             Self::PathExt => row!(
                 d("Path", "ext", 1, Pure, "path_ext", IpeOrder),
@@ -9752,6 +10853,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PATH_TO_STRING),
             ),
             Self::PathIsAbsolute => row!(
                 d("Path", "isAbsolute", 1, Pure, "path_is_absolute", IpeOrder),
@@ -9759,6 +10861,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PATH_TO_BOOL),
             ),
             Self::PathUnder => row!(
                 d("Path", "under", 2, Pure, "path_under", IpeOrder),
@@ -9766,6 +10869,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PATH_TO_PATH_TO_RESULT_ERR_PATH),
             ),
             Self::PathAbsolute => row!(
                 d("Path", "absolute", 1, Pure, "path_absolute", IpeOrder),
@@ -9773,6 +10877,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::PATH_TO_TASK_PATH),
             ),
             Self::TraceSpan => row!(
                 d("Trace", "span", 2, Pure, "trace_span", IpeOrder),
@@ -9780,6 +10885,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_TASK_A_TO_TASK_A),
             ),
             Self::TraceEvent => row!(
                 d("Trace", "event", 1, Pure, "trace_event", IpeOrder),
@@ -9787,6 +10893,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_TASK_UNIT),
             ),
             Self::TraceAttr => row!(
                 d("Trace", "attr", 2, Pure, "trace_attr", IpeOrder),
@@ -9794,6 +10901,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_STRING_TO_TASK_UNIT_TRACE),
             ),
             Self::CompressionGzip => row!(
                 d("Compression", "gzip", 1, Pure, "compression_gzip", IpeOrder),
@@ -9801,6 +10909,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::BYTES_TO_TASK_BYTES),
             ),
             Self::CompressionGunzip => row!(
                 d(
@@ -9815,6 +10924,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::BYTES_TO_TASK_BYTES),
             ),
             Self::CompressionZstdCompress => row!(
                 d(
@@ -9829,6 +10939,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::BYTES_TO_TASK_BYTES),
             ),
             Self::CompressionZstdDecompress => row!(
                 d(
@@ -9843,6 +10954,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::BYTES_TO_TASK_BYTES),
             ),
             Self::CsvParse => row!(
                 d("Csv", "parse", 1, Pure, "csv_parse", IpeOrder),
@@ -9850,6 +10962,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CSV_PARSE),
             ),
             Self::CsvParseWithDelimiter => row!(
                 d(
@@ -9864,6 +10977,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CSV_PARSE_WITH_DELIMITER),
             ),
             Self::CsvEncode => row!(
                 d("Csv", "encode", 1, Pure, "csv_encode", IpeOrder),
@@ -9871,6 +10985,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CSV_ENCODE),
             ),
             Self::CsvEncodeWithDelimiter => row!(
                 d(
@@ -9885,6 +11000,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CSV_ENCODE_WITH_DELIMITER),
             ),
             Self::CsvParseStreamFromFile => row!(
                 d(
@@ -9899,6 +11015,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CSV_PARSE_STREAM_FROM_FILE),
             ),
             Self::CacheNewRaw => row!(
                 d("Cache", "newRaw", 1, Pure, "cache_new_raw", IpeOrder),
@@ -9906,6 +11023,7 @@ impl StdlibKernel {
                 None,
                 Some(RuntimeModule::Cache),
                 NO_SLOTS,
+                Schemed(&s::CACHE_NEW_RAW),
             ),
             Self::CacheGet => row!(
                 d("Cache", "get", 2, Pure, "cache_get", IpeOrder),
@@ -9913,6 +11031,7 @@ impl StdlibKernel {
                 None,
                 Some(RuntimeModule::Cache),
                 NO_SLOTS,
+                Schemed(&s::CACHE_GET),
             ),
             Self::CachePut => row!(
                 d("Cache", "put", 3, Pure, "cache_put", IpeOrder),
@@ -9920,6 +11039,7 @@ impl StdlibKernel {
                 None,
                 Some(RuntimeModule::Cache),
                 NO_SLOTS,
+                Schemed(&s::CACHE_PUT),
             ),
             Self::CacheRemove => row!(
                 d("Cache", "remove", 2, Pure, "cache_remove", IpeOrder),
@@ -9927,6 +11047,7 @@ impl StdlibKernel {
                 None,
                 Some(RuntimeModule::Cache),
                 NO_SLOTS,
+                Schemed(&s::CACHE_REMOVE),
             ),
             Self::CacheClear => row!(
                 d("Cache", "clear", 1, Pure, "cache_clear", IpeOrder),
@@ -9934,6 +11055,7 @@ impl StdlibKernel {
                 None,
                 Some(RuntimeModule::Cache),
                 NO_SLOTS,
+                Schemed(&s::CACHE_CLEAR),
             ),
             Self::CacheSize => row!(
                 d("Cache", "size", 1, Pure, "cache_size", IpeOrder),
@@ -9941,6 +11063,7 @@ impl StdlibKernel {
                 None,
                 Some(RuntimeModule::Cache),
                 NO_SLOTS,
+                Schemed(&s::CACHE_SIZE),
             ),
             Self::CacheStats => row!(
                 d("Cache", "stats", 1, Pure, "cache_stats", IpeOrder),
@@ -9948,6 +11071,7 @@ impl StdlibKernel {
                 None,
                 Some(RuntimeModule::Cache),
                 NO_SLOTS,
+                Schemed(&s::CACHE_STATS_KERNEL),
             ),
             Self::CacheDestroyRaw => row!(
                 d("Cache", "destroy", 1, Pure, "cache_destroy", IpeOrder),
@@ -9955,6 +11079,7 @@ impl StdlibKernel {
                 None,
                 Some(RuntimeModule::Cache),
                 NO_SLOTS,
+                Schemed(&s::CACHE_CLEAR),
             ),
             Self::ConfigString => row!(
                 d("Config", "string", 0, Pure, "json_decode_string", IpeOrder),
@@ -9962,6 +11087,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_STRING),
             ),
             Self::ConfigInt => row!(
                 d("Config", "int", 0, Pure, "json_decode_int", IpeOrder),
@@ -9969,6 +11095,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_INT),
             ),
             Self::ConfigFloat => row!(
                 d("Config", "float", 0, Pure, "json_decode_float", IpeOrder),
@@ -9976,6 +11103,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_FLOAT),
             ),
             Self::ConfigBool => row!(
                 d("Config", "bool", 0, Pure, "json_decode_bool", IpeOrder),
@@ -9983,6 +11111,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_BOOL),
             ),
             Self::ConfigNullable => row!(
                 d("Config", "nullable", 1, Pure, "config_nullable", IpeOrder),
@@ -9990,6 +11119,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_NULLABLE),
             ),
             Self::ConfigField => row!(
                 d("Config", "field", 2, Pure, "decode_field", IpeOrder),
@@ -9997,6 +11127,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_DEC_A_TO_DEC_A),
             ),
             Self::ConfigAt => row!(
                 d("Config", "at", 2, Pure, "decode_at", IpeOrder),
@@ -10004,6 +11135,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LIST_STRING_TO_DEC_A_TO_DEC_A),
             ),
             Self::ConfigList => row!(
                 d("Config", "list", 1, Pure, "decode_list", IpeOrder),
@@ -10011,6 +11143,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_LIST),
             ),
             Self::ConfigSucceed => row!(
                 d("Config", "succeed", 1, Pure, "decode_succeed", IpeOrder),
@@ -10018,6 +11151,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::A_TO_DEC_A),
             ),
             Self::ConfigFail => row!(
                 d("Config", "fail", 1, Pure, "decode_fail", IpeOrder),
@@ -10025,6 +11159,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_DEC_A),
             ),
             Self::ConfigMap => row!(
                 d("Config", "map", 2, Pure, "decode_map", IpeOrder),
@@ -10032,6 +11167,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_MAP),
             ),
             Self::ConfigAndThen => row!(
                 d(
@@ -10046,6 +11182,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_AND_THEN),
             ),
             Self::ConfigMap2 => row!(
                 d("Config", "map2", 3, Pure, "decode_map2", IpeOrder),
@@ -10053,6 +11190,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_MAP2),
             ),
             Self::ConfigMap3 => row!(
                 d("Config", "map3", 4, Pure, "decode_map3", IpeOrder),
@@ -10060,6 +11198,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_MAP3),
             ),
             Self::ConfigMap4 => row!(
                 d("Config", "map4", 5, Pure, "decode_map4", IpeOrder),
@@ -10067,6 +11206,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_MAP4),
             ),
             Self::ConfigMap5 => row!(
                 d("Config", "map5", 6, Pure, "decode_map5", IpeOrder),
@@ -10074,6 +11214,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_MAP5),
             ),
             Self::ConfigMap6 => row!(
                 d("Config", "map6", 7, Pure, "decode_map6", IpeOrder),
@@ -10081,6 +11222,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_MAP6),
             ),
             Self::ConfigMap7 => row!(
                 d("Config", "map7", 8, Pure, "decode_map7", IpeOrder),
@@ -10088,6 +11230,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_MAP7),
             ),
             Self::ConfigMap8 => row!(
                 d("Config", "map8", 9, Pure, "decode_map8", IpeOrder),
@@ -10095,6 +11238,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_MAP8),
             ),
             Self::ConfigOneOf => row!(
                 d("Config", "oneOf", 1, Pure, "decode_one_of", IpeOrder),
@@ -10102,6 +11246,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_ONE_OF),
             ),
             Self::ConfigIndex => row!(
                 d("Config", "index", 2, Pure, "decode_index", IpeOrder),
@@ -10109,6 +11254,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::INT_TO_DEC_A_TO_DEC_A),
             ),
             Self::ConfigKeyValuePairs => row!(
                 d(
@@ -10123,6 +11269,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CONFIG_KVP),
             ),
             Self::ConfigMaybe => row!(
                 d("Config", "maybe", 1, Pure, "config_maybe", IpeOrder),
@@ -10130,6 +11277,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::DEC_NULLABLE),
             ),
             Self::ConfigDict => row!(
                 d("Config", "dict", 1, Pure, "config_dict", IpeOrder),
@@ -10137,6 +11285,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CONFIG_DICT),
             ),
             Self::ConfigDecodeToml => row!(
                 d(
@@ -10151,6 +11300,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CONFIG_DECODE),
             ),
             Self::ConfigDecodeYaml => row!(
                 d(
@@ -10165,6 +11315,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CONFIG_DECODE),
             ),
             Self::ConfigDecodeJson => row!(
                 d(
@@ -10179,6 +11330,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CONFIG_DECODE),
             ),
             Self::ConfigLoadFromFile => row!(
                 d(
@@ -10193,6 +11345,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CONFIG_LOAD),
             ),
             Self::EmailSend => row!(
                 d("Email", "send", 2, Pure, "email_send", IpeOrder),
@@ -10200,6 +11353,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::EMAIL_SEND),
             ),
             Self::CryptoKeyFromString => row!(
                 d(
@@ -10214,6 +11368,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_MAYBE_CRYPTO_KEY),
             ),
             Self::CryptoKeyFromBytes => row!(
                 d(
@@ -10228,6 +11383,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::BYTES_TO_MAYBE_CRYPTO_KEY),
             ),
             Self::CryptoMacToHex => row!(
                 d("Mac", "toHex", 1, Pure, "crypto_mac_to_hex", IpeOrder),
@@ -10235,6 +11391,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CRYPTO_MAC_TO_STRING),
             ),
             Self::CryptoDigestToBytes => row!(
                 d(
@@ -10249,6 +11406,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CRYPTO_DIGEST_TO_BYTES),
             ),
             Self::CryptoDigestToHex => row!(
                 d(
@@ -10263,6 +11421,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CRYPTO_DIGEST_TO_STRING),
             ),
             Self::CryptoMacFromHex => row!(
                 d("Mac", "fromHex", 1, Pure, "crypto_mac_from_hex", IpeOrder),
@@ -10270,6 +11429,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_MAYBE_CRYPTO_MAC),
             ),
             Self::CryptoHmacSha256WithKey => row!(
                 d(
@@ -10284,6 +11444,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CRYPTO_KEY_TO_BYTES_TO_CRYPTO_MAC),
             ),
             Self::CryptoHmacSha512WithKey => row!(
                 d(
@@ -10298,6 +11459,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CRYPTO_KEY_TO_BYTES_TO_CRYPTO_MAC),
             ),
             Self::CryptoVerifyHmacSha256 => row!(
                 d(
@@ -10312,6 +11474,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::CRYPTO_KEY_TO_BYTES_TO_CRYPTO_MAC_TO_BOOL),
             ),
             Self::EmailAddressParse => row!(
                 d(
@@ -10326,6 +11489,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_MAYBE_EMAIL_ADDRESS),
             ),
             Self::EmailAddressToString => row!(
                 d(
@@ -10340,6 +11504,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::EMAIL_ADDRESS_TO_STRING),
             ),
             Self::UrlFromString => row!(
                 d("Url", "fromString", 1, Pure, "url_from_string", IpeOrder),
@@ -10347,6 +11512,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_RESULT_ERR_URL),
             ),
             Self::UrlToString => row!(
                 d("Url", "toString", 1, Pure, "url_to_string", IpeOrder),
@@ -10354,6 +11520,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::URL_TO_STRING),
             ),
             Self::UrlScheme => row!(
                 d("Url", "scheme", 1, Pure, "url_scheme", IpeOrder),
@@ -10361,6 +11528,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::URL_TO_STRING),
             ),
             Self::UrlHost => row!(
                 d("Url", "host", 1, Pure, "url_host", IpeOrder),
@@ -10368,6 +11536,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::URL_TO_MAYBE_STRING),
             ),
             Self::UrlPort => row!(
                 d("Url", "port", 1, Pure, "url_port", IpeOrder),
@@ -10375,6 +11544,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::URL_TO_MAYBE_INT),
             ),
             Self::UrlPath => row!(
                 d("Url", "path", 1, Pure, "url_path", IpeOrder),
@@ -10382,6 +11552,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::URL_TO_STRING),
             ),
             Self::UrlQuery => row!(
                 d("Url", "query", 1, Pure, "url_query", IpeOrder),
@@ -10389,6 +11560,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::URL_TO_MAYBE_STRING),
             ),
             Self::UrlFragment => row!(
                 d("Url", "fragment", 1, Pure, "url_fragment", IpeOrder),
@@ -10396,6 +11568,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::URL_TO_MAYBE_STRING),
             ),
             Self::UrlSchemeShown => row!(
                 d("Url", "schemeShown", 1, Pure, "url_scheme_shown", IpeOrder),
@@ -10403,6 +11576,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::URL_TO_STRING),
             ),
             Self::UrlBuildQuery => row!(
                 d("Url", "buildQuery", 1, Pure, "url_build_query", IpeOrder),
@@ -10410,6 +11584,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::URL_BUILD_QUERY),
             ),
             Self::UrlRelativeParse => row!(
                 d("Url", "relative", 1, Pure, "url_relative", IpeOrder),
@@ -10417,6 +11592,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_RESULT_ERR_RELATIVE),
             ),
             Self::UrlRelativePath => row!(
                 d(
@@ -10431,6 +11607,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::RELATIVE_TO_STRING),
             ),
             Self::UrlRelativeQuery => row!(
                 d(
@@ -10445,6 +11622,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::RELATIVE_TO_MAYBE_STRING),
             ),
             Self::UrlRelativeFragment => row!(
                 d(
@@ -10459,6 +11637,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::RELATIVE_TO_MAYBE_STRING),
             ),
             Self::UrlRelativeToString => row!(
                 d(
@@ -10473,6 +11652,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::RELATIVE_TO_STRING),
             ),
             Self::LocaleFromTag => row!(
                 d("Locale", "fromTag", 1, Pure, "locale_from_tag", IpeOrder),
@@ -10480,6 +11660,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::STRING_TO_MAYBE_LOCALE),
             ),
             Self::LocaleToTag => row!(
                 d("Locale", "toTag", 1, Pure, "locale_to_tag", IpeOrder),
@@ -10487,6 +11668,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LOCALE_TO_STRING),
             ),
             Self::StringToUpperIn => row!(
                 d(
@@ -10501,6 +11683,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LOCALE_TO_STRING_TO_STRING),
             ),
             Self::StringToLowerIn => row!(
                 d(
@@ -10515,6 +11698,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::LOCALE_TO_STRING_TO_STRING),
             ),
             Self::RemoteAuth => row!(
                 d("Remote", "auth", 1, Pure, "remote_auth", IpeOrder),
@@ -10522,6 +11706,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Unbacked,
             ),
             Self::RemotePublic => row!(
                 d("Remote", "public", 1, Pure, "remote_public", IpeOrder),
@@ -10529,6 +11714,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Unbacked,
             ),
             Self::RemoteAuthed => row!(
                 d("Remote", "authed", 2, Pure, "remote_authed", IpeOrder),
@@ -10536,6 +11722,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Unbacked,
             ),
             Self::RemoteSignIn => row!(
                 d("Remote", "signIn", 2, Pure, "remote_sign_in", IpeOrder),
@@ -10543,6 +11730,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Unbacked,
             ),
             Self::RemoteSignOut => row!(
                 d("Remote", "signOut", 1, Pure, "remote_sign_out", IpeOrder),
@@ -10550,6 +11738,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Unbacked,
             ),
             Self::RemoteCall => row!(
                 d("Remote", "call", 2, Pure, "remote_call", IpeOrder),
@@ -10557,6 +11746,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Unbacked,
             ),
             Self::TaskRun => row!(
                 d("Task", "run", 1, Pure, "task_run", IpeOrder),
@@ -10564,6 +11754,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TASK_A_TO_RESULT_ERR_A),
             ),
             Self::TaskPerform => row!(
                 d("Task", "perform", 1, Pure, "task_run", IpeOrder),
@@ -10571,6 +11762,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
+                Schemed(&s::TASK_A_TO_RESULT_ERR_A),
             ),
         }
     }
