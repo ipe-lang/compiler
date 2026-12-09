@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use ipe_diagnostics::ALL_CODES;
+use ipe_diagnostics::{ALL_CODES, RETIRED_CODES};
 
 /// Wire-shaped strings the production source prints that are deliberately not
 /// registered codes: the shape placeholder docs use to describe a code, and the
@@ -27,6 +27,10 @@ const SHIPPED_TEXT: &[(&str, &[&str])] = &[
     ("ipe-cli/templates", &[".in", ".ipe"]),
     ("stdlib", &[".ipe"]),
 ];
+
+/// The one file that may spell a retired code: `code.rs`, whose
+/// `RETIRED_CODES` declaration names each code no live row may take again.
+const RETIRED_HOME: &str = "compiler/diagnostics/src/code.rs";
 
 /// Length of a wire string: `IPE-` plus a family letter plus four digits.
 const WIRE_LEN: usize = 9;
@@ -66,6 +70,20 @@ fn unregistered(text: &str) -> Vec<&str> {
         .into_iter()
         .filter(|wire| !NOT_CODES.contains(wire))
         .filter(|wire| ALL_CODES.iter().all(|code| code.as_str() != *wire))
+        .collect()
+}
+
+/// The wire strings `path` prints that name no registered code: every
+/// [`unregistered`] string, except a retired code in [`RETIRED_HOME`]'s
+/// declaration. A retired code anywhere else is printed for a diagnostic that
+/// no longer exists.
+fn offenders_in<'t>(root: &Path, path: &Path, text: &'t str) -> Vec<&'t str> {
+    let retired_home = path
+        .strip_prefix(root)
+        .is_ok_and(|rel| rel == Path::new(RETIRED_HOME));
+    unregistered(text)
+        .into_iter()
+        .filter(|wire| !(retired_home && RETIRED_CODES.contains(wire)))
         .collect()
 }
 
@@ -250,7 +268,7 @@ fn every_printed_code_is_registered() -> Result<(), Box<dyn std::error::Error>> 
 
     let mut offenders = Vec::new();
     for (path, text) in &texts {
-        for wire in unregistered(text) {
+        for wire in offenders_in(&root, path, text) {
             offenders.push(format!("{}: {wire}", path.display()));
         }
     }
@@ -266,6 +284,25 @@ fn every_printed_code_is_registered() -> Result<(), Box<dyn std::error::Error>> 
 fn an_unregistered_wire_string_is_detected() {
     assert_eq!(unregistered("error[IPE-S9998]: made up"), ["IPE-S9998"]);
     assert_eq!(unregistered("see IPE-P0022 and IPE-Q0001"), ["IPE-Q0001"]);
+}
+
+/// A retired code is admitted only in its `RETIRED_CODES` declaration; printed
+/// from any other file it is still an unregistered code.
+#[test]
+fn a_retired_code_is_admitted_only_where_it_is_retired() {
+    let root = Path::new("/src");
+    let home = root.join(RETIRED_HOME);
+    let other = root.join("compiler/lower/src/lower.rs");
+    for wire in RETIRED_CODES {
+        let text = format!("const RETIRED: &[&str] = &[\"{wire}\"];");
+        assert!(offenders_in(root, &home, &text).is_empty(), "{wire}");
+        assert_eq!(offenders_in(root, &other, &text), [*wire]);
+    }
+    assert_eq!(
+        offenders_in(root, &home, "\"IPE-S9998\""),
+        ["IPE-S9998"],
+        "the home file admits retired codes only"
+    );
 }
 
 #[test]
