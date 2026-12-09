@@ -458,37 +458,25 @@ impl RuntimeFeature {
     /// row against both manifests in both directions.
     pub const fn vendored_projection(self) -> &'static [&'static str] {
         match self {
-            Self::Async | Self::Url | Self::CacheKernel | Self::Uuid | Self::Random => &[],
+            Self::Async
+            | Self::Url
+            | Self::CacheKernel
+            | Self::Uuid
+            | Self::Random
+            | Self::TimeCore
+            | Self::Decimal
+            | Self::CharCategory => &[],
             Self::Compression => &["compression"],
             Self::Regex => &["regex"],
             Self::Json => &["json", "serde"],
-            Self::DbSqlite => &[
-                "db",
-                "db-sqlite",
-                "decimal",
-                "encoding",
-                "json",
-                "secret",
-                "serde",
-                "time-core",
-            ],
-            Self::DbPostgres => &[
-                "db",
-                "db-postgres",
-                "decimal",
-                "encoding",
-                "json",
-                "secret",
-                "serde",
-                "time-core",
-            ],
+            Self::DbSqlite => &["db", "db-sqlite", "encoding", "json", "secret", "serde"],
+            Self::DbPostgres => &["db", "db-postgres", "encoding", "json", "secret", "serde"],
             Self::Server => &["encoding", "server"],
             Self::Web => &[
                 "encoding",
                 "json",
                 "serde",
                 "server",
-                "time-core",
                 "web",
                 "web-core",
                 "widget-assets",
@@ -517,23 +505,17 @@ impl RuntimeFeature {
             Self::Config => &["config", "json", "serde"],
             Self::CsvKernel => &["csv"],
             Self::Encoding | Self::CryptoCore => &["encoding"],
-            Self::Log => &["log", "time-core"],
-            Self::TimeCore => &["time-core"],
-            Self::Decimal => &["decimal"],
-            Self::CharCategory => &["char-category"],
+            Self::Log => &["log"],
             Self::Secret => &["encoding", "secret"],
             Self::Crypto => &["crypto", "encoding"],
             Self::Jwt => &["crypto", "encoding", "json", "jwt", "secret", "serde"],
             Self::WasmClient => &[
-                "char-category",
-                "decimal",
                 "encoding",
                 "json",
                 "log",
                 "regex",
                 "secret",
                 "serde",
-                "time-core",
                 "wasm-client",
                 "web-core",
             ],
@@ -543,13 +525,11 @@ impl RuntimeFeature {
             Self::DbOperator => &[
                 "db",
                 "db-operator",
-                "decimal",
                 "encoding",
                 "json",
                 "secret",
                 "serde",
                 "server",
-                "time-core",
             ],
         }
     }
