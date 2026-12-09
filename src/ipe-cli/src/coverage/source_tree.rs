@@ -22,6 +22,12 @@ pub enum TreeRefusal {
         file: PathBuf,
         error: std::io::Error,
     },
+    /// A listed Rust file does not lex, so its code cannot be told from its
+    /// comments.
+    Lex {
+        file: PathBuf,
+        error: panic_scan::ScanError,
+    },
 }
 
 impl fmt::Display for TreeRefusal {
@@ -30,6 +36,9 @@ impl fmt::Display for TreeRefusal {
             Self::Walk(error) => write!(f, "the source tree cannot be listed whole ({error})"),
             Self::Read { file, error } => {
                 write!(f, "source {} is unreadable ({error})", file.display())
+            }
+            Self::Lex { file, error } => {
+                write!(f, "source {} does not lex ({error})", file.display())
             }
         }
     }
@@ -40,6 +49,7 @@ impl std::error::Error for TreeRefusal {
         match self {
             Self::Walk(error) => Some(error),
             Self::Read { error, .. } => Some(error),
+            Self::Lex { error, .. } => Some(error),
         }
     }
 }

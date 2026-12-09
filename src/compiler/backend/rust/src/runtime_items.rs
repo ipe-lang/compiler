@@ -269,9 +269,7 @@ pub(crate) enum ServeEntry {
 pub(crate) const fn serve_entry(k: KernelFn) -> Option<ServeEntry> {
     match k {
         KernelFn::ServerListen => Some(ServeEntry::KernelFn(k.def().runtime_fn)),
-        KernelFn::WebApp | KernelFn::WebAppRouted | KernelFn::WebAppWith => {
-            Some(ServeEntry::Delegate(UiDelegate::Web))
-        }
+        KernelFn::WebApp | KernelFn::WebAppWith => Some(ServeEntry::Delegate(UiDelegate::Web)),
         _ => None,
     }
 }
@@ -312,11 +310,7 @@ mod tests {
             serve_entry(KernelFn::ServerListen),
             Some(ServeEntry::KernelFn("server_listen"))
         );
-        for web in [
-            KernelFn::WebApp,
-            KernelFn::WebAppRouted,
-            KernelFn::WebAppWith,
-        ] {
+        for web in [KernelFn::WebApp, KernelFn::WebAppWith] {
             assert_eq!(
                 serve_entry(web),
                 Some(ServeEntry::Delegate(UiDelegate::Web))

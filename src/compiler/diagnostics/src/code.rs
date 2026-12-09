@@ -564,8 +564,6 @@ code! {
     IPE_L0116 = "IPE-L0116", "refutable pattern-discrimination shape not supported yet", "IPE-L0116";
     /// `Float` is not a valid `Set` element or `Dict` key on the Rust backend
     IPE_L0117 = "IPE-L0117", "Float is not a valid Set element or Dict key on the Rust backend", "IPE-L0117";
-    /// `Web.appRouted` is not yet supported — use `Web.tea` (non-routed) for now
-    IPE_L0118 = "IPE-L0118", "`Web.appRouted` is not yet supported — use `Web.tea` (non-routed) for now", "IPE-L0118";
     /// an app-entry cfg must be an inline record literal, not a let-bound variable
     IPE_L0119 = "IPE-L0119", "app entry cfg must be an inline record literal", "IPE-L0119";
     /// a Web/Terminal/WebView app Model is not admissible for that app shape's
@@ -841,6 +839,67 @@ code! {
     IPE_I0203 = "IPE-I0203", "ICE: golden anchor missing", "IPE-I0203";
 }
 
+/// Wire codes a removed diagnostic carried.
+///
+/// No live code may take one again: a log, issue or page that cites a retired
+/// code keeps its one meaning, and `ipe doc` reports it as no code rather than
+/// a page about something else.
+pub const RETIRED_CODES: &[&str] = &["IPE-L0118", "IPE-L0133", "IPE-N0037", "IPE-P0023"];
+
+/// Whether two wire strings are byte-equal, usable in a `const` context.
+const fn wire_eq(a: &str, b: &str) -> bool {
+    let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
+    loop {
+        match (a, b) {
+            ([], []) => return true,
+            ([x, rest_a @ ..], [y, rest_b @ ..]) if *x == *y => {
+                a = rest_a;
+                b = rest_b;
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Whether `wire` is the wire form of some code in `codes`.
+const fn wire_listed(codes: &[Code], wire: &str) -> bool {
+    let mut rest = codes;
+    while let [code, tail @ ..] = rest {
+        if wire_eq(code.as_str(), wire) {
+            return true;
+        }
+        rest = tail;
+    }
+    false
+}
+
+/// Whether the taxonomy `live` is sound against `retired`: no wire string twice
+/// and none a retired one.
+const fn taxonomy_is_sound(live: &[Code], retired: &[&str]) -> bool {
+    let mut rest = live;
+    while let [code, tail @ ..] = rest {
+        if wire_listed(tail, code.as_str()) {
+            return false;
+        }
+        rest = tail;
+    }
+    let mut gone = retired;
+    while let [wire, tail @ ..] = gone {
+        if wire_listed(live, wire) {
+            return false;
+        }
+        gone = tail;
+    }
+    true
+}
+
+// IPE-RUST-AUDIT:ACCEPTED — const-eval build-time proof, never a runtime abort.
+#[allow(long_running_const_eval)]
+const _: () = assert!(
+    taxonomy_is_sound(ALL_CODES, RETIRED_CODES),
+    "the code table repeats a wire string or reuses a RETIRED_CODES entry",
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -849,6 +908,25 @@ mod tests {
     /// This guards the one property a derived count still needs: that
     /// `ALL_CODES` holds no duplicate wire strings, so its length equals the
     /// number of distinct codes.
+    /// A retired wire code is never live again, and the build-time check
+    /// refuses a table that reuses one or repeats a wire string.
+    #[test]
+    fn retired_codes_are_never_reused() {
+        assert!(RETIRED_CODES.contains(&"IPE-L0118"));
+        assert!(taxonomy_is_sound(ALL_CODES, RETIRED_CODES));
+        for &wire in RETIRED_CODES {
+            assert!(
+                ALL_CODES.iter().all(|c| c.as_str() != wire),
+                "{wire} is retired yet live"
+            );
+            assert_eq!(title(Code(wire)), "unknown error code", "{wire}");
+            assert_eq!(explain_page(Code(wire)), None, "{wire}");
+        }
+        assert!(!taxonomy_is_sound(&[IPE_L0117], &["IPE-L0117"]));
+        assert!(!taxonomy_is_sound(&[IPE_L0117, IPE_L0119, IPE_L0117], &[]));
+        assert!(taxonomy_is_sound(&[IPE_L0117, IPE_L0119], &["IPE-L0118"]));
+    }
+
     #[test]
     fn taxonomy_has_no_duplicate_codes() {
         let mut seen = std::collections::BTreeSet::new();

@@ -1112,8 +1112,8 @@ const CONFIG_BINDING: &str = "config";
 /// and reject a `config` binding no entry consumes (IPE-N0043).
 ///
 /// When a module declares both a top-level `config` binding and a `main` whose
-/// head is a settings-less `Web` entry (`Web.tea` / `Web.appRouted`), rewrite the
-/// entry to `Web.appWith config <cfg>`: the `config` value becomes the settings
+/// head is the settings-less `Web.tea` entry, rewrite the entry to
+/// `Web.appWith config <cfg>`: the `config` value becomes the settings
 /// argument the runtime installs.
 ///
 /// A `config` binding that reaches no app entry is rejected (IPE-N0043). This
@@ -1144,18 +1144,13 @@ fn thread_config_binding(canon_mod: &mut canon::Module, interner: &mut Interner)
         // `config` present but no `main` can be named → it is never threaded.
         return Err(discarded_config(config_span));
     };
-    // Pre-intern the canonical qualifier + settings-carrying entry name so the
-    // walker can re-target the kernel without a live `&mut Interner` borrow held
-    // across the `&mut defs` walk. `interner.intern` is idempotent (returns the
-    // existing symbol when already interned), so this never perturbs numbering
-    // for a module that already names `Web` / `appWith`.
-    let web_sym = interner.intern("Web").ok();
+    // Pre-intern the settings-carrying entry name so the walker can re-target
+    // the kernel without a live `&mut Interner` borrow held across the
+    // `&mut defs` walk. `interner.intern` is idempotent (returns the existing
+    // symbol when already interned), so this never perturbs numbering for a
+    // module that already names `appWith`.
     let app_with_sym = interner.intern("appWith").ok();
-    let tea_sym = interner.intern("tea").ok();
-    let app_routed_sym = interner.intern("appRouted").ok();
-    let (Some(web_sym), Some(app_with_sym), Some(tea_sym), Some(app_routed_sym)) =
-        (web_sym, app_with_sym, tea_sym, app_routed_sym)
-    else {
+    let Some(app_with_sym) = app_with_sym else {
         // Interner exhausted (unreachable in practice) → fail closed rather than
         // silently drop the config.
         return Err(discarded_config(config_span));
@@ -1175,10 +1170,7 @@ fn thread_config_binding(canon_mod: &mut canon::Module, interner: &mut Interner)
     };
     let names = ConfigThreadNames {
         config: config_sym,
-        web: web_sym,
         app_with: app_with_sym,
-        tea: tea_sym,
-        app_routed: app_routed_sym,
     };
     if thread_config_into_entry(body, &names, &home) {
         return Ok(());
@@ -1188,20 +1180,14 @@ fn thread_config_binding(canon_mod: &mut canon::Module, interner: &mut Interner)
     Err(discarded_config(config_span))
 }
 
-/// The pre-interned symbols [`thread_config_into_entry`] needs to recognise a
-/// `Web` app entry and re-target it, resolved before the `&mut defs` walk so no
-/// `&mut Interner` borrow is held across it.
+/// The pre-interned symbols [`thread_config_into_entry`] needs to re-target a
+/// `Web.tea` entry, resolved before the `&mut defs` walk so no `&mut Interner`
+/// borrow is held across it.
 struct ConfigThreadNames {
     /// The `config` binding's symbol (threaded as the settings reference).
     config: Symbol,
-    /// The `Web` qualifier symbol.
-    web: Symbol,
     /// The settings-carrying `appWith` entry name symbol.
     app_with: Symbol,
-    /// The settings-less `Web.tea` entry name symbol.
-    tea: Symbol,
-    /// The settings-less `Web.appRouted` entry name symbol.
-    app_routed: Symbol,
 }
 
 /// Build the IPE-N0043 discarded-`config` diagnostic at the binding's span.
@@ -1215,8 +1201,10 @@ const fn discarded_config(span: Span) -> Diagnostic {
 /// Rewrite a settings-less `Web` entry at the head of `body` to thread `config`,
 /// returning whether the `config` binding was threaded into an app entry.
 ///
-/// Returns `true` when the head is `Web.tea` / `Web.appRouted` applied to its
-/// single cfg record — rewritten in place to `Web.appWith config <cfg>`.
+/// Returns `true` when the head is the resolved `Web.tea` kernel applied to its
+/// single cfg record — rewritten in place to `Web.appWith config <cfg>`. The
+/// head is matched by its registry id, never by spelling, so the rewrite can
+/// only re-target a kernel the registry backs end to end.
 ///
 /// Returns `false` when:
 /// * the head is already `Web.appWith` — the entry carries its own inline
@@ -1240,21 +1228,20 @@ fn thread_config_into_entry(
             if let Some(rest) = task_bind_rest_mut(callee, args) {
                 return thread_config_into_entry(rest, names, home);
             }
-            let canon::Expr_::VarKernel { module, name, .. } = &callee.value else {
+            // Only the settings-less `Web.tea` entry with exactly its cfg record
+            // threads `config`. An inline `Web.appWith` already carries its own
+            // settings list, so a sibling `config` would be silently dropped —
+            // it falls through to `false` (caller emits IPE-N0043), as does any
+            // non-`Web` shape entry.
+            let canon::Expr_::VarKernel {
+                id: Some(StdlibKernel::WebApp),
+                module,
+                ..
+            } = &callee.value
+            else {
                 return false;
             };
-            if *module != names.web {
-                return false; // a non-`Web` shape entry does not thread `config`.
-            }
-            // Inline `Web.appWith` already carries its own settings list.
-            // A sibling `config` binding would be silently dropped — reject it
-            // (caller emits IPE-N0043) rather than letting settings go missing.
-            if *name == names.app_with {
-                return false;
-            }
-            // Settings-less `Web` entry with exactly its cfg record: rewrite the
-            // callee to `Web.appWith` and prepend the `config` reference.
-            if (*name == names.tea || *name == names.app_routed) && args.len() == 1 {
+            if args.len() == 1 {
                 let module = *module;
                 // Re-target the kernel to `Web.appWith`. Both the type-checker
                 // (`resolve_scheme(SchemeKey(id))`) and the emit path key off the
@@ -1282,25 +1269,80 @@ fn thread_config_into_entry(
     }
 }
 
-/// The TEA app-entry kernels, keyed `(qualifier, entry name)`. A module whose
-/// `main` head-calls one of these is a TEA app; any other `main` (a plain
-/// `Task`) is a Program. Kept in lockstep with the app-entry kernels of the
-/// `StdlibKernel` registry (`Web.tea`/`appRouted`, `Tui.tea`, `Cli.tea`).
+/// The TEA app-entry kernels, by registry id. A module whose `main` head-calls
+/// one of these is a TEA app; any other `main` (a plain `Task`) is a Program.
 ///
-/// Keyed on the kernel `(module, name)` a resolved `VarKernel` carries. `Tui.tea`
-/// and `Cli.tea` are the two terminal drive-axis entries; each owns its own
-/// `Cmd` / `Sub` surface (see [`AppSurface::admits_cmd_sub_of`]).
-const TEA_APP_ENTRIES: &[(&str, &str)] = &[
-    ("Web", "tea"),
-    ("Web", "appRouted"),
-    ("Web", "appWith"),
-    ("Tui", "tea"),
-    ("Cli", "tea"),
-    // `Worker.tea` — the view-less co-located worker app-entry. A worker is a TEA
-    // app (its `main` head-calls the entry) with its own `Cmd` / `Sub` scope
-    // (`Ipe.Tea.Worker.{Cmd,Sub}`).
-    ("Worker", "tea"),
+/// Keyed on the `id` a resolved `VarKernel` carries, never on its spelling: a
+/// reserved member with no registry id, or a spelling no row backs, can never
+/// classify a `main` as an app. `Tui.tea` and `Cli.tea` are the two terminal
+/// drive-axis entries; each owns its own `Cmd` / `Sub` surface (see
+/// [`AppSurface::admits_cmd_sub_of`]). `Worker.tea` is the view-less co-located
+/// worker entry, with its own `Ipe.Tea.Worker.{Cmd,Sub}` scope.
+///
+/// The build holds this list equal to the registry's app entries less
+/// `Web.embed` (a mountable value, never a `main` entry) and to the `Ipe.Tea.*`
+/// [`crate::shape_source::SHAPE_ENTRIES`] rows.
+const TEA_APP_ENTRIES: &[StdlibKernel] = &[
+    StdlibKernel::WebApp,
+    StdlibKernel::WebAppWith,
+    StdlibKernel::TerminalAppScreen,
+    StdlibKernel::TerminalAppLines,
+    StdlibKernel::TeaWorker,
 ];
+
+/// `true` iff `kernel` is a member of `entries`.
+#[allow(clippy::indexing_slicing)] // index guarded by `i < len`
+const fn kernel_listed(entries: &[StdlibKernel], kernel: StdlibKernel) -> bool {
+    let mut i = 0;
+    while i < entries.len() {
+        if entries[i] as usize == kernel as usize {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether `kernel` is a registry app entry a `main` may head-call: every app
+/// entry except `Web.embed`, which builds a mountable value for
+/// `Server.mountApp` and binds no listener of its own.
+const fn is_registry_main_entry(kernel: StdlibKernel) -> bool {
+    kernel.is_app_entry() && !matches!(kernel, StdlibKernel::WebEmbed)
+}
+
+/// Whether `entries` names exactly the registry's `main` app entries
+/// ([`is_registry_main_entry`]) over `all`, each once.
+#[allow(clippy::indexing_slicing)] // indices guarded by `i < len` / `j < len`
+const fn tea_entries_match_registry(all: &[StdlibKernel], entries: &[StdlibKernel]) -> bool {
+    let mut i = 0;
+    while i < entries.len() {
+        if !is_registry_main_entry(entries[i]) {
+            return false;
+        }
+        let mut j = i + 1;
+        while j < entries.len() {
+            if entries[i] as usize == entries[j] as usize {
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    let mut k = 0;
+    while k < all.len() {
+        if is_registry_main_entry(all[k]) && !kernel_listed(entries, all[k]) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+// IPE-RUST-AUDIT:ACCEPTED — const-eval build-time proof, never a runtime abort.
+const _: () = assert!(
+    tea_entries_match_registry(StdlibKernel::ALL, TEA_APP_ENTRIES),
+    "TEA_APP_ENTRIES must name exactly the registry's app entries less Web.embed",
+);
 
 /// `true` iff a [`crate::shape_source::SHAPE_ENTRIES`] row lives in the `Ipe.Tea.*`
 /// namespace — the structural discriminator between a TEA app-entry (which has a
@@ -1313,13 +1355,16 @@ const fn shape_entry_is_tea(path: &[&str]) -> bool {
         && crate::env::const_str_eq(path[1], "Tea")
 }
 
-/// `true` iff some [`TEA_APP_ENTRIES`] row is `(qualifier, name)`.
+/// `true` iff some [`TEA_APP_ENTRIES`] kernel's registry row spells
+/// `(qualifier, name)`.
 #[allow(clippy::indexing_slicing)] // index guarded by `i < len`
 const fn tea_app_entries_has(qualifier: &str, name: &str) -> bool {
     let mut i = 0;
     while i < TEA_APP_ENTRIES.len() {
-        let (q, n) = TEA_APP_ENTRIES[i];
-        if crate::env::const_str_eq(q, qualifier) && crate::env::const_str_eq(n, name) {
+        let def = TEA_APP_ENTRIES[i].def();
+        if crate::env::const_str_eq(def.qualifier, qualifier)
+            && crate::env::const_str_eq(def.name, name)
+        {
             return true;
         }
         i += 1;
@@ -1372,7 +1417,8 @@ const _: () = {
     // `Ipe.Tea.*` shape entry the classifier recognises.
     let mut i = 0;
     while i < TEA_APP_ENTRIES.len() {
-        let (q, n) = TEA_APP_ENTRIES[i];
+        let def = TEA_APP_ENTRIES[i].def();
+        let (q, n) = (def.qualifier, def.name);
         // IPE-RUST-AUDIT:ACCEPTED — runs during const-eval of this `const`, so it
         // fails the build on table drift and can never panic at runtime.
         assert!(
@@ -1523,10 +1569,10 @@ fn check_main_not_runtime_branched(canon_mod: &canon::Module, interner: &Interne
             .iter()
             .map(|(_, branch)| branch)
             .chain(std::iter::once(else_.as_ref()))
-            .any(|branch| branch_head_reaches_tea_entry(branch, interner)),
+            .any(branch_head_reaches_tea_entry),
         canon::Expr_::Case(_, branches) => branches
             .iter()
-            .any(|b| branch_head_reaches_tea_entry(&b.body, interner)),
+            .any(|b| branch_head_reaches_tea_entry(&b.body)),
         _ => false,
     };
     if any_shape {
@@ -1546,30 +1592,26 @@ fn check_main_not_runtime_branched(canon_mod: &canon::Module, interner: &Interne
 /// `if a then Web.tea c else if b then Cli … else …` is caught at any depth. A
 /// branch whose head is a plain expression (a `Task`, a value) reaches no entry
 /// and does not, on its own, mark the `main` a shape choice.
-fn branch_head_reaches_tea_entry(branch: &canon::Expr, interner: &Interner) -> bool {
+fn branch_head_reaches_tea_entry(branch: &canon::Expr) -> bool {
     let head = main_result_head(branch);
     match &head.value {
         canon::Expr_::If(arms, else_) => arms
             .iter()
             .map(|(_, inner)| inner)
             .chain(std::iter::once(else_.as_ref()))
-            .any(|inner| branch_head_reaches_tea_entry(inner, interner)),
-        canon::Expr_::Case(_, sub) => sub
-            .iter()
-            .any(|b| branch_head_reaches_tea_entry(&b.body, interner)),
-        _ => is_tea_entry_head(head, interner),
+            .any(branch_head_reaches_tea_entry),
+        canon::Expr_::Case(_, sub) => sub.iter().any(|b| branch_head_reaches_tea_entry(&b.body)),
+        _ => is_tea_entry_head(head),
     }
 }
 
-/// `true` iff `head` is a resolved TEA app-entry kernel ([`TEA_APP_ENTRIES`]).
-fn is_tea_entry_head(head: &canon::Expr, interner: &Interner) -> bool {
-    let canon::Expr_::VarKernel { module, name, .. } = &head.value else {
-        return false;
-    };
-    let (Some(m), Some(n)) = (interner.resolve(*module), interner.resolve(*name)) else {
-        return false;
-    };
-    TEA_APP_ENTRIES.contains(&(m, n))
+/// `true` iff `head` is a resolved TEA app-entry kernel ([`TEA_APP_ENTRIES`]),
+/// matched by its registry id.
+const fn is_tea_entry_head(head: &canon::Expr) -> bool {
+    match head.value {
+        canon::Expr_::VarKernel { id: Some(id), .. } => kernel_listed(TEA_APP_ENTRIES, id),
+        _ => false,
+    }
 }
 
 /// IPE-N0033: reject a Program (plain-`main` module) that imports any
@@ -1627,7 +1669,7 @@ fn check_program_tea_import_gate(
     };
 
     // The module is a TEA app iff its `main` head-calls a shape entry.
-    if main_head_is_tea_entry(main_body, interner) {
+    if main_head_is_tea_entry(main_body) {
         return Ok(());
     }
 
@@ -1673,8 +1715,8 @@ fn main_head_is_server_listen(body: &canon::Expr) -> bool {
 /// never reduces to a shape-entry kernel at its head. A let-bound-config app
 /// stays a TEA app, so its malformed config reaches the precise `IPE-L0119`
 /// lowering diagnostic instead of the coarser IPE-N0033 gate.
-fn main_head_is_tea_entry(body: &canon::Expr, interner: &Interner) -> bool {
-    is_tea_entry_head(main_result_head(body), interner)
+fn main_head_is_tea_entry(body: &canon::Expr) -> bool {
+    is_tea_entry_head(main_result_head(body))
 }
 
 /// The TEA app surface a `main` proves from its entry kernel.
@@ -1683,15 +1725,13 @@ fn main_head_is_tea_entry(body: &canon::Expr, interner: &Interner) -> bool {
 /// [`AppSurface::admits_cmd_sub_of`]. Returns `None` when `main` is not a
 /// shape-entry app — the cross-shape gate then does not apply (a plain-`main`
 /// Program importing `Ipe.Tea.*` is already rejected by IPE-N0033).
-fn app_shape_name(body: &canon::Expr, interner: &Interner) -> Option<AppSurface> {
-    let canon::Expr_::VarKernel { module, name, .. } = &main_result_head(body).value else {
-        return None;
-    };
-    let (m, n) = (interner.resolve(*module)?, interner.resolve(*name)?);
-    TEA_APP_ENTRIES
-        .iter()
-        .find(|(em, en)| *em == m && *en == n)
-        .and_then(|(shape, _member)| AppSurface::from_segment(shape))
+fn app_shape_name(body: &canon::Expr) -> Option<AppSurface> {
+    match main_result_head(body).value {
+        canon::Expr_::VarKernel { id: Some(id), .. } if kernel_listed(TEA_APP_ENTRIES, id) => {
+            id.app_entry_surface()
+        }
+        _ => None,
+    }
 }
 
 /// IPE-N0035: reject a TEA app that imports another shape's `Cmd` / `Sub`.
@@ -1733,7 +1773,7 @@ fn check_cross_shape_cmd_sub_gate(
                 let body = match d {
                     canon::Def::Untyped { body, .. } | canon::Def::Typed { body, .. } => body,
                 };
-                app_shape_name(body, interner)
+                app_shape_name(body)
             })
     });
     let Some(app_shape) = app_shape else {
@@ -9901,17 +9941,21 @@ mod config_threading_tests {
         i.intern(s).expect("intern must succeed")
     }
 
-    /// A `VarKernel` head for `Web.<name>` (e.g. `Web.tea`).
-    fn web_entry(i: &mut Interner, name: &str) -> canon::Expr {
+    /// A `VarKernel` head for `Web.<name>` resolved to registry `id`.
+    fn web_entry(i: &mut Interner, id: Option<StdlibKernel>, name: &str) -> canon::Expr {
         let module = sym(i, "Web");
         let name = sym(i, name);
-        Located::new(
-            Span::DUMMY,
-            canon::Expr_::VarKernel {
-                id: None,
-                module,
-                name,
-            },
+        Located::new(Span::DUMMY, canon::Expr_::VarKernel { id, module, name })
+    }
+
+    /// Whether `err` is the IPE-N0043 discarded-`config` refusal.
+    const fn is_discarded_config(err: &Diagnostic) -> bool {
+        matches!(
+            err,
+            Diagnostic::Name {
+                msg: NameError::DiscardedConfig,
+                ..
+            }
         )
     }
 
@@ -9963,7 +10007,7 @@ mod config_threading_tests {
     #[test]
     fn config_is_threaded_into_web_app_entry() {
         let mut i = Interner::new();
-        let main_body_expr = entry_call(web_entry(&mut i, "tea"));
+        let main_body_expr = entry_call(web_entry(&mut i, Some(StdlibKernel::WebApp), "tea"));
         let mut m = module_with(&mut i, main_body_expr, true);
         thread_config_binding(&mut m, &mut i).expect("config must thread into Web.tea");
 
@@ -9973,10 +10017,11 @@ mod config_threading_tests {
             let canon::Expr_::Call(callee, args) = &body.value else {
                 return false;
             };
-            let canon::Expr_::VarKernel { name, .. } = &callee.value else {
+            let canon::Expr_::VarKernel { id, name, .. } = &callee.value else {
                 return false;
             };
-            let re_targeted = i.resolve(*name) == Some("appWith");
+            let re_targeted =
+                i.resolve(*name) == Some("appWith") && *id == Some(StdlibKernel::WebAppWith);
             let config_first = matches!(
                 args.first().map(|a| &a.value),
                 Some(canon::Expr_::VarTopLevel { name, .. }) if i.resolve(*name) == Some("config")
@@ -9995,7 +10040,7 @@ mod config_threading_tests {
         // A sibling `config` binding has nowhere to be threaded — its settings
         // would be silently dropped. IPE-N0043 must fire.
         let mut i = Interner::new();
-        let entry = web_entry(&mut i, "appWith");
+        let entry = web_entry(&mut i, Some(StdlibKernel::WebAppWith), "appWith");
         let settings = Located::new(Span::DUMMY, canon::Expr_::Unit);
         let cfg = Located::new(Span::DUMMY, canon::Expr_::Unit);
         let main_body = Located::new(
@@ -10015,6 +10060,24 @@ mod config_threading_tests {
             ),
             "expected IPE-N0043 DiscardedConfig, got {err:?}"
         );
+    }
+
+    /// The rewrite keys on the registry id, never the spelling: a `Web` head
+    /// with no backing kernel (`appRouted`, or even a `tea` spelling with no
+    /// id) is never re-targeted to `Web.appWith`, so its `config` is refused.
+    #[test]
+    fn an_unbacked_web_head_never_threads_config() {
+        for name in ["appRouted", "tea"] {
+            let mut i = Interner::new();
+            let main_body_expr = entry_call(web_entry(&mut i, None, name));
+            let mut m = module_with(&mut i, main_body_expr, true);
+            let err = thread_config_binding(&mut m, &mut i)
+                .expect_err("an unbacked Web head must not thread config");
+            assert!(
+                is_discarded_config(&err),
+                "Web.{name}: expected IPE-N0043 DiscardedConfig, got {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -10042,7 +10105,7 @@ mod config_threading_tests {
     fn no_config_binding_is_a_noop() {
         // A module with no `config` binding is untouched (no rewrite, no error).
         let mut i = Interner::new();
-        let main_body_expr = entry_call(web_entry(&mut i, "tea"));
+        let main_body_expr = entry_call(web_entry(&mut i, Some(StdlibKernel::WebApp), "tea"));
         let mut m = module_with(&mut i, main_body_expr, false);
         thread_config_binding(&mut m, &mut i).expect("no config → no-op");
         let untouched = main_body(&m, &i).is_some_and(
@@ -10180,12 +10243,64 @@ mod main_result_head_tests {
     #[test]
     fn bind_tail_tea_entry_classifies_as_app() {
         let mut i = Interner::new();
-        let entry = kernel(&mut i, None, "Web", "tea");
+        let entry = kernel(&mut i, Some(StdlibKernel::WebApp), "Web", "tea");
         let tail = call(entry, vec![unit()]);
         let body = bind(&mut i, tail, unit());
-        assert!(main_head_is_tea_entry(&body, &i));
-        assert!(app_shape_name(&body, &i).is_some());
+        assert!(main_head_is_tea_entry(&body));
+        assert_eq!(app_shape_name(&body), Some(AppSurface::Web));
         assert!(!main_head_is_server_listen(&body));
+    }
+
+    /// The app classifier reads the registry id, never the spelling: an entry
+    /// spelling with no registry id (a reserved or retired member such as
+    /// `Web.appRouted`, or even `Web.tea` unresolved) is no app entry, and a
+    /// resolved entry is one whatever qualifier it carries.
+    #[test]
+    fn tea_entry_is_keyed_by_registry_id_not_spelling() {
+        let mut i = Interner::new();
+        for (module, name) in [("Web", "tea"), ("Web", "appRouted"), ("Tui", "tea")] {
+            let head = call(kernel(&mut i, None, module, name), vec![unit()]);
+            assert!(
+                !main_head_is_tea_entry(&head),
+                "{module}.{name} without an id"
+            );
+            assert_eq!(app_shape_name(&head), None, "{module}.{name} without an id");
+        }
+        let aliased = call(
+            kernel(&mut i, Some(StdlibKernel::TerminalAppLines), "C", "tea"),
+            vec![unit()],
+        );
+        assert!(main_head_is_tea_entry(&aliased));
+        assert_eq!(app_shape_name(&aliased), Some(AppSurface::Cli));
+        let embed = call(
+            kernel(&mut i, Some(StdlibKernel::WebEmbed), "Web", "embed"),
+            vec![unit()],
+        );
+        assert!(
+            !main_head_is_tea_entry(&embed),
+            "Web.embed is no main entry"
+        );
+    }
+
+    /// The build-time tie refuses a TEA entry list that drifts from the
+    /// registry: a missing entry, `Web.embed`, a non-entry, or a duplicate.
+    #[test]
+    fn tea_entry_list_drift_is_refused() {
+        assert!(tea_entries_match_registry(
+            StdlibKernel::ALL,
+            TEA_APP_ENTRIES
+        ));
+        let missing = [StdlibKernel::WebApp, StdlibKernel::WebAppWith];
+        assert!(!tea_entries_match_registry(StdlibKernel::ALL, &missing));
+        let mut with_embed = TEA_APP_ENTRIES.to_vec();
+        with_embed.push(StdlibKernel::WebEmbed);
+        assert!(!tea_entries_match_registry(StdlibKernel::ALL, &with_embed));
+        let mut with_other = TEA_APP_ENTRIES.to_vec();
+        with_other.push(StdlibKernel::ServerListen);
+        assert!(!tea_entries_match_registry(StdlibKernel::ALL, &with_other));
+        let mut doubled = TEA_APP_ENTRIES.to_vec();
+        doubled.extend(TEA_APP_ENTRIES.first());
+        assert!(!tea_entries_match_registry(StdlibKernel::ALL, &doubled));
     }
 }
 

@@ -60,13 +60,13 @@ secret-shaped name that is *not* allowlisted, to show it reads as absent:
 init : WebReq -> ( Model, Cmd Msg )
 init _req =
     ( { apiBaseUrl = Maybe.withDefault "(none)" (Env.public "API_BASE_URL")
-      , secretProbe = Maybe.withDefault "(none)" (Env.public "IPE_AUTH_TOKEN_SECRET")
+      , secretProbe = Maybe.withDefault "(none)" (Env.public "IPE_ADMIN_TOKEN")
       }
     , Cmd.none
     )
 ```
 
-`API_BASE_URL` shows its embedded value; `IPE_AUTH_TOKEN_SECRET` reads as `(none)` —
+`API_BASE_URL` shows its embedded value; `IPE_ADMIN_TOKEN` reads as `(none)` —
 it is not on the allowlist, and its `IPE_*` shape would be refused at parse time if
 someone tried to add it.
 

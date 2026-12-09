@@ -30,7 +30,7 @@ pub enum MainShape {
     /// `init` / `update` / `subscriptions` with no `view`. Co-located and
     /// capability-gated; renders nothing.
     Worker,
-    /// `main = Web.tea …` / `appRouted` / `appWith` — the DOM shape. A webview is
+    /// `main = Web.tea …` / `appWith` — the DOM shape. A webview is
     /// a delivery *host* of this shape (`web desktop`), not a distinct shape
     /// (spec § 1).
     Web,
@@ -123,7 +123,6 @@ impl ControlModel {
 /// edit fails compilation.
 pub(crate) const SHAPE_ENTRIES: &[(&[&str], &str, MainShape)] = &[
     (&["Ipe", "Tea", "Web"], "tea", MainShape::Web),
-    (&["Ipe", "Tea", "Web"], "appRouted", MainShape::Web),
     (&["Ipe", "Tea", "Web"], "appWith", MainShape::Web),
     (&["Ipe", "Tea", "Tui"], "tea", MainShape::Tui),
     (&["Ipe", "Tea", "Cli"], "tea", MainShape::Cli),

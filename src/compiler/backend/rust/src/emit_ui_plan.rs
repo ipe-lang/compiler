@@ -1171,7 +1171,6 @@ pub const fn appearance_literal_args(k: KernelFn) -> &'static [(usize, LitKind)]
         | KernelFn::HtmlBoolAttribute
         | KernelFn::HtmlNoAttr
         | KernelFn::WebApp
-        | KernelFn::WebAppRouted
         | KernelFn::WebEmbed
         | KernelFn::WebRoute
         | KernelFn::WebPageLink
@@ -2052,12 +2051,10 @@ pub const fn ui_call_shape(k: KernelFn) -> Option<UiEmitPlan> {
         // A served web host routes where its serve entry says, so the emitter
         // and the serving-kernel check read one fact. One without a delegate
         // entry gets no plan (the partition tests below then fail).
-        KernelFn::WebApp | KernelFn::WebAppRouted | KernelFn::WebAppWith => {
-            match crate::runtime_items::serve_entry(k) {
-                Some(crate::runtime_items::ServeEntry::Delegate(to)) => delegate(to),
-                Some(crate::runtime_items::ServeEntry::KernelFn(_)) | None => return None,
-            }
-        }
+        KernelFn::WebApp | KernelFn::WebAppWith => match crate::runtime_items::serve_entry(k) {
+            Some(crate::runtime_items::ServeEntry::Delegate(to)) => delegate(to),
+            Some(crate::runtime_items::ServeEntry::KernelFn(_)) | None => return None,
+        },
         KernelFn::WebEmbed
         | KernelFn::WebRoute
         | KernelFn::WebPageLink

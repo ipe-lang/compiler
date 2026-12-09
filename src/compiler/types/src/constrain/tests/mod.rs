@@ -6,1537 +6,7 @@ mod registry_phase_c_tests {
     };
     use ipe_diagnostics::Span;
     use ipe_intern::Interner;
-    use ipe_kernels::{FieldTag, StdlibKernel};
-
-    /// Kernels RELOCATED into `stdlib_scheme` from the legacy `kernel_ty` table
-    /// (String / List / Math plus the remaining backed families). Each carries
-    /// a byte-faithful legacy oracle, so `stdlib_scheme_matches_legacy`
-    /// proves the relocation changed no type. Monotone burndown anchor: GROWS
-    /// per family, never shrinks, and must exactly match the RELOCATED slice of
-    /// what `stdlib_scheme` returns `Some` for.
-    ///
-    /// `Math.min` / `Math.max` are RELOCATED here as their *base* scheme
-    /// (`a -> a -> a`); the `Comparable` obligation is layered separately in
-    /// `constrain_var_kernel`, so their base is parity-checked like any
-    /// other relocation while the bound still fires in production.
-    const RELOCATED: &[StdlibKernel] = {
-        use StdlibKernel as K;
-        &[
-            // String (2)
-            K::StringFromInt,
-            K::StringFromFloat,
-            // List (10)
-            K::ListMap,
-            K::ListFilter,
-            K::ListFoldl,
-            K::ListFoldr,
-            K::ListLength,
-            K::ListHead,
-            K::ListTail,
-            K::ListMember,
-            K::ListRange,
-            K::ListReverse,
-            // Math including min/max base (38)
-            K::MathPi,
-            K::MathE,
-            K::MathPhi,
-            K::MathSqrt2,
-            K::MathInf,
-            K::MathNan,
-            K::MathIsNaN,
-            K::MathAbs,
-            K::MathSqrt,
-            K::MathCbrt,
-            K::MathExp,
-            K::MathExp2,
-            K::MathLog,
-            K::MathLog2,
-            K::MathLog10,
-            K::MathSin,
-            K::MathCos,
-            K::MathTan,
-            K::MathAsin,
-            K::MathAcos,
-            K::MathAtan,
-            K::MathSinh,
-            K::MathCosh,
-            K::MathTanh,
-            K::MathAsinh,
-            K::MathAcosh,
-            K::MathAtanh,
-            K::MathFloor,
-            K::MathCeil,
-            K::MathRound,
-            K::MathTrunc,
-            K::MathPow,
-            K::MathHypot,
-            K::MathAtan2,
-            K::MathMod,
-            K::MathRemainder,
-            K::MathMin,
-            K::MathMax,
-            // Maybe (3)
-            K::MaybeWithDefault,
-            K::MaybeMap,
-            K::MaybeAndThen,
-            // Result (2)
-            K::ResultWithDefault,
-            K::ResultMap,
-            // Bytes (17)
-            K::BytesEmpty,
-            K::BytesLength,
-            K::BytesIsEmpty,
-            K::BytesFromString,
-            K::BytesToString,
-            K::BytesFromHex,
-            K::BytesToHex,
-            K::BytesFromBase64,
-            K::BytesToBase64,
-            K::BytesFromBase32,
-            K::BytesToBase32,
-            K::BytesFromList,
-            K::BytesToList,
-            K::BytesGet,
-            K::BytesAppend,
-            K::BytesConcat,
-            K::BytesSlice,
-            // Task (13)
-            K::TaskSucceed,
-            K::TaskFail,
-            K::TaskMap,
-            K::TaskAndThen,
-            K::TaskMapError,
-            K::TaskOnError,
-            K::TaskFromResult,
-            K::TaskAndThenResult,
-            K::TaskSequence,
-            K::TaskParallel,
-            K::TaskRun,
-            K::TaskPerform,
-            K::TaskLazy,
-            K::TaskRetryWith,
-            K::TaskLinearBackoff,
-            K::TaskExponentialBackoff,
-            K::TaskWithJitter,
-            K::TaskRetryOn,
-            K::TaskWithRetryOn,
-            K::TaskDefaultRetryPolicy,
-            K::TaskWithMaxAttempts,
-            K::TaskWithBaseMs,
-            // Io (3)
-            K::IoReadLine,
-            K::IoWriteStdout,
-            K::IoWriteStderr,
-            // Time (5)
-            K::TimeNow,
-            K::TimeUnixMillis,
-            K::TimeSleep,
-            K::TimeTimeString,
-            K::TimeIsLeapYear,
-            K::TimeDaysInMonth,
-            K::TimeFormat,
-            K::TimeFormatHTTP,
-            K::TimeFormatISO8601,
-            K::TimeFormatRFC3339,
-            K::TimeAddMillis,
-            K::TimeDiffMillis,
-            K::TimeEvery,
-            // System (11)
-            K::SystemArgs,
-            K::SystemGetenv,
-            K::SystemGetenvOr,
-            K::SystemGetArg,
-            K::SystemGetenvInt,
-            K::SystemGetenvBool,
-            K::SystemSetenv,
-            K::SystemUnsetenv,
-            K::SystemCwd,
-            K::SystemGetcwd,
-            K::SystemLoadEnv,
-            K::SystemExit,
-            // Random (6)
-            K::RandomInt,
-            K::RandomFloat,
-            K::RandomChoice,
-            K::RandomChoiceMaybe,
-            K::RandomShuffle,
-            K::RandomWeighted,
-            // File (20)
-            K::FileReadFile,
-            K::FileWriteFile,
-            K::FileExists,
-            K::FileRemove,
-            K::FileMkdirAll,
-            K::FileReadFileLimit,
-            K::FileReadBytes,
-            K::FileReadBytesBeneath,
-            K::FileAppend,
-            K::FileWriteBytes,
-            K::FileAppendBytes,
-            K::FileReadDir,
-            K::FileIsDir,
-            K::FileTempFile,
-            K::FileTempDir,
-            K::FileCopy,
-            K::FileRename,
-            K::FileDelete,
-            K::FileWalk,
-            K::FileWalkMatching,
-            // Http (13)
-            K::HttpGet,
-            K::HttpPost,
-            K::HttpRequest,
-            K::HttpParseQuery,
-            K::HttpDefaultRequest,
-            K::HttpDefaultRequestFromString,
-            K::HttpWithMethod,
-            K::HttpWithTimeout,
-            K::HttpWithBody,
-            K::HttpWithHeader,
-            K::HttpWithUrl,
-            K::HttpWithRedirects,
-            // Cmd (3)
-            K::CmdNone,
-            K::CmdBatch,
-            K::CmdPerform,
-            // Sub (4)
-            K::SubNone,
-            K::SubBatch,
-            K::SubEvery,
-            K::SubSubscribeTopic,
-            // Middleware (5)
-            K::MiddlewareWithCors,
-            K::MiddlewareWithLogging,
-            K::MiddlewareWithBasicAuth,
-            K::MiddlewareWithRateLimit,
-            K::MiddlewareWithCsrf,
-            // RateLimit (1)
-            K::RateLimitAllow,
-            // Server (30)
-            K::ServerGet,
-            K::ServerPost,
-            K::ServerPut,
-            K::ServerDelete,
-            K::ServerAny,
-            K::ServerApi,
-            K::ServerStatic,
-            K::ServerListen,
-            K::ServerText,
-            K::ServerJson,
-            K::ServerHtml,
-            K::ServerWithStatus,
-            K::ServerWithHeader,
-            K::ServerRedirect,
-            K::ServerParam,
-            K::ServerQueryParam,
-            K::ServerHeader,
-            K::ServerGetCookie,
-            K::ServerBody,
-            K::ServerPath,
-            K::ServerMethod,
-            K::ServerCookieNew,
-            K::ServerWithCookie,
-            K::ServerAuthConfig,
-            K::ServerTokenBearer,
-            K::ServerCookieToken,
-            K::ServerGetAuthed,
-            K::ServerPostAuthed,
-            K::ServerPutAuthed,
-            K::ServerDeleteAuthed,
-            // Db (22 — `unsafeFindWhere` removed; its
-            // replacements `findWhere`/`deleteWhere` are FIRST_SCHEMED below,
-            // never having existed in the legacy `kernel_ty` table)
-            K::DbConnect,
-            K::DbOpen,
-            K::DbClose,
-            // External Connection — read-only-by-type foreign-DB connect (3)
-            K::DbConnOpen,
-            K::DbConnClose,
-            K::DbConnUnsafeExecRawOn,
-            // External read path — `…On` reads over a `Connection a` (3)
-            K::DbConnFindWhere,
-            K::DbConnQueryDecode,
-            K::DbConnGetById,
-            // Ipe.Db.Dsn — parse-don't-validate descriptor (9)
-            K::DsnParse,
-            K::DsnBuild,
-            K::DsnDriverTag,
-            K::DsnHost,
-            K::DsnPort,
-            K::DsnDatabase,
-            K::DsnUser,
-            K::DsnTlsTag,
-            K::DsnRedacted,
-            K::DbExecRaw,
-            K::DbExec,
-            K::DbQuery,
-            K::DbQueryDecode,
-            K::DbGetString,
-            K::DbGetInt,
-            K::DbGetBool,
-            K::DbGetField,
-            K::DbInsertRow,
-            K::DbGetById,
-            K::DbUpdateById,
-            K::DbDeleteById,
-            K::DbFindOneByField,
-            K::DbFindManyByField,
-            K::DbFindByConditions,
-            K::DbInsertFields,
-            K::DbUpdateFields,
-            K::DbInsertFieldsReturning,
-            K::DbWithTransaction,
-            K::DbMigrate,
-            K::DbDefaultMigration,
-            // Db.Decode (15)
-            K::DbDecString,
-            K::DbDecInt,
-            K::DbDecFloat,
-            K::DbDecBool,
-            K::DbDecNullable,
-            K::DbDecMap,
-            K::DbDecAndThen,
-            K::DbDecSucceed,
-            K::DbDecFail,
-            K::DbDecMap2,
-            K::DbDecMap3,
-            K::DbDecMap4,
-            K::DbDecRequired,
-            K::DbDecOptional,
-            // `DbDecMoney` is FIRST_SCHEMED, not relocated — it is Ipê-new,
-            // so no byte-faithful legacy `kernel_ty` oracle ever existed for it.
-            // Set (10) — base scheme; set_elem obligation layered in constrain_var_kernel
-            K::SetEmpty,
-            K::SetSize,
-            K::SetToList,
-            K::SetFromList,
-            K::SetMember,
-            K::SetInsert,
-            K::SetRemove,
-            K::SetUnion,
-            K::SetIntersect,
-            K::SetDiff,
-            K::SetIsEmpty,
-            K::SetSingleton,
-            K::SetFoldl,
-            K::SetFoldr,
-            K::SetMap,
-            K::SetFilter,
-            K::SetPartition,
-            // Dict (14) — base scheme; dict_key obligation layered in constrain_var_kernel
-            K::DictEmpty,
-            K::DictIsEmpty,
-            K::DictSize,
-            K::DictKeys,
-            K::DictValues,
-            K::DictToList,
-            K::DictFromList,
-            K::DictGet,
-            K::DictMember,
-            K::DictRemove,
-            K::DictUnion,
-            K::DictMap,
-            K::DictInsert,
-            K::DictFoldl,
-            K::DictSingleton,
-            K::DictFoldr,
-            K::DictFilter,
-            K::DictPartition,
-            K::DictIntersect,
-            K::DictDiff,
-            K::DictUpdate,
-            // Ipe.Ui layout / element / event
-            K::UiLayout,
-            K::UiLayoutWith,
-            K::UiAbove,
-            K::UiBelow,
-            K::UiOnLeft,
-            K::UiOnRight,
-            K::UiInFront,
-            K::UiBehind,
-            K::UiButton,
-            K::UiOnClick,
-            K::UiOnFocus,
-            K::UiOnBlur,
-            K::UiOnMouseOver,
-            K::UiOnMouseOut,
-            K::UiOnInput,
-            K::UiOnChange,
-            K::UiOnKeyDown,
-            K::UiOnKeyUp,
-            K::UiOnBool,
-            K::UiOnSubmit,
-            // Ipe.Web app-entry (3)
-            K::WebApp,
-            K::WebRoute,
-            K::WebRenderStatic,
-            // Ipe.Terminal app-entry (1)
-            K::TerminalAppScreen,
-            // Ipe.Html styleNode (1 — F7; parity checked by
-            // stdlib_scheme_matches_legacy).
-            K::HtmlStyleNode,
-        ]
-    };
-
-    /// Families that have NO legacy scheme (`kernel_ty` → `Ty::Var(u32::MAX)`)
-    /// and receive their scheme directly from their runtime + `.ipe`
-    /// signatures. No parity oracle exists; correctness is pinned by
-    /// `first_schemed_were_holes` (the scheme closes a genuine hole) plus the
-    /// ipe→cargo build fixtures. GROWS per family; never shrinks.
-    ///
-    /// Notable members:
-    /// - Crypto AEAD (`aesGcm*`/`chacha20*`) and Jwt ENCODE
-    ///   (`encodeHs256`/`encodeRs256`): registry `decl().arity` is 2 to match
-    ///   the Rust runtime (the AEAD nonce is internal; encode takes secret +
-    ///   claims-JSON), so the arrow-count == arity invariant holds.
-    /// - Ipe.Ui `Length` builders (`px`/`fill`/`content`/`shrink`/
-    ///   `fillPortion`/`vh`/`vw`/`minimum`/`maximum`), Ipe.Ui `Color` builders
-    ///   (`rgb`/`rgba`/`white`/`black`/`transparent`), and the
-    ///   `Ipe.Json.Encode` encoders: `Length` / `Color` lower to
-    ///   `IrType::UiPlain(_)` and the JSON `Value` type to `IrType::Json`.
-    /// - `Ipe.Uuid` (`v4`/`v7` as `() -> Task Error String` — entropy is
-    ///   an effect; `parse` as the pure `String -> Maybe String` parser).
-    /// - The `List` combinators and the `Encoding` codecs (UTF-8 text path,
-    ///   parity).
-    /// - `PubSub.publish` / `PubSub.publishNoEcho`
-    ///   (`String -> a -> Task Error Int`): the runtime `pubsub_publish` /
-    ///   `pubsub_publish_no_echo` exist; the emit arm emits
-    ///   `pubsub_publish::<_, IpeError>(topic, payload)`.
-    const FIRST_SCHEMED: &[StdlibKernel] = {
-        use StdlibKernel as K;
-        &[
-            // Http method ADT accessors (Ipê-new, no legacy oracle).
-            K::HttpMethodFromString,
-            K::HttpMethodToString,
-            // String (33 — beyond the relocated `fromInt`/`fromFloat`)
-            K::StringLength,
-            K::StringIsEmpty,
-            K::StringReverse,
-            K::StringToUpper,
-            K::StringToLower,
-            K::StringCasefold,
-            K::StringTrim,
-            K::StringTrimStart,
-            K::StringTrimEnd,
-            K::StringToInt,
-            K::StringToFloat,
-            K::StringFromChar,
-            K::StringFromBool,
-            K::StringFromList,
-            K::StringConcat,
-            K::StringWords,
-            K::StringLines,
-            K::StringToList,
-            K::StringIsEmail,
-            K::StringIsUrl,
-            K::StringAppend,
-            K::StringContains,
-            K::StringStartsWith,
-            K::StringEndsWith,
-            K::StringEqualFold,
-            K::StringJoin,
-            K::StringSplit,
-            K::StringRepeat,
-            K::StringDropLeft,
-            K::StringDropRight,
-            K::StringReplace,
-            K::StringSlice,
-            K::StringPadLeft,
-            K::StringPadRight,
-            K::StringContainsIn,
-            K::StringStartsWithIn,
-            K::StringEndsWithIn,
-            K::StringLeft,
-            K::StringRight,
-            K::StringCons,
-            K::StringUncons,
-            K::StringPad,
-            K::StringIndexes,
-            K::StringMap,
-            K::StringFilter,
-            K::StringFoldl,
-            K::StringFoldr,
-            K::StringAny,
-            K::StringAll,
-            // Char (12)
-            K::CharIsAlpha,
-            K::CharIsDigit,
-            K::CharIsLower,
-            K::CharIsUpper,
-            K::CharToLower,
-            K::CharToUpper,
-            K::CharToCode,
-            K::CharFromCode,
-            K::CharIsAlphaNum,
-            K::CharIsHexDigit,
-            K::CharIsOctDigit,
-            K::CharIsUnicodeDigit,
-            // Error (19 — Ipe.Error real `Error ErrorKind ErrorInfo` ADT:
-            // constructors, modifiers, render, classification, inspectors)
-            K::ErrorUnexpected,
-            K::ErrorInvalidInput,
-            K::ErrorIo,
-            K::ErrorNetwork,
-            K::ErrorFfi,
-            K::ErrorDecode,
-            K::ErrorConflict,
-            K::ErrorUnavailable,
-            K::ErrorLimitExceeded,
-            K::ErrorTimeout,
-            K::ErrorNotFound,
-            K::ErrorPermissionDenied,
-            K::ErrorToString,
-            K::ErrorWithMessage,
-            K::ErrorIsRetryable,
-            K::ErrorWithDetails,
-            K::ErrorKind,
-            K::ErrorMessage,
-            K::ErrorKindName,
-            // CssSafety (4 — Ipe.Css leaf security kernels). Each is a hole
-            // (`kernel_ty` has no CssSafety arm → `Ty::Var(u32::MAX)`) unless
-            // schemed above; the three parsers are `String -> Maybe String`,
-            // `stripStyleClose` is `String -> String`.
-            K::CssSafetySafeValue,
-            K::CssSafetySafePropName,
-            K::CssSafetySafeSelector,
-            K::CssSafetyStripStyleClose,
-            // Crypto (17 — AEAD included after the arity 3→2 correction)
-            K::CryptoSha256,
-            K::CryptoSha512,
-            K::CryptoSha1,
-            K::CryptoMd5,
-            K::CryptoRsaSha256Sign,
-            K::CryptoRsaSha256Verify,
-            K::CryptoConstantTimeEqual,
-            K::CryptoAesKeyFromPassword,
-            K::CryptoChachaKeyFromPassword,
-            K::CryptoAesGcmEncrypt,
-            K::CryptoAesGcmDecrypt,
-            K::CryptoChacha20Encrypt,
-            K::CryptoChacha20Decrypt,
-            K::CryptoRandomBytes,
-            K::CryptoRandomToken,
-            // Jwt (4 — encode included after the arity 3→2 correction)
-            K::JwtDecodeHs256,
-            K::JwtDecodeRs256,
-            K::JwtEncodeHs256,
-            K::JwtEncodeRs256,
-            // Jwt builder API (13 — D-00): `claims` / `hs256` / `rs256` /
-            // `subject` / `issuer` / `audience` / `expiresAt` / `notBefore` /
-            // `issuedAt` / `jwtId` / `withClaim` / `encode` / `decode`.
-            // All genuine holes (no legacy `kernel_ty` arm).
-            K::JwtClaims,
-            K::JwtHs256,
-            K::JwtRs256,
-            K::JwtSubject,
-            K::JwtIssuer,
-            K::JwtAudience,
-            K::JwtExpiresAt,
-            K::JwtNotBefore,
-            K::JwtIssuedAt,
-            K::JwtJwtId,
-            K::JwtWithClaim,
-            K::JwtEncode,
-            K::JwtDecode,
-            // Json.Decode (18)
-            K::JsonDecString,
-            K::JsonDecInt,
-            K::JsonDecFloat,
-            K::JsonDecBool,
-            K::JsonDecDecodeString,
-            K::JsonDecField,
-            K::JsonDecAt,
-            K::JsonDecIndex,
-            K::JsonDecList,
-            K::JsonDecNullable,
-            K::JsonDecMap,
-            K::JsonDecAndThen,
-            K::JsonDecSucceed,
-            K::JsonDecFail,
-            K::JsonDecOneOf,
-            K::JsonDecMap2,
-            K::JsonDecMap3,
-            K::JsonDecMap4,
-            // Json.Decode.Pipeline (4)
-            K::JsonDecPRequired,
-            K::JsonDecPOptional,
-            K::JsonDecPCustom,
-            K::JsonDecPRequiredAt,
-            // Result internal okDefault (1)
-            K::ResultOkDefault,
-            // Ipe.Ui Length builders (9) — result type `Length`
-            K::UiPx,
-            K::UiFill,
-            K::UiContent,
-            K::UiShrink,
-            K::UiFillPortion,
-            K::UiVh,
-            K::UiVw,
-            K::UiMinimum,
-            K::UiMaximum,
-            // Ipe.Ui Color builders (6) — result type `Color`
-            K::UiRgb,
-            K::UiRgba,
-            K::UiWhite,
-            K::UiBlack,
-            K::UiTransparent,
-            K::UiColorCss,
-            // Ipe.Json.Encode (8) — `Value` positions map to `IrType::Json`
-            K::JsonEncString,
-            K::JsonEncInt,
-            K::JsonEncFloat,
-            K::JsonEncBool,
-            K::JsonEncNull,
-            K::JsonEncList,
-            K::JsonEncObject,
-            K::JsonEncEncode,
-            // Ipe.Json.Decode (2) — the in-memory `Value` seam: `value` (the
-            // identity `Decoder Value`) and `decodeValue` (run a decoder against
-            // a `Value`). Both are Ipê-new with no legacy oracle; `Value`
-            // positions map to `IrType::Json`.
-            K::JsonDecValue,
-            K::JsonDecDecodeValue,
-            // Uuid (3): `v4`/`v7` are `() -> Task Error String`
-            // (entropy is an effect, not a memoizable pure String); `parse` is
-            // the pure `String -> Maybe String` parser. Each is a hole
-            // (`kernel_ty` has no Uuid arm → `Ty::Var(u32::MAX)`), confirmed by
-            // `first_schemed_were_holes`.
-            K::UuidV4,
-            K::UuidV7,
-            K::UuidParse,
-            // List (9): the non-HOF combinators `append`/`concat`/
-            // `take`/`drop`/`zip`/`cons`/`isEmpty` plus the two HOFs
-            // `concatMap`/`indexedMap`. Canon anchored every `List.x` to
-            // `VarHome::Kernel`, but only 10 had a `KernelFn`+scheme — these nine
-            // were holes (`kernel_ty` had no arm → `Ty::Var(u32::MAX)`) and
-            // emitted IPE-L0108 at lower. Now schemed from their runtime + `.ipe`
-            // signatures; confirmed holes by `first_schemed_were_holes`.
-            K::ListAppend,
-            K::ListConcat,
-            K::ListTake,
-            K::ListDrop,
-            K::ListZip,
-            K::ListCons,
-            K::ListIsEmpty,
-            K::ListConcatMap,
-            K::ListIndexedMap,
-            // List HOFs any/all/find (3).
-            K::ListAny,
-            K::ListAll,
-            K::ListFind,
-            // List filterMap/sortBy (2).
-            K::ListFilterMap,
-            K::ListSortBy,
-            K::ListSort,
-            K::ListSortWith,
-            K::ListSingleton,
-            K::ListRepeat,
-            K::ListSum,
-            K::ListProduct,
-            K::ListMaximum,
-            K::ListMinimum,
-            K::ListUnique,
-            K::ListIntersperse,
-            K::ListPartition,
-            K::ListUnzip,
-            K::ListMap2,
-            K::ListMap3,
-            K::ListMap4,
-            K::ListMap5,
-            // Basics core Prelude (6 — slice).
-            K::BasicsNot,
-            K::BasicsIdentity,
-            K::BasicsAlways,
-            K::BasicsFst,
-            K::BasicsSnd,
-            K::BasicsModBy,
-            // Log info/debug/warn/error (4 — slice).
-            K::LogInfo,
-            K::LogDebug,
-            K::LogWarn,
-            K::LogError,
-            // Log *With (4 — Interpolable obligation on the attr list element).
-            K::LogInfoWith,
-            K::LogDebugWith,
-            K::LogWarnWith,
-            K::LogErrorWith,
-            // Io line-printers (Ipê-new — no legacy oracle).
-            K::IoPrintln,
-            K::IoEprintln,
-            // Io echo-suppressed line read (Ipê-new — no legacy oracle).
-            K::IoReadSecret,
-            // Debug.log (Ipê-new — dev-only; Stringify obligation on `a`).
-            K::DebugLog,
-            // Debug.todo / Debug.explain — Ipê-new dev-only; no legacy oracle.
-            K::DebugTodo,
-            K::DebugExplain,
-            // `Basics.clamp` — first-schemed hole; carries the `Comparable a`
-            // (Ord) obligation, base scheme in `stdlib_scheme`.
-            K::BasicsClamp,
-            // `{{expr}}` interpolation renderer — `Interpolable` obligation on `a`.
-            K::Interpolate,
-            // ── Basics numerics — negate/abs/sqrt/min/max ────────────
-            K::BasicsNegate,
-            K::BasicsAbs,
-            K::BasicsSqrt,
-            K::BasicsToFloat,
-            K::BasicsMin,
-            K::BasicsMax,
-            K::BasicsCompare,
-            // ── end Basics numerics ──────────────────────────────────
-            // Bitwise — Ipê-new (no legacy oracle); Int-only, runtime fns in
-            // `bitwise.rs`.
-            K::BitwiseAnd,
-            K::BitwiseOr,
-            K::BitwiseXor,
-            K::BitwiseComplement,
-            K::BitwiseShiftLeftBy,
-            K::BitwiseShiftRightBy,
-            K::BitwiseShiftRightZfBy,
-            // Random seeded (Generator primitives) — pure/reproducible draws in
-            // `random.rs` (`random_seeded_int`/`random_seeded_float`/
-            // `random_seeded_choice`).
-            K::RandomSeededInt,
-            K::RandomSeededFloat,
-            K::RandomSeededChoice,
-            // Result combinators that are first-schemed holes; `withDefault` /
-            // `map` are the RELOCATED pair, these two are first-schemed.
-            K::ResultAndThen,
-            K::ResultMapError,
-            // Result / Maybe applicative combinators (mapN / andMap /
-            // combine / traverse). All genuine holes (no legacy `kernel_ty`
-            // arm); runtime fns in `core.rs` (`result_map2` .. `result_traverse`,
-            // `maybe_map2` .. `maybe_combine`; `result_traverse` pre-existed).
-            K::ResultMap2,
-            K::ResultMap3,
-            K::ResultMap4,
-            K::ResultMap5,
-            K::ResultAndMap,
-            K::ResultCombine,
-            K::ResultTraverse,
-            K::ResultToMaybe,
-            K::ResultFromMaybe,
-            K::MaybeMap2,
-            K::MaybeMap3,
-            K::MaybeMap4,
-            K::MaybeMap5,
-            K::MaybeAndMap,
-            K::MaybeCombine,
-            K::MaybeIsJust,
-            K::MaybeIsNothing,
-            // Encoding (7): base64/url/percent/hex text codecs. Encoders
-            // `String -> String`, decoders `String -> Result Error String`.
-            // Each is a `Ty::Var(u32::MAX)` hole (`kernel_ty` has no Encoding
-            // arm), confirmed by `first_schemed_were_holes`. The runtime text
-            // path is UTF-8 (parity); byte round-tripping lives in
-            // `Ipe.Bytes`.
-            K::EncodingBase64Encode,
-            K::EncodingBase64Decode,
-            K::EncodingUrlEncode,
-            K::EncodingUrlDecode,
-            K::EncodingPercentDecode,
-            K::EncodingHexEncode,
-            K::EncodingHexDecode,
-            // Ipe.Html / Ipe.Ui / Ipe.Web rendering family (42).
-            // All genuine `Ty::Var(u32::MAX)` holes (legacy `kernel_ty` has no
-            // Html/Ui/Background/Border/Font arm). Verified vs runtime + lower
-            // `callee_arity` in docs/adr/0002-codegen-soundness-and-the-seal.md.
-            // `WebAppRouted` is EXCLUDED here — it is `REACHABLE_BUT_UNLOWERED`.
-            K::HtmlRender,
-            K::HtmlEscapeText,
-            K::HtmlEscapeAttr,
-            K::HtmlAttrToString,
-            K::UiNone,
-            K::UiText,
-            K::UiHtml,
-            K::UiCells,
-            K::UiCellsNone,
-            K::UiCellsText,
-            K::UiCellsEl,
-            K::UiCellsRow,
-            K::UiCellsColumn,
-            K::UiCellsCells,
-            K::TuiUiSpacing,
-            K::TuiUiPadding,
-            K::TuiUiAlignLeft,
-            K::TuiUiAlignRight,
-            K::TuiUiCenter,
-            K::TuiUiBold,
-            K::TuiUiUnderline,
-            K::TuiUiDim,
-            K::TuiUiReverse,
-            K::TuiUiColor,
-            K::TuiUiBg,
-            K::CliUiNone,
-            K::CliUiText,
-            K::CliUiLine,
-            K::CliUiLines,
-            K::CliUiBold,
-            K::CliUiUnderline,
-            K::CliUiDim,
-            K::CliUiReverse,
-            K::CliUiColor,
-            K::CliUiBg,
-            K::TermColorBlack,
-            K::TermColorRed,
-            K::TermColorGreen,
-            K::TermColorYellow,
-            K::TermColorBlue,
-            K::TermColorMagenta,
-            K::TermColorCyan,
-            K::TermColorWhite,
-            K::TermColorBrightBlack,
-            K::TermColorBrightRed,
-            K::TermColorBrightGreen,
-            K::TermColorBrightYellow,
-            K::TermColorBrightBlue,
-            K::TermColorBrightMagenta,
-            K::TermColorBrightCyan,
-            K::TermColorBrightWhite,
-            K::TermColorDefault,
-            K::TermColorRgb,
-            K::TermColorRgba,
-            K::UiWidget,
-            // The container / tagged-element primitives (first-schemed — no
-            // legacy). The layout / flow builders are pure Ipê over them.
-            K::UiNode,
-            K::UiTaggedNode,
-            K::UiSpacing,
-            K::UiPadding,
-            K::UiPaddingXY,
-            K::UiWidth,
-            K::UiHeight,
-            K::UiCenterX,
-            K::UiCenterY,
-            K::UiAlignLeft,
-            K::UiAlignRight,
-            K::UiAlignTop,
-            K::UiAlignBottom,
-            K::UiPointer,
-            K::UiClip,
-            K::UiScrollbars,
-            K::UiGridColumns,
-            K::BackgroundColor,
-            K::BackgroundImage,
-            K::BorderWidth,
-            K::BorderRounded,
-            K::BorderColor,
-            K::FontSize,
-            K::FontColor,
-            K::FontFamily,
-            K::FontBold,
-            K::FontItalic,
-            K::HtmlTextNode,
-            K::HtmlRawNode,
-            K::HtmlNode,
-            // Ipe.Html.Attributes retained primitives (first-schemed — no legacy).
-            K::HtmlAttribute,
-            K::HtmlBoolAttribute,
-            K::HtmlNoAttr,
-            // Ipe.Html.Events builders (first-schemed — no legacy).
-            K::HtmlOnClick,
-            K::HtmlOnFocus,
-            K::HtmlOnBlur,
-            K::HtmlOnMouseOver,
-            K::HtmlOnMouseOut,
-            K::HtmlOnSubmit,
-            K::HtmlOnInput,
-            K::HtmlOnChange,
-            K::HtmlOnKeyDown,
-            K::HtmlOnKeyUp,
-            K::HtmlOnBool,
-            // `Html.Unsafe.unsafeScript` — Ipê-new inline-`<script>` escape hatch,
-            // no legacy oracle, so it is FIRST_SCHEMED (schemed in `stdlib_scheme`).
-            K::HtmlScriptNode,
-            // `CssSafety.sanitizeRawBody` — Ipê-new raw/keyframes-body gate over
-            // the audited `css_safety` policy (`css_unescape` + whitespace-strip),
-            // no legacy oracle, so it is FIRST_SCHEMED (schemed in `stdlib_scheme`).
-            K::CssSafetySanitizeRawBody,
-            // NB: HtmlStyleNode is NOT here — it is RELOCATED (`Html.styleNode`
-            // is schemed in the legacy `kernel_ty` table, F7), so its parity is
-            // checked by `stdlib_scheme_matches_legacy`.
-            // ── Tier 1: extended Ipe.Ui / Font / Background / Border builders ──
-            K::UiSquare,
-            K::UiWidescreen,
-            K::UiCinemascope,
-            K::UiAspectRatio,
-            K::UiAspectRatioWH,
-            K::UiHtmlAttribute,
-            K::UiName,
-            K::UiStyle,
-            K::UiTransitionRaw,
-            K::UiGridTracksRaw,
-            K::UiAnimateRaw,
-            // Breakpoint
-            K::UiBreakpoint,
-            // `Ui.mediaQuery` — routes through the `style_inject::build_mq`
-            // consumer.
-            K::UiMediaQuery,
-            K::UiMobile,
-            K::UiTablet,
-            K::UiDesktop,
-            K::UiDarkMode,
-            K::UiLightMode,
-            K::UiReducedMotion,
-            K::BackgroundHoverColor,
-            K::BackgroundFocusColor,
-            K::BackgroundActiveColor,
-            K::BackgroundDisabledColor,
-            K::BorderSolid,
-            K::BorderDashed,
-            K::BorderDotted,
-            K::BorderHoverColor,
-            K::BorderFocusColor,
-            K::BorderActiveColor,
-            K::BorderHoverWidth,
-            K::BorderHoverRounded,
-            K::FontWeight,
-            K::FontSemiBold,
-            K::FontRegular,
-            K::FontLight,
-            K::FontExtraBold,
-            K::FontBlack,
-            K::FontUnderline,
-            K::FontNoDecoration,
-            K::FontLineThrough,
-            K::FontLetterSpacing,
-            K::FontWordSpacing,
-            K::FontAlignLeft,
-            K::FontAlignRight,
-            K::FontAlignCenter,
-            K::FontCenter,
-            K::FontJustify,
-            K::FontSansSerif,
-            K::FontSerif,
-            K::FontMonospace,
-            K::FontHoverColor,
-            K::FontFocusColor,
-            K::FontActiveColor,
-            K::FontDisabledColor,
-            K::FontHoverSize,
-            // Ipe.Terminal line-oriented app-entry.
-            K::TerminalAppLines,
-            // Ipe.Tea view-less worker app-entry (const-schemed via `WORKER_APP`).
-            K::TeaWorker,
-            // ── Ipe.Auth (13 kernels) — schemed + lowered ──
-            K::AuthHashPassword,
-            K::AuthHashPasswordCost,
-            K::AuthVerifyPassword,
-            K::AuthPasswordStrength,
-            K::AuthSignToken,
-            K::AuthVerifyToken,
-            K::AuthRegister,
-            K::AuthLogin,
-            K::AuthSetRole,
-            K::AuthSubject,
-            K::AuthClaim,
-            K::AuthHasRole,
-            K::AuthMemberOf,
-            // ── Ipe.Http.Server.Stream (4 kernels) ─────────────────────────
-            K::StreamStream,
-            K::StreamEmit,
-            K::StreamFinish,
-            K::StreamWithContentType,
-            // ── Ipe.Http.Stream (4 kernels) ───────────────────────────
-            K::HttpStreamOpen,
-            K::HttpStreamForEachChunk,
-            K::HttpStreamClose,
-            K::HttpStreamChunks,
-            // ── Ipe.Http.Server.WebSocket (12 kernels) ─────────────────────
-            K::WsDefaultCfg,
-            K::WsWithOnConnect,
-            K::WsWithOnMessage,
-            K::WsWithOnClose,
-            K::WsWithOnError,
-            K::WsWithMaxMessageBytes,
-            K::WsWithOriginPatterns,
-            K::WsUpgrade,
-            K::WsSendToClient,
-            K::WsSendBinaryToClient,
-            K::WsBroadcast,
-            K::WsCloseClient,
-            // ── Ipe.WebSocket — outbound WebSocket client (7 kernels) ──
-            K::WebSocketConnect,
-            K::WebSocketConnectWith,
-            K::WebSocketSend,
-            K::WebSocketSendBinary,
-            K::WebSocketClose,
-            K::WebSocketCloseWithCode,
-            K::SubSubscribeWebSocket,
-            // ── Ipe.Ffi.Js — the raw typed transport across the Ipê↔JS seam ──
-            K::JsSend,
-            K::JsSubscribe,
-            K::JsRequest,
-            K::JsOpenSession,
-            K::JsSessionFrames,
-            K::JsSendToSession,
-            K::JsCloseSession,
-            // ── Ipe.Process — subprocess execution (no shell) ──
-            K::ProcessRun,
-            K::ProcessRunWith,
-            K::ProcessRunInPty,
-            // ── Ipe.Env — build-time-embedded public config ──
-            K::EnvPublic,
-            // ── Ipe.Ui.Region — all 8 landmark/live-region attrs ──
-            K::RegionMainContent,
-            K::RegionNavigation,
-            K::RegionFooter,
-            K::RegionAside,
-            K::RegionHeading,
-            K::RegionLabel,
-            K::RegionAnnounce,
-            K::RegionAnnounceUrgently,
-            // ── Ui.describe + desc* batch ──
-            K::UiDescribe,
-            K::UiDescNone,
-            K::UiDescParagraph,
-            K::UiDescMain,
-            K::UiDescNavigation,
-            K::UiDescContentInfo,
-            K::UiDescComplementary,
-            K::UiDescLivePolite,
-            K::UiDescLiveAssertive,
-            K::UiDescHeading,
-            K::UiDescLabel,
-            // ── Ipe.Ui.Input ───────────────────────────────────────────
-            K::InputLabelAbove,
-            K::InputLabelBelow,
-            K::InputLabelLeft,
-            K::InputLabelRight,
-            K::InputLabelHidden,
-            K::InputPlaceholder,
-            K::InputText,
-            K::InputMultiline,
-            K::InputEmail,
-            K::InputUsername,
-            K::InputSearch,
-            K::InputCurrentPassword,
-            K::InputNewPassword,
-            K::InputCheckbox,
-            K::InputSlider,
-            K::InputOption,
-            K::InputRadio,
-            K::InputRadioRow,
-            // ── Ipe.Ui.Lazy ────────────────────────────────────────────
-            K::LazyLazy,
-            K::LazyLazy2,
-            K::LazyLazy3,
-            K::LazyLazy4,
-            K::LazyLazy5,
-            // ── TEA pub/sub: Cmd.publish / Cmd.publishNoEcho ──────────────
-            // Genuine holes — no legacy `kernel_ty` arm. `"publish"` /
-            // `"publishNoEcho"` are registered in canon QUALIFIERS ("Cmd"
-            // entry) and flow through lower + emit.
-            K::CmdPublish,
-            K::CmdPublishNoEcho,
-            // ── PubSub.topic — Ipê-new typed-topic constructor (`String -> Topic
-            // a`); no legacy `kernel_ty` arm. Erases to the name String at emit. ─
-            K::PubSubTopic,
-            // ── Ui.link + Border.widthEach ────────────────────────────────────
-            // No legacy `kernel_ty` entry — pure holes.
-            K::UiLink,
-            K::BorderWidthEach,
-            K::BorderShadow,
-            K::BorderGlow,
-            K::BorderInnerShadow,
-            // ── 20 Ipe.Ui / Ipe.Html / Background kernels — the
-            // exhaustiveness gate list. No legacy `kernel_ty` entry — pure
-            // holes.
-            K::UiImage,
-            K::UiPaddingEach,
-            K::UiClipX,
-            K::UiClipY,
-            K::UiScrollbarX,
-            K::UiScrollbarY,
-            K::UiOnFile,
-            K::HtmlToString,
-            K::HtmlVoidNode,
-            K::HtmlDoctype,
-            K::HtmlTitleNode,
-            K::BackgroundLinearGradient,
-            K::UiOnPseudo,
-            K::UiHover,
-            K::UiFocus,
-            K::UiFocusVisible,
-            K::UiActive,
-            K::UiDisabled,
-            // ── Ipe.Ui.Keyed (column + row) ──────────────────────────────────
-            K::KeyedColumn,
-            K::KeyedRow,
-            // ── Ipe.Decimal (40 kernels) ──────────────────────────────────────
-            K::DecZero,
-            K::DecOne,
-            K::DecOneHundred,
-            K::DecFromString,
-            K::DecFromInt,
-            K::DecFromFloat,
-            K::DecFromMinor,
-            K::DecToString,
-            K::DecToStringFixed,
-            K::DecToFloat,
-            K::DecToInt,
-            K::DecToMinor,
-            K::DecAdd,
-            K::DecSub,
-            K::DecMul,
-            K::DecDiv,
-            K::DecMod,
-            K::DecNeg,
-            K::DecAbs,
-            K::DecFloor,
-            K::DecCeil,
-            K::DecRound,
-            K::DecRoundHalfUp,
-            K::DecTruncate,
-            K::DecCompare,
-            K::DecEq,
-            K::DecNeq,
-            K::DecLt,
-            K::DecLte,
-            K::DecGt,
-            K::DecGte,
-            K::DecMin,
-            K::DecMax,
-            K::DecIsZero,
-            K::DecIsPositive,
-            K::DecIsNegative,
-            K::DecPercentOf,
-            K::DecAddPercent,
-            K::DecSubPercent,
-            K::DecFormatWith,
-            // ── Ipe.Money (11) ─────────────────────────────────────────────────
-            K::MoneyMinorUnits,
-            K::MoneySymbol,
-            K::MoneyCurrencyName,
-            K::MoneyIsKnownCurrency,
-            K::MoneyFormat,
-            K::MoneyFormatWithCode,
-            K::MoneyAllocate,
-            K::MoneySetRate,
-            K::MoneyGetRate,
-            K::MoneyHasRate,
-            K::MoneyClearRates,
-            // ── Ipe.Db.Sql — SqlFragment builder (23) ──────────────
-            K::SqlColumn,
-            // Ipe.Db.Unsafe.unsafeFragment — the un-validated anti-`Sql.column`.
-            K::SqlUnsafeFragment,
-            K::SqlParam,
-            K::SqlInt,
-            K::SqlString,
-            K::SqlFloat,
-            K::SqlBool,
-            K::SqlEq,
-            K::SqlNe,
-            K::SqlGt,
-            K::SqlLt,
-            K::SqlGte,
-            K::SqlLte,
-            K::SqlAnd,
-            K::SqlOr,
-            K::SqlNot,
-            K::SqlIsNull,
-            K::SqlIsNotNull,
-            K::SqlInList,
-            K::SqlLike,
-            K::SqlStartsWith,
-            // Correlated-subquery existence test (Ipê-new, no legacy oracle).
-            K::SqlExists,
-            // Column-masking projection term (Ipê-new, no legacy oracle).
-            K::SqlMaskedColumn,
-            K::DbFindWhere,
-            // NULL-preserving projected read for column masking (Ipê-new).
-            K::DbFindWhereMasked,
-            K::DbFindJoin,
-            K::DbFindProjection,
-            K::DbFindJoinOrdered,
-            K::DbFindProjectionOrdered,
-            K::DbDeleteWhere,
-            K::DbUpdateWhere,
-            // Cross-backend `ON CONFLICT … DO UPDATE` upsert (Ipê-new, no legacy oracle).
-            K::DbUpsertFields,
-            // Policy-checked secured writes (Store-private, Ipê-new).
-            K::DbInsertFieldsChecked,
-            K::DbUpdateWhereChecked,
-            // Two-store inner-join constructor (getter-arrow scheme, Ipê-new).
-            K::StoreJoin,
-            // Single-column projection over a join (getter-arrow scheme, Ipê-new).
-            K::StoreSelect,
-            // Literal-value projection element (Ipê-new, no legacy oracle).
-            K::StoreLiteral,
-            // Unary text projection operators (Ipê-new, no legacy oracle).
-            K::StoreUpper,
-            K::StoreLower,
-            // Binary coalesce projection operator (Ipê-new, no legacy oracle).
-            K::StoreCoalesce,
-            // Binary arithmetic projection operators (Ipê-new, no legacy oracle).
-            K::StoreAdd,
-            K::StoreSub,
-            K::StoreMul,
-            // Typed accessor query leaves (getter-arrow schemes, Ipê-new).
-            K::StoreEqCol,
-            K::StoreEqBy,
-            // Accessor-typed comparison leaves (Ipê-new, same burndown family).
-            K::StoreNeqCol,
-            K::StoreNeqBy,
-            K::StoreGtCol,
-            K::StoreGtBy,
-            K::StoreGteCol,
-            K::StoreGteBy,
-            K::StoreLtCol,
-            K::StoreLtBy,
-            K::StoreLteCol,
-            K::StoreLteBy,
-            K::StoreLike,
-            K::StoreStartsWith,
-            K::StoreIsNull,
-            K::StoreNotNull,
-            K::StoreInListCol,
-            K::StoreInListBy,
-            // Accessor-typed column-spec builders (Ipê-new).
-            K::StorePrimaryKey,
-            K::StoreSerial,
-            K::StoreUnique,
-            K::StoreDefaultNow,
-            K::StoreTouchOnUpdate,
-            K::StoreDefaultText,
-            K::StoreDefaultInt,
-            K::StoreCompositePrimaryKey2,
-            K::StoreCompositePrimaryKey3,
-            // Row-security policy builders (Ipê-new).
-            K::StoreOwnerColumn,
-            K::StoreImmutable,
-            // Column-masking policy refinement (Ipê-new, no legacy oracle).
-            K::StoreMask,
-            // Correlated-subquery row-security (Ipê-new, no legacy oracle).
-            K::StoreCorrelate,
-            K::StoreExistsIn,
-            // ORDER BY modifiers (Ipê-new, no legacy oracle).
-            K::StoreOrderByLeft,
-            K::StoreOrderByRight,
-            // `Db.Decode.money`, `Db.Decode.decimal`, and `Db.Decode.bytes` —
-            // Ipê-new kernels (the ancestor has no DbDec money/decimal/bytes
-            // routes), closing genuine holes rather than relocating legacy
-            // `kernel_ty` schemes. Their DbDec siblings are RELOCATED; these
-            // are deliberately not.
-            K::DbDecMoney,
-            K::DbDecDecimal,
-            K::DbDecBytes,
-            // ── Ipe.Secret (4) ─────────────────────────────
-            K::SecretFromString,
-            K::SecretReveal,
-            // `Secret.use : Secret -> (String -> a) -> a` — Ipê-new scoped
-            // consume (no legacy oracle); the polymorphic higher-order arm.
-            K::SecretUse,
-            K::SecretRedacted,
-            // ── Ipe.Regex (6) ─────────────────────────────────────
-            K::RegexCompile,
-            K::RegexMatch,
-            K::RegexFind,
-            K::RegexFindAll,
-            K::RegexReplace,
-            K::RegexSplit,
-            // ── Ipe.Path (8) ──────────────────────────────────────
-            K::PathFromString,
-            K::PathToString,
-            K::PathBase,
-            K::PathDir,
-            K::PathExt,
-            K::PathIsAbsolute,
-            K::PathUnder,
-            K::PathAbsolute,
-            // ── Ipe.Trace (3) ──────────────────────────────────────────
-            K::TraceSpan,
-            K::TraceEvent,
-            K::TraceAttr,
-            // ── Ipe.Compression (4) ────────────────────────────────────
-            K::CompressionGzip,
-            K::CompressionGunzip,
-            K::CompressionZstdCompress,
-            K::CompressionZstdDecompress,
-            // ── Ipe.Csv (5) ────────────────────────────────────────────
-            K::CsvParse,
-            K::CsvParseWithDelimiter,
-            K::CsvEncode,
-            K::CsvEncodeWithDelimiter,
-            K::CsvParseStreamFromFile,
-            // ── Ipe.Cache (8) ──────────────────────────────────────────
-            K::CacheNewRaw,
-            K::CacheGet,
-            K::CachePut,
-            K::CacheRemove,
-            K::CacheClear,
-            K::CacheSize,
-            K::CacheStats,
-            K::CacheDestroyRaw,
-            // ── Ipe.Config (16) ────────────────────────────────────
-            K::ConfigString,
-            K::ConfigInt,
-            K::ConfigFloat,
-            K::ConfigBool,
-            K::ConfigNullable,
-            K::ConfigField,
-            K::ConfigAt,
-            K::ConfigList,
-            K::ConfigSucceed,
-            K::ConfigFail,
-            K::ConfigMap,
-            K::ConfigAndThen,
-            K::ConfigMap2,
-            K::ConfigMap3,
-            K::ConfigMap4,
-            K::ConfigMap5,
-            K::ConfigMap6,
-            K::ConfigMap7,
-            K::ConfigMap8,
-            K::ConfigOneOf,
-            K::ConfigIndex,
-            K::ConfigKeyValuePairs,
-            K::ConfigMaybe,
-            K::ConfigDict,
-            K::ConfigDecodeToml,
-            K::ConfigDecodeYaml,
-            K::ConfigDecodeJson,
-            K::ConfigLoadFromFile,
-            // ── Ipe.Email (1) ──────────────────────────────────────────
-            K::EmailSend,
-            // ── Ipe.Crypto typed-key newtypes (9) ──────────────────────
-            K::CryptoKeyFromString,
-            K::CryptoKeyFromBytes,
-            K::CryptoMacToHex,
-            K::CryptoMacFromHex,
-            K::CryptoDigestToBytes,
-            K::CryptoDigestToHex,
-            K::CryptoHmacSha256WithKey,
-            K::CryptoHmacSha512WithKey,
-            K::CryptoVerifyHmacSha256,
-            // ── Ipe.Email.EmailAddress (2) ──────────────────────────────
-            K::EmailAddressParse,
-            K::EmailAddressToString,
-            // ── Ipe.Url (15) ────────────────────────────────────────
-            K::UrlFromString,
-            K::UrlToString,
-            K::UrlScheme,
-            K::UrlHost,
-            K::UrlPort,
-            K::UrlPath,
-            K::UrlQuery,
-            K::UrlFragment,
-            K::UrlSchemeShown,
-            K::UrlBuildQuery,
-            K::UrlRelativeParse,
-            K::UrlRelativePath,
-            K::UrlRelativeQuery,
-            K::UrlRelativeFragment,
-            K::UrlRelativeToString,
-            // ── Ipe.Locale (4) ──────────────────────────────────────────
-            K::LocaleFromTag,
-            K::LocaleToTag,
-            K::StringToUpperIn,
-            K::StringToLowerIn,
-            // ── Ipe.PubSub (2) ─────────────────────────────────────
-            // Runtime exists, emit arm present (`pubsub_publish::<_, IpeError>`),
-            // scheme `String -> a -> Task Error Int`.
-            K::PubSubPublish,
-            K::PubSubPublishNoEcho,
-            // ── TEA: Cmd.map / Sub.map (2) ─────────────────────────
-            // Ipê-new (no legacy oracle): `(a -> msg) -> Cmd a -> Cmd msg` and
-            // the `Sub` twin. Runtime `cmd_map` / `sub_map`, emit arm in
-            // `emit_tea_call`.
-            K::CmdMap,
-            K::SubMap,
-            // ── TEA: shape-owned terminal input subscriptions (2) ─────
-            // Ipê-new: `Tui.Sub.onKey : (KeyEvent -> msg) -> Sub msg` and
-            // `Cli.Sub.onLine : (String -> msg) -> Sub msg`. Runtime
-            // `tui_sub_on_key` / `cli_sub_on_line`, emit arm in `emit_tea_call`.
-            K::TuiSubOnKey,
-            K::CliSubOnLine,
-            // ── Task combinators map2..5 + attempt (Ipê-new) ───────
-            // `map2..5` combine independent tasks; `attempt` bridges a Task into
-            // a Cmd (emit arm in `emit_tea_call`, runtime `cmd_perform`).
-            K::TaskMap2,
-            K::TaskMap3,
-            K::TaskMap4,
-            K::TaskMap5,
-            K::TaskAttempt,
-            // `loop` runs a step to `Done` under a ceiling (Ipê-new).
-            K::TaskLoop,
-            // `Web.embed : WebConfig -> WebApp` — Ipê-new (no legacy oracle);
-            // a mountable web-app handle sharing `Web.tea`'s cfg scheme.
-            K::WebEmbed,
-            // `Web.pageLink : List (WebRoute page) -> List (Attribute msg) ->
-            // { to : page, current : page, label : Element msg } -> Element msg`
-            // — Ipê-new (no legacy oracle); its scheme lives in `stdlib_scheme`.
-            K::WebPageLink,
-            // ── Ipe.App runtime-config front door (8, Ipê-new) ──────────────
-            K::WebAppWith,
-            K::AppFromEnv,
-            K::AppFromEnvRequired,
-            K::HostBind,
-            K::LogLevelSetting,
-            K::DbUrlSetting,
-            K::ConsoleAdminToken,
-            K::ConsoleIngestToken,
-            K::ConsoleMetricsToken,
-            K::WebCsrf,
-            K::WebSessionTtl,
-            K::WebAuthMaxLifetime,
-            K::WebAuthSlideWindow,
-            K::WebAuthRevocationMode,
-            // Config-tag ADT constructors — nullary values of the
-            // closed `HostMode` / `LogLevel` / `CsrfMode` / `RevocationMode` types,
-            // projected to a raw `Int` tag at emit.
-            K::HostLoopback,
-            K::HostAllInterfaces,
-            K::HostEnvDriven,
-            K::LevelDebug,
-            K::LevelInfo,
-            K::LevelWarn,
-            K::LevelError,
-            K::WebCsrfStrict,
-            K::WebCsrfInherit,
-            K::WebRevocationOff,
-            K::WebRevocationStore,
-            // `Server.mountApp : String -> WebApp -> Route` — Ipê-new (no legacy
-            // oracle); mounts an embedded web app into the shared server router.
-            K::ServerMountApp,
-            // `Server.withRevocation : RevocationMode -> AuthConfig -> AuthConfig` —
-            // Ipê-new (no legacy oracle); arms the revocation gate on an auth config.
-            K::ServerWithRevocation,
-            // `Auth.Revocation` management kernels (4) — Ipê-new (no legacy oracle):
-            // `revokeUser`/`revokeSession`/`restoreUser` are
-            // `Principal -> String -> Task Error ()`;
-            // `isRevoked` is `String -> Task Error Bool`.
-            K::AuthRevocationRevokeUser,
-            K::AuthRevocationRevokeSession,
-            K::AuthRevocationRestoreUser,
-            K::AuthRevocationIsRevoked,
-            // ── Ipe.Color constructor kernels (Ipê-new, no legacy oracle) ──
-            K::ColorRgb,
-            K::ColorRgba,
-            K::ColorHsl,
-            K::ColorHsla,
-            K::ColorWhite,
-            K::ColorBlack,
-            K::ColorRed,
-            K::ColorGreen,
-            K::ColorBlue,
-            K::ColorTransparent,
-            // Ipe.Color accessors + manipulation
-            K::ColorToCss,
-            K::ColorToCssRgba,
-            K::ColorToHex,
-            K::ColorLuminance,
-            K::ColorWithAlpha,
-            K::ColorMix,
-            K::ColorBlend,
-            K::ColorLighten,
-            K::ColorDarken,
-            K::ColorSaturate,
-            K::ColorDesaturate,
-            K::ColorRotateHue,
-            K::ColorComplementary,
-            K::ColorGrayscale,
-            // Ipe.Color a11y / profile / parse kernels (S3)
-            K::ColorFromHex,
-            K::ColorFromName,
-            K::ColorTrueColorProfile,
-            K::ColorAnsi256Profile,
-            K::ColorAnsi16Profile,
-            K::ColorNoColorProfile,
-            K::ColorToAnsi,
-            K::ColorWcagAa,
-            K::ColorWcagAaa,
-            K::ColorNormalText,
-            K::ColorLargeText,
-            K::ColorContrastRatio,
-            K::ColorReadableTextOn,
-            K::ColorMeetsWcag,
-            K::ColorMaximumContrast,
-            K::ColorProtanopia,
-            K::ColorDeuteranopia,
-            K::ColorTritanopia,
-            K::ColorSimulate,
-            // Ipe.Db.Location — the typed location `Db.open` takes (Ipê-new).
-            K::DbLocationFile,
-            K::DbLocationMemory,
-            K::DbLocationDsn,
-        ]
-    };
-
-    /// REACHABLE-BUT-UNLOWERED kernels: they HAVE a runtime fn AND a canon
-    /// qualifier (so a user program can name them — distinct from
-    /// `KNOWN_UNBACKED`, which has no runtime fn), but their LOWERING is not yet
-    /// implemented, so `stdlib_scheme` intentionally leaves them un-schemed and a
-    /// caller fails closed. `Web.appRouted` lowering is `Feature::RoutedWebApp`
-    /// unsupported (`lower.rs`); its type is a closed config record, not a simple
-    /// curried `Ty`. When routed-live lowering lands it moves to `FIRST_SCHEMED`
-    /// with the dedicated `Ty::Record` arm (design table Option A). Excluded from
-    /// `stdlib_scheme_total_over_reachable` until then.
-    const REACHABLE_BUT_UNLOWERED: &[StdlibKernel] = {
-        use StdlibKernel as K;
-        &[K::WebAppRouted]
-    };
-
-    /// KNOWN-UNBACKED kernels: present in `StdlibKernel::ALL` (so they carry a
-    /// registry index) but deliberately NEVER schemed. These are the
-    /// `Ipe.Remote` kernels, read from their SSOT
-    /// `StdlibKernel::REMOTE_INTERCEPTED`: none has a lowering, emit arm or
-    /// runtime function yet, so every reference is refused (IPE-L0108). Do NOT
-    /// scheme a kernel into `FIRST_SCHEMED` before its runtime function and emit
-    /// arm exist — that forges an exit-0 path to an unbacked kernel (SEAL
-    /// violation). Enforced by `known_unbacked_never_schemed`.
-    const KNOWN_UNBACKED: &[StdlibKernel] = &StdlibKernel::REMOTE_INTERCEPTED;
-
-    /// KNOWN-UNBACKED kernels are in `ALL`, are disjoint from the migrated
-    /// sets, and `stdlib_scheme` returns `None` for them. Pins the deliberate
-    /// unbacked exclusion so a future accidental scheme (an exit-0 path to a
-    /// non-existent runtime fn) fails loudly here.
-    #[test]
-    fn known_unbacked_never_schemed() {
-        let mut interner = Interner::new();
-        let builtins = make_builder(&mut interner);
-        let mut uf = UnionFind::<Content>::new();
-        let builder = Builder::for_scheme_table(&mut uf, &interner, builtins);
-
-        for &k in KNOWN_UNBACKED {
-            assert!(
-                StdlibKernel::ALL.contains(&k),
-                "{k:?} must be in ALL to carry a registry index",
-            );
-            assert!(
-                !RELOCATED.contains(&k) && !FIRST_SCHEMED.contains(&k),
-                "{k:?} is KNOWN-UNBACKED and must not be in RELOCATED/FIRST_SCHEMED",
-            );
-            assert!(
-                builder.resolve_scheme(k.def().scheme).is_none(),
-                "{k:?} is KNOWN-UNBACKED (no runtime fn, qualifier not in \
-                 qual_vars) and must NOT be schemed — a scheme forges an exit-0 \
-                 path to an unbacked kernel.",
-            );
-        }
-
-        // REACHABLE_BUT_UNLOWERED is a bounded escape hatch, not a dumping
-        // ground: each entry must be in ALL, return `None` (un-schemed, fails
-        // closed for callers), and be disjoint from the other three buckets.
-        for &k in REACHABLE_BUT_UNLOWERED {
-            assert!(
-                StdlibKernel::ALL.contains(&k),
-                "{k:?} must be in ALL to carry a registry index",
-            );
-            assert!(
-                builder.resolve_scheme(k.def().scheme).is_none(),
-                "{k:?} is REACHABLE_BUT_UNLOWERED and must NOT be schemed until \
-                 its lowering lands (a caller must fail closed, not type-check).",
-            );
-            assert!(
-                !RELOCATED.contains(&k)
-                    && !FIRST_SCHEMED.contains(&k)
-                    && !KNOWN_UNBACKED.contains(&k),
-                "{k:?} is REACHABLE_BUT_UNLOWERED and must be disjoint from the \
-                 other classification buckets.",
-            );
-        }
-    }
+    use ipe_kernels::{FieldTag, SchemeStatus, StdlibKernel};
 
     /// Build a scheme-test `Builder` plus the pre-interned `(qualifier, name)`
     /// symbol for every `StdlibKernel::ALL` variant, in lockstep order.
@@ -1548,42 +18,52 @@ mod registry_phase_c_tests {
         Builtins::new(interner).expect("Builtins::new must not fail in tests")
     }
 
-    // `kernel_ty` is deleted, so a two-source `stdlib_scheme_matches_legacy`
-    // parity check is structurally impossible. `migrated_set_burndown` pins the
-    // exact Some set (RELOCATED ∪ FIRST_SCHEMED ⟺ Some), which subsumes both
-    // "every RELOCATED kernel is Some" and "every Some scheme is classified
-    // RELOCATED or FIRST_SCHEMED". The `first_schemed_were_holes` test below
-    // holds the classify guard (RELOCATED ∩ FIRST_SCHEMED = ∅), and the golden
-    // suite exercises each RELOCATED scheme's emit.
+    /// Whether constraining a reference to `kernel` is refused with IPE-L0108.
+    fn refused_l0108(
+        builder: &mut Builder<'_>,
+        kernel: StdlibKernel,
+        dummy: ipe_intern::Symbol,
+    ) -> bool {
+        let constrained = builder.constrain_var_kernel(Some(kernel), dummy, dummy, Span::DUMMY);
+        builder.constraints.clear();
+        constrained.is_err_and(|err| err.code() == ipe_diagnostics::IPE_L0108)
+    }
 
-    /// A was-a-hole oracle (`FIRST_SCHEMED` kernel had NO legacy scheme,
-    /// `kernel_ty` → the un-typed sentinel) is not checkable — the legacy
-    /// table is deleted. What stays checkable is that `FIRST_SCHEMED` and
-    /// `RELOCATED` are DISJOINT (a scheme is a hole XOR a relocation, never
-    /// both) and that every `FIRST_SCHEMED` kernel is actually schemed.
-    /// Disjointness is NOT implied by `migrated_set_burndown` (an overlapping
-    /// kernel still satisfies the union membership), so this is a genuine
-    /// independent guard.
+    /// The kernels of `ALL` whose scheme column matches `status`.
+    fn rows_with(status: fn(SchemeStatus) -> bool) -> Vec<StdlibKernel> {
+        StdlibKernel::ALL
+            .iter()
+            .copied()
+            .filter(|k| status(k.scheme_status()))
+            .collect()
+    }
+
+    /// Every `Unbacked` row's reference is refused with IPE-L0108, read by
+    /// code and keyed on the row's state; a `Schemed` row constrains.
     #[test]
-    fn first_schemed_were_holes() {
+    #[allow(clippy::expect_used)] // interning a fresh one-letter symbol cannot fail
+    fn known_unbacked_is_refused_l0108() {
         let mut interner = Interner::new();
         let builtins = make_builder(&mut interner);
+        let dummy = interner.intern("_").expect("intern placeholder symbol");
         let mut uf = UnionFind::<Content>::new();
-        let builder = Builder::for_scheme_table(&mut uf, &interner, builtins);
-        for &k in FIRST_SCHEMED {
-            assert!(
-                !RELOCATED.contains(&k),
-                "FIRST_SCHEMED {k:?} is ALSO in RELOCATED — a kernel is a hole \
-                 XOR a relocation, never both; classify it into exactly one \
-                 bucket.",
-            );
-            assert!(
-                builder.resolve_scheme(k.def().scheme).is_some(),
-                "FIRST_SCHEMED {k:?} does not resolve to a scheme — a \
-                 first-schemed kernel must actually be schemed (via its table arm \
-                 or, once migrated, its structural `TyShape`).",
-            );
-        }
+        let mut builder = Builder::for_scheme_table(&mut uf, &interner, builtins);
+        builder.current_home = crate::ModuleHome::new(vec![dummy]);
+        let unbacked = rows_with(|s| matches!(s, SchemeStatus::Unbacked));
+        assert!(!unbacked.is_empty(), "the registry carries Unbacked rows");
+        let admitted: Vec<StdlibKernel> = unbacked
+            .into_iter()
+            .filter(|&k| !refused_l0108(&mut builder, k, dummy))
+            .collect();
+        assert_eq!(
+            admitted,
+            [],
+            "Unbacked rows that were not refused with IPE-L0108"
+        );
+        assert!(
+            !refused_l0108(&mut builder, StdlibKernel::LogInfo, dummy),
+            "a Schemed row constrains",
+        );
     }
 
     /// The interned `RetryPolicy` field symbols must resolve to exactly the
@@ -1653,27 +133,26 @@ mod registry_phase_c_tests {
         );
     }
 
-    /// Condition 4 — monotone burndown. Scheme resolution returns `Some` for
-    /// EXACTLY `RELOCATED ∪ FIRST_SCHEMED` and `None` for every other variant.
-    /// Pins the migrated set so an accidental over- or under-migration is caught.
+    /// Scheme resolution returns `Some` for exactly the `Schemed` rows.
     ///
-    /// Resolution is read through [`Builder::resolve_scheme`] — the same adapter
-    /// inference and [`kernel_type_table`] use, which interprets each schemed
-    /// kernel's `TyShape` — so the burndown tracks the true schemed set.
+    /// Resolution is read through [`Builder::resolve_scheme`], the same adapter
+    /// inference and [`kernel_type_table`] use, so the check tracks the true
+    /// schemed set against the row's scheme column.
     #[test]
-    fn migrated_set_burndown() {
+    fn resolution_follows_the_scheme_column() {
         let mut interner = Interner::new();
         let builtins = make_builder(&mut interner);
         let mut uf = UnionFind::<Content>::new();
         let builder = Builder::for_scheme_table(&mut uf, &interner, builtins);
 
         for &k in StdlibKernel::ALL {
-            let migrated = builder.resolve_scheme(k.def().scheme).is_some();
-            let expected = RELOCATED.contains(&k) || FIRST_SCHEMED.contains(&k);
+            let resolved = builder.resolve_scheme(k.def().scheme).is_some();
+            let schemed = matches!(k.scheme_status(), SchemeStatus::Schemed(_));
             assert_eq!(
-                migrated, expected,
-                "resolve_scheme({k:?}).is_some() = {migrated} but \
-                 RELOCATED∪FIRST_SCHEMED membership = {expected}",
+                resolved,
+                schemed,
+                "resolve_scheme({k:?}).is_some() = {resolved}, but its row is {:?}",
+                k.scheme_status(),
             );
         }
     }
@@ -1711,8 +190,8 @@ mod registry_phase_c_tests {
     }
 
     /// The registry-vs-table boundary: a table row is `Unschemed` exactly when
-    /// the registry declares no scheme shape, and every KNOWN-UNBACKED kernel
-    /// is an explicit `Unschemed` row.
+    /// the registry declares no scheme shape, and every `Unbacked` row is an
+    /// explicit `Unschemed` row.
     #[test]
     fn table_unschemed_iff_registry_shape_absent() {
         let mut interner = Interner::new();
@@ -1730,13 +209,14 @@ mod registry_phase_c_tests {
             table
                 .rows()
                 .any(|(_, scheme)| matches!(scheme, KernelScheme::Unschemed)),
-            "the live table must carry an Unschemed row (KNOWN_UNBACKED pins one)",
+            "the live table must carry an Unschemed row (the Unbacked rows pin one)",
         );
-        for &k in KNOWN_UNBACKED {
+        for k in rows_with(|s| !matches!(s, SchemeStatus::Schemed(_))) {
             assert_eq!(
                 table.scheme(k),
                 Some(&KernelScheme::Unschemed),
-                "{k:?} is KNOWN-UNBACKED and must be an explicit Unschemed row",
+                "{k:?} is {:?} and must be an explicit Unschemed row",
+                k.scheme_status(),
             );
         }
     }
@@ -1802,7 +282,7 @@ mod registry_phase_c_tests {
     /// The arity ↔ scheme coherence tripwire (the declared-but-mis-schemed
     /// drift catcher).
     ///
-    /// For every schemed kernel in [`StdlibKernel::ALL`], resolve its scheme
+    /// For every `Schemed` row in [`StdlibKernel::ALL`], resolve its scheme
     /// THROUGH the [`SchemeKey`] bridge — `def().scheme` -> [`Builder::resolve_scheme`] —
     /// and assert the scheme's leading-arrow count equals `def().arity`, plus one
     /// for the [`RETURNS_HANDLER`] class whose result value is itself a function.
@@ -1831,22 +311,22 @@ mod registry_phase_c_tests {
         let builder = Builder::for_scheme_table(&mut uf, &interner, builtins);
 
         let mut mismatches: Vec<(StdlibKernel, u8, u8)> = Vec::new();
-        for &k in StdlibKernel::ALL {
+        for k in rows_with(|s| matches!(s, SchemeStatus::Schemed(_))) {
             let def = k.def();
-            // Only schemed kernels are checked; the un-schemed (routed /
-            // unlowered) buckets are gated by `stdlib_scheme_total_over_reachable`
-            // and fail closed at their call sites, so there is no scheme to weigh
-            // against arity here.
-            if let Some(scheme) = builder.resolve_scheme(def.scheme) {
-                let arrows = scheme_arrow_count(&scheme);
-                // The returns-a-function class carries one arrow for its returned
-                // handler value on top of its argument arrows; every other kernel
-                // is strictly arrows == arity.
-                let extra = u8::from(RETURNS_HANDLER.contains(&k));
-                let expected = def.arity.saturating_add(extra);
-                if arrows != expected {
-                    mismatches.push((k, arrows, expected));
-                }
+            // A `Schemed` row that does not resolve is reported against an
+            // impossible arrow count; `stdlib_scheme_total_over_reachable` names it.
+            let Some(scheme) = builder.resolve_scheme(def.scheme) else {
+                mismatches.push((k, 0, u8::MAX));
+                continue;
+            };
+            let arrows = scheme_arrow_count(&scheme);
+            // The returns-a-function class carries one arrow for its returned
+            // handler value on top of its argument arrows; every other kernel
+            // is strictly arrows == arity.
+            let extra = u8::from(RETURNS_HANDLER.contains(&k));
+            let expected = def.arity.saturating_add(extra);
+            if arrows != expected {
+                mismatches.push((k, arrows, expected));
             }
         }
         assert!(
@@ -1858,15 +338,11 @@ mod registry_phase_c_tests {
         );
     }
 
-    /// Totality gate. Scheme resolution is TOTAL over the reachable set:
-    /// every `StdlibKernel` except the explicit `KNOWN_UNBACKED` exclusions has a
-    /// concrete scheme. This is the load-bearing precondition for deleting the
-    /// `Ty::Var(u32::MAX)` fallback — only sound if no reachable kernel is
-    /// silently riding it. If this fails, it prints the un-schemed variants;
-    /// they must be schemed (or classified `KNOWN_UNBACKED`).
+    /// Totality gate: every `Schemed` row resolves to a concrete scheme.
     ///
     /// Read through [`Builder::resolve_scheme`], which interprets each schemed
-    /// kernel's `TyShape` — exactly as inference does.
+    /// kernel's `TyShape` exactly as inference does. A `Schemed` row that fails
+    /// to resolve would ride an un-typed fallback; it is printed here.
     #[test]
     fn stdlib_scheme_total_over_reachable() {
         let mut interner = Interner::new();
@@ -1874,20 +350,13 @@ mod registry_phase_c_tests {
         let mut uf = UnionFind::<Content>::new();
         let builder = Builder::for_scheme_table(&mut uf, &interner, builtins);
 
-        let unschemed: Vec<StdlibKernel> = StdlibKernel::ALL
-            .iter()
-            .copied()
-            .filter(|k| {
-                !KNOWN_UNBACKED.contains(k)
-                    && !REACHABLE_BUT_UNLOWERED.contains(k)
-                    && builder.resolve_scheme(k.def().scheme).is_none()
-            })
+        let unresolved: Vec<StdlibKernel> = rows_with(|s| matches!(s, SchemeStatus::Schemed(_)))
+            .into_iter()
+            .filter(|k| builder.resolve_scheme(k.def().scheme).is_none())
             .collect();
         assert!(
-            unschemed.is_empty(),
-            "stdlib_scheme is NOT total over the reachable set — these variants \
-             are neither schemed nor KNOWN_UNBACKED, so the un-typed sentinel \
-             fallback cannot be deleted yet: {unschemed:?}",
+            unresolved.is_empty(),
+            "these Schemed rows do not resolve to a scheme: {unresolved:?}",
         );
     }
 
@@ -1932,8 +401,7 @@ mod registry_phase_c_tests {
     /// When the registry does not type a kernel, `kernel_scheme_or_unsupported`
     /// raises the IPE-L0108-shaped `Err`, never a silent `Ty::Var`; a registry
     /// scheme is returned unchanged. `constrain_var_kernel` reaches this `Err`
-    /// for every registry miss (a `None` id, or a `REACHABLE_BUT_UNLOWERED`
-    /// bucket).
+    /// for every registry miss (a `None` id, or an `Unbacked` row).
     #[test]
     fn registry_miss_is_fail_closed() {
         let span = Span::DUMMY;
@@ -3556,7 +2024,7 @@ mod veneer_class_tests {
                 if Builder::key_obligation_for(kernel).is_some() {
                     continue;
                 }
-                if StdlibKernel::REMOTE_INTERCEPTED.contains(&kernel) {
+                if matches!(kernel.scheme_status(), ipe_kernels::SchemeStatus::Unbacked) {
                     let site = format!("{dotted}.{stub}");
                     let found = unbacked_failures(&mut builder, &site, (kernel, dummy), &ann.value);
                     failures.extend(found);

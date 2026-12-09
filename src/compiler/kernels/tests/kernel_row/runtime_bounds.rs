@@ -224,43 +224,11 @@ fn ipe_index(order: ArgOrder, arity: usize, param: usize) -> Option<usize> {
     }
 }
 
-/// Kernels the type checker refuses at every reference (IPE-L0108), so no program reaches their runtime function.
-///
-/// `Web.appRouted` is unschemed until its lowering lands (the type checker's
-/// `REACHABLE_BUT_UNLOWERED` bucket pins it so); without a scheme shape it
-/// cannot carry a row. The exemption holds only while the kernel has no
-/// shape: once it gains one, the forward check reads it like every other
-/// kernel and its rows must be declared.
-const REFUSED_BEFORE_LOWERING: [StdlibKernel; 1] = [StdlibKernel::WebAppRouted];
-
-/// Whether the forward check passes over `kernel`: refused before lowering and still shapeless.
-fn refused_before_lowering(kernel: StdlibKernel) -> bool {
-    REFUSED_BEFORE_LOWERING.contains(&kernel) && kernel.scheme_shape().is_none()
-}
-
-#[test]
-fn every_refused_kernel_is_shapeless_and_rowless() {
-    for kernel in REFUSED_BEFORE_LOWERING {
-        assert!(
-            refused_before_lowering(kernel),
-            "{kernel:?} has a scheme shape"
-        );
-        assert!(
-            kernel.runtime_bounds().is_empty(),
-            "{kernel:?} declares a row"
-        );
-    }
-    assert!(!refused_before_lowering(StdlibKernel::WebApp));
-}
-
 #[test]
 fn every_runtime_bound_is_declared() {
     let scanned = runtime_signatures().expect("the runtime source must parse");
     let mut failures = Vec::new();
     for &kernel in StdlibKernel::ALL {
-        if refused_before_lowering(kernel) {
-            continue;
-        }
         let def = kernel.def();
         let Some(signatures) = scanned.get(def.runtime_fn) else {
             continue;
@@ -662,9 +630,9 @@ fn rewritten_count(kernel: StdlibKernel) -> Option<usize> {
 
 /// Every disagreement between a kernel's arity, as `arity_of` reads it, and its runtime function's parameter count.
 ///
-/// A kernel is held to `arity_of(kernel)` parameters unless it is refused
-/// before lowering or its call is rewritten ([`REWRITTEN_CALLS`]), in which
-/// case it is held to the rewritten count, and that count must differ from
+/// A kernel is held to `arity_of(kernel)` parameters unless its call is
+/// rewritten ([`REWRITTEN_CALLS`]), in which case it is held to the rewritten
+/// count, and that count must differ from
 /// its arity. A rewritten row whose runtime function the scan cannot read is
 /// stale as well.
 fn arity_disagreements(
@@ -673,9 +641,6 @@ fn arity_disagreements(
 ) -> Vec<String> {
     let mut failures = Vec::new();
     for &kernel in StdlibKernel::ALL {
-        if refused_before_lowering(kernel) {
-            continue;
-        }
         let def = kernel.def();
         let arity = arity_of(kernel);
         let Some(signatures) = scanned.get(def.runtime_fn) else {

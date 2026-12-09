@@ -306,7 +306,7 @@ pub struct Module {
     /// whether to add `pub mod ui;` to the emitted `ipe_runtime/mod.rs`.
     pub uses_ui: bool,
     /// `true` when the lowerer detected at least one `Ipe.Web` / `Ipe.Web`
-    /// kernel call (`Web.tea`, `Web.appRouted`, `Web.route`, etc.) in the
+    /// kernel call (`Web.tea`, `Web.route`, etc.) in the
     /// module's function bodies.
     ///
     /// Set by `ipe_lower` when any call site resolves to a
@@ -1965,7 +1965,7 @@ pub enum IrType {
     /// `app`-call boundary.
     ///
     /// Rendered as `ipe_runtime::tea::WebApp`. The handle is opaque (no public
-    /// constructor in Ipê; produced only by `Web.tea`/`Web.appRouted`/`Web.appWith`)
+    /// constructor in Ipê; produced only by `Web.tea`/`Web.appWith`)
     /// so `mountApp : WebApp -> Route` can reject a `TuiApp` at compile time.
     /// Non-derivable, non-serde: the handle wraps live runtime state.
     WebApp,
