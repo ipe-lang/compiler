@@ -10,6 +10,43 @@ Entries below the header are maintained by
 section is generated from Conventional Commit messages and prepended when the
 standing release pull request is merged.
 
+## [0.7.6](https://github.com/ipe-lang/compiler/compare/ipe-v0.7.5...ipe-v0.7.6) (2026-12-09)
+
+
+### Features
+
+* **bytes:** strict RFC 4648 base-32 encode and decode ([#4295](https://github.com/ipe-lang/compiler/issues/4295)) ([430acd1](https://github.com/ipe-lang/compiler/commit/430acd17b4326475b7548f34cfdc60875aee3478))
+* **runtime:** calendar dates and embedded-database time zones ([#4282](https://github.com/ipe-lang/compiler/issues/4282)) ([21c9309](https://github.com/ipe-lang/compiler/commit/21c93090dd94fbb898f66bfbe2970f909b810333))
+
+
+### Bug Fixes
+
+* a Main program root with no main is refused at ipe time; stdlib doc examples are built and run ([#4305](https://github.com/ipe-lang/compiler/issues/4305)) ([0fa27ab](https://github.com/ipe-lang/compiler/commit/0fa27abc20b542c6d0b986ed6fb98f3cf65a6d52))
+* **backend:** judge literal routes with the runtime's own route parsers ([#4318](https://github.com/ipe-lang/compiler/issues/4318)) ([513ba85](https://github.com/ipe-lang/compiler/commit/513ba85da77d30537f82297730c35ef103509a2b))
+* **backend:** render the vendored wasm manifest's features from the runtime registry ([#4338](https://github.com/ipe-lang/compiler/issues/4338)) ([3cd3b46](https://github.com/ipe-lang/compiler/commit/3cd3b4667ba1ce266f925c311edac0bcaec41d35))
+* **char:** isDigit is ASCII 0-9; add Char.isUnicodeDigit for Unicode Nd ([#4299](https://github.com/ipe-lang/compiler/issues/4299)) ([cafead8](https://github.com/ipe-lang/compiler/commit/cafead8260cbe63ea1ef50bdf2c84aeb40434fc3))
+* **ci:** cache liveness follows the committed tree's restore declarations ([#4308](https://github.com/ipe-lang/compiler/issues/4308)) ([2e4bf3b](https://github.com/ipe-lang/compiler/commit/2e4bf3b7c696680d2c32c349570c2457674f73c9))
+* **ci:** declare every tree walk so a prose-only change never skips a check that reads it ([#4339](https://github.com/ipe-lang/compiler/issues/4339)) ([de21a30](https://github.com/ipe-lang/compiler/commit/de21a302710f70a7ccf00bc44691fd95ed8166c8))
+* **ci:** nightly-green passes over a run no runner picked up only on positive proof ([#4315](https://github.com/ipe-lang/compiler/issues/4315)) ([b98966c](https://github.com/ipe-lang/compiler/commit/b98966cd452d4617a11a92f8523fb17fb6539d7d))
+* **ci:** only merge-path jobs save caches; budget reserves the oracle target ([#4303](https://github.com/ipe-lang/compiler/issues/4303)) ([04ed35e](https://github.com/ipe-lang/compiler/commit/04ed35e4bf7974deacf921a8520edb30deb8cd9f))
+* **ci:** prose-only changes pass a red nightly, and a never-acquired Sandbox run is retried once ([#4329](https://github.com/ipe-lang/compiler/issues/4329)) ([8b153fb](https://github.com/ipe-lang/compiler/commit/8b153fb7f06d3a012c431c40ba093135241d5abc))
+* **ci:** transition-aware cache keys; budget judges committed wiring on PRs and is GitHub's 10 GB ([#4302](https://github.com/ipe-lang/compiler/issues/4302)) ([67cd0e5](https://github.com/ipe-lang/compiler/commit/67cd0e5e13ac1b46bc6c17c9465cb9965373856e))
+* **decode:** succeed decodes records up to 32 fields and refuses wider ones at the call ([#4313](https://github.com/ipe-lang/compiler/issues/4313)) ([3ceab28](https://github.com/ipe-lang/compiler/commit/3ceab28f873542786465d62418baa61790c7b593))
+* **deps:** move serde off the yanked 1.0.229 release ([#4335](https://github.com/ipe-lang/compiler/issues/4335)) ([2be5143](https://github.com/ipe-lang/compiler/commit/2be5143a60bc4109dc5e70240ca6fabbb003a539))
+* **deps:** wasmtime 48.0.11 closes the RustSec advisories against 48.0.10 ([#4293](https://github.com/ipe-lang/compiler/issues/4293)) ([b999c4d](https://github.com/ipe-lang/compiler/commit/b999c4d66f896719060da45fe71dafd151bb1d58))
+* **env:** an env entry counts as read only through code, and the dead IPE_AUTH_TOKEN_SECRET row is deleted ([#4334](https://github.com/ipe-lang/compiler/issues/4334)) ([723aa2e](https://github.com/ipe-lang/compiler/commit/723aa2e0e4fcd1fd289d99827e08fb42ae8a0d8f))
+* **env:** declare every IPE_* variable once in the runtime registry; docs, coverage and scans project it ([#4326](https://github.com/ipe-lang/compiler/issues/4326)) ([8000f83](https://github.com/ipe-lang/compiler/commit/8000f83c4b63764c404e549c02bc5deefd1e86dc))
+* equality duties pass through generics, whole-lockfile audit, CI run recovery ([#4312](https://github.com/ipe-lang/compiler/issues/4312)) ([816c7ec](https://github.com/ipe-lang/compiler/commit/816c7ece802f2ca5f065af06309d30c94210ab2b))
+* lint fixes keep the program valid, IPE-N0020 names its search, LSP checks tests/ files, ipe doc covers built-in types ([#4283](https://github.com/ipe-lang/compiler/issues/4283)) ([b2ba368](https://github.com/ipe-lang/compiler/commit/b2ba368f82dc855958d7ad05eef4dc94dfaa9bfa))
+* **lint:** refuse shadowed tests/ modules, resolved prim-param evidence, one leading-block rule ([#4287](https://github.com/ipe-lang/compiler/issues/4287)) ([d6e60ea](https://github.com/ipe-lang/compiler/commit/d6e60eac435a9e31a8bdae1083991b238fcf5265))
+* **lower:** derive every kernel identity and arity from the registry ([#4320](https://github.com/ipe-lang/compiler/issues/4320)) ([0bba97d](https://github.com/ipe-lang/compiler/commit/0bba97da3b79c7f40eec672c6fc4ab2ce78d8003))
+* refuse duplicate JSON keys and lossy text decodes; callback-result duty on solved types; truthful Path confinement docs ([#4290](https://github.com/ipe-lang/compiler/issues/4290)) ([54fc711](https://github.com/ipe-lang/compiler/commit/54fc711b0f7d10e461f8187d98f5f607f795cea3))
+* **runtime:** client text comes only from a strict decoder, and an email is sent only on a 2xx ([#4279](https://github.com/ipe-lang/compiler/issues/4279)) ([dd1f3fa](https://github.com/ipe-lang/compiler/commit/dd1f3fadd855097fcaff384a675255637270b4b1))
+* **runtime:** refusals carry typed kinds and are logged once ([#4286](https://github.com/ipe-lang/compiler/issues/4286)) ([0d22d72](https://github.com/ipe-lang/compiler/commit/0d22d72c7357fe274df894f444b87f6f8747c01d))
+* **runtime:** the session-store request is parsed once, and every database pool is owned by shutdown ([#4280](https://github.com/ipe-lang/compiler/issues/4280)) ([c55c929](https://github.com/ipe-lang/compiler/commit/c55c9290d3fc4d07b5204d6139d787722b774121))
+* Rust FFI installs record declared crates all-or-nothing; hex Int literals; raw crypto keys; decoded functions stay in their decoder ([#4291](https://github.com/ipe-lang/compiler/issues/4291)) ([9b6caee](https://github.com/ipe-lang/compiler/commit/9b6caee716d41a4f9a1a3e524b0516cdb5ae29ac))
+* **target-gate:** one admission path gates every emit for its target ([#4297](https://github.com/ipe-lang/compiler/issues/4297)) ([f177ebc](https://github.com/ipe-lang/compiler/commit/f177ebc9875813fdc13e3e587844d2cb30b03883))
+
 ## [0.7.5](https://github.com/ipe-lang/compiler/compare/ipe-v0.7.4...ipe-v0.7.5) (2026-11-29)
 
 
