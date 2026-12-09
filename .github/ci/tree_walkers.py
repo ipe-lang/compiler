@@ -81,6 +81,8 @@ WALKERS: dict[str, Declaration] = {
     ".github/ci/manifest_checks/shared.py": AlwaysRun("artifact-guard"),
     ".github/ci/manifest_checks/test_claimed_tests.py": AlwaysRun("artifact-guard"),
     ".github/ci/manifest_checks/test_drift_untracked.py": AlwaysRun("artifact-guard"),
+    # root: the manifest_checks/ package dir.
+    ".github/ci/manifest_checks/testkit.py": Bounded((".github/ci/",)),
     ".github/ci/manifest_checks/trust_roots_live.py": AlwaysRun("artifact-guard"),
     # root: the tracked set (every byte); job step in artifact-guard.
     ".github/ci/repo_slug_drift.py": AlwaysRun("artifact-guard"),
@@ -99,10 +101,22 @@ WALKERS: dict[str, Declaration] = {
     "src/compiler/backend/rust/src/project/emitted_lint_level_tests.rs": Bounded(("src/runtime/rust/src/",)),
     # root: src/runtime/rust/src/.
     "src/compiler/backend/rust/src/project/vendored_feature_tests.rs": Bounded(("src/runtime/rust/src/",)),
+    # root: the crate's src/.
+    "src/compiler/backend/rust/tests/bound_render_only_scan.rs": Bounded(("src/compiler/backend/rust/",)),
     # no walk: D matches "find " and a test name ending `workspace()`.
     "src/compiler/backend/rust/tests/dep_manifest_selfcontained.rs": Bounded(("src/compiler/backend/rust/",)),
     # root: tests/golden/.
     "src/compiler/backend/rust/tests/emit_layout_normal_form.rs": Bounded(("tests/golden/",)),
+    # root: the crate's src/.
+    "src/compiler/backend/rust/tests/emitted_closure_inventory_scan.rs": Bounded(("src/compiler/backend/rust/",)),
+    # root: the crate's src/.
+    "src/compiler/backend/rust/tests/native_featureset_closure/runtime_items_agree.rs": Bounded(("src/compiler/backend/rust/",)),
+    # root: the crate's src/.
+    "src/compiler/backend/rust/tests/rust_literal_owner_scan.rs": Bounded(("src/compiler/backend/rust/",)),
+    # roots: the crate's templates/ and src/compiler/ffi/src/.
+    "src/compiler/backend/rust/tests/template_exit_funnel_scan.rs": Bounded(("src/compiler/backend/rust/", "src/compiler/ffi/")),
+    # root: the crate's src/.
+    "src/compiler/backend/rust/tests/user_local_escape_scan.rs": Bounded(("src/compiler/backend/rust/",)),
     # root: docs/topics/ (each `SeeExplain` topic's page).
     "src/compiler/diagnostics/src/diagnostic.rs": Gated(reads=("docs/topics/",), skips=()),
     # roots: src/ (Rust sources, help, templates, stdlib) and docs/ minus the
@@ -112,6 +126,10 @@ WALKERS: dict[str, Declaration] = {
     ),
     # root: src/compiler/diagnostics/tests/render_goldens/.
     "src/compiler/diagnostics/tests/render_goldens.rs": Bounded(("src/compiler/diagnostics/tests/render_goldens/",)),
+    # root: the crate's src/.
+    "src/compiler/fs_open/tests/regular_file_api_scan.rs": Bounded(("src/compiler/fs_open/",)),
+    # root: src/runtime/rust/src/.
+    "src/compiler/kernels/tests/kernel_row/runtime_bounds.rs": Bounded(("src/runtime/rust/",)),
     # root: src/runtime/rust/src/.
     "src/compiler/lower/src/lower.rs": Bounded(("src/runtime/rust/src/",)),
     # root: src/compiler/sandbox/src/.
@@ -125,8 +143,9 @@ WALKERS: dict[str, Declaration] = {
     "src/ipe-cli/src/audit_native.rs": Bounded(("src/ipe-cli/", "tests/fixtures/admission/")),
     # root: src/ipe-cli/ sources and tests.
     "src/ipe-cli/src/coverage/columns_cli.rs": Bounded(("src/ipe-cli/",)),
-    # roots: src/, tools/, and the named root installers.
-    "src/ipe-cli/src/coverage/env_surface.rs": Bounded(("src/", "tools/", "install.sh", "install.ps1")),
+    # roots: src/, tools/, and the `.sh`/`.bash` scripts directly in the
+    # workspace root (install.sh).
+    "src/ipe-cli/src/coverage/env_surface.rs": Bounded(("src/", "tools/", "install.sh")),
     # roots: runtime, sandbox and ffi sources; docs/reference/capabilities.md.
     "src/ipe-cli/src/coverage/foreign_surface.rs": Bounded(("src/", "docs/reference/capabilities.md")),
     # roots: docs/{constructs,idioms,topics,guide}/ (embedded and compared).
@@ -154,6 +173,8 @@ WALKERS: dict[str, Declaration] = {
     "src/ipe-cli/src/package_manifest.rs": Bounded(("src/ipe-cli/",)),
     # roots: src/compiler/backend/rust/ sources and templates.
     "src/ipe-cli/src/pinned_deps/tests/closure.rs": Bounded(("src/compiler/backend/rust/",)),
+    # root: the crate's src/ (test module).
+    "src/ipe-cli/src/program_name.rs": Bounded(("src/ipe-cli/",)),
     # root: a user project; no walk of this repository.
     "src/ipe-cli/src/project.rs": Bounded(("src/ipe-cli/",)),
     # root: tests/golden/.
@@ -171,14 +192,30 @@ WALKERS: dict[str, Declaration] = {
     "src/ipe-cli/tests/argv_decode_scan.rs": Bounded(("src/", "tools/", "examples/", "editors/", "tests/")),
     # roots: scratch dirs and the cargo registry cache.
     "src/ipe-cli/tests/audit_native.rs": Bounded(("src/ipe-cli/",)),
+    # root: the crate's src/.
+    "src/ipe-cli/tests/cargo_profile_scan.rs": Bounded(("src/ipe-cli/",)),
+    # root: the crate's src/.
+    "src/ipe-cli/tests/cargo_step_scan.rs": Bounded(("src/ipe-cli/",)),
     # root: the whole tracked set minus PROSE (`scanned`, from `e2e_support::prose`).
     "src/ipe-cli/tests/child_runner_scan.rs": Gated(reads=(WHOLE_TREE,), skips=ALL_PROSE),
     # root: tests/golden/.
     "src/ipe-cli/tests/clean_vs_incremental_parity.rs": Bounded(("tests/golden/",)),
+    # roots: the crate's help/ and a scratch dir.
+    "src/ipe-cli/tests/doc_subcommand.rs": Bounded(("src/ipe-cli/",)),
     # root: src/ipe-cli/tests/.
     "src/ipe-cli/tests/e2e_scratch_dir_scan.rs": Bounded(("src/ipe-cli/tests/",)),
     # roots: src/compiler/db/src, src/ipe-cli/src, src/wasm/src (TREES).
     "src/ipe-cli/tests/emit_settings_scan.rs": Bounded(("src/compiler/db/src/", "src/ipe-cli/src/", "src/wasm/src/")),
+    # root: the crate's src/.
+    "src/ipe-cli/tests/emitted_cargo_build_scan.rs": Bounded(("src/ipe-cli/",)),
+    # roots: src/ and tools/ (ROOTS), plus .gitignore.
+    "src/ipe-cli/tests/env_read_scan.rs": Bounded(("src/", "tools/", ".gitignore")),
+    # roots: examples/, the explain pages, docs/{constructs,idioms,topics,guide}/ (doc_corpora!).
+    "src/ipe-cli/tests/explain_examples.rs": Bounded(("examples/", "src/", "docs/constructs/", "docs/idioms/", "docs/topics/", "docs/guide/")),
+    # roots: the crate's src/ and the runtime's tests/support/.
+    "src/ipe-cli/tests/format_width_scan.rs": Bounded(("src/ipe-cli/", "src/runtime/rust/")),
+    # walks only its scratch project.
+    "src/ipe-cli/tests/fuzz_templates/harness.rs": Bounded(("src/ipe-cli/",)),
     # root: tests/golden/.
     "src/ipe-cli/tests/g_core_data/golden_list_ops_wiring.rs": Bounded(("tests/golden/",)),
     "src/ipe-cli/tests/g_core_data/golden_poly_fn_attr_list.rs": Bounded(("tests/golden/",)),
@@ -190,6 +227,8 @@ WALKERS: dict[str, Declaration] = {
     "src/ipe-cli/tests/g_issues/golden_i3332_stored_fn_kernel_args.rs": Bounded(("tests/golden/",)),
     "src/ipe-cli/tests/g_issues/golden_i963_retry_policy_field_access_ice.rs": Bounded(("tests/golden/",)),
     "src/ipe-cli/tests/g_misc/golden_email_send_nominal_fold_seal.rs": Bounded(("tests/golden/",)),
+    # roots: the crate's tests/ and tests/golden/.
+    "src/ipe-cli/tests/g_misc/golden_harness_coverage.rs": Bounded(("src/ipe-cli/", "tests/golden/")),
     "src/ipe-cli/tests/g_misc/golden_lazy_emit_seal.rs": Bounded(("tests/golden/",)),
     "src/ipe-cli/tests/g_misc/golden_multi_mod_split_pilot.rs": Bounded(("tests/golden/",)),
     "src/ipe-cli/tests/g_misc/golden_region_seal.rs": Bounded(("tests/golden/",)),
@@ -203,13 +242,27 @@ WALKERS: dict[str, Declaration] = {
     "src/ipe-cli/tests/html_entity_owner_scan.rs": Bounded(("src/", "tools/", "examples/", "editors/")),
     # root: docs/topics/shapes.md (one named page); the walks are scratch dirs.
     "src/ipe-cli/tests/init_subcommand.rs": Gated(reads=("docs/topics/shapes.md",), skips=()),
+    # roots: install.sh and a scratch dir.
+    "src/ipe-cli/tests/install_messages.rs": Bounded(("install.sh", "src/ipe-cli/")),
+    # roots: README.md and a scratch dir.
+    "src/ipe-cli/tests/install_messages/fetch.rs": Bounded(("README.md", "src/ipe-cli/")),
+    # roots: install.sh and README.md.
+    "src/ipe-cli/tests/install_style_drift.rs": Bounded(("install.sh", "README.md", "src/ipe-cli/")),
+    # root: src/runtime/rust/ (RUNTIME_ROOT).
+    "src/ipe-cli/tests/lenient_decode_scan.rs": Bounded(("src/runtime/rust/", "src/ipe-cli/")),
     # no walk: D matches "find " in assertion text.
     "src/ipe-cli/tests/live_e2e.rs": Bounded(("src/ipe-cli/",)),
     # roots: src, tools, examples, editors (the listing's pathspec).
     "src/ipe-cli/tests/lsp_degraded_scan.rs": Bounded(("src/", "tools/", "examples/", "editors/")),
     # root: tests/golden/.
     "src/ipe-cli/tests/native_emit_corpus_sweep.rs": Bounded(("tests/golden/",)),
+    # root: the crate's src/.
+    "src/ipe-cli/tests/out_target_inventory.rs": Bounded(("src/ipe-cli/",)),
+    # root: the crate's src/.
+    "src/ipe-cli/tests/output_marker_scan.rs": Bounded(("src/ipe-cli/",)),
     "src/ipe-cli/tests/per_module_typecheck_parity.rs": Bounded(("tests/golden/",)),
+    # root: the crate's src/.
+    "src/ipe-cli/tests/raw_print_ratchet.rs": Bounded(("src/ipe-cli/",)),
     "src/ipe-cli/tests/render_layout_budget.rs": Bounded(("tests/golden/",)),
     # roots: src/ipe-cli, docs/guide, docs/topics, README.md, examples.
     "src/ipe-cli/tests/retired_delivery_words_scan.rs": Gated(
@@ -218,10 +271,24 @@ WALKERS: dict[str, Declaration] = {
     # roots: src/ipe-cli/src, tools/e2e-support/src, tools/regen-goldens/src
     # (TREES) and the workspace members' src/.
     "src/ipe-cli/tests/runtime_resolver_scan.rs": Bounded(("src/", "tools/")),
+    # roots: messages.md, examples/ffi/ READMEs, the explain pages.
+    "src/ipe-cli/tests/source_scans/examples_remedy.rs": Bounded(("src/", "examples/")),
+    # root: src/compiler/lower/src/.
+    "src/ipe-cli/tests/source_scans/lower_span_homing.rs": Bounded(("src/compiler/lower/",)),
+    # root: src/runtime/rust/src/.
+    "src/ipe-cli/tests/source_scans/request_target_log.rs": Bounded(("src/runtime/rust/",)),
+    # root: src/runtime/rust/src/.
+    "src/ipe-cli/tests/source_scans/strict_json_decode.rs": Bounded(("src/runtime/rust/",)),
     # whole-set listing filtered to `*Cargo.lock`.
     "src/ipe-cli/tests/static_emit.rs": NO_PROSE_READ,
     # root: tests/golden/.
     "src/ipe-cli/tests/support/mod.rs": Bounded(("tests/golden/",)),
+    # roots: src/ and tools/ (ROOTS), plus .gitignore.
+    "src/ipe-cli/tests/tool_path_scan.rs": Bounded(("src/", "tools/", ".gitignore")),
+    # root: the crate's src/.
+    "src/ipe-cli/tests/usage_route_scan.rs": Bounded(("src/ipe-cli/",)),
+    # root: the crate's src/.
+    "src/ipe-cli/tests/user_file_write_scan.rs": Bounded(("src/ipe-cli/",)),
     # roots: SCANNED_TREES, docs/{guide,reference,idioms,topics,constructs}
     # and the SCANNED_ROOT_FILES; PROSE (`scope_of`, from `e2e_support::prose`)
     # and every other tracked path is set aside.
@@ -248,6 +315,10 @@ WALKERS: dict[str, Declaration] = {
         ),
         skips=(),
     ),
+    # roots: examples/wasm/hydration/ and the emitted out dir.
+    "src/ipe-cli/tests/wasm_target_gate.rs": Bounded(("examples/wasm/", "src/ipe-cli/")),
+    # roots: the compiler, lsp and cli source trees (ROOTS).
+    "src/ipe-cli/tests/wildcard_spelling_scan.rs": Bounded(("src/",)),
     # writes docs/reference/; reads named root files only.
     "src/ipe-docs/src/bin/gen_requirements_docs.rs": Bounded(("src/ipe-docs/",)),
     "src/ipe-docs/src/bin/gen_stdlib_docs.rs": Bounded(("src/ipe-docs/",)),
@@ -261,6 +332,8 @@ WALKERS: dict[str, Declaration] = {
     "src/lsp/features/tests/completion_context.rs": Bounded(("src/stdlib/", "examples/")),
     # root: src/lsp/features/src/.
     "src/lsp/features/tests/panic_guard.rs": Bounded(("src/lsp/features/src/",)),
+    # root: each src/lsp/*/src/.
+    "src/lsp/server/tests/compile_stack.rs": Bounded(("src/lsp/",)),
     # root: src/runtime/rust/src/.
     "src/runtime/rust/src/auth.rs": Bounded(("src/runtime/rust/src/",)),
     # root: src/runtime/rust/src/ (D's "docs" is a SQL table name).
@@ -270,8 +343,56 @@ WALKERS: dict[str, Declaration] = {
     "src/runtime/rust/src/system.rs": Bounded(("src/runtime/rust/src/",)),
     "src/runtime/rust/src/tea.rs": Bounded(("src/runtime/rust/src/",)),
     "src/runtime/rust/src/web/mod.rs": Bounded(("src/runtime/rust/src/",)),
+    # root: the crate's src/.
+    "src/runtime/rust/tests/calling_convention.rs": Bounded(("src/runtime/rust/",)),
+    # roots: the crate's src/, the backend's src/ and templates/, Cargo.lock.
+    "src/runtime/rust/tests/entropy_site_inventory.rs": Bounded(("src/runtime/rust/", "src/compiler/backend/rust/", "Cargo.lock")),
+    # root: the crate's src/.
+    "src/runtime/rust/tests/env_scans/ceiling_declaration.rs": Bounded(("src/runtime/rust/",)),
+    # root: the crate's src/.
+    "src/runtime/rust/tests/env_scans/no_color_reader.rs": Bounded(("src/runtime/rust/",)),
+    # root: the crate's src/.
+    "src/runtime/rust/tests/env_scans/web_base.rs": Bounded(("src/runtime/rust/",)),
+    # root: the crate's src/.
+    "src/runtime/rust/tests/error_bridge_scan.rs": Bounded(("src/runtime/rust/",)),
+    # root: the crate's src/.
+    "src/runtime/rust/tests/format_width_scan.rs": Bounded(("src/runtime/rust/",)),
+    # root: the crate's src/.
+    "src/runtime/rust/tests/json_depth_stack_safety.rs": Bounded(("src/runtime/rust/",)),
+    # roots: the crate's src/ and src/stdlib/.
+    "src/runtime/rust/tests/like_prefix_single_renderer.rs": Bounded(("src/runtime/rust/", "src/stdlib/")),
+    # root: the crate's src/.
+    "src/runtime/rust/tests/limit_message_kind.rs": Bounded(("src/runtime/rust/",)),
+    # root: the crate's src/.
+    "src/runtime/rust/tests/listen_site_inventory.rs": Bounded(("src/runtime/rust/",)),
+    # root: the crate's src/.
+    "src/runtime/rust/tests/no_panicking_print_macro.rs": Bounded(("src/runtime/rust/",)),
+    # root: the crate's src/.
+    "src/runtime/rust/tests/no_ungated_dial.rs": Bounded(("src/runtime/rust/",)),
+    # root: the crate's src/.
+    "src/runtime/rust/tests/posture_read_inventory.rs": Bounded(("src/runtime/rust/",)),
+    # roots: the crate's src/, src/compiler/backend/, tests/golden/.
+    "src/runtime/rust/tests/secret_debug_scan.rs": Bounded(("src/runtime/rust/", "src/compiler/backend/", "tests/golden/")),
+    # root: the crate's src/.
+    "src/runtime/rust/tests/serde_error_text_scan.rs": Bounded(("src/runtime/rust/",)),
+    # root: the crate's src/.
+    "src/runtime/rust/tests/sql_safe_single_site.rs": Bounded(("src/runtime/rust/",)),
+    # root: the crate's src/.
+    "src/runtime/rust/tests/startup_fact_single_emitter.rs": Bounded(("src/runtime/rust/",)),
+    # root: the crate's src/.
+    "src/runtime/rust/tests/store_write_outcome_scan.rs": Bounded(("src/runtime/rust/",)),
+    # roots: the crate's src/ and the backend's templates/.
+    "src/runtime/rust/tests/symbol_resolution.rs": Bounded(("src/runtime/rust/", "src/compiler/backend/rust/")),
+    # root: the crate's src/.
+    "src/runtime/rust/tests/sync_bound_registry.rs": Bounded(("src/runtime/rust/",)),
+    # root: the crate's src/.
+    "src/runtime/rust/tests/unwind_boundary_scan.rs": Bounded(("src/runtime/rust/",)),
+    # roots: the crate's tests/ and .github/ci/test-claims.yml.
+    "src/runtime/rust/tests/wasm_cell_scan.rs": Bounded(("src/runtime/rust/", ".github/ci/test-claims.yml")),
     # root: src/stdlib/Ipe/.
     "src/stdlib/src/lib.rs": Bounded(("src/stdlib/Ipe/",)),
+    # roots: .config/nextest.toml and the isolated target dirs.
+    "tools/e2e-support/src/target.rs": Bounded((".config/", "tools/e2e-support/")),
     # roots: src, tools (ROOTS).
     "tools/e2e-support/tests/suite/crate_scope_scan.rs": Bounded(("src/", "tools/")),
     # root: a rustdoc JSON output dir; no walk of this repository.
@@ -285,6 +406,10 @@ WALKERS: dict[str, Declaration] = {
     "tools/ipe-index/src/walk.rs": NO_PROSE_READ,
     # root: src/.
     "tools/panic-scan/src/manifest.rs": Bounded(("src/",)),
+    # roots: four named src/ files and the crate's src/.
+    "tools/panic-scan/tests/depth_ceiling.rs": Bounded(("src/", "tools/panic-scan/")),
+    # root: the crate's fixtures/.
+    "tools/panic-scan/tests/exit_codes.rs": Bounded(("tools/panic-scan/",)),
     # root: src/ipe-cli/tests/golden/cli/ (writes; D matches its docs).
     "tools/regen-cli-transcripts/src/main.rs": Bounded(("src/ipe-cli/tests/golden/",)),
     # root: tests/golden/.
@@ -296,8 +421,9 @@ WALKERS: dict[str, Declaration] = {
     "tools/scripts/generated-unchanged.sh": NO_PROSE_READ,
     # whole-set listing filtered to `package.ipe`.
     "tools/scripts/ipe-fmt-check.py": NO_PROSE_READ,
-    # roots: src/stdlib, ipe-stdlib (IPE_STDLIB_DIRS) and the example dirs it is given.
-    "tools/scripts/lib/examples.sh": Bounded(("examples/", "src/stdlib/", "ipe-stdlib/")),
+    # roots: IPE_STDLIB_DIRS (src/stdlib, and ipe-stdlib once it is tracked)
+    # and the example dirs it is given.
+    "tools/scripts/lib/examples.sh": Bounded(("examples/", "src/stdlib/")),
     # defines the walk primitive; callers carry their own rows.
     "tools/scripts/lib/require-tool.sh": Helper(("enumerate_files",)),
     # parses `git diff` text it is handed; no walk.

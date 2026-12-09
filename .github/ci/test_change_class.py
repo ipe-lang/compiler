@@ -297,9 +297,20 @@ class GuardTest(unittest.TestCase):
         errors = self.errors(walkers)
         self.assertTrue(any(fragment in e for e in errors), errors)
 
-    def seed_ci(self, job: str, header: str, required: tuple[str, ...]) -> None:
-        """A `ci.yml` holding one `job` whose header lines are `header`, and a required set."""
-        self.add(cc.CI_WORKFLOW, f"on: [pull_request]\njobs:\n  {job}:\n{header}    runs-on: x\n")
+    def seed_ci(
+        self,
+        job: str,
+        header: str,
+        required: tuple[str, ...],
+        steps: str = "      - name: scan\n        run: tools/scan.sh\n",
+    ) -> None:
+        """A `ci.yml` holding one `job` whose header lines are `header` and whose
+        `steps:` body is `steps`, and a required set."""
+        self.add(
+            cc.CI_WORKFLOW,
+            f"on: [pull_request]\njobs:\n  {job}:\n{header}    runs-on: x\n    steps:\n"
+            "      - uses: actions/checkout@0\n" + steps,
+        )
         self.add(cc.REQUIRED_SET, json.dumps([{"context": c} for c in required]))
 
     def assert_refused(self, fragment: str) -> None:
@@ -421,7 +432,88 @@ class GuardTest(unittest.TestCase):
         self.add("tools/scan.sh", "git ls-files\n")
         self.seed_ci("guard", "    name: guard\n    if: needs.changes.outputs.code == 'true'\n", ("guard",))
         walkers = {"tools/scan.sh": cc.tree_walkers.AlwaysRun("guard")}
-        self.assert_walker_refused(walkers, "AlwaysRun job 'guard' carries an `if:`")
+        self.assert_walker_refused(walkers, "AlwaysRun job 'guard' carries `if:` — a change can skip it")
+
+    def test_always_run_job_that_can_be_skipped_or_masked_refused(self) -> None:
+        self.add("tools/scan.sh", "git ls-files\n")
+        walkers = {"tools/scan.sh": cc.tree_walkers.AlwaysRun("guard")}
+        for key, line in (
+            ("needs", "    needs: changes\n"),
+            ("needs", "    needs: [changes]\n"),
+            ("continue-on-error", "    continue-on-error: true\n"),
+            ("defaults", "    defaults:\n      run:\n        working-directory: x\n"),
+        ):
+            with self.subTest(key=key, line=line):
+                self.seed_ci("guard", "    name: guard\n" + line, ("guard",))
+                self.assert_walker_refused(walkers, f"AlwaysRun job 'guard' carries `{key}:`")
+
+    def test_always_run_file_no_plain_step_runs_refused(self) -> None:
+        self.add("tools/scan.sh", "git ls-files\n")
+        self.add("tools/other.sh", "echo\n")
+        walkers = {"tools/scan.sh": cc.tree_walkers.AlwaysRun("guard")}
+        refusal = "AlwaysRun job 'guard' has no unconditional, unmasked step that runs it"
+        for steps in (
+            "      - run: tools/other.sh\n",
+            "      - run: tools/scan.sh.bak\n",
+            "      - if: github.event_name == 'push'\n        run: tools/scan.sh\n",
+            "      - continue-on-error: true\n        run: tools/scan.sh\n",
+            "      - working-directory: x\n        run: tools/scan.sh\n",
+            "      - run: tools/scan.sh || true\n",
+            "      - run: tools/scan.sh | tee log\n",
+            "      - run: tools/scan.sh; exit 0\n",
+            "      - run: |\n          set +e\n          tools/scan.sh\n",
+            "      - name: tools/scan.sh\n        uses: a/b@0\n",
+        ):
+            with self.subTest(steps=steps):
+                self.seed_ci("guard", "    name: guard\n", ("guard",), steps)
+                self.assert_walker_refused(walkers, refusal)
+
+    def test_always_run_python_reach_is_traced_through_imports(self) -> None:
+        self.add("tools/ci/scan.py", "import subprocess\nsubprocess.run(['git', 'ls-files'])\n")
+        self.add("tools/ci/entry.py", "import os\n")
+        walkers = {"tools/ci/scan.py": cc.tree_walkers.AlwaysRun("guard")}
+        self.seed_ci("guard", "    name: guard\n", ("guard",), "      - run: python3 tools/ci/entry.py -v\n")
+        self.assert_walker_refused(walkers, "has no unconditional, unmasked step that runs it")
+        for importer in ("import scan  # noqa\n", "from scan import x\n", "import os, scan as s\n"):
+            with self.subTest(importer=importer):
+                self.add("tools/ci/entry.py", importer)
+                self.assertEqual(self.errors(walkers), [])
+
+    def test_undeclared_manifest_dir_read_dir_refused(self) -> None:
+        self.add("src/a/tests/t.rs", 'let d = std::fs::read_dir(e2e_support::manifest_dir!().join("src"));\n')
+        self.assert_walker_refused({}, "src/a/tests/t.rs: walks a tree but has no row")
+
+    def test_undeclared_iterdir_and_listdir_refused(self) -> None:
+        for body in ("for p in repo_root.iterdir():\n", "for n in os.listdir(repo_root):\n"):
+            with self.subTest(body=body):
+                self.add("tools/scan.py", body)
+                self.assert_walker_refused({}, "tools/scan.py: walks a tree but has no row")
+
+    def test_suffixless_shebang_script_is_scanned(self) -> None:
+        self.add("tools/run", "#!/bin/sh\ngit ls-files -z\n")
+        self.assert_walker_refused({}, "tools/run: walks a tree but has no row")
+        self.add("tools/run", "#!/bin/sh\ncat LICENSE\n")
+        self.assert_refused("tools/run:2: names PROSE entry 'LICENSE'")
+
+    def test_undecodable_file_naming_prose_is_refused(self) -> None:
+        self.add("tools/scan.sh")
+        with open(os.path.join(self.root, "tools/scan.sh"), "wb") as fh:
+            fh.write(b"\xff\xfe\ncat LICENSE\n")
+        self.assert_refused("tools/scan.sh:2: names PROSE entry 'LICENSE'")
+
+    def test_unreadable_tracked_file_is_refused(self) -> None:
+        self.files.append("tools/gone.sh")
+        self.assert_refused("tools/gone.sh: unreadable for the PROSE literal scan")
+
+    def test_declared_path_covering_no_tracked_file_refused(self) -> None:
+        self.add("tools/scan.sh", "git ls-files\n")
+        for decl in (
+            cc.tree_walkers.Bounded(("tools/", "tools/nope/")),
+            cc.tree_walkers.Bounded(("tools/" "src/",)),
+            cc.tree_walkers.Gated(reads=("tools/scan.sh.old",), skips=()),
+        ):
+            with self.subTest(decl=decl):
+                self.assert_walker_refused({"tools/scan.sh": decl}, "covers no tracked file — a misspelt root")
 
     def test_always_run_job_absent_from_required_set_refused(self) -> None:
         self.add("tools/scan.sh", "git ls-files\n")
@@ -460,6 +552,20 @@ class GuardTest(unittest.TestCase):
             cc.tree_walkers.WALKERS, {"tools/x.sh": cc.tree_walkers.Gated(("docs/",), cc.tree_walkers.DOCS_HISTORY)}
         ):
             self.assertTrue(cc.is_prose(path))
+
+    def test_all_prose_line_must_be_the_one_binding_rust_reads(self) -> None:
+        value = ("LICENSE", "misc/")
+        self.assertEqual(cc.all_prose_line_errors('ALL_PROSE = ("LICENSE", "misc/")  # x\n', value), [])
+        for text in (
+            "",
+            'ALL_PROSE = ("LICENSE", "misc/")\nALL_PROSE = ("LICENSE",)\n',
+            'ALL_PROSE = ("LICENSE",)\nif True:\n    pass\n',
+            'ALL_PROSE: tuple[str, ...] = ("LICENSE", "misc/")\n',
+            'ALL_PROSE = (\n    "LICENSE", "misc/")\n',
+            "ALL_PROSE = (LICENSE)\n",
+        ):
+            with self.subTest(text=text):
+                self.assertNotEqual(cc.all_prose_line_errors(text, value), [])
 
     def test_tree_walkers_is_a_self_file(self) -> None:
         self.assertIn(cc.WALKER_INVENTORY, cc.SELF_FILES)

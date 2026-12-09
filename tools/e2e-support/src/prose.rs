@@ -11,6 +11,9 @@ use std::path::Path;
 /// The inventory file, relative to the workspace root.
 pub const INVENTORY: &str = ".github/ci/tree_walkers.py";
 
+/// The name the PROSE tuple is bound to in [`INVENTORY`].
+const NAME: &str = "ALL_PROSE";
+
 /// The assignment that opens the PROSE tuple in [`INVENTORY`].
 const OPENER: &str = "ALL_PROSE = (";
 
@@ -37,13 +40,23 @@ impl ProseSet {
     /// Parse the `ALL_PROSE` tuple out of the inventory `text`.
     ///
     /// # Errors
-    /// No tuple, an unterminated one, an empty one, or an entry that is not a
-    /// plain double-quoted relative path.
+    /// No tuple, a second top-level binding of the name (Python honours the
+    /// last, so the set read here could differ from the classifier's), an
+    /// unterminated tuple, an empty one, or an entry that is not a plain
+    /// double-quoted relative path.
     pub fn parse(text: &str) -> Result<Self, String> {
-        let body = text
-            .lines()
-            .find_map(|line| line.strip_prefix(OPENER))
-            .ok_or_else(|| format!("{INVENTORY} holds no `{OPENER}` line"))?;
+        let mut bindings = text.lines().filter(|line| {
+            line.strip_prefix(NAME)
+                .is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+        });
+        let (Some(line), None) = (bindings.next(), bindings.next()) else {
+            return Err(format!(
+                "{INVENTORY} must bind `{NAME}` on exactly one top-level line"
+            ));
+        };
+        let body = line.strip_prefix(OPENER).ok_or_else(|| {
+            format!("{INVENTORY}: the `{NAME}` line does not open with `{OPENER}`")
+        })?;
         let body = body
             .split_once(')')
             .map(|(inside, _)| inside)
@@ -107,6 +120,11 @@ mod tests {
         assert!(set.covers("d/e/x.png"));
         assert!(!set.covers("d/ex.md"));
         assert!(!set.covers("B/A.md"));
+        let other_names = "ALL_PROSE_X = 1\n    ALL_PROSE = 2\nALL_PROSE = (\"A.md\",)\n";
+        assert_eq!(
+            ProseSet::parse(other_names),
+            Ok(ProseSet(vec!["A.md".into()]))
+        );
     }
 
     #[test]
@@ -118,6 +136,10 @@ mod tests {
             "ALL_PROSE = (A,)\n",
             "ALL_PROSE = (\"../x\",)\n",
             "ALL_PROSE = (\"/x\",)\n",
+            "ALL_PROSE = (\"A.md\",)\nALL_PROSE = (\"B.md\",)\n",
+            "ALL_PROSE = (\"A.md\",)\nALL_PROSE += (\"B.md\",)\n",
+            "ALL_PROSE: tuple[str, ...] = (\"A.md\",)\n",
+            "ALL_PROSE = tuple(X)\n",
         ] {
             assert!(ProseSet::parse(text).is_err(), "{text:?} must be refused");
         }
