@@ -127,10 +127,13 @@ const fn kind_rank(item: &EnvItem) -> u8 {
 ///   the registries names (its item path, or the bare key in a file that
 ///   imports from a registry) or a registry function's body names, plus
 ///   `rust_literals` and every shell reference (`$IPE_…`, `${IPE_…}`, or an
-///   `IPE_…=` assignment) under the trees or in a workspace-root script. A
-///   declaration a build or sweep script consumes is read by the tree even when no Rust reads it, so
-///   read-in-code checks against this wider set. Shell references do NOT widen
-///   the orphan scope: a script-local build variable is not an operator env var.
+///   `IPE_…=` assignment) under the trees or in a workspace-root script to a
+///   toolchain (`ipe_env`) entry. A toolchain declaration a build or sweep
+///   script consumes is read by the tree even when no Rust reads it; a runtime
+///   declaration is read only by the runtime or emitted code, so a script that
+///   merely exports it keeps no runtime entry alive. Shell references do NOT
+///   widen the orphan scope: a script-local build variable is not an operator
+///   env var.
 /// - `mentions` — every `IPE_*` token in a Rust file outside the authoring
 ///   files, in any position, so an exclusion naming an emitted symbol (no
 ///   literal of its own) is still seen in use.
@@ -159,19 +162,20 @@ impl SourceReads {
         Self::scan_in(
             &[workspace_path("src"), workspace_path("tools")],
             &workspace_path(""),
+            &toolchain_names(),
         )
     }
 
     /// Scan every `.rs`, `.sh`, and `.bash` file under `roots`, or refuse the scan.
     #[cfg(test)]
     fn scan_roots(roots: &[PathBuf]) -> Self {
-        Self::scan_in(roots, Path::new(""))
+        Self::scan_in(roots, Path::new(""), &toolchain_names())
     }
 
     /// Scan every `.rs`, `.sh`, and `.bash` file under `roots` and every shell
     /// script directly in `scripts_dir` (none when it is empty), or refuse the
-    /// scan.
-    fn scan_in(roots: &[PathBuf], scripts_dir: &Path) -> Self {
+    /// scan. A shell reference reads only a name `toolchain` declares.
+    fn scan_in(roots: &[PathBuf], scripts_dir: &Path, toolchain: &BTreeSet<&str>) -> Self {
         let mut acc = ScanAcc::default();
         let scanned = roots
             .iter()
@@ -180,6 +184,12 @@ impl SourceReads {
             .map(|()| {
                 acc.resolve_registry_aliases();
                 acc.all_reads.extend(acc.rust_literals.iter().cloned());
+                acc.all_reads.extend(
+                    acc.shell_refs
+                        .iter()
+                        .filter(|name| toolchain.contains(name.as_str()))
+                        .cloned(),
+                );
                 acc.all_reads.extend(
                     acc.key_names
                         .iter()
@@ -251,11 +261,22 @@ impl SourceReads {
     }
 }
 
+/// The names the toolchain registry (`ipe_env::registry`) declares: the only
+/// entries a shell script can read.
+fn toolchain_names() -> BTreeSet<&'static str> {
+    ipe_env::registry::ENTRIES
+        .iter()
+        .map(|key| key.name())
+        .collect()
+}
+
 /// A mutable accumulator threaded through the tree walk.
 #[derive(Default)]
 struct ScanAcc {
     rust_literals: BTreeSet<String>,
     all_reads: BTreeSet<String>,
+    /// Every `IPE_*` name a shell script references, of either registry.
+    shell_refs: BTreeSet<String>,
     mentions: BTreeSet<String>,
     /// Each registry key's item name with the variable it declares.
     key_names: Vec<(String, String)>,
@@ -312,7 +333,7 @@ fn scan_top_level_scripts(dir: &Path, acc: &mut ScanAcc) -> Result<(), TreeRefus
         );
         if is_script && path.is_file() {
             let src = std::fs::read_to_string(&path).map_err(refusal(&path))?;
-            acc.all_reads.extend(extract_ipe_shell_refs(&src));
+            acc.shell_refs.extend(extract_ipe_shell_refs(&src));
         }
     }
     Ok(())
@@ -354,6 +375,7 @@ fn is_registry_authoring_file(path: &Path) -> bool {
 ///
 /// A [`TreeRefusal`] when any file under `root` cannot be listed or read.
 fn scan_tree(root: &Path, acc: &mut ScanAcc) -> Result<(), TreeRefusal> {
+    let mut unlexed = None;
     for_each_source(root, panic_scan::Want::RustAndShellScripts, |path, src| {
         let ext = path.extension().and_then(|e| e.to_str());
         match ext {
@@ -370,12 +392,24 @@ fn scan_tree(root: &Path, acc: &mut ScanAcc) -> Result<(), TreeRefusal> {
                 if is_registry_authoring_file(path) || is_test_file {
                     return;
                 }
+                let code = match production_code(src) {
+                    Ok(code) => code,
+                    Err(error) => {
+                        unlexed.get_or_insert_with(|| TreeRefusal::Lex {
+                            file: path.to_path_buf(),
+                            error,
+                        });
+                        return;
+                    }
+                };
+                for token in &code {
+                    if let panic_scan::CodeToken::Str { spelled, .. } = token {
+                        acc.rust_literals.extend(extract_ipe_literals(spelled));
+                    }
+                }
+                acc.key_uses.extend(registry_key_uses(&code));
                 let production = production_text(src);
                 let src = production.as_str();
-                for name in extract_ipe_literals(src) {
-                    acc.rust_literals.insert(name);
-                }
-                acc.key_uses.extend(registry_key_uses(src));
                 acc.mentions.extend(
                     identifiers(src)
                         .filter(|word| is_valid_ipe_name(word.text))
@@ -386,13 +420,28 @@ fn scan_tree(root: &Path, acc: &mut ScanAcc) -> Result<(), TreeRefusal> {
                 }
             }
             Some("sh" | "bash") => {
-                for name in extract_ipe_shell_refs(src) {
-                    acc.all_reads.insert(name);
-                }
+                acc.shell_refs.extend(extract_ipe_shell_refs(src));
             }
             _ => {}
         }
-    })
+    })?;
+    unlexed.map_or(Ok(()), Err)
+}
+
+/// The identifiers and string literals of `src`'s production code: a comment
+/// (doc comments included) is never code, and a token on a test-only item's
+/// line is dropped. A file whose items do not parse keeps every line, as
+/// [`production_text`] does.
+///
+/// # Errors
+///
+/// The [`panic_scan::ScanError`] when `src` does not lex.
+fn production_code(src: &str) -> Result<Vec<panic_scan::CodeToken>, panic_scan::ScanError> {
+    let test_lines = panic_scan::test_only_item_lines(src).unwrap_or_default();
+    Ok(panic_scan::code_tokens(src)?
+        .into_iter()
+        .filter(|token| !test_lines.iter().any(|span| span.contains(&token.line())))
+        .collect())
 }
 
 /// `src` with every test-only item's lines blanked, so line structure stays.
@@ -418,8 +467,6 @@ fn production_text(src: &str) -> String {
 struct Word<'a> {
     /// The byte offset of its first character.
     at: usize,
-    /// Whether `::` precedes it, making it a path segment.
-    qualified: bool,
     text: &'a str,
 }
 
@@ -436,12 +483,7 @@ fn identifiers(src: &str) -> impl Iterator<Item = Word<'_>> {
                 if let Some(text) = src.get(from..at)
                     && text.chars().next().is_some_and(|c| !c.is_ascii_digit())
                 {
-                    let qualified = src.get(..from).is_some_and(|head| head.ends_with("::"));
-                    words.push(Word {
-                        at: from,
-                        qualified,
-                        text,
-                    });
+                    words.push(Word { at: from, text });
                 }
             }
             _ => {}
@@ -542,13 +584,26 @@ fn without_line_comments(src: &str) -> String {
 }
 
 /// The item names a Rust file outside the registries may use as a registry
-/// key: every word a `::` path names, and, in a file that names a registry
-/// module, every word.
-fn registry_key_uses(src: &str) -> BTreeSet<String> {
-    let names_registry = src.contains("env_registry") || src.contains("registry::");
-    identifiers(src)
-        .filter(|word| names_registry || word.qualified)
-        .map(|word| word.text.to_owned())
+/// key: every identifier a `::` path names, and, in a file whose code names a
+/// registry module (`env_registry`, or a `registry::` path), every identifier.
+/// `code` holds code tokens only, so a comment naming a key is no use of it.
+fn registry_key_uses(code: &[panic_scan::CodeToken]) -> BTreeSet<String> {
+    let idents = || {
+        code.iter().filter_map(|token| match token {
+            panic_scan::CodeToken::Ident {
+                text,
+                qualified,
+                continued,
+                ..
+            } => Some((text.as_str(), *qualified, *continued)),
+            panic_scan::CodeToken::Str { .. } => None,
+        })
+    };
+    let names_registry = idents()
+        .any(|(text, _, continued)| text == "env_registry" || (text == "registry" && continued));
+    idents()
+        .filter(|(_, qualified, _)| names_registry || *qualified)
+        .map(|(text, ..)| text.to_owned())
         .collect()
 }
 
@@ -744,13 +799,89 @@ mod tests {
     /// names a registry; a bare word elsewhere is no use of a key.
     #[test]
     fn a_key_is_used_through_its_path_or_a_registry_import() {
-        let pathed = registry_key_uses("let v = listen::PORT.read();");
+        let pathed = key_uses_of("let v = listen::PORT.read();");
         assert!(pathed.contains("PORT"));
-        let imported =
-            registry_key_uses("use ipe_env::registry::{BLESS};\nfn f() { BLESS.var(); }");
+        let imported = key_uses_of("use ipe_env::registry::{BLESS};\nfn f() { BLESS.var(); }");
         assert!(imported.contains("BLESS"));
-        let unrelated = registry_key_uses("const PORT: u16 = 8;");
+        let unrelated = key_uses_of("const PORT: u16 = 8;");
         assert!(!unrelated.contains("PORT"));
+    }
+
+    /// The key uses of `src`'s production code; a source that does not lex
+    /// has none.
+    fn key_uses_of(src: &str) -> BTreeSet<String> {
+        production_code(src).map_or_else(|_| BTreeSet::new(), |code| registry_key_uses(&code))
+    }
+
+    /// A comment is prose, never code: a key or a registry module named only
+    /// in a line, block, or doc comment (or a written `#[doc]`) is no use of
+    /// the key, so a dead entry a comment mentions stays dead.
+    #[test]
+    fn a_comment_naming_a_key_is_no_use_of_it() {
+        let src = concat!(
+            "//! The secret lives in a vault, never `AUTH_SECRET`.\n",
+            "use crate::env_registry::web;\n",
+            "/// Not `DOC_ONLY` either.\n",
+            "#[doc = \"WRITTEN_DOC\"]\n",
+            "fn f() -> u16 {\n",
+            "    // LINE_ONLY.read()\n",
+            "    /* BLOCK_ONLY::read() */\n",
+            "    web::PORT.read()\n",
+            "}\n",
+        );
+        let uses = key_uses_of(src);
+        assert!(uses.contains("PORT"), "{uses:?}");
+        for prose in [
+            "AUTH_SECRET",
+            "DOC_ONLY",
+            "WRITTEN_DOC",
+            "LINE_ONLY",
+            "BLOCK_ONLY",
+        ] {
+            assert!(!uses.contains(prose), "{prose} counted: {uses:?}");
+        }
+        let unnamed =
+            key_uses_of("// use crate::env_registry::web;\nfn f() { AUTH_SECRET.read(); }");
+        assert!(!unnamed.contains("AUTH_SECRET"), "{unnamed:?}");
+    }
+
+    /// A `"IPE_…"` spelled inside a comment is no literal read.
+    #[test]
+    fn a_literal_inside_a_comment_is_no_read() {
+        let commented = concat!("IPE", "_PROBE_COMMENTED");
+        let coded = concat!("IPE", "_PROBE_CODED");
+        let src = format!(
+            "// let x = \"{commented}\";\n/// `\"{commented}\"`\nfn f() -> &'static str {{ \"{coded}\" }}\n"
+        );
+        let literals: Vec<String> = production_code(&src)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|token| match token {
+                panic_scan::CodeToken::Str { spelled, .. } => Some(extract_ipe_literals(spelled)),
+                panic_scan::CodeToken::Ident { .. } => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(literals, [coded.to_owned()]);
+    }
+
+    /// A Rust file that does not lex refuses the whole scan: its comments
+    /// cannot be told from its code, so no read is certified from it.
+    #[test]
+    fn an_unlexable_source_refuses_the_scan() {
+        let dir = ipe_test_temp::temp_root()
+            .join(format!("ipe-env-surface-unlexable-{}", std::process::id()));
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        assert!(std::fs::write(dir.join("broken.rs"), "fn f() { \"open\n").is_ok());
+        let reads =
+            SourceReads::scan_in(std::slice::from_ref(&dir), Path::new(""), &BTreeSet::new());
+        let _ = std::fs::remove_dir_all(&dir);
+        let all = reads.all_reads();
+        assert!(
+            all.as_ref()
+                .is_err_and(|refusal| matches!(**refusal, TreeRefusal::Lex { .. })),
+            "{all:?}"
+        );
     }
 
     /// A registry function's body reads the keys it names; a key's own
@@ -826,8 +957,34 @@ mod tests {
         let missing = scan_top_level_scripts(&dir.join("absent"), &mut ScanAcc::default());
         let _ = std::fs::remove_dir_all(&dir);
         assert!(matches!(outcome, Ok(())));
-        assert!(acc.all_reads.contains(name));
-        assert!(!acc.all_reads.contains(nested));
+        assert!(acc.shell_refs.contains(name));
+        assert!(!acc.shell_refs.contains(nested));
         assert!(matches!(missing, Err(TreeRefusal::Read { .. })));
+    }
+
+    /// A shell reference reads a toolchain entry but never a runtime entry: a
+    /// script that only exports a runtime variable leaves it dead.
+    #[test]
+    fn a_shell_reference_reads_only_a_toolchain_entry() {
+        let dir = ipe_test_temp::temp_root()
+            .join(format!("ipe-env-surface-shell-kind-{}", std::process::id()));
+        let tool = concat!("IPE", "_PROBE_TOOLCHAIN");
+        let runtime = concat!("IPE", "_PROBE_RUNTIME_SECRET");
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        assert!(
+            std::fs::write(
+                dir.join("checks.sh"),
+                format!("export {runtime}=\"${{{runtime}:-x}}\"\necho ${tool}\n"),
+            )
+            .is_ok()
+        );
+        let toolchain = BTreeSet::from([tool]);
+        let reads = SourceReads::scan_in(std::slice::from_ref(&dir), Path::new(""), &toolchain);
+        let _ = std::fs::remove_dir_all(&dir);
+        let all = reads.all_reads();
+        assert!(all.is_ok(), "{all:?}");
+        let Ok(all) = all else { return };
+        assert!(all.contains(tool), "{all:?}");
+        assert!(!all.contains(runtime), "{all:?}");
     }
 }

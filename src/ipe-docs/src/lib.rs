@@ -956,8 +956,8 @@ mod tests {
         builder.add_env_vars();
         let idx = builder.finish();
         let entry = idx
-            .resolve("IPE_AUTH_TOKEN_SECRET")
-            .expect("IPE_AUTH_TOKEN_SECRET must resolve");
+            .resolve("IPE_ADMIN_TOKEN")
+            .expect("IPE_ADMIN_TOKEN must resolve");
         assert_eq!(entry.kind, EntryKind::EnvVar);
         assert!(
             entry.text.contains("Secret"),

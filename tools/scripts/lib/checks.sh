@@ -12,12 +12,6 @@
 # Depends on lib/env.sh being sourced first (CARGO_TARGET_DIR, PATH, REPO). It is
 # idempotent and side-effect-light at source time (a few exports).
 
-# ── Shared exercise env ─────────────────────────────────────────────────────
-# A test value for the secret-class `IPE_AUTH_TOKEN_SECRET`, so the
-# `wasm/env-public` probe proves a set secret still reads as none in the
-# browser; honoured only if the caller hasn't set their own.
-export IPE_AUTH_TOKEN_SECRET="${IPE_AUTH_TOKEN_SECRET:-ipe-run-sweep-test-secret-0123456789-abcdef}"
-
 # ── Panic detection (shared) ────────────────────────────────────────────────
 # A Rust panic / abort string in a binary's output = a soundness failure (the
 # whole reason the Rust backend exists). Go panics surface the same way, so the
