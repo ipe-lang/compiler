@@ -128,6 +128,9 @@ class TestScopedPackageCoverage(unittest.TestCase):
         self.assertEqual(self.errors(wf=wf, scope=()), [])
 
     def test_prose_under_a_crate_never_counts(self) -> None:
-        with mock.patch.object(change_class, "PROSE_FILES", frozenset({"src/dx/NOTES.md"})):
+        # The fixture's walker inventory is empty: a real walker gating `src/` reads would make the file non-PROSE.
+        with mock.patch.object(change_class, "PROSE_FILES", frozenset({"src/dx/NOTES.md"})), mock.patch.dict(
+            change_class.tree_walkers.WALKERS, {}, clear=True
+        ):
             self.files["src/dx/NOTES.md"] = "x\n"
             self.assertEqual(self.errors(scope=("src/rt/**", "src/shared/**", "src/dx/src/**", "src/dx/Cargo.toml")), [])

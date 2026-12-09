@@ -192,6 +192,10 @@ jobs:
         run: python3 .github/ci/test_strict_yaml.py -v
       - name: Prove the fail-closed change-classifier refusals (unit tests)
         run: python3 .github/ci/test_change_class.py -v
+      - name: No tracked file carries the retired repository slug
+        run: python3 .github/ci/repo_slug_drift.py
+      - name: Prove the repository-slug drift refusals (unit tests)
+        run: python3 .github/ci/test_repo_slug_drift.py -v
       - name: Prove the Android Kotlin-stdlib resolution judge refusals (unit tests)
         run: python3 .github/ci/test_android_resolution.py -v
       - name: The e2e shards and their cover run exactly the SSOT plan

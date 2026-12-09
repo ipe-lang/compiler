@@ -116,6 +116,7 @@ SPARSE_CHECKOUT: tuple[str, ...] = (
     f"{CI_DIR}/change_class.py",
     f"{CI_DIR}/drift_assertion.py",
     f"{CI_DIR}/shell_lex.py",
+    f"{CI_DIR}/tree_walkers.py",
 )
 # Largest copy of this file read back from main; the contents API inlines at most 1 MiB.
 MAX_SOURCE_BYTES = 1 << 20

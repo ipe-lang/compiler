@@ -115,6 +115,7 @@ const SHARED_MODULES: &[&str] = &[
 /// `(file, literal)` pairs whose test-file path is invented on purpose: a
 /// fixture asserting how a path is classified, never a file to read.
 const SYNTHETIC_PATHS: &[(&str, &str)] = &[
+    (".github/ci/test_change_class.py", "src/a/tests/t.rs"),
     (".github/ci/test_local_gate.py", "src/cli/tests/ssot.rs"),
     (".github/ci/test_local_gate.py", "src/core/tests/paths.rs"),
     (
@@ -159,7 +160,7 @@ const SYNTHETIC_PATHS: &[(&str, &str)] = &[
 /// [`Reason::Unconsolidated`]. A row may only equal the live count, so moving
 /// a target into a harness lowers it and adding one cannot raise it unseen.
 const UNCONSOLIDATED_CEILINGS: &[(&str, usize)] = &[
-    ("ipe", 141),
+    ("ipe", 140),
     ("ipe-runtime-rust", 42),
     ("ipe_backend_rust", 35),
     ("ipe_bindgen", 1),
@@ -347,7 +348,6 @@ pub const TEST_BINARIES: &[(&str, &str, Reason)] = &[
     ("ipe", "registry_smoke_probes", Reason::Unconsolidated),
     ("ipe", "release_subcommand", Reason::ProcessGlobalState),
     ("ipe", "render_layout_budget", Reason::Unconsolidated),
-    ("ipe", "repo_url_drift", Reason::Unconsolidated),
     ("ipe", "retired_delivery_words_scan", Reason::Unconsolidated),
     ("ipe", "root_fixture_build", Reason::Unconsolidated),
     ("ipe", "run_subcommand", Reason::Unconsolidated),

@@ -740,6 +740,8 @@ TOOL_INVOCATIONS: dict[str, dict[Argv, ToolRole]] = {
     "test_verify_manifest.py": _SELF_TEST,
     "test_strict_yaml.py": _SELF_TEST,
     "test_change_class.py": _SELF_TEST,
+    "repo_slug_drift.py": {(): _V},
+    "test_repo_slug_drift.py": _SELF_TEST,
     "test_android_resolution.py": _SELF_TEST,
     "test_e2e_shard.py": _SELF_TEST,
     "test_e2e_shard_cover.py": _SELF_TEST,

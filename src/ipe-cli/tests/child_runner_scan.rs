@@ -57,8 +57,8 @@
 //! `remote_ingest::read_capped` by a whitespace-free text match.
 //!
 //! The HTTP client crate is named only in `src/net.rs`, whose policy every
-//! call takes: any other git-tracked file of the workspace, of any
-//! extension, naming it as a token — a path,
+//! call takes: any other git-tracked file of the workspace outside the PROSE
+//! set, of any extension, naming it as a token — a path,
 //! an import, a rename, a raw identifier, a comment — is refused, as is an
 //! exported `net` item whose surface carries a client type, a `package =`
 //! rename of it in `Cargo.toml`, and any other workspace package depending on
@@ -71,6 +71,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use e2e_support::prose::ProseSet;
 use proc_macro2::{Delimiter, Ident, TokenStream, TokenTree};
 use syn::ext::IdentExt as _;
 use syn::punctuated::Punctuated;
@@ -2348,6 +2349,13 @@ fn client_namers(
     Ok(found)
 }
 
+/// The tracked `files` the client scan reads: all but the PROSE set, whose
+/// change skips this check and which no build compiles in (the classifier's
+/// guard refuses any reader of it).
+fn scanned(files: Vec<String>, prose: &ProseSet) -> Vec<String> {
+    files.into_iter().filter(|rel| !prose.covers(rel)).collect()
+}
+
 /// Every git-tracked file of the checkout at `root`, relative to it.
 fn tracked_files(root: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     let listed = std::process::Command::new("git")
@@ -2373,7 +2381,11 @@ fn only_net_names_the_http_client() {
         .nth(2)
         .expect("crate sits two levels under the workspace");
     let owner = crate_dir.join(CLIENT_OWNER);
-    let files = tracked_files(root).expect("git lists the workspace checkout");
+    let prose = ProseSet::read(root).expect("the PROSE inventory parses");
+    let files = scanned(
+        tracked_files(root).expect("git lists the workspace checkout"),
+        &prose,
+    );
     for allowed in CLIENT_NAMERS {
         assert!(
             files.iter().any(|rel| rel == allowed),
@@ -2506,6 +2518,17 @@ fn a_client_path_in_any_file_a_splice_can_reach_is_refused() {
         Vec::<String>::new()
     );
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn prose_paths_are_set_aside_from_the_client_scan() {
+    let prose = ProseSet::parse("ALL_PROSE = (\"N.md\", \"h/\")\n").expect("fixture parses");
+    let files = ["N.md", "h/x.md", "src/a.rs", "hx/y.md", "N.md.rs"].map(str::to_owned);
+    assert_eq!(
+        scanned(files.to_vec(), &prose),
+        ["src/a.rs", "hx/y.md", "N.md.rs"],
+        "exactly the PROSE files and trees are set aside"
+    );
 }
 
 #[test]

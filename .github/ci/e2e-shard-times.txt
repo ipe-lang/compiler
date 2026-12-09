@@ -193,7 +193,6 @@ ipe::registry_admission 2
 ipe::registry_smoke_probes 2
 ipe::release_subcommand 1
 ipe::render_layout_budget 15
-ipe::repo_url_drift 1
 ipe::retired_delivery_words_scan 1
 ipe::root_fixture_build 1
 ipe::run_subcommand 8

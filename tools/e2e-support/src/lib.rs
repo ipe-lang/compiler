@@ -15,6 +15,7 @@ pub mod bin;
 pub mod fake_toolchain;
 pub mod ffi_app;
 pub mod live_page;
+pub mod prose;
 pub mod scratch;
 pub mod target;
 pub mod warnings;

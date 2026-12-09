@@ -197,6 +197,8 @@ checks:
         - python3 .github/ci/test_verify_manifest.py -v
         - python3 .github/ci/test_strict_yaml.py -v
         - python3 .github/ci/test_change_class.py -v
+        - python3 .github/ci/repo_slug_drift.py
+        - python3 .github/ci/test_repo_slug_drift.py -v
         - python3 .github/ci/e2e_shard.py --lint
         - python3 .github/ci/test_e2e_shard.py -v
         - python3 .github/ci/test_e2e_shard_cover.py -v

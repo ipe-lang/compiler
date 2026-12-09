@@ -62,6 +62,9 @@ UTF8_BOM = b"\xef\xbb\xbf"
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+sys.path.insert(0, os.path.join(ROOT, ".github", "ci"))
+import change_class  # noqa: E402  # SSOT for the PROSE set, which a PROSE-only change skips this check on
+
 
 class Kind(enum.Enum):
     """What a contract runs; `CLI` is a program that terminates on its own."""
@@ -295,10 +298,15 @@ def tracked_files(root: str) -> list[str]:
 
 
 def discover(tracked: Iterable[str]) -> tuple[list[str], list[ContractError]]:
-    """The contract paths among `tracked`, sorted, and a refusal per misnamed look-alike or an empty set."""
+    """The contract paths among `tracked`, sorted, and a refusal per misnamed look-alike or an empty set.
+
+    The PROSE set is set aside: a PROSE-only change skips this check, so a path in it must not turn it red.
+    """
     found: list[str] = []
     errors: list[ContractError] = []
     for path in sorted(set(tracked)):
+        if change_class.in_prose_set(path):
+            continue
         base = path.rsplit("/", 1)[-1]
         if base == CONTRACT_NAME:
             found.append(path)

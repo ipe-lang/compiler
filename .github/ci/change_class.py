@@ -31,15 +31,19 @@ commit must be the base + PR-head merge commit); MERGE_GROUP_BASE_SHA
 
 from __future__ import annotations
 
+import ast
 import os
+import posixpath
 import re
 import subprocess
 import sys
-from collections.abc import Iterable, Sequence
+import json
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import drift_assertion  # noqa: E402  # the one drift-assertion parser, shared with verify-manifest
+import tree_walkers  # noqa: E402  # every tree walk's declared relation to PROSE
 
 # ── The PROSE set: the only paths `code` may skip on ─────────────────────────
 # Each entry is guarded (guard()): no crate, include!, drift check, script,
@@ -152,13 +156,36 @@ CI_CONSUMED = (
     "rustfmt.toml",
 )
 
-# Source files whose text the literal scan reads.
+# Source files whose text the literal scan and detector D read: these suffixes,
+# plus any file that opens with a `#!` interpreter line (see `is_code`).
 CODE_SUFFIXES = (
     ".rs", ".py", ".sh", ".yml", ".yaml", ".toml", ".json", ".js", ".mjs",
-    ".ts", ".in", ".ipe", ".txt", ".cfg",
+    ".ts", ".in", ".ipe", ".txt", ".cfg", ".tmpl", ".ps1", ".bat", ".c", ".h",
+    ".el", ".lua", ".scm", ".sql", ".html", ".css",
 )
-# This classifier and its tests name every PROSE entry by construction.
-SELF_FILES = frozenset({".github/ci/change_class.py", ".github/ci/test_change_class.py"})
+# This classifier, its tests and the walker inventory name every PROSE entry by
+# construction; an edit to any of them is CODE.
+SELF_FILES = frozenset(
+    {".github/ci/change_class.py", ".github/ci/test_change_class.py", ".github/ci/tree_walkers.py"}
+)
+
+# ── Detector D: the literal signature of a tree walk ─────────────────────────
+# A file is a walker when it holds a whole-tree primitive, or a
+# directory-enumeration primitive together with a repo-root marker. Matched on
+# bytes, so an undecodable file is scanned, never skipped.
+WALK_WHOLE = (b"ls-files", b"ls-tree", b"git grep", b"git diff", b"git status", b"git archive")
+WALK_ENUM = (
+    b"read_dir", b"os.walk", b"os.scandir", b"os.listdir", b"listdir(", b".iterdir(",
+    b"rglob", b"glob(", b"WalkDir", b"find ", b"rust_sources(",
+)
+WALK_ROOT = (
+    b"CARGO_MANIFEST_DIR", b"manifest_dir!(", b"repo_root", b"workspace()", b"workspace_root",
+    b"rev-parse --show-toplevel", b'"docs"', b"Path(__file__).parents",
+)
+# The inventory names primitives in its row comments; it walks nothing.
+WALKER_INVENTORY = ".github/ci/tree_walkers.py"
+CI_WORKFLOW = ".github/workflows/ci.yml"
+REQUIRED_SET = ".github/ci/required-set.json"
 
 _INCLUDE = re.compile(
     r"\binclude(?:_str|_bytes|_dir)?!\s*\(\s*(?:concat!\s*\(\s*env!\s*\(\s*\"CARGO_MANIFEST_DIR\"\s*\)\s*,\s*)?\"([^\"]+)\""
@@ -200,8 +227,33 @@ def glob_regex(pattern: str) -> re.Pattern[str]:
     return re.compile("".join(out) + r"\Z")
 
 
-def is_prose(path: str) -> bool:
+def in_prose_set(path: str) -> bool:
+    """`path` is a PROSE entry or lies under one."""
     return path in PROSE_FILES or path.startswith(PROSE_DIRS)
+
+
+def _prefix_covers(prefix: str, path: str) -> bool:
+    """`prefix` (a '/'-terminated dir, an exact file, or the whole tree) covers `path`."""
+    if prefix == tree_walkers.WHOLE_TREE:
+        return True
+    return path.startswith(prefix) if prefix.endswith("/") else path == prefix
+
+
+def gated_reader(path: str, walkers: Mapping[str, tree_walkers.Declaration]) -> str | None:
+    """The first `Gated` walker whose reads cover `path` and whose skips do not."""
+    for name, decl in sorted(walkers.items()):
+        if (
+            isinstance(decl, tree_walkers.Gated)
+            and any(_prefix_covers(r, path) for r in decl.reads)
+            and not any(_prefix_covers(s, path) for s in decl.skips)
+        ):
+            return name
+    return None
+
+
+def is_prose(path: str) -> bool:
+    """A PROSE path no skippable check reads: in the set and outside every gated read."""
+    return in_prose_set(path) and gated_reader(path, tree_walkers.WALKERS) is None
 
 
 def forces(scope: str, path: str) -> bool:
@@ -309,10 +361,296 @@ def _prose_tokens() -> tuple[str, ...]:
     return tuple(sorted(PROSE_FILES)) + tuple(d.rstrip("/") for d in PROSE_DIRS)
 
 
-def guard(root: str, tracked: Iterable[str]) -> list[str]:
+def is_code(path: str, data: bytes) -> bool:
+    """A file the literal scan and detector D read: a code suffix or a `#!` line."""
+    return path.endswith(CODE_SUFFIXES) or data.startswith(b"#!")
+
+
+def walk_signature(data: bytes) -> bool:
+    """Detector D: `data` holds a tree-walk signature."""
+    if any(p in data for p in WALK_WHOLE):
+        return True
+    return any(p in data for p in WALK_ENUM) and any(p in data for p in WALK_ROOT)
+
+
+@dataclass(frozen=True)
+class _Job:
+    """One `ci.yml` job as the AlwaysRun check sees it."""
+
+    context: str
+    # Why a change or a red can leave the job unrun or green; None when neither can.
+    skippable: str | None
+    # The `run:` text of every step that can neither be skipped nor mask its red.
+    runs: tuple[str, ...]
+
+
+# Step keys that leave a step unconditional, unmasked, and in the checkout root.
+_PLAIN_STEP_KEYS = frozenset({"name", "id", "run", "env", "timeout-minutes"})
+# Job keys under which a step could be skipped, masked, or moved off the root.
+_SKIPPING_JOB_KEYS = ("if", "needs", "continue-on-error", "defaults")
+
+
+def _always_run_jobs(root: str) -> tuple[dict[str, _Job], frozenset[str]]:
+    """Each `ci.yml` job, and the contexts `required-set.json` lists. A
+    stdlib-only line reader: jobs at two-space indent, job keys at four, step
+    items at six (`- `) with their keys at eight."""
+    with open(os.path.join(root, CI_WORKFLOW), encoding="utf-8") as fh:
+        lines = fh.read().splitlines()
+    keys_of: dict[str, dict[str, str]] = {}
+    steps_of: dict[str, list[dict[str, str]]] = {}
+    in_jobs = False
+    job: str | None = None
+    step: dict[str, str] | None = None
+    in_run = False
+    for line in lines:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if in_run and step is not None and indent > 8:
+            step["run"] += "\n" + line.strip()
+            continue
+        in_run = False
+        if indent == 0:
+            if line.rstrip() == "defaults:":
+                raise ValueError("a workflow-level `defaults:` can move every step off the checkout root")
+            in_jobs = line.rstrip() == "jobs:"
+            job = None
+            step = None
+            continue
+        if not in_jobs:
+            continue
+        if indent == 2:
+            if (m := re.fullmatch(r"  ([A-Za-z0-9_-]+):\s*", line)) is None:
+                raise ValueError(f"unreadable job header {line.strip()!r}")
+            job = m.group(1)
+            keys_of.setdefault(job, {})
+            steps_of.setdefault(job, [])
+            step = None
+            continue
+        if job is None:
+            continue
+        if indent == 4:
+            step = None
+            if (m := re.match(r"    ([A-Za-z0-9_-]+):\s*(.*)$", line)) is not None:
+                keys_of[job][m.group(1)] = m.group(2)
+            continue
+        body = line.strip()
+        if indent == 6 and body.startswith("- "):
+            step = {}
+            steps_of[job].append(step)
+            body, indent = body[2:], 8
+        if step is None or indent != 8:
+            continue
+        if (m := re.match(r"([A-Za-z0-9_-]+):\s*(.*)$", body)) is not None:
+            step[m.group(1)] = m.group(2)
+            in_run = m.group(1) == "run"
+    jobs: dict[str, _Job] = {}
+    for name, keys in keys_of.items():
+        bad = [k for k in _SKIPPING_JOB_KEYS if k in keys]
+        runs = tuple(
+            st["run"].strip("'\"") for st in steps_of[name] if "run" in st and set(st) <= _PLAIN_STEP_KEYS
+        )
+        jobs[name] = _Job(
+            context=keys.get("name", name).strip("'\""),
+            skippable=f"carries `{bad[0]}:`" if bad else None,
+            runs=runs,
+        )
+    with open(os.path.join(root, REQUIRED_SET), encoding="utf-8") as fh:
+        required = frozenset(e["context"] for e in json.load(fh))
+    return jobs, required
+
+
+# A shell operator that can mask a failing command's exit status (a pipe
+# without `pipefail`, `||`, `;`, `&`), a line break that hides a later
+# command, or `set +e`.
+_MASKING_SHELL = re.compile(r"[|;&\n]|set \+e")
+_PY_IMPORT = re.compile(
+    r"^[ \t]*(?:from[ \t]+(\.*)([\w.]*)[ \t]+import[ \t]+\(?([\w., \t]+)|import[ \t]+([\w., \t]+))", re.M
+)
+_DISCOVER = re.compile(r"discover\(\s*os\.path\.join\(\s*HERE\s*,\s*\"([\w/]+)\"\s*\)")
+
+
+def _module_paths(base: str, dotted: str, tracked: frozenset[str]) -> list[str]:
+    rel = posixpath.join(base, *dotted.split(".")) if dotted else base
+    return [p for p in (rel + ".py", posixpath.join(rel, "__init__.py")) if p in tracked]
+
+
+def _import_names(text: str) -> list[str]:
+    return [n.split(" as ")[0].strip() for n in text.split(",") if n.strip()]
+
+
+def _python_reach(path: str, entry_dir: str, text: str, tracked: frozenset[str]) -> set[str]:
+    """Files a `python3` run whose entry script sits in `entry_dir` loads when
+    it loads `path`: static imports resolved against the importer's dir and the
+    entry dir (`sys.path[0]`), a `pkgutil.iter_modules([here])` package load,
+    and a `unittest` discovery over a named sibling dir."""
+    here = posixpath.dirname(path)
+    out: set[str] = set()
+    for m in _PY_IMPORT.finditer(text):
+        dots, mod, names, plain = m.groups()
+        if plain is not None:
+            for name in _import_names(plain):
+                for base in (here, entry_dir):
+                    out.update(_module_paths(base, name, tracked))
+            continue
+        bases = [posixpath.normpath(posixpath.join(here, *[".."] * (len(dots) - 1)))] if dots else [here, entry_dir]
+        for base in bases:
+            out.update(_module_paths(base, mod, tracked))
+            pkg = posixpath.join(base, *mod.split(".")) if mod else base
+            for name in _import_names(names):
+                out.update(_module_paths(pkg, name, tracked))
+    if "pkgutil.iter_modules([here])" in text:
+        out.update(f for f in tracked if posixpath.dirname(f) == here and f.endswith(".py"))
+    for m in _DISCOVER.finditer(text):
+        group = posixpath.join(here, m.group(1)) + "/"
+        out.update(
+            f for f in tracked
+            if f.startswith(group) and posixpath.basename(f).startswith("test_") and f.endswith(".py")
+        )
+    return out
+
+
+def _job_reach(root: str, job: _Job, tracked: frozenset[str]) -> set[str]:
+    """Every tracked file an unmasked step of `job` names, closed over the
+    Python modules each such file loads."""
+    reached: set[str] = set()
+    work: list[tuple[str, str]] = []
+    for run in job.runs:
+        if _MASKING_SHELL.search(run):
+            continue
+        for word in re.findall(r"[\w./-]+", run):
+            if (f := word.removeprefix("./")) in tracked:
+                work.append((f, posixpath.dirname(f)))
+    while work:
+        f, entry_dir = work.pop()
+        if f in reached:
+            continue
+        reached.add(f)
+        if f.endswith(".py"):
+            with open(os.path.join(root, f), "rb") as fh:
+                text = fh.read().decode("utf-8", errors="surrogateescape")
+            work.extend((g, entry_dir) for g in _python_reach(f, entry_dir, text, tracked) if g not in reached)
+    return reached
+
+
+def _walker_errors(
+    root: str, files: Sequence[str], walkers: Mapping[str, tree_walkers.Declaration]
+) -> list[str]:
+    """Refusals 1-5: every tree walk is declared, live, and held off PROSE."""
+    errors: list[str] = []
+    idents = {
+        i.encode(): name
+        for name, decl in walkers.items()
+        if isinstance(decl, tree_walkers.Helper)
+        for i in decl.idents
+    }
+    walks: set[str] = set()
+    names_ident: set[str] = set()
+    for f in files:
+        if f == WALKER_INVENTORY or in_prose_set(f):
+            continue
+        try:
+            with open(os.path.join(root, f), "rb") as fh:
+                data = fh.read()
+        except OSError as err:
+            errors.append(f"{f}: unreadable for the tree-walk detector ({err.strerror})")
+            continue
+        if not is_code(f, data):
+            continue
+        if walk_signature(data):
+            walks.add(f)
+            if f not in walkers:
+                errors.append(f"{f}: walks a tree but has no row in {WALKER_INVENTORY}")
+        for ident, helper in sorted(idents.items()):
+            if ident in data:
+                names_ident.add(f)
+                if f not in walkers:
+                    errors.append(
+                        f"{f}: calls walk helper {ident.decode()!r} ({helper}) but has no row in {WALKER_INVENTORY}"
+                    )
+    tracked = frozenset(files)
+    tracked_dirs = frozenset(f[: i + 1] for f in files for i, c in enumerate(f) if c == "/")
+    for name in sorted(walkers):
+        if name not in tracked:
+            errors.append(f"{WALKER_INVENTORY}: stale row {name!r} — no such tracked file")
+        elif name not in walks and name not in names_ident:
+            errors.append(f"{WALKER_INVENTORY}: stale row {name!r} — it no longer walks a tree")
+
+    always = {n: d for n, d in walkers.items() if isinstance(d, tree_walkers.AlwaysRun)}
+    if always:
+        try:
+            jobs, required = _always_run_jobs(root)
+        except (OSError, ValueError, KeyError, TypeError) as err:
+            jobs, required = {}, frozenset()
+            errors.append(f"{CI_WORKFLOW} / {REQUIRED_SET}: unreadable for the AlwaysRun check ({err})")
+        reach: dict[str, set[str]] = {}
+        for name, decl in sorted(always.items()):
+            if (job := jobs.get(decl.job)) is None:
+                errors.append(f"{name}: AlwaysRun job {decl.job!r} is not a {CI_WORKFLOW} job")
+            elif job.skippable is not None:
+                errors.append(f"{name}: AlwaysRun job {decl.job!r} {job.skippable} — a change can skip it")
+            elif job.context not in required:
+                errors.append(f"{name}: AlwaysRun job {decl.job!r} is not in {REQUIRED_SET}")
+            else:
+                if decl.job not in reach:
+                    try:
+                        reach[decl.job] = _job_reach(root, job, tracked)
+                    except OSError as err:
+                        reach[decl.job] = set()
+                        errors.append(f"{name}: unreadable while tracing job {decl.job!r} ({err.strerror})")
+                if name not in reach[decl.job]:
+                    errors.append(
+                        f"{name}: AlwaysRun job {decl.job!r} has no unconditional, unmasked step that runs it"
+                    )
+
+    for f in files:
+        if in_prose_set(f) and (reader := gated_reader(f, walkers)) is not None:
+            errors.append(f"{reader}: Gated reads cover tracked PROSE path {f!r} without a skip")
+    for name, decl in sorted(walkers.items()):
+        if isinstance(decl, tree_walkers.Bounded):
+            for r in decl.roots:
+                if r == tree_walkers.WHOLE_TREE or _overlaps_prose(r) is not None:
+                    errors.append(f"{name}: Bounded root {r!r} overlaps PROSE")
+        declared = (
+            decl.roots if isinstance(decl, tree_walkers.Bounded)
+            else decl.reads if isinstance(decl, tree_walkers.Gated)
+            else ()
+        )
+        for r in declared:
+            if r != tree_walkers.WHOLE_TREE and r not in (tracked_dirs if r.endswith("/") else tracked):
+                errors.append(f"{name}: declared path {r!r} covers no tracked file — a misspelt root")
+    if tuple(sorted(tree_walkers.ALL_PROSE)) != tuple(sorted(prose_entries())):
+        errors.append(f"{WALKER_INVENTORY}: ALL_PROSE differs from the PROSE set {prose_entries()}")
+    with open(tree_walkers.__file__, encoding="utf-8") as fh:
+        errors.extend(all_prose_line_errors(fh.read(), tree_walkers.ALL_PROSE))
+    return errors
+
+
+def all_prose_line_errors(text: str, value: tuple[str, ...]) -> list[str]:
+    """The Rust walkers (`e2e_support::prose`) read `ALL_PROSE` off its one
+    top-level line; refuse an inventory where that line is absent, repeated, or
+    names a set other than the one the module binds."""
+    lines = [line for line in text.splitlines() if re.match(r"ALL_PROSE(?![\w])", line)]
+    if len(lines) != 1:
+        return [f"{WALKER_INVENTORY}: `ALL_PROSE` must be bound on exactly one top-level line"]
+    m = re.fullmatch(r"ALL_PROSE = (\([^)]*\))\s*(?:#.*)?", lines[0])
+    try:
+        literal = ast.literal_eval(m.group(1)) if m is not None else None
+    except (ValueError, SyntaxError):
+        literal = None
+    if literal != value:
+        return [f"{WALKER_INVENTORY}: the `ALL_PROSE` line does not spell the set the module binds"]
+    return []
+
+
+def guard(
+    root: str,
+    tracked: Iterable[str],
+    walkers: Mapping[str, tree_walkers.Declaration] | None = None,
+) -> list[str]:
     """Every reason the PROSE set is not provably unread (empty when sound)."""
     files = sorted(set(tracked))
-    errors: list[str] = []
+    errors: list[str] = _walker_errors(root, files, tree_walkers.WALKERS if walkers is None else walkers)
 
     for path in CI_CONSUMED:
         if (e := _overlaps_prose(path)) is not None:
@@ -326,7 +664,7 @@ def guard(root: str, tracked: Iterable[str]) -> list[str]:
             errors.append(f"crate {d!r} overlaps PROSE entry {e!r}")
 
     for f in files:
-        if is_prose(f) and f not in PROSE_FILES and not f.endswith(PROSE_SUFFIXES):
+        if in_prose_set(f) and f not in PROSE_FILES and not f.endswith(PROSE_SUFFIXES):
             errors.append(f"{f!r} under PROSE is not a prose file type {PROSE_SUFFIXES}")
 
     for pattern_scope, patterns in SCOPES.items():
@@ -339,13 +677,19 @@ def guard(root: str, tracked: Iterable[str]) -> list[str]:
     tokens = _prose_tokens()
     token_res = [(t, re.compile(r"(?<![\w.-])" + re.escape(t) + r"(?![\w-])")) for t in tokens]
     for f in files:
-        if f in SELF_FILES or is_prose(f) or not f.endswith(CODE_SUFFIXES):
+        if f in SELF_FILES or in_prose_set(f):
             continue
         try:
-            with open(os.path.join(root, f), encoding="utf-8") as fh:
-                text = fh.read()
-        except (UnicodeDecodeError, FileNotFoundError, IsADirectoryError):
+            with open(os.path.join(root, f), "rb") as fh:
+                data = fh.read()
+        except OSError as err:
+            errors.append(f"{f}: unreadable for the PROSE literal scan ({err.strerror})")
             continue
+        if not is_code(f, data):
+            continue
+        # Undecodable bytes survive as lone surrogates, so an ASCII PROSE token
+        # in a non-UTF-8 file is still seen.
+        text = data.decode("utf-8", errors="surrogateescape")
         base_dir = os.path.dirname(f)
         crate = _crate_dir(f, crate_dirs)
         for lineno, line in enumerate(text.splitlines(), 1):
