@@ -3342,7 +3342,6 @@ pub const fn feature_remedy(f: Feature) -> Option<&'static str> {
         | Feature::WasmRoutedApp
         | Feature::CtorPayloadFunction
         | Feature::FloatKeyedCollection
-        | Feature::RoutedWebApp
         | Feature::LetBoundAppCfg
         | Feature::NonCloneCapture
         | Feature::FunctionValueReuse
@@ -3464,12 +3463,6 @@ const fn feature_label(f: Feature) -> &'static str {
              which `BTreeSet` / `HashMap` require — use an `Int`, `Char`, or \
              `String` element / key instead. Divergence from Ipe, rationale: \
              Rust backend capability [feature: float-keyed-collection]"
-        }
-        Feature::RoutedWebApp => {
-            "`Web.appRouted` is not yet wired on the Rust backend — \
-             use the non-routed `Web.tea` \
-             { init, update, view, subscriptions } form for now \
-             [feature: routed-live-app]"
         }
         Feature::LetBoundAppCfg => {
             "the cfg for an app entry point (`Web.tea` / `Tui.tea` / \

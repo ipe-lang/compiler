@@ -21,9 +21,6 @@
 //!   the `Option<Page>` builder so `match_routes` routes to `not_found`
 //!   rather than silently substituting a zero-value default (§B-route-param).
 //! * Store kind / path are read from process env at call time, not compiled in.
-//! * `Web.appRouted` is a vestigial alias routed through the same
-//!   `lower_app_entry_cfg` path as `Web.tea`; its arm here is a
-//!   defensive invariant check.
 
 use ipe_diagnostics::{DResult, Diagnostic, LowerError, RoutePatternDefect, Span};
 use ipe_intern::rust_str_lit;
@@ -94,7 +91,7 @@ pub fn emit_web_call(
             };
             // Unreachable for well-typed source: a non-literal cfg is rejected
             // at lower with IPE-L0119 (Feature::LetBoundAppCfg); this guard is a
-            // defensive invariant, mirroring the `WebAppRouted` precedent.
+            // defensive invariant.
             let Expr::Record { fields, .. } = cfg_e else {
                 return Err(Diagnostic::CompilerBug {
                     where_: "ipe_backend_rust::emit_web_call::WebApp",
@@ -104,33 +101,6 @@ pub fn emit_web_call(
                 });
             };
             let mountable = crate::emit_settings::mounts_into_server(*k);
-            emit_web_app_inner(ctx, fields, indent, child, generics, mountable)
-        }
-
-        // ── Web.appRouted — vestigial alias of `Web.tea` ─────────────────
-        //
-        // The lower stage routes `Web.appRouted` through the same
-        // `lower_app_entry_cfg` path as `Web.tea` (the reference has ONE
-        // `Web.tea` that branches at emit time), so the alias takes the same
-        // `emit_web_app_inner` branch here.  A non-literal cfg is rejected at
-        // lower with IPE-L0119 exactly as for `Web.tea`; the guard below is
-        // the same defensive invariant.
-        KernelFn::WebAppRouted => {
-            let [cfg_e] = args else {
-                return Err(Diagnostic::CompilerBug {
-                    where_: "ipe_backend_rust::emit_web_call::WebAppRouted",
-                    detail: format!("Web.appRouted requires 1 argument, got {}", args.len()),
-                });
-            };
-            let Expr::Record { fields, .. } = cfg_e else {
-                return Err(Diagnostic::CompilerBug {
-                    where_: "ipe_backend_rust::emit_web_call::WebAppRouted",
-                    detail: "Web.appRouted cfg must be an inline record literal; \
-                             a non-literal cfg is rejected at lower with IPE-L0119"
-                        .into(),
-                });
-            };
-            let mountable = crate::emit_settings::mounts_into_server(KernelFn::WebAppRouted);
             emit_web_app_inner(ctx, fields, indent, child, generics, mountable)
         }
 
@@ -1167,8 +1137,8 @@ fn app_routes_differ(
     let crate::kernel_walk::KernelSite::Call { kernel, args, .. } = site else {
         return Ok(false);
     };
-    let ((KernelFn::WebApp | KernelFn::WebEmbed | KernelFn::WebAppRouted, [cfg])
-    | (KernelFn::WebAppWith, [_, cfg])) = (kernel, args)
+    let ((KernelFn::WebApp | KernelFn::WebEmbed, [cfg]) | (KernelFn::WebAppWith, [_, cfg])) =
+        (kernel, args)
     else {
         return Ok(false);
     };

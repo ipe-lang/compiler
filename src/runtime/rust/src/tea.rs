@@ -1583,7 +1583,7 @@ pub type MountBuilder = Box<
         > + Send,
 >;
 
-/// Opaque app handle returned by `Web.tea` / `Web.appRouted` / `Web.appWith`
+/// Opaque app handle returned by `Web.tea` / `Web.appWith`
 /// (standalone) or `Web.embed` (mountable). The `WebApp(...)` tuple form is the
 /// leaf-constructor the backend's shape-app entry switch detects; the inner
 /// [`WebAppKind`] selects the run mode.

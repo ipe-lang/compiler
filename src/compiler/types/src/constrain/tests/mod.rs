@@ -66,37 +66,6 @@ mod registry_phase_c_tests {
         );
     }
 
-    /// Every `Withheld` row's reference is refused with IPE-L0108 at type-check,
-    /// the only gate between it and its lowering arm; a `Schemed` row constrains.
-    #[test]
-    #[allow(clippy::expect_used)] // interning a fresh one-letter symbol cannot fail
-    fn withheld_kernel_is_refused_l0108() {
-        let mut interner = Interner::new();
-        let builtins = make_builder(&mut interner);
-        let dummy = interner.intern("_").expect("intern placeholder symbol");
-        let mut uf = UnionFind::<Content>::new();
-        let mut builder = Builder::for_scheme_table(&mut uf, &interner, builtins);
-        builder.current_home = crate::ModuleHome::new(vec![dummy]);
-        let withheld = rows_with(|s| matches!(s, SchemeStatus::Withheld));
-        assert!(
-            withheld.contains(&StdlibKernel::WebAppRouted),
-            "Web.appRouted is a Withheld row",
-        );
-        let admitted: Vec<StdlibKernel> = withheld
-            .into_iter()
-            .filter(|&k| !refused_l0108(&mut builder, k, dummy))
-            .collect();
-        assert_eq!(
-            admitted,
-            [],
-            "Withheld rows that were not refused with IPE-L0108"
-        );
-        assert!(
-            !refused_l0108(&mut builder, StdlibKernel::LogInfo, dummy),
-            "a Schemed row constrains",
-        );
-    }
-
     /// The interned `RetryPolicy` field symbols must resolve to exactly the
     /// shared `RETRY_POLICY_FIELDS` set — that const is the single source of
     /// truth the lowering gate matches against, so any drift between the two
@@ -221,8 +190,8 @@ mod registry_phase_c_tests {
     }
 
     /// The registry-vs-table boundary: a table row is `Unschemed` exactly when
-    /// the registry declares no scheme shape, and every `Unbacked` or
-    /// `Withheld` row is an explicit `Unschemed` row.
+    /// the registry declares no scheme shape, and every `Unbacked` row is an
+    /// explicit `Unschemed` row.
     #[test]
     fn table_unschemed_iff_registry_shape_absent() {
         let mut interner = Interner::new();
@@ -432,8 +401,7 @@ mod registry_phase_c_tests {
     /// When the registry does not type a kernel, `kernel_scheme_or_unsupported`
     /// raises the IPE-L0108-shaped `Err`, never a silent `Ty::Var`; a registry
     /// scheme is returned unchanged. `constrain_var_kernel` reaches this `Err`
-    /// for every registry miss (a `None` id, or an `Unbacked` or `Withheld`
-    /// row).
+    /// for every registry miss (a `None` id, or an `Unbacked` row).
     #[test]
     fn registry_miss_is_fail_closed() {
         let span = Span::DUMMY;

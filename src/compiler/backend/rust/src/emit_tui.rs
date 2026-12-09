@@ -80,7 +80,7 @@ pub fn emit_tui_call(
             };
             // Unreachable for well-typed source: a non-literal cfg is rejected
             // at lower with IPE-L0119 (Feature::LetBoundAppCfg); this guard is a
-            // defensive invariant, mirroring the `WebAppRouted` precedent.
+            // defensive invariant.
             let Expr::Record { fields, .. } = cfg_e else {
                 return Err(Diagnostic::CompilerBug {
                     where_: "ipe_backend_rust::emit_tui_call::TerminalAppScreen",

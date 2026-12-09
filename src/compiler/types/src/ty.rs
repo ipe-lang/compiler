@@ -8,7 +8,7 @@
 //!   type-constructor applications, unit, tuples, records with a row tail, and
 //!   super-typed variables (`comparable` / `number`, see [`TyBounds`]).
 //!
-//! # Open records (`RoutedWebApp` / row-poly)
+//! # Open records (row-poly)
 //!
 //! Row-polymorphic records mirror `../ipe`'s `TRecord (Map …) (Maybe var)` /
 //! `Record1 map var` / `EmptyRecord1`.

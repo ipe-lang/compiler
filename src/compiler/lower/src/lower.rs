@@ -25864,24 +25864,6 @@ impl<'a> Lowerer<'a> {
                         }));
                     }
                 }
-                // T4: `Web.appRouted` is a vestigial alias — the
-                // reference has ONE `Web.tea` that branches at emit time
-                // (emit_web.rs T5).  Route it through the same
-                // `lower_app_entry_cfg` path as `Web.tea` so any code that
-                // still calls the deprecated form compiles rather than hitting
-                // IPE-L0118.  The emit branch (T5) will select `web_app` vs
-                // `live_app_routed` based on whether the Model has a `page` field.
-                Callee::Kernel(KernelFn::WebAppRouted) if args.len() == 1 => {
-                    if let Some(arg0) = args.first() {
-                        let lowered_cfg = self.lower_app_entry_cfg(&peek, arg0)?;
-                        return Ok(Intercepted::Done(Expr::Call {
-                            callee: peek,
-                            args: vec![lowered_cfg],
-                            pin: CallPin::None,
-                            on_form: OnFormKind::NotForm,
-                        }));
-                    }
-                }
                 // ── `Web.route pattern PageCtor` builder peephole ──
                 //
                 // The canonical param-route shape passes a BARE payload

@@ -5918,25 +5918,32 @@ fn generic_msg_web_embed_let_alias_rejected() {
     assert_rejected("generic_msg_web_embed_let_alias", &src, "IPE-N0051");
 }
 
-/// A `Web.appRouted` built by a msg-generic helper is refused before lowering.
-///
-/// `Web.appRouted` carries no type scheme, so every reference to it is refused
-/// by the type checker (IPE-L0108) and never reaches the generic-entry check.
+/// `Web.appRouted` is no member of `Web`: a direct entry is refused at name
+/// resolution as an unknown member (IPE-N0005), never as a withheld kernel.
 #[test]
-fn generic_msg_web_app_routed_rejected() {
-    let src = format!(
-        "{WEB_ENTRY_PREAMBLE}\
-         appOf step render =\n\
-         \x20   Web.appRouted\n\
-         \x20       {{ init = \\_ -> ( initialModel, Cmd.none )\n\
-         \x20       , update = step\n\
-         \x20       , view = render\n\
-         \x20       , subscriptions = \\_ -> Sub.none\n\
-         \x20       , routes = []\n\
-         \x20       , notFound = HomePage\n\
-         \x20       }}\n"
+fn web_app_routed_is_an_unknown_member() {
+    let src = WEB_ENTRY_PREAMBLE.replace("    Web.tea\n", "    Web.appRouted\n");
+    assert!(
+        src != WEB_ENTRY_PREAMBLE,
+        "the fixture must carry the `Web.tea` entry this test respells"
     );
-    assert_rejected("generic_msg_web_app_routed", &src, "IPE-L0108");
+    assert_rejected("web_app_routed_unknown_member", &src, "IPE-N0005");
+}
+
+/// A sibling `config` binding does not rescue `Web.appRouted`: the config
+/// rewrite to `Web.appWith` keys on the resolved `Web.tea` kernel, so the
+/// unknown member is refused (IPE-N0005) rather than threaded and shipped.
+#[test]
+fn web_app_routed_with_sibling_config_is_refused() {
+    let src = format!(
+        "{}\nconfig =\n    [ Web.sessionTtl 3600 ]\n",
+        WEB_ENTRY_PREAMBLE.replace("    Web.tea\n", "    Web.appRouted\n")
+    );
+    assert!(
+        src.contains("Web.appRouted") && src.contains("config ="),
+        "the fixture must pair `Web.appRouted` with a sibling `config` binding"
+    );
+    assert_rejected("web_app_routed_sibling_config", &src, "IPE-N0005");
 }
 
 /// A `Tui.tea` built by a helper generic over its message type is refused.

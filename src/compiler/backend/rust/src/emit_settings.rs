@@ -1003,12 +1003,7 @@ mod tests {
         #[test]
         fn a_list_with_a_web_leaf_is_admitted() {
             let listed = listed();
-            for kernel in [
-                KernelFn::WebApp,
-                KernelFn::WebAppRouted,
-                KernelFn::WebAppWith,
-                KernelFn::WebEmbed,
-            ] {
+            for kernel in [KernelFn::WebApp, KernelFn::WebAppWith, KernelFn::WebEmbed] {
                 let leaf = program(call(kernel, vec![Expr::Unit]), false);
                 assert_eq!(
                     frame_origins_of(&leaf, &listed),

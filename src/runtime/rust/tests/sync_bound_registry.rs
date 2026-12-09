@@ -77,7 +77,7 @@ const SYNC_SITES: &[(&str, SyncSite)] = &[
     ),
     (
         "web_app_routed",
-        SyncSite::ProgramEntry(&[StdlibKernel::WebApp, StdlibKernel::WebAppRouted]),
+        SyncSite::ProgramEntry(&[StdlibKernel::WebApp]),
     ),
     (
         "web_embed",

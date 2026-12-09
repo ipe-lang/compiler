@@ -685,8 +685,7 @@ pub struct Builtins {
     /// `"ArithMul"` — nullary `ArithOp` constructor (SQL `*`).
     pub arith_mul: Symbol,
     // ── Shape opaque app-leaf type constructor symbols ────────────────────────
-    /// `"WebApp"` — opaque app handle returned by `Web.tea` / `Web.appRouted` /
-    /// `Web.appWith`. Nullary; backed by `ipe_runtime::tea::WebApp`.
+    /// `"WebApp"` — opaque app handle returned by `Web.tea` / `Web.appWith`. Nullary; backed by `ipe_runtime::tea::WebApp`.
     pub web_app: Symbol,
     /// `"TuiApp"` — opaque app handle returned by `Tui.tea`. Nullary;
     /// backed by `ipe_runtime::tea::TuiApp`.
