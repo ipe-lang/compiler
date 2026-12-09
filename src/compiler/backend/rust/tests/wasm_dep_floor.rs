@@ -128,8 +128,28 @@ fn emit_wasm_vendored_cargo_toml() -> String {
 /// build (THE SEAL) and, for `sqlx`/`reqwest`, link a credential path.
 const FORBIDDEN_CRATES: &[&str] = &["tokio", "axum", "sqlx", "reqwest"];
 
-/// The runtime features no vendored wasm manifest may declare, default or imply.
-const VENDORED_NATIVE_FEATURES: &[&str] = &["server", "db", "live"];
+/// The runtime features no vendored wasm manifest may declare, default or imply:
+/// every server, database, network-client, process, desktop and debugger surface
+/// the vendored native template declares, each with no browser denotation.
+const VENDORED_NATIVE_FEATURES: &[&str] = &[
+    "server",
+    "web",
+    "live",
+    "tokio",
+    "db",
+    "db-sqlite",
+    "db-postgres",
+    "db-operator",
+    "redis_store",
+    "http_client",
+    "websocket_client",
+    "email",
+    "tui",
+    "webview",
+    "webview-shell",
+    "debugger",
+    "control-wire",
+];
 
 /// The runtime features the dep-model wasm manifest may never select: each is a
 /// native tokio/axum surface with no wasm denotation.
@@ -357,7 +377,7 @@ fn wasm_vendored_manifest_contains_glue_crates() {
 
 /// The vendored fallback manifest selects no native surface: no server-side
 /// crate under any dependency table, by key or `package` rename, and no
-/// `server`/`db`/`live` feature declared, defaulted or implied.
+/// [`VENDORED_NATIVE_FEATURES`] name declared, defaulted or implied.
 ///
 /// The `[lints.rust]` check-cfg list names every runtime feature the crate
 /// leaves off, `server` and `tokio` among them; rustc knows those names and
@@ -394,6 +414,14 @@ fn wasm_vendored_manifest_selects_no_native_surface() {
         (
             toml.replacen("\ndefault = [", "\ndefault = [\"server\", ", 1),
             "[features] `default` turns on feature `server`",
+        ),
+        (
+            toml.replacen("\n[features]\n", "\n[features]\nhttp_client = []\n", 1),
+            "[features] declares `http_client`",
+        ),
+        (
+            toml.replacen("\ndefault = [", "\ndefault = [\"db-sqlite\", ", 1),
+            "[features] `default` turns on feature `db-sqlite`",
         ),
     ];
     for (manifest, want) in &planted {

@@ -230,6 +230,76 @@ fn build_shell(name: &str, base: &str) -> Result<PathBuf, Box<dyn std::error::Er
     Ok(out)
 }
 
+/// The server-side crates no browser manifest may link.
+const NATIVE_CRATES: &[&str] = &["tokio", "axum", "sqlx", "reqwest", "rustls"];
+
+/// Every crate `manifest` links: each key and `package` rename of every
+/// dependency table, top-level and per target.
+fn linked_crates(manifest: &str) -> Result<Vec<String>, String> {
+    const KINDS: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
+    let doc: toml::Table = manifest
+        .parse()
+        .map_err(|e| format!("manifest parses: {e}"))?;
+    let mut scopes = vec![&doc];
+    if let Some(targets) = doc.get("target") {
+        let targets = targets.as_table().ok_or("`target` is a table")?;
+        for body in targets.values() {
+            scopes.push(body.as_table().ok_or("each `target.<cfg>` is a table")?);
+        }
+    }
+    let mut linked = Vec::new();
+    for scope in scopes {
+        for kind in KINDS {
+            let Some(deps) = scope.get(kind) else {
+                continue;
+            };
+            for (key, spec) in deps.as_table().ok_or("a dependency table is a table")? {
+                linked.push(key.clone());
+                if let Some(package) = spec.get("package") {
+                    linked.push(package.as_str().ok_or("`package` is a string")?.to_owned());
+                }
+            }
+        }
+    }
+    Ok(linked)
+}
+
+/// `manifest` links no [`NATIVE_CRATES`] entry. Reads the parsed tables, so a
+/// name in a comment or in the `[lints.rust]` check-cfg list is no link.
+#[allow(clippy::panic)] // test assertion helper: a native link IS the failure
+fn assert_links_no_native_crate(manifest: &str) {
+    match linked_crates(manifest) {
+        Ok(linked) => {
+            for absent in NATIVE_CRATES {
+                assert!(
+                    !linked.iter().any(|name| name == absent),
+                    "wasm manifest must not link `{absent}`:\n{manifest}"
+                );
+            }
+        }
+        Err(e) => panic!("{e}:\n{manifest}"),
+    }
+}
+
+/// A crate linked by key, by rename, or under a target table is found; a
+/// name only a comment or the check-cfg list spells is not.
+#[test]
+fn linked_crates_reads_tables_not_text() -> Result<(), String> {
+    let manifest = "[dependencies]\nrt = { package = \"tokio\", version = \"1\" }\n\
+                    [target.'cfg(unix)'.dependencies]\naxum = \"0.8\"\n\
+                    # sqlx is not linked\n\
+                    [lints.rust]\nunexpected_cfgs = { level = \"warn\", check-cfg = \
+                    ['cfg(feature, values(\"reqwest\"))'] }\n";
+    let linked = linked_crates(manifest)?;
+    for name in ["rt", "tokio", "axum"] {
+        assert!(linked.iter().any(|l| l == name), "{name} in {linked:?}");
+    }
+    for name in ["sqlx", "reqwest"] {
+        assert!(!linked.iter().any(|l| l == name), "{name} in {linked:?}");
+    }
+    Ok(())
+}
+
 /// A pure `Ipe.Ui` TEA app compiles under the wasm target, and the emitted
 /// project is the browser cdylib shape (Layer 3: dependency floor).
 #[test]
@@ -242,12 +312,7 @@ fn pure_ui_app_emits_wasm_project() {
     let manifest = std::fs::read_to_string(out.join("Cargo.toml")).expect("emitted manifest");
     assert!(manifest.contains("crate-type = [\"cdylib\"]"), "{manifest}");
     assert!(manifest.contains("wasm-bindgen"), "{manifest}");
-    for absent in ["tokio", "axum", "sqlx", "reqwest", "rustls"] {
-        assert!(
-            !manifest.contains(absent),
-            "wasm manifest must not link `{absent}`:\n{manifest}"
-        );
-    }
+    assert_links_no_native_crate(&manifest);
     let mod_rs =
         std::fs::read_to_string(out.join("src/ipe_runtime/mod.rs")).expect("emitted mod.rs");
     // `task` IS present as of M4 (the module's pure future-combinator half —
@@ -435,12 +500,7 @@ fn routed_web_app_emits_wasm_app_routed() {
     let manifest = std::fs::read_to_string(out.join("Cargo.toml")).expect("emitted manifest");
     assert!(manifest.contains("crate-type = [\"cdylib\"]"), "{manifest}");
     assert!(manifest.contains("wasm-bindgen"), "{manifest}");
-    for absent in ["tokio", "axum", "sqlx", "reqwest", "rustls"] {
-        assert!(
-            !manifest.contains(absent),
-            "wasm manifest must not link `{absent}`:\n{manifest}"
-        );
-    }
+    assert_links_no_native_crate(&manifest);
 
     let main_rs = std::fs::read_to_string(out.join("src/main.rs")).expect("emitted main.rs");
     assert!(
