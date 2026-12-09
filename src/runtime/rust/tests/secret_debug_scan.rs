@@ -435,6 +435,12 @@ const DEBUG_SITES: &[DebugSite] = &[
     },
     DebugSite {
         file: "rust/src/project.rs",
+        func: "wasm_vendored_cargo_toml",
+        count: 3,
+        why: DIAGNOSTIC,
+    },
+    DebugSite {
+        file: "rust/src/project.rs",
         func: "web_cargo_toml",
         count: 1,
         why: DIAGNOSTIC,
