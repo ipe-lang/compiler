@@ -160,6 +160,28 @@ pub fn located(raw: Option<&str>, base: &DecodedPath) -> LocatedPath {
     raw.map_or(Err(PathMiss::Unreadable), |raw| app_path(raw, base))
 }
 
+/// The `req.path` a browser client hands its app: the canonical spelling of
+/// the address bar's path `raw` as `located` placed it below the base.
+///
+/// It reads the same located value the mount enters its page from, so the
+/// path the app sees and the page on screen never disagree; `raw` adds only
+/// its trailing slash. A miss, or a spelling over the URL ceiling, is the
+/// empty path: the app is told no located path, never one with the base still
+/// on it.
+#[must_use]
+pub fn client_req_path(raw: Option<&str>, located: &LocatedPath) -> String {
+    let Ok(path) = located else {
+        return String::new();
+    };
+    let trailing = if !path.is_root() && raw.is_some_and(|raw| raw.ends_with('/')) {
+        crate::encoding::TrailingSlash::Present
+    } else {
+        crate::encoding::TrailingSlash::Absent
+    };
+    crate::encoding::canonical_path(path, trailing)
+        .map_or_else(|_| String::new(), |text| text.as_str().to_owned())
+}
+
 /// Enter the page a mount's located path names: a miss enters `not_found`.
 pub fn enter_located<Page: Clone, M, C>(
     routes: &[Route<Page>],
@@ -226,8 +248,8 @@ pub fn console_refusal_line(class: &str, refusal: &MountRefusal) -> String {
 pub enum MountRefusal {
     /// The route table holds a malformed pattern.
     RouteTable(RoutePatternRefusal),
-    /// The app base path does not decode.
-    BasePath(DecodeRefusal),
+    /// The app base path is not a mount base.
+    BasePath(crate::encoding::MountBaseRefusal),
     /// No `window` (not a browser context).
     NoWindow,
     /// The window has no `document`.
@@ -275,6 +297,19 @@ impl crate::system::ScrubbedDisplay for MountRefusal {
             }
         }
     }
+}
+
+/// Parse the base a browser entry mounts under.
+///
+/// The one parser every wasm entry reaches its base through, so a base the
+/// build did not resolve refuses the mount instead of falling back to the root.
+///
+/// # Errors
+///
+/// [`MountRefusal::BasePath`] carrying the first defect
+/// [`MountBase::parse`](crate::encoding::MountBase::parse) finds.
+pub fn mount_base(raw: &str) -> Result<crate::encoding::MountBase, MountRefusal> {
+    crate::encoding::MountBase::parse(raw).map_err(MountRefusal::BasePath)
 }
 
 impl From<MountRefusal> for crate::error::IpeError {
@@ -1411,7 +1446,7 @@ mod tests {
                 pattern: RefusedText::new(HOSTILE),
                 refusal: RouteSegmentRefusal::Decode(bad_escape()),
             }),
-            MountRefusal::BasePath(bad_escape()),
+            MountRefusal::BasePath(crate::encoding::MountBaseRefusal::Reserved { byte: 0x1B }),
             MountRefusal::NoWindow,
             MountRefusal::NoDocument,
             MountRefusal::NoBody,
@@ -1444,6 +1479,61 @@ mod tests {
             };
             assert_eq!(kind, expected, "{refusal:?}");
         }
+    }
+
+    /// R-1: the wasm entries' one base parser admits the root and a literal
+    /// base, and refuses every malformed base with the typed `BasePath`.
+    #[test]
+    fn mount_base_parses_or_refuses_typed() {
+        use crate::encoding::{MAX_MOUNT_BASE_LEN, MountBase, MountBaseRefusal};
+        assert_eq!(mount_base(""), Ok(MountBase::root()));
+        assert_eq!(mount_base("/"), Ok(MountBase::root()));
+        let app = mount_base("/app");
+        assert_eq!(app.as_ref().map(MountBase::prefix), Ok("/app"));
+        assert_eq!(
+            app.as_ref().map(|base| base.to_decoded().clone()),
+            Ok(dp("/app"))
+        );
+        let long = format!("/{}", "a".repeat(MAX_MOUNT_BASE_LEN));
+        let refused = [
+            ("app", MountBaseRefusal::NoLeadingSlash),
+            ("/app/", MountBaseRefusal::TrailingSlash),
+            ("/a//b", MountBaseRefusal::EmptySegment),
+            ("/a/../b", MountBaseRefusal::DotSegment),
+            ("/a?b", MountBaseRefusal::Reserved { byte: b'?' }),
+            (
+                long.as_str(),
+                MountBaseRefusal::TooLong {
+                    len: MAX_MOUNT_BASE_LEN + 1,
+                },
+            ),
+        ];
+        for (raw, why) in refused {
+            assert_eq!(mount_base(raw), Err(MountRefusal::BasePath(why)), "{raw:?}");
+        }
+    }
+
+    /// R-4, target-neutral half: the client's `req.path` is base-relative,
+    /// read from the same located value its page is entered from, and empty
+    /// for every miss.
+    #[test]
+    fn client_req_path_is_base_relative() {
+        let app = dp("/app");
+        let shown = |raw: Option<&str>| client_req_path(raw, &located(raw, &app));
+        assert_eq!(shown(Some("/app/x")), "/x");
+        assert_eq!(shown(Some("/app/x/")), "/x/");
+        assert_eq!(shown(Some("/app")), "/");
+        assert_eq!(shown(Some("/app/")), "/");
+        assert_eq!(shown(Some("/app/a%20b")), "/a%20b");
+        assert_eq!(shown(Some("/apple")), "");
+        assert_eq!(shown(Some("/other/x")), "");
+        assert_eq!(shown(Some("/app/%zz")), "");
+        assert_eq!(shown(None), "");
+        let root = dp("/");
+        assert_eq!(
+            client_req_path(Some("/x"), &located(Some("/x"), &root)),
+            "/x"
+        );
     }
 
     #[test]

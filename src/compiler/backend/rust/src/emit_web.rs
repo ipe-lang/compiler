@@ -454,8 +454,10 @@ fn emit_web_app_inner(
         }
 
         // Browser target: the same cfg drives the client sink. No session store
-        // (the model lives in the tab), so no store args and no schema tag.
+        // (the model lives in the tab), so no store args and no schema tag. The
+        // mount base the shell is served at is the entry's first argument.
         crate::emit_settings::LeafHost::Browser => {
+            let base = rust_str_lit(ctx.mount_base.prefix());
             if let Some((model_ty, page_ty)) = routed_page_field(ctx, view_e) {
                 // Routed app: emit `wasm_app_routed` with routes, notFound, and
                 // a generated `set_page` closure. The History-API `popstate`
@@ -482,6 +484,7 @@ fn emit_web_app_inner(
                 let page_of = page_of_closure(&model_ty_s);
                 let call = format!(
                     "ipe_runtime::wasm::wasm_app_routed(\
+                 {base}, \
                  {init_s}, \
                  {handler}, \
                  {view_s}, \
@@ -502,7 +505,7 @@ fn emit_web_app_inner(
                 }));
             }
             return Ok(Some(format!(
-                "ipe_runtime::wasm::wasm_app({init_s}, {update_s}, {view_s}, {subs_s})"
+                "ipe_runtime::wasm::wasm_app({base}, {init_s}, {update_s}, {view_s}, {subs_s})"
             )));
         }
         crate::emit_settings::LeafHost::Served => {}

@@ -3599,6 +3599,24 @@ mod tests {
         assert!(MountBase::parse("//").is_err());
     }
 
+    /// R-2: an admitted base's prefix re-parses to the same base, so the
+    /// literal the emitter writes from `prefix()` is the build's base again
+    /// when a browser entry parses it.
+    #[test]
+    fn mount_base_prefix_round_trips() {
+        for text in ["", "/", "/app", "/a/b-c.d_e~f", "/A9/_z/.well"] {
+            let parsed = MountBase::parse(text);
+            assert!(parsed.is_ok(), "{text:?} must be admitted");
+            if let Ok(base) = parsed {
+                assert_eq!(
+                    MountBase::parse(base.prefix()),
+                    Ok(base.clone()),
+                    "{text:?}"
+                );
+            }
+        }
+    }
+
     /// The length ceiling is judged before any byte is scanned: a base one
     /// past the limit made only of refused bytes reports `TooLong`, and the
     /// last legal length is admitted.
