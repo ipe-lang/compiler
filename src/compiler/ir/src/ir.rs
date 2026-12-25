@@ -3085,15 +3085,32 @@ pub fn carrier_is_clone_bounded(ty: &IrType, payloads: &crate::EnumPayloadTable)
 /// Does a value of `ty` hold a `Task` / `Cmd` / `Sub` effect carrier anywhere?
 ///
 /// Every effect carrier renders to a runtime value with no `Clone` impl, so a
-/// value of such a type is move-only: the lowerer's non-`Clone` reuse gate and
-/// the emitter's field-read move share this one predicate. It is one leaf test
-/// over [`crate::ir_type_holds`], so it descends the same carriers, including
-/// every named enum's variant payloads looked up in `payloads`.
+/// value of such a type is move-only. It is one leaf test over
+/// [`crate::ir_type_holds`], so it descends the same carriers, including every
+/// named enum's variant payloads looked up in `payloads`. A field read's
+/// ownership is decided by [`field_read_moves`], which covers this set.
 #[must_use]
 pub fn ir_type_has_effect_carrier(ty: &IrType, payloads: &crate::EnumPayloadTable) -> bool {
     crate::ir_type_holds(ty, payloads, &|t| {
         matches!(t, IrType::Task(_) | IrType::Cmd(_) | IrType::Sub(_))
     })
+}
+
+/// Is a read of a record field whose value type is `field_ty` a move out of the record?
+///
+/// The one ownership fact every field read consults: the emitter's
+/// `.clone()`-or-move choice, the borrow analysis's verdict on the record
+/// parameter, the lowerer's partial-move walk, and its row-parameter gate.
+///
+/// A field moves exactly when its STORED carrier has no `Clone` impl under the
+/// emitted generic bounds ([`carrier_is_clone_bounded`]). The stored carrier is
+/// the field type itself, except for a function directly in the field: a record
+/// stores it on the `Clone` `Arc<dyn Fn>` carrier ([`IrType::SharedFun`]), so
+/// its read clones. Every composite inside `field_ty` already carries its own
+/// storage carriers, since the lowerer flips them when it lowers the type.
+#[must_use]
+pub fn field_read_moves(field_ty: &IrType, payloads: &crate::EnumPayloadTable) -> bool {
+    !matches!(field_ty, IrType::Fun(_, _)) && !carrier_is_clone_bounded(field_ty, payloads)
 }
 
 /// Is a BINDING of this type eligible for the `Arc<dyn Fn>` carrier promotion
@@ -4770,6 +4787,59 @@ mod tests {
         let inc = i.intern("Increment")?;
         let dec = i.intern("Decrement")?;
         Ok((ty, inc, dec))
+    }
+
+    /// A field read moves exactly the non-`Clone` stored carriers.
+    ///
+    /// Every move-only leaf that is not an effect carrier (a shape-app handle, a
+    /// consume-once chain, a `Box` function under `Maybe`) moves, so the emitter
+    /// never calls `.clone()` on a type with no `Clone` impl. A function directly
+    /// in the field is stored on `Arc` and a generic carries the emitted `Clone`
+    /// bound, so both clone.
+    #[test]
+    fn a_field_read_moves_exactly_the_non_clone_stored_carriers() {
+        let payloads = crate::EnumPayloadTable::new();
+        let fun = || IrType::Fun(vec![IrType::Int], Box::new(IrType::Int));
+        let moves = [
+            IrType::Task(Box::new(IrType::Int)),
+            IrType::Cmd(Box::new(IrType::Unit)),
+            IrType::Sub(Box::new(IrType::Unit)),
+            IrType::WebApp,
+            IrType::TuiApp,
+            IrType::CliApp,
+            IrType::WorkerApp,
+            IrType::FnOnceChain(vec![IrType::Int], Box::new(IrType::Int)),
+            IrType::Maybe(Box::new(fun())),
+            IrType::Result(Box::new(IrType::Str), Box::new(fun())),
+            IrType::Maybe(Box::new(IrType::WebApp)),
+        ];
+        for ty in &moves {
+            assert!(field_read_moves(ty, &payloads), "{ty:?} must move");
+            assert!(!carrier_is_clone_bounded(ty, &payloads), "{ty:?}");
+        }
+        let clones = [
+            IrType::Int,
+            IrType::Str,
+            fun(),
+            IrType::SharedFun(vec![IrType::Int], Box::new(IrType::Int)),
+            IrType::List(Box::new(IrType::SharedFun(
+                vec![IrType::Int],
+                Box::new(IrType::Int),
+            ))),
+            IrType::Generic(Symbol::from_raw(0)),
+            IrType::Maybe(Box::new(IrType::Generic(Symbol::from_raw(0)))),
+            IrType::Decoder(Box::new(IrType::Int)),
+        ];
+        for ty in &clones {
+            assert!(!field_read_moves(ty, &payloads), "{ty:?} must clone");
+        }
+        // Every effect-carrier field moves: the field-read fact covers the
+        // effect set it replaces.
+        for ty in moves.iter().chain(clones.iter()) {
+            if ir_type_has_effect_carrier(ty, &payloads) {
+                assert!(field_read_moves(ty, &payloads), "{ty:?}");
+            }
+        }
     }
 
     /// A function payload of a decoder is carried as one curried `FnOnce` chain; any other payload is kept.

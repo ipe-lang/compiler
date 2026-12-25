@@ -199,6 +199,58 @@ fn decoder_field_record_has_no_derive() -> DResult<()> {
     Ok(())
 }
 
+/// A read of a field whose stored carrier has no `Clone` impl moves out of the
+/// record instead of calling `.clone()` (E0599). A `Box` function under `Maybe`
+/// moves; a function directly in a field is stored on `Arc` and still clones.
+#[test]
+fn non_clone_field_read_moves_and_arc_fn_field_clones() -> DResult<()> {
+    let mut interner = Interner::new();
+    let main_mod = interner.intern("Main")?;
+    let mf = interner.intern("mf")?;
+    let cb = interner.intern("cb")?;
+    let par = interner.intern("r")?;
+    let f = interner.intern("getMf")?;
+    let g = interner.intern("getCb")?;
+
+    let fun = || IrType::Fun(vec![IrType::Int], Box::new(IrType::Int));
+    let shared = IrType::SharedFun(vec![IrType::Int], Box::new(IrType::Int));
+    let maybe_fun = IrType::Maybe(Box::new(fun()));
+    let mut fields = BTreeMap::new();
+    fields.insert(mf, maybe_fun.clone());
+    fields.insert(cb, shared.clone());
+    let rec = IrType::Record(fields);
+
+    let getter = |id, name, field, field_ty: IrType, ret| Func {
+        id: FuncId::from_raw(id),
+        name,
+        home: ModPath(vec![]),
+        type_params: vec![],
+        row_params: vec![],
+        params: vec![ipe_ir::Param::owned(par, rec.clone())],
+        ret,
+        body: Expr::Access {
+            record: Box::new(Expr::Var(par)),
+            field,
+            field_ty,
+        },
+    };
+    let funcs = vec![
+        getter(0, f, mf, maybe_fun.clone(), maybe_fun),
+        getter(1, g, cb, fun(), shared),
+    ];
+    let src = emit(&mut interner, &program(main_mod, vec![], funcs))?;
+
+    assert!(
+        src.contains("(r).mf") && !src.contains("(r).mf.clone()"),
+        "a `Maybe` of a boxed fn field must move, never clone:\n{src}"
+    );
+    assert!(
+        src.contains("(r).cb.clone()"),
+        "an `Arc` fn field keeps its refcount clone:\n{src}"
+    );
+    Ok(())
+}
+
 /// A normal all-primitive record keeps the full unconditional derive and
 /// renders every field through its impl.
 #[test]
