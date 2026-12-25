@@ -143,7 +143,8 @@ const _: () = assert!(
 // same leaves with the same policies in the same order, and agree on the
 // widest rendered tuple: a leaf the compiler shows is a leaf the runtime
 // renders, and a drift on either side breaks this crate's build instead of
-// reaching an emitted `cargo` E0277.
+// reaching an emitted `cargo` E0277. A rendered text literal escapes with the
+// lexer's own table, so what a failure message prints reads back as written.
 // IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — compile-time `const` assertion (not a runtime panic); fails the BUILD if the show-leaf table drifts from the runtime's show rows, the stringify SEAL [ledger #boundary]
 #[allow(clippy::assertions_on_constants)] // the constant IS the tripwire
 const _: () = assert!(
@@ -151,9 +152,31 @@ const _: () = assert!(
         &ipe_ir::SHOWN_LEAVES,
         &ipe_runtime_rust::stringify::SHOWN_RUNTIME_TYPES,
     ) && ipe_ir::MAX_SHOWN_TUPLE_ARITY == ipe_runtime_rust::stringify::MAX_SHOWN_TUPLE_ARITY
-        && ipe_types::MAX_SHOWN_TUPLE_ARITY == ipe_ir::MAX_SHOWN_TUPLE_ARITY,
-    "the compiler's show leaves must match the runtime's show rows"
+        && ipe_types::MAX_SHOWN_TUPLE_ARITY == ipe_ir::MAX_SHOWN_TUPLE_ARITY
+        && escapes_eq(
+            &ipe_syntax::ESCAPES,
+            &ipe_runtime_rust::stringify::LITERAL_ESCAPES,
+        ),
+    "the compiler's show leaves and escapes must match the runtime's"
 );
+
+/// Ordered element-wise equality of the two literal escape tables.
+const fn escapes_eq(syntax: &[(char, char)], runtime: &[(char, char)]) -> bool {
+    let (mut left, mut right) = (syntax, runtime);
+    loop {
+        match (left, right) {
+            ([], []) => return true,
+            ([(lletter, lvalue), left_rest @ ..], [(rletter, rvalue), right_rest @ ..]) => {
+                if *lletter != *rletter || *lvalue != *rvalue {
+                    return false;
+                }
+                left = left_rest;
+                right = right_rest;
+            }
+            _ => return false,
+        }
+    }
+}
 
 /// Ordered element-wise equality of the two show tables, name and policy tag, in one pass.
 const fn shown_eq(

@@ -6718,11 +6718,11 @@ impl SqlParam {
     fn dev(&self, view: crate::stringify::View) -> String {
         use crate::stringify::IpeStringify;
         match self {
-            Self::Text(s) => format!("SqlString {}", s.ipe_render(view)),
-            Self::Int(n) => format!("SqlInt {}", n.ipe_render(view)),
-            Self::Float(x) => format!("SqlFloat {}", x.ipe_render(view)),
-            Self::Bool(b) => format!("SqlBool {}", b.ipe_render(view)),
-            Self::Bytes(b) => format!("SqlBytes {}", b.ipe_render(view)),
+            Self::Text(s) => format!("SqlString {}", s.ipe_literal(view)),
+            Self::Int(n) => format!("SqlInt {}", n.ipe_literal(view)),
+            Self::Float(x) => format!("SqlFloat {}", x.ipe_literal(view)),
+            Self::Bool(b) => format!("SqlBool {}", b.ipe_literal(view)),
+            Self::Bytes(b) => format!("SqlBytes {}", b.ipe_literal(view)),
             Self::Null(_) => "SqlNull".to_owned(),
         }
     }

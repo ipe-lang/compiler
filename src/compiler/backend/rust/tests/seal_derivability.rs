@@ -185,11 +185,11 @@ fn decoder_field_record_has_no_derive() -> DResult<()> {
     assert!(!name.is_empty(), "a Rec struct must be synthesised:\n{src}");
     assert_no_full_derive(&src, "struct", &name);
     assert!(
-        src.contains("IpeStringify::ipe_show(&self.dec)"),
+        src.contains("IpeStringify::ipe_field(&self.dec)"),
         "a non-derivable field with a show row renders through its impl:\n{src}"
     );
     assert!(
-        src.contains("IpeStringify::ipe_show(&self.n)"),
+        src.contains("IpeStringify::ipe_field(&self.n)"),
         "the derivable sibling field renders through its impl:\n{src}"
     );
     assert!(
@@ -325,7 +325,7 @@ fn record_fields_render_through_their_show_rows() -> DResult<()> {
 
     for field in ["b", "u"] {
         assert!(
-            src.contains(&format!("IpeStringify::ipe_show(&self.{field})")),
+            src.contains(&format!("IpeStringify::ipe_field(&self.{field})")),
             "field `{field}` renders through its show row:\n{src}"
         );
     }

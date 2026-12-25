@@ -84,8 +84,8 @@ pub struct CacheStats {
 }
 
 crate::stringify::show_row!("CacheStats", Value, [] CacheStats, |s| format!(
-    "{{{} {} {}}}",
-    s.hits, s.misses, s.evictions
+    "{{ evictions = {}, hits = {}, misses = {} }}",
+    s.evictions, s.hits, s.misses
 ));
 
 struct CacheEntry<K> {
