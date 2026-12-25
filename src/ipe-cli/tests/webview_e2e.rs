@@ -616,7 +616,7 @@ fn client_desktop_without_wasm_bindgen_names_the_tool() -> Result<(), BoxError> 
     assert!(!stderr.contains("source file"), "{stderr}");
     assert!(!stderr.contains("Usage:"), "{stderr}");
     assert!(
-        !stderr.contains("compiled the emitted wasm program"),
+        !stderr.contains("the emitted wasm program"),
         "the tool is checked before the wasm build: {stderr}"
     );
     Ok(())

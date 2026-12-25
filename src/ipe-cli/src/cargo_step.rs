@@ -1686,8 +1686,8 @@ impl LineCut {
 }
 
 /// Show `json`, one whole stdout line of a JSON build, through `live`: a
-/// `compiler-artifact` record counts one crate built, a `compiler-message`
-/// record shows its rendered diagnostic. Any other line, a line that is not
+/// `compiler-artifact` record cargo did not mark `fresh` counts one crate
+/// built, a `compiler-message` record shows its rendered diagnostic. Any other line, a line that is not
 /// JSON included, shows nothing: progress is advisory, and the kept stream
 /// stays the build's authoritative record.
 fn show_json_line<W: Write + Send + 'static>(json: &[u8], live: &Mutex<Live<W>>) {
@@ -1695,7 +1695,9 @@ fn show_json_line<W: Write + Send + 'static>(json: &[u8], live: &Mutex<Live<W>>)
         return;
     };
     match record.get("reason").and_then(serde_json::Value::as_str) {
-        Some("compiler-artifact") => {
+        Some("compiler-artifact")
+            if record.get("fresh").and_then(serde_json::Value::as_bool) != Some(true) =>
+        {
             if let Some(name) = record
                 .get("target")
                 .and_then(|target| target.get("name"))
@@ -1833,11 +1835,14 @@ impl<W: Write + Send + 'static> Live<W> {
         }
     }
 
-    /// Settle the stage: a success naming the crates built, or a failure
-    /// tinted by `outcome`'s blame.
+    /// Settle the stage: a success naming the crates built, or saying nothing
+    /// needed building, or a failure tinted by `outcome`'s blame.
     fn finish(self, outcome: Result<(), crate::screen::Fault>) {
         if let Self::Progress(build) = self {
             match outcome {
+                Ok(()) if build.built == 0 => {
+                    build.stage.success(format!("{} is up to date", build.what))
+                }
                 Ok(()) => build.stage.success(format!(
                     "compiled {} ({})",
                     build.what,
@@ -2419,6 +2424,25 @@ mod tests {
         let live = progress_live(&buf, Mode::Plain);
         feed_stdout(stdout.as_bytes(), record.len() * 3 + 5, &live);
         assert_eq!(counted(&live), 3);
+    }
+
+    /// A crate cargo reused is not reported as built: a cached rebuild claims
+    /// no compilation.
+    #[test]
+    fn a_fresh_artifact_is_not_counted_as_built() {
+        let fresh = r#"{"reason":"compiler-artifact","target":{"name":"c"},"fresh":true}"#;
+        let buf = Capture::default();
+        {
+            let live = progress_live(&buf, Mode::Plain);
+            let stdout = format!("{fresh}\n").repeat(3);
+            feed_stdout(stdout.as_bytes(), super::ARTIFACT_STREAM_CAP, &live);
+            assert_eq!(counted(&live), 0);
+            live.into_inner().expect("unpoisoned").finish(Ok(()));
+        }
+        let out = buf.text();
+        assert!(out.contains("the app is up to date"), "{out}");
+        assert!(!out.contains("crate"), "{out}");
+        assert!(!out.contains("compiled "), "{out}");
     }
 
     /// A crate name is clipped, so one record cannot flood a label.
