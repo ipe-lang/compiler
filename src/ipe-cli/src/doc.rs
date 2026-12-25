@@ -4105,55 +4105,205 @@ fn resolve_site_href(page_key: &str, href: &str) -> String {
     parts.join("/")
 }
 
-/// Rewrite any relative `<a href="…">…</a>` whose target is not a generated
-/// page into a plain `<span class="dead-link">…</span>`.
+/// The `id`s each generated page defines, keyed by the page's site path.
+type SiteAnchors<'a> = BTreeMap<&'a str, BTreeSet<&'a str>>;
+
+fn site_anchors(site: &BTreeMap<String, String>) -> SiteAnchors<'_> {
+    site.iter()
+        .map(|(key, html)| (key.as_str(), element_ids(html)))
+        .collect()
+}
+
+/// Every `id="…"` value in `html`. Page text is escaped, so a literal quote
+/// after `id=` only ever opens an attribute.
+fn element_ids(html: &str) -> BTreeSet<&str> {
+    html.split(" id=\"")
+        .skip(1)
+        .filter_map(|rest| rest.split_once('"').map(|(id, _)| id))
+        .collect()
+}
+
+/// What the site does with one link.
+#[derive(Debug, PartialEq, Eq)]
+enum LinkFate {
+    Keep,
+    /// Point at this href instead.
+    Rewrite(String),
+    /// The fragment names no element on its page. `page_href` is that page,
+    /// when the href named one.
+    MissingAnchor {
+        page_href: Option<String>,
+    },
+    /// The site generates no such page.
+    MissingPage,
+}
+
+fn link_fate(page_key: &str, href: &str, anchors: &SiteAnchors<'_>) -> LinkFate {
+    if href.is_empty()
+        || ["http://", "https://", "mailto:"]
+            .iter()
+            .any(|scheme| href.starts_with(scheme))
+    {
+        return LinkFate::Keep;
+    }
+    let (path, fragment) = match href.split_once('#') {
+        Some((path, fragment)) => (path, Some(fragment)),
+        None => (href, None),
+    };
+    let has_anchor = |page: &str| {
+        fragment.is_none_or(|f| {
+            f.is_empty()
+                || anchors.get(page).is_some_and(|ids| {
+                    // The href may carry the name raw where the id is escaped.
+                    ids.contains(f) || ids.contains(html::escape(f).as_str())
+                })
+        })
+    };
+    if path.is_empty() {
+        return if has_anchor(page_key) {
+            LinkFate::Keep
+        } else {
+            LinkFate::MissingAnchor { page_href: None }
+        };
+    }
+    let target = resolve_site_href(page_key, path);
+    if target.is_empty() {
+        return LinkFate::Keep;
+    }
+    if anchors.contains_key(target.as_str()) {
+        return if has_anchor(&target) {
+            LinkFate::Keep
+        } else {
+            LinkFate::MissingAnchor {
+                page_href: Some(path.to_owned()),
+            }
+        };
+    }
+    let Some(page_href) = curated_page_href(page_key, path, anchors) else {
+        return LinkFate::MissingPage;
+    };
+    if !has_anchor(&resolve_site_href(page_key, &page_href)) {
+        return LinkFate::MissingAnchor {
+            page_href: Some(page_href),
+        };
+    }
+    LinkFate::Rewrite(match fragment {
+        Some(fragment) => format!("{page_href}#{fragment}"),
+        None => page_href,
+    })
+}
+
+/// The generated page a Markdown source link means: `x.md` is the page
+/// `x.html`, and a bare key is the curated entry of that name.
+fn curated_page_href(page_key: &str, path: &str, anchors: &SiteAnchors<'_>) -> Option<String> {
+    use crate::doc_bundle::DocKind;
+    if let Some(stem) = path.strip_suffix(".md") {
+        let page_href = format!("{stem}.html");
+        return anchors
+            .contains_key(resolve_site_href(page_key, &page_href).as_str())
+            .then_some(page_href);
+    }
+    if path.contains(['/', '.']) {
+        return None;
+    }
+    let up = if page_key.contains('/') { "../" } else { "" };
+    [
+        DocKind::Guide,
+        DocKind::Topic,
+        DocKind::Idiom,
+        DocKind::Construct,
+    ]
+    .into_iter()
+    .map(|kind| format!("{}/{path}.html", kind.prefix()))
+    .find(|page| anchors.contains_key(page.as_str()))
+    .map(|page| format!("{up}{page}"))
+}
+
+/// Make every `<a href="…">` and `<img src="…">` on a page one the site can
+/// honour.
 ///
 /// Curated Markdown bodies cross-reference source paths (`../adr/*.md`, example
-/// sources, bare construct slugs) that the self-contained site does not
-/// generate. Rendering those as live anchors would 404; degrading them to
-/// styled text keeps the prose readable and the site link-clean (fail-closed:
-/// a link the site cannot honour never ships as a dead link). Absolute
-/// (`http`/`https`/`mailto`) and pure-`#fragment` hrefs are left untouched.
-fn neutralize_dead_links(html: &str, page_key: &str, site: &BTreeMap<String, String>) -> String {
+/// sources, bare construct slugs). A link to a page's source is pointed at the
+/// page; a link to nothing the site generates becomes a
+/// `<span class="dead-link">`; a link to a missing anchor keeps its page and
+/// drops the fragment. An image the site does not ship becomes its alt text.
+fn neutralize_dead_links(html: &str, page_key: &str, anchors: &SiteAnchors<'_>) -> String {
     let mut out = String::with_capacity(html.len());
     let mut rest = html;
     while let Some(pos) = rest.find("<a href=\"") {
         let (before, from_anchor) = rest.split_at(pos);
         let attr_start = pos + "<a href=\"".len();
+        // A malformed anchor ends the scan; the remainder is emitted verbatim.
         let Some(quote_end) = rest.get(attr_start..).and_then(|r| r.find('"')) else {
-            // Malformed anchor open: emit the remainder verbatim and stop.
-            out.push_str(rest);
-            return out;
+            break;
         };
         let href = rest.get(attr_start..attr_start + quote_end).unwrap_or("");
         let Some(close_tag) = from_anchor.find('>') else {
-            out.push_str(rest);
-            return out;
+            break;
         };
         let Some(end_anchor) = from_anchor.find("</a>") else {
-            out.push_str(rest);
-            return out;
+            break;
         };
+        let element = from_anchor.get(..end_anchor + "</a>".len()).unwrap_or("");
         let inner = from_anchor
             .get(close_tag + 1..end_anchor)
             .unwrap_or_default();
         out.push_str(before);
 
-        let is_absolute = href.is_empty()
-            || href.starts_with('#')
-            || href.starts_with("http://")
-            || href.starts_with("https://")
-            || href.starts_with("mailto:");
-        let resolves = is_absolute || {
-            let target = resolve_site_href(page_key, href);
-            target.is_empty() || site.contains_key(&target)
+        let new_href = match link_fate(page_key, href, anchors) {
+            LinkFate::Keep => Some(href.to_owned()),
+            LinkFate::Rewrite(new_href) => Some(new_href),
+            LinkFate::MissingAnchor { page_href } => page_href,
+            LinkFate::MissingPage => None,
         };
-        if resolves {
-            out.push_str(from_anchor.get(..end_anchor + "</a>".len()).unwrap_or(""));
-        } else {
-            let _ = write!(out, "<span class=\"dead-link\">{inner}</span>");
+        match new_href {
+            Some(new_href) if new_href == href => out.push_str(element),
+            Some(new_href) => {
+                let after_href = element
+                    .get("<a href=\"".len() + quote_end..)
+                    .unwrap_or_default();
+                let _ = write!(out, "<a href=\"{new_href}{after_href}");
+            }
+            None => {
+                let _ = write!(out, "<span class=\"dead-link\">{inner}</span>");
+            }
         }
         rest = from_anchor.get(end_anchor + "</a>".len()..).unwrap_or("");
+    }
+    out.push_str(rest);
+    neutralize_dead_images(&out, page_key, anchors)
+}
+
+/// Replace each `<img>` whose source is a relative path the site does not ship
+/// with its alt text, so example markup never fetches a missing file.
+fn neutralize_dead_images(html: &str, page_key: &str, anchors: &SiteAnchors<'_>) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some((before, from_img)) = rest.find("<img src=\"").map(|pos| rest.split_at(pos)) {
+        let Some((src, after_src)) = from_img
+            .get("<img src=\"".len()..)
+            .and_then(|r| r.split_once('"'))
+        else {
+            break;
+        };
+        let Some((attrs, after)) = after_src.split_once('>') else {
+            break;
+        };
+        out.push_str(before);
+        let shipped = ["data:", "http://", "https://"]
+            .iter()
+            .any(|scheme| src.starts_with(scheme))
+            || anchors.contains_key(resolve_site_href(page_key, src).as_str());
+        if shipped {
+            let _ = write!(out, "<img src=\"{src}\"{attrs}>");
+        } else {
+            let alt = attrs
+                .split_once("alt=\"")
+                .and_then(|(_, r)| r.split_once('"'))
+                .map_or("", |(alt, _)| alt);
+            let _ = write!(out, "<span class=\"dead-link\">{alt}</span>");
+        }
+        rest = after;
     }
     out.push_str(rest);
     out
@@ -4161,18 +4311,14 @@ fn neutralize_dead_links(html: &str, page_key: &str, site: &BTreeMap<String, Str
 
 /// Rewrite dead relative links across every HTML page in a site map in place.
 fn neutralize_site_dead_links(site: &mut BTreeMap<String, String>) {
-    let keys: Vec<String> = site.keys().cloned().collect();
     let snapshot = site.clone();
-    for key in keys {
-        if !std::path::Path::new(&key)
+    let anchors = site_anchors(&snapshot);
+    for (key, html) in site.iter_mut() {
+        if std::path::Path::new(key)
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("html"))
         {
-            continue;
-        }
-        if let Some(html) = site.get(&key) {
-            let fixed = neutralize_dead_links(html, &key, &snapshot);
-            site.insert(key, fixed);
+            *html = neutralize_dead_links(html, key, &anchors);
         }
     }
 }
@@ -6323,19 +6469,22 @@ const SEARCH_SCRIPT_BODY: &str = "\n\
     list.style.display = any ? 'block' : 'none';
     setExpanded(any);
   }
+  // An exact name beats a prefix, and curated pages lead their tier.
   function rank(q) {
     var ql = q.toLowerCase();
     var scored = INDEX.map(function (e) {
       var k = e.key.toLowerCase(), t = e.title.toLowerCase();
       var s = 0;
       if (k === ql || t === ql) s = 1000;
+      else if (k.slice(k.lastIndexOf('.') + 1) === ql) s = 900;
       else if (k.indexOf(ql) === 0) s = 800;
       else if (t.indexOf(ql) === 0) s = 600;
       else if (k.indexOf(ql) !== -1) s = 400;
       else if (t.indexOf(ql) !== -1) s = 200;
+      if (s > 0 && (e.kind === 'guide' || e.kind === 'topic')) s += 50;
       return { e: e, s: s };
     }).filter(function (x) { return x.s > 0; });
-    scored.sort(function (a, b) { return b.s - a.s; });
+    scored.sort(function (a, b) { return b.s - a.s || a.e.key.length - b.e.key.length; });
     return scored.map(function (x) { return x.e; });
   }
   function highlight(items) {
@@ -6680,6 +6829,7 @@ fn render_comment_html(comment: &str) -> String {
         heading_offset: 2,
         code_renderer: Some(&highlight),
         para_class: Some("comment"),
+        heading_ids: None,
     };
     walker::blocks_to_html(&parse_blocks(&normalised), &opts)
 }
@@ -6726,7 +6876,8 @@ fn html_page(title: &str, css_href: &str, header: &str, body: &str) -> String {
         "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
          <meta http-equiv=\"Content-Security-Policy\" content=\"{}\">\n\
-         <title>{}</title>\n<link rel=\"stylesheet\" href=\"{css_href}\">\n</head>\n\
+         <title>{}</title>\n<link rel=\"icon\" href=\"data:,\">\n\
+         <link rel=\"stylesheet\" href=\"{css_href}\">\n</head>\n\
          <body>\n{header}<main id=\"content\" class=\"page-body\">\n{body}</main>\n\
          <button id=\"scroll-top\" class=\"scroll-top\" type=\"button\" \
          aria-label=\"{}\">\u{2191}</button>\n</body>\n</html>\n",
@@ -7123,6 +7274,18 @@ const fn nav_section_for(kind: crate::doc_bundle::DocKind) -> NavSection {
     }
 }
 
+/// The element ids every page's header and shell take, which no heading may reuse.
+const SHELL_IDS: [&str; 8] = [
+    "content",
+    "filter",
+    "nav-links",
+    "nav-search",
+    "nav-toggle",
+    "scroll-top",
+    "search-results",
+    "theme-toggle",
+];
+
 /// Render a full page for a single non-module bundle entry (a diagnostic, a CLI
 /// command, or a curated guide/topic/idiom/construct).
 ///
@@ -7157,7 +7320,10 @@ fn render_entry_page(
         // (`ipe_docs::markdown` port + escape-by-default walker) so headings, code
         // fences, tables, and links all work consistently. Fenced code is routed
         // through the shared token-classifier highlighter (no second lexer).
-        body.push_str(&ipe_docs::render::markdown_to_html(entry.body.as_str()));
+        body.push_str(&ipe_docs::render::markdown_to_html(
+            entry.body.as_str(),
+            &SHELL_IDS,
+        ));
     }
     html_page(entry.title.as_str(), "../style.css", &header, &body)
 }
@@ -11597,6 +11763,76 @@ serve app
             "every generated href must resolve to a generated file; {} dead link(s):\n{}",
             missing.len(),
             missing.join("\n"),
+        );
+    }
+
+    /// Every `#fragment` a curated page links to names a heading on its target.
+    #[test]
+    fn every_curated_anchor_names_a_heading() {
+        let docs = build_stdlib_only_docs().expect("the stdlib docs build");
+        let bundle = build_doc_bundle(&repo_overlay()).expect("bundle");
+        let pages = render_entry_pages(&bundle, &page_chrome(&docs, "../"));
+        let anchors = site_anchors(&pages);
+        let mut missing = Vec::new();
+        for (page_key, html) in &pages {
+            let hrefs = html
+                .split("<a href=\"")
+                .skip(1)
+                .filter_map(|rest| rest.split_once('"').map(|(href, _)| href));
+            for href in hrefs {
+                if matches!(
+                    link_fate(page_key, href, &anchors),
+                    LinkFate::MissingAnchor { .. }
+                ) {
+                    missing.push(format!("{page_key} -> {href}"));
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "dangling anchors:\n{}",
+            missing.join("\n")
+        );
+    }
+
+    #[test]
+    fn a_link_the_site_cannot_honour_is_rewritten_or_dropped() {
+        let site: BTreeMap<String, String> = [
+            ("guide/a.html", "<h2 id=\"top\">Top</h2>"),
+            ("guide/b.html", "<h2 id=\"here\">Here</h2>"),
+            ("topic/effects.html", ""),
+        ]
+        .into_iter()
+        .map(|(key, html)| (key.to_owned(), html.to_owned()))
+        .collect();
+        let anchors = site_anchors(&site);
+        let fate = |href: &str| link_fate("guide/a.html", href, &anchors);
+        assert_eq!(fate("#top"), LinkFate::Keep);
+        assert_eq!(fate("b.html#here"), LinkFate::Keep);
+        assert_eq!(
+            fate("b.md#here"),
+            LinkFate::Rewrite("b.html#here".to_owned())
+        );
+        assert_eq!(
+            fate("effects"),
+            LinkFate::Rewrite("../topic/effects.html".to_owned())
+        );
+        assert_eq!(fate("#gone"), LinkFate::MissingAnchor { page_href: None });
+        assert_eq!(
+            fate("b.md#gone"),
+            LinkFate::MissingAnchor {
+                page_href: Some("b.html".to_owned())
+            }
+        );
+        assert_eq!(fate("../reference/x.md"), LinkFate::MissingPage);
+        assert_eq!(fate("nothing"), LinkFate::MissingPage);
+
+        let page = "<a href=\"b.md\">B</a> <a href=\"#gone\">G</a> \
+                    <img src=\"url\" alt=\"alt\">";
+        assert_eq!(
+            neutralize_dead_links(page, "guide/a.html", &anchors),
+            "<a href=\"b.html\">B</a> <span class=\"dead-link\">G</span> \
+             <span class=\"dead-link\">alt</span>"
         );
     }
 
