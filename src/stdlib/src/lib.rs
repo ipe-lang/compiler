@@ -3109,6 +3109,10 @@ pub const KERNEL_DOC_SOURCES: &[KernelDocSource] = &[
         source: include_str!("../kernel-docs/Web.ipe"),
     },
     KernelDocSource {
+        qualifier: "Middleware",
+        source: include_str!("../kernel-docs/Middleware.ipe"),
+    },
+    KernelDocSource {
         qualifier: "JsonEnc",
         source: include_str!("../kernel-docs/JsonEnc.ipe"),
     },

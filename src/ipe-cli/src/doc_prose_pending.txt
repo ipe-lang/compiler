@@ -369,11 +369,6 @@ Ipe.Html.wbr
 Ipe.Http.HttpMethod
 Ipe.Http.HttpRequest
 Ipe.Http.HttpResponse
-Ipe.Http.Middleware.withBasicAuth
-Ipe.Http.Middleware.withCors
-Ipe.Http.Middleware.withCsrf
-Ipe.Http.Middleware.withLogging
-Ipe.Http.Middleware.withRateLimit
 Ipe.Http.RateLimit.allow
 Ipe.Http.RedirectPolicy
 Ipe.Http.Server.Stream.emit
@@ -491,11 +486,6 @@ Ipe.Random.Generator.Generator
 Ipe.Secret.fromString
 Ipe.Secret.redacted
 Ipe.Secret.use
-Ipe.Server.Middleware.withBasicAuth
-Ipe.Server.Middleware.withCors
-Ipe.Server.Middleware.withCsrf
-Ipe.Server.Middleware.withLogging
-Ipe.Server.Middleware.withRateLimit
 Ipe.Server.RateLimit.allow
 Ipe.Server.Stream.emit
 Ipe.Server.Stream.finish
