@@ -108,6 +108,14 @@ pub fn extract_module_doc(dotted: &str, source: &str) -> ModuleDoc {
     let short = ipe_intern::stdlib_short_name(dotted).to_owned();
     let scanned = Scanned::of(source);
     let module_doc = extract_module_header(&scanned).map(|doc| doc.body);
+    let derived = ipe_kernels::DERIVED_MEMBERS
+        .iter()
+        .filter(|member| member.module == dotted)
+        .map(|member| ExportDoc {
+            name: member.name.to_owned(),
+            signature: Some(format!("{} : {}", member.name, member.signature)),
+            doc: Some(member.doc.to_owned()),
+        });
     let exports = extract_exports(&scanned)
         .into_iter()
         .map(|export| ExportDoc {
@@ -115,6 +123,7 @@ pub fn extract_module_doc(dotted: &str, source: &str) -> ModuleDoc {
             signature: export.signature,
             doc: export.doc.map(|doc| doc.body),
         })
+        .chain(derived)
         .collect();
     ModuleDoc {
         dotted: dotted.to_owned(),
@@ -987,6 +996,22 @@ make = { size = 1 }
             shade.signature, None,
             "a type export has no value signature"
         );
+    }
+
+    /// A member the compiler derives is an export of its module's page, though
+    /// no source declares it, and of no other module.
+    #[test]
+    fn a_derived_member_is_an_export_of_its_module() {
+        let source = "module Ipe.Codec exposing (x)\n\n\nx : Int\nx =\n    1\n";
+        let names = |dotted: &str| -> Vec<String> {
+            extract_module_doc(dotted, source)
+                .exports
+                .into_iter()
+                .map(|export| export.name)
+                .collect()
+        };
+        assert_eq!(names("Ipe.Codec"), ["x", "auto"]);
+        assert_eq!(names("Ipe.Demo"), ["x"]);
     }
 
     #[test]

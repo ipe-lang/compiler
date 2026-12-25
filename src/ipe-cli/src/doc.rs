@@ -2902,6 +2902,20 @@ fn empty_stdlib_module_doc(name: &str) -> ModuleDoc {
     }
 }
 
+/// Add the members the compiler derives in `doc`'s module, keeping name order.
+fn add_derived_members(doc: &mut ModuleDoc) {
+    let derived = ipe_kernels::DERIVED_MEMBERS
+        .iter()
+        .filter(|member| member.module == doc.name)
+        .map(|member| ValueDoc {
+            name: member.name.to_owned(),
+            signature: ValueSignature::Written(member.signature.to_owned()),
+            comment: member.doc.to_owned(),
+        });
+    doc.values.extend(derived);
+    doc.values.sort_by(|a, b| a.name.cmp(&b.name));
+}
+
 /// Build a [`ModuleDoc`] for one compiled-source stdlib module.
 ///
 /// Type-checks the embedded source as embedded stdlib (via
@@ -2940,6 +2954,7 @@ fn build_compiled_std_module_doc(
             diag: Box::new(diag),
         })?;
     if module_api.unbacked_kernel_aliases.is_empty() {
+        add_derived_members(&mut doc);
         return Ok(doc);
     }
     let annotations = value_annotations(source).map_err(|diag| DiffError::Typecheck {
@@ -2962,7 +2977,7 @@ fn build_compiled_std_module_doc(
             comment: comments.get(name).unwrap_or_default(),
         });
     }
-    doc.values.sort_by(|a, b| a.name.cmp(&b.name));
+    add_derived_members(&mut doc);
     Ok(doc)
 }
 
@@ -8225,6 +8240,36 @@ mod tests {
             .map(|entry| entry.key.as_str())
             .collect();
         assert_eq!(empty, Vec::<&str>::new());
+    }
+
+    /// A member the compiler derives at its call site has a row, a content
+    /// entry and a place on its module's page, each carrying its prose.
+    #[test]
+    fn every_derived_member_is_documented() {
+        let (members, mut kernel) = build_doc_index().expect("the member index builds");
+        let index = build_index().expect("the content index builds");
+        for derived in ipe_kernels::DERIVED_MEMBERS {
+            let qualified = format!("{}.{}", derived.module, derived.name);
+            assert!(
+                matches!(
+                    members.resolve(&qualified),
+                    Some(MemberHit::One(row)) if row.qualified() == qualified
+                ),
+                "{qualified} has no row"
+            );
+            assert_eq!(
+                index.resolve(&qualified).map(|entry| entry.text.as_str()),
+                Some(derived.doc)
+            );
+            let module = ipe_stdlib::STDLIB
+                .iter()
+                .find(|m| m.dotted == derived.module)
+                .expect("a derived member's module is registered");
+            let page = row_module_doc(module, &mut kernel).expect("the module documents");
+            let shown = shown_member(&page, derived.name);
+            assert_eq!(shown.signature, derived.signature);
+            assert_eq!(shown.comment, derived.doc);
+        }
     }
 
     /// The stdlib entries known to show no prose, one qualified key per line;

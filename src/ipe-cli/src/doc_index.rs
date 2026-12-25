@@ -302,6 +302,11 @@ impl DocIndex {
             members.extend(surface.exposed.into_iter().map(|n| (module, n)));
             declared_types.insert(module.dotted, surface.declared);
         }
+        // A derived member is named by no source and no kernel table.
+        members.extend(ipe_kernels::DERIVED_MEMBERS.iter().filter_map(|derived| {
+            let module = STDLIB.iter().find(|m| m.dotted == derived.module)?;
+            Some((module, derived.name.to_owned()))
+        }));
         let module_declares = |dotted: &str, name: &str| {
             declared_types
                 .get(dotted)

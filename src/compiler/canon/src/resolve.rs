@@ -3870,12 +3870,14 @@ fn build_codec_auto_context(
     // Qualifiers bound to `Ipe.Codec`: any spelling a source module owns whose
     // path is exactly `["Ipe", "Codec"]`. A compiled-source stdlib module is a
     // build dep, so its import owns its spellings like a user module.
-    let ipe_seg = interner.intern("Ipe")?;
-    let codec_seg = interner.intern("Codec")?;
-    let codec_path = [ipe_seg, codec_seg];
+    let codec_path = ipe_kernels::CODEC_AUTO
+        .module
+        .split('.')
+        .map(|segment| interner.intern(segment))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut qualifiers: BTreeSet<Symbol> = BTreeSet::new();
     for (qual, path) in source_qualifier_homes(env) {
-        if path.as_slice() == codec_path {
+        if path.as_slice() == codec_path.as_slice() {
             qualifiers.insert(qual);
         }
     }
@@ -4015,7 +4017,7 @@ fn canonicalise_codec_auto(
     if env.codec_auto.qualifiers.is_empty() || !env.codec_auto.qualifiers.contains(qualifier) {
         return Ok(None);
     }
-    if interner.resolve(*member) != Some("auto") {
+    if interner.resolve(*member) != Some(ipe_kernels::CODEC_AUTO.name) {
         return Ok(None);
     }
 
