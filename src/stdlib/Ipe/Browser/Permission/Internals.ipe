@@ -52,7 +52,7 @@ type JsCmd
 
 -- | The NARROW closed INBOUND port type — NOT the app's internal `Msg`. Every
 -- variant the browser can push is enumerated, so the fold in the high-level
--- layer is EXHAUSTIVE and a denial becomes a typed `Err`, never a silent drop.
+-- layer is exhaustive and a denial becomes a typed `Err`, never a silent drop.
 --
 --   * `StateGranted` — the permission is currently granted.
 --   * `StateDenied` — the permission is currently denied; querying it again without a

@@ -1,31 +1,28 @@
--- | Ipe.Crypto — cryptographic primitives.
+-- | Ipe.Crypto — hashes, message authentication, and authenticated encryption.
 --
--- All functions are aliased to runtime kernels via `Kernel.kernel`.
 -- Security notes:
---   * `constantTimeEqual` stays constant-time (backed by `subtle`).
---   * AEAD functions (`aesGcmEncrypt`, `chacha20Encrypt`) use a fresh
---     random nonce on every call; the nonce is prepended to the
---     ciphertext so `decrypt` can recover it.
---   * Key/secret material is never logged.
+--
+--   * `constantTimeEqual` runs in constant time.
+--   * The encryption functions (`aesGcmEncrypt`, `chacha20Encrypt`) use a fresh
+--     random nonce on every call; the nonce is prepended to the ciphertext so
+--     decryption can recover it.
+--   * Key and secret material is never logged.
 --   * Every hash and HMAC is over `Bytes`, never a text encoding: convert a
 --     `String` with `Bytes.fromString`.  A hash returns a `Digest`; read its
 --     raw output with `digestToBytes` or its hex with `digestToHex`.
---   * `sha1` and `md5` are cryptographically BROKEN (practical collisions):
+--   * `sha1` and `md5` are cryptographically broken (practical collisions):
 --     use them only for legacy interop or non-security checksums, never for
---     passwords, signatures, or MACs.  Prefer `sha256`/`sha512`.
---   * `Key` and `Mac` enforce role at compile time.  Every key-consuming
---     function — `hmacSha256`, `hmacSha512`, `aesGcmEncrypt`/`Decrypt`,
---     `chacha20Encrypt`/`Decrypt` — requires a `Key`; passing a bare `String`
---     (e.g. a plaintext message or a password) where a key is expected is a
---     compile error, so key/message role confusion is unrepresentable.
---     `aesKeyFromPassword`/`chachaKeyFromPassword` return a `Key`, never a raw
---     `String`.  Construct a `Key` via `keyFromString`, `keyFromBytes`, or a
---     password-derivation function; there is no way to encrypt or derive with a
---     bare `String` key.
+--     passwords, signatures, or MACs.  Prefer `sha256` or `sha512`.
+--   * `Key` and `Mac` separate roles at compile time.  Every key-consuming
+--     function — `hmacSha256`, `hmacSha512`, and the AES-GCM and ChaCha20
+--     encrypt and decrypt functions — requires a `Key`; passing a bare `String`
+--     (a message or a password) where a key is expected is a type error.
+--     Build a `Key` with `keyFromString`, `keyFromBytes`, or a password
+--     derivation function (`aesKeyFromPassword`, `chachaKeyFromPassword`).
 --   * A `Key` holds raw key bytes and nothing else, scrubbed from memory when
---     dropped.  Refusals: `keyFromString`/`keyFromBytes` return `Nothing` for
---     an empty key; every AEAD function returns `Err` unless the key is exactly
---     32 raw bytes, and that error names the length, never a key byte.
+--     dropped.  `keyFromString` and `keyFromBytes` return `Nothing` for an
+--     empty key; every encryption function returns `Err` unless the key is
+--     exactly 32 bytes, and that error names the length, never a key byte.
 --   * Two `Mac`s, or two `Digest`s, are equal only when they come from the
 --     same algorithm and hold the same bytes; the bytes compare in constant
 --     time.
@@ -125,15 +122,25 @@ verifyHmacSha256 = Kernel.kernel "Crypto_verifyHmacSha256"
 
 -- ── RSA / asymmetric ─────────────────────────────────────────────────────────
 
+-- | `rsaSha256Sign privateKey message` — sign a message with RSA (PKCS#1 v1.5,
+-- SHA-256). The key is a PEM private key, `BEGIN PRIVATE KEY` or
+-- `BEGIN RSA PRIVATE KEY`; the signature is standard base64 with padding. A key
+-- that cannot be read is an `Err`.
 rsaSha256Sign : String -> String -> Result Error String
 rsaSha256Sign = Kernel.kernel "Crypto_rsaSha256Sign"
 
+-- | `rsaSha256Verify publicKey message signature` — `True` exactly when the
+-- base64 signature was made for this message by the matching private key. The
+-- key is a PEM public key, `BEGIN PUBLIC KEY` or `BEGIN RSA PUBLIC KEY`. A bad
+-- key or signature gives `False`.
 rsaSha256Verify : String -> String -> String -> Bool
 rsaSha256Verify = Kernel.kernel "Crypto_rsaSha256Verify"
 
 
 -- ── Constant-time comparison ──────────────────────────────────────────────────
 
+-- | Compare two strings without leaking, through timing, where they differ. Use
+-- it instead of `==` to compare secrets such as API tokens.
 constantTimeEqual : String -> String -> Bool
 constantTimeEqual = Kernel.kernel "Crypto_constantTimeEqual"
 
@@ -182,9 +189,15 @@ chachaKeyFromPassword = Kernel.kernel "Crypto_chachaKeyFromPassword"
 
 -- ── Random ───────────────────────────────────────────────────────────────────
 
+-- | `randomBytes n` draws `n` bytes from the system's secure random source and
+-- gives them as `2 * n` lowercase hex characters. `n` must be between 1 and
+-- 1024.
 randomBytes : Int -> Task Error String
 randomBytes = Kernel.kernel "Crypto_randomBytes"
 
+-- | `randomToken n` draws `n` secure random bytes and gives them as URL-safe
+-- base64 without padding, for session ids and reset links. `n` must be between
+-- 1 and 1024.
 randomToken : Int -> Task Error String
 randomToken = Kernel.kernel "Crypto_randomToken"
 

@@ -65,7 +65,7 @@ type JsCmd
 -- | The NARROW closed INBOUND port type for the `outcomes` subscription —
 -- deliberately NOT the app's internal `Msg`. Every variant the browser can push
 -- on the display path is enumerated, so the fold in the high-level layer is
--- EXHAUSTIVE and a denial can never be silently dropped: it becomes a typed
+-- exhaustive and a denial can never be silently dropped: it becomes a typed
 -- `Err`. The correlated `requestPermission` reply uses the separate
 -- `PermissionReply` type, so `Shown` cannot stand in for a permission grant.
 --

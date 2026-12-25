@@ -1,17 +1,14 @@
--- | Ipe.Html.Attributes — HTML attribute builders.
+-- | `Ipe.Html.Attributes` — the attributes of `Ipe.Html` elements.
 --
--- Every fixed-key builder (`class` / `id` / `checked` / …) is ordinary Ipê over
--- the three retained native primitives `attribute` / `boolAttribute` / `noAttr`,
--- which are the irreducible `Attribute`-value constructors reached through
--- `Kernel.kernel` aliases (`html_named_attr_` / `html_bool_named_attr_` /
--- `html_no_attr_`). The attribute VALUE is escaped at the native render sink
--- (`escape_attr`), so no escaping happens here; the fixed keys are literals.
+-- Each function builds one attribute: `class "card"`, `href target`,
+-- `checked True`. Values are escaped when the page is rendered. For an
+-- attribute with no function of its own, use
+-- `attribute "<name>" "<value>"`, or `boolAttribute` for one that is present or
+-- absent.
 --
 -- Form attributes: `method` takes a `Method` (`Get` or `Post`), the only two
 -- methods an HTML form submits with, and `action` takes the same `LinkTarget`
 -- an `href` takes, so a form posts only to a target `linkTarget` accepted.
-
-
 module Ipe.Html.Attributes exposing
     ( Attribute
     , attribute, boolAttribute, noAttr

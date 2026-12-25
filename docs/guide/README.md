@@ -30,6 +30,8 @@ at the top and follow the links; each page assumes only the ones before it.
   app into a desktop bundle (`ipe release build web desktop`) and a mobile
   system-webview shell (`ipe release build web client ios|android`) through the one
   delivery grammar.
+- [Getting started with packages](getting-started-packages.md) — write, check
+  and test a library, and what using one looks like today.
 - [Publishing a package](publishing.md) — turn a library into a package other
   developers can `ipe add`: how the curated registry works, the one-time
   `ipe login` + signing-key setup, the `ipe package audit` Tier-1 gate, and

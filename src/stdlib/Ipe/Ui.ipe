@@ -1,33 +1,20 @@
--- | Ipe.Ui — element / attribute / colour / layout surface.
+-- | `Ipe.Ui` — build an interface out of boxes, without writing CSS or HTML.
 --
--- The layout builders (`el` / `row` / `column` / `wrappedRow` / `grid` /
--- `paragraph` / `textColumn` / `form` / `input`) are ordinary Ipê over two
--- retained native primitives: `node` (a container `Element`) and `taggedNode`
--- (a tag-fixed `Element`). Those two, plus every other member (`layout` /
--- `spacing` / `button` / `link` / `image` / the `on*` events / the
--- security-gated `mediaQuery` / `breakpoint` / `onPseudo` / the `desc*` roles /
--- …), are point-free `Kernel.kernel "Ui_*"` aliases resolving to their unchanged
--- native kernels, so each bespoke emit arm is preserved. The `Ipe.Ui.*`
--- sub-modules (Background / Border / Font / Region / Input / Lazy / Keyed) are
--- separate native qualifiers, untouched here.
+-- An `Element` is a box; `row`, `column`, `wrappedRow` and `grid` arrange
+-- boxes, `paragraph` and `textColumn` flow text, and every box takes a list of
+-- attributes for spacing, size, colour and events. `layout` turns the finished
+-- element into the page. Styling modules live beside it: `Ipe.Ui.Background`,
+-- `Ipe.Ui.Border`, `Ipe.Ui.Font`, `Ipe.Ui.Input`.
 --
--- `image` takes an `ImageValue` — either a typed `MediaTarget` (a URL narrowed
--- to `http`/`https` only, or a same-origin path, built with `imageSrc`) via
--- `imageUrl`, or an inline `data:` image via `imageData { mime, base64 }` —
--- never a raw `String`. A media `src` fetches a resource, so it rejects the
--- `mailto:`/`tel:` anchor schemes a navigation `LinkTarget` allows.
+-- Addresses are typed. A link takes a checked link target. An image takes an
+-- `ImageValue`: `imageUrl` with a target built by `imageSrc` (`http`, `https`
+-- or a path on the same site), or `imageData` for inline data. A raw `String`
+-- is not accepted.
 --
--- Gradients: `Background.linearGradient deg [(pos, color)]` is Ipê's gradient —
--- you give a CSS angle in degrees and an explicit list of `(position, colour)`
--- stops, so it maps 1:1 onto CSS `linear-gradient(<deg>deg, <colour> <pos>%, …)`
--- and you control every stop. Coming from elm-ui's
--- `gradient { angle = <radians>, steps = [<colour>, …] }`: convert the angle
--- with `degrees` (elm's angle is in radians) and turn the evenly-weighted
--- `steps` into explicit positions — N steps become positions
--- `0%, 100/(N-1)%, …, 100%` — e.g. elm `gradient { angle = pi/2, steps = [red,
--- blue] }` is Ipê `Background.linearGradient (degrees 90) [(0, red), (100, blue)]`.
-
-
+-- Coming from elm-ui: `Background.linearGradient` takes a CSS angle in degrees
+-- and explicit `(position, colour)` stops, with positions in percent. The
+-- elm-ui gradient `{ angle = pi/2, steps = [ from, to ] }` is
+-- `Background.linearGradient 90 [ ( 0, from ), ( 100, to ) ]`.
 module Ipe.Ui exposing
     ( Element, Attribute, Length, Color, Description, HAlign, VAlign, Location, PseudoClass
     , node, taggedNode

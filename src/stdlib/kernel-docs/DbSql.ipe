@@ -1,0 +1,173 @@
+-- | Build `WHERE` conditions that cannot carry injected SQL.
+--
+-- A condition is a `SqlFragment`, made only by these functions: column names are
+-- checked, and every value travels as a bound `?` parameter. Pass a fragment to
+-- `Db.findWhere`, `Db.updateWhere` or `Db.deleteWhere`.
+--
+-- ```ipe
+-- import Ipe.Db.Sql as Sql
+--
+--
+-- overdue : Int -> SqlFragment
+-- overdue today =
+--     Sql.and
+--         (Sql.eq (Sql.column "done") (Sql.bool False))
+--         (Sql.lt (Sql.column "due") (Sql.int today))
+-- ```
+--
+-- A function that is given an invalid name or value does not build a partial
+-- condition: the whole fragment is marked invalid, and the query that receives
+-- it returns an `Err` without running.
+--
+-- With `Ipe.Db.Store`, prefer its typed queries, which check column names and
+-- types at compile time.
+module Sql exposing
+    ( column
+    , param
+    , int
+    , string
+    , float
+    , bool
+    , eq
+    , ne
+    , gt
+    , lt
+    , gte
+    , lte
+    , and
+    , or
+    , not
+    , isNull
+    , isNotNull
+    , like
+    , startsWith
+    , inList
+    , exists
+    , maskedColumn
+    )
+
+
+import Ipe.Ffi.Kernel as Kernel
+
+
+-- | A column name, optionally qualified by its table: `"due"`, `"tasks.due"`.
+column =
+    Kernel.kernel "Sql_column"
+
+
+-- | A bound value given as a `SqlValue`.
+param =
+    Kernel.kernel "Sql_param"
+
+
+-- | A bound `Int` value.
+int =
+    Kernel.kernel "Sql_int"
+
+
+-- | A bound `String` value.
+string =
+    Kernel.kernel "Sql_string"
+
+
+-- | A bound `Float` value.
+float =
+    Kernel.kernel "Sql_float"
+
+
+-- | A bound `Bool` value.
+bool =
+    Kernel.kernel "Sql_bool"
+
+
+-- | Both sides are equal. Use `isNull` to test for `NULL`.
+eq =
+    Kernel.kernel "Sql_eq"
+
+
+-- | The two sides differ.
+ne =
+    Kernel.kernel "Sql_ne"
+
+
+-- | The first side is greater than the second.
+gt =
+    Kernel.kernel "Sql_gt"
+
+
+-- | The first side is less than the second.
+lt =
+    Kernel.kernel "Sql_lt"
+
+
+-- | The first side is greater than or equal to the second.
+gte =
+    Kernel.kernel "Sql_gte"
+
+
+-- | The first side is less than or equal to the second.
+lte =
+    Kernel.kernel "Sql_lte"
+
+
+-- | Both conditions hold.
+and =
+    Kernel.kernel "Sql_and"
+
+
+-- | At least one condition holds.
+or =
+    Kernel.kernel "Sql_or"
+
+
+-- | The condition does not hold.
+not =
+    Kernel.kernel "Sql_not"
+
+
+-- | The value is `NULL`.
+isNull =
+    Kernel.kernel "Sql_isNull"
+
+
+-- | The value is not `NULL`.
+isNotNull =
+    Kernel.kernel "Sql_isNotNull"
+
+
+-- | Match a `LIKE` pattern, where `%` stands for any text and `_` for any one
+-- character; write `\%`, `\_` or `\\` to match those characters themselves.
+--
+-- A `%` or `_` in user input widens the match, so use `startsWith` for a literal
+-- prefix. A pattern ending in a lone `\` is invalid. SQLite ignores ASCII case
+-- here; PostgreSQL does not.
+like =
+    Kernel.kernel "Sql_like"
+
+
+-- | The text begins with exactly this prefix, character for character.
+--
+-- No character is a wildcard and case matters. An empty or very long prefix is
+-- invalid.
+startsWith =
+    Kernel.kernel "Sql_startsWith"
+
+
+-- | The value is one of a list. An empty list matches no row.
+inList =
+    Kernel.kernel "Sql_inList"
+
+
+-- | Some row of another table satisfies a condition.
+--
+-- Qualify column names with their tables to relate the two.
+exists =
+    Kernel.kernel "Sql_exists"
+
+
+-- | A column that is read only where a condition holds, and is `NULL` elsewhere.
+--
+-- For use as a projection in `Db.findWhereMasked`; `Ipe.Db.Store` applies its
+-- masking rules with it.
+maskedColumn =
+    Kernel.kernel "Sql_maskedColumn"

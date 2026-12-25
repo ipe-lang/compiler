@@ -1,12 +1,15 @@
 Compile a program as a development build and run the resulting binary.
 
 ```
-ipe dev run [<dir>]
+ipe dev run [<dir>] [<shape>] [<runtime>] [<host>]
 ```
 
 ## Arguments
 
 - `[<dir>]` — a project directory (default: the current directory)
+- `[<shape>]` — derived from `main` and, if written, only cross-checked
+- `[<runtime>]` — web only: `web` = served (the unnamed default), `web client` = self-contained browser client
+- `[<host>]` — web only: desktop, ios or android
 
 ## Notes
 

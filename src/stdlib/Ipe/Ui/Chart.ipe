@@ -1,14 +1,10 @@
--- | Ipe.Ui.Chart — typed chart primitives for `Ipe.Ui`.
+-- | `Ipe.Ui.Chart` — line, area, bar, sparkline and heatmap charts for `Ipe.Ui`.
 --
--- `line / area / bar / sparkline / heatmap` accept typed `Series`
--- records (`{ label, color, points : List Point }`) and render to
--- inline-styled SVG.  Pair with `Ui.layoutWith` to embed in
--- dashboards.  XSS-hardened: all axis ticks + tooltip labels
--- HTML-escape through the same renderer as text content; no
--- innerHTML, no `data-ipe-eval`.  Used by the bundled Ipe Console
--- + `examples/26-ui-showcase`.
-
-
+-- `line`, `area` and `bar` draw a list of `Series` (`{ label, color, points }`),
+-- `sparkline` a list of numbers and `heatmap` a grid of numbers; each returns
+-- an element drawn as inline SVG. Start from `defaultCfg` and set size and
+-- options with the `with*` functions. Labels and tooltips are escaped like any
+-- other text.
 module Ipe.Ui.Chart exposing
     ( Cfg
     , defaultCfg

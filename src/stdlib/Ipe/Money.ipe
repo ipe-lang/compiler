@@ -1,12 +1,9 @@
--- | Ipe.Money — currency-typed Money on `Ipe.Decimal`.
+-- | Ipe.Money — amounts of money that carry their currency.
 --
--- `Money` carries both magnitude and ISO-4217 currency code in one typed
--- value.  The `Money` / `Currency` ADTs and the pure combinators (arithmetic,
--- comparison, percent, `currencyCode`, `parseCurrency`) live here as Ipê
--- source; the currency-property table, formatter, fair-split `allocate`, and
--- FX rate registry route through the guarded `Money_*` runtime kernels via
--- point-free `Kernel.kernel` aliases (each wrapper converts its `Currency` arg to
--- an ISO 4217 code first, since the kernels take the code as a `String`).
+-- A `Money` value holds a `Decimal` amount and an ISO 4217 currency together,
+-- so an amount cannot be read without knowing its currency. The module offers
+-- arithmetic, comparison, percentages, formatting, splitting an amount fairly
+-- with `allocate`, and exchange rates you register yourself.
 module Ipe.Money exposing
     ( Money(..), Currency(..)
     , fromMinor, fromMajor, fromString

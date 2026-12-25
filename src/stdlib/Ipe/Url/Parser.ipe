@@ -1,70 +1,33 @@
--- | Ipe.Url.Parser — typed routing patterns over a parsed `Url`.
+-- | `Ipe.Url.Parser` — turn the path and query of a `Url` into typed values.
 --
--- Match a typed `Url` into typed route captures through composable, pure-data
--- patterns, rather than stringly key lookups over path segments and query keys.
--- The path/segment vocabulary mirrors `elm/url`'s `Url.Parser` so an author who
--- knows Elm reads it without translation.
+-- A `Pattern` describes one route: fixed segments (`s`), `string` and `int`
+-- captures, joined with `slash`, with `top` for `/` and `withQuery` for query
+-- keys. `parse` returns `Just` the captured values when the whole URL matches,
+-- and `Nothing` otherwise. A pattern is plain data: you build the route value
+-- from the captures yourself.
 --
--- A pattern consumes the ALREADY-PARSED `Url` (the seal's guarantee): `parse`
--- splits the `Url`'s path and query components ONCE, over the typed value, and
--- never re-parses a raw string.  `parse` is TOTAL — a matched pattern yields
--- `Just` its ordered captures, an unmatched `Url` yields `Nothing`, never a
--- partial or ambiguous match.
+-- ```ipe
+-- import Ipe.Url exposing (Url)
+-- import Ipe.Url.Parser as Parser
 --
--- Divergence from `elm/url` (sanctioned): Elm
--- threads a continuation FUNCTION through the parser to build the route value
--- INSIDE the parser (`</>` / `<?>` / `map` / `oneOf` over a function-carrying
--- `Parser a b`).  The Rust backend stores a function value only in a union
--- payload — never a record field (IPE-L0107), never forwarded through a closure
--- capture (IPE-L0126), and never in a list walked by value (a non-`Clone`
--- element forces a clone) — so a router that carries builders through a
--- `oneOf` LIST cannot lower.  A `Pattern` here is therefore PURE DATA: it is
--- fully composable and matches to ordered `Captures`, and the caller applies its
--- route constructors in ordinary code (a `case` chain over `parse` results),
--- where a constructor is only ever CALLED, never stored.  `s` / `int` / `string`
--- / `slash` (`</>`) / `top` / `withQuery` (`<?>`) / `query` keep their meaning.
+-- type Route
+--     = Home
+--     | BlogPost Int
 --
--- Example — match `/blog/42`, `/user/alice`, `/`, and `/search?q=…` into a
--- typed `Route`:
+-- router : Url -> Maybe Route
+-- router url =
+--     case Parser.parse Parser.top url of
+--         Just _ ->
+--             Just Home
 --
---     import Ipe.Url as Url
---     import Ipe.Url.Parser as Parser
+--         Nothing ->
+--             Parser.parse (Parser.slash (Parser.s "blog") Parser.int) url
+--                 |> Maybe.andThen Parser.firstInt
+--                 |> Maybe.map BlogPost
+-- ```
 --
---     type Route
---         = Home
---         | BlogPost Int
---         | UserProfile String
---         | Search (Maybe String)
---
---     router : Url -> Maybe Route
---     router url =
---         case Parser.parse Parser.top url of
---             Just _ ->
---                 Just Home
---
---             Nothing ->
---                 case Parser.parse (Parser.slash (Parser.s "blog") Parser.int) url of
---                     Just caps ->
---                         Ipe.Maybe.map BlogPost (Parser.firstInt caps)
---
---                     Nothing ->
---                         case Parser.parse (Parser.slash (Parser.s "user") Parser.string) url of
---                             Just caps ->
---                                 Ipe.Maybe.map UserProfile (Parser.firstString caps)
---
---                             Nothing ->
---                                 case Parser.parse (Parser.withQuery (Parser.s "search") (Parser.query "q")) url of
---                                     Just caps ->
---                                         Just (Search (Parser.firstQuery caps))
---
---                                     Nothing ->
---                                         Nothing
---
--- The parser is the syntactic router; it never fetches, so it has no security
--- boundary of its own beyond totality — a mismatched route surfaces as
--- `Nothing`, and no path by which route-matching reaches the network exists.
-
-
+-- The segment names follow elm/url's `Url.Parser`. Unlike it, a pattern carries
+-- no constructor functions.
 module Ipe.Url.Parser exposing
     ( Pattern, Query, Captures
     , string, int, s

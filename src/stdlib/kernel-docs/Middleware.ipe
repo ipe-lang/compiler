@@ -1,0 +1,78 @@
+-- | Wrap a server handler to add logging, a password, a rate limit, or
+-- cross-origin and forgery protection.
+--
+-- Each function takes a handler and gives back a handler, so they chain with
+-- `|>`. The last one in the chain sees the request first:
+--
+-- ```ipe
+-- import Ipe.Server.Http as Server
+-- import Ipe.Server.Middleware as Middleware
+-- import Ipe.Task
+--
+--
+-- hello : Server.Request -> Task Error Server.Response
+-- hello _req =
+--     Task.succeed (Server.text "hello")
+--
+--
+-- main =
+--     Server.listen 8000
+--         [ Server.get "/hello"
+--             (hello
+--                 |> Middleware.withRateLimit "hello" 60 60
+--                 |> Middleware.withLogging
+--             )
+--         ]
+-- ```
+module Middleware exposing
+    ( withCors
+    , withLogging
+    , withBasicAuth
+    , withRateLimit
+    , withCsrf
+    )
+
+
+import Ipe.Ffi.Kernel as Kernel
+
+
+-- | Let web pages from the listed origins call a handler.
+--
+-- List origins such as `"https://app.example.com"`, or `"*"` for any. A
+-- browser's preflight is an `OPTIONS` request, so the route must serve that
+-- method too: use `Server.any`, or add a `Server.api "OPTIONS /path"` route.
+withCors =
+    Kernel.kernel "Middleware_withCors"
+
+
+-- | Log one line per request: method, route pattern, status and time taken.
+--
+-- The path and query the client sent are never logged.
+withLogging =
+    Kernel.kernel "Middleware_withLogging"
+
+
+-- | Require a user name and password with HTTP Basic authentication.
+--
+-- A request without them answers `401`. Basic authentication sends the password
+-- with every request, so use it only over HTTPS.
+withBasicAuth =
+    Kernel.kernel "Middleware_withBasicAuth"
+
+
+-- | Limit how often each client address may call a handler.
+--
+-- The arguments are a name for the limit, the number of requests, and the length
+-- of the window in seconds. Requests over the limit answer `429`. Behind a
+-- proxy, see `ipe doc IPE_TRUSTED_PROXY`.
+withRateLimit =
+    Kernel.kernel "Middleware_withRateLimit"
+
+
+-- | Refuse forged cross-site requests.
+--
+-- A `GET`, `HEAD` or `OPTIONS` request receives the cookie `__Host-ipe_csrf`.
+-- Every other method must send the cookie's value back in the `X-Csrf-Token`
+-- header, or it answers `403`.
+withCsrf =
+    Kernel.kernel "Middleware_withCsrf"

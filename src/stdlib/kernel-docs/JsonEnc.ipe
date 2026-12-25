@@ -7,6 +7,24 @@
 -- leave raw, keeps the caller's key order, and writes a negative zero as
 -- `-0`. Do not hash `encode`'s output to compare it with another language's
 -- JSON writer.
+--
+-- Writing an object:
+--
+-- ```ipe
+-- import Ipe.Json.Encode as Encode
+--
+--
+-- body : String
+-- body =
+--     Encode.object
+--         [ ( "name", Encode.string "Ada" )
+--         , ( "roles", Encode.list Encode.string [ "admin", "author" ] )
+--         ]
+--         |> Encode.encode 0
+--
+--
+-- -- body is "{\"name\":\"Ada\",\"roles\":[\"admin\",\"author\"]}"
+-- ```
 module JsonEnc exposing
     ( string
     , int

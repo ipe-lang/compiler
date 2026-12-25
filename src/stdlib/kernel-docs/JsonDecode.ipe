@@ -1,0 +1,198 @@
+-- | Decoders turn JSON into typed Ipê values, refusing anything that does not
+-- match.
+--
+-- A `Decoder a` is a description of the JSON you expect: it does nothing until
+-- `decodeString` or `decodeValue` runs it. Build small decoders (`string`,
+-- `int`, `field`) and combine them (`map2`, `list`, or the steps in
+-- `Ipe.Json.Decode.Pipeline`) into one for your whole document. A run gives back
+-- either `Ok value` or `Err` with a `Decode` error naming what was wrong, so the
+-- rest of your program only ever sees well-formed data.
+--
+-- Decoding a record:
+--
+-- ```ipe
+-- import Ipe.Json.Decode as Decode
+--
+--
+-- type alias User =
+--     { name : String
+--     , age : Int
+--     }
+--
+--
+-- userDecoder : Decode.Decoder User
+-- userDecoder =
+--     Decode.map2 (\name age -> { name = name, age = age })
+--         (Decode.field "name" Decode.string)
+--         (Decode.field "age" Decode.int)
+--
+--
+-- -- Decode.decodeString userDecoder "{\"name\":\"Ada\",\"age\":36}"
+-- --     is Ok { name = "Ada", age = 36 }
+-- ```
+--
+-- A decoder ignores fields you do not ask for. A field you ask for and do not
+-- find, or a value of the wrong JSON type, is an error: nothing is coerced, so
+-- the string `"36"` is not an `Int`.
+module JsonDec exposing
+    ( string
+    , int
+    , float
+    , bool
+    , value
+    , decodeString
+    , decodeValue
+    , field
+    , at
+    , index
+    , list
+    , nullable
+    , map
+    , andThen
+    , succeed
+    , fail
+    , oneOf
+    , map2
+    , map3
+    , map4
+    )
+
+
+import Ipe.Ffi.Kernel as Kernel
+
+
+-- | Decode a JSON string.
+string =
+    Kernel.kernel "JsonDec_string"
+
+
+-- | Decode a JSON number as an `Int`.
+--
+-- A number with a fractional part, or outside the `Int` range, is refused.
+-- A number written with a zero fraction, such as `1.0`, decodes as `1`.
+int =
+    Kernel.kernel "JsonDec_int"
+
+
+-- | Decode any JSON number as a `Float`.
+float =
+    Kernel.kernel "JsonDec_float"
+
+
+-- | Decode a JSON `true` or `false`.
+bool =
+    Kernel.kernel "JsonDec_bool"
+
+
+-- | Take the JSON at this position as it is, as a `Value`.
+--
+-- Use it to keep part of a document whose shape you do not fix, and encode it
+-- again with `Ipe.Json.Encode.encode` or decode it later with `decodeValue`.
+value =
+    Kernel.kernel "JsonDec_value"
+
+
+-- | Parse a JSON text and run a decoder on it.
+--
+-- Text that is not valid JSON is an `Err`, as is an object that repeats a key,
+-- anything after the JSON value, or nesting deeper than the parser accepts.
+-- A parse error gives the line and column; it never repeats the input.
+decodeString =
+    Kernel.kernel "JsonDec_decodeString"
+
+
+-- | Run a decoder on a `Value` already in memory.
+decodeValue =
+    Kernel.kernel "JsonDec_decodeValue"
+
+
+-- | Decode the field of an object with this name.
+--
+-- A missing field, or a value that is not an object, is an error.
+field =
+    Kernel.kernel "JsonDec_field"
+
+
+-- | Decode the value found by following a path of field names.
+--
+-- `Decode.at [ "user", "name" ] Decode.string` reads `"Ada"` from
+-- `{"user":{"name":"Ada"}}`.
+at =
+    Kernel.kernel "JsonDec_at"
+
+
+-- | Decode one element of an array, counting from zero.
+--
+-- A value that is not an array, or an index that is negative or past the end,
+-- is an error.
+index =
+    Kernel.kernel "JsonDec_index"
+
+
+-- | Decode an array, running the decoder on every element.
+--
+-- The first element that fails stops the whole list with its error.
+list =
+    Kernel.kernel "JsonDec_list"
+
+
+-- | Accept `null` as `Nothing`, and decode anything else as `Just`.
+--
+-- A present value of the wrong type is still an error. A field that is missing
+-- altogether is a `field` error; for an optional field use
+-- `Ipe.Json.Decode.Pipeline.optional`.
+nullable =
+    Kernel.kernel "JsonDec_nullable"
+
+
+-- | Apply a function to the result of a decoder.
+--
+-- `Decode.map String.length Decode.string` decodes a string into its length.
+map =
+    Kernel.kernel "JsonDec_map"
+
+
+-- | Choose the next decoder from the value the first one produced.
+--
+-- Use it when one field decides how to read the rest, such as a `"type"` tag,
+-- or to reject a decoded value with `fail`.
+andThen =
+    Kernel.kernel "JsonDec_andThen"
+
+
+-- | A decoder that reads nothing and always produces the given value.
+--
+-- It starts a `Ipe.Json.Decode.Pipeline` chain.
+succeed =
+    Kernel.kernel "JsonDec_succeed"
+
+
+-- | A decoder that always fails with the given message.
+fail =
+    Kernel.kernel "JsonDec_fail"
+
+
+-- | Try each decoder in order and keep the first success.
+--
+-- When all of them fail, the error is the last one's.
+oneOf =
+    Kernel.kernel "JsonDec_oneOf"
+
+
+-- | Combine two decoders that read the same JSON value.
+--
+-- Both must succeed; the function receives their results in order.
+map2 =
+    Kernel.kernel "JsonDec_map2"
+
+
+-- | Like `map2`, with three decoders.
+map3 =
+    Kernel.kernel "JsonDec_map3"
+
+
+-- | Like `map2`, with four decoders.
+--
+-- For wider records use the steps in `Ipe.Json.Decode.Pipeline`.
+map4 =
+    Kernel.kernel "JsonDec_map4"

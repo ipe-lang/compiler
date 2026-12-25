@@ -1,0 +1,286 @@
+-- | An HTTP server: a list of routes, each with a handler that turns a
+-- `Request` into a `Response`.
+--
+-- A handler is a function `Request -> Task Error Response`, so it can read
+-- a database or call another service before answering. `listen` takes a port and
+-- the routes, and serves until the process stops:
+--
+-- ```ipe
+-- import Ipe.Server.Http as Server
+-- import Ipe.Task
+--
+--
+-- greet : Server.Request -> Task Error Server.Response
+-- greet req =
+--     case Server.param "name" req of
+--         Just name ->
+--             Task.succeed (Server.text ("Hello, " ++ name))
+--
+--         Nothing ->
+--             Task.succeed (Server.withStatus 404 (Server.text "not found"))
+--
+--
+-- main =
+--     Server.listen 8000
+--         [ Server.get "/greet/:name" greet
+--         ]
+-- ```
+--
+-- A path starts with `/`. A segment written `:name` matches any one segment, and
+-- `param "name"` reads it. There is no wildcard segment.
+--
+-- A `Response` is a record `{ status, contentType, headers, body }`. Build one
+-- with `text`, `json`, `html` or `redirect`, then adjust it with `withStatus`,
+-- `withHeader` and `withCookie`.
+--
+-- A handler that returns `Err` answers `500` with only a reference id; the error
+-- itself is logged, never sent to the client. Request bodies are size-limited
+-- (`ipe doc IPE_WEB_MAX_BODY_BYTES`). For routes that need a signed-in user, see
+-- `getAuthed`; for CORS, rate limits, logging and CSRF, see
+-- `Ipe.Server.Middleware`.
+--
+-- `Ipe.Server.Http`, `Ipe.Server` and `Ipe.Http.Server` name the same module.
+-- Import `Ipe.Server.Http`, as `ipe init` does.
+module Server exposing
+    ( get
+    , post
+    , put
+    , delete
+    , any
+    , api
+    , static
+    , mountApp
+    , listen
+    , text
+    , json
+    , html
+    , withStatus
+    , withHeader
+    , redirect
+    , param
+    , queryParam
+    , header
+    , getCookie
+    , body
+    , path
+    , method
+    , cookie
+    , withCookie
+    , authConfig
+    , bearerToken
+    , cookieToken
+    , withRevocation
+    , getAuthed
+    , postAuthed
+    , putAuthed
+    , deleteAuthed
+    )
+
+
+import Ipe.Ffi.Kernel as Kernel
+
+
+-- | Route `GET` requests for a path to a handler.
+get =
+    Kernel.kernel "Server_get"
+
+
+-- | Route `POST` requests for a path to a handler.
+post =
+    Kernel.kernel "Server_post"
+
+
+-- | Route `PUT` requests for a path to a handler.
+put =
+    Kernel.kernel "Server_put"
+
+
+-- | Route `DELETE` requests for a path to a handler.
+delete =
+    Kernel.kernel "Server_delete"
+
+
+-- | Route a path to one handler for every routable method.
+--
+-- `TRACE`, `CONNECT` and unknown methods are never routed. Read the method with
+-- `method`.
+any =
+    Kernel.kernel "Server_any"
+
+
+-- | Route from one spec string, `"METHOD /path"`, such as
+-- `"POST /v1/generate"`.
+--
+-- Without a method the path serves every routable method.
+api =
+    Kernel.kernel "Server_api"
+
+
+-- | Serve the files under a directory at a URL prefix.
+--
+-- `Server.static "/assets" "public"` serves `public/logo.png` at
+-- `/assets/logo.png`. A path that would leave the directory answers `404`.
+static =
+    Kernel.kernel "Server_static"
+
+
+-- | Mount an `Ipe.Tea.Web` application under a path prefix, on the same port as
+-- the other routes.
+--
+-- Make the application with `Ipe.Tea.Web.embed`.
+mountApp =
+    Kernel.kernel "Server_mountApp"
+
+
+-- | Start the server on a port with these routes.
+--
+-- Every route is checked before the port opens: a malformed path, or two routes
+-- that claim the same path and method, is an `Err`. The server listens on
+-- `127.0.0.1` unless the host is configured (`ipe doc IPE_HTTP_BIND`).
+listen =
+    Kernel.kernel "Server_listen"
+
+
+-- | A `200` response with a plain-text body.
+text =
+    Kernel.kernel "Server_text"
+
+
+-- | A `200` response with a JSON body.
+--
+-- The string is sent as it is: build it with `Ipe.Json.Encode`.
+json =
+    Kernel.kernel "Server_json"
+
+
+-- | A `200` response with an HTML body.
+--
+-- The string is sent as it is, so escape any user input in it, or build the page
+-- with `Ipe.Html` instead.
+html =
+    Kernel.kernel "Server_html"
+
+
+-- | The same response with a different status code.
+withStatus =
+    Kernel.kernel "Server_withStatus"
+
+
+-- | Set a response header, replacing one of the same name.
+--
+-- A name that is not a header token, or a value with control or non-ASCII
+-- characters, is an `Err`. So are `Set-Cookie` (use `withCookie`),
+-- `Content-Length` and `Transfer-Encoding`.
+withHeader =
+    Kernel.kernel "Server_withHeader"
+
+
+-- | A `302` redirect to a location.
+--
+-- The location is percent-encoded. Never redirect to a URL taken unchecked from
+-- the request: that lets an attacker send your users anywhere.
+redirect =
+    Kernel.kernel "Server_redirect"
+
+
+-- | The value a `:name` path segment matched.
+param =
+    Kernel.kernel "Server_param"
+
+
+-- | A query-string parameter: `page` in `/items?page=2`.
+queryParam =
+    Kernel.kernel "Server_queryParam"
+
+
+-- | A request header, matched without regard to case.
+header =
+    Kernel.kernel "Server_header"
+
+
+-- | A cookie the request sent.
+getCookie =
+    Kernel.kernel "Server_getCookie"
+
+
+-- | The request body as text.
+body =
+    Kernel.kernel "Server_body"
+
+
+-- | The request path, without the query string.
+path =
+    Kernel.kernel "Server_path"
+
+
+-- | The request method, such as `"GET"`.
+method =
+    Kernel.kernel "Server_method"
+
+
+-- | A cookie to send with `withCookie`.
+--
+-- An empty name is an `Err`; the value is encoded.
+cookie =
+    Kernel.kernel "Server_cookie"
+
+
+-- | Add a cookie to a response.
+--
+-- It is sent with `Path=/`, `HttpOnly`, `SameSite=Lax` and `Secure` (`Secure`
+-- is left off only in local development).
+withCookie =
+    Kernel.kernel "Server_withCookie"
+
+
+-- | How authenticated routes check a token: the signing secret and where the
+-- token is read from.
+--
+-- Tokens are HS256 JSON Web Tokens, such as `Ipe.Auth.signToken` makes, and
+-- the `sub` claim names the user. The secret must be at least 32 bytes.
+authConfig =
+    Kernel.kernel "Server_authConfig"
+
+
+-- | Read the token from the `Authorization: Bearer` header.
+bearerToken =
+    Kernel.kernel "Server_bearerToken"
+
+
+-- | Read the token from the named cookie.
+--
+-- An empty name is an `Err`. A token read from a cookie is re-issued while the
+-- user stays active.
+cookieToken =
+    Kernel.kernel "Server_cookieToken"
+
+
+-- | Refuse tokens that have been revoked, not just expired.
+--
+-- Once a config checks revocation, no later setting turns it off.
+withRevocation =
+    Kernel.kernel "Server_withRevocation"
+
+
+-- | Like `get`, for signed-in users only.
+--
+-- A request with a missing, invalid or expired token answers `401` and the
+-- handler never runs. The handler also receives a `Principal`, which only this
+-- check can create: read it with `Ipe.Auth` (`claim`, `hasRole`, `memberOf`).
+getAuthed =
+    Kernel.kernel "Server_getAuthed"
+
+
+-- | Like `post`, for signed-in users only. See `getAuthed`.
+postAuthed =
+    Kernel.kernel "Server_postAuthed"
+
+
+-- | Like `put`, for signed-in users only. See `getAuthed`.
+putAuthed =
+    Kernel.kernel "Server_putAuthed"
+
+
+-- | Like `delete`, for signed-in users only. See `getAuthed`.
+deleteAuthed =
+    Kernel.kernel "Server_deleteAuthed"

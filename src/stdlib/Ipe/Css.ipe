@@ -1,10 +1,8 @@
--- | Ipe.Css — the typed stylesheet DSL, compiled pure Ipê source.
+-- | Ipe.Css — write stylesheets as typed values.
 --
--- 100% pure Ipê. CSS generation is string building; the only Rust surface is
--- the leaf security kernels imported from `Ipe.CssSafety` (`safeValue` /
--- `safePropName` / `safeSelector` / `sanitizeRawBody` / `stripStyleClose`),
--- which gate every free-string entry point at construction (parse, don't
--- validate).
+-- Every free string you pass in (a value, a property name, a selector, a raw
+-- body) is checked when the rule is built, so a stylesheet cannot be used to
+-- inject markup or script.
 --
 -- `CssProp` and `CssRule` are opaque: the only construction path is through
 -- the gated smart constructors (`property`, `rule`, `media`, `keyframes`,

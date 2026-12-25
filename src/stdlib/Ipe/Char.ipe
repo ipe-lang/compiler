@@ -1,13 +1,12 @@
 -- | Ipe.Char — single-character helpers.
 --
--- `Char` is a single Unicode code point. Functions here classify characters
--- into categories (`isAlpha`, `isDigit`, …), convert case, and translate
--- between `Char` and its integer code point. All functions are aliased to
--- runtime kernels via `Kernel.kernel`.
+-- `Char` is a single Unicode code point. The functions here classify characters
+-- (`isAlpha`, `isDigit`, …), convert case, and translate between a `Char` and
+-- its integer code point.
 --
 -- A `Char` literal is written with single quotes: `'a'`, `'Z'`, `'3'`, `'€'`.
--- Because a `Char` is a full Unicode code point, multi-byte sequences (like
--- emoji) occupy a single `Char` value.
+-- Because a `Char` is a full Unicode code point, a character that takes several
+-- bytes in UTF-8 (such as an emoji) is still a single `Char` value.
 --
 -- See also: `Ipe.String` (sequences of characters).
 module Ipe.Char exposing

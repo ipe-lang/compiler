@@ -3081,6 +3081,50 @@ pub const KERNEL_DOC_SOURCES: &[KernelDocSource] = &[
         source: include_str!("../kernel-docs/CliSub.ipe"),
     },
     KernelDocSource {
+        qualifier: "JsonDec",
+        source: include_str!("../kernel-docs/JsonDecode.ipe"),
+    },
+    KernelDocSource {
+        qualifier: "JsonDecP",
+        source: include_str!("../kernel-docs/JsonDecodePipeline.ipe"),
+    },
+    KernelDocSource {
+        qualifier: "Server",
+        source: include_str!("../kernel-docs/Server.ipe"),
+    },
+    KernelDocSource {
+        qualifier: "Db",
+        source: include_str!("../kernel-docs/Db.ipe"),
+    },
+    KernelDocSource {
+        qualifier: "Db.Decode",
+        source: include_str!("../kernel-docs/DbDecode.ipe"),
+    },
+    KernelDocSource {
+        qualifier: "Sql",
+        source: include_str!("../kernel-docs/DbSql.ipe"),
+    },
+    KernelDocSource {
+        qualifier: "Web",
+        source: include_str!("../kernel-docs/Web.ipe"),
+    },
+    KernelDocSource {
+        qualifier: "Middleware",
+        source: include_str!("../kernel-docs/Middleware.ipe"),
+    },
+    KernelDocSource {
+        qualifier: "RateLimit",
+        source: include_str!("../kernel-docs/RateLimit.ipe"),
+    },
+    KernelDocSource {
+        qualifier: "Stream",
+        source: include_str!("../kernel-docs/Stream.ipe"),
+    },
+    KernelDocSource {
+        qualifier: "Ws",
+        source: include_str!("../kernel-docs/Ws.ipe"),
+    },
+    KernelDocSource {
         qualifier: "JsonEnc",
         source: include_str!("../kernel-docs/JsonEnc.ipe"),
     },
