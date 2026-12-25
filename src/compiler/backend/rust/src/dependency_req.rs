@@ -8,9 +8,10 @@
 //! The parser reads the inline-TOML subset the manifest composers write: a
 //! bare version string, or an inline table of `version`, `path`, `package`,
 //! `features`, `default-features` and `optional`. Any other shape is refused,
-//! never guessed at.
+//! never guessed at. Every string is rendered back as the literal it was
+//! read from, so the merge never builds a TOML string itself.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Nesting ceiling for inline-TOML values: an entry is a table holding an
 /// array of strings, so anything deeper is outside the subset.
@@ -140,17 +141,13 @@ impl VersionReq {
         }
     }
 
-    /// The tightest requirement both `self` and `other` hold, when one is
-    /// exact and the other admits it; `None` when no single entry can state
-    /// both (two different pins, a pin outside a caret range, or two caret
-    /// ranges, whose overlap is not itself a caret range).
-    fn intersect(&self, other: &Self) -> Option<Self> {
-        match (self, other) {
-            (Self::Exact(pinned), req) | (req, Self::Exact(pinned)) if req.admits(pinned) => {
-                Some(Self::Exact(pinned.clone()))
-            }
-            _ => None,
-        }
+    /// Whether `self` alone states every version both `self` and `other`
+    /// admit: it is exact and `other` admits its pin. When neither narrows
+    /// the other, no single entry can state both (two different pins, a pin
+    /// outside a caret range, or two caret ranges, whose overlap is not
+    /// itself a caret range).
+    fn narrows(&self, other: &Self) -> bool {
+        matches!(self, Self::Exact(pinned) if other.admits(pinned))
     }
 
     /// The requirement as a TOML string body.
@@ -165,8 +162,9 @@ impl VersionReq {
 /// Where a dependency entry's crate comes from.
 #[derive(Clone, Debug)]
 enum Source {
-    /// A registry crate under a version requirement.
-    Registry(VersionReq),
+    /// A registry crate under a version requirement, kept with the TOML
+    /// string literal it was read from.
+    Registry { req: VersionReq, literal: String },
     /// A local crate, its `path` kept as the TOML string literal written.
     Path(String),
 }
@@ -175,7 +173,7 @@ impl Source {
     /// The source as it appears in a conflict message.
     fn describe(&self) -> String {
         match self {
-            Self::Registry(req) => format!("the registry crate `{}`", req.text()),
+            Self::Registry { req, .. } => format!("the registry crate `{}`", req.text()),
             Self::Path(literal) => format!("the local crate at {literal}"),
         }
     }
@@ -185,8 +183,10 @@ impl Source {
 #[derive(Clone, Debug)]
 pub struct DependencyReq {
     source: Source,
+    /// The renamed package's string literal.
     package: Option<String>,
-    features: BTreeSet<String>,
+    /// Each feature name, mapped to the string literal it was read from.
+    features: BTreeMap<String, String>,
     default_features: bool,
     optional: bool,
 }
@@ -222,12 +222,15 @@ impl DependencyReq {
     /// Build an entry from its parsed value.
     fn from_value(value: Toml) -> Result<Self, String> {
         let fields = match value {
-            Toml::Str { plain, .. } => {
+            Toml::Str { raw, plain } => {
                 let text = plain.ok_or_else(|| "an escaped version string".to_owned())?;
                 return Ok(Self {
-                    source: Source::Registry(version_req(&text)?),
+                    source: Source::Registry {
+                        req: version_req(&text)?,
+                        literal: raw,
+                    },
                     package: None,
-                    features: BTreeSet::new(),
+                    features: BTreeMap::new(),
                     default_features: true,
                     optional: false,
                 });
@@ -241,7 +244,7 @@ impl DependencyReq {
         let mut version = None;
         let mut path = None;
         let mut package = None;
-        let mut features = BTreeSet::new();
+        let mut features = BTreeMap::new();
         let mut default_features = true;
         let mut optional = false;
         for (name, field) in fields {
@@ -252,28 +255,30 @@ impl DependencyReq {
                 (
                     "version",
                     Toml::Str {
-                        plain: Some(text), ..
+                        raw,
+                        plain: Some(text),
                     },
                 ) => {
-                    version = Some(version_req(&text)?);
+                    version = Some((version_req(&text)?, raw));
                 }
                 ("path", Toml::Str { raw, .. }) => path = Some(raw),
                 (
                     "package",
                     Toml::Str {
-                        plain: Some(text), ..
+                        raw,
+                        plain: Some(_),
                     },
-                ) => package = Some(text),
+                ) => package = Some(raw),
                 ("features", Toml::Array(items)) => {
                     for item in items {
                         let Toml::Str {
+                            raw,
                             plain: Some(feature),
-                            ..
                         } = item
                         else {
                             return Err("a feature is not a plain string".to_owned());
                         };
-                        features.insert(feature);
+                        features.insert(feature, raw);
                     }
                 }
                 ("default-features", Toml::Bool(flag)) => default_features = flag,
@@ -284,7 +289,7 @@ impl DependencyReq {
             }
         }
         let source = match (version, path) {
-            (Some(req), None) => Source::Registry(req),
+            (Some((req, literal)), None) => Source::Registry { req, literal },
             (None, Some(literal)) => Source::Path(literal),
             (Some(_), Some(_)) => return Err("both `version` and `path` are set".to_owned()),
             (None, None) => return Err("neither `version` nor `path` is set".to_owned()),
@@ -319,14 +324,18 @@ impl DependencyReq {
     /// different package renames.
     pub fn absorb(&self, requester: &Self) -> Result<Self, String> {
         let source = match (&self.source, &requester.source) {
-            (Source::Registry(own), Source::Registry(theirs)) => {
-                Source::Registry(own.intersect(theirs).ok_or_else(|| {
-                    format!(
+            (Source::Registry { req: own, .. }, Source::Registry { req: theirs, .. }) => {
+                if own.narrows(theirs) {
+                    self.source.clone()
+                } else if theirs.narrows(own) {
+                    requester.source.clone()
+                } else {
+                    return Err(format!(
                         "the requirements `{}` and `{}` share no version one entry can pin",
                         own.text(),
                         theirs.text()
-                    )
-                })?)
+                    ));
+                }
             }
             (Source::Path(own), Source::Path(theirs)) if own == theirs => Source::Path(own.clone()),
             (own, theirs) => {
@@ -343,7 +352,12 @@ impl DependencyReq {
         Ok(Self {
             source,
             package: self.package.clone(),
-            features: self.features.union(&requester.features).cloned().collect(),
+            features: self
+                .features
+                .iter()
+                .chain(&requester.features)
+                .map(|(name, literal)| (name.clone(), literal.clone()))
+                .collect(),
             default_features: self.default_features || requester.default_features,
             optional: self.optional,
         })
@@ -353,24 +367,24 @@ impl DependencyReq {
     pub fn render(&self, key: &str) -> String {
         let mut fields: Vec<String> = Vec::new();
         if let Some(package) = &self.package {
-            fields.push(format!("package = \"{package}\""));
+            fields.push(format!("package = {package}"));
         }
         match &self.source {
-            Source::Registry(req) => fields.push(format!("version = \"{}\"", req.text())),
+            Source::Registry { literal, .. } => fields.push(format!("version = {literal}")),
             Source::Path(literal) => fields.push(format!("path = {literal}")),
         }
         if !self.default_features {
             fields.push("default-features = false".to_owned());
         }
         if !self.features.is_empty() {
-            let quoted: Vec<String> = self.features.iter().map(|f| format!("\"{f}\"")).collect();
-            fields.push(format!("features = [{}]", quoted.join(", ")));
+            let literals: Vec<&str> = self.features.values().map(String::as_str).collect();
+            fields.push(format!("features = [{}]", literals.join(", ")));
         }
         if self.optional {
             fields.push("optional = true".to_owned());
         }
         match (&self.source, fields.len()) {
-            (Source::Registry(req), 1) => format!("{key} = \"{}\"", req.text()),
+            (Source::Registry { literal, .. }, 1) => format!("{key} = {literal}"),
             _ => format!("{key} = {{ {} }}", fields.join(", ")),
         }
     }
@@ -473,9 +487,12 @@ fn toml_string(rest: &mut &str) -> Option<Toml> {
             }
             (false, '"') => {
                 let (inner, after) = body.split_at_checked(at)?;
+                // The literal spans the opening quote, the body and the
+                // closing quote: `at + 2` bytes of `rest`.
+                let raw = rest.get(..at + 2)?.to_owned();
                 *rest = after.strip_prefix('"')?;
                 return Some(Toml::Str {
-                    raw: format!("\"{inner}\""),
+                    raw,
                     plain: plain.then(|| inner.to_owned()),
                 });
             }
