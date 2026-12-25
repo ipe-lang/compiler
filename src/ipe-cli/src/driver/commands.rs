@@ -2875,7 +2875,8 @@ pub(crate) const WASM_BINDGEN_VERSION: &str = "0.2.126";
 /// Run the three post-emit bundle steps for the `web client` delivery:
 /// 1. `cargo build --target wasm32-unknown-unknown` in `posture`'s profile
 ///    (THE SEAL cross-target)
-/// 2. `wasm-bindgen` CLI — emits the JS glue + `www/pkg/ipe_app_bg.wasm`
+/// 2. `wasm-bindgen` CLI — emits the JS glue + module under `www/pkg/`, named
+///    [`ipe_backend_rust::BROWSER_BUNDLE_NAME`] whatever the crate's module name
 /// 3. `wasm-opt -Oz` — a release bundle only; silently skipped when not on PATH
 ///
 /// Both tools run under [`crate::remote_ingest::WASM_TOOL_LIMITS`].
@@ -2943,10 +2944,10 @@ fn bundle_wasm_with<T>(
     // itself raises is already fail-closed).
     let target_dir =
         crate::target_dir::LinkableTargetDir::for_crate(cargo_bin.path(), posture, out_dir, None)?;
-    // Every crate's browser module is uplifted to the same `ipe_app.wasm` of a
-    // build directory other projects may share: the directory is held from
+    // A crate's browser module is named after its per-project package name, so
+    // no other project's build writes it; the directory is still held from
     // before cargo writes the module until wasm-bindgen has read it, so no
-    // other build replaces the module in between.
+    // concurrent build of this same crate replaces the module in between.
     let held = target_dir.hold()?;
     let build = CargoBuild {
         cargo: &cargo_bin,
@@ -2999,10 +3000,10 @@ impl<'a> WasmTools<'a> {
 }
 
 /// The bundle `wasm-bindgen` writes into `www/pkg/`.
-const WASM_BUNDLE_FILE: &str = "ipe_app_bg.wasm";
+const WASM_BUNDLE_FILE: &str = ipe_backend_rust::BROWSER_BUNDLE_MODULE_FILE;
 
 /// The sibling `wasm-opt` writes to; it replaces the bundle only once `wasm-opt` succeeds.
-const WASM_OPT_STAGED_FILE: &str = ".ipe_app_bg.wasm.opt-tmp";
+const WASM_OPT_STAGED_FILE: &str = ".bundle_bg.wasm.opt-tmp";
 
 /// Why `wasm-opt` left the bundle unoptimised.
 enum WasmOptSkip {
@@ -3070,7 +3071,8 @@ fn bundle_wasm_pkg_with<T>(
     bindgen
         .arg(wasm_path)
         .args(["--target", "web", "--no-typescript", "--out-dir"])
-        .arg(&pkg_dir);
+        .arg(&pkg_dir)
+        .args(["--out-name", ipe_backend_rust::BROWSER_BUNDLE_NAME]);
     let bound = run_local(bindgen, ceiling, LocalSource::WasmTool).map_err(|e| match e {
         // Resolved, then gone by the spawn: still the missing tool by name,
         // never an I/O error that reads as a missing source file.
@@ -5549,11 +5551,19 @@ mod held_crate_tests {
         )
     }
 
-    /// The `wasm-bindgen` stub body that writes the bundle into its `--out-dir`.
-    const WRITE_BUNDLE: &str = "touch \"$6/ipe_app_bg.wasm\"";
+    /// The `wasm-bindgen` stub body that writes the bundle into its `--out-dir`
+    /// under its `--out-name`.
+    const WRITE_BUNDLE: &str = "touch \"$6/$8_bg.wasm\"";
 
     /// The `wasm-bindgen` stub body that writes a bundle holding [`ORIGINAL`].
-    const WRITE_ORIGINAL: &str = "printf original > \"$6/ipe_app_bg.wasm\"";
+    const WRITE_ORIGINAL: &str = "printf original > \"$6/$8_bg.wasm\"";
+
+    /// The `wasm-bindgen` stub body that names its output as the real tool
+    /// does: after the `--out-name` it is given, else after its input module.
+    const WRITE_NAMED_LIKE_WASM_BINDGEN: &str = "name=$(basename \"$1\" .wasm); prev=; \
+        for a in \"$@\"; do \
+        [ \"$prev\" = --out-name ] && name=$a; [ \"$prev\" = --out-dir ] && out=$a; prev=$a; \
+        done; touch \"$out/${name}_bg.wasm\" \"$out/${name}.js\"";
 
     /// The bytes [`WRITE_ORIGINAL`] writes.
     const ORIGINAL: &[u8] = b"original";
@@ -5756,6 +5766,44 @@ mod held_crate_tests {
         let (base, crate_dir) = scratch("opt-swap");
         let bundled = bundle_with(&base, &crate_dir, WRITE_BUNDLE, &swap(&crate_dir));
         assert!(replaced(&bundled), "got {bundled:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A module named after its crate's own package name is bundled under the
+    /// one fixed name the boot script loads, never under the module's name.
+    #[test]
+    fn a_uniquely_named_module_bundles_under_the_fixed_bundle_name() {
+        let (base, crate_dir) = scratch("wasm-out-name");
+        let www = crate_dir.path().join("www");
+        std::fs::create_dir_all(&www).expect("crate www");
+        std::fs::write(www.join("index.html"), b"<html>").expect("crate index.html");
+        let bindgen = stub(&base, "wasm-bindgen", WRITE_NAMED_LIKE_WASM_BINDGEN);
+        let opt = stub(&base, "wasm-opt", "exit 0");
+        let published = bundle_wasm_pkg(
+            &crate_dir,
+            &base.join("my_app_0123abcd.wasm"),
+            &WasmTools {
+                bindgen: &bindgen,
+                opt: Some(&opt),
+            },
+            WASM_TOOL_LIMITS,
+            || OwnedDir::claim(&base.join("out")),
+        );
+        let pkg = crate_dir.path().join("www").join("pkg");
+        assert!(
+            published.is_ok()
+                && pkg
+                    .join(ipe_backend_rust::BROWSER_BUNDLE_MODULE_FILE)
+                    .is_file()
+                && pkg
+                    .join(ipe_backend_rust::BROWSER_BUNDLE_GLUE_FILE)
+                    .is_file(),
+            "the bundle carries the fixed name the boot script loads, got {published:?}"
+        );
+        assert!(
+            !pkg.join("my_app_0123abcd_bg.wasm").exists(),
+            "the bundle is never named after the crate's module"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -255,8 +255,10 @@ default = []
 
 [lib]
 # Browser WASM module. Same source layout as the binary targets; the crate
-# root stays `src/main.rs`.
-name = "ipe_app"
+# root stays `src/main.rs`. No `name`: cargo names the module after the
+# per-project package name, so no two crates sharing a build directory write
+# the same module file. The bundle's own name is fixed by `wasm-bindgen
+# --out-name`.
 crate-type = ["cdylib"]
 path = "src/main.rs"
 
@@ -2736,12 +2738,33 @@ fn insert_wasm_shared_files(
     files.insert(
         RelPath::new("www/boot.js")?,
         shell_boot_js(
-            &base.url_of(&shell_path("pkg/ipe_app.js")?),
-            &base.url_of(&shell_path("pkg/ipe_app_bg.wasm")?),
+            &base.url_of(&shell_path(&format!("pkg/{BROWSER_BUNDLE_GLUE_FILE}"))?),
+            &base.url_of(&shell_path(&format!("pkg/{BROWSER_BUNDLE_MODULE_FILE}"))?),
         ),
     );
     Ok(())
 }
+
+/// The name every browser bundle carries, whatever its crate's module name.
+macro_rules! browser_bundle_name {
+    () => {
+        "ipe_app"
+    };
+}
+
+/// The name `wasm-bindgen` gives every browser bundle (`--out-name`).
+///
+/// The cargo module a browser crate links is named after its per-project
+/// package name, so no two crates sharing a build directory write one file;
+/// the bundle built from it is renamed to this fixed name, which the boot
+/// script loads.
+pub const BROWSER_BUNDLE_NAME: &str = browser_bundle_name!();
+
+/// The JS glue file of a browser bundle, under its `pkg/`.
+pub const BROWSER_BUNDLE_GLUE_FILE: &str = concat!(browser_bundle_name!(), ".js");
+
+/// The wasm module file of a browser bundle, under its `pkg/`.
+pub const BROWSER_BUNDLE_MODULE_FILE: &str = concat!(browser_bundle_name!(), "_bg.wasm");
 
 /// The bundle path of one fixed shell file.
 ///
@@ -7621,6 +7644,54 @@ mod wasm_shell_tests {
              document.addEventListener(type, () => { globalThis.__ipeAutofocusSpent = true; }, true);\n}\n\
              init({ module_or_path: \"/pkg/ipe_app_bg.wasm\" });\n"
         );
+    }
+}
+
+#[cfg(test)]
+mod browser_module_name_tests {
+    use super::{
+        BROWSER_BUNDLE_NAME, CARGO_WASM_DEP_TOML, SafeTomlString, WASM_CARGO_TOML,
+        apply_cargo_name, substitute_dep_manifest_anchors,
+    };
+    use std::path::Path;
+
+    /// The file stem cargo gives a manifest's `cdylib` module: its `[lib] name`,
+    /// else its package name with `-` read as `_`.
+    fn module_stem(manifest: &str) -> Option<String> {
+        let value: toml::Table = toml::from_str(manifest).ok()?;
+        let lib = value.get("lib")?;
+        if let Some(name) = lib.get("name") {
+            return name.as_str().map(str::to_owned);
+        }
+        value
+            .get("package")?
+            .get("name")?
+            .as_str()
+            .map(|name| name.replace('-', "_"))
+    }
+
+    /// Two same-named projects sharing a build directory link two differently
+    /// named browser modules, neither the fixed bundle name, under both wasm
+    /// manifests: no build can read another crate's module.
+    #[test]
+    fn each_browser_crate_links_its_own_module_file() {
+        let one = crate::crate_identity("todo", Path::new("/home/a/todo"));
+        let two = crate::crate_identity("todo", Path::new("/home/b/todo"));
+        let dep = substitute_dep_manifest_anchors(CARGO_WASM_DEP_TOML, &[], "test");
+        assert!(dep.is_ok(), "{dep:?}");
+        let dep = dep.unwrap_or_default();
+        for template in [WASM_CARGO_TOML, dep.as_str()] {
+            let stem_of = |identity: &crate::CrateIdentity| {
+                module_stem(&apply_cargo_name(
+                    template,
+                    &SafeTomlString::escape(identity.as_str()),
+                ))
+            };
+            let (a, b) = (stem_of(&one), stem_of(&two));
+            assert!(a.is_some() && b.is_some(), "{a:?} {b:?}");
+            assert_ne!(a, b, "two crates must not share a module file");
+            assert_ne!(a.as_deref(), Some(BROWSER_BUNDLE_NAME), "{a:?}");
+        }
     }
 }
 

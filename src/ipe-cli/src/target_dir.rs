@@ -595,10 +595,10 @@ impl LinkableTargetDir {
 
     /// Hold this directory's lock until the returned guard drops.
     ///
-    /// A build that reads back an artifact whose name is the same for every
-    /// crate (the browser module `ipe_app.wasm`) holds it from before its cargo
-    /// spawn until the read: every such build of a directory other projects
-    /// share then waits its turn, so none replaces the artifact in between.
+    /// A build that reads back an artifact cargo wrote (the browser module)
+    /// holds it from before its cargo spawn until the read: every such build
+    /// of the directory then waits its turn, so none replaces the artifact in
+    /// between.
     ///
     /// # Errors
     /// The refusals of [`TargetLock`]; [`CliError::Io`] when the directory
@@ -2748,8 +2748,8 @@ mod tests {
         }
 
         /// A held build directory keeps every other build out until the hold
-        /// drops: a browser build reads its `ipe_app.wasm` back from a
-        /// directory no other build can write meanwhile.
+        /// drops: a browser build reads its module back from a directory no
+        /// other build can write meanwhile.
         #[test]
         fn a_held_build_directory_turns_every_other_build_away() {
             let base = temp("hold");
