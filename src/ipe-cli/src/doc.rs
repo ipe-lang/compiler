@@ -1194,15 +1194,24 @@ fn doc_miss(query: &DocQuery, bundle: &DocBundle, format: OutputFormat) -> CliEr
     )
 }
 
-/// The [`CliError::DocNotFound`] for `shown`, listing `ranked`, each entry as its
-/// [`rerun_term`].
+/// The [`CliError::DocNotFound`] for `shown`, listing `ranked`.
 ///
 /// Under a machine format it is written as the machine error envelope instead of the human frame.
 fn miss_error(shown: &str, ranked: &Ranked<'_>, format: OutputFormat) -> CliError {
+    report_miss(new_miss(shown, ranked), format)
+}
+
+/// The miss for `shown` listing `ranked`, each entry as its [`rerun_term`].
+fn new_miss(shown: &str, ranked: &Ranked<'_>) -> DocMiss {
     let modules = stdlib_module_names();
-    let err = CliError::DocNotFound {
-        miss: DocMiss::new(shown, ranked, |entry| rerun_term(entry, &modules)),
-    };
+    DocMiss::new(shown, ranked, |entry| rerun_term(entry, &modules))
+}
+
+/// The [`CliError::DocNotFound`] carrying `miss`.
+///
+/// Under a machine format it is written as the machine error envelope instead of the human frame.
+fn report_miss(miss: DocMiss, format: OutputFormat) -> CliError {
+    let err = CliError::DocNotFound { miss };
     match format {
         OutputFormat::Human => err,
         OutputFormat::Plain | OutputFormat::Json => {
@@ -1360,7 +1369,11 @@ fn shared_key_error(
         closeness,
         truncated: false,
     };
-    Ok(miss_error(key, &ranked, format))
+    let mut miss = new_miss(key, &ranked);
+    if !miss.hits.is_empty() {
+        miss.shape = crate::doc_search::MissShape::Shared;
+    }
+    Ok(report_miss(miss, format))
 }
 
 /// Render the one row a key named: a module member through its module's doc,

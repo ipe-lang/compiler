@@ -767,6 +767,52 @@ fn shared_suffix_is_ambiguous_not_first() -> io::Result<()> {
     Ok(())
 }
 
+/// A key two members share is reported as ambiguity, never as a name no entry
+/// has: the headline counts the owners and `--json` says `doc-ambiguous`.
+#[test]
+fn a_shared_key_is_ambiguous_not_missing() -> io::Result<()> {
+    let dir = fresh_dir("shared_key_kind")?;
+    let (ok, _stdout, stderr) = run_in(&dir, &["doc", "Parser.int"]);
+    assert!(!ok);
+    assert!(stderr.contains("`Parser.int` names 2 entries"), "{stderr}");
+    assert!(stderr.contains("Open one:"), "{stderr}");
+    assert!(!stderr.contains("no documentation entry"), "{stderr}");
+    let (ok, stdout, stderr) = run_in(&dir, &["doc", "Parser.int", "--json"]);
+    assert!(!ok);
+    assert!(stdout.is_empty(), "{stdout}");
+    let parsed: serde_json::Value = serde_json::from_str(stderr.trim())
+        .map_err(|e| io::Error::other(format!("{e}: {stderr}")))?;
+    let kind = parsed
+        .get("payload")
+        .and_then(|payload| payload.get("kind"))
+        .and_then(serde_json::Value::as_str);
+    assert_eq!(kind, Some("doc-ambiguous"), "{stderr}");
+    Ok(())
+}
+
+/// Every owner of a shared key is listed: the ten-entry cap is for a miss's
+/// closest matches, so `truncated` stays false.
+#[test]
+fn a_shared_key_lists_every_owner_uncapped() -> io::Result<()> {
+    let dir = fresh_dir("shared_key_uncapped")?;
+    let (ok, _stdout, stderr) = run_in(&dir, &["doc", "map", "--json"]);
+    assert!(!ok);
+    let parsed: serde_json::Value = serde_json::from_str(stderr.trim())
+        .map_err(|e| io::Error::other(format!("{e}: {stderr}")))?;
+    let payload = parsed.get("payload");
+    let count = payload
+        .and_then(|p| p.get("results"))
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, Vec::len);
+    assert!(count > ipe::doc_search::RESULT_LIMIT, "{count}: {stderr}");
+    assert_eq!(
+        payload.and_then(|p| p.get("truncated")),
+        Some(&serde_json::Value::Bool(false)),
+        "{stderr}"
+    );
+    Ok(())
+}
+
 /// A query no entry matches lists nothing, under every format.
 #[test]
 fn nothing_matched_lists_nothing() -> io::Result<()> {

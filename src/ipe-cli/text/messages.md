@@ -727,6 +727,14 @@ no module is named `{query}`
 
 no documentation entry is named `{query}`; lint rules are described by `ipe lint --help` and `ipe doc guide:lint`
 
+## cli-doc-shared-key
+
+`{query}` names {count} entries
+
+## cli-doc-shared-header
+
+Open one:
+
 ## cli-doc-suggestions-header
 
 Closest matches:

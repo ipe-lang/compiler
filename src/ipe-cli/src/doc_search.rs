@@ -139,7 +139,8 @@ impl Closeness {
     }
 }
 
-/// What a miss's query is spelled as, decided once by [`MissShape::of`].
+/// Why a query opened no entry: its spelling, decided once by
+/// [`MissShape::of`], or a key more than one entry owns.
 ///
 /// A miss carries exactly one shape, so every renderer of a miss headline
 /// reads the same classification rather than re-deriving its own.
@@ -154,6 +155,9 @@ pub enum MissShape {
     LintRule,
     /// Any other spelling: a member, a code, a word, a phrase.
     Entry,
+    /// A key two or more entries share: nothing is missing, and the listed
+    /// entries are exactly the owners. Never read from the spelling.
+    Shared,
 }
 
 impl MissShape {

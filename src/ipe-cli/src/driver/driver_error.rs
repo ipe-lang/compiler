@@ -956,7 +956,12 @@ impl CliError {
             Self::TestRunnerStale { .. } => "test-runner-stale",
             Self::TestRunKeyUnavailable { .. } => "test-run-key-unavailable",
             Self::UnknownCode { .. } => "unknown-code",
-            Self::DocNotFound { .. } => "doc-not-found",
+            Self::DocNotFound { miss } => match miss.shape {
+                crate::doc_search::MissShape::Shared => "doc-ambiguous",
+                crate::doc_search::MissShape::Module
+                | crate::doc_search::MissShape::LintRule
+                | crate::doc_search::MissShape::Entry => "doc-not-found",
+            },
             Self::StaticRefusal(_) => "static-refusal",
             Self::CapabilityMismatch { .. } => "capability-mismatch",
             Self::Resolve(_) => "resolve",

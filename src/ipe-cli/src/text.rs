@@ -964,6 +964,10 @@ messages! {
     /// `ipe doc lint/<rule>` named a shipped lint rule, which no entry kind
     /// describes.
     cli_doc_lint_rule(query) = "cli-doc-lint-rule";
+    /// `ipe doc <query>` named a key `count` entries share.
+    cli_doc_shared_key(query, count) = "cli-doc-shared-key";
+    /// The header over the owners of a shared key.
+    cli_doc_shared_header = "cli-doc-shared-header";
     /// The header over a doc-not-found suggestion list.
     cli_doc_suggestions_header = "cli-doc-suggestions-header";
     /// One numbered documentation entry of a doc-not-found list.
@@ -2339,6 +2343,7 @@ pub fn doc_miss_headline(miss: &crate::doc_search::DocMiss) -> Message {
         crate::doc_search::MissShape::Module => cli_doc_no_module(&miss.query),
         crate::doc_search::MissShape::LintRule => cli_doc_lint_rule(&miss.query),
         crate::doc_search::MissShape::Entry => cli_doc_not_found(&miss.query),
+        crate::doc_search::MissShape::Shared => cli_doc_shared_key(&miss.query, &miss.hits.len()),
     }
 }
 
