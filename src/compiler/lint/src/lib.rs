@@ -43,7 +43,7 @@ pub use config_file::{
 pub use directive::DirectiveError;
 pub use finding::{Finding, Fix, Severity};
 pub use registry::{Fixability, RULES, RuleInfo, is_known, lookup};
-pub use render::{LineRole, render_finding, render_finding_lines};
+pub use render::{render_finding, render_finding_lines};
 pub use resolved::{Resolution, Resolved, ResolvedNames};
 pub use rules::prim_param;
 pub use rules::unused_imports::RULE as UNUSED_IMPORTS;

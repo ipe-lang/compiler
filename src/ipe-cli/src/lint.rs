@@ -26,6 +26,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use ipe_db::Db as _;
+use ipe_diagnostics::FrameRole;
 use ipe_lint::{LINT_CONFIG_FILE as LINT_IPE, LintConfig, Resolution, ResolvedNames, SourceModule};
 
 use crate::api_surface::ModulePath;
@@ -499,7 +500,7 @@ fn report_findings(
                 for (role, line) in ipe_lint::render_finding_lines(finding, file, source, severity)
                 {
                     match role {
-                        ipe_lint::LineRole::Blank => out.blank(),
+                        FrameRole::Blank => out.blank(),
                         other => out.line(finding_tone(other), &line),
                     };
                 }
@@ -529,13 +530,11 @@ fn report_findings(
 ///
 /// The title rule is the finding itself (a user-side issue), the message and
 /// snippet are prose, and the teaching help is auxiliary.
-const fn finding_tone(role: ipe_lint::LineRole) -> Tone {
+const fn finding_tone(role: FrameRole) -> Tone {
     match role {
-        ipe_lint::LineRole::Title => Tone::UserError,
-        ipe_lint::LineRole::Message | ipe_lint::LineRole::Snippet | ipe_lint::LineRole::Blank => {
-            Tone::Text
-        }
-        ipe_lint::LineRole::Help => Tone::Aux,
+        FrameRole::Title => Tone::UserError,
+        FrameRole::Prose | FrameRole::Snippet | FrameRole::Footer | FrameRole::Blank => Tone::Text,
+        FrameRole::Help => Tone::Aux,
     }
 }
 
