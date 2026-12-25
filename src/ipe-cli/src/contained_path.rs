@@ -29,6 +29,16 @@ pub enum PathEscape {
     /// `root`, its resolved form is not a descendant of the canonicalised root.
     /// Covers exotic escapes via symlinks pointing outside the project tree.
     NotUnderRoot,
+    /// The project root itself does not resolve, so nothing can be proven
+    /// to lie inside it.
+    RootUnresolvable(std::io::ErrorKind),
+    /// An entry on the path is there but does not resolve (the lookup is
+    /// denied, a link loop, a file used as a directory), so containment cannot
+    /// be proven.
+    Unresolvable(std::io::ErrorKind),
+    /// A link on the path points at nothing, so where it leads cannot be
+    /// checked.
+    DanglingLink,
 }
 
 impl std::fmt::Display for PathEscape {
@@ -44,7 +54,38 @@ impl std::fmt::Display for PathEscape {
                 "the path resolves outside the project directory \
                  (possibly via a symlink that points above the project root)",
             ),
+            Self::RootUnresolvable(kind) => {
+                write!(f, "the project directory could not be resolved: {kind}")
+            }
+            Self::Unresolvable(kind) => write!(
+                f,
+                "the path could not be resolved, so it cannot be proven to lie inside \
+                 the project directory: {kind}"
+            ),
+            Self::DanglingLink => f.write_str(
+                "a symlink on the path points at nothing, so it cannot be proven to lie \
+                 inside the project directory",
+            ),
         }
+    }
+}
+
+/// Whether the walk may step past `level`, whose resolution failed with `failed`.
+///
+/// Only a level where nothing exists is stepped past: its name is then appended
+/// to a resolved ancestor. A present entry that does not resolve is refused
+/// with its own cause, so it is never taken for a path still to be created.
+fn require_absent(level: &Path, failed: &std::io::Error) -> Result<(), PathEscape> {
+    use std::io::ErrorKind::NotFound;
+    if failed.kind() != NotFound {
+        return Err(PathEscape::Unresolvable(failed.kind()));
+    }
+    match std::fs::symlink_metadata(level) {
+        Err(error) if error.kind() == NotFound => Ok(()),
+        Err(error) => Err(PathEscape::Unresolvable(error.kind())),
+        Ok(meta) if meta.file_type().is_symlink() => Err(PathEscape::DanglingLink),
+        // It appeared between the two lookups, so the first failure stands.
+        Ok(_) => Err(PathEscape::Unresolvable(failed.kind())),
     }
 }
 
@@ -74,6 +115,10 @@ impl ContainedRelPath {
     ///   canonicalised and containment-checked, then the still-nonexistent tail
     ///   is appended lexically — so a symlink ancestor cannot smuggle the tail
     ///   out of the root.
+    /// - [`PathEscape::RootUnresolvable`] if `root` does not canonicalise.
+    /// - [`PathEscape::Unresolvable`] if an entry on the path exists but does
+    ///   not resolve.
+    /// - [`PathEscape::DanglingLink`] if a link on the path points at nothing.
     pub fn parse(root: &Path, raw: &str) -> Result<Self, PathEscape> {
         let candidate = Path::new(raw);
 
@@ -92,48 +137,40 @@ impl ContainedRelPath {
 
         let joined = root.join(candidate);
 
-        // The root must itself canonicalise; a nonexistent root cannot contain
+        // The root must itself canonicalise; an unresolved root cannot contain
         // anything, so refuse rather than compare against an unresolved base.
-        let canon_root = std::fs::canonicalize(root).map_err(|_| PathEscape::NotUnderRoot)?;
+        let canon_root = std::fs::canonicalize(root)
+            .map_err(|error| PathEscape::RootUnresolvable(error.kind()))?;
 
-        // Prefer canonicalising the full join: it resolves every symlink on the
-        // whole path and is the exact resolved location.
-        if let Ok(canon_joined) = std::fs::canonicalize(&joined) {
-            if !canon_joined.starts_with(&canon_root) {
-                return Err(PathEscape::NotUnderRoot);
-            }
-            return Ok(Self(canon_joined));
-        }
-
-        // The full join does not exist yet (a path to be created). Canonicalise
-        // the deepest ancestor that DOES exist and require it to lie under the
-        // root — this resolves any symlink in the ancestor chain, so a symlink
-        // pointing outside the root is caught here rather than followed. The
-        // remaining nonexistent tail carries no `..` or absolute prefix (the
-        // component scan rejected those), so appending it lexically stays inside
-        // the resolved ancestor.
+        // Canonicalise the whole join, or else the deepest ancestor that exists:
+        // this resolves every symlink there is, so one pointing outside the root
+        // is caught here rather than followed. The names walked past hold no
+        // `..` or absolute prefix (the component scan rejected those) and name
+        // nothing yet, so appending them stays inside the resolved ancestor.
         let mut ancestor = joined.as_path();
-        let mut tail = PathBuf::new();
-        let canon_existing = loop {
-            if let Ok(canon) = std::fs::canonicalize(ancestor) {
-                break canon;
+        let mut absent = Vec::new();
+        let mut resolved = loop {
+            match std::fs::canonicalize(ancestor) {
+                Ok(canon) => break canon,
+                Err(failed) => require_absent(ancestor, &failed)?,
             }
             match (ancestor.file_name(), ancestor.parent()) {
                 (Some(name), Some(parent)) => {
-                    tail = Path::new(name).join(&tail);
+                    absent.push(name);
                     ancestor = parent;
                 }
-                // Walked past every existing ancestor without one canonicalising:
-                // there is no existing base to contain the path. Fail closed.
-                _ => return Err(PathEscape::NotUnderRoot),
+                // Walked past every ancestor without one resolving: there is no
+                // base to contain the path. Fail closed.
+                _ => return Err(PathEscape::Unresolvable(std::io::ErrorKind::NotFound)),
             }
         };
 
-        if !canon_existing.starts_with(&canon_root) {
+        if !resolved.starts_with(&canon_root) {
             return Err(PathEscape::NotUnderRoot);
         }
 
-        Ok(Self(canon_existing.join(tail)))
+        resolved.extend(absent.iter().rev());
+        Ok(Self(resolved))
     }
 
     /// The resolved absolute path, guaranteed to lie under the root it was
@@ -345,6 +382,61 @@ mod tests {
             crp.resolved(),
             canon_src.join("Generated"),
             "the resolved path is the canonical existing ancestor plus the new tail"
+        );
+    }
+
+    /// A root that does not resolve is named as such, never as an escape.
+    #[test]
+    fn an_unresolvable_root_is_not_reported_as_an_escape() {
+        let root = fresh_root("root_gone");
+        let result = ContainedRelPath::parse(&root.join("gone"), "src");
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            result,
+            Err(PathEscape::RootUnresolvable(std::io::ErrorKind::NotFound))
+        );
+    }
+
+    /// A dangling link is not a path still to be created: where it leads cannot
+    /// be checked, so it is refused.
+    #[cfg(unix)]
+    #[test]
+    fn rejects_a_dangling_link_as_a_path_to_create() {
+        let root = fresh_root("dangling");
+        std::os::unix::fs::symlink("../ipe_crp_nowhere", root.join("late"))
+            .expect("create dangling link");
+        let leaf = ContainedRelPath::parse(&root, "late");
+        let below = ContainedRelPath::parse(&root, "late/new");
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(leaf, Err(PathEscape::DanglingLink));
+        assert_eq!(below, Err(PathEscape::DanglingLink));
+    }
+
+    /// A link loop is refused with its own cause.
+    #[cfg(unix)]
+    #[test]
+    fn rejects_a_link_loop_as_unresolvable() {
+        let root = fresh_root("link_loop");
+        std::os::unix::fs::symlink("loop", root.join("loop")).expect("create link loop");
+        let result = ContainedRelPath::parse(&root, "loop/x");
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            matches!(result, Err(PathEscape::Unresolvable(_))),
+            "got {result:?}"
+        );
+    }
+
+    /// A file used as a directory is refused with its own cause.
+    #[cfg(unix)]
+    #[test]
+    fn rejects_a_path_through_a_file_as_unresolvable() {
+        let root = fresh_root("through_file");
+        std::fs::write(root.join("src/X.ipe"), "").expect("write X.ipe");
+        let result = ContainedRelPath::parse(&root, "src/X.ipe/y");
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            result,
+            Err(PathEscape::Unresolvable(std::io::ErrorKind::NotADirectory))
         );
     }
 

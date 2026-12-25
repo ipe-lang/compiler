@@ -2069,7 +2069,7 @@ fn admit_widget_file(
     manifest: &mut WidgetManifest,
 ) -> Result<(), WidgetFileRefusal> {
     let contained = contained_path::ContainedRelPath::parse(widget_root, cleaned_path)
-        .map_err(|escape| WidgetFileRefusal::Escapes(widget_path_escape(&escape)))?;
+        .map_err(|escape| widget_containment_refusal(&escape))?;
     let content = crate::io_bounded::read_beneath(
         widget_root,
         contained.resolved(),
@@ -2079,12 +2079,23 @@ fn admit_widget_file(
     manifest.insert(cleaned_path, content)
 }
 
-/// The diagnostic's mirror of a containment escape.
-const fn widget_path_escape(escape: &contained_path::PathEscape) -> WidgetPathEscape {
+/// The diagnostic's mirror of a containment refusal, keeping its cause.
+const fn widget_containment_refusal(escape: &contained_path::PathEscape) -> WidgetFileRefusal {
+    use contained_path::PathEscape;
     match escape {
-        contained_path::PathEscape::ParentTraversal => WidgetPathEscape::ParentTraversal,
-        contained_path::PathEscape::Absolute => WidgetPathEscape::Absolute,
-        contained_path::PathEscape::NotUnderRoot => WidgetPathEscape::OutsideRoot,
+        PathEscape::ParentTraversal => {
+            WidgetFileRefusal::Escapes(WidgetPathEscape::ParentTraversal)
+        }
+        PathEscape::Absolute => WidgetFileRefusal::Escapes(WidgetPathEscape::Absolute),
+        PathEscape::NotUnderRoot => WidgetFileRefusal::Escapes(WidgetPathEscape::OutsideRoot),
+        PathEscape::DanglingLink => WidgetFileRefusal::Unreadable(WidgetUnreadable::Link),
+        PathEscape::RootUnresolvable(kind) | PathEscape::Unresolvable(kind) => {
+            if matches!(kind, std::io::ErrorKind::PermissionDenied) {
+                WidgetFileRefusal::Unreadable(WidgetUnreadable::Denied)
+            } else {
+                WidgetFileRefusal::Unreadable(WidgetUnreadable::Io(*kind))
+            }
+        }
     }
 }
 
