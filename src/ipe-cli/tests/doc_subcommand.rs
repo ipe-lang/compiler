@@ -182,6 +182,12 @@ fn generate_writes_a_self_contained_html_site_with_anchors_and_xrefs() -> io::Re
         !page.contains(">Float</a>"),
         "a built-in type is plain text, never a dangling link:\n{page}"
     );
+    // The site's one search index lists the project's own entries.
+    let search = fs::read_to_string(html_dir.join("search-index.json"))?;
+    assert!(
+        search.contains("\"href\":\"Shapes.html#area\""),
+        "the project value is searchable:\n{search}"
+    );
     Ok(())
 }
 
@@ -699,6 +705,22 @@ fn documented_member_shows_signature_first() -> io::Result<()> {
     };
     assert_eq!(field("signature"), Some("String -> Maybe Int"), "{stdout}");
     assert_eq!(field("key"), Some("Ipe.String.toInt"), "{stdout}");
+    // The `-->` claims are data, not Markdown inside the contract.
+    let contract = field("contract").unwrap_or_default();
+    assert!(!contract.is_empty(), "{stdout}");
+    assert!(!contract.contains("-->"), "{stdout}");
+    assert!(!contract.contains("```"), "{stdout}");
+    let first = value
+        .get("payload")
+        .and_then(|payload| payload.get("examples"))
+        .and_then(|e| e.get(0));
+    let example = |name: &str| {
+        first
+            .and_then(|e| e.get(name))
+            .and_then(serde_json::Value::as_str)
+    };
+    assert_eq!(example("input"), Some("toInt \"42\""), "{stdout}");
+    assert_eq!(example("expected"), Some("Just 42"), "{stdout}");
     Ok(())
 }
 
@@ -756,6 +778,64 @@ fn shared_suffix_is_ambiguous_not_first() -> io::Result<()> {
     let (ok, stdout, stderr) = run_in(&dir, &["doc", "Url.Parser.int", "--plain"]);
     assert!(ok, "a longer suffix names one member:\n{stderr}");
     assert!(stdout.starts_with("Ipe.Url.Parser.int : "), "{stdout}");
+    Ok(())
+}
+
+/// A member asked for under the wrong module is offered from the module that
+/// has it.
+#[test]
+fn a_wrong_qualifier_offers_the_member_elsewhere() -> io::Result<()> {
+    let dir = fresh_dir("wrong_qualifier")?;
+    let (ok, stdout, stderr) = run_in(&dir, &["doc", "Env.args"]);
+    assert!(!ok);
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("ipe doc Ipe.System.args"), "{stderr}");
+    Ok(())
+}
+
+/// A key two members share is reported as ambiguity, never as a name no entry
+/// has: the headline counts the owners and `--json` says `doc-ambiguous`.
+#[test]
+fn a_shared_key_is_ambiguous_not_missing() -> io::Result<()> {
+    let dir = fresh_dir("shared_key_kind")?;
+    let (ok, _stdout, stderr) = run_in(&dir, &["doc", "Parser.int"]);
+    assert!(!ok);
+    assert!(stderr.contains("`Parser.int` names 2 entries"), "{stderr}");
+    assert!(stderr.contains("Open one:"), "{stderr}");
+    assert!(!stderr.contains("no documentation entry"), "{stderr}");
+    let (ok, stdout, stderr) = run_in(&dir, &["doc", "Parser.int", "--json"]);
+    assert!(!ok);
+    assert!(stdout.is_empty(), "{stdout}");
+    let parsed: serde_json::Value = serde_json::from_str(stderr.trim())
+        .map_err(|e| io::Error::other(format!("{e}: {stderr}")))?;
+    let kind = parsed
+        .get("payload")
+        .and_then(|payload| payload.get("kind"))
+        .and_then(serde_json::Value::as_str);
+    assert_eq!(kind, Some("doc-ambiguous"), "{stderr}");
+    Ok(())
+}
+
+/// Every owner of a shared key is listed: the ten-entry cap is for a miss's
+/// closest matches, so `truncated` stays false.
+#[test]
+fn a_shared_key_lists_every_owner_uncapped() -> io::Result<()> {
+    let dir = fresh_dir("shared_key_uncapped")?;
+    let (ok, _stdout, stderr) = run_in(&dir, &["doc", "map", "--json"]);
+    assert!(!ok);
+    let parsed: serde_json::Value = serde_json::from_str(stderr.trim())
+        .map_err(|e| io::Error::other(format!("{e}: {stderr}")))?;
+    let payload = parsed.get("payload");
+    let count = payload
+        .and_then(|p| p.get("results"))
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, Vec::len);
+    assert!(count > ipe::doc_search::RESULT_LIMIT, "{count}: {stderr}");
+    assert_eq!(
+        payload.and_then(|p| p.get("truncated")),
+        Some(&serde_json::Value::Bool(false)),
+        "{stderr}"
+    );
     Ok(())
 }
 
@@ -1818,5 +1898,99 @@ fn a_directive_and_a_doc_share_the_leading_block() -> io::Result<()> {
         ok,
         "both docs stay attached past the directive:\n{stdout}\n{stderr}"
     );
+    Ok(())
+}
+
+/// A `symbol:` page leads with the member page's signature line, and its
+/// `--json` carries the same `signature` field.
+#[test]
+fn a_symbol_page_leads_with_its_signature() -> io::Result<()> {
+    let dir = fresh_dir("symbol_signature")?;
+    for key in ["Ipe.List.map", "Ipe.String.toInt"] {
+        let term = format!("symbol:{key}");
+        let (ok, member, stderr) = run_in(&dir, &["doc", key, "--plain"]);
+        assert!(ok, "`{key}`:\n{stderr}");
+        let heading = member.lines().next().unwrap_or_default();
+        assert!(heading.starts_with(&format!("{key} : ")), "{member}");
+        let (ok, symbol, stderr) = run_in(&dir, &["doc", &term, "--plain"]);
+        assert!(ok, "`{term}`:\n{stderr}");
+        assert_eq!(symbol.lines().next(), Some(heading), "{symbol}");
+
+        let (ok, json, stderr) = run_in(&dir, &["doc", &term, "--json"]);
+        assert!(ok, "`{term}`:\n{stderr}");
+        let value: serde_json::Value = serde_json::from_str(json.trim())
+            .map_err(|e| io::Error::other(format!("{e}: {json}")))?;
+        let signature = value
+            .get("payload")
+            .and_then(|payload| payload.get("signature"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        assert_eq!(heading, format!("{key} : {signature}"), "{json}");
+    }
+    Ok(())
+}
+
+/// A member's written annotation is the one signature its own page, its
+/// module's page and `--json` show, documented or not.
+#[test]
+fn a_written_signature_is_the_one_every_page_shows() -> io::Result<()> {
+    let dir = package_dir("written_signature")?;
+    fs::write(
+        dir.join("src").join("Gadget.ipe"),
+        "module Gadget exposing (kept, dropped)\n\n\
+         -- | Keep the first.\n\
+         kept : first -> second -> first\n\
+         kept x _ =\n    x\n\n\
+         dropped : left -> right -> right\n\
+         dropped _ y =\n    y\n",
+    )?;
+    let (ok, page, stderr) = run_in(&dir, &["doc", "Gadget", "--plain"]);
+    assert!(ok, "{stderr}");
+    for (name, signature) in [
+        ("kept", "first -> second -> first"),
+        ("dropped", "left -> right -> right"),
+    ] {
+        let line = format!("{name} : {signature}");
+        assert!(page.lines().any(|l| l == line), "{line:?} in:\n{page}");
+
+        let key = format!("Gadget.{name}");
+        let (ok, member, stderr) = run_in(&dir, &["doc", &key, "--plain"]);
+        assert!(ok, "`{key}`:\n{stderr}");
+        assert_eq!(
+            member.lines().next(),
+            Some(format!("{key} : {signature}").as_str()),
+            "{member}"
+        );
+
+        let (ok, json, stderr) = run_in(&dir, &["doc", &key, "--json"]);
+        assert!(ok, "`{key}`:\n{stderr}");
+        let value: serde_json::Value = serde_json::from_str(json.trim())
+            .map_err(|e| io::Error::other(format!("{e}: {json}")))?;
+        assert_eq!(
+            value
+                .get("payload")
+                .and_then(|payload| payload.get("signature"))
+                .and_then(serde_json::Value::as_str),
+            Some(signature),
+            "{json}"
+        );
+    }
+    Ok(())
+}
+
+/// A serve-only flag after a bare `ipe doc` is refused by the flag as typed,
+/// never by the default action's internal name.
+#[test]
+fn bare_port_error_names_typed_flag() -> io::Result<()> {
+    let dir = fresh_dir("bare_port")?;
+    let (ok, stdout, stderr) = run_in(&dir, &["doc", "--port", "8000"]);
+    assert!(!ok, "`ipe doc --port` must exit non-zero");
+    assert!(stdout.is_empty(), "{stdout}");
+    let refusal = stderr
+        .lines()
+        .find(|line| line.contains("ipe doc --port:"))
+        .unwrap_or_default();
+    assert!(!refusal.is_empty(), "{stderr}");
+    assert!(!refusal.contains("generate"), "{stderr}");
     Ok(())
 }

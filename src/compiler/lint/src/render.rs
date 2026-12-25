@@ -1,30 +1,16 @@
-//! Human rendering of lint findings — a caret snippet that teaches like the
-//! compiler's own diagnostics, without depending on the compiler's diagnostic
-//! registry (a lint finding is not a compiler `Diagnostic`; it has no error
-//! code and never blocks a build).
+//! Human rendering of lint findings through the compiler's own report frame
+//! ([`ipe_diagnostics::Frame`]).
 //!
-//! Each finding renders as a title rule naming the rule and file, a one-line
-//! message, the offending source line with a caret underline, and the teaching
-//! help lines. Colour is omitted so output is byte-stable for goldens and CI;
-//! each line carries its [`LineRole`] so a terminal front-end can paint it.
+//! A finding renders as the title rule naming the rule and file, its message,
+//! the offending source with a caret underline, and the teaching help lines.
+//! A lint finding is not a compiler `Diagnostic`: it has no error code, so the
+//! frame carries no `ipe doc` footer. Colour is omitted so output is byte-stable
+//! for goldens and CI; each line carries its [`FrameRole`] so a terminal
+//! front-end can paint it.
+
+use ipe_diagnostics::{Frame, FrameRole, Span, frame_lines};
 
 use crate::finding::{Finding, Severity};
-
-/// The part of a rendered finding a line belongs to — what a front-end keys its
-/// colour on, so no caller re-parses the rendered text to find the title.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum LineRole {
-    /// The `-- <SEVERITY> lint/<rule> ----- file` title rule.
-    Title,
-    /// The finding's message.
-    Message,
-    /// A location, source, or caret line of the snippet.
-    Snippet,
-    /// A teaching `= ` help line.
-    Help,
-    /// An empty separator line.
-    Blank,
-}
 
 /// Render one finding against its module's `source`, showing `file` on the title line.
 ///
@@ -39,200 +25,52 @@ pub fn render_finding(finding: &Finding, file: &str, source: &str, severity: Sev
     out
 }
 
-/// Render one finding as role-tagged lines (no trailing newlines): the title
-/// rule, the message, the caret snippet, then the teaching help lines.
+/// Render one finding as role-tagged lines (no trailing newlines).
 #[must_use]
 pub fn render_finding_lines(
     finding: &Finding,
     file: &str,
     source: &str,
     severity: Severity,
-) -> Vec<(LineRole, String)> {
-    let start_loc = locate(source, finding.span.lo);
-    // The last byte the span actually covers (spans are half-open); a
-    // zero-width span anchors its end line to the start line.
-    let end_anchor = if finding.span.hi > finding.span.lo {
-        finding.span.hi - 1
-    } else {
-        finding.span.lo
-    };
-    let end_loc = locate(source, end_anchor);
-    // Every row's `│` gutter aligns on the widest line number the span
-    // touches, so a single-digit start line next to a double-digit end line
-    // still lines up.
-    let pad_width = end_loc.line.to_string().len();
-    let pad = " ".repeat(pad_width);
-
-    let mut lines = Vec::with_capacity(finding.help.len().saturating_add(8));
-
-    let title = format!("{} lint/{}", severity.word().to_uppercase(), finding.rule);
-    lines.push((LineRole::Title, title_rule(&title, file)));
-    lines.push((LineRole::Blank, String::new()));
-    lines.push((LineRole::Message, finding.message.clone()));
-    lines.push((LineRole::Blank, String::new()));
-
-    lines.push((
-        LineRole::Snippet,
-        format!("{pad} ┌─ {file}:{}:{}", start_loc.line, start_loc.col),
-    ));
-    lines.push((LineRole::Snippet, format!("{pad} │")));
-
-    // One source line + one caret row per line the span covers; a covered line
-    // with nothing to underline (a blank line inside the span) shows no caret
-    // row. `cursor` strictly increases each pass (past the current line's
-    // end), so the loop is bounded by `source`'s own length.
-    let multi_line = end_loc.line > start_loc.line;
-    let mut cursor = finding.span.lo;
-    loop {
-        let loc = locate(source, cursor);
-        let line_text = source
-            .get(loc.line_start..loc.content_end)
-            .unwrap_or("")
-            .replace('\t', "    ");
-        let line_no = loc.line.to_string();
-        let line_no_pad = " ".repeat(pad_width.saturating_sub(line_no.len()));
-        let seg_lo = finding
-            .span
-            .lo
-            .max(u32::try_from(loc.line_start).unwrap_or(u32::MAX));
-        let seg_hi = finding
-            .span
-            .hi
-            .min(u32::try_from(loc.content_end).unwrap_or(u32::MAX));
-        // A continuation line's own leading indentation is not part of the
-        // underlined text — only a line the span itself starts on keeps it.
-        let seg_lo = if loc.line == start_loc.line {
-            seg_lo
-        } else {
-            u32::try_from(skip_leading_blanks(
-                source,
-                seg_lo as usize,
-                seg_hi as usize,
-            ))
-            .unwrap_or(seg_hi)
-        };
-        let indent = caret_indent(source, loc.line_start, seg_lo);
-        let width = caret_width(source, seg_lo, seg_hi);
-        let source_row = if line_text.is_empty() {
-            format!("{line_no_pad}{line_no} │")
-        } else {
-            format!("{line_no_pad}{line_no} │ {line_text}")
-        };
-        lines.push((LineRole::Snippet, source_row));
-        if width > 0 || !multi_line {
-            lines.push((
-                LineRole::Snippet,
-                format!("{pad} │ {}{}", " ".repeat(indent), "^".repeat(width.max(1))),
-            ));
-        }
-
-        if loc.line >= end_loc.line {
-            break;
-        }
-        let next = loc.line_end.saturating_add(1);
-        if next > source.len() {
-            break;
-        }
-        cursor = u32::try_from(next).unwrap_or(u32::MAX);
-    }
-
-    for help in &finding.help {
-        lines.push((LineRole::Help, format!("{pad} = {help}")));
-    }
-    lines
+) -> Vec<(FrameRole, String)> {
+    let title = format!("lint/{}", finding.rule);
+    frame_lines(&Frame {
+        title: &title,
+        severity: match severity {
+            Severity::Deny => ipe_diagnostics::Severity::Error,
+            Severity::Allow | Severity::Warn => ipe_diagnostics::Severity::Warning,
+        },
+        file,
+        source,
+        prose: &finding.message,
+        primary: without_trailing_breaks(source, finding.span),
+        primary_label: "",
+        secondaries: &[],
+        help: &finding.help,
+        doc_key: None,
+    })
 }
 
-/// A resolved 1-based line/column plus the byte bounds of the containing line.
-struct Loc {
-    line: usize,
-    col: usize,
-    line_start: usize,
-    /// The byte of the line's `\n` terminator (or the end of `source`).
-    line_end: usize,
-    /// Where the line's visible text ends: `line_end` less a CRLF's `\r`.
-    content_end: usize,
-}
-
-/// Locate a byte offset within `source`, clamping out-of-range / mid-character
-/// offsets to the nearest boundary. Never panics.
-fn locate(source: &str, raw: u32) -> Loc {
-    let byte = floor_boundary(source, raw as usize);
-    let before = source.get(..byte).unwrap_or("");
-    let line = before.bytes().filter(|&b| b == b'\n').count() + 1;
-    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
-    let col = source.get(line_start..byte).unwrap_or("").chars().count() + 1;
-    let rest = source.get(line_start..).unwrap_or("");
-    let line_len = rest.find('\n').unwrap_or(rest.len());
-    let content_len = rest
-        .get(..line_len)
-        .and_then(|l| l.strip_suffix('\r'))
-        .map_or(line_len, str::len);
-    Loc {
-        line,
-        col,
-        line_start,
-        line_end: line_start + line_len,
-        content_end: line_start + content_len,
-    }
-}
-
-/// The number of characters (tabs counted as four) from a line's start to the
-/// span start — the caret's leading indent.
-fn caret_indent(source: &str, line_start: usize, span_lo: u32) -> usize {
-    let lo = floor_boundary(source, span_lo as usize);
+/// `span` without the line breaks it ends on, so the snippet stops at its last
+/// line of text.
+fn without_trailing_breaks(source: &str, span: Span) -> Span {
     source
-        .get(line_start..lo)
-        .unwrap_or("")
-        .chars()
-        .map(|c| if c == '\t' { 4 } else { 1 })
-        .sum()
-}
-
-/// The caret width in characters between two byte offsets, at least the width of
-/// the underlined text.
-fn caret_width(source: &str, lo: u32, hi: u32) -> usize {
-    let lo = floor_boundary(source, lo as usize);
-    let hi = floor_boundary(source, hi as usize);
-    source.get(lo..hi).unwrap_or("").chars().count()
-}
-
-/// The byte offset of the first non-blank (space/tab) character in
-/// `source[lo..hi]`, or `hi` if the segment is entirely blank.
-fn skip_leading_blanks(source: &str, lo: usize, hi: usize) -> usize {
-    source
-        .get(lo..hi)
-        .unwrap_or("")
-        .char_indices()
-        .find(|&(_, c)| c != ' ' && c != '\t')
-        .map_or(hi, |(i, _)| lo + i)
-}
-
-/// The largest char boundary `<= b` (and `<= source.len()`).
-fn floor_boundary(source: &str, b: usize) -> usize {
-    let mut b = b.min(source.len());
-    while b > 0 && !source.is_char_boundary(b) {
-        b -= 1;
-    }
-    b
-}
-
-/// The width the title rule pads to.
-const RULE_WIDTH: usize = 60;
-
-/// A `-- <title> ----- <file>` rule padded to [`RULE_WIDTH`].
-fn title_rule(title: &str, file: &str) -> String {
-    let lead = format!("-- {title} ");
-    let trail = format!(" {file}");
-    let used = lead.chars().count() + trail.chars().count();
-    let dashes = RULE_WIDTH.saturating_sub(used).max(3);
-    format!("{lead}{}{trail}", "-".repeat(dashes))
+        .get(span.lo as usize..span.hi as usize)
+        .map_or(span, |covered| {
+            let kept = covered.trim_end_matches(['\r', '\n']).len();
+            Span::new(
+                span.lo,
+                span.lo
+                    .saturating_add(u32::try_from(kept).unwrap_or(u32::MAX)),
+            )
+        })
 }
 
 #[cfg(test)]
 mod tests {
-    use ipe_diagnostics::Span;
+    use ipe_diagnostics::{Diagnostic, FrameRole, Span, TyDoc, TypeError, render};
 
-    use super::{LineRole, render_finding_lines};
+    use super::{render_finding, render_finding_lines};
     use crate::finding::{Finding, Severity};
 
     /// A finding for `rule` over `lo..hi`, with one help line.
@@ -250,34 +88,36 @@ mod tests {
         }
     }
 
-    /// The snippet rows (location line through the last caret row).
+    /// The snippet rows (location line through the closing bar).
     fn snippet(finding: &Finding, source: &str) -> Vec<String> {
         render_finding_lines(finding, "Main.ipe", source, Severity::Warn)
             .into_iter()
-            .filter(|(role, _)| *role == LineRole::Snippet)
+            .filter(|(role, _)| *role == FrameRole::Snippet)
             .map(|(_, line)| line)
             .collect()
     }
 
     /// A span crossing from line 9 to line 11 aligns every gutter on the
-    /// two-digit width, shows the blank middle line without a caret row, and
-    /// never renders a CRLF's `\r` as part of the line or its underline.
+    /// two-digit width and never renders a CRLF's `\r` as part of a line or its
+    /// underline.
     #[test]
-    fn multi_line_span_aligns_gutter_skips_blank_line_and_strips_crlf() {
+    fn multi_line_span_aligns_gutter_and_strips_crlf() {
         let decl = "import Foo exposing\r\n\r\n    (bar)";
         let source = format!("{}{decl}\r\nmain = 1\r\n", "a = 1\r\n".repeat(8));
         let lo = source.find("import").unwrap_or(0);
-        let rows = snippet(&finding(lo, lo + decl.len()), &source);
+        let rows = snippet(&finding(lo, lo + decl.len() + 2), &source);
         assert_eq!(
             rows,
             [
-                "   ┌─ Main.ipe:9:1",
-                "   │",
-                " 9 │ import Foo exposing",
-                "   │ ^^^^^^^^^^^^^^^^^^^",
-                "10 │",
-                "11 │     (bar)",
-                "   │     ^^^^^",
+                "  --> Main.ipe:9:1",
+                "   |",
+                " 9 | import Foo exposing",
+                "   | ^^^^^^^^^^^^^^^^^^^",
+                "10 | ",
+                "   | ^",
+                "11 |     (bar)",
+                "   | ^^^^^^^^^",
+                "   |",
             ]
         );
     }
@@ -291,11 +131,76 @@ mod tests {
         assert_eq!(
             rows,
             [
-                "  ┌─ Main.ipe:1:1",
-                "  │",
-                "1 │ import Foo",
-                "  │ ^^^^^^^^^^"
+                " --> Main.ipe:1:1",
+                "  |",
+                "1 | import Foo",
+                "  | ^^^^^^^^^^",
+                "  |",
             ]
         );
+    }
+
+    /// A lint finding and a compiler diagnostic over one span share the title
+    /// rule, the location line, the gutter, and the underline.
+    #[test]
+    fn lint_frame_matches_diagnostic_frame() {
+        let source = "a = 1\n\nmain = foo\n";
+        let lo = source.find("foo").unwrap_or(0);
+        let con = |name: &str| TyDoc::Con {
+            module: "".into(),
+            name: name.into(),
+            args: Box::new([]),
+        };
+        let diagnostic = Diagnostic::Type {
+            span: finding(lo, lo + 3).span,
+            msg: TypeError::TypeMismatch {
+                expected: Box::new(con("Int")),
+                found: Box::new(con("String")),
+                definition: None,
+                path: Box::new([]),
+                unmet_class: None,
+            },
+        };
+        let compiler = render(&diagnostic, "Main.ipe", source);
+        let lint = render_finding(&finding(lo, lo + 3), "Main.ipe", source, Severity::Deny);
+
+        for (out, title) in [(&compiler, "TYPE MISMATCH"), (&lint, "lint/unused-imports")] {
+            let dashes = "-".repeat(60 - title.len() - 4);
+            assert_eq!(
+                out.lines().next(),
+                Some(format!("-- {title} {dashes} Main.ipe").as_str()),
+                "{out}"
+            );
+        }
+
+        let block = |out: &str| -> Vec<String> {
+            out.lines()
+                .skip_while(|line| !line.contains("--> "))
+                .take(5)
+                .map(str::to_owned)
+                .collect()
+        };
+        let (from_compiler, from_lint) = (block(&compiler), block(&lint));
+        assert_eq!(from_lint.len(), 5, "{lint}");
+        for (theirs, ours) in from_compiler.iter().zip(&from_lint) {
+            // The compiler row may carry a label after its carets.
+            assert!(theirs.starts_with(ours.as_str()), "{compiler}\n{lint}");
+        }
+    }
+
+    /// A source line holding terminal controls or a bidi override renders inert,
+    /// with its carets still under the text they mark.
+    #[test]
+    fn lint_source_line_sanitised() {
+        let source = "a = \"\u{1b}[31m\u{202e}\" ++ b\n";
+        let lo = source.find('b').unwrap_or(0);
+        let out = render_finding(&finding(lo, lo + 1), "Main.ipe", source, Severity::Warn);
+        assert!(!out.contains('\u{1b}'), "{out}");
+        assert!(!out.contains('\u{202e}'), "{out}");
+        assert!(
+            out.contains("1 | a = \"\u{FFFD}[31m\u{FFFD}\" ++ b\n"),
+            "{out}"
+        );
+        assert!(out.contains("  |                 ^\n"), "{out}");
     }
 }

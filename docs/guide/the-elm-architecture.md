@@ -162,6 +162,6 @@ write a plain `main` (see [getting started](getting-started.md)).
 
 ## Where to go next
 
-- [Views: Ui and Html](glossary.md#ui) — what `view` returns and how to build it.
+- [Views: Ui and Html](ui.md) — what `view` returns and how to build it.
 - [Glossary](glossary.md) — `Model`, `Msg`, `Cmd`, `subscriptions`,
   `record update`.

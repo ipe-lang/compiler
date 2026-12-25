@@ -42,7 +42,7 @@ use crate::diagnostic::{
     WildcardDependence, intercept_context_phrase,
 };
 use crate::span::Span;
-use crate::terminal::BIDI_ISOLATE_CLOSER;
+use crate::terminal::{BIDI_ISOLATE_CLOSER, is_display_hazard};
 
 // ANSI escape sequences. Colour only ever *wraps* text, so stripping these
 // yields byte-identical output to the plain (non-tty / `NO_COLOR`) path.
@@ -65,94 +65,23 @@ pub const DOC_HINT_CMD: &str = "ipe doc";
 /// span past end-of-file all render without panicking.
 #[must_use]
 pub fn render(d: &Diagnostic, file: &str, source: &str) -> String {
-    let color = color_enabled();
     let code = d.code();
     let severity = d.severity();
-    let mut out = String::new();
-
-    // Band 1 — title rule. The family title leads, the source file trails, and a
-    // dash rule fills the gap: `-- TYPE MISMATCH --------------- app.ipe`. The
-    // machine code is not here — it lives in the footer.
-    out.push_str(&paint(
-        color,
-        severity_color(severity),
-        &title_rule(code, severity, file),
-    ));
-    out.push('\n');
-
-    // Band 2 — prose band. One second-person sentence, above the snippet, in
-    // which the compiler describes what it found or expected. The reader acts on
-    // this, not on the code — so it reads like a colleague, not a verdict.
-    out.push('\n');
-    out.push_str(&prose_band(d));
-    out.push('\n');
 
     // Split the help lines: secondary spans belong to the snippet band, the
     // rest to the help/note band.
     let help = d.help();
-    let mut secondaries: Vec<(Span, SpanRole)> = Vec::new();
+    let mut secondaries: Vec<(Span, &str)> = Vec::new();
     let mut other_help: Vec<&HelpLine> = Vec::new();
     for line in &help {
         match line {
-            HelpLine::SecondarySpan { span, role } => secondaries.push((*span, *role)),
+            HelpLine::SecondarySpan { span, role } => {
+                secondaries.push((*span, role_label(*role)));
+            }
             other => other_help.push(other),
         }
     }
 
-    let primary = d.primary_span();
-    let has_snippet = primary != Span::DUMMY;
-
-    // Gutter width is the digit-count of the largest line number we will print.
-    let gutter = if has_snippet {
-        // The gutter must fit the largest line number any span will PRINT, and
-        // `push_span_block` prints through `locate(span.hi).line`; a hi line with
-        // more digits than the lo line (a span crossing a digit boundary, e.g.
-        // 9→10) would otherwise widen the source row past the underline row and
-        // shift the carets. Fold in every span's hi line, not just its lo line.
-        let mut max_line = locate(source, primary.hi).line;
-        for (span, _) in &secondaries {
-            if *span != Span::DUMMY {
-                max_line = max_line.max(locate(source, span.hi).line);
-            }
-        }
-        max_line.to_string().len()
-    } else {
-        1
-    };
-    let bar_pad = " ".repeat(gutter);
-
-    if has_snippet {
-        // Band 3 — location.
-        out.push('\n');
-        let ploc = locate(source, primary.lo);
-        out.push_str(&bar_pad);
-        let _ = writeln!(out, "--> {file}:{}:{}", ploc.line, ploc.col);
-
-        // Band 4 — snippet.
-        out.push_str(&bar_pad);
-        out.push_str(" |\n");
-        let plabel = primary_label(d).unwrap_or_default();
-        let primary_style = UnderlineStyle {
-            glyph: '^',
-            color_seq: severity_color(severity),
-            label: &plabel,
-        };
-        push_span_block(&mut out, source, primary, &primary_style, gutter, color);
-        for (span, role) in &secondaries {
-            if *span != Span::DUMMY {
-                out.push_str(&bar_pad);
-                out.push_str(" |\n");
-                let style = UnderlineStyle {
-                    glyph: '-',
-                    color_seq: BLUE,
-                    label: role_label(*role),
-                };
-                push_span_block(&mut out, source, *span, &style, gutter, color);
-            }
-        }
-    }
-
-    // Band 5 — help + note lines.
     let mut footer = build_help_footer(&other_help, source);
     // Humble messaging: an internal compiler error (every `IPE-I*`) is a gap in
     // Ipê, not the reader's fault. Apologise plainly, Elm-style, and point at
@@ -172,35 +101,195 @@ pub fn render(d: &Diagnostic, file: &str, source: &str) -> String {
         ));
     }
 
-    if has_snippet {
-        out.push_str(&bar_pad);
-        out.push_str(" |\n");
+    // The title is the per-code family name; the machine code is in the footer.
+    // The prose band is one second-person sentence: the reader acts on it, not
+    // on the code.
+    let title = title_rule_name(code);
+    let prose = prose_band(d);
+    let label = primary_label(d).unwrap_or_default();
+    let frame = Frame {
+        title: &title,
+        severity,
+        file,
+        source,
+        prose: &prose,
+        primary: d.primary_span(),
+        primary_label: &label,
+        secondaries: &secondaries,
+        help: &footer,
+        doc_key: Some(code.as_str()),
+    };
+    let mut out = String::new();
+    for (_, line) in painted_frame_lines(&frame, color_enabled()) {
+        out.push_str(&line);
+        out.push('\n');
     }
-    // A footer entry may itself span several lines (a collapsed did-you-mean
+    out
+}
+
+/// Which band of a rendered [`Frame`] a line belongs to, so a styled sink can
+/// tone it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameRole {
+    /// The `-- TITLE ---- file` rule.
+    Title,
+    /// The prose sentence.
+    Prose,
+    /// The location line, gutter bars, source rows, and underlines.
+    Snippet,
+    /// A `= ` help or note line, or its continuation.
+    Help,
+    /// The `KEY · run …` lookup line.
+    Footer,
+    /// An empty separator line.
+    Blank,
+}
+
+/// The parts of one source-anchored report: the one layout every producer (a
+/// compiler diagnostic, a lint finding) renders through.
+#[derive(Clone, Copy, Debug)]
+pub struct Frame<'a> {
+    /// The words the title rule leads with.
+    pub title: &'a str,
+    /// Cues the title rule and the underline colour.
+    pub severity: Severity,
+    /// The path shown on the title rule and the location line.
+    pub file: &'a str,
+    /// The file's contents; only read, never assumed well-formed.
+    pub source: &'a str,
+    /// The sentence above the snippet.
+    pub prose: &'a str,
+    /// The span to underline with `^`; [`Span::DUMMY`] shows no snippet.
+    pub primary: Span,
+    /// The words after the primary underline; empty for carets only.
+    pub primary_label: &'a str,
+    /// Further spans, underlined with `-` and labelled.
+    pub secondaries: &'a [(Span, &'a str)],
+    /// The `= ` lines; one holding `\n` continues under its own marker.
+    pub help: &'a [String],
+    /// The `ipe doc` key the closing line points at.
+    pub doc_key: Option<&'a str>,
+}
+
+/// The colour-free, role-tagged lines of `frame`, without trailing newlines.
+///
+/// A source row shows every display hazard as `U+FFFD`; the other parts are the
+/// caller's text, which the printing sink scrubs.
+#[must_use]
+pub fn frame_lines(frame: &Frame<'_>) -> Vec<(FrameRole, String)> {
+    painted_frame_lines(frame, false)
+}
+
+fn painted_frame_lines(frame: &Frame<'_>, color: bool) -> Vec<(FrameRole, String)> {
+    let Frame {
+        title,
+        severity,
+        file,
+        source,
+        prose,
+        primary,
+        primary_label,
+        secondaries,
+        help,
+        doc_key,
+    } = *frame;
+    let severity_seq = severity_color(severity);
+    let blank = || (FrameRole::Blank, String::new());
+
+    let mut lines = vec![
+        (
+            FrameRole::Title,
+            paint(color, severity_seq, &title_rule(title, severity, file)),
+        ),
+        blank(),
+    ];
+    lines.extend(
+        prose
+            .split('\n')
+            .map(|part| (FrameRole::Prose, part.to_owned())),
+    );
+
+    let has_snippet = primary != Span::DUMMY;
+
+    // Gutter width is the digit-count of the largest line number we will print.
+    let gutter = if has_snippet {
+        // The gutter must fit the largest line number any span will PRINT, and
+        // `push_span_block` prints through `locate(span.hi).line`; a hi line with
+        // more digits than the lo line (a span crossing a digit boundary, e.g.
+        // 9→10) would otherwise widen the source row past the underline row and
+        // shift the carets. Fold in every span's hi line, not just its lo line.
+        let mut max_line = locate(source, primary.hi).line;
+        for (span, _) in secondaries {
+            if *span != Span::DUMMY {
+                max_line = max_line.max(locate(source, span.hi).line);
+            }
+        }
+        max_line.to_string().len()
+    } else {
+        1
+    };
+    let bar_pad = " ".repeat(gutter);
+    let bar = || (FrameRole::Snippet, format!("{bar_pad} |"));
+
+    if has_snippet {
+        let ploc = locate(source, primary.lo);
+        lines.push(blank());
+        lines.push((
+            FrameRole::Snippet,
+            format!("{bar_pad}--> {file}:{}:{}", ploc.line, ploc.col),
+        ));
+        lines.push(bar());
+
+        let mut block = String::new();
+        let primary_style = UnderlineStyle {
+            glyph: '^',
+            color_seq: severity_seq,
+            label: primary_label,
+        };
+        push_span_block(&mut block, source, primary, &primary_style, gutter, color);
+        for (span, label) in secondaries {
+            if *span != Span::DUMMY {
+                block.push_str(&bar_pad);
+                block.push_str(" |\n");
+                let style = UnderlineStyle {
+                    glyph: '-',
+                    color_seq: BLUE,
+                    label,
+                };
+                push_span_block(&mut block, source, *span, &style, gutter, color);
+            }
+        }
+        lines.extend(
+            block
+                .lines()
+                .map(|row| (FrameRole::Snippet, row.to_owned())),
+        );
+        lines.push(bar());
+    }
+
+    // A help entry may itself span several lines (a collapsed did-you-mean
     // block). The first line carries the `= ` marker; continuation lines are
     // aligned under it with blank gutter so the block reads as one help item.
-    let continuation = format!("{bar_pad}   ");
-    for line in &footer {
-        for (n, part) in line.split('\n').enumerate() {
-            if n == 0 {
-                out.push_str(&bar_pad);
-                out.push_str(" = ");
-            } else {
-                out.push_str(&continuation);
-            }
-            out.push_str(part);
-            out.push('\n');
+    for entry in help {
+        for (n, part) in entry.split('\n').enumerate() {
+            let marker = if n == 0 { " = " } else { "   " };
+            lines.push((FrameRole::Help, format!("{bar_pad}{marker}{part}")));
         }
     }
 
-    // Band 6 — code footer. The lookup key and the next step, last: a reader
-    // reaches for `ipe doc` only after reading the message above.
-    out.push('\n');
-    out.push_str(&paint(color, severity_color(severity), code.as_str()));
-    let _ = write!(out, " · run `{DOC_HINT_CMD} {}`", code.as_str());
-    out.push('\n');
-
-    out
+    // The lookup key and the next step, last: a reader reaches for `ipe doc`
+    // only after reading the message above.
+    if let Some(key) = doc_key {
+        lines.push(blank());
+        lines.push((
+            FrameRole::Footer,
+            format!(
+                "{} · run `{DOC_HINT_CMD} {key}`",
+                paint(color, severity_seq, key)
+            ),
+        ));
+    }
+    lines
 }
 
 /// The width the title rule fills to before the trailing file path.
@@ -208,7 +297,7 @@ const TITLE_RULE_WIDTH: usize = 60;
 
 /// Build the Elm-faithful title rule: `-- TYPE MISMATCH -------- app.ipe`.
 ///
-/// A `-- ` lead, the per-code title in uppercase, an optional ` (warning)` cue
+/// A `-- ` lead, the title words, an optional ` (warning)` cue
 /// for a non-error severity, a dash rule padding to [`TITLE_RULE_WIDTH`], then a
 /// space and the source file. When the title plus file already reach the width,
 /// at least one dash still separates them so the rule always reads as a rule.
@@ -216,8 +305,7 @@ const TITLE_RULE_WIDTH: usize = 60;
 /// The severity word is textual, not just a colour: a warning stays
 /// unmistakable when the output is piped, `NO_COLOR` is set, or the reader is a
 /// machine — where the ANSI colour that also distinguishes it is stripped.
-fn title_rule(code: crate::code::Code, severity: Severity, file: &str) -> String {
-    let name = title_rule_name(code);
+fn title_rule(name: &str, severity: Severity, file: &str) -> String {
     let cue = severity_cue(severity);
     // `-- ` + name + cue + ` ` consumed so far; the dash run fills the
     // remainder, then ` ` + file. Always at least one dash, even past the width.
@@ -1781,6 +1869,20 @@ pub fn expand_tabs(line: &str) -> String {
     out
 }
 
+/// A source fragment with every display hazard but a tab shown as `U+FFFD`, so
+/// a snippet never drives the terminal and its carets stay aligned.
+fn inert(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c != '\t' && is_display_hazard(c) {
+                '\u{FFFD}'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 /// Emit the snippet block for a span, underlining every source line it covers.
 ///
 /// A single-line span underlines from its start column to its end column. A span
@@ -1814,18 +1916,21 @@ fn push_span_block(
         // The underlined byte sub-range on this line: from the span start (or the
         // line start on a continuation line) to the span end (or the line end on
         // an earlier line).
-        let seg_lo = span_lo.max(line_start).min(line_end);
+        // A CRLF's `\r` belongs to the terminator, not to the line's text.
+        let raw_line = slice(source, line_start, line_end);
+        let content_end = line_start + raw_line.strip_suffix('\r').unwrap_or(raw_line).len();
+        let seg_lo = span_lo.max(line_start).min(content_end);
         let seg_hi = if is_last {
-            span_hi.min(line_end).max(seg_lo)
+            span_hi.min(content_end).max(seg_lo)
         } else {
-            line_end
+            content_end
         };
 
-        let line_text = expand_tabs(slice(source, line_start, line_end));
+        let line_text = expand_tabs(&inert(slice(source, line_start, content_end)));
         let _ = writeln!(out, "{line:>gutter$} | {line_text}");
 
-        let leading = display_width(slice(source, line_start, seg_lo), 0);
-        let mut width = display_width(slice(source, seg_lo, seg_hi), leading);
+        let leading = display_width(&inert(slice(source, line_start, seg_lo)), 0);
+        let mut width = display_width(&inert(slice(source, seg_lo, seg_hi)), leading);
         // A zero-width segment (an empty span, or a line whose covered part is
         // only a tab boundary) still shows one caret, so the underline is never
         // invisible.

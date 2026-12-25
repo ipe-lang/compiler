@@ -381,8 +381,9 @@ impl CtorVars {
 }
 
 /// Render a canon-level [`ipe_canon::ast::Type`] (a constructor's declared
-/// argument) into a stable signature string, α-canonicalising its variables.
-fn type_signature(
+/// argument or an alias body) into a stable signature string, α-canonicalising
+/// its variables.
+pub fn type_signature(
     ty: &ipe_canon::ast::Type,
     interner: &ipe_intern::Interner,
 ) -> Result<String, Diagnostic> {

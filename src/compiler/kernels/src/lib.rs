@@ -22,6 +22,9 @@ pub use builtin_type::{
 mod capability;
 pub use capability::{BridgeCap, Capability, ElementCapability, UnknownCapability, WebCapability};
 
+mod derived;
+pub use derived::{CODEC_AUTO, DERIVED_MEMBERS, DerivedMember};
+
 mod served;
 pub use served::{ServedListener, ServedListenerKind, ServedPort, SourcePortLiteral};
 

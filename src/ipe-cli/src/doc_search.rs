@@ -113,6 +113,9 @@ pub enum Tier {
     /// A spelling that opens the entry (its key or an alias) is within the
     /// shared ranker's typo threshold.
     Typo,
+    /// A symbol with the member name a dotted query ends in, under another
+    /// qualifier (`Env.args` offers `Ipe.System.args`).
+    SameMember,
 }
 
 /// Whether a ranking found matches or found nothing.
@@ -139,7 +142,8 @@ impl Closeness {
     }
 }
 
-/// What a miss's query is spelled as, decided once by [`MissShape::of`].
+/// Why a query opened no entry: its spelling, decided once by
+/// [`MissShape::of`], or a key more than one entry owns.
 ///
 /// A miss carries exactly one shape, so every renderer of a miss headline
 /// reads the same classification rather than re-deriving its own.
@@ -154,6 +158,9 @@ pub enum MissShape {
     LintRule,
     /// Any other spelling: a member, a code, a word, a phrase.
     Entry,
+    /// A key two or more entries share: nothing is missing, and the listed
+    /// entries are exactly the owners. Never read from the spelling.
+    Shared,
 }
 
 impl MissShape {
@@ -399,11 +406,22 @@ fn classify(
         Tier::Substring
     } else if all_words(q, key, title) {
         Tier::AllWords
-    } else {
-        let distance = typo?;
+    } else if let Some(distance) = typo {
         return Some((Tier::Typo, usize::from(distance.get())));
+    } else if entry.kind == DocKind::Symbol && same_member(query, member) {
+        Tier::SameMember
+    } else {
+        return None;
     };
     Some((tier, 0))
+}
+
+/// Whether the dotted `query` ends in the value name `member`: its last segment
+/// is that name and is spelled as a value, not as a module or a type.
+fn same_member(query: &DocQuery, member: &str) -> bool {
+    query.text().rsplit_once('.').is_some_and(|(_, written)| {
+        written.starts_with(char::is_lowercase) && fold(written) == member
+    })
 }
 
 /// The Unicode case fold the matcher compares under: the shared ranker's, so
@@ -817,6 +835,26 @@ mod tests {
         );
         assert_eq!(ranked.closeness, Closeness::Nothing);
         assert!(ranked.entries.is_empty());
+    }
+
+    /// A qualified miss offers the symbols of the same name elsewhere, after
+    /// any typo of the whole spelling, and never for a module-shaped query.
+    #[test]
+    fn a_qualified_miss_offers_the_member_under_other_qualifiers() {
+        let entries = vec![
+            entry(DocKind::Symbol, "Ipe.System.args", "x"),
+            entry(DocKind::Symbol, "Ipe.Dict.map", "x"),
+            entry(DocKind::Symbol, "Ipe.List.map", "x"),
+        ];
+        let ranked = plain(&entries, &query("Env.args"));
+        assert_eq!(keys(&ranked), ["Ipe.System.args"]);
+        assert_eq!(ranked.closeness, Closeness::Match);
+
+        let ranked = plain(&entries, &query("Lsit.map"));
+        assert_eq!(keys(&ranked), ["Ipe.List.map", "Ipe.Dict.map"]);
+
+        let ranked = plain(&entries, &query("Env.Args"));
+        assert_eq!(ranked.closeness, Closeness::Nothing);
     }
 
     #[test]

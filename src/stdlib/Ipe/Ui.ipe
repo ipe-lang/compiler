@@ -292,96 +292,115 @@ image attrs rec =
 
 
 -- ── Attribute builders. ──
+-- | `spacing n` — a gap of `n` pixels between a container's children.
 spacing : Int -> Attribute msg
 spacing =
     Kernel.kernel "Ui_spacing"
 
 
+-- | `padding n` — `n` pixels of padding on all four sides.
 padding : Int -> Attribute msg
 padding =
     Kernel.kernel "Ui_padding"
 
 
+-- | `paddingXY x y` — `x` pixels of padding left and right, `y` top and bottom.
 paddingXY : Int -> Int -> Attribute msg
 paddingXY =
     Kernel.kernel "Ui_paddingXY"
 
 
+-- | `paddingEach { top, right, bottom, left }` — padding per side, in pixels.
 paddingEach : { top : Int, right : Int, bottom : Int, left : Int } -> Attribute msg
 paddingEach =
     Kernel.kernel "Ui_paddingEach"
 
 
+-- | `width len` — the element's width.
 width : Length -> Attribute msg
 width =
     Kernel.kernel "Ui_width"
 
 
+-- | `height len` — the element's height.
 height : Length -> Attribute msg
 height =
     Kernel.kernel "Ui_height"
 
 
+-- | `centerX` — center the element horizontally within its parent.
 centerX : Attribute msg
 centerX =
     Kernel.kernel "Ui_centerX"
 
 
+-- | `centerY` — center the element vertically within its parent.
 centerY : Attribute msg
 centerY =
     Kernel.kernel "Ui_centerY"
 
 
+-- | `alignLeft` — align the element to the left of its parent.
 alignLeft : Attribute msg
 alignLeft =
     Kernel.kernel "Ui_alignLeft"
 
 
+-- | `alignRight` — align the element to the right of its parent.
 alignRight : Attribute msg
 alignRight =
     Kernel.kernel "Ui_alignRight"
 
 
+-- | `alignTop` — align the element to the top of its parent.
 alignTop : Attribute msg
 alignTop =
     Kernel.kernel "Ui_alignTop"
 
 
+-- | `alignBottom` — align the element to the bottom of its parent.
 alignBottom : Attribute msg
 alignBottom =
     Kernel.kernel "Ui_alignBottom"
 
 
+-- | `pointer` — show the pointer (hand) cursor over the element.
 pointer : Attribute msg
 pointer =
     Kernel.kernel "Ui_pointer"
 
 
+-- | `clip` — hide content that overflows on either axis.
 clip : Attribute msg
 clip =
     Kernel.kernel "Ui_clip"
 
 
+-- | `clipX` — hide content that overflows horizontally.
 clipX : Attribute msg
 clipX =
     Kernel.kernel "Ui_clipX"
 
 
+-- | `clipY` — hide content that overflows vertically.
 clipY : Attribute msg
 clipY =
     Kernel.kernel "Ui_clipY"
 
 
+-- | `scrollbars` — scroll overflowing content on both axes.
 scrollbars : Attribute msg
 scrollbars =
     Kernel.kernel "Ui_scrollbars"
 
 
+-- | `scrollbarX` — scroll overflowing content horizontally.
 scrollbarX : Attribute msg
 scrollbarX =
     Kernel.kernel "Ui_scrollbarX"
 
 
+-- | `scrollbarY` — scroll overflowing content vertically.
 scrollbarY : Attribute msg
 scrollbarY =
     Kernel.kernel "Ui_scrollbarY"
@@ -393,224 +412,275 @@ gridColumns =
 
 
 -- ── Nearby (absolute-positioned overlay) attributes. ──
+-- | `above element` — overlay `element` above this one, taking no layout space.
 above : Element msg -> Attribute msg
 above =
     Kernel.kernel "Ui_above"
 
 
+-- | `below element` — overlay `element` below this one, taking no layout space.
 below : Element msg -> Attribute msg
 below =
     Kernel.kernel "Ui_below"
 
 
+-- | `onLeft element` — overlay `element` left of this one, taking no layout space.
 onLeft : Element msg -> Attribute msg
 onLeft =
     Kernel.kernel "Ui_onLeft"
 
 
+-- | `onRight element` — overlay `element` right of this one, taking no layout space.
 onRight : Element msg -> Attribute msg
 onRight =
     Kernel.kernel "Ui_onRight"
 
 
+-- | `inFront element` — overlay `element` on top of this one.
 inFront : Element msg -> Attribute msg
 inFront =
     Kernel.kernel "Ui_inFront"
 
 
+-- | `behind element` — place `element` behind this one.
 behind : Element msg -> Attribute msg
 behind =
     Kernel.kernel "Ui_behind"
 
 
 -- ── Event attributes. ──
+-- | `onClick msg` — send `msg` when the element is clicked.
 onClick : msg -> Attribute msg
 onClick =
     Kernel.kernel "Ui_onClick"
 
 
+-- | `onSubmit toMsg` — when a form is submitted, send `toMsg` applied to a
+-- record of its named controls, matched to fields by `name`.
 onSubmit : (a -> msg) -> Attribute msg
 onSubmit =
     Kernel.kernel "Ui_onSubmit"
 
 
+-- | `onInput toMsg` — send the field's value on every edit.
 onInput : (String -> msg) -> Attribute msg
 onInput =
     Kernel.kernel "Ui_onInput"
 
 
+-- | `onChange toMsg` — send the field's value when a change is committed.
 onChange : (String -> msg) -> Attribute msg
 onChange =
     Kernel.kernel "Ui_onChange"
 
 
+-- | `onFocus msg` — send `msg` when the element gains focus.
 onFocus : msg -> Attribute msg
 onFocus =
     Kernel.kernel "Ui_onFocus"
 
 
+-- | `onBlur msg` — send `msg` when the element loses focus.
 onBlur : msg -> Attribute msg
 onBlur =
     Kernel.kernel "Ui_onBlur"
 
 
+-- | `onMouseOver msg` — send `msg` when the pointer moves onto the element.
 onMouseOver : msg -> Attribute msg
 onMouseOver =
     Kernel.kernel "Ui_onMouseOver"
 
 
+-- | `onMouseOut msg` — send `msg` when the pointer leaves the element.
 onMouseOut : msg -> Attribute msg
 onMouseOut =
     Kernel.kernel "Ui_onMouseOut"
 
 
+-- | `onKeyDown toMsg` — send the key's name (such as `"Enter"`) when pressed.
 onKeyDown : (String -> msg) -> Attribute msg
 onKeyDown =
     Kernel.kernel "Ui_onKeyDown"
 
 
+-- | `onKeyUp toMsg` — send the key's name when released.
 onKeyUp : (String -> msg) -> Attribute msg
 onKeyUp =
     Kernel.kernel "Ui_onKeyUp"
 
 
+-- | `onBool toMsg` — send a checkbox's checked state when it changes.
 onBool : (Bool -> msg) -> Attribute msg
 onBool =
     Kernel.kernel "Ui_onBool"
 
 
+-- | `onFile toMsg` — send a chosen file as a base64 `data:` URL.
 onFile : (String -> msg) -> Attribute msg
 onFile =
     Kernel.kernel "Ui_onFile"
 
 
 -- ── Raw / responsive / pseudo-class attributes. ──
+-- | `htmlAttribute key value` — a raw HTML attribute. A name the runtime owns
+-- sets nothing.
 htmlAttribute : String -> String -> Attribute msg
 htmlAttribute =
     Kernel.kernel "Ui_htmlAttribute"
 
 
+-- | `mediaQuery query attrs element` — apply `attrs` to `element` while the CSS
+-- media `query` matches.
 mediaQuery : String -> List (Attribute msg) -> Element msg -> Element msg
 mediaQuery =
     Kernel.kernel "Ui_mediaQuery"
 
 
+-- | `breakpoint bp attrs element` — `mediaQuery` over a named breakpoint such
+-- as `mobile` or `darkMode`.
 breakpoint : String -> List (Attribute msg) -> Element msg -> Element msg
 breakpoint =
     Kernel.kernel "Ui_breakpoint"
 
 
+-- | `aspectRatio r` — keep width divided by height equal to `r`.
 aspectRatio : Float -> Attribute msg
 aspectRatio =
     Kernel.kernel "Ui_aspectRatio"
 
 
+-- | `aspectRatioWH w h` — keep a `w` by `h` aspect ratio.
 aspectRatioWH : Int -> Int -> Attribute msg
 aspectRatioWH =
     Kernel.kernel "Ui_aspectRatioWH"
 
 
+-- | `square` — a 1:1 aspect ratio.
 square : Attribute msg
 square =
     Kernel.kernel "Ui_square"
 
 
+-- | `widescreen` — a 16:9 aspect ratio.
 widescreen : Attribute msg
 widescreen =
     Kernel.kernel "Ui_widescreen"
 
 
+-- | `cinemascope` — a 2.35:1 aspect ratio.
 cinemascope : Attribute msg
 cinemascope =
     Kernel.kernel "Ui_cinemascope"
 
 
+-- | `name s` — the `name` attribute of a form control or radio group.
 name : String -> Attribute msg
 name =
     Kernel.kernel "Ui_name"
 
 
+-- | `style property value` — a raw inline CSS declaration.
 style : String -> String -> Attribute msg
 style =
     Kernel.kernel "Ui_style"
 
 
+-- | `transition shorthand respectReducedMotion` — a raw CSS `transition`.
+-- Prefer `Ipe.Ui.Transition`, which builds the shorthand from typed steps.
 transition : String -> Bool -> Attribute msg
 transition =
     Kernel.kernel "Ui_transition"
 
 
+-- | `gridTracks columns rows` — raw CSS grid track lists; `""` skips an axis.
+-- Prefer `Ipe.Ui.Grid`, which builds them from typed tracks.
 gridTracks : String -> String -> Attribute msg
 gridTracks =
     Kernel.kernel "Ui_gridTracks"
 
 
+-- | `animate name shorthand keyframes respectReducedMotion` — a raw CSS
+-- keyframe animation. Prefer `Ipe.Ui.Animation`.
 animate : String -> String -> String -> Bool -> Attribute msg
 animate =
     Kernel.kernel "Ui_animate"
 
 
+-- | `onPseudo state attrs` — apply `attrs` while the element is in `state`.
 onPseudo : PseudoClass -> List (Attribute msg) -> Attribute msg
 onPseudo =
     Kernel.kernel "Ui_onPseudo"
 
 
+-- | `hover` — the pointer is over the element.
 hover : PseudoClass
 hover =
     Kernel.kernel "Ui_hover"
 
 
+-- | `focus` — the element has focus.
 focus : PseudoClass
 focus =
     Kernel.kernel "Ui_focus"
 
 
+-- | `focusVisible` — the element has focus that should be shown.
 focusVisible : PseudoClass
 focusVisible =
     Kernel.kernel "Ui_focusVisible"
 
 
+-- | `active` — the element is being activated.
 active : PseudoClass
 active =
     Kernel.kernel "Ui_active"
 
 
+-- | `disabled` — the element is disabled.
 disabled : PseudoClass
 disabled =
     Kernel.kernel "Ui_disabled"
 
 
+-- | `mobile` — the media query for widths up to 767px.
 mobile : String
 mobile =
     Kernel.kernel "Ui_mobile"
 
 
+-- | `tablet` — the media query for widths from 768px to 1023px.
 tablet : String
 tablet =
     Kernel.kernel "Ui_tablet"
 
 
+-- | `desktop` — the media query for widths of 1024px and up.
 desktop : String
 desktop =
     Kernel.kernel "Ui_desktop"
 
 
+-- | `darkMode` — the media query for a dark color scheme.
 darkMode : String
 darkMode =
     Kernel.kernel "Ui_darkMode"
 
 
+-- | `lightMode` — the media query for a light color scheme.
 lightMode : String
 lightMode =
     Kernel.kernel "Ui_lightMode"
 
 
+-- | `reducedMotion` — the media query for a reduced-motion preference.
 reducedMotion : String
 reducedMotion =
     Kernel.kernel "Ui_reducedMotion"
 
 
 -- ── Length builders. ──
+-- | `px n` — a length of `n` pixels.
 px : Int -> Length
 px =
     Kernel.kernel "Ui_px"
@@ -633,11 +703,13 @@ fillPortion =
     Kernel.kernel "Ui_fillPortion"
 
 
+-- | `content` — as large as the element's content.
 content : Length
 content =
     Kernel.kernel "Ui_content"
 
 
+-- | `shrink` — the same as `content`.
 shrink : Length
 shrink =
     Kernel.kernel "Ui_shrink"
@@ -655,78 +727,93 @@ maximum =
     Kernel.kernel "Ui_maximum"
 
 
+-- | `vh n` — `n` percent of the viewport height.
 vh : Int -> Length
 vh =
     Kernel.kernel "Ui_vh"
 
 
+-- | `vw n` — `n` percent of the viewport width.
 vw : Int -> Length
 vw =
     Kernel.kernel "Ui_vw"
 
 
 -- ── Colour builders. ──
+-- | `rgb r g b` — an opaque color from channels 0 to 255.
 rgb : Int -> Int -> Int -> Color
 rgb =
     Kernel.kernel "Ui_rgb"
 
 
+-- | `rgba r g b a` — a color from channels 0 to 255 and an alpha 0.0 to 1.0.
 rgba : Int -> Int -> Int -> Float -> Color
 rgba =
     Kernel.kernel "Ui_rgba"
 
 
+-- | `white` — opaque white.
 white : Color
 white =
     Kernel.kernel "Ui_white"
 
 
+-- | `black` — opaque black.
 black : Color
 black =
     Kernel.kernel "Ui_black"
 
 
+-- | `transparent` — a fully transparent color.
 transparent : Color
 transparent =
     Kernel.kernel "Ui_transparent"
 
 
+-- | `colorCss color` — the color's CSS `rgba(…)` text.
 colorCss : Color -> String
 colorCss =
     Kernel.kernel "Ui_colorCss"
 
 
 -- ── `describe` + `Description` role constructors. ──
+-- | `describe description` — give the element a semantic role.
 describe : Description -> Attribute msg
 describe =
     Kernel.kernel "Ui_describe"
 
 
+-- | `descMain` — the main content landmark.
 descMain : Description
 descMain =
     Kernel.kernel "Ui_descMain"
 
 
+-- | `descNavigation` — the navigation landmark.
 descNavigation : Description
 descNavigation =
     Kernel.kernel "Ui_descNavigation"
 
 
+-- | `descContentInfo` — the footer (content information) landmark.
 descContentInfo : Description
 descContentInfo =
     Kernel.kernel "Ui_descContentInfo"
 
 
+-- | `descComplementary` — the aside (complementary) landmark.
 descComplementary : Description
 descComplementary =
     Kernel.kernel "Ui_descComplementary"
 
 
+-- | `descLivePolite` — a live region announced when the user is idle.
 descLivePolite : Description
 descLivePolite =
     Kernel.kernel "Ui_descLivePolite"
 
 
+-- | `descLiveAssertive` — a live region announced immediately.
 descLiveAssertive : Description
 descLiveAssertive =
     Kernel.kernel "Ui_descLiveAssertive"
@@ -740,6 +827,7 @@ descHeading =
     Kernel.kernel "Ui_descHeading"
 
 
+-- | `descLabel text` — an accessible name for the element.
 descLabel : String -> Description
 descLabel =
     Kernel.kernel "Ui_descLabel"
@@ -1224,106 +1312,127 @@ ariaBool on =
         "false"
 
 
+-- | `ariaLabel s` — the `aria-label` attribute.
 ariaLabel : String -> Attribute msg
 ariaLabel =
     htmlAttribute "aria-label"
 
 
+-- | `ariaLabelledby id` — the `aria-labelledby` attribute.
 ariaLabelledby : String -> Attribute msg
 ariaLabelledby =
     htmlAttribute "aria-labelledby"
 
 
+-- | `ariaDescribedby id` — the `aria-describedby` attribute.
 ariaDescribedby : String -> Attribute msg
 ariaDescribedby =
     htmlAttribute "aria-describedby"
 
 
+-- | `ariaControls id` — the `aria-controls` attribute.
 ariaControls : String -> Attribute msg
 ariaControls =
     htmlAttribute "aria-controls"
 
 
+-- | `ariaValuetext s` — the `aria-valuetext` attribute.
 ariaValuetext : String -> Attribute msg
 ariaValuetext =
     htmlAttribute "aria-valuetext"
 
 
+-- | `ariaHidden on` — the `aria-hidden` attribute.
 ariaHidden : Bool -> Attribute msg
 ariaHidden on =
     htmlAttribute "aria-hidden" (ariaBool on)
 
 
+-- | `ariaExpanded on` — the `aria-expanded` attribute.
 ariaExpanded : Bool -> Attribute msg
 ariaExpanded on =
     htmlAttribute "aria-expanded" (ariaBool on)
 
 
+-- | `ariaDisabled on` — the `aria-disabled` attribute.
 ariaDisabled : Bool -> Attribute msg
 ariaDisabled on =
     htmlAttribute "aria-disabled" (ariaBool on)
 
 
+-- | `ariaSelected on` — the `aria-selected` attribute.
 ariaSelected : Bool -> Attribute msg
 ariaSelected on =
     htmlAttribute "aria-selected" (ariaBool on)
 
 
+-- | `ariaRequired on` — the `aria-required` attribute.
 ariaRequired : Bool -> Attribute msg
 ariaRequired on =
     htmlAttribute "aria-required" (ariaBool on)
 
 
+-- | `ariaModal on` — the `aria-modal` attribute.
 ariaModal : Bool -> Attribute msg
 ariaModal on =
     htmlAttribute "aria-modal" (ariaBool on)
 
 
+-- | `ariaBusy on` — the `aria-busy` attribute.
 ariaBusy : Bool -> Attribute msg
 ariaBusy on =
     htmlAttribute "aria-busy" (ariaBool on)
 
 
+-- | `ariaPressed state` — the `aria-pressed` attribute.
 ariaPressed : AriaTristate -> Attribute msg
 ariaPressed state =
     htmlAttribute "aria-pressed" (ariaTristateName state)
 
 
+-- | `ariaChecked state` — the `aria-checked` attribute.
 ariaChecked : AriaTristate -> Attribute msg
 ariaChecked state =
     htmlAttribute "aria-checked" (ariaTristateName state)
 
 
+-- | `ariaLive urgency` — the `aria-live` attribute.
 ariaLive : AriaLive -> Attribute msg
 ariaLive urgency =
     htmlAttribute "aria-live" (ariaLiveName urgency)
 
 
+-- | `ariaCurrent which` — the `aria-current` attribute.
 ariaCurrent : AriaCurrent -> Attribute msg
 ariaCurrent which =
     htmlAttribute "aria-current" (ariaCurrentName which)
 
 
+-- | `ariaHaspopup kind` — the `aria-haspopup` attribute.
 ariaHaspopup : AriaHaspopup -> Attribute msg
 ariaHaspopup kind =
     htmlAttribute "aria-haspopup" (ariaHaspopupName kind)
 
 
+-- | `ariaInvalid state` — the `aria-invalid` attribute.
 ariaInvalid : AriaInvalid -> Attribute msg
 ariaInvalid state =
     htmlAttribute "aria-invalid" (ariaInvalidName state)
 
 
+-- | `ariaValuemin n` — the `aria-valuemin` attribute.
 ariaValuemin : Int -> Attribute msg
 ariaValuemin n =
     htmlAttribute "aria-valuemin" (String.fromInt n)
 
 
+-- | `ariaValuemax n` — the `aria-valuemax` attribute.
 ariaValuemax : Int -> Attribute msg
 ariaValuemax n =
     htmlAttribute "aria-valuemax" (String.fromInt n)
 
 
+-- | `ariaValuenow n` — the `aria-valuenow` attribute.
 ariaValuenow : Int -> Attribute msg
 ariaValuenow n =
     htmlAttribute "aria-valuenow" (String.fromInt n)

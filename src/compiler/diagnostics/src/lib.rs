@@ -37,7 +37,8 @@ pub use diagnostic::{
     WidgetFileRefusal, WidgetPathEscape, WidgetUnreadable, WildcardDependence,
 };
 pub use render::{
-    DOC_HINT_CMD, display_width, expand_tabs, plain_message, render, render_json, render_ty,
+    DOC_HINT_CMD, Frame, FrameRole, display_width, expand_tabs, frame_lines, plain_message, render,
+    render_json, render_ty,
 };
 pub use span::{Located, Span};
 
