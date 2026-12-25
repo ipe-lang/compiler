@@ -9274,7 +9274,7 @@ mod tests {
         assert!(lines.is_empty(), "{lines:?}");
 
         let absent = row_field("unsafeGetString", "emtpy\n", &m, |l| {
-            lines.push(l.to_owned())
+            lines.push(l.to_owned());
         });
         assert_eq!(absent, "");
         assert_eq!(
