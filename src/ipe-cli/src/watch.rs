@@ -155,6 +155,8 @@ pub enum RestartOutcomeKind {
     Restarted,
     RespawnedLastGood,
     NothingRunning,
+    /// The new binary ran to its own exit inside its alive-grace window.
+    Exited,
 }
 
 /// Configuration for one `ipe dev watch` session. Every field has a sound
@@ -287,7 +289,8 @@ impl BuildHealth {
             WatchEvent::Restarted { outcome, .. } => match outcome {
                 RestartOutcomeKind::Spawned
                 | RestartOutcomeKind::UnchangedBinary
-                | RestartOutcomeKind::Restarted => std::mem::replace(&mut self.red, false),
+                | RestartOutcomeKind::Restarted
+                | RestartOutcomeKind::Exited => std::mem::replace(&mut self.red, false),
                 RestartOutcomeKind::RespawnedLastGood | RestartOutcomeKind::NothingRunning => {
                     self.mark_red();
                     false
@@ -3386,7 +3389,8 @@ const fn surface_after(
         | ipe_watch::RestartOutcome::Restarted
         | ipe_watch::RestartOutcome::UnchangedBinary => Some(applied),
         ipe_watch::RestartOutcome::RespawnedLastGood { .. } => prior,
-        ipe_watch::RestartOutcome::NothingRunning { .. } => None,
+        ipe_watch::RestartOutcome::NothingRunning { .. }
+        | ipe_watch::RestartOutcome::Exited { .. } => None,
     }
 }
 
@@ -3419,7 +3423,8 @@ const fn stop_first_upstream(
             | ipe_watch::ReadinessCheck::TcpConnect { port } => UpstreamRoute::To(port),
             ipe_watch::ReadinessCheck::AliveGrace { .. } => UpstreamRoute::Nothing,
         },
-        ipe_watch::RestartOutcome::NothingRunning { .. } => UpstreamRoute::Nothing,
+        ipe_watch::RestartOutcome::NothingRunning { .. }
+        | ipe_watch::RestartOutcome::Exited { .. } => UpstreamRoute::Nothing,
     }
 }
 
@@ -3513,6 +3518,10 @@ fn report_restart_outcome(outcome: &ipe_watch::RestartOutcome, quiet: bool) {
                 WatchRole::Failure,
             );
         }
+        ipe_watch::RestartOutcome::Exited { status } => emit_watch_line(
+            &crate::style::TerminalSafe::sanitize(&app_exited_line(*status)),
+            WatchRole::Info,
+        ),
     }
 }
 
@@ -3527,6 +3536,7 @@ const fn restart_outcome_kind(outcome: &ipe_watch::RestartOutcome) -> RestartOut
             RestartOutcomeKind::RespawnedLastGood
         }
         ipe_watch::RestartOutcome::NothingRunning { .. } => RestartOutcomeKind::NothingRunning,
+        ipe_watch::RestartOutcome::Exited { .. } => RestartOutcomeKind::Exited,
     }
 }
 
@@ -5771,6 +5781,32 @@ mod tests {
         }));
         health.mark_red();
         assert!(health.observe(&restarted(RestartOutcomeKind::UnchangedBinary)));
+    }
+
+    /// A program that ran to its own exit is a good build that finished: it
+    /// ends a failure, leaves no running surface or upstream, and starts no
+    /// status post or URL announcement.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_exits_is_a_finished_build_not_a_failed_probe() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let exited = ipe_watch::RestartOutcome::Exited {
+            status: std::process::ExitStatus::from_raw(0),
+        };
+        assert_eq!(restart_outcome_kind(&exited), RestartOutcomeKind::Exited);
+        let mut health = BuildHealth::default();
+        health.mark_red();
+        assert!(health.observe(&WatchEvent::Restarted {
+            generation: 1,
+            outcome: RestartOutcomeKind::Exited,
+        }));
+        let line = ChildSurface::Line;
+        assert_eq!(surface_after(&exited, Some(line), line), None);
+        let none = ipe_watch::ReadinessCheck::AliveGrace {
+            grace: Duration::from_millis(1),
+        };
+        assert_eq!(stop_first_upstream(&exited, none), UpstreamRoute::Nothing);
+        assert!(!outcome_is_running(&exited));
     }
 
     /// Whether `refused` is a replaced-crate refusal.
