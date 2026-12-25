@@ -8,7 +8,6 @@
 //! unmet demand with IPE-L0164 at the reference, so `cargo` never meets an
 //! instance `ipe` accepted and the trait refuses.
 
-use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 
@@ -464,9 +463,10 @@ pub(super) const fn callee_bound_unmet(
 /// A slot the reference's solved type lowers only with its unfixed type
 /// variables read as `JsonVal` ([`SiteSlot::Unlowered`]) is judged on that
 /// reading, the carrier its call pin settles it to. Fail-closed: a slot that
-/// mentions a bounded generic but has no solved type, one that does not
-/// lower even so, or one whose shape does not share the signature's where the
-/// generic sits is refused: its instance cannot be proven to meet the bounds.
+/// mentions a bounded generic but has no solved type, or one that does not
+/// lower even so, is refused. A site whose shape does not share the
+/// signature's proves no bound and is a compiler bug
+/// ([`super::generic_instances`]), never skipped.
 ///
 /// `Err` carries the referencing function and the refusal, at the reference.
 pub(super) fn check_user_instances(
@@ -537,13 +537,16 @@ fn check_instance(
                 Some(SiteSlot::Lowered(site) | SiteSlot::Unlowered(_, Some(site))) => site,
                 Some(SiteSlot::Unlowered(_, None)) | None => return Err(unfixed()),
             };
-            let mut found: Vec<Cow<'_, IrType>> = Vec::new();
-            if !aligned_instances(sig, target, site, &mut found) {
-                return Err(unfixed());
+            let mut found: Vec<IrType> = Vec::new();
+            if !super::generic_instances(env.interner, sig, target, site, &mut found) {
+                return Err(super::bug(
+                    "ipe_lower::check_user_instances",
+                    "a callee instance does not share its callee's signature shape",
+                ));
             }
-            for ty in found {
+            for ty in &found {
                 for bound in Bound::ALL.into_iter().filter(|b| b.in_set(bounds)) {
-                    if let Supply::Unmet { demand, leaf } = bound_met_by(env, bound, &ty) {
+                    if let Supply::Unmet { demand, leaf } = bound_met_by(env, bound, ty) {
                         return Err(callee_bound_unmet(instance.span, name(), demand, leaf));
                     }
                 }
@@ -551,88 +554,6 @@ fn check_instance(
         }
     }
     Ok(())
-}
-
-/// Collect into `out` every part of `site` the generic `target` of `sig` is instantiated with.
-///
-/// Walks `sig` alongside `site` through the shapes they share: the three
-/// function carriers pair with one another however each side groups its
-/// curried parameters ([`aligned_arrows`]), every other shape through
-/// [`ipe_ir::paired_children`]. `false` when `target` sits under a `sig`
-/// shape `site` does not share, which the caller refuses.
-fn aligned_instances<'s>(
-    sig: &'s IrType,
-    target: Symbol,
-    site: &'s IrType,
-    out: &mut Vec<Cow<'s, IrType>>,
-) -> bool {
-    if !super::ir_type_mentions_generic(sig, target) {
-        return true;
-    }
-    if matches!(sig, IrType::Generic(_) | IrType::RowGeneric(_)) {
-        out.push(Cow::Borrowed(site));
-        return true;
-    }
-    match (sig, site) {
-        (IrType::Record(a), IrType::Record(b)) => a.iter().all(|(field, ca)| {
-            b.get(field)
-                .is_some_and(|cb| aligned_instances(ca, target, cb, out))
-        }),
-        (
-            IrType::Fun(pa, ra) | IrType::SharedFun(pa, ra) | IrType::FnOnceChain(pa, ra),
-            IrType::Fun(pb, rb) | IrType::SharedFun(pb, rb) | IrType::FnOnceChain(pb, rb),
-        ) => aligned_arrows((pa.as_slice(), &**ra), target, (pb.as_slice(), &**rb), out),
-        _ => ipe_ir::paired_children(sig, site)
-            .is_some_and(|mut pairs| pairs.all(|(ca, cb)| aligned_instances(ca, target, cb, out))),
-    }
-}
-
-/// [`aligned_instances`] for two arrows, each given as its parameters and return.
-///
-/// Parameters pair in order. Where one side groups more of them into one
-/// arrow, the other side's return supplies the rest; a `sig` return that is
-/// `target` itself stands for the whole remaining `site` arrow, so a generic
-/// instantiated with a function is judged as that function.
-fn aligned_arrows<'s>(
-    (sig_params, sig_ret): (&'s [IrType], &'s IrType),
-    target: Symbol,
-    (site_params, site_ret): (&'s [IrType], &'s IrType),
-    out: &mut Vec<Cow<'s, IrType>>,
-) -> bool {
-    if !sig_params
-        .iter()
-        .zip(site_params)
-        .all(|(a, b)| aligned_instances(a, target, b, out))
-    {
-        return false;
-    }
-    let shared = sig_params.len().min(site_params.len());
-    let sig_rest = sig_params.get(shared..).unwrap_or_default();
-    let site_rest = site_params.get(shared..).unwrap_or_default();
-    let mentions = |t: &IrType| super::ir_type_mentions_generic(t, target);
-    match (sig_rest.is_empty(), site_rest.is_empty()) {
-        (true, true) => aligned_instances(sig_ret, target, site_ret, out),
-        // Parameters pair up to the shorter side, so at most one side has a rest.
-        (false, _) => match site_ret {
-            IrType::Fun(p, r) | IrType::SharedFun(p, r) | IrType::FnOnceChain(p, r) => {
-                aligned_arrows((sig_rest, sig_ret), target, (p.as_slice(), &**r), out)
-            }
-            _ => !mentions(sig_ret) && !sig_rest.iter().any(mentions),
-        },
-        (true, false) => match sig_ret {
-            IrType::Fun(p, r) | IrType::SharedFun(p, r) | IrType::FnOnceChain(p, r) => {
-                aligned_arrows((p.as_slice(), &**r), target, (site_rest, site_ret), out)
-            }
-            IrType::Generic(g) | IrType::RowGeneric(g) if *g == target => {
-                out.push(Cow::Owned(IrType::Fun(
-                    site_rest.to_vec(),
-                    Box::new(site_ret.clone()),
-                )));
-                true
-            }
-            _ => !mentions(sig_ret),
-        },
-    }
 }
 
 #[cfg(test)]
@@ -734,15 +655,17 @@ mod tests {
         });
     }
 
-    /// The `Clone` check of one reference to a function with one parameter of
-    /// type `sig`, generic in `b`, whose reference solved that parameter to `site`.
-    ///
-    /// `Ok` when the reference is accepted, else the refusal's demand and leaf.
-    fn clone_check_of(sig: IrType, site: IrType) -> Result<(), Option<(CalleeDemand, UnmetLeaf)>> {
-        let symbol = ipe_intern::Symbol::from_raw;
+    /// The outcome of checking one reference whose first parameter slot is
+    /// `site` against a callee of one `param`, its generics bounded as `bounded`.
+    fn check_bounded_slot(
+        bounded: Vec<(ipe_intern::Symbol, BoundSet)>,
+        param: IrType,
+        site: super::SiteSlot,
+        env: CloneEnv<'_>,
+    ) -> Result<(), (ipe_ir::FuncId, ipe_diagnostics::Diagnostic)> {
         let func = |id, type_params, params| ipe_ir::Func {
             id: ipe_ir::FuncId::from_raw(id),
-            name: symbol(0),
+            name: ipe_intern::Symbol::from_raw(0),
             home: ModPath(vec![]),
             type_params,
             row_params: vec![],
@@ -750,32 +673,52 @@ mod tests {
             ret: IrType::Unit,
             body: ipe_ir::Expr::Unit,
         };
+        let binder = ipe_intern::Symbol::from_raw(0);
         let funcs = [
             func(0, vec![], vec![]),
-            func(
-                1,
-                vec![(symbol(7), set_of(Bound::Clone))],
-                vec![ipe_ir::Param::owned(symbol(8), sig)],
-            ),
+            func(1, bounded, vec![ipe_ir::Param::owned(binder, param)]),
         ];
         let instances = std::collections::HashMap::from([(
             ipe_ir::FuncId::from_raw(0),
             vec![super::CalleeInstance {
                 callee: ipe_ir::FuncId::from_raw(1),
                 span: ipe_diagnostics::Span::new(3, 5),
-                params: vec![super::SiteSlot::Lowered(site)],
+                params: vec![site],
                 tails: vec![],
             }],
         )]);
+        check_user_instances(&funcs, &instances, env)
+    }
+
+    /// [`check_bounded_slot`] with every generic of `vars` bounded `Clone`.
+    fn check_one_slot(
+        vars: &[ipe_intern::Symbol],
+        param: IrType,
+        site: super::SiteSlot,
+        env: CloneEnv<'_>,
+    ) -> Result<(), (ipe_ir::FuncId, ipe_diagnostics::Diagnostic)> {
+        let bounded = vars.iter().map(|v| (*v, set_of(Bound::Clone))).collect();
+        check_bounded_slot(bounded, param, site, env)
+    }
+
+    /// The `Clone` check of one reference to a function with one parameter of
+    /// type `sig`, generic in `b`, whose reference solved that parameter to `site`.
+    ///
+    /// `Ok` when the reference is accepted, else the refusal's demand and leaf.
+    fn clone_check_of(sig: IrType, site: IrType) -> Result<(), Option<(CalleeDemand, UnmetLeaf)>> {
+        let b = ipe_intern::Symbol::from_raw(7);
         let mut checked = Ok(());
         with_env(|env| {
-            checked = check_user_instances(&funcs, &instances, env).map_err(|(_, d)| match d {
-                ipe_diagnostics::Diagnostic::Lower {
-                    msg: ipe_diagnostics::LowerError::CalleeBoundUnmet { demand, leaf, .. },
-                    ..
-                } => Some((demand, leaf)),
-                _ => None,
-            });
+            checked =
+                check_one_slot(&[b], sig, super::SiteSlot::Lowered(site), env).map_err(|(_, d)| {
+                    match d {
+                        ipe_diagnostics::Diagnostic::Lower {
+                            msg: ipe_diagnostics::LowerError::CalleeBoundUnmet { demand, leaf, .. },
+                            ..
+                        } => Some((demand, leaf)),
+                        _ => None,
+                    }
+                });
         });
         checked
     }
@@ -807,15 +750,171 @@ mod tests {
         assert_eq!(clone_check_of(sig, site), Ok(()));
     }
 
-    /// A reference whose shape does not share the signature's proves nothing,
-    /// so it is refused rather than passed over.
+    /// A site whose shape does not share the signature's proves no bound, so it
+    /// is refused rather than passed unchecked.
     #[test]
-    fn an_unaligned_instance_is_refused() {
-        let sig = IrType::List(Box::new(IrType::Generic(ipe_intern::Symbol::from_raw(7))));
-        assert_eq!(
-            clone_check_of(sig, IrType::Maybe(Box::new(IrType::Int))),
-            Err(Some((CalleeDemand::Copies, UnmetLeaf::Unfixed)))
+    fn a_site_of_another_shape_is_a_compiler_bug() {
+        let mut interner = Interner::new();
+        let a = interner.intern("a").expect("intern a");
+        let hits = interner.intern("hits").expect("intern hits");
+        let ffi = BTreeSet::new();
+        let payloads = EnumPayloadTable::new();
+        let env = CloneEnv {
+            interner: &interner,
+            transparent_ffi: &ffi,
+            payloads: &payloads,
+        };
+        let list = IrType::List(Box::new(IrType::Generic(a)));
+        // A record that does not have the folded struct's fields.
+        let record = IrType::Record(BTreeMap::from([(hits, IrType::Generic(a))]));
+        for (sig, site) in [
+            (list.clone(), IrType::Int),
+            (list, IrType::Maybe(Box::new(IrType::Int))),
+            (record, IrType::CacheStats),
+        ] {
+            let checked = check_one_slot(&[a], sig, super::SiteSlot::Lowered(site), env);
+            assert!(
+                matches!(
+                    checked,
+                    Err((_, ipe_diagnostics::Diagnostic::CompilerBug { .. }))
+                ),
+                "a mismatched site must fail closed: {checked:?}"
+            );
+        }
+    }
+
+    /// A generic record signature instantiated at a record shape that lowering
+    /// folds to a runtime struct is judged on that struct's fields.
+    #[test]
+    fn a_record_signature_reads_the_fields_of_a_folded_record() {
+        let mut interner = Interner::new();
+        let a = interner.intern("a").expect("intern a");
+        let [evictions, hits, misses, header, rows] =
+            ["evictions", "hits", "misses", "header", "rows"]
+                .map(|n| interner.intern(n).expect("intern a field name"));
+        let ffi = BTreeSet::new();
+        let payloads = EnumPayloadTable::new();
+        let env = CloneEnv {
+            interner: &interner,
+            transparent_ffi: &ffi,
+            payloads: &payloads,
+        };
+        let stats = IrType::Record(BTreeMap::from([
+            (evictions, IrType::Int),
+            (hits, IrType::Generic(a)),
+            (misses, IrType::Int),
+        ]));
+        let checked = check_one_slot(
+            &[a],
+            stats,
+            super::SiteSlot::Lowered(IrType::CacheStats),
+            env,
         );
+        assert!(checked.is_ok(), "an Int field is Clone: {checked:?}");
+
+        let csv = IrType::Record(BTreeMap::from([
+            (header, IrType::List(Box::new(IrType::Generic(a)))),
+            (
+                rows,
+                IrType::List(Box::new(IrType::List(Box::new(IrType::Str)))),
+            ),
+        ]));
+        let checked = check_bounded_slot(
+            vec![(a, set_of(Bound::Copy))],
+            csv,
+            super::SiteSlot::Lowered(IrType::CsvDoc),
+            env,
+        );
+        assert!(
+            matches!(
+                checked,
+                Err((
+                    _,
+                    ipe_diagnostics::Diagnostic::Lower {
+                        msg: ipe_diagnostics::LowerError::CalleeBoundUnmet {
+                            demand: CalleeDemand::Copies,
+                            ..
+                        },
+                        ..
+                    }
+                ))
+            ),
+            "the folded struct's String field is not Copy: {checked:?}"
+        );
+    }
+
+    /// Lowering groups `Int -> (Int -> Int)` into one arrow; the callee's
+    /// result generic is still the remaining function, and is judged as one.
+    #[test]
+    fn a_regrouped_arrow_still_judges_every_generic() {
+        let a = ipe_intern::Symbol::from_raw(1);
+        let b = ipe_intern::Symbol::from_raw(2);
+        let param = IrType::Fun(vec![IrType::Generic(a)], Box::new(IrType::Generic(b)));
+        let ints = || vec![IrType::Int, IrType::Int];
+        with_env(|env| {
+            let boxed = IrType::Fun(ints(), Box::new(IrType::Int));
+            let checked =
+                check_one_slot(&[a, b], param.clone(), super::SiteSlot::Lowered(boxed), env);
+            assert!(
+                matches!(
+                    &checked,
+                    Err((
+                        _,
+                        ipe_diagnostics::Diagnostic::Lower {
+                            msg: ipe_diagnostics::LowerError::CalleeBoundUnmet { .. },
+                            ..
+                        }
+                    ))
+                ),
+                "a boxed-function result is not Clone: {checked:?}"
+            );
+            let shared = IrType::SharedFun(ints(), Box::new(IrType::Int));
+            let checked = check_one_slot(
+                &[a, b],
+                param.clone(),
+                super::SiteSlot::Lowered(shared),
+                env,
+            );
+            assert!(checked.is_ok(), "a shared function is Clone: {checked:?}");
+        });
+    }
+
+    /// A slot with no solved type, or a key read as `JsonVal`, is refused as a
+    /// never-fixed type, never as a part of one the user could rebuild.
+    #[test]
+    fn a_missing_type_is_refused_as_unfixed() {
+        let a = ipe_intern::Symbol::from_raw(1);
+        with_env(|env| {
+            let checked = check_one_slot(
+                &[a],
+                IrType::List(Box::new(IrType::Generic(a))),
+                super::SiteSlot::Unlowered(vec![], None),
+                env,
+            );
+            assert!(
+                matches!(
+                    checked,
+                    Err((
+                        _,
+                        ipe_diagnostics::Diagnostic::Lower {
+                            msg: ipe_diagnostics::LowerError::CalleeBoundUnmet {
+                                leaf: UnmetLeaf::Unfixed,
+                                ..
+                            },
+                            ..
+                        }
+                    ))
+                ),
+                "{checked:?}"
+            );
+            assert_eq!(
+                bound_met_by(env, Bound::OrdTotal, &IrType::Json),
+                Supply::Unmet {
+                    demand: CalleeDemand::Keys,
+                    leaf: UnmetLeaf::Unfixed,
+                }
+            );
+        });
     }
 
     /// Each bound reads its own bit and the bits it implies, and every bit has a bound.
@@ -1079,7 +1178,7 @@ mod tests {
                     bound_met_by(env, bound, &IrType::Float),
                     Supply::Unmet {
                         demand: CalleeDemand::Keys,
-                        leaf: "Float".into(),
+                        leaf: UnmetLeaf::from("Float"),
                     },
                     "{bound:?}"
                 );

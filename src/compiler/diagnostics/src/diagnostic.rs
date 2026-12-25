@@ -2243,28 +2243,6 @@ impl From<Box<str>> for UnmetLeaf {
     }
 }
 
-/// The IPE-L0164 remedy for the blamed part `leaf` under `demand`.
-fn unmet_leaf_help(demand: CalleeDemand, leaf: &UnmetLeaf) -> Box<str> {
-    match (leaf, demand) {
-        (UnmetLeaf::Unfixed, _) => {
-            "nothing fixes this value's type: give it a concrete one with a \
-             type annotation that names it, on the definition that passes it."
-                .into()
-        }
-        (UnmetLeaf::Named(leaf), CalleeDemand::Keys) => format!(
-            "a `{leaf}` value cannot be a `Set` element or a `Dict` key: key by an `Int`, \
-             `String`, `Char`, or `Bool` instead."
-        )
-        .into_boxed_str(),
-        (UnmetLeaf::Named(leaf), _) => format!(
-            "a `{leaf}` value cannot be copied, compared, or shared, so build each one where \
-             it is needed instead: for tasks, build each task inside a function, e.g. \
-             `List.map (\\_ -> Io.println \"x\") (List.range 1 3)`."
-        )
-        .into_boxed_str(),
-    }
-}
-
 /// The decoder family whose `succeed` a refused constructor was given, as IPE-L0121 names it.
 ///
 /// Each family names its own `succeed` and `map2`, so the remedy a refusal
@@ -4357,6 +4335,44 @@ pub fn inadmissible_msg_message(app: AppShape, field: &str, leaf: ModelLeaf) -> 
     }
 }
 
+/// The IPE-L0164 remedy for the blamed part `leaf` under `demand`.
+///
+/// A never-fixed type is cleared by stating it; a named one by not asking the
+/// value for what its type lacks.
+fn unmet_leaf_help(demand: CalleeDemand, leaf: &UnmetLeaf) -> Box<str> {
+    let UnmetLeaf::Named(leaf) = leaf else {
+        let example = match demand {
+            CalleeDemand::Keys => "keys : Set String",
+            CalleeDemand::Copies
+            | CalleeDemand::Compares
+            | CalleeDemand::SharesAcrossThreads
+            | CalleeDemand::ReadsAsRow => "empty : List String",
+        };
+        return format!(
+            "nothing fixes this value's type: give it a concrete one with a type annotation \
+             that names it, on the definition that passes it, e.g. `{example}`."
+        )
+        .into_boxed_str();
+    };
+    match demand {
+        CalleeDemand::Keys => format!(
+            "a `{leaf}` value cannot be a `Set` element or a `Dict` key: use a key type that \
+             has equality and order: `String`, `Int`, `Char`, or `Bool`."
+        )
+        .into_boxed_str(),
+        CalleeDemand::Compares => "compare the data the value holds or produces instead, e.g. \
+                                   run each decoder and compare its results."
+            .into(),
+        CalleeDemand::ReadsAsRow => "pass a database row, such as a `Dict String String`.".into(),
+        CalleeDemand::Copies | CalleeDemand::SharesAcrossThreads => format!(
+            "a `{leaf}` value cannot be copied, compared, or shared, so build each one \
+             where it is needed instead: for tasks, build each task inside a function, \
+             e.g. `List.map (\\_ -> Io.println \"x\") (List.range 1 3)`."
+        )
+        .into_boxed_str(),
+    }
+}
+
 #[allow(clippy::too_many_lines)] // one help arm per lowerer diagnostic variant
 fn lower_help(msg: &LowerError) -> Vec<HelpLine> {
     match msg {
@@ -5494,6 +5510,18 @@ mod unmet_leaf_help_tests {
             "{help}"
         );
         assert!(!help.contains("task"), "{help}");
+    }
+
+    /// A refused comparison and a refused row each name their own way out.
+    #[test]
+    fn a_refused_comparison_or_row_names_its_own_remedy() {
+        let compared = unmet_leaf_help(CalleeDemand::Compares, &UnmetLeaf::from("Decoder"));
+        assert!(compared.contains("compare the data"), "{compared}");
+        assert!(!compared.contains("task"), "{compared}");
+
+        let row = unmet_leaf_help(CalleeDemand::ReadsAsRow, &UnmetLeaf::from("List"));
+        assert!(row.contains("`Dict String String`"), "{row}");
+        assert!(!row.contains("task"), "{row}");
     }
 }
 

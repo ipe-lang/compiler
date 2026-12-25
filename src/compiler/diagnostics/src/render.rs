@@ -3907,8 +3907,8 @@ mod tests {
     use super::*;
     use crate::code::{IPE_I0001, IPE_N0001, IPE_P0050, IPE_T0001};
     use crate::diagnostic::{
-        Candidates, Diagnostic, EditTarget, Expected, ExpectedSet, ModuleFile, ParseError,
-        SortedNames,
+        CalleeDemand, Candidates, Diagnostic, EditTarget, Expected, ExpectedSet, ModuleFile,
+        ParseError, SortedNames,
     };
     use crate::suggest;
 
@@ -3928,6 +3928,36 @@ mod tests {
         suggest::rank(&query, universe, policy)
             .hits
             .into_boxed_slice()
+    }
+
+    /// The help lines of the IPE-L0164 refusal of `demand` on `leaf`.
+    fn callee_bound_help(demand: CalleeDemand, leaf: UnmetLeaf) -> String {
+        let diagnostic = Diagnostic::Lower {
+            span: Span::new(0, 1),
+            msg: LowerError::CalleeBoundUnmet {
+                callee: "f".into(),
+                demand,
+                leaf,
+            },
+        };
+        format!("{:?}", diagnostic.help())
+    }
+
+    /// Each refusal prints the remedy that clears it: a never-fixed type is stated,
+    /// an unusable key is replaced, and only a value that cannot be copied is
+    /// told to be rebuilt where it is needed.
+    #[test]
+    fn callee_bound_remedy_matches_the_refusal() {
+        let unfixed = callee_bound_help(CalleeDemand::Copies, UnmetLeaf::Unfixed);
+        assert!(unfixed.contains("annotation"), "{unfixed}");
+        assert!(!unfixed.contains("task"), "{unfixed}");
+
+        let key = callee_bound_help(CalleeDemand::Keys, UnmetLeaf::from("Float"));
+        assert!(key.contains("key type"), "{key}");
+        assert!(!key.contains("task"), "{key}");
+
+        let task = callee_bound_help(CalleeDemand::Copies, UnmetLeaf::from("Task"));
+        assert!(task.contains("task"), "{task}");
     }
 
     /// A bidi override or zero-width character named in a diagnostic is shown
