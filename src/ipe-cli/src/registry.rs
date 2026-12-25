@@ -1,10 +1,10 @@
 //! The registry Pages read-path: an HTTP fast-path over the static
-//! `ipe-registry` GitHub Pages API, with a git-checkout fallback.
+//! registry GitHub Pages API, with a git-checkout fallback.
 //!
-//! The authoritative registry is a git repository (`arthurmaciel/ipe-registry`)
+//! The authoritative registry is a git repository (`ipe-lang/registry`)
 //! holding one `packages/<name>.toml` per package and one advisory TOML per
 //! advisory. A `pages.yml` Action mirrors that tree to a static JSON read API at
-//! `IPE_REGISTRY_URL` (default `https://arthurmaciel.github.io/ipe-registry`):
+//! `IPE_REGISTRY_URL` (default `https://ipe-lang.github.io/registry`):
 //! `/packages/<name>.json`, `/advisories/index.json`, `/advisories/<id>.json`.
 //!
 //! # The fast-path is an optimisation, never the trust root
@@ -37,8 +37,10 @@ use crate::net::{HttpsUrl, UrlError};
 const REGISTRY_URL_ENV: &str = ipe_env::registry::REGISTRY_URL.name();
 
 /// The default registry Pages read API base URL when [`REGISTRY_URL_ENV`] is
-/// unset — the GitHub Pages site generated from `arthurmaciel/ipe-registry`.
-const DEFAULT_REGISTRY_URL: &str = "https://arthurmaciel.github.io/ipe-registry";
+/// unset — the GitHub Pages site generated from `ipe-lang/registry`. The
+/// documented default of [`ipe_env::registry::REGISTRY_URL`] is the one source,
+/// so the reference docs and the fetched base cannot drift apart.
+const DEFAULT_REGISTRY_URL: &str = ipe_env::registry::REGISTRY_URL.doc().default;
 
 /// The `Accept` media type for the static JSON read API.
 const JSON_ACCEPT: &str = "application/json";

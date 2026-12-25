@@ -54,11 +54,11 @@
 # tracked in the deferred issue and is NOT wired here; provisioning the key alone
 # does not by itself make the commit Verified.
 #   var     IPE_SMOKE_INDEX_REPO        <owner>/<name> the PR targets
-#                                       (default arthurmaciel/ipe-registry).
+#                                       (default ipe-lang/registry).
 #   var     IPE_SMOKE_FORK              fork owner the publish branch is pushed to
 #                                       (default: the index repo owner).
 #   var     IPE_SMOKE_REGISTRY_URL      Pages read API base
-#                                       (default https://arthurmaciel.github.io/ipe-registry).
+#                                       (default https://ipe-lang.github.io/registry).
 #   var     IPE_SMOKE_SOURCE_REPO       disposable repo whose HEAD the entry pins
 #                                       (default: <fork>/ipe-registry-smoke-probe).
 #   var     IPE_SMOKE_BAD_SOURCE_REPO   disposable repo for the negative leg's bad

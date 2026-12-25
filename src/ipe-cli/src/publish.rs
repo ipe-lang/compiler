@@ -141,7 +141,7 @@ struct Args {
 
 /// The real curated index repository. A `--index` override retargets the PR (a
 /// fork, a fixture) without changing any computed bytes.
-const DEFAULT_INDEX_REPO: &str = "arthurmaciel/ipe-registry";
+const DEFAULT_INDEX_REPO: &str = "ipe-lang/registry";
 
 /// `ipe package publish [--dry-run] [--index <repo>] [--source <url>] [--rev <sha>]`
 /// — run the gate, compute the index entry, and open (or, under `--dry-run`,
@@ -2423,6 +2423,23 @@ mod tests {
     fn index_repo_name_takes_the_last_segment() {
         assert_eq!(index_repo_name("arthurmaciel/ipe-registry"), "ipe-registry");
         assert_eq!(index_repo_name("ipe-registry"), "ipe-registry");
+    }
+
+    /// The default PR target and the default read API are one registry: the
+    /// Pages site `https://<owner>.github.io/<repo>` that `ipe-lang/registry`
+    /// publishes. A drift between them sends publishes to one repository while
+    /// `ipe add` reads another, so a published package reads as "not in the
+    /// index".
+    #[test]
+    fn the_default_index_repo_is_the_registry_the_default_read_api_mirrors() {
+        assert_eq!(DEFAULT_INDEX_REPO, "ipe-lang/registry");
+        let (owner, repo) = DEFAULT_INDEX_REPO
+            .split_once('/')
+            .unwrap_or((DEFAULT_INDEX_REPO, ""));
+        assert_eq!(
+            ipe_env::registry::REGISTRY_URL.doc().default,
+            format!("https://{owner}.github.io/{repo}")
+        );
     }
 
     #[test]

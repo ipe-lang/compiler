@@ -53,11 +53,11 @@
 #                          rights on IPE_SMOKE_INDEX_REPO and IPE_SMOKE_FORK.
 #                          NEVER logged. REQUIRED.
 #   IPE_SMOKE_INDEX_REPO   <owner>/<name> of the registry the PR targets.
-#                          Default: arthurmaciel/ipe-registry (production).
+#                          Default: ipe-lang/registry (production).
 #   IPE_SMOKE_FORK         <owner> of the fork `ipe package publish` pushes the
 #                          publish branch to. Default: the index repo's owner.
 #   IPE_REGISTRY_URL       Pages read API base the resolver checks. Default:
-#                          https://arthurmaciel.github.io/ipe-registry.
+#                          https://ipe-lang.github.io/registry.
 #   IPE_SMOKE_PACKAGE      reserved disposable package name. Default:
 #                          ipe-registry-smoke-probe.
 #   IPE_SMOKE_SOURCE_REPO  <owner>/<name> of the disposable git repo whose HEAD
@@ -112,10 +112,10 @@ SMOKE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SMOKE_DIR/lib/smoke-inputs.sh"
 FIXTURES="$(cd "$SMOKE_DIR/../../.." && pwd)/tests/fixtures/registry-smoke"
 
-INDEX_REPO="$(parse_repo_slug IPE_SMOKE_INDEX_REPO "${IPE_SMOKE_INDEX_REPO:-arthurmaciel/ipe-registry}")"
+INDEX_REPO="$(parse_repo_slug IPE_SMOKE_INDEX_REPO "${IPE_SMOKE_INDEX_REPO:-ipe-lang/registry}")"
 INDEX_OWNER="${INDEX_REPO%%/*}"
 FORK_OWNER="$(parse_gh_owner IPE_SMOKE_FORK "${IPE_SMOKE_FORK:-$INDEX_OWNER}")"
-REGISTRY_URL="$(parse_https_url IPE_REGISTRY_URL "${IPE_REGISTRY_URL:-https://arthurmaciel.github.io/ipe-registry}")"
+REGISTRY_URL="$(parse_https_url IPE_REGISTRY_URL "${IPE_REGISTRY_URL:-https://ipe-lang.github.io/registry}")"
 PACKAGE="$(parse_package_name IPE_SMOKE_PACKAGE "${IPE_SMOKE_PACKAGE:-$PROBE_DEFAULT_NAME}")"
 SOURCE_REPO="$(parse_repo_slug IPE_SMOKE_SOURCE_REPO "${IPE_SMOKE_SOURCE_REPO:-$FORK_OWNER/$PACKAGE}")"
 POLL_SECS="$(parse_poll_secs IPE_SMOKE_POLL_SECS "${IPE_SMOKE_POLL_SECS:-600}")"
@@ -147,7 +147,7 @@ BAD_BRANCH="publish/${BAD_PACKAGE}-${BAD_VERSION}"
   "IPE_SMOKE_TOKEN is unset — the live push-path needs a publish token (a repo secret). \
 This is the infra the run requires; see this script's header."
 
-if [ "$INDEX_REPO" = "arthurmaciel/ipe-registry" ]; then
+if [ "$INDEX_REPO" = "ipe-lang/registry" ]; then
   log "targeting the PRODUCTION registry with reserved package '$PACKAGE' (no staging repo configured)."
   log "set IPE_SMOKE_INDEX_REPO + IPE_REGISTRY_URL to a staging mirror to avoid touching production."
 else
