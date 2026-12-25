@@ -45,7 +45,9 @@ suite =
         , Test.test "positive parse succeeds" (\_ -> Test.ok (parsePositive 7))
         , Test.test "non-positive parse fails" (\_ -> Test.err (parsePositive 0))
         , Test.test "membership is true" (\_ -> Test.isTrue (List.member 2 [ 1, 2, 3 ]))
-        , Test.fuzz (Fuzz.intRange (-1000000) 1000000) "doubling is always even"
+        , Test.fuzz
+            (Fuzz.intRange (-1000000) 1000000)
+            "doubling is always even"
             (\n -> Test.equal 0 (modBy 2 (doubled n)))
         ]
 

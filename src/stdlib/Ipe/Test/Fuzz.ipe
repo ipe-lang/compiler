@@ -433,23 +433,23 @@ verdict property value =
 -- ─── Runner ──────────────────────────────────────────────────────────────────
 -- | The runner behind `Test.fuzz` and `Test.fuzzWith`; call those instead.
 --
--- `runProperty runs seed name fuzzer property` checks `property` (`Nothing`
--- when it holds, `Just reason` when it fails) on `runs` drawn values and
--- returns `Nothing` when every one holds, else the lines of the failure
--- report. The first run draws from `seed`, or from a hash of `name` when
--- `seed` is `Nothing`.
-runProperty : Int -> Maybe Int -> String -> Fuzzer a -> (a -> Maybe String) -> Maybe (List String)
-runProperty runs seed name fuzzer property =
+-- `runProperty runs seed name show fuzzer property` checks `property`
+-- (`Nothing` when it holds, `Just reason` when it fails) on `runs` drawn
+-- values and returns `Nothing` when every one holds, else the lines of the
+-- failure report, with the counterexample rendered by `show`. The first run
+-- draws from `seed`, or from a hash of `name` when `seed` is `Nothing`.
+runProperty : Int -> Maybe Int -> String -> (a -> String) -> Fuzzer a -> (a -> Maybe String) -> Maybe (List String)
+runProperty runs seed name show fuzzer property =
     if runs < 1 || runs > runsCeiling then
         Just [ "runs must be between 1 and " ++ String.fromInt runsCeiling ++ ", got " ++ String.fromInt runs ]
 
     else
         case seed of
             Just first ->
-                runLoop runs fuzzer property first 1 0
+                runLoop runs show fuzzer property first 1 0
 
             Nothing ->
-                runLoop runs fuzzer property (nameSeed name) 1 0
+                runLoop runs show fuzzer property (nameSeed name) 1 0
 
 
 -- The seed of the run after the one drawn from `seed`. It hashes the seed's
@@ -460,8 +460,8 @@ nextSeed seed =
     nameSeed (String.fromInt seed)
 
 
-runLoop : Int -> Fuzzer a -> (a -> Maybe String) -> Int -> Int -> Int -> Maybe (List String)
-runLoop runs fuzzer property seed n discards =
+runLoop : Int -> (a -> String) -> Fuzzer a -> (a -> Maybe String) -> Int -> Int -> Int -> Maybe (List String)
+runLoop runs show fuzzer property seed n discards =
     if n > runs then
         Nothing
 
@@ -485,15 +485,15 @@ runLoop runs fuzzer property seed n discards =
                     ]
 
             Ok Nothing ->
-                runLoop runs fuzzer property (nextSeed seed) n (discards + 1)
+                runLoop runs show fuzzer property (nextSeed seed) n (discards + 1)
 
             Ok (Just ( value, choices )) ->
                 case verdict property value of
                     Nothing ->
-                        runLoop runs fuzzer property (nextSeed seed) (n + 1) discards
+                        runLoop runs show fuzzer property (nextSeed seed) (n + 1) discards
 
                     Just reason ->
-                        Just (report seed n runs (shrinkLoop fuzzer property (Delete 8 0) False 0 0 value choices reason))
+                        Just (report show seed n runs (shrinkLoop fuzzer property (Delete 8 0) False 0 0 value choices reason))
 
 
 -- ─── Shrinking ───────────────────────────────────────────────────────────────
@@ -653,12 +653,12 @@ lexLess a b =
 
 
 -- ─── Report ──────────────────────────────────────────────────────────────────
-report : Int -> Int -> Int -> Shrunk a -> List String
-report seed n runs shrunk =
+report : (a -> String) -> Int -> Int -> Int -> Shrunk a -> List String
+report show seed n runs shrunk =
     case shrunk of
         Shrunk value _ reason steps limited ->
             [ seedLine seed n runs ++ ", shrunk in " ++ String.fromInt steps ++ " steps" ++ limitNote limited
-            , "counterexample: " ++ errorToString value
+            , "counterexample: " ++ show value
             , reason
             ]
 

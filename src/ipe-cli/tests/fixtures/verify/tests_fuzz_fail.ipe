@@ -37,23 +37,43 @@ wide n =
 
 tests : List Test
 tests =
-    [ Test.fuzzWith { runs = 0, seed = Nothing } Fuzz.bool "zero runs are refused"
+    [ Test.fuzzWith
+        { runs = 0, seed = Nothing }
+        Fuzz.bool
+        "zero runs are refused"
         (\_ -> Test.pass)
-    , Test.fuzzWith { runs = 10001, seed = Nothing } Fuzz.bool "runs past the ceiling are refused"
+    , Test.fuzzWith
+        { runs = 10001, seed = Nothing }
+        Fuzz.bool
+        "runs past the ceiling are refused"
         (\_ -> Test.pass)
-    , Test.fuzz (Fuzz.filter (\_ -> False) (Fuzz.intRange 0 10)) "a filter that rejects every value fails"
+    , Test.fuzz
+        (Fuzz.filter (\_ -> False) (Fuzz.intRange 0 10))
+        "a filter that rejects every value fails"
         (\_ -> Test.pass)
-    , Test.fuzz (deep 0) "an endless andThen nesting fails"
+    , Test.fuzz
+        (deep 0)
+        "an endless andThen nesting fails"
         (\_ -> Test.pass)
-    , Test.fuzz (Fuzz.list (Fuzz.intRange 0 255)) "a property false for every list shrinks to the empty list"
+    , Test.fuzz
+        (Fuzz.list (Fuzz.intRange 0 255))
+        "a property false for every list shrinks to the empty list"
         (\_ -> Test.fail "always false")
-    , Test.fuzz (Fuzz.intRange 0 1000000) "a property false from 1000 shrinks to 1000"
+    , Test.fuzz
+        (Fuzz.intRange 0 1000000)
+        "a property false from 1000 shrinks to 1000"
         (\x -> Test.isTrue (x < 1000))
-    , Test.fuzz (Fuzz.filter isEven (Fuzz.intRange 0 1000000)) "a shrunk filtered value keeps the filter"
+    , Test.fuzz
+        (Fuzz.filter isEven (Fuzz.intRange 0 1000000))
+        "a shrunk filtered value keeps the filter"
         (\x -> Test.isTrue (x < 10))
-    , Test.fuzz (Fuzz.intRange 0 1000000) "a tripping property is shrunk and reported"
+    , Test.fuzz
+        (Fuzz.intRange 0 1000000)
+        "a tripping property is shrunk and reported"
         (\x -> Test.isTrue (x * maxInt >= 0))
-    , Test.fuzz (wide 100) "shrinking stops at its evaluation ceiling"
+    , Test.fuzz
+        (wide 100)
+        "shrinking stops at its evaluation ceiling"
         (\xs -> Test.isFalse (List.all (\x -> x >= 1000000) xs))
     ]
 
