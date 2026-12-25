@@ -1638,6 +1638,9 @@ fn listen_ceilings() -> Result<ListenCeilings, crate::system::EnvCeilingRefusal>
 pub(crate) enum RequestRejection {
     /// The body exceeds the request-body ceiling.
     PayloadTooLarge,
+    /// The body is not UTF-8 text: a request body reaches its handler as
+    /// `String`, so bytes with no text reading are refused, never replaced.
+    BodyNotText,
     /// The path or query is not a well-formed URL (a malformed escape, decoded
     /// bytes that are not UTF-8, an over-cap component or too many query
     /// pairs), or the headers have no one reading (a repeated singleton, a
@@ -1664,6 +1667,10 @@ impl RequestRejection {
             Self::PayloadTooLarge => (
                 axum::http::StatusCode::PAYLOAD_TOO_LARGE,
                 "Payload Too Large",
+            ),
+            Self::BodyNotText => (
+                axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Unsupported Media Type",
             ),
             Self::BadRequest => (axum::http::StatusCode::BAD_REQUEST, "Bad Request"),
             Self::Unavailable => (
@@ -2896,8 +2903,9 @@ fn remote_address(
 /// Returns the `RequestRejection` when the request must be turned away before
 /// the handler runs: a request without the listener's parse is `Unparsed`, one
 /// `pattern` does not match is `Unrouted`, an oversize body is
-/// `PayloadTooLarge`. Rejecting here ensures a handler never sees a lossily
-/// decoded URL, an empty parameter table or a silently-truncated body.
+/// `PayloadTooLarge`, a body that is not UTF-8 is `BodyNotText`. Rejecting
+/// here ensures a handler never sees a lossily decoded URL or body, an empty
+/// parameter table or a silently-truncated body.
 async fn build_request(
     req: axum::extract::Request,
     pattern: &crate::encoding::ServerPattern,
@@ -2964,9 +2972,7 @@ async fn build_request(
         return Err(RequestRejection::PayloadTooLarge);
     }
     let body = match axum::body::to_bytes(body, cap).await {
-        #[allow(clippy::disallowed_methods)]
-        // a request body reaches the handler as `String` text, not a URL component
-        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Ok(b) => request_body_text(b)?,
         // to_bytes-with-limit fails almost exclusively on cap-exceeded; a
         // transport read error means the client is already gone so the status
         // is moot. Either way never hand the handler a silently-truncated body.
@@ -2986,6 +2992,13 @@ async fn build_request(
         },
         handshake,
     ))
+}
+
+/// The request body as the handler's `String`: the strict UTF-8 reading of
+/// its bytes, or `BodyNotText`. Never a replacement character standing in for
+/// a byte.
+fn request_body_text(bytes: axum::body::Bytes) -> Result<String, RequestRejection> {
+    String::from_utf8(Vec::from(bytes)).map_err(|_| RequestRejection::BodyNotText)
 }
 
 /// What a WebSocket upgrade of the request needs from its head, scoped as one
@@ -4712,6 +4725,21 @@ fn ws_away_close() -> axum::extract::ws::Message {
     }))
 }
 
+/// The close frame for a binary frame that is not UTF-8 text: 1007, invalid
+/// frame payload data.
+fn ws_not_text_close() -> axum::extract::ws::Message {
+    axum::extract::ws::Message::Close(Some(axum::extract::ws::CloseFrame {
+        code: axum::extract::ws::close_code::INVALID,
+        reason: "binary frame is not UTF-8 text".into(),
+    }))
+}
+
+/// A binary frame's bytes as the `String` `onMessage` receives: the strict
+/// UTF-8 reading, or `None`.
+fn binary_frame_text(bytes: axum::body::Bytes) -> Option<String> {
+    String::from_utf8(Vec::from(bytes)).ok()
+}
+
 /// The close frame a gated WebSocket sends once its credentials no longer hold.
 fn ws_denied_close() -> axum::extract::ws::Message {
     axum::extract::ws::Message::Close(Some(axum::extract::ws::CloseFrame {
@@ -4888,15 +4916,13 @@ async fn ws_loop<E, S>(
                         ws_send_close(&mut socket, ws_denied_close()).await;
                         break;
                     }
-                    // Convert binary frame bytes to String via UTF-8 (lossy): Ipê's
-                    // String invariant is valid UTF-8; non-UTF-8 binary replaces
-                    // malformed sequences with U+FFFD rather than producing an
-                    // ill-formed String. The server `onMessage` callback receives a
-                    // uniform `String` for both text and binary frames; applications
-                    // that need lossless binary round-trips should use a text+base64
-                    // encoding at the Ipê level.
-                    #[allow(clippy::disallowed_methods)] // a binary frame reaches `onMessage` as `String` text
-                    let s = String::from_utf8_lossy(&b).into_owned();
+                    // `onMessage` receives `String` for text and binary frames
+                    // alike: a binary frame with no UTF-8 reading closes the
+                    // socket with 1007, never reaches it with bytes replaced.
+                    let Some(s) = binary_frame_text(b) else {
+                        ws_send_close(&mut socket, ws_not_text_close()).await;
+                        break;
+                    };
                     let handled = work
                         .unless_cancelled(
                             credentials.scoped(|| (cfg.onMessage)(WsHandle::WebSocketServer(id), s)),
@@ -7084,6 +7110,82 @@ mod tests {
             let error = error.clone();
             Box::pin(async move { IpeResult::Err(error) }) as IpeTask<IpeError, ServerResponse>
         })
+    }
+
+    /// A `POST /echo` route answering its request body, counting its runs.
+    fn echo_body_route(runs: Arc<std::sync::atomic::AtomicUsize>) -> ServerRoute {
+        server_post::<IpeError, _>("/echo".to_owned(), move |req: ServerRequest| {
+            runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move { IpeResult::Ok(server_text(req.body)) })
+                as IpeTask<IpeError, ServerResponse>
+        })
+    }
+
+    /// A body with no UTF-8 reading is refused with `415` before its handler
+    /// runs, and nothing of it is echoed; a UTF-8 body reaches the handler
+    /// byte for byte.
+    #[tokio::test]
+    #[allow(clippy::expect_used)] // test: the fixed requests build and their bodies read
+    async fn a_body_that_is_not_utf8_is_refused_before_its_handler() {
+        use tower::ServiceExt;
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = served(vec![echo_body_route(Arc::clone(&runs))]).await;
+        let post = |body: &'static [u8]| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/echo")
+                .body(axum::body::Body::from(body))
+                .expect("test request builds")
+        };
+        let refused = match app.clone().oneshot(post(b"ok\xFFtail")).await {
+            Ok(r) => r,
+            Err(e) => match e {},
+        };
+        assert_eq!(
+            refused.status(),
+            axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+        let echoed = axum::body::to_bytes(refused.into_body(), 1 << 16)
+            .await
+            .expect("the refusal reads");
+        assert!(
+            !echoed.windows(4).any(|w| w == b"tail")
+                && !echoed.windows(3).any(|w| w == "\u{FFFD}".as_bytes()),
+            "the refusal echoes nothing of the body"
+        );
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let text = "a\u{e9}\u{20ac}\u{1F600}";
+        let accepted = match app.oneshot(post(text.as_bytes())).await {
+            Ok(r) => r,
+            Err(e) => match e {},
+        };
+        assert_eq!(accepted.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(accepted.into_body(), 1 << 16)
+            .await
+            .expect("the answer reads");
+        assert_eq!(body.as_ref(), text.as_bytes());
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A binary WebSocket frame reaches `onMessage` only as its exact UTF-8
+    /// text; one with no UTF-8 reading has none, and closes with 1007.
+    #[test]
+    fn a_binary_frame_reaches_on_message_only_as_its_exact_text() {
+        let text = "a\u{e9}\u{20ac}\u{1F600}";
+        assert_eq!(
+            binary_frame_text(axum::body::Bytes::from_static(text.as_bytes())),
+            Some(text.to_owned())
+        );
+        assert_eq!(
+            binary_frame_text(axum::body::Bytes::from_static(b"ok\xFF")),
+            None
+        );
+        assert!(matches!(
+            ws_not_text_close(),
+            axum::extract::ws::Message::Close(Some(ref frame))
+                if frame.code == axum::extract::ws::close_code::INVALID
+        ));
     }
 
     /// The child half of [`failed_handler_logs_one_line_without_request_data`]:

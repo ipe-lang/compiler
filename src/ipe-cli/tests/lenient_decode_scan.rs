@@ -67,8 +67,6 @@ const LOSSY_TEXT_SITES: &[(&str, usize)] = &[
     // CSV writer output: the writer is fed only `String` cells and an
     // `AsciiDelimiter`, so its bytes are UTF-8 by construction.
     ("src/csv.rs", 1),
-    // A request body and a WebSocket binary frame.
-    ("src/server.rs", 2),
 ];
 
 /// The lenient query readers that are methods, matched by name.
