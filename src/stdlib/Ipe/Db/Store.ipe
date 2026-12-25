@@ -2867,8 +2867,8 @@ readCells conn store cond =
 -- `NULL`; every scalar becomes its text form (an integer in decimal, a float
 -- through `String.fromFloat`, a boolean as `"true"`/`"false"`, text verbatim),
 -- the same text the codec's per-column parser reads. `Config.int` is tried
--- before `Config.float`, so an integral float inside the `Int` range renders as
--- its `Int` (`3.0` is `"3"`, `-0.0` is `"0"`): the rule the raw reads apply
+-- before `Config.float`, so an integral float of magnitude below `2^53` renders
+-- as its `Int` (`3.0` is `"3"`, `-0.0` is `"0"`): the rule the raw reads apply
 -- through the same runtime function, so every read path gives a cell one text.
 cellsDecoder : Decoder Row
 cellsDecoder =
@@ -5720,6 +5720,14 @@ sqlTextLiteral value =
 -- `migrations` to obtain the full ordered entry list instead. Fails closed if
 -- the DDL cannot be built from validated identifiers (no SQL is issued in that
 -- case). Idempotent: the ledger applies the migration once and records it.
+--
+-- Changing a record after the first run: `create` does not add columns. The
+-- migration's SQL comes from the store's record, codec, keys and column
+-- settings, so once the table is created, changing those makes `create` fail
+-- with a `checksum mismatch` and leave the table as it was. Either undo the
+-- change, start with an empty database, or keep the data by replacing `create`
+-- with your own `Db.migrate` list: the applied entries exactly as `migrations`
+-- returned them before the change, then a new entry that alters the table.
 create : Db -> Store a -> Task Error (List String)
 create conn store =
     case migrations store of

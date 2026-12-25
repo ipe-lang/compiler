@@ -228,44 +228,111 @@ pub fn json_decode_string<E: crate::DecodeErrorSink + 'static>() -> Decoder<E, S
         vec![],
     )
 }
-/// The `i64` an integral float denotes, or `None` when it is fractional or out of range.
+/// The first magnitude at which an `f64` no longer names one integer: `2^53`.
+const EXACT_INT_BOUND: f64 = 9_007_199_254_740_992.0;
+
+/// The `i64` an integral float denotes, or `None` when it is fractional or its
+/// magnitude is `2^53` or more.
 ///
-/// Both bounds are *strict* because f64 cannot distinguish a boundary from its
-/// out-of-range neighbour: `i64::MAX` rounds up to the float `2^63` and
-/// `i64::MIN - 1` rounds to the float `-2^63`, so a closed interval would admit
-/// an out-of-range integer as the limit — a silent wrong value. An exact
-/// `i64::MIN`/`i64::MAX` arrives as an integer through `Number::as_i64`; this
-/// only admits the open interval `(-2^63, 2^63)`. `NaN` and the infinities have
-/// a `NaN` fraction, so they are `None`. The JSON `Int` decoder and the Db
-/// row's float-cell text share it, so a row cell reads the same through either
-/// path.
+/// From `2^53` on, neighbouring integers round to one float (`2^53 + 1` reads as
+/// `2^53`), so such a float names no one integer and admitting it would yield a
+/// silently wrong value. An integer written in digits arrives as an integer
+/// through `Number::as_i64` and keeps the full `i64` range. `NaN` and the
+/// infinities have a `NaN` fraction, so they are `None`. It is the one rule by
+/// which a float is read as an `Int`: [`int_of`] (the JSON and Db `Int`
+/// decoders) and the Db row's float-cell text share it, so a row cell reads the
+/// same through every path.
 pub(crate) fn integral_i64(f: f64) -> Option<i64> {
-    if f.fract() != 0.0 {
+    if f.fract() != 0.0 || f.abs() >= EXACT_INT_BOUND {
         return None;
     }
-    // `f64_trunc_to_i64` admits `[-2^63, 2^63)`; of an integral float only
-    // `-2^63` itself reads as `i64::MIN`, the ambiguous lower edge.
-    crate::narrow::f64_trunc_to_i64(f).filter(|&i| i != i64::MIN)
+    crate::narrow::f64_trunc_to_i64(f)
+}
+
+/// Why a JSON number or a decimal text reads as no `Int`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IntRefusal {
+    /// The number has a fraction.
+    Fractional,
+    /// A whole number outside the `i64` range, or a float form of magnitude
+    /// `2^63` or more.
+    OutOfRange,
+    /// A float form of magnitude `2^53` or more, inside the `i64` range.
+    Inexact,
+    /// A text that is not a whole number written in digits.
+    #[cfg(feature = "db")]
+    NotDigits,
+}
+
+impl IntRefusal {
+    /// The decode error text; it never names the input's value.
+    pub(crate) const fn text(self) -> &'static str {
+        match self {
+            Self::Fractional => "expected int, got a non-integer number",
+            Self::OutOfRange => "expected int, got an integer outside the Int range",
+            Self::Inexact => "expected int, got a float-form number too large to be exact",
+            #[cfg(feature = "db")]
+            Self::NotDigits => "expected int, got a string that is not a whole number in digits",
+        }
+    }
+}
+
+/// The `Int` a JSON number denotes: an integer in the `i64` range, or a float
+/// form [`integral_i64`] reads exactly (`1.0`, `1e3`).
+pub(crate) fn int_of(n: &serde_json::Number) -> Result<i64, IntRefusal> {
+    if let Some(i) = n.as_i64() {
+        return Ok(i);
+    }
+    // An unsigned integer `as_i64` refused is past `i64::MAX`.
+    if n.is_u64() {
+        return Err(IntRefusal::OutOfRange);
+    }
+    // Every remaining number is held as a finite float.
+    let Some(f) = n.as_f64() else {
+        return Err(IntRefusal::OutOfRange);
+    };
+    if let Some(i) = integral_i64(f) {
+        return Ok(i);
+    }
+    Err(if f.fract() != 0.0 {
+        IntRefusal::Fractional
+    } else if f.abs() >= 9_223_372_036_854_775_808.0 {
+        IntRefusal::OutOfRange
+    } else {
+        IntRefusal::Inexact
+    })
+}
+
+/// The `Int` a decimal text denotes: signed digits, optionally followed by a
+/// fraction of zeros (`"3"`, `"-3.0"`), over the full `i64` range.
+///
+/// Read from the digits, never through a float: parsing as `f64` first rounds
+/// `"4503599627370496.2"` to a whole number and would return another value.
+#[cfg(feature = "db")]
+pub(crate) fn int_of_text(text: &str) -> Result<i64, IntRefusal> {
+    let whole = match text.split_once('.') {
+        None => text,
+        Some((whole, zeros)) if !zeros.is_empty() && zeros.bytes().all(|b| b == b'0') => whole,
+        Some(_) => return Err(IntRefusal::NotDigits),
+    };
+    whole.parse::<i64>().map_err(|e| {
+        use std::num::IntErrorKind::{NegOverflow, PosOverflow};
+        if matches!(e.kind(), PosOverflow | NegOverflow) {
+            IntRefusal::OutOfRange
+        } else {
+            IntRefusal::NotDigits
+        }
+    })
 }
 
 pub fn json_decode_int<E: crate::DecodeErrorSink + 'static>() -> Decoder<E, i64> {
     Decoder::new(
         // Parse-don't-validate: an integer decoder yields an integer or a typed
-        // rejection — never a silently truncated value. A fractional number
-        // (`1.5`) or a magnitude past `i64` (`1e21`) is malformed input for an
-        // `Int` field, so it fails closed rather than smuggling in a lossily
-        // coerced value. An integral JSON number written in float form (`1.0`)
-        // still decodes, matching a caller's intent. `serde_json::Number::as_i64`
-        // performs exactly this: `Some` iff the number is an integer in range.
+        // rejection, never a truncated or rounded value.
         Box::new(|v| match v {
-            JsonVal::Number(n) => match n.as_i64() {
-                Some(i) => decode_ok(i),
-                // `1.0` is stored as a float; recover it through `integral_i64`,
-                // rejecting `1.5` and out-of-range values.
-                None => match n.as_f64().and_then(integral_i64) {
-                    Some(i) => decode_ok(i),
-                    None => decode_err_str("expected int, got a non-integer number".into()),
-                },
+            JsonVal::Number(n) => match int_of(n) {
+                Ok(i) => decode_ok(i),
+                Err(refused) => decode_err_str(refused.text().into()),
             },
             _ => decode_err_str("expected int".into()),
         }),
@@ -2041,6 +2108,40 @@ mod elm_behaviour_verdicts {
             (dec.run)(&v)
         );
     }
+
+    #[test]
+    fn int_decoder_reads_a_whole_exponent_form() {
+        let dec = json_decode_int::<String>();
+        for source in ["1000.0", "1e3"] {
+            let v: JsonVal = serde_json::from_str(source).unwrap();
+            assert!(matches!((dec.run)(&v), IpeResult::Ok(1000)), "{source}");
+        }
+    }
+
+    /// An out-of-range integer, a fraction and a rounded float form are each
+    /// refused with their own text.
+    #[test]
+    fn int_decoder_names_each_refusal() {
+        let dec = json_decode_int::<String>();
+        for (source, refused) in [
+            ("9223372036854775808", IntRefusal::OutOfRange),
+            ("18446744073709551615", IntRefusal::OutOfRange),
+            ("18446744073709551616", IntRefusal::OutOfRange),
+            ("-9223372036854775809", IntRefusal::OutOfRange),
+            ("1e21", IntRefusal::OutOfRange),
+            ("9007199254740993.0", IntRefusal::Inexact),
+            ("1e17", IntRefusal::Inexact),
+            ("1.5", IntRefusal::Fractional),
+        ] {
+            let v: JsonVal = serde_json::from_str(source).unwrap();
+            let got = (dec.run)(&v);
+            assert!(
+                matches!(&got, IpeResult::Err(e) if e.contains(refused.text())),
+                "{source}: {got:?}"
+            );
+        }
+    }
+
     #[test]
     fn int_decoder_accepts_ordinary_in_range() {
         let dec = json_decode_int::<String>();
@@ -2633,11 +2734,13 @@ mod index_tests {
     }
 
     #[test]
-    fn integral_i64_admits_only_the_open_interval() {
-        let two_63 = 9_223_372_036_854_775_808.0_f64;
+    fn integral_i64_admits_only_exact_integers() {
+        let two_53 = 9_007_199_254_740_992.0_f64;
         for f in [
-            -two_63,
-            two_63,
+            -two_53,
+            two_53,
+            -9_223_372_036_854_775_808.0,
+            9_223_372_036_854_775_808.0,
             f64::NAN,
             f64::INFINITY,
             f64::NEG_INFINITY,
@@ -2645,14 +2748,13 @@ mod index_tests {
         ] {
             assert_eq!(integral_i64(f), None, "{f}");
         }
-        // The next float above `-2^63` and the greatest below `2^63`.
         assert_eq!(
-            integral_i64(-9_223_372_036_854_774_784.0),
-            Some(-9_223_372_036_854_774_784)
+            integral_i64(9_007_199_254_740_991.0),
+            Some(9_007_199_254_740_991)
         );
         assert_eq!(
-            integral_i64(9_223_372_036_854_774_784.0),
-            Some(9_223_372_036_854_774_784)
+            integral_i64(-9_007_199_254_740_991.0),
+            Some(-9_007_199_254_740_991)
         );
         assert_eq!(integral_i64(-0.0), Some(0));
         assert_eq!(integral_i64(-3.0), Some(-3));

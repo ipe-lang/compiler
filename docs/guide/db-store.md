@@ -247,6 +247,27 @@ and the security path type-checks:
 store-secured-owner
 ```
 
+## Changing a record
+
+`Store.create` creates the table once and records the SQL it ran. It does not add
+columns. After the first run, a change to the record, codec, keys or column
+settings changes that SQL, and `Store.create` fails with a checksum mismatch
+naming the migration (`create_<table>`), leaving the table as it was. To go on:
+
+- **Undo the change**, so the SQL matches what was applied.
+- **Throw the data away** and start with an empty database (SQLite: stop the
+  program and delete the database file). Dropping only the table is not enough:
+  the `_ipe_migrations` table still records the migration.
+- **Keep the data** by declaring the schema with `Db.migrate` yourself. With the
+  change undone, print the `sql` of each `Store.migrations` entry and keep those
+  entries exactly as they were. Add an entry with a new name, such as
+  `ALTER TABLE contacts ADD COLUMN phone TEXT DEFAULT ''`, and remove the
+  `Store.create` call for that table. The `DEFAULT` gives existing rows a value
+  the codec can read.
+
+To rename a column only, keep the record field and use `Store.renameColumn`,
+which `Store.create` applies as its own migration.
+
 ## The why
 
 A `Draft` with no read or write operation, promoted only through a named
