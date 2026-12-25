@@ -4,8 +4,9 @@
 //! false, with only an `unexpected_cfgs` warning, so a gate naming a feature the
 //! vendored `Cargo.toml` never declares compiles its code out of every vendored
 //! build without a word. The scan lexes each vendored source (the runtime tree
-//! the driver copies into `src/ipe_runtime/`, the trimmed `ipe_runtime/mod.rs`
-//! and stub `config.rs` templates, and the `RUNTIME_MOD_RS_*` appends) and
+//! the driver copies into `src/ipe_runtime/`, the trimmed native and wasm
+//! `ipe_runtime/mod.rs` texts, the stub `config.rs` template, and the
+//! `RUNTIME_MOD_RS_*` appends) and
 //! refuses any feature name the BASE vendored manifest leaves undeclared. The
 //! augmenters never declare a name, only promote or upgrade one the base
 //! declares inert, so the base table is the declared set of every augmenter
@@ -19,11 +20,11 @@
 
 use super::{
     CARGO_DEP_TOML, CARGO_TOML, CARGO_WASM_DEP_TOML, GOLDEN as MAIN_RS, RUNTIME_CONFIG_RS,
-    RUNTIME_MOD_RS, WASM_CARGO_TOML, async_runtime_cargo_toml, compression_cargo_toml,
-    config_cargo_toml, crypto_cargo_toml, crypto_core_heavy_cargo_toml, csv_cargo_toml,
-    db_cargo_toml, dev_posture_cargo_toml, email_cargo_toml, http_client_cargo_toml,
-    jwt_cargo_toml, locale_cargo_toml, promote_declared_feature, secret_cargo_toml,
-    server_cargo_toml, tui_cargo_toml, url_cargo_toml, vendored_tokio_for,
+    RUNTIME_MOD_RS, WASM_CARGO_TOML, WASM_RUNTIME_MOD_RS, async_runtime_cargo_toml,
+    compression_cargo_toml, config_cargo_toml, crypto_cargo_toml, crypto_core_heavy_cargo_toml,
+    csv_cargo_toml, db_cargo_toml, dev_posture_cargo_toml, email_cargo_toml,
+    http_client_cargo_toml, jwt_cargo_toml, locale_cargo_toml, promote_declared_feature,
+    secret_cargo_toml, server_cargo_toml, tui_cargo_toml, url_cargo_toml, vendored_tokio_for,
     wasm_vendored_cargo_toml, web_cargo_toml, websocket_cargo_toml, webview_cargo_toml,
 };
 use crate::crate_specs::tokio_base_features;
@@ -168,8 +169,11 @@ fn vendored_declared() -> BTreeSet<String> {
     declared_features(CARGO_TOML)
 }
 
-/// The vendored runtime tree, the `mod.rs` template and every append name only
-/// declared features; the exclusion list carries no stale entry.
+/// The vendored runtime tree, the native and wasm `mod.rs` texts and every
+/// append name only declared features; the exclusion list carries no stale
+/// entry. The vendored wasm manifest knows exactly this declared set
+/// (`wasm_vendored_manifest_knows_exactly_the_vendored_universe`), so the scan
+/// covers both (manifest, module set) pairs.
 #[test]
 fn vendored_cfg_features_are_declared() {
     let declared = vendored_declared();
@@ -199,6 +203,7 @@ fn vendored_cfg_features_are_declared() {
     }
     for (template, text) in [
         ("templates/ipe_runtime/mod.rs", RUNTIME_MOD_RS),
+        ("project.rs WASM_RUNTIME_MOD_RS", WASM_RUNTIME_MOD_RS),
         ("templates/ipe_runtime/config.rs", RUNTIME_CONFIG_RS),
     ] {
         for (line, name) in cfg_features(text) {
