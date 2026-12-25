@@ -26,15 +26,15 @@ use crate::code::{
     IPE_N0025, IPE_N0026, IPE_N0027, IPE_N0028, IPE_N0029, IPE_N0030, IPE_N0031, IPE_N0032,
     IPE_N0033, IPE_N0034, IPE_N0035, IPE_N0036, IPE_N0038, IPE_N0039, IPE_N0040, IPE_N0041,
     IPE_N0042, IPE_N0043, IPE_N0044, IPE_N0045, IPE_N0046, IPE_N0047, IPE_N0048, IPE_N0049,
-    IPE_N0050, IPE_N0051, IPE_N0052, IPE_N0053, IPE_P0001, IPE_P0002, IPE_P0003, IPE_P0010,
-    IPE_P0011, IPE_P0012, IPE_P0013, IPE_P0014, IPE_P0015, IPE_P0016, IPE_P0017, IPE_P0018,
-    IPE_P0020, IPE_P0021, IPE_P0030, IPE_P0031, IPE_P0040, IPE_P0041, IPE_P0050, IPE_P0060,
-    IPE_P0061, IPE_P0062, IPE_P0063, IPE_P0064, IPE_P0065, IPE_P0066, IPE_P0067, IPE_P0068,
-    IPE_P0069, IPE_P0070, IPE_P0071, IPE_P0072, IPE_P0073, IPE_P0074, IPE_P0075, IPE_P0076,
-    IPE_P0077, IPE_P0078, IPE_S0001, IPE_S0002, IPE_S0003, IPE_S0004, IPE_T0001, IPE_T0002,
-    IPE_T0003, IPE_T0004, IPE_T0010, IPE_T0011, IPE_T0012, IPE_T0013, IPE_T0014, IPE_T0015,
-    IPE_T0016, IPE_T0017, IPE_T0018, IPE_T0019, IPE_T0020, IPE_T0021, IPE_T0022, IPE_T0023,
-    IPE_T0024, Severity,
+    IPE_N0050, IPE_N0051, IPE_N0052, IPE_N0053, IPE_N0062, IPE_P0001, IPE_P0002, IPE_P0003,
+    IPE_P0010, IPE_P0011, IPE_P0012, IPE_P0013, IPE_P0014, IPE_P0015, IPE_P0016, IPE_P0017,
+    IPE_P0018, IPE_P0020, IPE_P0021, IPE_P0030, IPE_P0031, IPE_P0040, IPE_P0041, IPE_P0050,
+    IPE_P0060, IPE_P0061, IPE_P0062, IPE_P0063, IPE_P0064, IPE_P0065, IPE_P0066, IPE_P0067,
+    IPE_P0068, IPE_P0069, IPE_P0070, IPE_P0071, IPE_P0072, IPE_P0073, IPE_P0074, IPE_P0075,
+    IPE_P0076, IPE_P0077, IPE_P0078, IPE_S0001, IPE_S0002, IPE_S0003, IPE_S0004, IPE_T0001,
+    IPE_T0002, IPE_T0003, IPE_T0004, IPE_T0010, IPE_T0011, IPE_T0012, IPE_T0013, IPE_T0014,
+    IPE_T0015, IPE_T0016, IPE_T0017, IPE_T0018, IPE_T0019, IPE_T0020, IPE_T0021, IPE_T0022,
+    IPE_T0023, IPE_T0024, Severity,
 };
 use crate::span::Span;
 use crate::suggest::{Confidence, Hit};
@@ -622,6 +622,21 @@ pub enum CtorWithheld {
     Opaque,
 }
 
+/// Why a `module` line's `exposing` item exports nothing.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ExposedFault {
+    /// No declaration spells the name; `suggestions` ranks the declared ones.
+    Absent { suggestions: Candidates },
+    /// The name is a constructor of `type_name`, which exports it.
+    Constructor { type_name: Box<str> },
+    /// The name is imported from `from`, and a module exports only what it
+    /// declares.
+    Imported { from: Box<str> },
+    /// The item's `(…)` clause asks for constructors the declaration does not
+    /// have.
+    Constructors(CtorWithheld),
+}
+
 /// The extension of every module file.
 pub const MODULE_EXT: &str = ".ipe";
 
@@ -729,6 +744,9 @@ pub enum NameError {
         module: Box<str>,
         member: Box<str>,
         suggestions: Candidates,
+        /// The one stdlib module that exports `member`, when this module does
+        /// not import it.
+        elsewhere: Option<Box<StdlibHome>>,
     },
     /// Two top-level values share a name; `first` is the earlier span. [IPE-N0010]
     DuplicateValue { name: Box<str>, first: Span },
@@ -769,6 +787,12 @@ pub enum NameError {
         module: Box<str>,
         type_name: Box<str>,
         why: Box<CtorWithheld>,
+    },
+    /// A `module` line's `exposing` item `name` names nothing the module can
+    /// export; `fault` says why. [IPE-N0062]
+    ExposedUnknown {
+        name: Box<str>,
+        fault: Box<ExposedFault>,
     },
     /// The `module` declaration at the top of a `.ipe` file does not match the
     /// path I derived from the file's location under `source_root`. [IPE-N0023]
@@ -1355,6 +1379,17 @@ pub struct ImportedAs {
     pub module: Box<str>,
     /// The alias it is imported as.
     pub alias: Box<str>,
+}
+
+/// A stdlib module that exports a name the written qualifier does not.
+///
+/// Boxed inside [`NameError::NoSuchMember`] so `NameError` stays small.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct StdlibHome {
+    /// The module path to import.
+    pub module: Box<str>,
+    /// The qualifier a bare `import` of it binds.
+    pub qualifier: Box<str>,
 }
 
 /// The four names IPE-N0035 reports.
@@ -2193,6 +2228,27 @@ impl CalleeDemand {
     }
 }
 
+/// The part of a value's type an IPE-L0164 refusal blames.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum UnmetLeaf {
+    /// A part of the type that lacks the capability, as the message names it (`Task`).
+    Named(Box<str>),
+    /// A part whose type is never fixed, so no capability of it can be proven.
+    Unfixed,
+}
+
+impl From<&str> for UnmetLeaf {
+    fn from(name: &str) -> Self {
+        Self::Named(name.into())
+    }
+}
+
+impl From<Box<str>> for UnmetLeaf {
+    fn from(name: Box<str>) -> Self {
+        Self::Named(name)
+    }
+}
+
 /// The decoder family whose `succeed` a refused constructor was given, as IPE-L0121 names it.
 ///
 /// Each family names its own `succeed` and `map2`, so the remedy a refusal
@@ -2276,6 +2332,16 @@ pub enum LowerError {
     /// for [`LowerError::BackendNestingTooDeep`]; it stays `None` for a type
     /// rendered outside any function body.
     BackendTypeTooDeep { limit: u16, func: Option<EmitSite> },
+    /// A refusal the emitter raised while lowering one definition. Its code is
+    /// the code of `refusal`.
+    ///
+    /// The IR carries no source spans, so the refusal names its definition:
+    /// `site.home` routes it to the defining module's file and the definition
+    /// frames it.
+    InDefinition {
+        site: EmitSite,
+        refusal: Box<LowerError>,
+    },
     /// A `Json.Decode`, `Config` or `Db.Decode` `succeed` is given a constructor
     /// of more parameters than a decoder pipeline takes. The span is the
     /// `succeed` call. [IPE-L0121]
@@ -2376,7 +2442,7 @@ pub enum LowerError {
         /// What the function does with the value.
         demand: CalleeDemand,
         /// The part of the value's type that lacks the capability (e.g. `Task`).
-        leaf: Box<str>,
+        leaf: UnmetLeaf,
     },
     /// A `Web.route` page-constructor payload field has a type that cannot be
     /// decoded from a URL `:param` string (only `String`, `Int`, `Float`, and
@@ -3675,6 +3741,7 @@ const fn name_code(msg: &NameError) -> Code {
         NameError::ModuleNotFound { .. } => IPE_N0020,
         NameError::ImportCycle { .. } => IPE_N0021,
         NameError::NameNotExposed { .. } | NameError::CtorNotExposed { .. } => IPE_N0022,
+        NameError::ExposedUnknown { .. } => IPE_N0062,
         NameError::ModulePathMismatch { .. } => IPE_N0023,
         NameError::AmbiguousImport { .. } => IPE_N0024,
         NameError::ReservedNamespace { .. } => IPE_N0025,
@@ -3740,6 +3807,7 @@ const fn type_code(msg: &TypeError) -> Code {
 
 const fn lower_code(msg: &LowerError) -> Code {
     in_lower(match msg {
+        LowerError::InDefinition { refusal, .. } => return lower_code(refusal),
         LowerError::Unsupported(f) => feature_code(*f),
         LowerError::InadmissibleAppModel { .. } => IPE_L0120,
         LowerError::InadmissibleAppMsg { .. } => IPE_L0125,
@@ -3935,14 +4003,20 @@ fn name_help(msg: &NameError) -> Vec<HelpLine> {
         NameError::TypeNotFound { suggestions, .. }
         | NameError::ConstructorNotFound { suggestions, .. }
         | NameError::UnknownModule { suggestions, .. }
-        | NameError::NoSuchMember { suggestions, .. }
         | NameError::ModuleNotFound { suggestions, .. }
         | NameError::NameNotExposed { suggestions, .. } => did_you_mean(suggestions),
+        NameError::NoSuchMember {
+            member,
+            suggestions,
+            elsewhere,
+            ..
+        } => no_such_member_help(member, suggestions, elsewhere.as_deref()),
         NameError::CtorNotExposed {
             module,
             type_name,
             why,
         } => ctor_not_exposed_help(module, type_name, why),
+        NameError::ExposedUnknown { name, fault } => exposed_unknown_help(name, fault),
         NameError::DuplicateValue { first, .. }
         | NameError::DuplicateConstructor { first, .. }
         | NameError::DuplicateType { first, .. }
@@ -4370,9 +4444,54 @@ pub fn inadmissible_msg_message(app: AppShape, field: &str, leaf: ModelLeaf) -> 
     }
 }
 
+/// The IPE-L0164 remedy for the blamed part `leaf` under `demand`.
+///
+/// A never-fixed type is cleared by stating it; a named one by not asking the
+/// value for what its type lacks.
+fn unmet_leaf_help(demand: CalleeDemand, leaf: &UnmetLeaf) -> Box<str> {
+    let UnmetLeaf::Named(leaf) = leaf else {
+        let example = match demand {
+            CalleeDemand::Keys => "keys : Set String",
+            CalleeDemand::Copies
+            | CalleeDemand::Compares
+            | CalleeDemand::SharesAcrossThreads
+            | CalleeDemand::ReadsAsRow => "empty : List String",
+        };
+        return format!(
+            "nothing fixes this value's type: give it a concrete one with a type annotation \
+             that names it, on the definition that passes it, e.g. `{example}`."
+        )
+        .into_boxed_str();
+    };
+    match demand {
+        CalleeDemand::Keys => format!(
+            "a `{leaf}` value cannot be a `Set` element or a `Dict` key: use a key type that \
+             has equality and order: `String`, `Int`, `Char`, or `Bool`."
+        )
+        .into_boxed_str(),
+        CalleeDemand::Compares => "compare the data the value holds or produces instead, e.g. \
+                                   run each decoder and compare its results."
+            .into(),
+        CalleeDemand::ReadsAsRow => "pass a database row, such as a `Dict String String`.".into(),
+        CalleeDemand::Copies | CalleeDemand::SharesAcrossThreads => format!(
+            "a `{leaf}` value cannot be copied, compared, or shared, so build each one \
+             where it is needed instead: for tasks, build each task inside a function, \
+             e.g. `List.map (\\_ -> Io.println \"x\") (List.range 1 3)`."
+        )
+        .into_boxed_str(),
+    }
+}
+
 #[allow(clippy::too_many_lines)] // one help arm per lowerer diagnostic variant
 fn lower_help(msg: &LowerError) -> Vec<HelpLine> {
     match msg {
+        LowerError::InDefinition { site, refusal } => {
+            let mut help = lower_help(refusal);
+            help.push(HelpLine::Note(
+                format!("in the definition of `{}`", site.qualified()).into_boxed_str(),
+            ));
+            help
+        }
         LowerError::Unsupported(f) => {
             let mut help: Vec<HelpLine> = crate::render::feature_remedy(*f)
                 .map(|_| HelpLine::Hint(Hint::FeatureRemedy(*f)))
@@ -4497,14 +4616,9 @@ fn lower_help(msg: &LowerError) -> Vec<HelpLine> {
              and pass the same name to every `Web.pageLink`."
                 .into(),
         )],
-        LowerError::CalleeBoundUnmet { leaf, .. } => vec![HelpLine::Note(
-            format!(
-                "a `{leaf}` value cannot be copied, compared, or shared, so build each one \
-                 where it is needed instead: for tasks, build each task inside a function, \
-                 e.g. `List.map (\\_ -> Io.println \"x\") (List.range 1 3)`."
-            )
-            .into_boxed_str(),
-        )],
+        LowerError::CalleeBoundUnmet { demand, leaf, .. } => {
+            vec![HelpLine::Note(unmet_leaf_help(*demand, leaf))]
+        }
         LowerError::RouteParamUnsupportedType {
             field_index,
             type_name,
@@ -5153,6 +5267,40 @@ fn ctor_not_exposed_help(module: &str, type_name: &str, why: &CtorWithheld) -> V
     }
 }
 
+/// The remedy for a `module` line's `exposing` item that exports nothing.
+fn exposed_unknown_help(name: &str, fault: &ExposedFault) -> Vec<HelpLine> {
+    let note = |text: String| vec![HelpLine::Note(text.into_boxed_str())];
+    match fault {
+        ExposedFault::Absent { suggestions } => {
+            if suggestions.names().next().is_none() {
+                note(format!(
+                    "Declare `{name}` in this module, or remove it from `exposing`."
+                ))
+            } else {
+                did_you_mean(suggestions)
+            }
+        }
+        ExposedFault::Constructor { type_name } => note(format!(
+            "Export the type with `{type_name}(..)` or `{type_name}({name})`."
+        )),
+        ExposedFault::Imported { from } => note(format!(
+            "Remove `{name}` from `exposing`, and `import {from}` where you need it."
+        )),
+        ExposedFault::Constructors(CtorWithheld::Unknown { suggestions, .. }) => {
+            if suggestions.names().next().is_none() {
+                note(format!(
+                    "`{name}(..)` exports every constructor `{name}` declares."
+                ))
+            } else {
+                did_you_mean(suggestions)
+            }
+        }
+        ExposedFault::Constructors(
+            CtorWithheld::Abstract | CtorWithheld::Alias | CtorWithheld::Opaque,
+        ) => note(format!("Write `{name}` without `(…)`.")),
+    }
+}
+
 /// Whether `module` is a standard-library path, which no user edits.
 fn is_stdlib_module(module: &str) -> bool {
     ["Ipe", "Ipê"].iter().any(|root| {
@@ -5160,6 +5308,36 @@ fn is_stdlib_module(module: &str) -> bool {
             .strip_prefix(root)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
     })
+}
+
+/// The IPE-N0005 help: the import that reaches `member`, then the spellings
+/// the written module does export.
+///
+/// With a stdlib home the member is spelled right, so no spelling candidate is
+/// offered as an applicable edit.
+fn no_such_member_help(
+    member: &str,
+    suggestions: &Candidates,
+    elsewhere: Option<&StdlibHome>,
+) -> Vec<HelpLine> {
+    let Some(StdlibHome { module, qualifier }) = elsewhere else {
+        return did_you_mean(suggestions);
+    };
+    let import = HelpLine::Note(
+        format!(
+            "`{module}` exports `{member}`: add `import {module}` and write \
+             `{qualifier}.{member}`."
+        )
+        .into_boxed_str(),
+    );
+    std::iter::once(import)
+        .chain(
+            suggestions
+                .hits
+                .iter()
+                .map(|hit| HelpLine::DidYouMean(hit.target().clone())),
+        )
+        .collect()
 }
 
 // --- did_you_mean ------------------------------------------------------------
@@ -5415,6 +5593,44 @@ mod foreign_type_variable_help_tests {
                 .any(|line| matches!(line, HelpLine::SeeExplain("IPE-L0102"))),
             "the help points at the explain page: {lines:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod unmet_leaf_help_tests {
+    use super::{CalleeDemand, UnmetLeaf, unmet_leaf_help};
+
+    /// A never-fixed type is cleared by naming it, not by moving where a value is built.
+    #[test]
+    fn an_unfixed_type_asks_for_an_annotation() {
+        for demand in [CalleeDemand::Copies, CalleeDemand::Keys] {
+            let help = unmet_leaf_help(demand, &UnmetLeaf::Unfixed);
+            assert!(help.contains("type annotation"), "{help}");
+            assert!(!help.contains("task"), "{help}");
+        }
+    }
+
+    /// A refused key names the key types, not the task remedy.
+    #[test]
+    fn a_refused_key_names_the_key_types() {
+        let help = unmet_leaf_help(CalleeDemand::Keys, &UnmetLeaf::from("Float"));
+        assert!(
+            help.contains("`Float`") && help.contains("`Char`"),
+            "{help}"
+        );
+        assert!(!help.contains("task"), "{help}");
+    }
+
+    /// A refused comparison and a refused row each name their own way out.
+    #[test]
+    fn a_refused_comparison_or_row_names_its_own_remedy() {
+        let compared = unmet_leaf_help(CalleeDemand::Compares, &UnmetLeaf::from("Decoder"));
+        assert!(compared.contains("compare the data"), "{compared}");
+        assert!(!compared.contains("task"), "{compared}");
+
+        let row = unmet_leaf_help(CalleeDemand::ReadsAsRow, &UnmetLeaf::from("List"));
+        assert!(row.contains("`Dict String String`"), "{row}");
+        assert!(!row.contains("task"), "{row}");
     }
 }
 

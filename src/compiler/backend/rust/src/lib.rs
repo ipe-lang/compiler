@@ -102,6 +102,8 @@ use ipe_ir::{
     TypeDef, UserPin,
 };
 
+use crate::emit_web::RouteTable;
+
 pub use emit_doc::{SweepDivergence, native_vs_legacy_sweep};
 pub use layout_sweep::{BodyLayoutBudget, LAYOUT_FUEL, body_layout_budgets};
 pub use preamble::{epilogue, preamble};
@@ -1649,7 +1651,7 @@ pub(crate) struct EmitCtx<'a> {
     /// of `Web.route` calls, so a routed app's `routes = table` reference
     /// recovers the same table an inline list carries. An id absent here is
     /// an opaque table, refused by the routed-app emit.
-    pub(crate) route_tables: BTreeMap<FuncId, Vec<Expr>>,
+    pub(crate) route_tables: BTreeMap<FuncId, RouteTable>,
     /// The program's one `Web.pageLink` table and its renderer, decided once
     /// over every page-link site and routed app before any emission. `None`
     /// when the program holds no page link.
@@ -1878,7 +1880,7 @@ impl<'a> EmitCtx<'a> {
         // route path, a runtime-owned literal attribute name, or a kernel with
         // no denotation on the target is refused whether or not emission
         // reaches the site.
-        kernel_walk::each_kernel_site(program, &mut |site| {
+        kernel_walk::each_kernel_site(program, interner, &mut |site| {
             route_grammar::refuse_route_site(site)?;
             attr_names::refuse_reserved_attr_site(site)?;
             target_kernels::refuse_unavailable_site(site, target)
@@ -2483,18 +2485,30 @@ impl<'a> EmitCtx<'a> {
                 })
                 .collect();
 
-        let route_tables: BTreeMap<FuncId, Vec<Expr>> = program
+        let route_tables: BTreeMap<FuncId, RouteTable> = program
             .modules
             .iter()
             .flat_map(|m| m.funcs.iter())
             .filter(|f| f.params.is_empty())
             .filter_map(|f| match &f.body {
-                Expr::List { items, .. } if items.iter().all(is_web_route_call) => {
-                    Some((f.id, items.clone()))
-                }
+                Expr::List { items, .. } if items.iter().all(is_web_route_call) => Some((f, items)),
                 _ => None,
             })
-            .collect();
+            .map(|(f, items)| -> DResult<_> {
+                let site = f
+                    .emit_site(interner)
+                    .ok_or_else(|| Diagnostic::CompilerBug {
+                        where_: "ipe_backend_rust::EmitCtx::build::route_tables",
+                        detail: format!(
+                            "route table {} has an unresolved {}",
+                            f.id.as_raw(),
+                            f.unresolved_symbols()
+                        ),
+                    })?;
+                let items = items.clone();
+                Ok((f.id, RouteTable { items, site }))
+            })
+            .collect::<DResult<_>>()?;
 
         let mut ctx = Self {
             interner,

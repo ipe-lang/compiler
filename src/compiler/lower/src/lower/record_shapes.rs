@@ -5,6 +5,7 @@
 
 use ipe_canon::ast as canon;
 use ipe_intern::Interner;
+use ipe_ir::{IrType, ModPath};
 use ipe_types::Ty;
 
 /// The expected TYPE shape of one field of the canonical `HttpRequest`
@@ -956,4 +957,167 @@ pub(super) fn is_process_run_in_pty_cfg_canon_shape(
                 && canon_ty_matches_http_field(env_ty, HttpFieldTy::StrPairList, interner)
                 && canon_ty_is_int(rows_ty, interner)
     )
+}
+
+// ── The folds read backwards ────────────────────────────────────────────────
+
+/// The fields of the runtime struct `ty` names, for a record shape lowering folds to one.
+///
+/// Each fold above replaces a record with its nominal [`IrType`]; a walk that
+/// pairs a record signature with such a value reads the fields back here.
+/// `None` for every other type, so the caller refuses it.
+#[allow(clippy::too_many_lines)] // one arm per folded record shape
+pub(super) fn nominal_record_fields(
+    ty: &IrType,
+    interner: &Interner,
+) -> Option<Vec<(&'static str, IrType)>> {
+    let list = |element: IrType| IrType::List(Box::new(element));
+    let str_pairs = || IrType::List(Box::new(IrType::Tuple(vec![IrType::Str, IrType::Str])));
+    let process_cfg = || {
+        vec![
+            ("args", list(IrType::Str)),
+            ("command", IrType::Str),
+            ("cwd", IrType::Maybe(Box::new(IrType::Path))),
+            ("env", str_pairs()),
+        ]
+    };
+    Some(match ty {
+        IrType::HttpRequest => vec![
+            ("body", IrType::Str),
+            ("headers", str_pairs()),
+            ("method", IrType::HttpMethod),
+            (
+                "redirects",
+                IrType::Enum {
+                    home: ModPath(Vec::new()),
+                    name: interner.lookup("RedirectPolicy")?,
+                    args: Vec::new(),
+                },
+            ),
+            ("timeout", IrType::Int),
+            ("url", IrType::Str),
+        ],
+        IrType::ServerResponse => vec![
+            ("body", IrType::Str),
+            ("contentType", IrType::Str),
+            (
+                "headers",
+                IrType::Dict(Box::new(IrType::Str), Box::new(IrType::Str)),
+            ),
+            ("status", IrType::Int),
+        ],
+        IrType::ProcessRunWithCfg => process_cfg(),
+        IrType::ProcessRunInPtyCfg => {
+            let mut fields = process_cfg();
+            fields.extend([("cols", IrType::Int), ("rows", IrType::Int)]);
+            fields
+        }
+        IrType::CacheCfg => vec![
+            ("maxBytes", IrType::Int),
+            ("maxEntries", IrType::Int),
+            ("ttlMs", IrType::Int),
+        ],
+        IrType::CacheStats => vec![
+            ("evictions", IrType::Int),
+            ("hits", IrType::Int),
+            ("misses", IrType::Int),
+        ],
+        IrType::CsvDoc => vec![
+            ("header", list(IrType::Str)),
+            ("rows", list(list(IrType::Str))),
+        ],
+        IrType::WebSocketClientCfg => vec![
+            ("headers", str_pairs()),
+            ("pingInterval", IrType::Int),
+            ("timeout", IrType::Int),
+            ("url", IrType::Str),
+        ],
+        IrType::EmailMessage => vec![
+            ("attachments", list(IrType::EmailAttachment)),
+            ("bcc", list(IrType::EmailAddress)),
+            ("cc", list(IrType::EmailAddress)),
+            ("from", IrType::EmailAddress),
+            ("htmlBody", IrType::Str),
+            ("replyTo", IrType::EmailAddress),
+            ("subject", IrType::Str),
+            ("textBody", IrType::Str),
+            ("to", list(IrType::EmailAddress)),
+        ],
+        IrType::EmailAttachment => vec![
+            ("content", IrType::Bytes),
+            ("filename", IrType::Str),
+            ("mimeType", IrType::Str),
+        ],
+        IrType::EmailSesConfig => vec![
+            ("key", IrType::Str),
+            ("region", IrType::Str),
+            ("secret", IrType::Secret),
+        ],
+        IrType::EmailSmtpConfig => vec![
+            ("host", IrType::Str),
+            ("pass", IrType::Secret),
+            ("port", IrType::Int),
+            ("user", IrType::Str),
+        ],
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod nominal_record_fields_tests {
+    use ipe_intern::Interner;
+    use ipe_ir::IrType;
+    use ipe_ir::record_shapes as shapes;
+
+    use super::{CACHE_STATS_FIELDS, nominal_record_fields};
+
+    /// Every folded struct reads back exactly the field names its fold matches.
+    #[test]
+    fn folded_structs_read_back_their_field_names() {
+        let mut interner = Interner::new();
+        interner
+            .intern("RedirectPolicy")
+            .expect("intern RedirectPolicy");
+        for (ty, want) in [
+            (IrType::HttpRequest, shapes::HTTP_REQUEST_FIELDS),
+            (IrType::ServerResponse, shapes::SERVER_RESPONSE_FIELDS),
+            (
+                IrType::ProcessRunWithCfg,
+                shapes::PROCESS_RUN_WITH_CFG_FIELDS,
+            ),
+            (
+                IrType::ProcessRunInPtyCfg,
+                shapes::PROCESS_RUN_IN_PTY_CFG_FIELDS,
+            ),
+            (IrType::CacheCfg, shapes::CACHE_CFG_FIELDS),
+            (IrType::CacheStats, CACHE_STATS_FIELDS),
+            (IrType::CsvDoc, shapes::CSV_DOC_FIELDS),
+            (IrType::WebSocketClientCfg, shapes::WEBSOCKET_CFG_FIELDS),
+            (IrType::EmailMessage, shapes::EMAIL_MESSAGE_FIELDS),
+            (IrType::EmailAttachment, shapes::EMAIL_ATTACHMENT_FIELDS),
+            (IrType::EmailSesConfig, shapes::EMAIL_SES_FIELDS),
+            (IrType::EmailSmtpConfig, shapes::EMAIL_SMTP_FIELDS),
+        ] {
+            let mut names: Vec<&str> = nominal_record_fields(&ty, &interner)
+                .expect("a folded struct has fields")
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
+            names.sort_unstable();
+            assert_eq!(names, want, "{ty:?}");
+        }
+    }
+
+    /// A type no record folds to has no fields to read.
+    #[test]
+    fn other_types_have_no_fields() {
+        let interner = Interner::new();
+        for ty in [
+            IrType::Int,
+            IrType::List(Box::new(IrType::Str)),
+            IrType::WebReq,
+        ] {
+            assert!(nominal_record_fields(&ty, &interner).is_none(), "{ty:?}");
+        }
+    }
 }

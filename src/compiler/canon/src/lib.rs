@@ -24,6 +24,7 @@ mod resolve;
 mod scope;
 pub mod shape_runtime;
 pub mod shape_source;
+mod stdlib_exports;
 pub mod target_gate;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -906,6 +907,7 @@ mod tests {
                     module,
                     member,
                     suggestions,
+                    ..
                 },
             ..
         }) = err

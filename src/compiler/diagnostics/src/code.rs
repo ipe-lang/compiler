@@ -480,6 +480,8 @@ code! {
     /// a row-parameter argument of a type alias is not a record, or repeats
     /// one of the alias's own record labels
     IPE_N0053 = "IPE-N0053", "a type alias row argument cannot extend its record", "IPE-N0053";
+    /// a `module` line's `exposing` item names nothing the module declares
+    IPE_N0062 = "IPE-N0062", "`exposing` lists a name the module does not declare", "IPE-N0062";
 
     // -----------------------------------------------------------------------
     // Type (IPE-T####)

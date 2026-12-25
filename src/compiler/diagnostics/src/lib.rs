@@ -25,16 +25,17 @@ pub use diagnostic::{
     COMPARABLE_TYPES, CalleeDemand, Candidates, CaseDefect, ClassRefusal, CmdSubShapeMismatch,
     CodecAutoRejection, ConsentError, Construct, CtorWithheld, CustomElementRefusal,
     CustomElementShape, DResult, DecodeFamily, Diagnostic, DutyOrigin, EditTarget, EmitSite,
-    Expected, ExpectedSet, ExposingDefect, Feature, FfiError, GenericAppEntryReach, HazardRefusal,
-    HeaderDefect, HelpLine, HexDefect, Hint, INTERPOLABLE_TYPES, IfDefect, ImportedAs,
-    InterceptContext, InterpolationDefect, LetDefect, LookedIn, LowerError, MODULE_EXT,
+    Expected, ExpectedSet, ExposedFault, ExposingDefect, Feature, FfiError, GenericAppEntryReach,
+    HazardRefusal, HeaderDefect, HelpLine, HexDefect, Hint, INTERPOLABLE_TYPES, IfDefect,
+    ImportedAs, InterceptContext, InterpolationDefect, LetDefect, LookedIn, LowerError, MODULE_EXT,
     MainRetName, ModelLeaf, ModuleFile, ModulePlacementReason, ModulePlacementRejection,
     ModuleSpace, MountPrefixFault, NUMBER_TYPES, NameError, NonWebShape, OpenerText, Owed,
     ParseError, QuotedByte, ROUTABLE_METHOD_NAMES, Refutation, RoutePatternDefect,
     RustNameFoldKind, SQL_PARAM_TYPES, SandboxError, SealRejection, SortedNames, SpanRole,
-    StdlibReach, StepBudget, StoreEqAccessorDefect, StoreSelectProjectionDefect, Suggestion,
-    TokenKind, TripleStringDefect, TyDoc, TypeClass, TypeDeclDefect, TypeError, TypeSizeOrigin,
-    WidgetFileRefusal, WidgetPathEscape, WidgetUnreadable, WildcardDependence,
+    StdlibHome, StdlibReach, StepBudget, StoreEqAccessorDefect, StoreSelectProjectionDefect,
+    Suggestion, TokenKind, TripleStringDefect, TyDoc, TypeClass, TypeDeclDefect, TypeError,
+    TypeSizeOrigin, UnmetLeaf, WidgetFileRefusal, WidgetPathEscape, WidgetUnreadable,
+    WildcardDependence,
 };
 pub use render::{
     DOC_HINT_CMD, Frame, FrameRole, display_width, expand_tabs, frame_lines, plain_message, render,
@@ -586,6 +587,7 @@ mod tests {
                     EditTarget::suffix(token, "mpa"),
                     ranked("mpa", &["map", "foldl"]),
                 ),
+                elsewhere: None,
             },
         };
         assert_eq!(

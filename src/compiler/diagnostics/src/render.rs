@@ -33,13 +33,13 @@ use crate::code::{Severity, issue_tracker_url, title};
 use crate::diagnostic::{
     AppShape, Applicability, ArgCount, BindingSite, CaseDefect, ClassRefusal, CodecAutoRejection,
     ConsentError, CtorWithheld, CustomElementRefusal, CustomElementShape, Diagnostic, Expected,
-    ExpectedSet, ExposingDefect, Feature, FfiError, GenericAppEntryReach, HazardRefusal,
-    HeaderDefect, HelpLine, HexDefect, Hint, IfDefect, ImportedAs, InterpolationDefect, LetDefect,
-    LookedIn, LowerError, ModuleSpace, MountPrefixFault, NameError, OpenerText, ParseError,
-    Refutation, RoutePatternDefect, SandboxError, SealRejection, SpanRole, StoreEqAccessorDefect,
-    StoreSelectProjectionDefect, Suggestion, TokenKind, TripleStringDefect, TyDoc, TypeDeclDefect,
-    TypeError, TypeSizeOrigin, WidgetFileRefusal, WidgetPathEscape, WidgetUnreadable,
-    WildcardDependence, intercept_context_phrase,
+    ExpectedSet, ExposedFault, ExposingDefect, Feature, FfiError, GenericAppEntryReach,
+    HazardRefusal, HeaderDefect, HelpLine, HexDefect, Hint, IfDefect, ImportedAs,
+    InterpolationDefect, LetDefect, LookedIn, LowerError, ModuleSpace, MountPrefixFault, NameError,
+    OpenerText, ParseError, Refutation, RoutePatternDefect, SandboxError, SealRejection, SpanRole,
+    StoreEqAccessorDefect, StoreSelectProjectionDefect, Suggestion, TokenKind, TripleStringDefect,
+    TyDoc, TypeDeclDefect, TypeError, TypeSizeOrigin, UnmetLeaf, WidgetFileRefusal,
+    WidgetPathEscape, WidgetUnreadable, WildcardDependence, intercept_context_phrase,
 };
 use crate::span::Span;
 use crate::terminal::{BIDI_ISOLATE_CLOSER, is_display_hazard};
@@ -970,6 +970,7 @@ fn name_prose(msg: &NameError) -> String {
                 "`{type_name}` is a built-in opaque type, so it has no constructors to import."
             ),
         },
+        NameError::ExposedUnknown { name, fault } => exposed_unknown_prose(name, fault),
         NameError::ModulePathMismatch { .. } => {
             "This module's declared name doesn't match its path on disk.".to_string()
         }
@@ -1133,6 +1134,52 @@ fn name_prose(msg: &NameError) -> String {
     }
 }
 
+/// The prose for a `module` line's `exposing` item that exports nothing.
+fn exposed_unknown_prose(name: &str, fault: &ExposedFault) -> String {
+    match fault {
+        ExposedFault::Absent { .. } => {
+            format!("`{name}` is listed in `exposing`, but this module doesn't declare it.")
+        }
+        ExposedFault::Constructor { type_name } => format!(
+            "`{name}` is a constructor of `{type_name}`, not something to expose on its own."
+        ),
+        ExposedFault::Imported { from } => {
+            format!("`{name}` is imported from `{from}`; a module exports only what it declares.")
+        }
+        ExposedFault::Constructors(why) => match why {
+            CtorWithheld::Unknown { ctor, .. } => {
+                format!("`{name}` has no constructor `{ctor}`.")
+            }
+            CtorWithheld::Alias => {
+                format!("`{name}` is a type alias, so it has no constructors to expose.")
+            }
+            CtorWithheld::Abstract | CtorWithheld::Opaque => {
+                format!("`{name}` is an opaque type, so it has no constructors to expose.")
+            }
+        },
+    }
+}
+
+/// The caret label for a `module` line's `exposing` item that exports nothing.
+fn exposed_unknown_label(name: &str, fault: &ExposedFault) -> String {
+    match fault {
+        ExposedFault::Absent { .. } => format!("nothing here declares `{name}`"),
+        ExposedFault::Constructor { type_name } => {
+            format!("`{name}` is a constructor of `{type_name}`")
+        }
+        ExposedFault::Imported { from } => format!("`{name}` comes from `{from}`"),
+        ExposedFault::Constructors(why) => match why {
+            CtorWithheld::Unknown { ctor, .. } => {
+                format!("`{name}` declares no constructor `{ctor}`")
+            }
+            CtorWithheld::Alias => format!("`{name}` is a type alias"),
+            CtorWithheld::Abstract | CtorWithheld::Opaque => {
+                format!("`{name}` has no constructors")
+            }
+        },
+    }
+}
+
 /// `n argument` or `n arguments`.
 fn arguments(n: usize) -> String {
     if n == 1 {
@@ -1271,6 +1318,7 @@ fn type_prose(msg: &TypeError) -> String {
 #[allow(clippy::too_many_lines)] // one declarative arm per lower-family diagnostic
 fn lower_prose(msg: &LowerError) -> String {
     match msg {
+        LowerError::InDefinition { refusal, .. } => lower_prose(refusal),
         LowerError::Unsupported(_) => "This uses something I can't compile yet.".to_string(),
         LowerError::InadmissibleAppModel { .. } | LowerError::InadmissibleAppMsg { .. } => {
             "This app's Model or message type uses something I can't compile yet.".to_string()
@@ -1325,8 +1373,22 @@ fn lower_prose(msg: &LowerError) -> String {
         LowerError::PageLinkTableNotAppRoutes => {
             "This `Web.pageLink` names another route table than the app's `routes`.".to_string()
         }
-        LowerError::CalleeBoundUnmet { callee, demand, .. } => format!(
+        LowerError::CalleeBoundUnmet {
+            callee,
+            demand,
+            leaf: UnmetLeaf::Named(_),
+        } => format!(
             "`{callee}` {} the value it is given, and this value cannot be {}.",
+            demand.phrase(),
+            demand.passive()
+        ),
+        LowerError::CalleeBoundUnmet {
+            callee,
+            demand,
+            leaf: UnmetLeaf::Unfixed,
+        } => format!(
+            "`{callee}` {} the value it is given, but this value's type is never fixed, so \
+             nothing proves it can be {}.",
             demand.phrase(),
             demand.passive()
         ),
@@ -2308,6 +2370,7 @@ fn name_label(msg: &NameError) -> Option<String> {
             CtorWithheld::Alias => format!("`{type_name}` is a type alias"),
             CtorWithheld::Opaque => format!("`{type_name}` is an opaque built-in type"),
         }),
+        NameError::ExposedUnknown { name, fault } => Some(exposed_unknown_label(name, fault)),
         NameError::ModulePathMismatch { declared, expected } => {
             Some(format!("declared as `{declared}`, expected `{expected}`"))
         }
@@ -2811,6 +2874,7 @@ fn type_label(msg: &TypeError) -> Option<String> {
 #[allow(clippy::too_many_lines)] // one declarative arm per lower-family diagnostic
 fn lower_label(msg: &LowerError) -> String {
     match msg {
+        LowerError::InDefinition { refusal, .. } => lower_label(refusal),
         LowerError::Unsupported(f) => feature_label(*f).to_string(),
         LowerError::InadmissibleAppModel { app, field, leaf } => {
             crate::diagnostic::inadmissible_model_message(*app, field, *leaf)
@@ -2887,9 +2951,19 @@ fn lower_label(msg: &LowerError) -> String {
         LowerError::CalleeBoundUnmet {
             callee,
             demand,
-            leaf,
+            leaf: UnmetLeaf::Named(leaf),
         } => format!(
             "`{callee}` {} its argument, but the argument holds a `{leaf}`, which cannot be {}",
+            demand.phrase(),
+            demand.passive()
+        ),
+        LowerError::CalleeBoundUnmet {
+            callee,
+            demand,
+            leaf: UnmetLeaf::Unfixed,
+        } => format!(
+            "`{callee}` {} its argument, but the argument's type is never fixed, so nothing \
+             proves it can be {}",
             demand.phrase(),
             demand.passive()
         ),
@@ -3949,8 +4023,8 @@ mod tests {
     use super::*;
     use crate::code::{IPE_I0001, IPE_N0001, IPE_P0050, IPE_T0001};
     use crate::diagnostic::{
-        Candidates, Diagnostic, EditTarget, Expected, ExpectedSet, ModuleFile, ParseError,
-        SortedNames,
+        CalleeDemand, Candidates, Diagnostic, EditTarget, Expected, ExpectedSet, ModuleFile,
+        ParseError, SortedNames,
     };
     use crate::suggest;
 
@@ -3970,6 +4044,36 @@ mod tests {
         suggest::rank(&query, universe, policy)
             .hits
             .into_boxed_slice()
+    }
+
+    /// The help lines of the IPE-L0164 refusal of `demand` on `leaf`.
+    fn callee_bound_help(demand: CalleeDemand, leaf: UnmetLeaf) -> String {
+        let diagnostic = Diagnostic::Lower {
+            span: Span::new(0, 1),
+            msg: LowerError::CalleeBoundUnmet {
+                callee: "f".into(),
+                demand,
+                leaf,
+            },
+        };
+        format!("{:?}", diagnostic.help())
+    }
+
+    /// Each refusal prints the remedy that clears it: a never-fixed type is stated,
+    /// an unusable key is replaced, and only a value that cannot be copied is
+    /// told to be rebuilt where it is needed.
+    #[test]
+    fn callee_bound_remedy_matches_the_refusal() {
+        let unfixed = callee_bound_help(CalleeDemand::Copies, UnmetLeaf::Unfixed);
+        assert!(unfixed.contains("annotation"), "{unfixed}");
+        assert!(!unfixed.contains("task"), "{unfixed}");
+
+        let key = callee_bound_help(CalleeDemand::Keys, UnmetLeaf::from("Float"));
+        assert!(key.contains("key type"), "{key}");
+        assert!(!key.contains("task"), "{key}");
+
+        let task = callee_bound_help(CalleeDemand::Copies, UnmetLeaf::from("Task"));
+        assert!(task.contains("task"), "{task}");
     }
 
     /// A bidi override or zero-width character named in a diagnostic is shown

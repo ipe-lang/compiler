@@ -231,7 +231,6 @@ Ipe.CssSafety.safeSelector
 Ipe.CssSafety.safeValue
 Ipe.CssSafety.sanitizeRawBody
 Ipe.CssSafety.stripStyleClose
-Ipe.Db.Store.ColType
 Ipe.File.copy
 Ipe.File.exists
 Ipe.File.isDir
@@ -418,7 +417,6 @@ Ipe.System.unsetenv
 Ipe.Tea.Cli.tea
 Ipe.Tea.Tui.tea
 Ipe.Tea.Worker.tea
-Ipe.Ui.Animation.Easing
 Ipe.Ui.Animation.FillMode
 Ipe.Ui.Animation.Iterations
 Ipe.Ui.Animation.Spec
