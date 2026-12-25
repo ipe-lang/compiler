@@ -5709,6 +5709,14 @@ sqlTextLiteral value =
 -- `migrations` to obtain the full ordered entry list instead. Fails closed if
 -- the DDL cannot be built from validated identifiers (no SQL is issued in that
 -- case). Idempotent: the ledger applies the migration once and records it.
+--
+-- Changing a record after the first run: `create` does not add columns. The
+-- migration's SQL comes from the store's record, codec, keys and column
+-- settings, so once the table is created, changing those makes `create` fail
+-- with a `checksum mismatch` and leave the table as it was. Either undo the
+-- change, start with an empty database, or keep the data by replacing `create`
+-- with your own `Db.migrate` list: the applied entries exactly as `migrations`
+-- returned them before the change, then a new entry that alters the table.
 create : Db -> Store a -> Task Error (List String)
 create conn store =
     case migrations store of

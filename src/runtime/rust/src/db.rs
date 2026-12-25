@@ -5402,15 +5402,44 @@ fn migration_status_line(mark: &str, name: &str, detail: &str, width: usize) -> 
     line
 }
 
-/// The `migrate` refusal line for a declared migration whose SQL changed after it was applied.
+/// Why an applied migration whose SQL changed is refused, and how to recover.
 ///
-/// Names only the migration, scrubbed of terminal controls: never the SQL body
-/// (which may carry seed-data literals) nor its hash.
-fn migration_drift_line(name: &str) -> String {
+/// Every route listed here clears the refusal. The text is static: it carries no
+/// SQL, hash, or row data.
+const MIGRATION_DRIFT_HELP: &str = concat!(
+    "The SQL declared under this name differs from the SQL this database recorded when it \
+     applied it, and an applied migration is never run again.\n",
+    "`Store.create` names its migration `create_<table>` and writes its SQL from the store's \
+     record, codec, keys and column settings, so changing those for that table causes this. \
+     `Store.create` does not add columns to an existing table.\n",
+    "To recover, do one of these:\n",
+    "1. Undo the change, so the SQL matches what was applied.\n",
+    "2. If the data can be thrown away, start with an empty database (SQLite: stop the program \
+     and delete the database file). Dropping only the table is not enough: the \
+     `_ipe_migrations` table still records the migration.\n",
+    "3. To keep the data, declare the schema with `Db.migrate` yourself: keep each applied \
+     entry exactly as it was (undo the change and print the `sql` of each `Store.migrations` \
+     entry), add an entry with a new name such as `ALTER TABLE <table> ADD COLUMN <column> \
+     <type> DEFAULT <value>`, and remove the `Store.create` call for that table.\n",
+    "To rename a column only, keep the record field and use `Store.renameColumn`."
+);
+
+/// The `migrate` refusal for a declared migration whose SQL changed after it was applied.
+///
+/// Of the migration it prints only `name`, exactly as given: a caller writing to
+/// an unscrubbed sink scrubs it first.
+fn migration_drift_refusal(prefix: &str, name: &str) -> String {
     format!(
-        "db: migration '{}' changed after it was applied — checksum mismatch",
-        crate::system::scrub_log_controls(name)
+        "{prefix}: migration '{name}' changed after it was applied — checksum mismatch\n\
+         This migration and any after it were not run.\n\
+         {MIGRATION_DRIFT_HELP}"
     )
+}
+
+/// [`migration_drift_refusal`] for the `migrate` op's stderr, which scrubs
+/// nothing: the name is scrubbed of terminal controls here.
+fn migration_drift_line(name: &str) -> String {
+    migration_drift_refusal("db", &crate::system::scrub_log_controls(name))
 }
 
 /// The `migrate` summary line naming the migrations just applied, each scrubbed of terminal controls.
@@ -5439,9 +5468,8 @@ const MIGRATION_LEDGER_NULL_IDENTITY: &str =
 /// Per migration `(name, sql)`:
 /// - checksum = sha256-hex(sql).
 /// - already in the ledger: checksum match → SKIP (already up to date);
-///   checksum DIFFERS → ERROR (the migration's SQL was edited after it was
-///   applied — "drift"; the developer must restore the text or ship a new
-///   compensating migration).
+///   checksum DIFFERS → ERROR (the migration's SQL changed after it was
+///   applied — "drift"; [`MIGRATION_DRIFT_HELP`] lists the recoveries).
 /// - not yet applied: run the SQL AND record `(name, checksum, applied_at)` in
 ///   ONE transaction (via the single-connection `db_with_transaction`), so a
 ///   failure rolls back only that migration and a re-run resumes from it.
@@ -5584,10 +5612,9 @@ pub fn db_migrate_apply<E: Send + From<String> + crate::FromIpeError + 'static>(
             }
             let _ = std::io::Write::flush(&mut std::io::stdout());
             if drift_n > 0 {
-                crate::system::write_stderr_line(
-                    "\ndb: drift detected — an applied migration's SQL was edited. \
-                     Restore its original text, or ship a new compensating migration.",
-                );
+                crate::system::write_stderr_line(&format!(
+                    "\ndb: drift detected — checksum mismatch.\n{MIGRATION_DRIFT_HELP}"
+                ));
                 // `ipe db migrate` status-op boundary: drift detected, exit non-zero
                 crate::system::exit_process(crate::system::ProcessStatus::FAILURE);
             }
@@ -5609,13 +5636,7 @@ pub fn db_migrate_apply<E: Send + From<String> + crate::FromIpeError + 'static>(
                         // `ipe db migrate` CLI-op boundary: applied migration changed (checksum mismatch), exit non-zero
                         crate::system::exit_process(crate::system::ProcessStatus::FAILURE);
                     }
-                    return IpeResult::Err(
-                        format!(
-                            "db.migrate: migration '{name}' changed after it was \
-                             applied — checksum mismatch"
-                        )
-                        .into(),
-                    );
+                    return IpeResult::Err(migration_drift_refusal("db.migrate", &name).into());
                 }
                 continue; // already up to date
             }
@@ -10477,9 +10498,24 @@ mod tests {
     #[test]
     fn migration_drift_and_applied_lines_escape_terminal_controls() {
         let name = "seed\u{1b}[2J";
-        assert_eq!(
-            super::migration_drift_line(name),
-            "db: migration 'seed\\u{1b}[2J' changed after it was applied — checksum mismatch"
+        let op_line = super::migration_drift_line(name);
+        assert!(!op_line.contains('\u{1b}'), "{op_line:?}");
+        assert!(
+            op_line.starts_with(
+                "db: migration 'seed\\u{1b}[2J' changed after it was applied — checksum mismatch\n"
+            ),
+            "{op_line:?}"
+        );
+        // The library path returns the name as written; the sink that prints a
+        // task error scrubs each line.
+        let shown = crate::core::format_task_error(
+            &super::migration_drift_refusal("db.migrate", name),
+            false,
+        );
+        assert!(!shown.contains('\u{1b}'), "{shown:?}");
+        assert!(
+            shown.contains("migration 'seed\\u{1b}[2J' changed"),
+            "{shown:?}"
         );
         assert_eq!(
             super::migration_applied_line(&["init".to_owned(), name.to_owned()]),
@@ -14229,6 +14265,127 @@ mod tests {
                 IpeResult::Ok(v) => assert_eq!(v, vec!["003_posts".to_string()]),
                 IpeResult::Err(e) => panic!("resume migrate: {e}"),
             }
+        }
+
+        /// The drift refusal names the migration, the reason and the recoveries,
+        /// carries no SQL literal, and runs nothing from that entry on.
+        #[tokio::test]
+        async fn migrate_drift_refusal_says_why_and_how_to_recover() {
+            let db = fresh_db().await;
+            let applied = vec![(
+                "create_contacts".to_string(),
+                "CREATE TABLE IF NOT EXISTS contacts (name TEXT)".to_string(),
+            )];
+            let first: IpeResult<String, Vec<String>> = db_migrate_apply(db.clone(), applied).await;
+            assert!(matches!(first, IpeResult::Ok(_)), "{first:?}");
+
+            let changed = vec![
+                (
+                    "create_contacts".to_string(),
+                    "CREATE TABLE IF NOT EXISTS contacts \
+                     (name TEXT, phone TEXT DEFAULT 'seed-literal')"
+                        .to_string(),
+                ),
+                (
+                    "later".to_string(),
+                    "CREATE TABLE later_table (id INTEGER)".to_string(),
+                ),
+            ];
+            let refused: IpeResult<String, Vec<String>> =
+                db_migrate_apply(db.clone(), changed).await;
+            let message = match refused {
+                IpeResult::Err(e) => e,
+                IpeResult::Ok(v) => format!("accepted: {v:?}"),
+            };
+            for part in [
+                "migration 'create_contacts' changed after it was applied",
+                "checksum mismatch",
+                "were not run",
+                "`Store.create` does not add columns",
+                "Undo the change",
+                "empty database",
+                "`Db.migrate`",
+                "remove the `Store.create` call",
+                "`Store.renameColumn`",
+            ] {
+                assert!(message.contains(part), "missing {part:?} in {message}");
+            }
+            assert!(!message.contains("seed-literal"), "{message}");
+
+            let later: IpeResult<String, Vec<RowCells>> =
+                db_query(db, "SELECT id FROM later_table".to_string(), Vec::new()).await;
+            assert!(
+                matches!(later, IpeResult::Err(_)),
+                "an entry after the drifted one ran: {later:?}"
+            );
+        }
+
+        /// Each recovery the drift refusal lists clears it; dropping the table, or
+        /// adding an entry while the changed one stays declared, does not.
+        #[tokio::test]
+        async fn migrate_drift_recoveries_clear_the_refusal() {
+            fn entry(name: &str, sql: &str) -> (String, String) {
+                (name.to_string(), sql.to_string())
+            }
+            async fn run(
+                db: Db,
+                migrations: &[&(String, String)],
+            ) -> IpeResult<String, Vec<String>> {
+                db_migrate_apply(db, migrations.iter().map(|m| (*m).clone()).collect()).await
+            }
+            let old = entry(
+                "create_contacts",
+                "CREATE TABLE IF NOT EXISTS contacts (name TEXT)",
+            );
+            let new = entry(
+                "create_contacts",
+                "CREATE TABLE IF NOT EXISTS contacts (name TEXT, phone TEXT)",
+            );
+            let add = entry(
+                "add_contacts_phone",
+                "ALTER TABLE contacts ADD COLUMN phone TEXT DEFAULT ''",
+            );
+
+            let db = fresh_db().await;
+            let first = run(db.clone(), &[&old]).await;
+            assert!(matches!(first, IpeResult::Ok(_)), "{first:?}");
+            let seeded: IpeResult<String, i64> = db_exec_raw(
+                db.clone(),
+                "INSERT INTO contacts (name) VALUES ('kept')".to_string(),
+            )
+            .await;
+            assert!(matches!(seeded, IpeResult::Ok(_)), "{seeded:?}");
+
+            let both = run(db.clone(), &[&new, &add]).await;
+            assert!(matches!(both, IpeResult::Err(_)), "{both:?}");
+
+            let undone = run(db.clone(), &[&old]).await;
+            assert_eq!(undone, IpeResult::Ok(Vec::new()));
+
+            let kept = run(db.clone(), &[&old, &add]).await;
+            assert_eq!(kept, IpeResult::Ok(vec!["add_contacts_phone".to_string()]));
+            let rows: IpeResult<String, Vec<RowCells>> = db_query(
+                db.clone(),
+                "SELECT name, phone FROM contacts".to_string(),
+                Vec::new(),
+            )
+            .await;
+            assert!(
+                matches!(&rows, IpeResult::Ok(r) if r.len() == 1),
+                "the row survives the added column: {rows:?}"
+            );
+
+            let dropping: IpeResult<String, i64> =
+                db_exec_raw(db.clone(), "DROP TABLE contacts".to_string()).await;
+            assert!(matches!(dropping, IpeResult::Ok(_)), "{dropping:?}");
+            let dropped = run(db, &[&new]).await;
+            assert!(matches!(dropped, IpeResult::Err(_)), "{dropped:?}");
+
+            let on_empty = run(fresh_db().await, &[&new]).await;
+            assert!(matches!(on_empty, IpeResult::Ok(_)), "{on_empty:?}");
+
+            let replayed = run(fresh_db().await, &[&old, &add]).await;
+            assert!(matches!(replayed, IpeResult::Ok(_)), "{replayed:?}");
         }
 
         // ─── Rename-migration data-preservation tests ─────────────────────────────
