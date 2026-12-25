@@ -60,7 +60,9 @@ mod layout_sweep;
 mod naming;
 mod preamble;
 mod project;
-pub use project::RUST_VERSION_FLOOR;
+pub use project::{
+    BROWSER_BUNDLE_GLUE_FILE, BROWSER_BUNDLE_MODULE_FILE, BROWSER_BUNDLE_NAME, RUST_VERSION_FLOOR,
+};
 mod record_template;
 mod render;
 mod route_grammar;

@@ -14,8 +14,10 @@ alloc_mimalloc = ["dep:mimalloc"]
 
 [lib]
 # Browser WASM module. Same source layout as the binary targets; the crate
-# root stays `src/main.rs`.
-name = "ipe_app"
+# root stays `src/main.rs`. No `name`: cargo names the module after the
+# per-project package name, so no two crates sharing a build directory write
+# the same module file. The bundle's own name is fixed by `wasm-bindgen
+# --out-name`.
 crate-type = ["cdylib"]
 path = "src/main.rs"
 
