@@ -1,0 +1,66 @@
+-- | Decode an object field by field, for records of any width.
+--
+-- Start with `Decode.succeed` and a function that takes one argument per field,
+-- then add one step per field with `|>`. Each step decodes its field and hands
+-- the result to the next argument, so the steps are written in the same order as
+-- the arguments:
+--
+-- ```ipe
+-- import Ipe.Json.Decode as Decode
+-- import Ipe.Json.Decode.Pipeline as Pipeline
+--
+--
+-- type alias Todo =
+--     { title : String
+--     , done : Bool
+--     , priority : Int
+--     }
+--
+--
+-- todoDecoder : Decode.Decoder Todo
+-- todoDecoder =
+--     Decode.succeed (\title done priority -> { title = title, done = done, priority = priority })
+--         |> Pipeline.required "title" Decode.string
+--         |> Pipeline.required "done" Decode.bool
+--         |> Pipeline.optional "priority" Decode.int 0
+-- ```
+--
+-- Write the steps with `|>`. Nesting one step inside another is refused, because
+-- it would bind the fields in reverse order (`IPE-N0040`).
+module JsonDecP exposing
+    ( required
+    , optional
+    , custom
+    , requiredAt
+    )
+
+
+import Ipe.Ffi.Kernel as Kernel
+
+
+-- | Decode a field that must be present.
+--
+-- A missing field, or a value the decoder refuses, is an error.
+required =
+    Kernel.kernel "JsonDecP_required"
+
+
+-- | Decode a field, or use a default when it is absent or `null`.
+--
+-- A field that is present with the wrong type is still an error: the default
+-- never hides malformed input.
+optional =
+    Kernel.kernel "JsonDecP_optional"
+
+
+-- | Add a step with any decoder, run on the whole object.
+--
+-- Use it for a value computed from several fields, or nested deeper than
+-- `requiredAt` expresses.
+custom =
+    Kernel.kernel "JsonDecP_custom"
+
+
+-- | Like `required`, for a value found by following a path of field names.
+requiredAt =
+    Kernel.kernel "JsonDecP_requiredAt"

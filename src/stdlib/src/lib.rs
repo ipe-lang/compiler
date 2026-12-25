@@ -3081,6 +3081,14 @@ pub const KERNEL_DOC_SOURCES: &[KernelDocSource] = &[
         source: include_str!("../kernel-docs/CliSub.ipe"),
     },
     KernelDocSource {
+        qualifier: "JsonDec",
+        source: include_str!("../kernel-docs/JsonDecode.ipe"),
+    },
+    KernelDocSource {
+        qualifier: "JsonDecP",
+        source: include_str!("../kernel-docs/JsonDecodePipeline.ipe"),
+    },
+    KernelDocSource {
         qualifier: "JsonEnc",
         source: include_str!("../kernel-docs/JsonEnc.ipe"),
     },
