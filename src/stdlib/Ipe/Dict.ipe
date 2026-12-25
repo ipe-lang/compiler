@@ -224,9 +224,7 @@ strings); the compiler routes the call through a typed kernel variant
 that preserves the key type.
 
 ```ipe
-Dict.fromList [ ( "b", 2 ), ( "a", 1 ) ]
-    |> Dict.toList
--- == [ ( "a", 1 ), ( "b", 2 ) ]   (ascending key order)
+Dict.toList (Dict.fromList [ ( "b", 2 ), ( "a", 1 ) ]) --> [ ( "a", 1 ), ( "b", 2 ) ]
 ```
 -}
 toList : Dict k v -> List ( k, v )
