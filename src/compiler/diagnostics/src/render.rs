@@ -31,15 +31,15 @@ use core::fmt::Write as _;
 
 use crate::code::{Severity, issue_tracker_url, title};
 use crate::diagnostic::{
-    AppShape, Applicability, ArgCount, BindingSite, CaseDefect, ClassRefusal, CodecAutoRejection,
-    ConsentError, CtorWithheld, CustomElementRefusal, CustomElementShape, Diagnostic, Expected,
-    ExpectedSet, ExposingDefect, Feature, FfiError, GenericAppEntryReach, HazardRefusal,
-    HeaderDefect, HelpLine, HexDefect, Hint, IfDefect, ImportedAs, InterpolationDefect, LetDefect,
-    LookedIn, LowerError, ModuleSpace, MountPrefixFault, NameError, OpenerText, ParseError,
-    Refutation, RoutePatternDefect, SandboxError, SealRejection, SpanRole, StoreEqAccessorDefect,
-    StoreSelectProjectionDefect, Suggestion, TokenKind, TripleStringDefect, TyDoc, TypeDeclDefect,
-    TypeError, TypeSizeOrigin, WidgetFileRefusal, WidgetPathEscape, WidgetUnreadable,
-    WildcardDependence, intercept_context_phrase,
+    AppShape, Applicability, ArgCount, BindingSite, CalleeLeaf, CaseDefect, ClassRefusal,
+    CodecAutoRejection, ConsentError, CtorWithheld, CustomElementRefusal, CustomElementShape,
+    Diagnostic, Expected, ExpectedSet, ExposingDefect, Feature, FfiError, GenericAppEntryReach,
+    HazardRefusal, HeaderDefect, HelpLine, HexDefect, Hint, IfDefect, ImportedAs,
+    InterpolationDefect, LetDefect, LookedIn, LowerError, ModuleSpace, MountPrefixFault, NameError,
+    OpenerText, ParseError, Refutation, RoutePatternDefect, SandboxError, SealRejection, SpanRole,
+    StoreEqAccessorDefect, StoreSelectProjectionDefect, Suggestion, TokenKind, TripleStringDefect,
+    TyDoc, TypeDeclDefect, TypeError, TypeSizeOrigin, WidgetFileRefusal, WidgetPathEscape,
+    WidgetUnreadable, WildcardDependence, intercept_context_phrase,
 };
 use crate::span::Span;
 use crate::terminal::BIDI_ISOLATE_CLOSER;
@@ -1233,10 +1233,22 @@ fn lower_prose(msg: &LowerError) -> String {
         LowerError::PageLinkTableNotAppRoutes => {
             "This `Web.pageLink` names another route table than the app's `routes`.".to_string()
         }
-        LowerError::CalleeBoundUnmet { callee, demand, .. } => format!(
+        LowerError::CalleeBoundUnmet {
+            callee,
+            demand,
+            leaf: CalleeLeaf::Named(_),
+        } => format!(
             "`{callee}` {} the value it is given, and this value cannot be {}.",
             demand.phrase(),
             demand.passive()
+        ),
+        LowerError::CalleeBoundUnmet {
+            callee,
+            demand,
+            leaf: CalleeLeaf::Unknown,
+        } => format!(
+            "`{callee}` {} the value it is given, and this value's type is not known.",
+            demand.phrase()
         ),
         LowerError::RouteParamUnsupportedType { .. } => {
             "One of this route's fields has a type I can't read out of a URL.".to_string()
@@ -2775,11 +2787,19 @@ fn lower_label(msg: &LowerError) -> String {
         LowerError::CalleeBoundUnmet {
             callee,
             demand,
-            leaf,
+            leaf: CalleeLeaf::Named(leaf),
         } => format!(
             "`{callee}` {} its argument, but the argument holds a `{leaf}`, which cannot be {}",
             demand.phrase(),
             demand.passive()
+        ),
+        LowerError::CalleeBoundUnmet {
+            callee,
+            demand,
+            leaf: CalleeLeaf::Unknown,
+        } => format!(
+            "`{callee}` {} its argument, but nothing fixes the argument's type",
+            demand.phrase()
         ),
         LowerError::RouteParamUnsupportedType {
             field_index,
@@ -3833,8 +3853,8 @@ mod tests {
     use super::*;
     use crate::code::{IPE_I0001, IPE_N0001, IPE_P0050, IPE_T0001};
     use crate::diagnostic::{
-        Candidates, Diagnostic, EditTarget, Expected, ExpectedSet, ModuleFile, ParseError,
-        SortedNames,
+        CalleeDemand, Candidates, Diagnostic, EditTarget, Expected, ExpectedSet, ModuleFile,
+        ParseError, SortedNames,
     };
     use crate::suggest;
 
@@ -3854,6 +3874,36 @@ mod tests {
         suggest::rank(&query, universe, policy)
             .hits
             .into_boxed_slice()
+    }
+
+    /// The help lines of the IPE-L0164 refusal of `demand` on `leaf`.
+    fn callee_bound_help(demand: CalleeDemand, leaf: CalleeLeaf) -> String {
+        let diagnostic = Diagnostic::Lower {
+            span: Span::new(0, 1),
+            msg: LowerError::CalleeBoundUnmet {
+                callee: "f".into(),
+                demand,
+                leaf,
+            },
+        };
+        format!("{:?}", diagnostic.help())
+    }
+
+    /// Each refusal prints the remedy that clears it: an unknown type is stated,
+    /// an unusable key is replaced, and only a value that cannot be copied is
+    /// told to be rebuilt where it is needed.
+    #[test]
+    fn callee_bound_remedy_matches_the_refusal() {
+        let unknown = callee_bound_help(CalleeDemand::Copies, CalleeLeaf::Unknown);
+        assert!(unknown.contains("annotation"), "{unknown}");
+        assert!(!unknown.contains("task"), "{unknown}");
+
+        let key = callee_bound_help(CalleeDemand::Keys, CalleeLeaf::Named("Float".into()));
+        assert!(key.contains("key type"), "{key}");
+        assert!(!key.contains("task"), "{key}");
+
+        let task = callee_bound_help(CalleeDemand::Copies, CalleeLeaf::Named("Task".into()));
+        assert!(task.contains("task"), "{task}");
     }
 
     /// A bidi override or zero-width character named in a diagnostic is shown

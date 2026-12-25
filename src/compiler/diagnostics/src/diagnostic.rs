@@ -2187,6 +2187,15 @@ impl CalleeDemand {
     }
 }
 
+/// The part of a value's type that lacks a [`CalleeDemand`], as IPE-L0164 names it.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum CalleeLeaf {
+    /// A part of the type, by the name the message prints (e.g. `Task`).
+    Named(Box<str>),
+    /// Nothing fixes the value's type, so no capability of it can be proven.
+    Unknown,
+}
+
 /// The decoder family whose `succeed` a refused constructor was given, as IPE-L0121 names it.
 ///
 /// Each family names its own `succeed` and `map2`, so the remedy a refusal
@@ -2369,8 +2378,8 @@ pub enum LowerError {
         callee: Box<str>,
         /// What the function does with the value.
         demand: CalleeDemand,
-        /// The part of the value's type that lacks the capability (e.g. `Task`).
-        leaf: Box<str>,
+        /// The part of the value's type that lacks the capability.
+        leaf: CalleeLeaf,
     },
     /// A `Web.route` page-constructor payload field has a type that cannot be
     /// decoded from a URL `:param` string (only `String`, `Int`, `Float`, and
@@ -4261,6 +4270,42 @@ pub fn inadmissible_msg_message(app: AppShape, field: &str, leaf: ModelLeaf) -> 
     }
 }
 
+/// The IPE-L0164 remedy for a value whose `leaf` cannot meet `demand`.
+///
+/// An unknown type is cleared by stating it; a named one by not asking the
+/// value for what its type lacks.
+fn callee_bound_remedy(demand: CalleeDemand, leaf: &CalleeLeaf) -> Box<str> {
+    let CalleeLeaf::Named(leaf) = leaf else {
+        return match demand {
+            CalleeDemand::Keys => {
+                "give the value a concrete key type with an annotation, e.g. `keys : Set String`."
+            }
+            CalleeDemand::Copies
+            | CalleeDemand::Compares
+            | CalleeDemand::SharesAcrossThreads
+            | CalleeDemand::ReadsAsRow => {
+                "give the value a concrete type with an annotation, e.g. `empty : List String`."
+            }
+        }
+        .into();
+    };
+    match demand {
+        CalleeDemand::Keys => "use a key type that has equality and order: `String`, `Int`, \
+                               `Char`, or `Bool`."
+            .into(),
+        CalleeDemand::Compares => "compare the data the value holds or produces instead, e.g. \
+                                   run each decoder and compare its results."
+            .into(),
+        CalleeDemand::ReadsAsRow => "pass a database row, such as a `Dict String String`.".into(),
+        CalleeDemand::Copies | CalleeDemand::SharesAcrossThreads => format!(
+            "a `{leaf}` value cannot be copied, compared, or shared, so build each one \
+             where it is needed instead: for tasks, build each task inside a function, \
+             e.g. `List.map (\\_ -> Io.println \"x\") (List.range 1 3)`."
+        )
+        .into_boxed_str(),
+    }
+}
+
 #[allow(clippy::too_many_lines)] // one help arm per lowerer diagnostic variant
 fn lower_help(msg: &LowerError) -> Vec<HelpLine> {
     match msg {
@@ -4388,14 +4433,9 @@ fn lower_help(msg: &LowerError) -> Vec<HelpLine> {
              and pass the same name to every `Web.pageLink`."
                 .into(),
         )],
-        LowerError::CalleeBoundUnmet { leaf, .. } => vec![HelpLine::Note(
-            format!(
-                "a `{leaf}` value cannot be copied, compared, or shared, so build each one \
-                 where it is needed instead: for tasks, build each task inside a function, \
-                 e.g. `List.map (\\_ -> Io.println \"x\") (List.range 1 3)`."
-            )
-            .into_boxed_str(),
-        )],
+        LowerError::CalleeBoundUnmet { demand, leaf, .. } => {
+            vec![HelpLine::Note(callee_bound_remedy(*demand, leaf))]
+        }
         LowerError::RouteParamUnsupportedType {
             field_index,
             type_name,

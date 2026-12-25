@@ -11,7 +11,7 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 
-use ipe_diagnostics::{CalleeDemand, Diagnostic, LowerError, ModelLeaf, Span};
+use ipe_diagnostics::{CalleeDemand, CalleeLeaf, Diagnostic, LowerError, ModelLeaf, Span};
 use ipe_intern::{Interner, Symbol};
 use ipe_ir::{BoundSet, CarrierLeaf, Func, FuncId, IrType, ModPath};
 
@@ -125,7 +125,7 @@ pub(super) enum Supply {
         /// What the callee does with the value, in Ipê words.
         demand: CalleeDemand,
         /// The offending part of the type, as the diagnostic names it.
-        leaf: Box<str>,
+        leaf: CalleeLeaf,
     },
     /// The type is a generic of the referencing function, which carries the
     /// demand to that function's own references.
@@ -172,7 +172,7 @@ pub(super) fn bound_met_by(env: CloneEnv<'_>, bound: Bound, ty: &IrType) -> Supp
             if bounded_nonclone(env, ty) {
                 Supply::Unmet {
                     demand: CalleeDemand::Copies,
-                    leaf: nonclone_leaf_name(env, ty),
+                    leaf: CalleeLeaf::Named(nonclone_leaf_name(env, ty)),
                 }
             } else {
                 Supply::Met
@@ -184,7 +184,7 @@ pub(super) fn bound_met_by(env: CloneEnv<'_>, bound: Bound, ty: &IrType) -> Supp
             } else {
                 Supply::Unmet {
                     demand: CalleeDemand::Copies,
-                    leaf: whole_type_name(env.interner, ty),
+                    leaf: CalleeLeaf::Named(whole_type_name(env.interner, ty)),
                 }
             }
         }
@@ -196,7 +196,7 @@ pub(super) fn bound_met_by(env: CloneEnv<'_>, bound: Bound, ty: &IrType) -> Supp
             } else {
                 Supply::Unmet {
                     demand: CalleeDemand::ReadsAsRow,
-                    leaf: whole_type_name(env.interner, ty),
+                    leaf: CalleeLeaf::Named(whole_type_name(env.interner, ty)),
                 }
             }
         }
@@ -243,7 +243,7 @@ pub(super) fn eq_supplied(
     } else {
         Supply::Unmet {
             demand: CalleeDemand::Compares,
-            leaf: whole_type_name(env.interner, ty),
+            leaf: CalleeLeaf::Named(whole_type_name(env.interner, ty)),
         }
     }
 }
@@ -264,10 +264,10 @@ fn key_supplied(bound: Bound, ty: &IrType) -> Supply {
     if met {
         Supply::Met
     } else {
-        let leaf: Box<str> = match ty {
-            IrType::Float => "Float".into(),
-            IrType::Json => "value of unknown type".into(),
-            _ => "value".into(),
+        let leaf = match ty {
+            IrType::Float => CalleeLeaf::Named("Float".into()),
+            IrType::Json => CalleeLeaf::Unknown,
+            _ => CalleeLeaf::Named("value".into()),
         };
         Supply::Unmet {
             demand: CalleeDemand::Keys,
@@ -439,7 +439,7 @@ pub(super) const fn callee_bound_unmet(
     span: Span,
     callee: Box<str>,
     demand: CalleeDemand,
-    leaf: Box<str>,
+    leaf: CalleeLeaf,
 ) -> Diagnostic {
     Diagnostic::Lower {
         span,
@@ -532,7 +532,7 @@ fn check_instance(
                         instance.span,
                         name(),
                         CalleeDemand::Copies,
-                        "value of unknown type".into(),
+                        CalleeLeaf::Unknown,
                     ));
                 }
             };
@@ -559,7 +559,7 @@ fn check_instance(
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use ipe_diagnostics::{CalleeDemand, ModelLeaf};
+    use ipe_diagnostics::{CalleeDemand, CalleeLeaf, ModelLeaf};
     use ipe_intern::Interner;
     use ipe_ir::{BoundSet, EnumPayloadTable, IrType, ModPath};
 
@@ -748,6 +748,44 @@ mod tests {
         });
     }
 
+    /// A slot with no solved type, or a key read as `JsonVal`, is refused as an
+    /// unknown type, never as a part of one the user could rebuild.
+    #[test]
+    fn a_missing_type_is_refused_as_unknown() {
+        let a = ipe_intern::Symbol::from_raw(1);
+        with_env(|env| {
+            let checked = check_one_slot(
+                &[a],
+                IrType::List(Box::new(IrType::Generic(a))),
+                super::SiteSlot::Unlowered(vec![], None),
+                env,
+            );
+            assert!(
+                matches!(
+                    checked,
+                    Err((
+                        _,
+                        ipe_diagnostics::Diagnostic::Lower {
+                            msg: ipe_diagnostics::LowerError::CalleeBoundUnmet {
+                                leaf: CalleeLeaf::Unknown,
+                                ..
+                            },
+                            ..
+                        }
+                    ))
+                ),
+                "{checked:?}"
+            );
+            assert_eq!(
+                bound_met_by(env, Bound::OrdTotal, &IrType::Json),
+                Supply::Unmet {
+                    demand: CalleeDemand::Keys,
+                    leaf: CalleeLeaf::Unknown,
+                }
+            );
+        });
+    }
+
     /// Each bound reads its own bit and the bits it implies, and every bit has a bound.
     #[test]
     fn every_bound_reads_its_own_bit() {
@@ -850,7 +888,7 @@ mod tests {
                 (IrType::Tuple(vec![IrType::Int, task]), "Task"),
             ] {
                 assert!(
-                    matches!(bound_met_by(env, Bound::Clone, &ty), Supply::Unmet { leaf: ref l, .. } if &**l == leaf),
+                    matches!(bound_met_by(env, Bound::Clone, &ty), Supply::Unmet { leaf: CalleeLeaf::Named(ref l), .. } if &**l == leaf),
                     "{ty:?}"
                 );
             }
@@ -1009,7 +1047,7 @@ mod tests {
                     bound_met_by(env, bound, &IrType::Float),
                     Supply::Unmet {
                         demand: CalleeDemand::Keys,
-                        leaf: "Float".into(),
+                        leaf: CalleeLeaf::Named("Float".into()),
                     },
                     "{bound:?}"
                 );

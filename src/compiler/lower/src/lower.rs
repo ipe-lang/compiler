@@ -20,8 +20,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use ipe_canon::ast as canon;
 use ipe_canon::reach::Roots;
 use ipe_diagnostics::{
-    CalleeDemand, DResult, Diagnostic, Feature, GenericAppEntryReach, InterceptContext, Located,
-    LowerError, MainRetName, NameError, Span, StoreEqAccessorDefect, StoreSelectProjectionDefect,
+    CalleeDemand, CalleeLeaf, DResult, Diagnostic, Feature, GenericAppEntryReach, InterceptContext,
+    Located, LowerError, MainRetName, NameError, Span, StoreEqAccessorDefect,
+    StoreSelectProjectionDefect,
 };
 use ipe_intern::{Interner, Symbol, SynthStem};
 use ipe_ir::free_vars::{
@@ -18074,7 +18075,7 @@ impl<'a> Lowerer<'a> {
                         pending.span,
                         app_entry_name(pending.kernel),
                         CalleeDemand::Copies,
-                        "function".into(),
+                        CalleeLeaf::Named("function".into()),
                     ),
                     def.home().to_vec(),
                 ));
@@ -27817,7 +27818,7 @@ impl<'a> Lowerer<'a> {
                 pending.span,
                 app_entry_name(pending.kernel),
                 CalleeDemand::Copies,
-                "function".into(),
+                CalleeLeaf::Named("function".into()),
             )
         };
         let Some(shape) = kernel.scheme_shape() else {
@@ -29845,7 +29846,7 @@ impl<'a> Lowerer<'a> {
         let solved = self.callee_ty(span);
         let solved = solved.as_deref();
         let env = self.clone_env();
-        let refuse = |demand: CalleeDemand, leaf: Box<str>| {
+        let refuse = |demand: CalleeDemand, leaf: CalleeLeaf| {
             instance_bounds::callee_bound_unmet(span, app_entry_name(kernel), demand, leaf)
         };
         for &(var, demanded) in rows {
@@ -29853,7 +29854,7 @@ impl<'a> Lowerer<'a> {
                 .zip(kernel.scheme_shape())
                 .and_then(|(ty, shape)| scheme_var_instance(shape, ty, var, heads))
             else {
-                return Err(refuse(CalleeDemand::Copies, "value of unknown type".into()));
+                return Err(refuse(CalleeDemand::Copies, CalleeLeaf::Unknown));
             };
             let lowered = match self.ir_type_from_ty(instance, span) {
                 Ok(lowered) => lowered,
