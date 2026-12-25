@@ -405,7 +405,8 @@ impl LinkableTargetDir {
                 linker,
             ));
         }
-        ensure_private_dir(&path).map_err(|e| crate::io_err(&path, e))?;
+        ensure_private_dir(&path)
+            .map_err(|e| crate::CliError::io(crate::PathRole::BuildOutput, &path, e))?;
         Ok(Self {
             path,
             origin: TargetDirOrigin::UserCache,
@@ -535,7 +536,7 @@ impl LinkableTargetDir {
     ) -> Result<ScratchTarget, CliError> {
         let prep = DirPrep::of(dir.origin);
         prep.apply(&dir.path)
-            .map_err(|e| crate::io_err(&dir.path, e))?;
+            .map_err(|e| crate::CliError::io(crate::PathRole::BuildOutput, &dir.path, e))?;
         if let (Some(shared), Some(root)) = (SharedDir::of(dir.origin), dir.path.parent()) {
             prune_siblings(shared, root, &dir.path, SHARED_RETENTION).report();
         }
@@ -1075,32 +1076,45 @@ impl TargetLock {
             path: TerminalSafe::sanitize(&path.to_string_lossy()),
             wall,
         };
-        let name = lock_entry_name()
-            .ok_or_else(|| crate::io_err(&path, std::io::ErrorKind::InvalidInput.into()))?;
+        let name = lock_entry_name().ok_or_else(|| {
+            crate::CliError::io(
+                crate::PathRole::BuildOutput,
+                &path,
+                std::io::ErrorKind::InvalidInput.into(),
+            )
+        })?;
         let deadline = std::time::Instant::now()
             .checked_add(std::time::Duration::from_secs(wall.secs()))
             .ok_or_else(busy)?;
         for _ in 0..LOCK_ATTEMPTS {
-            prep.apply(dir).map_err(|e| crate::io_err(dir, e))?;
+            prep.apply(dir)
+                .map_err(|e| crate::CliError::io(crate::PathRole::BuildOutput, dir, e))?;
             let file = match open_lock_file(&path, LockOpen::OpenOrCreate) {
                 Ok(file) => file,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(crate::io_err(&path, e)),
+                Err(e) => return Err(crate::CliError::io(crate::PathRole::BuildOutput, &path, e)),
             };
             between();
             lock_until(&file, &path, deadline).map_err(|e| e.unwrap_or_else(busy))?;
-            let held = ipe_fs_open::FileId::of_file(&file)
-                .map_err(|refusal| crate::io_err(&path, refusal.into_io()))?;
+            let held = ipe_fs_open::FileId::of_file(&file).map_err(|refusal| {
+                crate::CliError::io(crate::PathRole::BuildOutput, &path, refusal.into_io())
+            })?;
             let named = match ipe_fs_open::HeldDir::open_root(dir)
                 .and_then(|parent| parent.entry_id(&name))
             {
                 Ok(named) => named,
                 Err(ipe_fs_open::OpenRefusal::Absent) => continue,
-                Err(refusal) => return Err(crate::io_err(dir, refusal.into_io())),
+                Err(refusal) => {
+                    return Err(crate::CliError::io(
+                        crate::PathRole::BuildOutput,
+                        dir,
+                        refusal.into_io(),
+                    ));
+                }
             };
             if named == Some(held) {
                 file.set_modified(std::time::SystemTime::now())
-                    .map_err(|e| crate::io_err(&path, e))?;
+                    .map_err(|e| crate::CliError::io(crate::PathRole::BuildOutput, &path, e))?;
                 return Ok(Self { _file: file });
             }
         }
@@ -1130,7 +1144,13 @@ fn lock_until(
                 }
                 std::thread::sleep(crate::cargo_step::BUILD_POLL);
             }
-            Err(std::fs::TryLockError::Error(e)) => return Err(Some(crate::io_err(path, e))),
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(Some(crate::CliError::io(
+                    crate::PathRole::BuildOutput,
+                    path,
+                    e,
+                )));
+            }
         }
     }
 }

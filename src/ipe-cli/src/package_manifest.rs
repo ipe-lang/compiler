@@ -100,8 +100,11 @@ const SCHEMA_MODULE: &str = "Ipe.Package";
 /// shape or a failed field validation; [`CliError::ProjectRefused`] if the source root
 /// directory does not exist.
 pub fn parse_package_manifest(manifest_path: &Path) -> Result<ProjectManifest, CliError> {
-    let text =
-        crate::io_bounded::read_leaf_capped(manifest_path, crate::io_bounded::MANIFEST_READ_CAP)?;
+    let text = crate::io_bounded::read_leaf_capped(
+        crate::PathRole::Project,
+        manifest_path,
+        crate::io_bounded::MANIFEST_READ_CAP,
+    )?;
     parse_package_manifest_source(&text, manifest_path).map(|(manifest, _)| manifest)
 }
 
@@ -5209,7 +5212,7 @@ mod tests {
 
     /// Hold the project directory `root`.
     fn held_project(root: &Path) -> HeldDir {
-        HeldDir::open_following(root)
+        HeldDir::open_following(root, crate::PathRole::Project)
             .expect("open the project directory")
             .expect("the project directory exists")
     }

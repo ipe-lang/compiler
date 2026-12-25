@@ -516,6 +516,7 @@ impl Lockfile {
     /// [`CliError::Resolve`] if a name, source URL, rev, or sha256 is malformed.
     pub fn read(project_root: &Path) -> Result<Self, CliError> {
         let text = match crate::io_bounded::read_named_in(
+            crate::PathRole::Project,
             project_root,
             &[LOCKFILE_NAME],
             crate::io_bounded::SMALL_FILE_CAP,
@@ -874,7 +875,7 @@ mod tests {
 
     /// Hold the project directory `root`.
     fn held(root: &Path) -> HeldDir {
-        HeldDir::open_following(root)
+        HeldDir::open_following(root, crate::PathRole::Project)
             .expect("open the project directory")
             .expect("the project directory exists")
     }

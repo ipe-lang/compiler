@@ -1121,6 +1121,7 @@ fn purge_committed_ffi_cache(project_root: &Path) -> Result<(), CliError> {
     let safe_cache = ffi_cache_path_or_reject(project_root)?;
     if safe_cache.exists() {
         std::fs::remove_dir_all(&safe_cache).map_err(|e| CliError::Io {
+            role: crate::PathRole::Cache,
             path: safe_cache.clone(),
             source: e,
         })?;
@@ -1160,6 +1161,7 @@ fn ffi_cache_path_or_reject(project_root: &Path) -> Result<PathBuf, CliError> {
             Ok(_) => {}
             Err(e) => {
                 return Err(CliError::Io {
+                    role: crate::PathRole::Cache,
                     path: current,
                     source: e,
                 });
@@ -1203,6 +1205,7 @@ fn locate_manifest(path: &Path) -> Result<PathBuf, CliError> {
 fn audit_scratch_dir(package: &str) -> Result<PathBuf, CliError> {
     let prefix = format!("ipe-audit-{package}");
     let scratch = ScratchDir::new(&prefix).map_err(|e| CliError::Io {
+        role: crate::PathRole::BuildOutput,
         path: PathBuf::from(&prefix),
         source: e,
     })?;
@@ -2160,6 +2163,7 @@ fn derive_deny_config(emitted_dir: &Path) -> Result<PathBuf, CliError> {
         )
     })?;
     std::fs::write(&derived, policy).map_err(|e| CliError::Io {
+        role: crate::PathRole::BuildOutput,
         path: derived.clone(),
         source: e,
     })?;

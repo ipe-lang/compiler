@@ -257,6 +257,7 @@ impl RootArg {
                 Ok(Self::at(&joined))
             }
             Err(source) => Err(CliError::Io {
+                role: crate::PathRole::Entry,
                 path: joined,
                 source,
             }),
@@ -337,13 +338,13 @@ impl ProjectRoot {
     pub fn resolve(arg: RootArg) -> Result<Self, CliError> {
         let RootArg { dir: path } = arg;
         let fs_root = ipe_fs_open::HeldDir::open_root(&path)
-            .map_err(|r| io_bounded::refusal_error(&path, r))?;
+            .map_err(|r| io_bounded::refusal_error(crate::PathRole::Project, &path, r))?;
         let source = read_manifest(&fs_root, &path)?;
-        let dir =
-            HeldDir::open_following(&path)?.ok_or_else(|| CliError::no_manifest(path.clone()))?;
+        let dir = HeldDir::open_following(&path, crate::PathRole::Project)?
+            .ok_or_else(|| CliError::no_manifest(path.clone()))?;
         let fs_id = fs_root
             .id()
-            .map_err(|r| io_bounded::refusal_error(&path, r))?;
+            .map_err(|r| io_bounded::refusal_error(crate::PathRole::Project, &path, r))?;
         if dir.id()? != fs_id {
             return Err(OutputRefusal::Replaced(path).into());
         }
@@ -549,6 +550,7 @@ impl ProjectRoot {
             }),
             Located::Link(path) => Err(CliError::SymlinkInSource { path }),
             Located::Missing => Err(CliError::Io {
+                role: crate::PathRole::Entry,
                 path: arg.path.clone(),
                 source: std::io::ErrorKind::NotFound.into(),
             }),
@@ -563,6 +565,7 @@ impl ProjectRoot {
             return Ok(Some(rel.to_path_buf()));
         }
         let canonical_root = ResolvedPath::of(root).map_err(|source| CliError::Io {
+            role: crate::PathRole::Project,
             path: root.to_path_buf(),
             source,
         })?;
@@ -573,6 +576,7 @@ impl ProjectRoot {
             return Ok(None);
         };
         let canonical_parent = ResolvedPath::of(parent).map_err(|source| CliError::Io {
+            role: crate::PathRole::Entry,
             path: arg.to_path_buf(),
             source,
         })?;
@@ -592,12 +596,14 @@ fn read_manifest(root: &ipe_fs_open::HeldDir, dir: &Path) -> Result<String, CliE
     match root.open_regular(&name) {
         Ok(file) => file
             .read_utf8(MANIFEST_CAP)
-            .map_err(|r| io_bounded::refusal_error(&manifest_path, r)),
+            .map_err(|r| io_bounded::refusal_error(crate::PathRole::Project, &manifest_path, r)),
         Err(OpenRefusal::Absent) => {
             let legacy = EntryName::new(OsStr::new(IPE_TOML))
                 .map(|toml| root.kind_of(&toml))
                 .transpose()
-                .map_err(|r| io_bounded::refusal_error(&dir.join(IPE_TOML), r))?
+                .map_err(|r| {
+                    io_bounded::refusal_error(crate::PathRole::Project, &dir.join(IPE_TOML), r)
+                })?
                 .flatten();
             match legacy {
                 Some(FileKind::Regular | FileKind::Symlink) => {
@@ -616,7 +622,11 @@ fn read_manifest(root: &ipe_fs_open::HeldDir, dir: &Path) -> Result<String, CliE
         Err(OpenRefusal::Link) => Err(CliError::SymlinkInSource {
             path: manifest_path,
         }),
-        Err(refusal) => Err(io_bounded::refusal_error(&manifest_path, refusal)),
+        Err(refusal) => Err(io_bounded::refusal_error(
+            crate::PathRole::Project,
+            &manifest_path,
+            refusal,
+        )),
     }
 }
 

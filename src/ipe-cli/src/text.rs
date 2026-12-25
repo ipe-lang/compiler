@@ -1076,6 +1076,8 @@ messages! {
     ffi_inspector_not_utf8 = "ffi-inspector-not-utf8";
     /// A source path named a FIFO, device, socket or other non-regular file.
     cli_source_not_regular_file(path) = "cli-source-not-regular-file";
+    /// A file that is not a source named a FIFO, device, socket or directory.
+    cli_file_not_regular(path) = "cli-file-not-regular";
     /// A source file or directory could not be opened for lack of permission.
     cli_source_access_denied(path) = "cli-source-access-denied";
     /// A convention file or walked module path is a symlink the no-follow open refuses.
@@ -1129,8 +1131,24 @@ messages! {
     cli_unknown_command_line(attempted) = "cli-unknown-command-line";
     /// The near-miss suggestion offered for an unknown command.
     cli_unknown_command_suggestion(sugg) = "cli-unknown-command-suggestion";
-    /// A missing-file `Io` error.
-    cli_io_not_found(path) = "cli-io-not-found";
+    /// A missing entry source.
+    cli_io_not_found_entry(path) = "cli-io-not-found-entry";
+    /// A walked module that vanished.
+    cli_io_not_found_module(path) = "cli-io-not-found-module";
+    /// A missing project file or directory.
+    cli_io_not_found_project(path) = "cli-io-not-found-project";
+    /// The working directory no longer exists.
+    cli_io_not_found_working_dir(path) = "cli-io-not-found-working-dir";
+    /// A build output that vanished while being written.
+    cli_io_not_found_build_output(path) = "cli-io-not-found-build-output";
+    /// A vanished cache entry.
+    cli_io_not_found_cache(path) = "cli-io-not-found-cache";
+    /// A program that could not be started.
+    cli_io_not_found_tool(path) = "cli-io-not-found-tool";
+    /// A missing file the user named that is not a source.
+    cli_io_not_found_named_input(path) = "cli-io-not-found-named-input";
+    /// A standard stream that is not available.
+    cli_io_not_found_stream(path) = "cli-io-not-found-stream";
     /// A non-missing-file `Io` error.
     cli_io_other(path, kind) = "cli-io-other";
     /// No private scratch directory could be created under the OS temp root.

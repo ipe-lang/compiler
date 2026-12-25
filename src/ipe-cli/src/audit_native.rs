@@ -671,8 +671,11 @@ impl WrapperScan {
     /// [`CliError::Io`] or [`CliError::SourceRefused`] on a failure to read the
     /// FFI wrapper cache; [`CliError::FileTooLarge`] for a binding past its cap.
     pub fn over_package(root: &Path) -> Result<Self, CliError> {
-        let Some(cache) =
-            crate::ffi::open_project_dir(root, &ipe_ffi::driver::FFI_CACHE_COMPONENTS)?
+        let Some(cache) = crate::ffi::open_project_dir(
+            crate::PathRole::Cache,
+            root,
+            &ipe_ffi::driver::FFI_CACHE_COMPONENTS,
+        )?
         else {
             // No author wrapper Rust: the static scan sees no reachable axis, so
             // it cannot veto a declared-but-unused reject. That is the correct
@@ -683,6 +686,7 @@ impl WrapperScan {
             });
         };
         let sources: Vec<(String, String)> = crate::ffi::read_source_tree(
+            crate::PathRole::Cache,
             cache,
             &crate::ffi::joined(root, &ipe_ffi::driver::FFI_CACHE_COMPONENTS),
             crate::ffi::BINDING_SOURCES,
@@ -950,10 +954,8 @@ fn native_tier2_over(
     // payload-writable scratch between runs.
     let wrapper = TrustedWrapper::embedded();
     let working_tree = scratch.as_path().join("worktree");
-    std::fs::create_dir_all(&working_tree).map_err(|e| CliError::Io {
-        path: working_tree.clone(),
-        source: e,
-    })?;
+    std::fs::create_dir_all(&working_tree)
+        .map_err(|e| CliError::io(crate::PathRole::BuildOutput, &working_tree, e))?;
     let working_tree = canonical_jail_path(&working_tree)?;
 
     let scoped = scoped_profile(audit.declared).map_err(CliError::PackageAudit)?;
@@ -1062,9 +1064,12 @@ fn probe_scratch_dir(root: &Path) -> Result<CanonicalPath, CliError> {
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
     let prefix = format!("ipe-tier2-probe-{slug}");
-    let scratch = ScratchDir::new(&prefix).map_err(|e| CliError::Io {
-        path: std::path::PathBuf::from(&prefix),
-        source: e,
+    let scratch = ScratchDir::new(&prefix).map_err(|e| {
+        CliError::io(
+            crate::PathRole::BuildOutput,
+            std::path::Path::new(&prefix),
+            e,
+        )
     })?;
     let path = canonical_jail_path(scratch.path())?;
     // The caller removes the scratch once the verdict is in.
@@ -1191,12 +1196,15 @@ fn emitted_wrapper_paths(emitted_dir: &Path) -> Result<Vec<WrapperEntry>, CliErr
     let src_path = emitted_dir.join("src");
     let sidecar_path = src_path.join(FFI_WRAPPERS_SIDECAR);
     // With no `src` the package has no FFI surface — an empty set.
-    let Some(src) = crate::ffi::open_project_dir(emitted_dir, &["src"])? else {
+    let Some(src) =
+        crate::ffi::open_project_dir(crate::PathRole::BuildOutput, emitted_dir, &["src"])?
+    else {
         return Ok(Vec::new());
     };
     // The sidecar is read from the held `src` without following a link or
     // blocking: a link, FIFO or other non-regular sidecar is refused.
     let sidecar = crate::ffi::read_held_file(
+        crate::PathRole::BuildOutput,
         &src,
         &src_path,
         FFI_WRAPPERS_SIDECAR,
@@ -1208,7 +1216,9 @@ fn emitted_wrapper_paths(emitted_dir: &Path) -> Result<Vec<WrapperEntry>, CliErr
     // When neither the sidecar nor `src/ffi.rs` exists the package has no FFI
     // surface — an empty set, not a parse error. Any entry named `ffi.rs`, of
     // whatever kind, counts as present.
-    if crate::ffi::held_entry_kind(&src, &src_path, "ffi.rs")?.is_none() {
+    if crate::ffi::held_entry_kind(crate::PathRole::BuildOutput, &src, &src_path, "ffi.rs")?
+        .is_none()
+    {
         return Ok(Vec::new());
     }
     // A present `src/ffi.rs` with no sidecar means the emitted crate predates
@@ -1438,30 +1448,31 @@ fn emit_probe_and_build_argv(
     let crate_prelude = "pub use ipe_runtime::*;\npub use ipe_runtime::error::IpeError;\nmod ffi;";
     let probe_src = ipe_ffi::probe::emit_probe_main(wrapper_paths, crate_prelude);
     let probe_file = emitted_dir.join("src").join("tier2_probe.rs");
-    std::fs::write(&probe_file, &probe_src).map_err(|e| CliError::Io {
-        path: probe_file.clone(),
-        source: e,
-    })?;
+    std::fs::write(&probe_file, &probe_src)
+        .map_err(|e| CliError::io(crate::PathRole::BuildOutput, &probe_file, e))?;
 
     // Append the probe `[[bin]]` to the emitted manifest (idempotent: a re-audit
     // rewrites the whole file from the emitted base + this one appended target).
     let manifest_path = emitted_dir.join("Cargo.toml");
     let base = crate::ffi::read_project_file(
+        crate::PathRole::BuildOutput,
         emitted_dir,
         &[],
         "Cargo.toml",
         crate::io_bounded::SMALL_FILE_CAP,
     )?
     .ok_or_else(|| {
-        crate::io_bounded::refusal_error(&manifest_path, ipe_fs_open::OpenRefusal::Absent)
+        crate::io_bounded::refusal_error(
+            crate::PathRole::BuildOutput,
+            &manifest_path,
+            ipe_fs_open::OpenRefusal::Absent,
+        )
     })?;
     let bin_stanza = "\n[[bin]]\nname = \"tier2_probe\"\npath = \"src/tier2_probe.rs\"\n";
     if !base.contains("name = \"tier2_probe\"") {
         let patched = format!("{base}{bin_stanza}");
-        std::fs::write(&manifest_path, patched).map_err(|e| CliError::Io {
-            path: manifest_path.clone(),
-            source: e,
-        })?;
+        std::fs::write(&manifest_path, patched)
+            .map_err(|e| CliError::io(crate::PathRole::BuildOutput, &manifest_path, e))?;
     }
 
     let target_dir = scratch.join("target");
@@ -1862,6 +1873,7 @@ fn emitted_crate_ro_binds(emitted_dir: &CanonicalPath) -> Result<Vec<CanonicalPa
     let mut binds = vec![emitted_dir.clone()];
     // An unreadable manifest binds the crate alone: the narrower bind set.
     if let Ok(Some(text)) = crate::ffi::read_project_file(
+        crate::PathRole::BuildOutput,
         emitted_dir.as_path(),
         &[],
         "Cargo.toml",
@@ -1904,11 +1916,17 @@ fn cargo_workspace_root(crate_dir: &Path) -> Option<PathBuf> {
     // `None` when the manifest is refused, which ends the walk with the crate
     // bound alone, never a wider bind.
     let declares_workspace = |dir: &Path| -> Option<bool> {
-        crate::ffi::read_project_file(dir, &[], "Cargo.toml", crate::io_bounded::SMALL_FILE_CAP)
-            .ok()
-            .map(|text| {
-                text.is_some_and(|t| t.lines().any(|l| l.trim_start().starts_with("[workspace]")))
-            })
+        crate::ffi::read_project_file(
+            crate::PathRole::BuildOutput,
+            dir,
+            &[],
+            "Cargo.toml",
+            crate::io_bounded::SMALL_FILE_CAP,
+        )
+        .ok()
+        .map(|text| {
+            text.is_some_and(|t| t.lines().any(|l| l.trim_start().starts_with("[workspace]")))
+        })
     };
     if declares_workspace(crate_dir)? {
         return None;

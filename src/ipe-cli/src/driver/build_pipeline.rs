@@ -1,5 +1,4 @@
 #[cfg(not(unix))]
-use super::io_err;
 use super::{CliError, diag_span};
 use crate::env_dir::{HomeDir, HomeRefusal};
 use crate::loose_file::LooseFileError;
@@ -720,7 +719,11 @@ pub fn build_with_options_into(
         Some(runtime_dir),
         RuntimeRemedy::EnvOnly,
     )?;
-    let source = crate::io_bounded::read_user_named(entry, crate::io_bounded::SOURCE_CAP)?;
+    let source = crate::io_bounded::read_user_named(
+        crate::PathRole::Entry,
+        entry,
+        crate::io_bounded::SOURCE_CAP,
+    )?;
 
     // Parse ONCE with a throwaway interner to learn the entry's declared module
     // path. Using the declared name as the entry's `module_path` means the shared
@@ -3965,7 +3968,7 @@ fn prune_dir(
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(io_err(dir, e)),
+        Err(e) => return Err(CliError::io(crate::PathRole::BuildOutput, dir, e)),
     };
     for entry in entries {
         // Likewise: a file this same walk is iterating over can disappear
@@ -3975,13 +3978,13 @@ fn prune_dir(
         let entry = match entry {
             Ok(entry) => entry,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(io_err(dir, e)),
+            Err(e) => return Err(CliError::io(crate::PathRole::BuildOutput, dir, e)),
         };
         let path = entry.path();
         let file_type = match entry.file_type() {
             Ok(file_type) => file_type,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(io_err(&path, e)),
+            Err(e) => return Err(CliError::io(crate::PathRole::BuildOutput, &path, e)),
         };
         if file_type.is_dir() {
             prune_dir(&path, keep, crate_dir, depth.saturating_add(1))?;

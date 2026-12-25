@@ -51,6 +51,7 @@ pub fn run_remove(rest: &[String]) -> Result<(), CliError> {
 /// legacy `ipe.toml` is present).
 fn project_root() -> Result<PathBuf, CliError> {
     let cwd = std::env::current_dir().map_err(|e| CliError::Io {
+        role: crate::PathRole::WorkingDir,
         path: PathBuf::from("."),
         source: e,
     })?;
