@@ -290,7 +290,7 @@ fn asserted_program_discloses_ffi_raw() {
         Ok(p) => p,
         Err(err) => panic!("fixture must lower: {err:?}"),
     };
-    let caps = ipe_lower::program_capabilities(program);
+    let caps = ipe_lower::program_capabilities(program, &ipe_db::Db::interner(&db).lock());
     assert!(
         caps.contains(&ipe_ir::Capability::FfiRaw),
         "an asserted call must flip ffi-raw: {caps:?}"

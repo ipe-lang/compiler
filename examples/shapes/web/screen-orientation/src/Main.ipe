@@ -8,7 +8,7 @@ module Main exposing (main)
 -- "Lock portrait" locks the screen to portrait-primary.
 --
 -- `Ipe.Browser.ScreenOrientation` discloses `js-port:screen-orientation` on
--- import; the companion `js-port:raw` floor is also disclosed. Both are accepted
+-- import, including through the module's own port calls; that axis is accepted
 -- in `package.ipe`.
 --
 -- An absent or denied API resolves the Task with a typed `Err` — never a thrown

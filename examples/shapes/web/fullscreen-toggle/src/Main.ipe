@@ -8,9 +8,8 @@ module Main exposing (main)
 -- `Fullscreen.exit`. Change events arrive via `Fullscreen.changes` and update
 -- the displayed status.
 --
--- `Ipe.Browser.Fullscreen` discloses `js-port:fullscreen` on import; the
--- companion `js-port:raw` floor is also disclosed. Both are accepted in
--- `package.ipe`.
+-- `Ipe.Browser.Fullscreen` discloses `js-port:fullscreen` on import, including
+-- through the module's own port calls; that axis is accepted in `package.ipe`.
 --
 -- An absent or denied Fullscreen API resolves the Task with a typed `Err` —
 -- never a thrown error or a silently dropped frame.

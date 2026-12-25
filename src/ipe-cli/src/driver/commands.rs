@@ -4208,7 +4208,9 @@ pub fn capabilities_including_served_widgets(
     entry_file: ipe_db::SourceFile,
     program: &ipe_ir::Program,
 ) -> std::collections::BTreeSet<ipe_ir::Capability> {
-    let mut caps = ipe_lower::program_capabilities(program);
+    // The guard drops at the end of the statement, before the widget walk
+    // re-enters the database.
+    let mut caps = ipe_lower::program_capabilities(program, &ipe_db::Db::interner(db).lock());
     if program_constructs_a_widget(db, root, entry_file) {
         caps.insert(ipe_ir::Capability::CustomElement);
     }

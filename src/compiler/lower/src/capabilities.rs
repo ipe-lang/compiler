@@ -9,6 +9,7 @@
 
 use std::collections::BTreeSet;
 
+use ipe_intern::Interner;
 use ipe_ir::{Capability, Program, ServedListener};
 
 pub use crate::lower::{ReachedCapabilities, capabilities_reached_from};
@@ -16,11 +17,14 @@ pub use crate::lower::{ReachedCapabilities, capabilities_reached_from};
 /// The security capabilities a program exercises, inferred from its reachable
 /// kernels and any `Rust.` crossing.
 ///
+/// `interner` resolves each function's home module, which decides whether a
+/// `Js.*` call discloses its reserved browser module's axis or `js-port:raw`.
+///
 /// Deterministic: the [`BTreeSet`] orders capabilities by their declared
 /// [`Capability`] order, so the reported set is reproducible.
 #[must_use]
-pub fn program_capabilities(program: &Program) -> BTreeSet<Capability> {
-    crate::lower::program_capabilities_scan(program)
+pub fn program_capabilities(program: &Program, interner: &Interner) -> BTreeSet<Capability> {
+    crate::lower::program_capabilities_scan(program, interner)
 }
 
 /// The inbound listener a program opens, folded over its reachable serving
@@ -122,7 +126,7 @@ mod tests {
         let types = ipe_types::infer(&m, &mut i).ok()?;
         let program: Program =
             crate::lower(&m, &types, &mut i, "", "", crate::Roots::Entry).ok()?;
-        Some(program_capabilities(&program))
+        Some(program_capabilities(&program, &i))
     }
 
     #[test]

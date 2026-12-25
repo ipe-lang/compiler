@@ -9,10 +9,9 @@ package =
     , version = "0.1.0"
     , capabilities =
         { declares = []
-        -- The `Ipe.Browser.Microphone` import discloses `js-port:microphone`;
-        -- the `:raw` floor is also disclosed because the module reaches
-        -- `Js.send`/`Js.subscribe` under the hood. Both must be accepted here
-        -- or the build fails closed (IPE-S0002).
-        , accepts = [ JsPort Microphone, JsPort Raw ]
+        -- The `Ipe.Browser.Microphone` import discloses `js-port:microphone`,
+        -- including through the module's own `Js.send`/`Js.subscribe` calls. It
+        -- must be accepted here or the build fails closed (IPE-S0002).
+        , accepts = [ JsPort Microphone ]
         }
     }

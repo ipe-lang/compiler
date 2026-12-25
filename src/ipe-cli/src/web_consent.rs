@@ -27,8 +27,8 @@ use crate::CliError;
 /// Which modules disclosed each web axis — the provenance the refusal names.
 ///
 /// Built by scanning every module source (the app's and its dependencies') for
-/// reserved `Ipe.Browser.<Api>` imports, so the map is TOTAL over the disclosing
-/// modules: every disclosed axis has at least one namable importing module. An
+/// reserved `Ipe.Browser.<Api>` imports and, for `raw`, imports of the raw port
+/// module, so the map is TOTAL over the disclosing modules: every disclosed axis has at least one namable importing module. An
 /// axis that the inferred set carries but no source attributes is an
 /// un-attributable disclosure — a fail-closed refusal (§ `gate`), never a silent
 /// drop of the axis.
@@ -63,8 +63,16 @@ impl WebAxisProvenance {
     }
 }
 
+/// The stdlib module whose `Js.*` port kernels disclose [`WebCapability::Raw`]
+/// when an app or dependency module calls them. A reserved `Ipe.Browser.<Api>`
+/// module's own calls disclose its axis instead, so a module importing this one
+/// is the discloser the `raw` refusal names.
+const RAW_PORT_MODULE: [&str; 3] = ["Ipe", "Ffi", "Js"];
+
 /// Scan one module's source for the reserved `Ipe.Browser.<Api>` imports it names,
-/// yielding the disclosed [`WebCapability`] for each.
+/// yielding the disclosed [`WebCapability`] for each, plus
+/// [`WebCapability::Raw`] when it imports the raw port module
+/// ([`RAW_PORT_MODULE`]).
 ///
 /// Text-level (not a full parse), the same discipline as
 /// [`crate::unsafe_ack::unsafe_modules_in_sources`]: it reads only the leading
@@ -84,6 +92,8 @@ fn browser_axes_imported_by(src: &str) -> BTreeSet<WebCapability> {
         let segments: Vec<&str> = path.split('.').collect();
         if let Some(axis) = WebCapability::for_browser_module(&segments) {
             axes.insert(axis);
+        } else if segments == RAW_PORT_MODULE {
+            axes.insert(WebCapability::Raw);
         }
     }
     axes
@@ -200,6 +210,36 @@ mod tests {
         let err = gate(&inferred, &granted, &prov)
             .expect_err("a raw port is not admitted by a clipboard grant");
         assert!(err.to_string().contains("js-port:raw"));
+    }
+
+    /// An ungranted `js-port:raw` names the module that imports the raw port
+    /// module, not the characterised browser importer beside it.
+    #[test]
+    fn ungranted_raw_names_the_raw_port_importer() {
+        let raw_app = "module Main exposing (main)\nimport Ipe.Ffi.Js as Js\nmain = 1\n";
+        let prov =
+            WebAxisProvenance::from_sources([("Main", raw_app), ("Dep.Widget", CLIPBOARD_DEP)]);
+        let inferred = caps(&[
+            Capability::JsPort(WebCapability::Raw),
+            Capability::JsPort(WebCapability::Clipboard),
+        ]);
+        let granted = caps(&[Capability::JsPort(WebCapability::Clipboard)]);
+        let err = gate(&inferred, &granted, &prov).expect_err("an ungranted raw port is refused");
+        let msg = err.to_string();
+        assert!(msg.contains("js-port:raw"), "names the axis: {msg}");
+        assert!(msg.contains("Main"), "names the raw port importer: {msg}");
+        assert!(
+            !msg.contains("Dep.Widget"),
+            "a characterised importer is not the raw discloser: {msg}"
+        );
+        assert!(!msg.contains("could not attribute"), "attributed: {msg}");
+    }
+
+    /// A submodule of the raw port module is not the raw port module.
+    #[test]
+    fn a_raw_port_submodule_import_is_not_a_raw_discloser() {
+        let axes = browser_axes_imported_by("import Ipe.Ffi.Js.CustomElement as Ce\n");
+        assert!(axes.is_empty(), "{axes:?}");
     }
 
     #[test]

@@ -50,9 +50,8 @@ pub struct Program {
     /// (not per module, not a kernel visit), union-folded across every linked
     /// module by `ipe_canon::link` and threaded here by the lowerer. Read by
     /// `program_capabilities_scan`, which inserts one `Capability::JsPort(w)` per
-    /// member so a browser import discloses its specific `js-port:<axis>` axis on
-    /// top of the raw kernel floor. Importing the module is the signal, regardless
-    /// of dead code.
+    /// member so a browser import discloses its specific `js-port:<axis>` axis.
+    /// Importing the module is the signal, regardless of dead code.
     pub imported_web_capabilities: BTreeSet<ipe_kernels::WebCapability>,
 }
 

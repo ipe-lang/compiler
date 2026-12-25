@@ -33,7 +33,7 @@ use ipe_ir::{
     AppSurface, ArgumentErasure, Arm, BinOp, BoundSet, CallPin, Callee, Capability, EnumDef,
     EnumPayloadTable, Expr, Func, FuncId, IrType, KernelFn, Match, ModPath, Module, OnFormKind,
     Pat, Program, RowParam, RuntimeModule, ServedListener, ServedListenerKind, ServedPort,
-    SharedAlts, SliceOwnership, TypeDef, UiCtor, UiPlain, UserPin, Variant,
+    SharedAlts, SliceOwnership, TypeDef, UiCtor, UiPlain, UserPin, Variant, WebCapability,
     fun_value_arc_promotable, ir_type_has_effect_carrier, ir_type_holds, ir_type_is_serde,
     is_dispatch_free, is_irrefutable,
 };
@@ -11715,16 +11715,14 @@ fn pat_matches_sqlvalue(pat: &Pat, enums: &[Symbol]) -> bool {
 /// kernel-callee visits, with the family-flag early-exit disabled so the scan is
 /// exhaustive over the reachable kernels rather than stopping once the flags
 /// saturate.
-pub fn program_capabilities_scan(program: &Program) -> BTreeSet<Capability> {
+pub fn program_capabilities_scan(program: &Program, interner: &Interner) -> BTreeSet<Capability> {
     // Every function the lowered program still holds is scanned: the emitted
     // binary's program was already pruned to its entry-reachable set, and a
     // program lowered without that prune keeps its whole API as the honest
     // superset.
-    let mut caps = body_capabilities(
-        program
-            .modules
-            .iter()
-            .flat_map(|m| m.funcs.iter().map(|f| &f.body)),
+    let mut caps = func_capabilities(
+        program.modules.iter().flat_map(|m| m.funcs.iter()),
+        interner,
     );
     // `unsafe` is import-derived, not kernel-tagged: the signal is that the
     // program imported an `Ipe.<M>.Unsafe` submodule, so it comes from the
@@ -11734,26 +11732,55 @@ pub fn program_capabilities_scan(program: &Program) -> BTreeSet<Capability> {
     }
     // Each disclosed web axis is import-derived too — a reserved `Ipe.Browser.<Api>`
     // import (union-folded across every linked module), not a kernel visit. This is
-    // the specific `js-port:<axis>` axis; the raw `Js.send`/`Js.subscribe` kernels
-    // add the `:raw` floor separately through the kernel scan above.
+    // the specific `js-port:<axis>` axis. A `Js.*` kernel call adds `:raw` only
+    // from a function outside the reserved browser modules (see
+    // [`func_capabilities`]).
     for w in &program.imported_web_capabilities {
         caps.insert(Capability::JsPort(*w));
     }
     caps
 }
 
-/// The kernel-derived capabilities of `bodies`: each visited kernel's
+/// The kernel-derived capabilities of `funcs`: each visited kernel's
 /// [`KernelFn::capability`], plus [`Capability::NativeFfi`] for any `Rust.`
 /// crossing and [`Capability::FfiRaw`] for an author-asserted one.
 ///
+/// A `Js.*` kernel discloses `js-port:raw` from its row. Inside a function whose
+/// home is a reserved `Ipe.Browser.<Api>` module ([`browser_axis_of_home`]) that
+/// disclosure is the module's own axis instead: the port there is the
+/// characterised one the reviewed stdlib module speaks. Everywhere else it stays
+/// `raw`, so a hand-rolled port in app or dependency code is never covered by a
+/// characterised grant.
+///
 /// Import-derived capabilities are not visible in a body; callers add them.
-fn body_capabilities<'a>(bodies: impl Iterator<Item = &'a Expr>) -> BTreeSet<Capability> {
+fn func_capabilities<'a>(
+    funcs: impl Iterator<Item = &'a Func>,
+    interner: &Interner,
+) -> BTreeSet<Capability> {
     let mut usage = KernelUsage {
         collect_caps: true,
         ..KernelUsage::default()
     };
-    for body in bodies {
-        scan_kernel_usage(body, &mut usage);
+    let mut characterised: BTreeMap<WebCapability, KernelUsage> = BTreeMap::new();
+    for f in funcs {
+        let target = match browser_axis_of_home(&f.home, interner) {
+            Some(axis) => characterised.entry(axis).or_insert_with(|| KernelUsage {
+                collect_caps: true,
+                ..KernelUsage::default()
+            }),
+            None => &mut usage,
+        };
+        scan_kernel_usage(&f.body, target);
+    }
+    for (axis, scoped) in characterised {
+        usage.ffi |= scoped.ffi;
+        usage.ffi_asserted |= scoped.ffi_asserted;
+        usage
+            .caps
+            .extend(scoped.caps.into_iter().map(|cap| match cap {
+                Capability::JsPort(WebCapability::Raw) => Capability::JsPort(axis),
+                other => other,
+            }));
     }
     if usage.ffi {
         usage.caps.insert(Capability::NativeFfi);
@@ -11762,6 +11789,22 @@ fn body_capabilities<'a>(bodies: impl Iterator<Item = &'a Expr>) -> BTreeSet<Cap
         usage.caps.insert(Capability::FfiRaw);
     }
     usage.caps
+}
+
+/// The web axis a function's `home` speaks for: `Some` only when every segment
+/// resolves and the path names a reserved `Ipe.Browser.<Api>` module (or one of
+/// its submodules) in the [`WebCapability::for_browser_module`] table.
+///
+/// The reserved `Ipe` namespace is refused to user and dependency sources at
+/// discovery (IPE-N0025), so only a compiled-in stdlib module can carry such a
+/// home. An unresolvable segment yields `None`, keeping the `raw` disclosure.
+fn browser_axis_of_home(home: &ModPath, interner: &Interner) -> Option<WebCapability> {
+    let segments = home
+        .0
+        .iter()
+        .map(|sym| interner.resolve(*sym))
+        .collect::<Option<Vec<&str>>>()?;
+    WebCapability::for_browser_module(&segments)
 }
 
 /// The inbound listener a lowered program opens: the join over every serving
@@ -11825,7 +11868,7 @@ pub fn capabilities_reached_from(
     let ids = reachable_from_seeds(funcs.clone(), seeds);
     let live = funcs.filter(|f| ids.contains(&f.id));
     ReachedCapabilities {
-        capabilities: body_capabilities(live.clone().map(|f| &f.body)),
+        capabilities: func_capabilities(live.clone(), interner),
         reached_homes: live.map(|f| f.home.clone()).collect(),
     }
 }
