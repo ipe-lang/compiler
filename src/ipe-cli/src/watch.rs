@@ -3885,7 +3885,10 @@ mod tests {
         strip_ansi, surface_after, watch_emit_settings, watch_line, watch_runtime_dep,
         watch_status_body, watch_store_path,
     };
-    use super::{BuildHealth, RestartOutcomeKind, WatchEvent, hot_swap_line, watch_line_in};
+    use super::{
+        BuildHealth, RestartOutcomeKind, WatchEvent, hot_swap_line, outcome_is_running,
+        restart_outcome_kind, watch_line_in,
+    };
     #[cfg(unix)]
     use super::{
         EventWait, Received, after_child_exit, child_command, event_wait, failure_fallback,

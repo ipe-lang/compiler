@@ -280,7 +280,7 @@ const fn intent_for_mask(mask: u32) -> BuildIntent {
 /// The wasm dependency-model backend the emit exercises. `Debug.*` is
 /// development-only (a Release emit refuses it), so a mask using it is
 /// emitted as the development build that reaches it.
-const fn wasm_backend(interner: &Interner, mask: u32) -> RustBackend<'_> {
+fn wasm_backend(interner: &Interner, mask: u32) -> RustBackend<'_> {
     RustBackend::new(interner)
         .with_target(Target::WasmClient)
         .with_build_intent(intent_for_mask(mask))
