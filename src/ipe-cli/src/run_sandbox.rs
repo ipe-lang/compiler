@@ -129,15 +129,16 @@ pub fn build_profile(
     Ok(profile)
 }
 
-/// Exec `app` inside the jail, with no unconfined fallback of any kind.
+/// Run `app` inside the jail, with no unconfined fallback of any kind.
 ///
 /// The release run path: a platform with no jail primitive refuses. On success
-/// this does not return (the process becomes the jailed app); the only value
-/// it can produce is the refusal, so a caller has no unjailed branch to take.
+/// this does not return (the process removes `scoped_tmp` once the jailed app
+/// ends, then ends as the app ended); the only value it can produce is the
+/// refusal, so a caller has no unjailed branch to take.
 #[must_use]
 pub fn exec_jailed(
     profile: &SandboxProfile,
-    scoped_tmp: &Path,
+    scoped_tmp: ScratchDir,
     working_tree: &Path,
     app: &Path,
     app_args: &[OsString],
@@ -179,8 +180,8 @@ fn defect_error(defect: RunJailDefect) -> CliError {
 /// The name carries 128 bits of OS entropy and is created exclusively
 /// (`O_EXCL`-style, mode 0700) via [`ScratchDir`], so a pre-seeded symlink at a
 /// predictable path cannot be followed into the jail's writable mount. The
-/// returned guard removes the directory on drop; the caller keeps it alive
-/// across the jail exec (which replaces the process on success).
+/// returned guard removes the directory on drop; the caller hands it to the
+/// jail, which keeps it until the jailed app ends and removes it then.
 ///
 /// # Errors
 ///
@@ -573,7 +574,7 @@ fn verify_artifact_under(
 #[must_use]
 pub fn exec_verified_jailed(
     artifact: &VerifiedArtifact,
-    scoped_tmp: &Path,
+    scoped_tmp: ScratchDir,
     working_tree: &Path,
     app_args: &[OsString],
 ) -> CliError {

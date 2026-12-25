@@ -95,6 +95,9 @@ pub use served::{ServedListenerRefusal, posture, resolve_port};
 pub(crate) mod nproc_scope;
 pub use nproc_scope::{CanaryExit, NprocScope, SCOPE_SCRIPT, Scope, TEETH_SCRIPT, classify, prove};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod supervise;
+
 pub(crate) mod linux;
 #[cfg(all(
     target_os = "linux",
@@ -381,14 +384,40 @@ impl JailLaunch {
         )
     }
 
-    /// Replace this process with the jail, keeping its stdio. Returns only
-    /// when the replacement did not happen.
+    /// Run the jail to its end with this process's stdio, then remove
+    /// `scratch` and end this process as the jail ended. Returns only when
+    /// the jail could not be started or reaped; `scratch` is removed then too.
+    ///
+    /// This process outlives the jail rather than being replaced by it, so
+    /// the scratch it created for the run is removed whenever this process
+    /// lives to reap the jail: the stop signals it registers are relayed to
+    /// the jail rather than ending this process. A signal it does not
+    /// register (`SIGKILL`, or on macOS any but `SIGTERM`) still ends it first
+    /// and leaves the scratch behind.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[must_use]
-    pub fn exec(self) -> RunJailDefect {
-        let err = ipe_runtime_rust::system::exec_naming(self.command, self.named);
-        RunJailDefect::Spawn {
-            detail: err.to_string(),
+    pub fn run_to_end(self, scratch: crate::scratch::ScratchDir) -> RunJailDefect {
+        let relay = match supervise::Relay::install() {
+            Ok(relay) => relay,
+            Err(defect) => return defect,
+        };
+        let child = match ipe_runtime_rust::system::spawn_hardened_naming(self.command, self.named)
+        {
+            Ok(child) => child,
+            Err(refusal) => {
+                relay.stop();
+                return RunJailDefect::Spawn {
+                    detail: refusal.to_string(),
+                };
+            }
+        };
+        let ended = relay.until_reaped(child);
+        drop(scratch);
+        match ended {
+            Ok(status) => supervise::end_as(status),
+            Err(e) => RunJailDefect::Spawn {
+                detail: format!("could not reap the jail: {e}"),
+            },
         }
     }
 }
@@ -1124,7 +1153,7 @@ pub fn probe_run_jail_tools(_wants_wall_clock: bool) -> Result<RunJailTools, Run
 pub fn exec_in_run_jail(
     _tools: &RunJailTools,
     _profile: &SandboxProfile,
-    _scoped_tmp: &std::path::Path,
+    _scoped_tmp: crate::scratch::ScratchDir,
     _working_tree: &std::path::Path,
     _app: &std::path::Path,
     _app_args: &[OsString],
@@ -1202,7 +1231,7 @@ pub fn write_sealed_app_memfd(bytes: &[u8]) -> Result<SealedApp, RunJailDefect> 
 pub fn exec_embedded_in_run_jail(
     _tools: &RunJailTools,
     _profile: &SandboxProfile,
-    _scoped_tmp: &std::path::Path,
+    _scoped_tmp: crate::scratch::ScratchDir,
     _working_tree: &std::path::Path,
     _app: &SealedApp,
     _app_args: &[OsString],

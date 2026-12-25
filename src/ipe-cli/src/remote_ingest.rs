@@ -3005,11 +3005,8 @@ mod relay {
             Effect::Stops => super::group::signal_all(Signal::STOP),
             Effect::Continues => super::group::signal_all(Signal::CONT),
         }
-        match step.handling {
-            Handling::RelayThenDefault => {
-                let _ = signal_hook::low_level::emulate_default_handler(step.signal);
-            }
-            Handling::RelayOnly | Handling::Unregistered => {}
+        if crate::terminate::takes_default(step.handling, step.effect) {
+            let _ = signal_hook::low_level::emulate_default_handler(step.signal);
         }
     }
 

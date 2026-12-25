@@ -350,7 +350,7 @@ fn exec_sealed_after_verify(
     match run_jail::exec_embedded_in_run_jail(
         &tools,
         profile,
-        scoped_tmp.path(),
+        scoped_tmp,
         &working_tree,
         sealed,
         app_args,
@@ -397,9 +397,10 @@ fn exec_after_verify(
         fatal!("{refusal}");
     }
 
-    // Probe and exec inside the jail. On success (Unix) the process is
-    // replaced by the jailed app and this function never returns. On any
-    // failure the jail is not established and we refuse.
+    // Probe and run inside the jail. On success the launcher removes the
+    // scratch once the jailed app ends, then ends as the app ended, so this
+    // function never returns. On any failure the jail is not established and
+    // we refuse.
     let wants_wall_clock = profile.limits.wall_secs.is_some();
     let tools = match run_jail::probe_run_jail_tools(wants_wall_clock) {
         Ok(t) => t,
@@ -419,7 +420,7 @@ fn exec_after_verify(
     match run_jail::exec_in_run_jail(
         &tools,
         profile,
-        scoped_tmp.path(),
+        scoped_tmp,
         &working_tree,
         app_path,
         app_args,
