@@ -1604,6 +1604,10 @@ pub enum TypeError {
         count: ArgCount,
         signature: Box<TyDoc>,
     },
+    /// A `-` written `x -y`, spaced from its left operand and glued to its
+    /// right one, whose left operand is the function type `found`: a negative
+    /// argument written without parentheses. [IPE-T0001]
+    NegativeArgument { found: Box<TyDoc> },
     /// Occurs-check failure: `var` would have to equal a type containing it. [IPE-T0002]
     InfiniteType { var: Box<str>, ty: Box<TyDoc> },
     /// The solver step budget `budget` was exhausted. [IPE-T0003]
@@ -3428,6 +3432,7 @@ impl Diagnostic {
                 | TypeError::BudgetExceeded
                 | TypeError::TypeMismatch { .. }
                 | TypeError::CallArity { .. }
+                | TypeError::NegativeArgument { .. }
                 | TypeError::InfiniteType { .. }
                 | TypeError::StepBudgetExceeded { .. }
                 | TypeError::BudgetSettingMalformed { .. }
@@ -3702,9 +3707,10 @@ const fn name_code(msg: &NameError) -> Code {
 
 const fn type_code(msg: &TypeError) -> Code {
     in_type(match msg {
-        TypeError::Mismatch | TypeError::TypeMismatch { .. } | TypeError::CallArity { .. } => {
-            IPE_T0001
-        }
+        TypeError::Mismatch
+        | TypeError::TypeMismatch { .. }
+        | TypeError::CallArity { .. }
+        | TypeError::NegativeArgument { .. } => IPE_T0001,
         TypeError::InfiniteType { .. } => IPE_T0002,
         TypeError::BudgetExceeded
         | TypeError::StepBudgetExceeded { .. }
@@ -4011,6 +4017,10 @@ fn type_help(msg: &TypeError) -> Vec<HelpLine> {
             ..
         } => mismatch_help(*definition, *unmet_class),
         TypeError::CallArity { count, .. } => vec![HelpLine::Note(arity_note(*count).into())],
+        TypeError::NegativeArgument { .. } => vec![HelpLine::Note(
+            "`f -1` subtracts `1` from `f`; to pass a negative argument, write `(-1)`: `f (-1)`"
+                .into(),
+        )],
         TypeError::BudgetExceeded | TypeError::StepBudgetExceeded { .. } => {
             vec![HelpLine::Hint(Hint::RaiseSolverBudget)]
         }

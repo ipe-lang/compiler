@@ -5302,6 +5302,68 @@ mod tests {
     }
 
     #[test]
+    fn f_minus_one_hint() {
+        let src = "module Main exposing (main)\n\
+                   f : Int -> Int\n\
+                   f n = n\n\
+                   h : Int\n\
+                   h = f -1\n\
+                   main =\n    0\n";
+        let (m, mut i) = canon_src(src).expect("fixture must parse and canonicalise");
+        let r = infer(&m, &mut i);
+        assert!(
+            matches!(
+                r,
+                Err(Diagnostic::Type {
+                    msg: TypeError::NegativeArgument { .. },
+                    ..
+                })
+            ),
+            "expected a NegativeArgument, got {r:?}"
+        );
+        let rendered = r.err().map(|d| format!("{:?}", d.help()));
+        assert!(
+            rendered.as_deref().is_some_and(|h| h.contains("write `(-1)`")),
+            "{rendered:?}"
+        );
+    }
+
+    #[test]
+    fn subtraction_no_hint() {
+        let fine = "module Main exposing (main)\n\
+                    x : Int\n\
+                    x = 3\n\
+                    y : Int\n\
+                    y = x - 1\n\
+                    z : Int\n\
+                    z = x -1\n\
+                    main =\n    0\n";
+        let (m, mut i) = canon_src(fine).expect("fixture must parse and canonicalise");
+        let r = infer(&m, &mut i);
+        assert!(r.is_ok(), "{r:?}");
+
+        // A spaced `-` is plain subtraction: the ordinary mismatch stands.
+        let spaced = "module Main exposing (main)\n\
+                      f : Int -> Int\n\
+                      f n = n\n\
+                      h : Int\n\
+                      h = f - 1\n\
+                      main =\n    0\n";
+        let (m, mut i) = canon_src(spaced).expect("fixture must parse and canonicalise");
+        let r = infer(&m, &mut i);
+        assert!(
+            matches!(
+                r,
+                Err(Diagnostic::Type {
+                    msg: TypeError::TypeMismatch { .. },
+                    ..
+                })
+            ),
+            "expected a TypeMismatch, got {r:?}"
+        );
+    }
+
+    #[test]
     fn type_mismatch_carries_expected_and_found() {
         // `h : Int` but the body is a `Msg` constructor.
         let src = "module Main exposing (main)\n\

@@ -1085,6 +1085,10 @@ fn type_prose(msg: &TypeError) -> String {
             an_article(&ty_to_string(found))
         ),
         TypeError::CallArity { callee, count, .. } => call_arity_prose(callee.as_deref(), *count),
+        TypeError::NegativeArgument { found } => format!(
+            "I read this `-` as subtraction, but what is on its left is {}, not a number.",
+            an_article(&ty_to_string(found))
+        ),
         TypeError::Mismatch => {
             "The type I inferred here isn't the type I was expecting.".to_string()
         }
@@ -2562,6 +2566,9 @@ fn type_label(msg: &TypeError) -> Option<String> {
                 let _ = write!(label, " (at {})", joined.join("."));
             }
             Some(label)
+        }
+        TypeError::NegativeArgument { found } => {
+            Some(format!("expected a number, found {}", ty_to_string(found)))
         }
         TypeError::CallArity {
             callee, signature, ..
