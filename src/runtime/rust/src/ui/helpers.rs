@@ -137,13 +137,23 @@ pub fn ui_wrapped_row_<M: Clone>(
 /// When `onPress` is `Just msg`, adds an `onclick` event attribute + `cursor: pointer`.
 /// When `onPress` is `Nothing`, adds `disabled="true"` so the button is visually and
 /// semantically disabled.
+///
+/// The button is `type="button"` unless the author's attributes name a `type`:
+/// HTML makes an untyped `<button>` a submit control, so inside a form its press
+/// (or Enter in a field) would also submit that form.
 pub fn ui_button_<M: Clone>(
     attrs: Vec<Attribute<M>>,
     on_press: IpeMaybe<M>,
     label: Element<M>,
 ) -> Element<M> {
     use crate::html::{Attribute as HtmlAttribute, Event};
-    let mut full = Vec::with_capacity(attrs.len() + 2);
+    let mut full = Vec::with_capacity(attrs.len() + 3);
+    let author_typed = attrs.iter().any(
+        |a| matches!(a, Attribute::AttrAttribute(name, _) if name.eq_ignore_ascii_case("type")),
+    );
+    if !author_typed {
+        full.push(Attribute::AttrAttribute("type".into(), "button".into()));
+    }
     match on_press {
         IpeMaybe::Just(msg) => {
             full.push(Attribute::AttrEvent(HtmlAttribute::EventAttr(
@@ -2320,5 +2330,39 @@ mod page_link_tests {
             1,
             "{real}"
         );
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod button_type_tests {
+    use super::{Attribute, Element, IpeMaybe, ui_button_, ui_html_attribute_};
+    use crate::html::render_html;
+    use crate::ui::render::ui_layout;
+
+    fn render(attrs: Vec<Attribute<()>>, on_press: IpeMaybe<()>) -> String {
+        let label = Element::Text("Cancel".into());
+        render_html(&ui_layout(vec![], ui_button_(attrs, on_press, label)))
+    }
+
+    /// An untyped `<button>` is a submit control: a Cancel button inside a form
+    /// would submit it, and Enter in a field would press it.
+    #[test]
+    fn button_is_not_a_submit_control() {
+        for on_press in [IpeMaybe::Just(()), IpeMaybe::Nothing] {
+            let html = render(vec![], on_press);
+            assert!(html.contains(r#"type="button""#), "{html}");
+        }
+    }
+
+    /// The author's `type` is the only one rendered, in any ASCII case.
+    #[test]
+    fn author_type_is_kept() {
+        for name in ["type", "TYPE"] {
+            let attrs = vec![ui_html_attribute_(name.into(), "submit".into())];
+            let html = render(attrs, IpeMaybe::Just(()));
+            assert!(html.contains(r#"="submit""#), "{html}");
+            assert!(!html.contains(r#"type="button""#), "{html}");
+        }
     }
 }
