@@ -185,6 +185,26 @@ impl<'s> Scanned<'s> {
     }
 }
 
+/// The declaration starting at byte `start` of `source`, on one line.
+///
+/// The declaration is its first line and every following line that is blank or
+/// indented, with comments dropped and each whitespace run one space. String
+/// and char literals are dropped too, so this reads type declarations, which
+/// hold none. `None` when `start` is past `source` or no code follows it.
+#[must_use]
+pub fn declaration_block(source: &str, start: usize) -> Option<String> {
+    let code = code_only(source);
+    let block: String = code
+        .get(start..)?
+        .split_inclusive('\n')
+        .enumerate()
+        .take_while(|(index, line)| *index == 0 || line.starts_with(char::is_whitespace))
+        .map(|(_, line)| line)
+        .collect();
+    let folded = block.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!folded.is_empty()).then_some(folded)
+}
+
 /// `source` with every byte the lexer reads as a comment, a string or a char
 /// literal replaced by a space, line ends kept.
 ///
@@ -1134,5 +1154,18 @@ thing = 1
             code_only("a = \"x\" -- c\n"),
             format!("a ={}\n", " ".repeat(9))
         );
+    }
+
+    /// A declaration block is the declaration's own code: its comments dropped,
+    /// ended by the next top-level line, `None` where no code starts.
+    #[test]
+    fn a_declaration_block_stops_at_the_next_declaration() {
+        let src = "type T\n    = A -- one\n\n    | B Int\n\n\n-- | Next.\nx : Int\n";
+        assert_eq!(
+            declaration_block(src, 0).as_deref(),
+            Some("type T = A | B Int")
+        );
+        assert_eq!(declaration_block(src, src.len()), None);
+        assert_eq!(declaration_block(src, src.len() + 1), None);
     }
 }

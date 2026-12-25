@@ -1452,7 +1452,7 @@ fn row_module_doc(
         | ipe_stdlib::Role::CompiledVeneer { source, .. } => {
             build_compiled_std_module_doc(&segments, source)?
         }
-        ipe_stdlib::Role::DocOnly { source } => build_source_only_module_doc(&segments, source),
+        ipe_stdlib::Role::DocOnly { source } => build_source_only_module_doc(&segments, source)?,
         ipe_stdlib::Role::Retired => empty_stdlib_module_doc(dotted),
     })
 }
@@ -1578,11 +1578,11 @@ fn shown_member<'a>(module: &'a ModuleDoc, member: &str) -> ShownMember<'a> {
             let heading = format!("{key} : {signature}");
             (signature, heading, v.comment.as_str())
         }
-        (None, Some(u)) => {
-            let signature = format!("type {}{}", u.name, union_params(u.params));
-            let heading = format!("type {key}{}", union_params(u.params));
-            (signature, heading, u.comment.as_str())
-        }
+        (None, Some(u)) => (
+            u.declaration(),
+            u.qualified_declaration(&key),
+            u.comment.as_str(),
+        ),
         (None, None) => (String::new(), key.clone(), ""),
     };
     ShownMember {
@@ -2346,17 +2346,57 @@ impl ValueSignature {
     }
 }
 
-/// One exposed union type's documentation.
+/// One exposed type's documentation: a union, an opaque type, a `type alias`,
+/// or a built-in type a kernel module exports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnionDoc {
-    /// The union type name.
+    /// The type name.
     pub name: String,
     /// Its type-parameter arity (`Maybe a` → 1).
     pub params: usize,
-    /// Constructor name → argument signatures, in declaration order.
-    pub ctors: Vec<CtorDoc>,
-    /// The union's doc-comment, empty when it has none.
+    /// What the type is.
+    pub shape: TypeShape,
+    /// The type's doc-comment, empty when it has none.
     pub comment: String,
+}
+
+/// What an exposed type is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeShape {
+    /// A `type` declaration: its exposed constructors in declaration order,
+    /// none for an opaque type.
+    Union(Vec<CtorDoc>),
+    /// A declaration shown whole: a `type alias`, or a built-in type a kernel
+    /// module exports.
+    Declared(String),
+}
+
+impl UnionDoc {
+    /// The constructors, empty for a type shown by its declaration.
+    #[must_use]
+    pub fn ctors(&self) -> &[CtorDoc] {
+        match &self.shape {
+            TypeShape::Union(ctors) => ctors,
+            TypeShape::Declared(_) => &[],
+        }
+    }
+
+    /// The declaration every surface shows for this type.
+    #[must_use]
+    pub fn declaration(&self) -> String {
+        match &self.shape {
+            TypeShape::Union(_) => format!("type {}{}", self.name, union_params(self.params)),
+            TypeShape::Declared(declaration) => declaration.clone(),
+        }
+    }
+
+    /// The declaration with the type named by `key`, its qualified name.
+    fn qualified_declaration(&self, key: &str) -> String {
+        match &self.shape {
+            TypeShape::Union(_) => format!("type {key}{}", union_params(self.params)),
+            TypeShape::Declared(declaration) => declaration.replacen(&self.name, key, 1),
+        }
+    }
 }
 
 /// One constructor's rendered shape.
@@ -2417,10 +2457,14 @@ fn project_module_docs(walked: &WalkedTree) -> Result<Vec<ModuleDoc>, CliError> 
             let comments = source.map(scan_doc_comments).unwrap_or_default();
             let mut doc = module_doc(module_path, module_api, &comments, ModuleKind::Local);
             if let Some(source) = source {
-                annotate_signatures(&mut doc, source).map_err(|diag| DiffError::Typecheck {
-                    module: module_path.clone(),
-                    diag: Box::new(diag),
-                })?;
+                annotate_signatures(&mut doc, source)
+                    .and_then(|()| {
+                        add_source_types(&mut doc, source, &comments, SourceTypes::Aliases)
+                    })
+                    .map_err(|diag| DiffError::Typecheck {
+                        module: module_path.clone(),
+                        diag: Box::new(diag),
+                    })?;
             }
             Ok(doc)
         })
@@ -2447,6 +2491,94 @@ fn annotate_signatures(
         let shown = written.shown_for(&value.name, &checked);
         value.signature = ValueSignature::Annotated { checked, shown };
     }
+    Ok(())
+}
+
+/// Which declarations [`add_source_types`] reads from a module's source.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourceTypes {
+    /// Type aliases only; the unions come from the type-checked API.
+    Aliases,
+    /// Aliases and unions, for a module that is never type-checked.
+    All,
+}
+
+/// Add to `module` the types `source` declares and exposes, each as written.
+///
+/// A union exposed without all its constructors shows its head alone.
+///
+/// # Errors
+/// The parse diagnostic when `source` does not parse, and
+/// [`ipe_diagnostics::Diagnostic::CompilerBug`] for an exposed type whose span
+/// does not slice `source`.
+fn add_source_types(
+    module: &mut ModuleDoc,
+    source: &str,
+    comments: &DocComments,
+    which: SourceTypes,
+) -> Result<(), ipe_diagnostics::Diagnostic> {
+    let mut interner = Interner::new();
+    let parsed = ipe_parse::parse_module(source, &mut interner)?;
+    let privacy = |name: ipe_intern::Symbol| match &parsed.exposing.value {
+        ipe_syntax::Exposing::All => Some(&ipe_syntax::Privacy::Public),
+        ipe_syntax::Exposing::List(items) => items.iter().find_map(|item| match &item.value {
+            ipe_syntax::Exposed::Type(symbol, privacy) if *symbol == name => Some(privacy),
+            _ => None,
+        }),
+    };
+    let bug = || ipe_diagnostics::Diagnostic::CompilerBug {
+        where_: "doc.source_type",
+        detail: "an exposed type does not slice its own source".to_owned(),
+    };
+    let declaration = |lo: u32| {
+        usize::try_from(lo)
+            .ok()
+            .and_then(|lo| ipe_docs::stdlib_docs::declaration_block(source, lo))
+    };
+    for alias in &parsed.aliases {
+        let symbol = alias.value.name.value;
+        if privacy(symbol).is_none() {
+            continue;
+        }
+        let (Some(name), Some(text)) = (interner.resolve(symbol), declaration(alias.span.lo))
+        else {
+            return Err(bug());
+        };
+        module.unions.push(UnionDoc {
+            name: name.to_owned(),
+            params: alias.value.vars.len(),
+            shape: TypeShape::Declared(text),
+            comment: comments.get(name).unwrap_or_default(),
+        });
+    }
+    if which == SourceTypes::All {
+        for union in &parsed.unions {
+            let symbol = union.value.name.value;
+            let Some(privacy) = privacy(symbol) else {
+                continue;
+            };
+            let Some(name) = interner.resolve(symbol) else {
+                return Err(bug());
+            };
+            let text = if matches!(privacy, ipe_syntax::Privacy::Public) {
+                declaration(union.value.type_kw.lo).ok_or_else(bug)?
+            } else {
+                union
+                    .value
+                    .vars
+                    .iter()
+                    .filter_map(|var| interner.resolve(var.value))
+                    .fold(format!("type {name}"), |head, var| format!("{head} {var}"))
+            };
+            module.unions.push(UnionDoc {
+                name: name.to_owned(),
+                params: union.value.vars.len(),
+                shape: TypeShape::Declared(text),
+                comment: comments.get(name).unwrap_or_default(),
+            });
+        }
+    }
+    module.unions.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(())
 }
 
@@ -2580,7 +2712,7 @@ fn build_stdlib_docs() -> Result<Vec<ModuleDoc>, CliError> {
         let segments: Vec<String> = dom.dotted.split('.').map(str::to_owned).collect();
         modules.insert(
             dom.dotted.to_owned(),
-            build_source_only_module_doc(&segments, dom.source),
+            build_source_only_module_doc(&segments, dom.source)?,
         );
     }
 
@@ -2691,7 +2823,7 @@ fn query_single_stdlib_module(module_name: &str) -> Result<StdlibModuleLookup, C
             let segments: Vec<String> = m.dotted.split('.').map(str::to_owned).collect();
             return Ok(StdlibModuleLookup::Found(build_source_only_module_doc(
                 &segments, m.source,
-            )));
+            )?));
         }
     }
 
@@ -2749,10 +2881,12 @@ fn build_compiled_std_module_doc(
         });
     };
     let mut doc = module_doc(&segments_vec, module_api, &comments, ModuleKind::Stdlib);
-    annotate_signatures(&mut doc, source).map_err(|diag| DiffError::Typecheck {
-        module: segments_vec.clone(),
-        diag: Box::new(diag),
-    })?;
+    annotate_signatures(&mut doc, source)
+        .and_then(|()| add_source_types(&mut doc, source, &comments, SourceTypes::Aliases))
+        .map_err(|diag| DiffError::Typecheck {
+            module: segments_vec.clone(),
+            diag: Box::new(diag),
+        })?;
     if module_api.unbacked_kernel_aliases.is_empty() {
         return Ok(doc);
     }
@@ -2812,19 +2946,23 @@ fn value_annotations(
     Ok(annotations)
 }
 
-/// Build a [`ModuleDoc`] for a documentation-only reserved qualifier
-/// (`Ipe.Ffi.Kernel` / `Ipe.Ffi.Rust`) straight from its embedded source.
+/// Build a [`ModuleDoc`] for a documentation-only module (the `Ipe.Ffi`
+/// qualifiers, the `Ipe.Package` manifest schema) from its embedded source.
 ///
-/// These qualifiers are recognised structurally by the compiler, never compiled
-/// as importable modules, so there is no type-checked API to read. The
-/// module-header doc and each exposed member's `name : Type` signature line +
-/// doc-comment are relayed verbatim from the source via
-/// [`ipe_docs::stdlib_docs::extract_module_doc`]; the resolved-type field is a
-/// placeholder ([`TyDoc::Unit`]) because no cross-reference identity exists for a
-/// compiler primitive. Always yields a [`ModuleDoc`] so the qualifier stays
-/// queryable and `--list`/query agree.
-fn build_source_only_module_doc(segments: &[String], source: &str) -> ModuleDoc {
+/// These modules are never compiled as importable modules, so there is no
+/// type-checked API to read. The module-header doc and each exposed value's
+/// signature line + doc-comment are relayed from the source via
+/// [`ipe_docs::stdlib_docs::extract_module_doc`], and each exposed type is shown
+/// as declared.
+///
+/// # Errors
+/// [`DiffError::Typecheck`] when a source that declares types does not parse.
+fn build_source_only_module_doc(segments: &[String], source: &str) -> Result<ModuleDoc, DiffError> {
     let extracted = ipe_docs::stdlib_docs::extract_module_doc(&segments.join("."), source);
+    let declares_types = extracted
+        .exports
+        .iter()
+        .any(|e| e.signature.is_none() && e.name.starts_with(char::is_uppercase));
     let values = extracted
         .exports
         .into_iter()
@@ -2837,13 +2975,26 @@ fn build_source_only_module_doc(segments: &[String], source: &str) -> ModuleDoc 
             })
         })
         .collect();
-    ModuleDoc {
+    let mut doc = ModuleDoc {
         name: segments.join("."),
         kind: ModuleKind::Stdlib,
         comment: extracted.module_doc.unwrap_or_default(),
         unions: Vec::new(),
         values,
+    };
+    if declares_types {
+        add_source_types(
+            &mut doc,
+            source,
+            &scan_doc_comments(source),
+            SourceTypes::All,
+        )
+        .map_err(|diag| DiffError::Typecheck {
+            module: segments.to_vec(),
+            diag: Box::new(diag),
+        })?;
     }
+    Ok(doc)
 }
 
 /// Whether a stdlib module path is retired from the doc site: its
@@ -3098,6 +3249,7 @@ fn build_kernel_module_docs() -> Result<BTreeMap<String, ModuleDoc>, CliError> {
         ipe_canon::Env::initial(Vec::new(), &mut interner).map_err(|d| kernel_doc_error(&d))?;
     let table = ipe_types::kernel_type_table(&mut interner).map_err(|d| kernel_doc_error(&d))?;
     let prose = KernelProse::load();
+    let builtins = BuiltinDocs::load()?;
 
     let mut docs: BTreeMap<String, ModuleDoc> = BTreeMap::new();
     for (segments, canonical) in ipe_canon::STDLIB_MODULE_QUALIFIERS {
@@ -3148,11 +3300,19 @@ fn build_kernel_module_docs() -> Result<BTreeMap<String, ModuleDoc>, CliError> {
             }
         }
         values.sort_by(|a, b| a.name.cmp(&b.name));
+        // The types the same import installs, in name order.
+        let mut unions = Vec::new();
+        for (name, export) in env.kernel_types.get(&module).into_iter().flatten() {
+            let written = prose.binding(canonical, name).cloned();
+            unions.push(kernel_type_doc(
+                name, export, written, &builtins, &interner,
+            )?);
+        }
         let mut doc = ModuleDoc {
             name: dotted.clone(),
             kind: ModuleKind::Stdlib,
             comment: prose.module(canonical),
-            unions: Vec::new(),
+            unions,
             values,
         };
         if let Some(veneer) = kernel_veneer(&dotted) {
@@ -3164,6 +3324,50 @@ fn build_kernel_module_docs() -> Result<BTreeMap<String, ModuleDoc>, CliError> {
         docs.insert(dotted, doc);
     }
     Ok(docs)
+}
+
+/// The [`UnionDoc`] of one type a kernel module exports.
+///
+/// `written` is the comment the module's own source gives the type; a built-in
+/// without one takes its [`ipe_stdlib::BUILTIN_TYPE_DOCS`] prose.
+///
+/// # Errors
+/// [`CliError::Usage`] when an alias body fails to render.
+fn kernel_type_doc(
+    name: &str,
+    export: &ipe_canon::KernelTypeExport,
+    written: Option<String>,
+    builtins: &BuiltinDocs,
+    interner: &Interner,
+) -> Result<UnionDoc, CliError> {
+    Ok(match export {
+        ipe_canon::KernelTypeExport::Builtin(builtin) => {
+            let row = builtin.row();
+            UnionDoc {
+                name: name.to_owned(),
+                params: row.params().in_schemes(),
+                shape: TypeShape::Declared(builtins.type_page(row).signature),
+                comment: written.unwrap_or_else(|| {
+                    builtins
+                        .prose(&crate::doc_index::builtin_qualified(row))
+                        .to_owned()
+                }),
+            }
+        }
+        ipe_canon::KernelTypeExport::Alias(alias) => {
+            let body = crate::api_surface::type_signature(&alias.body, interner)
+                .map_err(|d| kernel_doc_error(&d))?;
+            UnionDoc {
+                name: name.to_owned(),
+                params: alias.param_slots.len(),
+                shape: TypeShape::Declared(format!(
+                    "type alias {name}{} = {body}",
+                    union_params(alias.param_slots.len())
+                )),
+                comment: written.unwrap_or_default(),
+            }
+        }
+    })
 }
 
 /// The source carrying a kernel qualifier's written annotations, if any.
@@ -3526,11 +3730,7 @@ fn module_page(
     }
     blocks.extend(comment(&module.comment));
     for union in &module.unions {
-        blocks.push(Block::Code(format!(
-            "type {}{}",
-            union.name,
-            union_params(union.params)
-        )));
+        blocks.push(Block::Code(union.declaration()));
         blocks.extend(comment(&union.comment));
     }
     for value in &module.values {
@@ -3664,7 +3864,7 @@ fn module_plain(module: &ModuleDoc) -> String {
     use crate::style::TerminalLine;
     let mut out = String::new();
     for union in &module.unions {
-        let line = format!("type {}{}", union.name, union_params(union.params));
+        let line = union.declaration();
         let _ = writeln!(out, "{}", TerminalLine::sanitize(&line));
     }
     for value in &module.values {
@@ -3751,7 +3951,7 @@ fn union_doc(name: &str, union: &UnionApi, comments: &DocComments) -> UnionDoc {
     UnionDoc {
         name: name.to_owned(),
         params: union.params,
-        ctors,
+        shape: TypeShape::Union(ctors),
         comment: comments.get(name).unwrap_or_default(),
     }
 }
@@ -5909,13 +6109,20 @@ fn render_module_json(out: &mut String, module: &ModuleDoc, index: &AnchorIndex)
         out.push_str("        {\n");
         let _ = writeln!(out, "          \"name\": {},", json_string(&union.name));
         let _ = writeln!(out, "          \"params\": {},", union.params);
+        if let TypeShape::Declared(declaration) = &union.shape {
+            let _ = writeln!(
+                out,
+                "          \"declaration\": {},",
+                json_string(declaration)
+            );
+        }
         let _ = writeln!(
             out,
             "          \"comment\": {},",
             json_string(&union.comment)
         );
         out.push_str("          \"constructors\": [");
-        for (j, ctor) in union.ctors.iter().enumerate() {
+        for (j, ctor) in union.ctors().iter().enumerate() {
             out.push_str(if j == 0 { "\n" } else { ",\n" });
             out.push_str("            {\n");
             let _ = writeln!(out, "              \"name\": {},", json_string(&ctor.name));
@@ -5928,7 +6135,7 @@ fn render_module_json(out: &mut String, module: &ModuleDoc, index: &AnchorIndex)
             let _ = writeln!(out, "              \"args\": [{args}]");
             out.push_str("            }");
         }
-        out.push_str(if union.ctors.is_empty() {
+        out.push_str(if union.ctors().is_empty() {
             "]\n"
         } else {
             "\n          ]\n"
@@ -6040,10 +6247,13 @@ fn render_markdown(module: &ModuleDoc, index: &AnchorIndex) -> String {
         out.push_str("## Types\n\n");
         for union in &module.unions {
             let _ = writeln!(out, "### `{}{}`\n", union.name, union_params(union.params));
+            if let TypeShape::Declared(declaration) = &union.shape {
+                let _ = writeln!(out, "`{declaration}`\n");
+            }
             if !union.comment.is_empty() {
                 let _ = writeln!(out, "{}\n", union.comment);
             }
-            for ctor in &union.ctors {
+            for ctor in union.ctors() {
                 if ctor.args.is_empty() {
                     let _ = writeln!(out, "- `{}`", ctor.name);
                 } else {
@@ -7512,10 +7722,17 @@ fn render_html_module(module: &ModuleDoc, index: &AnchorIndex, chrome: &PageChro
                 html::escape(&union.name),
                 html::escape(&union_params(union.params))
             );
+            if let TypeShape::Declared(declaration) = &union.shape {
+                let _ = writeln!(
+                    body,
+                    "<pre class=\"sig\">{}</pre>",
+                    html::escape(declaration)
+                );
+            }
             if !union.comment.is_empty() {
                 body.push_str(&render_comment_html(&union.comment));
             }
-            for ctor in &union.ctors {
+            for ctor in union.ctors() {
                 body.push_str("<pre class=\"sig\">");
                 body.push_str(&html::escape(&ctor.name));
                 for arg in &ctor.arg_types {
@@ -8104,6 +8321,98 @@ mod tests {
             unanswered.is_empty(),
             "member keys only the content index answers: {unanswered:?}"
         );
+    }
+
+    /// A kernel module's page lists the types it exports, each as declared and
+    /// with its prose.
+    #[test]
+    fn kernel_module_docs_list_their_exported_types() {
+        let docs = build_kernel_module_docs().expect("the kernel docs build");
+        for (module, name, declaration) in [
+            ("Ipe.Crypto", "Digest", "type Digest"),
+            ("Ipe.Crypto", "Key", "type Key"),
+            ("Ipe.Crypto", "Mac", "type Mac"),
+            ("Ipe.Json.Decode", "Decoder", "type Decoder a"),
+            ("Ipe.Json.Encode", "Value", "type Value"),
+        ] {
+            let doc = docs.get(module).expect(module);
+            let shown = shown_member(doc, name);
+            assert_eq!(shown.signature, declaration, "{module}.{name}");
+            assert!(!shown.comment.trim().is_empty(), "{module}.{name}");
+        }
+        let http = docs.get("Ipe.Http").expect("Ipe.Http");
+        let response = shown_member(http, "HttpResponse").signature;
+        assert!(
+            response.starts_with("type alias HttpResponse = {"),
+            "{response}"
+        );
+    }
+
+    /// Every type a kernel module's written veneer declares and exposes is on
+    /// that module's page.
+    #[test]
+    fn every_veneer_type_is_on_its_kernel_page() {
+        let docs = build_kernel_module_docs().expect("the kernel docs build");
+        let mut checked = 0_usize;
+        let mut absent: Vec<String> = Vec::new();
+        for row in ipe_stdlib::STDLIB {
+            let ipe_stdlib::Role::Kernel {
+                veneer: Some(source),
+            } = row.role
+            else {
+                continue;
+            };
+            let mut declared = empty_stdlib_module_doc(row.dotted);
+            add_source_types(
+                &mut declared,
+                source,
+                &scan_doc_comments(source),
+                SourceTypes::All,
+            )
+            .expect("a veneer parses");
+            for union in &declared.unions {
+                checked += 1;
+                let shown = docs
+                    .get(row.dotted)
+                    .is_some_and(|doc| doc.unions.iter().any(|u| u.name == union.name));
+                if !shown {
+                    absent.push(format!("{}.{}", row.dotted, union.name));
+                }
+            }
+        }
+        assert!(checked > 3, "the walk is non-vacuous: {checked} types");
+        assert!(absent.is_empty(), "types missing from a page: {absent:?}");
+    }
+
+    /// A type alias and a documentation-only module's union open with their
+    /// declaration, never an empty signature.
+    #[test]
+    fn a_type_entry_shows_its_declaration() {
+        let task = ipe_stdlib::COMPILED_STD_MODULES
+            .iter()
+            .find(|m| m.dotted == "Ipe.Task")
+            .expect("Ipe.Task is compiled");
+        let segments: Vec<String> = task.dotted.split('.').map(str::to_owned).collect();
+        let doc = build_compiled_std_module_doc(&segments, task.source).expect("Ipe.Task");
+        let retry = shown_member(&doc, "RetryPolicy");
+        assert!(
+            retry
+                .signature
+                .starts_with("type alias RetryPolicy e = { maxAttempts : Int"),
+            "{}",
+            retry.signature
+        );
+        assert!(!retry.comment.trim().is_empty());
+
+        let package = ipe_stdlib::DOC_ONLY_MODULES
+            .iter()
+            .find(|m| m.dotted == "Ipe.Package")
+            .expect("Ipe.Package is documentation-only");
+        let segments: Vec<String> = package.dotted.split('.').map(str::to_owned).collect();
+        let doc = build_source_only_module_doc(&segments, package.source).expect("Ipe.Package");
+        let target = shown_member(&doc, "Target");
+        assert_eq!(target.signature, "type Target = HostTarget | Cross String");
+        assert!(!target.comment.trim().is_empty());
     }
 
     #[test]
@@ -9812,11 +10121,11 @@ mod tests {
             unions: vec![UnionDoc {
                 name: "Color".to_owned(),
                 params: 0,
-                ctors: vec![CtorDoc {
+                shape: TypeShape::Union(vec![CtorDoc {
                     name: "Red".to_owned(),
                     args: vec![],
                     arg_types: vec![],
-                }],
+                }]),
                 comment: "A color.".to_owned(),
             }],
             values: vec![ValueDoc {
@@ -12971,7 +13280,7 @@ mod terminal_tests {
             unions: vec![UnionDoc {
                 name: format!("T{HOSTILE}\nfake"),
                 params: 1,
-                ctors: Vec::new(),
+                shape: TypeShape::Union(Vec::new()),
                 comment: format!("Type doc.\n\n```fence-info-word\nexample {HOSTILE}\n```\n"),
             }],
             values: vec![ValueDoc {
