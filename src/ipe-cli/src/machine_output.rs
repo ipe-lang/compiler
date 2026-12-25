@@ -36,7 +36,7 @@
 //! incompatible change, which this module's additive discipline avoids.
 
 use crate::cli_args::{OutputFormat, json};
-use crate::style::TerminalSafe;
+use crate::style::{TerminalSafe, glyph};
 
 /// The schema tag of the shared machine-error envelope. A distinct family from a
 /// command's own success schema so a consumer can branch on the failure shape
@@ -172,11 +172,12 @@ pub fn machine_error_with(
     // terminal-control channel the encoder does not police, and it is the ONLY
     // defence on the `--plain` branch, which does no structural escaping.
     let safe = TerminalSafe::sanitize(message);
+    let record = bare_record(safe.as_str());
     match format {
         OutputFormat::Json => {
             let mut fields = vec![
                 ("kind", json::string(kind)),
-                ("message", json::string(safe.as_str())),
+                ("message", json::string(&record)),
             ];
             fields.extend(extra.iter().cloned());
             let payload = json::object(&fields);
@@ -190,8 +191,30 @@ pub fn machine_error_with(
         }
         // Plain (and the never-taken Human fallback): the flush-left reason, no
         // banner, no frame. A trailing newline the writer relies on.
-        OutputFormat::Plain | OutputFormat::Human => format!("{}\n", safe.as_str()),
+        OutputFormat::Plain | OutputFormat::Human => format!("{record}\n"),
     }
+}
+
+/// `text` as one bare record: every line loses its indent and leading outcome
+/// glyph, and the non-blank lines are joined with single spaces.
+///
+/// An error's text may be laid out as a human screen; a machine record never is.
+fn bare_record(text: &str) -> String {
+    let mut record = String::new();
+    for line in text.lines().map(str::trim) {
+        let line = [glyph::FAIL, glyph::STEP, glyph::OK]
+            .iter()
+            .find_map(|g| line.strip_prefix(g))
+            .map_or(line, str::trim_start);
+        if line.is_empty() {
+            continue;
+        }
+        if !record.is_empty() {
+            record.push(' ');
+        }
+        record.push_str(line);
+    }
+    record
 }
 
 #[cfg(test)]
@@ -297,5 +320,20 @@ mod tests {
             "the plain error must be flush-left and unframed: {line:?}"
         );
         assert_eq!(line, "boom red at path\n", "the visible reason, flush-left");
+    }
+
+    #[test]
+    fn machine_error_never_carries_a_framed_screen() {
+        // A message laid out for a terminal reaches both machine layouts as one
+        // bare record: no blank line, no indent, no outcome glyph, no newline.
+        let framed = "\n  \u{2717} the toolchain is missing\n\n  install it, then retry\n";
+        let bare = "the toolchain is missing install it, then retry";
+        let plain = machine_error(OutputFormat::Plain, "release build", "usage", framed);
+        assert_eq!(plain, format!("{bare}\n"));
+        let line = machine_error(OutputFormat::Json, "release build", "usage", framed);
+        let message = serde_json::from_str::<serde_json::Value>(line.trim())
+            .ok()
+            .and_then(|v| v.pointer("/payload/message")?.as_str().map(str::to_owned));
+        assert_eq!(message.as_deref(), Some(bare), "got: {line:?}");
     }
 }

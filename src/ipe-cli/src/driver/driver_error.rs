@@ -1,4 +1,4 @@
-use super::{nearest_command, nearest_group_member};
+use super::{line_col, nearest_command, nearest_group_member};
 use crate::project_root::SourceDir;
 use crate::style::TerminalSafe;
 use crate::{
@@ -860,7 +860,9 @@ pub fn emit_machine_error(
             &text::doc_miss_headline(miss),
             miss,
         ),
-        _ => machine_output::machine_error(format, command, err.machine_kind(), &err.to_string()),
+        _ => {
+            machine_output::machine_error(format, command, err.machine_kind(), &format!("{err:#}"))
+        }
     };
     // Best-effort write; if stderr is closed we still exit non-zero.
     let _ = crate::progress::Door::Stderr.write_all(rendered.as_bytes());
@@ -1185,6 +1187,33 @@ pub fn test_failed_message(code: i32) -> String {
     )
 }
 
+/// Write a diagnostic that points at no source: the framed screen, or under the
+/// alternate form (`{:#}`) its bare message.
+fn write_sourceless(f: &mut std::fmt::Formatter<'_>, d: &Diagnostic) -> std::fmt::Result {
+    if f.alternate() {
+        f.write_str(&ipe_diagnostics::plain_message(d, ""))
+    } else {
+        f.write_str(&render(d, "", ""))
+    }
+}
+
+/// A pipeline diagnostic as `file:line:col: message`, without the snippet frame.
+fn bare_pipeline(file: &Path, src: &str, diag: &Diagnostic) -> String {
+    let message = ipe_diagnostics::plain_message(diag, src);
+    let span = diag.primary_span();
+    if file.as_os_str().is_empty() {
+        message
+    } else if span == ipe_diagnostics::Span::DUMMY {
+        format!("{}: {message}", file.display())
+    } else {
+        let offset = usize::try_from(span.lo).unwrap_or(usize::MAX);
+        let (line, col) = line_col(src, offset);
+        format!("{}:{line}:{col}: {message}", file.display())
+    }
+}
+
+/// `{}` is the human screen. `{:#}` is the bare form a machine record carries:
+/// no snippet, no frame.
 impl std::fmt::Display for CliError {
     #[allow(clippy::too_many_lines)]
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1205,7 +1234,11 @@ impl std::fmt::Display for CliError {
                 f.write_str(&text::cli_test_run_key_unavailable(&source.kind()))
             }
             Self::Pipeline { file, src, diag } => {
-                f.write_str(&render(diag, &file.to_string_lossy(), src))
+                if f.alternate() {
+                    f.write_str(&bare_pipeline(file, src, diag))
+                } else {
+                    f.write_str(&render(diag, &file.to_string_lossy(), src))
+                }
             }
             Self::CacheHomeUnknown => f.write_str(text::cli_cache_home_unknown()),
             Self::EnvDirNotAbsolute { var } => f.write_str(&text::cli_env_dir_not_absolute(var)),
@@ -1381,7 +1414,7 @@ impl std::fmt::Display for CliError {
                 let d = Diagnostic::HostToolchainUnsupported {
                     detail: refusal.detail(),
                 };
-                f.write_str(&render(&d, "", ""))
+                write_sourceless(f, &d)
             }
             // The full diagnostic report already went to stdout; this stderr
             // line is only the one-line verdict that pairs with the non-zero
@@ -1434,7 +1467,7 @@ impl std::fmt::Display for CliError {
                 detail.push('\n');
                 detail.push_str(origin.guidance());
                 let d = Diagnostic::TargetDirUnlinkable { detail };
-                f.write_str(&render(&d, "", ""))
+                write_sourceless(f, &d)
             }
             Self::BundledManifest { fault } => f.write_str(&text::cli_bundled_manifest(fault)),
             Self::TestTargetBusy { path, wall } => f.write_str(&text::cli_test_target_busy(
@@ -1772,7 +1805,7 @@ pub fn fmt_emitted_build_failed(
                 text::cli_cargo_fetch_failed_detail(code, what, &trimmed)
             });
             let d = Diagnostic::RegistryUnreachable { detail };
-            f.write_str(&render(&d, "", ""))
+            write_sourceless(f, &d)
         }
         // cargo's own `rust-version` check refused the toolchain: the
         // machine's toolchain, not a miscompile. The driver judges the floor
@@ -1785,7 +1818,7 @@ pub fn fmt_emitted_build_failed(
                     "{detail}\nUpdate the toolchain, then try again:\n    rustup update stable"
                 ),
             };
-            f.write_str(&render(&d, "", ""))
+            write_sourceless(f, &d)
         }
         // The host linker could not open an input (a path its family cannot
         // open, a toolchain file under such a path): the machine's layout, not
@@ -1802,7 +1835,7 @@ pub fn fmt_emitted_build_failed(
             detail.push('\n');
             detail.push_str(text::cli_target_dir_guidance());
             let d = Diagnostic::HostLinkerCannotOpenInput { detail };
-            f.write_str(&render(&d, "", ""))
+            write_sourceless(f, &d)
         }
         // The front-end gate lets only valid programs reach emit, so this cargo
         // failure is a bug in ipe's own emission: a humble ICE whose detail
@@ -1818,7 +1851,7 @@ pub fn fmt_emitted_build_failed(
                 where_: "emit.cargo_build",
                 detail,
             };
-            f.write_str(&render(&ice, "", ""))
+            write_sourceless(f, &ice)
         }
     }
 }
@@ -2103,6 +2136,37 @@ mod tests {
             .machine_kind(),
             "pipeline"
         );
+    }
+
+    /// The alternate form is what a machine record carries: the location and the
+    /// message, with none of the human screen's frame.
+    #[test]
+    fn the_alternate_form_of_a_diagnostic_error_has_no_frame() {
+        let err = CliError::Pipeline {
+            file: PathBuf::from("Main.ipe"),
+            src: "module Main\nfoo".to_owned(),
+            diag: Box::new(Diagnostic::Parse {
+                span: ipe_diagnostics::Span::new(12, 13),
+                msg: ipe_diagnostics::ParseError::Unexpected,
+            }),
+        };
+        let bare = format!("{err:#}");
+        assert!(
+            bare.starts_with("Main.ipe:2:1: "),
+            "location first: {bare:?}"
+        );
+        assert!(!bare.contains('\u{2502}'), "no snippet gutter: {bare:?}");
+        assert_ne!(bare, err.to_string(), "the human screen stays framed");
+
+        let emitted = CliError::EmittedBuildFailed {
+            what: "the emitted program",
+            code: 101,
+            stderr: TerminalSafe::sanitize("error[E0308]: mismatched types"),
+            runtime: None,
+        };
+        let bare = format!("{emitted:#}");
+        assert!(bare.contains("E0308"), "{bare:?}");
+        assert!(!bare.starts_with(['\n', ' ']), "unframed: {bare:?}");
     }
 
     /// A runtime refusal offers the remedy its surface can act on.
