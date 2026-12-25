@@ -2,10 +2,12 @@
 //! compiling command, a `depPath` library is compiled under its package
 //! boundary, and a project-state refusal never prints a command's help page.
 //!
-//! Index and git dependencies are not compiled yet, so `type-check`,
-//! `dev build`, `test` and `lint` each refuse a manifest that declares one,
-//! naming the dependency and its kind, rather than fail later on a module the
-//! dependency would have supplied. A `depPath` library joins the build: an
+//! Git dependencies are not compiled yet, so `type-check`, `dev build`,
+//! `test` and `lint` each refuse a manifest that declares one, naming the
+//! dependency and its kind, rather than fail later on a module the dependency
+//! would have supplied. An index dependency compiles from the tree `ipe.lock`
+//! pins in `.ipe/packages`; every fixture here pre-populates that tree, so no
+//! test reaches the network. A `depPath` library joins the build: an
 //! unusable one is refused naming the dependency, an import of its unlisted
 //! module is IPE-N0060 and an import across the boundary is IPE-N0061. `fmt`
 //! reads no manifest dependency and keeps working.
@@ -101,13 +103,10 @@ fn project(base: &Path, fields: &str, main: &str) -> PathBuf {
 const PATH_FIELD: &str = ", dependencies = [ depPath \"s-lib\" \"../s-lib\" ]";
 
 /// Each uncompiled dependency builder as a `package.ipe` field, with the kind word its refusal names.
-const UNCOMPILED: [(&str, &str); 2] = [
-    (", dependencies = [ dep \"s-lib\" \"^1.0\" ]", "index"),
-    (
-        ", dependencies = [ depGit \"s-lib\" \"https://example.invalid/s-lib\" ]",
-        "git",
-    ),
-];
+const UNCOMPILED: [(&str, &str); 1] = [(
+    ", dependencies = [ depGit \"s-lib\" \"https://example.invalid/s-lib\" ]",
+    "git",
+)];
 
 /// Every compiling command, as the arguments before the project directory.
 const COMPILING: [&[&str]; 6] = [
@@ -465,4 +464,343 @@ fn argument_misuse_still_prints_help() {
         "misuse must print help:\n{}",
         r.stderr
     );
+}
+
+/// The `package.ipe` field declaring the index dependency `s-lib ^1.0`.
+const INDEX_FIELD: &str = ", dependencies = [ dep \"s-lib\" \"^1.0\" ]";
+
+/// The cache entry of `s-lib` 1.0.0 beneath a project.
+const CACHE_ENTRY: &str = ".ipe/packages/s-lib-1.0.0";
+
+/// A full commit SHA the fixture locks pin.
+const PINNED_REV: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// A project under `base` declaring `s-lib ^1.0` from the index, whose
+/// cached `s-lib` 1.0.0 manifest record carries `fields` after its name and
+/// holds `modules` under `src/`. Nothing is locked yet.
+#[allow(clippy::expect_used)] // a failed fixture write is the test failure
+fn index_project(base: &Path, fields: &str, modules: &[(&str, &str)], main: &str) -> PathBuf {
+    let dir = project(base, INDEX_FIELD, main);
+    let entry = dir.join(CACHE_ENTRY);
+    std::fs::create_dir_all(entry.join("src")).expect("create the cache entry");
+    std::fs::write(
+        entry.join("package.ipe"),
+        format!(
+            "module Package exposing (package)\n\n\npackage =\n    {{ name = \"s-lib\"{fields} }}\n"
+        ),
+    )
+    .expect("write the cached manifest");
+    for (module, text) in modules {
+        let file = entry
+            .join("src")
+            .join(format!("{}.ipe", module.replace('.', "/")));
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent).expect("create the module directory");
+        }
+        std::fs::write(file, text).expect("write the cached module");
+    }
+    dir
+}
+
+/// The cached manifest fields of a sound `s-lib` 1.0.0 library.
+const LIB_FIELDS: &str = ", version = \"1.0.0\", exposedModules = [ \"SLib\" ]";
+
+/// The modules of a sound `s-lib`.
+const LIB_MODULES: [(&str, &str); 2] = [("SLib", SLIB), ("SLib.Inner", SLIB_INNER)];
+
+/// Write `ipe.lock` in `dir` pinning `s-lib` at `version` with origin `kind` to `sha256`.
+#[allow(clippy::expect_used)] // a failed fixture write is the test failure
+fn write_lock(dir: &Path, version: &str, kind: &str, sha256: &str) {
+    let source = if kind == "index" {
+        "https://example.com/s-lib.git"
+    } else {
+        "https://example.invalid/s-lib"
+    };
+    std::fs::write(
+        dir.join("ipe.lock"),
+        format!(
+            "# ipe.lock\n\n[[package]]\nname = \"s-lib\"\nversion = \"{version}\"\nsource = \"{source}\"\nrev = \"{PINNED_REV}\"\nsha256 = \"{sha256}\"\nkind = \"{kind}\"\n"
+        ),
+    )
+    .expect("write ipe.lock");
+}
+
+/// Lock `s-lib` 1.0.0 in `dir` to the hash its cached tree has now.
+#[allow(clippy::expect_used)] // a failed hash is the test failure
+fn lock_cached(dir: &Path) {
+    let sha = ipe::resolve::hash_source_tree(&dir.join(CACHE_ENTRY)).expect("hash the cache");
+    write_lock(dir, "1.0.0", "index", sha.as_str());
+}
+
+/// A locked, pre-populated index project under a fresh directory, its cached
+/// `s-lib` manifest carrying `fields` and holding `modules`.
+fn locked_index_project(
+    tag: &str,
+    fields: &str,
+    modules: &[(&str, &str)],
+    main: &str,
+) -> (PathBuf, PathBuf) {
+    let base = fresh_dir(tag);
+    let dir = index_project(&base, fields, modules, main);
+    lock_cached(&dir);
+    (base, dir)
+}
+
+/// `stderr` refuses before resolving modules and prints no help page.
+fn refused_early(stderr: &str) -> bool {
+    !stderr.contains("IPE-N0020") && !shows_help(stderr)
+}
+
+/// Positive control: a locked, cached index library compiles, and its
+/// exposed module reaches its own internal one.
+#[test]
+fn a_locked_cached_index_library_type_checks() {
+    let (base, dir) = locked_index_project("index-ok", LIB_FIELDS, &LIB_MODULES, USING_MAIN);
+    let r = run(&["type-check", &dir.to_string_lossy()]);
+    let lint = run(&["lint", &dir.to_string_lossy()]);
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(
+        r.ok,
+        "a locked cached library must type-check:\n{}",
+        r.stderr
+    );
+    assert!(
+        lint.ok,
+        "lint compiles the cached library too:\n{}",
+        lint.stderr
+    );
+}
+
+/// Every compiling command refuses an index dependency `ipe.lock` does not pin, by name.
+#[test]
+fn every_compiling_command_refuses_an_unlocked_index_dependency() {
+    let base = fresh_dir("unlocked");
+    let dir = index_project(&base, LIB_FIELDS, &LIB_MODULES, USING_MAIN);
+    let dir_arg = dir.to_string_lossy().into_owned();
+    for command in COMPILING {
+        let mut args = command.to_vec();
+        args.push(&dir_arg);
+        let r = run(&args);
+        assert!(
+            !r.ok,
+            "{args:?} with an unlocked index dependency must fail"
+        );
+        assert!(
+            r.stderr.contains("dependency `s-lib` is not in `ipe.lock`"),
+            "{args:?}:\n{}",
+            r.stderr
+        );
+        assert!(refused_early(&r.stderr), "{args:?}:\n{}", r.stderr);
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A lock pinning a version outside the requirement, or a git origin for a
+/// `dep`, is refused naming the dependency.
+#[test]
+fn a_stale_or_mismatched_lock_is_refused() {
+    for (tag, version, kind, needle) in [
+        (
+            "stale",
+            "2.0.0",
+            "index",
+            "which does not satisfy the requirement",
+        ),
+        ("kind", "1.0.0", "escape", "pins it to a git or path source"),
+    ] {
+        let base = fresh_dir(tag);
+        let dir = index_project(&base, LIB_FIELDS, &LIB_MODULES, USING_MAIN);
+        let sha = ipe::resolve::hash_source_tree(&dir.join(CACHE_ENTRY));
+        let sha = sha.map(|s| s.as_str().to_owned()).unwrap_or_default();
+        write_lock(&dir, version, kind, &sha);
+        let r = run(&["type-check", &dir.to_string_lossy()]);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(!r.ok, "{tag}: the lock must be refused");
+        assert!(
+            r.stderr.contains("dependency `s-lib`") && r.stderr.contains(needle),
+            "{tag}:\n{}",
+            r.stderr
+        );
+        assert!(refused_early(&r.stderr), "{tag}:\n{}", r.stderr);
+    }
+}
+
+/// A command that does not fetch refuses a locked tree absent from the
+/// cache, naming its version and `ipe type-check`, and creates nothing.
+#[test]
+#[allow(clippy::expect_used)] // a failed fixture edit is the test failure
+fn lint_refuses_an_absent_cached_tree_without_fetching() {
+    let (base, dir) = locked_index_project("absent", LIB_FIELDS, &LIB_MODULES, USING_MAIN);
+    std::fs::remove_dir_all(dir.join(CACHE_ENTRY)).expect("empty the cache");
+    let r = run(&["lint", &dir.to_string_lossy()]);
+    let created = dir.join(CACHE_ENTRY).exists();
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(!r.ok, "a missing locked tree must be refused");
+    assert!(
+        r.stderr
+            .contains("dependency `s-lib` 1.0.0 is locked but not in `.ipe/packages`")
+            && r.stderr.contains("`ipe type-check`"),
+        "{}",
+        r.stderr
+    );
+    assert!(!created, "lint must never fetch");
+}
+
+/// A cached tree with a module edited, a file added under `src/`, or a file
+/// removed after locking no longer hashes to the lock and is refused.
+#[test]
+#[allow(clippy::expect_used)] // a failed fixture edit is the test failure
+fn a_tampered_cached_tree_is_refused() {
+    let edits: [(&str, fn(&Path)); 3] = [
+        ("flipped", |entry| {
+            std::fs::write(
+                entry.join("src/SLib/Inner.ipe"),
+                SLIB_INNER.replace("    1", "    2"),
+            )
+            .expect("flip a byte");
+        }),
+        ("added", |entry| {
+            std::fs::write(entry.join("src/Extra.ipe"), SLIB_INNER).expect("add a file");
+        }),
+        ("removed", |entry| {
+            std::fs::remove_file(entry.join("src/SLib/Inner.ipe")).expect("remove a file");
+        }),
+    ];
+    for (tag, edit) in edits {
+        let (base, dir) = locked_index_project(tag, LIB_FIELDS, &LIB_MODULES, USING_MAIN);
+        edit(&dir.join(CACHE_ENTRY));
+        let r = run(&["type-check", &dir.to_string_lossy()]);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(!r.ok, "{tag}: a tampered tree must be refused");
+        assert!(
+            r.stderr.contains("dependency `s-lib` 1.0.0")
+                && r.stderr
+                    .contains("no longer matches the sha256 in `ipe.lock`"),
+            "{tag}:\n{}",
+            r.stderr
+        );
+        assert!(refused_early(&r.stderr), "{tag}:\n{}", r.stderr);
+    }
+}
+
+/// A cache entry that is a link to a correctly pinned tree is refused: the
+/// cache is opened without following links. So is a linked `.ipe`.
+#[cfg(unix)]
+#[test]
+#[allow(clippy::expect_used)] // a failed fixture edit is the test failure
+fn a_linked_cache_entry_is_refused() {
+    for linked in [CACHE_ENTRY, ".ipe"] {
+        let (base, dir) = locked_index_project("linked", LIB_FIELDS, &LIB_MODULES, USING_MAIN);
+        let real = base.join("moved");
+        std::fs::rename(dir.join(linked), &real).expect("move the tree aside");
+        std::os::unix::fs::symlink(&real, dir.join(linked)).expect("link it back");
+        let r = run(&["type-check", &dir.to_string_lossy()]);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(
+            !r.ok,
+            "{linked}: a linked cache must be refused:\n{}",
+            r.stderr
+        );
+        assert!(refused_early(&r.stderr), "{linked}:\n{}", r.stderr);
+    }
+}
+
+/// A module under a hidden directory of the cached tree is not compiled:
+/// importing it is IPE-N0020, so what compiles is within what was hashed.
+#[test]
+#[allow(clippy::expect_used)] // a failed fixture write is the test failure
+fn a_hidden_cached_module_is_not_compiled() {
+    let base = fresh_dir("hidden");
+    let dir = index_project(&base, LIB_FIELDS, &LIB_MODULES, USING_MAIN);
+    let hidden = dir.join(CACHE_ENTRY).join("src/.hidden");
+    std::fs::create_dir_all(&hidden).expect("create the hidden directory");
+    std::fs::write(
+        hidden.join("Secret.ipe"),
+        "module Secret exposing (one)\n\n\none : Int\none =\n    1\n",
+    )
+    .expect("write the hidden module");
+    lock_cached(&dir);
+    let main = "module Main exposing (main)\n\nimport Ipe.Io as Io\nimport Secret\n\n\nmain : Task Error ()\nmain =\n    Io.println (String.fromInt Secret.one)\n";
+    std::fs::write(dir.join("src").join("Main.ipe"), main).expect("write src/Main.ipe");
+    let r = run(&["type-check", &dir.to_string_lossy()]);
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(!r.ok, "a hidden cached module must not be importable");
+    assert!(r.stderr.contains("IPE-N0020"), "{}", r.stderr);
+}
+
+/// A cached tree locked to its own hash is still refused when its manifest
+/// names another package or version, declares a dependency or Rust crates,
+/// or builds a program.
+#[test]
+fn a_cached_tree_that_is_not_the_locked_library_is_refused() {
+    let with_main = [
+        ("SLib", SLIB),
+        ("SLib.Inner", SLIB_INNER),
+        ("Main", PLAIN_MAIN),
+    ];
+    for (tag, fields, modules, needle) in [
+        (
+            "version",
+            ", version = \"1.0.1\", exposedModules = [ \"SLib\" ]",
+            &LIB_MODULES[..],
+            "names another package or another version",
+        ),
+        (
+            "deps",
+            ", version = \"1.0.0\", exposedModules = [ \"SLib\" ], dependencies = [ dep \"other\" \"^1.0\" ]",
+            &LIB_MODULES[..],
+            "dependency `s-lib` declares dependencies of its own",
+        ),
+        (
+            "native",
+            ", version = \"1.0.0\", exposedModules = [ \"SLib\" ], rustDependencies = [ rustDep \"ipe_does_not_exist_xyz_q9z\" \"*\" ]",
+            &LIB_MODULES[..],
+            "dependency `s-lib` declares Rust crates",
+        ),
+        (
+            "program",
+            ", version = \"1.0.0\"",
+            &with_main[..],
+            "dependency `s-lib` builds a program, not a library",
+        ),
+    ] {
+        let (base, dir) = locked_index_project(tag, fields, modules, USING_MAIN);
+        let r = run(&["type-check", &dir.to_string_lossy()]);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(!r.ok, "{tag}: the cached tree must be refused");
+        assert!(r.stderr.contains(needle), "{tag}:\n{}", r.stderr);
+        assert!(refused_early(&r.stderr), "{tag}:\n{}", r.stderr);
+    }
+}
+
+/// An import of a cached library module the library does not expose is IPE-N0060.
+#[test]
+fn an_import_of_an_internal_index_module_is_refused() {
+    let main = "module Main exposing (main)\n\nimport Ipe.Io as Io\nimport SLib.Inner\n\n\nmain : Task Error ()\nmain =\n    Io.println (String.fromInt SLib.Inner.one)\n";
+    let (base, dir) = locked_index_project("index-internal", LIB_FIELDS, &LIB_MODULES, main);
+    let r = run(&["type-check", &dir.to_string_lossy()]);
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(!r.ok, "an internal index module must not be importable");
+    assert!(r.stderr.contains("IPE-N0060"), "{}", r.stderr);
+}
+
+/// A manifest declaring one dependency past the ceiling is refused naming
+/// the first one past it, before `ipe.lock` is read.
+#[test]
+fn a_manifest_past_the_dependency_ceiling_is_refused() {
+    let base = fresh_dir("too-many");
+    let deps: Vec<String> = (0..=64)
+        .map(|n| format!("dep \"d-{n:03}\" \"^1.0\""))
+        .collect();
+    let field = format!(", dependencies = [ {} ]", deps.join(", "));
+    let dir = project(&base, &field, PLAIN_MAIN);
+    let r = run(&["type-check", &dir.to_string_lossy()]);
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(!r.ok, "65 dependencies must be refused");
+    assert!(
+        r.stderr.contains("more than 64 dependencies") && r.stderr.contains("`d-064`"),
+        "{}",
+        r.stderr
+    );
+    assert!(refused_early(&r.stderr), "{}", r.stderr);
 }
