@@ -350,6 +350,7 @@ fn entry_version_from(draft: EntryDraft, audited: &crate::audit::AuditedPackage)
         rev: draft.rev,
         sha256: audited.digest().clone(),
         capabilities: audited.capabilities().clone(),
+        deps: audited.deps().clone(),
         // Publish computes the entry; the keyless signature is minted by the
         // registry's CI workflow (Fulcio/Rekor) over the statement this module
         // emits, then attached to the entry there. The locally-authored entry is
@@ -511,6 +512,15 @@ pub fn render_entry_version(version: &EntryVersion) -> String {
                     .map(|c| format!("\"{}\"", c.as_str()))
                     .collect();
                 let _ = writeln!(out, "{key_text} = [{}]", caps.join(", "));
+            }
+            VersionKey::Deps => {
+                let deps: Vec<String> = version
+                    .deps
+                    .items()
+                    .iter()
+                    .map(|item| format!("\"{item}\""))
+                    .collect();
+                let _ = writeln!(out, "{key_text} = [{}]", deps.join(", "));
             }
             // A signed version carries its Sigstore bundle verbatim: single-line
             // JSON inside one outer pair of quotes.
@@ -1828,6 +1838,7 @@ mod tests {
             )
             .expect("valid digest"),
             capabilities: caps_set,
+            deps: crate::index::IndexDeps::none(),
             signature: None,
         }
     }
@@ -2997,6 +3008,33 @@ mod tests {
         assert!(
             only.rev.as_str().chars().all(|c| c.is_ascii_hexdigit()),
             "round-tripped rev is lowercase hex"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A version's `deps` survive the entry writer and reader unchanged.
+    #[test]
+    fn render_entry_version_round_trips_deps() {
+        let root = temp_dir("render-deps");
+        let packages = root.join("packages");
+        std::fs::create_dir_all(&packages).expect("packages dir");
+        let mut version = sample_version("2.0.0", caps(&[]));
+        version.deps = crate::index::IndexDeps::for_test(&[
+            ("json-core", ">=1.2, <2"),
+            ("list-extra", "^0.2"),
+        ])
+        .expect("fixture deps parse");
+        let toml = render_entry(
+            &pn("mylib"),
+            &claim("arthurmaciel"),
+            std::slice::from_ref(&version),
+        );
+        std::fs::write(packages.join("mylib.toml"), &toml).expect("write entry");
+        let parsed = index::read_entry(&root, "mylib").expect("entry parses");
+        assert_eq!(
+            parsed.versions.first().map(|v| &v.deps),
+            Some(&version.deps),
+            "{toml}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

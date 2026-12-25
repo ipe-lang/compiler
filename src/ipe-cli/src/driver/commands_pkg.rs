@@ -1590,7 +1590,8 @@ pub fn admit_against_audit(
             actual: audited.digest().as_str().to_owned(),
         });
     }
-    audited.refuse_other_capabilities(&version.capabilities)
+    audited.refuse_other_capabilities(&version.capabilities)?;
+    audited.refuse_other_deps(&version.deps)
 }
 
 /// The parsed `ipe package audit-entry` invocation.
@@ -6790,8 +6791,33 @@ mod admission_tests {
             .expect("valid pinned rev"),
             sha256,
             capabilities,
+            deps: index::IndexDeps::none(),
             signature: None,
         }
+    }
+
+    /// An entry whose recorded `deps` are not the audited manifest's is refused.
+    #[test]
+    fn admission_refuses_deps_other_than_the_audited_manifest() {
+        let declared = index::IndexDeps::for_test(&[("json-core", "^1.0")]).expect("deps parse");
+        let audited = audit::AuditedPackage::for_test_with_deps(
+            digest("a"),
+            BTreeSet::new(),
+            declared.clone(),
+        );
+        let mut honest = entry(digest("a"), BTreeSet::new());
+        honest.deps = declared;
+        assert!(
+            admit_against_audit(&honest, "p", &audited).is_ok(),
+            "control: the declared deps are admitted"
+        );
+        assert!(
+            matches!(
+                admit_against_audit(&entry(digest("a"), BTreeSet::new()), "p", &audited),
+                Err(CliError::PackageAudit(_))
+            ),
+            "an entry omitting a declared dependency is refused"
+        );
     }
 
     /// An entry whose recorded digest is not the audited tree's is refused.

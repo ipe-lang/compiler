@@ -626,7 +626,7 @@ fn published_predecessor_index(name: &str, version: &str, lib: &str, main: &str)
     let index_root = empty_index(&format!("{name}-{version}"));
     let entry = format!(
         "name = \"{name}\"\npublisher = \"tester\"\n\n[[version]]\nversion = \"{version}\"\n\
-         source = \"{url}\"\nrev = \"{rev}\"\nsha256 = \"{sha}\"\ncapabilities = []\n",
+         source = \"{url}\"\nrev = \"{rev}\"\nsha256 = \"{sha}\"\ncapabilities = []\ndeps = []\n",
     );
     std::fs::write(
         index_root.join("packages").join(format!("{name}.toml")),

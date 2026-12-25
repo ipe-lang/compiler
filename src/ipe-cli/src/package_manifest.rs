@@ -2478,6 +2478,14 @@ pub struct ManifestEdit {
 }
 
 impl ManifestEdit {
+    /// The manifest the edit would leave, parsed as a read of `manifest_path` parses it.
+    ///
+    /// # Errors
+    /// As [`parse_package_manifest_source`].
+    pub(crate) fn planned(&self, manifest_path: &Path) -> Result<ProjectManifest, CliError> {
+        parse_package_manifest_source(&self.updated, manifest_path).map(|(manifest, _)| manifest)
+    }
+
     /// Write the edit, only while `package.ipe` still is the judged file holding the judged text.
     ///
     /// An edit that changes nothing writes nothing.

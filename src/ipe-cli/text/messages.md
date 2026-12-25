@@ -1875,7 +1875,7 @@ dependency `{name}` builds a program, not a library. A library lists the modules
 
 ## dependency-has-dependencies
 
-dependency `{name}` declares dependencies of its own, and ipe compiles only libraries that declare none yet. Copy the modules it needs into its own `src/`, or copy its modules into this package's `src/`.
+dependency `{name}` declares dependencies of its own, and a `depPath` library must declare none. Publish it to the index so its own index dependencies are locked with it, or copy its modules into this package's `src/`.
 
 ## dependency-native
 
@@ -1920,6 +1920,122 @@ dependency `{name}` {version}: the copy in `{dir}` no longer matches the sha256 
 ## dependency-identity-mismatch
 
 dependency `{name}` {version}: the cached `package.ipe` names another package or another version than `ipe.lock`. The locked tree is not the package it claims to be; remove `{name}` from `dependencies` and report the package.
+
+## dependency-closure-too-large
+
+dependency `{name}` takes this package past {max} index packages, counting every package the dependencies depend on. Remove the dependencies this package does not use.
+
+## dependency-edge-not-locked
+
+dependency `{name}`, which `{by}` depends on, is not in `ipe.lock`. Run `ipe add {via}` to lock `{via}` and every package it depends on.
+
+## dependency-edge-lock-kind-mismatch
+
+dependency `{name}`, which `{by}` depends on from the index, is declared or locked here as a git or path source. One name names one package: run `ipe remove {name}`, then `ipe add {via}` to lock `{via}` and every package it depends on.
+
+## dependency-edge-lock-stale
+
+dependency `{name}`: `{by}` requires {req}, but `ipe.lock` pins {locked}. Run `ipe add {via}` to lock `{via}` and every package it depends on.
+
+## dependency-transitive-unpublishable
+
+dependency `{by}` declares `{name}` as a git or path dependency, and an index package may depend only on index packages. Use a version of `{by}` that depends on `{name}` through `dep`, or copy the modules it needs into this package.
+
+## dependency-cycle
+
+dependency `{name}` depends on itself through {path}. Packages that depend on each other in a cycle cannot be compiled; use versions that break the cycle.
+
+## solve-conflict
+
+no choice of versions satisfies every dependency requirement:
+
+## solve-step
+
+{number}. Because {because}, these cannot hold together: {terms}.
+
+## solve-step-final
+
+{number}. Because {because}, the project cannot be resolved.
+
+## solve-steps-elided
+
+({count} earlier steps omitted)
+
+## solve-relax
+
+To resolve, relax or remove one of these requirements in package.ipe: {reqs}
+
+## solve-project
+
+your project (package.ipe)
+
+## solve-package
+
+`{name}`
+
+## solve-requester
+
+`{name}` {version}
+
+## solve-fact-project
+
+your project is being resolved
+
+## solve-fact-requires
+
+{requester} requires `{package}` {req}
+
+## solve-fact-no-match
+
+{requester} requires `{package}` {req}, which no listed version matches (listed: {listed})
+
+## solve-reason-step
+
+step {number}
+
+## solve-term-selected
+
+{subject} at {versions}
+
+## solve-term-excluded
+
+{subject} at none of {versions}
+
+## solve-versions-none
+
+no version
+
+## solve-work-exceeded
+
+the version solve stopped after {ceiling} {kind} while deciding {subject}; narrow a requirement in package.ipe and try again
+
+## solve-work-steps
+
+steps
+
+## solve-work-terms
+
+stored terms
+
+## solve-internal
+
+the version solver failed one of its own checks; this is a bug in ipe
+
+## solve-candidates-too-many
+
+package `{name}`: the registry entry lists {listed} versions, more than {max}
+
+## solve-candidates-duplicate
+
+package `{name}`: the registry entry lists version {version} more than once
+
+## solve-unlisted-version
+
+package `{name}`: version {version} is not listed in its registry entry
+
+## dependency-index-deps-mismatch
+
+dependency `{name}` {version}: the registry entry lists other dependencies than its published `package.ipe` declares. The entry does not describe the package it pins; report the package to the registry.
 
 ## dependency-too-many
 
@@ -3524,6 +3640,18 @@ package `{name}`: {detail}
 
 package `{name}`: a `[[version]]` entry is missing `{field}`
 
+## index-dep-malformed
+
+package `{name}`: the `deps` item `{item}` is not a package name and a version requirement separated by a space
+
+## index-dep-repeated
+
+package `{name}`: the `deps` list names `{dep}` more than once
+
+## index-deps-too-many
+
+package `{name}`: the `deps` list names more than {max} dependencies
+
 ## index-entry-remedy
 
 an index entry holds only what `ipe package publish` writes; report the entry to the registry's maintainers
@@ -3559,6 +3687,10 @@ a `["…", …]` list of distinct double-quoted capability names, or `[]`
 ## index-entry-shape-signature
 
 one double-quoted bundle free of control and invisible characters
+
+## index-entry-shape-deps
+
+a `["name requirement", …]` list of double-quoted items, or `[]`
 
 ## index-entry-duplicate-key
 

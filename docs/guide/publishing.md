@@ -8,7 +8,8 @@ started](getting-started.md) and can build and run an Ipê project.
 
 Ipê packages live in a single **curated public index** — a Git repository whose
 `packages/` directory holds one entry file per package, listing every published
-version with the exact source URL, pinned revision, and content hash. The index
+version with the exact source URL, pinned revision, content hash, and the index
+dependencies its `package.ipe` declares. The index
 is served as a read-only API over GitHub Pages, which is what `ipe add` queries.
 
 You do not push to the index directly. `ipe package publish` opens a **pull
@@ -192,7 +193,7 @@ ipe package publish --dry-run
 ```
 
 This prints the computed index entry (name, version, source URL, pinned
-revision, content hash) and the pull request it would open. When it looks right,
+revision, content hash, index dependencies) and the pull request it would open. When it looks right,
 publish for real:
 
 ```sh

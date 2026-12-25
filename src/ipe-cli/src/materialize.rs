@@ -3,8 +3,10 @@
 //! [`materialize_locked`] is the only writer of the package cache on a build,
 //! and only a fetching command can call it: it takes a
 //! [`crate::driver::FetchPermit`], which no other module can mint. Each
-//! candidate is an index dependency `ipe.lock` pins
-//! ([`crate::dep_library::locked_index`]) whose final cache entry is absent.
+//! candidate is an index entry of `ipe.lock` when the project declares an
+//! index dependency ([`crate::dep_library::locked_closure`]: the direct
+//! dependencies and every package `ipe add` locked for them) whose final cache
+//! entry is absent.
 //!
 //! Before any network access to a candidate's source, its registry entry is
 //! read and must publish the locked version at exactly the locked `source`,
@@ -24,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::CliError;
-use crate::dep_library::{LockedIndex, locked_index};
+use crate::dep_library::{LockedIndex, locked_closure};
 use crate::file_lock::{LockOpen, lock_until, open_lock_file};
 use crate::index::{EntryVersion, IndexEntry};
 use crate::output_dir::OutputRefusal;
@@ -212,10 +214,10 @@ struct Seams<'a> {
 ///
 /// Nothing is opened, locked or fetched when no index dependency is declared
 /// or every locked entry is already cached. Candidates are fetched one at a
-/// time in name order, at most [`crate::dep_library::MAX_DEPENDENCIES`].
+/// time in name order, at most [`crate::solve::MAX_DEPENDENCIES`].
 ///
 /// # Errors
-/// Every refusal of [`locked_index`]; [`CliError::DependencyFetchRefused`]
+/// Every refusal of [`locked_closure`]; [`CliError::DependencyFetchRefused`]
 /// for the first candidate the registry does not approve, whose fetch or
 /// verification fails, or whose cache entry is raced, and for a busy or
 /// redirected package cache; [`CliError::Io`] on a filesystem failure.
@@ -246,7 +248,7 @@ pub fn materialize_locked(
 
 /// [`materialize_locked`] through `seams`.
 fn materialize_with(root: &ProjectRoot, seams: &Seams<'_>) -> Result<Materialized, CliError> {
-    let locked = locked_index(root)?;
+    let locked = locked_closure(root)?;
     if locked.is_empty() {
         return Ok(Materialized { fetched: 0 });
     }
@@ -435,7 +437,7 @@ mod tests {
         std::fs::create_dir_all(&packages).expect("packages dir");
         let text = format!(
             "name = \"t-lib\"\npublisher = \"tester\"\n\n[[version]]\nversion = \"1.0.0\"\n\
-             source = \"{source}\"\nrev = \"{rev}\"\nsha256 = \"{sha}\"\ncapabilities = []\n"
+             source = \"{source}\"\nrev = \"{rev}\"\nsha256 = \"{sha}\"\ncapabilities = []\ndeps = []\n"
         );
         std::fs::write(packages.join("t-lib.toml"), text).expect("write entry");
         crate::index::read_entry(index_root.path(), "t-lib").expect("entry parses")

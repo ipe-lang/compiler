@@ -1139,8 +1139,8 @@ fn name_prose(msg: &NameError) -> String {
             importer,
             target,
         } => format!(
-            "{} cannot import `{module}`, which belongs to {}: a dependency imports only its \
-             own modules and the stdlib, and only the project imports a dependency.",
+            "{} cannot import `{module}`, which belongs to {}: each package imports only its \
+             own modules, the stdlib and the dependencies its own `package.ipe` declares.",
             capitalised(&package_side_phrase(importer)),
             package_side_phrase(target)
         ),

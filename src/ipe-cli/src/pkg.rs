@@ -29,8 +29,8 @@ pub fn run_add(rest: &[String]) -> Result<(), CliError> {
     crate::resolve::resolve_and_add(&project_root, name, &req, &crate::resolve::index_root()?)
 }
 
-/// `ipe remove <package>` — remove an Ipê package dependency from both
-/// `package.ipe` and `ipe.lock`.
+/// `ipe remove <package>` — remove an Ipê package dependency from
+/// `package.ipe` and prune `ipe.lock` to the remaining closure.
 ///
 /// # Errors
 /// [`CliError::Usage`] when no package is named; [`CliError::ProjectRefused`]
@@ -38,7 +38,7 @@ pub fn run_add(rest: &[String]) -> Result<(), CliError> {
 pub fn run_remove(rest: &[String]) -> Result<(), CliError> {
     let package = package_arg(rest, "remove")?;
     let project_root = project_root()?;
-    crate::resolve::resolve_and_remove(&project_root, package)
+    crate::resolve::resolve_and_remove(&project_root, package, &crate::resolve::index_root()?)
 }
 
 /// The current directory, confirmed to be an Ipê project holding a `package.ipe`.
