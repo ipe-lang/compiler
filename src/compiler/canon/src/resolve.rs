@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroU8;
 use std::rc::Rc;
 
-use ipe_diagnostics::suggest::{Cap, Hit, Policy, Query, Shape, Spelling, Threshold, rank};
+use ipe_diagnostics::suggest::{
+    Cap, Distance, Hit, Policy, Query, Shape, Spelling, Threshold, rank,
+};
 use ipe_diagnostics::{
     AliasExpansionKind, AliasRowFault, Candidates, CmdSubShapeMismatch, CodecAutoRejection,
     CtorWithheld, CustomElementRefusal, CustomElementShape, DResult, Diagnostic, EditTarget,
@@ -855,7 +857,7 @@ fn canonicalise_module_refusing(
             // only — never intern on this path). An unrelated import
             // (`Rust.Firestore` against the project's own modules) is beyond the
             // edit-distance ceiling, so it yields none rather than the whole list.
-            let sugg = ranked_names(&name, Shape::Dotted, catalog.paths());
+            let sugg = module_suggestions(&name, catalog.paths());
             // Canon sees the module graph, not the directories it was read
             // from; the front end that read the sources records those.
             let space = ModuleSpace::Sources {
@@ -2073,7 +2075,7 @@ fn reject_unknown_ipe_import_with_candidates(
             continue;
         }
         let name = path_to_dot_string(interner, dep_path);
-        let sugg = ranked_names(&name, Shape::Dotted, catalog.paths());
+        let sugg = module_suggestions(&name, catalog.paths());
         return Err(Diagnostic::Name {
             span: import.name.span,
             msg: NameError::ModuleNotFound {
@@ -8866,6 +8868,24 @@ fn ranked_names<'a>(
         .filter(|hit| *hit.target() != typo)
         .take(usize::from(MAX_SUGGESTIONS.get()))
         .map(|hit| hit.map_target(Box::from))
+        .collect()
+}
+
+/// The `did you mean` modules for an `import` that names none.
+///
+/// A module with more segments than were typed is reached by its trailing
+/// segments alone, so the leading ones are a guess: it is offered only within
+/// one edit of what was typed (`List` for `Ipe.List`), never on a loose
+/// likeness of one segment (`Migrations` for `Ipe.Browser.Vibration`).
+pub(super) fn module_suggestions<'a>(
+    typed: &str,
+    modules: impl Iterator<Item = &'a str>,
+) -> Box<[Hit<Box<str>>]> {
+    let segments = |name: &str| name.split('.').count();
+    let wanted = segments(typed);
+    ranked_names(typed, Shape::Dotted, modules)
+        .into_iter()
+        .filter(|hit| segments(hit.target()) <= wanted || hit.distance() <= Distance::ONE_EDIT)
         .collect()
 }
 
