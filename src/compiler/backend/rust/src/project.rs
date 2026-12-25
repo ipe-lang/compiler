@@ -7725,7 +7725,12 @@ mod browser_module_name_tests {
     fn each_browser_crate_links_its_own_module_file() {
         let one = crate::crate_identity("todo", Path::new("/home/a/todo"));
         let two = crate::crate_identity("todo", Path::new("/home/b/todo"));
-        let dep = substitute_dep_manifest_anchors(CARGO_WASM_DEP_TOML, &[], "test");
+        let dep = substitute_dep_manifest_anchors(
+            CARGO_WASM_DEP_TOML,
+            &[],
+            &crate::RuntimeDepPlacement::Bundled,
+            "test",
+        );
         assert!(dep.is_ok(), "{dep:?}");
         let dep = dep.unwrap_or_default();
         for template in [WASM_CARGO_TOML, dep.as_str()] {

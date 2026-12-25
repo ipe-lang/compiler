@@ -588,11 +588,11 @@ impl CargoBuild<'_> {
             }
             LockPolicy::Committed(source) => committed_lock_agrees(source)?,
         };
+        let program = PathBuf::from(cmd.get_program());
         let cmd = locked.replay(cmd);
         let stderr = std::io::stderr();
         let mode = Mode::for_stream(&stderr);
         let live = Mutex::new(Live::new(stderr, mode, self.output.verbosity(), self.what));
-        let program = PathBuf::from(cmd.get_program());
         let drained = run_to_exit(cmd, ARTIFACT_STREAM_CAP, wall, &live)
             .map_err(|source| CliError::io(crate::PathRole::Tool, &program, source))?;
         let verdict = self.verdict(drained);

@@ -22,7 +22,7 @@ use crate::env::{
 
 /// The namespace a qualified name is looked up in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Namespace {
+pub enum Namespace {
     /// Functions, values and constructors.
     Value,
     /// Types and type aliases.
@@ -169,7 +169,7 @@ fn kernel_exports(
 ///
 /// `None` when no stdlib module exports the name, when several do, or when the
 /// only one is already imported.
-pub(crate) fn sole_unimported_exporter(
+pub fn sole_unimported_exporter(
     name: &str,
     namespace: Namespace,
     env: &Env,

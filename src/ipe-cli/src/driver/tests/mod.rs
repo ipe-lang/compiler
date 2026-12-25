@@ -190,7 +190,7 @@ fn io_not_found_hint_is_the_roles_own() {
 /// Only a missing entry asks the user for a source file.
 #[test]
 fn only_the_entry_role_prints_the_source_file_hint() {
-    for &role in crate::PathRole::ALL {
+    for role in crate::PathRole::ALL {
         let screen = io_not_found_screen(role);
         assert_eq!(
             screen.contains("pass a source file"),
@@ -203,7 +203,7 @@ fn only_the_entry_role_prints_the_source_file_hint() {
 /// The role picks the human remedy only; the machine kind stays `io`.
 #[test]
 fn io_machine_kind_is_role_independent() {
-    for &role in crate::PathRole::ALL {
+    for role in crate::PathRole::ALL {
         let err = CliError::io(role, Path::new("/x"), std::io::ErrorKind::NotFound.into());
         assert_eq!(err.machine_kind(), "io", "{role:?}");
     }
@@ -212,7 +212,7 @@ fn io_machine_kind_is_role_independent() {
 /// Only a source path that is not a regular file is told to be a `.ipe` file.
 #[test]
 fn only_a_source_role_names_the_ipe_remedy_for_an_irregular_file() {
-    for &role in crate::PathRole::ALL {
+    for role in crate::PathRole::ALL {
         let screen = CliError::SourceRefused {
             role,
             path: PathBuf::from("/p/pipe"),

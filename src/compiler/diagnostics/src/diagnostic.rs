@@ -2366,10 +2366,7 @@ pub enum LowerError {
     /// The IR carries no source spans, so the refusal names its definition:
     /// `site.home` routes it to the defining module's file and the definition
     /// frames it.
-    InDefinition {
-        site: EmitSite,
-        refusal: Box<LowerError>,
-    },
+    InDefinition { site: EmitSite, refusal: Box<Self> },
     /// A `Json.Decode`, `Config` or `Db.Decode` `succeed` is given a constructor
     /// of more parameters than a decoder pipeline takes. The span is the
     /// `succeed` call. [IPE-L0121]
