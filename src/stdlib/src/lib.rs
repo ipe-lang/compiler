@@ -638,6 +638,14 @@ const CSS: &str = include_str!("../Ipe/Css.ipe");
 /// Disjoint from `STDLIB_MODULE_QUALIFIERS` (no `"Test"` entry exists there).
 const IPE_TEST: &str = include_str!("../Ipe/Test.ipe");
 
+/// `Ipe.Test.Fuzz` — fuzzers and the property runner behind `Test.fuzz`.
+///
+/// Compiled pure-Ipê source over `Kernel.kernel "Random_seededIntRaw"` and the
+/// two private property kernels `"Test_nameSeed"` / `"Test_catchTrip"`
+/// (`ipe_runtime::test_name_seed` / `test_catch_trip`). Disjoint from
+/// `STDLIB_MODULE_QUALIFIERS` (no `"Test"` entry exists there).
+const IPE_TEST_FUZZ: &str = include_str!("../Ipe/Test/Fuzz.ipe");
+
 /// `Ipe.Web.Head` — typed `<head>` helpers for Ipe.Web per-page injection.
 ///
 /// Helpers delegate to the `Html` kernel qualifier and the compiled-source
@@ -2027,6 +2035,13 @@ pub const STDLIB: &[StdlibModule] = &[
         dotted: "Ipe.Test",
         role: Role::Compiled {
             source: IPE_TEST,
+            tier: StdTier::Public,
+        },
+    },
+    StdlibModule {
+        dotted: "Ipe.Test.Fuzz",
+        role: Role::Compiled {
+            source: IPE_TEST_FUZZ,
             tier: StdTier::Public,
         },
     },
