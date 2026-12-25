@@ -13,6 +13,8 @@ at the top and follow the links; each page assumes only the ones before it.
    and how `Maybe` and `Result` make absence and failure explicit.
 4. [The Elm Architecture](the-elm-architecture.md) — how a program that reacts
    to input over time is structured.
+5. [A web form over a database table](web-crud.md) — a complete app that
+   creates, lists, edits and deletes records.
 
 ## Tooling
 

@@ -1,0 +1,347 @@
+module Main exposing (main)
+
+-- | contacts-crud — a web form that creates, lists, edits and deletes the rows
+-- of a typed `Ipe.Db.Store` table. The worked example of the web CRUD guide.
+
+import Ipe.Codec as Codec exposing (Codec)
+import Ipe.Db as Db exposing (Db)
+import Ipe.Db.Store as Store exposing (Store)
+import Ipe.Error as Error exposing (Error)
+import Ipe.List as List
+import Ipe.Log as Log
+import Ipe.Maybe as Maybe
+import Ipe.Result as Result exposing (Result(..))
+import Ipe.Server.Http as Server
+import Ipe.String as String
+import Ipe.Task as Task exposing (Task)
+import Ipe.Tea.Web as Web
+import Ipe.Tea.Web.Cmd as Cmd
+import Ipe.Tea.Web.Sub as Sub
+import Ipe.Ui as Ui
+import Ipe.Ui.Input as Input
+
+
+-- One row of the table. The field names are the column names.
+type alias Contact =
+    { id : Int
+    , name : String
+    , email : String
+    }
+
+
+blankContact : Contact
+blankContact =
+    { id = 0, name = "", email = "" }
+
+
+contactCodec : Codec Contact
+contactCodec =
+    Codec.auto blankContact
+
+
+-- The table. `serial` lets the database number new rows; `public` lets everyone
+-- who can reach the app read and write them.
+contacts : Result Error (Store Contact)
+contacts =
+    case Store.fromCodec "contacts" contactCodec of
+        Err error ->
+            Err error
+
+        Ok draft ->
+            draft
+                |> Store.primaryKey .id
+                |> Store.serial .id
+                |> Store.public
+                |> Ok
+
+
+-- ── Database operations ────────────────────────────────────────────
+
+-- Each operation builds the table value, then connects. `Db.connect` reuses one
+-- connection pool, so calling it per operation is cheap.
+listContacts : Task Error (List Contact)
+listContacts =
+    do
+        store <- Task.fromResult contacts
+        db <- Db.connect ()
+        Store.query store
+            |> Store.orderAsc "name"
+            |> Store.toList db
+
+
+-- A new contact is inserted; an edited one is updated by its `id`.
+saveContact : Maybe Int -> Contact -> Task Error Int
+saveContact editing contact =
+    do
+        store <- Task.fromResult contacts
+        db <- Db.connect ()
+        case editing of
+            Nothing ->
+                Store.insert db store contact
+
+            Just _ ->
+                Store.update db store contact
+
+
+deleteContact : Int -> Task Error Int
+deleteContact contactId =
+    do
+        store <- Task.fromResult contacts
+        db <- Db.connect ()
+        Store.delete db store (SqlInt contactId)
+
+
+-- ── Model ──────────────────────────────────────────────────────────
+
+-- What the browser submits: one field per named input.
+type alias ContactForm =
+    { name : String
+    , email : String
+    }
+
+
+emptyForm : ContactForm
+emptyForm =
+    { name = "", email = "" }
+
+
+type alias Model =
+    { rows : List Contact
+    , form : ContactForm
+    , editing : Maybe Int
+    , problem : String
+    }
+
+
+type Msg
+    = Loaded (Result Error (List Contact))
+    | NameChanged String
+    | EmailChanged String
+    | Submitted ContactForm
+    | Saved (Result Error Int)
+    | Edit Contact
+    | Cancel
+    | Delete Int
+    | Deleted Int (Result Error Int)
+    | Ignored
+
+
+-- The one place form text becomes a `Contact`. The browser's own checks can be
+-- bypassed, so the server checks again here.
+parseContact : Int -> ContactForm -> Result String Contact
+parseContact contactId form =
+    let
+        name =
+            String.trim form.name
+
+        email =
+            String.trim form.email
+    in
+    if String.isEmpty name then
+        Err "Enter a name."
+
+    else if not (String.contains "@" email) then
+        Err "Enter an email address."
+
+    else
+        Ok { id = contactId, name = name, email = email }
+
+
+-- ── Update ─────────────────────────────────────────────────────────
+
+
+reload : Cmd.Cmd Msg
+reload =
+    Cmd.perform listContacts Loaded
+
+
+init : WebReq -> ( Model, Cmd.Cmd Msg )
+init _req =
+    ( { rows = [], form = emptyForm, editing = Nothing, problem = "" }
+    , reload
+    )
+
+
+-- The page shows a fixed sentence; the error itself goes to the server log.
+failed : String -> Error -> Model -> ( Model, Cmd.Cmd Msg )
+failed problem error model =
+    ( { model | problem = problem }
+    , Cmd.perform (Log.error (Error.toString error)) (\_ -> Ignored)
+    )
+
+
+update : Msg -> Model -> ( Model, Cmd.Cmd Msg )
+update msg model =
+    case msg of
+        Loaded (Ok rows) ->
+            ( { model | rows = rows }, Cmd.none )
+
+        Loaded (Err error) ->
+            failed "The list could not be loaded." error model
+
+        NameChanged name ->
+            let
+                form =
+                    model.form
+            in
+            ( { model | form = { form | name = name } }, Cmd.none )
+
+        EmailChanged email ->
+            let
+                form =
+                    model.form
+            in
+            ( { model | form = { form | email = email } }, Cmd.none )
+
+        Submitted form ->
+            case parseContact (Maybe.withDefault 0 model.editing) form of
+                Err problem ->
+                    ( { model | form = form, problem = problem }, Cmd.none )
+
+                Ok contact ->
+                    ( { model | form = form, problem = "" }
+                    , Cmd.perform (saveContact model.editing contact) Saved
+                    )
+
+        Saved (Ok 0) ->
+            ( { model | editing = Nothing, problem = "That contact no longer exists." }
+            , reload
+            )
+
+        Saved (Ok _) ->
+            ( { model | form = emptyForm, editing = Nothing, problem = "" }, reload )
+
+        Saved (Err error) ->
+            failed "The contact was not saved." error model
+
+        Edit contact ->
+            ( { model
+                | form = { name = contact.name, email = contact.email }
+                , editing = Just contact.id
+                , problem = ""
+              }
+            , Cmd.none
+            )
+
+        Cancel ->
+            ( { model | form = emptyForm, editing = Nothing, problem = "" }, Cmd.none )
+
+        Delete contactId ->
+            ( model, Cmd.perform (deleteContact contactId) (Deleted contactId) )
+
+        Deleted contactId (Ok _) ->
+            if model.editing == Just contactId then
+                ( { model | form = emptyForm, editing = Nothing, problem = "" }, reload )
+
+            else
+                ( { model | problem = "" }, reload )
+
+        Deleted _ (Err error) ->
+            failed "The contact was not deleted." error model
+
+        Ignored ->
+            ( model, Cmd.none )
+
+
+subscriptions : Model -> Sub.Sub Msg
+subscriptions _model =
+    Sub.none
+
+
+-- ── View ───────────────────────────────────────────────────────────
+
+
+formView : Model -> Element Msg
+formView model =
+    Ui.form
+        [ Ui.onSubmit Submitted ]
+        [ Ui.column
+            [ Ui.spacing 8 ]
+            [ Input.text
+                [ Ui.name "name" ]
+                { label = Input.labelAbove [] (Ui.text "Name")
+                , text = model.form.name
+                , onChange = NameChanged
+                , placeholder = Nothing
+                }
+            , Input.email
+                [ Ui.name "email" ]
+                { label = Input.labelAbove [] (Ui.text "Email")
+                , text = model.form.email
+                , onChange = EmailChanged
+                , placeholder = Nothing
+                }
+            , Ui.input
+                [ Ui.htmlAttribute "type" "submit"
+                , Ui.htmlAttribute "value"
+                    (if model.editing == Nothing then
+                        "Add"
+
+                     else
+                        "Save"
+                    )
+                ]
+            ]
+        ]
+
+
+-- Kept outside the form: a button inside a form also submits it.
+cancelView : Maybe Int -> Element Msg
+cancelView editing =
+    if editing == Nothing then
+        Ui.none
+
+    else
+        Ui.button [] { onPress = Just Cancel, label = Ui.text "Cancel" }
+
+
+contactRow : Contact -> Element Msg
+contactRow contact =
+    Ui.row
+        [ Ui.spacing 12 ]
+        [ Ui.text contact.name
+        , Ui.text contact.email
+        , Ui.button
+            [ Ui.ariaLabel ("Edit " ++ contact.name) ]
+            { onPress = Just (Edit contact), label = Ui.text "Edit" }
+        , Ui.button
+            [ Ui.ariaLabel ("Delete " ++ contact.name) ]
+            { onPress = Just (Delete contact.id), label = Ui.text "Delete" }
+        ]
+
+
+view : Model -> Element Msg
+view model =
+    Ui.column
+        [ Ui.spacing 16, Ui.padding 24 ]
+        [ Ui.el [ Ui.describe (Ui.descHeading 1) ] (Ui.text "Contacts")
+        , Ui.el [ Ui.ariaLive Ui.LivePolite ] (Ui.text model.problem)
+        , formView model
+        , cancelView model.editing
+        , Ui.column [ Ui.spacing 8 ] (List.map contactRow model.rows)
+        ]
+
+
+-- ── Program ────────────────────────────────────────────────────────
+
+
+app : Web.WebApp
+app =
+    Web.embed
+        { init = init
+        , update = update
+        , view = view
+        , subscriptions = subscriptions
+        , routes = []
+        , notFound = Ignored
+        }
+
+
+-- The table is created once, before the first request is accepted.
+main : Task Error ()
+main =
+    do
+        store <- Task.fromResult contacts
+        db <- Db.connect ()
+        _ <- Store.create db store
+        Server.listen 8000 [ Server.mountApp "/" app ]
