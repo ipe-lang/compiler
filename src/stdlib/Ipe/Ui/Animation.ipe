@@ -29,7 +29,6 @@ module Ipe.Ui.Animation exposing
     , forwards
     , backwards
     , both
-    , Easing
     , linear
     , easeIn
     , easeOut
@@ -46,8 +45,8 @@ module Ipe.Ui.Animation exposing
 -- Ipe.Ui.Animation — typed CSS keyframe animation iteration / fill-
 -- mode / easing constants (issue #378).
 --
--- Re-exports `Easing` from `Ipe.Ui.Transition` so user code only
--- needs ONE import for the typical transition + animation pair.
+-- The easing curves are values of `Ipe.Ui.Transition.Easing`; a signature that
+-- names the type imports it from `Ipe.Ui.Transition`.
 --
 -- `Iterations` controls the `animation-iteration-count` CSS
 -- property. `FillMode` controls `animation-fill-mode` — what state
@@ -169,7 +168,7 @@ fillModeToCss fm =
             "both"
 
 
--- ─── Easing re-exports ───────────────────────────────────────────
+-- ─── Easing curves ───────────────────────────────────────────────
 
 
 linear : Easing

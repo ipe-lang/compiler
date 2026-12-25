@@ -283,7 +283,6 @@ Ipe.Db.Sql.or
 Ipe.Db.Sql.param
 Ipe.Db.Sql.startsWith
 Ipe.Db.Sql.string
-Ipe.Db.Store.ColType
 Ipe.Db.Store.Row
 Ipe.Db.Store.defaultIntNamed
 Ipe.Db.Store.defaultNowNamed
@@ -745,7 +744,6 @@ Ipe.Test.runWithPrefix
 Ipe.Test.suite
 Ipe.Test.summarise
 Ipe.Test.test
-Ipe.Ui.Animation.Easing
 Ipe.Ui.Animation.FillMode
 Ipe.Ui.Animation.Iterations
 Ipe.Ui.Animation.Spec

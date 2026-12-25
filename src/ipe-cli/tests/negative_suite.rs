@@ -1073,6 +1073,15 @@ fn alias_row_arg_label_clash() {
     assert_rejected("alias_row_arg_label_clash", &src, "IPE-N0053");
 }
 
+/// A `module` line exposing a name the module does not declare.
+#[test]
+fn exposing_an_undeclared_name() {
+    let src = "module Main exposing (main, greting)\n\n\
+               greeting : Int\ngreeting =\n    1\n\n\
+               main : ()\nmain =\n    ()\n";
+    assert_rejected("exposing_an_undeclared_name", src, "IPE-N0062");
+}
+
 /// A record type naming the same label twice.
 #[test]
 fn record_type_duplicate_label() {

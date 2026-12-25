@@ -26,15 +26,15 @@ use crate::code::{
     IPE_N0025, IPE_N0026, IPE_N0027, IPE_N0028, IPE_N0029, IPE_N0030, IPE_N0031, IPE_N0032,
     IPE_N0033, IPE_N0034, IPE_N0035, IPE_N0036, IPE_N0038, IPE_N0039, IPE_N0040, IPE_N0041,
     IPE_N0042, IPE_N0043, IPE_N0044, IPE_N0045, IPE_N0046, IPE_N0047, IPE_N0048, IPE_N0049,
-    IPE_N0050, IPE_N0051, IPE_N0052, IPE_N0053, IPE_P0001, IPE_P0002, IPE_P0003, IPE_P0010,
-    IPE_P0011, IPE_P0012, IPE_P0013, IPE_P0014, IPE_P0015, IPE_P0016, IPE_P0017, IPE_P0018,
-    IPE_P0020, IPE_P0021, IPE_P0030, IPE_P0031, IPE_P0040, IPE_P0041, IPE_P0050, IPE_P0060,
-    IPE_P0061, IPE_P0062, IPE_P0063, IPE_P0064, IPE_P0065, IPE_P0066, IPE_P0067, IPE_P0068,
-    IPE_P0069, IPE_P0070, IPE_P0071, IPE_P0072, IPE_P0073, IPE_P0074, IPE_P0075, IPE_P0076,
-    IPE_P0077, IPE_P0078, IPE_S0001, IPE_S0002, IPE_S0003, IPE_S0004, IPE_T0001, IPE_T0002,
-    IPE_T0003, IPE_T0004, IPE_T0010, IPE_T0011, IPE_T0012, IPE_T0013, IPE_T0014, IPE_T0015,
-    IPE_T0016, IPE_T0017, IPE_T0018, IPE_T0019, IPE_T0020, IPE_T0021, IPE_T0022, IPE_T0023,
-    IPE_T0024, Severity,
+    IPE_N0050, IPE_N0051, IPE_N0052, IPE_N0053, IPE_N0062, IPE_P0001, IPE_P0002, IPE_P0003,
+    IPE_P0010, IPE_P0011, IPE_P0012, IPE_P0013, IPE_P0014, IPE_P0015, IPE_P0016, IPE_P0017,
+    IPE_P0018, IPE_P0020, IPE_P0021, IPE_P0030, IPE_P0031, IPE_P0040, IPE_P0041, IPE_P0050,
+    IPE_P0060, IPE_P0061, IPE_P0062, IPE_P0063, IPE_P0064, IPE_P0065, IPE_P0066, IPE_P0067,
+    IPE_P0068, IPE_P0069, IPE_P0070, IPE_P0071, IPE_P0072, IPE_P0073, IPE_P0074, IPE_P0075,
+    IPE_P0076, IPE_P0077, IPE_P0078, IPE_S0001, IPE_S0002, IPE_S0003, IPE_S0004, IPE_T0001,
+    IPE_T0002, IPE_T0003, IPE_T0004, IPE_T0010, IPE_T0011, IPE_T0012, IPE_T0013, IPE_T0014,
+    IPE_T0015, IPE_T0016, IPE_T0017, IPE_T0018, IPE_T0019, IPE_T0020, IPE_T0021, IPE_T0022,
+    IPE_T0023, IPE_T0024, Severity,
 };
 use crate::span::Span;
 use crate::suggest::{Confidence, Hit};
@@ -620,6 +620,21 @@ pub enum CtorWithheld {
     Opaque,
 }
 
+/// Why a `module` line's `exposing` item exports nothing.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ExposedFault {
+    /// No declaration spells the name; `suggestions` ranks the declared ones.
+    Absent { suggestions: Candidates },
+    /// The name is a constructor of `type_name`, which exports it.
+    Constructor { type_name: Box<str> },
+    /// The name is imported from `from`, and a module exports only what it
+    /// declares.
+    Imported { from: Box<str> },
+    /// The item's `(…)` clause asks for constructors the declaration does not
+    /// have.
+    Constructors(CtorWithheld),
+}
+
 /// The extension of every module file.
 pub const MODULE_EXT: &str = ".ipe";
 
@@ -767,6 +782,12 @@ pub enum NameError {
         module: Box<str>,
         type_name: Box<str>,
         why: Box<CtorWithheld>,
+    },
+    /// A `module` line's `exposing` item `name` names nothing the module can
+    /// export; `fault` says why. [IPE-N0062]
+    ExposedUnknown {
+        name: Box<str>,
+        fault: Box<ExposedFault>,
     },
     /// The `module` declaration at the top of a `.ipe` file does not match the
     /// path I derived from the file's location under `source_root`. [IPE-N0023]
@@ -3668,6 +3689,7 @@ const fn name_code(msg: &NameError) -> Code {
         NameError::ModuleNotFound { .. } => IPE_N0020,
         NameError::ImportCycle { .. } => IPE_N0021,
         NameError::NameNotExposed { .. } | NameError::CtorNotExposed { .. } => IPE_N0022,
+        NameError::ExposedUnknown { .. } => IPE_N0062,
         NameError::ModulePathMismatch { .. } => IPE_N0023,
         NameError::AmbiguousImport { .. } => IPE_N0024,
         NameError::ReservedNamespace { .. } => IPE_N0025,
@@ -3921,6 +3943,7 @@ fn name_help(msg: &NameError) -> Vec<HelpLine> {
             type_name,
             why,
         } => ctor_not_exposed_help(module, type_name, why),
+        NameError::ExposedUnknown { name, fault } => exposed_unknown_help(name, fault),
         NameError::DuplicateValue { first, .. }
         | NameError::DuplicateConstructor { first, .. }
         | NameError::DuplicateType { first, .. }
@@ -5041,6 +5064,40 @@ fn ctor_not_exposed_help(module: &str, type_name: &str, why: &CtorWithheld) -> V
         CtorWithheld::Alias | CtorWithheld::Opaque => {
             note(format!("Write `{type_name}` without `(…)`."))
         }
+    }
+}
+
+/// The remedy for a `module` line's `exposing` item that exports nothing.
+fn exposed_unknown_help(name: &str, fault: &ExposedFault) -> Vec<HelpLine> {
+    let note = |text: String| vec![HelpLine::Note(text.into_boxed_str())];
+    match fault {
+        ExposedFault::Absent { suggestions } => {
+            if suggestions.names().next().is_none() {
+                note(format!(
+                    "Declare `{name}` in this module, or remove it from `exposing`."
+                ))
+            } else {
+                did_you_mean(suggestions)
+            }
+        }
+        ExposedFault::Constructor { type_name } => note(format!(
+            "Export the type with `{type_name}(..)` or `{type_name}({name})`."
+        )),
+        ExposedFault::Imported { from } => note(format!(
+            "Remove `{name}` from `exposing`, and `import {from}` where you need it."
+        )),
+        ExposedFault::Constructors(CtorWithheld::Unknown { suggestions, .. }) => {
+            if suggestions.names().next().is_none() {
+                note(format!(
+                    "`{name}(..)` exports every constructor `{name}` declares."
+                ))
+            } else {
+                did_you_mean(suggestions)
+            }
+        }
+        ExposedFault::Constructors(
+            CtorWithheld::Abstract | CtorWithheld::Alias | CtorWithheld::Opaque,
+        ) => note(format!("Write `{name}` without `(…)`.")),
     }
 }
 

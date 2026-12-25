@@ -9,8 +9,9 @@ use ipe_diagnostics::suggest::{Cap, Hit, Policy, Query, Shape, Spelling, Thresho
 use ipe_diagnostics::{
     AliasExpansionKind, AliasRowFault, Candidates, CmdSubShapeMismatch, CodecAutoRejection,
     CtorWithheld, CustomElementRefusal, CustomElementShape, DResult, Diagnostic, EditTarget,
-    ImportedAs, Located, LookedIn, ModuleFile, ModulePlacementReason, ModulePlacementRejection,
-    ModuleSpace, NameError, ParseError, SealRejection, SortedNames, Span, StdlibReach, TypeError,
+    ExposedFault, ImportedAs, Located, LookedIn, ModuleFile, ModulePlacementReason,
+    ModulePlacementRejection, ModuleSpace, NameError, ParseError, SealRejection, SortedNames, Span,
+    StdlibReach, TypeError,
 };
 use ipe_intern::{Interner, STDLIB_ROOT, Symbol, SynthStem};
 use ipe_kernels::{
@@ -29,7 +30,7 @@ use crate::env::{
 use crate::name_index::{BinderSite, DeclHome, NameIndex, NameSink, Target};
 use crate::scope::{
     AliasBody, BoundBuiltin, Clash, ExprTarget, Identity, ModuleScope, Origin, QualifiedType,
-    Resolved, Tier, TypeTarget as ScopeType, ValueIdentity,
+    Resolved, Scope, Tier, TypeTarget as ScopeType, ValueIdentity,
 };
 use ctor_clause::{
     CtorFilter, CtorOffer, JudgedCtors, Withheld, exposed_ctor_filter, judge_ctor_clause,
@@ -1013,7 +1014,7 @@ fn canonicalise_module_refusing(
     )?;
 
     // Build the export surface from the module's own `exposing (…)` clause.
-    let exports = build_module_exports(
+    let (exports, export_refusals) = build_module_exports(
         &home,
         m,
         &env,
@@ -1021,7 +1022,10 @@ fn canonicalise_module_refusing(
         &kernel_aliases,
         &own_aliases,
         interner,
-    );
+    )?;
+    for refused in export_refusals {
+        refusals.check(&mut module_errors, Err(refused))?;
+    }
 
     // IPE-N0033 (ADR 0005): a Program importing any `Ipe.Tea.*` shape is a
     // contradiction. Skip stdlib origins — the embedded `Ipe.Web.Head` /
@@ -2781,7 +2785,23 @@ fn judge_import_ctors(
         Ok(judged) => return Ok(judged),
         Err(withheld) => withheld,
     };
-    let why = match withheld {
+    let why = ctor_withheld(withheld, interner)?;
+    Err(Diagnostic::Name {
+        span,
+        msg: NameError::CtorNotExposed {
+            module: path_to_dot_string(interner, module),
+            type_name: name_str(interner, type_name)?,
+            why: Box::new(why),
+        },
+    })
+}
+
+/// The diagnostic form of a refused constructor clause.
+///
+/// # Errors
+/// [`Diagnostic::CompilerBug`] for an unresolvable symbol.
+fn ctor_withheld(withheld: Withheld<'_>, interner: &Interner) -> DResult<CtorWithheld> {
+    Ok(match withheld {
         Withheld::Abstract => CtorWithheld::Abstract,
         Withheld::Alias => CtorWithheld::Alias,
         Withheld::Opaque => CtorWithheld::Opaque,
@@ -2793,14 +2813,6 @@ fn judge_import_ctors(
                 offered.iter().copied(),
                 interner,
             )),
-        },
-    };
-    Err(Diagnostic::Name {
-        span,
-        msg: NameError::CtorNotExposed {
-            module: path_to_dot_string(interner, module),
-            type_name: name_str(interner, type_name)?,
-            why: Box::new(why),
         },
     })
 }
@@ -5245,11 +5257,14 @@ fn export_declared_builtins(
 }
 
 /// Build a [`crate::ModuleExports`] from the module's own declarations filtered
-/// by its `exposing (…)` clause.
+/// by its `exposing (…)` clause, with one refusal per item that exports nothing.
 ///
-/// Only names declared in THIS module are considered as exportable; re-exporting
-/// an imported name is not yet supported (and would require a separate pass after
-/// imports are resolved, which the current design defers to a later milestone).
+/// A module exports only what it declares (plus the reserved builtin types it
+/// fronts). Every listed item either lands in the exports or is refused at its
+/// own span; none is skipped.
+///
+/// # Errors
+/// [`Diagnostic::CompilerBug`] for an unresolvable symbol.
 fn build_module_exports(
     home: &[Symbol],
     m: &src::Module,
@@ -5257,8 +5272,9 @@ fn build_module_exports(
     synth_ctor_names: &BTreeSet<Symbol>,
     kernel_aliases: &BTreeMap<Symbol, KernelAlias>,
     own_aliases: &BTreeMap<Symbol, crate::ExportedAlias>,
-    interner: &Interner,
-) -> crate::ModuleExports {
+    interner: &mut Interner,
+) -> DResult<(crate::ModuleExports, Vec<Diagnostic>)> {
+    let mut refused = Vec::new();
     let mut exports = crate::ModuleExports {
         path: home.to_owned(),
         ..crate::ModuleExports::default()
@@ -5271,16 +5287,14 @@ fn build_module_exports(
         .iter()
         .map(|u| (u.value.name.value, u.value.vars.len()))
         .collect();
-    let own_union = |params: usize| crate::ExportedType::Union {
-        home: home.to_owned(),
-        params,
-    };
 
     match &m.exposing.value {
         src::Exposing::All => {
             exports.values = own_values;
             for (&type_name, &params) in &own_types {
-                exports.types.insert(type_name, own_union(params));
+                exports
+                    .types
+                    .insert(type_name, own_union_export(home, params));
                 for ctor_home in local_ctors(env) {
                     if ctor_home.type_name == type_name {
                         exports.ctors.insert(ctor_home.name, ctor_home.clone());
@@ -5302,51 +5316,17 @@ fn build_module_exports(
             }
         }
         src::Exposing::List(items) => {
+            let fold = ExportFold {
+                home,
+                m,
+                env,
+                synth_ctor_names,
+                own_aliases,
+                own_values,
+            };
             for item in items {
-                match &item.value {
-                    src::Exposed::Value(name) => {
-                        if own_values.contains(name) {
-                            exports.values.insert(*name);
-                        }
-                    }
-                    src::Exposed::Type(type_name, privacy) => {
-                        if let Some(&params) = own_types.get(type_name) {
-                            exports.types.insert(*type_name, own_union(params));
-                            let filter = exposed_ctor_filter(privacy);
-                            if !matches!(filter, CtorFilter::None) {
-                                for ctor_home in local_ctors(env) {
-                                    if ctor_home.type_name == *type_name
-                                        && filter.admits(ctor_home.name)
-                                    {
-                                        exports.ctors.insert(ctor_home.name, ctor_home.clone());
-                                    }
-                                }
-                            }
-                        } else if let Some((resolved, row)) = interner
-                            .resolve(*type_name)
-                            .and_then(|n| BuiltinType::of_bare_name(n).map(|row| (n, row)))
-                        {
-                            // A compiled-source stdlib module re-exports a reserved
-                            // builtin TYPE it does not (and, for `Attribute` et al.,
-                            // may not) declare as a source ADT — e.g. `Ipe.Path
-                            // exposing (Path)`, `Ipe.Html.Attributes exposing
-                            // (Attribute)`. Record it so an importer's `exposing
-                            // (T)` resolves instead of failing `NameNotExposed`; no
-                            // constructors (a builtin carrier has none at source).
-                            exports.types.insert(
-                                *type_name,
-                                builtin_export(env, *type_name, resolved, row, home, interner),
-                            );
-                        } else if let Some(resolved) = own_aliases.get(type_name) {
-                            exports.aliases.insert(*type_name, resolved.clone());
-                            // Exposing a record alias also exposes its
-                            // value-level auto-constructor, when one was
-                            // synthesized (function-field aliases are gated out).
-                            if synth_ctor_names.contains(type_name) {
-                                exports.values.insert(*type_name);
-                            }
-                        }
-                    }
+                if let Some(error) = fold.export_item(item, &mut exports, interner)? {
+                    refused.push(error);
                 }
             }
         }
@@ -5379,7 +5359,230 @@ fn build_module_exports(
         }
     }
 
-    exports
+    Ok((exports, refused))
+}
+
+/// The exported form of a union `home` declares with `params` type parameters.
+fn own_union_export(home: &[Symbol], params: usize) -> crate::ExportedType {
+    crate::ExportedType::Union {
+        home: home.to_owned(),
+        params,
+    }
+}
+
+/// The declarations an explicit `exposing (…)` list is judged against.
+struct ExportFold<'a> {
+    home: &'a [Symbol],
+    m: &'a src::Module,
+    env: &'a Env,
+    synth_ctor_names: &'a BTreeSet<Symbol>,
+    own_aliases: &'a BTreeMap<Symbol, crate::ExportedAlias>,
+    own_values: BTreeSet<Symbol>,
+}
+
+impl ExportFold<'_> {
+    /// Add `item`'s binding to `exports`, or return the refusal of an item that
+    /// names nothing this module can export (IPE-N0062).
+    ///
+    /// A `foreign` declaration is consumed by the FFI lift before canon; listing
+    /// its name exports nothing here and is accepted.
+    ///
+    /// # Errors
+    /// [`Diagnostic::CompilerBug`] for an unresolvable symbol.
+    fn export_item(
+        &self,
+        item: &Located<src::Exposed>,
+        exports: &mut crate::ModuleExports,
+        interner: &mut Interner,
+    ) -> DResult<Option<Diagnostic>> {
+        let (name, fault) = match &item.value {
+            src::Exposed::Value(name) => {
+                if self.own_values.contains(name) {
+                    exports.values.insert(*name);
+                    return Ok(None);
+                }
+                if self.is_foreign(*name) {
+                    return Ok(None);
+                }
+                (*name, self.value_fault(*name, interner)?)
+            }
+            src::Exposed::Type(type_name, privacy) => {
+                match self.export_type(*type_name, privacy, exports, interner)? {
+                    None => return Ok(None),
+                    Some(fault) => (*type_name, fault),
+                }
+            }
+        };
+        Ok(Some(Diagnostic::Name {
+            span: item.span,
+            msg: NameError::ExposedUnknown {
+                name: name_str(interner, name)?,
+                fault: Box::new(fault),
+            },
+        }))
+    }
+
+    /// The [`Self::export_item`] arm for an upper-case item: `None` once its
+    /// binding is in `exports`, else why it has none.
+    fn export_type(
+        &self,
+        type_name: Symbol,
+        privacy: &src::Privacy,
+        exports: &mut crate::ModuleExports,
+        interner: &mut Interner,
+    ) -> DResult<Option<ExposedFault>> {
+        let union = self
+            .m
+            .unions
+            .iter()
+            .find(|u| u.value.name.value == type_name);
+        if let Some(union) = union {
+            let declared =
+                CtorOffer::Ctors(union.value.ctors.iter().map(|c| c.value.name).collect());
+            if let Some(fault) = export_clause_fault(privacy, &declared, interner)? {
+                return Ok(Some(fault));
+            }
+            exports.types.insert(
+                type_name,
+                own_union_export(self.home, union.value.vars.len()),
+            );
+            let filter = exposed_ctor_filter(privacy);
+            if !matches!(filter, CtorFilter::None) {
+                for ctor_home in local_ctors(self.env) {
+                    if ctor_home.type_name == type_name && filter.admits(ctor_home.name) {
+                        exports.ctors.insert(ctor_home.name, ctor_home.clone());
+                    }
+                }
+            }
+            return Ok(None);
+        }
+        // A compiled-source stdlib module fronts a reserved builtin TYPE it does
+        // not (and, for `Attribute` et al., may not) declare as a source ADT —
+        // e.g. `Ipe.Path exposing (Path)`. Recording it lets an importer's
+        // `exposing (T)` resolve.
+        let builtin = interner
+            .resolve(type_name)
+            .and_then(|n| BuiltinType::of_bare_name(n).map(|row| (n, row)))
+            .map(|(resolved, row)| {
+                let export =
+                    builtin_export(self.env, type_name, resolved, row, self.home, interner);
+                (row, export)
+            });
+        if let Some((row, export)) = builtin {
+            let offer = builtin_ctor_offer(row, interner)?;
+            if let Some(fault) = export_clause_fault(privacy, &offer, interner)? {
+                return Ok(Some(fault));
+            }
+            exports.types.insert(type_name, export);
+            return Ok(None);
+        }
+        if self
+            .m
+            .aliases
+            .iter()
+            .any(|a| a.value.name.value == type_name)
+        {
+            if let Some(fault) = export_clause_fault(privacy, &CtorOffer::Alias, interner)? {
+                return Ok(Some(fault));
+            }
+            // An alias that failed to resolve is already refused at its
+            // declaration.
+            if let Some(resolved) = self.own_aliases.get(&type_name) {
+                exports.aliases.insert(type_name, resolved.clone());
+                // Exposing a record alias also exposes its value-level
+                // auto-constructor, when one was synthesized (function-field
+                // aliases are gated out).
+                if self.synth_ctor_names.contains(&type_name) {
+                    exports.values.insert(type_name);
+                }
+            }
+            return Ok(None);
+        }
+        if self.is_foreign(type_name) {
+            return Ok(None);
+        }
+        Ok(Some(self.type_fault(type_name, interner)?))
+    }
+
+    /// Whether a `foreign` declaration spells `name`.
+    fn is_foreign(&self, name: Symbol) -> bool {
+        self.m.foreigns.iter().any(|f| f.value.name.value == name)
+    }
+
+    /// Why the lower-case item `name` exports nothing.
+    fn value_fault(&self, name: Symbol, interner: &Interner) -> DResult<ExposedFault> {
+        if let Some(from) = imported_from(&self.env.module_scope.expr, name, interner) {
+            return Ok(ExposedFault::Imported { from });
+        }
+        let declared = self.own_values.iter().copied();
+        Ok(ExposedFault::Absent {
+            suggestions: Candidates::hints(suggestions(name, Shape::Flat, declared, interner)),
+        })
+    }
+
+    /// Why the upper-case item `name` exports nothing.
+    fn type_fault(&self, name: Symbol, interner: &Interner) -> DResult<ExposedFault> {
+        let owner = self
+            .m
+            .unions
+            .iter()
+            .find(|u| u.value.ctors.iter().any(|c| c.value.name == name));
+        if let Some(owner) = owner {
+            return Ok(ExposedFault::Constructor {
+                type_name: name_str(interner, owner.value.name.value)?,
+            });
+        }
+        if let Some(from) = imported_from(&self.env.module_scope.ty, name, interner)
+            .or_else(|| imported_from(&self.env.module_scope.expr, name, interner))
+        {
+            return Ok(ExposedFault::Imported { from });
+        }
+        let declared = self
+            .m
+            .unions
+            .iter()
+            .map(|u| u.value.name.value)
+            .chain(self.m.aliases.iter().map(|a| a.value.name.value));
+        Ok(ExposedFault::Absent {
+            suggestions: Candidates::hints(suggestions(name, Shape::Flat, declared, interner)),
+        })
+    }
+}
+
+/// The module an import brought bare `name` from, if one did; the first by
+/// dotted name when several did.
+fn imported_from<T>(scope: &Scope<T>, name: Symbol, interner: &Interner) -> Option<Box<str>> {
+    let dotted = |importers: &BTreeSet<Vec<Symbol>>| {
+        importers
+            .iter()
+            .map(|path| path_to_dot_string(interner, path))
+            .min()
+    };
+    // An ambient binding is in every module without an import, so there is no
+    // module to name for it.
+    match scope.resolve(name) {
+        Resolved::Found(_, Tier::Local | Tier::Ambient) | Resolved::Missing => None,
+        Resolved::Found(origin, Tier::Explicit | Tier::Open) => dotted(&origin.importers),
+        Resolved::Ambiguous { importers } => dotted(&importers),
+    }
+}
+
+/// Why a `module` line's constructor clause asks `declared` for more than it
+/// has, if it does.
+///
+/// # Errors
+/// [`Diagnostic::CompilerBug`] for an unresolvable symbol.
+fn export_clause_fault(
+    privacy: &src::Privacy,
+    declared: &CtorOffer,
+    interner: &Interner,
+) -> DResult<Option<ExposedFault>> {
+    match judge_ctor_clause(privacy, declared) {
+        Ok(_) => Ok(None),
+        Err(withheld) => Ok(Some(ExposedFault::Constructors(ctor_withheld(
+            withheld, interner,
+        )?))),
+    }
 }
 
 /// Build a dot-joined module path string from interned symbols for use in

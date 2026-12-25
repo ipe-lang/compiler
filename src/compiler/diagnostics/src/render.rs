@@ -33,13 +33,13 @@ use crate::code::{Severity, issue_tracker_url, title};
 use crate::diagnostic::{
     AppShape, Applicability, ArgCount, BindingSite, CaseDefect, ClassRefusal, CodecAutoRejection,
     ConsentError, CtorWithheld, CustomElementRefusal, CustomElementShape, Diagnostic, Expected,
-    ExpectedSet, ExposingDefect, Feature, FfiError, GenericAppEntryReach, HazardRefusal,
-    HeaderDefect, HelpLine, HexDefect, Hint, IfDefect, ImportedAs, InterpolationDefect, LetDefect,
-    LookedIn, LowerError, ModuleSpace, MountPrefixFault, NameError, OpenerText, ParseError,
-    Refutation, RoutePatternDefect, SandboxError, SealRejection, SpanRole, StoreEqAccessorDefect,
-    StoreSelectProjectionDefect, Suggestion, TokenKind, TripleStringDefect, TyDoc, TypeDeclDefect,
-    TypeError, TypeSizeOrigin, WidgetFileRefusal, WidgetPathEscape, WidgetUnreadable,
-    WildcardDependence, intercept_context_phrase,
+    ExpectedSet, ExposedFault, ExposingDefect, Feature, FfiError, GenericAppEntryReach,
+    HazardRefusal, HeaderDefect, HelpLine, HexDefect, Hint, IfDefect, ImportedAs,
+    InterpolationDefect, LetDefect, LookedIn, LowerError, ModuleSpace, MountPrefixFault, NameError,
+    OpenerText, ParseError, Refutation, RoutePatternDefect, SandboxError, SealRejection, SpanRole,
+    StoreEqAccessorDefect, StoreSelectProjectionDefect, Suggestion, TokenKind, TripleStringDefect,
+    TyDoc, TypeDeclDefect, TypeError, TypeSizeOrigin, WidgetFileRefusal, WidgetPathEscape,
+    WidgetUnreadable, WildcardDependence, intercept_context_phrase,
 };
 use crate::span::Span;
 use crate::terminal::BIDI_ISOLATE_CLOSER;
@@ -882,6 +882,7 @@ fn name_prose(msg: &NameError) -> String {
                 "`{type_name}` is a built-in opaque type, so it has no constructors to import."
             ),
         },
+        NameError::ExposedUnknown { name, fault } => exposed_unknown_prose(name, fault),
         NameError::ModulePathMismatch { .. } => {
             "This module's declared name doesn't match its path on disk.".to_string()
         }
@@ -1042,6 +1043,52 @@ fn name_prose(msg: &NameError) -> String {
             ),
         },
         NameError::Unknown => "Something is off with a name in this code.".to_string(),
+    }
+}
+
+/// The prose for a `module` line's `exposing` item that exports nothing.
+fn exposed_unknown_prose(name: &str, fault: &ExposedFault) -> String {
+    match fault {
+        ExposedFault::Absent { .. } => {
+            format!("`{name}` is listed in `exposing`, but this module doesn't declare it.")
+        }
+        ExposedFault::Constructor { type_name } => format!(
+            "`{name}` is a constructor of `{type_name}`, not something to expose on its own."
+        ),
+        ExposedFault::Imported { from } => {
+            format!("`{name}` is imported from `{from}`; a module exports only what it declares.")
+        }
+        ExposedFault::Constructors(why) => match why {
+            CtorWithheld::Unknown { ctor, .. } => {
+                format!("`{name}` has no constructor `{ctor}`.")
+            }
+            CtorWithheld::Alias => {
+                format!("`{name}` is a type alias, so it has no constructors to expose.")
+            }
+            CtorWithheld::Abstract | CtorWithheld::Opaque => {
+                format!("`{name}` is an opaque type, so it has no constructors to expose.")
+            }
+        },
+    }
+}
+
+/// The caret label for a `module` line's `exposing` item that exports nothing.
+fn exposed_unknown_label(name: &str, fault: &ExposedFault) -> String {
+    match fault {
+        ExposedFault::Absent { .. } => format!("nothing here declares `{name}`"),
+        ExposedFault::Constructor { type_name } => {
+            format!("`{name}` is a constructor of `{type_name}`")
+        }
+        ExposedFault::Imported { from } => format!("`{name}` comes from `{from}`"),
+        ExposedFault::Constructors(why) => match why {
+            CtorWithheld::Unknown { ctor, .. } => {
+                format!("`{name}` declares no constructor `{ctor}`")
+            }
+            CtorWithheld::Alias => format!("`{name}` is a type alias"),
+            CtorWithheld::Abstract | CtorWithheld::Opaque => {
+                format!("`{name}` has no constructors")
+            }
+        },
     }
 }
 
@@ -2199,6 +2246,7 @@ fn name_label(msg: &NameError) -> Option<String> {
             CtorWithheld::Alias => format!("`{type_name}` is a type alias"),
             CtorWithheld::Opaque => format!("`{type_name}` is an opaque built-in type"),
         }),
+        NameError::ExposedUnknown { name, fault } => Some(exposed_unknown_label(name, fault)),
         NameError::ModulePathMismatch { declared, expected } => {
             Some(format!("declared as `{declared}`, expected `{expected}`"))
         }

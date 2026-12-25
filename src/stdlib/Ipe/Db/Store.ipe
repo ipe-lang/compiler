@@ -23,7 +23,6 @@ module Ipe.Db.Store exposing
     ( Draft(..)
     , Store(..)
     , Column(..)
-    , ColType(..)
     , ColumnSpec(..)
     , PrimaryKeyDecl(..)
     , IndexSpec(..)
