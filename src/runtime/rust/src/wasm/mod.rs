@@ -44,7 +44,8 @@ use crate::dom::{
         chain_from_ancestry, drop_answers, landing, settle_due,
     },
     keep::{
-        AUTHORITY_ATTRS, CONTROLLED_ATTR, Control, Field, Keep, Marker, is_authority_attr, keep,
+        AUTHORITY_ATTRS, CONTROLLED_ATTR, Control, Edit, Field, Keep, Marker, Owner,
+        is_authority_attr, keep, owner,
     },
 };
 use crate::frames::{EscapedPopups, PageAuthority};
@@ -547,6 +548,104 @@ thread_local! {
     static FRAME_TOKEN: Cell<u64> = const { Cell::new(0) };
     /// The drop check the newest frame armed, if any; taken by its one drop.
     static FOCUS_PENDING: Cell<Option<Pending>> = const { Cell::new(None) };
+    /// The connected fields the user has edited since a queued Msg last carried
+    /// their value to `update`, each once.
+    static EDITED: RefCell<Vec<web_sys::Element>> = const { RefCell::new(Vec::new()) };
+    /// One-time guard for the edit record's listener.
+    static EDIT_RECORD_INSTALLED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Install the capture listener that records every field edit, bound handler
+/// or not, once per tab. Capture phase, so an edit is recorded before the
+/// delegated listener queues the Msg that carries it.
+///
+/// # Errors
+///
+/// [`MountRefusal::Listener`] when the browser refuses the listener.
+pub fn install_edit_record(document: &web_sys::Document) -> Result<(), MountRefusal> {
+    if EDIT_RECORD_INSTALLED.with(Cell::get) {
+        return Ok(());
+    }
+    let closure = Closure::<dyn Fn(web_sys::Event)>::new(|ev: web_sys::Event| {
+        if let Some(target) = ev
+            .target()
+            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+        {
+            record_edit(&target);
+        }
+    });
+    document
+        .add_event_listener_with_callback_and_bool("input", closure.as_ref().unchecked_ref(), true)
+        .map_err(|e| listener_refusal("input", &e))?;
+    // The recording listener lives for the whole tab lifetime.
+    closure.forget();
+    EDIT_RECORD_INSTALLED.with(|c| c.set(true));
+    Ok(())
+}
+
+/// Record the user's edit of `target` when it is a field. The record holds
+/// connected nodes only, each once, so it is bounded by the document's fields.
+fn record_edit(target: &web_sys::Element) {
+    if Field::parse(&target.local_name()).is_none() {
+        return;
+    }
+    EDITED.with(|edited| {
+        let mut edited = edited.borrow_mut();
+        edited.retain(|el| el.is_connected());
+        if !edited.contains(target) {
+            edited.push(target.clone());
+        }
+    });
+}
+
+/// Answer the recorded edits of the fields whose values a queued Msg of a
+/// `name` event on `target` carries to `update`: an `input` or `change`
+/// carries its target field, a `submit` every field of its form. The render
+/// that folds the Msg answers them.
+fn answer_carried(name: &str, target: Option<&web_sys::Element>) {
+    let Some(target) = target else {
+        return;
+    };
+    match name {
+        "input" | "change" => EDITED.with(|edited| edited.borrow_mut().retain(|el| el != target)),
+        "submit" => {
+            let Some(form) = target.dyn_ref::<web_sys::HtmlFormElement>() else {
+                return;
+            };
+            EDITED.with(|edited| {
+                edited
+                    .borrow_mut()
+                    .retain(|el| form_of(el).as_ref() != Some(form));
+            });
+        }
+        _ => {}
+    }
+}
+
+/// The form the field `el` belongs to, by its `form` owner.
+fn form_of(el: &web_sys::Element) -> Option<web_sys::HtmlFormElement> {
+    if let Some(input) = el.dyn_ref::<web_sys::HtmlInputElement>() {
+        input.form()
+    } else if let Some(area) = el.dyn_ref::<web_sys::HtmlTextAreaElement>() {
+        area.form()
+    } else {
+        el.dyn_ref::<web_sys::HtmlSelectElement>()
+            .and_then(web_sys::HtmlSelectElement::form)
+    }
+}
+
+/// Whether the user's edit of the live field `el` is unanswered: the user is
+/// in it (`focused`) and no queued Msg has carried its last edit. As in
+/// `client.js`, an edit no event carries holds the field while the user is in
+/// it and is released on leaving it, so a render that answers nothing holds
+/// no field for good.
+fn users_edit(el: &web_sys::Element, focused: Option<&web_sys::Element>) -> Edit {
+    let recorded = EDITED.with(|edited| edited.borrow().contains(el));
+    if recorded && focused == Some(el) {
+        Edit::Unanswered
+    } else {
+        Edit::Answered
+    }
 }
 
 /// A drop check a frame armed after its synchronous check.
@@ -815,6 +914,7 @@ where
     #[cfg(feature = "debugger")]
     attach_overlay_listeners(&app);
     install_focus_epoch(&document)?;
+    install_edit_record(&document)?;
     attach_delegated_listeners(&body, &app)?;
     attach_widget_up_listener(&body, &app)?;
     // The first paint parsed markup, not the attribute-patch path, so deliver each `CustomElement.node`'s decoded down-state PROPERTY once here.
@@ -917,6 +1017,7 @@ where
     #[cfg(feature = "debugger")]
     attach_overlay_listeners(&app);
     install_focus_epoch(&document)?;
+    install_edit_record(&document)?;
     attach_delegated_listeners(&body, &app)?;
     attach_widget_up_listener(&body, &app)?;
     // Adopt does NOT repaint (the server DOM is trusted), so the widget's `state`
@@ -1066,6 +1167,7 @@ where
     #[cfg(feature = "debugger")]
     attach_overlay_listeners(&app);
     install_focus_epoch(&document)?;
+    install_edit_record(&document)?;
     attach_delegated_listeners(&body, &app)?;
     attach_widget_up_listener(&body, &app)?;
     attach_page_link_listener(&body, &app, base.clone())?;
@@ -1457,7 +1559,7 @@ where
         .and_then(|t| t.dyn_into::<web_sys::Element>().ok());
     let args = decode_event_args(name, ev, target.as_ref());
     let source = listener_source(name, Arrival::of(ev));
-    dispatch(app, target, source, |el, ipe_id| {
+    let queued = dispatch(app, target.clone(), source, |el, ipe_id| {
         if name == "submit" {
             ev.prevent_default();
             let fd = collect_form_data(el);
@@ -1466,6 +1568,9 @@ where
             app.index.borrow().resolve(ipe_id, name, &args)
         }
     });
+    if queued {
+        answer_carried(name, target.as_ref());
+    }
 }
 
 /// The source of a Msg a listener resolved under `wire`, read as the event
@@ -1488,13 +1593,15 @@ fn listener_source(wire: &str, arrival: Arrival) -> Source {
 }
 
 /// Climb from `target` to the nearest `ipe-id` ancestor whose handler
-/// `resolve` turns into a Msg, and queue that Msg with `source`.
+/// `resolve` turns into a Msg, and queue that Msg with `source`; whether a Msg
+/// was queued.
 fn dispatch<Model, Msg>(
     app: &Rc<App<Model, Msg>>,
     target: Option<web_sys::Element>,
     source: Source,
     resolve: impl Fn(&web_sys::Element, &str) -> Option<Msg>,
-) where
+) -> bool
+where
     Model: Clone + 'static,
     Msg: Clone + 'static,
 {
@@ -1504,10 +1611,11 @@ fn dispatch<Model, Msg>(
             && let Some(msg) = resolve(&el, &ipe_id)
         {
             enqueue(app, msg, source);
-            return;
+            return true;
         }
         cur = el.parent_element();
     }
+    false
 }
 
 /// Wire-event args per shape (mirrors the SSE wire): checkbox/radio →
@@ -2055,7 +2163,9 @@ struct SwapPair {
 /// markup repeats below a kept parent.
 ///
 /// Each pair is walked once and a kept node is taken from its parent's
-/// children at most once, so the walk is bounded by the live tree's size.
+/// children at most once, so the walk is bounded by the live tree's size. A
+/// kept `select` the view owns takes the view's selection once its options
+/// stand below it.
 fn swap_keeping(
     live: &web_sys::Node,
     parsed: &web_sys::Node,
@@ -2066,8 +2176,12 @@ fn swap_keeping(
         parsed: parsed.clone(),
         in_field: false,
     }];
+    let mut selects = Vec::new();
     while let Some(pair) = pending.pop() {
-        swap_children(&pair, focused, &mut pending)?;
+        swap_children(&pair, focused, &mut pending, &mut selects)?;
+    }
+    for select in &selects {
+        write_view_selection(select);
     }
     Ok(())
 }
@@ -2106,7 +2220,9 @@ fn control_of(field: Field, el: &web_sys::Element) -> Control {
 }
 
 /// Write `pair.live`'s children to `pair.parsed`'s, keeping each live child
-/// [`keep`] admits and queueing it to have its own children written.
+/// [`keep`] admits and queueing it to have its own children written. A kept
+/// field the view owns takes the view's value; a `select` among them is
+/// queued on `selects`.
 ///
 /// A kept node already in place is never moved: the children the new markup
 /// drops leave first, and each child is then inserted only where it does not
@@ -2115,6 +2231,7 @@ fn swap_children(
     pair: &SwapPair,
     focused: Option<&web_sys::Element>,
     pending: &mut Vec<SwapPair>,
+    selects: &mut Vec<web_sys::Element>,
 ) -> Result<(), &'static str> {
     let old = children_of(&pair.live);
     let mut by_key: HashMap<(String, String), VecDeque<usize>> = HashMap::new();
@@ -2134,24 +2251,31 @@ fn swap_children(
             placed.push(new);
             continue;
         };
-        let kept = keep(&live.local_name(), focused == Some(live), |field| {
-            control_of(field, markup)
-        });
+        let kept = keep(
+            &live.local_name(),
+            focused == Some(live),
+            || users_edit(live, focused),
+            |field| control_of(field, markup),
+        );
         let in_field = match kept {
             Keep::Rebuild => {
                 placed.push(new);
                 continue;
             }
             Keep::Node => pair.in_field,
-            Keep::Field(_) => true,
+            Keep::Field(_, Owner::User) => true,
+            Keep::Field(_, Owner::View) => false,
         };
         write_kept_attrs(live, markup, in_field)?;
+        if let Keep::Field(field, Owner::View) = kept {
+            write_view_value(field, live, markup, selects);
+        }
         if let Some(slot) = taken.get_mut(index) {
             *slot = true;
         }
         let live: web_sys::Node = live.clone().into();
-        // A kept `textarea`'s text is its value, which the user owns.
-        if kept != Keep::Field(Field::Textarea) {
+        // A kept `textarea`'s text is its value: the user's, or written above.
+        if !matches!(kept, Keep::Field(Field::Textarea, _)) {
             pending.push(SwapPair {
                 live: live.clone(),
                 parsed: new,
@@ -2178,6 +2302,76 @@ fn swap_children(
         }
     }
     Ok(())
+}
+
+/// Write the view's value, read from the new markup `markup`, into the kept
+/// field `live` the view owns; its node, focus and caret stay. A value the
+/// field already shows is left alone, so its caret and any composition stand.
+/// A `select` is queued on `selects`: its options are swapped below it after
+/// this.
+fn write_view_value(
+    field: Field,
+    live: &web_sys::Element,
+    markup: &web_sys::Element,
+    selects: &mut Vec<web_sys::Element>,
+) {
+    match field {
+        Field::Input => {
+            let Some(input) = live.dyn_ref::<web_sys::HtmlInputElement>() else {
+                return;
+            };
+            let ty = input.type_();
+            if ty == "checkbox" || ty == "radio" {
+                let checked = markup.has_attribute("checked");
+                if input.checked() != checked {
+                    input.set_checked(checked);
+                }
+            } else if ty != "file" {
+                let value = markup.get_attribute("value").unwrap_or_default();
+                if input.value() != value {
+                    input.set_value(&value);
+                }
+            }
+        }
+        Field::Textarea => {
+            let Some(area) = live.dyn_ref::<web_sys::HtmlTextAreaElement>() else {
+                return;
+            };
+            let text = markup.text_content().unwrap_or_default();
+            if area.value() != text {
+                area.set_value(&text);
+            }
+            // Written after the value, so a field the user never edited does
+            // not reset its caret to an equal text.
+            if live.text_content().as_deref() != Some(text.as_str()) {
+                let _ = area.set_default_value(&text);
+            }
+        }
+        Field::Select => selects.push(live.clone()),
+    }
+}
+
+/// Select in the kept `select` `live` the view owns exactly the options its
+/// markup marks `selected`. A single select left with none falls back to its
+/// first option, as a fresh parse of the markup does.
+fn write_view_selection(live: &web_sys::Element) {
+    let Ok(options) = live.query_selector_all("option") else {
+        return;
+    };
+    let key = JsValue::from_str("selected");
+    for i in 0..options.length() {
+        let Some(option) = options.item(i) else {
+            continue;
+        };
+        let Some(option) = option.dyn_ref::<web_sys::Element>() else {
+            continue;
+        };
+        let wanted = option.has_attribute("selected");
+        let shown = js_sys::Reflect::get(option, &key).is_ok_and(|v| v.as_bool() == Some(wanted));
+        if !shown {
+            let _ = js_sys::Reflect::set(option, &key, &JsValue::from_bool(wanted));
+        }
+    }
 }
 
 /// The attribute names `el` carries.
@@ -2438,6 +2632,13 @@ pub fn apply_frame(
                 replace_children_html(document, &el, html);
             }
             let tag = el.local_name();
+            // An authority attribute the patch writes means the view controls
+            // the field; the user still owns it while the edit is unanswered.
+            let users = Field::parse(&tag).is_some()
+                && owner(
+                    users_edit(&el, document.active_element().as_ref()),
+                    Control::Controlled,
+                ) == Owner::User;
             let delta: Vec<(&str, Option<&str>)> = p
                 .attrs
                 .iter()
@@ -2448,7 +2649,7 @@ pub fn apply_frame(
                 write_frame_plan(&el, &frame_plan(&el, &delta));
             }
             for (k, v) in &p.attrs {
-                if frame_patch_key(&tag, k).is_some() {
+                if frame_patch_key(&tag, k).is_some() || (users && is_authority_attr(k)) {
                     continue;
                 }
                 // `CustomElement.node` down-state: on a compiler-generated `ipe-ce-*` node the

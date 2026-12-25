@@ -955,4 +955,57 @@ mod field_keep_parity {
             );
         }
     }
+
+    /// The client's swap runs `dom::keep::keep`'s ownership rule, the one the
+    /// wasm client runs: `usersValue` is `dom::keep::owner` (`__ipeIsDirty` is
+    /// an unanswered edit, an uncontrolled placeholder an uncontrolled field),
+    /// a field neither focused nor the user's is rebuilt, and a kept field the
+    /// view owns takes the view's value. Every case of the rule, read off the
+    /// client's own lines, must agree with `keep`; the attribute patch drops
+    /// authority writes exactly while the user owns a field the view controls.
+    #[test]
+    fn client_swap_runs_the_runtimes_ownership_rule() {
+        use ipe_runtime_rust::dom::keep::{Control, Edit, Field, Keep, Owner, keep, owner};
+
+        let swap = super::body_of(&super::code(), "__ipeSwapPreservingFocus");
+        for line in [
+            "var usersValue = __ipeIsDirty(live) || __ipePlaceholderUncontrolled(placeholder);",
+            "if (!isFocused && !usersValue) {",
+            "if (!usersValue) __ipeWriteViewValue(placeholder, live);",
+        ] {
+            assert!(swap.contains(line), "client.js's swap must hold `{line}`");
+        }
+        let patch = super::body_of(&super::code(), "__ipeApplyPatches");
+        assert!(
+            patch.contains("var dirty = __ipeIsDirty(el);")
+                && patch.contains("if (dirty && authority) continue;"),
+            "client.js's attribute patch drops authority writes while the user owns the field"
+        );
+        for focused in [false, true] {
+            for edit in [Edit::Unanswered, Edit::Answered] {
+                for control in [Control::Controlled, Control::Uncontrolled] {
+                    let dirty = edit == Edit::Unanswered;
+                    let uncontrolled = control == Control::Uncontrolled;
+                    let users_value = dirty || uncontrolled;
+                    // `if (!isFocused && !usersValue)` rebuilds; a kept field
+                    // writes the view's value `if (!usersValue)`.
+                    let client = match (focused, users_value) {
+                        (_, true) => Keep::Field(Field::Input, Owner::User),
+                        (true, false) => Keep::Field(Field::Input, Owner::View),
+                        (false, false) => Keep::Rebuild,
+                    };
+                    assert_eq!(
+                        keep("input", focused, || edit, |_| control),
+                        client,
+                        "focused {focused}, {edit:?}, {control:?}"
+                    );
+                    assert_eq!(
+                        owner(edit, Control::Controlled) == Owner::User,
+                        dirty,
+                        "an authority patch is dropped exactly while the edit is unanswered"
+                    );
+                }
+            }
+        }
+    }
 }

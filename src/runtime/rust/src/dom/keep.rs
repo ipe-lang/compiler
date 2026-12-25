@@ -8,18 +8,24 @@
 //! rule. A kept node never leaves the document unless the new order moves it,
 //! so a field's typed value, selection and input-method composition survive.
 //!
-//! A form field (an `input`, `textarea` or `select`) is kept only while it
-//! holds focus or its new markup leaves it uncontrolled: no [`CONTROLLED_ATTR`]
-//! marker, no authority attribute, no `textarea` text, no `option[selected]`.
-//! The render sink writes the marker on every field whose view names an
-//! authority attribute, true or false, so a view-owned field whose value is
-//! off or empty still reads as controlled. A controlled field that does not
-//! hold focus is rebuilt from the new markup, so the program's value wins. A
-//! kept field keeps its authority attributes and its `textarea` text, which
-//! the user owns. `client.js` splices live fields into its swap by the same
-//! tables (`tests/event_answer_single_table.rs` pins them), and tracks what
-//! the server has answered: a field it keeps holds the user's value only
-//! while the edit is unanswered.
+//! A form field (an `input`, `textarea` or `select`) follows one ownership
+//! rule ([`owner`]): the user owns its value while the user's edit of it is
+//! unanswered — no render that saw the edit has come yet — or while its new
+//! markup leaves it uncontrolled: no [`CONTROLLED_ATTR`] marker, no authority
+//! attribute, no `textarea` text, no `option[selected]`. Otherwise the view
+//! owns it, and focus alone holds nothing. The render sink writes the marker
+//! on every field whose view names an authority attribute, true or false, so
+//! a view-owned field whose value is off or empty still reads as controlled.
+//!
+//! A field is kept while it holds focus or the user owns its value
+//! ([`keep`]). A kept field the user owns keeps its authority attributes and
+//! its `textarea` text; a kept field the view owns keeps its node, focus and
+//! caret, and takes the view's value. A field neither focused nor the user's
+//! is rebuilt from the new markup. `client.js` runs this same rule in its
+//! swap (`usersValue` is [`owner`]; `!isFocused && !usersValue` rebuilds),
+//! over the same tables, and decides whether an edit is answered from what
+//! the server has answered (`__ipeIsDirty`); `tests/event_answer_single_table.rs`
+//! pins both to this module.
 
 /// A form field whose value the user edits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,6 +140,35 @@ impl Control {
     }
 }
 
+/// Whether the user's edit of a field is still unanswered: no render that saw
+/// the edit has come yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edit {
+    /// The user edited the field and no render has answered the edit.
+    Unanswered,
+    /// No edit of the user's waits for an answer.
+    Answered,
+}
+
+/// Who owns a field's value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Owner {
+    /// The browser: the user's value stands.
+    User,
+    /// The program: the view's value is written.
+    View,
+}
+
+/// The owner of a field's value: the user while `edit` is unanswered or the
+/// markup leaves the value uncontrolled, the view otherwise.
+#[must_use]
+pub const fn owner(edit: Edit, control: Control) -> Owner {
+    match (edit, control) {
+        (Edit::Unanswered, _) | (_, Control::Uncontrolled) => Owner::User,
+        (Edit::Answered, Control::Controlled) => Owner::View,
+    }
+}
+
 /// How a swap treats a live child whose `ipe-id` and tag the new markup repeats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Keep {
@@ -141,67 +176,126 @@ pub enum Keep {
     Rebuild,
     /// Keep the live node; write every attribute and swap its children.
     Node,
-    /// Keep the live field; write every attribute but its authority ones, and
-    /// keep a `textarea`'s text.
-    Field(Field),
+    /// Keep the live field. Owned by [`Owner::User`], write every attribute but
+    /// its authority ones and keep a `textarea`'s text; owned by
+    /// [`Owner::View`], write every attribute and the view's value.
+    Field(Field, Owner),
 }
 
 /// The keep for a live HTML element `tag` the new markup repeats, given
-/// whether it holds focus and what the markup says about its value (read only
-/// for a field).
+/// whether it holds focus, whether the user's edit of it is answered, and
+/// what the markup says about its value (the last two read only for a field).
 #[must_use]
-pub fn keep(tag: &str, focused: bool, control: impl FnOnce(Field) -> Control) -> Keep {
+pub fn keep(
+    tag: &str,
+    focused: bool,
+    edit: impl FnOnce() -> Edit,
+    control: impl FnOnce(Field) -> Control,
+) -> Keep {
     if REBUILT_TAGS.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
         return Keep::Rebuild;
     }
     let Some(field) = Field::parse(tag) else {
         return Keep::Node;
     };
-    if focused || control(field) == Control::Uncontrolled {
-        Keep::Field(field)
-    } else {
-        Keep::Rebuild
+    match (owner(edit(), control(field)), focused) {
+        (Owner::User, _) => Keep::Field(field, Owner::User),
+        (Owner::View, true) => Keep::Field(field, Owner::View),
+        (Owner::View, false) => Keep::Rebuild,
     }
 }
 
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests {
-    use super::{Control, FIELD_TAGS, Field, Keep, Marker, is_authority_attr, keep};
+    use super::{
+        Control, Edit, FIELD_TAGS, Field, Keep, Marker, Owner, is_authority_attr, keep, owner,
+    };
+
+    const fn answered() -> Edit {
+        Edit::Answered
+    }
+
+    const fn unanswered() -> Edit {
+        Edit::Unanswered
+    }
 
     #[test]
     fn a_plain_element_is_kept() {
-        assert_eq!(keep("div", false, |_| Control::Controlled), Keep::Node);
-        assert_eq!(keep("BUTTON", true, |_| Control::Controlled), Keep::Node);
+        assert_eq!(
+            keep("div", false, answered, |_| Control::Controlled),
+            Keep::Node
+        );
+        assert_eq!(
+            keep("BUTTON", true, unanswered, |_| Control::Controlled),
+            Keep::Node
+        );
     }
 
     #[test]
     fn a_frame_or_template_is_rebuilt() {
         for tag in ["iframe", "IFRAME", "embed", "object", "frame", "template"] {
-            assert_eq!(keep(tag, true, |_| Control::Uncontrolled), Keep::Rebuild);
+            assert_eq!(
+                keep(tag, true, unanswered, |_| Control::Uncontrolled),
+                Keep::Rebuild
+            );
+        }
+    }
+
+    /// The user owns a value only while the edit is unanswered or the view
+    /// leaves it uncontrolled; focus alone holds nothing.
+    #[test]
+    fn the_user_owns_a_value_only_while_the_edit_is_unanswered_or_uncontrolled() {
+        assert_eq!(owner(Edit::Unanswered, Control::Controlled), Owner::User);
+        assert_eq!(owner(Edit::Unanswered, Control::Uncontrolled), Owner::User);
+        assert_eq!(owner(Edit::Answered, Control::Uncontrolled), Owner::User);
+        assert_eq!(owner(Edit::Answered, Control::Controlled), Owner::View);
+    }
+
+    /// A focused controlled field whose edit is answered keeps its node and
+    /// caret but takes the view's value: the render after a submit reaches the
+    /// field the user submitted from.
+    #[test]
+    fn a_focused_answered_controlled_field_takes_the_views_value() {
+        for field in Field::ALL {
+            assert_eq!(
+                keep(field.tag(), true, answered, |_| Control::Controlled),
+                Keep::Field(field, Owner::View)
+            );
         }
     }
 
     #[test]
-    fn a_focused_field_is_kept_even_when_controlled() {
+    fn a_focused_unanswered_controlled_field_keeps_the_users_value() {
         assert_eq!(
-            keep("INPUT", true, |_| Control::Controlled),
-            Keep::Field(Field::Input)
+            keep("INPUT", true, unanswered, |_| Control::Controlled),
+            Keep::Field(Field::Input, Owner::User)
         );
     }
 
     #[test]
-    fn an_unfocused_controlled_field_is_rebuilt() {
+    fn an_unfocused_answered_controlled_field_is_rebuilt() {
         for tag in FIELD_TAGS {
-            assert_eq!(keep(tag, false, |_| Control::Controlled), Keep::Rebuild);
+            assert_eq!(
+                keep(tag, false, answered, |_| Control::Controlled),
+                Keep::Rebuild
+            );
         }
+    }
+
+    #[test]
+    fn an_unfocused_unanswered_controlled_field_keeps_the_users_value() {
+        assert_eq!(
+            keep("select", false, unanswered, |_| Control::Controlled),
+            Keep::Field(Field::Select, Owner::User)
+        );
     }
 
     #[test]
     fn an_unfocused_uncontrolled_field_is_kept() {
         assert_eq!(
-            keep("textarea", false, |_| Control::Uncontrolled),
-            Keep::Field(Field::Textarea)
+            keep("textarea", false, answered, |_| Control::Uncontrolled),
+            Keep::Field(Field::Textarea, Owner::User)
         );
     }
 
@@ -235,7 +329,7 @@ mod tests {
     #[test]
     fn an_unfocused_marked_field_is_rebuilt() {
         for tag in FIELD_TAGS {
-            let kept = keep(tag, false, |field| {
+            let kept = keep(tag, false, answered, |field| {
                 Control::of(field, Marker::Present, false, false, false)
             });
             assert_eq!(kept, Keep::Rebuild);
@@ -243,11 +337,11 @@ mod tests {
     }
 
     #[test]
-    fn a_focused_marked_field_is_kept() {
-        let kept = keep("input", true, |field| {
+    fn a_focused_marked_field_takes_the_views_value() {
+        let kept = keep("input", true, answered, |field| {
             Control::of(field, Marker::Present, false, false, false)
         });
-        assert_eq!(kept, Keep::Field(Field::Input));
+        assert_eq!(kept, Keep::Field(Field::Input, Owner::View));
     }
 
     #[test]
