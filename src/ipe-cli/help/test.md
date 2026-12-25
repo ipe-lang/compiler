@@ -11,6 +11,7 @@ ipe test [<path>]
 ## Notes
 
 - The tests always run from the project's tests/Main.ipe and build with its package.ipe settings, its database driver included.
+- Before reading sources, fetches every `dep` tree `ipe.lock` pins that `.ipe/packages` lacks, after checking that the registry still publishes the locked source, rev and sha256; a cached tree that no longer matches the lock is refused, never refetched.
 
 ## Options
 
