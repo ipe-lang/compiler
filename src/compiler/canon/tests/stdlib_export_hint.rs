@@ -18,8 +18,8 @@ fn run(imports: &str, decl: &str) -> DResult<()> {
         &parsed,
         &expected,
         &deps,
-        ModuleOrigin::User,
         &ModuleCatalog::new(std::iter::empty()),
+        ModuleOrigin::User,
         &mut interner,
     )
     .map(|_| ())
