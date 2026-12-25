@@ -38,8 +38,8 @@ use crate::diagnostic::{
     InterpolationDefect, LetDefect, LookedIn, LowerError, ModuleSpace, MountPrefixFault, NameError,
     OpenerText, ParseError, Refutation, RoutePatternDefect, SandboxError, SealRejection, SpanRole,
     StoreEqAccessorDefect, StoreSelectProjectionDefect, Suggestion, TokenKind, TripleStringDefect,
-    TyDoc, TypeDeclDefect, TypeError, TypeSizeOrigin, WidgetFileRefusal, WidgetPathEscape,
-    WidgetUnreadable, WildcardDependence, intercept_context_phrase,
+    TyDoc, TypeDeclDefect, TypeError, TypeSizeOrigin, UnmetLeaf, WidgetFileRefusal,
+    WidgetPathEscape, WidgetUnreadable, WildcardDependence, intercept_context_phrase,
 };
 use crate::span::Span;
 use crate::terminal::BIDI_ISOLATE_CLOSER;
@@ -1281,8 +1281,22 @@ fn lower_prose(msg: &LowerError) -> String {
         LowerError::PageLinkTableNotAppRoutes => {
             "This `Web.pageLink` names another route table than the app's `routes`.".to_string()
         }
-        LowerError::CalleeBoundUnmet { callee, demand, .. } => format!(
+        LowerError::CalleeBoundUnmet {
+            callee,
+            demand,
+            leaf: UnmetLeaf::Named(_),
+        } => format!(
             "`{callee}` {} the value it is given, and this value cannot be {}.",
+            demand.phrase(),
+            demand.passive()
+        ),
+        LowerError::CalleeBoundUnmet {
+            callee,
+            demand,
+            leaf: UnmetLeaf::Unfixed,
+        } => format!(
+            "`{callee}` {} the value it is given, but this value's type is never fixed, so \
+             nothing proves it can be {}.",
             demand.phrase(),
             demand.passive()
         ),
@@ -2825,9 +2839,19 @@ fn lower_label(msg: &LowerError) -> String {
         LowerError::CalleeBoundUnmet {
             callee,
             demand,
-            leaf,
+            leaf: UnmetLeaf::Named(leaf),
         } => format!(
             "`{callee}` {} its argument, but the argument holds a `{leaf}`, which cannot be {}",
+            demand.phrase(),
+            demand.passive()
+        ),
+        LowerError::CalleeBoundUnmet {
+            callee,
+            demand,
+            leaf: UnmetLeaf::Unfixed,
+        } => format!(
+            "`{callee}` {} its argument, but the argument's type is never fixed, so nothing \
+             proves it can be {}",
             demand.phrase(),
             demand.passive()
         ),

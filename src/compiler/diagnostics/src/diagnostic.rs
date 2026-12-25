@@ -2222,6 +2222,49 @@ impl CalleeDemand {
     }
 }
 
+/// The part of a value's type an IPE-L0164 refusal blames.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum UnmetLeaf {
+    /// A part of the type that lacks the capability, as the message names it (`Task`).
+    Named(Box<str>),
+    /// A part whose type is never fixed, so no capability of it can be proven.
+    Unfixed,
+}
+
+impl From<&str> for UnmetLeaf {
+    fn from(name: &str) -> Self {
+        Self::Named(name.into())
+    }
+}
+
+impl From<Box<str>> for UnmetLeaf {
+    fn from(name: Box<str>) -> Self {
+        Self::Named(name)
+    }
+}
+
+/// The IPE-L0164 remedy for the blamed part `leaf` under `demand`.
+fn unmet_leaf_help(demand: CalleeDemand, leaf: &UnmetLeaf) -> Box<str> {
+    match (leaf, demand) {
+        (UnmetLeaf::Unfixed, _) => {
+            "nothing fixes this value's type: give it a concrete one with a \
+             type annotation that names it, on the definition that passes it."
+                .into()
+        }
+        (UnmetLeaf::Named(leaf), CalleeDemand::Keys) => format!(
+            "a `{leaf}` value cannot be a `Set` element or a `Dict` key: key by an `Int`, \
+             `String`, `Char`, or `Bool` instead."
+        )
+        .into_boxed_str(),
+        (UnmetLeaf::Named(leaf), _) => format!(
+            "a `{leaf}` value cannot be copied, compared, or shared, so build each one where \
+             it is needed instead: for tasks, build each task inside a function, e.g. \
+             `List.map (\\_ -> Io.println \"x\") (List.range 1 3)`."
+        )
+        .into_boxed_str(),
+    }
+}
+
 /// The decoder family whose `succeed` a refused constructor was given, as IPE-L0121 names it.
 ///
 /// Each family names its own `succeed` and `map2`, so the remedy a refusal
@@ -2415,7 +2458,7 @@ pub enum LowerError {
         /// What the function does with the value.
         demand: CalleeDemand,
         /// The part of the value's type that lacks the capability (e.g. `Task`).
-        leaf: Box<str>,
+        leaf: UnmetLeaf,
     },
     /// A `Web.route` page-constructor payload field has a type that cannot be
     /// decoded from a URL `:param` string (only `String`, `Int`, `Float`, and
@@ -4448,14 +4491,9 @@ fn lower_help(msg: &LowerError) -> Vec<HelpLine> {
              and pass the same name to every `Web.pageLink`."
                 .into(),
         )],
-        LowerError::CalleeBoundUnmet { leaf, .. } => vec![HelpLine::Note(
-            format!(
-                "a `{leaf}` value cannot be copied, compared, or shared, so build each one \
-                 where it is needed instead: for tasks, build each task inside a function, \
-                 e.g. `List.map (\\_ -> Io.println \"x\") (List.range 1 3)`."
-            )
-            .into_boxed_str(),
-        )],
+        LowerError::CalleeBoundUnmet { demand, leaf, .. } => {
+            vec![HelpLine::Note(unmet_leaf_help(*demand, leaf))]
+        }
         LowerError::RouteParamUnsupportedType {
             field_index,
             type_name,
@@ -5430,6 +5468,32 @@ mod foreign_type_variable_help_tests {
                 .any(|line| matches!(line, HelpLine::SeeExplain("IPE-L0102"))),
             "the help points at the explain page: {lines:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod unmet_leaf_help_tests {
+    use super::{CalleeDemand, UnmetLeaf, unmet_leaf_help};
+
+    /// A never-fixed type is cleared by naming it, not by moving where a value is built.
+    #[test]
+    fn an_unfixed_type_asks_for_an_annotation() {
+        for demand in [CalleeDemand::Copies, CalleeDemand::Keys] {
+            let help = unmet_leaf_help(demand, &UnmetLeaf::Unfixed);
+            assert!(help.contains("type annotation"), "{help}");
+            assert!(!help.contains("task"), "{help}");
+        }
+    }
+
+    /// A refused key names the key types, not the task remedy.
+    #[test]
+    fn a_refused_key_names_the_key_types() {
+        let help = unmet_leaf_help(CalleeDemand::Keys, &UnmetLeaf::from("Float"));
+        assert!(
+            help.contains("`Float`") && help.contains("`Char`"),
+            "{help}"
+        );
+        assert!(!help.contains("task"), "{help}");
     }
 }
 
