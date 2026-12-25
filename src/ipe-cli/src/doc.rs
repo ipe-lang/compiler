@@ -901,7 +901,8 @@ pub(crate) fn build_doc_bundle_over(
         // under that key, so a miss ranks it too. A built-in type or
         // constructor joins with its rendered page; its key is canonical, so
         // it stops being an alias of another symbol.
-        let (members, _kernel) = build_doc_index()?;
+        let (members, kernel) = build_doc_index()?;
+        let mut declared = DeclaredMembers::default();
         let builtins = BuiltinDocs::load()?;
         let mut rows: Vec<BundleSource> = Vec::new();
         let mut owned: BTreeSet<String> = BTreeSet::new();
@@ -909,9 +910,10 @@ pub(crate) fn build_doc_bundle_over(
             let qualified = row.qualified();
             let filed = idx.resolve(&qualified);
             match row {
-                Row::Member { .. } => {
+                Row::Member { module, name } => {
                     if filed.is_none() {
-                        rows.push(BundleSource::with_body(qualified.clone(), qualified, ""));
+                        let body = declared.body(module, name, &kernel);
+                        rows.push(BundleSource::with_body(qualified.clone(), qualified, body));
                     }
                 }
                 Row::Builtin(_) | Row::Ctor { .. } => {
@@ -982,6 +984,56 @@ pub(crate) fn build_doc_bundle_over(
         &cli_sources,
     )
     .map_err(bundle_build_error)
+}
+
+/// The bundle bodies of the members the content index does not file, each
+/// compiled module's source read once.
+#[derive(Default)]
+struct DeclaredMembers {
+    modules: BTreeMap<&'static str, std::collections::HashMap<String, String>>,
+}
+
+impl DeclaredMembers {
+    /// A member's doc comment, or its declaration in code ticks when it has
+    /// none, so no listed symbol has an empty summary.
+    fn body(
+        &mut self,
+        module: &ipe_stdlib::StdlibModule,
+        name: &str,
+        kernel: &BTreeMap<String, ModuleDoc>,
+    ) -> String {
+        let declaration = match module.role {
+            ipe_stdlib::Role::Kernel { .. } => {
+                let Some(doc) = kernel.get(module.dotted) else {
+                    return String::new();
+                };
+                let shown = shown_member(doc, name);
+                if !shown.comment.trim().is_empty() {
+                    return shown.comment.to_owned();
+                }
+                if doc.values.iter().any(|v| v.name == name) {
+                    Some(format!("{name} : {}", shown.signature))
+                } else {
+                    (!shown.signature.is_empty()).then_some(shown.signature)
+                }
+            }
+            ipe_stdlib::Role::Compiled { source, .. }
+            | ipe_stdlib::Role::CompiledVeneer { source, .. }
+            | ipe_stdlib::Role::DocOnly { source } => self
+                .modules
+                .entry(module.dotted)
+                .or_insert_with(|| ipe_docs::stdlib_docs::declarations(source))
+                .get(name)
+                .cloned(),
+            ipe_stdlib::Role::Retired => None,
+        };
+        declaration.map_or_else(String::new, |text| {
+            format!(
+                "`{}`",
+                text.split_whitespace().collect::<Vec<_>>().join(" ")
+            )
+        })
+    }
 }
 
 /// The CLI error for a bundle that did not build.
@@ -8160,6 +8212,19 @@ mod tests {
             "{}",
             page.signature
         );
+    }
+
+    /// Every listed symbol has a body to summarise: a documented one its
+    /// prose, an undocumented member its declaration.
+    #[test]
+    fn every_symbol_entry_has_a_summary() {
+        let bundle = build_doc_bundle(&repo_overlay()).expect("the doc bundle builds");
+        let empty: Vec<&str> = bundle
+            .entries_for_kind(crate::doc_bundle::DocKind::Symbol)
+            .filter(|entry| entry.body.as_str().trim().is_empty())
+            .map(|entry| entry.key.as_str())
+            .collect();
+        assert_eq!(empty, Vec::<&str>::new());
     }
 
     /// The stdlib entries known to show no prose, one qualified key per line;

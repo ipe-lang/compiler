@@ -193,7 +193,31 @@ impl<'s> Scanned<'s> {
 /// hold none. `None` when `start` is past `source` or no code follows it.
 #[must_use]
 pub fn declaration_block(source: &str, start: usize) -> Option<String> {
+    block_at(&code_only(source), start)
+}
+
+/// Every top-level declaration `source` heads, by name, each on one line as
+/// [`declaration_block`] reads it: a value's annotation, or a type's whole
+/// declaration.
+#[must_use]
+pub fn declarations(source: &str) -> std::collections::HashMap<String, String> {
     let code = code_only(source);
+    let mut found = std::collections::HashMap::new();
+    let mut offset = 0;
+    for line in code.split_inclusive('\n') {
+        if let Some((name, _)) = declaration_head(line.trim_end_matches(['\n', '\r']))
+            && !found.contains_key(&name)
+            && let Some(block) = block_at(&code, offset)
+        {
+            found.insert(name, block);
+        }
+        offset += line.len();
+    }
+    found
+}
+
+/// [`declaration_block`] over text already reduced by [`code_only`].
+fn block_at(code: &str, start: usize) -> Option<String> {
     let block: String = code
         .get(start..)?
         .split_inclusive('\n')
@@ -1196,5 +1220,16 @@ thing = 1
         );
         assert_eq!(declaration_block(src, src.len()), None);
         assert_eq!(declaration_block(src, src.len() + 1), None);
+    }
+
+    /// Each head maps to its annotation or whole type declaration; a commented
+    /// head is not one.
+    #[test]
+    fn declarations_are_read_by_name() {
+        let src = "{-\nghost : Int\n-}\ntype T\n    = A\n\n\nx : Int\nx =\n    1\n";
+        let found = declarations(src);
+        assert_eq!(found.get("T").map(String::as_str), Some("type T = A"));
+        assert_eq!(found.get("x").map(String::as_str), Some("x : Int"));
+        assert_eq!(found.get("ghost"), None);
     }
 }
