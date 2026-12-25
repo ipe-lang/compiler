@@ -850,12 +850,12 @@ pub mod auth;
 pub use auth::*;
 
 // The authenticated `Principal`. Its subject is minted only by the server auth
-// middleware and consumed by the DB secured (`…As`) operations, so it is shared
-// by whichever of those surfaces a build enables. `principal_mint_with_claims`
-// stays crate-internal; the `principal_*` read accessors are the exposed kernels.
-#[cfg(any(feature = "server", feature = "db", feature = "jwt"))]
+// middleware and consumed by the DB secured (`…As`) operations. The module is
+// std + `redact` only, so it is declared on every feature set: a program that
+// merely names `Principal` (its type row is ungated) resolves it.
+// `principal_mint_with_claims` stays crate-internal; the `principal_*` read
+// accessors are the exposed kernels.
 pub mod principal;
-#[cfg(any(feature = "server", feature = "db", feature = "jwt"))]
 pub use principal::{
     Principal, principal_claim, principal_has_role, principal_member_of, principal_subject,
 };

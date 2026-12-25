@@ -190,6 +190,17 @@ pub(super) fn ir_type_mentions_csv(ty: &IrType) -> bool {
     })
 }
 
+/// `true` when `ty` mentions a type the `tea` runtime module defines — the
+/// `Cmd` / `Sub` effect carriers or a shape app handle. A function that only
+/// names one (no TEA kernel call) still spells `IpeCmd` / `IpeSub` / `WebApp`
+/// in emitted code, so the module and its aliases must be declared. Mirrors
+/// [`ir_type_mentions_csv`].
+pub(super) fn ir_type_mentions_tea(ty: &IrType) -> bool {
+    ir_type_mentions(ty, &|t| {
+        ipe_ir::ir_type_feature_requirement(t) == Some(ipe_ir::RuntimeFeatureId::Tea)
+    })
+}
+
 /// `true` when `ty` mentions the `Ipe.Cache` config record `CacheCfg`
 /// (`IrType::CacheCfg`, rendered `ipe_runtime::cache::CacheCfg`) or the stats
 /// record `CacheStats` (`IrType::CacheStats`), both defined in the `cache`

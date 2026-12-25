@@ -1924,40 +1924,6 @@ fn links_web_runtime_is_the_widget_registration_target() {
 
 // ── each type's feature row against its defining module's gate ──────────────
 
-/// Every disagreement between a leaf's feature row and its defining module's
-/// gate, as the exact `(leaf, reason)` pair [`row_disagreements`] reports.
-///
-/// Each entry is an open defect, pinned so a new disagreement or a closed one
-/// fails [`every_type_feature_row_matches_its_module_gate`]. An entry names the
-/// reason as well as the leaf, so a second disagreement on an already pinned
-/// leaf is new too. `Db`, `Principal`, the shape apps, `Cmd`/`Sub` and the
-/// terminal `Ui` constructors render into a gated module while their row
-/// requires nothing; `WebReq` requires `web` while its `dom` module is ungated.
-const ROW_GATE_DISAGREEMENTS: &[(&str, &str)] = &[
-    ("Cells", "the row requires nothing, yet `tui` is gated"),
-    ("CliApp", "the row requires nothing, yet `tea` is gated"),
-    (
-        "CliAttribute",
-        "the row requires nothing, yet `tui` is gated",
-    ),
-    ("CliLines", "the row requires nothing, yet `tui` is gated"),
-    ("Cmd", "the row requires nothing, yet `tea` is gated"),
-    ("Db", "the row requires nothing, yet `db` is gated"),
-    (
-        "Principal",
-        "the row requires nothing, yet `principal` is gated",
-    ),
-    ("Sub", "the row requires nothing, yet `tea` is gated"),
-    ("TuiApp", "the row requires nothing, yet `tea` is gated"),
-    (
-        "TuiAttribute",
-        "the row requires nothing, yet `tui` is gated",
-    ),
-    ("WebApp", "the row requires nothing, yet `tea` is gated"),
-    ("WebReq", "`dom` is ungated, yet the row requires `web`"),
-    ("WorkerApp", "the row requires nothing, yet `tea` is gated"),
-];
-
 /// One sample per leaf `IrType` whose node renders its own runtime type.
 fn gate_samples() -> Vec<IrType> {
     let unit = || Box::new(IrType::Unit);
@@ -2169,10 +2135,11 @@ fn row_disagreements(
 ///
 /// The leaf's runtime type comes from the runtime's `show_rows.rs` pins, which
 /// `emit_types.rs` holds equal to the backend's render; its module's gate is
-/// read from the runtime's `src/mod.rs`. A type parked in a gated sibling
-/// module would otherwise drag that module's dependencies into every program
-/// that merely names it. Moving `HttpMethod`'s row back to `http_client` must
-/// disagree.
+/// read from the runtime's `src/mod.rs`. A row requiring nothing for a type in
+/// a gated module lets a program that merely names it pass `ipe` and fail
+/// `cargo build`; a row requiring a feature for a type in an ungated module
+/// drags that feature's dependencies into every program that names it. Each
+/// row that once disagreed must disagree again when moved back.
 #[test]
 #[allow(clippy::expect_used)] // test scaffolding: the runtime crate's sources always read
 fn every_type_feature_row_matches_its_module_gate() {
@@ -2202,58 +2169,36 @@ fn every_type_feature_row_matches_its_module_gate() {
     }
 
     let found = row_disagreements(&rows, &pins, &gates, &table);
-    let disagreeing: BTreeSet<(&str, &str)> = found
-        .iter()
-        .map(|(leaf, reason)| (*leaf, reason.as_str()))
-        .collect();
-    let pinned: BTreeSet<(&str, &str)> = ROW_GATE_DISAGREEMENTS.iter().copied().collect();
-    assert_eq!(
-        disagreeing, pinned,
+    assert!(
+        found.is_empty(),
         "feature rows disagree with their module gates: {found:#?}"
     );
 
-    let mutated: Vec<(&'static str, Option<RuntimeFeatureId>)> = rows
-        .iter()
-        .map(|&(leaf, row)| {
-            let row = if leaf == "HttpMethod" {
-                Some(RuntimeFeatureId::HttpClient)
-            } else {
-                row
-            };
-            (leaf, row)
-        })
-        .collect();
-    assert!(
-        row_disagreements(&mutated, &pins, &gates, &table)
-            .iter()
-            .any(|(leaf, _)| *leaf == "HttpMethod"),
-        "an `HttpMethod` row requiring `http_client` must disagree with its ungated module"
-    );
-
-    // A second disagreement on an already pinned leaf is new: `Db` keeps
-    // disagreeing, for another reason, so only the exact pair catches it.
-    let reasons_moved = row_disagreements(
-        &with_row(&rows, "Db", Some(RuntimeFeatureId::Csv)),
-        &pins,
-        &gates,
-        &table,
-    );
-    let leaves = |found: &[(&'static str, String)]| -> BTreeSet<&'static str> {
-        found.iter().map(|(leaf, _)| *leaf).collect()
-    };
-    assert_eq!(
-        leaves(&reasons_moved),
-        leaves(&found),
-        "the `Db` mutation must keep the same leaves disagreeing"
-    );
-    let moved: BTreeSet<(&str, &str)> = reasons_moved
-        .iter()
-        .map(|(leaf, reason)| (*leaf, reason.as_str()))
-        .collect();
-    assert_ne!(
-        moved, pinned,
-        "a new reason on a pinned leaf must not hide behind the leaf's pin"
-    );
+    let refusals: &[(&str, Option<RuntimeFeatureId>)] = &[
+        ("HttpMethod", Some(RuntimeFeatureId::HttpClient)),
+        ("WebReq", Some(RuntimeFeatureId::Web)),
+        ("Principal", Some(RuntimeFeatureId::Server)),
+        ("Db", None),
+        ("Cmd", None),
+        ("Sub", None),
+        ("WebApp", None),
+        ("TuiApp", None),
+        ("CliApp", None),
+        ("WorkerApp", None),
+        ("Cells", None),
+        ("TuiAttribute", None),
+        ("CliLines", None),
+        ("CliAttribute", None),
+        ("Db", Some(RuntimeFeatureId::Csv)),
+    ];
+    for &(leaf, row) in refusals {
+        assert!(
+            row_disagreements(&with_row(&rows, leaf, row), &pins, &gates, &table)
+                .iter()
+                .any(|(name, _)| *name == leaf),
+            "a `{leaf}` row of {row:?} must disagree with its module gate"
+        );
+    }
 }
 
 /// `rows` with `leaf`'s feature row replaced by `row`.
@@ -2265,6 +2210,77 @@ fn with_row(
     rows.iter()
         .map(|&(name, old)| (name, if name == leaf { row } else { old }))
         .collect()
+}
+
+/// A program that only NAMES a gated type — a helper parameter, no kernel call
+/// and no `uses_*` flag — selects the feature that compiles the type's module.
+///
+/// The backend folds every type node through [`ir_type_feature_requirement`];
+/// a row that requires nothing for a type in a gated module would leave the
+/// feature off and the emitted crate failing `cargo build` after `ipe` exit 0.
+#[test]
+#[allow(clippy::expect_used)] // test scaffolding: a body-free program always builds its ctx
+fn a_type_only_mention_selects_its_module_feature() {
+    let mut interner = Interner::new();
+    let main = entry::intern_main(&mut interner);
+    let helper = interner.intern("helper").expect("intern helper");
+    let x = interner.intern("x").expect("intern x");
+    let unit = || Box::new(IrType::Unit);
+    let cells = IrType::Ui {
+        ctor: UiCtor::Cells,
+        msg: unit(),
+    };
+    let cases = [
+        (IrType::Cmd(unit()), "async"),
+        (IrType::Sub(unit()), "async"),
+        (IrType::WorkerApp, "async"),
+        (IrType::Db, "db-sqlite"),
+        (cells, "tui"),
+    ];
+    let bare = selected_type_only(&interner, main, helper, x, IrType::Unit);
+    for (_, feature) in &cases {
+        assert!(
+            !bare.contains(feature),
+            "a program naming no gated type must not select `{feature}`: {bare:?}"
+        );
+    }
+    for (ty, feature) in cases {
+        let features = selected_type_only(&interner, main, helper, x, ty.clone());
+        assert!(
+            features.contains(&feature),
+            "a program only naming {ty:?} must select `{feature}`: {features:?}"
+        );
+    }
+}
+
+/// The features a program selects whose one helper takes a `ty` parameter.
+#[allow(clippy::expect_used)] // test scaffolding: a body-free program always builds its ctx
+fn selected_type_only(
+    interner: &Interner,
+    main: ipe_intern::Symbol,
+    helper: ipe_intern::Symbol,
+    x: ipe_intern::Symbol,
+    ty: IrType,
+) -> Vec<&'static str> {
+    let mut module = module_for_mask(main, 0);
+    module.funcs.push(Func {
+        id: FuncId::from_raw(0),
+        name: helper,
+        home: ModPath(vec![main]),
+        type_params: vec![],
+        row_params: vec![],
+        params: vec![ipe_ir::Param::owned(x, ty)],
+        ret: IrType::Unit,
+        body: Expr::Unit,
+    });
+    let prog = Program {
+        imports_unsafe_submodule: false,
+        imported_web_capabilities: BTreeSet::new(),
+        modules: vec![module],
+    };
+    RustBackend::new(interner)
+        .runtime_feature_names(&prog)
+        .expect("runtime_feature_names")
 }
 
 #[path = "support/entry.rs"]

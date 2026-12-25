@@ -1314,20 +1314,6 @@ const RUNTIME_MOD_RS_JWT_APPEND: &str = "pub mod jwt;\npub use jwt::*;\n";
 /// declaration itself.
 const RUNTIME_MOD_RS_AUTH_APPEND: &str = "pub mod auth;\npub use auth::*;\n";
 
-/// Lines appended to `ipe_runtime/mod.rs` when the program uses
-/// `Ipe.Auth.subject` (or another `Principal`-touching kernel).
-///
-/// `principal.rs` (the opaque authenticated-subject newtype + its read
-/// accessors `principal_subject` / `principal_claim` / `principal_has_role` /
-/// `principal_member_of`) is vendored into every emitted crate but declared only
-/// on demand — a pure-CLI program that never reads a `Principal` keeps it out of
-/// the module namespace (`dead_code`). Every accessor emitted as a bare kernel
-/// name (`kernel_name` → `def().runtime_fn`) must be re-exported here, or the
-/// emitted `main.rs` call fails E0425 despite `ipe` exit 0 (SEAL breach).
-const RUNTIME_MOD_RS_PRINCIPAL_APPEND: &str = "pub mod principal;\npub use principal::{\
-    Principal, principal_claim, principal_has_role, principal_member_of, principal_subject,\
-};\n";
-
 /// Lines appended to `ipe_runtime/mod.rs` when the program uses authenticated
 /// routes (`Ipe.Auth.subject` / an `authed_route` surface).
 ///
@@ -1335,9 +1321,8 @@ const RUNTIME_MOD_RS_PRINCIPAL_APPEND: &str = "pub mod principal;\npub use princ
 /// vendored into every emitted crate but declared only when the authed-route
 /// surface is in use — the store's `is_revoked` query is called from `server.rs`'s
 /// `authed_route` middleware, which is compiled in whenever a `Principal` is in
-/// scope. `revocation.rs` depends only on `crate::principal` (appended by
-/// [`RUNTIME_MOD_RS_PRINCIPAL_APPEND`] under the same gate) and `super::*`
-/// (the base module set) — no additional dependencies.
+/// scope. `revocation.rs` depends only on `crate::principal` and `super::*`
+/// (both in the base module set) — no additional dependencies.
 const RUNTIME_MOD_RS_REVOCATION_APPEND: &str = "pub mod revocation;\npub use revocation::*;\n";
 
 // ── Ipe.WebSocket — outbound WebSocket client ──────────────────────────
@@ -3093,17 +3078,6 @@ const MOD_APPENDS: &[ModAppend] = &[
         deps: &[crate_specs::BCRYPT, crate_specs::UUID],
     },
     ModAppend {
-        gate: |ctx| {
-            ctx.uses_principal
-                || ctx.uses_server
-                || ctx.uses_web
-                || ctx.uses_db
-                || ctx.reaches_jwt()
-        },
-        append: RUNTIME_MOD_RS_PRINCIPAL_APPEND,
-        deps: &[],
-    },
-    ModAppend {
         gate: |ctx| ctx.declares_revocation(),
         append: RUNTIME_MOD_RS_REVOCATION_APPEND,
         deps: &[],
@@ -3198,7 +3172,6 @@ const ALL_MOD_APPEND_TEXTS: &[&str] = &[
     RUNTIME_MOD_RS_SERVER_APPEND,
     RUNTIME_MOD_RS_WEBSOCKET_APPEND,
     RUNTIME_MOD_RS_AUTH_APPEND,
-    RUNTIME_MOD_RS_PRINCIPAL_APPEND,
     RUNTIME_MOD_RS_REVOCATION_APPEND,
     RUNTIME_MOD_RS_EMAIL_APPEND,
     RUNTIME_MOD_RS_LOCALE_APPEND,

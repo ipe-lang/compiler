@@ -47,6 +47,9 @@ pub mod scratch_host;
 pub mod path_core;
 pub mod path;
 pub mod redact;
+// The opaque authenticated `Principal` (std + `redact` only): declared on every
+// feature set, so a program that only names the type resolves it.
+pub mod principal;
 pub mod secret;
 pub mod app_config;
 pub mod set;
@@ -87,6 +90,9 @@ pub use log::*;
 pub use math::*;
 pub use money::*;
 pub use path::*;
+pub use principal::{
+    Principal, principal_claim, principal_has_role, principal_member_of, principal_subject,
+};
 pub use secret::*;
 pub use app_config::*;
 pub use set::*;

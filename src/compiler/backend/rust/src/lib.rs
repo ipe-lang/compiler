@@ -1449,8 +1449,8 @@ pub(crate) struct EmitCtx<'a> {
     /// `pub mod auth; pub use auth::*;` to the emitted `ipe_runtime/mod.rs`.
     pub(crate) uses_auth: bool,
     /// `true` when the program uses `Ipe.Auth.subject` (touches the opaque
-    /// `Principal`). When set, [`crate::project::emit_program`] appends
-    /// `pub mod principal;` to the emitted `ipe_runtime/mod.rs`.
+    /// `Principal`). When set, the emitted `ipe_runtime/mod.rs` declares the
+    /// `revocation` module; `principal` itself is in the base module set.
     pub(crate) uses_principal: bool,
     /// `true` when the program uses at least one outbound `Ipe.WebSocket`
     /// client kernel (`WebSocket.connect` / `send` / `close` / … or an `on*`
@@ -2437,34 +2437,63 @@ impl<'a> EmitCtx<'a> {
         // never drop one, and unions redundantly with the lowerer's body-position
         // walk (which routes the SAME SSOT), so a missed wiring in either side is
         // covered by the other.
-        let type_reqs = program_type_feature_requirements(program);
-        let has = |f: ipe_ir::RuntimeFeatureId| type_reqs.contains(&f);
-        let uses_json = uses_json || has(ipe_ir::RuntimeFeatureId::Json);
-        let uses_url = uses_url || has(ipe_ir::RuntimeFeatureId::Url);
-        let uses_secret = uses_secret || has(ipe_ir::RuntimeFeatureId::Secret);
-        let uses_decimal = uses_decimal || has(ipe_ir::RuntimeFeatureId::Decimal);
-        let uses_regex = uses_regex || has(ipe_ir::RuntimeFeatureId::Regex);
-        let uses_csv = uses_csv || has(ipe_ir::RuntimeFeatureId::Csv);
-        let uses_cache = uses_cache || has(ipe_ir::RuntimeFeatureId::CacheKernel);
-        let uses_websocket = uses_websocket || has(ipe_ir::RuntimeFeatureId::WebsocketClient);
-        let uses_email = uses_email || has(ipe_ir::RuntimeFeatureId::Email);
-        let uses_crypto_core = uses_crypto_core || has(ipe_ir::RuntimeFeatureId::CryptoCore);
-        let uses_db = uses_db || has(ipe_ir::RuntimeFeatureId::Db);
-        let uses_server = uses_server || has(ipe_ir::RuntimeFeatureId::Server);
-        let uses_http = uses_http || has(ipe_ir::RuntimeFeatureId::HttpClient);
-        let uses_web = uses_web || has(ipe_ir::RuntimeFeatureId::Web);
+        let (mut uses_json, mut uses_url, mut uses_secret, mut uses_decimal) =
+            (uses_json, uses_url, uses_secret, uses_decimal);
+        let (mut uses_regex, mut uses_csv, mut uses_cache, mut uses_websocket) =
+            (uses_regex, uses_csv, uses_cache, uses_websocket);
+        let (mut uses_email, mut uses_crypto_core, mut uses_db, mut uses_server) =
+            (uses_email, uses_crypto_core, uses_db, uses_server);
+        let (mut uses_http, mut uses_web, mut uses_tea, mut uses_tui) =
+            (uses_http, uses_web, uses_tea, uses_tui);
+        let mut uses_ui = uses_ui;
+        let mut type_reqs = BTreeSet::new();
+        visit_program_types(program, &mut |ty| {
+            if let Some(req) = ipe_ir::ir_type_feature_requirement(ty) {
+                type_reqs.insert(req);
+            }
+            // `WebReq` renders to `dom::req`, which the `ui` append declares.
+            uses_ui |= matches!(ty, IrType::WebReq);
+        });
+        // One arm per requirement, no wildcard: a new `RuntimeFeatureId` is a
+        // compile error here until its type-only reach selects its surface.
+        for req in type_reqs {
+            match req {
+                ipe_ir::RuntimeFeatureId::Json => uses_json = true,
+                ipe_ir::RuntimeFeatureId::Url => uses_url = true,
+                ipe_ir::RuntimeFeatureId::Secret => uses_secret = true,
+                ipe_ir::RuntimeFeatureId::Decimal => uses_decimal = true,
+                ipe_ir::RuntimeFeatureId::Regex => uses_regex = true,
+                ipe_ir::RuntimeFeatureId::Csv => uses_csv = true,
+                ipe_ir::RuntimeFeatureId::CacheKernel => uses_cache = true,
+                ipe_ir::RuntimeFeatureId::WebsocketClient => uses_websocket = true,
+                ipe_ir::RuntimeFeatureId::Email => uses_email = true,
+                ipe_ir::RuntimeFeatureId::CryptoCore => uses_crypto_core = true,
+                ipe_ir::RuntimeFeatureId::Db => uses_db = true,
+                ipe_ir::RuntimeFeatureId::Server => uses_server = true,
+                ipe_ir::RuntimeFeatureId::HttpClient => uses_http = true,
+                ipe_ir::RuntimeFeatureId::Web => uses_web = true,
+                ipe_ir::RuntimeFeatureId::Tea => uses_tea = true,
+                // The console shape already selects `tui` and declares the
+                // module; only a program with no terminal shape takes `tui`
+                // from a type alone.
+                ipe_ir::RuntimeFeatureId::Tui => uses_tui |= !uses_console,
+            }
+        }
         // A type-only reach that flips a reactor surface (`web` / `server` /
-        // `db` / `http` / `websocket` / `email`) must also force the reactor
-        // spine — the same surfaces the kernel-side union force above — or the
-        // emitted crate links a runtime module that parks on tokio without the
-        // reactor. Fold the newly-forced surfaces back in, fail-closed.
+        // `db` / `http` / `websocket` / `email` / `tea` / `tui`) must also force
+        // the reactor spine — the same surfaces the kernel-side union force
+        // above — or the emitted crate links a runtime module that parks on
+        // tokio without the reactor. Fold the newly-forced surfaces back in,
+        // fail-closed.
         let uses_async_runtime = uses_async_runtime
             || uses_db
             || uses_server
             || uses_web
             || uses_websocket
             || uses_http
-            || uses_email;
+            || uses_email
+            || uses_tea
+            || uses_tui;
 
         // Collect qualifying `Ipe.Ui` structural wrapper bodies: pure, single-kernel
         // layout builders whose bodies reduce to a `UiNode` / `UiTaggedNode` /
@@ -3975,12 +4004,12 @@ struct GenericLayout {
     inferred_tail: usize,
 }
 
-/// Fold every runtime-feature requirement a type's leaves declare into `out`, via
-/// the IR-crate SSOT [`ipe_ir::ir_type_feature_requirement`].
+/// Visit every node of `ty`, the node itself first, then each carried type.
 ///
 /// This is the type-side half of the feature closure: the selected feature set is
-/// the union of the per-leaf requirement over every [`IrType`] the emitter can
-/// spell. A carrier's own node requires nothing; its element leaves are reached by
+/// the union of the per-node requirement
+/// ([`ipe_ir::ir_type_feature_requirement`]) over every [`IrType`] the emitter can
+/// spell. Element leaves are reached by
 /// this total recursion (no wildcard arm — a new [`IrType`] variant is a compile
 /// error until it is descended here), so a gated leaf embedded anywhere in a
 /// program's TYPES forces its feature by construction. Composed with the lowerer's
@@ -3989,10 +4018,8 @@ struct GenericLayout {
 /// property that makes "a gated type emitted without its feature" unrepresentable
 /// (the `Url`/`ImageSrc` breach class).
 #[allow(clippy::too_many_lines)] // one arm per IrType variant, deliberately exhaustive
-fn collect_type_feature_requirements(ty: &IrType, out: &mut BTreeSet<ipe_ir::RuntimeFeatureId>) {
-    if let Some(req) = ipe_ir::ir_type_feature_requirement(ty) {
-        out.insert(req);
-    }
+fn visit_type_nodes(ty: &IrType, visit: &mut impl FnMut(&IrType)) {
+    visit(ty);
     match ty {
         // Non-carrier leaves: no nested `IrType` to descend.
         IrType::Int
@@ -4074,74 +4101,72 @@ fn collect_type_feature_requirements(ty: &IrType, out: &mut BTreeSet<ipe_ir::Run
         | IrType::Set(inner)
         | IrType::WebRoute(inner)
         | IrType::Ui { msg: inner, .. }
-        | IrType::List(inner) => collect_type_feature_requirements(inner, out),
+        | IrType::List(inner) => visit_type_nodes(inner, visit),
         // Two-payload carriers.
         IrType::Result(a, b) | IrType::Dict(a, b) | IrType::CustomElement { down: a, up: b } => {
-            collect_type_feature_requirements(a, out);
-            collect_type_feature_requirements(b, out);
+            visit_type_nodes(a, visit);
+            visit_type_nodes(b, visit);
         }
         // Function carriers, all three boxing families.
         IrType::Fun(params, ret)
         | IrType::SharedFun(params, ret)
         | IrType::FnOnceChain(params, ret) => {
             for p in params {
-                collect_type_feature_requirements(p, out);
+                visit_type_nodes(p, visit);
             }
-            collect_type_feature_requirements(ret, out);
+            visit_type_nodes(ret, visit);
         }
         IrType::Tuple(elems) => {
             for e in elems {
-                collect_type_feature_requirements(e, out);
+                visit_type_nodes(e, visit);
             }
         }
         IrType::Record(fields) => {
             for f in fields.values() {
-                collect_type_feature_requirements(f, out);
+                visit_type_nodes(f, visit);
             }
         }
         IrType::Enum { args, .. } => {
             for a in args {
-                collect_type_feature_requirements(a, out);
+                visit_type_nodes(a, visit);
             }
         }
     }
 }
 
-/// The union of runtime-feature requirements declared by every [`IrType`] the
-/// emitter can spell in `program`'s TYPE declarations and signatures — the
-/// backend-side type-closure that closes the SEAL blind spot by construction (a
+/// Visit every node of every [`IrType`] the emitter can spell in `program`'s
+/// TYPE declarations and signatures. Folding the per-node feature requirement
+/// over it is the backend-side type-closure that closes the SEAL blind spot by construction (a
 /// gated type in an enum payload / record field / signature forces its feature
 /// even when no kernel is called and the lowerer's per-module flag was not set).
 /// It walks the same surfaces the record-shape prepass does (function params /
 /// return, `module.records`, enum-variant payloads); body-position type mentions
 /// are folded by the lowerer through the same SSOT.
-fn program_type_feature_requirements(program: &Program) -> BTreeSet<ipe_ir::RuntimeFeatureId> {
-    let mut out = BTreeSet::new();
+fn visit_program_types(program: &Program, visit: &mut impl FnMut(&IrType)) {
     for module in &program.modules {
         for func in &module.funcs {
             for ipe_ir::Param { ty, .. } in &func.params {
-                collect_type_feature_requirements(ty, &mut out);
+                visit_type_nodes(ty, visit);
             }
-            collect_type_feature_requirements(&func.ret, &mut out);
+            visit_type_nodes(&func.ret, visit);
             for row in &func.row_params {
                 for ty in row.fields.values() {
-                    collect_type_feature_requirements(ty, &mut out);
+                    visit_type_nodes(ty, visit);
                 }
             }
         }
         for ty in &module.records {
-            collect_type_feature_requirements(ty, &mut out);
+            visit_type_nodes(ty, visit);
         }
         for ty in &module.types {
             let TypeDef::Enum(def) = ty;
             for variant in &def.variants {
                 for field_ty in &variant.fields {
-                    collect_type_feature_requirements(field_ty, &mut out);
+                    visit_type_nodes(field_ty, visit);
                 }
             }
         }
     }
-    out
 }
 
 /// True when `ty` is a monomorphic leaf that carries no record shape of its own

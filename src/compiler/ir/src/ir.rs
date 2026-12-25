@@ -358,9 +358,8 @@ pub struct Module {
     /// `true` when the lowerer detected an `Ipe.Auth.subject` call (any kernel
     /// that touches the opaque `Principal` runtime type).
     ///
-    /// The backend reads this flag to append `pub mod principal;` to the emitted
-    /// `ipe_runtime/mod.rs` so the `Principal` type + `principal_subject`
-    /// accessor resolve.
+    /// The backend reads this flag to declare the `revocation` runtime module;
+    /// `principal` itself is in the base module set.
     pub uses_principal: bool,
     /// `true` when the lowerer detected at least one outbound
     /// `Ipe.WebSocket` client kernel call (`WebSocket.connect` /
@@ -2576,7 +2575,7 @@ pub fn ir_type_is_serde(ty: &IrType, enum_serde: &impl Fn(&ModPath, Symbol) -> b
 /// deliberately provider-agnostic: it names only the runtime cargo features a
 /// *type mention* can force (the leaf renders to an `ipe_runtime::<module>` path
 /// the runtime crate `#[cfg(feature = …)]`-gates), NOT the kernel-call or
-/// build-mode features (`async`, `debugger`) that no type carries. The backend
+/// build-mode features (`debugger`) that no type carries. The backend
 /// maps each variant to its concrete `RuntimeFeature` at the SSOT boundary
 /// ([`RuntimeFeatureId::feature_name`] is that exact cargo name), so the IR crate
 /// stays free of a backend dependency while the mapping remains a total function
@@ -2606,8 +2605,8 @@ pub enum RuntimeFeatureId {
     Email,
     /// `crypto-core` — the `ipe_runtime::crypto_core::{Key, Mac}` typed newtypes.
     CryptoCore,
-    /// `db` — the `ipe_runtime::db`/`dsn`/`external_conn` types (`SqlFragment`,
-    /// `Dsn`, the external `Connection` handle).
+    /// `db` — the `ipe_runtime::db`/`dsn`/`external_conn` types (the `Db` pool,
+    /// `SqlFragment`, `Dsn`, the external `Connection` handle).
     Db,
     /// `server` — the `ipe_runtime::server`/`server_stream` opaque handles
     /// (`ServerRequest` / `ServerResponse` / `ServerRoute` / `ServerCookie` /
@@ -2617,8 +2616,13 @@ pub enum RuntimeFeatureId {
     /// `http_client` — the `ipe_runtime::http_client::HttpRequest` outbound-client
     /// type.
     HttpClient,
-    /// `web` — the `ipe_runtime::web::{WebReq, route::Route}` app types.
+    /// `web` — the `ipe_runtime::web::route::Route` table type.
     Web,
+    /// `async` — the tokio spine the `ipe_runtime::tea` module compiles under:
+    /// the `Cmd` / `Sub` effect carriers and the shape app handles.
+    Tea,
+    /// `tui` — the `ipe_runtime::tui` terminal views and attributes.
+    Tui,
 }
 
 impl RuntimeFeatureId {
@@ -2644,6 +2648,8 @@ impl RuntimeFeatureId {
             Self::Server => "server",
             Self::HttpClient => "http_client",
             Self::Web => "web",
+            Self::Tea => "async",
+            Self::Tui => "tui",
         }
     }
 }
@@ -2735,8 +2741,26 @@ pub const fn ir_type_feature_requirement(ty: &IrType) -> Option<RuntimeFeatureId
         // ── `http_client` — the outbound-client request type ─────────────────
         // It renders behind `pub use http_client::*` (gated `http_client`).
         IrType::HttpRequest => Some(RuntimeFeatureId::HttpClient),
-        // ── `web` — the Live web app request + route types ───────────────────
-        IrType::WebReq | IrType::WebRoute(_) => Some(RuntimeFeatureId::Web),
+        // ── `web` — the Live web app route table ─────────────────────────────
+        // `WebReq` is not here: it renders to the ungated `dom::req` module.
+        IrType::WebRoute(_) => Some(RuntimeFeatureId::Web),
+        // ── `db` — the app connection pool ───────────────────────────────────
+        // `Db` renders `ipe_runtime::db::Db`, inside the `db`-gated module.
+        IrType::Db => Some(RuntimeFeatureId::Db),
+        // ── `async` — the `tea` module (gated on tokio) ──────────────────────
+        // The effect carriers render the module's `IpeCmd` / `IpeSub`; their
+        // message type is visited by the transitive walk.
+        IrType::Cmd(_)
+        | IrType::Sub(_)
+        | IrType::WebApp
+        | IrType::TuiApp
+        | IrType::CliApp
+        | IrType::WorkerApp => Some(RuntimeFeatureId::Tea),
+        // ── `tui` — the terminal views and attributes ────────────────────────
+        IrType::Ui {
+            ctor: UiCtor::Cells | UiCtor::TuiAttribute | UiCtor::CliLines | UiCtor::CliAttribute,
+            ..
+        } => Some(RuntimeFeatureId::Tui),
         // ── ungated leaves: primitives, always-compiled runtime types, and the
         // transparent CARRIERS (their own node renders to an ungated container;
         // element leaves are visited by the transitive walk, not here). ────────
@@ -2747,9 +2771,6 @@ pub const fn ir_type_feature_requirement(ty: &IrType) -> Option<RuntimeFeatureId
         | IrType::Char
         | IrType::Unit
         | IrType::Bytes
-        // `Db` (the app connection pool) is re-exported ungated; the `db`-gated
-        // reach is the `SqlFragment` / `Dsn` / `Connection` set above.
-        | IrType::Db
         | IrType::BackoffStrategy
         // `SessionHandle` renders to a plain `i64` (the session-registry key) — no
         // gated runtime type, so it is ungated like the primitives.
@@ -2764,7 +2785,11 @@ pub const fn ir_type_feature_requirement(ty: &IrType) -> Option<RuntimeFeatureId
         | IrType::PanicInfo
         | IrType::TypeInfo
         | IrType::Path
+        // `Principal` renders to the always-compiled, dependency-free
+        // `principal` module.
         | IrType::Principal
+        // `WebReq` renders to the always-compiled `dom::req` module.
+        | IrType::WebReq
         // The runtime-config carrier + its phantom shape markers render to the
         // always-compiled `app_config` module.
         | IrType::Setting
@@ -2777,14 +2802,20 @@ pub const fn ir_type_feature_requirement(ty: &IrType) -> Option<RuntimeFeatureId
         // always-compiled `system` module.
         | IrType::ProcessRunWithCfg
         | IrType::ProcessRunInPtyCfg
-        // The shape app leaves render to the always-compiled `tea` module.
-        | IrType::WebApp
-        | IrType::TuiApp
-        | IrType::CliApp
-        | IrType::WorkerApp
-        // The `Ipe.Ui` / `Ipe.Html` carriers render to the always-compiled
+        // The other `Ipe.Ui` / `Ipe.Html` carriers render to the always-compiled
         // `ui` / `html` modules; their message parameter is visited by the walk.
-        | IrType::Ui { .. }
+        | IrType::Ui {
+            ctor:
+                UiCtor::Html
+                | UiCtor::Element
+                | UiCtor::UiAttribute
+                | UiCtor::HtmlAttribute
+                | UiCtor::HtmlEvent
+                | UiCtor::Label
+                | UiCtor::Placeholder
+                | UiCtor::RadioOption,
+            ..
+        }
         | IrType::UiPlain(_)
         // The widget handle renders to the always-compiled `ui::widget` module.
         | IrType::CustomElement { .. }
@@ -2795,8 +2826,6 @@ pub const fn ir_type_feature_requirement(ty: &IrType) -> Option<RuntimeFeatureId
         // Transparent carriers + effect wrappers: the node renders to an ungated
         // container / alias; the transitive walk visits the carried leaves.
         | IrType::Task(_)
-        | IrType::Cmd(_)
-        | IrType::Sub(_)
         | IrType::Maybe(_)
         | IrType::List(_)
         | IrType::Set(_)
