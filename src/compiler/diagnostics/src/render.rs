@@ -1233,6 +1233,9 @@ fn lower_prose(msg: &LowerError) -> String {
         LowerError::PageLinkTableNotAppRoutes => {
             "This `Web.pageLink` names another route table than the app's `routes`.".to_string()
         }
+        LowerError::UndecodableFormHandler { .. } => {
+            "A submitted form cannot be decoded into this handler's argument.".to_string()
+        }
         LowerError::CalleeBoundUnmet { callee, demand, .. } => format!(
             "`{callee}` {} the value it is given, and this value cannot be {}.",
             demand.phrase(),
@@ -2772,6 +2775,12 @@ fn lower_label(msg: &LowerError) -> String {
         LowerError::PageLinkTableNotAppRoutes => {
             "a `Web.pageLink` table is not the routed app's `routes` binding".to_string()
         }
+        LowerError::UndecodableFormHandler { call, field } => match field {
+            Some(field) => format!(
+                "the `{call}` handler's record field `{field}` is not a type a form value decodes to"
+            ),
+            None => format!("the `{call}` handler's argument is not a record a form decodes to"),
+        },
         LowerError::CalleeBoundUnmet {
             callee,
             demand,

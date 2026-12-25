@@ -729,6 +729,10 @@ code! {
     /// a `Web.pageLink` table is not the one table of the program: the routed
     /// app's `routes` binding, or the table every other page link names.
     IPE_L0166 = "IPE-L0166", "a `Web.pageLink` table is not the routed app's `routes` binding", "IPE-L0166";
+    /// an `onSubmit` handler takes an argument the form decoder cannot build:
+    /// a record field that is not a text-parsed scalar or a `Maybe` of one, or
+    /// an argument that is not a record.
+    IPE_L0167 = "IPE-L0167", "an `onSubmit` handler's argument cannot be decoded from a form", "IPE-L0167";
     /// expression nests too deeply for the backend
     IPE_L0200 = "IPE-L0200", "expression nests too deeply for the backend", "IPE-L0200";
     /// a type nests too deeply for the backend

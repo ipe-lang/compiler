@@ -12186,6 +12186,23 @@ fn apply_pad(call: Expr, pad: &[(Symbol, IrType)]) -> Expr {
     }
 }
 
+/// Whether a record field of type `ty` decodes from one submitted form value:
+/// a text-parsed scalar, or a `Maybe` of one (absent or empty is `Nothing`).
+fn is_form_field_type(ty: &IrType) -> bool {
+    match ty {
+        IrType::Maybe(inner) => is_form_scalar(inner),
+        other => is_form_scalar(other),
+    }
+}
+
+/// A scalar the form decoder parses from one text value.
+const fn is_form_scalar(ty: &IrType) -> bool {
+    matches!(
+        ty,
+        IrType::Str | IrType::Int | IrType::Float | IrType::Bool | IrType::Char
+    )
+}
+
 /// Fail-closed SEAL gate for a point-free / partially-applied accessor-typed
 /// `Store.*` placeholder kernel (`Store.eq`, `Store.serial`, …). These leaves
 /// have no runtime function — the accessor-intercept rewrites the SATURATED
@@ -27442,10 +27459,45 @@ impl<'a> Lowerer<'a> {
                 "no solved type for an onSubmit handler argument",
             )
         })?;
-        Ok(if matches!(handler_ty, Ty::Fun(_, _)) {
+        Ok(if let Ty::Fun(param, _) = &handler_ty {
+            self.check_form_decodable(callee, param, handler.span)?;
             OnFormKind::Decoder
         } else {
             OnFormKind::FixedValue
+        })
+    }
+
+    /// Refuse an `onSubmit` handler whose argument the runtime's form decoder
+    /// cannot build, so the program fails here rather than at `cargo build`
+    /// (the emitted `T: DeserializeOwned` bound) or at submit time.
+    ///
+    /// A form posts named text values, so the decodable arguments are `()`,
+    /// an open argument the handler ignores, and a record whose every field is
+    /// a text-parsed scalar (`String`, `Int`, `Float`, `Bool`, `Char`) or a
+    /// `Maybe` of one. A function's own type parameter (a polymorphic
+    /// pass-through) is left to its instantiation. [IPE-L0167]
+    fn check_form_decodable(&self, callee: &Callee, param: &Ty, span: Span) -> DResult<()> {
+        let refused = match self.ir_type_from_ty_json(param, span)? {
+            IrType::Unit | IrType::Json | IrType::Generic(_) => return Ok(()),
+            IrType::Record(fields) => match fields.iter().find(|(_, ty)| !is_form_field_type(ty)) {
+                None => return Ok(()),
+                Some((name, _)) => Some(Box::<str>::from(self.resolve(*name)?)),
+            },
+            _ => None,
+        };
+        let call = match callee {
+            Callee::Kernel(k) => {
+                let d = k.decl();
+                format!("{}.{}", d.qualifier, d.name).into_boxed_str()
+            }
+            _ => Box::from("onSubmit"),
+        };
+        Err(Diagnostic::Lower {
+            span,
+            msg: LowerError::UndecodableFormHandler {
+                call,
+                field: refused,
+            },
         })
     }
 
