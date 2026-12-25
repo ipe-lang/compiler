@@ -1181,6 +1181,8 @@ messages! {
     cli_unknown_command_line(attempted) = "cli-unknown-command-line";
     /// The near-miss suggestion offered for an unknown command.
     cli_unknown_command_suggestion(sugg) = "cli-unknown-command-suggestion";
+    /// The line under the command list, pointing at the per-command pages.
+    help_command_footer = "help-command-footer";
     /// A missing-file `Io` error.
     cli_io_not_found(path) = "cli-io-not-found";
     /// A non-missing-file `Io` error.

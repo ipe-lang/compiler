@@ -1063,7 +1063,11 @@ unknown command `{attempted}`
 
 ## cli-unknown-command-suggestion
 
-= help: maybe `{sugg}`?
+= help: maybe `ipe {sugg}`?
+
+## help-command-footer
+
+`ipe <command> --help` shows a command's arguments and options.
 
 ## cli-io-not-found
 

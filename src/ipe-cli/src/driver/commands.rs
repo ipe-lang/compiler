@@ -4145,12 +4145,26 @@ fn ranked_names(
     universe: impl IntoIterator<Item = &'static str>,
     cap: NonZeroU8,
 ) -> Vec<&'static str> {
+    ranked_targets(
+        attempted,
+        universe.into_iter().map(|name| (name, name)),
+        cap,
+    )
+}
+
+/// [`ranked_names`] over `(spelling, target)` pairs: the targets whose nearest
+/// spelling the ranker finds near `attempted`.
+fn ranked_targets(
+    attempted: &str,
+    universe: impl IntoIterator<Item = (&'static str, &'static str)>,
+    cap: NonZeroU8,
+) -> Vec<&'static str> {
     let Ok(query) = suggest::Query::parse(attempted, suggest::Shape::Flat) else {
         return Vec::new();
     };
     let spellings = universe
         .into_iter()
-        .map(|text| suggest::Spelling { text, target: text });
+        .map(|(text, target)| suggest::Spelling { text, target });
     let policy = suggest::Policy {
         cap: suggest::Cap::new(cap),
         threshold: suggest::Threshold::Relative,
@@ -4162,11 +4176,12 @@ fn ranked_names(
         .collect()
 }
 
-/// The known command nearest `attempted` — the "maybe ...?" hint for a
-/// mistyped command. `None` when nothing is close enough, so a wildly
-/// different token gets only the help screen, not a misleading guess.
+/// The invocation (the words after `ipe`) nearest `attempted` — the "maybe
+/// ...?" hint for a mistyped command, grouped verbs included (`dev build`).
+/// `None` when nothing is close enough, so a wildly different token gets only
+/// the help screen, not a misleading guess.
 pub fn nearest_command(attempted: &str) -> Option<&'static str> {
-    ranked_names(attempted, help::command_names(), NonZeroU8::MIN)
+    ranked_targets(attempted, help::command_spellings(), NonZeroU8::MIN)
         .into_iter()
         .next()
 }

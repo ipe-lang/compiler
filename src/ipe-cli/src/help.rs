@@ -21,6 +21,7 @@ use std::io::IsTerminal;
 use crate::CliError;
 use crate::help_page::{self, CommandText, SectionText};
 use crate::style::{Palette, gutter};
+use crate::text;
 use crate::verb::{Umbrella, Verb};
 
 /// A command's dispatch handler: it receives the arguments after the command
@@ -570,6 +571,27 @@ pub fn command_names() -> Vec<&'static str> {
     COMMANDS.iter().map(|c| c.name).collect()
 }
 
+/// Every way a command may be meant, each paired with the invocation (the words
+/// after `ipe`) it stands for: a command or group name, a word of a hyphenated
+/// name, and a grouped verb's word or help key.
+///
+/// The spelling universe of the unknown-command suggestion. A spelling is a
+/// hint only: none of them dispatches.
+pub(crate) fn command_spellings() -> impl Iterator<Item = (&'static str, &'static str)> {
+    let names = COMMANDS
+        .iter()
+        .map(|c| c.name)
+        .chain(GROUPS.iter().map(Group::name));
+    let words = names
+        .clone()
+        .flat_map(|name| name.split('-').map(move |word| (word, name)));
+    let verbs = members().flat_map(|m| {
+        let invocation = m.verb.name();
+        [(m.verb.sub(), invocation), (m.verb.help_key(), invocation)]
+    });
+    names.map(|name| (name, name)).chain(words).chain(verbs)
+}
+
 /// Every documented page key: each top-level command name, then each grouped
 /// verb's help key (`dev-build`).
 ///
@@ -754,16 +776,13 @@ fn command_line(name: &str, args: &str, p: &Palette) -> String {
 fn render_top_level(p: &Palette) -> String {
     let mut out = String::new();
 
-    // The full list: every command by section, each shown as a ready-to-run
-    // `ipe <command> --help`. The `--help` suffix aligns into one column within
-    // the section (names padded to the section's widest) so the lines read as a
-    // tidy block the reader can copy verbatim.
+    // Every command by section, each with its page's summary line, aligned into
+    // one column within the section.
     for section in &sections() {
         out.push('\n');
         let _ = writeln!(out, "{}{}{}", p.bold, section.title, p.reset);
-        // A section entry names either a command or a group; both render as a
-        // ready-to-run `ipe <name> --help` line. Width is measured across every
-        // listed name so the `--help` suffix aligns into one column.
+        // A section entry names either a command or a group. Width is measured
+        // across every listed name so the summaries align.
         let name_w = section
             .commands
             .iter()
@@ -776,20 +795,21 @@ fn render_top_level(p: &Palette) -> String {
             if find(name).is_some_and(|c| c.hidden) {
                 continue;
             }
-            // A group has no `Command` entry; it is still a valid `--help` node.
-            if find(name).is_none() && find_group(name).is_none() {
+            let Some(summary) = node_summary(name) else {
                 continue;
-            }
+            };
             let pad = " ".repeat(name_w.saturating_sub(name.len()));
-            let _ = writeln!(
-                out,
-                "  {}ipe {}{}{pad}  {}--help{}",
-                p.yellow, name, p.reset, p.dim, p.reset,
-            );
+            let _ = writeln!(out, "  {}ipe {name}{}{pad}  {summary}", p.yellow, p.reset);
         }
     }
+    let _ = writeln!(out, "\n{}{}{}", p.dim, text::help_command_footer(), p.reset);
 
     gutter(&out)
+}
+
+/// The summary line of a top-level node, a command or a group.
+fn node_summary(name: &str) -> Option<&'static str> {
+    command_summary(name).or_else(|| find_group(name).map(Group::summary))
 }
 
 /// Emit the full command grammar as a compact JSON object (schema `"ipe.cli.help/1"`).
@@ -1155,31 +1175,48 @@ mod tests {
     }
 
     #[test]
-    fn section_commands_show_an_aligned_help_suffix() {
+    fn section_commands_show_an_aligned_summary_column() {
         let plain = render_top_level(&Palette::PLAIN);
         for section in &sections() {
-            // Every command line in a section carries a copy-pasteable `--help`,
-            // and within the section the `--help` column is vertically aligned.
-            let mut help_columns = Vec::new();
+            let mut summary_columns = Vec::new();
             for &name in &section.commands {
                 let needle = format!("ipe {name} ");
-                let col = plain
-                    .lines()
-                    .find(|l| l.trim_start().starts_with(&needle))
-                    .and_then(|l| l.find("--help"));
+                let col = node_summary(name).and_then(|summary| {
+                    plain
+                        .lines()
+                        .find(|l| l.trim_start().starts_with(&needle))
+                        .and_then(|l| l.find(summary))
+                });
                 assert!(
                     col.is_some(),
-                    "`ipe {name}` in {} must render a copy-pasteable --help suffix",
+                    "`ipe {name}` in {} must show its summary",
                     section.title
                 );
-                help_columns.extend(col);
+                summary_columns.extend(col);
             }
             assert!(
-                help_columns
+                summary_columns
                     .windows(2)
                     .all(|w| matches!(w, [a, b] if a == b)),
-                "`--help` column misaligned in section {}: {help_columns:?}",
+                "summary column misaligned in section {}: {summary_columns:?}",
                 section.title
+            );
+        }
+    }
+
+    #[test]
+    fn every_command_has_a_summary_line() {
+        let groups = GROUPS.iter().map(Group::name);
+        for name in command_names().into_iter().chain(groups) {
+            assert!(
+                node_summary(name).is_some_and(|s| !s.trim().is_empty()),
+                "`ipe {name}` has no summary line"
+            );
+        }
+        for key in documented_command_keys() {
+            assert!(
+                command_summary(key).is_some_and(|s| !s.trim().is_empty()),
+                "`{key}` has no summary line"
             );
         }
     }

@@ -1014,7 +1014,13 @@ fn a_mistyped_command_names_its_nearest_command() {
 }
 
 #[test]
-fn a_wildly_different_command_gets_no_guess() {
+fn typo_suggests_grouped_verb() {
+    assert_eq!(nearest_command("buld"), Some("dev build"));
+    assert_eq!(nearest_command("check"), Some("type-check"));
+}
+
+#[test]
+fn far_token_suggests_nothing() {
     assert_eq!(nearest_command("definitely-not-a-command"), None);
     assert_eq!(nearest_command("zq"), None);
 }
