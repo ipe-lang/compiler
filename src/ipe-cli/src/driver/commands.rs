@@ -1,6 +1,6 @@
 use super::{
     BuildOptions, BundleFinish, BundleHost, CliError, EmittedCrate, OutTarget, PackageFrontEnd,
-    RuntimeContext, RuntimeEmit, SettingsSource, apply_fixes_cmd, attribute_canon_errors,
+    Packaged, RuntimeContext, RuntimeEmit, SettingsSource, apply_fixes_cmd, attribute_canon_errors,
     attribute_post_link_error, bluegreen_enabled, build_held_into, build_root_into,
     bundle_delivery, compile_prepared, create_source_root, emit_machine_error, emit_permissions,
     find_manifest_for_ipe_file, frame_infer_error, gate_decoder_pipelines, home_to_source_map,
@@ -1074,8 +1074,55 @@ fn admit_dev_build(
 pub struct BuildSuccess {
     /// The entry source file that was compiled.
     entry: String,
-    /// The output directory holding the emitted Rust project.
+    /// The output directory holding the emitted Rust project, or the root of
+    /// the packaged bundle.
     out_dir: PathBuf,
+    /// The OS a packaged bundle is for, `None` for any other build.
+    bundle_os: Option<&'static str>,
+}
+
+impl BuildSuccess {
+    /// The outcome of a build that packaged `entry` into a host bundle.
+    #[must_use]
+    pub fn bundled(entry: String, packaged: Packaged) -> Self {
+        Self {
+            entry,
+            out_dir: packaged.root,
+            bundle_os: Some(packaged.os),
+        }
+    }
+
+    /// The machine success record of this build, `None` when `format` reports
+    /// none.
+    ///
+    /// `--json` is one object naming the entry and the output. `--plain` is one
+    /// flush-left line, `<bundle>\t<os>`, for a packaged bundle only.
+    #[must_use]
+    pub fn machine_record(&self, format: cli_args::OutputFormat) -> Option<String> {
+        match format {
+            cli_args::OutputFormat::Human => None,
+            cli_args::OutputFormat::Plain => self
+                .bundle_os
+                .map(|os| format!("{}\t{os}\n", plain_field(&self.out_dir))),
+            cli_args::OutputFormat::Json => {
+                let json = serde_json::json!({
+                    "status": "ok",
+                    "entry": self.entry,
+                    "out": self.out_dir.to_string_lossy(),
+                });
+                Some(format!("{json}\n"))
+            }
+        }
+    }
+}
+
+/// `path` as one field of a `--plain` record: a control character becomes a
+/// space, so the record stays one line of the fields it names.
+fn plain_field(path: &Path) -> String {
+    path.to_string_lossy()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1092,14 +1139,8 @@ pub fn run_build(rest: &[String]) -> Result<(), CliError> {
             emit_machine_error(format, Verb::DEV_BUILD.name(), &e)
         }),
         Ok(success) => {
-            if format == cli_args::OutputFormat::Json {
-                // Machine-readable success: one JSON object to stdout.
-                let json = serde_json::json!({
-                    "status": "ok",
-                    "entry": success.entry,
-                    "out": success.out_dir.to_string_lossy(),
-                });
-                screen::emit_machine(screen::Stream::Stdout, &format!("{json}\n"));
+            if let Some(record) = success.machine_record(format) {
+                screen::emit_machine(screen::Stream::Stdout, &record);
             }
             // Human progress line already printed inside run_build_body.
             Ok(())
@@ -1132,6 +1173,7 @@ pub fn run_build_body(rest: &[String]) -> Result<BuildSuccess, CliError> {
             return Ok(BuildSuccess {
                 entry: args.entry.unwrap_or_else(|| ".".to_owned()),
                 out_dir: PathBuf::new(),
+                bundle_os: None,
             });
         }
         cli_args::BuildMode::Emit {
@@ -1205,11 +1247,9 @@ pub fn run_build_body(rest: &[String]) -> Result<BuildSuccess, CliError> {
         DevRoute::Bundle(host) => {
             // The bundle writes under the root `--out` names, as every dev build does.
             let output = resolve_output_root(out.as_deref(), manifest)?;
-            bundle_delivery(host, BundleFinish::Dev { output }, &held)?.announce();
-            return Ok(BuildSuccess {
-                entry,
-                out_dir: PathBuf::new(),
-            });
+            let packaged = bundle_delivery(host, BundleFinish::Dev { output }, &held)?;
+            packaged.announce(args.format);
+            return Ok(BuildSuccess::bundled(entry, packaged));
         }
         DevRoute::Compile(compile_target) => compile_target,
     };
@@ -1309,7 +1349,11 @@ pub fn run_build_body(rest: &[String]) -> Result<BuildSuccess, CliError> {
             ),
         );
     }
-    Ok(BuildSuccess { entry, out_dir })
+    Ok(BuildSuccess {
+        entry,
+        out_dir,
+        bundle_os: None,
+    })
 }
 
 /// How [`compile_and_finalize_native_build`] runs `cargo build`.
@@ -1989,9 +2033,7 @@ pub fn release_pipeline(
                     },
                     &held,
                 )?;
-                if args.format == cli_args::OutputFormat::Human {
-                    packaged.announce();
-                }
+                packaged.announce(args.format);
                 let artifact = ReleasedArtifact {
                     path: packaged.root,
                     target: packaged.os,
@@ -2524,11 +2566,7 @@ pub fn release_record(
     match format {
         cli_args::OutputFormat::Human => None,
         cli_args::OutputFormat::Plain => {
-            let path: String = path
-                .chars()
-                .map(|c| if c.is_control() { ' ' } else { c })
-                .collect();
-            Some(format!("{path}\t{bytes}\t{target}\n"))
+            Some(format!("{}\t{bytes}\t{target}\n", plain_field(artifact)))
         }
         cli_args::OutputFormat::Json => {
             let payload = cli_args::json::object(&[

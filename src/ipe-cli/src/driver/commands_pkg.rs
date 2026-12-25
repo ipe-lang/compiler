@@ -450,11 +450,23 @@ pub struct Packaged {
 }
 
 impl Packaged {
-    /// Show the summary.
-    pub fn announce(&self) {
-        crate::screen::Screen::new(crate::screen::Stream::Stdout)
-            .line(crate::screen::Tone::Text, &self.summary)
-            .emit();
+    /// The summary shown in `format`, `None` in a machine layout, which
+    /// reports the bundle as a record instead.
+    #[must_use]
+    pub fn human_summary(&self, format: crate::cli_args::OutputFormat) -> Option<&str> {
+        match format {
+            crate::cli_args::OutputFormat::Human => Some(&self.summary),
+            crate::cli_args::OutputFormat::Plain | crate::cli_args::OutputFormat::Json => None,
+        }
+    }
+
+    /// Show the summary, in the human layout only.
+    pub fn announce(&self, format: crate::cli_args::OutputFormat) {
+        if let Some(summary) = self.human_summary(format) {
+            crate::screen::Screen::new(crate::screen::Stream::Stdout)
+                .line(crate::screen::Tone::Text, summary)
+                .emit();
+        }
     }
 }
 
