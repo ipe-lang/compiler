@@ -141,7 +141,8 @@ checks:
       reparse-point-refusing file operations, the runtime's fail-closed
       root-confined read, the terminal drivers' console stop-signal relay,
       the SQLite location proof's profile confinement and other
-      Windows-only refusals ship rather than rot unbuilt.
+      Windows-only refusals ship rather than rot unbuilt; `ipe_sandbox` also
+      builds there, tests included, with warnings denied.
   - context: quick-check
     disposition: gate
     producer: ci.yml
