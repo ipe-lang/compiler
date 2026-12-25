@@ -87,53 +87,17 @@ fn resolve_and_add_within(
 ) -> Result<(), CliError> {
     let name = package_name.as_str();
     // Trust-verification ordering INVARIANT: nothing is installed or recorded
-    // until BOTH the publisher signature (if any) and the pinned content hash
-    // have verified against the FETCHED tree. Both read ONE budgeted walk of
-    // that tree (`tree`): the signed subject digest must equal it, and so must
-    // the pinned `sha256`. A crossed tree ceiling, a rejected signature OR a
-    // hash mismatch aborts here, before `write_records`, so no unverified bytes
+    // until `fetch_verified` has checked the publisher signature (if any) and
+    // the pinned content hash against the FETCHED tree, so no unverified bytes
     // are ever trusted.
-    let policy = crate::signing::load_trust_policy(project_root)?;
-    let verifier = signature_verifier();
-
-    let fetched = fetch_source(project_root, package_name, version, budget)?;
-    let checkout = fetched.path().to_path_buf();
-    let tree = crate::cache::TreeDigest::of_tree_within(&checkout, budget.tree())
-        .map_err(CliError::from)
-        .map_err(naming(package_name))?;
-
-    // Publisher-identity provenance over the pinned `sha256`, at the same
-    // verify-before-trust seam. Deny-by-default and fail-closed: a present
-    // signature MUST verify against a configured trusted identity (its signed
-    // subject digest equal to the fetched tree's hash) or the version is
-    // rejected; an unsigned version resolves (with a warning) unless the trust
-    // policy requires a signature.
-    match crate::signing::evaluate_signature(
-        name,
-        &policy,
-        version.signature.as_ref(),
-        version.sha256.as_str(),
-        &tree,
-        verifier.as_ref(),
-    )? {
-        crate::signing::SignatureOutcome::UnsignedAllowed => {
-            if !policy.trusted_identities().is_empty() {
-                crate::screen::chatter(
-                    crate::screen::Stream::Stderr,
-                    crate::screen::Tone::UserError,
-                    &format!(
-                        "warning: `{name}` {} is unsigned — no publisher signature to verify \
-                         against the configured registry trust policy.",
-                        version.version
-                    ),
-                );
-            }
-        }
-        crate::signing::SignatureOutcome::Verified(_) => {}
-    }
-
-    check_pin(name, &Sha256Hex::of_digest(&tree), &version.sha256)?;
-    fetched.keep();
+    let dest = cache_dir(
+        project_root,
+        package_name,
+        CacheSlot::Index(&version.version),
+    );
+    fetch_verified(project_root, package_name, version, &dest, budget)
+        .map_err(FetchRefused::into_error)?
+        .keep();
 
     let locked = LockedDep {
         name: package_name.clone(),
@@ -398,7 +362,7 @@ fn write_both(
 
 /// Which fetched source a package cache directory holds.
 #[derive(Debug, Clone, Copy)]
-enum CacheSlot<'a> {
+pub(crate) enum CacheSlot<'a> {
     /// An index version, keyed by its published version.
     Index(&'a PublishedVersion),
     /// A locked git origin, keyed by its pinned commit.
@@ -418,15 +382,30 @@ enum CacheSlot<'a> {
 /// path component by construction — an unvalidated string cannot reach this
 /// join and reroot the cache directory outside the project.
 fn cache_dir(project_root: &Path, name: &PackageName, slot: CacheSlot<'_>) -> PathBuf {
-    let key = match slot {
-        CacheSlot::Index(version) => format!("{}-{version}", name.as_str()),
-        CacheSlot::Escape(pinned) => format!(".git-{}-{}", name.as_str(), pinned.as_str()),
-    };
     project_root
         .join(crate::output_dir::CACHE_NAMESPACE_DIR)
         .join(crate::output_dir::PACKAGES_SUBDIR)
-        .join(key)
+        .join(cache_entry_name(name, slot))
 }
+
+/// The entry name of `slot` for `name` inside `.ipe/packages/`: the one cache key.
+///
+/// A single path component by construction (a [`PackageName`] is one
+/// non-traversing segment, a version or a commit holds no separator), and never
+/// spelled with [`STAGING_PREFIX`]: a package name never starts with `.`, and
+/// the escape slot starts with `.git-`.
+pub(crate) fn cache_entry_name(name: &PackageName, slot: CacheSlot<'_>) -> String {
+    match slot {
+        CacheSlot::Index(version) => format!("{}-{version}", name.as_str()),
+        CacheSlot::Escape(pinned) => format!(".git-{}-{}", name.as_str(), pinned.as_str()),
+    }
+}
+
+/// The prefix of a cache entry a fetch stages into before it is verified.
+///
+/// No [`cache_entry_name`] starts with it, so a staged tree is never read as a
+/// cached package, and a stale one is always recognisable as debris to sweep.
+pub(crate) const STAGING_PREFIX: &str = ".staging-";
 
 /// The cache directory for a locked dep, or `None` for a path escape, which is
 /// read in place and never cached.
@@ -487,6 +466,139 @@ impl Drop for UnverifiedCheckout {
     }
 }
 
+/// Which step of a locked fetch refused it, reported as the closed cause of a
+/// failed fetch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchCause {
+    /// The registry is disabled or its entry could not be read.
+    RegistryUnavailable,
+    /// The source could not be reached or git failed.
+    Unreachable,
+    /// The transfer or the fetched tree crossed a ceiling; the error names it.
+    IngestExceeded,
+    /// The server checked out a commit other than the pinned one.
+    CommitMismatch,
+    /// The fetched tree does not hash to the pinned `sha256`.
+    HashMismatch,
+    /// The trust policy refused the version's signature, or its absence.
+    SignaturePolicy,
+}
+
+/// Why [`fetch_verified`] refused: a fetch or verification step, under its
+/// cause, or a local failure (a filesystem error, an interrupt, an unreadable
+/// trust policy) passed through unclassified.
+#[derive(Debug)]
+pub(crate) enum FetchRefused {
+    /// A fetch or verification step refused, with the error it raised.
+    Failed(FetchCause, CliError),
+    /// A failure that is not the fetch's.
+    Local(CliError),
+}
+
+impl FetchRefused {
+    /// The error the refusing step raised, whatever its cause.
+    pub(crate) fn into_error(self) -> CliError {
+        match self {
+            Self::Failed(_, error) | Self::Local(error) => error,
+        }
+    }
+
+    /// Classify an error the fetch's git steps raised.
+    fn of_fetch(error: CliError) -> Self {
+        match error {
+            CliError::Resolve(_) | CliError::ChildPipeHeld(_) | CliError::ChildPipeUnread(..) => {
+                Self::Failed(FetchCause::Unreachable, error)
+            }
+            CliError::RemoteIngestExceeded(_) | CliError::LocalLimitExceeded(_) => {
+                Self::Failed(FetchCause::IngestExceeded, error)
+            }
+            other => Self::Local(other),
+        }
+    }
+}
+
+/// A fetched tree that verified, staged where [`fetch_verified`] put it.
+///
+/// Removed on drop unless kept, so a caller that cannot move it into place
+/// leaves nothing behind.
+#[derive(Debug)]
+pub(crate) struct VerifiedPackage(UnverifiedCheckout);
+
+impl VerifiedPackage {
+    /// Keep the verified tree where it was staged.
+    pub(crate) fn keep(self) -> PathBuf {
+        self.0.keep()
+    }
+}
+
+/// Fetch `version` of `name` into `dest` and verify it: the one
+/// fetch-and-verify function `ipe add` and a build's materialiser share.
+///
+/// The fetch checks out exactly the pinned commit under `budget` (a served
+/// commit that is not it is [`FetchCause::CommitMismatch`]), walks the
+/// checkout once, runs the trust policy in force over the version's signature
+/// and holds the walked digest to the pinned `sha256`. Every failure removes
+/// `dest`. The trust policy is read before any network access.
+///
+/// There is no owner-trust check on the package cache: integrity rests on the
+/// content pin, so a cache another user can write yields at worst a refusal,
+/// never foreign bytes compiled.
+pub(crate) fn fetch_verified(
+    project_root: &Path,
+    name: &PackageName,
+    version: &EntryVersion,
+    dest: &Path,
+    budget: &FetchBudget,
+) -> Result<VerifiedPackage, FetchRefused> {
+    let policy = crate::signing::load_trust_policy(project_root).map_err(FetchRefused::Local)?;
+    let verifier = signature_verifier();
+    let wanted = Wanted::of_commit(&version.rev);
+    let (checkout, served) = fetch_git_served(name, &version.source, &wanted, dest, budget)
+        .map_err(naming(name))
+        .map_err(FetchRefused::of_fetch)?;
+    wanted
+        .check(name, &served)
+        .map_err(|e| FetchRefused::Failed(FetchCause::CommitMismatch, e))?;
+    let tree = crate::cache::TreeDigest::of_tree_within(checkout.path(), budget.tree())
+        .map_err(CliError::from)
+        .map_err(naming(name))
+        .map_err(FetchRefused::of_fetch)?;
+
+    // Publisher-identity provenance over the pinned `sha256`, at the same
+    // verify-before-trust seam. Deny-by-default and fail-closed: a present
+    // signature MUST verify against a configured trusted identity (its signed
+    // subject digest equal to the fetched tree's hash) or the version is
+    // rejected; an unsigned version resolves (with a warning) unless the trust
+    // policy requires a signature.
+    let outcome = crate::signing::evaluate_signature(
+        name.as_str(),
+        &policy,
+        version.signature.as_ref(),
+        version.sha256.as_str(),
+        &tree,
+        verifier.as_ref(),
+    )
+    .map_err(|e| FetchRefused::Failed(FetchCause::SignaturePolicy, e))?;
+    if matches!(outcome, crate::signing::SignatureOutcome::UnsignedAllowed)
+        && !policy.trusted_identities().is_empty()
+    {
+        crate::screen::chatter(
+            crate::screen::Stream::Stderr,
+            crate::screen::Tone::UserError,
+            &format!(
+                "warning: `{}` {} is unsigned — no publisher signature to verify \
+                 against the configured registry trust policy.",
+                name.as_str(),
+                version.version
+            ),
+        );
+    }
+
+    check_pin(name.as_str(), &Sha256Hex::of_digest(&tree), &version.sha256)
+        .map_err(|e| FetchRefused::Failed(FetchCause::HashMismatch, e))?;
+    Ok(VerifiedPackage(checkout))
+}
+
 /// Fetch an index version's source at its pinned revision into the package
 /// cache under `budget`, returning the unverified checkout.
 fn fetch_source(
@@ -526,26 +638,24 @@ impl Wanted {
         self.0.as_str()
     }
 
-    /// Read the commit checked out in `dest` as a step of `transfer`, and
-    /// [`check`](Self::check) it.
+    /// The commit checked out in `dest`, read as a step of `transfer`, for
+    /// [`check`](Self::check).
     ///
     /// What is judged is the tree on disk, never what the server's
     /// advertisement said it would be.
-    fn check_checked_out(
-        &self,
+    fn checked_out(
         name: &PackageName,
         dest: &Path,
         transfer: &Transfer,
-    ) -> Result<(), CliError> {
+    ) -> Result<PinnedRev, CliError> {
         let args = ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"];
         let head =
             git_step(&args, dest, transfer).map_err(|failed| failed.into_cli(name, &args))?;
-        let served = PinnedRev::from_full_sha(
+        PinnedRev::from_full_sha(
             name,
             String::from_utf8_lossy(&head.stdout).trim(),
             crate::index::RevSite::GitHead,
-        )?;
-        self.check(name, &served)
+        )
     }
 
     /// Accept `served` as the fetch of this commit only when it is exactly it.
@@ -586,6 +696,23 @@ fn fetch_git_into(
     dest: &Path,
     budget: &FetchBudget,
 ) -> Result<UnverifiedCheckout, CliError> {
+    let (checkout, served) = fetch_git_served(name, url, wanted, dest, budget)?;
+    wanted.check(name, &served)?;
+    Ok(checkout)
+}
+
+/// [`fetch_git_into`] up to, and not including, the check of the served
+/// commit: the checkout and the commit read back from its `HEAD`.
+///
+/// The caller judges the served commit against what it wanted, so a server
+/// that served another commit is told apart from one that could not be reached.
+fn fetch_git_served(
+    name: &PackageName,
+    url: &SourceUrl,
+    wanted: &Wanted,
+    dest: &Path,
+    budget: &FetchBudget,
+) -> Result<(UnverifiedCheckout, PinnedRev), CliError> {
     let checkout = UnverifiedCheckout::new(dest.to_path_buf());
     let transfer = Transfer::begin(*budget.transfer());
     stage_origin(name, url, dest, &transfer)?;
@@ -622,8 +749,8 @@ fn fetch_git_into(
         }
         Err(failed) => return Err(failed.into_cli(name, &exact)),
     }
-    wanted.check_checked_out(name, dest, &transfer)?;
-    Ok(checkout)
+    let served = Wanted::checked_out(name, dest, &transfer)?;
+    Ok((checkout, served))
 }
 
 /// Make `dest` an empty repository whose `origin` is `url`, as the first steps
@@ -1658,8 +1785,9 @@ mod tests {
             !dest.join("hostile.ipe").exists(),
             "the SHA-named tag's tree must not be checked out"
         );
+        let served = Wanted::checked_out(&pn("p"), &dest, &transfer).expect("read HEAD");
         wanted
-            .check_checked_out(&pn("p"), &dest, &transfer)
+            .check(&pn("p"), &served)
             .expect("the checked-out commit is the requested one");
         let _ = std::fs::remove_dir_all(&dest);
         let _ = std::fs::remove_dir_all(&src);
