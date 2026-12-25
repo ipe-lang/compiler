@@ -1,7 +1,9 @@
 //! The `depPath` libraries a project compiles against, resolved once through held directory handles.
 //!
-//! [`resolve`] is the only reader. An index or git dependency is refused by
-//! name before any directory is opened: neither is compiled yet. Each
+//! [`resolve`] is the only reader of `depPath` libraries. A git dependency is
+//! refused by name before any directory is opened: it is not compiled yet.
+//! An index dependency is pinned by [`locked_index`] and read from the
+//! package cache by [`open_index`], never by spelling a path. Each
 //! `depPath` is walked one component at a time from the project's own held
 //! directory: a `..` opens the parent through the handle, a name opens the
 //! child without following a link, so a link anywhere on the way refuses the
@@ -26,14 +28,17 @@ use std::path::{Path, PathBuf};
 use crate::CliError;
 use crate::api_surface::ModulePath;
 use crate::dep_path::DepPath;
+use crate::index::{PinnedRev, Sha256Hex, SourceUrl};
 use crate::io_bounded::MANIFEST_CAP;
+use crate::lockfile::{LockedOrigin, Lockfile};
 use crate::output_dir::OutputRefusal;
 use crate::output_dir::held::{DirId, EntryKind, HeldDir};
 use crate::owner_trust::Breach;
 use crate::package_manifest::{PACKAGE_IPE, parse_package_manifest_source};
 use crate::package_name::PackageName;
 use crate::project::IpeDep;
-use crate::project_root::{EntrySet, ProjectRoot, SRC_DIR, entry_set, locate};
+use crate::project_root::{EntrySet, Located, ProjectRoot, SRC_DIR, entry_set, locate};
+use crate::published_version::PublishedVersion;
 use crate::text;
 
 /// The most directories walked up from one directory to prove where it lies.
@@ -41,6 +46,12 @@ use crate::text;
 /// A path holds at most a few thousand components on every supported host, so
 /// a chain longer than this is refused rather than walked without end.
 pub const MAX_ANCESTRY: usize = 4096;
+
+/// The most dependencies one `package.ipe` may declare.
+///
+/// Every declared dependency may cost a fetch and a captured tree, so the
+/// count is bounded before any lock read, capture or fetch.
+pub const MAX_DEPENDENCIES: usize = 64;
 
 /// Why a declared `depPath` library is not compiled.
 #[derive(Debug)]
@@ -107,6 +118,62 @@ pub enum DepRefusalKind {
     },
     /// A directory lies more than [`MAX_ANCESTRY`] levels below the filesystem root.
     AncestryTooDeep(PathBuf),
+    /// An index dependency has no entry in `ipe.lock`.
+    NotLocked,
+    /// The `ipe.lock` entry of an index dependency records a git or path origin.
+    LockKindMismatch,
+    /// The locked version does not satisfy the manifest's requirement.
+    LockStale {
+        /// The requirement `package.ipe` declares.
+        req: semver::VersionReq,
+        /// The version `ipe.lock` pins.
+        locked: PublishedVersion,
+    },
+    /// The locked tree is not in `.ipe/packages`, and this command does not fetch.
+    NotFetched {
+        /// The locked version.
+        version: PublishedVersion,
+        /// The command that would fetch it.
+        hint: FetchHint,
+    },
+    /// The cached tree no longer hashes to the locked `sha256`.
+    Tampered {
+        /// The locked version.
+        version: PublishedVersion,
+        /// The cache directory to remove.
+        dir: PathBuf,
+    },
+    /// The cached manifest names another package or another version than the lock.
+    IdentityMismatch {
+        /// The locked version.
+        version: PublishedVersion,
+    },
+    /// The manifest declares more than [`MAX_DEPENDENCIES`] dependencies; the
+    /// refusal names the first one past the ceiling.
+    TooManyDependencies {
+        /// The ceiling.
+        max: usize,
+    },
+}
+
+/// The fetching command a [`DepRefusalKind::NotFetched`] refusal names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchHint {
+    /// `ipe type-check`, named by every non-fetching command but the watch.
+    TypeCheck,
+    /// `ipe dev build`, named by the watch.
+    DevBuild,
+}
+
+impl FetchHint {
+    /// The command as the user types it.
+    #[must_use]
+    pub const fn command(self) -> &'static str {
+        match self {
+            Self::TypeCheck => "ipe type-check",
+            Self::DevBuild => "ipe dev build",
+        }
+    }
 }
 
 impl DepRefusal {
@@ -184,8 +251,250 @@ impl DepRefusal {
             DepRefusalKind::AncestryTooDeep(path) => {
                 text::msg::dependency_ancestry_too_deep(&name, &path.display(), &MAX_ANCESTRY)
             }
+            DepRefusalKind::NotLocked => text::msg::dependency_not_locked(&name),
+            DepRefusalKind::LockKindMismatch => text::msg::dependency_lock_kind_mismatch(&name),
+            DepRefusalKind::LockStale { req, locked } => {
+                text::msg::dependency_lock_stale(&name, &req, &locked)
+            }
+            DepRefusalKind::NotFetched { version, hint } => {
+                text::msg::dependency_not_fetched(&name, &version, &hint.command())
+            }
+            DepRefusalKind::Tampered { version, dir } => {
+                text::msg::dependency_tampered(&name, &version, &dir.display())
+            }
+            DepRefusalKind::IdentityMismatch { version } => {
+                text::msg::dependency_identity_mismatch(&name, &version)
+            }
+            DepRefusalKind::TooManyDependencies { max } => {
+                text::msg::dependency_too_many(&name, max)
+            }
         }
     }
+
+    /// This refusal as the watch reports it: a tree it may not fetch names
+    /// `ipe dev build`, the command that rebuilds what the watch runs.
+    #[must_use]
+    pub fn for_watch(mut self) -> Self {
+        if let DepRefusalKind::NotFetched { hint, .. } = &mut self.kind {
+            *hint = FetchHint::DevBuild;
+        }
+        self
+    }
+}
+
+/// One index dependency as `ipe.lock` pins it, its origin proven an index one.
+///
+/// [`locked_index`] is the only mint, so a value names a declared `dep` whose
+/// lock entry exists, is an index origin and satisfies the requirement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockedIndex {
+    /// The package name, as declared and as locked.
+    pub name: PackageName,
+    /// The locked version.
+    pub version: PublishedVersion,
+    /// The source repository the lock records.
+    pub source: SourceUrl,
+    /// The commit the lock pins.
+    pub rev: PinnedRev,
+    /// The locked tree hash.
+    pub sha256: Sha256Hex,
+}
+
+/// The index dependencies `root` declares, each pinned by its `ipe.lock` entry.
+///
+/// `ipe.lock` is read through the held root, once, and only when an index
+/// dependency is declared. Nothing is captured or fetched here: every refusal
+/// below is decided from the manifest and the lock alone. The result is sorted
+/// by name, the order a fetch and a snapshot read go in.
+///
+/// # Errors
+/// [`DepRefusalKind::TooManyDependencies`] past [`MAX_DEPENDENCIES`]
+/// declarations, before the lock is read; [`DepRefusalKind::NotLocked`],
+/// [`DepRefusalKind::LockKindMismatch`] and [`DepRefusalKind::LockStale`] for
+/// the first index dependency the lock does not pin as declared; every refusal
+/// of [`Lockfile::read_held`].
+pub fn locked_index(root: &ProjectRoot) -> Result<Vec<LockedIndex>, CliError> {
+    let declared = root.manifest().declared();
+    if let Some((name, _)) = declared.iter().nth(MAX_DEPENDENCIES) {
+        return Err(refused(
+            name,
+            DepRefusalKind::TooManyDependencies {
+                max: MAX_DEPENDENCIES,
+            },
+        ));
+    }
+    let wanted: Vec<(&PackageName, &semver::VersionReq)> = declared
+        .iter()
+        .filter_map(|(name, dep)| match dep {
+            IpeDep::Index(req) => Some((name, req)),
+            IpeDep::Git { .. } | IpeDep::Path(_) => None,
+        })
+        .collect();
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let lock = Lockfile::read_held(root.held_dir())?;
+    let mut locked = Vec::with_capacity(wanted.len());
+    for (name, req) in wanted {
+        let dep = lock
+            .get(name.as_str())
+            .ok_or_else(|| refused(name, DepRefusalKind::NotLocked))?;
+        let LockedOrigin::Index { source, rev } = &dep.origin else {
+            return Err(refused(name, DepRefusalKind::LockKindMismatch));
+        };
+        if !req.matches(dep.version.as_semver()) {
+            return Err(refused(
+                name,
+                DepRefusalKind::LockStale {
+                    req: req.clone(),
+                    locked: dep.version.clone(),
+                },
+            ));
+        }
+        locked.push(LockedIndex {
+            name: name.clone(),
+            version: dep.version.clone(),
+            source: source.clone(),
+            rev: rev.clone(),
+            sha256: dep.sha256.clone(),
+        });
+    }
+    Ok(locked)
+}
+
+/// One index dependency read from the package cache and admitted as a library.
+///
+/// Fields are private: [`open_index`] is the only mint, so a value holds the
+/// module text of a tree whose hash is the locked one.
+#[derive(Debug)]
+pub struct IndexLibrary {
+    name: PackageName,
+    exposed: BTreeSet<ModulePath>,
+    sources: crate::project::ModuleSources,
+}
+
+impl IndexLibrary {
+    /// The declared name, which the cached manifest also names.
+    #[must_use]
+    pub const fn name(&self) -> &PackageName {
+        &self.name
+    }
+
+    /// Every captured module, with its exposure and its text shown beneath the cache entry.
+    #[must_use]
+    pub fn into_modules(self) -> (PackageName, Vec<IndexModule>) {
+        let Self {
+            name,
+            exposed,
+            sources,
+        } = self;
+        let modules = sources
+            .into_iter()
+            .map(|(module, (path, text))| {
+                let exposure = if exposed.contains(&module) {
+                    ipe_db::Exposure::Exposed
+                } else {
+                    ipe_db::Exposure::Internal
+                };
+                (module, exposure, path, text)
+            })
+            .collect();
+        (name, modules)
+    }
+}
+
+/// One module of an index dependency: its path, exposure, shown file and text.
+pub type IndexModule = (ModulePath, ipe_db::Exposure, PathBuf, String);
+
+/// Read the cached tree of `locked` beneath `root`'s held directory, once, and admit it.
+///
+/// The cache entry `.ipe/packages/{name}-{version}` is opened component by
+/// component from the project's held handle without following a link, and
+/// captured in one walk under the package-source ceilings. Nothing here
+/// fetches: an absent tree is refused, and the hint names a fetching command.
+/// There is no owner check on the cache: integrity rests on the locked hash,
+/// so a cache another user can write yields at worst a refusal, never foreign
+/// bytes compiled.
+///
+/// # Errors
+/// [`DepRefusalKind::NotFetched`] when the entry is absent;
+/// [`DepRefusalKind::Tampered`] when the captured tree does not hash to the
+/// lock; [`DepRefusalKind::IdentityMismatch`] when the cached manifest names
+/// another package or version (the manifest parser refuses any source root
+/// but `src`); [`DepRefusalKind::HasDependencies`], [`DepRefusalKind::Native`] and
+/// [`DepRefusalKind::NotALibrary`] as for a `depPath` library;
+/// [`CliError::OutputRefused`] for a link or a non-directory on the way;
+/// every refusal of [`crate::project::PackageSnapshot::capture_from`].
+pub fn open_index(root: &ProjectRoot, locked: &LockedIndex) -> Result<IndexLibrary, CliError> {
+    let name = &locked.name;
+    let key =
+        crate::resolve::cache_entry_name(name, crate::resolve::CacheSlot::Index(&locked.version));
+    let not_fetched = || {
+        refused(
+            name,
+            DepRefusalKind::NotFetched {
+                version: locked.version.clone(),
+                hint: FetchHint::TypeCheck,
+            },
+        )
+    };
+    let Some(cache) = root
+        .held_dir()
+        .child(OsStr::new(crate::output_dir::CACHE_NAMESPACE_DIR))?
+    else {
+        return Err(not_fetched());
+    };
+    let Some(packages) = cache.child(OsStr::new(crate::output_dir::PACKAGES_SUBDIR))? else {
+        return Err(not_fetched());
+    };
+    let Some(entry) = packages.child(OsStr::new(&key))? else {
+        return Err(not_fetched());
+    };
+    let snapshot = crate::project::PackageSnapshot::capture_from(
+        entry.handle(),
+        entry.path(),
+        crate::remote_ingest::PACKAGE_SOURCE.tree(),
+    )?;
+    if Sha256Hex::of_digest(snapshot.tree()) != locked.sha256 {
+        return Err(refused(
+            name,
+            DepRefusalKind::Tampered {
+                version: locked.version.clone(),
+                dir: entry.path().to_path_buf(),
+            },
+        ));
+    }
+    let manifest = snapshot.manifest();
+    if manifest.name != *name || manifest.version.as_ref() != Some(locked.version.as_semver()) {
+        return Err(refused(
+            name,
+            DepRefusalKind::IdentityMismatch {
+                version: locked.version.clone(),
+            },
+        ));
+    }
+    if !manifest.declared().is_empty() {
+        return Err(refused(name, DepRefusalKind::HasDependencies));
+    }
+    if !manifest.rust_ffi.is_empty() {
+        return Err(refused(name, DepRefusalKind::Native));
+    }
+    let sources = snapshot.sources();
+    let exposed = match entry_set(manifest, entry.path(), |module| {
+        Ok(if sources.contains_key(module.as_slice()) {
+            Located::Found
+        } else {
+            Located::Missing
+        })
+    })? {
+        EntrySet::Library(exposed) => exposed.iter().cloned().collect(),
+        EntrySet::Programs(_) => return Err(refused(name, DepRefusalKind::NotALibrary)),
+    };
+    Ok(IndexLibrary {
+        name: name.clone(),
+        exposed,
+        sources: sources.clone(),
+    })
 }
 
 /// The refusal of dependency `name` for `kind`, as the error every command reports.
@@ -339,8 +648,8 @@ struct Opened {
 /// Empty when none is declared; then nothing is opened and no owner check runs.
 ///
 /// # Errors
-/// [`CliError::DependencyNotCompiled`] for the first index or git dependency,
-/// before any directory is opened; [`CliError::DependencyRefused`] for the
+/// [`CliError::DependencyNotCompiled`] for the first git dependency, before
+/// any directory is opened; [`CliError::DependencyRefused`] for the
 /// first `depPath` library that breaks a rule of this module; every refusal of
 /// the library manifest's parse and of [`entry_set`] over the library's
 /// `src/`; [`CliError::Io`] on another failure.
@@ -350,7 +659,9 @@ pub fn resolve(root: &ProjectRoot) -> Result<Vec<DepLibrary>, CliError> {
     for (name, dep) in declared.iter() {
         match dep {
             IpeDep::Path(path) => paths.push((name, path)),
-            IpeDep::Index(_) | IpeDep::Git { .. } => {
+            // Pinned by `locked_index` and read from the package cache.
+            IpeDep::Index(_) => {}
+            IpeDep::Git { .. } => {
                 return Err(CliError::DependencyNotCompiled {
                     name: name.clone(),
                     kind: dep.kind(),
@@ -612,14 +923,26 @@ mod tests {
         assert!(matches!(resolve(scratch.root()), Ok(libraries) if libraries.is_empty()));
     }
 
-    /// An index dependency beside a usable `depPath` is refused by name, before any directory is opened.
+    /// A git dependency beside a usable `depPath` is refused by name, before any directory is opened.
     #[test]
-    fn an_index_dependency_is_refused_before_the_path_is_walked() {
-        let tree = SourceTree::main(MAIN)
-            .field("dependencies = [ depPath \"s-lib\" \"absent\", dep \"t-lib\" \"^1.0\" ]");
+    fn a_git_dependency_is_refused_before_the_path_is_walked() {
+        let tree = SourceTree::main(MAIN).field(
+            "dependencies = [ depPath \"s-lib\" \"absent\", depGit \"t-lib\" \"https://example.com/t.git\" ]",
+        );
         let (_scratch, libraries) = resolved(&tree);
         assert!(
             matches!(&libraries, Err(CliError::DependencyNotCompiled { name, .. }) if name.as_str() == "t-lib"),
+            "{libraries:?}"
+        );
+    }
+
+    /// An index dependency is left to the lock: the path walk does not refuse it.
+    #[test]
+    fn an_index_dependency_is_not_a_path_library() {
+        let tree = SourceTree::main(MAIN).field("dependencies = [ dep \"t-lib\" \"^1.0\" ]");
+        let (_scratch, libraries) = resolved(&tree);
+        assert!(
+            matches!(&libraries, Ok(found) if found.is_empty()),
             "{libraries:?}"
         );
     }

@@ -340,6 +340,12 @@ impl HeldDir {
         &self.path
     }
 
+    /// The handle itself, for a walk that reads every byte through it.
+    #[must_use]
+    pub const fn handle(&self) -> &ipe_fs_open::HeldDir {
+        &self.dir
+    }
+
     /// The identity of the directory this handle holds.
     ///
     /// # Errors
@@ -2125,6 +2131,7 @@ pub fn read_miss(err: &CliError) -> ReadMiss {
         | CliError::ProjectRefused(..)
         | CliError::DependencyNotCompiled { .. }
         | CliError::DependencyRefused(..)
+        | CliError::DependencyFetchRefused(..)
         | CliError::CheckFailed(..)
         | CliError::UnknownCommand { .. }
         | CliError::ScratchUnavailable { .. }

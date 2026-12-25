@@ -296,12 +296,16 @@ impl SourceSnapshot {
     /// text that is not UTF-8 or another failure; every refusal of
     /// [`ProjectRoot::cache_dir`], [`load_catalog`] and [`prepare`]; every
     /// refusal of [`dep_library::resolve`], before any walk, among them
-    /// [`CliError::DependencyNotCompiled`] for an index or git dependency;
+    /// [`CliError::DependencyNotCompiled`] for a git dependency; every refusal
+    /// of [`dep_library::locked_index`] and [`dep_library::open_index`] for an
+    /// index dependency, whose tree is read from the package cache once and
+    /// never fetched here;
     /// [`CliError::DependencyRefused`] for a library directory or module file
     /// another user can write, and for a library module whose module path a
     /// `src/` module, a `tests/` module or another library's module already is.
     pub fn read(root: &ProjectRoot, limits: Limits) -> Result<Self, CliError> {
         let libraries = dep_library::resolve(root)?;
+        let index = dep_library::locked_index(root)?;
         let mut walk = Walk::new(limits);
         walk.tree(root.src(), Tree::Own(SourceDir::Src))?;
         if let Some(tests) = root.tests() {
@@ -309,6 +313,9 @@ impl SourceSnapshot {
         }
         for library in &libraries {
             walk.tree(library.src(), Tree::Dep(library))?;
+        }
+        for locked in &index {
+            walk.index(dep_library::open_index(root, locked)?)?;
         }
         let Walk {
             src: sources,
@@ -930,29 +937,78 @@ impl Walk {
             Tree::Own(SourceDir::Tests) => {
                 self.tests.insert(module, (path, text));
             }
-            Tree::Dep(library) => match self.deps.entry(module) {
-                Entry::Vacant(slot) => {
-                    let exposure = library.exposure(slot.key());
-                    slot.insert(DepRead {
-                        package: library.name().clone(),
-                        exposure,
-                        path,
-                        text,
-                    });
-                }
-                Entry::Occupied(slot) => {
-                    return Err(dep_library::refused(
-                        library.name(),
-                        DepRefusalKind::Collision {
-                            module: slot.key().clone(),
-                            first: slot.get().path.clone(),
-                            second: path,
-                        },
-                    ));
-                }
-            },
+            Tree::Dep(library) => {
+                let exposure = library.exposure(&module);
+                self.dependency(library.name(), exposure, module, path, text)?;
+            }
         }
         Ok(())
+    }
+
+    /// Admit the module text an index dependency's cached tree was captured with.
+    ///
+    /// Charged against the same module and byte ceilings as a walked module,
+    /// and admitted through [`Walk::dependency`], so an index module and a
+    /// `depPath` module collide, scope and count alike.
+    ///
+    /// # Errors
+    /// [`CliError::DiscoveryLimitReached`] past the module or summed byte
+    /// ceiling; every refusal of [`Walk::dependency`].
+    fn index(&mut self, library: dep_library::IndexLibrary) -> Result<(), CliError> {
+        let (package, modules) = library.into_modules();
+        for (module, exposure, path, text) in modules {
+            if self.read >= self.limits.modules {
+                return Err(CliError::DiscoveryLimitReached {
+                    detail: format!(
+                        "source tree holds more than {} modules at `{}`",
+                        self.limits.modules,
+                        path.display()
+                    ),
+                });
+            }
+            self.bytes = self
+                .bytes
+                .saturating_add(u64::try_from(text.len()).unwrap_or(u64::MAX));
+            if self.bytes > self.limits.total_bytes {
+                return Err(self.total_refusal(&path));
+            }
+            self.read = self.read.saturating_add(1);
+            self.dependency(&package, exposure, module, path, text)?;
+        }
+        Ok(())
+    }
+
+    /// Admit one dependency module, refusing a module path another dependency already holds.
+    ///
+    /// # Errors
+    /// [`DepRefusalKind::Collision`] naming both files.
+    fn dependency(
+        &mut self,
+        package: &PackageName,
+        exposure: ipe_db::Exposure,
+        module: ModulePath,
+        path: PathBuf,
+        text: String,
+    ) -> Result<(), CliError> {
+        match self.deps.entry(module) {
+            Entry::Vacant(slot) => {
+                slot.insert(DepRead {
+                    package: package.clone(),
+                    exposure,
+                    path,
+                    text,
+                });
+                Ok(())
+            }
+            Entry::Occupied(slot) => Err(dep_library::refused(
+                package,
+                DepRefusalKind::Collision {
+                    module: slot.key().clone(),
+                    first: slot.get().path.clone(),
+                    second: path,
+                },
+            )),
+        }
     }
 
     /// The refusal of a read that would sum module text past the byte ceiling.
@@ -1289,39 +1345,27 @@ mod tests {
         );
     }
 
-    /// Each dependency builder no command compiles yet, spelled as a `package.ipe` field, with the kind it declares.
-    const UNCOMPILED_DEPS: [(&str, crate::project::DepKind); 2] = [
-        (
-            "dependencies = [ dep \"s-lib\" \"^1.0\" ]",
-            crate::project::DepKind::Index,
-        ),
-        (
-            "dependencies = [ depGit \"s-lib\" \"https://example.invalid/s-lib\" ]",
-            crate::project::DepKind::Git,
-        ),
-    ];
+    /// The git dependency no command compiles yet, spelled as a `package.ipe` field.
+    const GIT_DEP: &str = "dependencies = [ depGit \"s-lib\" \"https://example.invalid/s-lib\" ]";
 
-    /// A manifest that declares an index or git dependency refuses the read,
-    /// naming the dependency and its kind.
+    /// A manifest that declares a git dependency refuses the read, naming the dependency and its kind.
     #[test]
-    fn an_index_or_git_dependency_refuses_the_read() {
-        for (field, kind) in UNCOMPILED_DEPS {
-            let scratch = resolve(&SourceTree::main(MAIN).field(field));
-            let result = read(&scratch, Limits::DEFAULT);
-            assert!(
-                matches!(
-                    &result,
-                    Err(CliError::DependencyNotCompiled { name, kind: refused })
-                        if name.as_str() == "s-lib" && *refused == kind
-                ),
-                "{field}: {result:?}"
-            );
-        }
+    fn a_git_dependency_refuses_the_read() {
+        let scratch = resolve(&SourceTree::main(MAIN).field(GIT_DEP));
+        let result = read(&scratch, Limits::DEFAULT);
+        assert!(
+            matches!(
+                &result,
+                Err(CliError::DependencyNotCompiled { name, kind: crate::project::DepKind::Git })
+                    if name.as_str() == "s-lib"
+            ),
+            "{result:?}"
+        );
     }
 
-    /// An index dependency beside a sound `depPath` library still refuses the read by name.
+    /// An index dependency `ipe.lock` does not pin, beside a sound `depPath` library, refuses the read by name.
     #[test]
-    fn an_index_dependency_beside_a_path_library_refuses_the_read() {
+    fn an_unlocked_index_dependency_beside_a_path_library_refuses_the_read() {
         let scratch = resolve(
             &library_tree(
                 SourceTree::main(MAIN),
@@ -1334,9 +1378,190 @@ mod tests {
         assert!(
             matches!(
                 &result,
-                Err(CliError::DependencyNotCompiled { name, kind: crate::project::DepKind::Index })
-                    if name.as_str() == "t-lib"
+                Err(CliError::DependencyRefused(refusal))
+                    if refusal.name().as_str() == "t-lib"
+                        && matches!(refusal.kind(), DepRefusalKind::NotLocked)
             ),
+            "{result:?}"
+        );
+    }
+
+    /// The field declaring the index dependency `t-lib ^1.0`.
+    const INDEX_DEP: &str = "dependencies = [ dep \"t-lib\" \"^1.0\" ]";
+
+    /// Where the locked tree of `t-lib` 1.0.0 lives beneath the project.
+    const CACHE_ENTRY: &str = ".ipe/packages/t-lib-1.0.0";
+
+    /// The `package.ipe` text of the published library `name` at `version`, exposing `Lib`.
+    fn index_manifest(name: &str, version: &str) -> String {
+        format!(
+            "module Package exposing (package)\n\npackage =\n    {{ name = \"{name}\", version = \"{version}\", exposedModules = [ \"Lib\" ] }}\n"
+        )
+    }
+
+    /// A project importing `Lib` of `t-lib`, whose cached tree holds `manifest` and `Lib`, `Lib.Inner`.
+    fn cached_consumer(manifest: &str) -> SourceTree {
+        cached_tree(
+            SourceTree::main(&module_source("Main", &["Lib"])).field(INDEX_DEP),
+            manifest,
+        )
+    }
+
+    /// `tree` with the cached tree of `t-lib` 1.0.0 holding `manifest` and `Lib`, `Lib.Inner`.
+    fn cached_tree(tree: SourceTree, manifest: &str) -> SourceTree {
+        tree.file(&format!("{CACHE_ENTRY}/package.ipe"), manifest.as_bytes())
+            .file(
+                &format!("{CACHE_ENTRY}/src/Lib.ipe"),
+                module_source("Lib", &["Lib.Inner"]).as_bytes(),
+            )
+            .file(
+                &format!("{CACHE_ENTRY}/src/Lib/Inner.ipe"),
+                module_source("Lib.Inner", &[]).as_bytes(),
+            )
+    }
+
+    /// Lock `t-lib` 1.0.0 in `scratch` to the hash of its cached tree as it is now.
+    fn lock_cached(scratch: &ScratchRoot) {
+        let entry = scratch.root().path().join(CACHE_ENTRY);
+        let captured = crate::project::PackageSnapshot::capture(&entry).expect("capture the cache");
+        let sha = crate::index::Sha256Hex::of_digest(captured.tree());
+        let lock = format!(
+            "# ipe.lock\n\n[[package]]\nname = \"t-lib\"\nversion = \"1.0.0\"\n\
+             source = \"https://example.com/t-lib.git\"\n\
+             rev = \"0123456789abcdef0123456789abcdef01234567\"\nsha256 = \"{}\"\nkind = \"index\"\n",
+            sha.as_str()
+        );
+        std::fs::write(scratch.root().path().join("ipe.lock"), lock).expect("write ipe.lock");
+    }
+
+    /// A cached tree that hashes to the lock joins the build as dependency modules with their scope.
+    #[test]
+    fn a_cached_index_tree_joins_the_build_with_its_scope() {
+        let scratch = resolve(&cached_consumer(&index_manifest("t-lib", "1.0.0")));
+        lock_cached(&scratch);
+        let snapshot = read(&scratch, Limits::DEFAULT).expect("read");
+        let lib = snapshot.module(&path("Lib")).expect("Lib read");
+        assert_eq!(lib.origin(), SourceOrigin::Dependency);
+        let scope = lib.dep_scope().expect("a dependency scope");
+        assert_eq!(scope.package.name(), "t-lib");
+        assert_eq!(scope.exposure, ipe_db::Exposure::Exposed);
+        let inner = snapshot.module(&path("Lib.Inner")).expect("Lib.Inner read");
+        let inner_scope = inner.dep_scope().expect("a dependency scope");
+        assert_eq!(inner_scope.exposure, ipe_db::Exposure::Internal);
+    }
+
+    /// A locked tree absent from the cache refuses the read and never fetches it.
+    #[test]
+    fn an_absent_cached_tree_is_not_fetched() {
+        let scratch = resolve(&cached_consumer(&index_manifest("t-lib", "1.0.0")));
+        lock_cached(&scratch);
+        std::fs::remove_dir_all(scratch.root().path().join(CACHE_ENTRY)).expect("remove");
+        let result = read(&scratch, Limits::DEFAULT);
+        assert!(
+            is_dep_refusal(&result, |kind| matches!(
+                kind,
+                DepRefusalKind::NotFetched {
+                    hint: dep_library::FetchHint::TypeCheck,
+                    ..
+                }
+            )),
+            "{result:?}"
+        );
+        assert!(!scratch.root().path().join(CACHE_ENTRY).exists());
+    }
+
+    /// A cached tree edited after it was locked refuses the read, naming its directory.
+    #[test]
+    fn a_tampered_cached_tree_is_refused() {
+        let scratch = resolve(&cached_consumer(&index_manifest("t-lib", "1.0.0")));
+        lock_cached(&scratch);
+        std::fs::write(
+            scratch
+                .root()
+                .path()
+                .join(CACHE_ENTRY)
+                .join("src/Lib/Inner.ipe"),
+            module_source("Lib.Inner", &["Lib"]),
+        )
+        .expect("edit the cache");
+        let result = read(&scratch, Limits::DEFAULT);
+        assert!(
+            is_dep_refusal(&result, |kind| matches!(
+                kind,
+                DepRefusalKind::Tampered { dir, .. } if dir.ends_with(CACHE_ENTRY)
+            )),
+            "{result:?}"
+        );
+    }
+
+    /// A cached tree whose manifest names another package or version refuses the read, even when locked to its hash.
+    #[test]
+    fn a_cached_tree_claiming_another_identity_is_refused() {
+        for manifest in [
+            index_manifest("u-lib", "1.0.0"),
+            index_manifest("t-lib", "1.0.1"),
+        ] {
+            let scratch = resolve(&cached_consumer(&manifest));
+            lock_cached(&scratch);
+            let result = read(&scratch, Limits::DEFAULT);
+            assert!(
+                is_dep_refusal(&result, |kind| matches!(
+                    kind,
+                    DepRefusalKind::IdentityMismatch { .. }
+                )),
+                "{manifest}: {result:?}"
+            );
+        }
+    }
+
+    /// A cached library declaring a dependency of its own refuses the read.
+    #[test]
+    fn a_cached_tree_with_dependencies_is_refused() {
+        let manifest = "module Package exposing (package)\n\npackage =\n    { name = \"t-lib\", version = \"1.0.0\", exposedModules = [ \"Lib\" ], dependencies = [ dep \"v-lib\" \"^1.0\" ] }\n";
+        let scratch = resolve(&cached_consumer(manifest));
+        lock_cached(&scratch);
+        let result = read(&scratch, Limits::DEFAULT);
+        assert!(
+            is_dep_refusal(&result, |kind| matches!(
+                kind,
+                DepRefusalKind::HasDependencies
+            )),
+            "{result:?}"
+        );
+    }
+
+    /// An index module whose path a `depPath` library module already holds is refused naming both files.
+    #[cfg(unix)]
+    #[test]
+    fn an_index_module_colliding_with_a_path_library_module_is_refused() {
+        let consumer = SourceTree::main(&module_source("Main", &["Lib"]))
+            .field("dependencies = [ depPath \"s-lib\" \"s-lib\", dep \"t-lib\" \"^1.0\" ]");
+        let tree = library_tree(
+            cached_tree(consumer, &index_manifest("t-lib", "1.0.0")),
+            "s-lib",
+            &[("Lib", &module_source("Lib", &[]))],
+        );
+        let scratch = resolve(&tree);
+        lock_cached(&scratch);
+        let result = read(&scratch, Limits::DEFAULT);
+        assert!(
+            is_dep_refusal(&result, |kind| matches!(
+                kind,
+                DepRefusalKind::Collision { first, second, .. }
+                    if first.ends_with("s-lib/src/Lib.ipe") && second.ends_with("src/Lib.ipe")
+            )),
+            "{result:?}"
+        );
+    }
+
+    /// An index dependency's modules count against the module ceiling the walk charges.
+    #[test]
+    fn an_index_tree_is_charged_against_the_module_ceiling() {
+        let scratch = resolve(&cached_consumer(&index_manifest("t-lib", "1.0.0")));
+        lock_cached(&scratch);
+        let result = read(&scratch, Limits::DEFAULT.modules(2));
+        assert!(
+            matches!(&result, Err(CliError::DiscoveryLimitReached { .. })),
             "{result:?}"
         );
     }
@@ -1594,8 +1819,7 @@ mod tests {
     #[test]
     fn a_declared_dependency_is_refused_before_the_walk() {
         use crate::output_dir::test_links::plant_link;
-        let [(field, _), ..] = UNCOMPILED_DEPS;
-        let scratch = resolve(&SourceTree::main(MAIN).field(field));
+        let scratch = resolve(&SourceTree::main(MAIN).field(GIT_DEP));
         let outside = scratch.root().path().join("Outside.ipe");
         std::fs::write(&outside, module_source("Linked", &[])).expect("write target");
         plant_link(&outside, &src(&scratch).join("Linked.ipe"));

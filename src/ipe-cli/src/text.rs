@@ -1508,6 +1508,34 @@ messages! {
     dependency_module_collision(name, module, first, second) = "dependency-module-collision";
     /// A `depPath` directory too deep below the filesystem root to place.
     dependency_ancestry_too_deep(name, path, max) = "dependency-ancestry-too-deep";
+    /// An index dependency `ipe.lock` does not pin.
+    dependency_not_locked(name) = "dependency-not-locked";
+    /// An index dependency `ipe.lock` pins with a git or path origin.
+    dependency_lock_kind_mismatch(name) = "dependency-lock-kind-mismatch";
+    /// An index dependency whose locked version misses the declared requirement.
+    dependency_lock_stale(name, req, locked) = "dependency-lock-stale";
+    /// A locked index tree absent from `.ipe/packages` under a non-fetching command.
+    dependency_not_fetched(name, version, hint) = "dependency-not-fetched";
+    /// A cached index tree that no longer hashes to the lock.
+    dependency_tampered(name, version, dir) = "dependency-tampered";
+    /// A cached index tree whose manifest names another package or version.
+    dependency_identity_mismatch(name, version) = "dependency-identity-mismatch";
+    /// A manifest declaring more dependencies than the ceiling.
+    dependency_too_many(name, max) = "dependency-too-many";
+    /// A locked version the registry no longer publishes.
+    locked_version_not_published(name, version) = "locked-version-not-published";
+    /// A registry entry whose source, rev or sha256 differs from the lock.
+    lock_disagrees_with_registry(name, version, field) = "lock-disagrees-with-registry";
+    /// A locked tree a fetching command could not fetch or verify.
+    dependency_fetch_failed(name, version, cause, detail) = "dependency-fetch-failed";
+    /// The package cache lock held by another build past the wait.
+    package_cache_busy(lock) = "package-cache-busy";
+    /// A cache entry that appeared under the final name during a fetch.
+    package_cache_raced(name, dir) = "package-cache-raced";
+    /// `.ipe` or `.ipe/packages` that is a link or not a directory.
+    package_cache_not_a_directory(path) = "package-cache-not-a-directory";
+    /// How many locked trees a fetching command fetched.
+    packages_fetched(count) = "packages-fetched";
     /// A dependency declared twice in `package.ipe`.
     duplicate_dependency(name) = "duplicate-dependency";
     /// A `depPath` with an empty path.

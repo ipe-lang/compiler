@@ -1767,7 +1767,7 @@ package.ipe: `{name}` is already in `rustDependencies` as an entry other than `r
 
 ## dependency-not-compiled
 
-package.ipe declares the {kind} dependency `{name}`, but ipe does not compile that kind of dependency here yet, so this package cannot build. Building, checking, testing and linting compile only `depPath` libraries; publishing and auditing compile none yet. Declare the library with `depPath`, or copy its modules into this package's `src/` and remove `{name}` from `dependencies`.
+package.ipe declares the {kind} dependency `{name}`, but ipe does not compile that kind of dependency here yet, so this package cannot build. Building, checking, testing and linting compile `dep` and `depPath` libraries; publishing and auditing compile none yet. Declare the library with `dep` or `depPath`, or copy its modules into this package's `src/` and remove `{name}` from `dependencies`.
 
 ## dependency-missing
 
@@ -1840,6 +1840,62 @@ dependency `{name}`: module `{module}` at `{second}` has the same name as `{firs
 ## dependency-ancestry-too-deep
 
 dependency `{name}`: `{path}` lies more than {max} directories below the filesystem root. Move the library to a shallower directory.
+
+## dependency-not-locked
+
+dependency `{name}` is not in `ipe.lock`, so ipe does not know which published version to compile. Run `ipe add {name}` to lock it.
+
+## dependency-lock-kind-mismatch
+
+dependency `{name}` is declared with `dep`, but `ipe.lock` pins it to a git or path source. Run `ipe remove {name}`, then `ipe add {name}`, to lock it from the index.
+
+## dependency-lock-stale
+
+dependency `{name}`: `ipe.lock` pins {locked}, which does not satisfy the requirement {req} in package.ipe. Run `ipe add {name}` to lock a matching version.
+
+## dependency-not-fetched
+
+dependency `{name}` {version} is locked but not in `.ipe/packages`, and this command does not fetch. Run `{hint}` to fetch it at its locked commit.
+
+## dependency-tampered
+
+dependency `{name}` {version}: the copy in `{dir}` no longer matches the sha256 in `ipe.lock`. Remove that directory; the next build fetches the locked tree again.
+
+## dependency-identity-mismatch
+
+dependency `{name}` {version}: the cached `package.ipe` names another package or another version than `ipe.lock`. The locked tree is not the package it claims to be; remove `{name}` from `dependencies` and report the package.
+
+## dependency-too-many
+
+package.ipe declares more than {max} dependencies; `{name}` is past the limit. Remove the dependencies this package does not use.
+
+## locked-version-not-published
+
+dependency `{name}` {version} is locked, but the registry no longer publishes that version, so ipe will not fetch it. Run `ipe add {name}` to lock a published version.
+
+## lock-disagrees-with-registry
+
+dependency `{name}` {version}: the `{field}` in `ipe.lock` differs from the registry's, so ipe will not fetch it. Run `ipe add {name}` to lock the published version again.
+
+## dependency-fetch-failed
+
+dependency `{name}` {version} could not be fetched: {cause}. {detail} Building needs the network to fetch locked packages missing from `.ipe/packages`, or a copy of that directory from another checkout.
+
+## package-cache-busy
+
+another ipe command holds the package cache lock `{lock}`. Wait for it to finish, then run this command again.
+
+## package-cache-raced
+
+dependency `{name}`: `{dir}` appeared while ipe was fetching it, and ipe never replaces it. Run this command again; the build checks that copy against `ipe.lock`.
+
+## package-cache-not-a-directory
+
+`{path}` is a link or not a directory, so ipe will not write packages through it. Remove it; the next build creates it.
+
+## packages-fetched
+
+fetched {count} locked packages into .ipe/packages
 
 ## duplicate-dependency
 

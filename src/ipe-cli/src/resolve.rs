@@ -529,6 +529,12 @@ impl VerifiedPackage {
     pub(crate) fn keep(self) -> PathBuf {
         self.0.keep()
     }
+
+    /// The tree a test staged at `dir`, treated as verified; removed on drop unless kept.
+    #[cfg(test)]
+    pub(crate) const fn staged_for_test(dir: PathBuf) -> Self {
+        Self(UnverifiedCheckout::new(dir))
+    }
 }
 
 /// Fetch `version` of `name` into `dest` and verify it: the one

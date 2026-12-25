@@ -546,6 +546,17 @@ impl ScopeSpec {
     }
 }
 
+/// `error` as the watch reports it: the watch never fetches, so a locked tree
+/// missing from the package cache names `ipe dev build` as its remedy.
+fn as_watch_refusal(error: CliError) -> CliError {
+    match error {
+        CliError::DependencyRefused(refusal) => {
+            CliError::DependencyRefused(Box::new((*refusal).for_watch()))
+        }
+        other => other,
+    }
+}
+
 /// Resolve the modules of the held project `root` into a fresh [`ResolvedProject`].
 ///
 /// The modules are the [`SourceSnapshot`] `ipe dev build` reads for the same
@@ -962,7 +973,8 @@ fn run_inner(
     opts: &WatchOptions,
     external_stop: Option<mpsc::Receiver<()>>,
 ) -> Result<(), CliError> {
-    let initial = resolve_project_sources(ProjectRoot::resolve(RootArg::at(&opts.entry))?)?;
+    let initial = resolve_project_sources(ProjectRoot::resolve(RootArg::at(&opts.entry))?)
+        .map_err(as_watch_refusal)?;
     let out_target = EmitTarget::for_path(
         &opts.out_dir,
         opts.out_target.clone(),
@@ -1321,6 +1333,7 @@ fn run_inner(
 
                 let resolved = match ProjectRoot::resolve(RootArg::at(&opts.entry))
                     .and_then(resolve_project_sources)
+                    .map_err(as_watch_refusal)
                 {
                     Ok(r) => r,
                     Err(e) => {

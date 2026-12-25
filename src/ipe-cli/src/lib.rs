@@ -63,6 +63,7 @@ pub mod io_bounded;
 pub mod line_grammar;
 pub mod lint;
 pub mod lockfile;
+pub mod materialize;
 pub mod login;
 mod loopback_http;
 pub mod loose_file;
