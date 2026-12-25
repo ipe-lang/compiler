@@ -1744,6 +1744,42 @@ impl HeldDir {
         Ok((read_proven(file, &path, cap)?, id))
     }
 
+    /// Read the regular file `name` under `cap`, once `judge` admits the metadata of the very handle read.
+    ///
+    /// `judge` sees the opened handle's metadata and the file's path, so an
+    /// owner check judges the file read, never one reopened by path.
+    ///
+    /// # Errors
+    /// As [`HeldDir::read_file_capped`]; every refusal of `judge`.
+    pub fn read_file_capped_judged(
+        &self,
+        name: &EntryName,
+        cap: ByteCap,
+        judge: impl FnOnce(&std::fs::Metadata, &Path) -> Result<(), CliError>,
+    ) -> Result<String, CliError> {
+        let path = self.path.join(name.as_os_str());
+        let file = self
+            .dir
+            .open_regular(name)
+            .map_err(|refusal| refusal_error(&path, refusal))?;
+        let meta = file
+            .metadata()
+            .map_err(|refusal| refusal_error(&path, refusal))?;
+        judge(&meta, &path)?;
+        read_proven(file, &path, cap)
+    }
+
+    /// The metadata of the directory this handle holds, for an owner check on the held directory.
+    ///
+    /// # Errors
+    /// [`CliError::Io`] when the handle cannot be stat'd.
+    pub fn metadata(&self) -> Result<std::fs::Metadata, CliError> {
+        self.dir.handle().metadata().map_err(|source| CliError::Io {
+            path: self.path.clone(),
+            source,
+        })
+    }
+
     /// Whether `name` still is the regular file `id` holding exactly `judged`, read again without following a link.
     fn still_judged(&self, name: &EntryName, id: FileId, judged: &str, cap: ByteCap) -> bool {
         matches!(
@@ -2063,6 +2099,7 @@ pub fn read_miss(err: &CliError) -> ReadMiss {
         CliError::Usage(..)
         | CliError::ProjectRefused(..)
         | CliError::DependencyNotCompiled { .. }
+        | CliError::DependencyRefused(..)
         | CliError::CheckFailed(..)
         | CliError::UnknownCommand { .. }
         | CliError::ScratchUnavailable { .. }

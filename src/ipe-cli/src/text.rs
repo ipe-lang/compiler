@@ -1472,6 +1472,42 @@ messages! {
     rust_add_author_owned_dependency(name) = "rust-add-author-owned-dependency";
     /// A declared dependency the compiling commands do not compile.
     dependency_not_compiled(kind, name) = "dependency-not-compiled";
+    /// A `depPath` library directory that does not exist.
+    dependency_missing(name, path) = "dependency-missing";
+    /// A `depPath` component that is not a directory.
+    dependency_not_a_directory(name, path) = "dependency-not-a-directory";
+    /// A `depPath` component, library manifest or `src/` that is a link.
+    dependency_link(name, path) = "dependency-link";
+    /// A `depPath` climbing above the filesystem root.
+    dependency_above_root(name, path) = "dependency-above-root";
+    /// A `depPath` library directory or file another user can write.
+    dependency_untrusted(name, path, who) = "dependency-untrusted";
+    /// A `depPath` library on a host with no owner check.
+    dependency_unverifiable(name) = "dependency-unverifiable";
+    /// A `depPath` naming the package's own directory.
+    dependency_self(name) = "dependency-self";
+    /// A `depPath` library overlapping this package's sources or another library's.
+    dependency_overlaps(name, path) = "dependency-overlaps";
+    /// Two `depPath` declarations naming one library directory.
+    dependency_same_root(name, other) = "dependency-same-root";
+    /// A `depPath` library directory without `package.ipe`.
+    dependency_no_manifest(name, path) = "dependency-no-manifest";
+    /// A `depPath` library whose manifest names another package.
+    dependency_name_mismatch(name, found) = "dependency-name-mismatch";
+    /// A `depPath` package that builds a program, not a library.
+    dependency_not_a_library(name) = "dependency-not-a-library";
+    /// A `depPath` library that declares dependencies of its own.
+    dependency_has_dependencies(name) = "dependency-has-dependencies";
+    /// A `depPath` library that declares Rust crates or a wrapper.
+    dependency_native(name) = "dependency-native";
+    /// A `depPath` library whose manifest names a `sourceRoot`.
+    dependency_source_root(name) = "dependency-source-root";
+    /// A `depPath` library directory without `src/`.
+    dependency_no_src(name, path) = "dependency-no-src";
+    /// A `depPath` library module whose path another file already is.
+    dependency_module_collision(name, module, first, second) = "dependency-module-collision";
+    /// A `depPath` directory too deep below the filesystem root to place.
+    dependency_ancestry_too_deep(name, path, max) = "dependency-ancestry-too-deep";
     /// A dependency declared twice in `package.ipe`.
     duplicate_dependency(name) = "duplicate-dependency";
     /// A `depPath` with an empty path.
@@ -2196,6 +2232,12 @@ messages! {
     add_package_not_in_index(name: &crate::package_name::PackageName) = "add-package-not-in-index";
     /// `ipe add` could not read an index entry.
     add_index_entry_unreadable(name: &crate::package_name::PackageName, kind) = "add-index-entry-unreadable";
+    /// `ipe add` got no readable registry answer and has no local index checkout.
+    add_registry_unreachable(name: &crate::package_name::PackageName, registry, var) = "add-registry-unreachable";
+    /// A package's published versions are unknown: no registry answer, no checkout.
+    registry_entry_unreachable(name: &crate::package_name::PackageName, registry, var) = "registry-entry-unreachable";
+    /// A package's published versions are unknown: the registry is disabled, no checkout.
+    registry_entry_no_source(name: &crate::package_name::PackageName, url_var, var) = "registry-entry-no-source";
     /// No published version satisfies the requirement.
     index_no_version_satisfies(name: &crate::package_name::PackageName, req, available) = "index-no-version-satisfies";
     /// The available-versions list of an entry with none.

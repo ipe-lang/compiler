@@ -1767,7 +1767,79 @@ package.ipe: `{name}` is already in `rustDependencies` as an entry other than `r
 
 ## dependency-not-compiled
 
-package.ipe declares the {kind} dependency `{name}`, but ipe does not compile dependencies yet, so this package cannot build. Copy the library's modules into this package's `src/` and remove `{name}` from `dependencies`.
+package.ipe declares the {kind} dependency `{name}`, but ipe does not compile that kind of dependency here yet, so this package cannot build. Building, checking, testing and linting compile only `depPath` libraries; publishing and auditing compile none yet. Declare the library with `depPath`, or copy its modules into this package's `src/` and remove `{name}` from `dependencies`.
+
+## dependency-missing
+
+dependency `{name}`: nothing is at `{path}`. Write the library's directory relative to this package, such as `../{name}`.
+
+## dependency-not-a-directory
+
+dependency `{name}`: `{path}` is not a directory. A `depPath` names the library's directory, the one holding its `package.ipe`.
+
+## dependency-link
+
+dependency `{name}`: `{path}` is a link. ipe reads a library only through real directories and files; write the path to the library itself.
+
+## dependency-above-root
+
+dependency `{name}`: `{path}` climbs above the filesystem root. Remove the extra `..` components.
+
+## dependency-untrusted
+
+dependency `{name}`: `{path}` is not yours alone ({who}), so ipe will not compile code from it. Make it yours and writable only by you, or move the library to a directory you own.
+
+## dependency-unverifiable
+
+dependency `{name}`: ipe cannot check who owns a directory on this system, so it compiles no `depPath` library here. Copy the library's modules into this package's `src/` and remove `{name}` from `dependencies`.
+
+## dependency-self
+
+dependency `{name}` names this package's own directory. A package cannot depend on itself; remove `{name}` from `dependencies`.
+
+## dependency-overlaps
+
+dependency `{name}`: `{path}` overlaps the sources of this package or of another library, so one file would be read as two modules. Keep each library in its own directory, outside this package's `src/` and `tests/`.
+
+## dependency-same-root
+
+dependency `{name}` names the same library directory as `{other}`. Declare each library once.
+
+## dependency-no-manifest
+
+dependency `{name}`: `{path}` holds no `package.ipe`. A `depPath` names a library's directory, the one holding its `package.ipe`.
+
+## dependency-name-mismatch
+
+dependency `{name}`: the library at that path is named `{found}`. Declare it under the name its `package.ipe` gives.
+
+## dependency-not-a-library
+
+dependency `{name}` builds a program, not a library. A library lists the modules it offers in `exposedModules` and declares no `programs`.
+
+## dependency-has-dependencies
+
+dependency `{name}` declares dependencies of its own, and ipe compiles only libraries that declare none yet. Copy the modules it needs into its own `src/`, or copy its modules into this package's `src/`.
+
+## dependency-native
+
+dependency `{name}` declares Rust crates, and ipe compiles only pure Ipê libraries as dependencies. Remove its Rust crates, or copy its modules into this package.
+
+## dependency-source-root
+
+dependency `{name}` names a `sourceRoot`. A library keeps its modules in `src/`; remove `sourceRoot` from its `package.ipe`.
+
+## dependency-no-src
+
+dependency `{name}`: `{path}` is not a directory. A library keeps its modules in `src/`.
+
+## dependency-module-collision
+
+dependency `{name}`: module `{module}` at `{second}` has the same name as `{first}`. Each module name may belong to one package only; rename one of them.
+
+## dependency-ancestry-too-deep
+
+dependency `{name}`: `{path}` lies more than {max} directories below the filesystem root. Move the library to a shallower directory.
 
 ## duplicate-dependency
 
@@ -3291,6 +3363,18 @@ add: package `{name}` is not in the index — check the name, or run `ipe rust a
 ## add-index-entry-unreadable
 
 add: could not read the index entry for `{name}` — {kind}
+
+## add-registry-unreachable
+
+add: could not look up `{name}` — the registry at {registry} gave no readable answer and there is no local index checkout; check your network connection, or set {var} to a local checkout of the registry
+
+## registry-entry-unreachable
+
+package `{name}`: the registry at {registry} gave no readable answer and there is no local index checkout, so its published versions are unknown — check your network connection, or set {var} to a local checkout of the registry
+
+## registry-entry-no-source
+
+package `{name}`: {url_var} is empty and there is no local index checkout, so its published versions are unknown — set {var} to a local checkout of the registry, or unset {url_var}
 
 ## index-no-version-satisfies
 

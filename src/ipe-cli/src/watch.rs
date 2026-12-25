@@ -642,7 +642,9 @@ pub(crate) fn resolve_project_sources(root: ProjectRoot) -> Result<ResolvedProje
 /// The database origin of a snapshot module.
 const fn db_origin(origin: SourceOrigin) -> ipe_db::ModuleOrigin {
     match origin {
-        SourceOrigin::Own(SourceDir::Src | SourceDir::Tests) => ipe_db::ModuleOrigin::User,
+        SourceOrigin::Own(SourceDir::Src | SourceDir::Tests) | SourceOrigin::Dependency => {
+            ipe_db::ModuleOrigin::User
+        }
         SourceOrigin::Stdlib => ipe_db::ModuleOrigin::EmbeddedStdlib,
         SourceOrigin::FfiInterface => ipe_db::ModuleOrigin::FfiInterface,
     }
@@ -1435,6 +1437,11 @@ fn run_inner(
                 // worker's cancelled query unwinds and drops its database
                 // clone — see the module doc's cancellation walkthrough.
                 let root = db_main.sync(&desired).root;
+                // Set after the sync, so a replaced generation holds the
+                // scopes too: a dependency module never reads as the project's.
+                db_main
+                    .db_mut()
+                    .set_package_scopes(crate::source_snapshot::package_scopes(modules));
 
                 // Every field is reconciled on every pass, so a warm config
                 // holds exactly what a cold rebuild would build.

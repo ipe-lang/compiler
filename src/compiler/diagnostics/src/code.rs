@@ -480,6 +480,10 @@ code! {
     /// a row-parameter argument of a type alias is not a record, or repeats
     /// one of the alias's own record labels
     IPE_N0053 = "IPE-N0053", "a type alias row argument cannot extend its record", "IPE-N0053";
+    /// an import names a dependency module the dependency does not expose
+    IPE_N0060 = "IPE-N0060", "a dependency module is internal to its package", "IPE-N0060";
+    /// an import crosses a package boundary its importer may not cross
+    IPE_N0061 = "IPE-N0061", "an import crosses a package boundary", "IPE-N0061";
 
     // -----------------------------------------------------------------------
     // Type (IPE-T####)

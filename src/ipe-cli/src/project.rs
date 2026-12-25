@@ -706,17 +706,19 @@ impl ProjectManifest {
         &self.dependencies
     }
 
-    /// The dependencies a compiling command builds against.
+    /// The dependencies a reader that holds no source snapshot builds against: none.
     ///
-    /// No dependency kind is compiled yet, so a manifest that declares any is
-    /// refused here, before a source is read, rather than built as if the
-    /// dependency were absent.
+    /// Only [`crate::source_snapshot::SourceSnapshot::read`] compiles a
+    /// dependency (a `depPath` library, read through held handles); every
+    /// other compiling reader (the audit, a captured package, a manifest-path
+    /// read) refuses a manifest that declares any, before a source is read,
+    /// rather than building as if the dependency were absent.
     ///
     /// # Errors
     /// [`CliError::DependencyNotCompiled`] naming the first declared dependency.
     pub fn compiled_dependencies(&self) -> Result<CompiledDeps, CliError> {
         match self.dependencies.iter().next() {
-            None => Ok(CompiledDeps { _sealed: () }),
+            None => Ok(CompiledDeps::none()),
             Some((name, dep)) => Err(CliError::DependencyNotCompiled {
                 name: name.clone(),
                 kind: dep.kind(),
@@ -1263,6 +1265,19 @@ impl DiscoveredModule {
         }
     }
 
+    /// A module of a declared `depPath` library, read under that library's `src/`.
+    ///
+    /// Crate-private: only a source set built from a held snapshot, whose
+    /// dependency modules each carry their library's scope, mints one.
+    #[must_use]
+    pub(crate) const fn dependency(path: PathBuf, module_path: Vec<String>) -> Self {
+        Self {
+            path,
+            module_path,
+            provenance: ModuleProvenance::Dependency,
+        }
+    }
+
     /// Path to the `.ipe` source file (synthetic for an embedded stdlib module).
     #[must_use]
     pub fn path(&self) -> &Path {
@@ -1305,6 +1320,9 @@ pub enum ModuleProvenance {
     /// actually inserted, so a user file squatting on a stdlib path stays
     /// [`ModuleProvenance::User`].
     EmbeddedStdlib,
+    /// A module of a declared `depPath` library: never an entry role of the
+    /// package, and never trusted into the stdlib's reserved namespace.
+    Dependency,
 }
 
 /// The role a user module plays when lowered as its own entry.
@@ -1470,20 +1488,34 @@ impl<'a> IntoIterator for &'a DeclaredDeps {
 /// Proof that a source set's dependencies were honored or refused.
 ///
 /// Every constructor of a compiled source set takes one, and the only ways to
-/// mint it are [`ProjectManifest::compiled_dependencies`] and
-/// [`CompiledDeps::none`], so a reader that skips the dependency check does not
-/// compile.
+/// mint it are [`ProjectManifest::compiled_dependencies`],
+/// [`CompiledDeps::none`] and [`CompiledDeps::of`], so a reader that skips the
+/// dependency check does not compile. It carries the scope of every
+/// dependency module of the set, which the front end sets on its database.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[must_use]
 pub struct CompiledDeps {
-    _sealed: (),
+    scopes: ipe_db::PackageScopes,
 }
 
 impl CompiledDeps {
     /// The proof for a build with no manifest (a loose file, a scratch build),
     /// which declares no dependency.
     pub(crate) const fn none() -> Self {
-        Self { _sealed: () }
+        Self {
+            scopes: ipe_db::PackageScopes::none(),
+        }
+    }
+
+    /// The proof for a held snapshot whose dependency modules carry `scopes`.
+    pub(crate) const fn of(scopes: ipe_db::PackageScopes) -> Self {
+        Self { scopes }
+    }
+
+    /// The scope of every dependency module of the source set.
+    #[must_use]
+    pub const fn scopes(&self) -> &ipe_db::PackageScopes {
+        &self.scopes
     }
 }
 
@@ -2221,14 +2253,17 @@ pub fn inject_compiled_std_closure(
 ///
 /// A path is trusted only when some record for it has
 /// [`ModuleProvenance::EmbeddedStdlib`] AND no record claims it as
-/// [`ModuleProvenance::User`]: a user claimant on the same path fails closed
-/// to untrusted, so a squat never inherits the stdlib's reserved-namespace
-/// exemption.
+/// [`ModuleProvenance::User`] or [`ModuleProvenance::Dependency`]: such a
+/// claimant on the same path fails closed to untrusted, so a squat never
+/// inherits the stdlib's reserved-namespace exemption.
 #[must_use]
 pub fn embedded_stdlib_modules(discovered: &[DiscoveredModule]) -> BTreeSet<Vec<String>> {
     let user_claimed: BTreeSet<&[String]> = discovered
         .iter()
-        .filter(|m| matches!(m.provenance, ModuleProvenance::User(_)))
+        .filter(|m| match m.provenance {
+            ModuleProvenance::User(_) | ModuleProvenance::Dependency => true,
+            ModuleProvenance::EmbeddedStdlib => false,
+        })
         .map(DiscoveredModule::module_path)
         .collect();
     discovered

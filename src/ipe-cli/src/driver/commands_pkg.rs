@@ -3706,7 +3706,9 @@ pub fn infer_package_capabilities_of(
     package: &PackageSourceSet,
 ) -> Result<std::collections::BTreeSet<ipe_ir::Capability>, CliError> {
     crate::threads::run_compile(|| {
-        infer_package_capabilities_in(&ipe_db::IpeDatabase::new(), package)
+        let mut db = ipe_db::IpeDatabase::new();
+        db.set_package_scopes(package.deps.scopes().clone());
+        infer_package_capabilities_in(&db, package)
     })?
 }
 
@@ -3820,8 +3822,11 @@ impl PackageSourceSet {
 
     /// The source set of the project build `snapshot` holds: its modules as read, never re-read.
     ///
-    /// Every `src/` module is an inference entry, then every injected stdlib
-    /// module, the order [`PackageSourceSet::assemble`] gives a read package.
+    /// Every `src/` module is an inference entry, then every dependency
+    /// module, then every injected stdlib module, the order
+    /// [`PackageSourceSet::assemble`] gives a read package. A dependency
+    /// module is lowered as a whole API, so every capability the library can
+    /// reach is disclosed, the ones the package never calls included.
     /// Nothing is injected or prepared again: the stdlib closure and the FFI
     /// preparation are the ones the snapshot was read with, so the build and
     /// capability inference bind the one catalog the snapshot read.
@@ -3830,10 +3835,15 @@ impl PackageSourceSet {
         let mut sources = BTreeMap::new();
         let mut injected = std::collections::BTreeSet::new();
         let mut entries = Vec::new();
+        let mut dependencies = Vec::new();
         let mut stdlib = Vec::new();
         for (module, held) in snapshot.modules() {
             match held.origin().build_role() {
                 BuildRole::Entry => entries.push(project::DiscoveredModule::user(
+                    held.path().to_path_buf(),
+                    module.clone(),
+                )),
+                BuildRole::Dependency => dependencies.push(project::DiscoveredModule::dependency(
                     held.path().to_path_buf(),
                     module.clone(),
                 )),
@@ -3851,6 +3861,7 @@ impl PackageSourceSet {
                 (held.path().to_path_buf(), held.text().to_owned()),
             );
         }
+        entries.extend(dependencies);
         entries.extend(stdlib);
         Self {
             sources,
@@ -3920,6 +3931,12 @@ impl PackageSourceSet {
     #[must_use]
     pub fn has_module(&self, module_path: &[String]) -> bool {
         self.sources.contains_key(module_path)
+    }
+
+    /// The proof the set's dependencies were honored, with the scope of every dependency module.
+    #[must_use]
+    pub const fn compiled_deps(&self) -> &project::CompiledDeps {
+        &self.deps
     }
 
     /// The parts the compile core reads.
@@ -4055,6 +4072,19 @@ pub fn infer_on(
     source_root: ipe_db::SourceRoot,
     package: &PackageSourceSet,
 ) -> Result<std::collections::BTreeSet<ipe_ir::Capability>, CliError> {
+    // A database whose scopes are not the set's would judge a dependency
+    // module as the project's own: refused before any query reads them.
+    if db.package_scopes() != Some(package.deps.scopes()) {
+        let module = package.entries.first();
+        return Err(CliError::Pipeline {
+            file: module.map(|m| m.path().to_path_buf()).unwrap_or_default(),
+            src: String::new(),
+            diag: Box::new(Diagnostic::CompilerBug {
+                where_: "ipe.infer_package_capabilities",
+                detail: "the database does not hold the package's dependency scopes".to_owned(),
+            }),
+        });
+    }
     // The fresh-name collision universe the build path sets: the identifier
     // words of every module in the root — a pure function of the source inputs,
     // so the lowering pools mint the same names whatever entries ran before on
@@ -4132,15 +4162,17 @@ type EntryInference = Result<std::collections::BTreeSet<ipe_ir::Capability>, Cli
 
 /// How early an entry's refusal is surfaced when several entries fail.
 ///
-/// The user's `Main` first, then other user modules, then an injected stdlib
-/// module. A stdlib module failing to lower on its own is a compiler defect the
-/// author cannot act on, so a user diagnostic outranks it; it still refuses the
-/// package, because the stdlib is trusted to lower, not exempt from disclosure.
+/// The user's `Main` first, then other user modules, then a dependency module,
+/// then an injected stdlib module. A stdlib module failing to lower on its own
+/// is a compiler defect the author cannot act on, so a user diagnostic outranks
+/// it; it still refuses the package, because the stdlib is trusted to lower,
+/// not exempt from disclosure.
 const fn refusal_rank(provenance: project::ModuleProvenance) -> u8 {
     match provenance {
         project::ModuleProvenance::User(project::EntryRole::Main) => 0,
         project::ModuleProvenance::User(project::EntryRole::Library) => 1,
-        project::ModuleProvenance::EmbeddedStdlib => 2,
+        project::ModuleProvenance::Dependency => 2,
+        project::ModuleProvenance::EmbeddedStdlib => 3,
     }
 }
 
@@ -4180,6 +4212,7 @@ fn infer_entry(
             ipe_db::lower_program(db, source_root, entry_file)
         }
         project::ModuleProvenance::User(project::EntryRole::Library)
+        | project::ModuleProvenance::Dependency
         | project::ModuleProvenance::EmbeddedStdlib => {
             ipe_db::lower_package_api(db, source_root, entry_file)
         }
@@ -6382,6 +6415,7 @@ mod capability_fold_tests {
     const SIBLING: project::ModuleProvenance =
         project::ModuleProvenance::User(project::EntryRole::Library);
     const STDLIB: project::ModuleProvenance = project::ModuleProvenance::EmbeddedStdlib;
+    const DEPENDENCY: project::ModuleProvenance = project::ModuleProvenance::Dependency;
 
     fn set(capabilities: &[Capability]) -> BTreeSet<Capability> {
         capabilities.iter().copied().collect()
@@ -6459,6 +6493,40 @@ mod capability_fold_tests {
     fn a_user_refusal_is_preferred_over_a_stdlib_refusal() {
         let verdict = aggregate_entry_inferences([
             (STDLIB, refused("stdlib entry failed")),
+            (SIBLING, refused("sibling failed")),
+        ]);
+        assert!(
+            matches!(&verdict, Err(CliError::Usage(got)) if *got == reason("sibling failed")),
+            "expected the user entry's refusal, got {verdict:?}"
+        );
+    }
+
+    /// A failed dependency entry refuses the package even when every user entry lowers.
+    #[test]
+    fn a_failed_dependency_entry_refuses_the_package() {
+        let verdict = aggregate_entry_inferences([
+            (MAIN, Ok(set(&[Capability::Network]))),
+            (DEPENDENCY, refused("dependency entry failed")),
+        ]);
+        assert!(
+            matches!(&verdict, Err(CliError::Usage(got)) if *got == reason("dependency entry failed")),
+            "expected the dependency entry's refusal, got {verdict:?}"
+        );
+    }
+
+    /// A user refusal outranks a dependency's, and a dependency's outranks the stdlib's.
+    #[test]
+    fn a_dependency_refusal_ranks_between_user_and_stdlib() {
+        let verdict = aggregate_entry_inferences([
+            (STDLIB, refused("stdlib entry failed")),
+            (DEPENDENCY, refused("dependency entry failed")),
+        ]);
+        assert!(
+            matches!(&verdict, Err(CliError::Usage(got)) if *got == reason("dependency entry failed")),
+            "expected the dependency entry's refusal, got {verdict:?}"
+        );
+        let verdict = aggregate_entry_inferences([
+            (DEPENDENCY, refused("dependency entry failed")),
             (SIBLING, refused("sibling failed")),
         ]);
         assert!(

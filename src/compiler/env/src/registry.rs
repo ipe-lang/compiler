@@ -456,7 +456,7 @@ pub const INDEX_DIR: EnvKey = EnvKey::new(
         default: "unset ($XDG_CACHE_HOME/ipe/index, then $HOME/.cache/ipe/index)",
         purpose: "Override the root directory of the package-index checkout used by \
                   `ipe add` / `ipe rust install`. Points to a local mirror of the \
-                  ipe-registry index. Useful for air-gapped environments. Must be an \
+                  registry index. Useful for air-gapped environments. Must be an \
                   absolute path.",
         class: Class::Tunable,
         subsystem: Subsystem::Build,
@@ -493,7 +493,7 @@ pub const PUBLISH_SIGNING_KEY: EnvKey = EnvKey::new(
 pub const REGISTRY_URL: EnvKey = EnvKey::new(
     "IPE_REGISTRY_URL",
     Doc {
-        default: "https://arthurmaciel.github.io/ipe-registry",
+        default: "https://ipe-lang.github.io/registry",
         purpose: "Base URL of the registry's static Pages read API (per-package JSON \
                   mirror + advisory index). `ipe add` and `ipe package audit` read it as \
                   a fast-path, falling back to the `IPE_INDEX_DIR` git checkout on any \
