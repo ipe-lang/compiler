@@ -666,26 +666,31 @@ fn recursive_enum_boxes_self_edges() -> DResult<()> {
     let prog = tree_program(&mut interner)?;
     let out = emit(&mut interner, &prog)?;
 
-    // The self-recursive payload fields are boxed; the Int field is not.
+    // The self-recursive payload fields are held in the guarded self-edge
+    // carrier, never a bare `Box` (whose derived walks are unbounded); the Int
+    // field is not wrapped.
     assert!(
-        out.contains(
-            "pub enum MainTree {\n    Leaf,\n    Node(Box<MainTree>, i64, Box<MainTree>),\n}"
-        ),
-        "recursive enum must box its direct self-edges:\n{out}"
+        out.contains("Node(ipe_runtime::rec::Rec<MainTree>, i64, ipe_runtime::rec::Rec<MainTree>)"),
+        "recursive enum must hold its direct self-edges in the carrier:\n{out}"
     );
-    // Construction wraps the self-edge arguments in Box::new; rustfmt splits long arg lists.
     assert!(
-        out.contains(
-            "MainTree::Node(\n        Box::new(MainTree::Node(\n            Box::new(MainTree::Leaf),\n            3i64,\n            Box::new(MainTree::Leaf),\n        ))"
-        ),
-        "construction must box self-edge args:\n{out}"
+        !out.contains("Box<MainTree>"),
+        "a self-edge must never be a bare Box:\n{out}"
     );
-    // Pattern unboxes the self-edge binders; rustfmt puts each unbox on its own line.
+    // Construction wraps the self-edge arguments in the carrier.
     assert!(
-        out.contains(
-            "MainTree::Node(l, n, r) => {\n            let l = *l;\n            let r = *r;"
-        ),
-        "pattern must unbox self-edge binders:\n{out}"
+        out.contains("ipe_runtime::rec::Rec::new(MainTree::Leaf)"),
+        "construction must wrap self-edge args in the carrier:\n{out}"
+    );
+    assert!(
+        !out.contains("Box::new(MainTree::"),
+        "construction must never box a self-edge bare:\n{out}"
+    );
+    // Pattern moves the self-edge binders out of the carrier.
+    assert!(
+        out.contains("let l = ipe_runtime::rec::Rec::into_inner(l);")
+            && out.contains("let r = ipe_runtime::rec::Rec::into_inner(r);"),
+        "pattern must move self-edge binders out of the carrier:\n{out}"
     );
     Ok(())
 }

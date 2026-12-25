@@ -905,8 +905,8 @@ pub fn emit_list(
 /// Emit a constructor application. A nullary constructor renders as the bare
 /// path `EnumName::Variant`; a payload constructor renders
 /// `EnumName::Variant(arg0, arg1, …)`. A payload position on a type-size cycle
-/// back to its own enum is wrapped in `Box::new(…)` to balance the boxed enum
-/// field (see [`crate::EmitCtx::is_cyclic_self_field`]). Kept out of the
+/// back to its own enum is wrapped in `Rec::new(…)` to balance the enum field's
+/// self-edge carrier (see [`crate::EmitCtx::is_cyclic_self_field`]). Kept out of the
 /// `emit_expr_at` match (`#[inline(never)]`) so its locals don't inflate the
 /// recursive frame.
 #[inline(never)]
@@ -963,10 +963,10 @@ pub fn emit_ctor(
     let mut parts = Vec::with_capacity(args.len());
     for (arg, field_ty) in args.iter().zip(fields.iter()) {
         let rendered = emit_expr_at(ctx, arg, indent, child, generics)?;
-        // A cyclic self-edge field is boxed in the enum, so its construction
-        // argument is boxed too.
+        // A cyclic self-edge field is held in the carrier, so its construction
+        // argument is wrapped in it too.
         if ctx.is_cyclic_self_field(field_ty, home, ty) {
-            parts.push(format!("Box::new({rendered})"));
+            parts.push(format!("{}::new({rendered})", crate::naming::REC_CARRIER));
         } else {
             parts.push(rendered);
         }
@@ -977,10 +977,10 @@ pub fn emit_ctor(
 /// Emit a `match`. An arm head is a constructor pattern (exhaustive
 /// over the enum's variants) or — for a flat refutable match — a literal
 /// (`0` / `'a'` / `"hi"` / `true` / `false`), a wildcard / variable binder, or
-/// an alias. A cyclic self-edge constructor payload field is boxed in the enum,
-/// so a variable bound to such a field is unboxed (`let x = *x;`) at the top of
-/// the arm body, giving the binder the enum's own (owned) type rather than
-/// `Box<…>`.
+/// an alias. A cyclic self-edge constructor payload field is held in the
+/// self-edge carrier, so a variable bound to such a field is moved out of it
+/// (`let x = Rec::into_inner(x);`) at the top of the arm body, giving the binder
+/// the enum's own (owned) type rather than `Rec<…>`.
 ///
 /// `String` scrutinees match against `scrut.as_str()` because Rust string
 /// literal patterns are `&str`; any top-level binder in such an arm is rebound

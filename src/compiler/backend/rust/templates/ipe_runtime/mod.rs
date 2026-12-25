@@ -51,6 +51,7 @@ pub mod secret;
 pub mod app_config;
 pub mod set;
 pub mod string;
+pub mod rec;
 pub mod retained;
 pub mod stringify;
 pub mod system;

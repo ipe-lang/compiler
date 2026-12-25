@@ -143,7 +143,7 @@ pub fn build_doc(
         // constructor (built-in-runtime or user) stays a leaf (`EnumName::Variant`
         // — no positional payload to break); a saturated payload constructor is a
         // delimited group over its argument docs, each cyclic-self-field argument
-        // wrapped in `Box::new(..)` exactly as the string emitter wraps it.
+        // wrapped in `Rec::new(..)` exactly as the string emitter wraps it.
         Expr::Ctor {
             home,
             ty,
@@ -1191,7 +1191,7 @@ fn build_call_args_with_impl_fn(
 /// (`IpeMaybe::Just(..)`, `IpeResult::Err(..)`, …) and the user-enum branch
 /// (`EnumName::Variant(..)`) both build the prefix path, then lay the payload out
 /// as a delimited group. Each user-enum argument on a type-size cycle back to its
-/// own enum is wrapped in `Box::new(..)` — the exact wrap the string emitter
+/// own enum is wrapped in `Rec::new(..)` — the exact wrap the string emitter
 /// applies (runtime-enum payloads are never self-recursive, so that branch never
 /// boxes). The nullary forms never reach here (the caller keeps them leaves).
 #[allow(
@@ -1243,13 +1243,14 @@ fn build_ctor(
     let mut docs = Vec::with_capacity(args.len());
     for (arg, field_ty) in args.iter().zip(fields.iter()) {
         let arg_doc = build_doc(ctx, arg, indent, child, generics)?;
-        // A cyclic self-edge field is boxed in the enum, so its construction
-        // argument is boxed too: `Box::new(<arg>)`. Carried as a single-argument
-        // call so `rustfmt`'s combining rule / `fn_call_width` applies to the wrap
-        // (`Box::new(<arg>)` breaks in place when `<arg>` overflows the budget).
+        // A cyclic self-edge field is held in the carrier, so its construction
+        // argument is wrapped in it too: `Rec::new(<arg>)`. Carried as a
+        // single-argument call so `rustfmt`'s combining rule / `fn_call_width`
+        // applies to the wrap (`Rec::new(<arg>)` breaks in place when `<arg>`
+        // overflows the budget).
         if ctx.is_cyclic_self_field(field_ty, home, ty) {
             docs.push(delimited(
-                Doc::text(leaf!("Box::new(")),
+                Doc::owned(format!("{}::new(", crate::naming::REC_CARRIER))?,
                 vec![arg_doc],
                 Doc::text(leaf!(")")),
             ));

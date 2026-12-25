@@ -479,9 +479,9 @@ impl ArmSink {
 /// How a constructor pattern's scrutinee is held, which decides how a boxed field is read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FieldAccess {
-    /// Matched by value: a boxed binder moves out of its box (`*x`).
+    /// Matched by value: a boxed binder moves out of its carrier (`Rec::into_inner(x)`).
     ByValue,
-    /// Matched through a borrow: a boxed binder is `&Box<T>`, copied out with `(**x).clone()`.
+    /// Matched through a borrow: a boxed binder is `&Rec<T>`, copied out with `(**x).clone()`.
     ByRef,
     /// Rendered with no prelude slot: a boxed position can only be ignored.
     NoPrelude,
@@ -498,7 +498,7 @@ pub struct CtorPat<'p> {
 
 /// How a sub-pattern at a boxed field position is honoured.
 ///
-/// Rust cannot match through a `Box` on stable, so a boxed position takes a
+/// Rust cannot match through the self-edge carrier, so a boxed position takes a
 /// binder that the arm prelude unboxes; a sub-pattern that must test the
 /// field's value there has no rendering and is refused.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -675,16 +675,21 @@ fn render_boxed_sub(
         )),
         (BoxedSub::Dispatch, _) => Err(refuse(
             "a sub-pattern that tests a boxed field's value reached the backend; Rust \
-             cannot match through a `Box`, so it has no rendering",
+             cannot match through the self-edge carrier, so it has no rendering",
         )),
     }
 }
 
-/// The owned payload read out of the boxed binder `boxed` under `access`.
+/// The owned payload read out of the self-edge binder `boxed` under `access`.
+///
+/// A borrowed binder derefs through the carrier and clones; an owned one moves
+/// out with the carrier's `into_inner`.
 fn unboxed_read(access: FieldAccess, boxed: &str) -> String {
     match access {
         FieldAccess::ByRef => format!("(**{boxed}).clone()"),
-        FieldAccess::ByValue | FieldAccess::NoPrelude => format!("*{boxed}"),
+        FieldAccess::ByValue | FieldAccess::NoPrelude => {
+            format!("{}::into_inner({boxed})", crate::naming::REC_CARRIER)
+        }
     }
 }
 

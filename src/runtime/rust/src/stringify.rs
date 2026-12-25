@@ -697,6 +697,19 @@ impl<T: IpeStringify + ?Sized> IpeStringify for Box<T> {
     }
 }
 
+/// A recursive value's self-edge renders as the value it holds, one walk level
+/// deeper: a value too deep for the stack trips instead of overflowing.
+impl<T: IpeStringify> IpeStringify for crate::rec::Rec<T> {
+    fn ipe_show(&self) -> String {
+        self.ipe_render(View::Shown)
+    }
+
+    fn ipe_render(&self, view: View) -> String {
+        let _level = crate::rec::walk_level();
+        (**self).ipe_render(view)
+    }
+}
+
 // ─── Lists ───────────────────────────────────────────────────────────────────
 
 /// Elements rendered in `view`, space-separated in square brackets; empty is

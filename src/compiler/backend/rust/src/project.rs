@@ -407,6 +407,7 @@ pub mod secret;
 pub mod app_config;
 pub mod set;
 pub mod string;
+pub mod rec;
 pub mod retained;
 pub mod stringify;
 pub mod system;
@@ -6179,7 +6180,9 @@ fn emit_db_projection_impls(ctx: &EmitCtx) -> DResult<String> {
     // can pick the correctly-typed `Option::<T>::None`, which matters on
     // Postgres (sqlx's extended query protocol validates a per-param
     // type-OID hint against the target column) even though it's a no-op on
-    // SQLite's dynamic typing.
+    // SQLite's dynamic typing. The witness is a self-edge of `SqlValue`, so it
+    // is held in the self-edge carrier and moved out of it before converting.
+    let rec = crate::naming::REC_CARRIER;
     Ok(format!(
         "\
 impl {sv} {{
@@ -6201,6 +6204,7 @@ impl {sv} {{
             }}
             Self::SqlMoney(v) => ipe_runtime::db::SqlParam::Text(v),
             Self::SqlNull(inner) => {{
+                let inner = {rec}::into_inner(inner);
                 ipe_runtime::db::SqlParam::Null(Box::new(inner.into_sql_param()))
             }}
         }}

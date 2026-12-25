@@ -1,6 +1,6 @@
 //! A pattern asks whether a constructor field is boxed in exactly one function.
 //!
-//! A cyclic self-edge field is `Box<…>` in the emitted enum, so every pattern
+//! A cyclic self-edge field is `Rec<…>` in the emitted enum, so every pattern
 //! renderer that reads a constructor's payload must honour the box the same
 //! way at every depth. `render_user_ctor_args` is that one place: this scan
 //! lexes `patterns.rs` and refuses any read of the declared field types

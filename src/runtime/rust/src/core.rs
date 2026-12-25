@@ -1651,6 +1651,63 @@ impl Drop for RecursionGuard {
     }
 }
 
+/// One level of a structural walk over a recursive value, held while the walk
+/// descends one self-edge.
+///
+/// A walk the emitted code derives (clone, equality, `Debug`, show,
+/// serialization) recurses once per level of the value, a depth the program's
+/// data dictates rather than its source. [`enter_walk_level`] refuses the level
+/// that would run into the stack's red zone, so such a walk ends in a typed
+/// [`RuntimeTrip::RecursionLimit`] instead of a native stack-overflow abort.
+#[must_use = "the level must be held for the whole descent; dropping it at once \
+              leaves the descent unguarded"]
+pub(crate) struct WalkLevel {
+    /// The depth-budget level the wasm32 walk holds; released on drop.
+    #[cfg(target_arch = "wasm32")]
+    _depth: RecursionGuard,
+    /// Native levels hold nothing: the stack probe alone bounds them.
+    #[cfg(not(target_arch = "wasm32"))]
+    _private: (),
+}
+
+/// Take one level of a structural walk over a recursive value.
+///
+/// On a native thread whose stack floor is recorded the level is refused once
+/// the stack pointer reaches the red zone: exactly where the descent would
+/// otherwise overflow, so no walk that fits the stack is refused. A thread with
+/// no recorded floor is never refused. On wasm32, whose stack is not
+/// addressable, the level is one level of the thread's recursion depth budget,
+/// the bound [`recursion_guard`] applies there.
+///
+/// # Errors
+///
+/// [`RuntimeTrip::RecursionLimit`] when the level would overflow the stack (the
+/// depth budget on wasm32).
+pub(crate) fn enter_walk_level() -> Result<WalkLevel, RuntimeTrip> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let in_red_zone = STACK_FLOOR
+            .with(std::cell::Cell::get)
+            .is_some_and(|floor| approx_stack_pointer() <= floor);
+        if in_red_zone {
+            Err(RuntimeTrip::RecursionLimit)
+        } else {
+            Ok(WalkLevel { _private: () })
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let held = RECURSION_DEPTH.with(std::cell::Cell::get);
+        if held >= recursion_limit() {
+            return Err(RuntimeTrip::RecursionLimit);
+        }
+        RECURSION_DEPTH.with(|c| c.set(held.saturating_add(1)));
+        Ok(WalkLevel {
+            _depth: RecursionGuard { _private: () },
+        })
+    }
+}
+
 // ===========================================
 // Synchronous-panic gate
 // ===========================================

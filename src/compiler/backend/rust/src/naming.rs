@@ -233,6 +233,12 @@ pub fn enum_name(module: &[&str], ty: &str) -> String {
 /// The Rust name of the program entry function the epilogue's `fn main` calls.
 pub const ENTRY_FN: &str = "ipe_main";
 
+/// The runtime carrier of a recursive type's self-edge: the declared type of
+/// every field [`crate::EmitCtx::is_cyclic_self_field`] selects, built with its
+/// `new` and moved out with its `into_inner`. Its derived walks are guarded, so
+/// a deep value ends a clone, comparison, show or serialization in a typed trip.
+pub const REC_CARRIER: &str = "ipe_runtime::rec::Rec";
+
 /// The Rust function name for a top-level value: `module_value(["Main"],
 /// "update")` → `main_update`.
 ///
