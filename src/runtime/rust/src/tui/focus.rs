@@ -182,6 +182,16 @@ pub fn ensure_focus_visible<M>(
     s.min(max_scroll)
 }
 
+/// The buffer an edit leaves, sanitised whole.
+///
+/// An edit can split an emoji sequence (a deleted pictograph leaves its joiner
+/// stray, a typed space separates a joiner from the pictograph after it), and
+/// the buffer is drawn as stored, so every edit re-sanitises it. The rune
+/// count never changes, since the buffer holds no `'\r'`.
+fn edited_buffer(next: Vec<char>) -> String {
+    sanitize_text_keeping_newlines(&next.into_iter().collect::<String>())
+}
+
 /// Edit a single-line input buffer in response to a decoded key. Returns whether
 /// the buffer/cursor changed (so the loop re-renders). `Enter` dispatch is handled
 /// by the caller (it needs the focusable's `change`/`click` events). Multiline
@@ -200,7 +210,7 @@ pub fn edit_input(st: &mut InputState, kind: &str, value: &str) -> bool {
             next.extend_from_slice(runes.get(..st.cursor).unwrap_or(&[]));
             next.extend_from_slice(&ins);
             next.extend_from_slice(runes.get(st.cursor..).unwrap_or(&[]));
-            st.buffer = next.into_iter().collect();
+            st.buffer = edited_buffer(next);
             st.cursor += ins.len();
             true
         }
@@ -209,7 +219,7 @@ pub fn edit_input(st: &mut InputState, kind: &str, value: &str) -> bool {
             next.extend_from_slice(runes.get(..st.cursor).unwrap_or(&[]));
             next.push(' ');
             next.extend_from_slice(runes.get(st.cursor..).unwrap_or(&[]));
-            st.buffer = next.into_iter().collect();
+            st.buffer = edited_buffer(next);
             st.cursor += 1;
             true
         }
@@ -218,7 +228,7 @@ pub fn edit_input(st: &mut InputState, kind: &str, value: &str) -> bool {
                 let mut next: Vec<char> = Vec::with_capacity(n.saturating_sub(1));
                 next.extend_from_slice(runes.get(..st.cursor - 1).unwrap_or(&[]));
                 next.extend_from_slice(runes.get(st.cursor..).unwrap_or(&[]));
-                st.buffer = next.into_iter().collect();
+                st.buffer = edited_buffer(next);
                 st.cursor -= 1;
                 true
             } else {
@@ -230,7 +240,7 @@ pub fn edit_input(st: &mut InputState, kind: &str, value: &str) -> bool {
                 let mut next: Vec<char> = Vec::with_capacity(n.saturating_sub(1));
                 next.extend_from_slice(runes.get(..st.cursor).unwrap_or(&[]));
                 next.extend_from_slice(runes.get(st.cursor + 1..).unwrap_or(&[]));
-                st.buffer = next.into_iter().collect();
+                st.buffer = edited_buffer(next);
                 true
             } else {
                 false
@@ -371,14 +381,17 @@ mod tests {
         assert_eq!(s.cursor, 2);
     }
 
-    /// A typed or pasted bidi control or separator is blanked before the buffer
-    /// draws it; a textarea's `\n` stays its line break.
+    /// A typed or pasted format character (bidi control, separator, zero-width
+    /// space, TAG, ...) is blanked before the buffer draws it; a textarea's
+    /// `\n` stays its line break, and a pasted emoji ZWJ sequence stays whole.
     ///
     /// CI job `runtime-full-features-run`.
     #[test]
     fn typed_display_hazard_never_reaches_the_buffer() -> Result<(), String> {
-        use super::super::cell::BIDI_AND_SEPARATOR_HAZARDS;
-        for c in BIDI_AND_SEPARATOR_HAZARDS.iter().flat_map(Clone::clone) {
+        use super::super::cell::is_display_hazard;
+        let format_hazards =
+            (char::MIN..=char::MAX).filter(|c| is_display_hazard(*c) && !c.is_control());
+        for c in format_hazards {
             let mut s = st("ab", 1);
             if !edit_input(&mut s, "char", &c.to_string()) || s.buffer != "a b" {
                 return Err(format!("U+{:04X} reached the buffer", u32::from(c)));
@@ -388,7 +401,39 @@ mod tests {
         if !edit_input(&mut s, "char", "\n") || s.buffer != "a\nb" {
             return Err("a textarea line break was blanked".to_owned());
         }
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let mut s = st("ab", 1);
+        if !edit_input(&mut s, "char", family) || s.buffer != format!("a{family}b") {
+            return Err(format!("a pasted emoji sequence was split: {:?}", s.buffer));
+        }
         Ok(())
+    }
+
+    /// An edit that splits an emoji ZWJ sequence blanks the joiner it strands,
+    /// and keeps the cursor on the same rune.
+    ///
+    /// CI job `runtime-full-features-run`.
+    #[test]
+    fn an_edit_splitting_an_emoji_sequence_blanks_the_stray_joiner() {
+        let pair = "a\u{1F468}\u{200D}\u{1F469}b";
+        let mut s = st(pair, 4);
+        assert!(edit_input(&mut s, "backspace", ""));
+        assert_eq!(s.buffer, "a\u{1F468} b");
+        assert_eq!(s.cursor, 3);
+        let mut s = st(pair, 3);
+        assert!(edit_input(&mut s, "delete", ""));
+        assert_eq!(s.buffer, "a\u{1F468} b");
+        let mut s = st(pair, 3);
+        assert!(edit_input(&mut s, "space", ""));
+        assert_eq!(s.buffer, "a\u{1F468}  \u{1F469}b");
+        assert_eq!(s.cursor, 4);
+        let mut s = st(pair, 3);
+        assert!(edit_input(&mut s, "char", "x"));
+        assert_eq!(s.buffer, "a\u{1F468} x\u{1F469}b");
+        let flag = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}";
+        let mut s = st(flag, 7);
+        assert!(edit_input(&mut s, "backspace", ""));
+        assert_eq!(s.buffer, "\u{1F3F4}     ");
     }
 
     #[test]

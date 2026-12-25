@@ -471,10 +471,11 @@ impl LineAttrs {
 
 /// One line of a `Lines` view: its style and its display-sanitised text.
 ///
-/// The text is sanitised once, at construction, through [`sanitize_rune`], so
-/// a line holding a control character (ESC, CR, LF, …), a bidi control or a
-/// line separator has no representation and the serializer writes the stored
-/// text with no second check.
+/// The text is sanitised once, at construction, through [`sanitize_text`], so
+/// a line holding a control character (ESC, CR, LF, …), a bidi control, a line
+/// separator or any other format character outside an emoji sequence has no
+/// representation and the serializer writes the stored text with no second
+/// check.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Line {
     attrs: LineAttrs,
@@ -486,7 +487,7 @@ impl Line {
     fn new(attrs: LineAttrs, raw: &str) -> Self {
         Self {
             attrs,
-            text: raw.chars().map(sanitize_rune).collect(),
+            text: sanitize_text(raw),
         }
     }
 }
