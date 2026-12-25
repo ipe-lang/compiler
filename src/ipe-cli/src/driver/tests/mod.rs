@@ -5444,6 +5444,43 @@ fn a_plain_release_record_stays_one_line_of_three_fields() {
     assert_eq!(record.as_deref(), Some("/a b c\t1\tlinux\n"));
 }
 
+/// A packaged dev bundle prints its human summary in the human layout only: a
+/// machine format carries a record naming the bundle, never the screen.
+#[test]
+fn a_packaged_dev_bundle_reports_a_record_in_a_machine_format() {
+    use crate::cli_args::OutputFormat;
+    let packaged = || Packaged {
+        root: PathBuf::from("/p/out/ios/App"),
+        os: "ios",
+        summary: "packaged `app` for ios".to_owned(),
+    };
+
+    assert_eq!(
+        packaged().human_summary(OutputFormat::Human),
+        Some("packaged `app` for ios")
+    );
+    assert_eq!(packaged().human_summary(OutputFormat::Plain), None);
+    assert_eq!(packaged().human_summary(OutputFormat::Json), None);
+
+    let success = BuildSuccess::bundled(".".to_owned(), packaged());
+    assert_eq!(success.machine_record(OutputFormat::Human), None);
+    assert_eq!(
+        success.machine_record(OutputFormat::Plain).as_deref(),
+        Some("/p/out/ios/App\tios\n"),
+    );
+    let json = success
+        .machine_record(OutputFormat::Json)
+        .and_then(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok());
+    assert_eq!(
+        json,
+        Some(serde_json::json!({
+            "status": "ok",
+            "entry": ".",
+            "out": "/p/out/ios/App",
+        })),
+    );
+}
+
 /// A directory artifact is measured by its regular files, a link is neither
 /// followed nor counted, and a tree past the entry ceiling is refused.
 #[test]
