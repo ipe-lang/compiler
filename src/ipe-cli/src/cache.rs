@@ -1946,9 +1946,9 @@ mod tests {
             }),
             flip("wasm_hydrate_mode", |s| s.wasm_hydrate_mode = true),
             flip("runtime_dep", |s| {
-                s.runtime_dep = Some(RuntimeDep {
-                    content: ipe_backend_rust::RuntimeContentId::from_digest_bytes([1; 16]),
-                });
+                s.runtime_dep = Some(RuntimeDep::bundled(
+                    ipe_backend_rust::RuntimeContentId::from_digest_bytes([1; 16]),
+                ));
             }),
             flip("debugger", |s| s.debugger = true),
             flip("crate_name", |s| {

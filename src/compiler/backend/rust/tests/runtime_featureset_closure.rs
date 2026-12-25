@@ -1595,9 +1595,9 @@ fn time_program_cargo_toml(
 ) -> String {
     let backend = RustBackend::new(interner).with_target(target);
     let backend = if dep {
-        backend.with_runtime_dep(Some(RuntimeDep {
-            content: RuntimeContentId::from_digest_bytes([0; 16]),
-        }))
+        backend.with_runtime_dep(Some(RuntimeDep::bundled(
+            RuntimeContentId::from_digest_bytes([0; 16]),
+        )))
     } else {
         backend
     };

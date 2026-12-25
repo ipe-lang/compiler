@@ -46,20 +46,23 @@ pub const CARGO_TOML: &str = include_str!("../templates/Cargo.toml");
 
 /// The dependency-model project `Cargo.toml`
 /// ([`crate::RustBackend::with_runtime_dep`]): the user-crate manifest that
-/// declares the runtime as a relative path dependency (`ipe_runtime_dep/`)
-/// instead of vendoring its source into `src/ipe_runtime/`. One placeholder is
-/// substituted by [`dep_model_cargo_toml`]: `__IPE_RUNTIME_FEATURES__` (the
-/// [`crate::runtime_features`] selection). The third-party dependency set the
+/// declares the runtime as a path dependency instead of vendoring its source
+/// into `src/ipe_runtime/`. Two placeholders are substituted by
+/// [`dep_model_cargo_toml`]: `__IPE_RUNTIME_FEATURES__` (the
+/// [`crate::runtime_features`] selection) and [`RUNTIME_PATH_ANCHOR`] (the
+/// [`crate::RuntimeDepPlacement`] path). The third-party dependency set the
 /// vendored template carries is gone — the runtime crate's own manifest is the
 /// single place declaring those versions, pulled transitively by the selected
-/// features. The driver materialises the runtime source tree into
-/// `ipe_runtime_dep/` alongside the emitted crate so the relative path resolves
-/// in any build environment.
+/// features.
 const CARGO_DEP_TOML: &str = include_str!("../templates/Cargo.dep.toml");
+
+/// The anchor, inside a quoted `path = "..."` value, both dependency-model
+/// templates carry for the runtime crate's [`crate::RuntimeDepPlacement`].
+const RUNTIME_PATH_ANCHOR: &str = "__IPE_RUNTIME_PATH__";
 
 /// The dependency-model project `Cargo.toml` for the browser-WASM target. The
 /// wasm counterpart of [`CARGO_DEP_TOML`]: the runtime is the SAME `ipe_runtime`
-/// relative path dependency (`ipe_runtime_dep/`), feature-selected from the
+/// path dependency ([`crate::RuntimeDepPlacement`]), feature-selected from the
 /// [`crate::runtime_features`] SSOT (whose `wasm-client` floor pulls the whole
 /// closed browser module set and its glue crates transitively). One placeholder
 /// is substituted by [`dep_model_wasm_cargo_toml`]. Beyond the runtime it
@@ -2510,24 +2513,26 @@ fn dep_model_wasm_cargo_toml(ctx: &EmitCtx) -> DResult<String> {
 /// crate's canonical order. The join is correct for any arity (no trailing
 /// comma), including the empty native selection.
 ///
-/// The runtime crate path is a fixed relative `ipe_runtime_dep` embedded in the
-/// template; no path substitution is performed here. The driver materialises the
-/// runtime source tree into `ipe_runtime_dep/` alongside the emitted crate so
-/// the reference resolves in any environment (cross-compiler container, offline
-/// build, CI) without a host-absolute path.
+/// The runtime crate path is the dependency's [`crate::RuntimeDepPlacement`]:
+/// the relative `ipe_runtime_dep` the driver bundles beside the crate, or the
+/// absolute shared runtime directory.
 ///
 /// # Errors
 ///
-/// Returns [`Diagnostic::CompilerBug`] (tagged `where_`) if the features
-/// placeholder is absent from `template` — a drifted manifest template,
-/// surfaced loudly rather than emitting a manifest that names no runtime.
+/// Returns [`Diagnostic::CompilerBug`] (tagged `where_`) if a placeholder is
+/// absent from `template` — a drifted manifest template, surfaced loudly rather
+/// than emitting a manifest that names no runtime.
 fn substitute_program_features(
     template: &str,
     ctx: &EmitCtx,
     where_: &'static str,
 ) -> DResult<String> {
     let features = crate::runtime_features::runtime_features(ctx);
-    substitute_dep_manifest_anchors(template, &features.as_feature_names(), where_)
+    let placement = ctx
+        .runtime_dep
+        .as_ref()
+        .map_or(&crate::RuntimeDepPlacement::Bundled, |dep| &dep.placement);
+    substitute_dep_manifest_anchors(template, &features.as_feature_names(), placement, where_)
 }
 
 /// Render the native dependency-model `Cargo.toml` ([`CARGO_DEP_TOML`]) with
@@ -2540,18 +2545,30 @@ fn substitute_program_features(
 ///
 /// As [`substitute_dep_manifest_anchors`].
 pub fn dep_manifest_selecting(features: &[&str], where_: &'static str) -> DResult<String> {
-    substitute_dep_manifest_anchors(CARGO_DEP_TOML, features, where_)
+    substitute_dep_manifest_anchors(
+        CARGO_DEP_TOML,
+        features,
+        &crate::RuntimeDepPlacement::Bundled,
+        where_,
+    )
 }
 
 /// Substitute the `__IPE_RUNTIME_FEATURES__` anchor in `template` with
-/// `features`, quoted and comma-separated.
+/// `features`, quoted and comma-separated, then the one
+/// `__IPE_RUNTIME_PATH__` anchor with `placement`'s path, escaped as a TOML
+/// basic-string body.
+///
+/// The features go first: their names are a closed set that cannot spell the
+/// path anchor, while a path's text is free and is spliced last, once.
 ///
 /// # Errors
 ///
-/// Returns [`Diagnostic::CompilerBug`] (tagged `where_`) if the anchor is absent.
+/// Returns [`Diagnostic::CompilerBug`] (tagged `where_`) if the features
+/// anchor is absent or the path anchor does not occur exactly once.
 fn substitute_dep_manifest_anchors(
     template: &str,
     features: &[&str],
+    placement: &crate::RuntimeDepPlacement,
     where_: &'static str,
 ) -> DResult<String> {
     const FEATURES_ANCHOR: &str = "__IPE_RUNTIME_FEATURES__";
@@ -2568,7 +2585,20 @@ fn substitute_dep_manifest_anchors(
             detail: format!("dep-model manifest template lost the {FEATURES_ANCHOR:?} anchor"),
         });
     }
-    Ok(template.replace(FEATURES_ANCHOR, &feature_list))
+    let selected = template.replace(FEATURES_ANCHOR, &feature_list);
+    let Some((head, tail)) = selected
+        .split_once(RUNTIME_PATH_ANCHOR)
+        .filter(|(_, tail)| !tail.contains(RUNTIME_PATH_ANCHOR))
+    else {
+        return Err(Diagnostic::CompilerBug {
+            where_,
+            detail: format!(
+                "dep-model manifest template must carry the {RUNTIME_PATH_ANCHOR:?} anchor exactly once"
+            ),
+        });
+    };
+    let path = SafeTomlString::escape(placement.manifest_path());
+    Ok(format!("{head}{}{tail}", path.as_body()))
 }
 
 /// Insert the app-crate `serde` dependency (version + `derive` feature identical
@@ -3379,11 +3409,11 @@ fn assemble_project_text(
         )?;
 
         if ctx.runtime_dep.is_some() {
-            // Dependency model: the runtime is a relative path dependency selected
-            // by the SSOT `wasm-client` floor (+ any browser-admissible surface),
-            // built for wasm32 by cargo. The bundled source lives at
-            // `ipe_runtime_dep/` (written by the driver) — no host-absolute path
-            // dependency. The crate-root `pub mod ipe_runtime;` (vendored-source
+            // Dependency model: the runtime is a path dependency selected by the
+            // SSOT `wasm-client` floor (+ any browser-admissible surface), built
+            // for wasm32 by cargo, at the placement the settings carry: bundled
+            // at `ipe_runtime_dep/` (written by the driver) or the user's shared
+            // runtime directory. The crate-root `pub mod ipe_runtime;` (vendored-source
             // declaration) is dropped; `pub use ipe_runtime::*;` and every
             // `ipe_runtime::…` path resolve against the extern crate. `env_public`
             // moves to a user-crate module, matching the native dep-model relocation.
@@ -3442,8 +3472,9 @@ fn assemble_project_text(
     }
 
     // ── Native dependency-model branch ───────────────────────────────────────
-    // The runtime is a relative path dependency pointing to `ipe_runtime_dep/`,
-    // which the driver writes alongside the emitted crate. The manifest declares
+    // The runtime is a path dependency at the placement the settings carry:
+    // `ipe_runtime_dep/`, which the driver writes beside the emitted crate, or
+    // the user's shared runtime directory. The manifest declares
     // `ipe_runtime` with the SSOT-selected features (which pull the gated
     // third-party crates transitively — the per-surface manifest augmenters
     // below are REPLACED by that feature list). No `src/ipe_runtime/` tree is
@@ -7825,6 +7856,77 @@ mod escape_toml_basic_tests {
         let template = "name = \"ipe-app\"\n[dependencies]\n";
         let result = apply_cargo_name(template, &SafeTomlString::escape("my-app"));
         assert_eq!(result, "name = \"my-app\"\n[dependencies]\n");
+    }
+}
+
+#[cfg(test)]
+mod runtime_path_tests {
+    use super::{CARGO_DEP_TOML, CARGO_WASM_DEP_TOML, substitute_dep_manifest_anchors};
+    use crate::{RuntimeDepPlacement, TomlPath};
+
+    /// The `path` the runtime dependency of `manifest` names, parsed as TOML.
+    fn runtime_path(manifest: &str) -> Option<String> {
+        let parsed: toml::Value = toml::from_str(manifest).ok()?;
+        parsed
+            .get("dependencies")?
+            .get("ipe_runtime")?
+            .get("path")?
+            .as_str()
+            .map(str::to_owned)
+    }
+
+    /// The `template` rendered with `json` selected at `placement`.
+    fn render(template: &str, placement: &RuntimeDepPlacement) -> Option<String> {
+        substitute_dep_manifest_anchors(template, &["json"], placement, "test").ok()
+    }
+
+    /// A bundled render names `ipe_runtime_dep`, byte for byte the text the
+    /// template carried before it had a path anchor.
+    #[test]
+    fn a_bundled_runtime_renders_the_relative_bundle_path() {
+        for template in [CARGO_DEP_TOML, CARGO_WASM_DEP_TOML] {
+            let rendered = render(template, &RuntimeDepPlacement::Bundled);
+            assert!(
+                rendered
+                    .as_deref()
+                    .is_some_and(|m| m.contains("path = \"ipe_runtime_dep\", default-features")),
+                "{rendered:?}"
+            );
+        }
+    }
+
+    /// A shared path holding TOML's structural characters and both anchors'
+    /// spellings is spliced once, escaped, and parses back to its own text.
+    #[cfg(unix)]
+    #[test]
+    fn a_shared_runtime_path_is_escaped_and_never_resubstituted() {
+        let raw = "/home/a \"q\" \\b/__IPE_RUNTIME_FEATURES__/__IPE_RUNTIME_PATH__/x\ny";
+        let Some(path) = TomlPath::absolute(std::path::Path::new(raw)) else {
+            assert!(TomlPath::absolute(std::path::Path::new(raw)).is_some());
+            return;
+        };
+        let placement = RuntimeDepPlacement::Shared(path);
+        for template in [CARGO_DEP_TOML, CARGO_WASM_DEP_TOML] {
+            let rendered = render(template, &placement);
+            assert_eq!(
+                rendered.as_deref().and_then(runtime_path).as_deref(),
+                Some(raw),
+                "{rendered:?}"
+            );
+        }
+    }
+
+    /// A template missing the path anchor, or carrying it twice, is a
+    /// compiler bug rather than a manifest naming the wrong runtime.
+    #[test]
+    fn a_template_without_exactly_one_path_anchor_is_refused() {
+        let base = "[dependencies]\nipe_runtime = { path = \"__IPE_RUNTIME_PATH__\", \
+                    features = [__IPE_RUNTIME_FEATURES__] }\n";
+        assert!(render(base, &RuntimeDepPlacement::Bundled).is_some());
+        let missing = base.replace("__IPE_RUNTIME_PATH__", "ipe_runtime_dep");
+        assert_eq!(render(&missing, &RuntimeDepPlacement::Bundled), None);
+        let twice = format!("{base}# __IPE_RUNTIME_PATH__\n");
+        assert_eq!(render(&twice, &RuntimeDepPlacement::Bundled), None);
     }
 }
 
