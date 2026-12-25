@@ -2596,6 +2596,9 @@ impl<'a> Parser<'a> {
                 Some(t) if t.kind == Tok::Then => {
                     self.bump(Construct::If)?;
                 }
+                Some(t) if t.kind == Tok::Equals => {
+                    return Err(Self::malformed_if(t.span, IfDefect::AssignInCondition));
+                }
                 Some(t) => return Err(Self::malformed_if(t.span, IfDefect::MissingThen)),
                 None => {
                     return Err(Self::malformed_if(

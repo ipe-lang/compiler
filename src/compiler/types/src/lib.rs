@@ -5301,6 +5301,29 @@ mod tests {
         }
     }
 
+    /// The help lines of the one diagnostic `src` is refused with.
+    fn refusal_help(src: &str) -> String {
+        let (m, mut i) = canon_src(src).expect("fixture must parse and canonicalise");
+        infer(&m, &mut i)
+            .err()
+            .map(|d| format!("{:?}", d.help()))
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_newcomer_mismatch_names_its_fix() {
+        let header = "module Main exposing (main)\n";
+        let main = "main =\n    0\n";
+        for (def, fix) in [
+            ("x : String\nx = \"Age: \" ++ 5\n", "String.fromInt"),
+            ("y = \"a\" + \"b\"\n", "to join strings use `++`"),
+            ("f : Maybe Int -> Int\nf m = m\n", "Maybe.withDefault"),
+        ] {
+            let help = refusal_help(&format!("{header}{def}{main}"));
+            assert!(help.contains(fix), "{def:?}: {help}");
+        }
+    }
+
     #[test]
     fn f_minus_one_hint() {
         let src = "module Main exposing (main)\n\
@@ -5323,7 +5346,9 @@ mod tests {
         );
         let rendered = r.err().map(|d| format!("{:?}", d.help()));
         assert!(
-            rendered.as_deref().is_some_and(|h| h.contains("write `(-1)`")),
+            rendered
+                .as_deref()
+                .is_some_and(|h| h.contains("write `(-1)`")),
             "{rendered:?}"
         );
     }

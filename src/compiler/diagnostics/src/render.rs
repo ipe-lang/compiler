@@ -3745,6 +3745,7 @@ const fn if_defect_str(d: IfDefect) -> &'static str {
     match d {
         IfDefect::MissingCondition => "this `if` is missing its condition",
         IfDefect::MissingThen => "expected `then` after the condition",
+        IfDefect::AssignInCondition => "`=` defines a value: compare two values with `==`",
         IfDefect::MissingElse => "expected `else` after the `then` branch",
     }
 }
@@ -3787,6 +3788,9 @@ fn ty_to_string(t: &TyDoc) -> String {
             // module-qualified `Attribute`. Render the user-facing name so a
             // mismatch points at the type they can name, not the internal one.
             let head = match name.as_ref() {
+                // The checker carries `Task` without its error channel, which
+                // a source type always names.
+                "Task" if module.is_empty() && args.len() == 1 => "Task Error".to_string(),
                 "TuiAttr" => "Tui.Ui.Attribute".to_string(),
                 "CliAttr" => "Cli.Ui.Attribute".to_string(),
                 _ if module.is_empty() => name.to_string(),
@@ -5321,6 +5325,16 @@ mod tests {
     /// A source display hazard's prose and label name it by code point, never raw.
     ///
     /// The raw character would break or reorder the very line that reports it.
+    #[test]
+    fn a_task_type_is_shown_as_the_source_writes_it() {
+        let unit_task = TyDoc::Con {
+            module: "".into(),
+            name: "Task".into(),
+            args: Box::new([TyDoc::Unit]),
+        };
+        assert_eq!(ty_to_string(&unit_task), "Task Error ()");
+    }
+
     #[test]
     fn a_display_hazard_is_named_by_its_code_point() {
         let refusals = [

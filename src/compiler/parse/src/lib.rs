@@ -2906,6 +2906,25 @@ mod tests {
     }
 
     #[test]
+    fn a_single_equals_in_a_condition_is_named() {
+        let mut i = Interner::new();
+        let src = format!("{HDR}v n =\n    if n = 3 then 1 else 0\n");
+        let result = parse_module(&src, &mut i);
+        assert!(
+            matches!(
+                result,
+                Err(ipe_diagnostics::Diagnostic::Parse {
+                    msg: ipe_diagnostics::ParseError::MalformedIf(
+                        ipe_diagnostics::IfDefect::AssignInCondition
+                    ),
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[test]
     fn negation_in_if_then_else_parses() {
         // `if c < 0 then -c else c` — the `-c` in the `then` branch is in
         // prefix (atom) position, not after any complete expression, so it
