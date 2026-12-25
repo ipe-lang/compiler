@@ -3327,9 +3327,8 @@ pub const fn feature_remedy(f: Feature) -> Option<&'static str> {
             Some("destructure the tuple once into names, then `case` on each element")
         }
         Feature::NestedCtorDiscrimination => Some(
-            "match the outer shape and bind the inner part to a name, then match \
-             that name in its own `case`, e.g. `a :: rest -> case rest of b :: _ -> …`; \
-             give a nested list arm a final `_ ->` arm",
+            "bind the inner part to a name and match that name in its own `case`, \
+             e.g. `Just xs -> case xs of h :: _ -> …`",
         ),
         Feature::CasePatternKinds
         | Feature::BinOps
@@ -3449,12 +3448,14 @@ const fn feature_label(f: Feature) -> &'static str {
              refutable element is not supported yet [feature: tuple-pattern-match]"
         }
         Feature::NestedCtorDiscrimination => {
-            "this pattern shape can't be compiled yet: a string or list pattern \
-             below a constructor's direct argument (`Just (Just \"x\")`), a list \
-             pattern binding effect values inside a constructor, a cons tail other \
-             than a name, `_` or a list (`a :: ((b :: _) as rest)`), a nested list \
-             arm with no final catch-all arm, or an or-pattern in a parameter or \
-             `let` binding or one that splits into too many arms \
+            "this pattern shape can't be compiled yet: a list pattern inside a \
+             constructor whose elements or tail are not plain names or `_`, or that \
+             sits below a direct argument (`Just [ 1 ]`, `Ok (Just (h :: t))`); a \
+             list pattern inside a constructor that binds effect values (`Task`, \
+             `Cmd`, `Sub`); an aliased cons tail or a string literal in a list of \
+             effect values; a list pattern inside a constructor with no final \
+             catch-all arm; or an or-pattern in a parameter, a `let` binding or a \
+             cons tail, or one that splits into too many arms \
              [feature: nested-ctor-discrimination]"
         }
         Feature::FloatKeyedCollection => {
