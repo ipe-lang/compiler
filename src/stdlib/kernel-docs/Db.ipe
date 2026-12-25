@@ -115,7 +115,7 @@ queryDecode =
     Kernel.kernel "Db_queryDecode"
 
 
--- | Like `queryDecode`, on an external `Connection` given by `Ipe.Db.Unsafe`.
+-- | Like `queryDecode`, on a `Connection` to another database, from `Ipe.Db.Dsn.open`.
 queryDecodeOn =
     Kernel.kernel "Db_queryDecodeOn"
 
@@ -136,7 +136,7 @@ getById =
     Kernel.kernel "Db_getById"
 
 
--- | Like `getById`, on an external `Connection` given by `Ipe.Db.Unsafe`.
+-- | Like `getById`, on a `Connection` to another database, from `Ipe.Db.Dsn.open`.
 getByIdOn =
     Kernel.kernel "Db_getByIdOn"
 
@@ -208,7 +208,7 @@ findWhere =
     Kernel.kernel "Db_findWhere"
 
 
--- | Like `findWhere`, on an external `Connection` given by `Ipe.Db.Unsafe`.
+-- | Like `findWhere`, on a `Connection` to another database, from `Ipe.Db.Dsn.open`.
 findWhereOn =
     Kernel.kernel "Db_findWhereOn"
 
