@@ -3,6 +3,7 @@ module Main exposing (main)
 import Ipe.List as List
 import Ipe.Result exposing (Result(..))
 import Ipe.Test as Test exposing (Test)
+import Ipe.Test.Fuzz as Fuzz
 
 
 -- `Ipe.Test` is a lightweight in-process test framework. Three ideas:
@@ -15,6 +16,9 @@ import Ipe.Test as Test exposing (Test)
 --   • `Test.runMain` runs the tree, prints a summary, and sets the process exit
 --     code — 0 when every test passes, non-zero otherwise — so a suite is a
 --     runnable program CI can gate on.
+--   • A property is checked on many drawn values: `Test.fuzz` draws from an
+--     `Ipe.Test.Fuzz` fuzzer and, on a failure, reports the smallest
+--     counterexample it shrinks to.
 
 -- The function under test: a tiny pure helper.
 doubled : Int -> Int
@@ -41,6 +45,8 @@ suite =
         , Test.test "positive parse succeeds" (\_ -> Test.ok (parsePositive 7))
         , Test.test "non-positive parse fails" (\_ -> Test.err (parsePositive 0))
         , Test.test "membership is true" (\_ -> Test.isTrue (List.member 2 [ 1, 2, 3 ]))
+        , Test.fuzz (Fuzz.intRange (-1000000) 1000000) "doubling is always even"
+            (\n -> Test.equal 0 (modBy 2 (doubled n)))
         ]
 
 

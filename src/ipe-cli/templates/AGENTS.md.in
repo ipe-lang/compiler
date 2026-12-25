@@ -292,6 +292,7 @@ ipe health                     # toolchain diagnosis
 4. `ipe dev build` (and `ipe dev run` for scripts)
 5. Web: run it and smoke-test the page (`curl` the route, confirm the form/inputs/submit, then stop the server).
 6. `ipe test` / `ipe verify`
+   A test is a `Test.test` value; for a rule that holds over many inputs, write a property with `Test.fuzz` and a fuzzer from `Ipe.Test.Fuzz` — a failure prints the shrunk counterexample and its seed.
 7. `ipe doc check` for exposed bindings.
 
 Type-check alone is not "done". A build that compiles but renders a disabled button is not "done".
