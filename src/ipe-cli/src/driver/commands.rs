@@ -545,6 +545,15 @@ pub fn build_root(arg: Option<&str>, verb: Verb) -> Result<ProjectRoot, CliError
     )?)
 }
 
+/// What the progress line says is being built: the path asked for, else the
+/// project's own name.
+pub(crate) fn build_label<'a>(
+    entry: Option<&'a str>,
+    name: &'a crate::package_name::PackageName,
+) -> &'a str {
+    entry.unwrap_or_else(|| name.as_str())
+}
+
 /// `ipe dev watch [<dir>]` — rebuild and re-run on every source change
 /// (`crate::watch`). Never returns
 /// `Err` for a build failure (INV-3: a red build is logged, not fatal);
@@ -1312,8 +1321,9 @@ pub fn run_build_body(rest: &[String]) -> Result<BuildSuccess, CliError> {
             crate::screen::Stream::Stderr,
             crate::screen::Tone::Text,
             &format!(
-                "{} building {entry}",
-                style::outcome_glyph(style::Outcome::Step)
+                "{} building {}",
+                style::outcome_glyph(style::Outcome::Step),
+                build_label(args.entry.as_deref(), &manifest.name)
             ),
         );
     }
@@ -2860,7 +2870,7 @@ pub fn format_artifact_size(bytes: u64) -> String {
 /// canonical spelling of this version; `ipe_backend_rust::project`'s
 /// `wasm_bindgen_version_matches_the_runtime_pin` test fails the build the
 /// instant this constant drifts from it.
-const WASM_BINDGEN_VERSION: &str = "0.2.126";
+pub(crate) const WASM_BINDGEN_VERSION: &str = "0.2.126";
 
 /// Run the three post-emit bundle steps for the `web client` delivery:
 /// 1. `cargo build --target wasm32-unknown-unknown` in `posture`'s profile
@@ -3698,7 +3708,6 @@ pub fn run_run_with_args(args: cli_args::RunArgs) -> Result<(), CliError> {
     // module the embedded wasmtime path runs; `--target wasm` was refused at
     // parse).
     let target_flag = args.target;
-    let entry = args.entry.clone().unwrap_or_else(|| ".".to_owned());
 
     // --- Step 1: ipe compile → emit the Rust project ---
     let root = build_root(args.entry.as_deref(), Verb::DEV_RUN)?;
@@ -3750,8 +3759,9 @@ pub fn run_run_with_args(args: cli_args::RunArgs) -> Result<(), CliError> {
             crate::screen::Stream::Stderr,
             crate::screen::Tone::Text,
             &format!(
-                "{} building {entry}",
-                style::outcome_glyph(style::Outcome::Step)
+                "{} building {}",
+                style::outcome_glyph(style::Outcome::Step),
+                build_label(args.entry.as_deref(), &manifest.name)
             ),
         );
     }
@@ -4396,12 +4406,26 @@ fn ranked_names(
     universe: impl IntoIterator<Item = &'static str>,
     cap: NonZeroU8,
 ) -> Vec<&'static str> {
+    ranked_targets(
+        attempted,
+        universe.into_iter().map(|name| (name, name)),
+        cap,
+    )
+}
+
+/// [`ranked_names`] over `(spelling, target)` pairs: the targets whose nearest
+/// spelling the ranker finds near `attempted`.
+fn ranked_targets(
+    attempted: &str,
+    universe: impl IntoIterator<Item = (&'static str, &'static str)>,
+    cap: NonZeroU8,
+) -> Vec<&'static str> {
     let Ok(query) = suggest::Query::parse(attempted, suggest::Shape::Flat) else {
         return Vec::new();
     };
     let spellings = universe
         .into_iter()
-        .map(|text| suggest::Spelling { text, target: text });
+        .map(|(text, target)| suggest::Spelling { text, target });
     let policy = suggest::Policy {
         cap: suggest::Cap::new(cap),
         threshold: suggest::Threshold::Relative,
@@ -4413,11 +4437,12 @@ fn ranked_names(
         .collect()
 }
 
-/// The known command nearest `attempted` — the "maybe ...?" hint for a
-/// mistyped command. `None` when nothing is close enough, so a wildly
-/// different token gets only the help screen, not a misleading guess.
+/// The invocation (the words after `ipe`) nearest `attempted` — the "maybe
+/// ...?" hint for a mistyped command, grouped verbs included (`dev build`).
+/// `None` when nothing is close enough, so a wildly different token gets only
+/// the help screen, not a misleading guess.
 pub fn nearest_command(attempted: &str) -> Option<&'static str> {
-    ranked_names(attempted, help::command_names(), NonZeroU8::MIN)
+    ranked_targets(attempted, help::command_spellings(), NonZeroU8::MIN)
         .into_iter()
         .next()
 }

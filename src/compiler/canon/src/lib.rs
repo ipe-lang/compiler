@@ -959,6 +959,29 @@ mod tests {
         );
     }
 
+    /// A missing local module is never answered with a module that merely
+    /// looks like its last segment.
+    #[test]
+    fn a_missing_local_module_suggests_no_unrelated_module() {
+        let catalog = ["Db.Migrations", "Ipe.Browser.Vibration", "Ipe.List"];
+        let suggested = |typed: &str| -> Vec<String> {
+            crate::resolve::module_suggestions(typed, catalog.into_iter())
+                .iter()
+                .map(|hit| hit.target().to_string())
+                .collect()
+        };
+        // Three edits from the leaf `Vibration`, none from `Db.Migrations`.
+        assert_eq!(suggested("Migrations"), ["Db.Migrations"]);
+        // Two edits from a leaf reached only by skipping its parents.
+        assert!(
+            suggested("Vibraten").is_empty(),
+            "{:?}",
+            suggested("Vibraten")
+        );
+        assert_eq!(suggested("Lis"), ["Ipe.List"]);
+        assert_eq!(suggested("Ipe.Lsit"), ["Ipe.List"]);
+    }
+
     /// An `import` of a project module no source declares names the project
     /// space and the module's file, never the standard library. Canon leaves
     /// the directories unrecorded: only the front end knows which it read.

@@ -1173,6 +1173,10 @@ fn type_prose(msg: &TypeError) -> String {
             an_article(&ty_to_string(found))
         ),
         TypeError::CallArity { callee, count, .. } => call_arity_prose(callee.as_deref(), *count),
+        TypeError::NegativeArgument { found } => format!(
+            "I read this `-` as subtraction, but what is on its left is {}, not a number.",
+            an_article(&ty_to_string(found))
+        ),
         TypeError::Mismatch => {
             "The type I inferred here isn't the type I was expecting.".to_string()
         }
@@ -2668,6 +2672,9 @@ fn type_label(msg: &TypeError) -> Option<String> {
             }
             Some(label)
         }
+        TypeError::NegativeArgument { found } => {
+            Some(format!("expected a number, found {}", ty_to_string(found)))
+        }
         TypeError::CallArity {
             callee, signature, ..
         } => {
@@ -3843,6 +3850,7 @@ const fn if_defect_str(d: IfDefect) -> &'static str {
     match d {
         IfDefect::MissingCondition => "this `if` is missing its condition",
         IfDefect::MissingThen => "expected `then` after the condition",
+        IfDefect::AssignInCondition => "`=` defines a value: compare two values with `==`",
         IfDefect::MissingElse => "expected `else` after the `then` branch",
     }
 }
@@ -3885,6 +3893,9 @@ fn ty_to_string(t: &TyDoc) -> String {
             // module-qualified `Attribute`. Render the user-facing name so a
             // mismatch points at the type they can name, not the internal one.
             let head = match name.as_ref() {
+                // The checker carries `Task` without its error channel, which
+                // a source type always names.
+                "Task" if module.is_empty() && args.len() == 1 => "Task Error".to_string(),
                 "TuiAttr" => "Tui.Ui.Attribute".to_string(),
                 "CliAttr" => "Cli.Ui.Attribute".to_string(),
                 _ if module.is_empty() => name.to_string(),
@@ -5419,6 +5430,16 @@ mod tests {
     /// A source display hazard's prose and label name it by code point, never raw.
     ///
     /// The raw character would break or reorder the very line that reports it.
+    #[test]
+    fn a_task_type_is_shown_as_the_source_writes_it() {
+        let unit_task = TyDoc::Con {
+            module: "".into(),
+            name: "Task".into(),
+            args: Box::new([TyDoc::Unit]),
+        };
+        assert_eq!(ty_to_string(&unit_task), "Task Error ()");
+    }
+
     #[test]
     fn a_display_hazard_is_named_by_its_code_point() {
         let refusals = [

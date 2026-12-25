@@ -113,9 +113,13 @@ impl Builder<'_> {
             }
             canon::Expr_::Case(scrut, branches) => self.constrain_case(local, scrut, branches)?,
             canon::Expr_::Lambda(params, body) => self.constrain_lambda(local, params, body)?,
-            canon::Expr_::Binop { func, lhs, rhs, .. } => {
-                self.constrain_binop(local, *func, lhs, rhs)?
-            }
+            canon::Expr_::Binop {
+                op_span,
+                func,
+                lhs,
+                rhs,
+                ..
+            } => self.constrain_binop(local, *func, *op_span, lhs, rhs)?,
             canon::Expr_::Let(bindings, body) => {
                 // Sequential, monomorphic `let`: each binding's value is
                 // constrained against the scope built so far, and its name binds

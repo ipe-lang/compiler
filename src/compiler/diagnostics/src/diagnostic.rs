@@ -418,6 +418,8 @@ pub enum IfDefect {
     MissingCondition,
     /// The `then` keyword is missing after a condition.
     MissingThen,
+    /// A `=` stands where the condition compares two values.
+    AssignInCondition,
     /// The `else` keyword is missing after a `then` branch.
     MissingElse,
 }
@@ -1604,6 +1606,10 @@ pub enum TypeError {
         count: ArgCount,
         signature: Box<TyDoc>,
     },
+    /// A `-` written `x -y`, spaced from its left operand and glued to its
+    /// right one, whose left operand is the function type `found`: a negative
+    /// argument written without parentheses. [IPE-T0001]
+    NegativeArgument { found: Box<TyDoc> },
     /// Occurs-check failure: `var` would have to equal a type containing it. [IPE-T0002]
     InfiniteType { var: Box<str>, ty: Box<TyDoc> },
     /// The solver step budget `budget` was exhausted. [IPE-T0003]
@@ -3428,6 +3434,7 @@ impl Diagnostic {
                 | TypeError::BudgetExceeded
                 | TypeError::TypeMismatch { .. }
                 | TypeError::CallArity { .. }
+                | TypeError::NegativeArgument { .. }
                 | TypeError::InfiniteType { .. }
                 | TypeError::StepBudgetExceeded { .. }
                 | TypeError::BudgetSettingMalformed { .. }
@@ -3702,9 +3709,10 @@ const fn name_code(msg: &NameError) -> Code {
 
 const fn type_code(msg: &TypeError) -> Code {
     in_type(match msg {
-        TypeError::Mismatch | TypeError::TypeMismatch { .. } | TypeError::CallArity { .. } => {
-            IPE_T0001
-        }
+        TypeError::Mismatch
+        | TypeError::TypeMismatch { .. }
+        | TypeError::CallArity { .. }
+        | TypeError::NegativeArgument { .. } => IPE_T0001,
         TypeError::InfiniteType { .. } => IPE_T0002,
         TypeError::BudgetExceeded
         | TypeError::StepBudgetExceeded { .. }
@@ -3854,12 +3862,16 @@ fn parse_help(msg: &ParseError) -> Vec<HelpLine> {
             span: *opener,
             role: SpanRole::Opener,
         }],
+        ParseError::MalformedChar => vec![HelpLine::Note(
+            "single quotes hold exactly one character; a string is written in double quotes, \
+             `\"like this\"`"
+                .into(),
+        )],
         ParseError::Unexpected
         | ParseError::UnexpectedToken { .. }
         | ParseError::UnexpectedEof { .. }
         | ParseError::UnknownChar(_)
         | ParseError::UnterminatedString
-        | ParseError::MalformedChar
         | ParseError::UnterminatedBlockComment
         | ParseError::MalformedExposingList(_)
         | ParseError::MissingEquals { .. }
@@ -3909,8 +3921,18 @@ fn triple_string_help(defect: TripleStringDefect) -> Vec<HelpLine> {
 
 fn name_help(msg: &NameError) -> Vec<HelpLine> {
     match msg {
-        NameError::ValueNotFound { suggestions, .. }
-        | NameError::TypeNotFound { suggestions, .. }
+        NameError::ValueNotFound { name, suggestions } => {
+            let mut lines = did_you_mean(suggestions);
+            if matches!(&**name, "null" | "nil" | "undefined" | "None") {
+                lines.push(HelpLine::Note(
+                    "there is no `null`: a value that may be missing is a `Maybe`, written \
+                     `Nothing` or `Just x`"
+                        .into(),
+                ));
+            }
+            lines
+        }
+        NameError::TypeNotFound { suggestions, .. }
         | NameError::ConstructorNotFound { suggestions, .. }
         | NameError::UnknownModule { suggestions, .. }
         | NameError::NoSuchMember { suggestions, .. }
@@ -3990,27 +4012,114 @@ fn name_help(msg: &NameError) -> Vec<HelpLine> {
 
 /// A type mismatch points at the definition that fixed the type, then names
 /// the class the other side lacks.
-fn mismatch_help(definition: Option<Span>, unmet_class: Option<TypeClass>) -> Vec<HelpLine> {
-    let mut lines: Vec<HelpLine> = definition
+fn mismatch_help(definition: Option<Span>) -> Vec<HelpLine> {
+    definition
         .into_iter()
         .map(|span| HelpLine::SecondarySpan {
             span,
             role: SpanRole::Definition,
         })
-        .collect();
-    lines.extend(unmet_class.map(|class| HelpLine::Note(class_note(class).into())));
-    lines
+        .collect()
+}
+
+/// The builtin head of `ty` (`Int`, `String`, `Maybe`, `Task`, …), or `None`
+/// for a variable, a function, or a module's own type.
+fn builtin_head(ty: &TyDoc) -> Option<&str> {
+    match ty {
+        TyDoc::Con { module, name, .. } if module.is_empty() => Some(name),
+        _ => None,
+    }
+}
+
+/// The conversion that closes the gap between `expected` and `found`, when the
+/// pair names one.
+fn mismatch_fix(
+    expected: &TyDoc,
+    found: &TyDoc,
+    unmet_class: Option<TypeClass>,
+) -> Option<&'static str> {
+    let expected_var = matches!(expected, TyDoc::Var(_));
+    let found_var = matches!(found, TyDoc::Var(_));
+    match (builtin_head(expected), builtin_head(found)) {
+        (Some("String"), Some("Int")) => {
+            Some("turn the `Int` into text with `String.fromInt` (`import Ipe.String as String`)")
+        }
+        (Some("String"), Some("Float")) => Some(
+            "turn the `Float` into text with `String.fromFloat` (`import Ipe.String as String`)",
+        ),
+        (Some("String"), None) if found_var && unmet_class == Some(TypeClass::Number) => Some(
+            "turn the number into text with `String.fromInt` (or `String.fromFloat`), from \
+             `import Ipe.String as String`",
+        ),
+        (None, Some("String")) if expected_var && unmet_class == Some(TypeClass::Number) => Some(
+            "`+`, `-` and `*` work on numbers only: to join strings use `++`, and to read a \
+             number out of a `String` use `String.toInt` or `String.toFloat`",
+        ),
+        (Some("Int" | "Float"), Some("String")) => Some(
+            "read a number out of the `String` with `String.toInt` or `String.toFloat`, which \
+             answer with a `Maybe`",
+        ),
+        (Some("Int"), Some("Float")) => Some(
+            "`/` answers with a `Float`: divide whole numbers with `//`, or convert with \
+             `Math.round` (`import Ipe.Math as Math`)",
+        ),
+        (Some("Float"), Some("Int")) => Some("turn the `Int` into a `Float` with `toFloat`"),
+        (head, Some("Maybe"))
+            if head != Some("Maybe") && (!expected_var || unmet_class.is_some()) =>
+        {
+            Some(
+                "a `Maybe` may hold nothing: handle `Just` and `Nothing` with `case`, or give a \
+                 fallback with `Maybe.withDefault`",
+            )
+        }
+        _ => None,
+    }
+}
+
+/// Whether the result `ty`'s arrows end in is a `Task`.
+fn returns_task(ty: &TyDoc) -> bool {
+    match ty {
+        TyDoc::Fun(_, result) => returns_task(result),
+        _ => builtin_head(ty) == Some("Task"),
+    }
 }
 
 #[allow(clippy::too_many_lines)] // one arm per TypeError variant — mechanical dispatch
 fn type_help(msg: &TypeError) -> Vec<HelpLine> {
     match msg {
         TypeError::TypeMismatch {
+            expected,
+            found,
             definition,
             unmet_class,
             ..
-        } => mismatch_help(*definition, *unmet_class),
-        TypeError::CallArity { count, .. } => vec![HelpLine::Note(arity_note(*count).into())],
+        } => {
+            let mut lines = mismatch_help(*definition);
+            // A named conversion says more than the class rule it follows from.
+            let note = mismatch_fix(expected, found, *unmet_class)
+                .map(str::to_owned)
+                .or_else(|| unmet_class.map(class_note));
+            lines.extend(note.map(|n| HelpLine::Note(n.into())));
+            lines
+        }
+        TypeError::CallArity {
+            count, signature, ..
+        } => {
+            let mut lines = vec![HelpLine::Note(arity_note(*count).into())];
+            if count.is_surplus() && returns_task(signature) {
+                lines.push(HelpLine::Note(
+                    "a following line is read as one more argument: to run tasks one after \
+                     another, put each on its own line in a `do` block, or chain them with \
+                     `Task.andThen`"
+                        .into(),
+                ));
+            }
+            lines
+        }
+        TypeError::NegativeArgument { .. } => vec![HelpLine::Note(
+            "`f -1` subtracts `1` from `f`; to pass a negative argument, write `(-1)`: `f (-1)`"
+                .into(),
+        )],
         TypeError::BudgetExceeded | TypeError::StepBudgetExceeded { .. } => {
             vec![HelpLine::Hint(Hint::RaiseSolverBudget)]
         }
@@ -5412,5 +5521,63 @@ mod see_explain_topic_tests {
             checked > 0,
             "found no SeeExplain topic literals to check — scan is broken"
         );
+    }
+}
+
+#[cfg(test)]
+mod fix_note_tests {
+    use super::{TyDoc, TypeClass, mismatch_fix, returns_task};
+
+    fn con(module: &str, name: &str) -> TyDoc {
+        TyDoc::Con {
+            module: module.into(),
+            name: name.into(),
+            args: Box::new([]),
+        }
+    }
+
+    #[test]
+    fn each_conversion_names_its_function() {
+        let cases = [
+            ("String", "Int", "String.fromInt"),
+            ("String", "Float", "String.fromFloat"),
+            ("Int", "String", "String.toInt"),
+            ("Int", "Float", "`//`"),
+            ("Float", "Int", "toFloat"),
+            ("Int", "Maybe", "Maybe.withDefault"),
+        ];
+        for (expected, found, fix) in cases {
+            let note = mismatch_fix(&con("", expected), &con("", found), None);
+            assert!(
+                note.is_some_and(|n| n.contains(fix)),
+                "{expected} / {found}: {note:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_conversion_is_invented() {
+        let var = TyDoc::Var("a".into());
+        for (expected, found) in [
+            (con("", "Bool"), con("", "Int")),
+            (con("Main", "String"), con("", "Int")),
+            (con("", "Maybe"), con("", "Maybe")),
+            (var.clone(), con("", "Maybe")),
+            (var.clone(), con("", "String")),
+        ] {
+            assert_eq!(mismatch_fix(&expected, &found, None), None);
+        }
+        assert_eq!(
+            mismatch_fix(&var, &con("", "Bool"), Some(TypeClass::Number)),
+            None
+        );
+    }
+
+    #[test]
+    fn only_a_task_result_reads_as_two_statements() {
+        let task = TyDoc::Fun(Box::new(con("", "String")), Box::new(con("", "Task")));
+        assert!(returns_task(&task));
+        assert!(!returns_task(&con("", "Int")));
+        assert!(!returns_task(&con("Main", "Task")));
     }
 }

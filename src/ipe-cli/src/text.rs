@@ -611,6 +611,58 @@ macro_rules! messages {
 }
 
 messages! {
+    /// The C toolchain install command on debian.
+    host_toolchain_install_debian = "host-toolchain-install-debian";
+    /// The `curl` install command on debian.
+    host_curl_install_debian = "host-curl-install-debian";
+    /// The C toolchain install command on fedora.
+    host_toolchain_install_fedora = "host-toolchain-install-fedora";
+    /// The `curl` install command on fedora.
+    host_curl_install_fedora = "host-curl-install-fedora";
+    /// The C toolchain install command on arch.
+    host_toolchain_install_arch = "host-toolchain-install-arch";
+    /// The `curl` install command on arch.
+    host_curl_install_arch = "host-curl-install-arch";
+    /// The C toolchain install command on alpine.
+    host_toolchain_install_alpine = "host-toolchain-install-alpine";
+    /// The `curl` install command on alpine.
+    host_curl_install_alpine = "host-curl-install-alpine";
+    /// The C toolchain install command on suse.
+    host_toolchain_install_suse = "host-toolchain-install-suse";
+    /// The `curl` install command on suse.
+    host_curl_install_suse = "host-curl-install-suse";
+    /// The C toolchain install command on macos.
+    host_toolchain_install_macos = "host-toolchain-install-macos";
+    /// The `curl` install command on macos.
+    host_curl_install_macos = "host-curl-install-macos";
+    /// The C toolchain install command on freebsd.
+    host_toolchain_install_freebsd = "host-toolchain-install-freebsd";
+    /// The `curl` install command on freebsd.
+    host_curl_install_freebsd = "host-curl-install-freebsd";
+    /// The linker `rustc` calls is not installed.
+    host_toolchain_linker_missing(linker: &crate::style::TerminalSafe) = "host-toolchain-linker-missing";
+    /// The Xcode Command Line Tools are missing.
+    host_toolchain_apple_missing = "host-toolchain-apple-missing";
+    /// The MSVC linker is missing.
+    host_toolchain_msvc_missing = "host-toolchain-msvc-missing";
+    /// The C library development files are missing.
+    host_toolchain_libc_dev_missing(linker: &crate::style::TerminalSafe, missing: &crate::style::TerminalSafe) = "host-toolchain-libc-dev-missing";
+    /// A build script's C compiler is missing.
+    host_toolchain_cc_missing(tool: &crate::style::TerminalSafe) = "host-toolchain-cc-missing";
+    /// glibc-compiled C code linked for musl.
+    host_toolchain_glibc_c_code(symbol: &crate::style::TerminalSafe) = "host-toolchain-glibc-c-code";
+    /// The heading over the C toolchain install commands.
+    host_toolchain_install_intro = "host-toolchain-install-intro";
+    /// The remedy where no install command is known.
+    host_toolchain_install_generic = "host-toolchain-install-generic";
+    /// The remedy for a tool the C toolchain does not provide.
+    host_toolchain_install_tool(tool: &crate::style::TerminalSafe) = "host-toolchain-install-tool";
+    /// The MSVC Build Tools remedy.
+    host_toolchain_msvc_remedy = "host-toolchain-msvc-remedy";
+    /// The musl C compiler remedy.
+    host_toolchain_musl_remedy = "host-toolchain-musl-remedy";
+    /// The heading over what a new project still needs to build.
+    init_before_first_build = "init-before-first-build";
     /// A command's refusal, behind the `ipe <command>:` prefix.
     command_refusal(command, reason) = "command-refusal";
     /// A command was given a flag it does not recognise.
@@ -1153,6 +1205,8 @@ messages! {
     cli_io_not_found_named_input(path) = "cli-io-not-found-named-input";
     /// A standard stream that is not available.
     cli_io_not_found_stream(path) = "cli-io-not-found-stream";
+    /// The line under the command list, pointing at the per-command pages.
+    help_command_footer = "help-command-footer";
     /// A non-missing-file `Io` error.
     cli_io_other(path, kind) = "cli-io-other";
     /// No private scratch directory could be created under the OS temp root.
@@ -1763,6 +1817,8 @@ messages! {
     init_runtime_needs_web(runtime, shape) = "init-runtime-needs-web";
     /// `ipe init` was given an unknown shape word.
     init_unknown_shape(word) = "init-unknown-shape";
+    /// `ipe init` positionals typed as shape then directory.
+    init_swapped_positionals(word, command) = "init-swapped-positionals";
     /// `ipe init` was given an unknown runtime word.
     init_unknown_runtime(word, runtime) = "init-unknown-runtime";
     /// `ipe init`'s shape prompt was answered with an unknown choice.

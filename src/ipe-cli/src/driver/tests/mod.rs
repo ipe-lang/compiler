@@ -1081,7 +1081,13 @@ fn a_mistyped_command_names_its_nearest_command() {
 }
 
 #[test]
-fn a_wildly_different_command_gets_no_guess() {
+fn typo_suggests_grouped_verb() {
+    assert_eq!(nearest_command("buld"), Some("dev build"));
+    assert_eq!(nearest_command("check"), Some("type-check"));
+}
+
+#[test]
+fn far_token_suggests_nothing() {
     assert_eq!(nearest_command("definitely-not-a-command"), None);
     assert_eq!(nearest_command("zq"), None);
 }
@@ -3282,6 +3288,17 @@ fn scan_module_reads_declarations_by_rust_lexical_grammar() {
 /* mod in_block_comment; /* nested */ mod still_comment; */
 pub mod basics;
 mod path_core;
+
+/// With no path given, the progress line names the project, never a bare `.`.
+#[test]
+fn the_progress_line_names_the_project_when_no_path_was_given() {
+    let name = crate::package_name::PackageName::judged("counter");
+    assert!(name.is_ok(), "{name:?}");
+    if let Ok(name) = name {
+        assert_eq!(build_label(None, &name), "counter");
+        assert_eq!(build_label(Some("apps/web"), &name), "apps/web");
+    }
+}
 pub use basics::*;
 const FORGED: &str = "mod forged;";
 const RAW: &str = r#"mod raw; }"#;

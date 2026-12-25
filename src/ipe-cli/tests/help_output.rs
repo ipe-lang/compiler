@@ -217,7 +217,7 @@ fn mistyped_command_suggests_the_nearest_match() {
         r.stderr
     );
     assert!(
-        r.stderr.contains("maybe `verify`?"),
+        r.stderr.contains("maybe `ipe verify`?"),
         "a near-miss must suggest the closest command, got:\n{}",
         r.stderr
     );

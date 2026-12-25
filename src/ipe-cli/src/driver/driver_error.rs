@@ -1916,6 +1916,14 @@ pub fn fmt_emitted_build_failed(
             };
             write_sourceless(f, &d)
         }
+        // A missing C toolchain component: the machine's install, not a
+        // miscompile, and the remedy is the command that installs it.
+        EmittedBuildCause::HostToolchain(gap) => {
+            let d = Diagnostic::HostToolchainMissing {
+                detail: gap.detail(crate::host_toolchain::HostPlatform::current()),
+            };
+            f.write_str(&render(&d, "", ""))
+        }
         // The host linker could not open an input (a path its family cannot
         // open, a toolchain file under such a path): the machine's layout, not
         // a miscompile, so no bug-report invitation.
@@ -1964,6 +1972,8 @@ enum EmittedBuildCause {
     RegistryUnreachable,
     /// `cargo` refused the toolchain as older than a package's `rust-version`.
     ToolchainBelowRustVersion,
+    /// A component of the host C toolchain is missing.
+    HostToolchain(crate::host_toolchain::ToolchainGap),
     /// The host linker could not open one of its input files.
     HostLinkerCannotOpenInput(LinkFailure),
     /// Any other failure: the emitted Rust is wrong, a miscompile in ipe.
@@ -1978,6 +1988,7 @@ impl EmittedBuildCause {
         match self {
             Self::RegistryUnreachable
             | Self::ToolchainBelowRustVersion
+            | Self::HostToolchain(_)
             | Self::HostLinkerCannotOpenInput(_) => User,
             Self::MissingRuntimeFeature(_) | Self::Miscompile => Internal,
         }
@@ -1991,6 +2002,8 @@ impl EmittedBuildCause {
                     Self::RegistryUnreachable
                 } else if is_below_rust_version(stderr) {
                     Self::ToolchainBelowRustVersion
+                } else if let Some(gap) = crate::host_toolchain::ToolchainGap::classify(stderr) {
+                    Self::HostToolchain(gap)
                 } else {
                     LinkFailure::parse(stderr)
                         .map_or(Self::Miscompile, Self::HostLinkerCannotOpenInput)
@@ -2031,32 +2044,13 @@ struct LinkFailure {
 
 impl LinkFailure {
     /// The first unopenable-input link failure in `stderr`, if any.
-    ///
-    /// One pass: each line is read once, so the scan stays linear in the
-    /// kept stderr however many link blocks it holds. A block is its header
-    /// line and the empty or indented lines after it; the next header or
-    /// unindented line ends it.
     fn parse(stderr: &str) -> Option<Self> {
-        let mut linker: Option<&str> = None;
-        for line in stderr.lines() {
-            if let Some(rest) = line.trim_start().strip_prefix("error: linking with `") {
-                linker = rest.split_once('`').map(|(name, _)| name);
-                continue;
-            }
-            if !(line.is_empty() || line.starts_with(char::is_whitespace)) {
-                linker = None;
-                continue;
-            }
-            if let Some(name) = linker
-                && let Some(missing) = unopenable_input(line)
-            {
-                return Some(Self {
-                    linker: TerminalSafe::sanitize(name),
-                    missing: TerminalSafe::sanitize(missing),
-                });
-            }
-        }
-        None
+        crate::host_toolchain::link_block_lines(stderr).find_map(|(linker, line)| {
+            unopenable_input(line).map(|missing| Self {
+                linker: TerminalSafe::sanitize(linker),
+                missing: TerminalSafe::sanitize(missing),
+            })
+        })
     }
 }
 
@@ -2507,5 +2501,12 @@ error[E0425]: cannot find value `x` in this scope
             LinkFailure::parse("ld: cannot find /tmp/app.o: No such file or directory"),
             None
         );
+    }
+
+    #[test]
+    fn a_missing_linker_is_the_users_toolchain_not_a_miscompile() {
+        let cause = EmittedBuildCause::of("error: linker `cc` not found");
+        assert!(matches!(cause, EmittedBuildCause::HostToolchain(_)));
+        assert_eq!(cause.fault(), crate::screen::Fault::User);
     }
 }

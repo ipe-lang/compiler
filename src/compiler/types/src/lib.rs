@@ -5301,6 +5301,93 @@ mod tests {
         }
     }
 
+    /// The help lines of the one diagnostic `src` is refused with.
+    fn refusal_help(src: &str) -> String {
+        let (m, mut i) = canon_src(src).expect("fixture must parse and canonicalise");
+        infer(&m, &mut i)
+            .err()
+            .map(|d| format!("{:?}", d.help()))
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_newcomer_mismatch_names_its_fix() {
+        let header = "module Main exposing (main)\n";
+        let main = "main =\n    0\n";
+        for (def, fix) in [
+            ("x : String\nx = \"Age: \" ++ 5\n", "String.fromInt"),
+            ("y = \"a\" + \"b\"\n", "to join strings use `++`"),
+            ("f : Maybe Int -> Int\nf m = m\n", "Maybe.withDefault"),
+        ] {
+            let help = refusal_help(&format!("{header}{def}{main}"));
+            assert!(help.contains(fix), "{def:?}: {help}");
+        }
+    }
+
+    #[test]
+    fn f_minus_one_hint() {
+        let src = "module Main exposing (main)\n\
+                   f : Int -> Int\n\
+                   f n = n\n\
+                   h : Int\n\
+                   h = f -1\n\
+                   main =\n    0\n";
+        let (m, mut i) = canon_src(src).expect("fixture must parse and canonicalise");
+        let r = infer(&m, &mut i);
+        assert!(
+            matches!(
+                r,
+                Err(Diagnostic::Type {
+                    msg: TypeError::NegativeArgument { .. },
+                    ..
+                })
+            ),
+            "expected a NegativeArgument, got {r:?}"
+        );
+        let rendered = r.err().map(|d| format!("{:?}", d.help()));
+        assert!(
+            rendered
+                .as_deref()
+                .is_some_and(|h| h.contains("write `(-1)`")),
+            "{rendered:?}"
+        );
+    }
+
+    #[test]
+    fn subtraction_no_hint() {
+        let fine = "module Main exposing (main)\n\
+                    x : Int\n\
+                    x = 3\n\
+                    y : Int\n\
+                    y = x - 1\n\
+                    z : Int\n\
+                    z = x -1\n\
+                    main =\n    0\n";
+        let (m, mut i) = canon_src(fine).expect("fixture must parse and canonicalise");
+        let r = infer(&m, &mut i);
+        assert!(r.is_ok(), "{r:?}");
+
+        // A spaced `-` is plain subtraction: the ordinary mismatch stands.
+        let spaced = "module Main exposing (main)\n\
+                      f : Int -> Int\n\
+                      f n = n\n\
+                      h : Int\n\
+                      h = f - 1\n\
+                      main =\n    0\n";
+        let (m, mut i) = canon_src(spaced).expect("fixture must parse and canonicalise");
+        let r = infer(&m, &mut i);
+        assert!(
+            matches!(
+                r,
+                Err(Diagnostic::Type {
+                    msg: TypeError::TypeMismatch { .. },
+                    ..
+                })
+            ),
+            "expected a TypeMismatch, got {r:?}"
+        );
+    }
+
     #[test]
     fn type_mismatch_carries_expected_and_found() {
         // `h : Int` but the body is a `Msg` constructor.

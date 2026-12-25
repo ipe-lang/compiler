@@ -425,7 +425,7 @@ pub fn preflight_with(
 
 /// The installed rustup targets, or `None` when `rustup` cannot be run
 /// (absent or failing — both fail-soft).
-fn rustup_installed_targets() -> Option<Vec<String>> {
+pub(crate) fn rustup_installed_targets() -> Option<Vec<String>> {
     installed_targets_of(std::ffi::OsStr::new("rustup"), TOOL_QUERY_LIMITS)
 }
 

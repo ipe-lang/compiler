@@ -54,6 +54,7 @@ pub mod frame_reach;
 pub mod health;
 pub mod help;
 pub mod help_page;
+pub mod host_toolchain;
 pub mod hot_classify;
 pub mod index;
 pub mod init;

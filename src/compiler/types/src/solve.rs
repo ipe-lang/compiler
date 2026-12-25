@@ -58,6 +58,9 @@ pub enum ConstraintOrigin {
     CallShape(CallSite),
     /// A call's result against the type its context expects of it.
     CallResult(CallSite),
+    /// The left operand of a `-` written `x -y`: spaced from `x` and glued to
+    /// `y`, which reads as a negative argument.
+    DetachedMinus,
 }
 
 /// One call, as an arity diagnostic names it.
