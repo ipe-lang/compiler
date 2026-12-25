@@ -8531,6 +8531,8 @@ enum LocalFnCarrier {
     Stored(Vec<IrType>, IrType),
     /// A parameter holding a function under a `Maybe`/`Result` payload, on its declared type.
     Param(IrType),
+    /// A def parameter that is itself a function, read on its declared direct carrier.
+    DirectParam(IrType),
 }
 
 /// Whether the lowered type `ty` holds an `Arc` function anywhere.
@@ -8582,6 +8584,14 @@ enum CarrierRole {
     Built,
     /// A local whose carrier a binder promotion after its scope may still change.
     Deferred,
+    /// A def parameter that is itself a function, read on the direct carrier at every join.
+    ///
+    /// An unpromoted parameter is on `Box`. A binder promotion that moves it
+    /// onto `Arc` shims each of its non-callee reads outside storage back
+    /// onto `Box` ([`fn_read_shim`]), and a join branch is no storage
+    /// position, so a join reads it on its declared type either way. A
+    /// kernel plan defers to the promotion, as for [`Self::Deferred`].
+    DirectParam,
 }
 
 impl CarrierRole {
@@ -8589,6 +8599,8 @@ impl CarrierRole {
     fn of_join(branches: &[Carried]) -> Self {
         if branches.iter().any(|b| b.role == Self::Deferred) {
             Self::Deferred
+        } else if branches.iter().any(|b| b.role == Self::DirectParam) {
+            Self::DirectParam
         } else if branches.iter().all(|b| b.role == Self::Built) {
             Self::Built
         } else {
@@ -8627,6 +8639,17 @@ impl Carried {
     const fn emitted(&self) -> Option<&IrType> {
         match self.role {
             CarrierRole::Typed => self.ty.as_ref(),
+            CarrierRole::Built | CarrierRole::Deferred | CarrierRole::DirectParam => None,
+        }
+    }
+
+    /// The carrier type the value is emitted on as a join branch, when it is known.
+    ///
+    /// [`Self::emitted`], plus a [`CarrierRole::DirectParam`] read, whose
+    /// carrier is settled at every join.
+    const fn join_emitted(&self) -> Option<&IrType> {
+        match self.role {
+            CarrierRole::Typed | CarrierRole::DirectParam => self.ty.as_ref(),
             CarrierRole::Built | CarrierRole::Deferred => None,
         }
     }
@@ -19738,7 +19761,7 @@ impl<'a> Lowerer<'a> {
                                 .reject_generic_app_entries_in(body, &row_vars)
                                 .and_then(|()| {
                                     self.with_binders(&param_scope, || {
-                                        self.with_param_binders(&params, patterns, || {
+                                        self.with_def_param_binders(&params, patterns, || {
                                             self.lower_returned_body(body, &ret)
                                         })
                                     })
@@ -20144,7 +20167,7 @@ impl<'a> Lowerer<'a> {
                                     .reject_generic_app_entries_in(body, &BTreeSet::new())
                                     .and_then(|()| {
                                         self.with_binders(&param_scope, || {
-                                            self.with_param_binders(&params, patterns, || {
+                                            self.with_def_param_binders(&params, patterns, || {
                                                 self.lower_returned_body(body, &ret)
                                             })
                                         })
@@ -28144,6 +28167,10 @@ impl<'a> Lowerer<'a> {
                         Carried::typed(Some(IrType::SharedFun(params, Box::new(ret))))
                     }
                     Some(LocalFnCarrier::Param(ty)) => Carried::typed(Some(ty)),
+                    Some(LocalFnCarrier::DirectParam(ty)) => Carried {
+                        ty: Some(ty),
+                        role: CarrierRole::DirectParam,
+                    },
                     None => Carried {
                         ty: lowered(),
                         role: CarrierRole::Deferred,
@@ -28264,7 +28291,7 @@ impl<'a> Lowerer<'a> {
         if branches.iter().any(|b| b.role == CarrierRole::Deferred) {
             return agreed();
         }
-        let mut emitted = branches.iter().filter_map(Carried::emitted);
+        let mut emitted = branches.iter().filter_map(Carried::join_emitted);
         let Some(first) = emitted.next() else {
             return agreed();
         };
@@ -28279,7 +28306,7 @@ impl<'a> Lowerer<'a> {
         };
         if let Some(diff) = branches
             .iter()
-            .filter_map(Carried::emitted)
+            .filter_map(Carried::join_emitted)
             .map(|ty| carrier_diff(ty, &target))
             .find(|diff| matches!(diff, CarrierDiff::Nested | CarrierDiff::Released))
         {
@@ -28301,7 +28328,7 @@ impl<'a> Lowerer<'a> {
         join_span: Span,
         span: Span,
     ) -> DResult<Expr> {
-        match (join, branch.emitted()) {
+        match (join, branch.join_emitted()) {
             (JoinCarrier::Converted(target), Some(from)) => self
                 .fn_carrier_coerce(value, from, target, EtaDemand::EMPTY, span)
                 .map(|(value, _)| value),
@@ -28489,7 +28516,7 @@ impl<'a> Lowerer<'a> {
             }
             Expr::Var(s) | Expr::CloneVar(s) => match self.local_fn_carriers.borrow().get(s) {
                 Some(LocalFnCarrier::Stored(params, ret)) => Some((params.clone(), ret.clone())),
-                Some(LocalFnCarrier::Param(_)) | None => None,
+                Some(LocalFnCarrier::Param(_) | LocalFnCarrier::DirectParam(_)) | None => None,
             },
             _ => None,
         }
@@ -28591,8 +28618,8 @@ impl<'a> Lowerer<'a> {
     /// `Maybe`/`Result` payload is then recorded on its declared type
     /// ([`LocalFnCarrier::Param`]), so a frontier it meets plans on the carrier
     /// it is emitted on. A parameter that is itself a function is left
-    /// unrecorded: a binder promotion after its scope may still move it onto
-    /// `Arc`.
+    /// unrecorded here; a def records it through
+    /// [`Self::with_def_param_binders`].
     fn with_param_binders<'p, T>(
         &self,
         params: &[IrParam],
@@ -28605,6 +28632,32 @@ impl<'a> Lowerer<'a> {
                     self.local_fn_carriers
                         .borrow_mut()
                         .insert(*sym, LocalFnCarrier::Param(ty.clone()));
+                }
+            }
+            f()
+        })
+    }
+
+    /// Run `f` with a def's parameter binders registered ([`Self::with_param_binders`]).
+    ///
+    /// A parameter that is itself a function is also recorded on its
+    /// declared type ([`LocalFnCarrier::DirectParam`]), so a join it is a
+    /// branch of converts a stored read onto its carrier rather than leaving
+    /// the two branches on different carriers. A handler-shaped function,
+    /// which renders on `Arc` ([`ipe_ir::carrier::wants_arc_ctor`]), is left
+    /// unrecorded.
+    fn with_def_param_binders<'p, T>(
+        &self,
+        params: &[IrParam],
+        patterns: impl IntoIterator<Item = &'p canon::Pattern>,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        self.with_param_binders(params, patterns, || {
+            for (sym, ty) in params {
+                if matches!(ty, IrType::Fun(..)) && !ipe_ir::carrier::wants_arc_ctor(ty) {
+                    self.local_fn_carriers
+                        .borrow_mut()
+                        .insert(*sym, LocalFnCarrier::DirectParam(ty.clone()));
                 }
             }
             f()
@@ -41376,6 +41429,49 @@ mod tests {
             plan,
             Some(Ok(expected)),
             "a deferred binding is converted or rebound"
+        );
+    }
+
+    /// A function def parameter's read is settled at a join, and still undecided in a kernel plan.
+    #[test]
+    fn direct_param_read_is_settled_at_a_join_only() {
+        use super::{Carried, CarrierRole, SchemeVarCarriers};
+        let param = Carried {
+            ty: Some(direct_fn()),
+            role: CarrierRole::DirectParam,
+        };
+        assert_eq!(param.join_emitted(), Some(&direct_fn()));
+        assert_eq!(
+            param.emitted(),
+            None,
+            "a parameter read converts at a def return"
+        );
+        let stored = Carried::typed(Some(shared_fn()));
+        assert_eq!(
+            CarrierRole::of_join(&[stored, param.clone()]),
+            CarrierRole::DirectParam,
+            "a join over a parameter read is decided for a kernel plan"
+        );
+        let deferred = Carried {
+            ty: Some(direct_fn()),
+            role: CarrierRole::Deferred,
+        };
+        assert_eq!(
+            CarrierRole::of_join(&[deferred, param.clone()]),
+            CarrierRole::Deferred
+        );
+        let args = [param, typed_maybe(shared_fn())];
+        let plan = KernelFn::MaybeWithDefault
+            .scheme_shape()
+            .map(|shape| SchemeVarCarriers::plan(shape, &args, &[]));
+        let expected = SchemeVarCarriers {
+            bound: vec![(0, shared_fn())],
+            converted: Vec::new(),
+        };
+        assert_eq!(
+            plan,
+            Some(Ok(expected)),
+            "a parameter read is converted in a kernel plan"
         );
     }
 
