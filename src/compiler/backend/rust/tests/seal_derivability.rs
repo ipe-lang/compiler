@@ -443,6 +443,60 @@ fn web_html_helper_record_gets_cdpeq_without_serde() -> DResult<()> {
     Ok(())
 }
 
+/// A record field whose Ipê name is a Rust keyword renders as `name_`; in a
+/// serde program the field keeps its Ipê name on the wire through
+/// `#[serde(rename = "…")]`, so a form input `for` reaches the field `for`.
+/// A plain field takes no rename, and a non-serde program emits none.
+fn keyword_field_record_program(interner: &mut Interner, uses_web: bool) -> DResult<Program> {
+    let main_mod = interner.intern("Main")?;
+    let for_field = interner.intern("for")?;
+    let label = interner.intern("label")?;
+    let p = interner.intern("p")?;
+    let f = interner.intern("getLabel")?;
+    let mut fields = BTreeMap::new();
+    fields.insert(for_field, IrType::Str);
+    fields.insert(label, IrType::Str);
+    let func = Func {
+        id: FuncId::from_raw(0),
+        name: f,
+        home: ModPath(vec![]),
+        type_params: vec![],
+        row_params: vec![],
+        params: vec![ipe_ir::Param::owned(p, IrType::Record(fields))],
+        ret: IrType::Str,
+        body: Expr::Access {
+            record: Box::new(Expr::Var(p)),
+            field: label,
+            field_ty: IrType::Str,
+        },
+    };
+    Ok(program_with_web(main_mod, vec![], vec![func], uses_web))
+}
+
+#[test]
+fn keyword_named_field_keeps_its_ipe_name_under_serde() -> DResult<()> {
+    let mut interner = Interner::new();
+    let prog = keyword_field_record_program(&mut interner, true)?;
+    let src = emit(&mut interner, &prog)?;
+    assert!(
+        src.contains("    #[serde(rename = \"for\")]\n    for_: String,\n"),
+        "a keyword-named field must carry its Ipê name for serde:\n{src}"
+    );
+    assert!(
+        !src.contains("rename = \"label\""),
+        "a field whose Rust name is its Ipê name takes no rename:\n{src}"
+    );
+
+    let mut interner = Interner::new();
+    let prog = keyword_field_record_program(&mut interner, false)?;
+    let src = emit(&mut interner, &prog)?;
+    assert!(
+        src.contains("    for_: String,") && !src.contains("#[serde(rename"),
+        "a non-serde record emits no serde attribute:\n{src}"
+    );
+    Ok(())
+}
+
 // ── SEAL regression: capture-clone peel for key/file/bool callbacks ───────────
 //
 // When a Lambda passed to `Ui.onKeyDown` / `Ui.onKeyUp` / `Ui.onFile` /

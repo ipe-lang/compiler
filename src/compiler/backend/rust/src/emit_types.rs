@@ -1394,9 +1394,23 @@ pub fn emit_record_struct(ctx: &EmitCtx, rec: &RecordStruct) -> DResult<String> 
     // serde ([`measured_field`]): computed in the same loop as the show
     // arguments, so a field can never render without its measure.
     let mut measured = Some(Vec::with_capacity(rec.fields.len()));
+    let serde_derives = if rec.is_serde && ctx.derives_serde() {
+        ", serde::Serialize, serde::Deserialize"
+    } else {
+        ""
+    };
     for (field_name, field_ty) in &rec.fields {
         let ident = mangle_reserved(field_name.clone());
         let rust_ty = render_type(ctx, field_ty, scope)?;
+        // A field whose Ipê name is a Rust keyword renders as `name_`; serde
+        // keeps the Ipê name, so a form input or a JSON key spelled as the
+        // program spells the field still reaches it.
+        if !serde_derives.is_empty() && ident != *field_name {
+            field_lines.push(format!(
+                "    #[serde(rename = {})]",
+                rust_str_lit(field_name)
+            ));
+        }
         field_lines.push(format!("    {ident}: {rust_ty},"));
         measured = measured.filter(|_| measured_field(ctx, field_ty));
         if let Some(terms) = measured.as_mut() {
@@ -1484,11 +1498,6 @@ pub fn emit_record_struct(ctx: &EmitCtx, rec: &RecordStruct) -> DResult<String> 
     // WebView program but cargo-fails E0277 — the SEAL breach. `is_serde`
     // guarantees the derive always compiles, so unioning `uses_webview` is
     // fail-closed.
-    let serde_derives = if rec.is_serde && ctx.derives_serde() {
-        ", serde::Serialize, serde::Deserialize"
-    } else {
-        ""
-    };
     let derive_prefix = if rec.is_derivable {
         format!("#[derive(Clone, Debug, PartialEq{serde_derives})]\n")
     } else {
