@@ -683,23 +683,21 @@ fn decoder_released_generics<'s>(sig: impl IntoIterator<Item = &'s IrType>) -> B
         .collect()
 }
 
-/// Collect into `out` every part of `site` the generic `target` of `sig` is instantiated with.
+/// Collect into `out` every type the generic `target` of `sig` is instantiated with at `site`.
 ///
-/// Walks `sig` alongside `site` through the shapes they share: the three
-/// function carriers pair with one another, every other shape through
-/// [`ipe_ir::paired_children`]. `false` when `target` sits under a `sig`
-/// shape `site` does not share.
-fn generic_instances<'s>(
-    sig: &'s IrType,
-    target: Symbol,
-    site: &'s IrType,
-    out: &mut Vec<&'s IrType>,
-) -> bool {
+/// Walks `sig` alongside `site` through the shapes they share. A function pairs
+/// with a function on any carrier, argument by argument along the whole curried
+/// arrow spine however lowering grouped it, so a generic result instantiated
+/// with a function takes the site's remaining arrows ([`arrow_rest`]). Every
+/// other shape pairs through [`ipe_ir::paired_children`]. `false` when `target`
+/// sits under a `sig` shape `site` does not share; a caller must refuse it,
+/// since the instance is then unproven.
+fn generic_instances(sig: &IrType, target: Symbol, site: &IrType, out: &mut Vec<IrType>) -> bool {
     if !ir_type_mentions_generic(sig, target) {
         return true;
     }
     if matches!(sig, IrType::Generic(_) | IrType::RowGeneric(_)) {
-        out.push(site);
+        out.push(site.clone());
         return true;
     }
     match (sig, site) {
@@ -707,20 +705,71 @@ fn generic_instances<'s>(
             b.get(field)
                 .is_some_and(|cb| generic_instances(ca, target, cb, out))
         }),
+        // A nullary function is its own shape, on any carrier.
         (
             IrType::Fun(pa, ra) | IrType::SharedFun(pa, ra) | IrType::FnOnceChain(pa, ra),
             IrType::Fun(pb, rb) | IrType::SharedFun(pb, rb) | IrType::FnOnceChain(pb, rb),
-        ) => {
-            pa.len() == pb.len()
-                && pa
+        ) if pa.is_empty() && pb.is_empty() => generic_instances(ra, target, rb, out),
+        _ if arrow_step(sig).is_some() && arrow_step(site).is_some() => {
+            let (sig_args, sig_ret) = arrow_spine(sig);
+            let (site_args, _) = arrow_spine(site);
+            site_args.len() >= sig_args.len()
+                && sig_args
                     .iter()
-                    .zip(pb)
+                    .zip(&site_args)
                     .all(|(ca, cb)| generic_instances(ca, target, cb, out))
-                && generic_instances(ra, target, rb, out)
+                && arrow_rest(site, sig_args.len())
+                    .is_some_and(|rest| generic_instances(sig_ret, target, &rest, out))
         }
         _ => ipe_ir::paired_children(sig, site)
             .is_some_and(|mut pairs| pairs.all(|(ca, cb)| generic_instances(ca, target, cb, out))),
     }
+}
+
+/// The arguments and result of `ty`, if it is a function of at least one argument on any carrier.
+fn arrow_step(ty: &IrType) -> Option<(&[IrType], &IrType)> {
+    match ty {
+        IrType::Fun(params, ret)
+        | IrType::SharedFun(params, ret)
+        | IrType::FnOnceChain(params, ret)
+            if !params.is_empty() =>
+        {
+            Some((params, ret))
+        }
+        _ => None,
+    }
+}
+
+/// Every argument of `ty`'s curried arrow spine, and the type it ends in.
+fn arrow_spine(mut ty: &IrType) -> (Vec<&IrType>, &IrType) {
+    let mut args = Vec::new();
+    while let Some((params, ret)) = arrow_step(ty) {
+        args.extend(params);
+        ty = ret;
+    }
+    (args, ty)
+}
+
+/// The type left of `ty`'s arrow spine after its first `taken` arguments.
+///
+/// A split inside one grouped arrow keeps that arrow's carrier. `None` when the
+/// spine has fewer than `taken` arguments.
+fn arrow_rest(mut ty: &IrType, mut taken: usize) -> Option<IrType> {
+    while taken > 0 {
+        let (params, ret) = arrow_step(ty)?;
+        if taken < params.len() {
+            let rest = params.get(taken..)?.to_vec();
+            let ret = Box::new(ret.clone());
+            return Some(match ty {
+                IrType::SharedFun(..) => IrType::SharedFun(rest, ret),
+                IrType::FnOnceChain(..) => IrType::FnOnceChain(rest, ret),
+                _ => IrType::Fun(rest, ret),
+            });
+        }
+        taken = taken.saturating_sub(params.len());
+        ty = ret;
+    }
+    Some(ty.clone())
 }
 
 /// The type parameters of `defs`, as `(home, enum, position)`, whose argument a decoder's payload holds.
@@ -806,7 +855,8 @@ fn ir_type_holds_function(ty: &IrType) -> bool {
 /// against the callee's signature ([`generic_instances`]); an instance that
 /// is a function would cross from the decoder's `FnOnce` chain to another
 /// carrier. Fail-closed: a released generic with no readable instance is
-/// refused too, and an instance naming no lowered callee is a compiler bug.
+/// refused too; an instance naming no lowered callee, or not sharing its
+/// signature's shape, is a compiler bug.
 ///
 /// Runs before [`instance_bounds::check_user_instances`], whose `Clone`
 /// demand on every generic would otherwise refuse the same reference with the
@@ -846,14 +896,18 @@ fn reject_user_decoder_function_release(
                 )))
                 .collect();
             for target in released {
-                let mut found: Vec<&IrType> = Vec::new();
+                let mut found: Vec<IrType> = Vec::new();
                 for (sig, site) in &slots {
                     if let Some(SiteSlot::Lowered(site) | SiteSlot::Unlowered(_, Some(site))) = site
+                        && !generic_instances(sig, target, site, &mut found)
                     {
-                        let mut here = Vec::new();
-                        if generic_instances(sig, target, site, &mut here) {
-                            found.extend(here);
-                        }
+                        return Err((
+                            caller.id,
+                            bug(
+                                "ipe_lower::reject_user_decoder_function_release",
+                                "a callee instance does not share its callee's signature shape",
+                            ),
+                        ));
                     }
                 }
                 let releases_fn = found.iter().any(|ty| {
