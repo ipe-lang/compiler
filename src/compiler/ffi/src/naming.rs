@@ -79,7 +79,7 @@ impl CrateLibIdent {
             Some(ident) => ident.clone(),
             None => RustIdent::parse(&name.as_str().replace('-', "_"))?,
         };
-        if ident.as_str() == "_" || ipe_intern::is_rust_keyword(ident.as_str()) {
+        if is_unnameable_path_segment(ident.as_str()) {
             return Err(WireDefect::UnnameableLibIdent {
                 got: ident.as_str().to_owned(),
             });
@@ -100,17 +100,60 @@ impl CrateLibIdent {
     }
 }
 
+/// `true` when emitted Rust cannot write `seg` as one segment of a path the
+/// inspector reports: a Rust keyword (`match`, `type`, `gen`, `crate`,
+/// `self`, `super`, `Self`, …) or the lone `_`.
+///
+/// The inspector spells paths as rustdoc names them, without the `r#` escape,
+/// and every reported path renders verbatim into emitted Rust, so a path
+/// through such a segment is refused at decode instead of reaching cargo.
+#[must_use]
+pub fn is_unnameable_path_segment(seg: &str) -> bool {
+    seg == "_" || ipe_intern::is_rust_keyword(seg)
+}
+
+/// Refuse a foreign string that carries a `::`-joined path through a segment
+/// emitted Rust cannot write ([`is_unnameable_path_segment`]).
+///
+/// A path is a maximal run of identifier characters and `:` that contains
+/// `::`, the token shape every path consumer in the crate reads; a lone word
+/// (`mut`, `dyn`, `impl`) is type syntax, not a path, and is left alone.
+///
+/// # Errors
+///
+/// [`WireDefect::UnnameablePathSegment`] naming the first such segment.
+pub fn check_path_segments(s: &str) -> Result<(), WireDefect> {
+    let tokens = s
+        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
+        .filter(|token| token.contains("::"));
+    for token in tokens {
+        if let Some(seg) = token
+            .split("::")
+            .find(|seg| is_unnameable_path_segment(seg))
+        {
+            return Err(WireDefect::UnnameablePathSegment {
+                segment: seg.to_owned(),
+                got: s.to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// A validated `::`-separated path of Rust identifiers (`civil::date`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct IdentPath(String);
 
 impl IdentPath {
-    /// Validate and wrap an identifier path (every segment a [`RustIdent`]).
+    /// Validate and wrap an identifier path (every segment a [`RustIdent`]
+    /// emitted Rust can write).
     ///
     /// # Errors
     ///
     /// [`WireDefect::InvalidModulePath`] when any segment fails identifier
-    /// validation or the path is empty.
+    /// validation or the path is empty;
+    /// [`WireDefect::UnnameablePathSegment`] when a segment is a Rust keyword
+    /// or `_`.
     pub fn parse(s: &str) -> Result<Self, WireDefect> {
         let invalid = || WireDefect::InvalidModulePath { got: s.to_owned() };
         if s.is_empty() {
@@ -118,6 +161,12 @@ impl IdentPath {
         }
         for seg in s.split("::") {
             RustIdent::parse(seg).map_err(|_| invalid())?;
+        }
+        if let Some(seg) = s.split("::").find(|seg| is_unnameable_path_segment(seg)) {
+            return Err(WireDefect::UnnameablePathSegment {
+                segment: seg.to_owned(),
+                got: s.to_owned(),
+            });
         }
         Ok(Self(s.to_owned()))
     }
@@ -143,10 +192,20 @@ impl RustPathSegment {
     /// # Errors
     ///
     /// [`WireDefect::InvalidModulePath`] when the body (after an optional
-    /// leading `::`) is not a legal identifier path.
+    /// leading `::`) is not a legal identifier path;
+    /// [`WireDefect::UnnameablePathSegment`] when a segment is a Rust keyword
+    /// or `_`.
     pub fn parse(s: &str) -> Result<Self, WireDefect> {
         let body = s.strip_prefix("::").unwrap_or(s);
-        IdentPath::parse(body).map_err(|_| WireDefect::InvalidModulePath { got: s.to_owned() })?;
+        IdentPath::parse(body).map_err(|defect| match defect {
+            WireDefect::UnnameablePathSegment { segment, .. } => {
+                WireDefect::UnnameablePathSegment {
+                    segment,
+                    got: s.to_owned(),
+                }
+            }
+            _ => WireDefect::InvalidModulePath { got: s.to_owned() },
+        })?;
         Ok(Self(s.to_owned()))
     }
 
@@ -252,7 +311,8 @@ pub fn check_type_ceilings(s: &str) -> Result<(), WireDefect> {
 /// bytes, and any statement token are ALL rejected. This is the whole reason
 /// an injection-bearing `rustType`/ctor string is unrepresentable past decode
 /// — the same discipline [`RustIdent`] applies to the name surface, extended
-/// to every string that reaches wrapper emission.
+/// to every string that reaches wrapper emission. A path through a segment
+/// emitted Rust cannot write ([`check_path_segments`]) is refused too.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RustTypeExpr(String);
 
@@ -264,7 +324,8 @@ impl RustTypeExpr {
     /// [`WireDefect::InvalidType`] when the string carries a byte outside the
     /// closed grammar, an unbalanced `<`/`(`/`[`, a `;` outside an array, or
     /// is empty; [`WireDefect::TypeTooLong`]/[`WireDefect::TypeTooDeep`] past
-    /// a [`check_type_ceilings`] ceiling.
+    /// a [`check_type_ceilings`] ceiling; [`WireDefect::UnnameablePathSegment`]
+    /// for a path through a Rust keyword or `_`.
     pub fn parse(s: &str) -> Result<Self, WireDefect> {
         check_type_ceilings(s)?;
         let invalid = || WireDefect::InvalidType { got: s.to_owned() };
@@ -307,6 +368,7 @@ impl RustTypeExpr {
         if angle != 0 || paren != 0 || square != 0 {
             return Err(invalid());
         }
+        check_path_segments(s)?;
         Ok(Self(s.to_owned()))
     }
 
@@ -600,6 +662,13 @@ pub fn closure_handle_nominal(ref_name: &str) -> String {
     format!("{camel}Closure")
 }
 
+/// `true` for the path keywords `crate`/`self`/`Self`/`super`, which reject
+/// the `r#` escape, so no foreign item can be named by them.
+#[must_use]
+pub fn rejects_raw_escape(s: &str) -> bool {
+    matches!(s, "crate" | "self" | "Self" | "super")
+}
+
 /// Raw-escape a foreign identifier that collides with a Rust keyword
 /// (`match` → `r#match`) so a keyword-named foreign field/variant/method
 /// still renders parseable Rust.
@@ -612,8 +681,7 @@ pub fn closure_handle_nominal(ref_name: &str) -> String {
 pub fn rust_safe_ident(s: &str) -> String {
     // `crate`/`self`/`Self`/`super` are Rust keywords too, but they reject the
     // `r#` escape and pass through unchanged instead — see the doc above.
-    let is_raw_escapable_keyword =
-        ipe_intern::is_rust_keyword(s) && !matches!(s, "crate" | "self" | "Self" | "super");
+    let is_raw_escapable_keyword = ipe_intern::is_rust_keyword(s) && !rejects_raw_escape(s);
     if is_raw_escapable_keyword {
         format!("r#{s}")
     } else {
@@ -749,13 +817,75 @@ mod tests {
         }
     }
 
+    /// A path through a Rust keyword or `_` has no spelling in emitted Rust:
+    /// the inspector reports rustdoc names without `r#`, so every typed path
+    /// form refuses it at decode, naming the segment.
+    #[test]
+    fn every_path_form_refuses_a_keyword_segment() {
+        let refused = |r: Result<(), WireDefect>, want: &str, got: &str| {
+            assert_eq!(
+                r,
+                Err(WireDefect::UnnameablePathSegment {
+                    segment: want.to_owned(),
+                    got: got.to_owned(),
+                }),
+                "{got:?}"
+            );
+        };
+        for (path, seg) in [
+            ("type::f", "type"),
+            ("match", "match"),
+            ("a::self", "self"),
+            ("gen::Rng", "gen"),
+            ("a::_::b", "_"),
+            ("Self", "Self"),
+        ] {
+            refused(IdentPath::parse(path).map(drop), seg, path);
+        }
+        for (path, seg) in [
+            ("::match::f", "match"),
+            ("::super::x", "super"),
+            ("crate::x", "crate"),
+        ] {
+            refused(RustPathSegment::parse(path).map(drop), seg, path);
+        }
+        for (ty, seg) in [
+            ("match::Type", "match"),
+            ("Vec<type::X>", "type"),
+            ("::crate::X", "crate"),
+            ("Self::Item", "Self"),
+            ("a::_::B", "_"),
+            ("&mut gen::Rng", "gen"),
+            ("Result<a::B, ::async::E>", "async"),
+        ] {
+            refused(RustTypeExpr::parse(ty).map(drop), seg, ty);
+        }
+        // Only path segments are refused: a lone keyword is type syntax.
+        for ok in [
+            "&mut Vec<a::B>",
+            "impl std::fmt::Display",
+            "dyn Fn(i64)",
+            "&mut T",
+            "matches::Type",
+        ] {
+            assert!(RustTypeExpr::parse(ok).is_ok(), "{ok:?} must be accepted");
+        }
+        // The lib identifier and the path segment share one rule.
+        for seg in ["match", "gen", "crate", "self", "Self", "super", "_"] {
+            assert!(is_unnameable_path_segment(seg), "{seg}");
+        }
+        for seg in ["matches", "r", "Type", "_x", "union"] {
+            assert!(!is_unnameable_path_segment(seg), "{seg}");
+        }
+    }
+
     #[test]
     fn rust_type_expr_admits_the_real_inspector_grammar() {
         for ok in [
             "i64",
             "String",
             "::std::string::String",
-            "Vec<::crate::T>",
+            "Vec<::mycrate::T>",
             "Result<Vec<T>, E>",
             "Result<Version, Error>",
             "&str",

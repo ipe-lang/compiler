@@ -20,8 +20,8 @@ use crate::call::Call;
 use crate::carrier::{Carrier, ClosureSig, EnumDef, StructDef};
 use crate::diag::{Diagnostic, WireDefect};
 use crate::naming::{
-    CrateLibIdent, FieldSelector, RustIdent, RustPattern, RustTypeExpr, check_type_ceilings,
-    wrapper_ref_name,
+    CrateLibIdent, FieldSelector, RustIdent, RustPattern, RustTypeExpr, check_path_segments,
+    check_type_ceilings, wrapper_ref_name,
 };
 
 // ── domain layer ────────────────────────────────────────────────────────────
@@ -1077,7 +1077,9 @@ fn decode_declared_opaques(
 }
 
 /// `true` when `s` is `seg::…::Seg` with every segment a legal Rust
-/// identifier (ASCII letter/underscore head, alphanumeric/underscore tail).
+/// identifier (ASCII letter/underscore head, alphanumeric/underscore tail)
+/// that emitted Rust can write — never a keyword or the lone `_`
+/// ([`crate::naming::is_unnameable_path_segment`]).
 fn is_rust_path_shaped(s: &str) -> bool {
     !s.is_empty()
         && s.split("::").all(|seg| {
@@ -1086,6 +1088,7 @@ fn is_rust_path_shaped(s: &str) -> bool {
                 .next()
                 .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
                 && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !crate::naming::is_unnameable_path_segment(seg)
         })
 }
 
@@ -1294,6 +1297,10 @@ fn param_from_wire(function: &str, w: WireParam) -> Result<Param, Diagnostic> {
     // type strings are admitted only within the length and depth ceilings.
     check_type_ceilings(&w.ty).map_err(context)?;
     check_type_ceilings(&w.ipe_type).map_err(context)?;
+    // The opaque path map reads `::`-paths out of the `type` spelling too and
+    // renders them as foreign type paths, so it meets the same segment rule
+    // as `rustType`.
+    check_path_segments(&w.ty).map_err(context)?;
     // `rustType` renders verbatim into the wrapper; validate it at decode so an
     // injection-bearing override is unrepresentable past this point. Empty ⇒
     // no override.
@@ -1320,6 +1327,7 @@ impl TryFrom<WireFunction> for FnInfo {
         };
         let name = RustIdent::parse(&w.name).map_err(&context)?;
         check_type_ceilings(&w.recv_type).map_err(&context)?;
+        check_path_segments(&w.recv_type).map_err(&context)?;
         if !w.method_name.is_empty() {
             RustIdent::parse(&w.method_name).map_err(&context)?;
         }
@@ -2459,6 +2467,101 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// A bound signature naming a type through a keyword-named crate or
+    /// module (`match::Thing`, reported without `r#`) has no spelling in
+    /// emitted Rust: each string a path reaches emission from drops the
+    /// binding at decode, and a clean sibling survives.
+    #[test]
+    fn a_path_through_a_keyword_segment_drops_the_binding() {
+        let clean = json!({
+            "name": "ok",
+            "params": [{"name": "x", "type": "u64"}],
+            "results": [{"name": "", "type": "u64"}],
+            "effect": "pure"
+        });
+        let cases = [
+            json!({
+                "name": "via_rust_type",
+                "params": [{"name": "x", "type": "Thing", "rustType": "match::Thing"}],
+                "results": [{"name": "", "type": "u64"}],
+                "effect": "pure"
+            }),
+            json!({
+                "name": "via_result_rust_type",
+                "params": [],
+                "results": [{"name": "", "type": "Thing", "rustType": "Vec<::gen::Thing>"}],
+                "effect": "pure"
+            }),
+            json!({
+                "name": "via_foreign_type",
+                "params": [{"name": "x", "type": "::type::Thing"}],
+                "results": [{"name": "", "type": "u64"}],
+                "effect": "pure"
+            }),
+            json!({
+                "name": "via_recv_type",
+                "params": [],
+                "results": [{"name": "", "type": "u64"}],
+                "effect": "pure",
+                "recvType": "::self::Thing"
+            }),
+            json!({
+                "name": "via_recv_rust_type",
+                "params": [],
+                "results": [{"name": "", "type": "u64"}],
+                "effect": "pure",
+                "recvType": "Thing",
+                "recvRustType": "::super::Thing",
+                "isField": true
+            }),
+            json!({
+                "name": "via_call_path",
+                "params": [],
+                "results": [{"name": "", "type": "u64"}],
+                "effect": "pure",
+                "callPath": "async::run"
+            }),
+        ];
+        for case in cases {
+            let pkg =
+                decode(&base_pkg(&json!([case.clone(), clean.clone()]))).expect("package survives");
+            assert_eq!(pkg.fns().len(), 1, "{case}");
+            assert_eq!(fn_at(&pkg, 0).name(), "ok", "{case}");
+            assert!(
+                matches!(
+                    pkg.dropped().first(),
+                    Some(Diagnostic::WireMalformed {
+                        defect: WireDefect::UnnameablePathSegment { .. },
+                        ..
+                    })
+                ),
+                "{case}: {:?}",
+                pkg.dropped()
+            );
+        }
+    }
+
+    /// A declared opaque or a foreign identity entry through a keyword
+    /// segment is refused like any malformed path.
+    #[test]
+    fn declared_and_identity_paths_refuse_a_keyword_segment() {
+        let doc = pkg_with_declared_opaques(&json!({ "Connection": "::match::Client" }));
+        assert!(matches!(
+            decode(&doc),
+            Err(Diagnostic::WireMalformed { .. })
+        ));
+        let ids = std::collections::BTreeMap::from([
+            ("::dep::Client".to_owned(), "dep::Client".to_owned()),
+            ("::match::Client".to_owned(), "dep::Client".to_owned()),
+            ("::dep::Other".to_owned(), "crate::Other".to_owned()),
+        ]);
+        let kept = decode_foreign_type_ids(ids);
+        assert_eq!(
+            kept.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["::dep::Client"]
+        );
     }
 
     #[test]

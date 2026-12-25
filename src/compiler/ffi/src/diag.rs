@@ -857,6 +857,14 @@ pub enum WireDefect {
         /// The lib identifier.
         got: String,
     },
+    /// A foreign path through a segment emitted Rust cannot write: a Rust
+    /// keyword or the lone `_`.
+    UnnameablePathSegment {
+        /// The offending segment.
+        segment: String,
+        /// The string carrying the path.
+        got: String,
+    },
     /// A module path segment that is not a legal Rust identifier path.
     InvalidModulePath {
         /// The offending path.
@@ -1105,6 +1113,14 @@ impl fmt::Display for UnsanitizedWireDefect<'_> {
                     f,
                     "{got:?} is a Rust keyword or `_`, so emitted code cannot name the crate; \
                      wrap it in a local wrapper crate whose library has a different name"
+                )
+            }
+            WireDefect::UnnameablePathSegment { segment, got } => {
+                write!(
+                    f,
+                    "{got:?} names a path through `{segment}`, a Rust keyword or `_`, which \
+                     emitted code cannot write; wrap the item in a local wrapper crate that \
+                     defines its own type around it"
                 )
             }
             WireDefect::InvalidPkgPath { got } => {
