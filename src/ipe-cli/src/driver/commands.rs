@@ -1258,6 +1258,7 @@ pub fn run_build_body(rest: &[String]) -> Result<BuildSuccess, CliError> {
             // file argument names one of its modules, never the default entry.
             let (root, file) =
                 analysis_root(&working_dir()?, args.entry.as_deref().map(Path::new))?;
+            super::fetch_locked(&root, super::FetchingCommand::DevBuild)?;
             return emit_ir_text(&root, file.as_ref()).map(BuildSuccess::Ir);
         }
         cli_args::BuildMode::Emit {
@@ -1281,6 +1282,7 @@ pub fn run_build_body(rest: &[String]) -> Result<BuildSuccess, CliError> {
     // delivery refusals admit on the unfixed read, so a refused project is left
     // untouched; the rewritten project is then read and judged once more, and
     // that read is the one built.
+    super::fetch_locked(&root, super::FetchingCommand::DevBuild)?;
     let unfixed = HeldBuild::read(root)?;
     let admitted = admit_dev_build(
         &unfixed,
@@ -1981,6 +1983,7 @@ pub fn run_release_body(rest: &[String]) -> Result<(), CliError> {
     // OS-permission derivation and stop, before any compile.
     if let Some(platform) = args.emit_permissions.as_deref() {
         let root = build_root(args.entry.as_deref(), Verb::RELEASE_BUILD)?;
+        super::fetch_locked(&root, super::FetchingCommand::ReleaseBuild)?;
         return emit_permissions(platform, &root, Verb::RELEASE_BUILD.name());
     }
 
@@ -2005,6 +2008,15 @@ impl ReleasePurpose {
         match self {
             Self::Build => Verb::RELEASE_BUILD,
             Self::Run => Verb::RELEASE_RUN,
+        }
+    }
+
+    /// The fetching command this purpose runs as.
+    #[must_use]
+    pub const fn fetching(self) -> super::FetchingCommand {
+        match self {
+            Self::Build => super::FetchingCommand::ReleaseBuild,
+            Self::Run => super::FetchingCommand::ReleaseRun,
         }
     }
 }
@@ -2044,7 +2056,9 @@ pub fn release_pipeline(
 ) -> Result<ReleaseOutput, CliError> {
     let verb = purpose.verb();
     let entry = args.entry.clone().unwrap_or_else(|| ".".to_owned());
-    let held = HeldBuild::read(build_root(args.entry.as_deref(), verb)?)?;
+    let root = build_root(args.entry.as_deref(), verb)?;
+    super::fetch_locked(&root, purpose.fetching())?;
+    let held = HeldBuild::read(root)?;
     let manifest = held.root().manifest();
 
     // The trust-boundary consent gates, applied BEFORE any emit, cargo build,
@@ -3713,6 +3727,7 @@ pub fn run_run_with_args(args: cli_args::RunArgs) -> Result<(), CliError> {
 
     // --- Step 1: ipe compile → emit the Rust project ---
     let root = build_root(args.entry.as_deref(), Verb::DEV_RUN)?;
+    super::fetch_locked(&root, super::FetchingCommand::DevRun)?;
 
     let wants_static = cli_layer.static_build == Some(true);
 

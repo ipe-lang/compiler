@@ -23,6 +23,7 @@ use ipe_path_core::Regime;
 
 use crate::CliError;
 use crate::cargo_step::BuildPosture;
+use crate::file_lock::{LockOpen, lock_until, open_lock_file};
 use crate::style::TerminalSafe;
 
 /// The operating system of a host triple, as the linker family reads it.
@@ -1095,7 +1096,8 @@ impl TargetLock {
                 Err(e) => return Err(crate::CliError::io(crate::PathRole::BuildOutput, &path, e)),
             };
             between();
-            lock_until(&file, &path, deadline).map_err(|e| e.unwrap_or_else(busy))?;
+            lock_until(&file, &path, crate::PathRole::BuildOutput, deadline)
+                .map_err(|e| e.unwrap_or_else(busy))?;
             let held = ipe_fs_open::FileId::of_file(&file).map_err(|refusal| {
                 crate::CliError::io(crate::PathRole::BuildOutput, &path, refusal.into_io())
             })?;
@@ -1125,106 +1127,6 @@ impl TargetLock {
 /// [`TEST_LOCK_FILE`] as an entry name.
 fn lock_entry_name() -> Option<ipe_fs_open::EntryName> {
     ipe_fs_open::EntryName::new(std::ffi::OsStr::new(TEST_LOCK_FILE))
-}
-
-/// Poll `file`'s exclusive lock until it is held or `deadline` passes.
-///
-/// `Err(None)` is the deadline passing; `Err(Some(_))` a lock failure.
-fn lock_until(
-    file: &std::fs::File,
-    path: &Path,
-    deadline: std::time::Instant,
-) -> Result<(), Option<CliError>> {
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(()),
-            Err(std::fs::TryLockError::WouldBlock) => {
-                if std::time::Instant::now() >= deadline {
-                    return Err(None);
-                }
-                std::thread::sleep(crate::cargo_step::BUILD_POLL);
-            }
-            Err(std::fs::TryLockError::Error(e)) => {
-                return Err(Some(crate::CliError::io(
-                    crate::PathRole::BuildOutput,
-                    path,
-                    e,
-                )));
-            }
-        }
-    }
-}
-
-/// Whether an open of a lock file may create it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LockOpen {
-    /// Open the file, creating it owner-only when absent.
-    OpenOrCreate,
-    /// Open the file only when it exists.
-    Existing,
-    /// Create the file owner-only, refusing one that exists.
-    CreateNew,
-}
-
-/// Open the lock file at `path` as `how` says, never through a link, and prove
-/// on the opened handle that it is a regular file of the effective user that
-/// no other entry names.
-///
-/// # Errors
-/// The open's I/O error (`NotFound` when `path`'s directory or, for
-/// [`LockOpen::Existing`], the file is absent); `InvalidInput` for a
-/// non-regular or hard-linked file; `PermissionDenied` for another user's.
-fn open_lock_file(path: &Path, how: LockOpen) -> std::io::Result<std::fs::File> {
-    let file = open_no_follow(path, how)?;
-    let kind = ipe_fs_open::kind_of_file(&file).map_err(ipe_fs_open::OpenRefusal::into_io)?;
-    let links = ipe_fs_open::link_count(&file).map_err(ipe_fs_open::OpenRefusal::into_io)?;
-    if kind != ipe_fs_open::FileKind::Regular || links != 1 {
-        return Err(std::io::ErrorKind::InvalidInput.into());
-    }
-    if !Access::of(&file.metadata()?).owned() {
-        return Err(std::io::ErrorKind::PermissionDenied.into());
-    }
-    Ok(file)
-}
-
-/// Open `path` to read and write as `how` says, creating owner-only, never
-/// following a final link.
-#[cfg(unix)]
-fn open_no_follow(path: &Path, how: LockOpen) -> std::io::Result<std::fs::File> {
-    use rustix::fs::{Mode, OFlags};
-    let create = match how {
-        LockOpen::OpenOrCreate => OFlags::CREATE,
-        LockOpen::Existing => OFlags::empty(),
-        LockOpen::CreateNew => OFlags::CREATE | OFlags::EXCL,
-    };
-    let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | create;
-    let fd = rustix::fs::open(path, flags, Mode::RUSR | Mode::WUSR)?;
-    Ok(std::fs::File::from(fd))
-}
-
-/// `FILE_FLAG_OPEN_REPARSE_POINT`: open a reparse point as itself, never its target.
-#[cfg(windows)]
-const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-
-/// Open `path` to read and write as `how` says, never following a final reparse point.
-#[cfg(windows)]
-fn open_no_follow(path: &Path, how: LockOpen) -> std::io::Result<std::fs::File> {
-    use std::os::windows::fs::OpenOptionsExt as _;
-    let mut options = std::fs::OpenOptions::new();
-    options
-        .read(true)
-        .write(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    match how {
-        LockOpen::OpenOrCreate => {
-            options.create(true).truncate(false);
-        }
-        LockOpen::Existing => {}
-        LockOpen::CreateNew => {
-            options.create_new(true);
-        }
-    }
-    options.open(path)
 }
 
 /// What a prune of one sibling did.

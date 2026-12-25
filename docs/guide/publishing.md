@@ -231,11 +231,10 @@ records the dependency in **both** `package.ipe` (the `dependencies` block, so a
 fresh clone re-resolves it) and `ipe.lock` (the exact resolved revision, for a
 reproducible build).
 
-No dependency is compiled yet: once `package.ipe` declares one, `ipe
-type-check`, `ipe dev build`, `ipe test` and `ipe lint` refuse the project with
-an error that names the dependency. To use a published library today, copy its
-modules into your project's `src/` and drop the declaration with
-`ipe remove mypackage` (see [The package manifest](package.md)).
+The next `ipe type-check`, `ipe test`, `ipe dev build` or `ipe release build`
+fetches the locked tree into `.ipe/packages` if it is missing, verifies it
+against `ipe.lock`, and compiles your project against the library's exposed
+modules (see [The package manifest](package.md)).
 
 ## Troubleshooting
 

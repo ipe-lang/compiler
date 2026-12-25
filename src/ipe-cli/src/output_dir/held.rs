@@ -343,6 +343,12 @@ impl HeldDir {
         &self.path
     }
 
+    /// The handle itself, for a walk that reads every byte through it.
+    #[must_use]
+    pub const fn handle(&self) -> &ipe_fs_open::HeldDir {
+        &self.dir
+    }
+
     /// The identity of the directory this handle holds.
     ///
     /// # Errors
@@ -1454,6 +1460,31 @@ impl HeldDir {
         }
     }
 
+    /// Rename the entry `from` to the absent name `to`, never replacing an entry there.
+    ///
+    /// Returns `false`, renaming nothing, when an entry already has the name
+    /// `to` (seen before the rename, or refused by it), so a racing writer's
+    /// entry is never replaced. Where the filesystem cannot refuse an existing
+    /// `to` atomically, the absence proof stands alone, as for
+    /// [`HeldDir::promote_dir`]; a caller holding a lock over the directory
+    /// closes that window.
+    ///
+    /// # Errors
+    /// [`CliError::Io`] when an entry cannot be read or the rename fails for
+    /// any other reason.
+    pub fn move_new(&self, from: &OsStr, to: &OsStr) -> Result<bool, CliError> {
+        let target_path = self.path.join(to);
+        let (from, to) = (self.entry(from)?, self.entry(to)?);
+        if self.kind_of(&to)? != EntryKind::Absent {
+            return Ok(false);
+        }
+        match sys::rename_noreplace(&self.dir, &from, &to) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(act_err(&target_path, e)),
+        }
+    }
+
     /// Remove every entry whose name `ours` accepts, skipping any it cannot remove.
     ///
     /// The listing streams through the held handle and retains nothing. An
@@ -2146,6 +2177,7 @@ pub fn read_miss(err: &CliError) -> ReadMiss {
         | CliError::ProjectRefused(..)
         | CliError::DependencyNotCompiled { .. }
         | CliError::DependencyRefused(..)
+        | CliError::DependencyFetchRefused(..)
         | CliError::CheckFailed(..)
         | CliError::UnknownCommand { .. }
         | CliError::ScratchUnavailable { .. }
@@ -4179,6 +4211,30 @@ mod tests {
             Some(true)
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A move onto an existing entry renames nothing and keeps both; onto an absent one it moves.
+    #[test]
+    fn move_new_never_replaces_an_entry() {
+        let base = scratch("move_new");
+        std::fs::create_dir_all(base.join("staged").join("src")).expect("staged tree");
+        std::fs::create_dir_all(base.join("taken").join("kept")).expect("racing entry");
+        let held = held_at(&base);
+        let refused = held.move_new(OsStr::new("staged"), OsStr::new("taken"));
+        let staged_kept = base.join("staged").join("src").is_dir();
+        let taken_kept = base.join("taken").join("kept").is_dir();
+        let moved = held.move_new(OsStr::new("staged"), OsStr::new("fresh"));
+        let landed = base.join("fresh").join("src").is_dir();
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(
+            refused.ok(),
+            Some(false),
+            "an entry at the target is never replaced"
+        );
+        assert!(staged_kept, "the refused source stays where it was");
+        assert!(taken_kept, "the racing entry is untouched");
+        assert_eq!(moved.ok(), Some(true));
+        assert!(landed, "the move lands at the absent name");
     }
 
     /// Write `new` into the staged file without syncing it: the writer must sync it.

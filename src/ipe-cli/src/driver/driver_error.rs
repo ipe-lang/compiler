@@ -93,6 +93,8 @@ pub enum CliError {
     /// A declared `depPath` library breaks a rule a compiled library must
     /// keep, refused before any of its modules is compiled.
     DependencyRefused(Box<crate::dep_library::DepRefusal>),
+    /// A fetching command did not fetch a locked index dependency tree.
+    DependencyFetchRefused(Box<crate::materialize::FetchRefusal>),
     /// A check ran correctly and its verdict on the user's input is "failed"
     /// (e.g. `ipe fmt --check` found unformatted files). Carries the catalog
     /// message with the findings. A verdict is not command misuse, so it exits
@@ -990,6 +992,7 @@ impl CliError {
             Self::ProjectRefused(_) => "project-refused",
             Self::DependencyNotCompiled { .. } => "dependency-not-compiled",
             Self::DependencyRefused(_) => "dependency-refused",
+            Self::DependencyFetchRefused(_) => "dependency-fetch-refused",
             Self::CheckFailed(_) => "check-failed",
             Self::UnknownCommand { .. } => "unknown-command",
             Self::Io { .. } => "io",
@@ -1112,6 +1115,7 @@ impl CliError {
             | Self::ProjectRefused(_)
             | Self::DependencyNotCompiled { .. }
             | Self::DependencyRefused(_)
+            | Self::DependencyFetchRefused(_)
             | Self::CheckFailed(_)
             | Self::UnknownCommand { .. }
             | Self::Io { .. }
@@ -1288,6 +1292,7 @@ impl std::fmt::Display for CliError {
                 f.write_str(&text::msg::dependency_not_compiled(kind, &name.as_str()))
             }
             Self::DependencyRefused(refusal) => f.write_str(&refusal.message()),
+            Self::DependencyFetchRefused(refusal) => f.write_str(&refusal.message()),
             Self::UnknownCommand { attempted } => fmt_unknown_command(attempted, f),
             Self::Io { role, path, source } => fmt_io_error(*role, path, source, f),
             Self::ScratchUnavailable { source } => {

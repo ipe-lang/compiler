@@ -352,8 +352,23 @@ fn walk_within(
     keep: impl Fn(&str) -> Option<u64>,
 ) -> Result<Walked, TreeHashError> {
     let held = HeldDir::open_root(root).map_err(|refusal| tree_io(root, refusal.into_io()))?;
-    let (files, dirs) = walk_tree(&held, root, ceiling)?;
-    let (hasher, kept) = hash_walked(&held, root, &files, ceiling, keep)?;
+    walk_from(&held, root, ceiling, keep)
+}
+
+/// [`walk_within`] from the already-held root `held`, shown as `shown` in an error.
+///
+/// Nothing is opened through `shown`; every entry is reached from `held`.
+///
+/// # Errors
+/// As [`hash_tree`].
+fn walk_from(
+    held: &HeldDir,
+    shown: &Path,
+    ceiling: &TreeCeiling,
+    keep: impl Fn(&str) -> Option<u64>,
+) -> Result<Walked, TreeHashError> {
+    let (files, dirs) = walk_tree(held, shown, ceiling)?;
+    let (hasher, kept) = hash_walked(held, shown, &files, ceiling, keep)?;
     Ok(Walked {
         hasher,
         kept,
@@ -418,7 +433,24 @@ pub fn capture_tree_within(
     ceiling: &TreeCeiling,
     keep: impl Fn(&str) -> Option<u64>,
 ) -> Result<TreeCapture, TreeHashError> {
-    let Walked { hasher, kept, dirs } = walk_within(root, ceiling, keep)?;
+    let held = HeldDir::open_root(root).map_err(|refusal| tree_io(root, refusal.into_io()))?;
+    capture_tree_from(&held, root, ceiling, keep)
+}
+
+/// [`capture_tree_within`] from the already-held root `held`, shown as `shown` in an error.
+///
+/// The walk starts at the handle, never at a path: a caller that reached the
+/// tree one held component at a time captures exactly the directory it holds.
+///
+/// # Errors
+/// As [`hash_tree`].
+pub fn capture_tree_from(
+    held: &HeldDir,
+    shown: &Path,
+    ceiling: &TreeCeiling,
+    keep: impl Fn(&str) -> Option<u64>,
+) -> Result<TreeCapture, TreeHashError> {
+    let Walked { hasher, kept, dirs } = walk_from(held, shown, ceiling, keep)?;
     Ok(TreeCapture {
         digest: TreeDigest(hasher),
         kept,
@@ -3618,6 +3650,26 @@ mod tests {
             kept.get("sub/Helper.ipe"),
             Some(&KeptFile::Bytes(b"module Helper\n".to_vec()))
         );
+    }
+
+    /// A capture from a held root equals the capture through the path, and keeps the pinned digest.
+    #[test]
+    fn capture_tree_from_a_held_root_equals_capture_tree_within() {
+        let base = two_file_tree("capture-from");
+        let held = HeldDir::open_root(base.as_path()).expect("open the fixture root");
+        let from = capture_tree_from(&held, &base, PACKAGE_SOURCE.tree(), |_| Some(1024));
+        let within = capture_tree_within(&base, PACKAGE_SOURCE.tree(), |_| Some(1024));
+        drop(held);
+        let _ = std::fs::remove_dir_all(&base);
+        let (from_digest, from_kept) = from.expect("capture from ok").into_parts();
+        let (within_digest, within_kept) = within.expect("capture within ok").into_parts();
+        assert_eq!(from_digest.to_hex(), within_digest.to_hex());
+        assert_eq!(
+            from_digest.to_hex(),
+            "167b37abffdcb99712c3a6b27bc51955e3aed6248c244f2059772190bb62d466",
+            "the held-root walk must not move the golden digest stream"
+        );
+        assert_eq!(from_kept, within_kept);
     }
 
     /// A file past its keep cap is hashed but never held: it is reported oversize, with the same digest.

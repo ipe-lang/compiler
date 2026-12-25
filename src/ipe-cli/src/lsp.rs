@@ -76,7 +76,8 @@ fn load_error(err: &CliError) -> LoadError {
         | CliError::FileOutsideRoot { .. }
         | CliError::DirectoryExpected { .. }
         | CliError::DependencyNotCompiled { .. }
-        | CliError::DependencyRefused(_) => LoadError::RootRefused(detail),
+        | CliError::DependencyRefused(_)
+        | CliError::DependencyFetchRefused(_) => LoadError::RootRefused(detail),
         CliError::FileTooLarge { .. }
         | CliError::FmtOutputTooLarge { .. }
         | CliError::DiscoveryLimitReached { .. }

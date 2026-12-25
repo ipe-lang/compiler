@@ -1705,6 +1705,11 @@ pub fn run_type_check_body(rest: &[String]) -> Result<(), CliError> {
 /// [`lowering_check_target`].
 pub fn run_type_check_in(cwd: &Path, rest: &[String]) -> Result<(), CliError> {
     let args = cli_args::parse_type_check(rest)?;
+    super::fetch_locked_at(
+        cwd,
+        args.entry.as_deref(),
+        super::FetchingCommand::TypeCheck,
+    )?;
     // Propagate any diagnostic raw; `run_type_check` routes it through the
     // resolved output format (the single machine-error boundary).
     typecheck_in(cwd, args.entry.as_deref())?;
@@ -2244,6 +2249,7 @@ pub fn verify_test(path: Option<&str>) -> Result<(), CliError> {
 /// Otherwise any build or toolchain error from compiling the runner.
 pub fn run_test(rest: &[String]) -> Result<(), CliError> {
     let (path, format) = cli_args::single_positional_with_format(rest, "test")?;
+    super::fetch_locked_at(&working_dir()?, path, super::FetchingCommand::Test)?;
 
     if format == cli_args::OutputFormat::Json {
         return run_test_json(path);

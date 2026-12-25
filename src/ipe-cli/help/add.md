@@ -1,4 +1,4 @@
-Add an Ipê package dependency to package.ipe and pin it in ipe.lock; a build refuses a package that declares one until dependencies are compiled.
+Add an Ipê package dependency to package.ipe and pin it in ipe.lock; a building command fetches the pinned tree into .ipe/packages.
 
 ```
 ipe add <package>

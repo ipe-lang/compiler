@@ -1857,13 +1857,35 @@ impl PackageSnapshot {
         root: &Path,
         ceiling: &crate::remote_ingest::TreeCeiling,
     ) -> Result<Self, CliError> {
+        let held = ipe_fs_open::HeldDir::open_root(root).map_err(|refusal| CliError::Io {
+            path: root.to_path_buf(),
+            source: refusal.into_io(),
+        })?;
+        Self::capture_from(&held, root, ceiling)
+    }
+
+    /// [`PackageSnapshot::capture_within`] from the already-held package root
+    /// `held`, shown as `root` in an error.
+    ///
+    /// The walk reaches every kept byte from the handle, so a caller that opened
+    /// the package one component at a time captures exactly the directory it
+    /// holds. The source-root check and the manifest's own path judgements still
+    /// read `root` as a location.
+    ///
+    /// # Errors
+    /// As [`PackageSnapshot::capture`].
+    pub fn capture_from(
+        held: &ipe_fs_open::HeldDir,
+        root: &Path,
+        ceiling: &crate::remote_ingest::TreeCeiling,
+    ) -> Result<Self, CliError> {
         use crate::io_bounded::{MANIFEST_READ_CAP, SMALL_FILE_READ_CAP};
         use crate::lockfile::LOCKFILE_NAME;
         use crate::package_manifest::PACKAGE_IPE;
 
         let manifest_path = root.join(PACKAGE_IPE);
         let lock_path = root.join(LOCKFILE_NAME);
-        let mut capture = crate::cache::capture_tree_within(root, ceiling, snapshot_keep_cap)?;
+        let mut capture = crate::cache::capture_tree_from(held, root, ceiling, snapshot_keep_cap)?;
         // The walk lists files, so a directory in a file's place would read as absent.
         for name in [PACKAGE_IPE, LOCKFILE_NAME] {
             if capture.has_dir(name) {
