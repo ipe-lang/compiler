@@ -48,13 +48,8 @@ Ipe.Console.metricsToken
 Ipe.Crypto.Digest
 Ipe.Crypto.Key
 Ipe.Crypto.Mac
-Ipe.Crypto.constantTimeEqual
 Ipe.Crypto.hmacSha256WithKey
 Ipe.Crypto.hmacSha512WithKey
-Ipe.Crypto.randomBytes
-Ipe.Crypto.randomToken
-Ipe.Crypto.rsaSha256Sign
-Ipe.Crypto.rsaSha256Verify
 Ipe.Css.Align
 Ipe.Css.BorderStyle
 Ipe.Css.BoxSizing

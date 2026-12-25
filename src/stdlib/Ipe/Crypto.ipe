@@ -122,15 +122,25 @@ verifyHmacSha256 = Kernel.kernel "Crypto_verifyHmacSha256"
 
 -- ── RSA / asymmetric ─────────────────────────────────────────────────────────
 
+-- | `rsaSha256Sign privateKey message` — sign a message with RSA (PKCS#1 v1.5,
+-- SHA-256). The key is a PEM private key, `BEGIN PRIVATE KEY` or
+-- `BEGIN RSA PRIVATE KEY`; the signature is standard base64 with padding. A key
+-- that cannot be read is an `Err`.
 rsaSha256Sign : String -> String -> Result Error String
 rsaSha256Sign = Kernel.kernel "Crypto_rsaSha256Sign"
 
+-- | `rsaSha256Verify publicKey message signature` — `True` exactly when the
+-- base64 signature was made for this message by the matching private key. The
+-- key is a PEM public key, `BEGIN PUBLIC KEY` or `BEGIN RSA PUBLIC KEY`. A bad
+-- key or signature gives `False`.
 rsaSha256Verify : String -> String -> String -> Bool
 rsaSha256Verify = Kernel.kernel "Crypto_rsaSha256Verify"
 
 
 -- ── Constant-time comparison ──────────────────────────────────────────────────
 
+-- | Compare two strings without leaking, through timing, where they differ. Use
+-- it instead of `==` to compare secrets such as API tokens.
 constantTimeEqual : String -> String -> Bool
 constantTimeEqual = Kernel.kernel "Crypto_constantTimeEqual"
 
@@ -179,9 +189,15 @@ chachaKeyFromPassword = Kernel.kernel "Crypto_chachaKeyFromPassword"
 
 -- ── Random ───────────────────────────────────────────────────────────────────
 
+-- | `randomBytes n` draws `n` bytes from the system's secure random source and
+-- gives them as `2 * n` lowercase hex characters. `n` must be between 1 and
+-- 1024.
 randomBytes : Int -> Task Error String
 randomBytes = Kernel.kernel "Crypto_randomBytes"
 
+-- | `randomToken n` draws `n` secure random bytes and gives them as URL-safe
+-- base64 without padding, for session ids and reset links. `n` must be between
+-- 1 and 1024.
 randomToken : Int -> Task Error String
 randomToken = Kernel.kernel "Crypto_randomToken"
 
