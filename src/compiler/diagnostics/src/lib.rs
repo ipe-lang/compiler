@@ -30,7 +30,7 @@ pub use diagnostic::{
     ImportedAs, InterceptContext, InterpolationDefect, LetDefect, LookedIn, LowerError, MODULE_EXT,
     MainRetName, ModelLeaf, ModuleFile, ModulePlacementReason, ModulePlacementRejection,
     ModuleSpace, MountPrefixFault, NUMBER_TYPES, NameError, NonWebShape, OpenerText, Owed,
-    ParseError, QuotedByte, ROUTABLE_METHOD_NAMES, Refutation, RoutePatternDefect,
+    PackageSide, ParseError, QuotedByte, ROUTABLE_METHOD_NAMES, Refutation, RoutePatternDefect,
     RustNameFoldKind, SQL_PARAM_TYPES, SandboxError, SealRejection, SortedNames, SpanRole,
     StdlibHome, StdlibReach, StepBudget, StoreEqAccessorDefect, StoreSelectProjectionDefect,
     Suggestion, TokenKind, TripleStringDefect, TyDoc, TypeClass, TypeDeclDefect, TypeError,

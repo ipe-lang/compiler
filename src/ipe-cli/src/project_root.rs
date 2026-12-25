@@ -37,7 +37,7 @@ mod tree;
 pub use tree::{DEFAULT_NAME, ScratchRoot, SourceTree, TreeRefusal};
 
 /// The directory holding a project's modules.
-const SRC_DIR: &str = "src";
+pub(crate) const SRC_DIR: &str = "src";
 /// The directory holding a project's test modules.
 const TESTS_DIR: &str = "tests";
 /// The module a project with no declared program builds.
@@ -478,6 +478,12 @@ impl ProjectRoot {
         }
     }
 
+    /// The held project directory, proven to be the one the manifest was read through.
+    #[must_use]
+    pub(crate) const fn held_dir(&self) -> &HeldDir {
+        &self.dir
+    }
+
     /// The held `src/` directory.
     #[must_use]
     pub(crate) const fn src(&self) -> &HeldDir {
@@ -731,7 +737,7 @@ fn module_of(rel: &Path) -> Option<ModulePath> {
 }
 
 /// Walk `module`'s file under `dir`, never following a link.
-fn locate(dir: &HeldDir, module: &[String]) -> Result<Located, CliError> {
+pub(crate) fn locate(dir: &HeldDir, module: &[String]) -> Result<Located, CliError> {
     let Some((leaf, parents)) = module.split_last() else {
         return Ok(Located::Missing);
     };

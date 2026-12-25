@@ -75,7 +75,8 @@ fn load_error(err: &CliError) -> LoadError {
         | CliError::ExposedModuleMissing { .. }
         | CliError::FileOutsideRoot { .. }
         | CliError::DirectoryExpected { .. }
-        | CliError::DependencyNotCompiled { .. } => LoadError::RootRefused(detail),
+        | CliError::DependencyNotCompiled { .. }
+        | CliError::DependencyRefused(_) => LoadError::RootRefused(detail),
         CliError::FileTooLarge { .. }
         | CliError::FmtOutputTooLarge { .. }
         | CliError::DiscoveryLimitReached { .. }
@@ -626,7 +627,7 @@ fn loaded_files(
         .map(|(module, held)| {
             let held_path = || held.path().to_path_buf();
             let (origin, path) = match held.origin() {
-                SourceOrigin::Own(SourceDir::Src | SourceDir::Tests) => {
+                SourceOrigin::Own(SourceDir::Src | SourceDir::Tests) | SourceOrigin::Dependency => {
                     (ipe_canon::ModuleOrigin::User, held_path())
                 }
                 SourceOrigin::Stdlib => (
