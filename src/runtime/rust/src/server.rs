@@ -1065,6 +1065,14 @@ fn parse_response_header(
     Ok((name, value))
 }
 
+/// `value` as a `content-type` header value, or `None` for one no header
+/// carries: non-ASCII, or a CR, LF or other control byte than a tab.
+pub(crate) fn parse_content_type(value: &str) -> Option<axum::http::HeaderValue> {
+    parse_response_header("content-type", value)
+        .ok()
+        .map(|(_, value)| value)
+}
+
 /// `Server.withHeader : String -> String -> Response -> Result Error Response`.
 ///
 /// The header enters the response only when its name is a `token` other than
@@ -1197,6 +1205,18 @@ mod response_head {
             self.headers
                 .get(header::CONTENT_TYPE)
                 .is_some_and(|v| v.as_bytes().starts_with(b"text/html"))
+        }
+
+        /// This head with `content_type` as its only content type.
+        ///
+        /// # Errors
+        ///
+        /// [`HeadRefusal::Oversize`] when the header map holds no more names.
+        pub fn with_content_type(mut self, content_type: HeaderValue) -> Result<Self, HeadRefusal> {
+            self.headers
+                .try_insert(header::CONTENT_TYPE, content_type)
+                .map_err(|_| HeadRefusal::Oversize)?;
+            Ok(self)
         }
 
         /// The response with this head over `body`.
@@ -3003,8 +3023,8 @@ async fn websocket_upgrader(
 
 /// The response `r` sends, claiming its stream from `streams`, the table of
 /// the request `r` answers.
-fn to_axum_response(r: ServerResponse, streams: RequestStreams) -> axum::response::Response {
-    to_axum_response_with(r, streams, response_security_headers())
+async fn to_axum_response(r: ServerResponse, streams: RequestStreams) -> axum::response::Response {
+    to_axum_response_with(r, streams, response_security_headers()).await
 }
 
 /// The security headers of a handler response or a static file: the
@@ -3015,7 +3035,7 @@ pub(crate) fn response_security_headers()
 }
 
 /// [`to_axum_response`] over the outcome of reading the security headers.
-fn to_axum_response_with(
+async fn to_axum_response_with(
     r: ServerResponse,
     streams: RequestStreams,
     security: Result<Vec<(&'static str, String)>, crate::telemetry::FrameAncestorsRefusal>,
@@ -3042,7 +3062,7 @@ fn to_axum_response_with(
         return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     if let Some(pending) = pending {
-        return pending.serve(head);
+        return pending.serve(head).await;
     }
     // Dev-only "🔍 Console" banner injection for every text/html buffered body.
     // Prefix test matches `strings.HasPrefix(ct, "text/html")` exactly:
@@ -3146,7 +3166,7 @@ fn handler_endpoint(
                             return ws_resp;
                         }
                         match result {
-                            Ok(resp) => to_axum_response(resp, streams),
+                            Ok(resp) => to_axum_response(resp, streams).await,
                             Err(fault) => {
                                 handler_fault_response(&fault, &request_method, request_route)
                             }
@@ -9326,7 +9346,7 @@ mod tests {
         crate::system::locked_remove_var("IPE_ENV");
         crate::telemetry::record_bind(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
         let ipe = server_html("<html><body><h1>hi</h1></body></html>".to_string());
-        let out = axum_body_string(to_axum_response(ipe, RequestStreams::new())).await;
+        let out = axum_body_string(to_axum_response(ipe, RequestStreams::new()).await).await;
         assert!(
             out.contains(r#"<a id="__ipe-dev-console""#),
             "banner must be injected: {out}"
@@ -9349,10 +9369,9 @@ mod tests {
         crate::system::locked_set_var("ENV", "dev");
         crate::telemetry::record_bind(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
         let html = "<html><body><h1>hi</h1></body></html>";
-        let out = axum_body_string(to_axum_response(
-            server_html(html.to_string()),
-            RequestStreams::new(),
-        ))
+        let out = axum_body_string(
+            to_axum_response(server_html(html.to_string()), RequestStreams::new()).await,
+        )
         .await;
         crate::system::locked_remove_var("ENV");
         assert_eq!(out, html, "release HTML must be verbatim");
@@ -9362,11 +9381,12 @@ mod tests {
     async fn to_axum_response_leaves_non_html_untouched() {
         // JSON / plain-text responses never get the banner (only text/html).
         let ipe = server_json(r#"{"ok":true}"#.to_string());
-        let out = axum_body_string(to_axum_response(ipe, RequestStreams::new())).await;
+        let out = axum_body_string(to_axum_response(ipe, RequestStreams::new()).await).await;
         assert_eq!(out, r#"{"ok":true}"#, "non-html body must be verbatim");
 
         let ipe_text = server_text("plain body</body>".to_string());
-        let out_text = axum_body_string(to_axum_response(ipe_text, RequestStreams::new())).await;
+        let out_text =
+            axum_body_string(to_axum_response(ipe_text, RequestStreams::new()).await).await;
         assert_eq!(
             out_text, "plain body</body>",
             "text/plain body must be verbatim even with a </body> substring"
@@ -9928,7 +9948,7 @@ mod tests {
         let mut r = server_text("ok".to_string());
         r = server_with_cookie(cookie("a", "1"), r);
         r = server_with_cookie(cookie("b", "2"), r);
-        let resp = to_axum_response(r, RequestStreams::new());
+        let resp = to_axum_response(r, RequestStreams::new()).await;
         let cookies: Vec<_> = resp
             .headers()
             .get_all(axum::http::header::SET_COOKIE)
@@ -9954,8 +9974,9 @@ mod tests {
     }
 
     /// The `Set-Cookie` lines of `r` once it is an HTTP response.
-    fn set_cookie_lines(r: ServerResponse) -> Vec<String> {
+    async fn set_cookie_lines(r: ServerResponse) -> Vec<String> {
         to_axum_response(r, RequestStreams::new())
+            .await
             .headers()
             .get_all(axum::http::header::SET_COOKIE)
             .iter()
@@ -10083,7 +10104,7 @@ mod tests {
             cookie("sid", "é; a, b \"c\""),
             server_text("ok".to_string()),
         );
-        let resp = to_axum_response(r, RequestStreams::new());
+        let resp = to_axum_response(r, RequestStreams::new()).await;
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
         let cookies: Vec<_> = resp
             .headers()
@@ -10186,7 +10207,8 @@ mod tests {
             let lines = set_cookie_lines(server_with_cookie(
                 cookie(raw, "v"),
                 server_text("ok".to_owned()),
-            ));
+            ))
+            .await;
             assert_eq!(lines.len(), 1, "name {raw:?}: {lines:?}");
             for line in &lines {
                 assert!(!line.starts_with('='), "name {raw:?}: {line}");
@@ -10215,7 +10237,8 @@ mod tests {
                 let lines = set_cookie_lines(server_with_cookie(
                     cookie(name, value),
                     server_text("ok".to_owned()),
-                ));
+                ))
+                .await;
                 assert_eq!(lines.len(), 1, "name {name:?}: {lines:?}");
                 let Some((pair, _)) = lines.first().and_then(|l| l.split_once(';')) else {
                     panic!("name {name:?} value {value:?}: no `name=value;` pair in {lines:?}");
@@ -10306,13 +10329,14 @@ mod tests {
 
     /// A refused `IPE_WEB_FRAME_ANCESTORS` answers 500: no response ships with
     /// a header set missing its framing policy.
-    #[test]
-    fn response_refuses_a_refused_framing_policy() {
+    #[tokio::test]
+    async fn response_refuses_a_refused_framing_policy() {
         let refused = to_axum_response_with(
             server_text("ok".to_owned()),
             RequestStreams::new(),
             Err(crate::telemetry::FrameAncestorsRefusal::Blank),
-        );
+        )
+        .await;
         assert_eq!(
             refused.status(),
             axum::http::StatusCode::INTERNAL_SERVER_ERROR
@@ -10322,7 +10346,8 @@ mod tests {
             server_text("ok".to_owned()),
             RequestStreams::new(),
             Ok(vec![("x-frame-options", "SAMEORIGIN".to_owned())]),
-        );
+        )
+        .await;
         assert_eq!(framed.status(), axum::http::StatusCode::OK);
         assert_eq!(
             framed
@@ -10345,9 +10370,10 @@ mod tests {
 
     /// An HTML handler response that sets no policy gets the `Response`
     /// profile through the production header path.
-    #[test]
-    fn server_default_csp_present() {
-        let resp = to_axum_response(server_html("<p>hi</p>".to_owned()), RequestStreams::new());
+    #[tokio::test]
+    async fn server_default_csp_present() {
+        let resp =
+            to_axum_response(server_html("<p>hi</p>".to_owned()), RequestStreams::new()).await;
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
         let want = response_policy();
         assert_eq!(
@@ -10366,13 +10392,13 @@ mod tests {
 
     /// A handler-set `content-security-policy` is kept verbatim, and no second
     /// policy header is added beside it.
-    #[test]
-    fn server_handler_csp_wins() {
+    #[tokio::test]
+    async fn server_handler_csp_wins() {
         let own = "default-src 'self'; script-src 'self' https://cdn.example";
         let mut r = server_html("<p>hi</p>".to_owned());
         r.headers
             .insert("Content-Security-Policy".to_owned(), own.to_owned());
-        let resp = to_axum_response(r, RequestStreams::new());
+        let resp = to_axum_response(r, RequestStreams::new()).await;
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
         assert_eq!(
             resp.headers()
@@ -10423,8 +10449,8 @@ mod tests {
 
     /// Each refused framing class answers 500 on a handler response, and a
     /// refused set never reaches a static or console response either.
-    #[test]
-    fn frame_ancestors_refusal_answers_500() {
+    #[tokio::test]
+    async fn frame_ancestors_refusal_answers_500() {
         for raw in ["'self'; script-src *", "a, b", "a\rb", "a\u{1}b", " \t "] {
             let parsed = crate::telemetry::FrameAncestors::parse(raw);
             assert!(parsed.is_err(), "{raw:?}");
@@ -10433,7 +10459,8 @@ mod tests {
                     server_html("<p>hi</p>".to_owned()),
                     RequestStreams::new(),
                     Err(refusal),
-                );
+                )
+                .await;
                 assert_eq!(
                     resp.status(),
                     axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -10560,7 +10587,7 @@ mod tests {
         ) else {
             panic!("`X-Frame-Options: DENY` must be accepted by `withHeader`");
         };
-        let resp = to_axum_response(r, RequestStreams::new());
+        let resp = to_axum_response(r, RequestStreams::new()).await;
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
         assert_eq!(
             resp.headers()
@@ -10584,7 +10611,7 @@ mod tests {
         ] {
             let mut r = server_text("ok".to_owned());
             r.headers.insert(name.to_owned(), value.to_owned());
-            let resp = to_axum_response(r, RequestStreams::new());
+            let resp = to_axum_response(r, RequestStreams::new()).await;
             assert_eq!(
                 resp.status(),
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -10604,7 +10631,7 @@ mod tests {
         let mut r = server_text("ok".to_owned());
         r.cookies
             .push(SetCookie::unchecked_for_test("sid=a\r\nX-Injected: 1"));
-        let resp = to_axum_response(r, RequestStreams::new());
+        let resp = to_axum_response(r, RequestStreams::new()).await;
         assert_eq!(resp.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
         assert!(resp.headers().get(axum::http::header::SET_COOKIE).is_none());
         assert!(resp.headers().get("x-injected").is_none());
@@ -10684,7 +10711,7 @@ mod tests {
         let (mut r, streams) = streamed("text/event-stream").await;
         r.headers
             .insert("Cache-Control".to_owned(), "no-store".to_owned());
-        let resp = to_axum_response_with(r, streams, framed_security());
+        let resp = to_axum_response_with(r, streams, framed_security()).await;
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
         assert_eq!(single_header(&resp, "x-frame-options"), Some("SAMEORIGIN"));
         assert_eq!(
@@ -10705,7 +10732,7 @@ mod tests {
         let (mut r, streams) = streamed("text/event-stream").await;
         r = server_with_cookie(cookie("a", "1"), r);
         r = server_with_cookie(cookie("b", "2"), r);
-        let resp = to_axum_response_with(r, streams, framed_security());
+        let resp = to_axum_response_with(r, streams, framed_security()).await;
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
         let lines: Vec<_> = resp
             .headers()
@@ -10726,7 +10753,8 @@ mod tests {
             r,
             streams,
             Err(crate::telemetry::FrameAncestorsRefusal::Blank),
-        );
+        )
+        .await;
         assert_eq!(resp.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
         assert!(resp.headers().get("x-frame-options").is_none());
         assert!(resp.headers().get("x-accel-buffering").is_none());
@@ -10758,7 +10786,7 @@ mod tests {
             }
             let (mut r, streams) = streamed("text/event-stream").await;
             r.headers.insert(name.to_owned(), value.to_owned());
-            let resp = to_axum_response_with(r, streams, framed_security());
+            let resp = to_axum_response_with(r, streams, framed_security()).await;
             assert_eq!(
                 resp.status(),
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -10799,7 +10827,8 @@ mod tests {
                     "{first:?}/{second:?} under {delivery:?}"
                 );
             }
-            let resp = to_axum_response_with(buffered, RequestStreams::new(), framed_security());
+            let resp =
+                to_axum_response_with(buffered, RequestStreams::new(), framed_security()).await;
             assert_eq!(
                 resp.status(),
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -10808,7 +10837,7 @@ mod tests {
             let (mut r, streams) = streamed("text/event-stream").await;
             r.headers.insert(first.to_owned(), first_value.to_owned());
             r.headers.insert(second.to_owned(), second_value.to_owned());
-            let resp = to_axum_response_with(r, streams, framed_security());
+            let resp = to_axum_response_with(r, streams, framed_security()).await;
             assert_eq!(
                 resp.status(),
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -10820,8 +10849,8 @@ mod tests {
 
     /// `Server.withHeader` replaces a header of the same name in any case, so
     /// a response it builds holds one value per header name.
-    #[test]
-    fn with_header_replaces_a_header_of_the_same_name_in_any_case() {
+    #[tokio::test]
+    async fn with_header_replaces_a_header_of_the_same_name_in_any_case() {
         let set = |k: &str, v: &str, r: ServerResponse| {
             let built = match server_with_header(k.to_owned(), v.to_owned(), r) {
                 IpeResult::Ok(r) => Some(r),
@@ -10833,7 +10862,7 @@ mod tests {
         let r = set("X-Custom", "1", r);
         let r = set("x-custom", "2", r);
         assert_eq!(r.headers.len(), 2, "{:?}", r.headers);
-        let resp = to_axum_response_with(r, RequestStreams::new(), framed_security());
+        let resp = to_axum_response_with(r, RequestStreams::new(), framed_security()).await;
         assert_eq!(resp.status(), axum::http::StatusCode::FOUND);
         assert_eq!(single_header(&resp, "location"), Some("/b"));
         assert_eq!(single_header(&resp, "x-custom"), Some("2"));
@@ -10882,7 +10911,7 @@ mod tests {
         let IpeResult::Ok(r) = h(mk_req(method, HashMap::new(), req_headers)).await else {
             panic!("the CORS middleware must pass the handler's response through");
         };
-        to_axum_response_with(r, RequestStreams::new(), framed_security())
+        to_axum_response_with(r, RequestStreams::new(), framed_security()).await
     }
 
     /// A request spelling `Origin` twice gets no grant, even when both copies
@@ -10906,7 +10935,7 @@ mod tests {
                 let IpeResult::Ok(r) = h(mk_req("GET", HashMap::new(), headers)).await else {
                     return None;
                 };
-                let resp = to_axum_response_with(r, RequestStreams::new(), framed_security());
+                let resp = to_axum_response_with(r, RequestStreams::new(), framed_security()).await;
                 single_header(&resp, "access-control-allow-origin").map(str::to_owned)
             }
         };
@@ -11200,16 +11229,74 @@ mod tests {
                 "{delivery:?}"
             );
         }
-        let resp = to_axum_response_with(buffered, RequestStreams::new(), framed_security());
+        let resp = to_axum_response_with(buffered, RequestStreams::new(), framed_security()).await;
         assert_eq!(resp.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
         let (r, streams) = streamed("text/\u{e9}").await;
-        let resp = to_axum_response_with(r, streams, framed_security());
+        let resp = to_axum_response_with(r, streams, framed_security()).await;
         assert_eq!(resp.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
         assert!(
             resp.headers()
                 .get(axum::http::header::CONTENT_TYPE)
                 .is_none()
         );
+    }
+
+    /// `withContentType` before the first emit sets the streamed response's
+    /// content type, over the one `stream` was given.
+    #[tokio::test]
+    async fn with_content_type_sets_the_streamed_content_type() {
+        let task = server_stream_stream::<IpeError, _>("text/plain".to_owned(), |writer| {
+            Box::pin(async move {
+                let _ = crate::server_stream::server_stream_with_content_type::<IpeError>(
+                    "text/event-stream".to_owned(),
+                    writer,
+                )
+                .await;
+                crate::server_stream::server_stream_emit::<IpeError>("x".to_owned(), writer).await
+            }) as IpeTask<IpeError, ()>
+        });
+        let (result, streams) = crate::server_stream::in_stream_scope(task).await;
+        let IpeResult::Ok(r) = result else {
+            panic!("`stream` must build a response");
+        };
+        let resp = to_axum_response_with(r, streams, framed_security()).await;
+        assert_eq!(
+            single_header(&resp, "content-type"),
+            Some("text/event-stream")
+        );
+        assert_eq!(axum_body_string(resp).await, "x");
+    }
+
+    /// A handler that waits releases its head: the response is sent while it
+    /// is still parked, and `withContentType` after that fails and changes
+    /// nothing.
+    #[tokio::test]
+    async fn with_content_type_after_the_handler_waits_is_refused() {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (outcome_tx, mut outcome) = tokio::sync::mpsc::unbounded_channel::<bool>();
+        let release_in = Arc::clone(&release);
+        let task = server_stream_stream::<IpeError, _>("text/plain".to_owned(), move |writer| {
+            let release = Arc::clone(&release_in);
+            let outcome_tx = outcome_tx.clone();
+            Box::pin(async move {
+                release.notified().await;
+                let late = crate::server_stream::server_stream_with_content_type::<IpeError>(
+                    "text/html".to_owned(),
+                    writer,
+                )
+                .await;
+                let _ = outcome_tx.send(matches!(late, IpeResult::Err(_)));
+                IpeResult::Ok(())
+            }) as IpeTask<IpeError, ()>
+        });
+        let (result, streams) = crate::server_stream::in_stream_scope(task).await;
+        let IpeResult::Ok(r) = result else {
+            panic!("`stream` must build a response");
+        };
+        let resp = to_axum_response_with(r, streams, framed_security()).await;
+        assert_eq!(single_header(&resp, "content-type"), Some("text/plain"));
+        release.notify_one();
+        assert_eq!(outcome.recv().await, Some(true));
     }
 
     /// A refused head never runs the stream handler; an assembled head does.
@@ -11236,7 +11323,8 @@ mod tests {
             r,
             streams,
             Err(crate::telemetry::FrameAncestorsRefusal::Blank),
-        );
+        )
+        .await;
         assert_eq!(resp.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
         for _ in 0..16 {
             tokio::task::yield_now().await;
@@ -11246,7 +11334,7 @@ mod tests {
         let (result, streams) =
             crate::server_stream::in_stream_scope(stream_with_flag(served_ran.clone())).await;
         let r = built(result);
-        let resp = to_axum_response_with(r, streams, framed_security());
+        let resp = to_axum_response_with(r, streams, framed_security()).await;
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
         for _ in 0..1024 {
             if served_ran.load(std::sync::atomic::Ordering::SeqCst) {
@@ -11264,9 +11352,9 @@ mod tests {
     async fn abandoned_stream_sentinel_answers_500_without_the_sentinel() {
         let (r, streams) = streamed("text/event-stream").await;
         let again = r.clone();
-        let first = to_axum_response_with(r, streams, framed_security());
+        let first = to_axum_response_with(r, streams, framed_security()).await;
         assert_eq!(first.status(), axum::http::StatusCode::OK);
-        let second = to_axum_response_with(again, RequestStreams::new(), framed_security());
+        let second = to_axum_response_with(again, RequestStreams::new(), framed_security()).await;
         assert_eq!(
             second.status(),
             axum::http::StatusCode::INTERNAL_SERVER_ERROR
@@ -11282,7 +11370,7 @@ mod tests {
         let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (minted, streams) = flagged(&ran).await;
         let foreign =
-            to_axum_response_with(minted.clone(), RequestStreams::new(), framed_security());
+            to_axum_response_with(minted.clone(), RequestStreams::new(), framed_security()).await;
         assert_eq!(
             foreign.status(),
             axum::http::StatusCode::INTERNAL_SERVER_ERROR
@@ -11293,7 +11381,7 @@ mod tests {
             !ran_eventually(&ran).await,
             "a foreign claim runs no handler"
         );
-        let own = to_axum_response_with(minted, streams, framed_security());
+        let own = to_axum_response_with(minted, streams, framed_security()).await;
         assert_eq!(own.status(), axum::http::StatusCode::OK);
         assert!(ran_eventually(&ran).await, "the minting request runs it");
     }
@@ -11318,7 +11406,7 @@ mod tests {
             assert_eq!(ticket.len(), 32, "{:?}", r.body);
             r.body = wrap(&r.body);
             let wrapped = r.body.clone();
-            let resp = to_axum_response_with(r, streams, framed_security());
+            let resp = to_axum_response_with(r, streams, framed_security()).await;
             assert_eq!(
                 resp.status(),
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -11330,7 +11418,7 @@ mod tests {
         }
         let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (r, streams) = flagged(&ran).await;
-        let resp = to_axum_response_with(r, streams, framed_security());
+        let resp = to_axum_response_with(r, streams, framed_security()).await;
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
         assert!(ran_eventually(&ran).await);
     }
@@ -11353,7 +11441,8 @@ mod tests {
             server_text("replaced".to_owned()),
             streams,
             framed_security(),
-        );
+        )
+        .await;
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
         assert_eq!(Arc::strong_count(&held), 1, "the unclaimed handler dropped");
     }
@@ -11373,7 +11462,7 @@ mod tests {
         let Some(r) = built else {
             return;
         };
-        let resp = to_axum_response_with(r, streams, framed_security());
+        let resp = to_axum_response_with(r, streams, framed_security()).await;
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
         assert!(ran_eventually(&ran).await);
     }
@@ -11393,7 +11482,8 @@ mod tests {
             ),
             ("/\u{65e5}", "/%E6%97%A5"),
         ] {
-            let resp = to_axum_response(server_redirect(raw.to_owned()), RequestStreams::new());
+            let resp =
+                to_axum_response(server_redirect(raw.to_owned()), RequestStreams::new()).await;
             assert_eq!(resp.status(), axum::http::StatusCode::FOUND, "{raw:?}");
             assert_eq!(
                 resp.headers()
@@ -13052,7 +13142,7 @@ mod tests {
             };
             let (resp, streams) = dispatch(&h, bearer_req(&claims)).await;
             let resp = resp.expect("the stream handler answers");
-            let streamed = to_axum_response(resp, streams);
+            let streamed = to_axum_response(resp, streams).await;
             assert_eq!(streamed.status(), axum::http::StatusCode::OK);
             let mut body = streamed.into_body().into_data_stream();
             let first = tokio::time::timeout(RECHECK_COALESCE, body.next()).await;
@@ -13316,7 +13406,7 @@ mod tests {
             let IpeResult::Ok(resp) = registered else {
                 return;
             };
-            let served = to_axum_response(resp, streams);
+            let served = to_axum_response(resp, streams).await;
             assert_eq!(
                 served.status(),
                 axum::http::StatusCode::UNAUTHORIZED,
@@ -13400,6 +13490,7 @@ mod tests {
             let (resp, streams) = dispatch(&h, req_with(&[], &[])).await;
             let resp = resp.expect("the stream handler answers");
             let mut body = to_axum_response(resp, streams)
+                .await
                 .into_body()
                 .into_data_stream();
             let first = tokio::time::timeout(RECHECK_COALESCE, body.next()).await;

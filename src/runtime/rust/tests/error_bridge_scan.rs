@@ -75,7 +75,7 @@ const TRANSITIONAL_FROM_STRING: &[(&str, usize)] = &[
     ("random.rs", 1),
     ("revocation.rs", 4),
     ("server.rs", 17),
-    ("server_stream.rs", 3),
+    ("server_stream.rs", 2),
     ("system.rs", 1),
     ("tea.rs", 2),
     ("tui/app.rs", 3),
