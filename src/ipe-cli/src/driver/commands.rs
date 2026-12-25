@@ -18,10 +18,12 @@ use crate::cargo_step::{
 };
 use crate::delivery::HostIntent;
 use crate::delivery_set::{ReleaseRoute, release_route};
+use crate::machine_output::MachineOutput;
 use crate::output_dir::{EmitTarget, OutputArea, OutputRoot, OwnedDir, ProjectPaths};
 use crate::project_root::{
     AnalysisTarget, EntrySet, FileArg, ProjectRoot, ResolvedEntry, RootArg, SourceDir, WholeProject,
 };
+use crate::remote_ingest::{IngestLimit, LocalRefusal, LocalSource};
 use crate::source_snapshot::{Limits, SnapshotModule, SourceOrigin, SourceSnapshot, TestView};
 use crate::style::TerminalSafe;
 use crate::verb::{CommandName, DevVerb, ReleaseVerb, Umbrella, Verb};
@@ -1203,7 +1205,7 @@ pub fn run_build_body(rest: &[String]) -> Result<BuildSuccess, CliError> {
         DevRoute::Bundle(host) => {
             // The bundle writes under the root `--out` names, as every dev build does.
             let output = resolve_output_root(out.as_deref(), manifest)?;
-            bundle_delivery(host, BundleFinish::Dev { output }, &held)?;
+            bundle_delivery(host, BundleFinish::Dev { output }, &held)?.announce();
             return Ok(BuildSuccess {
                 entry,
                 out_dir: PathBuf::new(),
@@ -1941,9 +1943,11 @@ pub fn release_pipeline(
             None
         }
     };
-    // One member's release, from its planned delivery to its artifact.
-    let release_one =
-        |plan: crate::delivery_set::PlannedDelivery| -> Result<ReleaseOutput, CliError> {
+    // One member's release, from its planned delivery to its artifact. Every
+    // route that succeeds names what it delivered, so none can end unreported.
+    let build_one =
+        |plan: crate::delivery_set::PlannedDelivery|
+         -> Result<(ReleaseOutput, ReleasedArtifact), CliError> {
             let member_delivery = plan.delivery();
             if let (ReleasePurpose::Run, Some(target)) = (
                 purpose,
@@ -1976,7 +1980,7 @@ pub fn release_pipeline(
                 )?;
                 let member = resolve_output_root(args.out.as_deref(), manifest)?
                     .release_member(&plan.slug()?);
-                bundle_delivery(
+                let packaged = bundle_delivery(
                     host,
                     BundleFinish::Release {
                         judged: &release,
@@ -1985,7 +1989,14 @@ pub fn release_pipeline(
                     },
                     &held,
                 )?;
-                return Ok(ReleaseOutput::Distributable);
+                if args.format == cli_args::OutputFormat::Human {
+                    packaged.announce();
+                }
+                let artifact = ReleasedArtifact {
+                    path: packaged.root,
+                    target: packaged.os,
+                };
+                return Ok((ReleaseOutput::Distributable, artifact));
             }
 
             // Every target source is judged before the member is claimed.
@@ -2071,18 +2082,11 @@ pub fn release_pipeline(
                     &crate::bundle_www::BundleHome::Release(member),
                     BuildPosture::Release,
                 )?;
-                if show_progress {
-                    crate::screen::chatter(
-                        crate::screen::Stream::Stderr,
-                        crate::screen::Tone::Success,
-                        &format!(
-                            "{} released → {}/",
-                            style::outcome_glyph(style::Outcome::Success),
-                            www.display()
-                        ),
-                    );
-                }
-                return Ok(ReleaseOutput::Distributable);
+                let artifact = ReleasedArtifact {
+                    path: www,
+                    target: CargoTarget::WasmBrowser.triple().unwrap_or_default(),
+                };
+                return Ok((ReleaseOutput::Distributable, artifact));
             }
 
             // Native path: the triple the judgment derived, which is the triple the
@@ -2201,22 +2205,16 @@ pub fn release_pipeline(
                 let dest = dest.path();
                 #[cfg(unix)]
                 set_executable(&dest)?;
-                if show_progress {
-                    crate::screen::chatter(
-                        crate::screen::Stream::Stderr,
-                        crate::screen::Tone::Success,
-                        &format!(
-                            "{} released → {}",
-                            style::outcome_glyph(style::Outcome::Success),
-                            dest.display()
-                        ),
-                    );
-                }
                 let profile = run_sandbox::build_profile(resolved, driver)?;
-                return Ok(ReleaseOutput::PureNative {
+                let artifact = ReleasedArtifact {
+                    path: dest.clone(),
+                    target: triple.as_str(),
+                };
+                let output = ReleaseOutput::PureNative {
                     binary: dest,
                     profile,
-                });
+                };
+                return Ok((output, artifact));
             }
 
             // Native-bearing path: jailed bundle. The wrapper builds only from the
@@ -2365,31 +2363,27 @@ pub fn release_pipeline(
                     screen::Stream::Stderr,
                     &release_bundle_report(&artifact, &cap_names, args.mode),
                 );
-                match args.mode {
-                    cli_args::ReleaseMode::Embed => crate::screen::chatter(
-                        crate::screen::Stream::Stderr,
-                        crate::screen::Tone::Success,
-                        &format!(
-                            "{} {}",
-                            style::outcome_glyph(style::Outcome::Success),
-                            text::release_embedded(&artifact.display())
-                        ),
-                    ),
-                    cli_args::ReleaseMode::Bundle => crate::screen::chatter(
-                        crate::screen::Stream::Stderr,
-                        crate::screen::Tone::Success,
-                        &format!(
-                            "{} {}",
-                            style::outcome_glyph(style::Outcome::Success),
-                            text::release_bundled(&artifact.display())
-                        ),
-                    ),
-                }
+                let note = match args.mode {
+                    cli_args::ReleaseMode::Embed => text::release_embedded(),
+                    cli_args::ReleaseMode::Bundle => text::release_bundled(),
+                };
+                screen::chatter(screen::Stream::Stderr, screen::Tone::Text, note);
             }
-            Ok(match args.mode {
+            let released = ReleasedArtifact {
+                path: artifact.clone(),
+                target: triple.as_str(),
+            };
+            let output = match args.mode {
                 cli_args::ReleaseMode::Embed => ReleaseOutput::Embedded(artifact),
                 cli_args::ReleaseMode::Bundle => ReleaseOutput::Bundle(artifact),
-            })
+            };
+            Ok((output, released))
+        };
+    let release_one =
+        |plan: crate::delivery_set::PlannedDelivery| -> Result<ReleaseOutput, CliError> {
+            let (output, artifact) = build_one(plan)?;
+            report_released(purpose, args.format, &artifact)?;
+            Ok(output)
         };
 
     match (&args.delivery, purpose) {
@@ -2406,7 +2400,13 @@ pub fn release_pipeline(
                 crate::delivery_set::ReleaseOutcome::Incomplete { built, mut failed } => {
                     let last = failed.pop();
                     for (_, refusal) in &failed {
-                        screen::report_error(refusal);
+                        if args.format == cli_args::OutputFormat::Human {
+                            screen::report_error(refusal);
+                        } else {
+                            // Writes the record; the marker it returns has
+                            // nothing left to render.
+                            let _ = emit_machine_error(args.format, verb.name(), refusal);
+                        }
                     }
                     last.map_or(Ok(ReleaseOutput::Declared(built)), |(_, refusal)| {
                         Err(refusal)
@@ -2451,6 +2451,130 @@ fn planned_release(
 ) -> Result<crate::delivery_set::PlannedDelivery, CliError> {
     crate::delivery_set::PlannedDelivery::release(delivery, triple)
         .map_err(|e| CliError::Usage(text::msg::command_refusal(&verb, &e)))
+}
+
+/// What one release member delivered, as its success report names it.
+struct ReleasedArtifact {
+    /// The delivered file, or the directory holding the delivery.
+    path: PathBuf,
+    /// The target triple, or the OS of a host bundle.
+    target: &'static str,
+}
+
+/// The `--json` success schema of `ipe release build`.
+const RELEASE_SCHEMA: &str = "ipe.cli.release-build/1";
+
+/// Name a released artifact.
+///
+/// `release build` reports its path, size and target in the layout `format`
+/// asks for; `release run` notes the path on a terminal before executing it.
+fn report_released(
+    purpose: ReleasePurpose,
+    format: cli_args::OutputFormat,
+    artifact: &ReleasedArtifact,
+) -> Result<(), CliError> {
+    let glyph = style::outcome_glyph(style::Outcome::Success);
+    match purpose {
+        ReleasePurpose::Run => {
+            use std::io::IsTerminal as _;
+            if std::io::stderr().is_terminal() {
+                screen::chatter(
+                    screen::Stream::Stderr,
+                    screen::Tone::Success,
+                    &format!("{glyph} released → {}", artifact.path.display()),
+                );
+            }
+        }
+        ReleasePurpose::Build => {
+            let bytes = artifact_tree_bytes(&artifact.path, ARTIFACT_ENTRY_CEILING)?;
+            let record = release_record(format, &artifact.path, bytes, artifact.target);
+            if let Some(record) = record {
+                screen::emit_machine(screen::Stream::Stdout, &record);
+            } else {
+                screen::chatter(
+                    screen::Stream::Stderr,
+                    screen::Tone::Success,
+                    &format!(
+                        "{glyph} released → {} ({}, {})",
+                        artifact.path.display(),
+                        format_artifact_size(bytes),
+                        artifact.target
+                    ),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The machine success record of one released artifact, `None` for the human
+/// layout.
+///
+/// `--plain` is one flush-left line, `<artifact>\t<bytes>\t<target>`; a
+/// control character in the path becomes a space, so the line stays one record.
+/// `--json` is one envelope per artifact.
+#[must_use]
+pub fn release_record(
+    format: cli_args::OutputFormat,
+    artifact: &Path,
+    bytes: u64,
+    target: &str,
+) -> Option<String> {
+    let path = artifact.to_string_lossy();
+    match format {
+        cli_args::OutputFormat::Human => None,
+        cli_args::OutputFormat::Plain => {
+            let path: String = path
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            Some(format!("{path}\t{bytes}\t{target}\n"))
+        }
+        cli_args::OutputFormat::Json => {
+            let payload = cli_args::json::object(&[
+                ("artifact", cli_args::json::string(&path)),
+                ("size", bytes.to_string()),
+                ("target", cli_args::json::string(target)),
+            ]);
+            let name = Verb::RELEASE_BUILD.name();
+            Some(MachineOutput::ok(RELEASE_SCHEMA, name, payload).render_json())
+        }
+    }
+}
+
+/// Entries [`artifact_tree_bytes`] visits below an artifact before it refuses.
+const ARTIFACT_ENTRY_CEILING: u64 = 100_000;
+
+/// The bytes of the regular files at or below `root`.
+///
+/// A symbolic link is neither followed nor counted.
+///
+/// # Errors
+/// [`CliError::Io`] when an entry cannot be read;
+/// [`CliError::LocalLimitExceeded`] past `ceiling` entries.
+pub fn artifact_tree_bytes(root: &Path, ceiling: u64) -> Result<u64, CliError> {
+    let mut pending = vec![root.to_path_buf()];
+    let mut seen: u64 = 0;
+    let mut total: u64 = 0;
+    while let Some(path) = pending.pop() {
+        let meta = fs::symlink_metadata(&path).map_err(|e| io_err(&path, e))?;
+        if meta.is_file() {
+            total = total.saturating_add(meta.len());
+        } else if meta.is_dir() {
+            for entry in fs::read_dir(&path).map_err(|e| io_err(&path, e))? {
+                seen = seen.saturating_add(1);
+                if seen > ceiling {
+                    return Err(CliError::LocalLimitExceeded(LocalRefusal {
+                        source: LocalSource::ArtifactTree,
+                        limit: IngestLimit::Entries(ceiling),
+                        name: None,
+                    }));
+                }
+                pending.push(entry.map_err(|e| io_err(&path, e))?.path());
+            }
+        }
+    }
+    Ok(total)
 }
 
 /// The human-readable post-build report for a native-bearing release bundle:
@@ -2795,7 +2919,7 @@ fn bundle_wasm_pkg_with<T>(
     into: impl FnOnce() -> Result<OwnedDir, CliError>,
     publish: impl FnOnce(&OwnedDir, &OwnedDir) -> Result<(PathBuf, T), CliError>,
 ) -> Result<(PathBuf, T), CliError> {
-    use crate::remote_ingest::{LocalSource, RunError, run_local};
+    use crate::remote_ingest::{RunError, run_local};
     // `wasm-bindgen` and `wasm-opt` write into `www/pkg/` by path, so it is
     // rebuilt empty under the owned crate: a symlink at any level is refused and
     // nothing planted inside it can redirect their writes. Each tool's writes

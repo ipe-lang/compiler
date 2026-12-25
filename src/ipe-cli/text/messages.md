@@ -3142,11 +3142,11 @@ compare with `ipe doc {term}`; to take the guide, run `{hint}` here on a termina
 
 ## release-embedded
 
-released → {path} (single self-jailing binary; run `--capabilities` to audit)
+run the binary with `--capabilities` to audit it
 
 ## release-bundled
 
-released (bundle) → {path} (run `./ipe-wrapper -- <args>`; WARNING: ipe-app can be run directly, bypassing the sandbox — prefer embed mode for production)
+run `./ipe-wrapper -- <args>`; WARNING: ipe-app can be run directly, bypassing the sandbox — prefer embed mode for production)
 
 ## android-build-steps
 

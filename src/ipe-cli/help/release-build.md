@@ -25,4 +25,4 @@ ipe release build [<dir>] [<shape>] [<runtime>] [<host>]
 - `[--runtime <dir>]` — build against the Ipê runtime crate at <dir> (same as IPE_RUNTIME_DIR); a release refuses a runtime other than the embedded one
 - `[--bundle]` — native-bearing only: multi-file opt-out — wrapper + app + profile as siblings (app binary can be run directly, bypassing the sandbox)
 - `[--embed]` — native-bearing only: default single self-jailing binary (app + profile fused into wrapper)
-- `[--plain|--json]` — the layout of a refusal: the terse flush-left record or one stable JSON object
+- `[--plain|--json]` — the layout of the success report and of a refusal. A success writes to stdout, one record per artifact: `--plain` a tab-separated line of path, size in bytes and target; `--json` an `ipe.cli.release-build/1` object. A refusal is the terse flush-left record or one stable JSON object

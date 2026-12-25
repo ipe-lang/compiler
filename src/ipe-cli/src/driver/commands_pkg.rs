@@ -197,7 +197,7 @@ pub fn bundle_delivery(
     host: BundleHost,
     finish: BundleFinish<'_>,
     held: &HeldBuild,
-) -> Result<(), CliError> {
+) -> Result<Packaged, CliError> {
     match host {
         BundleHost::Desktop => pack_desktop(finish, held),
         BundleHost::ClientDesktop => pack_client_desktop(finish, held),
@@ -435,6 +435,29 @@ fn desktop_summary(name: &str, os: pack::desktop::DesktopOs, root: &Path) -> Str
     body
 }
 
+/// A materialised host bundle and the summary a person reads about it.
+///
+/// Assembly prints nothing: the caller decides whether the summary is shown, so
+/// a machine-format command never carries a human screen.
+#[derive(Debug)]
+pub struct Packaged {
+    /// The bundle's root on disk.
+    pub root: PathBuf,
+    /// The OS the bundle is packed for.
+    pub os: &'static str,
+    /// What was packed, where, and what is left to finish it.
+    pub summary: String,
+}
+
+impl Packaged {
+    /// Show the summary.
+    pub fn announce(&self) {
+        crate::screen::Screen::new(crate::screen::Stream::Stdout)
+            .line(crate::screen::Tone::Text, &self.summary)
+            .emit();
+    }
+}
+
 // ── Assembly seam ─────────────────────────────────────────────────────────────
 //
 // `BundleAssembler` owns the cargo-spawn and filesystem I/O that must happen
@@ -487,7 +510,7 @@ impl GatedClientDesktop<'_> {
     ///
     /// # Errors
     /// As [`BundleAssembler::assemble_client_desktop`].
-    pub fn assemble(self, os: pack::desktop::DesktopOs) -> Result<(), CliError> {
+    pub fn assemble(self, os: pack::desktop::DesktopOs) -> Result<Packaged, CliError> {
         self.assembler
             .assemble_client_desktop(os, &self.storage_key)
     }
@@ -500,7 +523,7 @@ impl GatedDesktop<'_> {
     /// # Errors
     /// Build/emit errors from the underlying compile; [`CliError::Io`] on any
     /// filesystem failure while materialising the bundle.
-    pub fn assemble(self, os: pack::desktop::DesktopOs) -> Result<(), CliError> {
+    pub fn assemble(self, os: pack::desktop::DesktopOs) -> Result<Packaged, CliError> {
         self.assembler.assemble_desktop(os, self.webview)
     }
 
@@ -521,7 +544,7 @@ impl GatedMobile<'_> {
     /// # Errors
     /// The wasm build's own errors; [`CliError::Io`] on any filesystem failure
     /// while collecting the bundle or materialising the shell.
-    pub fn assemble(self, os: pack::mobile::MobileOs) -> Result<(), CliError> {
+    pub fn assemble(self, os: pack::mobile::MobileOs) -> Result<Packaged, CliError> {
         self.0.assemble_mobile(os)
     }
 }
@@ -657,7 +680,7 @@ impl<'a> BundleAssembler<'a> {
         &self,
         os: pack::desktop::DesktopOs,
         webview: delivery::WebViewProof,
-    ) -> Result<(), CliError> {
+    ) -> Result<Packaged, CliError> {
         let manifest = self.manifest();
         let identity = pack::desktop::BundleIdentity::new(
             manifest.name.as_str(),
@@ -716,11 +739,12 @@ impl<'a> BundleAssembler<'a> {
         let dist = self.finish.dist_dir()?.child(os.as_str())?;
         let bundle_root = pack::desktop::materialise(&layout, &binary, icon, &dist)?;
 
-        let body = desktop_summary(manifest.name.as_str(), os, &bundle_root);
-        crate::screen::Screen::new(crate::screen::Stream::Stdout)
-            .line(crate::screen::Tone::Text, &body)
-            .emit();
-        Ok(())
+        let summary = desktop_summary(manifest.name.as_str(), os, &bundle_root);
+        Ok(Packaged {
+            root: bundle_root,
+            os: os.as_str(),
+            summary,
+        })
     }
 
     /// Build the wasm SPA, collect its `www/` tree, generate the mobile shell
@@ -736,7 +760,7 @@ impl<'a> BundleAssembler<'a> {
     /// [`pack::mobile::MobileRefusal::ManifestChanged`] when a pinned manifest
     /// field changed during the build; [`CliError::Io`] on any filesystem failure
     /// while collecting the bundle or materialising the shell.
-    fn assemble_mobile(&self, os: pack::mobile::MobileOs) -> Result<(), CliError> {
+    fn assemble_mobile(&self, os: pack::mobile::MobileOs) -> Result<Packaged, CliError> {
         let manifest = self.manifest();
         let pin = pack::mobile::ManifestPin::of(manifest);
         let shell = pack::mobile::ShellIdentity::of(manifest);
@@ -766,18 +790,17 @@ impl<'a> BundleAssembler<'a> {
         let shell_root = pack::mobile::materialise(&layout, icon, &dist)?;
 
         let note = mobile_release_note(os);
-        crate::screen::Screen::new(crate::screen::Stream::Stdout)
-            .line(
-                crate::screen::Tone::Text,
-                &format!(
-                    "packaged `{}` for {} → {}\n  {note}",
-                    manifest.name,
-                    os.as_str(),
-                    shell_root.display()
-                ),
-            )
-            .emit();
-        Ok(())
+        let summary = format!(
+            "packaged `{}` for {} → {}\n  {note}",
+            manifest.name,
+            os.as_str(),
+            shell_root.display()
+        );
+        Ok(Packaged {
+            root: shell_root,
+            os: os.as_str(),
+            summary,
+        })
     }
 
     /// The runtime the desktop shell crate links and the floor its `main`
@@ -828,7 +851,7 @@ impl<'a> BundleAssembler<'a> {
         &self,
         os: pack::desktop::DesktopOs,
         storage_key: &ipe_runtime_rust::app_data::StorageKey,
-    ) -> Result<(), CliError> {
+    ) -> Result<Packaged, CliError> {
         let manifest = self.manifest();
         let pin = pack::mobile::ManifestPin::of(manifest);
         let (swaps, header) = client_desktop_policy(&pin, os)?;
@@ -901,11 +924,12 @@ impl<'a> BundleAssembler<'a> {
 
         let dist = self.finish.dist_dir()?.child(os.as_str())?;
         let bundle_root = pack::desktop::materialise(&layout, &binary, icon, &dist)?;
-        let body = desktop_summary(manifest.name.as_str(), os, &bundle_root);
-        crate::screen::Screen::new(crate::screen::Stream::Stdout)
-            .line(crate::screen::Tone::Text, &body)
-            .emit();
-        Ok(())
+        let summary = desktop_summary(manifest.name.as_str(), os, &bundle_root);
+        Ok(Packaged {
+            root: bundle_root,
+            os: os.as_str(),
+            summary,
+        })
     }
 }
 
@@ -1003,7 +1027,7 @@ fn mobile_release_note(os: pack::mobile::MobileOs) -> String {
 /// [`CliError::Usage`] wrapping a [`pack::desktop::DesktopRefusal`];
 /// build/emit errors from the underlying compile; [`CliError::Io`] on any
 /// filesystem failure while materialising the bundle.
-pub fn pack_desktop(finish: BundleFinish<'_>, held: &HeldBuild) -> Result<(), CliError> {
+pub fn pack_desktop(finish: BundleFinish<'_>, held: &HeldBuild) -> Result<Packaged, CliError> {
     // The desktop bundle is the host OS's webview-native app; the delivery
     // grammar carries no per-OS override (a cross-OS artifact is finished on that
     // OS's own runner), so the packager always targets this host's OS.
@@ -1045,7 +1069,7 @@ pub fn pack_mobile(
     os: pack::mobile::MobileOs,
     finish: BundleFinish<'_>,
     held: &HeldBuild,
-) -> Result<(), CliError> {
+) -> Result<Packaged, CliError> {
     // Gate the app's web-delivery capability BEFORE any build: it must be a
     // wasm-enabled `Web` SPA. A declared non-`Web` shape, or a `Web` app with the
     // `[wasm]` mode off, is refused up front (naming exactly what is missing). An
@@ -1071,7 +1095,10 @@ pub fn pack_mobile(
 /// [`CliError::ProjectRefused`] wrapping a [`pack::desktop::DesktopRefusal`] on
 /// a host that is not a desktop; the refusals of [`validate_client_desktop_pack`]
 /// and [`BundleAssembler::assemble_client_desktop`].
-pub fn pack_client_desktop(finish: BundleFinish<'_>, held: &HeldBuild) -> Result<(), CliError> {
+pub fn pack_client_desktop(
+    finish: BundleFinish<'_>,
+    held: &HeldBuild,
+) -> Result<Packaged, CliError> {
     let os = pack::desktop::resolve_os(None)
         .map_err(|r| CliError::ProjectRefused(crate::text::Message::relay(&r)))?;
     BundleAssembler::gate_client_desktop(held, finish)?.assemble(os)

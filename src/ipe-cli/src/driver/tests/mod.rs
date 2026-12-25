@@ -5331,6 +5331,73 @@ fn artifact_size_bytes_reports_a_real_files_length() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+/// A release success record names the artifact, its size and its target, and
+/// the human layout is not a machine record.
+#[test]
+fn a_release_record_names_path_size_and_target() {
+    use crate::cli_args::OutputFormat;
+    let artifact = Path::new("/p/out/release/web/app");
+
+    assert_eq!(
+        release_record(OutputFormat::Human, artifact, 2500, "linux"),
+        None
+    );
+    assert_eq!(
+        release_record(OutputFormat::Plain, artifact, 2500, "linux").as_deref(),
+        Some("/p/out/release/web/app\t2500\tlinux\n"),
+    );
+    let json = release_record(OutputFormat::Json, artifact, 2500, "linux")
+        .and_then(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok());
+    assert_eq!(
+        json,
+        Some(serde_json::json!({
+            "schema": "ipe.cli.release-build/1",
+            "status": "ok",
+            "command": "release build",
+            "payload": {
+                "artifact": "/p/out/release/web/app",
+                "size": 2500,
+                "target": "linux",
+            },
+        })),
+    );
+}
+
+/// A newline or tab in the artifact path cannot forge a second plain record or
+/// field.
+#[test]
+fn a_plain_release_record_stays_one_line_of_three_fields() {
+    use crate::cli_args::OutputFormat;
+    let record = release_record(OutputFormat::Plain, Path::new("/a\nb\tc"), 1, "linux");
+    assert_eq!(record.as_deref(), Some("/a b c\t1\tlinux\n"));
+}
+
+/// A directory artifact is measured by its regular files, a link is neither
+/// followed nor counted, and a tree past the entry ceiling is refused.
+#[test]
+fn a_directory_artifact_is_measured_within_its_ceiling() {
+    let tmp = ipe_test_temp::temp_root().join(format!("artifact_tree_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let tree = tmp.join("www");
+    fs::create_dir_all(tree.join("pkg")).expect("create the tree");
+    fs::write(tree.join("index.html"), [0_u8; 10]).expect("write");
+    fs::write(tree.join("pkg").join("app.wasm"), [0_u8; 32]).expect("write");
+    #[cfg(unix)]
+    {
+        fs::write(tmp.join("outside"), [0_u8; 4096]).expect("write");
+        std::os::unix::fs::symlink(tmp.join("outside"), tree.join("link")).expect("link");
+    }
+
+    assert_eq!(artifact_tree_bytes(&tree, 16).ok(), Some(42));
+    let refused = artifact_tree_bytes(&tree, 1);
+    assert!(
+        matches!(refused, Err(CliError::LocalLimitExceeded(_))),
+        "past the ceiling the walk is refused, got: {refused:?}",
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
 #[test]
 fn artifact_size_bytes_surfaces_a_missing_artifact_as_a_typed_error() {
     // A size probe reading a real artifact must SURFACE an absent path as a
@@ -6593,7 +6660,7 @@ fn bundle_debug_desktop(
                 }
             }
         };
-        bundle_delivery(BundleHost::Desktop, finish, &held)
+        bundle_delivery(BundleHost::Desktop, finish, &held).map(|_| ())
     });
     let left_release = tmp.join("out").join("release").exists();
     let _ = fs::remove_dir_all(&tmp);

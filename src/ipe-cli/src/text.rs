@@ -1327,10 +1327,10 @@ messages! {
     health_guide_upgrade_first(hint) = "health-guide-upgrade-first";
     /// `ipe health`'s remedy for a hand-edited guide.
     health_guide_hand_edited(term, hint) = "health-guide-hand-edited";
-    /// `ipe release` wrote a single self-jailing binary.
-    release_embedded(path) = "release-embedded";
-    /// `ipe release build --bundle` wrote a wrapper and app pair.
-    release_bundled(path) = "release-bundled";
+    /// The note under a single self-jailing binary: how to audit it.
+    release_embedded = "release-embedded";
+    /// The note under a wrapper and app pair: how to run it, and its limit.
+    release_bundled = "release-bundled";
     /// The Android build steps: wrapper bootstrap, debug build, install, store build.
     ///
     /// The one rendering every producer (CLI note, README, guide) carries verbatim.
