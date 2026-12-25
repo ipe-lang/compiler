@@ -33,13 +33,15 @@ pageStr p =
             a ++ " " ++ b
 
 
--- F11: `label` is rebound inside `tag`; the lambda captures the *parameter*,
--- not the shadow.  Correct output proves T3's shadow-discipline is intact.
+-- F11: a `case` binder shadows `label` inside `tag`; the lambda captures the
+-- *parameter*, not the shadow.  Correct output proves T3's shadow-discipline is
+-- intact.
 tag : String -> List String -> String
 tag label items =
     let tagged = List.map (\x -> label ++ x) items in
-    let label = String.fromInt (List.length items) in
-    String.join "," tagged ++ "[" ++ label ++ "]"
+    case String.fromInt (List.length items) of
+        label ->
+            String.join "," tagged ++ "[" ++ label ++ "]"
 
 
 main =

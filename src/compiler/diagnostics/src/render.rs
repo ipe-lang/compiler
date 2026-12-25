@@ -996,6 +996,14 @@ fn name_prose(msg: &NameError) -> String {
         NameError::DuplicatePatternBinder { name, .. } => {
             format!("`{name}` is bound twice in the same pattern, so I don't know which you mean.")
         }
+        NameError::LetRebinding { name, .. } => format!(
+            "`{name}` is already bound, and a `let` cannot bind it again: a name keeps one \
+             value throughout its scope. Give the new value its own name."
+        ),
+        NameError::LetUsedBeforeBound { name, .. } => format!(
+            "`{name}` is used before this `let` binds it. A binding sees only the bindings \
+             above it, not itself or the ones below."
+        ),
         NameError::ScriptImportsShapeView {
             shape_ui_module,
             shape,
@@ -1585,6 +1593,7 @@ pub fn render_json(d: &Diagnostic, file: &str, source: &str) -> String {
                         SpanRole::Definition => "definition",
                         SpanRole::MarginOpener => "margin_opener",
                         SpanRole::DutyOrigin => "duty_origin",
+                        SpanRole::LaterBinding => "later_binding",
                     };
                     secondary_json_parts.push(format!(
                         "{{\"file\":{},\"byte_lo\":{},\"byte_hi\":{},\
@@ -2417,6 +2426,10 @@ fn name_label(msg: &NameError) -> Option<String> {
         NameError::DuplicatePatternBinder { .. } => {
             Some("this name is already bound in this pattern".to_string())
         }
+        NameError::LetRebinding { name, .. } => Some(format!("`{name}` is bound again here")),
+        NameError::LetUsedBeforeBound { name, .. } => {
+            Some(format!("`{name}` is not bound yet here"))
+        }
         NameError::ScriptImportsShapeView { shape, entry, .. } => Some(format!(
             "this script has no `view`; did you mean `main = {entry} {{ … }}` to run a {shape} app?"
         )),
@@ -3070,6 +3083,7 @@ const fn role_label(role: SpanRole) -> &'static str {
         SpanRole::Definition => "the type was fixed here",
         SpanRole::MarginOpener => "this `\"\"\"` sets the margin column",
         SpanRole::DutyOrigin => "the requirement comes from this function",
+        SpanRole::LaterBinding => "this `let` binds it here",
     }
 }
 

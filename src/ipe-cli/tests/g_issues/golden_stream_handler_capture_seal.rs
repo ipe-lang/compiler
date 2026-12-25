@@ -172,8 +172,8 @@ fn shadowed_destructured_fn_capture_is_refused() {
     assert_refused_l0126("stream_shadowed_destructured_fn_capture");
 }
 
-/// A plain `let` that shadows a fn param is itself promotable and builds.
+/// A plain `let`-bound fn beside a fn param is itself promotable and builds.
 #[test]
-fn shadowed_let_fn_capture_builds() {
-    assert_accepted_and_builds("stream_shadowed_let_fn_capture");
+fn let_bound_fn_capture_builds() {
+    assert_accepted_and_builds("stream_let_fn_capture");
 }

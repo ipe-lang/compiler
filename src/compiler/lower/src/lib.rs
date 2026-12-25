@@ -893,13 +893,13 @@ mod tests {
     }
 
     #[test]
-    fn secret_from_inline_let_destructure_shadowing_literal_is_accepted() {
+    fn secret_from_case_expression_destructure_shadowing_literal_is_accepted() {
         let result = lower_result(&secret_module(
-            "key x =\n    let\n        k =\n            \"sk_live_outer\"\n    in\n    Secret.fromString\n        (let\n            ( k, j ) =\n                ( x, x )\n         in\n         k\n        )\n",
+            "key x =\n    let\n        k =\n            \"sk_live_outer\"\n    in\n    Secret.fromString\n        (case ( x, x ) of\n            ( k, j ) ->\n                k\n        )\n",
         ));
         assert!(
             result.is_ok(),
-            "a folded `let` destructure binder shadowing a literal is the runtime value, got {result:?}"
+            "a folded `case` destructure binder shadowing a literal is the runtime value, got {result:?}"
         );
     }
 
@@ -917,7 +917,7 @@ mod tests {
     #[test]
     fn secret_from_destructure_shadowing_let_literal_is_accepted() {
         let result = lower_result(&secret_module(
-            "key x =\n    let\n        k =\n            \"sk_live_outer\"\n    in\n    let\n        ( k, j ) =\n            ( x, x )\n    in\n    Secret.fromString k\n",
+            "key x =\n    let\n        k =\n            \"sk_live_outer\"\n    in\n    case ( x, x ) of\n        ( k, j ) ->\n            Secret.fromString k\n",
         ));
         assert!(
             result.is_ok(),

@@ -1,7 +1,7 @@
 module Main exposing (main)
 
 -- A `Stream.stream` handler that captures a function bound by a plain `let`
--- which shadows a fn parameter of the same name. The inner binder is itself
+-- inside a function that also takes a fn parameter. The `let` binder is itself
 -- promotable, so the capture rides the `Arc` fn carrier and the emitted crate
 -- builds.
 
@@ -13,12 +13,12 @@ import Ipe.String as String
 mk : (String -> String) -> Server.Request -> Task Error Server.Response
 mk f _ =
     let
-        f =
+        line =
             \s -> String.append s "\n"
     in
     Stream.stream "text/plain; charset=utf-8"
         (\writer ->
-            Stream.emit (f "tick") writer
+            Stream.emit (line "tick") writer
                 |> Task.andThen (\_ -> Stream.finish writer)
         )
 
