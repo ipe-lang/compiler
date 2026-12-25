@@ -33,9 +33,8 @@ use ipe_ir::{
     AppSurface, ArgumentErasure, Arm, BinOp, BoundSet, CallPin, Callee, Capability, EnumDef,
     EnumPayloadTable, Expr, Func, FuncId, IrType, KernelFn, Match, ModPath, Module, OnFormKind,
     Pat, Program, RowParam, RuntimeModule, ServedListener, ServedListenerKind, ServedPort,
-    SharedAlts, SliceOwnership, TypeDef, UiCtor, UiPlain, UserPin, Variant,
-    fun_value_arc_promotable, ir_type_has_effect_carrier, ir_type_holds, ir_type_is_serde,
-    is_dispatch_free, is_irrefutable,
+    SharedAlts, SliceOwnership, TypeDef, UiCtor, UiPlain, UserPin, Variant, field_read_moves,
+    fun_value_arc_promotable, ir_type_holds, ir_type_is_serde, is_dispatch_free, is_irrefutable,
 };
 use ipe_kernels::{FnSlotCarrier, RuntimeBounds, SourcePortLiteral};
 use ipe_types::{
@@ -7238,7 +7237,7 @@ fn nonclone_move_walk(sym: Symbol, expr: &Expr, state: &mut NonCloneMoveState<'_
             field_ty,
         } => {
             if is_bare_sym(sym, record) {
-                if ir_type_has_effect_carrier(field_ty, state.payloads) {
+                if field_read_moves(field_ty, state.payloads) {
                     state.move_field(*field);
                 } else {
                     state.read_field(*field);
@@ -19919,13 +19918,14 @@ impl<'a> Lowerer<'a> {
                 // with a single check.
                 if !row_params.is_empty() {
                     // A row field is read only through its witness getter, which
-                    // borrows; a move-only effect-carrier field (`Task` / `Cmd` /
-                    // `Sub`, or a type embedding one) has no `Clone` to turn that
-                    // borrow into a value, so the signature fails closed here.
+                    // borrows; a move-only field (`field_read_moves`: an effect
+                    // carrier, a shape-app handle, a `Box` function under
+                    // `Maybe`, ...) has no `Clone` to turn that borrow into a
+                    // value, so the signature fails closed here.
                     if row_params.iter().any(|rp| {
                         rp.fields
                             .values()
-                            .any(|t| ir_type_has_effect_carrier(t, &self.enum_payloads))
+                            .any(|t| field_read_moves(t, &self.enum_payloads))
                     }) {
                         return Err(unsupported(sig_span, Feature::NonCloneValueReuse));
                     }
@@ -35812,11 +35812,9 @@ mod tests {
     #[test]
     fn nonclone_effect_carrier_reuse_fails_closed() {
         use ipe_diagnostics::Feature;
-        use ipe_ir::{Expr, IrType, ModPath};
+        use ipe_ir::{Expr, IrType, ModPath, ir_type_has_effect_carrier};
 
-        use super::{
-            CloneEnv, ir_type_has_effect_carrier, reject_nonclone_value_reuse, unsupported,
-        };
+        use super::{CloneEnv, reject_nonclone_value_reuse, unsupported};
 
         let mut interner = Interner::new();
         let main = interner.intern("Main").expect("intern");
@@ -35907,17 +35905,71 @@ mod tests {
         );
     }
 
+    /// SEAL: a read of a move-only field that is not an effect carrier (a
+    /// shape-app handle) moves out of the record, so a second read of that
+    /// field, or a read of the whole record after it, fails closed with
+    /// IPE-L0135 instead of emitting a use-after-move. One read, or reads of
+    /// distinct fields, stay accepted.
+    #[test]
+    fn nonclone_app_handle_field_reread_fails_closed() {
+        use ipe_diagnostics::Feature;
+        use ipe_ir::{Expr, IrType};
+
+        use super::{CloneEnv, nonclone_read_after_move, reject_nonclone_value_reuse, unsupported};
+
+        let mut interner = Interner::new();
+        let w = interner.intern("w").expect("intern");
+        let app = interner.intern("app").expect("intern");
+        let n = interner.intern("n").expect("intern");
+        let span = Span::DUMMY;
+        let transparent = BTreeSet::new();
+        let env = CloneEnv {
+            interner: &interner,
+            transparent_ffi: &transparent,
+            payloads: &ipe_ir::EnumPayloadTable::new(),
+        };
+        let holder = IrType::Record(std::collections::BTreeMap::from([
+            (app, IrType::WebApp),
+            (n, IrType::Int),
+        ]));
+        let read = |field, field_ty| Expr::Access {
+            record: Box::new(Expr::Var(w)),
+            field,
+            field_ty,
+        };
+        let read_app = || read(app, IrType::WebApp);
+        let reject = |body: &Expr| reject_nonclone_value_reuse(env, w, &holder, body, span);
+
+        // `(w.app, w.app)`: the first read moves the handle out — rejected.
+        let reread = Expr::Tuple(vec![read_app(), read_app()]);
+        assert!(nonclone_read_after_move(env, w, &holder, &reread));
+        let err = reject(&reread).expect_err("a moved app-handle field read twice");
+        assert_eq!(err, unsupported(span, Feature::NonCloneValueReuse));
+
+        // `(w.app, w)`: the whole record is read after its field moved — rejected.
+        let whole_after = Expr::Tuple(vec![read_app(), Expr::Var(w)]);
+        assert!(reject(&whole_after).is_err());
+
+        // One read, and a read of a distinct field after it — accepted.
+        assert!(reject(&read_app()).is_ok());
+        let distinct = Expr::Tuple(vec![read_app(), read(n, IrType::Int)]);
+        assert!(!nonclone_read_after_move(env, w, &holder, &distinct));
+        assert!(reject(&distinct).is_ok());
+    }
+
     /// A user enum whose variant PAYLOAD (not a type argument) holds a `Task` or
     /// an opaque FFI handle is seen by every held-value predicate, and is
     /// `NonClone` — matching the backend's enum-`Clone` fixpoint, which gives
     /// such an enum no `Clone` impl.
     #[test]
     fn enum_payload_effect_and_ffi_handle_are_seen() -> ipe_diagnostics::DResult<()> {
-        use ipe_ir::{EnumDef, IrType, ModPath, Variant, enum_payload_table};
+        use ipe_ir::{
+            EnumDef, IrType, ModPath, Variant, enum_payload_table, ir_type_has_effect_carrier,
+        };
 
         use super::{
-            CloneClass, CloneEnv, clone_class, ir_type_has_effect_carrier,
-            ir_type_has_ffi_foreign_handle, param_is_multiuse_clonable,
+            CloneClass, CloneEnv, clone_class, ir_type_has_ffi_foreign_handle,
+            param_is_multiuse_clonable,
         };
 
         let mut interner = Interner::new();
