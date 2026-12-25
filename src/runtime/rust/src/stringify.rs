@@ -28,21 +28,23 @@
 //! [`View::Dev`] carrying a [`DevToken`] only this module builds, and it
 //! exists in no release build.
 //!
-//! Why a trait, not `Debug`: `Debug` QUOTES a `String` (`"hi"`), diverging
-//! from unquoted `hi`, and prints every field of a runtime struct, secrets
-//! included.
+//! Why a trait, not `Debug`: `Debug` writes Rust syntax, not Ipê, and prints
+//! every field of a runtime struct, secrets included.
 //!
 //! Totality contract: `ipe_show` NEVER panics — no `unwrap`/`expect`/indexing.
 //!
-//! Rendering conventions:
-//! - String: unquoted (`"hi"` → `hi`)
+//! Rendering conventions (a value reads as the Ipê that writes it):
+//! - String, Char: the text itself on its own (`hi`); the quoted literal
+//!   inside another value (`[ "hi" ]`, `Just 'c'`)
 //! - Numbers/Bool: Display
-//! - List: space-separated in brackets (`[1 2 3]`)
-//! - Nested list: `[[1 2] [3 4]]`
-//! - Set: like a list, in ascending order
-//! - Tuple: space-separated in braces (`{1 a}`)
-//! - Record: fields in `_fieldIndex` order, space-separated in braces
-//! - Dict: `map[k1:v1 k2:v2]` with keys SORTED, space-separated
+//! - Unit: `()`
+//! - List: `[ 1, 2, 3 ]`, empty `[]`
+//! - Set: `Set.fromList [ 1, 2 ]`, elements ascending
+//! - Dict: `Dict.fromList [ ( "a", 1 ) ]`, keys ascending
+//! - Tuple: `( 1, "a" )`
+//! - Record: `{ a = 1, b = 2 }`, fields by name
+//! - Constructor: `Just 1`; an argument that is itself an application or a
+//!   negative number is parenthesised (`Just (Just 1)`, `Just (-1)`)
 //! - `Redacted` leaves: `<redacted>`; `Bytes`: `<N bytes>`
 //! - `Internals` leaves: `<Module.Type>`
 
@@ -74,6 +76,68 @@ pub trait IpeStringify {
     fn ipe_render(&self, _view: View) -> String {
         self.ipe_show()
     }
+
+    /// Render `self` in `view` as it reads inside another value.
+    ///
+    /// The provided body is [`IpeStringify::ipe_render`]; a text type
+    /// overrides it to write its quoted literal, and a type delegating to
+    /// another value forwards it.
+    fn ipe_literal(&self, view: View) -> String {
+        self.ipe_render(view)
+    }
+
+    /// The shown rendering of `self` as a record field.
+    fn ipe_field(&self) -> String {
+        self.ipe_literal(View::Shown)
+    }
+
+    /// The shown rendering of `self` as a constructor argument.
+    fn ipe_argument(&self) -> String {
+        parenthesised(self.ipe_literal(View::Shown))
+    }
+}
+
+/// `text` as one constructor argument: an application or a negative number is
+/// parenthesised, so it does not read as several arguments.
+fn parenthesised(text: String) -> String {
+    let negative = text.starts_with('-');
+    let application = text.starts_with(char::is_uppercase) && text.contains(' ');
+    if negative || application {
+        format!("({text})")
+    } else {
+        text
+    }
+}
+
+/// The escapes a quoted rendering writes, as `(letter, value)` pairs: the Ipê
+/// literal escape table (`ipe-cli` asserts the two equal at build time).
+pub const LITERAL_ESCAPES: [(char, char); 7] = [
+    ('n', '\n'),
+    ('t', '\t'),
+    ('r', '\r'),
+    ('\\', '\\'),
+    ('"', '"'),
+    ('\'', '\''),
+    ('0', '\0'),
+];
+
+/// `value` as an Ipê literal delimited by `quote`: every [`LITERAL_ESCAPES`]
+/// value is written `\letter`, except the other literal kind's delimiter.
+fn quoted(value: &str, quote: char) -> String {
+    let mut out = String::with_capacity(value.len().saturating_add(2));
+    out.push(quote);
+    for c in value.chars() {
+        let other_delimiter = matches!(c, '"' | '\'') && c != quote;
+        match LITERAL_ESCAPES.iter().find(|(_, v)| *v == c) {
+            Some((letter, _)) if !other_delimiter => {
+                out.push('\\');
+                out.push(*letter);
+            }
+            _ => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
 }
 
 /// Which rendering of a value is produced.
@@ -219,6 +283,24 @@ macro_rules! show_row {
             }
         }
         $crate::show_row!(@facts $leaf, $policy, $dev, [$($gen)*] $ty);
+    };
+    (
+        $leaf:literal, Value, [$($gen:tt)*] $ty:ty,
+        |$v:pat_param| $body:expr,
+        literal: |$lv:pat_param| $literal:expr $(,)?
+    ) => {
+        impl<$($gen)*> $crate::stringify::IpeStringify for $ty {
+            fn ipe_show(&self) -> String {
+                let $v = self;
+                $body
+            }
+
+            fn ipe_literal(&self, _view: $crate::stringify::View) -> String {
+                let $lv = self;
+                $literal
+            }
+        }
+        $crate::show_row!(@facts $leaf, Value, Same, [$($gen)*] $ty);
     };
     ($leaf:literal, Value, $($rest:tt)*) => {
         $crate::show_row!(@one $leaf, Value, Same, $($rest)*);
@@ -513,13 +595,30 @@ interpolable_scalars! {
 
 // ─── Scalars ────────────────────────────────────────────────────────────────
 
-// A String returns verbatim (UNQUOTED).
-crate::show_row!("String", Value, [] String, |s| s.clone());
-crate::show_row!("Char", Value, [] char, |c| crate::string::string_from_char(*c));
+// A String or Char on its own is its text; inside another value it is its
+// quoted literal.
+crate::show_row!(
+    "String",
+    Value,
+    [] String,
+    |s| s.clone(),
+    literal: |s| quoted(s, '"'),
+);
+crate::show_row!(
+    "Char",
+    Value,
+    [] char,
+    |c| crate::string::string_from_char(*c),
+    literal: |c| quoted(&crate::string::string_from_char(*c), '\''),
+);
 
 impl IpeStringify for str {
     fn ipe_show(&self) -> String {
         self.to_string()
+    }
+
+    fn ipe_literal(&self, _view: View) -> String {
+        quoted(self, '"')
     }
 }
 
@@ -571,8 +670,7 @@ fn float_show(f: f64) -> String {
 
 crate::show_row!("Bool", Value, [] bool, |b| crate::string::string_from_bool(*b));
 
-// Ipê `()` renders `{}`, an empty tuple.
-crate::show_row!("Unit", Value, [](), |_| "{}".to_owned());
+crate::show_row!("Unit", Value, [](), |_| "()".to_owned());
 
 // Bytes often carry key material or a file body: the shown view is the length,
 // the dev view the length and a bounded hex prefix.
@@ -685,6 +783,10 @@ impl<T: IpeStringify + ?Sized> IpeStringify for &T {
     fn ipe_render(&self, view: View) -> String {
         (**self).ipe_render(view)
     }
+
+    fn ipe_literal(&self, view: View) -> String {
+        (**self).ipe_literal(view)
+    }
 }
 
 impl<T: IpeStringify + ?Sized> IpeStringify for Box<T> {
@@ -695,15 +797,22 @@ impl<T: IpeStringify + ?Sized> IpeStringify for Box<T> {
     fn ipe_render(&self, view: View) -> String {
         (**self).ipe_render(view)
     }
+
+    fn ipe_literal(&self, view: View) -> String {
+        (**self).ipe_literal(view)
+    }
 }
 
 // ─── Lists ───────────────────────────────────────────────────────────────────
 
-/// Elements rendered in `view`, space-separated in square brackets; empty is
-/// `[]`.
+/// Elements rendered in `view`, as a list literal; empty is `[]`.
 fn bracketed<'a, T: IpeStringify + 'a>(items: impl Iterator<Item = &'a T>, view: View) -> String {
-    let parts: Vec<String> = items.map(|item| item.ipe_render(view)).collect();
-    format!("[{}]", parts.join(" "))
+    let parts: Vec<String> = items.map(|item| item.ipe_literal(view)).collect();
+    if parts.is_empty() {
+        "[]".to_owned()
+    } else {
+        format!("[ {} ]", parts.join(", "))
+    }
 }
 
 impl<T: IpeStringify> IpeStringify for Vec<T> {
@@ -733,15 +842,11 @@ impl<K: IpeStringify + Ord, V: IpeStringify> IpeStringify for HashMap<K, V> {
         self.ipe_render(View::Shown)
     }
 
-    // Dict: `map[k1:v1 k2:v2]` with keys SORTED, space-separated.
+    // Dict: `Dict.fromList [ ( k, v ) ]`, keys ascending.
     fn ipe_render(&self, view: View) -> String {
         let mut entries: Vec<(&K, &V)> = self.iter().collect();
         entries.sort_by(|a, b| a.0.cmp(b.0));
-        let parts: Vec<String> = entries
-            .iter()
-            .map(|(k, v)| format!("{}:{}", k.ipe_render(view), v.ipe_render(view)))
-            .collect();
-        format!("map[{}]", parts.join(" "))
+        format!("Dict.fromList {}", bracketed(entries.iter(), view))
     }
 }
 
@@ -752,13 +857,13 @@ impl<T: IpeStringify> IpeStringify for BTreeSet<T> {
         self.ipe_render(View::Shown)
     }
 
-    // Set: like a list, elements in ascending order.
+    // Set: `Set.fromList [ .. ]`, elements ascending.
     fn ipe_render(&self, view: View) -> String {
-        bracketed(self.iter(), view)
+        format!("Set.fromList {}", bracketed(self.iter(), view))
     }
 }
 
-// ─── Tuples (`{a b ...}`) ───────────────────────────────────────────────────
+// ─── Tuples (`( a, b )`) ────────────────────────────────────────────────────
 
 /// The widest tuple with a structural impl, the arity Rust's own trait impls
 /// stop at; the compiler refuses to show a wider one.
@@ -773,8 +878,8 @@ macro_rules! tuple_shows {
                 }
 
                 fn ipe_render(&self, view: View) -> String {
-                    let parts = [$(self.$i.ipe_render(view)),+];
-                    format!("{{{}}}", parts.join(" "))
+                    let parts = [$(self.$i.ipe_literal(view)),+];
+                    format!("( {} )", parts.join(", "))
                 }
             }
         )*
@@ -802,10 +907,10 @@ impl<T: IpeStringify> IpeStringify for IpeMaybe<T> {
         self.ipe_render(View::Shown)
     }
 
-    // Best-effort, total, human-useful: `Just <v>` / `Nothing`.
+    // `Just v` / `Nothing`.
     fn ipe_render(&self, view: View) -> String {
         match self {
-            IpeMaybe::Just(v) => format!("Just {}", v.ipe_render(view)),
+            IpeMaybe::Just(v) => format!("Just {}", parenthesised(v.ipe_literal(view))),
             IpeMaybe::Nothing => "Nothing".to_string(),
         }
     }
@@ -816,11 +921,11 @@ impl<E: IpeStringify, A: IpeStringify> IpeStringify for IpeResult<E, A> {
         self.ipe_render(View::Shown)
     }
 
-    // Best-effort (same ADT-layout residual as IpeMaybe): `Ok <a>` / `Err <e>`.
+    // `Ok a` / `Err e`.
     fn ipe_render(&self, view: View) -> String {
         match self {
-            IpeResult::Ok(a) => format!("Ok {}", a.ipe_render(view)),
-            IpeResult::Err(e) => format!("Err {}", e.ipe_render(view)),
+            IpeResult::Ok(a) => format!("Ok {}", parenthesised(a.ipe_literal(view))),
+            IpeResult::Err(e) => format!("Err {}", parenthesised(e.ipe_literal(view))),
         }
     }
 }
@@ -924,12 +1029,15 @@ mod tests {
     }
 
     #[test]
-    fn vec_int_space_separated() {
-        assert_eq!(vec![1i64, 2, 3].ipe_show(), "[1 2 3]");
+    fn vec_int_reads_as_a_list_literal() {
+        assert_eq!(vec![1i64, 2, 3].ipe_show(), "[ 1, 2, 3 ]");
     }
     #[test]
-    fn vec_string_unquoted() {
-        assert_eq!(vec!["a".to_string(), "b".to_string()].ipe_show(), "[a b]");
+    fn a_string_element_is_quoted() {
+        assert_eq!(
+            vec!["a b".to_string(), "c".to_string()].ipe_show(),
+            r#"[ "a b", "c" ]"#
+        );
     }
     #[test]
     fn vec_empty() {
@@ -938,16 +1046,22 @@ mod tests {
     }
     #[test]
     fn vec_nested() {
-        assert_eq!(vec![vec![1i64, 2], vec![3, 4]].ipe_show(), "[[1 2] [3 4]]");
+        assert_eq!(
+            vec![vec![1i64, 2], vec![3, 4]].ipe_show(),
+            "[ [ 1, 2 ], [ 3, 4 ] ]"
+        );
     }
 
     #[test]
     fn tuple2() {
-        assert_eq!((1i64, "a".to_string()).ipe_show(), "{1 a}");
+        assert_eq!((1i64, "a".to_string()).ipe_show(), r#"( 1, "a" )"#);
     }
     #[test]
     fn tuple3() {
-        assert_eq!((1i64, "a".to_string(), true).ipe_show(), "{1 a true}");
+        assert_eq!(
+            (1i64, "a".to_string(), true).ipe_show(),
+            r#"( 1, "a", true )"#
+        );
     }
 
     #[test]
@@ -956,7 +1070,10 @@ mod tests {
         m.insert("b".to_string(), 2);
         m.insert("a".to_string(), 1);
         m.insert("c".to_string(), 3);
-        assert_eq!(m.ipe_show(), "map[a:1 b:2 c:3]");
+        assert_eq!(
+            m.ipe_show(),
+            r#"Dict.fromList [ ( "a", 1 ), ( "b", 2 ), ( "c", 3 ) ]"#
+        );
     }
 
     #[test]
@@ -976,13 +1093,16 @@ mod tests {
     #[test]
     fn result_err() {
         let r: IpeResult<String, i64> = IpeResult::Err("boom".to_string());
-        assert_eq!(r.ipe_show(), "Err boom");
+        assert_eq!(r.ipe_show(), r#"Err "boom""#);
     }
 
     #[test]
     fn char_and_set_render_their_values() {
         assert_eq!('x'.ipe_show(), "x");
-        assert_eq!(BTreeSet::from([3i64, 1, 2]).ipe_show(), "[1 2 3]");
+        assert_eq!(
+            BTreeSet::from([3i64, 1, 2]).ipe_show(),
+            "Set.fromList [ 1, 2, 3 ]"
+        );
     }
 
     #[test]
@@ -990,7 +1110,51 @@ mod tests {
         let t = (
             1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, 9i64, 10i64, 11i64, 12i64,
         );
-        assert_eq!(t.ipe_show(), "{1 2 3 4 5 6 7 8 9 10 11 12}");
+        assert_eq!(t.ipe_show(), "( 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 )");
+    }
+
+    // A constructor argument that is itself an application or a negative
+    // number is parenthesised; a nullary one, a literal and a list are not.
+    #[test]
+    fn a_compound_constructor_argument_is_parenthesised() {
+        type M = IpeMaybe<i64>;
+        assert_eq!(
+            IpeMaybe::Just(IpeMaybe::Just(1i64)).ipe_show(),
+            "Just (Just 1)"
+        );
+        assert_eq!(IpeMaybe::Just(M::Nothing).ipe_show(), "Just Nothing");
+        assert_eq!(IpeMaybe::Just(-1i64).ipe_show(), "Just (-1)");
+        assert_eq!(IpeMaybe::Just(vec![1i64]).ipe_show(), "Just [ 1 ]");
+        assert_eq!(
+            IpeMaybe::Just("A b".to_string()).ipe_show(),
+            r#"Just "A b""#
+        );
+        assert_eq!(IpeMaybe::Just(()).ipe_show(), "Just ()");
+        assert_eq!(vec![IpeMaybe::Just(-1i64)].ipe_show(), "[ Just (-1) ]");
+    }
+
+    // A nested String or Char is the literal the lexer reads back; the other
+    // literal kind's delimiter stays bare.
+    #[test]
+    fn a_nested_text_is_an_escaped_literal() {
+        let text = "q\"uo'te\\ \n\t\r\0".to_string();
+        assert_eq!(text.ipe_show(), text);
+        assert_eq!(vec![text].ipe_show(), r#"[ "q\"uo'te\\ \n\t\r\0" ]"#);
+        assert_eq!(vec!['\'', '"', 'x'].ipe_show(), r#"[ '\'', '"', 'x' ]"#);
+    }
+
+    // Carrying a secret inside a container or constructor changes nothing: the
+    // marker is all that renders.
+    #[cfg(feature = "secret")]
+    #[test]
+    fn a_nested_secret_stays_redacted() {
+        let secret = || crate::secret::secret_from_string("S3CR3T".to_owned());
+        let listed = vec![secret()].ipe_show();
+        assert_eq!(listed, "[ <redacted> ]");
+        let wrapped: IpeResult<String, _> = IpeResult::Ok((secret(), secret()));
+        let shown = wrapped.ipe_show();
+        assert!(!shown.contains("S3CR3T"), "{shown}");
+        assert_eq!(shown, "Ok ( <redacted>, <redacted> )");
     }
 
     // Bytes render their length, never a byte of their content.

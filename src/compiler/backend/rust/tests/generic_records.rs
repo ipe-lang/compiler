@@ -220,7 +220,7 @@ fn synthesises_generic_struct_and_signatures() -> DResult<()> {
         out.contains(
             "impl<T1: IpeStringify> IpeStringify for RecValue<T1> {\n    \
              fn ipe_show(&self) -> String {\n        \
-             format!(\"{{{}}}\", IpeStringify::ipe_show(&self.value))\n"
+             format!(\"{{ value = {} }}\", IpeStringify::ipe_field(&self.value))\n"
         ),
         "generic IpeStringify impl missing or wrong:\n{out}"
     );
