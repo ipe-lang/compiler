@@ -557,22 +557,20 @@ shrinkLoop fuzzer property pass progressed steps evaluations value choices reaso
                             shrinkLoop fuzzer property (Delete size (start + 1)) progressed steps (evaluations + 1) value choices reason
 
             Zero size start ->
-                if start + size > List.length choices then
-                    shrinkLoop fuzzer property (nextBlockPass False size) progressed steps evaluations value choices reason
+                case zeroableFrom size start (List.drop start choices) of
+                    Nothing ->
+                        shrinkLoop fuzzer property (nextBlockPass False size) progressed steps evaluations value choices reason
 
-                else if List.all (\c -> c == 0) (List.take size (List.drop start choices)) then
-                    shrinkLoop fuzzer property (Zero size (start + 1)) progressed steps evaluations value choices reason
+                    Just at ->
+                        case attempt fuzzer property choices (List.take at choices ++ List.repeat size 0 ++ List.drop (at + size) choices) of
+                            Just ( v, c, r ) ->
+                                shrinkLoop fuzzer property (Zero size at) True (steps + 1) (evaluations + 1) v c r
 
-                else
-                    case attempt fuzzer property choices (List.take start choices ++ List.repeat size 0 ++ List.drop (start + size) choices) of
-                        Just ( v, c, r ) ->
-                            shrinkLoop fuzzer property pass True (steps + 1) (evaluations + 1) v c r
-
-                        Nothing ->
-                            shrinkLoop fuzzer property (Zero size (start + 1)) progressed steps (evaluations + 1) value choices reason
+                            Nothing ->
+                                shrinkLoop fuzzer property (Zero size (at + 1)) progressed steps (evaluations + 1) value choices reason
 
             Search index lo ->
-                case List.head (List.drop index choices) of
+                case searchableFrom index lo (List.drop index choices) of
                     Nothing ->
                         if progressed then
                             shrinkLoop fuzzer property (Delete 8 0) False steps evaluations value choices reason
@@ -580,21 +578,59 @@ shrinkLoop fuzzer property pass progressed steps evaluations value choices reaso
                         else
                             Shrunk value choices reason steps False
 
-                    Just hi ->
-                        if lo >= hi then
-                            shrinkLoop fuzzer property (Search (index + 1) 0) progressed steps evaluations value choices reason
+                    Just ( at, from, hi ) ->
+                        let
+                            mid =
+                                from + (hi - from) // 2
+                        in
+                        case attempt fuzzer property choices (List.take at choices ++ (mid :: List.drop (at + 1) choices)) of
+                            Just ( v, c, r ) ->
+                                shrinkLoop fuzzer property (Search at from) True (steps + 1) (evaluations + 1) v c r
 
-                        else
-                            let
-                                mid =
-                                    lo + (hi - lo) // 2
-                            in
-                            case attempt fuzzer property choices (List.take index choices ++ (mid :: List.drop (index + 1) choices)) of
-                                Just ( v, c, r ) ->
-                                    shrinkLoop fuzzer property pass True (steps + 1) (evaluations + 1) v c r
+                            Nothing ->
+                                shrinkLoop fuzzer property (Search at (mid + 1)) progressed steps (evaluations + 1) value choices reason
 
-                                Nothing ->
-                                    shrinkLoop fuzzer property (Search index (mid + 1)) progressed steps (evaluations + 1) value choices reason
+
+-- The first block start at or after `start` whose `size` choices are not all
+-- zero, given the choices from `start` on; `Nothing` when no full block is
+-- left. One walk, so skipping zeroed blocks costs no evaluation and no rescan.
+zeroableFrom : Int -> Int -> List Int -> Maybe Int
+zeroableFrom size start rest =
+    let
+        block =
+            List.take size rest
+    in
+    if List.length block < size then
+        Nothing
+
+    else if List.all (\c -> c == 0) block then
+        case rest of
+            [] ->
+                Nothing
+
+            _ :: tail ->
+                zeroableFrom size (start + 1) tail
+
+    else
+        Just start
+
+
+-- The next choice the binary search still narrows, given the choices from
+-- `index` on and the smallest value not yet ruled out at `index`: its index,
+-- that smallest value, and the choice itself. A choice already at its smallest
+-- is passed over in the same walk.
+searchableFrom : Int -> Int -> List Int -> Maybe ( Int, Int, Int )
+searchableFrom index lo rest =
+    case rest of
+        [] ->
+            Nothing
+
+        hi :: tail ->
+            if lo >= hi then
+                searchableFrom (index + 1) 0 tail
+
+            else
+                Just ( index, lo, hi )
 
 
 -- The pass after a block pass of `size` reaches the end of the choices: the
