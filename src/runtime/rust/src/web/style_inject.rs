@@ -11,8 +11,9 @@
 //! Pre-condition: `assign_ipe_ids` has stamped a `ipe-id` attr on every
 //! element. Post-condition: every marker attr is stripped (even on no-match, so
 //! an empty marker never leaks as an inert `data-*`) and a `<style>` child is
-//! prepended (or sibling-hoisted after a void element), carrying its own
-//! `ipe-id` so a later change to its CSS reaches the client as a patch.
+//! prepended, carrying its own `ipe-id` so a later change to its CSS reaches the
+//! client as a patch. Under an element that keeps no `<style>` (see
+//! `bars_style`), the block is hoisted after the outermost such element.
 //!
 //! SECURITY: the `<style>` body is emitted as an `HRaw` node (CSS cannot be
 //! entity-escaped without breaking it). The marker attrs are raw Strings a
@@ -31,21 +32,25 @@
 //! (matches  idempotency contract), a belt-and-braces against a missed
 //! call site.
 
-use crate::html::{Attribute, Html, is_void};
+use crate::html::{Attribute, Html, RAW_OR_RCDATA_TAGS, is_void};
 
-/// True for elements a scoped `<style>` must NOT be prepended into as a child.
-/// Covers void tags (they render no children) AND value-bearing tags whose
-/// children ARE their content: a `<textarea>`'s children are its text value and
-/// a `<select>`'s are its `<option>`s, so a child `<style>` would leak raw CSS
-/// into the field value / option list. A `<script>` or `<style>` is admitted
-/// only over trusted raw children (`crate::html::admit_element`), so a child
-/// `<style>` element would make the sink refuse the whole element. For all of
-/// these the injection pass hoists the `<style>` to a sibling slot instead.
-/// Names match without regard to ASCII case, as the tag gate's do.
-fn takes_no_style_child(tag: &str) -> bool {
+/// True when no `<style>` element may be written in the subtree of a `tag`
+/// element, the element itself included.
+///
+/// A void element has no children. An RCDATA or RAWTEXT element reads a
+/// `<style>` child as its text. A `<script>` or `<style>` is admitted only over
+/// trusted raw children (`crate::html::admit_element`). Inside a `<select>`,
+/// `<optgroup>` or `<option>` the parser drops the `<style>` tag and keeps the
+/// CSS as label text; a `<colgroup>` is closed by it; under `<math>` it is not
+/// a style element. Names match without regard to ASCII case, as the tag gate's
+/// do.
+fn bars_style(tag: &str) -> bool {
     is_void(tag)
-        || ["textarea", "select", "script", "style"]
+        || RAW_OR_RCDATA_TAGS
             .iter()
+            .chain(&[
+                "script", "style", "select", "optgroup", "option", "colgroup", "math",
+            ])
             .any(|t| tag.eq_ignore_ascii_case(t))
 }
 
@@ -53,8 +58,8 @@ fn takes_no_style_child(tag: &str) -> bool {
 ///
 /// Each kind owns its marker attrs, the owner attr its block carries, and the
 /// segment that names its block's `ipe-id`; [`StyleBlock::ALL`] lists every kind,
-/// so the passes and the tree-root marker strip read one table.
-#[derive(Clone, Copy)]
+/// so every consumer reads one table.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum StyleBlock {
     MediaQuery,
     PseudoClass,
@@ -63,7 +68,7 @@ enum StyleBlock {
 }
 
 impl StyleBlock {
-    /// Every kind, in the fixed pass order.
+    /// Every kind, in the fixed pass order (the declaration order `Ord` reads).
     const ALL: [Self; 4] = [
         Self::MediaQuery,
         Self::PseudoClass,
@@ -142,65 +147,61 @@ const MAX_STYLE_DEPTH: usize = 1024;
 ///
 /// The walk visits each element once and builds all of its blocks from the
 /// [`StyleBlock::ALL`] table, so its cost does not grow with the number of
-/// kinds. Each kind reads and strips only its own markers, so one element's
-/// blocks are independent of each other, and placing them in reverse `ALL`
-/// order (the last kind's block first) yields the same tree as one walk per
-/// kind run in `ALL` order.
+/// kinds. Each kind reads and strips only its own markers, and blocks are
+/// placed in reverse `ALL` order, so the tree equals the one built by one walk
+/// per kind run in `ALL` order.
+///
+/// A tree root that bars `<style>` has no parent to take the blocks of its
+/// subtree: they are dropped, and the markers are still stripped. `Ui.layout`
+/// wraps every view it renders in a `<div>`, so its trees never have such a root.
 pub fn apply_style_injections<M>(node: &mut Html<M>) {
-    inject_pass(node, 0);
-    // An element that takes no style child (void, or value-bearing
-    // textarea/select) at the TREE ROOT is never self-handled (inject_pass skips
-    // its self-build) and has no parent to hoist a sibling <style> after it. Its
-    // markers would therefore survive the walk and leak as inert data-* attrs,
-    // breaking the post-condition. Strip them here. The CSS is necessarily
-    // dropped — such a root has nowhere to carry a <style> node. (The same node
-    // WITH a parent is unaffected: the parent's loop still finds its markers
-    // intact and hoists.)
-    if let Html::HElement(t, attrs, _) = node
-        && takes_no_style_child(t)
-    {
-        for kind in StyleBlock::ALL {
-            strip_markers(attrs, kind.markers());
-        }
-    }
+    drop(inject_pass(node, false, 0));
 }
+
+/// The blocks a subtree built but could not hold, in document order.
+type Pending<M> = Vec<(StyleBlock, Html<M>)>;
 
 /// The style-injection walk over a subtree.
 ///
-/// A style-child-bearing element prepends its own blocks; a child that takes no
-/// style child of its own gets its blocks hoisted into the sibling slots right
-/// after it (its own self-build is skipped).
-fn inject_pass<M>(node: &mut Html<M>, depth: usize) {
+/// An element that may hold a `<style>` prepends its own blocks and takes each
+/// child's pending blocks into the sibling slots right after that child. One
+/// under a barring element (`barred`, or its own tag) places nothing and returns
+/// every block of its subtree to its parent.
+fn inject_pass<M>(node: &mut Html<M>, barred: bool, depth: usize) -> Pending<M> {
     // Stack-overflow guard: stop descending a pathologically deep tree (deeper
     // nodes keep their markers — a truncated injection beats a process abort).
     if depth >= MAX_STYLE_DEPTH {
-        return;
+        return Vec::new();
     }
     let (tag, attrs, kids) = match node {
         Html::HElement(t, a, k) => (t, a, k),
-        _ => return,
+        _ => return Vec::new(),
     };
-    // Style-child-bearing self: build + prepend the style children
-    // (build_style_node strips the markers regardless of outcome). Elements
-    // that take no style child (void, or value-bearing textarea/select) are
-    // hoisted by the parent below.
-    let own = if takes_no_style_child(tag) {
-        no_style_blocks()
-    } else {
-        build_style_blocks(attrs)
-    };
+    let barred = barred || bars_style(tag);
+    // `build_style_node` strips the markers whether or not it builds a block.
+    let own = StyleBlock::ALL
+        .into_iter()
+        .zip(build_style_blocks(attrs))
+        .rev()
+        .filter_map(|(kind, block)| block.map(|b| (kind, b)));
+    if barred {
+        let mut pending: Pending<M> = own.collect();
+        for child in kids.iter_mut() {
+            pending.extend(inject_pass(child, true, depth + 1));
+        }
+        return pending;
+    }
     let mut out: Vec<Html<M>> = Vec::with_capacity(kids.len());
-    out.extend(own.into_iter().rev().flatten());
+    out.extend(own.map(|(_, block)| block));
     for mut child in std::mem::take(kids) {
-        inject_pass(&mut child, depth + 1);
-        let hoisted = match &mut child {
-            Html::HElement(ct, ca, _) if takes_no_style_child(ct) => build_style_blocks(ca),
-            _ => no_style_blocks(),
-        };
+        let mut pending = inject_pass(&mut child, false, depth + 1);
         out.push(child);
-        out.extend(hoisted.into_iter().rev().flatten());
+        // Stable: within one kind the blocks keep document order.
+        pending.sort_by_key(|(kind, _)| std::cmp::Reverse(*kind));
+        out.extend(pending.into_iter().map(|(_, block)| block));
     }
     *kids = out;
+    Vec::new()
 }
 
 /// One optional block per kind, slotted in [`StyleBlock::ALL`] order.
@@ -274,7 +275,7 @@ fn is_selector_safe_ipe_id(id: &str) -> bool {
     !id.is_empty()
         && id
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.' | b'!'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.'))
 }
 
 /// Read an attribute's value by key (owned clone — values are short and this
@@ -778,7 +779,16 @@ mod tests {
     /// `[ipe-id="…"]` selector: no style block, markers still stripped.
     #[test]
     fn forged_ipe_id_outside_the_stamper_charset_gets_no_style_block() {
-        for forged in ["x\"]{}*{color:red}[a=\"", "a]", "a{", "a\\22", "a<b", ""] {
+        for forged in [
+            "x\"]{}*{color:red}[a=\"",
+            "a]",
+            "a{",
+            "a\\22",
+            "a\\",
+            "a<b",
+            "r_0_!x",
+            "",
+        ] {
             let mut tree: Html<()> = Html::HElement(
                 "button".to_string(),
                 vec![
@@ -799,11 +809,11 @@ mod tests {
                 _ => panic!("expected element"),
             }
         }
-        // A stamper-shaped id (keyed, dotted, doctype pseudo-tag) still styles.
+        // A stamper-shaped id (keyed, escaped doctype pseudo-tag) still styles.
         let mut tree: Html<()> = Html::HElement(
             "button".to_string(),
             vec![
-                attr("ipe-id", "r_0_!doctype-wrapper_0_li.x:k-1"),
+                attr("ipe-id", "r_0_.21doctype-wrapper_0_li.x:k-1"),
                 attr("data-ipe-pc-rules", "h|color: red"),
             ],
             vec![],
@@ -961,6 +971,76 @@ mod tests {
         }
     }
 
+    /// A `<style>` inside `<select>` is dropped by the parser and its CSS
+    /// becomes label text: the block of an `<option>`, grouped or not, is
+    /// hoisted after the `<select>` (CI job `runtime-full-features`).
+    #[test]
+    fn option_styles_are_hoisted_out_of_the_select() {
+        use crate::html::render_html;
+        let option = |id: &str| marked("option", Some(id), &[PC], vec![]);
+        let mut tree = marked(
+            "div",
+            Some("r"),
+            &[],
+            vec![marked(
+                "select",
+                Some("r_0_select"),
+                &[TR],
+                vec![
+                    option("r_0_select_0_option"),
+                    marked(
+                        "optgroup",
+                        Some("r_0_select_1_optgroup"),
+                        &[PC],
+                        vec![option("r_0_select_1_optgroup_0_option")],
+                    ),
+                ],
+            )],
+        );
+        apply_style_injections(&mut tree);
+        let out = render_html(&tree);
+        let (inside, after) = out.split_at(out.find("</select>").unwrap_or(out.len()));
+        assert!(!inside.contains("<style"), "{out}");
+        assert_eq!(after.matches("<style").count(), 4, "{out}");
+        for owner in [
+            "r_0_select_0_option",
+            "r_0_select_1_optgroup",
+            "r_0_select_1_optgroup_0_option",
+        ] {
+            let selector = format!("[ipe-id=\"{owner}\"]:hover");
+            assert!(after.contains(&selector), "{selector}: {out}");
+        }
+        assert!(!leaks_marker(&tree), "{tree:?}");
+    }
+
+    /// Every element under a barring one, at any depth, hands its blocks up.
+    #[test]
+    fn no_style_is_written_anywhere_under_a_barring_element() {
+        for tag in [
+            "SELECT", "noscript", "iframe", "textarea", "math", "colgroup",
+        ] {
+            let styled = marked("span", Some("r_0_x_0_b_0_span"), &[PC], vec![]);
+            let bar = marked(
+                tag,
+                Some("r_0_x"),
+                &[],
+                vec![marked("b", Some("r_0_x_0_b"), &[], vec![styled])],
+            );
+            let mut tree = marked("div", Some("r"), &[], vec![bar]);
+            apply_style_injections(&mut tree);
+            let Html::HElement(_, _, kids) = &tree else {
+                assert!(matches!(tree, Html::HElement(..)), "{tag}: {tree:?}");
+                return;
+            };
+            assert_eq!(kids.len(), 2, "{tag}: {tree:?}");
+            assert!(
+                matches!(kids.get(1), Some(Html::HElement(t, _, _)) if t == "style"),
+                "{tag}: {tree:?}"
+            );
+            assert_eq!(count_styles(&tree), 1, "{tag}: {tree:?}");
+        }
+    }
+
     #[test]
     fn void_root_strips_its_markers() {
         // A void element at the tree root has no parent to hoist a sibling style
@@ -1047,7 +1127,8 @@ mod tests {
         let mut html = ui_layout(vec![pseudo], Element::Text("hi".to_owned()));
         assign_ipe_ids(&mut html, "r");
         apply_style_injections(&mut html);
-        let out = render_html(&html);
+        // The runtime's own sheet has a `body` rule; only author CSS is judged.
+        let out = render_html(&html).replace(crate::page_style::UI_CSS, "");
         assert!(
             !out.contains("body {") && !out.contains("body{") && !out.contains("display:none"),
             "page-wide selector must not survive the collector gate: {out}"
@@ -1585,42 +1666,44 @@ mod tests {
     /// fused walk must reproduce byte for byte.
     fn reference_apply(node: &mut Html<()>) {
         for kind in StyleBlock::ALL {
-            reference_pass(node, kind, 0);
-        }
-        if let Html::HElement(t, attrs, _) = node
-            && takes_no_style_child(t)
-        {
-            for kind in StyleBlock::ALL {
-                strip_markers(attrs, kind.markers());
-            }
+            drop(reference_pass(node, kind, false, 0));
         }
     }
 
-    /// One kind's walk: prepend the element's own block, hoist a block after
-    /// each child that takes no style child.
-    fn reference_pass(node: &mut Html<()>, kind: StyleBlock, depth: usize) {
+    /// One kind's walk: returns the blocks the subtree under `node` could not
+    /// hold.
+    fn reference_pass(
+        node: &mut Html<()>,
+        kind: StyleBlock,
+        barred: bool,
+        depth: usize,
+    ) -> Vec<Html<()>> {
         if depth >= MAX_STYLE_DEPTH {
-            return;
+            return Vec::new();
         }
         let Html::HElement(tag, attrs, kids) = node else {
-            return;
+            return Vec::new();
         };
-        if !takes_no_style_child(tag)
-            && let Some(style) = build_style_node(attrs, kind)
-        {
-            kids.insert(0, style);
-        }
+        let barred = barred || bars_style(tag);
+        let own = build_style_node(attrs, kind);
         let mut out = Vec::with_capacity(kids.len());
+        let mut pending = Vec::new();
+        if barred {
+            pending.extend(own);
+        } else {
+            out.extend(own);
+        }
         for mut child in std::mem::take(kids) {
-            reference_pass(&mut child, kind, depth + 1);
-            let hoist = match &mut child {
-                Html::HElement(ct, ca, _) if takes_no_style_child(ct) => build_style_node(ca, kind),
-                _ => None,
-            };
+            let up = reference_pass(&mut child, kind, barred, depth + 1);
             out.push(child);
-            out.extend(hoist);
+            if barred {
+                pending.extend(up);
+            } else {
+                out.extend(up);
+            }
         }
         *kids = out;
+        pending
     }
 
     /// Inject `tree` with the fused walk and with the reference.
@@ -1757,7 +1840,7 @@ mod tests {
         assert_eq!(twice, once);
     }
 
-    /// Roots that take no style child lose their markers; empty or
+    /// Roots that bar `<style>` lose their markers; empty or
     /// marker-free roots stay as they are.
     #[test]
     fn fused_walk_matches_one_walk_per_kind_at_the_root() {

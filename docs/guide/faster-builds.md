@@ -258,7 +258,7 @@ via a recompile rather than an in-place patch.
 For `Ipe.Tea.Web` apps, `ipe dev watch` surfaces build results directly in the
 browser via the existing status banner at the bottom of the page:
 
-- **Success** — a green "Reloaded ✓" toast appears briefly (auto-hides after
+- **Success** — a green "Updated!" toast appears briefly (auto-hides after
   ~1.5 s) after the page reloads following a successful rebuild.
 - **Failure** — a red "Recompilation failed · &lt;first error line&gt;" banner
   appears and stays pinned until the next successful build clears it. No reload

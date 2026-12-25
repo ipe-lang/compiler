@@ -7,7 +7,7 @@ composition of these builders, not markup you write by hand.
 
 ## The mental model
 
-Three knots.
+Four knots.
 
 - **Layout is composition, not markup.** `row` places its children along the
   horizontal axis, `column` along the vertical, and `el` wraps a single child.
@@ -23,6 +23,14 @@ Three knots.
   an element. When the event fires in the browser, the runtime routes that exact
   `Msg` back through your `update`. The view is a pure function of the model; the
   only way it changes is a `Msg` updating the model.
+- **Your styles beat the runtime's.** Every style the runtime writes sits in the
+  CSS cascade layer `ipe`, declared first on every page, so any stylesheet of
+  yours, layered or not, wins over it. A page built with `Ipe.Html` alone keeps
+  the browser's default styles; `Ui.layout` adds the neutralised defaults its
+  layout model needs. To use an existing design system, serve its stylesheet
+  from the app's own origin and link it with `Head.link`
+  ([web page head](web-head.md)). Cascade layers need Chromium 99, Firefox 97,
+  or Safari 15.4 or newer; on Android, an up-to-date System WebView.
 
 ## A worked example: a counter view
 
@@ -136,7 +144,7 @@ since the browser gives them no sandbox; use `iframe`. Framed content in
 `Ipe.Html.Unsafe.unsafeRaw` markup is the author's to sandbox.
 
 **Focus ring.** The runtime injects a visible focus ring — a 3 px solid accent
-outline with a white halo — into every page via the global CSS reset. The ring
+outline with a white halo — into every page, in the `ipe` layer. The ring
 appears only on `:focus-visible` (keyboard focus), not on mouse clicks. It meets
 the WCAG 2.2 non-text contrast requirement (3:1) against any background through
 the two-layer technique: the accent ring on light backgrounds, the white halo on

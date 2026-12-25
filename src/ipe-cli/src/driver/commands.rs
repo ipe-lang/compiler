@@ -1697,7 +1697,7 @@ pub fn compile_and_finalize_native_build(
             .map_or(CargoTarget::Host, |plan| CargoTarget::Static(plan.triple)),
         target_dir: &target_dir,
         output: CargoOutput::Human(Verbosity::of_quiet(quiet)),
-        what: "the emitted program",
+        what: crate::cargo_step::EMITTED_PROGRAM,
         runtime: runtime_context,
     };
     let artifacts = build.artifact_dir();
@@ -3955,7 +3955,7 @@ pub fn run_run_with_args(args: cli_args::RunArgs) -> Result<(), CliError> {
             .map_or(CargoTarget::Host, |plan| CargoTarget::Static(plan.triple)),
         target_dir: &target_dir,
         output: CargoOutput::Human(Verbosity::of_quiet(args.quiet)),
-        what: "the emitted program",
+        what: crate::cargo_step::EMITTED_PROGRAM,
         runtime: runtime_context,
     };
     let artifacts = build.artifact_dir();

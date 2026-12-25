@@ -1880,7 +1880,8 @@ fn render_node<M: Clone>(
 
 /// Flatten the visible text of a `Ipe.Html` node (for the `Ui.html` raw escape
 /// hatch rendered in a terminal): concatenate `HText`/`HRaw` leaves, recursing
-/// into elements. Markup/attrs are dropped — the terminal shows text only.
+/// into elements. Markup/attrs are dropped — the terminal shows text only, so a
+/// `<style>` or `<script>` body is never printed.
 fn html_text<M>(h: &Html<M>) -> String {
     let _depth = match DepthGuard::enter() {
         Some(g) => g,
@@ -1892,6 +1893,11 @@ fn html_text<M>(h: &Html<M>) -> String {
     match h {
         Html::HText(t) => t.chars().map(sanitize_rune).collect(),
         Html::HRaw(r) => r.chars().map(sanitize_rune).collect(),
+        Html::HElement(tag, _, _)
+            if tag.eq_ignore_ascii_case("style") || tag.eq_ignore_ascii_case("script") =>
+        {
+            String::new()
+        }
         Html::HElement(_, _, kids) => kids.iter().map(html_text).collect::<Vec<_>>().join(""),
     }
 }
@@ -4045,5 +4051,28 @@ mod tests {
         // Bold is the ONLY code left: the palette codes (`32`/`44`) and the RGB
         // fallback are both dropped, not merely the RGB path.
         assert_eq!(out, "\x1b[1m", "{out}");
+    }
+
+    /// A `<style>` or `<script>` body inside `Ui.html` is not visible text (CI
+    /// job `runtime-full-features-run`).
+    #[test]
+    fn raw_text_elements_print_nothing_in_a_terminal() {
+        let raw = |tag: &str, body: &str| {
+            Html::<()>::HElement(
+                tag.to_owned(),
+                Vec::new(),
+                vec![Html::HRaw(body.to_owned())],
+            )
+        };
+        let tree = Html::HElement(
+            "div".to_owned(),
+            Vec::new(),
+            vec![
+                raw("style", "a{color:red}"),
+                raw("SCRIPT", "x()"),
+                Html::HText("shown".to_owned()),
+            ],
+        );
+        assert_eq!(html_text(&tree), "shown");
     }
 }

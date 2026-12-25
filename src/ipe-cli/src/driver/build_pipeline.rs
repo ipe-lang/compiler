@@ -2812,9 +2812,9 @@ impl EmittedCrate {
     /// with any other floor line.
     pub fn dev_marked(&self) -> Result<DevMarkedCrate<'_>, CliError> {
         match self.floor {
-            crate::run_sandbox::EmitFloor::DevelopmentMarker => Ok(DevMarkedCrate {
-                path: self.dir.path(),
-            }),
+            crate::run_sandbox::EmitFloor::DevelopmentMarker => {
+                Ok(DevMarkedCrate { dir: &self.dir })
+            }
             floor @ (crate::run_sandbox::EmitFloor::ReleaseFloorAtBuild
             | crate::run_sandbox::EmitFloor::NoNativeBinary) => Err(floor_mismatch_bug(
                 "ipe_cli::EmittedCrate::dev_marked",
@@ -2839,21 +2839,27 @@ impl EmittedCrate {
 /// a development cargo step outside the floored build may compile.
 #[derive(Clone, Copy, Debug)]
 pub struct DevMarkedCrate<'a> {
-    path: &'a Path,
+    dir: &'a OwnedDir,
 }
 
 impl<'a> DevMarkedCrate<'a> {
     /// The crate directory's path.
     #[must_use]
-    pub const fn path(&self) -> &'a Path {
-        self.path
+    pub fn path(&self) -> &'a Path {
+        self.dir.path()
     }
 
-    /// A witness over a hand-staged directory, for unit tests.
+    /// The claimed directory the crate was written into.
+    #[must_use]
+    pub const fn dir(&self) -> &'a OwnedDir {
+        self.dir
+    }
+
+    /// A witness over a hand-staged claimed directory, for unit tests.
     #[cfg(test)]
     #[must_use]
-    pub(crate) const fn assume(path: &'a Path) -> Self {
-        Self { path }
+    pub(crate) const fn assume(dir: &'a OwnedDir) -> Self {
+        Self { dir }
     }
 }
 
