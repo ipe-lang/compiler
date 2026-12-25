@@ -284,9 +284,9 @@ const fn wasm_backend(interner: &Interner, mask: u32) -> RustBackend<'_> {
     RustBackend::new(interner)
         .with_target(Target::WasmClient)
         .with_build_intent(intent_for_mask(mask))
-        .with_runtime_dep(Some(RuntimeDep {
-            content: RuntimeContentId::from_digest_bytes([0; 16]),
-        }))
+        .with_runtime_dep(Some(RuntimeDep::bundled(
+            RuntimeContentId::from_digest_bytes([0; 16]),
+        )))
 }
 
 #[allow(clippy::expect_used)]

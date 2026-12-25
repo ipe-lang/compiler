@@ -516,9 +516,9 @@ mod tests {
                     .unwrap_or_else(ipe_backend_rust::ServerOrigins::none),
                 frame_origins: ipe_backend_rust::FrameOriginEntries::none(),
                 wasm_hydrate_mode: true,
-                runtime_dep: Some(ipe_backend_rust::RuntimeDep {
-                    content: ipe_backend_rust::RuntimeContentId::from_digest_bytes([3; 16]),
-                }),
+                runtime_dep: Some(ipe_backend_rust::RuntimeDep::bundled(
+                    ipe_backend_rust::RuntimeContentId::from_digest_bytes([3; 16]),
+                )),
                 debugger: true,
                 crate_name: pinned("second"),
                 hot_appearance: true,

@@ -716,9 +716,9 @@ fn watch_runtime_dep(
 ) -> Result<Option<ipe_backend_rust::RuntimeDep>, CliError> {
     crate::driver::refuse_debugger_without_runtime_dep(opts.debugger, opts.runtime_emit)?;
     match opts.runtime_emit {
-        crate::RuntimeEmit::Linked => Ok(Some(ipe_backend_rust::RuntimeDep {
-            content: opts.runtime.content_id()?,
-        })),
+        crate::RuntimeEmit::Linked => Ok(Some(ipe_backend_rust::RuntimeDep::bundled(
+            opts.runtime.content_id()?,
+        ))),
         crate::RuntimeEmit::Vendored => Ok(None),
     }
 }

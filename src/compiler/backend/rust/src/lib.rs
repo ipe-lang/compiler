@@ -497,13 +497,11 @@ impl CrateIdentity {
 
 /// The dependency-model emit selector.
 ///
-/// When present, the emitted project declares the runtime as a cargo dependency
-/// with a relative path (`ipe_runtime_dep/`) and a [`runtime_features`]-selected
-/// feature list; it vendors no runtime source into `src/ipe_runtime/`. The driver
-/// bundles the embedded runtime source tree under `ipe_runtime_dep/` alongside the
-/// emitted crate so the relative path dep resolves in any environment (cross-
-/// compiler container, offline, CI) without a host-absolute path. Absent (the
-/// default) emits the byte-identical vendored-source project.
+/// When present, the emitted project declares the runtime as a cargo path
+/// dependency with a [`runtime_features`]-selected feature list; it vendors no
+/// runtime source into `src/ipe_runtime/`. Where that path points is the
+/// [`RuntimeDepPlacement`]. Absent (the default) emits the byte-identical
+/// vendored-source project.
 ///
 /// The `content` field names the bytes of the runtime crate the dependency
 /// resolves to; it keys the emit settings and never reaches an emitted byte.
@@ -511,6 +509,70 @@ impl CrateIdentity {
 pub struct RuntimeDep {
     /// The content identity of the runtime crate the emitted project links.
     pub content: RuntimeContentId,
+    /// Where the runtime crate the manifest names lives.
+    pub placement: RuntimeDepPlacement,
+}
+
+impl RuntimeDep {
+    /// The dependency on the runtime `content`, bundled beside the emitted crate.
+    #[must_use]
+    pub const fn bundled(content: RuntimeContentId) -> Self {
+        Self {
+            content,
+            placement: RuntimeDepPlacement::Bundled,
+        }
+    }
+}
+
+/// The directory, relative to the emitted crate, a bundled runtime is written to.
+pub const BUNDLED_RUNTIME_DIR: &str = "ipe_runtime_dep";
+
+/// Where the runtime crate a dependency-model manifest names lives.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RuntimeDepPlacement {
+    /// Bundled beside the emitted crate under [`BUNDLED_RUNTIME_DIR`], so the
+    /// project builds wherever its directory is copied (container, offline, CI).
+    Bundled,
+    /// A runtime directory shared by the projects of one user, named by its
+    /// absolute path, so cargo compiles the runtime once per shared target.
+    Shared(TomlPath),
+}
+
+impl RuntimeDepPlacement {
+    /// The `path` value the manifest's runtime dependency carries, unescaped.
+    #[must_use]
+    pub fn manifest_path(&self) -> &str {
+        match self {
+            Self::Bundled => BUNDLED_RUNTIME_DIR,
+            Self::Shared(path) => path.as_str(),
+        }
+    }
+}
+
+/// An absolute, UTF-8 filesystem path a manifest can name.
+///
+/// Built only by [`TomlPath::absolute`], so a relative path, or one whose
+/// bytes are not text, has no representation. The manifest renderer escapes
+/// it as a TOML basic string; the text itself is kept verbatim.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TomlPath(String);
+
+impl TomlPath {
+    /// The manifest path naming `path`, or `None` when it is relative or not
+    /// valid UTF-8.
+    #[must_use]
+    pub fn absolute(path: &std::path::Path) -> Option<Self> {
+        if !path.is_absolute() {
+            return None;
+        }
+        path.to_str().map(|text| Self(text.to_owned()))
+    }
+
+    /// The path text, unescaped.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 /// The content identity of a runtime crate.

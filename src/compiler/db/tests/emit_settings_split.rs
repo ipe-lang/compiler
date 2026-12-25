@@ -152,9 +152,9 @@ const fn settings(debugger: bool, host: EmitHost) -> EmitSettings {
         server_origins: ipe_backend_rust::ServerOrigins::none(),
         frame_origins: ipe_backend_rust::FrameOriginEntries::none(),
         wasm_hydrate_mode: false,
-        runtime_dep: Some(RuntimeDep {
-            content: ipe_backend_rust::RuntimeContentId::from_digest_bytes([0; 16]),
-        }),
+        runtime_dep: Some(RuntimeDep::bundled(
+            ipe_backend_rust::RuntimeContentId::from_digest_bytes([0; 16]),
+        )),
         debugger,
         crate_name: CrateName::SingleFile,
         hot_appearance: false,

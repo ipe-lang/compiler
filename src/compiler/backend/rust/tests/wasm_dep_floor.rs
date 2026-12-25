@@ -102,9 +102,9 @@ fn emit_wasm_dep_cargo_toml() -> String {
     #[allow(clippy::expect_used)] // emit-must-succeed is the test's precondition
     RustBackend::new(&interner)
         .with_target(Target::WasmClient)
-        .with_runtime_dep(Some(RuntimeDep {
-            content: RuntimeContentId::from_digest_bytes([0; 16]),
-        }))
+        .with_runtime_dep(Some(RuntimeDep::bundled(
+            RuntimeContentId::from_digest_bytes([0; 16]),
+        )))
         .emit(&program)
         .expect("emit must succeed for a body-free wasm dep-model program")
         .cargo_toml

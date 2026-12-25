@@ -327,8 +327,14 @@ mod tests {
     fn client_shell_emit_changes_no_existing_project_output() {
         const TEMPLATE: &str = include_str!("../templates/Cargo.dep.toml");
         const ANCHOR: &str = "__IPE_RUNTIME_FEATURES__";
-        let Some((head, tail)) = TEMPLATE.split_once(ANCHOR) else {
-            assert!(TEMPLATE.contains(ANCHOR));
+        let template = TEMPLATE.replacen(
+            "\"__IPE_RUNTIME_PATH__\"",
+            &format!("\"{}\"", crate::BUNDLED_RUNTIME_DIR),
+            1,
+        );
+        assert_ne!(template, TEMPLATE, "the shell names the bundled runtime");
+        let Some((head, tail)) = template.split_once(ANCHOR) else {
+            assert!(template.contains(ANCHOR));
             return;
         };
         assert!(!tail.contains(ANCHOR));

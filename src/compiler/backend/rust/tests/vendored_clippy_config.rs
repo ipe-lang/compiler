@@ -115,9 +115,9 @@ fn dep_model_emits_carry_no_root_clippy_toml() {
     for target in [Target::Native, Target::WasmClient] {
         let got = emitted_root_clippy_toml(
             target,
-            Some(RuntimeDep {
-                content: RuntimeContentId::from_digest_bytes([0; 16]),
-            }),
+            Some(RuntimeDep::bundled(RuntimeContentId::from_digest_bytes(
+                [0; 16],
+            ))),
         );
         assert!(
             got.is_none(),

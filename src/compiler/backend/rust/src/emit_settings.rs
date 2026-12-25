@@ -9,7 +9,7 @@
 
 use crate::{
     BuildIntent, CargoPackageName, CrateIdentity, DbDriver, FfiEmit, MountBase, RuntimeDep,
-    ServedInstall, ServerOrigins, WebViewWindow,
+    RuntimeDepPlacement, ServedInstall, ServerOrigins, WebViewWindow,
 };
 use ipe_runtime_rust::encoding::{FrameOriginEntries, FrameOriginEntry};
 
@@ -272,9 +272,16 @@ impl EmitSettings {
         let mut payload = Vec::new();
         match runtime_dep {
             None => payload.push(0),
-            Some(dep) => {
+            Some(RuntimeDep { content, placement }) => {
                 payload.push(1);
-                push_framed(&mut payload, dep.content.as_bytes());
+                push_framed(&mut payload, content.as_bytes());
+                match placement {
+                    RuntimeDepPlacement::Bundled => payload.push(0),
+                    RuntimeDepPlacement::Shared(path) => {
+                        payload.push(1);
+                        push_framed(&mut payload, path.as_str().as_bytes());
+                    }
+                }
             }
         }
         emit_field(sink, FieldTag::RuntimeDep, &payload);
@@ -617,12 +624,56 @@ mod tests {
 
     /// The unconfigured settings linking a runtime whose digest is `bytes`.
     fn linked(bytes: [u8; 16]) -> EmitSettings {
+        linked_at(bytes, RuntimeDepPlacement::Bundled)
+    }
+
+    /// The unconfigured settings linking the runtime `bytes` at `placement`.
+    fn linked_at(bytes: [u8; 16], placement: RuntimeDepPlacement) -> EmitSettings {
         EmitSettings {
-            runtime_dep: Some(crate::RuntimeDep {
+            runtime_dep: Some(RuntimeDep {
                 content: crate::RuntimeContentId::from_digest_bytes(bytes),
+                placement,
             }),
             ..EmitSettings::unconfigured()
         }
+    }
+
+    /// The shared placement naming the absolute `path`.
+    fn shared(path: &str) -> Option<RuntimeDepPlacement> {
+        crate::TomlPath::absolute(std::path::Path::new(path)).map(RuntimeDepPlacement::Shared)
+    }
+
+    /// The placement keys the settings: a bundled and a shared runtime of the
+    /// same bytes, or two shared directories, never share an emit.
+    #[cfg(unix)]
+    #[test]
+    fn the_runtime_placement_splits_the_key() {
+        let base = [7_u8; 16];
+        let (Some(one), Some(two)) = (shared("/ipe/runtime/a"), shared("/ipe/runtime/b")) else {
+            assert!(shared("/ipe/runtime/a").is_some());
+            return;
+        };
+        let bundled = records(&linked(base));
+        let at_one = records(&linked_at(base, one.clone()));
+        assert_ne!(bundled, at_one);
+        assert_ne!(at_one, records(&linked_at(base, two)));
+        assert_eq!(at_one, records(&linked_at(base, one)));
+        let mut expected = vec![1_u8];
+        push_framed(&mut expected, &base);
+        expected.push(1);
+        push_framed(&mut expected, b"/ipe/runtime/a");
+        assert_eq!(
+            shared("/ipe/runtime/a").and_then(|p| runtime_dep_payload(&linked_at(base, p))),
+            Some(expected),
+        );
+    }
+
+    /// Only an absolute path has a manifest representation.
+    #[test]
+    fn a_relative_runtime_path_has_no_representation() {
+        assert_eq!(shared("ipe_runtime_dep"), None);
+        assert_eq!(shared(""), None);
+        assert_eq!(shared("./runtime"), None);
     }
 
     /// The `RuntimeDep` record of `settings`: its payload bytes.
@@ -648,10 +699,11 @@ mod tests {
         );
         let mut expected = vec![1_u8];
         push_framed(&mut expected, &base);
+        expected.push(0);
         assert_eq!(
             runtime_dep_payload(&linked(base)),
             Some(expected),
-            "the dependency record is the presence byte and the framed digest alone",
+            "the dependency record is the presence byte, the framed digest and the bundled placement alone",
         );
     }
 

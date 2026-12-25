@@ -166,6 +166,10 @@ const SITES: &[Site] = &[
     ),
     ("project_root/tree.rs", "write_file", SiteClass::NewFile),
     ("publish.rs", "run_curl_on", SiteClass::NewFile),
+    ("runtime_embed/shared.rs", "build", SiteClass::Cache),
+    ("runtime_embed/shared.rs", "discard", SiteClass::Cache),
+    ("runtime_embed/shared.rs", "fill", SiteClass::Cache),
+    ("runtime_embed/shared.rs", "set_aside", SiteClass::Cache),
     (
         "secret_file.rs",
         "OwnerDir::create_temp_for",

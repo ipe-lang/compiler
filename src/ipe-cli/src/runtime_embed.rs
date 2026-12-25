@@ -33,6 +33,8 @@ use ipe_fs_open::{ByteCap, EntryCap, EntryName, FileKind, HeldDir, OpenRefusal};
 
 use crate::CliError;
 
+pub(crate) mod shared;
+
 /// The runtime crate source tree, embedded at build time from the workspace
 /// `src/runtime/rust` directory (the crate ROOT, so the materialized tree is a
 /// self-contained buildable crate). `tests/` is present in the source tree but
@@ -86,16 +88,19 @@ struct CapturedRuntime {
     out: OnceLock<Result<BundledRuntime, BundleFault>>,
     /// The capture stamped for [`BundleRole::Scratch`], computed on first use.
     scratch: OnceLock<Result<BundledRuntime, BundleFault>>,
+    /// The capture stamped for the shared runtime directory, computed on first use.
+    shared: OnceLock<Result<BundledRuntime, BundleFault>>,
 }
 
 impl CapturedRuntime {
-    /// The capture stamped for `role`, computed once per command.
-    fn bundled(&self, role: BundleRole) -> Result<&BundledRuntime, CliError> {
-        let slot = match role {
-            BundleRole::Out => &self.out,
-            BundleRole::Scratch => &self.scratch,
+    /// The capture stamped as `stamp`, computed once per command.
+    fn bundled(&self, stamp: Stamp) -> Result<&BundledRuntime, CliError> {
+        let slot = match stamp {
+            Stamp::Out => &self.out,
+            Stamp::Scratch => &self.scratch,
+            Stamp::Shared => &self.shared,
         };
-        slot.get_or_init(|| self.tree.stamp(role))
+        slot.get_or_init(|| self.tree.stamp(stamp))
             .as_ref()
             .map_err(BundleFault::to_error)
     }
@@ -192,6 +197,7 @@ impl ProvenRoot {
                 tree,
                 out: OnceLock::new(),
                 scratch: OnceLock::new(),
+                shared: OnceLock::new(),
             }),
         })
     }
@@ -546,15 +552,15 @@ impl RuntimeTree {
         self.digest
     }
 
-    /// The tree bundled for `role`: the manifest's version stamped with the
-    /// role and the digest, dev dependencies removed.
+    /// The tree bundled as `stamp`: the manifest's version stamped with the
+    /// stamp's token and the digest, dev dependencies removed.
     ///
     /// # Errors
     /// [`BundleFault::Manifest`] when the manifest does not parse.
-    fn stamp(&self, role: BundleRole) -> Result<BundledRuntime, BundleFault> {
+    fn stamp(&self, stamp: Stamp) -> Result<BundledRuntime, BundleFault> {
         let mut files = self.files.clone();
         let stamped =
-            prepare_bundled_manifest(&self.raw_manifest, &stamped_version(role, self.digest))?;
+            prepare_bundled_manifest(&self.raw_manifest, &stamp_version(stamp, self.digest))?;
         files.insert(PathBuf::from(MANIFEST), stamped);
         Ok(BundledRuntime {
             files,
@@ -621,12 +627,38 @@ pub enum BundleRole {
     Scratch,
 }
 
-impl BundleRole {
-    /// The role's token in the stamped version.
+/// Which copy a bundled runtime is, stamped into its version: one per
+/// [`BundleRole`], plus the shared runtime directory every development build
+/// of the user links.
+///
+/// The shared copy is no emission role: it names no crate and no output
+/// directory, so it lives here and not in [`BundleRole`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stamp {
+    /// [`BundleRole::Out`].
+    Out,
+    /// [`BundleRole::Scratch`].
+    Scratch,
+    /// The shared runtime directory ([`shared::SharedRuntimeDir`]).
+    Shared,
+}
+
+impl From<BundleRole> for Stamp {
+    fn from(role: BundleRole) -> Self {
+        match role {
+            BundleRole::Out => Self::Out,
+            BundleRole::Scratch => Self::Scratch,
+        }
+    }
+}
+
+impl Stamp {
+    /// The stamp's token in the stamped version.
     const fn token(self) -> &'static str {
         match self {
             Self::Out => "out",
             Self::Scratch => "scratch",
+            Self::Shared => "shared",
         }
     }
 }
@@ -751,7 +783,12 @@ impl BundleFault {
 /// bundles differing in one byte or in role never share a compiled unit.
 #[must_use]
 pub fn stamped_version(role: BundleRole, digest: RuntimeDigest) -> String {
-    format!("{COMPILER_VERSION}+ipe.{}.{}", role.token(), digest.hex())
+    stamp_version(Stamp::from(role), digest)
+}
+
+/// [`stamped_version`] for any [`Stamp`].
+fn stamp_version(stamp: Stamp, digest: RuntimeDigest) -> String {
+    format!("{COMPILER_VERSION}+ipe.{}.{}", stamp.token(), digest.hex())
 }
 
 /// The `[lints.rust]` raises a bundled runtime manifest keeps.
@@ -870,20 +907,31 @@ fn digest_path(path: &Path) -> String {
 /// [`CliError::RuntimeMaterializeFailed`] when an embedded file is not UTF-8;
 /// [`CliError::BundledManifest`] when the embedded manifest does not parse.
 pub fn bundled_runtime(role: BundleRole) -> Result<&'static BundledRuntime, CliError> {
-    /// The bundle of `role`, stamped from the shared base.
-    fn stamp(role: BundleRole) -> Result<BundledRuntime, BundleFault> {
+    embedded_bundle(Stamp::from(role))
+}
+
+/// The embedded runtime crate bundled as `stamp`, computed once per stamp.
+///
+/// # Errors
+/// As [`bundled_runtime`].
+fn embedded_bundle(stamp: Stamp) -> Result<&'static BundledRuntime, CliError> {
+    /// The bundle of `stamp`, stamped from the shared base.
+    fn stamped(stamp: Stamp) -> Result<BundledRuntime, BundleFault> {
         unstamped_bundle()
             .as_ref()
             .map_err(Clone::clone)?
-            .stamp(role)
+            .stamp(stamp)
     }
     static OUT: LazyLock<Result<BundledRuntime, BundleFault>> =
-        LazyLock::new(|| stamp(BundleRole::Out));
+        LazyLock::new(|| stamped(Stamp::Out));
     static SCRATCH: LazyLock<Result<BundledRuntime, BundleFault>> =
-        LazyLock::new(|| stamp(BundleRole::Scratch));
-    match role {
-        BundleRole::Out => &OUT,
-        BundleRole::Scratch => &SCRATCH,
+        LazyLock::new(|| stamped(Stamp::Scratch));
+    static SHARED: LazyLock<Result<BundledRuntime, BundleFault>> =
+        LazyLock::new(|| stamped(Stamp::Shared));
+    match stamp {
+        Stamp::Out => &OUT,
+        Stamp::Scratch => &SCRATCH,
+        Stamp::Shared => &SHARED,
     }
     .as_ref()
     .map_err(BundleFault::to_error)
@@ -1124,9 +1172,23 @@ impl RuntimeSource {
     /// # Errors
     /// As [`bundled_runtime`].
     pub fn bundled(&self, role: BundleRole) -> Result<&BundledRuntime, CliError> {
+        self.stamped(Stamp::from(role))
+    }
+
+    /// The runtime crate the shared runtime directory holds, its manifest
+    /// stamped `shared` and with the content digest.
+    ///
+    /// # Errors
+    /// As [`bundled_runtime`].
+    pub fn shared_bundle(&self) -> Result<&BundledRuntime, CliError> {
+        self.stamped(Stamp::Shared)
+    }
+
+    /// The runtime crate this source bundles as `stamp`.
+    fn stamped(&self, stamp: Stamp) -> Result<&BundledRuntime, CliError> {
         match self {
-            Self::Embedded => bundled_runtime(role),
-            Self::Override(proven) => proven.captured.bundled(role),
+            Self::Embedded => embedded_bundle(stamp),
+            Self::Override(proven) => proven.captured.bundled(stamp),
         }
     }
 
@@ -1405,8 +1467,12 @@ mod tests {
 
     #[test]
     fn the_stamped_manifest_carries_the_stamp_and_no_dev_dependencies() {
-        for (role, token) in [(BundleRole::Out, "out"), (BundleRole::Scratch, "scratch")] {
-            let bundle = bundled_runtime(role).expect("bundle");
+        for (stamp, token) in [
+            (Stamp::Out, "out"),
+            (Stamp::Scratch, "scratch"),
+            (Stamp::Shared, "shared"),
+        ] {
+            let bundle = embedded_bundle(stamp).expect("bundle");
             let manifest = bundle
                 .files()
                 .get(Path::new(MANIFEST))
@@ -1422,7 +1488,7 @@ mod tests {
                 .expect("package.version");
             assert!(is_stamp_for(version, token), "{version}");
             assert!(semver::Version::parse(version).is_ok(), "{version}");
-            assert_eq!(version, stamped_version(role, bundle.digest()));
+            assert_eq!(version, stamp_version(stamp, bundle.digest()));
             // The bundle a build links declares the version `resolve` admits and
             // `ipe health` reports, so a build and its health check never name
             // two runtimes.
@@ -1496,8 +1562,8 @@ mod tests {
                 "precondition: the in-repo runtime manifest denies `{lint}`: {raw_raises:?}"
             );
         }
-        for role in [BundleRole::Out, BundleRole::Scratch] {
-            let bundle = bundled_runtime(role).expect("bundle");
+        for stamp in [Stamp::Out, Stamp::Scratch, Stamp::Shared] {
+            let bundle = embedded_bundle(stamp).expect("bundle");
             let manifest = bundle
                 .files()
                 .get(Path::new(MANIFEST))
@@ -1507,7 +1573,7 @@ mod tests {
                 vec!["unsafe_code = Some(\"deny\")".to_owned()],
                 "{}: the bundled runtime is a path dependency whose lints cargo does \
                  not cap; a rustc raise there fails a newer toolchain's user build",
-                role.token()
+                stamp.token()
             );
         }
     }

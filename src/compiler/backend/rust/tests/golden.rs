@@ -27,9 +27,9 @@ const BASICS_PROJECT_NAME: &str = "basics_00000000";
 fn dep_backend(interner: &Interner) -> RustBackend<'_> {
     RustBackend::new(interner)
         .with_project_name(BASICS_PROJECT_NAME)
-        .with_runtime_dep(Some(RuntimeDep {
-            content: RuntimeContentId::from_digest_bytes([0; 16]),
-        }))
+        .with_runtime_dep(Some(RuntimeDep::bundled(
+            RuntimeContentId::from_digest_bytes([0; 16]),
+        )))
 }
 
 /// Build the golden program:

@@ -819,7 +819,7 @@ pub struct Access {
 impl Access {
     /// The access the entry `meta` describes grants, judged for this process.
     #[cfg(unix)]
-    fn of(meta: &std::fs::Metadata) -> Self {
+    pub(crate) fn of(meta: &std::fs::Metadata) -> Self {
         use std::os::unix::fs::MetadataExt as _;
         Self {
             owner: Some(meta.uid()),
@@ -830,7 +830,7 @@ impl Access {
 
     /// The access the entry `meta` describes grants: none known on this host.
     #[cfg(not(unix))]
-    const fn of(_meta: &std::fs::Metadata) -> Self {
+    pub(crate) const fn of(_meta: &std::fs::Metadata) -> Self {
         Self {
             owner: None,
             mode: None,
