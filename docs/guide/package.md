@@ -58,12 +58,22 @@ Each name appears once. A `depPath` is `../` steps (at most eight) and then
 `/`-separated directory names, the same on every host; an absolute path, a
 drive, a `\`, or a `.` component is refused.
 
-No dependency is compiled yet: a package that declares one is refused by
-`ipe type-check`, `ipe dev build`, `ipe test` and `ipe lint`, with an error that
-names the dependency and its kind. To use a library today, copy its modules into
-this package's `src/`. `ipe fmt` keeps working, and `ipe add <pkg>[@<req>]` still
-writes a `dep` line and pins it in `ipe.lock`; `depGit`/`depPath` lines are
-author-written and never rewritten. Rust crates for FFI:
+`dep` and `depPath` libraries are compiled; a `depGit` line is refused, by
+name, until git dependencies are. A library is pure Ipê, lists the modules it
+offers in `exposedModules`, and declares no dependencies of its own.
+
+A `dep` compiles from the exact tree `ipe.lock` pins, kept under
+`.ipe/packages/<name>-<version>`. `ipe dev build`, `ipe dev run`,
+`ipe release build`, `ipe release run`, `ipe test` and `ipe type-check` fetch a
+pinned tree that is missing, after checking that the index still publishes the
+locked source, revision and hash. Every other command, `ipe dev watch` and the
+editor never fetch: they refuse a missing tree and name the command that
+fetches it. A cached tree that no longer hashes to the lock is refused, never
+refetched; remove its directory and build again.
+
+`ipe add <pkg>[@<req>]` writes a `dep` line and pins it in `ipe.lock`;
+`depGit`/`depPath` lines are author-written and never rewritten. Rust crates
+for FFI:
 
 ```ipe ipe:skip a package.ipe field fragment, not a standalone program; Ipe.Package is read only from a project's own manifest, never importable from ordinary Ipê source
 rustDependencies =
