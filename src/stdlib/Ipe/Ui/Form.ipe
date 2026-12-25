@@ -1,0 +1,632 @@
+-- | `Ipe.Ui.Form` — one definition that checks a submitted form and draws it.
+--
+-- A `Field` names one input and says how to read its text. A `Form` combines
+-- fields into one typed value. `run` turns the submitted name/value pairs into
+-- that value, or into a `State` holding what to show again. The same definition
+-- draws the inputs (`input`, `secretInput`) and handles the submit
+-- (`onSubmit`), so a field name is written once.
+--
+-- The browser owns what the user is typing: nothing is sent per keystroke, and
+-- the model holds a `State` only between submits. A password is read only on
+-- submit, arrives as a `Secret`, and is never written into a `State`, a
+-- `Problem`, or the page.
+--
+-- What `run` enforces:
+--
+--   * every declared field is required, and an empty value counts as missing;
+--   * every field has a length ceiling, counted in characters;
+--   * a name the definition does not declare refuses the whole form, so give
+--     the submit button no `name`;
+--   * the problems of all fields are reported together.
+--
+-- Browser attributes (`required`, `maxlength`, the input type) are hints only.
+--
+-- `password` reads an existing password (login) and checks only its ceiling.
+-- `newPassword` reads a password being chosen (sign-up) and checks
+-- `PasswordRule`s, which `secretInput` also writes on the input as
+-- `data-password-*` attributes.
+--
+-- A login form:
+--
+--     import Ipe.Secret exposing (Secret)
+--     import Ipe.Ui as Ui
+--     import Ipe.Ui.Form as Form
+--
+--     type alias Login =
+--         { email : String, password : Secret }
+--
+--     emailField : Form.Field String
+--     emailField =
+--         Form.text "email"
+--
+--     passwordField : Form.SecretField
+--     passwordField =
+--         Form.password "password"
+--
+--     loginForm : Form.Form Login
+--     loginForm =
+--         Form.succeed (\email password -> { email = email, password = password })
+--             |> Form.with emailField
+--             |> Form.withSecret passwordField
+--
+--     type Msg
+--         = SignIn (Result Form.State Login)
+--
+--     view model =
+--         Ui.form [ Form.onSubmit loginForm SignIn ]
+--             [ Form.input model.form emailField "Email"
+--             , Form.secretInput model.form passwordField "Password"
+--             , Ui.input [ Ui.htmlAttribute "type" "submit" ]
+--             ]
+--
+-- In `update`, `SignIn (Err state)` stores `state` in the model to show the
+-- problems, and `SignIn (Ok login)` carries the typed value. A model starts
+-- with `Form.blank`.
+--
+-- A sign-up form differs only in its password field. An empty rule list keeps
+-- the defaults: at least 15 characters, at most 1024.
+--
+--     requireAt : String -> Result String String
+--     requireAt address =
+--         if String.contains "@" address then
+--             Ok address
+--
+--         else
+--             Err "Enter an email address."
+--
+--     signUpForm : Form.Form Login
+--     signUpForm =
+--         Form.succeed (\email password -> { email = email, password = password })
+--             |> Form.with (Form.check requireAt emailField)
+--             |> Form.withSecret (Form.newPassword "password" [])
+module Ipe.Ui.Form exposing
+    ( Form, Field, SecretField
+    , State, Problem(..), PasswordRule(..)
+    , text, password, newPassword, check
+    , succeed, with, withSecret
+    , run, blank
+    , input, secretInput, onSubmit
+    )
+
+
+import Ipe.Dict as Dict exposing (Dict)
+import Ipe.Html as Html
+import Ipe.Html.Attributes as Attr
+import Ipe.List as List
+import Ipe.Maybe as Maybe exposing (Maybe(..))
+import Ipe.Result as Result exposing (Result(..))
+import Ipe.Secret as Secret exposing (Secret)
+import Ipe.String as String
+import Ipe.Char as Char
+import Ipe.Ui as Ui
+
+
+{-| A form definition producing a value of type `a`.
+
+It holds functions, so it is a top-level value and never part of a model.
+-}
+type Form a
+    = Form (List Slot) (Dict String String -> Result (List ( String, Problem )) a)
+
+
+-- One declared name, and whether its submitted text may be shown again.
+type Slot
+    = Shown String
+    | Hidden String
+
+
+{-| One named text input and how to read its value as an `a`.
+-}
+type Field a
+    = Field String Int (String -> Result Problem a)
+
+
+{-| One named password input. Its value is read only as a `Secret`.
+-}
+type SecretField
+    = SecretField String PasswordUse
+
+
+type PasswordUse
+    = Existing
+    | Chosen Policy
+
+
+type alias Policy =
+    { minLength : Int
+    , maxLength : Int
+    , digit : Bool
+    , symbol : Bool
+    }
+
+
+{-| What a submit leaves behind to show again: the non-secret text by field
+name, the problem of each refused field, and whether the submit carried a name
+the form does not declare.
+-}
+type alias State =
+    { values : Dict String String
+    , problems : Dict String Problem
+    , unexpected : Bool
+    }
+
+
+{-| Why one field was refused.
+
+* `Missing`: absent or empty.
+* `TooShort n`: fewer than `n` characters.
+* `TooLong n`: more than `n` characters.
+* `NeedsDigit`: the password has no digit from `0` to `9`.
+* `NeedsSymbol`: the password holds only letters, digits and spaces.
+* `Invalid message`: a `check` rule returned `Err message`.
+-}
+type Problem
+    = Missing
+    | TooShort Int
+    | TooLong Int
+    | NeedsDigit
+    | NeedsSymbol
+    | Invalid String
+
+
+{-| One rule a `newPassword` field must satisfy.
+
+* `MinLength n`: at least `n` characters. Without it the minimum is 15.
+* `MaxLength n`: at most `n` characters, never more than 1024.
+* `RequireDigit`: at least one digit. Off by default.
+* `RequireSymbol`: at least one character that is not a letter, a digit or a
+  space. Off by default.
+
+When one kind of rule is given twice, the stricter value applies.
+-}
+type PasswordRule
+    = MinLength Int
+    | MaxLength Int
+    | RequireDigit
+    | RequireSymbol
+
+
+-- The length ceiling of a `text` field and of any password, in characters. A
+-- login accepts every password a sign-up accepts because both stop here.
+fieldCeiling : Int
+fieldCeiling =
+    1024
+
+
+defaultMinPassword : Int
+defaultMinPassword =
+    15
+
+
+{-| `text name` — a required text field of at most 1024 characters, sent under
+`name`.
+-}
+text : String -> Field String
+text name =
+    Field name fieldCeiling Ok
+
+
+{-| `check rule field` — refine the value `field` reads. `Err message` refuses
+the field with `Invalid message`, which `input` shows.
+-}
+check : (a -> Result String b) -> Field a -> Field b
+check rule field =
+    case field of
+        Field name limit parse ->
+            Field name limit (\raw -> applyRule rule (parse raw))
+
+
+applyRule : (a -> Result String b) -> Result Problem a -> Result Problem b
+applyRule rule parsed =
+    case parsed of
+        Ok value ->
+            case rule value of
+                Ok refined ->
+                    Ok refined
+
+                Err message ->
+                    Err (Invalid message)
+
+        Err problem ->
+            Err problem
+
+
+{-| `password name` — an existing password, as typed at login. Only its
+presence and its ceiling of 1024 characters are checked.
+-}
+password : String -> SecretField
+password name =
+    SecretField name Existing
+
+
+{-| `newPassword name rules` — a password being chosen, as typed at sign-up.
+`[]` asks for at least 15 characters.
+-}
+newPassword : String -> List PasswordRule -> SecretField
+newPassword name rules =
+    SecretField name (Chosen (policyOf rules))
+
+
+policyOf : List PasswordRule -> Policy
+policyOf rules =
+    let
+        asked =
+            List.foldl addRule
+                { minLength = Nothing
+                , maxLength = fieldCeiling
+                , digit = False
+                , symbol = False
+                }
+                rules
+    in
+    { minLength = Maybe.withDefault defaultMinPassword asked.minLength
+    , maxLength = asked.maxLength
+    , digit = asked.digit
+    , symbol = asked.symbol
+    }
+
+
+-- The rules read so far. No `MinLength` yet leaves the default to apply.
+type alias Asked =
+    { minLength : Maybe Int
+    , maxLength : Int
+    , digit : Bool
+    , symbol : Bool
+    }
+
+
+addRule : PasswordRule -> Asked -> Asked
+addRule rule asked =
+    case rule of
+        MinLength n ->
+            { asked | minLength = Just (max n (Maybe.withDefault n asked.minLength)) }
+
+        MaxLength n ->
+            { asked | maxLength = min n asked.maxLength }
+
+        RequireDigit ->
+            { asked | digit = True }
+
+        RequireSymbol ->
+            { asked | symbol = True }
+
+
+{-| `succeed value` — a form with no fields that always yields `value`.
+Give it a constructor function and add its arguments with `with` and
+`withSecret`, in order.
+-}
+succeed : a -> Form a
+succeed value =
+    Form [] (\_ -> Ok value)
+
+
+{-| `with field form` — read `field` and pass its value to the function `form`
+yields.
+-}
+with : Field b -> Form (b -> a) -> Form a
+with field form =
+    case field of
+        Field name limit parse ->
+            case form of
+                Form slots build ->
+                    Form
+                        (Shown name :: slots)
+                        (\pairs -> feed name (build pairs) (readText limit parse (Dict.get name pairs)))
+
+
+{-| `withSecret field form` — read a password `field` and pass it, as a
+`Secret`, to the function `form` yields.
+-}
+withSecret : SecretField -> Form (Secret -> a) -> Form a
+withSecret field form =
+    case field of
+        SecretField name use ->
+            case form of
+                Form slots build ->
+                    Form
+                        (Hidden name :: slots)
+                        (\pairs -> feed name (build pairs) (readSecret use (Dict.get name pairs)))
+
+
+-- Apply the built function to the next field, keeping every problem.
+feed : String -> Result (List ( String, Problem )) (b -> a) -> Result Problem b -> Result (List ( String, Problem )) a
+feed name built read =
+    case built of
+        Ok make ->
+            case read of
+                Ok value ->
+                    Ok (make value)
+
+                Err problem ->
+                    Err [ ( name, problem ) ]
+
+        Err problems ->
+            case read of
+                Ok _ ->
+                    Err problems
+
+                Err problem ->
+                    Err (( name, problem ) :: problems)
+
+
+readText : Int -> (String -> Result Problem a) -> Maybe String -> Result Problem a
+readText limit parse submitted =
+    case submitted of
+        Nothing ->
+            Err Missing
+
+        Just raw ->
+            if String.isEmpty raw then
+                Err Missing
+
+            else if String.length raw > limit then
+                Err (TooLong limit)
+
+            else
+                parse raw
+
+
+readSecret : PasswordUse -> Maybe String -> Result Problem Secret
+readSecret use submitted =
+    case submitted of
+        Nothing ->
+            Err Missing
+
+        Just raw ->
+            if String.isEmpty raw then
+                Err Missing
+
+            else
+                case passwordProblem use raw of
+                    Just problem ->
+                        Err problem
+
+                    Nothing ->
+                        Ok (Secret.fromString raw)
+
+
+passwordProblem : PasswordUse -> String -> Maybe Problem
+passwordProblem use raw =
+    case use of
+        Existing ->
+            if String.length raw > fieldCeiling then
+                Just (TooLong fieldCeiling)
+
+            else
+                Nothing
+
+        Chosen policy ->
+            if String.length raw < policy.minLength then
+                Just (TooShort policy.minLength)
+
+            else if String.length raw > policy.maxLength then
+                Just (TooLong policy.maxLength)
+
+            else if policy.digit && not (String.any Char.isDigit raw) then
+                Just NeedsDigit
+
+            else if policy.symbol && not (String.any isSymbol raw) then
+                Just NeedsSymbol
+
+            else
+                Nothing
+
+
+isSymbol : Char -> Bool
+isSymbol c =
+    not (Char.isAlphaNum c) && c /= ' '
+
+
+{-| `run form pairs` — check submitted name/value pairs against `form`.
+
+`Ok` carries the typed value. `Err` carries the `State` to show again. It runs
+the same on the client and on the server.
+-}
+run : Form a -> Dict String String -> Result State a
+run form pairs =
+    case form of
+        Form slots build ->
+            settle slots pairs (build pairs)
+
+
+settle : List Slot -> Dict String String -> Result (List ( String, Problem )) a -> Result State a
+settle slots pairs built =
+    let
+        unexpected =
+            hasUndeclared (List.map slotName slots) (Dict.keys pairs)
+    in
+    case built of
+        Ok value ->
+            if unexpected then
+                Err (refused slots pairs [] True)
+
+            else
+                Ok value
+
+        Err problems ->
+            Err (refused slots pairs problems unexpected)
+
+
+hasUndeclared : List String -> List String -> Bool
+hasUndeclared declared submitted =
+    List.any (\name -> not (List.member name declared)) submitted
+
+
+slotName : Slot -> String
+slotName slot =
+    case slot of
+        Shown name ->
+            name
+
+        Hidden name ->
+            name
+
+
+hiddenName : Slot -> Maybe String
+hiddenName slot =
+    case slot of
+        Shown _ ->
+            Nothing
+
+        Hidden name ->
+            Just name
+
+
+refused : List Slot -> Dict String String -> List ( String, Problem ) -> Bool -> State
+refused slots pairs problems unexpected =
+    { values = List.foldl (keep (List.filterMap hiddenName slots) pairs) Dict.empty slots
+    , problems = Dict.fromList problems
+    , unexpected = unexpected
+    }
+
+
+-- Keep a submitted text only for a shown field whose name no password field
+-- also claims, and only within the ceiling.
+keep : List String -> Dict String String -> Slot -> Dict String String -> Dict String String
+keep secrets pairs slot values =
+    case slot of
+        Hidden _ ->
+            values
+
+        Shown name ->
+            if List.member name secrets then
+                values
+
+            else
+                case Dict.get name pairs of
+                    Just raw ->
+                        if String.length raw > fieldCeiling then
+                            values
+
+                        else
+                            Dict.insert name raw values
+
+                    Nothing ->
+                        values
+
+
+{-| The `State` of a form nobody has submitted: no text and no problems.
+-}
+blank : State
+blank =
+    { values = Dict.empty
+    , problems = Dict.empty
+    , unexpected = False
+    }
+
+
+{-| `onSubmit form toMsg` — on submit, run `form` over the fields and send the
+result. Put it on the `Ui.form` that holds the inputs.
+-}
+onSubmit : Form a -> (Result State a -> msg) -> Ui.Attribute msg
+onSubmit definition toMsg =
+    Ui.onSubmit (\pairs -> toMsg (run definition pairs))
+
+
+{-| `input state field label` — the labelled text input of `field`, holding
+the text `state` keeps for it and the problem, if any.
+-}
+input : State -> Field a -> String -> Ui.Element msg
+input state field label =
+    case field of
+        Field name limit _ ->
+            labelled state name label
+                [ Attr.type_ "text"
+                , Attr.name name
+                , Attr.value (Maybe.withDefault "" (Dict.get name state.values))
+                , Attr.attribute "maxlength" (String.fromInt limit)
+                , Attr.required True
+                ]
+
+
+{-| `secretInput state field label` — the labelled password input of `field`,
+with its problem, if any. It never writes a value into the page.
+
+A `newPassword` field also carries its rules on the input, as
+`data-password-min`, `data-password-max`, `data-password-digit` and
+`data-password-symbol`.
+-}
+secretInput : State -> SecretField -> String -> Ui.Element msg
+secretInput state field label =
+    case field of
+        SecretField name use ->
+            labelled state name label
+                (List.append
+                    [ Attr.type_ "password"
+                    , Attr.name name
+                    , Attr.required True
+                    ]
+                    (passwordAttributes use)
+                )
+
+
+-- No native `maxlength`: a browser truncates a longer paste without saying so.
+passwordAttributes : PasswordUse -> List (Html.Attribute msg)
+passwordAttributes use =
+    case use of
+        Existing ->
+            [ Attr.autocomplete "current-password" ]
+
+        Chosen policy ->
+            List.concat
+                [ [ Attr.autocomplete "new-password"
+                  , Attr.attribute "data-password-min" (String.fromInt policy.minLength)
+                  , Attr.attribute "data-password-max" (String.fromInt policy.maxLength)
+                  ]
+                , flag policy.digit "data-password-digit"
+                , flag policy.symbol "data-password-symbol"
+                ]
+
+
+flag : Bool -> String -> List (Html.Attribute msg)
+flag on name =
+    if on then
+        [ Attr.attribute name "true" ]
+
+    else
+        []
+
+
+labelled : State -> String -> String -> List (Html.Attribute msg) -> Ui.Element msg
+labelled state name label attributes =
+    case Dict.get name state.problems of
+        Nothing ->
+            Ui.html (Html.div [] [ control label attributes ])
+
+        Just problem ->
+            Ui.html
+                (Html.div []
+                    [ control label (Attr.attribute "aria-invalid" "true" :: attributes)
+                    , Html.p [ Attr.attribute "role" "alert" ] [ Html.text (describe problem) ]
+                    ]
+                )
+
+
+control : String -> List (Html.Attribute msg) -> Html.Html msg
+control label attributes =
+    Html.label []
+        [ Html.span [] [ Html.text label ]
+        , Html.input attributes
+        ]
+
+
+describe : Problem -> String
+describe problem =
+    case problem of
+        Missing ->
+            "This field is required."
+
+        TooShort n ->
+            "Use at least " ++ String.fromInt n ++ " characters."
+
+        TooLong n ->
+            "Use at most " ++ String.fromInt n ++ " characters."
+
+        NeedsDigit ->
+            "Add at least one digit."
+
+        NeedsSymbol ->
+            "Add at least one symbol."
+
+        Invalid message ->
+            message
