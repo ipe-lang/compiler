@@ -2856,8 +2856,8 @@ readCells conn store cond =
 -- `NULL`; every scalar becomes its text form (an integer in decimal, a float
 -- through `String.fromFloat`, a boolean as `"true"`/`"false"`, text verbatim),
 -- the same text the codec's per-column parser reads. `Config.int` is tried
--- before `Config.float`, so an integral float inside the `Int` range renders as
--- its `Int` (`3.0` is `"3"`, `-0.0` is `"0"`): the rule the raw reads apply
+-- before `Config.float`, so an integral float of magnitude below `2^53` renders
+-- as its `Int` (`3.0` is `"3"`, `-0.0` is `"0"`): the rule the raw reads apply
 -- through the same runtime function, so every read path gives a cell one text.
 cellsDecoder : Decoder Row
 cellsDecoder =

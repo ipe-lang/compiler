@@ -773,10 +773,10 @@ impl Cell {
     /// The cell as the text a raw row carries; SQL `NULL` is `Nothing`.
     ///
     /// The text is the one an app-path Store read gives the same cell: an
-    /// integral float renders as its `Int` through the shared
-    /// [`integral_i64`], exactly as the Store
-    /// `cellsDecoder` reaches it by trying `Int` before `Float`, so `3.0` is
-    /// `"3"` and `-0.0` is `"0"` on every path. Bytes become lowercase hex text.
+    /// integral float of magnitude below `2^53` renders as its `Int` through
+    /// the shared [`integral_i64`], exactly as the Store `cellsDecoder` reaches
+    /// it by trying `Int` before `Float`, so `3.0` is `"3"` and `-0.0` is `"0"`
+    /// on every path. Bytes become lowercase hex text.
     fn into_text(self) -> IpeMaybe<String> {
         IpeMaybe::Just(match self {
             Self::Null => return IpeMaybe::Nothing,
@@ -11270,12 +11270,16 @@ mod tests {
     }
 
     /// A float cell's raw text is the app path's text for every float the
-    /// integral rule could split: an integral value inside the open `i64`
-    /// range renders as its `Int`, every other value through `String.fromFloat`.
+    /// integral rule could split: an integral value of magnitude below `2^53`
+    /// renders as its `Int`, every other value through `String.fromFloat`.
     #[test]
     fn float_cell_text_matches_the_app_path() {
         let two_63 = 2f64.powi(63);
+        let two_53 = 2f64.powi(53);
         for f in [
+            two_53 - 1.0,
+            two_53,
+            2f64.powi(60),
             -0.0,
             3.0,
             1e20,
@@ -11300,6 +11304,10 @@ mod tests {
         assert_eq!(
             text(two_63),
             Some(IpeMaybe::Just(string_from_float(two_63)))
+        );
+        assert_eq!(
+            text(two_53),
+            Some(IpeMaybe::Just(string_from_float(two_53)))
         );
     }
 
