@@ -16,10 +16,12 @@ Three knots.
   bits, so v7 IDs minted in sequence *sort into creation order*. Pick v7 when you
   want database keys that cluster by insertion time (better index locality); pick
   v4 when you want no correlation between IDs at all.
-- **`parse` is pure validation returning a `Maybe`.** Checking that a string is a
-  well-formed UUID draws no entropy, so `Uuid.parse : String -> Maybe String` is
-  pure: `Just` for a valid canonical UUID, `Nothing` for garbage. It is the typed
-  boundary for IDs arriving from a request, a file, or a database.
+- **`parse` is pure and returns the canonical form.** Reading a UUID draws no
+  entropy, so `Uuid.parse : String -> Maybe String` is pure. It accepts the
+  simple, hyphenated, braced and `urn:uuid:` forms in either case, and returns
+  `Just` the lowercase hyphenated form, which can differ from the input. Anything
+  else is `Nothing`. Store and compare the returned value, not the input: it is
+  the typed boundary for IDs arriving from a request, a file, or a database.
 
 ## A worked example: minting record ids
 
