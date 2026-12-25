@@ -148,8 +148,8 @@ pub(super) enum Supply {
 ///   kernel `Sync` row also demands `Clone`, and every user generic is
 ///   `Clone`, so a non-`Sync` effect carrier is refused by its `Clone` row
 ///   first.
-/// - `IpeRow`: the runtime implements it for exactly `Dict String String`
-///   and `WebReq`.
+/// - `IpeRow`: the runtime implements it for exactly `Dict String String`. A
+///   `WebReq` is read by its typed record fields, never by a string key.
 /// - `PartialEq`: the type is derivable by the predicate the backend derives
 ///   by ([`eq_supplied`]); the type checker's `Equatable` obligation refuses
 ///   the same types first (IPE-T0014), so this is the second boundary.
@@ -189,8 +189,7 @@ pub(super) fn bound_met_by(env: CloneEnv<'_>, bound: Bound, ty: &IrType) -> Supp
             }
         }
         Bound::IpeRow => {
-            let row = matches!(ty, IrType::WebReq)
-                || matches!(ty, IrType::Dict(k, v) if **k == IrType::Str && **v == IrType::Str);
+            let row = matches!(ty, IrType::Dict(k, v) if **k == IrType::Str && **v == IrType::Str);
             if row {
                 Supply::Met
             } else {
@@ -965,7 +964,7 @@ mod tests {
         });
     }
 
-    /// `Copy` is supplied by the scalars only; `IpeRow` by its two runtime rows only.
+    /// `Copy` is supplied by the scalars only; `IpeRow` by its one runtime row only.
     #[test]
     fn copy_and_row_are_closed_sets() {
         with_env(|env| {
@@ -978,10 +977,10 @@ mod tests {
             ));
             let row = IrType::Dict(Box::new(IrType::Str), Box::new(IrType::Str));
             assert_eq!(bound_met_by(env, Bound::IpeRow, &row), Supply::Met);
-            assert_eq!(
+            assert!(matches!(
                 bound_met_by(env, Bound::IpeRow, &IrType::WebReq),
-                Supply::Met
-            );
+                Supply::Unmet { .. }
+            ));
             assert!(matches!(
                 bound_met_by(env, Bound::IpeRow, &IrType::Str),
                 Supply::Unmet { .. }

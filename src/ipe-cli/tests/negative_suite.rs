@@ -6391,3 +6391,38 @@ fn lower_user_generic_task_refused() {
     );
     assert_rejected("user_generic_task", &src, "IPE-L0164");
 }
+
+/// A `WebReq` is not a row: the stringly accessors, reached through a wildcard
+/// `any` helper, would read a misspelt key as `""`. Its typed record fields are
+/// the only way to read it.
+#[test]
+fn lower_web_req_as_unsafe_row_refused() {
+    let src = format!(
+        "{HEAD}import Ipe.Db.Unsafe as Unsafe\n\
+         import Ipe.Tea.Web as Web\n\
+         import Ipe.Ui as Ui\n\
+         import Ipe.Tea.Web.Cmd\n\
+         import Ipe.Tea.Web.Sub\n\
+         type Page = HomePage\n\
+         type Msg = Noop\n\
+         type alias Model = {{ page : Page, path : String }}\n\
+         pathOf : any -> String\n\
+         pathOf row = Unsafe.unsafeGetString \"pth\" row\n\
+         init : WebReq -> ( Model, Cmd Msg )\n\
+         init req = ( {{ page = HomePage, path = pathOf req }}, Cmd.none )\n\
+         update : Msg -> Model -> ( Model, Cmd Msg )\n\
+         update _msg model = ( model, Cmd.none )\n\
+         view : Model -> any\n\
+         view model = Ui.text model.path\n\
+         subscriptions : Model -> Sub Msg\n\
+         subscriptions _model = Sub.none\n\
+         main =\n\
+         \x20   Web.tea\n\
+         \x20       {{ init = init, update = update, view = view\n\
+         \x20       , subscriptions = subscriptions\n\
+         \x20       , routes = [ Web.route \"/\" HomePage ]\n\
+         \x20       , notFound = HomePage\n\
+         \x20       }}\n"
+    );
+    assert_rejected("web_req_as_unsafe_row", &src, "IPE-L0164");
+}
