@@ -6381,7 +6381,7 @@ fn lower_user_generic_task_refused() {
 // ===========================================================================
 // An `onSubmit` handler's argument must decode from a form — IPE-L0167. A
 // submitted form is named text values, so the decoder builds `()`, an ignored
-// open argument, or a record of text-parsed scalars and `Maybe`s of them; any
+// open argument, a `Dict String String`, or a record of text-parsed scalars and `Maybe`s of them; any
 // other argument is refused at ipe time rather than failing `cargo build` on
 // the emitted `T: DeserializeOwned` bound or dropping every submit.
 // ===========================================================================
@@ -6420,6 +6420,15 @@ main =
         , notFound = ()
         }}
 "#
+    )
+}
+
+/// [`form_fixture`] with the `Dict` type in scope.
+fn dict_form_fixture(defs: &str, on_submit: &str) -> String {
+    form_fixture(defs, on_submit).replacen(
+        "import Ipe.Ui as Ui\n",
+        "import Ipe.Ui as Ui\nimport Ipe.Dict exposing (Dict)\n",
+        1,
     )
 }
 
@@ -6478,12 +6487,21 @@ fn undecodable_form_handler_refused() {
             "handle : String -> Msg\n\
              handle s = Got s\n",
         ),
+        (
+            "form_dict_of_int_argument",
+            "handle : Dict String Int -> Msg\n\
+             handle _ = Noop\n",
+        ),
     ];
     for (name, defs) in cases {
-        assert_rejected(name, &form_fixture(defs, &ui_form("handle")), "IPE-L0167");
+        assert_rejected(
+            name,
+            &dict_form_fixture(defs, &ui_form("handle")),
+            "IPE-L0167",
+        );
         assert_rejected(
             &format!("{name}_html"),
-            &form_fixture(defs, HTML_FORM),
+            &dict_form_fixture(defs, HTML_FORM),
             "IPE-L0167",
         );
     }
@@ -6519,4 +6537,16 @@ fn decodable_form_handler_compiles() {
         &form_fixture("", &ui_form("(\\_ -> Noop)")),
     );
     assert_compiles("form_bare_msg", &form_fixture("", &ui_form("Noop")));
+}
+
+/// A `Dict String String` handler receives every submitted name and value,
+/// through `Ui.onSubmit` and `Ipe.Html.Events.onSubmit` alike.
+#[test]
+fn dict_form_handler_compiles() {
+    let defs = "handle : Dict String String -> Msg\n\
+                handle _ = Noop\n";
+    let form = ui_form("handle");
+    for (name, on_submit) in [("form_dict", form.as_str()), ("form_dict_html", HTML_FORM)] {
+        assert_compiles(name, &dict_form_fixture(defs, on_submit));
+    }
 }

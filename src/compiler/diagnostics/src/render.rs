@@ -2779,7 +2779,9 @@ fn lower_label(msg: &LowerError) -> String {
             Some(field) => format!(
                 "the `{call}` handler's record field `{field}` is not a type a form value decodes to"
             ),
-            None => format!("the `{call}` handler's argument is not a record a form decodes to"),
+            None => format!(
+                "the `{call}` handler's argument is neither a record nor a `Dict String String`"
+            ),
         },
         LowerError::CalleeBoundUnmet {
             callee,
