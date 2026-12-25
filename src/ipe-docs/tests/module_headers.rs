@@ -21,6 +21,8 @@ const CONTRIBUTOR_TERMS: &[&str] = &[
     "Layer 3",
     "Layer-3",
     "SSOT",
+    "load-bearing",
+    "Representation note",
     "IPE-L0107",
     "IPE-L0126",
 ];
@@ -75,4 +77,13 @@ fn every_module_doc_is_attached_and_written_for_users() {
     }
     assert!(checked >= 100, "only {checked} modules were checked");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn the_codec_intro_shows_how_to_derive_a_record_codec() {
+    let derive = sources()
+        .find(|(name, _)| *name == "Ipe.Codec")
+        .and_then(|(name, src)| extract_module_doc(name, src).module_doc)
+        .is_some_and(|doc| doc.contains("Codec.auto"));
+    assert!(derive, "the `Ipe.Codec` module doc must show `Codec.auto`");
 }

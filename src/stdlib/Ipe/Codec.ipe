@@ -1,128 +1,51 @@
--- | Ipe.Codec — one invariant codec that drives BOTH the JSON direction and the
--- DB column shape.
+-- | Ipe.Codec — describe a type's JSON form and database columns once.
 --
--- A `Codec a` bundles an encoder, a decoder, and a structural `Shape` for one
--- type in a single value, so the wire form and the storage form cannot drift
--- apart: you cannot hold a codec that encodes but does not decode, nor one whose
--- column list disagrees with its fields. This is bidirectionality AND
--- schema-agreement enforced by the type, not by discipline. `toJson codec` and
--- `fromJson codec` read the same codec, so the round-trip law
--- `fromJson codec (toJson codec x) == Ok x` holds by construction, and `shape
--- codec` reads the SAME codec, so the DB column set is derived from the same
--- fact the JSON round-trip uses.
+-- A `Codec a` holds the encoder, the decoder and the column layout of one type
+-- in a single value, so what you write is what you read back, and a table's
+-- columns match the JSON fields.
 --
--- `map` is the load-bearing scalar combinator and is a BIJECTION — it takes BOTH
--- directions (`a -> b` and `b -> a`). A one-way map could not encode a `b`,
--- because the encoder needs `b -> a` to reach the underlying encoder. Requiring
--- the inverse makes the drift a covariant map would permit impossible to write.
---
--- Representation note (why the decoder is stored as a factory, not a bare
--- `Decoder a`): the runtime JSON `Decoder` is a single-shot carrier — running it
--- consumes it — so a codec that must be reused across encode/decode calls cannot
--- hold one `Decoder a` value directly. `Codec a` stores the decode side as
--- `{} -> Decoder a`: a reproducible factory that builds a fresh decoder on each
--- run. Both function fields are stored on a shared, clonable carrier, so a
--- `Codec a` is an ordinary reusable value that composes.
---
--- The `Shape` field. Every codec carries a `Shape` describing how it maps to DB
--- columns, in dialect-neutral `ColType`s (the `Ipe.Db` layer chooses the actual
--- SQLite/Postgres types). A bare scalar is one typed column (`SScalar`); a
--- record built with the field builder is a list of typed columns (`SRecord`); a
--- nested record, list, dict, or data-carrying union is one JSON-in-TEXT column
--- (`SBlob`). One codec therefore supplies the column list, the reads, and the
--- writes from a single source.
---
--- Building composite codecs: `list`/`maybe`/`dict` lift an element codec over a
--- container by lifting each side (the encoder over the container, the decoder
--- factory through the matching JSON decoder), and each derives its own `Shape`.
---
--- A record codec is written as one `Codec` value directly: the encoder is an
--- `Ipe.Json.Encode.object` over the field encoders, the decoder factory is a
--- `Decode.succeed <constructor> |> Pipeline.required <key> <fieldDecoder> …`
--- applicative chain over the field decoders, and the `shp` field is the
--- record's `SRecord` column list — each field named once per side, and its
--- column type read from the field codec's own `Shape`.
---
--- The combinator surface:
---
---   * `string` / `int` / `bool` / `float` — the scalar codecs.
---   * `decimal` / `money` — exact-decimal scalars encoded LOSSLESSLY as a JSON
---     string (never a `Float`), for prices and quantities a `Float` would
---     corrupt. `decimal` maps to `CDecimal` (binds as `SqlDecimal`); `money`
---     maps to `CMoney` (binds as `SqlMoney`) — the role is in the tag, never
---     collapsed to a bare `SqlString`.
---   * `map toB toA inner` — a bijection newtype wrapper (a `Codec a` to a
---     `Codec b` given both directions).
---   * `list elem` — a JSON array of `elem`s ⇄ `List a`.
---   * `maybe elem` — JSON `null` ⇄ `Nothing`, any other value ⇄ `Just`.
---   * `dict value` — a JSON object of `value`s ⇄ `Dict String a`.
---   * `enum eq pairs` — a nullary enum ⇄ a readable JSON string, driven by one
---     `(constructor, wireName)` association list; fail-closed on an unknown tag.
---   * `taggedUnion variants` with `var0`/`var1`/`var2`/`var3` — a data-carrying
---     ADT ⇄ a tagged JSON array `["Tag", arg0, …]`; each `Variant` carries both
---     directions, so the union is one source of truth.
---   * `shape` — the codec's `Shape`: the derived DB column list / scalar type.
---   * `toValue` / `toJson` / `fromJson` — encode to a JSON `Value` / string,
---     decode a JSON string back (a typed `Err` on malformed input, never a
---     panic).
---   * `fromJsonSafe maxChars` — decode, rejecting input over `maxChars` BEFORE
---     parsing (the untrusted-input door).
---
--- Minimal round-trips:
+-- For a record, `Codec.auto` writes the codec from a sample value that has a
+-- record type annotation:
 --
 --     import Ipe.Codec as Codec exposing (Codec)
---     import Ipe.Json.Decode.Pipeline as Pipeline
 --
---     scores : Codec (Dict String Int)
---     scores =
---         Codec.dict Codec.int
---
---     -- Codec.fromJson scores (Codec.toJson scores d) == Ok d
---
---     type Rank = Bronze | Silver | Gold
---
---     rankEq : Rank -> Rank -> Bool
---     rankEq a b =
---         a == b
---
---     rankCodec : Codec Rank
---     rankCodec =
---         Codec.enum rankEq
---             [ ( Bronze, "bronze" ), ( Silver, "silver" ), ( Gold, "gold" ) ]
---
---     -- Codec.fromJson rankCodec (Codec.toJson rankCodec Gold) == Ok Gold
---     -- Codec.fromJson rankCodec "\"platinum\"" == Err … (unknown tag)
 --
 --     type alias User =
 --         { id : String, age : Int, active : Bool }
 --
---     makeUser : String -> Int -> Bool -> User
---     makeUser id age active =
---         { id = id, age = age, active = active }
+--
+--     blankUser : User
+--     blankUser =
+--         { id = "", age = 0, active = False }
+--
 --
 --     userCodec : Codec User
 --     userCodec =
---         Codec
---             { enc =
---                 \u ->
---                     Encode.object
---                         [ ( "id", Codec.toValue Codec.string u.id )
---                         , ( "age", Codec.toValue Codec.int u.age )
---                         , ( "active", Codec.toValue Codec.bool u.active )
---                         ]
---             , mkDec =
---                 \_ ->
---                     Decode.succeed makeUser
---                         |> Pipeline.required "id" Decode.string
---                         |> Pipeline.required "age" Decode.int
---                         |> Pipeline.required "active" Decode.bool
---             , shp =
---                 SRecord [ ( "id", CText ), ( "age", CInt ), ( "active", CBool ) ]
---             }
+--         Codec.auto blankUser
 --
---     -- Codec.fromJson userCodec (Codec.toJson userCodec u) == Ok u
---     -- Codec.shape userCodec
---     --     == SRecord [ ( "id", CText ), ( "age", CInt ), ( "active", CBool ) ]
+-- `Codec.toJson userCodec user` gives the JSON string, and
+-- `Codec.fromJson userCodec json` reads it back as a `Result Error User`.
+-- For input from outside, `Codec.fromJsonSafe maxChars` refuses text longer
+-- than `maxChars` before parsing it.
+--
+-- Build other codecs from parts:
+--
+--   * `string`, `int`, `bool`, `float` and `timestamp` for single values.
+--   * `decimal` and `money` for exact amounts, written as JSON strings so no
+--     precision is lost.
+--   * `list`, `maybe` and `dict` for containers.
+--   * `enum` for a union without arguments, and `taggedUnion` with `var0` to
+--     `var3` for a union with arguments.
+--   * `map` to wrap a codec in your own type, given the conversion both ways.
+--
+-- To write a record codec by hand, build a `Codec` with `enc` (an
+-- `Ipe.Json.Encode.object` over the fields), `mkDec` (a
+-- `Decode.succeed` constructor piped through `Pipeline.required`) and `shp`
+-- (an `SRecord` list of columns).
+--
+-- In a database, each record field is one column; a nested record, list, dict
+-- or union with arguments is stored as JSON text in one column. `shape` shows
+-- the layout a codec gives.
 module Ipe.Codec exposing
     ( Codec(..)
     , ColType(..), Shape(..)
@@ -177,6 +100,10 @@ type Shape
     = SRecord (List ( String, ColType ))
     | SScalar ColType
     | SBlob
+
+
+-- The decode side is stored as `{} -> Decoder a`, not as a `Decoder a`: running a
+-- JSON decoder consumes it, and a codec is reused across calls.
 
 
 -- | An invariant codec for `a`: an encoder to a JSON `Value`, a decoder factory
