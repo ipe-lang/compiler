@@ -3089,6 +3089,10 @@ pub const KERNEL_DOC_SOURCES: &[KernelDocSource] = &[
         source: include_str!("../kernel-docs/JsonDecodePipeline.ipe"),
     },
     KernelDocSource {
+        qualifier: "Server",
+        source: include_str!("../kernel-docs/Server.ipe"),
+    },
+    KernelDocSource {
         qualifier: "JsonEnc",
         source: include_str!("../kernel-docs/JsonEnc.ipe"),
     },
