@@ -9,8 +9,8 @@ Irrelevance is proven one of two ways, and never by absence from an allowlist:
   * the path is PROSE: an explicitly enumerated file or directory that
     `guard()` (run as the verdict tool `prose_guard.py`) proves no build, test,
     script, or CI step reads;
-  * the scope is not `code`, the path lies inside a SCOPED_ROOT (a source tree
-    whose per-scope relevance is enumerated below), and it matches none of the
+  * the scope is not `code`, the path lies inside a SCOPED_ROOT (a tree whose
+    per-scope relevance is enumerated below), and it matches none of the
     scope's relevant patterns.
 Every path outside PROSE and SCOPED_ROOTS (tools/, tests/, examples/, dotfile
 configs, root files, a new top-level directory) runs every scope.
@@ -59,8 +59,11 @@ PROSE_DIRS = ("docs/adr/", "docs/assets/", "misc/")
 # A tracked file under PROSE_DIRS must be inert by type as well as by location.
 PROSE_SUFFIXES = (".md", ".png", ".svg", ".jpg", ".jpeg", ".gif", ".webp")
 
-# ── Scoped roots: source trees whose per-scope relevance is enumerated ──────
-SCOPED_ROOTS = ("src/", "editors/")
+# ── Scoped roots: trees whose per-scope relevance is enumerated ─────────────
+# The reference pages, regenerated from the sources they describe: a narrow
+# scope takes one only where a job of that scope reads it.
+REFERENCE_DOCS = "docs/reference/"
+SCOPED_ROOTS = ("src/", "editors/", REFERENCE_DOCS)
 
 # Relevant patterns per narrow scope, evaluated only inside SCOPED_ROOTS.
 # `code` has none: it skips on PROSE alone. A scope must cover every tracked
@@ -90,6 +93,8 @@ SCOPES: dict[str, tuple[str, ...]] = {
     # The asan/tsan crates' closure beyond `emit`.
     "sanitize": _EMIT
     + (
+        # The `ipe_diagnostics` printed-code scan these jobs run reads them.
+        REFERENCE_DOCS + "**",
         "src/compiler/canon/**",
         "src/compiler/ffi/**",
         "src/compiler/fs_open/**",
@@ -113,8 +118,9 @@ SCOPES: dict[str, tuple[str, ...]] = {
     ),
     "editors": ("editors/**",),
     # `ipe-wasm` compiles the whole front end and backend, and the jail
-    # runner's tests drive the `ipe` binary: every `src/` crate reaches them.
-    "playground": ("src/**",),
+    # runner's tests drive the `ipe` binary: every `src/` crate reaches them, and
+    # that binary's sources name the reference pages.
+    "playground": ("src/**", REFERENCE_DOCS + "**"),
     # tools/panic-scan/panic-scan --walk src reads every `.rs` and `Cargo.toml` under src/.
     "panic_scan": ("src/**/*.rs", "src/**/Cargo.toml"),
     # editors/tree-sitter-ipe/scripts/parity-check.sh parses src/stdlib/Ipe/ (and examples/).
@@ -232,7 +238,7 @@ def in_prose_set(path: str) -> bool:
     return path in PROSE_FILES or path.startswith(PROSE_DIRS)
 
 
-def _prefix_covers(prefix: str, path: str) -> bool:
+def prefix_covers(prefix: str, path: str) -> bool:
     """`prefix` (a '/'-terminated dir, an exact file, or the whole tree) covers `path`."""
     if prefix == tree_walkers.WHOLE_TREE:
         return True
@@ -244,8 +250,8 @@ def gated_reader(path: str, walkers: Mapping[str, tree_walkers.Declaration]) -> 
     for name, decl in sorted(walkers.items()):
         if (
             isinstance(decl, tree_walkers.Gated)
-            and any(_prefix_covers(r, path) for r in decl.reads)
-            and not any(_prefix_covers(s, path) for s in decl.skips)
+            and any(prefix_covers(r, path) for r in decl.reads)
+            and not any(prefix_covers(s, path) for s in decl.skips)
         ):
             return name
     return None
