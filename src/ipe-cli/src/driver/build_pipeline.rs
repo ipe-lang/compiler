@@ -189,6 +189,15 @@ impl<'a> SettingsSource<'a> {
         }
     }
 
+    /// The manifest governing the build, `None` for a build with no manifest.
+    #[must_use]
+    pub const fn package(&self) -> Option<&'a project::ProjectManifest> {
+        match *self {
+            Self::Manifest { manifest, .. } => Some(manifest),
+            Self::Loose => None,
+        }
+    }
+
     /// The database driver this build links, the one reader of the fact.
     #[must_use]
     pub const fn db_driver(&self) -> ipe_backend_rust::DbDriver {
@@ -1242,11 +1251,11 @@ pub fn compile_modules_observed(
         return (Err(refusal), CacheOutcome::Miss);
     }
     // The same stdlib-closure and FFI injection capability inference sees.
-    let source_set = match super::PackageSourceSet::assemble(sources, discovered, blame_path, deps)
-    {
-        Ok(set) => set,
-        Err(e) => return (Err(e), CacheOutcome::Miss),
-    };
+    let source_set =
+        match super::PackageSourceSet::assemble(sources, discovered, source.package(), deps) {
+            Ok(set) => set,
+            Err(e) => return (Err(e), CacheOutcome::Miss),
+        };
     let settings = emit_settings(source, &options, target.bundle_role());
     compile_source_set_observed(
         &PackageFrontEnd::cold(source_set),
@@ -4089,7 +4098,7 @@ pub fn build_parsed_project_into(
     let (sources, discovered, deps) = super::read_package_modules(manifest)?;
     refuse_debugger_without_runtime_dep(options.debugger, options.runtime_emit)?;
     refuse_webview_off_web(host, manifest, &sources)?;
-    let source_set = super::PackageSourceSet::assemble(sources, discovered, manifest_path, deps)?
+    let source_set = super::PackageSourceSet::assemble(sources, discovered, Some(manifest), deps)?
         .searched_in(super::manifest_looked_in(manifest));
     build_from_sources_for(
         manifest,

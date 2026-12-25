@@ -1885,10 +1885,13 @@ mod tests {
         );
         let view = test_view(&snapshot, "Spec").expect("the test view");
         assert_eq!(slugs(view.ffi()), ["tm"]);
-        // The control: the by-path search finds the planted crate.
-        let by_path =
-            crate::ffi::prepare_ffi(&mut ModuleSources::new(), &project).expect("by path");
-        assert_eq!(slugs(&by_path), ["planted"]);
+        // The control: a manifest read at the old path now scopes the planted crate.
+        let planted =
+            crate::project::parse_manifest(&project.join(crate::package_manifest::PACKAGE_IPE))
+                .expect("the planted manifest parses");
+        let reread = crate::ffi::prepare_ffi(&mut ModuleSources::new(), Some(&planted))
+            .expect("the planted cache loads");
+        assert_eq!(slugs(&reread), ["planted"]);
     }
 
     /// A refused cache refuses the snapshot: a linked cache directory, and a tampered artifact.
