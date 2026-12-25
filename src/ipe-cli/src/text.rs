@@ -2196,6 +2196,8 @@ messages! {
     add_package_not_in_index(name: &crate::package_name::PackageName) = "add-package-not-in-index";
     /// `ipe add` could not read an index entry.
     add_index_entry_unreadable(name: &crate::package_name::PackageName, kind) = "add-index-entry-unreadable";
+    /// `ipe add` got no readable registry answer and has no local index checkout.
+    add_registry_unreachable(name: &crate::package_name::PackageName, registry, var) = "add-registry-unreachable";
     /// No published version satisfies the requirement.
     index_no_version_satisfies(name: &crate::package_name::PackageName, req, available) = "index-no-version-satisfies";
     /// The available-versions list of an entry with none.

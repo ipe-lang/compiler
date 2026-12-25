@@ -3292,6 +3292,10 @@ add: package `{name}` is not in the index — check the name, or run `ipe rust a
 
 add: could not read the index entry for `{name}` — {kind}
 
+## add-registry-unreachable
+
+add: could not look up `{name}` — the registry at {registry} gave no readable answer and there is no local index checkout; check your network connection, or set {var} to a local checkout of the registry
+
 ## index-no-version-satisfies
 
 package `{name}`: no published version satisfies `{req}` (available: {available})
