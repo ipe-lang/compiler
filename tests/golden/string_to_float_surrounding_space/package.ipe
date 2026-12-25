@@ -5,5 +5,5 @@ import Ipe.Package exposing (..)
 
 package : Package
 package =
-    { name = "string-to-int-trailing"
+    { name = "string-to-float-surrounding-space"
     }

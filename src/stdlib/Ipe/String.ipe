@@ -240,12 +240,16 @@ equalFold = Kernel.kernel "String_equalFold"
 -- ─── Parsing ───────────────────────────────────────────────────────
 
 
-{-| `toInt s` — parse `s` as a decimal integer; `Nothing` if not valid.
+{-| `toInt s` — parse `s` as a decimal integer: an optional `-`, then digits.
+`Nothing` for anything else, surrounding spaces and a leading `+` included;
+apply `trim` first to accept padded input.
 
 ```ipe
 toInt "42" --> Just 42
 toInt "-7" --> Just -7
 toInt "abc" --> Nothing
+toInt " 7" --> Nothing
+toInt "+7" --> Nothing
 ```
 -}
 toInt : String -> Maybe Int
@@ -253,11 +257,15 @@ toInt = Kernel.kernel "String_toInt"
 
 
 {-| `toFloat s` — parse `s` as a floating-point number; `Nothing` if not valid.
+Surrounding spaces and a leading `+` are not valid; the one exception is
+`"+Inf"`, which `fromFloat` writes for positive infinity.
 
 ```ipe
 String.toFloat "3.14" --> Just 3.14
 String.toFloat "-0.5" --> Just -0.5
 String.toFloat "abc" --> Nothing
+String.toFloat " 1.5" --> Nothing
+String.toFloat "+1.5" --> Nothing
 ```
 -}
 toFloat : String -> Maybe Float
