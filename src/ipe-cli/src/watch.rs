@@ -976,15 +976,19 @@ impl std::fmt::Display for CargoRed {
 /// out-of-memory kill, or (off unix) an ordinary compile error, and treating
 /// any of those as superseded would silently drop a real failure.
 struct CargoChild {
-    child: crate::remote_ingest::GroupedChild,
+    /// The cargo build, absent while the rebuild's lock is still being proven.
+    child: Option<crate::remote_ingest::GroupedChild>,
     superseded: bool,
 }
 
 impl CargoChild {
-    /// Record that the orchestrator is ending this build, then kill its whole group.
+    /// Record that the orchestrator is ending this build, then kill its whole
+    /// group; a build not spawned yet never starts.
     fn supersede(&mut self) {
         self.superseded = true;
-        self.child.kill();
+        if let Some(child) = self.child.as_mut() {
+            child.kill();
+        }
     }
 }
 
@@ -3641,13 +3645,21 @@ fn flag_on(raw: Result<String, std::env::VarError>) -> bool {
     raw.is_ok_and(|v| !v.is_empty() && v != "0")
 }
 
-/// waiter thread that reports completion (or "killed — superseded")
-/// through `evt_tx`, tagged with `generation`. Returns a shared handle the
-/// orchestrator can `.kill()` from a DIFFERENT thread while the waiter is
-/// concurrently polling it — see the module doc's cancellation section.
+/// Start one watch rebuild on its own waiter thread, which proves the crate's
+/// lock, spawns cargo under `--locked`, and reports completion (or "killed —
+/// superseded") through `evt_tx`, tagged with `generation`. Returns a shared
+/// handle the orchestrator can supersede from a DIFFERENT thread while the
+/// waiter is proving the lock or polling the build — see the module doc's
+/// cancellation section.
 ///
-/// The rebuild is held to `wall`: still running there, its whole process group
-/// is killed and the cycle is reported red with the wall's refusal.
+/// The lock proof ([`crate::cargo_step::WatchRequest::lock`]) may reach the
+/// registry, so it runs on the waiter, never on the event loop. Proofs run one
+/// at a time, so a superseded rebuild's proof ends before the next one touches
+/// the same crate, and a rebuild superseded before its spawn never starts cargo.
+///
+/// The rebuild is held to `wall` from its spawn: still running there, its
+/// whole process group is killed and the cycle is reported red with the
+/// wall's refusal.
 ///
 /// The returned handle is wrapped in `Arc<Mutex<..>>` rather than handed
 /// out as a bare child because BOTH the orchestrator (kill-on-supersede)
@@ -3660,7 +3672,7 @@ fn flag_on(raw: Result<String, std::env::VarError>) -> bool {
 /// construction, not by convention).
 ///
 /// # Errors
-/// An I/O error if the `cargo` process itself cannot be spawned.
+/// An I/O error if the waiter thread cannot be started; no cargo has run.
 fn spawn_cargo_build(
     cargo_path: &Path,
     krate: crate::DevMarkedCrate<'_>,
@@ -3670,29 +3682,88 @@ fn spawn_cargo_build(
     quiet: bool,
     wall: crate::remote_ingest::LocalWall,
 ) -> std::io::Result<Arc<std::sync::Mutex<CargoChild>>> {
+    /// Held across one rebuild's lock proof.
+    static LOCK_PROOF: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let accel = choose_build_accel(
         target_dir.path(),
         env_flag_on(ipe_env::registry::WATCH_NO_INCREMENTAL),
     );
     let crate_path = krate.path().to_path_buf();
-    let build = crate::cargo_step::WatchBuild {
+    let request = crate::cargo_step::WatchBuild {
         cargo: cargo_path,
         krate,
         target_dir,
         accel: &accel,
-    };
-    // Anchor the cargo phase at spawn — the waiter thread reports the elapsed
-    // time back through `CargoDone` for `IPE_WATCH_TIMING`.
+    }
+    .request();
+    // Anchor the cargo phase here, lock proof included — the waiter thread
+    // reports the elapsed time back through `CargoDone` for `IPE_WATCH_TIMING`.
     let cargo_started = Instant::now();
-    // The pipes come off the child before it moves behind the shared lock.
-    let (child, pipes) = build.spawn()?;
     let shared = Arc::new(std::sync::Mutex::new(CargoChild {
-        child,
+        child: None,
         superseded: false,
     }));
     let shared_for_waiter = Arc::clone(&shared);
 
     let waiter = threads::spawn_os(ThreadRole::WatchCargoWaiter, move || {
+        let report = |outcome: CargoOutcome| {
+            let _ = evt_tx.send(OrchestratorEvent::CargoDone {
+                generation,
+                outcome,
+                cargo: cargo_started.elapsed(),
+            });
+        };
+        // A poisoned lock means the orchestrator thread panicked while holding
+        // it; the guard still carries the supersede flag and the child.
+        let lock_shared = || {
+            shared_for_waiter
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        let proven = {
+            let _turn = LOCK_PROOF.lock().unwrap_or_else(PoisonError::into_inner);
+            if lock_shared().superseded {
+                report(CargoOutcome::Killed);
+                return;
+            }
+            request.lock()
+        };
+        let build = match proven {
+            Ok(locked) => locked,
+            Err(_) if lock_shared().superseded => {
+                report(CargoOutcome::Killed);
+                return;
+            }
+            Err(refused) => {
+                report(CargoOutcome::Red(CargoRed::Refused(refused)));
+                return;
+            }
+        };
+        // The spawn happens under the shared lock, so a supersede either
+        // finds the child to kill or keeps it from ever starting.
+        let pipes = {
+            let mut guard = lock_shared();
+            if guard.superseded {
+                drop(guard);
+                report(CargoOutcome::Killed);
+                return;
+            }
+            match build.spawn() {
+                Ok((child, pipes)) => {
+                    guard.child = Some(child);
+                    pipes
+                }
+                Err(source) => {
+                    drop(guard);
+                    report(CargoOutcome::Red(CargoRed::Refused(CliError::Io {
+                        path: crate_path.clone(),
+                        source,
+                    })));
+                    return;
+                }
+            }
+        };
+        let build_started = Instant::now();
         // Both pipes drain on threads scoped to this waiter while it polls, so
         // the drains end with the build and are joined before the event goes out.
         let mut timed_out = false;
@@ -3700,30 +3771,27 @@ fn spawn_cargo_build(
         let show = !quiet && !surface::output_is_held();
         let wait = || {
             loop {
-                // A poisoned lock means the orchestrator thread panicked while
-                // holding it; its guard still owns the child, so the waiter
-                // keeps killing and reaping it.
-                let mut guard = shared_for_waiter
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                match guard.child.exited() {
+                let mut guard = lock_shared();
+                let superseded = guard.superseded;
+                let Some(child) = guard.child.as_mut() else {
+                    break None;
+                };
+                match child.exited() {
                     Ok(true) => {
-                        let superseded = guard.superseded;
-                        break guard.child.reap().ok().map(|status| (status, superseded));
+                        break child.reap().ok().map(|status| (status, superseded));
                     }
                     Ok(false) => {}
                     // A persistent read error can never resolve by retrying,
                     // so the build is stopped rather than polled forever.
                     Err(_) => {
-                        guard.child.kill();
-                        let _ = guard.child.finish();
+                        child.kill();
+                        let _ = child.finish();
                         break None;
                     }
                 }
-                if !timed_out && !guard.superseded && cargo_started.elapsed() >= wall.limit().get()
-                {
+                if !timed_out && !superseded && build_started.elapsed() >= wall.limit().get() {
                     timed_out = true;
-                    guard.child.kill();
+                    child.kill();
                 }
                 drop(guard);
                 thread::sleep(crate::cargo_step::BUILD_POLL);
@@ -3768,22 +3836,11 @@ fn spawn_cargo_build(
                 )))
             }
         };
-        let _ = evt_tx.send(OrchestratorEvent::CargoDone {
-            generation,
-            outcome,
-            cargo: cargo_started.elapsed(),
-        });
+        report(outcome);
     });
-    if let Err(refused) = waiter {
-        // No waiter would ever reap the build, so it is stopped and reaped
-        // here before the refusal goes back.
-        let mut cargo = shared.lock().unwrap_or_else(PoisonError::into_inner);
-        cargo.child.kill();
-        let _ = cargo.child.finish();
-        drop(cargo);
-        return Err(refused);
-    }
-
+    // The lock proof and the spawn belong to the waiter, so a refused waiter
+    // has started no build to stop.
+    waiter?;
     Ok(shared)
 }
 
@@ -5431,8 +5488,9 @@ mod tests {
         assert_ne!(a, b, "two mints must not collide");
     }
 
-    /// Write an executable fake `cargo` running `body` into a fresh directory
-    /// named after `name`, returning the script path.
+    /// Write an executable fake `cargo` running `body` for `cargo build` into a
+    /// fresh directory named after `name`, returning the script path. Every
+    /// other subcommand (the lock proof's `cargo update`) succeeds at once.
     #[cfg(unix)]
     fn fake_cargo(name: &str, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt as _;
@@ -5442,7 +5500,11 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("create fake cargo dir");
         let path = dir.join("cargo");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake cargo");
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\n[ \"$1\" = build ] || exit 0\n{body}\n"),
+        )
+        .expect("write fake cargo");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
             .expect("make fake cargo executable");
         path
@@ -5470,10 +5532,12 @@ mod tests {
         before_exit: impl FnOnce(&std::sync::Mutex<super::CargoChild>),
     ) -> Option<super::CargoOutcome> {
         let out_dir = cargo.parent().expect("fake cargo has a parent dir");
+        let crate_dir =
+            crate::output_dir::OwnedDir::claim(&out_dir.join("crate")).expect("claim crate");
         let (tx, rx) = mpsc::channel();
         let child = super::spawn_cargo_build(
             cargo,
-            crate::DevMarkedCrate::assume(out_dir),
+            crate::DevMarkedCrate::assume(&crate_dir),
             &crate::target_dir::LinkableTargetDir::assume(&out_dir.join("target")),
             1,
             tx,
@@ -5570,18 +5634,20 @@ mod tests {
         );
     }
 
-    /// A build whose waiter thread the OS refuses is an error, and the build
-    /// it had started is killed and reaped before that error goes back.
+    /// A build whose waiter thread the OS refuses is an error, and no cargo
+    /// process outlives that error.
     #[cfg(unix)]
     #[test]
     fn a_refused_cargo_waiter_reaps_the_build() {
         crate::threads::refusal::refuse(crate::threads::ThreadRole::WatchCargoWaiter);
         let cargo = fake_cargo("waiter_refused", "exec sleep 30");
         let out_dir = cargo.parent().expect("fake cargo has a parent dir");
+        let crate_dir =
+            crate::output_dir::OwnedDir::claim(&out_dir.join("crate")).expect("claim crate");
         let (tx, _rx) = mpsc::channel();
         let spawned = super::spawn_cargo_build(
             &cargo,
-            crate::DevMarkedCrate::assume(out_dir),
+            crate::DevMarkedCrate::assume(&crate_dir),
             &crate::target_dir::LinkableTargetDir::assume(&out_dir.join("target")),
             1,
             tx,

@@ -17,7 +17,9 @@
 //!
 //! Every cargo child starts through `spawn_cargo`, so a build script never
 //! inherits a descriptor the CLI holds open and, on Linux, never outlives the
-//! CLI. A `cargo build` leads its own process group and is held to
+//! CLI. `spawn_cargo` takes only a `LockedCommand`, which only a `Locked`
+//! proof makes, so no `cargo build` starts before its lock is proven to be the
+//! pinned set, and every one replays it under `--locked`. A `cargo build` leads its own process group and is held to
 //! [`CARGO_BUILD_WALL`] in every profile and in every watch rebuild: at the
 //! wall the whole group (cargo, rustc, every build script) is killed and the
 //! build is refused, naming the wall.
@@ -419,9 +421,10 @@ impl<'a> CargoCrate<'a> {
     }
 }
 
-/// Proof that an emitted crate's `Cargo.lock` replays under `--locked` with the build's toolchain.
+/// Proof that a build's `Cargo.lock` is the pinned set and replays under `--locked`.
 ///
-/// Only [`establish_lock`] constructs one.
+/// Only [`establish_lock`] (an emitted crate) and [`committed_lock_agrees`]
+/// (the release wrapper) construct one.
 #[derive(Debug)]
 #[must_use]
 struct Locked(LockOrigin);
@@ -432,9 +435,23 @@ impl Locked {
         match self.0 {
             LockOrigin::Replayed => "dependencies unchanged",
             LockOrigin::Seeded => "dependencies seeded from the tested set",
+            LockOrigin::Committed => "dependencies pinned by the committed lock",
         }
     }
+
+    /// `build`, made to replay the proven lock: `--locked` is passed.
+    fn replay(self, mut build: Command) -> LockedCommand {
+        build.arg("--locked");
+        LockedCommand(build)
+    }
 }
+
+/// A `cargo build` command whose lock is proven and replayed under `--locked`.
+///
+/// Only [`Locked::replay`] constructs one, and [`spawn_cargo`] accepts
+/// nothing else, so no build can start on an unproven lock.
+#[derive(Debug)]
+struct LockedCommand(Command);
 
 /// Where a [`Locked`] lock came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -445,6 +462,8 @@ enum LockOrigin {
     /// The pinned set was written as the lock and narrowed to the crate by
     /// `cargo update --workspace`, then judged to agree with the set.
     Seeded,
+    /// The tree's committed lock is the pinned set, byte for byte.
+    Committed,
 }
 
 /// What the offline lock probe found.
@@ -566,15 +585,15 @@ impl CargoBuild<'_> {
             path: dir.to_path_buf(),
             source,
         };
-        let mut cmd = self.command();
+        let cmd = self.command();
         crate::toolchain::require_floor(&crate::toolchain::resolve_build_rustc(&cmd)?)?;
-        match self.krate.lock_policy() {
+        let locked = match self.krate.lock_policy() {
             LockPolicy::ReplayOrResolve(owned) => {
-                let _locked: Locked = establish_lock(&cmd, owned, self.output.verbosity())?;
+                establish_lock(&cmd, owned, self.output.verbosity())?
             }
             LockPolicy::Committed(source) => committed_lock_agrees(source)?,
-        }
-        cmd.arg("--locked");
+        };
+        let cmd = locked.replay(cmd);
         let stderr = std::io::stderr();
         let mode = Mode::for_stream(&stderr);
         let live = Mutex::new(Live::new(stderr, mode, self.output.verbosity(), self.what));
@@ -670,13 +689,16 @@ fn target_directory_within(
         .ok_or_else(|| CliError::Usage(text::msg::cargo_metadata_no_target_dir()))
 }
 
-/// One `ipe dev watch` rebuild: [`WatchBuild::spawn`] starts it and returns at
-/// once, so the watch loop can kill a superseded build.
+/// One `ipe dev watch` rebuild, described on the watch loop's thread.
 ///
-/// A watch rebuild passes no `--locked`: the emitted crate's dependencies
-/// change with the program's imports between rebuilds, so cargo keeps the
-/// session's `Cargo.lock` and extends it only when the manifest asks for a
-/// crate it does not pin, rather than re-resolving on every rebuild.
+/// [`WatchBuild::request`] detaches it from these borrows,
+/// [`WatchRequest::lock`] proves its lock off the loop (the resolve may go
+/// online), and [`LockedWatchBuild::spawn`] starts cargo and returns at once,
+/// so the loop can kill a superseded build. A rebuild replays its lock under
+/// `--locked` exactly as a one-shot build does: the lock is proven against the
+/// pinned set before every rebuild, so an import that changes the crate's
+/// dependencies narrows the pinned set again, never letting cargo pick the
+/// newest releases.
 pub struct WatchBuild<'a> {
     /// The `cargo` to run ([`crate::watch::WatchOptions::cargo_path`]).
     pub cargo: &'a Path,
@@ -703,7 +725,7 @@ impl WatchBuild<'_> {
         Self::POSTURE.artifact_dir(target_dir, Self::TARGET)
     }
 
-    /// The rebuild's `cargo build --message-format=json` command.
+    /// The rebuild's `cargo build --message-format=json` command, before the lockfile flag.
     fn command(&self) -> Command {
         let mut cmd = build_command(
             self.cargo,
@@ -716,20 +738,61 @@ impl WatchBuild<'_> {
         cmd
     }
 
+    /// The rebuild as an owned request, for the thread that proves its lock and spawns it.
+    #[must_use]
+    pub fn request(&self) -> WatchRequest {
+        WatchRequest {
+            build: self.command(),
+            krate: self.krate.dir().clone(),
+        }
+    }
+}
+
+/// A watch rebuild whose lock is not proven yet: it can be locked, never spawned.
+#[derive(Debug)]
+pub struct WatchRequest {
+    /// The rebuild's command, before the lockfile flag.
+    build: Command,
+    /// The claimed directory of the dev-marked crate it builds.
+    krate: OwnedDir,
+}
+
+impl WatchRequest {
+    /// Prove the rebuild's lock exactly as a one-shot build does
+    /// ([`establish_lock`]), once the crate directory and the toolchain floor hold.
+    ///
+    /// It blocks, and may reach the registry once, so the watch runs it on the
+    /// rebuild's waiter thread, never on its event loop.
+    ///
+    /// # Errors
+    /// [`CliError::OutputRefused`] when the crate directory was replaced; the
+    /// refusals of [`crate::toolchain::require_floor`] and [`establish_lock`].
+    pub fn lock(self) -> Result<LockedWatchBuild, CliError> {
+        self.krate.verify()?;
+        crate::toolchain::require_floor(&crate::toolchain::resolve_build_rustc(&self.build)?)?;
+        let locked = establish_lock(&self.build, &self.krate, Verbosity::Quiet)?;
+        Ok(LockedWatchBuild {
+            build: locked.replay(self.build),
+        })
+    }
+}
+
+/// A watch rebuild whose lock is proven, ready to spawn under `--locked`.
+#[derive(Debug)]
+pub struct LockedWatchBuild {
+    build: LockedCommand,
+}
+
+impl LockedWatchBuild {
     /// Spawn the rebuild, its pipes taken for [`CargoPipes::drain_watched`].
     ///
     /// The caller holds the rebuild to [`CARGO_BUILD_WALL`].
     ///
     /// # Errors
-    /// The spawn error when cargo cannot be started, the refusal of
-    /// `spawn_cargo`, or the toolchain-floor refusal of
-    /// [`crate::toolchain::require_floor`].
-    pub fn spawn(&self) -> std::io::Result<(GroupedChild, CargoPipes)> {
-        let cmd = self.command();
-        crate::toolchain::resolve_build_rustc(&cmd)
-            .and_then(|rustc| crate::toolchain::require_floor(&rustc))
-            .map_err(std::io::Error::other)?;
-        let mut child = spawn_cargo(cmd)?;
+    /// The spawn error when cargo cannot be started, or the refusal of
+    /// `spawn_cargo`.
+    pub fn spawn(self) -> std::io::Result<(GroupedChild, CargoPipes)> {
+        let mut child = spawn_cargo(self.build)?;
         let pipes = CargoPipes::take(&mut child, ARTIFACT_STREAM_CAP);
         Ok((child, pipes))
     }
@@ -777,6 +840,8 @@ fn build_command(
 
 /// Start a `cargo build` child as the leader of its own process group.
 ///
+/// Only a [`LockedCommand`] starts, so every build replays a proven lock.
+///
 /// The child starts through the runtime's hardened spawner, so it inherits no
 /// descriptor beyond its three standard streams and, on Linux, dies with the
 /// CLI. The group lets the wall stop every process the build started.
@@ -785,8 +850,8 @@ fn build_command(
 /// The spawn refusal, as an I/O error, when the spawner is unavailable, this
 /// host does not list its open descriptors, a signal ended every detached
 /// group, or cargo cannot be started.
-fn spawn_cargo(cmd: Command) -> std::io::Result<GroupedChild> {
-    GroupedChild::spawn(cmd)
+fn spawn_cargo(cmd: LockedCommand) -> std::io::Result<GroupedChild> {
+    GroupedChild::spawn(cmd.0)
 }
 
 /// How a waited `cargo build` ended.
@@ -802,7 +867,7 @@ pub enum BuildExit {
 /// them through `live`, and return how it ended with both drains; the child is
 /// reaped before this returns.
 fn run_to_exit<W: Write + Send + 'static>(
-    cmd: Command,
+    cmd: LockedCommand,
     stdout_cap: usize,
     wall: LocalWall,
     live: &Mutex<Live<W>>,
@@ -1056,7 +1121,7 @@ fn judge_lock(
     Ok(set.judge_text(&text, posture))
 }
 
-/// Refuse a release wrapper whose committed lock is not the pinned set, byte for byte.
+/// Prove a release wrapper's committed lock is the pinned set, byte for byte.
 ///
 /// The bytes judged are the ones [`crate::wrapper_source::WrapperSource`]
 /// read through its held root, so no second read is trusted.
@@ -1064,12 +1129,14 @@ fn judge_lock(
 /// # Errors
 /// [`CliError::LockDrift`] with [`LockDrift::WrapperDiffers`] when the bytes
 /// differ, or [`LockDrift::SetUnreadable`] when the embedded set does not parse.
-fn committed_lock_agrees(source: &crate::wrapper_source::WrapperSource) -> Result<(), CliError> {
+fn committed_lock_agrees(
+    source: &crate::wrapper_source::WrapperSource,
+) -> Result<Locked, CliError> {
     let root = source.root();
     let set = crate::pinned_deps::pinned_set()
         .map_err(|drift| lock_drift(root, FfiPosture::FfiFree, drift))?;
     if source.lock_bytes() == set.seed_bytes() {
-        Ok(())
+        Ok(Locked(LockOrigin::Committed))
     } else {
         Err(lock_drift(
             root,
@@ -1952,15 +2019,18 @@ mod tests {
         assert_eq!(args(&cmd).first().map(String::as_str), Some("build"));
         assert_eq!(cmd.get_current_dir(), Some(root));
         let accel = BuildAccel::MachineDefault;
+        let scratch = crate::scratch::ScratchDir::new("ipe-watch-subcommand").expect("scratch");
+        let crate_dir =
+            crate::output_dir::OwnedDir::claim(&scratch.path().join("crate")).expect("claim crate");
         let watch = WatchBuild {
             cargo: Path::new("cargo"),
-            krate: crate::DevMarkedCrate::assume(Path::new("/crate")),
+            krate: crate::DevMarkedCrate::assume(&crate_dir),
             target_dir: &TARGET,
             accel: &accel,
         }
         .command();
         assert_eq!(args(&watch).first().map(String::as_str), Some("build"));
-        assert_eq!(watch.get_current_dir(), Some(Path::new("/crate")));
+        assert_eq!(watch.get_current_dir(), Some(crate_dir.path()));
     }
 
     #[test]
@@ -2167,9 +2237,12 @@ mod tests {
     #[test]
     fn a_watch_build_pins_its_target_dir_and_acceleration() {
         let accel = BuildAccel::WarmIncremental;
+        let scratch = crate::scratch::ScratchDir::new("ipe-watch-pins").expect("scratch");
+        let crate_dir =
+            crate::output_dir::OwnedDir::claim(&scratch.path().join("crate")).expect("claim crate");
         let cmd = WatchBuild {
             cargo: Path::new("cargo"),
-            krate: crate::DevMarkedCrate::assume(Path::new("/crate")),
+            krate: crate::DevMarkedCrate::assume(&crate_dir),
             target_dir: &TARGET,
             accel: &accel,
         }
@@ -3149,6 +3222,98 @@ mod tests {
         }
 
         #[test]
+        fn a_watch_rebuild_with_no_lock_builds_the_pinned_set_under_locked() {
+            let base = scratch("watch-no-lock");
+            let cargo = stub(&base, "true");
+            let crate_dir = emitted_crate(&base, false);
+            let accel = crate::watch::BuildAccel::MachineDefault;
+            let locked = WatchBuild {
+                cargo: cargo.path(),
+                krate: crate::DevMarkedCrate::assume(&crate_dir),
+                target_dir: &TARGET,
+                accel: &accel,
+            }
+            .request()
+            .lock()
+            .expect("prove the watch build's lock");
+            let (mut child, pipes) = locked.spawn().expect("spawn the watch build");
+            let drained = pipes.drain_watched(
+                false,
+                || {
+                    super::super::wait_within(
+                        &mut child,
+                        std::time::Instant::now(),
+                        LocalWall::of_secs::<30>(),
+                    )
+                },
+                |_| None,
+            );
+            assert!(
+                matches!(&drained.waited, Ok(super::super::BuildExit::Exited(status)) if status.success()),
+                "{:?}",
+                drained.waited
+            );
+            let calls = invocations(&base);
+            assert_eq!(
+                subcommands(&base),
+                ["update", "build"],
+                "an absent lock is seeded before the rebuild, got {calls:?}"
+            );
+            assert!(
+                calls.get(1).is_some_and(|c| c.contains("--locked")),
+                "the rebuild replays the derived lock, got {calls:?}"
+            );
+            assert_eq!(
+                std::fs::read(crate_dir.path().join("Cargo.lock"))
+                    .ok()
+                    .as_deref(),
+                Some(seed()),
+                "the rebuild's lock is the pinned set"
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn a_watch_rebuild_whose_lock_moves_off_its_pin_is_refused_before_cargo_builds() {
+            let base = scratch("watch-moved");
+            let moved = base.join("moved.lock");
+            std::fs::write(&moved, moved_lock()).expect("write the moved lock");
+            let cargo = stub(
+                &base,
+                &format!(
+                    "case \"$*\" in *--locked*) exit 0;; update*) cat '{}' > Cargo.lock;; esac\nexit 0",
+                    moved.display()
+                ),
+            );
+            let crate_dir = emitted_crate(&base, false);
+            std::fs::create_dir(crate_dir.path().join("src")).expect("create src");
+            std::fs::write(crate_dir.path().join("src").join("ffi.rs"), "").expect("write ffi");
+            let accel = crate::watch::BuildAccel::MachineDefault;
+            let locked = WatchBuild {
+                cargo: cargo.path(),
+                krate: crate::DevMarkedCrate::assume(&crate_dir),
+                target_dir: &TARGET,
+                accel: &accel,
+            }
+            .request()
+            .lock();
+            assert!(
+                matches!(
+                    &locked,
+                    Err(CliError::LockDrift(refusal))
+                        if matches!(&refusal.drift, crate::pinned_deps::LockDrift::Moved { .. })
+                ),
+                "a lock the update moves off its pin is refused, got {locked:?}"
+            );
+            assert_eq!(
+                subcommands(&base),
+                ["update"],
+                "no watch rebuild runs against a refused lock"
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[test]
         fn a_wrapper_whose_committed_lock_is_not_the_pinned_set_is_refused() {
             let base = scratch("wrapper-drift");
             let cargo = stub(&base, "exit 0");
@@ -3370,16 +3535,18 @@ mod tests {
             let base = scratch("watch-fd");
             let marker = inheritable_marker();
             let cargo = descriptor_probe_stub(&base, &marker);
-            let crate_dir = base.join("crate");
-            std::fs::create_dir_all(&crate_dir).expect("crate dir");
+            let crate_dir = OwnedDir::claim(&base.join("crate")).expect("claim crate");
             let accel = crate::watch::BuildAccel::MachineDefault;
-            let watch = WatchBuild {
+            let locked = WatchBuild {
                 cargo: cargo.path(),
                 krate: crate::DevMarkedCrate::assume(&crate_dir),
                 target_dir: &TARGET,
                 accel: &accel,
-            };
-            let (mut child, pipes) = watch.spawn().expect("spawn the watch build");
+            }
+            .request()
+            .lock()
+            .expect("prove the watch build's lock");
+            let (mut child, pipes) = locked.spawn().expect("spawn the watch build");
             let drained = pipes.drain_watched(
                 false,
                 || {
@@ -3512,26 +3679,19 @@ mod tests {
             let base = scratch("floor-watch");
             let _rustc = configured_old_rustc(&base);
             let cargo = stub(&base, "exit 0");
-            let crate_dir = base.join("crate");
-            std::fs::create_dir_all(&crate_dir).expect("crate dir");
+            let crate_dir = OwnedDir::claim(&base.join("crate")).expect("claim crate");
             let accel = crate::watch::BuildAccel::MachineDefault;
-            let watch = WatchBuild {
+            let locked = WatchBuild {
                 cargo: cargo.path(),
                 krate: crate::DevMarkedCrate::assume(&crate_dir),
                 target_dir: &TARGET,
                 accel: &accel,
-                verbosity: Verbosity::Quiet,
-            };
-            let spawned = watch.spawn();
-            let refusal = spawned.as_ref().err().and_then(|e| {
-                e.get_ref().and_then(|inner| {
-                    inner.downcast_ref::<crate::toolchain::ToolchainFloorRefusal>()
-                })
-            });
+            }
+            .request()
+            .lock();
             assert!(
-                refusal.is_some_and(refused_configured),
-                "{:?}",
-                spawned.as_ref().err()
+                matches!(&locked, Err(CliError::ToolchainBelowFloor(refusal)) if refused_configured(refusal)),
+                "{locked:?}"
             );
             assert!(
                 invocations(&base).is_empty(),
