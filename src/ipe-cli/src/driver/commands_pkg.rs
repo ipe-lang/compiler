@@ -1702,13 +1702,41 @@ pub fn run_type_check_in(cwd: &Path, rest: &[String]) -> Result<(), CliError> {
 /// A single `ipe verify` stage: run the underlying check over an optional
 /// `<path>` (the current project when `None`), returning its own error on
 /// failure.
-pub type VerifyStage = fn(Option<&str>) -> Result<(), CliError>;
+pub type VerifyStage = fn(Option<&str>) -> Result<StageVerdict, CliError>;
+
+/// How one `ipe verify` stage ended without failing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageVerdict {
+    /// The stage ran its check and the check held.
+    Passed,
+    /// The stage has nothing to check in this project.
+    Skipped(SkipReason),
+}
+
+/// Why `ipe verify` skipped a stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    /// The project is a library ([`EntrySet::Library`]), so there is no program
+    /// to build. The type-check stage still checks and lowers its modules.
+    LibraryBuildsNoProgram,
+}
+
+impl SkipReason {
+    /// The reason as the user reads it.
+    #[must_use]
+    pub const fn explain(self) -> &'static str {
+        match self {
+            Self::LibraryBuildsNoProgram => "a library builds no program",
+        }
+    }
+}
 
 /// The ordered stages `ipe verify` runs, each composing the same code path its
 /// standalone command uses. The order is the cheapest, most localised check
 /// first: a formatting scan reads source only; a type-check parses and infers
-/// but emits nothing; a build compiles all the way to an artifact; a test run
-/// exercises the project's `tests/Main.ipe` entry (when one exists).
+/// but emits nothing; a build compiles all the way to an artifact (skipped for a
+/// library, which has none); a test run exercises the project's
+/// `tests/Main.ipe` entry (when one exists).
 pub const VERIFY_STAGES: &[(&str, VerifyStage)] = &[
     ("format", verify_fmt),
     ("type-check", verify_check),
@@ -1718,23 +1746,39 @@ pub const VERIFY_STAGES: &[(&str, VerifyStage)] = &[
 
 /// Stage 1: the formatting scan — `ipe fmt --check` over `<path>` (the current
 /// directory when none is given), reporting unformatted files without rewriting.
-pub fn verify_fmt(path: Option<&str>) -> Result<(), CliError> {
+pub fn verify_fmt(path: Option<&str>) -> Result<StageVerdict, CliError> {
     let mut rest: Vec<String> = Vec::new();
     if let Some(p) = path {
         rest.push(p.to_owned());
     }
     rest.push("--check".to_owned());
-    fmt::run_fmt(&rest)
+    fmt::run_fmt(&rest)?;
+    Ok(StageVerdict::Passed)
 }
 
 /// Stage 2: the type-check — the same source-graph pipeline as `ipe type-check`.
-pub fn verify_check(path: Option<&str>) -> Result<(), CliError> {
-    run_type_check(&path.map(str::to_owned).into_iter().collect::<Vec<_>>())
+pub fn verify_check(path: Option<&str>) -> Result<StageVerdict, CliError> {
+    run_type_check(&path.map(str::to_owned).into_iter().collect::<Vec<_>>())?;
+    Ok(StageVerdict::Passed)
 }
 
 /// Stage 3: the build — the same compilation as `ipe dev build`.
-pub fn verify_build(path: Option<&str>) -> Result<(), CliError> {
-    run_build(&path.map(str::to_owned).into_iter().collect::<Vec<_>>())
+///
+/// A library builds no program, so the stage is skipped for one. Only the
+/// project's resolved [`EntrySet`] decides that: a project with a program
+/// always builds.
+///
+/// # Errors
+/// Every refusal of [`analysis_root`] and [`run_build`].
+pub fn verify_build(path: Option<&str>) -> Result<StageVerdict, CliError> {
+    let (root, _) = analysis_root(&working_dir()?, path.map(Path::new))?;
+    match root.entries() {
+        EntrySet::Library(_) => Ok(StageVerdict::Skipped(SkipReason::LibraryBuildsNoProgram)),
+        EntrySet::Programs(_) => {
+            run_build(&path.map(str::to_owned).into_iter().collect::<Vec<_>>())?;
+            Ok(StageVerdict::Passed)
+        }
+    }
 }
 
 /// The outcome of running a project's `tests/Main.ipe` entry.
@@ -2159,8 +2203,8 @@ const fn test_binary_stdin(stdio: TestStdio) -> InheritedInput {
 /// # Errors
 /// [`CliError::TestFailed`] when a test case fails; otherwise any build or
 /// toolchain error from compiling the runner.
-pub fn verify_test(path: Option<&str>) -> Result<(), CliError> {
-    run_project_tests(path).map(|_| ())
+pub fn verify_test(path: Option<&str>) -> Result<StageVerdict, CliError> {
+    run_project_tests(path).map(|_| StageVerdict::Passed)
 }
 
 /// `ipe test [<path>]` — build and run the project's tests, with human-friendly
@@ -2256,7 +2300,8 @@ pub fn run_test_json(path: Option<&str>) -> Result<(), CliError> {
 /// `ipe verify [<path>]` — the one-command project gate.
 ///
 /// Runs the project's checks in order — format, type-check, build, test —
-/// stopping at the first failure. Each stage composes the same code path its
+/// stopping at the first failure. A stage with nothing to check in this project
+/// is reported as skipped, with its reason ([`SkipReason`]). Each stage composes the same code path its
 /// standalone command uses, so `verify` is a faithful union of them, never a
 /// second implementation. `<path>` defaults to the current project.
 ///
@@ -2276,6 +2321,7 @@ pub fn run_verify(rest: &[String]) -> Result<(), CliError> {
     }
 
     let total = VERIFY_STAGES.len();
+    let mut skipped: Vec<&str> = Vec::new();
 
     for (index, (name, stage)) in VERIFY_STAGES.iter().enumerate() {
         let step = index + 1;
@@ -2285,27 +2331,48 @@ pub fn run_verify(rest: &[String]) -> Result<(), CliError> {
         // colour print.
         let line =
             progress::Stage::start(std::io::stdout(), format!("stage {step}/{total}: {name}"));
-        if let Err(err) = stage(path) {
-            line.failure(err.fault(), format!("stage {step}/{total}: {name} failed"));
-            // The stage ran correctly and reported a real failure — a gate
-            // result, not a misuse of `verify`. Rewrap it as [`VerifyFailed`] so
-            // the stage's own rendered report is shown alone, never the `verify`
-            // `--help` page a raw usage error would trigger.
-            return Err(CliError::VerifyFailed {
-                stage: name,
-                report: crate::style::TerminalSafe::sanitize(&err.to_string()),
-            });
+        match stage(path) {
+            Ok(StageVerdict::Passed) => {
+                line.success(format!("stage {step}/{total}: {name} passed"));
+            }
+            Ok(StageVerdict::Skipped(reason)) => {
+                skipped.push(name);
+                line.success(format!(
+                    "stage {step}/{total}: {name} skipped ({})",
+                    reason.explain()
+                ));
+            }
+            Err(err) => {
+                line.failure(err.fault(), format!("stage {step}/{total}: {name} failed"));
+                // The stage ran correctly and reported a real failure — a gate
+                // result, not a misuse of `verify`. Rewrap it as
+                // [`VerifyFailed`] so the stage's own rendered report is shown
+                // alone, never the `verify` `--help` page a raw usage error
+                // would trigger.
+                return Err(CliError::VerifyFailed {
+                    stage: name,
+                    report: crate::style::TerminalSafe::sanitize(&err.to_string()),
+                });
+            }
         }
-        line.success(format!("stage {step}/{total}: {name} passed"));
     }
 
     let summary = progress::Stage::start(std::io::stdout(), "gate");
-    summary.success(format!("all {total} stages passed"));
+    if skipped.is_empty() {
+        summary.success(format!("all {total} stages passed"));
+    } else {
+        summary.success(format!(
+            "{} of {total} stages passed, {} skipped",
+            total.saturating_sub(skipped.len()),
+            skipped.join(", ")
+        ));
+    }
     Ok(())
 }
 
 /// `ipe verify --json`: run the gate and emit a single compact verdict object to
-/// stdout — `{"result":"passed","stages":N}` on a clean run, or
+/// stdout — `{"result":"passed","stages":N}` on a clean run (`N` the stages
+/// that passed, plus `"skipped":[{"stage":…,"reason":…}]` when any was), or
 /// `{"result":"failed","stage":"<name>"}` at the first failing stage (then a
 /// non-zero exit via the already-emitted sentinel).
 ///
@@ -2322,19 +2389,32 @@ pub fn run_verify_json(path: Option<&str>) -> Result<(), CliError> {
         ("test", verify_test_quiet),
     ];
 
+    let mut passed = 0_usize;
+    let mut skipped: Vec<String> = Vec::new();
     for (name, stage) in stages {
-        if stage(path).is_err() {
-            json_line(&json::object(&[
-                ("result", json::string("failed")),
+        match stage(path) {
+            Ok(StageVerdict::Passed) => passed = passed.saturating_add(1),
+            Ok(StageVerdict::Skipped(reason)) => skipped.push(json::object(&[
                 ("stage", json::string(name)),
-            ]));
-            return Err(CliError::DiagnosticJsonEmitted);
+                ("reason", json::string(reason.explain())),
+            ])),
+            Err(_) => {
+                json_line(&json::object(&[
+                    ("result", json::string("failed")),
+                    ("stage", json::string(name)),
+                ]));
+                return Err(CliError::DiagnosticJsonEmitted);
+            }
         }
     }
-    json_line(&json::object(&[
+    let mut verdict = vec![
         ("result", json::string("passed")),
-        ("stages", stages.len().to_string()),
-    ]));
+        ("stages", passed.to_string()),
+    ];
+    if !skipped.is_empty() {
+        verdict.push(("skipped", json::array(&skipped)));
+    }
+    json_line(&json::object(&verdict));
     Ok(())
 }
 
@@ -2346,8 +2426,9 @@ fn json_line(object: &str) {
 /// The type-check stage in machine-quiet form: the same source-graph type-check
 /// as [`verify_check`], but through the non-printing core so stdout stays clean
 /// for the JSON verdict (a diagnostic still renders through the error channel).
-pub fn verify_check_quiet(path: Option<&str>) -> Result<(), CliError> {
-    typecheck_in(&working_dir()?, path)
+pub fn verify_check_quiet(path: Option<&str>) -> Result<StageVerdict, CliError> {
+    typecheck_in(&working_dir()?, path)?;
+    Ok(StageVerdict::Passed)
 }
 
 /// Judge what `arg` names in the project at `cwd`: when there is none, every
@@ -2371,8 +2452,8 @@ pub fn typecheck_in(cwd: &Path, arg: Option<&str>) -> Result<(), CliError> {
 
 /// The test stage in machine-quiet form: the shared runner with the test
 /// binary's own summary routed to stderr, so stdout stays the JSON verdict alone.
-pub fn verify_test_quiet(path: Option<&str>) -> Result<(), CliError> {
-    run_project_tests_with(&working_dir()?, path, TestStdio::Quiet).map(|_| ())
+pub fn verify_test_quiet(path: Option<&str>) -> Result<StageVerdict, CliError> {
+    run_project_tests_with(&working_dir()?, path, TestStdio::Quiet).map(|_| StageVerdict::Passed)
 }
 
 pub fn run_capabilities(rest: &[String]) -> Result<(), CliError> {

@@ -240,7 +240,7 @@ ipe type-check                 # types only (fastest)
 ipe fmt                        # formatter (idempotent)
 ipe lint --fix                 # static analysis + safe fixes
 ipe test                       # tests/Main.ipe
-ipe verify                     # fmt + type-check + build + test
+ipe verify                     # fmt + type-check + build + test (a library skips build)
 ipe doc ...                    # discovery (see section 10)
 ipe capabilities               # inferred security capabilities
 ipe health                     # toolchain diagnosis
@@ -289,7 +289,7 @@ ipe health                     # toolchain diagnosis
 1. `ipe fmt`
 2. `ipe type-check`
 3. `ipe lint --fix`
-4. `ipe dev build` (and `ipe dev run` for scripts)
+4. `ipe dev build` (and `ipe dev run` for scripts). A library (`exposedModules`, no program) has nothing to build: skip this step.
 5. Web: run it and smoke-test the page (`curl` the route, confirm the form/inputs/submit, then stop the server).
 6. `ipe test` / `ipe verify`
 7. `ipe doc check` for exposed bindings.
