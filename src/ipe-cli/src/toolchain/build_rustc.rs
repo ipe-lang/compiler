@@ -111,6 +111,41 @@ pub enum RustcUnresolved {
         /// The file.
         file: PathBuf,
     },
+    /// The project's toolchain file cannot be read.
+    ToolchainFileUnreadable {
+        /// The file.
+        file: PathBuf,
+        /// Why it cannot be read.
+        kind: ErrorKind,
+    },
+    /// The project's toolchain file names a directory, FIFO, device or
+    /// socket, not a regular file.
+    ToolchainFileNotAFile {
+        /// The path.
+        file: PathBuf,
+    },
+    /// The project's toolchain file is larger than Ipê reads.
+    ToolchainFileTooLarge {
+        /// The file.
+        file: PathBuf,
+    },
+    /// The project's toolchain file does not parse as one `rustup` reads.
+    ToolchainFileMalformed {
+        /// The file.
+        file: PathBuf,
+        /// What is wrong with it.
+        fault: super::project_pin::PinFault,
+    },
+    /// The crate is written under a toolchain file its build must not use:
+    /// outside a project that has no toolchain file of its own, or for a
+    /// gate, which uses the operator's toolchain.
+    ToolchainFileForeign {
+        /// The foreign toolchain file.
+        file: PathBuf,
+        /// The directory whose toolchain an in-tree build resolves; `None`
+        /// for a gate's build.
+        project: Option<PathBuf>,
+    },
 }
 
 /// The compiler a `cargo build` command would run, and how to query it.

@@ -5856,7 +5856,10 @@ fn a_replaced_claimed_target_is_refused_untouched() {
     };
     let result = write_emitted_project(
         &emitted,
-        &EmitTarget::Claimed(claimed),
+        &EmitTarget::Claimed {
+            dir: claimed,
+            project: None,
+        },
         &RuntimeSource::Embedded,
         None,
         false,
@@ -5871,6 +5874,106 @@ fn a_replaced_claimed_target_is_refused_untouched() {
     );
     let entries = fs::read_dir(&out).map_or(usize::MAX, Iterator::count);
     assert_eq!(entries, 0, "the planted directory stays empty");
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// A crate written outside its project carries the project's toolchain file,
+/// so `rustup` resolves the project's compiler there too, not the one a file
+/// above the output picks; a gate's crate under that file is refused.
+///
+/// A `RUSTUP_TOOLCHAIN` in the test's environment (a `rustup` proxy sets it
+/// for the cargo it runs) wins over every file, so both crates then inherit.
+#[test]
+fn an_out_of_tree_crate_carries_the_projects_toolchain_and_a_gate_refuses_a_foreign_one() {
+    let base =
+        ipe_test_temp::temp_root().join(format!("ipe_emit_toolchain_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let project_dir = base.join("app");
+    fs::create_dir_all(project_dir.join("src")).expect("project dir");
+    fs::write(
+        project_dir.join("src").join("Main.ipe"),
+        "module Main exposing (main)\n",
+    )
+    .expect("write the entry");
+    fs::write(project_dir.join("package.ipe"), FIX_MANIFEST).expect("write package.ipe");
+    fs::write(
+        project_dir.join(crate::toolchain::CRATE_TOOLCHAIN_FILE),
+        "[toolchain]\nchannel = \"1.98.1\"\n",
+    )
+    .expect("pin the project");
+    // A file above both outputs, as one planted in a shared temp directory.
+    fs::write(
+        base.join(crate::toolchain::CRATE_TOOLCHAIN_FILE),
+        "[toolchain]\npath = \"/planted\"\n",
+    )
+    .expect("plant a foreign toolchain file");
+    let manifest = project::parse_manifest(&project_dir.join("package.ipe")).expect("parse");
+    let project = ProjectPaths::from_manifest(&manifest);
+    let emitted = ipe_backend::EmittedProject {
+        files: BTreeMap::new(),
+        cargo_toml: "[package]\nname = \"ipe-app\"\n".to_owned(),
+        uses_webview: false,
+        links_web_runtime: false,
+        assets: std::collections::BTreeMap::new(),
+    };
+    let write = |target: &EmitTarget| {
+        write_emitted_project(
+            &emitted,
+            target,
+            &RuntimeSource::Embedded,
+            None,
+            false,
+            crate::run_sandbox::EmitFloor::ReleaseFloorAtBuild,
+        )
+    };
+
+    fs::create_dir_all(base.join("elsewhere")).expect("output parent");
+    fs::create_dir_all(base.join("gate")).expect("gate output parent");
+    let out = base.join("elsewhere").join("out");
+    let written = EmitTarget::at(&out, &project)
+        .and_then(|target| write(&target))
+        .expect("the out-of-tree crate is written");
+    let selected = ipe_env::var_os("RUSTUP_TOOLCHAIN").is_some();
+    let pin = fs::read_to_string(written.path().join(crate::toolchain::CRATE_TOOLCHAIN_FILE));
+    if selected {
+        assert!(
+            pin.is_err(),
+            "a selected toolchain writes no file, got {pin:?}"
+        );
+    } else {
+        let pin = pin.expect("the crate carries a toolchain file");
+        assert!(
+            pin.contains("channel = \"1.98.1\"") && !pin.contains("planted"),
+            "the crate must carry the project's toolchain, got {pin}"
+        );
+    }
+
+    let gate_out = base.join("gate").join("out");
+    let gated = EmitTarget::for_gate(&gate_out, &project).and_then(|target| write(&target));
+    assert!(
+        (selected && gated.is_ok())
+            || matches!(
+                &gated,
+                Err(CliError::ToolchainBelowFloor(
+                    crate::toolchain::ToolchainFloorRefusal {
+                        found: crate::toolchain::FloorReading::Unresolved(
+                            crate::toolchain::RustcUnresolved::ToolchainFileForeign {
+                                project: None,
+                                ..
+                            }
+                        ),
+                        ..
+                    }
+                ))
+            ),
+        "a gate crate under a foreign toolchain file must be refused, got {gated:?}"
+    );
+    assert!(
+        !gate_out
+            .join(crate::toolchain::CRATE_TOOLCHAIN_FILE)
+            .exists(),
+        "a gate crate never carries a toolchain file"
+    );
     let _ = fs::remove_dir_all(&base);
 }
 

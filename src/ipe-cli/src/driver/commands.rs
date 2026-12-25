@@ -1718,7 +1718,11 @@ pub fn run_eject(rest: &[String]) -> Result<(), CliError> {
     }
 
     held.emit(
-        &EmitTarget::Claimed(target.owned().clone()),
+        // ipe never builds an ejected tree, so it carries no toolchain file.
+        &EmitTarget::Claimed {
+            dir: target.owned().clone(),
+            project: None,
+        },
         &runtime,
         &options,
         // An ejected tree is the served program.
@@ -6307,7 +6311,10 @@ mod parsed_manifest_tests {
         let crate_dir = OwnedDir::claim(&base.join("crate")).expect("claim crate");
         let emitted = held
             .emit(
-                &EmitTarget::Claimed(crate_dir),
+                &EmitTarget::Claimed {
+                    dir: crate_dir,
+                    project: None,
+                },
                 &runtime,
                 &BuildOptions {
                     runtime_emit: RuntimeEmit::Linked,
@@ -6381,7 +6388,10 @@ mod parsed_manifest_tests {
         let crate_dir = OwnedDir::claim(&base.join("crate")).expect("claim crate");
         let emitted = held
             .emit(
-                &EmitTarget::Claimed(crate_dir),
+                &EmitTarget::Claimed {
+                    dir: crate_dir,
+                    project: None,
+                },
                 &crate::runtime_embed::RuntimeSource::Embedded,
                 &BuildOptions {
                     target: ipe_ir::Target::WasmClient,
@@ -6462,7 +6472,10 @@ mod parsed_manifest_tests {
         std::fs::create_dir_all(base).map_err(|e| crate::io_err(base, e))?;
         let crate_dir = OwnedDir::claim(&base.join("crate"))?;
         held.emit(
-            &EmitTarget::Claimed(crate_dir),
+            &EmitTarget::Claimed {
+                dir: crate_dir,
+                project: None,
+            },
             &runtime,
             &BuildOptions {
                 runtime_emit: RuntimeEmit::Linked,

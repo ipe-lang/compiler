@@ -1616,6 +1616,13 @@ impl ProjectPaths {
         self.sources.push(sources.to_path_buf());
         self
     }
+
+    /// The directory the default output root goes in, and so the directory
+    /// whose Rust toolchain an in-tree build resolves.
+    #[must_use]
+    pub fn toolchain_anchor(&self) -> &Path {
+        &self.default_base
+    }
 }
 
 /// The CLI's output root, proven disjoint from the project and claimable by ipe.
@@ -1904,11 +1911,24 @@ pub enum EmitTarget {
     /// A product area, claimed (and proven again) when the project is written.
     Area(AreaClaim),
     /// A directory claimed earlier, proven still the same when written.
-    Claimed(OwnedDir),
+    Claimed {
+        /// The claimed directory.
+        dir: OwnedDir,
+        /// The project whose toolchain the crate written there must build
+        /// with; `None` for a tree ipe hands over without building.
+        project: Option<ProjectPaths>,
+    },
     /// A product area below a release member, claimed with its member when written.
     Member(MemberArea),
     /// The root of a private scratch directory.
     Scratch(ScratchArea),
+    /// The output root of an admission gate's build of a package.
+    ///
+    /// Written like [`Self::Area`], except the crate never carries the
+    /// package's toolchain file and is refused under any other: the gate
+    /// builds with the operator's compiler, never one the package under
+    /// review names ([`ToolchainOwner::Operator`]).
+    Gate(AreaClaim),
 }
 
 impl EmitTarget {
@@ -1922,6 +1942,15 @@ impl EmitTarget {
     /// As [`OutputRoot::resolve`].
     pub fn at(out_dir: &Path, project: &ProjectPaths) -> Result<Self, CliError> {
         Ok(Self::Area(OutputRoot::at(out_dir, project)?.area(&[])))
+    }
+
+    /// The output root at `out_dir` for an admission gate's build of the
+    /// package `project`, proven disjoint from it.
+    ///
+    /// # Errors
+    /// As [`OutputRoot::resolve`].
+    pub fn for_gate(out_dir: &Path, project: &ProjectPaths) -> Result<Self, CliError> {
+        Ok(Self::Gate(OutputRoot::at(out_dir, project)?.area(&[])))
     }
 
     /// The root of `scratch` as a target, proven disjoint from `project`.
@@ -1944,7 +1973,7 @@ impl EmitTarget {
     #[must_use]
     pub const fn bundle_role(&self) -> crate::runtime_embed::BundleRole {
         match self {
-            Self::Area(_) | Self::Claimed(_) | Self::Member(_) => {
+            Self::Area(_) | Self::Claimed { .. } | Self::Member(_) | Self::Gate(_) => {
                 crate::runtime_embed::BundleRole::Out
             }
             Self::Scratch(_) => crate::runtime_embed::BundleRole::Scratch,
@@ -1957,9 +1986,26 @@ impl EmitTarget {
     /// As [`OutputRoot::area_path`].
     pub fn path(&self) -> Result<PathBuf, CliError> {
         match self {
-            Self::Area(area) | Self::Scratch(ScratchArea(area)) => area.path(),
-            Self::Claimed(dir) => Ok(dir.path().to_path_buf()),
+            Self::Area(area) | Self::Scratch(ScratchArea(area)) | Self::Gate(area) => area.path(),
+            Self::Claimed { dir, .. } => Ok(dir.path().to_path_buf()),
             Self::Member(area) => area.path(),
+        }
+    }
+
+    /// Whose Rust toolchain the crate written here builds with.
+    #[must_use]
+    pub const fn toolchain_owner(&self) -> ToolchainOwner<'_> {
+        match self {
+            Self::Area(area) | Self::Scratch(ScratchArea(area)) => {
+                ToolchainOwner::Project(&area.root.project)
+            }
+            Self::Member(area) => ToolchainOwner::Project(&area.member.root.project),
+            Self::Claimed {
+                project: Some(project),
+                ..
+            } => ToolchainOwner::Project(project),
+            Self::Claimed { project: None, .. } => ToolchainOwner::Unbuilt,
+            Self::Gate(_) => ToolchainOwner::Operator,
         }
     }
 
@@ -1969,8 +2015,8 @@ impl EmitTarget {
     /// As [`AreaClaim::claim`] and [`OwnedDir::verify`].
     pub fn claim(&self) -> Result<OwnedDir, CliError> {
         match self {
-            Self::Area(area) | Self::Scratch(ScratchArea(area)) => area.claim(),
-            Self::Claimed(dir) => {
+            Self::Area(area) | Self::Scratch(ScratchArea(area)) | Self::Gate(area) => area.claim(),
+            Self::Claimed { dir, .. } => {
                 dir.verify()?;
                 Ok(dir.clone())
             }
@@ -1997,6 +2043,17 @@ impl EmitTarget {
             Err(OutputRefusal::Replaced(out_dir.to_path_buf()).into())
         }
     }
+}
+
+/// Whose Rust toolchain an [`EmitTarget`]'s crate builds with.
+#[derive(Debug, Clone, Copy)]
+pub enum ToolchainOwner<'a> {
+    /// The project's: the toolchain an in-project build of it resolves.
+    Project(&'a ProjectPaths),
+    /// The operator's own (a gate's build): never one the judged package names.
+    Operator,
+    /// None: ipe hands the tree over without building it.
+    Unbuilt,
 }
 
 /// Claim the proven output when it already exists, refusing a link or user territory.
@@ -5600,7 +5657,10 @@ mod tests {
         let out = OutputRoot::resolve(None, &proj).expect("default out");
         let claimed = out.claim().expect("claim root");
         assert!(claimed.verify().is_ok(), "the untouched claim verifies");
-        let target = EmitTarget::Claimed(claimed.clone());
+        let target = EmitTarget::Claimed {
+            dir: claimed.clone(),
+            project: None,
+        };
         std::fs::rename(out.path(), base.join("aside")).expect("move the claim aside");
         std::fs::create_dir(out.path()).expect("recreate the path");
         let verified = claimed.verify();

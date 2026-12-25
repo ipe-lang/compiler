@@ -119,6 +119,10 @@ pub enum OutTarget<'a> {
     /// scratch role and written under the pinned mtime, and its crate is the
     /// fixed test crate.
     Scratch(&'a crate::scratch::ScratchDir),
+    /// A bare path for an admission gate's build of a package, proven against
+    /// it like [`Self::Path`]; the crate never carries the package's
+    /// toolchain file ([`EmitTarget::for_gate`]).
+    Gate(&'a Path),
 }
 
 impl OutTarget<'_> {
@@ -128,6 +132,7 @@ impl OutTarget<'_> {
             Self::Proven(target) => Ok(target.clone()),
             Self::Path(out_dir) => EmitTarget::at(out_dir, project),
             Self::Scratch(scratch) => EmitTarget::in_scratch(scratch, project),
+            Self::Gate(out_dir) => EmitTarget::for_gate(out_dir, project),
         }
     }
 }
@@ -2648,13 +2653,19 @@ pub fn inject_wasm_widget_bundle(
 /// as it is written ([`crate::run_sandbox::EmitFloor`]), so every binary a
 /// dev-intent path links names its posture, whichever cargo step builds it.
 ///
+/// The crate resolves its project's Rust toolchain wherever it is written
+/// ([`pin_crate_toolchain`]), so every cargo and `rustc` step run in it uses
+/// the compiler an in-project build uses.
+///
 /// # Errors
 /// [`CliError::Io`] on any filesystem failure; [`CliError::StaticRefusal`]
 /// for a webview shape under a static plan; [`CliError::Pipeline`] on a
 /// backend-invariant breach (manifest anchor drift);
 /// [`CliError::OutputRefused`] when the target cannot be claimed or was
 /// replaced since it was claimed; [`CliError::Usage`] when a native
-/// development emit has no `src/main.rs` or no `fn main` anchor.
+/// development emit has no `src/main.rs` or no `fn main` anchor;
+/// [`CliError::ToolchainBelowFloor`] when the project's toolchain cannot be
+/// carried to the crate.
 pub fn write_emitted_project(
     emitted: &ipe_backend::EmittedProject,
     target: &EmitTarget,
@@ -2699,6 +2710,7 @@ pub fn write_emitted_project(
     // The reconcile below prunes and overwrites, so it runs only in a directory
     // proven ipe-owned and disjoint from the project.
     let crate_dir = target.claim()?;
+    pin_crate_toolchain(target, &crate_dir, &mut manifest)?;
     reconcile_emitted_project(&manifest, &assets, &crate_dir, role)?;
     if static_plan.is_none() {
         remove_stale_static_config(&crate_dir)?;
@@ -2817,6 +2829,68 @@ pub fn backend_invariant_err(diag: Diagnostic) -> CliError {
         src: String::new(),
         diag: Box::new(diag),
     }
+}
+
+/// Make the crate in `crate_dir` resolve its project's Rust toolchain.
+///
+/// `rustup` picks the compiler from the directory a cargo step runs in, so a
+/// crate written outside its project (a scratch crate in the temp directory,
+/// an `--out` elsewhere) would build with another directory's toolchain, or
+/// the default. [`crate::toolchain::CrateToolchain::decide`] is the one
+/// decision: when the crate needs the project's toolchain file, its rewritten
+/// copy joins `manifest`; otherwise any copy an earlier build left is
+/// removed. A legacy `rust-toolchain` in the crate is always removed, since
+/// `rustup` would read it before the written file.
+///
+/// A gate's crate carries no toolchain file and is refused under a foreign
+/// one ([`crate::toolchain::CrateToolchain::require_operator`]); a tree ipe
+/// hands over unbuilt is left untouched.
+///
+/// # Errors
+/// [`CliError::ToolchainBelowFloor`] when the decision refuses (an unreadable
+/// or malformed project toolchain file, a foreign one above the crate);
+/// [`CliError::OutputRefused`] for a symlink where a stale file is removed;
+/// [`CliError::Io`] on a filesystem failure.
+fn pin_crate_toolchain(
+    target: &EmitTarget,
+    crate_dir: &OwnedDir,
+    manifest: &mut BTreeMap<PathBuf, String>,
+) -> Result<(), CliError> {
+    use crate::output_dir::ToolchainOwner;
+    use crate::toolchain::{
+        CRATE_TOOLCHAIN_FILE, CrateToolchain, FloorReading, LEGACY_TOOLCHAIN_FILE, PINNED_RELEASE,
+        RustcUnresolved, ToolchainFloorRefusal,
+    };
+
+    let refused = |why: RustcUnresolved| ToolchainFloorRefusal {
+        required: PINNED_RELEASE,
+        found: FloorReading::Unresolved(why),
+    };
+    let decided = match target.toolchain_owner() {
+        ToolchainOwner::Unbuilt => return Ok(()),
+        ToolchainOwner::Operator => {
+            CrateToolchain::require_operator(crate_dir.path()).map_err(refused)?;
+            CrateToolchain::Inherit
+        }
+        ToolchainOwner::Project(project) => {
+            CrateToolchain::decide(project.toolchain_anchor(), crate_dir.path()).map_err(refused)?
+        }
+    };
+    crate_dir
+        .path_to(Path::new(LEGACY_TOOLCHAIN_FILE))?
+        .remove()?;
+    match decided {
+        CrateToolchain::Pinned(pin) => {
+            manifest.insert(PathBuf::from(CRATE_TOOLCHAIN_FILE), pin.into_text());
+        }
+        CrateToolchain::Inherit => {
+            manifest.remove(Path::new(CRATE_TOOLCHAIN_FILE));
+            crate_dir
+                .path_to(Path::new(CRATE_TOOLCHAIN_FILE))?
+                .remove()?;
+        }
+    }
+    Ok(())
 }
 
 /// Remove a stale generated `.cargo/config.toml` from the emitted crate.
@@ -4195,7 +4269,7 @@ fn refuse_webview_off_web(
         .map_err(|refusal| CliError::Usage(text::Message::relay(&refusal)))
 }
 
-/// Emit the package `source_set` of `manifest` into `out`, returning the claimed crate directory.
+/// Emit the package `source_set` of `manifest` into `out_dir`, returning the claimed crate directory.
 ///
 /// No package file is read: the emitted crate is a function of `source_set`
 /// and `manifest` alone, so a caller that judged `source_set` (a capability
@@ -4206,7 +4280,9 @@ fn refuse_webview_off_web(
 /// This is the gate's emit: its options are [`BuildOptions::gate`], so the
 /// crate links the compiler's embedded runtime and no caller can hand it a
 /// runtime directory or options another resolver would fill from the
-/// environment or the working directory.
+/// environment or the working directory. Its target is a gate target
+/// ([`OutTarget::Gate`]), so the crate never carries a toolchain file the
+/// judged package wrote.
 ///
 /// # Errors
 /// As [`build_project_into`].
@@ -4214,15 +4290,15 @@ pub fn build_from_sources(
     manifest: &project::ProjectManifest,
     manifest_path: &Path,
     source_set: super::PackageSourceSet,
-    out: OutTarget<'_>,
+    out_dir: &Path,
 ) -> Result<EmittedCrate, CliError> {
     // An audit emits the served program it judges, against the embedded
-    // runtime a gate links.
+    // runtime a gate links, under the gate's own toolchain choice.
     build_from_sources_for(
         manifest,
         manifest_path,
         &PackageFrontEnd::cold(source_set),
-        out,
+        OutTarget::Gate(out_dir),
         &RuntimeSource::Embedded,
         &BuildOptions::gate(),
         crate::delivery::HostIntent::Served,

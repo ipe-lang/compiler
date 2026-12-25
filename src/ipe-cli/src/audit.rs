@@ -971,12 +971,7 @@ fn prepare(snapshot: PackageSnapshot) -> Result<Prepared, CliError> {
     // an `IPE_RUNTIME_DIR` override, an `IPE_RUNTIME_VENDORED` tree, or a runtime
     // crate found above the working directory — the judged package could ship
     // that one.
-    crate::driver::build_from_sources(
-        manifest,
-        &manifest_path,
-        sources.clone(),
-        crate::driver::OutTarget::Path(&emitted_dir),
-    )?;
+    crate::driver::build_from_sources(manifest, &manifest_path, sources.clone(), &emitted_dir)?;
 
     Ok(Prepared {
         snapshot,
