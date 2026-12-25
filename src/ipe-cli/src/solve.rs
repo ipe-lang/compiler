@@ -1172,7 +1172,9 @@ fn is_terminal(terms: &[Term]) -> bool {
 
 /// The first cycle of `graph` in name order, as a path that starts and ends at
 /// the same package. Iterative depth-first walk.
-fn find_cycle(graph: &BTreeMap<PackageName, Vec<PackageName>>) -> Option<Vec<PackageName>> {
+pub(crate) fn find_cycle(
+    graph: &BTreeMap<PackageName, Vec<PackageName>>,
+) -> Option<Vec<PackageName>> {
     let mut done: BTreeSet<&PackageName> = BTreeSet::new();
     for start in graph.keys() {
         if done.contains(start) {

@@ -729,8 +729,8 @@ fn a_hidden_cached_module_is_not_compiled() {
 }
 
 /// A cached tree locked to its own hash is still refused when its manifest
-/// names another package or version, declares a dependency or Rust crates,
-/// or builds a program.
+/// names another package or version, declares a dependency `ipe.lock` does
+/// not pin or Rust crates, or builds a program.
 #[test]
 fn a_cached_tree_that_is_not_the_locked_library_is_refused() {
     let with_main = [
@@ -749,7 +749,7 @@ fn a_cached_tree_that_is_not_the_locked_library_is_refused() {
             "deps",
             ", version = \"1.0.0\", exposedModules = [ \"SLib\" ], dependencies = [ dep \"other\" \"^1.0\" ]",
             &LIB_MODULES[..],
-            "dependency `s-lib` declares dependencies of its own",
+            "dependency `other`, which `s-lib` depends on",
         ),
         (
             "native",

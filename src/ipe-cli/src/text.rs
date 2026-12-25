@@ -1522,6 +1522,20 @@ messages! {
     dependency_identity_mismatch(name, version) = "dependency-identity-mismatch";
     /// A manifest declaring more dependencies than the ceiling.
     dependency_too_many(name, max) = "dependency-too-many";
+    /// An index closure past the dependency ceiling.
+    dependency_closure_too_large(name, max) = "dependency-closure-too-large";
+    /// An index dependency's own edge `ipe.lock` does not pin.
+    dependency_edge_not_locked(name, by, via) = "dependency-edge-not-locked";
+    /// An index dependency's own edge to a name held by a git or path source.
+    dependency_edge_lock_kind_mismatch(name, by, via) = "dependency-edge-lock-kind-mismatch";
+    /// An index dependency's own edge whose locked version misses its requirement.
+    dependency_edge_lock_stale(name, by, req, locked, via) = "dependency-edge-lock-stale";
+    /// An index package declaring a git or path dependency.
+    dependency_transitive_unpublishable(name, by) = "dependency-transitive-unpublishable";
+    /// Index packages depending on each other in a cycle.
+    dependency_cycle(name, path) = "dependency-cycle";
+    /// A registry entry whose `deps` differ from the published manifest's.
+    dependency_index_deps_mismatch(name, version) = "dependency-index-deps-mismatch";
     /// A locked version the registry no longer publishes.
     locked_version_not_published(name, version) = "locked-version-not-published";
     /// A registry entry whose source, rev or sha256 differs from the lock.

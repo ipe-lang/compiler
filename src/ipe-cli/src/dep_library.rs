@@ -3,7 +3,9 @@
 //! [`resolve`] is the only reader of `depPath` libraries. A git dependency is
 //! refused by name before any directory is opened: it is not compiled yet.
 //! An index dependency is pinned by [`locked_index`] and read from the
-//! package cache by [`open_index`], never by spelling a path. Each
+//! package cache by [`open_index`], never by spelling a path; [`index_closure`]
+//! follows each one's own index dependencies through `ipe.lock`, never through
+//! the registry, so a build never solves or fetches. Each
 //! `depPath` is walked one component at a time from the project's own held
 //! directory: a `..` opens the parent through the handle, a name opens the
 //! child without following a link, so a link anywhere on the way refuses the
@@ -14,13 +16,15 @@
 //! the very handle read. A host with no owner check refuses every `depPath`.
 //!
 //! A library is admitted only when it is a library: its manifest names the
-//! declared package, it builds its exposed modules (no program), it declares
-//! no dependency of its own and no Rust crate. The library directory must be
+//! declared package, it builds its exposed modules (no program), and it
+//! declares no Rust crate. A `depPath` library declares no dependency of its
+//! own; an index library declares only index dependencies, each locked. The
+//! library directory must be
 //! neither the project's own, nor inside the project's `src/` or `tests/`,
 //! nor hold the project inside its `src/`, nor be named by two declarations,
 //! so no file is read as two modules.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsStr;
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
@@ -47,11 +51,15 @@ use crate::text;
 /// a chain longer than this is refused rather than walked without end.
 pub const MAX_ANCESTRY: usize = 4096;
 
-/// The most dependencies one `package.ipe` may declare.
+/// The most dependencies one `package.ipe` may declare, and the most packages
+/// one dependency closure may hold: [`crate::solve::MAX_DEPENDENCIES`].
 ///
-/// Every declared dependency may cost a fetch and a captured tree, so the
-/// count is bounded before any lock read, capture or fetch.
-pub const MAX_DEPENDENCIES: usize = 64;
+/// Every dependency may cost a fetch and a captured tree, so the count is
+/// bounded before any lock read, capture or fetch.
+#[must_use]
+pub fn max_dependencies() -> usize {
+    usize::from(crate::solve::MAX_DEPENDENCIES.get())
+}
 
 /// Why a declared `depPath` library is not compiled.
 #[derive(Debug)]
@@ -99,7 +107,7 @@ pub enum DepRefusalKind {
     },
     /// The library builds a program, not exposed modules.
     NotALibrary,
-    /// The library declares dependencies of its own.
+    /// A `depPath` library declares dependencies of its own.
     HasDependencies,
     /// The library declares Rust crates or a wrapper.
     Native,
@@ -148,11 +156,60 @@ pub enum DepRefusalKind {
         /// The locked version.
         version: PublishedVersion,
     },
-    /// The manifest declares more than [`MAX_DEPENDENCIES`] dependencies; the
+    /// The manifest declares more than [`max_dependencies`] dependencies; the
     /// refusal names the first one past the ceiling.
     TooManyDependencies {
         /// The ceiling.
         max: usize,
+    },
+    /// The dependency closure holds more than [`max_dependencies`] packages;
+    /// the refusal names the first one past the ceiling.
+    ClosureTooLarge {
+        /// The ceiling.
+        max: usize,
+    },
+    /// The index dependency `by` declares this one, and `ipe.lock` does not pin it as declared.
+    Edge {
+        /// The package whose manifest declares the dependency.
+        by: PackageName,
+        /// The project's own dependency `by` is reached through, whose
+        /// `ipe add` locks the whole closure again.
+        via: PackageName,
+        /// How the lock fails the declaration.
+        fault: EdgeFault,
+    },
+    /// The index dependency `by` declares this one as a git or path
+    /// dependency, which no published package may carry.
+    TransitiveUnpublishable {
+        /// The package whose manifest declares it.
+        by: PackageName,
+    },
+    /// The dependencies form a cycle: `path` starts and ends at the same package.
+    DependencyCycle {
+        /// The cycle, its first package repeated last.
+        path: Vec<PackageName>,
+    },
+    /// The fetched tree of `version` declares other index dependencies than
+    /// the registry entry records.
+    IndexDepsMismatch {
+        /// The fetched version.
+        version: PublishedVersion,
+    },
+}
+
+/// How `ipe.lock` fails a dependency another index dependency declares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EdgeFault {
+    /// No entry pins it.
+    NotLocked,
+    /// The entry records a git or path origin.
+    LockKindMismatch,
+    /// The locked version does not satisfy the declared requirement.
+    LockStale {
+        /// The requirement the declaring manifest names.
+        req: semver::VersionReq,
+        /// The version `ipe.lock` pins.
+        locked: PublishedVersion,
     },
 }
 
@@ -268,6 +325,31 @@ impl DepRefusal {
             DepRefusalKind::TooManyDependencies { max } => {
                 text::msg::dependency_too_many(&name, max)
             }
+            DepRefusalKind::ClosureTooLarge { max } => {
+                text::msg::dependency_closure_too_large(&name, max)
+            }
+            DepRefusalKind::Edge { by, via, fault } => {
+                let (by, via) = (by.as_str(), via.as_str());
+                match fault {
+                    EdgeFault::NotLocked => text::msg::dependency_edge_not_locked(&name, &by, &via),
+                    EdgeFault::LockKindMismatch => {
+                        text::msg::dependency_edge_lock_kind_mismatch(&name, &by, &via)
+                    }
+                    EdgeFault::LockStale { req, locked } => {
+                        text::msg::dependency_edge_lock_stale(&name, &by, &req, &locked, &via)
+                    }
+                }
+            }
+            DepRefusalKind::TransitiveUnpublishable { by } => {
+                text::msg::dependency_transitive_unpublishable(&name, &by.as_str())
+            }
+            DepRefusalKind::DependencyCycle { path } => {
+                let path: Vec<&str> = path.iter().map(PackageName::as_str).collect();
+                text::msg::dependency_cycle(&name, &path.join(" -> "))
+            }
+            DepRefusalKind::IndexDepsMismatch { version } => {
+                text::msg::dependency_index_deps_mismatch(&name, &version)
+            }
         }
     }
 
@@ -308,51 +390,113 @@ pub struct LockedIndex {
 /// by name, the order a fetch and a snapshot read go in.
 ///
 /// # Errors
-/// [`DepRefusalKind::TooManyDependencies`] past [`MAX_DEPENDENCIES`]
+/// [`DepRefusalKind::TooManyDependencies`] past [`max_dependencies`]
 /// declarations, before the lock is read; [`DepRefusalKind::NotLocked`],
 /// [`DepRefusalKind::LockKindMismatch`] and [`DepRefusalKind::LockStale`] for
 /// the first index dependency the lock does not pin as declared; every refusal
 /// of [`Lockfile::read_held`].
 pub fn locked_index(root: &ProjectRoot) -> Result<Vec<LockedIndex>, CliError> {
+    Ok(locked_direct(root)?.map_or_else(Vec::new, |(_, locked)| locked))
+}
+
+/// [`locked_index`] with the lock it read; `None` when no index dependency is declared.
+fn locked_direct(root: &ProjectRoot) -> Result<Option<(Lockfile, Vec<LockedIndex>)>, CliError> {
     let declared = root.manifest().declared();
-    if let Some((name, _)) = declared.iter().nth(MAX_DEPENDENCIES) {
+    if let Some((name, _)) = declared.iter().nth(max_dependencies()) {
         return Err(refused(
             name,
             DepRefusalKind::TooManyDependencies {
-                max: MAX_DEPENDENCIES,
+                max: max_dependencies(),
             },
         ));
     }
-    let wanted: Vec<(&PackageName, &semver::VersionReq)> = declared
+    let wanted = index_edges(declared);
+    if wanted.is_empty() {
+        return Ok(None);
+    }
+    let lock = Lockfile::read_held(root.held_dir())?;
+    let mut locked = Vec::with_capacity(wanted.len());
+    for (name, req) in wanted {
+        let pinned = pinned(&lock, name, req).map_err(|fault| {
+            let kind = match fault {
+                EdgeFault::NotLocked => DepRefusalKind::NotLocked,
+                EdgeFault::LockKindMismatch => DepRefusalKind::LockKindMismatch,
+                EdgeFault::LockStale { req, locked } => DepRefusalKind::LockStale { req, locked },
+            };
+            refused(name, kind)
+        })?;
+        locked.push(pinned);
+    }
+    Ok(Some((lock, locked)))
+}
+
+/// The index dependencies of `declared`, by name.
+fn index_edges(
+    declared: &crate::project::DeclaredDeps,
+) -> Vec<(&PackageName, &semver::VersionReq)> {
+    declared
         .iter()
         .filter_map(|(name, dep)| match dep {
             IpeDep::Index(req) => Some((name, req)),
             IpeDep::Git { .. } | IpeDep::Path(_) => None,
         })
-        .collect();
-    if wanted.is_empty() {
-        return Ok(Vec::new());
+        .collect()
+}
+
+/// The `lock` entry of `name`, proven an index origin whose version satisfies `req`.
+fn pinned(
+    lock: &Lockfile,
+    name: &PackageName,
+    req: &semver::VersionReq,
+) -> Result<LockedIndex, EdgeFault> {
+    let dep = lock.get(name.as_str()).ok_or(EdgeFault::NotLocked)?;
+    let LockedOrigin::Index { source, rev } = &dep.origin else {
+        return Err(EdgeFault::LockKindMismatch);
+    };
+    if !req.matches(dep.version.as_semver()) {
+        return Err(EdgeFault::LockStale {
+            req: req.clone(),
+            locked: dep.version.clone(),
+        });
     }
-    let lock = Lockfile::read_held(root.held_dir())?;
-    let mut locked = Vec::with_capacity(wanted.len());
-    for (name, req) in wanted {
-        let dep = lock
-            .get(name.as_str())
-            .ok_or_else(|| refused(name, DepRefusalKind::NotLocked))?;
+    Ok(LockedIndex {
+        name: name.clone(),
+        version: dep.version.clone(),
+        source: source.clone(),
+        rev: rev.clone(),
+        sha256: dep.sha256.clone(),
+    })
+}
+
+/// Every index entry of `ipe.lock` a build may need, when `root` declares an index dependency.
+///
+/// The direct dependencies are checked as [`locked_index`] checks them; then
+/// every index-origin entry of the lock is returned, sorted by name: `ipe add`
+/// and `ipe remove` write exactly the solved closure, so these are the trees
+/// a build of the closure reads. Empty when no index dependency is declared.
+///
+/// # Errors
+/// Every refusal of [`locked_index`]; [`DepRefusalKind::ClosureTooLarge`]
+/// naming the first index entry past [`max_dependencies`].
+pub fn locked_closure(root: &ProjectRoot) -> Result<Vec<LockedIndex>, CliError> {
+    let Some((lock, _)) = locked_direct(root)? else {
+        return Ok(Vec::new());
+    };
+    let mut locked = Vec::new();
+    for dep in lock.packages() {
         let LockedOrigin::Index { source, rev } = &dep.origin else {
-            return Err(refused(name, DepRefusalKind::LockKindMismatch));
+            continue;
         };
-        if !req.matches(dep.version.as_semver()) {
+        if locked.len() >= max_dependencies() {
             return Err(refused(
-                name,
-                DepRefusalKind::LockStale {
-                    req: req.clone(),
-                    locked: dep.version.clone(),
+                &dep.name,
+                DepRefusalKind::ClosureTooLarge {
+                    max: max_dependencies(),
                 },
             ));
         }
         locked.push(LockedIndex {
-            name: name.clone(),
+            name: dep.name.clone(),
             version: dep.version.clone(),
             source: source.clone(),
             rev: rev.clone(),
@@ -362,6 +506,90 @@ pub fn locked_index(root: &ProjectRoot) -> Result<Vec<LockedIndex>, CliError> {
     Ok(locked)
 }
 
+/// Every index package the build of `root` compiles: its index dependencies
+/// and, through `ipe.lock`, every index dependency theirs declare, each read
+/// from the package cache and admitted once.
+///
+/// An iterative worklist from the direct dependencies, breadth first in name
+/// order: each member is opened ([`open_index`]), and each index dependency
+/// its manifest declares must be pinned by `ipe.lock` at a version the
+/// declaration accepts. Nothing is solved or fetched: a closure `ipe add`
+/// did not lock is refused. The result is sorted by name.
+///
+/// # Errors
+/// Every refusal of [`locked_index`] and [`open_index`];
+/// [`DepRefusalKind::Edge`] for a declared dependency the lock does not pin as
+/// declared; [`DepRefusalKind::ClosureTooLarge`] past [`max_dependencies`]
+/// members; [`DepRefusalKind::DependencyCycle`] when the members' declared
+/// dependencies form a cycle.
+pub fn index_closure(root: &ProjectRoot) -> Result<Vec<IndexLibrary>, CliError> {
+    let Some((lock, direct)) = locked_direct(root)? else {
+        return Ok(Vec::new());
+    };
+    let mut queue: VecDeque<(LockedIndex, ipe_db::Reach, PackageName)> = direct
+        .into_iter()
+        .map(|locked| {
+            let via = locked.name.clone();
+            (locked, ipe_db::Reach::Direct, via)
+        })
+        .collect();
+    let mut members: BTreeMap<PackageName, IndexLibrary> = BTreeMap::new();
+    while let Some((locked, reach, via)) = queue.pop_front() {
+        if members.contains_key(&locked.name) {
+            continue;
+        }
+        if members.len() >= max_dependencies() {
+            return Err(refused(
+                &locked.name,
+                DepRefusalKind::ClosureTooLarge {
+                    max: max_dependencies(),
+                },
+            ));
+        }
+        let library = open_index(root, &locked, reach)?;
+        for (name, req) in &library.edges {
+            // One name is one package: an index edge to a name the project
+            // declares as a git or path dependency would read two trees as one.
+            let declared_otherwise = matches!(
+                root.manifest().declared().get(name.as_str()),
+                Some(IpeDep::Git { .. } | IpeDep::Path(_))
+            );
+            let edge = if declared_otherwise {
+                Err(EdgeFault::LockKindMismatch)
+            } else {
+                pinned(&lock, name, req)
+            };
+            let edge = edge.map_err(|fault| {
+                refused(
+                    name,
+                    DepRefusalKind::Edge {
+                        by: locked.name.clone(),
+                        via: via.clone(),
+                        fault,
+                    },
+                )
+            })?;
+            queue.push_back((edge, ipe_db::Reach::Transitive, via.clone()));
+        }
+        members.insert(locked.name.clone(), library);
+    }
+    let graph: BTreeMap<PackageName, Vec<PackageName>> = members
+        .iter()
+        .map(|(name, library)| {
+            let targets = library.edges.iter().map(|(to, _)| to.clone()).collect();
+            (name.clone(), targets)
+        })
+        .collect();
+    if let Some(path) = crate::solve::find_cycle(&graph) {
+        let first = path
+            .first()
+            .cloned()
+            .unwrap_or_else(|| root.manifest().name.clone());
+        return Err(refused(&first, DepRefusalKind::DependencyCycle { path }));
+    }
+    Ok(members.into_values().collect())
+}
+
 /// One index dependency read from the package cache and admitted as a library.
 ///
 /// Fields are private: [`open_index`] is the only mint, so a value holds the
@@ -369,6 +597,8 @@ pub fn locked_index(root: &ProjectRoot) -> Result<Vec<LockedIndex>, CliError> {
 #[derive(Debug)]
 pub struct IndexLibrary {
     name: PackageName,
+    reach: ipe_db::Reach,
+    edges: Vec<(PackageName, semver::VersionReq)>,
     exposed: BTreeSet<ModulePath>,
     sources: crate::project::ModuleSources,
 }
@@ -380,6 +610,18 @@ impl IndexLibrary {
         &self.name
     }
 
+    /// Whether the project itself declares the library.
+    #[must_use]
+    pub const fn reach(&self) -> ipe_db::Reach {
+        self.reach
+    }
+
+    /// The index dependencies the library's own manifest declares, by name.
+    #[must_use]
+    pub fn declared(&self) -> BTreeSet<PackageName> {
+        self.edges.iter().map(|(name, _)| name.clone()).collect()
+    }
+
     /// Every captured module, with its exposure and its text shown beneath the cache entry.
     #[must_use]
     pub fn into_modules(self) -> (PackageName, Vec<IndexModule>) {
@@ -387,6 +629,7 @@ impl IndexLibrary {
             name,
             exposed,
             sources,
+            ..
         } = self;
         let modules = sources
             .into_iter()
@@ -421,11 +664,18 @@ pub type IndexModule = (ModulePath, ipe_db::Exposure, PathBuf, String);
 /// [`DepRefusalKind::Tampered`] when the captured tree does not hash to the
 /// lock; [`DepRefusalKind::IdentityMismatch`] when the cached manifest names
 /// another package or version (the manifest parser refuses any source root
-/// but `src`); [`DepRefusalKind::HasDependencies`], [`DepRefusalKind::Native`] and
+/// but `src`); [`DepRefusalKind::TransitiveUnpublishable`] naming the first
+/// git or path dependency the cached manifest declares;
+/// [`DepRefusalKind::ClosureTooLarge`] when it declares more than
+/// [`max_dependencies`]; [`DepRefusalKind::Native`] and
 /// [`DepRefusalKind::NotALibrary`] as for a `depPath` library;
 /// [`CliError::OutputRefused`] for a link or a non-directory on the way;
 /// every refusal of [`crate::project::PackageSnapshot::capture_from`].
-pub fn open_index(root: &ProjectRoot, locked: &LockedIndex) -> Result<IndexLibrary, CliError> {
+pub fn open_index(
+    root: &ProjectRoot,
+    locked: &LockedIndex,
+    reach: ipe_db::Reach,
+) -> Result<IndexLibrary, CliError> {
     let name = &locked.name;
     let key =
         crate::resolve::cache_entry_name(name, crate::resolve::CacheSlot::Index(&locked.version));
@@ -473,9 +723,28 @@ pub fn open_index(root: &ProjectRoot, locked: &LockedIndex) -> Result<IndexLibra
             },
         ));
     }
-    if !manifest.declared().is_empty() {
-        return Err(refused(name, DepRefusalKind::HasDependencies));
+    let declared = manifest.declared();
+    if let Some((past, _)) = declared.iter().nth(max_dependencies()) {
+        return Err(refused(
+            past,
+            DepRefusalKind::ClosureTooLarge {
+                max: max_dependencies(),
+            },
+        ));
     }
+    if let Some((unpublishable, _)) = declared
+        .iter()
+        .find(|(_, dep)| matches!(dep, IpeDep::Git { .. } | IpeDep::Path(_)))
+    {
+        return Err(refused(
+            unpublishable,
+            DepRefusalKind::TransitiveUnpublishable { by: name.clone() },
+        ));
+    }
+    let edges = index_edges(declared)
+        .into_iter()
+        .map(|(dep, req)| (dep.clone(), req.clone()))
+        .collect();
     if !manifest.rust_ffi.is_empty() {
         return Err(refused(name, DepRefusalKind::Native));
     }
@@ -492,6 +761,8 @@ pub fn open_index(root: &ProjectRoot, locked: &LockedIndex) -> Result<IndexLibra
     };
     Ok(IndexLibrary {
         name: name.clone(),
+        reach,
+        edges,
         exposed,
         sources: sources.clone(),
     })

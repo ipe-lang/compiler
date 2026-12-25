@@ -110,12 +110,16 @@ enum Placed {
     Stdlib,
     /// An installed crate's FFI interface module.
     FfiInterface,
-    /// A module of the declared library `package`.
+    /// A module of the library `package`.
     Dependency {
-        /// The declared name of the library.
+        /// The name of the library.
         package: PackageName,
         /// Whether the library lists the module in its `exposedModules`.
         exposure: ipe_db::Exposure,
+        /// Whether the project itself declares the library.
+        reach: ipe_db::Reach,
+        /// The dependencies the library's own manifest declares.
+        imports: ipe_db::DepImports,
     },
 }
 
@@ -147,13 +151,21 @@ impl SnapshotModule {
         }
     }
 
-    /// The package and exposure of a dependency module; `None` for every other module.
+    /// The package, exposure, reach and declared edges of a dependency module;
+    /// `None` for every other module.
     #[must_use]
     pub fn dep_scope(&self) -> Option<ipe_db::DepScope> {
         match &self.placed {
-            Placed::Dependency { package, exposure } => Some(ipe_db::DepScope {
+            Placed::Dependency {
+                package,
+                exposure,
+                reach,
+                imports,
+            } => Some(ipe_db::DepScope {
                 package: ipe_db::DepPackage::new(package.as_str()),
                 exposure: *exposure,
+                reach: *reach,
+                imports: imports.clone(),
             }),
             Placed::Own(_) | Placed::Stdlib | Placed::FfiInterface => None,
         }
@@ -297,15 +309,15 @@ impl SourceSnapshot {
     /// [`ProjectRoot::cache_dir`], [`load_catalog`] and [`prepare`]; every
     /// refusal of [`dep_library::resolve`], before any walk, among them
     /// [`CliError::DependencyNotCompiled`] for a git dependency; every refusal
-    /// of [`dep_library::locked_index`] and [`dep_library::open_index`] for an
-    /// index dependency, whose tree is read from the package cache once and
-    /// never fetched here;
+    /// of [`dep_library::index_closure`] for an index dependency and every
+    /// index dependency it reaches through `ipe.lock`, each tree read from the
+    /// package cache once and never fetched here;
     /// [`CliError::DependencyRefused`] for a library directory or module file
     /// another user can write, and for a library module whose module path a
     /// `src/` module, a `tests/` module or another library's module already is.
     pub fn read(root: &ProjectRoot, limits: Limits) -> Result<Self, CliError> {
         let libraries = dep_library::resolve(root)?;
-        let index = dep_library::locked_index(root)?;
+        let index = dep_library::index_closure(root)?;
         let mut walk = Walk::new(limits);
         walk.tree(root.src(), Tree::Own(SourceDir::Src))?;
         if let Some(tests) = root.tests() {
@@ -314,13 +326,14 @@ impl SourceSnapshot {
         for library in &libraries {
             walk.tree(library.src(), Tree::Dep(library))?;
         }
-        for locked in &index {
-            walk.index(dep_library::open_index(root, locked)?)?;
+        for library in index {
+            walk.index(library)?;
         }
         let Walk {
             src: sources,
             tests,
             deps: read_deps,
+            scopes,
             ..
         } = walk;
         let mut dep_modules = BTreeMap::new();
@@ -336,9 +349,16 @@ impl SourceSnapshot {
                     },
                 ));
             }
+            // A `depPath` library is declared by the project and declares nothing.
+            let (reach, imports) = scopes
+                .get(&read.package)
+                .cloned()
+                .unwrap_or_else(|| (ipe_db::Reach::Direct, ipe_db::DepImports::none()));
             let placed = Placed::Dependency {
                 package: read.package,
                 exposure: read.exposure,
+                reach,
+                imports,
             };
             dep_modules.insert(module, SnapshotModule::new(placed, read.path, read.text));
         }
@@ -769,6 +789,8 @@ struct Walk {
     src: ModuleSources,
     tests: ModuleSources,
     deps: BTreeMap<ModulePath, DepRead>,
+    /// The reach and declared edges of each index library admitted.
+    scopes: BTreeMap<PackageName, (ipe_db::Reach, ipe_db::DepImports)>,
 }
 
 impl Walk {
@@ -781,6 +803,7 @@ impl Walk {
             src: ModuleSources::new(),
             tests: ModuleSources::new(),
             deps: BTreeMap::new(),
+            scopes: BTreeMap::new(),
         }
     }
 
@@ -955,7 +978,16 @@ impl Walk {
     /// [`CliError::DiscoveryLimitReached`] past the module or summed byte
     /// ceiling; every refusal of [`Walk::dependency`].
     fn index(&mut self, library: dep_library::IndexLibrary) -> Result<(), CliError> {
+        let imports = ipe_db::DepImports::new(
+            library
+                .declared()
+                .iter()
+                .map(|name| ipe_db::DepPackage::new(name.as_str()))
+                .collect(),
+        );
+        let reach = library.reach();
         let (package, modules) = library.into_modules();
+        self.scopes.insert(package.clone(), (reach, imports));
         for (module, exposure, path, text) in modules {
             if self.read >= self.limits.modules {
                 return Err(CliError::DiscoveryLimitReached {
@@ -1422,16 +1454,207 @@ mod tests {
 
     /// Lock `t-lib` 1.0.0 in `scratch` to the hash of its cached tree as it is now.
     fn lock_cached(scratch: &ScratchRoot) {
-        let entry = scratch.root().path().join(CACHE_ENTRY);
+        write_lock(scratch, &[index_lock_entry(scratch, "t-lib", "1.0.0")]);
+    }
+
+    /// The `ipe.lock` entry pinning `name` at `version` from the index to the
+    /// hash of its cached tree in `scratch` as it is now.
+    fn index_lock_entry(scratch: &ScratchRoot, name: &str, version: &str) -> String {
+        let entry = scratch
+            .root()
+            .path()
+            .join(format!(".ipe/packages/{name}-{version}"));
         let captured = crate::project::PackageSnapshot::capture(&entry).expect("capture the cache");
         let sha = crate::index::Sha256Hex::of_digest(captured.tree());
-        let lock = format!(
-            "# ipe.lock\n\n[[package]]\nname = \"t-lib\"\nversion = \"1.0.0\"\n\
-             source = \"https://example.com/t-lib.git\"\n\
+        format!(
+            "[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n\
+             source = \"https://example.com/{name}.git\"\n\
              rev = \"0123456789abcdef0123456789abcdef01234567\"\nsha256 = \"{}\"\nkind = \"index\"\n",
             sha.as_str()
-        );
+        )
+    }
+
+    /// Write `entries` as the `ipe.lock` of `scratch`.
+    fn write_lock(scratch: &ScratchRoot, entries: &[String]) {
+        let lock = format!("# ipe.lock\n\n{}", entries.join("\n"));
         std::fs::write(scratch.root().path().join("ipe.lock"), lock).expect("write ipe.lock");
+    }
+
+    /// The `package.ipe` text of the published library `name` at `version`,
+    /// exposing `exposed` and declaring the dependencies field `dependencies`.
+    fn index_manifest_with(name: &str, version: &str, exposed: &str, dependencies: &str) -> String {
+        format!(
+            "module Package exposing (package)\n\npackage =\n    {{ name = \"{name}\", version = \"{version}\", exposedModules = [ \"{exposed}\" ], {dependencies} }}\n"
+        )
+    }
+
+    /// `tree` with the cached tree of `v-lib` at `version`, exposing `Vlib`
+    /// and declaring `dependencies`.
+    fn cached_v_lib(tree: SourceTree, version: &str, dependencies: &str) -> SourceTree {
+        let entry = format!(".ipe/packages/v-lib-{version}");
+        tree.file(
+            &format!("{entry}/package.ipe"),
+            index_manifest_with("v-lib", version, "Vlib", dependencies).as_bytes(),
+        )
+        .file(
+            &format!("{entry}/src/Vlib.ipe"),
+            module_source("Vlib", &[]).as_bytes(),
+        )
+    }
+
+    /// The manifest of `t-lib` 1.0.0 declaring the index dependency `v-lib` at `req`.
+    fn t_lib_requiring_v_lib(req: &str) -> String {
+        index_manifest_with(
+            "t-lib",
+            "1.0.0",
+            "Lib",
+            &format!("dependencies = [ dep \"v-lib\" \"{req}\" ]"),
+        )
+    }
+
+    /// `t-lib` and `v-lib` 1.0.0 locked in `scratch` to their cached trees.
+    fn lock_both(scratch: &ScratchRoot) {
+        write_lock(
+            scratch,
+            &[
+                index_lock_entry(scratch, "t-lib", "1.0.0"),
+                index_lock_entry(scratch, "v-lib", "1.0.0"),
+            ],
+        );
+    }
+
+    /// An index dependency's own index dependency, locked, joins the build as
+    /// a transitive package that the declaring package may import.
+    #[test]
+    fn an_index_dependencys_own_dependency_joins_the_build_transitively() {
+        let tree = cached_v_lib(
+            cached_consumer(&t_lib_requiring_v_lib("^1.0")),
+            "1.0.0",
+            "dependencies = []",
+        );
+        let scratch = resolve(&tree);
+        lock_both(&scratch);
+        let snapshot = read(&scratch, Limits::DEFAULT).expect("read");
+        let lib = snapshot
+            .module(&path("Lib"))
+            .and_then(|module| module.dep_scope())
+            .expect("Lib is a dependency module");
+        assert_eq!(lib.reach, ipe_db::Reach::Direct);
+        assert!(lib.imports.contains(&ipe_db::DepPackage::new("v-lib")));
+        let vlib = snapshot
+            .module(&path("Vlib"))
+            .and_then(|module| module.dep_scope())
+            .expect("Vlib is a dependency module");
+        assert_eq!(vlib.package.name(), "v-lib");
+        assert_eq!(vlib.reach, ipe_db::Reach::Transitive);
+        assert_eq!(vlib.exposure, ipe_db::Exposure::Exposed);
+        assert!(!vlib.imports.contains(&ipe_db::DepPackage::new("t-lib")));
+    }
+
+    /// An index dependency's own dependency locked at a version its
+    /// requirement refuses is refused, naming the declaring package.
+    #[test]
+    fn an_index_dependencys_own_dependency_locked_stale_is_refused() {
+        let tree = cached_v_lib(
+            cached_consumer(&t_lib_requiring_v_lib("^2.0")),
+            "1.0.0",
+            "dependencies = []",
+        );
+        let scratch = resolve(&tree);
+        lock_both(&scratch);
+        let result = read(&scratch, Limits::DEFAULT);
+        assert!(
+            is_dep_refusal(&result, |kind| matches!(
+                kind,
+                DepRefusalKind::Edge {
+                    by,
+                    via,
+                    fault: dep_library::EdgeFault::LockStale { .. },
+                } if by.as_str() == "t-lib" && via.as_str() == "t-lib"
+            )),
+            "{result:?}"
+        );
+    }
+
+    /// An index dependency's own dependency on a name the project declares
+    /// as a path dependency is refused: one name names one package.
+    #[cfg(unix)]
+    #[test]
+    fn an_index_edge_to_a_name_declared_as_a_path_dependency_is_refused() {
+        let consumer = SourceTree::main(&module_source("Main", &["Lib"]))
+            .field("dependencies = [ depPath \"v-lib\" \"v-lib\", dep \"t-lib\" \"^1.0\" ]");
+        let tree = library_tree(
+            cached_tree(consumer, &t_lib_requiring_v_lib("^1.0")),
+            "v-lib",
+            &[("Vlib", &module_source("Vlib", &[]))],
+        );
+        let scratch = resolve(&tree);
+        lock_cached(&scratch);
+        let result = read(&scratch, Limits::DEFAULT);
+        assert!(
+            matches!(
+                &result,
+                Err(CliError::DependencyRefused(refusal))
+                    if refusal.name().as_str() == "v-lib"
+                        && matches!(
+                            refusal.kind(),
+                            DepRefusalKind::Edge {
+                                fault: dep_library::EdgeFault::LockKindMismatch,
+                                ..
+                            }
+                        )
+            ),
+            "{result:?}"
+        );
+    }
+
+    /// A cached index package declaring a path dependency is refused, naming
+    /// that dependency and the package declaring it.
+    #[test]
+    fn a_cached_tree_declaring_a_path_dependency_is_refused() {
+        let manifest = index_manifest_with(
+            "t-lib",
+            "1.0.0",
+            "Lib",
+            "dependencies = [ depPath \"w-lib\" \"w-lib\" ]",
+        );
+        let scratch = resolve(&cached_consumer(&manifest));
+        lock_cached(&scratch);
+        let result = read(&scratch, Limits::DEFAULT);
+        assert!(
+            matches!(
+                &result,
+                Err(CliError::DependencyRefused(refusal))
+                    if refusal.name().as_str() == "w-lib"
+                        && matches!(
+                            refusal.kind(),
+                            DepRefusalKind::TransitiveUnpublishable { by } if by.as_str() == "t-lib"
+                        )
+            ),
+            "{result:?}"
+        );
+    }
+
+    /// Index packages that depend on each other in a cycle are refused with the cycle.
+    #[test]
+    fn index_dependencies_in_a_cycle_are_refused() {
+        let tree = cached_v_lib(
+            cached_consumer(&t_lib_requiring_v_lib("^1.0")),
+            "1.0.0",
+            "dependencies = [ dep \"t-lib\" \"^1.0\" ]",
+        );
+        let scratch = resolve(&tree);
+        lock_both(&scratch);
+        let result = read(&scratch, Limits::DEFAULT);
+        assert!(
+            is_dep_refusal(&result, |kind| matches!(
+                kind,
+                DepRefusalKind::DependencyCycle { path }
+                    if path.iter().map(PackageName::as_str).collect::<Vec<_>>()
+                        == ["t-lib", "v-lib", "t-lib"]
+            )),
+            "{result:?}"
+        );
     }
 
     /// A cached tree that hashes to the lock joins the build as dependency modules with their scope.
@@ -1514,18 +1737,27 @@ mod tests {
         }
     }
 
-    /// A cached library declaring a dependency of its own refuses the read.
+    /// A cached library declaring an index dependency `ipe.lock` does not pin
+    /// refuses the read, naming that dependency and the package declaring it.
     #[test]
-    fn a_cached_tree_with_dependencies_is_refused() {
-        let manifest = "module Package exposing (package)\n\npackage =\n    { name = \"t-lib\", version = \"1.0.0\", exposedModules = [ \"Lib\" ], dependencies = [ dep \"v-lib\" \"^1.0\" ] }\n";
-        let scratch = resolve(&cached_consumer(manifest));
+    fn a_cached_tree_with_an_unlocked_dependency_is_refused() {
+        let scratch = resolve(&cached_consumer(&t_lib_requiring_v_lib("^1.0")));
         lock_cached(&scratch);
         let result = read(&scratch, Limits::DEFAULT);
         assert!(
-            is_dep_refusal(&result, |kind| matches!(
-                kind,
-                DepRefusalKind::HasDependencies
-            )),
+            matches!(
+                &result,
+                Err(CliError::DependencyRefused(refusal))
+                    if refusal.name().as_str() == "v-lib"
+                        && matches!(
+                            refusal.kind(),
+                            DepRefusalKind::Edge {
+                                by,
+                                fault: dep_library::EdgeFault::NotLocked,
+                                ..
+                            } if by.as_str() == "t-lib"
+                        )
+            ),
             "{result:?}"
         );
     }

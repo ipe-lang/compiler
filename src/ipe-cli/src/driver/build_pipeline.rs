@@ -4343,6 +4343,8 @@ mod tests {
             ipe_db::DepScope {
                 package: ipe_db::DepPackage::new("s-lib"),
                 exposure: ipe_db::Exposure::Exposed,
+                reach: ipe_db::Reach::Direct,
+                imports: ipe_db::DepImports::none(),
             },
         )]));
         assert!(!source_keyed_caches_apply(false, false, &scopes));

@@ -325,13 +325,51 @@ pub enum Exposure {
     Internal,
 }
 
-/// A dependency module's package and exposure.
+/// Whether the project's own manifest declares a dependency.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Reach {
+    /// The project declares it: the project may import its exposed modules.
+    Direct,
+    /// Only another dependency declares it: the project may not import it.
+    Transitive,
+}
+
+/// The dependencies a dependency's own manifest declares: the packages its
+/// modules may import.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct DepImports(Arc<BTreeSet<DepPackage>>);
+
+impl DepImports {
+    /// A dependency that declares no dependency.
+    #[must_use]
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// A dependency that declares exactly `packages`.
+    #[must_use]
+    pub fn new(packages: BTreeSet<DepPackage>) -> Self {
+        Self(Arc::new(packages))
+    }
+
+    /// Whether the dependency declares `package`.
+    #[must_use]
+    pub fn contains(&self, package: &DepPackage) -> bool {
+        self.0.contains(package)
+    }
+}
+
+/// A dependency module's package, exposure, reach and declared edges.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct DepScope {
     /// The dependency the module belongs to.
     pub package: DepPackage,
     /// Whether the dependency exposes the module.
     pub exposure: Exposure,
+    /// Whether the project declares the dependency.
+    pub reach: Reach,
+    /// The dependencies the module's own package declares.
+    pub imports: DepImports,
 }
 
 /// The package a module belongs to, the subject of the import rule.
@@ -428,9 +466,10 @@ fn package_side(scope: &PackageScope) -> PackageSide {
 ///
 /// Among the project, the stdlib and generated FFI interfaces every import
 /// stands (a generated interface imports the project homes its bindings
-/// name). A dependency imports only its own modules and the stdlib; the
-/// project imports only a dependency's exposed modules; nothing else imports a
-/// dependency.
+/// name). A dependency imports its own modules, the stdlib, and the exposed
+/// modules of the dependencies its own manifest declares; the project imports
+/// only the exposed modules of the dependencies it declares; nothing else
+/// imports a dependency.
 #[must_use]
 pub fn import_refusal(
     importer: &PackageScope,
@@ -442,6 +481,10 @@ pub fn import_refusal(
         importer: package_side(importer),
         target: package_side(target),
     };
+    let internal = |to: &DepScope| NameError::DependencyModuleInternal {
+        module: module.into(),
+        package: to.package.name().into(),
+    };
     match (importer, target) {
         (
             PackageScope::Project | PackageScope::Stdlib | PackageScope::Foreign,
@@ -452,21 +495,38 @@ pub fn import_refusal(
             PackageScope::Project,
             PackageScope::Dependency(DepScope {
                 exposure: Exposure::Exposed,
+                reach: Reach::Direct,
                 ..
             }),
         ) => None,
         (
             PackageScope::Project,
             PackageScope::Dependency(DepScope {
-                package,
-                exposure: Exposure::Internal,
+                reach: Reach::Transitive,
+                ..
             }),
-        ) => Some(NameError::DependencyModuleInternal {
-            module: module.into(),
-            package: package.name().into(),
-        }),
+        ) => Some(outside()),
+        (
+            PackageScope::Project,
+            PackageScope::Dependency(
+                to @ DepScope {
+                    exposure: Exposure::Internal,
+                    reach: Reach::Direct,
+                    ..
+                },
+            ),
+        ) => Some(internal(to)),
         (PackageScope::Dependency(from), PackageScope::Dependency(to)) => {
-            (from.package != to.package).then(outside)
+            if from.package == to.package {
+                None
+            } else if from.imports.contains(&to.package) {
+                match to.exposure {
+                    Exposure::Exposed => None,
+                    Exposure::Internal => Some(internal(to)),
+                }
+            } else {
+                Some(outside())
+            }
         }
         (PackageScope::Stdlib | PackageScope::Foreign, PackageScope::Dependency(_))
         | (PackageScope::Dependency(_), PackageScope::Project | PackageScope::Foreign) => {
