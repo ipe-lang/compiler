@@ -539,25 +539,19 @@ fn parse_doc_flags(
             "--list" | "--check-examples" => {}
             "--out" | "--write-format" if !matches!(sub, Sub::Generate) => {
                 return Err(CliError::Usage(text::msg::doc_generate_only_flag(
-                    &sub_name(sub),
+                    &sub_name(sub, arg),
                     &arg,
                 )));
             }
             "--port" if !matches!(sub, Sub::Serve) => {
                 return Err(CliError::Usage(text::msg::doc_port_serve_only(&sub_name(
-                    sub,
+                    sub, arg,
                 ))));
             }
             "--plain" | "--json" if !matches!(sub, Sub::List | Sub::Query(_) | Sub::Lookup(_)) => {
-                // A bare `ipe doc` runs the default action the user never
-                // typed; the refusal names the command as typed.
-                let typed = if matches!(sub, Sub::Generate) {
-                    arg.clone()
-                } else {
-                    sub_name(sub).to_owned()
-                };
                 return Err(CliError::Usage(text::msg::doc_lookup_only_flag(
-                    &typed, &arg,
+                    &sub_name(sub, arg),
+                    &arg,
                 )));
             }
             "--out" => {
@@ -715,10 +709,13 @@ fn quote_fix_reparses(query: &str) -> bool {
     }
 }
 
-/// The subcommand's name for an error message.
-const fn sub_name(sub: &Sub) -> &'static str {
+/// The word a refusal of `flag` names the command by.
+///
+/// A bare `ipe doc` runs a default action the user never typed, so it is named
+/// by the flag that was typed.
+const fn sub_name<'a>(sub: &Sub, flag: &'a str) -> &'a str {
     match sub {
-        Sub::Generate => "generate",
+        Sub::Generate => flag,
         Sub::Serve => "serve",
         Sub::Check => "check",
         Sub::List => "list",

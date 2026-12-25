@@ -1887,3 +1887,20 @@ fn a_directive_and_a_doc_share_the_leading_block() -> io::Result<()> {
     );
     Ok(())
 }
+
+/// A serve-only flag after a bare `ipe doc` is refused by the flag as typed,
+/// never by the default action's internal name.
+#[test]
+fn bare_port_error_names_typed_flag() -> io::Result<()> {
+    let dir = fresh_dir("bare_port")?;
+    let (ok, stdout, stderr) = run_in(&dir, &["doc", "--port", "8000"]);
+    assert!(!ok, "`ipe doc --port` must exit non-zero");
+    assert!(stdout.is_empty(), "{stdout}");
+    let refusal = stderr
+        .lines()
+        .find(|line| line.contains("ipe doc --port:"))
+        .unwrap_or_default();
+    assert!(!refusal.is_empty(), "{stderr}");
+    assert!(!refusal.contains("generate"), "{stderr}");
+    Ok(())
+}
