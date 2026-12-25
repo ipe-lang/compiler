@@ -1,0 +1,99 @@
+//! IPE-N0005 names the one stdlib module that exports the missing member, when
+//! this module does not import it.
+
+use std::collections::BTreeMap;
+
+use ipe_canon::{ModuleCatalog, ModuleExports, ModuleOrigin, canonicalise_module_in_project};
+use ipe_diagnostics::{DResult, Diagnostic, HelpLine, NameError};
+use ipe_intern::{Interner, Symbol};
+
+/// Canonicalise the one-module program `imports` + `decl`.
+fn run(imports: &str, decl: &str) -> DResult<()> {
+    let src = format!("module Main exposing (..)\n\n{imports}\n\n{decl}\n");
+    let mut interner = Interner::new();
+    let parsed = ipe_parse::parse_module(&src, &mut interner)?;
+    let expected = parsed.name.value.clone();
+    let deps: BTreeMap<Vec<Symbol>, &ModuleExports> = BTreeMap::new();
+    canonicalise_module_in_project(
+        &parsed,
+        &expected,
+        &deps,
+        ModuleOrigin::User,
+        &ModuleCatalog::new(std::iter::empty()),
+        &mut interner,
+    )
+    .map(|_| ())
+}
+
+/// The hint of the IPE-N0005 refusal: `Some(None)` for a refusal naming no
+/// other module, `None` when the program is not refused with IPE-N0005.
+fn hint(imports: &str, decl: &str) -> Option<Option<(String, String)>> {
+    match run(imports, decl) {
+        Err(Diagnostic::Name {
+            msg: NameError::NoSuchMember { elsewhere, .. },
+            ..
+        }) => Some(elsewhere.map(|home| (home.module.into(), home.qualifier.into()))),
+        _ => None,
+    }
+}
+
+fn home(module: &str, qualifier: &str) -> Option<Option<(String, String)>> {
+    Some(Some((module.to_owned(), qualifier.to_owned())))
+}
+
+#[test]
+fn a_member_of_one_compiled_module_names_it() {
+    let got = hint("import Ipe.Db as Db", "x =\n    Db.unsafeQuery");
+    assert_eq!(got, home("Ipe.Db.Unsafe", "Unsafe"));
+}
+
+#[test]
+fn a_member_of_one_kernel_module_names_it() {
+    let got = hint("import Ipe.Crypto", "x =\n    Crypto.notBefore");
+    assert_eq!(got, home("Ipe.Jwt", "Jwt"));
+}
+
+#[test]
+fn a_type_of_one_module_names_it() {
+    let got = hint(
+        "import Ipe.Crypto",
+        "x : Crypto.Currency -> Int\nx _ =\n    1",
+    );
+    assert_eq!(got, home("Ipe.Money", "Money"));
+}
+
+#[test]
+fn a_member_no_module_exports_names_none() {
+    let got = hint("import Ipe.Crypto", "x =\n    Crypto.zzzNothing");
+    assert_eq!(got, Some(None));
+}
+
+#[test]
+fn a_member_two_modules_export_names_none() {
+    let got = hint("import Ipe.Crypto", "x =\n    Crypto.map");
+    assert_eq!(got, Some(None));
+}
+
+#[test]
+fn an_already_imported_module_is_not_offered() {
+    let got = hint(
+        "import Ipe.Crypto\nimport Ipe.Jwt as Tokens",
+        "x =\n    Crypto.notBefore",
+    );
+    assert_eq!(got, Some(None));
+}
+
+#[test]
+fn the_help_writes_the_import_and_the_qualified_name() {
+    let help = run("import Ipe.Crypto", "x =\n    Crypto.notBefore")
+        .err()
+        .map(|refused| refused.help());
+    assert!(
+        matches!(
+            help.as_deref(),
+            Some([HelpLine::Note(note), ..])
+                if note.contains("add `import Ipe.Jwt`") && note.contains("`Jwt.notBefore`")
+        ),
+        "{help:?}"
+    );
+}

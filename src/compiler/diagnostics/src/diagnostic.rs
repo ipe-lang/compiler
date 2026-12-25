@@ -742,6 +742,9 @@ pub enum NameError {
         module: Box<str>,
         member: Box<str>,
         suggestions: Candidates,
+        /// The one stdlib module that exports `member`, when this module does
+        /// not import it.
+        elsewhere: Option<Box<StdlibHome>>,
     },
     /// Two top-level values share a name; `first` is the earlier span. [IPE-N0010]
     DuplicateValue { name: Box<str>, first: Span },
@@ -1374,6 +1377,17 @@ pub struct ImportedAs {
     pub module: Box<str>,
     /// The alias it is imported as.
     pub alias: Box<str>,
+}
+
+/// A stdlib module that exports a name the written qualifier does not.
+///
+/// Boxed inside [`NameError::NoSuchMember`] so `NameError` stays small.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct StdlibHome {
+    /// The module path to import.
+    pub module: Box<str>,
+    /// The qualifier a bare `import` of it binds.
+    pub qualifier: Box<str>,
 }
 
 /// The four names IPE-N0035 reports.
@@ -3935,9 +3949,14 @@ fn name_help(msg: &NameError) -> Vec<HelpLine> {
         | NameError::TypeNotFound { suggestions, .. }
         | NameError::ConstructorNotFound { suggestions, .. }
         | NameError::UnknownModule { suggestions, .. }
-        | NameError::NoSuchMember { suggestions, .. }
         | NameError::ModuleNotFound { suggestions, .. }
         | NameError::NameNotExposed { suggestions, .. } => did_you_mean(suggestions),
+        NameError::NoSuchMember {
+            member,
+            suggestions,
+            elsewhere,
+            ..
+        } => no_such_member_help(member, suggestions, elsewhere.as_deref()),
         NameError::CtorNotExposed {
             module,
             type_name,
@@ -5108,6 +5127,36 @@ fn is_stdlib_module(module: &str) -> bool {
             .strip_prefix(root)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
     })
+}
+
+/// The IPE-N0005 help: the import that reaches `member`, then the spellings
+/// the written module does export.
+///
+/// With a stdlib home the member is spelled right, so no spelling candidate is
+/// offered as an applicable edit.
+fn no_such_member_help(
+    member: &str,
+    suggestions: &Candidates,
+    elsewhere: Option<&StdlibHome>,
+) -> Vec<HelpLine> {
+    let Some(StdlibHome { module, qualifier }) = elsewhere else {
+        return did_you_mean(suggestions);
+    };
+    let import = HelpLine::Note(
+        format!(
+            "`{module}` exports `{member}`: add `import {module}` and write \
+             `{qualifier}.{member}`."
+        )
+        .into_boxed_str(),
+    );
+    std::iter::once(import)
+        .chain(
+            suggestions
+                .hits
+                .iter()
+                .map(|hit| HelpLine::DidYouMean(hit.target().clone())),
+        )
+        .collect()
 }
 
 // --- did_you_mean ------------------------------------------------------------

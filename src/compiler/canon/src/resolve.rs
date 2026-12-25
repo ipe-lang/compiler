@@ -32,6 +32,7 @@ use crate::scope::{
     AliasBody, BoundBuiltin, Clash, ExprTarget, Identity, ModuleScope, Origin, QualifiedType,
     Resolved, Scope, Tier, TypeTarget as ScopeType, ValueIdentity,
 };
+use crate::stdlib_exports::{Namespace, sole_unimported_exporter};
 use ctor_clause::{
     CtorFilter, CtorOffer, JudgedCtors, Withheld, exposed_ctor_filter, judge_ctor_clause,
 };
@@ -6955,6 +6956,7 @@ fn resolve_qual_var(
     Err(Diagnostic::Name {
         span,
         msg: NameError::NoSuchMember {
+            elsewhere: sole_unimported_exporter(&member, Namespace::Value, env, cx.interner),
             module: name_str(cx.interner, qualifier)?,
             suggestions: Candidates::at(
                 token.and_then(|t| EditTarget::suffix(t, &member)),
@@ -7481,6 +7483,7 @@ fn kernel_type_export<'a>(
     Err(Diagnostic::Name {
         span: ctx.ann_span,
         msg: NameError::NoSuchMember {
+            elsewhere: sole_unimported_exporter(name_s, Namespace::Type, env, ctx.interner),
             module: name_str(ctx.interner, qualifier)?,
             member: name_s.into(),
             suggestions: Candidates::hints(ranked_names(
@@ -7606,6 +7609,7 @@ fn unexported_qualified_type(
             suggestions,
         },
         Unexported::Undeclared => NameError::NoSuchMember {
+            elsewhere: sole_unimported_exporter(name_s, Namespace::Type, ctx.env, ctx.interner),
             module,
             member: name_s.into(),
             suggestions,
