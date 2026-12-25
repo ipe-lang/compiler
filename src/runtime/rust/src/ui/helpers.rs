@@ -1440,12 +1440,11 @@ pub fn ui_paragraph_<M: Clone>(attrs: Vec<Attribute<M>>, children: Vec<Element<M
 /// recovered by ordinary Rust generic inference from `f`'s own monomorphized
 /// signature at the codegen call site (never type-erased at runtime). The
 /// Ipe.Web dispatch layer (`HandlerIndex::resolve_form`) decodes the wire
-/// `FormData` into `T` via a re-encoded x-www-form-urlencoded round trip
-/// (`web::form::decode_form_or_warn` — type-directed per-field coercion, NOT
-/// a JSON path), matching the  `json.Unmarshal` semantics at the
-/// record-shape level (case-insensitive field-name match, missing field ⇒
-/// zero value). `F: Fn(T) -> M + Send + Sync + 'static` is a strictly
-/// narrower requirement than an `A: Any` bound.
+/// `FormData` into `T` through `dom::form::decode_form_or_warn`: fields match
+/// by exact Ipê name, an absent `Bool` (an unchecked checkbox) is `False`, an
+/// absent or empty `Maybe` is `Nothing`, and an absent required field refuses
+/// the submit rather than inventing a value. `F: Fn(T) -> M + Send + Sync +
+/// 'static` is a strictly narrower requirement than an `A: Any` bound.
 ///
 /// `Send + Sync` is NOT automatically satisfied merely because the
 /// underlying Ipê closure only captures `'static` enum constructors / owned

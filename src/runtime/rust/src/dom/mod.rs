@@ -13,12 +13,11 @@ pub mod dispatch;
 pub use dispatch::*;
 pub mod focus;
 pub mod keep;
-// `form.rs` decodes typed form records through `serde_urlencoded`. Its consumers
-// are the render hosts — the Live web wire (`web::mod`), the browser-WASM sink
-// (`wasm::mod`), and the native webview bridge — all of which select the
-// server-free `web-core` render core (where `serde_urlencoded` lives). Gated on
-// that floor so a non-render program drops the module and the
-// `serde_urlencoded`/`form_urlencoded` crates.
+// `form.rs` decodes typed form records through its own serde deserializer over
+// the submitted pairs. Its consumers are the render hosts — the Live web wire
+// (`web::mod`), the browser-WASM sink (`wasm::mod`), and the native webview
+// bridge — all of which select the server-free `web-core` render core. Gated on
+// that floor so a non-render program drops the module.
 #[cfg(feature = "web-core")]
 pub mod form;
 #[cfg(feature = "web-core")]
