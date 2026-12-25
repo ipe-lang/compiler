@@ -28,12 +28,15 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::fmt::Write as FmtWrite;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ipe_docs::markdown_text;
 use ipe_docs::stdlib_docs::{ModuleDoc, all_module_docs};
+use ipe_intern::stdlib_short_name;
+use ipe_stdlib::STDLIB;
 
 fn main() -> ExitCode {
     match run() {
@@ -81,17 +84,29 @@ fn render_stdlib_index(modules: &[ModuleDoc]) -> String {
     );
 
     // Table of contents: one line per module.
+    let sections = index_sections(modules);
     out.push_str("## Modules\n\n");
-    for module in modules {
-        let anchor = module_anchor(&module.short);
-        let _ = writeln!(out, "- [{}](#{anchor})", module.short);
+    for short in sections.keys() {
+        let anchor = module_anchor(short);
+        let _ = writeln!(out, "- [{short}](#{anchor})");
     }
     out.push('\n');
 
     // Per-module sections.
-    for module in modules {
+    for (short, section) in &sections {
+        let module = match *section {
+            Section::Sourced(module) => module,
+            Section::Kernel(dotted) => {
+                let _ = writeln!(out, "## {short}\n");
+                let _ = writeln!(
+                    out,
+                    "A kernel module: `ipe doc {dotted}` lists its types and values.\n"
+                );
+                continue;
+            }
+        };
         let detail_link = format!("stdlib/{}", module_file_name(&module.short));
-        let _ = writeln!(out, "## {}\n", module.short);
+        let _ = writeln!(out, "## {short}\n");
         let _ = writeln!(out, "[Full reference]({detail_link})\n");
 
         if let Some(doc) = &module.module_doc {
@@ -122,6 +137,30 @@ fn render_stdlib_index(modules: &[ModuleDoc]) -> String {
     }
 
     out
+}
+
+/// What the index says about one module.
+#[derive(Clone, Copy)]
+enum Section<'a> {
+    /// A module read from its source, with its own detail page.
+    Sourced(&'a ModuleDoc),
+    /// A kernel module with no source to read, named by its dotted path.
+    Kernel(&'static str),
+}
+
+/// One index section per documented stdlib module, by short name: each of
+/// `modules`, then each documented [`STDLIB`] row none of them covers.
+fn index_sections(modules: &[ModuleDoc]) -> BTreeMap<&str, Section<'_>> {
+    let mut sections: BTreeMap<&str, Section<'_>> = modules
+        .iter()
+        .map(|module| (module.short.as_str(), Section::Sourced(module)))
+        .collect();
+    for row in STDLIB.iter().filter(|row| row.is_documented()) {
+        sections
+            .entry(stdlib_short_name(row.dotted))
+            .or_insert(Section::Kernel(row.dotted));
+    }
+    sections
 }
 
 /// Render `docs/reference/stdlib/<Module>.md`: the module header, then every
@@ -287,6 +326,28 @@ mod tests {
             rendered.contains("## Http\n"),
             "stdlib.md must contain an Http section"
         );
+    }
+
+    /// Every documented stdlib module has a section, a kernel module with no
+    /// source one pointing at `ipe doc`; a retired module has none.
+    #[test]
+    fn stdlib_index_has_a_section_for_every_documented_module() {
+        let rendered = render_stdlib_index(&all_module_docs());
+        for row in STDLIB {
+            let heading = format!("## {}\n", stdlib_short_name(row.dotted));
+            assert_eq!(
+                rendered.contains(&heading),
+                row.is_documented(),
+                "{}",
+                row.dotted
+            );
+        }
+        for dotted in ["Ipe.Server", "Ipe.Db", "Ipe.Json.Decode", "Ipe.Tea.Web"] {
+            assert!(
+                rendered.contains(&format!("`ipe doc {dotted}` lists")),
+                "{dotted}"
+            );
+        }
     }
 
     #[test]
