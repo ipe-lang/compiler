@@ -614,6 +614,12 @@ impl TyBounds {
     pub const fn concrete_only(self) -> Self {
         Self(self.0 & Self::CONCRETE_ONLY.0)
     }
+
+    /// The bits of this set a Rust trait bound on a generic discharges.
+    #[must_use]
+    pub const fn traited(self) -> Self {
+        Self(self.0 & Self::TRAITED.0)
+    }
 }
 
 /// Build-time partition: the obligation classes cover every declared bit, and
