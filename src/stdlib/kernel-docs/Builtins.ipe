@@ -552,6 +552,14 @@ type SqlFragment
 
 
 -- | A value bound into a SQL query as a parameter.
+--
+-- The value travels beside the query text, never inside it, so no input can
+-- change what the query does. Each constructor wraps one kind of value, as in
+-- `SqlString "Ada"`, `SqlInt 42` or `SqlBool True`; `SqlTime` takes Unix
+-- milliseconds. `Db.exec` takes a list of them, one for each `?` in the
+-- statement, and `Store.delete` takes a row's primary key as one.
+--
+-- `SqlNull` binds NULL, typed by a sample value: `SqlNull (SqlInt 0)`.
 type SqlValue
     = SqlValue
 
