@@ -2,6 +2,7 @@
 //! `rust_decimal::Decimal` (96-bit mantissa + scale).
 
 use super::IpeResult;
+use crate::core::{DecimalOp, IntOp, RuntimeTrip, trip};
 use rust_decimal::{Decimal as RD, prelude::FromPrimitive};
 
 /// Opaque Ipê `Decimal` — newtype around `rust_decimal::Decimal`. The serde
@@ -23,13 +24,90 @@ crate::retained::inline_measure!(Decimal);
 
 use rust_decimal::RoundingStrategy;
 use rust_decimal::prelude::ToPrimitive;
-use std::str::FromStr;
+
+// Refusals
+//
+// Every kernel below returns the value it was asked for or refuses: with `Err`
+// where its type has one, else with a typed trip. None substitutes a default,
+// a bound or a coarser value.
+
+/// End the computation with the decimal refusal `op`.
+fn refuse(op: DecimalOp) -> ! {
+    trip(RuntimeTrip::DecimalDomain { op })
+}
+
+/// The value `s` spells, plain or scientific, or an error when a `Decimal`
+/// cannot hold it without rounding.
+pub(crate) fn parse_exact(s: &str) -> Result<RD, rust_decimal::Error> {
+    match s.split_once(['e', 'E']) {
+        // `from_scientific` rounds an over-long base, so the base is proven
+        // exact first.
+        Some((base, _)) => RD::from_str_exact(base).and_then(|_| RD::from_scientific(s)),
+        None => RD::from_str_exact(s),
+    }
+}
+
+/// `mantissa * 10^-scale`, or `None` when a `Decimal` cannot hold every digit of
+/// it. Trailing zeros are dropped only where the value needs it to fit.
+pub(crate) fn exact_scaled(mantissa: i128, scale: u32) -> Option<RD> {
+    let mut mantissa = mantissa;
+    // Zero has no digit to lose at any scale, and never ends the loop below.
+    let mut scale = if mantissa == 0 {
+        scale.min(RD::MAX_SCALE)
+    } else {
+        scale
+    };
+    loop {
+        if let Ok(d) = RD::try_from_i128_with_scale(mantissa, scale) {
+            return Some(d);
+        }
+        if scale == 0 || mantissa % 10 != 0 {
+            return None;
+        }
+        mantissa /= 10;
+        scale -= 1;
+    }
+}
+
+/// `d` spelled with exactly `places` fraction digits, for a `d` already rounded
+/// to at most that many.
+///
+/// The zeros are appended here: `rust_decimal`'s precision formatting panics
+/// once the digits pass its fixed 32-byte buffer.
+pub(crate) fn fixed_places(d: RD, places: u32) -> String {
+    let mut out = d.to_string();
+    let scale = d.scale();
+    if places > scale {
+        if scale == 0 {
+            out.push('.');
+        }
+        out.push_str(&"0".repeat(places.saturating_sub(scale) as usize));
+    }
+    out
+}
+
+/// The rounding precision `places` asks for. A `Decimal` holds no digit past
+/// its 28th place, so a larger count leaves the value as it is.
+fn round_places(places: i64, op: DecimalOp) -> u32 {
+    if places < 0 {
+        refuse(op);
+    }
+    u32::try_from(places).map_or(RD::MAX_SCALE, |p| p.min(RD::MAX_SCALE))
+}
+
+/// The count of fraction digits a rendering asks for.
+fn fixed_width(places: i64, op: DecimalOp) -> u32 {
+    u32::try_from(places)
+        .ok()
+        .filter(|p| *p <= RD::MAX_SCALE)
+        .unwrap_or_else(|| refuse(op))
+}
 
 // Constructors
 
 #[must_use]
 pub fn decimal_from_string<E: From<String>>(s: String) -> IpeResult<E, Decimal> {
-    match RD::from_str(&s) {
+    match parse_exact(&s) {
         Ok(d) => IpeResult::Ok(Decimal(d)),
         Err(e) => IpeResult::Err(format!("Ipe.Decimal: parse: {e}").into()),
     }
@@ -40,21 +118,19 @@ pub fn decimal_from_int(n: i64) -> Decimal {
 }
 #[must_use]
 pub fn decimal_from_float(f: f64) -> Decimal {
-    Decimal(RD::from_f64(f).unwrap_or(RD::ZERO))
+    // A non-zero `Float` that converts to zero has lost the whole value.
+    let exact = RD::from_f64(f).filter(|d| !d.is_zero() || f == 0.0);
+    Decimal(exact.unwrap_or_else(|| refuse(DecimalOp::FromFloat)))
 }
 // Ipe.Decimal.fromMinor places minor  (e.g. fromMinor 2 12345 -> 123.45).
 // Arg order is (places, minor): places is the scale, minor is the integer
 // value in minor units. Mantissa = minor, scale = places.
 #[must_use]
 pub fn decimal_from_minor(places: i64, minor: i64) -> Decimal {
-    // rust_decimal's MAX_SCALE is 28; `RD::new` PANICS above it. Clamp the
-    // user-supplied scale and use the checked constructor so a well-typed Ipê
-    // call (`Ipe.Decimal.fromMinor 30 1`) can never abort.
-    // Clamp on i64 FIRST, then narrow: `as u32` on an i64 >= 2^32 truncates
-    // (wraps) BEFORE any u32-domain `.min`, so a huge scale could alias to a
-    // small wrong value. Clamping in i64 makes the narrowing monotonic.
-    let scale = places.clamp(0, i64::from(RD::MAX_SCALE)) as u32;
-    Decimal(RD::try_new(minor, scale).unwrap_or(RD::ZERO))
+    let exact = u32::try_from(places)
+        .ok()
+        .and_then(|scale| exact_scaled(i128::from(minor), scale));
+    Decimal(exact.unwrap_or_else(|| refuse(DecimalOp::FromMinor)))
 }
 #[must_use]
 pub fn decimal_zero() -> Decimal {
@@ -77,15 +153,12 @@ pub fn decimal_to_string(d: Decimal) -> String {
 }
 #[must_use]
 pub fn decimal_to_string_fixed(places: i64, d: Decimal) -> String {
-    // Clamp to MAX_SCALE: digits beyond the decimal's max scale are all zeros,
-    // so a huge `places` (e.g. 1e9) would only force a multi-GB allocation for
-    // trailing zeros. Cap the format width to keep the kernel bounded.
-    let p = places.clamp(0, i64::from(RD::MAX_SCALE)) as u32;
+    let p = fixed_width(places, DecimalOp::ToStringFixed);
     // Use half-away-from-zero rounding (not banker's rounding) so tie values
     // (e.g. "2.545" at 2 dp → "2.55") behave as expected by callers.
     let r =
         d.0.round_dp_with_strategy(p, RoundingStrategy::MidpointAwayFromZero);
-    format!("{:.*}", p as usize, r)
+    fixed_places(r, p)
 }
 #[must_use]
 pub fn decimal_to_float(d: Decimal) -> f64 {
@@ -93,97 +166,90 @@ pub fn decimal_to_float(d: Decimal) -> f64 {
 }
 #[must_use]
 pub fn decimal_to_int(d: Decimal) -> i64 {
-    // Saturate at the i64 boundary on out-of-range: `to_i64` returns None for a
-    // magnitude beyond ±i64, so `unwrap_or(0)` would map a huge value to 0.
-    d.0.trunc().to_i64().unwrap_or(if d.0.is_sign_negative() {
-        i64::MIN
-    } else {
-        i64::MAX
+    d.0.trunc().to_i64().unwrap_or_else(|| {
+        trip(RuntimeTrip::IntOverflow {
+            op: IntOp::DecimalToInt,
+        })
     })
 }
 #[must_use]
 pub fn decimal_to_minor(scale: i64, d: Decimal) -> i64 {
-    // Clamp on i64 FIRST, then narrow (see decimal_from_minor): a bare
-    // `as u32` truncates an i64 >= 2^32 before any clamp.
-    let p = scale.clamp(0, i64::from(RD::MAX_SCALE)) as u32;
-    // `10_i64.pow(19)` overflows i64 → panic (debug) / wrap (release). Use
-    // checked_pow with a saturating fallback so the kernel stays total.
-    let factor = 10_i64.checked_pow(p).unwrap_or(i64::MAX);
-    // checked_mul: saturate to MAX/MIN (overflow not possible in practice for
-    // normal monetary values, but guards the extreme edge without panicking).
-    let sat = if d.0.is_sign_negative() {
-        RD::MIN
+    if scale < 0 {
+        refuse(DecimalOp::ToMinorScale);
+    }
+    let mantissa = d.0.mantissa();
+    if mantissa == 0 {
+        return 0;
+    }
+    let have = i64::from(d.0.scale());
+    let minor = if scale >= have {
+        u32::try_from(scale - have)
+            .ok()
+            .and_then(|up| 10_i128.checked_pow(up))
+            .and_then(|factor| mantissa.checked_mul(factor))
     } else {
-        RD::MAX
+        let unit = u32::try_from(have - scale)
+            .ok()
+            .and_then(|down| 10_i128.checked_pow(down))
+            .filter(|unit| mantissa % unit == 0);
+        let Some(unit) = unit else {
+            refuse(DecimalOp::ToMinorInexact)
+        };
+        Some(mantissa / unit)
     };
-    let scaled = d.0.checked_mul(RD::from(factor)).unwrap_or(sat);
-    // `scaled` may be RD::MAX/MIN (mul-overflow) or otherwise exceed ±i64, both
-    // of which make `to_i64` return None — saturate to the signed i64 extreme
-    // matching the value's sign rather than collapsing to 0.
-    scaled
-        .trunc()
-        .to_i64()
-        .unwrap_or(if scaled.is_sign_negative() {
-            i64::MIN
-        } else {
-            i64::MAX
+    minor
+        .and_then(|m| i64::try_from(m).ok())
+        .unwrap_or_else(|| {
+            trip(RuntimeTrip::IntOverflow {
+                op: IntOp::DecimalToMinor,
+            })
         })
 }
 
 // Arithmetic
+//
+// The checked operations, never the bare operators: `rust_decimal`'s panic on
+// 96-bit mantissa overflow.
 
-// Saturating arithmetic: rust_decimal's std ops panic on 96-bit mantissa
-// On overflow we saturate toward the mathematically correct signed extreme
-// rather than panicking — only observable at values near ±7.9e28.
+/// `a + b`, refusing as `op` outside the range.
+fn add_or_refuse(a: RD, b: RD, op: DecimalOp) -> RD {
+    a.checked_add(b).unwrap_or_else(|| refuse(op))
+}
+
+/// `a - b`, refusing as `op` outside the range.
+fn sub_or_refuse(a: RD, b: RD, op: DecimalOp) -> RD {
+    a.checked_sub(b).unwrap_or_else(|| refuse(op))
+}
+
+/// `a * b`, refusing as `op` outside the range.
+fn mul_or_refuse(a: RD, b: RD, op: DecimalOp) -> RD {
+    a.checked_mul(b).unwrap_or_else(|| refuse(op))
+}
+
 #[must_use]
 pub fn decimal_add(a: Decimal, b: Decimal) -> Decimal {
-    Decimal(a.0.checked_add(b.0).unwrap_or_else(|| {
-        if a.0.is_sign_negative() && b.0.is_sign_negative() {
-            RD::MIN
-        } else {
-            RD::MAX
-        }
-    }))
+    Decimal(add_or_refuse(a.0, b.0, DecimalOp::Add))
 }
 #[must_use]
 pub fn decimal_sub(a: Decimal, b: Decimal) -> Decimal {
-    Decimal(a.0.checked_sub(b.0).unwrap_or_else(|| {
-        // a - b overflows positive when a is very large positive and b very negative
-        if b.0.is_sign_negative() {
-            RD::MAX
-        } else {
-            RD::MIN
-        }
-    }))
+    Decimal(sub_or_refuse(a.0, b.0, DecimalOp::Sub))
 }
 #[must_use]
 pub fn decimal_mul(a: Decimal, b: Decimal) -> Decimal {
-    Decimal(a.0.checked_mul(b.0).unwrap_or_else(|| {
-        // result sign = sign(a) XOR sign(b)
-        if a.0.is_sign_negative() == b.0.is_sign_negative() {
-            RD::MAX
-        } else {
-            RD::MIN
-        }
-    }))
+    Decimal(mul_or_refuse(a.0, b.0, DecimalOp::Mul))
 }
 #[must_use]
 pub fn decimal_div<E: From<String>>(a: Decimal, b: Decimal) -> IpeResult<E, Decimal> {
     if b.0.is_zero() {
         return IpeResult::Err("Ipe.Decimal: divide by zero".to_string().into());
     }
-    // checked_div, NOT the bare `/`: rust_decimal's `Div` panics ("Division
-    // overflowed") on 96-bit mantissa overflow during scale-alignment — a panic
-    // reachable from a well-typed `Ipe.Decimal.div`. Post zero-guard, `None` is
-    // overflow → saturate to the signed extreme (sign = sign(a) XOR sign(b)),
-    // matching decimal_add/sub/mul.
-    let quotient = a.0.checked_div(b.0).unwrap_or_else(|| {
-        if a.0.is_sign_negative() == b.0.is_sign_negative() {
-            RD::MAX
-        } else {
-            RD::MIN
-        }
-    });
+    let Some(quotient) = a.0.checked_div(b.0) else {
+        return IpeResult::Err(
+            "Ipe.Decimal: div: the result is outside the Decimal range"
+                .to_string()
+                .into(),
+        );
+    };
     // Cap the quotient to 16 decimal places with half-away-from-zero rounding.
     // Exact fractions with ≤16 dp are unaffected; non-terminating quotients
     // (1/3, 2/3, 1/7, …) round at 16 dp.
@@ -196,9 +262,14 @@ pub fn decimal_mod<E: From<String>>(a: Decimal, b: Decimal) -> IpeResult<E, Deci
     if b.0.is_zero() {
         return IpeResult::Err("Ipe.Decimal: mod by zero".to_string().into());
     }
-    // checked_rem, NOT the bare `%`: rust_decimal's `Rem` also panics on overflow.
-    // Post zero-guard, `None` is overflow → 0 (a sound saturating remainder).
-    IpeResult::Ok(Decimal(a.0.checked_rem(b.0).unwrap_or(RD::ZERO)))
+    match a.0.checked_rem(b.0) {
+        Some(r) => IpeResult::Ok(Decimal(r)),
+        None => IpeResult::Err(
+            "Ipe.Decimal: mod: the computation is outside the Decimal range"
+                .to_string()
+                .into(),
+        ),
+    }
 }
 #[must_use]
 pub fn decimal_neg(d: Decimal) -> Decimal {
@@ -213,19 +284,17 @@ pub fn decimal_abs(d: Decimal) -> Decimal {
 
 #[must_use]
 pub fn decimal_round(places: i64, d: Decimal) -> Decimal {
-    // Clamp on i64 first, then narrow: a bare `as u32` truncates an i64 >= 2^32
-    // to a small wrong value. round_dp beyond MAX_SCALE is a no-op anyway.
-    let p = places.clamp(0, i64::from(RD::MAX_SCALE)) as u32;
+    let p = round_places(places, DecimalOp::Round);
     Decimal(d.0.round_dp_with_strategy(p, RoundingStrategy::MidpointNearestEven))
 }
 #[must_use]
 pub fn decimal_round_half_up(places: i64, d: Decimal) -> Decimal {
-    let p = places.clamp(0, i64::from(RD::MAX_SCALE)) as u32;
+    let p = round_places(places, DecimalOp::RoundHalfUp);
     Decimal(d.0.round_dp_with_strategy(p, RoundingStrategy::MidpointAwayFromZero))
 }
 #[must_use]
 pub fn decimal_truncate(places: i64, d: Decimal) -> Decimal {
-    let p = places.clamp(0, i64::from(RD::MAX_SCALE)) as u32;
+    let p = round_places(places, DecimalOp::Truncate);
     Decimal(d.0.round_dp_with_strategy(p, RoundingStrategy::ToZero))
 }
 #[must_use]
@@ -302,60 +371,40 @@ pub fn decimal_is_negative(d: Decimal) -> bool {
 }
 
 // === percent ===
-// Use the saturating helpers so an extreme pct/base combo doesn't panic.
+
+/// `pct`% of `base`, refusing as `op` when the computation leaves the range.
+fn percentage(pct: Decimal, base: Decimal, op: DecimalOp) -> RD {
+    mul_or_refuse(pct.0, base.0, op)
+        .checked_div(RD::ONE_HUNDRED)
+        .unwrap_or_else(|| refuse(op))
+}
+
 #[must_use]
 pub fn decimal_percent_of(pct: Decimal, of_: Decimal) -> Decimal {
-    decimal_div_raw(decimal_mul(pct, of_), Decimal(RD::from(100)))
+    Decimal(percentage(pct, of_, DecimalOp::PercentOf))
 }
 #[must_use]
 pub fn decimal_add_percent(pct: Decimal, base: Decimal) -> Decimal {
-    decimal_add(
-        base,
-        decimal_div_raw(decimal_mul(pct, base), Decimal(RD::from(100))),
-    )
+    let op = DecimalOp::AddPercent;
+    Decimal(add_or_refuse(base.0, percentage(pct, base, op), op))
 }
 #[must_use]
 pub fn decimal_sub_percent(pct: Decimal, base: Decimal) -> Decimal {
-    decimal_sub(
-        base,
-        decimal_div_raw(decimal_mul(pct, base), Decimal(RD::from(100))),
-    )
-}
-
-// Internal helper: divide without returning a Result (denominator is always
-// a compile-time constant 100 in the percent helpers, never zero).
-#[inline]
-fn decimal_div_raw(a: Decimal, b: Decimal) -> Decimal {
-    if b.0.is_zero() {
-        return Decimal(RD::ZERO);
-    }
-    // checked_div (see decimal_div) — saturate on mantissa overflow, never panic.
-    Decimal(a.0.checked_div(b.0).unwrap_or_else(|| {
-        if a.0.is_sign_negative() == b.0.is_sign_negative() {
-            RD::MAX
-        } else {
-            RD::MIN
-        }
-    }))
+    let op = DecimalOp::SubPercent;
+    Decimal(sub_or_refuse(base.0, percentage(pct, base, op), op))
 }
 
 // === formatWith — Ipê source: formatWith thousandsSep decimalSep places d ===
 // (group every 3 digits right-to-left)
 #[must_use]
 pub fn decimal_format_with(grp_sep: String, dec_sep: String, places: i64, d: Decimal) -> String {
-    // Clamp to MAX_SCALE: digits past the decimal's max scale are zeros anyway,
-    // so a huge `places` only inflates the format-width allocation (DoS) without
-    // adding precision.
-    let p = places.clamp(0, i64::from(RD::MAX_SCALE)) as u32;
+    let p = fixed_width(places, DecimalOp::FormatWith);
     // Use half-away-from-zero rounding (not banker's rounding) so tie values
     // (e.g. "2.545" at 2 dp → "2.55") behave as expected.
-    let rounded = if p > 0 {
-        d.0.round_dp_with_strategy(p, RoundingStrategy::MidpointAwayFromZero)
-    } else {
-        d.0.round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero)
-    };
+    let rounded =
+        d.0.round_dp_with_strategy(p, RoundingStrategy::MidpointAwayFromZero);
     // StringFixed-equivalent: pad trailing zeros to `p` places.
-    let fixed = format!("{:.*}", p as usize, rounded);
+    let fixed = fixed_places(rounded, p);
     let neg = fixed.starts_with('-');
     let unsigned: &str = if neg { &fixed[1..] } else { &fixed[..] };
     let (int_part, frac_part) = match unsigned.find('.') {
@@ -384,6 +433,7 @@ pub fn decimal_format_with(grp_sep: String, dec_sep: String, places: i64, d: Dec
 #[cfg(not(target_arch = "wasm32"))]
 mod tests {
     use super::*;
+    use crate::core::runtime_trip;
     use std::str::FromStr;
 
     fn d(s: &str) -> Decimal {
@@ -497,5 +547,213 @@ mod tests {
             decimal_format_with(".".to_string(), ",".to_string(), 2, d("1234.56")),
             "1.234,56"
         );
+    }
+
+    // refusals: no kernel substitutes a default, a bound or a coarser value
+
+    /// The value `f` returns, or the `RuntimeTrip` it unwinds with.
+    fn outcome<T>(
+        f: impl FnOnce() -> T + std::panic::UnwindSafe,
+    ) -> Result<T, Option<RuntimeTrip>> {
+        std::panic::catch_unwind(f).map_err(|payload| runtime_trip(payload.as_ref()))
+    }
+
+    /// The decimal trip of `op`, as [`outcome`] reports it.
+    const fn refused<T>(op: DecimalOp) -> Result<T, Option<RuntimeTrip>> {
+        Err(Some(RuntimeTrip::DecimalDomain { op }))
+    }
+
+    /// The `IntOverflow` trip of `op`, as [`outcome`] reports it.
+    const fn overflow<T>(op: IntOp) -> Result<T, Option<RuntimeTrip>> {
+        Err(Some(RuntimeTrip::IntOverflow { op }))
+    }
+
+    const MAX: Decimal = Decimal(RD::MAX);
+    const MIN: Decimal = Decimal(RD::MIN);
+
+    #[test]
+    fn to_int_outside_the_int_range_trips() {
+        assert_eq!(decimal_to_int(d("9223372036854775807.9")), i64::MAX);
+        assert_eq!(decimal_to_int(d("-9223372036854775808.9")), i64::MIN);
+        for over in [
+            d("9223372036854775808"),
+            d("-9223372036854775809"),
+            MAX,
+            MIN,
+        ] {
+            assert_eq!(
+                outcome(move || decimal_to_int(over)),
+                overflow(IntOp::DecimalToInt)
+            );
+        }
+    }
+
+    #[test]
+    fn to_minor_is_exact_or_trips() {
+        assert_eq!(decimal_to_minor(2, d("3.14")), 314);
+        assert_eq!(decimal_to_minor(2, d("3.1400")), 314);
+        assert_eq!(decimal_to_minor(2, d("-3.1")), -310);
+        assert_eq!(decimal_to_minor(i64::MAX, d("0")), 0);
+        assert_eq!(decimal_to_minor(0, d("9223372036854775807")), i64::MAX);
+        for (scale, amount) in [
+            (2, d("92233720368547758.08")),
+            (19, d("1")),
+            (i64::MAX, d("1")),
+            (2, MIN),
+        ] {
+            assert_eq!(
+                outcome(move || decimal_to_minor(scale, amount)),
+                overflow(IntOp::DecimalToMinor)
+            );
+        }
+        assert_eq!(
+            outcome(|| decimal_to_minor(2, d("3.145"))),
+            refused(DecimalOp::ToMinorInexact)
+        );
+        assert_eq!(
+            outcome(|| decimal_to_minor(-1, d("30"))),
+            refused(DecimalOp::ToMinorScale)
+        );
+    }
+
+    #[test]
+    fn arithmetic_outside_the_range_trips() {
+        assert_eq!(
+            outcome(|| decimal_add(MAX, d("1"))),
+            refused(DecimalOp::Add)
+        );
+        assert_eq!(
+            outcome(|| decimal_sub(MIN, d("1"))),
+            refused(DecimalOp::Sub)
+        );
+        assert_eq!(
+            outcome(|| decimal_mul(MAX, d("-2"))),
+            refused(DecimalOp::Mul)
+        );
+        assert_eq!(
+            outcome(|| decimal_percent_of(d("200"), MAX)),
+            refused(DecimalOp::PercentOf)
+        );
+        assert_eq!(
+            outcome(|| decimal_add_percent(d("1"), MAX)),
+            refused(DecimalOp::AddPercent)
+        );
+        assert_eq!(
+            outcome(|| decimal_sub_percent(d("-1"), MAX)),
+            refused(DecimalOp::SubPercent)
+        );
+        let quotient: IpeResult<String, Decimal> = decimal_div(MAX, d("0.1"));
+        assert!(matches!(quotient, IpeResult::Err(_)));
+    }
+
+    #[test]
+    fn from_string_refuses_digits_it_cannot_hold() {
+        for spelled in [
+            "0.00000000000000000000000000001",
+            "1.00000000000000000000000000001",
+            "1.00000000000000000000000000001e1",
+            "1e-29",
+            "1e29",
+            "79228162514264337593543950336",
+        ] {
+            let r: IpeResult<String, Decimal> = decimal_from_string(spelled.to_string());
+            assert!(matches!(r, IpeResult::Err(_)), "{spelled} must be refused");
+        }
+        let r: IpeResult<String, Decimal> = decimal_from_string("1.5e3".to_string());
+        assert!(matches!(r, IpeResult::Ok(v) if v == d("1500")));
+    }
+
+    #[test]
+    fn from_float_without_a_decimal_value_trips() {
+        for f in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1e29,
+            -1e300,
+            1e-40,
+        ] {
+            assert_eq!(
+                outcome(move || decimal_from_float(f)),
+                refused(DecimalOp::FromFloat),
+                "{f}"
+            );
+        }
+        assert!(decimal_is_zero(decimal_from_float(-0.0)));
+        assert_eq!(decimal_from_float(0.5), d("0.5"));
+    }
+
+    #[test]
+    fn from_minor_is_exact_or_trips() {
+        assert_eq!(decimal_from_minor(2, 314), d("3.14"));
+        assert_eq!(
+            decimal_from_minor(30, 100),
+            d("0.0000000000000000000000000001")
+        );
+        assert!(decimal_is_zero(decimal_from_minor(i64::from(u32::MAX), 0)));
+        for (places, minor) in [(-1, 1), (29, 1), (i64::MAX, 1)] {
+            assert_eq!(
+                outcome(move || decimal_from_minor(places, minor)),
+                refused(DecimalOp::FromMinor)
+            );
+        }
+    }
+
+    #[test]
+    fn negative_rounding_places_trip() {
+        let amount = d("12.5");
+        assert_eq!(
+            outcome(move || decimal_round(-1, amount)),
+            refused(DecimalOp::Round)
+        );
+        assert_eq!(
+            outcome(move || decimal_round_half_up(-1, amount)),
+            refused(DecimalOp::RoundHalfUp)
+        );
+        assert_eq!(
+            outcome(move || decimal_truncate(-1, amount)),
+            refused(DecimalOp::Truncate)
+        );
+        assert_eq!(decimal_round(i64::MAX, amount), amount);
+    }
+
+    #[test]
+    fn rendering_places_outside_the_range_trip() {
+        for places in [-1, 29, i64::MAX] {
+            assert_eq!(
+                outcome(move || decimal_to_string_fixed(places, d("1"))),
+                refused(DecimalOp::ToStringFixed)
+            );
+            assert_eq!(
+                outcome(move || decimal_format_with(
+                    ",".to_string(),
+                    ".".to_string(),
+                    places,
+                    d("1")
+                )),
+                refused(DecimalOp::FormatWith)
+            );
+        }
+    }
+
+    // A wide value at a wide precision passes `rust_decimal`'s 32-byte
+    // formatting buffer, which panics rather than truncating.
+    #[test]
+    fn wide_values_render_at_every_precision() {
+        let zeros = "0".repeat(28);
+        assert_eq!(
+            decimal_to_string_fixed(28, MAX),
+            format!("79228162514264337593543950335.{zeros}")
+        );
+        assert_eq!(
+            decimal_to_string_fixed(28, MIN),
+            format!("-79228162514264337593543950335.{zeros}")
+        );
+        assert_eq!(
+            decimal_format_with(String::new(), ".".to_string(), 28, MAX),
+            format!("79228162514264337593543950335.{zeros}")
+        );
+        assert_eq!(decimal_to_string_fixed(0, d("2.5")), "3");
+        assert_eq!(decimal_to_string_fixed(3, d("0")), "0.000");
     }
 }

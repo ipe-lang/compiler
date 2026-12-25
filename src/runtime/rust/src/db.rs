@@ -1103,9 +1103,7 @@ pub fn db_decode_money<E: crate::DecodeErrorSink + 'static>(
                 // would be `indexing_slicing` + an underflow risk on `s.len() - 1`).
                 match s.split_once(' ') {
                     Some((code, amount_str)) if !code.is_empty() && !amount_str.is_empty() => {
-                        use rust_decimal::Decimal as RD;
-                        use std::str::FromStr;
-                        match RD::from_str(amount_str) {
+                        match super::decimal::parse_exact(amount_str) {
                             Ok(d) => decode_ok((Decimal(d), code.to_string())),
                             Err(_) => decode_err_str(format!(
                                 "column {}: expected Money 'CODE AMOUNT', the amount is not a decimal",
@@ -1128,8 +1126,8 @@ pub fn db_decode_money<E: crate::DecodeErrorSink + 'static>(
 ///
 /// The DB column stores the decimal as a TEXT string (the lossless
 /// representation `SqlDecimal` writes on INSERT — no float intermediary, no
-/// precision loss). Parses the text with `rust_decimal::Decimal::from_str`,
-/// which is the same exact-decimal parse money uses for its amount component.
+/// precision loss). Parses the text exactly: digits a `Decimal` cannot hold are
+/// a decode error, never rounded away, as for the Money amount component.
 ///
 /// Returns `Decoder<E, Decimal>` — the symmetric, single-value counterpart
 /// to `db_decode_money` (which returns `Decoder<E, (Decimal, String)>`).
@@ -1152,9 +1150,7 @@ pub fn db_decode_decimal<E: crate::DecodeErrorSink + 'static>(col: String) -> De
                         return decode_err_str(format!("column {}: expected Decimal string", col));
                     }
                 };
-                use rust_decimal::Decimal as RD;
-                use std::str::FromStr;
-                match RD::from_str(&s) {
+                match super::decimal::parse_exact(&s) {
                     Ok(d) => decode_ok(Decimal(d)),
                     Err(_) => decode_err_str(format!(
                         "column {}: expected Decimal string, got a non-decimal string",
@@ -11256,6 +11252,23 @@ mod tests {
         let val_missing = crate::json_val::json_val!({ "other": "x" });
         assert!(matches!(
             (db_decode_decimal::<String>("amount".to_string()).run)(&val_missing),
+            IpeResult::Err(_)
+        ));
+    }
+
+    // A stored amount with more digits than a `Decimal` holds is a decode error,
+    // never a rounded value.
+    #[test]
+    fn decimal_columns_refuse_digits_they_cannot_hold() {
+        let over = "1.00000000000000000000000000001";
+        let val = crate::json_val::json_val!({ "amount": over });
+        assert!(matches!(
+            (db_decode_decimal::<String>("amount".to_string()).run)(&val),
+            IpeResult::Err(_)
+        ));
+        let money = crate::json_val::json_val!({ "price": format!("USD {over}") });
+        assert!(matches!(
+            (db_decode_money::<String>("price".to_string()).run)(&money),
             IpeResult::Err(_)
         ));
     }
