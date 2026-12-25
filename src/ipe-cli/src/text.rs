@@ -1791,6 +1791,8 @@ messages! {
     init_runtime_needs_web(runtime, shape) = "init-runtime-needs-web";
     /// `ipe init` was given an unknown shape word.
     init_unknown_shape(word) = "init-unknown-shape";
+    /// `ipe init` positionals typed as shape then directory.
+    init_swapped_positionals(word, command) = "init-swapped-positionals";
     /// `ipe init` was given an unknown runtime word.
     init_unknown_runtime(word, runtime) = "init-unknown-runtime";
     /// `ipe init`'s shape prompt was answered with an unknown choice.

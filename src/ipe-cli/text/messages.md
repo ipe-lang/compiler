@@ -2323,6 +2323,10 @@ ipe init: `{runtime}` is a web runtime, but you asked for a `{shape}` project. O
 
 ipe init: unknown shape `{word}` — expected: script, tui, cli, worker, server, web
 
+## init-swapped-positionals
+
+ipe init: unknown shape `{word}` — the directory comes before the shape: did you mean `{command}`?
+
 ## init-unknown-runtime
 
 ipe init: unknown runtime `{word}` — the web runtime word is `{runtime}`; served is the default and is never written
