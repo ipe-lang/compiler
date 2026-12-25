@@ -8343,7 +8343,7 @@ where
     // to a prod server. The handler additionally token-gates each request.
     let router = if literal_table::dev_overlay_active() {
         router.route(
-            "/_ipe/hot-appearance",
+            csrf::HOT_APPEARANCE_PATH,
             MethodSet::POST
                 .on(handlers::hot_appearance_handler::<Model, Msg, FInit, FUpdate, FView, FSubs>)
                 .body_limit(body_limit),
@@ -8358,7 +8358,7 @@ where
     // total, fail-closed `apply_transition` alone — never arbitrary logic.
     let router = if literal_table::dev_overlay_active() {
         router.route(
-            "/_ipe/hot-transition",
+            csrf::HOT_TRANSITION_PATH,
             MethodSet::POST
                 .on(handlers::hot_transition_handler::<Model, Msg, FInit, FUpdate, FView, FSubs>)
                 .body_limit(body_limit),
@@ -8374,7 +8374,7 @@ where
     // live `Msg` set, never resolving a handler or mutating the Model.
     let router = if literal_table::dev_overlay_active() {
         router.route(
-            "/_ipe/hot-msg",
+            csrf::HOT_MSG_PATH,
             MethodSet::POST
                 .on(handlers::hot_msg_handler::<Model, Msg, FInit, FUpdate, FView, FSubs>)
                 .body_limit(body_limit),
@@ -8389,7 +8389,7 @@ where
     // fail-closed `apply_init` at SESSION CREATION — never a live session's Model.
     let router = if literal_table::dev_overlay_active() {
         router.route(
-            "/_ipe/hot-init",
+            csrf::HOT_INIT_PATH,
             MethodSet::POST
                 .on(handlers::hot_init_handler::<Model, Msg, FInit, FUpdate, FView, FSubs>)
                 .body_limit(body_limit),
@@ -8404,7 +8404,7 @@ where
     // fail-closed `sub_every_hot` alone — never arbitrary logic.
     let router = if literal_table::dev_overlay_active() {
         router.route(
-            "/_ipe/hot-subs",
+            csrf::HOT_SUBS_PATH,
             MethodSet::POST
                 .on(handlers::hot_subs_handler::<Model, Msg, FInit, FUpdate, FView, FSubs>)
                 .body_limit(body_limit),
@@ -8419,7 +8419,7 @@ where
     // `select_cmd_hot` — never an out-of-range effect, never an unintended one.
     let router = if literal_table::dev_overlay_active() {
         router.route(
-            "/_ipe/hot-wiring",
+            csrf::HOT_WIRING_PATH,
             MethodSet::POST
                 .on(handlers::hot_wiring_handler::<Model, Msg, FInit, FUpdate, FView, FSubs>)
                 .body_limit(body_limit),
@@ -8433,7 +8433,7 @@ where
     // mechanism as `/_ipe/hot-appearance`). Never reachable in production.
     let router = if watch_banner_active(mount.base().prefix()) {
         router.route(
-            "/_ipe/watch/status",
+            csrf::WATCH_STATUS_PATH,
             MethodSet::POST
                 .on(handlers::watch_status_handler::<Model, Msg, FInit, FUpdate, FView, FSubs>)
                 .body_limit(body_limit),
@@ -12067,6 +12067,41 @@ mod watch_status_handler_tests {
         let router = make_router(make_state(store));
         let resp = post_status(router, Some("correct-token"), r#"{"ok":true}"#).await;
         assert_eq!(resp.status(), StatusCode::OK, "correct token → 200");
+
+        locked_remove_var("IPE_WATCH_HOT_TOKEN");
+    }
+
+    /// The watch holds no browser CSRF cookie: behind the app's CSRF layer, a
+    /// status POST carrying the right token still reaches the handler, and a
+    /// wrong token is still refused by it.
+    #[tokio::test]
+    async fn the_csrf_layer_lets_the_watch_status_reach_its_token_gate() {
+        locked_set_var("IPE_WATCH_HOT_TOKEN", "csrf-layer-token");
+
+        let guarded = || {
+            let store = Arc::new(TestStore::new(Duration::from_secs(60)));
+            make_router(make_state(store)).layer(axum::middleware::from_fn_with_state(
+                Arc::new(crate::web::MountContext::Root),
+                csrf::csrf_middleware,
+            ))
+        };
+        let resp = post_status(
+            guarded(),
+            Some("csrf-layer-token"),
+            r#"{"ok":false,"error":"e"}"#,
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "the status reaches the handler"
+        );
+        let resp = post_status(guarded(), Some("wrong-token"), r#"{"ok":true}"#).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "the token still gates it"
+        );
 
         locked_remove_var("IPE_WATCH_HOT_TOKEN");
     }
