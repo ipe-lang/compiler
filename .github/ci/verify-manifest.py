@@ -450,7 +450,8 @@ skipped. Limits are listed on `check_workflow_steps`. Likewise mold is
       `continue-on-error`) in a step with no `if:` and no
       `continue-on-error`, at every local-action depth: check 11 governs job
       conditions only, and a step `if:` can skip the step while the job
-      succeeds —
+      succeeds (save check 9's release-only skip on a step of the job
+      itself, which skips only on a release-only PR run) —
       through `--features`/`-F` (plain or `pkg/feat`), `--all-features`, a
       default feature, a feature another feature lists, or a
       `features = [..]` edge from a compiled member (a dev-dependency edge

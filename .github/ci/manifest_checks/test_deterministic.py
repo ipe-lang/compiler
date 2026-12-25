@@ -58,6 +58,30 @@ class TestDeterministicSetMasking(unittest.TestCase):
                 errors = self.errors_for("", extra)
                 self.assertTrue(any("must run unconditionally" in e for e in errors), errors)
 
+    RELEASE_JOB_IF = "if: (needs.changes.outputs.code == 'true') || needs.changes.outputs.release_only == 'true'\n"
+
+    def test_release_only_skip_in_a_trivial_pass_job_passes(self) -> None:
+        self.assertEqual(self.errors_for(self.RELEASE_JOB_IF, f"if: {deterministic.RELEASE_ONLY_SKIP}\n"), [])
+
+    def test_release_only_skip_without_the_job_disjunct_refused(self) -> None:
+        for job_extra in ("", "if: needs.changes.outputs.code == 'true'\n",
+                          "if: needs.changes.outputs.code == 'true' && needs.changes.outputs.release_only == 'true'\n"):
+            with self.subTest(job_extra=job_extra):
+                errors = self.errors_for(job_extra, f"if: {deterministic.RELEASE_ONLY_SKIP}\n")
+                self.assertTrue(any("must run unconditionally" in e for e in errors), errors)
+
+    def test_other_step_guard_in_a_trivial_pass_job_refused(self) -> None:
+        for extra in (
+            "if: needs.changes.outputs.release_only == 'true'\n",
+            "if: always()\n",
+            "if: needs.changes.outputs.release_only != 'true' || always()\n",
+            f"if: {deterministic.RELEASE_ONLY_SKIP}\ncontinue-on-error: true\n",
+            "continue-on-error: true\n",
+        ):
+            with self.subTest(extra=extra):
+                errors = self.errors_for(self.RELEASE_JOB_IF, extra)
+                self.assertTrue(any("must run unconditionally" in e for e in errors), errors)
+
 
 class TestMergeGroupTestWatchers(unittest.TestCase):
     """The merge-group fail-fast watchers are exactly the jobs generated from
