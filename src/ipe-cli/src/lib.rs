@@ -50,6 +50,7 @@ pub mod doc_terminal;
 pub mod doc_type_search;
 pub mod env_dir;
 pub mod ffi;
+mod file_lock;
 pub mod fmt;
 pub mod frame_reach;
 pub mod health;
