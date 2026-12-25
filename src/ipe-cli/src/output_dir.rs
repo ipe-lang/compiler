@@ -49,7 +49,7 @@ use std::path::{Component, Path, PathBuf};
 use ipe_canon::const_str_eq;
 use ipe_sandbox::VcsKind;
 
-use crate::{CliError, io_err, text};
+use crate::{CliError, text};
 
 pub(crate) mod held;
 mod proven;
@@ -633,7 +633,7 @@ impl OwnedDir {
     /// when it is a link or not a directory; [`CliError::Io`] on a filesystem
     /// failure.
     pub fn verify(&self) -> Result<(), CliError> {
-        match held::HeldDir::open(&self.path)? {
+        match held::HeldDir::open(&self.path, crate::PathRole::BuildOutput)? {
             Some(dir) if dir.id()? == self.id => Ok(()),
             Some(_) | None => Err(OutputRefusal::Replaced(self.path.clone()).into()),
         }
@@ -704,12 +704,14 @@ impl OwnedDir {
     /// [`OutputRefusal::Replaced`] when the path names another directory;
     /// [`CliError::Io`] when it is absent or on a filesystem failure.
     fn held(&self) -> Result<held::HeldDir, CliError> {
-        let dir = held::HeldDir::open(&self.path)?.ok_or_else(|| {
-            io_err(
-                &self.path,
-                std::io::Error::from(std::io::ErrorKind::NotFound),
-            )
-        })?;
+        let dir =
+            held::HeldDir::open(&self.path, crate::PathRole::BuildOutput)?.ok_or_else(|| {
+                CliError::io(
+                    crate::PathRole::BuildOutput,
+                    &self.path,
+                    std::io::Error::from(std::io::ErrorKind::NotFound),
+                )
+            })?;
         if dir.id()? != self.id {
             return Err(OutputRefusal::Replaced(self.path.clone()).into());
         }
@@ -753,7 +755,8 @@ impl OwnedDir {
             .saturating_add(TEMP_SUFFIX_MAX_BYTES)
             > ENTRY_NAME_MAX_BYTES
         {
-            return Err(io_err(
+            return Err(CliError::io(
+                crate::PathRole::BuildOutput,
                 &self.path.join(name),
                 std::io::Error::from(std::io::ErrorKind::InvalidFilename),
             ));
@@ -762,7 +765,8 @@ impl OwnedDir {
         if let Some(aside) =
             parent.find_matching(|entry| leftover_of(name, entry) == Some(Leftover::Aside))?
         {
-            return Err(io_err(
+            return Err(CliError::io(
+                crate::PathRole::BuildOutput,
                 &self.path.join(aside.as_os_str()),
                 std::io::Error::from(std::io::ErrorKind::AlreadyExists),
             ));
@@ -772,7 +776,8 @@ impl OwnedDir {
         let staging_path = self.path.join(&staging);
         let (child, created) = parent.create_child(&staging)?;
         if !created {
-            return Err(io_err(
+            return Err(CliError::io(
+                crate::PathRole::BuildOutput,
                 &staging_path,
                 std::io::Error::from(std::io::ErrorKind::AlreadyExists),
             ));
@@ -984,7 +989,7 @@ fn claim_owned(path: ProvenOutPath) -> Result<OwnedDir, CliError> {
 /// opened is the lexical one on every platform.
 #[cfg(test)]
 fn claim_held(path: &ProvenOutPath) -> Result<held::HeldDir, CliError> {
-    if let Some(dir) = held::HeldDir::open(path.as_path())? {
+    if let Some(dir) = held::HeldDir::open(path.as_path(), crate::PathRole::BuildOutput)? {
         let _: held::Claimed = dir.claim()?;
         return Ok(dir);
     }
@@ -1000,7 +1005,8 @@ fn claim_held(path: &ProvenOutPath) -> Result<held::HeldDir, CliError> {
 /// recursion is bounded by the path's component count.
 #[cfg(test)]
 fn hold_level(path: &ProvenOutPath) -> Result<held::HeldDir, CliError> {
-    if let Some(dir) = held::HeldDir::open_following(path.as_path())? {
+    if let Some(dir) = held::HeldDir::open_following(path.as_path(), crate::PathRole::BuildOutput)?
+    {
         return Ok(dir);
     }
     let (Some(name), Some(parent_path)) = (path.as_path().file_name(), path.parent()) else {
@@ -1236,9 +1242,10 @@ impl OwnedPath {
         adjust: impl FnOnce(std::fs::Permissions) -> std::fs::Permissions,
     ) -> Result<(), CliError> {
         let permissions = std::fs::metadata(source)
-            .map_err(|e| io_err(source, e))?
+            .map_err(|e| CliError::io(crate::PathRole::BuildOutput, source, e))?
             .permissions();
-        let mut reader = std::fs::File::open(source).map_err(|e| io_err(source, e))?;
+        let mut reader = std::fs::File::open(source)
+            .map_err(|e| CliError::io(crate::PathRole::BuildOutput, source, e))?;
         self.replace_with(Some(adjust(permissions)), |file| {
             std::io::copy(&mut reader, file).map(|_| ())
         })
@@ -1267,7 +1274,7 @@ impl OwnedPath {
     ///
     /// `Ok(None)` when absent.
     fn held_root(&self) -> Result<Option<held::HeldDir>, CliError> {
-        let Some(root) = held::HeldDir::open(&self.root)? else {
+        let Some(root) = held::HeldDir::open(&self.root, crate::PathRole::BuildOutput)? else {
             return Ok(None);
         };
         if root.id()? != self.root_id {
@@ -1305,7 +1312,8 @@ impl OwnedPath {
     /// Hold the directory above the final entry, creating every missing level.
     fn created_parent(&self) -> Result<HeldParent<'_>, CliError> {
         self.held_parent(true)?.ok_or_else(|| {
-            io_err(
+            CliError::io(
+                crate::PathRole::BuildOutput,
                 &self.root,
                 std::io::Error::from(std::io::ErrorKind::NotFound),
             )
@@ -1497,7 +1505,7 @@ fn tolerated_entry(name: &std::ffi::OsStr, kind: ipe_fs_open::FileKind) -> Toler
 /// # Errors
 /// As [`held::HeldDir::open`] and [`held::HeldDir::owned_now`].
 pub fn owned_at(path: &Path) -> Result<bool, CliError> {
-    held::HeldDir::open(path)?.map_or(Ok(false), |dir| {
+    held::HeldDir::open(path, crate::PathRole::BuildOutput)?.map_or(Ok(false), |dir| {
         dir.owned_now().map(|owned| owned == held::OwnedNow::Owned)
     })
 }
@@ -1708,7 +1716,7 @@ impl OutputRoot {
     /// [`CliError::OutputRefused`] for an unclaimable existing level.
     pub fn area_path(&self, areas: &[OutputArea]) -> Result<PathBuf, CliError> {
         let mut path = self.path.as_path().to_path_buf();
-        let mut level = held::HeldDir::open(&path)?;
+        let mut level = held::HeldDir::open(&path, crate::PathRole::BuildOutput)?;
         check_claimable(level.as_ref(), &path)?;
         if let Some((leaf, above)) = areas.split_last() {
             for area in above {
@@ -2154,7 +2162,7 @@ impl HandoverDir {
 /// non-directory or a directory holding a foreign entry; [`CliError::Io`] on
 /// a filesystem failure.
 fn check_fresh(raw: &Path, path: &Path) -> Result<(), CliError> {
-    let dir = match held::HeldDir::open(path) {
+    let dir = match held::HeldDir::open(path, crate::PathRole::BuildOutput) {
         Ok(dir) => dir,
         Err(CliError::OutputRefused(OutputRefusal::NotADirectory(_))) => {
             return Err(OutputRefusal::NotFresh(raw.to_path_buf()).into());
@@ -2301,7 +2309,7 @@ fn hold_deepest_existing(raw: &Path, proven: &ProvenOutPath) -> Result<Anchor, C
     let traversal = || OutputRefusal::ParentTraversal(raw.to_path_buf());
     let mut tail = Vec::new();
     let mut current = proven.as_path();
-    let mut found = held::HeldDir::open(current)?;
+    let mut found = held::HeldDir::open(current, crate::PathRole::BuildOutput)?;
     let dir = loop {
         if let Some(dir) = found {
             break dir;
@@ -2319,7 +2327,7 @@ fn hold_deepest_existing(raw: &Path, proven: &ProvenOutPath) -> Result<Anchor, C
             }
         }
         current = current.parent().ok_or_else(traversal)?;
-        found = held::HeldDir::open_following(current)?;
+        found = held::HeldDir::open_following(current, crate::PathRole::BuildOutput)?;
     };
     tail.reverse();
     let real = canonical_of_held(raw, &dir)?;
@@ -2332,7 +2340,8 @@ fn hold_deepest_existing(raw: &Path, proven: &ProvenOutPath) -> Result<Anchor, C
 /// [`OutputRefusal::Replaced`] when the path now names another directory;
 /// [`CliError::Io`] when it cannot be resolved.
 fn canonical_of_held(raw: &Path, dir: &held::HeldDir) -> Result<PathBuf, CliError> {
-    let real = std::fs::canonicalize(dir.path()).map_err(|e| io_err(dir.path(), e))?;
+    let real = std::fs::canonicalize(dir.path())
+        .map_err(|e| CliError::io(crate::PathRole::BuildOutput, dir.path(), e))?;
     if dir.is_at(&real)? {
         Ok(real)
     } else {
@@ -2364,8 +2373,8 @@ fn check_disjoint(raw: &Path, project: &ProjectPaths) -> Result<Disjoint, CliErr
     }
     let (resolved, anchor) = resolve_anchored(raw, &absolute)?;
     check_no_reserved_component(raw, &resolved)?;
-    let project_root =
-        std::fs::canonicalize(&project.root).map_err(|e| io_err(&project.root, e))?;
+    let project_root = std::fs::canonicalize(&project.root)
+        .map_err(|e| CliError::io(crate::PathRole::Project, &project.root, e))?;
     if same_path(&resolved, &project_root) {
         return Err(OutputRefusal::ProjectRoot(raw.to_path_buf()).into());
     }
@@ -3632,7 +3641,7 @@ mod tests {
     fn a_created_level_is_claimed_under_the_lock() {
         let base = scratch("created_level_lock");
         let level = base.join("level");
-        let parent = held::HeldDir::open(&base)
+        let parent = held::HeldDir::open(&base, crate::PathRole::BuildOutput)
             .expect("open base")
             .expect("base exists");
         let second = std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -3651,7 +3660,7 @@ mod tests {
                                 let _ = busy.send(());
                             }
                         })));
-                        held::HeldDir::open(&other)
+                        held::HeldDir::open(&other, crate::PathRole::BuildOutput)
                             .map_err(|e| format!("{e:?}"))
                             .and_then(|dir| dir.ok_or_else(|| "level vanished".to_owned()))
                             .and_then(|dir| dir.claim().map(|_| ()).map_err(|e| format!("{e:?}")))
@@ -3748,14 +3757,14 @@ mod tests {
     fn a_sibling_entering_a_created_level_waits_for_its_claim() {
         let base = scratch("sibling_enter_wait");
         let level = base.join("level");
-        let parent = held::HeldDir::open(&base)
+        let parent = held::HeldDir::open(&base, crate::PathRole::BuildOutput)
             .expect("open base")
             .expect("base exists");
         let other_base = base.clone();
         let (entered, first, other) = race_at_first_lock(
             || enter_in(&parent, std::ffi::OsStr::new("level")),
             move || {
-                held::HeldDir::open(&other_base)
+                held::HeldDir::open(&other_base, crate::PathRole::BuildOutput)
                     .map_err(|e| format!("{e:?}"))
                     .and_then(|dir| dir.ok_or_else(|| "base vanished".to_owned()))
                     .and_then(|dir| {
@@ -3926,7 +3935,7 @@ mod tests {
         let level = base.join("level");
         std::fs::create_dir_all(&level).expect("make level");
         std::fs::write(level.join("notes.txt"), "mine").expect("user file");
-        let parent = held::HeldDir::open(&base)
+        let parent = held::HeldDir::open(&base, crate::PathRole::BuildOutput)
             .expect("open base")
             .expect("base exists");
         let entered = enter_in(&parent, std::ffi::OsStr::new("level"));
@@ -4072,7 +4081,7 @@ mod tests {
         let dir = base.join("d");
         std::fs::create_dir_all(&dir).expect("make dir");
         std::fs::write(dir.join(".ipe-output-notes"), "mine").expect("user file");
-        let held = held::HeldDir::open(&dir)
+        let held = held::HeldDir::open(&dir, crate::PathRole::BuildOutput)
             .expect("open dir")
             .expect("dir exists");
         assert!(
@@ -4824,7 +4833,7 @@ mod tests {
         let name = std::ffi::OsStr::new("doomed");
         let doomed = base.join(name);
         std::fs::create_dir_all(doomed.join("inner")).expect("make doomed");
-        let parent = super::held::HeldDir::open(&base)
+        let parent = super::held::HeldDir::open(&base, crate::PathRole::BuildOutput)
             .expect("open base")
             .expect("base exists");
         let child = parent
@@ -4874,7 +4883,7 @@ mod tests {
         std::fs::create_dir(base.join(full)).expect("make full");
         std::fs::write(base.join(full).join("keep.txt"), "keep").expect("user file");
         std::fs::create_dir(base.join(empty)).expect("make empty");
-        let parent = super::held::HeldDir::open(&base)
+        let parent = super::held::HeldDir::open(&base, crate::PathRole::BuildOutput)
             .expect("open base")
             .expect("base exists");
 
@@ -4913,7 +4922,7 @@ mod tests {
         let name = std::ffi::OsStr::new("doomed");
         let doomed = base.join(name);
         std::fs::create_dir(&doomed).expect("make doomed");
-        let parent = super::held::HeldDir::open(&base)
+        let parent = super::held::HeldDir::open(&base, crate::PathRole::BuildOutput)
             .expect("open base")
             .expect("base exists");
         let child = parent
@@ -4945,7 +4954,7 @@ mod tests {
         let base = scratch("anchor_replaced");
         let level = base.join("level");
         std::fs::create_dir(&level).expect("make level");
-        let dir = super::held::HeldDir::open(&level)
+        let dir = super::held::HeldDir::open(&level, crate::PathRole::BuildOutput)
             .expect("open level")
             .expect("level exists");
         // Kept alive so the impostor cannot reuse the held inode.
@@ -4984,7 +4993,7 @@ mod tests {
         let name = std::ffi::OsStr::new("doomed");
         let doomed = base.join(name);
         std::fs::create_dir_all(doomed.join("inner")).expect("make doomed");
-        let parent = super::held::HeldDir::open(&base)
+        let parent = super::held::HeldDir::open(&base, crate::PathRole::BuildOutput)
             .expect("open base")
             .expect("base exists");
         let child = parent
@@ -5011,7 +5020,7 @@ mod tests {
         let base = scratch("anchor_held");
         let level = base.join("level");
         std::fs::create_dir(&level).expect("make level");
-        let dir = super::held::HeldDir::open(&level)
+        let dir = super::held::HeldDir::open(&level, crate::PathRole::BuildOutput)
             .expect("open level")
             .expect("level exists");
         assert!(
@@ -6181,7 +6190,7 @@ mod tests {
         assert!(
             matches!(
                 &refused,
-                Err(CliError::Io { path, source })
+                Err(CliError::Io { path, source, .. })
                     if *path == aside && source.kind() == std::io::ErrorKind::AlreadyExists
             ),
             "{refused:?}"
@@ -6272,7 +6281,7 @@ mod tests {
         assert!(
             matches!(
                 &refused,
-                Err(CliError::Io { path, source })
+                Err(CliError::Io { path, source, .. })
                     if *path == dist.path().join(&past)
                         && source.kind() == std::io::ErrorKind::InvalidFilename
             ),

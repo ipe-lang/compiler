@@ -9,7 +9,9 @@
 //! [`read_named_in`], [`read_beneath`] or [`read_leaf_capped`], all no-follow;
 //! a path the invoking user named is read by [`read_user_named`], the one open
 //! that follows a final symlink. Every caller picks one of them by who named
-//! the path; none inherits a policy from a shared default.
+//! the path; none inherits a policy from a shared default. Each read also
+//! names the [`PathRole`] of what it opens, which picks the remedy its error
+//! prints.
 //!
 //! Cap constants are declared here as the single source of truth so a new call
 //! site cannot silently introduce a different ceiling.
@@ -20,7 +22,7 @@ use std::path::{Component, Path, PathBuf};
 
 use ipe_fs_open::{ByteCap, EntryName, FileKind, HeldDir, OpenRefusal, RegularFile};
 
-use crate::CliError;
+use crate::{CliError, PathRole};
 
 // ── Per-surface read caps ─────────────────────────────────────────────────────
 
@@ -128,10 +130,10 @@ pub enum FinalLink {
 /// - [`CliError::SourceRefused`] with [`SourceRefusal::AccessDenied`] when
 ///   the open is denied permission.
 /// - [`CliError::Io`] for any other open or `fstat` failure.
-pub fn open_regular(path: &Path, final_link: FinalLink) -> Result<File, CliError> {
+pub fn open_regular(role: PathRole, path: &Path, final_link: FinalLink) -> Result<File, CliError> {
     let FinalLink::Refuse = final_link;
-    let file = open_nonblocking(path)?;
-    regular_file(file, path)
+    let file = open_nonblocking(role, path)?;
+    regular_file(role, file, path)
 }
 
 /// Keep `file` only when its handle is a regular file.
@@ -143,15 +145,14 @@ pub fn open_regular(path: &Path, final_link: FinalLink) -> Result<File, CliError
 ///
 /// [`CliError::SourceRefused`] with [`SourceRefusal::NotRegularFile`] when it
 /// is not; [`CliError::Io`] when the `fstat` fails.
-pub fn regular_file(file: File, path: &Path) -> Result<File, CliError> {
-    let meta = file.metadata().map_err(|source| CliError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+pub fn regular_file(role: PathRole, file: File, path: &Path) -> Result<File, CliError> {
+    let meta = file
+        .metadata()
+        .map_err(|source| CliError::io(role, path, source))?;
     if meta.is_file() {
         Ok(file)
     } else {
-        Err(source_refused(path, SourceRefusal::NotRegularFile))
+        Err(source_refused(role, path, SourceRefusal::NotRegularFile))
     }
 }
 
@@ -161,7 +162,7 @@ pub fn regular_file(file: File, path: &Path) -> Result<File, CliError> {
 /// `ELOOP` (a final symlink under `O_NOFOLLOW`) or `ENXIO` (a socket) is
 /// [`SourceRefusal::NotRegularFile`]; anything else stays [`CliError::Io`].
 #[must_use]
-pub fn open_error(path: &Path, source: std::io::Error) -> CliError {
+pub fn open_error(role: PathRole, path: &Path, source: std::io::Error) -> CliError {
     #[cfg(unix)]
     let names_non_regular = matches!(
         source
@@ -172,9 +173,9 @@ pub fn open_error(path: &Path, source: std::io::Error) -> CliError {
     #[cfg(not(unix))]
     let names_non_regular = false;
     if names_non_regular {
-        source_refused(path, SourceRefusal::NotRegularFile)
+        source_refused(role, path, SourceRefusal::NotRegularFile)
     } else {
-        access_error(path, source)
+        access_error(role, path, source)
     }
 }
 
@@ -183,21 +184,19 @@ pub fn open_error(path: &Path, source: std::io::Error) -> CliError {
 /// A permission failure is [`SourceRefusal::AccessDenied`]; anything else
 /// stays [`CliError::Io`].
 #[must_use]
-pub fn access_error(path: &Path, source: std::io::Error) -> CliError {
+pub fn access_error(role: PathRole, path: &Path, source: std::io::Error) -> CliError {
     if source.kind() == std::io::ErrorKind::PermissionDenied {
-        source_refused(path, SourceRefusal::AccessDenied)
+        source_refused(role, path, SourceRefusal::AccessDenied)
     } else {
-        CliError::Io {
-            path: path.to_path_buf(),
-            source,
-        }
+        CliError::io(role, path, source)
     }
 }
 
 /// The [`CliError::SourceRefused`] for `path`.
 #[must_use]
-pub fn source_refused(path: &Path, reason: SourceRefusal) -> CliError {
+pub fn source_refused(role: PathRole, path: &Path, reason: SourceRefusal) -> CliError {
     CliError::SourceRefused {
+        role,
         path: path.to_path_buf(),
         reason,
     }
@@ -208,13 +207,13 @@ pub fn source_refused(path: &Path, reason: SourceRefusal) -> CliError {
 /// An [`OpenRefusal::Absent`] keeps the [`CliError::Io`] of kind `NotFound`
 /// that callers treat as "no such file".
 #[must_use]
-pub fn refusal_error(path: &Path, refusal: OpenRefusal) -> CliError {
+pub fn refusal_error(role: PathRole, path: &Path, refusal: OpenRefusal) -> CliError {
     match refusal {
-        OpenRefusal::Link => source_refused(path, SourceRefusal::Symlink),
+        OpenRefusal::Link => source_refused(role, path, SourceRefusal::Symlink),
         OpenRefusal::NotRegular(_) | OpenRefusal::BadName => {
-            source_refused(path, SourceRefusal::NotRegularFile)
+            source_refused(role, path, SourceRefusal::NotRegularFile)
         }
-        OpenRefusal::Denied => source_refused(path, SourceRefusal::AccessDenied),
+        OpenRefusal::Denied => source_refused(role, path, SourceRefusal::AccessDenied),
         OpenRefusal::TooLarge(cap) => CliError::FileTooLarge {
             path: path.to_path_buf(),
             max: cap.get(),
@@ -223,22 +222,19 @@ pub fn refusal_error(path: &Path, refusal: OpenRefusal) -> CliError {
         | OpenRefusal::InUse
         | OpenRefusal::TooManyEntries(_)
         | OpenRefusal::NotUtf8
-        | OpenRefusal::Io(_) => CliError::Io {
-            path: path.to_path_buf(),
-            source: refusal.into_io(),
-        },
+        | OpenRefusal::Io(_) => CliError::io(role, path, refusal.into_io()),
     }
 }
 
 /// Open `path` read-only without blocking, without taking a controlling terminal, refusing a final symlink.
 #[cfg(unix)]
-fn open_nonblocking(path: &Path) -> Result<File, CliError> {
+fn open_nonblocking(role: PathRole, path: &Path) -> Result<File, CliError> {
     use rustix::fs::{Mode, OFlags};
     let flags =
         OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
     rustix::fs::open(path, flags, Mode::empty())
         .map(File::from)
-        .map_err(|errno| open_error(path, errno.into()))
+        .map_err(|errno| open_error(role, path, errno.into()))
 }
 
 /// Open `path` read-only, refusing a final reparse point on the opened handle.
@@ -248,7 +244,7 @@ fn open_nonblocking(path: &Path) -> Result<File, CliError> {
 /// target, and the handle's attributes then refuse it: no swap between a path
 /// check and the open can slip one past.
 #[cfg(windows)]
-fn open_nonblocking(path: &Path) -> Result<File, CliError> {
+fn open_nonblocking(role: PathRole, path: &Path) -> Result<File, CliError> {
     use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
     /// `FILE_FLAG_OPEN_REPARSE_POINT`: opens a reparse point itself, never its target.
     const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -257,16 +253,13 @@ fn open_nonblocking(path: &Path) -> Result<File, CliError> {
         .read(true)
         .custom_flags(OPEN_REPARSE_POINT)
         .open(path)
-        .map_err(|source| open_error(path, source))?;
+        .map_err(|source| open_error(role, path, source))?;
     let attributes = file
         .metadata()
-        .map_err(|source| CliError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?
+        .map_err(|source| CliError::io(role, path, source))?
         .file_attributes();
     if attributes & ATTR_REPARSE_POINT != 0 {
-        return Err(source_refused(path, SourceRefusal::NotRegularFile));
+        return Err(source_refused(role, path, SourceRefusal::NotRegularFile));
     }
     Ok(file)
 }
@@ -288,19 +281,28 @@ fn open_nonblocking(path: &Path) -> Result<File, CliError> {
 ///   or directory, [`SourceRefusal::AccessDenied`] when the open is denied.
 /// - [`CliError::FileTooLarge`] past `cap`.
 /// - [`CliError::Io`] for content that is not UTF-8 or any other failure.
-pub fn read_in(dir: &Path, rel: &[EntryName], cap: ByteCap) -> Result<String, CliError> {
-    let (file, path) = open_in(dir, rel)?;
-    read_proven(file, &path, cap)
+pub fn read_in(
+    role: PathRole,
+    dir: &Path,
+    rel: &[EntryName],
+    cap: ByteCap,
+) -> Result<String, CliError> {
+    let (file, path) = open_in(role, dir, rel)?;
+    read_proven(role, file, &path, cap)
 }
 
 /// Open the file at `rel` below `dir` through held directory levels, with the path errors name.
-fn open_in(dir: &Path, rel: &[EntryName]) -> Result<(RegularFile, PathBuf), CliError> {
+fn open_in(
+    role: PathRole,
+    dir: &Path,
+    rel: &[EntryName],
+) -> Result<(RegularFile, PathBuf), CliError> {
     let path = rel
         .iter()
         .fold(dir.to_path_buf(), |path, name| path.join(name.as_os_str()));
     match HeldDir::open_root(dir).and_then(|root| root.open_rel(rel)) {
         Ok(file) => Ok((file, path)),
-        Err(refusal) => Err(refusal_error(&path, refusal)),
+        Err(refusal) => Err(refusal_error(role, &path, refusal)),
     }
 }
 
@@ -310,7 +312,12 @@ fn open_in(dir: &Path, rel: &[EntryName]) -> Result<(RegularFile, PathBuf), CliE
 ///
 /// [`CliError::SourceRefused`] with [`SourceRefusal::NotRegularFile`] for a
 /// level that is not one plain entry name; otherwise as [`read_in`].
-pub fn read_named_in(dir: &Path, names: &[&str], cap: ByteCap) -> Result<String, CliError> {
+pub fn read_named_in(
+    role: PathRole,
+    dir: &Path,
+    names: &[&str],
+    cap: ByteCap,
+) -> Result<String, CliError> {
     let rel = names
         .iter()
         .map(|name| EntryName::parse(std::ffi::OsStr::new(name)))
@@ -319,9 +326,9 @@ pub fn read_named_in(dir: &Path, names: &[&str], cap: ByteCap) -> Result<String,
             let path = names
                 .iter()
                 .fold(dir.to_path_buf(), |path, name| path.join(name));
-            refusal_error(&path, refusal)
+            refusal_error(role, &path, refusal)
         })?;
-    read_in(dir, &rel, cap)
+    read_in(role, dir, &rel, cap)
 }
 
 /// Read the file at `path` below `root` to a `String` under `cap`, refusing with the typed cause.
@@ -359,17 +366,26 @@ pub fn read_beneath(root: &Path, path: &Path, cap: ByteCap) -> Result<String, Op
 /// `path` is not below `root` or a level is not one plain entry name;
 /// otherwise as [`read_in`], except that content is never refused for not
 /// being UTF-8.
-pub fn read_bytes_beneath(root: &Path, path: &Path, cap: ByteCap) -> Result<Vec<u8>, CliError> {
-    let (file, named) = open_beneath(root, path)?;
+pub fn read_bytes_beneath(
+    role: PathRole,
+    root: &Path,
+    path: &Path,
+    cap: ByteCap,
+) -> Result<Vec<u8>, CliError> {
+    let (file, named) = open_beneath(role, root, path)?;
     file.read_bytes(cap)
-        .map_err(|refusal| refusal_error(&named, refusal))
+        .map_err(|refusal| refusal_error(role, &named, refusal))
 }
 
 /// Open `path` below `root` through held directory levels, never following a link below `root`.
-fn open_beneath(root: &Path, path: &Path) -> Result<(RegularFile, PathBuf), CliError> {
+fn open_beneath(
+    role: PathRole,
+    root: &Path,
+    path: &Path,
+) -> Result<(RegularFile, PathBuf), CliError> {
     let (base, names) =
-        names_beneath(root, path).map_err(|refusal| refusal_error(path, refusal))?;
-    open_in(&base, &names)
+        names_beneath(root, path).map_err(|refusal| refusal_error(role, path, refusal))?;
+    open_in(role, &base, &names)
 }
 
 /// The held base and the entry names that spell `path` below `root`, as written or as canonicalised.
@@ -415,10 +431,10 @@ fn names_beneath(root: &Path, path: &Path) -> Result<(PathBuf, Vec<EntryName>), 
 /// # Errors
 ///
 /// As [`read_in`], except that a final symlink is followed rather than refused.
-pub fn read_user_named(path: &Path, cap: ByteCap) -> Result<String, CliError> {
+pub fn read_user_named(role: PathRole, path: &Path, cap: ByteCap) -> Result<String, CliError> {
     let file =
-        RegularFile::open_user_named(path).map_err(|refusal| refusal_error(path, refusal))?;
-    read_proven(file, path, cap)
+        RegularFile::open_user_named(path).map_err(|refusal| refusal_error(role, path, refusal))?;
+    read_proven(role, file, path, cap)
 }
 
 /// Prove a handle the caller opened itself a regular file, for [`read_proven`].
@@ -429,8 +445,8 @@ pub fn read_user_named(path: &Path, cap: ByteCap) -> Result<String, CliError> {
 ///
 /// [`CliError::SourceRefused`] when the handle is not a regular file;
 /// [`CliError::Io`] when it cannot be stat'd.
-pub fn prove_regular(file: File, path: &Path) -> Result<RegularFile, CliError> {
-    RegularFile::prove(file).map_err(|refusal| refusal_error(path, refusal))
+pub fn prove_regular(role: PathRole, file: File, path: &Path) -> Result<RegularFile, CliError> {
+    RegularFile::prove(file).map_err(|refusal| refusal_error(role, path, refusal))
 }
 
 /// Read a file already proven regular on its own handle to a `String` under a `max`-byte budget.
@@ -442,8 +458,13 @@ pub fn prove_regular(file: File, path: &Path) -> Result<RegularFile, CliError> {
 ///
 /// [`CliError::FileTooLarge`] past `max`; [`CliError::Io`] for content that
 /// is not UTF-8 or a failed read.
-pub fn read_proven_within(file: RegularFile, path: &Path, max: u64) -> Result<String, CliError> {
-    utf8(read_handle_bytes(file, path, max)?, path)
+pub fn read_proven_within(
+    role: PathRole,
+    file: RegularFile,
+    path: &Path,
+    max: u64,
+) -> Result<String, CliError> {
+    utf8(role, read_handle_bytes(role, file, path, max)?, path)
 }
 
 /// Read a file already proven regular on its own handle to a `String` under `cap`.
@@ -455,28 +476,38 @@ pub fn read_proven_within(file: RegularFile, path: &Path, max: u64) -> Result<St
 ///
 /// [`CliError::FileTooLarge`] past `cap`; [`CliError::Io`] for content that is
 /// not UTF-8 or a failed read.
-pub fn read_proven(file: RegularFile, path: &Path, cap: ByteCap) -> Result<String, CliError> {
+pub fn read_proven(
+    role: PathRole,
+    file: RegularFile,
+    path: &Path,
+    cap: ByteCap,
+) -> Result<String, CliError> {
     file.read_utf8(cap)
-        .map_err(|refusal| refusal_error(path, refusal))
+        .map_err(|refusal| refusal_error(role, path, refusal))
 }
 
 /// Open the final component of `path` beneath its parent, never following it, proven regular.
-fn open_leaf(path: &Path) -> Result<RegularFile, CliError> {
+fn open_leaf(role: PathRole, path: &Path) -> Result<RegularFile, CliError> {
     let leaf = path
         .file_name()
         .ok_or(OpenRefusal::BadName)
         .and_then(EntryName::parse)
-        .map_err(|refusal| refusal_error(path, refusal))?;
+        .map_err(|refusal| refusal_error(role, path, refusal))?;
     let parent = path.parent().unwrap_or_else(|| Path::new(""));
     HeldDir::open_root(parent)
         .and_then(|dir| dir.open_regular(&leaf))
-        .map_err(|refusal| refusal_error(path, refusal))
+        .map_err(|refusal| refusal_error(role, path, refusal))
 }
 
 /// Read `file` as raw bytes, refusing (never truncating) one past `max` bytes.
 ///
 /// A `max` of zero admits only an empty file.
-fn read_handle_bytes(file: RegularFile, path: &Path, max: u64) -> Result<Vec<u8>, CliError> {
+fn read_handle_bytes(
+    role: PathRole,
+    file: RegularFile,
+    path: &Path,
+    max: u64,
+) -> Result<Vec<u8>, CliError> {
     /// The smallest cap, read under a `max` of zero so one byte past it is still seen.
     const ONE_BYTE: ByteCap = ByteCap::from_nonzero(NonZeroU64::MIN);
     let too_large = || CliError::FileTooLarge {
@@ -486,7 +517,7 @@ fn read_handle_bytes(file: RegularFile, path: &Path, max: u64) -> Result<Vec<u8>
     let cap = ByteCap::new(max).unwrap_or(ONE_BYTE);
     let bytes = file.read_bytes(cap).map_err(|refusal| match refusal {
         OpenRefusal::TooLarge(_) => too_large(),
-        other => refusal_error(path, other),
+        other => refusal_error(role, path, other),
     })?;
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max {
         return Err(too_large());
@@ -513,9 +544,9 @@ fn read_handle_bytes(file: RegularFile, path: &Path, max: u64) -> Result<Vec<u8>
 /// - [`CliError::Io`] if the file cannot otherwise be opened or read.
 /// - [`CliError::FileTooLarge`] if the file exceeds `max` bytes.
 /// - [`CliError::Io`] (kind `InvalidData`) if the content is not valid UTF-8.
-pub fn read_leaf_capped(path: &Path, max: u64) -> Result<String, CliError> {
-    let file = open_leaf(path)?;
-    utf8(read_handle_bytes(file, path, max)?, path)
+pub fn read_leaf_capped(role: PathRole, path: &Path, max: u64) -> Result<String, CliError> {
+    let file = open_leaf(role, path)?;
+    utf8(role, read_handle_bytes(role, file, path, max)?, path)
 }
 
 /// Read a source file a no-follow walk found, refusing a final symlink swapped in since.
@@ -526,7 +557,7 @@ pub fn read_leaf_capped(path: &Path, max: u64) -> Result<String, CliError> {
 ///
 /// As [`read_leaf_capped`].
 pub fn read_walked_source(path: &Path) -> Result<String, CliError> {
-    read_leaf_capped(path, SOURCE_READ_CAP)
+    read_leaf_capped(PathRole::Module, path, SOURCE_READ_CAP)
 }
 
 /// Read the file a no-follow walk or a convention found at `path` as raw bytes under `max` bytes.
@@ -539,9 +570,9 @@ pub fn read_walked_source(path: &Path) -> Result<String, CliError> {
 /// - [`CliError::SourceRefused`] if the path is a symlink, not a regular file, or may not be opened.
 /// - [`CliError::Io`] if the file cannot otherwise be opened or read.
 /// - [`CliError::FileTooLarge`] if the file exceeds `max` bytes.
-pub fn read_leaf_bytes_capped(path: &Path, max: u64) -> Result<Vec<u8>, CliError> {
-    let file = open_leaf(path)?;
-    read_handle_bytes(file, path, max)
+pub fn read_leaf_bytes_capped(role: PathRole, path: &Path, max: u64) -> Result<Vec<u8>, CliError> {
+    let file = open_leaf(role, path)?;
+    read_handle_bytes(role, file, path, max)
 }
 
 /// Read a non-file stream (stdin) to a `String`, refusing one past `max` bytes.
@@ -555,31 +586,31 @@ pub fn read_leaf_bytes_capped(path: &Path, max: u64) -> Result<Vec<u8>, CliError
 /// - [`CliError::Io`] if the stream fails, or its content is not valid UTF-8.
 /// - [`CliError::FileTooLarge`] if it yields more than `max` bytes.
 pub fn read_stream_capped(
+    role: PathRole,
     reader: impl std::io::Read,
     path: &Path,
     max: u64,
 ) -> Result<String, CliError> {
     let mut buf = Vec::new();
-    std::io::Read::read_to_end(&mut reader.take(max.saturating_add(1)), &mut buf).map_err(
-        |source| CliError::Io {
-            path: path.to_path_buf(),
-            source,
-        },
-    )?;
+    std::io::Read::read_to_end(&mut reader.take(max.saturating_add(1)), &mut buf)
+        .map_err(|source| CliError::io(role, path, source))?;
     if u64::try_from(buf.len()).unwrap_or(u64::MAX) > max {
         return Err(CliError::FileTooLarge {
             path: path.to_path_buf(),
             max,
         });
     }
-    utf8(buf, path)
+    utf8(role, buf, path)
 }
 
 /// `bytes` as UTF-8 text, or the typed `InvalidData` error naming `path`.
-fn utf8(bytes: Vec<u8>, path: &Path) -> Result<String, CliError> {
-    String::from_utf8(bytes).map_err(|e| CliError::Io {
-        path: path.to_path_buf(),
-        source: std::io::Error::new(std::io::ErrorKind::InvalidData, e),
+fn utf8(role: PathRole, bytes: Vec<u8>, path: &Path) -> Result<String, CliError> {
+    String::from_utf8(bytes).map_err(|e| {
+        CliError::io(
+            role,
+            path,
+            std::io::Error::new(std::io::ErrorKind::InvalidData, e),
+        )
     })
 }
 
@@ -597,7 +628,7 @@ mod tests {
     #[test]
     fn under_cap_reads_full_content() {
         let p = write_temp("under", b"hello world");
-        let result = read_leaf_capped(&p, SMALL_FILE_READ_CAP);
+        let result = read_leaf_capped(PathRole::Module, &p, SMALL_FILE_READ_CAP);
         let _ = std::fs::remove_file(&p);
         assert_eq!(result.expect("under cap must succeed"), "hello world");
     }
@@ -606,7 +637,7 @@ mod tests {
     fn exactly_at_cap_is_ok() {
         let content = vec![b'a'; 16];
         let p = write_temp("exact", &content);
-        let result = read_leaf_capped(&p, 16);
+        let result = read_leaf_capped(PathRole::Module, &p, 16);
         let _ = std::fs::remove_file(&p);
         assert_eq!(result.expect("exactly at cap must succeed").len(), 16);
     }
@@ -615,7 +646,7 @@ mod tests {
     fn one_byte_over_cap_is_typed_error() {
         let content = vec![b'a'; 17];
         let p = write_temp("over", &content);
-        let result = read_leaf_capped(&p, 16);
+        let result = read_leaf_capped(PathRole::Module, &p, 16);
         let _ = std::fs::remove_file(&p);
         assert!(
             matches!(result, Err(CliError::FileTooLarge { .. })),
@@ -629,7 +660,7 @@ mod tests {
         // 512 KiB + 1 byte; the literal avoids a u64→usize cast lint in tests.
         let content = vec![b'x'; 512 * 1024 + 1];
         let p = write_temp("manifest_over", &content);
-        let result = read_leaf_capped(&p, MANIFEST_READ_CAP);
+        let result = read_leaf_capped(PathRole::Module, &p, MANIFEST_READ_CAP);
         let _ = std::fs::remove_file(&p);
         assert!(
             matches!(result, Err(CliError::FileTooLarge { .. })),
@@ -640,9 +671,9 @@ mod tests {
     #[test]
     fn bytes_capped_reads_non_utf8_at_cap_and_refuses_one_over() {
         let at = write_temp("bytes_at", &[0xff; 16]);
-        let at_result = read_leaf_bytes_capped(&at, 16);
+        let at_result = read_leaf_bytes_capped(PathRole::Module, &at, 16);
         let over = write_temp("bytes_over", &[0xff; 17]);
-        let over_result = read_leaf_bytes_capped(&over, 16);
+        let over_result = read_leaf_bytes_capped(PathRole::Module, &over, 16);
         let _ = std::fs::remove_file(&at);
         let _ = std::fs::remove_file(&over);
         assert_eq!(at_result.expect("at cap must succeed"), vec![0xff; 16]);
@@ -652,10 +683,44 @@ mod tests {
         );
     }
 
+    /// A missing file reports the role its caller gave it: a file the user named
+    /// is not a source file, and a walked module is not one the user passed.
+    #[test]
+    fn a_missing_named_input_is_not_a_source_file() {
+        let dir = scratch_dir("missing_role");
+        let missing = dir.join("trace.json");
+        let named = read_user_named(PathRole::NamedInput, &missing, SOURCE_CAP);
+        let walked = read_walked_source(&missing);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(
+                &walked,
+                Err(CliError::Io {
+                    role: PathRole::Module,
+                    ..
+                })
+            ),
+            "{walked:?}"
+        );
+        assert!(
+            matches!(
+                &named,
+                Err(CliError::Io {
+                    role: PathRole::NamedInput,
+                    ..
+                })
+            ),
+            "{named:?}"
+        );
+        let shown = named.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(shown.contains("check the path you passed"), "{shown}");
+        assert!(!shown.contains("source file"), "{shown}");
+    }
+
     #[test]
     fn missing_file_is_io_error() {
         let p = std::path::PathBuf::from("/nonexistent/path/that/cannot/exist");
-        let result = read_leaf_capped(&p, 1024);
+        let result = read_leaf_capped(PathRole::Module, &p, 1024);
         assert!(
             matches!(result, Err(CliError::Io { .. })),
             "missing file must be Io error"
@@ -692,10 +757,10 @@ mod tests {
         let dir = scratch_dir("fifo");
         let fifo = dir.join("Main.ipe");
         make_fifo(&fifo);
-        let convention = read_leaf_capped(&fifo, SOURCE_READ_CAP);
+        let convention = read_leaf_capped(PathRole::Module, &fifo, SOURCE_READ_CAP);
         let walked = read_walked_source(&fifo);
-        let held = read_in(&dir, &[entry("Main.ipe")], SOURCE_CAP);
-        let named = read_user_named(&fifo, SOURCE_CAP);
+        let held = read_in(PathRole::Module, &dir, &[entry("Main.ipe")], SOURCE_CAP);
+        let named = read_user_named(PathRole::Module, &fifo, SOURCE_CAP);
         let _ = std::fs::remove_dir_all(&dir);
         for result in [convention, walked, held, named] {
             assert!(
@@ -715,7 +780,7 @@ mod tests {
     #[test]
     fn directory_is_refused_as_not_a_regular_file() {
         let dir = scratch_dir("isdir");
-        let result = read_leaf_capped(&dir, SOURCE_READ_CAP);
+        let result = read_leaf_capped(PathRole::Module, &dir, SOURCE_READ_CAP);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(
             matches!(
@@ -762,12 +827,22 @@ mod tests {
         let link = dir.join("ipe.lock");
         std::os::unix::fs::symlink(&target, &link).expect("link the file");
         std::os::unix::fs::symlink(&real_dir, dir.join("linked")).expect("link the dir");
-        let convention = read_leaf_capped(&link, SMALL_FILE_READ_CAP);
+        let convention = read_leaf_capped(PathRole::Module, &link, SMALL_FILE_READ_CAP);
         let walked = read_walked_source(&link);
-        let bytes = read_leaf_bytes_capped(&link, SMALL_FILE_READ_CAP);
-        let held = read_in(&dir, &[entry("ipe.lock")], SMALL_FILE_CAP);
-        let through_dir = read_in(&dir, &[entry("linked"), entry("ipe.lock")], SMALL_FILE_CAP);
-        let real = read_in(&dir, &[entry("real"), entry("ipe.lock")], SMALL_FILE_CAP);
+        let bytes = read_leaf_bytes_capped(PathRole::Module, &link, SMALL_FILE_READ_CAP);
+        let held = read_in(PathRole::Module, &dir, &[entry("ipe.lock")], SMALL_FILE_CAP);
+        let through_dir = read_in(
+            PathRole::Module,
+            &dir,
+            &[entry("linked"), entry("ipe.lock")],
+            SMALL_FILE_CAP,
+        );
+        let real = read_in(
+            PathRole::Module,
+            &dir,
+            &[entry("real"), entry("ipe.lock")],
+            SMALL_FILE_CAP,
+        );
         let _ = std::fs::remove_dir_all(&dir);
         assert!(
             is_symlink_refusal(&convention),
@@ -793,8 +868,8 @@ mod tests {
         let link = dir.join("Link.ipe");
         std::fs::write(&target, "module Real exposing (..)\n").expect("write target");
         std::os::unix::fs::symlink(&target, &link).expect("create symlink");
-        let named = read_user_named(&link, SOURCE_CAP);
-        let convention = read_leaf_capped(&link, SOURCE_READ_CAP);
+        let named = read_user_named(PathRole::Module, &link, SOURCE_CAP);
+        let convention = read_leaf_capped(PathRole::Module, &link, SOURCE_READ_CAP);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(named.ok().as_deref(), Some("module Real exposing (..)\n"));
         assert!(
@@ -824,8 +899,8 @@ mod tests {
         let refused = RegularFile::prove(fifo_handle);
         let plain = std::fs::File::open(&token).expect("open token");
         let read = RegularFile::prove(plain)
-            .map_err(|refusal| refusal_error(&token, refusal))
-            .and_then(|file| read_proven(file, &token, SMALL_FILE_CAP));
+            .map_err(|refusal| refusal_error(PathRole::Module, &token, refusal))
+            .and_then(|file| read_proven(PathRole::Module, file, &token, SMALL_FILE_CAP));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(
             matches!(
@@ -852,7 +927,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             return;
         }
-        let named = read_user_named(&link, SOURCE_CAP);
+        let named = read_user_named(PathRole::Module, &link, SOURCE_CAP);
         let walked = read_walked_source(&link);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(
@@ -898,7 +973,7 @@ mod tests {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000))
             .expect("drop the read bit");
         let privileged = std::fs::File::open(&file).is_ok();
-        let result = read_leaf_capped(&file, SOURCE_READ_CAP);
+        let result = read_leaf_capped(PathRole::Module, &file, SOURCE_READ_CAP);
         let _ = std::fs::remove_dir_all(&dir);
         if privileged {
             return;

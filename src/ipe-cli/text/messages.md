@@ -959,7 +959,11 @@ ipe add: the FFI inspector's report is not valid UTF-8
 
 ## cli-source-access-denied
 
-{path}: permission denied — grant read access to the file (and read and search access to its directory) to compile it
+{path}: permission denied — grant read access to the file and search access to its directory
+
+## cli-file-not-regular
+
+{path}: not a regular file — ipe reads only regular files, never a FIFO, device, socket or directory; replace it with a regular file
 
 ## cli-source-symlink
 
@@ -1065,9 +1069,41 @@ unknown command `{attempted}`
 
 = help: maybe `{sugg}`?
 
-## cli-io-not-found
+## cli-io-not-found-entry
 
 no such file `{path}` — pass a source file, or run inside an Ipê project (a directory with a package.ipe, or a src/Main.ipe)
+
+## cli-io-not-found-module
+
+module file `{path}` disappeared while ipe was reading the project — run the command again
+
+## cli-io-not-found-project
+
+no such file or directory `{path}` in the project — run ipe inside an Ipê project (a directory with a package.ipe), or create one with `ipe init`
+
+## cli-io-not-found-working-dir
+
+the current directory `{path}` no longer exists — change into an existing directory and run the command again
+
+## cli-io-not-found-build-output
+
+`{path}` disappeared while ipe was writing it — another process removed it; run the command again
+
+## cli-io-not-found-cache
+
+ipe's cache entry `{path}` disappeared — run the command again; ipe rebuilds it
+
+## cli-io-not-found-tool
+
+the program `{path}` could not be started: it is not installed or not on PATH — `ipe health` shows what is missing and how to install it
+
+## cli-io-not-found-named-input
+
+no such file `{path}` — check the path you passed
+
+## cli-io-not-found-stream
+
+standard stream `{path}` is not available
 
 ## cli-io-other
 
@@ -3142,11 +3178,11 @@ compare with `ipe doc {term}`; to take the guide, run `{hint}` here on a termina
 
 ## release-embedded
 
-released → {path} (single self-jailing binary; run `--capabilities` to audit)
+run the binary with `--capabilities` to audit it
 
 ## release-bundled
 
-released (bundle) → {path} (run `./ipe-wrapper -- <args>`; WARNING: ipe-app can be run directly, bypassing the sandbox — prefer embed mode for production)
+run `./ipe-wrapper -- <args>`; WARNING: ipe-app can be run directly, bypassing the sandbox — prefer embed mode for production)
 
 ## android-build-steps
 

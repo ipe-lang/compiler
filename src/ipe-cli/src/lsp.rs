@@ -849,10 +849,12 @@ mod tests {
     #[test]
     fn each_failure_class_maps_to_its_named_load_error() {
         let io = CliError::Io {
+            role: crate::PathRole::Entry,
             path: PathBuf::from("/p/Main.ipe"),
             source: std::io::Error::other("gone"),
         };
         let refused = CliError::SourceRefused {
+            role: crate::PathRole::Module,
             path: PathBuf::from("/p/Pipe.ipe"),
             reason: SourceRefusal::NotRegularFile,
         };
@@ -1100,6 +1102,7 @@ mod tests {
     fn every_source_refusal_degrades() {
         for reason in [SourceRefusal::NotRegularFile, SourceRefusal::AccessDenied] {
             let err = CliError::SourceRefused {
+                role: crate::PathRole::Module,
                 path: PathBuf::from("/p/Pipe.ipe"),
                 reason,
             };

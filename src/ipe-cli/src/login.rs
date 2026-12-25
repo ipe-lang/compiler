@@ -206,8 +206,13 @@ fn read_stored_token(path: &std::path::Path) -> Result<String, TokenReadRefusal>
         | SecretFileError::NotRegularFile(_) => TokenReadRefusal::Unreadable,
     })?;
     let proven = ipe_fs_open::RegularFile::prove(file).map_err(|_| TokenReadRefusal::Unreadable)?;
-    crate::io_bounded::read_proven(proven, path, crate::io_bounded::SMALL_FILE_CAP)
-        .map_err(|_| TokenReadRefusal::Unreadable)
+    crate::io_bounded::read_proven(
+        crate::PathRole::Cache,
+        proven,
+        path,
+        crate::io_bounded::SMALL_FILE_CAP,
+    )
+    .map_err(|_| TokenReadRefusal::Unreadable)
 }
 
 /// Run the full device flow: request a code, prompt the user, poll for the token,
@@ -437,7 +442,11 @@ fn post_form(url: &str, fields: &[(&str, &str)]) -> Result<serde_json::Value, Cl
         .map_err(|e| match e {
             RunError::Spawn(e) => login_error(&crate::text::msg::login_curl_unavailable(&e)),
             RunError::Wait(e) => login_error(&crate::text::msg::login_curl_wait_failed(&e)),
-            RunError::Measure(path, source) => CliError::Io { path, source },
+            RunError::Measure(path, source) => CliError::Io {
+                role: crate::PathRole::BuildOutput,
+                path,
+                source,
+            },
             RunError::Exceeded(refusal) => CliError::RemoteIngestExceeded(refusal),
             RunError::PipeDrainTimeout(stream) => CliError::ChildPipeHeld(stream),
             RunError::PipeRead(stream, kind) => CliError::ChildPipeUnread(stream, kind),

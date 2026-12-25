@@ -361,12 +361,15 @@ fn load_config(dir: &Path) -> Result<LintConfig, CliError> {
     let path = dir.join(LINT_IPE);
     ipe_lint::load_lint_config(dir).map_err(|e| match e {
         LintConfigLoadError::Read(WorkspaceReadError::Unreadable(source)) => {
-            access_error(&path, source)
+            access_error(crate::PathRole::Project, &path, source)
         }
-        LintConfigLoadError::Read(WorkspaceReadError::NotAFile) => {
-            source_refused(&path, SourceRefusal::NotRegularFile)
-        }
+        LintConfigLoadError::Read(WorkspaceReadError::NotAFile) => source_refused(
+            crate::PathRole::Project,
+            &path,
+            SourceRefusal::NotRegularFile,
+        ),
         LintConfigLoadError::Read(WorkspaceReadError::NotUtf8) => CliError::Io {
+            role: crate::PathRole::Project,
             path: path.clone(),
             source: std::io::Error::new(std::io::ErrorKind::InvalidData, "not valid UTF-8"),
         },
@@ -910,7 +913,9 @@ mod tests {
         std::fs::create_dir_all(&src).expect("make src");
         let src = std::fs::canonicalize(&src).expect("canonicalize src");
         std::fs::write(src.join("Main.ipe"), text).expect("write Main.ipe");
-        let held = HeldDir::open(&src).expect("open src").expect("src exists");
+        let held = HeldDir::open(&src, crate::PathRole::Project)
+            .expect("open src")
+            .expect("src exists");
         (src, held)
     }
 

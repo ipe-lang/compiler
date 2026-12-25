@@ -147,7 +147,7 @@ impl std::error::Error for DiffError {}
 impl From<crate::CliError> for DiffError {
     fn from(err: crate::CliError) -> Self {
         match err {
-            crate::CliError::Io { path, source } => Self::Io { path, source },
+            crate::CliError::Io { path, source, .. } => Self::Io { path, source },
             other => Self::Source(Box::new(other)),
         }
     }
@@ -226,7 +226,11 @@ pub fn read_tree(root: &Path) -> Result<WalkedTree, DiffError> {
         let src = if walked_dir {
             crate::io_bounded::read_walked_source(m.path())?
         } else {
-            crate::io_bounded::read_user_named(m.path(), crate::io_bounded::SOURCE_CAP)?
+            crate::io_bounded::read_user_named(
+                crate::PathRole::Entry,
+                m.path(),
+                crate::io_bounded::SOURCE_CAP,
+            )?
         };
         let (path, module_path) = m.into_paths();
         sources.insert(module_path, (path, src));

@@ -354,13 +354,17 @@ impl SharedTargetSetup {
     /// failure.
     fn create_target(&self) -> Result<PathBuf, CliError> {
         std::fs::create_dir_all(&self.home).map_err(|e| CliError::Io {
+            role: crate::PathRole::BuildOutput,
             path: self.home.clone(),
             source: e,
         })?;
-        let home = HeldDir::open_following(&self.home)?.ok_or_else(|| CliError::Io {
-            path: self.home.clone(),
-            source: std::io::ErrorKind::NotFound.into(),
-        })?;
+        let home = HeldDir::open_following(&self.home, crate::PathRole::BuildOutput)?.ok_or_else(
+            || CliError::Io {
+                role: crate::PathRole::BuildOutput,
+                path: self.home.clone(),
+                source: std::io::ErrorKind::NotFound.into(),
+            },
+        )?;
         let (target, _) = home.create_child(OsStr::new(SHARED_TARGET_DIR))?;
         Ok(target.path().to_path_buf())
     }
@@ -528,7 +532,7 @@ fn detect() -> Report {
 fn check_agents_guide() -> Option<Check> {
     let cwd = std::env::current_dir().ok()?;
     crate::project::locate_project(&cwd).ok()?;
-    let dir = crate::output_dir::held::HeldDir::open(&cwd)
+    let dir = crate::output_dir::held::HeldDir::open(&cwd, crate::PathRole::Project)
         .ok()
         .flatten()?;
     Some(guide_check(&crate::agents_guide::read_guide(&dir)))
@@ -845,9 +849,11 @@ fn linker_already_configured() -> bool {
     let Ok(path) = cargo_config_path() else {
         return false;
     };
-    let Ok(text) =
-        crate::io_bounded::read_leaf_capped(&path, crate::io_bounded::SMALL_FILE_READ_CAP)
-    else {
+    let Ok(text) = crate::io_bounded::read_leaf_capped(
+        crate::PathRole::Cache,
+        &path,
+        crate::io_bounded::SMALL_FILE_READ_CAP,
+    ) else {
         return false;
     };
     let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
@@ -1011,8 +1017,12 @@ fn probe_cache_path() -> Option<PathBuf> {
 /// (toolchain upgrade → re-probe).
 fn read_probe_cache(name: &str, toolchain_key: Option<&str>) -> Option<LinkerProbeResult> {
     let path = probe_cache_path()?;
-    let text =
-        crate::io_bounded::read_leaf_capped(&path, crate::io_bounded::SMALL_FILE_READ_CAP).ok()?;
+    let text = crate::io_bounded::read_leaf_capped(
+        crate::PathRole::Cache,
+        &path,
+        crate::io_bounded::SMALL_FILE_READ_CAP,
+    )
+    .ok()?;
     let doc: toml::Table = text.parse().ok()?;
     let entry = doc.get(name)?.as_table()?;
     // If the cached entry carries a toolchain key that differs from the running
@@ -1050,7 +1060,7 @@ fn write_probe_cache_in(
     result: &LinkerProbeResult,
 ) {
     let _ = std::fs::create_dir_all(home);
-    let Ok(Some(dir)) = HeldDir::open_following(home) else {
+    let Ok(Some(dir)) = HeldDir::open_following(home, crate::PathRole::Cache) else {
         return;
     };
     let Ok(cache) = dir.entry(OsStr::new(PROBE_CACHE_FILE)) else {
@@ -1461,6 +1471,7 @@ fn ipe_home_config_value(key: &[&str]) -> HomeConfigValue {
 /// Read a dotted string value from `config.toml` in `home`, never following a link there.
 fn home_config_value(home: &Path, key: &[&str]) -> HomeConfigValue {
     let text = match crate::io_bounded::read_named_in(
+        crate::PathRole::Cache,
         home,
         &["config.toml"],
         crate::io_bounded::SMALL_FILE_CAP,
@@ -1983,12 +1994,16 @@ fn edit_config(
         return Err(OutputRefusal::UnnameableEntry(path.to_path_buf()).into());
     };
     std::fs::create_dir_all(parent).map_err(|e| CliError::Io {
+        role: crate::PathRole::BuildOutput,
         path: parent.to_path_buf(),
         source: e,
     })?;
-    let dir = HeldDir::open_following(parent)?.ok_or_else(|| CliError::Io {
-        path: parent.to_path_buf(),
-        source: std::io::ErrorKind::NotFound.into(),
+    let dir = HeldDir::open_following(parent, crate::PathRole::BuildOutput)?.ok_or_else(|| {
+        CliError::Io {
+            role: crate::PathRole::BuildOutput,
+            path: parent.to_path_buf(),
+            source: std::io::ErrorKind::NotFound.into(),
+        }
     })?;
     let entry = dir.entry(name)?;
     let judged = match dir.read_file_capped_identified(&entry, SMALL_FILE_CAP) {
@@ -3047,7 +3062,7 @@ mod tests {
                 .and_then(|file| ipe_fs_open::FileId::of_file(&file).ok())
         };
         let before = id();
-        let held = crate::output_dir::held::HeldDir::open(dir.path())
+        let held = crate::output_dir::held::HeldDir::open(dir.path(), crate::PathRole::Project)
             .expect("open project")
             .expect("project exists");
         let report = Report {
@@ -3070,7 +3085,7 @@ mod tests {
         let planted = "<!-- ipe-guide:1 ipe 1.0.0-\x1b]52;c;UExBTlRFRA==\x07 sha256 00 -->\n\x1b]52;c;UExBTlRFRA==\x07 body\n";
         std::fs::write(dir.path().join(crate::agents_guide::FILE_NAME), planted)
             .expect("plant the guide");
-        let held = crate::output_dir::held::HeldDir::open(dir.path())
+        let held = crate::output_dir::held::HeldDir::open(dir.path(), crate::PathRole::Project)
             .expect("open project")
             .expect("project exists");
         let report = Report {

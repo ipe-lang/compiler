@@ -219,7 +219,9 @@ fn relocatable_crate_dirs(root: &Path) -> Result<Vec<PathBuf>, CliError> {
 /// [`CliError::Io`] when it cannot be held or listed.
 fn release_members_of(base: &Path) -> Result<Vec<PathBuf>, CliError> {
     let release = base.join(crate::output_dir::OutputArea::Release.dir_name());
-    let Some(held) = crate::output_dir::held::HeldDir::open(&release)? else {
+    let Some(held) =
+        crate::output_dir::held::HeldDir::open(&release, crate::PathRole::BuildOutput)?
+    else {
         return Ok(Vec::new());
     };
     let cap = ipe_fs_open::EntryCap::from_nonzero(
@@ -253,6 +255,7 @@ fn relocated_targets_within(
     pins: &[PathBuf],
 ) -> Result<Vec<PathBuf>, CliError> {
     let root = std::fs::canonicalize(root).map_err(|source| CliError::Io {
+        role: crate::PathRole::Project,
         path: root.to_path_buf(),
         source,
     })?;
@@ -305,7 +308,7 @@ fn remove_cache_target(target: &Path) -> Result<bool, CliError> {
     let (Some(parent), Some(key)) = (target.parent(), target.file_name()) else {
         return Ok(false);
     };
-    let Some(cache_root) = HeldDir::open(parent)? else {
+    let Some(cache_root) = HeldDir::open(parent, crate::PathRole::BuildOutput)? else {
         return Ok(false);
     };
     match cache_root.kind_of(&cache_root.entry(key)?)? {
@@ -342,6 +345,7 @@ fn project_root() -> Result<PathBuf, CliError> {
         return Err(CliError::ProjectRefused(text::msg::clean_no_manifest()));
     }
     std::fs::canonicalize(&cwd).map_err(|e| CliError::Io {
+        role: crate::PathRole::WorkingDir,
         path: cwd,
         source: e,
     })
@@ -368,7 +372,7 @@ fn remove_generated_dir(root: &Path, generated: &Generated) -> Result<Vec<String
     use crate::output_dir::held::{EntryKind, HeldDir, OwnedNow, level_held};
     let name = generated.name;
     let candidate = root.join(name);
-    let Some(root_dir) = HeldDir::open_following(root)? else {
+    let Some(root_dir) = HeldDir::open_following(root, crate::PathRole::Project)? else {
         return Ok(Vec::new());
     };
     let os_name = std::ffi::OsStr::new(name);

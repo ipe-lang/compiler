@@ -645,6 +645,7 @@ fn guard_rerun_conflict(
 /// [`CliError::FileTooLarge`] past the cap; [`CliError::Io`] for another read failure.
 fn existing_project_shape(target_dir: &Path) -> Result<Option<InitShape>, CliError> {
     let source = match crate::io_bounded::read_named_in(
+        crate::PathRole::Project,
         target_dir,
         &["src", "Main.ipe"],
         crate::io_bounded::SOURCE_CAP,
@@ -1001,10 +1002,12 @@ fn module_name_for(project_name: &str) -> String {
 /// [`CliError::Io`] when it cannot be created or opened.
 fn hold_target(target_dir: &Path) -> Result<HeldDir, CliError> {
     std::fs::create_dir_all(target_dir).map_err(|source| CliError::Io {
+        role: crate::PathRole::BuildOutput,
         path: target_dir.to_path_buf(),
         source,
     })?;
-    HeldDir::open_following(target_dir)?.ok_or_else(|| CliError::Io {
+    HeldDir::open_following(target_dir, crate::PathRole::BuildOutput)?.ok_or_else(|| CliError::Io {
+        role: crate::PathRole::BuildOutput,
         path: target_dir.to_path_buf(),
         source: std::io::ErrorKind::NotFound.into(),
     })
@@ -1275,6 +1278,7 @@ fn target_dir_name(target_dir: &Path) -> Result<String, CliError> {
         target_dir.to_path_buf()
     } else {
         let cwd = std::env::current_dir().map_err(|e| CliError::Io {
+            role: crate::PathRole::WorkingDir,
             path: PathBuf::from("."),
             source: e,
         })?;
@@ -2810,7 +2814,7 @@ mod tests {
 
     /// `dir`, held.
     fn held(dir: &Path) -> HeldDir {
-        HeldDir::open_following(dir)
+        HeldDir::open_following(dir, crate::PathRole::Project)
             .expect("open scratch")
             .expect("scratch exists")
     }

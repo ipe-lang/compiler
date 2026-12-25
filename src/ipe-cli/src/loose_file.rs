@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 
 use ipe_intern::{Interner, Symbol};
 
-use crate::{CliError, Diagnostic, io_bounded, project};
+use crate::{CliError, Diagnostic, PathRole, io_bounded, project};
 
 /// Upper bound on the user modules a loose-file load follows through imports.
 pub const MAX_LOOSE_FILE_MODULES: usize = 256;
@@ -490,8 +490,16 @@ impl<'e> SourceDir<'e> {
         };
         match fs::symlink_metadata(self.spelled.join(first)) {
             Err(error) if is_absent(&error) => Ok(None),
-            Err(error) => Err(io_bounded::access_error(probed, error)),
-            Ok(_) => Err(io_bounded::open_error(probed, errno.into())),
+            Err(error) => Err(io_bounded::access_error(
+                crate::PathRole::Module,
+                probed,
+                error,
+            )),
+            Ok(_) => Err(io_bounded::open_error(
+                crate::PathRole::Module,
+                probed,
+                errno.into(),
+            )),
         }
     }
 }
@@ -510,8 +518,8 @@ fn is_absent(error: &io::Error) -> bool {
 /// As [`SourceDir::read_entry`].
 fn read_entry_by_path(entry: &Path, cap: u64) -> Result<String, CliError> {
     let file = ipe_fs_open::RegularFile::open_user_named(entry)
-        .map_err(|refusal| io_bounded::refusal_error(entry, refusal))?;
-    io_bounded::read_proven_within(file, entry, cap)
+        .map_err(|refusal| io_bounded::refusal_error(crate::PathRole::Entry, entry, refusal))?;
+    io_bounded::read_proven_within(crate::PathRole::Entry, file, entry, cap)
 }
 
 /// What a no-follow lookup finds at one name in a walked directory, decided before anything is opened.
@@ -610,7 +618,13 @@ fn walk<D: WalkDir>(
     let Some((file_segment, dir_segments)) = module.split_last() else {
         return Ok(None);
     };
-    let symlink = || io_bounded::source_refused(probed, io_bounded::SourceRefusal::Symlink);
+    let symlink = || {
+        io_bounded::source_refused(
+            crate::PathRole::Module,
+            probed,
+            io_bounded::SourceRefusal::Symlink,
+        )
+    };
     let mut descended: Option<D> = None;
     let mut key = PathBuf::new();
     for segment in dir_segments {
@@ -648,6 +662,7 @@ fn walk<D: WalkDir>(
         Some(EntryKind::Symlink) => return Err(symlink()),
         Some(EntryKind::Directory | EntryKind::NotRegular) => {
             return Err(io_bounded::source_refused(
+                crate::PathRole::Module,
                 probed,
                 io_bounded::SourceRefusal::NotRegularFile,
             ));
@@ -690,7 +705,11 @@ impl WalkDir for HeldDir {
                 | FileType::Unknown => EntryKind::NotRegular,
             })),
             Err(errno) if errno == Errno::NOENT || errno == Errno::NOTDIR => Ok(None),
-            Err(errno) => Err(io_bounded::access_error(probed, errno.into())),
+            Err(errno) => Err(io_bounded::access_error(
+                crate::PathRole::Module,
+                probed,
+                errno.into(),
+            )),
         }
     }
 
@@ -739,7 +758,7 @@ impl WalkDir for HeldDir {
             OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
         let file = rustix::fs::openat(&self.0, name, flags, rustix::fs::Mode::empty())
             .map_err(|errno| held_open_error(probed, errno))?;
-        io_bounded::regular_file(fs::File::from(file), probed)
+        io_bounded::regular_file(crate::PathRole::Module, fs::File::from(file), probed)
     }
 }
 
@@ -758,18 +777,19 @@ impl HeldDir {
     fn read_named(&self, name: &OsStr, path: &Path, cap: u64) -> Result<String, CliError> {
         use rustix::fs::{AtFlags, FileType, OFlags};
         let stat = rustix::fs::statat(&self.0, name, AtFlags::empty())
-            .map_err(|errno| io_bounded::open_error(path, errno.into()))?;
+            .map_err(|errno| io_bounded::open_error(crate::PathRole::Entry, path, errno.into()))?;
         if !matches!(FileType::from_raw_mode(stat.st_mode), FileType::RegularFile) {
             return Err(io_bounded::source_refused(
+                crate::PathRole::Entry,
                 path,
                 io_bounded::SourceRefusal::NotRegularFile,
             ));
         }
         let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
         let fd = rustix::fs::openat(&self.0, name, flags, rustix::fs::Mode::empty())
-            .map_err(|errno| io_bounded::open_error(path, errno.into()))?;
-        let file = io_bounded::prove_regular(fs::File::from(fd), path)?;
-        io_bounded::read_proven_within(file, path, cap)
+            .map_err(|errno| io_bounded::open_error(crate::PathRole::Entry, path, errno.into()))?;
+        let file = io_bounded::prove_regular(crate::PathRole::Entry, fs::File::from(fd), path)?;
+        io_bounded::read_proven_within(crate::PathRole::Entry, file, path, cap)
     }
 }
 
@@ -793,9 +813,13 @@ fn names_a_nofollow_link(errno: rustix::io::Errno) -> bool {
 #[cfg(unix)]
 fn held_open_error(probed: &Path, errno: rustix::io::Errno) -> CliError {
     if names_a_nofollow_link(errno) {
-        io_bounded::source_refused(probed, io_bounded::SourceRefusal::Symlink)
+        io_bounded::source_refused(
+            crate::PathRole::Module,
+            probed,
+            io_bounded::SourceRefusal::Symlink,
+        )
     } else {
-        io_bounded::open_error(probed, errno.into())
+        io_bounded::open_error(crate::PathRole::Module, probed, errno.into())
     }
 }
 
@@ -822,7 +846,11 @@ impl WalkDir for PathDir {
                 }))
             }
             Err(error) if is_absent(&error) => Ok(None),
-            Err(error) => Err(io_bounded::access_error(probed, error)),
+            Err(error) => Err(io_bounded::access_error(
+                crate::PathRole::Module,
+                probed,
+                error,
+            )),
         }
     }
 
@@ -846,13 +874,19 @@ impl WalkDir for PathDir {
             Ok(_) => Err(DescendFailure::NotDirectory),
             Err(error) if is_absent(&error) => Err(DescendFailure::Absent),
             Err(error) => Err(DescendFailure::Failed(Box::new(io_bounded::access_error(
-                probed, error,
+                crate::PathRole::Module,
+                probed,
+                error,
             )))),
         }
     }
 
     fn open_file(&self, name: &str, _probed: &Path) -> Result<fs::File, CliError> {
-        io_bounded::open_regular(&self.0.join(name), io_bounded::FinalLink::Refuse)
+        io_bounded::open_regular(
+            crate::PathRole::Module,
+            &self.0.join(name),
+            io_bounded::FinalLink::Refuse,
+        )
     }
 }
 
@@ -871,8 +905,10 @@ impl VettedSibling {
     /// [`CliError::Io`] when the read fails; [`CliError::FileTooLarge`] past `cap`.
     fn read(self, cap: u64) -> SiblingRead {
         let Self { file, path } = self;
-        let source = io_bounded::prove_regular(file, &path)
-            .and_then(|file| io_bounded::read_proven_within(file, &path, cap))?;
+        let source =
+            io_bounded::prove_regular(crate::PathRole::Module, file, &path).and_then(|file| {
+                io_bounded::read_proven_within(crate::PathRole::Module, file, &path, cap)
+            })?;
         Ok((path, source))
     }
 }
@@ -943,7 +979,13 @@ impl<'e> Spelling<'e> {
                     ),
                 ));
             }
-            Err(error) => return Err(io_bounded::access_error(probed, error)),
+            Err(error) => {
+                return Err(io_bounded::access_error(
+                    crate::PathRole::Module,
+                    probed,
+                    error,
+                ));
+            }
         };
         self.remaining = self.remaining.saturating_sub(names.len());
         let names: BTreeSet<OsString> = names.into_iter().collect();

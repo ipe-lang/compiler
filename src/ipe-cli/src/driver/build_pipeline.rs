@@ -1,5 +1,4 @@
 #[cfg(not(unix))]
-use super::io_err;
 use super::{CliError, diag_span};
 use crate::env_dir::{HomeDir, HomeRefusal};
 use crate::loose_file::LooseFileError;
@@ -720,7 +719,11 @@ pub fn build_with_options_into(
         Some(runtime_dir),
         RuntimeRemedy::EnvOnly,
     )?;
-    let source = crate::io_bounded::read_user_named(entry, crate::io_bounded::SOURCE_CAP)?;
+    let source = crate::io_bounded::read_user_named(
+        crate::PathRole::Entry,
+        entry,
+        crate::io_bounded::SOURCE_CAP,
+    )?;
 
     // Parse ONCE with a throwaway interner to learn the entry's declared module
     // path. Using the declared name as the entry's `module_path` means the shared
@@ -2069,7 +2072,7 @@ fn admit_widget_file(
     manifest: &mut WidgetManifest,
 ) -> Result<(), WidgetFileRefusal> {
     let contained = contained_path::ContainedRelPath::parse(widget_root, cleaned_path)
-        .map_err(|escape| WidgetFileRefusal::Escapes(widget_path_escape(&escape)))?;
+        .map_err(|escape| widget_containment_refusal(&escape))?;
     let content = crate::io_bounded::read_beneath(
         widget_root,
         contained.resolved(),
@@ -2079,12 +2082,23 @@ fn admit_widget_file(
     manifest.insert(cleaned_path, content)
 }
 
-/// The diagnostic's mirror of a containment escape.
-const fn widget_path_escape(escape: &contained_path::PathEscape) -> WidgetPathEscape {
+/// The diagnostic's mirror of a containment refusal, keeping its cause.
+const fn widget_containment_refusal(escape: &contained_path::PathEscape) -> WidgetFileRefusal {
+    use contained_path::PathEscape;
     match escape {
-        contained_path::PathEscape::ParentTraversal => WidgetPathEscape::ParentTraversal,
-        contained_path::PathEscape::Absolute => WidgetPathEscape::Absolute,
-        contained_path::PathEscape::NotUnderRoot => WidgetPathEscape::OutsideRoot,
+        PathEscape::ParentTraversal => {
+            WidgetFileRefusal::Escapes(WidgetPathEscape::ParentTraversal)
+        }
+        PathEscape::Absolute => WidgetFileRefusal::Escapes(WidgetPathEscape::Absolute),
+        PathEscape::NotUnderRoot => WidgetFileRefusal::Escapes(WidgetPathEscape::OutsideRoot),
+        PathEscape::DanglingLink => WidgetFileRefusal::Unreadable(WidgetUnreadable::Link),
+        PathEscape::RootUnresolvable(kind) | PathEscape::Unresolvable(kind) => {
+            if matches!(kind, std::io::ErrorKind::PermissionDenied) {
+                WidgetFileRefusal::Unreadable(WidgetUnreadable::Denied)
+            } else {
+                WidgetFileRefusal::Unreadable(WidgetUnreadable::Io(*kind))
+            }
+        }
     }
 }
 
@@ -3954,7 +3968,7 @@ fn prune_dir(
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(io_err(dir, e)),
+        Err(e) => return Err(CliError::io(crate::PathRole::BuildOutput, dir, e)),
     };
     for entry in entries {
         // Likewise: a file this same walk is iterating over can disappear
@@ -3964,13 +3978,13 @@ fn prune_dir(
         let entry = match entry {
             Ok(entry) => entry,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(io_err(dir, e)),
+            Err(e) => return Err(CliError::io(crate::PathRole::BuildOutput, dir, e)),
         };
         let path = entry.path();
         let file_type = match entry.file_type() {
             Ok(file_type) => file_type,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(io_err(&path, e)),
+            Err(e) => return Err(CliError::io(crate::PathRole::BuildOutput, &path, e)),
         };
         if file_type.is_dir() {
             prune_dir(&path, keep, crate_dir, depth.saturating_add(1))?;

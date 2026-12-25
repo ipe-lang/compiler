@@ -121,7 +121,10 @@ impl DocsOverlay {
     /// The [`HeldDir::open`] refusal for a `docs` entry that exists but is not a
     /// directory ipe may hold (a link, a file).
     pub fn for_project(project: &Path) -> Result<Self, CliError> {
-        Ok(HeldDir::open(&project.join("docs"))?.map_or(Self::Embedded, Self::Project))
+        Ok(
+            HeldDir::open(&project.join("docs"), crate::PathRole::Project)?
+                .map_or(Self::Embedded, Self::Project),
+        )
     }
 }
 
@@ -1142,7 +1145,9 @@ mod tests {
 
     /// Ingest the directory `dir` as `kind` overlay pages under the full overlay budget.
     fn ingest(dir: &Path, kind: DocKind, maps: &mut Maps) -> Result<(), BundleError> {
-        let held = HeldDir::open(dir).unwrap().unwrap();
+        let held = HeldDir::open(dir, crate::PathRole::Project)
+            .unwrap()
+            .unwrap();
         ingest_held_dir_additive(
             &held,
             kind,
@@ -1501,7 +1506,9 @@ mod tests {
         fs::write(tmp.join("first.md"), "12345").unwrap();
         fs::write(tmp.join("second.md"), "67890").unwrap();
         fs::write(tmp.join("third.md"), "").unwrap();
-        let held = HeldDir::open(&tmp).unwrap().unwrap();
+        let held = HeldDir::open(&tmp, crate::PathRole::Project)
+            .unwrap()
+            .unwrap();
         ingest_held_dir_additive(
             &held,
             DocKind::Topic,

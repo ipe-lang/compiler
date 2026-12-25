@@ -150,6 +150,7 @@ fn test_stage_failure_names_only_a_real_test_failure() {
 #[test]
 fn io_not_found_renders_styled_without_os_error() {
     let err = CliError::Io {
+        role: crate::PathRole::Entry,
         path: PathBuf::from("/no/such.ipe"),
         source: std::io::Error::from(std::io::ErrorKind::NotFound),
     };
@@ -163,9 +164,74 @@ fn io_not_found_renders_styled_without_os_error() {
     assert!(!rendered.contains("io error"), "leaks jargon: {rendered}");
 }
 
+/// The `NotFound` screen of a path in `role`.
+fn io_not_found_screen(role: crate::PathRole) -> String {
+    CliError::io(
+        role,
+        Path::new("/no/such.ipe"),
+        std::io::ErrorKind::NotFound.into(),
+    )
+    .to_string()
+}
+
+/// Every role renders its own remedy, so no role can borrow another's.
+#[test]
+fn io_not_found_hint_is_the_roles_own() {
+    let screens: std::collections::BTreeSet<String> = crate::PathRole::ALL
+        .iter()
+        .map(|&role| io_not_found_screen(role))
+        .collect();
+    assert_eq!(screens.len(), crate::PathRole::ALL.len(), "{screens:?}");
+    for screen in &screens {
+        assert!(!screen.contains("os error"), "leaks errno: {screen}");
+    }
+}
+
+/// Only a missing entry asks the user for a source file.
+#[test]
+fn only_the_entry_role_prints_the_source_file_hint() {
+    for &role in crate::PathRole::ALL {
+        let screen = io_not_found_screen(role);
+        assert_eq!(
+            screen.contains("pass a source file"),
+            role == crate::PathRole::Entry,
+            "{role:?}: {screen}"
+        );
+    }
+}
+
+/// The role picks the human remedy only; the machine kind stays `io`.
+#[test]
+fn io_machine_kind_is_role_independent() {
+    for &role in crate::PathRole::ALL {
+        let err = CliError::io(role, Path::new("/x"), std::io::ErrorKind::NotFound.into());
+        assert_eq!(err.machine_kind(), "io", "{role:?}");
+    }
+}
+
+/// Only a source path that is not a regular file is told to be a `.ipe` file.
+#[test]
+fn only_a_source_role_names_the_ipe_remedy_for_an_irregular_file() {
+    for &role in crate::PathRole::ALL {
+        let screen = CliError::SourceRefused {
+            role,
+            path: PathBuf::from("/p/pipe"),
+            reason: SourceRefusal::NotRegularFile,
+        }
+        .to_string();
+        assert!(screen.contains("not a regular file"), "{screen}");
+        assert_eq!(
+            screen.contains(".ipe"),
+            matches!(role, crate::PathRole::Entry | crate::PathRole::Module),
+            "{role:?}: {screen}"
+        );
+    }
+}
+
 #[test]
 fn io_other_kind_stays_readable_without_errno() {
     let err = CliError::Io {
+        role: crate::PathRole::Entry,
         path: PathBuf::from("/x"),
         source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
     };
@@ -741,6 +807,7 @@ fn ipe_fix_tries_every_entry_past_a_refusal() {
 fn ipe_fix_reports_every_unfixed_entry() {
     let mut out = Vec::new();
     let refused = |name: &str| CliError::Io {
+        role: crate::PathRole::Entry,
         path: PathBuf::from(name),
         source: std::io::ErrorKind::NotFound.into(),
     };
@@ -1858,7 +1925,8 @@ fn build_root_test_entry(
         OutTarget::Scratch(&scratch),
     )?;
     let cargo_toml = built.path().join("Cargo.toml");
-    fs::read_to_string(&cargo_toml).map_err(|e| io_err(&cargo_toml, e))
+    fs::read_to_string(&cargo_toml)
+        .map_err(|e| CliError::io(crate::PathRole::BuildOutput, &cargo_toml, e))
 }
 
 /// The test build: a `tests/Main.ipe` that imports a module living under
@@ -4305,7 +4373,7 @@ fn a_missing_file_argument_inside_a_project_is_refused() {
     assert!(
         matches!(
             &checked,
-            Err(CliError::Io { path, source })
+            Err(CliError::Io { path, source, .. })
                 if *path == missing && source.kind() == std::io::ErrorKind::NotFound
         ),
         "{checked:?}"
@@ -4809,7 +4877,11 @@ fn the_held_read_fails_closed_on_an_unreadable_module() {
     assert!(
         matches!(
             &held,
-            Err(CliError::SourceRefused { path, reason: SourceRefusal::AccessDenied })
+            Err(CliError::SourceRefused {
+                path,
+                reason: SourceRefusal::AccessDenied,
+                ..
+            })
                 if path.ends_with("Locked.ipe")
         ),
         "an unreadable module must refuse the read by name: {:?}",
@@ -5327,6 +5399,110 @@ fn artifact_size_bytes_reports_a_real_files_length() {
         "the probe must report the real 2500-byte length, not a truncated 0",
     );
     assert_eq!(format_artifact_size(2500), "2.4 KiB");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// A release success record names the artifact, its size and its target, and
+/// the human layout is not a machine record.
+#[test]
+fn a_release_record_names_path_size_and_target() {
+    use crate::cli_args::OutputFormat;
+    let artifact = Path::new("/p/out/release/web/app");
+
+    assert_eq!(
+        release_record(OutputFormat::Human, artifact, 2500, "linux"),
+        None
+    );
+    assert_eq!(
+        release_record(OutputFormat::Plain, artifact, 2500, "linux").as_deref(),
+        Some("/p/out/release/web/app\t2500\tlinux\n"),
+    );
+    let json = release_record(OutputFormat::Json, artifact, 2500, "linux")
+        .and_then(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok());
+    assert_eq!(
+        json,
+        Some(serde_json::json!({
+            "schema": "ipe.cli.release-build/1",
+            "status": "ok",
+            "command": "release build",
+            "payload": {
+                "artifact": "/p/out/release/web/app",
+                "size": 2500,
+                "target": "linux",
+            },
+        })),
+    );
+}
+
+/// A newline or tab in the artifact path cannot forge a second plain record or
+/// field.
+#[test]
+fn a_plain_release_record_stays_one_line_of_three_fields() {
+    use crate::cli_args::OutputFormat;
+    let record = release_record(OutputFormat::Plain, Path::new("/a\nb\tc"), 1, "linux");
+    assert_eq!(record.as_deref(), Some("/a b c\t1\tlinux\n"));
+}
+
+/// A packaged dev bundle prints its human summary in the human layout only: a
+/// machine format carries a record naming the bundle, never the screen.
+#[test]
+fn a_packaged_dev_bundle_reports_a_record_in_a_machine_format() {
+    use crate::cli_args::OutputFormat;
+    let packaged = || Packaged {
+        root: PathBuf::from("/p/out/ios/App"),
+        os: "ios",
+        summary: "packaged `app` for ios".to_owned(),
+    };
+
+    assert_eq!(
+        packaged().human_summary(OutputFormat::Human),
+        Some("packaged `app` for ios")
+    );
+    assert_eq!(packaged().human_summary(OutputFormat::Plain), None);
+    assert_eq!(packaged().human_summary(OutputFormat::Json), None);
+
+    let success = BuildSuccess::bundled(".".to_owned(), packaged());
+    assert_eq!(success.machine_record(OutputFormat::Human), None);
+    assert_eq!(
+        success.machine_record(OutputFormat::Plain).as_deref(),
+        Some("/p/out/ios/App\tios\n"),
+    );
+    let json = success
+        .machine_record(OutputFormat::Json)
+        .and_then(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok());
+    let field = |pointer: &str| {
+        json.as_ref()
+            .and_then(|v| v.pointer(pointer)?.as_str().map(str::to_owned))
+    };
+    assert_eq!(field("/schema").as_deref(), Some("ipe.cli.build/1"));
+    assert_eq!(field("/status").as_deref(), Some("ok"));
+    assert_eq!(field("/payload/entry").as_deref(), Some("."));
+    assert_eq!(field("/payload/out").as_deref(), Some("/p/out/ios/App"));
+}
+
+/// A directory artifact is measured by its regular files, a link is neither
+/// followed nor counted, and a tree past the entry ceiling is refused.
+#[test]
+fn a_directory_artifact_is_measured_within_its_ceiling() {
+    let tmp = ipe_test_temp::temp_root().join(format!("artifact_tree_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let tree = tmp.join("www");
+    fs::create_dir_all(tree.join("pkg")).expect("create the tree");
+    fs::write(tree.join("index.html"), [0_u8; 10]).expect("write");
+    fs::write(tree.join("pkg").join("app.wasm"), [0_u8; 32]).expect("write");
+    #[cfg(unix)]
+    {
+        fs::write(tmp.join("outside"), [0_u8; 4096]).expect("write");
+        std::os::unix::fs::symlink(tmp.join("outside"), tree.join("link")).expect("link");
+    }
+
+    assert_eq!(artifact_tree_bytes(&tree, 16).ok(), Some(42));
+    let refused = artifact_tree_bytes(&tree, 1);
+    assert!(
+        matches!(refused, Err(CliError::LocalLimitExceeded(_))),
+        "past the ceiling the walk is refused, got: {refused:?}",
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -6593,7 +6769,7 @@ fn bundle_debug_desktop(
                 }
             }
         };
-        bundle_delivery(BundleHost::Desktop, finish, &held)
+        bundle_delivery(BundleHost::Desktop, finish, &held).map(|_| ())
     });
     let left_release = tmp.join("out").join("release").exists();
     let _ = fs::remove_dir_all(&tmp);

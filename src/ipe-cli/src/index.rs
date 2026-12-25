@@ -1240,6 +1240,7 @@ pub fn read_entry(index_root: &Path, name: &str) -> Result<IndexEntry, CliError>
 fn read_entry_text(index_root: &Path, name: &PackageName) -> Result<String, CliError> {
     let file = entry_file_name(name);
     crate::io_bounded::read_named_in(
+        crate::PathRole::Cache,
         index_root,
         &[PACKAGES_DIR, &file],
         crate::io_bounded::SMALL_FILE_CAP,
@@ -1292,7 +1293,11 @@ pub fn validate_entry_file(path: &Path) -> Result<IndexEntry, CliError> {
     let name = PackageName::parse(name)?;
     // Named on the command line, but the file comes from an untrusted registry
     // checkout: a link there is refused, never followed.
-    let text = crate::io_bounded::read_leaf_capped(path, crate::io_bounded::SMALL_FILE_READ_CAP)?;
+    let text = crate::io_bounded::read_leaf_capped(
+        crate::PathRole::NamedInput,
+        path,
+        crate::io_bounded::SMALL_FILE_READ_CAP,
+    )?;
     parse_entry(&name, &text)
 }
 

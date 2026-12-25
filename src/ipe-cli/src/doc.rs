@@ -7252,7 +7252,7 @@ fn serve(path: &Path, port: Option<u16>) -> Result<(), CliError> {
     let port = port.unwrap_or(0);
     let listener = crate::loopback_http::bind_loopback(port).map_err(|e| {
         let addr = std::net::SocketAddrV4::new(crate::loopback_http::LOOPBACK, port).to_string();
-        crate::io_err(Path::new(&addr), e)
+        crate::CliError::io(crate::PathRole::NamedInput, Path::new(&addr), e)
     })?;
     // A headless caller (CI, a test, a remote shell) opts out of the browser pop
     // with `IPE_DOC_NO_OPEN`; the URL is printed either way, so the preview
@@ -10968,6 +10968,7 @@ serve app
                 CliError::SourceRefused {
                     path,
                     reason: crate::io_bounded::SourceRefusal::AccessDenied,
+                    ..
                 } if path == &src
             ),
             "an unreadable src/ must surface as the typed access-denied refusal naming it, got {err:?}"

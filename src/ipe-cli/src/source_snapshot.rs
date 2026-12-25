@@ -679,6 +679,7 @@ impl Walk {
                     };
                     if kind != FileKind::Regular {
                         return Err(io_bounded::source_refused(
+                            crate::PathRole::Module,
                             &path,
                             SourceRefusal::NotRegularFile,
                         ));

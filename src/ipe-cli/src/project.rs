@@ -1698,9 +1698,11 @@ pub fn discover_modules(src_root: &Path) -> Result<Vec<DiscoveredModule>, CliErr
             });
         }
 
-        let entries = fs::read_dir(&dir).map_err(|e| crate::io_bounded::access_error(&dir, e))?;
+        let entries = fs::read_dir(&dir)
+            .map_err(|e| crate::io_bounded::access_error(crate::PathRole::Project, &dir, e))?;
         for entry in entries {
-            let entry = entry.map_err(|e| crate::io_bounded::access_error(&dir, e))?;
+            let entry = entry
+                .map_err(|e| crate::io_bounded::access_error(crate::PathRole::Project, &dir, e))?;
             examined = examined.saturating_add(1);
             if examined > MAX_DISCOVERY_ENTRIES {
                 return Err(CliError::DiscoveryLimitReached {
@@ -1713,7 +1715,7 @@ pub fn discover_modules(src_root: &Path) -> Result<Vec<DiscoveredModule>, CliErr
             let path = entry.path();
             let file_type = entry
                 .file_type()
-                .map_err(|e| crate::io_bounded::access_error(&path, e))?;
+                .map_err(|e| crate::io_bounded::access_error(crate::PathRole::Project, &path, e))?;
             if file_type.is_dir() {
                 stack.push_back((path, depth + 1));
                 continue;
@@ -1726,6 +1728,7 @@ pub fn discover_modules(src_root: &Path) -> Result<Vec<DiscoveredModule>, CliErr
             };
             if !file_type.is_file() {
                 return Err(crate::io_bounded::source_refused(
+                    crate::PathRole::Module,
                     &path,
                     crate::io_bounded::SourceRefusal::NotRegularFile,
                 ));
@@ -1833,6 +1836,7 @@ impl PackageSnapshot {
         for name in [PACKAGE_IPE, LOCKFILE_NAME] {
             if capture.has_dir(name) {
                 return Err(crate::io_bounded::source_refused(
+                    crate::PathRole::Project,
                     &root.join(name),
                     crate::io_bounded::SourceRefusal::NotRegularFile,
                 ));
@@ -1841,9 +1845,17 @@ impl PackageSnapshot {
 
         let manifest_text = capture
             .take(PACKAGE_IPE)
-            .map(|file| kept_text(file, &manifest_path, MANIFEST_READ_CAP))
+            .map(|file| {
+                kept_text(
+                    crate::PathRole::Project,
+                    file,
+                    &manifest_path,
+                    MANIFEST_READ_CAP,
+                )
+            })
             .transpose()?
             .ok_or_else(|| CliError::Io {
+                role: crate::PathRole::Project,
                 path: manifest_path.clone(),
                 source: std::io::Error::from(std::io::ErrorKind::NotFound),
             })?;
@@ -1851,7 +1863,14 @@ impl PackageSnapshot {
             crate::package_manifest::parse_package_manifest_source(&manifest_text, &manifest_path)?;
         let lock = capture
             .take(LOCKFILE_NAME)
-            .map(|file| kept_text(file, &lock_path, SMALL_FILE_READ_CAP))
+            .map(|file| {
+                kept_text(
+                    crate::PathRole::Project,
+                    file,
+                    &lock_path,
+                    SMALL_FILE_READ_CAP,
+                )
+            })
             .transpose()?
             .map_or_else(
                 || Ok(crate::lockfile::Lockfile::default()),
@@ -1926,7 +1945,12 @@ fn snapshot_keep_cap(rel: &str) -> Option<u64> {
 }
 
 /// The UTF-8 text of a kept file, refused past its read cap.
-fn kept_text(file: crate::cache::KeptFile, path: &Path, cap: u64) -> Result<String, CliError> {
+fn kept_text(
+    role: crate::PathRole,
+    file: crate::cache::KeptFile,
+    path: &Path,
+    cap: u64,
+) -> Result<String, CliError> {
     let too_large = |max| CliError::FileTooLarge {
         path: path.to_path_buf(),
         max,
@@ -1937,9 +1961,12 @@ fn kept_text(file: crate::cache::KeptFile, path: &Path, cap: u64) -> Result<Stri
             if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > cap {
                 return Err(too_large(cap));
             }
-            String::from_utf8(bytes).map_err(|e| CliError::Io {
-                path: path.to_path_buf(),
-                source: std::io::Error::new(std::io::ErrorKind::InvalidData, e),
+            String::from_utf8(bytes).map_err(|e| {
+                CliError::io(
+                    role,
+                    path,
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, e),
+                )
             })
         }
     }
@@ -1948,6 +1975,7 @@ fn kept_text(file: crate::cache::KeptFile, path: &Path, cap: u64) -> Result<Stri
 /// An `InvalidInput` I/O refusal at `path`.
 fn snapshot_invalid(path: &Path, reason: &'static str) -> CliError {
     CliError::Io {
+        role: crate::PathRole::Project,
         path: path.to_path_buf(),
         source: std::io::Error::new(std::io::ErrorKind::InvalidInput, reason),
     }
@@ -2003,10 +2031,8 @@ fn src_root_prefix(
             "the source root is not a directory the package walk met",
         ));
     }
-    let canon_root = fs::canonicalize(root).map_err(|source| CliError::Io {
-        path: root.to_path_buf(),
-        source,
-    })?;
+    let canon_root = fs::canonicalize(root)
+        .map_err(|source| CliError::io(crate::PathRole::Project, root, source))?;
     let walked = prefix
         .iter()
         .fold(canon_root, |path, segment| path.join(segment));
@@ -2058,7 +2084,12 @@ fn snapshot_modules(
             }
             ModulePathShape::Module => {}
         }
-        let text = kept_text(file, &path, crate::io_bounded::SOURCE_READ_CAP)?;
+        let text = kept_text(
+            crate::PathRole::Module,
+            file,
+            &path,
+            crate::io_bounded::SOURCE_READ_CAP,
+        )?;
         let module_path: Vec<String> = segments.iter().copied().map(str::to_owned).collect();
         sources.insert(module_path.clone(), (path.clone(), text));
         modules.push(DiscoveredModule::user(path, module_path));

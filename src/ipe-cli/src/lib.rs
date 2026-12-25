@@ -73,6 +73,7 @@ pub mod owner_trust;
 pub mod pack;
 pub mod package_manifest;
 pub mod package_name;
+mod path_role;
 pub mod pinned_deps;
 pub mod pkg;
 pub mod program_name;
@@ -113,6 +114,7 @@ pub mod wrapper_source;
 /// [`ipe_stdlib`] leaf crate so the WebAssembly frontend can share one copy.
 /// Re-exported here so `crate::stdlib::…` call sites resolve unchanged.
 pub use ipe_stdlib as stdlib;
+pub use path_role::PathRole;
 pub mod watch;
 
 pub(crate) use std::collections::{BTreeMap, BTreeSet};
@@ -359,7 +361,7 @@ pub use project_root::golden::build_golden_dir;
 // (`watch`, `pkg`, …). Kept `pub(crate)` so no originally-private helper widens
 // to public API; the block above re-exports the genuine public surface as `pub`.
 pub(crate) use driver::{
-    DevMarkedCrate, find_manifest_for_ipe_file, io_err, read_progress_chunk, read_yes_no,
+    DevMarkedCrate, find_manifest_for_ipe_file, read_progress_chunk, read_yes_no,
     read_yes_no_default, run_capabilities, run_fix, run_installer, run_package, run_test,
     run_type_check, run_verify, run_version, write_emitted_project,
 };

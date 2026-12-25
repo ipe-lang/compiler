@@ -1358,6 +1358,8 @@ impl From<IngestRefusal> for CliError {
 pub enum LocalSource {
     /// A package source tree on disk being hashed.
     PackageTree,
+    /// A delivered release artifact being measured.
+    ArtifactTree,
     /// A `git` query on a local repository.
     GitQuery,
     /// An offline `cargo update --workspace` narrowing a seeded lock from the local registry cache.
@@ -1392,6 +1394,7 @@ impl std::fmt::Display for LocalSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::PackageTree => "package source tree",
+            Self::ArtifactTree => "release artifact",
             Self::GitQuery => "git query",
             Self::LockResolve => "offline cargo lock resolve",
             Self::LockFetch => "cargo lock resolve",
