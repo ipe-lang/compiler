@@ -14,4 +14,4 @@ ipe test [<path>]
 
 ## Options
 
-- `[--json]` — emit a compact {"result":…} verdict on stdout (non-zero exit on a failing case)
+- `[--json]` — emit one `ipe.cli.test/1` envelope on stdout (payload {"result":…}; non-zero exit on a failing case)

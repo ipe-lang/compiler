@@ -50,6 +50,7 @@ use zeroize::Zeroizing;
 use crate::agents_guide::GuideStatus;
 use crate::cli_args::OutputFormat;
 use crate::io_bounded::SMALL_FILE_CAP;
+use crate::machine_output::{MachineOutput, MachineStatus};
 use crate::output_dir::OutputRefusal;
 use crate::output_dir::held::{self, BackedUp, Created, HeldDir, ReadMiss, Replaced};
 use crate::remote_ingest::{
@@ -435,7 +436,8 @@ pub fn run_health(rest: &[String]) -> Result<(), CliError> {
         }
         OutputFormat::Json => {
             crate::screen::emit_machine(crate::screen::Stream::Stdout, &render_json(&report));
-            return finish(&report);
+            // The record is the verdict; nothing more is written.
+            return finish(&report).map_err(|_| CliError::DiagnosticJsonEmitted);
         }
         OutputFormat::Human => {
             crate::screen::Screen::new(crate::screen::Stream::Stdout)
@@ -1588,8 +1590,9 @@ fn render_plain(report: &Report) -> String {
     out
 }
 
-/// The `--json` report: `{"checks":[{"id","group","status","detail",...}]}`, a
-/// stable object a machine consumes. Never framed, never coloured.
+/// The `--json` report: one `ipe.cli.health/1` envelope with payload
+/// `{"checks":[{"id","group","status","detail",...}],"critical_failure":…}`,
+/// its status `error` on a critical failure. Never framed, never coloured.
 fn render_json(report: &Report) -> String {
     let items: Vec<serde_json::Value> = report
         .checks
@@ -1605,11 +1608,17 @@ fn render_json(report: &Report) -> String {
             })
         })
         .collect();
-    let value = serde_json::json!({
+    let payload = serde_json::json!({
         "checks": items,
         "critical_failure": report.has_critical_failure(),
     });
-    format!("{value}\n")
+    MachineOutput::report(
+        MachineStatus::of(!report.has_critical_failure()),
+        "ipe.cli.health/1",
+        "health",
+        payload.to_string(),
+    )
+    .render_json()
 }
 
 // ---- apply engine ---------------------------------------------------------
@@ -2328,7 +2337,11 @@ mod tests {
     #[test]
     fn json_is_a_stable_object_with_every_check() {
         let out = render_json(&sample_report());
-        let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+        let record: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+        // A critical failure is an `error` verdict, matching the exit code.
+        assert_eq!(record.get("status"), Some(&serde_json::json!("error")));
+        assert_eq!(record.get("command"), Some(&serde_json::json!("health")));
+        let parsed = record.get("payload").expect("an enveloped record");
         let checks = parsed
             .get("checks")
             .and_then(serde_json::Value::as_array)

@@ -16,5 +16,5 @@ ipe fmt [<path>...]
 ## Options
 
 - `[--check]` — report every unformatted file without rewriting any
-- `[--check --json|--plain]` — with --check, emit the unformatted file list as JSON ({"unformatted":[…]}) or one path per line
+- `[--check --json|--plain]` — with --check, emit one `ipe.cli.fmt/1` envelope (payload {"unformatted":[…]}) or one path per line
 - `[--stdin]` — format stdin to stdout (for editors and pipes); excludes every <path>

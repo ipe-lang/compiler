@@ -15,7 +15,9 @@
 //! surviving finding at or above the configured gate severity exits non-zero
 //! for CI.
 //!
-//! `--json` emits findings as `{"schema":"ipe.cli.lint/1","findings":[…]}`.
+//! `--json` emits one `ipe.cli.lint/2` envelope whose payload is
+//! `{"findings":[…],"gate_tripped":…}`; its status is `error` when the gate
+//! trips.
 //! `--plain` prints one line per finding: `<severity>:<file>:<line>:<col>: <message>`.
 //! Both forms are mutually exclusive with each other and fail closed against
 //! `--fix` (a data form must not trigger mutations — the same rule `health` uses).
@@ -33,6 +35,7 @@ use crate::driver::{
     SnapshotRoot, analysis_root, analysis_target, module_missing, snapshot_root, working_dir,
 };
 use crate::io_bounded::SOURCE_CAP;
+use crate::machine_output::{MachineOutput, MachineStatus};
 use crate::output_dir::held::{BACKUP_SLOTS, BackedUp, HeldDir, Level, RelativeLeaf};
 use crate::project_root::{AnalysisTarget, ProjectRoot, SourceDir, WholeProject};
 use crate::screen::{self, Screen, Stream, Tone};
@@ -402,7 +405,7 @@ fn report_findings(
 
     match format {
         Json => {
-            // Emit a stable JSON object with schema tag and a findings array.
+            // Emit one envelope carrying the findings array.
             // Each finding is a JSON object with rule, severity, file, line, col,
             // message, help lines, and whether a fix is available.
             let finding_objs: Vec<String> = shown
@@ -439,7 +442,6 @@ fn report_findings(
                 )
                 .collect();
             let payload = json::object(&[
-                ("schema", json::string("ipe.cli.lint/1")),
                 ("findings", json::array(&finding_objs)),
                 (
                     "gate_tripped",
@@ -450,9 +452,16 @@ fn report_findings(
                     },
                 ),
             ]);
-            screen::emit_machine(Stream::Stdout, &format!("{payload}\n"));
+            let record = MachineOutput::report(
+                MachineStatus::of(!gate_tripped),
+                "ipe.cli.lint/2",
+                "lint",
+                payload,
+            );
+            screen::emit_machine(Stream::Stdout, &record.render_json());
             if gate_tripped {
-                return Err(CliError::LintGateFailed);
+                // The record is the verdict; nothing more is written.
+                return Err(CliError::DiagnosticJsonEmitted);
             }
         }
         Plain => {

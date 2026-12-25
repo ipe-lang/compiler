@@ -12,6 +12,9 @@
 //! unrepresentable. A command cannot hand-roll a subtly different object: it
 //! builds the payload and the envelope carries the invariant fields.
 //!
+//! Every `--json` record is this envelope, a verdict a command reaches as much
+//! as a failure, and `status` is `ok` exactly when the process exits zero.
+//!
 //! # The disclosure boundary
 //!
 //! A machine stream is read by another program, not a person. Two leaks are the
@@ -29,11 +32,9 @@
 //!
 //! # Schema stability
 //!
-//! A schema is a contract with a downstream `jq`. Fields are **added, never
-//! renamed or removed** — the envelope adds `status` and `command` alongside a
-//! command's own `payload`, and a new field is always additive. The version
-//! suffix on [`MachineOutput::schema`] (`ipe.cli.<x>/N`) bumps only on a genuine
-//! incompatible change, which this module's additive discipline avoids.
+//! A schema is a contract with a downstream `jq`. A new field is additive; the
+//! version suffix on [`MachineOutput::schema`] (`ipe.cli.<x>/N`) bumps on any
+//! incompatible change to a record.
 
 use crate::cli_args::{OutputFormat, json};
 use crate::style::TerminalSafe;
@@ -57,6 +58,12 @@ pub enum MachineStatus {
 }
 
 impl MachineStatus {
+    /// The status of a verdict that `passed` or did not.
+    #[must_use]
+    pub const fn of(passed: bool) -> Self {
+        if passed { Self::Ok } else { Self::Error }
+    }
+
     /// The stable lowercase word a consumer matches on.
     #[must_use]
     pub const fn word(self) -> &'static str {
@@ -90,9 +97,21 @@ impl<'a> MachineOutput<'a> {
     /// A success record carrying `command`'s `payload` under `schema`.
     #[must_use]
     pub const fn ok(schema: &'a str, command: &'a str, payload: String) -> Self {
+        Self::report(MachineStatus::Ok, schema, command, payload)
+    }
+
+    /// A record carrying `command`'s own `payload` under `schema`, for a command
+    /// whose result is a verdict that may not pass.
+    #[must_use]
+    pub const fn report(
+        status: MachineStatus,
+        schema: &'a str,
+        command: &'a str,
+        payload: String,
+    ) -> Self {
         Self {
             schema,
-            status: MachineStatus::Ok,
+            status,
             command,
             payload,
         }

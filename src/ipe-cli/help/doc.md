@@ -27,4 +27,4 @@ ipe doc [list | serve | check | <key> | <Module.Name>] [<path>]
 - `[--write-format markdown|json|html|all]` — which renderings to write beside docs.json (default: all); generate only
 - `[--port <n>]` — pin the serve port (default: an auto-selected free one); serve only
 - `[--plain]` — bare output, one entry per line; list, <module> and <key> only; a miss writes one `term<TAB>kind<TAB>summary` line per closest entry to stderr as the error output, never a prompt
-- `[--json]` — machine-readable JSON output; list, <module> and <key> only; a miss is the error object, written to stderr, its `results` the closest entries' terms in order (empty when nothing matched) and `truncated` set when more matched; a member is one object `{kind, key, module, name, signature, contract, examples, see_also}`
+- `[--json]` — one JSON envelope per result, its data under `payload`; list, <module> and <key> only; a miss is the error envelope, written to stderr, its `results` the closest entries' terms in order (empty when nothing matched) and `truncated` set when more matched; a member payload is `{kind, key, module, name, signature, contract, examples, see_also}`

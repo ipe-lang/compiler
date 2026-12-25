@@ -18,6 +18,7 @@ use crate::cargo_step::{
 };
 use crate::delivery::HostIntent;
 use crate::delivery_set::{ReleaseRoute, release_route};
+use crate::machine_output::MachineOutput;
 use crate::output_dir::{EmitTarget, OutputArea, OutputRoot, OwnedDir, ProjectPaths};
 use crate::project_root::{
     AnalysisTarget, EntrySet, FileArg, ProjectRoot, ResolvedEntry, RootArg, SourceDir, WholeProject,
@@ -40,9 +41,9 @@ pub struct HelpRequest;
 /// to stdout. Handles the top-level screen (no args, or a leading `--help` /
 /// `-h` / `help`) and every per-command page (`<cmd> --help` or `help <cmd>`).
 ///
-/// When `--json` accompanies the help flag the output is a stable JSON object
-/// (schema `"ipe.cli.help/1"`) rather than the human screen — both for the
-/// top-level grammar and for `<cmd> --help --json`. Human output remains the
+/// When `--json` accompanies the help flag the output is one envelope rather
+/// than the human screen: `ipe.cli.help/2` for the top-level grammar,
+/// `ipe.cli.help-command/1` for `<cmd> --help --json`. Human output remains the
 /// default; `--json` is explicit opt-in.
 ///
 /// Returns `Some(HelpRequest)` when help was printed (the caller returns `Ok`),
@@ -233,6 +234,59 @@ pub fn run_cli(args: &[String]) -> Result<(), CliError> {
             attempted: TerminalSafe::sanitize(cmd),
         }),
     }
+}
+
+/// Report the failure of the `ipe` invocation `args` on stderr.
+///
+/// An invocation that asked for one machine format gets that format's error
+/// record, whichever stage refused it; every other gets the human error frame.
+pub fn report_failure(args: &[String], err: &CliError) {
+    match requested_machine_format(args) {
+        // The sentinel return says the record is written; the caller already
+        // exits non-zero.
+        Some(format) => {
+            let _ = emit_machine_error(format, command_of(args), err);
+        }
+        None => screen::report_error(err),
+    }
+}
+
+/// The one machine format `args` asked of `ipe` itself.
+///
+/// Arguments after `--` belong to the program being run. Asking for both
+/// formats is misuse, answered with the human page that says so.
+fn requested_machine_format(args: &[String]) -> Option<cli_args::OutputFormat> {
+    let own = args.split(|a| a == "--").next().unwrap_or_default();
+    let asks = |flag: &str| own.iter().any(|a| a == flag);
+    match (asks("--json"), asks("--plain")) {
+        (true, false) => Some(cli_args::OutputFormat::Json),
+        (false, true) => Some(cli_args::OutputFormat::Plain),
+        (true, true) | (false, false) => None,
+    }
+}
+
+/// The command a machine record names for the invocation `args`.
+fn command_of(args: &[String]) -> &'static str {
+    let Some((cmd, rest)) = args.split_first() else {
+        return "ipe";
+    };
+    match cmd.as_str() {
+        "--version" | "-V" => return "version",
+        "explain" => return "doc",
+        _ => {}
+    }
+    if let Some(umbrella) = Umbrella::from_name(cmd) {
+        return rest
+            .first()
+            .and_then(|sub| Verb::member(umbrella, sub))
+            .map_or_else(|| umbrella.name(), Verb::name);
+    }
+    GROUP_REQUIRED
+        .iter()
+        .map(|&(name, _)| name)
+        .find(|name| *name == cmd.as_str())
+        .or_else(|| help::handler(cmd).map(|(name, _)| name))
+        .unwrap_or("ipe")
 }
 
 /// The legacy verb names and the grouped forms each refusal names.
@@ -1067,13 +1121,18 @@ fn admit_dev_build(
 // A linear pipeline (parse → discover manifest → acknowledge unsafe → resolve
 // target → emit → cargo build); the steps share enough locals that splitting
 // reads worse than the whole.
-/// The outcome of a successful `ipe dev build`, carrying the facts needed to render
-/// either a human progress line or a JSON success object.
-pub struct BuildSuccess {
-    /// The entry source file that was compiled.
-    entry: String,
-    /// The output directory holding the emitted Rust project.
-    out_dir: PathBuf,
+/// The outcome of a successful `ipe dev build`, carrying what its `--json` record
+/// reports.
+pub enum BuildSuccess {
+    /// A program was compiled.
+    Compiled {
+        /// The entry source file that was compiled.
+        entry: String,
+        /// The output directory holding the emitted Rust project.
+        out_dir: PathBuf,
+    },
+    /// `--emit-ir`: the pretty-printed lowered IR, the whole result.
+    Ir(String),
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1091,18 +1150,33 @@ pub fn run_build(rest: &[String]) -> Result<(), CliError> {
         }),
         Ok(success) => {
             if format == cli_args::OutputFormat::Json {
-                // Machine-readable success: one JSON object to stdout.
-                let json = serde_json::json!({
-                    "status": "ok",
-                    "entry": success.entry,
-                    "out": success.out_dir.to_string_lossy(),
-                });
-                screen::emit_machine(screen::Stream::Stdout, &format!("{json}\n"));
+                screen::emit_machine(screen::Stream::Stdout, &build_record(&success));
+            } else if let BuildSuccess::Ir(tree) = &success {
+                screen::emit_machine(screen::Stream::Stdout, tree);
             }
             // Human progress line already printed inside run_build_body.
             Ok(())
         }
     }
+}
+
+/// The `--json` record of a successful `ipe dev build`.
+fn build_record(success: &BuildSuccess) -> String {
+    use cli_args::json;
+    let (schema, payload) = match success {
+        BuildSuccess::Compiled { entry, out_dir } => (
+            "ipe.cli.build/1",
+            json::object(&[
+                ("entry", json::string(entry)),
+                ("out", json::string(&out_dir.to_string_lossy())),
+            ]),
+        ),
+        BuildSuccess::Ir(tree) => (
+            "ipe.cli.emit-ir/1",
+            json::object(&[("ir", json::string(tree))]),
+        ),
+    };
+    MachineOutput::ok(schema, Verb::DEV_BUILD.name(), payload).render_json()
 }
 
 /// Inner implementation of `run_build`, format-agnostic on the success path.
@@ -1125,12 +1199,7 @@ pub fn run_build_body(rest: &[String]) -> Result<BuildSuccess, CliError> {
             // file argument names one of its modules, never the default entry.
             let (root, file) =
                 analysis_root(&working_dir()?, args.entry.as_deref().map(Path::new))?;
-            let tree = emit_ir_text(&root, file.as_ref())?;
-            screen::emit_machine(screen::Stream::Stdout, &tree);
-            return Ok(BuildSuccess {
-                entry: args.entry.unwrap_or_else(|| ".".to_owned()),
-                out_dir: PathBuf::new(),
-            });
+            return emit_ir_text(&root, file.as_ref()).map(BuildSuccess::Ir);
         }
         cli_args::BuildMode::Emit {
             out,
@@ -1204,7 +1273,7 @@ pub fn run_build_body(rest: &[String]) -> Result<BuildSuccess, CliError> {
             // The bundle writes under the root `--out` names, as every dev build does.
             let output = resolve_output_root(out.as_deref(), manifest)?;
             bundle_delivery(host, BundleFinish::Dev { output }, &held)?;
-            return Ok(BuildSuccess {
+            return Ok(BuildSuccess::Compiled {
                 entry,
                 out_dir: PathBuf::new(),
             });
@@ -1307,7 +1376,7 @@ pub fn run_build_body(rest: &[String]) -> Result<BuildSuccess, CliError> {
             ),
         );
     }
-    Ok(BuildSuccess { entry, out_dir })
+    Ok(BuildSuccess::Compiled { entry, out_dir })
 }
 
 /// How [`compile_and_finalize_native_build`] runs `cargo build`.

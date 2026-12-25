@@ -41,16 +41,57 @@ and `ipe upgrade` render this shape; other commands adopt it incrementally.
 
 ## `--plain` and `--json`
 
-The data-producing commands — `capabilities`, `diff`, `version`, and `doc`
-(`list` and single-module lookups) — accept two mutually-exclusive machine forms:
+The data-producing commands accept two mutually-exclusive machine forms (each
+command's `--help` page lists the ones it takes):
 
 - **`--plain`** — unstyled, **flush-left**, one record per line, so `grep`,
   `cut`, and `awk` slice it cleanly.
-- **`--json`** — a stable, documented object, so `jq` reads it.
+- **`--json`** — one JSON envelope, so `jq` reads it.
 
-Passing both `--plain` and `--json` together is a usage error. The other
-commands (`run`, `build`, `init`, `watch`, `fix`, `fmt`) and `--help` do not take
-these flags — they are not data producers.
+Passing both `--plain` and `--json` together is a usage error.
+
+### The `--json` envelope
+
+Every `--json` record, success or failure, is one line of the same shape:
+
+```json
+{"schema":"ipe.cli.<name>/<version>","status":"ok","command":"<command>","payload":{}}
+```
+
+- `schema` names the payload's shape and its version.
+- `status` is `ok` when the command exits zero and `error` when it does not, so a
+  failing gate (`lint`, `fmt --check`, `test`, `verify`, `package audit`) writes
+  its own record with `status` `error`.
+- `command` is the command that ran.
+- `payload` holds the data.
+
+A command that cannot produce its record writes an `ipe.cli.error/1` envelope to
+stderr, with `payload.kind` and `payload.message`; a compile diagnostic also
+carries `payload.diagnostic`. A `doc` miss adds `payload.results` and
+`payload.truncated`.
+
+| Command | `schema` | `payload` keys |
+|---|---|---|
+| `capabilities` | `ipe.cli.capabilities/1` | `capabilities`, `serves` |
+| `version` | `ipe.cli.version/1` | `version` |
+| `lint` | `ipe.cli.lint/2` | `findings`, `gate_tripped` |
+| `fmt --check` | `ipe.cli.fmt/1` | `unformatted` |
+| `clean` | `ipe.cli.clean/2` | `removed` |
+| `diff` | `ipe.cli.diff/1` | `compatibility`, `required`, `floor`, `changes` |
+| `test` | `ipe.cli.test/1` | `result`, `exitCode` on a failing case |
+| `verify` | `ipe.cli.verify/1` | `result`, `stages` or the failing `stage` |
+| `package audit` | `ipe.cli.package-audit/1` | `package`, `version`, `certified`, then the tier results or the failing `reason` |
+| `health` | `ipe.cli.health/1` | `checks`, `critical_failure` |
+| `upgrade` | `ipe.cli.upgrade/1` | `current`, `latest`, `upgradeAvailable`, `reachedFeed`, `action` |
+| `upgrade --agents` | `ipe.cli.upgrade-agents/1` | `outcome`, `file` |
+| `dev build` | `ipe.cli.build/1` | `entry`, `out` |
+| `dev build --emit-ir` | `ipe.cli.emit-ir/1` | `ir` |
+| `doc list` | `ipe.cli.doc-list/1` | `modules` |
+| `doc <Module>` | `ipe.cli.doc-module/1` | the module's types and values |
+| `doc <key>` | `ipe.cli.doc-entry/1`, `ipe.cli.doc-member/1` | the entry or member |
+| `doc` type search | `ipe.cli.doc-matches/1` | `matches` |
+| `--help` | `ipe.cli.help/2` | the command grammar |
+| `<command> --help` | `ipe.cli.help-command/1` | one command's grammar |
 
 ### `capabilities`
 
@@ -115,7 +156,7 @@ and takes no output flag.
 
 `--plain` prints one flush-left record per line: a `change\t<detail>` row per
 public-API change, then a `bump\t<compatibility>\t<required>\t<floor>` verdict
-row. `--json` prints
+row. `--json` prints an `ipe.cli.diff/1` envelope with payload
 `{"compatibility": …, "required": …, "floor": …, "changes": [<detail>, …]}`.
 
 ## `ipe dev run` passes the program through

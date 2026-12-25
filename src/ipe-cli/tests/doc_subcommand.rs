@@ -691,7 +691,12 @@ fn documented_member_shows_signature_first() -> io::Result<()> {
     assert!(ok, "{stderr}");
     let value: serde_json::Value = serde_json::from_str(stdout.trim())
         .map_err(|e| io::Error::other(format!("{e}: {stdout}")))?;
-    let field = |name: &str| value.get(name).and_then(serde_json::Value::as_str);
+    let field = |name: &str| {
+        value
+            .get("payload")
+            .and_then(|payload| payload.get(name))
+            .and_then(serde_json::Value::as_str)
+    };
     assert_eq!(field("signature"), Some("String -> Maybe Int"), "{stdout}");
     assert_eq!(field("key"), Some("Ipe.String.toInt"), "{stdout}");
     Ok(())
@@ -962,8 +967,13 @@ fn json_member_shape_single() -> io::Result<()> {
         assert!(ok, "`{key}`:\n{stderr}");
         let value: serde_json::Value = serde_json::from_str(stdout.trim())
             .map_err(|e| io::Error::other(format!("{e}: {stdout}")))?;
-        let Some(object) = value.as_object() else {
-            return Err(io::Error::other(format!("not an object: {stdout}")));
+        assert_eq!(
+            value.get("schema").and_then(serde_json::Value::as_str),
+            Some("ipe.cli.doc-member/1"),
+            "`{key}`:\n{stdout}"
+        );
+        let Some(object) = value.get("payload").and_then(serde_json::Value::as_object) else {
+            return Err(io::Error::other(format!("no payload object: {stdout}")));
         };
         let mut fields: Vec<&str> = object.keys().map(String::as_str).collect();
         fields.sort_unstable();

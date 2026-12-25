@@ -11,15 +11,16 @@
 //! destination is a terminal and `NO_COLOR` is unset. Piped or redirected
 //! output — and any run under `NO_COLOR` — is clean, aligned plain text.
 //!
-//! `--help --json` emits the entire command grammar as a stable JSON object (schema
-//! `"ipe.cli.help/1"`), so tooling can discover every command, flag, and section
-//! without scraping the human-text screen.
+//! `--help --json` emits the entire command grammar as one `ipe.cli.help/2`
+//! envelope, so tooling can discover every command, flag, and section without
+//! scraping the human-text screen.
 
 use std::fmt::Write as _;
 use std::io::IsTerminal;
 
 use crate::CliError;
 use crate::help_page::{self, CommandText, SectionText};
+use crate::machine_output::MachineOutput;
 use crate::style::{Palette, gutter};
 use crate::verb::{Umbrella, Verb};
 
@@ -792,29 +793,6 @@ fn render_top_level(p: &Palette) -> String {
     gutter(&out)
 }
 
-/// Emit the full command grammar as a compact JSON object (schema `"ipe.cli.help/1"`).
-///
-/// The payload is a pure read-only view over [`COMMANDS`] and the `.md` pages —
-/// the same data the human screen and the dispatch table read — so the JSON
-/// grammar cannot drift from what the CLI accepts. The schema tag (`"schema"`)
-/// lets a consumer fail closed on a breaking change: additive new fields are
-/// minor (no bump); a removed or retyped field bumps the major version number.
-///
-/// Shape:
-/// ```text
-/// { "schema": "ipe.cli.help/1",
-///   "version": "<cargo-pkg-version>",
-///   "sections": [ { "title": "<name>", "commands": ["<name>",…] }, … ],
-///   "groups": [ { "name": "<name>", "summary": "<text>", "members": ["<verb>",…] }, … ],
-///   "commands": [ { "name": "<name>", "summary": "<text>",
-///                   "args": "<synopsis>",
-///                   "arguments": [ { "name": "<placeholder>", "desc": "<text>" }, … ],
-///                   "subcommands": [ { "name": "<word>", "desc": "<text>" }, … ],
-///                   "notes": ["<text>", …],
-///                   "hidden": <bool>,
-///                   "options": [ { "flag": "<synopsis>", "desc": "<text>" }, … ]
-///                 }, … ] }
-/// ```
 /// A compact JSON array of `{"name":…,"desc":…}` objects, from an Arguments
 /// or Subcommands list.
 fn json_arg_array(items: &[help_page::ArgText]) -> String {
@@ -831,6 +809,28 @@ fn json_arg_array(items: &[help_page::ArgText]) -> String {
     json::array(&objs)
 }
 
+/// Emit the full command grammar as one compact `ipe.cli.help/2` envelope.
+///
+/// The payload is a pure read-only view over [`COMMANDS`] and the `.md` pages —
+/// the same data the human screen and the dispatch table read — so the JSON
+/// grammar cannot drift from what the CLI accepts. The envelope's schema tag
+/// lets a consumer fail closed on a breaking change: additive new fields are
+/// minor (no bump); a removed or retyped field bumps the major version number.
+///
+/// Payload shape:
+/// ```text
+/// { "version": "<cargo-pkg-version>",
+///   "sections": [ { "title": "<name>", "commands": ["<name>",…] }, … ],
+///   "groups": [ { "name": "<name>", "summary": "<text>", "members": ["<verb>",…] }, … ],
+///   "commands": [ { "name": "<name>", "summary": "<text>",
+///                   "args": "<synopsis>",
+///                   "arguments": [ { "name": "<placeholder>", "desc": "<text>" }, … ],
+///                   "subcommands": [ { "name": "<word>", "desc": "<text>" }, … ],
+///                   "notes": ["<text>", …],
+///                   "hidden": <bool>,
+///                   "options": [ { "flag": "<synopsis>", "desc": "<text>" }, … ]
+///                 }, … ] }
+/// ```
 #[must_use]
 pub fn help_json() -> String {
     use crate::cli_args::json;
@@ -900,17 +900,16 @@ pub fn help_json() -> String {
         })
         .collect();
 
-    let obj = json::object(&[
-        ("schema", json::string("ipe.cli.help/1")),
+    let payload = json::object(&[
         ("version", json::string(version)),
         ("sections", json::array(&sections_arr)),
         ("groups", json::array(&groups_arr)),
         ("commands", json::array(&commands_arr)),
     ]);
-    format!("{obj}\n")
+    MachineOutput::ok("ipe.cli.help/2", "help", payload).render_json()
 }
 
-/// Emit one command's grammar as a compact JSON object (schema `"ipe.cli.help/1"`).
+/// Emit one command's grammar as one compact `ipe.cli.help-command/1` envelope.
 ///
 /// Returns `None` when `name` is not a known command (the same condition
 /// [`command`] returns `None` for).
@@ -929,8 +928,7 @@ pub fn command_json(name: &str) -> Option<String> {
             ])
         })
         .collect();
-    let obj = json::object(&[
-        ("schema", json::string("ipe.cli.help/1")),
+    let payload = json::object(&[
         ("name", json::string(c.name())),
         ("summary", json::string(text.summary)),
         ("args", json::string(text.args)),
@@ -947,7 +945,7 @@ pub fn command_json(name: &str) -> Option<String> {
         ),
         ("options", json::array(&opts)),
     ]);
-    Some(format!("{obj}\n"))
+    Some(MachineOutput::ok("ipe.cli.help-command/1", "help", payload).render_json())
 }
 
 /// Render one command's `--help` page: summary, synopsis, the positional
@@ -1453,8 +1451,10 @@ mod tests {
         let json = help_json();
         // Schema tag and version must be present.
         assert!(
-            json.contains("\"ipe.cli.help/1\""),
-            "schema tag missing from help_json"
+            json.starts_with(
+                "{\"schema\":\"ipe.cli.help/2\",\"status\":\"ok\",\"command\":\"help\",\"payload\":{"
+            ),
+            "envelope missing from help_json: {json}"
         );
         // Every command name must appear.
         for cmd in entries() {
@@ -1488,7 +1488,7 @@ mod tests {
         assert!(
             version
                 .as_deref()
-                .is_some_and(|j| j.contains("\"ipe.cli.help/1\"")
+                .is_some_and(|j| j.contains("\"ipe.cli.help-command/1\"")
                     && j.contains("\"version\"")
                     && j.ends_with('\n')),
             "version must be a known command with a schema-tagged page"

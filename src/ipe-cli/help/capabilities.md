@@ -15,4 +15,4 @@ ipe capabilities [<path>]
 ## Options
 
 - `[--plain]` — print the bare capability names, one per line, flush-left
-- `[--json]` — print the capability set as a stable JSON envelope for jq
+- `[--json]` — print the capability set as one JSON envelope for jq
