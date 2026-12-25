@@ -7,7 +7,10 @@
 //! but it is only text until it is compared: [`shown`] admits it when its
 //! alias-expanded form is α-equivalent to the checked type, and otherwise
 //! reports [`SignatureDrift`], so no rendering prints a type the checker did
-//! not prove. A caller with a drift shows the checked type.
+//! not prove. A caller with a drift shows the checked type. An admitted
+//! annotation keeps its written shape and variable names; each nominal head
+//! carries the module the checker resolved it to, so it links and qualifies
+//! exactly as the checked type does.
 //!
 //! Every recursion walks a type the parser's nesting cap already bounds; alias
 //! expansion is bounded by [`MAX_ALIAS_EXPANSIONS`] per comparison, so a
@@ -22,23 +25,28 @@ use ipe_syntax::TypeAnnotation;
 /// The most alias uses one comparison expands before it reports a drift.
 pub const MAX_ALIAS_EXPANSIONS: u32 = 256;
 
-/// The signature text a member's entry shows.
+/// The signature a member's entry shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShownSignature {
-    text: String,
+    ty: TyDoc,
 }
 
 impl ShownSignature {
     /// The checked type's own rendering, with no annotation to admit.
     pub fn checked(checked: &TyDoc) -> Self {
         Self {
-            text: crate::doc::plain_signature(checked),
+            ty: checked.clone(),
         }
     }
 
+    /// The signature as a type document.
+    pub const fn ty(&self) -> &TyDoc {
+        &self.ty
+    }
+
     /// The flat signature text.
-    pub fn text(&self) -> &str {
-        &self.text
+    pub fn text(&self) -> String {
+        crate::doc::plain_signature(&self.ty)
     }
 }
 
@@ -86,11 +94,12 @@ pub fn shown(
         aliases,
         written_to_checked: BTreeMap::new(),
         checked_to_written: BTreeMap::new(),
+        heads: BTreeMap::new(),
         expansions: 0,
     };
     if check.agree(written, checked) {
         Ok(ShownSignature {
-            text: crate::doc::plain_signature(written),
+            ty: with_checked_heads(written, &check.heads),
         })
     } else {
         Err(SignatureDrift)
@@ -102,8 +111,12 @@ struct Agreement<'a> {
     aliases: &'a AliasTable,
     written_to_checked: BTreeMap<Box<str>, Box<str>>,
     checked_to_written: BTreeMap<Box<str>, Box<str>>,
+    heads: Heads,
     expansions: u32,
 }
+
+/// Each written head `(qualifier, name)` with the module the checked type gives it.
+type Heads = BTreeMap<(Box<str>, Box<str>), Box<str>>;
 
 impl Agreement<'_> {
     /// Whether `written`, aliases expanded, is `checked` under the bijection
@@ -132,12 +145,16 @@ impl Agreement<'_> {
             (TyDoc::Fun(wa, wb), TyDoc::Fun(ca, cb)) => self.agree(wa, ca) && self.agree(wb, cb),
             (
                 TyDoc::Con {
-                    name: wn, args: wa, ..
+                    module: wm,
+                    name: wn,
+                    args: wa,
                 },
                 TyDoc::Con {
-                    name: cn, args: ca, ..
+                    module: cm,
+                    name: cn,
+                    args: ca,
                 },
-            ) => wn == cn && self.agree_all(wa, ca),
+            ) => wn == cn && self.resolve_head(wm, wn, cm) && self.agree_all(wa, ca),
             (TyDoc::Tuple(we), TyDoc::Tuple(ce)) => self.agree_all(we, ce),
             (TyDoc::Record(wf), TyDoc::Record(cf)) => {
                 wf.len() == cf.len()
@@ -158,6 +175,16 @@ impl Agreement<'_> {
                 .all(|(w, c)| self.agree(w, c))
     }
 
+    /// Record that the written head `(qualifier, name)` is `module`'s; one
+    /// spelling naming two modules is refused.
+    fn resolve_head(&mut self, qualifier: &str, name: &str, module: &str) -> bool {
+        self.heads
+            .entry((qualifier.into(), name.into()))
+            .or_insert_with(|| module.into())
+            .as_ref()
+            == module
+    }
+
     /// Pair written variable `w` with checked variable `c`, one to one.
     fn bind(&mut self, w: &str, c: &str) -> bool {
         match (
@@ -172,6 +199,34 @@ impl Agreement<'_> {
             (Some(held_c), Some(held_w)) => held_c.as_ref() == c && held_w.as_ref() == w,
             _ => false,
         }
+    }
+}
+
+/// `written` with each head the comparison paired carrying its checked module.
+///
+/// An alias head is expanded before comparison, so it keeps its written
+/// qualifier.
+fn with_checked_heads(written: &TyDoc, heads: &Heads) -> TyDoc {
+    let each = |ty: &TyDoc| with_checked_heads(ty, heads);
+    match written {
+        TyDoc::Var(v) => TyDoc::Var(v.clone()),
+        TyDoc::Unit => TyDoc::Unit,
+        TyDoc::Fun(a, b) => TyDoc::Fun(Box::new(each(a)), Box::new(each(b))),
+        TyDoc::Con { module, name, args } => TyDoc::Con {
+            module: heads
+                .get(&(module.clone(), name.clone()))
+                .unwrap_or(module)
+                .clone(),
+            name: name.clone(),
+            args: args.iter().map(each).collect(),
+        },
+        TyDoc::Tuple(elems) => TyDoc::Tuple(elems.iter().map(each).collect()),
+        TyDoc::Record(fields) => TyDoc::Record(
+            fields
+                .iter()
+                .map(|(name, ty)| (name.clone(), each(ty)))
+                .collect(),
+        ),
     }
 }
 
@@ -373,6 +428,21 @@ mod tests {
         assert_eq!(
             shown(&con("Int", vec![]), Some(&con("Loop", vec![])), &aliases),
             Err(SignatureDrift)
+        );
+    }
+
+    /// An admitted annotation keeps its variable names and the checker's
+    /// module identity on each head.
+    #[test]
+    fn signature_heads_carry_checked_modules() {
+        let checked = fun(con("Result", vec![var("a"), var("b")]), var("b"));
+        let written =
+            WrittenSignatures::parse("module M exposing (r)\n\nr : Result e a -> a\nr = r\n")
+                .expect("the fixture parses");
+        let shown = written.shown_for("r", &checked);
+        assert_eq!(
+            shown.ty(),
+            &fun(con("Result", vec![var("e"), var("a")]), var("a"))
         );
     }
 

@@ -131,7 +131,7 @@ use crate::doc_bundle::{
 use crate::doc_index::{DocIndex, Resolved as MemberHit, Row};
 use crate::doc_pick::Pick;
 use crate::doc_search::{Closeness, DocMiss, DocQuery, MAX_QUERY_CHARS, QueryRefusal, Ranked};
-use crate::doc_signature::WrittenSignatures;
+use crate::doc_signature::{ShownSignature, WrittenSignatures};
 use crate::doc_term::{ServedName, SyntaxToken, TermShape, is_module_name};
 use crate::progress::{Indicator, Mode};
 use crate::project_root::{ProjectRoot, RootArg};
@@ -1085,6 +1085,9 @@ fn run_bundle_lookup(
     };
 
     match resolve_term(&bundle, &index, &lookup) {
+        Ok(Hit::Bundled(entry)) if matches!(entry.kind, DocKind::Symbol) => {
+            render_symbol_entry(entry, format)
+        }
         Ok(hit) => {
             render_hit(hit, format);
             Ok(())
@@ -1103,6 +1106,31 @@ fn run_bundle_lookup(
         Err(TermMiss::Qualified(e)) => Err(CliError::Usage(text::msg::command_refusal(&"doc", &e))),
         Err(TermMiss::Bare) => Err(doc_miss(term, &bundle, format)),
     }
+}
+
+/// Open a symbol entry as its member page, which leads with its signature; a
+/// symbol no member row documents (an operator) shows its bundle entry.
+///
+/// # Errors
+/// [`CliError`] when the member's module cannot be documented.
+fn render_symbol_entry(
+    entry: &crate::doc_bundle::DocEntry,
+    format: OutputFormat,
+) -> Result<(), CliError> {
+    let (members, mut kernel) = build_doc_index()?;
+    match members.resolve(&entry.key) {
+        Some(MemberHit::One(Row::Member { module, name })) => {
+            let doc = row_module_doc(module, &mut kernel)?;
+            if doc.exposes(name) {
+                render_member(&doc, name, format);
+            } else {
+                render_bundle_entry(entry, format);
+            }
+        }
+        Some(MemberHit::One(row)) => return render_row(row, &mut kernel, format),
+        Some(MemberHit::Ambiguous(_)) | None => render_bundle_entry(entry, format),
+    }
+    Ok(())
 }
 
 /// `ipe doc <bare>` -- exact lookup, then a ranked miss list across all kinds.
@@ -1132,7 +1160,7 @@ fn run_doc_lookup_with_fuzzy(
     // project module that exposes the member answers before a stdlib suffix
     // key names another module's member.
     if let Some((module, member)) = project_member(key, scope)? {
-        render_member(module, member, None, format);
+        render_member(module, member, format);
         return Ok(());
     }
     let (members, mut kernel) = build_doc_index()?;
@@ -1152,7 +1180,7 @@ fn run_doc_lookup_with_fuzzy(
     // A member of a module the index does not carry (a project module).
     match resolve_member(key, scope)? {
         MemberResolution::Found(module, member) => {
-            render_member(&module, &member, None, format);
+            render_member(&module, &member, format);
             return Ok(());
         }
         MemberResolution::Ambiguous(candidates) => {
@@ -1386,8 +1414,8 @@ fn render_row(
 ) -> Result<(), CliError> {
     match row {
         Row::Member { module, name } => {
-            let (doc, written) = row_module_doc(module, kernel)?;
-            render_member(&doc, name, written.as_ref(), format);
+            let doc = row_module_doc(module, kernel)?;
+            render_member(&doc, name, format);
         }
         Row::Builtin(_) | Row::Ctor { .. } => {
             let page = BuiltinDocs::load()?.page(row);
@@ -1403,46 +1431,30 @@ fn render_row(
     Ok(())
 }
 
-/// The documented `module`, and the written signatures of its source, when it
-/// has one.
+/// The documented `module`.
 ///
 /// Only the hit's own module is type-checked; a kernel module is taken from
 /// the `kernel` docs already built.
 ///
 /// # Errors
-/// [`CliError`] when the module cannot be documented or its source does not parse.
+/// [`CliError`] when the module cannot be documented.
 fn row_module_doc(
     module: &ipe_stdlib::StdlibModule,
     kernel: &mut BTreeMap<String, ModuleDoc>,
-) -> Result<(ModuleDoc, Option<WrittenSignatures>), CliError> {
+) -> Result<ModuleDoc, CliError> {
     let dotted = module.dotted;
     let segments: Vec<String> = dotted.split('.').map(str::to_owned).collect();
-    let (doc, source) = match module.role {
-        ipe_stdlib::Role::Kernel { veneer } => (
-            kernel
-                .remove(dotted)
-                .unwrap_or_else(|| empty_stdlib_module_doc(dotted)),
-            veneer,
-        ),
+    Ok(match module.role {
+        ipe_stdlib::Role::Kernel { .. } => kernel
+            .remove(dotted)
+            .unwrap_or_else(|| empty_stdlib_module_doc(dotted)),
         ipe_stdlib::Role::Compiled { source, .. }
-        | ipe_stdlib::Role::CompiledVeneer { source, .. } => (
-            build_compiled_std_module_doc(&segments, source)?,
-            Some(source),
-        ),
-        ipe_stdlib::Role::DocOnly { source } => (
-            build_source_only_module_doc(&segments, source),
-            Some(source),
-        ),
-        ipe_stdlib::Role::Retired => (empty_stdlib_module_doc(dotted), None),
-    };
-    let written = source
-        .map(WrittenSignatures::parse)
-        .transpose()
-        .map_err(|diag| DiffError::Typecheck {
-            module: segments,
-            diag: Box::new(diag),
-        })?;
-    Ok((doc, written))
+        | ipe_stdlib::Role::CompiledVeneer { source, .. } => {
+            build_compiled_std_module_doc(&segments, source)?
+        }
+        ipe_stdlib::Role::DocOnly { source } => build_source_only_module_doc(&segments, source),
+        ipe_stdlib::Role::Retired => empty_stdlib_module_doc(dotted),
+    })
 }
 
 /// Resolve `Module.member` to the module's doc and the member's name.
@@ -1462,9 +1474,7 @@ pub(crate) fn resolve_member(
     };
     Ok(match find_module_doc(module_name, scope)? {
         ModuleLookup::Found(module) => {
-            let exposed = module.values.iter().any(|v| v.name == member)
-                || module.unions.iter().any(|u| u.name == member);
-            if exposed {
+            if module.exposes(member) {
                 MemberResolution::Found(module, member.to_owned())
             } else {
                 MemberResolution::Miss
@@ -1504,17 +1514,11 @@ fn find_module_doc(module_name: &str, scope: &ProjectScope) -> Result<ModuleLook
 /// Render one member of `module` per `format`: the signature line first, then
 /// its doc comment.
 ///
-/// A value's signature is its checked type, or the annotation of `written`
-/// when that agrees with it ([`crate::doc_signature`]). Every format carries
-/// the same signature: human and plain lead with `Module.member : Type`, and
-/// `--json` is the one [`member_json`] shape.
-fn render_member(
-    module: &ModuleDoc,
-    member: &str,
-    written: Option<&WrittenSignatures>,
-    format: OutputFormat,
-) {
-    let shown = shown_member(module, member, written);
+/// Every format carries the value's one [`ValueDoc::signature`]: human and
+/// plain lead with `Module.member : Type`, and `--json` is the one
+/// [`member_json`] shape.
+fn render_member(module: &ModuleDoc, member: &str, format: OutputFormat) {
+    let shown = shown_member(module, member);
     render_shown(&shown, &module.name, member, format);
 }
 
@@ -1564,22 +1568,13 @@ fn member_plain(shown: &ShownMember<'_>) -> crate::style::TerminalSafe {
 }
 
 /// What [`render_member`] shows for `member` of `module`.
-fn shown_member<'a>(
-    module: &'a ModuleDoc,
-    member: &str,
-    written: Option<&WrittenSignatures>,
-) -> ShownMember<'a> {
+fn shown_member<'a>(module: &'a ModuleDoc, member: &str) -> ShownMember<'a> {
     let key = format!("{}.{member}", module.name);
     let value = module.values.iter().find(|v| v.name == member);
     let union = module.unions.iter().find(|u| u.name == member);
     let (signature, heading, comment) = match (value, union) {
         (Some(v), _) => {
-            let signature = match (written, v.signature.resolved()) {
-                (Some(written), Some(checked)) => {
-                    written.shown_for(&v.name, checked).text().to_owned()
-                }
-                _ => v.signature.text(),
-            };
+            let signature = v.signature.text();
             let heading = format!("{key} : {signature}");
             (signature, heading, v.comment.as_str())
         }
@@ -2277,6 +2272,13 @@ pub struct ModuleDoc {
     pub values: Vec<ValueDoc>,
 }
 
+impl ModuleDoc {
+    /// Whether the module documents a value or union type named `member`.
+    fn exposes(&self, member: &str) -> bool {
+        self.values.iter().any(|v| v.name == member) || self.unions.iter().any(|u| u.name == member)
+    }
+}
+
 /// One exposed value's documentation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValueDoc {
@@ -2293,13 +2295,23 @@ pub struct ValueDoc {
 /// A value either has a checked type, from which every rendering (text and
 /// cross-reference links alike) is derived, or only the annotation its source
 /// spells. The two never share one field, so a value with no checked type can
-/// never render a placeholder type in place of its annotation.
+/// never render a placeholder type in place of its annotation. A checked value
+/// whose module has a source shows the annotation admitted against the checked
+/// type ([`annotate_signatures`]) on every surface.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValueSignature {
     /// The checker-inferred, α-canonicalised type, whose type-constructor nodes
     /// carry the canonicaliser's resolved module + name. Links are computed from
     /// this, never from text, so a link is a real resolved identity.
     Resolved(TyDoc),
+    /// A checked type read beside its source: `shown` is what renders,
+    /// `checked` is what the type search matches.
+    Annotated {
+        /// The checker-inferred type.
+        checked: TyDoc,
+        /// The annotation admitted against `checked`, or `checked` itself.
+        shown: ShownSignature,
+    },
     /// The annotation as written in source, whitespace-folded: an unschemed
     /// kernel alias or a documentation-only veneer member, neither of which has
     /// a checked type. It renders verbatim and carries no links.
@@ -2311,6 +2323,7 @@ impl ValueSignature {
     pub(crate) fn text(&self) -> String {
         match self {
             Self::Resolved(ty) => plain_signature(ty),
+            Self::Annotated { shown, .. } => shown.text(),
             Self::Written(annotation) => annotation.clone(),
         }
     }
@@ -2319,6 +2332,7 @@ impl ValueSignature {
     fn pieces(&self, index: &AnchorIndex) -> Vec<SigPiece> {
         match self {
             Self::Resolved(ty) => signature_pieces(ty, index),
+            Self::Annotated { shown, .. } => signature_pieces(shown.ty(), index),
             Self::Written(annotation) => vec![SigPiece::Text(annotation.clone())],
         }
     }
@@ -2326,7 +2340,7 @@ impl ValueSignature {
     /// The checked type, when there is one.
     pub(crate) const fn resolved(&self) -> Option<&TyDoc> {
         match self {
-            Self::Resolved(ty) => Some(ty),
+            Self::Resolved(ty) | Self::Annotated { checked: ty, .. } => Some(ty),
             Self::Written(_) => None,
         }
     }
@@ -2396,17 +2410,44 @@ fn build_docs(path: &Path) -> Result<(DocsJson, DocInputs), CliError> {
 fn project_module_docs(walked: &WalkedTree) -> Result<Vec<ModuleDoc>, CliError> {
     let api: PublicApi = extract_walked(walked).map_err(CliError::from)?;
     let sources = &walked.modules;
-    Ok(api
-        .modules
+    api.modules
         .iter()
-        .map(|(module_path, module_api)| {
-            let comments = sources
-                .get(module_path)
-                .map(|(_, src)| scan_doc_comments(src))
-                .unwrap_or_default();
-            module_doc(module_path, module_api, &comments, ModuleKind::Local)
+        .map(|(module_path, module_api)| -> Result<ModuleDoc, CliError> {
+            let source = sources.get(module_path).map(|(_, src)| src.as_str());
+            let comments = source.map(scan_doc_comments).unwrap_or_default();
+            let mut doc = module_doc(module_path, module_api, &comments, ModuleKind::Local);
+            if let Some(source) = source {
+                annotate_signatures(&mut doc, source).map_err(|diag| DiffError::Typecheck {
+                    module: module_path.clone(),
+                    diag: Box::new(diag),
+                })?;
+            }
+            Ok(doc)
         })
-        .collect())
+        .collect()
+}
+
+/// Give each checked value of `module` the signature its annotation in
+/// `source` shows ([`crate::doc_signature`]).
+///
+/// The one place a written annotation reaches the documentation, so every
+/// surface reads the same signature for a member.
+///
+/// # Errors
+/// The parse diagnostic when `source` does not parse.
+fn annotate_signatures(
+    module: &mut ModuleDoc,
+    source: &str,
+) -> Result<(), ipe_diagnostics::Diagnostic> {
+    let written = WrittenSignatures::parse(source)?;
+    for value in &mut module.values {
+        let Some(checked) = value.signature.resolved().cloned() else {
+            continue;
+        };
+        let shown = written.shown_for(&value.name, &checked);
+        value.signature = ValueSignature::Annotated { checked, shown };
+    }
+    Ok(())
 }
 
 /// Project modules first, then the stdlib modules no project module shadows,
@@ -2708,6 +2749,10 @@ fn build_compiled_std_module_doc(
         });
     };
     let mut doc = module_doc(&segments_vec, module_api, &comments, ModuleKind::Stdlib);
+    annotate_signatures(&mut doc, source).map_err(|diag| DiffError::Typecheck {
+        module: segments_vec.clone(),
+        diag: Box::new(diag),
+    })?;
     if module_api.unbacked_kernel_aliases.is_empty() {
         return Ok(doc);
     }
@@ -3103,18 +3148,36 @@ fn build_kernel_module_docs() -> Result<BTreeMap<String, ModuleDoc>, CliError> {
             }
         }
         values.sort_by(|a, b| a.name.cmp(&b.name));
-        docs.insert(
-            dotted.clone(),
-            ModuleDoc {
-                name: dotted,
-                kind: ModuleKind::Stdlib,
-                comment: prose.module(canonical),
-                unions: Vec::new(),
-                values,
-            },
-        );
+        let mut doc = ModuleDoc {
+            name: dotted.clone(),
+            kind: ModuleKind::Stdlib,
+            comment: prose.module(canonical),
+            unions: Vec::new(),
+            values,
+        };
+        if let Some(veneer) = kernel_veneer(&dotted) {
+            annotate_signatures(&mut doc, veneer).map_err(|diag| DiffError::Typecheck {
+                module: dotted.split('.').map(str::to_owned).collect(),
+                diag: Box::new(diag),
+            })?;
+        }
+        docs.insert(dotted, doc);
     }
     Ok(docs)
+}
+
+/// The source carrying a kernel qualifier's written annotations, if any.
+fn kernel_veneer(dotted: &str) -> Option<&'static str> {
+    ipe_stdlib::STDLIB
+        .iter()
+        .find(|m| m.dotted == dotted)
+        .and_then(|m| match m.role {
+            ipe_stdlib::Role::Kernel { veneer } => veneer,
+            ipe_stdlib::Role::Compiled { .. }
+            | ipe_stdlib::Role::CompiledVeneer { .. }
+            | ipe_stdlib::Role::DocOnly { .. }
+            | ipe_stdlib::Role::Retired => None,
+        })
 }
 
 /// List all stdlib + project modules, rendered per `format`.
@@ -3558,7 +3621,7 @@ fn query_module(
                     return render_row(row, &mut kernel, format);
                 }
             }
-            render_member(&owner, &member, None, format);
+            render_member(&owner, &member, format);
             Ok(())
         }
         ModuleQuery::Ambiguous(candidates) => {
@@ -7894,21 +7957,18 @@ mod tests {
         kernel: &mut BTreeMap<String, ModuleDoc>,
         builtins: &BuiltinDocs,
     ) -> Result<BTreeSet<String>, CliError> {
-        let mut modules: BTreeMap<&str, (ModuleDoc, Option<WrittenSignatures>)> = BTreeMap::new();
+        let mut modules: BTreeMap<&str, ModuleDoc> = BTreeMap::new();
         let mut missing = BTreeSet::new();
         for row in rows {
             let empty = match row {
                 Row::Member { module, name } => {
-                    let (doc, written) = match modules.entry(module.dotted) {
+                    let doc = match modules.entry(module.dotted) {
                         std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                         std::collections::btree_map::Entry::Vacant(entry) => {
                             entry.insert(row_module_doc(module, kernel)?)
                         }
                     };
-                    shown_member(doc, name, written.as_ref())
-                        .comment
-                        .trim()
-                        .is_empty()
+                    shown_member(doc, name).comment.trim().is_empty()
                 }
                 Row::Builtin(builtin) => builtins
                     .prose(&crate::doc_index::builtin_qualified(builtin))
@@ -12892,7 +12952,7 @@ mod terminal_tests {
                 comment: format!("Doc {HOSTILE}"),
             }],
         };
-        let shown = shown_member(&module, "f", None);
+        let shown = shown_member(&module, "f");
         let plain = member_plain(&shown);
         assert!(!has_hazard(plain.as_str()), "{:?}", plain.as_str());
         assert!(plain.as_str().starts_with("Evil.f : Int\nDoc pre"));
@@ -12960,7 +13020,7 @@ mod terminal_tests {
             .first()
             .map(|v| v.name.clone())
             .unwrap_or_default();
-        let shown = shown_member(&module, &member, None);
+        let shown = shown_member(&module, &member);
         let plain = member_plain(&shown);
         assert!(!has_hazard(plain.as_str()), "{:?}", plain.as_str());
         let heading = plain.as_str().lines().next().unwrap_or_default();

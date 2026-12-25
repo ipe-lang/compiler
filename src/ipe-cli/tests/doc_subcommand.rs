@@ -1888,6 +1888,79 @@ fn a_directive_and_a_doc_share_the_leading_block() -> io::Result<()> {
     Ok(())
 }
 
+/// A `symbol:` page leads with the member page's signature line, and its
+/// `--json` carries the same `signature` field.
+#[test]
+fn a_symbol_page_leads_with_its_signature() -> io::Result<()> {
+    let dir = fresh_dir("symbol_signature")?;
+    for key in ["Ipe.List.map", "Ipe.String.toInt"] {
+        let term = format!("symbol:{key}");
+        let (ok, member, stderr) = run_in(&dir, &["doc", key, "--plain"]);
+        assert!(ok, "`{key}`:\n{stderr}");
+        let heading = member.lines().next().unwrap_or_default();
+        assert!(heading.starts_with(&format!("{key} : ")), "{member}");
+        let (ok, symbol, stderr) = run_in(&dir, &["doc", &term, "--plain"]);
+        assert!(ok, "`{term}`:\n{stderr}");
+        assert_eq!(symbol.lines().next(), Some(heading), "{symbol}");
+
+        let (ok, json, stderr) = run_in(&dir, &["doc", &term, "--json"]);
+        assert!(ok, "`{term}`:\n{stderr}");
+        let value: serde_json::Value = serde_json::from_str(json.trim())
+            .map_err(|e| io::Error::other(format!("{e}: {json}")))?;
+        let signature = value
+            .get("signature")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        assert_eq!(heading, format!("{key} : {signature}"), "{json}");
+    }
+    Ok(())
+}
+
+/// A member's written annotation is the one signature its own page, its
+/// module's page and `--json` show, documented or not.
+#[test]
+fn a_written_signature_is_the_one_every_page_shows() -> io::Result<()> {
+    let dir = package_dir("written_signature")?;
+    fs::write(
+        dir.join("src").join("Gadget.ipe"),
+        "module Gadget exposing (kept, dropped)\n\n\
+         -- | Keep the first.\n\
+         kept : first -> second -> first\n\
+         kept x _ =\n    x\n\n\
+         dropped : left -> right -> right\n\
+         dropped _ y =\n    y\n",
+    )?;
+    let (ok, page, stderr) = run_in(&dir, &["doc", "Gadget", "--plain"]);
+    assert!(ok, "{stderr}");
+    for (name, signature) in [
+        ("kept", "first -> second -> first"),
+        ("dropped", "left -> right -> right"),
+    ] {
+        let line = format!("{name} : {signature}");
+        assert!(page.lines().any(|l| l == line), "{line:?} in:\n{page}");
+
+        let key = format!("Gadget.{name}");
+        let (ok, member, stderr) = run_in(&dir, &["doc", &key, "--plain"]);
+        assert!(ok, "`{key}`:\n{stderr}");
+        assert_eq!(
+            member.lines().next(),
+            Some(format!("{key} : {signature}").as_str()),
+            "{member}"
+        );
+
+        let (ok, json, stderr) = run_in(&dir, &["doc", &key, "--json"]);
+        assert!(ok, "`{key}`:\n{stderr}");
+        let value: serde_json::Value = serde_json::from_str(json.trim())
+            .map_err(|e| io::Error::other(format!("{e}: {json}")))?;
+        assert_eq!(
+            value.get("signature").and_then(serde_json::Value::as_str),
+            Some(signature),
+            "{json}"
+        );
+    }
+    Ok(())
+}
+
 /// A serve-only flag after a bare `ipe doc` is refused by the flag as typed,
 /// never by the default action's internal name.
 #[test]
