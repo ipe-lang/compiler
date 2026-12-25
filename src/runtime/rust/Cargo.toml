@@ -67,7 +67,7 @@ url = { version = "2", optional = true }
 # runtime gets a working `tinyvec`. Optional so it is absent from dep graphs that
 # do not activate `url`.
 tinyvec = { version = "1", features = ["std"], optional = true }
-lettre = { version = "0.11.24", default-features = false, features = ["builder", "hostname", "smtp-transport", "pool", "tokio1", "tokio1-rustls-tls"], optional = true }
+lettre = { version = "0.11.26", default-features = false, features = ["builder", "hostname", "smtp-transport", "pool", "tokio1", "tokio1-rustls-tls"], optional = true }
 # Handshake only: the runtime owns the `wss://` TLS (`tokio-rustls` over the
 # `ring` provider, trusting `webpki-roots`), so tungstenite carries no TLS or
 # root-store feature of its own, and no native-tls dependency enters.
@@ -198,7 +198,7 @@ crossterm = { version = "0.29", optional = true }
 # Ipe.Webview native window. Modern wry/tao (objc2 + current windows-rs) build on
 # macOS-15/Xcode-16 + Windows-2025; on Linux they target webkit2gtk-4.1 + libsoup-3.0.
 wry = { version = "0.55", optional = true }
-tao = { version = "0.35", optional = true }
+tao = { version = "0.37.2", optional = true }
 
 # Linux-only: the GTK tao and wry already build on, named directly for its
 # fallible `gtk::init` (`webview::shell::WindowSystem::open`); tao's own init
