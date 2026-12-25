@@ -1145,13 +1145,25 @@ fn infer_core(
     // The type judged is the one emitted (`zonk_emitted`): a record the deferred
     // pass left over a residual row is its known fields, whichever operand
     // settled it first.
+    //
+    // A variable inside it is judged by the bounds its emitted generic
+    // carries ([`LeafSupply`]), read once every typed generic's use has
+    // carried its obligations onto the caller's own variables.
+    carry_scheme_obligations(
+        &mut uf,
+        interner,
+        &generated.typed_rigids,
+        scoped.map(|ctx| ctx.deps),
+        &generated.scheme_apps,
+    )?;
+    let supply = lift!(LeafSupply::of(&mut uf, &generated.typed_rigids));
     for (root, orig_bounds, site) in pinned {
         let ty = lift!(zonk_emitted(&mut uf, budget, root));
-        if !super_bounds_satisfied(interner, orig_bounds, &ty, &enum_embeds) {
+        if !super_bounds_supplied(interner, orig_bounds, &ty, &enum_embeds, &supply) {
             let mut namer = lift!(unify::labelled_namer(&uf, interner, &[&ty]));
             return Err(InferError::sited(
                 super_unsatisfied(interner, orig_bounds, &ty, site, &mut namer, |b| {
-                    super_bounds_satisfied(interner, b, &ty, &enum_embeds)
+                    super_bounds_supplied(interner, b, &ty, &enum_embeds, &supply)
                 }),
                 site.home,
             ));
@@ -1533,6 +1545,8 @@ fn infer_core(
         bounds_for_apps,
         &generated.scheme_apps,
         &enum_embeds,
+        &supply,
+        &generated.signature_wildcards,
     )?;
     // A pinned parameter wildcard lowers to its one ground type: hold every use
     // — same module, or a dependent one through the interface — to it.
@@ -2176,6 +2190,273 @@ fn collect_ui_msg_concrete_cons(
     }
 }
 
+/// The obligations each typed binding's generic variable is emitted bounded
+/// by, keyed by the solver representative `zonk` names it with: the traited
+/// bits of its rigid's `Super` obligations.
+///
+/// These are exactly the bits [`SolvedTypes::bounds`] records for the
+/// variable and the lowerer turns into the emitted generic's Rust trait
+/// bounds, so a variable meets an obligation only when the bound it is
+/// emitted with discharges it. A flex, a super-typed flex, a rigid the body
+/// never obligated, and a concrete-only bit (no Rust bound discharges `++`)
+/// supply nothing: an unbounded variable never satisfies a bound.
+#[derive(Debug, Default)]
+pub(crate) struct LeafSupply(BTreeMap<SolverVar, TyBounds>);
+
+impl LeafSupply {
+    /// Read the supply of every typed binding's rigid from the solved store.
+    fn of(uf: &mut UnionFind<Content>, typed_rigids: &[constrain::PolyVarEntry]) -> DResult<Self> {
+        let mut supply = BTreeMap::new();
+        for (_, var_rigids) in typed_rigids {
+            for rigid in var_rigids.values() {
+                let root = uf.find(*rigid)?;
+                let traited = match uf.root_content(root)? {
+                    Content::Super {
+                        rigid: Some(_),
+                        bounds,
+                        ..
+                    } => bounds.traited(),
+                    Content::Rigid(_)
+                    | Content::Flex
+                    | Content::Super { rigid: None, .. }
+                    | Content::Structure(_) => TyBounds::default(),
+                };
+                if !traited.is_empty() {
+                    supply.insert(SolverVar::from_var(root), traited);
+                }
+            }
+        }
+        Ok(Self(supply))
+    }
+
+    /// Whether the variable the [`Ty::Var`] raw `raw` names is bounded by
+    /// every bit of `bounds`. An annotation-symbol raw names no solver
+    /// variable and is bounded by nothing.
+    fn covers(&self, raw: u32, bounds: TyBounds) -> bool {
+        SolverVar::from_raw(raw)
+            .and_then(|var| self.0.get(&var))
+            .is_some_and(|supplied| supplied.covers(bounds))
+    }
+}
+
+/// Carry each typed generic's obligations onto the caller's own generic
+/// variable a use instantiates it at, exactly as a body operator's
+/// obligation reaches that variable.
+///
+/// A use `f y` of `f : a -> Bool` whose body compares `a` instantiates `a` at
+/// a fresh variable the caller's annotated `b` absorbs. What `a` owes is read
+/// from `f`'s rigid only after solving, so unification never carried it to
+/// `b`. Here each such use adds the traited bits `a` owes to `b` — the
+/// adoption [`unify`] performs when a super-typed flex meets a plain rigid —
+/// so the caller is emitted bounded by them, and its own uses are checked
+/// against them. A class-named rigid keeps exactly its name's closure: a
+/// duty past it is refused at the use, naming the class that would declare
+/// it. Concrete-only bits are never carried (no Rust bound discharges them),
+/// so [`check_scheme_applications`] refuses them. A variable that is no typed
+/// binding's rigid (a flex, a super-typed flex, a wildcard `any`) gains
+/// nothing.
+///
+/// Bits only grow, and a growth re-queues just the uses of the binding owning
+/// the grown rigid, so the walk ends after at most one growth per bit per
+/// rigid.
+fn carry_scheme_obligations(
+    uf: &mut UnionFind<Content>,
+    interner: &Interner,
+    typed_rigids: &[constrain::PolyVarEntry],
+    deps: Option<&BTreeMap<Vec<Symbol>, Arc<TypedInterface>>>,
+    apps: &[SchemeApp],
+) -> Result<(), InferError> {
+    let mut binding_of: BTreeMap<(&[Symbol], Symbol), usize> = BTreeMap::new();
+    let mut owner_of: BTreeMap<VarId, usize> = BTreeMap::new();
+    for (index, ((home, name), var_rigids)) in typed_rigids.iter().enumerate() {
+        binding_of.insert((home.as_slice(), *name), index);
+        for rigid in var_rigids.values() {
+            owner_of.insert(uf.find(*rigid).map_err(InferError::unsited)?, index);
+        }
+    }
+    let mut uses_of: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (at, app) in apps.iter().enumerate() {
+        if let Some(callee) = binding_of.get(&(app.home.as_slice(), app.name)) {
+            uses_of.entry(*callee).or_default().push(at);
+        }
+    }
+    let mut queue: Vec<usize> = (0..apps.len()).rev().collect();
+    while let Some(at) = queue.pop() {
+        let Some(app) = apps.get(at) else {
+            continue;
+        };
+        // What each of the callee's annotation variables owes, read live for
+        // a binding of this solve (its rigids may have grown) and from the
+        // closed interface for a dependency's.
+        let mut owed: Vec<(VarId, TyBounds)> = Vec::new();
+        if let Some((_, var_rigids)) = binding_of
+            .get(&(app.home.as_slice(), app.name))
+            .and_then(|callee| typed_rigids.get(*callee))
+        {
+            for (var_sym, rigid) in var_rigids {
+                let bounds = match uf.content(*rigid).map_err(InferError::unsited)? {
+                    Content::Super { bounds, .. } => bounds,
+                    Content::Rigid(_) | Content::Flex | Content::Structure(_) => {
+                        TyBounds::default()
+                    }
+                };
+                if let Some(fresh) = app.vars.get(&var_sym.as_raw()) {
+                    owed.push((*fresh, bounds.traited()));
+                }
+            }
+        } else if let Some(scheme) = deps
+            .and_then(|deps| deps.get(&app.home))
+            .and_then(|iface| iface.values.get(&app.name))
+        {
+            for (var_sym, bounds) in &scheme.bounds {
+                if wildcard_bound_index(interner, *var_sym).is_some() {
+                    continue;
+                }
+                if let Some(fresh) = app.vars.get(&var_sym.as_raw()) {
+                    owed.push((*fresh, bounds.traited()));
+                }
+            }
+        }
+        for (fresh, carried) in owed {
+            if carried.is_empty() {
+                continue;
+            }
+            let root = uf.find(fresh).map_err(InferError::unsited)?;
+            let Some(owner) = owner_of.get(&root).copied() else {
+                continue;
+            };
+            let (name, have, origin) = match uf.root_content(root).map_err(InferError::unsited)? {
+                Content::Rigid(name) => (*name, TyBounds::default(), None),
+                Content::Super {
+                    rigid: Some(name),
+                    bounds,
+                    origin,
+                } => (*name, *bounds, origin.clone()),
+                Content::Flex | Content::Super { rigid: None, .. } | Content::Structure(_) => {
+                    continue;
+                }
+            };
+            if have.covers(carried) {
+                continue;
+            }
+            if let Some(class) = VarName::of_skolem(interner, name).class() {
+                return Err(InferError::sited(
+                    declared_class_refusal(
+                        interner,
+                        name,
+                        ipe_diagnostics::ClassRefusal::Undeclared {
+                            declared: class,
+                            write: have.union(carried).narrowest_class(),
+                        },
+                        app.span,
+                    ),
+                    &app.use_home,
+                ));
+            }
+            uf.set_content(
+                root,
+                Content::Super {
+                    rigid: Some(name),
+                    bounds: have.union(carried),
+                    origin,
+                },
+            )
+            .map_err(InferError::unsited)?;
+            if let Some(uses) = uses_of.get(&owner) {
+                queue.extend(uses.iter().copied());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether `ty` holds a variable its use leaves undetermined: a flex or a
+/// super-typed flex, never a typed binding's own rigid nor one of its
+/// wildcard generics (`generic_roots`).
+fn holds_undetermined_var(
+    uf: &mut UnionFind<Content>,
+    generic_roots: &BTreeSet<VarId>,
+    ty: &Ty,
+) -> DResult<bool> {
+    Ok(match ty {
+        Ty::Var(raw) => match SolverVar::from_raw(*raw) {
+            Some(var) => {
+                let root = uf.find(var.var())?;
+                !generic_roots.contains(&root)
+                    && matches!(
+                        uf.root_content(root)?,
+                        Content::Flex | Content::Super { rigid: None, .. }
+                    )
+            }
+            None => false,
+        },
+        Ty::Unit | Ty::Wildcard => false,
+        Ty::Fun(arg, ret) => {
+            holds_undetermined_var(uf, generic_roots, arg)?
+                || holds_undetermined_var(uf, generic_roots, ret)?
+        }
+        Ty::Tuple(elems) => {
+            let mut any = false;
+            for e in elems {
+                any = any || holds_undetermined_var(uf, generic_roots, e)?;
+            }
+            any
+        }
+        Ty::Record(fields, _) => {
+            let mut any = false;
+            for f in fields.values() {
+                any = any || holds_undetermined_var(uf, generic_roots, f)?;
+            }
+            any
+        }
+        Ty::Con { args, .. } => {
+            let mut any = false;
+            for a in args {
+                any = any || holds_undetermined_var(uf, generic_roots, a)?;
+            }
+            any
+        }
+    })
+}
+
+/// The IPE-T0014 refusal of a use that leaves the generic variable `var_sym`
+/// of the referenced binding undetermined while that variable owes `bounds`,
+/// judged per bit by `ok`.
+fn generic_undetermined(
+    interner: &Interner,
+    var_sym: Symbol,
+    bounds: TyBounds,
+    ok: impl Fn(TyBounds) -> bool,
+    span: Span,
+) -> Diagnostic {
+    let Some(owed) = first_unmet(bounds, ok) else {
+        return Diagnostic::CompilerBug {
+            where_: "ipe_types::generic_undetermined",
+            detail: format!("an undetermined use meets every obligation in {bounds:?}"),
+        };
+    };
+    let var = if wildcard_bound_index(interner, var_sym).is_some() {
+        "any"
+    } else {
+        match interner.resolve(var_sym) {
+            Some(spelling) => spelling,
+            None => {
+                return Diagnostic::CompilerBug {
+                    where_: "ipe_types::generic_undetermined",
+                    detail: "an annotation variable has no spelling in the interner".to_owned(),
+                };
+            }
+        }
+    };
+    Diagnostic::Type {
+        span,
+        msg: TypeError::GenericUndetermined {
+            var: var.into(),
+            owed,
+        },
+    }
+}
+
 /// Verify every use of a super-typed binding pins each obligated generic
 /// variable to a type that satisfies the bound its generic emission requires.
 ///
@@ -2183,10 +2464,11 @@ fn collect_ui_msg_concrete_cons(
 /// a generic function bounded by Rust's `Add` (and `Copy`). A use `double True`
 /// instantiates `a` to `Bool`, which provides neither — so it must be rejected
 /// *here*, in the type checker, rather than left to fail when `cargo` compiles
-/// the emitted Rust. A use that leaves the variable non-concrete (it flows into
-/// an enclosing generic, e.g. `f x = double x`) is also rejected: propagating a
-/// super-type obligation across binding boundaries is not yet supported, so it
-/// is a fail-closed limitation rather than unsound emission.
+/// the emitted Rust. A use that leaves the variable at the enclosing typed
+/// binding's own generic (`g : b -> b; g y = double y`) is judged by the bounds
+/// that generic is emitted with (`supply`, grown by
+/// [`carry_scheme_obligations`]); a variable no typed binding bounds — one the
+/// use leaves undetermined — satisfies nothing (fail closed).
 ///
 /// A violation is sited at the use's module, not at the binding's.
 fn check_scheme_applications(
@@ -2196,7 +2478,16 @@ fn check_scheme_applications(
     bounds: &BTreeMap<(Vec<Symbol>, Symbol), BTreeMap<Symbol, TyBounds>>,
     apps: &[SchemeApp],
     enum_embeds: &EnumEmbeds,
+    supply: &LeafSupply,
+    signature_wildcards: &[VarId],
 ) -> Result<(), InferError> {
+    // A typed binding's own wildcard `any` is its generic, never a variable
+    // its uses leave undetermined.
+    let generic_roots: BTreeSet<VarId> = signature_wildcards
+        .iter()
+        .map(|w| uf.find(*w))
+        .collect::<Result<_, _>>()
+        .map_err(InferError::unsited)?;
     for app in apps {
         // (AUD-05) keyed by (home, name) — a bare-name lookup would check a
         // same-named binding from a DIFFERENT module's obligations, both
@@ -2226,13 +2517,18 @@ fn check_scheme_applications(
                 },
             };
             let ty = zonk_emitted(uf, budget, *fresh).map_err(InferError::unsited)?;
-            if !super_bounds_satisfied(interner, *b, &ty, enum_embeds) {
-                let site = RefusalSite {
-                    span: app.span,
-                    home: &app.use_home,
-                    origin: None,
-                };
-                return Err(InferError::sited(
+            if !super_bounds_supplied(interner, *b, &ty, enum_embeds, supply) {
+                let ok = |bit| super_bounds_supplied(interner, bit, &ty, enum_embeds, supply);
+                let diag = if holds_undetermined_var(uf, &generic_roots, &ty)
+                    .map_err(InferError::unsited)?
+                {
+                    generic_undetermined(interner, *var_sym, *b, ok, app.span)
+                } else {
+                    let site = RefusalSite {
+                        span: app.span,
+                        home: &app.use_home,
+                        origin: None,
+                    };
                     super_unsatisfied(
                         interner,
                         *b,
@@ -2240,10 +2536,10 @@ fn check_scheme_applications(
                         site,
                         &mut unify::labelled_namer(uf, interner, &[&ty])
                             .map_err(InferError::unsited)?,
-                        |bit| super_bounds_satisfied(interner, bit, &ty, enum_embeds),
-                    ),
-                    site.home,
-                ));
+                        ok,
+                    )
+                };
+                return Err(InferError::sited(diag, &app.use_home));
             }
         }
     }
@@ -2483,10 +2779,11 @@ fn classify_param_wildcard(
 /// obligation is the same at both: an ordering generic is `PartialOrd + Clone`,
 /// never `Copy`, so `String` orders through a type variable exactly as it does
 /// directly. Numeric and ordering duties need a bare scalar primitive; equality
-/// admits every concrete type free of a function ([`ty_is_equatable`]). A bare
-/// variable the obligation escaped into satisfies nothing (fail closed). Over
-/// the resolved [`Ty`] it rejects a function nested anywhere inside an equated
-/// type, the case the unifier's head pin-check defers here.
+/// admits every concrete type free of a function ([`ty_is_equatable`]). A
+/// variable satisfies nothing here (fail closed); [`super_bounds_supplied`]
+/// judges one by the bounds its emitted generic carries. Over the resolved
+/// [`Ty`] it rejects a function nested anywhere inside an equated type, the
+/// case the unifier's head pin-check defers here.
 /// `all_bounds_have_a_use_site_clause` pins that every obligation bit reaches a
 /// clause here.
 pub(crate) fn super_bounds_satisfied(
@@ -2495,6 +2792,26 @@ pub(crate) fn super_bounds_satisfied(
     ty: &Ty,
     enum_embeds: &EnumEmbeds,
 ) -> bool {
+    super_bounds_supplied(interner, bounds, ty, enum_embeds, &LeafSupply::default())
+}
+
+/// [`super_bounds_satisfied`], with each type variable in `ty` meeting exactly
+/// the obligations `supply` says its emitted generic is bounded by: a bare
+/// variable meets `bounds` when its supply covers every bit, and a variable
+/// nested under an equated or shown type meets that duty when its supply
+/// carries it (`List a` derives `PartialEq` when `a: PartialEq`). A variable
+/// absent from `supply` meets nothing, so an unbounded variable never
+/// satisfies a bound.
+pub(crate) fn super_bounds_supplied(
+    interner: &Interner,
+    bounds: TyBounds,
+    ty: &Ty,
+    enum_embeds: &EnumEmbeds,
+    supply: &LeafSupply,
+) -> bool {
+    if let Ty::Var(raw) = ty {
+        return bounds.is_empty() || supply.covers(*raw, bounds);
+    }
     let prim = match ty {
         Ty::Con { module, name, args } if module.is_empty() && args.is_empty() => {
             interner.resolve(*name)
@@ -2522,11 +2839,11 @@ pub(crate) fn super_bounds_satisfied(
     let interpolable_ok = super_bounds::prim_satisfies_interpolable(prim);
     (!bounds.has_number() || number_ok)
         && (!bounds.has_ord() || ord_ok)
-        && (!bounds.has_eq() || ty_is_equatable(interner, ty, enum_embeds))
+        && (!bounds.has_eq() || ty_is_equatable(interner, ty, enum_embeds, supply))
         && (!bounds.has_comparable_key() || key_ok)
         // Stringify (`Debug.log` / `Error.toString`): showable iff every leaf
         // has a rendering — its own walk, not the equality rule.
-        && (!bounds.has_show() || ty_is_showable(interner, ty, enum_embeds))
+        && (!bounds.has_show() || ty_is_showable(interner, ty, enum_embeds, supply))
         && (!bounds.has_append() || appendable_ok)
         && (!bounds.has_sql_param() || sql_param_ok)
         && (!bounds.has_interpolable() || interpolable_ok)
@@ -2776,31 +3093,38 @@ pub const MAX_SHOWN_TUPLE_ARITY: usize = 12;
 /// Whether a resolved type has a rendering: every leaf of it has a runtime
 /// show row that is not `Refused`.
 ///
-/// Refuses a bare type variable and a record with an open row tail (an unknown
-/// rest of the record; fail-closed, like every sibling obligation), a
+/// Refuses a type variable `supply` does not bound by the show duty and a
+/// record with an open row tail (an unknown rest of the record; fail-closed,
+/// like every sibling obligation), a
 /// function, a tuple wider than [`MAX_SHOWN_TUPLE_ARITY`], an opaque FFI
 /// handle ([`EnumEmbeds::is_opaque_handle`]), and an enum whose definition
 /// embeds any of these ([`EnumEmbeds`]). A transparent FFI union is
 /// shown like any user union. Every type argument is walked.
-fn ty_is_showable(interner: &Interner, ty: &Ty, enum_embeds: &EnumEmbeds) -> bool {
+fn ty_is_showable(
+    interner: &Interner,
+    ty: &Ty,
+    enum_embeds: &EnumEmbeds,
+    supply: &LeafSupply,
+) -> bool {
     match ty {
-        Ty::Var(_) | Ty::Wildcard | Ty::Fun(_, _) | Ty::Record(_, RowTail::Open(_)) => false,
+        Ty::Var(raw) => supply.covers(*raw, TyBounds::show()),
+        Ty::Wildcard | Ty::Fun(_, _) | Ty::Record(_, RowTail::Open(_)) => false,
         Ty::Unit => true,
         Ty::Tuple(elems) => {
             elems.len() <= MAX_SHOWN_TUPLE_ARITY
                 && elems
                     .iter()
-                    .all(|e| ty_is_showable(interner, e, enum_embeds))
+                    .all(|e| ty_is_showable(interner, e, enum_embeds, supply))
         }
         Ty::Record(fields, RowTail::Closed) => fields
             .values()
-            .all(|f| ty_is_showable(interner, f, enum_embeds)),
+            .all(|f| ty_is_showable(interner, f, enum_embeds, supply)),
         Ty::Con { module, name, args } => {
             !enum_embeds.is_opaque_handle(interner, module, *name)
                 && !enum_embeds.refuses_show(module, *name)
                 && args
                     .iter()
-                    .all(|a| ty_is_showable(interner, a, enum_embeds))
+                    .all(|a| ty_is_showable(interner, a, enum_embeds, supply))
         }
     }
 }
@@ -2809,27 +3133,33 @@ fn ty_is_showable(interner: &Interner, ty: &Ty, enum_embeds: &EnumEmbeds) -> boo
 /// concrete type containing no function, no tuple wider than
 /// [`MAX_SHOWN_TUPLE_ARITY`], no builtin head whose [`HeadEq`]
 /// refuses (an effect carrier, a decoder, a handle), no opaque FFI handle and
-/// no enum whose definition holds one of those. A
-/// bare type variable, and a record whose open row tail leaves the rest of the
-/// record unknown, is rejected (fail-closed): an equality obligation that escaped
-/// into an enclosing generic is not yet propagated across binding boundaries.
+/// no enum whose definition holds one of those. A type variable is
+/// equatable when `supply` bounds its emitted generic by `PartialEq`; any
+/// other variable, and a record whose open row tail leaves the rest of the
+/// record unknown, is rejected (fail-closed).
 /// The phantom `row` argument of an [`ipe_ir::STORE_ROW_PHANTOM_UNIONS`] union
 /// is not walked: lowering erases it, so the emitted non-generic enum's
 /// `PartialEq` carries no bound on it (`dedupePreds : List (Pred row) -> …`
 /// compares `IpeDbStorePred` values whatever `row` is).
-fn ty_is_equatable(interner: &Interner, ty: &Ty, enum_embeds: &EnumEmbeds) -> bool {
+fn ty_is_equatable(
+    interner: &Interner,
+    ty: &Ty,
+    enum_embeds: &EnumEmbeds,
+    supply: &LeafSupply,
+) -> bool {
     match ty {
-        Ty::Var(_) | Ty::Wildcard | Ty::Fun(_, _) | Ty::Record(_, RowTail::Open(_)) => false,
+        Ty::Var(raw) => supply.covers(*raw, TyBounds::eq()),
+        Ty::Wildcard | Ty::Fun(_, _) | Ty::Record(_, RowTail::Open(_)) => false,
         Ty::Unit => true,
         Ty::Tuple(elems) => {
             elems.len() <= MAX_SHOWN_TUPLE_ARITY
                 && elems
                     .iter()
-                    .all(|e| ty_is_equatable(interner, e, enum_embeds))
+                    .all(|e| ty_is_equatable(interner, e, enum_embeds, supply))
         }
         Ty::Record(fields, RowTail::Closed) => fields
             .values()
-            .all(|f| ty_is_equatable(interner, f, enum_embeds)),
+            .all(|f| ty_is_equatable(interner, f, enum_embeds, supply)),
         // A builtin head answers by its registry row ([`HeadEq`]). Any other
         // head names an enum whose variant payloads are NOT in `args` (`args`
         // carries only the applied type parameters), so its definition is
@@ -2839,7 +3169,7 @@ fn ty_is_equatable(interner: &Interner, ty: &Ty, enum_embeds: &EnumEmbeds) -> bo
         Ty::Con { module, name, args } => {
             let args_ok = || {
                 args.iter()
-                    .all(|a| ty_is_equatable(interner, a, enum_embeds))
+                    .all(|a| ty_is_equatable(interner, a, enum_embeds, supply))
             };
             match builtin_head_eq(interner, module, *name) {
                 Some(HeadEq::Never) => false,
@@ -8391,6 +8721,253 @@ mod tests {
         );
     }
 
+    /// Infer a single-module `src`; the fixture must parse and canonicalise.
+    fn infer_main(src: &str) -> (DResult<SolvedTypes>, Interner) {
+        let (m, mut i) = canon_src(src).expect("fixture must parse and canonicalise");
+        let solved = infer(&m, &mut i);
+        (solved, i)
+    }
+
+    /// The bounds `solved` records on type variable `var` of binding `def`.
+    fn recorded_bounds(solved: &SolvedTypes, i: &Interner, def: &str, var: &str) -> TyBounds {
+        solved
+            .bounds
+            .iter()
+            .filter(|((_, name), _)| i.resolve(*name) == Some(def))
+            .flat_map(|(_, vars)| vars.iter())
+            .find(|(sym, _)| i.resolve(**sym) == Some(var))
+            .map(|(_, bounds)| *bounds)
+            .unwrap_or_default()
+    }
+
+    /// A generic function hands its class-bounded variable to a generic
+    /// callee needing the same class: the caller's emitted generic carries the
+    /// bound, so the use type-checks.
+    #[test]
+    fn class_bounded_variable_passes_to_a_generic_callee() {
+        let (solved, _i) = infer_main(
+            "module Main exposing (main)\n\
+             eqA : equatable -> Bool\n\
+             eqA x =\n    x == x\n\
+             viaEq : equatable -> Bool\n\
+             viaEq x =\n    eqA x\n\
+             main =\n    viaEq 1\n",
+        );
+        assert!(solved.is_ok(), "viaEq forwards its equatable: {solved:?}");
+    }
+
+    /// A class-bounded variable nested inside a compared value meets the
+    /// equality duty: `List equatable` derives `PartialEq` from its element's
+    /// bound.
+    #[test]
+    fn class_bounded_variable_nested_in_a_compared_value_checks() {
+        let (solved, _i) = infer_main(
+            "module Main exposing (main)\n\
+             eqL : equatable -> Bool\n\
+             eqL x =\n    [ x ] == [ x ]\n\
+             main =\n    eqL 1\n",
+        );
+        assert!(solved.is_ok(), "[x] == [x] over equatable: {solved:?}");
+    }
+
+    /// A plain variable handed to a typed generic takes on that generic's
+    /// obligations: the caller is accepted and recorded bounded by them, so
+    /// its emitted generic carries the Rust bound its callee demands.
+    #[test]
+    #[allow(clippy::panic)] // a refused chain fails with its result
+    fn plain_variable_takes_on_its_callees_obligation() {
+        for (what, callee) in [
+            ("a plain callee", "f : a -> Bool\nf x =\n    x == x\n"),
+            (
+                "a class-named callee",
+                "f : equatable -> Bool\nf x =\n    x == x\n",
+            ),
+        ] {
+            let (solved, i) = infer_main(&format!(
+                "module Main exposing (main)\n{callee}\
+                 g : b -> Bool\n\
+                 g y =\n    f y\n\
+                 h : c -> Bool\n\
+                 h z =\n    g z\n\
+                 main =\n    h 1\n"
+            ));
+            let Ok(solved) = solved else {
+                panic!("{what}: a forwarding chain must type-check: {solved:?}");
+            };
+            for (def, var) in [("g", "b"), ("h", "c")] {
+                assert!(
+                    recorded_bounds(&solved, &i, def, var).has_eq(),
+                    "{what}: `{def}`'s `{var}` must carry the equality bound"
+                );
+            }
+        }
+    }
+
+    /// The carried obligation is checked at the caller's own uses: a forwarding
+    /// chain used at a function is refused (SEAL), exactly as the callee used
+    /// there directly is.
+    #[test]
+    fn carried_obligation_refuses_a_function_at_the_callers_use() {
+        let (solved, _i) = infer_main(
+            "module Main exposing (main)\n\
+             f : a -> Bool\n\
+             f x =\n    x == x\n\
+             g : b -> Bool\n\
+             g y =\n    f y\n\
+             inc : Int -> Int\n\
+             inc n =\n    n\n\
+             main =\n    g inc\n",
+        );
+        assert!(
+            matches!(
+                solved,
+                Err(Diagnostic::Type {
+                    msg: TypeError::SuperTypeUnsatisfied { .. },
+                    ..
+                })
+            ),
+            "a function reaching a carried equality bound must be refused: {solved:?}"
+        );
+    }
+
+    /// A class-named variable keeps exactly its name's closure: handed to a
+    /// callee that orders it, the use is refused naming the class that
+    /// declares the ordering, never silently widened.
+    #[test]
+    fn class_named_variable_is_never_widened_by_a_callee() {
+        let (solved, _i) = infer_main(
+            "module Main exposing (main)\n\
+             ordA : a -> Bool\n\
+             ordA x =\n    x < x\n\
+             viaOrd : equatable -> Bool\n\
+             viaOrd x =\n    ordA x\n\
+             main =\n    viaOrd 1\n",
+        );
+        assert!(
+            matches!(
+                solved,
+                Err(Diagnostic::Type {
+                    msg: TypeError::DeclaredClassRefusal {
+                        reason: ipe_diagnostics::ClassRefusal::Undeclared {
+                            declared: TypeClass::Equatable,
+                            write: Some(TypeClass::Comparable),
+                        },
+                        ..
+                    },
+                    ..
+                })
+            ),
+            "an equatable handed to an ordering callee must be refused: {solved:?}"
+        );
+    }
+
+    /// No Rust bound discharges `++`, so an appending callee's duty never
+    /// reaches a plain caller variable: the forwarding is refused (SEAL).
+    #[test]
+    fn appending_duty_is_never_carried_to_a_plain_variable() {
+        let (solved, _i) = infer_main(
+            "module Main exposing (main)\n\
+             twice : appendable -> appendable\n\
+             twice x =\n    x ++ x\n\
+             g : b -> b\n\
+             g y =\n    twice y\n\
+             main =\n    g \"s\"\n",
+        );
+        assert!(
+            solved.is_err(),
+            "an appending duty forwarded through a plain variable must be refused: {solved:?}"
+        );
+    }
+
+    /// Mutually recursive forwarders settle: each takes on the other's
+    /// obligation and the walk ends.
+    #[test]
+    #[allow(clippy::panic)] // a refused pair fails with its result
+    fn mutually_recursive_forwarders_settle() {
+        let (solved, i) = infer_main(
+            "module Main exposing (main)\n\
+             f : a -> Bool\n\
+             f x =\n    g x\n\
+             g : b -> Bool\n\
+             g y =\n    if y == y then\n        f y\n\n    else\n        False\n\
+             main =\n    f 1\n",
+        );
+        let Ok(solved) = solved else {
+            panic!("mutually recursive forwarders must type-check: {solved:?}");
+        };
+        assert!(recorded_bounds(&solved, &i, "f", "a").has_eq(), "f's a");
+        assert!(recorded_bounds(&solved, &i, "g", "b").has_eq(), "g's b");
+    }
+
+    /// A constrained variable a use leaves undetermined is refused as such,
+    /// naming the variable, never as "`comparable` is not a `comparable`
+    /// type".
+    #[test]
+    fn undetermined_constrained_variable_is_refused_by_name() {
+        let (solved, _i) = infer_main(
+            "module Main exposing (main)\n\
+             empties : Int -> List comparable\n\
+             empties _ =\n    []\n\
+             size : List a -> Int\n\
+             size _ =\n    0\n\
+             main =\n    size (empties 1)\n",
+        );
+        assert!(
+            matches!(
+                &solved,
+                Err(Diagnostic::Type {
+                    msg: TypeError::GenericUndetermined {
+                        var,
+                        owed: Owed::Class(TypeClass::Comparable),
+                    },
+                    ..
+                }) if var.as_ref() == "comparable"
+            ),
+            "a free comparable must be refused as undetermined: {solved:?}"
+        );
+    }
+
+    /// The leaf gate: a variable meets an obligation only through the bound
+    /// its supply records — an unbounded variable meets none, bare or nested.
+    #[test]
+    fn a_variable_meets_only_its_supplied_bounds() {
+        let mut i = Interner::new();
+        let embeds = EnumEmbeds::default();
+        let mut uf: UnionFind<Content> = UnionFind::new();
+        let id = uf.fresh(Content::Flex).expect("fresh var");
+        let var = Ty::Var(tag_solver_var(id));
+        let list = i.intern("List").expect("intern List");
+        let listed = Ty::Con {
+            module: Vec::new(),
+            name: list,
+            args: vec![var.clone()],
+        };
+        let none = LeafSupply::default();
+        let ord_only = LeafSupply(BTreeMap::from([(SolverVar::from_var(id), TyBounds::ord())]));
+        let eq = LeafSupply(BTreeMap::from([(
+            SolverVar::from_var(id),
+            TyBounds::closure(TypeClass::Equatable),
+        )]));
+        for ty in [&var, &listed] {
+            assert!(
+                !super_bounds_supplied(&i, TyBounds::eq(), ty, &embeds, &none),
+                "an unbounded variable meets no duty in {ty:?}"
+            );
+            assert!(
+                !super_bounds_supplied(&i, TyBounds::eq(), ty, &embeds, &ord_only),
+                "a variable without the equality bound fails it in {ty:?}"
+            );
+            assert!(
+                super_bounds_supplied(&i, TyBounds::eq(), ty, &embeds, &eq),
+                "a variable bounded by equality meets it in {ty:?}"
+            );
+        }
+        assert!(
+            !super_bounds_satisfied(&i, TyBounds::eq(), &var, &embeds),
+            "the supply-free gate still refuses a variable"
+        );
+    }
+
     /// An unannotated `\\a b -> a + b` is `Int -> Int -> Int` by numeric
     /// defaulting: the body constrains the parameters to `Number`, and a
     /// `Number` the program never pins resolves to `Int`.
@@ -9401,8 +9978,13 @@ mod tests {
         let embeds = EnumEmbeds::default();
         let widest = Ty::Tuple(vec![int_ty.clone(); MAX_SHOWN_TUPLE_ARITY]);
         let too_wide = Ty::Tuple(vec![int_ty; MAX_SHOWN_TUPLE_ARITY + 1]);
-        assert!(ty_is_showable(&i, &widest, &embeds));
-        assert!(!ty_is_showable(&i, &too_wide, &embeds));
+        assert!(ty_is_showable(&i, &widest, &embeds, &LeafSupply::default()));
+        assert!(!ty_is_showable(
+            &i,
+            &too_wide,
+            &embeds,
+            &LeafSupply::default()
+        ));
     }
 
     /// Every type with an equality also has a rendering.
@@ -9444,7 +10026,10 @@ mod tests {
 
         let residual: Vec<&Ty> = corpus
             .iter()
-            .filter(|ty| ty_is_equatable(&i, ty, &embeds) && !ty_is_showable(&i, ty, &embeds))
+            .filter(|ty| {
+                ty_is_equatable(&i, ty, &embeds, &LeafSupply::default())
+                    && !ty_is_showable(&i, ty, &embeds, &LeafSupply::default())
+            })
             .collect();
         assert!(
             residual.is_empty(),
@@ -9452,9 +10037,14 @@ mod tests {
         );
         let widest = Ty::Tuple(vec![int_ty.clone(); MAX_SHOWN_TUPLE_ARITY]);
         let too_wide = Ty::Tuple(vec![int_ty; MAX_SHOWN_TUPLE_ARITY + 1]);
-        assert!(ty_is_equatable(&i, &widest, &embeds));
+        assert!(ty_is_equatable(
+            &i,
+            &widest,
+            &embeds,
+            &LeafSupply::default()
+        ));
         assert!(
-            !ty_is_equatable(&i, &too_wide, &embeds),
+            !ty_is_equatable(&i, &too_wide, &embeds, &LeafSupply::default()),
             "a tuple one past the widest Rust `PartialEq` must have no `==`"
         );
     }
@@ -9471,13 +10061,28 @@ mod tests {
         let record = |tail: RowTail| Ty::Record(BTreeMap::from([(x, int_ty.clone())]), tail);
         let closed = record(RowTail::Closed);
         let open = record(RowTail::Open(7));
-        assert!(ty_is_equatable(&i, &closed, &embeds));
-        assert!(ty_is_showable(&i, &closed, &embeds));
-        assert!(!ty_is_equatable(&i, &open, &embeds));
-        assert!(!ty_is_showable(&i, &open, &embeds));
+        assert!(ty_is_equatable(
+            &i,
+            &closed,
+            &embeds,
+            &LeafSupply::default()
+        ));
+        assert!(ty_is_showable(&i, &closed, &embeds, &LeafSupply::default()));
+        assert!(!ty_is_equatable(&i, &open, &embeds, &LeafSupply::default()));
+        assert!(!ty_is_showable(&i, &open, &embeds, &LeafSupply::default()));
         let nested = Ty::Tuple(vec![int_ty, open.clone()]);
-        assert!(!ty_is_equatable(&i, &nested, &embeds));
-        assert!(!ty_is_showable(&i, &nested, &embeds));
+        assert!(!ty_is_equatable(
+            &i,
+            &nested,
+            &embeds,
+            &LeafSupply::default()
+        ));
+        assert!(!ty_is_showable(
+            &i,
+            &nested,
+            &embeds,
+            &LeafSupply::default()
+        ));
         assert!(super_bounds_satisfied(&i, TyBounds::eq(), &closed, &embeds));
         assert!(!super_bounds_satisfied(&i, TyBounds::eq(), &open, &embeds));
         assert!(!super_bounds_satisfied(
@@ -9532,12 +10137,42 @@ mod tests {
         let holds_handle = ty_of(&mut i, "HoldsHandle");
         let holds_fn = ty_of(&mut i, "HoldsFn");
         let holds_int = ty_of(&mut i, "HoldsInt");
-        assert!(!ty_is_showable(&i, &holds_handle, &embeds));
-        assert!(!ty_is_equatable(&i, &holds_handle, &embeds));
-        assert!(!ty_is_showable(&i, &holds_fn, &embeds));
-        assert!(!ty_is_equatable(&i, &holds_fn, &embeds));
-        assert!(ty_is_showable(&i, &holds_int, &embeds));
-        assert!(ty_is_equatable(&i, &holds_int, &embeds));
+        assert!(!ty_is_showable(
+            &i,
+            &holds_handle,
+            &embeds,
+            &LeafSupply::default()
+        ));
+        assert!(!ty_is_equatable(
+            &i,
+            &holds_handle,
+            &embeds,
+            &LeafSupply::default()
+        ));
+        assert!(!ty_is_showable(
+            &i,
+            &holds_fn,
+            &embeds,
+            &LeafSupply::default()
+        ));
+        assert!(!ty_is_equatable(
+            &i,
+            &holds_fn,
+            &embeds,
+            &LeafSupply::default()
+        ));
+        assert!(ty_is_showable(
+            &i,
+            &holds_int,
+            &embeds,
+            &LeafSupply::default()
+        ));
+        assert!(ty_is_equatable(
+            &i,
+            &holds_int,
+            &embeds,
+            &LeafSupply::default()
+        ));
     }
 
     /// An enum whose definition holds a tuple wider than
@@ -9572,17 +10207,27 @@ mod tests {
         for name in ["HoldsWide", "WrapsWide"] {
             let ty = con_ty(&mut i, &["Main"], name);
             assert!(
-                !ty_is_equatable(&i, &ty, &embeds),
+                !ty_is_equatable(&i, &ty, &embeds, &LeafSupply::default()),
                 "{name} must have no `==`"
             );
             assert!(
-                !ty_is_showable(&i, &ty, &embeds),
+                !ty_is_showable(&i, &ty, &embeds, &LeafSupply::default()),
                 "{name} must have no rendering"
             );
         }
         let widest_ty = con_ty(&mut i, &["Main"], "HoldsWidest");
-        assert!(ty_is_equatable(&i, &widest_ty, &embeds));
-        assert!(ty_is_showable(&i, &widest_ty, &embeds));
+        assert!(ty_is_equatable(
+            &i,
+            &widest_ty,
+            &embeds,
+            &LeafSupply::default()
+        ));
+        assert!(ty_is_showable(
+            &i,
+            &widest_ty,
+            &embeds,
+            &LeafSupply::default()
+        ));
     }
 
     /// An enum holding an enum whose definition holds a function or a handle
@@ -9615,7 +10260,7 @@ mod tests {
         for name in ["WrapsWrapsFn", "WrapsFn", "WrapsHandle"] {
             let ty = con_ty(&mut i, &["Main"], name);
             assert!(
-                !ty_is_showable(&i, &ty, &embeds),
+                !ty_is_showable(&i, &ty, &embeds, &LeafSupply::default()),
                 "{name} must have no rendering"
             );
         }
@@ -9643,17 +10288,22 @@ mod tests {
         for name in ipe_ir::STORE_ROW_PHANTOM_UNIONS {
             let store = applied(&mut i, &["Ipe", "Db", "Store"], name);
             assert!(
-                ty_is_equatable(&i, &store, &embeds),
+                ty_is_equatable(&i, &store, &embeds, &LeafSupply::default()),
                 "`Ipe.Db.Store.{name} row` must be equatable over a phantom `row`",
             );
             let user = applied(&mut i, &["Main"], name);
             assert!(
-                !ty_is_equatable(&i, &user, &embeds),
+                !ty_is_equatable(&i, &user, &embeds, &LeafSupply::default()),
                 "`Main.{name} a` must still refuse its bare variable argument",
             );
         }
         let maybe = applied(&mut i, &[], "Maybe");
-        assert!(!ty_is_equatable(&i, &maybe, &embeds));
+        assert!(!ty_is_equatable(
+            &i,
+            &maybe,
+            &embeds,
+            &LeafSupply::default()
+        ));
     }
 
     /// Equality follows each builtin row's [`HeadEq`], the runtime-bridged
@@ -9733,7 +10383,7 @@ mod tests {
         ] {
             let ty = applied(&mut i, home, name, args);
             assert_eq!(
-                ty_is_equatable(&i, &ty, &embeds),
+                ty_is_equatable(&i, &ty, &embeds, &LeafSupply::default()),
                 equal,
                 "equality of {home:?}.{name}"
             );
@@ -9828,7 +10478,7 @@ mod tests {
             ] {
                 let ty = con_ty(&mut i, home, name);
                 assert_eq!(
-                    ty_is_showable(&i, &ty, &embeds),
+                    ty_is_showable(&i, &ty, &embeds, &LeafSupply::default()),
                     shown,
                     "showability of {home:?}.{name}"
                 );
