@@ -1441,25 +1441,81 @@ fn feature_closure<'a>(
     edges: &BTreeMap<String, Vec<String>>,
     seeds: impl IntoIterator<Item = &'a str>,
 ) -> BTreeSet<String> {
-    let mut on = BTreeSet::new();
+    closure(edges, seeds, &[]).features
+}
+
+/// What a feature selection turns on: features and optional dependencies.
+struct Closure {
+    features: BTreeSet<String>,
+    deps: BTreeSet<String>,
+}
+
+/// The features and dependencies `seeds` enable under `edges`, closed over
+/// the table; a feature named in `leaves` is on but its own edges are not
+/// followed.
+///
+/// `dep:name` enables the dependency `name`; a bare name the table does not
+/// declare is the implicit feature of the optional dependency `name`, so it
+/// enables that dependency; `name/feature` enables `name` (dependency and, when
+/// declared, feature) and `name?/feature` enables nothing of its own.
+fn closure<'a>(
+    edges: &BTreeMap<String, Vec<String>>,
+    seeds: impl IntoIterator<Item = &'a str>,
+    leaves: &[&str],
+) -> Closure {
+    let mut features = BTreeSet::new();
+    let mut deps = BTreeSet::new();
     let mut todo: Vec<String> = seeds.into_iter().map(str::to_owned).collect();
     while let Some(name) = todo.pop() {
-        if !on.insert(name.clone()) {
+        if !features.insert(name.clone()) {
+            continue;
+        }
+        if !edges.contains_key(&name) {
+            deps.insert(name.clone());
+        }
+        if leaves.contains(&name.as_str()) {
             continue;
         }
         for entry in edges.get(&name).into_iter().flatten() {
-            if entry.starts_with("dep:") {
+            if let Some(dep) = entry.strip_prefix("dep:") {
+                deps.insert(dep.to_owned());
                 continue;
             }
             let enabled = match entry.split_once('/') {
                 Some((dep, _)) if dep.ends_with('?') => continue,
-                Some((dep, _)) => dep,
+                Some((dep, _)) => {
+                    deps.insert(dep.to_owned());
+                    dep
+                }
                 None => entry.as_str(),
             };
             todo.push(enabled.to_owned());
         }
     }
-    on
+    Closure { features, deps }
+}
+
+/// The optional dependencies a manifest declares, in `[dependencies]` and in
+/// every `[target.*.dependencies]` table.
+fn optional_deps(manifest: &str) -> Result<BTreeSet<String>, String> {
+    let table = manifest
+        .parse::<toml::Table>()
+        .map_err(|e| format!("the manifest parses: {e}"))?;
+    let targets = table
+        .get("target")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flat_map(|targets| targets.values())
+        .filter_map(|target| target.get("dependencies"));
+    Ok(table
+        .get("dependencies")
+        .into_iter()
+        .chain(targets)
+        .filter_map(toml::Value::as_table)
+        .flat_map(|deps| deps.iter())
+        .filter(|(_, spec)| spec.get("optional").and_then(toml::Value::as_bool) == Some(true))
+        .map(|(name, _)| name.clone())
+        .collect())
 }
 
 /// Every feature name a vendored source gates on.
@@ -1489,7 +1545,10 @@ fn vendored_gated_features() -> BTreeSet<String> {
 /// Reports each feature a vendored source gates on that the runtime
 /// selection enables and the augmented default leaves off (unless `exempt`
 /// names it), and each feature the augmenter switches on that the runtime
-/// selection does not.
+/// selection does not. The same holds for the optional dependencies the
+/// vendored manifest declares: each one the runtime selection turns on (other
+/// than through an exempt feature) is on in the vendored build, and each one
+/// the augmenter turns on the runtime selection turns on.
 fn mirror_drift(
     feature: &str,
     runtime: &str,
@@ -1507,6 +1566,23 @@ fn mirror_drift(
         base_default.iter().map(String::as_str),
     );
     let after = feature_closure(&vendored_edges, vendored_default.iter().map(String::as_str));
+    let runtime_edges = feature_edges(runtime)?;
+    let exempt_names: Vec<&str> = exempt.iter().map(|(name, _)| *name).collect();
+    let runtime_deps = closure(&runtime_edges, [feature], &exempt_names).deps;
+    let runtime_all_deps = closure(&runtime_edges, [feature], &[]).deps;
+    let before_deps = closure(
+        &feature_edges(base)?,
+        base_default.iter().map(String::as_str),
+        &[],
+    )
+    .deps;
+    let after_deps = closure(
+        &vendored_edges,
+        vendored_default.iter().map(String::as_str),
+        &[],
+    )
+    .deps;
+    let optional = optional_deps(vendored)?;
     let mut drift = Vec::new();
     for name in runtime_on.intersection(gated) {
         if !after.contains(name) && !exempt.iter().any(|(e, _)| e == name) {
@@ -1525,6 +1601,20 @@ fn mirror_drift(
     for (name, _) in exempt {
         if after.contains(*name) || !runtime_on.contains(*name) {
             drift.push(format!("{feature}: stale exemption {name:?}"));
+        }
+    }
+    for name in runtime_deps.intersection(&optional) {
+        if !after_deps.contains(name) {
+            drift.push(format!(
+                "{feature}: the runtime turns on dependency {name:?}, the vendored build leaves it off"
+            ));
+        }
+    }
+    for name in after_deps.difference(&before_deps) {
+        if optional.contains(name) && !runtime_all_deps.contains(name) {
+            drift.push(format!(
+                "{feature}: the vendored build turns on dependency {name:?}, the runtime does not"
+            ));
         }
     }
     Ok(drift)
@@ -1592,6 +1682,52 @@ fn feature_edge_drift_is_refused() {
         check(mirrored, &[("c", "")]).len(),
         1,
         "a stale exemption is drift"
+    );
+
+    let with_dep = format!(
+        "{}\n[dependencies]\nx = {{ version = \"1\", optional = true }}\n\
+         y = {{ version = \"1\", optional = true }}\n",
+        mirrored.replacen("a = [\"b\", \"t\"]", "a = [\"b\", \"t\", \"dep:x\"]", 1)
+    );
+    assert_eq!(check(&with_dep, &[]), Vec::<String>::new(), "{with_dep}");
+    let dropped_dep = with_dep.replacen(", \"dep:x\"]", "]", 1);
+    assert_eq!(
+        check(&dropped_dep, &[]),
+        ["a: the runtime turns on dependency \"x\", the vendored build leaves it off"],
+        "a dropped `dep:` edge is drift"
+    );
+    let added_dep = with_dep.replacen("\"dep:x\"]", "\"dep:x\", \"dep:y\"]", 1);
+    assert_eq!(
+        check(&added_dep, &[]),
+        ["a: the vendored build turns on dependency \"y\", the runtime does not"],
+        "an added `dep:` edge is drift"
+    );
+    let target_dep = format!(
+        "{mirrored}\n[target.'cfg(unix)'.dependencies]\nx = {{ version = \"1\", optional = true }}\n"
+    );
+    assert_eq!(
+        check(&target_dep, &[]).len(),
+        1,
+        "a target-table optional dependency the runtime turns on is mirrored too"
+    );
+    let via_exempt = closure(
+        &feature_edges("[features]\na = [\"e\"]\ne = [\"dep:z\", \"w\"]\n").expect("parses"),
+        ["a"],
+        &["e"],
+    );
+    assert!(
+        via_exempt.features.contains("e") && via_exempt.deps.is_empty(),
+        "an exempt feature's own dependency edges are not followed"
+    );
+    let implicit = closure(
+        &feature_edges("[features]\na = [\"w\", \"v/f\", \"u?/f\"]\n").expect("parses"),
+        ["a"],
+        &[],
+    );
+    assert_eq!(
+        implicit.deps,
+        BTreeSet::from(["v", "w"].map(str::to_owned)),
+        "a bare undeclared name and `v/f` turn on their dependency; `u?/f` does not"
     );
 
     let vendored = webview_cargo_toml(CARGO_TOML).expect("the webview manifest builds");
