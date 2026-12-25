@@ -11,11 +11,15 @@
 //!   `False`, and absent is `False` (an unchecked box posts nothing);
 //! * a `Maybe` field is an optional input: absent or empty is `Nothing`, any
 //!   other value is `Just` of that value parsed as the inner type;
+//! * a field of a custom type whose constructors carry no payload (a
+//!   `<select>`) reads its value as a constructor name, and any other name
+//!   refuses the form;
 //! * every other field is required: absent refuses the whole form, so no value
 //!   is ever invented for it, and the refusal names the field.
 //!
 //! The compiler admits only form records whose fields this decoder can build
-//! (`String`, `Int`, `Float`, `Bool`, `Char`, or a `Maybe` of one; IPE-L0167),
+//! (`String`, `Int`, `Float`, `Bool`, `Char`, a payload-free custom type, or a
+//! `Maybe` of one; IPE-L0167),
 //! so these rules are the whole contract.
 
 use serde::de::{DeserializeSeed, Deserializer, IntoDeserializer, MapAccess, Visitor};
@@ -276,9 +280,18 @@ impl<'de> Deserializer<'de> for Field {
         deserialize_f32 deserialize_f64 deserialize_char deserialize_str deserialize_string
     }
 
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, FormDecodeError> {
+        self.required()?.deserialize_enum(name, variants, visitor)
+    }
+
     serde::forward_to_deserialize_any! {
         bytes byte_buf unit unit_struct newtype_struct seq tuple tuple_struct map
-        struct enum identifier ignored_any
+        struct identifier ignored_any
     }
 }
 
@@ -323,6 +336,17 @@ impl<'de> Deserializer<'de> for Text {
         visitor.visit_some(self)
     }
 
+    // A payload-free constructor, named by the value; an unknown name or a
+    // constructor with a payload refuses the form.
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, FormDecodeError> {
+        visitor.visit_enum(serde::de::value::StringDeserializer::<FormDecodeError>::new(self.0))
+    }
+
     parse_text! {
         deserialize_i8 => i8, visit_i8;
         deserialize_i16 => i16, visit_i16;
@@ -340,7 +364,7 @@ impl<'de> Deserializer<'de> for Text {
 
     serde::forward_to_deserialize_any! {
         str string bytes byte_buf unit unit_struct newtype_struct seq tuple
-        tuple_struct map struct enum identifier ignored_any
+        tuple_struct map struct identifier ignored_any
     }
 }
 
@@ -558,6 +582,59 @@ mod tests {
         let bad: Result<Profile, FormDecodeError> =
             decode_form(form(&[("email", "a"), ("age", "x")]));
         assert_eq!(bad, Err(FormDecodeError::Decode));
+    }
+
+    // A payload-free custom type, as emitted (plain derive, Ipê ctor names).
+    #[derive(serde::Deserialize, PartialEq, Debug)]
+    enum Tier {
+        Free,
+        Pro,
+    }
+
+    #[derive(serde::Deserialize, PartialEq, Debug)]
+    struct Subscription {
+        email: String,
+        tier: Tier,
+        backup: IpeMaybe<Tier>,
+    }
+
+    /// A `<select>` bound to a payload-free custom type reads its value as a
+    /// constructor name; an unknown name refuses the form, an absent one is
+    /// refused by name, and a `Maybe` of the type is `Nothing` when empty.
+    #[test]
+    fn a_select_decodes_to_a_payload_free_custom_type() {
+        let r: Result<Subscription, FormDecodeError> = decode_form(form(&[
+            ("email", "a@b.c"),
+            ("tier", "Pro"),
+            ("backup", "Free"),
+        ]));
+        assert_eq!(
+            r,
+            Ok(Subscription {
+                email: "a@b.c".into(),
+                tier: Tier::Pro,
+                backup: IpeMaybe::Just(Tier::Free),
+            })
+        );
+        let empty: Result<Subscription, FormDecodeError> = decode_form(form(&[
+            ("email", "a@b.c"),
+            ("tier", "Free"),
+            ("backup", ""),
+        ]));
+        assert_eq!(
+            empty,
+            Ok(Subscription {
+                email: "a@b.c".into(),
+                tier: Tier::Free,
+                backup: IpeMaybe::Nothing,
+            })
+        );
+        let unknown: Result<Subscription, FormDecodeError> =
+            decode_form(form(&[("email", "a@b.c"), ("tier", "Gold")]));
+        assert_eq!(unknown, Err(FormDecodeError::Decode));
+        let missing: Result<Subscription, FormDecodeError> =
+            decode_form(form(&[("email", "a@b.c")]));
+        assert_eq!(missing, Err(FormDecodeError::Missing("tier")));
     }
 
     #[derive(serde::Deserialize, PartialEq, Debug)]

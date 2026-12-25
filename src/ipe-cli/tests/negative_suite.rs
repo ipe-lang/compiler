@@ -6467,6 +6467,13 @@ fn undecodable_form_handler_refused() {
              handle record = Got record.email\n",
         ),
         (
+            "form_payload_custom_type_field",
+            "type Plan = Free | Paid Int\n\
+             type alias Pick = { email : String, plan : Plan }\n\
+             handle : Pick -> Msg\n\
+             handle record = Got record.email\n",
+        ),
+        (
             "form_string_argument",
             "handle : String -> Msg\n\
              handle s = Got s\n",
@@ -6483,8 +6490,9 @@ fn undecodable_form_handler_refused() {
 }
 
 /// Every shape the form decoder builds still compiles: a record of each
-/// scalar and a `Maybe` of one (a checkbox as `Bool`), a wildcard handler that
-/// ignores the form, and a bare `Msg`.
+/// scalar and a `Maybe` of one (a checkbox as `Bool`, a `<select>` as a
+/// payload-free custom type), a wildcard handler that ignores the form, and a
+/// bare `Msg`.
 #[test]
 fn decodable_form_handler_compiles() {
     assert_compiles(
@@ -6493,6 +6501,16 @@ fn decodable_form_handler_compiles() {
             "type alias Signup = { email : String, age : Int, score : Float, grade : Char, agree : Bool, note : Maybe String, count : Maybe Int }\n\
              handle : Signup -> Msg\n\
              handle signup = Got signup.email\n",
+            &ui_form("handle"),
+        ),
+    );
+    assert_compiles(
+        "form_select_custom_type",
+        &form_fixture(
+            "type Tier = Free | Pro\n\
+             type alias Pick = { email : String, tier : Tier, backup : Maybe Tier }\n\
+             handle : Pick -> Msg\n\
+             handle record = Got record.email\n",
             &ui_form("handle"),
         ),
     );

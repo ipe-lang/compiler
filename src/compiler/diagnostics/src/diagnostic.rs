@@ -2363,8 +2363,8 @@ pub enum LowerError {
     PageLinkTableNotAppRoutes,
     /// An `onSubmit` handler takes an argument the form decoder cannot build
     /// from the submitted text values: a record field whose type is not
-    /// `String`, `Int`, `Float`, `Bool`, `Char`, or a `Maybe` of one, or an
-    /// argument that is not a record. [IPE-L0167]
+    /// `String`, `Int`, `Float`, `Bool`, `Char`, a payload-free custom type, or
+    /// a `Maybe` of one, or an argument that is not a record. [IPE-L0167]
     UndecodableFormHandler {
         /// The dotted call that received the handler (e.g. `Ui.onSubmit`).
         call: Box<str>,
@@ -4402,8 +4402,9 @@ fn lower_help(msg: &LowerError) -> Vec<HelpLine> {
         )],
         LowerError::UndecodableFormHandler { .. } => vec![HelpLine::Note(
             "a form posts named text values: give the record one field per input, each a \
-             `String`, `Int`, `Float`, `Bool`, `Char`, or a `Maybe` of one. For any other \
-             value, keep it in the Model through `Ui.onInput` and pass `onSubmit` a bare `Msg`."
+             `String`, `Int`, `Float`, `Bool`, `Char`, a custom type without payloads, or a \
+             `Maybe` of one. For any other value, keep it in the Model through `Ui.onInput` \
+             and pass `onSubmit` a bare `Msg`."
                 .into(),
         )],
         LowerError::CalleeBoundUnmet { leaf, .. } => vec![HelpLine::Note(
