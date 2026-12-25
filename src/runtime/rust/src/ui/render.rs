@@ -26,7 +26,7 @@ use super::element::{
     Attribute, BaseLength, Description, Element, HAlign, HeadingLevel, Length, Location,
     SectionHead, VAlign, section_head,
 };
-use crate::length::PxBounds;
+use crate::length::{GRID_MIN_WIDTH_KEY, PxBounds, grid_min_width};
 
 // ── CSS boundary smart constructors ───────────────────────────────────────────
 // `SafeCssPropertyName` / `SafeCssValue` moved to the shared `css_safety` module
@@ -45,6 +45,22 @@ fn is_dangerous_url_scheme(url: &str) -> bool {
 }
 
 // ── Attribute → (style entries, html attrs) ───────────────────────────────────
+
+/// The `grid-template-columns` value explicit column tracks emit; `None` when
+/// the column axis is skipped or its value fails the CSS gate.
+fn column_tracks_value(cols: &str) -> Option<SafeCssValue<'_>> {
+    if cols.is_empty() {
+        return None;
+    }
+    SafeCssValue::parse(cols)
+}
+
+/// True when `attrs` declare column tracks that reach the style string.
+fn has_column_tracks<M>(attrs: &[Attribute<M>]) -> bool {
+    attrs.iter().any(
+        |a| matches!(a, Attribute::AttrGridTracks(cols, _) if column_tracks_value(cols).is_some()),
+    )
+}
 
 /// Collect the parent-independent CSS `key:value` pairs of an attribute list.
 ///
@@ -116,6 +132,18 @@ pub(crate) fn build_style_string<M>(attrs: &[Attribute<M>]) -> String {
                     }
                     "__grid" => {
                         decl!("display:grid");
+                    }
+                    GRID_MIN_WIDTH_KEY => {
+                        // Explicit column tracks win over the auto-fill floor in
+                        // either attribute order. `min(..,100%)` keeps a floor
+                        // wider than the grid from overflowing it.
+                        if let Some(px) = grid_min_width(v)
+                            && !has_column_tracks(attrs)
+                        {
+                            decl!(
+                                "grid-template-columns:repeat(auto-fill,minmax(min({px}px,100%),1fr))"
+                            );
+                        }
                     }
                     "__inline" => {
                         // Injected by `demote_attrs` onto a flow node rendered
@@ -311,9 +339,7 @@ pub(crate) fn build_style_string<M>(attrs: &[Attribute<M>]) -> String {
             }
             Attribute::AttrGridTracks(cols, rows) => {
                 // Fixed property names; user-supplied values go through SafeCssValue.
-                if !cols.is_empty()
-                    && let Some(pv) = SafeCssValue::parse(cols)
-                {
+                if let Some(pv) = column_tracks_value(cols) {
                     decl!("grid-template-columns:{}", pv.as_str());
                 }
                 if !rows.is_empty()
@@ -1934,6 +1960,53 @@ mod tests {
             s.contains("padding:8px 16px 8px 16px"),
             "padding missing: {s}"
         );
+    }
+
+    /// `Ui.gridColumns` reaches the style string as the grid's column floor.
+    #[test]
+    fn grid_columns_emits_auto_fill_columns() {
+        use crate::ui::helpers::ui_grid_columns_;
+        let attrs: Vec<Attribute<TestMsg>> = vec![
+            Attribute::AttrStyle("__grid".to_owned(), "true".to_owned()),
+            ui_grid_columns_(240),
+        ];
+        assert_eq!(
+            build_style_string(&attrs),
+            "display:grid;grid-template-columns:repeat(auto-fill,minmax(min(240px,100%),1fr))"
+        );
+    }
+
+    /// A non-positive or non-integer floor emits nothing, and a huge one clamps.
+    #[test]
+    fn grid_columns_value_is_bounded() {
+        use crate::ui::helpers::ui_grid_columns_;
+        for n in [0, -1, i64::MIN] {
+            let attrs: Vec<Attribute<TestMsg>> = vec![ui_grid_columns_(n)];
+            assert_eq!(build_style_string(&attrs), "", "n = {n}");
+        }
+        let spoofed: Vec<Attribute<TestMsg>> = vec![Attribute::AttrStyle(
+            GRID_MIN_WIDTH_KEY.to_owned(),
+            "1px);color:red".to_owned(),
+        )];
+        assert_eq!(build_style_string(&spoofed), "");
+        let huge: Vec<Attribute<TestMsg>> = vec![ui_grid_columns_(i64::MAX)];
+        assert_eq!(
+            build_style_string(&huge),
+            "grid-template-columns:repeat(auto-fill,minmax(min(100000px,100%),1fr))"
+        );
+    }
+
+    /// Explicit column tracks win over `Ui.gridColumns` in either order.
+    #[test]
+    fn grid_tracks_override_grid_columns() {
+        use crate::ui::helpers::ui_grid_columns_;
+        let tracks = || Attribute::AttrGridTracks("1fr 2fr".to_owned(), String::new());
+        for attrs in [
+            vec![tracks(), ui_grid_columns_::<TestMsg>(240)],
+            vec![ui_grid_columns_::<TestMsg>(240), tracks()],
+        ] {
+            assert_eq!(build_style_string(&attrs), "grid-template-columns:1fr 2fr");
+        }
     }
 
     #[test]

@@ -24,7 +24,7 @@ use super::super::ui::{
 use super::cell::{sanitize_rune, sanitize_text_keeping_newlines};
 use super::focus::{Focusable, InputRegistry};
 use crate::color::Color;
-use crate::length::PxBounds;
+use crate::length::{GRID_MIN_WIDTH_KEY, PxBounds, grid_min_width};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const CANVAS_W: usize = 1280;
@@ -197,7 +197,7 @@ struct Walked {
     /// and word-wrapped to the available width.
     is_paragraph: bool,
     is_text_column: bool,
-    /// `__gridMin` value — the minimum column WIDTH in logical px (set by
+    /// `GRID_MIN_WIDTH_KEY` value — the minimum column WIDTH in logical px (set by
     /// `Ui.gridColumns N`). The actual column COUNT is `availW / cells_x(min)`.
     grid_min_px: i64,
     /// Explicit column tracks from `Ipe.Ui.Grid.columns`/`tracks`
@@ -703,8 +703,10 @@ fn walk_attrs<M>(attrs: &[Attribute<M>], inherited: Style) -> Walked {
                 }
             }
             Attribute::AttrStyle(k, _) if k == "__textcolumn" => w.is_text_column = true,
-            Attribute::AttrStyle(k, v) if k == "__gridMin" => {
-                w.grid_min_px = v.trim().parse().unwrap_or(0);
+            Attribute::AttrStyle(k, v) if k == GRID_MIN_WIDTH_KEY => {
+                if let Some(px) = grid_min_width(v) {
+                    w.grid_min_px = px;
+                }
             }
             Attribute::AttrSpacing(n) => w.spacing_px = *n,
             Attribute::AttrPadding(t, r, b, l) => {
@@ -3652,6 +3654,33 @@ mod tests {
         assert!(
             !frame.contains("48;2;"),
             "no bg backfilled without a root bg: {frame:?}"
+        );
+    }
+
+    /// `Ui.gridColumns` sets the minimum column width of a terminal grid: 640 px
+    /// on a 60-column terminal is 30 cells, so two cells per row.
+    #[test]
+    fn grid_columns_sets_the_terminal_column_floor() {
+        use crate::ui::helpers::ui_grid_columns_;
+        let cell = |s: &str| -> Element<()> { node(vec![], vec![Element::Text(s.into())]) };
+        let g: Element<()> = node(
+            vec![
+                Attribute::AttrStyle("__grid".into(), "true".into()),
+                ui_grid_columns_(640),
+            ],
+            vec![cell("G1"), cell("G2"), cell("G3"), cell("G4")],
+        );
+        let frame = element_to_cells(&g, 60, 24);
+        let mut lines = frame.split("\r\n");
+        let first = lines.next().unwrap_or("");
+        let second = lines.next().unwrap_or("");
+        assert!(
+            first.contains("G1") && first.contains("G2") && !first.contains("G3"),
+            "two cells on row 0: {first:?}"
+        );
+        assert!(
+            second.contains("G3") && second.contains("G4"),
+            "the next two on row 1: {second:?}"
         );
     }
 
