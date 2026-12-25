@@ -1,10 +1,14 @@
-//! A package that declares a dependency is refused by every compiling command,
-//! and a project-state refusal never prints a command's help page.
+//! A package that declares an uncompiled dependency is refused by every
+//! compiling command, a `depPath` library is compiled under its package
+//! boundary, and a project-state refusal never prints a command's help page.
 //!
-//! No dependency kind is compiled yet, so `type-check`, `dev build`, `test`
-//! and `lint` each refuse a manifest that declares one, naming the dependency
-//! and its kind, rather than fail later on a module the dependency would have
-//! supplied. `fmt` reads no manifest dependency and keeps working.
+//! Index and git dependencies are not compiled yet, so `type-check`,
+//! `dev build`, `test` and `lint` each refuse a manifest that declares one,
+//! naming the dependency and its kind, rather than fail later on a module the
+//! dependency would have supplied. A `depPath` library joins the build: an
+//! unusable one is refused naming the dependency, an import of its unlisted
+//! module is IPE-N0060 and an import across the boundary is IPE-N0061. `fmt`
+//! reads no manifest dependency and keeps working.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -93,12 +97,11 @@ fn project(base: &Path, fields: &str, main: &str) -> PathBuf {
     dir
 }
 
-/// Each dependency builder as a `package.ipe` field, with the kind word its refusal names.
-const DECLARED: [(&str, &str); 3] = [
-    (
-        ", dependencies = [ depPath \"s-lib\" \"../s-lib\" ]",
-        "path",
-    ),
+/// The `package.ipe` field declaring the library `s-lib` beside the project.
+const PATH_FIELD: &str = ", dependencies = [ depPath \"s-lib\" \"../s-lib\" ]";
+
+/// Each uncompiled dependency builder as a `package.ipe` field, with the kind word its refusal names.
+const UNCOMPILED: [(&str, &str); 2] = [
     (", dependencies = [ dep \"s-lib\" \"^1.0\" ]", "index"),
     (
         ", dependencies = [ depGit \"s-lib\" \"https://example.invalid/s-lib\" ]",
@@ -121,11 +124,11 @@ fn shows_help(stderr: &str) -> bool {
     stderr.contains("Arguments:")
 }
 
-/// Every compiling command refuses every dependency kind, naming the
-/// dependency and its kind, before any module is resolved.
+/// Every compiling command refuses every uncompiled dependency kind, naming
+/// the dependency and its kind, before any module is resolved.
 #[test]
-fn every_compiling_command_refuses_every_dependency_kind() {
-    for (field, kind) in DECLARED {
+fn every_compiling_command_refuses_every_uncompiled_dependency_kind() {
+    for (field, kind) in UNCOMPILED {
         let base = fresh_dir(kind);
         let dir = project(&base, field, IMPORTING_MAIN);
         let dir_arg = dir.to_string_lossy().into_owned();
@@ -155,33 +158,176 @@ fn every_compiling_command_refuses_every_dependency_kind() {
     }
 }
 
-/// A `depPath` is refused whether or not its directory exists: a present
-/// library is not compiled either.
+/// Every compiling command refuses a `depPath` naming no directory, naming
+/// the dependency, before any module is resolved.
 #[test]
+fn every_compiling_command_refuses_a_missing_path_library() {
+    let base = fresh_dir("missing");
+    let dir = project(&base, PATH_FIELD, IMPORTING_MAIN);
+    let dir_arg = dir.to_string_lossy().into_owned();
+    for command in COMPILING {
+        let mut args = command.to_vec();
+        args.push(&dir_arg);
+        let r = run(&args);
+        assert!(!r.ok, "{args:?} with a missing library must fail");
+        assert!(
+            r.stderr.contains("dependency `s-lib`") && r.stderr.contains("nothing is at"),
+            "{args:?} must name the missing library `s-lib`:\n{}",
+            r.stderr
+        );
+        assert!(
+            !r.stderr.contains("IPE-N0020"),
+            "{args:?} must refuse before resolving the library's module:\n{}",
+            r.stderr
+        );
+        assert!(
+            !shows_help(&r.stderr),
+            "{args:?} printed help:\n{}",
+            r.stderr
+        );
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The library `s-lib` under `base`, its manifest record ending in `extra`, holding `modules` under `src/`.
 #[allow(clippy::expect_used)] // a failed fixture write is the test failure
-fn a_path_dependency_with_a_present_target_is_still_refused() {
-    let base = fresh_dir("present");
+fn library(base: &Path, extra: &str, modules: &[(&str, &str)]) {
     let lib = base.join("s-lib");
     std::fs::create_dir_all(lib.join("src")).expect("create the library");
     std::fs::write(
-        lib.join("src").join("SLib.ipe"),
-        "module SLib exposing (value)\n\n\nvalue =\n    1\n",
+        lib.join("package.ipe"),
+        format!(
+            "module Package exposing (package)\n\n\npackage =\n    {{ name = \"s-lib\", exposedModules = [ \"SLib\" ]{extra} }}\n"
+        ),
     )
-    .expect("write the library module");
-    let [(field, _), ..] = DECLARED;
-    let dir = project(&base, field, IMPORTING_MAIN);
+    .expect("write the library manifest");
+    for (module, text) in modules {
+        let file = lib
+            .join("src")
+            .join(format!("{}.ipe", module.replace('.', "/")));
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent).expect("create the module directory");
+        }
+        std::fs::write(file, text).expect("write the library module");
+    }
+}
+
+/// The exposed library module, which imports its internal `SLib.Inner`.
+const SLIB: &str = "module SLib exposing (value)\n\nimport SLib.Inner\n\n\nvalue : Int\nvalue =\n    SLib.Inner.one\n";
+
+/// The library's internal module.
+const SLIB_INNER: &str = "module SLib.Inner exposing (one)\n\n\none : Int\none =\n    1\n";
+
+/// An entry that uses the exposed library module.
+const USING_MAIN: &str = "module Main exposing (main)\n\nimport Ipe.Io as Io\nimport SLib\n\n\nmain : Task Error ()\nmain =\n    Io.println (String.fromInt SLib.value)\n";
+
+/// `type-check` of a project with the library `s-lib` holding `modules`, its stderr and status.
+fn check_with_library(tag: &str, extra: &str, modules: &[(&str, &str)], main: &str) -> Run {
+    let base = fresh_dir(tag);
+    library(&base, extra, modules);
+    let dir = project(&base, PATH_FIELD, main);
     let r = run(&["type-check", &dir.to_string_lossy()]);
     let _ = std::fs::remove_dir_all(&base);
-    assert!(!r.ok, "a present path dependency must still be refused");
-    assert!(r.stderr.contains("`s-lib`"), "{}", r.stderr);
+    r
+}
+
+/// A present `depPath` library compiles: the project type-checks against its
+/// exposed module, which reaches its own internal module.
+#[test]
+fn a_present_path_library_type_checks() {
+    let r = check_with_library(
+        "present",
+        "",
+        &[("SLib", SLIB), ("SLib.Inner", SLIB_INNER)],
+        USING_MAIN,
+    );
+    assert!(
+        r.ok,
+        "a project over a usable library must type-check:\n{}",
+        r.stderr
+    );
+}
+
+/// An import of a library module the library does not expose is IPE-N0060.
+#[test]
+fn an_import_of_an_internal_library_module_is_refused() {
+    let main = "module Main exposing (main)\n\nimport Ipe.Io as Io\nimport SLib.Inner\n\n\nmain : Task Error ()\nmain =\n    Io.println (String.fromInt SLib.Inner.one)\n";
+    let r = check_with_library(
+        "internal",
+        "",
+        &[("SLib", SLIB), ("SLib.Inner", SLIB_INNER)],
+        main,
+    );
+    assert!(!r.ok, "an internal library module must not be importable");
+    assert!(r.stderr.contains("IPE-N0060"), "{}", r.stderr);
+}
+
+/// A library module importing a module of the project that depends on it is IPE-N0061.
+#[test]
+#[allow(clippy::expect_used)] // a failed fixture write is the test failure
+fn a_library_importing_its_consumer_is_refused() {
+    let reaching =
+        "module SLib exposing (value)\n\nimport Helper\n\n\nvalue : Int\nvalue =\n    Helper.one\n";
+    let base = fresh_dir("upward");
+    library(&base, "", &[("SLib", reaching)]);
+    let dir = project(&base, PATH_FIELD, USING_MAIN);
+    std::fs::write(
+        dir.join("src").join("Helper.ipe"),
+        "module Helper exposing (one)\n\n\none : Int\none =\n    1\n",
+    )
+    .expect("write src/Helper.ipe");
+    let r = run(&["type-check", &dir.to_string_lossy()]);
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(!r.ok, "a library must not import its consumer");
+    assert!(r.stderr.contains("IPE-N0061"), "{}", r.stderr);
+}
+
+/// A library module on the path of a project module is refused naming both files.
+#[test]
+fn a_library_module_on_a_project_module_path_is_refused() {
+    let r = check_with_library(
+        "collision",
+        "",
+        &[
+            ("SLib", SLIB),
+            ("SLib.Inner", SLIB_INNER),
+            ("Main", PLAIN_MAIN),
+        ],
+        USING_MAIN,
+    );
+    assert!(!r.ok, "two packages must not share a module path");
+    assert!(
+        r.stderr.contains("dependency `s-lib`")
+            && r.stderr.contains("module `Main`")
+            && !r.stderr.contains("IPE-N0020"),
+        "{}",
+        r.stderr
+    );
+}
+
+/// A library that declares dependencies of its own is refused naming it.
+#[test]
+fn a_library_with_dependencies_is_refused() {
+    let r = check_with_library(
+        "nested",
+        ", dependencies = [ dep \"other\" \"^1.0\" ]",
+        &[("SLib", SLIB), ("SLib.Inner", SLIB_INNER)],
+        USING_MAIN,
+    );
+    assert!(!r.ok, "a library with dependencies must be refused");
+    assert!(
+        r.stderr
+            .contains("dependency `s-lib` declares dependencies of its own"),
+        "{}",
+        r.stderr
+    );
 }
 
 /// `fmt` formats a package that declares a dependency: it compiles nothing.
 #[test]
 fn fmt_still_formats_a_package_with_a_dependency() {
     let base = fresh_dir("fmt");
-    let [(field, _), ..] = DECLARED;
-    let dir = project(&base, field, PLAIN_MAIN);
+    let dir = project(&base, PATH_FIELD, PLAIN_MAIN);
     let r = run(&["fmt", &dir.join("src").to_string_lossy()]);
     let _ = std::fs::remove_dir_all(&base);
     assert!(r.ok, "fmt must keep working:\n{}", r.stderr);

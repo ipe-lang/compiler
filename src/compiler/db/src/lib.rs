@@ -199,6 +199,12 @@ impl IpeDatabase {
         }
     }
 
+    /// The dependency modules every import is judged against, when the database holds them.
+    #[must_use]
+    pub fn package_scopes(&self) -> Option<&PackageScopes> {
+        PackageScopesInput::try_get(self).map(|input| input.scopes(self))
+    }
+
     /// Replace the solve limits every inference query reads.
     ///
     /// A refused setting makes every program refuse with its diagnostic.
