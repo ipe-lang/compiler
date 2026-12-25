@@ -52,6 +52,12 @@ range. Shrinks toward `0`.
 intRange : Int -> Int -> Fuzzer Int
 ```
 
+`intRange lo hi` — an `Int` in `lo..=hi`, shrinking toward the value
+nearest zero. A range with `hi < lo` holds no value, so every example it
+draws is discarded and the test fails with too many discarded examples.
+
+    Test.fuzz (Fuzz.intRange 1 6) "a die roll is positive" (\n -> Test.isTrue (n > 0))
+
 ## `float`
 
 ```ipe
@@ -119,6 +125,8 @@ constant : a -> Fuzzer a
 map : (a -> b) -> Fuzzer a -> Fuzzer b
 ```
 
+`map f fuzzer` — draw from `fuzzer` and transform the value.
+
 ## `map2`
 
 ```ipe
@@ -152,4 +160,12 @@ one `keep` accepts.
 ```ipe
 runProperty : Int -> Maybe Int -> String -> (a -> String) -> Fuzzer a -> (a -> Maybe String) -> Maybe (List String)
 ```
+
+The runner behind `Test.fuzz` and `Test.fuzzWith`; call those instead.
+
+`runProperty runs seed name show fuzzer property` checks `property`
+(`Nothing` when it holds, `Just reason` when it fails) on `runs` drawn
+values and returns `Nothing` when every one holds, else the lines of the
+failure report, with the counterexample rendered by `show`. The first run
+draws from `seed`, or from a hash of `name` when `seed` is `Nothing`.
 

@@ -2930,7 +2930,7 @@ Ipe.Test.Fuzz — fuzzers for property tests.
 | `Source` | Where a fuzzer reads its choices from. Opaque: a fuzzer is built from the |
 | `Draw` | The outcome of one draw. Opaque, like `Source`. |
 | `int` | `int` — any `Int`: mostly small magnitudes, sometimes the full 64-bit |
-| `intRange` | (no summary) |
+| `intRange` | `intRange lo hi` — an `Int` in `lo..=hi`, shrinking toward the value |
 | `float` | `float` — a finite `Float` in `-1000000.0` to `1000001.0`, on a grid of |
 | `bool` | `bool` — `True` or `False`. Shrinks toward `False`. |
 | `list` | `list fuzzer` — a list of up to 64 elements drawn from `fuzzer`. Shrinks |
@@ -2938,11 +2938,11 @@ Ipe.Test.Fuzz — fuzzers for property tests.
 | `pair` | `pair first second` — a tuple of one value from each fuzzer. |
 | `oneOf` | `oneOf fuzzers` — a value from one of `fuzzers`, shrinking toward the |
 | `constant` | `constant value` — always `value`, drawing no choices. |
-| `map` | (no summary) |
+| `map` | `map f fuzzer` — draw from `fuzzer` and transform the value. |
 | `map2` | `map2 f first second` — draw from both fuzzers in turn and combine the |
 | `andThen` | `andThen f fuzzer` — draw a value, then use it to choose the fuzzer to |
 | `filter` | `filter keep fuzzer` — only the values `keep` accepts; any other draw is |
-| `runProperty` | (no summary) |
+| `runProperty` | The runner behind `Test.fuzz` and `Test.fuzzWith`; call those instead. |
 
 ## Time
 
