@@ -465,7 +465,7 @@ mod tests {
         let text = format!(
             "name = \"{name}\"\npublisher = \"git-source\"\n\n[[version]]\n\
              version = \"{version}\"\nsource = \"https://example.invalid/{name}\"\n\
-             rev = \"{FIXTURE_REV}\"\nsha256 = \"{FIXTURE_SHA}\"\ncapabilities = [\"network\"]\n"
+             rev = \"{FIXTURE_REV}\"\nsha256 = \"{FIXTURE_SHA}\"\ncapabilities = [\"network\"]\ndeps = []\n"
         );
         std::fs::write(root.join("packages").join(format!("{name}.toml")), text)
             .expect("write git entry");
@@ -476,7 +476,7 @@ mod tests {
             r#"{{ "name": "{name}", "publisher": "{publisher}",
                   "versions": [ {{ "version": "{version}",
                                    "source": "https://example.invalid/{name}",
-                                   "rev": "{FIXTURE_REV}", "sha256": "{FIXTURE_SHA}",
+                                   "rev": "{FIXTURE_REV}", "sha256": "{FIXTURE_SHA}", "deps": [],
                                    "capabilities": ["network"] }} ] }}"#
         )
     }
@@ -649,7 +649,7 @@ mod tests {
         let body = r#"{ "name": "http-extras", "publisher": "attacker",
                   "versions": [ { "version": "1.0.0",
                                    "source": "https://example.invalid/x",
-                                   "rev": "main", "sha256": "00" } ] }"#;
+                                   "rev": "main", "sha256": "00", "deps": [] } ] }"#;
         let fetch = move |_url: &HttpsUrl| Got::Body(body.to_owned());
         let entry = read_entry_via_pages_with("http-extras", &root, &reg(), &fetch)
             .expect("git fallback resolves");

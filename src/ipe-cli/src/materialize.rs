@@ -432,7 +432,7 @@ mod tests {
         std::fs::create_dir_all(&packages).expect("packages dir");
         let text = format!(
             "name = \"t-lib\"\npublisher = \"tester\"\n\n[[version]]\nversion = \"1.0.0\"\n\
-             source = \"{source}\"\nrev = \"{rev}\"\nsha256 = \"{sha}\"\ncapabilities = []\n"
+             source = \"{source}\"\nrev = \"{rev}\"\nsha256 = \"{sha}\"\ncapabilities = []\ndeps = []\n"
         );
         std::fs::write(packages.join("t-lib.toml"), text).expect("write entry");
         crate::index::read_entry(index_root.path(), "t-lib").expect("entry parses")

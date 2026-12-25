@@ -17,7 +17,7 @@
 //! publisher-controlled fields. An unvalidated string can never reach the `git`
 //! subprocess — it must first pass through one of these constructors.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
 
@@ -1093,6 +1093,11 @@ pub struct EntryVersion {
     /// The capability set the publisher declared for this version, surfaced for
     /// consent at `ipe add`.
     pub capabilities: BTreeSet<Capability>,
+    /// The index dependencies the version's pinned `package.ipe` declares:
+    /// what a solver reads before it picks the version. Required; empty for a
+    /// leaf. Admission holds it to the pinned manifest, and the consumer
+    /// checks it again against the fetched tree.
+    pub deps: IndexDeps,
     /// The publisher's Sigstore signature bundle over this version's `sha256`,
     /// when one was published. Optional and backward-compatible: an absent
     /// `signature` is an unsigned version (resolved with a warning unless the
@@ -1100,6 +1105,106 @@ pub struct EntryVersion {
     /// hard parse error, never a silently-dropped field — a malformed signature
     /// must not masquerade as "unsigned".
     pub signature: Option<crate::signing::SignatureBundle>,
+}
+
+/// The index dependencies one published version declares, by name: each
+/// name once, at most [`crate::dep_library::max_dependencies`] of them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IndexDeps(BTreeMap<PackageName, semver::VersionReq>);
+
+impl IndexDeps {
+    /// A version that declares no index dependency.
+    #[must_use]
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// The index dependencies of `declared`; its git and path dependencies
+    /// are not listed (no published package may carry one).
+    #[must_use]
+    pub fn of_declared(declared: &crate::project::DeclaredDeps) -> Self {
+        Self(
+            declared
+                .iter()
+                .filter_map(|(name, dep)| match dep {
+                    crate::project::IpeDep::Index(req) => Some((name.clone(), req.clone())),
+                    crate::project::IpeDep::Git { .. } | crate::project::IpeDep::Path(_) => None,
+                })
+                .collect(),
+        )
+    }
+
+    /// Every dependency with its requirement, by name.
+    pub fn iter(&self) -> impl Iterator<Item = (&PackageName, &semver::VersionReq)> {
+        self.0.iter()
+    }
+
+    /// How many dependencies are listed.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether none is listed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Each dependency as the one entry-file item `"{name} {req}"`, by name.
+    #[must_use]
+    pub fn items(&self) -> Vec<String> {
+        self.0
+            .iter()
+            .map(|(name, req)| format!("{} {req}", name.as_str()))
+            .collect()
+    }
+
+    /// The dependencies `items` names, each a `(name, requirement)` pair.
+    ///
+    /// # Errors
+    /// As [`Self::parse`].
+    #[cfg(test)]
+    pub fn for_test(items: &[(&str, &str)]) -> Result<Self, CliError> {
+        let package = PackageName::parse("fixture")?;
+        Self::parse(&package, items.iter().copied())
+    }
+
+    /// The dependencies `pairs` lists for the package `name`, each a
+    /// dependency name and its requirement text.
+    ///
+    /// # Errors
+    /// [`CliError::Resolve`] past [`crate::dep_library::max_dependencies`]
+    /// items, for an item whose name or requirement does not parse, and for a
+    /// name listed twice.
+    fn parse<'a>(
+        name: &PackageName,
+        pairs: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<Self, CliError> {
+        let max = crate::dep_library::max_dependencies();
+        let mut deps = BTreeMap::new();
+        for (dep, req) in pairs {
+            if deps.len() >= max {
+                return Err(CliError::Resolve(crate::text::msg::index_deps_too_many(
+                    name, &max,
+                )));
+            }
+            let malformed = || {
+                CliError::Resolve(crate::text::msg::index_dep_malformed(
+                    name,
+                    &crate::style::TerminalSafe::sanitize(&format!("{dep} {req}")),
+                ))
+            };
+            let parsed = PackageName::parse(dep).map_err(|_| malformed())?;
+            let req = semver::VersionReq::parse(req).map_err(|_| malformed())?;
+            if deps.insert(parsed.clone(), req).is_some() {
+                return Err(CliError::Resolve(crate::text::msg::index_dep_repeated(
+                    name, &parsed,
+                )));
+            }
+        }
+        Ok(Self(deps))
+    }
 }
 
 /// The path of a package's entry file inside an index checkout.
@@ -1536,16 +1641,19 @@ pub enum VersionKey {
     Capabilities,
     /// `signature`: an optional Sigstore bundle.
     Signature,
+    /// `deps`: a list of `"name requirement"` items, the [`IndexDeps`].
+    Deps,
 }
 
 impl VersionKey {
     /// Every version key, in the order the writer renders them.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Version,
         Self::Source,
         Self::Rev,
         Self::Sha256,
         Self::Capabilities,
+        Self::Deps,
         Self::Signature,
     ];
 
@@ -1559,6 +1667,7 @@ impl VersionKey {
             Self::Sha256 => "sha256",
             Self::Capabilities => "capabilities",
             Self::Signature => "signature",
+            Self::Deps => "deps",
         }
     }
 }
@@ -1672,6 +1781,7 @@ const fn value_shape(key: EntryKey) -> &'static str {
         ) => crate::text::index_entry_shape_quoted(),
         EntryKey::Version(VersionKey::Capabilities) => crate::text::index_entry_shape_list(),
         EntryKey::Version(VersionKey::Signature) => crate::text::index_entry_shape_signature(),
+        EntryKey::Version(VersionKey::Deps) => crate::text::index_entry_shape_deps(),
     }
 }
 
@@ -1922,7 +2032,8 @@ impl<'de> serde::de::Visitor<'de> for StrictJsonVisitor {
 /// { "name": "http-extras", "publisher": "tester",
 ///   "versions": [ { "version": "1.2.0", "source": "https://…",
 ///                   "rev": "<40-hex>", "sha256": "…",
-///                   "capabilities": ["network"] } ] }
+///                   "capabilities": ["network"],
+///                   "deps": [ { "name": "json-core", "req": "^1.0" } ] } ] }
 /// ```
 ///
 /// # Errors
@@ -2058,6 +2169,29 @@ fn parse_entry_version_json(
         }
     }
 
+    // `deps` is a required array of `{ "name": …, "req": … }` objects; an
+    // absent list is a malformed mirror, never a leaf.
+    let deps_json = object
+        .get("deps")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| malformed("a `versions` element is missing array `deps`".to_owned()))?;
+    let mut pairs = Vec::with_capacity(deps_json.len().min(crate::dep_library::max_dependencies()));
+    for item in deps_json {
+        let pair = item.as_object().and_then(|dep| {
+            if dep.len() != 2 {
+                return None;
+            }
+            let dep_name = dep.get("name").and_then(serde_json::Value::as_str)?;
+            let req = dep.get("req").and_then(serde_json::Value::as_str)?;
+            Some((dep_name, req))
+        });
+        let pair = pair.ok_or_else(|| {
+            malformed("a `deps` element is not an object of string `name` and `req`".to_owned())
+        })?;
+        pairs.push(pair);
+    }
+    let deps = IndexDeps::parse(name, pairs)?;
+
     // `signature` is an optional Sigstore bundle. In the JSON mirror it is a
     // nested object (the bundle envelope), re-serialized verbatim and routed
     // through the same typed constructor as the TOML path. A present-but-
@@ -2077,6 +2211,7 @@ fn parse_entry_version_json(
         rev,
         sha256,
         capabilities,
+        deps,
         signature,
     })
 }
@@ -2160,6 +2295,44 @@ fn capability_items(value: &str) -> Option<Vec<&str>> {
     items.iter().all(|item| seen.insert(*item)).then_some(items)
 }
 
+/// The items of a `["…", …]` list, or `None` unless the value is exactly `[]`
+/// or a comma-separated list of non-empty double-quoted items. Quote-aware:
+/// a comma inside an item (a requirement such as `>=1.2, <2`) belongs to it.
+fn quoted_items(value: &str) -> Option<Vec<&str>> {
+    let mut rest = value
+        .strip_prefix('[')?
+        .strip_suffix(']')?
+        .trim_matches(LINE_BLANKS);
+    let mut items = Vec::new();
+    while !rest.is_empty() {
+        let (item, after) = rest.strip_prefix('"')?.split_once('"')?;
+        if item.is_empty() {
+            return None;
+        }
+        items.push(item);
+        let after = after.trim_start_matches(LINE_BLANKS);
+        rest = match after.strip_prefix(',') {
+            Some(next) => {
+                let next = next.trim_start_matches(LINE_BLANKS);
+                if next.is_empty() {
+                    return None;
+                }
+                next
+            }
+            None if after.is_empty() => after,
+            None => return None,
+        };
+    }
+    Some(items)
+}
+
+/// One `deps` item split into its dependency name and requirement text at
+/// its first space, or `None` when it has no space.
+fn dep_item(item: &str) -> Option<(&str, &str)> {
+    let (name, req) = item.split_once(' ')?;
+    Some((name, req.trim_matches(LINE_BLANKS)))
+}
+
 /// The bundle inside a `signature = "…"` value: exactly one outer pair of
 /// quotes stripped, holding no [`is_display_hazard`] character, so the line
 /// displays as the bytes read. The bundle is JSON and keeps its own quotes; its
@@ -2181,6 +2354,7 @@ struct RawVersion<'a> {
     rev: Option<&'a str>,
     sha256: Option<&'a str>,
     capabilities: Option<Vec<&'a str>>,
+    deps: Option<Vec<&'a str>>,
     signature: Option<&'a str>,
 }
 
@@ -2194,6 +2368,7 @@ impl<'a> RawVersion<'a> {
             rev: None,
             sha256: None,
             capabilities: None,
+            deps: None,
             signature: None,
         }
     }
@@ -2210,6 +2385,7 @@ impl<'a> RawVersion<'a> {
                 fill(&mut self.capabilities, entry_key, capability_items(value))
             }
             VersionKey::Signature => fill(&mut self.signature, entry_key, signature_text(value)),
+            VersionKey::Deps => fill(&mut self.deps, entry_key, quoted_items(value)),
         }
     }
 
@@ -2236,6 +2412,19 @@ impl<'a> RawVersion<'a> {
         // not deferred to a fetch-time mismatch.
         let sha256 = Sha256Hex::parse(name, raw_sha256)?;
         let capabilities = parse_capabilities(name, &self.capabilities.unwrap_or_default())?;
+        let raw_deps = self.deps.ok_or_else(|| missing(VersionKey::Deps))?;
+        let pairs = raw_deps
+            .iter()
+            .map(|item| {
+                dep_item(item).ok_or_else(|| {
+                    CliError::Resolve(crate::text::msg::index_dep_malformed(
+                        name,
+                        &crate::style::TerminalSafe::sanitize(item),
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let deps = IndexDeps::parse(name, pairs)?;
         // A present `signature` is parsed into a typed bundle; a malformed one is
         // a hard error, never a silently-dropped field. Absent = unsigned.
         let signature = self
@@ -2248,6 +2437,7 @@ impl<'a> RawVersion<'a> {
             rev,
             sha256,
             capabilities,
+            deps,
             signature,
         })
     }
@@ -2304,7 +2494,7 @@ mod tests {
             let _ = write!(
                 text,
                 "\n[[version]]\nversion = \"{v}\"\nsource = \"https://example.invalid/{name}\"\n\
-                 rev = \"{FIXTURE_REV}\"\nsha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\ncapabilities = [\"network\"]\n"
+                 rev = \"{FIXTURE_REV}\"\nsha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\ncapabilities = [\"network\"]\ndeps = []\n"
             );
         }
         std::fs::write(packages.join(format!("{name}.toml")), text).expect("write entry");
@@ -2410,7 +2600,7 @@ mod tests {
             format!(
                 "publisher = \"tester\"\n\n[[version]]\nversion = \"1.0.0\"\n\
                  source = \"https://example.invalid/weird\"\nrev = \"{FIXTURE_REV}\"\n\
-                 sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\ncapabilities = [\"telepathy\"]\n"
+                 sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\ncapabilities = [\"telepathy\"]\ndeps = []\n"
             ),
         )
         .expect("write entry");
@@ -2464,7 +2654,7 @@ mod tests {
             format!(
                 "publisher = \"tester\"\n\n[[version]]\nversion = \"1.0.0\"\n\
                  source = \"https://example.invalid/weird\"\nrev = \"{FIXTURE_REV}\"\n\
-                 sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\ncapabilities = [\"telepathy\"]\n"
+                 sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\ncapabilities = [\"telepathy\"]\ndeps = []\n"
             ),
         )
         .expect("write entry");
@@ -2625,14 +2815,14 @@ mod tests {
         let toml = |source: &str| {
             format!(
                 "publisher = \"tester\"\n\n[[version]]\nversion = \"1.0.0\"\n\
-                 source = \"{source}\"\nrev = \"{FIXTURE_REV}\"\nsha256 = \"{}\"\n",
+                 source = \"{source}\"\nrev = \"{FIXTURE_REV}\"\nsha256 = \"{}\"\ndeps = []\n",
                 "0".repeat(64)
             )
         };
         let json = |source: &str| {
             format!(
                 "{{\"name\":\"p\",\"publisher\":\"tester\",\"versions\":[{{\"version\":\"1.0.0\",\
-                 \"source\":\"{source}\",\"rev\":\"{FIXTURE_REV}\",\"sha256\":\"{}\"}}]}}",
+                 \"source\":\"{source}\",\"rev\":\"{FIXTURE_REV}\",\"sha256\":\"{}\",\"deps\":[]}}]}}",
                 "0".repeat(64)
             )
         };
@@ -2934,7 +3124,7 @@ mod tests {
             format!(
                 "publisher = \"attacker\"\n\n[[version]]\nversion = \"1.0.0\"\n\
                  source = \"ext::sh -c 'id > /tmp/pwned'\"\nrev = \"{FIXTURE_REV}\"\n\
-                 sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\ncapabilities = []\n"
+                 sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\ncapabilities = []\ndeps = []\n"
             ),
         )
         .expect("write entry");
@@ -2955,7 +3145,7 @@ mod tests {
             packages.join("badrev.toml"),
             "publisher = \"tester\"\n\n[[version]]\nversion = \"1.0.0\"\n\
              source = \"https://example.invalid/badrev\"\nrev = \"-S injected\"\n\
-             sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\ncapabilities = []\n",
+             sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\ncapabilities = []\ndeps = []\n",
         )
         .expect("write entry");
         let err = read_entry(&root, "badrev").unwrap_err();
@@ -2973,7 +3163,7 @@ mod tests {
         std::fs::write(
             packages.join(format!("{name}.toml")),
             "publisher = \"tester\"\n\n[[version]]\nversion = \"NOT_SEMVER\"\n\
-             source = \"https://example.invalid/x\"\nrev = \"aabbcc\"\nsha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\n",
+             source = \"https://example.invalid/x\"\nrev = \"aabbcc\"\nsha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\ndeps = []\n",
         )
         .expect("write corrupt entry");
     }
@@ -3299,7 +3489,7 @@ mod tests {
             packages.join("badpin.toml"),
             "publisher = \"tester\"\n\n[[version]]\nversion = \"1.0.0\"\n\
              source = \"https://example.invalid/badpin\"\nrev = \"main\"\n\
-             sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\ncapabilities = []\n",
+             sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\ncapabilities = []\ndeps = []\n",
         )
         .expect("write entry");
         let err = read_entry(&root, "badpin").unwrap_err();
@@ -3316,7 +3506,7 @@ mod tests {
             packages2.join("headpin.toml"),
             "publisher = \"tester\"\n\n[[version]]\nversion = \"1.0.0\"\n\
              source = \"https://example.invalid/headpin\"\nrev = \"HEAD\"\n\
-             sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\ncapabilities = []\n",
+             sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\ncapabilities = []\ndeps = []\n",
         )
         .expect("write entry");
         let err2 = read_entry(&root2, "headpin").unwrap_err();
@@ -3355,7 +3545,7 @@ mod tests {
             format!(
                 "publisher = \"tester\"\n\n[[version]]\nversion = \"1.0.0\"\n\
                  source = \"https://example.invalid/signed\"\nrev = \"{FIXTURE_REV}\"\n\
-                 sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\ncapabilities = []\nsignature = \"{BUNDLE_JSON}\"\n"
+                 sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\ncapabilities = []\ndeps = []\nsignature = \"{BUNDLE_JSON}\"\n"
             ),
         )
         .expect("write entry");
@@ -3380,7 +3570,7 @@ mod tests {
             format!(
                 "publisher = \"tester\"\n\n[[version]]\nversion = \"1.0.0\"\n\
                  source = \"https://example.invalid/badsig\"\nrev = \"{FIXTURE_REV}\"\n\
-                 sha256 = \"{}\"\ncapabilities = []\nsignature = not-json-at-all\n",
+                 sha256 = \"{}\"\ncapabilities = []\ndeps = []\nsignature = not-json-at-all\n",
                 "0".repeat(64)
             ),
         )
@@ -3398,7 +3588,7 @@ mod tests {
             "versions": [ { "version": "1.0.0",
                             "source": "https://example.invalid/x",
                             "rev": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
-                            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                            "sha256": "0000000000000000000000000000000000000000000000000000000000000000", "deps": [],
                             "signature": { "dsseEnvelope": {} } } ] }"#;
         let entry = super::parse_entry_json("http-extras", json).expect("parses");
         let v = entry.versions.first().expect("one version");
@@ -3413,7 +3603,7 @@ mod tests {
             "versions": [ { "version": "1.0.0",
                             "source": "https://example.invalid/x",
                             "rev": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
-                            "sha256": "0000000000000000000000000000000000000000000000000000000000000000", "signature": null } ] }"#;
+                            "sha256": "0000000000000000000000000000000000000000000000000000000000000000", "deps": [], "signature": null } ] }"#;
         let entry = super::parse_entry_json("x", json).expect("parses");
         assert!(entry.versions.first().expect("v").signature.is_none());
     }
@@ -3434,7 +3624,7 @@ mod tests {
                         "source": "https://example.invalid/x",
                         "rev": "{FIXTURE_REV}",
                         {version}
-                        "sha256": "{sha}" }} ] }}"#
+                        "sha256": "{sha}", "deps": [] }} ] }}"#
             )
         };
         for (what, text, key) in [
@@ -3480,9 +3670,9 @@ mod tests {
             r#"{{ "name": "http-extras", "publisher": "p",
                 "versions": [
                     {{ "version": "1.0.0", "source": "https://example.invalid/x",
-                       "rev": "{FIXTURE_REV}", "sha256": "{sha}" }},
+                       "rev": "{FIXTURE_REV}", "sha256": "{sha}", "deps": [] }},
                     {{ "version": "1.1.0", "source": "https://example.invalid/y",
-                       "rev": "{FIXTURE_REV}", "sha256": "{sha}" }} ] }}"#
+                       "rev": "{FIXTURE_REV}", "sha256": "{sha}", "deps": [] }} ] }}"#
         );
         assert!(
             super::parse_entry_json("http-extras", &siblings).is_ok(),
@@ -3497,7 +3687,7 @@ mod tests {
         use crate::CliError;
         let version = "\n[[version]]\nversion = \"1.0.0\"\nsource = \"https://example.invalid/x\"\n\
                        rev = \"a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2\"\n\
-                       sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\n";
+                       sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\ndeps = []\n";
         let too_long = "x".repeat(40);
         for hostile in [
             "",
@@ -3526,7 +3716,7 @@ mod tests {
                     "versions": [ {{ "version": "1.0.0",
                         "source": "https://example.invalid/x",
                         "rev": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
-                        "sha256": "0000000000000000000000000000000000000000000000000000000000000000" }} ] }}"#
+                        "sha256": "0000000000000000000000000000000000000000000000000000000000000000", "deps": [] }} ] }}"#
             );
             let refused = super::parse_entry_json("x", &json);
             assert!(
@@ -3920,7 +4110,7 @@ mod tests {
         format!(
             "name = \"http-extras\"\npublisher = \"tester\"\n\n[[version]]\nversion = \"1.0.0\"\n\
              source = \"https://example.invalid/http-extras\"\nrev = \"{FIXTURE_REV}\"\n\
-             sha256 = \"{}\"\ncapabilities = [\"network\"]\n",
+             sha256 = \"{}\"\ncapabilities = [\"network\"]\ndeps = []\n",
             "0".repeat(64)
         )
     }
@@ -3952,7 +4142,7 @@ mod tests {
                        source = \"https://github.com/arthurmaciel/example-package\"\n\
                        rev = \"1a2b3c4d5e6f70819a2b3c4d5e6f70819a2b3c4d\"\n\
                        sha256 = \"b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9\"\n\
-                       capabilities = [\"network\", \"clock\"]\n";
+                       capabilities = [\"network\", \"clock\"]\ndeps = []\n";
         assert!(super::parse_entry(&pn("example-package"), example).is_ok());
     }
 
@@ -3973,11 +4163,11 @@ mod tests {
         let header = closed_fixture().replace("\n\n[[version]]", "\nhomepage = \"x\"\n[[version]]");
         assert_refused(&header, 3, &EntryFault::UnknownKey("homepage".to_owned()));
         let version = format!("{}yanked = \"true\"\n", closed_fixture());
-        assert_refused(&version, 10, &EntryFault::UnknownKey("yanked".to_owned()));
+        assert_refused(&version, 11, &EntryFault::UnknownKey("yanked".to_owned()));
         let long = format!("{}{} = \"x\"\n", closed_fixture(), "k".repeat(200));
         assert_refused(
             &long,
-            10,
+            11,
             &EntryFault::UnknownKey("k".repeat(crate::line_grammar::MAX_KEY_ECHO)),
         );
     }
@@ -3987,7 +4177,7 @@ mod tests {
         let header_in_version = format!("{}publisher = \"other\"\n", closed_fixture());
         assert_refused(
             &header_in_version,
-            10,
+            11,
             &EntryFault::MisplacedKey(EntryKey::Header(HeaderKey::Publisher)),
         );
         let version_before_header = closed_fixture().replace(
@@ -4057,7 +4247,7 @@ mod tests {
         let bare_signature = format!("{}signature = {BUNDLE_JSON}\n", closed_fixture());
         assert_refused(
             &bare_signature,
-            10,
+            11,
             &EntryFault::MalformedValue(EntryKey::Version(VersionKey::Signature)),
         );
         let signed = format!("{}signature = \"{BUNDLE_JSON}\"\n", closed_fixture());
@@ -4066,9 +4256,165 @@ mod tests {
             let hidden = signed.replace("dsseEnvelope", &format!("dsse{hazard}Envelope"));
             assert_refused(
                 &hidden,
-                10,
+                11,
                 &EntryFault::MalformedValue(EntryKey::Version(VersionKey::Signature)),
             );
+        }
+    }
+
+    /// `closed_fixture` with its `deps = []` line replaced by `deps`.
+    fn with_deps(deps: &str) -> String {
+        closed_fixture().replace("deps = []\n", &format!("{deps}\n"))
+    }
+
+    /// The rendered error `text` earns, read as `http-extras`.
+    fn entry_error(text: &str) -> String {
+        super::parse_entry(&pn("http-extras"), text)
+            .err()
+            .map(|err| err.to_string())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn entry_deps_parse_by_name_and_keep_a_comma_inside_a_requirement() {
+        let text = with_deps("deps = [\"list-extra ^0.2\", \"json-core >=1.2, <2\"]");
+        let entry = super::parse_entry(&pn("http-extras"), &text).expect("deps parse");
+        let deps = entry.versions.first().map(|v| v.deps.items());
+        assert_eq!(
+            deps,
+            Some(vec![
+                "json-core >=1.2, <2".to_owned(),
+                "list-extra ^0.2".to_owned()
+            ])
+        );
+    }
+
+    #[test]
+    fn an_entry_version_without_deps_is_refused() {
+        let text = closed_fixture().replace("deps = []\n", "");
+        let rendered = entry_error(&text);
+        assert!(
+            rendered.contains("is missing `deps`"),
+            "an absent `deps` is a malformed entry, never a leaf: {rendered}"
+        );
+    }
+
+    #[test]
+    fn entry_deps_outside_their_shape_are_refused() {
+        for bad in [
+            "deps = \"json-core ^1\"",
+            "deps = [json-core ^1]",
+            "deps = [\"json-core ^1\",]",
+            "deps = [\"json-core ^1\" \"list-extra ^0.2\"]",
+            "deps = [\"\"]",
+            "deps = [\"json-core ^1]",
+        ] {
+            assert_refused(
+                &with_deps(bad),
+                10,
+                &EntryFault::MalformedValue(EntryKey::Version(VersionKey::Deps)),
+            );
+        }
+        let twice = format!("{}deps = []\n", closed_fixture());
+        assert_refused(
+            &twice,
+            11,
+            &EntryFault::DuplicateKey(EntryKey::Version(VersionKey::Deps)),
+        );
+    }
+
+    #[test]
+    fn entry_deps_items_that_are_not_a_name_and_a_requirement_are_refused() {
+        for bad in [
+            "deps = [\"json-core\"]",
+            "deps = [\"Json_Core ^1\"]",
+            "deps = [\"json-core ^^1\"]",
+            "deps = [\"json-core latest\"]",
+        ] {
+            let rendered = entry_error(&with_deps(bad));
+            assert!(
+                rendered.contains("is not a package name and a version requirement"),
+                "{bad}: {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn entry_deps_naming_one_package_twice_are_refused() {
+        let rendered = entry_error(&with_deps("deps = [\"json-core ^1\", \"json-core ^2\"]"));
+        assert!(
+            rendered.contains("names `json-core` more than once"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn entry_deps_past_the_dependency_ceiling_are_refused() {
+        let max = crate::dep_library::max_dependencies();
+        let items = |count: usize| {
+            (0..count)
+                .map(|i| format!("\"dep-{i} ^1\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        assert!(
+            super::parse_entry(
+                &pn("http-extras"),
+                &with_deps(&format!("deps = [{}]", items(max)))
+            )
+            .is_ok(),
+            "control: exactly the ceiling parses"
+        );
+        let rendered = entry_error(&with_deps(&format!("deps = [{}]", items(max + 1))));
+        assert!(
+            rendered.contains(&format!("more than {max} dependencies")),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn json_mirror_deps_are_required_and_typed() {
+        let entry = |deps: &str| {
+            format!(
+                "{{\"name\":\"http-extras\",\"publisher\":\"tester\",\"versions\":[{{\
+                 \"version\":\"1.0.0\",\"source\":\"https://example.invalid/x\",\
+                 \"rev\":\"{FIXTURE_REV}\",\"sha256\":\"{}\",\"capabilities\":[]{deps}}}]}}",
+                "0".repeat(64)
+            )
+        };
+        let parsed = super::parse_entry_json(
+            "http-extras",
+            &entry(",\"deps\":[{\"name\":\"json-core\",\"req\":\">=1.2, <2\"}]"),
+        )
+        .expect("typed deps parse");
+        assert_eq!(
+            parsed.versions.first().map(|v| v.deps.items()),
+            Some(vec!["json-core >=1.2, <2".to_owned()])
+        );
+        for (bad, needle) in [
+            ("", "missing array `deps`"),
+            (",\"deps\":{}", "missing array `deps`"),
+            (",\"deps\":[\"json-core ^1\"]", "not an object"),
+            (",\"deps\":[{\"name\":\"json-core\"}]", "not an object"),
+            (
+                ",\"deps\":[{\"name\":\"json-core\",\"req\":\"^1\",\"optional\":\"yes\"}]",
+                "not an object",
+            ),
+            (
+                ",\"deps\":[{\"name\":\"json-core\",\"req\":\"latest\"}]",
+                "is not a package name and a version requirement",
+            ),
+            (
+                ",\"deps\":[{\"name\":\"json-core\",\"req\":\"^1\"},\
+                 {\"name\":\"json-core\",\"req\":\"^2\"}]",
+                "more than once",
+            ),
+        ] {
+            let rendered = super::parse_entry_json("http-extras", &entry(bad))
+                .err()
+                .map(|err| err.to_string())
+                .unwrap_or_default();
+            assert!(rendered.contains(needle), "{bad}: {rendered}");
         }
     }
 
@@ -4077,7 +4423,7 @@ mod tests {
         let version = |v: &str, caps: &str| {
             format!(
                 "{{\"version\":\"{v}\",\"source\":\"https://example.invalid/x\",\
-                 \"rev\":\"{FIXTURE_REV}\",\"sha256\":\"{}\",\"capabilities\":[{caps}]}}",
+                 \"rev\":\"{FIXTURE_REV}\",\"sha256\":\"{}\",\"capabilities\":[{caps}],\"deps\":[]}}",
                 "0".repeat(64)
             )
         };
@@ -4119,7 +4465,7 @@ mod tests {
         let version = format!("{}sha256 = \"{}\"\n", closed_fixture(), "1".repeat(64));
         assert_refused(
             &version,
-            10,
+            11,
             &EntryFault::DuplicateKey(EntryKey::Version(VersionKey::Sha256)),
         );
     }
@@ -4133,7 +4479,7 @@ mod tests {
         assert_eq!(
             entry_refusal(&text).map(|r| (r.line(), r.fault().clone())),
             version.map(|v| (
-                crate::line_grammar::TextLine::numbered(11),
+                crate::line_grammar::TextLine::numbered(12),
                 EntryFault::DuplicateVersion(v)
             )),
         );
@@ -4186,7 +4532,7 @@ mod tests {
             format!(
                 "{{\"name\":\"http-extras\",\"publisher\":\"tester\",{top}\"versions\":[{{\
                  \"version\":\"1.0.0\",\"source\":\"https://example.invalid/x\",\
-                 \"rev\":\"{FIXTURE_REV}\",\"sha256\":\"{}\",\"capabilities\":[]{version_extra}}}]}}",
+                 \"rev\":\"{FIXTURE_REV}\",\"sha256\":\"{}\",\"deps\":[],\"capabilities\":[]{version_extra}}}]}}",
                 "0".repeat(64)
             )
         };

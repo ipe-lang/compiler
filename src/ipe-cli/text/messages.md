@@ -3492,6 +3492,18 @@ package `{name}`: {detail}
 
 package `{name}`: a `[[version]]` entry is missing `{field}`
 
+## index-dep-malformed
+
+package `{name}`: the `deps` item `{item}` is not a package name and a version requirement separated by a space
+
+## index-dep-repeated
+
+package `{name}`: the `deps` list names `{dep}` more than once
+
+## index-deps-too-many
+
+package `{name}`: the `deps` list names more than {max} dependencies
+
 ## index-entry-remedy
 
 an index entry holds only what `ipe package publish` writes; report the entry to the registry's maintainers
@@ -3527,6 +3539,10 @@ a `["…", …]` list of distinct double-quoted capability names, or `[]`
 ## index-entry-shape-signature
 
 one double-quoted bundle free of control and invisible characters
+
+## index-entry-shape-deps
+
+a `["name requirement", …]` list of double-quoted items, or `[]`
 
 ## index-entry-duplicate-key
 

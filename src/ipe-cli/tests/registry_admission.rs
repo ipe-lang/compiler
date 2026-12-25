@@ -106,7 +106,7 @@ fn fixture_index(
     std::fs::create_dir_all(&packages).expect("packages dir");
     let entry = format!(
         "name = \"{name}\"\npublisher = \"tester\"\n\n[[version]]\nversion = \"{version}\"\n\
-         source = \"{url}\"\nrev = \"{}\"\nsha256 = \"{sha256}\"\ncapabilities = [\"network\"]\n",
+         source = \"{url}\"\nrev = \"{}\"\nsha256 = \"{sha256}\"\ncapabilities = [\"network\"]\ndeps = []\n",
         head_rev(source),
     );
     std::fs::write(packages.join(format!("{name}.toml")), entry).expect("write entry");
@@ -148,6 +148,7 @@ fn version(v: &str, source: &str, rev: &str) -> EntryVersion {
             .expect("valid rev"),
         sha256: Sha256Hex::parse(&fixture_name("pkg"), VALID_SHA).expect("valid digest"),
         capabilities: BTreeSet::new(),
+        deps: ipe::index::IndexDeps::none(),
         signature: None,
     }
 }
@@ -182,7 +183,7 @@ fn schema_accepts_a_well_formed_entry() {
     let body = format!(
         "publisher = \"tester\"\n\n[[version]]\nversion = \"1.0.0\"\n\
          source = \"https://example.invalid/pkg\"\nrev = \"{VALID_REV}\"\n\
-         sha256 = \"{VALID_SHA}\"\ncapabilities = [\"network\"]\n"
+         sha256 = \"{VALID_SHA}\"\ncapabilities = [\"network\"]\ndeps = []\n"
     );
     let path = write_entry("ok", "pkg", &body);
     let parsed = index::validate_entry_file(&path).expect("a valid entry is accepted");
@@ -206,7 +207,7 @@ fn schema_denies_a_bad_sha256() {
         let body = format!(
             "publisher = \"tester\"\n\n[[version]]\nversion = \"1.0.0\"\n\
              source = \"https://example.invalid/pkg\"\nrev = \"{VALID_REV}\"\n\
-             sha256 = \"{bad}\"\ncapabilities = []\n"
+             sha256 = \"{bad}\"\ncapabilities = []\ndeps = []\n"
         );
         let path = write_entry("bad-sha", "pkg", &body);
         let err = index::validate_entry_file(&path).expect_err("a bad sha256 must be denied");
@@ -221,7 +222,7 @@ fn schema_denies_a_bad_sha256() {
 fn schema_denies_an_absent_sha256() {
     let body = format!(
         "publisher = \"tester\"\n\n[[version]]\nversion = \"1.0.0\"\n\
-         source = \"https://example.invalid/pkg\"\nrev = \"{VALID_REV}\"\ncapabilities = []\n"
+         source = \"https://example.invalid/pkg\"\nrev = \"{VALID_REV}\"\ncapabilities = []\ndeps = []\n"
     );
     let path = write_entry("no-sha", "pkg", &body);
     let err = index::validate_entry_file(&path).expect_err("an absent sha256 must be denied");
@@ -240,7 +241,7 @@ fn schema_denies_an_unpinned_rev() {
         let body = format!(
             "publisher = \"tester\"\n\n[[version]]\nversion = \"1.0.0\"\n\
              source = \"https://example.invalid/pkg\"\nrev = \"{bad}\"\n\
-             sha256 = \"{VALID_SHA}\"\ncapabilities = []\n"
+             sha256 = \"{VALID_SHA}\"\ncapabilities = []\ndeps = []\n"
         );
         let path = write_entry("bad-rev", "pkg", &body);
         let err = index::validate_entry_file(&path).expect_err("an unpinned rev must be denied");
@@ -258,7 +259,7 @@ fn schema_denies_an_injection_source() {
     for bad in ["ext::sh -c touch/**/pwned", "-oProxyCommand=evil", "fd::9"] {
         let body = format!(
             "publisher = \"tester\"\n\n[[version]]\nversion = \"1.0.0\"\n\
-             source = \"{bad}\"\nrev = \"{VALID_REV}\"\nsha256 = \"{VALID_SHA}\"\n"
+             source = \"{bad}\"\nrev = \"{VALID_REV}\"\nsha256 = \"{VALID_SHA}\"\ndeps = []\n"
         );
         let path = write_entry("inj-src", "pkg", &body);
         let err =
@@ -274,7 +275,7 @@ fn schema_denies_an_injection_source() {
 fn schema_denies_a_missing_publisher() {
     let body = format!(
         "[[version]]\nversion = \"1.0.0\"\nsource = \"https://example.invalid/pkg\"\n\
-         rev = \"{VALID_REV}\"\nsha256 = \"{VALID_SHA}\"\n"
+         rev = \"{VALID_REV}\"\nsha256 = \"{VALID_SHA}\"\ndeps = []\n"
     );
     let path = write_entry("no-pub", "pkg", &body);
     let err = index::validate_entry_file(&path).expect_err("a missing publisher must be denied");
@@ -294,7 +295,7 @@ fn schema_denies_an_unknown_capability() {
     let body = format!(
         "publisher = \"tester\"\n\n[[version]]\nversion = \"1.0.0\"\n\
          source = \"https://example.invalid/pkg\"\nrev = \"{VALID_REV}\"\n\
-         sha256 = \"{VALID_SHA}\"\ncapabilities = [\"telepathy\"]\n"
+         sha256 = \"{VALID_SHA}\"\ncapabilities = [\"telepathy\"]\ndeps = []\n"
     );
     let path = write_entry("bad-cap", "pkg", &body);
     let err = index::validate_entry_file(&path).expect_err("an unknown capability must be denied");
@@ -341,7 +342,7 @@ fn schema_denies_build_metadata() {
         let body = format!(
             "publisher = \"tester\"\n\n[[version]]\nversion = \"{raw}\"\n\
              source = \"https://example.invalid/pkg\"\nrev = \"{VALID_REV}\"\n\
-             sha256 = \"{VALID_SHA}\"\ncapabilities = []\n"
+             sha256 = \"{VALID_SHA}\"\ncapabilities = []\ndeps = []\n"
         );
         let path = write_entry("build-metadata", "pkg", &body);
         let err = index::validate_entry_file(&path).expect_err("build metadata must be denied");

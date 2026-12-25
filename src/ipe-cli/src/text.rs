@@ -2297,6 +2297,14 @@ messages! {
         "index-capability-unknown";
     /// A `[[version]]` entry missing a field.
     index_version_missing_field(name: &crate::package_name::PackageName, field) = "index-version-missing-field";
+    /// An index entry `deps` item that is not a name and a requirement.
+    index_dep_malformed(name: &crate::package_name::PackageName, item: &crate::style::TerminalSafe) =
+        "index-dep-malformed";
+    /// An index entry `deps` list naming one dependency twice.
+    index_dep_repeated(name: &crate::package_name::PackageName, dep: &crate::package_name::PackageName) =
+        "index-dep-repeated";
+    /// An index entry `deps` list past the dependency ceiling.
+    index_deps_too_many(name: &crate::package_name::PackageName, max) = "index-deps-too-many";
     /// How to recover from an index entry the reader refuses.
     index_entry_remedy = "index-entry-remedy";
     /// An index entry line outside the entry grammar.
@@ -2320,6 +2328,8 @@ messages! {
     index_entry_shape_list = "index-entry-shape-list";
     /// The shape of an index entry `signature` value.
     index_entry_shape_signature = "index-entry-shape-signature";
+    /// The shape of an index entry `deps` value.
+    index_entry_shape_deps = "index-entry-shape-deps";
     /// An index entry field repeated within one table.
     index_entry_duplicate_key(entry: &crate::package_name::PackageName, line, key, remedy) =
         "index-entry-duplicate-key";

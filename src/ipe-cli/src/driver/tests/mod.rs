@@ -4473,7 +4473,7 @@ fn write_entry(root: &Path, name: &str, versions: &[(&str, &str, &str, &str)]) {
         let _ = write!(
             text,
             "\n[[version]]\nversion = \"{ver}\"\nsource = \"{source}\"\n\
-             rev = \"{rev}\"\nsha256 = \"{sha}\"\ncapabilities = []\n"
+             rev = \"{rev}\"\nsha256 = \"{sha}\"\ncapabilities = []\ndeps = []\n"
         );
     }
     std::fs::write(pkgs.join(format!("{name}.toml")), text).expect("write entry");
@@ -4744,7 +4744,7 @@ fn audit_entry_rejects_on_hash_mismatch() {
         "name = \"testlib\"\npublisher = \"tester\"\n\n[[version]]\n\
          version = \"1.0.0\"\nsource = \"{url}\"\nrev = \"{rev}\"\n\
          sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\n\
-         capabilities = []\n"
+         capabilities = []\ndeps = []\n"
     );
     std::fs::write(pkgs.join("testlib.toml"), entry_text).expect("write entry");
 
@@ -6110,7 +6110,7 @@ fn audited_version(
     std::fs::create_dir_all(&packages).expect("packages dir");
     let entry = format!(
         "name = \"audited\"\npublisher = \"tester\"\n\n[[version]]\nversion = \"1.0.0\"\n\
-         source = \"{url}\"\nrev = \"{}\"\nsha256 = \"{sha256}\"\ncapabilities = []\n",
+         source = \"{url}\"\nrev = \"{}\"\nsha256 = \"{sha256}\"\ncapabilities = []\ndeps = []\n",
         rev.trim(),
     );
     std::fs::write(packages.join("audited.toml"), entry).expect("write entry");

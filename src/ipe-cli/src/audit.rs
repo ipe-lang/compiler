@@ -292,6 +292,8 @@ pub struct AuditedPackage {
     digest: Sha256Hex,
     /// The control model and the inferred capability set, disclosed to consumers.
     disclosure: Disclosure,
+    /// The index dependencies the audited manifest declares.
+    deps: crate::index::IndexDeps,
     /// The native Tier-2 disposition.
     tier2: crate::audit_native::Tier2Outcome,
 }
@@ -307,6 +309,42 @@ impl AuditedPackage {
     #[must_use]
     pub const fn capabilities(&self) -> &BTreeSet<Capability> {
         self.disclosure.capabilities()
+    }
+
+    /// The index dependencies the audited manifest declares: an entry's `deps`.
+    #[must_use]
+    pub const fn deps(&self) -> &crate::index::IndexDeps {
+        &self.deps
+    }
+
+    /// Refuse an index entry whose recorded `deps` are not the audited manifest's.
+    ///
+    /// A solver picks a version by the entry's `deps` before it fetches the
+    /// tree, so the record must be the pinned manifest's own declarations.
+    ///
+    /// # Errors
+    /// [`CliError::PackageAudit`] with [`Check::SupplyChain`] when they differ.
+    pub fn refuse_other_deps(&self, recorded: &crate::index::IndexDeps) -> Result<(), CliError> {
+        if recorded == self.deps() {
+            return Ok(());
+        }
+        let words = |deps: &crate::index::IndexDeps| {
+            if deps.is_empty() {
+                "none".to_owned()
+            } else {
+                deps.items().join(", ")
+            }
+        };
+        Err(reject(
+            Check::SupplyChain,
+            format!(
+                "the entry's recorded `deps` are not the index dependencies its pinned \
+                 `package.ipe` declares — the index records the manifest's own edges, never a \
+                 submitted claim.\n  recorded: {}\n  declared: {}",
+                words(recorded),
+                words(self.deps())
+            ),
+        ))
     }
 
     /// Refuse an index entry whose recorded `capabilities` are not the audited set.
@@ -346,13 +384,25 @@ impl AuditedPackage {
     /// An audited package with the given digest and capabilities, for a consumer's unit test.
     #[cfg(test)]
     #[must_use]
-    pub const fn for_test(digest: Sha256Hex, capabilities: BTreeSet<Capability>) -> Self {
+    pub fn for_test(digest: Sha256Hex, capabilities: BTreeSet<Capability>) -> Self {
+        Self::for_test_with_deps(digest, capabilities, crate::index::IndexDeps::none())
+    }
+
+    /// [`Self::for_test`] with the audited manifest declaring `deps`.
+    #[cfg(test)]
+    #[must_use]
+    pub const fn for_test_with_deps(
+        digest: Sha256Hex,
+        capabilities: BTreeSet<Capability>,
+        deps: crate::index::IndexDeps,
+    ) -> Self {
         Self {
             digest,
             disclosure: Disclosure {
                 control_model: ControlModelDisclosure::NotApplicable,
                 capabilities,
             },
+            deps,
             tier2: crate::audit_native::Tier2Outcome::SkippedPureIpe,
         }
     }
@@ -594,6 +644,7 @@ fn audit_gate(
     Ok(AuditedPackage {
         digest: reprove_tree(&prepared.snapshot)?,
         disclosure,
+        deps: crate::index::IndexDeps::of_declared(manifest.declared()),
         tier2,
     })
 }
@@ -2652,6 +2703,7 @@ mod tests {
             &Ok(AuditedPackage {
                 digest: test_digest(),
                 disclosure,
+                deps: crate::index::IndexDeps::none(),
                 tier2: Tier2Outcome::SkippedPureIpe,
             }),
         );
@@ -3283,6 +3335,7 @@ mod tests {
             &Ok(AuditedPackage {
                 digest: test_digest(),
                 disclosure,
+                deps: crate::index::IndexDeps::none(),
                 tier2: crate::audit_native::Tier2Outcome::SkippedPureIpe,
             }),
         );
@@ -3799,7 +3852,7 @@ mod tests {
              version = \"0.0.0-smoke.1\"\n\
              source = \"https://github.com/example/test-pkg\"\n\
              rev = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n\
-             sha256 = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n",
+             sha256 = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\ndeps = []\n",
         )
         .expect("write baseline entry");
 
@@ -3858,7 +3911,7 @@ mod tests {
                  version = \"{version}\"\n\
                  source = \"https://github.com/example/test-pkg\"\n\
                  rev = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n\
-                 sha256 = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n"
+                 sha256 = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\ndeps = []\n"
             );
         }
         std::fs::write(pkgs.join("test-pkg.toml"), body).expect("write index entry");
@@ -4106,6 +4159,38 @@ mod tests {
                     Err(CliError::PackageAudit(r)) if r.check == Check::Capability
                 ),
                 "a recorded set {lie:?} other than the audited one is refused"
+            );
+        }
+    }
+
+    /// An entry recording other `deps` than the audited manifest declares is refused.
+    #[test]
+    fn audited_deps_refuse_a_different_record() {
+        let deps = |items: &[(&str, &str)]| {
+            crate::index::IndexDeps::for_test(items).expect("fixture deps parse")
+        };
+        let audited = AuditedPackage::for_test_with_deps(
+            test_digest(),
+            BTreeSet::new(),
+            deps(&[("json-core", "^1.0")]),
+        );
+        assert!(
+            audited
+                .refuse_other_deps(&deps(&[("json-core", "^1.0")]))
+                .is_ok(),
+            "control: the declared deps are admitted"
+        );
+        for lie in [
+            deps(&[]),
+            deps(&[("json-core", "^2.0")]),
+            deps(&[("json-core", "^1.0"), ("list-extra", "^0.2")]),
+        ] {
+            assert!(
+                matches!(
+                    audited.refuse_other_deps(&lie),
+                    Err(CliError::PackageAudit(r)) if r.check == Check::SupplyChain
+                ),
+                "a recorded list {lie:?} other than the declared one is refused"
             );
         }
     }

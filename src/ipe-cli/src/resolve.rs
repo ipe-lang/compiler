@@ -1294,7 +1294,7 @@ mod tests {
         std::fs::create_dir_all(&packages).expect("packages dir");
         let entry = format!(
             "name = \"{name}\"\npublisher = \"tester\"\n\n[[version]]\nversion = \"1.0.0\"\n\
-             source = \"{}\"\nrev = \"{}\"\nsha256 = \"{sha256}\"\ncapabilities = []\n",
+             source = \"{}\"\nrev = \"{}\"\nsha256 = \"{sha256}\"\ncapabilities = []\ndeps = []\n",
             url.as_str(),
             head_rev(source),
         );

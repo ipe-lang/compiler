@@ -190,7 +190,7 @@ fn add_resolves_a_rev_held_alive_only_by_a_tag() {
     std::fs::create_dir_all(&packages).expect("packages dir");
     let entry = format!(
         "name = \"http-extras\"\npublisher = \"tester\"\n\n[[version]]\nversion = \"1.2.0\"\n\
-         source = \"{url}\"\nrev = \"{pinned}\"\nsha256 = \"{sha}\"\ncapabilities = [\"network\"]\n",
+         source = \"{url}\"\nrev = \"{pinned}\"\nsha256 = \"{sha}\"\ncapabilities = [\"network\"]\ndeps = []\n",
     );
     std::fs::write(packages.join("http-extras.toml"), entry).expect("write entry");
     let proj = scaffold_project("tagged");
@@ -268,7 +268,7 @@ fn an_index_with_a_local_source_adds_nothing() {
         let recorded = raw.replace('\\', "\\\\");
         let entry = format!(
             "name = \"http-extras\"\npublisher = \"tester\"\n\n[[version]]\nversion = \"1.2.0\"\n\
-             source = \"{recorded}\"\nrev = \"{}\"\nsha256 = \"{sha}\"\ncapabilities = []\n",
+             source = \"{recorded}\"\nrev = \"{}\"\nsha256 = \"{sha}\"\ncapabilities = []\ndeps = []\n",
             head_rev(&source),
         );
         std::fs::write(packages.join("http-extras.toml"), entry).expect("write entry");
