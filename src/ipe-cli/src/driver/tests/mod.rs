@@ -2767,6 +2767,93 @@ fn ir_cache_hit_reuses_lowered_program_across_a_db_driver_only_edit() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+/// Two copies of one project, built through one shared build cache, each emit
+/// their own crate identity: the second never takes the first copy's entry
+/// under the wrong name.
+#[cfg(unix)] // a cache hit needs a file identity check
+#[test]
+fn shared_cache_keeps_identity() {
+    const MAIN: &str = "module Main exposing (main)\n\nimport Ipe.Io as Io\nimport Lib exposing (label)\n\nmain : Task Error ()\nmain =\n    Io.println label\n";
+    const LIB: &str = "module Lib exposing (label)\n\nlabel : String\nlabel = \"ok\"\n";
+
+    let runtime = RuntimeSource::Embedded;
+    let tmp =
+        ipe_test_temp::temp_root().join(format!("ipec-cache-identity-{}", std::process::id()));
+    let cache_dir = tmp.join("cache");
+    let cache_site = crate::cache::CacheSite::Explicit(cache_dir.clone());
+    let _ = fs::remove_dir_all(&tmp);
+
+    let tree = crate::project_root::SourceTree::main(MAIN)
+        .named("settings-app")
+        .module("Lib", LIB);
+    let fixtures = [
+        crate::RootFixture::from_tree(&tree).expect("first copy"),
+        crate::RootFixture::from_tree(&tree).expect("second copy"),
+    ];
+
+    let mut builds = Vec::new();
+    for (index, fixture) in fixtures.iter().enumerate() {
+        let manifest_path = fixture.manifest_path();
+        let manifest = project::parse_manifest(&manifest_path).expect("manifest parses");
+        let mut sources = BTreeMap::new();
+        let mut discovered = Vec::new();
+        for module in ["Main", "Lib"] {
+            let file = fixture.path().join("src").join(format!("{module}.ipe"));
+            let text = fs::read_to_string(&file).expect("read module");
+            sources.insert(vec![module.to_owned()], (file.clone(), text));
+            discovered.push(project::DiscoveredModule::user(
+                file,
+                vec![module.to_owned()],
+            ));
+        }
+        let out = tmp.join(format!("out{index}"));
+        let (result, outcome) = compile_modules_observed(
+            sources,
+            discovered,
+            crate::project::CompiledDeps::none(),
+            &["Main".to_owned()],
+            &emit_target(&out),
+            &runtime,
+            &manifest_path,
+            &served(&manifest, &manifest_path),
+            Some(&cache_site),
+            BuildOptions::default(),
+        );
+        assert!(result.is_ok(), "copy {index} compiles: {:?}", result.err());
+        if index == 0 {
+            assert!(
+                find_single_cache_entry(&cache_dir).is_some(),
+                "the first copy populates the shared cache"
+            );
+        }
+        let cargo = fs::read_to_string(out.join("Cargo.toml")).expect("emitted Cargo.toml");
+        let canonical = fs::canonicalize(fixture.path()).expect("canonical project dir");
+        let identity = ipe_backend_rust::crate_identity(
+            &ipe_backend_rust::sanitize_cargo_name("settings-app"),
+            &canonical,
+        )
+        .as_str()
+        .to_owned();
+        assert!(
+            cargo.contains(&format!("\nname = \"{identity}\"\n")),
+            "copy {index} is named by its own identity `{identity}`:\n{cargo}"
+        );
+        builds.push((identity, outcome));
+    }
+    let _ = fs::remove_dir_all(&tmp);
+
+    assert_ne!(
+        builds.first().map(|(identity, _)| identity),
+        builds.get(1).map(|(identity, _)| identity),
+        "two copies share one identity"
+    );
+    assert_ne!(
+        builds.get(1).map(|&(_, outcome)| outcome),
+        Some(CacheOutcome::Hit),
+        "the second copy reused the first copy's entry"
+    );
+}
+
 /// **The IR-tier end-to-end tamper proof**, mirroring
 /// [`on_disk_cache_hit_serves_a_tampered_entry_verbatim`] one tier
 /// earlier: compile once (populates BOTH tiers), tamper the ON-DISK
@@ -6883,6 +6970,55 @@ fn release_eject_gates_debug() {
         "a release eject refuses Debug.log with IPE-L0140: {result:?}"
     );
     assert!(!written, "a refused eject writes no project");
+}
+
+/// Eject a fresh one-module project named `name`, returning the ejected
+/// `Cargo.toml` and whether the tree holds an ipe build cache.
+fn eject_named(name: &str) -> (String, bool) {
+    let tmp = ipe_test_temp::temp_root().join(format!(
+        "ipec-release-eject-named-{name}-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(tmp.join("src")).expect("create project dir");
+    fs::write(
+        tmp.join("package.ipe"),
+        format!("module Package exposing (package)\n\n\npackage =\n    {{ name = \"{name}\" }}\n"),
+    )
+    .expect("write package.ipe");
+    fs::write(tmp.join("src").join("Main.ipe"), RUNNABLE_MAIN).expect("write Main.ipe");
+    let out = tmp.join("ejected");
+    let project = tmp.to_string_lossy().into_owned();
+    let out_arg = out.to_string_lossy().into_owned();
+    let result = run_argv(&["release", "eject", &project, "--out", &out_arg]);
+    let manifest = fs::read_to_string(out.join("Cargo.toml"));
+    let cached = out.join(crate::cache::CACHE_DIR_NAME).exists();
+    let _ = fs::remove_dir_all(&tmp);
+    assert!(result.is_ok(), "eject of `{name}` succeeds: {result:?}");
+    (manifest.expect("ejected Cargo.toml"), cached)
+}
+
+/// An ejected project is named after the project and carries no ipe build cache.
+#[test]
+fn release_eject_names_the_crate_after_the_project() {
+    let (manifest, cached) = eject_named("eject-webapp");
+    assert!(
+        manifest.contains("\nname = \"eject-webapp\"\n"),
+        "the package is named after the project, with no suffix:\n{manifest}"
+    );
+    assert!(!cached, "an ejected project carries no ipe build cache");
+}
+
+/// A project named like a crate it can depend on does not take that crate's name.
+#[test]
+fn release_eject_suffixes_a_name_a_pinned_crate_holds() {
+    for name in ["serde", "serde-json"] {
+        let (manifest, _) = eject_named(name);
+        assert!(
+            manifest.contains(&format!("\nname = \"{name}-app\"\n")),
+            "`{name}` is a pinned crate's name:\n{manifest}"
+        );
+    }
 }
 
 /// Assert `ipe <args>` refuses with [`CliError::NoRunForm`] for `target`.

@@ -18,8 +18,8 @@ use ipe_runtime_rust::encoding::{FrameOriginEntries, FrameOriginEntry};
 pub enum CrateName {
     /// A single-file build with no manifest: the fixed `ipe-app` name.
     SingleFile,
-    /// A single-file build whose caller pinned a unique name
-    /// (`IPE_EMIT_PACKAGE_NAME`).
+    /// A name fixed by the caller: `IPE_EMIT_PACKAGE_NAME` for a single-file
+    /// build, or the project's own name for a tree handed to its owner.
     Pinned(CargoPackageName),
     /// A manifest project: the sanitized name joined with the project's
     /// canonical-path digest, built only by [`crate::crate_identity`].

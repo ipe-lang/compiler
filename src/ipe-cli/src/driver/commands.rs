@@ -1752,6 +1752,7 @@ pub fn run_eject(rest: &[String]) -> Result<(), CliError> {
 /// source (`tree_shake_vendored = true`). Static/wasm options stay at their
 /// defaults — eject is the plain native standalone shape. It vendors the
 /// compiler's embedded runtime only ([`runtime_embed::RuntimeOrigin::Release`]).
+/// The tree is named after the project and carries no ipe build cache.
 pub(super) fn eject_options() -> BuildOptions {
     BuildOptions {
         intent: Verb::RELEASE_EJECT.intent(),

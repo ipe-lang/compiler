@@ -272,8 +272,9 @@ fn loose_emit_settings(
 /// is the one constructor of [`ipe_backend_rust::EmitHost::WebView`], and it
 /// is reached only with a [`crate::delivery::WebViewProof`]. A scratch
 /// emission is the test runner, named by the fixed
-/// [`ipe_backend_rust::CrateName::Test`]; every other emission is named by the
-/// project's identity.
+/// [`ipe_backend_rust::CrateName::Test`]; a tree handed to its owner is named
+/// after the project ([`handed_over_crate_name`]); every other emission is named
+/// by the project's identity.
 fn manifest_emit_settings(
     manifest: &project::ProjectManifest,
     manifest_path: &Path,
@@ -289,7 +290,8 @@ fn manifest_emit_settings(
         // Consumed by the compile core and the write step, not by emit settings.
         static_plan: _,
         runtime_emit: _,
-        tree_shake_vendored: _,
+        // Set only for a tree handed to its owner (`ipe release eject`).
+        tree_shake_vendored,
         runtime_origin: _,
     } = options;
     // The emitted crate identity is uniquified per project so two projects
@@ -298,6 +300,9 @@ fn manifest_emit_settings(
     // directory, so the identity is stable across runs yet distinct per real
     // project location; a symlink/`..` alias resolves to the same slot.
     let crate_name = match role {
+        runtime_embed::BundleRole::Out if *tree_shake_vendored => {
+            handed_over_crate_name(manifest.name.as_str())
+        }
         runtime_embed::BundleRole::Out => {
             ipe_backend_rust::CrateName::Identity(ipe_backend_rust::crate_identity(
                 &ipe_backend_rust::sanitize_cargo_name(manifest.name.as_str()),
@@ -356,6 +361,24 @@ fn manifest_emit_settings(
         host,
         intent: *intent,
     }
+}
+
+/// The package and binary name of a tree handed to its owner: the project's own.
+///
+/// The name takes an `-app` suffix when a crate of the pinned dependency set
+/// holds it, so the package never shares a name with a crate it can depend on.
+/// An unreadable set takes the suffix too.
+fn handed_over_crate_name(project: &str) -> ipe_backend_rust::CrateName {
+    let name = ipe_backend_rust::CargoPackageName::sanitize(project);
+    let taken = crate::pinned_deps::pinned_set().map_or_else(
+        |_| true,
+        |set| set.holds(name.as_str()) || set.holds(&name.as_str().replace('-', "_")),
+    );
+    ipe_backend_rust::CrateName::Pinned(if taken {
+        ipe_backend_rust::CargoPackageName::sanitize(&format!("{}-app", name.as_str()))
+    } else {
+        name
+    })
 }
 
 /// The trusted-frames reach a build of `settings` reports.
@@ -1365,7 +1388,9 @@ fn compile_source_set_here(
     // The dependency-model flag also changes emit shape without changing the
     // Ipê sources, so a cache keyed only on sources must not serve a
     // cross-model artifact: disable the caches when the dep model is active.
-    let cache_site = if ffi_emit.is_some() || runtime_dep.is_some() {
+    // A tree handed to its owner carries no build cache either: the default one
+    // sits inside the output directory.
+    let cache_site = if ffi_emit.is_some() || runtime_dep.is_some() || options.tree_shake_vendored {
         None
     } else {
         cache_site

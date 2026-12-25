@@ -1,8 +1,8 @@
 //! Every build path emits with the settings its project declares.
 //!
-//! A split (multi-home) project, a dependency-model desktop build and a shared
-//! build cache each once dropped a setting the single-file emit applied: the
-//! debugger codec, the desktop window title, or the per-project crate identity.
+//! A split (multi-home) project and a dependency-model desktop build carry
+//! every setting a single-file emit applies: the debugger codec, the desktop
+//! window title and the per-project crate identity.
 //! Each test here builds the way production does and reads the emitted text.
 
 use std::error::Error;
@@ -128,38 +128,6 @@ fn identity_of(dir: &Path) -> Result<String, BoxError> {
     )
 }
 
-/// The `[package] name` line of the emitted `Cargo.toml` under `out`.
-fn package_name_line(out: &Path) -> Result<String, BoxError> {
-    let cargo = std::fs::read_to_string(out.join("Cargo.toml"))?;
-    cargo
-        .lines()
-        .find(|line| line.starts_with("name = "))
-        .map(str::to_owned)
-        .ok_or_else(|| -> BoxError { format!("{}: no package name", out.display()).into() })
-}
-
-/// The number of emitted-project cache entries under `cache`.
-fn cache_entries(cache: &Path) -> usize {
-    let mut count = 0;
-    let mut work = vec![cache.to_path_buf()];
-    while let Some(dir) = work.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                work.push(path);
-            } else if path.to_string_lossy().ends_with(".json")
-                && !path.to_string_lossy().ends_with(".ir.json")
-            {
-                count += 1;
-            }
-        }
-    }
-    count
-}
-
 /// The emitted program under `out`: `src/main.rs` and every module file, since
 /// `ipe_main` sits in the entry's module file when the program has more than
 /// one home.
@@ -272,45 +240,6 @@ fn split_name_is_identity() -> Result<(), BoxError> {
     let name = built.crate_name()?;
     let _ = std::fs::remove_dir_all(&out);
     assert_eq!(name, identity_of(fixture.path())?);
-    Ok(())
-}
-
-/// Two copies of one project, ejected through one shared build cache, each
-/// emit their own crate identity: the second is a cache miss, never the first
-/// copy's entry under the wrong name.
-#[test]
-fn shared_cache_keeps_identity() -> Result<(), BoxError> {
-    let first = ipe::RootFixture::from_tree(&split_tree())?;
-    let second = ipe::RootFixture::from_tree(&split_tree())?;
-    let base = scratch("shared_cache_keeps_identity");
-    let cache = base.join("cache");
-    std::fs::create_dir_all(&cache)?;
-    let envs: [(&str, &OsStr); 2] = [
-        ("IPE_RUNTIME_VENDORED", OsStr::new("1")),
-        ("IPE_BUILD_CACHE_DIR", cache.as_os_str()),
-    ];
-    let mut names = Vec::new();
-    for (index, fixture) in [&first, &second].into_iter().enumerate() {
-        let out = base.join(format!("eject{index}"));
-        run_ipe(
-            &[
-                OsStr::new("release"),
-                OsStr::new("eject"),
-                fixture.path().as_os_str(),
-                OsStr::new("--out"),
-                out.as_os_str(),
-            ],
-            &envs,
-        )?;
-        names.push((package_name_line(&out)?, identity_of(fixture.path())?));
-    }
-    let entries = cache_entries(&cache);
-    let _ = std::fs::remove_dir_all(&base);
-    for (line, identity) in &names {
-        assert_eq!(line, &format!("name = \"{identity}\""));
-    }
-    assert_ne!(names.first(), names.get(1), "two copies share one identity");
-    assert_eq!(entries, 2, "the second copy reused the first copy's entry");
     Ok(())
 }
 
