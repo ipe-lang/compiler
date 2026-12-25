@@ -1,12 +1,15 @@
 Build the production artifact (cached), then run exactly that artifact, jailed to its capabilities.
 
 ```
-ipe release run [<dir>|<artifact-dir>]
+ipe release run [<dir>|<artifact-dir>] [<shape>] [<runtime>] [<host>]
 ```
 
 ## Arguments
 
 - `[<dir>|<artifact-dir>]` — a project directory (default: the current directory), or a built artifact directory holding `ipe-wrapper`; an artifact directory runs as built, so it takes no build options
+- `[<shape>]` — derived from `main` and, if written, only cross-checked
+- `[<runtime>]` — web only: `web` = served (the unnamed default), `web client` = self-contained browser client
+- `[<host>]` — web only: desktop, ios or android
 
 ## Notes
 
