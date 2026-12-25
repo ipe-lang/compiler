@@ -1,6 +1,6 @@
 //! Security advisory database — reader and dependency-audit check.
 //!
-//! The registry (`arthurmaciel/ipe-registry`) hosts advisory files at
+//! The registry (`ipe-lang/registry`) hosts advisory files at
 //! `advisories/<pkg>/<id>.toml`.  Each file is one advisory record:
 //! a package name, an affected version range ([`semver::VersionReq`]), a
 //! severity, a unique id, a short description, and an optional fixed-in

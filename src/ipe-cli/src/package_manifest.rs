@@ -2907,12 +2907,32 @@ fn remove_from_list(text: &str, items: &[Expr], found: &LocatedDep) -> String {
     } else if let Some(next) = items.get(idx + 1) {
         (lo, next.span.lo as usize)
     } else {
-        (lo, hi)
+        sole_entry_cut(text, lo, hi)
     };
     let (Some(before), Some(after)) = (text.get(..cut_lo), text.get(cut_hi..)) else {
         return splice(text, found.entry, "");
     };
     format!("{before}{after}")
+}
+
+/// The byte range to cut when the entry at `[lo, hi)` is a list's only one:
+/// the whole interior between `[` and `]` when only blanks surround the entry,
+/// so the list reads back as `[]` — the shape an add into an empty list starts
+/// from. Anything else around it (a comment) is the author's and stays; only
+/// the entry goes.
+fn sole_entry_cut(text: &str, lo: usize, hi: usize) -> (usize, usize) {
+    let blank = |s: &str| s.chars().all(char::is_whitespace);
+    let open = text.get(..lo).and_then(|s| s.rfind('['));
+    let close = text.get(hi..).and_then(|s| s.find(']')).map(|i| hi + i);
+    match (open, close) {
+        (Some(open), Some(close))
+            if text.get(open + 1..lo).is_some_and(blank)
+                && text.get(hi..close).is_some_and(blank) =>
+        {
+            (open + 1, close)
+        }
+        _ => (lo, hi),
+    }
 }
 
 /// Insert a brand-new `dependencies = [ dep "…" "…" ]` field before the closing
@@ -5347,6 +5367,47 @@ mod tests {
         assert_eq!(text, source, "removing an absent dep changes nothing");
         let m = reparsed.expect("re-parses");
         assert_eq!(m.declared().len(), 1);
+    }
+
+    #[test]
+    fn removing_the_only_dep_leaves_an_empty_list() {
+        // `ipe add` into `[]` writes `[ dep … ]`; removing it gives `[]` back,
+        // never a list holding only blanks.
+        let source = format!(
+            "{MANIFEST_HEADER}package : Package\npackage =\n    {{ name = \"app\"\n\
+             \x20   , dependencies =\n\
+             \x20       [ dep \"only\" \"*\" ]\n    }}\n"
+        );
+        let (text, reparsed) = write_and_read_manifest("writer_remove_only", &source, |p| {
+            remove_manifest_dependency(p, "only")
+        });
+        assert!(
+            text.contains("    , dependencies =\n        []\n"),
+            "the list is empty: {text}"
+        );
+        let m = reparsed.expect("re-parses after remove");
+        assert_eq!(m.declared().len(), 0);
+    }
+
+    #[test]
+    fn removing_the_only_dep_keeps_an_author_comment() {
+        let source = format!(
+            "{MANIFEST_HEADER}package : Package\npackage =\n    {{ name = \"app\"\n\
+             \x20   , dependencies =\n\
+             \x20       [ -- pinned for the demo\n\
+             \x20         dep \"only\" \"*\"\n\
+             \x20       ]\n    }}\n"
+        );
+        let (text, reparsed) =
+            write_and_read_manifest("writer_remove_only_comment", &source, |p| {
+                remove_manifest_dependency(p, "only")
+            });
+        assert!(
+            text.contains("-- pinned for the demo"),
+            "comment kept: {text}"
+        );
+        assert!(!text.contains("\"only\""), "the entry is gone: {text}");
+        assert_eq!(reparsed.expect("re-parses").declared().len(), 0);
     }
 
     /// The `rustDependencies` spec pinned at `pin` with `features`.

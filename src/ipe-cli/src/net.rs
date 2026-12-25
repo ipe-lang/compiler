@@ -270,13 +270,52 @@ pub fn get(url: &HttpsUrl) -> Option<String> {
 /// GitHub API media type.
 #[must_use]
 pub fn get_with_accept(url: &HttpsUrl, accept: &str) -> Option<String> {
-    let response = agent(Duration::from_secs(5))
+    get_resource(url, accept).into_body()
+}
+
+/// What a GET of one resource answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Got {
+    /// A 2xx answer whose body was read whole as UTF-8 text.
+    Body(String),
+    /// The server answered 404: it holds no such resource.
+    Absent,
+    /// No usable answer: DNS, connect, TLS, a redirect off `https://`, the
+    /// timeout, any other status, an oversized body, or a body that is not UTF-8.
+    Failed,
+}
+
+impl Got {
+    /// The body of a 2xx answer; `None` for an absent resource or a failure.
+    #[must_use]
+    pub fn into_body(self) -> Option<String> {
+        match self {
+            Self::Body(body) => Some(body),
+            Self::Absent | Self::Failed => None,
+        }
+    }
+}
+
+/// GET `url` as [`get_with_accept`] does, keeping a 404 apart from a failure.
+///
+/// A caller that reports an absent resource differently from an unreachable
+/// server reads the [`Got`]; one that only degrades reads [`get_with_accept`].
+#[must_use]
+pub fn get_resource(url: &HttpsUrl, accept: &str) -> Got {
+    agent(Duration::from_secs(5))
         .get(url.as_str())
         .header("User-Agent", "ipe-cli")
         .header("Accept", accept)
         .call()
-        .ok()?;
-    success_body(response)
+        .map_or(Got::Failed, resource_body)
+}
+
+/// The [`Got`] of `response`: its body when 2xx, [`Got::Absent`] for a 404.
+fn resource_body(response: ureq::http::Response<ureq::Body>) -> Got {
+    if response.status() == ureq::http::StatusCode::NOT_FOUND {
+        return Got::Absent;
+    }
+    success_body(response).map_or(Got::Failed, Got::Body)
 }
 
 /// The body of a 2xx `response` as UTF-8 text; `None` for any other status,
@@ -417,6 +456,25 @@ mod tests {
                 "status {status} must be refused"
             );
         }
+    }
+
+    /// Only a 404 reads as absent; every other refused status is a failure, so
+    /// an outage is never reported as a missing resource.
+    #[test]
+    fn a_404_is_absent_and_every_other_refusal_failed() {
+        assert_eq!(
+            resource_body(response(200, b"ok")),
+            Got::Body("ok".to_owned())
+        );
+        assert_eq!(resource_body(response(404, b"gone")), Got::Absent);
+        for status in [301, 400, 403, 410, 429, 500, 503] {
+            assert_eq!(
+                resource_body(response(status, b"body")),
+                Got::Failed,
+                "status {status} is a failure, not an absence"
+            );
+        }
+        assert_eq!(resource_body(response(200, &[0xff, 0xfe])), Got::Failed);
     }
 
     #[test]

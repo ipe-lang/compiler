@@ -1,10 +1,10 @@
 //! The registry Pages read-path: an HTTP fast-path over the static
-//! `ipe-registry` GitHub Pages API, with a git-checkout fallback.
+//! registry GitHub Pages API, with a git-checkout fallback.
 //!
-//! The authoritative registry is a git repository (`arthurmaciel/ipe-registry`)
+//! The authoritative registry is a git repository (`ipe-lang/registry`)
 //! holding one `packages/<name>.toml` per package and one advisory TOML per
 //! advisory. A `pages.yml` Action mirrors that tree to a static JSON read API at
-//! `IPE_REGISTRY_URL` (default `https://arthurmaciel.github.io/ipe-registry`):
+//! `IPE_REGISTRY_URL` (default `https://ipe-lang.github.io/registry`):
 //! `/packages/<name>.json`, `/advisories/index.json`, `/advisories/<id>.json`.
 //!
 //! # The fast-path is an optimisation, never the trust root
@@ -31,14 +31,16 @@ use std::path::Path;
 use crate::CliError;
 use crate::advisory::Advisory;
 use crate::index::{self, IndexEntry};
-use crate::net::{HttpsUrl, UrlError};
+use crate::net::{Got, HttpsUrl, UrlError};
 
 /// The environment variable naming the registry's static Pages read API base URL.
 const REGISTRY_URL_ENV: &str = ipe_env::registry::REGISTRY_URL.name();
 
 /// The default registry Pages read API base URL when [`REGISTRY_URL_ENV`] is
-/// unset — the GitHub Pages site generated from `arthurmaciel/ipe-registry`.
-const DEFAULT_REGISTRY_URL: &str = "https://arthurmaciel.github.io/ipe-registry";
+/// unset — the GitHub Pages site generated from `ipe-lang/registry`. The
+/// documented default of [`ipe_env::registry::REGISTRY_URL`] is the one source,
+/// so the reference docs and the fetched base cannot drift apart.
+const DEFAULT_REGISTRY_URL: &str = ipe_env::registry::REGISTRY_URL.doc().default;
 
 /// The `Accept` media type for the static JSON read API.
 const JSON_ACCEPT: &str = "application/json";
@@ -197,18 +199,18 @@ pub fn registry_source() -> Result<RegistrySource, CliError> {
     }
 }
 
-/// A fetcher: given an absolute `https://` URL, return the response body, or
-/// `None`.
+/// A fetcher: given an absolute `https://` URL, return what the server
+/// answered ([`Got`]): the body, a 404, or a failure (offline, DNS, TLS, any
+/// other status, timeout).
 ///
-/// `None` signals any failure (offline, DNS, TLS, non-2xx, timeout). The
-/// production fetcher is [`net_fetch`]; tests inject a stub so the read-path and
-/// fallback logic are exercised without real HTTP.
-pub type Fetch<'a> = &'a dyn Fn(&HttpsUrl) -> Option<String>;
+/// The production fetcher is [`net_fetch`]; tests inject a stub so the
+/// read-path and fallback logic are exercised without real HTTP.
+pub type Fetch<'a> = &'a dyn Fn(&HttpsUrl) -> Got;
 
 /// The production fetcher: a blocking JSON GET through [`crate::net`].
 #[must_use]
-pub fn net_fetch(url: &HttpsUrl) -> Option<String> {
-    crate::net::get_with_accept(url, JSON_ACCEPT)
+pub fn net_fetch(url: &HttpsUrl) -> Got {
+    crate::net::get_resource(url, JSON_ACCEPT)
 }
 
 /// Read the index entry for `name`, preferring the Pages HTTP fast-path and
@@ -223,8 +225,10 @@ pub fn net_fetch(url: &HttpsUrl) -> Option<String> {
 /// [`CliError::Resolve`] when BOTH the fast-path declines (or is malformed) AND
 /// the git-checkout reader cannot produce the entry — the same error the
 /// git-only reader would have returned, so an absent package is still an honest
-/// "not in the index". [`CliError::Usage`] when [`REGISTRY_URL_ENV`] is neither
-/// empty nor an `https://` base URL.
+/// "not in the index"; when the registry gave no readable answer and there is
+/// no checkout at all, a [`CliError::Resolve`] naming the registry instead, so
+/// an outage never reads as a missing package. [`CliError::Usage`] when
+/// [`REGISTRY_URL_ENV`] is neither empty nor an `https://` base URL.
 pub fn read_entry_via_pages(name: &str, index_root: &Path) -> Result<IndexEntry, CliError> {
     read_entry_via_pages_with(name, index_root, &registry_source()?, &net_fetch)
 }
@@ -237,17 +241,30 @@ pub fn read_entry_via_pages(name: &str, index_root: &Path) -> Result<IndexEntry,
 ///
 /// # Errors
 /// [`CliError::Resolve`] when the fast-path declines (or is malformed) AND the
-/// git-checkout reader cannot produce the entry.
+/// git-checkout reader cannot produce the entry; when the registry gave no
+/// readable answer and `index_root` holds no checkout, the error names the
+/// registry rather than calling the package absent.
 pub fn read_entry_via_pages_with(
     name: &str,
     index_root: &Path,
     source: &RegistrySource,
     fetch: Fetch<'_>,
 ) -> Result<IndexEntry, CliError> {
-    if let RegistrySource::Pages(base) = source
-        && let Some(entry) = try_pages_entry(name, base, fetch)
-    {
-        return Ok(entry);
+    if let RegistrySource::Pages(base) = source {
+        match try_pages_entry(name, base, fetch) {
+            PagesEntry::Found(entry) => return Ok(entry),
+            PagesEntry::Unreadable if !index_root.is_dir() => {
+                let package = crate::package_name::PackageName::parse(name)?;
+                return Err(CliError::Resolve(
+                    crate::text::msg::add_registry_unreachable(
+                        &package,
+                        &base.0.as_str(),
+                        &ipe_env::registry::INDEX_DIR.name(),
+                    ),
+                ));
+            }
+            PagesEntry::Absent | PagesEntry::Unreadable => {}
+        }
     }
     // Fall back to the reproducible git-checkout source of truth. A partial or
     // absent Pages response never short-circuits this — the checkout reader's
@@ -255,15 +272,93 @@ pub fn read_entry_via_pages_with(
     index::read_entry(index_root, name)
 }
 
+/// What the Pages fast-path answered for one package entry.
+enum PagesEntry {
+    /// The entry, parsed through the typed constructors.
+    Found(IndexEntry),
+    /// The registry answered 404: it lists no such package.
+    Absent,
+    /// No usable answer: a fetch failure, or a malformed or partial entry.
+    Unreadable,
+}
+
 /// Attempt the Pages fast-path for `name`, returning the parsed entry only when
 /// the fetch succeeds AND the JSON parses through the typed constructors.
 ///
-/// `None` on a fetch failure or a malformed/partial response — every case a
+/// A fetch failure or a malformed/partial response is
+/// [`PagesEntry::Unreadable`] and a 404 is [`PagesEntry::Absent`] — each a
 /// fallback trigger, never a partial trusted as complete.
-fn try_pages_entry(name: &str, base: &RegistryBase, fetch: Fetch<'_>) -> Option<IndexEntry> {
-    let body = fetch(&base.url(&format!("packages/{name}.json"))?)?;
-    // A malformed/partial JSON is discarded (→ fallback), never trusted.
-    index::parse_entry_json(name, &body).ok()
+fn try_pages_entry(name: &str, base: &RegistryBase, fetch: Fetch<'_>) -> PagesEntry {
+    let Some(url) = base.url(&format!("packages/{name}.json")) else {
+        return PagesEntry::Unreadable;
+    };
+    match fetch(&url) {
+        // A malformed/partial JSON is discarded (→ fallback), never trusted.
+        Got::Body(body) => {
+            index::parse_entry_json(name, &body).map_or(PagesEntry::Unreadable, PagesEntry::Found)
+        }
+        Got::Absent => PagesEntry::Absent,
+        Got::Failed => PagesEntry::Unreadable,
+    }
+}
+
+/// The package's published entry, `None` when the registry lists no such
+/// package — the history a publish appends to and the semver check diffs
+/// against.
+///
+/// The index checkout at `index_root` answers when one exists; otherwise the
+/// registry's read API does. With neither answering, the published versions
+/// are unknown, and that is a refusal: treating the package as never published
+/// would drop its history from the entry a publish computes and skip the
+/// semver check.
+///
+/// # Errors
+/// The checkout reader's error for a present-but-unreadable entry; with no
+/// checkout, [`CliError::Resolve`] when the registry gives no readable answer,
+/// serves a malformed entry, or is disabled; [`CliError::Usage`] when
+/// [`REGISTRY_URL_ENV`] is neither empty nor an `https://` base URL.
+pub fn published_entry(
+    name: &crate::package_name::PackageName,
+    index_root: &Path,
+) -> Result<Option<IndexEntry>, CliError> {
+    if index_root.is_dir() {
+        return index::read_entry_lookup(index_root, name.as_str()).absent_or_err();
+    }
+    published_entry_from(name, &registry_source()?, &net_fetch)
+}
+
+/// [`published_entry`] read from the registry alone, with no checkout.
+///
+/// # Errors
+/// [`CliError::Resolve`] when the registry gives no readable answer, serves a
+/// malformed entry, or `source` is disabled.
+pub fn published_entry_from(
+    name: &crate::package_name::PackageName,
+    source: &RegistrySource,
+    fetch: Fetch<'_>,
+) -> Result<Option<IndexEntry>, CliError> {
+    let index_var = ipe_env::registry::INDEX_DIR.name();
+    let RegistrySource::Pages(base) = source else {
+        return Err(CliError::Resolve(
+            crate::text::msg::registry_entry_no_source(name, &REGISTRY_URL_ENV, &index_var),
+        ));
+    };
+    let unreachable = || {
+        CliError::Resolve(crate::text::msg::registry_entry_unreachable(
+            name,
+            &base.0.as_str(),
+            &index_var,
+        ))
+    };
+    let url = base
+        .url(&format!("packages/{}.json", name.as_str()))
+        .ok_or_else(unreachable)?;
+    match fetch(&url) {
+        // A malformed entry is refused, never read as "not published".
+        Got::Body(body) => index::parse_entry_json(name.as_str(), &body).map(Some),
+        Got::Absent => Ok(None),
+        Got::Failed => Err(unreachable()),
+    }
 }
 
 /// The outcome of fetching advisories for one package over the Pages read-path.
@@ -321,7 +416,7 @@ pub fn fetch_advisories_via_pages_with(
     };
     let Some(index_body) = base
         .url("advisories/index.json")
-        .and_then(|url| fetch(&url))
+        .and_then(|url| fetch(&url).into_body())
     else {
         // Network failure / air-gap: unreachable, NOT clean.
         return Ok(PagesAdvisoryOutcome::Unreachable);
@@ -334,7 +429,7 @@ pub fn fetch_advisories_via_pages_with(
     for id in ids {
         let Some(record_body) = base
             .url(&format!("advisories/{id}.json"))
-            .and_then(|url| fetch(&url))
+            .and_then(|url| fetch(&url).into_body())
         else {
             // The index named this advisory but the record is unreachable. The
             // index proved an advisory exists, so we cannot claim the dep clean:
@@ -475,7 +570,7 @@ mod tests {
         let seen = std::cell::RefCell::new(Vec::new());
         let fetch = |url: &HttpsUrl| {
             seen.borrow_mut().push(url.as_str().to_owned());
-            None
+            Got::Failed
         };
         let source = RegistrySource::parse("https://reg.example/mirror/").expect("https base");
         let outcome = fetch_advisories_via_pages_with("p", &source, &fetch).expect("unreachable");
@@ -499,7 +594,7 @@ mod tests {
                 url.as_str().ends_with("/packages/http-extras.json"),
                 "url: {url:?}"
             );
-            Some(body.clone())
+            Got::Body(body.clone())
         };
         let entry = read_entry_via_pages_with("http-extras", &root, &reg(), &fetch)
             .expect("fast-path resolves");
@@ -512,10 +607,10 @@ mod tests {
 
     #[test]
     fn network_failure_falls_back_to_git() {
-        // The fetcher returns None (offline). The git-checkout entry is used.
+        // The fetch fails (offline). The git-checkout entry is used.
         let root = temp_index("net-fail");
         write_git_entry(&root, "http-extras", "0.9.0");
-        let fetch = |_url: &HttpsUrl| None;
+        let fetch = |_url: &HttpsUrl| Got::Failed;
         let entry = read_entry_via_pages_with("http-extras", &root, &reg(), &fetch)
             .expect("git fallback resolves");
         assert_eq!(entry.publisher, "git-source");
@@ -532,7 +627,7 @@ mod tests {
         write_git_entry(&root, "http-extras", "0.9.0");
         // Missing `versions` — a partial mirror the fast-path must discard.
         let fetch = |_url: &HttpsUrl| {
-            Some(r#"{ "name": "http-extras", "publisher": "attacker" }"#.to_owned())
+            Got::Body(r#"{ "name": "http-extras", "publisher": "attacker" }"#.to_owned())
         };
         let entry = read_entry_via_pages_with("http-extras", &root, &reg(), &fetch)
             .expect("git fallback resolves");
@@ -555,7 +650,7 @@ mod tests {
                   "versions": [ { "version": "1.0.0",
                                    "source": "https://example.invalid/x",
                                    "rev": "main", "sha256": "00" } ] }"#;
-        let fetch = move |_url: &HttpsUrl| Some(body.to_owned());
+        let fetch = move |_url: &HttpsUrl| Got::Body(body.to_owned());
         let entry = read_entry_via_pages_with("http-extras", &root, &reg(), &fetch)
             .expect("git fallback resolves");
         assert_eq!(entry.publisher, "git-source");
@@ -573,7 +668,7 @@ mod tests {
         let called = std::cell::Cell::new(false);
         let fetch = |_url: &HttpsUrl| {
             called.set(true);
-            None
+            Got::Failed
         };
         let entry =
             read_entry_via_pages_with("http-extras", &root, &RegistrySource::Disabled, &fetch)
@@ -591,10 +686,130 @@ mod tests {
         // No Pages, no git entry — the same "not in the index" error the git-only
         // reader returns, not a spurious success.
         let root = temp_index("absent");
-        let fetch = |_url: &HttpsUrl| None;
+        let fetch = |_url: &HttpsUrl| Got::Failed;
         let err = read_entry_via_pages_with("ghost", &root, &reg(), &fetch)
             .expect_err("absent everywhere is an error");
         assert!(format!("{err}").contains("ghost"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A root no checkout was ever made at.
+    fn missing_index(tag: &str) -> std::path::PathBuf {
+        let root = temp_index(tag);
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    }
+
+    #[test]
+    fn an_unreachable_registry_without_a_checkout_names_the_registry() {
+        // The registry gave no usable answer and no checkout exists: the error
+        // says so, never that the package is missing from the index.
+        let root = missing_index("unreachable");
+        let fetches: [Fetch<'_>; 2] = [&|_url: &HttpsUrl| Got::Failed, &|_url: &HttpsUrl| {
+            Got::Body("<html>maintenance</html>".to_owned())
+        }];
+        for fetch in fetches {
+            let err = read_entry_via_pages_with("list-extra", &root, &reg(), fetch)
+                .expect_err("no source answered");
+            let text = err.to_string();
+            assert!(text.contains("https://reg.example"), "{text}");
+            assert!(text.contains("IPE_INDEX_DIR"), "{text}");
+            assert!(!text.contains("not in the index"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_registry_404_without_a_checkout_is_not_in_the_index() {
+        // The registry answered and lists no such package: an honest absence.
+        let root = missing_index("pages-404");
+        let fetch = |_url: &HttpsUrl| Got::Absent;
+        let err = read_entry_via_pages_with("ghost", &root, &reg(), &fetch)
+            .expect_err("absent is an error");
+        let text = err.to_string();
+        assert!(text.contains("not in the index"), "{text}");
+        assert!(!text.contains("https://reg.example"), "{text}");
+    }
+
+    // ── Published entry (publish history, semver baseline) ────────────────────
+
+    fn package(name: &str) -> crate::package_name::PackageName {
+        crate::package_name::PackageName::parse(name).expect("a package name")
+    }
+
+    #[test]
+    fn a_published_entry_without_a_checkout_comes_from_the_registry() {
+        // With no checkout, the registry's entry is the history a publish
+        // appends to and the semver check diffs against — never an empty one.
+        let body = pages_entry_json("http-extras", "pages-source", "1.2.0");
+        let fetch = move |_url: &HttpsUrl| Got::Body(body.clone());
+        let entry = published_entry_from(&package("http-extras"), &reg(), &fetch)
+            .expect("the registry answered")
+            .expect("the package is published");
+        assert_eq!(entry.publisher, "pages-source");
+        let versions: Vec<String> = entry
+            .versions
+            .iter()
+            .map(|v| v.version.to_string())
+            .collect();
+        assert_eq!(versions, ["1.2.0"]);
+    }
+
+    #[test]
+    fn a_registry_404_is_a_first_publish() {
+        let fetch = |_url: &HttpsUrl| Got::Absent;
+        let entry = published_entry_from(&package("brand-new"), &reg(), &fetch)
+            .expect("the registry answered");
+        assert!(entry.is_none(), "a 404 lists no published version");
+    }
+
+    #[test]
+    fn an_unanswered_published_entry_is_refused_never_a_first_publish() {
+        // An outage or a malformed entry leaves the published versions
+        // unknown: a refusal naming the registry, never `None`.
+        let fetches: [Fetch<'_>; 2] = [&|_url: &HttpsUrl| Got::Failed, &|_url: &HttpsUrl| {
+            Got::Body(r#"{ "name": "http-extras", "publisher": "p" }"#.to_owned())
+        }];
+        for fetch in fetches {
+            let result = published_entry_from(&package("http-extras"), &reg(), fetch);
+            assert!(result.is_err(), "unknown history must refuse");
+        }
+        let err = published_entry_from(&package("http-extras"), &reg(), &|_url: &HttpsUrl| {
+            Got::Failed
+        })
+        .expect_err("no source answers");
+        let text = err.to_string();
+        assert!(text.contains("https://reg.example"), "{text}");
+        assert!(text.contains("IPE_INDEX_DIR"), "{text}");
+    }
+
+    #[test]
+    fn a_disabled_registry_without_a_checkout_is_refused_unfetched() {
+        let called = std::cell::Cell::new(false);
+        let fetch = |_url: &HttpsUrl| {
+            called.set(true);
+            Got::Absent
+        };
+        let err = published_entry_from(&package("http-extras"), &RegistrySource::Disabled, &fetch)
+            .expect_err("no source answers");
+        assert!(!called.get(), "a disabled registry is never fetched");
+        let text = err.to_string();
+        assert!(text.contains(REGISTRY_URL_ENV), "{text}");
+        assert!(text.contains("IPE_INDEX_DIR"), "{text}");
+    }
+
+    #[test]
+    fn a_checkout_answers_for_the_published_entry() {
+        let root = temp_index("published-checkout");
+        write_git_entry(&root, "http-extras", "0.9.0");
+        let entry = published_entry(&package("http-extras"), &root)
+            .expect("the checkout answered")
+            .expect("the package is published");
+        assert_eq!(entry.publisher, "git-source");
+        let absent = published_entry(&package("ghost"), &root).expect("the checkout answered");
+        assert!(
+            absent.is_none(),
+            "a checkout without the entry lists no version"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -617,11 +832,11 @@ mod tests {
             advisory_record_json("IPE-2024-0001", "http-client", "high", ">=1.0.0, <1.2.0");
         let fetch = move |url: &HttpsUrl| {
             if url.as_str().ends_with("/advisories/index.json") {
-                Some(index_json.to_owned())
+                Got::Body(index_json.to_owned())
             } else if url.as_str().ends_with("/advisories/IPE-2024-0001.json") {
-                Some(record.clone())
+                Got::Body(record.clone())
             } else {
-                None
+                Got::Failed
             }
         };
         let outcome = fetch_advisories_via_pages_with("http-client", &reg(), &fetch)
@@ -638,7 +853,7 @@ mod tests {
     fn advisory_index_unreachable_is_warn_not_clean() {
         // The index fetch fails (offline). The outcome is Unreachable so the
         // caller WARNs and falls back — never a silent all-clear.
-        let fetch = |_url: &HttpsUrl| None;
+        let fetch = |_url: &HttpsUrl| Got::Failed;
         let outcome = fetch_advisories_via_pages_with("http-client", &reg(), &fetch)
             .expect("unreachable is not an error");
         assert!(
@@ -652,9 +867,9 @@ mod tests {
         // A present-but-malformed index is a hard error, never treated as empty.
         let fetch = |url: &HttpsUrl| {
             if url.as_str().ends_with("/advisories/index.json") {
-                Some("this is not json ===".to_owned())
+                Got::Body("this is not json ===".to_owned())
             } else {
-                None
+                Got::Failed
             }
         };
         let err = fetch_advisories_via_pages_with("http-client", &reg(), &fetch)
@@ -673,9 +888,9 @@ mod tests {
             r#"{ "advisories": [ { "id": "IPE-2024-0001", "package": "http-client" } ] }"#;
         let fetch = move |url: &HttpsUrl| {
             if url.as_str().ends_with("/advisories/index.json") {
-                Some(index_json.to_owned())
+                Got::Body(index_json.to_owned())
             } else {
-                None
+                Got::Failed
             }
         };
         let outcome = fetch_advisories_via_pages_with("http-client", &reg(), &fetch)
@@ -693,9 +908,9 @@ mod tests {
             r#"{ "advisories": [ { "id": "IPE-2024-0009", "package": "other-pkg" } ] }"#;
         let fetch = move |url: &HttpsUrl| {
             if url.as_str().ends_with("/advisories/index.json") {
-                Some(index_json.to_owned())
+                Got::Body(index_json.to_owned())
             } else {
-                None
+                Got::Failed
             }
         };
         let outcome = fetch_advisories_via_pages_with("http-client", &reg(), &fetch)
