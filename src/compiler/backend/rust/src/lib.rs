@@ -27,6 +27,7 @@ pub use ipe_runtime_rust::encoding::MountBase;
 pub use ipe_runtime_rust::encoding::{
     FrameOriginEntries, FrameOriginEntry, ServerOrigin, ServerOrigins,
 };
+pub mod crate_refs;
 pub mod crate_specs;
 mod dependency_req;
 pub mod golden_form;
@@ -154,6 +155,11 @@ pub struct FfiEmit {
     /// effective feature sets — never `"*"`), pre-merged and de-duplicated by
     /// the driver.
     pub dep_lines: Vec<String>,
+    /// Every Rust lib identifier emitted code may name each `dep_lines` key
+    /// by (`"async-stripe"` → `{"stripe"}`). The manifest keeps a key's line
+    /// only while an emitted source names one of them; a key absent here is
+    /// always kept.
+    pub dep_idents: BTreeMap<String, BTreeSet<String>>,
     /// The full `src/ffi.rs` content: every installed crate's wrapper module
     /// (`pub mod <slug> { … }` + `pub use <slug>::*;`).
     pub bindings_source: String,

@@ -23,6 +23,7 @@ use ipe_runtime_rust::csp::{BundleWorker, ContentSecurityPolicy};
 use ipe_runtime_rust::encoding::{BundlePath, FrameOriginEntries, MountBase, ServerOrigins};
 
 use crate::EmitCtx;
+use crate::crate_refs;
 use crate::crate_specs::{self, TokioFeature};
 use crate::dependency_req::DependencyReq;
 use crate::emit_expr::emit_func;
@@ -3497,7 +3498,8 @@ fn assemble_project_text(
                     detail: "no src/main.rs in the assembled file set".to_owned(),
                 })?;
             main.push_str("\nmod ffi;\n");
-            cargo_toml = ffi_cargo_toml(&cargo_toml, ctx)?;
+            cargo_toml =
+                ffi_dependencies_cargo_toml(&cargo_toml, &named_ffi_dep_lines(ffi, &files))?;
         }
         // Co-located WASI shares this native emission; its wasip1 link needs the
         // mold-escaping target-scoped config the browser wasm emit also carries.
@@ -3750,14 +3752,6 @@ fn assemble_project_text(
         }
         mod_rs
     };
-    // Foreign-crate FFI: the bound crates' pinned [dependencies] lines (exact
-    // versions + effective feature sets, pre-merged by the driver).
-    let ffi_dep_lines = if ctx.uses_ffi {
-        Some(ffi_emit(ctx)?.dep_lines.as_slice())
-    } else {
-        None
-    };
-    let cargo_toml = vendored_dependencies(&cargo_toml, &declared, ffi_dep_lines)?;
 
     let mut files = BTreeMap::new();
     // The emitted Rust source files: `src/main.rs` always, plus one
@@ -3820,6 +3814,15 @@ fn assemble_project_text(
     if ctx.target == ipe_ir::Target::WasmWasi {
         insert_wasi_linker_config(&mut files)?;
     }
+    // Foreign-crate FFI: the bound crates' pinned [dependencies] lines (exact
+    // versions + effective feature sets, pre-merged by the driver), read after
+    // the wrapper shake so only crates the emitted sources name are declared.
+    let ffi_dep_lines = if ctx.uses_ffi {
+        Some(named_ffi_dep_lines(ffi_emit(ctx)?, &files))
+    } else {
+        None
+    };
+    let cargo_toml = vendored_dependencies(&cargo_toml, &declared, ffi_dep_lines.as_deref())?;
     let cargo_toml = apply_cargo_name(&cargo_toml, &safe_name);
     let assets = install_assets(&ctx.served_install, &files)?;
     Ok(EmittedProject {
@@ -6036,15 +6039,37 @@ fn json_string(s: &str) -> String {
     out
 }
 
-/// Append the bound FFI crates' pinned `[dependencies]` lines (driver-merged,
-/// exact versions, effective feature sets) to the `[dependencies]` table.
+/// The bound crates' `dep_lines` whose crate the emitted Rust still names.
 ///
-/// # Errors
-///
-/// [`Diagnostic::CompilerBug`] when the FFI emission inputs are absent while
-/// the program uses FFI, or when the manifest anchor drifted.
-fn ffi_cargo_toml(base: &str, ctx: &EmitCtx) -> DResult<String> {
-    ffi_dependencies_cargo_toml(base, &ffi_emit(ctx)?.dep_lines)
+/// The wrapper shake removes every wrapper the program does not reach, so a
+/// crate only those wrappers named is no longer used, and cargo's
+/// `unused_dependencies` lint reports a declared crate nothing names. A line
+/// stays when its key has no recorded lib identifier, or when an emitted
+/// source outside the vendored runtime may name one of its identifiers (the
+/// over-approximating [`crate_refs::crate_references`] scan); the vendored
+/// runtime's own crates are declared by the base manifest. A source that
+/// does not lex keeps every line, so a crate in use is never dropped.
+fn named_ffi_dep_lines(ffi: &crate::FfiEmit, files: &BTreeMap<RelPath, String>) -> Vec<String> {
+    let mut named = std::collections::BTreeSet::new();
+    let emitted = files.iter().filter(|(path, _)| {
+        let path = path.as_str();
+        path.ends_with(".rs") && !path.starts_with("src/ipe_runtime/")
+    });
+    for (_, text) in emitted {
+        match crate_refs::crate_references(text) {
+            Ok(refs) => named.extend(refs),
+            Err(crate_refs::Unlexable) => return ffi.dep_lines.clone(),
+        }
+    }
+    ffi.dep_lines
+        .iter()
+        .filter(|line| {
+            dependency_key(line)
+                .and_then(|key| ffi.dep_idents.get(key))
+                .is_none_or(|idents| idents.iter().any(|ident| named.contains(ident)))
+        })
+        .cloned()
+        .collect()
 }
 
 /// The FFI emission inputs of a program that lowers a foreign-wrapper call.
@@ -6054,7 +6079,7 @@ fn ffi_cargo_toml(base: &str, ctx: &EmitCtx) -> DResult<String> {
 /// Returns [`Diagnostic::CompilerBug`] when the driver supplied none.
 fn ffi_emit<'c>(ctx: &'c EmitCtx<'_>) -> DResult<&'c crate::FfiEmit> {
     ctx.ffi.as_ref().ok_or_else(|| Diagnostic::CompilerBug {
-        where_: "ipe_backend_rust::project::ffi_cargo_toml",
+        where_: "ipe_backend_rust::project::ffi_emit",
         detail: "program lowers foreign-wrapper calls but the driver supplied no FFI \
                  emission inputs (RustBackend::with_ffi)"
             .to_owned(),
@@ -6308,7 +6333,8 @@ mod tests {
         wasm_runtime_bindings, web_cargo_toml, websocket_cargo_toml, wrapper_call_paths,
     };
     use super::{
-        MOD_APPENDS, ModAppend, append_dependencies, dependency_keys, vendored_dependencies,
+        MOD_APPENDS, ModAppend, append_dependencies, dependency_keys, named_ffi_dep_lines,
+        vendored_dependencies,
     };
     use crate::DbDriver;
     use crate::crate_specs;
@@ -7385,6 +7411,86 @@ mod tests {
                 .any(|l| l.starts_with("rustix = { version = \"1\", features = [\"pty\"")),
             "the target entry stays: {out:?}"
         );
+    }
+
+    /// The bound crates' emission inputs: one line per `(key, idents)`, the
+    /// identifiers space-separated, a key with none carrying no `dep_idents`
+    /// entry.
+    fn bound(crates: &[(&str, &str)]) -> crate::FfiEmit {
+        crate::FfiEmit {
+            dep_lines: crates
+                .iter()
+                .map(|(key, _)| format!(r#"{key} = "=1.0.0""#))
+                .collect(),
+            dep_idents: crates
+                .iter()
+                .filter(|(_, idents)| !idents.is_empty())
+                .map(|(key, idents)| {
+                    let idents = idents.split_whitespace().map(str::to_owned).collect();
+                    ((*key).to_owned(), idents)
+                })
+                .collect(),
+            ..crate::FfiEmit::default()
+        }
+    }
+
+    fn sources(files: &[(&str, &str)]) -> BTreeMap<RelPath, String> {
+        files
+            .iter()
+            .map(|(path, text)| {
+                let path = RelPath::new(*path).expect("a fixture path is relative");
+                (path, (*text).to_owned())
+            })
+            .collect()
+    }
+
+    /// A bound crate no emitted source names, once the shake removed every
+    /// wrapper naming it, leaves the manifest: cargo would report it unused.
+    /// A crate named from the wrappers, from the app's foreign types, or under
+    /// a lib identifier other than its key stays, and so does a key whose
+    /// identifiers are unknown. The vendored runtime naming a crate does not
+    /// keep the bound line: the base manifest declares the runtime's crates.
+    #[test]
+    fn a_bound_crate_no_emitted_source_names_is_dropped() {
+        let ffi = bound(&[
+            ("semver", "semver"),
+            ("async-stripe", "stripe"),
+            ("foreign-ty", "foreign_ty"),
+            ("regex-syntax", "regex_syntax"),
+            ("aho-corasick", "aho_corasick"),
+            ("unrecorded", ""),
+        ]);
+        let files = sources(&[
+            (
+                "src/ffi.rs",
+                "pub mod sv { pub fn parse(s: &str) -> ::semver::Version { todo() } \
+                 pub fn charge() -> stripe::Charge { todo() } }\npub use sv::*;\n",
+            ),
+            ("src/main.rs", "fn f(x: ::foreign_ty::T) {}\nmod ffi;\n"),
+            (
+                "src/ipe_runtime/regex.rs",
+                "use aho_corasick::AhoCorasick;\n",
+            ),
+            ("src/ffi-wrappers.json", "regex_syntax::Hir"),
+        ]);
+        assert_eq!(
+            named_ffi_dep_lines(&ffi, &files),
+            vec![
+                r#"semver = "=1.0.0""#.to_owned(),
+                r#"async-stripe = "=1.0.0""#.to_owned(),
+                r#"foreign-ty = "=1.0.0""#.to_owned(),
+                r#"unrecorded = "=1.0.0""#.to_owned(),
+            ]
+        );
+    }
+
+    /// An emitted source that does not lex proves nothing about the crates it
+    /// names, so every bound line stays.
+    #[test]
+    fn an_unlexable_source_keeps_every_bound_crate() {
+        let ffi = bound(&[("semver", "semver"), ("regex-syntax", "regex_syntax")]);
+        let files = sources(&[("src/ffi.rs", "pub fn f() { \"unterminated }\n")]);
+        assert_eq!(named_ffi_dep_lines(&ffi, &files), ffi.dep_lines);
     }
 
     /// Appending a key the `[dependencies]` table already declares, or one key

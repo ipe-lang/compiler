@@ -586,15 +586,38 @@ pub fn assemble_emit(catalog: &[InstalledCrate]) -> Result<Option<AssembledEmit>
         .values()
         .map(|dep| dep.to_cargo_dep().render())
         .collect();
+    let dep_idents = merged
+        .declared
+        .keys()
+        .map(|key| (key.clone(), declared_lib_idents(catalog, key)))
+        .collect();
     let emit = ipe_backend_rust::FfiEmit {
         foreign_types,
         dep_lines,
+        dep_idents,
         bindings_source,
         interface_modules: catalog.iter().map(|c| c.module_name.clone()).collect(),
         wrapper_glue,
     };
     seal_dependency_references(catalog, &merged, &emit).map_err(FfiPrepError::CatalogSeal)?;
     Ok(Some(AssembledEmit { emit, merged }))
+}
+
+/// Every Rust lib identifier a member of `catalog` resolved for the declared
+/// dependency `key`: a member's own lib identifier when `key` is its package,
+/// and each identifier a member's inspection recorded for `key`.
+fn declared_lib_idents(catalog: &[InstalledCrate], key: &str) -> BTreeSet<String> {
+    catalog
+        .iter()
+        .filter_map(|c| {
+            if c.package_name.as_str() == key {
+                c.lib_ident()
+            } else {
+                c.dep_idents.get(key).cloned()
+            }
+        })
+        .map(|ident| ident.as_str().to_owned())
+        .collect()
 }
 
 /// Refuse a wrapper crate `catalog` binds by path that is no longer the directory below `root`.
@@ -899,10 +922,11 @@ fn seal_dependency_references(
         )
         .chain(glue_sites);
     for (site, text) in sites {
-        let refs =
-            ipe_ffi::crate_refs::crate_references(text).map_err(|_| SealRefusal::Unlexable {
+        let refs = ipe_backend_rust::crate_refs::crate_references(text).map_err(|_| {
+            SealRefusal::Unlexable {
                 site: site.to_owned(),
-            })?;
+            }
+        })?;
         if let Some((ident, package)) = dropped.iter().find(|(ident, _)| refs.contains(**ident)) {
             return Err(SealRefusal::DroppedTransitive {
                 package: (*package).to_owned(),
@@ -6197,6 +6221,7 @@ version = \"1\"
                 .unwrap_or_else(|| ipe_backend_rust::FfiEmit {
                     foreign_types: BTreeMap::new(),
                     dep_lines: Vec::new(),
+                    dep_idents: BTreeMap::new(),
                     bindings_source: String::new(),
                     interface_modules: Vec::new(),
                     wrapper_glue: BTreeMap::new(),
