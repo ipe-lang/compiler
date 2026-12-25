@@ -1345,5 +1345,7 @@ fn direct_requirements(steps: &[ReportStep]) -> Vec<Dependency> {
     relax
 }
 
+pub mod render;
+
 #[cfg(test)]
 mod tests;

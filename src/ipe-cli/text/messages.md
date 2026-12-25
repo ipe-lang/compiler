@@ -1889,6 +1889,94 @@ dependency `{by}` declares `{name}` as a git or path dependency, and an index pa
 
 dependency `{name}` depends on itself through {path}. Packages that depend on each other in a cycle cannot be compiled; use versions that break the cycle.
 
+## solve-conflict
+
+no choice of versions satisfies every dependency requirement:
+
+## solve-step
+
+{number}. Because {because}, these cannot hold together: {terms}.
+
+## solve-step-final
+
+{number}. Because {because}, the project cannot be resolved.
+
+## solve-steps-elided
+
+({count} earlier steps omitted)
+
+## solve-relax
+
+To resolve, relax or remove one of these requirements in package.ipe: {reqs}
+
+## solve-project
+
+your project (package.ipe)
+
+## solve-package
+
+`{name}`
+
+## solve-requester
+
+`{name}` {version}
+
+## solve-fact-project
+
+your project is being resolved
+
+## solve-fact-requires
+
+{requester} requires `{package}` {req}
+
+## solve-fact-no-match
+
+{requester} requires `{package}` {req}, which no listed version matches (listed: {listed})
+
+## solve-reason-step
+
+step {number}
+
+## solve-term-selected
+
+{subject} at {versions}
+
+## solve-term-excluded
+
+{subject} at none of {versions}
+
+## solve-versions-none
+
+no version
+
+## solve-work-exceeded
+
+the version solve stopped after {ceiling} {kind} while deciding {subject}; narrow a requirement in package.ipe and try again
+
+## solve-work-steps
+
+steps
+
+## solve-work-terms
+
+stored terms
+
+## solve-internal
+
+the version solver failed one of its own checks; this is a bug in ipe
+
+## solve-candidates-too-many
+
+package `{name}`: the registry entry lists {listed} versions, more than {max}
+
+## solve-candidates-duplicate
+
+package `{name}`: the registry entry lists version {version} more than once
+
+## solve-unlisted-version
+
+package `{name}`: version {version} is not listed in its registry entry
+
 ## dependency-index-deps-mismatch
 
 dependency `{name}` {version}: the registry entry lists other dependencies than its published `package.ipe` declares. The entry does not describe the package it pins; report the package to the registry.

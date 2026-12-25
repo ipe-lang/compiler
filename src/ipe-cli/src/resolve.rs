@@ -1,13 +1,16 @@
 //! Package resolution: turn `ipe add <name>` into a fetched, hash-verified,
 //! locked dependency.
 //!
-//! The flow for an index dependency ([`resolve_and_add`]): read the index entry,
-//! resolve the highest version satisfying the requirement, `git`-fetch that
-//! version's source at its pinned revision into the package cache, hash the
-//! fetched tree, and **verify the hash equals the one the index pinned before
-//! anything is written**. Only then is the resolution recorded — in `ipe.lock`
-//! (the exact pins) and in `package.ipe`'s `dependencies` block (the requirement)
-//! — and the resolved version and its capability set printed for consent.
+//! The flow for an index dependency ([`resolve_and_add`]): solve the planned
+//! manifest's index requirements over the registry entries (each entry's
+//! `deps` are the edges), preferring the versions `ipe.lock` already pins;
+//! `git`-fetch every chosen version's source at its pinned revision into the
+//! package cache and **verify each tree's hash equals the one the index pinned**;
+//! then admit the whole closure as a build reads it, each member's manifest
+//! declaring exactly the `deps` its entry records. Only then is the resolution
+//! recorded — in `ipe.lock` (exactly the closure's pins) and in `package.ipe`'s
+//! `dependencies` block (the requirement) — and every newly locked version and
+//! its capability set printed for consent.
 //!
 //! A locked `git` origin is cached under its pinned commit and held to its
 //! locked hash like an index pin ([`verify_locked_hashes`]).
@@ -16,6 +19,7 @@
 //! hard [`CliError::HashMismatch`], never a warning — the fetched bytes are not
 //! the source the publisher registered, so nothing derived from them is trusted.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use ipe_ir::Capability;
@@ -36,20 +40,25 @@ use crate::remote_ingest::{
 /// used.
 const INDEX_DIR_ENV: &str = ipe_env::registry::INDEX_DIR.name();
 
-/// Resolve an index dependency and record it: fetch the source at the pinned
-/// revision, verify its content hash, then write the lockfile and manifest.
+/// Resolve an index dependency and record it with its whole closure: solve,
+/// fetch every chosen version at its pinned revision, verify each content
+/// hash, admit the closure, then write the lockfile and manifest.
 ///
 /// `index_root` is the index checkout to read from (a fixture in tests, the
-/// standard location otherwise). Nothing is written until the fetched source's
-/// hash matches the index-pinned hash.
+/// standard location otherwise). Nothing is written until every member of the
+/// closure is fetched, hash-verified and admitted.
 ///
 /// # Errors
-/// [`CliError::Resolve`] if the package or a matching version is not found, or a
-/// `git` fetch fails; [`CliError::RemoteIngestExceeded`] when the fetch crosses
-/// its transfer ceiling; [`CliError::LocalLimitExceeded`] when the fetched tree
-/// crosses its tree ceiling or holds a refused entry; [`CliError::HashMismatch`]
-/// if the fetched source's hash does not equal the pinned hash; [`CliError::Io`]
-/// on a filesystem failure.
+/// [`CliError::Resolve`] if a package is not found, no choice of versions
+/// satisfies every requirement (the conflict's derivation and the
+/// requirements to relax), or a `git` fetch fails;
+/// [`CliError::RemoteIngestExceeded`] when a fetch crosses its transfer
+/// ceiling; [`CliError::LocalLimitExceeded`] when a fetched tree crosses its
+/// tree ceiling or holds a refused entry; [`CliError::HashMismatch`] if a
+/// fetched source's hash does not equal its pinned hash;
+/// [`CliError::DependencyRefused`] when a member is refused as a build would
+/// refuse it, or declares other index dependencies than its entry records;
+/// [`CliError::Io`] on a filesystem failure.
 pub fn resolve_and_add(
     project_root: &Path,
     name: &str,
@@ -65,68 +74,129 @@ pub fn resolve_and_add(
     // boundary, before it reaches the cache-directory join in `fetch_source` or
     // the per-package URL/entry lookup.
     let package_name = PackageName::parse(name)?;
-    let entry = crate::registry::read_entry_via_pages(package_name.as_str(), index_root)?;
-    let version = index::resolve_version(&entry, req)?;
+    let mut catalog = RegistryCatalog::new(|package: &PackageName| {
+        crate::registry::read_entry_via_pages(package.as_str(), index_root)
+    });
     resolve_and_add_within(
         project_root,
         &package_name,
         req,
-        version,
+        &mut catalog,
         &remote_ingest::PACKAGE_SOURCE,
     )
 }
 
-/// [`resolve_and_add`] from the resolved index `version`, its fetch and tree
-/// hash held to `budget`.
-fn resolve_and_add_within(
+/// [`resolve_and_add`] over `catalog`, every fetch and tree hash held to `budget`.
+fn resolve_and_add_within<F>(
     project_root: &Path,
     package_name: &PackageName,
     req: &semver::VersionReq,
-    version: &EntryVersion,
+    catalog: &mut RegistryCatalog<F>,
     budget: &FetchBudget,
-) -> Result<(), CliError> {
-    let name = package_name.as_str();
-    // Trust-verification ordering INVARIANT: nothing is installed or recorded
-    // until `fetch_verified` has checked the publisher signature (if any) and
-    // the pinned content hash against the FETCHED tree, so no unverified bytes
-    // are ever trusted.
-    let dest = cache_dir(
+) -> Result<(), CliError>
+where
+    F: FnMut(&PackageName) -> Result<index::IndexEntry, CliError>,
+{
+    // Plan the manifest edit and read the lockfile BEFORE fetching or writing
+    // anything: the manifest edit fails closed (an index add that collides
+    // with an author-written escape is refused) and the lockfile read refuses
+    // a link or a malformed file. Only an INDEX requirement is written into
+    // the manifest: a `depGit` or `depPath` entry is author-written.
+    let project = held_project(project_root)?;
+    let manifest =
+        crate::package_manifest::upsert_index_dependency(&project, package_name.as_str(), req)?;
+    let planned = manifest.planned(&project_root.join(crate::package_manifest::PACKAGE_IPE))?;
+    let (lock, judged_lock) = Lockfile::read_judged(&project)?;
+    // Trust-verification ordering INVARIANT: nothing is recorded until every
+    // member's publisher signature (if any) and pinned content hash were
+    // checked against its FETCHED tree and the closure was admitted.
+    let closure = lock_closure(
         project_root,
-        package_name,
-        CacheSlot::Index(&version.version),
-    );
-    fetch_verified(project_root, package_name, version, &dest, budget)
-        .map_err(FetchRefused::into_error)?
-        .keep();
-
-    let locked = LockedDep {
-        name: package_name.clone(),
-        version: version.version.clone(),
-        origin: LockedOrigin::Index {
-            source: version.source.clone(),
-            rev: version.rev.clone(),
-        },
-        sha256: version.sha256.clone(),
-    };
-    write_records(project_root, name, &locked, req)?;
-
-    report_added(name, &version.version.to_string(), &version.capabilities);
+        &project,
+        planned.declared(),
+        &lock,
+        catalog,
+        budget,
+    )?;
+    let next = relocked(&lock, &closure);
+    write_both(&project, manifest, &next, judged_lock)?;
+    let (asked, others): (Vec<&Member>, Vec<&Member>) = closure
+        .iter()
+        .filter(|member| {
+            member.locked.name == *package_name
+                || lock.get(member.locked.name.as_str()) != Some(&member.locked)
+        })
+        .partition(|member| member.locked.name == *package_name);
+    for member in asked.into_iter().chain(others) {
+        report_added(
+            member.locked.name.as_str(),
+            &member.locked.version.to_string(),
+            &member.capabilities,
+        );
+    }
     Ok(())
 }
 
-/// Remove a dependency: drop it from both `package.ipe`'s `dependencies` block
-/// and `ipe.lock`. A clean add→remove cycle leaves both files as they began.
+/// Remove a dependency: drop it from `package.ipe`'s `dependencies` block, and
+/// prune `ipe.lock` to the closure the remaining index requirements solve to,
+/// preferring the versions it already pins. A clean add→remove cycle leaves
+/// both files as they began.
 ///
 /// # Errors
 /// [`CliError::Io`] if the manifest or lockfile cannot be read or written;
 /// [`CliError::SourceRefused`] for a link at either; a refusal when either
-/// changed since it was read, as [`write_both`] reports it.
-pub fn resolve_and_remove(project_root: &Path, name: &str) -> Result<(), CliError> {
+/// changed since it was read, as [`write_both`] reports it; every refusal of
+/// the solve, fetch and admission [`resolve_and_add`] runs over the remaining
+/// requirements.
+pub fn resolve_and_remove(
+    project_root: &Path,
+    name: &str,
+    index_root: &Path,
+) -> Result<(), CliError> {
+    let mut catalog = RegistryCatalog::new(|package: &PackageName| {
+        crate::registry::read_entry_via_pages(package.as_str(), index_root)
+    });
+    resolve_and_remove_within(
+        project_root,
+        name,
+        &mut catalog,
+        &remote_ingest::PACKAGE_SOURCE,
+    )
+}
+
+/// [`resolve_and_remove`] over `catalog`, every fetch and tree hash held to `budget`.
+fn resolve_and_remove_within<F>(
+    project_root: &Path,
+    name: &str,
+    catalog: &mut RegistryCatalog<F>,
+    budget: &FetchBudget,
+) -> Result<(), CliError>
+where
+    F: FnMut(&PackageName) -> Result<index::IndexEntry, CliError>,
+{
     let project = held_project(project_root)?;
     let manifest = crate::package_manifest::remove_manifest_dependency(&project, name)?;
-    let (mut lock, judged_lock) = Lockfile::read_judged(&project)?;
-    let was_locked = lock.remove(name);
-    write_both(&project, manifest, &lock, judged_lock)?;
+    let planned = manifest.planned(&project_root.join(crate::package_manifest::PACKAGE_IPE))?;
+    let (lock, judged_lock) = Lockfile::read_judged(&project)?;
+    let closure = lock_closure(
+        project_root,
+        &project,
+        planned.declared(),
+        &lock,
+        catalog,
+        budget,
+    )?;
+    let mut next = relocked(&lock, &closure);
+    // A git or path entry of the removed name goes too; an index package
+    // another member still requires stays.
+    if !closure
+        .iter()
+        .any(|member| member.locked.name.as_str() == name)
+    {
+        next.remove(name);
+    }
+    let was_locked = lock.get(name).is_some();
+    write_both(&project, manifest, &next, judged_lock)?;
     if was_locked {
         crate::screen::Screen::new(crate::screen::Stream::Stdout)
             .line(crate::screen::Tone::Text, &format!("Removed `{name}`."))
@@ -1115,26 +1185,205 @@ fn check_pin(name: &str, actual: &Sha256Hex, expected: &Sha256Hex) -> Result<(),
     }
 }
 
-/// Write the lockfile pin and the manifest requirement for a resolved index
-/// dependency. Both writes happen only after the hash verified.
-fn write_records(
+/// The registry entries a solve reads, each read once.
+struct RegistryCatalog<F> {
+    /// Reads one package's entry.
+    read: F,
+    /// The entries read so far.
+    entries: BTreeMap<PackageName, index::IndexEntry>,
+}
+
+impl<F> RegistryCatalog<F>
+where
+    F: FnMut(&PackageName) -> Result<index::IndexEntry, CliError>,
+{
+    /// A catalog that reads each entry through `read`.
+    const fn new(read: F) -> Self {
+        Self {
+            read,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// The entry of `name`, read on first use.
+    fn entry(&mut self, name: &PackageName) -> Result<&index::IndexEntry, CliError> {
+        match self.entries.entry(name.clone()) {
+            std::collections::btree_map::Entry::Occupied(held) => Ok(held.into_mut()),
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                let entry = (self.read)(name)?;
+                Ok(slot.insert(entry))
+            }
+        }
+    }
+
+    /// The listed `version` of an entry already read.
+    fn version(&self, name: &PackageName, version: &PublishedVersion) -> Option<&EntryVersion> {
+        self.entries
+            .get(name)?
+            .versions
+            .iter()
+            .find(|listed| listed.version == *version)
+    }
+}
+
+impl<F> crate::solve::Catalog for RegistryCatalog<F>
+where
+    F: FnMut(&PackageName) -> Result<index::IndexEntry, CliError>,
+{
+    type Error = CliError;
+
+    fn candidates(&mut self, package: &PackageName) -> Result<crate::solve::Candidates, CliError> {
+        let versions = self
+            .entry(package)?
+            .versions
+            .iter()
+            .map(|listed| listed.version.clone())
+            .collect();
+        crate::solve::Candidates::new(versions)
+            .map_err(|refusal| crate::solve::render::candidates_refusal(package, &refusal))
+    }
+
+    fn deps(
+        &mut self,
+        package: &PackageName,
+        version: &PublishedVersion,
+    ) -> Result<Vec<crate::solve::Dependency>, CliError> {
+        self.entry(package)?;
+        let listed = self
+            .version(package, version)
+            .ok_or_else(|| unlisted(package, version))?;
+        Ok(listed
+            .deps
+            .iter()
+            .map(|(name, req)| crate::solve::Dependency {
+                name: name.clone(),
+                req: req.clone(),
+            })
+            .collect())
+    }
+}
+
+/// The refusal of a chosen `version` its entry does not list.
+fn unlisted(name: &PackageName, version: &PublishedVersion) -> CliError {
+    CliError::Resolve(crate::text::msg::solve_unlisted_version(name, version))
+}
+
+/// One member of a solved closure: its pin and its registry capability set.
+#[derive(Debug)]
+struct Member {
+    /// The pin `ipe.lock` records.
+    locked: LockedDep,
+    /// The capabilities its registry entry records.
+    capabilities: BTreeSet<Capability>,
+}
+
+/// Solve the index dependencies of `declared` (the planned manifest's) over
+/// `catalog`, preferring the versions `lock` pins; fetch and hash-verify every
+/// chosen version into the package cache; and admit the closure as a build
+/// reads it. Writes nothing but package-cache entries.
+///
+/// A member `lock` already pins identically, whose cached tree still hashes
+/// to the pin, is not fetched again.
+///
+/// # Errors
+/// The solve's refusals ([`crate::solve::render::refusal`]), every fetch
+/// refusal, and every refusal of [`crate::dep_library::admit_planned`].
+fn lock_closure<F>(
     project_root: &Path,
-    name: &str,
-    locked: &LockedDep,
-    req: &semver::VersionReq,
-) -> Result<(), CliError> {
-    // Plan the manifest edit and read the lockfile BEFORE writing either: the
-    // manifest edit fails closed (an index add that collides with an
-    // author-written escape is refused) and the lockfile read refuses a link
-    // or a malformed file, so every refusal leaves BOTH untouched rather than
-    // a lockfile pin with no manifest requirement. Only an INDEX requirement
-    // is written into the manifest: a `depGit` or `depPath` entry is
-    // author-written, never recorded here.
-    let project = held_project(project_root)?;
-    let manifest = crate::package_manifest::upsert_index_dependency(&project, name, req)?;
-    let (mut lock, judged_lock) = Lockfile::read_judged(&project)?;
-    lock.upsert(locked.clone());
-    write_both(&project, manifest, &lock, judged_lock)
+    project: &HeldDir,
+    declared: &crate::project::DeclaredDeps,
+    lock: &Lockfile,
+    catalog: &mut RegistryCatalog<F>,
+    budget: &FetchBudget,
+) -> Result<Vec<Member>, CliError>
+where
+    F: FnMut(&PackageName) -> Result<index::IndexEntry, CliError>,
+{
+    let requirements: Vec<crate::solve::Dependency> = crate::dep_library::index_edges(declared)
+        .into_iter()
+        .map(|(name, req)| crate::solve::Dependency {
+            name: name.clone(),
+            req: req.clone(),
+        })
+        .collect();
+    if requirements.is_empty() {
+        return Ok(Vec::new());
+    }
+    let preferred = lock
+        .packages()
+        .iter()
+        .filter(|dep| matches!(dep.origin, LockedOrigin::Index { .. }))
+        .map(|dep| (dep.name.clone(), dep.version.clone()))
+        .collect();
+    let solved = crate::solve::solve(
+        catalog,
+        &crate::solve::Root {
+            requirements,
+            locked: preferred,
+        },
+        crate::solve::PACKAGE_SOLVE,
+    )
+    .map_err(crate::solve::render::refusal)?;
+    let mut members = Vec::with_capacity(solved.solution.chosen.len());
+    let mut planned = BTreeMap::new();
+    for (name, version) in solved.solution.chosen {
+        let listed = catalog
+            .version(&name, &version)
+            .ok_or_else(|| unlisted(&name, &version))?
+            .clone();
+        let locked = LockedDep {
+            name: name.clone(),
+            version: listed.version.clone(),
+            origin: LockedOrigin::Index {
+                source: listed.source.clone(),
+                rev: listed.rev.clone(),
+            },
+            sha256: listed.sha256.clone(),
+        };
+        let dest = cache_dir(project_root, &name, CacheSlot::Index(&listed.version));
+        let cached = lock.get(name.as_str()) == Some(&locked)
+            && dest.is_dir()
+            && verify_hash(&name, &dest, &listed.sha256, budget.tree()).is_ok();
+        if !cached {
+            fetch_verified(project_root, &name, &listed, &dest, budget)
+                .map_err(FetchRefused::into_error)?
+                .keep();
+        }
+        planned.insert(
+            name.clone(),
+            crate::dep_library::PlannedMember {
+                locked: crate::dep_library::LockedIndex {
+                    name: name.clone(),
+                    version: listed.version.clone(),
+                    source: listed.source.clone(),
+                    rev: listed.rev.clone(),
+                    sha256: listed.sha256.clone(),
+                },
+                deps: listed.deps.clone(),
+            },
+        );
+        members.push(Member {
+            locked,
+            capabilities: listed.capabilities.clone(),
+        });
+    }
+    crate::dep_library::admit_planned(project, declared, &planned)?;
+    Ok(members)
+}
+
+/// `lock` with its index pins replaced by exactly the `closure`'s; git and
+/// path pins are kept.
+fn relocked(lock: &Lockfile, closure: &[Member]) -> Lockfile {
+    let mut next = lock.clone();
+    for dep in lock.packages() {
+        if matches!(dep.origin, LockedOrigin::Index { .. }) {
+            next.remove(dep.name.as_str());
+        }
+    }
+    for member in closure {
+        next.upsert(member.locked.clone());
+    }
+    next
 }
 
 /// Print the resolved version and its capability set for consent.
@@ -1187,13 +1436,15 @@ fn has_lock_suffix(component: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        CacheSlot, GitStepError, INDEX_DIR_ENV, Wanted, added_report, cache_base_from, cache_dir,
-        dep_cache_dir, fetch_advertised, fetch_and_verify_index_version_within, fetch_git_into,
-        hash_checkout, hash_source_tree, held_project, index_root_from, parse_advertisement,
-        resolve_and_add_within, resolve_and_remove, stage_origin, verify_hash,
+        CacheSlot, GitStepError, INDEX_DIR_ENV, RegistryCatalog, Wanted, added_report,
+        cache_base_from, cache_dir, dep_cache_dir, fetch_advertised,
+        fetch_and_verify_index_version_within, fetch_git_into, hash_checkout, hash_source_tree,
+        held_project, index_root_from, parse_advertisement, resolve_and_add_within,
+        resolve_and_remove, resolve_and_remove_within, stage_origin, verify_hash,
         verify_locked_hashes, verify_lockfile_hashes,
     };
     use crate::CliError;
+    use crate::dep_library::DepRefusalKind;
     use crate::index::{
         self, CommitId, EntryVersion, EscapeSource, PinnedRev, Sha256Hex, SourceUrl,
     };
@@ -1206,9 +1457,10 @@ mod tests {
         PACKAGE_TREE_MAX_BYTES, PACKAGE_TREE_MAX_DEPTH, PACKAGE_TREE_MAX_ENTRIES, REFS_MAX_BYTES,
         REFS_MAX_COUNT, RefsCeiling, RunError, Stream, Transfer, TreeCeiling,
     };
+    use crate::solve::Catalog as _;
     use git_https_fixture::GitHttpsFixture;
     use ipe_ir::Capability;
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
 
@@ -1267,12 +1519,22 @@ mod tests {
     /// `repo` served over a loopback HTTPS fixture this process's isolated git
     /// trusts, with its source URL; the server lives as long as the fixture.
     fn served(repo: &Path) -> (GitHttpsFixture, SourceUrl) {
-        let (fixture, urls) = GitHttpsFixture::start(&[repo]).expect("fixture server starts");
+        let (fixture, mut sources) = served_many(&[repo]);
+        let source = sources.pop().expect("one served repository");
+        (fixture, source)
+    }
+
+    /// Every one of `repos` served over one loopback HTTPS fixture, with their
+    /// source URLs in order.
+    fn served_many(repos: &[&Path]) -> (GitHttpsFixture, Vec<SourceUrl>) {
+        let (fixture, urls) = GitHttpsFixture::start(repos).expect("fixture server starts");
         remote_ingest::trust_fixture(FixtureTrust::new(fixture.client_env()))
             .expect("one trust per process");
-        let url = urls.first().expect("one served repository");
-        let source = SourceUrl::parse(&pn("p"), url.as_str()).expect("fixture URL is a source");
-        (fixture, source)
+        let sources = urls
+            .iter()
+            .map(|url| SourceUrl::parse(&pn("p"), url.as_str()).expect("fixture URL is a source"))
+            .collect();
+        (fixture, sources)
     }
 
     /// The HEAD commit of the fixture repo `repo`.
@@ -1289,14 +1551,26 @@ mod tests {
     /// server its source URL names.
     fn index_version(name: &str, source: &Path, sha256: &str) -> (EntryVersion, GitHttpsFixture) {
         let (fixture, url) = served(source);
+        let version = entry_version(name, url.as_str(), &head_rev(source), sha256, "[]");
+        (version, fixture)
+    }
+
+    /// Version `1.0.0` of `name` at `source` and `rev`, pinned to `sha256` and
+    /// recording the `deps` array `deps`, read back through the index parser.
+    fn entry_version(
+        name: &str,
+        source: &str,
+        rev: &str,
+        sha256: &str,
+        deps: &str,
+    ) -> EntryVersion {
         let index_root = temp_dir("index");
         let packages = index_root.join("packages");
         std::fs::create_dir_all(&packages).expect("packages dir");
         let entry = format!(
             "name = \"{name}\"\npublisher = \"tester\"\n\n[[version]]\nversion = \"1.0.0\"\n\
-             source = \"{}\"\nrev = \"{}\"\nsha256 = \"{sha256}\"\ncapabilities = []\ndeps = []\n",
-            url.as_str(),
-            head_rev(source),
+             source = \"{source}\"\nrev = \"{rev}\"\nsha256 = \"{sha256}\"\ncapabilities = []\n\
+             deps = {deps}\n",
         );
         std::fs::write(packages.join(format!("{name}.toml")), entry).expect("write entry");
         let entry = index::read_entry(&index_root, name).expect("fixture entry parses");
@@ -1305,7 +1579,82 @@ mod tests {
             .expect("fixture version resolves")
             .clone();
         let _ = std::fs::remove_dir_all(&index_root);
-        (version, fixture)
+        version
+    }
+
+    /// A registry catalog over `entries`, each a package and its listed versions.
+    fn catalog_of(
+        entries: Vec<(&str, Vec<EntryVersion>)>,
+    ) -> RegistryCatalog<impl FnMut(&PackageName) -> Result<index::IndexEntry, CliError>> {
+        let entries: BTreeMap<PackageName, index::IndexEntry> = entries
+            .into_iter()
+            .map(|(name, versions)| {
+                let entry = index::IndexEntry {
+                    name: pn(name),
+                    publisher: crate::publisher::SelfDeclaredPublisher::parse("tester")
+                        .expect("fixture publisher"),
+                    versions,
+                };
+                (pn(name), entry)
+            })
+            .collect();
+        RegistryCatalog::new(move |name: &PackageName| {
+            entries
+                .get(name)
+                .cloned()
+                .ok_or_else(|| CliError::Resolve(crate::text::msg::solve_internal()))
+        })
+    }
+
+    /// A fixture git repo holding the library `name` at version `1.0.0`: a
+    /// `package.ipe` exposing `module` (with `extra` record fields appended)
+    /// and `src/{module}.ipe`.
+    fn library_source(tag: &str, name: &str, module: &str, extra: &str) -> PathBuf {
+        let repo = temp_dir(&format!("lib-{tag}"));
+        let git = |args: &[&str]| {
+            let ok = remote_ingest::fixture_git(&repo)
+                .args(args)
+                .output()
+                .expect("git runs")
+                .status
+                .success();
+            assert!(ok, "git {args:?} must succeed");
+        };
+        git(&["init", "--quiet"]);
+        std::fs::write(
+            repo.join("package.ipe"),
+            format!(
+                "module Package exposing (package)\n\npackage =\n    {{ name = \"{name}\", \
+                 version = \"1.0.0\", exposedModules = [ \"{module}\" ]{extra} }}\n"
+            ),
+        )
+        .expect("write manifest");
+        std::fs::create_dir_all(repo.join("src")).expect("src dir");
+        std::fs::write(
+            repo.join("src").join(format!("{module}.ipe")),
+            format!("module {module}\n"),
+        )
+        .expect("write module");
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "seed"]);
+        repo
+    }
+
+    /// Version `1.0.0` of the library at `repo`, served at `url`, pinned to its
+    /// HEAD tree and recording `deps`.
+    fn library_version(name: &str, repo: &Path, url: &SourceUrl, deps: &str) -> EntryVersion {
+        let sha = hash_source_tree(repo).expect("hash library");
+        entry_version(name, url.as_str(), &head_rev(repo), sha.as_str(), deps)
+    }
+
+    /// The lock and the manifest are exactly as they were before a refusal.
+    fn assert_records_untouched(proj: &Path, manifest_before: &[u8]) {
+        assert!(!proj.join("ipe.lock").exists(), "a refusal writes no lock");
+        assert_eq!(
+            std::fs::read(proj.join("package.ipe")).expect("manifest"),
+            manifest_before,
+            "a refusal leaves the manifest untouched"
+        );
     }
 
     /// A fixture git repo with `count` small files at HEAD.
@@ -1530,7 +1879,8 @@ mod tests {
     fn remove_of_an_absent_dep_is_clean() {
         let proj = temp_dir("remove-absent");
         scaffold_project(&proj);
-        resolve_and_remove(&proj, "nope").expect("removing an absent dep is not an error");
+        resolve_and_remove(&proj, "nope", &proj.join("no-index"))
+            .expect("removing an absent dep is not an error");
         let manifest = std::fs::read_to_string(proj.join("package.ipe")).expect("manifest");
         assert!(!manifest.contains("nope"));
         let _ = std::fs::remove_dir_all(&proj);
@@ -2118,7 +2468,8 @@ mod tests {
             .expect("paired tree ceiling"),
         );
         let req = "^1".parse().expect("valid req");
-        let result = resolve_and_add_within(&proj, &pn("wide"), &req, &version, &budget);
+        let mut catalog = catalog_of(vec![("wide", vec![version])]);
+        let result = resolve_and_add_within(&proj, &pn("wide"), &req, &mut catalog, &budget);
         assert!(
             matches!(
                 result,
@@ -2135,11 +2486,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&src);
     }
 
-    /// An index add whose fetched tree is exactly at its entry ceiling — three
-    /// files beside the `.git` directory the walk counts — is locked.
+    /// An index add whose fetched tree is exactly at its entry ceiling — the
+    /// library's `package.ipe`, `src` and `src/Snug.ipe` beside the `.git`
+    /// directory the walk counts — is locked.
     #[test]
     fn an_index_add_at_its_tree_entry_ceiling_is_locked() {
-        let src = git_source_of("tree-entries-at", 3);
+        let src = library_source("tree-entries-at", "snug", "Snug", "");
         let sha = hash_source_tree(&src).expect("hash source");
         let (version, _server) = index_version("snug", &src, sha.as_str());
         let proj = temp_dir("tree-entries-at");
@@ -2154,7 +2506,8 @@ mod tests {
             .expect("paired tree ceiling"),
         );
         let req = "^1".parse().expect("valid req");
-        resolve_and_add_within(&proj, &pn("snug"), &req, &version, &budget)
+        let mut catalog = catalog_of(vec![("snug", vec![version])]);
+        resolve_and_add_within(&proj, &pn("snug"), &req, &mut catalog, &budget)
             .expect("an index add at its tree entry ceiling is accepted");
         let lock = Lockfile::read(&proj).expect("lock");
         assert!(
@@ -2211,7 +2564,8 @@ mod tests {
             .expect("paired tree ceiling"),
         );
         let req = "^1".parse().expect("valid req");
-        let result = resolve_and_add_within(&proj, &pn("signed"), &req, &version, &budget);
+        let mut catalog = catalog_of(vec![("signed", vec![version])]);
+        let result = resolve_and_add_within(&proj, &pn("signed"), &req, &mut catalog, &budget);
         assert!(
             matches!(
                 result,
@@ -2238,7 +2592,9 @@ mod tests {
         scaffold_project(&proj);
         let manifest_before = std::fs::read(proj.join("package.ipe")).expect("manifest");
         let req = "^1".parse().expect("valid req");
-        let result = resolve_and_add_within(&proj, &pn("pinned"), &req, &version, &PACKAGE_SOURCE);
+        let mut catalog = catalog_of(vec![("pinned", vec![version])]);
+        let result =
+            resolve_and_add_within(&proj, &pn("pinned"), &req, &mut catalog, &PACKAGE_SOURCE);
         assert!(
             matches!(result, Err(CliError::HashMismatch { .. })),
             "{result:?}"
@@ -2246,6 +2602,198 @@ mod tests {
         assert_nothing_recorded(&proj, &manifest_before);
         let _ = std::fs::remove_dir_all(&proj);
         let _ = std::fs::remove_dir_all(&src);
+    }
+
+    /// An index add locks the whole closure the solver chooses — the requested
+    /// package and the package it requires — while the manifest gains only the
+    /// requested requirement; removing it prunes the lock to nothing.
+    #[test]
+    fn a_transitive_index_closure_is_locked_and_a_remove_prunes_it() {
+        let leaf = library_source("closure-leaf", "leaf", "Leaf", "");
+        let top = library_source(
+            "closure-top",
+            "top",
+            "Top",
+            ", dependencies = [ dep \"leaf\" \"^1\" ]",
+        );
+        let (_server, urls) = served_many(&[&leaf, &top]);
+        let leaf_url = urls.first().expect("leaf served");
+        let top_url = urls.get(1).expect("top served");
+        let mut catalog = catalog_of(vec![
+            ("leaf", vec![library_version("leaf", &leaf, leaf_url, "[]")]),
+            (
+                "top",
+                vec![library_version("top", &top, top_url, "[\"leaf ^1\"]")],
+            ),
+        ]);
+        let proj = temp_dir("closure");
+        scaffold_project(&proj);
+        let req = "^1".parse().expect("valid req");
+        resolve_and_add_within(&proj, &pn("top"), &req, &mut catalog, &PACKAGE_SOURCE)
+            .expect("the closure resolves, fetches, verifies and is admitted");
+        let lock = Lockfile::read(&proj).expect("lock");
+        let locked: Vec<&str> = lock.packages().iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(locked, ["leaf", "top"], "the whole closure is locked");
+        let manifest = std::fs::read_to_string(proj.join("package.ipe")).expect("manifest");
+        assert!(manifest.contains("\"top\""), "{manifest}");
+        assert!(
+            !manifest.contains("\"leaf\""),
+            "a transitive member is locked, never declared: {manifest}"
+        );
+
+        resolve_and_remove_within(&proj, "top", &mut catalog, &PACKAGE_SOURCE)
+            .expect("remove re-solves the remaining requirements");
+        let lock = Lockfile::read(&proj).expect("lock");
+        assert!(
+            lock.packages().is_empty(),
+            "remove prunes the lock to the remaining closure: {:?}",
+            lock.packages()
+        );
+        let _ = std::fs::remove_dir_all(&proj);
+        let _ = std::fs::remove_dir_all(&leaf);
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
+    /// A fetched tree whose manifest declares an index dependency its registry
+    /// entry does not record is refused as an index-deps mismatch, and the
+    /// lock and manifest stay as they were.
+    #[test]
+    fn an_entry_whose_deps_differ_from_the_fetched_manifest_records_nothing() {
+        let top = library_source(
+            "deps-mismatch",
+            "top",
+            "Top",
+            ", dependencies = [ dep \"leaf\" \"^1\" ]",
+        );
+        let (_server, url) = served(&top);
+        let mut catalog = catalog_of(vec![(
+            "top",
+            vec![library_version("top", &top, &url, "[]")],
+        )]);
+        let proj = temp_dir("deps-mismatch");
+        scaffold_project(&proj);
+        let manifest_before = std::fs::read(proj.join("package.ipe")).expect("manifest");
+        let req = "^1".parse().expect("valid req");
+        let result = resolve_and_add_within(&proj, &pn("top"), &req, &mut catalog, &PACKAGE_SOURCE);
+        assert!(
+            matches!(
+                &result,
+                Err(CliError::DependencyRefused(refused))
+                    if matches!(refused.kind(), DepRefusalKind::IndexDepsMismatch { .. })
+            ),
+            "{result:?}"
+        );
+        assert_records_untouched(&proj, &manifest_before);
+        let _ = std::fs::remove_dir_all(&proj);
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
+    /// A fetched tree declaring a git dependency is refused as transitively
+    /// unpublishable, and the lock and manifest stay as they were.
+    #[test]
+    fn a_member_declaring_a_git_dependency_records_nothing() {
+        let top = library_source(
+            "transitive-git",
+            "top",
+            "Top",
+            ", dependencies = [ depGit \"other\" \"https://example.com/other.git\" ]",
+        );
+        let (_server, url) = served(&top);
+        let mut catalog = catalog_of(vec![(
+            "top",
+            vec![library_version("top", &top, &url, "[]")],
+        )]);
+        let proj = temp_dir("transitive-git");
+        scaffold_project(&proj);
+        let manifest_before = std::fs::read(proj.join("package.ipe")).expect("manifest");
+        let req = "^1".parse().expect("valid req");
+        let result = resolve_and_add_within(&proj, &pn("top"), &req, &mut catalog, &PACKAGE_SOURCE);
+        assert!(
+            matches!(
+                &result,
+                Err(CliError::DependencyRefused(refused))
+                    if matches!(refused.kind(), DepRefusalKind::TransitiveUnpublishable { .. })
+            ),
+            "{result:?}"
+        );
+        assert_records_untouched(&proj, &manifest_before);
+        let _ = std::fs::remove_dir_all(&proj);
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
+    /// Requirements no choice of versions satisfies are refused with the
+    /// derivation and the requirement to relax, before anything is fetched
+    /// or written.
+    #[test]
+    fn an_unsatisfiable_closure_names_the_requirement_to_relax_and_records_nothing() {
+        let source = "https://example.invalid/pkg";
+        let rev = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+        let sha = "0".repeat(64);
+        let mut catalog = catalog_of(vec![
+            (
+                "top",
+                vec![entry_version("top", source, rev, &sha, "[\"leaf ^2\"]")],
+            ),
+            ("leaf", vec![entry_version("leaf", source, rev, &sha, "[]")]),
+        ]);
+        let proj = temp_dir("conflict");
+        scaffold_project(&proj);
+        let manifest_before = std::fs::read(proj.join("package.ipe")).expect("manifest");
+        let req = "^1".parse().expect("valid req");
+        let result = resolve_and_add_within(&proj, &pn("top"), &req, &mut catalog, &PACKAGE_SOURCE);
+        let text = match &result {
+            Err(CliError::Resolve(message)) => message.as_str().to_owned(),
+            other => format!("{other:?}"),
+        };
+        assert!(matches!(result, Err(CliError::Resolve(_))), "{text}");
+        assert!(text.starts_with(crate::text::solve_conflict()), "{text}");
+        assert!(text.contains("`leaf` ^2"), "{text}");
+        assert!(
+            text.contains("`top ^1`"),
+            "the remedy names the requirement: {text}"
+        );
+        assert_nothing_recorded(&proj, &manifest_before);
+        let _ = std::fs::remove_dir_all(&proj);
+    }
+
+    /// The catalog reads each entry once however often the solver asks, and
+    /// refuses a version its entry does not list.
+    #[test]
+    fn the_registry_catalog_reads_each_entry_once() {
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0_u32));
+        let counted = std::rc::Rc::clone(&reads);
+        let version = entry_version(
+            "leaf",
+            "https://example.invalid/pkg",
+            "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
+            &"0".repeat(64),
+            "[\"core ^1\"]",
+        );
+        let entry = index::IndexEntry {
+            name: pn("leaf"),
+            publisher: crate::publisher::SelfDeclaredPublisher::parse("tester")
+                .expect("fixture publisher"),
+            versions: vec![version],
+        };
+        let mut catalog = RegistryCatalog::new(move |_: &PackageName| {
+            counted.set(counted.get().saturating_add(1));
+            Ok(entry.clone())
+        });
+        catalog.candidates(&pn("leaf")).expect("candidates");
+        catalog.candidates(&pn("leaf")).expect("candidates again");
+        let deps = catalog
+            .deps(&pn("leaf"), &PublishedVersion::new(1, 0, 0))
+            .expect("deps");
+        assert_eq!(reads.get(), 1, "one read per entry");
+        assert_eq!(
+            deps.iter().map(|dep| dep.name.as_str()).collect::<Vec<_>>(),
+            ["core"]
+        );
+        let unlisted = catalog.deps(&pn("leaf"), &PublishedVersion::new(2, 0, 0));
+        assert!(
+            matches!(unlisted, Err(CliError::Resolve(_))),
+            "{unlisted:?}"
+        );
     }
 
     /// The baseline fetch of a published version one byte past its transfer

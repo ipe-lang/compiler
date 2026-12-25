@@ -417,21 +417,24 @@ fn locked_direct(root: &ProjectRoot) -> Result<Option<(Lockfile, Vec<LockedIndex
     let lock = Lockfile::read_held(root.held_dir())?;
     let mut locked = Vec::with_capacity(wanted.len());
     for (name, req) in wanted {
-        let pinned = pinned(&lock, name, req).map_err(|fault| {
-            let kind = match fault {
-                EdgeFault::NotLocked => DepRefusalKind::NotLocked,
-                EdgeFault::LockKindMismatch => DepRefusalKind::LockKindMismatch,
-                EdgeFault::LockStale { req, locked } => DepRefusalKind::LockStale { req, locked },
-            };
-            refused(name, kind)
-        })?;
+        let pinned =
+            pinned(&lock, name, req).map_err(|fault| refused(name, direct_fault(fault)))?;
         locked.push(pinned);
     }
     Ok(Some((lock, locked)))
 }
 
+/// The refusal of a direct index dependency not pinned as declared.
+fn direct_fault(fault: EdgeFault) -> DepRefusalKind {
+    match fault {
+        EdgeFault::NotLocked => DepRefusalKind::NotLocked,
+        EdgeFault::LockKindMismatch => DepRefusalKind::LockKindMismatch,
+        EdgeFault::LockStale { req, locked } => DepRefusalKind::LockStale { req, locked },
+    }
+}
+
 /// The index dependencies of `declared`, by name.
-fn index_edges(
+pub(crate) fn index_edges(
     declared: &crate::project::DeclaredDeps,
 ) -> Vec<(&PackageName, &semver::VersionReq)> {
     declared
@@ -526,6 +529,114 @@ pub fn index_closure(root: &ProjectRoot) -> Result<Vec<IndexLibrary>, CliError> 
     let Some((lock, direct)) = locked_direct(root)? else {
         return Ok(Vec::new());
     };
+    walk_closure(
+        root.held_dir(),
+        root.manifest().declared(),
+        direct,
+        |name, req| pinned(&lock, name, req),
+        |_| Ok(()),
+    )
+}
+
+/// One member of the closure `ipe add` or `ipe remove` is about to lock: its
+/// pin and the index dependencies its registry entry records.
+#[derive(Debug, Clone)]
+pub struct PlannedMember {
+    /// The pin the lock will record.
+    pub locked: LockedIndex,
+    /// The `deps` the registry entry records for the version.
+    pub deps: crate::index::IndexDeps,
+}
+
+/// Admit the closure `ipe add` or `ipe remove` is about to lock, before
+/// anything is written: the walk [`index_closure`] runs, over `planned`
+/// instead of `ipe.lock`, from the index dependencies of the planned
+/// manifest's `declared`.
+///
+/// Each member's tree must already be in the package cache under `held`.
+/// Every member is opened as a build opens it ([`open_index`]: hash,
+/// identity, unpublishable edges, native code, library shape); its pinned
+/// manifest's index dependencies must be exactly the `deps` its registry
+/// entry records (the consumer's boundary over admission's); and no two members
+/// may expose one module path.
+///
+/// # Errors
+/// Every refusal of [`index_closure`], `planned` standing for the lock;
+/// [`DepRefusalKind::IndexDepsMismatch`] for a member whose manifest declares
+/// other index dependencies than its entry records;
+/// [`DepRefusalKind::Collision`] for two members holding one module path.
+pub fn admit_planned(
+    held: &HeldDir,
+    declared: &crate::project::DeclaredDeps,
+    planned: &BTreeMap<PackageName, PlannedMember>,
+) -> Result<Vec<IndexLibrary>, CliError> {
+    if let Some((name, _)) = declared.iter().nth(max_dependencies()) {
+        return Err(refused(
+            name,
+            DepRefusalKind::TooManyDependencies {
+                max: max_dependencies(),
+            },
+        ));
+    }
+    let pin = |name: &PackageName, req: &semver::VersionReq| -> Result<LockedIndex, EdgeFault> {
+        let member = planned.get(name).ok_or(EdgeFault::NotLocked)?;
+        if !req.matches(member.locked.version.as_semver()) {
+            return Err(EdgeFault::LockStale {
+                req: req.clone(),
+                locked: member.locked.version.clone(),
+            });
+        }
+        Ok(member.locked.clone())
+    };
+    let mut direct = Vec::new();
+    for (name, req) in index_edges(declared) {
+        direct.push(pin(name, req).map_err(|fault| refused(name, direct_fault(fault)))?);
+    }
+    let members = walk_closure(held, declared, direct, pin, |library| {
+        let Some(member) = planned.get(&library.name) else {
+            return Err(refused(&library.name, DepRefusalKind::NotLocked));
+        };
+        if member.deps.matches_edges(&library.edges) {
+            Ok(())
+        } else {
+            Err(refused(
+                &library.name,
+                DepRefusalKind::IndexDepsMismatch {
+                    version: member.locked.version.clone(),
+                },
+            ))
+        }
+    })?;
+    let mut seen: BTreeMap<&ModulePath, &PathBuf> = BTreeMap::new();
+    for library in &members {
+        for (module, (path, _)) in &library.sources {
+            if let Some(first) = seen.insert(module, path) {
+                return Err(refused(
+                    &library.name,
+                    DepRefusalKind::Collision {
+                        module: module.clone(),
+                        first: first.clone(),
+                        second: path.clone(),
+                    },
+                ));
+            }
+        }
+    }
+    Ok(members)
+}
+
+/// The closure walk [`index_closure`] and [`admit_planned`] share, from the
+/// pinned `direct` dependencies of a project declaring `declared`.
+///
+/// `pin` answers how a member's declared edge is pinned; `admit` judges each
+/// opened member before its edges are followed.
+fn walk_closure(
+    held: &HeldDir,
+    declared: &crate::project::DeclaredDeps,
+    direct: Vec<LockedIndex>,
+    pin: impl Fn(&PackageName, &semver::VersionReq) -> Result<LockedIndex, EdgeFault>,
+    admit: impl Fn(&IndexLibrary) -> Result<(), CliError>,
+) -> Result<Vec<IndexLibrary>, CliError> {
     let mut queue: VecDeque<(LockedIndex, ipe_db::Reach, PackageName)> = direct
         .into_iter()
         .map(|locked| {
@@ -546,18 +657,19 @@ pub fn index_closure(root: &ProjectRoot) -> Result<Vec<IndexLibrary>, CliError> 
                 },
             ));
         }
-        let library = open_index(root, &locked, reach)?;
+        let library = open_index(held, &locked, reach)?;
+        admit(&library)?;
         for (name, req) in &library.edges {
             // One name is one package: an index edge to a name the project
             // declares as a git or path dependency would read two trees as one.
             let declared_otherwise = matches!(
-                root.manifest().declared().get(name.as_str()),
+                declared.get(name.as_str()),
                 Some(IpeDep::Git { .. } | IpeDep::Path(_))
             );
             let edge = if declared_otherwise {
                 Err(EdgeFault::LockKindMismatch)
             } else {
-                pinned(&lock, name, req)
+                pin(name, req)
             };
             let edge = edge.map_err(|fault| {
                 refused(
@@ -580,11 +692,9 @@ pub fn index_closure(root: &ProjectRoot) -> Result<Vec<IndexLibrary>, CliError> 
             (name.clone(), targets)
         })
         .collect();
-    if let Some(path) = crate::solve::find_cycle(&graph) {
-        let first = path
-            .first()
-            .cloned()
-            .unwrap_or_else(|| root.manifest().name.clone());
+    if let Some(path) = crate::solve::find_cycle(&graph)
+        && let Some(first) = path.first().cloned()
+    {
         return Err(refused(&first, DepRefusalKind::DependencyCycle { path }));
     }
     Ok(members.into_values().collect())
@@ -649,7 +759,7 @@ impl IndexLibrary {
 /// One module of an index dependency: its path, exposure, shown file and text.
 pub type IndexModule = (ModulePath, ipe_db::Exposure, PathBuf, String);
 
-/// Read the cached tree of `locked` beneath `root`'s held directory, once, and admit it.
+/// Read the cached tree of `locked` beneath the held project directory `held`, once, and admit it.
 ///
 /// The cache entry `.ipe/packages/{name}-{version}` is opened component by
 /// component from the project's held handle without following a link, and
@@ -672,7 +782,7 @@ pub type IndexModule = (ModulePath, ipe_db::Exposure, PathBuf, String);
 /// [`CliError::OutputRefused`] for a link or a non-directory on the way;
 /// every refusal of [`crate::project::PackageSnapshot::capture_from`].
 pub fn open_index(
-    root: &ProjectRoot,
+    held: &HeldDir,
     locked: &LockedIndex,
     reach: ipe_db::Reach,
 ) -> Result<IndexLibrary, CliError> {
@@ -688,10 +798,7 @@ pub fn open_index(
             },
         )
     };
-    let Some(cache) = root
-        .held_dir()
-        .child(OsStr::new(crate::output_dir::CACHE_NAMESPACE_DIR))?
-    else {
+    let Some(cache) = held.child(OsStr::new(crate::output_dir::CACHE_NAMESPACE_DIR))? else {
         return Err(not_fetched());
     };
     let Some(packages) = cache.child(OsStr::new(crate::output_dir::PACKAGES_SUBDIR))? else {

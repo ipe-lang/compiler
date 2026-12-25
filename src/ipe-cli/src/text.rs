@@ -1536,6 +1536,50 @@ messages! {
     dependency_cycle(name, path) = "dependency-cycle";
     /// A registry entry whose `deps` differ from the published manifest's.
     dependency_index_deps_mismatch(name, version) = "dependency-index-deps-mismatch";
+    /// The head of a version-conflict report.
+    solve_conflict = "solve-conflict";
+    /// One derivation step of a version-conflict report.
+    solve_step(number, because, terms) = "solve-step";
+    /// The derivation step that concludes the project cannot be resolved.
+    solve_step_final(number, because) = "solve-step-final";
+    /// How many earlier derivation steps a conflict report leaves out.
+    solve_steps_elided(count) = "solve-steps-elided";
+    /// The remedy of a version-conflict report: the project requirements to relax.
+    solve_relax(reqs) = "solve-relax";
+    /// The project, as a solve report names it.
+    solve_project = "solve-project";
+    /// A package, as a solve report names it.
+    solve_package(name: &crate::package_name::PackageName) = "solve-package";
+    /// A package at one version stating a requirement.
+    solve_requester(name: &crate::package_name::PackageName, version) = "solve-requester";
+    /// The premise that the project is being resolved.
+    solve_fact_project = "solve-fact-project";
+    /// The premise that a requester requires a package.
+    solve_fact_requires(requester: &crate::text::Message, package: &crate::package_name::PackageName, req) = "solve-fact-requires";
+    /// The premise that no listed version matches a requirement.
+    solve_fact_no_match(requester: &crate::text::Message, package: &crate::package_name::PackageName, req, listed) = "solve-fact-no-match";
+    /// A premise that is an earlier step.
+    solve_reason_step(number) = "solve-reason-step";
+    /// A conclusion term: the subject selected at one of the versions.
+    solve_term_selected(subject: &crate::text::Message, versions) = "solve-term-selected";
+    /// A conclusion term: the subject selected at none of the versions.
+    solve_term_excluded(subject: &crate::text::Message, versions) = "solve-term-excluded";
+    /// An empty version list in a solve report.
+    solve_versions_none = "solve-versions-none";
+    /// A solve that crossed its work ceiling.
+    solve_work_exceeded(ceiling, kind, subject: &crate::text::Message) = "solve-work-exceeded";
+    /// The step unit of the solver's work ceiling.
+    solve_work_steps = "solve-work-steps";
+    /// The stored-term unit of the solver's work ceiling.
+    solve_work_terms = "solve-work-terms";
+    /// The solver broke one of its own invariants.
+    solve_internal = "solve-internal";
+    /// A registry entry listing more versions than a solve admits.
+    solve_candidates_too_many(name: &crate::package_name::PackageName, listed, max) = "solve-candidates-too-many";
+    /// A registry entry listing one version twice.
+    solve_candidates_duplicate(name: &crate::package_name::PackageName, version) = "solve-candidates-duplicate";
+    /// A chosen version its registry entry does not list.
+    solve_unlisted_version(name: &crate::package_name::PackageName, version) = "solve-unlisted-version";
     /// A locked version the registry no longer publishes.
     locked_version_not_published(name, version) = "locked-version-not-published";
     /// A registry entry whose source, rev or sha256 differs from the lock.

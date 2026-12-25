@@ -1151,6 +1151,16 @@ impl IndexDeps {
         self.0.is_empty()
     }
 
+    /// Whether `edges` (a manifest's index dependencies) names exactly these
+    /// dependencies with exactly these requirements.
+    #[must_use]
+    pub fn matches_edges(&self, edges: &[(PackageName, semver::VersionReq)]) -> bool {
+        edges.len() == self.0.len()
+            && edges
+                .iter()
+                .all(|(name, req)| self.0.get(name).is_some_and(|recorded| recorded == req))
+    }
+
     /// Each dependency as the one entry-file item `"{name} {req}"`, by name.
     #[must_use]
     pub fn items(&self) -> Vec<String> {

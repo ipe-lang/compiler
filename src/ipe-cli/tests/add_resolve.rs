@@ -57,11 +57,25 @@ fn head_rev(repo: &Path) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
-/// Build a fixture source git repo with one library file, returning its path.
-fn fixture_source(tag: &str) -> PathBuf {
+/// Build a fixture source git repo holding the library `name` at `version`,
+/// exposing the one module `module`, returning its path.
+fn fixture_source(tag: &str, name: &str, version: &str, module: &str) -> PathBuf {
     let repo = temp_dir(&format!("source-{tag}"));
     git(&repo, &["init", "--quiet"]);
-    std::fs::write(repo.join("lib.ipe"), "module Lib\nvalue = 42\n").expect("write lib");
+    std::fs::write(
+        repo.join("package.ipe"),
+        format!(
+            "module Package exposing (package)\n\npackage =\n    {{ name = \"{name}\", \
+             version = \"{version}\", exposedModules = [ \"{module}\" ] }}\n"
+        ),
+    )
+    .expect("write manifest");
+    std::fs::create_dir_all(repo.join("src")).expect("src dir");
+    std::fs::write(
+        repo.join("src").join(format!("{module}.ipe")),
+        format!("module {module}\nvalue = 42\n"),
+    )
+    .expect("write lib");
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "--quiet", "-m", "seed"]);
     repo
@@ -94,7 +108,7 @@ fn fixture_index(
     std::fs::create_dir_all(&packages).expect("packages dir");
     let entry = format!(
         "name = \"{name}\"\npublisher = \"tester\"\n\n[[version]]\nversion = \"{version}\"\n\
-         source = \"{url}\"\nrev = \"{}\"\nsha256 = \"{sha256}\"\ncapabilities = {capabilities}\n",
+         source = \"{url}\"\nrev = \"{}\"\nsha256 = \"{sha256}\"\ncapabilities = {capabilities}\ndeps = []\n",
         head_rev(source),
     );
     std::fs::write(packages.join(format!("{name}.toml")), entry).expect("write entry");
@@ -123,7 +137,7 @@ fn read_manifest(proj: &Path) -> String {
 
 #[test]
 fn add_resolves_verifies_and_locks() {
-    let source = fixture_source("ok");
+    let source = fixture_source("ok", "http-extras", "1.2.0", "HttpExtras");
     let sha = hash_source_tree(&source).expect("hash source");
     let (index, _server) = fixture_index(
         "ok",
@@ -174,12 +188,16 @@ fn add_resolves_a_rev_held_alive_only_by_a_tag() {
     // publish smoke now pushes so an earlier version's rev is never orphaned).
     // The exact-SHA fetch / tag-aware fallback must still fetch and hash-verify
     // it, proving append-only re-verification of an older version stays sound.
-    let source = fixture_source("tagged");
+    let source = fixture_source("tagged", "http-extras", "1.2.0", "HttpExtras");
     let pinned = head_rev(&source); // commit C1 — the version's pinned rev
     let sha = hash_source_tree(&source).expect("hash C1 tree"); // C1's tree hash
     git(&source, &["tag", "smoke-pin"]); // immutable ref keeping C1 reachable
     // Advance the branch past C1 so C1 is no longer any branch tip.
-    std::fs::write(source.join("lib.ipe"), "module Lib\nvalue = 99\n").expect("advance lib");
+    std::fs::write(
+        source.join("src").join("HttpExtras.ipe"),
+        "module HttpExtras\nvalue = 99\n",
+    )
+    .expect("advance lib");
     git(&source, &["add", "."]);
     git(&source, &["commit", "--quiet", "-m", "advance"]);
 
@@ -219,7 +237,7 @@ fn add_resolves_a_rev_held_alive_only_by_a_tag() {
 fn add_rejects_a_hash_mismatch() {
     // The index pins a hash the fetched source does not match: verify-before-
     // trust must reject it, and write nothing.
-    let source = fixture_source("bad");
+    let source = fixture_source("bad", "http-extras", "1.2.0", "HttpExtras");
     let (index, _server) = fixture_index(
         "bad",
         "http-extras",
@@ -253,7 +271,7 @@ fn add_rejects_a_hash_mismatch() {
 /// or recorded.
 #[test]
 fn an_index_with_a_local_source_adds_nothing() {
-    let source = fixture_source("local");
+    let source = fixture_source("local", "http-extras", "1.2.0", "HttpExtras");
     let sha = hash_source_tree(&source).expect("hash source");
     let plain = source.display().to_string();
     let file_url = if cfg!(windows) {
@@ -303,7 +321,7 @@ fn an_index_with_a_local_source_adds_nothing() {
 
 #[test]
 fn add_then_remove_leaves_both_files_clean() {
-    let source = fixture_source("cycle");
+    let source = fixture_source("cycle", "json-tools", "0.4.0", "JsonTools");
     let sha = hash_source_tree(&source).expect("hash");
     let (index, _server) =
         fixture_index("cycle", "json-tools", "0.4.0", &source, sha.as_str(), "[]");
@@ -316,7 +334,7 @@ fn add_then_remove_leaves_both_files_clean() {
         "add must record the dependency in the manifest"
     );
 
-    resolve::resolve_and_remove(&proj, "json-tools").expect("remove");
+    resolve::resolve_and_remove(&proj, "json-tools", &index).expect("remove");
     let lock = Lockfile::read(&proj).expect("lock");
     assert!(lock.packages().is_empty(), "remove clears the lockfile");
     let manifest_after = read_manifest(&proj);
@@ -340,7 +358,7 @@ fn add_then_remove_leaves_both_files_clean() {
 /// that collides with an escape is refused (never overwritten).
 #[test]
 fn add_appends_updates_and_never_overwrites_an_escape() {
-    let source = fixture_source("block");
+    let source = fixture_source("block", "http-extras", "1.2.0", "HttpExtras");
     let sha = hash_source_tree(&source).expect("hash");
     let (index, _server) = fixture_index(
         "block",
@@ -350,6 +368,23 @@ fn add_appends_updates_and_never_overwrites_an_escape() {
         sha.as_str(),
         "[\"network\"]",
     );
+    // The sibling the manifest already requires is listed beside it: every
+    // add solves the manifest's whole index closure.
+    let sibling = fixture_source("block-sibling", "sibling", "2.0.0", "Sibling");
+    let sibling_sha = hash_source_tree(&sibling).expect("hash sibling");
+    let (sibling_index, _sibling_server) = fixture_index(
+        "block-sibling",
+        "sibling",
+        "2.0.0",
+        &sibling,
+        sibling_sha.as_str(),
+        "[]",
+    );
+    std::fs::copy(
+        sibling_index.join("packages").join("sibling.toml"),
+        index.join("packages").join("sibling.toml"),
+    )
+    .expect("list the sibling");
     let proj = temp_dir("proj-block");
     std::fs::create_dir_all(proj.join("src")).expect("src");
     std::fs::write(proj.join("src").join("Main.ipe"), "module Main\n").expect("main");
@@ -423,5 +458,7 @@ fn add_appends_updates_and_never_overwrites_an_escape() {
     let _ = std::fs::remove_dir_all(&source);
     let _ = std::fs::remove_dir_all(&index);
     let _ = std::fs::remove_dir_all(&esc_index);
+    let _ = std::fs::remove_dir_all(&sibling);
+    let _ = std::fs::remove_dir_all(&sibling_index);
     let _ = std::fs::remove_dir_all(&proj);
 }

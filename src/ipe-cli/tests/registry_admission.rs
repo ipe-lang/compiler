@@ -80,7 +80,18 @@ fn head_rev(repo: &Path) -> String {
 fn fixture_source(tag: &str) -> PathBuf {
     let repo = temp_dir(&format!("source-{tag}"));
     git(&repo, &["init", "--quiet"]);
-    std::fs::write(repo.join("lib.ipe"), "module Lib\nvalue = 42\n").expect("write lib");
+    std::fs::write(
+        repo.join("package.ipe"),
+        "module Package exposing (package)\n\npackage =\n    { name = \"http-extras\", \
+         version = \"1.2.0\", exposedModules = [ \"HttpExtras\" ] }\n",
+    )
+    .expect("write manifest");
+    std::fs::create_dir_all(repo.join("src")).expect("src dir");
+    std::fs::write(
+        repo.join("src").join("HttpExtras.ipe"),
+        "module HttpExtras\nvalue = 42\n",
+    )
+    .expect("write lib");
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "--quiet", "-m", "seed"]);
     repo
