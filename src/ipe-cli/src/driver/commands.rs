@@ -4,7 +4,7 @@ use super::{
     attribute_post_link_error, bluegreen_enabled, build_held_into, build_root_into,
     bundle_delivery, compile_prepared, create_source_root, emit_machine_error, emit_permissions,
     find_manifest_for_ipe_file, frame_infer_error, gate_decoder_pipelines, home_to_source_map,
-    io_err, run_version,
+    run_version,
 };
 use crate::runtime_embed::{RuntimeRemedy, RuntimeSource};
 use std::num::NonZeroU8;
@@ -2557,11 +2557,14 @@ pub fn artifact_tree_bytes(root: &Path, ceiling: u64) -> Result<u64, CliError> {
     let mut seen: u64 = 0;
     let mut total: u64 = 0;
     while let Some(path) = pending.pop() {
-        let meta = fs::symlink_metadata(&path).map_err(|e| io_err(&path, e))?;
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| CliError::io(crate::PathRole::BuildOutput, &path, e))?;
         if meta.is_file() {
             total = total.saturating_add(meta.len());
         } else if meta.is_dir() {
-            for entry in fs::read_dir(&path).map_err(|e| io_err(&path, e))? {
+            for entry in fs::read_dir(&path)
+                .map_err(|e| CliError::io(crate::PathRole::BuildOutput, &path, e))?
+            {
                 seen = seen.saturating_add(1);
                 if seen > ceiling {
                     return Err(CliError::LocalLimitExceeded(LocalRefusal {
@@ -2570,7 +2573,11 @@ pub fn artifact_tree_bytes(root: &Path, ceiling: u64) -> Result<u64, CliError> {
                         name: None,
                     }));
                 }
-                pending.push(entry.map_err(|e| io_err(&path, e))?.path());
+                pending.push(
+                    entry
+                        .map_err(|e| CliError::io(crate::PathRole::BuildOutput, &path, e))?
+                        .path(),
+                );
             }
         }
     }
@@ -2611,6 +2618,7 @@ pub fn release_bundle_report(
 pub fn set_executable(path: &Path) -> Result<(), CliError> {
     use std::os::unix::fs::PermissionsExt as _;
     let meta = std::fs::metadata(path).map_err(|e| CliError::Io {
+        role: crate::PathRole::BuildOutput,
         path: path.to_path_buf(),
         source: e,
     })?;
@@ -2618,6 +2626,7 @@ pub fn set_executable(path: &Path) -> Result<(), CliError> {
     let mode = perms.mode() | 0o111;
     perms.set_mode(mode);
     std::fs::set_permissions(path, perms).map_err(|e| CliError::Io {
+        role: crate::PathRole::BuildOutput,
         path: path.to_path_buf(),
         source: e,
     })
@@ -2712,7 +2721,7 @@ pub fn runtime_context_for_message() -> RuntimeContext {
 pub fn artifact_size_bytes(path: &Path) -> Result<u64, CliError> {
     fs::metadata(path)
         .map(|m| m.len())
-        .map_err(|e| io_err(path, e))
+        .map_err(|e| CliError::io(crate::PathRole::BuildOutput, path, e))
 }
 
 /// Render a byte count as a human size that is ACCURATE for any nonzero file:
@@ -3482,10 +3491,16 @@ pub fn render_session_trace(path: &Path, text: &str) -> String {
 /// read or is not UTF-8 (kind `InvalidData`).
 pub fn load_session_trace(trace: &TraceFile) -> Result<String, CliError> {
     let text = match trace {
-        TraceFile::Named(path) => io_bounded::read_user_named(path, io_bounded::SESSION_TRACE_CAP)?,
-        TraceFile::Recorded(path) => {
-            io_bounded::read_leaf_capped(path, io_bounded::SESSION_TRACE_READ_CAP)?
-        }
+        TraceFile::Named(path) => io_bounded::read_user_named(
+            crate::PathRole::NamedInput,
+            path,
+            io_bounded::SESSION_TRACE_CAP,
+        )?,
+        TraceFile::Recorded(path) => io_bounded::read_leaf_capped(
+            crate::PathRole::BuildOutput,
+            path,
+            io_bounded::SESSION_TRACE_READ_CAP,
+        )?,
     };
     Ok(render_session_trace(trace.path(), &text))
 }
@@ -3499,15 +3514,17 @@ pub fn load_session_trace(trace: &TraceFile) -> Result<String, CliError> {
 /// As [`load_session_trace`]; [`CliError::Io`] when stdout cannot be written.
 pub fn show_session_trace(trace: &TraceFile) -> Result<(), CliError> {
     use std::io::Write as _;
-    let path = trace.path();
     let rendered = load_session_trace(trace)?;
     let mut stdout = crate::progress::Door::Stdout;
     stdout
         .write_all(rendered.as_bytes())
         .and_then(|()| stdout.flush())
-        .map_err(|source| CliError::Io {
-            path: path.to_path_buf(),
-            source,
+        .map_err(|source| {
+            CliError::io(
+                crate::PathRole::Stream,
+                std::path::Path::new("<stdout>"),
+                source,
+            )
         })
 }
 
@@ -3765,6 +3782,7 @@ pub fn run_run_with_args(args: cli_args::RunArgs) -> Result<(), CliError> {
             // the target) — then run it.
             let module = bundle_wasi(crate_dir.dir(), BuildPosture::Dev)?;
             let working_tree = std::env::current_dir().map_err(|e| CliError::Io {
+                role: crate::PathRole::WorkingDir,
                 path: PathBuf::from("."),
                 source: e,
             })?;
@@ -3841,6 +3859,7 @@ pub fn run_run_with_args(args: cli_args::RunArgs) -> Result<(), CliError> {
             ipe_runtime_rust::system::NamedFds::default(),
         );
         Err(CliError::Io {
+            role: crate::PathRole::BuildOutput,
             path: bin,
             source: err,
         })
@@ -3856,6 +3875,7 @@ pub fn run_run_with_args(args: cli_args::RunArgs) -> Result<(), CliError> {
             crate::remote_ingest::InheritedInput::Terminal,
         )
         .map_err(|e| CliError::Io {
+            role: crate::PathRole::BuildOutput,
             path: bin,
             source: e.into(),
         })?;
@@ -3957,6 +3977,7 @@ fn run_release_output(
 ) -> Result<(), CliError> {
     let working_tree = || {
         std::env::current_dir().map_err(|e| CliError::Io {
+            role: crate::PathRole::WorkingDir,
             path: PathBuf::from("."),
             source: e,
         })
@@ -4038,6 +4059,7 @@ fn exec_program(program: &Path, args: &[std::ffi::OsString]) -> Result<(), CliEr
             ipe_runtime_rust::system::NamedFds::default(),
         );
         Err(CliError::Io {
+            role: crate::PathRole::BuildOutput,
             path: program.to_path_buf(),
             source: err,
         })
@@ -4052,6 +4074,7 @@ fn exec_program(program: &Path, args: &[std::ffi::OsString]) -> Result<(), CliEr
             crate::remote_ingest::InheritedInput::Terminal,
         )
         .map_err(|e| CliError::Io {
+            role: crate::PathRole::BuildOutput,
             path: program.to_path_buf(),
             source: e.into(),
         })?;
@@ -4084,6 +4107,7 @@ fn exec_program(program: &Path, args: &[std::ffi::OsString]) -> Result<(), CliEr
 pub fn emitted_bin_name(crate_dir: &Path) -> Result<String, CliError> {
     let manifest = crate_dir.join("Cargo.toml");
     let source = crate::io_bounded::read_named_in(
+        crate::PathRole::BuildOutput,
         crate_dir,
         &["Cargo.toml"],
         crate::io_bounded::MANIFEST_CAP,
@@ -4813,7 +4837,8 @@ pub fn front_check(root: &ProjectRoot) -> Result<(), CliError> {
 /// # Errors
 /// [`CliError::Io`] when the current directory cannot be read.
 pub fn working_dir() -> Result<PathBuf, CliError> {
-    std::env::current_dir().map_err(|e| io_err(Path::new("."), e))
+    std::env::current_dir()
+        .map_err(|e| CliError::io(crate::PathRole::WorkingDir, Path::new("."), e))
 }
 
 /// Resolve the project an analysis command runs over, and split off its file argument.
@@ -4947,6 +4972,7 @@ pub fn entry_modules(entries: &EntrySet) -> Vec<&[String]> {
 /// The refusal for a module the snapshot does not hold, naming the file it would lie at.
 pub fn module_missing(root: &ProjectRoot, dir: SourceDir, module: &[String]) -> CliError {
     CliError::Io {
+        role: crate::PathRole::Project,
         path: root
             .path()
             .join(dir.name())
@@ -6583,7 +6609,8 @@ mod parsed_manifest_tests {
         base: &std::path::Path,
     ) -> Result<super::EmittedCrate, crate::CliError> {
         let runtime = crate::runtime_embed::RuntimeSource::Embedded;
-        std::fs::create_dir_all(base).map_err(|e| crate::io_err(base, e))?;
+        std::fs::create_dir_all(base)
+            .map_err(|e| crate::CliError::io(crate::PathRole::BuildOutput, base, e))?;
         let crate_dir = OwnedDir::claim(&base.join("crate"))?;
         held.emit(
             &EmitTarget::Claimed(crate_dir),

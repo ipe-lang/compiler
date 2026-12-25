@@ -2,9 +2,9 @@ use super::{line_col, nearest_command, nearest_group_member};
 use crate::project_root::SourceDir;
 use crate::style::TerminalSafe;
 use crate::{
-    Diagnostic, Path, PathBuf, Write, api_surface, audit, build_plan, contained_path, delivery,
-    help, io_bounded, machine_output, output_dir, publish, remote_ingest, render, render_json,
-    style, text, toolchain,
+    Diagnostic, Path, PathBuf, PathRole, Write, api_surface, audit, build_plan, contained_path,
+    delivery, help, io_bounded, machine_output, output_dir, publish, remote_ingest, render,
+    render_json, style, text, toolchain,
 };
 
 /// The runtime crate an emitted project linked against: its root and declared
@@ -104,6 +104,8 @@ pub enum CliError {
     UnknownCommand { attempted: TerminalSafe },
     /// A filesystem operation failed at `path`.
     Io {
+        /// What `path` is to the command, which decides the remedy offered.
+        role: PathRole,
         path: PathBuf,
         source: std::io::Error,
     },
@@ -586,6 +588,8 @@ pub enum CliError {
     /// not open. Raised by [`io_bounded::open_regular`] and the no-follow
     /// module walks built on it.
     SourceRefused {
+        /// What `path` is to the command, which decides the remedy offered.
+        role: PathRole,
         /// The refused path, as the caller spelled it.
         path: PathBuf,
         /// Why the path was refused.
@@ -870,6 +874,16 @@ pub fn emit_machine_error(
 }
 
 impl CliError {
+    /// A filesystem failure at `path`, which is a `role` of the running command.
+    #[must_use]
+    pub fn io(role: PathRole, path: &Path, source: std::io::Error) -> Self {
+        Self::Io {
+            role,
+            path: path.to_path_buf(),
+            source,
+        }
+    }
+
     /// The refusal for a directory holding no `package.ipe`.
     ///
     /// Its remedy is chosen by [`ManifestHint::of`].
@@ -1225,7 +1239,7 @@ impl std::fmt::Display for CliError {
                 f.write_str(&text::msg::dependency_not_compiled(kind, &name.as_str()))
             }
             Self::UnknownCommand { attempted } => fmt_unknown_command(attempted, f),
-            Self::Io { path, source } => fmt_io_error(path, source, f),
+            Self::Io { role, path, source } => fmt_io_error(*role, path, source, f),
             Self::ScratchUnavailable { source } => {
                 f.write_str(&text::cli_scratch_unavailable(&source.kind()))
             }
@@ -1482,11 +1496,11 @@ impl std::fmt::Display for CliError {
                 f.write_str(&text::cli_child_pipe_unread(stream, kind))
             }
             Self::Interrupted => f.write_str(text::cli_transfer_interrupted()),
-            Self::SourceRefused { path, reason } => {
+            Self::SourceRefused { role, path, reason } => {
                 let path = path.display();
                 f.write_str(&match reason {
                     io_bounded::SourceRefusal::NotRegularFile => {
-                        text::cli_source_not_regular_file(&path)
+                        source_not_regular_file(*role, &path)
                     }
                     io_bounded::SourceRefusal::AccessDenied => {
                         text::cli_source_access_denied(&path)
@@ -1617,24 +1631,62 @@ pub fn fmt_unknown_command(
 }
 
 /// Render [`CliError::Io`] for `Display`, styled and actionable rather than a
-/// raw OS string. A missing file is the common case a first-time user hits, so
-/// it gets a plain-language message with no `os error N` tail and no `io error`
-/// jargon; every other kind keeps the readable OS description under the same
-/// guttered, path-naming frame. Never leaks an errno.
+/// raw OS string. A missing path gets the remedy of its [`PathRole`], with no
+/// `os error N` tail and no `io error` jargon; every other kind keeps the
+/// readable OS description under the same path-naming frame. Never leaks an
+/// errno.
 pub fn fmt_io_error(
+    role: PathRole,
     path: &Path,
     source: &std::io::Error,
     f: &mut std::fmt::Formatter<'_>,
 ) -> std::fmt::Result {
     // The generic error path in the binary already frames and gutters this
     // (`ipe: <message>`); render only the message body, styled and errno-free.
-    let path = path.display();
     if source.kind() == std::io::ErrorKind::NotFound {
-        f.write_str(&text::cli_io_not_found(&path))
+        f.write_str(&io_not_found(role, path))
     } else {
         // A readable kind description, never the `(os error N)` tail. `ErrorKind`
         // renders as a short human phrase (e.g. "permission denied").
-        f.write_str(&text::cli_io_other(&path, &source.kind()))
+        f.write_str(&text::cli_io_other(&path.display(), &source.kind()))
+    }
+}
+
+/// The message for a missing `path`, by what the path is to the command.
+///
+/// Exhaustive on purpose: a new [`PathRole`] cannot inherit another's remedy.
+fn io_not_found(role: PathRole, path: &Path) -> text::Message {
+    let shown = path.display();
+    match role {
+        PathRole::Entry => text::cli_io_not_found_entry(&shown),
+        PathRole::Module => text::cli_io_not_found_module(&shown),
+        PathRole::Project => text::cli_io_not_found_project(&shown),
+        PathRole::WorkingDir => text::cli_io_not_found_working_dir(&shown),
+        PathRole::BuildOutput => text::cli_io_not_found_build_output(&shown),
+        PathRole::Cache => text::cli_io_not_found_cache(&shown),
+        // A program is named as the user would install it, not by the path ipe tried.
+        PathRole::Tool => {
+            let program = Path::new(path.file_name().unwrap_or(path.as_os_str()));
+            text::cli_io_not_found_tool(&program.display())
+        }
+        PathRole::NamedInput => text::cli_io_not_found_named_input(&shown),
+        PathRole::Stream => text::cli_io_not_found_stream(&shown),
+    }
+}
+
+/// The message for a `path` that is not a regular file.
+///
+/// Only a source path carries the `.ipe` remedy.
+fn source_not_regular_file(role: PathRole, path: &std::path::Display<'_>) -> text::Message {
+    match role {
+        PathRole::Entry | PathRole::Module => text::cli_source_not_regular_file(path),
+        PathRole::Project
+        | PathRole::WorkingDir
+        | PathRole::BuildOutput
+        | PathRole::Cache
+        | PathRole::Tool
+        | PathRole::NamedInput
+        | PathRole::Stream => text::cli_file_not_regular(path),
     }
 }
 

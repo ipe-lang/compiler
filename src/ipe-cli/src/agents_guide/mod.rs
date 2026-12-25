@@ -905,7 +905,9 @@ mod tests {
     }
 
     fn held_at(path: &std::path::Path) -> HeldDir {
-        HeldDir::open(path).expect("open dir").expect("dir exists")
+        HeldDir::open(path, crate::PathRole::Project)
+            .expect("open dir")
+            .expect("dir exists")
     }
 
     /// The identity of the file at `path`.

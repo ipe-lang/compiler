@@ -20,7 +20,6 @@ use ipe_ffi::driver::{CargoDep, CrateName, CrateSpec, FfiCache, InstalledCrate};
 use ipe_ffi::pkginfo::FeatureName;
 use ipe_fs_open::{ByteCap, EntryCap, EntryName, FileKind, HeldDir, OpenRefusal};
 
-use crate::CliError;
 use crate::io_bounded::{FFI_CACHE_CAP, MANIFEST_CAP, SMALL_FILE_CAP, refusal_error};
 use crate::owner_trust::{self, TrustedCache};
 use crate::remote_ingest::{
@@ -28,6 +27,7 @@ use crate::remote_ingest::{
     LocalSource, RunError, run_local,
 };
 use crate::text;
+use crate::{CliError, PathRole};
 
 /// The project manifest that bounds the upward cache-discovery walk.
 const PROJECT_MANIFEST: &str = crate::package_manifest::PACKAGE_IPE;
@@ -36,11 +36,15 @@ const PROJECT_MANIFEST: &str = crate::package_manifest::PACKAGE_IPE;
 const TREE_ENTRY_CAP: EntryCap = EntryCap::from_nonzero(NonZeroU32::MIN.saturating_add(65_535));
 
 /// `result` with absence as `None`; every other refusal is the error for `path`.
-fn absent_as_none<T>(result: Result<T, OpenRefusal>, path: &Path) -> Result<Option<T>, CliError> {
+fn absent_as_none<T>(
+    role: PathRole,
+    result: Result<T, OpenRefusal>,
+    path: &Path,
+) -> Result<Option<T>, CliError> {
     match result {
         Ok(value) => Ok(Some(value)),
         Err(OpenRefusal::Absent) => Ok(None),
-        Err(refusal) => Err(refusal_error(path, refusal)),
+        Err(refusal) => Err(refusal_error(role, path, refusal)),
     }
 }
 
@@ -59,8 +63,12 @@ pub(crate) fn joined(dir: &Path, below: &[&str]) -> PathBuf {
 /// # Errors
 /// The [`refusal_error`] of a level that is a link, not a directory, or not
 /// openable.
-pub fn open_project_dir(dir: &Path, below: &[&str]) -> Result<Option<HeldDir>, CliError> {
-    absent_as_none(open_levels(dir, below), &joined(dir, below))
+pub fn open_project_dir(
+    role: PathRole,
+    dir: &Path,
+    below: &[&str],
+) -> Result<Option<HeldDir>, CliError> {
+    absent_as_none(role, open_levels(dir, below), &joined(dir, below))
 }
 
 /// `dir` opened as named, then each of `below` from its parent's handle without following a link.
@@ -81,6 +89,7 @@ fn open_levels(dir: &Path, below: &[&str]) -> Result<HeldDir, OpenRefusal> {
 /// The [`refusal_error`] of a link, a non-regular entry, a denied open, a
 /// read past `cap`, or a read failure.
 pub fn read_held_file(
+    role: PathRole,
     dir: &HeldDir,
     dir_path: &Path,
     name: &str,
@@ -89,7 +98,7 @@ pub fn read_held_file(
     let read = EntryName::parse(OsStr::new(name))
         .and_then(|entry| dir.open_regular(&entry))
         .and_then(|file| file.read_utf8(cap));
-    absent_as_none(read, &dir_path.join(name))
+    absent_as_none(role, read, &dir_path.join(name))
 }
 
 /// Read the regular file `name` in the directory `below` spells under `dir`.
@@ -99,13 +108,14 @@ pub fn read_held_file(
 /// # Errors
 /// As [`open_project_dir`] and [`read_held_file`].
 pub fn read_project_file(
+    role: PathRole,
     dir: &Path,
     below: &[&str],
     name: &str,
     cap: ByteCap,
 ) -> Result<Option<String>, CliError> {
-    open_project_dir(dir, below)?.map_or(Ok(None), |held| {
-        read_held_file(&held, &joined(dir, below), name, cap)
+    open_project_dir(role, dir, below)?.map_or(Ok(None), |held| {
+        read_held_file(role, &held, &joined(dir, below), name, cap)
     })
 }
 
@@ -116,13 +126,14 @@ pub fn read_project_file(
 /// # Errors
 /// The [`refusal_error`] of a failure other than absence.
 pub fn held_entry_kind(
+    role: PathRole,
     dir: &HeldDir,
     dir_path: &Path,
     name: &str,
 ) -> Result<Option<FileKind>, CliError> {
     EntryName::parse(OsStr::new(name))
         .and_then(|entry| dir.kind_of(&entry))
-        .map_err(|refusal| refusal_error(&dir_path.join(name), refusal))
+        .map_err(|refusal| refusal_error(role, &dir_path.join(name), refusal))
 }
 
 /// Which entries a [`read_source_tree`] takes.
@@ -167,6 +178,7 @@ enum Level {
 /// [`Unreadable::Refuse`], the [`refusal_error`] of the first selected entry
 /// that is a link, not regular, or unreadable.
 pub fn read_source_tree(
+    role: PathRole,
     top: HeldDir,
     top_path: &Path,
     select: TreeSelect,
@@ -175,7 +187,7 @@ pub fn read_source_tree(
 ) -> Result<Vec<(PathBuf, String)>, CliError> {
     let refused = |path: &Path, refusal: OpenRefusal| -> Result<(), CliError> {
         match unreadable {
-            Unreadable::Refuse => Err(refusal_error(path, refusal)),
+            Unreadable::Refuse => Err(refusal_error(role, path, refusal)),
             Unreadable::Skip => Ok(()),
         }
     };
@@ -194,7 +206,8 @@ pub fn read_source_tree(
                 continue;
             }
         };
-        let over_budget = || refusal_error(&dir_path, OpenRefusal::TooManyEntries(TREE_ENTRY_CAP));
+        let over_budget =
+            || refusal_error(role, &dir_path, OpenRefusal::TooManyEntries(TREE_ENTRY_CAP));
         let listing_cap =
             EntryCap::new(TREE_ENTRY_CAP.get().saturating_sub(listed)).ok_or_else(over_budget)?;
         let entries = match dir.entries(listing_cap) {
@@ -2273,11 +2286,12 @@ impl InspectorFailure {
     fn into_cli_error(self, inspector: &Path) -> CliError {
         match self {
             Self::Run(RunError::Exceeded(refusal)) => CliError::LocalLimitExceeded(refusal),
-            Self::Run(RunError::Spawn(source) | RunError::Wait(source)) => CliError::Io {
-                path: inspector.to_path_buf(),
-                source,
-            },
-            Self::Run(RunError::Measure(path, source)) => CliError::Io { path, source },
+            Self::Run(RunError::Spawn(source) | RunError::Wait(source)) => {
+                CliError::io(PathRole::Tool, inspector, source)
+            }
+            Self::Run(RunError::Measure(path, source)) => {
+                CliError::io(PathRole::BuildOutput, &path, source)
+            }
             Self::Run(RunError::PipeDrainTimeout(stream)) => CliError::ChildPipeHeld(stream),
             Self::Run(RunError::PipeRead(stream, kind)) => CliError::ChildPipeUnread(stream, kind),
             Self::Exit {
@@ -2529,14 +2543,15 @@ fn enforce_wrapper_capabilities(
     // recursive and unfiltered. The crate is held once: its manifest and every
     // source are opened from that handle, no link followed, and a link where a
     // source or directory could be is refused, so nothing hides from the scan.
-    let wrapper = open_project_dir(wrapper_dir, &[])?
-        .ok_or_else(|| refusal_error(wrapper_dir, OpenRefusal::Absent))?;
+    let wrapper = open_project_dir(crate::PathRole::Project, wrapper_dir, &[])?
+        .ok_or_else(|| refusal_error(crate::PathRole::Project, wrapper_dir, OpenRefusal::Absent))?;
 
     // A wrapper with any non-`std` Cargo dependency is opaque: a dependency's
     // capabilities live in source the scan never opens.
     let non_std_deps = wrapper_non_std_dependencies(&wrapper, wrapper_dir)?;
 
     let sources: Vec<(String, String)> = read_source_tree(
+        crate::PathRole::Project,
         wrapper,
         wrapper_dir,
         WRAPPER_SOURCES,
@@ -2637,11 +2652,15 @@ fn wrapper_non_std_dependencies(
 ) -> Result<Vec<String>, CliError> {
     // No manifest means no crate to inspect; the inspector will fail loudly
     // later. Treat as no declared deps here (the source scan still runs).
-    Ok(
-        read_held_file(wrapper, wrapper_dir, "Cargo.toml", SMALL_FILE_CAP)?
-            .as_deref()
-            .map_or_else(Vec::new, parse_cargo_dependency_names),
-    )
+    Ok(read_held_file(
+        crate::PathRole::Project,
+        wrapper,
+        wrapper_dir,
+        "Cargo.toml",
+        SMALL_FILE_CAP,
+    )?
+    .as_deref()
+    .map_or_else(Vec::new, parse_cargo_dependency_names))
 }
 
 /// Extract every dependency name from a `Cargo.toml`'s text — the pure,
@@ -2876,10 +2895,15 @@ fn held_rust_project(project_root: &Path) -> Result<crate::output_dir::held::Hel
     if crate::project::manifest_in_dir(project_root).is_none() {
         return Err(CliError::ProjectRefused(text::msg::rust_ffi_no_manifest()));
     }
-    crate::output_dir::held::HeldDir::open_following(project_root)?.ok_or_else(|| CliError::Io {
-        path: project_root.to_path_buf(),
-        source: std::io::ErrorKind::NotFound.into(),
-    })
+    crate::output_dir::held::HeldDir::open_following(project_root, PathRole::Project)?.ok_or_else(
+        || {
+            CliError::io(
+                PathRole::Project,
+                project_root,
+                std::io::ErrorKind::NotFound.into(),
+            )
+        },
+    )
 }
 
 /// Install the inspected crate `krate` into the project's FFI cache and record it in `package.ipe`, both or neither.
@@ -3027,11 +3051,18 @@ fn project_rust_ffi(project_root: &Path) -> Result<Option<crate::project::RustFf
 /// [`refusal_error`] of an `ipe.toml` that is a link, not a regular file, past
 /// [`MANIFEST_CAP`], or unreadable.
 pub fn refuse_sidecar_rust_ffi(project_root: &Path) -> Result<(), CliError> {
-    let Some(held) = open_project_dir(project_root, &[])? else {
+    let Some(held) = open_project_dir(crate::PathRole::Project, project_root, &[])? else {
         return Ok(());
     };
     let name = crate::project::IPE_TOML;
-    let Some(body) = read_held_file(&held, project_root, name, MANIFEST_CAP)? else {
+    let Some(body) = read_held_file(
+        crate::PathRole::Project,
+        &held,
+        project_root,
+        name,
+        MANIFEST_CAP,
+    )?
+    else {
         return Ok(());
     };
     let path = project_root.join(name);
@@ -3968,10 +3999,17 @@ pub(crate) fn scan_foreign_defines(src_root: &Path) -> Result<ForeignDefines, Cl
 
     // A missing or unreadable source dir, and any file in it that cannot be
     // read as source, is left to the compiler to report.
-    let Ok(Some(src)) = open_project_dir(src_root, &[]) else {
+    let Ok(Some(src)) = open_project_dir(crate::PathRole::Project, src_root, &[]) else {
         return Ok((closures, structs, enums, opaques));
     };
-    let ipe_files = read_source_tree(src, src_root, IPE_SOURCES, MANIFEST_CAP, Unreadable::Skip)?;
+    let ipe_files = read_source_tree(
+        crate::PathRole::Project,
+        src,
+        src_root,
+        IPE_SOURCES,
+        MANIFEST_CAP,
+        Unreadable::Skip,
+    )?;
 
     for (file, text) in &ipe_files {
         // Fast reject: skip files with no `foreign` keyword.
@@ -7618,11 +7656,16 @@ version = \"1\"
         std::fs::write(&outside, "pub fn elsewhere() {}\n").expect("write link target");
         std::fs::write(cache.join("real_bindings.rs"), "pub fn f() {}\n").expect("write binding");
         let held = || {
-            open_project_dir(&root, &ipe_ffi::driver::FFI_CACHE_COMPONENTS)
-                .expect("open cache")
-                .expect("cache present")
+            open_project_dir(
+                crate::PathRole::Cache,
+                &root,
+                &ipe_ffi::driver::FFI_CACHE_COMPONENTS,
+            )
+            .expect("open cache")
+            .expect("cache present")
         };
         let read = read_source_tree(
+            crate::PathRole::Cache,
             held(),
             &cache,
             BINDING_SOURCES,
@@ -7635,6 +7678,7 @@ version = \"1\"
         std::os::unix::fs::symlink(&outside, cache.join("linked_bindings.rs"))
             .expect("plant symlink");
         let refused = read_source_tree(
+            crate::PathRole::Cache,
             held(),
             &cache,
             BINDING_SOURCES,
@@ -7648,6 +7692,7 @@ version = \"1\"
                 Err(CliError::SourceRefused {
                     ref path,
                     reason: crate::io_bounded::SourceRefusal::Symlink,
+                    ..
                 }) if path.ends_with("linked_bindings.rs")
             ),
             "a symlinked binding is refused as a symlink, got: {refused:?}"
@@ -7690,6 +7735,7 @@ version = \"1\"
                 Err(CliError::SourceRefused {
                     ref path,
                     reason: crate::io_bounded::SourceRefusal::Symlink,
+                    ..
                 }) if path.ends_with("linked")
             ),
             "a linked wrapper source directory is refused as a symlink, got: {refused:?}"

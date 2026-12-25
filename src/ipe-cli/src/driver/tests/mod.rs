@@ -150,6 +150,7 @@ fn test_stage_failure_names_only_a_real_test_failure() {
 #[test]
 fn io_not_found_renders_styled_without_os_error() {
     let err = CliError::Io {
+        role: crate::PathRole::Entry,
         path: PathBuf::from("/no/such.ipe"),
         source: std::io::Error::from(std::io::ErrorKind::NotFound),
     };
@@ -163,9 +164,74 @@ fn io_not_found_renders_styled_without_os_error() {
     assert!(!rendered.contains("io error"), "leaks jargon: {rendered}");
 }
 
+/// The `NotFound` screen of a path in `role`.
+fn io_not_found_screen(role: crate::PathRole) -> String {
+    CliError::io(
+        role,
+        Path::new("/no/such.ipe"),
+        std::io::ErrorKind::NotFound.into(),
+    )
+    .to_string()
+}
+
+/// Every role renders its own remedy, so no role can borrow another's.
+#[test]
+fn io_not_found_hint_is_the_roles_own() {
+    let screens: std::collections::BTreeSet<String> = crate::PathRole::ALL
+        .iter()
+        .map(|&role| io_not_found_screen(role))
+        .collect();
+    assert_eq!(screens.len(), crate::PathRole::ALL.len(), "{screens:?}");
+    for screen in &screens {
+        assert!(!screen.contains("os error"), "leaks errno: {screen}");
+    }
+}
+
+/// Only a missing entry asks the user for a source file.
+#[test]
+fn only_the_entry_role_prints_the_source_file_hint() {
+    for &role in crate::PathRole::ALL {
+        let screen = io_not_found_screen(role);
+        assert_eq!(
+            screen.contains("pass a source file"),
+            role == crate::PathRole::Entry,
+            "{role:?}: {screen}"
+        );
+    }
+}
+
+/// The role picks the human remedy only; the machine kind stays `io`.
+#[test]
+fn io_machine_kind_is_role_independent() {
+    for &role in crate::PathRole::ALL {
+        let err = CliError::io(role, Path::new("/x"), std::io::ErrorKind::NotFound.into());
+        assert_eq!(err.machine_kind(), "io", "{role:?}");
+    }
+}
+
+/// Only a source path that is not a regular file is told to be a `.ipe` file.
+#[test]
+fn only_a_source_role_names_the_ipe_remedy_for_an_irregular_file() {
+    for &role in crate::PathRole::ALL {
+        let screen = CliError::SourceRefused {
+            role,
+            path: PathBuf::from("/p/pipe"),
+            reason: SourceRefusal::NotRegularFile,
+        }
+        .to_string();
+        assert!(screen.contains("not a regular file"), "{screen}");
+        assert_eq!(
+            screen.contains(".ipe"),
+            matches!(role, crate::PathRole::Entry | crate::PathRole::Module),
+            "{role:?}: {screen}"
+        );
+    }
+}
+
 #[test]
 fn io_other_kind_stays_readable_without_errno() {
     let err = CliError::Io {
+        role: crate::PathRole::Entry,
         path: PathBuf::from("/x"),
         source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
     };
@@ -741,6 +807,7 @@ fn ipe_fix_tries_every_entry_past_a_refusal() {
 fn ipe_fix_reports_every_unfixed_entry() {
     let mut out = Vec::new();
     let refused = |name: &str| CliError::Io {
+        role: crate::PathRole::Entry,
         path: PathBuf::from(name),
         source: std::io::ErrorKind::NotFound.into(),
     };
@@ -1858,7 +1925,8 @@ fn build_root_test_entry(
         OutTarget::Scratch(&scratch),
     )?;
     let cargo_toml = built.path().join("Cargo.toml");
-    fs::read_to_string(&cargo_toml).map_err(|e| io_err(&cargo_toml, e))
+    fs::read_to_string(&cargo_toml)
+        .map_err(|e| CliError::io(crate::PathRole::BuildOutput, &cargo_toml, e))
 }
 
 /// The test build: a `tests/Main.ipe` that imports a module living under
@@ -4305,7 +4373,7 @@ fn a_missing_file_argument_inside_a_project_is_refused() {
     assert!(
         matches!(
             &checked,
-            Err(CliError::Io { path, source })
+            Err(CliError::Io { path, source, .. })
                 if *path == missing && source.kind() == std::io::ErrorKind::NotFound
         ),
         "{checked:?}"
@@ -4809,7 +4877,11 @@ fn the_held_read_fails_closed_on_an_unreadable_module() {
     assert!(
         matches!(
             &held,
-            Err(CliError::SourceRefused { path, reason: SourceRefusal::AccessDenied })
+            Err(CliError::SourceRefused {
+                path,
+                reason: SourceRefusal::AccessDenied,
+                ..
+            })
                 if path.ends_with("Locked.ipe")
         ),
         "an unreadable module must refuse the read by name: {:?}",

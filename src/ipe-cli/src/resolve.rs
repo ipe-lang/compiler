@@ -363,7 +363,8 @@ fn signature_verifier() -> Box<dyn crate::signing::SignatureVerifier> {
 /// [`CliError::Io`] when the project root is absent or cannot be opened;
 /// [`CliError::OutputRefused`] when it is not a directory.
 fn held_project(project_root: &Path) -> Result<HeldDir, CliError> {
-    HeldDir::open_following(project_root)?.ok_or_else(|| CliError::Io {
+    HeldDir::open_following(project_root, crate::PathRole::Project)?.ok_or_else(|| CliError::Io {
+        role: crate::PathRole::Project,
         path: project_root.to_path_buf(),
         source: std::io::ErrorKind::NotFound.into(),
     })
@@ -636,12 +637,14 @@ fn stage_origin(
 ) -> Result<(), CliError> {
     if dest.exists() {
         std::fs::remove_dir_all(dest).map_err(|e| CliError::Io {
+            role: crate::PathRole::BuildOutput,
             path: dest.to_path_buf(),
             source: e,
         })?;
     }
     // `git init` runs inside `dest`, so create it now (not just its parent).
     std::fs::create_dir_all(dest).map_err(|e| CliError::Io {
+        role: crate::PathRole::BuildOutput,
         path: dest.to_path_buf(),
         source: e,
     })?;
@@ -900,7 +903,11 @@ impl GitStepError {
             Self::Unavailable(e) => {
                 CliError::Resolve(crate::text::msg::resolve_git_unavailable(name, &e))
             }
-            Self::Measure(path, source) => CliError::Io { path, source },
+            Self::Measure(path, source) => CliError::Io {
+                role: crate::PathRole::BuildOutput,
+                path,
+                source,
+            },
             Self::Interrupted => CliError::Interrupted,
         }
     }

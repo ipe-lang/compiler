@@ -168,7 +168,11 @@ pub enum TreeHashError {
 impl From<TreeHashError> for crate::CliError {
     fn from(err: TreeHashError) -> Self {
         match err {
-            TreeHashError::Io { path, source } => Self::Io { path, source },
+            TreeHashError::Io { path, source } => Self::Io {
+                role: crate::PathRole::Project,
+                path,
+                source,
+            },
             TreeHashError::Exceeded(refusal) => Self::LocalLimitExceeded(refusal),
         }
     }
@@ -958,7 +962,9 @@ impl CacheSite {
     fn read(&self, epoch: &str, file_name: &str) -> Option<Vec<u8>> {
         match self {
             Self::InOutput { out_dir, salt } => {
-                let out = crate::output_dir::held::HeldDir::open(out_dir).ok()??;
+                let out =
+                    crate::output_dir::held::HeldDir::open(out_dir, crate::PathRole::BuildOutput)
+                        .ok()??;
                 read_in_owned(
                     &out,
                     &[CACHE_DIR_NAME, salt.as_str(), epoch, file_name],
@@ -1320,7 +1326,7 @@ fn write_entry(cache_root: &Path, epoch: &str, file_name: &str, bytes: &[u8]) {
     {
         return;
     }
-    let Ok(Some(root)) = HeldDir::open(cache_root) else {
+    let Ok(Some(root)) = HeldDir::open(cache_root, crate::PathRole::Cache) else {
         return;
     };
     level_held(root.path());
@@ -3856,7 +3862,7 @@ mod tests {
         let out = owned.path().to_path_buf();
         let aside = base.join("aside");
 
-        let marked = crate::output_dir::held::HeldDir::open(&out)
+        let marked = crate::output_dir::held::HeldDir::open(&out, crate::PathRole::BuildOutput)
             .expect("hold out")
             .expect("out exists");
         let unswapped = read_in_owned(&marked, &parts, 64);

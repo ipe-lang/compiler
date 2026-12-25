@@ -1141,6 +1141,7 @@ pub fn build_wasm_for_mobile(
     let status =
         run_inherited(build, InheritedRole::SelfBuild, InheritedInput::Terminal).map_err(|e| {
             CliError::Io {
+                role: crate::PathRole::Tool,
                 path: exe,
                 source: e.into(),
             }
@@ -1492,6 +1493,7 @@ pub fn certify_versions(
     let parent = cache_base.join("ipe");
     let scratch =
         scratch::ScratchDir::new_under(&parent, "audit-entry").map_err(|source| CliError::Io {
+            role: crate::PathRole::BuildOutput,
             path: parent,
             source,
         })?;
@@ -1861,6 +1863,7 @@ pub fn run_project_tests_with(
     // concurrent verify runs cannot collide and an attacker cannot pre-seed the
     // path.
     let out_scratch = scratch::ScratchDir::new("ipe-verify-test").map_err(|e| CliError::Io {
+        role: crate::PathRole::BuildOutput,
         path: PathBuf::from("ipe-verify-test"),
         source: e,
     })?;
@@ -1958,7 +1961,8 @@ pub fn build_and_run_test_entry(
         .or_else(|_| scratch::ScratchDir::new("ipe-test-run"))
         .map_err(|source| CliError::ScratchUnavailable { source })?;
     let bin = run_dir.path().join(&test_bin_name);
-    fs::copy(&compiled, &bin).map_err(|e| io_err(&compiled, e))?;
+    fs::copy(&compiled, &bin)
+        .map_err(|e| CliError::io(crate::PathRole::BuildOutput, &compiled, e))?;
     verify_test_runner_key(&bin, &key, TEST_BINARY_SCAN_CEILING)?;
     drop(target.release());
 
@@ -1999,8 +2003,12 @@ pub fn verify_test_runner_key(
     key: &TestRunKey,
     ceiling: u64,
 ) -> Result<(), CliError> {
-    let file = fs::File::open(binary).map_err(|e| io_err(binary, e))?;
-    let len = file.metadata().map_err(|e| io_err(binary, e))?.len();
+    let file = fs::File::open(binary)
+        .map_err(|e| CliError::io(crate::PathRole::BuildOutput, binary, e))?;
+    let len = file
+        .metadata()
+        .map_err(|e| CliError::io(crate::PathRole::BuildOutput, binary, e))?
+        .len();
     if len > ceiling {
         return Err(CliError::FileTooLarge {
             path: binary.to_path_buf(),
@@ -2009,7 +2017,9 @@ pub fn verify_test_runner_key(
     }
     let marker = key.marker();
     let found = std::io::Read::take(file, len);
-    if contains_marker(found, marker.as_bytes()).map_err(|e| io_err(binary, e))? {
+    if contains_marker(found, marker.as_bytes())
+        .map_err(|e| CliError::io(crate::PathRole::BuildOutput, binary, e))?
+    {
         Ok(())
     } else {
         Err(CliError::TestRunnerStale {
@@ -2091,7 +2101,7 @@ fn store_test_lock(target: &Path, crate_dir: &OwnedDir) -> Result<(), CliError> 
     match fs::remove_file(&temp) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(io_err(&temp, e)),
+        Err(e) => return Err(CliError::io(crate::PathRole::BuildOutput, &temp, e)),
     }
     let written = fs::OpenOptions::new()
         .write(true)
@@ -2101,7 +2111,7 @@ fn store_test_lock(target: &Path, crate_dir: &OwnedDir) -> Result<(), CliError> 
         .and_then(|()| fs::rename(&temp, &slot));
     written.map_err(|e| {
         let _ = fs::remove_file(&temp);
-        io_err(&slot, e)
+        CliError::io(crate::PathRole::BuildOutput, &slot, e)
     })
 }
 
@@ -2114,22 +2124,35 @@ fn store_test_lock(target: &Path, crate_dir: &OwnedDir) -> Result<(), CliError> 
 /// is larger than [`TEST_LOCK_CAP`].
 fn read_regular_entry(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, CliError> {
     let path = dir.join(name);
-    let entry = ipe_fs_open::EntryName::new(std::ffi::OsStr::new(name))
-        .ok_or_else(|| io_err(&path, std::io::ErrorKind::InvalidInput.into()))?;
-    let cap = ipe_fs_open::ByteCap::new(TEST_LOCK_CAP)
-        .ok_or_else(|| io_err(&path, std::io::ErrorKind::InvalidInput.into()))?;
+    let entry = ipe_fs_open::EntryName::new(std::ffi::OsStr::new(name)).ok_or_else(|| {
+        CliError::io(
+            crate::PathRole::BuildOutput,
+            &path,
+            std::io::ErrorKind::InvalidInput.into(),
+        )
+    })?;
+    let cap = ipe_fs_open::ByteCap::new(TEST_LOCK_CAP).ok_or_else(|| {
+        CliError::io(
+            crate::PathRole::BuildOutput,
+            &path,
+            std::io::ErrorKind::InvalidInput.into(),
+        )
+    })?;
     let opened = ipe_fs_open::HeldDir::open_root(dir).and_then(|held| held.open_regular(&entry));
     match opened {
-        Ok(file) => file
-            .read_bytes(cap)
-            .map(Some)
-            .map_err(|refusal| io_err(&path, refusal.into_io())),
+        Ok(file) => file.read_bytes(cap).map(Some).map_err(|refusal| {
+            CliError::io(crate::PathRole::BuildOutput, &path, refusal.into_io())
+        }),
         Err(
             ipe_fs_open::OpenRefusal::Absent
             | ipe_fs_open::OpenRefusal::Link
             | ipe_fs_open::OpenRefusal::NotRegular(_),
         ) => Ok(None),
-        Err(refusal) => Err(io_err(&path, refusal.into_io())),
+        Err(refusal) => Err(CliError::io(
+            crate::PathRole::BuildOutput,
+            &path,
+            refusal.into_io(),
+        )),
     }
 }
 
@@ -2162,6 +2185,7 @@ fn run_test_binary<S: Into<std::process::Stdio>>(
         test_binary_stdin(stdio),
     );
     ran.map_err(|e| CliError::Io {
+        role: crate::PathRole::BuildOutput,
         path: bin,
         source: e.into(),
     })
@@ -3201,7 +3225,8 @@ fn suggest_guide_refresh() {
     if crate::project::locate_project(&cwd).is_err() {
         return;
     }
-    let Ok(Some(dir)) = crate::output_dir::held::HeldDir::open(&cwd) else {
+    let Ok(Some(dir)) = crate::output_dir::held::HeldDir::open(&cwd, crate::PathRole::Project)
+    else {
         return;
     };
     let Some(line) = guide_suggestion(&crate::agents_guide::read_guide(&dir)) else {
@@ -3237,10 +3262,11 @@ fn guide_suggestion(status: &crate::agents_guide::GuideStatus) -> Option<text::M
 /// [`CliError::Io`] on a filesystem failure, the file left intact.
 fn run_upgrade_agents(format: cli_args::OutputFormat) -> Result<(), CliError> {
     use crate::agents_guide::{self as guide, Answer, GuideRefusal, Planned};
-    let cwd = std::env::current_dir().map_err(|e| io_err(Path::new("."), e))?;
+    let cwd = std::env::current_dir()
+        .map_err(|e| CliError::io(crate::PathRole::WorkingDir, Path::new("."), e))?;
     crate::project::locate_project(&cwd)
         .map_err(|no| CliError::AgentsGuideRefused(GuideRefusal::OutsideProject(no)))?;
-    let dir = crate::output_dir::held::HeldDir::open(&cwd)?
+    let dir = crate::output_dir::held::HeldDir::open(&cwd, crate::PathRole::Project)?
         .ok_or(CliError::AgentsGuideRefused(GuideRefusal::ProjectUnheld))?;
     let outcome = match guide::plan(&dir).map_err(CliError::AgentsGuideRefused)? {
         Planned::Ready(plan) => guide::apply(&dir, plan)?,
@@ -3353,6 +3379,7 @@ fn download_installer() -> Result<crate::scratch::ScratchFile, CliError> {
     let budget = &remote_ingest::INSTALLER;
     let script =
         crate::scratch::ScratchFile::create("ipe-upgrade-installer").map_err(|e| CliError::Io {
+            role: crate::PathRole::BuildOutput,
             path: std::path::PathBuf::from("ipe-upgrade-installer"),
             source: e,
         })?;
@@ -3369,7 +3396,11 @@ fn download_installer() -> Result<crate::scratch::ScratchFile, CliError> {
         .map_err(|e| match e {
             RunError::Spawn(e) => CliError::Usage(text::msg::upgrade_installer_launch_failed(&e)),
             RunError::Wait(e) => CliError::Usage(text::msg::upgrade_installer_wait_failed(&e)),
-            RunError::Measure(path, source) => CliError::Io { path, source },
+            RunError::Measure(path, source) => CliError::Io {
+                role: crate::PathRole::BuildOutput,
+                path,
+                source,
+            },
             RunError::Exceeded(refusal) => CliError::RemoteIngestExceeded(refusal),
             RunError::PipeDrainTimeout(stream) => CliError::ChildPipeHeld(stream),
             RunError::PipeRead(stream, kind) => CliError::ChildPipeUnread(stream, kind),
@@ -3401,6 +3432,7 @@ fn read_installer_script(
 ) -> Result<Zeroizing<Vec<u8>>, CliError> {
     use crate::remote_ingest::{self, CappedReadError};
     script.rewind().map_err(|source| CliError::Io {
+        role: crate::PathRole::BuildOutput,
         path: script.path().to_path_buf(),
         source,
     })?;
@@ -3412,6 +3444,7 @@ fn read_installer_script(
     .map(Zeroizing::new)
     .map_err(|e| match e {
         CappedReadError::Io(source) => CliError::Io {
+            role: crate::PathRole::BuildOutput,
             path: script.path().to_path_buf(),
             source,
         },
@@ -4662,6 +4695,7 @@ pub(super) fn entries_outcome<W: Write>(
             for error in failed {
                 writeln!(w, "{}", text::msg::fix_entry_failed(&error)).map_err(|e| {
                     CliError::Io {
+                        role: crate::PathRole::Stream,
                         path: PathBuf::from("<stdout>"),
                         source: e,
                     }
@@ -4678,7 +4712,8 @@ pub(super) fn entries_outcome<W: Write>(
 fn fix_entry<W: Write>(mut graph: SourceGraph, auto: bool, w: &mut W) -> Result<(), CliError> {
     let blame_path = graph.entry_path().to_path_buf();
     let entry = blame_path.as_path();
-    let entry_real = fs::canonicalize(&blame_path).map_err(|e| io_err(&blame_path, e))?;
+    let entry_real = fs::canonicalize(&blame_path)
+        .map_err(|e| CliError::io(crate::PathRole::Entry, &blame_path, e))?;
     let source = graph.entry_file.text(&graph.db).clone();
     let first = run_fix_check(&graph, &blame_path, &entry_real)?;
     let Some(diag) = answerable_diagnostic(first, &source, entry, w)? else {
@@ -4694,12 +4729,13 @@ fn fix_entry<W: Write>(mut graph: SourceGraph, auto: bool, w: &mut W) -> Result<
             entry.display(),
             diag.code().as_str()
         )
-        .map_err(|e| io_err(entry, e))?;
+        .map_err(|e| CliError::io(crate::PathRole::Entry, entry, e))?;
         return Ok(());
     }
     let chosen = choose_edits(&source, &selected, entry, auto, w)?;
     if chosen.is_empty() {
-        writeln!(w, "fix: no edits applied").map_err(|e| io_err(entry, e))?;
+        writeln!(w, "fix: no edits applied")
+            .map_err(|e| CliError::io(crate::PathRole::Entry, entry, e))?;
         return Ok(());
     }
 
@@ -4708,14 +4744,15 @@ fn fix_entry<W: Write>(mut graph: SourceGraph, auto: bool, w: &mut W) -> Result<
             w,
             "fix: internal span mismatch — file left unchanged (please report)"
         )
-        .map_err(|e| io_err(entry, e))?;
+        .map_err(|e| CliError::io(crate::PathRole::Entry, entry, e))?;
         return Ok(());
     };
 
     // Re-parse guard: refuse to keep a patch whose result no longer parses.
     let mut guard_interner = Interner::new();
     if ipe_parse::parse_module(&patched, &mut guard_interner).is_err() {
-        writeln!(w, "{PATCH_NO_LONGER_PARSES}").map_err(|e| io_err(entry, e))?;
+        writeln!(w, "{PATCH_NO_LONGER_PARSES}")
+            .map_err(|e| CliError::io(crate::PathRole::Entry, entry, e))?;
         return Ok(());
     }
 
@@ -4724,7 +4761,7 @@ fn fix_entry<W: Write>(mut graph: SourceGraph, auto: bool, w: &mut W) -> Result<
     ipe_db::set_text_if_changed(&mut graph.db, graph.entry_file, &patched);
     let after = run_fix_check(&graph, &blame_path, &entry_real)?;
     if let Some(refusal) = patch_refusal(&diag, &chosen, &after) {
-        writeln!(w, "{refusal}").map_err(|e| io_err(entry, e))?;
+        writeln!(w, "{refusal}").map_err(|e| CliError::io(crate::PathRole::Entry, entry, e))?;
         return Ok(());
     }
 
@@ -4734,7 +4771,7 @@ fn fix_entry<W: Write>(mut graph: SourceGraph, auto: bool, w: &mut W) -> Result<
             "fix: {} changed while it was being fixed — file left unchanged",
             entry.display()
         )
-        .map_err(|e| io_err(entry, e))?;
+        .map_err(|e| CliError::io(crate::PathRole::Entry, entry, e))?;
         return Ok(());
     };
     writeln!(
@@ -4743,8 +4780,9 @@ fn fix_entry<W: Write>(mut graph: SourceGraph, auto: bool, w: &mut W) -> Result<
         chosen.len(),
         entry.display()
     )
-    .map_err(|e| io_err(entry, e))?;
-    writeln!(w, "fix: original kept at {}", backup.display()).map_err(|e| io_err(entry, e))?;
+    .map_err(|e| CliError::io(crate::PathRole::Entry, entry, e))?;
+    writeln!(w, "fix: original kept at {}", backup.display())
+        .map_err(|e| CliError::io(crate::PathRole::Entry, entry, e))?;
     Ok(())
 }
 
@@ -4772,8 +4810,14 @@ enum FixWrite {
 fn write_fix(shown: &Path, real: &Path, source: &str, patched: &str) -> Result<FixWrite, CliError> {
     let parent_path = real.parent().unwrap_or(real);
     let leaf = RelativeLeaf::under(parent_path, real)?;
-    let parent = HeldDir::open_following(parent_path)?
-        .ok_or_else(|| io_err(parent_path, std::io::ErrorKind::NotFound.into()))?;
+    let parent =
+        HeldDir::open_following(parent_path, crate::PathRole::Project)?.ok_or_else(|| {
+            CliError::io(
+                crate::PathRole::Project,
+                parent_path,
+                std::io::ErrorKind::NotFound.into(),
+            )
+        })?;
     let name = leaf.leaf();
     let (now, id) = parent.read_file_capped_identified(name, crate::io_bounded::SOURCE_CAP)?;
     if now != source {
@@ -4824,7 +4868,7 @@ fn answerable_diagnostic<W: Write>(
             entry.display()
         ),
     };
-    writeln!(w, "{refusal}").map_err(|e| io_err(entry, e))?;
+    writeln!(w, "{refusal}").map_err(|e| CliError::io(crate::PathRole::Entry, entry, e))?;
     Ok(None)
 }
 
@@ -4849,7 +4893,7 @@ fn choose_edits<W: Write>(
                 s.replacement,
                 entry.display()
             )
-            .map_err(|e| io_err(entry, e))?;
+            .map_err(|e| CliError::io(crate::PathRole::Entry, entry, e))?;
             chosen.push(s.clone());
         } else {
             write!(
@@ -4858,8 +4902,9 @@ fn choose_edits<W: Write>(
                 s.replacement,
                 entry.display()
             )
-            .map_err(|e| io_err(entry, e))?;
-            w.flush().map_err(|e| io_err(entry, e))?;
+            .map_err(|e| CliError::io(crate::PathRole::Entry, entry, e))?;
+            w.flush()
+                .map_err(|e| CliError::io(crate::PathRole::Entry, entry, e))?;
             if read_yes_no() {
                 chosen.push(s.clone());
             }
@@ -4913,13 +4958,6 @@ pub fn read_yes_no_default(default: bool) -> bool {
 
 /// The directory, beside a rewritten file, that holds ipe's backup copies.
 pub const BACKUP_DIR: &str = ".ipe-backup";
-
-pub fn io_err(path: &Path, source: std::io::Error) -> CliError {
-    CliError::Io {
-        path: path.to_path_buf(),
-        source,
-    }
-}
 
 /// Extract the source span from a diagnostic, returning [`ipe_diagnostics::Span::DUMMY`]
 /// for the span-less [`Diagnostic::CompilerBug`] variant.
@@ -6965,7 +7003,7 @@ mod upgrade_agents_tests {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).expect("make scratch");
         std::fs::write(base.join(FILE_NAME), "my own notes\n").expect("plant the file");
-        let dir = crate::output_dir::held::HeldDir::open(&base)
+        let dir = crate::output_dir::held::HeldDir::open(&base, crate::PathRole::BuildOutput)
             .expect("open scratch")
             .expect("scratch exists");
         let planned = guide::plan(&dir);

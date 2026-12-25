@@ -3668,6 +3668,7 @@ fn spawn_cargo_build(
             // error) is never searched for an executable.
             (Some((status, _)), Some(source)) if status.success() => {
                 CargoOutcome::Red(CargoRed::Refused(CliError::Io {
+                    role: crate::PathRole::BuildOutput,
                     path: crate_path.clone(),
                     source,
                 }))

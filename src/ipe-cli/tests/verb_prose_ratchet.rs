@@ -327,7 +327,7 @@ fn tracked() -> Vec<String> {
 
 /// The text of `path`, `None` for a file that is not UTF-8.
 fn text_of(path: &Path) -> Option<String> {
-    let read = read_leaf_capped(path, SOURCE_READ_CAP);
+    let read = read_leaf_capped(ipe::PathRole::Module, path, SOURCE_READ_CAP);
     let binary = matches!(
         &read,
         Err(CliError::Io { source, .. }) if source.kind() == std::io::ErrorKind::InvalidData

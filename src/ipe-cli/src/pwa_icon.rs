@@ -77,13 +77,15 @@ impl From<IconRefusal> for PwaIconRefusal {
 ///
 /// One [`PwaIconRefusal`] per rule the file breaks.
 pub fn parse(root: &Path, path: &Path) -> Result<PwaIcon, PwaIconRefusal> {
-    let png = crate::io_bounded::read_bytes_beneath(root, path, ICON_CAP).map_err(|error| {
-        if matches!(error, CliError::FileTooLarge { .. }) {
-            PwaIconRefusal::TooLarge
-        } else {
-            PwaIconRefusal::Unreadable(Box::new(error))
-        }
-    })?;
+    let png =
+        crate::io_bounded::read_bytes_beneath(crate::PathRole::NamedInput, root, path, ICON_CAP)
+            .map_err(|error| {
+                if matches!(error, CliError::FileTooLarge { .. }) {
+                    PwaIconRefusal::TooLarge
+                } else {
+                    PwaIconRefusal::Unreadable(Box::new(error))
+                }
+            })?;
     Ok(ServedIcon::from_png(png)?)
 }
 

@@ -836,6 +836,7 @@ mod tests {
     #[test]
     fn a_hostile_path_cannot_inject_escapes() {
         let io = CliError::Io {
+            role: crate::PathRole::Entry,
             path: std::path::PathBuf::from(format!("/tmp/{HOSTILE}.ipe")),
             source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
         };

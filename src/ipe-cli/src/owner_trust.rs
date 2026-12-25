@@ -302,6 +302,7 @@ impl From<CacheLoadError> for CliError {
 pub fn admit_discovered_manifest(manifest: &Path) -> Result<(), CliError> {
     let invoker = Invoker::current();
     let io = |path: &Path, source| CliError::Io {
+        role: crate::PathRole::Project,
         path: path.to_path_buf(),
         source,
     };
@@ -383,6 +384,7 @@ pub fn refuse_unverifiable_cache(anchor: &Path) -> Result<(), CliError> {
             Ok(())
         }
         Err(source) => Err(CliError::Io {
+            role: crate::PathRole::Cache,
             path: candidate,
             source,
         }),
@@ -479,6 +481,7 @@ mod held {
         match entry_type(parent, name) {
             Ok(None) => Ok(None),
             Ok(Some(FileType::Directory)) | Err(_) => Err(CliError::Io {
+                role: crate::PathRole::Cache,
                 path: shown.to_path_buf(),
                 source: open_err.into(),
             }),
@@ -522,6 +525,7 @@ mod held {
             Err(e) if e == Errno::NOENT => return Ok(None),
             Err(e) => {
                 return Err(CliError::Io {
+                    role: crate::PathRole::Cache,
                     path: anchor.to_path_buf(),
                     source: e.into(),
                 });
@@ -570,6 +574,7 @@ mod held {
                 return Ok(None);
             };
             let meta = dir.metadata().map_err(|source| CliError::Io {
+                role: crate::PathRole::Cache,
                 path: shown.clone(),
                 source,
             })?;
@@ -601,6 +606,7 @@ mod held {
     /// directory cannot be listed.
     pub fn list_capped(dir: &File, path: &Path, cap: usize) -> Result<Vec<String>, CliError> {
         let io = |e: Errno| CliError::Io {
+            role: crate::PathRole::Cache,
             path: path.to_path_buf(),
             source: e.into(),
         };
@@ -645,6 +651,7 @@ mod held {
             let refuse = |err| Err(CacheLoadError::Cli(err));
             let io = |source: std::io::Error| {
                 CacheLoadError::Cli(CliError::Io {
+                    role: crate::PathRole::Cache,
                     path: path.clone(),
                     source,
                 })
@@ -676,8 +683,8 @@ mod held {
                     path.clone(),
                 )));
             }
-            prove_regular(file, &path)
-                .and_then(|file| read_proven(file, &path, FFI_CACHE_CAP))
+            prove_regular(crate::PathRole::Cache, file, &path)
+                .and_then(|file| read_proven(crate::PathRole::Cache, file, &path, FFI_CACHE_CAP))
                 .map(Some)
                 .map_err(CacheLoadError::Cli)
         }

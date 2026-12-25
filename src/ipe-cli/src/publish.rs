@@ -1340,9 +1340,10 @@ fn write_fork_entry(clone: &Path, rel: &str, contents: &str) -> Result<(), CliEr
     let Some((leaf, levels)) = names.split_last() else {
         return Err(not_plain(clone.join(rel)));
     };
-    let mut dir = HeldDir::open(clone)
+    let mut dir = HeldDir::open(clone, crate::PathRole::Cache)
         .map_err(plain)?
         .ok_or_else(|| CliError::Io {
+            role: crate::PathRole::Cache,
             path: clone.to_path_buf(),
             source: std::io::ErrorKind::NotFound.into(),
         })?;
@@ -1755,7 +1756,11 @@ fn run_git_capture(root: &Path, args: &[&str]) -> Result<Option<String>, CliErro
             RunError::Spawn(e) | RunError::Wait(e) => {
                 CliError::Resolve(crate::text::msg::publish_git_unavailable(&e))
             }
-            RunError::Measure(path, source) => CliError::Io { path, source },
+            RunError::Measure(path, source) => CliError::Io {
+                role: crate::PathRole::BuildOutput,
+                path,
+                source,
+            },
             RunError::Exceeded(refusal) => CliError::LocalLimitExceeded(refusal),
             RunError::PipeDrainTimeout(stream) => CliError::ChildPipeHeld(stream),
             RunError::PipeRead(stream, kind) => CliError::ChildPipeUnread(stream, kind),
