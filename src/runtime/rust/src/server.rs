@@ -4761,7 +4761,7 @@ async fn ws_loop<E, S>(
     mut gate: Option<ChannelGate>,
     mut drain: shutdown::Drain,
 ) where
-    E: From<String> + Send + 'static,
+    E: crate::FromIpeError + Send + 'static,
     S: futures_util::Stream<Item = Result<axum::extract::ws::Message, axum::Error>>
         + futures_util::Sink<axum::extract::ws::Message>
         + Unpin,
@@ -4891,7 +4891,10 @@ async fn ws_loop<E, S>(
                 // callback needed.
                 Some(Ok(_)) => {}
                 Some(Err(e)) => {
-                    let error = format!("ws read error: {}", e).into();
+                    let error = E::from_ipe_error(crate::IpeError::network(format!(
+                        "ws read error: {}",
+                        e
+                    )));
                     let _ = work
                         .unless_cancelled(
                             credentials.scoped(|| (cfg.onError)(WsHandle::WebSocketServer(id), error)),
@@ -5062,7 +5065,7 @@ const fn ws_origin_decision(
 }
 
 /// ServerWebSocket_upgrade : Request -> WebSocketServerCfg -> Task Error Response
-pub fn server_web_socket_upgrade<E: From<String> + Send + 'static>(
+pub fn server_web_socket_upgrade<E: crate::FromIpeError + Send + 'static>(
     req: ServerRequest,
     cfg: WsServerCfg<E>,
 ) -> IpeTask<E, ServerResponse> {
@@ -5158,75 +5161,118 @@ pub fn server_web_socket_upgrade<E: From<String> + Send + 'static>(
     })
 }
 
-fn ws_send_raw(id: i64, out: WsOut) -> bool {
+/// Why a frame reached no peer's send queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WsSendRefusal {
+    /// No open socket has this id.
+    NoClient,
+    /// The peer's bounded send queue is full (a slow consumer).
+    QueueFull,
+}
+
+impl WsSendRefusal {
+    /// The typed error of a send to the one client `id`.
+    fn into_error(self, id: i64) -> crate::IpeError {
+        match self {
+            Self::NoClient => {
+                crate::IpeError::not_found().with_message(format!("ws: no client {id}"))
+            }
+            Self::QueueFull => {
+                crate::IpeError::unavailable(format!("ws: client {id} send queue is full"))
+            }
+        }
+    }
+}
+
+/// Queue the frame `frame` builds for client `id`; no frame is built for an id
+/// the registry does not hold.
+fn ws_queue(
+    registry: &HashMap<i64, tokio::sync::mpsc::Sender<WsOut>>,
+    id: i64,
+    frame: impl FnOnce() -> WsOut,
+) -> Result<(), WsSendRefusal> {
+    use tokio::sync::mpsc::error::TrySendError;
+    let Some(tx) = registry.get(&id) else {
+        return Err(WsSendRefusal::NoClient);
+    };
     // try_send (non-blocking): a full per-peer queue (slow consumer) drops the
-    // frame and returns false rather than buffering unboundedly — bounded memory.
-    match ws_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&id)
-    {
-        Some(tx) => tx.try_send(out).is_ok(),
-        None => false,
+    // frame and refuses rather than buffering unboundedly: bounded memory.
+    tx.try_send(frame()).map_err(|refused| match refused {
+        TrySendError::Full(_) => WsSendRefusal::QueueFull,
+        TrySendError::Closed(_) => WsSendRefusal::NoClient,
+    })
+}
+
+fn ws_send_raw(id: i64, out: WsOut) -> Result<(), WsSendRefusal> {
+    let registry = ws_registry().lock().unwrap_or_else(|e| e.into_inner());
+    ws_queue(&registry, id, || out)
+}
+
+/// The result of a send to the one client `id`.
+fn ws_send_to<E: crate::FromIpeError>(id: i64, out: WsOut) -> IpeResult<E, ()> {
+    match ws_send_raw(id, out) {
+        Ok(()) => ok_res(()),
+        Err(refused) => IpeResult::Err(E::from_ipe_error(refused.into_error(id))),
     }
 }
 
 /// ServerWebSocket_sendToClient : Int -> String -> Task Error ()
-pub fn server_web_socket_send_to_client<E: From<String> + Send + 'static>(
+pub fn server_web_socket_send_to_client<E: crate::FromIpeError + Send + 'static>(
     id: i64,
     msg: String,
 ) -> IpeTask<E, ()> {
-    Box::pin(async move {
-        if ws_send_raw(id, WsOut::Text(msg)) {
-            ok_res(())
-        } else {
-            IpeResult::Err(format!("ws: no client {}", id).into())
-        }
-    })
+    Box::pin(async move { ws_send_to(id, WsOut::Text(msg)) })
 }
 
 /// ServerWebSocket_sendBinaryToClient : Int -> Bytes -> Task Error ()
-pub fn server_web_socket_send_binary_to_client<E: From<String> + Send + 'static>(
+pub fn server_web_socket_send_binary_to_client<E: crate::FromIpeError + Send + 'static>(
     id: i64,
     msg: Vec<u8>,
 ) -> IpeTask<E, ()> {
-    Box::pin(async move {
-        if ws_send_raw(id, WsOut::Binary(msg)) {
-            ok_res(())
-        } else {
-            IpeResult::Err(format!("ws: no client {}", id).into())
-        }
-    })
+    Box::pin(async move { ws_send_to(id, WsOut::Binary(msg)) })
 }
 
 /// ServerWebSocket_broadcast : List Int -> String -> Task Error ()
-pub fn server_web_socket_broadcast<E: From<String> + Send + 'static>(
+///
+/// Succeeds when `ids` is empty or one send is queued. A total failure is
+/// `Unavailable` when a send queue was full, else `NotFound`.
+pub fn server_web_socket_broadcast<E: crate::FromIpeError + Send + 'static>(
     ids: Vec<i64>,
     msg: String,
 ) -> IpeTask<E, ()> {
     Box::pin(async move {
         let mut any_ok = false;
+        let mut any_full = false;
         {
-            let reg = ws_registry().lock().unwrap_or_else(|e| e.into_inner());
+            let registry = ws_registry().lock().unwrap_or_else(|e| e.into_inner());
             for id in &ids {
-                if let Some(tx) = reg.get(id)
-                    && tx.try_send(WsOut::Text(msg.clone())).is_ok()
-                {
-                    any_ok = true;
+                match ws_queue(&registry, *id, || WsOut::Text(msg.clone())) {
+                    Ok(()) => any_ok = true,
+                    Err(WsSendRefusal::QueueFull) => any_full = true,
+                    Err(WsSendRefusal::NoClient) => {}
                 }
             }
         }
         if ids.is_empty() || any_ok {
-            ok_res(())
-        } else {
-            IpeResult::Err("ws broadcast: every send failed".to_string().into())
+            return ok_res(());
         }
+        let message = "ws broadcast: every send failed".to_owned();
+        let error = if any_full {
+            crate::IpeError::unavailable(message)
+        } else {
+            crate::IpeError::not_found().with_message(message)
+        };
+        IpeResult::Err(E::from_ipe_error(error))
     })
 }
 
 /// ServerWebSocket_closeClient : Int -> Task Error () (idempotent)
-pub fn server_web_socket_close_client<E: From<String> + Send + 'static>(id: i64) -> IpeTask<E, ()> {
+pub fn server_web_socket_close_client<E: crate::FromIpeError + Send + 'static>(
+    id: i64,
+) -> IpeTask<E, ()> {
     Box::pin(async move {
+        // Idempotent and best-effort: a socket already gone, or one with a
+        // full send queue, is not an error.
         let _ = ws_send_raw(id, WsOut::Close);
         ok_res(())
     })
@@ -5247,7 +5293,7 @@ pub fn server_web_socket_close_client<E: From<String> + Send + 'static>(id: i64)
 /// `ws_loop`), empty `originPatterns` (dev: same-origin only — `Origin` must
 /// match `Host` when `Origin` is present, `ws_cross_origin`; production: 403
 /// on `upgrade`).
-pub fn ws_server_default_cfg<E: From<String> + Send + 'static>() -> WsServerCfg<E> {
+pub fn ws_server_default_cfg<E: crate::FromIpeError + Send + 'static>() -> WsServerCfg<E> {
     WsServerCfg {
         onConnect: Arc::new(|_| Box::pin(async { ok_res(()) })),
         onMessage: Arc::new(|_, _| Box::pin(async { ok_res(()) })),
@@ -5268,7 +5314,7 @@ pub fn ws_server_with_on_connect<E>(
     cfg: WsServerCfg<E>,
 ) -> WsServerCfg<E>
 where
-    E: From<String> + Send + 'static,
+    E: crate::FromIpeError + Send + 'static,
 {
     WsServerCfg {
         onConnect: cb,
@@ -5287,7 +5333,7 @@ pub fn ws_server_with_on_message<E>(
     cfg: WsServerCfg<E>,
 ) -> WsServerCfg<E>
 where
-    E: From<String> + Send + 'static,
+    E: crate::FromIpeError + Send + 'static,
 {
     WsServerCfg {
         onMessage: cb,
@@ -5303,7 +5349,7 @@ pub fn ws_server_with_on_close<E>(
     cfg: WsServerCfg<E>,
 ) -> WsServerCfg<E>
 where
-    E: From<String> + Send + 'static,
+    E: crate::FromIpeError + Send + 'static,
 {
     WsServerCfg { onClose: cb, ..cfg }
 }
@@ -5316,14 +5362,14 @@ pub fn ws_server_with_on_error<E>(
     cfg: WsServerCfg<E>,
 ) -> WsServerCfg<E>
 where
-    E: From<String> + Send + 'static,
+    E: crate::FromIpeError + Send + 'static,
 {
     WsServerCfg { onError: cb, ..cfg }
 }
 
 /// `Ws.withMaxMessageBytes` — set per-message size cap (0 → 1 MiB default
 /// in `ws_loop`).
-pub fn ws_server_with_max_message_bytes<E: From<String> + Send + 'static>(
+pub fn ws_server_with_max_message_bytes<E: crate::FromIpeError + Send + 'static>(
     n: i64,
     cfg: WsServerCfg<E>,
 ) -> WsServerCfg<E> {
@@ -5336,7 +5382,7 @@ pub fn ws_server_with_max_message_bytes<E: From<String> + Send + 'static>(
 /// `Ws.withOriginPatterns` — set the origin allowlist.  Empty list = dev
 /// allow-all; production mode with an empty list causes `upgrade` to return
 /// 403 (see `server_web_socket_upgrade`).
-pub fn ws_server_with_origin_patterns<E: From<String> + Send + 'static>(
+pub fn ws_server_with_origin_patterns<E: crate::FromIpeError + Send + 'static>(
     ps: Vec<String>,
     cfg: WsServerCfg<E>,
 ) -> WsServerCfg<E> {
@@ -5348,7 +5394,7 @@ pub fn ws_server_with_origin_patterns<E: From<String> + Send + 'static>(
 
 /// `Ws.sendToClient` — send a text frame.  D3: unwraps `WsHandle` before
 /// delegating to the i64 registry family.
-pub fn ws_server_send_to_client<E: From<String> + Send + 'static>(
+pub fn ws_server_send_to_client<E: crate::FromIpeError + Send + 'static>(
     h: WsHandle,
     msg: String,
 ) -> IpeTask<E, ()> {
@@ -5358,7 +5404,7 @@ pub fn ws_server_send_to_client<E: From<String> + Send + 'static>(
 
 /// `Ws.sendBinaryToClient` — send a binary frame.  `Bytes = Vec<u8>` (ipe
 /// divergence: upstream Ipe uses `Bytes = String`; see divergences doc §D2).
-pub fn ws_server_send_binary_to_client<E: From<String> + Send + 'static>(
+pub fn ws_server_send_binary_to_client<E: crate::FromIpeError + Send + 'static>(
     h: WsHandle,
     data: Vec<u8>,
 ) -> IpeTask<E, ()> {
@@ -5367,7 +5413,7 @@ pub fn ws_server_send_binary_to_client<E: From<String> + Send + 'static>(
 }
 
 /// `Ws.broadcast` — best-effort text broadcast.  D3: unwraps each handle.
-pub fn ws_server_broadcast<E: From<String> + Send + 'static>(
+pub fn ws_server_broadcast<E: crate::FromIpeError + Send + 'static>(
     hs: Vec<WsHandle>,
     msg: String,
 ) -> IpeTask<E, ()> {
@@ -5379,7 +5425,9 @@ pub fn ws_server_broadcast<E: From<String> + Send + 'static>(
 }
 
 /// `Ws.closeClient` — close a peer connection.  D3; idempotent.
-pub fn ws_server_close_client<E: From<String> + Send + 'static>(h: WsHandle) -> IpeTask<E, ()> {
+pub fn ws_server_close_client<E: crate::FromIpeError + Send + 'static>(
+    h: WsHandle,
+) -> IpeTask<E, ()> {
     let WsHandle::WebSocketServer(id) = h;
     server_web_socket_close_client(id)
 }
@@ -5387,6 +5435,57 @@ pub fn ws_server_close_client<E: From<String> + Send + 'static>(h: WsHandle) -> 
 #[cfg(test)]
 mod ws_adapter_tests {
     use super::*;
+    use crate::{IpeError, IpeErrorKind};
+
+    /// The kind a WebSocket send task failed with, `None` when it succeeded. A
+    /// send never waits, so a task still pending reads as `Timeout`.
+    fn refused_kind(task: IpeTask<IpeError, ()>) -> Option<IpeErrorKind> {
+        match futures_util::FutureExt::now_or_never(task) {
+            Some(IpeResult::Err(error)) => Some(crate::ipe_error_kind(error)),
+            Some(IpeResult::Ok(())) => None,
+            None => Some(IpeErrorKind::Timeout),
+        }
+    }
+
+    #[test]
+    fn a_send_to_no_client_is_not_found() {
+        let gone = WsHandle::WebSocketServer(-101);
+        assert_eq!(
+            refused_kind(ws_server_send_to_client(gone, "x".to_owned())),
+            Some(IpeErrorKind::NotFound)
+        );
+        assert_eq!(
+            refused_kind(server_web_socket_send_binary_to_client(-101, vec![1])),
+            Some(IpeErrorKind::NotFound)
+        );
+        assert_eq!(
+            refused_kind(server_web_socket_broadcast(
+                vec![-101, -102],
+                "x".to_owned()
+            )),
+            Some(IpeErrorKind::NotFound)
+        );
+    }
+
+    #[test]
+    fn a_full_send_queue_is_unavailable() {
+        let id = -103;
+        let (tx, _rx) = tokio::sync::mpsc::channel::<WsOut>(1);
+        ws_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, tx);
+        let first = refused_kind(server_web_socket_send_to_client(id, "a".to_owned()));
+        let full = refused_kind(server_web_socket_send_to_client(id, "b".to_owned()));
+        let broadcast = refused_kind(server_web_socket_broadcast(vec![id, -104], "c".to_owned()));
+        ws_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
+        assert_eq!(first, None);
+        assert_eq!(full, Some(IpeErrorKind::Unavailable));
+        assert_eq!(broadcast, Some(IpeErrorKind::Unavailable));
+    }
 
     #[test]
     fn default_cfg_max_message_bytes_is_zero() {
