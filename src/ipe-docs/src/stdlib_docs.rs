@@ -495,8 +495,8 @@ fn declaration_head(line: &str) -> Option<(String, Option<String>)> {
 enum LineDocRule {
     /// The module header: every comment line of the block.
     Header,
-    /// A declaration: the block's lines below its last section rule, when the
-    /// first of them that is not a directive opens with `-- |`.
+    /// A declaration: the block's lines from the first one below its last
+    /// section rule that opens with `-- |`; lines above are ordinary comments.
     Declaration,
 }
 
@@ -531,18 +531,15 @@ fn leading_doc(
                 .iter()
                 .rposition(|(_, text)| is_section_rule(text))
                 .map_or(0, |at| at + 1);
-            comments.get(below_rule..).unwrap_or(&[])
+            let below = comments.get(below_rule..).unwrap_or(&[]);
+            let opens = below
+                .iter()
+                .position(|(_, text)| text.starts_with("-- |"))?;
+            below.get(opens..).unwrap_or(&[])
         }
     };
     let from = admitted.iter().position(|(_, text)| !is_directive(text))?;
     let body = admitted.get(from..).unwrap_or(&[]);
-    if matches!(rule, LineDocRule::Declaration)
-        && !body
-            .first()
-            .is_some_and(|(_, text)| text.starts_with("-- |"))
-    {
-        return None;
-    }
     let to = body
         .iter()
         .position(|(_, text)| is_directive(text))
@@ -816,6 +813,38 @@ foo n = n
         let m = extract_module_doc("Ipe.Demo", src);
         let foo = m.exports.iter().find(|e| e.name == "foo").unwrap();
         assert_eq!(foo.doc.as_deref(), Some("First line.\nSecond line."));
+    }
+
+    /// Ordinary comment lines, a titled section header included, may sit above
+    /// a declaration's `-- |` doc; they are not part of it.
+    #[test]
+    fn a_line_doc_opens_at_its_marker_below_ordinary_comments() {
+        let src = "\
+module Ipe.Demo exposing (foo, bar)
+
+-- ── Titled section ──
+-- Notes for whoever edits this section.
+-- | Adds one.
+-- Wraps on overflow.
+foo : Int -> Int
+foo n = n + 1
+
+-- Only an ordinary comment.
+bar : Int
+bar = 1
+";
+        let m = extract_module_doc("Ipe.Demo", src);
+        let doc_of = |name: &str| {
+            m.exports
+                .iter()
+                .find(|e| e.name == name)
+                .and_then(|e| e.doc.clone())
+        };
+        assert_eq!(
+            doc_of("foo").as_deref(),
+            Some("Adds one.\nWraps on overflow.")
+        );
+        assert_eq!(doc_of("bar"), None);
     }
 
     #[test]

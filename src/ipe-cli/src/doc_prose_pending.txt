@@ -328,13 +328,7 @@ Ipe.Host.allInterfaces
 Ipe.Host.bind
 Ipe.Host.envDriven
 Ipe.Host.loopback
-Ipe.Html.Attributes.Method
-Ipe.Html.Attributes.Role
 Ipe.Html.Attributes.alt
-Ipe.Html.Attributes.ariaHidden
-Ipe.Html.Attributes.ariaLabel
-Ipe.Html.Attributes.ariaPressed
-Ipe.Html.Attributes.ariaValuemin
 Ipe.Html.Attributes.autocomplete
 Ipe.Html.Attributes.checked
 Ipe.Html.Attributes.class
@@ -347,7 +341,6 @@ Ipe.Html.Attributes.readonly
 Ipe.Html.Attributes.required
 Ipe.Html.Attributes.selected
 Ipe.Html.Attributes.style
-Ipe.Html.Attributes.tabindex
 Ipe.Html.Attributes.title
 Ipe.Html.Attributes.value
 Ipe.Html.Events.onBlur
@@ -853,7 +846,6 @@ Ipe.Ui.Responsive.desktop
 Ipe.Ui.Responsive.deviceClassToString
 Ipe.Ui.Responsive.mobile
 Ipe.Ui.Responsive.tablet
-Ipe.Ui.Role
 Ipe.Ui.Transform.Prop
 Ipe.Ui.Transform.opacity
 Ipe.Ui.Transform.propsToCss
@@ -937,7 +929,6 @@ Ipe.Ui.descNavigation
 Ipe.Ui.describe
 Ipe.Ui.desktop
 Ipe.Ui.disabled
-Ipe.Ui.el
 Ipe.Ui.focus
 Ipe.Ui.focusVisible
 Ipe.Ui.gridColumns
@@ -945,14 +936,11 @@ Ipe.Ui.gridTracks
 Ipe.Ui.height
 Ipe.Ui.hover
 Ipe.Ui.htmlAttribute
-Ipe.Ui.iconButton
 Ipe.Ui.inFront
-Ipe.Ui.layout
 Ipe.Ui.lightMode
 Ipe.Ui.mediaQuery
 Ipe.Ui.mobile
 Ipe.Ui.name
-Ipe.Ui.node
 Ipe.Ui.onBlur
 Ipe.Ui.onBool
 Ipe.Ui.onChange
@@ -991,10 +979,6 @@ Ipe.Ui.vw
 Ipe.Ui.white
 Ipe.Ui.widescreen
 Ipe.Ui.width
-Ipe.Url.Parser.firstString
-Ipe.Url.Parser.parse
-Ipe.Url.Parser.query
-Ipe.Url.Parser.s
 Ipe.Web.Head.canonical
 Ipe.Web.Head.link
 Ipe.Web.Head.meta
