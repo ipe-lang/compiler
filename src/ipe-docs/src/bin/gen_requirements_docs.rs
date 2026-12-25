@@ -512,6 +512,7 @@ mod tests {
             edition: "2024".to_owned(),
             sqlite_floor: (3, 35),
             postgres_floor: (9, 5),
+            wasm_bindgen: "0.2.126".to_owned(),
             host_c_toolchain: vec![
                 HostCToolchainRow {
                     host: "Debian, Ubuntu",

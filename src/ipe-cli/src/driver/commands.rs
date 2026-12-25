@@ -492,7 +492,7 @@ pub fn build_root(arg: Option<&str>, verb: Verb) -> Result<ProjectRoot, CliError
 
 /// What the progress line says is being built: the path asked for, else the
 /// project's own name.
-fn build_label<'a>(entry: Option<&'a str>, name: &'a crate::package_name::PackageName) -> &'a str {
+pub(crate) fn build_label<'a>(entry: Option<&'a str>, name: &'a crate::package_name::PackageName) -> &'a str {
     entry.unwrap_or_else(|| name.as_str())
 }
 
