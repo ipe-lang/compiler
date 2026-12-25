@@ -62,9 +62,13 @@ fn disambiguate_user_fn_name(default_snake: &str) -> Option<String> {
 /// Convert a Ipê module-prefixed name to `UpperCamelCase` (used for type names).
 ///
 /// `Ipe_Core_Error_Error` → `IpeCoreErrorError`, `Main_Msg` → `MainMsg`.
-/// An underscore is dropped and the following character upper-cased; a trailing
-/// underscore with no successor is kept verbatim (mirrors the reference compiler pattern
-/// `go ('_':c:cs)` falling through to `go (c:cs)` when there is no `c`).
+/// A run of underscores is dropped and the following character upper-cased, so
+/// no underscore is left beside a cased character or beside another underscore
+/// for rustc's `non_camel_case_types` to warn on (`Rec_of__on`, from fields
+/// `of_` and `on`, → `RecOfOn`). A trailing run with no successor leaves one
+/// underscore, which that lint ignores. Every caller guards the fold's
+/// collisions: record structs by suffix, enums by `disambiguated_rust_name`,
+/// field witnesses by `assert_row_witness_names_disjoint`.
 #[must_use]
 pub fn to_camel_case(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
@@ -77,12 +81,17 @@ pub fn to_camel_case(s: &str) -> String {
     };
     while let Some(&c) = chars.get(i) {
         if c == '_' {
-            if let Some(&n) = chars.get(i + 1) {
+            let mut next = i + 1;
+            while chars.get(next) == Some(&'_') {
+                next += 1;
+            }
+            if let Some(&n) = chars.get(next) {
                 out.extend(n.to_uppercase());
-                i += 2;
+                i = next + 1;
                 continue;
             }
             out.push('_');
+            break;
         } else {
             out.push(c);
         }
@@ -563,6 +572,38 @@ mod tests {
             record_struct_name(&["a".to_owned(), "b".to_owned()]),
             "RecAB"
         );
+    }
+
+    /// A field name ending in an underscore never leaves an underscore inside
+    /// a synthesised type name, where rustc's `non_camel_case_types` warns.
+    #[test]
+    fn a_trailing_underscore_field_names_types_in_camel_case() {
+        use super::{
+            field_setter_witness_trait_name, field_witness_assoc_type_name,
+            field_witness_trait_name, record_struct_name,
+        };
+        let rec = |fields: &[&str]| {
+            record_struct_name(&fields.iter().map(|f| (*f).to_owned()).collect::<Vec<_>>())
+        };
+        assert_eq!(rec(&["of_", "on"]), "RecOfOn");
+        assert_eq!(rec(&["type_", "x"]), "RecTypeX");
+        assert_eq!(rec(&["a__b", "c"]), "RecABC");
+        assert_eq!(rec(&["name", "x_"]), "RecNameX_");
+        assert_eq!(field_witness_assoc_type_name("a__b"), "AB");
+        assert_eq!(field_witness_trait_name("a__b"), "IpeHasAB");
+        assert_eq!(field_setter_witness_trait_name("a__b"), "IpeWithAB");
+        for name in [
+            rec(&["of_", "on"]),
+            rec(&["a__b", "c_"]),
+            rec(&["match_", "self_", "z"]),
+            field_witness_trait_name("x__"),
+        ] {
+            let inner = name.trim_end_matches('_');
+            assert!(
+                !inner.contains('_'),
+                "`{name}` keeps an inner underscore rustc warns on"
+            );
+        }
     }
 
     #[test]
