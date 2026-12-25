@@ -23,6 +23,9 @@ Checks performed
        - `informational` entries name an `owner`;
        - an entry that `guards` a Security/Soundness/SEAL invariant is NOT
          `informational` (§0/§1/§3: a guarantee may not sit in an un-gated bucket);
+       - a `nightly-gate` entry `guards` a Security/Soundness/SEAL/Correctness
+         invariant (it holds every merge while red; a cost or drift report is
+         `informational`);
        - a `gate`/`nightly-gate` entry has a producer workflow that exists;
        - a `delete` entry has no producer (an orphan), else it is a live check;
        - typed references (`ManifestEntry`): an entry's producer is the

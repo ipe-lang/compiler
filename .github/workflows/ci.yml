@@ -3232,8 +3232,8 @@ jobs:
   # The live `main-protection` ruleset requires exactly the manifest's derived
   # `{context, integration_id}` set (.github/ci/check_required_set.py). Not
   # required, so on a PR it flags a required-set change the ruleset has not
-  # taken yet; a red on the nightly makes `nightly-green` hold every merge until
-  # the ruleset is reconciled (.github/ci/RECONCILIATION.md).
+  # taken yet. Report-only (`informational`): a red reaches the ci-health
+  # surface and holds no merge (.github/ci/RECONCILIATION.md).
   ruleset-drift:
     name: ruleset-drift
     runs-on: ubuntu-latest
@@ -3266,8 +3266,8 @@ jobs:
   # `prefix-key`, an older generation, a key no restore template produces) or
   # undecided, which refuses. An unreachable entry is not footprint, so a
   # legitimate re-key or a removed cache never counts; static.yml's
-  # `cache-prune` deletes it. A red on the nightly makes `nightly-green` hold
-  # every merge until the drifting input or the oversized entry is removed.
+  # `cache-prune` deletes it. Report-only (`informational`): a red reaches the
+  # ci-health surface and holds no merge.
   cache-budget:
     name: cache-budget
     runs-on: ubuntu-latest
