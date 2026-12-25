@@ -1,0 +1,116 @@
+-- | WebSocket connections on a server: a long-lived two-way channel with each
+-- client.
+--
+-- Describe what to do on each event, starting from `defaultCfg`, and let a route
+-- `upgrade` its request:
+--
+-- ```ipe
+-- import Ipe.Server.Http as Server
+-- import Ipe.Server.WebSocket as WebSocket
+--
+--
+-- echo : WebSocket.WebSocketServer -> String -> Task Error ()
+-- echo client message =
+--     WebSocket.sendToClient client message
+--
+--
+-- socket : Server.Request -> Task Error Server.Response
+-- socket req =
+--     WebSocket.upgrade req (WebSocket.defaultCfg |> WebSocket.withOnMessage echo)
+--
+--
+-- main =
+--     Server.listen 8000 [ Server.get "/ws" socket ]
+-- ```
+--
+-- A production app must list the origins allowed to connect with
+-- `withOriginPatterns`, or every upgrade answers `403`.
+module Ws exposing
+    ( defaultCfg
+    , withOnConnect
+    , withOnMessage
+    , withOnClose
+    , withOnError
+    , withMaxMessageBytes
+    , withOriginPatterns
+    , upgrade
+    , sendToClient
+    , sendBinaryToClient
+    , broadcast
+    , closeClient
+    )
+
+
+import Ipe.Ffi.Kernel as Kernel
+
+
+-- | A configuration that ignores every event, takes messages up to 1 MiB and
+-- lists no origin.
+defaultCfg =
+    Kernel.kernel "Ws_defaultCfg"
+
+
+-- | Run a task when a client connects.
+withOnConnect =
+    Kernel.kernel "Ws_withOnConnect"
+
+
+-- | Run a task for each message a client sends.
+withOnMessage =
+    Kernel.kernel "Ws_withOnMessage"
+
+
+-- | Run a task when a connection closes.
+withOnClose =
+    Kernel.kernel "Ws_withOnClose"
+
+
+-- | Run a task when a connection fails.
+withOnError =
+    Kernel.kernel "Ws_withOnError"
+
+
+-- | Set the largest message a client may send, in bytes. `0` keeps the default
+-- of 1 MiB.
+withMaxMessageBytes =
+    Kernel.kernel "Ws_withMaxMessageBytes"
+
+
+-- | List the origins whose pages may connect, such as
+-- `"https://app.example.com"`.
+--
+-- `*` stands for part of a host name, as in `"https://*.example.com"`; `"*"`
+-- alone admits any origin. With no origin listed, a development build on a local
+-- address admits only its own origin, and a production app refuses every
+-- upgrade.
+withOriginPatterns =
+    Kernel.kernel "Ws_withOriginPatterns"
+
+
+-- | Turn an HTTP request into a WebSocket connection, on a `get` route.
+--
+-- A request from an origin that is not allowed answers `403`.
+upgrade =
+    Kernel.kernel "Ws_upgrade"
+
+
+-- | Send a text message to one client.
+sendToClient =
+    Kernel.kernel "Ws_sendToClient"
+
+
+-- | Send a binary message to one client.
+sendBinaryToClient =
+    Kernel.kernel "Ws_sendBinaryToClient"
+
+
+-- | Send a text message to every client in a list.
+--
+-- A client that cannot take it is skipped. It fails only when no client could.
+broadcast =
+    Kernel.kernel "Ws_broadcast"
+
+
+-- | Close a client's connection. Closing a closed connection does nothing.
+closeClient =
+    Kernel.kernel "Ws_closeClient"

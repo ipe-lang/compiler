@@ -3121,6 +3121,10 @@ pub const KERNEL_DOC_SOURCES: &[KernelDocSource] = &[
         source: include_str!("../kernel-docs/Stream.ipe"),
     },
     KernelDocSource {
+        qualifier: "Ws",
+        source: include_str!("../kernel-docs/Ws.ipe"),
+    },
+    KernelDocSource {
         qualifier: "JsonEnc",
         source: include_str!("../kernel-docs/JsonEnc.ipe"),
     },
