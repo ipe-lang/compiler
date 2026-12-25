@@ -1783,14 +1783,22 @@ jobs:
       # gobject-2.0 and the build exits non-zero (THE SEAL breach in CI only,
       # not in the emitter).
       - uses: ./.github/actions/webview-link-deps
-      # The musl C compiler: `ipe release run` builds the static musl binary,
-      # and a Database app links C crates (`ring`, the bundled SQLite), so the
-      # jailed release-run proofs in `audit_native` cannot build without it.
-      - name: Install the musl C compiler
+      # The Linux jail primitives: under IPE_E2E=1 every jail suite in the
+      # archive (`run_jail_e2e`, `build_jail_e2e`, `jail_fd_floor_e2e`,
+      # `audit_native`) requires a working bwrap jail and its python3 probes,
+      # and fails rather than passing unrun on a host without them. The musl C
+      # compiler: `ipe release run` builds the static musl binary, and a
+      # Database app links C crates (`ring`, the bundled SQLite), so the jailed
+      # release-run proofs in `audit_native` cannot build without it.
+      - name: Install the Linux jail primitives and the musl C compiler
         uses: ./.github/actions/apt-install
         with:
-          packages: musl-tools
+          packages: bubblewrap python3 musl-tools
           no-install-recommends: "true"
+      # bwrap's network namespace needs unprivileged user namespaces, which the
+      # runner image's AppArmor policy restricts by default.
+      - name: Allow unprivileged user namespaces (bwrap netns)
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       # Refuse a runner that cannot hold the shard's bounded peak before any
       # test runs (`e2e_shard.py` `DISK_FLOOR_BYTES`, summed from its terms).
       - name: Check the shard's disk floor
@@ -2024,8 +2032,8 @@ jobs:
 
       # Fail-closed primitive check: an absent bwrap, prlimit or python3 is a hard
       # failure, not a skip — the seccomp+bwrap jail cannot be verified without
-      # them (the suite skips only where the primitive is absent, so this step is
-      # what keeps that skip off this job), and an unverified platform is NEVER
+      # them (the suite fails on an absent primitive too; this step names the
+      # missing one before any build), and an unverified platform is NEVER
       # counted as admitted (refuse-to-certify).
       - name: Assert the Linux jail primitives are present (refuse-to-certify)
         run: |
