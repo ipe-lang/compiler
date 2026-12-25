@@ -43,6 +43,11 @@ fn seatbelt_of(tools: &RunJailTools) -> Result<&ToolPath, RunJailDefect> {
     }
 }
 
+/// Why the macOS jail hands a served app no listener: no Seatbelt profile is
+/// yet proven to confine a program to one inherited socket.
+const SERVED_UNPROVEN: &str =
+    "the macOS jail cannot yet confine an app to the one listener it is handed";
+
 /// Run the emitted `app` binary inside the macOS `sandbox-exec` Seatbelt jail
 /// described by `profile`, replacing the current process on success (Unix
 /// `exec`).
@@ -85,6 +90,7 @@ pub fn exec_in_run_jail(
     app: &Path,
     app_args: &[OsString],
 ) -> Result<std::convert::Infallible, RunJailDefect> {
+    super::served::refuse_unhandled(profile, SERVED_UNPROVEN)?;
     // `sandbox-exec` is the mandatory macOS jail primitive. Absent ⇒ refuse; the
     // capability-bearing app is never run unconfined.
     let sandbox_exec = seatbelt_of(tools)?;
@@ -188,6 +194,7 @@ pub fn exec_embedded_in_run_jail(
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
 
+    super::served::refuse_unhandled(profile, SERVED_UNPROVEN)?;
     // Exclusive-create the app file under the exclusive scratch dir. A random
     // name plus `create_new` (O_EXCL) means a pre-seeded entry fails rather than
     // being followed.

@@ -91,9 +91,15 @@ pub fn exec_in_run_jail(
     app: &Path,
     app_args: &[OsString],
 ) -> Result<std::convert::Infallible, RunJailDefect> {
+    super::served::refuse_unhandled(profile, SERVED_UNSUPPORTED)?;
     let mounts = invoker_mounts(scoped_tmp, working_tree)?;
     windows_jail::launch(profile, &mounts, app, app_args)
 }
+
+/// Why the Windows jail hands a served app no listener: an `AppContainer` has
+/// no inherited-socket handoff.
+#[cfg(target_os = "windows")]
+const SERVED_UNSUPPORTED: &str = "the Windows jail has no way to hand an app a listening socket";
 
 /// The invoker's [`crate::JailMounts`] over `scoped_tmp` and `working_tree`,
 /// each resolved once: the paths the jail grants and the home a

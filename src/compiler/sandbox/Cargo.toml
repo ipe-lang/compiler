@@ -36,7 +36,7 @@ ipe-runtime-rust = { path = "../../runtime/rust", default-features = false }
 # The private-scratch exclusive `O_NOFOLLOW` open, and the effective uid/gid the
 # private-scratch and jail-dir ownership checks compare against, obtained
 # without `unsafe`.
-rustix = { version = "1.1", features = ["fs", "process"] }
+rustix = { version = "1.1", features = ["fs", "net", "process"] }
 
 # The Windows run-jail arm builds its confinement primitives through the Win32
 # kernel API (Job Object, AppContainer lowbox token, capability SIDs, ACLs,

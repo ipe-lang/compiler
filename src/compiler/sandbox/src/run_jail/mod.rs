@@ -89,6 +89,9 @@ macro_rules! on_jailed_target {
 pub(crate) mod profile;
 pub use profile::*;
 
+pub(crate) mod served;
+pub use served::{ServedListenerRefusal, posture, resolve_port};
+
 pub(crate) mod nproc_scope;
 pub use nproc_scope::{CanaryExit, NprocScope, SCOPE_SCRIPT, Scope, TEETH_SCRIPT, classify, prove};
 
@@ -320,6 +323,19 @@ impl JailLaunch {
             .map_err(|(refusal, _closed)| RunJailDefect::Spawn {
                 detail: refusal.to_string(),
             })
+    }
+
+    /// Hand the child `listener` as its standard input: the served posture's
+    /// one network endpoint. The runtime adopts it in place of a bind.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn hand_listener(&mut self, listener: std::net::TcpListener) {
+        self.command
+            .stdin(std::process::Stdio::from(std::os::fd::OwnedFd::from(
+                listener,
+            )));
     }
 
     /// The program the launch starts.
@@ -691,6 +707,13 @@ fn jail_argv_unproven<'fd>(
             argv.push(value);
         }
     }
+    // The launcher's own variables (the network posture, and under the served
+    // posture the listener's address), after the re-exports so theirs win.
+    for (name, value) in served::launcher_env(profile, host_env) {
+        argv.push("--setenv".into());
+        argv.push(name.into());
+        argv.push(value);
+    }
     // The bind roots the host proved trusted with real ids, set last so no
     // host or allowlisted value can stand in for the launcher's own proof.
     if let Some(roots) = host_attested_roots(mounts).render() {
@@ -792,6 +815,8 @@ pub enum RunJailDefect {
         /// What the cap counts instead.
         reason: Scope,
     },
+    /// A served program's listener could not be had; refused before it runs.
+    ServedListener(ServedListenerRefusal),
 }
 
 impl RunJailDefect {
@@ -834,6 +859,7 @@ impl RunJailDefect {
                 "refusing to run without a process cap that counts only the jail: {}",
                 reason.remedy()
             ),
+            Self::ServedListener(refusal) => refusal.to_string(),
         }
     }
 }
@@ -2027,6 +2053,92 @@ mod tests {
             }
         }
         ops
+    }
+
+    /// The launcher alone names the jail's network posture: one `--setenv`
+    /// per argv with the profile's posture, never a host value, even one the
+    /// profile allowlists. Only the served posture re-exports the listener's
+    /// port variable, after the allowlist.
+    #[cfg(unix)]
+    #[test]
+    fn the_launcher_alone_names_the_network_posture() {
+        use ipe_runtime_rust::env_registry::listen::{JAIL_NET, JailNetPosture};
+        let grant = ListenGrant::try_from("server:8123".to_owned()).expect("a server grant");
+        let port_var = grant.key().operator_key().name();
+        let host = |name: &str| {
+            if name == JAIL_NET.name() {
+                Some(OsString::from("shared"))
+            } else if name == port_var {
+                Some(OsString::from("9001"))
+            } else {
+                None
+            }
+        };
+        let allowlist = vec![JAIL_NET.name().to_owned()];
+        let cases = [
+            (
+                SandboxProfile {
+                    env_allowlist: allowlist.clone(),
+                    ..SandboxProfile::maximally_isolated()
+                },
+                JailNetPosture::Isolated,
+            ),
+            (
+                SandboxProfile {
+                    env_allowlist: allowlist.clone(),
+                    listen: Some(grant),
+                    ..SandboxProfile::maximally_isolated()
+                },
+                JailNetPosture::Served,
+            ),
+            (
+                SandboxProfile {
+                    env_allowlist: allowlist,
+                    network: true,
+                    listen: Some(grant),
+                    ..SandboxProfile::maximally_isolated()
+                },
+                JailNetPosture::Shared,
+            ),
+        ];
+        for (profile, expected) in cases {
+            let argv: Vec<String> = fd_free_argv(
+                &scope(),
+                &profile,
+                &work_mounts(),
+                &host,
+                &[OsString::from("app")],
+            )
+            .expect("the argv builds")
+            .args()
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+            assert_eq!(
+                env_ops_on(&argv, JAIL_NET.name()),
+                vec![vec![
+                    "--setenv".to_owned(),
+                    JAIL_NET.name().to_owned(),
+                    expected.name().to_owned(),
+                ]],
+                "{argv:?}"
+            );
+            let port_ops = env_ops_on(&argv, port_var);
+            match expected {
+                JailNetPosture::Served => assert_eq!(
+                    port_ops,
+                    vec![vec![
+                        "--setenv".to_owned(),
+                        port_var.to_owned(),
+                        "9001".to_owned(),
+                    ]],
+                    "{argv:?}"
+                ),
+                JailNetPosture::Isolated | JailNetPosture::Shared => {
+                    assert!(port_ops.is_empty(), "{argv:?}");
+                }
+            }
+        }
     }
 
     /// A bind root whose host chain passes is attested by its real `dev:ino`; a

@@ -148,14 +148,35 @@ pub fn exec_in_run_jail(
     payload.extend(app_args.iter().cloned());
 
     let host_env = crate::host_env::granted;
-    let launch = write_seccomp_memfd(&program)?
+    let listener = served_listener(profile, &host_env)?;
+    let mut launch = write_seccomp_memfd(&program)?
         .launch(|seccomp_fd| {
             run_jail_argv(&scope, profile, &mounts, seccomp_fd, &host_env, &payload)
                 .map_err(RunJailDefect::Path)
         })
         .map_err(LaunchRefusal::into_defect)?;
+    if let Some(listener) = listener {
+        launch.hand_listener(listener);
+    }
 
     Err(launch.exec())
+}
+
+/// The listener a `served` profile's app is handed, bound on the host before
+/// the jail exists; `None` under every other posture.
+///
+/// # Errors
+///
+/// [`RunJailDefect::ServedListener`] when the port is unknown or malformed, or
+/// the bind is refused: the app never starts without its listener.
+fn served_listener(
+    profile: &SandboxProfile,
+    host_env: &dyn Fn(&str) -> Option<OsString>,
+) -> Result<Option<std::net::TcpListener>, RunJailDefect> {
+    super::served::served_grant(profile)
+        .map(|grant| super::served::bind_for_jail(grant, host_env))
+        .transpose()
+        .map_err(RunJailDefect::ServedListener)
 }
 
 /// Exec an embedded app held only in a sealed anonymous descriptor.
@@ -200,7 +221,8 @@ pub fn exec_embedded_in_run_jail(
     // The builder owns the in-jail destination: a jail-private tmpfs under
     // `scoped_tmp`, so no copy of the app reaches the host directory.
     let host_env = crate::host_env::granted;
-    let launch = write_seccomp_memfd(&program)?
+    let listener = served_listener(profile, &host_env)?;
+    let mut launch = write_seccomp_memfd(&program)?
         .launch_delivering(app, |seccomp_fd, app_fd| {
             run_jail_argv_with_delivery(
                 &scope, profile, &mounts, seccomp_fd, app_fd, &host_env, app_args,
@@ -208,6 +230,9 @@ pub fn exec_embedded_in_run_jail(
             .map_err(RunJailDefect::Path)
         })
         .map_err(LaunchRefusal::into_defect)?;
+    if let Some(listener) = listener {
+        launch.hand_listener(listener);
+    }
 
     Err(launch.exec())
 }
