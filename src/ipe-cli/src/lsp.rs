@@ -747,7 +747,7 @@ impl ProjectLoader for DriverLoader {
         // One layout per universe, never merged: a `tests/` file is served in
         // the test program that checks it, any other file in the build's.
         let cache = stdlib_cache.as_ref();
-        let (entry_module, entry_role, files, anchors) = test_view_of(&snapshot, open_file)
+        let (entry_module, entry_role, files, anchors, scopes) = test_view_of(&snapshot, open_file)
             .map_err(|e| load_error(&e))?
             .map_or_else(
                 || {
@@ -763,12 +763,14 @@ impl ProjectLoader for DriverLoader {
                         role,
                         loaded_files(snapshot.modules(), cache),
                         src,
+                        crate::source_snapshot::package_scopes(snapshot.modules()),
                     )
                 },
                 |(view, reached)| {
                     let files = loaded_files(view.modules(), cache);
                     let role = root.entry_role(SourceDir::Tests, view.entry());
-                    (view.entry().clone(), role, files, reached)
+                    let scopes = crate::source_snapshot::package_scopes(view.modules());
+                    (view.entry().clone(), role, files, reached, scopes)
                 },
             );
         Ok(LoadedProject {
@@ -777,6 +779,7 @@ impl ProjectLoader for DriverLoader {
             entry_role,
             anchors: Anchors::Only(anchors),
             lint_config_dir: ipe_lint::lint_config_dir(&manifest_path),
+            scopes,
         })
     }
 }
@@ -1175,6 +1178,49 @@ mod tests {
             err.as_ref().map(LoadError::disposition),
             Some(ipe_lsp_server::LoadDisposition::Refuse)
         );
+    }
+
+    /// A `depPath` library loads with the build's dependency scopes: its
+    /// listed module exposed, its unlisted one internal, the project's own
+    /// module in none, and no library module an anchor.
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::expect_used)] // test fixture: a failed fixture or load IS the failure
+    fn a_path_dependency_loads_with_its_scopes() {
+        let main = "module Main exposing (main)\n\nimport Lib\n\nmain =\n    Lib.x\n";
+        let tree = SourceTree::main(main)
+            .file(
+                "s-lib/package.ipe",
+                b"module Package exposing (package)\n\npackage =\n    { name = \"s-lib\", exposedModules = [ \"Lib\" ] }\n",
+            )
+            .file(
+                "s-lib/src/Lib.ipe",
+                b"module Lib exposing (x)\n\nimport Lib.Inner\n\nx =\n    Lib.Inner.y\n",
+            )
+            .file(
+                "s-lib/src/Lib/Inner.ipe",
+                b"module Lib.Inner exposing (y)\n\ny =\n    1\n",
+            )
+            .field("dependencies = [ depPath \"s-lib\" \"s-lib\" ]");
+        let fixture = RootFixture::from_tree(&tree).expect("fixture");
+        let open = fixture.path().join("src").join("Main.ipe");
+        let loaded = NO_STDLIB_CACHE
+            .load(&[fixture.path().to_path_buf()], &open, Some(main))
+            .expect("the project loads");
+        let exposure = |module: &[&str]| {
+            let module: Vec<String> = module.iter().map(|s| (*s).to_owned()).collect();
+            loaded.scopes.get(&module).map(|scope| {
+                assert_eq!(scope.package.name(), "s-lib");
+                scope.exposure
+            })
+        };
+        assert_eq!(exposure(&["Lib"]), Some(ipe_db::Exposure::Exposed));
+        assert_eq!(
+            exposure(&["Lib", "Inner"]),
+            Some(ipe_db::Exposure::Internal)
+        );
+        assert_eq!(exposure(&["Main"]), None);
+        assert_eq!(loaded.anchors, only(&["Main"]));
     }
 
     /// A package's discovery limit counts the filesystem, so the load refuses and the buffer cannot lift it.
