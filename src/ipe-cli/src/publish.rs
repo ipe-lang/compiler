@@ -566,28 +566,27 @@ fn manifest_published_version(manifest: &ProjectManifest) -> Result<PublishedVer
 /// Merge `new_version` into the package's existing index entry (or create a first
 /// entry), returning the rendered entry-file TOML.
 ///
-/// Reads the current `packages/<name>.toml` from `index_root` if present, appends
-/// the new version, and re-renders. Refuses a version already published — a
+/// Reads the package's published entry through
+/// [`crate::registry::published_entry`] — the checkout at `index_root` when one
+/// exists, else the registry's read API — appends the new version, and
+/// re-renders. Refuses a version already published — a
 /// published version is immutable — and a version that does not exceed every
 /// published one, mirroring the admission gate's monotonicity rule.
 ///
 /// # Errors
 /// [`CliError::Publish`] on a duplicate version; [`CliError::VersionRefused`]
 /// when the new version is not above the greatest published one; the reader's
-/// errors when an existing entry file is present but malformed.
+/// errors when an existing entry is malformed or no source answers for it.
 fn merge_into_entry(
     index_root: &Path,
     name: &PackageName,
     publisher: &SelfDeclaredPublisher,
     new_version: &EntryVersion,
 ) -> Result<String, CliError> {
-    // An absent entry file ⇒ a first publish. A present-but-malformed entry is a
-    // read error we surface rather than silently overwrite.
-    let existing: Option<IndexEntry> = if index::entry_file_exists(index_root, name.as_str())? {
-        Some(index::read_entry(index_root, name.as_str())?)
-    } else {
-        None
-    };
+    // A package the registry lists no entry for ⇒ a first publish. A
+    // present-but-malformed entry, or an entry no source could answer for, is
+    // an error we surface rather than silently overwrite.
+    let existing: Option<IndexEntry> = crate::registry::published_entry(name, index_root)?;
 
     let mut versions: Vec<EntryVersion> = existing.map(|e| e.versions).unwrap_or_default();
     if versions.iter().any(|v| v.version == new_version.version) {

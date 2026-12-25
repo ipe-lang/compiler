@@ -302,6 +302,65 @@ fn try_pages_entry(name: &str, base: &RegistryBase, fetch: Fetch<'_>) -> PagesEn
     }
 }
 
+/// The package's published entry, `None` when the registry lists no such
+/// package — the history a publish appends to and the semver check diffs
+/// against.
+///
+/// The index checkout at `index_root` answers when one exists; otherwise the
+/// registry's read API does. With neither answering, the published versions
+/// are unknown, and that is a refusal: treating the package as never published
+/// would drop its history from the entry a publish computes and skip the
+/// semver check.
+///
+/// # Errors
+/// The checkout reader's error for a present-but-unreadable entry; with no
+/// checkout, [`CliError::Resolve`] when the registry gives no readable answer,
+/// serves a malformed entry, or is disabled; [`CliError::Usage`] when
+/// [`REGISTRY_URL_ENV`] is neither empty nor an `https://` base URL.
+pub fn published_entry(
+    name: &crate::package_name::PackageName,
+    index_root: &Path,
+) -> Result<Option<IndexEntry>, CliError> {
+    if index_root.is_dir() {
+        return index::read_entry_lookup(index_root, name.as_str()).absent_or_err();
+    }
+    published_entry_from(name, &registry_source()?, &net_fetch)
+}
+
+/// [`published_entry`] read from the registry alone, with no checkout.
+///
+/// # Errors
+/// [`CliError::Resolve`] when the registry gives no readable answer, serves a
+/// malformed entry, or `source` is disabled.
+pub fn published_entry_from(
+    name: &crate::package_name::PackageName,
+    source: &RegistrySource,
+    fetch: Fetch<'_>,
+) -> Result<Option<IndexEntry>, CliError> {
+    let index_var = ipe_env::registry::INDEX_DIR.name();
+    let RegistrySource::Pages(base) = source else {
+        return Err(CliError::Resolve(
+            crate::text::msg::registry_entry_no_source(name, &REGISTRY_URL_ENV, &index_var),
+        ));
+    };
+    let unreachable = || {
+        CliError::Resolve(crate::text::msg::registry_entry_unreachable(
+            name,
+            &base.0.as_str(),
+            &index_var,
+        ))
+    };
+    let url = base
+        .url(&format!("packages/{}.json", name.as_str()))
+        .ok_or_else(unreachable)?;
+    match fetch(&url) {
+        // A malformed entry is refused, never read as "not published".
+        Got::Body(body) => index::parse_entry_json(name.as_str(), &body).map(Some),
+        Got::Absent => Ok(None),
+        Got::Failed => Err(unreachable()),
+    }
+}
+
 /// The outcome of fetching advisories for one package over the Pages read-path.
 ///
 /// The three variants keep "clean", "vulnerable-or-warned", and "DB unreachable"
@@ -669,6 +728,89 @@ mod tests {
         let text = err.to_string();
         assert!(text.contains("not in the index"), "{text}");
         assert!(!text.contains("https://reg.example"), "{text}");
+    }
+
+    // ── Published entry (publish history, semver baseline) ────────────────────
+
+    fn package(name: &str) -> crate::package_name::PackageName {
+        crate::package_name::PackageName::parse(name).expect("a package name")
+    }
+
+    #[test]
+    fn a_published_entry_without_a_checkout_comes_from_the_registry() {
+        // With no checkout, the registry's entry is the history a publish
+        // appends to and the semver check diffs against — never an empty one.
+        let body = pages_entry_json("http-extras", "pages-source", "1.2.0");
+        let fetch = move |_url: &HttpsUrl| Got::Body(body.clone());
+        let entry = published_entry_from(&package("http-extras"), &reg(), &fetch)
+            .expect("the registry answered")
+            .expect("the package is published");
+        assert_eq!(entry.publisher, "pages-source");
+        let versions: Vec<String> = entry
+            .versions
+            .iter()
+            .map(|v| v.version.to_string())
+            .collect();
+        assert_eq!(versions, ["1.2.0"]);
+    }
+
+    #[test]
+    fn a_registry_404_is_a_first_publish() {
+        let fetch = |_url: &HttpsUrl| Got::Absent;
+        let entry = published_entry_from(&package("brand-new"), &reg(), &fetch)
+            .expect("the registry answered");
+        assert!(entry.is_none(), "a 404 lists no published version");
+    }
+
+    #[test]
+    fn an_unanswered_published_entry_is_refused_never_a_first_publish() {
+        // An outage or a malformed entry leaves the published versions
+        // unknown: a refusal naming the registry, never `None`.
+        let fetches: [Fetch<'_>; 2] = [&|_url: &HttpsUrl| Got::Failed, &|_url: &HttpsUrl| {
+            Got::Body(r#"{ "name": "http-extras", "publisher": "p" }"#.to_owned())
+        }];
+        for fetch in fetches {
+            let result = published_entry_from(&package("http-extras"), &reg(), fetch);
+            assert!(result.is_err(), "unknown history must refuse");
+        }
+        let err = published_entry_from(&package("http-extras"), &reg(), &|_url: &HttpsUrl| {
+            Got::Failed
+        })
+        .expect_err("no source answers");
+        let text = err.to_string();
+        assert!(text.contains("https://reg.example"), "{text}");
+        assert!(text.contains("IPE_INDEX_DIR"), "{text}");
+    }
+
+    #[test]
+    fn a_disabled_registry_without_a_checkout_is_refused_unfetched() {
+        let called = std::cell::Cell::new(false);
+        let fetch = |_url: &HttpsUrl| {
+            called.set(true);
+            Got::Absent
+        };
+        let err = published_entry_from(&package("http-extras"), &RegistrySource::Disabled, &fetch)
+            .expect_err("no source answers");
+        assert!(!called.get(), "a disabled registry is never fetched");
+        let text = err.to_string();
+        assert!(text.contains(REGISTRY_URL_ENV), "{text}");
+        assert!(text.contains("IPE_INDEX_DIR"), "{text}");
+    }
+
+    #[test]
+    fn a_checkout_answers_for_the_published_entry() {
+        let root = temp_index("published-checkout");
+        write_git_entry(&root, "http-extras", "0.9.0");
+        let entry = published_entry(&package("http-extras"), &root)
+            .expect("the checkout answered")
+            .expect("the package is published");
+        assert_eq!(entry.publisher, "git-source");
+        let absent = published_entry(&package("ghost"), &root).expect("the checkout answered");
+        assert!(
+            absent.is_none(),
+            "a checkout without the entry lists no version"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     // ── Advisory fetch ────────────────────────────────────────────────────────

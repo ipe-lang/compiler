@@ -1760,11 +1760,10 @@ fn enforced_semver(
     let index_root =
         index_root.map_or_else(crate::resolve::index_root, |root| Ok(root.to_path_buf()))?;
     // Absent ⇒ a first submission; no predecessor to enforce.
-    // Unreadable ⇒ fail closed: a corrupt predecessor must not silently pass
-    // as "first version" — propagate the error so the gate refuses.
-    let Some(entry) =
-        crate::index::read_entry_lookup(&index_root, manifest.name.as_str()).absent_or_err()?
-    else {
+    // Unreadable or unanswered ⇒ fail closed: a corrupt or unreachable
+    // predecessor must not silently pass as "first version" — propagate the
+    // error so the gate refuses.
+    let Some(entry) = crate::registry::published_entry(&manifest.name, &index_root)? else {
         crate::screen::Screen::new(crate::screen::Stream::Stdout)
             .line(
                 crate::screen::Tone::Text,

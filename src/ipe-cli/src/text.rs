@@ -2198,6 +2198,10 @@ messages! {
     add_index_entry_unreadable(name: &crate::package_name::PackageName, kind) = "add-index-entry-unreadable";
     /// `ipe add` got no readable registry answer and has no local index checkout.
     add_registry_unreachable(name: &crate::package_name::PackageName, registry, var) = "add-registry-unreachable";
+    /// A package's published versions are unknown: no registry answer, no checkout.
+    registry_entry_unreachable(name: &crate::package_name::PackageName, registry, var) = "registry-entry-unreachable";
+    /// A package's published versions are unknown: the registry is disabled, no checkout.
+    registry_entry_no_source(name: &crate::package_name::PackageName, url_var, var) = "registry-entry-no-source";
     /// No published version satisfies the requirement.
     index_no_version_satisfies(name: &crate::package_name::PackageName, req, available) = "index-no-version-satisfies";
     /// The available-versions list of an entry with none.

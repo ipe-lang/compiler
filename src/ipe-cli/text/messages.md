@@ -3296,6 +3296,14 @@ add: could not read the index entry for `{name}` — {kind}
 
 add: could not look up `{name}` — the registry at {registry} gave no readable answer and there is no local index checkout; check your network connection, or set {var} to a local checkout of the registry
 
+## registry-entry-unreachable
+
+package `{name}`: the registry at {registry} gave no readable answer and there is no local index checkout, so its published versions are unknown — check your network connection, or set {var} to a local checkout of the registry
+
+## registry-entry-no-source
+
+package `{name}`: {url_var} is empty and there is no local index checkout, so its published versions are unknown — set {var} to a local checkout of the registry, or unset {url_var}
+
 ## index-no-version-satisfies
 
 package `{name}`: no published version satisfies `{req}` (available: {available})
