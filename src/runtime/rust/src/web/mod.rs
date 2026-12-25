@@ -224,7 +224,7 @@ pub fn client_js_path() -> String {
 
 // ─── Page renders ─────────────────────────────────────────────────────────────
 
-// `page_shell` + its `BASE_CSS` reset are the server-free page scaffold; they
+// `page_shell` + its `STATUS_CSS` rules are the server-free page scaffold; they
 // live in the render-core `web_page_core` module (shared with the lean render
 // hosts) and are re-exported here so every `page_shell(...)` call site in this
 // module — and the emitted `ipe_runtime::web::page_shell` path — stays valid.

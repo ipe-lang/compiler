@@ -1047,7 +1047,8 @@ mod tests {
         let mut html = ui_layout(vec![pseudo], Element::Text("hi".to_owned()));
         assign_ipe_ids(&mut html, "r");
         apply_style_injections(&mut html);
-        let out = render_html(&html);
+        // The runtime's own sheet has a `body` rule; only author CSS is judged.
+        let out = render_html(&html).replace(crate::page_style::UI_CSS, "");
         assert!(
             !out.contains("body {") && !out.contains("body{") && !out.contains("display:none"),
             "page-wide selector must not survive the collector gate: {out}"

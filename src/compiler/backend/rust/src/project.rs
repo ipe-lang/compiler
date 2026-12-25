@@ -412,6 +412,7 @@ pub mod stringify;
 pub mod system;
 pub mod telemetry;
 pub mod csp;
+pub mod page_style;
 pub mod frames;
 pub mod entropy;
 pub mod time;
@@ -2718,14 +2719,17 @@ fn insert_wasm_shared_files(
     );
     // The static browser shell. Every script is external, so the policy needs
     // no inline script allowance. The classic glue script runs during parsing,
-    // before the deferred boot module.
+    // before the deferred boot module. The page sheet is the first `<style>`,
+    // so `ipe` is the first declared cascade layer.
     files.insert(
         RelPath::new("www/index.html")?,
         "<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
             .to_owned()
             + &ContentSecurityPolicy::bundle(servers, frames, worker).meta_element()
-            + "<title>Ip\u{ea} App</title>\n</head>\n<body>\n"
+            + "<style>"
+            + ipe_runtime_rust::page_style::PAGE_CSS
+            + "</style>\n<title>Ip\u{ea} App</title>\n</head>\n<body>\n"
             + &shell_port_glue_script(
                 &base.url_of(&glue),
                 &ipe_runtime_rust::js_port_glue::port_glue_integrity(),
@@ -7406,6 +7410,17 @@ mod wasm_shell_tests {
             assert!(glue_at < boot_at, "the glue must load before boot: {index}");
             assert_eq!(index.matches("<script").count(), 2, "{index}");
         }
+        Ok(())
+    }
+
+    /// The shell's only `<style>` is the runtime's page sheet, ahead of every
+    /// author style, so `ipe` is the first declared cascade layer.
+    #[test]
+    fn shell_declares_the_ipe_layer_first() -> Result<(), String> {
+        let (index, _) = shell(&MountBase::root())?;
+        let sheet = format!("<style>{}</style>", ipe_runtime_rust::page_style::PAGE_CSS);
+        assert_eq!(index.matches("<style").count(), 1, "{index}");
+        assert_eq!(index.find("<style"), index.find(&sheet), "{index}");
         Ok(())
     }
 
