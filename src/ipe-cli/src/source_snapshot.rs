@@ -271,6 +271,7 @@ pub struct SourceSnapshot {
     ffi: FfiPrep,
     catalog: Catalog,
     deps: CompiledDeps,
+    library_dirs: Vec<PathBuf>,
 }
 
 impl SourceSnapshot {
@@ -353,13 +354,24 @@ impl SourceSnapshot {
             })
             .collect();
         let deps = CompiledDeps::of(package_scopes(&modules));
+        let library_dirs = libraries
+            .iter()
+            .filter_map(|library| library.src().path().parent().map(Path::to_path_buf))
+            .collect();
         Ok(Self {
             modules,
             tests,
             ffi,
             catalog,
             deps,
+            library_dirs,
         })
+    }
+
+    /// The directory of each `depPath` library the snapshot read, in manifest order.
+    #[must_use]
+    pub fn library_dirs(&self) -> &[PathBuf] {
+        &self.library_dirs
     }
 
     /// The `tests/` module `module` as the entry of a test program, when the snapshot holds it.

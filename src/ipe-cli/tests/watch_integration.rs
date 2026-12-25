@@ -357,6 +357,65 @@ fn watch_rebuild_on_save_swaps_the_running_binary() -> Result<(), BoxError> {
     stop_and_join(&handle, join)
 }
 
+/// Write the `depPath` library `s-lib` at `lib_dir`, whose exposed `Lib.greeting` is `greeting`.
+fn write_library(lib_dir: &Path, greeting: &str) -> Result<(), BoxError> {
+    let src_dir = lib_dir.join("src");
+    std::fs::create_dir_all(&src_dir)
+        .map_err(|e| -> BoxError { format!("mkdir {}: {e}", src_dir.display()).into() })?;
+    std::fs::write(
+        lib_dir.join("package.ipe"),
+        "module Package exposing (package)\n\n\npackage =\n    \
+         { name = \"s-lib\", exposedModules = [ \"Lib\" ] }\n",
+    )
+    .map_err(|e| -> BoxError { format!("write library package.ipe: {e}").into() })?;
+    std::fs::write(
+        src_dir.join("Lib.ipe"),
+        format!("module Lib exposing (greeting)\n\n\ngreeting : String\ngreeting =\n    \"{greeting}\"\n"),
+    )
+    .map_err(|e| -> BoxError { format!("write Lib.ipe: {e}").into() })
+}
+
+/// A save inside a `depPath` library's `src/`, outside the project root, rebuilds and swaps the running binary.
+#[test]
+fn watch_rebuilds_on_a_library_save() -> Result<(), BoxError> {
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        eprintln!("skipping (set IPE_E2E=1 to run)");
+        return Ok(());
+    }
+    let (ipe_dir, out_dir) = fresh_dirs("library_save")?;
+    let lib_dir = ipe_dir.with_file_name("s-lib");
+    write_library(&lib_dir, "v1")?;
+    write_main(
+        &ipe_dir,
+        &server_fixture("v0")
+            .replace("(Server.text \"v0\")", "(Server.text Lib.greeting)")
+            .replace("import Ipe.Task\n", "import Ipe.Task\nimport Lib\n"),
+    )?;
+    std::fs::write(
+        ipe_dir.join("package.ipe"),
+        "module Package exposing (package)\n\n\npackage =\n    \
+         { name = \"watch-fixture\", dependencies = [ depPath \"s-lib\" \"../s-lib\" ] }\n",
+    )
+    .map_err(|e| -> BoxError { format!("write package.ipe: {e}").into() })?;
+
+    let sink = EventSink::default();
+    let port = 19154;
+    let (join, handle) = start_watch(&ipe_dir, &out_dir, port, &sink);
+
+    assert!(
+        wait_for_body(port, "v1", Duration::from_mins(4)),
+        "initial cold build+spawn must serve the library's v1"
+    );
+
+    write_library(&lib_dir, "v2")?;
+    assert!(
+        wait_for_body(port, "v2", Duration::from_mins(2)),
+        "a library save must rebuild and swap the running binary to serve v2"
+    );
+
+    stop_and_join(&handle, join)
+}
+
 #[test]
 fn watch_keeps_last_good_binary_alive_on_a_syntax_error() -> Result<(), BoxError> {
     if e2e_support::e2e_tier() == e2e_support::Tier::Unit {

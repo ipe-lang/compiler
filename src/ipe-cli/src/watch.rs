@@ -584,22 +584,25 @@ impl ResolvedProject {
     }
 }
 
-/// The inputs a [`ipe_watch::WatchScope`] is built from: the project directory, watched recursively.
+/// The inputs a [`ipe_watch::WatchScope`] is built from: the project directory, watched recursively, and each dependency library it compiles.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ScopeSpec {
     /// The project directory.
     pub(crate) root: PathBuf,
-    /// Every `src/` module file of the snapshot.
+    /// Every `src/` module file of the snapshot and every library module file.
     pub(crate) source_files: Vec<PathBuf>,
+    /// The directory of each `depPath` library the snapshot read.
+    pub(crate) libraries: Vec<PathBuf>,
 }
 
 impl ScopeSpec {
     /// Build the confined scope this spec describes.
     ///
     /// # Errors
-    /// [`ipe_watch::ScopeError`] when the root is missing or the scope is too large.
+    /// [`ipe_watch::ScopeError`] when the root or a library is missing or
+    /// refused, or the scope is too large.
     fn build(&self) -> Result<ipe_watch::WatchScope, ipe_watch::ScopeError> {
-        ipe_watch::WatchScope::build(&self.root, &self.root, &self.source_files)
+        ipe_watch::WatchScope::package(&self.root, &self.root, &self.source_files, &self.libraries)
     }
 }
 
@@ -624,12 +627,18 @@ pub(crate) fn resolve_project_sources(root: ProjectRoot) -> Result<ResolvedProje
     let source_files = snapshot
         .modules()
         .values()
-        .filter(|held| held.origin() == SourceOrigin::Own(SourceDir::Src))
+        .filter(|held| {
+            matches!(
+                held.origin(),
+                SourceOrigin::Own(SourceDir::Src) | SourceOrigin::Dependency
+            )
+        })
         .map(|held| held.path().to_path_buf())
         .collect();
     let scope = ScopeSpec {
         root: root.path().to_path_buf(),
         source_files,
+        libraries: snapshot.library_dirs().to_vec(),
     };
     Ok(ResolvedProject {
         root,
@@ -657,6 +666,55 @@ fn watched_roots(scope: &ipe_watch::WatchScope) -> BTreeSet<PathBuf> {
         .iter()
         .map(|watched| watched.as_path().to_path_buf())
         .collect()
+}
+
+/// Move the live watch onto the scope `next` describes, when it differs from `current`.
+///
+/// A cycle re-resolves the project, so a `depPath` added, removed or
+/// repointed mid-session changes the libraries the watch must follow. The
+/// new scope is built and every new root watched before it replaces the old
+/// one; on any refusal the roots just added are dropped again and the old
+/// scope and `current` stay, so the next cycle retries. Roots the new scope
+/// no longer holds are unwatched once it is live.
+///
+/// # Errors
+/// [`CliError::Usage`] when the new scope is refused or a new root cannot
+/// be watched.
+fn rescope<W: notify::Watcher>(
+    watcher: &mut W,
+    shared: &RwLock<ipe_watch::WatchScope>,
+    current: &mut ScopeSpec,
+    next: &ScopeSpec,
+) -> Result<(), CliError> {
+    if current == next {
+        return Ok(());
+    }
+    let scope = next
+        .build()
+        .map_err(|e| CliError::Usage(crate::text::Message::relay(&e)))?;
+    let recursive_mode = scope.recursive_mode();
+    let old_roots = watched_roots(&shared.read().unwrap_or_else(PoisonError::into_inner));
+    let new_roots = watched_roots(&scope);
+    let mut added = Vec::new();
+    for dir in new_roots.difference(&old_roots) {
+        if let Err(e) = watcher.watch(dir, recursive_mode) {
+            for undo in &added {
+                let _ = watcher.unwatch(undo);
+            }
+            return Err(CliError::Usage(text::msg::watch_path_failed(
+                &dir.display(),
+                &e,
+            )));
+        }
+        added.push(dir.clone());
+    }
+    *shared.write().unwrap_or_else(PoisonError::into_inner) = scope;
+    for dir in old_roots.difference(&new_roots) {
+        // A root gone from disk has already left the OS watch.
+        let _ = watcher.unwatch(dir);
+    }
+    current.clone_from(next);
+    Ok(())
 }
 
 /// One event on the orchestrator's unified channel. Carries a `generation`
@@ -1045,6 +1103,7 @@ fn run_inner(
         );
     }
 
+    let mut scope_spec = initial.scope.clone();
     let (raw_tx, raw_rx) = mpsc::channel::<PathBuf>();
     let recursive_mode = scope.recursive_mode();
     let initial_roots = watched_roots(&scope);
@@ -1400,6 +1459,19 @@ fn run_inner(
                         continue;
                     }
                 };
+                // The watch follows the libraries this cycle resolved; a
+                // refused rescope keeps the old one and the build goes on.
+                if let Err(e) = rescope(
+                    &mut watcher,
+                    &shared_scope,
+                    &mut scope_spec,
+                    &resolved.scope,
+                ) {
+                    emit_watch_line(
+                        &crate::style::TerminalSafe::sanitize(&format!("[ipe dev watch] {e}")),
+                        WatchRole::Failure,
+                    );
+                }
                 let settings = watch_emit_settings(
                     &resolved,
                     opts.debugger,
@@ -3928,6 +4000,161 @@ mod tests {
             session(crate::RuntimeEmit::Linked, false),
             Ok(Some(_))
         ));
+    }
+
+    /// A project whose `Main` imports `Lib` of the `depPath` library `s-lib` at `s-lib/`, beside a decoy outside its `src/`.
+    #[cfg(unix)]
+    #[allow(clippy::expect_used)] // test fixture: a failed fixture IS the failure
+    fn path_dependency_fixture() -> (crate::RootFixture, PathBuf) {
+        let manifest = "module Package exposing (package)\n\npackage =\n    \
+                        { name = \"s-lib\", exposedModules = [ \"Lib\" ] }\n";
+        let tree = crate::project_root::SourceTree::main(
+            "module Main exposing (main)\n\nimport Lib\n\nmain =\n    Lib.x\n",
+        )
+        .file("s-lib/package.ipe", manifest.as_bytes())
+        .file(
+            "s-lib/src/Lib.ipe",
+            b"module Lib exposing (x)\n\nx =\n    1\n",
+        )
+        .file("s-lib/notes.ipe", b"module Notes exposing (n)\n")
+        .field("dependencies = [ depPath \"s-lib\" \"s-lib\" ]");
+        let fixture = crate::RootFixture::from_tree(&tree).expect("fixture");
+        let lib = std::fs::canonicalize(fixture.path().join("s-lib")).expect("canonical library");
+        (fixture, lib)
+    }
+
+    /// The resolved project of `fixture`.
+    #[cfg(unix)]
+    #[allow(clippy::expect_used)] // test fixture: a failed resolve IS the failure
+    fn resolved(fixture: &crate::RootFixture) -> super::ResolvedProject {
+        let root = crate::project_root::ProjectRoot::resolve(crate::project_root::RootArg::at(
+            fixture.path(),
+        ))
+        .expect("root");
+        resolve_project_sources(root).expect("resolved")
+    }
+
+    /// A watch scope follows each `depPath` library the project compiles.
+    ///
+    /// An edit to a library module or manifest is relevant, a library file
+    /// outside its `src/` is not, and the library's modules count toward the
+    /// watch bound.
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::expect_used)] // test fixture: a failed scope IS the failure
+    fn a_watch_scope_follows_a_path_dependency() {
+        let (fixture, lib) = path_dependency_fixture();
+        let resolved = resolved(&fixture);
+        assert_eq!(resolved.scope.libraries.len(), 1);
+        let scope = resolved.scope.build().expect("scope");
+        assert!(scope.is_relevant(&lib.join("src").join("Lib.ipe")));
+        assert!(scope.is_relevant(&lib.join("package.ipe")));
+        assert!(!scope.is_relevant(&lib.join("notes.ipe")));
+        assert_eq!(scope.file_count(), 2);
+    }
+
+    /// An OS watcher recording what it is asked to watch, refusing `refuse`.
+    #[cfg(unix)]
+    #[derive(Default)]
+    struct RecordingWatcher {
+        watched: Vec<PathBuf>,
+        unwatched: Vec<PathBuf>,
+        refuse: Option<PathBuf>,
+    }
+
+    #[cfg(unix)]
+    impl notify::Watcher for RecordingWatcher {
+        fn new<F: notify::EventHandler>(_: F, _: notify::Config) -> notify::Result<Self> {
+            Ok(Self::default())
+        }
+
+        fn watch(&mut self, path: &Path, _: notify::RecursiveMode) -> notify::Result<()> {
+            if self.refuse.as_deref() == Some(path) {
+                return Err(notify::Error::path_not_found());
+            }
+            self.watched.push(path.to_path_buf());
+            Ok(())
+        }
+
+        fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
+            self.unwatched.push(path.to_path_buf());
+            Ok(())
+        }
+
+        fn kind() -> notify::WatcherKind {
+            notify::WatcherKind::NullWatcher
+        }
+    }
+
+    /// A rescope onto a newly declared library watches its manifest and `src/` and swaps the live scope.
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::expect_used)] // test fixture: a failed scope IS the failure
+    fn a_rescope_watches_a_newly_declared_library() {
+        let (fixture, lib) = path_dependency_fixture();
+        let next = resolved(&fixture).scope;
+        let mut current = super::ScopeSpec {
+            libraries: Vec::new(),
+            ..next.clone()
+        };
+        let shared = std::sync::RwLock::new(current.build().expect("scope"));
+        let notes = lib.join("notes.ipe");
+        assert!(shared.read().expect("scope lock").is_relevant(&notes));
+        let mut watcher = RecordingWatcher::default();
+        super::rescope(&mut watcher, &shared, &mut current, &next).expect("rescope");
+        assert_eq!(current, next);
+        assert_eq!(
+            watcher.watched,
+            vec![lib.join("package.ipe"), lib.join("src")]
+        );
+        assert!(watcher.unwatched.is_empty());
+        assert!(!shared.read().expect("scope lock").is_relevant(&notes));
+        super::rescope(&mut watcher, &shared, &mut current, &next).expect("unchanged rescope");
+        assert_eq!(
+            watcher.watched.len(),
+            2,
+            "an unchanged spec watches nothing again"
+        );
+    }
+
+    /// A refused rescope keeps the old scope and spec: a missing library, or a library root the OS refuses.
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::expect_used)] // test fixture: a failed scope IS the failure
+    fn a_refused_rescope_keeps_the_old_scope() {
+        let (fixture, lib) = path_dependency_fixture();
+        let next = resolved(&fixture).scope;
+        let old = super::ScopeSpec {
+            libraries: Vec::new(),
+            ..next.clone()
+        };
+        let notes = lib.join("notes.ipe");
+
+        let mut current = old.clone();
+        let shared = std::sync::RwLock::new(current.build().expect("scope"));
+        let missing = super::ScopeSpec {
+            libraries: vec![lib.with_file_name("absent-lib")],
+            ..next.clone()
+        };
+        let mut watcher = RecordingWatcher::default();
+        let refused = super::rescope(&mut watcher, &shared, &mut current, &missing);
+        assert!(matches!(refused, Err(crate::CliError::Usage(_))));
+        assert_eq!(current, old);
+        assert!(watcher.watched.is_empty());
+        assert!(shared.read().expect("scope lock").is_relevant(&notes));
+
+        let mut watcher = RecordingWatcher {
+            refuse: Some(lib.join("src")),
+            ..RecordingWatcher::default()
+        };
+        let refused = super::rescope(&mut watcher, &shared, &mut current, &next);
+        assert!(matches!(refused, Err(crate::CliError::Usage(_))));
+        assert_eq!(current, old);
+        assert_eq!(
+            watcher.unwatched, watcher.watched,
+            "a root added before the refusal is dropped"
+        );
+        assert!(shared.read().expect("scope lock").is_relevant(&notes));
     }
 
     /// A watch rebuild names its crate by the project's identity, exactly as a
