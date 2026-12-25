@@ -1379,16 +1379,17 @@ fn print_next_steps_lib(target_arg: &str, project_name: &str) {
 
 /// The next-steps message for a freshly scaffolded library.
 fn next_steps_lib_body(target_arg: &str, project_name: &str) -> String {
-    let build_cmd = if target_arg == "." {
-        "    ipe dev build".to_owned()
+    // `ipe verify`, never `ipe dev build`: a library has no program to build.
+    let verify_cmd = if target_arg == "." {
+        "    ipe verify".to_owned()
     } else {
-        format!("    cd {target_arg} && ipe dev build")
+        format!("    cd {target_arg} && ipe verify")
     };
     format!(
         "Created Ipê library `{project_name}`.\n\
          \n\
          Next steps:\n\
-         {build_cmd}\n\
+         {verify_cmd}\n\
          \n\
          Add public modules under src/ and list each in package.ipe's exposedModules.\n\
          \n\
@@ -3040,5 +3041,18 @@ mod tests {
         }
         let body = next_steps_lib_body(".", "demo");
         assert!(body.contains(&pointer), "lib: {body}");
+    }
+
+    /// A library builds no program, so neither its next steps nor its README
+    /// sends the author to a build command, which refuses a library.
+    #[test]
+    fn library_scaffold_names_no_build_command() {
+        for target in [".", "demo"] {
+            let body = next_steps_lib_body(target, "demo");
+            assert!(body.contains("ipe verify"), "{body}");
+            assert!(!body.contains("ipe dev"), "{body}");
+        }
+        assert!(README_LIB_MD.contains("ipe verify"), "{README_LIB_MD}");
+        assert!(!README_LIB_MD.contains("ipe dev"), "{README_LIB_MD}");
     }
 }
