@@ -220,7 +220,7 @@ pub const WRY: CrateSpec = CrateSpec {
 };
 pub const TAO: CrateSpec = CrateSpec {
     name: "tao",
-    version: "0.35",
+    version: "0.37.2",
 };
 /// Linux-only: the GTK tao and wry build on, named for its fallible init.
 pub const GTK: CrateSpec = CrateSpec {
@@ -266,7 +266,7 @@ pub const WEBPKI_ROOTS: PinnedCrate = PinnedCrate {
 pub const LETTRE: PinnedCrate = PinnedCrate {
     spec: CrateSpec {
         name: "lettre",
-        version: "0.11.24",
+        version: "0.11.26",
     },
     default_features: false,
     features: &[
@@ -671,11 +671,18 @@ mod tests {
     /// Crates whose requirement must exclude every release a `RustSec`
     /// advisory names, so neither the workspace nor an emitted project
     /// replaying an older `Cargo.lock` can resolve one.
-    const ADVISORY_FLOORS: &[AdvisoryFloor] = &[AdvisoryFloor {
-        name: "lettre",
-        fixed: [0, 11, 24],
-        advisories: "RUSTSEC-2026-0560..=RUSTSEC-2026-0565",
-    }];
+    const ADVISORY_FLOORS: &[AdvisoryFloor] = &[
+        AdvisoryFloor {
+            name: "lettre",
+            fixed: [0, 11, 26],
+            advisories: "RUSTSEC-2026-0560..=RUSTSEC-2026-0565, RUSTSEC-2026-0665..=RUSTSEC-2026-0669",
+        },
+        AdvisoryFloor {
+            name: "tao",
+            fixed: [0, 37, 2],
+            advisories: "RUSTSEC-2026-0717",
+        },
+    ];
 
     /// The lowest version a caret requirement such as `0.11` or `0.11.24`
     /// admits, omitted components read as zero; `None` for anything that is
