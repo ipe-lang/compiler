@@ -3117,6 +3117,10 @@ pub const KERNEL_DOC_SOURCES: &[KernelDocSource] = &[
         source: include_str!("../kernel-docs/RateLimit.ipe"),
     },
     KernelDocSource {
+        qualifier: "Stream",
+        source: include_str!("../kernel-docs/Stream.ipe"),
+    },
+    KernelDocSource {
         qualifier: "JsonEnc",
         source: include_str!("../kernel-docs/JsonEnc.ipe"),
     },

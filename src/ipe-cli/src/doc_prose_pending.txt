@@ -370,10 +370,6 @@ Ipe.Http.HttpMethod
 Ipe.Http.HttpRequest
 Ipe.Http.HttpResponse
 Ipe.Http.RedirectPolicy
-Ipe.Http.Server.Stream.emit
-Ipe.Http.Server.Stream.finish
-Ipe.Http.Server.Stream.stream
-Ipe.Http.Server.Stream.withContentType
 Ipe.Http.Server.WebSocket.broadcast
 Ipe.Http.Server.WebSocket.closeClient
 Ipe.Http.Server.WebSocket.defaultCfg
@@ -485,10 +481,6 @@ Ipe.Random.Generator.Generator
 Ipe.Secret.fromString
 Ipe.Secret.redacted
 Ipe.Secret.use
-Ipe.Server.Stream.emit
-Ipe.Server.Stream.finish
-Ipe.Server.Stream.stream
-Ipe.Server.Stream.withContentType
 Ipe.Server.WebSocket.broadcast
 Ipe.Server.WebSocket.closeClient
 Ipe.Server.WebSocket.defaultCfg
