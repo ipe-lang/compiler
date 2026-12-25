@@ -20,7 +20,8 @@ use crate::call::Call;
 use crate::carrier::{Carrier, ClosureSig, EnumDef, StructDef};
 use crate::diag::{Diagnostic, WireDefect};
 use crate::naming::{
-    FieldSelector, RustIdent, RustPattern, RustTypeExpr, check_type_ceilings, wrapper_ref_name,
+    CrateLibIdent, FieldSelector, RustIdent, RustPattern, RustTypeExpr, check_type_ceilings,
+    wrapper_ref_name,
 };
 
 // ── domain layer ────────────────────────────────────────────────────────────
@@ -543,11 +544,10 @@ fn is_build_identifier(s: &str) -> bool {
 /// `_bindings.rs` written into the user's crate
 /// ([`crate::bindings::emit_bindings`]). A raw, unvalidated string there
 /// would let an embedded `\n` close the comment and splice compilable Rust
-/// source into it. Every other consumer of `pkg_path` (`rust_module_name`,
-/// `rust_kernel_name`, `pkg_to_crate_import`) already maps non-alphanumerics
-/// to `_`; gating here at the decode boundary keeps the invariant enforced
-/// once, consistent with the rest of this module's parse-don't-validate
-/// newtypes.
+/// source into it. No identifier is derived from it: the module, kernel, and
+/// lib names all come from [`PackageName`]. Gating here at the decode boundary
+/// keeps the invariant enforced once, consistent with the rest of this
+/// module's parse-don't-validate newtypes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PkgPath(String);
 
@@ -875,6 +875,7 @@ impl ConstInfo {
 pub struct PkgInfo {
     pkg_path: PkgPath,
     name: PackageName,
+    lib_ident: CrateLibIdent,
     version: CrateVersion,
     fns: Vec<FnInfo>,
     consts: Vec<ConstInfo>,
@@ -949,6 +950,12 @@ impl PkgInfo {
     #[must_use]
     pub const fn name_pkg(&self) -> &PackageName {
         &self.name
+    }
+
+    /// The identifier emitted Rust names this crate by.
+    #[must_use]
+    pub const fn lib_ident(&self) -> &CrateLibIdent {
+        &self.lib_ident
     }
 
     /// The exact resolved crate version (may be empty on inspector failure).
@@ -1545,6 +1552,22 @@ fn decode_identity(w: &WirePkgInfo) -> Result<(PkgPath, PackageName, CrateVersio
     Ok((pkg_path, name, version))
 }
 
+/// The lib identifier of the package `name`, refusing the whole package when
+/// emitted Rust could not write it.
+fn decode_lib_ident(
+    name: &PackageName,
+    transitive_deps: &[TransitiveDep],
+) -> Result<CrateLibIdent, Diagnostic> {
+    let recorded = transitive_deps
+        .iter()
+        .rfind(|dep| dep.name == *name)
+        .map(|dep| &dep.ident);
+    CrateLibIdent::of(name, recorded).map_err(|defect| Diagnostic::WireMalformed {
+        context: format!("crate `{}`", name.as_str()),
+        defect,
+    })
+}
+
 /// Decode every wire function, collapse duplicate wrapper-reference names,
 /// and drop any def caught in a recursive define-type cycle. A defective or
 /// over-dropped binding is recorded in the returned diagnostics rather than
@@ -1688,6 +1711,7 @@ impl TryFrom<WirePkgInfo> for PkgInfo {
         let (pkg_path, name, version) = decode_identity(&w)?;
         let (fns, dropped) = decode_functions(w.functions);
         let transitive_deps = decode_transitive_deps(w.transitive_deps)?;
+        let lib_ident = decode_lib_ident(&name, &transitive_deps)?;
         let foreign_type_ids = decode_foreign_type_ids(w.foreign_type_ids);
         let declared_opaques = decode_declared_opaques(w.declared_opaques, &w.name)?;
         let features = decode_features(w.features, &w.name)?;
@@ -1699,6 +1723,7 @@ impl TryFrom<WirePkgInfo> for PkgInfo {
         Ok(Self {
             pkg_path,
             name,
+            lib_ident,
             version,
             fns,
             consts,

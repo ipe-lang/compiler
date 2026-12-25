@@ -2210,17 +2210,15 @@ pub struct InstalledCrate {
 impl InstalledCrate {
     /// The Rust lib identifier emitted code names the crate by.
     ///
-    /// The identifier the crate's own inspection resolved for its package
-    /// name, else the package name with `-` turned into `_`. `None` when that
-    /// spelling is no Rust identifier, so a lookup by lib identifier finds
-    /// nothing.
+    /// [`crate::naming::CrateLibIdent::of`] over the identifier the crate's
+    /// own inspection resolved for its package name. `None` when that refuses
+    /// the spelling, so a lookup by lib identifier finds nothing.
     #[must_use]
     pub fn lib_ident(&self) -> Option<crate::naming::RustIdent> {
         let name = &self.package_name;
-        self.dep_idents
-            .get(name.as_str())
-            .cloned()
-            .or_else(|| crate::naming::RustIdent::parse(&name.as_str().replace('-', "_")).ok())
+        crate::naming::CrateLibIdent::of(name, self.dep_idents.get(name.as_str()))
+            .ok()
+            .map(crate::naming::CrateLibIdent::into_ident)
     }
 }
 
@@ -3759,6 +3757,21 @@ mod tests {
         assert_eq!(fold("foo_").as_deref(), Ok("foo__"));
         assert_eq!(fold("foo-").as_deref(), Ok("foo__"));
         assert_eq!(fold("match_").as_deref(), Ok("match__"));
+    }
+
+    /// Two packages sharing an Ipê module name also share a module slug, so
+    /// the slug collision refusal covers module and kernel name collisions.
+    #[test]
+    fn packages_sharing_a_module_name_share_a_slug() {
+        let package = |raw| PackageName::parse(raw).expect("a fixture package name");
+        for (first, second) in [("a-b", "a_b"), ("Match", "match"), ("foo-", "foo_")] {
+            assert_eq!(
+                crate::naming::rust_module_name(&package(first)),
+                crate::naming::rust_module_name(&package(second)),
+                "{first} / {second}"
+            );
+            assert_eq!(fold(first), fold(second), "{first} / {second}");
+        }
     }
 
     #[test]
