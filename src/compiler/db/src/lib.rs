@@ -74,7 +74,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 /// Re-exported so drivers and tests can name the trust tag and interface
 /// type without a direct `ipe_canon` dependency.
 pub use ipe_canon::{ModuleExports, ModuleOrigin};
-use ipe_diagnostics::Diagnostic;
+use ipe_diagnostics::{Diagnostic, NameError, PackageSide};
 use ipe_intern::{Interner, Symbol};
 use ipe_syntax::Module;
 use salsa::Setter as _;
@@ -180,7 +180,23 @@ impl IpeDatabase {
             interner: SharedInterner::new(),
         };
         SolveLimitsInput::new(&db, SolveLimits::from_env());
+        PackageScopesInput::new(&db, PackageScopes::none());
         db
+    }
+
+    /// Replace the dependency modules every import is judged against.
+    ///
+    /// Setting an equal value leaves every memo valid.
+    pub fn set_package_scopes(&mut self, scopes: PackageScopes) {
+        match PackageScopesInput::try_get(self) {
+            Some(input) if input.scopes(self) == &scopes => {}
+            Some(input) => {
+                let _previous = input.set_scopes(self).to(scopes);
+            }
+            None => {
+                PackageScopesInput::new(self, scopes);
+            }
+        }
     }
 
     /// Replace the solve limits every inference query reads.
@@ -271,6 +287,212 @@ fn solve_limits(db: &dyn Db) -> Result<SolveLimits, Diagnostic> {
                 .map_err(ipe_types::SolverStepsError::into_diagnostic)
         },
     )
+}
+
+/// The declared dependency a module belongs to, by its manifest name.
+///
+/// Two modules belong to one dependency exactly when their names are equal:
+/// a declared name is unique among a manifest's dependencies.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct DepPackage(Arc<str>);
+
+impl DepPackage {
+    /// The dependency declared under `name`.
+    #[must_use]
+    pub fn new(name: &str) -> Self {
+        Self(Arc::from(name))
+    }
+
+    /// The declared name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Whether a dependency lists a module in its `exposedModules`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Exposure {
+    /// Listed: the project may import it.
+    Exposed,
+    /// Not listed: only the dependency's own modules may import it.
+    Internal,
+}
+
+/// A dependency module's package and exposure.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DepScope {
+    /// The dependency the module belongs to.
+    pub package: DepPackage,
+    /// Whether the dependency exposes the module.
+    pub exposure: Exposure,
+}
+
+/// The package a module belongs to, the subject of the import rule.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum PackageScope {
+    /// The project's own `src/` and `tests/` modules.
+    Project,
+    /// A compiled-source stdlib module the driver injected.
+    Stdlib,
+    /// A driver-generated `Rust.*` FFI interface module.
+    Foreign,
+    /// A module of a declared dependency.
+    Dependency(DepScope),
+}
+
+/// Every dependency module of a build, by module path.
+///
+/// A module this map does not name is the project's, the stdlib's or a
+/// generated FFI interface's, by its [`ModuleOrigin`].
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct PackageScopes(BTreeMap<Vec<String>, DepScope>);
+
+impl PackageScopes {
+    /// A build with no dependency module.
+    #[must_use]
+    pub const fn none() -> Self {
+        Self(BTreeMap::new())
+    }
+
+    /// The dependency modules `modules` names.
+    #[must_use]
+    pub const fn new(modules: BTreeMap<Vec<String>, DepScope>) -> Self {
+        Self(modules)
+    }
+
+    /// The dependency scope of the module at `path`, if it is a dependency's.
+    #[must_use]
+    pub fn get(&self, path: &[String]) -> Option<&DepScope> {
+        self.0.get(path)
+    }
+
+    /// Whether the build holds no dependency module.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// The dependency modules as a salsa input, so every import verdict depends
+/// on them.
+#[salsa::input(singleton)]
+struct PackageScopesInput {
+    #[returns(ref)]
+    scopes: PackageScopes,
+}
+
+/// The package `file` belongs to.
+///
+/// # Errors
+/// [`Diagnostic::CompilerBug`] when the database holds no dependency scopes,
+/// or names a stdlib or FFI interface module as a dependency's.
+pub fn package_scope(db: &dyn Db, file: SourceFile) -> Result<PackageScope, Diagnostic> {
+    let scopes = PackageScopesInput::try_get(db).ok_or_else(|| Diagnostic::CompilerBug {
+        where_: "ipe_db.package_scope",
+        detail: "the database holds no dependency scopes".to_owned(),
+    })?;
+    let dep = scopes.scopes(db).get(file.module_path(db));
+    match (*file.origin(db), dep) {
+        (ModuleOrigin::User, None) => Ok(PackageScope::Project),
+        (ModuleOrigin::User, Some(dep)) => Ok(PackageScope::Dependency(dep.clone())),
+        (ModuleOrigin::EmbeddedStdlib, None) => Ok(PackageScope::Stdlib),
+        (ModuleOrigin::FfiInterface, None) => Ok(PackageScope::Foreign),
+        (ModuleOrigin::EmbeddedStdlib | ModuleOrigin::FfiInterface, Some(_)) => {
+            Err(Diagnostic::CompilerBug {
+                where_: "ipe_db.package_scope",
+                detail: "a stdlib or FFI interface module is named as a dependency's".to_owned(),
+            })
+        }
+    }
+}
+
+/// The side of an import a diagnostic names for `scope`.
+fn package_side(scope: &PackageScope) -> PackageSide {
+    match scope {
+        PackageScope::Project => PackageSide::Project,
+        PackageScope::Stdlib => PackageSide::Stdlib,
+        PackageScope::Foreign => PackageSide::Foreign,
+        PackageScope::Dependency(dep) => PackageSide::Dependency(dep.package.name().into()),
+    }
+}
+
+/// Whether a module of `importer` may import the module `module` of `target`,
+/// or the refusal naming why not.
+///
+/// Among the project, the stdlib and generated FFI interfaces every import
+/// stands (a generated interface imports the project homes its bindings
+/// name). A dependency imports only its own modules and the stdlib; the
+/// project imports only a dependency's exposed modules; nothing else imports a
+/// dependency.
+#[must_use]
+pub fn import_refusal(
+    importer: &PackageScope,
+    target: &PackageScope,
+    module: &str,
+) -> Option<NameError> {
+    let outside = || NameError::ImportOutsidePackage {
+        module: module.into(),
+        importer: package_side(importer),
+        target: package_side(target),
+    };
+    match (importer, target) {
+        (
+            PackageScope::Project | PackageScope::Stdlib | PackageScope::Foreign,
+            PackageScope::Project | PackageScope::Stdlib | PackageScope::Foreign,
+        )
+        | (PackageScope::Dependency(_), PackageScope::Stdlib)
+        | (
+            PackageScope::Project,
+            PackageScope::Dependency(DepScope {
+                exposure: Exposure::Exposed,
+                ..
+            }),
+        ) => None,
+        (
+            PackageScope::Project,
+            PackageScope::Dependency(DepScope {
+                package,
+                exposure: Exposure::Internal,
+            }),
+        ) => Some(NameError::DependencyModuleInternal {
+            module: module.into(),
+            package: package.name().into(),
+        }),
+        (PackageScope::Dependency(from), PackageScope::Dependency(to)) => {
+            (from.package != to.package).then(outside)
+        }
+        (PackageScope::Stdlib | PackageScope::Foreign, PackageScope::Dependency(_))
+        | (PackageScope::Dependency(_), PackageScope::Project | PackageScope::Foreign) => {
+            Some(outside())
+        }
+    }
+}
+
+/// The native FFI kernel modules' path prefix, outside every dependency.
+const NATIVE_FFI_PREFIX: [&str; 2] = ["Ipe", "Ffi"];
+
+/// The refusal of an import of `path` that resolves to no module of the
+/// build, made by a module of `importer`: a dependency reaching a native FFI
+/// kernel module (`Ipe.Ffi.*`) is refused; every other unresolved import is
+/// left to canonicalisation (a kernel module, or IPE-N0020).
+fn unresolved_import_refusal(importer: &PackageScope, path: &[String]) -> Option<NameError> {
+    let native = path.len() >= NATIVE_FFI_PREFIX.len()
+        && path
+            .iter()
+            .zip(NATIVE_FFI_PREFIX)
+            .all(|(segment, prefix)| segment == prefix);
+    match importer {
+        PackageScope::Dependency(_) if native => Some(NameError::ImportOutsidePackage {
+            module: path.join(".").into(),
+            importer: package_side(importer),
+            target: PackageSide::NativeFfi,
+        }),
+        PackageScope::Dependency(_)
+        | PackageScope::Project
+        | PackageScope::Stdlib
+        | PackageScope::Foreign => None,
+    }
 }
 
 /// One in-scope `.ipe` module: its module path (identity/diagnostic key) and
@@ -389,6 +611,7 @@ pub type ImportResolutions = Result<Arc<Vec<(Vec<String>, ImportResolution)>>, D
 pub fn resolve_imports(db: &dyn Db, root: SourceRoot, file: SourceFile) -> ImportResolutions {
     let module = parse(db, file).clone()?;
     let files = root.files(db);
+    let importer = package_scope(db, file)?;
     let interner = db.interner().lock();
     let mut resolutions = Vec::with_capacity(module.imports.len());
     for import in &module.imports {
@@ -405,6 +628,16 @@ pub fn resolve_imports(db: &dyn Db, root: SourceRoot, file: SourceFile) -> Impor
                 })
             })
             .collect::<Result<Vec<String>, Diagnostic>>()?;
+        let refusal = match files.get(&path) {
+            Some(dep) => import_refusal(&importer, &package_scope(db, *dep)?, &path.join(".")),
+            None => unresolved_import_refusal(&importer, &path),
+        };
+        if let Some(msg) = refusal {
+            return Err(Diagnostic::Name {
+                span: import.name.span,
+                msg,
+            });
+        }
         let resolution = files
             .get(&path)
             .map_or(ImportResolution::Unresolved, |dep| {
@@ -489,6 +722,7 @@ fn canon_dep_files(
     file: SourceFile,
 ) -> Result<Vec<(Vec<String>, SourceFile)>, Diagnostic> {
     let resolutions = resolve_imports(db, root, file).clone()?;
+    let importer = package_scope(db, file)?;
     let mut dep_files: Vec<(Vec<String>, SourceFile)> = Vec::new();
     // Track whether this module imports `Ipe.Ffi.Rust` — the taxonomy-native
     // native-binding qualifier. When it does, the resolver's
@@ -507,7 +741,15 @@ fn canon_dep_files(
             imports_ipe_ffi_rust = true;
         }
     }
-    if imports_ipe_ffi_rust {
+    // A dependency never reaches the forwarder: its `Ipe.Ffi.Rust` import is
+    // refused in `resolve_imports`, and the injection is withheld here too.
+    let injects_forwarder = match importer {
+        PackageScope::Dependency(_) => false,
+        PackageScope::Project | PackageScope::Stdlib | PackageScope::Foreign => {
+            imports_ipe_ffi_rust
+        }
+    };
+    if injects_forwarder {
         let files = root.files(db);
         let rust_ffi_path = vec!["Rust".to_owned(), "Ffi".to_owned()];
         if let Some(rust_ffi_file) = files.get(&rust_ffi_path) {
@@ -518,6 +760,19 @@ fn canon_dep_files(
             if !already_present {
                 dep_files.push((rust_ffi_path, *rust_ffi_file));
             }
+        }
+    }
+    // Every interface canonicalisation reads is judged again: an import the
+    // rule refuses reaching here is a resolver defect, never a build.
+    for (path, dep) in &dep_files {
+        if import_refusal(&importer, &package_scope(db, *dep)?, &path.join(".")).is_some() {
+            return Err(Diagnostic::CompilerBug {
+                where_: "ipe_db.canon_dep_files",
+                detail: format!(
+                    "the interface of `{}` crosses a package boundary past the resolver",
+                    path.join(".")
+                ),
+            });
         }
     }
     Ok(dep_files)
@@ -557,15 +812,25 @@ fn canonicalise_against<T>(
     // qualifier). Strings only: interning module paths here (before their own
     // canonicalize runs) would perturb the build-wide symbol numbering the
     // byte-identity SEAL pins.
+    let importer = package_scope(db, file)?;
+    let judges_scope =
+        PackageScopesInput::try_get(db).is_some_and(|input| !input.scopes(db).is_empty());
+    let mut importable: Vec<Box<str>> = Vec::with_capacity(root.files(db).len());
+    for (path, candidate) in root.files(db) {
+        let dotted = path.join(".");
+        // With no dependency module every import stands, so no scope is read.
+        let refused = judges_scope
+            && import_refusal(&importer, &package_scope(db, *candidate)?, &dotted).is_some();
+        if !refused {
+            importable.push(dotted.into_boxed_str());
+        }
+    }
     let catalog = ipe_canon::ModuleCatalog::new(
-        root.files(db)
-            .keys()
-            .map(|path| path.join(".").into_boxed_str())
-            .chain(
-                ipe_stdlib::COMPILED_STD_MODULES
-                    .iter()
-                    .map(|module| Box::<str>::from(module.dotted)),
-            ),
+        importable.into_iter().chain(
+            ipe_stdlib::COMPILED_STD_MODULES
+                .iter()
+                .map(|module| Box::<str>::from(module.dotted)),
+        ),
     );
     let origin = file.origin(db);
 

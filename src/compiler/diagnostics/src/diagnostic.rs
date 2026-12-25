@@ -1093,6 +1093,34 @@ pub enum NameError {
         alias: Box<str>,
         fault: AliasRowFault,
     },
+    /// The project imports a module its dependency `package` holds but does
+    /// not list in its `exposedModules`. [IPE-N0060]
+    DependencyModuleInternal { module: Box<str>, package: Box<str> },
+    /// An import crosses a package boundary the importer may not cross: a
+    /// dependency reaching the project, another dependency, a generated FFI
+    /// interface or a native FFI module, or a stdlib or FFI interface module
+    /// reaching a dependency. [IPE-N0061]
+    ImportOutsidePackage {
+        module: Box<str>,
+        importer: PackageSide,
+        target: PackageSide,
+    },
+}
+
+/// Which package side of an import an [`NameError::ImportOutsidePackage`]
+/// names.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum PackageSide {
+    /// The project's own `src/` and `tests/` modules.
+    Project,
+    /// The compiler's injected stdlib.
+    Stdlib,
+    /// A driver-generated `Rust.*` FFI interface module.
+    Foreign,
+    /// A native FFI kernel module (`Ipe.Ffi.*`).
+    NativeFfi,
+    /// The declared dependency of this name.
+    Dependency(Box<str>),
 }
 
 /// Why a [`NameError::AliasRowArgument`] refuses a row-parameter argument.
@@ -3697,6 +3725,8 @@ const fn name_code(msg: &NameError) -> Code {
         NameError::GenericAppEntry { .. } | NameError::UnpinnedAppEntry { .. } => IPE_N0051,
         NameError::InputFieldIsSubscription { .. } => IPE_N0052,
         NameError::AliasRowArgument { .. } => IPE_N0053,
+        NameError::DependencyModuleInternal { .. } => IPE_N0060,
+        NameError::ImportOutsidePackage { .. } => IPE_N0061,
     })
 }
 
@@ -3984,6 +4014,8 @@ fn name_help(msg: &NameError) -> Vec<HelpLine> {
         | NameError::UnpinnedAppEntry { .. }
         | NameError::InputFieldIsSubscription { .. }
         | NameError::AliasRowArgument { .. }
+        | NameError::DependencyModuleInternal { .. }
+        | NameError::ImportOutsidePackage { .. }
         | NameError::WebInitPolyArg => Vec::new(), // no span-based help
     }
 }

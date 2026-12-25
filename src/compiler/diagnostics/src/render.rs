@@ -1041,8 +1041,41 @@ fn name_prose(msg: &NameError) -> String {
                  another one."
             ),
         },
+        NameError::DependencyModuleInternal { module, package } => format!(
+            "`{module}` belongs to the dependency `{package}`, which does not list it in its \
+             `exposedModules`, so only `{package}`'s own modules can import it."
+        ),
+        NameError::ImportOutsidePackage {
+            module,
+            importer,
+            target,
+        } => format!(
+            "{} cannot import `{module}`, which belongs to {}: a dependency imports only its \
+             own modules and the stdlib, and only the project imports a dependency.",
+            capitalised(&package_side_phrase(importer)),
+            package_side_phrase(target)
+        ),
         NameError::Unknown => "Something is off with a name in this code.".to_string(),
     }
+}
+
+/// The package an import side names, as a noun phrase.
+fn package_side_phrase(side: &crate::diagnostic::PackageSide) -> String {
+    match side {
+        crate::diagnostic::PackageSide::Project => "the project".to_owned(),
+        crate::diagnostic::PackageSide::Stdlib => "the stdlib".to_owned(),
+        crate::diagnostic::PackageSide::Foreign => "a generated FFI interface".to_owned(),
+        crate::diagnostic::PackageSide::NativeFfi => "the native FFI".to_owned(),
+        crate::diagnostic::PackageSide::Dependency(name) => format!("the dependency `{name}`"),
+    }
+}
+
+/// `phrase` with its first character in upper case.
+fn capitalised(phrase: &str) -> String {
+    let mut chars = phrase.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
 }
 
 /// `n argument` or `n arguments`.
@@ -2444,6 +2477,13 @@ fn name_label(msg: &NameError) -> Option<String> {
                 format!("remove `{field}` from the argument; `{alias}` already supplies it")
             }
         }),
+        NameError::DependencyModuleInternal { package, .. } => Some(format!(
+            "import a module `{package}` lists in its `exposedModules`"
+        )),
+        NameError::ImportOutsidePackage { target, .. } => Some(format!(
+            "remove this import; {} is outside this module's package",
+            package_side_phrase(target)
+        )),
         NameError::RustNameFold { .. } | NameError::Unknown => None,
     }
 }
