@@ -85,7 +85,7 @@ use ipe_intern::Interner;
 use ipe_ir::{
     CallPin, Callee, Expr, Func, FuncId, IrType, KernelFn, ModPath, Module, OnFormKind, Program,
     RUNTIME_ALIASED_ENUMS, RuntimeBridgedEnum, RuntimeFeatureId, SHOWN_LEAVES, ShowPolicy,
-    ShowShape, Target, UiCtor, UiPlain, ir_type_feature_requirement,
+    ShowShape, Target, UiCtor, UiPlain, ir_type_feature_requirement, ir_type_is_serde,
 };
 
 use cfg::{CfgEnv, ModuleGates, Truth};
@@ -2199,6 +2199,126 @@ fn every_type_feature_row_matches_its_module_gate() {
             "a `{leaf}` row of {row:?} must disagree with its module gate"
         );
     }
+}
+
+/// Every `serde "Leaf": Type;` row of the runtime's `show_rows.rs`.
+fn parse_serde_rows(text: &str) -> Vec<(&str, &str)> {
+    text.lines()
+        .filter_map(|line| {
+            let rest = line.trim().strip_prefix("serde")?.trim_start();
+            let (leaf, rest) = rest.strip_prefix('"')?.split_once('"')?;
+            let ty = rest.trim().strip_prefix(':')?.trim().strip_suffix(';')?;
+            Some((leaf, ty.trim()))
+        })
+        .collect()
+}
+
+/// Each leaf the backend admits into a serde Model, by its show-leaf name.
+fn serde_admitted_leaves() -> BTreeSet<&'static str> {
+    gate_samples()
+        .iter()
+        .filter(|ty| ir_type_is_serde(ty, &|_, _| false))
+        .filter_map(|ty| match ty.show_shape() {
+            ShowShape::Leaf(leaf) => Some(leaf.name()),
+            ShowShape::Carrier(_)
+            | ShowShape::Param
+            | ShowShape::Named { .. }
+            | ShowShape::TooWide => None,
+        })
+        .collect()
+}
+
+/// Every disagreement between the admitted serde leaves, the runtime's serde
+/// rows, and its show pins: an admitted leaf without a row, a row for a leaf
+/// the backend refuses, or a row whose type is no pin of its leaf.
+fn serde_row_mismatches(
+    admitted: &BTreeSet<&str>,
+    rows: &[(&str, &str)],
+    pins: &[(&str, &str)],
+) -> Vec<String> {
+    let rowed: BTreeSet<&str> = rows.iter().map(|(leaf, _)| *leaf).collect();
+    let mut found: Vec<String> = admitted
+        .difference(&rowed)
+        .map(|leaf| format!("{leaf} is serde-admitted but has no serde row"))
+        .chain(
+            rowed
+                .difference(admitted)
+                .map(|leaf| format!("{leaf} has a serde row but is not serde-admitted")),
+        )
+        .collect();
+    for (leaf, ty) in rows {
+        if !pins.iter().any(|(pin, pinned)| pin == leaf && pinned == ty) {
+            found.push(format!("serde row {leaf}: {ty} is no show pin of {leaf}"));
+        }
+    }
+    found
+}
+
+/// Every leaf `ir_type_is_serde` admits has a runtime serde row, and every row
+/// an admitted leaf.
+///
+/// Each row in the runtime's `show_rows.rs` is a compile-time `Serialize +
+/// DeserializeOwned` check on the type that renders the leaf (its type must be
+/// one of the leaf's show pins, which `emit_types.rs` holds equal to the
+/// backend's render). A leaf admitted into a Model without a serialising
+/// runtime type would pass `ipe` and fail `cargo build` on the Model's derive.
+/// Admitting `Path`, dropping `Decimal`'s row, or retyping `Order`'s row must
+/// each disagree.
+#[test]
+#[allow(clippy::expect_used)] // test scaffolding: the runtime crate's sources always read
+fn every_serde_admitted_leaf_has_a_serialising_row() {
+    let crate_root = e2e_support::require_runtime_crate();
+    let pins_src = std::fs::read_to_string(crate_root.join("tests").join("show_rows.rs"))
+        .expect("read runtime tests/show_rows.rs");
+    let pins = parse_show_pins(&pins_src);
+    let rows = parse_serde_rows(&pins_src);
+    let admitted = serde_admitted_leaves();
+    assert!(
+        admitted.contains("Error") && rows.iter().any(|(leaf, _)| *leaf == "Error"),
+        "the serde admission and row sets must both be read: {admitted:?} / {rows:?}"
+    );
+
+    let found = serde_row_mismatches(&admitted, &rows, &pins);
+    assert!(
+        found.is_empty(),
+        "serde admission disagrees with the runtime serde rows: {found:#?}"
+    );
+
+    let mut with_path = admitted.clone();
+    with_path.insert("Path");
+    assert!(
+        serde_row_mismatches(&with_path, &rows, &pins)
+            .iter()
+            .any(|m| m.starts_with("Path ")),
+        "admitting `Path` without a serde row must disagree"
+    );
+    let without_decimal: Vec<(&str, &str)> = rows
+        .iter()
+        .copied()
+        .filter(|(leaf, _)| *leaf != "Decimal")
+        .collect();
+    assert!(
+        serde_row_mismatches(&admitted, &without_decimal, &pins)
+            .iter()
+            .any(|m| m.starts_with("Decimal ")),
+        "an admitted `Decimal` without a serde row must disagree"
+    );
+    let retyped: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|&(leaf, ty)| {
+            if leaf == "Order" {
+                (leaf, "ipe_runtime_rust::basics::Never")
+            } else {
+                (leaf, ty)
+            }
+        })
+        .collect();
+    assert!(
+        serde_row_mismatches(&admitted, &retyped, &pins)
+            .iter()
+            .any(|m| m.starts_with("serde row Order")),
+        "a serde row whose type is no show pin of its leaf must disagree"
+    );
 }
 
 /// `rows` with `leaf`'s feature row replaced by `row`.
