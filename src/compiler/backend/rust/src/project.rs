@@ -94,6 +94,20 @@ const RUNTIME_CONFIG_RS: &str = include_str!("../templates/ipe_runtime/config.rs
 /// the two cannot drift.
 const RUNTIME_CLIPPY_TOML: &str = include_str!("../../../../../src/runtime/rust/clippy.toml");
 
+/// The runtime crate's build script, vendored at the emitted project root.
+///
+/// It is the one declarer of the custom cfgs the runtime sources test
+/// (`ipe_asan`) and the one place that sets them, so a vendored build sets each
+/// exactly when the runtime crate would. Embedded from the runtime file itself.
+const RUNTIME_BUILD_RS: &str = include_str!("../../../../../src/runtime/rust/build.rs");
+
+/// The runtime crate root's inner attributes that consume a build-script cfg.
+///
+/// A vendored emit replaces the runtime `mod.rs`, so these move to the app
+/// crate root (`src/main.rs`). A test holds this list equal to the runtime
+/// `mod.rs` lines naming a cfg the runtime build script declares.
+const RUNTIME_CRATE_ROOT_ATTRS: &[&str] = &["#![cfg_attr(ipe_asan, feature(sanitize))]"];
+
 /// The repository toolchain pin, the SSOT of every emitted `rust-version`.
 const RUST_TOOLCHAIN_TOML: &str = include_str!("../../../../../rust-toolchain.toml");
 
@@ -221,13 +235,36 @@ const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
     true
 }
 
-/// Insert [`RUNTIME_CLIPPY_TOML`] at the project root of a vendored-runtime emit.
+/// Carry the runtime crate's root facts into a vendored-runtime emit.
+///
+/// Writes [`RUNTIME_CLIPPY_TOML`] and [`RUNTIME_BUILD_RS`] at the project root
+/// and places [`RUNTIME_CRATE_ROOT_ATTRS`] at the top of `src/main.rs`, after
+/// its leading line comments: an inner attribute may precede every other inner
+/// attribute and item, so the placement is legal whatever follows.
 ///
 /// # Errors
 ///
-/// Propagates a [`Diagnostic`] from building the fixed relative path.
-fn insert_vendored_runtime_clippy_config(files: &mut BTreeMap<RelPath, String>) -> DResult<()> {
+/// Propagates a [`Diagnostic`] from building a fixed relative path, and
+/// returns [`Diagnostic::CompilerBug`] when `files` holds no `src/main.rs`.
+fn insert_vendored_runtime_root_files(files: &mut BTreeMap<RelPath, String>) -> DResult<()> {
     files.insert(RelPath::new("clippy.toml")?, RUNTIME_CLIPPY_TOML.to_owned());
+    files.insert(RelPath::new("build.rs")?, RUNTIME_BUILD_RS.to_owned());
+    let main_rs = files
+        .get_mut(&RelPath::new("src/main.rs")?)
+        .ok_or_else(|| Diagnostic::CompilerBug {
+            where_: "ipe_backend_rust::project::insert_vendored_runtime_root_files",
+            detail: "a vendored emit carries no `src/main.rs` crate root".to_owned(),
+        })?;
+    let header_len: usize = main_rs
+        .split_inclusive('\n')
+        .take_while(|line| line.starts_with("//") && !line.starts_with("//!"))
+        .map(str::len)
+        .sum();
+    let attrs: String = RUNTIME_CRATE_ROOT_ATTRS
+        .iter()
+        .flat_map(|attr| [*attr, "\n"])
+        .collect();
+    main_rs.insert_str(header_len, &attrs);
     Ok(())
 }
 
@@ -326,13 +363,10 @@ lto = true
 panic = "abort"
 strip = true
 
-# The custom cfg names the vendored sources test, mirroring the
-# `cargo::rustc-check-cfg` lines of the runtime crate's `build.rs`. This crate
-# has no build script, so each stays unset (off) and is only declared here.
-# `wasm_vendored_cargo_toml` adds the runtime feature names this crate leaves
-# off, known to rustc but not selectable.
+# The runtime features this crate leaves off: known to rustc, so a source gate
+# naming one is no unexpected cfg, but not selectable with `--features`.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ipe_asan)"] }
+unexpected_cfgs = { level = "warn", check-cfg = [] }
 
 # Detach this generated crate from any ancestor cargo workspace so it builds
 # hermetically even when emitted inside another workspace tree.
@@ -3265,6 +3299,17 @@ pub fn assemble_project_files(
     Ok(project)
 }
 
+/// The Rust sources of a bodiless emit: an empty `src/main.rs` crate root, the
+/// one file a vendored assembly carries the runtime crate-root attributes into.
+#[cfg(test)]
+#[allow(clippy::expect_used)] // a fixed relative path is valid
+pub fn bare_crate_root() -> Vec<(RelPath, String)> {
+    vec![(
+        RelPath::new("src/main.rs").expect("a fixed relative path is valid"),
+        String::new(),
+    )]
+}
+
 /// Refuse a `--debugger` emit under the vendored model.
 ///
 /// The vendored module tree declares no `debugger` module and its manifest never
@@ -3389,7 +3434,7 @@ fn assemble_project_text(
             WASM_RUNTIME_MOD_RS.to_owned()
         };
         files.insert(RelPath::new("src/ipe_runtime/mod.rs")?, wasm_mod_rs);
-        insert_vendored_runtime_clippy_config(&mut files)?;
+        insert_vendored_runtime_root_files(&mut files)?;
         files.insert(
             RelPath::new("src/ipe_runtime/config.rs")?,
             RUNTIME_CONFIG_RS.to_owned(),
@@ -3735,7 +3780,7 @@ fn assemble_project_text(
         files.insert(path, text);
     }
     files.insert(RelPath::new("src/ipe_runtime/mod.rs")?, runtime_mod_rs);
-    insert_vendored_runtime_clippy_config(&mut files)?;
+    insert_vendored_runtime_root_files(&mut files)?;
     files.insert(
         RelPath::new("src/ipe_runtime/config.rs")?,
         runtime_config_rs,
@@ -4508,10 +4553,10 @@ fn runtime_projection_cargo_toml(
 /// table carries before rendering.
 const WASM_FEATURES_ANCHOR: &str = "default = []";
 
-/// The `[lints.rust]` anchor line of [`WASM_CARGO_TOML`]: its custom-cfg
-/// declarations, before the feature names the crate leaves off join them.
-const WASM_CHECK_CFG_ANCHOR: &str =
-    r#"unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ipe_asan)"] }"#;
+/// The `[lints.rust]` anchor line of [`WASM_CARGO_TOML`], before the feature
+/// names the crate leaves off fill its list. Custom cfgs are declared by the
+/// vendored build script alone.
+const WASM_CHECK_CFG_ANCHOR: &str = r#"unexpected_cfgs = { level = "warn", check-cfg = [] }"#;
 
 /// A feature name in cargo's grammar, `[A-Za-z0-9_][A-Za-z0-9_+-]*`.
 ///
@@ -4611,7 +4656,7 @@ fn wasm_vendored_cargo_toml(
             .map(|name| json_string(name.0))
             .collect::<Vec<_>>()
             .join(", ");
-        format!("{head}, 'cfg(feature, values({values}))'] }}")
+        format!("{head}'cfg(feature, values({values}))'] }}")
     };
     let mut rendered = String::with_capacity(template.len() + check_cfg_line.len() * 2);
     let mut table = "";

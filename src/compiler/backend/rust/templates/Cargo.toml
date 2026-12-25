@@ -160,12 +160,6 @@ overflow-checks = false
 [profile.release]
 strip = true
 
-# The custom cfg names the vendored sources test, mirroring the
-# `cargo::rustc-check-cfg` lines of the runtime crate's `build.rs`. This crate
-# has no build script, so each stays unset (off) and is only declared here.
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ipe_asan)"] }
-
 # Detach this generated crate from any ancestor cargo workspace so it builds
 # hermetically even when emitted inside another workspace tree.
 [workspace]

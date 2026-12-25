@@ -20,12 +20,13 @@
 
 use super::{
     CARGO_DEP_TOML, CARGO_TOML, CARGO_WASM_DEP_TOML, GOLDEN as MAIN_RS, RUNTIME_CONFIG_RS,
-    RUNTIME_MOD_RS, WASM_CARGO_TOML, WASM_RUNTIME_MOD_RS, async_runtime_cargo_toml,
-    compression_cargo_toml, config_cargo_toml, crypto_cargo_toml, crypto_core_heavy_cargo_toml,
-    csv_cargo_toml, db_cargo_toml, dev_posture_cargo_toml, email_cargo_toml,
-    http_client_cargo_toml, jwt_cargo_toml, locale_cargo_toml, promote_declared_feature,
-    secret_cargo_toml, server_cargo_toml, tui_cargo_toml, url_cargo_toml, vendored_tokio_for,
-    wasm_vendored_cargo_toml, web_cargo_toml, websocket_cargo_toml, webview_cargo_toml,
+    RUNTIME_CRATE_ROOT_ATTRS, RUNTIME_MOD_RS, WASM_CARGO_TOML, WASM_RUNTIME_MOD_RS,
+    async_runtime_cargo_toml, compression_cargo_toml, config_cargo_toml, crypto_cargo_toml,
+    crypto_core_heavy_cargo_toml, csv_cargo_toml, db_cargo_toml, dev_posture_cargo_toml,
+    email_cargo_toml, http_client_cargo_toml, jwt_cargo_toml, locale_cargo_toml,
+    promote_declared_feature, secret_cargo_toml, server_cargo_toml, tui_cargo_toml, url_cargo_toml,
+    vendored_tokio_for, wasm_vendored_cargo_toml, web_cargo_toml, websocket_cargo_toml,
+    webview_cargo_toml,
 };
 use crate::crate_specs::tokio_base_features;
 use crate::runtime_features::{RuntimeFeature, RuntimeFeatureSet};
@@ -794,8 +795,8 @@ fn base_manifest_declares_gates_inert() {
     }
     assert_eq!(default_features(CARGO_TOML), ["json"]);
     assert!(
-        check_cfg_names(CARGO_TOML).contains("ipe_asan"),
-        "templates/Cargo.toml must declare the `ipe_asan` check-cfg"
+        check_cfg_names(CARGO_TOML).is_empty(),
+        "templates/Cargo.toml declares no custom cfg: the vendored build script does"
     );
     let jwt = jwt_cargo_toml(CARGO_TOML).expect("jwt manifest must build");
     assert!(
@@ -961,8 +962,9 @@ fn undeclared_custom_cfgs(
         .collect()
 }
 
-/// Every custom cfg name a vendored source tests is in the vendored manifests'
-/// `check-cfg` list, and that list is the runtime build script's.
+/// Every custom cfg name a vendored source tests is declared by the runtime
+/// build script a vendored emit carries, and no vendored manifest declares a
+/// custom cfg beside it.
 #[test]
 fn vendored_custom_cfgs_are_declared() {
     let from_build = runtime_build_check_cfg_names();
@@ -980,13 +982,14 @@ fn vendored_custom_cfgs_are_declared() {
     .into_iter()
     .chain(rendered_wasm)
     {
-        assert_eq!(
-            check_cfg_names(&manifest),
-            from_build,
-            "{name}: the check-cfg list must equal the runtime build script's"
+        assert!(
+            check_cfg_names(&manifest).is_empty(),
+            "{name}: the vendored build script is the one custom-cfg declarer, \
+             yet the manifest declares {:?}",
+            check_cfg_names(&manifest)
         );
     }
-    let declared = check_cfg_names(CARGO_TOML);
+    let declared = from_build;
     let root = runtime_src();
     let mut drift = Vec::new();
     let mut custom = 0usize;
@@ -1022,10 +1025,43 @@ fn vendored_custom_cfgs_are_declared() {
     );
     assert!(
         drift.is_empty(),
-        "vendored sources test cfg names the vendored manifests never declare; add \
-         each to the runtime build script's check-cfg and to the vendored \
-         manifests' `[lints.rust]` check-cfg list:\n{}",
+        "vendored sources test cfg names the vendored build script never declares; \
+         add each to the runtime build script's check-cfg:\n{}",
         drift.join("\n")
+    );
+}
+
+/// The crate-root attributes a vendored emit places in `src/main.rs` are
+/// exactly the runtime `mod.rs` inner `cfg_attr` lines whose predicate names a
+/// cfg the runtime build script declares.
+#[test]
+fn vendored_crate_root_attrs_are_the_runtime_root_cfg_attrs() {
+    let from_build = runtime_build_check_cfg_names();
+    let path = runtime_src().join("mod.rs");
+    let mod_rs = std::fs::read_to_string(&path)
+        .map_err(|error| format!("{}: {error}", path.display()))
+        .expect("the runtime crate root reads");
+    let runtime: BTreeSet<&str> = mod_rs
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            line.strip_prefix("#![cfg_attr(")
+                .and_then(|rest| rest.split_once(','))
+                .is_some_and(|(predicate, _)| {
+                    predicate
+                        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .any(|word| from_build.contains(word))
+                })
+        })
+        .collect();
+    assert!(
+        !runtime.is_empty(),
+        "precondition: the runtime crate root consumes a build-script cfg"
+    );
+    let vendored: BTreeSet<&str> = RUNTIME_CRATE_ROOT_ATTRS.iter().copied().collect();
+    assert_eq!(
+        vendored, runtime,
+        "RUNTIME_CRATE_ROOT_ATTRS must equal the runtime crate root's build-script-cfg attributes"
     );
 }
 
@@ -1623,7 +1659,7 @@ fn wasm_vendored_manifests() -> Vec<(String, crate::BuildIntent, String)> {
             let mut ctx = crate::EmitCtx::build(&interner, &program, settings)
                 .expect("a bare wasm emit context builds");
             ctx.uses_env_public = env_public;
-            let project = super::assemble_project_files(&ctx, Vec::new())
+            let project = super::assemble_project_files(&ctx, super::bare_crate_root())
                 .expect("a bare vendored wasm emit assembles");
             manifests.push((
                 format!("{intent:?}, Env.public {env_public}"),
@@ -1837,8 +1873,7 @@ fn wasm_vendored_on_set_is_the_runtime_wasm_closure() {
 #[test]
 fn wasm_vendored_render_refuses_an_undeclared_projection() {
     const WHERE: &str = "ipe_backend_rust::project::wasm_vendored_cargo_toml";
-    const CHECK_CFG_ANCHOR: &str =
-        r#"unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ipe_asan)"] }"#;
+    const CHECK_CFG_ANCHOR: &str = r#"unexpected_cfgs = { level = "warn", check-cfg = [] }"#;
     let wasm: RuntimeFeatureSet = std::iter::once(RuntimeFeature::WasmClient).collect();
     let refused = |result: &DResult<String>| matches!(result, Err(Diagnostic::CompilerBug { where_, .. }) if *where_ == WHERE);
     let rendered = wasm_vendored_cargo_toml(WASM_CARGO_TOML, CARGO_TOML, &wasm);

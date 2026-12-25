@@ -948,7 +948,7 @@ mod tests {
             .tokio_features()
             .filter(|_| ctx.uses_async_runtime)
             .map(|set| tokio_dependency_line(&set));
-        let toml = crate::project::assemble_project_files(&ctx, Vec::new())
+        let toml = crate::project::assemble_project_files(&ctx, crate::project::bare_crate_root())
             .expect("a vendored native emit assembles")
             .cargo_toml;
         (toml, projected)
@@ -1560,8 +1560,9 @@ mod tests {
         };
         let backend = RustBackend::new(&interner).with_build_intent(intent);
         let ctx = backend.emit_ctx_for_tests(&prog).expect("build EmitCtx");
-        let project = crate::project::assemble_project_files(&ctx, Vec::new())
-            .expect("a vendored native emit assembles");
+        let project =
+            crate::project::assemble_project_files(&ctx, crate::project::bare_crate_root())
+                .expect("a vendored native emit assembles");
         (project, runtime_features(&ctx).as_feature_names())
     }
 
