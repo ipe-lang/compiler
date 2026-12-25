@@ -1824,6 +1824,15 @@ jobs:
           SHARD_PARTITION: ${{ fromJSON(needs.changes.outputs.e2e_plan)[matrix.shard].partition }}
         run: cargo nextest run --binaries-metadata "$RUNNER_TEMP/nextest-x/target/nextest/binaries-metadata.json" --cargo-metadata "$RUNNER_TEMP/nextest-x/target/nextest/cargo-metadata.json" --target-dir-remap "$RUNNER_TEMP/nextest-x/target" --workspace-remap . --profile ci --no-fail-fast --test-threads=2 --no-tests=fail -E "$SHARD_FILTER" --partition "$SHARD_PARTITION"
       # Evidence only: the disk left after the shard and the largest trees.
+      # Every cargo target a test spawned must be gone when the shard ends; a
+      # leftover is the disk leak the floor above cannot see, so it fails the
+      # job. It runs whatever the shard's verdict, the shared target excluded.
+      # `e2e_shard.py --lint` pins its argv, its place and its `if:`.
+      - name: Census the shard's leftover cargo targets
+        if: always()
+        env:
+          IPE_ORACLE_SHARED_TARGET: ${{ github.workspace }}/.cache/oracle-shared-target
+        run: python3 tools/scripts/e2e-disk.py --census "$GITHUB_WORKSPACE/target/tmp" "${TMPDIR:-/tmp}" "$RUNNER_TEMP"
       - name: Report the shard's disk use
         if: always()
         run: |
