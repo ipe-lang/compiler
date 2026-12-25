@@ -143,6 +143,7 @@ choose hi =
 
 
 -- ─── Fuzzers ─────────────────────────────────────────────────────────────────
+
 -- | `intRange lo hi` — an `Int` in `lo..=hi`, shrinking toward the value
 -- nearest zero. A range with `hi < lo` holds no value, so every example it
 -- draws is discarded and the test fails with too many discarded examples.
@@ -304,6 +305,7 @@ pickAt index fuzzers source =
 
 
 -- ─── Combinators ─────────────────────────────────────────────────────────────
+
 -- | `map f fuzzer` — draw from `fuzzer` and transform the value.
 map : (a -> b) -> Fuzzer a -> Fuzzer b
 map f fuzzer =
@@ -431,6 +433,7 @@ verdict property value =
 
 
 -- ─── Runner ──────────────────────────────────────────────────────────────────
+
 -- | The runner behind `Test.fuzz` and `Test.fuzzWith`; call those instead.
 --
 -- `runProperty runs seed name show fuzzer property` checks `property`
