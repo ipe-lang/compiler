@@ -1,22 +1,16 @@
--- | Ipe.Regex — RE2 regex helpers.
+-- | Ipe.Regex — regular expressions with linear-time matching.
 --
--- Patterns use RE2 syntax (no backreferences, linear-time matching).
--- A pattern is compiled ONCE with `compile`, which turns an
--- invalid pattern into a typed `Err` — never a silent no-match.  Every
--- operation then takes the compiled, opaque `Regex`, so an invalid pattern
--- can never reach a match/find/replace/split as a false negative.
+-- Patterns use RE2 syntax (no backreferences). Compile a pattern once with
+-- `compile`, which returns `Err` for an invalid pattern, then pass the opaque
+-- `Regex` to every other function, so an invalid pattern can never look like
+-- "no match".
 --
--- The `Regex` type is a built-in opaque handle (backed by
--- `ipe_runtime::regex_kernel::Regex`); it needs no explicit import.
---
--- Every operation caps the subject at a declared byte ceiling (default 16 MiB,
--- overridable via `IPE_REGEX_MAX_INPUT_BYTES`): a subject past the bound is
--- turned back at the boundary — `match` yields `False`, `find` `Nothing`,
--- `findAll` `[]`, `replace` the subject unchanged, `split` the subject as a
--- single element — so an untrusted subject can never drive unbounded work.
--- The ceiling is fixed when `compile` builds the `Regex`; a value that is not a
--- positive decimal byte count (`0` included) refuses startup, and one set later
--- through `System.setenv` makes `compile` return `Err`.
+-- Every operation caps the subject length (16 MiB by default, set with
+-- `IPE_REGEX_MAX_INPUT_BYTES`). Past the cap, `match` returns `False`, `find`
+-- `Nothing`, `findAll` `[]`, `replace` the subject unchanged, and `split` the
+-- subject as a single element. The cap is read when `compile` runs; a value that
+-- is not a positive number of bytes stops the program at startup, and one set
+-- later with `System.setenv` makes `compile` return `Err`.
 module Ipe.Regex exposing
     ( compile
     , match

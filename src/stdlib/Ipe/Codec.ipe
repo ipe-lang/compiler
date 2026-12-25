@@ -34,16 +34,14 @@
 --
 -- Building composite codecs: `list`/`maybe`/`dict` lift an element codec over a
 -- container by lifting each side (the encoder over the container, the decoder
--- factory through the matching JSON kernel), and each derives its own `Shape`.
+-- factory through the matching JSON decoder), and each derives its own `Shape`.
 --
 -- A record codec is written as one `Codec` value directly: the encoder is an
 -- `Ipe.Json.Encode.object` over the field encoders, the decoder factory is a
 -- `Decode.succeed <constructor> |> Pipeline.required <key> <fieldDecoder> …`
 -- applicative chain over the field decoders, and the `shp` field is the
 -- record's `SRecord` column list — each field named once per side, and its
--- column type read from the field codec's own `Shape`. This form is fully
--- monomorphic: the constructor and the pipeline decoder are concrete at the
--- record's own definition site, so they lower directly.
+-- column type read from the field codec's own `Shape`.
 --
 -- The combinator surface:
 --

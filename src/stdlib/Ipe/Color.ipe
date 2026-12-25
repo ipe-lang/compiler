@@ -12,8 +12,7 @@
 -- (`withAlpha`, `mix`, `blend`, `lighten`, `darken`, `saturate`, `desaturate`,
 -- `rotateHue`, `complementary`, `grayscale`).
 --
--- Every member is a thin binding onto the colour kernels; the colour maths lives
--- in one place in the runtime, never re-implemented at this surface.
+-- All colour maths is done once, so every operation agrees on the same colour.
 module Ipe.Color exposing
     ( Color, ColorError
     , TermProfile, AnsiColor, WcagLevel, TextSize, Deficiency

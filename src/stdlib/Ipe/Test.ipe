@@ -1,13 +1,27 @@
--- | Ipe.Test — lightweight in-process test framework.
+-- | `Ipe.Test` — write tests as ordinary Ipê values.
 --
--- Build a `Test` with `test name thunk`, group tests with `suite`, and
--- decide each one with an assertion (`equal`, `ok`, `expectErr`, `isTrue`, …)
--- that yields a `TestResult`. `run` evaluates a list of tests into
--- `( name, result )` pairs; `summarise` prints the report and yields whether
--- every test passed; `runMain` does both and exits non-zero on a failure, so
--- it can be a test program's `main`.
-
-
+-- A test is a name and a function returning a `TestResult`. Group tests with
+-- `suite`, decide each one with an assertion (`equal`, `notEqual`, `ok`,
+-- `err`, `expectErr`, `isTrue`, `isFalse`), and make `runMain` the program's
+-- `main`: it prints each failure and the pass count, and exits with status 1
+-- when any test fails. A project's tests live in `tests/Main.ipe` and run with
+-- `ipe test`.
+--
+-- ```ipe
+-- import Ipe.Test as Test exposing (Test)
+--
+-- tests : List Test
+-- tests =
+--     [ Test.suite "arithmetic"
+--         [ Test.test "adds" (\_ -> Test.equal 4 (2 + 2))
+--         , Test.test "compares" (\_ -> Test.isTrue (3 > 2))
+--         ]
+--     ]
+--
+-- main : Task Error ()
+-- main =
+--     Test.runMain tests
+-- ```
 module Ipe.Test exposing
     ( Test, TestResult(..)
     , test, suite

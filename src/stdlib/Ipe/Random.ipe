@@ -1,18 +1,11 @@
--- | Ipe.Random — entropy-driven and seeded random helpers.
+-- | Ipe.Random — random values, from the operating system or from a seed.
 --
--- Two tiers:
---
---   1. **Entropy-backed Task** — `int` / `float` / `range` / `choice` /
---      `shuffle` / `weighted` consume entropy from the OS RNG and so
---      return `Task Error _`.  Each is a point-free `Kernel.kernel "Random_*"`
---      alias routed to its native kernel; `range` is pure Ipê over `int`.
---
---   2. **Seeded deterministic** — `seed` / `seededInt` / `seededFloat` /
---      `seededChoice` are reproducible pure functions: they take a
---      `Seed` and return `(value, nextSeed)`.  Use these for tests and
---      content generation that must reproduce across runs.  Their bodies are
---      pure Ipê over the seeded raw kernels; the opaque `Seed` wrapper keeps
---      the raw `Int` state from leaking into user code.
+--   * `int`, `float`, `range`, `choice`, `shuffle`, and `weighted` draw from the
+--     operating system's random source, so each returns a `Task Error _`.
+--   * `seed`, `seededInt`, `seededFloat`, and `seededChoice` are pure: they take
+--     a `Seed` and return `( value, nextSeed )`, so the same seed always gives
+--     the same values. Use them for tests and generated content that must be
+--     reproducible.
 module Ipe.Random exposing
     ( int, float
     , range

@@ -32,9 +32,8 @@
 --     must agree with it, or the emitted crate does not build (the ipe-accepts
 --     ⇒ cargo-builds seal). You cannot give a native item the wrong Ipê type.
 --
--- This module documents that surface for discoverability (`ipe doc`). It is a
--- compiler-internal qualifier: importing it does not by itself grant FFI — the
--- crate-installed and vouched-origin gates above still apply.
+-- Importing this module does not by itself grant FFI: the crate must still be
+-- installed and its origin vouched for, as above.
 --
 -- Companion surface — `foreign` declarations. A `foreign` top-level declares an
 -- Ipê-held Rust TYPE (a struct, enum, or closure handle) as inert data the CLI
@@ -46,7 +45,7 @@
 -- ```
 --
 -- The compiler treats a `foreign` declaration as inert — it takes no part in
--- name resolution, type-checking, or lowering — so it is documented in prose
+-- name resolution or type-checking — so it is documented in prose
 -- here rather than as a value member of this module.
 --
 -- A closure handle carries an Ipê function into Rust. Its declared return is the

@@ -1,31 +1,28 @@
--- | Ipe.Crypto — cryptographic primitives.
+-- | Ipe.Crypto — hashes, message authentication, and authenticated encryption.
 --
--- All functions are aliased to runtime kernels via `Kernel.kernel`.
 -- Security notes:
---   * `constantTimeEqual` stays constant-time (backed by `subtle`).
---   * AEAD functions (`aesGcmEncrypt`, `chacha20Encrypt`) use a fresh
---     random nonce on every call; the nonce is prepended to the
---     ciphertext so `decrypt` can recover it.
---   * Key/secret material is never logged.
+--
+--   * `constantTimeEqual` runs in constant time.
+--   * The encryption functions (`aesGcmEncrypt`, `chacha20Encrypt`) use a fresh
+--     random nonce on every call; the nonce is prepended to the ciphertext so
+--     decryption can recover it.
+--   * Key and secret material is never logged.
 --   * Every hash and HMAC is over `Bytes`, never a text encoding: convert a
 --     `String` with `Bytes.fromString`.  A hash returns a `Digest`; read its
 --     raw output with `digestToBytes` or its hex with `digestToHex`.
---   * `sha1` and `md5` are cryptographically BROKEN (practical collisions):
+--   * `sha1` and `md5` are cryptographically broken (practical collisions):
 --     use them only for legacy interop or non-security checksums, never for
---     passwords, signatures, or MACs.  Prefer `sha256`/`sha512`.
---   * `Key` and `Mac` enforce role at compile time.  Every key-consuming
---     function — `hmacSha256`, `hmacSha512`, `aesGcmEncrypt`/`Decrypt`,
---     `chacha20Encrypt`/`Decrypt` — requires a `Key`; passing a bare `String`
---     (e.g. a plaintext message or a password) where a key is expected is a
---     compile error, so key/message role confusion is unrepresentable.
---     `aesKeyFromPassword`/`chachaKeyFromPassword` return a `Key`, never a raw
---     `String`.  Construct a `Key` via `keyFromString`, `keyFromBytes`, or a
---     password-derivation function; there is no way to encrypt or derive with a
---     bare `String` key.
+--     passwords, signatures, or MACs.  Prefer `sha256` or `sha512`.
+--   * `Key` and `Mac` separate roles at compile time.  Every key-consuming
+--     function — `hmacSha256`, `hmacSha512`, and the AES-GCM and ChaCha20
+--     encrypt and decrypt functions — requires a `Key`; passing a bare `String`
+--     (a message or a password) where a key is expected is a type error.
+--     Build a `Key` with `keyFromString`, `keyFromBytes`, or a password
+--     derivation function (`aesKeyFromPassword`, `chachaKeyFromPassword`).
 --   * A `Key` holds raw key bytes and nothing else, scrubbed from memory when
---     dropped.  Refusals: `keyFromString`/`keyFromBytes` return `Nothing` for
---     an empty key; every AEAD function returns `Err` unless the key is exactly
---     32 raw bytes, and that error names the length, never a key byte.
+--     dropped.  `keyFromString` and `keyFromBytes` return `Nothing` for an
+--     empty key; every encryption function returns `Err` unless the key is
+--     exactly 32 bytes, and that error names the length, never a key byte.
 --   * Two `Mac`s, or two `Digest`s, are equal only when they come from the
 --     same algorithm and hold the same bytes; the bytes compare in constant
 --     time.

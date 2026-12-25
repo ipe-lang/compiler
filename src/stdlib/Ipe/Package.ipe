@@ -1,23 +1,14 @@
--- | Ipe.Package — the schema of a `package.ipe` project manifest.
+-- | `Ipe.Package` — the fields of a `package.ipe` project manifest.
 --
--- A `package.ipe` binds one value, `package : Package`, to a record literal.
--- The manifest is INERT: every field is data — a string, a `Bool`, a list, a
--- closed-set constructor, or a nested record — and no field may hold a function,
--- a `Task`, or any effect. There is nothing in a manifest to run, which is
--- exactly what lets the toolchain read a project's manifest before it has
--- resolved (or compiled) any dependency.
+-- A `package.ipe` binds one value, `package : Package`, to a record. Every
+-- field is plain data: text, a `Bool`, a list, a choice from a fixed set, or a
+-- record of these. No field may hold a function or a `Task`, so the toolchain
+-- reads a manifest without running anything, even before the dependencies are
+-- resolved.
 --
--- The toolchain reads the manifest SYNTACTICALLY (it walks the record's AST and
--- never evaluates it), yet the same record type-checks against this schema the
--- ordinary way: a mistyped field (`database = "sqlite"` where a `Database` is
--- wanted) is a type error, and a closed-set typo (`Postgress`) is a name error.
---
--- Closed choices are unions (`Database`, `Shape`, `Allocator`, `Target`,
--- `WasmClient`, `WasmMode`, `WrapperSpec`, `Capability`); open text is `String`,
--- parsed at the read boundary (semver, module path, path jail, secret denylist);
--- a plain boolean setting is `Bool`.
-
-
+-- The record type-checks against this module: a value of the wrong type (such
+-- as `database = "sqlite"` where a `Database` is wanted) is a type error, and a
+-- misspelt choice (`Postgress`) is a name error.
 module Ipe.Package exposing
     ( Package
     , Capabilities
