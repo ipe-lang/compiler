@@ -1101,31 +1101,43 @@ singleKeyColumn pk =
             Err e
 
 
+-- | `serial` with the column named by a string, for a raw-column draft that has
+-- no row type to check a `.field` accessor against.
 serialNamed : String -> Draft a -> Draft a
 serialNamed name draft =
     addSpec (Serial name) draft
 
 
+-- | `unique` with the column named by a string, for a raw-column draft that has
+-- no row type to check a `.field` accessor against.
 uniqueNamed : String -> Draft a -> Draft a
 uniqueNamed name draft =
     addSpec (Unique name) draft
 
 
+-- | `defaultNow` with the column named by a string, for a raw-column draft that has
+-- no row type to check a `.field` accessor against.
 defaultNowNamed : String -> Draft a -> Draft a
 defaultNowNamed name draft =
     addSpec (DefaultNow name) draft
 
 
+-- | `defaultText` with the column named by a string, for a raw-column draft that has
+-- no row type to check a `.field` accessor against.
 defaultTextNamed : String -> String -> Draft a -> Draft a
 defaultTextNamed name value draft =
     addSpec (DefaultText name value) draft
 
 
+-- | `defaultInt` with the column named by a string, for a raw-column draft that has
+-- no row type to check a `.field` accessor against.
 defaultIntNamed : String -> Int -> Draft a -> Draft a
 defaultIntNamed name value draft =
     addSpec (DefaultInt name value) draft
 
 
+-- | `touchOnUpdate` with the column named by a string, for a raw-column draft that has
+-- no row type to check a `.field` accessor against.
 touchOnUpdateNamed : String -> Draft a -> Draft a
 touchOnUpdateNamed name draft =
     addSpec (TouchOnUpdate name) draft
@@ -5981,13 +5993,9 @@ existsIn =
     Kernel.kernel "Store_existsIn"
 
 
--- The stringly form the `existsIn` intercept builds: the intercept extracts the
--- two correlation columns from the `correlate` lambda (compile-time, from each
--- `.field` access) and passes the referenced share store's runtime `Secured` value
--- through; the share table, columns, and OWN read predicate are read from it
--- HERE (runtime), so the `PExists` leaf carries transparent data with no closure.
--- Exported only so the intercept can name it; a caller writes `existsIn` with a
--- `correlate` lambda.
+-- | `existsIn` with the two related columns named by strings: the shared store's
+-- column, then this store's. Prefer `existsIn`, whose lambda is checked against
+-- both row types.
 existsInNamed : Secured share -> String -> String -> Pred row
 existsInNamed shareSecured shareCol outerCol =
     case shareSecured of
@@ -6715,10 +6723,8 @@ mask =
     Kernel.kernel "Store_mask"
 
 
--- The stringly forms reached by the accessor-typed policy-builder intercepts
--- above. The accessor `.field` has already been turned into the validated,
--- snake_cased column name `col`. Exported only so the intercepts can name them; a
--- caller writes the accessor.
+-- | `ownerColumn` with the column named by a string. Prefer `ownerColumn`, whose
+-- `.field` accessor is checked against the row type.
 ownerColumnNamed : String -> Policy row
 ownerColumnNamed col =
     case denyAll of
@@ -6734,6 +6740,8 @@ ownerColumnNamed col =
                 }
 
 
+-- | `immutable` with the column named by a string. Prefer `immutable`, whose
+-- `.field` accessor is checked against the row type.
 immutableNamed : String -> Policy row
 immutableNamed col =
     case allowAll of
@@ -6749,11 +6757,8 @@ immutableNamed col =
                 }
 
 
--- The stringly form the `mask` accessor intercept builds: the accessor `.field`
--- has already been turned into the validated, snake_cased column name `col`.
--- Records the `(col, pred)` mask on the policy through a full record literal (no
--- generic record update). Exported only so the intercept can name it; a caller
--- writes `mask` with an accessor.
+-- | `mask` with the column named by a string. Prefer `mask`, whose `.field`
+-- accessor is checked against the row type.
 maskNamed : String -> Pred row -> Policy row -> Policy row
 maskNamed col pred policy =
     case policy of
