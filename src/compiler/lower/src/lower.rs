@@ -25,7 +25,8 @@ use ipe_diagnostics::{
 };
 use ipe_intern::{Interner, Symbol, SynthStem};
 use ipe_ir::free_vars::{
-    mentions_free, pat_bound_symbols, pat_moves_nested_part, pat_moves_scrutinee,
+    mentions_free, pat_bound_symbols, pat_has_str_guard_slot, pat_moves_nested_part,
+    pat_moves_scrutinee,
 };
 use ipe_ir::let_inline::{inlined_let_body, let_value_is_inlined};
 use ipe_ir::once_closure::{CaptureScope, ClosureKind};
@@ -34,8 +35,8 @@ use ipe_ir::{
     EnumPayloadTable, Expr, Func, FuncId, IrType, KernelFn, Match, ModPath, Module, OnFormKind,
     Pat, Program, RowParam, RuntimeModule, ServedListener, ServedListenerKind, ServedPort,
     SharedAlts, SliceOwnership, TypeDef, UiCtor, UiPlain, UserPin, Variant,
-    fun_value_arc_promotable, ir_type_has_effect_carrier, ir_type_holds, ir_type_is_serde,
-    is_dispatch_free, is_irrefutable,
+    fun_value_arc_promotable, heads_slice, ir_type_has_effect_carrier, ir_type_holds,
+    ir_type_is_serde, is_dispatch_free, is_irrefutable,
 };
 use ipe_kernels::{FnSlotCarrier, RuntimeBounds, SourcePortLiteral};
 use ipe_types::{
@@ -9679,15 +9680,71 @@ const fn nested_cons_ownership_refusal(own: SliceOwnership, span: Span) -> DResu
     }
 }
 
+/// `List.drop dropped list` — the tail of `list` after its first `dropped` elements.
+fn list_drop_call(dropped: usize, list: Symbol) -> Expr {
+    Expr::Call {
+        callee: Callee::Kernel(KernelFn::ListDrop),
+        args: vec![
+            Expr::Int(i64::try_from(dropped).unwrap_or(i64::MAX)),
+            Expr::Var(list),
+        ],
+        pin: CallPin::None,
+        on_form: OnFormKind::NotForm,
+    }
+}
+
+/// Wrap `body` in one `let` per binding, the first binding outermost.
+fn prepend_lets(bindings: Vec<(Symbol, Expr)>, body: Expr) -> Expr {
+    bindings
+        .into_iter()
+        .rev()
+        .fold(body, |body, (name, value)| Expr::Let {
+            name,
+            value: Box::new(value),
+            body: Box::new(body),
+        })
+}
+
 /// The ownership gates of one list arm head at `span` over `prefix`.
 ///
 /// Under [`SliceOwnership::OwnedMove`] each element moves out of the owned view,
 /// so an element alias whose inner binds a name would own its part twice and is
-/// refused (IPE-L0135).
+/// refused (IPE-L0135). The owned view has no guard slot for a string literal
+/// in an element, so that is refused too (IPE-L0116).
 fn owned_slice_refusal(own: SliceOwnership, prefix: &[Pat], span: Span) -> DResult<()> {
     match own {
         SliceOwnership::BorrowClone => Ok(()),
-        SliceOwnership::OwnedMove => slice_element_alias_refusal(prefix, span),
+        SliceOwnership::OwnedMove => {
+            if prefix.iter().any(pat_has_str_guard_slot) {
+                return Err(unsupported(span, Feature::NestedCtorDiscrimination));
+            }
+            slice_element_alias_refusal(prefix, span)
+        }
+    }
+}
+
+/// Whether an arm guard can take part in the arm set's coverage.
+///
+/// rustc ignores guarded arms when it checks a `match` for exhaustiveness. A
+/// string-literal test (`binder == "lit"`) never takes part in coverage:
+/// `String` is open to the exhaustiveness check (IPE-T0010), so the arms
+/// without one already cover every value. A list-length test can, so an arm
+/// set holding one needs a trailing catch-all. Any other guard shape counts
+/// as one that can.
+fn guard_can_cover(guard: &Expr) -> bool {
+    match guard {
+        Expr::BinOp {
+            op: BinOp::And,
+            lhs,
+            rhs,
+        } => guard_can_cover(lhs) || guard_can_cover(rhs),
+        Expr::BinOp {
+            op: BinOp::Eq,
+            lhs,
+            rhs,
+        } => !matches!((lhs.as_ref(), rhs.as_ref()), (Expr::Var(_), Expr::Str(_))),
+        // A list-length check, or a shape no arm desugaring builds: fail closed.
+        _ => true,
     }
 }
 
@@ -30675,22 +30732,12 @@ impl<'a> Lowerer<'a> {
             canon::Pattern_::PInt(n) => Ok(Pat::Int(*n)),
             canon::Pattern_::PBool(b) => Ok(Pat::Bool(*b)),
             canon::Pattern_::PChar(c) => Ok(Pat::Char(c.clone())),
-            // A `String` literal is the ONE leaf that is NOT sound to lower
-            // unconditionally here. A direct `PStr` ctor-arg (`Just "live"`) is
-            // intercepted BEFORE reaching this function by
-            // `desugar_ctor_nested_special_args` (fresh `String` binder + arm
-            // guard — see that function's doc comment). Reaching a `PStr` HERE
-            // means it is nested some OTHER way — two levels deep in a ctor
-            // payload (`Just (Just "x")`), inside a tuple nested in a ctor
-            // payload, or as a list/slice literal element — every one of those
-            // positions is an owned `String` FIELD, and Rust cannot literal-
-            // match a `&str` pattern against an owned `String` field the way it
-            // can coerce a top-level `String` SCRUTINEE via `.as_str()`
-            // (`basics-24-tui-kitchen-sink` SEAL violation sibling —
-            // `IpeMaybe::Just(IpeMaybe::Just("x"))` is E0308, `expected String,
-            // found &str`). Fail-closed (IPE-L0116), the exact sibling of the
-            // PList / PCons gate below. Class 4 item C2.
-            canon::Pattern_::PStr(_) => Err(unsupported(p.span, Feature::NestedCtorDiscrimination)),
+            // A `String` literal below the arm head (`Just (Just "x")`,
+            // `[ "a", v ]`) sits on a `String` place no `&str` literal pattern
+            // matches. The emitter binds it to a guard slot and tests it in the
+            // arm guard (`pat_has_str_guard_slot`); an owned list view, which
+            // has no slot, is refused by `owned_slice_refusal`.
+            canon::Pattern_::PStr(s) => Ok(Pat::Str(s.clone())),
             // An alias `inner as name` lowers to the IR binding-with-subpattern.
             canon::Pattern_::PAlias(inner, name) => {
                 let inner_pat = self.lower_payload_pat(inner)?;
@@ -32193,7 +32240,9 @@ impl<'a> Lowerer<'a> {
                         .iter()
                         .zip(&carried)
                         .map(|(br, branch_carried)| {
-                            let arm_pat = self.lower_arm_pat(&br.pat, scrut.span)?;
+                            let mut tail_binds = Vec::new();
+                            let arm_pat =
+                                self.lower_arm_pat(&br.pat, scrut.span, &mut tail_binds)?;
                             let arm_syms = collect_arm_pat_pvars(&br.pat.value);
                             let shared_before = self.local_fn_carriers.borrow().clone();
                             self.register_stored_fn_arm_binders(&stored_scrutinee, &br.pat);
@@ -32211,6 +32260,7 @@ impl<'a> Lowerer<'a> {
                                         .apply_binder_move_ownership(sym, &ir_ty, arm_body, span)?;
                                 }
                             }
+                            let arm_body = prepend_lets(tail_binds, arm_body);
                             let arm_body = self.coerce_join_branch(
                                 &join,
                                 branch_carried,
@@ -32287,7 +32337,11 @@ impl<'a> Lowerer<'a> {
                 let (arm_pat, arm_guard, nested_bindings) =
                     match self.desugar_ctor_nested_special_args(&br.pat)? {
                         Some((pat, guard, bindings)) => (pat, guard, bindings),
-                        None => (self.lower_arm_pat(&br.pat, scrut.span)?, None, Vec::new()),
+                        None => {
+                            let mut tail_binds = Vec::new();
+                            let pat = self.lower_arm_pat(&br.pat, scrut.span, &mut tail_binds)?;
+                            (pat, None, tail_binds)
+                        }
                     };
                 // A pattern binder that binds a fn-typed value (the `varN`
                 // projection `Codec f -> …` case) is a promotable fn binder for
@@ -32350,15 +32404,10 @@ impl<'a> Lowerer<'a> {
                 // right-nested `Expr::Let` chain (built after T5 so the
                 // multi-use clones in the body are already inserted). Head
                 // element clones BORROW the fresh `Vec`; the tail `List.drop`
-                // MOVES it — the ordered chain keeps ownership sound. Empty for
-                // every non-C2 arm (byte-identical to the prior shape).
-                for (sym, value) in nested_bindings.into_iter().rev() {
-                    arm_body = Expr::Let {
-                        name: sym,
-                        value: Box::new(value),
-                        body: Box::new(arm_body),
-                    };
-                }
+                // MOVES it — the ordered chain keeps ownership sound. An aliased
+                // cons tail contributes `rest = List.drop k rest`, read from the
+                // whole-list alias of the same name. Empty for every other arm.
+                let arm_body = prepend_lets(nested_bindings, arm_body);
                 let arm_body =
                     self.coerce_join_branch(&join, branch_carried, arm_body, span, br.body.span)?;
 
@@ -32374,18 +32423,18 @@ impl<'a> Lowerer<'a> {
         // match positions before they reach the backend.
         Self::gate_by_value_dispatch_needing_aliases(&arms, branches)?;
 
-        // C2: a guarded arm (the nested-cons desugaring) is REFUTABLE to
-        // rustc — its guard may fall through — so the arm set is only Rust-
-        // exhaustive when a trailing irrefutable catch-all follows. Every
-        // reachable Ipê program of the repro shape (`Just (h::t) -> … ; _ -> …`)
-        // already has one (its own IPE-T0010 exhaustiveness check requires
-        // covering `Just []`). Without a trailing catch-all the emitted `match`
-        // would be a rustc non-exhaustive error, so keep that residual shape
-        // (e.g. `Just (h::t)` + `Just []` + `Nothing`, exhaustive at Ipê level
-        // but guard-non-exhaustive at Rust level) fail-closed with its existing
-        // clean diagnostic rather than an accept-then-cargo-fail.
-        let has_guarded_arm = arms.iter().any(|a| a.guard.is_some());
-        if has_guarded_arm && !arms.last().is_some_and(|a| is_irrefutable(&a.pat)) {
+        // C2: a guarded arm is REFUTABLE to rustc — its guard may fall
+        // through. A list-length guard can carry coverage the unguarded arms
+        // lack (`Just (h::t)` + `Just []` + `Nothing` is exhaustive in Ipê but
+        // not to rustc), so an arm set holding one needs a trailing irrefutable
+        // catch-all; without one it stays fail-closed rather than
+        // accept-then-cargo-fail. A string-literal guard never carries
+        // coverage ([`guard_can_cover`]), so `Just "a"` + `Just s` + `Nothing`
+        // lowers as written.
+        let has_covering_guard = arms
+            .iter()
+            .any(|a| a.guard.as_ref().is_some_and(guard_can_cover));
+        if has_covering_guard && !arms.last().is_some_and(|a| is_irrefutable(&a.pat)) {
             return Err(unsupported(
                 first.pat.span,
                 Feature::NestedCtorDiscrimination,
@@ -32489,8 +32538,8 @@ impl<'a> Lowerer<'a> {
         arms: &[Arm],
         branches: &[canon::CaseBranch],
     ) -> DResult<()> {
-        // Tuple mode: per-column str/list flags (bare `Str` / `Slice` sub —
-        // the same predicate `tuple_col_modes` uses).
+        // Tuple mode: per-column str/list flags (a bare `Str` sub, or a slice
+        // under any aliases — the same predicate `tuple_col_modes` uses).
         if let Some(arity) = arms.iter().find_map(|a| match &a.pat {
             Pat::Tuple(elems) => Some(elems.len()),
             _ => None,
@@ -32499,7 +32548,7 @@ impl<'a> Lowerer<'a> {
             for arm in arms {
                 if let Pat::Tuple(elems) = &arm.pat {
                     for (c, sub) in elems.iter().enumerate() {
-                        if matches!(sub, Pat::Str(_) | Pat::Slice { .. })
+                        if (matches!(sub, Pat::Str(_)) || heads_slice(sub))
                             && let Some(slot) = col_by_ref.get_mut(c)
                         {
                             *slot = true;
@@ -32523,11 +32572,12 @@ impl<'a> Lowerer<'a> {
             }
             return Ok(());
         }
-        // Whole mode: by-ref iff some arm's TOP pattern is a bare `Str` /
-        // `Slice` (the same predicate `emit_match_scrutinee` uses).
+        // Whole mode: by-ref iff some arm's TOP pattern is a bare `Str` or a
+        // slice under any aliases (the same predicate `emit_match_scrutinee`
+        // uses).
         let by_ref = arms
             .iter()
-            .any(|a| matches!(a.pat, Pat::Str(_) | Pat::Slice { .. }));
+            .any(|a| matches!(a.pat, Pat::Str(_)) || heads_slice(&a.pat));
         if by_ref {
             return Ok(());
         }
@@ -32550,7 +32600,12 @@ impl<'a> Lowerer<'a> {
     /// `ty_span` is the span whose solved region type is `p`'s scrutinee type:
     /// the `case` scrutinee for a root head, the element sub-pattern for a tuple
     /// column. An alias or or-pattern keeps it, since neither changes the type.
-    fn lower_arm_pat(&self, p: &canon::Pattern, ty_span: Span) -> DResult<Pat> {
+    fn lower_arm_pat(
+        &self,
+        p: &canon::Pattern,
+        ty_span: Span,
+        tail_binds: &mut Vec<(Symbol, Expr)>,
+    ) -> DResult<Pat> {
         match &p.value {
             canon::Pattern_::PVar(s) => Ok(Pat::Var(*s)),
             // `()` is irrefutable and its scrutinee is unit-typed; a wildcard arm
@@ -32565,7 +32620,7 @@ impl<'a> Lowerer<'a> {
             canon::Pattern_::PChar(c) => Ok(Pat::Char(c.clone())),
             canon::Pattern_::PStr(s) => Ok(Pat::Str(s.clone())),
             canon::Pattern_::PAlias(inner, name) => {
-                let inner_pat = self.lower_arm_pat(inner, ty_span)?;
+                let inner_pat = self.lower_arm_pat(inner, ty_span, tail_binds)?;
                 self.refuse_nonclone_alias_part(&inner_pat, ty_span, p.span)?;
                 Ok(Pat::Alias(Box::new(inner_pat), name.value))
             }
@@ -32597,7 +32652,7 @@ impl<'a> Lowerer<'a> {
             canon::Pattern_::PTuple(elems) => {
                 let subs = elems
                     .iter()
-                    .map(|e| self.lower_arm_pat(e, e.span))
+                    .map(|e| self.lower_arm_pat(e, e.span, tail_binds))
                     .collect::<DResult<Vec<_>>>()?;
                 Ok(Pat::Tuple(subs))
             }
@@ -32608,7 +32663,7 @@ impl<'a> Lowerer<'a> {
             // A list (`[a, b]`) or cons (`x :: xs`) case-arm head flattens to the
             // slice-shaped IR [`Pat::Slice`].
             canon::Pattern_::PList(_) | canon::Pattern_::PCons(_, _) => {
-                self.lower_list_arm_pat(p, ty_span)
+                self.lower_list_arm_pat(p, ty_span, tail_binds)
             }
             // An or-pattern arm head that `or_split` kept native: binder-free
             // constructor or Int/Char/Bool alternatives, rendered as the native
@@ -32616,7 +32671,7 @@ impl<'a> Lowerer<'a> {
             canon::Pattern_::POr(alts) => {
                 let lowered = alts
                     .iter()
-                    .map(|a| self.lower_arm_pat(a, ty_span))
+                    .map(|a| self.lower_arm_pat(a, ty_span, tail_binds))
                     .collect::<DResult<Vec<_>>>()?;
                 SharedAlts::new(lowered)
                     .map(Pat::Or)
@@ -32771,18 +32826,7 @@ impl<'a> Lowerer<'a> {
                 if let NestedTail::Rest(NestedBinder::Named(rest_sym)) = flat.tail {
                     // `t = List.drop(prefix_len, fresh)` — the remaining list; a
                     // wildcard tail binds nothing and is dropped.
-                    bindings.push((
-                        rest_sym,
-                        Expr::Call {
-                            callee: Callee::Kernel(KernelFn::ListDrop),
-                            args: vec![
-                                Expr::Int(i64::try_from(prefix_len).unwrap_or(i64::MAX)),
-                                Expr::Var(fresh),
-                            ],
-                            pin: CallPin::None,
-                            on_form: OnFormKind::NotForm,
-                        },
-                    ));
+                    bindings.push((rest_sym, list_drop_call(prefix_len, fresh)));
                 }
             } else {
                 // A non-list arg (or a nested list we don't desugar) lowers the
@@ -32880,21 +32924,49 @@ impl<'a> Lowerer<'a> {
     ///
     /// The slice's [`SliceOwnership`] is decided here, once, from the element
     /// type of the list at `ty_span` (see [`slice_ownership`]).
-    fn lower_list_arm_pat(&self, p: &canon::Pattern, ty_span: Span) -> DResult<Pat> {
+    ///
+    /// An aliased cons tail (`a :: ((b :: _) as rest)`) keeps flattening: Rust
+    /// binds a subslice only as `name @ ..`, so the head becomes the flat
+    /// prefix `[a, b, ..]` under a whole-list alias `rest @ …`, and
+    /// `tail_binds` receives `rest = List.drop 1 rest`, which the arm body
+    /// prepends. The whole list is copied out, so its element must be `Clone`.
+    fn lower_list_arm_pat(
+        &self,
+        p: &canon::Pattern,
+        ty_span: Span,
+        tail_binds: &mut Vec<(Symbol, Expr)>,
+    ) -> DResult<Pat> {
         let elem = self.list_storage_elem_ir(ty_span)?;
         let own = slice_ownership(self.clone_env(), &elem);
-        let (prefix, rest) = self.lower_list_arm_shape(p)?;
+        let mut tail_aliases = Vec::new();
+        let (prefix, rest) = self.lower_list_arm_shape(p, &mut tail_aliases)?;
         owned_slice_refusal(own, &prefix, p.span)?;
-        Ok(Pat::Slice {
+        if !tail_aliases.is_empty() {
+            nested_cons_ownership_refusal(own, p.span)?;
+        }
+        let mut pat = Pat::Slice {
             prefix,
             rest,
             own,
             elem,
-        })
+        };
+        for (name, dropped) in tail_aliases {
+            pat = Pat::Alias(Box::new(pat), name);
+            tail_binds.push((name, list_drop_call(dropped, name)));
+        }
+        Ok(pat)
     }
 
     /// Flatten a list / cons arm head into its element prefix and its open tail binder.
-    fn lower_list_arm_shape(&self, p: &canon::Pattern) -> DResult<(Vec<Pat>, Option<Box<Pat>>)> {
+    ///
+    /// Each alias met in tail position is pushed to `tail_aliases` with the
+    /// number of elements before it — the count `List.drop` removes from the
+    /// whole list to rebuild the aliased tail.
+    fn lower_list_arm_shape(
+        &self,
+        p: &canon::Pattern,
+        tail_aliases: &mut Vec<(Symbol, usize)>,
+    ) -> DResult<(Vec<Pat>, Option<Box<Pat>>)> {
         let mut prefix = Vec::new();
         let mut cur = p;
         loop {
@@ -32908,6 +32980,11 @@ impl<'a> Lowerer<'a> {
                 }
                 canon::Pattern_::PCons(head, tail) => {
                     prefix.push(self.lower_payload_pat(head)?);
+                    let mut tail: &canon::Pattern = tail;
+                    while let canon::Pattern_::PAlias(inner, name) = &tail.value {
+                        tail_aliases.push((name.value, prefix.len()));
+                        tail = inner;
+                    }
                     match &tail.value {
                         // A cons / list tail keeps extending the same flattened
                         // slice (`a :: b :: rest`, `x :: [a, b]`).
@@ -32916,13 +32993,14 @@ impl<'a> Lowerer<'a> {
                         }
                         // A variable / wildcard tail is the open rest binder —
                         // the remaining list.
-                        canon::Pattern_::PVar(_) | canon::Pattern_::PAnything => {
+                        canon::Pattern_::PVar(_)
+                        | canon::Pattern_::PAnything
+                        | canon::Pattern_::PDebugAnything => {
                             let rest = Self::lower_rest_pat(tail)?;
                             return Ok((prefix, Some(Box::new(rest))));
                         }
-                        // Any other tail shape (an alias / literal / constructor /
-                        // tuple / record in tail position) is not a list pattern
-                        // this lowerer models. [IPE-L0116]
+                        // An or-pattern tail (`a :: ([] | [_])`) has no single
+                        // flat slice; no other shape types as a list. [IPE-L0116]
                         _ => return Err(unsupported(tail.span, Feature::NestedCtorDiscrimination)),
                     }
                 }
@@ -32939,14 +33017,13 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Lower the open TAIL of a cons pattern — the remaining-list binder. A
-    /// variable binds the rest list; a wildcard ignores it. A richer tail (an
-    /// alias, or a sub-list pattern to match against the rest) is not modelled
-    /// yet — it would need a slice binding shape the backend does not emit.
+    /// variable binds the rest list; a wildcard ignores it. An aliased or
+    /// list-shaped tail is flattened by the caller and never reaches here.
     /// [IPE-L0116]
     const fn lower_rest_pat(p: &canon::Pattern) -> DResult<Pat> {
         match &p.value {
             canon::Pattern_::PVar(s) => Ok(Pat::Var(*s)),
-            canon::Pattern_::PAnything => Ok(Pat::Wildcard),
+            canon::Pattern_::PAnything | canon::Pattern_::PDebugAnything => Ok(Pat::Wildcard),
             _ => Err(unsupported(p.span, Feature::NestedCtorDiscrimination)),
         }
     }
@@ -40914,6 +40991,113 @@ mod tests {
         assert_eq!(
             owned_slice_refusal(SliceOwnership::BorrowClone, &aliased, span),
             Ok(())
+        );
+    }
+
+    /// A string literal in an owned-move list element is refused with IPE-L0116.
+    #[test]
+    fn owned_slice_string_literal_fails_closed() {
+        use ipe_diagnostics::Feature;
+        use ipe_ir::{ModPath, Pat, SliceOwnership};
+
+        use super::{owned_slice_refusal, unsupported};
+
+        let mut fx = OwnFixture::new();
+        let maybe = fx.sym("Maybe");
+        let just = fx.sym("Just");
+        let span = Span::new(17, 23);
+        let bare = [Pat::Str("a".to_owned()), Pat::Wildcard];
+        let nested = [Pat::Ctor {
+            home: ModPath(vec![maybe]),
+            ty: maybe,
+            variant: just,
+            args: vec![Pat::Str("a".to_owned())],
+        }];
+        for prefix in [bare.as_slice(), nested.as_slice()] {
+            assert_eq!(
+                owned_slice_refusal(SliceOwnership::OwnedMove, prefix, span),
+                Err(unsupported(span, Feature::NestedCtorDiscrimination))
+            );
+            // A borrowed slice binds the literal to a by-ref guard slot.
+            assert_eq!(
+                owned_slice_refusal(SliceOwnership::BorrowClone, prefix, span),
+                Ok(())
+            );
+        }
+    }
+
+    /// Only a list-length or unknown guard demands a trailing catch-all arm.
+    #[test]
+    fn guard_can_cover_classifies_string_and_length_tests() {
+        use ipe_ir::{BinOp, Expr};
+
+        use super::guard_can_cover;
+
+        let mut fx = OwnFixture::new();
+        let s = fx.sym("s");
+        let xs = fx.sym("xs");
+        let str_test = Expr::BinOp {
+            op: BinOp::Eq,
+            lhs: Box::new(Expr::Var(s)),
+            rhs: Box::new(Expr::Str("a".to_owned())),
+        };
+        let len_test = Expr::ListLenCheck {
+            list: Box::new(Expr::Var(xs)),
+            len: 1,
+            exact: false,
+        };
+        let both = |lhs: &Expr, rhs: &Expr| Expr::BinOp {
+            op: BinOp::And,
+            lhs: Box::new(lhs.clone()),
+            rhs: Box::new(rhs.clone()),
+        };
+        assert!(!guard_can_cover(&str_test));
+        assert!(!guard_can_cover(&both(&str_test, &str_test)));
+        assert!(guard_can_cover(&len_test));
+        assert!(guard_can_cover(&both(&str_test, &len_test)));
+        assert!(guard_can_cover(&both(&len_test, &str_test)));
+        // An equality of any other shape fails closed.
+        let int_test = Expr::BinOp {
+            op: BinOp::Eq,
+            lhs: Box::new(Expr::Var(s)),
+            rhs: Box::new(Expr::Int(1)),
+        };
+        assert!(guard_can_cover(&int_test));
+    }
+
+    /// An aliased cons tail rebinds its name to the whole list minus the elements before it.
+    #[test]
+    fn aliased_tail_rebinds_by_list_drop() {
+        use ipe_ir::{CallPin, Callee, Expr, KernelFn, OnFormKind};
+
+        use super::{list_drop_call, prepend_lets};
+
+        let mut fx = OwnFixture::new();
+        let rest = fx.sym("rest");
+        let tail = fx.sym("tail");
+        let drop_of = |n: i64, list| Expr::Call {
+            callee: Callee::Kernel(KernelFn::ListDrop),
+            args: vec![Expr::Int(n), Expr::Var(list)],
+            pin: CallPin::None,
+            on_form: OnFormKind::NotForm,
+        };
+        assert_eq!(list_drop_call(1, rest), drop_of(1, rest));
+        // The first binding is outermost, so a later one reads the earlier.
+        let body = prepend_lets(
+            vec![(rest, drop_of(1, rest)), (tail, drop_of(2, rest))],
+            Expr::Var(tail),
+        );
+        assert_eq!(
+            body,
+            Expr::Let {
+                name: rest,
+                value: Box::new(drop_of(1, rest)),
+                body: Box::new(Expr::Let {
+                    name: tail,
+                    value: Box::new(drop_of(2, rest)),
+                    body: Box::new(Expr::Var(tail)),
+                }),
+            }
         );
     }
 
