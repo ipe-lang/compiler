@@ -1,0 +1,189 @@
+-- | A web application: a model, an `update` function and a `view`, served to
+-- the browser.
+--
+-- The program holds one model per visitor. `view` draws it with `Ipe.Ui`, events
+-- in the page become messages, `update` turns each message into the next model,
+-- and the page follows.
+--
+-- ```ipe
+-- import Ipe.String as String
+-- import Ipe.Tea.Web as Web
+-- import Ipe.Tea.Web.Cmd as Cmd
+-- import Ipe.Tea.Web.Sub as Sub
+-- import Ipe.Ui as Ui
+--
+--
+-- type alias Model =
+--     { count : Int }
+--
+--
+-- type Msg
+--     = Increment
+--
+--
+-- init : WebReq -> ( Model, Cmd.Cmd Msg )
+-- init _req =
+--     ( { count = 0 }, Cmd.none )
+--
+--
+-- update : Msg -> Model -> ( Model, Cmd.Cmd Msg )
+-- update msg model =
+--     case msg of
+--         Increment ->
+--             ( { model | count = model.count + 1 }, Cmd.none )
+--
+--
+-- view : Model -> Element Msg
+-- view model =
+--     Ui.button []
+--         { onPress = Just Increment
+--         , label = Ui.text (String.fromInt model.count)
+--         }
+--
+--
+-- subscriptions : Model -> Sub.Sub Msg
+-- subscriptions _model =
+--     Sub.none
+--
+--
+-- main =
+--     Web.tea
+--         { init = init
+--         , update = update
+--         , view = view
+--         , subscriptions = subscriptions
+--         , routes = []
+--         , notFound = ()
+--         }
+-- ```
+--
+-- An app with several pages keeps the current one in a `page` field of its model,
+-- and lists a `route` for each. The browser URL then follows that field, and a
+-- visited URL sets it; a URL that no route matches gives `notFound`. Without a
+-- `page` field, `routes` and `notFound` are not used.
+module Web exposing
+    ( tea
+    , appWith
+    , embed
+    , route
+    , pageLink
+    , csrf
+    , strict
+    , inheritCsrf
+    , sessionTtl
+    , authMaxLifetime
+    , authSlideWindow
+    , withRevocation
+    , revocationOff
+    , revocationStore
+    )
+
+
+import Ipe.Ffi.Kernel as Kernel
+
+
+-- | Run a web application from its record of functions.
+--
+-- Use it as `main`.
+tea =
+    Kernel.kernel "Web_tea"
+
+
+-- | Like `tea`, with a list of settings such as `sessionTtl`.
+appWith =
+    Kernel.kernel "Web_appWith"
+
+
+-- | Make an application that another server hosts.
+--
+-- Give the result to `Ipe.Server.Http.mountApp` to serve it under a path, beside
+-- other routes.
+embed =
+    Kernel.kernel "Web_embed"
+
+
+-- | One page's URL: a path pattern and the page constructor it builds.
+--
+-- Each `:name` segment of the pattern becomes one argument of the constructor,
+-- in order. An argument may be a `String`, `Int`, `Float` or `Bool`; a segment
+-- that does not parse as that type does not match.
+--
+-- `Web.route "/entry/:id" EntryPage`
+route =
+    Kernel.kernel "Web_route"
+
+
+-- | A link to a page, with its address taken from the route list.
+--
+-- Give it the routes, extra attributes, and the target page, the current page
+-- and the label. A link to the page on screen is marked as current. A target
+-- that no route reaches draws a link with no address.
+pageLink =
+    Kernel.kernel "Web_pageLink"
+
+
+-- | A setting for the app's protection against cross-site request forgery.
+--
+-- The protection is on by default, and no value of this setting turns it off.
+csrf =
+    Kernel.kernel "Web_csrf"
+
+
+-- | Keep cross-site request forgery protection on.
+strict =
+    Kernel.kernel "Web_strict"
+
+
+-- | Leave cross-site request forgery protection at its default.
+inheritCsrf =
+    Kernel.kernel "Web_inheritCsrf"
+
+
+-- | A setting for how long an idle visitor's session is kept, in seconds.
+--
+-- The default is 30 minutes. A value that is not positive, or is over 400 days,
+-- stops the app from starting. The `IPE_WEB_TTL` variable overrides it.
+sessionTtl =
+    Kernel.kernel "Web_sessionTtl"
+
+
+-- | A setting for the longest a signed-in session may last, in seconds, counted
+-- from sign-in.
+--
+-- The default is 8 hours. A value that is not positive, or is over one year,
+-- stops the app from starting. The `IPE_AUTH_MAX_LIFETIME` variable overrides
+-- it.
+authMaxLifetime =
+    Kernel.kernel "Web_authMaxLifetime"
+
+
+-- | A setting for how long a sign-in token lasts before an active session is
+-- given a new one, in seconds.
+--
+-- The default is 30 minutes. It must be positive and shorter than the longest
+-- session, or the app does not start. The `IPE_AUTH_SLIDE_WINDOW` variable
+-- overrides it.
+authSlideWindow =
+    Kernel.kernel "Web_authSlideWindow"
+
+
+-- | A setting that decides whether revoked sign-ins are refused.
+--
+-- Once any setting asks for `revocationStore`, a later `revocationOff` does not
+-- undo it. Setting `IPE_AUTH_REVOCATION` to `store` turns the check on too.
+withRevocation =
+    Kernel.kernel "Web_withRevocation"
+
+
+-- | Accept a sign-in token until it expires, without checking for revocation.
+-- This is the default.
+revocationOff =
+    Kernel.kernel "Web_revocationOff"
+
+
+-- | Check on every use that a sign-in has not been revoked, and refuse it when
+-- that cannot be established.
+--
+-- An app that does not use `Ipe.Auth` refuses to start with this.
+revocationStore =
+    Kernel.kernel "Web_revocationStore"

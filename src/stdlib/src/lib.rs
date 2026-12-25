@@ -3105,6 +3105,10 @@ pub const KERNEL_DOC_SOURCES: &[KernelDocSource] = &[
         source: include_str!("../kernel-docs/DbSql.ipe"),
     },
     KernelDocSource {
+        qualifier: "Web",
+        source: include_str!("../kernel-docs/Web.ipe"),
+    },
+    KernelDocSource {
         qualifier: "JsonEnc",
         source: include_str!("../kernel-docs/JsonEnc.ipe"),
     },
