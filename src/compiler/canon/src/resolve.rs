@@ -2715,7 +2715,7 @@ mod ctor_clause {
     }
 
     /// Why a constructor clause is refused.
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(super) enum Withheld<'offer> {
         /// The type is exported without constructors.
         Abstract,
@@ -5409,7 +5409,7 @@ impl ExportFold<'_> {
                 if self.is_foreign(*name) {
                     return Ok(None);
                 }
-                (*name, self.value_fault(*name, interner)?)
+                (*name, self.value_fault(*name, interner))
             }
             src::Exposed::Type(type_name, privacy) => {
                 match self.export_type(*type_name, privacy, exports, interner)? {
@@ -5515,14 +5515,14 @@ impl ExportFold<'_> {
     }
 
     /// Why the lower-case item `name` exports nothing.
-    fn value_fault(&self, name: Symbol, interner: &Interner) -> DResult<ExposedFault> {
+    fn value_fault(&self, name: Symbol, interner: &Interner) -> ExposedFault {
         if let Some(from) = imported_from(&self.env.module_scope.expr, name, interner) {
-            return Ok(ExposedFault::Imported { from });
+            return ExposedFault::Imported { from };
         }
         let declared = self.own_values.iter().copied();
-        Ok(ExposedFault::Absent {
+        ExposedFault::Absent {
             suggestions: Candidates::hints(suggestions(name, Shape::Flat, declared, interner)),
-        })
+        }
     }
 
     /// Why the upper-case item `name` exports nothing.
@@ -9088,7 +9088,7 @@ fn ranked_names<'a>(
 /// segments alone, so the leading ones are a guess: it is offered only within
 /// one edit of what was typed (`List` for `Ipe.List`), never on a loose
 /// likeness of one segment (`Migrations` for `Ipe.Browser.Vibration`).
-pub(super) fn module_suggestions<'a>(
+pub fn module_suggestions<'a>(
     typed: &str,
     modules: impl Iterator<Item = &'a str>,
 ) -> Box<[Hit<Box<str>>]> {
