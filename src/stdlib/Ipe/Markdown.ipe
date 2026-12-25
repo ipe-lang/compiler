@@ -13,8 +13,8 @@
 -- horizontal rules (---), tables (| ... | separator | ... |),
 -- blockquotes (> …, nestable to 32 levels).
 --
--- Inline: **bold**, *italic*, `code`, [text](url), ![alt](url) images,
--- trailing-double-space → line break.
+-- Inline: `**bold**`, `*italic*`, `` `code` ``, `[text](url)`, `![alt](url)`
+-- images, trailing-double-space → line break.
 --
 -- Not supported (add when needed): footnotes, raw HTML pass-through, math,
 -- mermaid.
