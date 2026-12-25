@@ -3567,6 +3567,240 @@ pub(crate) enum AppBindError {
     Admission(crate::env_grammar::EnvRefusal),
     /// The socket's own bind error.
     Bind(std::io::Error),
+    /// The `ipe release run` jail's network posture gives this app no listener
+    /// it can serve on; no socket was opened.
+    Jail(JailListenRefusal),
+}
+
+/// Why an app under `ipe release run` gets no listener.
+///
+/// Every variant is decided before the startup lines, so a refused app never
+/// prints a "listening on" line.
+#[derive(Debug)]
+pub(crate) enum JailListenRefusal {
+    /// The posture variable is set but names no posture.
+    Posture(crate::env_grammar::EnvRefusal),
+    /// The jail granted no listener (the `isolated` posture).
+    NotGranted,
+    /// The resolved host is not loopback; the jail hands a loopback listener
+    /// only. Names who opted in, never the address.
+    #[cfg(unix)]
+    ExposedNotYetJailed {
+        /// Who opted in to the exposure.
+        by: crate::app_config::ExposedBy,
+    },
+    /// The inherited listener was already taken by an earlier listen.
+    #[cfg(unix)]
+    AlreadyAdopted,
+    /// Standard input is not a listening TCP socket.
+    #[cfg(unix)]
+    NotAListener,
+    /// The inherited listener is bound to another address than the one the
+    /// runtime resolved.
+    #[cfg(unix)]
+    InheritedMismatch {
+        /// The address the inherited listener is bound to.
+        granted: std::net::SocketAddr,
+        /// The address the runtime resolved for this app.
+        resolved: std::net::SocketAddr,
+    },
+    /// Reading the inherited listener failed.
+    #[cfg(unix)]
+    Inherited(std::io::Error),
+    /// This platform cannot hand a jailed app its listener.
+    #[cfg(not(unix))]
+    Unsupported,
+}
+
+impl std::fmt::Display for JailListenRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Posture(refusal) => write!(f, "{refusal}"),
+            Self::NotGranted => f.write_str(
+                "the `ipe release run` jail granted this app no listener, yet it listens; \
+                 this is an `ipe` bug, please report it",
+            ),
+            #[cfg(unix)]
+            Self::ExposedNotYetJailed {
+                by: crate::app_config::ExposedBy::EnvVar,
+            } => write!(
+                f,
+                "{} names a non-loopback address, but `ipe release run` gives a jailed app a \
+                 loopback listener only; unset {} or set it to 127.0.0.1",
+                crate::app_config::HTTP_BIND_VAR,
+                crate::app_config::HTTP_BIND_VAR,
+            ),
+            #[cfg(unix)]
+            Self::ExposedNotYetJailed {
+                by: crate::app_config::ExposedBy::Setting,
+            } => f.write_str(
+                "the app sets `Host.bind Host.allInterfaces`, but `ipe release run` gives a \
+                 jailed app a loopback listener only; drop the setting to run it here",
+            ),
+            #[cfg(unix)]
+            Self::AlreadyAdopted => f.write_str(
+                "the listener `ipe release run` handed this app is already in use; an app \
+                 serves on one listener",
+            ),
+            #[cfg(unix)]
+            Self::NotAListener => f.write_str(
+                "standard input is not the listening socket `ipe release run` hands a jailed \
+                 app; start the app with `ipe release run`",
+            ),
+            #[cfg(unix)]
+            Self::InheritedMismatch { granted, resolved } => write!(
+                f,
+                "the listener `ipe release run` handed this app is bound to {granted}, but the \
+                 app resolved {resolved}; give `ipe release run` and the app the same port and \
+                 bind settings"
+            ),
+            #[cfg(unix)]
+            Self::Inherited(e) => write!(
+                f,
+                "the listener `ipe release run` handed this app cannot be read: {}",
+                crate::system::scrub_log_controls(&e.to_string())
+            ),
+            #[cfg(not(unix))]
+            Self::Unsupported => f.write_str(
+                "`ipe release run` cannot hand a jailed app its listener on this platform",
+            ),
+        }
+    }
+}
+
+/// The network posture the `ipe release run` jail set on this process, or
+/// `None` outside that jail.
+///
+/// Read once per listen through the env grammar; a value that parses but
+/// names no posture is taken as `isolated`, the posture that grants nothing.
+fn jail_net_posture()
+-> Result<Option<crate::env_registry::listen::JailNetPosture>, JailListenRefusal> {
+    use crate::env_registry::listen::{JAIL_NET, JailNetPosture};
+    match JAIL_NET.read() {
+        Ok(None) => Ok(None),
+        Ok(Some(name)) => Ok(Some(
+            JailNetPosture::from_name(name).unwrap_or(JailNetPosture::Isolated),
+        )),
+        Err(refusal) => Err(JailListenRefusal::Posture(refusal)),
+    }
+}
+
+/// The one inherited listener a served app takes, at most once per process.
+#[cfg(unix)]
+struct InheritedListener(std::sync::atomic::AtomicBool);
+
+#[cfg(unix)]
+impl InheritedListener {
+    const fn new() -> Self {
+        Self(std::sync::atomic::AtomicBool::new(false))
+    }
+
+    /// Take the listener `inherited` yields, checked to be a listening TCP
+    /// socket bound to `expected`.
+    ///
+    /// # Errors
+    ///
+    /// [`JailListenRefusal::AlreadyAdopted`] on any take after the first, then
+    /// the refusals of [`adopt_listener`].
+    fn take(
+        &self,
+        inherited: impl FnOnce() -> std::io::Result<std::os::fd::OwnedFd>,
+        expected: std::net::SocketAddr,
+    ) -> Result<std::net::TcpListener, JailListenRefusal> {
+        if self.0.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return Err(JailListenRefusal::AlreadyAdopted);
+        }
+        let fd = inherited().map_err(JailListenRefusal::Inherited)?;
+        adopt_listener(fd, expected)
+    }
+}
+
+/// The process's inherited listener: standard input under the `served`
+/// posture.
+#[cfg(unix)]
+static INHERITED_LISTENER: InheritedListener = InheritedListener::new();
+
+/// `fd` as a listener, when it is a listening TCP socket bound to `expected`.
+///
+/// # Errors
+///
+/// [`JailListenRefusal::NotAListener`] for anything but a listening TCP
+/// socket; [`JailListenRefusal::InheritedMismatch`] naming both addresses
+/// when it is bound elsewhere.
+#[cfg(unix)]
+fn adopt_listener(
+    fd: std::os::fd::OwnedFd,
+    expected: std::net::SocketAddr,
+) -> Result<std::net::TcpListener, JailListenRefusal> {
+    use rustix::net::{SocketType, sockopt};
+    let kind = sockopt::socket_type(&fd).map_err(|_| JailListenRefusal::NotAListener)?;
+    if kind != SocketType::STREAM {
+        return Err(JailListenRefusal::NotAListener);
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let listening =
+            sockopt::socket_acceptconn(&fd).map_err(|e| JailListenRefusal::Inherited(e.into()))?;
+        if !listening {
+            return Err(JailListenRefusal::NotAListener);
+        }
+    }
+    let listener = std::net::TcpListener::from(fd);
+    // Apple has no `SO_ACCEPTCONN`: a connected stream has a peer, a listener
+    // has none.
+    #[cfg(target_vendor = "apple")]
+    {
+        if listener.peer_addr().is_ok() {
+            return Err(JailListenRefusal::NotAListener);
+        }
+    }
+    let granted = listener
+        .local_addr()
+        .map_err(|_| JailListenRefusal::NotAListener)?;
+    if granted != expected {
+        return Err(JailListenRefusal::InheritedMismatch {
+            granted,
+            resolved: expected,
+        });
+    }
+    Ok(listener)
+}
+
+/// Standard input, duplicated, with standard input itself then pointed at
+/// `/dev/null`, so the listener has one owner and reads of standard input
+/// never reach the socket.
+#[cfg(unix)]
+fn take_stdin() -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::AsFd as _;
+    let fd = std::io::stdin().as_fd().try_clone_to_owned()?;
+    let null = std::fs::File::open("/dev/null")?;
+    rustix::stdio::dup2_stdin(&null)?;
+    Ok(fd)
+}
+
+/// The listener a `served` app serves on: the one `ipe release run` handed in
+/// on standard input, never a socket of its own.
+///
+/// # Errors
+///
+/// [`JailListenRefusal::ExposedNotYetJailed`] for a non-loopback host, before
+/// standard input is touched; then the refusals of [`InheritedListener::take`]
+/// and the conversion's own I/O error.
+#[cfg(unix)]
+fn adopt_served(
+    adoption: &InheritedListener,
+    inherited: impl FnOnce() -> std::io::Result<std::os::fd::OwnedFd>,
+    host: RecordedHost,
+    addr: std::net::SocketAddr,
+) -> Result<tokio::net::TcpListener, AppBindError> {
+    if let crate::app_config::ListenHost::Exposed { by, .. } = host.0 {
+        return Err(AppBindError::Jail(JailListenRefusal::ExposedNotYetJailed {
+            by,
+        }));
+    }
+    let listener = adoption.take(inherited, addr).map_err(AppBindError::Jail)?;
+    listener.set_nonblocking(true).map_err(AppBindError::Bind)?;
+    tokio::net::TcpListener::from_std(listener).map_err(AppBindError::Bind)
 }
 
 /// The DNS names every app listener of this process admits, judged once.
@@ -3600,21 +3834,50 @@ pub(crate) fn fix_declared_names() {
 /// it, so neither keeps a `TcpListener::bind` of its own, and neither admits a
 /// DNS name `IPE_HTTP_ALLOWED_HOSTS` does not declare.
 ///
+/// Under `ipe release run` the jail's network posture decides the socket:
+/// `shared` (and no jail) binds here, `served` takes the listener the jail
+/// handed in on standard input, and `isolated` refuses.
+///
 /// # Errors
 ///
 /// [`AppBindError::Admission`] for a refused host list, before any socket
-/// opens; [`AppBindError::Bind`] with the bind's own error, for the caller to
-/// word.
+/// opens; [`AppBindError::Jail`] when the jail's posture gives no listener,
+/// also before any socket opens; [`AppBindError::Bind`] with the bind's own
+/// error, for the caller to word.
 pub(crate) async fn bind_app_listener(
     tag: &'static str,
     host: RecordedHost,
     port: u16,
 ) -> Result<AppListener, AppBindError> {
     let names = declared_names().map_err(|refusal| AppBindError::Admission(refusal.clone()))?;
+    let posture = jail_net_posture().map_err(AppBindError::Jail)?;
+    bind_under_posture(posture, names, tag, host, port).await
+}
+
+/// [`bind_app_listener`] once the host list and the jail's posture are read.
+async fn bind_under_posture(
+    posture: Option<crate::env_registry::listen::JailNetPosture>,
+    names: &crate::inbound_authority::DeclaredNames,
+    tag: &'static str,
+    host: RecordedHost,
+    port: u16,
+) -> Result<AppListener, AppBindError> {
+    use crate::env_registry::listen::JailNetPosture;
     let addr = host.addr(port);
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(AppBindError::Bind)?;
+    let listener = match posture {
+        None | Some(JailNetPosture::Shared) => tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(AppBindError::Bind)?,
+        Some(JailNetPosture::Isolated) => {
+            return Err(AppBindError::Jail(JailListenRefusal::NotGranted));
+        }
+        #[cfg(unix)]
+        Some(JailNetPosture::Served) => adopt_served(&INHERITED_LISTENER, take_stdin, host, addr)?,
+        #[cfg(not(unix))]
+        Some(JailNetPosture::Served) => {
+            return Err(AppBindError::Jail(JailListenRefusal::Unsupported));
+        }
+    };
     let admission = crate::inbound_authority::HostAdmission::new(names.clone());
     for line in startup_lines(addr, host.0, admission.names()) {
         crate::system::emit_runtime_log(tag, &line);
@@ -4178,6 +4441,11 @@ pub fn server_listen<E: crate::FromIpeError + Send + 'static>(
         let listener = match bind_app_listener("http.server", host, port).await {
             Ok(l) => l,
             Err(AppBindError::Admission(refusal)) => {
+                return IpeResult::Err(E::from_ipe_error(IpeError::invalid_input(format!(
+                    "Server.listen: {refusal}"
+                ))));
+            }
+            Err(AppBindError::Jail(refusal)) => {
                 return IpeResult::Err(E::from_ipe_error(IpeError::invalid_input(format!(
                     "Server.listen: {refusal}"
                 ))));
@@ -6287,6 +6555,208 @@ mod revocation_env_tests {
                  naming the variable, got {refusal:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod jail_listener_tests {
+    use super::*;
+
+    /// The deadline every socket step in these tests runs under.
+    #[cfg(unix)]
+    const DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+    fn loopback() -> RecordedHost {
+        RecordedHost(crate::app_config::ListenHost::Loopback(
+            crate::app_config::LoopbackIp::DEFAULT,
+        ))
+    }
+
+    fn names() -> &'static crate::inbound_authority::DeclaredNames {
+        declared_names().expect("the test environment declares no malformed host list")
+    }
+
+    #[cfg(unix)]
+    fn std_listener() -> (std::net::TcpListener, std::net::SocketAddr) {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("a loopback port binds");
+        let addr = listener.local_addr().expect("a bound address");
+        (listener, addr)
+    }
+
+    #[tokio::test]
+    async fn isolated_posture_refuses_before_any_socket_or_startup_line() {
+        use crate::env_registry::listen::JailNetPosture;
+        let held = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("a loopback port binds");
+        let addr = held.local_addr().expect("a bound address");
+        let refused = bind_under_posture(
+            Some(JailNetPosture::Isolated),
+            names(),
+            "test",
+            loopback(),
+            addr.port(),
+        )
+        .await;
+        // The port is held, so any bind attempt would fail with `AddrInUse`;
+        // the jail refusal proves the bind was never tried.
+        assert!(matches!(
+            refused,
+            Err(AppBindError::Jail(JailListenRefusal::NotGranted))
+        ));
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn shared_posture_and_no_jail_bind_their_own_socket() {
+        use crate::env_registry::listen::JailNetPosture;
+        for posture in [None, Some(JailNetPosture::Shared)] {
+            let app = bind_under_posture(posture, names(), "test", loopback(), 0)
+                .await
+                .expect("a loopback port binds");
+            assert!(app.listener.local_addr().is_ok());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_listener_is_taken_once() {
+        let (listener, addr) = std_listener();
+        let adoption = InheritedListener::new();
+        let taken = adoption
+            .take(|| Ok(std::os::fd::OwnedFd::from(listener)), addr)
+            .expect("the inherited listener is adopted");
+        let client = std::net::TcpStream::connect_timeout(&addr, DEADLINE)
+            .expect("the adopted listener accepts");
+        drop(client);
+        let (again, again_addr) = std_listener();
+        let second = adoption.take(|| Ok(std::os::fd::OwnedFd::from(again)), again_addr);
+        assert!(matches!(second, Err(JailListenRefusal::AlreadyAdopted)));
+        drop(taken);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_second_take_never_reads_its_source() {
+        let (listener, addr) = std_listener();
+        let adoption = InheritedListener::new();
+        let first = adoption.take(|| Ok(std::os::fd::OwnedFd::from(listener)), addr);
+        assert!(first.is_ok());
+        let second = adoption.take(
+            || -> std::io::Result<std::os::fd::OwnedFd> {
+                Err(std::io::Error::other("the second take read its source"))
+            },
+            addr,
+        );
+        assert!(matches!(second, Err(JailListenRefusal::AlreadyAdopted)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_listener_on_another_port_refuses_naming_both() {
+        let (listener, granted) = std_listener();
+        let resolved =
+            std::net::SocketAddr::new(granted.ip(), granted.port().checked_add(1).unwrap_or(1024));
+        let refusal = adopt_listener(std::os::fd::OwnedFd::from(listener), resolved).err();
+        assert!(matches!(
+            refusal,
+            Some(JailListenRefusal::InheritedMismatch { granted: g, resolved: r })
+                if g == granted && r == resolved
+        ));
+        let text = refusal.map(|r| r.to_string()).unwrap_or_default();
+        assert!(text.contains(&granted.to_string()), "{text}");
+        assert!(text.contains(&resolved.to_string()), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standard_input_that_is_not_a_listener_refuses() {
+        // A pipe is no socket.
+        let (reader, writer) = std::io::pipe().expect("a pipe opens");
+        drop(writer);
+        let any = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 8000));
+        assert!(matches!(
+            adopt_listener(std::os::fd::OwnedFd::from(reader), any),
+            Err(JailListenRefusal::NotAListener)
+        ));
+        // A datagram socket is no stream.
+        let udp = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("a loopback datagram socket binds");
+        let udp_addr = udp.local_addr().expect("a bound address");
+        assert!(matches!(
+            adopt_listener(std::os::fd::OwnedFd::from(udp), udp_addr),
+            Err(JailListenRefusal::NotAListener)
+        ));
+        // A connected stream is no listener, even on the expected address.
+        let (listener, addr) = std_listener();
+        let client =
+            std::net::TcpStream::connect_timeout(&addr, DEADLINE).expect("the listener accepts");
+        let (server_side, _) = listener.accept().expect("the connection is accepted");
+        let local = server_side.local_addr().expect("a bound address");
+        assert!(matches!(
+            adopt_listener(std::os::fd::OwnedFd::from(server_side), local),
+            Err(JailListenRefusal::NotAListener)
+        ));
+        drop(client);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exposed_host_refuses_naming_the_variable_not_the_value() {
+        let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 7));
+        let host = RecordedHost(crate::app_config::ListenHost::Exposed {
+            ip,
+            by: crate::app_config::ExposedBy::EnvVar,
+        });
+        let adoption = InheritedListener::new();
+        let refused = adopt_served(
+            &adoption,
+            || -> std::io::Result<std::os::fd::OwnedFd> {
+                Err(std::io::Error::other("standard input was read"))
+            },
+            host,
+            host.addr(8000),
+        );
+        let refusal = match refused {
+            Err(AppBindError::Jail(refusal)) => Some(refusal),
+            Err(AppBindError::Admission(_) | AppBindError::Bind(_)) | Ok(_) => None,
+        };
+        assert!(matches!(
+            refusal,
+            Some(JailListenRefusal::ExposedNotYetJailed {
+                by: crate::app_config::ExposedBy::EnvVar
+            })
+        ));
+        let text = refusal.map(|r| r.to_string()).unwrap_or_default();
+        assert!(text.contains(crate::app_config::HTTP_BIND_VAR), "{text}");
+        assert!(!text.contains("203.0.113.7"), "{text}");
+        // The refusal left the one adoption untaken.
+        let (listener, addr) = std_listener();
+        assert!(
+            adoption
+                .take(|| Ok(std::os::fd::OwnedFd::from(listener)), addr)
+                .is_ok()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn served_adoption_serves_on_the_inherited_listener() {
+        let (listener, addr) = std_listener();
+        let adoption = InheritedListener::new();
+        let served = adopt_served(
+            &adoption,
+            || Ok(std::os::fd::OwnedFd::from(listener)),
+            loopback(),
+            addr,
+        )
+        .expect("the inherited listener is adopted");
+        assert_eq!(served.local_addr().ok(), Some(addr));
+        let connect = tokio::time::timeout(DEADLINE, tokio::net::TcpStream::connect(addr));
+        let accept = tokio::time::timeout(DEADLINE, served.accept());
+        let (client, accepted) = tokio::join!(connect, accept);
+        assert!(matches!(client, Ok(Ok(_))));
+        assert!(matches!(accepted, Ok(Ok(_))));
     }
 }
 

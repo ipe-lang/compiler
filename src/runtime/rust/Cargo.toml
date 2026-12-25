@@ -215,9 +215,12 @@ gtk = { version = "0.18", optional = true }
 # descriptors (`/proc/self/fd` walk, `/dev/fd` probe) the floor marks close-on-exec.
 # `fs` backs `open`ing the pty replica and `scratch_core`'s `O_NOFOLLOW` open
 # and entry-owner facts (checked against `process`'s effective uid/gid); `std`
-# re-exports `OwnedFd`.
+# re-exports `OwnedFd`. `net` + `stdio`: a served app under `ipe release run`
+# checks that the descriptor on standard input is a listening TCP socket
+# (`socket_type`, `SO_ACCEPTCONN`) before serving on it, then points standard
+# input at `/dev/null` (`dup2_stdin`).
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["pty", "termios", "fs", "process", "std"] }
+rustix = { version = "1", features = ["pty", "termios", "fs", "process", "std", "net", "stdio"] }
 
 # tokio is native-only. Every tokio code path in this crate is already
 # `not(target_arch = "wasm32")`-gated at the use site (the wasm target drives
