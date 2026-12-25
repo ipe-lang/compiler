@@ -369,7 +369,6 @@ Ipe.Html.wbr
 Ipe.Http.HttpMethod
 Ipe.Http.HttpRequest
 Ipe.Http.HttpResponse
-Ipe.Http.RateLimit.allow
 Ipe.Http.RedirectPolicy
 Ipe.Http.Server.Stream.emit
 Ipe.Http.Server.Stream.finish
@@ -486,7 +485,6 @@ Ipe.Random.Generator.Generator
 Ipe.Secret.fromString
 Ipe.Secret.redacted
 Ipe.Secret.use
-Ipe.Server.RateLimit.allow
 Ipe.Server.Stream.emit
 Ipe.Server.Stream.finish
 Ipe.Server.Stream.stream
