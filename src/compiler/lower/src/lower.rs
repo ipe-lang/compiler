@@ -15976,7 +15976,7 @@ impl<'a> Lowerer<'a> {
 
     /// Record the solved type of `callee` when it heads a call sharing its span.
     ///
-    /// A desugared call (`a |= b` to `Ipe.Parser.ignore a b`) gives its head
+    /// A desugared call (a `do` bind to `Task.andThen`) gives its head
     /// the call's own span, so the region map's entry there is the call's
     /// result and the head's instantiation is lost. The type checker equates
     /// the head with `arg_1 -> ... -> arg_n -> result`, so that arrow, built

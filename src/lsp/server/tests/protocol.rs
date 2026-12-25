@@ -1074,3 +1074,91 @@ fn opening_a_stdlib_copy_keeps_the_served_project() {
     shut_down(&client, server);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `a |= b` desugars to a call whose head stands on the operator, so hovering
+/// `|=` answers the head's type at the operator's own range.
+#[test]
+#[allow(clippy::expect_used)] // one linear protocol script
+fn hover_on_a_parser_operator_answers_at_the_operator() {
+    const SOURCE: &str = "module Main exposing (main)\n\nimport Ipe.Io as Io\nimport Ipe.Parser as Parser exposing (Parser)\n\n\ncommaThenInt : Parser Int\ncommaThenInt =\n    Parser.symbol \",\" |= Parser.int\n\n\nmain : Task Error ()\nmain =\n    Io.println \"x\"\n";
+    let (server_side, client) = Connection::memory();
+    let server = std::thread::Builder::new()
+        .spawn(move || ipe_lsp_server::run_with_connection(&server_side, &FixtureLoader))
+        .expect("spawn test thread");
+    client
+        .sender
+        .send(Message::Request(Request::new(
+            RequestId::from(1),
+            "initialize".to_owned(),
+            serde_json::json!({ "capabilities": {} }),
+        )))
+        .expect("send initialize");
+    let _ = recv_response(&client, 1);
+    client
+        .sender
+        .send(Message::Notification(Notification::new(
+            "initialized".to_owned(),
+            serde_json::json!({}),
+        )))
+        .expect("send initialized");
+
+    let uri = format!("file://{VIRTUAL_PATH}");
+    client
+        .sender
+        .send(Message::Notification(Notification::new(
+            "textDocument/didOpen".to_owned(),
+            serde_json::json!({
+                "textDocument": {
+                    "uri": uri, "languageId": "ipe", "version": 1, "text": SOURCE
+                }
+            }),
+        )))
+        .expect("send didOpen");
+    let _ = await_diagnostics(&client, &uri, |diags| {
+        diags
+            .iter()
+            .all(|d| d.get("severity") != Some(&serde_json::json!(1)))
+    });
+
+    client
+        .sender
+        .send(Message::Request(Request::new(
+            RequestId::from(2),
+            "textDocument/hover".to_owned(),
+            serde_json::json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": 8, "character": 22 }
+            }),
+        )))
+        .expect("send hover");
+    let hover = recv_response(&client, 2);
+    assert_eq!(
+        hover.pointer("/range"),
+        Some(&serde_json::json!({
+            "start": { "line": 8, "character": 22 },
+            "end": { "line": 8, "character": 24 }
+        })),
+        "the operator carries the head's type: {hover}"
+    );
+
+    client
+        .sender
+        .send(Message::Request(Request::new(
+            RequestId::from(3),
+            "shutdown".to_owned(),
+            serde_json::Value::Null,
+        )))
+        .expect("send shutdown");
+    let _ = recv_response(&client, 3);
+    client
+        .sender
+        .send(Message::Notification(Notification::new(
+            "exit".to_owned(),
+            serde_json::Value::Null,
+        )))
+        .expect("send exit");
+    server
+        .join()
+        .expect("server thread joins")
+        .expect("server exits clean");
+}

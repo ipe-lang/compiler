@@ -8,9 +8,9 @@
 use std::collections::BTreeMap;
 
 use ipe_canon::asserted::AssertedPath;
-use ipe_canon::ast::{Def, Module, Type};
+use ipe_canon::ast::{Def, Expr_, Module, Type};
 use ipe_canon::{ModuleCatalog, ModuleExports, ModuleOrigin, canonicalise_module_in_project};
-use ipe_diagnostics::{DResult, Diagnostic, NameError};
+use ipe_diagnostics::{DResult, Diagnostic, NameError, Span};
 use ipe_intern::{Interner, Symbol};
 
 const LIB_UTIL: &str = "module Lib.Util exposing (..)\n\nf : Int -> Int\nf n =\n    n\n";
@@ -467,6 +467,47 @@ fn parser_operators_resolve_under_every_import_form() {
             let result = run_with_parser(&[], &src, &["Main"]);
             assert!(result.is_ok(), "{imports}{body}: {result:?}");
         }
+    }
+}
+
+/// The combinator call `|=` and `|.` desugar to stands on the whole
+/// expression, and its head on the operator alone.
+#[test]
+fn parser_operator_head_stands_on_the_operator() {
+    for operator in ["|=", "|."] {
+        let body = format!("\\p q -> p {operator} q");
+        let src = main_module("import Ipe.Parser\n", &body);
+        let spans = run_with_origins(
+            &[
+                (PARSER_STUB, ModuleOrigin::EmbeddedStdlib),
+                (&src, ModuleOrigin::User),
+            ],
+            &["Main"],
+        )
+        .ok()
+        .flatten()
+        .and_then(|(module, _)| {
+            let Def::Untyped { body, .. } = module.defs.first()? else {
+                return None;
+            };
+            let Expr_::Lambda(_, call) = &body.value else {
+                return None;
+            };
+            let Expr_::Call(head, _) = &call.value else {
+                return None;
+            };
+            let text = |span: Span| {
+                let lo = usize::try_from(span.lo).ok()?;
+                let hi = usize::try_from(span.hi).ok()?;
+                src.get(lo..hi).map(str::to_owned)
+            };
+            Some((text(head.span)?, text(call.span)?))
+        });
+        assert_eq!(
+            spans,
+            Some((operator.to_owned(), format!("p {operator} q"))),
+            "{body}"
+        );
     }
 }
 

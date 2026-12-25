@@ -409,7 +409,7 @@ main =
 }
 
 /// The prelude of the `Ipe.Parser` operator fixtures: `a |= b` desugars to
-/// `Ipe.Parser.ignore a b`, whose head carries the call's own span.
+/// `Ipe.Parser.ignore a b`, whose head stands on the operator.
 const PARSER_HEAD: &str = "module Main exposing (main)
 
 import Ipe.Io as Io

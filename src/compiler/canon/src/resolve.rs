@@ -7205,8 +7205,10 @@ fn combine_binop(
                 });
             }
             let fn_sym = interner.intern(func)?;
+            // The head stands on the operator: a region of its own, so the
+            // call's result type never overwrites the head's instance.
             let callee = Located::new(
-                span,
+                op.span,
                 canon::Expr_::VarTopLevel {
                     module: module_path,
                     name: fn_sym,
