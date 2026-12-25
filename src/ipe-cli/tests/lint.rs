@@ -368,6 +368,35 @@ fn deny_gate_exits_nonzero() -> TestResult {
     Ok(())
 }
 
+/// A tripped gate under `--json` is one record, its status `error`: the verdict
+/// is the record, so nothing else is written on either stream.
+#[test]
+fn a_tripped_gate_under_json_is_one_error_status_record() -> TestResult {
+    let dir = project(
+        "gatejson",
+        &[(
+            "Main.ipe",
+            "module Main exposing (render)\n\nrender : Bool -> Bool -> String\nrender a b =\n    \"x\"\n",
+        )],
+    )?;
+    std::fs::write(
+        dir.join("lint.ipe"),
+        "module Lint exposing (lint)\n\nlint = Lint.config |> Lint.deny \"adjacent-bools\"\n",
+    )?;
+    let (ok, stdout, stderr) = run_ipe_in(&dir, &["lint", "--json"])?;
+    assert!(!ok, "a tripped gate exits non-zero");
+    assert!(
+        stdout.starts_with(
+            "{\"schema\":\"ipe.cli.lint/2\",\"status\":\"error\",\"command\":\"lint\",\"payload\":{"
+        ),
+        "{stdout}"
+    );
+    assert!(stdout.contains("\"gate_tripped\":true"), "{stdout}");
+    assert_eq!(stdout.lines().count(), 1, "one record:\n{stdout}");
+    assert!(stderr.is_empty(), "the record is the verdict:\n{stderr}");
+    Ok(())
+}
+
 #[test]
 fn unknown_rule_in_config_fails_closed() -> TestResult {
     let dir = scratch("badcfg")?;

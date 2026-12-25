@@ -10,4 +10,4 @@ ipe type-check [<path>]
 
 ## Options
 
-- `[--json]` — emit each diagnostic as a stable JSON object (one per line) on stderr; success is the shared JSON envelope on stdout
+- `[--json]` — emit one JSON envelope: success on stdout, a diagnostic on stderr under `payload.diagnostic`

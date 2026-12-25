@@ -824,21 +824,22 @@ impl From<delivery::DeliveryError> for CliError {
 /// return [`CliError::DiagnosticJsonEmitted`] so the caller exits non-zero with
 /// nothing more printed.
 ///
-/// This is the single machine-error routing point for the machine-mode command
-/// bodies (`type-check`, `build`, `run`). It closes the disclosure class every
-/// one of them shared: under a machine format NO error may fall through to the
+/// This is the single machine-error routing point, for a command body and for
+/// the top-level [`crate::report_failure`] alike. It closes the disclosure class
+/// they share: under a machine format NO error may fall through to the
 /// human [`crate::screen::report_error`] on the top-level path — a framed
 /// banner in a `--json` or `--plain` stream is exactly the leak this unification
 /// prevents.
 ///
-/// * A `Pipeline` compile diagnostic under `--json` keeps its established rich
-///   schema ([`render_json`]) — `code`, `severity`, spans, hints — a shape
-///   downstream consumers already parse.
-/// * Every other case renders through the shared
-///   [`machine_output::machine_error`]: the `--json` error envelope, or the
-///   `--plain` flush-left reason. Either way the message is the error's curated
-///   `Display` text, ANSI/control-stripped — never a raw internal string and
+/// * Every case renders through the shared [`machine_output`] envelope: the
+///   `--json` error record, or the `--plain` flush-left reason. The message is
+///   [`machine_reason`], ANSI/control-stripped — never a raw internal string and
 ///   never the human banner.
+/// * A `Pipeline` compile diagnostic under `--json` also carries its structured
+///   form ([`render_json`]) — `code`, `severity`, spans, hints — as
+///   `payload.diagnostic`.
+/// * A silent error is a sentinel whose record is already written, so nothing
+///   is added to the stream.
 ///
 /// The rendering is written to stderr (a machine failure keeps stdout clean) as
 /// best-effort — if stderr is closed the process still exits non-zero via the
@@ -849,9 +850,23 @@ pub fn emit_machine_error(
     err: &CliError,
 ) -> CliError {
     use crate::cli_args::OutputFormat;
+    if err.to_string().is_empty() {
+        return CliError::DiagnosticJsonEmitted;
+    }
     let rendered = match err {
         CliError::Pipeline { file, src, diag } if format == OutputFormat::Json => {
-            render_json(diag, &file.to_string_lossy(), src)
+            machine_output::machine_error_with(
+                format,
+                command,
+                err.machine_kind(),
+                &machine_reason(format, err),
+                &[(
+                    "diagnostic",
+                    render_json(diag, &file.to_string_lossy(), src)
+                        .trim_end()
+                        .to_owned(),
+                )],
+            )
         }
         CliError::DocNotFound { miss } => crate::doc_pick::machine_miss(
             format,
@@ -860,11 +875,36 @@ pub fn emit_machine_error(
             &text::doc_miss_headline(miss),
             miss,
         ),
-        _ => machine_output::machine_error(format, command, err.machine_kind(), &err.to_string()),
+        _ => machine_output::machine_error(
+            format,
+            command,
+            err.machine_kind(),
+            &machine_reason(format, err),
+        ),
     };
     // Best-effort write; if stderr is closed we still exit non-zero.
     let _ = crate::progress::Door::Stderr.write_all(rendered.as_bytes());
     CliError::DiagnosticJsonEmitted
+}
+
+/// The reason a machine failure carries.
+///
+/// These are the error's own words, never the screen its `Display` pairs them
+/// with for a person (a help page, a source snippet).
+fn machine_reason(format: crate::cli_args::OutputFormat, err: &CliError) -> String {
+    match err {
+        CliError::CommandUsage { reason, .. } => reason.as_str().to_owned(),
+        CliError::UnknownCommand { attempted } => {
+            text::cli_unknown_command_line(attempted).to_string()
+        }
+        CliError::UnknownGroupSub { group, attempted } => {
+            text::cli_unknown_group_verb(group, attempted).to_string()
+        }
+        CliError::Pipeline { src, diag, .. } if format == crate::cli_args::OutputFormat::Json => {
+            ipe_diagnostics::plain_message(diag, src)
+        }
+        _ => err.to_string(),
+    }
 }
 
 impl CliError {

@@ -6,7 +6,7 @@ ipe clean
 
 ## Options
 
-- `[--json]` — emit the result as JSON ({"schema":"ipe.cli.clean/1","removed":[…]})
+- `[--json]` — emit one `ipe.cli.clean/2` envelope (payload {"removed":[…]})
 - `[--plain]` — print one removed path per line, flush-left
 
 ## Output

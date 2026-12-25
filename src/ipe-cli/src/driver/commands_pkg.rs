@@ -8,6 +8,7 @@ use super::{
     runtime_context_for_message, working_dir, write_emitted_project,
 };
 use crate::cargo_step::{CargoOutput, CargoTarget, TestRunKey, Verbosity};
+use crate::machine_output::{MachineOutput, MachineStatus};
 use crate::output_dir::held::{BACKUP_SLOTS, BackedUp, HeldDir, RelativeLeaf};
 use crate::output_dir::{
     EmitTarget, OutputArea, OutputRoot, OwnedDir, ProjectPaths, ReleaseMember,
@@ -2222,30 +2223,38 @@ pub const fn test_stage_failure(err: &CliError) -> &'static str {
     }
 }
 
-/// `ipe test --json`: run the tests and emit a compact verdict object to stdout.
+/// `ipe test --json`: run the tests and emit one `ipe.cli.test/1` envelope to
+/// stdout.
 ///
 /// The test binary's own human `N passed, M failed` summary is routed to stderr
 /// (via [`TestStdio::Quiet`]) so stdout carries exactly one JSON line a consumer
-/// can parse. A failing case still exits non-zero: the verdict object is written,
-/// then the already-emitted sentinel drives the exit without a second message.
+/// can parse. A failing case still exits non-zero: the record is written with
+/// status `error`, then the already-emitted sentinel drives the exit without a
+/// second message.
 pub fn run_test_json(path: Option<&str>) -> Result<(), CliError> {
     use cli_args::json;
 
-    let verdict = |result: &str| json::object(&[("result", json::string(result))]);
+    let record = |status: MachineStatus, payload: &[(&str, String)]| {
+        emit_record(status, "ipe.cli.test/1", "test", json::object(payload));
+    };
+    let passed = |result: &str| record(MachineStatus::Ok, &[("result", json::string(result))]);
     match run_project_tests_with(&working_dir()?, path, TestStdio::Quiet) {
         Ok(TestOutcome::AllPassed) => {
-            json_line(&verdict("passed"));
+            passed("passed");
             Ok(())
         }
         Ok(TestOutcome::NoTestEntry) => {
-            json_line(&verdict("no-tests"));
+            passed("no-tests");
             Ok(())
         }
         Err(CliError::TestFailed { code }) => {
-            json_line(&json::object(&[
-                ("result", json::string("failed")),
-                ("exitCode", code.to_string()),
-            ]));
+            record(
+                MachineStatus::Error,
+                &[
+                    ("result", json::string("failed")),
+                    ("exitCode", code.to_string()),
+                ],
+            );
             Err(CliError::DiagnosticJsonEmitted)
         }
         // A build/toolchain error is not a test verdict — surface it as itself.
@@ -2304,10 +2313,10 @@ pub fn run_verify(rest: &[String]) -> Result<(), CliError> {
     Ok(())
 }
 
-/// `ipe verify --json`: run the gate and emit a single compact verdict object to
-/// stdout — `{"result":"passed","stages":N}` on a clean run, or
-/// `{"result":"failed","stage":"<name>"}` at the first failing stage (then a
-/// non-zero exit via the already-emitted sentinel).
+/// `ipe verify --json`: run the gate and emit one `ipe.cli.verify/1` envelope to
+/// stdout. Its payload is `{"result":"passed","stages":N}` on a clean run, or
+/// `{"result":"failed","stage":"<name>"}` under status `error` at the first
+/// failing stage (then a non-zero exit via the already-emitted sentinel).
 ///
 /// Each stage runs in a machine-quiet form so stdout carries EXACTLY the verdict
 /// line: the type-check core prints nothing, the build banner and any stage
@@ -2322,25 +2331,35 @@ pub fn run_verify_json(path: Option<&str>) -> Result<(), CliError> {
         ("test", verify_test_quiet),
     ];
 
+    let record = |status: MachineStatus, payload: &[(&str, String)]| {
+        emit_record(status, "ipe.cli.verify/1", "verify", json::object(payload));
+    };
     for (name, stage) in stages {
         if stage(path).is_err() {
-            json_line(&json::object(&[
-                ("result", json::string("failed")),
-                ("stage", json::string(name)),
-            ]));
+            record(
+                MachineStatus::Error,
+                &[
+                    ("result", json::string("failed")),
+                    ("stage", json::string(name)),
+                ],
+            );
             return Err(CliError::DiagnosticJsonEmitted);
         }
     }
-    json_line(&json::object(&[
-        ("result", json::string("passed")),
-        ("stages", stages.len().to_string()),
-    ]));
+    record(
+        MachineStatus::Ok,
+        &[
+            ("result", json::string("passed")),
+            ("stages", stages.len().to_string()),
+        ],
+    );
     Ok(())
 }
 
-/// Write one machine JSON object to stdout as its own line.
-fn json_line(object: &str) {
-    crate::screen::emit_machine(crate::screen::Stream::Stdout, &format!("{object}\n"));
+/// Write one machine record to stdout as its own line.
+fn emit_record(status: MachineStatus, schema: &str, command: &str, payload: String) {
+    let record = MachineOutput::report(status, schema, command, payload);
+    crate::screen::emit_machine(crate::screen::Stream::Stdout, &record.render_json());
 }
 
 /// The type-check stage in machine-quiet form: the same source-graph type-check
@@ -3289,7 +3308,7 @@ fn upgrade_agents_plain(outcome: &crate::agents_guide::UpgradeOutcome) -> String
     }
 }
 
-/// The `--json` object of an `ipe upgrade --agents` outcome.
+/// The `--json` record of an `ipe upgrade --agents` outcome.
 fn upgrade_agents_json(outcome: &crate::agents_guide::UpgradeOutcome) -> String {
     use crate::agents_guide::{FILE_NAME, UpgradeOutcome};
     let (tag, from, backup) = match outcome {
@@ -3305,7 +3324,7 @@ fn upgrade_agents_json(outcome: &crate::agents_guide::UpgradeOutcome) -> String 
         "backup": backup,
         "ipe": version_check::current_version().to_string(),
     });
-    format!("{object}\n")
+    MachineOutput::ok("ipe.cli.upgrade-agents/1", "upgrade", object.to_string()).render_json()
 }
 
 /// The installer hand-off `ipe upgrade` performs, as a shell command a user can run by hand.
@@ -3535,8 +3554,9 @@ pub const fn check_exit_code(action: &version_check::UpgradeAction) -> i32 {
 /// Render the upgrade status in `--plain` or `--json` format.
 ///
 /// `upgraded` is `true` when the installer was actually run this session,
-/// yielding `"action":"upgraded"` in JSON rather than `"checked"`.
-/// Neither format ever prompts.
+/// yielding `"action":"upgraded"` in JSON rather than `"checked"`. JSON is one
+/// `ipe.cli.upgrade/1` envelope, its status `error` when the feed is
+/// unreachable. Neither format ever prompts.
 pub fn render_upgrade(
     check: &version_check::VersionCheck,
     action: &version_check::UpgradeAction,
@@ -3581,7 +3601,14 @@ pub fn render_upgrade(
                 ),
                 ("action", cli_args::json::string(action_str)),
             ]);
-            format!("{obj}\n")
+            let reached = !matches!(action, version_check::UpgradeAction::Unreachable);
+            MachineOutput::report(
+                MachineStatus::of(reached),
+                "ipe.cli.upgrade/1",
+                "upgrade",
+                obj,
+            )
+            .render_json()
         }
         Plain => match action {
             version_check::UpgradeAction::UpToDate => format!("ipe {cur} up-to-date\n"),
@@ -6959,8 +6986,13 @@ mod upgrade_agents_tests {
             upgrade_agents_plain(&outcome),
             "replaced .ipe-backup/AGENTS.md.bak\n"
         );
-        let json: serde_json::Value =
+        let record: serde_json::Value =
             serde_json::from_str(&upgrade_agents_json(&outcome)).expect("one JSON object");
+        assert_eq!(
+            record.get("schema"),
+            Some(&serde_json::Value::from("ipe.cli.upgrade-agents/1"))
+        );
+        let json = record.get("payload").expect("an enveloped record");
         assert_eq!(
             json.get("outcome"),
             Some(&serde_json::Value::from("replaced"))

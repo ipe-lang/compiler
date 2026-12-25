@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use crate::CliError;
 use crate::cli_args::{self, OutputFormat};
+use crate::machine_output::MachineOutput;
 use crate::screen::{self, Screen, Stream, Tone};
 use crate::style;
 use crate::text;
@@ -94,7 +95,7 @@ pub(crate) fn parse_clean_args(rest: &[String]) -> Result<CleanArgs, CliError> {
 /// current directory. Prints one line per removed directory and a closing
 /// summary.
 ///
-/// `--json` emits `{"schema":"ipe.cli.clean/1","removed":[…]}`.
+/// `--json` emits one `ipe.cli.clean/2` envelope with payload `{"removed":[…]}`.
 /// `--plain` prints one removed path per line, flush-left.
 ///
 /// # Errors
@@ -415,7 +416,7 @@ fn remove_generated_dir(root: &Path, generated: &Generated) -> Result<Vec<String
 
 /// Print the removal result in the requested format.
 ///
-/// `--json` emits `{"schema":"ipe.cli.clean/1","removed":[…]}`.
+/// `--json` emits one `ipe.cli.clean/2` envelope with payload `{"removed":[…]}`.
 /// `--plain` prints one removed path per line, flush-left, with no summary.
 /// Human (default) prints a decorated frame with a one-line count.
 fn print_summary(removed: &[String], format: OutputFormat) {
@@ -424,11 +425,9 @@ fn print_summary(removed: &[String], format: OutputFormat) {
         Json => {
             use crate::cli_args::json;
             let items: Vec<String> = removed.iter().map(|s| json::string(s)).collect();
-            let payload = json::object(&[
-                ("schema", json::string("ipe.cli.clean/1")),
-                ("removed", json::array(&items)),
-            ]);
-            screen::emit_machine(Stream::Stdout, &format!("{payload}\n"));
+            let payload = json::object(&[("removed", json::array(&items))]);
+            let record = MachineOutput::ok("ipe.cli.clean/2", "clean", payload);
+            screen::emit_machine(Stream::Stdout, &record.render_json());
         }
         Plain => {
             let mut lines = String::new();

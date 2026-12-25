@@ -8,7 +8,7 @@ ipe health
 
 - `[--yes|-y]` — apply every suggested fix without prompting (for CI / provisioning)
 - `[--plain]` — print one status record per line, flush-left (never mutates)
-- `[--json]` — print the report as JSON for jq (never mutates)
+- `[--json]` — print the report as one JSON envelope for jq (never mutates)
 
 ## Output
 

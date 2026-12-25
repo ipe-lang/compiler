@@ -60,6 +60,7 @@ use ipe_ir::Capability;
 use crate::CliError;
 use crate::cli_args::OutputFormat;
 use crate::index::Sha256Hex;
+use crate::machine_output::{MachineOutput, MachineStatus};
 use crate::project::{ModuleSources, PackageSnapshot, ProjectManifest};
 use crate::project_root::{EntrySet, Located, NonEmpty, entry_set};
 use crate::published_version::PublishedVersion;
@@ -627,20 +628,24 @@ fn reprove_tree(snapshot: &PackageSnapshot) -> Result<Sha256Hex, CliError> {
     }
 }
 
-/// Emit the compact JSON audit verdict to stdout, then map a rejection to the
-/// already-emitted sentinel so the process still exits non-zero without printing
-/// a second human message. On a pass, the object records the certified verdict
-/// and the Tier-2 disposition; on a reject, `certified` is `false` and `reason`
-/// carries the failing check's one-line message.
+/// Emit the audit verdict to stdout as one `ipe.cli.package-audit/1` envelope,
+/// then map a rejection to the already-emitted sentinel so the process still
+/// exits non-zero without printing a second message. On a pass, the payload
+/// records the certified verdict and the Tier-2 disposition; on a reject, the
+/// status is `error`, `certified` is `false` and `reason` carries the failing
+/// check's one-line message.
 fn emit_audit_json(
     name: &str,
     version: &str,
     outcome: Result<AuditedPackage, CliError>,
 ) -> Result<AuditedPackage, CliError> {
-    crate::screen::emit_machine(
-        crate::screen::Stream::Stdout,
-        &format!("{}\n", audit_verdict_json(name, version, &outcome)),
+    let record = MachineOutput::report(
+        MachineStatus::of(outcome.is_ok()),
+        "ipe.cli.package-audit/1",
+        "package",
+        audit_verdict_json(name, version, &outcome),
     );
+    crate::screen::emit_machine(crate::screen::Stream::Stdout, &record.render_json());
 
     // On a reject the verdict object was already written to stdout; the
     // sentinel makes the exit non-zero with nothing more printed.

@@ -401,8 +401,10 @@ fn doc_lookup_diagnostic_json_emits_object() {
     assert!(r.ok, "ipe doc IPE-L0131 --json must succeed: {}", r.stderr);
     let out = r.stdout.trim();
     assert!(
-        out.starts_with("{\"kind\":"),
-        "json must start with {{\"kind\":, got: {out:?}"
+        out.starts_with(
+            "{\"schema\":\"ipe.cli.doc-entry/1\",\"status\":\"ok\",\"command\":\"doc\",\"payload\":{\"kind\":"
+        ),
+        "json must be the doc-entry envelope, got: {out:?}"
     );
     assert!(
         out.contains("\"key\":") && out.contains("\"title\":") && out.contains("\"body\":"),
@@ -891,7 +893,12 @@ fn doc_list_json_is_compact() {
     let r = run(&["doc", "list", "--json"]);
     assert!(r.ok, "doc list --json must succeed, got:\n{}", r.stderr);
     let line = r.stdout.trim();
-    assert!(line.starts_with("{\"modules\":["), "shape, got:\n{line}");
+    assert!(
+        line.starts_with(
+            "{\"schema\":\"ipe.cli.doc-list/1\",\"status\":\"ok\",\"command\":\"doc\",\"payload\":{\"modules\":["
+        ),
+        "shape, got:\n{line}"
+    );
     assert!(
         !line.contains(", "),
         "the JSON array must be compact (no comma-space), got:\n{line}"
@@ -900,7 +907,7 @@ fn doc_list_json_is_compact() {
 
 // ---- machine-flag breadth --------------------------------------------------
 
-/// `ipe fmt --check --json` emits a compact `{"unformatted":[…]}` verdict. A
+/// `ipe fmt --check --json` emits one compact `ipe.cli.fmt/1` envelope. A
 /// freshly-formatted file is a clean empty array (exit 0); an unformatted file
 /// is listed (exit non-zero). Both are byte-compact.
 #[test]
@@ -920,7 +927,10 @@ fn fmt_check_json_emits_compact_verdict() {
         "a formatted file passes --check, got:\n{}",
         clean.stderr
     );
-    assert_eq!(clean.stdout.trim(), "{\"unformatted\":[]}");
+    assert_eq!(
+        clean.stdout.trim(),
+        "{\"schema\":\"ipe.cli.fmt/1\",\"status\":\"ok\",\"command\":\"fmt\",\"payload\":{\"unformatted\":[]}}"
+    );
 
     // Now restore the raw (unformatted) fixture and confirm the verdict lists
     // the file, compact, exit non-zero.
@@ -929,8 +939,16 @@ fn fmt_check_json_emits_compact_verdict() {
     assert!(!dirty.ok, "an unformatted file fails --check");
     let line = dirty.stdout.trim();
     assert!(
-        line.starts_with("{\"unformatted\":[\"") && !line.contains(", "),
+        line.starts_with(
+            "{\"schema\":\"ipe.cli.fmt/1\",\"status\":\"error\",\"command\":\"fmt\",\"payload\":{\"unformatted\":[\""
+        ) && !line.contains(", "),
         "dirty verdict lists the file, compact, got:\n{line}"
+    );
+    assert_eq!(line.lines().count(), 1, "one record:\n{line}");
+    assert!(
+        dirty.stderr.is_empty(),
+        "the record is the verdict:\n{}",
+        dirty.stderr
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -1114,13 +1132,19 @@ fn agents_never_reaches_the_feed() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// `--json` is one object of the documented keys; `--plain` is one line; neither is framed.
+/// `--json` is one envelope of the documented payload keys; `--plain` is one line; neither is
+/// framed.
 #[test]
 fn agents_machine_output() {
     let dir = guide_project("machine");
     let r = run_in(&dir, &["upgrade", "--agents", "--json"]);
     assert!(r.ok, "stderr: {}", r.stderr);
-    let json: serde_json::Value = serde_json::from_str(&r.stdout).expect("one JSON object");
+    let record: serde_json::Value = serde_json::from_str(&r.stdout).expect("one JSON object");
+    assert_eq!(
+        record.get("schema"),
+        Some(&serde_json::Value::from("ipe.cli.upgrade-agents/1"))
+    );
+    let json = record.get("payload").expect("an enveloped record");
     let mut keys: Vec<&str> = json
         .as_object()
         .map(|object| object.keys().map(String::as_str).collect())
@@ -1150,4 +1174,39 @@ fn help_upgrade_names_upgrade_hint() {
         "stdout: {}",
         r.stdout
     );
+}
+
+// ---- refusals under a machine format ---------------------------------------
+
+/// A refusal no command body reaches is still one `ipe.cli.error/1` record on
+/// stderr, never the help page or the human frame.
+#[test]
+fn a_refused_invocation_under_json_is_one_error_record() {
+    let cases: [(&[&str], &str); 3] = [
+        (&["no-such-command", "--json"], "ipe"),
+        (&["clean", "--json", "--no-such-flag"], "clean"),
+        (&["fmt", "--json", "--no-such-flag"], "fmt"),
+    ];
+    for (args, command) in cases {
+        let r = run(args);
+        assert!(!r.ok, "{args:?} must be refused");
+        assert!(r.stdout.is_empty(), "{args:?}:\n{}", r.stdout);
+        assert_eq!(r.stderr.lines().count(), 1, "{args:?}:\n{}", r.stderr);
+        let record: serde_json::Value =
+            serde_json::from_str(r.stderr.trim()).expect("one JSON object");
+        assert_eq!(
+            record.get("schema"),
+            Some(&serde_json::Value::from("ipe.cli.error/1")),
+            "{args:?}:\n{}",
+            r.stderr
+        );
+        assert_eq!(
+            record.get("status"),
+            Some(&serde_json::Value::from("error"))
+        );
+        assert_eq!(
+            record.get("command"),
+            Some(&serde_json::Value::from(command))
+        );
+    }
 }

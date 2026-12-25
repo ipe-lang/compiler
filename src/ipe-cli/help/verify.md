@@ -10,4 +10,4 @@ ipe verify [<path>]
 
 ## Options
 
-- `[--json]` — emit a compact gate verdict on stdout ({"result":…}; non-zero exit at the first failing stage)
+- `[--json]` — emit one `ipe.cli.verify/1` envelope on stdout (payload {"result":…}; non-zero exit at the first failing stage)

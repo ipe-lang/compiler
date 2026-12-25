@@ -362,6 +362,7 @@ fn report_check(
     format: crate::cli_args::OutputFormat,
 ) -> Result<(), CliError> {
     use crate::cli_args::{OutputFormat, json};
+    use crate::machine_output::{MachineOutput, MachineStatus};
 
     match format {
         OutputFormat::Json => {
@@ -370,8 +371,13 @@ fn report_check(
                 .map(|p| p.display().to_string())
                 .collect();
             let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
-            let payload = json::object(&[("unformatted", json::string_array(&refs))]);
-            crate::screen::emit_machine(crate::screen::Stream::Stdout, &format!("{payload}\n"));
+            let record = MachineOutput::report(
+                MachineStatus::of(unformatted.is_empty()),
+                "ipe.cli.fmt/1",
+                "fmt",
+                json::object(&[("unformatted", json::string_array(&refs))]),
+            );
+            crate::screen::emit_machine(crate::screen::Stream::Stdout, &record.render_json());
             if unformatted.is_empty() {
                 Ok(())
             } else {

@@ -43,11 +43,12 @@
 //!   any project modules found at `PATH`.
 //! * `ipe doc list [--plain|--json]` — list all stdlib modules (and project modules),
 //!   one per line. Default: guttered human output; `--plain`: bare names; `--json`:
-//!   `{"modules":[…]}`. The former `--list` flag is a deprecated alias that still
-//!   works and prints a notice pointing at `list`.
+//!   one `ipe.cli.doc-list/1` envelope with payload `{"modules":[…]}`. The former
+//!   `--list` flag is a deprecated alias that still works and prints a notice
+//!   pointing at `list`.
 //! * `ipe doc <MODULE> [--plain|--json]` — dump one module's exposed types, values, and
 //!   functions with their type signatures (e.g. `ipe doc Ipe.List`). Default: human;
-//!   `--plain`: flush-left; `--json`: stable structured record.
+//!   `--plain`: flush-left; `--json`: one `ipe.cli.doc-module/1` envelope.
 //! * `ipe doc serve [PATH] [--port N]` — build the HTML site and preview it
 //!   read-only on `http://127.0.0.1:<port>` (loopback only; the port defaults to
 //!   an auto-selected free one).
@@ -133,6 +134,7 @@ use crate::doc_pick::Pick;
 use crate::doc_search::{Closeness, DocMiss, DocQuery, MAX_QUERY_CHARS, QueryRefusal, Ranked};
 use crate::doc_signature::WrittenSignatures;
 use crate::doc_term::{ServedName, SyntaxToken, TermShape, is_module_name};
+use crate::machine_output::MachineOutput;
 use crate::progress::{Indicator, Mode};
 use crate::project_root::{ProjectRoot, RootArg};
 use crate::text;
@@ -1059,7 +1061,9 @@ fn render_hit(hit: Hit<'_>, format: OutputFormat) {
                 OutputFormat::Plain => {
                     emit_machine(Stream::Stdout, render_doc_entry_plain(entry).as_str());
                 }
-                OutputFormat::Json => emit_machine(Stream::Stdout, &render_doc_entry_json(entry)),
+                OutputFormat::Json => {
+                    emit_doc_record("ipe.cli.doc-entry/1", &render_doc_entry_json(entry));
+                }
                 OutputFormat::Human => show_doc_page(
                     &crate::style::TerminalLine::sanitize(&entry.source_key),
                     Some(entry_kind_label(&entry.kind)),
@@ -1514,11 +1518,10 @@ fn render_shown(shown: &ShownMember<'_>, module: &str, member: &str, format: Out
     use crate::screen::{Stream, emit_machine};
     match format {
         OutputFormat::Plain => emit_machine(Stream::Stdout, member_plain(shown).as_str()),
-        OutputFormat::Json => {
-            let mut out = member_json(&shown.key, module, member, &shown.signature, shown.comment);
-            out.push('\n');
-            emit_machine(Stream::Stdout, &out);
-        }
+        OutputFormat::Json => emit_doc_record(
+            "ipe.cli.doc-member/1",
+            &member_json(&shown.key, module, member, &shown.signature, shown.comment),
+        ),
         OutputFormat::Human => show_doc_page(
             &crate::style::TerminalLine::sanitize(&shown.heading),
             None,
@@ -1925,13 +1928,25 @@ fn run_type_search(
             }
         }
         OutputFormat::Json => {
-            crate::screen::emit_machine(
-                crate::screen::Stream::Stdout,
-                &format!("{}\n", render_type_matches_json(&hits)),
-            );
+            let matches = render_type_matches_json(&hits);
+            let payload = crate::cli_args::json::object(&[("matches", matches)]);
+            emit_doc_record("ipe.cli.doc-matches/1", &payload);
         }
     }
     Ok(())
+}
+
+/// Write one `ipe doc --json` record to stdout: `payload`, a JSON object, in the
+/// shared envelope under `schema`.
+fn emit_doc_record(schema: &str, payload: &str) {
+    let record = MachineOutput::ok(schema, "doc", on_one_line(payload));
+    crate::screen::emit_machine(crate::screen::Stream::Stdout, &record.render_json());
+}
+
+/// `json` on one line. Every JSON string escapes its line breaks, so a break and
+/// the indentation beside it are only layout.
+fn on_one_line(json: &str) -> String {
+    json.lines().map(str::trim).collect()
 }
 
 /// Render a [`crate::doc_bundle::DocEntry`] per the requested output format.
@@ -1952,7 +1967,7 @@ fn render_bundle_entry(entry: &crate::doc_bundle::DocEntry, format: OutputFormat
                 entry.title.as_str(),
                 entry.body.as_str(),
             );
-            emit_machine(Stream::Stdout, &out);
+            emit_doc_record("ipe.cli.doc-entry/1", &out);
         }
         OutputFormat::Human => show_doc_page(
             &crate::style::TerminalLine::sanitize(&entry.key),
@@ -3081,7 +3096,8 @@ fn build_kernel_module_docs() -> Result<BTreeMap<String, ModuleDoc>, CliError> {
 /// `--list` output:
 /// * Human (default): guttered module names with a header.
 /// * `--plain`: one bare module name per line, no framing.
-/// * `--json`: `{"modules":["Ipe.List","Ipe.String",…]}`.
+/// * `--json`: one `ipe.cli.doc-list/1` envelope with payload
+///   `{"modules":["Ipe.List","Ipe.String",…]}`.
 ///
 /// # Errors
 /// The refusal of a package or named tree that cannot be read.
@@ -3123,7 +3139,7 @@ fn list_modules(
                 "modules",
                 crate::cli_args::json::string_array(&names),
             )]);
-            emit_machine(Stream::Stdout, &format!("{out}\n"));
+            emit_doc_record("ipe.cli.doc-list/1", &out);
         }
         OutputFormat::Human => {
             // A project module name comes from a file name: each is shown as one inert line
@@ -3588,8 +3604,7 @@ fn render_query_module(module: &ModuleDoc, format: OutputFormat) {
         OutputFormat::Json => {
             let mut out = String::new();
             render_module_json(&mut out, module, &index);
-            out.push('\n');
-            crate::screen::emit_machine(crate::screen::Stream::Stdout, &out);
+            emit_doc_record("ipe.cli.doc-module/1", &out);
         }
         OutputFormat::Human => {
             render_module_human(module, &index);
