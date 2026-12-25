@@ -1,0 +1,286 @@
+-- | A SQL database: connect, run parameterised statements, and decode rows.
+--
+-- Every query is a `Task`. Values never go into SQL text: statements use `?`
+-- placeholders, filled from a list of parameters, so input cannot change what a
+-- statement does.
+--
+-- ```ipe
+-- import Ipe.Db as Db
+-- import Ipe.Db.Decode
+-- import Ipe.Io as Io
+-- import Ipe.String as String
+-- import Ipe.Task as Task
+--
+--
+-- main : Task Error ()
+-- main =
+--     do
+--         db <- Db.connect ()
+--         _ <- Db.exec db "CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)" []
+--         _ <- Db.exec db "INSERT INTO notes (body) VALUES (?)" [ SqlString "hello" ]
+--         bodies <- Db.queryDecode db "SELECT body FROM notes" [] (Db.Decode.string "body")
+--         Io.println (String.join "\n" bodies)
+-- ```
+--
+-- The database is SQLite unless `package.ipe` selects PostgreSQL. `connect` opens
+-- the one named by `DATABASE_URL`, else by the `url` setting, else the file
+-- `ipe.db` in the working directory.
+--
+-- For records stored as rows, with queries and access rules checked by the
+-- compiler, prefer `Ipe.Db.Store`; it is built on this module.
+--
+-- Table and column names given as strings may hold only ASCII letters, digits
+-- and `_`, cannot start with a digit, and cannot be SQL keywords such as
+-- `NULL`. Anything else is an `Err`, before any SQL runs.
+module Db exposing
+    ( connect
+    , open
+    , close
+    , url
+    , exec
+    , queryDecode
+    , queryDecodeOn
+    , insertRow
+    , getById
+    , getByIdOn
+    , updateById
+    , deleteById
+    , findOneByField
+    , findManyByField
+    , findByConditions
+    , insertFields
+    , updateFields
+    , insertFieldsReturning
+    , upsertFields
+    , findWhere
+    , findWhereOn
+    , findWhereMasked
+    , updateWhere
+    , deleteWhere
+    , findJoin
+    , findJoinOrdered
+    , findProjection
+    , findProjectionOrdered
+    , withTransaction
+    , migrate
+    , defaultMigration
+    )
+
+
+import Ipe.Ffi.Kernel as Kernel
+
+
+-- | Open the app's database.
+--
+-- It dials `DATABASE_URL`, else the `url` setting, else `ipe.db` in the working
+-- directory (a local server when the app selects PostgreSQL), and warns once
+-- when it falls back. A `DATABASE_URL` that is set but empty or malformed is an
+-- `Err`; it never falls back.
+connect =
+    Kernel.kernel "Db_connect"
+
+
+-- | Open the database at a location from `Ipe.Db.Location`: a file, memory, or a
+-- `Ipe.Db.Dsn`.
+--
+-- The location's engine must be the one the app is built for.
+open =
+    Kernel.kernel "Db_open"
+
+
+-- | Close a connection, once the queries already running have finished.
+close =
+    Kernel.kernel "Db_close"
+
+
+-- | A setting naming the database URL, used when `DATABASE_URL` is unset.
+--
+-- The URL is a `Secret`, since it usually carries a password.
+url =
+    Kernel.kernel "Db_url"
+
+
+-- | Run a statement that returns no rows, and give the number of rows affected.
+--
+-- Parameters fill the `?` placeholders in order.
+exec =
+    Kernel.kernel "Db_exec"
+
+
+-- | Run a query and decode each row with an `Ipe.Db.Decode` decoder.
+--
+-- A `NULL` column stays null for the decoder. The first row that fails to decode
+-- fails the whole query.
+queryDecode =
+    Kernel.kernel "Db_queryDecode"
+
+
+-- | Like `queryDecode`, on an external `Connection` given by `Ipe.Db.Unsafe`.
+queryDecodeOn =
+    Kernel.kernel "Db_queryDecodeOn"
+
+
+-- | Insert one row from a dictionary of column names to text values, and give the
+-- new row's integer key.
+--
+-- An empty dictionary is an `Err`, as is a table without an integer key: use
+-- `insertFieldsReturning` for those.
+insertRow =
+    Kernel.kernel "Db_insertRow"
+
+
+-- | The row whose `id` column equals a value, if there is one.
+--
+-- The row is a dictionary from column name to its text, `Nothing` for `NULL`.
+getById =
+    Kernel.kernel "Db_getById"
+
+
+-- | Like `getById`, on an external `Connection` given by `Ipe.Db.Unsafe`.
+getByIdOn =
+    Kernel.kernel "Db_getByIdOn"
+
+
+-- | Change the columns of the row whose `id` matches, and give the number of rows
+-- changed.
+updateById =
+    Kernel.kernel "Db_updateById"
+
+
+-- | Delete the row whose `id` matches, and give the number of rows deleted.
+deleteById =
+    Kernel.kernel "Db_deleteById"
+
+
+-- | The first row where a column equals a value, if there is one.
+findOneByField =
+    Kernel.kernel "Db_findOneByField"
+
+
+-- | Every row where a column equals a value.
+findManyByField =
+    Kernel.kernel "Db_findManyByField"
+
+
+-- | Every row that matches all the column-value pairs of a dictionary.
+--
+-- An empty dictionary is an `Err`, so no call reads a whole table by accident.
+findByConditions =
+    Kernel.kernel "Db_findByConditions"
+
+
+-- | Insert one row from typed values, and give its integer key.
+--
+-- A column given `OmitField` is left out and takes its default.
+insertFields =
+    Kernel.kernel "Db_insertFields"
+
+
+-- | Update the rows matching the first list of column values, setting the fields
+-- of the second; give the number of rows changed.
+--
+-- A column given `OmitField` is left unchanged. An empty match list is an `Err`,
+-- so no call rewrites a whole table by accident.
+updateFields =
+    Kernel.kernel "Db_updateFields"
+
+
+-- | Insert one row and decode the columns the database returns for it.
+--
+-- The projection is `"*"` or a comma-separated list of column names. Use it for
+-- keys the database generates, such as a UUID or a timestamp default.
+insertFieldsReturning =
+    Kernel.kernel "Db_insertFieldsReturning"
+
+
+-- | Insert a row, or update the one that already has the same values in the
+-- target columns.
+--
+-- The first list names the target columns, which must have a unique constraint
+-- and must each be given a non-null value. On conflict only the other given
+-- columns change.
+upsertFields =
+    Kernel.kernel "Db_upsertFields"
+
+
+-- | Every row matching a condition built with `Ipe.Db.Sql`.
+findWhere =
+    Kernel.kernel "Db_findWhere"
+
+
+-- | Like `findWhere`, on an external `Connection` given by `Ipe.Db.Unsafe`.
+findWhereOn =
+    Kernel.kernel "Db_findWhereOn"
+
+
+-- | Decode selected columns of the rows matching a condition, where a column may
+-- be hidden by its own condition and then arrives as `NULL`.
+--
+-- `Ipe.Db.Store` reads through it; prefer the `Store` functions.
+findWhereMasked =
+    Kernel.kernel "Db_findWhereMasked"
+
+
+-- | Set fields on every row matching a condition, and give the number changed.
+--
+-- An empty condition is an `Err`, so no call rewrites a whole table by accident.
+updateWhere =
+    Kernel.kernel "Db_updateWhere"
+
+
+-- | Delete every row matching a condition, and give the number deleted.
+--
+-- An empty condition is an `Err`, so no call empties a table by accident.
+deleteWhere =
+    Kernel.kernel "Db_deleteWhere"
+
+
+-- | Join two tables and give each result as a pair of rows, one per side.
+--
+-- Each side is a table name, an alias and its columns; the condition holds the
+-- join itself. `Ipe.Db.Store` joins are built on this.
+findJoin =
+    Kernel.kernel "Db_findJoin"
+
+
+-- | Like `findJoin`, ordered by a column of one side; `True` means ascending.
+findJoinOrdered =
+    Kernel.kernel "Db_findJoinOrdered"
+
+
+-- | Join two tables and read chosen columns into one row.
+--
+-- `Ipe.Db.Store` projections are built on this.
+findProjection =
+    Kernel.kernel "Db_findProjection"
+
+
+-- | Like `findProjection`, ordered by a column; `True` means ascending.
+findProjectionOrdered =
+    Kernel.kernel "Db_findProjectionOrdered"
+
+
+-- | Run several operations as one transaction: commit when the function's task
+-- succeeds, roll back when it fails.
+--
+-- A `withTransaction` inside another on the same database joins the outer one,
+-- so an inner failure you recover from does not undo its writes on its own.
+withTransaction =
+    Kernel.kernel "Db_withTransaction"
+
+
+-- | Apply the migrations not yet applied, in list order, and give their names.
+--
+-- Each runs in its own transaction and is recorded in the `_ipe_migrations`
+-- table with a hash of its SQL. A migration whose SQL changed after it was
+-- applied is an `Err`, so add a new migration rather than edit an old one.
+-- `ipe db status` and `ipe db migrate` report on and apply the same list.
+migrate =
+    Kernel.kernel "Db_migrate"
+
+
+-- | A migration with a name and empty SQL, to fill with a record update.
+--
+-- `{ m | sql = "CREATE TABLE notes (id INTEGER PRIMARY KEY)" }`
+defaultMigration =
+    Kernel.kernel "Db_defaultMigration"
