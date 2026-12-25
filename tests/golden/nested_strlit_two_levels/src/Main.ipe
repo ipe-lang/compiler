@@ -1,0 +1,22 @@
+module Main exposing (main)
+
+import Ipe.Io as Io
+
+-- A string literal two constructor levels deep (`Just (Just "x")`) sits on an
+-- owned `String` field. The emitter binds it to a guard slot and compares it
+-- in the arm guard, so a different string falls through to `Just _`.
+f : Maybe (Maybe String) -> String
+f nested =
+    case nested of
+        Just (Just "x") ->
+            "matched"
+
+        Nothing ->
+            "other"
+
+        Just _ ->
+            "other"
+
+
+main =
+    Io.println (f (Just (Just "x")) ++ " " ++ f (Just (Just "y")) ++ " " ++ f Nothing)

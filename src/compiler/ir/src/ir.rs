@@ -4290,6 +4290,31 @@ pub fn is_irrefutable(pat: &Pat) -> bool {
     }
 }
 
+/// Whether an arm head is a slice pattern, under any number of aliases.
+///
+/// The one predicate deciding whether a `match` column is matched as a list
+/// view: the lowerer's by-value alias gate and the emitter's scrutinee coercion
+/// both read it, so an aliased list head (`xs @ [x, ..]`) gets the same view in
+/// each.
+#[must_use]
+pub fn heads_slice(pat: &Pat) -> bool {
+    match pat {
+        Pat::Slice { .. } => true,
+        Pat::Alias(inner, _) => heads_slice(inner),
+        // A `SharedAlts` alternative holds no slice.
+        Pat::Or(_)
+        | Pat::Var(_)
+        | Pat::Wildcard
+        | Pat::Int(_)
+        | Pat::Bool(_)
+        | Pat::Char(_)
+        | Pat::Str(_)
+        | Pat::Ctor { .. }
+        | Pat::Tuple(_)
+        | Pat::Record(_) => false,
+    }
+}
+
 /// Whether this pattern needs NO Rust-level runtime dispatch (discriminant
 /// check) anywhere in its shape — no [`Pat::Ctor`], literal leaf, or
 /// [`Pat::Slice`] at any depth.
@@ -4618,13 +4643,12 @@ impl Match {
         let all_ctor_headed = arms.iter().all(|a| is_ctor_headed(&a.pat));
         // A list `case`: every arm is list-shaped (a slice / cons pattern, an
         // irrefutable whole-list binder, or an alias over those) and at least one
-        // is a genuine slice pattern. The List type is the closed `Nil | Cons`
+        // is a genuine slice pattern, bare or aliased. The List type is the closed `Nil | Cons`
         // type, so a `[]` arm plus an `_ :: _`-shaped arm covers it; that coverage
         // was proven UPSTREAM by the Maranget usefulness check (IPE-T0010), so an
         // arm set in this shape with no trailing catch-all (`x :: rest` then `[]`)
         // is still sound here.
-        let all_list_shaped =
-            heads().all(is_list_shaped) && heads().any(|h| matches!(h, Pat::Slice { .. }));
+        let all_list_shaped = heads().all(is_list_shaped) && heads().any(heads_slice);
         // A multi-arm tuple `case`: every arm is product-shaped (a tuple pattern,
         // an irrefutable whole-tuple binder, or an alias over those) and at least
         // one is a genuine tuple pattern. A product type is inhabited only by its
