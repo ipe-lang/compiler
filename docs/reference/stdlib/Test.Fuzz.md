@@ -56,6 +56,8 @@ intRange : Int -> Int -> Fuzzer Int
 nearest zero. A range with `hi < lo` holds no value, so every example it
 draws is discarded and the test fails with too many discarded examples.
 
+    import Ipe.Test as Test
+
     Test.fuzz (Fuzz.intRange 1 6) "a die roll is positive" (\n -> Test.isTrue (n > 0))
 
 ## `float`
