@@ -4,9 +4,8 @@
  *
  * A field the view owns carries `ipe-controlled`, so an owned value that is
  * false or empty still reaches the field. The client holds a field's own value
- * only while the user's edit to it is pending; the server's accept of the event
- * that carried the edit, or the tab's own stream frame, ends that hold, so the
- * next render the field is not focused in writes the view's value.
+ * only while the server has not answered the user's edit to it; the render that
+ * answers the edit writes the view's value, whether or not the field has focus.
  *
  *   1. Add — the text field the `add` click empties shows `""` once the frame
  *      lands, an attribute patch on a field whose parent keeps its children.
@@ -24,6 +23,9 @@
  *      burst of edits to one field queues one event, an accept whose handling
  *      throws is never posted again, and leaving the page sends a pending edit
  *      through the same ordered queue.
+ *   8. Submit — a form submitted with Enter from the field its submit empties
+ *      shows the view's value in that field, patched in place or swapped, and
+ *      the field keeps focus.
  *
  * Runs against the control-sync example (`examples/shapes/web/control-sync`).
  *
@@ -197,6 +199,32 @@ test("an answered edit rides on no later event", async ({ page }) => {
   await clickAnswered(page, "#tick0");
   const sent = JSON.parse((await next).postData() ?? "{}");
   expect(sent.inputState?.[draftId]).toBeUndefined();
+});
+
+test("a submit from the field it empties shows the empty value there", async ({ page }) => {
+  await open(page);
+  await page.fill("#query", "milk");
+  await page.press("#query", "Enter");
+  await expect(page.locator("#found")).toHaveText("found: milk", { timeout: 10000 });
+  await expect(page.locator("#query")).toHaveValue("", { timeout: 10000 });
+  await expect(page.locator("#query")).toBeFocused();
+  await page.keyboard.type("x");
+  await expect(page.locator("#query")).toHaveValue("x");
+});
+
+test("a submit that grows its form empties the focused field with no change handler", async ({
+  page,
+}) => {
+  await open(page);
+  await page.fill("#note", "first");
+  await page.press("#note", "Enter");
+  await expect(page.locator("#saved0")).toHaveText("first", { timeout: 10000 });
+  await expect(page.locator("#note")).toHaveValue("", { timeout: 10000 });
+  await expect(page.locator("#note")).toBeFocused();
+  await page.keyboard.type("second");
+  await page.press("#note", "Enter");
+  await expect(page.locator("#saved1")).toHaveText("second", { timeout: 10000 });
+  await expect(page.locator("#note")).toHaveValue("", { timeout: 10000 });
 });
 
 /** The handler id the element `selector` raises its events with. */
