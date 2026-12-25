@@ -264,7 +264,53 @@ impl WatchOptions {
     }
 }
 
-fn emit(opts: &WatchOptions, event: WatchEvent) {
+/// Whether the last thing the watch reported about the build was a failure.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct BuildHealth {
+    red: bool,
+}
+
+impl BuildHealth {
+    /// Record a failure that no [`WatchEvent`] carries.
+    const fn mark_red(&mut self) {
+        self.red = true;
+    }
+
+    /// Record `event`; `true` when it ends a failure, which the watch announces.
+    const fn observe(&mut self, event: &WatchEvent) -> bool {
+        match event {
+            WatchEvent::CompileFailed { .. } | WatchEvent::CargoFailed { .. } => {
+                self.mark_red();
+                false
+            }
+            WatchEvent::AppearanceHotSwapped { .. } => std::mem::replace(&mut self.red, false),
+            WatchEvent::Restarted { outcome, .. } => match outcome {
+                RestartOutcomeKind::Spawned
+                | RestartOutcomeKind::UnchangedBinary
+                | RestartOutcomeKind::Restarted => std::mem::replace(&mut self.red, false),
+                RestartOutcomeKind::RespawnedLastGood | RestartOutcomeKind::NothingRunning => {
+                    self.mark_red();
+                    false
+                }
+            },
+            WatchEvent::RebuildStarted { .. }
+            | WatchEvent::CompileCancelled { .. }
+            | WatchEvent::CargoKilled { .. } => false,
+        }
+    }
+}
+
+/// The line that follows a failure once the build is good again.
+const BUILD_OK_LINE: &str = "[ipe dev watch] build ok";
+
+/// Report `event`: announce a recovered build, then tell the observer.
+fn emit(opts: &WatchOptions, health: &mut BuildHealth, event: WatchEvent) {
+    if health.observe(&event) && !opts.quiet {
+        emit_watch_line(
+            &crate::style::TerminalSafe::sanitize(BUILD_OK_LINE),
+            WatchRole::Success,
+        );
+    }
     if let Some(cb) = &opts.on_event {
         cb(event);
     }
@@ -303,6 +349,15 @@ pub const SIGTERM_TEARDOWN_MARKER: &str = "[ipe dev watch] SIGTERM received; shu
 /// message boundary, so an unsanitised watch message is unrepresentable here.
 fn watch_line(text: &crate::style::TerminalSafe, role: WatchRole) -> String {
     let p = crate::style::Palette::for_stream(&stderr_stream());
+    watch_line_in(text, role, p)
+}
+
+/// [`watch_line`] painted with the palette `p`.
+fn watch_line_in(
+    text: &crate::style::TerminalSafe,
+    role: WatchRole,
+    p: &crate::style::Palette,
+) -> String {
     let (colour, glyph, reset) = match role {
         WatchRole::Info => (p.dim, "", p.reset),
         WatchRole::Success => (p.green, "", p.reset),
@@ -326,12 +381,11 @@ fn watch_line(text: &crate::style::TerminalSafe, role: WatchRole) -> String {
     // two roles rendered at 4 spaces with colour on but only 2 with colour
     // off — this makes all three roles a fixed 4 spaces either way).
     let indent = format!("{}{}", crate::style::GUTTER, crate::style::GUTTER);
-    let prefix = if glyph.is_empty() {
-        format!("{indent}{colour}{reset}")
+    if glyph.is_empty() {
+        format!("{indent}{colour}{text}{reset}")
     } else {
-        format!("{indent}{colour}{glyph}{reset} ")
-    };
-    format!("{prefix}{text}")
+        format!("{indent}{colour}{glyph}{reset} {text}")
+    }
 }
 
 /// Write one [`watch_line`] to stderr as progress chatter, or hold it while a
@@ -1202,6 +1256,8 @@ fn run_inner(
     // each diff against the same running baseline. `None` until the first emit,
     // or whenever the flag is off.
     let mut running_emitted: Option<Arc<ipe_backend::EmittedProject>> = None;
+    // Whether a failure is outstanding, so the next good build says so.
+    let mut health = BuildHealth::default();
     // The per-session control token that authenticates a `/_ipe/hot-appearance`
     // POST and a `/_ipe/watch/status` build-status POST. Minted once here and
     // injected into every spawned child via `child_env` as `IPE_WATCH_HOT_TOKEN`,
@@ -1295,6 +1351,7 @@ fn run_inner(
                 let resolve_started = Instant::now();
                 emit(
                     opts,
+                    &mut health,
                     WatchEvent::RebuildStarted {
                         generation: this_gen,
                     },
@@ -1471,7 +1528,11 @@ fn run_inner(
                 }
                 match outcome {
                     CompileOutcome::Cancelled => {
-                        emit(opts, WatchEvent::CompileCancelled { generation: g });
+                        emit(
+                            opts,
+                            &mut health,
+                            WatchEvent::CompileCancelled { generation: g },
+                        );
                     }
                     CompileOutcome::Red(msg) => {
                         // Frame the diagnostic like `ipe dev run`: a blank line
@@ -1488,7 +1549,11 @@ fn run_inner(
                             screen.palette(),
                         );
                         emit_watch_screen(screen.guttered(&frame));
-                        emit(opts, WatchEvent::CompileFailed { generation: g });
+                        emit(
+                            opts,
+                            &mut health,
+                            WatchEvent::CompileFailed { generation: g },
+                        );
                         if let (Some(tok), Some(app_port)) = (
                             hot_token.as_deref(),
                             app_status_port(running_surface, proxy.as_ref(), opts.port),
@@ -1564,8 +1629,10 @@ fn run_inner(
                                                     opts.quiet,
                                                 )
                                             {
+                                                report_hot_swap(&hot, "tui ", opts.quiet);
                                                 emit(
                                                     opts,
+                                                    &mut health,
                                                     WatchEvent::AppearanceHotSwapped {
                                                         generation: g,
                                                         views: hot.views.len(),
@@ -1625,8 +1692,10 @@ fn run_inner(
                                                 && inits_ok
                                                 && wirings_ok
                                             {
+                                                report_hot_swap(&hot, "", opts.quiet);
                                                 emit(
                                                     opts,
+                                                    &mut health,
                                                     WatchEvent::AppearanceHotSwapped {
                                                         generation: g,
                                                         views: hot.views.len()
@@ -1697,6 +1766,7 @@ fn run_inner(
                                     )),
                                     WatchRole::Failure,
                                 );
+                                health.mark_red();
                                 continue;
                             }
                         };
@@ -1711,6 +1781,7 @@ fn run_inner(
                                     )),
                                     WatchRole::Failure,
                                 );
+                                health.mark_red();
                                 continue;
                             }
                         };
@@ -1781,7 +1852,7 @@ fn run_inner(
                                     )),
                                     WatchRole::Failure,
                                 );
-                                emit(opts, WatchEvent::CargoFailed { generation });
+                                emit(opts, &mut health, WatchEvent::CargoFailed { generation });
                                 continue;
                             }
                         }
@@ -1801,12 +1872,15 @@ fn run_inner(
                                 cargo_child = Some(child);
                                 building = Some(crate_dir.into_dir());
                             }
-                            Err(e) => emit_watch_line(
-                                &crate::style::TerminalSafe::sanitize(&format!(
-                                    "[ipe dev watch] cannot start cargo build: {e}"
-                                )),
-                                WatchRole::Failure,
-                            ),
+                            Err(e) => {
+                                emit_watch_line(
+                                    &crate::style::TerminalSafe::sanitize(&format!(
+                                        "[ipe dev watch] cannot start cargo build: {e}"
+                                    )),
+                                    WatchRole::Failure,
+                                );
+                                health.mark_red();
+                            }
                         }
                     }
                 }
@@ -1824,7 +1898,7 @@ fn run_inner(
                 timings.cargo = Some(cargo);
                 match outcome {
                     CargoOutcome::Killed => {
-                        emit(opts, WatchEvent::CargoKilled { generation: g });
+                        emit(opts, &mut health, WatchEvent::CargoKilled { generation: g });
                     }
                     CargoOutcome::Red(red) => {
                         let msg = red.to_string();
@@ -1835,7 +1909,7 @@ fn run_inner(
                             )),
                             WatchRole::Failure,
                         );
-                        emit(opts, WatchEvent::CargoFailed { generation: g });
+                        emit(opts, &mut health, WatchEvent::CargoFailed { generation: g });
                         if let (Some(tok), Some(app_port)) = (
                             hot_token.as_deref(),
                             app_status_port(running_surface, proxy.as_ref(), opts.port),
@@ -1856,7 +1930,7 @@ fn run_inner(
                                     )),
                                     WatchRole::Failure,
                                 );
-                                emit(opts, WatchEvent::CargoFailed { generation: g });
+                                emit(opts, &mut health, WatchEvent::CargoFailed { generation: g });
                                 timings.report(g);
                                 continue;
                             }
@@ -1877,7 +1951,11 @@ fn run_inner(
                                         )),
                                         WatchRole::Failure,
                                     );
-                                    emit(opts, WatchEvent::CargoFailed { generation: g });
+                                    emit(
+                                        opts,
+                                        &mut health,
+                                        WatchEvent::CargoFailed { generation: g },
+                                    );
                                     timings.report(g);
                                     continue;
                                 }
@@ -2078,6 +2156,7 @@ fn run_inner(
                         }
                         emit(
                             opts,
+                            &mut health,
                             WatchEvent::Restarted {
                                 generation: g,
                                 outcome: restart_outcome_kind(&outcome),
@@ -2473,6 +2552,54 @@ fn mint_hot_token() -> Option<String> {
     Some(hex::encode(buf))
 }
 
+/// The one line that reports an applied hot swap, naming each leg that carried
+/// a patch and no other; `None` for a swap with no patch at all.
+///
+/// The destructure names every leg, so a new [`HotSwap`] leg does not build
+/// until this line names it.
+///
+/// [`HotSwap`]: crate::hot_classify::HotSwap
+fn hot_swap_line(hot: &crate::hot_classify::HotSwap, surface: &str) -> Option<String> {
+    let crate::hot_classify::HotSwap {
+        views,
+        transitions,
+        msg_sets,
+        subs,
+        inits,
+        wirings,
+    } = hot;
+    let legs: Vec<&str> = [
+        (views.is_empty(), "appearance edit"),
+        (transitions.is_empty(), "update-arm edit"),
+        (msg_sets.is_empty(), "added Msg variant"),
+        (subs.is_empty(), "subscriptions edit"),
+        (inits.is_empty(), "init edit (new sessions only)"),
+        (wirings.is_empty(), "update-arm Cmd wiring"),
+    ]
+    .into_iter()
+    .filter_map(|(empty, name)| (!empty).then_some(name))
+    .collect();
+    (!legs.is_empty()).then(|| {
+        format!(
+            "[ipe dev watch] {surface}{} hot-swapped (no rebuild)",
+            legs.join(", ")
+        )
+    })
+}
+
+/// Write [`hot_swap_line`] for an applied swap.
+fn report_hot_swap(hot: &crate::hot_classify::HotSwap, surface: &str, quiet: bool) {
+    if quiet {
+        return;
+    }
+    if let Some(line) = hot_swap_line(hot, surface) {
+        emit_watch_line(
+            &crate::style::TerminalSafe::sanitize(&line),
+            WatchRole::Info,
+        );
+    }
+}
+
 /// POST every edited view's appearance patch to the running app's
 /// `/_ipe/hot-appearance` endpoint, authenticated with the session control
 /// token. Returns `true` only if every patch was accepted (HTTP 200), so a
@@ -2502,14 +2629,6 @@ fn push_appearance_patches(
             }
             return false;
         }
-    }
-    if !quiet {
-        emit_watch_line(
-            &crate::style::TerminalSafe::sanitize(
-                "[ipe dev watch] appearance edit hot-swapped (no rebuild)",
-            ),
-            WatchRole::Info,
-        );
     }
     true
 }
@@ -2670,14 +2789,6 @@ fn push_control_appearance(
             return false;
         }
     }
-    if !quiet && !patches.is_empty() {
-        emit_watch_line(
-            &crate::style::TerminalSafe::sanitize(
-                "[ipe dev watch] tui appearance edit hot-swapped (no rebuild)",
-            ),
-            WatchRole::Info,
-        );
-    }
     true
 }
 
@@ -2710,14 +2821,6 @@ fn push_transition_patches(
             }
             return false;
         }
-    }
-    if !quiet && !patches.is_empty() {
-        emit_watch_line(
-            &crate::style::TerminalSafe::sanitize(
-                "[ipe dev watch] update-arm edit hot-swapped (no rebuild)",
-            ),
-            WatchRole::Info,
-        );
     }
     true
 }
@@ -2782,14 +2885,6 @@ fn push_msg_set_patches(
             return false;
         }
     }
-    if !quiet && !patches.is_empty() {
-        emit_watch_line(
-            &crate::style::TerminalSafe::sanitize(
-                "[ipe dev watch] added Msg variant hot-swapped (no rebuild)",
-            ),
-            WatchRole::Info,
-        );
-    }
     true
 }
 
@@ -2822,14 +2917,6 @@ fn push_sub_patches(
             }
             return false;
         }
-    }
-    if !quiet && !patches.is_empty() {
-        emit_watch_line(
-            &crate::style::TerminalSafe::sanitize(
-                "[ipe dev watch] subscriptions edit hot-swapped (no rebuild)",
-            ),
-            WatchRole::Info,
-        );
     }
     true
 }
@@ -2929,14 +3016,6 @@ fn push_init_patches(
             return false;
         }
     }
-    if !quiet && !patches.is_empty() {
-        emit_watch_line(
-            &crate::style::TerminalSafe::sanitize(
-                "[ipe dev watch] init edit hot-swapped for new sessions (no rebuild)",
-            ),
-            WatchRole::Info,
-        );
-    }
     true
 }
 
@@ -3005,14 +3084,6 @@ fn push_wiring_patches(
             }
             return false;
         }
-    }
-    if !quiet && !patches.is_empty() {
-        emit_watch_line(
-            &crate::style::TerminalSafe::sanitize(
-                "[ipe dev watch] update-arm Cmd wiring hot-swapped (no rebuild)",
-            ),
-            WatchRole::Info,
-        );
     }
     true
 }
@@ -3609,7 +3680,6 @@ fn spawn_cargo_build(
         krate,
         target_dir,
         accel: &accel,
-        verbosity: crate::cargo_step::Verbosity::of_quiet(quiet),
     };
     // Anchor the cargo phase at spawn — the waiter thread reports the elapsed
     // time back through `CargoDone` for `IPE_WATCH_TIMING`.
@@ -3626,7 +3696,9 @@ fn spawn_cargo_build(
         // Both pipes drain on threads scoped to this waiter while it polls, so
         // the drains end with the build and are joined before the event goes out.
         let mut timed_out = false;
-        let drained = pipes.drain_while(|| {
+        // No stage while a dev child owns the terminal it would draw on.
+        let show = !quiet && !surface::output_is_held();
+        let wait = || {
             loop {
                 // A poisoned lock means the orchestrator thread panicked while
                 // holding it; its guard still owns the child, so the waiter
@@ -3656,6 +3728,12 @@ fn spawn_cargo_build(
                 drop(guard);
                 thread::sleep(crate::cargo_step::BUILD_POLL);
             }
+        };
+        let drained = pipes.drain_watched(show, wait, |waited| match waited {
+            // A superseded build has no outcome to report.
+            Some((_, true)) => None,
+            Some((status, false)) if status.success() => Some(Ok(())),
+            _ => Some(Err(crate::screen::Fault::User)),
         });
         let out_buf = drained.stdout.text;
         let err_buf = drained.stderr.text;
@@ -3738,6 +3816,7 @@ mod tests {
         strip_ansi, surface_after, watch_emit_settings, watch_line, watch_runtime_dep,
         watch_status_body, watch_store_path,
     };
+    use super::{BuildHealth, RestartOutcomeKind, WatchEvent, hot_swap_line, watch_line_in};
     #[cfg(unix)]
     use super::{
         EventWait, Received, after_child_exit, child_command, event_wait, failure_fallback,
@@ -5574,6 +5653,58 @@ mod tests {
                 "watch_line must not double-gutter past 4 spaces; got {rendered:?}"
             );
         }
+    }
+
+    /// The role's colour wraps the line's text, never an empty pair before it.
+    #[test]
+    fn watch_line_colour_wraps_the_text() {
+        let text = crate::style::TerminalSafe::sanitize("app started");
+        let p = &crate::style::Palette::COLOR;
+        for (role, colour) in [(WatchRole::Info, p.dim), (WatchRole::Success, p.green)] {
+            let line = watch_line_in(&text, role, p);
+            assert_eq!(line, format!("    {colour}app started{}", p.reset));
+        }
+    }
+
+    /// A swap is reported once, naming only the legs that carried a patch.
+    #[test]
+    fn a_hot_swap_line_names_only_the_legs_it_applied() {
+        let mut hot = crate::hot_classify::HotSwap::default();
+        assert_eq!(hot_swap_line(&hot, ""), None);
+        hot.transitions.push(Default::default());
+        assert_eq!(
+            hot_swap_line(&hot, "").as_deref(),
+            Some("[ipe dev watch] update-arm edit hot-swapped (no rebuild)")
+        );
+        hot.views.push(Default::default());
+        assert_eq!(
+            hot_swap_line(&hot, "").as_deref(),
+            Some("[ipe dev watch] appearance edit, update-arm edit hot-swapped (no rebuild)")
+        );
+    }
+
+    /// "build ok" follows a failure once, and only when the build is good again.
+    #[test]
+    fn a_recovered_build_is_announced_once() {
+        let restarted = |outcome| WatchEvent::Restarted {
+            generation: 1,
+            outcome,
+        };
+        let good = restarted(RestartOutcomeKind::Restarted);
+        let mut health = BuildHealth::default();
+        assert!(!health.observe(&good), "nothing had failed");
+        assert!(!health.observe(&WatchEvent::CargoFailed { generation: 2 }));
+        assert!(!health.observe(&WatchEvent::RebuildStarted { generation: 3 }));
+        assert!(health.observe(&good));
+        assert!(!health.observe(&good), "announced once");
+        assert!(!health.observe(&WatchEvent::CompileFailed { generation: 4 }));
+        assert!(!health.observe(&restarted(RestartOutcomeKind::NothingRunning)));
+        assert!(health.observe(&WatchEvent::AppearanceHotSwapped {
+            generation: 5,
+            views: 1,
+        }));
+        health.mark_red();
+        assert!(health.observe(&restarted(RestartOutcomeKind::UnchangedBinary)));
     }
 
     /// Whether `refused` is a replaced-crate refusal.

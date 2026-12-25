@@ -274,6 +274,9 @@ impl CargoTarget {
     }
 }
 
+/// What a build of the emitted crate is named in its progress stage.
+pub const EMITTED_PROGRAM: &str = "the emitted program";
+
 /// How much of cargo's own progress a build shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verbosity {
@@ -500,12 +503,7 @@ impl CargoBuild<'_> {
             self.target_dir.path(),
             self.posture,
             self.target,
-            self.output,
         );
-        if self.output.verbosity() == Verbosity::Progress {
-            // The build's own stage stands in for cargo's status lines.
-            cmd.arg("-q");
-        }
         match self.krate {
             CargoCrate::Emitted(_) => {}
             CargoCrate::TestRunner { key, .. } => {
@@ -689,8 +687,6 @@ pub struct WatchBuild<'a> {
     pub target_dir: &'a LinkableTargetDir,
     /// The compiler acceleration for this rebuild.
     pub accel: &'a BuildAccel,
-    /// How much of cargo's progress shows.
-    pub verbosity: Verbosity,
 }
 
 impl WatchBuild<'_> {
@@ -715,13 +711,12 @@ impl WatchBuild<'_> {
             self.target_dir.path(),
             Self::POSTURE,
             Self::TARGET,
-            CargoOutput::JsonStream(self.verbosity),
         );
         apply_build_accel_env(&mut cmd, self.accel);
         cmd
     }
 
-    /// Spawn the rebuild, its pipes taken for [`CargoPipes::drain_while`].
+    /// Spawn the rebuild, its pipes taken for [`CargoPipes::drain_watched`].
     ///
     /// The caller holds the rebuild to [`CARGO_BUILD_WALL`].
     ///
@@ -746,13 +741,15 @@ impl WatchBuild<'_> {
 /// `target_dir` is always set as `CARGO_TARGET_DIR`, so the directory cargo
 /// writes to is the one the caller resolved and reads artifacts back from,
 /// never one an inherited variable or a Cargo config picks.
+///
+/// Every build passes `-q`: cargo's own status lines never reach the user, and
+/// progress is `ipe`'s stage counting the JSON records.
 fn build_command(
     cargo: &Path,
     dir: &Path,
     target_dir: &Path,
     posture: BuildPosture,
     target: CargoTarget,
-    output: CargoOutput,
 ) -> Command {
     let mut cmd = Command::new(cargo);
     // Outside the terminal's foreground group a terminal read would stop the
@@ -772,12 +769,9 @@ fn build_command(
             .env_remove("CARGO_ENCODED_RUSTFLAGS")
             .env_remove(target_rustflags);
     }
-    cmd.arg("--message-format=json")
+    cmd.args(["--message-format=json", "-q"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if output.verbosity() == Verbosity::Quiet {
-        cmd.arg("-q");
-    }
     cmd
 }
 
@@ -1402,7 +1396,7 @@ pub struct Drain {
     pub error: Option<std::io::Error>,
 }
 
-/// What [`CargoPipes::drain_while`] returns: the waiter's value and both drains.
+/// What [`CargoPipes::drain_watched`] returns: the waiter's value and both drains.
 #[derive(Debug)]
 pub struct Drained<T> {
     /// What the waiter returned.
@@ -1445,19 +1439,37 @@ impl CargoPipes {
         }
     }
 
+    /// Drain a watch rebuild's pipes while `wait` runs, relaying none of
+    /// cargo's own text: the caller renders a failure from the kept streams.
+    ///
+    /// With `show` set, the crate-counting stage of a one-shot build runs for
+    /// the rebuild. `verdict` reads how the build ended from `wait`'s value;
+    /// `None` (a superseded build) settles the stage without an outcome.
+    pub fn drain_watched<T>(
+        self,
+        show: bool,
+        wait: impl FnOnce() -> T,
+        verdict: impl FnOnce(&T) -> Option<Result<(), crate::screen::Fault>>,
+    ) -> Drained<T> {
+        let stderr = std::io::stderr();
+        let mode = Mode::for_stream(&stderr);
+        let live = Mutex::new(Live::watch(stderr, mode, show, EMITTED_PROGRAM));
+        let drained = self.drain_into(&live, StdoutShown::JsonLines, wait);
+        if let Some(outcome) = verdict(&drained.waited) {
+            live.into_inner()
+                .unwrap_or_else(PoisonError::into_inner)
+                .finish(outcome);
+        }
+        drained
+    }
+
     /// Drain both pipes on threads scoped to this call while `wait` runs on
-    /// the calling thread, and return once all three are done.
+    /// the calling thread, and return once all three are done, relaying stderr
+    /// through `live` and, when `shown` says so, each JSON line of stdout too.
     ///
     /// Draining both pipes at once keeps a full, unread pipe buffer from
     /// stalling cargo. The drains end at end-of-stream, which cargo's exit
     /// (or its kill) brings, so none outlives the build.
-    pub fn drain_while<T>(self, wait: impl FnOnce() -> T) -> Drained<T> {
-        let live = Mutex::new(Live::<std::io::Stderr>::Quiet(Door::Stderr));
-        self.drain_into(&live, StdoutShown::Kept, wait)
-    }
-
-    /// [`Self::drain_while`], relaying stderr through `live` and, when
-    /// `shown` says so, each JSON line of stdout too.
     fn drain_into<T, W: Write + Send + 'static>(
         self,
         live: &Mutex<Live<W>>,
@@ -1759,6 +1771,8 @@ enum Live<W: Write + Send + 'static> {
     Quiet(Door),
     /// A stage counting `compiler-artifact` records.
     Progress(BuildStage<W>),
+    /// A watch rebuild: at most a counting stage, and none of cargo's text.
+    Watch(Option<BuildStage<W>>),
 }
 
 /// The stage of a [`Verbosity::Progress`] build.
@@ -1774,6 +1788,19 @@ struct BuildStage<W: Write + Send + 'static> {
     plain_lines: u32,
 }
 
+impl<W: Write + Send + 'static> BuildStage<W> {
+    /// Start the stage of a build of `what` on `writer` in `mode`.
+    fn start(writer: W, mode: Mode, what: &'static str) -> Self {
+        Self {
+            stage: Stage::with_mode(writer, mode, format!("compiling {what}…")),
+            mode,
+            what,
+            built: 0,
+            plain_lines: 0,
+        }
+    }
+}
+
 impl<W: Write + Send + 'static> Live<W> {
     /// The live view of a build of `what` at `verbosity`; a progress build's
     /// stage starts at once on `writer` in `mode`, a quiet one writes stderr
@@ -1781,14 +1808,13 @@ impl<W: Write + Send + 'static> Live<W> {
     fn new(writer: W, mode: Mode, verbosity: Verbosity, what: &'static str) -> Self {
         match verbosity {
             Verbosity::Quiet => Self::Quiet(Door::Stderr),
-            Verbosity::Progress => Self::Progress(BuildStage {
-                stage: Stage::with_mode(writer, mode, format!("compiling {what}…")),
-                mode,
-                what,
-                built: 0,
-                plain_lines: 0,
-            }),
+            Verbosity::Progress => Self::Progress(BuildStage::start(writer, mode, what)),
         }
+    }
+
+    /// The live view of a watch rebuild of `what`; `show` starts its stage.
+    fn watch(writer: W, mode: Mode, show: bool, what: &'static str) -> Self {
+        Self::Watch(show.then(|| BuildStage::start(writer, mode, what)))
     }
 
     /// Count one crate cargo built, named `crate_name`.
@@ -1797,7 +1823,7 @@ impl<W: Write + Send + 'static> Live<W> {
     /// power of two only, at most [`PLAIN_PROGRESS_LINES`] times, so a log
     /// stays short however many crates the graph holds.
     fn artifact(&mut self, crate_name: &str) {
-        let Self::Progress(build) = self else {
+        let (Self::Progress(build) | Self::Watch(Some(build))) = self else {
             return;
         };
         build.built = build.built.saturating_add(1);
@@ -1830,13 +1856,14 @@ impl<W: Write + Send + 'static> Live<W> {
                 let _ = writer.flush();
             }
             Self::Progress(build) => build.stage.write_above(&block),
+            Self::Watch(_) => {}
         }
     }
 
     /// Settle the stage: a success naming the crates built, or a failure
     /// tinted by `outcome`'s blame.
     fn finish(self, outcome: Result<(), crate::screen::Fault>) {
-        if let Self::Progress(build) = self {
+        if let Self::Progress(build) | Self::Watch(Some(build)) = self {
             match outcome {
                 Ok(()) => build.stage.success(format!(
                     "compiled {} ({})",
@@ -1930,7 +1957,6 @@ mod tests {
             krate: crate::DevMarkedCrate::assume(Path::new("/crate")),
             target_dir: &TARGET,
             accel: &accel,
-            verbosity: Verbosity::Progress,
         }
         .command();
         assert_eq!(args(&watch).first().map(String::as_str), Some("build"));
@@ -1992,7 +2018,6 @@ mod tests {
                 Path::new("/t"),
                 BuildPosture::Release,
                 target,
-                CargoOutput::JsonStream(Verbosity::Quiet),
             );
             assert_eq!(
                 target.rustflags_env().is_some(),
@@ -2051,7 +2076,6 @@ mod tests {
                 Path::new("/elsewhere"),
                 BuildPosture::Dev,
                 target,
-                CargoOutput::Human(Verbosity::Quiet),
             );
             assert_eq!(
                 env(&built, "CARGO_TARGET_DIR"),
@@ -2069,7 +2093,6 @@ mod tests {
             Path::new("/t"),
             BuildPosture::Dev,
             CargoTarget::Host,
-            CargoOutput::Human(Verbosity::Quiet),
         );
         assert_eq!(args(&cmd), ["build", "--message-format=json", "-q"]);
     }
@@ -2096,7 +2119,6 @@ mod tests {
                 Path::new("/t"),
                 posture,
                 CargoTarget::WasmBrowser,
-                CargoOutput::JsonStream(Verbosity::Quiet),
             );
             assert_eq!(
                 args(&cmd).iter().any(|a| a == "--release"),
@@ -2150,7 +2172,6 @@ mod tests {
             krate: crate::DevMarkedCrate::assume(Path::new("/crate")),
             target_dir: &TARGET,
             accel: &accel,
-            verbosity: Verbosity::Quiet,
         }
         .command();
         assert_eq!(env(&cmd, "CARGO_TARGET_DIR"), Env::Set(OsStr::new("/t")));
@@ -2290,11 +2311,41 @@ mod tests {
         assert!(!after.contains('\r'), "{out:?}");
     }
 
+    /// A watch rebuild counts crates like `ipe dev run` and relays none of
+    /// cargo's own text.
+    #[test]
+    fn a_watch_rebuild_summarises_cargo_and_relays_none_of_its_text() {
+        let buf = Capture::default();
+        let live = Mutex::new(super::Live::<Capture>::watch(
+            buf.clone(),
+            Mode::Plain,
+            true,
+            "the app",
+        ));
+        let stderr = b"    Updating crates.io index\n     Locking 519 packages\n";
+        let drain = super::relay_stderr(&stderr[..], 4096, &live);
+        assert_eq!(drain.text.as_bytes(), stderr, "kept for the failure report");
+        super::show_json_line(
+            br#"{"reason":"compiler-artifact","target":{"name":"serde"}}"#,
+            &live,
+        );
+        assert_eq!(counted(&live), 1);
+        super::lock(&live).block("warning: unused\n");
+        live.into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .finish(Ok(()));
+        let out = buf.text();
+        assert!(out.contains("compiled the app (1 crate built)"), "{out:?}");
+        for cargo in ["Updating", "Locking", "warning"] {
+            assert!(!out.contains(cargo), "{cargo} relayed: {out:?}");
+        }
+    }
+
     /// The crates a progress stage has counted.
     fn counted(live: &Mutex<super::Live<Capture>>) -> u32 {
         match &*super::lock(live) {
-            super::Live::Progress(build) => build.built,
-            super::Live::Quiet(_) => 0,
+            super::Live::Progress(build) | super::Live::Watch(Some(build)) => build.built,
+            super::Live::Quiet(_) | super::Live::Watch(None) => 0,
         }
     }
 
@@ -3327,16 +3378,19 @@ mod tests {
                 krate: crate::DevMarkedCrate::assume(&crate_dir),
                 target_dir: &TARGET,
                 accel: &accel,
-                verbosity: Verbosity::Quiet,
             };
             let (mut child, pipes) = watch.spawn().expect("spawn the watch build");
-            let drained = pipes.drain_while(|| {
-                super::super::wait_within(
-                    &mut child,
-                    std::time::Instant::now(),
-                    LocalWall::of_secs::<30>(),
-                )
-            });
+            let drained = pipes.drain_watched(
+                false,
+                || {
+                    super::super::wait_within(
+                        &mut child,
+                        std::time::Instant::now(),
+                        LocalWall::of_secs::<30>(),
+                    )
+                },
+                |_| None,
+            );
             assert!(
                 matches!(&drained.waited, Ok(super::super::BuildExit::Exited(status)) if status.success()),
                 "{:?}",
