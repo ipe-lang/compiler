@@ -34,6 +34,15 @@ pub fn program_served_listener(program: &Program) -> ServedListener {
     crate::lower::program_served_scan(program)
 }
 
+/// Whether a program serves a web page a browser widget can mount in.
+///
+/// Read from the built entry's lowered program, like
+/// [`program_served_listener`].
+#[must_use]
+pub fn program_serves_page(program: &Program) -> bool {
+    crate::lower::program_serves_page_scan(program)
+}
+
 #[cfg(test)]
 mod tests {
     use ipe_intern::Interner;

@@ -8356,6 +8356,15 @@ impl StdlibKernel {
         )
     }
 
+    /// `true` when this kernel mounts a web app on a server route.
+    ///
+    /// The mounted app's pages are served only once a port listener is also
+    /// reached.
+    #[must_use]
+    pub const fn mounts_web_app(self) -> bool {
+        matches!(self, Self::ServerMountApp)
+    }
+
     /// The app surface this app-entry kernel pins, when it is one.
     #[must_use]
     pub const fn app_entry_surface(self) -> Option<AppSurface> {
@@ -9457,6 +9466,17 @@ mod tests {
         assert!(!storage_slot(T::Result, 0) && !storage_slot(T::Result, 1));
         assert!(slot_admits_function(T::List, 0) && slot_admits_function(T::Dict, 1));
         assert!(!slot_admits_function(T::Set, 0) && !slot_admits_function(T::Dict, 0));
+    }
+
+    /// Only `Server.mountApp` mounts a web app: an embed builds a handle and serves nothing.
+    #[test]
+    fn mounting_kernels_are_exactly_server_mount_app() {
+        let mounting: Vec<StdlibKernel> = StdlibKernel::ALL
+            .iter()
+            .copied()
+            .filter(|k| k.mounts_web_app())
+            .collect();
+        assert_eq!(mounting, vec![StdlibKernel::ServerMountApp]);
     }
 
     /// The listener column marks exactly the four serving kernels, each with its port source.

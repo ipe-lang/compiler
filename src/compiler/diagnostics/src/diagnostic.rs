@@ -2434,11 +2434,10 @@ pub enum LowerError {
     /// [IPE-L0153]
     UiCellsInCliShape(AppShape),
     /// A `CustomElement.fromFile` handle is constructed in a program that serves
-    /// no browser page: it links no `web` runtime module (no `Web.tea` entry and
-    /// no `Web.embed` app). The handle's JS ships with the crate whether or not
-    /// a view mounts it, and only the `web` runtime module serves it, so the
-    /// refusal falls on every constructor the program links, at the
-    /// constructor's span.
+    /// no browser page: no `Web.tea` entry and no mounted `Web.embed` app on a
+    /// listening server. The handle's JS ships with the crate whether or not a
+    /// view mounts it, and only a served page runs it, so the refusal falls on
+    /// every constructor the program links, at the constructor's span.
     /// [IPE-L0147]
     UiWidgetInNonWebShape {
         /// The entry's shape, named in the message.
@@ -4470,7 +4469,7 @@ fn lower_help(msg: &LowerError) -> Vec<HelpLine> {
                 "This program is {}, which serves no browser page. A `CustomElement` \
              handle ships its JS whether or not a view mounts it, so construct it \
              only in a program that serves a web app (a `Web.tea` entry, or a \
-             server that mounts a `Web.embed` app), or build the view from native \
+             listening server that mounts a `Web.embed` app), or build the view from native \
              `Ipe.Ui` elements (`Ui.text`, `Ui.column`, inputs) instead.",
                 shape.phrase()
             )

@@ -1,12 +1,12 @@
 //! The custom-element placement gate (IPE-L0147).
 //!
 //! A `CustomElement.fromFile` handle names browser JS the build ships whether or
-//! not a view mounts it, and only a Web build links the `web` runtime module that
-//! serves it. The front gate inside `lower_program` therefore refuses every
-//! constructor a non-Web program links (script, terminal app, worker), at the
-//! constructor's span, before emit splices a registration the runtime cannot
-//! link. Every consumer of the lowered program (`type-check`, `dev build`, the
-//! LSP) reaches the refusal through that one query.
+//! not a view mounts it, and only a program that serves a web page serves it.
+//! The front gate inside `lower_program` therefore refuses every constructor a
+//! program serving no page links (script, terminal app, worker), at the
+//! constructor's span, before emit splices a registration no page serves. Every
+//! consumer of the lowered program (`type-check`, `dev build`, the LSP) reaches
+//! the refusal through that one query.
 //!
 //! These tests are COMPILE-ONLY (they run the `ipe` pipeline and write the
 //! project, but never invoke `cargo`), so they are fast and NOT gated on
@@ -656,9 +656,9 @@ main =
     Server.listen 8000 [ Server.mountApp "/" editorApp ]
 "#;
 
-/// A script that mounts a `Web.embed` app serves a browser page through the
-/// linked `web` runtime, so a custom element in its view is accepted: the gate
-/// judges whether the program links the `web` runtime, not the entry's shape.
+/// A script that listens with a mounted `Web.embed` app serves a browser page,
+/// so a custom element in its view is accepted: the gate judges whether the
+/// program serves a page, not the entry's shape.
 #[test]
 fn script_mounting_an_embedded_web_app_accepts_its_widget() -> Result<(), BoxError> {
     assert_accepted(
@@ -687,14 +687,107 @@ main =
     Server.listen 8000 [ Server.get "/health" health ]
 "#;
 
-/// A server script that mounts no web app links no `web` runtime, so its
-/// constructor is refused like any other script's: serving HTTP is not serving
-/// a browser page.
+/// A server script that mounts no web app serves no page, so its constructor is
+/// refused like any other script's: serving HTTP is not serving a browser page.
 #[test]
 fn script_server_without_a_web_app_refuses_its_widget() -> Result<(), BoxError> {
     assert_placement_refused(
         "script_server_widget_no_app",
         SCRIPT_SERVER_WIDGET_NO_APP,
+        &[("js/x.js", WIDGET_JS)],
+        "Main.ipe",
+    )
+}
+
+/// A script that only publishes on the bus: it links the `web` runtime and
+/// serves no page.
+const SCRIPT_PUBLISH_ONLY_WIDGET: &str = r#"module Main exposing (main)
+
+import Ipe.Ffi.Js.CustomElement as CustomElement
+import Ipe.PubSub as PubSub
+import Ipe.Task as Task exposing (Task)
+
+editor : CustomElement String String
+editor = CustomElement.fromFile "js/x.js"
+
+main : Task Error ()
+main =
+    PubSub.publish (PubSub.topic "edits") "hi"
+        |> Task.map (\_ -> ())
+"#;
+
+/// Linking the `web` runtime is not serving a page: a publish-only script has no
+/// page to mount the widget in, so its constructor is refused.
+#[test]
+fn publish_only_script_refuses_its_widget() -> Result<(), BoxError> {
+    assert_placement_refused(
+        "script_publish_only_widget",
+        SCRIPT_PUBLISH_ONLY_WIDGET,
+        &[("js/x.js", WIDGET_JS)],
+        "Main.ipe",
+    )
+}
+
+/// A script that mounts an embedded app on a route it never listens with.
+const SCRIPT_MOUNT_WITHOUT_LISTEN_WIDGET: &str = r#"module Main exposing (main)
+
+import Ipe.Ffi.Js.CustomElement as CustomElement
+import Ipe.Io as Io
+import Ipe.List
+import Ipe.Server.Http as Server
+import Ipe.String
+import Ipe.Task as Task exposing (Task)
+import Ipe.Tea.Web as Web
+import Ipe.Tea.Web.Cmd as Cmd
+import Ipe.Tea.Web.Sub as Sub
+import Ipe.Ui exposing (Element)
+
+type Msg = Edited String | NoOp
+
+type alias Model = { text : String }
+
+editor : CustomElement String String
+editor = CustomElement.fromFile "js/x.js"
+
+init : WebReq -> ( Model, Cmd.Cmd Msg )
+init _req =
+    ( { text = "" }, Cmd.none )
+
+update : Msg -> Model -> ( Model, Cmd.Cmd Msg )
+update msg model =
+    case msg of
+        Edited text ->
+            ( { model | text = text }, Cmd.none )
+
+        NoOp ->
+            ( model, Cmd.none )
+
+subscriptions : Model -> Sub.Sub Msg
+subscriptions _model =
+    Sub.none
+
+view : Model -> Element Msg
+view model =
+    CustomElement.node editor model.text Edited
+
+editorApp : Web.WebApp
+editorApp =
+    Web.embed
+        { init = init, update = update, view = view, subscriptions = subscriptions
+        , routes = [], notFound = NoOp
+        }
+
+main : Task Error ()
+main =
+    Io.println (String.fromInt (List.length [ Server.mountApp "/" editorApp ]))
+"#;
+
+/// Mounting without listening serves nothing, so the constructor is refused.
+#[test]
+fn mounted_app_never_listened_on_refuses_its_widget() -> Result<(), BoxError> {
+    assert_placement_refused(
+        "script_mount_without_listen_widget",
+        SCRIPT_MOUNT_WITHOUT_LISTEN_WIDGET,
         &[("js/x.js", WIDGET_JS)],
         "Main.ipe",
     )
