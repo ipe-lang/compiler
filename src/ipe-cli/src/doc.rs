@@ -4204,21 +4204,22 @@ fn render_site_split(
     }
 
     if write_format.wants_html() {
-        let search_script = build_site_search_script(docs, bundle, "");
+        let chrome = page_chrome(docs, "");
+        html_files.insert(SEARCH_INDEX_FILE.to_owned(), site_index_json(docs, bundle));
         html_files.insert(
             "index.html".to_owned(),
-            render_html_index(docs, bundle, &search_script),
+            render_html_index(docs, bundle, &chrome),
         );
         html_files.insert("style.css".to_owned(), STYLE_CSS.to_owned());
         for module in &docs.modules {
             html_files.insert(
                 format!("{}.html", module_stem(&module.name)),
-                render_html_module(module, &index, &search_script),
+                render_html_module(module, &index, &chrome),
             );
         }
         // Per-kind index pages: module/index.html, diagnostic/index.html,
         // cli/index.html, and one page per curated kind.
-        let ref_search = build_site_search_script(docs, bundle, "../");
+        let ref_search = page_chrome(docs, "../");
         html_files.insert(
             "module/index.html".to_owned(),
             render_reference_index(docs, &ref_search),
@@ -4249,18 +4250,19 @@ fn render_site_for_serve(
     bundle: &crate::doc_bundle::DocBundle,
 ) -> BTreeMap<String, String> {
     let index = AnchorIndex::build(docs);
-    let search_script = build_site_search_script(docs, bundle, "");
-    let ref_search = build_site_search_script(docs, bundle, "../");
+    let chrome = page_chrome(docs, "");
+    let ref_search = page_chrome(docs, "../");
     let mut files = BTreeMap::new();
+    files.insert(SEARCH_INDEX_FILE.to_owned(), site_index_json(docs, bundle));
     files.insert(
         "index.html".to_owned(),
-        render_html_index(docs, bundle, &search_script),
+        render_html_index(docs, bundle, &chrome),
     );
     files.insert("style.css".to_owned(), STYLE_CSS.to_owned());
     for module in &docs.modules {
         files.insert(
             format!("{}.html", module_stem(&module.name)),
-            render_html_module(module, &index, &search_script),
+            render_html_module(module, &index, &chrome),
         );
     }
     files.insert(
@@ -4287,27 +4289,66 @@ fn render_site_for_serve(
     files
 }
 
-/// Build the search script with the full entry index for the site.
-///
-/// `href_base` is the JS-level base prefix for building entry hrefs (`""` for
-/// root-level pages, `"../"` for pages one level deep like `module/index.html`).
-fn build_site_search_script(
-    docs: &DocsJson,
-    bundle: &crate::doc_bundle::DocBundle,
-    href_base: &str,
-) -> String {
+/// The chrome of a site page whose distance from the site root is `href_base`
+/// (`""` for root-level pages, `"../"` for pages one level deep).
+fn page_chrome(docs: &DocsJson, href_base: &'static str) -> PageChrome {
+    PageChrome {
+        search_script: build_search_script(href_base),
+        project: docs.modules.iter().any(|m| m.kind == ModuleKind::Local),
+    }
+}
+
+/// What every page of one site depth shares around its body.
+#[derive(Default)]
+struct PageChrome {
+    /// The search script element, the same text on every page.
+    search_script: String,
+    /// Whether the site documents project modules.
+    project: bool,
+}
+
+/// The site's one search index, as a file beside the root pages.
+const SEARCH_INDEX_FILE: &str = "search-index.json";
+
+/// The search index of the site: project modules and their entries first, then
+/// every bundle entry that has a generated page. Each `href` is relative to the
+/// site root.
+fn site_index_json(docs: &DocsJson, bundle: &crate::doc_bundle::DocBundle) -> String {
     use crate::doc_bundle::DocKind;
     use std::collections::HashSet;
-    // The stems that actually have a generated module page. A module/symbol
-    // search entry is only included when it resolves to one of these, so a
-    // result can never land on a page that was never generated (issue #1874,
-    // items 9 and 16 — the short-form symbol duplicates would otherwise point at
-    // a non-existent `Short.html`).
-    let module_stems: HashSet<String> = docs.modules.iter().map(|m| module_stem(&m.name)).collect();
-
-    // Precompute each entry's href through the one canonical scheme so a search
-    // result lands on a generated page — the JS never rebuilds a path.
     let mut entries: Vec<SearchEntry> = Vec::new();
+    for module in docs.modules.iter().filter(|m| m.kind == ModuleKind::Local) {
+        entries.push(SearchEntry {
+            kind: DocKind::Module.prefix(),
+            key: module.name.clone(),
+            title: module.name.clone(),
+            href: entry_href(DocKind::Module, &module.name, ""),
+        });
+        let stem = module_stem(&module.name);
+        let names = module
+            .unions
+            .iter()
+            .map(|u| &u.name)
+            .chain(module.values.iter().map(|v| &v.name));
+        for name in names {
+            entries.push(SearchEntry {
+                kind: DocKind::Symbol.prefix(),
+                key: format!("{}.{name}", module.name),
+                title: name.clone(),
+                href: format!("{stem}.html#{name}"),
+            });
+        }
+    }
+
+    // The stems of the bundled modules that have a generated page. A bundle
+    // module or symbol row is listed only when it resolves to one of these, so
+    // a result never lands on a missing page or on a project module's page.
+    let module_stems: HashSet<String> = docs
+        .modules
+        .iter()
+        .filter(|m| m.kind != ModuleKind::Local)
+        .map(|m| module_stem(&m.name))
+        .collect();
     for e in bundle.all_entries() {
         let target_stem = match e.kind {
             DocKind::Module => Some(module_stem(&e.key)),
@@ -4317,8 +4358,6 @@ fn build_site_search_script(
                 .map(|(module, _)| module_stem(module)),
             _ => None,
         };
-        // Skip a module/symbol entry whose page was not generated (a short-form
-        // duplicate whose stem has no page); keep the fully-qualified form.
         if let Some(stem) = &target_stem
             && !module_stems.contains(stem)
         {
@@ -4328,14 +4367,32 @@ fn build_site_search_script(
             kind: e.kind.prefix(),
             key: e.key.clone(),
             title: e.title.as_str().to_owned(),
-            href: entry_href(e.kind, &e.key, href_base),
+            href: entry_href(e.kind, &e.key, ""),
         });
     }
-    build_search_script(&entries)
+    search_index_json(&entries)
 }
 
-/// One searchable entry as embedded in a page's inline index: its kind label,
-/// key, title, and its already-resolved href (relative to that page).
+/// The JSON array of `entries`.
+fn search_index_json(entries: &[SearchEntry]) -> String {
+    use crate::cli_args::json;
+    let rows: Vec<String> = entries
+        .iter()
+        .map(|e| {
+            format!(
+                "{{\"kind\":{},\"key\":{},\"title\":{},\"href\":{}}}",
+                json::string(e.kind),
+                json::string(&e.key),
+                json::string(&e.title),
+                json::string(&e.href),
+            )
+        })
+        .collect();
+    format!("[{}]", rows.join(","))
+}
+
+/// One searchable entry of the site index: its kind label, key, title, and its
+/// href relative to the site root.
 struct SearchEntry {
     kind: &'static str,
     key: String,
@@ -4358,6 +4415,7 @@ struct SearchEntry {
 fn generate(path: &Path, out: &Path, write_format: WriteFormat) -> Result<(), CliError> {
     crate::style::print_command_header();
     let (docs, inputs) = build_docs_or_stdlib(path)?;
+    check_module_pages(&docs)?;
     let bundle = build_doc_bundle(&DocsOverlay::for_project(path)?)?;
 
     let (json_files, markdown_files, html_files) = render_site_split(&docs, &bundle, write_format);
@@ -4403,6 +4461,20 @@ fn generate(path: &Path, out: &Path, write_format: WriteFormat) -> Result<(), Cl
         )),
     );
     Ok(())
+}
+
+/// Refuse a module whose name is not a module path, before any page of it is
+/// named: a page's file name and href come from that name.
+///
+/// # Errors
+/// [`CliError::OutputRefused`] naming the module.
+fn check_module_pages(docs: &DocsJson) -> Result<(), CliError> {
+    match docs.modules.iter().find(|m| !is_module_name(&m.name)) {
+        Some(module) => Err(CliError::OutputRefused(
+            crate::output_dir::OutputRefusal::UnsafeComponent(PathBuf::from(&module.name)),
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Claim `out` as the site directory for the package at `path`.
@@ -6207,12 +6279,11 @@ const FILTER_SCRIPT_BODY: &str = "\n\
 
 /// The inline search script embedded in every HTML page.
 ///
-/// Reads the page's index from the inert JSON block placed right before it,
-/// found through the prototype getters so no named element in the page can
-/// stand in for either node, and does client-side substring filtering against
-/// key and title. Selecting a result navigates to that entry's page. Without
-/// JS, or without a well-formed index block, the header links still work and
-/// the search box is simply non-functional.
+/// Fetches the site's one index ([`SEARCH_INDEX_FILE`]) from the same origin
+/// and does client-side substring filtering against key and title. Selecting a
+/// result navigates to that entry's page, always by a relative URL. When the
+/// index cannot be fetched (a written site opened from `file://`) the box says
+/// search needs the preview server; the header links work without it.
 const SEARCH_SCRIPT_BODY: &str = "\n\
 (function () {
   function getter(proto, name) {
@@ -6220,15 +6291,15 @@ const SEARCH_SCRIPT_BODY: &str = "\n\
     return d && d.get ? d.get : function () { return null; };
   }
   var cur = getter(Document.prototype, 'currentScript').call(document);
-  var block = cur && getter(Element.prototype, 'previousElementSibling').call(cur);
-  if (!block || getter(Element.prototype, 'tagName').call(block) !== 'SCRIPT'
-      || block.getAttribute('type') !== 'application/json') return;
-  var INDEX;
-  try { INDEX = JSON.parse(getter(Node.prototype, 'textContent').call(block)); } catch (e) { return; }
-  if (!Array.isArray(INDEX)) return;
+  if (!cur) return;
+  var attr = Element.prototype.getAttribute;
+  var base = attr.call(cur, 'data-base') === '../' ? '../' : './';
+  var offline = attr.call(cur, 'data-offline') || '';
   var box = document.getElementById('nav-search');
   var list = document.getElementById('search-results');
   if (!box || !list) return;
+  var INDEX = null;
+  var failed = false;
   var active = -1;
   function esc(s) {
     return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
@@ -6241,7 +6312,7 @@ const SEARCH_SCRIPT_BODY: &str = "\n\
       var li = document.createElement('li');
       li.setAttribute('role', 'option');
       var a = document.createElement('a');
-      a.href = e.href;
+      a.href = base + e.href;
       a.setAttribute('tabindex', '-1');
       a.innerHTML = '<span class=\"sr-title\">' + esc(e.title) + '</span>'
         + '<span class=\"sr-kind\">' + esc(e.kind) + '</span>';
@@ -6273,11 +6344,33 @@ const SEARCH_SCRIPT_BODY: &str = "\n\
       items[i].className = i === active ? 'active' : '';
     }
   }
-  box.addEventListener('input', function () {
+  function notice() {
+    list.innerHTML = '';
+    active = -1;
+    var li = document.createElement('li');
+    li.textContent = offline;
+    list.appendChild(li);
+    list.style.display = 'block';
+    setExpanded(true);
+  }
+  function update() {
     var q = box.value.trim();
     if (q.length < 1) { list.style.display = 'none'; setExpanded(false); return; }
-    show(rank(q));
-  });
+    if (failed) notice();
+    else if (INDEX) show(rank(q));
+  }
+  box.addEventListener('input', update);
+  fetch(base + 'search-index.json', { credentials: 'same-origin' })
+    .then(function (r) {
+      if (!r.ok) throw new Error('index');
+      return r.json();
+    })
+    .then(function (data) {
+      if (!Array.isArray(data)) throw new Error('index');
+      INDEX = data;
+      update();
+    })
+    .catch(function () { failed = true; update(); });
   box.addEventListener('keydown', function (ev) {
     var items = list.querySelectorAll('li');
     if (!items.length) return;
@@ -6315,7 +6408,7 @@ enum NavSection {
 /// `base` is the relative path prefix needed to reach the site root from the
 /// current page (empty string `""` for root-level pages, `"../"` for pages
 /// one directory deep). The active section is highlighted.
-fn render_header(active: NavSection, base: &str, search_script: &str) -> String {
+fn render_header(active: NavSection, base: &str, chrome: &PageChrome) -> String {
     use crate::text;
 
     let link = |section: NavSection, href: &str, label: &str| -> String {
@@ -6382,6 +6475,14 @@ fn render_header(active: NavSection, base: &str, search_script: &str) -> String 
         text::site_reference(),
     ));
     h.push('\n');
+    if chrome.project {
+        // Never marked active: the reference page it opens is already marked.
+        let _ = writeln!(
+            h,
+            "<a href=\"{base}module/index.html#project\">{}</a>",
+            html::escape(text::site_project())
+        );
+    }
     h.push_str(&link(
         NavSection::Diagnostic,
         "diagnostic/index.html",
@@ -6414,7 +6515,7 @@ fn render_header(active: NavSection, base: &str, search_script: &str) -> String 
     );
     h.push_str("</div>\n");
     h.push_str("</nav>\n");
-    h.push_str(search_script);
+    h.push_str(&chrome.search_script);
     h.push_str(&inline_script(NAV_UX_SCRIPT_BODY));
     h
 }
@@ -6478,9 +6579,6 @@ const NAV_UX_SCRIPT_BODY: &str = "\n\
 /// Every script a preview page can carry, as the exact text the policy hashes.
 const PREVIEW_SCRIPTS: [&str; 3] = [FILTER_SCRIPT_BODY, SEARCH_SCRIPT_BODY, NAV_UX_SCRIPT_BODY];
 
-/// The `id` of the inert JSON block holding a page's search index.
-const DOC_INDEX_ID: &str = "ipe-doc-index";
-
 /// The `frame-ancestors` directive: header-only, so the `<meta>` copy drops it.
 const FRAME_ANCESTORS_DIRECTIVE: &str = "; frame-ancestors 'none'";
 
@@ -6508,7 +6606,8 @@ fn script_hashes() -> &'static [String; 3] {
 /// The security headers every preview response leaves under.
 ///
 /// The one policy covers the whole site: a page's scripts are the hashed
-/// constants and its data is inert JSON, so no page needs a policy of its own.
+/// constants and the search index is a same-origin file, so no page needs a
+/// policy of its own.
 struct PreviewHeaders {
     csp: String,
 }
@@ -6536,7 +6635,8 @@ fn preview_headers() -> &'static PreviewHeaders {
     static HEADERS: OnceLock<PreviewHeaders> = OnceLock::new();
     HEADERS.get_or_init(|| PreviewHeaders {
         csp: format!(
-            "default-src 'none'; script-src {}; style-src 'self'; img-src 'self' data:; \
+            "default-src 'none'; script-src {}; connect-src 'self'; style-src 'self'; \
+             img-src 'self' data:; \
              font-src 'self'; base-uri 'none'; form-action 'none'{FRAME_ANCESTORS_DIRECTIVE}",
             script_hashes().join(" ")
         ),
@@ -6636,41 +6736,13 @@ fn html_page(title: &str, css_href: &str, header: &str, body: &str) -> String {
     )
 }
 
-/// Build the page's search index block and the constant script that reads it.
-///
-/// The index is inert data (`type="application/json"`), never script text, so
-/// the policy's script hashes stay the same for every page. Each entry carries
-/// its already-resolved `href` (relative to the page the script is embedded
-/// in), so the JS navigates straight to a generated file and never rebuilds a
-/// path from parts.
-fn build_search_script(entries: &[SearchEntry]) -> String {
-    use crate::cli_args::json;
-    let mut json_buf = String::from("[");
-    for (i, e) in entries.iter().enumerate() {
-        if i > 0 {
-            json_buf.push(',');
-        }
-        let _ = std::fmt::Write::write_fmt(
-            &mut json_buf,
-            format_args!(
-                "{{\"kind\":{},\"key\":{},\"title\":{},\"href\":{}}}",
-                json::string(e.kind),
-                json::string(&e.key),
-                json::string(&e.title),
-                json::string(&e.href),
-            ),
-        );
-    }
-    json_buf.push(']');
-
-    // The JSON is embedded inside a `<script>` element, so a value holding
-    // `</script>` (or any markup) must not close it, even though doc keys and
-    // titles are repo-controlled.
-    let json_buf = ipe_diagnostics::json::script_embed(&json_buf);
-
+/// The constant search script, told its page's way to the site root and the
+/// notice it shows when the index cannot be fetched. Both travel as
+/// attributes, so the script text the policy hashes is the same on every page.
+fn build_search_script(href_base: &'static str) -> String {
     format!(
-        "<script type=\"application/json\" id=\"{DOC_INDEX_ID}\">{json_buf}</script>\n{}",
-        inline_script(SEARCH_SCRIPT_BODY)
+        "<script data-base=\"{href_base}\" data-offline=\"{}\">{SEARCH_SCRIPT_BODY}</script>\n",
+        html::escape(crate::text::site_search_offline()),
     )
 }
 
@@ -6779,8 +6851,8 @@ fn strip_markdown_links(text: &str) -> String {
 ///
 /// Lists all module entries; each links to its module page. Modules are
 /// presented in the same hierarchical namespace tree used on the old landing.
-fn render_reference_index(docs: &DocsJson, search_script: &str) -> String {
-    let header = render_header(NavSection::Reference, "../", search_script);
+fn render_reference_index(docs: &DocsJson, chrome: &PageChrome) -> String {
+    let header = render_header(NavSection::Reference, "../", chrome);
     let title = crate::text::site_reference();
     let mut body = format!(
         "<h1>{}</h1>\n\
@@ -6830,7 +6902,12 @@ fn render_html_module_section_relative(
     }
     let _ = writeln!(
         body,
-        "<section class=\"group\"><h2>{}</h2>",
+        "<section class=\"group\"{}><h2>{}</h2>",
+        if kind == ModuleKind::Local {
+            " id=\"project\""
+        } else {
+            ""
+        },
         html::escape(label)
     );
     let tree = build_namespace_tree(&names);
@@ -6879,8 +6956,8 @@ fn render_html_tree_relative(nodes: &[NamespaceNode], out: &mut String) {
 ///
 /// Lists all `Diagnostic` entries (`IPE-Xnnnn — title`), each linking to its
 /// page.
-fn render_diagnostic_index(bundle: &crate::doc_bundle::DocBundle, search_script: &str) -> String {
-    let header = render_header(NavSection::Diagnostic, "../", search_script);
+fn render_diagnostic_index(bundle: &crate::doc_bundle::DocBundle, chrome: &PageChrome) -> String {
+    let header = render_header(NavSection::Diagnostic, "../", chrome);
     let title = crate::text::site_diagnostics();
     let mut body = format!("<h1>{}</h1>\n", html::escape(title));
     body.push_str(&render_code_families());
@@ -6932,8 +7009,8 @@ fn render_code_families() -> String {
 /// Render the CLI index page.
 ///
 /// Lists all `Cli` entries (subcommand — summary), each linking to its page.
-fn render_cli_index(bundle: &crate::doc_bundle::DocBundle, search_script: &str) -> String {
-    let header = render_header(NavSection::Cli, "../", search_script);
+fn render_cli_index(bundle: &crate::doc_bundle::DocBundle, chrome: &PageChrome) -> String {
+    let header = render_header(NavSection::Cli, "../", chrome);
     let title = crate::text::site_cli();
     let mut body = format!("<h1>{}</h1>\n", html::escape(title));
     // A two-column aligned table: command in one column, summary in the next, so
@@ -6975,7 +7052,7 @@ fn render_cli_index(bundle: &crate::doc_bundle::DocBundle, search_script: &str) 
 /// `{kind}/index.html` → HTML content.
 fn render_curated_kind_indexes(
     bundle: &crate::doc_bundle::DocBundle,
-    search_script: &str,
+    chrome: &PageChrome,
 ) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     let curated = [
@@ -7001,7 +7078,7 @@ fn render_curated_kind_indexes(
         ),
     ];
     for (kind, label, nav) in curated {
-        let header = render_header(nav, "../", search_script);
+        let header = render_header(nav, "../", chrome);
         let mut body = format!("<h1>{}</h1>\n", html::escape(label));
         let mut entries: Vec<&crate::doc_bundle::DocEntry> =
             bundle.entries_for_kind(kind).collect();
@@ -7056,9 +7133,9 @@ const fn nav_section_for(kind: crate::doc_bundle::DocKind) -> NavSection {
 fn render_entry_page(
     kind: crate::doc_bundle::DocKind,
     entry: &crate::doc_bundle::DocEntry,
-    search_script: &str,
+    chrome: &PageChrome,
 ) -> String {
-    let header = render_header(nav_section_for(kind), "../", search_script);
+    let header = render_header(nav_section_for(kind), "../", chrome);
     let mut body = String::new();
     let _ = writeln!(body, "<h1>{}</h1>", html::escape(entry.title.as_str()));
     if entry.key != entry.title.as_str() {
@@ -7091,7 +7168,7 @@ fn render_entry_page(
 /// resolve (issue #1874, item 9).
 fn render_entry_pages(
     bundle: &crate::doc_bundle::DocBundle,
-    search_script: &str,
+    chrome: &PageChrome,
 ) -> BTreeMap<String, String> {
     use crate::doc_bundle::DocKind;
     let mut out = BTreeMap::new();
@@ -7106,7 +7183,7 @@ fn render_entry_pages(
     for kind in kinds {
         for entry in bundle.entries_for_kind(kind) {
             if let Some(path) = entry_page_key(kind, &entry.key) {
-                out.insert(path, render_entry_page(kind, entry, search_script));
+                out.insert(path, render_entry_page(kind, entry, chrome));
             }
         }
     }
@@ -7122,9 +7199,9 @@ fn render_entry_pages(
 fn render_html_index(
     _docs: &DocsJson,
     bundle: &crate::doc_bundle::DocBundle,
-    search_script: &str,
+    chrome: &PageChrome,
 ) -> String {
-    let header = render_header(NavSection::Home, "", search_script);
+    let header = render_header(NavSection::Home, "", chrome);
     let title = crate::text::site_documentation();
     let heading = format!("<h1>{}</h1>\n", html::escape(title));
     let mut body = heading.clone();
@@ -7189,8 +7266,8 @@ fn render_html_index(
 
 /// Render one module's page — its doc-comment, its exposed types and values,
 /// each entry carrying a stable `id` anchor and its cross-linked signature.
-fn render_html_module(module: &ModuleDoc, index: &AnchorIndex, search_script: &str) -> String {
-    let header = render_header(NavSection::Reference, "", search_script);
+fn render_html_module(module: &ModuleDoc, index: &AnchorIndex, chrome: &PageChrome) -> String {
+    let header = render_header(NavSection::Reference, "", chrome);
     let mut body = String::from("<nav class=\"crumb\"><a href=\"module/index.html\">&larr; ");
     body.push_str(&html::escape(crate::text::site_reference()));
     body.push_str("</a></nav>\n");
@@ -8811,36 +8888,31 @@ mod tests {
         );
     }
 
-    /// A search entry holding `</script>`, `<!--`, `&` or U+2028 reaches the
-    /// embedded index escaped, and the index still decodes to the entry.
+    /// A title holding markup is data in the index file, and the script
+    /// escapes it before it reaches the result list.
     #[test]
-    fn search_script_index_holds_no_script_breaking_character() {
-        let title = "a</script><!--&\u{2028}\u{2029}b";
-        let script = build_search_script(&[SearchEntry {
+    fn a_search_title_holding_markup_stays_data() {
+        let title = "<img src=x onerror=alert(1)></script>\"\\";
+        let json = search_index_json(&[SearchEntry {
             kind: "symbol",
             key: "Main.x".to_owned(),
             title: title.to_owned(),
             href: "Main.html#x".to_owned(),
         }]);
-        let index = doc_index_json(&script).expect("the index block");
-        for raw in ['<', '>', '&', '\u{2028}', '\u{2029}'] {
-            assert!(
-                !index.contains(raw),
-                "{raw:?} reached the index raw: {index}"
-            );
-        }
-        let parsed: serde_json::Value = serde_json::from_str(index).expect("valid JSON");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
         let decoded = parsed
             .get(0)
             .and_then(|entry| entry.get("title"))
             .and_then(serde_json::Value::as_str);
         assert_eq!(decoded, Some(title));
+        assert!(SEARCH_SCRIPT_BODY.contains("esc(e.title)"));
+        assert!(SEARCH_SCRIPT_BODY.contains("li.textContent = offline"));
     }
 
     /// The Diagnostics page explains every code letter, from the family table.
     #[test]
     fn diagnostics_page_explains_every_code_family() {
-        let page = render_diagnostic_index(&DocBundle::empty(), "");
+        let page = render_diagnostic_index(&DocBundle::empty(), &PageChrome::default());
         for row in ipe_diagnostics::FAMILIES {
             assert!(
                 page.contains(&format!("<dt><code>{}</code></dt>", row.letter)),
@@ -9613,9 +9685,9 @@ mod tests {
         let docs = one_module_docs(color_module());
         let index = AnchorIndex::build(&docs);
         let bundle = crate::doc_bundle::DocBundle::empty();
-        let search_script = build_site_search_script(&docs, &bundle, "");
+        let chrome = page_chrome(&docs, "");
 
-        let idx = render_html_index(&docs, &bundle, &search_script);
+        let idx = render_html_index(&docs, &bundle, &chrome);
         assert!(idx.contains("<!DOCTYPE html>"));
         assert!(idx.contains("href=\"style.css\""), "links the bundled CSS");
         // The header is present on the landing page with all nav links.
@@ -9628,7 +9700,7 @@ mod tests {
             "the nav search box is present: {idx}"
         );
 
-        let page = render_html_module(&module, &index, &search_script);
+        let page = render_html_module(&module, &index, &chrome);
         assert!(
             page.contains("id=\"Color\""),
             "the type has a stable anchor"
@@ -9680,9 +9752,8 @@ mod tests {
             modules: vec![local_module("App"), stdlib_module("Ipe.List")],
             disclosure: None,
         };
-        let bundle = crate::doc_bundle::DocBundle::empty();
-        let search_script = build_site_search_script(&docs, &bundle, "../");
-        let idx = render_reference_index(&docs, &search_script);
+        let chrome = page_chrome(&docs, "../");
+        let idx = render_reference_index(&docs, &chrome);
 
         // Both section labels render.
         assert!(
@@ -9719,7 +9790,7 @@ mod tests {
                 "",
             )
             .expect("insert");
-        let search = build_site_search_script(&docs, &bundle, "../");
+        let search = page_chrome(&docs, "../");
 
         let reference = render_reference_index(&docs, &search);
         assert!(
@@ -10368,7 +10439,11 @@ serve app
             body: crate::style::TerminalSafe::sanitize(&markdown),
             order: None,
         };
-        let html = render_entry_page(crate::doc_bundle::DocKind::Cli, &entry, "");
+        let html = render_entry_page(
+            crate::doc_bundle::DocKind::Cli,
+            &entry,
+            &PageChrome::default(),
+        );
 
         // Every option flag and its description from the SSOT appears on the page.
         let mut seen = false;
@@ -10468,27 +10543,18 @@ serve app
         assert!(r.ends_with("\r\n\r\nhi"));
     }
 
-    /// The JSON text of a page's index block, when the page carries one.
-    fn doc_index_json(page: &str) -> Option<&str> {
-        let open = format!("<script type=\"application/json\" id=\"{DOC_INDEX_ID}\">");
-        let (_, rest) = page.split_once(open.as_str())?;
-        rest.split_once("</script>").map(|(json, _)| json)
-    }
-
-    /// The text of every script element on `page` that is not inert JSON.
+    /// The text of every script element on `page`.
     fn inline_script_texts(page: &str) -> Vec<&str> {
         let mut out = Vec::new();
         let mut rest = page;
         while let Some((_, after_open)) = rest.split_once("<script") {
-            let Some((attrs, after_tag)) = after_open.split_once('>') else {
+            let Some((_, after_tag)) = after_open.split_once('>') else {
                 break;
             };
             let Some((text, after_close)) = after_tag.split_once("</script>") else {
                 break;
             };
-            if !attrs.contains("type=\"application/json\"") {
-                out.push(text);
-            }
+            out.push(text);
             rest = after_close;
         }
         out
@@ -10603,45 +10669,95 @@ serve app
         );
     }
 
+    /// The search index is one file: no page carries index data inline, and
+    /// every page's search script is the same constant text.
     #[test]
-    fn the_page_index_is_inert_json() {
-        let entries = [
-            SearchEntry {
-                kind: "symbol",
-                key: "Main.x".to_owned(),
-                title: "a</script><!--&\u{2028}b".to_owned(),
-                href: "Main.html#x".to_owned(),
-            },
-            SearchEntry {
-                kind: "module",
-                key: "Ipe.List".to_owned(),
-                title: "<List> & friends".to_owned(),
-                href: "Ipe.List.html".to_owned(),
-            },
-        ];
-        let script = build_search_script(&entries);
-        assert!(
-            script.starts_with("<script type=\"application/json\" id=\"ipe-doc-index\">"),
-            "the index is an inert block: {script}"
-        );
-        let json = doc_index_json(&script).expect("the index block");
-        for raw in ['<', '>', '&'] {
-            assert!(!json.contains(raw), "{raw:?} reached the block raw: {json}");
+    fn no_page_inlines_the_index() {
+        let docs = build_stdlib_only_docs().expect("the stdlib docs build");
+        let bundle = build_doc_bundle(&repo_overlay()).expect("bundle builds");
+        let site = render_site_for_serve(&docs, &bundle);
+        assert!(site.contains_key(SEARCH_INDEX_FILE), "the one index file");
+        for (name, page) in &site {
+            if name == SEARCH_INDEX_FILE {
+                continue;
+            }
+            assert!(!page.contains("ipe-doc-index"), "{name} inlines an index");
+            assert!(
+                !page.contains("type=\"application/json\""),
+                "{name} carries inline data"
+            );
         }
-        let parsed: serde_json::Value = serde_json::from_str(json).expect("valid JSON");
-        let titles: Vec<&str> = parsed
+        assert!(
+            SEARCH_SCRIPT_BODY.contains(&format!("'{SEARCH_INDEX_FILE}'")),
+            "the script fetches the file the site writes"
+        );
+        let search = build_search_script("../");
+        assert_eq!(inline_script_texts(&search), [SEARCH_SCRIPT_BODY]);
+        assert!(policy_covers(&search), "the policy names the search script");
+        assert!(search.contains("data-base=\"../\""), "{search}");
+    }
+
+    /// Project modules and their entries are searchable, each landing on its
+    /// own page anchor, and the header links to them.
+    #[test]
+    fn the_index_and_header_carry_project_symbols() {
+        let docs = one_module_docs(color_module());
+        let bundle = crate::doc_bundle::DocBundle::empty();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&site_index_json(&docs, &bundle)).expect("valid JSON");
+        let rows: Vec<(&str, &str)> = parsed
             .as_array()
             .expect("an array")
             .iter()
-            .filter_map(|entry| entry.get("title").and_then(serde_json::Value::as_str))
+            .filter_map(|row| Some((row.get("key")?.as_str()?, row.get("href")?.as_str()?)))
             .collect();
-        assert_eq!(titles, ["a</script><!--&\u{2028}b", "<List> & friends"]);
-        assert_eq!(
-            inline_script_texts(&script),
-            [SEARCH_SCRIPT_BODY],
-            "the one executable script is the constant"
+        for row in [
+            ("M", "M.html"),
+            ("M.Color", "M.html#Color"),
+            ("M.paint", "M.html#paint"),
+        ] {
+            assert!(rows.contains(&row), "{row:?} in {rows:?}");
+        }
+
+        let chrome = page_chrome(&docs, "");
+        let landing = render_html_index(&docs, &bundle, &chrome);
+        assert!(
+            landing.contains("href=\"module/index.html#project\""),
+            "{landing}"
         );
-        assert!(policy_covers(&script), "the policy names the search script");
+        let reference = render_reference_index(&docs, &chrome);
+        assert!(reference.contains("id=\"project\""), "{reference}");
+    }
+
+    /// A module name that is not a module path names no page: it is refused
+    /// before the site directory is touched.
+    #[test]
+    fn a_module_name_holding_a_separator_is_refused() {
+        for name in ["../escape", "A/B", "A\\B", "A..B", ""] {
+            let mut module = color_module();
+            module.name = name.to_owned();
+            assert!(
+                matches!(
+                    check_module_pages(&one_module_docs(module)),
+                    Err(CliError::OutputRefused(
+                        crate::output_dir::OutputRefusal::UnsafeComponent(_)
+                    ))
+                ),
+                "{name:?}"
+            );
+        }
+        assert!(check_module_pages(&one_module_docs(color_module())).is_ok());
+    }
+
+    /// The policy admits a fetch from the preview's own origin and no other.
+    #[test]
+    fn the_policy_connects_to_self_only() {
+        let csp = &preview_headers().csp;
+        let connect: Vec<&str> = csp
+            .split("; ")
+            .filter(|directive| directive.starts_with("connect-src"))
+            .collect();
+        assert_eq!(connect, ["connect-src 'self'"], "{csp}");
     }
 
     #[test]
@@ -11096,9 +11212,8 @@ serve app
             ],
             disclosure: None,
         };
-        let bundle = crate::doc_bundle::DocBundle::empty();
-        let search_script = build_site_search_script(&docs, &bundle, "../");
-        let idx = render_reference_index(&docs, &search_script);
+        let chrome = page_chrome(&docs, "../");
+        let idx = render_reference_index(&docs, &chrome);
         // Ipe.Db.Codec must appear inside a nested <ul> inside Ipe's <li>
         // The simplest proxy: Ipe.Db.Codec's <a> appears after Ipe.Db's <a>,
         // and there must be a nested <ul> between them.
@@ -11121,9 +11236,8 @@ serve app
             modules: vec![stdlib_module("Ipe.List"), stdlib_module("Ipe.String")],
             disclosure: None,
         };
-        let bundle = crate::doc_bundle::DocBundle::empty();
-        let search_script = build_site_search_script(&docs, &bundle, "../");
-        let idx = render_reference_index(&docs, &search_script);
+        let chrome = page_chrome(&docs, "../");
+        let idx = render_reference_index(&docs, &chrome);
         // "Ipe" should appear as a span.ns-header, not a link.
         assert!(
             idx.contains("class=\"ns-header\">Ipe<"),
@@ -11181,8 +11295,8 @@ serve app
     fn header_appears_on_landing_module_and_guide_pages() {
         let docs = one_module_docs(local_module("App"));
         let bundle = nav_test_bundle();
-        let search = build_site_search_script(&docs, &bundle, "");
-        let ref_search = build_site_search_script(&docs, &bundle, "../");
+        let search = page_chrome(&docs, "");
+        let ref_search = page_chrome(&docs, "../");
 
         // Landing page.
         let landing = render_html_index(&docs, &bundle, &search);
@@ -11246,7 +11360,7 @@ serve app
             .unwrap();
             b
         };
-        let search = build_site_search_script(&docs, &bundle, "");
+        let search = page_chrome(&docs, "");
         let landing = render_html_index(&docs, &bundle, &search);
 
         // "Guides" section heading must precede "Topics" section heading.
@@ -11308,8 +11422,7 @@ serve app
             modules: vec![stdlib_module("Ipe.List")],
             disclosure: None,
         };
-        let bundle = nav_test_bundle();
-        let ref_search = build_site_search_script(&docs, &bundle, "../");
+        let ref_search = page_chrome(&docs, "../");
         let ref_page = render_reference_index(&docs, &ref_search);
 
         // The reference page lists the known module with a link.
@@ -11331,7 +11444,7 @@ serve app
             modules: Vec::new(),
             disclosure: None,
         };
-        let ref_search = build_site_search_script(&docs, &bundle, "../");
+        let ref_search = page_chrome(&docs, "../");
         let page = render_diagnostic_index(&bundle, &ref_search);
 
         assert!(
@@ -11352,7 +11465,7 @@ serve app
             modules: Vec::new(),
             disclosure: None,
         };
-        let ref_search = build_site_search_script(&docs, &bundle, "../");
+        let ref_search = page_chrome(&docs, "../");
         let page = render_cli_index(&bundle, &ref_search);
 
         assert!(
@@ -11366,7 +11479,7 @@ serve app
     }
 
     #[test]
-    fn search_index_is_embedded_valid_json_with_multiple_kinds() {
+    fn search_index_is_valid_json_with_multiple_kinds() {
         let bundle = nav_test_bundle();
         // `nav_test_bundle` carries an `Ipe.List` module; the docs must list it so
         // its search entry survives the has-a-page filter.
@@ -11375,32 +11488,17 @@ serve app
             modules: vec![stdlib_module("Ipe.List")],
             disclosure: None,
         };
-        let script = build_site_search_script(&docs, &bundle, "");
-
-        // The script contains a JSON array literal starting with '['.
-        let json_start = script.find('[').expect("JSON array start in script");
-        let json_end = script.rfind(']').expect("JSON array end in script");
-        let json_str = &script[json_start..=json_end];
-
-        // Must be parseable as a JSON array (minimal validation without serde).
-        assert!(json_str.starts_with('['), "JSON array starts with [");
-        assert!(json_str.ends_with(']'), "JSON array ends with ]");
-
-        // Contains entries for multiple kinds (module + diagnostic + cli).
-        assert!(
-            json_str.contains("\"module\"") && json_str.contains("\"diagnostic\""),
-            "search index contains multiple kinds: {json_str}"
-        );
-
-        // The inert index block and the constant script element are present.
-        assert!(
-            script.contains("<script type=\"application/json\""),
-            "search index is an inert block"
-        );
-        assert!(
-            script.contains("<script>"),
-            "search script contains <script> tag"
-        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(&site_index_json(&docs, &bundle)).expect("valid JSON");
+        let kinds: BTreeSet<&str> = parsed
+            .as_array()
+            .expect("an array")
+            .iter()
+            .filter_map(|row| row.get("kind").and_then(serde_json::Value::as_str))
+            .collect();
+        for kind in ["module", "diagnostic", "cli"] {
+            assert!(kinds.contains(kind), "{kind} in {kinds:?}");
+        }
     }
 
     /// Extract every relative `href="…"` from an HTML page, dropping absolute
@@ -11476,6 +11574,22 @@ serve app
                     continue;
                 }
                 missing.push(format!("{page_key} -> {href} (resolved {resolved})"));
+            }
+        }
+        // The search index's hrefs are relative to the site root.
+        let index = site.get(SEARCH_INDEX_FILE).expect("the search index");
+        let rows: serde_json::Value = serde_json::from_str(index).expect("valid JSON");
+        let hrefs: Vec<&str> = rows
+            .as_array()
+            .expect("an array")
+            .iter()
+            .filter_map(|row| row.get("href").and_then(serde_json::Value::as_str))
+            .collect();
+        assert!(!hrefs.is_empty(), "the index lists entries");
+        for href in hrefs {
+            let file = href.split('#').next().unwrap_or(href);
+            if !site.contains_key(file) {
+                missing.push(format!("{SEARCH_INDEX_FILE} -> {href}"));
             }
         }
         assert!(

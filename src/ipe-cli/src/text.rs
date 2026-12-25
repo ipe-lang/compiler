@@ -1257,6 +1257,10 @@ messages! {
     site_search_label = "site-search-label";
     /// The search results accessible name.
     site_search_results_label = "site-search-results-label";
+    /// The search box's notice when the index cannot be fetched.
+    site_search_offline = "site-search-offline";
+    /// The header link to the project's own modules.
+    site_project = "site-project";
     /// The theme toggle accessible name.
     site_theme_toggle_label = "site-theme-toggle-label";
     /// The scroll-to-top button accessible name.

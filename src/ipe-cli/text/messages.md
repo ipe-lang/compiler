@@ -1332,6 +1332,14 @@ Search documentation
 
 Search results
 
+## site-search-offline
+
+Search needs `ipe doc serve`.
+
+## site-project
+
+Project
+
 ## site-theme-toggle-label
 
 Toggle light and dark theme

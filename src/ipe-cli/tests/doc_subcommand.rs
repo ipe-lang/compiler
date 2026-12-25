@@ -182,6 +182,12 @@ fn generate_writes_a_self_contained_html_site_with_anchors_and_xrefs() -> io::Re
         !page.contains(">Float</a>"),
         "a built-in type is plain text, never a dangling link:\n{page}"
     );
+    // The site's one search index lists the project's own entries.
+    let search = fs::read_to_string(html_dir.join("search-index.json"))?;
+    assert!(
+        search.contains("\"href\":\"Shapes.html#area\""),
+        "the project value is searchable:\n{search}"
+    );
     Ok(())
 }
 
