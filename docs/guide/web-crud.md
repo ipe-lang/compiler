@@ -447,9 +447,9 @@ main =
   rows are reached through authenticated server routes (see [Store](db-store.md)).
   Do not expose this app to a network as it stands.
 - **Changing `Contact` needs a migration.** `Store.create` creates the table once
-  and records the statement it ran. After you add or change a field, startup
-  fails with a checksum mismatch. While trying things out, delete the database
-  file; for data you keep, ship the change as a new `Db.migrate` entry.
+  and does not add columns; after you change a field, startup fails with a
+  checksum mismatch. While trying things out, delete the database file. To keep
+  the data, see [Changing a record](db-store.md#changing-a-record).
 - **A focused field keeps its text.** The server never overwrites the field the
   cursor is in, so after submitting with Enter that field is not cleared. Pressing
   the Add button clears both.
