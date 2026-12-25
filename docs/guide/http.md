@@ -95,14 +95,14 @@ value to leak downstream, only a `Nothing` at the one parse point.
 
 ## Configuration
 
-Two env vars tune the HTTP client at runtime. Use `ipe doc <VAR>` to read the
-full entry for any of them.
+These environment variables tune HTTP at runtime. `ipe doc <VAR>` gives each
+one's accepted values and default.
 
-| Variable | Default | Effect |
-|----------|---------|--------|
-| `IPE_HTTP_MAX_BODY_BYTES` | 33554432 (32 MiB) | Cap on outbound response bodies. |
-| `IPE_HTTP_DENY_PRIVATE` | auto (on in production) | Block SSRF-vector private/loopback targets. |
-| `IPE_HTTP_BIND` | 127.0.0.1 | Override the server bind address: an IP address only; anything else refuses startup. |
+| Variable | Effect |
+|----------|--------|
+| `IPE_HTTP_MAX_BODY_BYTES` | Cap on outbound response bodies. |
+| `IPE_HTTP_DENY_PRIVATE` | Block SSRF-vector private and loopback targets. |
+| `IPE_HTTP_BIND` | The server's bind address: an IP address only; anything else refuses startup. |
 
 A server binds `127.0.0.1` in every build, release included, unless
 `IPE_HTTP_BIND` names another address or the app sets

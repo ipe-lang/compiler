@@ -42,7 +42,7 @@
 -- Heartbeat: `connect` sends no pings.  `connectWith` pings every
 -- `pingInterval` milliseconds unless it is zero; a span below zero or
 -- past 10 minutes refuses the connect with an `InvalidInput` error.
--- `defaultCfg` pings.  Pings from the peer are answered
+-- `defaultCfg` turns pings on.  Pings from the peer are answered
 -- automatically.  In the browser both spans are judged the same way
 -- but not applied: the browser owns the ping/pong exchange.
 -- Pongs are not tracked: a peer that stops answering pings is not
