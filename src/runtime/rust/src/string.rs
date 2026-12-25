@@ -40,6 +40,10 @@ pub fn string_to_upper(s: String) -> String {
 pub fn string_to_lower(s: String) -> String {
     s.to_lowercase()
 }
+/// `String.trim : String -> String`.
+///
+/// White space, here and in `trimStart`, `trimEnd` and `words`, is the Unicode
+/// `White_Space` property ([`char::is_whitespace`]).
 #[must_use]
 pub fn string_trim(s: String) -> String {
     s.trim().to_string()
@@ -269,7 +273,8 @@ pub fn string_split(sep: String, s: String) -> Vec<String> {
         .map(std::string::ToString::to_string)
         .collect()
 }
-// Ipe.String.lines / .words — split on line breaks / runs of whitespace.
+// Ipe.String.lines / .words — split on line breaks / runs of white space (the
+// `String.trim` set).
 #[must_use]
 pub fn string_lines(s: String) -> Vec<String> {
     s.lines().map(std::string::ToString::to_string).collect()
@@ -637,34 +642,18 @@ pub fn string_all(pred: impl Fn(char) -> bool, s: String) -> bool {
     s.chars().all(pred)
 }
 
-/// `String.trimStart : String -> String`
-/// Removes leading Unicode whitespace (includes NBSP, various space categories,
-/// BOM — see `unicode_is_space`).
+/// `String.trimStart : String -> String` — drop leading white space, the same
+/// set as `String.trim`.
+#[must_use]
 pub fn string_trim_start(s: String) -> String {
-    s.trim_start_matches(unicode_is_space).to_string()
+    s.trim_start().to_string()
 }
 
-/// `String.trimEnd : String -> String`
-/// Removes trailing Unicode whitespace. Same whitespace set as `trimStart`.
+/// `String.trimEnd : String -> String` — drop trailing white space, the same
+/// set as `String.trim`.
+#[must_use]
 pub fn string_trim_end(s: String) -> String {
-    s.trim_end_matches(unicode_is_space).to_string()
-}
-
-/// Whitespace predicate: covers ASCII whitespace, NBSP (U+00A0), general-
-/// category Zs (U+2000–U+200A), line/paragraph separators (U+2028/U+2029),
-/// ideographic space (U+3000), and BOM (U+FEFF).
-fn unicode_is_space(c: char) -> bool {
-    matches!(
-        c,
-        ' ' | '\t' | '\n' | '\r' | '\x0B' | '\x0C'  // ASCII whitespace + VT/FF
-        | '\u{00A0}'                                   // NBSP
-        | '\u{2000}'
-            ..='\u{200A}'                      // En quad … Hair space
-        | '\u{2028}'                                   // Line separator
-        | '\u{2029}'                                   // Paragraph separator
-        | '\u{3000}'                                   // Ideographic space
-        | '\u{FEFF}' // BOM / Zero-width NBSP
-    )
+    s.trim_end().to_string()
 }
 
 /// One character's default full case fold: itself, or its [`CASEFOLD`] mapping.
@@ -3326,6 +3315,25 @@ mod tests {
     #[test]
     fn test_trim_end_empty() {
         assert_eq!(string_trim_end(String::new()), "");
+    }
+
+    // `trim`, `trimStart`, `trimEnd` and `words` agree on white space for every
+    // character: a character one of them treats as space, all of them do.
+    #[test]
+    fn trim_family_and_words_share_one_white_space_set() {
+        for c in '\0'..=char::MAX {
+            let padded = format!("{c}x{c}");
+            let (start, end, both) = if c.is_whitespace() {
+                (format!("x{c}"), format!("{c}x"), "x".to_owned())
+            } else {
+                (padded.clone(), padded.clone(), padded.clone())
+            };
+            let code = u32::from(c);
+            assert_eq!(string_trim_start(padded.clone()), start, "U+{code:04X}");
+            assert_eq!(string_trim_end(padded.clone()), end, "U+{code:04X}");
+            assert_eq!(string_trim(padded.clone()), both, "U+{code:04X}");
+            assert_eq!(string_words(padded), vec![both], "U+{code:04X}");
+        }
     }
 
     // string_split
