@@ -767,6 +767,18 @@ fn shared_suffix_is_ambiguous_not_first() -> io::Result<()> {
     Ok(())
 }
 
+/// A member asked for under the wrong module is offered from the module that
+/// has it.
+#[test]
+fn a_wrong_qualifier_offers_the_member_elsewhere() -> io::Result<()> {
+    let dir = fresh_dir("wrong_qualifier")?;
+    let (ok, stdout, stderr) = run_in(&dir, &["doc", "Env.args"]);
+    assert!(!ok);
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("ipe doc Ipe.System.args"), "{stderr}");
+    Ok(())
+}
+
 /// A key two members share is reported as ambiguity, never as a name no entry
 /// has: the headline counts the owners and `--json` says `doc-ambiguous`.
 #[test]
