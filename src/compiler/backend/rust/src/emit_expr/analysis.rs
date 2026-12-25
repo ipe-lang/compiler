@@ -157,9 +157,12 @@ pub fn fn_binder_used_as_value(sym: Symbol, body: &Expr) -> bool {
         Expr::TaskSeq { effect, rest } => {
             fn_binder_used_as_value(sym, effect) || fn_binder_used_as_value(sym, rest)
         }
-        Expr::TailLoop { params, body } => {
-            !params.iter().any(|(s, _)| *s == sym) && fn_binder_used_as_value(sym, body)
-        }
+        // A loop variable named `sym` IS the binder: it is entered from it and
+        // each jump overwrites it, so the jump value must be the binder itself.
+        Expr::TailLoop { params, body } => params.iter().position(|(s, _)| *s == sym).map_or_else(
+            || fn_binder_used_as_value(sym, body),
+            |idx| loop_carried_value_use(sym, idx, body),
+        ),
         Expr::Access { record, .. } => fn_binder_used_as_value(sym, record),
         // Leaves that cannot mention `sym`.
         Expr::Int(_)
@@ -172,6 +175,82 @@ pub fn fn_binder_used_as_value(sym: Symbol, body: &Expr) -> bool {
         // A `FuncValue` names a TOP-LEVEL function / kernel as a value, never a
         // local binder, so it can never be `sym`.
         | Expr::FuncValue { .. } => false,
+    }
+}
+
+/// Does the body of a tail loop whose variable `idx` is the function binder
+/// `sym` use `sym` as a value, or write it anything but itself?
+///
+/// A callee-only binder renders as a generic `impl Fn` parameter, and its loop
+/// variable has that generic type, so the only value a jump may write into it
+/// is the binder unchanged. Any other argument at `idx` (another function, a
+/// re-wrapped closure), and any jump under a binder that shadows `sym`, counts
+/// as a value use and keeps the boxed carrier. Off the tail spine the walk is
+/// [`fn_binder_used_as_value`].
+fn loop_carried_value_use(sym: Symbol, idx: usize, body: &Expr) -> bool {
+    match body {
+        Expr::If { cond, then_, else_ } => {
+            fn_binder_used_as_value(sym, cond)
+                || loop_carried_value_use(sym, idx, then_)
+                || loop_carried_value_use(sym, idx, else_)
+        }
+        Expr::Match(m) => {
+            fn_binder_used_as_value(sym, m.scrutinee())
+                || m.arms().iter().any(|arm| {
+                    arm.guard
+                        .as_ref()
+                        .is_some_and(|g| fn_binder_used_as_value(sym, g))
+                        || if pat_binds_target(&arm.pat, sym) {
+                            holds_tail_jump(&arm.body)
+                        } else {
+                            loop_carried_value_use(sym, idx, &arm.body)
+                        }
+                })
+        }
+        Expr::Let { name, value, body } => {
+            fn_binder_used_as_value(sym, value)
+                || if *name == sym {
+                    holds_tail_jump(body)
+                } else {
+                    loop_carried_value_use(sym, idx, body)
+                }
+        }
+        Expr::CaptureClones { syms, body } => {
+            syms.contains(&sym) || loop_carried_value_use(sym, idx, body)
+        }
+        Expr::Destructure {
+            binder,
+            value,
+            body,
+        } => {
+            fn_binder_used_as_value(sym, value)
+                || if pat_binds_target(binder, sym) {
+                    holds_tail_jump(body)
+                } else {
+                    loop_carried_value_use(sym, idx, body)
+                }
+        }
+        Expr::TailRecur { args } => args.iter().enumerate().any(|(j, arg)| {
+            if j == idx {
+                !matches!(arg, Expr::Var(s) | Expr::CloneVar(s) if *s == sym)
+            } else {
+                fn_binder_used_as_value(sym, arg)
+            }
+        }),
+        other => fn_binder_used_as_value(sym, other),
+    }
+}
+
+/// Does the tail spine of `expr` hold a [`Expr::TailRecur`] jump?
+fn holds_tail_jump(expr: &Expr) -> bool {
+    match expr {
+        Expr::TailRecur { .. } => true,
+        Expr::If { then_, else_, .. } => holds_tail_jump(then_) || holds_tail_jump(else_),
+        Expr::Match(m) => m.arms().iter().any(|arm| holds_tail_jump(&arm.body)),
+        Expr::Let { body, .. }
+        | Expr::CaptureClones { body, .. }
+        | Expr::Destructure { body, .. } => holds_tail_jump(body),
+        _ => false,
     }
 }
 

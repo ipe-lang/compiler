@@ -864,3 +864,59 @@ fn hex_literal_builds() {
         main = Io.println (String.fromInt (0x0663 + classify 10 + classify (-16) + classify minInt))\n";
     assert_accepted("hex_literal", src, "1638\n");
 }
+
+/// A tail-recursive def whose function param is read as a value (captured by a
+/// closure) and passed on unchanged. The param is promoted to the `Arc`
+/// carrier, so its loop variable is `Arc<dyn Fn>` and the jump must write that
+/// carrier, not the signature's `Box<dyn Fn>` re-dispatch closure. The loop
+/// runs long enough that a jump which re-wrapped the param each iteration
+/// (one closure layer per pass) would overflow the stack or run quadratically.
+#[test]
+fn tail_jump_writes_promoted_fn_param_in_its_loop_carrier() {
+    let src = format!(
+        "{HEAD}import Ipe.Io as Io\n\
+         import Ipe.List as List\n\
+         import Ipe.String as String\n\
+         walk : Int -> (Int -> String) -> List String -> List String\n\
+         walk n show acc =\n    \
+         if n <= 0 then\n        acc\n    \
+         else\n        walk (n - 1) show (List.map (\\x -> show x) [ n ] ++ acc)\n\n\
+         count : Int -> (Int -> Int) -> Int -> Int\n\
+         count n step acc =\n    \
+         if n <= 0 then\n        acc\n    \
+         else\n        count (n - 1) step (List.foldl (\\x a -> a + step x) acc [ n ])\n\n\
+         main : Task ()\n\
+         main =\n    \
+         Io.println (String.join \",\" (walk 3 (\\i -> String.fromInt (i * 10)) []) ++ \" \" ++ String.fromInt (count 200000 (\\x -> 1) 0))\n"
+    );
+    assert_accepted("tail_jump_promoted_fn_param", &src, "10,20,30 200000\n");
+}
+
+/// A tail jump that writes a DIFFERENT function into a function param: a
+/// promoted param re-bound to a top-level function, and two direct-call-only
+/// params swapped on every pass. Each jump value must reach the loop variable
+/// in that variable's carrier; a callee-only param whose jump writes anything
+/// but itself cannot be a per-param generic.
+#[test]
+fn tail_jump_writes_other_function_into_fn_param() {
+    let src = format!(
+        "{HEAD}import Ipe.Io as Io\n\
+         import Ipe.List as List\n\
+         import Ipe.String as String\n\
+         tens : Int -> String\n\
+         tens i =\n    String.fromInt (i * 10)\n\n\
+         relabel : Int -> (Int -> String) -> List String -> List String\n\
+         relabel n show acc =\n    \
+         if n <= 0 then\n        acc\n    \
+         else\n        relabel (n - 1) tens (List.map (\\x -> show x) [ n ] ++ acc)\n\n\
+         alternate : Int -> (Int -> Int) -> (Int -> Int) -> Int -> Int\n\
+         alternate n f g acc =\n    \
+         if n <= 0 then\n        acc\n    \
+         else\n        alternate (n - 1) g f (f acc)\n\n\
+         main : Task ()\n\
+         main =\n    \
+         Io.println (String.join \",\" (relabel 3 (\\i -> String.fromInt i) []) ++ \" \" ++ String.fromInt (alternate 3 (\\x -> x + 1) (\\x -> x * 2) 1))\n"
+    );
+    // relabel: 3 via the lambda, then 2 and 1 via `tens`; alternate: 1+1, *2, +1.
+    assert_accepted("tail_jump_other_fn", &src, "10,20,3 5\n");
+}

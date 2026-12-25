@@ -334,19 +334,19 @@ pub fn main_first_two(ts: Vec<IpeTask<String>>) -> IpeTask<String> {
 
 pub fn main_pick(ts: Vec<IpeTask<String>>, n: i64) -> IpeTask<String> {
     let _ipe_recursion_guard = crate::recursion_guard();
-    let mut ts = ts;
-    let mut n = n;
+    let mut __tco_0 = ts;
+    let mut __tco_1 = n;
     loop {
+        let mut ts = __tco_0;
+        let mut n = __tco_1;
         match (ipe_runtime::list::ipe_list_view_owned::<_, 2>(ts), n) {
             (([Some(t), ..], _), 0) => {
                 return t;
             }
             (([Some(_), __ipe_v0_s1], __ipe_v0_t), _) => {
                 let r = ipe_runtime::list::ipe_list_view_rest([__ipe_v0_s1], __ipe_v0_t);
-                let __tco_0 = r;
-                let __tco_1 = ipe_runtime::math::ipe_int_sub(n, 1i64);
-                ts = __tco_0;
-                n = __tco_1;
+                __tco_0 = r;
+                __tco_1 = ipe_runtime::math::ipe_int_sub(n, 1i64);
                 continue;
             }
             (([None, ..], _), _) => {
@@ -370,16 +370,16 @@ pub fn main_gated(ts: Vec<IpeTask<String>>, flag: String) -> IpeTask<String> {
 
 pub fn main_first_just(ms: Vec<IpeMaybe<IpeTask<String>>>) -> IpeTask<String> {
     let _ipe_recursion_guard = crate::recursion_guard();
-    let mut ms = ms;
+    let mut __tco_0 = ms;
     loop {
+        let mut ms = __tco_0;
         match ipe_runtime::list::ipe_list_view_owned::<_, 2>(ms) {
             ([Some(IpeMaybe::Just(t)), ..], _) => {
                 return t;
             }
             ([Some(IpeMaybe::Nothing), __ipe_v0_s1], __ipe_v0_t) => {
                 let r = ipe_runtime::list::ipe_list_view_rest([__ipe_v0_s1], __ipe_v0_t);
-                let __tco_0 = r;
-                ms = __tco_0;
+                __tco_0 = r;
                 continue;
             }
             ([None, ..], _) => {
