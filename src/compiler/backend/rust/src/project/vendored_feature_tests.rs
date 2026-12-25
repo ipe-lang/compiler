@@ -675,6 +675,83 @@ fn default_features(manifest: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Words that name how the compiler builds a manifest, not what the manifest
+/// does for the project that owns it.
+const COMPILER_JARGON: &[&str] = &[
+    "_cargo_toml",
+    "::",
+    "augment",
+    "anchor",
+    "vendored",
+    "surgery",
+    "escape hatch",
+    "golden",
+    "emit",
+    "load-bearing",
+];
+
+/// The comment lines of `manifest` that speak compiler internals: a jargon
+/// word, or a `#` followed by a digit (a ticket number).
+fn internal_comments(manifest: &str) -> Vec<String> {
+    manifest
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix('#'))
+        .filter(|comment| {
+            let lower = comment.to_lowercase();
+            COMPILER_JARGON.iter().any(|word| lower.contains(word))
+                || lower.match_indices('#').any(|(at, _)| {
+                    lower
+                        .get(at + 1..)
+                        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+                })
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A native vendored manifest is the project's own once ejected, so its
+/// comments, on the base and after every augmenter in emit order, speak to its
+/// owner and name no compiler internal.
+#[test]
+fn owner_manifest_comments_name_no_compiler_internals() {
+    let async_base = async_runtime_cargo_toml(CARGO_TOML, &tokio_base_features())
+        .expect("async base must build");
+    let mut manifests = vec![("base".to_owned(), CARGO_TOML.to_owned())];
+    let mut composed = async_base.clone();
+    for (name, augment) in AUGMENTERS {
+        manifests.push((
+            (*name).to_owned(),
+            augment(&async_base).expect("augments the async base"),
+        ));
+        composed = augment(&composed).expect("augments the composed manifest");
+    }
+    manifests.push(("composed".to_owned(), composed));
+    let drift: Vec<String> = manifests
+        .iter()
+        .flat_map(|(name, manifest)| {
+            internal_comments(manifest)
+                .into_iter()
+                .map(move |comment| format!("{name}: #{comment}"))
+        })
+        .collect();
+    assert!(
+        drift.is_empty(),
+        "an ejected manifest's comments must speak to its owner, not about the compiler:\n{}",
+        drift.join("\n")
+    );
+}
+
+/// A comment naming an augmenter, an anchor, or a ticket is refused, and a
+/// plain comment or a TOML value holding the words is not.
+#[test]
+fn internal_manifest_comment_is_refused() {
+    let planted = format!("{CARGO_TOML}# Rewritten by `webview_cargo_toml`.\n");
+    assert_eq!(internal_comments(&planted).len(), 1, "{planted}");
+    assert_eq!(internal_comments("# keep this line (see #3958)\n").len(), 1);
+    assert_eq!(internal_comments("  # an ANCHOR line\n").len(), 1);
+    assert!(internal_comments("# The page renderer.\nx = \"vendored::emit\"\n").is_empty());
+}
+
 /// No augmenter declares a feature, alone or composed in emit order, and every
 /// name an augmented `default` lists is declared.
 ///

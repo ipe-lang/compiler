@@ -4,123 +4,50 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.98.1"
 
+# Each feature below selects one part of the runtime under `src/ipe_runtime`.
+# The default list holds the parts this program uses; a feature that lists
+# optional dependencies is the one that pulls them in.
 [features]
-# The default feature list below is a load-bearing ANCHOR mutated in place by the
-# manifest augmenters (`async_runtime_cargo_toml` restores `"tokio"`, the
-# server/db/… steps insert their feature, the static path splices the allocator)
-# — it must stay byte-exact, and every augmenter finds it as the line-initial
-# occurrence, so no comment here may open a bracketed list. The last augmenter
-# promotes every declared feature the runtime crate turns on for the program
-# (`RuntimeFeature::vendored_projection`), so the vendored tree compiles a
-# selection the runtime crate can make. A crate only feature-gated sources
-# name is optional and turned on by the feature that compiles them, mirroring
-# the runtime crate's edge: `encoding` turns on `base64` / `percent-encoding`,
-# and `server` / `http_client` / `websocket_client` turn on `futures-util`.
 default = ["json"]
 tokio = []
 crypto = []
 json = ["serde"]
 db = []
 encoding = ["dep:base64", "dep:percent-encoding"]
-# Declared but inert in the vendored escape hatch: `zeroize` / `subtle` / `rsa`
-# stay non-optional below. The `#[cfg(feature = "secret")]` gates in the vendored
-# runtime source (`secret.rs`) need
-# this entry to compile — without it rustc emits E0425 for the gated functions.
 secret = []
-# The dev-loop build intent. `dev_posture_cargo_toml` promotes it into `default`
-# for an `ipe dev build` / `ipe dev run` / `ipe test` / `ipe dev watch` emit; a release emit
-# leaves it off, so the vendored console default stays closed.
+# The development build's open console; a release build leaves it off.
 dev-posture = []
-# Declared for the vendored runtime's `#[cfg(feature = "db-operator")]` start
-# check; promoted into `default` for a serving program that reaches
-# `Db.connect`. Implies `db` and `server`, mirroring the runtime crate.
 db-operator = ["db", "server"]
-# Declared but inert in the vendored escape hatch: `serde` / `serde_json` stay
-# non-optional below. The floor serde derives
-# (`IpeMaybe`/`IpeResult`/`IpeError`/`Decimal`/`Patch`) and the `dom/form`
-# decode are `#[cfg(feature = "serde")]` in the vendored source, so this entry
-# keeps rustc's check-cfg quiet AND enables those derives. `json` implies it (the
-# floor `default = ["json"]` keeps serde on), mirroring the runtime crate.
 serde = []
-# The server-free render core (the `crate::dom` diff/dispatch/form pipeline +
-# `style_inject`/`page_shell`). The render-core `#[cfg(feature = "web-core")]`
-# gates in the vendored source (`dom/form.rs`, `html.rs`'s
-# `html_on_raw_*`/`is_void`, `css_safety.rs`'s style sinks, `web_page_core.rs`)
-# need this entry to compile — every render host (web / wasm-client / webview)
-# promotes it. `web` implies it, mirroring the runtime crate. It turns on
-# `serde_urlencoded`, whose one user is the `web-core`-gated `dom/form.rs`
-# decode, so a crate without the render core does not declare it.
+# The page renderer shared by every user interface.
 web-core = ["dep:serde_urlencoded"]
-# `web` implies `widget-assets`, mirroring the runtime crate: the vendored
-# `web/mod.rs` serves the SRI-pinned port glue (`port_glue_script`, the glue
-# route) under `#[cfg(feature = "widget-assets")]`, and the trimmed
-# `ipe_runtime/mod.rs` declares `widget_assets` / `js_port_glue` for every web
-# program. Inert otherwise: its deps stay non-optional below.
 widget-assets = []
 web = ["web-core", "widget-assets"]
 redis_store = []
-# `webview = []` and `webview-shell = ["browser-open"]` are surgery anchors:
-# `webview_cargo_toml` rewrites them to the runtime crate's own edges
-# (`webview` implies `webview-shell` and `web-core`; `webview-shell` pulls the
-# wry+tao deps and `browser-open`) and promotes `web-core` + `webview` into
-# `default`.
-# `browser-open` is inert: the system-browser opener is std-only.
+# The native window and the system-browser opener its links use.
 webview = []
 webview-shell = ["browser-open"]
 browser-open = []
 tui = []
 websocket_client = ["dep:futures-util"]
-# The outbound HTTP client. `http_client_cargo_toml` promotes it and adds
-# `reqwest` for a program that reaches the `http_client` runtime module; the
-# vendored `web/mod.rs` compiles the telemetry exporters and the console proxy
-# (and `system::exit_process` flushes the exporters) only with it on.
+# The outbound HTTP client, with the telemetry exporters that use it.
 http_client = ["dep:futures-util"]
-# Promoted by `email_cargo_toml` for an `Ipe.Email` program, mirroring the
-# runtime crate; the vendored `ssrf.rs` dial helpers it reaches are gated on it.
 email = []
-# Promoted by `config_cargo_toml` for a program that reaches the
-# `config_decode` runtime module, mirroring the runtime crate.
 config = []
-# Declared but never promoted: the vendored source tree carries no `debugger`
-# module, so the driver and the emitter both refuse a `--debugger` build under
-# the vendored emit model. Declaring them keeps the gates in the vendored source
-# naming only features this manifest knows, so each evaluates off by
-# declaration rather than by an unknown name.
+# Off in this project: kept so every feature the runtime names is known.
 debugger = []
 control-wire = []
-# Declared but never promoted: the vendored emit picks the database driver by
-# which `config.rs` it writes, not by a feature. The runtime `config.rs` that a
-# sqlite emit vendors verbatim names both in its two-drivers guard, which
-# therefore stays off by declaration.
 db-sqlite = []
 db-postgres = []
-# Selects the vendored `log` startup check and the log-ceiling reads; the
-# template `ipe_runtime/mod.rs` declares the `log` module by inclusion. The
-# runtime crate's `time-core` / `decimal` / `char-category` gate only its own
-# `mod.rs`, which the vendored tree replaces, so this manifest declares none of
-# them: a declaration no vendored gate reads would select nothing.
 log = []
-# Declared but inert on native targets: the vendored runtime gates its browser
-# sink on `cfg(all(target_arch = "wasm32", feature = "wasm-client"))`. Declaring
-# the feature keeps rustc's check-cfg quiet without pulling any wasm glue (only
-# a wasm32 build ever activates it, via the WASM manifest template).
 wasm-client = []
-# Declared inert so every gate the vendored sources test names a known feature,
-# off unless its augmenter runs: `server_cargo_toml` / `jwt_cargo_toml` /
-# `csv_cargo_toml` promote `server` / `jwt` / `csv` into `default`;
-# `locale_cargo_toml` gives the inert `locale` entry its ICU dep edges and
-# promotes it. An augmenter never declares a name.
 server = ["dep:futures-util"]
 jwt = []
 csv = []
 locale = []
-# Declared inert for the vendored `env_registry`'s `cfg!(feature = "compression")`
-# / `cfg!(feature = "regex")` reads, which decide whether the startup check
-# judges that subsystem's variables. The `compression` / `regex_kernel` modules
-# are declared by their `ipe_runtime/mod.rs` append and their crates added by
-# their augmenter; the last augmenter promotes the feature with them.
 compression = []
 regex = []
+# The global allocator this program links, if it picks one.
 alloc_dlmalloc = ["dep:dlmalloc"]
 alloc_mimalloc = ["dep:mimalloc"]
 
@@ -144,11 +71,8 @@ subtle = "2"
 zeroize = "1"
 getrandom = "0.2"
 
-# Unix-only: the vendored runtime reaches unix syscalls through rustix's safe
-# wrappers — `Io.readSecret` terminal echo (termios), `Process.runInPty`
-# (pty + termios), the child parent-death floor (process), the child descriptor
-# floor (fs + process), and `scratch_core`'s `O_NOFOLLOW` open plus its
-# entry-owner facts (fs + process).
+# The safe Unix system-call wrappers: terminal echo for secret input, the
+# pseudo-terminal for child processes, and file and process control.
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["pty", "termios", "fs", "process", "std"] }
 
@@ -160,6 +84,5 @@ overflow-checks = false
 [profile.release]
 strip = true
 
-# Detach this generated crate from any ancestor cargo workspace so it builds
-# hermetically even when emitted inside another workspace tree.
+# Builds this crate on its own, even inside another Cargo workspace.
 [workspace]
