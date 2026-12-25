@@ -1349,9 +1349,15 @@ fn compile_source_set_here(
     // runtime whose bytes cannot be bundled refuses the build here. Native and
     // wasm share the ONE dependency model (the wasm emit selects the crate's
     // `wasm-client` floor + reached surface, built for `wasm32-unknown-unknown`).
+    // Where the crate lives is decided here, before the emit, since the
+    // manifest names it ([`linked_placement`]).
     let runtime_dep = if options.links_runtime_dependency() {
-        match runtime.content_id() {
-            Ok(content) => Some(ipe_backend_rust::RuntimeDep { content }),
+        let placed = runtime.content_id().and_then(|content| {
+            linked_placement(runtime, target.bundle_role(), settings.intent, options)
+                .map(|placement| ipe_backend_rust::RuntimeDep { content, placement })
+        });
+        match placed {
+            Ok(dep) => Some(dep),
             Err(e) => return (Err(e), CacheOutcome::Miss),
         }
     } else {
@@ -1370,6 +1376,11 @@ fn compile_source_set_here(
     } else {
         cache_site
     };
+    let placement = runtime_dep
+        .as_ref()
+        .map_or(ipe_backend_rust::RuntimeDepPlacement::Bundled, |dep| {
+            dep.placement.clone()
+        });
     let settings = ipe_backend_rust::EmitSettings {
         ffi: ffi_emit.cloned(),
         runtime_dep,
@@ -1387,13 +1398,14 @@ fn compile_source_set_here(
         && let Some(emitted) = cache::try_load(site, epoch, &cache_key)
     {
         return (
-            write_emitted_project(
+            write_placed_project(
                 &emitted,
                 target,
                 runtime,
                 options.static_plan.as_ref(),
                 options.tree_shake_vendored,
                 floor,
+                &placement,
             ),
             CacheOutcome::Hit,
         );
@@ -1425,13 +1437,14 @@ fn compile_source_set_here(
                 ipe_backend_rust::RustBackend::configured(&guard, &settings).emit(&program)
             };
             if let Ok(emitted) = emit_result {
-                let written = write_emitted_project(
+                let written = write_placed_project(
                     &emitted,
                     target,
                     runtime,
                     options.static_plan.as_ref(),
                     options.tree_shake_vendored,
                     floor,
+                    &placement,
                 );
                 // Warm the (cheaper-to-hit) EmittedProject tier for the
                 // next build too — advisory, best-effort, and rooted in the
@@ -1480,13 +1493,14 @@ fn compile_source_set_here(
         Err(e) => return (Err(e), CacheOutcome::Miss),
     };
 
-    let written = write_emitted_project(
+    let written = write_placed_project(
         &emitted,
         target,
         runtime,
         options.static_plan.as_ref(),
         options.tree_shake_vendored,
         floor,
+        &placement,
     );
 
     // A writable cache root comes only from the claim the write above
@@ -2663,10 +2677,41 @@ pub fn write_emitted_project(
     tree_shake_vendored: bool,
     floor: crate::run_sandbox::EmitFloor,
 ) -> Result<EmittedCrate, CliError> {
+    write_placed_project(
+        emitted,
+        target,
+        runtime,
+        static_plan,
+        tree_shake_vendored,
+        floor,
+        &ipe_backend_rust::RuntimeDepPlacement::Bundled,
+    )
+}
+
+/// [`write_emitted_project`] for a linked emit whose manifest names the
+/// runtime crate at `placement`: a [`RuntimeDepPlacement::Shared`] runtime is
+/// not bundled beside the crate.
+///
+/// `placement` must be the one the emit's settings carried, so the manifest
+/// and the files written agree.
+///
+/// [`RuntimeDepPlacement::Shared`]: ipe_backend_rust::RuntimeDepPlacement::Shared
+///
+/// # Errors
+/// As [`write_emitted_project`].
+fn write_placed_project(
+    emitted: &ipe_backend::EmittedProject,
+    target: &EmitTarget,
+    runtime: &RuntimeSource,
+    static_plan: Option<&ipe_backend_rust::static_build::StaticPlan>,
+    tree_shake_vendored: bool,
+    floor: crate::run_sandbox::EmitFloor,
+    placement: &ipe_backend_rust::RuntimeDepPlacement,
+) -> Result<EmittedCrate, CliError> {
     use ipe_backend_rust::static_build;
 
     let role = target.bundle_role();
-    let mut manifest = build_emit_manifest(emitted, runtime, tree_shake_vendored, role)?;
+    let mut manifest = build_emit_manifest(emitted, runtime, tree_shake_vendored, role, placement)?;
     match floor {
         crate::run_sandbox::EmitFloor::DevelopmentMarker => {
             let main_rs = manifest
@@ -2712,7 +2757,7 @@ pub fn write_emitted_project(
 /// An emitted crate together with the floor line [`write_emitted_project`]
 /// wrote into it.
 ///
-/// Only [`write_emitted_project`] builds one, so the floor a cargo step reads
+/// Only [`write_placed_project`] builds one, so the floor a cargo step reads
 /// here is the floor the crate's `src/main.rs` carries — never a claim a
 /// caller restates.
 #[derive(Debug)]
@@ -2865,12 +2910,13 @@ pub fn remove_stale_static_config(crate_dir: &OwnedDir) -> Result<(), CliError> 
 /// # Errors
 /// The refusals of [`RuntimeSource::module_tree`] and, for an eject, of
 /// [`collect_reachable_runtime_text`] for a vendored emit, and of
-/// [`RuntimeSource::bundled`] for a linked one.
+/// [`RuntimeSource::bundled`] for a linked one bundled beside the crate.
 pub fn build_emit_manifest(
     emitted: &ipe_backend::EmittedProject,
     runtime: &RuntimeSource,
     tree_shake_vendored: bool,
     role: runtime_embed::BundleRole,
+    placement: &ipe_backend_rust::RuntimeDepPlacement,
 ) -> Result<BTreeMap<PathBuf, String>, CliError> {
     let mut manifest = BTreeMap::new();
     // The emit shape is self-describing: a vendored emit always writes
@@ -2912,10 +2958,16 @@ pub fn build_emit_manifest(
         // under that directory so the dep resolves in any environment without
         // a host-absolute path. Its manifest version carries `role` and the
         // bundle's content digest, so cargo never shares a compiled unit
-        // between two bundles that differ.
-        let bundled = runtime.bundled(role)?;
-        for (rel, text) in bundled.files() {
-            manifest.insert(Path::new(RUNTIME_DEP_DIR).join(rel), text.clone());
+        // between two bundles that differ. A shared runtime is proven in its
+        // own directory ([`linked_placement`]) and bundles nothing here.
+        match placement {
+            ipe_backend_rust::RuntimeDepPlacement::Bundled => {
+                let bundled = runtime.bundled(role)?;
+                for (rel, text) in bundled.files() {
+                    manifest.insert(Path::new(RUNTIME_DEP_DIR).join(rel), text.clone());
+                }
+            }
+            ipe_backend_rust::RuntimeDepPlacement::Shared(_) => {}
         }
     }
     manifest.insert(PathBuf::from("Cargo.toml"), emitted.cargo_toml.clone());
@@ -2924,6 +2976,59 @@ pub fn build_emit_manifest(
     }
     refuse_unlexable_rust(&manifest)?;
     Ok(manifest)
+}
+
+/// Where the runtime crate of a linked emit lives.
+///
+/// A development build of the developer's own output directory links the
+/// user's shared runtime directory ([`runtime_embed::shared::admits`]), so
+/// cargo compiles one runtime per runtime content rather than one per
+/// project. Every other emit, and a development build whose shared directory
+/// cannot be proven private and exact or whose `IPE_HOME` cannot be named,
+/// bundles the runtime beside the crate, which links the same bytes.
+///
+/// # Errors
+/// The refusals of [`RuntimeSource::shared_bundle`], and the lexability
+/// refusal of [`refuse_unlexable_rust`] for a shared runtime whose Rust text
+/// the lexer refuses, judged before anything is written.
+fn linked_placement(
+    runtime: &RuntimeSource,
+    role: runtime_embed::BundleRole,
+    intent: ipe_backend_rust::BuildIntent,
+    options: &BuildOptions,
+) -> Result<ipe_backend_rust::RuntimeDepPlacement, CliError> {
+    placement_under(runtime, role, intent, options, || {
+        runtime_embed::ipe_home().ok()
+    })
+}
+
+/// [`linked_placement`] with the user's `IPE_HOME` read by `home`, only once
+/// the shared bundle is proven lexable.
+///
+/// # Errors
+/// As [`linked_placement`].
+fn placement_under(
+    runtime: &RuntimeSource,
+    role: runtime_embed::BundleRole,
+    intent: ipe_backend_rust::BuildIntent,
+    options: &BuildOptions,
+    home: impl FnOnce() -> Option<PathBuf>,
+) -> Result<ipe_backend_rust::RuntimeDepPlacement, CliError> {
+    use ipe_backend_rust::RuntimeDepPlacement;
+    if !runtime_embed::shared::admits(options.runtime_origin, intent, role, options.runtime_emit) {
+        return Ok(RuntimeDepPlacement::Bundled);
+    }
+    let bundle = runtime.shared_bundle()?;
+    refuse_unlexable_rust(bundle.files())?;
+    let Some(home) = home() else {
+        return Ok(RuntimeDepPlacement::Bundled);
+    };
+    Ok(
+        runtime_embed::shared::SharedRuntimeDir::prove_or_build(bundle, &home)
+            .map_or(RuntimeDepPlacement::Bundled, |dir| {
+                RuntimeDepPlacement::Shared(dir.path().clone())
+            }),
+    )
 }
 
 /// Refuse a manifest whose `.rs` text holds a character the Rust lexer refuses raw.
@@ -3871,7 +3976,7 @@ pub fn reconcile_emitted_project(
 }
 
 /// The directory of an emitted crate the bundled runtime is written under.
-const RUNTIME_DEP_DIR: &str = "ipe_runtime_dep";
+const RUNTIME_DEP_DIR: &str = ipe_backend_rust::BUNDLED_RUNTIME_DIR;
 
 /// Write `contents` to `target` only when the existing content differs.
 ///
@@ -4585,6 +4690,7 @@ mod tests {
             &runtime,
             false,
             runtime_embed::BundleRole::Out,
+            &ipe_backend_rust::RuntimeDepPlacement::Bundled,
         )
         .expect("the vendored manifest builds");
         let linked = build_emit_manifest(
@@ -4598,6 +4704,7 @@ mod tests {
             &runtime,
             false,
             runtime_embed::BundleRole::Out,
+            &ipe_backend_rust::RuntimeDepPlacement::Bundled,
         )
         .expect("the linked manifest builds");
         assert_eq!(
@@ -4612,6 +4719,121 @@ mod tests {
                 .map(String::as_str),
             Some("// captured\n")
         );
+    }
+
+    /// A linked manifest whose runtime is shared bundles no runtime beside
+    /// the crate; the same manifest bundled carries it under `ipe_runtime_dep/`.
+    #[test]
+    #[allow(clippy::expect_used)] // a refused manifest is the test failure
+    fn a_shared_runtime_is_never_bundled_beside_the_crate() {
+        let placed = |placement: ipe_backend_rust::RuntimeDepPlacement| {
+            build_emit_manifest(
+                &ipe_backend::EmittedProject {
+                    files: BTreeMap::new(),
+                    cargo_toml: String::new(),
+                    uses_webview: false,
+                    links_web_runtime: false,
+                    assets: BTreeMap::new(),
+                },
+                &RuntimeSource::Embedded,
+                false,
+                runtime_embed::BundleRole::Out,
+                &placement,
+            )
+            .expect("the linked manifest builds")
+        };
+        let elsewhere = ipe_backend_rust::TomlPath::absolute(&ipe_test_temp::temp_root())
+            .expect("the scratch root is an absolute UTF-8 path");
+        let shared = placed(ipe_backend_rust::RuntimeDepPlacement::Shared(elsewhere));
+        let bundled = placed(ipe_backend_rust::RuntimeDepPlacement::Bundled);
+        let beside = |manifest: &BTreeMap<PathBuf, String>| {
+            manifest
+                .keys()
+                .filter(|path| path.starts_with(RUNTIME_DEP_DIR))
+                .count()
+        };
+        assert_eq!(
+            beside(&shared),
+            0,
+            "a shared runtime is bundled beside the crate"
+        );
+        assert!(
+            bundled.contains_key(&Path::new(RUNTIME_DEP_DIR).join("Cargo.toml")),
+            "a bundled runtime is missing beside the crate"
+        );
+    }
+
+    /// A shared runtime whose Rust text the lexer refuses is refused before
+    /// `IPE_HOME` is even read, so no shared directory is written; the same
+    /// override without the hazard is linked from a directory under that home.
+    #[test]
+    #[allow(clippy::expect_used)] // a failed scratch setup is the test failure
+    fn an_unlexable_shared_runtime_is_refused_before_its_directory_is_written() {
+        let root = crate::scratch::ScratchDir::new("ipe-shared-runtime-unlexable")
+            .expect("scratch dir")
+            .into_path();
+        let override_with = |name: &str, source: &str| {
+            let runtime_root = root.join(name);
+            fs::create_dir_all(runtime_root.join("src")).expect("create runtime src/");
+            fs::write(
+                runtime_root.join("Cargo.toml"),
+                format!(
+                    "[package]\nname = \"{}\"\nversion = \"{}\"\n",
+                    runtime_embed::RUNTIME_PACKAGE,
+                    runtime_embed::COMPILER_VERSION
+                ),
+            )
+            .expect("write the runtime manifest");
+            fs::write(runtime_root.join("src/lib.rs"), source).expect("write the source");
+            RuntimeSource::resolve(
+                runtime_embed::RuntimeOrigin::Developer,
+                Some(&runtime_root),
+                RuntimeRemedy::EnvOnly,
+            )
+            .expect("the scratch runtime proves")
+        };
+        let unlexable = override_with("unlexable", "// a\u{202E}b\n");
+        let clean = override_with("clean", "// clean\n");
+        let home = root.join("home");
+        let options = BuildOptions {
+            runtime_emit: RuntimeEmit::Linked,
+            ..BuildOptions::default()
+        };
+        let read = std::cell::Cell::new(false);
+        let place = |runtime: &RuntimeSource| {
+            placement_under(
+                runtime,
+                runtime_embed::BundleRole::Out,
+                ipe_backend_rust::BuildIntent::Development,
+                &options,
+                || {
+                    read.set(true);
+                    Some(home.clone())
+                },
+            )
+        };
+        let refused = place(&unlexable);
+        let home_read = read.get();
+        let written = home.join("runtime").exists();
+        let linked = place(&clean);
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            matches!(&refused, Err(CliError::Pipeline { .. })),
+            "an unlexable shared runtime is placed: {refused:?}"
+        );
+        assert!(!home_read, "IPE_HOME is read before the lexability refusal");
+        assert!(!written, "a shared directory is written before the refusal");
+        if cfg!(unix) {
+            let linked = linked.expect("a clean override is placed");
+            assert!(
+                matches!(
+                    &linked,
+                    ipe_backend_rust::RuntimeDepPlacement::Shared(path)
+                        if Path::new(path.as_str()).starts_with(home.join("runtime"))
+                ),
+                "a clean override is linked from under the home: {linked:?}"
+            );
+        }
     }
 
     /// A gate's compile core emits the embedded runtime when handed an override.
@@ -4732,6 +4954,7 @@ mod tests {
                 &embedded,
                 true,
                 runtime_embed::BundleRole::Out,
+                &ipe_backend_rust::RuntimeDepPlacement::Bundled,
             );
             assert!(
                 matches!(&refused, Err(CliError::Pipeline { .. })),
@@ -4769,6 +4992,7 @@ mod tests {
                     &embedded,
                     true,
                     runtime_embed::BundleRole::Out,
+                    &ipe_backend_rust::RuntimeDepPlacement::Bundled,
                 )
                 .is_ok(),
                 "lexable or non-Rust text in {path} was refused"

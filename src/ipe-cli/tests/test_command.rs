@@ -1837,7 +1837,8 @@ fn rlibs_in_any_profile(target: &Path, lib: &str) -> Result<Vec<PathBuf>, Box<dy
 }
 
 /// Build `project` with `ipe dev build` into `out` against the override
-/// `runtime`, under the emit model `vendored` names.
+/// `runtime`, under the emit model `vendored` names, with `cache/home` as
+/// `IPE_HOME`.
 fn dev_build_with_override(
     project: &Path,
     out: &Path,
@@ -1854,6 +1855,7 @@ fn dev_build_with_override(
         .arg(out)
         .env("IPE_RUNTIME_DIR", runtime)
         .env("XDG_CACHE_HOME", cache)
+        .env("IPE_HOME", cache.join("home"))
         .env("CARGO_BUILD_RUSTC_WRAPPER", "")
         .env("RUSTC_WRAPPER", "")
         .env("NO_COLOR", "1");
@@ -1865,13 +1867,47 @@ fn dev_build_with_override(
     run_captured(cmd)
 }
 
+/// The one `basics.rs` the emitted crate under `rust` links.
+///
+/// A vendored crate carries it under `src/ipe_runtime/`. A linked development
+/// crate names the shared runtime directory under `home/runtime/`: the one
+/// `shared-` entry whose path the crate's manifest holds. Off unix no private
+/// shared directory is proven, so the crate bundles its runtime beside it.
+fn linked_basics(rust: &Path, home: &Path, vendored: bool) -> Result<PathBuf, Box<dyn Error>> {
+    if vendored {
+        return Ok(rust.join("src").join("ipe_runtime").join("basics.rs"));
+    }
+    if !cfg!(unix) {
+        return Ok(rust.join("ipe_runtime_dep").join("src").join("basics.rs"));
+    }
+    let manifest = std::fs::read_to_string(rust.join("Cargo.toml"))?;
+    let mut named = Vec::new();
+    for entry in std::fs::read_dir(home.join("runtime"))? {
+        let path = entry?.path();
+        let shared = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("shared-"));
+        if shared && path.to_str().is_some_and(|text| manifest.contains(text)) {
+            named.push(path);
+        }
+    }
+    match named.as_slice() {
+        [dir] => Ok(dir.join("src").join("basics.rs")),
+        _ => Err(
+            format!("the manifest names {named:?} of the shared directories:\n{manifest}").into(),
+        ),
+    }
+}
+
 /// An override edited with its mtime pinned back is rebuilt from its new bytes.
 ///
-/// Build 1 bundles the override holding `IPE_PROBE = 1`. The probe is then
+/// Build 1 links the override holding `IPE_PROBE = 1`. The probe is then
 /// flipped to `2`, the file given back its old modification time and every
 /// build record moved a day ahead, so no timestamp shows the edit. Build 2
-/// bundles `2`, and on the linked model cargo compiles a second runtime unit:
-/// the bundle's version stamp carries the captured content digest.
+/// links `2`, and on the linked model cargo compiles a second runtime unit
+/// from a second shared runtime directory: the directory's name and the
+/// bundle's version stamp both carry the captured content.
 fn an_override_edit_is_rebuilt(name: &str, vendored: bool) -> TestResult {
     let base = ipe_test_temp::temp_root().join(format!("{name}_{}", std::process::id()));
     e2e_support::scratch::fresh(&base);
@@ -1889,15 +1925,16 @@ fn an_override_edit_is_rebuilt(name: &str, vendored: bool) -> TestResult {
         e2e_support::target::IsolationReason::FixedPackageName,
     )?);
     let rust = out.join("rust");
-    let bundled = if vendored {
-        rust.join("src").join("ipe_runtime").join("basics.rs")
-    } else {
-        rust.join("ipe_runtime_dep").join("src").join("basics.rs")
-    };
+    let home = cache.join("home");
 
     let (ok, _, stderr) =
         dev_build_with_override(&project, &out, &runtime, &cache, &target, vendored)?;
     assert!(ok, "build 1 must succeed, got stderr:\n{stderr}");
+    let bundled = linked_basics(&rust, &home, vendored)?;
+    assert!(
+        vendored || !cfg!(unix) || !rust.join("ipe_runtime_dep").exists(),
+        "a linked development build bundles no runtime beside its crate"
+    );
     assert!(
         std::fs::read_to_string(&bundled)?.contains(&probe_line(1)),
         "build 1 bundles the override's bytes at {}",
@@ -1922,10 +1959,15 @@ fn an_override_edit_is_rebuilt(name: &str, vendored: bool) -> TestResult {
     let (ok, _, stderr) =
         dev_build_with_override(&project, &out, &runtime, &cache, &target, vendored)?;
     assert!(ok, "build 2 must succeed, got stderr:\n{stderr}");
-    let text = std::fs::read_to_string(&bundled)?;
+    let rebundled = linked_basics(&rust, &home, vendored)?;
+    let text = std::fs::read_to_string(&rebundled)?;
     assert!(
         text.contains(&probe_line(2)) && !text.contains(&probe_line(1)),
-        "build 2 bundles the edited override, never build 1's capture"
+        "build 2 links the edited override, never build 1's capture"
+    );
+    assert!(
+        vendored || !cfg!(unix) || rebundled != bundled,
+        "the edited override is linked from a directory of its own"
     );
     if !vendored {
         let second = rlibs_in_any_profile(target.path(), "ipe_runtime_rust")?;

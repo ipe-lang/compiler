@@ -13,7 +13,7 @@
 //!   floor its posture decides, and the wasm bundlers, whose crates no native
 //!   reader runs), a `CargoCrate::TestRunner` (only in `FlooredBuild::run_for`),
 //!   a `WatchBuild` (only in the watch loop's `spawn_cargo_build`, from a
-//!   `DevMarkedCrate`), an `EmittedCrate` (only in `write_emitted_project`, which
+//!   `DevMarkedCrate`), an `EmittedCrate` (only in `write_placed_project`, which
 //!   wrote the floor it records) and a `DevMarkedCrate` (only in
 //!   `EmittedCrate::dev_marked`, which checks that floor).
 //!
@@ -79,7 +79,7 @@ const ADMITTED: &[(&str, &str, &str, usize)] = &[
     ),
     (
         "driver/build_pipeline.rs",
-        "write_emitted_project",
+        "write_placed_project",
         "EmittedCrate",
         1,
     ),
@@ -565,7 +565,7 @@ fn admitted_with(rel: &str, extra: &str) -> String {
              }\n"
         }
         "driver/build_pipeline.rs" => {
-            "pub fn write_emitted_project() -> Result<EmittedCrate, CliError> {\n\
+            "fn write_placed_project() -> Result<EmittedCrate, CliError> {\n\
              Ok(EmittedCrate { dir: crate_dir, floor })\n\
              }\n\
              impl EmittedCrate {\n\
