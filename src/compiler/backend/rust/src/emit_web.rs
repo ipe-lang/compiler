@@ -22,7 +22,7 @@
 //!   rather than silently substituting a zero-value default (§B-route-param).
 //! * Store kind / path are read from process env at call time, not compiled in.
 
-use ipe_diagnostics::{DResult, Diagnostic, LowerError, RoutePatternDefect, Span};
+use ipe_diagnostics::{DResult, Diagnostic, EmitSite, LowerError, RoutePatternDefect, Span};
 use ipe_intern::rust_str_lit;
 use ipe_ir::{Callee, Expr, FuncId, IrType, KernelFn, Program, UiCtor};
 
@@ -715,6 +715,15 @@ fn route_param_get(field_ty: &IrType, i: usize) -> DResult<String> {
     })
 }
 
+/// A nullary top-level binding whose body is a literal list of `Web.route`
+/// calls.
+pub(crate) struct RouteTable {
+    /// The route calls the binding lists.
+    pub items: Vec<Expr>,
+    /// The binding, naming it in a refusal of its routes.
+    pub site: EmitSite,
+}
+
 /// The `Web.route` items of a routed app's `routes` table: an inline list
 /// literal, or a reference to a nullary top-level binding whose body is one
 /// (`EmitCtx::route_tables`). Any other shape is refused with IPE-L0160: the
@@ -729,7 +738,7 @@ fn recover_route_table<'a>(ctx: &'a EmitCtx, routes_e: &'a Expr) -> DResult<&'a 
         } if args.is_empty() => ctx
             .route_tables
             .get(id)
-            .map(Vec::as_slice)
+            .map(|table| table.items.as_slice())
             .ok_or_else(|| route_refusal(LowerError::RouteTableOpaque)),
         _ => Err(route_refusal(LowerError::RouteTableOpaque)),
     }
@@ -936,12 +945,13 @@ fn emit_route_render(
     {
         return Ok(plan.name.clone());
     }
-    let arms = route_render_arms(
-        ctx,
-        recover_route_table(ctx, routes_e)?,
-        page_ty,
-        "&__routes",
-    )?;
+    let items = recover_route_table(ctx, routes_e)?;
+    // A refusal over a named table names the binding that lists its routes.
+    let table = crate::kernel_walk::nullary_func(routes_e).and_then(|id| ctx.route_tables.get(&id));
+    let arms = route_render_arms(ctx, items, page_ty, "&__routes").map_err(|diag| match table {
+        Some(table) => crate::emit_expr::in_definition(&table.site, diag),
+        None => diag,
+    })?;
     Ok(format!(
         "{{ let __routes = {routes_s}; \
          move |__page: &{page_ty_s}| -> ::std::result::Result<\
@@ -1068,7 +1078,7 @@ pub fn page_renderer_item<'c>(ctx: &'c EmitCtx<'_>) -> &'c str {
 /// (IPE-L0123, IPE-L0157, IPE-L0158, IPE-L0159).
 pub fn plan_page_link_table(ctx: &EmitCtx, program: &Program) -> DResult<Option<PageLinkTable>> {
     let mut link_ids: Vec<FuncId> = Vec::new();
-    crate::kernel_walk::each_kernel_site(program, &mut |site| {
+    crate::kernel_walk::each_kernel_site(program, ctx.interner, &mut |site| {
         match site {
             crate::kernel_walk::KernelSite::Value(KernelFn::WebPageLink) => {
                 return Err(route_refusal(LowerError::PageLinkTableOpaque));
@@ -1095,17 +1105,29 @@ pub fn plan_page_link_table(ctx: &EmitCtx, program: &Program) -> DResult<Option<
     let id = match link_ids.as_slice() {
         [] => return Ok(None),
         [id] => *id,
-        _ => return Err(route_refusal(LowerError::PageLinkTableNotAppRoutes)),
+        [_, second, ..] => {
+            let diag = route_refusal(LowerError::PageLinkTableNotAppRoutes);
+            return Err(match ctx.route_tables.get(second) {
+                Some(table) => crate::emit_expr::in_definition(&table.site, diag),
+                None => diag,
+            });
+        }
     };
-    crate::kernel_walk::each_kernel_site(program, &mut |site| {
+    crate::kernel_walk::each_kernel_site(program, ctx.interner, &mut |site| {
         if app_routes_differ(ctx, site, id)? {
             return Err(route_refusal(LowerError::PageLinkTableNotAppRoutes));
         }
         Ok(())
     })?;
-    let (items, page_ty) = closed_route_table(ctx, program, id)?;
-    let page_ty_s = render_type(ctx, page_ty, GenericScope::new(&[]))?;
-    let arms = route_render_arms(ctx, items, page_ty, "__routes")?;
+    let table = ctx
+        .route_tables
+        .get(&id)
+        .ok_or_else(|| route_refusal(LowerError::PageLinkTableOpaque))?;
+    // Every refusal of the table's own shape names the binding that lists it.
+    let in_table = |diag| crate::emit_expr::in_definition(&table.site, diag);
+    let (items, page_ty) = closed_route_table(ctx, program, id).map_err(in_table)?;
+    let page_ty_s = render_type(ctx, page_ty, GenericScope::new(&[])).map_err(in_table)?;
+    let arms = route_render_arms(ctx, items, page_ty, "__routes").map_err(in_table)?;
     let table = crate::emit_expr::callee_name(ctx, &Callee::Func(id))?;
     let route_s = format!("ipe_runtime::web::route::Route<{page_ty_s}>");
     let ident = format!("__ipe_render_page_{}", id.as_raw());
@@ -1183,6 +1205,7 @@ fn closed_route_table<'p>(
     let items = ctx
         .route_tables
         .get(&id)
+        .map(|table| table.items.as_slice())
         .ok_or_else(|| route_refusal(LowerError::PageLinkTableOpaque))?;
     let func = program
         .modules

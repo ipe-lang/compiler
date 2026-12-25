@@ -1750,10 +1750,10 @@ pub fn source_for_span_in_linked(
         .unwrap_or_else(|| entry.clone())
 }
 
-/// The source of the module a backend refusal's function lives in.
+/// The source of the module a backend refusal's definition lives in.
 ///
-/// `None` for every diagnostic that names no function, and for a function
-/// whose module has no source in `sources`.
+/// `None` for every diagnostic that names no definition, and for one whose
+/// module has no source in `sources`.
 fn emit_site_source<'s>(
     diag: &Diagnostic,
     sources: &'s BTreeMap<Vec<String>, (PathBuf, String)>,
@@ -1765,7 +1765,8 @@ fn emit_site_source<'s>(
             }
             | ipe_diagnostics::LowerError::BackendTypeTooDeep {
                 func: Some(site), ..
-            },
+            }
+            | ipe_diagnostics::LowerError::InDefinition { site, .. },
         ..
     } = diag
     else {
@@ -1777,6 +1778,45 @@ fn emit_site_source<'s>(
         .map(|segment| String::from(&**segment))
         .collect();
     sources.get(&home)
+}
+
+/// Point a refusal naming its definition at that definition's name, so it
+/// renders with a snippet of the module it is framed against.
+///
+/// Every other diagnostic, and a definition the linked program does not hold,
+/// is returned unchanged.
+fn frame_definition(
+    diag: Diagnostic,
+    linked: &ipe_canon::ast::Module,
+    interner: &ipe_db::SharedInterner,
+) -> Diagnostic {
+    let Diagnostic::Lower {
+        msg: ipe_diagnostics::LowerError::InDefinition { ref site, .. },
+        ..
+    } = diag
+    else {
+        return diag;
+    };
+    let span = {
+        let interner = interner.lock();
+        let text = |sym: ipe_intern::Symbol| interner.resolve(sym);
+        linked
+            .defs
+            .iter()
+            .find(|def| {
+                text(def.name().value) == Some(&*site.name)
+                    && def
+                        .home()
+                        .iter()
+                        .map(|segment| text(*segment))
+                        .eq(site.home.iter().map(|segment| Some(&**segment)))
+            })
+            .map(|def| def.name().span)
+    };
+    match (diag, span) {
+        (Diagnostic::Lower { msg, .. }, Some(span)) => Diagnostic::Lower { span, msg },
+        (diag, _) => diag,
+    }
 }
 
 /// Attribute a post-link pipeline error to the source file that OWNS it.
@@ -2246,16 +2286,16 @@ pub fn compile_prepared(
     let span_attributed_err = |err: ipe_db::PipelineError| {
         attribute_post_link_error(linked, &home_to_source, &entry, err)
     };
-    // A backend refusal raised while emitting a body names its function's
-    // module, so it frames against that module's file even though the emit
-    // query hands it over without a home.
+    // A backend refusal raised while emitting a body names its definition, so
+    // it frames against that module's file even though the emit query hands it
+    // over without a home.
     let homed_err = |(diag, home): (Diagnostic, Vec<ipe_intern::Symbol>)| match emit_site_source(
         &diag, sources,
     ) {
         Some((file, src)) if home.is_empty() => CliError::Pipeline {
             file: file.clone(),
             src: src.clone(),
-            diag: Box::new(diag),
+            diag: Box::new(frame_definition(diag, linked, &shared_interner)),
         },
         _ => span_attributed_err(ipe_db::PipelineError::Lower(diag, home)),
     };

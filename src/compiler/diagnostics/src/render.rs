@@ -1226,6 +1226,7 @@ fn type_prose(msg: &TypeError) -> String {
 #[allow(clippy::too_many_lines)] // one declarative arm per lower-family diagnostic
 fn lower_prose(msg: &LowerError) -> String {
     match msg {
+        LowerError::InDefinition { refusal, .. } => lower_prose(refusal),
         LowerError::Unsupported(_) => "This uses something I can't compile yet.".to_string(),
         LowerError::InadmissibleAppModel { .. } | LowerError::InadmissibleAppMsg { .. } => {
             "This app's Model or message type uses something I can't compile yet.".to_string()
@@ -2747,6 +2748,7 @@ fn type_label(msg: &TypeError) -> Option<String> {
 #[allow(clippy::too_many_lines)] // one declarative arm per lower-family diagnostic
 fn lower_label(msg: &LowerError) -> String {
     match msg {
+        LowerError::InDefinition { refusal, .. } => lower_label(refusal),
         LowerError::Unsupported(f) => feature_label(*f).to_string(),
         LowerError::InadmissibleAppModel { app, field, leaf } => {
             crate::diagnostic::inadmissible_model_message(*app, field, *leaf)

@@ -2305,6 +2305,16 @@ pub enum LowerError {
     /// for [`LowerError::BackendNestingTooDeep`]; it stays `None` for a type
     /// rendered outside any function body.
     BackendTypeTooDeep { limit: u16, func: Option<EmitSite> },
+    /// A refusal the emitter raised while lowering one definition. Its code is
+    /// the code of `refusal`.
+    ///
+    /// The IR carries no source spans, so the refusal names its definition:
+    /// `site.home` routes it to the defining module's file and the definition
+    /// frames it.
+    InDefinition {
+        site: EmitSite,
+        refusal: Box<LowerError>,
+    },
     /// A `Json.Decode`, `Config` or `Db.Decode` `succeed` is given a constructor
     /// of more parameters than a decoder pipeline takes. The span is the
     /// `succeed` call. [IPE-L0121]
@@ -3768,6 +3778,7 @@ const fn type_code(msg: &TypeError) -> Code {
 
 const fn lower_code(msg: &LowerError) -> Code {
     in_lower(match msg {
+        LowerError::InDefinition { refusal, .. } => return lower_code(refusal),
         LowerError::Unsupported(f) => feature_code(*f),
         LowerError::InadmissibleAppModel { .. } => IPE_L0120,
         LowerError::InadmissibleAppMsg { .. } => IPE_L0125,
@@ -4306,6 +4317,13 @@ pub fn inadmissible_msg_message(app: AppShape, field: &str, leaf: ModelLeaf) -> 
 #[allow(clippy::too_many_lines)] // one help arm per lowerer diagnostic variant
 fn lower_help(msg: &LowerError) -> Vec<HelpLine> {
     match msg {
+        LowerError::InDefinition { site, refusal } => {
+            let mut help = lower_help(refusal);
+            help.push(HelpLine::Note(
+                format!("in the definition of `{}`", site.qualified()).into_boxed_str(),
+            ));
+            help
+        }
         LowerError::Unsupported(f) => {
             let mut help: Vec<HelpLine> = crate::render::feature_remedy(*f)
                 .map(|_| HelpLine::Hint(Hint::FeatureRemedy(*f)))

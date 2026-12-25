@@ -5239,10 +5239,10 @@ const PAGE_LINK_NO_APP_MAIN: &str = "module Main exposing (main)\n\
      import View\n\
      main = Io.println (Html.render (Ui.layout [] View.link))\n";
 
-/// Compile a crate with no `Web.tea` whose `View` module builds the page link
-/// `link` over the table `table` (a top-level declaration of `linkRoutes`).
-fn compile_page_link_without_app(name: &str, table: &str, link: &str) -> Outcome {
-    let view = format!(
+/// A `View` module building the page link `link` over the table `table` (a
+/// top-level declaration of `linkRoutes`).
+fn page_link_view_module(table: &str, link: &str) -> String {
+    format!(
         "module View exposing (Msg(..), Page(..), link)\n\
          import Ipe.Tea.Web as Web\n\
          import Ipe.Ui as Ui\n\
@@ -5251,7 +5251,13 @@ fn compile_page_link_without_app(name: &str, table: &str, link: &str) -> Outcome
          {table}\n\
          link : Element Msg\n\
          link = {link}\n"
-    );
+    )
+}
+
+/// Compile a crate with no `Web.tea` whose entry renders the page link of
+/// [`page_link_view_module`].
+fn compile_page_link_without_app(name: &str, table: &str, link: &str) -> Outcome {
+    let view = page_link_view_module(table, link);
     compile_project(
         name,
         &[("Main.ipe", PAGE_LINK_NO_APP_MAIN), ("View.ipe", &view)],
@@ -5463,6 +5469,41 @@ fn page_link_table_without_route_refused() {
         "Web.pageLink linkRoutes [] { to = AboutPage, current = HomePage, label = Ui.text \"About\" }",
         "IPE-L0159",
     );
+}
+
+/// A refusal of a table declared outside the entry module frames against that
+/// module's file, with its snippet on the table's binding.
+#[test]
+#[allow(clippy::expect_used)]
+fn page_link_table_refusal_names_its_module() {
+    let view = page_link_view_module(
+        "linkRoutes : List (WebRoute Page)\nlinkRoutes = [ Web.route \"/\" HomePage ]",
+        "Web.pageLink linkRoutes [] { to = AboutPage, current = HomePage, label = Ui.text \"About\" }",
+    );
+    let tree = ipe::project_root::SourceTree::new()
+        .module("Main", PAGE_LINK_NO_APP_MAIN)
+        .module("View", &view);
+    let fixture = ipe::RootFixture::from_tree(&tree).expect("scratch fixture");
+    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("negsuite-proj-out")
+        .join("page_link_table_refusal_names_its_module");
+    e2e_support::scratch::fresh(&out);
+    let runtime = e2e_support::require_runtime().into_path_buf();
+    let built = ipe::build_fixture(&fixture, &out, &runtime);
+    let framed = match &built {
+        Err(CliError::Pipeline { file, src, diag }) => {
+            let span = diag.primary_span();
+            let lo = usize::try_from(span.lo).unwrap_or(usize::MAX);
+            let hi = usize::try_from(span.hi).unwrap_or(usize::MAX);
+            Some((
+                diag.code().as_str(),
+                file.ends_with("View.ipe"),
+                src.get(lo..hi),
+            ))
+        }
+        _ => None,
+    };
+    assert_eq!(framed, Some(("IPE-L0159", true, Some("linkRoutes"))));
 }
 
 /// In a routed app, a `Web.pageLink` table that is not the app's `routes`

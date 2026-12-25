@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ipe_diagnostics::DResult;
-use ipe_intern::Symbol;
+use ipe_intern::{Interner, Symbol};
 use ipe_ir::{Callee, Expr, Func, FuncId, KernelFn, Program};
 
 /// One binder in scope at a kernel site.
@@ -127,20 +127,25 @@ pub const fn nullary_func(expr: &Expr) -> Option<FuncId> {
     }
 }
 
-/// Visit every kernel site of every function in `program`.
+/// Visit every kernel site of every function in `program`. A span-free refusal
+/// leaves naming the function whose body holds the site.
 ///
 /// # Errors
 ///
 /// The first refusal `visit` returns.
 pub fn each_kernel_site(
     program: &Program,
+    interner: &Interner,
     visit: &mut impl FnMut(KernelSite<'_, '_>) -> DResult<()>,
 ) -> DResult<()> {
     program
         .modules
         .iter()
         .flat_map(|module| &module.funcs)
-        .try_for_each(|func| each_kernel_site_in(&func.body, visit))
+        .try_for_each(|func| {
+            each_kernel_site_in(&func.body, visit)
+                .map_err(|diag| crate::emit_expr::name_refusal_site(interner, func, diag))
+        })
 }
 
 /// The program's entry: the `main` its entry module itself defines.

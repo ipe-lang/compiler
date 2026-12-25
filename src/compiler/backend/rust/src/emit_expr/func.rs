@@ -8,6 +8,7 @@ use crate::EmitCtx;
 use crate::render::{LayoutSpend, render_code};
 use core::cell::RefCell;
 use core::fmt::Write as _;
+use ipe_diagnostics::EmitSite;
 use ipe_intern::rust_str_lit;
 use ipe_ir::once_closure::{ClosureSite, admitted_once_parts};
 
@@ -862,65 +863,101 @@ pub fn emit_init_hot_for_func(
 /// `pub(crate)` form is seven columns wider than `pub`, so a borderline signature
 /// breaks under one and not the other.
 ///
-/// A nesting refusal raised anywhere in the body or signature leaves here
-/// naming this function (the `func` of [`LowerError::BackendNestingTooDeep`]
-/// and [`LowerError::BackendTypeTooDeep`]).
+/// A span-free refusal raised anywhere in the body or signature leaves here
+/// naming this function ([`name_refusal_site`]).
 pub fn emit_func_vis(ctx: &EmitCtx, func: &Func, vis_prefix: &str) -> DResult<String> {
-    emit_func_item(ctx, func, vis_prefix).map_err(|diag| name_nesting_site(ctx, func, diag))
+    emit_func_item(ctx, func, vis_prefix)
+        .map_err(|diag| name_refusal_site(ctx.interner, func, diag))
 }
 
-/// Name `func` on a nesting refusal its body raised, so the driver frames it
-/// against the function's own module and the message names the function.
+/// Name `func` as the definition a span-free lower refusal was raised in.
 ///
-/// Every other diagnostic passes through unchanged. A refusal that already
-/// names a function keeps it: the innermost function is the one that crossed
-/// the bound.
-fn name_nesting_site(ctx: &EmitCtx, func: &Func, diag: Diagnostic) -> Diagnostic {
+/// The IR carries no source spans, so the named definition is the only way the
+/// driver frames the refusal against its module's source. A refusal already
+/// naming a definition keeps it, so the innermost one wins; a diagnostic with a
+/// span of its own, or of another family, passes through.
+pub(crate) fn name_refusal_site(
+    interner: &ipe_intern::Interner,
+    func: &Func,
+    diag: Diagnostic,
+) -> Diagnostic {
     match diag {
-        Diagnostic::Lower {
-            span,
-            msg: LowerError::BackendNestingTooDeep { limit, func: None },
-        } => func.emit_site(ctx.interner).map_or_else(
-            || unresolved_site(func),
-            |site| Diagnostic::Lower {
-                span,
-                msg: LowerError::BackendNestingTooDeep {
-                    limit,
-                    func: Some(site),
-                },
-            },
-        ),
-        Diagnostic::Lower {
-            span,
-            msg: LowerError::BackendTypeTooDeep { limit, func: None },
-        } => func.emit_site(ctx.interner).map_or_else(
-            || unresolved_site(func),
-            |site| Diagnostic::Lower {
-                span,
-                msg: LowerError::BackendTypeTooDeep {
-                    limit,
-                    func: Some(site),
-                },
-            },
-        ),
+        Diagnostic::Lower { span, msg } => {
+            let named = |msg| Diagnostic::Lower { span, msg };
+            match msg {
+                LowerError::BackendNestingTooDeep { limit, func: None } => {
+                    func.emit_site(interner).map_or_else(
+                        || unresolved_site(func),
+                        |site| {
+                            named(LowerError::BackendNestingTooDeep {
+                                limit,
+                                func: Some(site),
+                            })
+                        },
+                    )
+                }
+                LowerError::BackendTypeTooDeep { limit, func: None } => {
+                    func.emit_site(interner).map_or_else(
+                        || unresolved_site(func),
+                        |site| {
+                            named(LowerError::BackendTypeTooDeep {
+                                limit,
+                                func: Some(site),
+                            })
+                        },
+                    )
+                }
+                msg @ (LowerError::BackendNestingTooDeep { .. }
+                | LowerError::BackendTypeTooDeep { .. }
+                | LowerError::InDefinition { .. }) => named(msg),
+                msg if span == ipe_diagnostics::Span::DUMMY => {
+                    func.emit_site(interner).map_or_else(
+                        || unresolved_site(func),
+                        |site| in_definition(&site, named(msg)),
+                    )
+                }
+                msg => named(msg),
+            }
+        }
         other => other,
     }
 }
 
-/// The compiler bug for a nesting refusal in a function whose name or home
+/// `diag` naming the definition `site`, when it is a span-free lower refusal
+/// that names none yet.
+pub(crate) fn in_definition(site: &EmitSite, diag: Diagnostic) -> Diagnostic {
+    match diag {
+        Diagnostic::Lower {
+            span,
+            msg: msg @ LowerError::InDefinition { .. },
+        } => Diagnostic::Lower { span, msg },
+        Diagnostic::Lower { span, msg } if span == ipe_diagnostics::Span::DUMMY => {
+            Diagnostic::Lower {
+                span,
+                msg: LowerError::InDefinition {
+                    site: site.clone(),
+                    refusal: Box::new(msg),
+                },
+            }
+        }
+        other => other,
+    }
+}
+
+/// The compiler bug for a refusal in a function whose name or home
 /// does not resolve through the build's interner.
 fn unresolved_site(func: &Func) -> Diagnostic {
     Diagnostic::CompilerBug {
         where_: "ipe_backend_rust::emit_func",
         detail: format!(
-            "function {} nests past the emit ceiling and its {} does not resolve",
+            "function {} is refused and its {} does not resolve",
             func.id.as_raw(),
             func.unresolved_symbols()
         ),
     }
 }
 
-/// [`emit_func_vis`] before the function is named on a nesting refusal.
+/// [`emit_func_vis`] before the function is named on a refusal.
 #[allow(
     clippy::too_many_lines,
     reason = "one linear emit pipeline (elision, wraps, per-function literal + transition + \
