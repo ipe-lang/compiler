@@ -170,7 +170,7 @@ fn emitted_cargo_toml_name_matches_binary_ipe_run_will_exec() {
 
         // --- Case 2: manifest build → name is the FRIENDLY slug + a path-derived
         // crate-identity hash suffix. The manifest name "crc32-checksum" yields the
-        // emitted crate identity "crc32-checksum_<hash>", so
+        // emitted crate identity "crc32-checksum-<hash>", so
         // two same-named projects at different paths own separate shared-target slots.
         // The `ipe dev run` binary lookup reads THIS emitted name (SSOT), so it locates
         // the hashed binary cargo produces — never "ipe-app".
@@ -196,7 +196,7 @@ fn emitted_cargo_toml_name_matches_binary_ipe_run_will_exec() {
         // Friendly base preserved as the prefix; the crate identity carries a hash
         // suffix so the plain slug never has to fight for a shared-target slot.
         assert!(
-            name_pkg.starts_with("crc32-checksum_"),
+            name_pkg.starts_with("crc32-checksum-"),
             "project build must emit the friendly slug as the crate-identity prefix, got: {name_pkg}"
         );
         assert_ne!(
@@ -227,7 +227,7 @@ fn emitted_cargo_toml_name_matches_binary_ipe_run_will_exec() {
             .expect("second project build must succeed");
         let name_pkg_b = built_b.crate_name().expect("second emitted crate name");
         assert!(
-            name_pkg_b.starts_with("crc32-checksum_"),
+            name_pkg_b.starts_with("crc32-checksum-"),
             "second project keeps the same friendly base, got: {name_pkg_b}"
         );
         assert_ne!(
