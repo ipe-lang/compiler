@@ -490,6 +490,12 @@ pub fn build_root(arg: Option<&str>, verb: Verb) -> Result<ProjectRoot, CliError
     )?)
 }
 
+/// What the progress line says is being built: the path asked for, else the
+/// project's own name.
+fn build_label<'a>(entry: Option<&'a str>, name: &'a crate::package_name::PackageName) -> &'a str {
+    entry.unwrap_or_else(|| name.as_str())
+}
+
 /// `ipe dev watch [<dir>]` — rebuild and re-run on every source change
 /// (`crate::watch`). Never returns
 /// `Err` for a build failure (INV-3: a red build is logged, not fatal);
@@ -1193,8 +1199,9 @@ pub fn run_build_body(rest: &[String]) -> Result<BuildSuccess, CliError> {
             crate::screen::Stream::Stderr,
             crate::screen::Tone::Text,
             &format!(
-                "{} building {entry}",
-                style::outcome_glyph(style::Outcome::Step)
+                "{} building {}",
+                style::outcome_glyph(style::Outcome::Step),
+                build_label(args.entry.as_deref(), &manifest.name)
             ),
         );
     }
@@ -2614,7 +2621,7 @@ pub fn format_artifact_size(bytes: u64) -> String {
 /// canonical spelling of this version; `ipe_backend_rust::project`'s
 /// `wasm_bindgen_version_matches_the_runtime_pin` test fails the build the
 /// instant this constant drifts from it.
-const WASM_BINDGEN_VERSION: &str = "0.2.126";
+pub(crate) const WASM_BINDGEN_VERSION: &str = "0.2.126";
 
 /// Run the three post-emit bundle steps for the `web client` delivery:
 /// 1. `cargo build --target wasm32-unknown-unknown` in `posture`'s profile
@@ -3444,7 +3451,6 @@ pub fn run_run_with_args(args: cli_args::RunArgs) -> Result<(), CliError> {
     // module the embedded wasmtime path runs; `--target wasm` was refused at
     // parse).
     let target_flag = args.target;
-    let entry = args.entry.clone().unwrap_or_else(|| ".".to_owned());
 
     // --- Step 1: ipe compile → emit the Rust project ---
     let root = build_root(args.entry.as_deref(), Verb::DEV_RUN)?;
@@ -3496,8 +3502,9 @@ pub fn run_run_with_args(args: cli_args::RunArgs) -> Result<(), CliError> {
             crate::screen::Stream::Stderr,
             crate::screen::Tone::Text,
             &format!(
-                "{} building {entry}",
-                style::outcome_glyph(style::Outcome::Step)
+                "{} building {}",
+                style::outcome_glyph(style::Outcome::Step),
+                build_label(args.entry.as_deref(), &manifest.name)
             ),
         );
     }

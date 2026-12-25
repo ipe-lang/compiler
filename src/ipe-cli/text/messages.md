@@ -3522,3 +3522,109 @@ a program name may contain only ASCII lowercase letters, digits, and `-`
 ## program-name-trailing-dash
 
 a program name must not end with `-`
+
+# Host C toolchain
+
+## host-toolchain-install-debian
+
+sudo apt install build-essential
+
+## host-curl-install-debian
+
+sudo apt install curl
+
+## host-toolchain-install-fedora
+
+sudo dnf install gcc
+
+## host-curl-install-fedora
+
+sudo dnf install curl
+
+## host-toolchain-install-arch
+
+sudo pacman -S --needed base-devel
+
+## host-curl-install-arch
+
+sudo pacman -S --needed curl
+
+## host-toolchain-install-alpine
+
+sudo apk add build-base
+
+## host-curl-install-alpine
+
+sudo apk add curl
+
+## host-toolchain-install-suse
+
+sudo zypper install gcc
+
+## host-curl-install-suse
+
+sudo zypper install curl
+
+## host-toolchain-install-macos
+
+xcode-select --install
+
+## host-curl-install-macos
+
+brew install curl
+
+## host-toolchain-install-freebsd
+
+cc ships in the FreeBSD base system
+
+## host-curl-install-freebsd
+
+sudo pkg install curl
+
+## host-toolchain-linker-missing
+
+The Rust compiler calls the linker `{linker}`, and it is not installed.
+
+## host-toolchain-apple-missing
+
+The Xcode Command Line Tools are not installed, or their active developer path is invalid.
+
+## host-toolchain-msvc-missing
+
+The Microsoft C++ linker `link.exe` was not found.
+
+## host-toolchain-libc-dev-missing
+
+The linker `{linker}` found no `{missing}`: the C library's development files are not installed.
+
+## host-toolchain-cc-missing
+
+A part of this build compiles C code with `{tool}`, and it is not installed.
+
+## host-toolchain-glibc-c-code
+
+C code in this build was compiled against glibc and linked for musl: `{symbol}` exists only in glibc.
+
+## host-toolchain-install-intro
+
+Install a C toolchain, then try again:
+
+## host-toolchain-install-generic
+
+Install a C compiler and its linker, then try again.
+
+## host-toolchain-install-tool
+
+Install `{tool}`, or change the setting that names it, then try again.
+
+## host-toolchain-msvc-remedy
+
+Install the Visual Studio Build Tools with the "Desktop development with C++" workload, then try again.
+
+## host-toolchain-musl-remedy
+
+Install a musl C compiler for the target and set `CC_<triple>` to it, then try again. `ipe doc IPE-E0013` lists the packages.
+
+## init-before-first-build
+
+Before your first build, this machine needs:

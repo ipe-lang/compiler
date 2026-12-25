@@ -905,12 +905,20 @@ fn run_scaffold(
         scaffold(&root, files, force)?;
         let terminal = Interactive::detect();
         let interactive = should_offer_health_check(terminal.is_some(), force);
+        let web_client = matches!(
+            kind,
+            ScaffoldKind::App {
+                shape: InitShape::Web,
+                runtime: Runtime::Client
+            }
+        );
         match kind {
             ScaffoldKind::Library => print_next_steps_lib(target_arg, project_name),
             ScaffoldKind::App { shape, runtime } => {
                 print_next_steps(target_arg, project_name, interactive, shape, runtime);
             }
         }
+        print_before_first_build(&health::first_build_gaps(web_client));
         if interactive
             && terminal
                 .as_ref()
@@ -1367,6 +1375,34 @@ fn print_next_steps(
     crate::screen::Screen::new(crate::screen::Stream::Stdout)
         .line(crate::screen::Tone::Text, &body)
         .emit();
+}
+
+/// Name what the machine still lacks to build the new project. It never fails
+/// `init`: the files are written either way.
+fn print_before_first_build(gaps: &[health::Check]) {
+    if let Some(body) = before_first_build_body(gaps) {
+        crate::screen::Screen::new(crate::screen::Stream::Stdout)
+            .line(crate::screen::Tone::UserError, &body)
+            .emit();
+    }
+}
+
+/// The notice listing `gaps` and how to close each, or `None` when there are
+/// none.
+fn before_first_build_body(gaps: &[health::Check]) -> Option<String> {
+    if gaps.is_empty() {
+        return None;
+    }
+    let mut body = text::init_before_first_build().to_owned();
+    for gap in gaps {
+        body.push_str("\n  - ");
+        body.push_str(&gap.detail);
+        for line in gap.suggestion.iter().flat_map(|s| s.lines()) {
+            body.push_str("\n      ");
+            body.push_str(line);
+        }
+    }
+    Some(body)
 }
 
 /// Print the next-steps message for a freshly scaffolded library.
@@ -3040,5 +3076,21 @@ mod tests {
         }
         let body = next_steps_lib_body(".", "demo");
         assert!(body.contains(&pointer), "lib: {body}");
+    }
+
+    #[test]
+    fn the_first_build_notice_names_each_gap_and_its_command() {
+        assert_eq!(before_first_build_body(&[]), None);
+        let gap = health::Check {
+            group: health::Group::Linker,
+            id: "c-toolchain",
+            status: health::Status::Missing,
+            detail: "no linker".to_owned(),
+            suggestion: Some("Install:\n    sudo apt install build-essential".to_owned()),
+            fix: None,
+        };
+        let body = before_first_build_body(&[gap]).unwrap_or_default();
+        assert!(body.contains("no linker"), "{body}");
+        assert!(body.contains("sudo apt install build-essential"), "{body}");
     }
 }

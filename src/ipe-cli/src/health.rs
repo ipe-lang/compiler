@@ -388,7 +388,7 @@ impl Check {
     /// Whether a `Missing` here should drive a non-zero exit. Only the hard
     /// pipeline prerequisites are critical; an absent optimization is a `Warn`.
     fn critical(&self) -> bool {
-        matches!(self.id, "rustc" | "cargo" | "runtime")
+        matches!(self.id, "rustc" | "cargo" | "runtime" | "c-toolchain")
     }
 }
 
@@ -576,12 +576,187 @@ fn detect_machine() -> Report {
     checks.push(check_ipe_version());
     checks.extend(check_rust_toolchain());
     checks.push(check_runtime());
-    checks.push(check_linker());
+    let c_toolchain = c_toolchain_check(&crate::host_toolchain::probe_host());
+    let linker = if c_toolchain.status == Status::Missing {
+        linker_skipped_check()
+    } else {
+        check_linker()
+    };
+    checks.push(c_toolchain);
+    checks.push(linker);
+    checks.push(check_curl());
+    checks.extend(check_web_client());
     checks.push(check_cache());
     checks.push(check_shared_target());
     checks.extend(check_sandbox());
     checks.push(check_disk());
     Report { checks }
+}
+
+/// The host C toolchain a native build links with, as a health [`Check`].
+///
+/// The remedy is shown as a suggestion only: `ipe health` never runs a system
+/// package manager.
+fn c_toolchain_check(verdict: &crate::host_toolchain::Verdict) -> Check {
+    use crate::host_toolchain::{HostPlatform, Verdict};
+    let (status, detail, suggestion) = match verdict {
+        Verdict::Satisfied => (Status::Ok, "C compiler and linker found".to_owned(), None),
+        Verdict::Gap(gap) => (
+            Status::Missing,
+            gap.problem(),
+            Some(gap.remedy(HostPlatform::current())),
+        ),
+        Verdict::Undetermined => (
+            Status::Unknown,
+            "a linker is configured or found outside PATH — not checked".to_owned(),
+            None,
+        ),
+    };
+    Check {
+        group: Group::Linker,
+        id: "c-toolchain",
+        status,
+        detail,
+        suggestion,
+        fix: None,
+    }
+}
+
+/// The fast-linker row when there is no C toolchain to link with: a probe
+/// would only report every linker as rejected.
+fn linker_skipped_check() -> Check {
+    Check {
+        group: Group::Linker,
+        id: "linker",
+        status: Status::Unknown,
+        detail: "fast-linker selection skipped: no C toolchain".to_owned(),
+        suggestion: None,
+        fix: None,
+    }
+}
+
+/// `curl`, which `ipe upgrade`, `ipe login` and publishing run.
+fn check_curl() -> Check {
+    let found = which_on_path("curl").is_some();
+    Check {
+        group: Group::Toolchain,
+        id: "curl",
+        status: if found { Status::Ok } else { Status::Warn },
+        detail: if found {
+            "curl found".to_owned()
+        } else {
+            "curl not found — upgrading, signing in and publishing need it".to_owned()
+        },
+        suggestion: if found {
+            None
+        } else {
+            let commands = crate::host_toolchain::HostPlatform::current().curl_commands();
+            (!commands.is_empty()).then(|| commands.join("; "))
+        },
+        fix: None,
+    }
+}
+
+/// The two prerequisites only a web app's browser client needs: the
+/// `wasm32-unknown-unknown` target and the matching `wasm-bindgen` CLI.
+fn check_web_client() -> [Check; 2] {
+    [
+        wasm_target_check(crate::build_plan::rustup_installed_targets().as_deref()),
+        wasm_bindgen_check(
+            installed_wasm_bindgen_version().as_deref(),
+            crate::driver::WASM_BINDGEN_VERSION,
+        ),
+    ]
+}
+
+/// The `wasm32-unknown-unknown` row, from the targets `rustup` lists (`None`
+/// when it cannot be asked).
+fn wasm_target_check(installed: Option<&[String]>) -> Check {
+    const TARGET: &str = "wasm32-unknown-unknown";
+    let (status, detail, suggestion) = match installed {
+        Some(targets) if targets.iter().any(|t| t == TARGET) => {
+            (Status::Ok, format!("{TARGET} installed"), None)
+        }
+        Some(_) => (
+            Status::Warn,
+            format!("{TARGET} not installed — needed only to build a web client"),
+            Some(format!("rustup target add {TARGET}")),
+        ),
+        None => (
+            Status::Unknown,
+            format!("cannot list targets without rustup — a web client needs {TARGET}"),
+            None,
+        ),
+    };
+    Check {
+        group: Group::Target,
+        id: "wasm32-target",
+        status,
+        detail,
+        suggestion,
+        fix: None,
+    }
+}
+
+/// The version `wasm-bindgen --version` reports, or `None` when it is absent or
+/// does not answer.
+fn installed_wasm_bindgen_version() -> Option<String> {
+    let bindgen = toolchain::require_wasm_bindgen(crate::driver::WASM_BINDGEN_VERSION).ok()?;
+    let mut query = Command::new(bindgen.path());
+    query.arg("--version");
+    let captured = crate::remote_ingest::run_local(
+        query,
+        crate::remote_ingest::TOOL_QUERY_LIMITS,
+        crate::remote_ingest::LocalSource::ToolQuery,
+    )
+    .ok()
+    .filter(|captured| captured.status.success())?;
+    let text = String::from_utf8(captured.stdout).ok()?;
+    text.split_whitespace().nth(1).map(str::to_owned)
+}
+
+/// The `wasm-bindgen` row: the CLI must be the exact release the runtime pins.
+fn wasm_bindgen_check(found: Option<&str>, wanted: &str) -> Check {
+    let install = format!("cargo install wasm-bindgen-cli --version {wanted} --locked");
+    let (status, detail, suggestion) = match found {
+        Some(version) if version == wanted => {
+            (Status::Ok, format!("wasm-bindgen {wanted} found"), None)
+        }
+        Some(version) => (
+            Status::Warn,
+            format!(
+                "wasm-bindgen {} found — a web client build needs {wanted}",
+                crate::style::TerminalSafe::sanitize(version)
+            ),
+            Some(install),
+        ),
+        None => (
+            Status::Warn,
+            format!("wasm-bindgen {wanted} not found — needed only to build a web client"),
+            Some(install),
+        ),
+    };
+    Check {
+        group: Group::Target,
+        id: "wasm-bindgen",
+        status,
+        detail,
+        suggestion,
+        fix: None,
+    }
+}
+
+/// The rows a freshly scaffolded project cannot build without: Rust, the C
+/// toolchain, and for a web client its wasm prerequisites.
+#[must_use]
+pub fn first_build_gaps(web_client: bool) -> Vec<Check> {
+    let mut checks = check_rust_toolchain();
+    checks.push(c_toolchain_check(&crate::host_toolchain::probe_host()));
+    if web_client {
+        checks.extend(check_web_client());
+    }
+    checks.retain(|check| matches!(check.status, Status::Missing | Status::Warn));
+    checks
 }
 
 /// Map a [`version_check::VersionCheck`] result to a health [`Check`].
@@ -834,6 +1009,22 @@ fn check_linker() -> Check {
         )),
         fix: None,
     }
+}
+
+/// Whether the user Cargo config names a linker for `triple`.
+pub(crate) fn cargo_config_names_linker(triple: &str) -> bool {
+    cargo_config_path()
+        .ok()
+        .and_then(|path| {
+            crate::io_bounded::read_leaf_capped(&path, crate::io_bounded::SMALL_FILE_READ_CAP).ok()
+        })
+        .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok())
+        .is_some_and(|doc| {
+            doc.get("target")
+                .and_then(|t| t.get(triple))
+                .and_then(|t| t.get("linker"))
+                .is_some()
+        })
 }
 
 /// Whether a fast linker is already wired in `~/.cargo/config.toml` for the
@@ -1386,7 +1577,7 @@ const fn cfg_host_triple_fallback() -> &'static str {
 }
 
 /// Resolve `name` on `PATH` to its absolute executable path, or `None`.
-fn which_on_path(name: &str) -> Option<PathBuf> {
+pub(crate) fn which_on_path(name: &str) -> Option<PathBuf> {
     let path_var = ipe_env::var_os("PATH")?;
     let exe = exe_name(name, ipe_path_core::HOST);
     std::env::split_paths(&path_var)
@@ -3084,5 +3275,43 @@ mod tests {
             };
             assert!(!report.has_critical_failure(), "{status:?}");
         }
+    }
+
+    #[test]
+    fn a_missing_c_toolchain_is_a_critical_missing_row_with_a_remedy() {
+        use crate::host_toolchain::{ToolchainGap, Verdict};
+        let check = c_toolchain_check(&Verdict::Gap(ToolchainGap::MsvcBuildToolsMissing));
+        assert_eq!(check.status, Status::Missing);
+        assert!(check.critical());
+        assert!(check.suggestion.is_some());
+        assert_eq!(
+            c_toolchain_check(&Verdict::Undetermined).status,
+            Status::Unknown
+        );
+    }
+
+    #[test]
+    fn a_web_client_prerequisite_that_is_absent_or_stale_warns_with_its_command() {
+        let absent = wasm_target_check(Some(&[]));
+        assert_eq!(absent.status, Status::Warn);
+        assert_eq!(
+            absent.suggestion.as_deref(),
+            Some("rustup target add wasm32-unknown-unknown")
+        );
+        assert_eq!(wasm_target_check(None).status, Status::Unknown);
+        for found in [None, Some("0.2.1")] {
+            let check = wasm_bindgen_check(found, "0.2.126");
+            assert_eq!(check.status, Status::Warn, "{found:?}");
+            assert!(!check.critical());
+            assert!(
+                check
+                    .suggestion
+                    .is_some_and(|s| s.contains("--version 0.2.126 --locked"))
+            );
+        }
+        assert_eq!(
+            wasm_bindgen_check(Some("0.2.126"), "0.2.126").status,
+            Status::Ok
+        );
     }
 }

@@ -3214,6 +3214,17 @@ fn scan_module_reads_declarations_by_rust_lexical_grammar() {
 /* mod in_block_comment; /* nested */ mod still_comment; */
 pub mod basics;
 mod path_core;
+
+/// With no path given, the progress line names the project, never a bare `.`.
+#[test]
+fn the_progress_line_names_the_project_when_no_path_was_given() {
+    let name = crate::package_name::PackageName::judged("counter");
+    assert!(name.is_ok(), "{name:?}");
+    if let Ok(name) = name {
+        assert_eq!(build_label(None, &name), "counter");
+        assert_eq!(build_label(Some("apps/web"), &name), "apps/web");
+    }
+}
 pub use basics::*;
 const FORGED: &str = "mod forged;";
 const RAW: &str = r#"mod raw; }"#;
