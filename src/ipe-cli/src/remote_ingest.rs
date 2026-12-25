@@ -2934,7 +2934,6 @@ mod relay {
 
     use rustix::process::Signal;
     use signal_hook::consts::{SIGCONT, SIGHUP, SIGINT, SIGQUIT, SIGTSTP};
-    use signal_hook::iterator::Signals;
 
     use crate::terminate::{Effect, Handling, Inherited};
 
@@ -2984,18 +2983,11 @@ mod relay {
     fn install() -> Result<(), std::io::ErrorKind> {
         let steps = plan(crate::terminate::inherited());
         let wanted: Vec<c_int> = steps.iter().map(|step| step.signal).collect();
-        let mut signals = Signals::new(&wanted).map_err(|e| e.kind())?;
-        std::thread::Builder::new()
-            .name("ipe-transfer-signals".to_owned())
-            .spawn(move || {
-                for signal in signals.forever() {
-                    if let Some(step) = steps.iter().find(|step| step.signal == signal) {
-                        dispatch(*step);
-                    }
-                }
-            })
-            .map(drop)
-            .map_err(|e| e.kind())
+        crate::terminate::answer_signals("ipe-transfer-signals", &wanted, move |signal| {
+            if let Some(step) = steps.iter().find(|step| step.signal == signal) {
+                dispatch(*step);
+            }
+        })
     }
 
     /// Act on one relayed signal.
@@ -3005,11 +2997,12 @@ mod relay {
             Effect::Stops => super::group::signal_all(Signal::STOP),
             Effect::Continues => super::group::signal_all(Signal::CONT),
         }
-        match step.handling {
-            Handling::RelayThenDefault => {
+        match (step.handling, step.effect) {
+            (Handling::RelayThenDefault, Effect::Ends) => crate::terminate::end_by(step.signal),
+            (Handling::RelayThenDefault, Effect::Stops | Effect::Continues) => {
                 let _ = signal_hook::low_level::emulate_default_handler(step.signal);
             }
-            Handling::RelayOnly | Handling::Unregistered => {}
+            (Handling::RelayOnly | Handling::Unregistered, _) => {}
         }
     }
 

@@ -25,6 +25,9 @@
 //! renderers take only that type: no ANSI sequence, control, bidi, zero-width
 //! or tag character, and no newline or tab, reaches a progress line. The
 //! character set dropped is the one the runtime's replay dump drops too.
+//!
+//! Every path on which the CLI ends by a signal calls `settle_for_exit` first,
+//! so the next shell prompt never shares a row with a stage line.
 
 use std::io::{IsTerminal, Write};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -178,11 +181,15 @@ trait RowPaint: Send + Sync {
     fn clear(&self);
     /// Paint this stage's running line at its current frame.
     fn repaint(&self);
+    /// Leave the cursor at column 0 for good: clear a pending spinner, end any
+    /// other painted line, and end a `dirty` row left by foreign bytes.
+    fn end_line(&self, settle: Settle, dirty: bool);
 }
 
 /// One live terminal stage on the row.
 struct Entry {
     id: u64,
+    settle: Settle,
     painter: Arc<dyn RowPaint>,
 }
 
@@ -192,6 +199,8 @@ struct RowState {
     cursor: Cursor,
     /// How many inherited children hold the terminal.
     handed: usize,
+    /// The process is ending by a signal; no stage writes again.
+    sealed: bool,
     /// Wraps; unique among the at most [`MAX_LIVE_STAGES`] live ids.
     next_id: u64,
     /// How many ticker threads started on this row.
@@ -204,6 +213,7 @@ impl RowState {
         live: Vec::new(),
         cursor: Cursor::Clean,
         handed: 0,
+        sealed: false,
         next_id: 0,
         #[cfg(test)]
         spawned: 0,
@@ -211,7 +221,22 @@ impl RowState {
 
     /// Whether a stage line may be painted over the current row.
     fn may_paint(&self) -> bool {
-        self.cursor == Cursor::Clean && self.handed == 0
+        self.cursor == Cursor::Clean && self.handed == 0 && !self.sealed
+    }
+
+    /// Settle the row for good before the process ends.
+    ///
+    /// A row held by an inherited child is the child's, so nothing is written
+    /// over it.
+    fn seal(&mut self) {
+        if !self.sealed
+            && self.handed == 0
+            && let Some(top) = self.live.last()
+        {
+            top.painter
+                .end_line(top.settle, self.cursor == Cursor::Dirty);
+        }
+        self.sealed = true;
     }
 
     /// Whether the stage `id` is the top live stage.
@@ -250,7 +275,7 @@ impl RowState {
     }
 
     /// Put `painter` on top, parking the stage beneath it; returns its id.
-    fn register(&mut self, painter: Arc<dyn RowPaint>) -> u64 {
+    fn register(&mut self, painter: Arc<dyn RowPaint>, settle: Settle) -> u64 {
         if self.live.is_empty() {
             self.cursor = if self.handed == 0 {
                 Cursor::Clean
@@ -261,7 +286,11 @@ impl RowState {
         self.clear_top();
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
-        self.live.push(Entry { id, painter });
+        self.live.push(Entry {
+            id,
+            settle,
+            painter,
+        });
         id
     }
 
@@ -532,6 +561,50 @@ impl<W: Write + Send> RowPaint for Painter<W> {
     fn repaint(&self) {
         self.paint().paint();
     }
+
+    fn end_line(&self, settle: Settle, dirty: bool) {
+        let mut paint = self.paint();
+        if settle == Settle::Clear && !dirty {
+            paint.clear();
+        } else if paint.painted || dirty {
+            paint.put(b"\n");
+            paint.painted = false;
+        }
+    }
+}
+
+/// The longest an ending process waits for the row to settle.
+///
+/// A stuck writer (a terminal stopped by flow control) never keeps an
+/// interrupt from ending the CLI.
+const SETTLE_WAIT: Duration = Duration::from_millis(250);
+
+/// The row the first terminal stage of the process took.
+static EXIT_ROW: OnceLock<&'static Row> = OnceLock::new();
+
+/// Settle the live stage line, within [`SETTLE_WAIT`], before the process ends by a signal.
+///
+/// Nothing paints on the row afterwards. A process that never painted a stage
+/// writes nothing.
+#[cfg_attr(not(unix), allow(dead_code))] // only a unix signal ends the CLI through here
+pub(crate) fn settle_for_exit() {
+    if let Some(row) = EXIT_ROW.get().copied() {
+        settle_row(row);
+    }
+}
+
+/// Seal `row`, waiting at most [`SETTLE_WAIT`].
+fn settle_row(row: &'static Row) {
+    let (done, settled) = mpsc::channel::<()>();
+    // Its own thread, so the wait is bounded whoever holds the row. A refused
+    // thread only costs the newline.
+    let spawned = threads::spawn_os(ThreadRole::ProgressTicker, move || {
+        row.lock().seal();
+        let _ = done.send(());
+    });
+    if spawned.is_ok() {
+        let _ = settled.recv_timeout(SETTLE_WAIT);
+    }
 }
 
 /// How a stage ends: an outcome line, a bare settle on drop, or a cleared row.
@@ -705,7 +778,15 @@ impl<W: Write + Send + 'static> Stage<W> {
         timing: Timing,
         settle: Settle,
     ) -> Body<W> {
+        // Installed before the row is locked: a signal answered from here on
+        // settles this row before the CLI ends.
+        EXIT_ROW.get_or_init(|| row);
+        #[cfg(unix)]
+        crate::terminate::ensure_interrupt();
         let mut state = row.lock();
+        if state.sealed {
+            return Body::Silent(writer);
+        }
         if state.full() {
             return match settle {
                 Settle::Clear => Body::Silent(writer),
@@ -720,7 +801,7 @@ impl<W: Write + Send + 'static> Stage<W> {
             };
         }
         let painter = Arc::new(Painter::new(writer, label));
-        let id = state.register(Arc::clone(&painter) as Arc<dyn RowPaint>);
+        let id = state.register(Arc::clone(&painter) as Arc<dyn RowPaint>, settle);
         if settle == Settle::Outcome {
             if state.cursor == Cursor::Dirty && state.handed == 0 {
                 painter.paint().put(b"\n");
@@ -846,8 +927,13 @@ impl<W: Write + Send + 'static> Stage<W> {
                     ticker.stop();
                 }
                 let clear = End::Clear;
-                let end = if settle == Settle::Clear { &clear } else { end };
                 let mut state = row.lock();
+                // A sealed row takes no outcome line: the process is ending.
+                let end = if settle == Settle::Clear || state.sealed {
+                    &clear
+                } else {
+                    end
+                };
                 state.remove(id);
                 {
                     let mut paint = painter.paint();
@@ -1771,6 +1857,114 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn an_exit_signal_ends_the_painted_stage_line_and_nothing_follows() {
+        let capture = Capture::default();
+        let stage = terminal(&capture, "building");
+        settle_row(row());
+        let settled = capture.text();
+        assert!(settled.contains("building"), "{settled:?}");
+        assert!(settled.ends_with('\n'), "{settled:?}");
+        door_write(Door::Test(Capture::default(), true), "elsewhere\n");
+        let nested = terminal(&capture, "after");
+        nested.success("after done");
+        stage.success("done");
+        assert_eq!(capture.text(), settled, "a sealed row was painted");
+    }
+
+    #[test]
+    fn an_exit_signal_clears_a_pending_spinner() {
+        let painted = Capture::default();
+        let (during, _writer) = while_pending_on(
+            Indicator::Spinner,
+            painted.clone(),
+            QUICK,
+            "looking up",
+            || {
+                assert!(eventually(|| painted.text().contains("looking up")));
+                settle_row(row());
+                painted.text()
+            },
+        );
+        assert!(during.ends_with(&cleared()), "{during:?}");
+        assert_eq!(painted.text(), during, "a sealed row was painted");
+    }
+
+    #[test]
+    fn an_exit_signal_writes_nothing_over_a_handed_over_terminal() {
+        let capture = Capture::default();
+        let stage = terminal(&capture, "fetching");
+        let child = hand_over();
+        let before = capture.text();
+        settle_row(row());
+        assert_eq!(capture.text(), before);
+        drop(child);
+        drop(stage);
+        assert_eq!(capture.text(), before);
+    }
+
+    /// Runs `interrupted_stage_child` under `prelude`; `None` when this
+    /// process did not hold the default interrupt, so no child could either.
+    #[cfg(target_os = "linux")]
+    fn interrupted(prelude: &str) -> Option<std::process::Output> {
+        use signal_hook::consts::SIGINT;
+        let held = match crate::terminate::inherited() {
+            crate::terminate::Inherited::Unknown => true,
+            crate::terminate::Inherited::Known { ignored, .. } => ignored.contains(SIGINT),
+        };
+        (!held).then(|| {
+            crate::terminate::tests::test_child::run(
+                prelude,
+                "progress::tests::interrupted_stage_child",
+            )
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_interrupt_settles_the_stage_line_then_ends_the_cli() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let Some(output) = interrupted("trap - INT;") else {
+            return;
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            output.status.signal(),
+            Some(signal_hook::consts::SIGINT),
+            "{output:?}"
+        );
+        assert!(stdout.contains("interrupted-stage"), "{output:?}");
+        assert!(stdout.ends_with('\n'), "{output:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_inherited_ignored_interrupt_leaves_the_stage_running() {
+        let Some(output) = interrupted("trap '' INT;") else {
+            return;
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "child failed: {output:?}");
+        assert!(stdout.contains("survived-the-interrupt"), "{output:?}");
+    }
+
+    /// The child half of the interrupt tests: a stage painted on the process's
+    /// own stdout, then an interrupt.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "child half of the interrupt tests"]
+    fn interrupted_stage_child() {
+        let stage = Stage::open(
+            std::io::stdout(),
+            Mode::Terminal,
+            "interrupted-stage",
+            FROZEN,
+        );
+        signal_hook::low_level::raise(signal_hook::consts::SIGINT).expect("raise the interrupt");
+        std::thread::sleep(Duration::from_secs(1));
+        stage.success("survived-the-interrupt");
     }
 
     #[test]
