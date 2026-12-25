@@ -694,6 +694,19 @@ fn documented_member_shows_signature_first() -> io::Result<()> {
     let field = |name: &str| value.get(name).and_then(serde_json::Value::as_str);
     assert_eq!(field("signature"), Some("String -> Maybe Int"), "{stdout}");
     assert_eq!(field("key"), Some("Ipe.String.toInt"), "{stdout}");
+    // The `-->` claims are data, not Markdown inside the contract.
+    let contract = field("contract").unwrap_or_default();
+    assert!(!contract.is_empty(), "{stdout}");
+    assert!(!contract.contains("-->"), "{stdout}");
+    assert!(!contract.contains("```"), "{stdout}");
+    let first = value.get("examples").and_then(|e| e.get(0));
+    let example = |name: &str| {
+        first
+            .and_then(|e| e.get(name))
+            .and_then(serde_json::Value::as_str)
+    };
+    assert_eq!(example("input"), Some("toInt \"42\""), "{stdout}");
+    assert_eq!(example("expected"), Some("Just 42"), "{stdout}");
     Ok(())
 }
 

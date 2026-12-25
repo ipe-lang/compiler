@@ -1613,14 +1613,45 @@ fn doc_page(
 
 /// The one `--json` shape of a member entry, whichever route found it:
 /// `{kind, key, module, name, signature, contract, examples, see_also}`.
-fn member_json(key: &str, module: &str, name: &str, signature: &str, contract: &str) -> String {
+///
+/// `comment` splits into `contract`, its prose, and `examples`, one
+/// `{input, expected, error}` per claim of its code blocks: `expected` is null
+/// for code that claims no result, `error` is the code a refused example names.
+fn member_json(key: &str, module: &str, name: &str, signature: &str, comment: &str) -> String {
+    use crate::doc_fence::Kind;
+    let (contract, blocks) = crate::doc_fence::split_code(comment);
+    let nullable = |text: Option<&str>| text.map_or_else(|| "null".to_owned(), json_string);
+    let examples: Vec<String> = blocks
+        .iter()
+        .flat_map(|block| {
+            let error = match block.kind {
+                Kind::Error(code) => Some(code.as_str()),
+                Kind::Check
+                | Kind::Skip(_)
+                | Kind::Unlabelled
+                | Kind::Indented
+                | Kind::Excerpt(_) => None,
+            };
+            crate::doc_fence::claims(&block.body)
+                .into_iter()
+                .map(move |claim| {
+                    format!(
+                        "{{\"input\":{},\"expected\":{},\"error\":{}}}",
+                        json_string(&claim.input),
+                        nullable(claim.expected.as_deref()),
+                        nullable(error),
+                    )
+                })
+        })
+        .collect();
     format!(
-        "{{\"kind\":\"symbol\",\"key\":{},\"module\":{},\"name\":{},\"signature\":{},\"contract\":{},\"examples\":[],\"see_also\":[]}}",
+        "{{\"kind\":\"symbol\",\"key\":{},\"module\":{},\"name\":{},\"signature\":{},\"contract\":{},\"examples\":[{}],\"see_also\":[]}}",
         json_string(key),
         json_string(module),
         json_string(name),
         json_string(signature),
-        json_string(contract),
+        json_string(&contract),
+        examples.join(","),
     )
 }
 
@@ -4626,12 +4657,9 @@ fn doc_examples(module_name: &str, src: &str) -> Vec<DocExample> {
     use crate::doc_fence::{Block, Kind, Page, scan};
 
     let compile = |expect: ExampleExpect, body: String| {
-        let expected_results = body
-            .lines()
-            .filter_map(|line| line.split_once("-->"))
-            .map(|(_, result)| result.trim())
-            .filter(|result| !result.is_empty())
-            .map(str::to_owned)
+        let expected_results = crate::doc_fence::claims(&body)
+            .into_iter()
+            .filter_map(|claim| claim.expected)
             .collect();
         Some(ExampleVerdict::Compile {
             expect,
