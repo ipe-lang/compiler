@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 
 use ipe_intern::{Interner, Symbol};
 
-use crate::{CliError, Diagnostic, PathRole, io_bounded, project};
+use crate::{CliError, Diagnostic, io_bounded, project};
 
 /// Upper bound on the user modules a loose-file load follows through imports.
 pub const MAX_LOOSE_FILE_MODULES: usize = 256;
