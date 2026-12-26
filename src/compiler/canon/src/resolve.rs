@@ -26,6 +26,7 @@ use crate::env::{
     AbsentQualifier, ClaimForm, CmdOrSub, CtorHome, CtorIdentity, Env, ImportAliases, KernelModule,
     KernelTypeExport, ModuleIdentity, QualifierClaim, TeaShape, VarHome,
 };
+use crate::form_fields;
 use crate::name_index::{BinderSite, DeclHome, NameIndex, NameSink, Target};
 use crate::scope::{
     AliasBody, BoundBuiltin, Clash, ExprTarget, Identity, ModuleScope, Origin, QualifiedType,
@@ -6022,7 +6023,11 @@ fn canonicalise_pattern(
 
 /// Canonicalise an expression, resolving every name.
 #[allow(clippy::too_many_lines)] // one arm per source expression form
-fn canonicalise_expr(e: &src::Expr, env: &Env, cx: &mut ResolveCx<'_>) -> DResult<canon::Expr> {
+pub(crate) fn canonicalise_expr(
+    e: &src::Expr,
+    env: &Env,
+    cx: &mut ResolveCx<'_>,
+) -> DResult<canon::Expr> {
     let span = e.span;
     let node = match &e.value {
         src::Expr_::Int(n) => canon::Expr_::Int(n.value()),
@@ -6035,7 +6040,9 @@ fn canonicalise_expr(e: &src::Expr, env: &Env, cx: &mut ResolveCx<'_>) -> DResul
         src::Expr_::VarQual(qual, name) => resolve_qual_var(*qual, *name, span, env, cx)?,
         src::Expr_::TaskAndThen => resolve_task_and_then(span, env, cx.interner)?,
         src::Expr_::Call(f, args) => {
-            if let Some(node) = canonicalise_foreign_call(f, args, span, env, cx)? {
+            if let Some(node) = form_fields::canonicalise_call(f, args, span, env, cx)? {
+                node
+            } else if let Some(node) = canonicalise_foreign_call(f, args, span, env, cx)? {
                 node
             } else if let Some(node) = canonicalise_asserted_call(f, args, span, env, cx)? {
                 node
@@ -6187,20 +6194,34 @@ fn canonicalise_fields(
     let mut seen: BTreeMap<Symbol, Span> = BTreeMap::new();
     let mut can_fields = Vec::with_capacity(fields.len());
     for (name, value) in fields {
-        if let Some(first) = seen.get(&name.value) {
-            return Err(Diagnostic::Name {
-                span: name.span,
-                msg: NameError::DuplicateValue {
-                    name: name_str(cx.interner, name.value)?,
-                    first: *first,
-                },
-            });
-        }
-        seen.insert(name.value, name.span);
+        reject_duplicate_label(&mut seen, name, cx.interner)?;
         let can_value = canonicalise_expr(value, env, cx)?;
         can_fields.push((name.value, can_value));
     }
     Ok(can_fields)
+}
+
+/// Note the record label `name` in `seen`.
+///
+/// # Errors
+///
+/// [`NameError::DuplicateValue`] at the second writing of a label.
+pub(crate) fn reject_duplicate_label(
+    seen: &mut BTreeMap<Symbol, Span>,
+    name: &Located<Symbol>,
+    interner: &Interner,
+) -> DResult<()> {
+    if let Some(first) = seen.get(&name.value) {
+        return Err(Diagnostic::Name {
+            span: name.span,
+            msg: NameError::DuplicateValue {
+                name: name_str(interner, name.value)?,
+                first: *first,
+            },
+        });
+    }
+    seen.insert(name.value, name.span);
+    Ok(())
 }
 
 /// Resolve a bare name: a lexical binder first, then the expression
@@ -6230,7 +6251,7 @@ fn resolve_var(
             ExprTarget::Value(home) => {
                 let declared_in = bare_declaring_module(origin, tier, env);
                 record_value(cx.names, span, name, home, declared_in);
-                var_home_to_expr(name, home)
+                var_home_to_expr(name, home, span, cx.interner)?
             }
         }),
         Resolved::Ambiguous { importers } => {
@@ -6246,7 +6267,7 @@ fn resolve_var(
 /// A value of this module is declared here. An imported one is declared in the
 /// one source module it was imported from; a value two modules bring in, or one
 /// from a kernel module or the ambient prelude, has no single Ipê declaration.
-fn bare_declaring_module<'o>(
+pub(crate) fn bare_declaring_module<'o>(
     origin: &'o Origin<ExprTarget>,
     tier: Tier,
     env: &'o Env,
@@ -6272,7 +6293,7 @@ fn bare_declaring_module<'o>(
 }
 
 /// The source module a qualifier spelling resolves into, when it is an Ipê module.
-fn qualifier_declaring_module(qualifier: Symbol, env: &Env) -> Option<&[Symbol]> {
+pub(crate) fn qualifier_declaring_module(qualifier: Symbol, env: &Env) -> Option<&[Symbol]> {
     env.import_scope
         .qualifier_owner
         .get(&qualifier)
@@ -6288,7 +6309,7 @@ fn qualifier_declaring_module(qualifier: Symbol, env: &Env) -> Option<&[Symbol]>
 /// kernel takes it as the declaration of its alias. A module-level table never
 /// holds a lexical binder, so a [`VarHome::Local`] there carries no site and is
 /// not recorded.
-fn record_value(
+pub(crate) fn record_value(
     names: &mut NameSink,
     span: Span,
     name: Symbol,
@@ -6338,8 +6359,18 @@ fn ctor_expr(ctor: &CtorHome) -> canon::Expr_ {
 /// Map a resolved [`VarHome`] to its canonical [`canon::Expr_`] form, total over
 /// every variant so a lexical binder and every ladder tier share one lowering
 /// rule.
-fn var_home_to_expr(name: Symbol, home: &VarHome) -> canon::Expr_ {
-    match home {
+///
+/// # Errors
+///
+/// IPE-N0056 for `Ipe.Ui.Form.fields`, which has no value to denote.
+fn var_home_to_expr(
+    name: Symbol,
+    home: &VarHome,
+    span: Span,
+    interner: &Interner,
+) -> DResult<canon::Expr_> {
+    form_fields::reject_value_use(name, home, span, interner)?;
+    Ok(match home {
         VarHome::Local => canon::Expr_::VarLocal(name),
         VarHome::TopLevel(module) => canon::Expr_::VarTopLevel {
             module: module.clone(),
@@ -6357,7 +6388,7 @@ fn var_home_to_expr(name: Symbol, home: &VarHome) -> canon::Expr_ {
             module: *module,
             name: *name,
         },
-    }
+    })
 }
 
 /// Build the ordinary `IPE-N0001` [`NameError::ValueNotFound`] for a bare name.
@@ -6759,7 +6790,7 @@ fn resolve_qual_var(
     if let Some(home) = members.get(&name) {
         let declared_in = qualifier_declaring_module(qualifier, env);
         record_value(cx.names, span, name, home, declared_in);
-        return Ok(var_home_to_expr(name, home));
+        return var_home_to_expr(name, home, span, cx.interner);
     }
     // The qualifier resolves via qual_vars but the member is not a value.
     // Check qual_ctors — needed for compiled-source ADT constructors accessed
@@ -6903,13 +6934,15 @@ fn resolve_or_bug<'a>(
 
 /// A binder the compiler wraps around user sub-expressions, with its site.
 #[derive(Clone, Copy, Debug)]
-enum SiteBinder {
+pub(crate) enum SiteBinder {
     /// The parameter of a `>>` or `<<` desugaring over the operator's span.
     Compose(Span),
     /// The record parameter of a derived record codec.
     CodecRecord(Span),
     /// The binder of a codec encoder or decoder projection.
     CodecProjection(Span),
+    /// The binder of one field, by position, of a `Form.fields` call.
+    FormField(Span, usize),
 }
 
 impl SiteBinder {
@@ -6922,6 +6955,9 @@ impl SiteBinder {
             Self::CodecRecord(site) => format!("{}{}", SynthStem::CodecRecord.text(), site.lo),
             Self::CodecProjection(site) => {
                 format!("{}{}", SynthStem::CodecProjection.text(), site.lo)
+            }
+            Self::FormField(site, index) => {
+                format!("{}{}_{index}", SynthStem::FormField.text(), site.lo)
             }
         }
     }
@@ -6939,7 +6975,11 @@ impl SiteBinder {
 /// [`Diagnostic::CompilerBug`] when no free name exists within the bound
 /// the visible bindings imply (unreachable: each taken candidate is a
 /// distinct bound name), or when the interner is full.
-fn mint_site_binder(site: SiteBinder, env: &Env, interner: &mut Interner) -> DResult<Symbol> {
+pub(crate) fn mint_site_binder(
+    site: SiteBinder,
+    env: &Env,
+    interner: &mut Interner,
+) -> DResult<Symbol> {
     let taken = |interner: &Interner, name: &str| {
         interner.lookup(name).is_some_and(|sym| {
             env.locals.contains_key(&sym)

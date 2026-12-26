@@ -14,6 +14,7 @@ pub mod builtins;
 pub mod custom_element_gate;
 pub mod decoder_pipeline_gate;
 mod env;
+mod form_fields;
 pub mod link;
 pub mod module_classify;
 pub mod name_index;
