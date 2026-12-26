@@ -804,6 +804,30 @@ where
     }
 }
 
+/// Runs CPU-bound `f` on the calling thread and returns its value.
+///
+/// Inside a task of a multi-thread runtime, the worker's other tasks move to
+/// another thread first. Anywhere else `f` runs inline: `block_in_place` panics
+/// on a `current_thread` runtime and in a `LocalSet`, and a thread driving
+/// `block_on` outside any task has no queued tasks to hand over.
+#[cfg(all(feature = "tokio", not(target_arch = "wasm32")))]
+pub fn run_cpu_bound<T>(f: impl FnOnce() -> T) -> T {
+    let multi_thread_task = tokio::runtime::Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        && tokio::task::try_id().is_some();
+    if multi_thread_task {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
+    }
+}
+
+/// Runs `f` inline: without an async runtime there is no worker to relieve.
+#[cfg(any(not(feature = "tokio"), target_arch = "wasm32"))]
+pub fn run_cpu_bound<T>(f: impl FnOnce() -> T) -> T {
+    f()
+}
+
 /// Refuses thread starts by name, for tests that drive the refusal paths.
 ///
 /// The refusal is per calling thread, so tests running in parallel in one
@@ -848,6 +872,39 @@ pub mod refusal_hook {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_bound_work_runs_outside_a_runtime() {
+        assert_eq!(run_cpu_bound(|| 7), 7);
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)] // the bare spawn is the task context under test
+    async fn cpu_bound_work_runs_on_a_current_thread_runtime() {
+        assert_eq!(run_cpu_bound(|| 7), 7);
+        let spawned = tokio::spawn(async { run_cpu_bound(|| 7) }).await;
+        assert!(matches!(spawned, Ok(7)));
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[allow(clippy::disallowed_methods)] // the bare spawn is the task context under test
+    async fn cpu_bound_work_runs_in_a_multi_thread_task() {
+        assert_eq!(run_cpu_bound(|| 7), 7);
+        let spawned = tokio::spawn(async { run_cpu_bound(|| 7) }).await;
+        assert!(matches!(spawned, Ok(7)));
+    }
+
+    // `block_in_place` panics in a `LocalSet`, even on a multi-thread runtime.
+    #[cfg(feature = "tokio")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn cpu_bound_work_runs_in_a_local_set_without_panicking() {
+        let ran = tokio::task::LocalSet::new()
+            .run_until(async { run_cpu_bound(|| 7) })
+            .await;
+        assert_eq!(ran, 7);
+    }
 
     #[test]
     fn a_refused_name_is_an_os_error_without_a_thread() {
