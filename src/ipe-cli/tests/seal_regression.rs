@@ -864,3 +864,120 @@ fn hex_literal_builds() {
         main = Io.println (String.fromInt (0x0663 + classify 10 + classify (-16) + classify minInt))\n";
     assert_accepted("hex_literal", src, "1638\n");
 }
+
+/// A web login form whose `Msg` carries a `Secret`, with a timer subscription.
+const SECRET_LOGIN_MAIN: &str = r#"module Main exposing (main)
+
+import Ipe.Tea.Web as Web
+import Ipe.Ui as Ui
+import Ipe.Tea.Web.Cmd
+import Ipe.Tea.Web.Sub as Sub
+import Ipe.Dict as Dict exposing (Dict)
+import Ipe.Maybe as Maybe
+import Ipe.Secret as Secret
+
+type alias State = { email : String }
+
+type alias Login = { email : String, password : Secret }
+
+type Msg
+    = Submitted (Result State Login)
+    | Idle
+
+type alias Model = { email : String, attempts : Int }
+
+init : WebReq -> ( Model, Cmd Msg )
+init _req =
+    ( { email = "", attempts = 0 }, Cmd.none )
+
+update : Msg -> Model -> ( Model, Cmd Msg )
+update msg model =
+    case msg of
+        Submitted (Ok login) ->
+            ( { model | email = login.email }, Cmd.none )
+        Submitted (Err state) ->
+            ( { model | email = state.email, attempts = model.attempts + 1 }, Cmd.none )
+        Idle ->
+            ( model, Cmd.none )
+
+submitted : Dict String String -> Msg
+submitted fields =
+    let
+        email = Maybe.withDefault "" (Dict.get "email" fields)
+        password = Maybe.withDefault "" (Dict.get "password" fields)
+    in
+    if password == "" then
+        Submitted (Err { email = email })
+
+    else
+        Submitted (Ok { email = email, password = Secret.fromString password })
+
+view : Model -> Element Msg
+view model =
+    Ui.form
+        [ Ui.onSubmit submitted ]
+        [ Ui.input [ Ui.name "email" ]
+        , Ui.input [ Ui.name "password" ]
+        , Ui.text model.email
+        ]
+
+subscriptions : Model -> Sub Msg
+subscriptions _model =
+    Sub.every 1000 Idle
+
+main =
+    Web.tea
+        { init = init, update = update, view = view, subscriptions = subscriptions
+        , routes = [], notFound = Idle
+        }
+"#;
+
+/// Accept [`SECRET_LOGIN_MAIN`] built with `options` and, under `IPE_E2E`,
+/// `cargo build` the emitted server.
+fn assert_secret_login_builds(
+    name: &str,
+    options: &ipe::BuildOptions,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = write_single(SECRET_LOGIN_MAIN);
+    let out = out_dir(name);
+    let runtime = e2e_support::require_runtime().into_path_buf();
+    let built = ipe::build_fixture_with_options(&fixture, &out, &runtime, options).map(drop);
+    assert!(built.is_ok(), "{name}: ipe refused the program: {built:?}");
+    if e2e_support::e2e_tier() != e2e_support::Tier::Unit {
+        let cargo = e2e_support::build_rust_binary(name, &out).map(drop);
+        assert!(
+            cargo.is_ok(),
+            "{name}: ipe accepted (exit 0) but the emitted crate FAILED to build, a SEAL break: {cargo:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A `Secret`-bearing web `Msg` builds.
+#[test]
+fn a_secret_bearing_web_msg_builds() -> Result<(), Box<dyn std::error::Error>> {
+    assert_secret_login_builds("secret_login", &ipe::BuildOptions::from_env()?)
+}
+
+/// The `--debugger` build of a `Secret`-bearing web `Msg` builds.
+#[test]
+fn a_secret_bearing_web_msg_builds_with_the_debugger() -> Result<(), Box<dyn std::error::Error>> {
+    let options = ipe::BuildOptions {
+        intent: ipe_backend_rust::BuildIntent::Development,
+        debugger: true,
+        ..ipe::BuildOptions::from_env()?
+    };
+    assert_secret_login_builds("secret_login_debugger", &options)
+}
+
+/// The hot-swap (`ipe dev watch`) emit of a `Secret`-bearing web `Msg` with a
+/// timer subscription builds.
+#[test]
+fn a_secret_bearing_web_msg_builds_with_hot_logic() -> Result<(), Box<dyn std::error::Error>> {
+    let options = ipe::BuildOptions {
+        intent: ipe_backend_rust::BuildIntent::Development,
+        hot_appearance: true,
+        ..ipe::BuildOptions::from_env()?
+    };
+    assert_secret_login_builds("secret_login_hot", &options)
+}
