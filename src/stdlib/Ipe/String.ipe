@@ -359,7 +359,13 @@ toLowerIn : Locale -> String -> String
 toLowerIn = Kernel.kernel "String_toLowerIn"
 
 
-{-| `trim s` — remove leading and trailing whitespace.
+{-| `trim s` — remove leading and trailing white space.
+
+White space means the characters with the Unicode `White_Space` property: space,
+tab, line breaks, no-break space (U+00A0), ideographic space (U+3000) and the
+other Unicode spaces. The byte order mark (U+FEFF) and the zero width space
+(U+200B) are not white space. `trimStart`, `trimEnd` and `words` use this same
+set.
 
 ```ipe
 trim "  hello  " --> "hello"
@@ -371,7 +377,7 @@ trim : String -> String
 trim = Kernel.kernel "String_trim"
 
 
-{-| `trimStart s` — remove leading whitespace only.
+{-| `trimStart s` — remove leading white space only (the set `trim` removes).
 
 ```ipe
 trimStart "  hello  " --> "hello  "
@@ -382,7 +388,7 @@ trimStart : String -> String
 trimStart = Kernel.kernel "String_trimStart"
 
 
-{-| `trimEnd s` — remove trailing whitespace only.
+{-| `trimEnd s` — remove trailing white space only (the set `trim` removes).
 
 ```ipe
 trimEnd "  hello  " --> "  hello"
@@ -559,7 +565,8 @@ padRight = Kernel.kernel "String_padRight"
 -- ─── Word / line / character views ─────────────────────────────────
 
 
-{-| `words s` — split `s` into words on whitespace boundaries.
+{-| `words s` — split `s` into words on runs of white space (the set `trim`
+removes).
 
 ```ipe
 words "hello world" --> [ "hello", "world" ]

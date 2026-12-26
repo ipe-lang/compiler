@@ -5304,59 +5304,67 @@ pub fn db_query_params<E: Send + From<String> + crate::FromIpeError + 'static>(
     })
 }
 
-/// A value a Ipê `Db.get*` accessor can read string-keyed fields from.
+/// A row the `Db.unsafeGet*` accessors read string-keyed fields from: a
+/// `Dict String String` payload.
 ///
-/// Ipê's `getString : String -> row -> String` is polymorphic in `row`; the
-/// row can be a `Dict String String` payload (a pub/sub `Dict` payload) or the
-/// typed `WebReq` an `init` handler receives. A raw Db row is not one: its
-/// cells are `Maybe String` ([`RowCells`]), so SQL `NULL` never reads as `""`. `IpeRow` is the seam that
-/// lets the Rust accessors stay generic and monomorphise per row type — no
-/// `dyn Any`, no panic (an absent field reads as `""`).
+/// A raw Db row is not one: its cells are `Maybe String` ([`RowCells`]), so SQL
+/// `NULL` never reads as `""`. A `WebReq` is not one either: its fields are
+/// typed record fields (`req.path`, `req.params`), so a misspelt one is a
+/// compile error. `IpeRow` lets the accessors stay generic over a wildcard
+/// `any` row — no `dyn Any`, no panic.
 pub trait IpeRow {
-    fn ipe_get(&self, field: &str) -> String;
+    /// The field's value, or `None` when the row has no such field.
+    fn ipe_get(&self, field: &str) -> Option<&str>;
 }
 
 // `IpeDict<String>` is a transparent alias for `HashMap<String, String>`, so this
 // is the impl for every `Dict String String` payload (pub/sub Dict payloads).
 impl IpeRow for IpeDict<String> {
-    fn ipe_get(&self, field: &str) -> String {
-        self.get(field).cloned().unwrap_or_default()
+    fn ipe_get(&self, field: &str) -> Option<&str> {
+        self.get(field).map(String::as_str)
     }
 }
 
-// The typed request an `init` handler receives. `Db.getString "path" req` reads
-// the named field; `params`/`headers`/`cookies` are searched for any other key.
-//
-// INVARIANT: `db` must build WITHOUT `live` — a DB-only server / CLI app does not
-// pull in Ipe.Web. `super::WebReq` is a `web`-only type, so this impl (the ONLY
-// `live` dependency in this module) stays behind `#[cfg(feature = "web")]`. Do not
-// reference `live`-only items from `db`-gated code without the same gate. Enforced
-// by CI job `runtime-feature-combos` (.github/workflows/ci.yml), which builds
-// `--no-default-features --features db` (no web) under `-D warnings`.
-#[cfg(feature = "web")]
-impl IpeRow for super::WebReq {
-    fn ipe_get(&self, field: &str) -> String {
-        match field {
-            "path" => self.path.clone(),
-            "query" => self.query.clone(),
-            "method" => self.method.clone(),
-            _ => self
-                .params
-                .get(field)
-                .or_else(|| self.headers.get(field))
-                .or_else(|| self.cookies.get(field))
-                .cloned()
-                .unwrap_or_default(),
-        }
-    }
+/// The longest field name, escaped, an absent-field report echoes.
+const ABSENT_FIELD_NAME_MAX_BYTES: usize = 128;
+
+/// Read `field` for the total accessor `accessor`.
+///
+/// An absent field reads as `""` and is handed to `report`, so it never passes
+/// silently for a present empty value. Every `db_get_*` reads through here.
+fn row_field<'a, R: IpeRow>(
+    accessor: &str,
+    field: &str,
+    row: &'a R,
+    report: impl FnOnce(&str),
+) -> &'a str {
+    row.ipe_get(field).unwrap_or_else(|| {
+        let name = crate::system::scrub_log_controls_capped(field, ABSENT_FIELD_NAME_MAX_BYTES);
+        report(&format!(
+            "db: {accessor}(\"{name}\"): the row has no such field; reading the default"
+        ));
+        ""
+    })
 }
 
 pub fn db_get_field<R: IpeRow>(field: String, row: &R) -> String {
-    row.ipe_get(&field)
+    row_field(
+        "unsafeGetField",
+        &field,
+        row,
+        crate::system::write_stderr_line,
+    )
+    .to_owned()
 }
 
 pub fn db_get_string<R: IpeRow>(field: String, row: &R) -> String {
-    row.ipe_get(&field)
+    row_field(
+        "unsafeGetString",
+        &field,
+        row,
+        crate::system::write_stderr_line,
+    )
+    .to_owned()
 }
 
 /// Truncate a float toward zero to an `Int`, rejecting a magnitude that would
@@ -5387,7 +5395,12 @@ fn float_to_i64_or_default(field: &str, f: f64) -> i64 {
 pub fn db_get_int<R: IpeRow>(field: String, row: &R) -> i64 {
     // Align with db_decode_int: accept "42" or a decimal string like
     // "3.0" (truncate to 3) before defaulting to 0.
-    let s = row.ipe_get(&field);
+    let s = row_field(
+        "unsafeGetInt",
+        &field,
+        row,
+        crate::system::write_stderr_line,
+    );
     if let Ok(i) = s.parse::<i64>() {
         return i;
     }
@@ -5734,7 +5747,12 @@ pub fn db_close<E: Send + From<String> + crate::FromIpeError + 'static>(db: Db) 
 /// truthy values (`"1"`, `"true"`, `"TRUE"`, `"t"`, `"T"`).
 pub fn db_get_bool<R: IpeRow>(field: String, row: &R) -> bool {
     matches!(
-        row.ipe_get(&field).as_str(),
+        row_field(
+            "unsafeGetBool",
+            &field,
+            row,
+            crate::system::write_stderr_line
+        ),
         "1" | "true" | "TRUE" | "t" | "T"
     )
 }
@@ -9240,30 +9258,29 @@ mod tests {
         assert_ne!(db_get_int("under".into(), &m), i64::MIN);
     }
 
-    // `Db.getString "path" req` on an `init` handler's typed
-    // request reads the named struct field; params/headers/cookies back any
-    // other key; absent -> "" (total).
-    #[cfg(feature = "web")]
+    // An absent field is `None` at the row, distinct from a present empty
+    // value, and reading it is reported, never silent. A present field is not
+    // reported.
     #[test]
-    fn ipe_row_webreq_named_fields_and_dicts() {
-        let mut params: HashMap<String, String> = HashMap::new();
-        params.insert("slug".into(), "general".into());
-        let mut cookies: HashMap<String, String> = HashMap::new();
-        cookies.insert("ipe_sid".into(), "abc".into());
-        let req = crate::WebReq {
-            path: "/chat/general".into(),
-            query: "x=1".into(),
-            method: "GET".into(),
-            params,
-            headers: HashMap::new(),
-            cookies,
-        };
-        assert_eq!(db_get_string("path".into(), &req), "/chat/general");
-        assert_eq!(db_get_string("method".into(), &req), "GET");
-        assert_eq!(db_get_string("query".into(), &req), "x=1");
-        assert_eq!(db_get_string("slug".into(), &req), "general"); // params
-        assert_eq!(db_get_string("ipe_sid".into(), &req), "abc"); // cookies
-        assert_eq!(db_get_string("nope".into(), &req), ""); // absent -> total ""
+    fn absent_row_field_is_reported_not_silent() {
+        let mut m: HashMap<String, String> = HashMap::new();
+        m.insert("empty".into(), String::new());
+        assert_eq!(m.ipe_get("empty"), Some(""));
+        assert_eq!(m.ipe_get("emtpy"), None);
+
+        let mut lines: Vec<String> = Vec::new();
+        let present = row_field("unsafeGetString", "empty", &m, |l| lines.push(l.to_owned()));
+        assert_eq!(present, "");
+        assert!(lines.is_empty(), "{lines:?}");
+
+        let absent = row_field("unsafeGetString", "emtpy\n", &m, |l| {
+            lines.push(l.to_owned());
+        });
+        assert_eq!(absent, "");
+        assert_eq!(
+            lines,
+            [r#"db: unsafeGetString("emtpy\n"): the row has no such field; reading the default"#]
+        );
     }
 
     const SECRET_URL: &str = "postgres://admin:s3cr3t-pw@db.internal:5432/prod";

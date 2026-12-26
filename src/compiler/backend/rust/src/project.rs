@@ -1627,14 +1627,8 @@ const RUNTIME_MOD_RS_LITERAL_TABLE_APPEND: &str = "#[cfg(any(feature = \"web-cor
 /// `sub_subscribe_topic` is the `Sub.subscribeTopic` runtime kernel; it
 /// lives in `web/pubsub.rs` because it needs the session-aware broker.
 ///
-/// `WebReq` MUST be re-exported here (transitive-closure invariant). The
-/// runtime's `db.rs` module contains a `#[cfg(feature = "web")] impl IpeRow for
-/// super::WebReq` block — `super::WebReq` means `ipe_runtime::WebReq`. In the
-/// real runtime source `mod.rs` uses `pub use web::*;` which surfaces `WebReq`
-/// (via `web/mod.rs`'s own `pub use req::*;`), but the emitted project uses a
-/// selective export list.  Without `WebReq` here, any program that uses BOTH Db
-/// and Web kernels fails with E0412 (`WebReq in super` not found) at
-/// `db.rs:impl IpeRow for super::WebReq`.
+/// `WebReq` is re-exported at the crate root, as `mod.rs` in the runtime source
+/// surfaces it through `pub use web::*;`.
 ///
 /// The `route` sub-module is referenced by path (`ipe_runtime::web::route::Route`)
 /// not via `pub use web::*;` (to avoid surfacing the internal `store` / `req`
@@ -6937,16 +6931,13 @@ mod tests {
     /// `RUNTIME_MOD_RS_WEB_APPEND` must re-export `WebReq` from the `web`
     /// module.
     ///
-    /// Root cause: `db.rs` has `#[cfg(feature = "web")] impl IpeRow for
-    /// super::WebReq` — `super::WebReq` means `ipe_runtime::WebReq`.  The
-    /// runtime source's `mod.rs` uses `pub use web::*;` which surfaces `WebReq`
-    /// (via `web/mod.rs`'s `pub use req::*;`).  The emitted project uses a
-    /// selective export list; without `WebReq` a Db+Web program fails with E0412.
+    /// The emitted project uses a selective export list where the runtime
+    /// source's `mod.rs` uses `pub use web::*;`.
     #[test]
     fn web_mod_rs_exports_web_req() {
         assert!(
             RUNTIME_MOD_RS_WEB_APPEND.contains("WebReq"),
-            "RUNTIME_MOD_RS_WEB_APPEND must re-export WebReq from the web module (E0412 fix): \
+            "RUNTIME_MOD_RS_WEB_APPEND must re-export WebReq from the web module: \
              {RUNTIME_MOD_RS_WEB_APPEND}"
         );
     }
