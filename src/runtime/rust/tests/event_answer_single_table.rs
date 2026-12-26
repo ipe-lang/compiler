@@ -695,8 +695,9 @@ fn a_refusal_notice_stands_for_a_connection_that_is_up() {
 
 /// Every pending field value ends on a message the server sends, so the
 /// view's value reaches a field once the user's edit has landed (CI job
-/// `test`). The ends are the accept, the stale answer, and a stream frame of
-/// this tab's own event; no end waits on an ack field the server never writes.
+/// `test`). The ends are the stale answer, a stream frame of this tab's own
+/// event, and a full render after the accept; no end waits on an ack field
+/// the server never writes.
 #[test]
 fn a_pending_field_value_ends_on_a_message_the_server_sends() {
     let source = code();
@@ -706,24 +707,30 @@ fn a_pending_field_value_ends_on_a_message_the_server_sends() {
     );
     let entry = body_of(&source, "__ipeInputEntry");
     assert!(
-        entry.contains("liveValue: \"\", edited: false, pendingSeq: 0, refusedValue: null"),
-        "an input entry holds its live value, its edit flag, its pending seq and its refused value"
+        entry.contains(
+            "liveValue: \"\", edited: false, pendingSeq: 0, refusedValue: null, posts: false, node: null"
+        ),
+        "an input entry holds its live value, edit flag, pending seq, refused value, posting flag and node"
     );
     let stamp = body_of(&source, "__ipeStampEdited");
     assert!(
-        stamp.contains("if (!e.edited) continue; e.pendingSeq = seq; e.edited = false;"),
-        "an event stamps the fields edited since the last event, never by their value"
+        stamp.contains(
+            "if (!e.edited) continue; if (!e.posts && !(carried && carried.indexOf(ids[i]) !== -1)) continue; e.pendingSeq = seq; e.edited = false;"
+        ),
+        "an event stamps the edited fields whose values it carries, never by their value"
     );
     let send = body_of(&source, "__ipeSendEvent");
     assert!(
-        send.contains("__ipeStampEdited(mySeq); var snapshot = __ipeInputsSnapshot();"),
+        send.contains(
+            "__ipeStampEdited(mySeq, opts.carries); var snapshot = __ipeInputsSnapshot();"
+        ),
         "`__ipeSendEvent` stamps the edited fields before it reads the snapshot"
     );
     let snapshot = body_of(&source, "__ipeInputsSnapshot");
     assert!(
-        snapshot.contains("if (e.pendingSeq === 0) continue;")
+        snapshot.contains("if (!e.posts || e.pendingSeq <= __ipeAckedSeq) continue;")
             && snapshot.contains("out[ids[i]] = {value: e.liveValue, seq: e.pendingSeq};"),
-        "the snapshot carries pending values only"
+        "the snapshot carries the posting values the server has not accepted"
     );
     let retire = body_of(&source, "__ipeRetirePending");
     assert!(
@@ -737,9 +744,9 @@ fn a_pending_field_value_ends_on_a_message_the_server_sends() {
     );
     assert!(
         answer.contains(
-            "if (ipeMark === \"1\" && typeof data.seq === \"number\") __ipeRetirePending(body.seq);"
+            "if (ipeMark !== \"1\" || typeof data.seq !== \"number\") return; if (!__ipeTabId) __ipeRetirePending(body.seq); else if (body.seq > __ipeAckedSeq) __ipeAckedSeq = body.seq;"
         ),
-        "a marked accept ends the values its event carried, by this tab's seq for it"
+        "a marked accept records this tab's seq for the event; only a page no frame names ends values on it"
     );
     let own = body_of(&source, "__ipeRetireOwnFrame");
     assert!(
@@ -748,13 +755,72 @@ fn a_pending_field_value_ends_on_a_message_the_server_sends() {
         "a stream frame ends only this tab's own event's values"
     );
     assert!(
-        source.matches("__ipeRetireOwnFrame(frame);").count() == 2,
-        "both stream render frames, `patch` and `patches`, end this tab's own event's values"
+        source.contains("__ipeRetireOwnFrame(frame); if (step === \"behind\") {"),
+        "a `patches` frame ends this tab's own event's values, adopted or resynced"
     );
+    assert!(
+        source.contains("__ipeRetirePending(__ipeAckedSeq); if (!frame.body) return;"),
+        "a full `patch` frame ends every accepted value: it names no tab"
+    );
+}
+
+/// One rule decides who owns a field's value: the browser while the server has
+/// not answered the user's edit, the view otherwise (CI job `test`). Focus
+/// alone holds nothing, so the render that answers a submit reaches the field
+/// the user is still in.
+#[test]
+fn the_view_owns_a_field_once_the_users_edit_is_answered() {
+    let source = code();
     let dirty = body_of(&source, "__ipeIsDirty");
     assert!(
-        dirty.contains("if (e && e.pendingSeq > 0) return true;"),
-        "a field is the user's while its value is pending"
+        !dirty.contains("if (el === __ipeDoc.active()) return true;"),
+        "focus alone must not hold a field against the server's render"
+    );
+    assert!(
+        dirty.contains("if (e.pendingSeq > __ipeAckedSeq) return true;")
+            && dirty.contains("if (e.pendingSeq > 0) return inside;"),
+        "a field is the user's while its value is unanswered"
+    );
+    let swap = body_of(&source, "__ipeSwapPreservingFocus");
+    assert!(
+        swap.contains(
+            "var usersValue = __ipeIsDirty(live) || __ipePlaceholderUncontrolled(placeholder);"
+        ) && swap.contains("if (!usersValue) __ipeWriteViewValue(placeholder, live);"),
+        "a swap that keeps a field's node writes the view's value unless the user owns it"
+    );
+    let write = body_of(&source, "__ipeWriteViewValue");
+    assert!(
+        write.contains("live.value = placeholder.value;")
+            && write.contains("__ipeResyncField(live);"),
+        "the view's value is written to the kept node and re-read into its entry"
+    );
+}
+
+/// A field with no `input` handler hands its value to the server only in its
+/// `change` or its form's `submit`, so those events name it (CI job `test`).
+/// Unnamed, its value is never answered and the render after a submit cannot
+/// reach it while it holds focus.
+#[test]
+fn a_change_or_submit_names_the_fields_it_carries() {
+    let source = code();
+    assert!(
+        source.contains(
+            "__ipeDoc.on(\"input\", function(ev) { __ipeRecordEdit(ev.target); }, true);"
+        ),
+        "every field's edit is recorded, a bound handler or not"
+    );
+    let carried = body_of(&source, "__ipeCarriedFields");
+    assert!(
+        carried.contains("ev.type === \"change\" ? [ev.target]")
+            && carried.contains("ev.type === \"submit\" ? __ipeNode.controls(ev.target) : null"),
+        "a change carries its field, a submit every field of its form"
+    );
+    let bind = body_of(&source, "__ipeBindOne");
+    assert!(
+        bind.contains(
+            "var carries = __ipeCarriedFields(ev); __ipeSend(msgName, args, hid, { epoch: epoch, focus: focus, carries: carries });"
+        ),
+        "a bound `change` or `submit` sends the fields it carries"
     );
 }
 

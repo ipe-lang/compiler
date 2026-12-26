@@ -12,6 +12,12 @@ module Main exposing (main)
 -- that renders `ticks` every 100 ms, so a render no event of the tab caused
 -- lands while the user types.
 --
+-- Two forms submit from the field their submit empties. `find` holds the text
+-- field `query`, and its result shows outside the form, so the field's
+-- attributes are patched in place. `save` holds `note`, a field with no change
+-- handler, and lists each saved note inside the form, so the form's markup is
+-- swapped around the field.
+--
 -- Co-located, no JS ports.
 
 import Ipe.List as List
@@ -35,9 +41,16 @@ type alias Model =
     , items : List Item
     , nextKey : Int
     , memo : String
+    , query : String
+    , found : String
+    , saved : List String
     , ticking : Bool
     , ticks : Int
     }
+
+
+type alias NoteForm =
+    { note : String }
 
 
 type Msg
@@ -47,6 +60,9 @@ type Msg
     | Delete Int
     | Memo String
     | ClearMemo
+    | Query String
+    | Find
+    | Save NoteForm
     | Tick
     | NoOp
 
@@ -57,6 +73,9 @@ init req =
       , items = []
       , nextKey = 0
       , memo = ""
+      , query = ""
+      , found = ""
+      , saved = []
       , ticking = String.contains "tick" req.query
       , ticks = 0
       }
@@ -100,6 +119,15 @@ update msg model =
         ClearMemo ->
             ( { model | memo = "" }, Cmd.none )
 
+        Query text ->
+            ( { model | query = text }, Cmd.none )
+
+        Find ->
+            ( { model | query = "", found = model.query }, Cmd.none )
+
+        Save form ->
+            ( { model | saved = model.saved ++ [ form.note ] }, Cmd.none )
+
         Tick ->
             ( { model | ticks = model.ticks + 1 }, Cmd.none )
 
@@ -135,6 +163,20 @@ row position item =
         ]
 
 
+savedRow : Int -> String -> Ui.Element Msg
+savedRow position note =
+    Ui.el [ Ui.id ("saved" ++ String.fromInt position) ] (Ui.text note)
+
+
+submit : String -> Ui.Element Msg
+submit word =
+    Ui.input
+        [ Ui.id word
+        , Ui.htmlAttribute "type" "submit"
+        , Ui.htmlAttribute "value" word
+        ]
+
+
 view : Model -> Ui.Element Msg
 view model =
     Ui.column []
@@ -163,6 +205,32 @@ view model =
                 }
             , Ui.button [ Ui.id "clear" ] { onPress = Just ClearMemo, label = Ui.text "clear" }
             ]
+        , Ui.column
+            [ Ui.id "find" ]
+            [ Ui.form
+                [ Ui.onSubmit (\_ -> Find) ]
+                [ Input.text
+                    [ Ui.id "query" ]
+                    { label = Input.labelHidden "Query"
+                    , text = model.query
+                    , onChange = Query
+                    , placeholder = Nothing
+                    }
+                , submit "go"
+                ]
+            , Ui.el [ Ui.id "found" ] (Ui.text ("found: " ++ model.found))
+            ]
+        , Ui.form
+            [ Ui.onSubmit Save ]
+            (Ui.input
+                [ Ui.id "note"
+                , Ui.name "note"
+                , Ui.htmlAttribute "aria-label" "Note"
+                , Ui.htmlAttribute "value" ""
+                ]
+                :: submit "keep"
+                :: List.indexedMap savedRow model.saved
+            )
         ]
 
 
