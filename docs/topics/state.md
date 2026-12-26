@@ -135,6 +135,17 @@ update msg model =
 
 The runtime executes the `Cmd`; your `update` stays pure.
 
+## Secrets in messages
+
+A `Msg` may carry a `Secret`, for example a password taken from a login form.
+A form's submit handler receives plain data and wraps it with
+`Secret.fromString` (`ipe doc IPE-L0167`).
+
+A development build made with `--debugger` keeps every `Msg` in an in-memory
+history, so a `Secret` stays in memory until its entry is evicted. It prints
+redacted, its buffer is zeroed when it is dropped, and a history holding one is
+never exported. `ipe release` builds carry no history.
+
 ## Glossary
 
 - **Model** — the immutable record holding all application state.
