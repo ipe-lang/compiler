@@ -4366,7 +4366,7 @@ pub enum StdlibKernel {
     /// `Keyed.row : List (Attribute msg) -> List (String, Element msg) -> Element msg`
     KeyedRow,
 
-    // ── Ipe.Decimal — arbitrary-precision decimal arithmetic ──────────────
+    // ── Ipe.Decimal — exact decimal arithmetic ──────────────
     /// `Decimal.zero : Decimal`
     DecZero,
     /// `Decimal.one : Decimal`
@@ -7563,7 +7563,7 @@ impl StdlibKernel {
     }
 
     /// `true` when this variant reaches the `decimal.rs` / `money.rs` runtime
-    /// modules — the `Ipe.Decimal` arbitrary-precision surface and the `Ipe.Money`
+    /// modules — the `Ipe.Decimal` exact-decimal surface and the `Ipe.Money`
     /// surface built on it. They are the sole consumers of the `rust_decimal`
     /// crate (and its `arrayvec` subtree), so both modules — and the crate — are
     /// behind the `decimal` feature. `money.rs` builds on `decimal.rs`'s `Decimal`

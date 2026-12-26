@@ -300,7 +300,8 @@ parseCurrency code =
 
 -- | Add two Money values. Returns `Err` when the currencies differ — a
 -- mismatch is a typed error, not a silent wrong value. Convert both to a
--- common currency first (via `Money.convert`) if needed.
+-- common currency first (via `Money.convert`) if needed. A sum outside the
+-- `Decimal` range stops the program with a typed error.
 add : Money -> Money -> Result Error Money
 add a b =
     if eqCurrency (currency a) (currency b) then
@@ -311,7 +312,8 @@ add a b =
 
 -- | Subtract two Money values. Returns `Err` when the currencies differ — a
 -- mismatch is a typed error, not a silent wrong value. Convert both to a
--- common currency first (via `Money.convert`) if needed.
+-- common currency first (via `Money.convert`) if needed. A difference outside
+-- the `Decimal` range stops the program with a typed error.
 sub : Money -> Money -> Result Error Money
 sub a b =
     if eqCurrency (currency a) (currency b) then
@@ -320,7 +322,8 @@ sub a b =
         Err (Error.unexpected ("Money.sub: currency mismatch: " ++ currencyCode (currency a) ++ " vs " ++ currencyCode (currency b)))
 
 
--- | Multiply by a scalar (Decimal). Currency carries through.
+-- | Multiply by a scalar (Decimal). Currency carries through. A product outside
+-- the `Decimal` range stops the program with a typed error.
 mul : Decimal -> Money -> Money
 mul k m =
     Money (Dec.mul k (amount m)) (currency m)
@@ -340,17 +343,20 @@ allocateDecimals : Int -> Int -> Decimal -> List Decimal
 allocateDecimals = Kernel.kernel "Money_allocate"
 
 
--- | Allocate a Money value across N parts as evenly as possible, with any
--- residue distributed toward zero (positive totals step up, negative totals
--- step down) so the returned parts sum to the input exactly.
---
--- Returns [] when parts <= 0, and (via the kernel's guard) when parts exceeds
--- 100k or the amount overflows — the cap prevents a caller-controlled `parts`
--- from exhausting memory / the call stack.
---
---   allocate 3 ($100.00)  -> [$33.34, $33.33, $33.33]
---   allocate 3 (-$1.00)   -> [-$0.34, -$0.33, -$0.33]
---   allocate 0 ($100.00)  -> []
+{-| Allocate a Money value across N parts as evenly as possible, so the
+returned parts sum to the input exactly. The parts differ by at most one minor
+unit: the first ones take the residue (positive totals step up, negative totals
+step down). Digits below the currency's minor unit go to the first part.
+
+Returns [] when parts <= 0. More than 100000 parts, or a part outside the
+`Decimal` range, stops the program with a typed error.
+
+```text
+allocate 3 ($100.00)  -> [$33.34, $33.33, $33.33]
+allocate 3 (-$1.00)   -> [-$0.34, -$0.33, -$0.33]
+allocate 0 ($100.00)  -> []
+```
+-}
 allocate : Int -> Money -> List Money
 allocate parts m =
     let
@@ -487,7 +493,10 @@ formatWithCode m =
     formatWithCodeForCode (currencyCode (currency m)) (amount m)
 
 
--- | Integer-cents representation, for DB persistence.
+-- | Integer-cents representation, for DB persistence. Exact: an amount with
+-- digits below the currency's minor unit, or a result outside the `Int` range,
+-- stops the program with a typed error. After `mul` or a percentage, round
+-- with `Decimal.roundHalfUp` first.
 toMinor : Money -> Int
 toMinor m =
     Dec.toMinor (minorUnits (currency m)) (amount m)
@@ -512,7 +521,8 @@ hasRateForCodes = Kernel.kernel "Money_hasRate"
 
 
 -- | Register an FX rate. Rejects a non-positive rate; auto-registers the
--- inverse so consumers need not set both directions.
+-- inverse, rounded to 16 decimal places, so consumers need not set both
+-- directions. An inverse that rounds to zero is not registered.
 setRate : Currency -> Currency -> Decimal -> Result Error ()
 setRate from to rate =
     setRateForCodes (currencyCode from) (currencyCode to) rate

@@ -71,7 +71,7 @@ cross-link where topics meet.
   [Bitwise operations](bitwise.md) (an `Int` as a vector of bits),
   [Durations](duration.md) (unit-explicit time spans), [Byte sizes](bytesize.md)
   (unit-explicit byte quantities).
-- **Exact quantities and money** — [Decimal](decimal.md) (arbitrary-precision
+- **Exact quantities and money** — [Decimal](decimal.md) (exact
   decimal arithmetic), [Money](money.md) (currency-typed amounts, fair splits).
 - **Randomness and identifiers** — [Randomness](random.md) (entropy vs seeded),
   [UUIDs](uuid.md) (random and time-ordered ids).

@@ -238,9 +238,10 @@ const EXACT_INT_BOUND: f64 = 9_007_199_254_740_992.0;
 /// `2^53`), so such a float names no one integer and admitting it would yield a
 /// silently wrong value. An integer written in digits arrives as an integer
 /// through `Number::as_i64` and keeps the full `i64` range. `NaN` and the
-/// infinities have a `NaN` fraction, so they are `None`. The JSON `Int` decoder
-/// and the Db row's float-cell text share it, so a row cell reads the same
-/// through either path.
+/// infinities have a `NaN` fraction, so they are `None`. It is the one rule by
+/// which a float is read as an `Int`: [`int_of`] (the JSON and Db `Int`
+/// decoders) and the Db row's float-cell text share it, so a row cell reads the
+/// same through every path.
 pub(crate) fn integral_i64(f: f64) -> Option<i64> {
     if f.fract() != 0.0 || f.abs() >= EXACT_INT_BOUND {
         return None;
@@ -248,9 +249,9 @@ pub(crate) fn integral_i64(f: f64) -> Option<i64> {
     crate::narrow::f64_trunc_to_i64(f)
 }
 
-/// Why a JSON number decodes to no `Int`.
+/// Why a JSON number or a decimal text reads as no `Int`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum IntRefusal {
+pub(crate) enum IntRefusal {
     /// The number has a fraction.
     Fractional,
     /// A whole number outside the `i64` range, or a float form of magnitude
@@ -258,22 +259,27 @@ enum IntRefusal {
     OutOfRange,
     /// A float form of magnitude `2^53` or more, inside the `i64` range.
     Inexact,
+    /// A text that is not a whole number written in digits.
+    #[cfg(feature = "db")]
+    NotDigits,
 }
 
 impl IntRefusal {
     /// The decode error text; it never names the input's value.
-    const fn text(self) -> &'static str {
+    pub(crate) const fn text(self) -> &'static str {
         match self {
             Self::Fractional => "expected int, got a non-integer number",
             Self::OutOfRange => "expected int, got an integer outside the Int range",
             Self::Inexact => "expected int, got a float-form number too large to be exact",
+            #[cfg(feature = "db")]
+            Self::NotDigits => "expected int, got a string that is not a whole number in digits",
         }
     }
 }
 
 /// The `Int` a JSON number denotes: an integer in the `i64` range, or a float
 /// form [`integral_i64`] reads exactly (`1.0`, `1e3`).
-fn int_of(n: &serde_json::Number) -> Result<i64, IntRefusal> {
+pub(crate) fn int_of(n: &serde_json::Number) -> Result<i64, IntRefusal> {
     if let Some(i) = n.as_i64() {
         return Ok(i);
     }
@@ -294,6 +300,28 @@ fn int_of(n: &serde_json::Number) -> Result<i64, IntRefusal> {
         IntRefusal::OutOfRange
     } else {
         IntRefusal::Inexact
+    })
+}
+
+/// The `Int` a decimal text denotes: signed digits, optionally followed by a
+/// fraction of zeros (`"3"`, `"-3.0"`), over the full `i64` range.
+///
+/// Read from the digits, never through a float: parsing as `f64` first rounds
+/// `"4503599627370496.2"` to a whole number and would return another value.
+#[cfg(feature = "db")]
+pub(crate) fn int_of_text(text: &str) -> Result<i64, IntRefusal> {
+    let whole = match text.split_once('.') {
+        None => text,
+        Some((whole, zeros)) if !zeros.is_empty() && zeros.bytes().all(|b| b == b'0') => whole,
+        Some(_) => return Err(IntRefusal::NotDigits),
+    };
+    whole.parse::<i64>().map_err(|e| {
+        use std::num::IntErrorKind::{NegOverflow, PosOverflow};
+        if matches!(e.kind(), PosOverflow | NegOverflow) {
+            IntRefusal::OutOfRange
+        } else {
+            IntRefusal::NotDigits
+        }
     })
 }
 

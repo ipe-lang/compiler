@@ -321,7 +321,7 @@ const UUID: &str = include_str!("../Ipe/Uuid.ipe");
 /// `MODULES`); NOT in `STDLIB_MODULE_QUALIFIERS`, so the disjointness
 /// invariant holds.
 const TIME: &str = include_str!("../Ipe/Time.ipe");
-/// `Ipe.Decimal` — arbitrary-precision decimal arithmetic, compiled-source Layer-3.
+/// `Ipe.Decimal` — exact decimal arithmetic, compiled-source Layer-3.
 ///
 /// Every member is a point-free `Kernel.kernel "Decimal_*"` alias resolved by
 /// `ipe_canon::resolve::detect_kernel_alias` to a registered `Decimal*`

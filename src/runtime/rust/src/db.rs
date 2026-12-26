@@ -1,8 +1,12 @@
 // DB kernel functions — generic over E and over backend.
 // Uses DbPool, DbRow, db_format_sql, DB_INSERT_KEY_EXPR from
 // config.rs (generated at build time per package.ipe database driver).
+// No float is narrowed to an integer here: an `Int` read goes through `int_of`,
+// `int_of_text` or `integral_i64`, which return it exactly or refuse.
+#![deny(clippy::cast_possible_truncation)]
 use super::json::{
-    Decoder, JsonVal, decode_and_map, decode_err_str, decode_field, decode_ok, integral_i64,
+    Decoder, JsonVal, decode_and_map, decode_err_str, decode_field, decode_ok, int_of, int_of_text,
+    integral_i64,
 };
 use super::*;
 use crate::path_core::LocalFileRefusal;
@@ -948,61 +952,32 @@ pub fn db_decode_string<E: crate::DecodeErrorSink + 'static>(col: String) -> Dec
 }
 
 /// `DbDec.int col` — read column `col` as an Int (i64).
-/// Accepts: JSON Number, or a String representation of an integer or decimal
-/// (e.g. "42", "3.0" → 3). NULL → Err. Parse failure → Err.
-/// Matches `DbDec_int` truthy table (int/int64/float64/string forms).
+/// Accepts: a JSON number [`int_of`] reads exactly, or a text [`int_of_text`]
+/// reads exactly (`"42"`, `"3.0"`). A fraction, a float-form number of
+/// magnitude `2^53` or more, a value outside `i64` and `NULL` are each `Err`:
+/// the decoded `Int` is never rounded, truncated or saturated.
 pub fn db_decode_int<E: crate::DecodeErrorSink + 'static>(col: String) -> Decoder<E, i64> {
-    // Parse-don't-validate: a float source (JSON float or decimal string) is
-    // truncated toward zero to an `Int`, but a magnitude past the `i64` range is
-    // malformed input, not a value to silently saturate. Rust's `as` cast would
-    // clamp `1e30` to `i64::MAX` and report `Ok` — data loss presented as
-    // success. Reject it as a typed decode error instead (fail-closed).
-    fn float_to_i64_checked<E: crate::DecodeErrorSink>(col: &str, f: f64) -> IpeResult<E, i64> {
-        // Both bounds are exclusive: f64 cannot distinguish a boundary from its
-        // out-of-range neighbour. `i64::MAX as f64` rounds up to 2^63 and an
-        // input just past `i64::MIN` rounds down to `i64::MIN as f64`, so `<=`/
-        // `>=` would admit an out-of-range magnitude and let `as i64` saturate
-        // to the limit — data loss reported as success. An exact `i64::MIN`/
-        // `i64::MAX` still decodes through the integer path above.
-        let truncated = f.trunc();
-        if truncated > i64::MIN as f64 && truncated < 9_223_372_036_854_775_808.0 {
-            decode_ok(truncated as i64)
-        } else {
-            decode_err_str(format!(
-                "column {}: expected Int, the value is out of range for a 64-bit integer",
-                col
-            ))
-        }
-    }
     decode_field(
         col.clone(),
         Decoder::new(
-            Box::new(move |v| match v {
-                JsonVal::Number(n) => match n.as_i64() {
-                    Some(i) => decode_ok(i),
-                    None => match n.as_f64() {
-                        Some(f) => float_to_i64_checked(&col, f),
-                        None => decode_err_str(format!(
-                            "column {}: expected Int, number out of range",
+            Box::new(move |v| {
+                let read = match v {
+                    JsonVal::Number(n) => int_of(n),
+                    JsonVal::String(s) => int_of_text(s),
+                    JsonVal::Null => {
+                        return decode_err_str(format!("column {}: expected Int, got NULL", col));
+                    }
+                    _ => {
+                        return decode_err_str(format!(
+                            "column {}: expected Int, got unexpected type",
                             col
-                        )),
-                    },
-                },
-                JsonVal::String(s) => {
-                    // Accept "42" or "3.0" (decimal truncation toward zero).
-                    if let Ok(i) = s.parse::<i64>() {
-                        return decode_ok(i);
+                        ));
                     }
-                    if let Ok(f) = s.parse::<f64>() {
-                        return float_to_i64_checked(&col, f);
-                    }
-                    decode_err_str(format!(
-                        "column {}: expected Int, got a non-integer string",
-                        col
-                    ))
+                };
+                match read {
+                    Ok(i) => decode_ok(i),
+                    Err(refused) => decode_err_str(format!("column {}: {}", col, refused.text())),
                 }
-                JsonVal::Null => decode_err_str(format!("column {}: expected Int, got NULL", col)),
-                _ => decode_err_str(format!("column {}: expected Int, got unexpected type", col)),
             }),
             vec![],
         ),
@@ -1128,9 +1103,7 @@ pub fn db_decode_money<E: crate::DecodeErrorSink + 'static>(
                 // would be `indexing_slicing` + an underflow risk on `s.len() - 1`).
                 match s.split_once(' ') {
                     Some((code, amount_str)) if !code.is_empty() && !amount_str.is_empty() => {
-                        use rust_decimal::Decimal as RD;
-                        use std::str::FromStr;
-                        match RD::from_str(amount_str) {
+                        match super::decimal::parse_exact(amount_str) {
                             Ok(d) => decode_ok((Decimal(d), code.to_string())),
                             Err(_) => decode_err_str(format!(
                                 "column {}: expected Money 'CODE AMOUNT', the amount is not a decimal",
@@ -1153,8 +1126,8 @@ pub fn db_decode_money<E: crate::DecodeErrorSink + 'static>(
 ///
 /// The DB column stores the decimal as a TEXT string (the lossless
 /// representation `SqlDecimal` writes on INSERT — no float intermediary, no
-/// precision loss). Parses the text with `rust_decimal::Decimal::from_str`,
-/// which is the same exact-decimal parse money uses for its amount component.
+/// precision loss). Parses the text exactly: digits a `Decimal` cannot hold are
+/// a decode error, never rounded away, as for the Money amount component.
 ///
 /// Returns `Decoder<E, Decimal>` — the symmetric, single-value counterpart
 /// to `db_decode_money` (which returns `Decoder<E, (Decimal, String)>`).
@@ -1177,9 +1150,7 @@ pub fn db_decode_decimal<E: crate::DecodeErrorSink + 'static>(col: String) -> De
                         return decode_err_str(format!("column {}: expected Decimal string", col));
                     }
                 };
-                use rust_decimal::Decimal as RD;
-                use std::str::FromStr;
-                match RD::from_str(&s) {
+                match super::decimal::parse_exact(&s) {
                     Ok(d) => decode_ok(Decimal(d)),
                     Err(_) => decode_err_str(format!(
                         "column {}: expected Decimal string, got a non-decimal string",
@@ -5367,47 +5338,32 @@ pub fn db_get_string<R: IpeRow>(field: String, row: &R) -> String {
     .to_owned()
 }
 
-/// Truncate a float toward zero to an `Int`, rejecting a magnitude that would
-/// saturate under an `as i64` cast. Both bounds are exclusive because f64 cannot
-/// distinguish a boundary from its out-of-range neighbour (`i64::MAX as f64`
-/// rounds up to 2^63; an input just past `i64::MIN` rounds down to `i64::MIN as
-/// f64`), so `<=`/`>=` would admit an out-of-range magnitude and let `as i64`
-/// saturate to the limit — a wrong value that reads like a real row value. An
-/// exact `i64::MIN`/`i64::MAX` still round-trips. This is the total getter, so
-/// an out-of-range read is surfaced on the runtime's stderr anomaly channel and
-/// falls back to the contractual `0` default rather than saturating. The typed,
-/// fail-with-Err path is `db_decode_int`.
-fn float_to_i64_or_default(field: &str, f: f64) -> i64 {
-    let truncated = f.trunc();
-    if truncated > i64::MIN as f64 && truncated < 9_223_372_036_854_775_808.0 {
-        truncated as i64
-    } else {
-        crate::system::write_stderr_line(&format!(
-            "db: unsafeGetInt(\"{}\"): the value is out of range for a 64-bit integer; \
-             returning 0 (default) instead of a saturated value",
-            crate::system::scrub_log_controls(field)
-        ));
-        let _ = std::io::Write::flush(&mut std::io::stderr());
-        0
-    }
-}
-
+/// The total `Int` getter: the field's text read by [`int_of_text`].
+///
+/// A text it refuses is reported on the runtime's stderr anomaly channel and
+/// reads as the contractual `0` default; it is never rounded, truncated or
+/// saturated into a value that looks like the stored one. An absent field is
+/// `0` and is reported by [`row_field`]; an empty field is `0`. The typed,
+/// fail-with-`Err` path is `db_decode_int`.
 pub fn db_get_int<R: IpeRow>(field: String, row: &R) -> i64 {
-    // Align with db_decode_int: accept "42" or a decimal string like
-    // "3.0" (truncate to 3) before defaulting to 0.
     let s = row_field(
         "unsafeGetInt",
         &field,
         row,
         crate::system::write_stderr_line,
     );
-    if let Ok(i) = s.parse::<i64>() {
-        return i;
+    if s.is_empty() {
+        return 0;
     }
-    if let Ok(f) = s.parse::<f64>() {
-        return float_to_i64_or_default(&field, f);
-    }
-    0
+    int_of_text(s).unwrap_or_else(|refused| {
+        crate::system::write_stderr_line(&format!(
+            "db: unsafeGetInt(\"{}\"): {}; returning 0 (default)",
+            crate::system::scrub_log_controls(&field),
+            refused.text()
+        ));
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+        0
+    })
 }
 
 /// Lowercase sha256-hex of a migration's SQL text. This value is stored in the
@@ -9228,17 +9184,16 @@ mod tests {
         assert!(!db_get_bool("missing".into(), &m));
     }
 
-    // The total getter truncates a decimal toward zero, round-trips an exact
-    // i64 boundary, and fails CLOSED to the `0` default for a magnitude that an
-    // `as i64` cast would silently saturate to the boundary (never surfacing a
-    // wrong value that reads like a real row value).
+    // The total getter round-trips an exact i64 boundary, and fails CLOSED to
+    // the `0` default for a fraction or a magnitude outside `i64` (never
+    // surfacing a wrong value that reads like a real row value).
     #[test]
     fn db_get_int_rejects_out_of_range_float_no_saturation() {
         let mut m: HashMap<String, String> = HashMap::new();
 
-        // Decimal string: truncate toward zero.
-        m.insert("pos".into(), "3.7".into());
-        m.insert("neg".into(), "-3.7".into());
+        // Decimal string: a zero fraction is exact.
+        m.insert("pos".into(), "3.0".into());
+        m.insert("neg".into(), "-3.0".into());
         assert_eq!(db_get_int("pos".into(), &m), 3);
         assert_eq!(db_get_int("neg".into(), &m), -3);
 
@@ -9248,8 +9203,8 @@ mod tests {
         assert_eq!(db_get_int("max".into(), &m), i64::MAX);
         assert_eq!(db_get_int("min".into(), &m), i64::MIN);
 
-        // A magnitude far past each boundary, expressed as a float string so it
-        // takes the float path: fall back to 0, NOT the saturated boundary.
+        // A magnitude far past each boundary, expressed in exponent form: fall
+        // back to 0, NOT the saturated boundary.
         m.insert("over".into(), "1e30".into());
         m.insert("under".into(), "-1e30".into());
         assert_eq!(db_get_int("over".into(), &m), 0);
@@ -11091,8 +11046,8 @@ mod tests {
     fn db_decode_int_rejects_out_of_range_float() {
         let dec = db_decode_int::<String>("n".to_string());
 
-        // In-range: a decimal string truncates toward zero, still Ok.
-        let in_range = crate::json_val::json_val!({ "n": "3.7" });
+        // In-range: a decimal string with a zero fraction is exact, so Ok.
+        let in_range = crate::json_val::json_val!({ "n": "3.0" });
         match (dec.run)(&in_range) {
             IpeResult::Ok(i) => assert_eq!(i, 3),
             IpeResult::Err(e) => panic!("in-range decode failed: {:?}", e),
@@ -11133,6 +11088,74 @@ mod tests {
             IpeResult::Ok(i) => assert_eq!(i, i64::MIN),
             IpeResult::Err(e) => panic!("i64::MIN decode failed: {:?}", e),
         }
+    }
+
+    /// Every `Int` read of a cell returns the stored number exactly or refuses:
+    /// a fraction, a rounded float form and an inexact text are never narrowed.
+    #[test]
+    fn db_int_reads_are_exact_or_refused() {
+        let decoded = |cell: serde_json::Value| {
+            let row = crate::json_val::json_val!({ "n": cell });
+            (db_decode_int::<String>("n".to_string()).run)(&row)
+        };
+        for refused in [
+            serde_json::json!(3.7),
+            serde_json::json!(-3.7),
+            serde_json::json!(9_007_199_254_740_992.0),
+            serde_json::json!(1e17),
+            serde_json::json!(1e30),
+            serde_json::json!(u64::MAX),
+            serde_json::json!("3.7"),
+            serde_json::json!("-0.5"),
+            serde_json::json!("1e3"),
+            serde_json::json!("3."),
+            serde_json::json!(".0"),
+            serde_json::json!("NaN"),
+            serde_json::json!("inf"),
+            serde_json::json!("4503599627370496.2"),
+            serde_json::json!("1.0000000000000000001"),
+            serde_json::json!("9223372036854775808"),
+            serde_json::json!("-9223372036854775809.0"),
+        ] {
+            let got = decoded(refused.clone());
+            assert!(matches!(got, IpeResult::Err(_)), "{refused}: {got:?}");
+        }
+        for (cell, want) in [
+            (serde_json::json!(3.0), 3),
+            (serde_json::json!(-0.0), 0),
+            (serde_json::json!("-3.000"), -3),
+            (serde_json::json!("9007199254740993"), 9_007_199_254_740_993),
+            (serde_json::json!("9223372036854775807.0"), i64::MAX),
+            (serde_json::json!(i64::MIN), i64::MIN),
+        ] {
+            let got = decoded(cell.clone());
+            assert!(
+                matches!(got, IpeResult::Ok(i) if i == want),
+                "{cell}: {got:?}"
+            );
+        }
+    }
+
+    /// The total getter reads the same exact rule: a refused text is the `0`
+    /// default, never a truncated or rounded neighbour.
+    #[test]
+    fn db_get_int_never_narrows_a_cell() {
+        let read = |text: &str| {
+            let mut row: HashMap<String, String> = HashMap::new();
+            row.insert("n".into(), text.to_string());
+            db_get_int("n".into(), &row)
+        };
+        for refused in [
+            "3.7",
+            "-3.7",
+            "1e3",
+            "4503599627370496.2",
+            "9007199254740992.5",
+        ] {
+            assert_eq!(read(refused), 0, "{refused}");
+        }
+        assert_eq!(read("3.0"), 3);
+        assert_eq!(read("9007199254740993"), 9_007_199_254_740_993);
     }
 
     /// A refused column value never appears in the refusal: the message names
@@ -11247,6 +11270,23 @@ mod tests {
         let val_missing = crate::json_val::json_val!({ "other": "x" });
         assert!(matches!(
             (db_decode_decimal::<String>("amount".to_string()).run)(&val_missing),
+            IpeResult::Err(_)
+        ));
+    }
+
+    // A stored amount with more digits than a `Decimal` holds is a decode error,
+    // never a rounded value.
+    #[test]
+    fn decimal_columns_refuse_digits_they_cannot_hold() {
+        let over = "1.00000000000000000000000000001";
+        let val = crate::json_val::json_val!({ "amount": over });
+        assert!(matches!(
+            (db_decode_decimal::<String>("amount".to_string()).run)(&val),
+            IpeResult::Err(_)
+        ));
+        let money = crate::json_val::json_val!({ "price": format!("USD {over}") });
+        assert!(matches!(
+            (db_decode_money::<String>("price".to_string()).run)(&money),
             IpeResult::Err(_)
         ));
     }

@@ -1575,7 +1575,7 @@ pub enum IrType {
     /// with name `"HttpMethod"` and empty module path folds to this variant.
     HttpMethod,
 
-    /// `Ipe.Decimal` — arbitrary-precision decimal arithmetic.
+    /// `Ipe.Decimal` — exact decimal arithmetic.
     ///
     /// Renders as `ipe_runtime::decimal::Decimal` (newtype around
     /// `rust_decimal::Decimal`).  Carries Copy + serde semantics; used as

@@ -429,7 +429,7 @@ pub mod jwt;
 #[cfg(feature = "jwt")]
 pub use jwt::*;
 
-// `Ipe.Decimal` arbitrary-precision decimal + `Ipe.Money`. Behind the `decimal`
+// `Ipe.Decimal` exact decimal + `Ipe.Money`. Behind the `decimal`
 // feature (the `rust_decimal` crate, with its `arrayvec` subtree): `money.rs`
 // builds on `decimal.rs`'s `Decimal` newtype, so the two modules gate together.
 // A program that reaches no `Decimal.*`/`Money.*` kernel and no `Db` surface

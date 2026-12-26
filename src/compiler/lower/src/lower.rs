@@ -21121,7 +21121,7 @@ impl<'a> Lowerer<'a> {
                 // `HttpMethod` is the closed ADT for HTTP verbs.
                 // Backed by `ipe_runtime::HttpMethod` (7 unit variants).
                 "HttpMethod" => Ok(IrType::HttpMethod),
-                // `Decimal` is the Ipe.Decimal arbitrary-precision type.
+                // `Decimal` is the Ipe.Decimal exact decimal type.
                 // Backed by `ipe_runtime::decimal::Decimal` (rust_decimal newtype).
                 "Decimal" => Ok(IrType::Decimal),
                 // `Principal` is `Ipe.Auth`'s opaque authenticated subject.
@@ -23244,7 +23244,7 @@ impl<'a> Lowerer<'a> {
                 // `HttpMethod` is the closed ADT for HTTP verbs.
                 // Backed by `ipe_runtime::HttpMethod` (7 unit variants).
                 "HttpMethod" => Ok(IrType::HttpMethod),
-                // `Decimal` is the Ipe.Decimal arbitrary-precision type.
+                // `Decimal` is the Ipe.Decimal exact decimal type.
                 // Backed by `ipe_runtime::decimal::Decimal` (rust_decimal newtype).
                 "Decimal" => Ok(IrType::Decimal),
                 // `Principal` is `Ipe.Auth`'s opaque authenticated subject.

@@ -442,7 +442,7 @@ pub struct Builtins {
     /// `Jwt.encode` / `Jwt.decode`.
     pub jwt_algorithm: Symbol,
     // ── Ipe.Decimal opaque type constructor symbol ────────────────────────────
-    /// `"Decimal"` — the opaque arbitrary-precision decimal type constructor
+    /// `"Decimal"` — the opaque exact decimal type constructor
     /// from `Ipe.Decimal`.  Backed by `ipe_runtime::decimal::Decimal` (wrapping
     /// `rust_decimal::Decimal`).  Zero type arguments.  Lowered to
     /// `IrType::Decimal` by `ir_type_from_ty` / `ir_type_from_canon`.
