@@ -13,7 +13,9 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 
 use crate::diag::{CallDefect, Diagnostic, WireDefect};
-use crate::naming::{RustIdent, RustPathSegment, RustTypeExpr, arg_name};
+use crate::naming::{
+    RustIdent, RustPathSegment, RustTypeExpr, arg_name, rejects_raw_escape, rust_safe_ident,
+};
 use crate::num_coerce::{NumWidth, num_saturate};
 use crate::typeref::{ArgTypeRef, ClosureKind, InnerTypeRef, WireTypeRef};
 
@@ -198,9 +200,21 @@ impl Call {
             .map(|seg| RustPathSegment::parse(seg))
             .collect::<Result<_, _>>()
             .map_err(wire_malformed)?;
+        // The method renders as the last path segment, raw-escaped when it is
+        // a keyword (`gen` → `r#gen`); `crate`/`self`/`super`/`Self` and `_`
+        // take no escape, so no callee path can name them.
         let method = match &w.method {
             None => None,
-            Some(m) => Some(RustIdent::parse(m).map_err(wire_malformed)?),
+            Some(m) => {
+                let ident = RustIdent::parse(m).map_err(wire_malformed)?;
+                if ident.as_str() == "_" || rejects_raw_escape(ident.as_str()) {
+                    return Err(wire_malformed(WireDefect::UnnameablePathSegment {
+                        segment: ident.as_str().to_owned(),
+                        got: m.clone(),
+                    }));
+                }
+                Some(ident)
+            }
         };
         let trait_qualifier = match &w.trait_qualifier {
             None => None,
@@ -464,7 +478,9 @@ impl Call {
             // typed value-arg; the serde-driven method turbofish still fires
             // (without it Rust cannot infer the reduced `T`).
             (Some((self_path, trait_path)), m) => {
-                let m = m.as_ref().map_or("", RustIdent::as_str);
+                let m = m
+                    .as_ref()
+                    .map_or_else(String::new, |m| rust_safe_ident(m.as_str()));
                 format!(
                     "<{} as {}>::{m}{method_turbofish}",
                     self_path.as_str(),
@@ -476,14 +492,17 @@ impl Call {
             (None, Some(m)) if self.assoc_on_type => {
                 format!(
                     "{path_str}{turbofish}::{}{explicit_method_turbofish}",
-                    m.as_str()
+                    rust_safe_ident(m.as_str())
                 )
             }
             // A FREE function in a crate/module: the path turbofish is
             // OMITTED (partial `::<A, B>` is E0107; a turbofish on the crate
             // path is E0109) — Rust infers every type-param from the args.
             (None, Some(m)) => {
-                format!("{path_str}::{}{explicit_method_turbofish}", m.as_str())
+                format!(
+                    "{path_str}::{}{explicit_method_turbofish}",
+                    rust_safe_ident(m.as_str())
+                )
             }
             (None, None) => format!("{path_str}{turbofish}"),
         };
@@ -713,6 +732,56 @@ mod tests {
         );
         assert_eq!(c.render_ret_type(&params), "K");
         assert_eq!(c.arity(), 1);
+    }
+
+    /// A keyword-named method renders raw-escaped (`gen` → `r#gen`), the
+    /// only spelling edition 2024 accepts; one that takes no `r#` is refused.
+    #[test]
+    fn a_keyword_method_renders_raw_and_an_unescapable_one_is_refused() {
+        let mut v = method_left();
+        v["method"] = json!("gen");
+        let c = decode(2, v).expect("decodes");
+        let params = vec!["k".to_owned(), "v".to_owned()];
+        assert_eq!(
+            c.render_body(&params),
+            "::mycrate::Pair::<K, V>::r#gen(&arg0)"
+        );
+        for bad in ["self", "Self", "super", "crate", "_"] {
+            let mut v = method_left();
+            v["method"] = json!(bad);
+            assert_eq!(
+                wire_defect(decode(2, v)),
+                Some(WireDefect::UnnameablePathSegment {
+                    segment: bad.to_owned(),
+                    got: bad.to_owned(),
+                }),
+                "{bad}"
+            );
+        }
+    }
+
+    /// A callee path or a type through a keyword-named crate or module is
+    /// refused at decode: the inspector reports it without `r#`.
+    #[test]
+    fn a_callee_path_or_type_through_a_keyword_segment_is_refused() {
+        let mut v = method_left();
+        v["path"] = json!(["::match", "Pair"]);
+        assert_eq!(
+            wire_defect(decode(2, v)),
+            Some(WireDefect::UnnameablePathSegment {
+                segment: "match".to_owned(),
+                got: "::match".to_owned(),
+            })
+        );
+        let mut v = method_left();
+        v["argTypes"] = json!([{"ctor": "::type::Pair", "args": [{"param": 0}, {"param": 1}]}]);
+        assert!(
+            matches!(
+                call_defect(decode(2, v)),
+                Some(CallDefect::TypeUnrenderable { .. })
+            ),
+            "a ctor through `type` is unrenderable"
+        );
     }
 
     #[test]
