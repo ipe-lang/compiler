@@ -6,7 +6,6 @@
 //! without a share of the process-wide memory budget.
 
 use std::borrow::Cow;
-use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -27,10 +26,6 @@ pub(super) const PASSWORD_MAX_CHARS: usize = 1024;
 const PASSWORD_INPUT_MAX_BYTES: usize = 4 * 4 * PASSWORD_MAX_CHARS;
 /// The most bytes bcrypt reads; a longer input would be silently truncated.
 const BCRYPT_INPUT_MAX_BYTES: usize = 72;
-/// What a decoy derivation hashes in place of an input it must not read.
-const DECOY_INPUT: &str = "ipe-login-timing-defence";
-const DECOY_BCRYPT_INPUT: BcryptInput<'static> = BcryptInput(DECOY_INPUT);
-
 /// The message for an input bcrypt cannot hash whole.
 const BCRYPT_INPUT_REFUSED: &str = "a bcrypt password must be at most 72 bytes";
 
@@ -240,6 +235,7 @@ const BCRYPT_BASE64: base64::engine::GeneralPurpose = base64::engine::GeneralPur
 #[derive(Debug, Clone, Copy)]
 pub(super) struct BcryptHash<'a> {
     text: &'a str,
+    #[cfg_attr(not(feature = "db"), allow(dead_code))] // only a login reads the cost
     cost: BcryptCost,
 }
 
@@ -433,15 +429,6 @@ impl Argon2idHash {
             STANDARD_NO_PAD.encode(&self.digest),
         )
     }
-
-    /// What a login derives against when no current row is there to read.
-    fn decoy() -> Self {
-        Self {
-            params: ARGON2_CURRENT,
-            salt: b"ipeDecoySaltV001".to_vec(),
-            digest: vec![0; ARGON2_NEW_DIGEST_LEN],
-        }
-    }
 }
 
 /// A stored hash of either scheme.
@@ -462,39 +449,6 @@ impl<'a> StoredHash<'a> {
             BcryptHash::parse(text).map(Self::Bcrypt)
         } else {
             Err(StoredHashRefusal::UnknownScheme)
-        }
-    }
-}
-
-/// Why a row cannot take part in a login.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum LoginHashRefusal {
-    Stored(StoredHashRefusal),
-    /// An Argon2id row at parameters this runtime does not write.
-    NotCurrent,
-}
-
-/// A row a login derives against: current Argon2id, or legacy bcrypt.
-#[derive(Debug)]
-pub(super) enum LoginHash<'a> {
-    Current(Argon2idHash),
-    Legacy(BcryptHash<'a>),
-}
-
-impl<'a> LoginHash<'a> {
-    fn parse(text: &'a str) -> Result<Self, LoginHashRefusal> {
-        match StoredHash::parse(text).map_err(LoginHashRefusal::Stored)? {
-            StoredHash::Bcrypt(row) => Ok(Self::Legacy(row)),
-            StoredHash::Argon2id(row) => {
-                let current = row.params == ARGON2_CURRENT
-                    && row.salt.len() == ARGON2_NEW_SALT_LEN
-                    && row.digest.len() == ARGON2_NEW_DIGEST_LEN;
-                if current {
-                    Ok(Self::Current(row))
-                } else {
-                    Err(LoginHashRefusal::NotCurrent)
-                }
-            }
         }
     }
 }
@@ -550,17 +504,6 @@ impl Drop for HashPermit {
     fn drop(&mut self) {
         self.budget.used.fetch_sub(self.kib, Ordering::AcqRel);
     }
-}
-
-/// Runs `f` on the blocking pool; `permit` is held until `f` returns, even when
-/// the awaiting future is dropped.
-#[cfg(feature = "db")]
-pub(super) async fn join_permitted<T: Send + 'static>(
-    role: &'static str,
-    permit: HashPermit,
-    f: impl FnOnce(&HashPermit) -> T + Send + 'static,
-) -> Result<T, crate::threads::BlockingFailure> {
-    crate::threads::join_blocking(role, move || f(&permit)).await
 }
 
 // ── Derivations ─────────────────────────────────────────────────────────────
@@ -638,150 +581,355 @@ fn argon2_new_hash(permit: &HashPermit, input: &str) -> Result<String, HashFailu
     .encode())
 }
 
-// ── Login ───────────────────────────────────────────────────────────────────
+// ── Login and registration ──────────────────────────────────────────────────
 
-/// The derivations a login makes, so a test can count them.
-trait Kdfs {
-    fn argon2id(&mut self, input: &[u8], row: &Argon2idHash) -> bool;
-    fn bcrypt(&mut self, input: BcryptInput<'_>, row: &BcryptHash<'_>) -> bool;
-}
+#[cfg(feature = "db")]
+pub(super) use login::{LoginVerdict, hash_new_password, join_permitted, login_job};
 
-struct PermittedKdfs<'p>(&'p HashPermit);
+/// What only the DB flows do.
+#[cfg(feature = "db")]
+mod login {
+    use super::*;
+    use std::ops::Range;
 
-impl Kdfs for PermittedKdfs<'_> {
-    fn argon2id(&mut self, input: &[u8], row: &Argon2idHash) -> bool {
-        argon2_matches(self.0, input, row)
+    /// What a decoy derivation hashes in place of an input it must not read.
+    const DECOY_INPUT: &str = "ipe-login-timing-defence";
+    const DECOY_BCRYPT_INPUT: BcryptInput<'static> = BcryptInput(DECOY_INPUT);
+
+    /// Why a row cannot take part in a login.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum LoginHashRefusal {
+        Stored(StoredHashRefusal),
+        /// An Argon2id row at parameters this runtime does not write.
+        NotCurrent,
     }
 
-    fn bcrypt(&mut self, input: BcryptInput<'_>, row: &BcryptHash<'_>) -> bool {
-        bcrypt_matches(self.0, input, row)
+    /// A row a login derives against: current Argon2id, or legacy bcrypt.
+    #[derive(Debug)]
+    enum LoginHash<'a> {
+        Current(Argon2idHash),
+        Legacy(BcryptHash<'a>),
     }
-}
 
-/// The bcrypt work a login did, and so what it still owes to reach the work of
-/// one cost-12 derivation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BcryptPlan {
-    /// One decoy at the parity cost.
-    Decoy,
-    /// A row at `cost`, then one decoy at each cost from there to the parity.
-    Row { cost: BcryptCost },
-}
-
-impl BcryptPlan {
-    const fn padding(self) -> Range<u32> {
-        match self {
-            Self::Decoy => 0..0,
-            Self::Row { cost } => cost.get()..BCRYPT_PARITY_COST,
-        }
-    }
-}
-
-/// The parity-cost decoy row.
-const DECOY_FALLBACK_HASH: &str = "$2b$12$R9h/cIPz0gi.URNNX3kh2OPST9/PgBkqquzi.Ss7KIUgO2t0jWMUW";
-
-const fn bcrypt_decoy(cost: u32) -> &'static str {
-    match cost {
-        4 => "$2b$04$ipeDecoySaltValue.....3sYwCvCt/F.t/KJwD86ir66cw/GWF12",
-        5 => "$2b$05$ipeDecoySaltValue.....Gsx6uwzkTN1uBHxSMGPscsv.zMcucsK",
-        6 => "$2b$06$ipeDecoySaltValue.....aResY9f8KgmHVpL2xbRzITmZedzf4wu",
-        7 => "$2b$07$ipeDecoySaltValue.....mqVC8BjTc5Sj2L81eXej8d13J.tDQAO",
-        8 => "$2b$08$ipeDecoySaltValue.....gOEoIB.EuTCycfWhVEVwK5ivdq2wsGy",
-        9 => "$2b$09$ipeDecoySaltValue.....4XLy1YcWzO1xde7s4ydbXguByz0tG16",
-        10 => "$2b$10$ipeDecoySaltValue.....lsGRE8qepf0FfXktOdx965snvxSRqiK",
-        11 => "$2b$11$ipeDecoySaltValue.....rj7aUJZR6OKYwGuAolSNdmRtq1ZsEDO",
-        _ => DECOY_FALLBACK_HASH,
-    }
-}
-
-fn run_bcrypt_decoy(kdfs: &mut impl Kdfs, cost: u32) {
-    if let Ok(row) = BcryptHash::parse(bcrypt_decoy(cost)) {
-        let _ = kdfs.bcrypt(DECOY_BCRYPT_INPUT, &row);
-    }
-}
-
-enum LoginOutcome<'s> {
-    Refused,
-    Admitted,
-    /// Admitted against a legacy row, which is due a current hash.
-    Migrate(Password<'s>),
-}
-
-/// One Argon2id derivation and cost-12 bcrypt work on every path, whether the
-/// row is current, legacy, absent or unusable.
-fn run_login<'s>(
-    secret: &'s Secret,
-    stored: Option<&str>,
-    kdfs: &mut impl Kdfs,
-) -> (LoginOutcome<'s>, BcryptPlan) {
-    let parsed = RawPassword::parse(secret)
-        .and_then(|raw| Password::parse(raw).map(|password| (raw, password)));
-    let Ok((raw, password)) = parsed else {
-        let _ = kdfs.argon2id(DECOY_INPUT.as_bytes(), &Argon2idHash::decoy());
-        run_bcrypt_decoy(kdfs, BCRYPT_PARITY_COST);
-        return (LoginOutcome::Refused, BcryptPlan::Decoy);
-    };
-    let candidate = password.as_str().as_bytes();
-    match stored.map(LoginHash::parse) {
-        None | Some(Err(_)) => {
-            let _ = kdfs.argon2id(candidate, &Argon2idHash::decoy());
-            run_bcrypt_decoy(kdfs, BCRYPT_PARITY_COST);
-            (LoginOutcome::Refused, BcryptPlan::Decoy)
-        }
-        Some(Ok(LoginHash::Current(row))) => {
-            let matched = kdfs.argon2id(candidate, &row);
-            run_bcrypt_decoy(kdfs, BCRYPT_PARITY_COST);
-            let outcome = if matched {
-                LoginOutcome::Admitted
-            } else {
-                LoginOutcome::Refused
-            };
-            (outcome, BcryptPlan::Decoy)
-        }
-        Some(Ok(LoginHash::Legacy(row))) => {
-            let _ = kdfs.argon2id(candidate, &Argon2idHash::decoy());
-            let Some(input) = BcryptInput::parse(raw) else {
-                run_bcrypt_decoy(kdfs, BCRYPT_PARITY_COST);
-                return (LoginOutcome::Refused, BcryptPlan::Decoy);
-            };
-            let matched = kdfs.bcrypt(input, &row);
-            let plan = BcryptPlan::Row { cost: row.cost };
-            for cost in plan.padding() {
-                run_bcrypt_decoy(kdfs, cost);
+    impl<'a> LoginHash<'a> {
+        fn parse(text: &'a str) -> Result<Self, LoginHashRefusal> {
+            match StoredHash::parse(text).map_err(LoginHashRefusal::Stored)? {
+                StoredHash::Bcrypt(row) => Ok(Self::Legacy(row)),
+                StoredHash::Argon2id(row) => {
+                    let current = row.params == ARGON2_CURRENT
+                        && row.salt.len() == ARGON2_NEW_SALT_LEN
+                        && row.digest.len() == ARGON2_NEW_DIGEST_LEN;
+                    if current {
+                        Ok(Self::Current(row))
+                    } else {
+                        Err(LoginHashRefusal::NotCurrent)
+                    }
+                }
             }
-            let outcome = if matched {
-                LoginOutcome::Migrate(password)
-            } else {
-                LoginOutcome::Refused
-            };
-            (outcome, plan)
         }
     }
-}
 
-/// What a login decided.
-#[derive(Debug)]
-pub(super) enum LoginVerdict {
-    Refused,
-    Admitted,
-    /// Admitted; the legacy row should now hold this hash.
-    Migrated(String),
-}
+    /// What a login derives against when no current row is there to read.
+    fn decoy_row() -> Argon2idHash {
+        Argon2idHash {
+            params: ARGON2_CURRENT,
+            salt: b"ipeDecoySaltV001".to_vec(),
+            digest: vec![0; ARGON2_NEW_DIGEST_LEN],
+        }
+    }
 
-/// Verifies a login and, for a legacy row, derives its replacement under the
-/// same permit.
-pub(super) fn login_job(
-    permit: &HashPermit,
-    secret: &Secret,
-    stored: Option<&str>,
-) -> Result<LoginVerdict, IpeError> {
-    let (outcome, _) = run_login(secret, stored, &mut PermittedKdfs(permit));
-    match outcome {
-        LoginOutcome::Refused => Ok(LoginVerdict::Refused),
-        LoginOutcome::Admitted => Ok(LoginVerdict::Admitted),
-        LoginOutcome::Migrate(password) => argon2_new_hash(permit, password.as_str())
-            .map(LoginVerdict::Migrated)
-            .map_err(HashFailure::into_error),
+    /// Runs `f` on the blocking pool; `permit` is held until `f` returns, even when
+    /// the awaiting future is dropped.
+    pub(in super::super) async fn join_permitted<T: Send + 'static>(
+        role: &'static str,
+        permit: HashPermit,
+        f: impl FnOnce(&HashPermit) -> T + Send + 'static,
+    ) -> Result<T, crate::threads::BlockingFailure> {
+        crate::threads::join_blocking(role, move || f(&permit)).await
+    }
+
+    /// The derivations a login makes, so a test can count them.
+    trait Kdfs {
+        fn argon2id(&mut self, input: &[u8], row: &Argon2idHash) -> bool;
+        fn bcrypt(&mut self, input: BcryptInput<'_>, row: &BcryptHash<'_>) -> bool;
+    }
+
+    struct PermittedKdfs<'p>(&'p HashPermit);
+
+    impl Kdfs for PermittedKdfs<'_> {
+        fn argon2id(&mut self, input: &[u8], row: &Argon2idHash) -> bool {
+            argon2_matches(self.0, input, row)
+        }
+
+        fn bcrypt(&mut self, input: BcryptInput<'_>, row: &BcryptHash<'_>) -> bool {
+            bcrypt_matches(self.0, input, row)
+        }
+    }
+
+    /// The bcrypt work a login did, and so what it still owes to reach the work of
+    /// one cost-12 derivation.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum BcryptPlan {
+        /// One decoy at the parity cost.
+        Decoy,
+        /// A row at `cost`, then one decoy at each cost from there to the parity.
+        Row { cost: BcryptCost },
+    }
+
+    impl BcryptPlan {
+        const fn padding(self) -> Range<u32> {
+            match self {
+                Self::Decoy => 0..0,
+                Self::Row { cost } => cost.get()..BCRYPT_PARITY_COST,
+            }
+        }
+    }
+
+    /// The parity-cost decoy row.
+    const DECOY_FALLBACK_HASH: &str =
+        "$2b$12$R9h/cIPz0gi.URNNX3kh2OPST9/PgBkqquzi.Ss7KIUgO2t0jWMUW";
+
+    const fn bcrypt_decoy(cost: u32) -> &'static str {
+        match cost {
+            4 => "$2b$04$ipeDecoySaltValue.....3sYwCvCt/F.t/KJwD86ir66cw/GWF12",
+            5 => "$2b$05$ipeDecoySaltValue.....Gsx6uwzkTN1uBHxSMGPscsv.zMcucsK",
+            6 => "$2b$06$ipeDecoySaltValue.....aResY9f8KgmHVpL2xbRzITmZedzf4wu",
+            7 => "$2b$07$ipeDecoySaltValue.....mqVC8BjTc5Sj2L81eXej8d13J.tDQAO",
+            8 => "$2b$08$ipeDecoySaltValue.....gOEoIB.EuTCycfWhVEVwK5ivdq2wsGy",
+            9 => "$2b$09$ipeDecoySaltValue.....4XLy1YcWzO1xde7s4ydbXguByz0tG16",
+            10 => "$2b$10$ipeDecoySaltValue.....lsGRE8qepf0FfXktOdx965snvxSRqiK",
+            11 => "$2b$11$ipeDecoySaltValue.....rj7aUJZR6OKYwGuAolSNdmRtq1ZsEDO",
+            _ => DECOY_FALLBACK_HASH,
+        }
+    }
+
+    fn run_bcrypt_decoy(kdfs: &mut impl Kdfs, cost: u32) {
+        if let Ok(row) = BcryptHash::parse(bcrypt_decoy(cost)) {
+            let _ = kdfs.bcrypt(DECOY_BCRYPT_INPUT, &row);
+        }
+    }
+
+    enum LoginOutcome<'s> {
+        Refused,
+        Admitted,
+        /// Admitted against a legacy row, which is due a current hash.
+        Migrate(Password<'s>),
+    }
+
+    /// One Argon2id derivation and cost-12 bcrypt work on every path, whether the
+    /// row is current, legacy, absent or unusable.
+    fn run_login<'s>(
+        secret: &'s Secret,
+        stored: Option<&str>,
+        kdfs: &mut impl Kdfs,
+    ) -> (LoginOutcome<'s>, BcryptPlan) {
+        let parsed = RawPassword::parse(secret)
+            .and_then(|raw| Password::parse(raw).map(|password| (raw, password)));
+        let Ok((raw, password)) = parsed else {
+            let _ = kdfs.argon2id(DECOY_INPUT.as_bytes(), &decoy_row());
+            run_bcrypt_decoy(kdfs, BCRYPT_PARITY_COST);
+            return (LoginOutcome::Refused, BcryptPlan::Decoy);
+        };
+        let candidate = password.as_str().as_bytes();
+        match stored.map(LoginHash::parse) {
+            None | Some(Err(_)) => {
+                let _ = kdfs.argon2id(candidate, &decoy_row());
+                run_bcrypt_decoy(kdfs, BCRYPT_PARITY_COST);
+                (LoginOutcome::Refused, BcryptPlan::Decoy)
+            }
+            Some(Ok(LoginHash::Current(row))) => {
+                let matched = kdfs.argon2id(candidate, &row);
+                run_bcrypt_decoy(kdfs, BCRYPT_PARITY_COST);
+                let outcome = if matched {
+                    LoginOutcome::Admitted
+                } else {
+                    LoginOutcome::Refused
+                };
+                (outcome, BcryptPlan::Decoy)
+            }
+            Some(Ok(LoginHash::Legacy(row))) => {
+                let _ = kdfs.argon2id(candidate, &decoy_row());
+                let Some(input) = BcryptInput::parse(raw) else {
+                    run_bcrypt_decoy(kdfs, BCRYPT_PARITY_COST);
+                    return (LoginOutcome::Refused, BcryptPlan::Decoy);
+                };
+                let matched = kdfs.bcrypt(input, &row);
+                let plan = BcryptPlan::Row { cost: row.cost };
+                for cost in plan.padding() {
+                    run_bcrypt_decoy(kdfs, cost);
+                }
+                let outcome = if matched {
+                    LoginOutcome::Migrate(password)
+                } else {
+                    LoginOutcome::Refused
+                };
+                (outcome, plan)
+            }
+        }
+    }
+
+    /// What a login decided.
+    #[derive(Debug)]
+    pub(in super::super) enum LoginVerdict {
+        Refused,
+        Admitted,
+        /// Admitted; the legacy row should now hold this hash.
+        Migrated(String),
+    }
+
+    /// Verifies a login and, for a legacy row, derives its replacement under the
+    /// same permit.
+    pub(in super::super) fn login_job(
+        permit: &HashPermit,
+        secret: &Secret,
+        stored: Option<&str>,
+    ) -> Result<LoginVerdict, IpeError> {
+        let (outcome, _) = run_login(secret, stored, &mut PermittedKdfs(permit));
+        match outcome {
+            LoginOutcome::Refused => Ok(LoginVerdict::Refused),
+            LoginOutcome::Admitted => Ok(LoginVerdict::Admitted),
+            LoginOutcome::Migrate(password) => argon2_new_hash(permit, password.as_str())
+                .map(LoginVerdict::Migrated)
+                .map_err(HashFailure::into_error),
+        }
+    }
+
+    /// The Argon2id hash of a new password, under a permit already held.
+    pub(in super::super) fn hash_new_password(
+        permit: &HashPermit,
+        secret: &Secret,
+    ) -> Result<String, IpeError> {
+        let password = new_password(secret)?;
+        argon2_new_hash(permit, password.0.as_str()).map_err(HashFailure::into_error)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::secret::secret_from_string;
+
+        fn typed(text: &str) -> Secret {
+            secret_from_string(text.to_owned())
+        }
+
+        /// Counts the derivations asked for, matching none or all of them.
+        #[derive(Default)]
+        struct Counting {
+            matches: bool,
+            argon2: Vec<Argon2Params>,
+            bcrypt: Vec<u32>,
+        }
+
+        impl Kdfs for Counting {
+            fn argon2id(&mut self, _input: &[u8], row: &Argon2idHash) -> bool {
+                self.argon2.push(row.params);
+                self.matches
+            }
+
+            fn bcrypt(&mut self, _input: BcryptInput<'_>, row: &BcryptHash<'_>) -> bool {
+                self.bcrypt.push(row.cost.get());
+                self.matches
+            }
+        }
+
+        /// The bcrypt work, in cost-0 units.
+        fn work(costs: &[u32]) -> u64 {
+            costs.iter().map(|cost| 1_u64 << cost).sum()
+        }
+
+        fn login_work(secret: &Secret, stored: Option<&str>) -> Counting {
+            let mut kdfs = Counting::default();
+            let (outcome, _) = run_login(secret, stored, &mut kdfs);
+            assert!(matches!(outcome, LoginOutcome::Refused));
+            kdfs
+        }
+
+        #[test]
+        fn every_login_path_does_the_same_derivations() {
+            let current = decoy_row().encode();
+            let long = "a".repeat(1025);
+            let mut stored_rows: Vec<Option<String>> =
+                vec![None, Some("junk".to_owned()), Some(current)];
+            stored_rows.extend(
+                (4..=11)
+                    .chain([12])
+                    .map(|cost| Some(bcrypt_decoy(cost).to_owned())),
+            );
+            for stored in &stored_rows {
+                for password in ["correct horse battery staple", "", long.as_str()] {
+                    let did = login_work(&typed(password), stored.as_deref());
+                    assert_eq!(did.argon2, [ARGON2_CURRENT], "{stored:?}");
+                    assert_eq!(work(&did.bcrypt), 1 << BCRYPT_PARITY_COST, "{stored:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn an_admitted_legacy_row_is_due_a_rewrite_and_a_current_one_is_not() {
+            let secret = typed("hunter2!");
+            let mut kdfs = Counting {
+                matches: true,
+                ..Counting::default()
+            };
+            let (outcome, plan) = run_login(&secret, Some(bcrypt_decoy(10)), &mut kdfs);
+            assert!(matches!(outcome, LoginOutcome::Migrate(_)));
+            assert_eq!(plan.padding(), 10..12);
+            let (outcome, _) = run_login(&secret, Some(&decoy_row().encode()), &mut kdfs);
+            assert!(matches!(outcome, LoginOutcome::Admitted));
+        }
+
+        #[test]
+        fn the_decoys_are_hashes_at_their_costs() {
+            for cost in 4..=12 {
+                let row = BcryptHash::parse(bcrypt_decoy(cost));
+                assert!(row.is_ok_and(|row| row.cost.get() == cost), "{cost}");
+            }
+            assert!(matches!(
+                LoginHash::parse(&decoy_row().encode()),
+                Ok(LoginHash::Current(_))
+            ));
+        }
+
+        #[test]
+        fn only_a_current_argon2id_row_takes_part_in_a_login() {
+            let weaker = decoy_row().encode().replacen("t=2", "t=1", 1);
+            assert_eq!(
+                LoginHash::parse(&weaker).err(),
+                Some(LoginHashRefusal::NotCurrent)
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_dropped_future_keeps_its_share_until_the_job_ends() {
+            static BUDGET: HashBudget = HashBudget::new(ARGON2_CURRENT.memory_kib);
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let (started, running) = std::sync::mpsc::channel::<()>();
+            let Ok(permit) = BUDGET.try_charge_current() else {
+                #[allow(clippy::panic)] // test
+                {
+                    panic!("an empty budget")
+                }
+            };
+            let job = join_permitted("test", permit, move |_| {
+                let _ = started.send(());
+                let _ = wait.recv();
+            });
+            let timed = tokio::time::timeout(std::time::Duration::from_millis(50), job).await;
+            assert!(timed.is_err());
+            assert!(running.recv().is_ok());
+            assert!(BUDGET.try_charge_current().is_err());
+            assert!(release.send(()).is_ok());
+            for _ in 0..500 {
+                if BUDGET.try_charge_current().is_ok() {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            #[allow(clippy::panic)] // test
+            {
+                panic!("the share was never returned")
+            }
+        }
     }
 }
 
@@ -796,12 +944,6 @@ fn new_password(secret: &Secret) -> Result<NewPassword<'_>, IpeError> {
 /// The policy verdict on a password that would be set; derives nothing.
 pub(super) fn check_password(secret: &Secret) -> Result<(), IpeError> {
     new_password(secret).map(|_| ())
-}
-
-/// The Argon2id hash of a new password, under a permit already held.
-pub(super) fn hash_new_password(permit: &HashPermit, secret: &Secret) -> Result<String, IpeError> {
-    let password = new_password(secret)?;
-    argon2_new_hash(permit, password.0.as_str()).map_err(HashFailure::into_error)
 }
 
 /// Hashes a new password with Argon2id.
@@ -882,86 +1024,13 @@ mod tests {
         secret_from_string(text.to_owned())
     }
 
-    /// Counts the derivations asked for, matching none or all of them.
-    #[derive(Default)]
-    struct Counting {
-        matches: bool,
-        argon2: Vec<Argon2Params>,
-        bcrypt: Vec<u32>,
-    }
-
-    impl Kdfs for Counting {
-        fn argon2id(&mut self, _input: &[u8], row: &Argon2idHash) -> bool {
-            self.argon2.push(row.params);
-            self.matches
-        }
-
-        fn bcrypt(&mut self, _input: BcryptInput<'_>, row: &BcryptHash<'_>) -> bool {
-            self.bcrypt.push(row.cost.get());
-            self.matches
-        }
-    }
-
-    /// The bcrypt work, in cost-0 units.
-    fn work(costs: &[u32]) -> u64 {
-        costs.iter().map(|cost| 1_u64 << cost).sum()
-    }
-
-    fn login_work(secret: &Secret, stored: Option<&str>) -> Counting {
-        let mut kdfs = Counting::default();
-        let (outcome, _) = run_login(secret, stored, &mut kdfs);
-        assert!(matches!(outcome, LoginOutcome::Refused));
-        kdfs
-    }
-
     fn current_row() -> String {
-        Argon2idHash::decoy().encode()
-    }
-
-    #[test]
-    fn every_login_path_does_the_same_derivations() {
-        let current = current_row();
-        let long = "a".repeat(1025);
-        let mut stored_rows: Vec<Option<String>> =
-            vec![None, Some("junk".to_owned()), Some(current)];
-        stored_rows.extend(
-            (4..=11)
-                .chain([12])
-                .map(|cost| Some(bcrypt_decoy(cost).to_owned())),
-        );
-        for stored in &stored_rows {
-            for password in ["correct horse battery staple", "", long.as_str()] {
-                let did = login_work(&typed(password), stored.as_deref());
-                assert_eq!(did.argon2, [ARGON2_CURRENT], "{stored:?}");
-                assert_eq!(work(&did.bcrypt), 1 << BCRYPT_PARITY_COST, "{stored:?}");
-            }
+        Argon2idHash {
+            params: ARGON2_CURRENT,
+            salt: vec![1; ARGON2_NEW_SALT_LEN],
+            digest: vec![0; ARGON2_NEW_DIGEST_LEN],
         }
-    }
-
-    #[test]
-    fn an_admitted_legacy_row_is_due_a_rewrite_and_a_current_one_is_not() {
-        let secret = typed("hunter2!");
-        let mut kdfs = Counting {
-            matches: true,
-            ..Counting::default()
-        };
-        let (outcome, plan) = run_login(&secret, Some(bcrypt_decoy(10)), &mut kdfs);
-        assert!(matches!(outcome, LoginOutcome::Migrate(_)));
-        assert_eq!(plan.padding(), 10..12);
-        let (outcome, _) = run_login(&secret, Some(&current_row()), &mut kdfs);
-        assert!(matches!(outcome, LoginOutcome::Admitted));
-    }
-
-    #[test]
-    fn the_decoys_are_hashes_at_their_costs() {
-        for cost in 4..=12 {
-            let row = BcryptHash::parse(bcrypt_decoy(cost));
-            assert!(row.is_ok_and(|row| row.cost.get() == cost), "{cost}");
-        }
-        assert!(matches!(
-            LoginHash::parse(&current_row()),
-            Ok(LoginHash::Current(_))
-        ));
+        .encode()
     }
 
     #[test]
@@ -1004,22 +1073,13 @@ mod tests {
             (row(ok, SALT, "AAAA"), R::DigestLength),
             ("$2z$10$abc".to_owned(), R::NotBcrypt),
             (
-                bcrypt_decoy(10).replacen("$10$", "$16$", 1),
+                "$2b$16$ipeDecoySaltValue.....lsGRE8qepf0FfXktOdx965snvxSRqiK".to_owned(),
                 R::CostOverCeiling,
             ),
         ];
         for (stored, expected) in cases {
             assert_eq!(StoredHash::parse(&stored).err(), Some(expected), "{stored}");
         }
-    }
-
-    #[test]
-    fn only_a_current_argon2id_row_takes_part_in_a_login() {
-        let weaker = current_row().replacen("t=2", "t=1", 1);
-        assert_eq!(
-            LoginHash::parse(&weaker).err(),
-            Some(LoginHashRefusal::NotCurrent)
-        );
     }
 
     #[test]
@@ -1074,38 +1134,5 @@ mod tests {
         });
         assert!(unwound.is_err());
         assert!(BUDGET.try_charge_current().is_ok());
-    }
-
-    #[cfg(feature = "db")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_dropped_future_keeps_its_share_until_the_job_ends() {
-        static BUDGET: HashBudget = HashBudget::new(ARGON2_CURRENT.memory_kib);
-        let (release, wait) = std::sync::mpsc::channel::<()>();
-        let (started, running) = std::sync::mpsc::channel::<()>();
-        let Ok(permit) = BUDGET.try_charge_current() else {
-            #[allow(clippy::panic)] // test
-            {
-                panic!("an empty budget")
-            }
-        };
-        let job = join_permitted("test", permit, move |_| {
-            let _ = started.send(());
-            let _ = wait.recv();
-        });
-        let timed = tokio::time::timeout(std::time::Duration::from_millis(50), job).await;
-        assert!(timed.is_err());
-        assert!(running.recv().is_ok());
-        assert!(BUDGET.try_charge_current().is_err());
-        assert!(release.send(()).is_ok());
-        for _ in 0..500 {
-            if BUDGET.try_charge_current().is_ok() {
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        #[allow(clippy::panic)] // test
-        {
-            panic!("the share was never returned")
-        }
     }
 }
