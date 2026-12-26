@@ -4,33 +4,35 @@ exit: 0
   Ipê language - v<VERSION> - https://github.com/ipe-lang/compiler
 
   Development
-    ipe init     --help
-    ipe dev      --help
-    ipe release  --help
+    ipe init     Scaffold a new Ipê project.
+    ipe dev      The development inner loop — build, run, and watch with Debug.* on and no jail.
+    ipe release  Build, run, or eject the production artifact — optimised, Debug.* gated.
 
   Quality
-    ipe type-check  --help
-    ipe lint        --help
-    ipe test        --help
-    ipe verify      --help
+    ipe type-check  Check a program through type inference and lowering, without building or running it.
+    ipe lint        Run extensible static analysis over Ipê source (idiom, consistency, safety-by-convention).
+    ipe test        Build and run the project's tests/Main.ipe, reporting pass/fail.
+    ipe verify      Run the whole project gate: format, type-check, build, then test.
 
   Package authoring
-    ipe login    --help
-    ipe package  --help
+    ipe login    Authorize ipe with GitHub (device flow), store a publish token, and offer to set up a publish signing key.
+    ipe package  Audit a package against the Tier-1 quality gate, publish it to the index, validate an index entry file, or run the index CI's authoritative receiving gate on a submitted entry.
 
   Foreign-function interface (FFI)
-    ipe rust  --help
+    ipe rust  Manage Rust crates as foreign-function dependencies.
 
   Tools
-    ipe doc           --help
-    ipe fmt           --help
-    ipe lsp           --help
-    ipe clean         --help
-    ipe health        --help
-    ipe capabilities  --help
-    ipe diff          --help
-    ipe fix           --help
-    ipe upgrade       --help
-    ipe version       --help
+    ipe doc           Look up documentation, generate API docs (docs.json + Markdown + HTML), query the stdlib, list modules, preview, or check coverage.
+    ipe fmt           Format Ipê source files.
+    ipe lsp           Run the language server over stdio.
+    ipe clean         Remove the project's ipe-owned build output (out/, .ipe/).
+    ipe health        Diagnose the build environment and offer consent-gated setup.
+    ipe capabilities  Report the security capabilities a program exercises, inferred from its code.
+    ipe diff          Compare two package versions' public APIs and report the required semver bump.
+    ipe fix           Apply the compiler's machine-applicable fixes to a source file.
+    ipe upgrade       Self-update ipe to the latest release (re-runs the installer).
+    ipe version       Print the ipe version.
+
+  `ipe <command> --help` shows a command's arguments and options.
 
   If you find any bugs, please report them at https://github.com/ipe-lang/compiler/issues.

@@ -19,8 +19,8 @@ fenced code blocks (```), bullet lists (- / *), ordered lists (1.),
 horizontal rules (---), tables (| ... | separator | ... |),
 blockquotes (> …, nestable to 32 levels).
 
-Inline: **bold**, *italic*, `code`, [text](url), ![alt](url) images,
-trailing-double-space → line break.
+Inline: `**bold**`, `*italic*`, `` `code` ``, `[text](url)`, `![alt](url)`
+images, trailing-double-space → line break.
 
 Not supported (add when needed): footnotes, raw HTML pass-through, math,
 mermaid.
@@ -28,7 +28,7 @@ mermaid.
 Security: the parser never emits raw HTML, scripts, or event handlers —
 every output routes through typed `Ipe.Ui` constructors. Link `href` and
 image `src` become HTML attributes, which the runtime attribute sink
-(`sanitise_url_attr`) validates as the single SSOT guard: it normalises the
+(`sanitise_url_attr`) validates in one place: it normalises the
 scheme (stripping leading and intra-scheme control/whitespace, case) and
 neutralises `javascript:`/`vbscript:`/dangerous `data:` schemes, allowing
 only safe schemes and raster `data:image` URLs, so the output is HTML-safe

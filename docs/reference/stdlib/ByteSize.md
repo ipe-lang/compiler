@@ -10,8 +10,8 @@ A `ByteSize` replaces the bare byte-count `Int` that resource caps took —
 `File.readFileLimit`'s read ceiling and `Cache.withMaxBytes`'s size cap.
 The ONLY ways to build one name their unit at the call site — `bytes`,
 `kib`, `mib` — so a `10` meaning ten mebibytes can never be silently read
-as ten bytes, and the raw byte count a runtime kernel needs is recovered
-explicitly with `toBytes`.
+as ten bytes, and you read the byte count back explicitly with
+`toBytes`.
 
 Every constructor clamps a negative input to zero: a byte cap is a
 non-negative quantity, and a negative ceiling is not a representable value.

@@ -4,38 +4,26 @@
 
 [Back to stdlib index](../stdlib.md)
 
-Ipe.Ffi.Js.CustomElement — the typed JS custom-element boundary (compiled
-source).
+Ipe.Ffi.Js.CustomElement — place a JavaScript custom element in the view.
 
-A custom element owns visual-in-view crossing: a `<custom-tag>` node whose
-down-state is a sealed property and whose up-events are sealed `CustomEvent`s
-folded back into the app's `msg`. Ports (`Ipe.Ffi.Js.send` / `.subscribe`) own
-the imperative, out-of-band crossing; custom elements own the crossing that
-lives in the view tree.
+A custom element is a `<custom-tag>` node that receives its state as a typed
+value and reports events as typed values that become your app's `msg`. Use it
+for visual components that live in the view; use ports (`Ipe.Ffi.Js.send` and
+`.subscribe`) for effects outside the view.
 
-Two members, one per role:
+  * `fromFile "<js-path>"` declares a widget. It is allowed only as the whole
+    body of a definition annotated `CustomElement down up`, with one string
+    literal naming your widget's JavaScript file. `down` is the state type and
+    `up` the event type. The path must stay inside the project; anything else
+    (a non-literal argument, the wrong number of arguments, a missing
+    annotation) is refused with IPE-N0044. Because of this rule it is not a
+    value the module exports.
 
-  * `fromFile "<js-path>"` — the reserved, literal-only constructor. Legal ONLY
-    as the entire body of a binding annotated `CustomElement down up`, applied
-    to a SINGLE string literal naming the author's widget-hook JS file. The two
-    type parameters are the seal (down-state / up-event); the JS source is a
-    value argument, never a type parameter. The literal is cleaned and
-    traversal-checked at build time (the shared `ipe_path_core` seal), and its
-    existence inside the project root is verified at the build stage that owns
-    the root. Any other position, a non-literal argument, a wrong argument
-    count, a bare reference, or a missing / non-`CustomElement` annotation fails
-    closed (IPE-N0044). Recognised structurally by the resolver, so it is not a
-    value binding this module can export.
+  * `node handle state onEvent` places the widget in the view: `handle` comes
+    from `fromFile`, `state` is sent to the element, and `onEvent` turns each
+    decoded event into your `msg`.
 
-  * `node handle state onEvent` — place a typed custom-element widget in the
-    view. `handle` is a `CustomElement down up` produced by `fromFile`; `state`
-    is the sealed down-state; `onEvent` maps a decoded typed up-event into the
-    app's `msg`. Routed through the `Kernel.kernel "CustomElement_node"` alias
-    to the registered custom-element view-node kernel.
-
-The typed transport is shipped: a binding annotated `CustomElement down up`
-lowers to the opaque widget handle. Reachable use discloses the `js-port`
-capability.
+Using a custom element makes the program need the `js-port` capability.
 
 ## `node`
 

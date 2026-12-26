@@ -43,7 +43,7 @@ base64url, so no raw key material is ever representable in the port frame.
 
 The NARROW closed INBOUND port type — deliberately NOT the app's internal
 `Msg`. Every variant the ceremony can push is enumerated, so the fold in the
-high-level layer is EXHAUSTIVE and a refusal, an absent API, or a malformed
+high-level layer is exhaustive and a refusal, an absent API, or a malformed
 ceremony can never be silently mis-mapped: each becomes a typed value.
 
   * `Registered { id, rawId, clientDataJson, attestationObject }` — a

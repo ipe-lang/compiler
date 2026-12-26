@@ -4,6 +4,14 @@
 
 [Back to stdlib index](../stdlib.md)
 
+`Ipe.Ui.Chart` — line, area, bar, sparkline and heatmap charts for `Ipe.Ui`.
+
+`line`, `area` and `bar` draw a list of `Series` (`{ label, color, points }`),
+`sparkline` a list of numbers and `heatmap` a grid of numbers; each returns
+an element drawn as inline SVG. Start from `defaultCfg` and set size and
+options with the `with*` functions. Labels and tooltips are escaped like any
+other text.
+
 ## `Cfg`
 
 ## `defaultCfg`

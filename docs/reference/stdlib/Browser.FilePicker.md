@@ -7,25 +7,22 @@
 Ipe.Browser.FilePicker — open a native file picker and read the chosen file
 as a `data:` URL, over `Ipe.Ffi.Js` ports.
 
-A first-party proof of the per-capability web mechanism: an outbound `JsCmd`
-opens the native `<input type="file">` dialog, and an inbound `JsMsg` carries
-the result — a `PickedFile` record or a typed denial/cancellation. Both cross
-the same seal codec and fail-closed port discipline as every other port; there
-is no second transport.
+An outbound `JsCmd` opens the native `<input type="file">` dialog, and an
+inbound `JsMsg` carries the result — a `PickedFile` record or a typed
+denial/cancellation.
 
-Importing this reserved `Ipe.Browser.<Api>` module discloses `js-port:file`
-(import-derived, keyed on the canonical `Ipe.Browser.FilePicker` path prefix
-via `WebCapability::for_browser_module`, alias-immune); only the top-level
-app's `[capabilities] accepts` set can grant it.
+Importing this module makes the program need the `js-port:file` capability,
+which only the application can grant, in `capabilities.accepts` in
+`package.ipe`.
 
 The two layers:
 
   * `Ipe.Browser.FilePicker.Internals` publishes the closed outbound/inbound
     ADTs and the raw `Ipe.Ffi.Js` wiring.
   * this module is the high-level layer: `pickFile` and `pickImage` each
-    return a `Task Error PickedFile` via the correlated port→Task bridge; a
+    return a `Task Error PickedFile`; a
     user cancellation or a host denial resolves to a typed `Err`. The inbound
-    `case` is EXHAUSTIVE: every variant becomes either an `Ok` or a typed
+    `case` is exhaustive: every variant becomes either an `Ok` or a typed
     `Err`, never a silently dropped frame.
 
 ## `PickedFile`
@@ -42,14 +39,15 @@ pickFile : Task Error PickedFile
 `pickFile` — open a general-purpose file picker dialog, as a
 `Task Error PickedFile`.
 
-Uses the correlated port→Task bridge (`Js.request`). The served JS handler
+The served JS handler
 opens an `<input type="file">` with no MIME filter, reads the selected file
 via `FileReader.readAsDataURL`, and resolves the `Task` with the result. A
 user cancellation resolves to `Err` (cancelled); a host denial or an absent
 File API resolves to the corresponding typed `Err`.
 
 Importing this module discloses `js-port:file`; the app must grant it with
-`accepts = [ JsPort File ]` under [capabilities] in package.ipe.
+`accepts = [ JsPort File ]` in the
+`capabilities` record of `package.ipe`.
 
 ## `pickImage`
 
@@ -75,6 +73,6 @@ picks : (Result Error PickedFile -> msg) -> Sub.Sub msg
 
 The decoder IS the security gate: every inbound value runs through the total,
 bounded seal decoder for the narrow `JsMsg`; a malformed / mismatched frame
-is dropped whole. A decoded `JsMsg` is folded EXHAUSTIVELY into a
+is dropped whole. A decoded `JsMsg` is folded into a
 `Result Error PickedFile`.
 

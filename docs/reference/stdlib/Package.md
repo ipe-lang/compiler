@@ -4,6 +4,18 @@
 
 [Back to stdlib index](../stdlib.md)
 
+`Ipe.Package` — the fields of a `package.ipe` project manifest.
+
+A `package.ipe` binds one value, `package : Package`, to a record. Every
+field is plain data: text, a `Bool`, a list, a choice from a fixed set, or a
+record of these. No field may hold a function or a `Task`, so the toolchain
+reads a manifest without running anything, even before the dependencies are
+resolved.
+
+The record type-checks against this module: a value of the wrong type (such
+as `database = "sqlite"` where a `Database` is wanted) is a type error, and a
+misspelt choice (`Postgress`) is a name error.
+
 ## `Package`
 
 The whole manifest. Only `name` is strictly required; every other field

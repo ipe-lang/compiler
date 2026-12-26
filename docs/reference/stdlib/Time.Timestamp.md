@@ -4,12 +4,11 @@
 
 [Back to stdlib index](../stdlib.md)
 
-Ipe.Time.Timestamp — an opaque instant in time (Layer 3 Ipe source).
+Ipe.Time.Timestamp — an opaque instant in time.
 
 A `Timestamp` represents a single point in time as milliseconds since the
 Unix epoch.  The ONLY way to build one is `fromUnixMillis` (any `Int` is a
-valid instant); the raw millisecond value is recovered for runtime kernels
-via `toUnixMillis`.
+valid instant); `toUnixMillis` reads the millisecond value back.
 
 Because `Timestamp` and `Ipe.Duration` are distinct types, adding two
 instants together or subtracting a format-width from a clock read are

@@ -171,7 +171,7 @@ toInt : String -> Maybe Int
 
 ```ipe
 toInt "42" --> Just 42
-toInt "-7" --> Just -7
+toInt "-7" --> Just (-7)
 toInt "abc" --> Nothing
 ```
 
@@ -185,7 +185,7 @@ toFloat : String -> Maybe Float
 
 ```ipe
 String.toFloat "3.14" --> Just 3.14
-String.toFloat "-0.5" --> Just -0.5
+String.toFloat "-0.5" --> Just (-0.5)
 String.toFloat "abc" --> Nothing
 ```
 

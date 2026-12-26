@@ -7,24 +7,20 @@
 Ipe.Browser.Speech — one-shot speech synthesis and queue control via the
 browser `speechSynthesis` API, over `Ipe.Ffi.Js` ports.
 
-A first-party proof of the per-capability web mechanism spanning BOTH port
-directions: an outbound `JsCmd` (`speak` / `cancel`) triggers the browser
-synthesiser, and an inbound `JsMsg` carries the outcome — a completion or a
-typed error. Both cross the same seal codec and fail-closed port discipline as
-every other port; there is no second transport.
+An outbound `JsCmd` (`speak` / `cancel`) triggers the browser synthesiser,
+and an inbound `JsMsg` carries the outcome — a completion or a typed error.
 
-Importing this reserved `Ipe.Browser.<Api>` module discloses `js-port:speech`
-(import-derived, keyed on the canonical `Ipe.Browser.Speech` path prefix via
-`WebCapability::for_browser_module`, alias-immune); only the top-level app's
-`[capabilities] accepts` set can grant it.
+Importing this module makes the program need the `js-port:speech`
+capability, which only the application can grant, in `capabilities.accepts`
+in `package.ipe`.
 
 The two layers:
 
   * `Ipe.Browser.Speech.Internals` publishes the closed outbound/inbound ADTs,
     the `Options` record, and the raw `Ipe.Ffi.Js` wiring.
   * this module is the high-level layer: `speak` returns a `Task Error ()` via
-    the correlated port→Task bridge; `cancel` is fire-and-forget `Cmd`-shaped;
-    `outcomes` is the inbound subscription. The inbound `case` is EXHAUSTIVE:
+    the returned `Task`; `cancel` is fire-and-forget `Cmd`-shaped;
+    `outcomes` is the inbound subscription. The inbound `case` is exhaustive:
     every variant becomes either an `Ok` or a typed `Err`, never a silently
     dropped frame.
 
@@ -50,7 +46,7 @@ speak : String -> Options -> Task Error ()
 `speak text opts` — synthesise `text` with the given options, as a
 `Task Error ()`.
 
-Uses the correlated port→Task bridge (`Js.request`). The served JS handler
+The served JS handler
 calls `speechSynthesis.cancel()` (to clear any queued utterance), constructs
 a `SpeechSynthesisUtterance`, applies `opts`, and calls
 `speechSynthesis.speak()`. The `Task` resolves with `()` on the `onend`
@@ -58,7 +54,8 @@ event and with a typed `Err` on `onerror` or when `speechSynthesis` is
 absent. No eval, no innerHTML.
 
 Importing this module discloses `js-port:speech`; the app must grant it with
-`accepts = [ JsPort Speech ]` under [capabilities] in package.ipe.
+`accepts = [ JsPort Speech ]` in the
+`capabilities` record of `package.ipe`.
 
 ## `cancel`
 
@@ -82,5 +79,5 @@ outcomes : (Result Error () -> msg) -> Sub.Sub msg
 
 The decoder IS the security gate: every inbound value runs through the total,
 bounded seal decoder for the narrow `JsMsg`; a malformed / mismatched frame is
-dropped whole. A decoded `JsMsg` is folded EXHAUSTIVELY into a `Result Error ()`.
+dropped whole. A decoded `JsMsg` is folded into a `Result Error ()`.
 

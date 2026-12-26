@@ -4,7 +4,10 @@
 
 [Back to stdlib index](../stdlib.md)
 
-Ipe.Io — standard-I/O effect kernels.
+Ipe.Io — read from standard input and write to standard output and error.
+
+Every function returns a `Task`: nothing is read or written until the task
+runs.
 
 ## `readLine`
 

@@ -4,6 +4,37 @@
 
 [Back to stdlib index](../stdlib.md)
 
+`Ipe.Url.Parser` — turn the path and query of a `Url` into typed values.
+
+A `Pattern` describes one route: fixed segments (`s`), `string` and `int`
+captures, joined with `slash`, with `top` for `/` and `withQuery` for query
+keys. `parse` returns `Just` the captured values when the whole URL matches,
+and `Nothing` otherwise. A pattern is plain data: you build the route value
+from the captures yourself.
+
+```ipe
+import Ipe.Url exposing (Url)
+import Ipe.Url.Parser as Parser
+
+type Route
+    = Home
+    | BlogPost Int
+
+router : Url -> Maybe Route
+router url =
+    case Parser.parse Parser.top url of
+        Just _ ->
+            Just Home
+
+        Nothing ->
+            Parser.parse (Parser.slash (Parser.s "blog") Parser.int) url
+                |> Maybe.andThen Parser.firstInt
+                |> Maybe.map BlogPost
+```
+
+The segment names follow elm/url's `Url.Parser`. Unlike it, a pattern carries
+no constructor functions.
+
 ## `Pattern`
 
 A route pattern: the ordered path matchers plus the query keys to read.
@@ -47,6 +78,8 @@ not match (fails closed).
 s : String -> Pattern
 ```
 
+`s segment` — match one exact static path segment, contributing nothing.
+
 ## `slash`
 
 ```ipe
@@ -80,17 +113,34 @@ a path pattern: the key's value is captured after the path captures.
 query : String -> Query
 ```
 
+`query key` — name a query key to read; its value threads into `queries` as
+the next `Maybe String` capture (`Nothing` when absent).
+
 ## `parse`
 
 ```ipe
 parse : Pattern -> Url -> Maybe Captures
 ```
 
+`parse pattern url` — match a pattern against a typed `Url`, yielding its
+ordered `Captures` on a TOTAL match (every path segment consumed), `Nothing`
+otherwise.
+
+The `Url`'s path is split into segments and its query into pairs exactly once,
+over the already-parsed value; the parser never sees a raw string.  Each
+segment and each query key/value is percent-decoded at this boundary (once),
+so matchers and capture readers see the decoded form the module promises.  A
+malformed percent-escape in the path or query fails closed: `parse` yields
+`Nothing` rather than matching against, or capturing, the raw encoded text.
+
 ## `firstString`
 
 ```ipe
 firstString : Captures -> Maybe String
 ```
+
+The first `String` capture of a match, or `Nothing` when the pattern
+captured no string.
 
 ## `firstInt`
 

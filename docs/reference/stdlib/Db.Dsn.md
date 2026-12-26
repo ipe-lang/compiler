@@ -5,11 +5,11 @@
 [Back to stdlib index](../stdlib.md)
 
 Ipe.Db.Dsn — a typed, opaque database connection descriptor
-(parse-don't-validate,).
+(parse, don't validate).
 
 `Dsn` is opaque and reserved: the ONLY ways to obtain one are `parse` (from a
 full DSN URL string) and `build` (from typed parts). Both enforce the same
-fail-closed invariants in the runtime kernel (`parse` on URL text, `build` on
+checks (`parse` on URL text, `build` on
 literal parts), so a `Dsn` value is a proof that the descriptor passed every
 check — an invalid DSN is a typed `Err`, never a silently-accepted,
 re-injectable value.

@@ -4,10 +4,43 @@
 
 [Back to stdlib index](../stdlib.md)
 
-The `Maybe` type and its `Just` / `Nothing` constructors are kernel-anchored
-so the type system and the runtime representation stay in lockstep; each
-combinator below is a point-free `Kernel.kernel` alias to its registered
-runtime implementation.
+`Ipe.Maybe` — work with values that may be absent.
+
+A `Maybe a` is either `Just a` (a value is present) or `Nothing` (it is
+absent). It is how Ipê represents "there might not be an answer" without a
+null: a function that can fail to produce a value returns a `Maybe`, and the
+caller must handle both cases before using the value. `List.head`, for
+example, returns `Maybe a` because an empty list has no first element.
+
+The functions here transform and combine `Maybe` values so you rarely need
+to `case` on them by hand: `map` changes the value inside a `Just`,
+`andThen` chains a step that may itself be absent, and `withDefault`
+supplies a fallback when the value is missing.
+
+Reach for `Maybe` when "no value" is a normal answer and needs no
+explanation: an empty list, a missing key, text that is not a number. When
+the caller needs to know why there is no value, return `Result` instead,
+whose `Err` carries the reason. `map2` to `map5` combine several optional
+values into one, which is `Nothing` as soon as any of them is, and
+`combine` does the same for a whole list of them.
+
+```ipe
+import Ipe.List as List
+
+firstEven : List Int -> Int
+firstEven numbers =
+    List.find (\n -> modBy 2 n == 0) numbers
+        |> Maybe.withDefault 0
+
+firstEven [ 1, 3, 4, 7 ] --> 4
+firstEven [ 1, 3, 5 ] --> 0
+```
+
+`Maybe a`, `Just`, and `Nothing` are built in — no import brings them into
+scope, though `exposing (Maybe(..))` on an import of this module lets you
+write the constructors unqualified.
+
+See also: `Ipe.Result` (a failure that also carries an error), `Ipe.List`.
 
 ## `withDefault`
 

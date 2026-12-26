@@ -4,18 +4,16 @@
 
 [Back to stdlib index](../stdlib.md)
 
-Ipe.Dict — string-keyed associative map.
+Ipe.Dict — a map from keys to values.
 
 A `Dict k v` maps keys of type `k` to values of type `v`. Every key is
-unique: inserting the same key twice replaces the earlier value. Looking up
-a missing key returns `Nothing`; looking up a present key returns `Just v`.
+unique: inserting the same key again replaces its value. `get` returns
+`Nothing` for a missing key.
 
-At runtime the underlying store uses stringified keys. The key type must be
-`Int`, `Char`, `String`, or `Bool` (it round-trips faithfully); a `Float`,
-list, tuple, record, or function key is rejected.
-When the inferred key type is `Dict Int v`, the compiler routes conversion
-functions through a typed variant so integer keys stay integers after a
-`toList`/`fromList` round-trip.
+A key is an `Int`, `Char`, `String`, or `Bool`; a `Float`, list, tuple,
+record, or function key is rejected. Every traversal (`keys`, `values`,
+`toList`, `foldl`) visits entries in ascending key order, and `foldr` in
+descending order, so results never depend on insertion order.
 
 Example:
 
@@ -214,9 +212,7 @@ strings); the compiler routes the call through a typed kernel variant
 that preserves the key type.
 
 ```ipe
-Dict.fromList [ ( "b", 2 ), ( "a", 1 ) ]
-    |> Dict.toList
--- == [ ( "a", 1 ), ( "b", 2 ) ]   (ascending key order)
+Dict.toList (Dict.fromList [ ( "b", 2 ), ( "a", 1 ) ]) --> [ ( "a", 1 ), ( "b", 2 ) ]
 ```
 
 ## `fromList`
@@ -262,11 +258,12 @@ foldl : (k -> v -> a -> a) -> a -> Dict k v -> a
 
 `foldl f acc d` — accumulate over every `( key, value )` pair in
 ascending key order.
+The step below prepends each key, so the last one visited comes first.
 
 ```ipe
-Dict.fromList [ ( "a", 1 ), ( "b", 2 ), ( "c", 3 ) ]
-    |> Dict.foldl (\_ v total -> total + v) 0
---> 6
+Dict.fromList [ ( "b", 2 ), ( "c", 3 ), ( "a", 1 ) ]
+    |> Dict.foldl (\k _ visited -> k :: visited) []
+--> [ "c", "b", "a" ]
 ```
 
 ## `foldr`
@@ -277,11 +274,12 @@ foldr : (k -> v -> a -> a) -> a -> Dict k v -> a
 
 `foldr f acc d` — accumulate over every `( key, value )` pair in
 descending key order.
+The step below prepends each key, so the last one visited comes first.
 
 ```ipe
-Dict.fromList [ ( "a", 1 ), ( "b", 2 ) ]
-    |> Dict.foldr (\k _ names -> k :: names) []
--- == [ "b", "a" ]   (descending key order)
+Dict.fromList [ ( "b", 2 ), ( "c", 3 ), ( "a", 1 ) ]
+    |> Dict.foldr (\k _ visited -> k :: visited) []
+--> [ "a", "b", "c" ]
 ```
 
 ## `union`

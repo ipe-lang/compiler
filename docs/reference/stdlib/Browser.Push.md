@@ -14,10 +14,9 @@ from the shell's native push service (APNs or FCM). Either way it reaches the
 app as one opaque `Subscription` with one canonical text, `subscriptionText`,
 which the app posts to its server.
 
-Importing this reserved `Ipe.Browser.<Api>` module discloses `js-port:push`
-(import-derived, keyed on the canonical `Ipe.Browser.Push` path prefix via
-`WebCapability::for_browser_module`, alias-immune); only the top-level app's
-`[capabilities] accepts` set can grant it.
+Importing this module makes the program need the `js-port:push` capability,
+which only the application can grant, in `capabilities.accepts` in
+`package.ipe`.
 
 The two layers:
 

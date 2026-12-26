@@ -8,16 +8,12 @@ Ipe.Browser.Gamepad — a session-stream delivering gamepad connect/disconnect
 events and polled button/axis state frames, typed records, over `Ipe.Ffi.Js`
 ports.
 
-A first-party proof of the per-capability web mechanism spanning BOTH port
-directions: an outbound `JsCmd` starts or stops the gamepad watch, and
-inbound `JsMsg` frames carry connect/disconnect events and polled state
-snapshots. Both cross the same seal codec and fail-closed port discipline as
-every other port; there is no second transport.
+An outbound `JsCmd` starts or stops the gamepad watch, and inbound `JsMsg`
+frames carry connect/disconnect events and polled state snapshots.
 
-Importing this reserved `Ipe.Browser.<Api>` module discloses `js-port:gamepad`
-(import-derived, keyed on the canonical `Ipe.Browser.Gamepad` path prefix via
-`WebCapability::for_browser_module`, alias-immune); only the top-level app's
-`[capabilities] accepts` set can grant it.
+Importing this module makes the program need the `js-port:gamepad`
+capability, which only the application can grant, in `capabilities.accepts`
+in `package.ipe`.
 
 The two layers:
 
@@ -25,7 +21,7 @@ The two layers:
   * this module is the high-level layer: `watch` starts the continuous stream
     as an outbound `Cmd`, `stopWatch` ends it, and `events` is the inbound
     subscription folding the narrow `JsMsg` into a typed `GamepadEvent`. The
-    inbound `case` is EXHAUSTIVE: an unavailability becomes a typed variant,
+    inbound `case` is exhaustive: an unavailability becomes a typed variant,
     never a silently dropped frame.
 
 ## `GamepadEvent`
@@ -58,7 +54,8 @@ on each frame. A missing Gamepad API replies immediately with `Unavailable`
 rather than silently failing.
 
 Importing this module discloses `js-port:gamepad`; the app must grant it with
-`accepts = [ JsPort Gamepad ]` under [capabilities] in package.ipe.
+`accepts = [ JsPort Gamepad ]` in the
+`capabilities` record of `package.ipe`.
 
 ## `stopWatch`
 
@@ -79,6 +76,6 @@ events : (GamepadEvent -> msg) -> Sub.Sub msg
 
 The decoder IS the security gate: every inbound value runs through the total,
 bounded seal decoder for the narrow `JsMsg`; a malformed / mismatched frame is
-dropped whole. A decoded `JsMsg` is folded EXHAUSTIVELY into a `GamepadEvent`
+dropped whole. A decoded `JsMsg` is folded into a `GamepadEvent`
 — every variant is covered, so no gamepad event can ever be silently dropped.
 

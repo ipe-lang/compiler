@@ -7,6 +7,9 @@ Each module listed below links to a detail page with the full documentation and 
 ## Modules
 
 - [Analytics](#analytics)
+- [App](#app)
+- [Auth](#auth)
+- [Auth.Revocation](#authrevocation)
 - [Basics](#basics)
 - [Bitwise](#bitwise)
 - [Browser.Battery](#browserbattery)
@@ -70,12 +73,17 @@ Each module listed below links to a detail page with the full documentation and 
 - [Color.Ansi](#coloransi)
 - [Compression](#compression)
 - [Config](#config)
+- [Console](#console)
 - [Crypto](#crypto)
 - [Css](#css)
+- [CssSafety](#csssafety)
 - [Csv](#csv)
+- [Db](#db)
 - [Db.Codec](#dbcodec)
+- [Db.Decode](#dbdecode)
 - [Db.Dsn](#dbdsn)
 - [Db.Location](#dblocation)
+- [Db.Sql](#dbsql)
 - [Db.Store](#dbstore)
 - [Db.Store.Unsafe](#dbstoreunsafe)
 - [Db.Unsafe](#dbunsafe)
@@ -92,12 +100,24 @@ Each module listed below links to a detail page with the full documentation and 
 - [Ffi.Kernel](#ffikernel)
 - [Ffi.Rust](#ffirust)
 - [File](#file)
+- [Host](#host)
 - [Html](#html)
 - [Html.Attributes](#htmlattributes)
+- [Html.Events](#htmlevents)
 - [Html.Unsafe](#htmlunsafe)
 - [Http](#http)
+- [Http.Middleware](#httpmiddleware)
+- [Http.RateLimit](#httpratelimit)
+- [Http.Server](#httpserver)
+- [Http.Server.Stream](#httpserverstream)
+- [Http.Server.WebSocket](#httpserverwebsocket)
 - [Http.StatusCode](#httpstatuscode)
+- [Http.Stream](#httpstream)
 - [Io](#io)
+- [Json.Decode](#jsondecode)
+- [Json.Decode.Pipeline](#jsondecodepipeline)
+- [Json.Encode](#jsonencode)
+- [Jwt](#jwt)
 - [Length](#length)
 - [Level](#level)
 - [List](#list)
@@ -119,11 +139,31 @@ Each module listed below links to a detail page with the full documentation and 
 - [Regex](#regex)
 - [Remote](#remote)
 - [Result](#result)
+- [Secret](#secret)
 - [Secret.Unsafe](#secretunsafe)
+- [Server](#server)
+- [Server.Http](#serverhttp)
+- [Server.Middleware](#servermiddleware)
+- [Server.RateLimit](#serverratelimit)
+- [Server.Stream](#serverstream)
+- [Server.WebSocket](#serverwebsocket)
 - [Set](#set)
 - [String](#string)
 - [System](#system)
 - [Task](#task)
+- [Tea.Cli](#teacli)
+- [Tea.Cli.Cmd](#teaclicmd)
+- [Tea.Cli.Sub](#teaclisub)
+- [Tea.Tui](#teatui)
+- [Tea.Tui.Cmd](#teatuicmd)
+- [Tea.Tui.Sub](#teatuisub)
+- [Tea.Web](#teaweb)
+- [Tea.Web.Cmd](#teawebcmd)
+- [Tea.Web.PubSub](#teawebpubsub)
+- [Tea.Web.Sub](#teawebsub)
+- [Tea.Worker](#teaworker)
+- [Tea.Worker.Cmd](#teaworkercmd)
+- [Tea.Worker.Sub](#teaworkersub)
 - [Test](#test)
 - [Time](#time)
 - [Time.Timestamp](#timetimestamp)
@@ -131,11 +171,18 @@ Each module listed below links to a detail page with the full documentation and 
 - [Tuple](#tuple)
 - [Ui](#ui)
 - [Ui.Animation](#uianimation)
+- [Ui.Background](#uibackground)
+- [Ui.Border](#uiborder)
 - [Ui.Cells](#uicells)
 - [Ui.Chart](#uichart)
 - [Ui.Cli](#uicli)
 - [Ui.Events](#uievents)
+- [Ui.Font](#uifont)
 - [Ui.Grid](#uigrid)
+- [Ui.Input](#uiinput)
+- [Ui.Keyed](#uikeyed)
+- [Ui.Lazy](#uilazy)
+- [Ui.Region](#uiregion)
 - [Ui.Responsive](#uiresponsive)
 - [Ui.Transform](#uitransform)
 - [Ui.Transition](#uitransition)
@@ -185,11 +232,23 @@ Ipe.Analytics — typed, consent-gated product analytics.
 | `recent` | `recent db store limit` — the `limit` most-recently recorded events, |
 | `encodePropValue` | Encode one `PropValue` to a JSON `Value`. `PPii` → `"[redacted]"`, |
 
+## App
+
+A kernel module: `ipe doc Ipe.App` lists its types and values.
+
+## Auth
+
+A kernel module: `ipe doc Ipe.Auth` lists its types and values.
+
+## Auth.Revocation
+
+A kernel module: `ipe doc Ipe.Auth.Revocation` lists its types and values.
+
 ## Basics
 
 [Full reference](stdlib/Basics.md)
 
-Ipe.Basics — the implicit prelude, imported into every module.
+Ipe.Basics — the prelude, imported into every module.
 
 | Export | Summary |
 |--------|----------|
@@ -1071,7 +1130,7 @@ Ipe.Char — single-character helpers.
 
 [Full reference](stdlib/Codec.md)
 
-Ipe.Codec — one invariant codec that drives BOTH the JSON direction and the
+Ipe.Codec — describe a type's JSON form and database columns once.
 
 | Export | Summary |
 |--------|----------|
@@ -1102,6 +1161,7 @@ Ipe.Codec — one invariant codec that drives BOTH the JSON direction and the
 | `var1` | A one-argument variant. `project` recognises this arm and yields its |
 | `var2` | A two-argument variant. |
 | `var3` | A three-argument variant. |
+| `auto` | `auto witness` — the codec of a record, derived at compile time. |
 
 ## Color
 
@@ -1206,7 +1266,7 @@ Ipe.Config — typed TOML/YAML/JSON decoders.
 |--------|----------|
 | `Decoder` | Opaque decoder.  Construct with the combinators below. |
 | `string` | (no summary) |
-| `int` | (no summary) |
+| `int` | `int` decodes a whole number in the 64-bit `Int` range.  A number written |
 | `float` | (no summary) |
 | `bool` | (no summary) |
 | `nullable` | `nullable decoder` — like `decoder`, but `Nothing` on null / |
@@ -1234,11 +1294,15 @@ Ipe.Config — typed TOML/YAML/JSON decoders.
 | `decodeJson` | Run a decoder against a JSON document.  Alias for |
 | `loadFromFile` | `loadFromFile path decoder` — read `path` (a validated `Path`, |
 
+## Console
+
+A kernel module: `ipe doc Ipe.Console` lists its types and values.
+
 ## Crypto
 
 [Full reference](stdlib/Crypto.md)
 
-Ipe.Crypto — cryptographic primitives.
+Ipe.Crypto — hashes, message authentication, and authenticated encryption.
 
 | Export | Summary |
 |--------|----------|
@@ -1246,17 +1310,17 @@ Ipe.Crypto — cryptographic primitives.
 | `sha512` | The SHA-512 digest of the bytes. |
 | `sha1` | The SHA-1 digest of the bytes. |
 | `md5` | The MD5 digest of the bytes. |
-| `rsaSha256Sign` | (no summary) |
-| `rsaSha256Verify` | (no summary) |
-| `constantTimeEqual` | (no summary) |
+| `rsaSha256Sign` | `rsaSha256Sign privateKey message` — sign a message with RSA (PKCS#1 v1.5, |
+| `rsaSha256Verify` | `rsaSha256Verify publicKey message signature` — `True` exactly when the |
+| `constantTimeEqual` | Compare two strings without leaking, through timing, where they differ. Use |
 | `aesGcmEncrypt` | `aesGcmEncrypt key plaintext` — AES-256-GCM encrypt with a typed `Key`. |
 | `aesGcmDecrypt` | `aesGcmDecrypt key ciphertext` — AES-256-GCM decrypt with a typed `Key`. |
 | `chacha20Encrypt` | `chacha20Encrypt key plaintext` — ChaCha20-Poly1305 encrypt with a typed `Key`. |
 | `chacha20Decrypt` | `chacha20Decrypt key ciphertext` — ChaCha20-Poly1305 decrypt with a typed `Key`. |
 | `aesKeyFromPassword` | Derive an AES-256 `Key` from a password + salt string. |
 | `chachaKeyFromPassword` | Derive a ChaCha20 `Key` from a password + salt string. |
-| `randomBytes` | (no summary) |
-| `randomToken` | (no summary) |
+| `randomBytes` | `randomBytes n` draws `n` bytes from the system's secure random source and |
+| `randomToken` | `randomToken n` draws `n` secure random bytes and gives them as URL-safe |
 | `Digest` | An opaque hash output, tagged with the algorithm that produced it. |
 | `digestToBytes` | The raw output bytes of a digest (32 for `sha256`, 64 for `sha512`, 20 |
 | `digestToHex` | The output of a digest rendered as lowercase hex. |
@@ -1274,7 +1338,7 @@ Ipe.Crypto — cryptographic primitives.
 
 [Full reference](stdlib/Css.md)
 
-Ipe.Css — the typed stylesheet DSL, compiled pure Ipê source.
+Ipe.Css — write stylesheets as typed values.
 
 | Export | Summary |
 |--------|----------|
@@ -1463,6 +1527,10 @@ Ipe.Css — the typed stylesheet DSL, compiled pure Ipê source.
 | `stylesheet` | (no summary) |
 | `styles` | (no summary) |
 
+## CssSafety
+
+A kernel module: `ipe doc Ipe.CssSafety` lists its types and values.
+
 ## Csv
 
 [Full reference](stdlib/Csv.md)
@@ -1481,6 +1549,10 @@ Ipe.Csv — CSV encode + decode.
 | `encodeWithDelimiter` | `encodeWithDelimiter delim csv` — like `encode` but with a |
 | `parseStreamFromFile` | `parseStreamFromFile path` — stream-read a CSV file at the |
 
+## Db
+
+A kernel module: `ipe doc Ipe.Db` lists its types and values.
+
 ## Db.Codec
 
 [Full reference](stdlib/Db.Codec.md)
@@ -1492,6 +1564,10 @@ Ipe.Db.Codec — the seam that turns one `Ipe.Codec.Codec a` into a database
 | `codecToBinds` | Project a value through its codec to the `(column, SqlValue)` binds a row |
 | `codecFromRow` | Rebuild a value from a database row through its codec. The row maps each |
 | `toSqlValue` | Project a SCALAR-shaped value through its codec to one bound `SqlValue`. |
+
+## Db.Decode
+
+A kernel module: `ipe doc Ipe.Db.Decode` lists its types and values.
 
 ## Db.Dsn
 
@@ -1527,6 +1603,10 @@ Ipe.Db.Location — the typed location `Db.open` opens.
 | `file` | `file mode path` — the SQLite file at `path`, opened under `mode`. |
 | `memory` | `memory` — a fresh private in-memory SQLite database. Each `Db.open` of it |
 | `dsn` | `dsn descriptor` — the database a parsed `Dsn` names. |
+
+## Db.Sql
+
+A kernel module: `ipe doc Ipe.Db.Sql` lists its types and values.
 
 ## Db.Store
 
@@ -1565,12 +1645,12 @@ Ipe.Db.Store — typed, injection-safe persistence over the audited `Ipe.Db`.
 | `compositePrimaryKey3` | `compositePrimaryKey3 first second third draft` — make the three |
 | `primaryKeyNamed` | `primaryKeyNamed column draft` — the string form of `primaryKey`: mark the |
 | `compositePrimaryKeyNamed` | `compositePrimaryKeyNamed columns draft` — the string form of |
-| `serialNamed` | (no summary) |
-| `uniqueNamed` | (no summary) |
-| `defaultNowNamed` | (no summary) |
-| `defaultTextNamed` | (no summary) |
-| `defaultIntNamed` | (no summary) |
-| `touchOnUpdateNamed` | (no summary) |
+| `serialNamed` | `serial` with the column named by a string, for a raw-column draft that has |
+| `uniqueNamed` | `unique` with the column named by a string, for a raw-column draft that has |
+| `defaultNowNamed` | `defaultNow` with the column named by a string, for a raw-column draft that has |
+| `defaultTextNamed` | `defaultText` with the column named by a string, for a raw-column draft that has |
+| `defaultIntNamed` | `defaultInt` with the column named by a string, for a raw-column draft that has |
+| `touchOnUpdateNamed` | `touchOnUpdate` with the column named by a string, for a raw-column draft that has |
 | `index` | `index columns draft` — declare a non-unique performance index over one or |
 | `indexNamed` | `indexNamed name columns draft` — declare a non-unique performance index |
 | `tableName` | The store's current table name (reflects any `renameTable` ops applied). |
@@ -1671,7 +1751,7 @@ Ipe.Db.Store — typed, injection-safe persistence over the audited `Ipe.Db`.
 | `claimEquals` | `claimEquals key value` — a principal-side leaf that admits every row when the |
 | `correlate` | `correlate shareColumn rowColumn` — the column=column correlation leaf of an |
 | `existsIn` | `existsIn shares lambda` — a correlated-subquery row-security predicate over |
-| `existsInNamed` | (no summary) |
+| `existsInNamed` | `existsIn` with the two related columns named by strings: the shared store's |
 | `readOnly` | `readOnly p` — a read-only policy: `read = p`, every write scoped to `never` |
 | `alsoInsert` | `alsoInsert p base` — open the insert path of `base` to `p` (deliberately |
 | `alsoUpdate` | `alsoUpdate p base` — open the update path of `base` to `p`. |
@@ -1683,9 +1763,9 @@ Ipe.Db.Store — typed, injection-safe persistence over the audited `Ipe.Db`.
 | `mask` | `mask accessor pred policy` — refine `policy` so the accessor-named column |
 | `andPolicy` | `andPolicy extra base` — compose two policies: conjoin each operation's |
 | `secured` | `secured policy draft` — classify `draft` by attaching `policy`, or fail |
-| `ownerColumnNamed` | (no summary) |
-| `immutableNamed` | (no summary) |
-| `maskNamed` | (no summary) |
+| `ownerColumnNamed` | `ownerColumn` with the column named by a string. Prefer `ownerColumn`, whose |
+| `immutableNamed` | `immutable` with the column named by a string. Prefer `immutable`, whose |
+| `maskNamed` | `mask` with the column named by a string. Prefer `mask`, whose `.field` |
 | `explain` | `explain policy` — a human-readable rendering of the (simplified) policy, one |
 | `allAs` | `allAs principal db secured` — read every row the policy admits for |
 | `getAs` | `getAs principal db secured keyValue` — read the single row whose primary |
@@ -1724,7 +1804,7 @@ Ipe.Db.Store.Unsafe — the raw, string-named query leaves and column-spec
 
 [Full reference](stdlib/Db.Unsafe.md)
 
-Ipe.Db.Unsafe — the raw-SQL and untyped-column-read escape hatches for
+Ipe.Db.Unsafe — the raw-SQL and unchecked-read escape hatches for
 
 | Export | Summary |
 |--------|----------|
@@ -1802,7 +1882,7 @@ Ipe.Decimal — arbitrary-precision decimal arithmetic.
 
 [Full reference](stdlib/Dict.md)
 
-Ipe.Dict — string-keyed associative map.
+Ipe.Dict — a map from keys to values.
 
 | Export | Summary |
 |--------|----------|
@@ -1952,7 +2032,7 @@ Ipe.Ffi.Js — the raw typed transport across the Ipê↔JS seam (ports).
 
 [Full reference](stdlib/Ffi.Js.CustomElement.md)
 
-Ipe.Ffi.Js.CustomElement — the typed JS custom-element boundary (compiled
+Ipe.Ffi.Js.CustomElement — place a JavaScript custom element in the view.
 
 | Export | Summary |
 |--------|----------|
@@ -2008,11 +2088,15 @@ Ipe.File -- filesystem I/O.
 | `copy` | (no summary) |
 | `rename` | (no summary) |
 
+## Host
+
+A kernel module: `ipe doc Ipe.Host` lists its types and values.
+
 ## Html
 
 [Full reference](stdlib/Html.md)
 
-Ipe.Html — HTML element builders.
+Ipe.Html — build HTML as typed values.
 
 | Export | Summary |
 |--------|----------|
@@ -2112,6 +2196,8 @@ Ipe.Html — HTML element builders.
 
 [Full reference](stdlib/Html.Attributes.md)
 
+`Ipe.Html.Attributes` — the attributes of `Ipe.Html` elements.
+
 | Export | Summary |
 |--------|----------|
 | `attribute` | `attribute key value` — a plain `key="value"` HTML attribute. The one |
@@ -2134,7 +2220,7 @@ Ipe.Html — HTML element builders.
 | `style` | (no summary) |
 | `title` | (no summary) |
 | `autocomplete` | (no summary) |
-| `Method` | (no summary) |
+| `Method` | The HTTP method an HTML form submits with. A browser sends a form only as |
 | `method` | `method m` — the form's `method` attribute, rendered as `method="get"` or |
 | `action` | `action target` — the form's `action` attribute over a safe `LinkTarget` |
 | `checked` | (no summary) |
@@ -2144,25 +2230,25 @@ Ipe.Html — HTML element builders.
 | `multiple` | (no summary) |
 | `selected` | (no summary) |
 | `autofocus` | `autofocus True` — a control with `autofocus` takes focus at load, and |
-| `tabindex` | (no summary) |
+| `tabindex` | `tabindex n` — the `tabindex` attribute, rendered as its decimal string. |
 | `rows` | `rows n` — the `<textarea>` `rows` attribute, rendered as its decimal |
-| `Role` | (no summary) |
+| `Role` | The WAI-ARIA role vocabulary — a closed sum over the roles an author sets on |
 | `role` | `role r` — the `role` attribute over the closed `Role` vocabulary. A raw |
 | `AriaLive` | The closed value set for `aria-live` — how urgently a live region's updates |
 | `AriaCurrent` | The closed value set for `aria-current` — which item in a set is the current |
 | `AriaTristate` | The closed tri-state for `aria-checked` / `aria-pressed` — a toggle that is |
 | `AriaHaspopup` | The closed value set for `aria-haspopup` — the kind of popup an element |
 | `AriaInvalid` | The closed value set for `aria-invalid` — whether a field's value fails |
-| `ariaLabel` | (no summary) |
+| `ariaLabel` | `ariaLabel s` — a short accessible name for an element that has no visible |
 | `ariaLabelledby` | `ariaLabelledby ids` — the accessible name sourced from other element(s) by |
 | `ariaDescribedby` | `ariaDescribedby ids` — a longer description sourced from other element(s) |
 | `ariaControls` | `ariaControls ids` — the element(s) this control governs, by `id` |
-| `ariaHidden` | (no summary) |
+| `ariaHidden` | `ariaHidden on` — hides an element (and its subtree) from assistive tech |
 | `ariaExpanded` | `ariaExpanded on` — whether a disclosure control's target is expanded. |
 | `ariaDisabled` | `ariaDisabled on` — whether an element is perceivable but disabled. |
 | `ariaSelected` | `ariaSelected on` — whether a selectable item (tab, option) is selected. |
 | `ariaRequired` | `ariaRequired on` — whether user input is required before submission. |
-| `ariaPressed` | (no summary) |
+| `ariaPressed` | `ariaPressed state` — a toggle button's pressed state (on/off/mixed). |
 | `ariaModal` | `ariaModal on` — whether a dialog is modal (content outside it is inert). |
 | `ariaBusy` | `ariaBusy on` — whether an element is being updated and not yet stable. |
 | `ariaChecked` | `ariaChecked state` — a checkbox/radio/switch checked state (on/off/mixed). |
@@ -2170,16 +2256,20 @@ Ipe.Html — HTML element builders.
 | `ariaLive` | `ariaLive urgency` — how a live region's updates are announced |
 | `ariaCurrent` | `ariaCurrent which` — which item in a set is the current one. |
 | `ariaHaspopup` | `ariaHaspopup kind` — the kind of popup an element triggers. |
-| `ariaValuemin` | (no summary) |
+| `ariaValuemin` | `ariaValuemin n` — the minimum value of a range widget (slider, spinbutton). |
 | `ariaValuemax` | `ariaValuemax n` — the maximum value of a range widget. |
 | `ariaValuenow` | `ariaValuenow n` — the current value of a range widget. |
 | `ariaValuetext` | `ariaValuetext s` — a human-readable text alternative for a range widget's |
+
+## Html.Events
+
+A kernel module: `ipe doc Ipe.Html.Events` lists its types and values.
 
 ## Html.Unsafe
 
 [Full reference](stdlib/Html.Unsafe.md)
 
-Ipe.Html.Unsafe — the trusted-HTML / inline-script escape hatch.
+Ipe.Html.Unsafe — the raw-HTML and inline-script escape hatch.
 
 | Export | Summary |
 |--------|----------|
@@ -2190,34 +2280,54 @@ Ipe.Html.Unsafe — the trusted-HTML / inline-script escape hatch.
 
 [Full reference](stdlib/Http.md)
 
-Ipe.Http — outbound HTTP client.
+`Ipe.Http` — call other services over HTTP and HTTPS.
 
 | Export | Summary |
 |--------|----------|
-| `HttpMethod` | Closed set of HTTP methods.  Use constructors directly in client code; |
-| `HttpRequest` | (no summary) |
-| `HttpResponse` | (no summary) |
-| `RedirectPolicy` | Redirect behaviour for an outbound request.  `NoRedirects` prevents all |
-| `defaultRequest` | `defaultRequest url` — the primary request constructor. Takes an |
-| `defaultRequestFromString` | `defaultRequestFromString raw` — the MARKED parse-at-the-boundary helper |
-| `get` | `get url` — outbound GET. Takes an already-sealed typed `Url` (parsed once |
-| `methodFromString` | `methodFromString s` — the single typed parse boundary for inbound method |
-| `methodToString` | `methodToString m` — the canonical uppercase string for `m` |
-| `parseQuery` | Decode a form-encoded query string into its key/value pairs. |
-| `post` | `post url body` — outbound POST. Takes an already-sealed typed `Url` (see |
-| `request` | (no summary) |
-| `withBody` | (no summary) |
-| `withHeader` | (no summary) |
-| `withMethod` | (no summary) |
-| `withRedirects` | Set the redirect policy for a request.  `withRedirects NoRedirects` |
-| `withTimeout` | `withTimeout span req` — override the request timeout. Takes a typed |
-| `withUrl` | `withUrl url req` — retarget an existing request to a typed `Url`. Like |
+| `HttpMethod` | The HTTP method of a request. Write the constructor directly; use |
+| `HttpRequest` | A request ready to send with `request`. Build one with `defaultRequest`; |
+| `HttpResponse` | What the server answered: the status code, the body text and the headers. |
+| `RedirectPolicy` | Whether a request follows redirects. `NoRedirects` follows none; |
+| `defaultRequest` | A GET request to `url`: no body, no headers, a 30-second timeout and up to |
+| `defaultRequestFromString` | `defaultRequest` for a URL still written as text: it parses the string with |
+| `get` | `get url` sends a GET request. |
+| `methodFromString` | The method named by a string, ignoring case; `Nothing` for anything but the |
+| `methodToString` | The method's upper-case name. |
+| `parseQuery` | Decode a form-encoded query string into its key/value pairs. A leading `?` |
+| `post` | `post url body` sends a POST request with `body`. |
+| `request` | `request req` sends a request built with `defaultRequest` and the `with*` |
+| `withBody` | Set the request body. |
+| `withHeader` | `withHeader name value req` adds a header. A name may repeat, and every |
+| `withMethod` | Set the request method. |
+| `withRedirects` | Set the redirect policy. One redirect past the `FollowRedirects` count |
+| `withTimeout` | Set how long the request may take, for example |
+| `withUrl` | Send the request to another URL. As in `defaultRequest`, a scheme other |
+
+## Http.Middleware
+
+A kernel module: `ipe doc Ipe.Http.Middleware` lists its types and values.
+
+## Http.RateLimit
+
+A kernel module: `ipe doc Ipe.Http.RateLimit` lists its types and values.
+
+## Http.Server
+
+A kernel module: `ipe doc Ipe.Http.Server` lists its types and values.
+
+## Http.Server.Stream
+
+A kernel module: `ipe doc Ipe.Http.Server.Stream` lists its types and values.
+
+## Http.Server.WebSocket
+
+A kernel module: `ipe doc Ipe.Http.Server.WebSocket` lists its types and values.
 
 ## Http.StatusCode
 
 [Full reference](stdlib/Http.StatusCode.md)
 
-Ipe.Http.StatusCode — a typed HTTP response status code (Layer 3 Ipe source).
+Ipe.Http.StatusCode — a typed HTTP response status code.
 
 | Export | Summary |
 |--------|----------|
@@ -2229,11 +2339,15 @@ Ipe.Http.StatusCode — a typed HTTP response status code (Layer 3 Ipe source).
 | `isClientError` | `isClientError sc` — true when the code is in the 4xx range (400–499). |
 | `isServerError` | `isServerError sc` — true when the code is in the 5xx range (500–599). |
 
+## Http.Stream
+
+A kernel module: `ipe doc Ipe.Http.Stream` lists its types and values.
+
 ## Io
 
 [Full reference](stdlib/Io.md)
 
-Ipe.Io — standard-I/O effect kernels.
+Ipe.Io — read from standard input and write to standard output and error.
 
 | Export | Summary |
 |--------|----------|
@@ -2244,11 +2358,27 @@ Ipe.Io — standard-I/O effect kernels.
 | `println` | (no summary) |
 | `eprintln` | (no summary) |
 
+## Json.Decode
+
+A kernel module: `ipe doc Ipe.Json.Decode` lists its types and values.
+
+## Json.Decode.Pipeline
+
+A kernel module: `ipe doc Ipe.Json.Decode.Pipeline` lists its types and values.
+
+## Json.Encode
+
+A kernel module: `ipe doc Ipe.Json.Encode` lists its types and values.
+
+## Jwt
+
+A kernel module: `ipe doc Ipe.Jwt` lists its types and values.
+
 ## Length
 
 [Full reference](stdlib/Length.md)
 
-Ipe.Length — the shared CSS length-unit spelling, as ONE language-level
+Ipe.Length — the CSS length units that `Ipe.Ui` and `Ipe.Css` share.
 
 | Export | Summary |
 |--------|----------|
@@ -2333,7 +2463,7 @@ Ipe.Locale — opaque BCP-47 locale handle for locale-aware text operations.
 
 [Full reference](stdlib/Log.md)
 
-Ipe.Log — structured observability kernels.
+Ipe.Log — structured logging.
 
 | Export | Summary |
 |--------|----------|
@@ -2414,7 +2544,7 @@ Ipe.Math — pure numeric helpers.
 
 [Full reference](stdlib/Maybe.md)
 
-The `Maybe` type and its `Just` / `Nothing` constructors are kernel-anchored
+`Ipe.Maybe` — work with values that may be absent.
 
 | Export | Summary |
 |--------|----------|
@@ -2434,7 +2564,7 @@ The `Maybe` type and its `Just` / `Nothing` constructors are kernel-anchored
 
 [Full reference](stdlib/Money.md)
 
-Ipe.Money — currency-typed Money on `Ipe.Decimal`.
+Ipe.Money — amounts of money that carry their currency.
 
 | Export | Summary |
 |--------|----------|
@@ -2501,6 +2631,8 @@ Ipe.Net — typed network primitives.
 
 [Full reference](stdlib/Package.md)
 
+`Ipe.Package` — the fields of a `package.ipe` project manifest.
+
 | Export | Summary |
 |--------|----------|
 | `Package` | The whole manifest. Only `name` is strictly required; every other field |
@@ -2562,7 +2694,7 @@ Ipe.Palette — colour shades and spacing values.
 
 [Full reference](stdlib/Parser.md)
 
-`Ipe.Parser` — build parsers for DSLs and structured text by composing
+`Ipe.Parser` — build parsers for small languages and structured text by
 
 | Export | Summary |
 |--------|----------|
@@ -2641,7 +2773,7 @@ Ipe.PubSub — Task-shaped publish, callable wherever a bus runs.
 
 [Full reference](stdlib/Random.md)
 
-Ipe.Random — entropy-driven and seeded random helpers.
+Ipe.Random — random values, from the operating system or from a seed.
 
 | Export | Summary |
 |--------|----------|
@@ -2661,7 +2793,7 @@ Ipe.Random — entropy-driven and seeded random helpers.
 
 [Full reference](stdlib/Random.Generator.md)
 
-Ipe.Random.Generator — composable, seeded, reproducible random
+Ipe.Random.Generator — composable, seeded, reproducible random values.
 
 | Export | Summary |
 |--------|----------|
@@ -2681,7 +2813,7 @@ Ipe.Random.Generator — composable, seeded, reproducible random
 
 [Full reference](stdlib/Regex.md)
 
-Ipe.Regex — RE2 regex helpers.
+Ipe.Regex — regular expressions with linear-time matching.
 
 | Export | Summary |
 |--------|----------|
@@ -2732,15 +2864,43 @@ Ipe.Result — combinators over the Result ADT.
 | `toMaybe` | `toMaybe result` — `Just` the `Ok` value, or `Nothing` on `Err`. |
 | `fromMaybe` | `fromMaybe err maybe` — `Ok` the `Just` value, or `Err err` on `Nothing`. |
 
+## Secret
+
+A kernel module: `ipe doc Ipe.Secret` lists its types and values.
+
 ## Secret.Unsafe
 
 [Full reference](stdlib/Secret.Unsafe.md)
 
-Ipe.Secret.Unsafe — the raw secret-reveal escape hatch for `Ipe.Secret`
+Ipe.Secret.Unsafe — reveal a `Secret` as a plain `String`.
 
 | Export | Summary |
 |--------|----------|
 | `unsafeReveal` | `unsafeReveal s` — un-seal a `Secret` into its raw plaintext `String`. The |
+
+## Server
+
+A kernel module: `ipe doc Ipe.Server` lists its types and values.
+
+## Server.Http
+
+A kernel module: `ipe doc Ipe.Server.Http` lists its types and values.
+
+## Server.Middleware
+
+A kernel module: `ipe doc Ipe.Server.Middleware` lists its types and values.
+
+## Server.RateLimit
+
+A kernel module: `ipe doc Ipe.Server.RateLimit` lists its types and values.
+
+## Server.Stream
+
+A kernel module: `ipe doc Ipe.Server.Stream` lists its types and values.
+
+## Server.WebSocket
+
+A kernel module: `ipe doc Ipe.Server.WebSocket` lists its types and values.
 
 ## Set
 
@@ -2834,7 +2994,7 @@ Ipe.Set — collection of unique elements, traversed in ascending order.
 
 [Full reference](stdlib/System.md)
 
-Ipe.System -- process environment + args + termination
+Ipe.System -- process environment, arguments and termination.
 
 | Export | Summary |
 |--------|----------|
@@ -2889,30 +3049,84 @@ Ipe.System -- process environment + args + termination
 | `withBaseMs` | `withBaseMs base policy` — set the base retry delay.  Takes a typed |
 | `retryWith` | `retryWith policy task` — run `task`, retrying according to `policy` whenever |
 
+## Tea.Cli
+
+A kernel module: `ipe doc Ipe.Tea.Cli` lists its types and values.
+
+## Tea.Cli.Cmd
+
+A kernel module: `ipe doc Ipe.Tea.Cli.Cmd` lists its types and values.
+
+## Tea.Cli.Sub
+
+A kernel module: `ipe doc Ipe.Tea.Cli.Sub` lists its types and values.
+
+## Tea.Tui
+
+A kernel module: `ipe doc Ipe.Tea.Tui` lists its types and values.
+
+## Tea.Tui.Cmd
+
+A kernel module: `ipe doc Ipe.Tea.Tui.Cmd` lists its types and values.
+
+## Tea.Tui.Sub
+
+A kernel module: `ipe doc Ipe.Tea.Tui.Sub` lists its types and values.
+
+## Tea.Web
+
+A kernel module: `ipe doc Ipe.Tea.Web` lists its types and values.
+
+## Tea.Web.Cmd
+
+A kernel module: `ipe doc Ipe.Tea.Web.Cmd` lists its types and values.
+
+## Tea.Web.PubSub
+
+A kernel module: `ipe doc Ipe.Tea.Web.PubSub` lists its types and values.
+
+## Tea.Web.Sub
+
+A kernel module: `ipe doc Ipe.Tea.Web.Sub` lists its types and values.
+
+## Tea.Worker
+
+A kernel module: `ipe doc Ipe.Tea.Worker` lists its types and values.
+
+## Tea.Worker.Cmd
+
+A kernel module: `ipe doc Ipe.Tea.Worker.Cmd` lists its types and values.
+
+## Tea.Worker.Sub
+
+A kernel module: `ipe doc Ipe.Tea.Worker.Sub` lists its types and values.
+
 ## Test
 
 [Full reference](stdlib/Test.md)
 
+`Ipe.Test` — write tests as ordinary Ipê values.
+
 | Export | Summary |
 |--------|----------|
-| `Test` | (no summary) |
-| `TestResult` | (no summary) |
-| `test` | (no summary) |
-| `suite` | (no summary) |
-| `pass` | (no summary) |
-| `fail` | (no summary) |
-| `equal` | (no summary) |
-| `notEqual` | (no summary) |
-| `ok` | (no summary) |
-| `err` | (no summary) |
+| `Test` | A single test or a named group of tests; build one with `test` or `suite`. |
+| `TestResult` | The outcome of one test: `Passed`, or `Failed` with the reason. |
+| `test` | `test name thunk` — a single test. `thunk` runs when the test does and |
+| `suite` | `suite name tests` — group tests under `name`. A failure is reported as |
+| `pass` | A passing result, for a check that no assertion expresses. |
+| `fail` | `fail reason` — a failing result that reports `reason`. |
+| `equal` | `equal expected actual` — pass when the two values are equal. The value you |
+| `notEqual` | `notEqual unexpected actual` — pass when the two values differ; a failure |
+| `ok` | `ok result` — pass when `result` is `Ok`; a failure reports the error. |
+| `err` | `err result` — pass when `result` is `Err`; a failure reports the `Ok` |
 | `expectErr` | Pass when `result` is an `Err` classified as `expected`. Reports the actual |
-| `isTrue` | (no summary) |
-| `isFalse` | (no summary) |
+| `isTrue` | `isTrue b` — pass when `b` is `True`. |
+| `isFalse` | `isFalse b` — pass when `b` is `False`. |
 | `kindName` | Render an `ErrorKind` as its stable variant name (`"Io"`, `"Network"`, …). |
-| `run` | (no summary) |
-| `runWithPrefix` | (no summary) |
-| `summarise` | (no summary) |
-| `runMain` | (no summary) |
+| `run` | `run tests` — run every test and return each full name with its outcome, |
+| `runWithPrefix` | `runWithPrefix prefix tests` — `run`, with `prefix` before every name. |
+| `summarise` | `summarise results` — print each failure and the pass count, and return |
+| `runMain` | `runMain tests` — run the tests, print the report, and exit with status 0 |
 
 ## Time
 
@@ -2944,7 +3158,7 @@ Ipe.Time -- clock + formatting + parsing.
 
 [Full reference](stdlib/Time.Timestamp.md)
 
-Ipe.Time.Timestamp — an opaque instant in time (Layer 3 Ipe source).
+Ipe.Time.Timestamp — an opaque instant in time.
 
 | Export | Summary |
 |--------|----------|
@@ -2985,17 +3199,19 @@ Ipe.Tuple — helpers for 2-tuples (pairs).
 
 [Full reference](stdlib/Ui.md)
 
+`Ipe.Ui` — build an interface out of boxes, without writing CSS or HTML.
+
 | Export | Summary |
 |--------|----------|
-| `node` | (no summary) |
+| `node` | `node desc attrs children` — a container `Element` carrying a role |
 | `taggedNode` | `taggedNode tag desc attrs children` — a tag-fixed `Element`. |
-| `layout` | (no summary) |
+| `layout` | `layout attrs element` — render a root `Element` to `Html`. |
 | `layoutWith` | `layoutWith { wrapperAttrs, rootAttrs } element` — `layout` with explicit |
 | `none` | `none` — the empty `Element`. |
 | `text` | `text s` — a text `Element`. |
 | `html` | `html h` — embed raw `Html` inside a `Ui` view. |
 | `cells` | `cells grid` — a raw terminal cell grid (one inner list per row). |
-| `el` | (no summary) |
+| `el` | `el attrs child` — a single-child container. |
 | `row` | `row attrs children` — a horizontal container (`__row` marker). |
 | `column` | `column attrs children` — a vertical container (`__col` marker). |
 | `wrappedRow` | `wrappedRow attrs children` — a wrapping horizontal container. |
@@ -3014,123 +3230,123 @@ Ipe.Tuple — helpers for 2-tuples (pairs).
 | `ImageValue` | An opaque image source: EITHER a safe `MediaTarget` (a scheme-narrowed URL |
 | `imageUrl` | `imageUrl target` — a remote or same-origin image from a safe `MediaTarget` |
 | `imageData` | `imageData { mime, base64 }` — an inline image from base64-encoded bytes. |
-| `spacing` | (no summary) |
-| `padding` | (no summary) |
-| `paddingXY` | (no summary) |
-| `paddingEach` | (no summary) |
-| `width` | (no summary) |
-| `height` | (no summary) |
-| `centerX` | (no summary) |
-| `centerY` | (no summary) |
-| `alignLeft` | (no summary) |
-| `alignRight` | (no summary) |
-| `alignTop` | (no summary) |
-| `alignBottom` | (no summary) |
-| `pointer` | (no summary) |
-| `clip` | (no summary) |
-| `clipX` | (no summary) |
-| `clipY` | (no summary) |
-| `scrollbars` | (no summary) |
-| `scrollbarX` | (no summary) |
-| `scrollbarY` | (no summary) |
+| `spacing` | `spacing n` — a gap of `n` pixels between a container's children. |
+| `padding` | `padding n` — `n` pixels of padding on all four sides. |
+| `paddingXY` | `paddingXY x y` — `x` pixels of padding left and right, `y` top and bottom. |
+| `paddingEach` | `paddingEach { top, right, bottom, left }` — padding per side, in pixels. |
+| `width` | `width len` — the element's width. |
+| `height` | `height len` — the element's height. |
+| `centerX` | `centerX` — center the element horizontally within its parent. |
+| `centerY` | `centerY` — center the element vertically within its parent. |
+| `alignLeft` | `alignLeft` — align the element to the left of its parent. |
+| `alignRight` | `alignRight` — align the element to the right of its parent. |
+| `alignTop` | `alignTop` — align the element to the top of its parent. |
+| `alignBottom` | `alignBottom` — align the element to the bottom of its parent. |
+| `pointer` | `pointer` — show the pointer (hand) cursor over the element. |
+| `clip` | `clip` — hide content that overflows on either axis. |
+| `clipX` | `clipX` — hide content that overflows horizontally. |
+| `clipY` | `clipY` — hide content that overflows vertically. |
+| `scrollbars` | `scrollbars` — scroll overflowing content on both axes. |
+| `scrollbarX` | `scrollbarX` — scroll overflowing content horizontally. |
+| `scrollbarY` | `scrollbarY` — scroll overflowing content vertically. |
 | `gridColumns` | (no summary) |
-| `above` | (no summary) |
-| `below` | (no summary) |
-| `onLeft` | (no summary) |
-| `onRight` | (no summary) |
-| `inFront` | (no summary) |
-| `behind` | (no summary) |
-| `onClick` | (no summary) |
-| `onSubmit` | (no summary) |
-| `onInput` | (no summary) |
-| `onChange` | (no summary) |
-| `onFocus` | (no summary) |
-| `onBlur` | (no summary) |
-| `onMouseOver` | (no summary) |
-| `onMouseOut` | (no summary) |
-| `onKeyDown` | (no summary) |
-| `onKeyUp` | (no summary) |
-| `onBool` | (no summary) |
-| `onFile` | (no summary) |
-| `htmlAttribute` | (no summary) |
-| `mediaQuery` | (no summary) |
-| `breakpoint` | (no summary) |
-| `aspectRatio` | (no summary) |
-| `aspectRatioWH` | (no summary) |
-| `square` | (no summary) |
-| `widescreen` | (no summary) |
-| `cinemascope` | (no summary) |
-| `name` | (no summary) |
-| `style` | (no summary) |
-| `transition` | (no summary) |
-| `gridTracks` | (no summary) |
-| `animate` | (no summary) |
-| `onPseudo` | (no summary) |
-| `hover` | (no summary) |
-| `focus` | (no summary) |
-| `focusVisible` | (no summary) |
-| `active` | (no summary) |
-| `disabled` | (no summary) |
-| `mobile` | (no summary) |
-| `tablet` | (no summary) |
-| `desktop` | (no summary) |
-| `darkMode` | (no summary) |
-| `lightMode` | (no summary) |
-| `reducedMotion` | (no summary) |
-| `px` | (no summary) |
+| `above` | `above element` — overlay `element` above this one, taking no layout space. |
+| `below` | `below element` — overlay `element` below this one, taking no layout space. |
+| `onLeft` | `onLeft element` — overlay `element` left of this one, taking no layout space. |
+| `onRight` | `onRight element` — overlay `element` right of this one, taking no layout space. |
+| `inFront` | `inFront element` — overlay `element` on top of this one. |
+| `behind` | `behind element` — place `element` behind this one. |
+| `onClick` | `onClick msg` — send `msg` when the element is clicked. |
+| `onSubmit` | `onSubmit toMsg` — when a form is submitted, send `toMsg` applied to a |
+| `onInput` | `onInput toMsg` — send the field's value on every edit. |
+| `onChange` | `onChange toMsg` — send the field's value when a change is committed. |
+| `onFocus` | `onFocus msg` — send `msg` when the element gains focus. |
+| `onBlur` | `onBlur msg` — send `msg` when the element loses focus. |
+| `onMouseOver` | `onMouseOver msg` — send `msg` when the pointer moves onto the element. |
+| `onMouseOut` | `onMouseOut msg` — send `msg` when the pointer leaves the element. |
+| `onKeyDown` | `onKeyDown toMsg` — send the key's name (such as `"Enter"`) when pressed. |
+| `onKeyUp` | `onKeyUp toMsg` — send the key's name when released. |
+| `onBool` | `onBool toMsg` — send a checkbox's checked state when it changes. |
+| `onFile` | `onFile toMsg` — send a chosen file as a base64 `data:` URL. |
+| `htmlAttribute` | `htmlAttribute key value` — a raw HTML attribute. A name the runtime owns |
+| `mediaQuery` | `mediaQuery query attrs element` — apply `attrs` to `element` while the CSS |
+| `breakpoint` | `breakpoint bp attrs element` — `mediaQuery` over a named breakpoint such |
+| `aspectRatio` | `aspectRatio r` — keep width divided by height equal to `r`. |
+| `aspectRatioWH` | `aspectRatioWH w h` — keep a `w` by `h` aspect ratio. |
+| `square` | `square` — a 1:1 aspect ratio. |
+| `widescreen` | `widescreen` — a 16:9 aspect ratio. |
+| `cinemascope` | `cinemascope` — a 2.35:1 aspect ratio. |
+| `name` | `name s` — the `name` attribute of a form control or radio group. |
+| `style` | `style property value` — a raw inline CSS declaration. |
+| `transition` | `transition shorthand respectReducedMotion` — a raw CSS `transition`. |
+| `gridTracks` | `gridTracks columns rows` — raw CSS grid track lists; `""` skips an axis. |
+| `animate` | `animate name shorthand keyframes respectReducedMotion` — a raw CSS |
+| `onPseudo` | `onPseudo state attrs` — apply `attrs` while the element is in `state`. |
+| `hover` | `hover` — the pointer is over the element. |
+| `focus` | `focus` — the element has focus. |
+| `focusVisible` | `focusVisible` — the element has focus that should be shown. |
+| `active` | `active` — the element is being activated. |
+| `disabled` | `disabled` — the element is disabled. |
+| `mobile` | `mobile` — the media query for widths up to 767px. |
+| `tablet` | `tablet` — the media query for widths from 768px to 1023px. |
+| `desktop` | `desktop` — the media query for widths of 1024px and up. |
+| `darkMode` | `darkMode` — the media query for a dark color scheme. |
+| `lightMode` | `lightMode` — the media query for a light color scheme. |
+| `reducedMotion` | `reducedMotion` — the media query for a reduced-motion preference. |
+| `px` | `px n` — a length of `n` pixels. |
 | `fill` | `fill` — take one share of the parent's leftover space; `fill` is |
 | `fillPortion` | `fillPortion n` — take `n` shares of the parent's leftover space. The space |
-| `content` | (no summary) |
-| `shrink` | (no summary) |
+| `content` | `content` — as large as the element's content. |
+| `shrink` | `shrink` — the same as `content`. |
 | `minimum` | `minimum n len` — `len`, but never smaller than `n` pixels (a lower bound). |
 | `maximum` | `maximum n len` — `len`, but never larger than `n` pixels (an upper bound). |
-| `vh` | (no summary) |
-| `vw` | (no summary) |
-| `rgb` | (no summary) |
-| `rgba` | (no summary) |
-| `white` | (no summary) |
-| `black` | (no summary) |
-| `transparent` | (no summary) |
-| `colorCss` | (no summary) |
-| `describe` | (no summary) |
-| `descMain` | (no summary) |
-| `descNavigation` | (no summary) |
-| `descContentInfo` | (no summary) |
-| `descComplementary` | (no summary) |
-| `descLivePolite` | (no summary) |
-| `descLiveAssertive` | (no summary) |
+| `vh` | `vh n` — `n` percent of the viewport height. |
+| `vw` | `vw n` — `n` percent of the viewport width. |
+| `rgb` | `rgb r g b` — an opaque color from channels 0 to 255. |
+| `rgba` | `rgba r g b a` — a color from channels 0 to 255 and an alpha 0.0 to 1.0. |
+| `white` | `white` — opaque white. |
+| `black` | `black` — opaque black. |
+| `transparent` | `transparent` — a fully transparent color. |
+| `colorCss` | `colorCss color` — the color's CSS `rgba(…)` text. |
+| `describe` | `describe description` — give the element a semantic role. |
+| `descMain` | `descMain` — the main content landmark. |
+| `descNavigation` | `descNavigation` — the navigation landmark. |
+| `descContentInfo` | `descContentInfo` — the footer (content information) landmark. |
+| `descComplementary` | `descComplementary` — the aside (complementary) landmark. |
+| `descLivePolite` | `descLivePolite` — a live region announced when the user is idle. |
+| `descLiveAssertive` | `descLiveAssertive` — a live region announced immediately. |
 | `descHeading` | `descHeading n` — a heading of level `n`. Levels 1–6 render `<h1>`–`<h6>`; |
-| `descLabel` | (no summary) |
-| `iconButton` | (no summary) |
-| `Role` | (no summary) |
+| `descLabel` | `descLabel text` — an accessible name for the element. |
+| `iconButton` | `iconButton attrs { icon, label, onPress }` — a `<button>` whose visible |
+| `Role` | The WAI-ARIA role vocabulary (see `Ipe.Html.Attributes.Role`). Prefer a |
 | `role` | `role r` — the `role` attribute over the closed `Role` vocabulary. |
 | `AriaLive` | The closed value set for `aria-live` (off/polite/assertive). |
 | `AriaCurrent` | The closed value set for `aria-current`. |
 | `AriaTristate` | The closed tri-state for `aria-checked` / `aria-pressed` (on/off/mixed). |
 | `AriaHaspopup` | The closed value set for `aria-haspopup`. |
 | `AriaInvalid` | The closed value set for `aria-invalid`. |
-| `ariaLabel` | (no summary) |
-| `ariaLabelledby` | (no summary) |
-| `ariaDescribedby` | (no summary) |
-| `ariaControls` | (no summary) |
+| `ariaLabel` | `ariaLabel s` — the `aria-label` attribute. |
+| `ariaLabelledby` | `ariaLabelledby id` — the `aria-labelledby` attribute. |
+| `ariaDescribedby` | `ariaDescribedby id` — the `aria-describedby` attribute. |
+| `ariaControls` | `ariaControls id` — the `aria-controls` attribute. |
 | `id` | `id s` — the `id` attribute, the anchor an `ariaLabelledby` / `ariaDescribedby` |
-| `ariaHidden` | (no summary) |
-| `ariaExpanded` | (no summary) |
-| `ariaDisabled` | (no summary) |
-| `ariaSelected` | (no summary) |
-| `ariaRequired` | (no summary) |
-| `ariaPressed` | (no summary) |
-| `ariaModal` | (no summary) |
-| `ariaBusy` | (no summary) |
-| `ariaChecked` | (no summary) |
-| `ariaInvalid` | (no summary) |
-| `ariaLive` | (no summary) |
-| `ariaCurrent` | (no summary) |
-| `ariaHaspopup` | (no summary) |
-| `ariaValuemin` | (no summary) |
-| `ariaValuemax` | (no summary) |
-| `ariaValuenow` | (no summary) |
-| `ariaValuetext` | (no summary) |
+| `ariaHidden` | `ariaHidden on` — the `aria-hidden` attribute. |
+| `ariaExpanded` | `ariaExpanded on` — the `aria-expanded` attribute. |
+| `ariaDisabled` | `ariaDisabled on` — the `aria-disabled` attribute. |
+| `ariaSelected` | `ariaSelected on` — the `aria-selected` attribute. |
+| `ariaRequired` | `ariaRequired on` — the `aria-required` attribute. |
+| `ariaPressed` | `ariaPressed state` — the `aria-pressed` attribute. |
+| `ariaModal` | `ariaModal on` — the `aria-modal` attribute. |
+| `ariaBusy` | `ariaBusy on` — the `aria-busy` attribute. |
+| `ariaChecked` | `ariaChecked state` — the `aria-checked` attribute. |
+| `ariaInvalid` | `ariaInvalid state` — the `aria-invalid` attribute. |
+| `ariaLive` | `ariaLive urgency` — the `aria-live` attribute. |
+| `ariaCurrent` | `ariaCurrent which` — the `aria-current` attribute. |
+| `ariaHaspopup` | `ariaHaspopup kind` — the `aria-haspopup` attribute. |
+| `ariaValuemin` | `ariaValuemin n` — the `aria-valuemin` attribute. |
+| `ariaValuemax` | `ariaValuemax n` — the `aria-valuemax` attribute. |
+| `ariaValuenow` | `ariaValuenow n` — the `aria-valuenow` attribute. |
+| `ariaValuetext` | `ariaValuetext s` — the `aria-valuetext` attribute. |
 
 ## Ui.Animation
 
@@ -3170,6 +3386,14 @@ Ipe.Ui.Animation — typed CSS keyframe animations for `Ipe.Ui`.
 | `buildShorthandTail` | (no summary) |
 | `buildKeyframesBody` | (no summary) |
 
+## Ui.Background
+
+A kernel module: `ipe doc Ipe.Ui.Background` lists its types and values.
+
+## Ui.Border
+
+A kernel module: `ipe doc Ipe.Ui.Border` lists its types and values.
+
 ## Ui.Cells
 
 [Full reference](stdlib/Ui.Cells.md)
@@ -3188,6 +3412,8 @@ Ipe.Ui.Cells — retained alias for the Tui view surface.
 ## Ui.Chart
 
 [Full reference](stdlib/Ui.Chart.md)
+
+`Ipe.Ui.Chart` — line, area, bar, sparkline and heatmap charts for `Ipe.Ui`.
 
 | Export | Summary |
 |--------|----------|
@@ -3241,6 +3467,10 @@ Ipe.Ui.Events — re-exports of event helpers (onClick / onSubmit / onInput) for
 | `onSubmit` | (no summary) |
 | `onInput` | (no summary) |
 
+## Ui.Font
+
+A kernel module: `ipe doc Ipe.Ui.Font` lists its types and values.
+
 ## Ui.Grid
 
 [Full reference](stdlib/Ui.Grid.md)
@@ -3265,6 +3495,22 @@ Ipe.Ui.Grid — explicit CSS-grid track lists for `Ipe.Ui`.
 | `columns` | (no summary) |
 | `rows` | (no summary) |
 
+## Ui.Input
+
+A kernel module: `ipe doc Ipe.Ui.Input` lists its types and values.
+
+## Ui.Keyed
+
+A kernel module: `ipe doc Ipe.Ui.Keyed` lists its types and values.
+
+## Ui.Lazy
+
+A kernel module: `ipe doc Ipe.Ui.Lazy` lists its types and values.
+
+## Ui.Region
+
+A kernel module: `ipe doc Ipe.Ui.Region` lists its types and values.
+
 ## Ui.Responsive
 
 [Full reference](stdlib/Ui.Responsive.md)
@@ -3285,7 +3531,7 @@ Ipe.Ui.Responsive — device-class detection + breakpoint helpers for `Ipe.Ui`.
 
 [Full reference](stdlib/Ui.Transform.md)
 
-Ipe.Ui.Transform — typed transform and opacity properties for animation keyframes.
+Ipe.Ui.Transform — transform and opacity properties for animation keyframes.
 
 | Export | Summary |
 |--------|----------|
@@ -3383,6 +3629,8 @@ Ipe.Url — typed, validated URLs.
 
 [Full reference](stdlib/Url.Parser.md)
 
+`Ipe.Url.Parser` — turn the path and query of a `Url` into typed values.
+
 | Export | Summary |
 |--------|----------|
 | `Pattern` | A route pattern: the ordered path matchers plus the query keys to read. |
@@ -3390,13 +3638,13 @@ Ipe.Url — typed, validated URLs.
 | `Captures` | The captures a matched pattern yields, positionally: every `CaptureString` |
 | `string` | `string` — capture one path segment as a `String`. |
 | `int` | `int` — capture one path segment as an `Int`.  A non-integer segment does |
-| `s` | (no summary) |
+| `s` | `s segment` — match one exact static path segment, contributing nothing. |
 | `slash` | `slash before after` — sequence two path patterns (`elm/url`'s `</>`): |
 | `top` | `top` — match the root: contribute nothing and consume no segment.  The |
 | `withQuery` | `withQuery pattern queryKey` — attach a query matcher (`elm/url`'s `<?>`) to |
-| `query` | (no summary) |
-| `parse` | (no summary) |
-| `firstString` | (no summary) |
+| `query` | `query key` — name a query key to read; its value threads into `queries` as |
+| `parse` | `parse pattern url` — match a pattern against a typed `Url`, yielding its |
+| `firstString` | The first `String` capture of a match, or `Nothing` when the pattern |
 | `firstInt` | The first `Int` capture of a match, or `Nothing` when the pattern captured |
 | `firstQuery` | The first query capture of a match: `Just Nothing` is not distinguished |
 
@@ -3410,7 +3658,7 @@ Ipe.Uuid — UUID generation and parsing.
 |--------|----------|
 | `v4` | `v4 ()` — generate a random UUID (version 4) as a canonical |
 | `v7` | `v7 ()` — generate a time-ordered UUID (version 7) as a canonical |
-| `parse` | `parse s` — validate that `s` is a well-formed UUID string in any |
+| `parse` | `parse s` — read `s` as a UUID.  It accepts 32 hex digits, the |
 
 ## Web.Console
 
@@ -3467,10 +3715,10 @@ Ipe.WebSocket — outbound WebSocket client.
 | `url` | `url u` — the parse-don't-validate seal for WebSocket URLs.  Returns `Ok` |
 | `toUrl` | `toUrl wsUrl` — recover the underlying `Url` (e.g. to read the host). |
 | `WebSocketCfg` | Connect configuration record for `connectWith`. |
-| `defaultCfg` | Default WebSocketCfg.  All-defaults values.  Override fields |
+| `defaultCfg` | The settings for a connection to a URL: no extra headers, a handshake |
 | `withHeaders` | Override the HTTP headers (e.g. Authorization) sent on the |
-| `withTimeout` | Override the handshake timeout (default 30 s).  Takes a typed |
-| `withPingInterval` | Override the ping interval (default 30 s).  Takes a typed `Ipe.Duration`; |
+| `withTimeout` | Override the handshake timeout.  Takes a typed |
+| `withPingInterval` | Override the ping interval.  Takes a typed `Ipe.Duration`; |
 | `connect` | `connect wsUrl` — open a new WebSocket to `wsUrl` (`ws://` or `wss://`). |
 | `connectWith` | `connectWith cfg` — connect with custom headers / timeout / |
 | `send` | `send sock text` — queue a text frame.  Never blocks: a full |

@@ -7,17 +7,12 @@
 Ipe.Browser.Orientation — a session-stream delivering `deviceorientation`
 events as typed alpha/beta/gamma readings, over `Ipe.Ffi.Js` ports.
 
-A first-party proof of the per-capability web mechanism spanning BOTH port
-directions: an outbound `JsCmd` starts or stops the orientation watch, and
-inbound `JsMsg` frames carry typed orientation readings. Both cross the same
-seal codec and fail-closed port discipline as every other port; there is no
-second transport.
+An outbound `JsCmd` starts or stops the orientation watch, and inbound
+`JsMsg` frames carry typed orientation readings.
 
-Importing this reserved `Ipe.Browser.<Api>` module discloses
-`js-port:orientation` (import-derived, keyed on the canonical
-`Ipe.Browser.Orientation` path prefix via `WebCapability::for_browser_module`,
-alias-immune); only the top-level app's `[capabilities] accepts` set can grant
-it.
+Importing this module makes the program need the `js-port:orientation`
+capability, which only the application can grant, in `capabilities.accepts`
+in `package.ipe`.
 
 The two layers:
 
@@ -25,7 +20,7 @@ The two layers:
   * this module is the high-level layer: `watch` starts the continuous stream
     as an outbound `Cmd`, `stopWatch` ends it, and `readings` is the inbound
     subscription folding the narrow `JsMsg` into a typed `OrientationEvent`.
-    The inbound `case` is EXHAUSTIVE: an unavailability becomes a typed variant,
+    The inbound `case` is exhaustive: an unavailability becomes a typed variant,
     never a silently dropped frame.
 
 ## `OrientationEvent`
@@ -53,7 +48,8 @@ The JS host attaches a `deviceorientation` listener on `window`. A missing
 event replies immediately with `Unavailable` rather than silently failing.
 
 Importing this module discloses `js-port:orientation`; the app must grant it
-with `accepts = [ JsPort Orientation ]` under [capabilities] in package.ipe.
+with `accepts = [ JsPort Orientation ]` in the
+`capabilities` record of `package.ipe`.
 
 ## `stopWatch`
 
@@ -74,7 +70,7 @@ readings : (OrientationEvent -> msg) -> Sub.Sub msg
 
 The decoder IS the security gate: every inbound value runs through the total,
 bounded seal decoder for the narrow `JsMsg`; a malformed / mismatched frame is
-dropped whole. A decoded `JsMsg` is folded EXHAUSTIVELY into an
+dropped whole. A decoded `JsMsg` is folded into an
 `OrientationEvent` — every variant is covered, so no reading can ever be
 silently dropped.
 

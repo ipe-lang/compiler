@@ -78,7 +78,7 @@ ipe type-check [<path>]
 
 **Flags:**
 
-- `[--json]` — emit each diagnostic as a stable JSON object (one per line) on stderr; success is the shared JSON envelope on stdout
+- `[--json]` — emit one JSON envelope: success on stdout, a diagnostic on stderr under `payload.diagnostic`
 
 ### `ipe lint`
 
@@ -120,7 +120,7 @@ ipe lint [<path>]
 **Flags:**
 
 - `[--fix]` — apply every machine-applicable (semantics-preserving) fix instead of only reporting
-- `[--json]` — emit findings as a JSON array ({"schema":"ipe.cli.lint/1","findings":[…]}); exit non-zero when the gate trips
+- `[--json]` — emit one `ipe.cli.lint/2` envelope (payload {"findings":[…],"gate_tripped":…}); exit non-zero when the gate trips
 - `[--plain]` — print one finding per line flush-left (rule:file:line:col: message), no decoration
 
 ### `ipe test`
@@ -141,7 +141,7 @@ ipe test [<path>]
 
 **Flags:**
 
-- `[--json]` — emit a compact {"result":…} verdict on stdout (non-zero exit on a failing case)
+- `[--json]` — emit one `ipe.cli.test/1` envelope on stdout (payload {"result":…}; non-zero exit on a failing case)
 
 ### `ipe verify`
 
@@ -157,7 +157,7 @@ ipe verify [<path>]
 
 **Flags:**
 
-- `[--json]` — emit a compact gate verdict on stdout ({"result":…}; non-zero exit at the first failing stage)
+- `[--json]` — emit one `ipe.cli.verify/1` envelope on stdout (payload {"result":…}; non-zero exit at the first failing stage)
 
 ## Package authoring
 
@@ -197,7 +197,7 @@ ipe package <audit|audit-entry|publish|validate-entry> [<path>]
 **Flags:**
 
 - `[--index <dir|repo>]` — audit: read the previous published version from this index checkout; publish: the index repo the PR targets
-- `[--json|--plain]` — audit: emit a compact certify verdict on stdout ({"package":…,"certified":…}; non-zero exit on a failing audit)
+- `[--json|--plain]` — audit: emit one `ipe.cli.package-audit/1` envelope on stdout (payload {"package":…,"certified":…}; non-zero exit on a failing audit)
 - `[--dry-run]` — publish: print the computed entry and intended PR, touch no network
 - `[--source <url>]` — publish: the source URL to pin (overrides the git remote)
 - `[--rev <sha>]` — publish: the revision to pin (overrides the committed HEAD)
@@ -242,7 +242,7 @@ ipe doc [list | serve | check | <key> | <Module.Name>] [<path>]
 
 **Arguments:**
 
-- `<key>` — look up any entity by key — a diagnostic code (IPE-L0107), symbol (List.map), module (List), member (Ipe.Time.unixMillis), language construct (case), CLI command (version), or binary operator (//, its meaning and precedence), bare or as `kind:key` (construct:case); a path spelled like an operator is written ./-prefixed; a member, documented or not, opens with its checked signature first (`Ipe.String.toInt : String -> Maybe Int`), bare (`toInt`), by any suffix of its module path (`String.toInt`), or qualified; a key two members share lists both owners and opens neither; a key that names no entry lists up to ten of the entries of every kind that match it, numbered, each as the exact term that opens it, and on a terminal asks which number to open (Enter cancels); when no entry matches it, none is listed and the miss names `ipe doc list` as the next step; `ipe doc guide:agents` opens the coding-agent authoring guide that `ipe init` writes as AGENTS.md
+- `<key>` — look up any entity by key — a diagnostic code (IPE-L0107), symbol (List.map), module (List), member (Ipe.Time.unixMillis), language construct (case), CLI command (version), or binary operator (//, its meaning and precedence), bare or as `kind:key` (construct:case); a path spelled like an operator is written ./-prefixed; a member, documented or not, opens with its checked signature first (`Ipe.String.toInt : String -> Maybe Int`), bare (`toInt`), by any suffix of its module path (`String.toInt`), or qualified; a key more than one member shares (`map`) opens none and lists every owner, however many; a key that names no entry lists up to ten of the entries of every kind that match it, numbered, each as the exact term that opens it, and on a terminal asks which number to open (Enter cancels); when no entry matches it, none is listed and the miss names `ipe doc list` as the next step; `ipe doc guide:agents` opens the coding-agent authoring guide that `ipe init` writes as AGENTS.md
 - `<Module.Name>` — show one module's types and values with signatures (e.g. `ipe doc Ipe.List`)
 - `[<path>]` — a project directory to read modules from, used with `<key>`, `<Module.Name>`, and `list` (see Notes for the default)
 
@@ -263,7 +263,7 @@ ipe doc [list | serve | check | <key> | <Module.Name>] [<path>]
 - `[--write-format markdown|json|html|all]` — which renderings to write beside docs.json (default: all); generate only
 - `[--port <n>]` — pin the serve port (default: an auto-selected free one); serve only
 - `[--plain]` — bare output, one entry per line; list, <module> and <key> only; a miss writes one `term<TAB>kind<TAB>summary` line per closest entry to stderr as the error output, never a prompt
-- `[--json]` — machine-readable JSON output; list, <module> and <key> only; a miss is the error object, written to stderr, its `results` the closest entries' terms in order (empty when nothing matched) and `truncated` set when more matched; a member is one object `{kind, key, module, name, signature, contract, examples, see_also}`
+- `[--json]` — one JSON envelope per result, its data under `payload`; list, <module> and <key> only; a miss is the error envelope, written to stderr, its `results` the closest entries' terms in order (empty when nothing matched) and `truncated` set when more matched, its `kind` `doc-ambiguous` for a shared key and `doc-not-found` otherwise; a member payload is `{kind, key, module, name, signature, contract, examples, see_also}`, `contract` the prose of its doc comment and `examples` one `{input, expected, error}` per `-->` claim of its code
 
 ### `ipe fmt`
 
@@ -285,7 +285,7 @@ ipe fmt [<path>...]
 **Flags:**
 
 - `[--check]` — report every unformatted file without rewriting any
-- `[--check --json|--plain]` — with --check, emit the unformatted file list as JSON ({"unformatted":[…]}) or one path per line
+- `[--check --json|--plain]` — with --check, emit one `ipe.cli.fmt/1` envelope (payload {"unformatted":[…]}) or one path per line
 - `[--stdin]` — format stdin to stdout (for editors and pipes); excludes every <path>
 
 ### `ipe lsp`
@@ -308,7 +308,7 @@ ipe clean
 
 **Flags:**
 
-- `[--json]` — emit the result as JSON ({"schema":"ipe.cli.clean/1","removed":[…]})
+- `[--json]` — emit one `ipe.cli.clean/2` envelope (payload {"removed":[…]})
 - `[--plain]` — print one removed path per line, flush-left
 
 ### `ipe health`
@@ -325,7 +325,7 @@ ipe health
 
 - `[--yes|-y]` — apply every suggested fix without prompting (for CI / provisioning)
 - `[--plain]` — print one status record per line, flush-left (never mutates)
-- `[--json]` — print the report as JSON for jq (never mutates)
+- `[--json]` — print the report as one JSON envelope for jq (never mutates)
 
 ### `ipe capabilities`
 
@@ -346,7 +346,7 @@ ipe capabilities [<path>]
 **Flags:**
 
 - `[--plain]` — print the bare capability names, one per line, flush-left
-- `[--json]` — print the capability set as a stable JSON envelope for jq
+- `[--json]` — print the capability set as one JSON envelope for jq
 
 ### `ipe diff`
 
@@ -368,7 +368,7 @@ ipe diff <old> <new>  |  check <old> <new> <old-version> <new-version>
 **Flags:**
 
 - `[--plain]` — print flush-left change / bump records for grep/awk
-- `[--json]` — print the report as a stable JSON object for jq
+- `[--json]` — print the report as one JSON envelope for jq
 
 ### `ipe fix`
 
@@ -402,7 +402,7 @@ ipe upgrade
 - `[--dry-run]` — print the installer command without running it
 - `[--agents]` — `ipe upgrade --agents` upgrades this project's AGENTS.md to this ipe's guide and never ipe itself; for a hand-edited file it asks on a terminal before backing the file up to `.ipe-backup/` and replacing it, and refuses without a terminal; combines only with `[--plain]` / `[--json]`, which never ask
 - `[--plain]` — print one terse status line, flush-left (never prompts)
-- `[--json]` — print the status as JSON (never prompts)
+- `[--json]` — print the status as one JSON envelope (never prompts)
 
 ### `ipe version`
 
@@ -415,7 +415,7 @@ ipe version
 **Flags:**
 
 - `[--plain]` — print the bare version string, flush-left
-- `[--json]` — print the version as a stable JSON envelope for jq
+- `[--json]` — print the version as one JSON envelope for jq
 
 ## Command groups
 
@@ -458,19 +458,22 @@ ipe dev build [<dir>] [<shape>] [<runtime>] [<host>]
 - `[--cfree]` — build without linking any C code (incompatible with allocators that require C, e.g. mimalloc)
 - `[--debugger]` — compile the in-app time-travelling debugger overlay into the built app
 - `[-q|--quiet]` — suppress progress chatter; only warnings and errors
-- `[--json]` — emit each diagnostic as a stable JSON object (one per line) instead of the human layout
+- `[--json]` — report the outcome as one JSON envelope instead of the human layout
 
 ### `ipe dev run`
 
 Compile a program as a development build and run the resulting binary.
 
 ```
-ipe dev run [<dir>]
+ipe dev run [<dir>] [<shape>] [<runtime>] [<host>]
 ```
 
 **Arguments:**
 
 - `[<dir>]` — a project directory (default: the current directory)
+- `[<shape>]` — derived from `main` and, if written, only cross-checked
+- `[<runtime>]` — web only: `web` = served (the unnamed default), `web client` = self-contained browser client
+- `[<host>]` — web only: desktop, ios or android
 
 **Notes:**
 
@@ -489,7 +492,7 @@ ipe dev run [<dir>]
 - `[--record]` — cli/worker apps: record the TEA session to out/session.ipelog (one plain `<msg> => <model>` line per step and, when the process ended inside `update`, a last line naming the message that was running) and, when its Msg is encodable, a replayable out/session.ipemsgs
 - `[--replay [<log>]]` — cli/worker apps: re-fold a recorded session (default: out/session.ipemsgs) from init with no Cmd fired, printing each step and the final model; a log from a changed program is refused. A plain trace (.ipelog, the default when no typed log was recorded, e.g. a Msg carrying a Secret) is shown instead, labelled, with every control character stripped and nothing re-run
 - `[-q|--quiet]` — suppress progress chatter; only warnings and errors
-- `[--json]` — emit each diagnostic as a stable JSON object (one per line) instead of the human layout
+- `[--json]` — report the outcome as one JSON envelope instead of the human layout
 - `[-- <args>...]` — forward <args> to the compiled program
 
 ### `ipe dev watch`
@@ -548,19 +551,22 @@ ipe release build [<dir>] [<shape>] [<runtime>] [<host>]
 - `[--runtime <dir>]` — build against the Ipê runtime crate at <dir> (same as IPE_RUNTIME_DIR); a release refuses a runtime other than the embedded one
 - `[--bundle]` — native-bearing only: multi-file opt-out — wrapper + app + profile as siblings (app binary can be run directly, bypassing the sandbox)
 - `[--embed]` — native-bearing only: default single self-jailing binary (app + profile fused into wrapper)
-- `[--plain|--json]` — the layout of a refusal: the terse flush-left record or one stable JSON object
+- `[--plain|--json]` — the layout of the success report and of a refusal. A success writes to stdout, one record per artifact: `--plain` a tab-separated line of path, size in bytes and target; `--json` one `ipe.cli.release-build/1` envelope. A refusal is the terse flush-left record or one JSON envelope
 
 ### `ipe release run`
 
 Build the production artifact (cached), then run exactly that artifact, jailed to its capabilities.
 
 ```
-ipe release run [<dir>|<artifact-dir>]
+ipe release run [<dir>|<artifact-dir>] [<shape>] [<runtime>] [<host>]
 ```
 
 **Arguments:**
 
 - `[<dir>|<artifact-dir>]` — a project directory (default: the current directory), or a built artifact directory holding `ipe-wrapper`; an artifact directory runs as built, so it takes no build options
+- `[<shape>]` — derived from `main` and, if written, only cross-checked
+- `[<runtime>]` — web only: `web` = served (the unnamed default), `web client` = self-contained browser client
+- `[<host>]` — web only: desktop, ios or android
 
 **Notes:**
 

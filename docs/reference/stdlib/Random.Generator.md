@@ -4,23 +4,15 @@
 
 [Back to stdlib index](../stdlib.md)
 
-Ipe.Random.Generator — composable, seeded, reproducible random
-generators (elm/random `Generator` in spirit).
+Ipe.Random.Generator — composable, seeded, reproducible random values.
 
-A `Generator a` is a pure step from a `Seed` to a value and the next
-seed.  Given the same starting seed a generator produces the same
-sequence across runs — use it for tests and content generation where
-reproducibility matters.  For entropy-backed one-shot draws use the
-Task-tier `Ipe.Random` surface (`Random.int` / `Random.float`) instead.
+Given the same starting seed, a generator produces the same sequence on every
+run; use it for tests and generated content that must be reproducible. For
+one-off random draws use `Ipe.Random` (`Random.int`, `Random.float`).
 
-Divergence from elm/random (sanctioned):
-the combinators are SEED-EXPLICIT — they take the current `Seed` and
-return `( value, nextSeed )` directly (a fused `map … |> step`) rather
-than returning a deferred `Generator`.  Elm's point-free
-`Generator`-returning form needs closures that capture polymorphic
-generator values, which the Rust backend cannot yet box (`Send + Sync`
-bound on `Box<dyn Fn>`; see IPE-L0126).  The seed-explicit form is total,
-lowers cleanly, and threads the seed with the same reproducibility.
+Unlike elm/random, the seed is explicit: each function takes a `Seed` and
+returns `( value, nextSeed )` directly instead of building a `Generator` to
+step later.
 
 ## `Generator`
 

@@ -28,7 +28,7 @@ a 8 s recording — the cap is documented, not silent.
 
 The NARROW closed INBOUND port type — NOT the app's internal `Msg`. Every
 variant the browser can push is enumerated, so the fold in the high-level
-layer is EXHAUSTIVE and a denial or an absent API can never be silently
+layer is exhaustive and a denial or an absent API can never be silently
 dropped: it becomes a typed `Err`.
 
   * `Recorded data mime durationMs` — the recording completed; `data` is the

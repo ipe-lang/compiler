@@ -46,7 +46,7 @@ ends an active watch.
 
 The NARROW closed INBOUND port type — deliberately NOT the app's internal
 `Msg`. Every variant the browser can push is enumerated, so the fold in the
-high-level layer is EXHAUSTIVE and a permission denial can never be silently
+high-level layer is exhaustive and a permission denial can never be silently
 dropped: it becomes a typed `Err`.
 
   * `Position lat lng accuracy` — a fix (degrees, degrees, metres).

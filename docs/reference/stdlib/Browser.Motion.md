@@ -7,15 +7,12 @@
 Ipe.Browser.Motion — a session-stream delivering `devicemotion` events as
 typed acceleration and rotation-rate readings, over `Ipe.Ffi.Js` ports.
 
-A first-party proof of the per-capability web mechanism spanning BOTH port
-directions: an outbound `JsCmd` starts or stops the motion watch, and inbound
-`JsMsg` frames carry typed motion readings. Both cross the same seal codec and
-fail-closed port discipline as every other port; there is no second transport.
+An outbound `JsCmd` starts or stops the motion watch, and inbound `JsMsg`
+frames carry typed motion readings.
 
-Importing this reserved `Ipe.Browser.<Api>` module discloses `js-port:motion`
-(import-derived, keyed on the canonical `Ipe.Browser.Motion` path prefix via
-`WebCapability::for_browser_module`, alias-immune); only the top-level app's
-`[capabilities] accepts` set can grant it.
+Importing this module makes the program need the `js-port:motion`
+capability, which only the application can grant, in `capabilities.accepts`
+in `package.ipe`.
 
 The two layers:
 
@@ -23,7 +20,7 @@ The two layers:
   * this module is the high-level layer: `watch` starts the continuous stream
     as an outbound `Cmd`, `stopWatch` ends it, and `readings` is the inbound
     subscription folding the narrow `JsMsg` into a typed `MotionEvent`. The
-    inbound `case` is EXHAUSTIVE: an unavailability becomes a typed variant,
+    inbound `case` is exhaustive: an unavailability becomes a typed variant,
     never a silently dropped frame.
 
 ## `MotionEvent`
@@ -51,7 +48,8 @@ The JS host attaches a `devicemotion` listener on `window`. A missing event
 replies immediately with `Unavailable` rather than silently failing.
 
 Importing this module discloses `js-port:motion`; the app must grant it with
-`accepts = [ JsPort Motion ]` under [capabilities] in package.ipe.
+`accepts = [ JsPort Motion ]` in the
+`capabilities` record of `package.ipe`.
 
 ## `stopWatch`
 
@@ -72,5 +70,5 @@ readings : (MotionEvent -> msg) -> Sub.Sub msg
 
 The decoder IS the security gate: every inbound value runs through the total,
 bounded seal decoder for the narrow `JsMsg`; a malformed / mismatched frame is
-dropped whole. A decoded `JsMsg` is folded EXHAUSTIVELY into a `MotionEvent`.
+dropped whole. A decoded `JsMsg` is folded into a `MotionEvent`.
 

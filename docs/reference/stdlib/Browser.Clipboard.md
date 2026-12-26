@@ -7,16 +7,12 @@
 Ipe.Browser.Clipboard — read from and write to the system clipboard from the
 browser, over `Ipe.Ffi.Js` ports.
 
-A first-party proof of the per-capability web mechanism spanning BOTH port
-directions: outbound `JsCmd`s (`write` / `read`) request a clipboard operation,
-and an inbound `JsMsg` carries a read's result or a typed denial. Both cross the
-same seal codec and fail-closed port discipline as every other port — there is
-no second transport.
+Outbound `JsCmd`s (`write` / `read`) request a clipboard operation, and an
+inbound `JsMsg` carries a read's result or a typed denial.
 
-Importing this reserved `Ipe.Browser.<Api>` module discloses `js-port:clipboard`
-(import-derived, keyed on the canonical `Ipe.Browser.Clipboard` path prefix via
-`WebCapability::for_browser_module`, alias-immune), and only the top-level app's
-`[capabilities] accepts` set can grant it.
+Importing this module makes the program need the `js-port:clipboard`
+capability, which only the application can grant, in `capabilities.accepts`
+in `package.ipe`.
 
 The two layers:
 
@@ -24,7 +20,7 @@ The two layers:
     and the raw `Ipe.Ffi.Js` wiring.
   * this module is the high-level layer: `write` / `read` with the inbound
     subscription `contents`. `read` returns a `Task Error String` via the
-    correlated port→Task bridge; `write` remains `Cmd`-shaped (fire-and-forget).
+returned `Task`; `write` remains `Cmd`-shaped (fire-and-forget).
 
 ## `write`
 
@@ -47,7 +43,7 @@ read : Task Error String
 
 `read` — request the current clipboard contents as a `Task Error String`.
 
-Uses the correlated port→Task bridge (`Js.request`). The served JS handler
+The served JS handler
 reaches `navigator.clipboard.readText`; the result — the text or a typed denial
 — resolves the `Task` directly, with no companion subscription needed.
 
@@ -61,7 +57,7 @@ contents : (Result Error String -> msg) -> Sub.Sub msg
 
 The decoder IS the security gate: every inbound value runs through the total,
 bounded seal decoder for the narrow `JsMsg`; a malformed / mismatched frame is
-dropped whole. A decoded `JsMsg` is folded EXHAUSTIVELY into a
+dropped whole. A decoded `JsMsg` is folded into a
 `Result Error String` — a `Read` becomes `Ok`, a denial becomes a typed `Err`,
 and a bare `Written` acknowledgement (from `write`) carries the empty string so
 the caller sees a successful, contentless completion rather than a dropped frame.

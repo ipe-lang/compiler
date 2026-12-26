@@ -35,7 +35,7 @@ session (`open → N chunk frames → close`).
 
 The NARROW closed INBOUND port type — deliberately NOT the app's internal
 `Msg`. Every variant the recording session can push is enumerated, so the
-fold in the high-level layer is EXHAUSTIVE and a denial, an absent API, or a
+fold in the high-level layer is exhaustive and a denial, an absent API, or a
 post-close frame can never be silently mis-mapped: each becomes a typed
 value.
 

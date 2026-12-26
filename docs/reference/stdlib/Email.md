@@ -18,7 +18,7 @@ without a provider is a type error, not a runtime surprise.
 Every provider credential is a `Secret` (`Ipe.Secret`): the Resend and
 SendGrid API keys, the SES secret key, and the SMTP password are all sealed
 and cannot be `Debug`-printed, stringified, logged, or serialised. The
-runtime send kernel reveals each `Secret` only at the actual HTTP/SMTP call —
+send functions reveal each `Secret` only at the actual HTTP/SMTP call —
 the plaintext never reaches a log line or an error message.
 
 Every typed record ships with a `default*` constructor + `with*` builder

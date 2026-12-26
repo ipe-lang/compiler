@@ -26,7 +26,6 @@ Ipe.Config.andThen
 Ipe.Config.bool
 Ipe.Config.fail
 Ipe.Config.float
-Ipe.Config.int
 Ipe.Config.list
 Ipe.Config.map
 Ipe.Config.map3
@@ -339,16 +338,10 @@ Ipe.Html.track
 Ipe.Html.ul
 Ipe.Html.video
 Ipe.Html.wbr
-Ipe.Http.HttpRequest
-Ipe.Http.HttpResponse
 Ipe.Http.Stream.chunks
 Ipe.Http.Stream.close
 Ipe.Http.Stream.forEachChunk
 Ipe.Http.Stream.open
-Ipe.Http.request
-Ipe.Http.withBody
-Ipe.Http.withHeader
-Ipe.Http.withMethod
 Ipe.Io.eprintln
 Ipe.Io.println
 Ipe.Io.readLine

@@ -4,20 +4,15 @@
 
 [Back to stdlib index](../stdlib.md)
 
-Ipe.Html — HTML element builders.
+Ipe.Html — build HTML as typed values.
 
-Every element builder (`div` / `nav` / `table` / `br` / …) is ordinary Ipê
-over two retained native primitives: `node` (a container element) and
-`voidNode` (a childless void element). Those two, plus `text` / `doctype` /
-`titleNode` / `styleNode`, are the irreducible `Html`-value constructors,
-reached through point-free `Kernel.kernel "Html_*"` aliases. The un-escaped raw
-escape hatch lives in `Ipe.Html.Unsafe.unsafeRaw`, not here.
+Each element builder (`div`, `nav`, `table`, `br`, …) takes attributes and,
+for elements that can hold content, children. `node` and `voidNode` build an
+element by tag name, and `text` adds text, which is always escaped.
 
-The serialiser (`render` / `toString` / `escapeHtml` / `escapeAttr` /
-`attrToString`) and `renderStatic` stay native — they are the XSS barrier and
-the render sink — and are re-exposed here through the same alias mechanism so
-`Html.render` / `Html.escapeHtml` keep resolving from user code. Event
-attributes live in `Ipe.Html.Events`, not here.
+`render` turns a value into an HTML string, escaping text and attribute
+values. Raw, unescaped HTML is only available from `Ipe.Html.Unsafe`. Event
+attributes live in `Ipe.Html.Events`.
 
 ## `node`
 

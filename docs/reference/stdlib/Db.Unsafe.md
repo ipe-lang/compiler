@@ -4,35 +4,29 @@
 
 [Back to stdlib index](../stdlib.md)
 
-Ipe.Db.Unsafe — the raw-SQL and untyped-column-read escape hatches for
+Ipe.Db.Unsafe — the raw-SQL and unchecked-read escape hatches for
 `Ipe.Db`.
 
-This submodule is the one home for the database members that bypass a
-security or type invariant of the safe default. Importing it discloses the
-`unsafe` capability program-wide, so a dependency's raw-SQL or untyped-read
-sink is visible before the program runs.
+These members skip a safety check that `Ipe.Db` otherwise enforces.
+Importing the module makes the program need the `unsafe` capability, so a
+dependency's use of raw SQL or an unchecked read is visible before the program
+runs.
 
-Every member is a point-free `Kernel.kernel "Db_<member>"` / `"Sql_<member>"`
-alias to a retained runtime kernel; only the surface home moved here from
-`Ipe.Db` / `Ipe.Db.Sql`. The kernels, their registry keys, and their runtime
-behaviour are unchanged.
+What each group skips:
 
-Two invariants are hatched here:
+  * SQL injection — `unsafeExecRaw` and `unsafeQuery` run your SQL text as
+    written. No validator makes arbitrary SQL safe; use `Db.exec` or
+    `Db.queryDecode` with bound parameters, and the `Sql.*` combinators over a
+    validated `SqlFragment`. `unsafeFragment` turns an unchecked string into a
+    `SqlFragment` without the identifier check `Sql.column` performs: you
+    assert that it is a safe SQL identifier.
 
-  * SQL-injection axis — `unsafeExecRaw` and `unsafeQuery` issue verbatim,
-    caller-authored SQL text. No validator makes arbitrary SQL safe; the safe
-    default is `Db.exec` / `Db.queryDecode` with parameterised binds and the
-    `Sql.*` combinators over a validated `SqlFragment`. `unsafeFragment` mints
-    a `SqlFragment` from an unchecked string, deliberately skipping the
-    `Sql.column` identifier validation — the caller asserts the fragment is a
-    safe SQL identifier.
-
-  * Type-safety axis — the `unsafeGet*` family reads a field of a payload
+  * Types — the `unsafeGet*` family reads a field of a payload
     `Dict String String` (a request or message field map, not a database row)
-    by string key with no decode proof. No SQL is issued, so there is no
-    injection risk; the caller asserts the field's runtime type matches the
-    read. A database row is a `Dict String (Maybe String)` whose cells
-    `Ipe.Db.Store`'s `read*` helpers parse, a SQL `NULL` cell as a typed `Err`.
+    by name without decoding it. No SQL is issued; you assert that the field
+    holds the type you read. A database row is a `Dict String (Maybe String)`,
+    read with the `read*` helpers of `Ipe.Db.Store`, where a SQL `NULL` is a
+    typed `Err`.
 
 ## `unsafeExecRaw`
 
@@ -71,7 +65,9 @@ unsafeGetInt : String -> Dict String String -> Int
 ```
 
 `unsafeGetInt key payload` — read field `key` of a payload map as an `Int`,
-with no decode proof. The caller asserts the field holds an integer.
+with no decode proof. The caller asserts the field holds an integer. A field
+that is not a whole number in digits (`"3"`, `"3.0"`) within the `Int` range
+reads as `0`; it is never rounded or truncated.
 
 ## `unsafeGetBool`
 

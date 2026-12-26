@@ -4,7 +4,7 @@
 
 [Back to stdlib index](../stdlib.md)
 
-Ipe.Log — structured observability kernels.
+Ipe.Log — structured logging.
 
 Four severity levels — `debug` / `info` / `warn` / `error` — write a
 single-line message to the structured log.  The `*With` variants attach

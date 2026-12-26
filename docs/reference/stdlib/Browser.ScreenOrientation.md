@@ -7,24 +7,19 @@
 Ipe.Browser.ScreenOrientation — lock/unlock the screen orientation and read
 the current orientation, over `Ipe.Ffi.Js` ports.
 
-A first-party proof of the per-capability web mechanism spanning BOTH port
-directions: an outbound `JsCmd` requests a lock, unlocks, or queries the
-current orientation; an inbound `JsMsg` carries the reply. Both cross the same
-seal codec and fail-closed port discipline as every other port; there is no
-second transport.
+An outbound `JsCmd` requests a lock, unlocks, or queries the current
+orientation; an inbound `JsMsg` carries the reply.
 
-Importing this reserved `Ipe.Browser.<Api>` module discloses
-`js-port:screen-orientation` (import-derived, keyed on the canonical
-`Ipe.Browser.ScreenOrientation` path prefix via
-`WebCapability::for_browser_module`, alias-immune); only the top-level app's
-`[capabilities] accepts` set can grant it.
+Importing this module makes the program need the
+`js-port:screen-orientation` capability, which only the application can
+grant, in `capabilities.accepts` in `package.ipe`.
 
 The two layers:
 
   * `Ipe.Browser.ScreenOrientation.Internals` publishes the closed
     outbound/inbound ADTs.
   * this module is the high-level layer: `lock`, `unlock`, and `current` are
-    one-shot `Task`-shaped operations. The inbound `case` is EXHAUSTIVE: an
+    one-shot `Task`-shaped operations. The inbound `case` is exhaustive: an
     unavailability or denial becomes a typed `Err`, never a silently dropped
     frame.
 
@@ -46,13 +41,13 @@ lock : OrientationType -> Task Error ()
 `lock orientation` — lock the screen to the given orientation type, as a
 `Task Error ()`.
 
-Uses the correlated port→Task bridge (`Js.request`). Resolves with `Ok ()`
+Resolves with `Ok ()`
 when the lock is applied; resolves with a typed `Err` when the API is absent
 or the request is denied (e.g. not in fullscreen on some platforms).
 
 Importing this module discloses `js-port:screen-orientation`; the app must
-grant it with `accepts = [ JsPort ScreenOrientation ]` under [capabilities]
-in package.ipe.
+grant it with `accepts = [ JsPort ScreenOrientation ]` in the
+`capabilities` record of `package.ipe`.
 
 ## `unlock`
 

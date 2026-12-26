@@ -18,7 +18,7 @@ exit: 0
 
   Options:
     [--index <dir|repo>]  audit: read the previous published version from this index checkout; publish: the index repo the PR targets
-    [--json|--plain]      audit: emit a compact certify verdict on stdout ({"package":…,"certified":…}; non-zero exit on a failing audit)
+    [--json|--plain]      audit: emit one `ipe.cli.package-audit/1` envelope on stdout (payload {"package":…,"certified":…}; non-zero exit on a failing audit)
     [--dry-run]           publish: print the computed entry and intended PR, touch no network
     [--source <url>]      publish: the source URL to pin (overrides the git remote)
     [--rev <sha>]         publish: the revision to pin (overrides the committed HEAD)

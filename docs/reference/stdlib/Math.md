@@ -7,7 +7,6 @@
 Ipe.Math — pure numeric helpers.
 
 Floating-point arithmetic, trigonometry, rounding, and numeric constants.
-Every function is aliased to a runtime kernel via `Kernel.kernel`.
 
 The module complements `Ipe.Basics` (`abs`, `min`, `max`, `sqrt`,
 `negate`, `modBy`): import both, or import each qualified to keep the

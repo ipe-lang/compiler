@@ -26,7 +26,7 @@ allowlist, read via the live environment there) so a `view`/config module
 shared between a native SSR path and a wasm client type-checks — and
 behaves identically — against both.
 
-`System.getenv` stays a DOES-NOT-exist-for-wasm kernel regardless: public
+`System.getenv` is still not available in the browser (wasm): public
 build-time config is a distinct, narrower surface, never a `getenv`
 backdoor.
 

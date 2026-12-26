@@ -47,7 +47,7 @@ auditable object. `Share payload` invokes the platform share sheet.
 
 The NARROW closed INBOUND port type — deliberately NOT the app's internal
 `Msg`. Every variant the browser can push is enumerated, so the fold in the
-high-level layer is EXHAUSTIVE and a cancellation can never be silently dropped:
+high-level layer is exhaustive and a cancellation can never be silently dropped:
 it becomes a typed `Err`.
 
   * `Shared` — the share sheet completed successfully.

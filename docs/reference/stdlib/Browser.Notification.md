@@ -6,19 +6,16 @@
 
 Ipe.Browser.Notification — show system notifications over `Ipe.Ffi.Js` ports.
 
-A first-party proof of the per-capability web mechanism spanning BOTH port
-directions: outbound `JsCmd`s (`requestPermission` / `notify`) request a
-notification operation, and an inbound frame carries a permission reply
+Outbound `JsCmd`s (`requestPermission` / `notify`) request a notification
+operation, and an inbound frame carries a permission reply
 (`PermissionReply`, correlated to `requestPermission`) or a display
 acknowledgement (`JsMsg`, over the `outcomes` subscription). The two reply
 vocabularies are separate types so a display ack has no representation as a
-permission outcome. Both cross the same seal codec and fail-closed port
-discipline as every other port; there is no second transport.
+permission outcome.
 
-Importing this reserved `Ipe.Browser.<Api>` module discloses
-`js-port:notification` (import-derived, keyed on the canonical
-`Ipe.Browser.Notification` path prefix via `WebCapability::for_browser_module`,
-alias-immune); only the top-level app's `[capabilities] accepts` set can grant it.
+Importing this module makes the program need the `js-port:notification`
+capability, which only the application can grant, in `capabilities.accepts`
+in `package.ipe`.
 
 The two layers:
 
@@ -29,7 +26,7 @@ The two layers:
     `Task Error ()` that succeeds only when the host grants) and `notify` /
     `notifyWith` (fire a notification), plus `outcomes` — the inbound
     subscription that folds the narrow `JsMsg` into a typed `Result Error ()`.
-    The inbound `case` is EXHAUSTIVE over `Granted` / `Denied` / `Shown` /
+    The inbound `case` is exhaustive over `Granted` / `Denied` / `Shown` /
     `Unavailable`: a host permission denial becomes a typed `Err`, never a
     silently dropped variant.
 
@@ -42,12 +39,13 @@ requestPermission : Task Error ()
 `requestPermission` — ask the host to grant notification permission, as a
 `Task Error ()`.
 
-Uses the correlated port→Task bridge (`Js.request`). The served JS handler
+The served JS handler
 calls `Notification.requestPermission`; a grant resolves the `Task` with `()`,
 and a denial or an absent API resolves it to a typed `Err`.
 
 Importing this module discloses `js-port:notification`; the app must grant it
-with `accepts = [ JsPort Notification ]` under [capabilities] in package.ipe.
+with `accepts = [ JsPort Notification ]` in the
+`capabilities` record of `package.ipe`.
 
 ## `notify`
 
@@ -80,7 +78,7 @@ outcomes : (Result Error () -> msg) -> Sub.Sub msg
 
 The decoder IS the security gate: every inbound value runs through the total,
 bounded seal decoder for the narrow `JsMsg`; a malformed / mismatched frame is
-dropped whole. A decoded `JsMsg` is folded EXHAUSTIVELY into a
+dropped whole. A decoded `JsMsg` is folded into a
 `Result Error ()` — a `Granted` / `Shown` becomes `Ok`, a denial becomes a
 typed `Err`.
 
