@@ -48,9 +48,10 @@ passwordField =
 
 loginForm : Form.Form Login
 loginForm =
-    Form.succeed (\email password -> { email = email, password = password })
-        |> Form.with emailField
-        |> Form.withSecret passwordField
+    Form.fields
+        { email = Form.field emailField
+        , password = Form.secretField passwordField
+        }
 
 
 problemName : Form.Problem -> String
