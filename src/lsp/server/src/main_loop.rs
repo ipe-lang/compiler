@@ -101,6 +101,9 @@ struct Layout {
     stdlib_path_of_module: BTreeMap<Vec<String>, PathBuf>,
     /// Where `lint.ipe` is read from, if the load resolved it.
     lint_source: LintSource,
+    /// The dependency module of each library module the layout holds; a
+    /// fallback layout, which no load resolved, holds none.
+    scopes: ipe_db::PackageScopes,
 }
 
 /// Where a layout reads `lint.ipe` from.
@@ -128,14 +131,17 @@ impl LintSource {
 impl Layout {
     /// Index the project loaded from `loaded_from`, whose `lint.ipe` directory the loader resolved.
     fn of(project: LoadedProject, loaded_from: &Path) -> Self {
-        Self::index(
-            project.files,
-            project.entry_module,
-            project.entry_role,
-            &project.anchors,
-            LintSource::Project(project.lint_config_dir),
-            loaded_from,
-        )
+        Self {
+            scopes: project.scopes,
+            ..Self::index(
+                project.files,
+                project.entry_module,
+                project.entry_role,
+                &project.anchors,
+                LintSource::Project(project.lint_config_dir),
+                loaded_from,
+            )
+        }
     }
 
     /// Index a module set, canonicalizing each user path once.
@@ -177,6 +183,7 @@ impl Layout {
             loaded_from: loaded_from.to_path_buf(),
             stdlib_path_of_module,
             lint_source,
+            scopes: ipe_db::PackageScopes::none(),
         }
     }
 
@@ -1287,6 +1294,14 @@ mod input_sync {
             // with salsa `Cancelled` on its next query, so the wait is bounded by
             // one in-flight query.
             state.db.sync(&desired);
+            // The layout's dependency scopes, so every import is judged as
+            // the build judges it; an equal value keeps every memo.
+            let none = ipe_db::PackageScopes::none();
+            let scopes = state.served.layout().map_or(&none, |layout| &layout.scopes);
+            if state.db.db().package_scopes() != Some(scopes) {
+                let scopes = scopes.clone();
+                state.db.db_mut().set_package_scopes(scopes);
+            }
         }
     }
 }
@@ -2201,6 +2216,7 @@ mod tests {
                 entry_role: ipe_db::EntryRole::Module,
                 anchors: Anchors::EveryUserModule,
                 lint_config_dir: self.root.clone(),
+                scopes: ipe_db::PackageScopes::none(),
             })
         }
     }
@@ -2435,6 +2451,7 @@ mod tests {
                 entry_role: ipe_db::EntryRole::Module,
                 anchors: Anchors::EveryUserModule,
                 lint_config_dir: ipe_lint::lint_config_dir(open_file),
+                scopes: ipe_db::PackageScopes::none(),
             })
         }
     }
@@ -2614,6 +2631,7 @@ mod tests {
                 entry_role: ipe_db::EntryRole::Module,
                 anchors: Anchors::EveryUserModule,
                 lint_config_dir: ipe_lint::lint_config_dir(open_file),
+                scopes: ipe_db::PackageScopes::none(),
             })
         }
     }
@@ -2738,6 +2756,7 @@ mod tests {
                 entry_role: ipe_db::EntryRole::Module,
                 anchors: Anchors::EveryUserModule,
                 lint_config_dir: ipe_lint::lint_config_dir(open_file),
+                scopes: ipe_db::PackageScopes::none(),
             })
         }
     }
@@ -2976,6 +2995,7 @@ mod tests {
                 entry_role: ipe_db::EntryRole::Module,
                 anchors: Anchors::EveryUserModule,
                 lint_config_dir: ipe_lint::lint_config_dir(open_file),
+                scopes: ipe_db::PackageScopes::none(),
             })
         }
     }
@@ -3422,6 +3442,7 @@ mod tests {
             entry_role: ipe_db::EntryRole::Module,
             anchors: Anchors::EveryUserModule,
             lint_config_dir: ipe_lint::lint_config_dir(&main_path),
+            scopes: ipe_db::PackageScopes::none(),
         };
         state.served = Served::Trusted(Layout::of(project, &main_path));
         sync_inputs(&mut state);
@@ -3592,6 +3613,77 @@ mod tests {
             .into_iter()
             .find_map(|(at, diagnostics)| (at == *uri).then_some(diagnostics))
             .unwrap_or_default()
+    }
+
+    /// The served layout's dependency scopes reach the database, so an
+    /// import of a dependency's internal module reports `IPE-N0060` exactly
+    /// as the build does, while the same layout without scopes reports none.
+    #[test]
+    #[allow(clippy::expect_used)] // test fixture: an absolute path always has a file URI
+    fn a_dependency_internal_import_reports_its_refusal() {
+        const MAIN_SRC: &str = "module Main exposing (main)\n\nimport Lib exposing (one)\nimport Lib.Inner exposing (two)\n\nmain : Int\nmain = one + two\n";
+        const LIB: &str = "module Lib exposing (one)\n\none : Int\none = 1\n";
+        const INNER: &str = "module Lib.Inner exposing (two)\n\ntwo : Int\ntwo = 2\n";
+        let main_path = normalize(Path::new("/lsp-dep-scope/Main.ipe"));
+        let main_uri = Url::from_file_path(&main_path).expect("main uri");
+        let module = |path: &str, text: &str| LoadedFile {
+            path: normalize(Path::new(path)),
+            text: text.to_owned(),
+            origin: ModuleOrigin::User,
+        };
+        let files = BTreeMap::from([
+            (
+                vec!["Main".to_owned()],
+                module("/lsp-dep-scope/Main.ipe", MAIN_SRC),
+            ),
+            (
+                vec!["Lib".to_owned()],
+                module("/lsp-dep-scope/s-lib/src/Lib.ipe", LIB),
+            ),
+            (
+                vec!["Lib".to_owned(), "Inner".to_owned()],
+                module("/lsp-dep-scope/s-lib/src/Lib/Inner.ipe", INNER),
+            ),
+        ]);
+        let dep = |exposure| ipe_db::DepScope {
+            package: ipe_db::DepPackage::new("s-lib"),
+            exposure,
+        };
+        let refusals = |scopes: ipe_db::PackageScopes| {
+            let mut state = State::new(Vec::new(), PositionEncoding::Utf8);
+            let project = LoadedProject {
+                files: files.clone(),
+                entry_module: vec!["Main".to_owned()],
+                entry_role: ipe_db::EntryRole::Module,
+                anchors: Anchors::Only(BTreeSet::from([vec!["Main".to_owned()]])),
+                lint_config_dir: ipe_lint::lint_config_dir(&main_path),
+                scopes,
+            };
+            state.served = Served::Trusted(Layout::of(project, &main_path));
+            diagnostics_for(&mut state, &main_uri)
+                .into_iter()
+                .filter(|d| {
+                    d.code == Some(lsp_types::NumberOrString::String("IPE-N0060".to_owned()))
+                })
+                .count()
+        };
+        let scopes = ipe_db::PackageScopes::new(BTreeMap::from([
+            (vec!["Lib".to_owned()], dep(ipe_db::Exposure::Exposed)),
+            (
+                vec!["Lib".to_owned(), "Inner".to_owned()],
+                dep(ipe_db::Exposure::Internal),
+            ),
+        ]));
+        assert_eq!(
+            refusals(scopes),
+            1,
+            "only the internal `Lib.Inner` import is refused; the exposed `Lib` stands"
+        );
+        assert_eq!(
+            refusals(ipe_db::PackageScopes::none()),
+            0,
+            "without dependency scopes every import stands"
+        );
     }
 
     /// Wait for the batch of the event just handled, so its worker's demand
@@ -4011,6 +4103,7 @@ mod tests {
                 entry_role: ipe_db::EntryRole::Module,
                 anchors: Anchors::Only(anchors),
                 lint_config_dir: PathBuf::from("/lsp-two-universes-lint"),
+                scopes: ipe_db::PackageScopes::none(),
             })
         }
     }

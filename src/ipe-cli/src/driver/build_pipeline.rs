@@ -1320,6 +1320,22 @@ fn compile_source_set_observed(
     compiled
 }
 
+/// Whether the on-disk build caches may serve a build.
+///
+/// Their keys hold each module's path, text and injected flag only. A build
+/// that uses FFI bindings or the dependency-model runtime emits differently
+/// for the same sources, and a build holding dependency modules is judged by
+/// their scopes, which a library's manifest changes without changing a module
+/// text: a hit would skip the front end and accept an import its package
+/// boundary now refuses. None of these is served from the caches.
+fn source_keyed_caches_apply(
+    ffi_emit: bool,
+    runtime_dep: bool,
+    scopes: &ipe_db::PackageScopes,
+) -> bool {
+    !ffi_emit && !runtime_dep && scopes.is_empty()
+}
+
 /// [`compile_source_set_observed`] on the calling thread.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn compile_source_set_here(
@@ -1365,10 +1381,14 @@ fn compile_source_set_here(
     // The dependency-model flag also changes emit shape without changing the
     // Ipê sources, so a cache keyed only on sources must not serve a
     // cross-model artifact: disable the caches when the dep model is active.
-    let cache_site = if ffi_emit.is_some() || runtime_dep.is_some() {
-        None
-    } else {
+    let cache_site = if source_keyed_caches_apply(
+        ffi_emit.is_some(),
+        runtime_dep.is_some(),
+        front.set.compiled_deps().scopes(),
+    ) {
         cache_site
+    } else {
+        None
     };
     let settings = ipe_backend_rust::EmitSettings {
         ffi: ffi_emit.cloned(),
@@ -1563,8 +1583,9 @@ impl PackageFrontEnd {
         }))
     }
 
-    /// Open the front end of `set` on `db`, minting its inputs and demanding no query.
-    pub(super) fn over(set: super::PackageSourceSet, db: ipe_db::IpeDatabase) -> Self {
+    /// Open the front end of `set` on `db`, minting its inputs and setting its dependency scopes, demanding no query.
+    pub(super) fn over(set: super::PackageSourceSet, mut db: ipe_db::IpeDatabase) -> Self {
+        db.set_package_scopes(set.compiled_deps().scopes().clone());
         let parts = set.parts();
         let root = create_source_root(&db, parts.sources, parts.injected, parts.ffi_injected);
         Self { set, db, root }
@@ -2753,9 +2774,9 @@ impl EmittedCrate {
     /// with any other floor line.
     pub fn dev_marked(&self) -> Result<DevMarkedCrate<'_>, CliError> {
         match self.floor {
-            crate::run_sandbox::EmitFloor::DevelopmentMarker => Ok(DevMarkedCrate {
-                path: self.dir.path(),
-            }),
+            crate::run_sandbox::EmitFloor::DevelopmentMarker => {
+                Ok(DevMarkedCrate { dir: &self.dir })
+            }
             floor @ (crate::run_sandbox::EmitFloor::ReleaseFloorAtBuild
             | crate::run_sandbox::EmitFloor::NoNativeBinary) => Err(floor_mismatch_bug(
                 "ipe_cli::EmittedCrate::dev_marked",
@@ -2780,21 +2801,27 @@ impl EmittedCrate {
 /// a development cargo step outside the floored build may compile.
 #[derive(Clone, Copy, Debug)]
 pub struct DevMarkedCrate<'a> {
-    path: &'a Path,
+    dir: &'a OwnedDir,
 }
 
 impl<'a> DevMarkedCrate<'a> {
     /// The crate directory's path.
     #[must_use]
-    pub const fn path(&self) -> &'a Path {
-        self.path
+    pub fn path(&self) -> &'a Path {
+        self.dir.path()
     }
 
-    /// A witness over a hand-staged directory, for unit tests.
+    /// The claimed directory the crate was written into.
+    #[must_use]
+    pub const fn dir(&self) -> &'a OwnedDir {
+        self.dir
+    }
+
+    /// A witness over a hand-staged claimed directory, for unit tests.
     #[cfg(test)]
     #[must_use]
-    pub(crate) const fn assume(path: &'a Path) -> Self {
-        Self { path }
+    pub(crate) const fn assume(dir: &'a OwnedDir) -> Self {
+        Self { dir }
     }
 }
 
@@ -4313,6 +4340,34 @@ mod tests {
 
     use super::*;
     use crate::output_dir::OutputRefusal;
+
+    /// A build holding a dependency module is never served from the source-keyed caches.
+    #[test]
+    fn a_build_with_dependency_modules_skips_the_caches() {
+        let scopes = ipe_db::PackageScopes::new(std::collections::BTreeMap::from([(
+            vec!["Lib".to_owned()],
+            ipe_db::DepScope {
+                package: ipe_db::DepPackage::new("s-lib"),
+                exposure: ipe_db::Exposure::Exposed,
+            },
+        )]));
+        assert!(!source_keyed_caches_apply(false, false, &scopes));
+        assert!(source_keyed_caches_apply(
+            false,
+            false,
+            &ipe_db::PackageScopes::none()
+        ));
+        assert!(!source_keyed_caches_apply(
+            true,
+            false,
+            &ipe_db::PackageScopes::none()
+        ));
+        assert!(!source_keyed_caches_apply(
+            false,
+            true,
+            &ipe_db::PackageScopes::none()
+        ));
+    }
 
     /// A bare served emit under `intent` trusting `frame_origins` to frame.
     fn frame_settings(

@@ -1330,7 +1330,7 @@ fn painted_pairs<M>(attrs: &[Attribute<M>]) -> impl Iterator<Item = (&str, &str)
 ///
 /// `noscript` is RAWTEXT when scripting is enabled, which is how a browser
 /// renders the page.
-const RAW_OR_RCDATA_TAGS: [&str; 7] = [
+pub(crate) const RAW_OR_RCDATA_TAGS: [&str; 7] = [
     "textarea", "title", "xmp", "noscript", "iframe", "noembed", "noframes",
 ];
 

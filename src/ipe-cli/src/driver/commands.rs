@@ -1566,7 +1566,7 @@ pub fn compile_and_finalize_native_build(
             .map_or(CargoTarget::Host, |plan| CargoTarget::Static(plan.triple)),
         target_dir: &target_dir,
         output: CargoOutput::Human(Verbosity::of_quiet(quiet)),
-        what: "the emitted program",
+        what: crate::cargo_step::EMITTED_PROGRAM,
         runtime: runtime_context,
     };
     let artifacts = build.artifact_dir();
@@ -3688,7 +3688,7 @@ pub fn run_run_with_args(args: cli_args::RunArgs) -> Result<(), CliError> {
             .map_or(CargoTarget::Host, |plan| CargoTarget::Static(plan.triple)),
         target_dir: &target_dir,
         output: CargoOutput::Human(Verbosity::of_quiet(args.quiet)),
-        what: "the emitted program",
+        what: crate::cargo_step::EMITTED_PROGRAM,
         runtime: runtime_context,
     };
     let artifacts = build.artifact_dir();
@@ -4586,16 +4586,23 @@ fn gate_native_ffi_consent(
     native_ffi_consent::gate(&resolved.inferred, &manifest.capabilities, &provenance)
 }
 
-/// The `src/` modules `held` read, each named by its dotted module path, for a consent gate's provenance scan.
+/// The `src/` and dependency modules `held` read, each named by its dotted module path, for a consent gate's provenance scan.
 ///
 /// The scan judges the text the build compiles: the held read, never a second
 /// read of the tree, so a module swapped after the read is neither scanned nor
-/// built.
+/// built. A dependency module is scanned like the project's own, so a
+/// capability a library reaches is attributed to the library module that
+/// reaches it.
 pub fn own_sources(held: &HeldBuild) -> Vec<(String, &str)> {
     held.snapshot()
         .modules()
         .iter()
-        .filter(|(_, module)| module.origin() == SourceOrigin::Own(SourceDir::Src))
+        .filter(|(_, module)| {
+            matches!(
+                module.origin(),
+                SourceOrigin::Own(SourceDir::Src) | SourceOrigin::Dependency
+            )
+        })
         .map(|(path, module)| (path.join("."), module.text()))
         .collect()
 }
@@ -4850,14 +4857,15 @@ pub struct SnapshotRoot {
 /// The compiler root over `modules`, each keeping the origin the snapshot gave it.
 ///
 /// A stdlib module is the embedded stdlib and an FFI interface module is an
-/// FFI interface; every other module is the project's own.
+/// FFI interface; every other module is the project's own, a dependency
+/// module judged by the scope [`crate::source_snapshot::package_scopes`] gives it.
 pub fn snapshot_root(modules: &BTreeMap<ModulePath, SnapshotModule>) -> SnapshotRoot {
     let mut sources = BTreeMap::new();
     let mut stdlib = std::collections::BTreeSet::new();
     let mut ffi_injected = std::collections::BTreeSet::new();
     for (module, held) in modules {
         match held.origin() {
-            SourceOrigin::Own(_) => {}
+            SourceOrigin::Own(_) | SourceOrigin::Dependency => {}
             SourceOrigin::Stdlib => {
                 stdlib.insert(module.clone());
             }
@@ -4870,7 +4878,8 @@ pub fn snapshot_root(modules: &BTreeMap<ModulePath, SnapshotModule>) -> Snapshot
             (held.path().to_path_buf(), held.text().to_owned()),
         );
     }
-    let db = ipe_db::IpeDatabase::new();
+    let mut db = ipe_db::IpeDatabase::new();
+    db.set_package_scopes(crate::source_snapshot::package_scopes(modules));
     let source_root = create_source_root(&db, &sources, &stdlib, &ffi_injected);
     SnapshotRoot {
         db,

@@ -697,6 +697,11 @@ pub mod telemetry;
 // security headers are assembled from.
 pub mod csp;
 
+// The runtime's own stylesheets, all in the cascade layer `ipe`. Dependency-free:
+// `ui` writes one, every host page shell the other, and the compiler writes the
+// client bundle's `index.html` from the same constant.
+pub mod page_style;
+
 // The frame origins a program trusts and what a trusted frame may be
 // delegated: the delegation table, the `allow` parser, the registered policy.
 pub mod frames;
@@ -740,7 +745,7 @@ pub mod widget_assets;
 #[cfg(feature = "widget-assets")]
 pub mod js_port_glue;
 
-// The server-free HTML page scaffold (`page_shell` + `BASE_CSS`) — pure
+// The server-free HTML page scaffold (`page_shell` + `STATUS_CSS`) — pure
 // `format!`, shared by every render host. Declared under the render-core floor
 // so the lean `web` shell and the full `web` module both re-export the ONE
 // definition.

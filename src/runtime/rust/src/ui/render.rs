@@ -22,6 +22,7 @@
 
 use super::super::css_safety::{CssValueOrigin, SafeCssPropertyName, SafeCssValue};
 use super::super::html::{Attribute as HtmlAttribute, Html, admit_element};
+use super::super::page_style::UI_CSS;
 use super::element::{
     Attribute, BaseLength, Description, Element, HAlign, HeadingLevel, Length, Location,
     SectionHead, VAlign, section_head,
@@ -1848,7 +1849,8 @@ fn column_child_style<M>(attrs: &[Attribute<M>]) -> String {
 /// Build the viewport wrapper and the root div around the author's element.
 ///
 /// Both runtime-inserted divs carry a definite size on both axes, so the
-/// author's root sits inside an unbroken size chain.
+/// author's root sits inside an unbroken size chain. The wrapper's first child
+/// is the `Ipe.Ui` model sheet: a `<style>` is never a flex item.
 fn layout_shell<M: Clone>(
     wrapper_attrs: &mut [Attribute<M>],
     root_attrs: &mut [Attribute<M>],
@@ -1869,11 +1871,16 @@ fn layout_shell<M: Clone>(
     ));
     let root_div = Html::HElement("div".to_owned(), root_html_attrs, root_kids);
 
-    // `#ipe-root` (`web_page_core::BASE_CSS`) is the wrapper's column parent.
+    // `#ipe-root` (`page_style::UI_CSS`) is the wrapper's column parent.
     let wrapper_style = join_style(VIEWPORT_WRAPPER_CSS, &column_child_style(wrapper_attrs));
     let mut wrapper_html_attrs = collect_html_attrs(wrapper_attrs);
     wrapper_html_attrs.insert(0, HtmlAttribute::Attr("style".to_owned(), wrapper_style));
-    let mut wrapper_kids: Vec<Html<M>> = vec![root_div];
+    let ui_sheet = Html::HElement(
+        "style".to_owned(),
+        Vec::new(),
+        vec![Html::HRaw(UI_CSS.to_owned())],
+    );
+    let mut wrapper_kids: Vec<Html<M>> = vec![ui_sheet, root_div];
     wrapper_kids.extend(render_nearby_overlays(
         wrapper_attrs,
         RenderCtx::root(FlexAxis::Block),
@@ -1945,7 +1952,7 @@ mod tests {
         );
         // Must be wrapped in the viewport div.
         assert!(
-            s.contains("height:100vh"),
+            s.contains(VIEWPORT_WRAPPER_CSS),
             "must contain viewport wrapper: {s}"
         );
     }
@@ -2550,13 +2557,39 @@ mod tests {
         kids.get(index)
     }
 
+    /// The root div of a layout shell: the wrapper's child after the sheet.
+    fn root_of<M>(wrapper: &Html<M>) -> Option<&Html<M>> {
+        child_of(wrapper, 1)
+    }
+
+    /// Both layout entry points write [`UI_CSS`] as the wrapper's first child
+    /// (CI job `runtime-full-features`).
+    #[test]
+    fn layout_writes_the_ui_sheet_first() {
+        let plain = ui_layout::<TestMsg>(vec![], Element::Text("a".to_owned()));
+        let with = ui_layout_with_vecs::<TestMsg>(vec![], vec![], Element::Empty);
+        for wrapper in [&plain, &with] {
+            let sheet = child_of(wrapper, 0);
+            assert!(
+                matches!(sheet, Some(Html::HElement(t, _, _)) if t == "style"),
+                "{sheet:?}"
+            );
+            let body = sheet.and_then(|s| child_of(s, 0));
+            assert!(
+                matches!(body, Some(Html::HRaw(css)) if css == UI_CSS),
+                "{body:?}"
+            );
+            assert!(render_html(wrapper).contains(UI_CSS));
+        }
+    }
+
     /// Both layout entry points put `ROOT_FILL_CSS` on the root div and exactly
     /// `VIEWPORT_WRAPPER_CSS` (plus any wrapper attrs) on the wrapper.
     #[test]
     fn layout_root_div_fills_wrapper() {
         let plain = ui_layout::<TestMsg>(vec![], Element::Text("a".to_owned()));
         assert_eq!(style_of(&plain), Some(VIEWPORT_WRAPPER_CSS));
-        let root = child_of(&plain, 0);
+        let root = root_of(&plain);
         assert_eq!(root.and_then(style_of), Some(ROOT_FILL_CSS));
 
         let with = ui_layout_with_vecs::<TestMsg>(
@@ -2566,7 +2599,7 @@ mod tests {
         );
         let want = format!("{VIEWPORT_WRAPPER_CSS};padding:1px 1px 1px 1px");
         assert_eq!(style_of(&with), Some(want.as_str()));
-        let root = child_of(&with, 0);
+        let root = root_of(&with);
         assert_eq!(root.and_then(style_of), Some(ROOT_FILL_CSS));
     }
 
@@ -2578,7 +2611,7 @@ mod tests {
             vec![Attribute::AttrHeight(Length::px(300))],
             Element::Text("a".to_owned()),
         );
-        let root = child_of(&html, 0).and_then(style_of).unwrap_or_default();
+        let root = root_of(&html).and_then(style_of).unwrap_or_default();
         assert_eq!(
             root.find(ROOT_FILL_CSS),
             Some(0),
@@ -2601,7 +2634,7 @@ mod tests {
             Element::Text("a".to_owned()),
         );
         let html = ui_layout(vec![], elem);
-        let author = child_of(&html, 0)
+        let author = root_of(&html)
             .and_then(|root| child_of(root, 0))
             .and_then(style_of)
             .unwrap_or_default();

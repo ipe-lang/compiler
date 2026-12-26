@@ -867,7 +867,7 @@ where
     let (model, cmd0) = init(req);
 
     let mut tree = view(model.clone());
-    assign_ipe_ids(&mut tree, ROOT_IPE_ID);
+    stamp_view(&mut tree);
     // One renderer: the DOM starts as exactly the bytes the render sink
     // produces, so every later `diff` runs against known ground truth.
     let marks = client_marks(base.encoded());
@@ -961,7 +961,7 @@ where
     let body: web_sys::HtmlElement = document.body().ok_or(MountRefusal::NoBody)?;
 
     let mut tree = view(model.clone());
-    assign_ipe_ids(&mut tree, ROOT_IPE_ID);
+    stamp_view(&mut tree);
 
     // Dev-mode empty-first-diff assertion: the self-diff of `tree` must be empty
     // (the virtual tree IS the diff engine's ground truth; any non-empty result
@@ -1095,7 +1095,7 @@ where
     let cmd0 = IpeCmd::Batch(vec![init_cmd, entry_cmd]);
 
     let mut tree = view(model.clone());
-    assign_ipe_ids(&mut tree, ROOT_IPE_ID);
+    stamp_view(&mut tree);
     let marks = client_marks(url_base.clone());
     paint_first(
         &document,
@@ -2488,6 +2488,13 @@ fn fragment_target(document: &web_sys::Document) -> Option<web_sys::Element> {
     })
 }
 
+/// Stamps a view's `ipe-id`s and writes its `Ipe.Ui` style blocks. Every tree
+/// the sink paints or diffs passes here, so no two of them differ in either.
+fn stamp_view<Msg>(tree: &mut Html<Msg>) {
+    assign_ipe_ids(tree, ROOT_IPE_ID);
+    crate::web::style_inject::apply_style_injections(tree);
+}
+
 /// The view of one model with the page URL that model's page has.
 ///
 /// Both halves come from the same model in [`render_frame`], so a committed
@@ -2507,7 +2514,7 @@ fn render_frame<Model, Msg>(app: &App<Model, Msg>, model: Model) -> Frame<Msg> {
             (router.url_of)(&model)
         });
     let mut tree = (app.view)(model);
-    assign_ipe_ids(&mut tree, ROOT_IPE_ID);
+    stamp_view(&mut tree);
     Frame { tree, url }
 }
 
@@ -2991,6 +2998,23 @@ mod tests {
         assert_eq!(FOCUS_EPOCH.with(Cell::get), start);
         note_window_focus_move(true);
         assert_eq!(FOCUS_EPOCH.with(Cell::get), start.wrapping_add(1));
+    }
+
+    #[wasm_bindgen_test]
+    fn a_stamped_view_carries_its_style_blocks() {
+        let mut tree: Html<()> = Html::HElement(
+            "button".to_owned(),
+            vec![crate::html::Attribute::Attr(
+                "data-ipe-pc-rules".to_owned(),
+                "h|color: red".to_owned(),
+            )],
+            Vec::new(),
+        );
+        stamp_view(&mut tree);
+        let out = crate::html::render_html(&tree);
+        assert!(out.contains("<style"), "{out}");
+        assert!(out.contains(":hover"), "{out}");
+        assert!(!out.contains("data-ipe-pc-rules"), "{out}");
     }
 
     #[wasm_bindgen_test]

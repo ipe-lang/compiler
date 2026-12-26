@@ -4,6 +4,9 @@
 //! `package.ipe`, the entry point's directory (watched recursively), and
 //! `tests/` if present — never `target/`, `.git/`, `node_modules/`, or any
 //! generated output directory, whose churn would self-trigger a rebuild loop.
+//! A package also watches each dependency library it compiles: the library's
+//! `package.ipe` and the sources under its `src/`, each event confined to that
+//! library's own directory.
 //! For a loose file: the entry's import closure only — its directory and the
 //! closure's module directories, each watched non-recursively. No directory
 //! is walked here: the source files a scope counts are the ones the caller's
@@ -183,7 +186,12 @@ pub struct WatchScope {
 #[derive(Debug, Clone)]
 enum ScopeMode {
     /// A package: every root is watched recursively, and any source file under it is relevant.
+    ///
+    /// Under a library directory only that library's `package.ipe` and the
+    /// sources under its `src/` are relevant.
     Package {
+        /// The dependency libraries the package compiles.
+        libraries: Vec<LibraryScope>,
         /// The canonical root-level `tests/` directory, when one exists.
         ///
         /// Scoped so the "any extension is relevant under `tests/`" rule
@@ -197,6 +205,86 @@ enum ScopeMode {
         /// The entry, every probed module file, and every directory leading to one, under the root.
         relevant: BTreeSet<PathBuf>,
     },
+}
+
+/// A dependency library a package scope watches, confined to its own directory.
+///
+/// Only its `package.ipe` and its `src/` are handed to the OS watcher, never
+/// the library directory itself: a library may be an ancestor of the package,
+/// and a recursive watch over it would cover the whole tree.
+#[derive(Debug, Clone)]
+struct LibraryScope {
+    /// The canonical library directory every event is confined to.
+    root: PathBuf,
+    /// The canonical library `src/`, the only directory whose sources are relevant.
+    src: PathBuf,
+}
+
+impl LibraryScope {
+    /// Confine the library at `dir`: it must canonicalise, and its `src/` and
+    /// `package.ipe` must be a real directory and a regular file inside it,
+    /// never a link.
+    fn confine(dir: &Path) -> Result<Self, ScopeError> {
+        let root = std::fs::canonicalize(dir)
+            .map_err(|_| ScopeError::LibraryNotFound(dir.to_path_buf()))?;
+        let src = root.join(LIBRARY_SOURCE_DIR);
+        if !is_real_dir(&src) {
+            return Err(ScopeError::LibraryEntryRefused(src));
+        }
+        let manifest = root.join(MANIFEST_FILE);
+        if !std::fs::symlink_metadata(&manifest).is_ok_and(|meta| meta.file_type().is_file()) {
+            return Err(ScopeError::LibraryEntryRefused(manifest));
+        }
+        Ok(Self { root, src })
+    }
+
+    /// Whether an event path under this library is its `package.ipe` or a source under its `src/`.
+    ///
+    /// A library's modules are read without following links, so a link is
+    /// never relevant; any other path is confined to the library directory,
+    /// so a linked directory resolving outside it is never relevant either.
+    fn is_relevant(&self, path: &Path) -> bool {
+        if under_excluded_dir_below(&self.root, path) {
+            return false;
+        }
+        let confined = match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => return false,
+            Ok(_) => WatchedPath::confine(&self.root, path),
+            Err(_) => WatchedPath::confine_deleted(&self.root, path),
+        };
+        let Some(confined) = confined else {
+            return false;
+        };
+        if confined.under_excluded_dir() {
+            return false;
+        }
+        let leaf = confined.as_path();
+        if is_temp_sibling(leaf) {
+            return false;
+        }
+        *leaf == self.root.join(MANIFEST_FILE)
+            || (leaf.starts_with(&self.src) && is_source_file(leaf))
+    }
+}
+
+/// The directory under a library holding its modules.
+const LIBRARY_SOURCE_DIR: &str = "src";
+
+/// The library whose directory holds `path`, when it is nested deeper than the package `root`.
+///
+/// A path under both the package root and a library is judged by whichever
+/// directory is the innermost, so a library nested in the package, or a
+/// package nested in a library, each keeps its own rule.
+fn owning_library<'l>(
+    libraries: &'l [LibraryScope],
+    root: &Path,
+    path: &Path,
+) -> Option<&'l LibraryScope> {
+    libraries
+        .iter()
+        .filter(|library| path.starts_with(&library.root))
+        .max_by_key(|library| library.root.components().count())
+        .filter(|library| !path.starts_with(root) || library.root.starts_with(root))
 }
 
 /// Bound on the number of `.ipe` files a single watch session will track.
@@ -220,6 +308,11 @@ pub enum ScopeError {
     EntryDirEscapesRoot(PathBuf),
     /// The discovered `.ipe` file count exceeds [`MAX_WATCHED_FILES`].
     TooManyFiles { found: usize, max: usize },
+    /// A dependency library directory does not canonicalise.
+    LibraryNotFound(PathBuf),
+    /// A dependency library's `src/` is not a real directory, or its
+    /// `package.ipe` not a regular file (a link to either is refused).
+    LibraryEntryRefused(PathBuf),
 }
 
 /// Paths render quoted and escaped: a directory name is attacker-chosen when a
@@ -232,6 +325,11 @@ impl std::fmt::Display for ScopeError {
             Self::EntryDirEscapesRoot(p) => write!(
                 f,
                 "watch: entry directory escapes the project root (symlink?): {p:?}"
+            ),
+            Self::LibraryNotFound(p) => write!(f, "watch: dependency library not found: {p:?}"),
+            Self::LibraryEntryRefused(p) => write!(
+                f,
+                "watch: dependency library entry is a link or of the wrong kind: {p:?}"
             ),
             Self::TooManyFiles { found, max } => write!(
                 f,
@@ -263,6 +361,27 @@ impl WatchScope {
         root: &Path,
         entry_dir: &Path,
         source_files: &[PathBuf],
+    ) -> Result<Self, ScopeError> {
+        Self::package(root, entry_dir, source_files, &[])
+    }
+
+    /// Build the confined scope for a package as [`Self::build`] does, also watching each dependency library in `libraries`.
+    ///
+    /// Each library's `package.ipe` and its `src/` (recursively) are watched,
+    /// and only that manifest and the sources under `src/` are relevant, each
+    /// event confined to that library's directory. `source_files` holds the
+    /// library module files too, so they count toward [`MAX_WATCHED_FILES`].
+    ///
+    /// # Errors
+    /// Every error of [`Self::build`]; [`ScopeError::LibraryNotFound`] when a
+    /// library directory does not canonicalise;
+    /// [`ScopeError::LibraryEntryRefused`] when its `src/` is not a real
+    /// directory or its `package.ipe` not a regular file.
+    pub fn package(
+        root: &Path,
+        entry_dir: &Path,
+        source_files: &[PathBuf],
+        libraries: &[PathBuf],
     ) -> Result<Self, ScopeError> {
         let canon_root = std::fs::canonicalize(root)
             .map_err(|_| ScopeError::RootNotFound(root.to_path_buf()))?;
@@ -313,10 +432,24 @@ impl WatchScope {
             });
         }
 
+        let mut library_scopes = Vec::with_capacity(libraries.len());
+        for dir in libraries {
+            let library = LibraryScope::confine(dir)?;
+            for target in [library.root.join(MANIFEST_FILE), library.src.clone()] {
+                let watch = WatchedPath::confine(&library.root, &target)
+                    .ok_or(ScopeError::LibraryEntryRefused(target))?;
+                roots_to_watch.push(watch);
+            }
+            library_scopes.push(library);
+        }
+
         Ok(Self {
             root: canon_root,
             roots_to_watch,
-            mode: ScopeMode::Package { tests_root },
+            mode: ScopeMode::Package {
+                tests_root,
+                libraries: library_scopes,
+            },
             file_count,
         })
     }
@@ -454,7 +587,15 @@ impl WatchScope {
     #[must_use]
     pub fn is_relevant(&self, path: &Path) -> bool {
         let tests_root = match &self.mode {
-            ScopeMode::Package { tests_root } => tests_root.as_deref(),
+            ScopeMode::Package {
+                tests_root,
+                libraries,
+            } => {
+                if let Some(library) = owning_library(libraries, &self.root, path) {
+                    return library.is_relevant(path);
+                }
+                tests_root.as_deref()
+            }
             ScopeMode::LooseFile { relevant } => {
                 return relevant.contains(path)
                     || WatchedPath::confine(&self.root, path)
@@ -569,7 +710,9 @@ mod tests {
         let forged = PathBuf::from("x\nerror: forged\u{1b}[2K");
         let errors = [
             ScopeError::RootNotFound(forged.clone()),
-            ScopeError::EntryDirEscapesRoot(forged),
+            ScopeError::EntryDirEscapesRoot(forged.clone()),
+            ScopeError::LibraryNotFound(forged.clone()),
+            ScopeError::LibraryEntryRefused(forged),
         ];
         for error in errors {
             let text = error.to_string();
@@ -1167,5 +1310,165 @@ mod tests {
         let main = src.join("Main.ipe");
         let scope = WatchScope::build(&root, &src, &[main.clone(), main]).unwrap();
         assert_eq!(scope.file_count(), 1);
+    }
+
+    /// A consumer package at `<base>/app` and a library at `<base>/lib`, both canonical.
+    ///
+    /// The library holds `package.ipe`, `src/Lib.ipe`, `src/Lib/Inner.ipe`,
+    /// and decoys outside `src/`: `README.md`, `bin/Tool.ipe`, `target/x.ipe`.
+    fn consumer_and_library(tag: &str) -> (PathBuf, PathBuf) {
+        let base = fs::canonicalize(tmp_dir(tag)).unwrap();
+        let app = base.join("app");
+        fs::create_dir_all(app.join("src")).unwrap();
+        fs::write(app.join("package.ipe"), "name = \"app\"\n").unwrap();
+        fs::write(
+            app.join("src").join("Main.ipe"),
+            "module Main exposing (main)\n",
+        )
+        .unwrap();
+        let lib = base.join("lib");
+        fs::create_dir_all(lib.join("src").join("Lib")).unwrap();
+        fs::write(lib.join("package.ipe"), "name = \"lib\"\n").unwrap();
+        fs::write(lib.join("src").join("Lib.ipe"), "module Lib exposing (x)\n").unwrap();
+        fs::write(
+            lib.join("src").join("Lib").join("Inner.ipe"),
+            "module Lib.Inner exposing (y)\n",
+        )
+        .unwrap();
+        fs::write(lib.join("README.md"), "lib").unwrap();
+        fs::create_dir_all(lib.join("bin")).unwrap();
+        fs::write(
+            lib.join("bin").join("Tool.ipe"),
+            "module Tool exposing (t)\n",
+        )
+        .unwrap();
+        fs::create_dir_all(lib.join("src").join("target")).unwrap();
+        fs::write(
+            lib.join("src").join("target").join("x.ipe"),
+            "module X exposing (x)\n",
+        )
+        .unwrap();
+        (app, lib)
+    }
+
+    /// An edit to a library's sources or manifest is relevant, and nothing else under the library is.
+    #[test]
+    fn a_library_source_edit_is_relevant() {
+        let (app, lib) = consumer_and_library("lib_edit");
+        let sources = [
+            app.join("src").join("Main.ipe"),
+            lib.join("src").join("Lib.ipe"),
+            lib.join("src").join("Lib").join("Inner.ipe"),
+        ];
+        let scope = WatchScope::package(&app, &app, &sources, std::slice::from_ref(&lib)).unwrap();
+        assert!(scope.is_relevant(&lib.join("src").join("Lib.ipe")));
+        assert!(scope.is_relevant(&lib.join("src").join("Lib").join("Inner.ipe")));
+        assert!(scope.is_relevant(&lib.join("package.ipe")));
+        assert!(scope.is_relevant(&lib.join("src").join("Gone.ipe")));
+        assert!(scope.is_relevant(&app.join("src").join("Main.ipe")));
+        assert!(!scope.is_relevant(&lib.join("README.md")));
+        assert!(!scope.is_relevant(&lib.join("bin").join("Tool.ipe")));
+        assert!(!scope.is_relevant(&lib.join("src").join("notes.txt")));
+        assert!(!scope.is_relevant(&lib.join("src").join("target").join("x.ipe")));
+        assert!(!scope.is_relevant(&lib.join("src").join(".Lib.ipe-1-2.ipe-tmp")));
+        let watched = watched_set(&scope);
+        assert!(watched.contains(&lib.join("src")));
+        assert!(watched.contains(&lib.join("package.ipe")));
+        assert!(
+            !watched.contains(&lib),
+            "the library directory itself is never watched"
+        );
+    }
+
+    /// Without the library, the same edit is not relevant: a library edit must not go unseen only by accident.
+    #[test]
+    fn a_library_edit_is_not_relevant_to_a_scope_without_it() {
+        let (app, lib) = consumer_and_library("lib_absent");
+        let scope = WatchScope::build(&app, &app, &[app.join("src").join("Main.ipe")]).unwrap();
+        assert!(!scope.is_relevant(&lib.join("src").join("Lib.ipe")));
+    }
+
+    fn watched_set(scope: &WatchScope) -> BTreeSet<PathBuf> {
+        scope
+            .roots_to_watch()
+            .iter()
+            .map(|watched| watched.as_path().to_path_buf())
+            .collect()
+    }
+
+    /// A link inside a library's `src/` is never relevant, whether it names a file or a directory outside the library.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_inside_a_library_is_never_relevant() {
+        let (app, lib) = consumer_and_library("lib_link");
+        let outside = fs::canonicalize(tmp_dir("lib_link_outside")).unwrap();
+        fs::write(outside.join("Secret.ipe"), "module Secret exposing (s)\n").unwrap();
+        let scope = WatchScope::package(&app, &app, &[], std::slice::from_ref(&lib)).unwrap();
+        let file_link = lib.join("src").join("Leak.ipe");
+        std::os::unix::fs::symlink(outside.join("Secret.ipe"), &file_link).unwrap();
+        let in_lib_link = lib.join("src").join("Alias.ipe");
+        std::os::unix::fs::symlink(lib.join("src").join("Lib.ipe"), &in_lib_link).unwrap();
+        let dir_link = lib.join("src").join("Out");
+        std::os::unix::fs::symlink(&outside, &dir_link).unwrap();
+        assert!(!scope.is_relevant(&file_link));
+        assert!(!scope.is_relevant(&in_lib_link));
+        assert!(!scope.is_relevant(&dir_link.join("Secret.ipe")));
+        assert!(!scope.is_relevant(&dir_link.join("Gone.ipe")));
+    }
+
+    /// A library whose `src/` or `package.ipe` is a link is refused, and so is a library that does not exist.
+    #[cfg(unix)]
+    #[test]
+    fn a_library_with_a_linked_entry_is_refused() {
+        let (app, lib) = consumer_and_library("lib_linked_src");
+        let outside = fs::canonicalize(tmp_dir("lib_linked_src_outside")).unwrap();
+        fs::remove_dir_all(lib.join("src")).unwrap();
+        std::os::unix::fs::symlink(&outside, lib.join("src")).unwrap();
+        let refused = WatchScope::package(&app, &app, &[], std::slice::from_ref(&lib));
+        assert!(matches!(refused, Err(ScopeError::LibraryEntryRefused(p)) if p == lib.join("src")));
+
+        let (app, lib) = consumer_and_library("lib_linked_manifest");
+        fs::remove_file(lib.join("package.ipe")).unwrap();
+        std::os::unix::fs::symlink(outside.join("package.ipe"), lib.join("package.ipe")).unwrap();
+        let refused = WatchScope::package(&app, &app, &[], std::slice::from_ref(&lib));
+        assert!(
+            matches!(refused, Err(ScopeError::LibraryEntryRefused(p)) if p == lib.join("package.ipe"))
+        );
+
+        let missing = lib.with_file_name("missing");
+        let refused = WatchScope::package(&app, &app, &[], std::slice::from_ref(&missing));
+        assert!(matches!(refused, Err(ScopeError::LibraryNotFound(p)) if p == missing));
+    }
+
+    /// Library sources count toward the watch bound with the package's own.
+    #[test]
+    fn library_sources_count_toward_the_watch_bound() {
+        let (app, lib) = consumer_and_library("lib_bound");
+        let mut sources: Vec<PathBuf> = (0..MAX_WATCHED_FILES)
+            .map(|i| lib.join("src").join(format!("M{i}.ipe")))
+            .collect();
+        let at_bound = WatchScope::package(&app, &app, &sources, std::slice::from_ref(&lib));
+        assert!(at_bound.is_ok_and(|scope| scope.file_count() == MAX_WATCHED_FILES));
+        sources.push(app.join("src").join("Main.ipe"));
+        let refused = WatchScope::package(&app, &app, &sources, std::slice::from_ref(&lib));
+        assert!(matches!(
+            refused,
+            Err(ScopeError::TooManyFiles { found, max: MAX_WATCHED_FILES })
+                if found == MAX_WATCHED_FILES + 1
+        ));
+    }
+
+    /// A package nested inside its own library keeps the package's rule for its files, and the library's for the rest.
+    #[test]
+    fn a_package_nested_in_its_library_keeps_its_own_rule() {
+        let (_, lib) = consumer_and_library("lib_ancestor");
+        let app = lib.join("examples").join("demo");
+        fs::create_dir_all(app.join("src")).unwrap();
+        fs::create_dir_all(app.join("tests")).unwrap();
+        let scope = WatchScope::package(&app, &app, &[], std::slice::from_ref(&lib)).unwrap();
+        assert!(scope.is_relevant(&app.join("src").join("Main.ipe")));
+        assert!(scope.is_relevant(&app.join("tests").join("fixture.json")));
+        assert!(scope.is_relevant(&lib.join("src").join("Lib.ipe")));
+        assert!(!scope.is_relevant(&lib.join("examples").join("Other.ipe")));
     }
 }

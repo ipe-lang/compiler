@@ -21,7 +21,18 @@
 //! A test program compiles in its own universe ([`SourceSnapshot::test_view`]):
 //! a separate value built from the same text and the same catalog, never
 //! merged into the build's modules.
+//!
+//! A declared `depPath` library is resolved through held handles
+//! ([`dep_library::resolve`]) and its `src/` walked the same way, under the
+//! same ceilings as the project's own tree, each directory and module file
+//! owner-checked on the very handle read. Its modules join the build and
+//! every test universe as dependency modules, each carrying its package and
+//! whether that package exposes it, so the compiler judges every import
+//! across a package boundary. A dependency module whose module path another
+//! file of the build or of `tests/` already is refuses the read: no module
+//! of one package masks another's.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
@@ -32,10 +43,12 @@ use ipe_fs_open::{ByteCap, EntryCap, EntryName, FileKind};
 
 use crate::CliError;
 use crate::api_surface::ModulePath;
+use crate::dep_library::{self, DepLibrary, DepRefusalKind};
 use crate::ffi::{Catalog, FfiPrep, load_catalog, prepare};
 use crate::io_bounded::{self, SourceRefusal};
 use crate::output_dir::OutputRefusal;
 use crate::output_dir::held::HeldDir;
+use crate::package_name::PackageName;
 use crate::project::{
     CompiledDeps, MAX_DISCOVERED_MODULES, MAX_DISCOVERY_DEPTH, MAX_DISCOVERY_ENTRIES,
     ModulePathShape, ModuleSources, extract_imports_from_source, inject_compiled_std_closure,
@@ -55,6 +68,8 @@ pub enum SourceOrigin {
     Stdlib,
     /// An installed crate's FFI interface module.
     FfiInterface,
+    /// A module of a declared `depPath` library, read under its `src/`.
+    Dependency,
 }
 
 /// The part a snapshot module plays in the project build.
@@ -66,6 +81,8 @@ pub enum BuildRole {
     Stdlib,
     /// Read for the snapshot but never compiled by the build.
     Unbuilt,
+    /// A dependency module the build compiles alongside the entries, never an entry.
+    Dependency,
 }
 
 impl SourceOrigin {
@@ -75,23 +92,45 @@ impl SourceOrigin {
         match self {
             Self::Own(SourceDir::Src) => BuildRole::Entry,
             Self::Stdlib => BuildRole::Stdlib,
+            Self::Dependency => BuildRole::Dependency,
             Self::Own(SourceDir::Tests) | Self::FfiInterface => BuildRole::Unbuilt,
         }
     }
 }
 
+/// Where a snapshot module's text came from, with the package a dependency module belongs to.
+///
+/// A dependency module always carries its package and exposure: there is no
+/// dependency origin without a scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Placed {
+    /// A file of the project, under this directory.
+    Own(SourceDir),
+    /// Compiled-source stdlib text injected for an import.
+    Stdlib,
+    /// An installed crate's FFI interface module.
+    FfiInterface,
+    /// A module of the declared library `package`.
+    Dependency {
+        /// The declared name of the library.
+        package: PackageName,
+        /// Whether the library lists the module in its `exposedModules`.
+        exposure: ipe_db::Exposure,
+    },
+}
+
 /// One module's text and where it came from.
 #[derive(Debug, Clone)]
 pub struct SnapshotModule {
-    origin: SourceOrigin,
+    placed: Placed,
     path: PathBuf,
     text: Arc<str>,
 }
 
 impl SnapshotModule {
-    fn new(origin: SourceOrigin, path: PathBuf, text: String) -> Self {
+    fn new(placed: Placed, path: PathBuf, text: String) -> Self {
         Self {
-            origin,
+            placed,
             path,
             text: Arc::from(text),
         }
@@ -100,7 +139,32 @@ impl SnapshotModule {
     /// Where the text came from.
     #[must_use]
     pub const fn origin(&self) -> SourceOrigin {
-        self.origin
+        match &self.placed {
+            Placed::Own(dir) => SourceOrigin::Own(*dir),
+            Placed::Stdlib => SourceOrigin::Stdlib,
+            Placed::FfiInterface => SourceOrigin::FfiInterface,
+            Placed::Dependency { .. } => SourceOrigin::Dependency,
+        }
+    }
+
+    /// The package and exposure of a dependency module; `None` for every other module.
+    #[must_use]
+    pub fn dep_scope(&self) -> Option<ipe_db::DepScope> {
+        match &self.placed {
+            Placed::Dependency { package, exposure } => Some(ipe_db::DepScope {
+                package: ipe_db::DepPackage::new(package.as_str()),
+                exposure: *exposure,
+            }),
+            Placed::Own(_) | Placed::Stdlib | Placed::FfiInterface => None,
+        }
+    }
+
+    /// The declared library a dependency module belongs to; `None` for every other module.
+    fn dep_package(&self) -> Option<&PackageName> {
+        match &self.placed {
+            Placed::Dependency { package, .. } => Some(package),
+            Placed::Own(_) | Placed::Stdlib | Placed::FfiInterface => None,
+        }
     }
 
     /// The path the text is reported under; it is never read again.
@@ -116,6 +180,17 @@ impl SnapshotModule {
     }
 }
 
+/// The scope of every dependency module of `modules`: the one derivation a database's package scopes come from.
+#[must_use]
+pub fn package_scopes(modules: &BTreeMap<ModulePath, SnapshotModule>) -> ipe_db::PackageScopes {
+    ipe_db::PackageScopes::new(
+        modules
+            .iter()
+            .filter_map(|(module, held)| held.dep_scope().map(|scope| (module.clone(), scope)))
+            .collect(),
+    )
+}
+
 /// Ceiling on the bytes summed over every module file one snapshot reads.
 ///
 /// 256 MiB is far above any real project while refusing a tree of many
@@ -124,10 +199,11 @@ pub const SOURCE_TREE_READ_CAP: u64 = 256 * 1024 * 1024;
 
 /// The ceilings one snapshot read is held to.
 ///
-/// A directory is at depth 0 when it is `src/` or `tests/`; a directory past
-/// `depth`, a module past `modules`, a listed entry past `entries`, a file
-/// past `file_cap` bytes or module text past `total_bytes` summed over `src/`
-/// and `tests/` refuses the read.
+/// A directory is at depth 0 when it is `src/`, `tests/` or a library's
+/// `src/`; a directory past `depth`, a module past `modules`, a listed entry
+/// past `entries`, a file past `file_cap` bytes or module text past
+/// `total_bytes` refuses the read. The counts and the bytes are summed over
+/// every tree one snapshot walks, the libraries' included.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     depth: usize,
@@ -195,13 +271,15 @@ pub struct SourceSnapshot {
     ffi: FfiPrep,
     catalog: Catalog,
     deps: CompiledDeps,
+    library_dirs: Vec<PathBuf>,
 }
 
 impl SourceSnapshot {
     /// Read every module of `root` under `limits`, inject the stdlib closure and prepare FFI once.
     ///
-    /// `src/` is walked first, then `tests/` when present. The build's
-    /// modules are those of `src/` with the stdlib closure and the FFI
+    /// `src/` is walked first, then `tests/` when present, then the `src/`
+    /// of each declared `depPath` library. The build's modules are those of
+    /// `src/` and of the libraries with the stdlib closure and the FFI
     /// interfaces they reach; `tests/` modules are held apart
     /// ([`SourceSnapshot::tests`]), so a `tests/` module never masks, adds
     /// or refuses one of the build. The FFI catalog is read once through
@@ -217,21 +295,47 @@ impl SourceSnapshot {
     /// naming a Windows device; [`CliError::SourceRefused`] for a module file
     /// that is not a regular file or may not be read; [`CliError::Io`] for
     /// text that is not UTF-8 or another failure; every refusal of
-    /// [`ProjectRoot::cache_dir`], [`load_catalog`] and [`prepare`];
-    /// [`CliError::DependencyNotCompiled`], before any walk, when the manifest
-    /// declares a dependency.
+    /// [`ProjectRoot::cache_dir`], [`load_catalog`] and [`prepare`]; every
+    /// refusal of [`dep_library::resolve`], before any walk, among them
+    /// [`CliError::DependencyNotCompiled`] for an index or git dependency;
+    /// [`CliError::DependencyRefused`] for a library directory or module file
+    /// another user can write, and for a library module whose module path a
+    /// `src/` module, a `tests/` module or another library's module already is.
     pub fn read(root: &ProjectRoot, limits: Limits) -> Result<Self, CliError> {
-        let deps = root.manifest().compiled_dependencies()?;
+        let libraries = dep_library::resolve(root)?;
         let mut walk = Walk::new(limits);
-        walk.tree(root.src(), SourceDir::Src)?;
+        walk.tree(root.src(), Tree::Own(SourceDir::Src))?;
         if let Some(tests) = root.tests() {
-            walk.tree(tests, SourceDir::Tests)?;
+            walk.tree(tests, Tree::Own(SourceDir::Tests))?;
+        }
+        for library in &libraries {
+            walk.tree(library.src(), Tree::Dep(library))?;
         }
         let Walk {
             src: sources,
             tests,
+            deps: read_deps,
             ..
         } = walk;
+        let mut dep_modules = BTreeMap::new();
+        for (module, read) in read_deps {
+            let shadowed = sources.get(&module).or_else(|| tests.get(&module));
+            if let Some((first, _)) = shadowed {
+                return Err(dep_library::refused(
+                    &read.package,
+                    DepRefusalKind::Collision {
+                        module,
+                        first: first.clone(),
+                        second: read.path,
+                    },
+                ));
+            }
+            let placed = Placed::Dependency {
+                package: read.package,
+                exposure: read.exposure,
+            };
+            dep_modules.insert(module, SnapshotModule::new(placed, read.path, read.text));
+        }
         let own = sources
             .keys()
             .map(|module| (module.clone(), SourceDir::Src))
@@ -241,13 +345,18 @@ impl SourceSnapshot {
             &root.manifest().rust_ffi,
             root.path(),
         )?;
-        let (modules, ffi) = universe(sources, &own, &catalog)?;
+        let (modules, ffi) = universe(sources, &own, &dep_modules, &catalog)?;
         let tests = tests
             .into_iter()
             .map(|(module, (path, text))| {
-                let held = SnapshotModule::new(SourceOrigin::Own(SourceDir::Tests), path, text);
+                let held = SnapshotModule::new(Placed::Own(SourceDir::Tests), path, text);
                 (module, held)
             })
+            .collect();
+        let deps = CompiledDeps::of(package_scopes(&modules));
+        let library_dirs = libraries
+            .iter()
+            .filter_map(|library| library.src().path().parent().map(Path::to_path_buf))
             .collect();
         Ok(Self {
             modules,
@@ -255,7 +364,14 @@ impl SourceSnapshot {
             ffi,
             catalog,
             deps,
+            library_dirs,
         })
+    }
+
+    /// The directory of each `depPath` library the snapshot read, in manifest order.
+    #[must_use]
+    pub fn library_dirs(&self) -> &[PathBuf] {
+        &self.library_dirs
     }
 
     /// The `tests/` module `module` as the entry of a test program, when the snapshot holds it.
@@ -282,7 +398,8 @@ impl SourceSnapshot {
     /// The universe the test program `entry` compiles in, separate from the build's modules.
     ///
     /// Its project modules are the entry, every `src/` module, and every
-    /// other `tests/` module. A `tests/` module whose module path a `src/`
+    /// other `tests/` module; every dependency module of the snapshot joins
+    /// them with the scope it was read with. A `tests/` module whose module path a `src/`
     /// module holds is refused before any is admitted, so no file of one
     /// directory is silently masked by the other. The one pair kept is the
     /// project's test entry `tests/Main.ipe` beside `src/Main.ipe`: the
@@ -305,21 +422,31 @@ impl SourceSnapshot {
         snapshot.refuse_shadowed_tests()?;
         let mut own = BTreeMap::new();
         let mut sources = ModuleSources::new();
+        let mut dep_modules = BTreeMap::new();
         admit(&mut own, &mut sources, entry, entry_held, SourceDir::Tests);
         for (module, held) in &snapshot.modules {
-            if held.origin == SourceOrigin::Own(SourceDir::Src) {
-                admit(&mut own, &mut sources, module, held, SourceDir::Src);
+            match held.origin() {
+                SourceOrigin::Own(SourceDir::Src) => {
+                    admit(&mut own, &mut sources, module, held, SourceDir::Src);
+                }
+                SourceOrigin::Dependency => {
+                    dep_modules.insert(module.clone(), held.clone());
+                }
+                SourceOrigin::Own(SourceDir::Tests)
+                | SourceOrigin::Stdlib
+                | SourceOrigin::FfiInterface => {}
             }
         }
         for (module, held) in &snapshot.tests {
             admit(&mut own, &mut sources, module, held, SourceDir::Tests);
         }
-        let (modules, ffi) = universe(sources, &own, &snapshot.catalog)?;
+        let (modules, ffi) = universe(sources, &own, &dep_modules, &snapshot.catalog)?;
+        let deps = CompiledDeps::of(package_scopes(&modules));
         Ok(TestView {
             entry: entry.clone(),
             modules,
             ffi,
-            deps: snapshot.deps.clone(),
+            deps,
         })
     }
 
@@ -334,7 +461,7 @@ impl SourceSnapshot {
             .find_map(|(module, test_file)| {
                 self.modules
                     .get(module)
-                    .filter(|src| src.origin == SourceOrigin::Own(SourceDir::Src))
+                    .filter(|src| src.origin() == SourceOrigin::Own(SourceDir::Src))
                     .map(|src| CliError::TestsModuleShadowed {
                         test_file: test_file.path().to_path_buf(),
                         src_file: src.path().to_path_buf(),
@@ -538,28 +665,57 @@ fn admit(
     }
 }
 
-/// Inject the stdlib closure into `sources` and prepare FFI over `catalog`, giving each module its origin.
+/// Add the dependency modules `deps` to `sources`, inject the stdlib closure and prepare FFI over `catalog`, giving each module its origin.
 ///
-/// `own` names the directory of every project module of `sources`.
+/// `own` names the directory of every project module of `sources`. Each
+/// dependency module is added before injection, so the stdlib closure and
+/// the FFI preparation see its imports and never insert text at its path.
 /// Injection and preparation each insert only keys absent from `sources`
 /// and record what they inserted; a module's origin is the record that
-/// holds it, the project's first.
+/// holds it, the project's first, then the libraries'.
+///
+/// # Errors
+/// [`DepRefusalKind::Collision`] when a dependency module's path is
+/// already a module of `sources`; every refusal of [`prepare`].
 fn universe(
     mut sources: ModuleSources,
     own: &BTreeMap<ModulePath, SourceDir>,
+    deps: &BTreeMap<ModulePath, SnapshotModule>,
     catalog: &Catalog,
 ) -> Result<(BTreeMap<ModulePath, SnapshotModule>, FfiPrep), CliError> {
+    for (module, held) in deps {
+        let Some(package) = held.dep_package() else {
+            continue;
+        };
+        match sources.entry(module.clone()) {
+            Entry::Vacant(slot) => {
+                slot.insert((held.path().to_path_buf(), held.text().to_owned()));
+            }
+            Entry::Occupied(slot) => {
+                return Err(dep_library::refused(
+                    package,
+                    DepRefusalKind::Collision {
+                        module: module.clone(),
+                        first: slot.get().0.clone(),
+                        second: held.path().to_path_buf(),
+                    },
+                ));
+            }
+        }
+    }
     let stdlib = inject_compiled_std_closure(&mut sources, &mut Vec::new());
     let ffi = prepare(&mut sources, catalog)?;
     let modules = sources
         .into_iter()
         .filter_map(|(module, (path, text))| {
             let origin = if let Some(dir) = own.get(&module) {
-                SourceOrigin::Own(*dir)
+                Placed::Own(*dir)
+            } else if let Some(held) = deps.get(&module) {
+                held.placed.clone()
             } else if stdlib.contains(&module) {
-                SourceOrigin::Stdlib
+                Placed::Stdlib
             } else if ffi.injected.contains(&module) {
-                SourceOrigin::FfiInterface
+                Placed::FfiInterface
             } else {
                 // Text no step recorded inserting earns no origin and is
                 // never compiled: an import of it resolves to nothing.
@@ -590,6 +746,25 @@ fn before_read(path: &Path) {
     });
 }
 
+/// The tree one walk step is under: a directory of the project, or a library's `src/`.
+#[derive(Clone, Copy)]
+enum Tree<'l> {
+    /// A directory of the project.
+    Own(SourceDir),
+    /// The `src/` of a declared `depPath` library, every handle judged by it.
+    Dep(&'l DepLibrary),
+}
+
+/// One module file read under a library's `src/`.
+struct DepRead {
+    /// The declared name of the library.
+    package: PackageName,
+    /// Whether the library lists the module in its `exposedModules`.
+    exposure: ipe_db::Exposure,
+    path: PathBuf,
+    text: String,
+}
+
 /// The state of one held walk.
 struct Walk {
     limits: Limits,
@@ -598,6 +773,7 @@ struct Walk {
     bytes: u64,
     src: ModuleSources,
     tests: ModuleSources,
+    deps: BTreeMap<ModulePath, DepRead>,
 }
 
 impl Walk {
@@ -609,12 +785,18 @@ impl Walk {
             bytes: 0,
             src: ModuleSources::new(),
             tests: ModuleSources::new(),
+            deps: BTreeMap::new(),
         }
     }
 
     /// Walk the held tree `top`, reading each module file under it.
-    fn tree(&mut self, top: &HeldDir, dir: SourceDir) -> Result<(), CliError> {
-        self.directory(top, 0, Some(&[]), dir)
+    ///
+    /// A library's `src/` is judged before it is listed.
+    fn tree(&mut self, top: &HeldDir, tree: Tree<'_>) -> Result<(), CliError> {
+        if let Tree::Dep(library) = tree {
+            library.judge_dir(top)?;
+        }
+        self.directory(top, 0, Some(&[]), tree)
     }
 
     /// List `held`, walk each subdirectory and read each module file.
@@ -628,7 +810,7 @@ impl Walk {
         held: &HeldDir,
         depth: usize,
         segments: Option<&[String]>,
-        dir: SourceDir,
+        tree: Tree<'_>,
     ) -> Result<(), CliError> {
         if depth > self.limits.depth {
             return Err(CliError::DiscoveryLimitReached {
@@ -659,6 +841,9 @@ impl Walk {
                         .child(name.as_os_str())
                         .map_err(|error| link_refusal(error, &path))?;
                     if let Some(child) = child {
+                        if let Tree::Dep(library) = tree {
+                            library.judge_dir(&child)?;
+                        }
                         let below = segments.and_then(|segments| {
                             name.as_os_str().to_str().map(|segment| {
                                 let mut below = segments.to_vec();
@@ -666,7 +851,7 @@ impl Walk {
                                 below
                             })
                         });
-                        self.directory(&child, depth.saturating_add(1), below.as_deref(), dir)?;
+                        self.directory(&child, depth.saturating_add(1), below.as_deref(), tree)?;
                     }
                 }
                 FileKind::Regular
@@ -683,7 +868,7 @@ impl Walk {
                             SourceRefusal::NotRegularFile,
                         ));
                     }
-                    self.module(held, &name, path, module, dir)?;
+                    self.module(held, &name, path, module, tree)?;
                 }
             }
         }
@@ -701,13 +886,19 @@ impl Walk {
     }
 
     /// Read the module file `name` of `held` as `module`.
+    ///
+    /// A library's module file is judged on the handle it is read through.
+    ///
+    /// # Errors
+    /// [`DepRefusalKind::Collision`] when a library module's path is a
+    /// module another library's walk already read.
     fn module(
         &mut self,
         held: &HeldDir,
         name: &EntryName,
         path: PathBuf,
         module: ModulePath,
-        dir: SourceDir,
+        tree: Tree<'_>,
     ) -> Result<(), CliError> {
         if self.read >= self.limits.modules {
             return Err(CliError::DiscoveryLimitReached {
@@ -725,14 +916,18 @@ impl Walk {
         let remaining = self.limits.total_bytes.saturating_sub(self.bytes);
         let left = ByteCap::from_nonzero(NonZeroU64::new(remaining).unwrap_or(NonZeroU64::MIN));
         let cap = self.limits.file_cap.min(left);
-        let text = held
-            .read_file_capped(name, cap)
-            .map_err(|error| match error {
-                CliError::FileTooLarge { .. } if cap < self.limits.file_cap => {
-                    self.total_refusal(&path)
-                }
-                other => link_refusal(other, &path),
-            })?;
+        let read = match tree {
+            Tree::Own(_) => held.read_file_capped(name, cap),
+            Tree::Dep(library) => {
+                held.read_file_capped_judged(name, cap, |meta, at| library.judge_file(meta, at))
+            }
+        };
+        let text = read.map_err(|error| match error {
+            CliError::FileTooLarge { .. } if cap < self.limits.file_cap => {
+                self.total_refusal(&path)
+            }
+            other => link_refusal(other, &path),
+        })?;
         self.bytes = self
             .bytes
             .saturating_add(u64::try_from(text.len()).unwrap_or(u64::MAX));
@@ -740,11 +935,35 @@ impl Walk {
             return Err(self.total_refusal(&path));
         }
         self.read = self.read.saturating_add(1);
-        let tree = match dir {
-            SourceDir::Src => &mut self.src,
-            SourceDir::Tests => &mut self.tests,
-        };
-        tree.insert(module, (path, text));
+        match tree {
+            Tree::Own(SourceDir::Src) => {
+                self.src.insert(module, (path, text));
+            }
+            Tree::Own(SourceDir::Tests) => {
+                self.tests.insert(module, (path, text));
+            }
+            Tree::Dep(library) => match self.deps.entry(module) {
+                Entry::Vacant(slot) => {
+                    let exposure = library.exposure(slot.key());
+                    slot.insert(DepRead {
+                        package: library.name().clone(),
+                        exposure,
+                        path,
+                        text,
+                    });
+                }
+                Entry::Occupied(slot) => {
+                    return Err(dep_library::refused(
+                        library.name(),
+                        DepRefusalKind::Collision {
+                            module: slot.key().clone(),
+                            first: slot.get().path.clone(),
+                            second: path,
+                        },
+                    ));
+                }
+            },
+        }
         Ok(())
     }
 
@@ -855,7 +1074,7 @@ impl<'s> ModuleSet<'s> {
         let is_src = |module: &[String]| {
             snapshot
                 .module(module)
-                .is_some_and(|m| m.origin == SourceOrigin::Own(SourceDir::Src))
+                .is_some_and(|m| m.origin() == SourceOrigin::Own(SourceDir::Src))
         };
         let roots: Vec<&'s ModulePath> = match entries {
             EntrySet::Programs(programs) => {
@@ -867,7 +1086,7 @@ impl<'s> ModuleSet<'s> {
                 snapshot
                     .modules
                     .iter()
-                    .filter(|(_, m)| m.origin == SourceOrigin::Own(SourceDir::Src))
+                    .filter(|(_, m)| m.origin() == SourceOrigin::Own(SourceDir::Src))
                     .map(|(module, _)| module)
                     .collect()
             }
@@ -1082,12 +1301,8 @@ mod tests {
         );
     }
 
-    /// Each dependency builder, spelled as a `package.ipe` field, with the kind it declares.
-    const DECLARED_DEPS: [(&str, crate::project::DepKind); 3] = [
-        (
-            "dependencies = [ depPath \"s-lib\" \"../s-lib\" ]",
-            crate::project::DepKind::Path,
-        ),
+    /// Each dependency builder no command compiles yet, spelled as a `package.ipe` field, with the kind it declares.
+    const UNCOMPILED_DEPS: [(&str, crate::project::DepKind); 2] = [
         (
             "dependencies = [ dep \"s-lib\" \"^1.0\" ]",
             crate::project::DepKind::Index,
@@ -1098,11 +1313,11 @@ mod tests {
         ),
     ];
 
-    /// A manifest that declares any dependency refuses the read, naming the
-    /// dependency and its kind, since no dependency is compiled yet.
+    /// A manifest that declares an index or git dependency refuses the read,
+    /// naming the dependency and its kind.
     #[test]
-    fn a_declared_dependency_refuses_the_read() {
-        for (field, kind) in DECLARED_DEPS {
+    fn an_index_or_git_dependency_refuses_the_read() {
+        for (field, kind) in UNCOMPILED_DEPS {
             let scratch = resolve(&SourceTree::main(MAIN).field(field));
             let result = read(&scratch, Limits::DEFAULT);
             assert!(
@@ -1116,13 +1331,282 @@ mod tests {
         }
     }
 
+    /// An index dependency beside a sound `depPath` library still refuses the read by name.
+    #[test]
+    fn an_index_dependency_beside_a_path_library_refuses_the_read() {
+        let scratch = resolve(
+            &library_tree(
+                SourceTree::main(MAIN),
+                "s-lib",
+                &[("Lib", &module_source("Lib", &[]))],
+            )
+            .field("dependencies = [ depPath \"s-lib\" \"s-lib\", dep \"t-lib\" \"^1.0\" ]"),
+        );
+        let result = read(&scratch, Limits::DEFAULT);
+        assert!(
+            matches!(
+                &result,
+                Err(CliError::DependencyNotCompiled { name, kind: crate::project::DepKind::Index })
+                    if name.as_str() == "t-lib"
+            ),
+            "{result:?}"
+        );
+    }
+
+    /// The `package.ipe` text of the library `name` exposing `Lib`.
+    fn library_manifest(name: &str) -> String {
+        format!(
+            "module Package exposing (package)\n\npackage =\n    {{ name = \"{name}\", exposedModules = [ \"Lib\" ] }}\n"
+        )
+    }
+
+    /// `tree` with the library `name` written in its directory `name/`, holding `modules` under `src/`.
+    fn library_tree(tree: SourceTree, name: &str, modules: &[(&str, &str)]) -> SourceTree {
+        let mut tree = tree.file(
+            &format!("{name}/package.ipe"),
+            library_manifest(name).as_bytes(),
+        );
+        for (module, text) in modules {
+            let file = format!("{name}/src/{}.ipe", module.replace('.', "/"));
+            tree = tree.file(&file, text.as_bytes());
+        }
+        tree
+    }
+
+    /// The field declaring the library `name` at its directory `name/`.
+    fn path_dep(name: &str) -> String {
+        format!("dependencies = [ depPath \"{name}\" \"{name}\" ]")
+    }
+
+    /// A project whose `Main` imports `Lib` of the library `s-lib`, which imports its unlisted `Lib.Inner`.
+    fn consumer() -> SourceTree {
+        let main = module_source("Main", &["Lib"]);
+        library_tree(
+            SourceTree::main(&main),
+            "s-lib",
+            &[
+                ("Lib", &module_source("Lib", &["Lib.Inner"])),
+                ("Lib.Inner", &module_source("Lib.Inner", &[])),
+            ],
+        )
+        .field(&path_dep("s-lib"))
+    }
+
+    /// Whether `result` is the dependency refusal `matches` accepts.
+    fn is_dep_refusal(
+        result: &Result<SourceSnapshot, CliError>,
+        matches: impl Fn(&DepRefusalKind) -> bool,
+    ) -> bool {
+        matches!(result, Err(CliError::DependencyRefused(refusal)) if matches(refusal.kind()))
+    }
+
+    /// A `depPath` library's modules join the build as dependency modules, each with its package and exposure.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_library_joins_the_build_with_its_scope() {
+        let scratch = resolve(&consumer());
+        let snapshot = read(&scratch, Limits::DEFAULT).expect("read");
+        let lib = snapshot.module(&path("Lib")).expect("Lib read");
+        assert_eq!(lib.origin(), SourceOrigin::Dependency);
+        assert_eq!(lib.origin().build_role(), BuildRole::Dependency);
+        let scope = lib.dep_scope().expect("a dependency scope");
+        assert_eq!(scope.package.name(), "s-lib");
+        assert_eq!(scope.exposure, ipe_db::Exposure::Exposed);
+        let inner = snapshot.module(&path("Lib.Inner")).expect("Lib.Inner read");
+        let inner_scope = inner.dep_scope().expect("a dependency scope");
+        assert_eq!(inner_scope.exposure, ipe_db::Exposure::Internal);
+        let main = snapshot.module(&path("Main")).expect("Main read");
+        assert!(main.dep_scope().is_none());
+        let scopes = snapshot.compiled_deps().scopes();
+        assert_eq!(*scopes, package_scopes(snapshot.modules()));
+        assert!(scopes.get(&path("Lib")).is_some());
+        assert!(scopes.get(&path("Main")).is_none());
+    }
+
+    /// Every test universe holds the snapshot's dependency modules with their scopes.
+    #[cfg(unix)]
+    #[test]
+    fn a_test_view_holds_the_dependency_modules() {
+        let spec = module_source("LibSpec", &["Lib"]);
+        let scratch = resolve(&consumer().test_module("LibSpec", &spec));
+        let snapshot = read(&scratch, Limits::DEFAULT).expect("read");
+        let view = test_view(&snapshot, "LibSpec").expect("view");
+        assert_eq!(
+            seen(&view, "Lib.Inner").map(|(_, origin)| origin),
+            Some(SourceOrigin::Dependency)
+        );
+        assert!(view.compiled_deps().scopes().get(&path("Lib")).is_some());
+    }
+
+    /// A library module on the path of a `src/` module refuses the read; renamed, it reads.
+    #[cfg(unix)]
+    #[test]
+    fn a_library_module_on_an_own_module_path_is_refused() {
+        let scratch = resolve(&consumer().module("Lib.Inner", &module_source("Lib.Inner", &[])));
+        let result = read(&scratch, Limits::DEFAULT);
+        assert!(
+            is_dep_refusal(&result, |kind| matches!(
+                kind,
+                DepRefusalKind::Collision { module, .. } if *module == path("Lib.Inner")
+            )),
+            "{result:?}"
+        );
+        let renamed = resolve(&consumer().module("Own", &module_source("Own", &[])));
+        assert!(read(&renamed, Limits::DEFAULT).is_ok());
+    }
+
+    /// A library module on the path of a `tests/` module refuses the read.
+    #[cfg(unix)]
+    #[test]
+    fn a_library_module_on_a_test_module_path_is_refused() {
+        let scratch =
+            resolve(&consumer().test_module("Lib.Inner", &module_source("Lib.Inner", &[])));
+        let result = read(&scratch, Limits::DEFAULT);
+        assert!(
+            is_dep_refusal(&result, |kind| matches!(
+                kind,
+                DepRefusalKind::Collision { .. }
+            )),
+            "{result:?}"
+        );
+    }
+
+    /// Two libraries holding one module path refuse the read.
+    #[cfg(unix)]
+    #[test]
+    fn two_libraries_with_one_module_path_are_refused() {
+        let tree = library_tree(
+            library_tree(
+                SourceTree::main(MAIN),
+                "s-lib",
+                &[("Lib", &module_source("Lib", &[]))],
+            ),
+            "t-lib",
+            &[("Lib", &module_source("Lib", &[]))],
+        )
+        .field("dependencies = [ depPath \"s-lib\" \"s-lib\", depPath \"t-lib\" \"t-lib\" ]");
+        let result = read(&resolve(&tree), Limits::DEFAULT);
+        assert!(
+            is_dep_refusal(&result, |kind| matches!(
+                kind,
+                DepRefusalKind::Collision { .. }
+            )),
+            "{result:?}"
+        );
+    }
+
+    /// The module ceiling sums own and library modules: three fit three, not two.
+    #[cfg(unix)]
+    #[test]
+    fn the_module_ceiling_spans_own_and_library_trees() {
+        let scratch = resolve(&consumer());
+        assert!(read(&scratch, Limits::DEFAULT.modules(3)).is_ok());
+        let result = read(&scratch, Limits::DEFAULT.modules(2));
+        assert!(is_limit_refusal(&result), "{result:?}");
+    }
+
+    /// The byte ceiling sums own and library text: refused one byte short of their sum.
+    #[cfg(unix)]
+    #[test]
+    fn the_byte_ceiling_spans_own_and_library_trees() {
+        let scratch = resolve(&consumer());
+        let snapshot = read(&scratch, Limits::DEFAULT).expect("read");
+        let total: u64 = [path("Main"), path("Lib"), path("Lib.Inner")]
+            .iter()
+            .filter_map(|module| snapshot.module(module))
+            .map(|held| u64::try_from(held.text().len()).unwrap_or(u64::MAX))
+            .sum();
+        assert!(read(&scratch, Limits::DEFAULT.total_bytes(total)).is_ok());
+        let result = read(
+            &scratch,
+            Limits::DEFAULT.total_bytes(total.saturating_sub(1)),
+        );
+        assert!(is_limit_refusal(&result), "{result:?}");
+    }
+
+    /// A library module file every user can write refuses the read.
+    #[cfg(unix)]
+    #[test]
+    fn a_world_writable_library_module_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let scratch = resolve(&consumer());
+        let file = scratch.root().path().join("s-lib/src/Lib/Inner.ipe");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).expect("chmod");
+        let result = read(&scratch, Limits::DEFAULT);
+        assert!(
+            is_dep_refusal(&result, |kind| matches!(
+                kind,
+                DepRefusalKind::Untrusted { path, breach: crate::owner_trust::Breach::WorldWritable }
+                    if path.ends_with("Inner.ipe")
+            )),
+            "{result:?}"
+        );
+    }
+
+    /// A directory under a library's `src/` every user can write refuses the read.
+    #[cfg(unix)]
+    #[test]
+    fn a_world_writable_library_directory_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let scratch = resolve(&consumer());
+        let dir = scratch.root().path().join("s-lib/src/Lib");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+        let result = read(&scratch, Limits::DEFAULT);
+        assert!(
+            is_dep_refusal(&result, |kind| matches!(
+                kind,
+                DepRefusalKind::Untrusted {
+                    breach: crate::owner_trust::Breach::WorldWritable,
+                    ..
+                }
+            )),
+            "{result:?}"
+        );
+    }
+
+    /// A module file under a library's `src/` that is not a regular file refuses the read.
+    #[cfg(unix)]
+    #[test]
+    fn a_non_regular_library_module_is_refused() {
+        let scratch = resolve(&consumer());
+        let fifo = scratch.root().path().join("s-lib/src/Pipe.ipe");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(made.success());
+        let result = read(&scratch, Limits::DEFAULT);
+        assert!(matches!(
+            &result,
+            Err(CliError::SourceRefused {
+                reason: SourceRefusal::NotRegularFile,
+                ..
+            })
+        ));
+    }
+
+    /// A link under a library's `src/` refuses the read.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_under_a_library_src_is_refused() {
+        use crate::output_dir::test_links::plant_link;
+        let scratch = resolve(&consumer());
+        let outside = scratch.root().path().join("Outside.ipe");
+        std::fs::write(&outside, module_source("Linked", &[])).expect("write target");
+        plant_link(
+            &outside,
+            &scratch.root().path().join("s-lib/src/Linked.ipe"),
+        );
+        assert!(is_symlink_refusal(&read(&scratch, Limits::DEFAULT)));
+    }
+
     /// The dependency refusal comes before the walk: a symbolic link the walk
     /// would refuse is never reached.
     #[cfg(unix)]
     #[test]
     fn a_declared_dependency_is_refused_before_the_walk() {
         use crate::output_dir::test_links::plant_link;
-        let [(field, _), ..] = DECLARED_DEPS;
+        let [(field, _), ..] = UNCOMPILED_DEPS;
         let scratch = resolve(&SourceTree::main(MAIN).field(field));
         let outside = scratch.root().path().join("Outside.ipe");
         std::fs::write(&outside, module_source("Linked", &[])).expect("write target");

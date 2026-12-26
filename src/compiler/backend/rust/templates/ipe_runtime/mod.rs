@@ -58,6 +58,7 @@ pub mod task;
 pub mod threads;
 pub mod telemetry;
 pub mod csp;
+pub mod page_style;
 pub mod frames;
 pub mod entropy;
 pub mod time;
