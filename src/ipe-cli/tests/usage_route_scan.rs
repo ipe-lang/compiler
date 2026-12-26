@@ -147,6 +147,12 @@ const ADMITTED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "init.rs",
+        "swapped_positionals",
+        1,
+        "a shape and a directory typed in the wrong order",
+    ),
+    (
+        "init.rs",
         "target_dir_name",
         1,
         "a target path argument with no final name to call the project",
@@ -291,7 +297,7 @@ const UNROUTED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "driver/build_pipeline.rs",
-        "write_emitted_project",
+        "write_placed_project",
         1,
         "built in a file another lane owns; its route is decided there",
     ),
