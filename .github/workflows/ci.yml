@@ -357,6 +357,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/rust-toolchain-pinned
       - run: cargo check --locked -p ipe -p ipe_fs_open -p ipe_sandbox --all-targets
+      # The jail crate's test targets with warnings denied: an import or helper
+      # whose only users are unix-gated tests is unused on Windows alone.
+      - run: cargo check --locked -p ipe_sandbox --all-targets
+        env:
+          RUSTFLAGS: -D warnings
       - run: cargo check --locked -p ipe-runtime-rust --lib --tests --no-default-features
       - run: cargo check --locked -p ipe-runtime-rust --lib --tests --features tui
       # The SQLite location proof's profile confinement and reparse refusal.
