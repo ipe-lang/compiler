@@ -3338,8 +3338,9 @@ impl EditTarget {
 /// lines, never as an edit.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Candidates {
-    /// The region a sole candidate replaces, when provable.
-    region: Option<EditTarget>,
+    /// The region a sole candidate replaces, when provable (boxed so
+    /// `Diagnostic` stays under clippy's `result_large_err` threshold).
+    region: Option<Box<EditTarget>>,
     /// The ranked hits, best first.
     hits: Box<[Hit<Box<str>>]>,
 }
@@ -3347,13 +3348,16 @@ pub struct Candidates {
 impl Candidates {
     /// Ranked hits with a proven (or absent) replace region.
     #[must_use]
-    pub const fn at(region: Option<EditTarget>, hits: Box<[Hit<Box<str>>]>) -> Self {
-        Self { region, hits }
+    pub fn at(region: Option<EditTarget>, hits: Box<[Hit<Box<str>>]>) -> Self {
+        Self {
+            region: region.map(Box::new),
+            hits,
+        }
     }
 
     /// Ranked hits that are hints only: no region, so never an edit.
     #[must_use]
-    pub const fn hints(hits: Box<[Hit<Box<str>>]>) -> Self {
+    pub fn hints(hits: Box<[Hit<Box<str>>]>) -> Self {
         Self::at(None, hits)
     }
 
