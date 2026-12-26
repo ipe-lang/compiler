@@ -6,7 +6,7 @@ exit: 0
   Development
     ipe init     Scaffold a new Ipê project.
     ipe dev      The development inner loop — build, run, and watch with Debug.* on and no jail.
-    ipe release  Build, run, or eject the production artifact — optimised, Debug.* gated.
+    ipe release  The production artifact — build, run, or eject it; optimised, Debug.* gated.
 
   Quality
     ipe type-check  Check a program through type inference and lowering, without building or running it.
