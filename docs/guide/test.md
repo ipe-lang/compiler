@@ -7,7 +7,7 @@ gate on.
 
 ## The mental model
 
-Three knots.
+Four knots.
 
 - **A test is a value.** `Test.test name thunk` builds a single test; `Test.suite
   name children` groups tests (and sub-suites) into a tree. Tests are data you
@@ -23,13 +23,21 @@ Three knots.
   pass/fail summary, and exits `0` when everything passed and non-zero otherwise.
   A test module's `main` is just `Test.runMain [...]`, which is exactly what a CI
   step needs: run it, trust the exit code.
+- **A property is a test over drawn values.** `Test.fuzz fuzzer name property`
+  checks `property` on 100 values an `Ipe.Test.Fuzz` fuzzer draws. The draws
+  are the same on every run — the seed comes from the test name — and a
+  failure is shrunk to the smallest counterexample before it is reported, with
+  the seed that replays it. A fuzzer is built from small pieces (`intRange`,
+  `list`, `map2`, `andThen`, `filter`), and every value it shrinks to is one it
+  could have drawn, so a shrunk counterexample still meets the fuzzer's
+  `filter`.
 
 ## A worked example: an arithmetic suite
 
 The example under
 [`examples/shapes/script/test-suite`](https://github.com/ipe-lang/compiler/blob/main/examples/shapes/script/test-suite/src/Main.ipe)
 tests a couple of pure helpers, exercising the equality, `Result`, and boolean
-assertions, and wires the tree to `runMain`.
+assertions and one property, and wires the tree to `runMain`.
 
 Each test is a `name` paired with a thunk that returns a `TestResult`; the suite
 is a plain list of them:
@@ -44,8 +52,15 @@ suite =
         , Test.test "positive parse succeeds" (\_ -> Test.ok (parsePositive 7))
         , Test.test "non-positive parse fails" (\_ -> Test.err (parsePositive 0))
         , Test.test "membership is true" (\_ -> Test.isTrue (List.member 2 [ 1, 2, 3 ]))
+        , Test.fuzz
+            (Fuzz.intRange (-1000000) 1000000)
+            "doubling is always even"
+            (\n -> Test.equal 0 (modBy 2 (doubled n)))
         ]
 ```
+
+The last entry is a property: it holds for every `n` in the range, so it
+passes on all 100 draws.
 
 `main` is nothing but the runner over the tree:
 
@@ -58,12 +73,24 @@ Running it (`ipe dev run`) prints the summary and exits `0` because every assert
 passed:
 
 ```text
-6 passed, 0 failed (6 total)
+7 passed, 0 failed (7 total)
 ```
 
 A failing `Test.equal` would print a `FAIL` line naming the test and the
 "expected … but got …" reason, and `runMain` would exit non-zero — the signal CI
-reads.
+reads. A failing property prints the seed and run it failed on, the shrunk
+counterexample, and the reason. A property `x < 1000` over
+`Fuzz.intRange 0 1000000` reports the boundary, whatever value first failed:
+
+```text
+seed 0x…, run … of 100, shrunk in … steps
+counterexample: 1000
+expected True but got False
+```
+
+`Test.fuzzWith { runs = 1, seed = Just seed }` replays that one run;
+`fuzzWith` takes `runs` from `1` to `10000`, and anything outside fails the test
+by naming the range.
 
 ## The why
 
@@ -79,14 +106,25 @@ how to check, not by scraping printed text. And because the assertions are total
 functions over the values under test, the framework itself has no I/O and no
 hidden state — a suite is as pure and reproducible as the code it exercises.
 
+A property keeps that guarantee. Its draws are a pure function of the fuzzer,
+the property and the test name, so a red property is red on every run and on
+every machine, and its report carries the seed that replays it. Every loop in
+the runner has a [declared ceiling][principles]: a fuzzer that keeps
+discarding, through `filter` or an endless `andThen`, fails the test with "too
+many discarded examples" instead of passing vacuously; and shrinking stops
+after 2000 evaluations and says so. A property that raises a runtime error,
+such as an `Int` overflow, is a failure that is shrunk and reported like any
+other, never the end of the test binary.
+
 [principles]: https://github.com/ipe-lang/compiler/blob/main/PRINCIPLES.md
 
 ## References
 
 - **Per-symbol reference:** `ipe doc Ipe.Test` — every builder
   (`test` / `suite`), assertion (`equal` / `notEqual` / `ok` / `err` /
-  `expectErr` / `isTrue` / `isFalse`), and runner (`run` / `summarise` /
-  `runMain`).
+  `expectErr` / `isTrue` / `isFalse`), property (`fuzz` / `fuzzWith`), and
+  runner (`run` / `summarise` / `runMain`). `ipe doc Ipe.Test.Fuzz` — every
+  fuzzer and combinator.
 - **Sibling guides:** [Result](result.md) — the type `Test.ok` / `Test.err`
   assert over. [Error](error.md) — the classified failure `Test.expectErr` matches
   on by kind. [Lists](list.md) — a suite is a list of tests, composed with the

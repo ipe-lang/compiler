@@ -656,9 +656,11 @@ pub(crate) fn user_ipe_db_store_first_repeated_name(
     names: Vec<String>,
 ) -> IpeMaybe<String> {
     let _ipe_recursion_guard = crate::recursion_guard();
-    let mut seen = seen;
-    let mut names = names;
+    let mut __tco_0 = seen;
+    let mut __tco_1 = names;
     loop {
+        let mut seen = __tco_0;
+        let mut names = __tco_1;
         match (names).as_slice() {
             [] => {
                 return IpeMaybe::Nothing;
@@ -669,10 +671,8 @@ pub(crate) fn user_ipe_db_store_first_repeated_name(
                 if list_any(({ let name = name.clone(); { let __ipe_fn: Box<dyn Fn(String) -> bool + Send + Sync + 'static> = Box::new(move |__u_eta_0: String| -> bool { crate::user_ipe_db_store_same_sql_ident(name.clone(), __u_eta_0) }); __ipe_fn } }), seen.clone()) {
                     return IpeMaybe::Just(name);
                 } else {
-                    let __tco_0 = ipe_runtime::list::ipe_list_cons(name, seen);
-                    let __tco_1 = rest;
-                    seen = __tco_0;
-                    names = __tco_1;
+                    __tco_0 = ipe_runtime::list::ipe_list_cons(name, seen);
+                    __tco_1 = rest;
                     continue;
                 }
             }
@@ -684,8 +684,9 @@ pub(crate) fn user_ipe_db_store_first_invalid_column(
     columns: Vec<IpeDbStoreColumn>,
 ) -> IpeMaybe<String> {
     let _ipe_recursion_guard = crate::recursion_guard();
-    let mut columns = columns;
+    let mut __tco_0 = columns;
     loop {
+        let mut columns = __tco_0;
         match (columns).as_slice() {
             [] => {
                 return IpeMaybe::Nothing;
@@ -695,8 +696,7 @@ pub(crate) fn user_ipe_db_store_first_invalid_column(
                 let rest = rest.to_vec();
                 let name = crate::user_ipe_db_store_column_name(first);
                 if crate::user_ipe_db_store_valid_sql_ident_plain(name.clone()) {
-                    let __tco_0 = rest;
-                    columns = __tco_0;
+                    __tco_0 = rest;
                     continue;
                 } else {
                     return IpeMaybe::Just(name);
@@ -772,10 +772,13 @@ pub(crate) fn user_ipe_db_store_declared_column(
     name: String,
 ) -> IpeMaybe<IpeDbStoreColumn> {
     let _ipe_recursion_guard = crate::recursion_guard();
-    let mut declared = declared;
-    let mut current = current;
-    let mut name = name;
+    let mut __tco_0 = declared;
+    let mut __tco_1 = current;
+    let mut __tco_2 = name;
     loop {
+        let mut declared = __tco_0;
+        let mut current = __tco_1;
+        let mut name = __tco_2;
         match (declared).as_slice() {
             [] => {
                 return IpeMaybe::Nothing;
@@ -793,12 +796,9 @@ pub(crate) fn user_ipe_db_store_declared_column(
                         if (crate::user_ipe_db_store_column_name(d) == name.clone()) {
                             return IpeMaybe::Just(c);
                         } else {
-                            let __tco_0 = ds;
-                            let __tco_1 = cs;
-                            let __tco_2 = name;
-                            declared = __tco_0;
-                            current = __tco_1;
-                            name = __tco_2;
+                            __tco_0 = ds;
+                            __tco_1 = cs;
+                            __tco_2 = name;
                             continue;
                         }
                     }
@@ -1293,8 +1293,9 @@ pub(crate) fn user_ipe_db_store_first_unknown_exists_share_column(
     pred: IpeDbStorePred,
 ) -> IpeMaybe<String> {
     let _ipe_recursion_guard = crate::recursion_guard();
-    let mut pred = pred;
+    let mut __tco_0 = pred;
     loop {
+        let mut pred = __tco_0;
         match pred {
             IpeDbStorePred::PAll(preds) => {
                 let preds = *preds;
@@ -1306,8 +1307,7 @@ pub(crate) fn user_ipe_db_store_first_unknown_exists_share_column(
             }
             IpeDbStorePred::PNotP(inner) => {
                 let inner = *inner;
-                let __tco_0 = inner;
-                pred = __tco_0;
+                __tco_0 = inner;
                 continue;
             }
             IpeDbStorePred::PAlways => {
@@ -1348,8 +1348,9 @@ pub(crate) fn user_ipe_db_store_first_unknown_exists_share_column_in(
     preds: Vec<IpeDbStorePred>,
 ) -> IpeMaybe<String> {
     let _ipe_recursion_guard = crate::recursion_guard();
-    let mut preds = preds;
+    let mut __tco_0 = preds;
     loop {
+        let mut preds = __tco_0;
         match (preds).as_slice() {
             [] => {
                 return IpeMaybe::Nothing;
@@ -1362,8 +1363,7 @@ pub(crate) fn user_ipe_db_store_first_unknown_exists_share_column_in(
                         return IpeMaybe::Just(bad);
                     }
                     IpeMaybe::Nothing => {
-                        let __tco_0 = rest;
-                        preds = __tco_0;
+                        __tco_0 = rest;
                         continue;
                     }
                 }
@@ -2007,9 +2007,11 @@ pub(crate) fn user_ipe_db_store_first_non_nullable_mask_column_in(
     cols: Vec<String>,
 ) -> IpeMaybe<String> {
     let _ipe_recursion_guard = crate::recursion_guard();
-    let mut view = view;
-    let mut cols = cols;
+    let mut __tco_0 = view;
+    let mut __tco_1 = cols;
     loop {
+        let mut view = __tco_0;
+        let mut cols = __tco_1;
         match (cols).as_slice() {
             [] => {
                 return IpeMaybe::Nothing;
@@ -2018,10 +2020,8 @@ pub(crate) fn user_ipe_db_store_first_non_nullable_mask_column_in(
                 let col = col.clone();
                 let rest = rest.to_vec();
                 if crate::user_ipe_db_store_column_is_nullable(view.clone(), col.clone()) {
-                    let __tco_0 = view;
-                    let __tco_1 = rest;
-                    view = __tco_0;
-                    cols = __tco_1;
+                    __tco_0 = view;
+                    __tco_1 = rest;
                     continue;
                 } else {
                     return IpeMaybe::Just(col);
@@ -2135,9 +2135,11 @@ pub(crate) fn user_ipe_db_store_first_unknown_policy_column(
     names: Vec<String>,
 ) -> IpeMaybe<String> {
     let _ipe_recursion_guard = crate::recursion_guard();
-    let mut view = view;
-    let mut names = names;
+    let mut __tco_0 = view;
+    let mut __tco_1 = names;
     loop {
+        let mut view = __tco_0;
+        let mut names = __tco_1;
         match (names).as_slice() {
             [] => {
                 return IpeMaybe::Nothing;
@@ -2147,10 +2149,8 @@ pub(crate) fn user_ipe_db_store_first_unknown_policy_column(
                 let rest = rest.to_vec();
                 match crate::user_ipe_db_store_resolve_column(view.clone(), name.clone()) {
                     IpeResult::Ok(_) => {
-                        let __tco_0 = view;
-                        let __tco_1 = rest;
-                        view = __tco_0;
-                        names = __tco_1;
+                        __tco_0 = view;
+                        __tco_1 = rest;
                         continue;
                     }
                     IpeResult::Err(_) => {
@@ -2255,9 +2255,11 @@ pub(crate) fn user_ipe_db_store_first_mask_pred(
     col: String,
 ) -> IpeMaybe<IpeDbStorePred> {
     let _ipe_recursion_guard = crate::recursion_guard();
-    let mut masks = masks;
-    let mut col = col;
+    let mut __tco_0 = masks;
+    let mut __tco_1 = col;
     loop {
+        let mut masks = __tco_0;
+        let mut col = __tco_1;
         match (masks).as_slice() {
             [] => {
                 return IpeMaybe::Nothing;
@@ -2269,10 +2271,8 @@ pub(crate) fn user_ipe_db_store_first_mask_pred(
                 if (name == col.clone()) {
                     return IpeMaybe::Just(pred);
                 } else {
-                    let __tco_0 = rest;
-                    let __tco_1 = col;
-                    masks = __tco_0;
-                    col = __tco_1;
+                    __tco_0 = rest;
+                    __tco_1 = col;
                     continue;
                 }
             }

@@ -2880,6 +2880,38 @@ fn canon_user_kernel_alias_is_rejected() {
     assert_rejected("canon_user_kernel_alias_is_rejected", &src, "IPE-N0042");
 }
 
+/// The property runner's private kernels are refused in user source.
+///
+/// `Test_nameSeed` and `Test_catchTrip` are registered kernels reached only
+/// through `Ipe.Test.Fuzz`; a user alias naming either is refused with
+/// IPE-N0042, so no program can catch a runtime trip itself.
+#[test]
+fn canon_user_alias_of_a_property_kernel_is_rejected() {
+    let name_seed = format!(
+        "{HEAD}import Ipe.Ffi.Kernel as Kernel\n\
+         seedOf : String -> Int\n\
+         seedOf = Kernel.kernel \"Test_nameSeed\"\n\
+         main = seedOf \"x\"\n"
+    );
+    assert_rejected(
+        "canon_user_alias_of_test_name_seed_is_rejected",
+        &name_seed,
+        "IPE-N0042",
+    );
+    let catch_trip = format!(
+        "{HEAD}import Ipe.Ffi.Kernel as Kernel\n\
+         import Ipe.Error exposing (Error)\n\
+         catch : (() -> Int) -> Result Error Int\n\
+         catch = Kernel.kernel \"Test_catchTrip\"\n\
+         main = catch (\\_ -> 1)\n"
+    );
+    assert_rejected(
+        "canon_user_alias_of_test_catch_trip_is_rejected",
+        &catch_trip,
+        "IPE-N0042",
+    );
+}
+
 // ── Ipe.Ffi.Js ports — raw typed Ipê↔JS transport (IPE-L0148 boundary seal) ──
 //
 // A port (`Js.send` / `Js.subscribe`) reuses the same seal the `CustomElement`

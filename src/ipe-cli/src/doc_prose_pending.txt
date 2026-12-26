@@ -729,6 +729,7 @@ Ipe.Tea.Web.strict
 Ipe.Tea.Web.tea
 Ipe.Tea.Web.withRevocation
 Ipe.Tea.Worker.tea
+Ipe.Test.Fuzz.Fuzzer
 Ipe.Test.Test
 Ipe.Test.TestResult
 Ipe.Test.equal

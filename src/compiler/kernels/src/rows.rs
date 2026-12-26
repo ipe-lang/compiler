@@ -4028,6 +4028,22 @@ impl StdlibKernel {
                 NO_SLOTS,
                 Schemed(&s::RANDOM_SEEDED_CHOICE),
             ),
+            Self::TestNameSeed => row!(
+                d("Test", "nameSeed", 1, Pure, "test_name_seed", IpeOrder),
+                PURE,
+                None,
+                None,
+                NO_SLOTS,
+                Schemed(&s::STRING_TO_INT),
+            ),
+            Self::TestCatchTrip => row!(
+                d("Test", "catchTrip", 1, Pure, "test_catch_trip", IpeOrder),
+                PURE,
+                None,
+                None,
+                NO_SLOTS,
+                Schemed(&s::TEST_CATCH_TRIP),
+            ),
             Self::FileReadFile => row!(
                 d("File", "readFile", 1, Pure, "file_read_file", IpeOrder),
                 Some(Capability::Filesystem),

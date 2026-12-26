@@ -142,6 +142,63 @@ pub fn ipe_error_from_unwind<E: crate::FromIpeError>(
     E::from_ipe_error(error)
 }
 
+/// The context a non-trip payload caught by [`test_catch_trip`] is reported under.
+const PROPERTY_UNWIND_CONTEXT: &str = "property raised an unexpected failure";
+
+/// `Test.catchTrip : (() -> a) -> Result Error a` — the thunk's value, or the
+/// typed error of a trip it raises.
+///
+/// The property runner evaluates one example here, so a trip inside it becomes
+/// that example's failure (shrunk and printed) instead of ending the test
+/// binary. The payload routes through [`ipe_error_from_unwind`]: a trip keeps
+/// its kind, and any other payload is a defect kinded `Unexpected`. A build
+/// whose panics abort never returns `Err`; the trip ends the process, which
+/// still fails the run.
+pub fn test_catch_trip<E: crate::FromIpeError, A>(thunk: impl FnOnce(()) -> A) -> IpeResult<E, A> {
+    let outer = TRIP_CONTAINED.with(|contained| contained.replace(true));
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| thunk(())));
+    TRIP_CONTAINED.with(|contained| contained.set(outer));
+    caught.map_or_else(
+        |payload| {
+            IpeResult::Err(ipe_error_from_unwind(
+                UnwindBoundary::Task(PROPERTY_UNWIND_CONTEXT),
+                payload,
+            ))
+        },
+        IpeResult::Ok,
+    )
+}
+
+/// Whether `payload` is a trip raised inside [`test_catch_trip`] on this thread.
+fn trip_is_contained(payload: &(dyn std::any::Any + Send)) -> bool {
+    runtime_trip(payload).is_some() && TRIP_CONTAINED.with(std::cell::Cell::get)
+}
+
+/// The FNV-1a 64 offset basis.
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// The FNV-1a 64 prime.
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// Every bit of a `u64` but the one an `i64` reads as its sign.
+const SIGN_CLEAR: u64 = 0x7fff_ffff_ffff_ffff;
+
+/// `Test.nameSeed : String -> Int` — a property's base seed: the FNV-1a 64
+/// hash of `name`'s UTF-8 bytes with the sign bit cleared.
+///
+/// The seed is a pure function of the test name, so a property draws the same
+/// examples every run, and it is never negative, so a printed seed is an `Int`
+/// literal a reader can paste back. FNV's multiply is modulo 2^64 by
+/// definition, which is why the hash lives here and not in Ipê, where `*`
+/// trips on overflow.
+#[must_use]
+pub fn test_name_seed(name: String) -> i64 {
+    let hash = name.bytes().fold(FNV_OFFSET_BASIS, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME)
+    });
+    i64::try_from(hash & SIGN_CLEAR).unwrap_or(0)
+}
+
 /// Resume an unwind that carries a [`RuntimeTrip`]; hand any other payload back.
 ///
 /// A catch site that contains a panic it owns (a sort's comparator-contract
@@ -1004,6 +1061,10 @@ thread_local! {
     /// recorded — the probe then degrades to depth-only.
     #[cfg(not(target_arch = "wasm32"))]
     static STACK_FLOOR: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Whether this thread is running a property example inside
+    /// [`test_catch_trip`], which reports a trip as the example's failure, so
+    /// the classifying hook leaves that trip unlogged.
+    static TRIP_CONTAINED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The largest `IPE_RECURSION_LIMIT` the wasm32 target accepts.
@@ -1992,6 +2053,11 @@ pub fn install_panic_classifier() {
     std::panic::set_hook(Box::new(|info| {
         // Log (classified, with errId) — diagnostic fires regardless of whether
         // the panic is subsequently caught by catch_unwind / tokio::task::spawn.
+        // A trip a property example raises is that example's reported failure
+        // (`test_catch_trip`), so it is not logged a second time.
+        if trip_is_contained(info.payload()) {
+            return;
+        }
         let _ = classify_and_log_panic(info.payload());
         // Do NOT call process::exit — let the panic unwind propagate so that
         // catch_unwind callers (tokio task spawn, block_on thread join, async-FFI
@@ -2055,6 +2121,60 @@ pub fn eprint_task_error(msg: &str) {
 #[cfg(not(target_arch = "wasm32"))]
 mod tests {
     use super::*;
+
+    // -----------------------------------------------------------------------
+    // Property-runner primitives.
+    // -----------------------------------------------------------------------
+
+    /// The base seed is the published FNV-1a 64 hash with the sign bit cleared.
+    #[test]
+    fn name_seed_matches_fnv1a_vectors() {
+        assert_eq!(test_name_seed(String::new()), 0x4bf2_9ce4_8422_2325);
+        assert_eq!(test_name_seed("a".to_owned()), 0x2f63_dc4c_8601_ec8c);
+        assert_eq!(test_name_seed("foobar".to_owned()), 0x0594_4171_f739_67e8);
+        assert_eq!(
+            test_name_seed("a\u{e7}\u{e3}o \u{2713}".to_owned()),
+            0x5d32_fe35_34bd_c0f2
+        );
+    }
+
+    /// No name yields a negative seed, so a printed seed is a pasteable literal.
+    #[test]
+    fn name_seed_is_never_negative() {
+        for name in ["", "a", "foobar", "base64 round-trips", "\u{1F600}"] {
+            assert!(test_name_seed(name.to_owned()) >= 0, "{name:?}");
+        }
+    }
+
+    /// A value the thunk returns passes through as `Ok`.
+    #[test]
+    fn catch_trip_returns_the_value() {
+        let caught: IpeResult<crate::IpeError, i64> = test_catch_trip(|()| 7);
+        assert!(matches!(caught, IpeResult::Ok(7)));
+    }
+
+    /// A trip the thunk raises comes back as that trip's typed error, and the
+    /// thread is no longer marked as containing a trip.
+    #[test]
+    fn catch_trip_types_a_trip() {
+        let fault = RuntimeTrip::IntOverflow { op: IntOp::Add };
+        let caught: IpeResult<crate::IpeError, i64> = test_catch_trip(|()| trip(fault));
+        let expected = fault.to_ipe_error();
+        assert!(matches!(caught, IpeResult::Err(ref e) if *e == expected));
+        assert!(!TRIP_CONTAINED.with(std::cell::Cell::get));
+    }
+
+    /// A nested catch restores the outer one's mark when it returns.
+    #[test]
+    fn catch_trip_restores_the_outer_mark() {
+        let inner: IpeResult<crate::IpeError, bool> = test_catch_trip(|()| {
+            let nested: IpeResult<crate::IpeError, i64> =
+                test_catch_trip(|()| trip(RuntimeTrip::RecursionLimit));
+            matches!(nested, IpeResult::Err(_)) && TRIP_CONTAINED.with(std::cell::Cell::get)
+        });
+        assert!(matches!(inner, IpeResult::Ok(true)));
+        assert!(!TRIP_CONTAINED.with(std::cell::Cell::get));
+    }
 
     // -----------------------------------------------------------------------
     // IpeMaybe<T> Deserialize regressions — pinned in-tree for every T.

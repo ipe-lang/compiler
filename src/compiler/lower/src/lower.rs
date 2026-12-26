@@ -9957,6 +9957,47 @@ fn rewrite_in_tail(self_id: FuncId, arity: usize, expr: Expr) -> Expr {
     }
 }
 
+/// The loop variable a tail-jump argument re-dispatches unchanged, if any.
+///
+/// `arg` is a direct closure `\x.. -> s x..` (optionally behind its capture
+/// pre-clones) that forwards every parameter, in order, to `s`, where `s` is
+/// a `live` loop variable whose loop type is the `Arc` carrier `to` and the
+/// closure's arrow is exactly `to`'s. Such a closure is the value `s` itself,
+/// so the jump passes a clone of `s`.
+fn passthrough_shared_read(
+    arg: &Expr,
+    to: &IrType,
+    lp: &[(Symbol, IrType)],
+    live: &[Symbol],
+) -> Option<Symbol> {
+    let IrType::SharedFun(to_params, to_ret) = to else {
+        return None;
+    };
+    let lambda = match arg {
+        Expr::CaptureClones { body, .. } => body.as_ref(),
+        other => other,
+    };
+    let Expr::Lambda { params, ret, body } = lambda else {
+        return None;
+    };
+    let Expr::Apply { func, args } = body.as_ref() else {
+        return None;
+    };
+    let (Expr::Var(s) | Expr::CloneVar(s)) = func.as_ref() else {
+        return None;
+    };
+    let arrow_matches = ret == to_ret.as_ref()
+        && params.len() == to_params.len()
+        && params.iter().zip(to_params).all(|((_, p), t)| p == t);
+    let forwards_in_order = args.len() == params.len()
+        && args
+            .iter()
+            .zip(params)
+            .all(|(a, (p, _))| matches!(a, Expr::Var(v) if v == p));
+    let same_carrier = live.contains(s) && lp.iter().any(|(l, ty)| l == s && ty == to);
+    (arrow_matches && forwards_in_order && same_carrier).then_some(*s)
+}
+
 /// Test-only re-export of the crate-private TCO analysis/rewrite so the
 /// integration-test binary (`tests/tail_analysis.rs`) can drive them directly.
 #[doc(hidden)]
@@ -20042,30 +20083,15 @@ impl<'a> Lowerer<'a> {
                         (v, set)
                     })
                     .collect();
-                // Move-ownership discipline for CloneOk / bare-Generic params
-                // (T5) — the ONE entry point every binder kind
-                // shares. Run BEFORE TCO so the loop-rewrite sees already-correct
-                // clone nodes. `apply_param_move_ownership` first promotes a
-                // pure-`Fun` param whose reads need the `Clone` `Arc` carrier,
-                // then falls through to `apply_move_ownership`, which collapses
-                // the former per-site `n > 1 { multiuse } else { relay }` split
-                // into a single `rewrite_multiuse_clones(remaining = n)` call
-                // (lean and correct for every n ≥ 1) and fails closed on
-                // fn-value reuse for ineligible params.
-                for (sym, ir_ty) in &params {
-                    lowered_body =
-                        self.apply_param_move_ownership(*sym, ir_ty, lowered_body, sig_span)?;
-                }
-                // TCO: if every self-call is a tail call, rewrite the body to a
-                // loop so the Rust stack stays flat (mirrors Ipê's TailCallOpt).
-                // Self-recursion only, keyed on `FuncId`; Task-recursion excluded
-                // (see `analyze_tail_recursion`). Guarded by `TailRecursive` so the
-                // rewrite can never strand a self-`Call` outside the loop.
-                let arity = params.len();
-                if analyze_tail_recursion(id, arity, &lowered_body) == TailRecursion::TailRecursive
-                {
-                    lowered_body = rewrite_tail_calls(id, arity, params.clone(), lowered_body);
-                }
+                // Move-ownership for every param, then TCO. Each param goes
+                // through `apply_param_move_ownership` (promote a `Fun` param
+                // whose reads need the `Clone` `Arc` carrier, then one
+                // `rewrite_multiuse_clones` pass; fn-value reuse of an
+                // ineligible param fails closed). A body whose every self-call
+                // is a tail call then becomes a loop over the owned params, the
+                // promotion rebinds bound once before it and every jump written
+                // in its loop variable's carrier (`own_params_and_loop`).
+                lowered_body = self.own_params_and_loop(id, &params, lowered_body, sig_span)?;
                 // The wildcard-only bound obligations (IpeRow) key on the minted
                 // per-occurrence `any` symbols — the single source of truth for
                 // which tvars are compiler-minted wildcards, so a legal user
@@ -20209,16 +20235,7 @@ impl<'a> Lowerer<'a> {
                     // Same move-ownership discipline as the Typed path above —
                     // one `apply_param_move_ownership` per param (see that call
                     // site and the fn doc for the collapsed-branch rationale).
-                    for (sym, ir_ty) in &params {
-                        lowered_body =
-                            self.apply_param_move_ownership(*sym, ir_ty, lowered_body, sig_span)?;
-                    }
-                    let arity = params.len();
-                    if analyze_tail_recursion(id, arity, &lowered_body)
-                        == TailRecursion::TailRecursive
-                    {
-                        lowered_body = rewrite_tail_calls(id, arity, params.clone(), lowered_body);
-                    }
+                    lowered_body = self.own_params_and_loop(id, &params, lowered_body, sig_span)?;
                     let type_params = compute_type_params(quantified_syms, var_bounds, &named);
                     return Ok(DefParts {
                         type_params,
@@ -22675,6 +22692,30 @@ impl<'a> Lowerer<'a> {
         body: Expr,
         span: Span,
     ) -> DResult<Expr> {
+        let (rebind, body) = self.param_move_ownership_parts(sym, ir_ty, body, span)?;
+        Ok(match rebind {
+            Some(value) => Expr::Let {
+                name: sym,
+                value: Box::new(value),
+                body: Box::new(body),
+            },
+            None => body,
+        })
+    }
+
+    /// [`Self::apply_param_move_ownership`] with the `Arc` rebind kept apart.
+    ///
+    /// Returns the rebind value (`Some` exactly when the param is promoted to
+    /// the `Arc` carrier) and the body, whose reads already assume the
+    /// promoted carrier. A def whose body becomes a tail loop binds the rebind
+    /// once before the loop ([`Self::tail_loop_with_prologue`]).
+    fn param_move_ownership_parts(
+        &self,
+        sym: Symbol,
+        ir_ty: &IrType,
+        body: Expr,
+        span: Span,
+    ) -> DResult<(Option<Expr>, Expr)> {
         let deferred_capture = self.deferred_fun_captures.borrow_mut().remove(&sym);
         // The pure-`Fun` shape here IS `fun_value_arc_promotable`'s eligible set
         // (the single ipe_ir authority); the destructured `ps`/`r` feed the shim
@@ -22708,11 +22749,7 @@ impl<'a> Lowerer<'a> {
                 // Reserve this binder's shim/rebind block (one arrow's worth of eta
                 // params) so a sibling binding in the same def does not reuse it.
                 self.advance_eta(ps.len());
-                return Ok(Expr::Let {
-                    name: sym,
-                    value: Box::new(rebind),
-                    body: Box::new(disciplined),
-                });
+                return Ok((Some(rebind), disciplined));
             }
             return apply_move_ownership(
                 self.clone_env(),
@@ -22721,9 +22758,165 @@ impl<'a> Lowerer<'a> {
                 ir_ty,
                 body,
                 span,
-            );
+            )
+            .map(|body| (None, body));
         }
         self.apply_non_fun_param_move_ownership(sym, ir_ty, deferred_capture, body, span)
+            .map(|body| (None, body))
+    }
+
+    /// Run each def param's move-ownership discipline, then the def's TCO rewrite.
+    ///
+    /// The discipline runs BEFORE the loop rewrite so the loop sees
+    /// already-correct clone nodes. A tail-recursive body becomes a
+    /// [`Expr::TailLoop`] ([`Self::tail_loop_with_prologue`]). Either way each
+    /// promoted param's `Arc` rebind is bound once at function entry, outside
+    /// any loop.
+    fn own_params_and_loop(
+        &self,
+        id: FuncId,
+        params: &[(Symbol, IrType)],
+        body: Expr,
+        span: Span,
+    ) -> DResult<Expr> {
+        let mut body = body;
+        let mut prologue: Vec<(Symbol, Expr)> = Vec::new();
+        for (sym, ir_ty) in params {
+            let (rebind, owned) = self.param_move_ownership_parts(*sym, ir_ty, body, span)?;
+            body = owned;
+            if let Some(value) = rebind {
+                prologue.push((*sym, value));
+            }
+        }
+        if analyze_tail_recursion(id, params.len(), &body) == TailRecursion::TailRecursive {
+            body = self.tail_loop_with_prologue(id, params, &prologue, body, span)?;
+        }
+        Ok(prologue
+            .into_iter()
+            .fold(body, |body, (name, value)| Expr::Let {
+                name,
+                value: Box::new(value),
+                body: Box::new(body),
+            }))
+    }
+
+    /// The [`Expr::TailLoop`] of a proven-tail-recursive def body.
+    ///
+    /// Each loop variable carries the carrier the body's reads assume: a param
+    /// promoted to the `Arc` carrier (its rebind in `prologue`, bound once
+    /// before the loop by the caller) loops as [`IrType::SharedFun`], every
+    /// other param as its signature type. Every jump argument, lowered against
+    /// the signature type, is then converted to its loop variable's carrier
+    /// ([`Self::coerce_tail_jumps`]), so the value a jump writes always has the
+    /// type of the variable it overwrites.
+    fn tail_loop_with_prologue(
+        &self,
+        id: FuncId,
+        params: &[(Symbol, IrType)],
+        prologue: &[(Symbol, Expr)],
+        body: Expr,
+        span: Span,
+    ) -> DResult<Expr> {
+        let loop_params: Vec<(Symbol, IrType)> = params
+            .iter()
+            .map(|(sym, ty)| {
+                let promoted = prologue.iter().any(|(p, _)| p == sym);
+                let ty = match ty {
+                    IrType::Fun(ps, r) if promoted => IrType::SharedFun(ps.clone(), r.clone()),
+                    other => other.clone(),
+                };
+                (*sym, ty)
+            })
+            .collect();
+        let promoted: Vec<Symbol> = prologue.iter().map(|(p, _)| *p).collect();
+        let jumps = rewrite_in_tail(id, params.len(), body);
+        let body = self.coerce_tail_jumps(jumps, params, &loop_params, &promoted, span)?;
+        Ok(Expr::TailLoop {
+            params: loop_params,
+            body: Box::new(body),
+        })
+    }
+
+    /// Convert every [`Expr::TailRecur`] argument on the tail spine of `expr`
+    /// from its signature type (`sig`) to its loop variable's type (`lp`).
+    ///
+    /// The conversion is the one carrier adapter, [`Self::fn_carrier_coerce`],
+    /// so a mismatch nested under a payload is refused at `span` rather than
+    /// emitted. A re-dispatch closure over a loop variable already on the
+    /// `Arc` carrier ([`passthrough_shared_read`]) is passed as a clone of that
+    /// variable instead of being wrapped again: wrapping would add one closure
+    /// layer per iteration, making each later call as deep as the iteration
+    /// count. `live` holds the promoted loop variables no binder on the path
+    /// has shadowed.
+    fn coerce_tail_jumps(
+        &self,
+        expr: Expr,
+        sig: &[(Symbol, IrType)],
+        lp: &[(Symbol, IrType)],
+        live: &[Symbol],
+        span: Span,
+    ) -> DResult<Expr> {
+        let without = |bound: &dyn Fn(Symbol) -> bool| -> Vec<Symbol> {
+            live.iter().copied().filter(|s| !bound(*s)).collect()
+        };
+        match expr {
+            Expr::If { cond, then_, else_ } => Ok(Expr::If {
+                cond,
+                then_: Box::new(self.coerce_tail_jumps(*then_, sig, lp, live, span)?),
+                else_: Box::new(self.coerce_tail_jumps(*else_, sig, lp, live, span)?),
+            }),
+            Expr::Match(m) => Ok(Expr::Match(m.try_map_bodies(Ok, |pat, body, guard| {
+                let live = without(&|s| pat_binds_symbol(pat, s));
+                Ok((self.coerce_tail_jumps(body, sig, lp, &live, span)?, guard))
+            })?)),
+            Expr::Let { name, value, body } => {
+                let live = without(&|s| s == name);
+                Ok(Expr::Let {
+                    name,
+                    value,
+                    body: Box::new(self.coerce_tail_jumps(*body, sig, lp, &live, span)?),
+                })
+            }
+            // A pre-clone rebinds each name to a clone of the same value.
+            Expr::CaptureClones { syms, body } => Ok(Expr::CaptureClones {
+                syms,
+                body: Box::new(self.coerce_tail_jumps(*body, sig, lp, live, span)?),
+            }),
+            Expr::Destructure {
+                binder,
+                value,
+                body,
+            } => {
+                let live = without(&|s| pat_binds_symbol(&binder, s));
+                Ok(Expr::Destructure {
+                    binder,
+                    value,
+                    body: Box::new(self.coerce_tail_jumps(*body, sig, lp, &live, span)?),
+                })
+            }
+            Expr::TailRecur { args } => {
+                if args.len() != sig.len() || args.len() != lp.len() {
+                    return Err(bug(
+                        "ipe_lower::coerce_tail_jumps",
+                        "a tail jump's argument count differs from its loop's parameter count",
+                    ));
+                }
+                let mut site = EtaDemand::EMPTY;
+                let mut coerced = Vec::with_capacity(args.len());
+                for (arg, ((_, from), (_, to))) in args.into_iter().zip(sig.iter().zip(lp)) {
+                    if let Some(s) = passthrough_shared_read(&arg, to, lp, live) {
+                        coerced.push(Expr::CloneVar(s));
+                        continue;
+                    }
+                    let (value, next) = self.fn_carrier_coerce(arg, from, to, site, span)?;
+                    site = next;
+                    coerced.push(value);
+                }
+                Ok(Expr::TailRecur { args: coerced })
+            }
+            // Every other node is a leaf of the tail spine and holds no jump.
+            other => Ok(other),
+        }
     }
 
     /// Move-ownership for a param-like binder that takes no fn-value carrier.
