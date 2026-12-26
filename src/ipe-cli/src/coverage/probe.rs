@@ -690,10 +690,10 @@ mod reference_tests {
                         && s.name == applied.name
                 })
                 .expect("an applied probe names a live exported value");
-            let bare = typechecks(&point_free(applied.module, applied.name), base.path());
+            let unapplied = typechecks(&point_free(applied.module, applied.name), base.path());
             assert!(
-                refused_with(&bare, ipe_diagnostics::IPE_T0014),
-                "{}.{} no longer needs an applied probe: {bare:?}",
+                refused_with(&unapplied, ipe_diagnostics::IPE_T0014),
+                "{}.{} no longer needs an applied probe: {unapplied:?}",
                 applied.module,
                 applied.name
             );
