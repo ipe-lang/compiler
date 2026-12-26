@@ -1,0 +1,122 @@
+module Main exposing (main)
+
+import Ipe.Io as Io
+import Ipe.List as List
+import Ipe.String as String
+
+
+-- A function def parameter (on `Box`) meets a stored read (`c.keep`, on
+-- `Arc`) at an `if`/`case` join: directly at a kernel slot, through a `let`,
+-- nested in another join, inside a closure that captures the parameter, and
+-- as a def return. Every case runs to its count.
+
+
+type alias Cfg =
+    { keep : Int -> Bool
+    }
+
+
+cfg : Cfg
+cfg =
+    { keep = \n -> n > 1
+    }
+
+
+nums : List Int
+nums =
+    [ 1, 2, 3, 4 ]
+
+
+count : (Int -> Bool) -> Int
+count p =
+    List.length (List.filter p nums)
+
+
+viaParamIf : Bool -> Cfg -> (Int -> Bool) -> Int
+viaParamIf flag c f =
+    List.length
+        (List.filter
+            (if flag then
+                c.keep
+
+             else
+                f
+            )
+            nums
+        )
+
+
+viaParamCase : Maybe Int -> Cfg -> (Int -> Bool) -> Int
+viaParamCase m c f =
+    let
+        p =
+            case m of
+                Just _ ->
+                    f
+
+                Nothing ->
+                    c.keep
+    in
+    count p
+
+
+viaParamNested : Bool -> Bool -> Cfg -> (Int -> Bool) -> Int
+viaParamNested outer inner c f =
+    count
+        (if outer then
+            (if inner then
+                c.keep
+
+             else
+                f
+            )
+
+         else
+            c.keep
+        )
+
+
+viaParamCaptured : Bool -> Cfg -> (Int -> Bool) -> Int
+viaParamCaptured flag c f =
+    List.length
+        (List.filter
+            (\n ->
+                (if flag then
+                    c.keep
+
+                 else
+                    f
+                )
+                    n
+            )
+            nums
+        )
+
+
+projectParamIf : Bool -> Cfg -> (Int -> Bool) -> (Int -> Bool)
+projectParamIf flag c f =
+    if flag then
+        c.keep
+
+    else
+        f
+
+
+main =
+    Io.println
+        (String.join " "
+            (List.map String.fromInt
+                [ viaParamIf True cfg (\n -> n > 3)
+                , viaParamIf False cfg (\n -> n > 3)
+                , viaParamCase (Just 1) cfg (\n -> n > 3)
+                , viaParamCase Nothing cfg (\n -> n > 3)
+                , viaParamNested True True cfg (\n -> n > 3)
+                , viaParamNested True False cfg (\n -> n > 3)
+                , viaParamNested False True cfg (\n -> n > 3)
+                , viaParamCaptured True cfg (\n -> n > 3)
+                , viaParamCaptured False cfg (\n -> n > 3)
+                , count (projectParamIf True cfg (\n -> n > 3))
+                , count (projectParamIf False cfg (\n -> n > 3))
+                ]
+            )
+        )
