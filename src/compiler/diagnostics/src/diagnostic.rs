@@ -1932,10 +1932,11 @@ pub enum Feature {
     /// discriminating on their nested sub-patterns (`Som (Som x)` then `Som Non`
     /// then `Non`) ARE supported — each arm lowers one-to-one to a Rust arm in
     /// source order. This gate is reserved for the shapes that still lack their
-    /// carrier: a string or list pattern below a constructor's direct argument, a
-    /// binding list pattern over effect elements in a constructor, a cons tail
-    /// other than a name, `_` or a list, a nested list arm with no final
-    /// catch-all, and an or-pattern that cannot be split into arms. The
+    /// carrier: a list pattern in a constructor whose elements or tail are not
+    /// plain binders, or that sits below a direct argument; a binding list
+    /// pattern over effect elements in a constructor; an aliased cons tail or a
+    /// string literal over effect elements; a nested list arm with no final
+    /// catch-all; and an or-pattern that cannot be split into arms. The
     /// exhaustiveness checker validates the `case` first (a non-exhaustive one is
     /// IPE-T0010), so an unsupported shape reaching here is gated cleanly rather
     /// than mis-lowered. [IPE-L0116]

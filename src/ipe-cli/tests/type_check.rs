@@ -837,16 +837,16 @@ fn unknown_type_under_kernel_qualifier_is_no_such_member() -> TestResult {
 }
 
 /// A program every stage before lowering accepts and lowering refuses with
-/// IPE-L0116: a string literal two constructor levels deep in a pattern.
+/// IPE-L0116: a list pattern two constructor levels deep in a pattern.
 const LOWERING_REFUSAL: &str = "module Main exposing (main)
 
 import Ipe.Io as Io
 
 
-f : Maybe (Maybe String) -> String
+f : Maybe (Maybe (List Int)) -> String
 f nested =
     case nested of
-        Just (Just \"x\") ->
+        Just (Just (_ :: _)) ->
             \"matched\"
 
         Nothing ->
@@ -858,7 +858,7 @@ f nested =
 
 main : Task Error ()
 main =
-    Io.println (f (Just (Just \"x\")))
+    Io.println (f (Just (Just [ 1 ])))
 ";
 
 /// The first `IPE-<letter><4 digits>` code in a rendered report.
@@ -893,10 +893,10 @@ fn type_check_refuses_a_lowering_refusal() -> TestResult {
 const LIBRARY_LOWERING_REFUSAL: &str = "module Lib exposing (f)
 
 
-f : Maybe (Maybe String) -> String
+f : Maybe (Maybe (List Int)) -> String
 f nested =
     case nested of
-        Just (Just \"x\") ->
+        Just (Just (_ :: _)) ->
             \"matched\"
 
         Nothing ->

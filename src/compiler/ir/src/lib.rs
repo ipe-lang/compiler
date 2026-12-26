@@ -49,7 +49,7 @@ pub use ir::{
     Module, OnFormKind, Pat, Program, RowParam, RuntimeFeatureId, RuntimeModule, SharedAlts,
     SliceOwnership, TypeDef, UiCtor, UiPlain, UserPin, Variant, carrier_is_clone,
     carrier_is_clone_bounded, carrier_leaf, collect_generics, field_read_moves,
-    fun_value_arc_promotable, head_alternatives, ir_type_feature_requirement,
+    fun_value_arc_promotable, head_alternatives, heads_slice, ir_type_feature_requirement,
     ir_type_has_effect_carrier, ir_type_is_derivable, ir_type_is_serde, is_dispatch_free,
     is_irrefutable, refuse_self_clone_lets,
 };
