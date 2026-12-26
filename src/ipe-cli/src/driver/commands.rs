@@ -547,7 +547,7 @@ pub fn build_root(arg: Option<&str>, verb: Verb) -> Result<ProjectRoot, CliError
 
 /// What the progress line says is being built: the path asked for, else the
 /// project's own name.
-pub(crate) fn build_label<'a>(
+pub fn build_label<'a>(
     entry: Option<&'a str>,
     name: &'a crate::package_name::PackageName,
 ) -> &'a str {
@@ -2870,7 +2870,7 @@ pub fn format_artifact_size(bytes: u64) -> String {
 /// canonical spelling of this version; `ipe_backend_rust::project`'s
 /// `wasm_bindgen_version_matches_the_runtime_pin` test fails the build the
 /// instant this constant drifts from it.
-pub(crate) const WASM_BINDGEN_VERSION: &str = "0.2.126";
+pub const WASM_BINDGEN_VERSION: &str = "0.2.126";
 
 /// Run the three post-emit bundle steps for the `web client` delivery:
 /// 1. `cargo build --target wasm32-unknown-unknown` in `posture`'s profile

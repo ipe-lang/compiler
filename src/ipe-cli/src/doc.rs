@@ -4957,12 +4957,17 @@ fn generate(path: &Path, out: &Path, write_format: WriteFormat) -> Result<(), Cl
 /// # Errors
 /// [`CliError::OutputRefused`] naming the module.
 fn check_module_pages(docs: &DocsJson) -> Result<(), CliError> {
-    match docs.modules.iter().find(|m| !is_module_name(&m.name)) {
-        Some(module) => Err(CliError::OutputRefused(
-            crate::output_dir::OutputRefusal::UnsafeComponent(PathBuf::from(&module.name)),
-        )),
-        None => Ok(()),
-    }
+    docs.modules
+        .iter()
+        .find(|m| !is_module_name(&m.name))
+        .map_or_else(
+            || Ok(()),
+            |module| {
+                Err(CliError::OutputRefused(
+                    crate::output_dir::OutputRefusal::UnsafeComponent(PathBuf::from(&module.name)),
+                ))
+            },
+        )
 }
 
 /// Claim `out` as the site directory for the package at `path`.
@@ -6945,30 +6950,19 @@ fn render_header(active: NavSection, base: &str, chrome: &PageChrome) -> String 
         html::escape(text::site_menu_label()),
     );
     h.push_str("<div class=\"nav-links\" id=\"nav-links\">\n");
-    h.push_str(&link(
-        NavSection::Guide,
-        "guide/index.html",
-        text::site_guides(),
-    ));
-    h.push('\n');
-    h.push_str(&link(
-        NavSection::Topic,
-        "topic/index.html",
-        text::site_topics(),
-    ));
-    h.push('\n');
-    h.push_str(&link(
-        NavSection::Idiom,
-        "idiom/index.html",
-        text::site_idioms(),
-    ));
-    h.push('\n');
-    h.push_str(&link(
-        NavSection::Construct,
-        "construct/index.html",
-        text::site_constructs(),
-    ));
-    h.push('\n');
+    for (section, href, label) in [
+        (NavSection::Guide, "guide/index.html", text::site_guides()),
+        (NavSection::Topic, "topic/index.html", text::site_topics()),
+        (NavSection::Idiom, "idiom/index.html", text::site_idioms()),
+        (
+            NavSection::Construct,
+            "construct/index.html",
+            text::site_constructs(),
+        ),
+    ] {
+        h.push_str(&link(section, href, label));
+        h.push('\n');
+    }
     h.push_str("<span class=\"sep\" aria-hidden=\"true\">\u{2502}</span>\n");
     h.push_str(&link(
         NavSection::Reference,

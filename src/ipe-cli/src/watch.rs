@@ -3780,53 +3780,94 @@ fn spawn_cargo_build(
         let mut timed_out = false;
         // No stage while a dev child owns the terminal it would draw on.
         let show = !quiet && !surface::output_is_held();
-        let wait = || {
-            loop {
-                let mut guard = lock_shared();
-                let superseded = guard.superseded;
-                let Some(child) = guard.child.as_mut() else {
-                    break None;
-                };
-                match child.exited() {
-                    Ok(true) => {
-                        break child.reap().ok().map(|status| (status, superseded));
-                    }
-                    Ok(false) => {}
-                    // A persistent read error can never resolve by retrying,
-                    // so the build is stopped rather than polled forever.
-                    Err(_) => {
-                        child.kill();
-                        let _ = child.finish();
-                        break None;
-                    }
-                }
-                if !timed_out && !superseded && build_started.elapsed() >= wall.limit().get() {
-                    timed_out = true;
-                    child.kill();
-                }
-                drop(guard);
-                thread::sleep(crate::cargo_step::BUILD_POLL);
-            }
-        };
+        let wait = || await_rebuild(&shared_for_waiter, build_started, wall, &mut timed_out);
         let drained = pipes.drain_watched(show, wait, |waited| match waited {
             // A superseded build has no outcome to report.
             Some((_, true)) => None,
             Some((status, false)) if status.success() => Some(Ok(())),
             _ => Some(Err(crate::screen::Fault::User)),
         });
-        let out_buf = drained.stdout.text;
-        let err_buf = drained.stderr.text;
-        let outcome = match (drained.waited, drained.stdout.error) {
-            _ if timed_out => {
-                CargoOutcome::Red(CargoRed::Refused(CliError::CargoBuildTimedOut { wall }))
+        let verdict = RebuildEnd {
+            timed_out,
+            wall,
+            waited: drained.waited,
+            stdout: drained.stdout,
+            stderr: drained.stderr,
+        };
+        let outcome = verdict.outcome(&crate_path);
+        report(outcome);
+    });
+    // The lock proof and the spawn belong to the waiter, so a refused waiter
+    // has started no build to stop.
+    waiter?;
+    Ok(shared)
+}
+
+/// Poll the rebuild in `shared` until it exits, killing its process group once
+/// it has run for `wall` and recording that in `timed_out`.
+///
+/// The exit status is paired with whether the build was superseded; `None`
+/// means no exit was observed. The lock is released between polls, so a
+/// supersede is never held off by the wait.
+fn await_rebuild(
+    shared: &std::sync::Mutex<CargoChild>,
+    build_started: Instant,
+    wall: crate::remote_ingest::LocalWall,
+    timed_out: &mut bool,
+) -> Option<(std::process::ExitStatus, bool)> {
+    loop {
+        let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let superseded = guard.superseded;
+        let child = guard.child.as_mut()?;
+        match child.exited() {
+            Ok(true) => return child.reap().ok().map(|status| (status, superseded)),
+            Ok(false) => {}
+            // A persistent read error can never resolve by retrying, so the
+            // build is stopped rather than polled forever.
+            Err(_) => {
+                child.kill();
+                let _ = child.finish();
+                return None;
+            }
+        }
+        if !*timed_out && !superseded && build_started.elapsed() >= wall.limit().get() {
+            *timed_out = true;
+            child.kill();
+        }
+        drop(guard);
+        thread::sleep(crate::cargo_step::BUILD_POLL);
+    }
+}
+
+/// Everything a finished rebuild left behind.
+struct RebuildEnd {
+    /// The build was stopped at its wall.
+    timed_out: bool,
+    wall: crate::remote_ingest::LocalWall,
+    /// The exit status and whether the build was superseded, when observed.
+    waited: Option<(std::process::ExitStatus, bool)>,
+    stdout: crate::cargo_step::Drain,
+    stderr: crate::cargo_step::Drain,
+}
+
+impl RebuildEnd {
+    /// The cycle's outcome for the crate built at `crate_path`.
+    fn outcome(self, crate_path: &Path) -> CargoOutcome {
+        let out_buf = self.stdout.text;
+        let err_buf = self.stderr.text;
+        match (self.waited, self.stdout.error) {
+            _ if self.timed_out => {
+                CargoOutcome::Red(CargoRed::Refused(CliError::CargoBuildTimedOut {
+                    wall: self.wall,
+                }))
             }
             (None, _) => CargoOutcome::Red(CargoRed::ExitUnobserved),
-            // A refused artifact stream (past its ceiling, not UTF-8, or a read
-            // error) is never searched for an executable.
+            // A refused artifact stream (past its ceiling, not UTF-8, or a
+            // read error) is never searched for an executable.
             (Some((status, _)), Some(source)) if status.success() => {
                 CargoOutcome::Red(CargoRed::Refused(CliError::Io {
                     role: crate::PathRole::BuildOutput,
-                    path: crate_path.clone(),
+                    path: crate_path.to_path_buf(),
                     source,
                 }))
             }
@@ -3847,13 +3888,8 @@ fn spawn_cargo_build(
                     None,
                 )))
             }
-        };
-        report(outcome);
-    });
-    // The lock proof and the spawn belong to the waiter, so a refused waiter
-    // has started no build to stop.
-    waiter?;
-    Ok(shared)
+        }
+    }
 }
 
 /// Parse `cargo build --message-format=json`'s stdout for the produced
@@ -5752,12 +5788,13 @@ mod tests {
     fn a_hot_swap_line_names_only_the_legs_it_applied() {
         let mut hot = crate::hot_classify::HotSwap::default();
         assert_eq!(hot_swap_line(&hot, ""), None);
-        hot.transitions.push(Default::default());
+        hot.transitions
+            .push(crate::hot_classify::TransitionPatch::default());
         assert_eq!(
             hot_swap_line(&hot, "").as_deref(),
             Some("[ipe dev watch] update-arm edit hot-swapped (no rebuild)")
         );
-        hot.views.push(Default::default());
+        hot.views.push(crate::hot_classify::ViewPatch::default());
         assert_eq!(
             hot_swap_line(&hot, "").as_deref(),
             Some("[ipe dev watch] appearance edit, update-arm edit hot-swapped (no rebuild)")

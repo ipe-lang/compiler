@@ -405,7 +405,10 @@ fn missing_libc_file(note: &str) -> Option<&str> {
     let name = rest.split([':', ' ']).next()?.trim();
     let startup = !name.contains(['/', '\\'])
         && (matches!(name, "crt1.o" | "Scrt1.o" | "crti.o")
-            || (name.starts_with("crtbegin") && name.ends_with(".o")));
+            || (name.starts_with("crtbegin")
+                && std::path::Path::new(name)
+                    .extension()
+                    .is_some_and(|ext| ext == "o")));
     (startup || matches!(name, "-lc" | "-lgcc" | "-lgcc_s")).then_some(name)
 }
 

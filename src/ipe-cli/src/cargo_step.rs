@@ -441,6 +441,8 @@ impl Locked {
 
     /// `build`, made to replay the proven lock: `--locked` is passed.
     fn replay(self, mut build: Command) -> LockedCommand {
+        // The proof is spent here: one lock proof admits one command.
+        let Self(_) = self;
         build.arg("--locked");
         LockedCommand(build)
     }
@@ -874,9 +876,7 @@ fn run_to_exit<W: Write + Send + 'static>(
         waited,
         stdout,
         stderr,
-    } = pipes.drain_into(live, StdoutShown::JsonLines, || {
-        wait_within(&mut child, started, wall)
-    });
+    } = pipes.drain_into(live, || wait_within(&mut child, started, wall));
     Ok(Drained {
         waited: waited?,
         stdout,
@@ -1520,7 +1520,7 @@ impl CargoPipes {
         let stderr = std::io::stderr();
         let mode = Mode::for_stream(&stderr);
         let live = Mutex::new(Live::watch(stderr, mode, show, EMITTED_PROGRAM));
-        let drained = self.drain_into(&live, StdoutShown::JsonLines, wait);
+        let drained = self.drain_into(&live, wait);
         if let Some(outcome) = verdict(&drained.waited) {
             live.into_inner()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -1531,7 +1531,7 @@ impl CargoPipes {
 
     /// Drain both pipes on threads scoped to this call while `wait` runs on
     /// the calling thread, and return once all three are done, relaying stderr
-    /// through `live` and, when `shown` says so, each JSON line of stdout too.
+    /// through `live`, and each JSON line of stdout too.
     ///
     /// Draining both pipes at once keeps a full, unread pipe buffer from
     /// stalling cargo. The drains end at end-of-stream, which cargo's exit
@@ -1539,7 +1539,6 @@ impl CargoPipes {
     fn drain_into<T, W: Write + Send + 'static>(
         self,
         live: &Mutex<Live<W>>,
-        shown: StdoutShown,
         wait: impl FnOnce() -> T,
     ) -> Drained<T> {
         let Self {
@@ -1551,15 +1550,10 @@ impl CargoPipes {
             let stdout = std::thread::Builder::new().spawn_scoped(scope, move || {
                 stdout
                     .map(|pipe| {
-                        let kept = match shown {
-                            StdoutShown::Kept => read_capped(pipe, stdout_cap),
-                            StdoutShown::JsonLines => {
-                                let mut lines = LineCut::new(LIVE_LINE_CAP);
-                                read_capped_with(pipe, stdout_cap, |bytes| {
-                                    lines.feed(bytes, |line| show_json_line(line, live));
-                                })
-                            }
-                        };
+                        let mut lines = LineCut::new(LIVE_LINE_CAP);
+                        let kept = read_capped_with(pipe, stdout_cap, |bytes| {
+                            lines.feed(bytes, |line| show_json_line(line, live));
+                        });
                         stdout_drain(kept, stdout_cap)
                     })
                     .unwrap_or_default()
@@ -1611,13 +1605,8 @@ struct Kept {
 }
 
 /// Read `pipe` to its end, keeping at most `cap` bytes; the rest is read and
-/// dropped so the writer never blocks.
-fn read_capped(pipe: impl Read, cap: usize) -> Kept {
-    read_capped_with(pipe, cap, |_| {})
-}
-
-/// [`read_capped`], handing each run of kept bytes to `on_kept` as it is read;
-/// a byte past `cap` is never handed on.
+/// dropped so the writer never blocks. Each run of kept bytes is handed to
+/// `on_kept` as it is read; a byte past `cap` is never handed on.
 fn read_capped_with(mut pipe: impl Read, cap: usize, mut on_kept: impl FnMut(&[u8])) -> Kept {
     let mut kept = Kept::default();
     let mut buf = [0u8; 8 * 1024];
@@ -1704,15 +1693,6 @@ fn relay_stderr<W: Write + Send + 'static>(
         }
     }
     drain
-}
-
-/// Which of a build's stdout lines [`CargoPipes::drain_into`] shows live.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StdoutShown {
-    /// None: stdout is only kept, for a caller that renders it itself.
-    Kept,
-    /// Each whole JSON line of at most [`LIVE_LINE_CAP`] bytes.
-    JsonLines,
 }
 
 /// Cuts a byte stream into newline-ended lines of at most `cap` bytes.
@@ -1934,7 +1914,7 @@ impl<W: Write + Send + 'static> Live<W> {
         if let Self::Progress(build) | Self::Watch(Some(build)) = self {
             match outcome {
                 Ok(()) if build.built == 0 => {
-                    build.stage.success(format!("{} is up to date", build.what))
+                    build.stage.success(format!("{} is up to date", build.what));
                 }
                 Ok(()) => build.stage.success(format!(
                     "compiled {} ({})",
@@ -1968,6 +1948,11 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::LazyLock;
+
+    /// A capped read with no live relay.
+    fn read_capped(pipe: &[u8], cap: usize) -> super::Kept {
+        super::read_capped_with(pipe, cap, |_| {})
+    }
 
     /// A child that could not be started is reported as the tool it is, never
     /// as a file of the crate it was to build.
@@ -2312,15 +2297,15 @@ mod tests {
 
     #[test]
     fn a_capped_read_keeps_exactly_its_ceiling() {
-        let at = super::read_capped(&[b'a'; 10][..], 10);
+        let at = read_capped(&[b'a'; 10][..], 10);
         assert_eq!((at.bytes.len(), at.overflowed), (10, false));
-        let past = super::read_capped(&[b'a'; 11][..], 10);
+        let past = read_capped(&[b'a'; 11][..], 10);
         assert_eq!((past.bytes.len(), past.overflowed), (10, true));
     }
 
     #[test]
     fn a_stdout_past_its_ceiling_is_refused_whole() {
-        let drain = super::stdout_drain(super::read_capped(&[b'a'; 11][..], 10), 10);
+        let drain = super::stdout_drain(read_capped(&[b'a'; 11][..], 10), 10);
         assert!(
             drain.text.is_empty(),
             "no prefix of a refused stream is kept"
@@ -2338,7 +2323,7 @@ mod tests {
 
     #[test]
     fn a_stdout_that_is_not_utf8_is_refused() {
-        let drain = super::stdout_drain(super::read_capped(&[0xff, 0xfe][..], 10), 10);
+        let drain = super::stdout_drain(read_capped(&[0xff, 0xfe][..], 10), 10);
         assert_eq!(
             drain.error.map(|e| e.kind()),
             Some(std::io::ErrorKind::InvalidData)

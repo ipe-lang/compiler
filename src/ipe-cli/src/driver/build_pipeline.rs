@@ -2884,13 +2884,13 @@ pub struct DevMarkedCrate<'a> {
 impl<'a> DevMarkedCrate<'a> {
     /// The crate directory's path.
     #[must_use]
-    pub fn path(&self) -> &'a Path {
+    pub fn path(self) -> &'a Path {
         self.dir.path()
     }
 
     /// The claimed directory the crate was written into.
     #[must_use]
-    pub const fn dir(&self) -> &'a OwnedDir {
+    pub const fn dir(self) -> &'a OwnedDir {
         self.dir
     }
 

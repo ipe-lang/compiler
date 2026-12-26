@@ -3288,11 +3288,11 @@ fn lower_lambda_mapper_passing_wide_stored_function_refused() {
 /// A `case` that does not cover every constructor is non-exhaustive.
 #[test]
 fn type_non_exhaustive_case() {
-    let src = format!(
+    let src = String::from(
         "module Main exposing (describe)\n\
          type Color = Red | Green | Blue\n\
          describe : Color -> Int\n\
-         describe c =\n    case c of\n        Red -> 1\n        Green -> 2\n"
+         describe c =\n    case c of\n        Red -> 1\n        Green -> 2\n",
     );
     assert_rejected("type_non_exhaustive", &src, "IPE-T0010");
 }
@@ -3304,10 +3304,10 @@ fn type_non_exhaustive_case() {
 /// BEFORE lowering, so the missing `([], _)` branch is rejected, never emitted.
 #[test]
 fn type_non_exhaustive_tuple_refutable_column() {
-    let src = format!(
+    let src = String::from(
         "module Main exposing (firstOrNothing)\n\
          firstOrNothing : ( List Int, List Int ) -> Int\n\
-         firstOrNothing pair =\n    case pair of\n        ( [ x ], _ ) -> x\n"
+         firstOrNothing pair =\n    case pair of\n        ( [ x ], _ ) -> x\n",
     );
     assert_rejected("type_non_exhaustive_tuple_refutable", &src, "IPE-T0010");
 }
@@ -3682,11 +3682,11 @@ main =
 /// A constructor pattern binding the wrong number of payload fields.
 #[test]
 fn type_ctor_pattern_wrong_arity() {
-    let src = format!(
+    let src = String::from(
         "module Main exposing (unwrap)\n\
          type Box = Box Int\n\
          unwrap : Box -> Int\n\
-         unwrap b =\n    case b of\n        Box x y -> x\n"
+         unwrap b =\n    case b of\n        Box x y -> x\n",
     );
     assert_rejected("type_ctor_pat_arity", &src, "IPE-T0013");
 }
