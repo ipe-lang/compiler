@@ -196,9 +196,15 @@ pub fn run_start<E: std::fmt::Display + 'static>(task: IpeTask<E, ()>) {
 /// the update→diff→patch loop locally. Session stores do not exist client-side;
 /// `init` receives a `WebReq` synthesised from `location` + `document.cookie`.
 ///
+/// `base` is the mount base the build resolved (`""` for the root); the mount
+/// parses it once and refuses to start on a base that does not parse, so
+/// `req.path` and every page link are relative to the base the bundle is
+/// served at.
+///
 /// For routed apps (`Web.tea { …, routes, notFound }` with a `page` field in
 /// the Model) see [`wasm_app_routed`].
 pub fn wasm_app<E, Model, Msg, FInit, FUpdate, FView, FSubs>(
+    base: &'static str,
     init: FInit,
     update: FUpdate,
     view: FView,
@@ -214,7 +220,7 @@ where
     FSubs: Fn(Model) -> IpeSub<Msg> + 'static,
 {
     Box::pin(async move {
-        match mount_app(init, update, view, subscriptions) {
+        match mount_app(base, init, update, view, subscriptions) {
             Ok(()) => IpeResult::Ok(()),
             Err(e) => {
                 console_fatal_refusal("MountFailed", &e);
@@ -242,7 +248,10 @@ where
 /// view are deterministic). A non-empty diff is a determinism violation — logged
 /// as a classified warning and the DOM is patched to the client's view
 /// (production fallback, never a white-screen).
+///
+/// `base` is the mount base the build resolved, parsed as [`wasm_app`] does.
 pub fn wasm_adopt_app<E, Model, Msg, FUpdate, FView, FSubs>(
+    base: &'static str,
     model: Model,
     update: FUpdate,
     view: FView,
@@ -257,7 +266,7 @@ where
     FSubs: Fn(Model) -> IpeSub<Msg> + 'static,
 {
     Box::pin(async move {
-        match adopt_app(model, update, view, subscriptions) {
+        match adopt_app(base, model, update, view, subscriptions) {
             Ok(()) => IpeResult::Ok(()),
             Err(e) => {
                 console_fatal_refusal("AdoptFailed", &e);
@@ -300,11 +309,9 @@ pub struct RoutedPages<Page, FSetPage, FPageOf, FRender> {
 /// `init` receives a `WebReq` synthesised from `location` + cookies, the same
 /// shape `wasm_app` uses.
 ///
-/// Divergence: a routed wasm app is served at the root only. Until the base
-/// path reaches the wasm client, a path below a base is matched with the base
-/// still on it: it enters `notFound`, or the page a pattern with a leading
-/// `:param` segment builds from the base segment (`/:slug` at `/app` enters
-/// `slug = "app"`).
+/// `base` is the mount base the build resolved, parsed as [`wasm_app`] does:
+/// the address bar's path is matched below it, a path outside it enters
+/// `notFound`, and every committed URL is the page's route under it.
 pub fn wasm_app_routed<
     E,
     Model,
@@ -318,6 +325,7 @@ pub fn wasm_app_routed<
     FPageOf,
     FRender,
 >(
+    base: &'static str,
     init: FInit,
     update: FUpdate,
     view: FView,
@@ -339,7 +347,7 @@ where
         + 'static,
 {
     Box::pin(async move {
-        match mount_app_routed(init, update, view, subscriptions, pages) {
+        match mount_app_routed(base, init, update, view, subscriptions, pages) {
             Ok(()) => IpeResult::Ok(()),
             Err(e) => {
                 console_fatal_refusal("MountFailed", &e);
@@ -738,6 +746,7 @@ where
 }
 
 fn mount_app<Model, Msg, FInit, FUpdate, FView, FSubs>(
+    base: &str,
     init: FInit,
     update: FUpdate,
     view: FView,
@@ -751,17 +760,18 @@ where
     FView: Fn(Model) -> Html<Msg> + 'static,
     FSubs: Fn(Model) -> IpeSub<Msg> + 'static,
 {
+    let base = crate::web::route::mount_base(base)?;
     let document = document()?;
     let body: web_sys::HtmlElement = document.body().ok_or(MountRefusal::NoBody)?;
 
-    let (req, _pathname) = synthesize_req(&document)?;
+    let (req, _located) = synthesize_req(&document, base.to_decoded())?;
     let (model, cmd0) = init(req);
 
     let mut tree = view(model.clone());
     assign_ipe_ids(&mut tree, ROOT_IPE_ID);
     // One renderer: the DOM starts as exactly the bytes the render sink
     // produces, so every later `diff` runs against known ground truth.
-    let marks = client_marks();
+    let marks = client_marks(base.encoded());
     paint_first(
         &document,
         &body,
@@ -833,6 +843,7 @@ where
 /// logged as a classified warning. Production always falls back to a full
 /// diff-and-replace via the normal update loop, never white-screens.
 fn adopt_app<Model, Msg, FUpdate, FView, FSubs>(
+    base: &str,
     model: Model,
     update: FUpdate,
     view: FView,
@@ -845,6 +856,7 @@ where
     FView: Fn(Model) -> Html<Msg> + 'static,
     FSubs: Fn(Model) -> IpeSub<Msg> + 'static,
 {
+    let base = crate::web::route::mount_base(base)?;
     let document = document()?;
     let body: web_sys::HtmlElement = document.body().ok_or(MountRefusal::NoBody)?;
 
@@ -856,7 +868,7 @@ where
     // means the ipe-id assignment is non-deterministic — a determinism
     // violation). Log a warning and continue: production falls back to a full
     // diff-and-replace on the first real update, never white-screens.
-    let marks = client_marks();
+    let marks = client_marks(base.encoded());
     {
         use crate::dom::diff::diff;
         let self_patches = diff(&tree, &tree, &RenderCtx::Client(&marks));
@@ -924,6 +936,7 @@ where
 /// 2. A `popstate` listener is installed so back/forward navigation enters the
 ///    URL (running its entry Cmd).
 fn mount_app_routed<Model, Msg, Page, FInit, FUpdate, FView, FSubs, FSetPage, FPageOf, FRender>(
+    base: &str,
     init: FInit,
     update: FUpdate,
     view: FView,
@@ -943,7 +956,7 @@ where
     FRender: Fn(&Page) -> Result<crate::web::route::RoutePath, crate::web::route::RenderRefusal>
         + 'static,
 {
-    use crate::web::route::{DecodedPath, check_route_table, enter_located, navigate, page_url};
+    use crate::web::route::{check_route_table, enter_located, mount_base, navigate, page_url};
 
     let RoutedPages {
         routes,
@@ -956,16 +969,17 @@ where
     // A malformed literal in the route table fails the mount loudly, with the
     // same refusal the server's `web_app_routed` starts with.
     check_route_table(&routes).map_err(MountRefusal::RouteTable)?;
-    // The client is served at the root: the empty base strips nothing, and
-    // adds nothing to a page's browser path.
-    let base = DecodedPath::parse("").map_err(MountRefusal::BasePath)?;
-    let url_base = crate::encoding::MountBase::root().encoded();
+    // The base the build resolved: it is stripped from every address-bar path
+    // and joined to every page's browser path.
+    let mount = mount_base(base)?;
+    let url_base = mount.encoded();
+    let base = mount.to_decoded().clone();
 
     let document = document()?;
     let body: web_sys::HtmlElement = document.body().ok_or(MountRefusal::NoBody)?;
 
-    let (req, pathname) = synthesize_req(&document)?;
-    let initial = crate::web::route::located(pathname.as_deref(), &base);
+    // One located value: `req.path` and the entered page read the same one.
+    let (req, initial) = synthesize_req(&document, &base)?;
 
     // Seed the model from `init`, then enter the current URL so the `page`
     // field reflects the browser's address bar before the first render. This
@@ -981,7 +995,7 @@ where
 
     let mut tree = view(model.clone());
     assign_ipe_ids(&mut tree, ROOT_IPE_ID);
-    let marks = client_marks();
+    let marks = client_marks(url_base.clone());
     paint_first(
         &document,
         &body,
@@ -1254,16 +1268,21 @@ fn listener_refusal(event: &'static str, error: &JsValue) -> MountRefusal {
 }
 
 /// Rebuild the row-poly `req` record from the browser environment, beside the
-/// address bar's pathname, `None` when the platform cannot report it.
+/// address bar's pathname located below `base`.
 ///
-/// A router locates that report through [`crate::web::route::located`], so an
-/// unreported pathname is `Unreadable` and never enters the root page; the
-/// `req` then carries the empty path.
-fn synthesize_req(document: &web_sys::Document) -> Result<(WebReq, Option<String>), MountRefusal> {
+/// The pathname is located through [`crate::web::route::located`], so an
+/// unreported one is `Unreadable` and never enters the root page, and
+/// `req.path` is [`crate::web::route::client_req_path`] of that same located
+/// value: base-relative, as the server hands it, and empty for a miss.
+fn synthesize_req(
+    document: &web_sys::Document,
+    base: &crate::web::route::DecodedPath,
+) -> Result<(WebReq, crate::web::route::LocatedPath), MountRefusal> {
     let window = web_sys::window().ok_or(MountRefusal::NoWindow)?;
     let loc = window.location();
     let pathname = loc.pathname().ok();
-    let path = pathname.clone().unwrap_or_default();
+    let located = crate::web::route::located(pathname.as_deref(), base);
+    let path = crate::web::route::client_req_path(pathname.as_deref(), &located);
     let query = loc.search().unwrap_or_default();
     let raw_query = query.strip_prefix('?').unwrap_or(&query).to_owned();
 
@@ -1286,7 +1305,7 @@ fn synthesize_req(document: &web_sys::Document) -> Result<(WebReq, Option<String
         headers: crate::dict::IpeDict::new(),
         cookies,
     };
-    Ok((req, pathname))
+    Ok((req, located))
 }
 
 /// What a trusted delegated event says of the user.
@@ -1826,35 +1845,40 @@ fn attr_write<'v>(key: &str, value: Option<&'v str>) -> AttrWrite<'v> {
     value.map_or(AttrWrite::Remove, AttrWrite::Set)
 }
 
-/// The marks of the page this client shows: the authority its location
+/// The marks of the page this client shows: its [`client_page`], and `base`,
+/// the mount base its entry parsed, for page links.
+fn client_marks(base: crate::encoding::EncodedBase) -> ClientMarks {
+    let (page, popups) = client_page();
+    ClientMarks { page, base, popups }
+}
+
+/// The frame marks of the page this client shows: the authority its location
 /// names, `Unknown` when there is no window or the host does not parse.
 /// Popups never leave a trusted frame's sandbox here: a browser-built page
 /// has no served `Cross-Origin-Opener-Policy` to bind them.
-fn client_marks() -> ClientMarks {
-    client_marks_of(web_sys::window().and_then(|window| window.location().host().ok()))
+fn client_page() -> (PageAuthority, EscapedPopups) {
+    page_of(web_sys::window().and_then(|window| window.location().host().ok()))
 }
 
-/// The client marks of a page whose location host is `host`.
-fn client_marks_of(host: Option<String>) -> ClientMarks {
-    ClientMarks {
-        page: host.map_or(PageAuthority::Unknown, |host| {
-            PageAuthority::of_location_host(&host)
-        }),
-        popups: EscapedPopups::Dropped,
-    }
+/// The frame marks of a page whose location host is `host`.
+fn page_of(host: Option<String>) -> (PageAuthority, EscapedPopups) {
+    let page = host.map_or(PageAuthority::Unknown, |host| {
+        PageAuthority::of_location_host(&host)
+    });
+    (page, EscapedPopups::Dropped)
 }
 
 /// The ordered frame writes that patch the live frame `el` by `delta`, under
 /// the program's frame policy and this client's marks.
 fn frame_plan(el: &web_sys::Element, delta: &[(&str, Option<&str>)]) -> Vec<FrameWrite> {
-    let marks = client_marks();
+    let (page, popups) = client_page();
     plan_frame_patch(
         &el.local_name(),
         delta,
         |key| el.get_attribute(key),
         crate::frames::policy(),
-        &marks.page,
-        marks.popups,
+        &page,
+        popups,
     )
 }
 
@@ -1879,7 +1903,7 @@ const FRAME_SELECTOR: &str = "iframe, embed, object, frame";
 /// each gets the grant its target earns ([`fence_frame`]), and an `embed`,
 /// `object` or `frame` loading anything but a trusted origin is removed.
 fn fence_frames(frames: &web_sys::NodeList) -> Result<(), &'static str> {
-    let marks = client_marks();
+    let (page, popups) = client_page();
     for i in 0..frames.length() {
         let Some(element) = frames
             .item(i)
@@ -1891,8 +1915,8 @@ fn fence_frames(frames: &web_sys::NodeList) -> Result<(), &'static str> {
             &element.local_name(),
             |key| element.get_attribute(key),
             crate::frames::policy(),
-            &marks.page,
-            marks.popups,
+            &page,
+            popups,
         ) {
             FrameFence::Remove => element.remove(),
             FrameFence::Write(writes) => {
@@ -2800,7 +2824,7 @@ mod tests {
         delta: &[(&str, Option<&str>)],
         policy: &crate::frames::FramePolicy,
     ) -> Vec<FrameWrite> {
-        let marks = client_marks_of(Some("other.example".to_owned()));
+        let (page, popups) = page_of(Some("other.example".to_owned()));
         plan_frame_patch(
             tag,
             delta,
@@ -2810,8 +2834,8 @@ mod tests {
                     .map(|(_, v)| (*v).to_owned())
             },
             policy,
-            &marks.page,
-            marks.popups,
+            &page,
+            popups,
         )
     }
 
@@ -2889,14 +2913,14 @@ mod tests {
         let page = crate::inbound_authority::Authority::parse("app.example:8443")
             .expect("a well-formed vector");
         assert_eq!(
-            client_marks_of(Some("app.example:8443".to_owned())).page,
+            page_of(Some("app.example:8443".to_owned())).0,
             PageAuthority::Known(page)
         );
         for host in [None, Some(String::new()), Some("app.example.".to_owned())] {
-            assert_eq!(client_marks_of(host).page, PageAuthority::Unknown);
+            assert_eq!(page_of(host).0, PageAuthority::Unknown);
         }
         if web_sys::window().is_none() {
-            assert_eq!(client_marks().page, PageAuthority::Unknown);
+            assert_eq!(client_page().0, PageAuthority::Unknown);
         }
     }
 
@@ -2942,9 +2966,9 @@ mod tests {
     #[allow(clippy::expect_used)] // every vector is well-formed
     fn wasm_popups_are_always_dropped() {
         for host in [None, Some("other.example".to_owned())] {
-            assert_eq!(client_marks_of(host).popups, EscapedPopups::Dropped);
+            assert_eq!(page_of(host).1, EscapedPopups::Dropped);
         }
-        assert_eq!(client_marks().popups, EscapedPopups::Dropped);
+        assert_eq!(client_page().1, EscapedPopups::Dropped);
         let policy = crate::frames::policy_of(&["https://frames.example"], &[])
             .expect("a well-formed vector");
         let escape = Some("allow-popups allow-popups-to-escape-sandbox");

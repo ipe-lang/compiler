@@ -6377,3 +6377,176 @@ fn lower_user_generic_task_refused() {
     );
     assert_rejected("user_generic_task", &src, "IPE-L0164");
 }
+
+// ===========================================================================
+// An `onSubmit` handler's argument must decode from a form — IPE-L0167. A
+// submitted form is named text values, so the decoder builds `()`, an ignored
+// open argument, a `Dict String String`, or a record of text-parsed scalars and `Maybe`s of them; any
+// other argument is refused at ipe time rather than failing `cargo build` on
+// the emitted `T: DeserializeOwned` bound or dropping every submit.
+// ===========================================================================
+
+/// A page-free `Web.tea` app whose view is one form submitting through
+/// `on_submit`, with `defs` (the form record and its handler) in scope.
+fn form_fixture(defs: &str, on_submit: &str) -> String {
+    format!(
+        r#"module Main exposing (main)
+import Ipe.Tea.Web as Web
+import Ipe.Ui as Ui
+import Ipe.Html exposing (..)
+import Ipe.Html.Attributes exposing (..)
+import Ipe.Html.Events as Events
+import Ipe.Tea.Web.Cmd
+import Ipe.Tea.Web.Sub
+type Msg = Got String | Noop
+type alias Model = {{ last : String }}
+{defs}
+init : WebReq -> ( Model, Cmd Msg )
+init _req = ( {{ last = "" }}, Cmd.none )
+update : Msg -> Model -> ( Model, Cmd Msg )
+update msg model =
+    case msg of
+        Got s -> ( {{ model | last = s }}, Cmd.none )
+        Noop -> ( model, Cmd.none )
+view : Model -> Element Msg
+view _model = {on_submit}
+subscriptions : Model -> Sub Msg
+subscriptions _model = Sub.none
+main =
+    Web.tea
+        {{ init = init, update = update, view = view
+        , subscriptions = subscriptions
+        , routes = []
+        , notFound = ()
+        }}
+"#
+    )
+}
+
+/// [`form_fixture`] with the `Dict` type in scope.
+fn dict_form_fixture(defs: &str, on_submit: &str) -> String {
+    form_fixture(defs, on_submit).replacen(
+        "import Ipe.Ui as Ui\n",
+        "import Ipe.Ui as Ui\nimport Ipe.Dict exposing (Dict)\n",
+        1,
+    )
+}
+
+/// `Ui.onSubmit handler` on a `Ui.form` with a named input and a submit.
+fn ui_form(handler: &str) -> String {
+    format!(
+        "Ui.form [ Ui.onSubmit {handler} ] [ Ui.input [ Ui.name \"email\" ], Ui.input [ Ui.htmlAttribute \"type\" \"submit\" ] ]"
+    )
+}
+
+/// `Ipe.Html.Events.onSubmit handle` on an HTML form with a named input and a
+/// submit button.
+const HTML_FORM: &str = "Ui.html (form [ Events.onSubmit handle ] [ input [ name \"email\" ] [], button [ type_ \"submit\" ] [ text \"Go\" ] ])";
+
+/// A record field with no form encoding (`Secret`, `List String`, a nested
+/// record, a `Maybe` of a list) and a non-record argument (`String`) are each
+/// refused with IPE-L0167, through `Ui.onSubmit` and
+/// `Ipe.Html.Events.onSubmit` alike.
+#[test]
+fn undecodable_form_handler_refused() {
+    let cases = [
+        (
+            "form_secret_field",
+            "type alias Login = { email : String, password : Secret }\n\
+             handle : Login -> Msg\n\
+             handle login = Got login.email\n",
+        ),
+        (
+            "form_list_field",
+            "type alias Tags = { email : String, tags : List String }\n\
+             handle : Tags -> Msg\n\
+             handle record = Got record.email\n",
+        ),
+        (
+            "form_nested_record_field",
+            "type alias Inner = { city : String }\n\
+             type alias Outer = { email : String, address : Inner }\n\
+             handle : Outer -> Msg\n\
+             handle record = Got record.email\n",
+        ),
+        (
+            "form_maybe_list_field",
+            "type alias Opt = { email : String, tags : Maybe (List String) }\n\
+             handle : Opt -> Msg\n\
+             handle record = Got record.email\n",
+        ),
+        (
+            "form_payload_custom_type_field",
+            "type Plan = Free | Paid Int\n\
+             type alias Pick = { email : String, plan : Plan }\n\
+             handle : Pick -> Msg\n\
+             handle record = Got record.email\n",
+        ),
+        (
+            "form_string_argument",
+            "handle : String -> Msg\n\
+             handle s = Got s\n",
+        ),
+        (
+            "form_dict_of_int_argument",
+            "handle : Dict String Int -> Msg\n\
+             handle _ = Noop\n",
+        ),
+    ];
+    for (name, defs) in cases {
+        assert_rejected(
+            name,
+            &dict_form_fixture(defs, &ui_form("handle")),
+            "IPE-L0167",
+        );
+        assert_rejected(
+            &format!("{name}_html"),
+            &dict_form_fixture(defs, HTML_FORM),
+            "IPE-L0167",
+        );
+    }
+}
+
+/// Every shape the form decoder builds still compiles: a record of each
+/// scalar and a `Maybe` of one (a checkbox as `Bool`, a `<select>` as a
+/// payload-free custom type), a wildcard handler that ignores the form, and a
+/// bare `Msg`.
+#[test]
+fn decodable_form_handler_compiles() {
+    assert_compiles(
+        "form_scalar_record",
+        &form_fixture(
+            "type alias Signup = { email : String, age : Int, score : Float, grade : Char, agree : Bool, note : Maybe String, count : Maybe Int }\n\
+             handle : Signup -> Msg\n\
+             handle signup = Got signup.email\n",
+            &ui_form("handle"),
+        ),
+    );
+    assert_compiles(
+        "form_select_custom_type",
+        &form_fixture(
+            "type Tier = Free | Pro\n\
+             type alias Pick = { email : String, tier : Tier, backup : Maybe Tier }\n\
+             handle : Pick -> Msg\n\
+             handle record = Got record.email\n",
+            &ui_form("handle"),
+        ),
+    );
+    assert_compiles(
+        "form_wildcard_handler",
+        &form_fixture("", &ui_form("(\\_ -> Noop)")),
+    );
+    assert_compiles("form_bare_msg", &form_fixture("", &ui_form("Noop")));
+}
+
+/// A `Dict String String` handler receives every submitted name and value,
+/// through `Ui.onSubmit` and `Ipe.Html.Events.onSubmit` alike.
+#[test]
+fn dict_form_handler_compiles() {
+    let defs = "handle : Dict String String -> Msg\n\
+                handle _ = Noop\n";
+    let form = ui_form("handle");
+    for (name, on_submit) in [("form_dict", form.as_str()), ("form_dict_html", HTML_FORM)] {
+        assert_compiles(name, &dict_form_fixture(defs, on_submit));
+    }
+}

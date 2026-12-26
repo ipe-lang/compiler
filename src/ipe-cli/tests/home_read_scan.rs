@@ -81,7 +81,6 @@ const ESCAPE_HATCH_SITES: &[(&str, usize)] = &[
     ("src/runtime/rust/src/entropy.rs", 1),
     ("src/runtime/rust/src/csv.rs", 1),
     ("src/runtime/rust/src/db.rs", 2),
-    ("src/runtime/rust/src/dom/form.rs", 1),
     ("src/runtime/rust/src/scratch_core.rs", 2),
     ("src/runtime/rust/src/server.rs", 4),
     ("src/runtime/rust/src/ssrf.rs", 1),

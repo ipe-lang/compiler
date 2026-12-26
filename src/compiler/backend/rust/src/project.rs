@@ -810,7 +810,10 @@ fn listed_wasm_entry() -> DResult<String> {
 /// `MainHydrationState`, etc.). Interpolating it — rather than hardcoding a
 /// convention name the record-alias emitter never produces — is what makes the
 /// emitted crate compile (issue #224).
-fn wasm_hydrate_entry(hydration_state_ty: &str) -> String {
+///
+/// `base_lit` is the Rust string literal of the mount base the shell is served
+/// at, the adoption's first argument, so the adopted page's links carry it.
+fn wasm_hydrate_entry(hydration_state_ty: &str, base_lit: &str) -> String {
     // The app's `view : Model -> Element Msg` is adapted to the `Html` the wasm
     // sink mounts through the SAME `ui_layout` wrap the regular Web entry uses —
     // `wasm_adopt_app`'s `FView` bound is `Fn(Model) -> Html<Msg>`, and a raw
@@ -826,6 +829,7 @@ pub fn hydrate(model_json: &str) {{
             let adopt: ipe_runtime::IpeTask<String, ()> = Box::pin(async move {{
                 let model = crate::main_from_hydration_state(hs);
                 ipe_runtime::wasm::wasm_adopt_app::<String, _, _, _, _, _>(
+                    {base_lit},
                     model,
                     crate::main_update,
                     {wrapped_view},
@@ -878,7 +882,10 @@ fn epilogue_wasm(ctx: &EmitCtx) -> DResult<String> {
     if ctx.wasm_hydrate_mode
         && let Some(ty) = ctx.hydration_state_rust_name.as_deref()
     {
-        out.push(&wasm_hydrate_entry(ty));
+        out.push(&wasm_hydrate_entry(
+            ty,
+            &ipe_intern::rust_str_lit(ctx.mount_base.prefix()),
+        ));
     }
     Ok(out.render())
 }
@@ -6253,7 +6260,7 @@ mod tests {
     /// browser has no process to end, so none holds a process exit.
     #[test]
     fn wasm_entries_hold_no_process_exit() -> ipe_diagnostics::DResult<()> {
-        let hydrate = wasm_hydrate_entry("MainHydrationState");
+        let hydrate = wasm_hydrate_entry("MainHydrationState", "\"\"");
         let listed = super::listed_wasm_entry()?;
         for entry in [WASM_ENTRY, hydrate.as_str(), listed.as_str()] {
             assert!(
@@ -8071,7 +8078,7 @@ mod shape_entry_switch_tests {
     fn the_wasm_entries_build_ipe_main_only_when_polled() -> ipe_diagnostics::DResult<()> {
         for entry in [
             super::WASM_ENTRY.to_owned(),
-            super::wasm_hydrate_entry("MainHydrationState"),
+            super::wasm_hydrate_entry("MainHydrationState", "\"\""),
             super::listed_wasm_entry()?,
         ] {
             assert_eq!(
@@ -8085,7 +8092,7 @@ mod shape_entry_switch_tests {
                 "the entry builds `ipe_main` before `run_start` judges startup: {entry}"
             );
         }
-        let hydrate = super::wasm_hydrate_entry("MainHydrationState");
+        let hydrate = super::wasm_hydrate_entry("MainHydrationState", "\"\"");
         let deferred = hydrate.find("Box::pin(async move {");
         let converted = hydrate.find("crate::main_from_hydration_state(hs)");
         assert!(
@@ -8093,6 +8100,20 @@ mod shape_entry_switch_tests {
             "the hydrate entry converts the island before `run_start` judges startup: {hydrate}"
         );
         Ok(())
+    }
+
+    /// The hydrate entry hands the adoption the mount base literal first, so
+    /// an adopted page's links carry the base the shell is served at.
+    #[test]
+    fn the_hydrate_entry_adopts_under_the_mount_base() {
+        let hydrate = super::wasm_hydrate_entry("MainHydrationState", "\"/app\"");
+        let adopt = hydrate.find("wasm_adopt_app::<String, _, _, _, _, _>(");
+        let base = hydrate.find("\"/app\",");
+        let model = hydrate.find("model,");
+        assert!(
+            matches!((adopt, base, model), (Some(a), Some(b), Some(m)) if a < b && b < m),
+            "the base literal must be the adoption's first argument: {hydrate}"
+        );
     }
 
     #[test]

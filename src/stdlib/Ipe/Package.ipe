@@ -270,7 +270,10 @@ type Orientation
 -- | Configuration for the browser host.
 --
 -- `basePath` is the URL path the client bundle is served at: the `web client`
--- host, static hosts, and mobile shells all serve the bundle under it. Use
+-- host, static hosts, and mobile shells all serve the bundle under it. The
+-- client also routes under it: it reads its page from the address-bar path
+-- below `basePath`, hands `req.path` that relative path, and writes every page
+-- link and history entry under `basePath`. Use
 -- `"/"` (or `""`) for the root and `"/app"` when the client lives at a sub-path
 -- behind a reverse proxy. Any other value is one or more `/segment` parts, each
 -- made only of the bytes `A-Z a-z 0-9 - . _ ~`, with no trailing `/`, no empty,

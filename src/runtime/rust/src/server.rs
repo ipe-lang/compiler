@@ -3305,29 +3305,36 @@ fn quoted_endpoint(method: &str, path: &str) -> RefusedText {
     ))
 }
 
-impl std::fmt::Display for EndpointRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let endpoint = &self.endpoint;
+impl crate::system::ScrubbedDisplay for EndpointRefusal {
+    fn render(&self, out: &mut crate::system::Render) -> std::fmt::Result {
+        use std::fmt::Write as _;
+        out.write_str(match self.cause {
+            RouteCause::Prefix(_) => "Server.listen: mount ",
+            RouteCause::Pattern(_) | RouteCause::Method(_) => "Server.listen: endpoint ",
+        })?;
+        self.endpoint.render(out)?;
         match &self.cause {
-            RouteCause::Pattern(refusal) => write!(
-                f,
-                "Server.listen: endpoint `{endpoint}` is not a well-formed route path: {refusal}"
+            RouteCause::Pattern(refusal) => {
+                write!(out, " is not a well-formed route path: {refusal}")
+            }
+            RouteCause::Prefix(refusal) => {
+                write!(out, " is not a well-formed mount prefix: {refusal}")
+            }
+            RouteCause::Method(EndpointMethodRefusal::Unknown) => out.write_str(
+                " names no HTTP method; use GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS or ANY",
             ),
-            RouteCause::Prefix(refusal) => write!(
-                f,
-                "Server.listen: mount `{endpoint}` is not a well-formed mount prefix: {refusal}"
-            ),
-            RouteCause::Method(EndpointMethodRefusal::Unknown) => write!(
-                f,
-                "Server.listen: endpoint `{endpoint}` names no HTTP method; use GET, POST, PUT, \
-                 DELETE, PATCH, HEAD, OPTIONS or ANY"
-            ),
-            RouteCause::Method(EndpointMethodRefusal::NotRoutable) => write!(
-                f,
-                "Server.listen: endpoint `{endpoint}` names TRACE or CONNECT, which no route \
-                 serves; use GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS or ANY"
+            RouteCause::Method(EndpointMethodRefusal::NotRoutable) => out.write_str(
+                " names TRACE or CONNECT, which no route serves; use GET, POST, PUT, DELETE, \
+                 PATCH, HEAD, OPTIONS or ANY",
             ),
         }
+    }
+}
+
+/// The refusal's text raw, as a text value holds it.
+impl std::fmt::Display for EndpointRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&crate::system::refusal_text(self))
     }
 }
 
@@ -3353,37 +3360,59 @@ enum ServerStartRefusal {
     Database(crate::db::OperatorUrlRefusal),
 }
 
+impl crate::system::ScrubbedDisplay for ServerStartRefusal {
+    fn render(&self, out: &mut crate::system::Render) -> std::fmt::Result {
+        use std::fmt::Write as _;
+        match self {
+            Self::Route(refusal) => refusal.render(out),
+            Self::Overlap { earlier, later } => {
+                out.write_str("Server.listen: endpoint ")?;
+                earlier.render(out)?;
+                out.write_str(" conflicts with ")?;
+                later.render(out)?;
+                out.write_str(
+                    " — two handlers may not claim the same path with an overlapping method; \
+                     give each endpoint a distinct path or method",
+                )
+            }
+            Self::SharedPrefix { earlier, later } => {
+                out.write_str("Server.listen: mount ")?;
+                earlier.render(out)?;
+                out.write_str(" and mount ")?;
+                later.render(out)?;
+                out.write_str(
+                    " serve one prefix — two mounts may not share a prefix; give each mount its \
+                     own prefix (a prefix nested under another is served by the longer one)",
+                )
+            }
+            Self::RouterRejected { endpoint } => {
+                out.write_str("Server.listen: the router refused to register endpoint ")?;
+                endpoint.render(out)?;
+                out.write_str(
+                    " beside the routes before it, although every listen check admitted the \
+                     route set",
+                )
+            }
+            #[cfg(feature = "db-operator")]
+            Self::Database(refusal) => write!(out, "Server.listen: {refusal}"),
+        }
+    }
+}
+
+/// The refusal's text raw, as its `IpeError` message holds it.
 impl std::fmt::Display for ServerStartRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Route(refusal) => write!(f, "{refusal}"),
-            Self::Overlap { earlier, later } => write!(
-                f,
-                "Server.listen: endpoint `{earlier}` conflicts with `{later}` — two handlers may \
-                 not claim the same path with an overlapping method; give each endpoint a \
-                 distinct path or method"
-            ),
-            Self::SharedPrefix { earlier, later } => write!(
-                f,
-                "Server.listen: mount `{earlier}` and mount `{later}` serve one prefix — two \
-                 mounts may not share a prefix; give each mount its own prefix (a prefix nested \
-                 under another is served by the longer one)"
-            ),
-            Self::RouterRejected { endpoint } => write!(
-                f,
-                "Server.listen: the router refused to register endpoint `{endpoint}` beside the \
-                 routes before it, although every listen check admitted the route set"
-            ),
-            #[cfg(feature = "db-operator")]
-            Self::Database(refusal) => write!(f, "Server.listen: {refusal}"),
-        }
+        f.write_str(&crate::system::refusal_text(self))
     }
 }
 
 impl ServerStartRefusal {
     /// The error `Server.listen` fails with, of the kind this refusal is.
+    ///
+    /// Its message is the refusal's text raw: the print that shows it scrubs
+    /// it once, so a `\` the route quotes shows as `\\`, never `\\\\`.
     fn into_ipe_error(self) -> IpeError {
-        let message = self.to_string();
+        let message = crate::system::refusal_text(&self);
         match self {
             Self::Route(refusal) if refusal.cause.is_ceiling() => IpeError::limit_exceeded(message),
             Self::Route(_) => IpeError::invalid_input(message),
@@ -7607,7 +7636,7 @@ mod tests {
         );
         let msg = crate::ipe_error_message(error);
         assert!(
-            msg.starts_with("Server.listen: endpoint `GET /a/:x` conflicts with `GET /a/:y`"),
+            msg.starts_with("Server.listen: endpoint \"GET /a/:x\" conflicts with \"GET /a/:y\""),
             "{msg}"
         );
     }
@@ -7673,7 +7702,7 @@ mod tests {
             assert_eq!(crate::ipe_error_kind(error.clone()), kind, "{cause}");
             let msg = crate::ipe_error_message(error);
             assert!(
-                msg.starts_with("Server.listen: endpoint `GET ")
+                msg.starts_with("Server.listen: endpoint \"GET ")
                     && msg.contains("is not a well-formed route path")
                     && msg.contains(cause),
                 "{msg:.200}"
@@ -7705,9 +7734,9 @@ mod tests {
                 assert!(refused.is_err(), "{prefix:?} must be refused");
                 return;
             };
-            let msg = refusal.to_string();
+            let msg = crate::system::refusal_text(&refusal);
             assert!(
-                msg.starts_with("Server.listen: mount `")
+                msg.starts_with("Server.listen: mount \"")
                     && msg.contains("is not a well-formed mount prefix"),
                 "{msg}"
             );
@@ -7736,7 +7765,7 @@ mod tests {
         };
         for pair in [["/a", "/a"], ["/", ""], ["", ""]] {
             let msg = mount_conflict(&mounts(&pair))
-                .map(|r| r.to_string())
+                .map(|r| crate::system::refusal_text(&r))
                 .unwrap_or_default();
             assert!(msg.contains("serve one prefix"), "{pair:?}: {msg}");
         }
@@ -7821,9 +7850,53 @@ mod tests {
         );
         let msg = crate::ipe_error_message(error);
         assert!(
-            msg.contains("`GET /a`") && !msg.contains("conflicts"),
+            msg.contains("\"GET /a\"") && !msg.contains("conflicts"),
             "{msg}"
         );
+    }
+
+    /// Prove the single scrub: a listen refusal's error message holds the
+    /// quoted route raw, so the task-error print escapes a `\` in it once
+    /// (`\\`), never twice (`\\\\`), and a control in it stays a visible
+    /// escape.
+    #[test]
+    fn a_listen_refusal_message_is_scrubbed_once_at_print() {
+        let refusals = [
+            ServerStartRefusal::RouterRejected {
+                endpoint: quoted_endpoint("GET", "/a\\b\n"),
+            },
+            ServerStartRefusal::Overlap {
+                earlier: quoted_endpoint("GET", "/a\\b\n"),
+                later: quoted_endpoint("GET", "/c"),
+            },
+            ServerStartRefusal::SharedPrefix {
+                earlier: quoted_endpoint("STATIC", "/a\\b\n"),
+                later: quoted_endpoint("STATIC", "/c"),
+            },
+            ServerStartRefusal::Route(EndpointRefusal {
+                endpoint: quoted_endpoint("GET", "/a\\b\n"),
+                cause: RouteCause::Pattern(crate::encoding::ServerPatternRefusal::NotAbsolute),
+            }),
+        ];
+        for refusal in refusals {
+            let msg = crate::ipe_error_message(refusal.into_ipe_error());
+            assert!(
+                msg.contains("/a\\b\n\""),
+                "the message holds the route raw: {msg:?}"
+            );
+            let printed = crate::core::format_task_error(&msg, false);
+            assert!(printed.contains("/a\\\\b"), "{printed:?}");
+            assert!(
+                !printed.contains("/a\\\\\\\\b"),
+                "scrubbed twice: {printed:?}"
+            );
+            assert!(
+                !printed
+                    .chars()
+                    .any(|c| c != '\n' && crate::system::is_log_hazard(c)),
+                "{printed:?}"
+            );
+        }
     }
 
     /// Prove the refusal of log hazards: a refused endpoint's quoted text has
@@ -7839,14 +7912,19 @@ mod tests {
         ] {
             // A trailing catch-all makes every path a refused one.
             let refused = parse_routes(vec![get_route(&format!("{raw}/*rest"))]).err();
-            let msg = refused.map(|r| r.to_string()).unwrap_or_default();
+            let msg = refused
+                .map(|r| crate::system::ScrubbedLine::of_refusal(&r).to_string())
+                .unwrap_or_default();
             assert!(
                 msg.contains(escaped) && !msg.contains('\n') && !msg.contains('\u{1b}'),
                 "{raw:?}: {msg:?}"
             );
             assert!(!msg.contains('\u{202e}'), "{raw:?}: {msg:?}");
         }
-        assert_eq!(RefusedText::new("a\tb").to_string(), "a\\tb");
+        assert_eq!(
+            crate::system::ScrubbedLine::of_refusal(&RefusedText::new("a\tb")).to_string(),
+            "\"a\\tb\""
+        );
     }
 
     /// Prove the bound on a refused method: a method of any length is quoted
@@ -7859,8 +7937,10 @@ mod tests {
             refused.as_ref().map(|r| r.cause.clone()),
             Some(RouteCause::Method(EndpointMethodRefusal::Unknown))
         );
-        let msg = refused.map(|r| r.to_string()).unwrap_or_default();
-        let quoted = format!("`{} /ok`", excerpt(&method, METHOD_EXCERPT_CHARS));
+        let msg = refused
+            .map(|r| crate::system::refusal_text(&r))
+            .unwrap_or_default();
+        let quoted = format!("\"{} /ok\"", excerpt(&method, METHOD_EXCERPT_CHARS));
         assert!(msg.contains(&quoted), "{msg:.200}");
         assert!(msg.len() < 400, "{msg:.200}");
         assert_eq!(excerpt("CONNECT", METHOD_EXCERPT_CHARS), "CONNECT");
@@ -7923,7 +8003,7 @@ mod tests {
             ),
         ];
         for (refusal, kind) in cases {
-            let shown = refusal.to_string();
+            let shown = crate::system::refusal_text(&refusal);
             assert_eq!(
                 crate::ipe_error_kind(refusal.into_ipe_error()),
                 kind,
@@ -7944,7 +8024,7 @@ mod tests {
                 driver: crate::db::DbEngine::Postgres,
             },
         });
-        let shown = refusal.to_string();
+        let shown = crate::system::refusal_text(&refusal);
         assert_eq!(
             shown,
             "Server.listen: db: DATABASE_URL selects SQLite but this build's driver is \

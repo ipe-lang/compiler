@@ -27442,11 +27442,90 @@ impl<'a> Lowerer<'a> {
                 "no solved type for an onSubmit handler argument",
             )
         })?;
-        Ok(if matches!(handler_ty, Ty::Fun(_, _)) {
+        Ok(if let Ty::Fun(param, _) = &handler_ty {
+            self.check_form_decodable(callee, param, handler.span)?;
             OnFormKind::Decoder
         } else {
             OnFormKind::FixedValue
         })
+    }
+
+    /// Refuse an `onSubmit` handler whose argument the runtime's form decoder
+    /// cannot build, so the program fails here rather than at `cargo build`
+    /// (the emitted `T: DeserializeOwned` bound) or at submit time.
+    ///
+    /// A form posts named text values, so the decodable arguments are `()`,
+    /// an open argument the handler ignores, a `Dict String String` of every
+    /// submitted name and value, and a record whose every field is
+    /// a text-parsed scalar (`String`, `Int`, `Float`, `Bool`, `Char`, a custom
+    /// type of payload-free constructors) or a `Maybe` of one. A function's own
+    /// type parameter (a polymorphic pass-through) is left to its
+    /// instantiation. [IPE-L0167]
+    fn check_form_decodable(&self, callee: &Callee, param: &Ty, span: Span) -> DResult<()> {
+        let refused = match self.ir_type_from_ty_json(param, span)? {
+            IrType::Unit | IrType::Json | IrType::Generic(_) => return Ok(()),
+            IrType::Dict(key, value)
+                if matches!((key.as_ref(), value.as_ref()), (IrType::Str, IrType::Str)) =>
+            {
+                return Ok(());
+            }
+            IrType::Record(fields) => {
+                match fields.iter().find(|(_, ty)| !self.is_form_field_type(ty)) {
+                    None => return Ok(()),
+                    Some((name, _)) => Some(Box::<str>::from(self.resolve(*name)?)),
+                }
+            }
+            _ => None,
+        };
+        let call = match callee {
+            Callee::Kernel(k) => {
+                let d = k.decl();
+                format!("{}.{}", d.qualifier, d.name).into_boxed_str()
+            }
+            _ => Box::from("onSubmit"),
+        };
+        Err(Diagnostic::Lower {
+            span,
+            msg: LowerError::UndecodableFormHandler {
+                call,
+                field: refused,
+            },
+        })
+    }
+
+    /// Whether a record field of type `ty` decodes from one submitted form
+    /// value: a text-parsed scalar, or a `Maybe` of one (absent or empty is
+    /// `Nothing`).
+    fn is_form_field_type(&self, ty: &IrType) -> bool {
+        match ty {
+            IrType::Maybe(inner) => self.is_form_scalar(inner),
+            other => self.is_form_scalar(other),
+        }
+    }
+
+    /// A scalar the form decoder parses from one text value. A custom type
+    /// qualifies when it is an app enum whose every constructor is
+    /// payload-free (a `<select>`): the text names the constructor. A
+    /// runtime-defined type, an opaque `Rust.*` handle, a parameterised type,
+    /// or a constructor with a payload has no one-text-value spelling.
+    fn is_form_scalar(&self, ty: &IrType) -> bool {
+        match ty {
+            IrType::Str | IrType::Int | IrType::Float | IrType::Bool | IrType::Char => true,
+            IrType::Enum { home, name, args } => {
+                let key = (home.clone(), *name);
+                args.is_empty()
+                    && self.runtime_bridged_enum(&home.0, *name).is_none()
+                    && (!self.is_foreign_interface_home(&home.0)
+                        || self.transparent_ffi_unions.contains(&key))
+                    && self.enum_variants.get(&key).is_some_and(|ctors| {
+                        !ctors.is_empty()
+                            && ctors
+                                .iter()
+                                .all(|ctor| self.ctor_arity.get(&(home.clone(), *ctor)) == Some(&0))
+                    })
+            }
+            _ => false,
+        }
     }
 
     /// Re-carrier a function value being STORED under a data constructor — a

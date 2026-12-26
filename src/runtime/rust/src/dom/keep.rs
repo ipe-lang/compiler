@@ -16,8 +16,10 @@
 //! off or empty still reads as controlled. A controlled field that does not
 //! hold focus is rebuilt from the new markup, so the program's value wins. A
 //! kept field keeps its authority attributes and its `textarea` text, which
-//! the user owns. `client.js` runs the same field rule when it splices live
-//! fields into its swap; `tests/event_answer_single_table.rs` pins its tables to these.
+//! the user owns. `client.js` splices live fields into its swap by the same
+//! tables (`tests/event_answer_single_table.rs` pins them), and tracks what
+//! the server has answered: a field it keeps holds the user's value only
+//! while the edit is unanswered.
 
 /// A form field whose value the user edits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

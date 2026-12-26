@@ -834,9 +834,14 @@ type alias Model =
     { keys : String }
 
 
+type alias Search =
+    { query : String }
+
+
 type Msg
     = KeyDown String String
     | Toggled String Bool
+    | Searched String Search
 
 
 offers : Model -> String
@@ -964,7 +969,7 @@ pipesAndCases model =
                 _ ->
                     KeyDown (offers model)
             )
-        , Ui.onSubmit (KeyDown (offers model))
+        , Ui.onSubmit (Searched (offers model))
         ]
         [ Lazy.lazy2 (item2 (offers model)) model.keys "b", Ui.text model.keys ]
 

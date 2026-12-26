@@ -86,8 +86,6 @@ const LENIENT_QUERY_FUNCTIONS: &[&str] = &[
 /// Every site that may read a query leniently, as (runtime-relative file,
 /// reader, number of sites).
 const LENIENT_QUERY_SITES: &[(&str, &str, usize)] = &[
-    // `dom::form::decode_form` re-reading its own `serde_urlencoded` output.
-    ("src/dom/form.rs", "serde_urlencoded::from_str", 1),
     // `ssrf::DriverParityQuery`: a database URL read exactly as its driver
     // reads it, so the SSRF gate vets the host the driver dials.
     ("src/ssrf.rs", "query_pairs", 1),
