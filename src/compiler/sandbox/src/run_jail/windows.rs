@@ -41,7 +41,7 @@ pub fn probe_run_jail_tools(_wants_wall_clock: bool) -> Result<RunJailTools, Run
 /// child (filesystem + network axes) whose environment the launcher scrubs (env
 /// axis), assembled per the Windows run-jail design.
 ///
-/// Unlike the Unix arms there is no `exec`-replace on Windows: the launcher stays
+/// As on the Unix arms the launcher stays
 /// alive as the Job Object owner (so `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` holds
 /// for the app's whole lifetime) and propagates the child's exit code. The launch
 /// is create-suspended → assign-to-job → resume, so the app never runs an
@@ -75,25 +75,31 @@ pub fn probe_run_jail_tools(_wants_wall_clock: bool) -> Result<RunJailTools, Run
 ///
 /// # Errors
 ///
-/// Any [`RunJailDefect`]. On success the launcher waits for the jailed child and
-/// this returns via [`RunJailDefect::Spawn`] carrying the propagated exit — it is
-/// the one arm that returns on SUCCESS (Windows has no `exec`-replace), so the
-/// caller reads the exit code from the returned defect's detail. (The signature
-/// keeps `Infallible` for arm-parity with the Unix arms; the launcher process
-/// exits with the child's code before returning in the success path.)
+/// Any [`RunJailDefect`]. On success the launcher waits for the jailed child,
+/// removes `scoped_tmp`, and exits with the child's code, so it does not
+/// return.
 #[cfg(target_os = "windows")]
 #[allow(clippy::doc_markdown, clippy::too_long_first_doc_paragraph)]
 pub fn exec_in_run_jail(
     _tools: &RunJailTools,
     profile: &SandboxProfile,
-    scoped_tmp: &Path,
+    scoped_tmp: crate::scratch::ScratchDir,
     working_tree: &Path,
     app: &Path,
     app_args: &[OsString],
 ) -> Result<std::convert::Infallible, RunJailDefect> {
-    let mounts = invoker_mounts(scoped_tmp, working_tree)?;
-    windows_jail::launch(profile, &mounts, app, app_args)
+    super::served::refuse_unhandled(profile, SERVED_UNSUPPORTED)?;
+    let mounts = invoker_mounts(scoped_tmp.path(), working_tree)?;
+    let code = windows_jail::run_confined(profile, &mounts, app, app_args)?;
+    drop(scoped_tmp);
+    // IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — jail process control: the launcher is the job owner and, once the confined child has ended and its scratch is removed, exits with the child's code (returns Infallible) [ledger #boundary]
+    std::process::exit(i32::from_ne_bytes(code.to_ne_bytes()));
 }
+
+/// Why the Windows jail hands a served app no listener: an `AppContainer` has
+/// no inherited-socket handoff.
+#[cfg(target_os = "windows")]
+const SERVED_UNSUPPORTED: &str = "the Windows jail has no way to hand an app a listening socket";
 
 /// The invoker's [`crate::JailMounts`] over `scoped_tmp` and `working_tree`,
 /// each resolved once: the paths the jail grants and the home a
@@ -610,26 +616,12 @@ mod windows_jail {
         spawn(format!("{context} (GetLastError = {code})"))
     }
 
-    /// The launcher entry point: run the app confined, then exit this launcher
-    /// with the child's code (Windows has no `exec`-replace, so the launcher stays
-    /// alive as the job owner and propagates the exit). Fails closed on any step.
-    pub(super) fn launch(
-        profile: &SandboxProfile,
-        mounts: &crate::JailMounts,
-        app: &Path,
-        app_args: &[OsString],
-    ) -> Result<std::convert::Infallible, RunJailDefect> {
-        let code = run_confined(profile, mounts, app, app_args)?;
-        // IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — jail exec process control: the launcher is the job owner and replaces itself with the confined child's exit code (returns Infallible) [ledger #boundary]
-        std::process::exit(i32::from_ne_bytes(code.to_ne_bytes()));
-    }
-
     /// Run the app confined and RETURN its exit code (never exits the launcher) —
     /// the whole Job-Object + AppContainer + scrubbed-env sequence, fail-closed at
-    /// every step. [`launch`] wraps this and exits with the code; the CI E2E calls
-    /// the [`super::run_windows_jailed_for_test`] seam so it can assert on the
-    /// enforce-vs-control exit codes without the launcher replacing the test
-    /// process.
+    /// every step. [`super::exec_in_run_jail`] wraps this and exits with the
+    /// code; the CI E2E calls the [`super::run_windows_jailed_for_test`] seam so
+    /// it can assert on the enforce-vs-control exit codes without the launcher
+    /// ending the test process.
     pub(super) fn run_confined(
         profile: &SandboxProfile,
         mounts: &crate::JailMounts,

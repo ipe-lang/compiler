@@ -36,7 +36,11 @@ ipe-runtime-rust = { path = "../../runtime/rust", default-features = false }
 # The private-scratch exclusive `O_NOFOLLOW` open, and the effective uid/gid the
 # private-scratch and jail-dir ownership checks compare against, obtained
 # without `unsafe`.
-rustix = { version = "1.1", features = ["fs", "process"] }
+rustix = { version = "1.1", features = ["fs", "net", "process"] }
+# A run jail's launcher outlives the jailed child to remove the run's scratch
+# after it: the stop signals that would have reached the child are relayed to
+# it through signal-hook's safe handler registry (already vetted and in the graph).
+signal-hook = "0.3"
 
 # The Windows run-jail arm builds its confinement primitives through the Win32
 # kernel API (Job Object, AppContainer lowbox token, capability SIDs, ACLs,

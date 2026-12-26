@@ -267,29 +267,31 @@ fn the_exec_run_jail_payload_inherits_only_stdio() {
 }
 
 /// The exec path's payload host: plants its own inheritable descriptors, then
-/// replaces itself with the run jail around `ls -l /proc/self/fd`. Inert
-/// unless [`the_exec_run_jail_payload_inherits_only_stdio`] launched it.
+/// runs the run jail around `ls -l /proc/self/fd` to its end, which ends this
+/// process. Inert unless [`the_exec_run_jail_payload_inherits_only_stdio`]
+/// launched it.
 #[test]
 #[ignore = "re-executed by the_exec_run_jail_payload_inherits_only_stdio"]
-#[allow(clippy::panic)] // reaching the end is the failure: the exec returned
+#[allow(clippy::panic)] // reaching the end is the failure: the run returned
 fn exec_jail_child() {
     if ipe_env::var_os(EXEC_CHILD).is_none() {
         return;
     }
     let tools = super::e2e_tools().expect("the parent proved the jail runs here");
     let planted = Planted::new("exec-child");
-    let scoped = scratch("exec-child-tmp");
+    let scoped = ipe_sandbox::scratch::ScratchDir::new("ipe-fd-floor-exec").expect("scratch dir");
+    let tree = scratch("exec-child-tree");
     let refusal = exec_in_run_jail(
         &tools,
         &SandboxProfile::maximally_isolated(),
-        &scoped,
-        &scoped,
+        scoped,
+        &tree,
         Path::new(LS),
         &["-l", "/proc/self/fd"].map(OsString::from),
     );
     drop(planted);
     let Err(defect) = refusal;
-    panic!("the run jail did not replace this process: {defect:?}");
+    panic!("the run jail did not run to its end: {defect:?}");
 }
 
 #[test]

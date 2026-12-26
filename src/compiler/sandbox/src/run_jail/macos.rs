@@ -10,6 +10,7 @@ use std::path::Path;
 
 use super::{JailArgv, JailLaunch, RunJailDefect, RunJailTools, SandboxProfile};
 use crate::host_tool::{self, HostTool, ToolPath};
+use crate::scratch::ScratchDir;
 use crate::{CanonicalPath, JailMounts};
 
 /// macOS: probe for `sandbox-exec`, the run jail's only primitive.
@@ -43,6 +44,11 @@ fn seatbelt_of(tools: &RunJailTools) -> Result<&ToolPath, RunJailDefect> {
     }
 }
 
+/// Why the macOS jail hands a served app no listener: no Seatbelt profile is
+/// yet proven to confine a program to one inherited socket.
+const SERVED_UNPROVEN: &str =
+    "the macOS jail cannot yet confine an app to the one listener it is handed";
+
 /// Run the emitted `app` binary inside the macOS `sandbox-exec` Seatbelt jail
 /// described by `profile`, replacing the current process on success (Unix
 /// `exec`).
@@ -67,8 +73,9 @@ fn seatbelt_of(tools: &RunJailTools) -> Result<&ToolPath, RunJailDefect> {
 /// only when the profile grants the filesystem axis. Both are checked against
 /// the invoker's cargo home before the profile is lowered. Fail-closed: an
 /// absent `sandbox-exec`, a path that does not resolve or would expose the cargo
-/// home, or a failed `exec` REFUSES — the capability-bearing app is never run
-/// unconfined.
+/// home, or a failed start REFUSES — the capability-bearing app is never run
+/// unconfined. This process outlives the jail, removes `scoped_tmp` when the
+/// app ends, and then ends as the app ended ([`JailLaunch::run_to_end`]).
 ///
 /// The jail's actual deny behaviour is proven by the `macos-run-jail` CI job on a
 /// real macOS runner; this crate builds the arm and unit-tests the pure SBPL
@@ -80,22 +87,23 @@ fn seatbelt_of(tools: &RunJailTools) -> Result<&ToolPath, RunJailDefect> {
 pub fn exec_in_run_jail(
     tools: &RunJailTools,
     profile: &SandboxProfile,
-    scoped_tmp: &Path,
+    scoped_tmp: ScratchDir,
     working_tree: &Path,
     app: &Path,
     app_args: &[OsString],
 ) -> Result<std::convert::Infallible, RunJailDefect> {
+    super::served::refuse_unhandled(profile, SERVED_UNPROVEN)?;
     // `sandbox-exec` is the mandatory macOS jail primitive. Absent ⇒ refuse; the
     // capability-bearing app is never run unconfined.
     let sandbox_exec = seatbelt_of(tools)?;
 
     let mounts = JailMounts::of_invoker(
-        CanonicalPath::resolve(scoped_tmp).map_err(RunJailDefect::Path)?,
+        CanonicalPath::resolve(scoped_tmp.path()).map_err(RunJailDefect::Path)?,
         CanonicalPath::resolve(working_tree).map_err(RunJailDefect::Path)?,
         Vec::new(),
     )
     .map_err(RunJailDefect::Path)?;
-    let scoped_tmp = mounts.scoped_tmp().as_path();
+    let scratch = mounts.scoped_tmp().as_path();
 
     // Lower the SAME profile through the SAME SBPL generator the build jail uses.
     let sbpl = crate::build_jail::checked_sbpl(profile, &mounts).map_err(RunJailDefect::Path)?;
@@ -107,7 +115,7 @@ pub fn exec_in_run_jail(
     argv.push(OsString::from(sbpl));
     argv.push(app.as_os_str().to_owned());
     argv.extend(app_args.iter().cloned());
-    // The exec goes through the runtime descriptor floor: Seatbelt checks a path
+    // The start goes through the runtime descriptor floor: Seatbelt checks a path
     // when it is opened, so a descriptor this process holds would reach the app
     // past every SBPL rule; the app inherits stdio alone.
     let mut launch = JailLaunch::fd_free(&JailArgv::fd_free(argv))?;
@@ -118,9 +126,9 @@ pub fn exec_in_run_jail(
     // env at run time and what the test asserts cannot drift.
     let host_env = crate::host_env::granted;
     launch.scrub_env(&crate::build_jail::macos_scrubbed_env(
-        profile, scoped_tmp, &host_env,
+        profile, scratch, &host_env,
     ));
-    Err(launch.exec())
+    Err(launch.run_to_end(scoped_tmp))
 }
 
 /// A verified embedded app binary held in memory.
@@ -172,7 +180,8 @@ pub fn write_sealed_app_memfd(bytes: &[u8]) -> Result<SealedApp, RunJailDefect> 
 /// guarantee is delivered structurally instead: `scoped_tmp` is an
 /// exclusively-created, unpredictable, owner-only directory, and the app file is
 /// created with `O_EXCL` under a random name, so between the write and the exec
-/// there is no predictable path an attacker can pre-seed or swap.
+/// there is no predictable path an attacker can pre-seed or swap. The app file
+/// lives in `scoped_tmp`, so it is removed with it when the app ends.
 ///
 /// # Errors
 ///
@@ -180,7 +189,7 @@ pub fn write_sealed_app_memfd(bytes: &[u8]) -> Result<SealedApp, RunJailDefect> 
 pub fn exec_embedded_in_run_jail(
     tools: &RunJailTools,
     profile: &SandboxProfile,
-    scoped_tmp: &Path,
+    scoped_tmp: ScratchDir,
     working_tree: &Path,
     app: &SealedApp,
     app_args: &[OsString],
@@ -188,6 +197,7 @@ pub fn exec_embedded_in_run_jail(
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
 
+    super::served::refuse_unhandled(profile, SERVED_UNPROVEN)?;
     // Exclusive-create the app file under the exclusive scratch dir. A random
     // name plus `create_new` (O_EXCL) means a pre-seeded entry fails rather than
     // being followed.
@@ -205,7 +215,7 @@ pub fn exec_embedded_in_run_jail(
         use std::fmt::Write as _;
         let _ = write!(hex, "{b:02x}");
     }
-    let app_path = scoped_tmp.join(format!("ipe-app-{hex}"));
+    let app_path = scoped_tmp.path().join(format!("ipe-app-{hex}"));
     let mut file = match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)

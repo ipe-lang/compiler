@@ -830,13 +830,16 @@ fn a_fork_bomb_is_bounded_in_a_granted_jail() {
 }
 
 /// A tools value without bubblewrap never reaches a launch: the jail refuses
-/// before any path is resolved or any child is spawned, on any host.
+/// before any path is resolved or any child is spawned, on any host, and the
+/// run's scratch it was handed is removed with the refusal.
 #[test]
 fn jail_refuses_a_native_tools_value() {
+    let scratch = ipe_sandbox::scratch::ScratchDir::new("ipe-run-refusal").expect("scratch dir");
+    let scratch_path = scratch.path().to_path_buf();
     let refusal = ipe_sandbox::run_jail::exec_in_run_jail(
         &RunJailTools::Native,
         &SandboxProfile::maximally_isolated(),
-        Path::new("/nonexistent/scratch"),
+        scratch,
         Path::new("/nonexistent/tree"),
         Path::new("/nonexistent/app"),
         &[],
@@ -848,5 +851,10 @@ fn jail_refuses_a_native_tools_value() {
                 if missing == &vec!["bwrap", "prlimit"]
         ),
         "{refusal:?}"
+    );
+    assert!(
+        !scratch_path.exists(),
+        "a refused run left its scratch behind: {}",
+        scratch_path.display()
     );
 }

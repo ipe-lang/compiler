@@ -3873,25 +3873,29 @@ fn run_release_output(
                 &dir.join(RELEASE_PROFILE),
                 &dir.join(RELEASE_APP),
             )?;
+            let tree = working_tree()?;
             let tmp = run_sandbox::make_scoped_tmp()?;
+            hand_ending_to_jail();
             Err(run_sandbox::exec_verified_jailed(
-                &verified,
-                tmp.path(),
-                &working_tree()?,
-                app_args,
+                &verified, tmp, &tree, app_args,
             ))
         }
         ReleaseOutput::PureNative { binary, profile } => {
+            let tree = working_tree()?;
             let tmp = run_sandbox::make_scoped_tmp()?;
+            hand_ending_to_jail();
             Err(run_sandbox::exec_jailed(
-                &profile,
-                tmp.path(),
-                &working_tree()?,
-                &binary,
-                app_args,
+                &profile, tmp, &tree, &binary, app_args,
             ))
         }
     }
+}
+
+/// Hand how the CLI ends to the run jail about to start: it outlives the
+/// jailed app to remove the run's scratch, then ends as the app ended.
+fn hand_ending_to_jail() {
+    #[cfg(unix)]
+    crate::terminate::hand_ending_to_child();
 }
 
 /// The embed-mode wrapper's argv for `app_args`: every app argument sits

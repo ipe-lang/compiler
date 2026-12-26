@@ -21,7 +21,10 @@ use crate::run_jail::SandboxProfile;
 /// A host value of one of these never re-enters a jail, whatever the profile
 /// grants: on an arm that attests, the launcher's own value is the only one;
 /// on an arm that does not, the scrubbed environment never holds the name.
-pub const LAUNCHER_OWNED: [&str; 1] = [crate::scratch::JAIL_TRUSTED_ROOTS_VAR];
+pub const LAUNCHER_OWNED: [&str; 2] = [
+    crate::scratch::JAIL_TRUSTED_ROOTS_VAR,
+    ipe_runtime_rust::env_registry::listen::JAIL_NET.name(),
+];
 
 /// Whether `name` is a [`LAUNCHER_OWNED`] variable, in any letter case.
 ///
@@ -155,6 +158,20 @@ mod tests {
         assert_eq!(super::granted(owned), None);
         assert!(super::is_launcher_owned(&lower));
         assert!(!super::is_launcher_owned("PATH"));
+    }
+
+    /// The jail's network posture is the launcher's to name: a host value
+    /// never stands in for it, whatever the profile grants.
+    #[test]
+    fn the_network_posture_never_reenters_from_the_host() {
+        let owned = ipe_runtime_rust::env_registry::listen::JAIL_NET.name();
+        let lower = owned.to_ascii_lowercase();
+        let out = granted_from(&profile(&[owned, &lower, "A"]), |_| {
+            Some(OsString::from("shared"))
+        });
+        assert_eq!(order(&out), ["A"]);
+        assert_eq!(super::granted(owned), None);
+        assert!(super::is_launcher_owned(&lower));
     }
 
     #[test]

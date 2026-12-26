@@ -1327,22 +1327,30 @@ pub(crate) fn emit_runtime_log_stdout(tag: &str, msg: &str) {
 ///
 /// `0` and any value outside `1..=65535` have no representation, so the
 /// program layer can no more request an ephemeral port than an env layer can.
-#[cfg(feature = "server")]
+///
+/// Compiled in every build, with [`resolve_listen_port`], so `ipe release run`
+/// resolves the port it binds for a jailed program with this precedence
+/// rather than a copy of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SourcePort(crate::env_grammar::ListenPort);
+pub struct SourcePort(crate::env_grammar::ListenPort);
 
-#[cfg(feature = "server")]
 impl SourcePort {
     /// The program's `port`, or `None` when it is not a TCP port in `1..=65535`.
-    pub(crate) fn parse(port: i64) -> Option<Self> {
+    #[must_use]
+    pub fn parse(port: i64) -> Option<Self> {
         crate::env_grammar::ListenPort::from_program(port).map(Self)
+    }
+
+    /// The program's port, already admitted as a [`ListenPort`](crate::env_grammar::ListenPort).
+    #[must_use]
+    pub const fn from_port(port: crate::env_grammar::ListenPort) -> Self {
+        Self(port)
     }
 }
 
 /// Which layer chose a listener's port.
-#[cfg(feature = "server")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PortOrigin {
+pub enum PortOrigin {
     /// A supervisor set [`crate::LISTEN_PORT_RELOCATION_ENV`] on this process.
     Relocated,
     /// The operator set the runtime's documented port var.
@@ -1352,16 +1360,15 @@ pub(crate) enum PortOrigin {
 }
 
 /// A listener port together with the layer that chose it.
-#[cfg(feature = "server")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ResolvedPort {
+pub struct ResolvedPort {
     /// The port to bind.
-    pub(crate) port: crate::env_grammar::ListenPort,
+    pub port: crate::env_grammar::ListenPort,
     /// The layer the port came from.
-    pub(crate) origin: PortOrigin,
+    pub origin: PortOrigin,
     /// The runtime's documented operator port var (`IPE_WEB_PORT` /
     /// `IPE_SERVER_PORT`), named by the bind-failure advice.
-    pub(crate) operator_var: &'static str,
+    pub operator_var: &'static str,
 }
 
 /// An operator-fixable reason the OS refused a listener bind.
@@ -1498,9 +1505,7 @@ impl ResolvedPort {
 
 /// A parsed env port layer: `Ok(None)` when unset, the refusal when set but not
 /// a port.
-#[cfg(feature = "server")]
-pub(crate) type PortLayer =
-    Result<Option<crate::env_grammar::ListenPort>, crate::env_grammar::EnvRefusal>;
+pub type PortLayer = Result<Option<crate::env_grammar::ListenPort>, crate::env_grammar::EnvRefusal>;
 
 /// Resolve the port an HTTP listener binds, by fixed precedence: the
 /// supervisor's `relocation` layer, then the operator's layer (`operator.1`, of
@@ -1509,14 +1514,15 @@ pub(crate) type PortLayer =
 /// The first set layer wins. A set layer that is not a port refuses the listen
 /// (the relocation layer first), so a typo never falls through to another
 /// layer's port. Pure over its inputs, so the precedence is unit-testable
-/// without touching the process environment. Gated to `server`: both callers
-/// (`server::server_listen`, `web::serve_web`) are.
+/// without touching the process environment. Compiled in every build: the
+/// runtime's listeners (`server::server_listen`, `web::serve_web`) and the
+/// `ipe release run` launcher, which binds a jailed program's listener, both
+/// resolve through it.
 ///
 /// # Errors
 ///
 /// The refusal of the first set layer that is not a TCP port in `1..=65535`.
-#[cfg(feature = "server")]
-pub(crate) fn resolve_listen_port(
+pub fn resolve_listen_port(
     relocation: PortLayer,
     operator: (&'static str, PortLayer),
     source: SourcePort,

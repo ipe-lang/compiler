@@ -15,6 +15,7 @@ use super::{
     BwrapTools, JailArgv, JailLaunch, LaunchRefusal, RunJailDefect, RunJailTools, SandboxProfile,
     SealedFdNumber, SeccompFdNumber, prove, run_jail_argv, run_jail_argv_with_delivery,
 };
+use crate::scratch::ScratchDir;
 use crate::seccomp;
 use crate::{CanonicalPath, HostTool, JailMounts};
 
@@ -100,12 +101,14 @@ fn app_ro_binds(app: &CanonicalPath) -> Vec<CanonicalPath> {
 }
 
 /// Run the emitted `app` binary inside the run jail described by `profile`,
-/// replacing the current process on success (Unix `exec`).
+/// then remove `scoped_tmp` and end the current process as the app ended.
 ///
 /// This compiles the seccomp program for the profile's subprocess axis, places
-/// it on a sealed memfd, builds the `bwrap` argv naming it, and `exec`s through
-/// the runtime descriptor floor: `bwrap` inherits stdio and the sealed seccomp
-/// fd, and no other descriptor of this process.
+/// it on a sealed memfd, builds the `bwrap` argv naming it, and starts it
+/// through the runtime descriptor floor: `bwrap` inherits stdio and the sealed
+/// seccomp fd, and no other descriptor of this process. This process outlives
+/// the jail so the run's scratch is removed when it ends
+/// ([`JailLaunch::run_to_end`]).
 ///
 /// On a non-Linux target this is a compile-time refusal shape — the whole body
 /// is `cfg(target_os = "linux")`; other targets return
@@ -121,7 +124,7 @@ fn app_ro_binds(app: &CanonicalPath) -> Vec<CanonicalPath> {
 pub fn exec_in_run_jail(
     tools: &RunJailTools,
     profile: &SandboxProfile,
-    scoped_tmp: &Path,
+    scoped_tmp: ScratchDir,
     working_tree: &Path,
     app: &Path,
     app_args: &[OsString],
@@ -130,10 +133,10 @@ pub fn exec_in_run_jail(
     let scope = prove(tools)?;
     // Resolve every path once: the app the payload execs and the dirs it is
     // handed are exactly the paths the jail binds.
-    let scoped_tmp = CanonicalPath::resolve(scoped_tmp).map_err(RunJailDefect::Path)?;
+    let scratch = CanonicalPath::resolve(scoped_tmp.path()).map_err(RunJailDefect::Path)?;
     let working_tree = CanonicalPath::resolve(working_tree).map_err(RunJailDefect::Path)?;
     let app = CanonicalPath::resolve(app).map_err(RunJailDefect::Path)?;
-    let mounts = JailMounts::of_invoker(scoped_tmp, working_tree, app_ro_binds(&app))
+    let mounts = JailMounts::of_invoker(scratch, working_tree, app_ro_binds(&app))
         .map_err(RunJailDefect::Path)?;
 
     // Compile the seccomp program for this profile. `None` ⇒ this architecture
@@ -148,14 +151,35 @@ pub fn exec_in_run_jail(
     payload.extend(app_args.iter().cloned());
 
     let host_env = crate::host_env::granted;
-    let launch = write_seccomp_memfd(&program)?
+    let listener = served_listener(profile, &host_env)?;
+    let mut launch = write_seccomp_memfd(&program)?
         .launch(|seccomp_fd| {
             run_jail_argv(&scope, profile, &mounts, seccomp_fd, &host_env, &payload)
                 .map_err(RunJailDefect::Path)
         })
         .map_err(LaunchRefusal::into_defect)?;
+    if let Some(listener) = listener {
+        launch.hand_listener(listener);
+    }
 
-    Err(launch.exec())
+    Err(launch.run_to_end(scoped_tmp))
+}
+
+/// The listener a `served` profile's app is handed, bound on the host before
+/// the jail exists; `None` under every other posture.
+///
+/// # Errors
+///
+/// [`RunJailDefect::ServedListener`] when the port is unknown or malformed, or
+/// the bind is refused: the app never starts without its listener.
+fn served_listener(
+    profile: &SandboxProfile,
+    host_env: &dyn Fn(&str) -> Option<OsString>,
+) -> Result<Option<std::net::TcpListener>, RunJailDefect> {
+    super::served::served_grant(profile)
+        .map(|grant| super::served::bind_for_jail(grant, host_env))
+        .transpose()
+        .map_err(RunJailDefect::ServedListener)
 }
 
 /// Exec an embedded app held only in a sealed anonymous descriptor.
@@ -165,9 +189,9 @@ pub fn exec_in_run_jail(
 ///
 /// The wrapper writes the embedded bytes to a sealed memfd
 /// ([`write_sealed_app_memfd`]), verifies the capability floor by reading the
-/// SEALED fd, then calls this, which names a duplicate of that fd in the exec
-/// through the runtime descriptor floor. bwrap inherits it across the process
-/// replacement and materialises the app inside a jail-private tmpfs via
+/// SEALED fd, then calls this, which names a duplicate of that fd in the start
+/// through the runtime descriptor floor. bwrap inherits it and materialises
+/// the app inside a jail-private tmpfs via
 /// `--file` — so the bytes executed are provably the sealed bytes that were
 /// verified, a same-uid attacker has no host path to pre-seed or swap, and no
 /// copy of the app is left on the host.
@@ -181,16 +205,16 @@ pub fn exec_in_run_jail(
 pub fn exec_embedded_in_run_jail(
     tools: &RunJailTools,
     profile: &SandboxProfile,
-    scoped_tmp: &Path,
+    scoped_tmp: ScratchDir,
     working_tree: &Path,
     app: &SealedApp,
     app_args: &[OsString],
 ) -> Result<std::convert::Infallible, RunJailDefect> {
     let scope = prove(tools)?;
-    let scoped_tmp = CanonicalPath::resolve(scoped_tmp).map_err(RunJailDefect::Path)?;
+    let scratch = CanonicalPath::resolve(scoped_tmp.path()).map_err(RunJailDefect::Path)?;
     let working_tree = CanonicalPath::resolve(working_tree).map_err(RunJailDefect::Path)?;
-    let mounts = JailMounts::of_invoker(scoped_tmp, working_tree, Vec::new())
-        .map_err(RunJailDefect::Path)?;
+    let mounts =
+        JailMounts::of_invoker(scratch, working_tree, Vec::new()).map_err(RunJailDefect::Path)?;
 
     let Some(program) = seccomp::subprocess_deny_program(profile.subprocess) else {
         return Err(RunJailDefect::UnsupportedPlatform {
@@ -200,7 +224,8 @@ pub fn exec_embedded_in_run_jail(
     // The builder owns the in-jail destination: a jail-private tmpfs under
     // `scoped_tmp`, so no copy of the app reaches the host directory.
     let host_env = crate::host_env::granted;
-    let launch = write_seccomp_memfd(&program)?
+    let listener = served_listener(profile, &host_env)?;
+    let mut launch = write_seccomp_memfd(&program)?
         .launch_delivering(app, |seccomp_fd, app_fd| {
             run_jail_argv_with_delivery(
                 &scope, profile, &mounts, seccomp_fd, app_fd, &host_env, app_args,
@@ -208,8 +233,11 @@ pub fn exec_embedded_in_run_jail(
             .map_err(RunJailDefect::Path)
         })
         .map_err(LaunchRefusal::into_defect)?;
+    if let Some(listener) = listener {
+        launch.hand_listener(listener);
+    }
 
-    Err(launch.exec())
+    Err(launch.run_to_end(scoped_tmp))
 }
 
 /// Write all of `bytes` to `fd`, treating a zero-length write as a failure.
