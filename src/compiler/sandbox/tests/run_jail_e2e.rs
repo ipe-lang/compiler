@@ -2,14 +2,11 @@
 //! security half.
 //!
 //! These are REAL jailed runs (they spawn `bwrap`), so they are gated behind
-//! `IPE_E2E=1` and skip cleanly when the jail cannot run here — either because
-//! bubblewrap or the cap helpers are absent, or because the environment forbids
-//! establishing the jail at all (a container/CI runner where `bwrap` is present
-//! but the kernel denies the network namespace or loopback bring-up). A ONE-time
-//! canary establishment run (a trivial `/bin/true` under the most-isolated
-//! profile) decides this: if the jail cannot even boot a no-op payload, no
-//! assertion below could hold, so every test early-returns exactly as it does
-//! when the tools are missing.
+//! `IPE_E2E=1`. Past that gate the jail is required: absent bubblewrap or cap
+//! helpers, a process cap that cannot be proven, or a jail that cannot boot a
+//! no-op payload (a host whose kernel denies the network namespace or loopback
+//! bring-up) fails every test, because a suite that passes having jailed
+//! nothing proves nothing.
 //! They prove the two load-bearing properties directly at the kernel boundary,
 //! not by the app's own choice:
 //!
@@ -48,43 +45,35 @@ use ipe_sandbox::{CanonicalPath, JailMounts};
 
 mod jail_fd_floor_e2e;
 
-/// Skip unless `IPE_E2E=1`, the jail tools are present, AND a jail can actually
-/// be established in this environment.
+/// The jail tools of a host at the end-to-end tier, proven able to jail.
 ///
-/// Tool presence alone is not enough: on some CI runners and containers `bwrap`
-/// is installed but the kernel denies the namespace/loopback setup a real jail
-/// needs (`bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted`). There
-/// the tests could not pass no matter how correct the jail is, so they must skip.
-/// The [`jail_can_establish`] canary settles this once.
-fn e2e_tools() -> Option<RunJailTools> {
-    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
-        return None;
-    }
+/// Called only past a test's tier gate. Tool presence alone is not enough: on
+/// some runners `bwrap` is installed but the kernel denies the
+/// namespace/loopback setup a real jail needs (`bwrap: loopback: Failed
+/// RTM_NEWADDR: Operation not permitted`), so the [`jail_establishes`] canary
+/// settles it once.
+///
+/// # Panics
+///
+/// When `bwrap` or `prlimit` is absent, the process cap cannot be proven
+/// scoped to the jail (production refuses that host too), or the canary
+/// cannot establish the jail.
+fn jail_tools() -> RunJailTools {
     let caps = ipe_sandbox::probe();
-    let bwrap = caps.bwrap?;
-    let prlimit = caps.prlimit?;
     let tools = RunJailTools::Bwrap(BwrapTools {
-        bwrap,
-        prlimit,
+        bwrap: e2e_support::require_present("bwrap", caps.bwrap),
+        prlimit: e2e_support::require_present("prlimit", caps.prlimit),
         timeout: caps.timeout,
     });
-    let proven = prove(&tools);
-    // A host whose jail can boot but whose cap counts the whole user (or no
-    // one) is exactly the host production refuses: a real failure here.
-    assert!(
-        !matches!(proven, Err(RunJailDefect::ProcCapUnscoped { .. })),
-        "the jail's process cap is not scoped to the jail on this host: {proven:?}"
+    e2e_support::require_host(
+        "the jail's process cap must be proven scoped to the jail",
+        prove(&tools),
     );
-    if let Err(defect) = proven {
-        eprintln!(
-            "run_jail_e2e: skipping — the process-cap canary jail cannot run here: {defect:?}"
-        );
-        return None;
-    }
-    if !jail_can_establish(&tools) {
-        return None;
-    }
-    Some(tools)
+    e2e_support::require_host(
+        "the jail must establish on a host at the end-to-end tier",
+        jail_establishes(&tools),
+    );
+    tools
 }
 
 /// Whether a real jail can be *established* in this environment — a one-time,
@@ -101,32 +90,35 @@ fn e2e_tools() -> Option<RunJailTools> {
 ///   other setup denial) → `/bin/true` never runs, the exit is non-zero, and
 ///   `bwrap` names the failure on stderr → the environment cannot run the jail.
 ///
-/// Only an establishment failure gates skipping; a *successful* canary lets the
-/// real assertions run and catch a genuine jail bug. This is inert on the
-/// production path — it lives in the test harness and never touches how
-/// `ipe dev run` / `ipe release run` decide to refuse.
-fn jail_can_establish(tools: &RunJailTools) -> bool {
-    static CANARY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *CANARY.get_or_init(|| {
-        let payload = vec![OsString::from("/bin/true")];
-        let outcome = run_jailed_capturing(tools, &isolated(), &payload);
-        let established = canary_established(&outcome);
-        if !established {
-            eprintln!(
-                "run_jail_e2e: skipping — the jail cannot be established here (bwrap exited {:?}; stderr: {})",
-                outcome.code,
-                outcome.stderr.trim()
-            );
-        }
-        established
-    })
+/// An establishment failure fails the calling test, with `bwrap`'s exit and
+/// stderr; a successful canary lets the real assertions run and catch a
+/// genuine jail bug. This is inert on the production path — it lives in the
+/// test harness and never touches how `ipe dev run` / `ipe release run` decide
+/// to refuse.
+fn jail_establishes(tools: &RunJailTools) -> Result<(), String> {
+    static CANARY: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    CANARY
+        .get_or_init(|| {
+            let payload = vec![OsString::from("/bin/true")];
+            let outcome = run_jailed_capturing(tools, &isolated(), &payload);
+            if canary_established(&outcome) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "bwrap exited {:?}; stderr: {}",
+                    outcome.code,
+                    outcome.stderr.trim()
+                ))
+            }
+        })
+        .clone()
 }
 
-/// The canary's establish-vs-skip decision, factored out so it is unit-testable
-/// without a broken environment: a no-op `/bin/true` payload proves the jail
-/// established if and only if it exits 0. Every other outcome (a signalled
-/// payload, or a non-zero `bwrap` setup exit) is an establishment failure this
-/// environment cannot run.
+/// The canary's established-or-not decision, factored out so it is
+/// unit-testable without a broken environment: a no-op `/bin/true` payload
+/// proves the jail established if and only if it exits 0. Every other outcome
+/// (a signalled payload, or a non-zero `bwrap` setup exit) is an establishment
+/// failure.
 fn canary_established(outcome: &Outcome) -> bool {
     outcome.code == Some(0)
 }
@@ -251,7 +243,10 @@ fn tree_granted() -> SandboxProfile {
 
 #[test]
 fn a_jailed_write_to_git_hooks_is_refused() {
-    let Some(tools) = e2e_tools() else { return };
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        return;
+    }
+    let tools = jail_tools();
     let tree = git_tree("vcs-hooks");
     let hook = tree.join(".git").join("hooks").join("pre-commit");
     let source = tree.join("main.rs");
@@ -284,7 +279,10 @@ fn a_jailed_write_to_git_hooks_is_refused() {
 
 #[test]
 fn a_jailed_git_status_still_reads_the_repo() {
-    let Some(tools) = e2e_tools() else { return };
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        return;
+    }
+    let tools = jail_tools();
     let tree = git_tree("vcs-read");
     let payload = vec![
         OsString::from("/bin/cat"),
@@ -301,7 +299,10 @@ fn a_jailed_git_status_still_reads_the_repo() {
 
 #[test]
 fn nested_carve_ancestor_rename_refused() {
-    let Some(tools) = e2e_tools() else { return };
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        return;
+    }
+    let tools = jail_tools();
     let tree = std::fs::canonicalize(git_tree("vcs-pins")).expect("tree resolves");
     let store = tree.join("store");
     let repo = store.join("repo");
@@ -349,7 +350,10 @@ fn nested_carve_ancestor_rename_refused() {
 
 #[test]
 fn an_in_scratch_write_succeeds_under_the_run_jail() {
-    let Some(tools) = e2e_tools() else { return };
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        return;
+    }
+    let tools = jail_tools();
     // A builtin `printf` with a redirect into the jail's `TMPDIR` (the scoped
     // scratch): the shell writes without forking, so the isolated profile's
     // subprocess denial is not in play.
@@ -396,7 +400,10 @@ fn subprocess_granted() -> SandboxProfile {
 
 #[test]
 fn undeclared_network_is_denied_at_the_os_boundary() {
-    let Some(tools) = e2e_tools() else { return };
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        return;
+    }
+    let tools = jail_tools();
     // A bash /dev/tcp connect to a public resolver. In an isolated jail the
     // fresh empty net namespace has no route → the connect fails (non-zero).
     let payload: Vec<OsString> = ["/bin/bash", "-c", "exec 3<>/dev/tcp/1.1.1.1/53"]
@@ -413,18 +420,23 @@ fn undeclared_network_is_denied_at_the_os_boundary() {
 
 #[test]
 fn declared_network_reaches_the_network() {
-    let Some(tools) = e2e_tools() else { return };
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        return;
+    }
+    let tools = jail_tools();
     // The SAME connect, in a network-GRANTED jail, is not blocked by the
-    // namespace. (If the host itself has no outbound route this is skipped by
-    // checking the unjailed baseline first.)
+    // namespace. The unjailed control comes first: a host with no outbound
+    // route cannot tell a false-deny from no network, so it fails the test.
     let baseline = Command::new("/bin/bash")
         .args(["-c", "exec 3<>/dev/tcp/1.1.1.1/53"])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !baseline {
-        return; // no outbound route on this host — nothing to prove.
-    }
+        .status();
+    e2e_support::require_host(
+        "the unjailed control connect must reach the network",
+        match baseline {
+            Ok(status) if status.success() => Ok(()),
+            other => Err(other),
+        },
+    );
     let payload: Vec<OsString> = ["/bin/bash", "-c", "exec 3<>/dev/tcp/1.1.1.1/53"]
         .iter()
         .map(OsString::from)
@@ -439,7 +451,10 @@ fn declared_network_reaches_the_network() {
 
 #[test]
 fn undeclared_subprocess_fork_is_denied() {
-    let Some(tools) = e2e_tools() else { return };
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        return;
+    }
+    let tools = jail_tools();
     // `/bin/true` via a fork+exec shell: bash forks a child to exec it. In a
     // subprocess-absent jail the fork/vfork is EPERM'd → the spawn fails.
     // Force a real fork: two commands so bash cannot exec-optimize into the
@@ -459,7 +474,10 @@ fn undeclared_subprocess_fork_is_denied() {
 
 #[test]
 fn granted_subprocess_can_fork() {
-    let Some(tools) = e2e_tools() else { return };
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        return;
+    }
+    let tools = jail_tools();
     // Same forced-fork shape as the negative test, but subprocess granted → the
     // fork/exec succeeds.
     let payload: Vec<OsString> = ["/bin/bash", "-c", "echo $(/bin/true); /bin/true"]
@@ -476,15 +494,15 @@ fn granted_subprocess_can_fork() {
 
 #[test]
 fn a_thread_spawning_program_boots_under_the_isolated_jail() {
-    let Some(tools) = e2e_tools() else { return };
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        return;
+    }
+    let tools = jail_tools();
     // Prove the seccomp filter's clone-thread allowance does not false-deny a
     // threaded program. A python one-liner spawns a thread: CPython's
     // pthread_create tries clone3 on glibc>=2.34, gets ENOSYS from the filter,
     // and falls back to a thread clone, which the filter allows.
-    let py = "/usr/bin/python3";
-    if !Path::new(py).exists() {
-        return;
-    }
+    let py = python3();
     let payload: Vec<OsString> = [
         py,
         "-c",
@@ -501,10 +519,14 @@ fn a_thread_spawning_program_boots_under_the_isolated_jail() {
     );
 }
 
-/// The python interpreter the syscall probes run under; `None` skips them.
-fn python3() -> Option<&'static str> {
+/// The python interpreter the syscall probes run under.
+///
+/// # Panics
+///
+/// When it is absent: the probes are part of the end-to-end tier's claim.
+fn python3() -> &'static str {
     let py = "/usr/bin/python3";
-    Path::new(py).exists().then_some(py)
+    e2e_support::require_present(py, Path::new(py).exists().then_some(py))
 }
 
 /// A python probe that exits 0 only when a raw `syscall(nr, args...)` fails
@@ -534,8 +556,11 @@ const ENOSYS: u32 = 38;
 
 #[test]
 fn a_jailed_user_namespace_clone_is_refused() {
-    let Some(tools) = e2e_tools() else { return };
-    let Some(py) = python3() else { return };
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        return;
+    }
+    let tools = jail_tools();
+    let py = python3();
     let payload = errno_probe(
         py,
         NR_CLONE,
@@ -555,8 +580,11 @@ fn a_jailed_user_namespace_clone_is_refused() {
 
 #[test]
 fn a_jailed_clone3_is_not_implemented() {
-    let Some(tools) = e2e_tools() else { return };
-    let Some(py) = python3() else { return };
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        return;
+    }
+    let tools = jail_tools();
+    let py = python3();
     // Unfiltered, a zero-size `clone_args` is `EINVAL`; the filter answers first.
     let payload = errno_probe(py, NR_CLONE3, "0,0", ENOSYS);
     for profile in [isolated(), subprocess_granted()] {
@@ -572,8 +600,11 @@ fn a_jailed_clone3_is_not_implemented() {
 
 #[test]
 fn a_subprocess_granted_jail_still_spawns() {
-    let Some(tools) = e2e_tools() else { return };
-    let Some(py) = python3() else { return };
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        return;
+    }
+    let tools = jail_tools();
+    let py = python3();
     // glibc `posix_spawn` tries clone3, gets ENOSYS, and falls back to a
     // process clone, which a granted jail allows; `subprocess.run` forks.
     let script = "import os,subprocess,sys\n\
@@ -596,17 +627,14 @@ fn a_subprocess_granted_jail_still_spawns() {
 
 #[test]
 fn the_inspection_jail_refuses_unshare() {
-    if e2e_tools().is_none() {
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
         return;
     }
+    jail_tools();
     let caps = ipe_sandbox::probe();
-    if caps.timeout.is_none() {
-        return;
-    }
+    e2e_support::require_present("timeout", caps.timeout.as_ref());
     let unshare = "/usr/bin/unshare";
-    if !Path::new(unshare).exists() {
-        return;
-    }
+    e2e_support::require_present(unshare, Path::new(unshare).exists().then_some(()));
     let scoped = ipe_test_temp::temp_root().join(format!("ipe-e2e-inspect-{}", std::process::id()));
     std::fs::create_dir_all(&scoped).expect("scoped tmp");
     let spec = ipe_sandbox::JailSpec {
@@ -623,14 +651,14 @@ fn the_inspection_jail_refuses_unshare() {
     // `clone3` answers `EINVAL` unfiltered (a zero-size `clone_args`) whatever
     // the host's user-namespace policy, so this probe goes red without the
     // filter even where the host itself already refuses a nested namespace.
-    let clone3 = python3().map(|py| errno_probe(py, NR_CLONE3, "0,0", ENOSYS));
+    let clone3 = errno_probe(python3(), NR_CLONE3, "0,0", ENOSYS);
     let control = ipe_sandbox::run_in_bwrap_jail(&caps, &spec, &[OsString::from("/bin/true")]);
     let refused = ipe_sandbox::run_in_bwrap_jail(
         &caps,
         &spec,
         &[unshare, "-U", "/bin/true"].map(OsString::from),
     );
-    let clone3 = clone3.map(|probe| ipe_sandbox::run_in_bwrap_jail(&caps, &spec, &probe));
+    let clone3 = ipe_sandbox::run_in_bwrap_jail(&caps, &spec, &clone3);
     let _ = std::fs::remove_dir_all(&scoped);
     // Control: the inspection jail runs a payload, so the refusal below is the
     // filter's, not a jail that never started.
@@ -647,20 +675,18 @@ fn the_inspection_jail_refuses_unshare() {
          (status {:?}): {stderr}",
         refused.status
     );
-    if let Some(clone3) = clone3 {
-        assert_eq!(
-            clone3.as_ref().map(|out| out.status),
-            Ok(Some(0)),
-            "clone3 must fail ENOSYS inside the inspection jail: {clone3:?}"
-        );
-    }
+    assert_eq!(
+        clone3.as_ref().map(|out| out.status),
+        Ok(Some(0)),
+        "clone3 must fail ENOSYS inside the inspection jail: {clone3:?}"
+    );
 }
 
-/// The skip gate itself, tested without needing a broken environment: only a
-/// clean `/bin/true` exit (code 0) counts as an established jail; every
-/// establishment-failure shape must gate a skip.
+/// The canary itself, tested without needing a broken environment: only a
+/// clean `/bin/true` exit (code 0) counts as an established jail; every other
+/// shape is an establishment failure, which fails the suite.
 #[test]
-fn canary_gates_skip_on_any_establishment_failure() {
+fn the_canary_counts_only_a_clean_exit_as_established() {
     let established = |code| {
         canary_established(&Outcome {
             code,
@@ -672,19 +698,22 @@ fn canary_gates_skip_on_any_establishment_failure() {
         established(Some(0)),
         "a clean /bin/true exit means established"
     );
-    // Establishment-failure shapes → skip. A non-zero bwrap setup exit
+    // Establishment-failure shapes. A non-zero bwrap setup exit
     // (`RTM_NEWADDR`/`unshare` denials surface here) and a signalled process both
     // mean the jail never ran the payload to completion.
     assert!(
         !established(Some(1)),
-        "a non-zero bwrap setup exit is a skip"
+        "a non-zero bwrap setup exit is not established"
     );
-    assert!(!established(None), "a signalled process is a skip");
+    assert!(!established(None), "a signalled process is not established");
 }
 
 #[test]
 fn nproc_scope_is_proven_on_this_host() {
-    let Some(tools) = e2e_tools() else { return };
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        return;
+    }
+    let tools = jail_tools();
     let proven = prove(&tools);
     assert!(
         proven.as_ref().is_ok_and(|scope| tools
@@ -735,7 +764,10 @@ fn user_wide_canary(tools: &RunJailTools, cap: ProcCap, script: &str) -> CanaryE
 
 #[test]
 fn a_canary_with_prlimit_outside_the_namespace_is_refused() {
-    let Some(tools) = e2e_tools() else { return };
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        return;
+    }
+    let tools = jail_tools();
     // The discriminator must tell the two scopes apart on a real kernel: the
     // same scripts under a user-wide count classify as a refusal.
     let teeth_control = user_wide_canary(&tools, ProcCap::MAX, TEETH_SCRIPT);
@@ -763,7 +795,10 @@ impl Drop for HostSleepers {
 
 #[test]
 fn a_busy_user_does_not_starve_a_granted_jail() {
-    let Some(tools) = e2e_tools() else { return };
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        return;
+    }
+    let tools = jail_tools();
     // The invoker already owns more tasks than the jail's cap; a cap counting
     // only the jail still admits the jail's own fork.
     let sleepers = HostSleepers(
@@ -793,7 +828,10 @@ fn a_busy_user_does_not_starve_a_granted_jail() {
 
 #[test]
 fn a_fork_bomb_is_bounded_in_a_granted_jail() {
-    let Some(tools) = e2e_tools() else { return };
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        return;
+    }
+    let tools = jail_tools();
     let payload: Vec<OsString> = [
         "/bin/sh",
         "-c",

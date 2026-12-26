@@ -94,6 +94,23 @@ fn run_control(command: &str) -> Option<i32> {
         .code()
 }
 
+/// Fail the calling test unless the unjailed control run exited 0, removing
+/// `scratch` first: a host where the control cannot run cannot tell a jail
+/// denial from a missing tool or route, and a test that passes there proves
+/// nothing.
+fn require_control(control: Option<i32>, scratch: &std::path::Path) {
+    if control != Some(0) {
+        let _ = std::fs::remove_dir_all(scratch);
+    }
+    e2e_support::require_host(
+        "the unjailed control run must succeed on a host at the end-to-end tier",
+        match control {
+            Some(0) => Ok(()),
+            other => Err(other),
+        },
+    );
+}
+
 fn isolated() -> SandboxProfile {
     SandboxProfile::maximally_isolated()
 }
@@ -143,10 +160,7 @@ fn a_child_spawn_is_denied_under_a_subprocess_withholding_job_but_succeeds_under
                        -PassThru -Wait -ErrorAction Stop; exit 0 } catch { exit 12 }";
     // Control: spawning a child succeeds outside the job.
     let control = run_control(spawn_child);
-    if control != Some(0) {
-        let _ = std::fs::remove_dir_all(&scratch);
-        return; // the probe itself cannot spawn on this runner — inconclusive.
-    }
+    require_control(control, &scratch);
     // Subprocess granted: the same spawn is allowed under the jail (no false-deny).
     let granted = run_jailed(&subprocess_granted(), &scratch, spawn_child);
     // Subprocess withheld: the job's active-process cap denies the child, so the
@@ -330,10 +344,7 @@ fn an_out_of_scratch_write_is_denied_under_the_appcontainer_but_succeeds_under_c
     // Control: the write outside succeeds under the launcher token.
     let control = run_control(&write);
     let _ = std::fs::remove_file(&outside);
-    if control != Some(0) {
-        let _ = std::fs::remove_dir_all(&scratch);
-        return; // cannot even write it unjailed — inconclusive.
-    }
+    require_control(control, &scratch);
     // Enforce: under the AppContainer token (filesystem-isolated, only the scratch
     // ACLed), the out-of-scratch write is denied.
     let jailed = run_jailed(&isolated(), &scratch, &write);
@@ -376,13 +387,9 @@ fn an_outbound_connect_is_denied_under_a_network_withholding_appcontainer() {
     let scratch = scratch_dir("net");
     // A TCP connect probe. Exit 0 on connect, non-zero on failure/denial.
     let connect = "try { $c = New-Object System.Net.Sockets.TcpClient; $c.Connect('1.1.1.1', 53); $c.Close(); exit 0 } catch { exit 7 }";
-    // Control needs real egress; if it cannot connect unjailed, the positive
-    // control is invalid and this axis needs a self-hosted runner (design §5.2) —
-    // skip rather than assert on a dead control.
-    if run_control(connect) != Some(0) {
-        let _ = std::fs::remove_dir_all(&scratch);
-        return;
-    }
+    // Control needs real egress: a host that cannot connect unjailed cannot
+    // run this axis, and fails it rather than passing it unproven.
+    require_control(run_control(connect), &scratch);
     // Enforce: subprocess granted (so PowerShell can run its work), network
     // withheld → no internetClient capability SID → the connect is denied by the
     // AppContainer network isolation.

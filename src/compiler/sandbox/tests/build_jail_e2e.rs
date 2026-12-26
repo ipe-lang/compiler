@@ -4,13 +4,10 @@
 //!
 //! These are REAL jailed runs (they spawn `bwrap`) of the admission probe
 //! fixture (`tests/fixtures/admission/untrusted-build.sh`, `PROBE_MODE=tier2`),
-//! so they are gated behind `IPE_E2E=1` and skip cleanly when the jail cannot be
-//! established here — either because bubblewrap / the cap helpers are absent, or
-//! because the environment forbids establishing the jail (a locked-down runner
-//! where `bwrap` is present but the kernel denies the namespace setup). A
-//! one-time canary (`/bin/true` under the most-isolated profile) settles this;
-//! the tests early-return exactly as they do when the tools are missing, never a
-//! false pass.
+//! so they are gated behind `IPE_E2E=1`. Past that gate the jail is required:
+//! absent bubblewrap or cap helpers, or a jail a one-time canary (`/bin/true`
+//! under the most-isolated profile) cannot establish, fails every test rather
+//! than passing it unrun.
 //!
 //! What they prove directly at the OS boundary, not by the payload's own choice:
 //!
@@ -48,47 +45,53 @@ fn fixture_path() -> PathBuf {
     e2e_support::manifest_dir!().join("../../../tests/fixtures/admission/untrusted-build.sh")
 }
 
-/// Skip unless `IPE_E2E=1`, the jail tools are present, AND a jail can actually
-/// be established here. Mirrors the sibling `run_jail_e2e` gate: tool presence
-/// alone is insufficient (a runner may have `bwrap` but deny the namespace
-/// setup), so a `/bin/true` canary under the isolated profile decides once.
-fn e2e_tools() -> Option<RunJailTools> {
-    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
-        return None;
-    }
+/// The jail tools of a host at the end-to-end tier, proven able to jail.
+///
+/// Called only past a test's tier gate. Mirrors the sibling `run_jail_e2e`:
+/// tool presence alone is insufficient (a runner may have `bwrap` but deny the
+/// namespace setup), so a `/bin/true` canary under the isolated profile
+/// decides once.
+///
+/// # Panics
+///
+/// When `bwrap` or `prlimit` is absent or the canary cannot establish the
+/// jail.
+fn jail_tools() -> RunJailTools {
     let caps = ipe_sandbox::probe();
     let tools = RunJailTools::Bwrap(BwrapTools {
-        bwrap: caps.bwrap?,
-        prlimit: caps.prlimit?,
+        bwrap: e2e_support::require_present("bwrap", caps.bwrap),
+        prlimit: e2e_support::require_present("prlimit", caps.prlimit),
         timeout: caps.timeout,
     });
-    if !jail_can_establish(&tools) {
-        return None;
-    }
-    Some(tools)
+    e2e_support::require_host(
+        "the jail must establish on a host at the end-to-end tier",
+        jail_establishes(&tools),
+    );
+    tools
 }
 
 /// One-time canary: `/bin/true` under the most-isolated profile must exit
-/// `Clean`. Any other outcome means the jail could not be established here → the
-/// tests skip rather than fail on a broken environment.
-fn jail_can_establish(tools: &RunJailTools) -> bool {
-    static CANARY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *CANARY.get_or_init(|| {
-        let scoped = fresh_scratch("canary");
-        let bound = canonical(&scoped);
-        let outcome = build_in_jail(
-            tools,
-            &SandboxProfile::maximally_isolated(),
-            &mounts(&bound),
-            &[OsString::from("/bin/true")],
-        );
-        let _ = std::fs::remove_dir_all(&scoped);
-        let established = outcome.is_clean();
-        if !established {
-            eprintln!("build_jail_e2e: skipping — jail cannot be established here ({outcome:?})");
-        }
-        established
-    })
+/// `Clean`; `Err` names any other outcome.
+fn jail_establishes(tools: &RunJailTools) -> Result<(), String> {
+    static CANARY: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    CANARY
+        .get_or_init(|| {
+            let scoped = fresh_scratch("canary");
+            let bound = canonical(&scoped);
+            let outcome = build_in_jail(
+                tools,
+                &SandboxProfile::maximally_isolated(),
+                &mounts(&bound),
+                &[OsString::from("/bin/true")],
+            );
+            let _ = std::fs::remove_dir_all(&scoped);
+            if outcome.is_clean() {
+                Ok(())
+            } else {
+                Err(format!("{outcome:?}"))
+            }
+        })
+        .clone()
 }
 
 /// A fresh per-test scratch dir under the system temp root (the one writable
@@ -195,7 +198,10 @@ fn probe_profile(network: bool, filesystem: FilesystemScope) -> SandboxProfile {
 
 #[test]
 fn a_socket_under_a_network_withholding_jail_is_denied_naming_network() {
-    let Some(tools) = e2e_tools() else { return };
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        return;
+    }
+    let tools = jail_tools();
     // Declared set grants `subprocess` (the probe forks python3 to open a socket)
     // but WITHHOLDS `network` → the socket is denied by the empty net namespace →
     // Denied { network }.
@@ -219,7 +225,10 @@ fn a_socket_under_a_network_withholding_jail_is_denied_naming_network() {
 
 #[test]
 fn an_out_of_scratch_write_under_a_filesystem_withholding_jail_is_denied_naming_filesystem() {
-    let Some(tools) = e2e_tools() else { return };
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        return;
+    }
+    let tools = jail_tools();
     // Declared set grants nothing but the scratch mount (isolated filesystem) →
     // an out-of-scratch write (to a read-only host path) is denied → Denied
     // { filesystem }. `/usr/...` is read-only under `--ro-bind / /`.
@@ -243,7 +252,10 @@ fn an_out_of_scratch_write_under_a_filesystem_withholding_jail_is_denied_naming_
 
 #[test]
 fn a_benign_in_scratch_write_is_clean() {
-    let Some(tools) = e2e_tools() else { return };
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        return;
+    }
+    let tools = jail_tools();
     // The fs-escape target is INSIDE the scratch (the one writable mount), so the
     // write succeeds and no axis is demanded-but-withheld → Clean. This is the
     // only admit-eligible outcome and requires the probe's positive clean exit.
@@ -267,7 +279,10 @@ fn a_benign_in_scratch_write_is_clean() {
 
 #[test]
 fn a_missing_fixture_is_a_non_clean_outcome_fail_closed() {
-    let Some(tools) = e2e_tools() else { return };
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        return;
+    }
+    let tools = jail_tools();
     // Running a payload that cannot exec (a path that does not exist) must never
     // be Clean — the jail establishes but the payload fails, so the outcome is a
     // non-clean BuildFailed (or the spawn refuses). Fail-closed either way.

@@ -153,17 +153,25 @@ fn ls_payload() -> [OsString; 3] {
     [LS, "-l", "/proc/self/fd"].map(OsString::from)
 }
 
-/// The bubblewrap capabilities, when the jail runs here and has its wall clock.
-fn bwrap_caps() -> Option<ipe_sandbox::Capabilities> {
-    super::e2e_tools()?;
+/// The bubblewrap capabilities of a host proven able to jail, wall clock
+/// included.
+///
+/// # Panics
+///
+/// When the jail cannot run here or `timeout` is absent.
+fn bwrap_caps() -> ipe_sandbox::Capabilities {
+    super::jail_tools();
     let caps = ipe_sandbox::probe();
-    caps.timeout.as_ref()?;
-    Some(caps)
+    e2e_support::require_present("timeout", caps.timeout.as_ref());
+    caps
 }
 
 #[test]
 fn the_inspection_jail_payload_inherits_only_stdio() {
-    let Some(caps) = bwrap_caps() else { return };
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        return;
+    }
+    let caps = bwrap_caps();
     let planted = Planted::new("ffi");
     assert_control_sees(&planted);
     let scoped = scratch("ffi-tmp");
@@ -180,7 +188,10 @@ fn the_inspection_jail_payload_inherits_only_stdio() {
 
 #[test]
 fn the_subprocess_denying_jail_payload_inherits_only_stdio() {
-    let Some(caps) = bwrap_caps() else { return };
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        return;
+    }
+    let caps = bwrap_caps();
     let planted = Planted::new("fork");
     assert_control_sees(&planted);
     let scoped = scratch("fork-tmp");
@@ -201,9 +212,10 @@ fn the_subprocess_denying_jail_payload_inherits_only_stdio() {
 
 #[test]
 fn the_build_jail_payload_inherits_only_stdio() {
-    let Some(tools) = super::e2e_tools() else {
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
         return;
-    };
+    }
+    let tools = super::jail_tools();
     let planted = Planted::new("build");
     assert_control_sees(&planted);
     let scoped = scratch("build-tmp");
@@ -239,9 +251,10 @@ fn the_build_jail_payload_inherits_only_stdio() {
 
 #[test]
 fn the_exec_run_jail_payload_inherits_only_stdio() {
-    let Some(_tools) = super::e2e_tools() else {
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
         return;
-    };
+    }
+    super::jail_tools();
     let planted = Planted::new("exec");
     assert_control_sees(&planted);
     let exe = std::env::current_exe().expect("this test binary");
@@ -277,7 +290,7 @@ fn exec_jail_child() {
     if ipe_env::var_os(EXEC_CHILD).is_none() {
         return;
     }
-    let tools = super::e2e_tools().expect("the parent proved the jail runs here");
+    let tools = super::jail_tools();
     let planted = Planted::new("exec-child");
     let scoped = ipe_sandbox::scratch::ScratchDir::new("ipe-fd-floor-exec").expect("scratch dir");
     let tree = scratch("exec-child-tree");
@@ -296,7 +309,10 @@ fn exec_jail_child() {
 
 #[test]
 fn a_sibling_child_never_inherits_a_jail_seccomp_descriptor() {
-    let Some(caps) = bwrap_caps() else { return };
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        return;
+    }
+    let caps = bwrap_caps();
     // The control descriptor: inheritable here, so every sibling listing that
     // names it proves the sibling sees what a raw spawn hands on.
     let control = rustix::fs::memfd_create(c"ipe-sibling-control", rustix::fs::MemfdFlags::empty())
