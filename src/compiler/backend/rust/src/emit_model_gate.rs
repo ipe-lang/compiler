@@ -164,6 +164,24 @@ pub fn check_admissible_model(ctx: &EmitCtx, model_ty: &IrType, app: AppShape) -
     })
 }
 
+/// Gate a decoding form handler's argument type `form_ty`.
+///
+/// The runtime form entries decode the submitted form into it, so they bound it
+/// by `DeserializeOwned`; a value with no serde encoding (a `Secret`) is refused
+/// here with `IPE-L0167` instead of failing the emitted crate's build.
+pub fn check_decodable_form(ctx: &EmitCtx, form_ty: &IrType) -> DResult<()> {
+    if admissible(ctx, form_ty, AppShape::Web) {
+        return Ok(());
+    }
+    let (field, _) = blame(ctx, form_ty, AppShape::Web);
+    Err(Diagnostic::Lower {
+        span: Span::DUMMY,
+        msg: LowerError::FormTypeNotDecodable {
+            field: field.into_boxed_str(),
+        },
+    })
+}
+
 /// Return whether `ty` satisfies the admissibility predicate for `app`.
 fn admissible(ctx: &EmitCtx, ty: &IrType, app: AppShape) -> bool {
     match app {

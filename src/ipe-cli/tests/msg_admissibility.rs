@@ -7,6 +7,11 @@
 //! fail on the missing trait bound. The gate converts that into a fail-closed
 //! `IPE-L0125` diagnostic.
 //!
+//! No web entry bounds Msg by serde, so a `Secret`-carrying Msg is accepted.
+//! The one serde boundary a Msg value can cross is a form's submit handler,
+//! whose argument the runtime decodes: a `Secret` there is refused with
+//! `IPE-L0167`.
+//!
 //! KEY ASYMMETRY: `Html`-carrying Msg MUST be ACCEPTED. The predicate is
 //! `ir_type_is_derivable` (NOT serde) — `Html` derives Clone+Debug+PartialEq
 //! and is therefore admissible in a Msg, unlike in a `Ipe.Web` Model (where
@@ -58,6 +63,170 @@ fn assert_accepted(test_name: &str, source: &str) -> Result<(), BoxError> {
         Err(e) => Err(format!("{test_name}: expected ipec success, got {e:?}").into()),
     }
 }
+
+// ── `Secret` fixtures ─────────────────────────────────────────────────────────
+
+const LIVE_SECRET_MSG: &str = r#"module Main exposing (main)
+
+import Ipe.Tea.Web as Web
+import Ipe.Ui as Ui
+import Ipe.Tea.Web.Cmd
+import Ipe.Tea.Web.Sub
+import Ipe.Dict as Dict exposing (Dict)
+import Ipe.Maybe as Maybe
+import Ipe.Secret as Secret
+
+type alias Login = { email : String, password : Secret }
+
+type Msg
+    = Submitted (Result String Login)
+    | Typed Secret
+    | Idle
+
+type alias Model = { attempts : Int }
+
+init : WebReq -> ( Model, Cmd Msg )
+init _req =
+    ( { attempts = 0 }, Cmd.none )
+
+update : Msg -> Model -> ( Model, Cmd Msg )
+update msg model =
+    case msg of
+        Submitted _ ->
+            ( { model | attempts = model.attempts + 1 }, Cmd.none )
+        Typed _ ->
+            ( model, Cmd.none )
+        Idle ->
+            ( model, Cmd.none )
+
+submitted : Dict String String -> Msg
+submitted fields =
+    Submitted
+        (Ok
+            { email = Maybe.withDefault "" (Dict.get "email" fields)
+            , password = Secret.fromString (Maybe.withDefault "" (Dict.get "password" fields))
+            }
+        )
+
+typed : String -> Msg
+typed value =
+    Typed (Secret.fromString value)
+
+view : Model -> Element Msg
+view _model =
+    Ui.form
+        [ Ui.onSubmit submitted ]
+        [ Ui.input [ Ui.name "email" ]
+        , Ui.input [ Ui.name "password", Ui.onInput typed ]
+        ]
+
+subscriptions : Model -> Sub Msg
+subscriptions _model =
+    Sub.none
+
+main =
+    Web.tea
+        { init = init, update = update, view = view, subscriptions = subscriptions
+        , routes = [], notFound = Idle
+        }
+"#;
+
+const LIVE_UI_FORM_SECRET: &str = r#"module Main exposing (main)
+
+import Ipe.Tea.Web as Web
+import Ipe.Ui as Ui
+import Ipe.Tea.Web.Cmd
+import Ipe.Tea.Web.Sub
+import Ipe.Secret
+
+type alias Login = { email : String, password : Secret }
+
+type Msg
+    = SignIn Login
+    | Idle
+
+type alias Model = { attempts : Int }
+
+init : WebReq -> ( Model, Cmd Msg )
+init _req =
+    ( { attempts = 0 }, Cmd.none )
+
+update : Msg -> Model -> ( Model, Cmd Msg )
+update msg model =
+    case msg of
+        SignIn _ ->
+            ( { model | attempts = model.attempts + 1 }, Cmd.none )
+        Idle ->
+            ( model, Cmd.none )
+
+view : Model -> Element Msg
+view _model =
+    Ui.form
+        [ Ui.onSubmit SignIn ]
+        [ Ui.input [ Ui.name "email" ], Ui.input [ Ui.name "password" ] ]
+
+subscriptions : Model -> Sub Msg
+subscriptions _model =
+    Sub.none
+
+main =
+    Web.tea
+        { init = init, update = update, view = view, subscriptions = subscriptions
+        , routes = [], notFound = Idle
+        }
+"#;
+
+const LIVE_HTML_FORM_SECRET: &str = r#"module Main exposing (main)
+
+import Ipe.Tea.Web as Web
+import Ipe.Ui as Ui
+import Ipe.Html exposing (..)
+import Ipe.Html.Attributes exposing (..)
+import Ipe.Html.Events exposing (onSubmit)
+import Ipe.Tea.Web.Cmd
+import Ipe.Tea.Web.Sub
+import Ipe.Secret
+
+type alias Login = { password : Secret }
+
+type Msg
+    = SignIn Login
+    | Idle
+
+type alias Model = { attempts : Int }
+
+init : WebReq -> ( Model, Cmd Msg )
+init _req =
+    ( { attempts = 0 }, Cmd.none )
+
+update : Msg -> Model -> ( Model, Cmd Msg )
+update msg model =
+    case msg of
+        SignIn _ ->
+            ( { model | attempts = model.attempts + 1 }, Cmd.none )
+        Idle ->
+            ( model, Cmd.none )
+
+htmlView : Model -> Html Msg
+htmlView _model =
+    form
+        [ onSubmit SignIn ]
+        [ input [ type_ "password", name "password" ] ]
+
+view : Model -> Element Msg
+view model =
+    Ui.html (htmlView model)
+
+subscriptions : Model -> Sub Msg
+subscriptions _model =
+    Sub.none
+
+main =
+    Web.tea
+        { init = init, update = update, view = view, subscriptions = subscriptions
+        , routes = [], notFound = Idle
+        }
+"#;
 
 // ── Rejection fixtures ────────────────────────────────────────────────────────
 
@@ -408,6 +577,26 @@ fn live_lambda_update_with_cmd_msg_is_rejected() -> Result<(), BoxError> {
         LIVE_LAMBDA_UPDATE_CMD_MSG,
         "IPE-L0125",
     )
+}
+
+/// A `Msg` carrying a `Secret`, built from a `Dict String String` submit
+/// handler and an `onInput` handler, is accepted.
+#[test]
+fn live_secret_msg_is_accepted() -> Result<(), BoxError> {
+    assert_accepted("live_secret_msg", LIVE_SECRET_MSG)
+}
+
+/// `Ui.onSubmit` decoding into a record that holds a `Secret` is refused.
+#[test]
+fn live_ui_form_secret_record_is_rejected() -> Result<(), BoxError> {
+    assert_rejected_with("live_ui_form_secret", LIVE_UI_FORM_SECRET, "IPE-L0167")
+}
+
+/// `Ipe.Html.Events.onSubmit` decoding into a record that holds a `Secret` is
+/// refused by the same gate.
+#[test]
+fn live_html_form_secret_record_is_rejected() -> Result<(), BoxError> {
+    assert_rejected_with("live_html_form_secret", LIVE_HTML_FORM_SECRET, "IPE-L0167")
 }
 
 #[test]

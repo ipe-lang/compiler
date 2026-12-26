@@ -729,6 +729,9 @@ code! {
     /// a `Web.pageLink` table is not the one table of the program: the routed
     /// app's `routes` binding, or the table every other page link names.
     IPE_L0166 = "IPE-L0166", "a `Web.pageLink` table is not the routed app's `routes` binding", "IPE-L0166";
+    // Backend-raised when a decoding form handler's argument has no serde
+    // encoding (a `Secret`): the runtime's form decoder cannot build it.
+    IPE_L0167 = "IPE-L0167", "a form handler's argument is not plain data", "IPE-L0167";
     /// expression nests too deeply for the backend
     IPE_L0200 = "IPE-L0200", "expression nests too deeply for the backend", "IPE-L0200";
     /// a type nests too deeply for the backend

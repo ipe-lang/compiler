@@ -1183,6 +1183,9 @@ fn lower_prose(msg: &LowerError) -> String {
         LowerError::InadmissibleAppModel { .. } | LowerError::InadmissibleAppMsg { .. } => {
             "This app's Model or message type uses something I can't compile yet.".to_string()
         }
+        LowerError::FormTypeNotDecodable { .. } => {
+            "This form decodes into a value a form can't hold.".to_string()
+        }
         LowerError::BackendNestingTooDeep { .. } => {
             "This expression nests deeper than I can compile.".to_string()
         }
@@ -2706,6 +2709,7 @@ fn lower_label(msg: &LowerError) -> String {
         LowerError::InadmissibleAppMsg { app, field, leaf } => {
             crate::diagnostic::inadmissible_msg_message(*app, field, *leaf)
         }
+        LowerError::FormTypeNotDecodable { field } => crate::diagnostic::form_type_message(field),
         LowerError::BackendNestingTooDeep { limit, func } => func.as_ref().map_or_else(
             || format!("nested past the backend limit of {limit}"),
             |site| {
