@@ -913,13 +913,22 @@ fn set_format(slot: &mut Option<OutputFormat>, requested: OutputFormat) -> Resul
 /// The build emits exactly the source set assembled from `snapshot`, the set
 /// every later check judges; no package file is read again.
 ///
+/// A library (a manifest that builds no program, [`captured_programs`]) has no
+/// program to emit, so it is not built: capability inference still lowers and
+/// type-checks every one of its modules, and with no emitted Cargo project the
+/// supply-chain check vets the locked Ipê dependencies alone. A native-bearing
+/// library is refused, because the Tier-2 probe judges an emitted program and a
+/// library has none to probe.
+///
 /// The regeneration set is `package.ipe`'s parsed `rustDependencies` alone: an
 /// `ipe.toml` beside it that carries a `rust` table, or does not parse, is
 /// refused before any other step.
 ///
 /// # Errors
 /// [`CliError::PackageAudit`] with [`Check::NativeBindingRegen`] when the
-/// manifest declares a `wrapper` field or a sibling `ipe.toml` is refused; the build errors
+/// manifest declares a `wrapper` field or a sibling `ipe.toml` is refused;
+/// [`CliError::PackageAudit`] with [`Check::NativeTier2`] for a native-bearing
+/// library; the build errors
 /// ([`CliError::Pipeline`] / [`CliError::Io`] / [`CliError::StaticRefusal`])
 /// otherwise.
 fn prepare(snapshot: PackageSnapshot) -> Result<Prepared, CliError> {
@@ -943,6 +952,26 @@ fn prepare(snapshot: PackageSnapshot) -> Result<Prepared, CliError> {
              regenerate wrapper bindings from, so it cannot vouch for them. \
              A wrapper-bearing package cannot be certified until the gate gains a \
              regenerable, pinned wrapper source."
+                .to_owned(),
+        ));
+    }
+
+    // A library builds no program. Refused before any foreign code runs when it
+    // is native-bearing: the Tier-2 probe needs an emitted program to judge.
+    let library = captured_programs(manifest, snapshot.sources())?.is_none();
+    if library
+        && crate::audit_native::is_native_bearing(
+            &manifest.capabilities,
+            !manifest.rust_ffi.dependencies.is_empty(),
+        )
+    {
+        return Err(reject(
+            Check::NativeTier2,
+            "this library declares native code (`rustDependencies`, `NativeFfi` or \
+             `FfiRaw`) but builds no program. The native audit runs an emitted \
+             program in a jail to judge what its native code does, and a library \
+             has no program to run, so the gate cannot vouch for it. Publish it as \
+             a pure Ipê library, or as a package with a program."
                 .to_owned(),
         ));
     }
@@ -971,12 +1000,14 @@ fn prepare(snapshot: PackageSnapshot) -> Result<Prepared, CliError> {
     // an `IPE_RUNTIME_DIR` override, an `IPE_RUNTIME_VENDORED` tree, or a runtime
     // crate found above the working directory — the judged package could ship
     // that one.
-    crate::driver::build_from_sources(
-        manifest,
-        &manifest_path,
-        sources.clone(),
-        crate::driver::OutTarget::Path(&emitted_dir),
-    )?;
+    if !library {
+        crate::driver::build_from_sources(
+            manifest,
+            &manifest_path,
+            sources.clone(),
+            crate::driver::OutTarget::Path(&emitted_dir),
+        )?;
+    }
 
     Ok(Prepared {
         snapshot,
@@ -1729,11 +1760,10 @@ fn enforced_semver(
     let index_root =
         index_root.map_or_else(crate::resolve::index_root, |root| Ok(root.to_path_buf()))?;
     // Absent ⇒ a first submission; no predecessor to enforce.
-    // Unreadable ⇒ fail closed: a corrupt predecessor must not silently pass
-    // as "first version" — propagate the error so the gate refuses.
-    let Some(entry) =
-        crate::index::read_entry_lookup(&index_root, manifest.name.as_str()).absent_or_err()?
-    else {
+    // Unreadable or unanswered ⇒ fail closed: a corrupt or unreachable
+    // predecessor must not silently pass as "first version" — propagate the
+    // error so the gate refuses.
+    let Some(entry) = crate::registry::published_entry(&manifest.name, &index_root)? else {
         crate::screen::Screen::new(crate::screen::Stream::Stdout)
             .line(
                 crate::screen::Tone::Text,
@@ -2861,6 +2891,107 @@ mod tests {
         assert!(
             !survived,
             "a committed FFI cache must be removed before the build: {:?}",
+            result.as_ref().err()
+        );
+    }
+
+    /// A library package directory: `package.ipe` exposing `Lib`, with
+    /// `src/Lib.ipe` holding `lib_source` and `extra` appended to the record.
+    fn library_dir(tag: &str, lib_source: &str, extra: &str) -> PathBuf {
+        let dir = make_test_dir(tag);
+        let src = dir.join("src");
+        std::fs::create_dir(&src).expect("create src/");
+        std::fs::write(src.join("Lib.ipe"), lib_source).expect("write Lib.ipe");
+        std::fs::write(
+            dir.join("package.ipe"),
+            format!(
+                "module Package exposing (package)\n\n\npackage =\n\
+                 \x20   {{ name = \"lib-pkg\"\n\
+                 \x20   , version = \"0.1.0\"\n\
+                 \x20   , exposedModules = [ \"Lib\" ]\n{extra}\
+                 \x20   }}\n"
+            ),
+        )
+        .expect("write package.ipe");
+        dir
+    }
+
+    /// A pure library builds no program, so `prepare` emits nothing and the
+    /// later checks judge its modules through capability inference.
+    #[test]
+    fn prepare_audits_a_pure_library_without_building_a_program() {
+        let dir = library_dir(
+            "pure-library",
+            "module Lib exposing (double)\n\n\ndouble : Int -> Int\ndouble n =\n    n + n\n",
+            "",
+        );
+        let result = capture_package(&dir).and_then(prepare);
+        let emitted = result
+            .as_ref()
+            .map(|prepared| prepared.emitted_dir.join("Cargo.toml").exists());
+        let verdict = result
+            .as_ref()
+            .map(|prepared| capability_verdict(prepared.manifest(), &prepared.sources).is_ok());
+        if let Ok(prepared) = &result {
+            let _ = std::fs::remove_dir_all(&prepared.emitted_dir);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(emitted, Ok(false)),
+            "a library must be prepared without emitting a program: {:?}",
+            result.as_ref().err()
+        );
+        assert!(
+            matches!(verdict, Ok(true)),
+            "a well-typed library passes capability inference"
+        );
+    }
+
+    /// Skipping the program build never skips type-checking: an ill-typed
+    /// library module is refused by capability inference.
+    #[test]
+    fn an_ill_typed_library_is_refused_by_capability_inference() {
+        let dir = library_dir(
+            "ill-typed-library",
+            "module Lib exposing (broken)\n\n\nbroken : Int -> Int\nbroken n =\n    \"not an int\"\n",
+            "",
+        );
+        let result = capture_package(&dir).and_then(prepare);
+        let verdict = result
+            .as_ref()
+            .map(|prepared| capability_verdict(prepared.manifest(), &prepared.sources));
+        if let Ok(prepared) = &result {
+            let _ = std::fs::remove_dir_all(&prepared.emitted_dir);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(verdict, Ok(Err(CliError::Pipeline { .. }))),
+            "an ill-typed library module must be a pipeline refusal: {:?}",
+            result.as_ref().err()
+        );
+    }
+
+    /// A native-bearing library has no program for the Tier-2 probe to run, so
+    /// it is a typed refusal, never a certified library.
+    #[test]
+    fn prepare_refuses_a_native_bearing_library() {
+        let dir = library_dir(
+            "native-library",
+            "module Lib exposing (double)\n\n\ndouble : Int -> Int\ndouble n =\n    n + n\n",
+            "    , capabilities = { declares = [ NativeFfi ] }\n",
+        );
+        let result = capture_package(&dir).and_then(prepare);
+        if let Ok(prepared) = &result {
+            let _ = std::fs::remove_dir_all(&prepared.emitted_dir);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(
+                &result,
+                Err(CliError::PackageAudit(r))
+                    if r.check == Check::NativeTier2 && r.message.contains("builds no program")
+            ),
+            "a native-bearing library must be a NativeTier2 reject: {:?}",
             result.as_ref().err()
         );
     }

@@ -277,3 +277,70 @@ fn project_with_failing_tests_fails_the_test_stage() -> TestResult {
     );
     Ok(())
 }
+
+/// Lay out the library project `dir`: a `package.ipe` exposing `Lib` and a
+/// `src/Lib.ipe` holding `lib_source`, with no program and no tests.
+fn write_library(dir: &Path, lib_source: &str) -> Result<(), Box<dyn Error>> {
+    std::fs::create_dir_all(dir.join("src"))?;
+    std::fs::write(
+        dir.join("package.ipe"),
+        "module Package exposing (package)\n\nimport Ipe.Package exposing (..)\n\n\n\
+         package : Package\npackage =\n    { name = \"verifylib\"\n    , exposedModules = [ \"Lib\" ]\n    }\n",
+    )?;
+    std::fs::write(dir.join("src").join("Lib.ipe"), lib_source)?;
+    Ok(())
+}
+
+/// A library clears `verify`: the build stage is skipped with its reason and
+/// every other stage runs. With no tests it needs no toolchain, so this runs in
+/// the default tier.
+#[test]
+fn library_passes_with_the_build_stage_skipped() -> TestResult {
+    let dir =
+        crate::support::scratch_root().join(format!("ipe_verify_library_{}", std::process::id()));
+    e2e_support::scratch::fresh(&dir);
+    write_library(
+        &dir,
+        "module Lib exposing (double)\n\n\ndouble : Int -> Int\ndouble n =\n    n + n\n",
+    )?;
+
+    let (ok, stdout, stderr) = run_ipe(&["verify", &dir.to_string_lossy()])?;
+    let (json_ok, json_out, json_err) = run_ipe(&["verify", "--json", &dir.to_string_lossy()])?;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(ok, "a clean library must verify, got stderr:\n{stderr}");
+    assert!(
+        stdout.contains("type-check passed")
+            && stdout.contains("build skipped (a library builds no program)")
+            && stdout.contains("test passed")
+            && stdout.contains("3 of 4 stages passed, build skipped"),
+        "the skipped stage and its reason must be reported, got stdout:\n{stdout}"
+    );
+    assert!(json_ok, "got stderr:\n{json_err}");
+    assert_eq!(
+        json_out.trim(),
+        r#"{"result":"passed","stages":3,"skipped":[{"stage":"build","reason":"a library builds no program"}]}"#
+    );
+    Ok(())
+}
+
+/// Skipping the build never skips type-checking: an ill-typed library module
+/// fails `verify` at its type-check stage.
+#[test]
+fn ill_typed_library_stops_at_the_type_check_stage() -> TestResult {
+    let dir = crate::support::scratch_root()
+        .join(format!("ipe_verify_library_error_{}", std::process::id()));
+    e2e_support::scratch::fresh(&dir);
+    write_library(
+        &dir,
+        "module Lib exposing (broken)\n\n\nbroken : Int -> Int\nbroken n =\n    \"not an int\"\n",
+    )?;
+
+    let (ok, stdout, stderr) = run_ipe(&["verify", &dir.to_string_lossy()])?;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!ok, "an ill-typed library must exit non-zero");
+    assert!(
+        stdout.contains("type-check failed") && stderr.contains("IPE-T0001"),
+        "got stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    Ok(())
+}

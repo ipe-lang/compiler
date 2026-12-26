@@ -122,12 +122,15 @@ package =
   package.
 
 Write your code under `src/`, keep each public module in `exposedModules`, and
-verify it builds and its tests pass before you publish:
+verify it before you publish:
 
 ```sh
-ipe dev build
-ipe test
+ipe verify
 ```
+
+It checks formatting, type-checks your modules and runs `tests/Main.ipe` when you
+have one. It reports the build stage as skipped: a library builds no program, so
+`ipe dev build` refuses it.
 
 ## Declare what your package can do
 
@@ -227,15 +230,13 @@ ipe add mypackage@^0.1
 pinned revision, **verifies the content hash** before trusting a byte of it, and
 records the dependency in **both** `package.ipe` (the `dependencies` block, so a
 fresh clone re-resolves it) and `ipe.lock` (the exact resolved revision, for a
-reproducible build). Then import an exposed module and build as usual:
+reproducible build).
 
-```ipe ipe:skip illustrative; Mypackage is an external package, not present in this project's src/, so it cannot resolve standalone
-import Mypackage
-```
-
-```sh
-ipe dev build
-```
+No dependency is compiled yet: once `package.ipe` declares one, `ipe
+type-check`, `ipe dev build`, `ipe test` and `ipe lint` refuse the project with
+an error that names the dependency. To use a published library today, copy its
+modules into your project's `src/` and remove its line from `dependencies` (see
+[The package manifest](package.md)).
 
 ## Troubleshooting
 
