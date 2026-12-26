@@ -82,10 +82,13 @@ fn emission_preserves_the_load_bearing_shapes() {
         src.contains("let RecXY { x: _, y, .. } = __u_arg_2;"),
         "record param → complete field set (x wildcarded, y bound):\n{src}"
     );
-    // The tail-recursive tuple destructure re-runs INSIDE the loop, and the
-    // synthetic binder is reassigned each iteration.
+    // The tail-recursive tuple destructure re-runs INSIDE the loop: the
+    // synthetic binder is rebound from the loop variable each iteration.
     assert!(
-        src.contains("let mut __u_arg_4 = __u_arg_4;") && src.contains("let (n, acc) = __u_arg_4;"),
+        src.contains("let mut __tco_0 = __u_arg_4;")
+            && src.contains("let mut __u_arg_4 = __tco_0;")
+            && src.contains("let (n, acc) = __u_arg_4;")
+            && src.contains("__tco_0 = ("),
         "tail-recursive tuple destructure must re-run per iteration:\n{src}"
     );
     // Globally-unique binders: the lambda inside the body uses a DISTINCT name

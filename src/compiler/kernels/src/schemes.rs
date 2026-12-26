@@ -511,6 +511,9 @@ pub const RANDOM_SEEDED_FLOAT: TyShape = TyShape::Fun(&INT, &TUPLE_FLOAT_INT);
 pub const TUPLE_MAYBE_A_INT: TyShape = TyShape::Tuple(&[MAYBE_A, INT]);
 pub const LIST_A_TO_TUPLE_MAYBE_A_INT: TyShape = TyShape::Fun(&LIST_A, &TUPLE_MAYBE_A_INT);
 pub const RANDOM_SEEDED_CHOICE: TyShape = TyShape::Fun(&INT, &LIST_A_TO_TUPLE_MAYBE_A_INT);
+// Test.catchTrip : (() -> a) -> Result Error a
+pub const UNIT_TO_A: TyShape = TyShape::Fun(&UNIT, &A);
+pub const TEST_CATCH_TRIP: TyShape = TyShape::Fun(&UNIT_TO_A, &RESULT_ERR_A);
 // Random.choice : List a -> Task Error (Maybe a)
 pub const TASK_MAYBE_A: TyShape = TyShape::Con(BuiltinTag::Task, &[MAYBE_A]);
 pub const RANDOM_CHOICE_MAYBE: TyShape = TyShape::Fun(&LIST_A, &TASK_MAYBE_A);

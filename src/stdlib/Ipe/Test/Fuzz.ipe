@@ -1,0 +1,744 @@
+-- | Ipe.Test.Fuzz — fuzzers for property tests.
+--
+-- A `Fuzzer a` draws a value of type `a` from a sequence of recorded choices.
+-- `Test.fuzz` runs a property over many drawn values; when one fails, the
+-- runner shrinks it by editing the recorded choices and drawing again, so the
+-- counterexample it prints is always a value the fuzzer itself can produce.
+--
+-- Every draw is a pure function of the test name (or the seed `fuzzWith`
+-- names), so the same test prints the same output on every run.
+--
+-- Ceilings, each enforced whatever the fuzzer does:
+--
+-- * 8192 choices per example and 256 nested `andThen` levels: past either,
+--   the example is discarded;
+-- * 64 elements per `list`;
+-- * 10 discards per requested run: past that the test fails;
+-- * 2000 property evaluations while shrinking: past that the smallest
+--   counterexample found so far is reported, and the report says so.
+module Ipe.Test.Fuzz exposing
+    ( Fuzzer, Source, Draw
+    , int, intRange, float, bool
+    , list, maybe, pair, oneOf, constant
+    , map, map2, andThen, filter
+    , runProperty
+    )
+
+
+import Ipe.Error as Error exposing (Error)
+import Ipe.Ffi.Kernel as Kernel
+import Ipe.List as List
+import Ipe.Maybe exposing (Maybe(..))
+import Ipe.String as String
+
+
+-- ─── Kernels ─────────────────────────────────────────────────────────────────
+seededIntRaw : Int -> Int -> Int -> ( Int, Int )
+seededIntRaw = Kernel.kernel "Random_seededIntRaw"
+
+
+nameSeed : String -> Int
+nameSeed = Kernel.kernel "Test_nameSeed"
+
+
+catchTrip : (() -> a) -> Result Error a
+catchTrip = Kernel.kernel "Test_catchTrip"
+
+
+-- ─── Ceilings ────────────────────────────────────────────────────────────────
+choiceBudget : Int
+choiceBudget =
+    8192
+
+
+nestingCeiling : Int
+nestingCeiling =
+    256
+
+
+listCeiling : Int
+listCeiling =
+    64
+
+
+discardsPerRun : Int
+discardsPerRun =
+    10
+
+
+runsCeiling : Int
+runsCeiling =
+    10000
+
+
+shrinkCeiling : Int
+shrinkCeiling =
+    2000
+
+
+minInt : Int
+minInt =
+    -9223372036854775808
+
+
+maxInt : Int
+maxInt =
+    9223372036854775807
+
+
+-- ─── Types ───────────────────────────────────────────────────────────────────
+type Mode
+    = Generate Int
+    | Replay (List Int)
+
+
+-- | Where a fuzzer reads its choices from. Opaque: a fuzzer is built from the
+-- functions below, never by reading a `Source` directly.
+type Source
+    = Source Mode (List Int) Int Int
+
+
+-- | The outcome of one draw. Opaque, like `Source`.
+type Draw a
+    = Drawn a Source
+    | Discard
+
+
+-- | A recipe for drawing values of type `a`. Build one from the fuzzers and
+-- combinators below and hand it to `Test.fuzz`.
+type alias Fuzzer a =
+    Source -> Draw a
+
+
+-- ─── Choices ─────────────────────────────────────────────────────────────────
+-- One choice in `0..=hi`: the next replayed choice clamped into range (`0` past
+-- the replayed prefix), else a seeded draw. Past the choice budget the example
+-- is discarded. The choice actually used is recorded.
+choose : Int -> Fuzzer Int
+choose hi =
+    \source ->
+        case source of
+            Source mode recorded used depth ->
+                if used >= choiceBudget then
+                    Discard
+
+                else
+                    case mode of
+                        Generate seed ->
+                            case seededIntRaw seed 0 hi of
+                                ( c, next ) ->
+                                    Drawn c (Source (Generate next) (c :: recorded) (used + 1) depth)
+
+                        Replay prefix ->
+                            case prefix of
+                                c :: rest ->
+                                    let
+                                        kept =
+                                            clamp 0 hi c
+                                    in
+                                    Drawn kept (Source (Replay rest) (kept :: recorded) (used + 1) depth)
+
+                                [] ->
+                                    Drawn 0 (Source (Replay []) (0 :: recorded) (used + 1) depth)
+
+
+-- ─── Fuzzers ─────────────────────────────────────────────────────────────────
+
+-- | `intRange lo hi` — an `Int` in `lo..=hi`, shrinking toward the value
+-- nearest zero. A range with `hi < lo` holds no value, so every example it
+-- draws is discarded and the test fails with too many discarded examples.
+--
+--     import Ipe.Test as Test
+--
+--     Test.fuzz (Fuzz.intRange 1 6) "a die roll is positive" (\n -> Test.isTrue (n > 0))
+intRange : Int -> Int -> Fuzzer Int
+intRange lo hi =
+    if hi < lo then
+        \_ -> Discard
+
+    else if lo >= 0 then
+        map (\c -> lo + c) (choose (hi - lo))
+
+    else if hi < 0 then
+        map (\c -> hi - c) (choose (hi - lo))
+
+    else
+        andThen
+            (\negative ->
+                if negative == 1 then
+                    map (\c -> (-1) - c) (choose ((-1) - lo))
+
+                else
+                    choose hi
+            )
+            (choose 1)
+
+
+-- | `int` — any `Int`: mostly small magnitudes, sometimes the full 64-bit
+-- range. Shrinks toward `0`.
+int : Fuzzer Int
+int =
+    andThen
+        (\size ->
+            if size == 0 then
+                intRange (-100) 100
+
+            else if size == 1 then
+                intRange (-1000000) 1000000
+
+            else
+                intRange minInt maxInt
+        )
+        (choose 2)
+
+
+-- | `float` — a finite `Float` in `-1000000.0` to `1000001.0`, on a grid of
+-- 2^-20. Shrinks toward `0.0`.
+float : Fuzzer Float
+float =
+    map2 (\whole part -> toFloat whole + toFloat part / 1048576.0) (intRange (-1000000) 1000000) (choose 1048575)
+
+
+-- | `bool` — `True` or `False`. Shrinks toward `False`.
+bool : Fuzzer Bool
+bool =
+    map (\c -> c == 1) (choose 1)
+
+
+-- | `constant value` — always `value`, drawing no choices.
+constant : a -> Fuzzer a
+constant value =
+    \source -> Drawn value source
+
+
+-- | `list fuzzer` — a list of up to 64 elements drawn from `fuzzer`. Shrinks
+-- toward shorter lists of smaller elements, and toward `[]`.
+list : Fuzzer a -> Fuzzer (List a)
+list elem =
+    \source -> listHelp elem source 0 []
+
+
+listHelp : Fuzzer a -> Source -> Int -> List a -> Draw (List a)
+listHelp elem source count acc =
+    if count >= listCeiling then
+        Drawn (List.reverse acc) source
+
+    else
+        case choose 7 source of
+            Drawn more next ->
+                if more == 0 then
+                    Drawn (List.reverse acc) next
+
+                else
+                    case elem next of
+                        Drawn a after ->
+                            listHelp elem after (count + 1) (a :: acc)
+
+                        Discard ->
+                            Discard
+
+            Discard ->
+                Discard
+
+
+-- | `maybe fuzzer` — `Nothing` or `Just` a value from `fuzzer`. Shrinks toward
+-- `Nothing`.
+maybe : Fuzzer a -> Fuzzer (Maybe a)
+maybe fuzzer =
+    \source ->
+        case choose 3 source of
+            Drawn c next ->
+                if c == 0 then
+                    Drawn Nothing next
+
+                else
+                    case fuzzer next of
+                        Drawn a after ->
+                            Drawn (Just a) after
+
+                        Discard ->
+                            Discard
+
+            Discard ->
+                Discard
+
+
+-- | `pair first second` — a tuple of one value from each fuzzer.
+pair : Fuzzer a -> Fuzzer b -> Fuzzer ( a, b )
+pair first second =
+    map2 (\a b -> ( a, b )) first second
+
+
+-- | `oneOf fuzzers` — a value from one of `fuzzers`, shrinking toward the
+-- first. An empty list holds no fuzzer, so every example it draws is
+-- discarded and the test fails with too many discarded examples.
+oneOf : List (Fuzzer a) -> Fuzzer a
+oneOf fuzzers =
+    \source -> oneOfFrom fuzzers source
+
+
+oneOfFrom : List (Fuzzer a) -> Source -> Draw a
+oneOfFrom fuzzers source =
+    case fuzzers of
+        [] ->
+            Discard
+
+        _ :: rest ->
+            case choose (List.length rest) source of
+                Drawn index next ->
+                    pickAt index fuzzers next
+
+                Discard ->
+                    Discard
+
+
+pickAt : Int -> List (Fuzzer a) -> Source -> Draw a
+pickAt index fuzzers source =
+    case fuzzers of
+        [] ->
+            Discard
+
+        first :: rest ->
+            if index <= 0 then
+                first source
+
+            else
+                pickAt (index - 1) rest source
+
+
+-- ─── Combinators ─────────────────────────────────────────────────────────────
+
+-- | `map f fuzzer` — draw from `fuzzer` and transform the value.
+map : (a -> b) -> Fuzzer a -> Fuzzer b
+map f fuzzer =
+    \source ->
+        case fuzzer source of
+            Drawn a next ->
+                Drawn (f a) next
+
+            Discard ->
+                Discard
+
+
+-- | `map2 f first second` — draw from both fuzzers in turn and combine the
+-- values.
+map2 : (a -> b -> c) -> Fuzzer a -> Fuzzer b -> Fuzzer c
+map2 f first second =
+    \source ->
+        case first source of
+            Drawn a next ->
+                case second next of
+                    Drawn b after ->
+                        Drawn (f a b) after
+
+                    Discard ->
+                        Discard
+
+            Discard ->
+                Discard
+
+
+-- | `andThen f fuzzer` — draw a value, then use it to choose the fuzzer to
+-- draw from next. Nesting deeper than 256 levels discards the example.
+andThen : (a -> Fuzzer b) -> Fuzzer a -> Fuzzer b
+andThen f fuzzer =
+    \source ->
+        case fuzzer source of
+            Drawn a next ->
+                nestInto (f a) next
+
+            Discard ->
+                Discard
+
+
+nestInto : Fuzzer b -> Source -> Draw b
+nestInto inner source =
+    case source of
+        Source mode recorded used depth ->
+            if depth >= nestingCeiling then
+                Discard
+
+            else
+                case inner (Source mode recorded used (depth + 1)) of
+                    Drawn b after ->
+                        Drawn b (atDepth depth after)
+
+                    Discard ->
+                        Discard
+
+
+atDepth : Int -> Source -> Source
+atDepth depth source =
+    case source of
+        Source mode recorded used _ ->
+            Source mode recorded used depth
+
+
+-- | `filter keep fuzzer` — only the values `keep` accepts; any other draw is
+-- discarded. Shrinking keeps the filter: a shrunk counterexample is always
+-- one `keep` accepts.
+filter : (a -> Bool) -> Fuzzer a -> Fuzzer a
+filter keep fuzzer =
+    \source ->
+        case fuzzer source of
+            Drawn a next ->
+                if keep a then
+                    Drawn a next
+
+                else
+                    Discard
+
+            Discard ->
+                Discard
+
+
+-- ─── Examples ────────────────────────────────────────────────────────────────
+-- A drawn value and the choices it was drawn from, `Nothing` for a discarded
+-- draw, or the error of a runtime failure inside the fuzzer.
+drawFrom : Fuzzer a -> Source -> Result Error (Maybe ( a, List Int ))
+drawFrom fuzzer source =
+    catchTrip (\_ -> settle (fuzzer source))
+
+
+settle : Draw a -> Maybe ( a, List Int )
+settle draw =
+    case draw of
+        Drawn a source ->
+            case source of
+                Source _ recorded _ _ ->
+                    Just ( a, List.reverse recorded )
+
+        Discard ->
+            Nothing
+
+
+generating : Int -> Source
+generating seed =
+    Source (Generate seed) [] 0 0
+
+
+replaying : List Int -> Source
+replaying choices =
+    Source (Replay choices) [] 0 0
+
+
+-- The property's failure reason for `value`; a runtime failure inside the
+-- property is a failure too.
+verdict : (a -> Maybe String) -> a -> Maybe String
+verdict property value =
+    case catchTrip (\_ -> property value) of
+        Ok outcome ->
+            outcome
+
+        Err e ->
+            Just ("the property raised a runtime error: " ++ Error.toString e)
+
+
+-- ─── Runner ──────────────────────────────────────────────────────────────────
+
+-- | The runner behind `Test.fuzz` and `Test.fuzzWith`; call those instead.
+--
+-- `runProperty runs seed name show fuzzer property` checks `property`
+-- (`Nothing` when it holds, `Just reason` when it fails) on `runs` drawn
+-- values and returns `Nothing` when every one holds, else the lines of the
+-- failure report, with the counterexample rendered by `show`. The first run
+-- draws from `seed`, or from a hash of `name` when `seed` is `Nothing`.
+runProperty : Int -> Maybe Int -> String -> (a -> String) -> Fuzzer a -> (a -> Maybe String) -> Maybe (List String)
+runProperty runs seed name show fuzzer property =
+    if runs < 1 || runs > runsCeiling then
+        Just [ "runs must be between 1 and " ++ String.fromInt runsCeiling ++ ", got " ++ String.fromInt runs ]
+
+    else
+        case seed of
+            Just first ->
+                runLoop runs show fuzzer property first 1 0
+
+            Nothing ->
+                runLoop runs show fuzzer property (nameSeed name) 1 0
+
+
+-- The seed of the run after the one drawn from `seed`. It hashes the seed's
+-- decimal text, so a run's choices are never the previous run's shifted by
+-- one, and it is never negative, so it prints as a pasteable literal.
+nextSeed : Int -> Int
+nextSeed seed =
+    nameSeed (String.fromInt seed)
+
+
+runLoop : Int -> (a -> String) -> Fuzzer a -> (a -> Maybe String) -> Int -> Int -> Int -> Maybe (List String)
+runLoop runs show fuzzer property seed n discards =
+    if n > runs then
+        Nothing
+
+    else if discards >= runs * discardsPerRun then
+        Just
+            [ "too many discarded examples: "
+                ++ String.fromInt discards
+                ++ " discarded after "
+                ++ String.fromInt (n - 1)
+                ++ " of "
+                ++ String.fromInt runs
+                ++ " runs"
+            ]
+
+    else
+        case drawFrom fuzzer (generating seed) of
+            Err e ->
+                Just
+                    [ seedLine seed n runs
+                    , "the fuzzer raised a runtime error: " ++ Error.toString e
+                    ]
+
+            Ok Nothing ->
+                runLoop runs show fuzzer property (nextSeed seed) n (discards + 1)
+
+            Ok (Just ( value, choices )) ->
+                case verdict property value of
+                    Nothing ->
+                        runLoop runs show fuzzer property (nextSeed seed) (n + 1) discards
+
+                    Just reason ->
+                        Just (report show seed n runs (shrinkLoop fuzzer property (Delete 8 0) False 0 0 value choices reason))
+
+
+-- ─── Shrinking ───────────────────────────────────────────────────────────────
+-- One shrink pass and its position: delete a block, zero a block (each of
+-- 8/4/2/1 choices, from a start index), or binary-search one choice toward 0
+-- (the index and the smallest value not yet ruled out).
+type Pass
+    = Delete Int Int
+    | Zero Int Int
+    | Search Int Int
+
+
+-- The smallest failing example found: its value, choices and reason, the
+-- accepted shrink steps, and whether the evaluation ceiling stopped it.
+type Shrunk a
+    = Shrunk a (List Int) String Int Bool
+
+
+-- Replays `candidate` and returns the failing example it draws when that
+-- example's choices are shortlex-smaller than `best` and the property still
+-- fails on it.
+attempt : Fuzzer a -> (a -> Maybe String) -> List Int -> List Int -> Maybe ( a, List Int, String )
+attempt fuzzer property best candidate =
+    case drawFrom fuzzer (replaying candidate) of
+        Ok (Just ( value, recorded )) ->
+            if shortlexLess recorded best then
+                case verdict property value of
+                    Just reason ->
+                        Just ( value, recorded, reason )
+
+                    Nothing ->
+                        Nothing
+
+            else
+                Nothing
+
+        Ok Nothing ->
+            Nothing
+
+        Err _ ->
+            Nothing
+
+
+shrinkLoop : Fuzzer a -> (a -> Maybe String) -> Pass -> Bool -> Int -> Int -> a -> List Int -> String -> Shrunk a
+shrinkLoop fuzzer property pass progressed steps evaluations value choices reason =
+    if evaluations >= shrinkCeiling then
+        Shrunk value choices reason steps True
+
+    else
+        case pass of
+            Delete size start ->
+                if start + size > List.length choices then
+                    shrinkLoop fuzzer property (nextBlockPass True size) progressed steps evaluations value choices reason
+
+                else
+                    case attempt fuzzer property choices (List.take start choices ++ List.drop (start + size) choices) of
+                        Just ( v, c, r ) ->
+                            shrinkLoop fuzzer property pass True (steps + 1) (evaluations + 1) v c r
+
+                        Nothing ->
+                            shrinkLoop fuzzer property (Delete size (start + 1)) progressed steps (evaluations + 1) value choices reason
+
+            Zero size start ->
+                case zeroableFrom size start (List.drop start choices) of
+                    Nothing ->
+                        shrinkLoop fuzzer property (nextBlockPass False size) progressed steps evaluations value choices reason
+
+                    Just at ->
+                        case attempt fuzzer property choices (List.take at choices ++ List.repeat size 0 ++ List.drop (at + size) choices) of
+                            Just ( v, c, r ) ->
+                                shrinkLoop fuzzer property (Zero size at) True (steps + 1) (evaluations + 1) v c r
+
+                            Nothing ->
+                                shrinkLoop fuzzer property (Zero size (at + 1)) progressed steps (evaluations + 1) value choices reason
+
+            Search index lo ->
+                case searchableFrom index lo (List.drop index choices) of
+                    Nothing ->
+                        if progressed then
+                            shrinkLoop fuzzer property (Delete 8 0) False steps evaluations value choices reason
+
+                        else
+                            Shrunk value choices reason steps False
+
+                    Just ( at, from, hi ) ->
+                        let
+                            mid =
+                                from + (hi - from) // 2
+                        in
+                        case attempt fuzzer property choices (List.take at choices ++ (mid :: List.drop (at + 1) choices)) of
+                            Just ( v, c, r ) ->
+                                shrinkLoop fuzzer property (Search at from) True (steps + 1) (evaluations + 1) v c r
+
+                            Nothing ->
+                                shrinkLoop fuzzer property (Search at (mid + 1)) progressed steps (evaluations + 1) value choices reason
+
+
+-- The first block start at or after `start` whose `size` choices are not all
+-- zero, given the choices from `start` on; `Nothing` when no full block is
+-- left. One walk, so skipping zeroed blocks costs no evaluation and no rescan.
+zeroableFrom : Int -> Int -> List Int -> Maybe Int
+zeroableFrom size start rest =
+    let
+        block =
+            List.take size rest
+    in
+    if List.length block < size then
+        Nothing
+
+    else if List.all (\c -> c == 0) block then
+        case rest of
+            [] ->
+                Nothing
+
+            _ :: tail ->
+                zeroableFrom size (start + 1) tail
+
+    else
+        Just start
+
+
+-- The next choice the binary search still narrows, given the choices from
+-- `index` on and the smallest value not yet ruled out at `index`: its index,
+-- that smallest value, and the choice itself. A choice already at its smallest
+-- is passed over in the same walk.
+searchableFrom : Int -> Int -> List Int -> Maybe ( Int, Int, Int )
+searchableFrom index lo rest =
+    case rest of
+        [] ->
+            Nothing
+
+        hi :: tail ->
+            if lo >= hi then
+                searchableFrom (index + 1) 0 tail
+
+            else
+                Just ( index, lo, hi )
+
+
+-- The pass after a block pass of `size` reaches the end of the choices: the
+-- next smaller block, then from deleting to zeroing, then to searching.
+nextBlockPass : Bool -> Int -> Pass
+nextBlockPass deleting size =
+    if size > 1 then
+        if deleting then
+            Delete (size // 2) 0
+
+        else
+            Zero (size // 2) 0
+
+    else if deleting then
+        Zero 8 0
+
+    else
+        Search 0 0
+
+
+-- Shortlex order: a shorter sequence is smaller; equal lengths compare
+-- element by element.
+shortlexLess : List Int -> List Int -> Bool
+shortlexLess a b =
+    let
+        lengthA =
+            List.length a
+
+        lengthB =
+            List.length b
+    in
+    if lengthA == lengthB then
+        lexLess a b
+
+    else
+        lengthA < lengthB
+
+
+lexLess : List Int -> List Int -> Bool
+lexLess a b =
+    case a of
+        [] ->
+            False
+
+        x :: restA ->
+            case b of
+                [] ->
+                    False
+
+                y :: restB ->
+                    if x == y then
+                        lexLess restA restB
+
+                    else
+                        x < y
+
+
+-- ─── Report ──────────────────────────────────────────────────────────────────
+report : (a -> String) -> Int -> Int -> Int -> Shrunk a -> List String
+report show seed n runs shrunk =
+    case shrunk of
+        Shrunk value _ reason steps limited ->
+            [ seedLine seed n runs ++ ", shrunk in " ++ String.fromInt steps ++ " steps" ++ limitNote limited
+            , "counterexample: " ++ show value
+            , reason
+            ]
+
+
+limitNote : Bool -> String
+limitNote limited =
+    if limited then
+        " (stopped at the limit of " ++ String.fromInt shrinkCeiling ++ " shrink evaluations)"
+
+    else
+        ""
+
+
+seedLine : Int -> Int -> Int -> String
+seedLine seed n runs =
+    "seed " ++ seedText seed ++ ", run " ++ String.fromInt n ++ " of " ++ String.fromInt runs
+
+
+-- A seed as the literal that reproduces it: hexadecimal when non-negative.
+seedText : Int -> String
+seedText seed =
+    if seed >= 0 then
+        "0x" ++ hexHelp seed ""
+
+    else
+        String.fromInt seed
+
+
+hexHelp : Int -> String -> String
+hexHelp n acc =
+    let
+        digit =
+            modBy 16 n
+
+        text =
+            String.slice digit (digit + 1) "0123456789abcdef" ++ acc
+    in
+    if n < 16 then
+        text
+
+    else
+        hexHelp (n // 16) text
