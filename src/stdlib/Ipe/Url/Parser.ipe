@@ -10,11 +10,11 @@
 -- import Ipe.Url exposing (Url)
 -- import Ipe.Url.Parser as Parser
 --
--- type Route
+-- type Page
 --     = Home
 --     | BlogPost Int
 --
--- router : Url -> Maybe Route
+-- router : Url -> Maybe Page
 -- router url =
 --     case Parser.parse Parser.top url of
 --         Just _ ->
