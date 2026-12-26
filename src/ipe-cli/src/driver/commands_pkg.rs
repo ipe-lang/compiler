@@ -889,7 +889,10 @@ impl<'a> BundleAssembler<'a> {
             .map_err(backend_invariant_err)?;
         let crate_dir = write_emitted_project(
             &emitted,
-            &crate::output_dir::EmitTarget::Claimed(shell_dir),
+            &crate::output_dir::EmitTarget::Claimed {
+                dir: shell_dir,
+                project: Some(project.clone()),
+            },
             &runtime,
             None,
             false,

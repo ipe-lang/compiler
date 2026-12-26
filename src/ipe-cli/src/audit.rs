@@ -1057,12 +1057,7 @@ fn prepare(snapshot: PackageSnapshot) -> Result<Prepared, CliError> {
     // crate found above the working directory — the judged package could ship
     // that one.
     if !library {
-        crate::driver::build_from_sources(
-            manifest,
-            &manifest_path,
-            sources.clone(),
-            crate::driver::OutTarget::Path(&emitted_dir),
-        )?;
+        crate::driver::build_from_sources(manifest, &manifest_path, sources.clone(), &emitted_dir)?;
     }
 
     Ok(Prepared {

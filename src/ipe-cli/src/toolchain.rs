@@ -29,8 +29,12 @@ use crate::style::TerminalSafe;
 use ipe_sandbox::host_tool::{self, HostTool};
 
 mod build_rustc;
+mod project_pin;
 
 pub use build_rustc::{BuildRustc, RustcSource, RustcUnresolved};
+pub use project_pin::{
+    CRATE_TOOLCHAIN_FILE, CrateToolchain, LEGACY_TOOLCHAIN_FILE, PinFault, PinFile,
+};
 
 /// A `cargo` executable resolved on the `PATH`.
 ///
@@ -769,6 +773,51 @@ fn unresolved_detail(why: &RustcUnresolved, required: RustRelease) -> String {
             "The Cargo configuration file {} sets `build.rustc` to something other than a path.",
             shown(file).as_str()
         ),
+        RustcUnresolved::ToolchainFileUnreadable { file, kind } => format!(
+            "The project's toolchain file {} cannot be read ({kind}).",
+            shown(file).as_str()
+        ),
+        RustcUnresolved::ToolchainFileNotAFile { file } => format!(
+            "The project's toolchain file {} is not a regular file.",
+            shown(file).as_str()
+        ),
+        RustcUnresolved::ToolchainFileTooLarge { file } => format!(
+            "The project's toolchain file {} is larger than Ipê reads.",
+            shown(file).as_str()
+        ),
+        RustcUnresolved::ToolchainFileMalformed { file, fault } => format!(
+            "The project's toolchain file {} {}.",
+            shown(file).as_str(),
+            fault.phrase()
+        ),
+        RustcUnresolved::ToolchainFileForeign {
+            file,
+            project: Some(project),
+        } => {
+            return format!(
+                "The build runs outside the project, under the toolchain file {}, which the \
+                 project at {} does not use, so a file outside the project would choose the \
+                 compiler.\n\
+                 Pin the project's toolchain with a `rust-toolchain.toml` in {}, remove that \
+                 file, or set `RUSTUP_TOOLCHAIN` (for example `RUSTUP_TOOLCHAIN={required}`), \
+                 then try again.",
+                shown(file).as_str(),
+                shown(project).as_str(),
+                shown(project).as_str()
+            );
+        }
+        RustcUnresolved::ToolchainFileForeign {
+            file,
+            project: None,
+        } => {
+            return format!(
+                "The package audit builds under the toolchain file {}, so a file the audit \
+                 does not own would choose its compiler.\n\
+                 Remove that file, or set `RUSTUP_TOOLCHAIN` (for example \
+                 `RUSTUP_TOOLCHAIN={required}`), then try again.",
+                shown(file).as_str()
+            );
+        }
     };
     format!(
         "{cause}\n\

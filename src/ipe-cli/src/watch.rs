@@ -5891,7 +5891,10 @@ mod tests {
         let claimed = crate::output_dir::OwnedDir::claim(&base.join("crate"))?;
         let written = super::write_emitted_project(
             &emitted_with_main("fn main() {\n    run();\n}\n"),
-            &super::EmitTarget::Claimed(claimed),
+            &super::EmitTarget::Claimed {
+                dir: claimed,
+                project: None,
+            },
             &crate::runtime_embed::RuntimeSource::Embedded,
             None,
             false,
