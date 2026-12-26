@@ -63,6 +63,16 @@
 -- problems, and `SignIn (Ok login)` carries the typed value. A model starts
 -- with `Form.blank`.
 --
+-- `strength` rates a password against its field's rules by length: refused,
+-- `Good` below 20 characters, `Strong` from 20. For a `newPassword` field
+-- `secretInput` also shows the same rating in the browser while the user types,
+-- with the thresholds and phrases it writes into the page. Without JavaScript
+-- only the written requirement shows. Neither rating consults a list of common
+-- passwords.
+--
+-- Lengths here count Unicode code points as submitted. The browser rating also
+-- normalizes to NFC and takes the stricter of the two counts.
+--
 -- A sign-up form differs only in its password field. An empty rule list keeps
 -- the defaults: at least 15 characters, at most 1024.
 --
@@ -81,10 +91,10 @@
 --             |> Form.withSecret (Form.newPassword "password" [])
 module Ipe.Ui.Form exposing
     ( Form, Field, SecretField
-    , State, Problem(..), PasswordRule(..)
+    , State, Problem(..), PasswordRule(..), Strength(..)
     , text, password, newPassword, check
     , succeed, with, withSecret
-    , run, blank
+    , run, blank, strength
     , input, secretInput, onSubmit
     )
 
@@ -184,6 +194,23 @@ type PasswordRule
     | MaxLength Int
     | RequireDigit
     | RequireSymbol
+
+
+{-| How strong an accepted password is, by length.
+
+* `Good`: accepted, under 20 characters.
+* `Strong`: accepted, 20 characters or more.
+
+A refused password has no strength: `strength` returns its `Problem`.
+-}
+type Strength
+    = Good
+    | Strong
+
+
+strongLength : Int
+strongLength =
+    20
 
 
 -- The length ceiling of a `text` field and of any password, in characters. A
@@ -417,6 +444,53 @@ isSymbol c =
     not (Char.isAlphaNum c) && c /= ' '
 
 
+{-| `strength field password` — rate `password` against the rules of
+`field`. `Err` carries why `run` would refuse it: `Missing`, `TooShort`,
+`TooLong`, `NeedsDigit` or `NeedsSymbol`. A `password` (login) field has no
+rules of its own, so it is rated against the `newPassword` defaults.
+
+```ipe
+strength (newPassword "password" []) (Secret.fromString "fifteen letters")
+    --> Ok Good
+strength (newPassword "password" []) (Secret.fromString "short")
+    --> Err (TooShort 15)
+```
+-}
+strength : SecretField -> Secret -> Result Problem Strength
+strength field secret =
+    case field of
+        SecretField _ use ->
+            Secret.use secret (\raw -> rate (ratedPolicy use) raw)
+
+
+ratedPolicy : PasswordUse -> Policy
+ratedPolicy use =
+    case use of
+        Existing ->
+            policyOf []
+
+        Chosen policy ->
+            policy
+
+
+rate : Policy -> String -> Result Problem Strength
+rate policy raw =
+    if String.isEmpty raw then
+        Err Missing
+
+    else
+        case passwordProblem (Chosen policy) raw of
+            Just problem ->
+                Err problem
+
+            Nothing ->
+                if String.length raw < strongLength then
+                    Ok Good
+
+                else
+                    Ok Strong
+
+
 {-| `run form pairs` — check submitted name/value pairs against `form`.
 
 `Ok` carries the typed value. `Err` carries the `State` to show again. It runs
@@ -537,6 +611,7 @@ input state field label =
                 , Attr.attribute "maxlength" (String.fromInt limit)
                 , Attr.required True
                 ]
+                []
 
 
 {-| `secretInput state field label` — the labelled password input of `field`,
@@ -544,7 +619,9 @@ with its problem, if any. It never writes a value into the page.
 
 A `newPassword` field also carries its rules on the input, as
 `data-password-min`, `data-password-max`, `data-password-digit` and
-`data-password-symbol`.
+`data-password-symbol`. Below it come the requirement in words and a status
+line that the browser fills with the rating of what is typed (see `strength`).
+The rating runs in the browser: typing sends nothing.
 -}
 secretInput : State -> SecretField -> String -> Ui.Element msg
 secretInput state field label =
@@ -556,13 +633,14 @@ secretInput state field label =
                     , Attr.name name
                     , Attr.required True
                     ]
-                    (passwordAttributes use)
+                    (passwordAttributes name use)
                 )
+                (passwordGuidance name use)
 
 
 -- No native `maxlength`: a browser truncates a longer paste without saying so.
-passwordAttributes : PasswordUse -> List (Html.Attribute msg)
-passwordAttributes use =
+passwordAttributes : String -> PasswordUse -> List (Html.Attribute msg)
+passwordAttributes name use =
     case use of
         Existing ->
             [ Attr.autocomplete "current-password" ]
@@ -572,10 +650,75 @@ passwordAttributes use =
                 [ [ Attr.autocomplete "new-password"
                   , Attr.attribute "data-password-min" (String.fromInt policy.minLength)
                   , Attr.attribute "data-password-max" (String.fromInt policy.maxLength)
+                  , Attr.attribute "data-password-strong" (String.fromInt strongLength)
+                  , Attr.attribute "aria-describedby" (hintId name)
                   ]
                 , flag policy.digit "data-password-digit"
                 , flag policy.symbol "data-password-symbol"
                 ]
+
+
+hintId : String -> String
+hintId name =
+    "password-hint-" ++ name
+
+
+-- What a chosen password must hold, in words, and the status line the browser
+-- rates into. The status line carries every phrase it can show.
+passwordGuidance : String -> PasswordUse -> List (Html.Html msg)
+passwordGuidance name use =
+    case use of
+        Existing ->
+            []
+
+        Chosen policy ->
+            [ Html.p [ Attr.id (hintId name) ] [ Html.text (requirement policy) ]
+            , Html.p
+                [ Attr.attribute "role" "status"
+                , Attr.attribute "data-password-meter" "true"
+                , Attr.attribute "data-text-short" (describe (TooShort policy.minLength))
+                , Attr.attribute "data-text-long" (describe (TooLong policy.maxLength))
+                , Attr.attribute "data-text-digit" (describe NeedsDigit)
+                , Attr.attribute "data-text-symbol" (describe NeedsSymbol)
+                , Attr.attribute "data-text-good" (strengthText Good)
+                , Attr.attribute "data-text-strong" (strengthText Strong)
+                ]
+                []
+            ]
+
+
+requirement : Policy -> String
+requirement policy =
+    String.join " "
+        (List.concat
+            [ [ describe (TooShort policy.minLength) ]
+            , if policy.digit then
+                [ describe NeedsDigit ]
+
+              else
+                []
+            , if policy.symbol then
+                [ describe NeedsSymbol ]
+
+              else
+                []
+            , if policy.minLength < strongLength then
+                [ String.fromInt strongLength ++ " or more characters is strong." ]
+
+              else
+                []
+            ]
+        )
+
+
+strengthText : Strength -> String
+strengthText rating =
+    case rating of
+        Good ->
+            "Password strength: good."
+
+        Strong ->
+            "Password strength: strong."
 
 
 flag : Bool -> String -> List (Html.Attribute msg)
@@ -587,18 +730,21 @@ flag on name =
         []
 
 
-labelled : State -> String -> String -> List (Html.Attribute msg) -> Ui.Element msg
-labelled state name label attributes =
+labelled : State -> String -> String -> List (Html.Attribute msg) -> List (Html.Html msg) -> Ui.Element msg
+labelled state name label attributes below =
     case Dict.get name state.problems of
         Nothing ->
-            Ui.html (Html.div [] [ control label attributes ])
+            Ui.html (Html.div [] (control label attributes :: below))
 
         Just problem ->
             Ui.html
                 (Html.div []
-                    [ control label (Attr.attribute "aria-invalid" "true" :: attributes)
-                    , Html.p [ Attr.attribute "role" "alert" ] [ Html.text (describe problem) ]
-                    ]
+                    (List.append
+                        [ control label (Attr.attribute "aria-invalid" "true" :: attributes)
+                        , Html.p [ Attr.attribute "role" "alert" ] [ Html.text (describe problem) ]
+                        ]
+                        below
+                    )
                 )
 
 
