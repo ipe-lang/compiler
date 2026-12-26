@@ -59,7 +59,9 @@ import sys
 from dataclasses import dataclass, field, replace
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import change_class  # noqa: E402  # the path-to-scope table
 import strict_yaml  # noqa: E402  # the shared strict loader
+import tree_walkers  # noqa: E402  # every tree walk's declared roots
 
 GITHUB_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPO_ROOT = os.path.dirname(GITHUB_DIR)
@@ -621,6 +623,9 @@ class Workspace:
     # owner -> members whose sources read a path inside it without a cargo
     # edge (see `source_readers`). Empty until `with_source_readers`.
     readers: dict[str, frozenset[str]] = field(default_factory=dict)
+    # reference-doc file or directory -> members whose sources name it (see
+    # `source_readers`). Empty until `with_source_readers`.
+    reference_readers: dict[str, frozenset[str]] = field(default_factory=dict)
 
     @staticmethod
     def from_metadata(meta: dict) -> Workspace:
@@ -656,7 +661,34 @@ class Workspace:
         return found | {owner} if owner else found
 
     def with_source_readers(self) -> Workspace:
-        return replace(self, readers=source_readers(self))
+        readers, reference_readers = source_readers(self)
+        return replace(self, readers=readers, reference_readers=reference_readers)
+
+    def reference_namers(self, path: str) -> set[str]:
+        """Members whose sources name `path`, or a reference directory holding it."""
+        return {
+            n
+            for target, names in self.reference_readers.items()
+            if path == target or path.startswith(target + "/")
+            for n in names
+        }
+
+    def reference_walkers(self, path: str) -> set[str]:
+        """Members owning a declared tree walk (`tree_walkers`) over `path`."""
+        found: set[str] = set()
+        for walker, decl in tree_walkers.WALKERS.items():
+            match decl:
+                case tree_walkers.Gated(reads=roots, skips=skips):
+                    pass
+                case tree_walkers.Bounded(roots=roots):
+                    skips = ()
+                case _:
+                    continue
+            owner = self.owner(walker)
+            read = any(change_class.prefix_covers(r, path) for r in roots)
+            if owner and read and not any(change_class.prefix_covers(s, path) for s in skips):
+                found.add(owner)
+        return found
 
     def reverse_closure(self, seeds: set[str]) -> set[str]:
         """`seeds` plus every member that depends on or reads one, transitively."""
@@ -697,8 +729,9 @@ def _path_literal(lit: str) -> str | None:
     return lit.lstrip("/")
 
 
-def source_readers(ws: Workspace) -> dict[str, frozenset[str]]:
-    """owner -> the members whose Rust sources name an existing path inside it.
+def source_readers(ws: Workspace) -> tuple[dict[str, frozenset[str]], dict[str, frozenset[str]]]:
+    """(owner -> the members whose Rust sources name an existing path inside it,
+    reference-doc path -> the members whose Rust sources name it).
 
     A crate that `include_str!`s, `include!`s or reads another crate's file
     (a stdlib `.ipe`, a runtime source, a template directory) is affected by a
@@ -713,6 +746,8 @@ def source_readers(ws: Workspace) -> dict[str, frozenset[str]]:
     """
     member_abs = {os.path.join(ws.root, d) for d in ws.member_dirs.values() if d}
     edges: dict[str, set[str]] = {}
+    docs: dict[str, set[str]] = {}
+    reference = change_class.REFERENCE_DOCS
     for name, rel_dir in ws.member_dirs.items():
         if not rel_dir:
             continue
@@ -735,10 +770,17 @@ def source_readers(ws: Workspace) -> dict[str, frozenset[str]]:
                         rel_target = os.path.relpath(target, ws.root)
                         if rel_target == "." or rel_target.split(os.sep)[0] == ".." or not os.path.exists(target):
                             continue
+                        # A literal above the reference tree (a `/docs/` route) is no read of
+                        # it; a walk from up there is declared in `tree_walkers`.
+                        if (rel_target + "/").startswith(reference):
+                            docs.setdefault(rel_target, set()).add(name)
                         for owner in ws.owners_within(rel_target):
                             if owner != name:
                                 edges.setdefault(owner, set()).add(name)
-    return {o: frozenset(rs) for o, rs in edges.items()}
+    return (
+        {o: frozenset(rs) for o, rs in edges.items()},
+        {t: frozenset(rs) for t, rs in docs.items()},
+    )
 
 
 def load_workspace(repo_root: str) -> Workspace:
@@ -763,22 +805,34 @@ class Selection:
 def select_packages(tier: Tier, changed: list[str], ws: Workspace) -> Selection:
     """Map changed files to the packages a tier covers.
 
-    A file no member owns (workspace manifests, lockfile, config, shared
-    fixtures) may affect every crate, so it selects the whole workspace.
-    `affected` widens the owners by cargo path edges and by the source-read
-    edges of `Workspace.readers`; see `source_readers` for the one LIMIT.
+    A reference doc (`change_class.REFERENCE_DOCS`) no member owns selects the
+    members that name or walk it. Any other unowned file (workspace manifests,
+    lockfile, config, shared fixtures), or a reference doc with no known
+    reader, may affect every crate, so it selects the whole workspace.
+    `affected` widens the owners and the naming members by cargo path edges and
+    by the source-read edges of `Workspace.readers`; see `source_readers` for
+    the one LIMIT. A walking member reads the doc in its own run only, so it is
+    not widened.
     """
     if tier is Tier.FULL:
         return Selection(None)
-    owners = set()
+    owners: set[str] = set()
+    walkers: set[str] = set()
     for path in changed:
         owner = ws.owner(path)
-        if owner is None:
+        if owner is not None:
+            owners.add(owner)
+            continue
+        if not path.startswith(change_class.REFERENCE_DOCS):
             return Selection(None)
-        owners.add(owner)
+        named, walked = ws.reference_namers(path), ws.reference_walkers(path)
+        if not named and not walked:
+            return Selection(None)
+        owners |= named
+        walkers |= walked
     if tier is Tier.AFFECTED:
         owners = ws.reverse_closure(owners)
-    return Selection(frozenset(owners))
+    return Selection(frozenset(owners | walkers))
 
 
 @dataclass(frozen=True)
