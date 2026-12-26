@@ -716,6 +716,7 @@ pub const TEST_BINARIES: &[(&str, &str, Reason)] = &[
         "link_asserted_refusals",
         Reason::Unconsolidated,
     ),
+    ("ipe_canon", "suite", Reason::AreaHarness),
     (
         "ipe_canon",
         "task_step_ctor_resolution",
@@ -754,6 +755,7 @@ pub const TEST_BINARIES: &[(&str, &str, Reason)] = &[
     ("ipe_docs", "fmt_keeps_docs", Reason::Unconsolidated),
     ("ipe_docs", "html_escape_contract", Reason::Unconsolidated),
     ("ipe_docs", "string_doc_examples", Reason::Unconsolidated),
+    ("ipe_docs", "suite", Reason::AreaHarness),
     ("ipe_ffi", "closure_adapter_seal", Reason::Unconsolidated),
     ("ipe_ffi", "closure_handoff_seal", Reason::Unconsolidated),
     (
@@ -839,6 +841,7 @@ pub const TEST_BINARIES: &[(&str, &str, Reason)] = &[
         "run_jail_windows_e2e",
         Reason::Unconsolidated,
     ),
+    ("ipe_sandbox", "suite", Reason::AreaHarness),
     (
         "ipe_sandbox",
         "vcs_metadata_handle_scan",

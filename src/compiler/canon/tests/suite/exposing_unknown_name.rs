@@ -54,14 +54,19 @@ fn refusal(sources: &[&str], origin: ModuleOrigin) -> Option<(String, bool, Expo
     Some((name.into(), at_item, *fault))
 }
 
-fn subject(exposing: &str) -> String {
-    format!("module Ipe.Probe exposing ({exposing})\n\n{DECLARATIONS}")
+/// The subject module under `origin`, in the namespace that origin may declare.
+fn subject(origin: ModuleOrigin, exposing: &str) -> String {
+    let name = match origin {
+        ModuleOrigin::EmbeddedStdlib => "Ipe.Probe",
+        _ => "Lib.Probe",
+    };
+    format!("module {name} exposing ({exposing})\n\n{DECLARATIONS}")
 }
 
 #[test]
 fn an_undeclared_value_is_refused_at_the_item() {
     for origin in ORIGINS {
-        let got = refusal(&[&subject("greeting, greting")], origin);
+        let got = refusal(&[&subject(origin, "greeting, greting")], origin);
         assert!(
             matches!(
                 &got,
@@ -76,7 +81,7 @@ fn an_undeclared_value_is_refused_at_the_item() {
 #[test]
 fn an_undeclared_type_is_refused_at_the_item() {
     for origin in ORIGINS {
-        let got = refusal(&[&subject("greeting, Sahpe")], origin);
+        let got = refusal(&[&subject(origin, "greeting, Sahpe")], origin);
         assert!(
             matches!(
                 &got,
@@ -90,7 +95,7 @@ fn an_undeclared_type_is_refused_at_the_item() {
 #[test]
 fn a_constructor_exposed_on_its_own_names_its_type() {
     for origin in ORIGINS {
-        let got = refusal(&[&subject("greeting, Circle")], origin);
+        let got = refusal(&[&subject(origin, "greeting, Circle")], origin);
         assert!(
             matches!(
                 &got,
@@ -105,7 +110,7 @@ fn a_constructor_exposed_on_its_own_names_its_type() {
 #[test]
 fn a_constructor_clause_naming_an_unknown_constructor_is_refused() {
     for origin in ORIGINS {
-        let got = refusal(&[&subject("Shape(Circle, Triangle)")], origin);
+        let got = refusal(&[&subject(origin, "Shape(Circle, Triangle)")], origin);
         assert!(
             matches!(
                 &got,
@@ -120,7 +125,7 @@ fn a_constructor_clause_naming_an_unknown_constructor_is_refused() {
 #[test]
 fn a_constructor_clause_on_an_alias_is_refused() {
     for origin in ORIGINS {
-        let got = refusal(&[&subject("Point(..)")], origin);
+        let got = refusal(&[&subject(origin, "Point(..)")], origin);
         assert!(
             matches!(
                 &got,
@@ -165,7 +170,7 @@ fn exposing_an_imported_value_is_refused() {
 #[test]
 fn a_list_of_own_declarations_is_accepted() {
     for origin in ORIGINS {
-        let got = exports_of(&[&subject("greeting, Shape(..), Point")], origin);
+        let got = exports_of(&[&subject(origin, "greeting, Shape(..), Point")], origin);
         assert!(
             matches!(
                 &got,

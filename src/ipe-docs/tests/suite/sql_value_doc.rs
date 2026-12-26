@@ -1,7 +1,7 @@
 //! `ipe doc SqlValue` tells a new user how to build a query parameter and where
 //! to pass it.
 
-const PAGE: &str = include_str!("../../stdlib/kernel-docs/Builtins.ipe");
+const PAGE: &str = include_str!("../../../stdlib/kernel-docs/Builtins.ipe");
 
 /// The comment block directly above `type SqlValue`, without its `--` markers.
 fn sql_value_comment() -> String {
