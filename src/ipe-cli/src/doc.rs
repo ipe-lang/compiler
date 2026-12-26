@@ -12176,6 +12176,8 @@ serve app
                 || raw.starts_with("http://")
                 || raw.starts_with("https://")
                 || raw.starts_with("mailto:")
+                // The empty inline favicon names no file.
+                || raw == "data:,"
             {
                 continue;
             }
@@ -12995,7 +12997,7 @@ total =
             let first_line = md.lines().next().unwrap_or("").trim();
             if !first_line.is_empty() {
                 assert!(
-                    html.contains(first_line),
+                    html.contains(&html::escape(first_line)),
                     "command `{name}`: summary from help SSOT must appear in HTML page; \
                      expected `{first_line}` in {page_key}"
                 );

@@ -11,5 +11,6 @@ I was expecting this to be an `Int`, but it's a `String`.
 7 |         2
   | ^^^^^^^^^ expected Int, found String
   |
+  = note: read a number out of the `String` with `String.toInt` or `String.toFloat`, which answer with a `Maybe`
 
 IPE-T0001 · run `ipe doc IPE-T0001`
