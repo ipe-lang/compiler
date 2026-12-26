@@ -269,22 +269,11 @@ impl EmitSettings {
             &[u8::from(*wasm_hydrate_mode)],
         );
 
-        let mut payload = Vec::new();
-        match runtime_dep {
-            None => payload.push(0),
-            Some(RuntimeDep { content, placement }) => {
-                payload.push(1);
-                push_framed(&mut payload, content.as_bytes());
-                match placement {
-                    RuntimeDepPlacement::Bundled => payload.push(0),
-                    RuntimeDepPlacement::Shared(path) => {
-                        payload.push(1);
-                        push_framed(&mut payload, path.as_str().as_bytes());
-                    }
-                }
-            }
-        }
-        emit_field(sink, FieldTag::RuntimeDep, &payload);
+        emit_field(
+            sink,
+            FieldTag::RuntimeDep,
+            &runtime_dep_payload(runtime_dep.as_ref()),
+        );
 
         emit_field(sink, FieldTag::Debugger, &[u8::from(*debugger)]);
 
@@ -508,6 +497,26 @@ pub fn drives_webview(program: &ipe_ir::Program, host: &EmitHost) -> bool {
         EmitHost::Served(_) => false,
     };
     host_drives || program.modules.iter().any(|m| m.uses_webview)
+}
+
+/// The [`FieldTag::RuntimeDep`] payload of `runtime_dep`.
+fn runtime_dep_payload(runtime_dep: Option<&RuntimeDep>) -> Vec<u8> {
+    let mut payload = Vec::new();
+    match runtime_dep {
+        None => payload.push(0),
+        Some(RuntimeDep { content, placement }) => {
+            payload.push(1);
+            push_framed(&mut payload, content.as_bytes());
+            match placement {
+                RuntimeDepPlacement::Bundled => payload.push(0),
+                RuntimeDepPlacement::Shared(path) => {
+                    payload.push(1);
+                    push_framed(&mut payload, path.as_str().as_bytes());
+                }
+            }
+        }
+    }
+    payload
 }
 
 /// The [`FieldTag::Host`] payload of `host`.

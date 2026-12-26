@@ -876,7 +876,7 @@ pub fn emit_func_vis(ctx: &EmitCtx, func: &Func, vis_prefix: &str) -> DResult<St
 /// driver frames the refusal against its module's source. A refusal already
 /// naming a definition keeps it, so the innermost one wins; a diagnostic with a
 /// span of its own, or of another family, passes through.
-pub(crate) fn name_refusal_site(
+pub fn name_refusal_site(
     interner: &ipe_intern::Interner,
     func: &Func,
     diag: Diagnostic,
@@ -925,7 +925,7 @@ pub(crate) fn name_refusal_site(
 
 /// `diag` naming the definition `site`, when it is a span-free lower refusal
 /// that names none yet.
-pub(crate) fn in_definition(site: &EmitSite, diag: Diagnostic) -> Diagnostic {
+pub fn in_definition(site: &EmitSite, diag: Diagnostic) -> Diagnostic {
     match diag {
         Diagnostic::Lower {
             span,

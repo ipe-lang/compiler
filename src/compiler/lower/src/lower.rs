@@ -778,12 +778,12 @@ fn arrow_rest(mut ty: &IrType, mut taken: usize) -> Option<IrType> {
     while taken > 0 {
         let (params, ret) = arrow_step(ty)?;
         if taken < params.len() {
-            let rest = params.get(taken..)?.to_vec();
+            let remaining = params.get(taken..)?.to_vec();
             let ret = Box::new(ret.clone());
             return Some(match ty {
-                IrType::SharedFun(..) => IrType::SharedFun(rest, ret),
-                IrType::FnOnceChain(..) => IrType::FnOnceChain(rest, ret),
-                _ => IrType::Fun(rest, ret),
+                IrType::SharedFun(..) => IrType::SharedFun(remaining, ret),
+                IrType::FnOnceChain(..) => IrType::FnOnceChain(remaining, ret),
+                _ => IrType::Fun(remaining, ret),
             });
         }
         taken = taken.saturating_sub(params.len());
