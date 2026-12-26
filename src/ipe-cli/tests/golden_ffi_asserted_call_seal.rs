@@ -272,13 +272,11 @@ fn asserted_program_discloses_ffi_raw() {
     // preparation (scan + interface injection) → lower → capability scan.
     let mut sources: std::collections::BTreeMap<Vec<String>, (PathBuf, String)> =
         std::collections::BTreeMap::new();
-    sources.insert(
-        vec!["Main".to_owned()],
-        (entry.clone(), MAIN_IPE.to_owned()),
-    );
+    sources.insert(vec!["Main".to_owned()], (entry, MAIN_IPE.to_owned()));
     let mut discovered = Vec::new();
     let injected = ipe::project::inject_compiled_std_closure(&mut sources, &mut discovered);
-    let prep = ipe::ffi::prepare_ffi(&mut sources, &entry).expect("FFI preparation succeeds");
+    let prep = ipe::ffi::prepare_ffi(&mut sources, Some(fixture.root().manifest()))
+        .expect("FFI preparation succeeds");
     let db = ipe_db::IpeDatabase::new();
     let root = ipe::create_source_root(&db, &sources, &injected, &prep.injected);
     let entry_file = root

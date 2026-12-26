@@ -3947,7 +3947,7 @@ impl PackageSourceSet {
     pub fn read(manifest_path: &Path) -> Result<Self, CliError> {
         let manifest = project::parse_manifest(manifest_path)?;
         let (sources, entries, deps) = read_package_modules(&manifest)?;
-        Ok(Self::assemble(sources, entries, manifest_path, deps)?
+        Ok(Self::assemble(sources, entries, Some(&manifest), deps)?
             .searched_in(manifest_looked_in(&manifest)))
     }
 
@@ -3962,7 +3962,7 @@ impl PackageSourceSet {
         Ok(Self::assemble(
             snapshot.sources().clone(),
             snapshot.modules().to_vec(),
-            &snapshot_manifest_path(snapshot),
+            Some(snapshot.manifest()),
             deps,
         )?
         .searched_in(manifest_looked_in(snapshot.manifest())))
@@ -4060,9 +4060,9 @@ impl PackageSourceSet {
 
     /// Inject the compiled-source stdlib closure and the FFI interface modules into `sources`.
     ///
-    /// `blame_path` is the project manifest or entry file the FFI catalog
-    /// search walks up from; `deps` proves the dependencies were honored or
-    /// refused. The directories `sources` were read from stay unrecorded
+    /// `package` is the parsed manifest whose directory is the build's whole
+    /// FFI scope, `None` for a build with no manifest; `deps` proves the
+    /// dependencies were honored or refused. The directories `sources` were read from stay unrecorded
     /// until [`PackageSourceSet::searched_in`] names them.
     ///
     /// # Errors
@@ -4070,7 +4070,7 @@ impl PackageSourceSet {
     pub fn assemble(
         mut sources: BTreeMap<Vec<String>, (PathBuf, String)>,
         mut entries: Vec<project::DiscoveredModule>,
-        blame_path: &Path,
+        package: Option<&project::ProjectManifest>,
         deps: project::CompiledDeps,
     ) -> Result<Self, CliError> {
         // `injected` is the driver's unforgeable record of which module paths
@@ -4079,7 +4079,7 @@ impl PackageSourceSet {
         let injected = project::inject_compiled_std_closure(&mut sources, &mut entries);
         // The catalog-load, nominal-unification, interface-inject and
         // emit-assemble sequence `watch` and `lsp` share.
-        let ffi = ffi::prepare_ffi(&mut sources, blame_path)?;
+        let ffi = ffi::prepare_ffi(&mut sources, package)?;
         Ok(Self {
             sources,
             entries,

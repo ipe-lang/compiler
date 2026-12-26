@@ -2091,6 +2091,30 @@ fn a_test_run_in_a_subdirectory_of_a_project_is_refused() {
     ));
 }
 
+/// A loose build has no manifest and so no FFI scope: a cache above its entry
+/// is never opened, so one the owner rule refuses does not fail the build.
+#[cfg(unix)]
+#[test]
+fn a_loose_build_never_opens_a_cache_above_its_entry() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let outer = session_scratch("loose_ffi_scope");
+    let cache = outer.join(ipe_ffi::driver::FFI_CACHE_REL);
+    fs::create_dir_all(&cache).expect("mk cache");
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o777)).expect("chmod");
+    let dir = outer.join("app");
+    fs::create_dir_all(&dir).expect("mk entry dir");
+    let entry = dir.join("Main.ipe");
+    fs::write(&entry, CLEAN_MAIN).expect("write Main.ipe");
+
+    let runtime = e2e_support::require_runtime().into_path_buf();
+    let built = build(&entry, &outer.join("out"), &runtime);
+    let _ = fs::remove_dir_all(&outer);
+    assert!(
+        built.is_ok(),
+        "the ancestor cache is out of scope: {built:?}"
+    );
+}
+
 /// A file argument outside `src/` and `tests/` is refused with the exact
 /// `FileOutsideRoot` text, never run loose. The control: a module of the
 /// project selects it.

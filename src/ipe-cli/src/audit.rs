@@ -1139,7 +1139,7 @@ mod posture {
 /// Any committed cache in the fetched source tree is removed first — the gate
 /// never reads publisher-supplied bindings. The freshly generated cache is
 /// owned by the invoking process's uid and no other user can write it, so the
-/// `ffi::find_cache_root` ownership check passes for all subsequent reads.
+/// FFI loader's ownership check passes for all subsequent reads.
 ///
 /// Build scripts are always enabled here (equivalent to `--allow-build-scripts`)
 /// because the bwrap jail (network-denied) is the sole confinement boundary;
@@ -1696,7 +1696,7 @@ pub(crate) fn disclose_package(path: &Path) -> Result<Disclosure, CliError> {
     let manifest = crate::project::parse_manifest(&manifest_path)?;
     let (sources, entries, deps) = crate::driver::read_package_modules(&manifest)?;
     let source_set =
-        crate::driver::PackageSourceSet::assemble(sources.clone(), entries, &manifest_path, deps)?;
+        crate::driver::PackageSourceSet::assemble(sources.clone(), entries, Some(&manifest), deps)?;
     let inferred = crate::driver::infer_package_capabilities_of(&source_set)?;
     derive_disclosure(&manifest, &sources, inferred)
 }

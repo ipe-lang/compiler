@@ -22,15 +22,13 @@ use ipe_fs_open::{ByteCap, EntryCap, EntryName, FileKind, HeldDir, OpenRefusal};
 
 use crate::io_bounded::{FFI_CACHE_CAP, MANIFEST_CAP, SMALL_FILE_CAP, refusal_error};
 use crate::owner_trust::{self, TrustedCache};
+use crate::project::ProjectManifest;
 use crate::remote_ingest::{
     CHILD_STDERR_MAX_BYTES, ChildStderr, FFI_INSPECT_LIMITS, LocalCeiling, LocalRefusal,
     LocalSource, RunError, run_local,
 };
 use crate::text;
 use crate::{CliError, PathRole};
-
-/// The project manifest that bounds the upward cache-discovery walk.
-const PROJECT_MANIFEST: &str = crate::package_manifest::PACKAGE_IPE;
 
 /// The most entries one source-tree read lists, across every level, before it is refused.
 const TREE_ENTRY_CAP: EntryCap = EntryCap::from_nonzero(NonZeroU32::MIN.saturating_add(65_535));
@@ -299,39 +297,6 @@ pub const BINDING_SOURCES: TreeSelect = TreeSelect {
     descend: every_dir,
 };
 
-/// Walk up from `start` looking for an FFI artifact cache, bounded at the
-/// nearest `package.ipe` project root.
-///
-/// Never walks above the nearest `package.ipe`, so a planted ancestor cache
-/// outside the project cannot be discovered. A found cache is held open
-/// through no-follow handles once every component below the directory it was
-/// found in passed the owner rule (see [`owner_trust::open_cache`]); one
-/// reached through a link, or writable by another user, is REFUSED, not
-/// loaded, since its `_bindings.rs` compiles unsandboxed into the crate.
-///
-/// # Errors
-///
-/// [`CliError::TrustRefused`] when a discovered cache fails the ownership check;
-/// [`CliError::Io`] when a component cannot be opened.
-pub fn find_cache_root(start: &Path) -> Result<Option<TrustedCache>, CliError> {
-    let mut dir = if start.is_dir() {
-        Some(start)
-    } else {
-        start.parent()
-    };
-    while let Some(d) = dir {
-        if let Some(cache) = owner_trust::open_cache(d)? {
-            return Ok(Some(cache));
-        }
-        // Stop at the project root: do not walk above the nearest package.ipe.
-        if d.join(PROJECT_MANIFEST).is_file() {
-            return Ok(None);
-        }
-        dir = d.parent();
-    }
-    Ok(None)
-}
-
 /// Whether a build can link Rust FFI: an installed crate catalog makes its
 /// `Rust.*` interfaces reachable from the program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -342,37 +307,28 @@ pub enum FfiPresence {
     Present,
 }
 
-/// The catalog of the cache one discovery walk up from `blame_path` finds, admitted against its project's `package.ipe`.
+/// The catalog of the cache in `package`'s own directory, admitted against its `package.ipe`.
 ///
-/// Empty when no cache exists. The declared set is read from the nearest
-/// `package.ipe` at or above the directory the cache is anchored in; a cache
-/// no `package.ipe` governs declares nothing, so any crate it holds is refused.
+/// The FFI scope is the parsed manifest's root and nothing else: no directory
+/// above or below it is searched, so a cache elsewhere on the path is never
+/// read and `package.ipe` is not read again. A build with no manifest has no
+/// FFI scope, so its catalog is empty.
 ///
 /// # Errors
 /// [`CliError::TrustRefused`] relaying the catalog loader's diagnostic (a
 /// tampered or half-written cache is refused, never silently skipped), or
-/// refusing a cache entry that fails the owner rule; as [`project_rust_ffi`];
-/// [`CliError::ProjectRefused`] for a cached crate `package.ipe` does not declare.
-fn load_located_catalog(blame_path: &Path) -> Result<Catalog, CliError> {
-    let Some(cache) = find_cache_root(blame_path)? else {
-        return load_catalog(None, &crate::project::RustFfi::default(), blame_path);
+/// refusing a cache entry that fails the owner rule; as
+/// [`refuse_sidecar_rust_ffi`]; [`CliError::ProjectRefused`] for a cached crate
+/// `package.ipe` does not declare.
+fn load_package_catalog(package: Option<&ProjectManifest>) -> Result<Catalog, CliError> {
+    let Some(package) = package else {
+        return load_catalog(None, &crate::project::RustFfi::default(), Path::new(""));
     };
-    let anchor = cache
-        .path()
-        .ancestors()
-        .nth(ipe_ffi::driver::FFI_CACHE_COMPONENTS.len())
-        .unwrap_or_else(|| cache.path());
-    let governed = anchor
-        .ancestors()
-        .find(|dir| crate::project::manifest_in_dir(dir).is_some());
-    let declared = match governed {
-        Some(project_root) => (
-            project_rust_ffi(project_root)?.unwrap_or_default(),
-            project_root,
-        ),
-        None => (crate::project::RustFfi::default(), anchor),
-    };
-    load_catalog(Some(&cache), &declared.0, declared.1)
+    let cache = owner_trust::open_cache(&package.root)?;
+    if cache.is_some() {
+        refuse_sidecar_rust_ffi(&package.root)?;
+    }
+    load_catalog(cache.as_ref(), &package.rust_ffi, &package.root)
 }
 
 /// The crates a project's `package.ipe` admits into its FFI cache.
@@ -1240,18 +1196,18 @@ pub struct FfiPrep {
     pub emit: Option<ipe_backend_rust::FfiEmit>,
 }
 
-/// Load the catalog found up from `blame_path`, then [`prepare`] `sources` over it.
+/// Load `package`'s catalog, then [`prepare`] `sources` over it.
 ///
-/// `blame_path` is the project entry file or manifest: the catalog search
-/// walks up from it looking for `.ipe/cache/ffi/rust`.
+/// `package` is the parsed `package.ipe` governing the build, `None` for a
+/// build with no manifest, which links no foreign code.
 ///
 /// # Errors
-/// As [`load_located_catalog`] and [`prepare`].
+/// As [`load_package_catalog`] and [`prepare`].
 pub fn prepare_ffi(
     sources: &mut BTreeMap<Vec<String>, (PathBuf, String)>,
-    blame_path: &Path,
+    package: Option<&ProjectManifest>,
 ) -> Result<FfiPrep, CliError> {
-    prepare(sources, &load_located_catalog(blame_path)?)
+    prepare(sources, &load_package_catalog(package)?)
 }
 
 /// Inject and assemble the FFI seam of `sources` over `catalog`.
@@ -4619,6 +4575,15 @@ mod tests {
     /// The project-relative FFI cache directory.
     const CACHE_REL: &str = ipe_ffi::driver::FFI_CACHE_REL;
 
+    /// The manifest file name of a fixture project.
+    const PROJECT_MANIFEST: &str = crate::package_manifest::PACKAGE_IPE;
+
+    /// The catalog a build of the project at `root` loads.
+    fn load_project_catalog(root: &Path) -> Result<Catalog, CliError> {
+        let manifest = crate::project::parse_manifest(&root.join(PROJECT_MANIFEST))?;
+        load_package_catalog(Some(&manifest))
+    }
+
     /// The module slug spelled `raw`.
     fn test_slug(raw: &str) -> ipe_ffi::driver::FfiSlug {
         ipe_ffi::driver::FfiSlug::parse_canonical(raw).expect("a fixture slug")
@@ -4961,7 +4926,7 @@ mod tests {
                 installed.is_ok(),
                 "the fixture cache installs: {installed:?}"
             );
-            let loaded = load_located_catalog(&root.join("src").join("Main.ipe"));
+            let loaded = load_project_catalog(&root);
             let _ = std::fs::remove_dir_all(&root);
             loaded
         };
@@ -4996,7 +4961,7 @@ mod tests {
         let recorded =
             record_added_crate(&root, &krate, installable_doc(&inspection_doc("postgres")));
         let rust_ffi = read_rust_ffi(&root);
-        let loaded = load_located_catalog(&root.join("src").join("Main.ipe"));
+        let loaded = load_project_catalog(&root);
         let _ = std::fs::remove_dir_all(&root);
         assert!(recorded.is_ok(), "the crate installs: {recorded:?}");
         let rust_ffi = rust_ffi.expect("the recorded package.ipe parses");
@@ -5075,7 +5040,7 @@ mod tests {
         });
         let after = cache_texts(&root);
         let manifest_after = std::fs::read_to_string(root.join(PROJECT_MANIFEST));
-        let loaded = load_located_catalog(&root.join("src").join("Main.ipe"));
+        let loaded = load_project_catalog(&root);
         let _ = std::fs::remove_dir_all(&root);
         assert!(first.is_ok(), "control: the first add installs: {first:?}");
         assert!(refused.is_err(), "the failed edit refuses the add");
@@ -5114,7 +5079,7 @@ mod tests {
         });
         let after = cache_texts(&root);
         let manifest_after = std::fs::read_to_string(root.join(PROJECT_MANIFEST));
-        let loaded = load_located_catalog(&root.join("src").join("Main.ipe"));
+        let loaded = load_project_catalog(&root);
         let _ = std::fs::remove_dir_all(&root);
         assert!(first.is_ok(), "control: the add installs: {first:?}");
         assert!(refused.is_err(), "the failed edit refuses the remove");
@@ -5155,7 +5120,7 @@ mod tests {
         .expect("a slug");
         let dropped = drop_removed_crate(&root, "postgres", &slug);
         let rust_ffi = read_rust_ffi(&root);
-        let loaded = load_located_catalog(&root.join("src").join("Main.ipe"));
+        let loaded = load_project_catalog(&root);
         let _ = std::fs::remove_dir_all(&root);
         assert!(dropped.is_ok(), "the crate is removed: {dropped:?}");
         let rust_ffi = rust_ffi.expect("the edited package.ipe parses");
@@ -5551,120 +5516,125 @@ version = \"1\"
         );
     }
 
-    /// `prepare_ffi` with a blame path that has no `.ipe/cache/ffi/rust`
-    /// directory up-tree returns an empty `FfiPrep` (no crates installed).
-    /// This is the common case for every project that has never run `ipe add`.
+    /// A build with no manifest has no FFI scope: nothing is read or injected.
     #[test]
-    fn prepare_ffi_no_cache_returns_empty_prep() {
-        let tmp = ipe_test_temp::temp_root();
+    fn prepare_ffi_without_a_manifest_returns_empty_prep() {
         let mut sources: BTreeMap<Vec<String>, (std::path::PathBuf, String)> = BTreeMap::new();
-        let prep = super::prepare_ffi(&mut sources, &tmp.join("Main.ipe"))
-            .expect("prepare_ffi on a no-cache path must not error");
+        let prep = super::prepare_ffi(&mut sources, None).expect("no manifest never errors");
         assert!(prep.catalog.is_empty(), "no crates should be loaded");
         assert!(prep.injected.is_empty(), "no modules should be injected");
         assert!(prep.emit.is_none(), "emit should be None with no crates");
     }
 
+    /// A cache above the project is outside its FFI scope, though the project declares its crate.
     #[test]
-    fn cache_root_walk_stops_at_the_package_ipe_project_root() {
-        let tmp =
-            ipe_test_temp::temp_root().join(format!("ipe-t1-cacheroot-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        // Ancestor cache (a planted vector) ABOVE the project root.
-        let ancestor_cache = tmp.join(CACHE_REL);
-        std::fs::create_dir_all(&ancestor_cache).expect("mk ancestor cache");
-        // The project root, with its own package.ipe, one level down; no cache.
-        let project = tmp.join("proj");
-        std::fs::create_dir_all(&project).expect("mk project");
+    fn a_cache_above_the_project_is_never_read() {
+        let outer = package_ipe_project("scope-outer", "");
+        let project = outer.join("proj");
+        std::fs::create_dir_all(project.join("src")).expect("mk project");
         std::fs::write(
-            project.join("package.ipe"),
-            "module Package exposing (package)\n",
+            project.join(PROJECT_MANIFEST),
+            "module Package exposing (package)\n\npackage =\n    { name = \"inner\", rustDependencies = [ rustDep \"postgres\" \"*\" ] }\n",
         )
         .expect("write manifest");
-        let src = project.join("src");
-        std::fs::create_dir_all(&src).expect("mk src");
-        // Discovery from inside the project must NOT climb past package.ipe to the
-        // planted ancestor cache — it returns None.
-        let found = find_cache_root(&src).expect("no error");
-        assert!(found.is_none(), "must not discover the ancestor cache");
-        let _ = std::fs::remove_dir_all(&tmp);
+        let installed = ipe_ffi::driver::install_set(
+            &FfiCache::at_project_root(&outer),
+            vec![installable_doc(&inspection_doc("postgres"))],
+        );
+        assert!(installed.is_ok(), "the outer cache installs: {installed:?}");
+        let loaded = load_project_catalog(&project);
+        let _ = std::fs::remove_dir_all(&outer);
+        let crates = loaded.map(|catalog| catalog.crates().len());
+        assert_eq!(crates.ok(), Some(0), "the ancestor cache is not in scope");
+    }
+
+    /// A captured package's FFI cache is admitted against the captured manifest, never a re-read of `package.ipe`.
+    #[cfg(unix)]
+    #[test]
+    fn a_captured_package_admits_its_cache_against_the_captured_manifest() {
+        let root = package_ipe_project(
+            "scope-captured",
+            "\n    , rustDependencies = [ rustDep \"postgres\" \"*\" ]",
+        );
+        let installed = ipe_ffi::driver::install_set(
+            &FfiCache::at_project_root(&root),
+            vec![installable_doc(&inspection_doc("postgres"))],
+        );
+        assert!(installed.is_ok(), "the cache installs: {installed:?}");
+        let snapshot =
+            crate::project::PackageSnapshot::capture(&root).expect("the package captures");
+        std::fs::write(
+            root.join(PROJECT_MANIFEST),
+            "module Package exposing (package)\n\npackage =\n    { name = \"swapped\"\n    }\n",
+        )
+        .expect("swap package.ipe");
+        let assembled = crate::driver::PackageSourceSet::from_snapshot(&snapshot).map(drop);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            assembled.is_ok(),
+            "package.ipe was read again: {assembled:?}"
+        );
     }
 
     #[cfg(unix)]
     #[test]
-    fn owned_project_cache_is_discovered() {
-        let tmp =
-            ipe_test_temp::temp_root().join(format!("ipe-t1-owncache-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        let cache = tmp.join(CACHE_REL);
-        std::fs::create_dir_all(&cache).expect("mk cache");
-        std::fs::write(
-            tmp.join("package.ipe"),
-            "module Package exposing (package)\n",
-        )
-        .expect("manifest");
-        // The invoker owns a freshly-created dir, so it is trusted + found.
-        let found = find_cache_root(&tmp).expect("no error");
-        assert_eq!(
-            found.as_ref().map(TrustedCache::path),
-            Some(cache.as_path())
+    fn owned_project_cache_is_loaded() {
+        let root = package_ipe_project(
+            "scope-owned",
+            "\n    , rustDependencies = [ rustDep \"postgres\" \"*\" ]",
         );
-        let _ = std::fs::remove_dir_all(&tmp);
+        let installed = ipe_ffi::driver::install_set(
+            &FfiCache::at_project_root(&root),
+            vec![installable_doc(&inspection_doc("postgres"))],
+        );
+        assert!(installed.is_ok(), "the cache installs: {installed:?}");
+        let loaded = load_project_catalog(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        let crates = loaded.map(|catalog| catalog.crates().len());
+        assert_eq!(crates.ok(), Some(1), "the project's own cache is read");
     }
 
     /// On a host with no portable owner check, even a freshly-created, invoker-owned cache is
-    /// refused — the fail-closed twin of `owned_project_cache_is_discovered`.
+    /// refused — the fail-closed twin of `owned_project_cache_is_loaded`.
     #[cfg(not(unix))]
     #[test]
     fn owned_project_cache_is_refused_when_unverifiable() {
-        let tmp =
-            ipe_test_temp::temp_root().join(format!("ipe-t1-owncache-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        let cache = tmp.join(CACHE_REL);
-        std::fs::create_dir_all(&cache).expect("mk cache");
-        std::fs::write(
-            tmp.join("package.ipe"),
-            "module Package exposing (package)\n",
-        )
-        .expect("manifest");
-        let result = find_cache_root(&tmp);
+        let root = package_ipe_project("scope-unverifiable", "");
+        std::fs::create_dir_all(root.join(CACHE_REL)).expect("mk cache");
+        let result = load_project_catalog(&root);
+        let _ = std::fs::remove_dir_all(&root);
         assert!(
             matches!(
                 &result,
-                Err(CliError::TrustRefused(owner_trust::TrustRefusal::FfiCacheUnverifiable(p)))
-                    if *p == cache
+                Err(CliError::TrustRefused(
+                    owner_trust::TrustRefusal::FfiCacheUnverifiable(_)
+                ))
             ),
             "{result:?}"
         );
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[cfg(unix)]
     #[test]
     fn world_writable_cache_is_refused() {
         use std::os::unix::fs::PermissionsExt as _;
-        let tmp = ipe_test_temp::temp_root().join(format!("ipe-t1-wwcache-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        let cache = tmp.join(CACHE_REL);
+        let root = package_ipe_project("scope-world-writable", "");
+        let cache = root.join(CACHE_REL);
         std::fs::create_dir_all(&cache).expect("mk cache");
-        std::fs::write(
-            tmp.join("package.ipe"),
-            "module Package exposing (package)\n",
-        )
-        .expect("manifest");
         // Make the cache world-writable — the delivery vector for a planted
-        // _bindings.rs — and confirm discovery refuses it.
+        // _bindings.rs — and confirm the load refuses it.
         std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o777)).expect("chmod");
-        let r = find_cache_root(&tmp);
+        let result = load_project_catalog(&root);
+        let _ = std::fs::remove_dir_all(&root);
         assert!(
             matches!(
-                &r,
-                Err(CliError::TrustRefused(owner_trust::TrustRefusal::FfiCacheUntrusted(p)))
-                    if *p == cache
+                &result,
+                Err(CliError::TrustRefused(
+                    owner_trust::TrustRefusal::FfiCacheUntrusted(_)
+                ))
             ),
-            "{r:?}"
+            "{result:?}"
         );
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -7288,7 +7258,7 @@ version = \"1\"
     /// of passing over less code.
     const FFI_PREP_REACHED: [&str; 13] = [
         "prepare_ffi",
-        "load_located_catalog",
+        "load_package_catalog",
         "load_catalog",
         "prepare",
         "scan_asserted",
