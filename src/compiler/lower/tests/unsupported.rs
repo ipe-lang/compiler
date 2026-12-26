@@ -19,6 +19,8 @@ use ipe_ir::{BoundSet, Callee, Expr, FuncId, IrType, KernelFn};
 use ipe_lower::lower;
 use ipe_types::{SolvedTypes, Ty};
 
+#[path = "unsupported/fn_in_ctor_field.rs"]
+mod fn_in_ctor_field;
 #[path = "unsupported/typed_forwarder_generic_slot.rs"]
 mod typed_forwarder_generic_slot;
 
