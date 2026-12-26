@@ -1,7 +1,7 @@
 //! The identifiers emitted Rust may use to name an external crate.
 //!
-//! Text is lexed with `proc-macro2`, the token model
-//! [`crate::capability_scan`] uses, so a string literal or a comment is opaque
+//! Text is lexed with `proc-macro2`, the token model the FFI capability scan
+//! uses, so a string literal or a comment is opaque
 //! and whitespace, a line break, or a comment between a segment and `::`
 //! changes nothing. Every token kind and every predecessor state has an
 //! explicit arm: an identifier is left out only where the grammar proves it

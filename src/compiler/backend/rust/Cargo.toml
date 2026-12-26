@@ -27,6 +27,10 @@ ryu = "1"
 # `widget-assets`: the content-addressed port glue every client-wasm bundle
 # ships. No server feature is enabled.
 ipe-runtime-rust = { path = "../../../runtime/rust", default-features = false, features = ["encoding", "widget-assets"] }
+# The crate-reference lexer (`crate_refs`): which bound FFI crates the
+# emitted sources name. The literal-owner ratchet
+# (`tests/rust_literal_owner_scan.rs`) lexes backend sources with it too.
+proc-macro2 = { version = "1", features = ["span-locations"] }
 
 # The emitter closure: every registry crate an emitted manifest template can
 # name that no other member depends on, spelled exactly as the templates spell
@@ -63,9 +67,8 @@ serde = { version = "1", features = ["derive"] }
 # translates `IPE_ORACLE_SHARED_TARGET` → child `CARGO_TARGET_DIR` so the emitted
 # crate links against the warm shared dependency tree rather than cold-building.
 e2e-support = { path = "../../../../tools/e2e-support" }
-# The literal-owner ratchet (`tests/rust_literal_owner_scan.rs`) lexes every
-# backend source file and reads string-literal values through syn.
-proc-macro2 = { version = "1", features = ["span-locations"] }
+# The literal-owner ratchet (`tests/rust_literal_owner_scan.rs`) reads
+# string-literal values through syn.
 syn = { version = "3", default-features = false, features = ["full", "visit", "parsing"] }
 # The vendored-manifest splice test parses each composed `Cargo.toml` to prove
 # every augmenter's dependency sits in the cross-platform `[dependencies]` table.

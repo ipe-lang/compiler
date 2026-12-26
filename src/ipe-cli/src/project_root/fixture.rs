@@ -178,12 +178,12 @@ mod tests {
 
     #[test]
     fn a_binary_path_is_joined_from_the_emitted_manifest() {
-        let (_scratch, built) = emitted(Some("[package]\nname = \"demo_1a2b3c4d\"\n"));
+        let (_scratch, built) = emitted(Some("[package]\nname = \"demo-1a2b3c4d\"\n"));
         let profile = Path::new("target/debug");
-        assert_eq!(built.crate_name().expect("name"), "demo_1a2b3c4d");
+        assert_eq!(built.crate_name().expect("name"), "demo-1a2b3c4d");
         assert_eq!(
             built.binary_in(profile).expect("binary"),
-            profile.join(format!("demo_1a2b3c4d{}", std::env::consts::EXE_SUFFIX))
+            profile.join(format!("demo-1a2b3c4d{}", std::env::consts::EXE_SUFFIX))
         );
     }
 

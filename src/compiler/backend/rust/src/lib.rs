@@ -27,7 +27,9 @@ pub use ipe_runtime_rust::encoding::MountBase;
 pub use ipe_runtime_rust::encoding::{
     FrameOriginEntries, FrameOriginEntry, ServerOrigin, ServerOrigins,
 };
+pub mod crate_refs;
 pub mod crate_specs;
+mod dependency_req;
 pub mod golden_form;
 #[macro_use]
 mod doc;
@@ -157,6 +159,11 @@ pub struct FfiEmit {
     /// effective feature sets — never `"*"`), pre-merged and de-duplicated by
     /// the driver.
     pub dep_lines: Vec<String>,
+    /// Every Rust lib identifier emitted code may name each `dep_lines` key
+    /// by (`"async-stripe"` → `{"stripe"}`). The manifest keeps a key's line
+    /// only while an emitted source names one of them; a key absent here is
+    /// always kept.
+    pub dep_idents: BTreeMap<String, BTreeSet<String>>,
     /// The full `src/ffi.rs` content: every installed crate's wrapper module
     /// (`pub mod <slug> { … }` + `pub use <slug>::*;`).
     pub bindings_source: String,
@@ -280,7 +287,7 @@ pub struct WebViewWindow {
     pub height: i64,
 }
 
-/// Exact names Cargo rejects outright.
+/// Exact names Cargo rejects outright, or a host cannot hold as a file.
 ///
 /// Independent of the character-class steps in [`CargoPackageName::sanitize`]
 /// — verified against Cargo's own `validate_package_name` (pinned toolchain
@@ -297,103 +304,167 @@ pub struct WebViewWindow {
 /// * `test` — collides with Rust's built-in test harness, confirmed to fail
 ///   `cargo build` with "package name `test` conflicts with Rust's built-in
 ///   test library";
-/// * the bare `_` — the Rust underscore token, not a legal identifier, even
-///   though Cargo's grammar check alone happens to accept it as a package
-///   name; guarded here as defense in depth rather than a proven build
-///   failure.
+/// * the Windows device names (`con`, `nul`, `aux`, `prn`, `com1`–`com9`,
+///   `lpt1`–`lpt9`), which no Windows file, the built binary included, may
+///   carry.
 ///
 /// [reserved]: https://doc.rust-lang.org/reference/keywords.html
 fn is_reserved_cargo_name(name: &str) -> bool {
-    const EXTRA_SUFFIXED: &[&str] = &["ipe", "union", "test", "_"];
+    const EXTRA_SUFFIXED: &[&str] = &["ipe", "union", "test"];
     const CARGO_FORBIDDEN_BIN: &[&str] = &["build", "deps", "examples", "incremental"];
+    const WINDOWS_DEVICES: &[&str] = &[
+        "con", "nul", "aux", "prn", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+        "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    ];
 
     ipe_intern::is_rust_keyword(name)
         || EXTRA_SUFFIXED.contains(&name)
         || CARGO_FORBIDDEN_BIN.contains(&name)
+        || WINDOWS_DEVICES.contains(&name)
 }
 
-/// A Cargo package name Cargo is guaranteed to accept.
+/// Cargo's package-name length ceiling, in bytes.
+const CARGO_NAME_MAX_LEN: usize = 64;
+
+/// A Cargo package (and binary) name in cargo's kebab-case bin grammar.
 ///
-/// The only way to build one is [`Self::sanitize`], a total function: every
-/// input, however hostile (empty, all-symbols, a reserved name, non-ASCII),
-/// yields a valid name. No other constructor exists, so an unsanitized
-/// string can never reach a manifest through this type.
+/// Every value matches `^[a-z][a-z0-9]*(-[a-z0-9]+)*$`, is at most 64 bytes,
+/// and is no name [`is_reserved_cargo_name`] refuses. So a name cargo lints
+/// as `non_kebab_case_bins`, or refuses outright, has no representation.
+/// The ways in are [`Self::sanitize`] (total, folds any input) and
+/// [`Self::parse`] (strict, refuses any input that is not already a value).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CargoPackageName(String);
+
+/// Why a spelling is not a [`CargoPackageName`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CargoNameError {
+    /// The empty string.
+    Empty,
+    /// Longer than cargo's 64-byte ceiling.
+    TooLong,
+    /// A byte outside `[a-z0-9-]` at byte offset `at`.
+    BadChar {
+        /// The byte offset of the first refused byte.
+        at: usize,
+    },
+    /// Starts with a digit.
+    LeadingDigit,
+    /// A leading, trailing, or doubled `-`.
+    DashRun,
+    /// A name cargo or the host refuses outright.
+    Reserved,
+}
+
+impl std::fmt::Display for CargoNameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => f.write_str("the package name is empty"),
+            Self::TooLong => write!(
+                f,
+                "the package name is longer than {CARGO_NAME_MAX_LEN} bytes"
+            ),
+            Self::BadChar { at } => write!(
+                f,
+                "the package name holds a character outside `a-z`, `0-9` and `-` at byte {at}"
+            ),
+            Self::LeadingDigit => f.write_str("the package name does not start with a letter"),
+            Self::DashRun => f.write_str("the package name has a leading, trailing or doubled `-`"),
+            Self::Reserved => f.write_str("the package name is reserved"),
+        }
+    }
+}
 
 impl CargoPackageName {
     /// Convert an arbitrary `package.ipe` name value into a valid Cargo
     /// package name and binary name.
     ///
-    /// Cargo package names must be non-empty, start with a letter or `_`,
-    /// contain only ASCII alphanumerics, `-`, and `_`, fit in 64 bytes, and
-    /// not be one of the names `is_reserved_cargo_name` rejects outright.
-    /// This applies a total, deterministic sanitization that never panics
-    /// and never produces an invalid name:
+    /// A total, deterministic fold that never panics and always lands in the
+    /// kebab grammar:
     ///
     /// 1. Lowercase the input.
-    /// 2. Replace every run of characters that are not `[a-z0-9_-]` with `-`.
+    /// 2. Replace every run of characters outside `[a-z0-9]` (`_` included)
+    ///    with one `-`.
     /// 3. Strip leading and trailing `-`.
     /// 4. If the result starts with a digit, prepend `app-`.
-    /// 5. If the result is empty (input was all-invalid chars, or was the
-    ///    empty string), use the fallback `ipe-app`.
-    /// 6. If the result is a name Cargo rejects outright, append `-app`.
-    /// 7. Truncate to 64 characters (Cargo's practical limit).
+    /// 5. If the result is empty, use the fallback `ipe-app`.
+    /// 6. Truncate to 64 bytes and strip a trailing `-`.
+    /// 7. If the result is a name Cargo or the host refuses outright, append
+    ///    `-app`. This is decided on the folded output, so no fold step can
+    ///    carry a name into the reserved set after the decision.
     ///
     /// Examples: `"my-app"` → `"my-app"`, `"My App"` → `"my-app"`,
-    /// `"1game"` → `"app-1game"`, `""` → `"ipe-app"`, `"mod"` → `"mod-app"`,
-    /// `"build"` → `"build-app"`, `"test"` → `"test-app"`, `"_"` → `"_-app"`.
+    /// `"my_app"` → `"my-app"`, `"1game"` → `"app-1game"`, `""` → `"ipe-app"`,
+    /// `"_"` → `"ipe-app"`, `"mod"` → `"mod-app"`, `"con"` → `"con-app"`.
     #[must_use]
     pub fn sanitize(name: &str) -> Self {
-        // Step 1: lowercase.
         let lower = name.to_ascii_lowercase();
 
-        // Step 2: replace runs of invalid chars with `-`.
-        let mut out = String::with_capacity(lower.len());
+        let mut folded = String::with_capacity(lower.len());
         let mut in_run = false;
         for ch in lower.chars() {
-            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-                out.push(ch);
+            if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+                folded.push(ch);
                 in_run = false;
             } else if !in_run {
-                out.push('-');
+                folded.push('-');
                 in_run = true;
             }
         }
+        let trimmed = folded.trim_matches('-');
 
-        // Step 3: strip leading/trailing `-`.
-        let trimmed = out.trim_matches('-');
-
-        // Step 4: if the first char is a digit, prepend `app-`.
         let mut result = if trimmed.starts_with(|c: char| c.is_ascii_digit()) {
             format!("app-{trimmed}")
         } else {
             trimmed.to_owned()
         };
-
-        // Step 5: empty → fallback.
         if result.is_empty() {
             return Self("ipe-app".to_owned());
         }
 
-        // Step 6: any name Cargo rejects outright gets `-app` appended to
-        // keep the emitted crate buildable.
+        // Every byte is ASCII here, so any byte offset is a char boundary.
+        result.truncate(CARGO_NAME_MAX_LEN);
+        let kept = result.trim_end_matches('-').len();
+        result.truncate(kept);
+
         if is_reserved_cargo_name(&result) {
+            // No reserved name is long enough for the suffix to pass 64 bytes.
             result.push_str("-app");
         }
-
-        // Step 7: truncate to 64 chars at an ASCII boundary.
-        if result.len() > 64 {
-            result.truncate(64);
-            // Ensure we don't end on a `-` after truncation.
-            let trimmed_len = result.trim_end_matches('-').len();
-            result.truncate(trimmed_len);
-            if result.is_empty() {
-                return Self("ipe-app".to_owned());
-            }
-        }
-
         Self(result)
+    }
+
+    /// Accept `raw` only when it is already a kebab-case package name.
+    ///
+    /// No fold: used where a name arrives already formed, such as a manifest
+    /// read back from disk.
+    ///
+    /// # Errors
+    ///
+    /// The [`CargoNameError`] naming the first rule `raw` breaks.
+    pub fn parse(raw: &str) -> Result<Self, CargoNameError> {
+        let Some(first) = raw.bytes().next() else {
+            return Err(CargoNameError::Empty);
+        };
+        if raw.len() > CARGO_NAME_MAX_LEN {
+            return Err(CargoNameError::TooLong);
+        }
+        if let Some(at) = raw
+            .bytes()
+            .position(|b| !(b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+        {
+            return Err(CargoNameError::BadChar { at });
+        }
+        if first == b'-' || raw.ends_with('-') || raw.contains("--") {
+            return Err(CargoNameError::DashRun);
+        }
+        if first.is_ascii_digit() {
+            return Err(CargoNameError::LeadingDigit);
+        }
+        if is_reserved_cargo_name(raw) {
+            return Err(CargoNameError::Reserved);
+        }
+        Ok(Self(raw.to_owned()))
     }
 
     /// Borrow the validated name.
@@ -459,9 +530,11 @@ pub fn identity_hex(canonical_dir: &std::path::Path) -> String {
 /// * **Distinct** — two projects sharing a friendly name but living at different
 ///   canonical paths get different suffixes, so they never share a cache slot.
 ///
-/// `base` is the already-[`sanitize_cargo_name`]d friendly name; the returned
-/// value is `"<base>_<hex>"`, re-truncated so it never exceeds Cargo's 64-char
-/// name limit. The suffix uses only `[0-9a-f]`, all Cargo-valid.
+/// `base` is the friendly name, re-folded through [`CargoPackageName::sanitize`]
+/// (a fixed point on an already-sanitized name) so no caller can feed a
+/// non-kebab base; the returned value is `"<base>-<hex>"`, re-truncated so it never exceeds Cargo's 64-char
+/// name limit. The suffix uses only `[0-9a-f]`, so the join stays in cargo's
+/// kebab-case bin grammar and never trips `non_kebab_case_bins`.
 ///
 /// The FRIENDLY name is never derived from this — user-facing artifact names and
 /// messages keep the plain project name; only the internal crate identity carries
@@ -471,15 +544,16 @@ pub fn crate_identity(base: &str, canonical_dir: &std::path::Path) -> CrateIdent
     let digest = identity_hex(canonical_dir);
     let hex = digest.get(..CRATE_IDENTITY_HEX_LEN).unwrap_or(&digest);
 
-    // Reserve room for `_<hex>` under the 64-char ceiling so the join never
+    // Reserve room for `-<hex>` under the 64-char ceiling so the join never
     // produces an over-long (Cargo-rejected) name; trim the base, never the hash.
-    let max_base = 64usize.saturating_sub(CRATE_IDENTITY_HEX_LEN + 1);
-    let mut base_trunc = base;
+    let base = CargoPackageName::sanitize(base);
+    let max_base = CARGO_NAME_MAX_LEN.saturating_sub(CRATE_IDENTITY_HEX_LEN + 1);
+    let mut base_trunc = base.as_str();
     if base_trunc.len() > max_base {
         base_trunc = base_trunc.get(..max_base).unwrap_or(base_trunc);
     }
     let base_trunc = base_trunc.trim_end_matches('-');
-    CrateIdentity(format!("{base_trunc}_{hex}"))
+    CrateIdentity(format!("{base_trunc}-{hex}"))
 }
 
 /// A manifest project's crate identity: its sanitized name joined with the
@@ -5400,9 +5474,14 @@ mod sanitize_cargo_name_tests {
         assert!(result.len() <= 64);
     }
 
+    // Cargo lints a `_` in a binary name as `non_kebab_case_bins`; the emitted
+    // crate's bin target is inferred from the package name, so `_` folds to `-`.
     #[test]
-    fn valid_name_with_underscores() {
-        assert_eq!(sanitize_cargo_name("my_app"), "my_app");
+    fn underscores_fold_to_hyphens() {
+        assert_eq!(sanitize_cargo_name("my_app"), "my-app");
+        assert_eq!(sanitize_cargo_name("my__app"), "my-app");
+        assert_eq!(sanitize_cargo_name("my_-_app"), "my-app");
+        assert_eq!(sanitize_cargo_name("_my_app_"), "my-app");
     }
 
     #[test]
@@ -5411,17 +5490,13 @@ mod sanitize_cargo_name_tests {
         assert_eq!(sanitize_cargo_name("a!!b"), "a-b");
     }
 
-    // Issue #2981's exact regression target: a purely-underscore name. `_`
-    // alone is the Rust underscore token, not a legal identifier, so it is
-    // guarded as defense in depth. Multi-underscore names (`__`, `___`) are
-    // legal identifiers and Cargo (1.98.1, verified with `cargo new`/`cargo
-    // build`) accepts them unmodified — pass through untouched, not silently
-    // rewritten into a name Cargo never actually rejected.
+    // A purely-underscore name folds to nothing but separators, so it takes
+    // the fallback name.
     #[test]
     fn all_underscore_name_is_handled() {
-        assert_eq!(sanitize_cargo_name("_"), "_-app");
-        assert_eq!(sanitize_cargo_name("__"), "__");
-        assert_eq!(sanitize_cargo_name("___"), "___");
+        assert_eq!(sanitize_cargo_name("_"), "ipe-app");
+        assert_eq!(sanitize_cargo_name("__"), "ipe-app");
+        assert_eq!(sanitize_cargo_name("___"), "ipe-app");
     }
 
     // `test` is not a Rust keyword and was NOT in any prior guard list, but
@@ -5443,7 +5518,7 @@ mod sanitize_cargo_name_tests {
         assert_eq!(sanitize_cargo_name("std"), "std");
         assert_eq!(sanitize_cargo_name("core"), "core");
         assert_eq!(sanitize_cargo_name("alloc"), "alloc");
-        assert_eq!(sanitize_cargo_name("proc_macro"), "proc_macro");
+        assert_eq!(sanitize_cargo_name("proc_macro"), "proc-macro");
     }
 
     // Class-closing property: `sanitize_cargo_name`'s output is NEVER itself
@@ -5462,6 +5537,12 @@ mod sanitize_cargo_name_tests {
             "deps",
             "examples",
             "incremental",
+            "con",
+            "nul",
+            "aux",
+            "prn",
+            "com1",
+            "lpt9",
         ]);
         let reserved: std::collections::HashSet<&str> = candidates.iter().copied().collect();
         for candidate in candidates {
@@ -5469,6 +5550,118 @@ mod sanitize_cargo_name_tests {
             assert!(
                 !reserved.contains(sanitized.as_str()),
                 "sanitize_cargo_name({candidate:?}) = {sanitized:?} still collides with a reserved name"
+            );
+        }
+    }
+
+    // The reserved decision runs on the folded output: an input that only
+    // becomes a reserved name after case folding, separator folding or
+    // truncation is still suffixed.
+    #[test]
+    fn sanitize_folds_reserved_after_normalising() {
+        assert_eq!(sanitize_cargo_name("_con_"), "con-app");
+        assert_eq!(sanitize_cargo_name("NUL"), "nul-app");
+        assert_eq!(sanitize_cargo_name("--Com1--"), "com1-app");
+        assert_eq!(sanitize_cargo_name("_test"), "test-app");
+        assert_eq!(sanitize_cargo_name("mod!"), "mod-app");
+    }
+
+    // Kebab grammar by construction: every output parses back strictly, and
+    // re-sanitizing an output is a no-op.
+    #[test]
+    fn sanitize_output_is_a_kebab_fixed_point() {
+        let long = format!("{}_x", "a".repeat(63));
+        let inputs = [
+            "my-app",
+            "My App",
+            "my_app",
+            "__",
+            "_",
+            "1game",
+            "café",
+            "mod",
+            "con",
+            "a--b",
+            "-a-",
+            "x_1",
+            "proc_macro",
+            "",
+            "!!!",
+            long.as_str(),
+        ];
+        for input in inputs {
+            let once = sanitize_cargo_name(input);
+            assert_eq!(
+                super::CargoPackageName::parse(&once).map(super::CargoPackageName::into_inner),
+                Ok(once.clone()),
+                "sanitize({input:?}) = {once:?} is not a strict kebab name"
+            );
+            assert_eq!(
+                sanitize_cargo_name(&once),
+                once,
+                "sanitize is not idempotent on {once:?}"
+            );
+        }
+    }
+
+    // The strict constructor turns back every spelling outside the kebab
+    // grammar with the rule it breaks, and accepts nothing it would lint.
+    #[test]
+    fn cargo_package_name_refuses_non_kebab() {
+        use super::{CargoNameError, CargoPackageName};
+        let refused: &[(&str, CargoNameError)] = &[
+            ("", CargoNameError::Empty),
+            ("my_app", CargoNameError::BadChar { at: 2 }),
+            ("MyApp", CargoNameError::BadChar { at: 0 }),
+            ("my app", CargoNameError::BadChar { at: 2 }),
+            ("café", CargoNameError::BadChar { at: 3 }),
+            ("-app", CargoNameError::DashRun),
+            ("app-", CargoNameError::DashRun),
+            ("my--app", CargoNameError::DashRun),
+            ("1game", CargoNameError::LeadingDigit),
+            ("test", CargoNameError::Reserved),
+            ("mod", CargoNameError::Reserved),
+            ("con", CargoNameError::Reserved),
+            ("build", CargoNameError::Reserved),
+        ];
+        for (raw, why) in refused {
+            assert_eq!(CargoPackageName::parse(raw), Err(*why), "{raw:?}");
+        }
+        assert_eq!(
+            CargoPackageName::parse(&"a".repeat(65)),
+            Err(CargoNameError::TooLong)
+        );
+        let longest = "a".repeat(64);
+        for ok in [
+            "my-app",
+            "a",
+            "app-1game",
+            "x1-2y",
+            "con-app",
+            longest.as_str(),
+        ] {
+            assert_eq!(
+                CargoPackageName::parse(ok).map(CargoPackageName::into_inner),
+                Ok(ok.to_owned())
+            );
+        }
+    }
+
+    // Every `CrateName` arm renders a kebab-case name, the fixed ones included.
+    #[test]
+    fn every_crate_name_arm_is_kebab() {
+        use super::{CargoPackageName, CrateName};
+        let arms = [
+            CrateName::SingleFile,
+            CrateName::Test,
+            CrateName::Pinned(CargoPackageName::sanitize("My_Pinned App")),
+            CrateName::Identity(super::crate_identity("my_app", std::path::Path::new("/p"))),
+        ];
+        for arm in arms {
+            assert!(
+                CargoPackageName::parse(arm.as_str()).is_ok(),
+                "{:?} renders a non-kebab name",
+                arm.as_str()
             );
         }
     }
@@ -5516,11 +5709,11 @@ mod crate_identity_tests {
         let identity = crate_identity("my-app", Path::new("/tmp/one"));
         let id = identity.as_str();
         assert!(
-            id.starts_with("my-app_"),
+            id.starts_with("my-app-"),
             "identity must keep the friendly base as its prefix, got {id:?}"
         );
         // Suffix is exactly the fixed-width lowercase-hex digest.
-        let suffix = id.rsplit('_').next().unwrap_or_default();
+        let suffix = id.rsplit('-').next().unwrap_or_default();
         assert_eq!(suffix.len(), CRATE_IDENTITY_HEX_LEN);
         assert!(
             suffix
@@ -5538,6 +5731,24 @@ mod crate_identity_tests {
         let identity = crate_identity(&long_base, Path::new("/tmp/x"));
         let id = identity.as_str();
         assert!(id.len() <= 64, "identity {} chars exceeds 64", id.len());
-        assert!(id.ends_with(&format!("_{}", id.rsplit('_').next().unwrap_or_default())));
+        assert!(id.ends_with(&format!("-{}", id.rsplit('-').next().unwrap_or_default())));
+    }
+
+    // The identity is the emitted `[package] name` and inferred bin name, so it
+    // must sit in cargo's kebab grammar under 64 bytes for any base, a
+    // non-sanitized one included.
+    #[test]
+    fn crate_identity_joins_with_dash_and_stays_64() {
+        let long = "b_".repeat(60);
+        for base in ["my_app", "my-app", "_", "MyApp", long.as_str(), "1game"] {
+            let identity = crate_identity(base, Path::new("/tmp/one"));
+            let id = identity.as_str();
+            assert!(id.len() <= 64, "{id:?} exceeds 64 bytes");
+            assert_eq!(
+                super::CargoPackageName::parse(id).map(super::CargoPackageName::into_inner),
+                Ok(id.to_owned()),
+                "identity {id:?} for base {base:?} is not kebab-case"
+            );
+        }
     }
 }

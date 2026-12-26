@@ -1739,7 +1739,7 @@ fn copy_native_artifact(
     manifest: Option<&project::ProjectManifest>,
 ) -> Result<PathBuf, CliError> {
     // LOCATE the built binary by its emitted crate identity (the hashed
-    // `<friendly>_<hash>` cargo actually produces); DELIVER it under the plain
+    // `<friendly>-<hash>` cargo actually produces); DELIVER it under the plain
     // friendly project name, so the user-facing artifact stays `out/bin/<name>`
     // regardless of the internal per-project identity hash.
     let bin_name = emitted_bin_filename(out_dir)?;
@@ -2326,7 +2326,7 @@ pub fn release_pipeline(
                 )?;
 
                 // Cargo names the built binary after the emitted crate IDENTITY (the
-                // path-uniquified `<friendly>_<hash>`), so the artifact is LOCATED by that
+                // path-uniquified `<friendly>-<hash>`), so the artifact is LOCATED by that
                 // identity; it is delivered under the plain FRIENDLY name so the hash the
                 // crate carries only to own a unique shared-target slot never leaks into a
                 // distributed filename.
@@ -4232,11 +4232,12 @@ fn exec_program(program: &Path, args: &[std::ffi::OsString]) -> Result<(), CliEr
 ///
 /// The `[package] name` lets `ipe dev run` / `ipe release run` / `ipe test` locate the correct
 /// built binary — cargo names the binary artifact after the crate, so this is
-/// the per-project path-uniquified identity (`<friendly>_<hash>`), NOT the
-/// user-facing friendly name. The name must be a quoted plain file name
-/// (letters, digits, `_`, `-`) under `[package]`, so it joins onto a target
-/// directory as one path component. For a user-facing artifact filename or
-/// message use [`friendly_artifact_name`], which never carries the hash.
+/// the per-project path-uniquified identity (`<friendly>-<hash>`), NOT the
+/// user-facing friendly name. The name must be a quoted kebab-case package
+/// name ([`ipe_backend_rust::CargoPackageName::parse`]) under `[package]`, so
+/// it joins onto a target directory as one path component and is exactly the
+/// bin name cargo builds without a `non_kebab_case_bins` warning. For a
+/// user-facing artifact filename or message use [`friendly_artifact_name`], which never carries the hash.
 ///
 /// # Errors
 ///
@@ -4262,14 +4263,9 @@ pub fn emitted_bin_name(crate_dir: &Path) -> Result<String, CliError> {
 }
 
 /// The `[package] name` of an emitted `Cargo.toml`, when it is one quoted
-/// plain file name.
+/// kebab-case package name.
 fn emitted_package_name(manifest: &str) -> Option<&str> {
-    let plain = |value: &str| {
-        !value.is_empty()
-            && value
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-    };
+    let plain = |value: &str| ipe_backend_rust::CargoPackageName::parse(value).is_ok();
     let mut in_package = false;
     for line in manifest.lines().map(str::trim) {
         if line.starts_with('[') {
@@ -6454,9 +6450,17 @@ mod help_on_misuse_tests {
             super::emitted_bin_name(dir.path())
         };
         assert_eq!(
-            named("[package]\nname = \"shop_ab12-cd\"\n").expect("plain name"),
-            "shop_ab12-cd"
+            named("[package]\nname = \"shop-ab12cd34\"\n").expect("plain name"),
+            "shop-ab12cd34"
         );
+        // A name cargo lints as `non_kebab_case_bins` is no emitted identity.
+        for non_kebab in ["shop_ab12-cd", "Shop-ab12", "shop--ab12", "-shop", "1shop"] {
+            let got = named(&format!("[package]\nname = \"{non_kebab}\"\n"));
+            assert!(
+                matches!(got, Err(CliError::Usage(_))),
+                "{non_kebab:?} is not a kebab-case package name: {got:?}"
+            );
+        }
         assert_eq!(
             named("[dependencies]\nname = \"dep\"\n[package]\nname = \"app\"\n")
                 .expect("package name"),

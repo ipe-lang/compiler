@@ -23,7 +23,9 @@ use ipe_runtime_rust::csp::{BundleWorker, ContentSecurityPolicy};
 use ipe_runtime_rust::encoding::{BundlePath, FrameOriginEntries, MountBase, ServerOrigins};
 
 use crate::EmitCtx;
+use crate::crate_refs;
 use crate::crate_specs::{self, TokioFeature};
+use crate::dependency_req::DependencyReq;
 use crate::emit_expr::emit_func;
 use crate::emit_types::{emit_enum, emit_record_struct, emit_row_witnesses};
 use crate::items::Items;
@@ -3556,7 +3558,8 @@ fn assemble_project_text(
                     detail: "no src/main.rs in the assembled file set".to_owned(),
                 })?;
             main.push_str("\nmod ffi;\n");
-            cargo_toml = ffi_cargo_toml(&cargo_toml, ctx)?;
+            cargo_toml =
+                ffi_dependencies_cargo_toml(&cargo_toml, &named_ffi_dep_lines(ffi, &files))?;
         }
         // Co-located WASI shares this native emission; its wasip1 link needs the
         // mold-escaping target-scoped config the browser wasm emit also carries.
@@ -3809,14 +3812,6 @@ fn assemble_project_text(
         }
         mod_rs
     };
-    // Foreign-crate FFI: the bound crates' pinned [dependencies] lines (exact
-    // versions + effective feature sets, pre-merged by the driver).
-    let ffi_dep_lines = if ctx.uses_ffi {
-        Some(ffi_emit(ctx)?.dep_lines.as_slice())
-    } else {
-        None
-    };
-    let cargo_toml = vendored_dependencies(&cargo_toml, &declared, ffi_dep_lines)?;
 
     let mut files = BTreeMap::new();
     // The emitted Rust source files: `src/main.rs` always, plus one
@@ -3879,6 +3874,15 @@ fn assemble_project_text(
     if ctx.target == ipe_ir::Target::WasmWasi {
         insert_wasi_linker_config(&mut files)?;
     }
+    // Foreign-crate FFI: the bound crates' pinned [dependencies] lines (exact
+    // versions + effective feature sets, pre-merged by the driver), read after
+    // the wrapper shake so only crates the emitted sources name are declared.
+    let ffi_dep_lines = if ctx.uses_ffi {
+        Some(named_ffi_dep_lines(ffi_emit(ctx)?, &files))
+    } else {
+        None
+    };
+    let cargo_toml = vendored_dependencies(&cargo_toml, &declared, ffi_dep_lines.as_deref())?;
     let cargo_toml = apply_cargo_name(&cargo_toml, &safe_name);
     let assets = install_assets(&ctx.served_install, &files)?;
     Ok(EmittedProject {
@@ -6095,15 +6099,37 @@ fn json_string(s: &str) -> String {
     out
 }
 
-/// Append the bound FFI crates' pinned `[dependencies]` lines (driver-merged,
-/// exact versions, effective feature sets) to the `[dependencies]` table.
+/// The bound crates' `dep_lines` whose crate the emitted Rust still names.
 ///
-/// # Errors
-///
-/// [`Diagnostic::CompilerBug`] when the FFI emission inputs are absent while
-/// the program uses FFI, or when the manifest anchor drifted.
-fn ffi_cargo_toml(base: &str, ctx: &EmitCtx) -> DResult<String> {
-    ffi_dependencies_cargo_toml(base, &ffi_emit(ctx)?.dep_lines)
+/// The wrapper shake removes every wrapper the program does not reach, so a
+/// crate only those wrappers named is no longer used, and cargo's
+/// `unused_dependencies` lint reports a declared crate nothing names. A line
+/// stays when its key has no recorded lib identifier, or when an emitted
+/// source outside the vendored runtime may name one of its identifiers (the
+/// over-approximating [`crate_refs::crate_references`] scan); the vendored
+/// runtime's own crates are declared by the base manifest. A source that
+/// does not lex keeps every line, so a crate in use is never dropped.
+fn named_ffi_dep_lines(ffi: &crate::FfiEmit, files: &BTreeMap<RelPath, String>) -> Vec<String> {
+    let mut named = std::collections::BTreeSet::new();
+    let emitted = files.iter().filter(|(path, _)| {
+        let path = path.as_str();
+        path.ends_with(".rs") && !path.starts_with("src/ipe_runtime/")
+    });
+    for (_, text) in emitted {
+        match crate_refs::crate_references(text) {
+            Ok(refs) => named.extend(refs),
+            Err(crate_refs::Unlexable) => return ffi.dep_lines.clone(),
+        }
+    }
+    ffi.dep_lines
+        .iter()
+        .filter(|line| {
+            dependency_key(line)
+                .and_then(|key| ffi.dep_idents.get(key))
+                .is_none_or(|idents| idents.iter().any(|ident| named.contains(ident)))
+        })
+        .cloned()
+        .collect()
 }
 
 /// The FFI emission inputs of a program that lowers a foreign-wrapper call.
@@ -6113,7 +6139,7 @@ fn ffi_cargo_toml(base: &str, ctx: &EmitCtx) -> DResult<String> {
 /// Returns [`Diagnostic::CompilerBug`] when the driver supplied none.
 fn ffi_emit<'c>(ctx: &'c EmitCtx<'_>) -> DResult<&'c crate::FfiEmit> {
     ctx.ffi.as_ref().ok_or_else(|| Diagnostic::CompilerBug {
-        where_: "ipe_backend_rust::project::ffi_cargo_toml",
+        where_: "ipe_backend_rust::project::ffi_emit",
         detail: "program lowers foreign-wrapper calls but the driver supplied no FFI \
                  emission inputs (RustBackend::with_ffi)"
             .to_owned(),
@@ -6122,13 +6148,14 @@ fn ffi_emit<'c>(ctx: &'c EmitCtx<'_>) -> DResult<&'c crate::FfiEmit> {
 
 /// The vendored manifest's dependency tail: the crates of the declared
 /// [`MOD_APPENDS`] rows, then the bound FFI crates. The rows go first so a
-/// bound crate of the same name reuses the row's entry instead of declaring
-/// the key twice.
+/// bound crate of the same name merges into the row's entry instead of
+/// declaring the key twice.
 ///
 /// # Errors
 ///
-/// Returns [`Diagnostic::CompilerBug`] when an anchor is absent or a
-/// dependency key would be declared twice.
+/// Returns [`Diagnostic::CompilerBug`] when an anchor is absent, a
+/// dependency key would be declared twice, or a bound crate and a row's
+/// crate admit no one entry.
 fn vendored_dependencies(
     base: &str,
     rows: &[&ModAppend],
@@ -6141,55 +6168,119 @@ fn vendored_dependencies(
     }
 }
 
-/// Append the bound FFI crates' `dep_lines` to `base`.
+/// Join the bound FFI crates' `dep_lines` to `base`, one entry per key.
+///
+/// A key no dependency table of `base` declares is appended to
+/// `[dependencies]`. A key `[dependencies]` already declares (a template
+/// crate, a module row's crate) is merged into that entry by
+/// [`DependencyReq::absorb`]: the bound crate's exact pin replaces the base
+/// requirement it satisfies and the feature sets union, so neither the
+/// runtime nor the wrapper loses the version or feature it was built
+/// against. A key only another dependency table declares (a
+/// `[target.'cfg(…)'.dependencies]` one) is checked against that entry the
+/// same way, then appended to `[dependencies]`, which cargo unifies with it.
+/// An optional `[dependencies]` entry stays optional, since `[features]` may
+/// name it as `dep:<key>`, and is switched on through `default`.
 ///
 /// # Errors
 ///
-/// Returns [`Diagnostic::CompilerBug`] when an anchor is absent.
+/// Returns [`Diagnostic::CompilerBug`] when an anchor is absent, a line is
+/// outside the shapes [`DependencyReq`] reads, an optional entry sits
+/// outside `[dependencies]`, or a bound pin and a base entry admit no one
+/// crate (a version outside the base requirement, or a path against a
+/// registry crate): `ipe` refuses the manifest rather than emit one whose
+/// wrapper or runtime builds against a crate it was not written for.
 fn ffi_dependencies_cargo_toml(base: &str, dep_lines: &[String]) -> DResult<String> {
     const WHERE: &str = "ipe_backend_rust::project::ffi_cargo_toml";
-    // Keys the base manifest already declares under a `[...dependencies]`
-    // table: re-declaring one (uuid's transitive `futures-util`, say) is a
-    // hard `cargo` duplicate-key error, so those lines are skipped — the
-    // base pin governs and cargo's resolver unifies the shared graph. A key
-    // the base declares `optional` is off unless a feature turns it on, so a
-    // bound crate of that name is switched on through `default` (`dep:`
-    // enables the crate alone, never the runtime feature of the same name).
-    let mut base_keys: std::collections::BTreeMap<&str, bool> = std::collections::BTreeMap::new();
-    let mut in_deps = false;
-    for raw in base.lines() {
-        let line = raw.trim();
-        if line.starts_with('[') {
-            in_deps = line.contains("dependencies");
-            continue;
-        }
-        if in_deps && let Some((name, value)) = line.split_once('=') {
-            let optional = value
-                .split([',', '{', '}'])
-                .any(|field| field.split_whitespace().collect::<String>() == "optional=true");
-            base_keys.insert(name.trim(), optional);
-        }
-    }
+    const HEADER: &str = "[dependencies]";
+    let bug = |detail: String| Diagnostic::CompilerBug {
+        where_: WHERE,
+        detail,
+    };
+    let mut manifest = base.to_owned();
     let mut dep_block = String::new();
     let mut turned_on: Vec<&str> = Vec::new();
     for line in dep_lines {
-        let key = line.split('=').next().unwrap_or(line).trim();
-        match base_keys.get(key) {
-            Some(true) => turned_on.push(key),
-            Some(false) => {}
-            None => {
-                dep_block.push_str(line);
-                dep_block.push('\n');
+        let (key, bound) = DependencyReq::parse_entry(line)
+            .map_err(|why| bug(format!("FFI dependency line `{line}`: {why}")))?;
+        let mut in_place = None;
+        for entry in dependency_entries(&manifest, key) {
+            let (_, declared) = DependencyReq::parse_entry(&entry.text)
+                .map_err(|why| bug(format!("manifest dependency line `{}`: {why}", entry.text)))?;
+            let merged = declared.absorb(&bound).map_err(|why| {
+                bug(format!(
+                    "the bound crate `{key}` cannot share the manifest's `{}` entry `{}`: {why}",
+                    entry.header, entry.text
+                ))
+            })?;
+            match (entry.header == HEADER, declared.is_optional()) {
+                (true, optional) => {
+                    if optional {
+                        turned_on.push(key);
+                    }
+                    in_place = Some((entry.start, entry.end, merged.render(key)));
+                }
+                (false, true) => {
+                    return Err(bug(format!(
+                        "`{key}` is optional in `{}`, which no `dep:` feature can switch on \
+                         alongside a `[dependencies]` entry",
+                        entry.header
+                    )));
+                }
+                (false, false) => {}
             }
+        }
+        if let Some((start, end, merged)) = in_place {
+            let drift = || bug(format!("`{key}` entry is not on a char boundary"));
+            let head = manifest.get(..start).ok_or_else(drift)?;
+            let tail = manifest.get(end..).ok_or_else(drift)?;
+            manifest = format!("{head}{merged}{tail}");
+        } else {
+            dep_block.push_str(line);
+            dep_block.push('\n');
         }
     }
     dep_block.push('\n');
-    let base = turned_on
-        .into_iter()
-        .try_fold(base.to_owned(), |toml, key| {
-            promote_default_feature(&toml, &format!("dep:{key}"), WHERE)
-        })?;
-    append_dependencies(&base, &dep_block, WHERE)
+    let manifest = turned_on.into_iter().try_fold(manifest, |toml, key| {
+        promote_default_feature(&toml, &format!("dep:{key}"), WHERE)
+    })?;
+    append_dependencies(&manifest, &dep_block, WHERE)
+}
+
+/// One entry line of a dependency table: the table's header, the line's
+/// byte span (without its newline), and its text.
+struct DependencyEntry {
+    header: String,
+    start: usize,
+    end: usize,
+    text: String,
+}
+
+/// Every entry declaring `key` in any table of `manifest` whose header names
+/// `dependencies` (`[dependencies]`, a target table, dev or build tables).
+fn dependency_entries(manifest: &str, key: &str) -> Vec<DependencyEntry> {
+    let mut entries = Vec::new();
+    let mut table: Option<&str> = None;
+    let mut offset = 0_usize;
+    for line in manifest.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        let text = line.trim_end_matches(['\n', '\r']);
+        if text.trim_start().starts_with('[') {
+            let header = text.trim();
+            table = header.contains("dependencies").then_some(header);
+        } else if let Some(header) = table
+            && dependency_key(text) == Some(key)
+        {
+            entries.push(DependencyEntry {
+                header: header.to_owned(),
+                start,
+                end: start + text.len(),
+                text: text.to_owned(),
+            });
+        }
+    }
+    entries
 }
 
 /// Emit the `into_sql_param` impl for `SqlValue` and `into_field_param` impl
@@ -6302,7 +6393,8 @@ mod tests {
         wasm_runtime_bindings, web_cargo_toml, websocket_cargo_toml, wrapper_call_paths,
     };
     use super::{
-        MOD_APPENDS, ModAppend, append_dependencies, dependency_keys, vendored_dependencies,
+        MOD_APPENDS, ModAppend, append_dependencies, dependency_keys, named_ffi_dep_lines,
+        vendored_dependencies,
     };
     use crate::DbDriver;
     use crate::crate_specs;
@@ -7247,8 +7339,10 @@ mod tests {
         let lines = vec![r#"regex = "=1.11.1""#.to_owned()];
         let out = vendored_dependencies(CARGO_TOML, &rows, Some(&lines));
         assert!(
-            out.as_ref().is_ok_and(|m| declarations(m, "regex") == 1),
-            "regex declared exactly once: {out:?}"
+            out.as_ref()
+                .is_ok_and(|m| declarations(m, "regex") == 1
+                    && m.lines().any(|l| l == r#"regex = "=1.11.1""#)),
+            "regex declared exactly once, at the bound pin: {out:?}"
         );
     }
 
@@ -7256,24 +7350,26 @@ mod tests {
     /// `default`, never dropped while its feature stays off.
     #[test]
     fn a_bound_crate_the_base_declares_optional_is_turned_on() {
-        for key in [
-            "base64",
-            "futures-util",
-            "percent-encoding",
-            "serde_urlencoded",
+        for (key, pin) in [
+            ("base64", "0.22.1"),
+            ("futures-util", "0.3.31"),
+            ("percent-encoding", "2.3.1"),
+            ("serde_urlencoded", "0.7.1"),
         ] {
             assert!(
                 CARGO_TOML.lines().any(|l| l.starts_with(&format!("{key} = {{"))
                     && l.contains("optional = true")),
                 "the template declares `{key}` optional"
             );
-            let lines = vec![format!(r#"{key} = "=0.1.0""#)];
+            let lines = vec![format!(r#"{key} = "={pin}""#)];
             let out = vendored_dependencies(CARGO_TOML, &[], Some(&lines));
+            let merged = format!(r#"{key} = {{ version = "={pin}", optional = true }}"#);
             assert!(
                 out.as_ref()
                     .is_ok_and(|m| default_line(m).contains(&format!("\"dep:{key}\""))
-                        && declarations(m, key) == 1),
-                "`{key}` turned on once through default: {out:?}"
+                        && declarations(m, key) == 1
+                        && m.lines().any(|l| l == merged)),
+                "`{key}` turned on once through default, at the bound pin: {out:?}"
             );
         }
         let lines = vec![r#"serde_json = "=1.0.140""#.to_owned()];
@@ -7282,8 +7378,179 @@ mod tests {
             out.as_ref().is_ok_and(
                 |m| !default_line(m).contains("dep:") && declarations(m, "serde_json") == 1
             ),
-            "a non-optional base key is reused as is: {out:?}"
+            "a non-optional base key is merged, never switched through default: {out:?}"
         );
+    }
+
+    /// The `[dependencies]` line declaring `key`, if any.
+    fn declaration<'m>(manifest: &'m str, key: &str) -> Option<&'m str> {
+        let mut in_table = false;
+        manifest.lines().find(|line| {
+            if line.starts_with('[') {
+                in_table = line.trim() == "[dependencies]";
+                return false;
+            }
+            in_table && line.split_once('=').is_some_and(|(k, _)| k.trim() == key)
+        })
+    }
+
+    /// A bound crate sharing a key with a base entry keeps its exact pin and
+    /// its features, unioned with the base's, in the one entry: a wrapper
+    /// built against `serde_json`'s `arbitrary_precision` finds it, and the
+    /// runtime keeps `preserve_order`. Default features the bound crate was
+    /// inspected with turn back on.
+    #[test]
+    fn a_bound_crate_sharing_a_base_key_keeps_its_pin_and_features() {
+        let lines = vec![
+            r#"serde_json = { version = "=1.0.140", features = ["arbitrary_precision"] }"#
+                .to_owned(),
+            r#"chrono = { version = "=0.4.45", features = ["unstable-locales"] }"#.to_owned(),
+            r#"mimalloc = "=0.1.48""#.to_owned(),
+        ];
+        let out = vendored_dependencies(CARGO_TOML, &[], Some(&lines));
+        let manifest = out.as_deref().unwrap_or_default();
+        assert_eq!(
+            declaration(manifest, "serde_json"),
+            Some(
+                r#"serde_json = { version = "=1.0.140", features = ["arbitrary_precision", "preserve_order"] }"#
+            ),
+            "{out:?}"
+        );
+        assert_eq!(
+            declaration(manifest, "chrono"),
+            Some(r#"chrono = { version = "=0.4.45", features = ["unstable-locales"] }"#),
+            "{out:?}"
+        );
+        assert_eq!(
+            declaration(manifest, "mimalloc"),
+            Some(r#"mimalloc = { version = "=0.1.48", optional = true }"#),
+            "{out:?}"
+        );
+        assert!(
+            default_line(manifest).contains("\"dep:mimalloc\""),
+            "{out:?}"
+        );
+    }
+
+    /// A bound pin no one entry can share with the base is refused at emit
+    /// time, never dropped for the base's crate: a version outside the base
+    /// requirement (here or in a target table), a second exact pin, or a
+    /// wrapper path where the base names a registry crate.
+    #[test]
+    fn a_bound_crate_the_base_entry_cannot_share_is_refused() {
+        for line in [
+            r#"serde_json = "=0.9.10""#,
+            r#"chrono = "=0.4.44""#,
+            r#"serde = { path = "/project/wrappers/serde" }"#,
+            r#"rustix = "=0.38.44""#,
+            r#"indexmap = "=2.0.0-rc.1""#,
+        ] {
+            let lines = vec![line.to_owned()];
+            assert!(
+                matches!(
+                    vendored_dependencies(CARGO_TOML, &[], Some(&lines)),
+                    Err(ipe_diagnostics::Diagnostic::CompilerBug { .. })
+                ),
+                "{line:?} must be refused"
+            );
+        }
+    }
+
+    /// A key only a target table declares enters `[dependencies]` at the bound
+    /// pin once the target entry admits it; the target entry is left as is.
+    #[test]
+    fn a_bound_crate_a_target_table_declares_joins_dependencies() {
+        let line = r#"rustix = { version = "=1.0.8", features = ["net"] }"#;
+        let lines = vec![line.to_owned()];
+        let out = vendored_dependencies(CARGO_TOML, &[], Some(&lines));
+        let manifest = out.as_deref().unwrap_or_default();
+        assert_eq!(declaration(manifest, "rustix"), Some(line), "{out:?}");
+        assert!(
+            manifest
+                .lines()
+                .any(|l| l.starts_with("rustix = { version = \"1\", features = [\"pty\"")),
+            "the target entry stays: {out:?}"
+        );
+    }
+
+    /// The bound crates' emission inputs: one line per `(key, idents)`, the
+    /// identifiers space-separated, a key with none carrying no `dep_idents`
+    /// entry.
+    fn bound(crates: &[(&str, &str)]) -> crate::FfiEmit {
+        crate::FfiEmit {
+            dep_lines: crates
+                .iter()
+                .map(|(key, _)| format!(r#"{key} = "=1.0.0""#))
+                .collect(),
+            dep_idents: crates
+                .iter()
+                .filter(|(_, idents)| !idents.is_empty())
+                .map(|(key, idents)| {
+                    let idents = idents.split_whitespace().map(str::to_owned).collect();
+                    ((*key).to_owned(), idents)
+                })
+                .collect(),
+            ..crate::FfiEmit::default()
+        }
+    }
+
+    fn sources(files: &[(&str, &str)]) -> BTreeMap<RelPath, String> {
+        files
+            .iter()
+            .map(|(path, text)| {
+                let path = RelPath::new(*path).expect("a fixture path is relative");
+                (path, (*text).to_owned())
+            })
+            .collect()
+    }
+
+    /// A bound crate no emitted source names, once the shake removed every
+    /// wrapper naming it, leaves the manifest: cargo would report it unused.
+    /// A crate named from the wrappers, from the app's foreign types, or under
+    /// a lib identifier other than its key stays, and so does a key whose
+    /// identifiers are unknown. The vendored runtime naming a crate does not
+    /// keep the bound line: the base manifest declares the runtime's crates.
+    #[test]
+    fn a_bound_crate_no_emitted_source_names_is_dropped() {
+        let ffi = bound(&[
+            ("semver", "semver"),
+            ("async-stripe", "stripe"),
+            ("foreign-ty", "foreign_ty"),
+            ("regex-syntax", "regex_syntax"),
+            ("aho-corasick", "aho_corasick"),
+            ("unrecorded", ""),
+        ]);
+        let files = sources(&[
+            (
+                "src/ffi.rs",
+                "pub mod sv { pub fn parse(s: &str) -> ::semver::Version { todo() } \
+                 pub fn charge() -> stripe::Charge { todo() } }\npub use sv::*;\n",
+            ),
+            ("src/main.rs", "fn f(x: ::foreign_ty::T) {}\nmod ffi;\n"),
+            (
+                "src/ipe_runtime/regex.rs",
+                "use aho_corasick::AhoCorasick;\n",
+            ),
+            ("src/ffi-wrappers.json", "regex_syntax::Hir"),
+        ]);
+        assert_eq!(
+            named_ffi_dep_lines(&ffi, &files),
+            vec![
+                r#"semver = "=1.0.0""#.to_owned(),
+                r#"async-stripe = "=1.0.0""#.to_owned(),
+                r#"foreign-ty = "=1.0.0""#.to_owned(),
+                r#"unrecorded = "=1.0.0""#.to_owned(),
+            ]
+        );
+    }
+
+    /// An emitted source that does not lex proves nothing about the crates it
+    /// names, so every bound line stays.
+    #[test]
+    fn an_unlexable_source_keeps_every_bound_crate() {
+        let ffi = bound(&[("semver", "semver"), ("regex-syntax", "regex_syntax")]);
+        let files = sources(&[("src/ffi.rs", "pub fn f() { \"unterminated }\n")]);
+        assert_eq!(named_ffi_dep_lines(&ffi, &files), ffi.dep_lines);
     }
 
     /// Appending a key the `[dependencies]` table already declares, or one key
