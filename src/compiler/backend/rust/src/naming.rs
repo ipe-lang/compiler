@@ -92,9 +92,8 @@ pub fn to_camel_case(s: &str) -> String {
             }
             out.push('_');
             break;
-        } else {
-            out.push(c);
         }
+        out.push(c);
         i += 1;
     }
     out
