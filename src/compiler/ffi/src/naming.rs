@@ -6,6 +6,7 @@
 //! skew (an under-bind that link-fails) is structurally impossible.
 
 use crate::diag::WireDefect;
+use crate::pkginfo::PackageName;
 
 /// The Ipê builtin type heads a foreign nominal never re-declares or shadows.
 ///
@@ -54,6 +55,48 @@ impl RustIdent {
 impl std::fmt::Display for RustIdent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+/// The identifier emitted Rust names a bound crate by (`::<ident>::…`).
+///
+/// [`CrateLibIdent::of`] is the only constructor, so a keyword or lone `_`
+/// spelling, which no emitted path can write, is unrepresentable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrateLibIdent(RustIdent);
+
+impl CrateLibIdent {
+    /// The lib identifier of the package `name`: `recorded`, the lib-target
+    /// identifier the inspection resolved for that package, else `name` with
+    /// `-` turned into `_`.
+    ///
+    /// # Errors
+    ///
+    /// [`WireDefect::UnnameableLibIdent`] when that spelling is a Rust keyword
+    /// or the lone `_`.
+    pub fn of(name: &PackageName, recorded: Option<&RustIdent>) -> Result<Self, WireDefect> {
+        let ident = match recorded {
+            Some(ident) => ident.clone(),
+            None => RustIdent::parse(&name.as_str().replace('-', "_"))?,
+        };
+        if ident.as_str() == "_" || ipe_intern::is_rust_keyword(ident.as_str()) {
+            return Err(WireDefect::UnnameableLibIdent {
+                got: ident.as_str().to_owned(),
+            });
+        }
+        Ok(Self(ident))
+    }
+
+    /// The identifier text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    /// The identifier as a plain [`RustIdent`].
+    #[must_use]
+    pub fn into_ident(self) -> RustIdent {
+        self.0
     }
 }
 
@@ -422,37 +465,24 @@ pub fn wrapper_ref_name(fn_name: &str, recv_type: &str) -> String {
 }
 
 /// Ipê-side module name for a bound crate: `uuid` → `Rust.Uuid`.
+///
+/// A [`PackageName`] starts with an ASCII letter, so the segment is a legal
+/// module name. Two packages sharing a module name also share a module slug
+/// ([`crate::driver::FfiSlug`]), so the slug collision refusal covers both.
 #[must_use]
-pub fn rust_module_name(pkg_path: &str) -> String {
-    let clean: String = pkg_path
-        .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { '_' })
-        .collect();
-    format!("Rust.{}", capitalise_first(&clean))
+pub fn rust_module_name(name: &PackageName) -> String {
+    format!("Rust.{}", capitalised_segment(name))
 }
 
-/// Kernel-name prefix for a bound crate: `Rust_` + the capitalised crate base
-/// name, version-segment aware (`stripe-go/v82` → `Rust_Stripe_goV82`).
+/// Kernel-name prefix for a bound crate: `uuid` → `Rust_Uuid`.
 #[must_use]
-pub fn rust_kernel_name(pkg_path: &str) -> String {
-    let cap_of = |s: &str| -> String {
-        let clean: String = s
-            .chars()
-            .map(|c| if c.is_alphanumeric() { c } else { '_' })
-            .collect();
-        capitalise_first(&clean)
-    };
-    let is_version = |s: &str| -> bool {
-        s.strip_prefix('v')
-            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
-    };
-    let segs: Vec<&str> = pkg_path.split('/').filter(|s| !s.is_empty()).collect();
-    let base = match segs.as_slice() {
-        [] => "Ffi".to_owned(),
-        [.., prev, last] if is_version(last) => format!("{}{}", cap_of(prev), cap_of(last)),
-        [.., last] => cap_of(last),
-    };
-    format!("Rust_{base}")
+pub fn rust_kernel_name(name: &PackageName) -> String {
+    format!("Rust_{}", capitalised_segment(name))
+}
+
+/// `name` with `-` turned into `_` and its first letter capitalised.
+fn capitalised_segment(name: &PackageName) -> String {
+    capitalise_first(&name.as_str().replace('-', "_"))
 }
 
 /// The literal prefix that opens a per-fn wrapper region in the emitted
@@ -615,11 +645,11 @@ mod tests {
 
     #[test]
     fn module_and_kernel_names() {
-        assert_eq!(rust_module_name("uuid"), "Rust.Uuid");
-        assert_eq!(rust_module_name("serde-json"), "Rust.Serde_json");
-        assert_eq!(rust_kernel_name("uuid"), "Rust_Uuid");
-        assert_eq!(rust_kernel_name("stripe-go/v82"), "Rust_Stripe_goV82");
-        assert_eq!(rust_kernel_name(""), "Rust_Ffi");
+        let package = |raw| PackageName::parse(raw).expect("a fixture package name");
+        assert_eq!(rust_module_name(&package("uuid")), "Rust.Uuid");
+        assert_eq!(rust_module_name(&package("serde-json")), "Rust.Serde_json");
+        assert_eq!(rust_kernel_name(&package("uuid")), "Rust_Uuid");
+        assert_eq!(rust_kernel_name(&package("self")), "Rust_Self");
     }
 
     #[test]

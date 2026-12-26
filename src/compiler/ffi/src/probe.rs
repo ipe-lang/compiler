@@ -48,7 +48,7 @@ use crate::pkginfo::PkgInfo;
 /// Returned sorted and deduplicated for a deterministic probe.
 #[must_use]
 pub fn surviving_wrapper_paths(pkg: &PkgInfo, slug: &crate::driver::FfiSlug) -> Vec<String> {
-    let kernel = crate::naming::rust_kernel_name(pkg.pkg_path());
+    let kernel = crate::naming::rust_kernel_name(pkg.name_pkg());
     let mut paths: Vec<String> = crate::bindings::surviving_ref_names(pkg)
         .iter()
         .map(|ref_name| {
@@ -249,7 +249,7 @@ mod tests {
                 "effect": "fallible"
             }]),
         );
-        let kernel = crate::naming::rust_kernel_name(pkg.pkg_path());
+        let kernel = crate::naming::rust_kernel_name(pkg.name_pkg());
         let expected: Vec<String> = crate::bindings::surviving_ref_names(&pkg)
             .iter()
             .map(|r| {

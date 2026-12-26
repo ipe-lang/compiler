@@ -6,7 +6,8 @@
 //! `match_`) emits under that slug and is called by its lib identifier; the
 //! refusal tests prove two crates folding to one slug are refused with
 //! IPE-F4416, the first kept, and that a package spelling the reserved
-//! asserted-shim namespace is refused before anything is cached. Under
+//! asserted-shim namespace, or whose lib identifier no emitted path can write,
+//! is refused before anything is cached. Under
 //! `IPE_E2E=1` the emitted crate builds against the real `Match` crate and
 //! runs, called both by an asserted path and through the imported binding.
 //!
@@ -19,10 +20,16 @@ use std::path::{Path, PathBuf};
 
 use ipe::RootFixture;
 use ipe::project_root::SourceTree;
+use ipe_ffi::diag::{Diagnostic, WireDefect};
 use ipe_ffi::driver::{FfiCache, install_from_inspection};
 
 /// An inspection document for package `name` with one free function `f: i64 -> i64`.
 fn inspection(name: &str) -> String {
+    inspection_with_lib(name, &name.replace('-', "_"))
+}
+
+/// [`inspection`] of a package `name` whose lib target is `lib`.
+fn inspection_with_lib(name: &str, lib: &str) -> String {
     serde_json::json!({
         "pkg": name,
         "name": name,
@@ -34,7 +41,7 @@ fn inspection(name: &str) -> String {
             "effect": "pure"
         }],
         "errors": [],
-        "transitiveDeps": [{"ident": name.replace('-', "_"), "name": name, "version": "0.1.0"}]
+        "transitiveDeps": [{"ident": lib, "name": name, "version": "0.1.0"}]
     })
     .to_string()
 }
@@ -246,4 +253,35 @@ fn a_package_in_the_asserted_shim_namespace_is_refused_before_caching() {
         cached.iter().all(|name| !name.starts_with("ipe_asserted")),
         "nothing is cached under the reserved namespace: {cached:?}"
     );
+}
+
+/// A crate whose lib identifier is a Rust keyword or `_`, by its package name
+/// or by its declared lib target, is refused before any artifact is cached:
+/// no emitted call could name it.
+#[test]
+#[allow(clippy::expect_used)] // test fixture: a failed write IS the failure
+fn a_crate_with_an_unnameable_lib_identifier_is_refused_before_caching() {
+    for (package, lib) in [
+        ("match", "match"),
+        ("gen", "gen"),
+        ("self", "self"),
+        ("foo", "gen"),
+        ("foo", "_"),
+    ] {
+        let fixture = RootFixture::main(MAIN_IPE).expect("the fixture project resolves");
+        let cache = FfiCache::at_project_root(fixture.path());
+        let refused = install_from_inspection(&cache, &inspection_with_lib(package, lib));
+        assert!(
+            matches!(
+                &refused,
+                Err(Diagnostic::WireMalformed {
+                    defect: WireDefect::UnnameableLibIdent { got },
+                    ..
+                }) if got == lib
+            ),
+            "package `{package}` with lib `{lib}`: {refused:?}"
+        );
+        let cached = cached_names(fixture.path());
+        assert!(cached.is_empty(), "nothing is cached: {cached:?}");
+    }
 }

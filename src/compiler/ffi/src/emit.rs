@@ -336,7 +336,7 @@ pub fn emit_ipei(
     transparent: &std::collections::BTreeMap<String, TransparentType>,
 ) -> String {
     use std::fmt::Write;
-    let module = crate::naming::rust_module_name(pkg.pkg_path());
+    let module = crate::naming::rust_module_name(pkg.name_pkg());
     let mut out = format!("module {module} exposing (..)\n\n");
     let sigs: Vec<(String, String)> = pkg
         .fns()
@@ -454,8 +454,8 @@ pub fn transparent_type_json(t: &TransparentType) -> serde_json::Value {
 /// read).
 #[must_use]
 pub fn emit_kernel_json(pkg: &PkgInfo) -> String {
-    let module = crate::naming::rust_module_name(pkg.pkg_path());
-    let kernel = crate::naming::rust_kernel_name(pkg.pkg_path());
+    let module = crate::naming::rust_module_name(pkg.name_pkg());
+    let kernel = crate::naming::rust_kernel_name(pkg.name_pkg());
     let functions: Vec<serde_json::Value> = pkg
         .fns()
         .iter()

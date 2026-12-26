@@ -851,6 +851,12 @@ pub enum WireDefect {
         /// The offending name.
         got: String,
     },
+    /// A crate lib identifier emitted Rust cannot write: a keyword or the
+    /// lone `_`.
+    UnnameableLibIdent {
+        /// The lib identifier.
+        got: String,
+    },
     /// A module path segment that is not a legal Rust identifier path.
     InvalidModulePath {
         /// The offending path.
@@ -1092,6 +1098,13 @@ impl fmt::Display for UnsanitizedWireDefect<'_> {
                     f,
                     "{got:?} is not a legal field selector (a field identifier or a decimal \
                      tuple index)"
+                )
+            }
+            WireDefect::UnnameableLibIdent { got } => {
+                write!(
+                    f,
+                    "{got:?} is a Rust keyword or `_`, so emitted code cannot name the crate; \
+                     wrap it in a local wrapper crate whose library has a different name"
                 )
             }
             WireDefect::InvalidPkgPath { got } => {
