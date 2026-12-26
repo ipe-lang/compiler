@@ -39,11 +39,14 @@ use ctor_clause::{
 ///
 /// Every resolution point records the occurrence it resolved into `names` as
 /// it resolves it, so the index and the canonical module come from one pass.
-struct ResolveCx<'a> {
+pub(crate) struct ResolveCx<'a> {
     /// The build's symbol table.
-    interner: &'a mut Interner,
+    pub(crate) interner: &'a mut Interner,
     /// The recorder of every resolved name occurrence.
-    names: &'a mut NameSink,
+    pub(crate) names: &'a mut NameSink,
+    /// The module's next synthetic span, shared by every rewrite so no two
+    /// synthesised nodes of one module take the same span.
+    pub(crate) syn_next: u32,
 }
 
 /// The most `did you mean` names attached to an unresolved name, so a wall of
@@ -3282,7 +3285,11 @@ fn canonicalise_with_env(
     // it lowers as its kernel at every call site — so it is skipped here, exactly
     // as a kernel-qualifier member is never a compiled def.
     let mut defs = Vec::with_capacity(m.values.len() + synth_ctor_defs.len());
-    let mut cx = ResolveCx { interner, names };
+    let mut cx = ResolveCx {
+        interner,
+        names,
+        syn_next: SYN_SPAN_BASE,
+    };
     for v in &m.values {
         if kernel_aliases.contains_key(&v.value.name.value) {
             continue;
@@ -4008,6 +4015,7 @@ fn canonicalise_codec_auto(
     span: Span,
     env: &Env,
     interner: &mut Interner,
+    syn_next: &mut u32,
 ) -> DResult<Option<canon::Expr_>> {
     let src::Expr_::VarQual(qualifier, member) = &callee.value else {
         return Ok(None);
@@ -4043,10 +4051,12 @@ fn canonicalise_codec_auto(
     // Every synthesised node therefore needs its OWN span — sharing the call span
     // across the many nodes the derive mints would collapse them to one region
     // entry and mislower. `SynSpan` hands out fresh, unique spans in a high byte
-    // range that no real source offset reaches, seeded from the call site so two
-    // `auto` calls in one module never overlap.
-    let mut sg = SynSpan::seeded(span);
-    derive_record_codec("", fields, &mut sg, env, interner).map(Some)
+    // range that no real source offset reaches, drawn from the module's one
+    // counter so no two rewrites overlap.
+    let mut sg = SynSpan::resume(*syn_next, span);
+    let node = derive_record_codec("", fields, &mut sg, env, interner)?;
+    *syn_next = sg.finish()?;
+    Ok(Some(node))
 }
 
 /// A generator of unique synthetic spans for the nodes a canon rewrite mints.
@@ -4055,9 +4065,9 @@ fn canonicalise_codec_auto(
 /// synthesised nodes sharing a span collide (only one type survives) and lower
 /// then reads the wrong arrow shape. Each fresh span is a distinct, zero-content
 /// byte range placed above `SYN_SPAN_BASE` — beyond any real file's length — so
-/// it cannot alias a source span. A per-call seed keeps distinct `auto` sites in
-/// disjoint ranges.
-struct SynSpan {
+/// it cannot alias a source span. One counter per module keeps every rewrite's
+/// spans disjoint.
+pub(crate) struct SynSpan {
     next: u32,
     /// The real call-site span, used only as the location of a fail-closed
     /// diagnostic (synthetic node spans are content-free and point at nothing).
@@ -4069,25 +4079,35 @@ struct SynSpan {
 const SYN_SPAN_BASE: u32 = 0xF000_0000;
 
 impl SynSpan {
-    const fn seeded(call: Span) -> Self {
-        // Offset each call site into its own sub-range (bounded stride, saturating
-        // so it can never wrap below the base) to keep multiple derives disjoint.
-        let seed = SYN_SPAN_BASE.saturating_add((call.lo & 0x000F_FFFF).saturating_mul(64));
-        Self {
-            next: seed,
-            diag: call,
-        }
+    /// Continue the module's counter for the rewrite at `call`.
+    pub(crate) const fn resume(next: u32, call: Span) -> Self {
+        Self { next, diag: call }
     }
 
     /// A fresh unique span. Content-free (`[n, n]`); its only role is to be a
     /// distinct region key.
-    const fn fresh(&mut self) -> Span {
+    pub(crate) const fn fresh(&mut self) -> Span {
         let n = self.next;
-        // Saturating: an exhausted generator reuses the ceiling rather than
-        // wrapping into the source range — a pathological many-node module would
-        // mislower, but that is unreachable in practice and stays above the base.
+        // Saturating, so an exhausted range never wraps into source offsets;
+        // [`Self::finish`] then refuses the rewrite.
         self.next = self.next.saturating_add(1);
         Span::new(n, n)
+    }
+
+    /// The counter to hand back to the module.
+    ///
+    /// # Errors
+    ///
+    /// [`Diagnostic::CompilerBug`] when the synthetic range is exhausted, so a
+    /// repeated span never reaches inference.
+    pub(crate) fn finish(&self) -> DResult<u32> {
+        if self.next == u32::MAX {
+            return Err(Diagnostic::CompilerBug {
+                where_: "canon.synthetic_spans",
+                detail: "the module's synthetic span range is exhausted".to_owned(),
+            });
+        }
+        Ok(self.next)
     }
 }
 
@@ -6019,7 +6039,9 @@ fn canonicalise_expr(e: &src::Expr, env: &Env, cx: &mut ResolveCx<'_>) -> DResul
                 node
             } else if let Some(node) = canonicalise_asserted_call(f, args, span, env, cx)? {
                 node
-            } else if let Some(node) = canonicalise_codec_auto(f, args, span, env, cx.interner)? {
+            } else if let Some(node) =
+                canonicalise_codec_auto(f, args, span, env, cx.interner, &mut cx.syn_next)?
+            {
                 node
             } else {
                 let callee = canonicalise_expr(f, env, cx)?;
@@ -9044,7 +9066,7 @@ mod alias_ctor_gate_tests {
     fn syn_span_hands_out_unique_high_spans() {
         // Every synthesised node must get its OWN region key; two calls never
         // collide, and every span sits above the source range.
-        let mut sg = SynSpan::seeded(Span::new(10, 20));
+        let mut sg = SynSpan::resume(SYN_SPAN_BASE, Span::new(10, 20));
         let a = sg.fresh();
         let b = sg.fresh();
         assert_ne!(a, b, "fresh spans must be distinct");
@@ -9055,6 +9077,19 @@ mod alias_ctor_gate_tests {
         assert!(b.lo > a.lo, "spans advance monotonically");
         // The diagnostic span is the real call site, not a synthetic one.
         assert_eq!(sg.diag, Span::new(10, 20));
+    }
+
+    #[test]
+    fn syn_span_counter_carries_across_rewrites_and_refuses_exhaustion() -> DResult<()> {
+        let mut first = SynSpan::resume(SYN_SPAN_BASE, Span::new(1, 2));
+        let a = first.fresh();
+        let mut second = SynSpan::resume(first.finish()?, Span::new(1, 2));
+        assert!(second.fresh().lo > a.lo, "one counter serves both rewrites");
+
+        let mut last = SynSpan::resume(u32::MAX - 1, Span::new(1, 2));
+        let _ = last.fresh();
+        assert!(last.finish().is_err(), "an exhausted range is refused");
+        Ok(())
     }
 
     #[test]
