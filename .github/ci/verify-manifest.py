@@ -23,6 +23,9 @@ Checks performed
        - `informational` entries name an `owner`;
        - an entry that `guards` a Security/Soundness/SEAL invariant is NOT
          `informational` (§0/§1/§3: a guarantee may not sit in an un-gated bucket);
+       - a `nightly-gate` entry `guards` a Security/Soundness/SEAL/Correctness
+         invariant (it holds every merge while red; a cost or drift report is
+         `informational`);
        - a `gate`/`nightly-gate` entry has a producer workflow that exists;
        - a `delete` entry has no producer (an orphan), else it is a live check;
        - typed references (`ManifestEntry`): an entry's producer is the
@@ -447,7 +450,8 @@ skipped. Limits are listed on `check_workflow_steps`. Likewise mold is
       `continue-on-error`) in a step with no `if:` and no
       `continue-on-error`, at every local-action depth: check 11 governs job
       conditions only, and a step `if:` can skip the step while the job
-      succeeds —
+      succeeds (save check 9's release-only skip on a step of the job
+      itself, which skips only on a release-only PR run) —
       through `--features`/`-F` (plain or `pkg/feat`), `--all-features`, a
       default feature, a feature another feature lists, or a
       `features = [..]` edge from a compiled member (a dev-dependency edge

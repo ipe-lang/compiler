@@ -9,7 +9,9 @@
 #   gate          Blocks (a required status context) and runs per relevant change.
 #   nightly-gate  Heavy; runs nightly, not on every PR. A red blocks the NEXT
 #                 merge via the required `nightly-green` gate (absence != pass).
-#                 Never silently advisory.
+#                 Never silently advisory. Only a correctness proof: its
+#                 `guards` must name Security, Soundness, SEAL or Correctness
+#                 (a cost or drift report is `informational`).
 #   informational Never blocks. MANDATORY low-noise surface (the ci-health
 #                 dedup issue + summary) and a named owner. May NOT guard a
 #                 Security / Soundness / SEAL invariant.
@@ -198,6 +200,7 @@ checks:
         - python3 .github/ci/test_verify_manifest.py -v
         - python3 .github/ci/test_strict_yaml.py -v
         - python3 .github/ci/test_change_class.py -v
+        - python3 .github/ci/test_release_only.py -v
         - python3 .github/ci/repo_slug_drift.py
         - python3 .github/ci/test_repo_slug_drift.py -v
         - python3 .github/ci/e2e_shard.py --lint
@@ -648,14 +651,21 @@ checks:
     producer: ci.yml
     guards: Soundness
 
-  # ── Required-set enforcement — nightly-gate ───────────────────────────────
+  # ── Required-set enforcement ──────────────────────────────────────────────
+  # `ruleset-drift` reports (informational): a drift is a repository-settings
+  # change only an admin can make, so a red holds no merge and reaches the
+  # ci-health surface instead. `ruleset-admin-read` stays a `nightly-gate`:
+  # a bypass actor is a hole in the merge path itself.
   - context: ruleset-drift
-    disposition: nightly-gate
+    disposition: informational
     producer: ci.yml
-    guards: >-
-      Security — the live `main-protection` ruleset requires exactly the
-      derived `{context, integration_id}` set, so no gate is dropped from the
-      merge path and no required check is satisfiable by another app's status.
+    owner: ci
+    note: >-
+      Reports when the live `main-protection` ruleset requires other than
+      exactly the derived `{context, integration_id}` set (a gate dropped from
+      the merge path, or a required check satisfiable by another app's
+      status). Report-only: its red reaches the ci-health surface and holds no
+      merge.
   - context: ruleset-admin-read
     disposition: nightly-gate
     producer: ruleset-admin-read.yml
@@ -664,19 +674,21 @@ checks:
       has no bypass actor; a token that cannot see `bypass_actors` fails the
       read instead of passing it.
 
-  # ── Cache budget — nightly-gate ────────────────────────────────────────────
+  # ── Cache budget — informational (a cost report, never a merge gate) ───────
   - context: cache-budget
-    disposition: nightly-gate
+    disposition: informational
     producer: ci.yml
-    guards: >-
-      Efficiency — the repository's Actions cache store stays under its 10 GB
-      cap with one env_hash per rust-cache key family (each step's
-      `prefix-key` names its composition), so a cache hit is reproducible and
-      never evicted by our own unbudgeted growth. Only `main` saves, so a
+    owner: ci
+    note: >-
+      Reports when the repository's Actions cache store passes its 10 GB cap
+      or a rust-cache key family holds more than one env_hash (each step's
+      `prefix-key` names its composition); held, a cache hit is reproducible
+      and never evicted by our own unbudgeted growth. Only `main` saves, so a
       pull request or merge-queue run judges the committed `prefix-key`
       wiring alone and every other run the live store, where an entry no
       current step can restore is not footprint (static.yml `cache-prune`
-      deletes it), so a re-key never counts twice.
+      deletes it), so a re-key never counts twice. Report-only: its red
+      reaches the ci-health surface and holds no merge.
 
   # ── Cross-platform jail proofs — nightly-gate (Security §1) ───────────────
   # The post-merge jail proofs (the linux-x64 Tier-2 proof is a tests-phase job

@@ -135,6 +135,46 @@ class TestFeatureCoverage(unittest.TestCase):
             any("feature 'signing'" in e and "enabled by no command" in e for e in errors), errors
         )
 
+    RELEASE_JOB = "  wasi-run:\n    if: (needs.changes.outputs.code == 'true') || needs.changes.outputs.release_only == 'true'\n"
+
+    def release_skip(self, step_if: str, job: str | None = None) -> str:
+        ci = _FC_CI.replace(
+            "      - run: cargo clippy -p ipe --features",
+            f"      - if: {step_if}\n        run: cargo clippy -p ipe --features",
+        )
+        return ci.replace("  wasi-run:\n", self.RELEASE_JOB if job is None else job)
+
+    def test_release_only_skip_in_a_trivial_pass_job_covers(self) -> None:
+        self.assertEqual(self.errors(self.release_skip("needs.changes.outputs.release_only != 'true'")), [])
+
+    def test_release_only_skip_without_the_job_disjunct_covers_nothing(self) -> None:
+        for job in ("  wasi-run:\n",
+                    "  wasi-run:\n    if: needs.changes.outputs.code == 'true'\n",
+                    "  wasi-run:\n    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.release_only == 'true'\n"):
+            with self.subTest(job=job):
+                self.assertRefused(self.release_skip("needs.changes.outputs.release_only != 'true'", job), "'signing'")
+
+    def test_other_step_guard_in_a_trivial_pass_job_covers_nothing(self) -> None:
+        for step_if in ("needs.changes.outputs.release_only == 'true'",
+                        "needs.changes.outputs.release_only != 'false'",
+                        "needs.changes.outputs.release_only != 'true' || always()",
+                        "needs.changes.outputs.release_only != 'true'\n        continue-on-error: true"):
+            with self.subTest(step_if=step_if):
+                self.assertRefused(self.release_skip(step_if), "'signing'")
+
+    def test_release_only_skip_inside_a_local_action_covers_nothing(self) -> None:
+        action = (
+            "runs:\n  using: composite\n  steps:\n"
+            "    - if: needs.changes.outputs.release_only != 'true'\n"
+            "      shell: bash\n      run: cargo clippy -p ipe --features wasi_run,signing\n"
+        )
+        self.files[".github/actions/feat/action.yml"] = action
+        ci = _FC_CI.replace(
+            "      - run: cargo clippy -p ipe --features wasi_run,signing --all-targets",
+            "      - uses: ./.github/actions/feat",
+        ).replace("  wasi-run:\n", self.RELEASE_JOB)
+        self.assertRefused(ci, "'signing'")
+
     def test_conditional_step_inside_a_local_action_covers_nothing(self) -> None:
         action = (
             "runs:\n  using: composite\n  steps:\n"

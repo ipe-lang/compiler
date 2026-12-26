@@ -1132,6 +1132,93 @@ class ProducerVerdictTest(unittest.TestCase):
         self.assertTrue(any("gh workflow run static.yml --ref <branch>" in r for r in reasons), reasons)
 
 
+REPORT_ONLY = ("cache-budget", "ruleset-drift")
+CORRECTNESS_GATES = (
+    "asan-all",
+    "tsan",
+    "linux-arm64-tier2 (fifth platform — fail-closed refuse-to-certify proof)",
+    WASI_MACOS,
+)
+
+
+class ReportOnlyTest(unittest.TestCase):
+    """A red nightly holds merges only through a correctness/SEAL/security job:
+    the cache-budget and ruleset-drift reports never decide, every sanitizer and
+    platform gate still does, and a job no table names blocks."""
+
+    def ci_red(self, *jobs: tuple[str, str]) -> list[str]:
+        """The verdict over a ci.yml nightly that concluded `failure` with every gate green plus `jobs`."""
+        failed = _listing(_run(conclusion="failure"))
+        return _verdict(FakeApi(failed, jobs={CI_ID: _gates_page(CI_ID, CI, *jobs)}))
+
+    def test_cost_and_drift_reports_are_report_only(self) -> None:
+        for name in REPORT_ONLY:
+            with self.subTest(name):
+                self.assertIn(name, CI.non_blocking)
+                self.assertNotIn(name, CI.gates)
+                self.assertIs(ng.job_role(CI, name), ng.NightlyRole.REPORTS)
+
+    def test_red_report_does_not_hold(self) -> None:
+        for conclusion in ("failure", "cancelled", "timed_out", "skipped"):
+            with self.subTest(conclusion):
+                self.assertEqual(self.ci_red(*((n, conclusion) for n in REPORT_ONLY)), [])
+
+    def test_absent_report_does_not_hold(self) -> None:
+        # A report-only job is never a gate, so its absence is no red either.
+        self.assertEqual(self.ci_red(), [])
+
+    def test_sanitizer_and_platform_gates_still_hold(self) -> None:
+        for gate in CORRECTNESS_GATES:
+            self.assertIs(ng.job_role(CI, gate), ng.NightlyRole.GATE)
+            for conclusion in ("failure", "cancelled", "skipped", "timed_out"):
+                with self.subTest(gate=gate, conclusion=conclusion):
+                    jobs = {CI_ID: _gates_page(CI_ID, CI, *((n, "failure") for n in REPORT_ONLY), **{gate: conclusion})}
+                    reasons = _verdict(FakeApi(_listing(_run(conclusion="failure")), jobs=jobs))
+                    self.assertTrue(any(gate in r and "ci.yml" in r for r in reasons), reasons)
+
+    def test_unknown_or_new_job_red_holds(self) -> None:
+        self.assertIs(ng.job_role(CI, "brand-new-proof"), ng.NightlyRole.BLOCKS)
+        for conclusion in ("failure", "cancelled", "timed_out"):
+            with self.subTest(conclusion):
+                reasons = self.ci_red(("brand-new-proof", conclusion))
+                self.assertTrue(any("brand-new-proof" in r for r in reasons), reasons)
+
+    def test_renamed_gate_holds(self) -> None:
+        # A gate renamed in the workflow but not in the table: the old name did
+        # not run, and the new name is an unknown job that blocks when red.
+        renamed = "tsan (renamed)"
+        page = [_jobs_page(CI_ID, *((g, "success") for g in sorted(CI.gates - {"tsan"})), (renamed, "failure"))]
+        reasons = _verdict(FakeApi(_listing(_run(conclusion="failure")), jobs={CI_ID: page}))
+        self.assertTrue(any("nightly-gate job 'tsan' did not run" in r for r in reasons), reasons)
+        self.assertTrue(any(renamed in r for r in reasons), reasons)
+
+    def test_renamed_report_holds(self) -> None:
+        # A report-only job renamed without its table row is unknown, so it blocks.
+        reasons = self.ci_red(("cache-budget-v2", "failure"))
+        self.assertTrue(any("cache-budget-v2" in r for r in reasons), reasons)
+
+    def test_every_manifest_disposition_has_a_role(self) -> None:
+        from manifest_checks import self_consistency  # noqa: PLC0415  # PyYAML-backed, test-only
+
+        self.assertLessEqual(set(self_consistency.VALID_DISPOSITIONS), set(ng.DISPOSITION_ROLES))
+        self.assertIs(ng.DISPOSITION_ROLES["nightly-gate"], ng.NightlyRole.GATE)
+        for blocking in ("gate", "gate-external"):
+            self.assertIs(ng.DISPOSITION_ROLES[blocking], ng.NightlyRole.BLOCKS)
+
+    def test_unknown_disposition_refused(self) -> None:
+        manifest = _manifest(
+            ("heavy", "nightly-gate", "nightly-a.yml"), ("note", "informational", "nightly-a.yml"),
+            ("odd", "advisory", "nightly-a.yml"),
+        )
+        errors = ng.producers_errors(manifest, SYNTH_TRIGGERS, (SYNTH,))
+        self.assertTrue(any("'odd'" in e and "DISPOSITION_ROLES" in e for e in errors), errors)
+
+    def test_gate_also_report_only_refused_by_lint(self) -> None:
+        both = dataclasses.replace(SYNTH, non_blocking=SYNTH.non_blocking | SYNTH.gates)
+        errors = ng.producers_errors(SYNTH_MANIFEST, SYNTH_TRIGGERS, (both,))
+        self.assertTrue(any("'heavy' both as a gate and as report-only" in e for e in errors), errors)
+
+
 class JobListingTest(unittest.TestCase):
     def test_pages_cover_the_total(self) -> None:
         jobs = [_jobs_page(5, ("a", "success"), total=2), _jobs_page(5, ("b", "success"), total=2)]
@@ -1510,7 +1597,7 @@ def _red(producer: ng.Producer, rid: int) -> dict:
     return _listing(_prun(producer, id=rid, conclusion="failure"))
 
 
-NEW_GATE = "cache-budget"
+NEW_GATE = "wasi-confinement-macos"
 CI_ID = 1
 
 
@@ -1532,8 +1619,8 @@ class RunCommitGatesTest(unittest.TestCase):
         return {CI_ID: [_jobs_page(CI_ID, *((g, over.get(g, "success")) for g in sorted(gates)))]}
 
     def test_gate_added_after_the_nightly_is_not_required_of_it(self) -> None:
-        # The live shape: main gained `cache-budget` after its newest ci.yml
-        # nightly ran, so that run has no such job.
+        # Main gained a gate after its newest ci.yml nightly ran, so that run
+        # has no such job.
         api = FakeApi(
             _listing(_run()),
             jobs=self.ci_jobs(*(CI.gates - {NEW_GATE})),

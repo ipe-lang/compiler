@@ -32,10 +32,15 @@ name: Build & test
 # job fails it. ci/verify-manifest.py check 11 holds every job to one phase
 # marker and every aggregator to that verdict.
 #
-# RELEASE-ONLY PR — a same-repo PR whose diff is only release-please version
-# metadata (`changes.release_only`, .github/ci/release_only.py) still reports
-# the scoped cheap contexts (wasm-floor, editors-configure) as an executed
-# trivial pass.
+# RELEASE-ONLY PR — a same-repo PR that is only the release bot's commits and
+# whose diff is only release-please version metadata (`changes.release_only`,
+# .github/ci/release_only.py proves both from the commits and their content)
+# runs the cheap version checks (changes, artifact-guard,
+# manifest-lock-consistency) and reports every other cheap-phase context as an
+# executed trivial pass: the job runs, its first step echoes the pass, and
+# every other step carries `if: needs.changes.outputs.release_only != 'true'`
+# (verify-manifest check 9 pins that shape). `release_only` is computed only on
+# a pull request, so the merge queue still runs every tier before it lands.
 #
 # Compiled dependencies are cached by `Swatinem/rust-cache` alone, saved only
 # from `main` so pull request runs restore the main cache without evicting it.
@@ -132,9 +137,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          # The tested merge commit and its base parent, for the changed-path diff;
-          # a merge-group run needs history back to the queue base.
-          fetch-depth: ${{ github.event_name == 'merge_group' && '0' || '2' }}
+          # The tested merge commit, its parents and the PR head's parent, for the
+          # changed-path diff and the release-only commit chain; a merge-group run
+          # needs history back to the queue base.
+          fetch-depth: ${{ github.event_name == 'merge_group' && '0' || '3' }}
       # Non-skippable: this job is a required context, so a PR that makes a
       # PROSE path readable (or moves a crate under one) cannot merge.
       - name: Guard the prose set
@@ -142,9 +148,10 @@ jobs:
       - name: Plan the e2e shard selections
         id: e2e-plan
         run: python3 .github/ci/e2e_shard.py --plan
-      # `release_only` — true only for a same-repo PR whose changed files are all
-      # release-please version metadata (see .github/ci/release_only.py). Keyed on
-      # the diff, never the branch name, so no PR can opt itself out of a tier.
+      # `release_only` — true only for a same-repo PR of the release bot's commits
+      # whose diff is only release-please version metadata (see
+      # .github/ci/release_only.py). Keyed on the commits and their content, never
+      # the branch name, so no PR can opt itself out of a tier.
       - name: Classify release-only PR
         id: release
         # A classifier crash leaves the output unset, so every tier runs.
@@ -192,6 +199,8 @@ jobs:
         run: python3 .github/ci/test_strict_yaml.py -v
       - name: Prove the fail-closed change-classifier refusals (unit tests)
         run: python3 .github/ci/test_change_class.py -v
+      - name: Prove the release-only classifier refusals (unit tests)
+        run: python3 .github/ci/test_release_only.py -v
       - name: No tracked file carries the retired repository slug
         run: python3 .github/ci/repo_slug_drift.py
       - name: Prove the repository-slug drift refusals (unit tests)
@@ -253,34 +262,50 @@ jobs:
   fmt:
     runs-on: ubuntu-latest
     needs: changes
-    if: needs.changes.outputs.cheap == 'true'
+    if: (needs.changes.outputs.cheap == 'true') || needs.changes.outputs.release_only == 'true'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: ./.github/actions/rust-toolchain-pinned
+      - name: Release-please version/changelog-only diff — trivial pass
+        if: needs.changes.outputs.release_only == 'true'
+        run: |
+          echo "fmt: release-please-only diff (version metadata the cheap version checks judge); trivial pass, not a skip."
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: ./.github/actions/rust-toolchain-pinned
         with:
           components: rustfmt
-      - name: Check formatting
+      - if: needs.changes.outputs.release_only != 'true'
+        name: Check formatting
         run: cargo fmt --all -- --check
 
   clippy:
     runs-on: ubuntu-latest
     needs: changes
     # Change-gated: a prose-only change (`code` false) skips clippy.
-    if: needs.changes.outputs.cheap == 'true' && needs.changes.outputs.code == 'true'
+    if: (needs.changes.outputs.cheap == 'true' && needs.changes.outputs.code == 'true') || needs.changes.outputs.release_only == 'true'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: ./.github/actions/rust-toolchain-pinned
+      - name: Release-please version/changelog-only diff — trivial pass
+        if: needs.changes.outputs.release_only == 'true'
+        run: |
+          echo "clippy: release-please-only diff (version metadata the cheap version checks judge); trivial pass, not a skip."
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: ./.github/actions/rust-toolchain-pinned
         with:
           components: clippy
           targets: x86_64-unknown-freebsd
-      - name: Fetch crates
+      - if: needs.changes.outputs.release_only != 'true'
+        name: Fetch crates
         run: cargo fetch
-      - name: Run clippy
+      - if: needs.changes.outputs.release_only != 'true'
+        name: Run clippy
         run: cargo clippy --offline --all-targets --workspace -- -D warnings
       # freebsd-check: the FreeBSD jail launcher compiles only for FreeBSD, so
       # the host clippy above never sees it. Checking the sandbox crate for the
       # FreeBSD target on every change keeps it compiling and lint-clean.
-      - name: freebsd-check (sandbox clippy for x86_64-unknown-freebsd)
+      - if: needs.changes.outputs.release_only != 'true'
+        name: freebsd-check (sandbox clippy for x86_64-unknown-freebsd)
         run: cargo clippy --offline --locked --target x86_64-unknown-freebsd -p ipe_sandbox --all-targets -- -D warnings
 
   # Token-level scan for authored abrupt-failure constructs in the compiler and
@@ -352,23 +377,35 @@ jobs:
   windows-check:
     runs-on: windows-latest
     needs: changes
-    if: needs.changes.outputs.cheap == 'true' && needs.changes.outputs.code == 'true'
+    if: (needs.changes.outputs.cheap == 'true' && needs.changes.outputs.code == 'true') || needs.changes.outputs.release_only == 'true'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: ./.github/actions/rust-toolchain-pinned
-      - run: cargo check --locked -p ipe -p ipe_fs_open -p ipe_sandbox --all-targets
+      - name: Release-please version/changelog-only diff — trivial pass
+        if: needs.changes.outputs.release_only == 'true'
+        run: |
+          echo "windows-check: release-please-only diff (version metadata the cheap version checks judge); trivial pass, not a skip."
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: ./.github/actions/rust-toolchain-pinned
+      - if: needs.changes.outputs.release_only != 'true'
+        run: cargo check --locked -p ipe -p ipe_fs_open -p ipe_sandbox --all-targets
       # The jail crate's test targets with warnings denied: an import or helper
       # whose only users are unix-gated tests is unused on Windows alone.
-      - run: cargo check --locked -p ipe_sandbox --all-targets
+      - if: needs.changes.outputs.release_only != 'true'
+        run: cargo check --locked -p ipe_sandbox --all-targets
         env:
           RUSTFLAGS: -D warnings
-      - run: cargo check --locked -p ipe-runtime-rust --lib --tests --no-default-features
-      - run: cargo check --locked -p ipe-runtime-rust --lib --tests --features tui
+      - if: needs.changes.outputs.release_only != 'true'
+        run: cargo check --locked -p ipe-runtime-rust --lib --tests --no-default-features
+      - if: needs.changes.outputs.release_only != 'true'
+        run: cargo check --locked -p ipe-runtime-rust --lib --tests --features tui
       # The SQLite location proof's profile confinement and reparse refusal.
-      - run: cargo check --locked -p ipe-runtime-rust --lib --tests --features db
+      - if: needs.changes.outputs.release_only != 'true'
+        run: cargo check --locked -p ipe-runtime-rust --lib --tests --features db
       # The library alone: `--tests` unifies the dev-dependency tokio `full`
       # features, which would mask a tokio API the shipped feature set lacks.
-      - run: cargo check --locked -p ipe-runtime-rust --lib --features tui
+      - if: needs.changes.outputs.release_only != 'true'
+        run: cargo check --locked -p ipe-runtime-rust --lib --features tui
 
   # No compiler-internal jargon or raw Rust types leak into user-facing text
   # (rendered diagnostic goldens + `ipe explain` pages). Pure git + ripgrep, no
@@ -377,12 +414,18 @@ jobs:
     runs-on: ubuntu-latest
     needs: changes
     # Change-gated like clippy: a change that touches no code path skips it.
-    if: needs.changes.outputs.cheap == 'true' && needs.changes.outputs.code == 'true'
+    if: (needs.changes.outputs.cheap == 'true' && needs.changes.outputs.code == 'true') || needs.changes.outputs.release_only == 'true'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Release-please version/changelog-only diff — trivial pass
+        if: needs.changes.outputs.release_only == 'true'
+        run: |
+          echo "diagnostic-tone: release-please-only diff (version metadata the cheap version checks judge); trivial pass, not a skip."
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       # ripgrep — tools/scripts/lint-diagnostic-tone.sh requires it (fails
       # closed via require_tool when absent instead of passing vacuously).
-      - name: Install ripgrep
+      - if: needs.changes.outputs.release_only != 'true'
+        name: Install ripgrep
         uses: ./.github/actions/apt-install
         with:
           packages: ripgrep
@@ -390,7 +433,8 @@ jobs:
       # run the gate itself. Kept as ONE step (not two) so
       # deterministic-checks.json's one-step-per-context schema still covers
       # it under the single step name "Lint diagnostic tone".
-      - name: Lint diagnostic tone
+      - if: needs.changes.outputs.release_only != 'true'
+        name: Lint diagnostic tone
         run: |
           bash tools/scripts/tests/test-require-tool.sh
           bash tools/scripts/tests/test-pinned-toolchain.sh
@@ -414,18 +458,27 @@ jobs:
     runs-on: ubuntu-latest
     needs: [changes, quick-check]
     # Change-gated: runs on a change that touches src/**.
-    if: needs.changes.outputs.cheap == 'true' && needs.changes.outputs.code == 'true'
+    if: (needs.changes.outputs.cheap == 'true' && needs.changes.outputs.code == 'true') || needs.changes.outputs.release_only == 'true'
     env:
       RUSTFLAGS: -C link-arg=-fuse-ld=mold
       IPE_RUNTIME_DIR: ${{ github.workspace }}/src/runtime/rust/src
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: ./.github/actions/rust-toolchain-pinned
-      - uses: ./.github/actions/mold
-      - uses: taiki-e/install-action@23d41aa71228a2692ee31bb433f070fd4bdc6661 # nextest
+      - name: Release-please version/changelog-only diff — trivial pass
+        if: needs.changes.outputs.release_only == 'true'
+        run: |
+          echo "explain-examples: release-please-only diff (version metadata the cheap version checks judge); trivial pass, not a skip."
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: ./.github/actions/rust-toolchain-pinned
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: ./.github/actions/mold
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: taiki-e/install-action@23d41aa71228a2692ee31bb433f070fd4bdc6661 # nextest
         with:
           tool: nextest@0.9.146
-      - name: Judge every explain-page and docs-page example
+      - if: needs.changes.outputs.release_only != 'true'
+        name: Judge every explain-page and docs-page example
         run: cargo nextest run -p ipe --test explain_examples --profile ci
 
   # Every fenced ```ipe block in every {-| … -} doc-string in the standard
@@ -437,18 +490,26 @@ jobs:
     runs-on: ubuntu-latest
     needs: [changes, quick-check, build-tools]
     # Change-gated: runs on a change that touches src/**.
-    if: needs.changes.outputs.cheap == 'true' && needs.changes.outputs.code == 'true'
+    if: (needs.changes.outputs.cheap == 'true' && needs.changes.outputs.code == 'true') || needs.changes.outputs.release_only == 'true'
     env:
       IPE_RUNTIME_DIR: ${{ github.workspace }}/src/runtime/rust/src
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Release-please version/changelog-only diff — trivial pass
+        if: needs.changes.outputs.release_only == 'true'
+        run: |
+          echo "doc-examples: release-please-only diff (version metadata the cheap version checks judge); trivial pass, not a skip."
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ci-ipe-release
           path: ${{ runner.temp }}/ipe-release
-      - name: Mark the prebuilt ipe executable
+      - if: needs.changes.outputs.release_only != 'true'
+        name: Mark the prebuilt ipe executable
         run: chmod +x "$RUNNER_TEMP/ipe-release/ipe"
-      - name: Type-check every doc-string example
+      - if: needs.changes.outputs.release_only != 'true'
+        name: Type-check every doc-string example
         env:
           IPE_BIN: ${{ runner.temp }}/ipe-release/ipe
         run: bash tools/scripts/check-doc-examples.sh
@@ -618,13 +679,21 @@ jobs:
   quick-check:
     runs-on: ubuntu-latest
     needs: changes
-    if: needs.changes.outputs.cheap == 'true'
+    if: (needs.changes.outputs.cheap == 'true') || needs.changes.outputs.release_only == 'true'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: ./.github/actions/rust-toolchain-pinned
-      - name: Fetch crates
+      - name: Release-please version/changelog-only diff — trivial pass
+        if: needs.changes.outputs.release_only == 'true'
+        run: |
+          echo "quick-check: release-please-only diff (version metadata the cheap version checks judge); trivial pass, not a skip."
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: ./.github/actions/rust-toolchain-pinned
+      - if: needs.changes.outputs.release_only != 'true'
+        name: Fetch crates
         run: cargo fetch
-      - name: Check the workspace compiles
+      - if: needs.changes.outputs.release_only != 'true'
+        name: Check the workspace compiles
         run: cargo check --offline --workspace
 
   # Guards the ipe-runtime-rust feature graph against silent coupling. The
@@ -859,7 +928,7 @@ jobs:
         env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
           CHROMEDRIVER: chromedriver
-        run: cargo test -p ipe-runtime-rust --target wasm32-unknown-unknown --features wasm-client --test wasm_dom_paint | python3 tools/scripts/wasm-test/wasm_test_count.py 21
+        run: cargo test -p ipe-runtime-rust --target wasm32-unknown-unknown --features wasm-client --test wasm_dom_paint | python3 tools/scripts/wasm-test/wasm_test_count.py 25
 
   # Every editors/*/configure.sh happy path, plus the one step none of them
   # proved before: Zed's "install dev extension" compiles editors/zed-ipe as a
@@ -1241,7 +1310,7 @@ jobs:
     name: first-party shapes (build gate)
     runs-on: ubuntu-latest
     needs: [changes, quick-check, build-tools]
-    if: needs.changes.outputs.cheap == 'true' && needs.changes.outputs.code == 'true'
+    if: (needs.changes.outputs.cheap == 'true' && needs.changes.outputs.code == 'true') || needs.changes.outputs.release_only == 'true'
     env:
       RUSTFLAGS: -C link-arg=-fuse-ld=mold
       IPE_RUNTIME_DIR: ${{ github.workspace }}/src/runtime/rust/src
@@ -1253,17 +1322,26 @@ jobs:
       # whose directory is absent.
       SHAPES_BUILT_LEDGER: ${{ github.workspace }}/.cache/shapes-native-built.txt
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: ./.github/actions/rust-toolchain-pinned
+      - name: Release-please version/changelog-only diff — trivial pass
+        if: needs.changes.outputs.release_only == 'true'
+        run: |
+          echo "shapes-examples: release-please-only diff (version metadata the cheap version checks judge); trivial pass, not a skip."
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: ./.github/actions/rust-toolchain-pinned
         with:
           targets: wasm32-unknown-unknown
-      - uses: ./.github/actions/mold
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: ./.github/actions/mold
       # The wasm-bindgen CLI, pinned to the Cargo.lock wasm-bindgen version: a
       # shape that declares a wasm client builds as its `web client` bundle.
-      - uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
         with:
           tool: wasm-bindgen@0.2.126
-      - id: shapes-cache
+      - if: needs.changes.outputs.release_only != 'true'
+        id: shapes-cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: v1-rust-907bf14f
@@ -1274,19 +1352,23 @@ jobs:
       # every superseded artifact forward. A run that will save starts this
       # directory empty unless it restored its own exact key: each saved entry
       # holds one lock's artifacts.
-      - name: Start the shared target empty on a saving cache miss
+      - if: needs.changes.outputs.release_only != 'true'
+        name: Start the shared target empty on a saving cache miss
         env:
           SAVING_MISS: ${{ github.ref == 'refs/heads/main' && steps.shapes-cache.outputs.cache-hit != 'true' }}
         run: if [ "$SAVING_MISS" = true ]; then rm -rf "$GITHUB_WORKSPACE/.cache/shapes-shared-target"; fi
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ci-ipe-release
           path: ${{ runner.temp }}/ipe-release
-      - name: Mark the prebuilt ipe executable
+      - if: needs.changes.outputs.release_only != 'true'
+        name: Mark the prebuilt ipe executable
         run: chmod +x "$RUNNER_TEMP/ipe-release/ipe"
       # Pre-warm the shared target with the runtime dep tree (via the lightest
       # shape) so the first heavy shape build goes incremental instead of cold.
-      - name: Pre-warm the shared emitted-crate target
+      - if: needs.changes.outputs.release_only != 'true'
+        name: Pre-warm the shared emitted-crate target
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/.cache/shapes-shared-target
         run: |
@@ -1295,7 +1377,8 @@ jobs:
           WARM="$(mktemp -d)"; cd "$WARM"
           "$IPE" dev build "$GITHUB_WORKSPACE/examples/shapes/script/release-preflight" --out out
           cd out/rust && cargo build
-      - name: Check + emit + build every first-party shape
+      - if: needs.changes.outputs.release_only != 'true'
+        name: Check + emit + build every first-party shape
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/.cache/shapes-shared-target
         run: |
@@ -1339,7 +1422,8 @@ jobs:
             exit 1
           fi
           echo "all first-party shape examples check + build + emit cleanly."
-      - name: Judge every example run contract (e2e.json)
+      - if: needs.changes.outputs.release_only != 'true'
+        name: Judge every example run contract (e2e.json)
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/.cache/shapes-shared-target
           IPE_BIN: ${{ runner.temp }}/ipe-release/ipe
@@ -1361,30 +1445,40 @@ jobs:
     name: first-party check floor (ipe type-check only)
     runs-on: ubuntu-latest
     needs: [changes, quick-check, build-tools]
-    if: needs.changes.outputs.cheap == 'true' && needs.changes.outputs.code == 'true'
+    if: (needs.changes.outputs.cheap == 'true' && needs.changes.outputs.code == 'true') || needs.changes.outputs.release_only == 'true'
     env:
       IPE_RUNTIME_DIR: ${{ github.workspace }}/src/runtime/rust/src
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Release-please version/changelog-only diff — trivial pass
+        if: needs.changes.outputs.release_only == 'true'
+        run: |
+          echo "first-party-check-floor: release-please-only diff (version metadata the cheap version checks judge); trivial pass, not a skip."
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       # ripgrep — scripts/lib/examples.sh's classification helpers require it.
-      - name: Install ripgrep
+      - if: needs.changes.outputs.release_only != 'true'
+        name: Install ripgrep
         uses: ./.github/actions/apt-install
         with:
           packages: ripgrep
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ci-ipe-release
           path: ${{ runner.temp }}/ipe-release
-      - name: Mark the prebuilt ipe executable
+      - if: needs.changes.outputs.release_only != 'true'
+        name: Mark the prebuilt ipe executable
         run: chmod +x "$RUNNER_TEMP/ipe-release/ipe"
-      - name: Type-check every first-party example
+      - if: needs.changes.outputs.release_only != 'true'
+        name: Type-check every first-party example
         env:
           IPE_BIN: ${{ runner.temp }}/ipe-release/ipe
         run: bash tools/scripts/first-party-check-floor.sh
       # Every tracked Ipê project (a directory holding a tracked `package.ipe`,
       # test inputs under a `tests` directory aside) must be `ipe fmt --check`
       # clean; the set is discovered from git, so a new project is held at once.
-      - name: Every in-repo Ipê project is ipe-fmt clean
+      - if: needs.changes.outputs.release_only != 'true'
+        name: Every in-repo Ipê project is ipe-fmt clean
         env:
           IPE_BIN: ${{ runner.temp }}/ipe-release/ipe
         run: python3 tools/scripts/ipe-fmt-check.py
@@ -2073,26 +2167,36 @@ jobs:
   build-tools:
     runs-on: ubuntu-latest
     needs: changes
-    if: needs.changes.outputs.cheap == 'true' && needs.changes.outputs.code == 'true'
+    if: (needs.changes.outputs.cheap == 'true' && needs.changes.outputs.code == 'true') || needs.changes.outputs.release_only == 'true'
     env:
       RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: ./.github/actions/rust-toolchain-pinned
-      - uses: ./.github/actions/mold
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Release-please version/changelog-only diff — trivial pass
+        if: needs.changes.outputs.release_only == 'true'
+        run: |
+          echo "build-tools: release-please-only diff (version metadata the cheap version checks judge); trivial pass, not a skip."
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: ./.github/actions/rust-toolchain-pinned
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: ./.github/actions/mold
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: v1-rust-82d7cf48
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # `-p ipe` alone first, so the compiler resolves exactly the features a
       # standalone `cargo build --release -p ipe` does; it also builds the
       # package's `gen-cli-docs` binary.
-      - name: Build ipe and the doc/golden regenerator binaries
+      - if: needs.changes.outputs.release_only != 'true'
+        name: Build ipe and the doc/golden regenerator binaries
         run: |
           cargo build --release -p ipe
           cargo build --release -p ipe_docs --bin gen-stdlib-docs --bin gen-env-docs --bin gen-capabilities-docs --bin gen-requirements-docs
           cargo build --release -p regen-cli-transcripts
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ci-build-tools
           path: |
@@ -2104,7 +2208,8 @@ jobs:
             target/release/regen-cli-transcripts
           if-no-files-found: error
           retention-days: 1
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ci-ipe-release
           path: target/release/ipe
@@ -2122,17 +2227,25 @@ jobs:
   stdlib-docs-drift:
     runs-on: ubuntu-latest
     needs: [changes, quick-check, build-tools]
-    if: needs.changes.outputs.cheap == 'true' && needs.changes.outputs.code == 'true'
+    if: (needs.changes.outputs.cheap == 'true' && needs.changes.outputs.code == 'true') || needs.changes.outputs.release_only == 'true'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Release-please version/changelog-only diff — trivial pass
+        if: needs.changes.outputs.release_only == 'true'
+        run: |
+          echo "stdlib-docs-drift: release-please-only diff (version metadata the cheap version checks judge); trivial pass, not a skip."
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ci-build-tools
-      - name: Regenerate docs/reference/stdlib.md and docs/reference/stdlib/
+      - if: needs.changes.outputs.release_only != 'true'
+        name: Regenerate docs/reference/stdlib.md and docs/reference/stdlib/
         run: |
           chmod +x gen-stdlib-docs
           ./gen-stdlib-docs --repo-root "$GITHUB_WORKSPACE"
-      - name: Fail if generated docs differ from committed files
+      - if: needs.changes.outputs.release_only != 'true'
+        name: Fail if generated docs differ from committed files
         run: tools/scripts/generated-unchanged.sh docs/reference/stdlib.md docs/reference/stdlib/
 
   # Drift gate for docs/reference/env.md.
@@ -2146,17 +2259,25 @@ jobs:
   env-docs-drift:
     runs-on: ubuntu-latest
     needs: [changes, quick-check, build-tools]
-    if: needs.changes.outputs.cheap == 'true' && needs.changes.outputs.code == 'true'
+    if: (needs.changes.outputs.cheap == 'true' && needs.changes.outputs.code == 'true') || needs.changes.outputs.release_only == 'true'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Release-please version/changelog-only diff — trivial pass
+        if: needs.changes.outputs.release_only == 'true'
+        run: |
+          echo "env-docs-drift: release-please-only diff (version metadata the cheap version checks judge); trivial pass, not a skip."
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ci-build-tools
-      - name: Regenerate docs/reference/env.md
+      - if: needs.changes.outputs.release_only != 'true'
+        name: Regenerate docs/reference/env.md
         run: |
           chmod +x gen-env-docs
           ./gen-env-docs --repo-root "$GITHUB_WORKSPACE"
-      - name: Fail if generated docs differ from committed files
+      - if: needs.changes.outputs.release_only != 'true'
+        name: Fail if generated docs differ from committed files
         run: tools/scripts/generated-unchanged.sh docs/reference/env.md
 
   # Drift gate for docs/reference/capabilities.md.
@@ -2170,17 +2291,25 @@ jobs:
   capabilities-docs-drift:
     runs-on: ubuntu-latest
     needs: [changes, quick-check, build-tools]
-    if: needs.changes.outputs.cheap == 'true' && needs.changes.outputs.code == 'true'
+    if: (needs.changes.outputs.cheap == 'true' && needs.changes.outputs.code == 'true') || needs.changes.outputs.release_only == 'true'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Release-please version/changelog-only diff — trivial pass
+        if: needs.changes.outputs.release_only == 'true'
+        run: |
+          echo "capabilities-docs-drift: release-please-only diff (version metadata the cheap version checks judge); trivial pass, not a skip."
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ci-build-tools
-      - name: Regenerate docs/reference/capabilities.md
+      - if: needs.changes.outputs.release_only != 'true'
+        name: Regenerate docs/reference/capabilities.md
         run: |
           chmod +x gen-capabilities-docs
           ./gen-capabilities-docs --repo-root "$GITHUB_WORKSPACE"
-      - name: Fail if generated docs differ from committed files
+      - if: needs.changes.outputs.release_only != 'true'
+        name: Fail if generated docs differ from committed files
         run: tools/scripts/generated-unchanged.sh docs/reference/capabilities.md
 
   # Drift gate for docs/reference/cli.md.
@@ -2195,17 +2324,25 @@ jobs:
   cli-docs-drift:
     runs-on: ubuntu-latest
     needs: [changes, quick-check, build-tools]
-    if: needs.changes.outputs.cheap == 'true' && needs.changes.outputs.code == 'true'
+    if: (needs.changes.outputs.cheap == 'true' && needs.changes.outputs.code == 'true') || needs.changes.outputs.release_only == 'true'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Release-please version/changelog-only diff — trivial pass
+        if: needs.changes.outputs.release_only == 'true'
+        run: |
+          echo "cli-docs-drift: release-please-only diff (version metadata the cheap version checks judge); trivial pass, not a skip."
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ci-build-tools
-      - name: Regenerate docs/reference/cli.md
+      - if: needs.changes.outputs.release_only != 'true'
+        name: Regenerate docs/reference/cli.md
         run: |
           chmod +x gen-cli-docs
           ./gen-cli-docs --repo-root "$GITHUB_WORKSPACE"
-      - name: Fail if generated docs differ from committed files
+      - if: needs.changes.outputs.release_only != 'true'
+        name: Fail if generated docs differ from committed files
         run: tools/scripts/generated-unchanged.sh docs/reference/cli.md
 
   # Drift gate for docs/reference/requirements.md.
@@ -2221,17 +2358,25 @@ jobs:
   requirements-docs-drift:
     runs-on: ubuntu-latest
     needs: [changes, quick-check, build-tools]
-    if: needs.changes.outputs.cheap == 'true' && needs.changes.outputs.code == 'true'
+    if: (needs.changes.outputs.cheap == 'true' && needs.changes.outputs.code == 'true') || needs.changes.outputs.release_only == 'true'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Release-please version/changelog-only diff — trivial pass
+        if: needs.changes.outputs.release_only == 'true'
+        run: |
+          echo "requirements-docs-drift: release-please-only diff (version metadata the cheap version checks judge); trivial pass, not a skip."
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ci-build-tools
-      - name: Regenerate docs/reference/requirements.md
+      - if: needs.changes.outputs.release_only != 'true'
+        name: Regenerate docs/reference/requirements.md
         run: |
           chmod +x gen-requirements-docs
           ./gen-requirements-docs --repo-root "$GITHUB_WORKSPACE"
-      - name: Fail if generated docs differ from committed files
+      - if: needs.changes.outputs.release_only != 'true'
+        name: Fail if generated docs differ from committed files
         run: tools/scripts/generated-unchanged.sh docs/reference/requirements.md
 
   # Drift gate for the byte-exact CLI transcript goldens.
@@ -2249,9 +2394,14 @@ jobs:
   cli-transcripts-drift:
     runs-on: ubuntu-latest
     needs: [changes, quick-check, build-tools]
-    if: needs.changes.outputs.cheap == 'true' && needs.changes.outputs.code == 'true'
+    if: (needs.changes.outputs.cheap == 'true' && needs.changes.outputs.code == 'true') || needs.changes.outputs.release_only == 'true'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Release-please version/changelog-only diff — trivial pass
+        if: needs.changes.outputs.release_only == 'true'
+        run: |
+          echo "cli-transcripts-drift: release-please-only diff (version metadata the cheap version checks judge); trivial pass, not a skip."
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       # regen-cli-transcripts records every transcript from build-tools' release
       # `ipe`, passed as --ipe-bin, so a compile failure reddens build-tools,
       # never the regenerate step. The tool itself exits non-zero, writing no
@@ -2259,21 +2409,26 @@ jobs:
       # tool failure never surfaces as golden drift. The build profile is not
       # part of what this gate proves: the `cli_transcripts` test replays the
       # same goldens against its own test-profile `ipe`.
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ci-build-tools
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ci-ipe-release
           path: ${{ runner.temp }}/ipe-release
-      - name: Mark the prebuilt ipe executable
+      - if: needs.changes.outputs.release_only != 'true'
+        name: Mark the prebuilt ipe executable
         run: chmod +x "$RUNNER_TEMP/ipe-release/ipe"
-      - name: Regenerate the CLI transcript goldens
+      - if: needs.changes.outputs.release_only != 'true'
+        name: Regenerate the CLI transcript goldens
         run: |
           chmod +x regen-cli-transcripts
           ./regen-cli-transcripts --repo-root "$GITHUB_WORKSPACE" \
             --ipe-bin "$RUNNER_TEMP/ipe-release/ipe"
-      - name: Fail if the regenerated goldens differ from the committed ones
+      - if: needs.changes.outputs.release_only != 'true'
+        name: Fail if the regenerated goldens differ from the committed ones
         run: tools/scripts/generated-unchanged.sh src/ipe-cli/tests/golden/cli/
 
   # Semantic-parity gate for the doc-side Markdown parser.
@@ -2293,13 +2448,21 @@ jobs:
   markdown-parity:
     runs-on: ubuntu-latest
     needs: [changes, quick-check]
-    if: needs.changes.outputs.cheap == 'true' && needs.changes.outputs.code == 'true'
+    if: (needs.changes.outputs.cheap == 'true' && needs.changes.outputs.code == 'true') || needs.changes.outputs.release_only == 'true'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: ./.github/actions/rust-toolchain-pinned
-      - name: Regenerate the Markdown parity snapshot via an ipe dev run
+      - name: Release-please version/changelog-only diff — trivial pass
+        if: needs.changes.outputs.release_only == 'true'
+        run: |
+          echo "markdown-parity: release-please-only diff (version metadata the cheap version checks judge); trivial pass, not a skip."
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - if: needs.changes.outputs.release_only != 'true'
+        uses: ./.github/actions/rust-toolchain-pinned
+      - if: needs.changes.outputs.release_only != 'true'
+        name: Regenerate the Markdown parity snapshot via an ipe dev run
         run: tools/scripts/regen-markdown-parity.sh
-      - name: Fail if the regenerated snapshot differs from the committed one
+      - if: needs.changes.outputs.release_only != 'true'
+        name: Fail if the regenerated snapshot differs from the committed one
         run: tools/scripts/generated-unchanged.sh src/ipe-docs/src/markdown/parity/snapshot.txt
 
   # A PR run whose outcome a deterministic gate has already decided red gets no
@@ -3237,8 +3400,8 @@ jobs:
   # The live `main-protection` ruleset requires exactly the manifest's derived
   # `{context, integration_id}` set (.github/ci/check_required_set.py). Not
   # required, so on a PR it flags a required-set change the ruleset has not
-  # taken yet; a red on the nightly makes `nightly-green` hold every merge until
-  # the ruleset is reconciled (.github/ci/RECONCILIATION.md).
+  # taken yet. Report-only (`informational`): a red reaches the ci-health
+  # surface and holds no merge (.github/ci/RECONCILIATION.md).
   ruleset-drift:
     name: ruleset-drift
     runs-on: ubuntu-latest
@@ -3271,8 +3434,8 @@ jobs:
   # `prefix-key`, an older generation, a key no restore template produces) or
   # undecided, which refuses. An unreachable entry is not footprint, so a
   # legitimate re-key or a removed cache never counts; static.yml's
-  # `cache-prune` deletes it. A red on the nightly makes `nightly-green` hold
-  # every merge until the drifting input or the oversized entry is removed.
+  # `cache-prune` deletes it. Report-only (`informational`): a red reaches the
+  # ci-health surface and holds no merge.
   cache-budget:
     name: cache-budget
     runs-on: ubuntu-latest
