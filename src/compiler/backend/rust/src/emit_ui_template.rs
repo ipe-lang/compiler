@@ -67,7 +67,7 @@ use std::fmt::Write as _;
 use crate::emit_template::write_json_string;
 use ipe_intern::Symbol;
 use ipe_ir::{Callee, Expr, FuncId, KernelFn, Match};
-use ipe_runtime_rust::length::PxBounds;
+use ipe_runtime_rust::length::{GRID_MIN_WIDTH_KEY, PxBounds};
 
 /// The render/decode nesting ceiling, mirrored from the runtime
 /// (`ipe_runtime::ui::template::MAX_UI_TEMPLATE_DEPTH`). Kept as a local constant
@@ -1658,7 +1658,7 @@ fn static_attr(attr: &Expr, holes: &mut Holes) -> Option<CompileUiAttr> {
             Some(CompileUiAttr::Style(p.clone(), v.clone()))
         }
         (KernelFn::UiGridColumns, [Expr::Int(n)]) => Some(CompileUiAttr::Style(
-            "--ipe-grid-columns".to_string(),
+            GRID_MIN_WIDTH_KEY.to_string(),
             n.to_string(),
         )),
         (KernelFn::UiName, [Expr::Str(v)]) => {
@@ -2019,6 +2019,31 @@ mod tests {
     }
 
     // ── acceptance: direct kernel calls ──────────────────────────────────────
+
+    // A literal `Ui.gridColumns` bakes the key the grid backends read, so the
+    // templated view lays out like the compiled one.
+    #[test]
+    fn grid_columns_bakes_the_key_the_backends_read() {
+        let node = kcall(
+            KernelFn::UiNode,
+            vec![
+                desc_none(),
+                attr_list(vec![kcall(KernelFn::UiGridColumns, vec![Expr::Int(240)])]),
+                child_list(vec![]),
+            ],
+        );
+        assert_eq!(
+            ui_template_of_expr(&node, None),
+            Some(CompileUiTemplate::Node {
+                desc: CompileUiDesc::NoDescription,
+                attrs: vec![CompileUiAttr::Style(
+                    ipe_runtime_rust::length::GRID_MIN_WIDTH_KEY.to_string(),
+                    "240".to_string(),
+                )],
+                children: vec![],
+            })
+        );
+    }
 
     #[test]
     fn text_node_templates() {

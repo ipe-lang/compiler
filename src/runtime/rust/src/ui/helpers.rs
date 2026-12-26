@@ -402,10 +402,11 @@ pub fn ui_scrollbar_y_<M>() -> Attribute<M> {
     Attribute::AttrOverflow("hidden".to_owned(), "auto".to_owned())
 }
 
-/// `Ui.gridColumns : Int -> Attribute msg`
+/// `Ui.gridColumns : Int -> Attribute msg` — the minimum column width of a
+/// `Ui.grid`, in px; the grid fills as many columns as fit.
 #[must_use]
 pub fn ui_grid_columns_<M>(n: i64) -> Attribute<M> {
-    Attribute::AttrStyle("--ipe-grid-columns".to_owned(), n.to_string())
+    Attribute::AttrStyle(crate::length::GRID_MIN_WIDTH_KEY.to_owned(), n.to_string())
 }
 
 // ── Length builders ───────────────────────────────────────────────────────────

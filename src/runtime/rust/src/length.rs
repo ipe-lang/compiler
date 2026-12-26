@@ -105,6 +105,28 @@ impl PxBounds {
     }
 }
 
+/// The `AttrStyle` key `Ui.gridColumns` writes and every grid backend reads: the
+/// minimum column width of a `Ui.grid`, in px.
+///
+/// The writers and the readers name this one constant, so none can write a key
+/// that no backend reads.
+pub const GRID_MIN_WIDTH_KEY: &str = "__gridMin";
+
+/// The widest minimum column a grid accepts; a larger value clamps to it.
+pub const GRID_MIN_WIDTH_MAX: i64 = 100_000;
+
+/// Parse a [`GRID_MIN_WIDTH_KEY`] value into px in `1..=GRID_MIN_WIDTH_MAX`.
+/// `None` (no column floor) for a non-positive or non-integer value.
+#[must_use]
+pub fn grid_min_width(value: &str) -> Option<i64> {
+    value
+        .trim()
+        .parse::<i64>()
+        .ok()
+        .filter(|n| *n > 0)
+        .map(|n| n.min(GRID_MIN_WIDTH_MAX))
+}
+
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests {
