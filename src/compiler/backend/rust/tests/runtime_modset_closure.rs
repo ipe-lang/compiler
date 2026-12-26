@@ -18,7 +18,10 @@
 //! statement, expression, inner `#![cfg]`, child `mod` declaration) do not
 //! fail. A predicate the build host decides (`unix`, `target_os`) varies, so a
 //! reference under it is required; a predicate the evaluator cannot read is
-//! refused. It is the fast counterpart to the ground-truth `ipe`-crate
+//! refused. Inside a declared module the walk also resolves every relative
+//! path — `super::`, `self::`, a bare child path, `crate::<module>::` — to the
+//! nested module it names, and a required one whose every providing item fails
+//! is a breach too. It is the fast counterpart to the ground-truth `ipe`-crate
 //! `seal_modset` E2E gate (which does the actual `cargo build`).
 //!
 //! The same walk reads every `tokio::` path a compiled module names. Each
@@ -598,6 +601,8 @@ enum RefKind {
     Tokio,
     /// A dependency crate, named by its crate name (`-` read as `_`).
     Extern,
+    /// A module nested inside the scanned module, named by its path below it.
+    Child,
 }
 
 /// Every crate a dependency table of the runtime crate or the vendored
@@ -742,8 +747,32 @@ struct GatedRef {
     /// For [`RefKind::Crate`], the first segment after the crate root
     /// (`crate::<seg>`), or a `<no file ..>` marker for a `mod` declaration
     /// whose file is absent; for [`RefKind::Tokio`], the path; for
-    /// [`RefKind::Extern`], the crate name.
+    /// [`RefKind::Extern`], the crate name; for [`RefKind::Child`], the
+    /// module path below the scanned module.
     seg: String,
+    cond: Cfg,
+    /// For [`RefKind::Child`], the predicate of every item that provides the
+    /// name: its `mod` declarations, the `use` items binding it, and the glob
+    /// imports of its parent. Empty for every other kind.
+    providers: Vec<Cfg>,
+}
+
+/// A name a module binds to a child module or an import, under a predicate.
+struct Provided {
+    /// The module path, below the scanned module, the name is bound in.
+    parent: Vec<String>,
+    /// The bound name, or `*` for a glob import.
+    name: String,
+    cond: Cfg,
+    /// Whether a `mod` declaration binds it.
+    module: bool,
+}
+
+/// A relative path naming `name` inside the module at `parent` (below the
+/// scanned module), under a predicate.
+struct RelRef {
+    parent: Vec<String>,
+    name: String,
     cond: Cfg,
 }
 
@@ -754,6 +783,8 @@ struct PendingFile {
     child_dir: PathBuf,
     /// The `super::` hops from it to the crate root.
     depth: usize,
+    /// Its module path below the scanned module.
+    module_path: Vec<String>,
     conds: Vec<Cfg>,
 }
 
@@ -771,10 +802,17 @@ struct RefScanner<'r> {
     consumed: BTreeSet<usize>,
     conds: Vec<Cfg>,
     depth: usize,
+    /// The name of the scanned top-level module; `None` resolves no relative
+    /// path.
+    root_name: Option<String>,
+    /// The current module's path below the scanned module.
+    module_path: Vec<String>,
     child_dir: PathBuf,
     file_dir: PathBuf,
     file: PathBuf,
     refs: Vec<GatedRef>,
+    provided: Vec<Provided>,
+    rel_refs: Vec<RelRef>,
     pending: Vec<PendingFile>,
     errors: Vec<String>,
     /// Set while the tokens of a non-`cfg` attribute are walked: only the
@@ -790,10 +828,14 @@ impl<'r> RefScanner<'r> {
             consumed: BTreeSet::new(),
             conds: Vec::new(),
             depth,
+            root_name: None,
+            module_path: Vec::new(),
             child_dir,
             file_dir: runtime_root.to_path_buf(),
             file: runtime_root.to_path_buf(),
             refs: Vec::new(),
+            provided: Vec::new(),
+            rel_refs: Vec::new(),
             pending: Vec::new(),
             errors: Vec::new(),
             extern_only: false,
@@ -844,7 +886,73 @@ impl<'r> RefScanner<'r> {
 
     fn push(&mut self, kind: RefKind, seg: String) {
         let cond = Cfg::All(self.conds.clone());
-        self.refs.push(GatedRef { kind, seg, cond });
+        self.refs.push(GatedRef {
+            kind,
+            seg,
+            cond,
+            providers: Vec::new(),
+        });
+    }
+
+    /// Bind `name` (`*`: a glob import) in the current module under the
+    /// current predicates; `module`: a `mod` declaration binds it.
+    fn provide(&mut self, name: String, module: bool) {
+        self.provided.push(Provided {
+            parent: self.module_path.clone(),
+            name,
+            cond: Cfg::All(self.conds.clone()),
+            module,
+        });
+    }
+
+    /// Record every module step of the relative path `segs` (`continues`: a
+    /// glob follows it) that lands inside the scanned module: `crate::<root>::`,
+    /// a `super::` chain, `self::`, and a bare path of two or more segments,
+    /// which starts in the current module. Each step names one segment inside
+    /// the module the steps before it reach; [`resolved_child_refs`] keeps the
+    /// steps a module binds.
+    fn record_relative(&mut self, segs: &[String], continues: bool) {
+        let Some(root) = self.root_name.clone() else {
+            return;
+        };
+        let here = || {
+            std::iter::once(root.clone())
+                .chain(self.module_path.iter().cloned())
+                .collect::<Vec<_>>()
+        };
+        let (mut abs, rest) = match segs.first().map(String::as_str) {
+            Some("crate") => (Vec::new(), segs.get(1..).unwrap_or_default()),
+            Some("super") => {
+                let hops = segs.iter().take_while(|s| *s == "super").count();
+                let mut base = here();
+                let Some(keep) = base.len().checked_sub(hops) else {
+                    return;
+                };
+                base.truncate(keep);
+                (base, segs.get(hops..).unwrap_or_default())
+            }
+            Some("self") => (here(), segs.get(1..).unwrap_or_default()),
+            Some(_) if continues || segs.len() > 1 => (here(), segs),
+            _ => return,
+        };
+        abs.extend(rest.iter().cloned());
+        if abs.last().map(String::as_str) == Some("self") {
+            abs.pop();
+        }
+        if abs.first() != Some(&root) {
+            return;
+        }
+        let cond = Cfg::All(self.conds.clone());
+        for i in 1..abs.len() {
+            let (Some(parent), Some(name)) = (abs.get(1..i), abs.get(i)) else {
+                continue;
+            };
+            self.rel_refs.push(RelRef {
+                parent: parent.to_vec(),
+                name: name.clone(),
+                cond: cond.clone(),
+            });
+        }
     }
 
     /// Record `segs` when it is a `tokio::` path (`continues`: a glob follows
@@ -880,6 +988,7 @@ impl<'r> RefScanner<'r> {
         if self.record_tokio(segs, continues) {
             return;
         }
+        self.record_relative(segs, continues);
         let reach = match segs.first().map(String::as_str) {
             Some("crate") => 1,
             Some("super") => {
@@ -929,16 +1038,30 @@ impl<'r> RefScanner<'r> {
                 prefix.pop();
             }
             syn::UseTree::Name(name) => {
+                let bound = if name.ident == "self" {
+                    prefix.last().cloned()
+                } else {
+                    Some(name.ident.to_string())
+                };
                 prefix.push(name.ident.to_string());
                 self.record_use_leaf(prefix);
                 prefix.pop();
+                if let Some(bound) = bound {
+                    self.provide(bound, false);
+                }
             }
             syn::UseTree::Rename(rename) => {
                 prefix.push(rename.ident.to_string());
                 self.record_use_leaf(prefix);
                 prefix.pop();
+                if rename.rename != "_" {
+                    self.provide(rename.rename.to_string(), false);
+                }
             }
-            syn::UseTree::Glob(_) => self.record_path(prefix, true),
+            syn::UseTree::Glob(_) => {
+                self.record_path(prefix, true);
+                self.provide("*".to_owned(), false);
+            }
             syn::UseTree::Group(group) => {
                 for item in &group.items {
                     self.use_tree(item, prefix);
@@ -1002,13 +1125,16 @@ impl<'r> RefScanner<'r> {
     /// file-backed child is queued under the current predicates.
     fn module(&mut self, node: &syn::ItemMod) {
         let name = node.ident.to_string();
+        self.provide(name.clone(), true);
         if let Some((_, items)) = &node.content {
             let child_dir = self.child_dir.join(&name);
             let outer_dir = std::mem::replace(&mut self.child_dir, child_dir);
             self.depth += 1;
+            self.module_path.push(name);
             for item in items {
                 self.visit_item(item);
             }
+            self.module_path.pop();
             self.depth -= 1;
             self.child_dir = outer_dir;
             return;
@@ -1024,10 +1150,13 @@ impl<'r> RefScanner<'r> {
             (path, self.child_dir.join(&name))
         };
         if self.exists(&path) {
+            let mut module_path = self.module_path.clone();
+            module_path.push(name);
             self.pending.push(PendingFile {
                 path,
                 child_dir,
                 depth: self.depth + 1,
+                module_path,
                 conds: self.conds.clone(),
             });
         } else {
@@ -1070,6 +1199,7 @@ impl<'r> RefScanner<'r> {
             };
             self.conds = next.conds;
             self.depth = next.depth;
+            self.module_path = next.module_path;
             self.child_dir = next.child_dir;
             self.file_dir = next
                 .path
@@ -1297,6 +1427,7 @@ fn module_refs(
     errors: &mut Vec<String>,
 ) -> Vec<GatedRef> {
     let mut scanner = RefScanner::new(runtime_root, overlay, runtime_root.join(&decl.name), 1);
+    scanner.root_name = Some(decl.name.clone());
     if let Some(items) = decl.inline {
         for item in items {
             syn::visit::Visit::visit_item(&mut scanner, item);
@@ -1308,6 +1439,7 @@ fn module_refs(
                 path,
                 child_dir,
                 depth: 1,
+                module_path: Vec::new(),
                 conds: Vec::new(),
             });
         } else {
@@ -1320,7 +1452,80 @@ fn module_refs(
     }
     scanner.drain();
     errors.append(&mut scanner.errors);
-    scanner.refs
+    let mut refs = scanner.refs;
+    refs.extend(resolved_child_refs(&scanner.provided, scanner.rel_refs));
+    refs
+}
+
+/// The relative references that name a module a `mod` declaration binds, each
+/// carrying the predicates of everything providing its name: the `mod`
+/// declarations and `use` items binding it in its parent, and that parent's
+/// glob imports. A step no `mod` declaration binds names an item or an import,
+/// and is dropped.
+fn resolved_child_refs(provided: &[Provided], rel_refs: Vec<RelRef>) -> Vec<GatedRef> {
+    let mut named: HashMap<(&[String], &str), Vec<&Provided>> = HashMap::new();
+    let mut globs: HashMap<&[String], Vec<&Cfg>> = HashMap::new();
+    for p in provided {
+        if p.name == "*" {
+            globs.entry(p.parent.as_slice()).or_default().push(&p.cond);
+        } else {
+            named
+                .entry((p.parent.as_slice(), p.name.as_str()))
+                .or_default()
+                .push(p);
+        }
+    }
+    let mut seen: Vec<(Vec<String>, String, Cfg)> = Vec::new();
+    let mut out = Vec::new();
+    for r in rel_refs {
+        let Some(decls) = named
+            .get(&(r.parent.as_slice(), r.name.as_str()))
+            .filter(|decls| decls.iter().any(|p| p.module))
+        else {
+            continue;
+        };
+        let key = (r.parent, r.name, r.cond);
+        if seen.contains(&key) {
+            continue;
+        }
+        let providers = decls
+            .iter()
+            .map(|p| &p.cond)
+            .chain(globs.get(key.0.as_slice()).into_iter().flatten().copied())
+            .cloned()
+            .collect();
+        let seg = key
+            .0
+            .iter()
+            .chain(std::iter::once(&key.1))
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("::");
+        out.push(GatedRef {
+            kind: RefKind::Child,
+            seg,
+            cond: key.2.clone(),
+            providers,
+        });
+        seen.push(key);
+    }
+    out
+}
+
+/// The child references of `refs` the build `env` compiles while every item
+/// providing their name is compiled out: rustc refuses each (E0432/E0433).
+/// A provider the build host decides may hold, so only one that fails in
+/// `env` counts as absent.
+fn child_breaches(refs: &[GatedRef], decl_cond: &Cfg, env: &CfgEnv) -> BTreeSet<String> {
+    let decl = env.eval(decl_cond);
+    refs.iter()
+        .filter(|r| {
+            r.kind == RefKind::Child
+                && decl.and(env.eval(&r.cond)) != Truth::Fails
+                && r.providers.iter().all(|p| env.eval(p) == Truth::Fails)
+        })
+        .map(|r| r.seg.clone())
+        .collect()
 }
 
 /// The crate-root segments `decl`'s module requires in the build `env`: every
@@ -1905,8 +2110,10 @@ fn mod_rs_for_mask(interner: &Interner, main: ipe_intern::Symbol, mask: u32) -> 
 /// fail, and the module supplying `<seg>` is not declared under a predicate
 /// that holds (or under the referencing module's own predicate); or it names a
 /// `tokio::` path under such a predicate that the emitted `tokio` line (none on
-/// wasm) does not enable. A source the scan cannot parse, a predicate it cannot
-/// read and an unclassified `tokio::` path are violations too.
+/// wasm) does not enable; or it reaches a module nested in it, through any path
+/// form, whose every providing item fails. A source the scan cannot parse, a
+/// predicate it cannot read and an unclassified `tokio::` path are violations
+/// too.
 fn closure_violations(
     runtime_root: &Path,
     emit: &Emit,
@@ -1972,6 +2179,12 @@ fn closure_violations(
             &required_of(RefKind::Tokio, &refs, &decl.cond, env),
             tokio.as_ref(),
         ));
+        for child in child_breaches(&refs, &decl.cond, env) {
+            out.push(format!(
+                "`{}` reaches `{}::{child}`, but no item providing it is compiled",
+                decl.name, decl.name
+            ));
+        }
         let required = required_segs(&refs, &decl.cond, env);
         for (seg, dep) in scope.deps_of(&required, &mut cache.defs) {
             let declared = conds
@@ -3188,6 +3401,62 @@ fn tokio_fixture_violations(
         .into_iter()
         .filter(|v| !v.starts_with(UNUSED_DEP) && !v.starts_with(MISSING_DEP))
         .collect()
+}
+
+/// A module's reach into its own gated children is checked through every path
+/// form: a child's `super::` chain, `self::`, a bare child path and
+/// `crate::<module>::` each breach when the child they name is compiled out,
+/// and none does once it is compiled or an import binds the name instead.
+#[test]
+fn nested_references_to_a_gated_child_are_checked_in_every_path_form() {
+    let nav = ("shell/nav_policy.rs", "pub fn attach() {}\n");
+    let gated_child = "#[cfg(feature = \"nav\")]\npub mod nav_policy;\n";
+    let forms = [
+        (
+            "super",
+            "#[cfg(feature = \"app\")]\nmod imp {\n    pub fn open() { super::nav_policy::attach(); }\n}\n",
+        ),
+        ("self", "pub fn open() { self::nav_policy::attach(); }\n"),
+        ("bare", "pub fn open() { nav_policy::attach(); }\n"),
+        (
+            "crate",
+            "pub fn open() { crate::shell::nav_policy::attach(); }\n",
+        ),
+        (
+            "use",
+            "#[cfg(feature = \"app\")]\nmod imp {\n    use super::nav_policy;\n}\n",
+        ),
+    ];
+    for (form, body) in forms {
+        let shell = format!("{gated_child}{body}");
+        let root = closure_fixture(
+            &format!("child_{form}"),
+            &[nav, ("shell.rs", shell.as_str())],
+        );
+        let breach = fixture_violations(&root, "pub mod shell;\n", &["app"]);
+        let closed = fixture_violations(&root, "pub mod shell;\n", &["app", "nav"]);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            breach.iter().any(|v| v.contains("`shell::nav_policy`")),
+            "a `{form}` reach into a compiled-out child must breach; got {breach:?}"
+        );
+        assert!(
+            closed.is_empty(),
+            "a `{form}` reach into a compiled child must not breach; got {closed:?}"
+        );
+    }
+    let aliased = format!(
+        "{gated_child}#[cfg(not(feature = \"nav\"))]\nuse stub as nav_policy;\n\
+         mod stub {{\n    pub fn attach() {{}}\n}}\n\
+         pub fn open() {{ nav_policy::attach(); }}\n"
+    );
+    let root = closure_fixture("child_alias", &[nav, ("shell.rs", aliased.as_str())]);
+    let rebound = fixture_violations(&root, "pub mod shell;\n", &["app"]);
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(
+        rebound.is_empty(),
+        "an import binding the compiled-out child's name provides it; got {rebound:?}"
+    );
 }
 
 // ── unused dependency ────────────────────────────────────────────────────────

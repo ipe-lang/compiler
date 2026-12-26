@@ -671,8 +671,8 @@ fn a_port_program_discloses_js_port() -> TestResult {
 // ── the per-capability `js-port:<axis>` web disclosure ──────────────────────
 
 /// A Web-shape app importing the reserved `Ipe.Browser.Clipboard` module — the
-/// import-derived signal that discloses the SPECIFIC `js-port:clipboard` axis, on
-/// top of the raw `:raw` floor `Js.send` tags.
+/// import-derived signal that discloses the SPECIFIC `js-port:clipboard` axis. The
+/// module's own `Js.send` call discloses that same axis, never `:raw`.
 const CLIPBOARD_APP: &str = r#"module Main exposing (main)
 
 import Ipe.Tea.Web as Web
@@ -724,16 +724,118 @@ fn importing_browser_clipboard_discloses_js_port_clipboard() -> TestResult {
     e2e_support::scratch::fresh(&dir);
     create_project_dir(&dir)?;
     std::fs::write(dir.join("src/Main.ipe"), CLIPBOARD_APP)?;
-    // The `:clipboard` characterised axis AND the `:raw` kernel floor (the
-    // `Clipboard.write` body reaches `Js.send`) are both disclosed.
+    // The `Clipboard.write` body reaches `Js.send` inside the reserved module,
+    // so it discloses `:clipboard`, not `:raw`.
+    let declared = BTreeSet::from([Capability::JsPort(WebCapability::Clipboard)]);
+    let r = verify(&dir, &declared);
+    assert!(
+        r.is_ok(),
+        "importing Ipe.Browser.Clipboard must disclose js-port:clipboard: {r:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// A characterised-only app infers no `js-port:raw`: declaring the raw axis
+/// beside its characterised one is over-declared, so a raw grant is never forced
+/// on an app that ships no hand-rolled port.
+#[test]
+fn a_characterised_only_app_infers_no_raw_port() -> TestResult {
+    let dir = write_single("clipnoraw", CLIPBOARD_APP)?;
     let declared = BTreeSet::from([
         Capability::JsPort(WebCapability::Clipboard),
         Capability::JsPort(WebCapability::Raw),
     ]);
     let r = verify(&dir, &declared);
     assert!(
+        matches!(
+            &r,
+            Err(ipe::CliError::CapabilityMismatch { missing, extra })
+                if missing.is_empty() && extra.contains(&"js-port:raw")
+        ),
+        "a characterised-only app must not infer js-port:raw: {r:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// An app module that speaks a hand-rolled port beside a characterised module
+/// still discloses `js-port:raw`: the characterised grant never covers app code.
+const CLIPBOARD_AND_RAW_APP: &str = r#"module Main exposing (main)
+
+import Ipe.Ffi.Js as Js
+import Ipe.Tea.Web as Web
+import Ipe.Tea.Web.Cmd as Cmd
+import Ipe.Tea.Web.Sub as Sub
+import Ipe.Ui as Ui
+import Ipe.Browser.Clipboard as Clipboard
+
+type alias Model = { n : Int }
+
+type Msg = Copy
+
+init : WebReq -> ( Model, Cmd.Cmd Msg )
+init _r =
+    ( { n = 0 }, Clipboard.write "hello" )
+
+update : Msg -> Model -> ( Model, Cmd.Cmd Msg )
+update _msg model =
+    ( model, Js.send model.n )
+
+view : Model -> Element Msg
+view _model =
+    Ui.text "ok"
+
+subscriptions : Model -> Sub.Sub Msg
+subscriptions _model =
+    Sub.none
+
+main =
+    Web.tea
+        { init = init, update = update, view = view, subscriptions = subscriptions
+        , routes = [], notFound = Copy
+        }
+"#;
+
+/// The app's own `Js.send` keeps `:raw` next to the characterised axis, and an
+/// app granting only the characterised axis is refused naming `js-port:raw`.
+#[test]
+fn an_app_port_beside_a_characterised_module_still_discloses_raw() -> TestResult {
+    let dir = write_single("clipandraw", CLIPBOARD_AND_RAW_APP)?;
+    let exact = BTreeSet::from([
+        Capability::JsPort(WebCapability::Clipboard),
+        Capability::JsPort(WebCapability::Raw),
+    ]);
+    let r = verify(&dir, &exact);
+    assert!(
         r.is_ok(),
-        "importing Ipe.Browser.Clipboard must disclose js-port:clipboard (+ the :raw floor): {r:?}"
+        "an app port discloses :raw beside :clipboard: {r:?}"
+    );
+    let characterised_only = BTreeSet::from([Capability::JsPort(WebCapability::Clipboard)]);
+    let r = verify(&dir, &characterised_only);
+    assert!(
+        matches!(
+            &r,
+            Err(ipe::CliError::CapabilityMismatch { missing, .. })
+                if missing.contains(&"js-port:raw")
+        ),
+        "a characterised grant must not cover an app's own port, got: {r:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// `examples/wasm/browser-permission` grants only `JsPort Permission`; its
+/// inferred set is exactly that, so `ipe release` consent admits it.
+#[test]
+fn the_browser_permission_example_discloses_only_its_axis() -> TestResult {
+    let example = support::repo_root().join("examples/wasm/browser-permission/src/Main.ipe");
+    let dir = write_single("permexample", &std::fs::read_to_string(example)?)?;
+    let declared = BTreeSet::from([Capability::JsPort(WebCapability::Permission)]);
+    let r = verify(&dir, &declared);
+    assert!(
+        r.is_ok(),
+        "browser-permission must infer exactly js-port:permission: {r:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
@@ -781,10 +883,7 @@ fn a_transitive_browser_import_reaches_the_linked_set() -> TestResult {
          subscriptions _model =\n    Sub.none\n\
          main =\n    Web.tea\n        { init = init, update = update, view = view, subscriptions = subscriptions\n        , routes = [], notFound = Copy\n        }\n",
     )?;
-    let declared = BTreeSet::from([
-        Capability::JsPort(WebCapability::Clipboard),
-        Capability::JsPort(WebCapability::Raw),
-    ]);
+    let declared = BTreeSet::from([Capability::JsPort(WebCapability::Clipboard)]);
     let r = verify(&dir, &declared);
     assert!(
         r.is_ok(),
@@ -839,8 +938,8 @@ fn a_port_program_that_hides_js_port_is_rejected() -> TestResult {
 // ── Ipe.Browser.Geolocation — the second first-party web-API module ─────────
 
 /// A Web-shape app importing `Ipe.Browser.Geolocation` — the import-derived signal
-/// that discloses the SPECIFIC `js-port:geolocation` axis on top of the `:raw`
-/// floor the underlying `Js.send`/`Js.subscribe` tag.
+/// that discloses the SPECIFIC `js-port:geolocation` axis; the module's own
+/// `Js.send`/`Js.subscribe` calls disclose that axis too, never `:raw`.
 const GEOLOCATION_APP: &str = r#"module Main exposing (main)
 
 import Ipe.Tea.Web as Web
@@ -901,14 +1000,11 @@ fn write_single(tag: &str, src: &str) -> Result<PathBuf, Box<dyn Error>> {
 #[test]
 fn importing_browser_geolocation_discloses_js_port_geolocation() -> TestResult {
     let dir = write_single("geo", GEOLOCATION_APP)?;
-    let declared = BTreeSet::from([
-        Capability::JsPort(WebCapability::Geolocation),
-        Capability::JsPort(WebCapability::Raw),
-    ]);
+    let declared = BTreeSet::from([Capability::JsPort(WebCapability::Geolocation)]);
     let r = verify(&dir, &declared);
     assert!(
         r.is_ok(),
-        "importing Ipe.Browser.Geolocation must disclose js-port:geolocation (+ the :raw floor): {r:?}"
+        "importing Ipe.Browser.Geolocation must disclose js-port:geolocation: {r:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
@@ -956,10 +1052,7 @@ main =
 #[test]
 fn importing_geolocation_internals_discloses_the_same_axis() -> TestResult {
     let dir = write_single("geointernals", GEOLOCATION_INTERNALS_APP)?;
-    let declared = BTreeSet::from([
-        Capability::JsPort(WebCapability::Geolocation),
-        Capability::JsPort(WebCapability::Raw),
-    ]);
+    let declared = BTreeSet::from([Capability::JsPort(WebCapability::Geolocation)]);
     let r = verify(&dir, &declared);
     assert!(
         r.is_ok(),
@@ -974,8 +1067,7 @@ fn importing_geolocation_internals_discloses_the_same_axis() -> TestResult {
 #[test]
 fn a_geolocation_app_without_the_grant_is_rejected() -> TestResult {
     let dir = write_single("geonogrant", GEOLOCATION_APP)?;
-    // Grant only the raw floor, not the geolocation axis.
-    let declared = BTreeSet::from([Capability::JsPort(WebCapability::Raw)]);
+    let declared = BTreeSet::new();
     let r = verify(&dir, &declared);
     assert!(
         matches!(
@@ -1012,8 +1104,7 @@ fn web_consent_refuses_ungranted_geolocation_then_admits_it() {
 // ── Ipe.Browser.Notification — a first-party web-API module ──────────────────
 
 /// A Web-shape app importing `Ipe.Browser.Notification` — the import-derived signal
-/// that discloses the SPECIFIC `js-port:notification` axis on top of the `:raw`
-/// floor the underlying `Js.send` / `Js.subscribe` tag.
+/// that discloses the SPECIFIC `js-port:notification` axis.
 const NOTIFICATION_APP: &str = r#"module Main exposing (main)
 
 import Ipe.Tea.Web as Web
@@ -1064,14 +1155,11 @@ main =
 #[test]
 fn importing_browser_notification_discloses_js_port_notification() -> TestResult {
     let dir = write_single("note", NOTIFICATION_APP)?;
-    let declared = BTreeSet::from([
-        Capability::JsPort(WebCapability::Notification),
-        Capability::JsPort(WebCapability::Raw),
-    ]);
+    let declared = BTreeSet::from([Capability::JsPort(WebCapability::Notification)]);
     let r = verify(&dir, &declared);
     assert!(
         r.is_ok(),
-        "importing Ipe.Browser.Notification must disclose js-port:notification (+ the :raw floor): {r:?}"
+        "importing Ipe.Browser.Notification must disclose js-port:notification: {r:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
@@ -1082,7 +1170,7 @@ fn importing_browser_notification_discloses_js_port_notification() -> TestResult
 #[test]
 fn a_notification_app_without_the_grant_is_rejected() -> TestResult {
     let dir = write_single("notenogrant", NOTIFICATION_APP)?;
-    let declared = BTreeSet::from([Capability::JsPort(WebCapability::Raw)]);
+    let declared = BTreeSet::new();
     let r = verify(&dir, &declared);
     assert!(
         matches!(
@@ -1099,7 +1187,7 @@ fn a_notification_app_without_the_grant_is_rejected() -> TestResult {
 // ── Ipe.Browser.Storage — a first-party web-API module ──────────────────────
 
 /// A Web-shape app importing `Ipe.Browser.Storage` — the import-derived signal
-/// that discloses the SPECIFIC `js-port:storage` axis on top of the `:raw` floor.
+/// that discloses the SPECIFIC `js-port:storage` axis.
 const STORAGE_APP: &str = r#"module Main exposing (main)
 
 import Ipe.Tea.Web as Web
@@ -1152,14 +1240,11 @@ main =
 #[test]
 fn importing_browser_storage_discloses_js_port_storage() -> TestResult {
     let dir = write_single("storage", STORAGE_APP)?;
-    let declared = BTreeSet::from([
-        Capability::JsPort(WebCapability::Storage),
-        Capability::JsPort(WebCapability::Raw),
-    ]);
+    let declared = BTreeSet::from([Capability::JsPort(WebCapability::Storage)]);
     let r = verify(&dir, &declared);
     assert!(
         r.is_ok(),
-        "importing Ipe.Browser.Storage must disclose js-port:storage (+ the :raw floor): {r:?}"
+        "importing Ipe.Browser.Storage must disclose js-port:storage: {r:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
@@ -1169,7 +1254,7 @@ fn importing_browser_storage_discloses_js_port_storage() -> TestResult {
 #[test]
 fn a_storage_app_without_the_grant_is_rejected() -> TestResult {
     let dir = write_single("storagenogrant", STORAGE_APP)?;
-    let declared = BTreeSet::from([Capability::JsPort(WebCapability::Raw)]);
+    let declared = BTreeSet::new();
     let r = verify(&dir, &declared);
     assert!(
         matches!(
@@ -1186,7 +1271,7 @@ fn a_storage_app_without_the_grant_is_rejected() -> TestResult {
 // ── Ipe.Browser.Vibration — a first-party web-API module ────────────────────
 
 /// A Web-shape app importing `Ipe.Browser.Vibration` — the import-derived signal
-/// that discloses the SPECIFIC `js-port:vibration` axis on top of the `:raw` floor.
+/// that discloses the SPECIFIC `js-port:vibration` axis.
 const VIBRATION_APP: &str = r#"module Main exposing (main)
 
 import Ipe.Tea.Web as Web
@@ -1232,14 +1317,11 @@ main =
 #[test]
 fn importing_browser_vibration_discloses_js_port_vibration() -> TestResult {
     let dir = write_single("vib", VIBRATION_APP)?;
-    let declared = BTreeSet::from([
-        Capability::JsPort(WebCapability::Vibration),
-        Capability::JsPort(WebCapability::Raw),
-    ]);
+    let declared = BTreeSet::from([Capability::JsPort(WebCapability::Vibration)]);
     let r = verify(&dir, &declared);
     assert!(
         r.is_ok(),
-        "importing Ipe.Browser.Vibration must disclose js-port:vibration (+ the :raw floor): {r:?}"
+        "importing Ipe.Browser.Vibration must disclose js-port:vibration: {r:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
@@ -1249,7 +1331,7 @@ fn importing_browser_vibration_discloses_js_port_vibration() -> TestResult {
 #[test]
 fn a_vibration_app_without_the_grant_is_rejected() -> TestResult {
     let dir = write_single("vibnogrant", VIBRATION_APP)?;
-    let declared = BTreeSet::from([Capability::JsPort(WebCapability::Raw)]);
+    let declared = BTreeSet::new();
     let r = verify(&dir, &declared);
     assert!(
         matches!(
@@ -1266,7 +1348,7 @@ fn a_vibration_app_without_the_grant_is_rejected() -> TestResult {
 // ── Ipe.Browser.Share — a first-party web-API module ────────────────────────
 
 /// A Web-shape app importing `Ipe.Browser.Share` — the import-derived signal that
-/// discloses the SPECIFIC `js-port:share` axis on top of the `:raw` floor.
+/// discloses the SPECIFIC `js-port:share` axis.
 const SHARE_APP: &str = r#"module Main exposing (main)
 
 import Ipe.Tea.Web as Web
@@ -1328,14 +1410,11 @@ main =
 #[test]
 fn importing_browser_share_discloses_js_port_share() -> TestResult {
     let dir = write_single("share", SHARE_APP)?;
-    let declared = BTreeSet::from([
-        Capability::JsPort(WebCapability::Share),
-        Capability::JsPort(WebCapability::Raw),
-    ]);
+    let declared = BTreeSet::from([Capability::JsPort(WebCapability::Share)]);
     let r = verify(&dir, &declared);
     assert!(
         r.is_ok(),
-        "importing Ipe.Browser.Share must disclose js-port:share (+ the :raw floor): {r:?}"
+        "importing Ipe.Browser.Share must disclose js-port:share: {r:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
@@ -1345,7 +1424,7 @@ fn importing_browser_share_discloses_js_port_share() -> TestResult {
 #[test]
 fn a_share_app_without_the_grant_is_rejected() -> TestResult {
     let dir = write_single("sharenogrant", SHARE_APP)?;
-    let declared = BTreeSet::from([Capability::JsPort(WebCapability::Raw)]);
+    let declared = BTreeSet::new();
     let r = verify(&dir, &declared);
     assert!(
         matches!(
@@ -1362,7 +1441,7 @@ fn a_share_app_without_the_grant_is_rejected() -> TestResult {
 // ── Ipe.Browser.Battery — a first-party web-API module ──────────────────────
 
 /// A Web-shape app importing `Ipe.Browser.Battery` — the import-derived signal that
-/// discloses the SPECIFIC `js-port:battery` axis on top of the `:raw` floor.
+/// discloses the SPECIFIC `js-port:battery` axis.
 const BATTERY_APP: &str = r#"module Main exposing (main)
 
 import Ipe.Tea.Web as Web
@@ -1412,14 +1491,11 @@ main =
 #[test]
 fn importing_browser_battery_discloses_js_port_battery() -> TestResult {
     let dir = write_single("battery", BATTERY_APP)?;
-    let declared = BTreeSet::from([
-        Capability::JsPort(WebCapability::Battery),
-        Capability::JsPort(WebCapability::Raw),
-    ]);
+    let declared = BTreeSet::from([Capability::JsPort(WebCapability::Battery)]);
     let r = verify(&dir, &declared);
     assert!(
         r.is_ok(),
-        "importing Ipe.Browser.Battery must disclose js-port:battery (+ the :raw floor): {r:?}"
+        "importing Ipe.Browser.Battery must disclose js-port:battery: {r:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
@@ -1429,7 +1505,7 @@ fn importing_browser_battery_discloses_js_port_battery() -> TestResult {
 #[test]
 fn a_battery_app_without_the_grant_is_rejected() -> TestResult {
     let dir = write_single("batterynogrant", BATTERY_APP)?;
-    let declared = BTreeSet::from([Capability::JsPort(WebCapability::Raw)]);
+    let declared = BTreeSet::new();
     let r = verify(&dir, &declared);
     assert!(
         matches!(
@@ -1446,7 +1522,7 @@ fn a_battery_app_without_the_grant_is_rejected() -> TestResult {
 // ── Ipe.Browser.NetworkInfo — a first-party web-API module ──────────────────
 
 /// A Web-shape app importing `Ipe.Browser.NetworkInfo` — the import-derived signal
-/// that discloses the SPECIFIC `js-port:network-info` axis on top of the `:raw` floor.
+/// that discloses the SPECIFIC `js-port:network-info` axis.
 const NETWORK_INFO_APP: &str = r#"module Main exposing (main)
 
 import Ipe.Tea.Web as Web
@@ -1497,14 +1573,11 @@ main =
 #[test]
 fn importing_browser_network_info_discloses_js_port_network_info() -> TestResult {
     let dir = write_single("netinfo", NETWORK_INFO_APP)?;
-    let declared = BTreeSet::from([
-        Capability::JsPort(WebCapability::NetworkInfo),
-        Capability::JsPort(WebCapability::Raw),
-    ]);
+    let declared = BTreeSet::from([Capability::JsPort(WebCapability::NetworkInfo)]);
     let r = verify(&dir, &declared);
     assert!(
         r.is_ok(),
-        "importing Ipe.Browser.NetworkInfo must disclose js-port:network-info (+ the :raw floor): {r:?}"
+        "importing Ipe.Browser.NetworkInfo must disclose js-port:network-info: {r:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
@@ -1514,7 +1587,7 @@ fn importing_browser_network_info_discloses_js_port_network_info() -> TestResult
 #[test]
 fn a_network_info_app_without_the_grant_is_rejected() -> TestResult {
     let dir = write_single("netinfonogrant", NETWORK_INFO_APP)?;
-    let declared = BTreeSet::from([Capability::JsPort(WebCapability::Raw)]);
+    let declared = BTreeSet::new();
     let r = verify(&dir, &declared);
     assert!(
         matches!(
@@ -1531,7 +1604,7 @@ fn a_network_info_app_without_the_grant_is_rejected() -> TestResult {
 // ── Ipe.Browser.FilePicker — a first-party web-API module ────────────────────
 
 /// A Web-shape app importing `Ipe.Browser.FilePicker` — the import-derived signal
-/// that discloses the SPECIFIC `js-port:file` axis on top of the `:raw` floor.
+/// that discloses the SPECIFIC `js-port:file` axis.
 const FILE_PICKER_APP: &str = r#"module Main exposing (main)
 
 import Ipe.Tea.Web as Web
@@ -1578,14 +1651,11 @@ main =
 #[test]
 fn importing_browser_file_picker_discloses_js_port_file() -> TestResult {
     let dir = write_single("filepicker", FILE_PICKER_APP)?;
-    let declared = BTreeSet::from([
-        Capability::JsPort(WebCapability::File),
-        Capability::JsPort(WebCapability::Raw),
-    ]);
+    let declared = BTreeSet::from([Capability::JsPort(WebCapability::File)]);
     let r = verify(&dir, &declared);
     assert!(
         r.is_ok(),
-        "importing Ipe.Browser.FilePicker must disclose js-port:file (+ the :raw floor): {r:?}"
+        "importing Ipe.Browser.FilePicker must disclose js-port:file: {r:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
@@ -1595,7 +1665,7 @@ fn importing_browser_file_picker_discloses_js_port_file() -> TestResult {
 #[test]
 fn a_file_picker_app_without_the_grant_is_rejected() -> TestResult {
     let dir = write_single("filepickernogrant", FILE_PICKER_APP)?;
-    let declared = BTreeSet::from([Capability::JsPort(WebCapability::Raw)]);
+    let declared = BTreeSet::new();
     let r = verify(&dir, &declared);
     assert!(
         matches!(
@@ -1612,7 +1682,7 @@ fn a_file_picker_app_without_the_grant_is_rejected() -> TestResult {
 // ── Ipe.Browser.Camera — a first-party web-API module ────────────────────────
 
 /// A Web-shape app importing `Ipe.Browser.Camera` — the import-derived signal
-/// that discloses the SPECIFIC `js-port:camera` axis on top of the `:raw` floor.
+/// that discloses the SPECIFIC `js-port:camera` axis.
 const CAMERA_APP: &str = r#"module Main exposing (main)
 
 import Ipe.Tea.Web as Web
@@ -1659,14 +1729,11 @@ main =
 #[test]
 fn importing_browser_camera_discloses_js_port_camera() -> TestResult {
     let dir = write_single("camera", CAMERA_APP)?;
-    let declared = BTreeSet::from([
-        Capability::JsPort(WebCapability::Camera),
-        Capability::JsPort(WebCapability::Raw),
-    ]);
+    let declared = BTreeSet::from([Capability::JsPort(WebCapability::Camera)]);
     let r = verify(&dir, &declared);
     assert!(
         r.is_ok(),
-        "importing Ipe.Browser.Camera must disclose js-port:camera (+ the :raw floor): {r:?}"
+        "importing Ipe.Browser.Camera must disclose js-port:camera: {r:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
@@ -1676,7 +1743,7 @@ fn importing_browser_camera_discloses_js_port_camera() -> TestResult {
 #[test]
 fn a_camera_app_without_the_grant_is_rejected() -> TestResult {
     let dir = write_single("cameranogrant", CAMERA_APP)?;
-    let declared = BTreeSet::from([Capability::JsPort(WebCapability::Raw)]);
+    let declared = BTreeSet::new();
     let r = verify(&dir, &declared);
     assert!(
         matches!(
@@ -1693,8 +1760,7 @@ fn a_camera_app_without_the_grant_is_rejected() -> TestResult {
 // ── Ipe.Browser.Microphone — a first-party web-API module ────────────────────
 
 /// A Web-shape app importing `Ipe.Browser.Microphone` — the import-derived
-/// signal that discloses the SPECIFIC `js-port:microphone` axis on top of the
-/// `:raw` floor. The pinned refusal test (IPE-S0002) and the accepted-grant
+/// signal that discloses the SPECIFIC `js-port:microphone` axis. The pinned refusal test (IPE-S0002) and the accepted-grant
 /// path are both exercised.
 const MICROPHONE_APP: &str = r#"module Main exposing (main)
 
@@ -1746,14 +1812,11 @@ main =
 #[test]
 fn importing_browser_microphone_discloses_js_port_microphone() -> TestResult {
     let dir = write_single("microphone", MICROPHONE_APP)?;
-    let declared = BTreeSet::from([
-        Capability::JsPort(WebCapability::Microphone),
-        Capability::JsPort(WebCapability::Raw),
-    ]);
+    let declared = BTreeSet::from([Capability::JsPort(WebCapability::Microphone)]);
     let r = verify(&dir, &declared);
     assert!(
         r.is_ok(),
-        "importing Ipe.Browser.Microphone must disclose js-port:microphone (+ the :raw floor): {r:?}"
+        "importing Ipe.Browser.Microphone must disclose js-port:microphone: {r:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
@@ -1764,9 +1827,7 @@ fn importing_browser_microphone_discloses_js_port_microphone() -> TestResult {
 #[test]
 fn a_microphone_app_without_the_grant_is_rejected_ipe_s0002() -> TestResult {
     let dir = write_single("micnogrant", MICROPHONE_APP)?;
-    // Granting only `:raw` (the kernel floor) is not enough — the specific
-    // `js-port:microphone` axis must be accepted explicitly.
-    let declared = BTreeSet::from([Capability::JsPort(WebCapability::Raw)]);
+    let declared = BTreeSet::new();
     let r = verify(&dir, &declared);
     assert!(
         matches!(
@@ -1783,7 +1844,7 @@ fn a_microphone_app_without_the_grant_is_rejected_ipe_s0002() -> TestResult {
 // ── Ipe.Browser.Gamepad — a first-party web-API module ────────────────────────
 
 /// A Web-shape app importing `Ipe.Browser.Gamepad` — the import-derived signal
-/// that discloses the SPECIFIC `js-port:gamepad` axis on top of the `:raw` floor.
+/// that discloses the SPECIFIC `js-port:gamepad` axis.
 /// Both the accepted-grant path and the IPE-S0002 refusal path are exercised.
 const GAMEPAD_APP: &str = r#"module Main exposing (main)
 
@@ -1830,14 +1891,11 @@ main =
 #[test]
 fn importing_browser_gamepad_discloses_js_port_gamepad() -> TestResult {
     let dir = write_single("gamepad", GAMEPAD_APP)?;
-    let declared = BTreeSet::from([
-        Capability::JsPort(WebCapability::Gamepad),
-        Capability::JsPort(WebCapability::Raw),
-    ]);
+    let declared = BTreeSet::from([Capability::JsPort(WebCapability::Gamepad)]);
     let r = verify(&dir, &declared);
     assert!(
         r.is_ok(),
-        "importing Ipe.Browser.Gamepad must disclose js-port:gamepad (+ the :raw floor): {r:?}"
+        "importing Ipe.Browser.Gamepad must disclose js-port:gamepad: {r:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
@@ -1848,9 +1906,7 @@ fn importing_browser_gamepad_discloses_js_port_gamepad() -> TestResult {
 #[test]
 fn a_gamepad_app_without_the_grant_is_rejected_ipe_s0002() -> TestResult {
     let dir = write_single("gamepadnogrant", GAMEPAD_APP)?;
-    // Granting only `:raw` (the kernel floor) is not enough — the specific
-    // `js-port:gamepad` axis must be accepted explicitly.
-    let declared = BTreeSet::from([Capability::JsPort(WebCapability::Raw)]);
+    let declared = BTreeSet::new();
     let r = verify(&dir, &declared);
     assert!(
         matches!(
