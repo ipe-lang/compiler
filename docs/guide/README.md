@@ -96,7 +96,9 @@ cross-link where topics meet.
   with the app's own auth), [Pub/sub](pubsub.md) (in-process typed broadcast),
   [Browser ports](js.md) (the typed Ipê↔JS seam).
 - **Cryptography** — [Cryptography](crypto.md) (hashes, HMAC, AEAD, and the typed
-  `Key` that makes key/message confusion a compile error).
+  `Key` that makes key/message confusion a compile error),
+  [Passwords](passwords.md) (`Secret` passwords, Argon2id hashing, register and
+  login).
 - **Network and the web** — [HTTP client](http.md) (typed requests to a typed
   `Url`, SSRF-guarded), [WebSockets](websocket.md) (long-lived bidirectional
   frames on a typed `WsUrl`).
