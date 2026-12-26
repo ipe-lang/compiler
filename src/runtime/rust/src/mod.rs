@@ -836,7 +836,8 @@ pub use io::*;
 pub mod debug;
 pub use debug::*;
 
-// auth.rs's module-level deps are `bcrypt` (crypto) + `jsonwebtoken` (jwt) +
+// auth.rs's module-level deps are `argon2` + `bcrypt` + `icu_normalizer`
+// (passwords), `jsonwebtoken` (jwt) +
 // `serde_json` (json), all carried by `jwt` (which implies crypto + json). Its
 // DB flows (register/login/setRole, which reach `sqlx`/`Db`) are individually
 // `#[cfg(feature = "db")]` INSIDE the file, so the module compiles under `jwt`
