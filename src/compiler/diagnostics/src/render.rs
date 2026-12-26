@@ -1123,6 +1123,10 @@ fn type_prose(msg: &TypeError) -> String {
             "The name `{var}` declares what this type variable supports, and this use goes \
              beyond it."
         ),
+        TypeError::GenericUndetermined { var, .. } => format!(
+            "Nothing at this use fixes the type of `{var}`, and the operation it is used \
+             with needs one."
+        ),
         TypeError::RefutablePatternParameter { site, cause } => refutation_prose(*site, cause),
         TypeError::OrPatternBindingMismatch { .. } => {
             "Each option in a `|` pattern has to bind the same names, but these options don't \
@@ -2512,6 +2516,24 @@ fn unmet_duty_label(owed: crate::diagnostic::Owed, found: &str, imposer: Option<
     }
 }
 
+/// The duty `owed` as the property a type must have.
+fn owed_phrase(owed: crate::diagnostic::Owed) -> String {
+    use crate::diagnostic::{Owed, TypeClass};
+    match owed {
+        Owed::Class(class) => {
+            let article = match class {
+                TypeClass::Number | TypeClass::Comparable => "a",
+                TypeClass::Appendable | TypeClass::Equatable => "an",
+            };
+            format!("{article} `{}` type", class.stem())
+        }
+        Owed::Stringify => "a type with a text rendering".to_owned(),
+        Owed::PlainCallbackResult => "a plain value, not a function".to_owned(),
+        Owed::SqlParam => "a SQL parameter type".to_owned(),
+        Owed::Interpolable => "an interpolable type".to_owned(),
+    }
+}
+
 /// The duty `owed`, stated against the offending type `found`.
 fn duty_label(owed: crate::diagnostic::Owed, found: &str) -> String {
     use crate::diagnostic::{INTERPOLABLE_TYPES, Owed, SQL_PARAM_TYPES, TypeClass};
@@ -2608,6 +2630,10 @@ fn type_label(msg: &TypeError) -> Option<String> {
             origin.as_ref().map(|o| o.kernel_label.as_ref()),
         )),
         TypeError::DeclaredClassRefusal { var, reason } => Some(class_refusal_label(var, *reason)),
+        TypeError::GenericUndetermined { var, owed } => Some(format!(
+            "`{var}` is left undetermined here, but it must be {}",
+            owed_phrase(*owed)
+        )),
         TypeError::RefutablePatternParameter { cause, .. } => Some(refutation_label(cause)),
         TypeError::OrPatternBindingMismatch { names } => {
             // The payload carries only the *difference* — the names bound by some

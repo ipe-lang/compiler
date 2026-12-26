@@ -1659,6 +1659,17 @@ pub enum TypeError {
         /// What the declaration cannot admit.
         reason: ClassRefusal,
     },
+    /// A use of a generic binding leaves one of its type variables
+    /// undetermined while that variable owes a duty: no type the program
+    /// fixes answers it, so the emitted Rust could not infer one
+    /// (`List.length (empties 1)` with `empties : Int -> List comparable`).
+    /// [IPE-T0014]
+    GenericUndetermined {
+        /// The variable as the referenced binding's signature spells it.
+        var: Box<str>,
+        /// The duty it owes.
+        owed: Owed,
+    },
     /// A pattern in a binding position (lambda param, function-def head, or
     /// `let` binder) is refused: it can fail to match (`\(Just x) ->`, `\(1) ->`,
     /// `\([a]) ->`), or it unwraps a constructor (`f (Meters n) =`), which a
@@ -3438,6 +3449,7 @@ impl Diagnostic {
                 | TypeError::CtorPatternArity { .. }
                 | TypeError::SuperTypeUnsatisfied { .. }
                 | TypeError::DeclaredClassRefusal { .. }
+                | TypeError::GenericUndetermined { .. }
                 | TypeError::RefutablePatternParameter { .. }
                 | TypeError::OrPatternBindingMismatch { .. }
                 | TypeError::TaskArity { .. }
@@ -3716,9 +3728,9 @@ const fn type_code(msg: &TypeError) -> Code {
         TypeError::NoSuchField { .. } => IPE_T0012,
         TypeError::BuiltinRecordUpdate { .. } => IPE_T0017,
         TypeError::CtorPatternArity { .. } => IPE_T0013,
-        TypeError::SuperTypeUnsatisfied { .. } | TypeError::DeclaredClassRefusal { .. } => {
-            IPE_T0014
-        }
+        TypeError::SuperTypeUnsatisfied { .. }
+        | TypeError::DeclaredClassRefusal { .. }
+        | TypeError::GenericUndetermined { .. } => IPE_T0014,
         TypeError::RefutablePatternParameter { .. } => IPE_T0015,
         TypeError::OrPatternBindingMismatch { .. } => IPE_T0019,
         TypeError::TaskArity { .. } => IPE_T0016,
@@ -4100,6 +4112,13 @@ fn type_help(msg: &TypeError) -> Vec<HelpLine> {
         TypeError::DeclaredClassRefusal { var, reason } => {
             vec![HelpLine::Note(class_refusal_help(var, *reason).into())]
         }
+        TypeError::GenericUndetermined { var, .. } => vec![HelpLine::Note(
+            format!(
+                "annotate the value this use produces or consumes so its type fixes \
+                 `{var}` (for example a typed `let` binding)"
+            )
+            .into(),
+        )],
         TypeError::SuperTypeUnsatisfied {
             origin: Some(origin),
             ..
