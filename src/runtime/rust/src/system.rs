@@ -7809,11 +7809,7 @@ mod scrub_log_controls_tests {
             let text = ScrubbedLine::of_refusal(&RefusedText::new(raw)).to_string();
             assert_eq!(unquote(&text), Some((raw.to_owned(), "")), "{text:?}");
             assert!(
-                !RefusedText::new(raw)
-                    .to_string()
-                    .replace("\\\\", "")
-                    .replace("\\`", "")
-                    .contains('`'),
+                !text.replace("\\\\", "").replace("\\`", "").contains('`'),
                 "a backtick-quoted text ends its own span: {raw:?}"
             );
         }

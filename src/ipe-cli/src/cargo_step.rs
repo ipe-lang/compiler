@@ -879,9 +879,7 @@ fn run_to_exit<W: Write + Send + 'static>(
         waited,
         stdout,
         stderr,
-    } = pipes.drain_into(live, StdoutShown::JsonLines, || {
-        wait_within(&mut child, started, wall)
-    });
+    } = pipes.drain_into(live, || wait_within(&mut child, started, wall));
     Ok(Drained {
         waited: waited?,
         stdout,
@@ -1521,7 +1519,7 @@ impl CargoPipes {
         let stderr = std::io::stderr();
         let mode = Mode::for_stream(&stderr);
         let live = Mutex::new(Live::watch(stderr, mode, show, EMITTED_PROGRAM));
-        let drained = self.drain_into(&live, StdoutShown::JsonLines, wait);
+        let drained = self.drain_into(&live, wait);
         if let Some(outcome) = verdict(&drained.waited) {
             live.into_inner()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -1532,7 +1530,7 @@ impl CargoPipes {
 
     /// Drain both pipes on threads scoped to this call while `wait` runs on
     /// the calling thread, and return once all three are done, relaying stderr
-    /// through `live` and, when `shown` says so, each JSON line of stdout too.
+    /// through `live`, and each JSON line of stdout too.
     ///
     /// Draining both pipes at once keeps a full, unread pipe buffer from
     /// stalling cargo. The drains end at end-of-stream, which cargo's exit
@@ -1540,7 +1538,6 @@ impl CargoPipes {
     fn drain_into<T, W: Write + Send + 'static>(
         self,
         live: &Mutex<Live<W>>,
-        shown: StdoutShown,
         wait: impl FnOnce() -> T,
     ) -> Drained<T> {
         let Self {
@@ -1552,15 +1549,10 @@ impl CargoPipes {
             let stdout = std::thread::Builder::new().spawn_scoped(scope, move || {
                 stdout
                     .map(|pipe| {
-                        let kept = match shown {
-                            StdoutShown::Kept => read_capped(pipe, stdout_cap),
-                            StdoutShown::JsonLines => {
-                                let mut lines = LineCut::new(LIVE_LINE_CAP);
-                                read_capped_with(pipe, stdout_cap, |bytes| {
-                                    lines.feed(bytes, |line| show_json_line(line, live));
-                                })
-                            }
-                        };
+                        let mut lines = LineCut::new(LIVE_LINE_CAP);
+                        let kept = read_capped_with(pipe, stdout_cap, |bytes| {
+                            lines.feed(bytes, |line| show_json_line(line, live));
+                        });
                         stdout_drain(kept, stdout_cap)
                     })
                     .unwrap_or_default()
@@ -1705,15 +1697,6 @@ fn relay_stderr<W: Write + Send + 'static>(
         }
     }
     drain
-}
-
-/// Which of a build's stdout lines [`CargoPipes::drain_into`] shows live.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StdoutShown {
-    /// None: stdout is only kept, for a caller that renders it itself.
-    Kept,
-    /// Each whole JSON line of at most [`LIVE_LINE_CAP`] bytes.
-    JsonLines,
 }
 
 /// Cuts a byte stream into newline-ended lines of at most `cap` bytes.

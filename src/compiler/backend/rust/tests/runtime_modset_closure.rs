@@ -1484,16 +1484,16 @@ fn resolved_child_refs(provided: &[Provided], rel_refs: Vec<RelRef>) -> Vec<Gate
         else {
             continue;
         };
+        let providers = decls
+            .iter()
+            .map(|p| &p.cond)
+            .chain(globs.get(r.parent.as_slice()).into_iter().flatten().copied())
+            .cloned()
+            .collect();
         let key = (r.parent, r.name, r.cond);
         if seen.contains(&key) {
             continue;
         }
-        let providers = decls
-            .iter()
-            .map(|p| &p.cond)
-            .chain(globs.get(key.0.as_slice()).into_iter().flatten().copied())
-            .cloned()
-            .collect();
         let seg = key
             .0
             .iter()

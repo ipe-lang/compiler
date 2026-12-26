@@ -695,7 +695,7 @@ fn rescope<W: notify::Watcher>(
     let recursive_mode = scope.recursive_mode();
     let old_roots = watched_roots(&shared.read().unwrap_or_else(PoisonError::into_inner));
     let new_roots = watched_roots(&scope);
-    let mut added = Vec::new();
+    let mut added: Vec<PathBuf> = Vec::new();
     for dir in new_roots.difference(&old_roots) {
         if let Err(e) = watcher.watch(dir, recursive_mode) {
             for undo in &added {
@@ -3962,7 +3962,10 @@ mod tests {
         strip_ansi, surface_after, watch_emit_settings, watch_line, watch_runtime_dep,
         watch_status_body, watch_store_path,
     };
-    use super::{BuildHealth, RestartOutcomeKind, WatchEvent, hot_swap_line, watch_line_in};
+    use super::{
+        BuildHealth, RestartOutcomeKind, WatchEvent, hot_swap_line, outcome_is_running,
+        restart_outcome_kind, watch_line_in,
+    };
     #[cfg(unix)]
     use super::{
         EventWait, Received, after_child_exit, child_command, event_wait, failure_fallback,
