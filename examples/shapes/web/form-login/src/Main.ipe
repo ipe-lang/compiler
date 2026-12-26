@@ -1,0 +1,107 @@
+module Main exposing (main)
+
+-- | form-login — a login form declared once with `Ipe.Ui.Form`.
+--
+-- One definition names the fields, draws the inputs and checks the submit. The
+-- password is read only on submit, arrives as a `Secret`, and is never stored in
+-- the model or written back into the page.
+--
+-- The example checks no credentials: a real app verifies the password where this
+-- one only greets the address.
+
+import Ipe.Result exposing (Result(..))
+import Ipe.Secret exposing (Secret)
+import Ipe.String as String
+import Ipe.Tea.Web as Web
+import Ipe.Tea.Web.Cmd as Cmd
+import Ipe.Tea.Web.Sub as Sub
+import Ipe.Ui as Ui
+import Ipe.Ui.Form as Form
+
+
+type alias Login =
+    { email : String, password : Secret }
+
+
+requireAt : String -> Result String String
+requireAt address =
+    if String.contains "@" address then
+        Ok address
+
+    else
+        Err "Enter an email address."
+
+
+emailField : Form.Field String
+emailField =
+    Form.text "email"
+        |> Form.check requireAt
+
+
+passwordField : Form.SecretField
+passwordField =
+    Form.password "password"
+
+
+loginForm : Form.Form Login
+loginForm =
+    Form.succeed (\email password -> { email = email, password = password })
+        |> Form.with emailField
+        |> Form.withSecret passwordField
+
+
+type alias Model =
+    { form : Form.State
+    , notice : String
+    }
+
+
+type Msg
+    = SignIn (Result Form.State Login)
+    | NoOp
+
+
+init : WebReq -> ( Model, Cmd.Cmd Msg )
+init _req =
+    ( { form = Form.blank, notice = "Sign in." }, Cmd.none )
+
+
+update : Msg -> Model -> ( Model, Cmd.Cmd Msg )
+update msg model =
+    case msg of
+        SignIn (Err state) ->
+            ( { model | form = state, notice = "Sign in." }, Cmd.none )
+
+        SignIn (Ok login) ->
+            ( { model | form = Form.blank, notice = "Hello, " ++ login.email }, Cmd.none )
+
+        NoOp ->
+            ( model, Cmd.none )
+
+
+subscriptions : Model -> Sub.Sub Msg
+subscriptions _model =
+    Sub.none
+
+
+view : Model -> Element Msg
+view model =
+    Ui.column []
+        [ Ui.text model.notice
+        , Ui.form [ Form.onSubmit loginForm SignIn ]
+            [ Form.input model.form emailField "Email"
+            , Form.secretInput model.form passwordField "Password"
+            , Ui.input [ Ui.htmlAttribute "type" "submit" ]
+            ]
+        ]
+
+
+main =
+    Web.tea
+        { init = init
+        , update = update
+        , view = view
+        , subscriptions = subscriptions
+        , routes = []
+        , notFound = NoOp
+        }
