@@ -1,7 +1,9 @@
 -- | `Ipe.Ui.Form` — one definition that checks a submitted form and draws it.
 --
 -- A `Field` names one input and says how to read its text. A `Form` combines
--- fields into one typed value. `run` turns the submitted name/value pairs into
+-- fields into one typed value: `fields` builds a record from a record of forms,
+-- each made by `field` or `secretField`, and `map` and `map2` transform and
+-- pair forms. `run` turns the submitted name/value pairs into
 -- that value, or into a `State` holding what to show again. The same definition
 -- draws the inputs (`input`, `secretInput`) and handles the submit
 -- (`onSubmit`), so a field name is written once.
@@ -45,9 +47,10 @@
 --
 --     loginForm : Form.Form Login
 --     loginForm =
---         Form.succeed (\email password -> { email = email, password = password })
---             |> Form.with emailField
---             |> Form.withSecret passwordField
+--         Form.fields
+--             { email = Form.field emailField
+--             , password = Form.secretField passwordField
+--             }
 --
 --     type Msg
 --         = SignIn (Result Form.State Login)
@@ -86,14 +89,19 @@
 --
 --     signUpForm : Form.Form Login
 --     signUpForm =
---         Form.succeed (\email password -> { email = email, password = password })
---             |> Form.with (Form.check requireAt emailField)
---             |> Form.withSecret (Form.newPassword "password" [])
+--         Form.fields
+--             { email = Form.field (Form.check requireAt emailField)
+--             , password = Form.secretField (Form.newPassword "password" [])
+--             }
+--
+-- `fields` is read by the compiler: write the record directly in the call. Each
+-- record key is the field of the built record, and the name each input is sent
+-- under comes from its `Field` or `SecretField`.
 module Ipe.Ui.Form exposing
     ( Form, Field, SecretField
     , State, Problem(..), PasswordRule(..), Strength(..)
     , text, password, newPassword, check
-    , succeed, with, withSecret
+    , fields, field, secretField, map, map2
     , run, blank, strength
     , input, secretInput, onSubmit
     )
@@ -318,62 +326,97 @@ addRule rule asked =
             { asked | symbol = True }
 
 
-{-| `succeed value` — a form with no fields that always yields `value`.
-Give it a constructor function and add its arguments with `with` and
-`withSecret`, in order.
+{-| `fields { email = emailForm, password = passwordForm }` — a form that
+builds a record from the forms written under each key, reading every one.
+
+The record must be written in the call itself, with at least one field: the
+compiler reads the field names from it. Passing `fields` as a value, piping into
+it, or giving it anything but a record literal is refused.
+
+The built record takes its keys from the record written here. The name each
+input is sent under comes from its `Field` or `SecretField`.
 -}
-succeed : a -> Form a
-succeed value =
-    Form [] (\_ -> Ok value)
+fields : spec -> Form record
+fields _ =
+    Form [] (\_ -> Err [])
 
 
-{-| `with field form` — read `field` and pass its value to the function `form`
+{-| `field input` — a form that reads the one text field `input`.
+-}
+field : Field a -> Form a
+field declared =
+    case declared of
+        Field name limit parse ->
+            Form
+                [ Shown name ]
+                (\pairs -> named name (readText limit parse (Dict.get name pairs)))
+
+
+{-| `secretField input` — a form that reads the one password field `input` as a
+`Secret`.
+-}
+secretField : SecretField -> Form Secret
+secretField declared =
+    case declared of
+        SecretField name use ->
+            Form
+                [ Hidden name ]
+                (\pairs -> named name (readSecret use (Dict.get name pairs)))
+
+
+{-| `map change form` — the form that applies `change` to the value `form`
 yields.
 -}
-with : Field b -> Form (b -> a) -> Form a
-with field form =
-    case field of
-        Field name limit parse ->
-            case form of
-                Form slots build ->
-                    Form
-                        (Shown name :: slots)
-                        (\pairs -> feed name (build pairs) (readText limit parse (Dict.get name pairs)))
+map : (a -> b) -> Form a -> Form b
+map change form =
+    case form of
+        Form slots build ->
+            Form slots (\pairs -> Result.map change (build pairs))
 
 
-{-| `withSecret field form` — read a password `field` and pass it, as a
-`Secret`, to the function `form` yields.
+{-| `map2 combine first second` — the form that reads both forms and combines
+their values. The problems of both are reported together.
 -}
-withSecret : SecretField -> Form (Secret -> a) -> Form a
-withSecret field form =
-    case field of
-        SecretField name use ->
-            case form of
-                Form slots build ->
+map2 : (a -> b -> c) -> Form a -> Form b -> Form c
+map2 combine first second =
+    case first of
+        Form firstSlots buildFirst ->
+            case second of
+                Form secondSlots buildSecond ->
                     Form
-                        (Hidden name :: slots)
-                        (\pairs -> feed name (build pairs) (readSecret use (Dict.get name pairs)))
+                        (List.append firstSlots secondSlots)
+                        (\pairs -> merge combine (buildFirst pairs) (buildSecond pairs))
 
 
--- Apply the built function to the next field, keeping every problem.
-feed : String -> Result (List ( String, Problem )) (b -> a) -> Result Problem b -> Result (List ( String, Problem )) a
-feed name built read =
-    case built of
-        Ok make ->
-            case read of
-                Ok value ->
-                    Ok (make value)
+named : String -> Result Problem a -> Result (List ( String, Problem )) a
+named name read =
+    case read of
+        Ok value ->
+            Ok value
 
-                Err problem ->
-                    Err [ ( name, problem ) ]
+        Err problem ->
+            Err [ ( name, problem ) ]
 
-        Err problems ->
-            case read of
-                Ok _ ->
+
+-- `refused` keeps the last problem of a name, so the earlier form's come last.
+merge : (a -> b -> c) -> Result (List ( String, Problem )) a -> Result (List ( String, Problem )) b -> Result (List ( String, Problem )) c
+merge combine first second =
+    case first of
+        Ok a ->
+            case second of
+                Ok b ->
+                    Ok (combine a b)
+
+                Err problems ->
                     Err problems
 
-                Err problem ->
-                    Err (( name, problem ) :: problems)
+        Err firstProblems ->
+            case second of
+                Ok _ ->
+                    Err firstProblems
+
+                Err secondProblems ->
+                    Err (List.append secondProblems firstProblems)
 
 
 readText : Int -> (String -> Result Problem a) -> Maybe String -> Result Problem a
