@@ -273,7 +273,7 @@ const SITES: &[SiteRow] = &[
     (
         "host_toolchain.rs",
         "xcode_select_path",
-        "xcode_select",
+        "xcode_select.as_path()",
         Runner::Local("TOOL_QUERY_LIMITS"),
         1,
     ),
