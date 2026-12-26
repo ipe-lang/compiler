@@ -1,4 +1,4 @@
-Run the whole project gate: format, type-check, build, then test.
+Run the whole project gate: format, type-check, build, then test. A library builds no program, so its build stage is reported as skipped.
 
 ```
 ipe verify [<path>]

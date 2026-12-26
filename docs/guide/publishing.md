@@ -123,14 +123,15 @@ package =
   package.
 
 Write your code under `src/`, keep each public module in `exposedModules`, and
-type-check it and run its tests before you publish:
+verify it before you publish:
 
 ```sh
-ipe type-check
-ipe test
+ipe verify
 ```
 
-A library has no entry to run, so `ipe dev build` refuses it.
+It checks formatting, type-checks your modules and runs `tests/Main.ipe` when you
+have one. It reports the build stage as skipped: a library builds no program, so
+`ipe dev build` refuses it.
 
 ## Declare what your package can do
 
