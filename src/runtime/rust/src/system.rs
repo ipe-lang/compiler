@@ -960,21 +960,6 @@ impl ScrubbedDisplay for RefusedText {
     }
 }
 
-/// The scrubbed text without its delimiters, for the `Server.listen`
-/// refusals that quote it between backticks in their own operator text: its
-/// `` ` `` and `"` are escaped as in [`Render::quote`], so it cannot end the
-/// span it sits in.
-impl std::fmt::Display for RefusedText {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut out = Render::new(Quote::Scrubbed);
-        out.push_body(&self.text);
-        if self.cut {
-            out.push_cut_marker();
-        }
-        f.write_str(&out.text)
-    }
-}
-
 /// How a [`Render`] writes the foreign text a refusal quotes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Quote {

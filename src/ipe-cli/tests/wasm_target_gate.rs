@@ -40,6 +40,21 @@ fn write_fixture(source: &str) -> ipe::RootFixture {
     ipe::RootFixture::main(source).expect("write the project fixture")
 }
 
+/// The manifest field serving the browser bundle at the base `/app`.
+const APP_BASE_FIELD: &str = r#"delivery = { browser = { basePath = "/app" } }"#;
+
+/// A project of `source` whose manifest serves the browser bundle at `/app`.
+fn write_fixture_at_app_base(source: &str) -> ipe::RootFixture {
+    let tree = ipe::project_root::SourceTree::main(source).field(APP_BASE_FIELD);
+    ipe::RootFixture::from_tree(&tree).expect("write the project fixture")
+}
+
+/// The emitted text after the first `call` in `main_rs`, leading whitespace
+/// dropped: the call's first argument opens it.
+fn first_arg_of<'a>(main_rs: &'a str, call: &str) -> Option<&'a str> {
+    main_rs.split_once(call).map(|(_, rest)| rest.trim_start())
+}
+
 fn wasm_options(intent: ipe_backend_rust::BuildIntent) -> BuildOptions {
     BuildOptions {
         target: ipe_ir::Target::WasmClient,
@@ -157,7 +172,8 @@ const PURE_UI_APP: &str = "module Main exposing (main)\n\
 
 /// Under a `/app` mount base the shell loads `boot.js`, the glue and the
 /// module from absolute URLs under the base, so a deep-link reload still boots;
-/// no page-relative `./` URL remains.
+/// no page-relative `./` URL remains. The client entry is handed the same base
+/// first (R-6), so its links and `req.path` sit under it too.
 #[test]
 fn wasm_shell_urls_derive_from_base() -> Result<(), Box<dyn std::error::Error>> {
     let out = build_shell("wasm_shell_app_base", "/app")?;
@@ -174,6 +190,12 @@ fn wasm_shell_urls_derive_from_base() -> Result<(), Box<dyn std::error::Error>> 
     );
     assert!(!index.contains("./"), "{index}");
     assert!(!boot.contains("./"), "{boot}");
+    let main_rs = std::fs::read_to_string(out.join("src/main.rs"))?;
+    assert!(
+        first_arg_of(&main_rs, "ipe_runtime::wasm::wasm_app(")
+            .is_some_and(|rest| rest.starts_with("\"/app\",")),
+        "the client entry must mount under the manifest's `/app`:\n{main_rs}"
+    );
     Ok(())
 }
 
@@ -411,6 +433,11 @@ fn wasm_web_app_ipe_main_return_type_is_ipe_task() {
         main_rs.contains("ipe_runtime::wasm::wasm_app"),
         "`ipe_main` body must call `ipe_runtime::wasm::wasm_app` on the wasm target:\n{main_rs}"
     );
+    assert!(
+        first_arg_of(&main_rs, "ipe_runtime::wasm::wasm_app(")
+            .is_some_and(|rest| rest.starts_with("\"\",")),
+        "a client served at the root mounts under the empty base:\n{main_rs}"
+    );
 }
 
 /// A routed `Web.tea`: the Model has a `page` field and `routes` is non-empty.
@@ -508,6 +535,10 @@ fn routed_web_app_emits_wasm_app_routed() {
         "a routed wasm app must call `wasm_app_routed`, got:\n{main_rs}"
     );
     assert!(
+        first_arg_of(&main_rs, "wasm_app_routed(").is_some_and(|rest| rest.starts_with("\"\",")),
+        "a client served at the root mounts under the empty base:\n{main_rs}"
+    );
+    assert!(
         !main_rs.contains("WasmRoutedApp"),
         "routed wasm app must not emit a WasmRoutedApp error:\n{main_rs}"
     );
@@ -517,6 +548,24 @@ fn routed_web_app_emits_wasm_app_routed() {
     assert!(
         mod_rs.contains("pub mod route"),
         "wasm runtime mod.rs must expose `route` for `Route::new`:\n{mod_rs}"
+    );
+}
+
+/// R-6: a routed client whose manifest serves it at `/app` is handed that base
+/// as its entry's first argument, so it locates the address bar below `/app`
+/// and commits every page's URL under it.
+#[test]
+fn routed_web_app_mounts_under_the_manifest_base() {
+    let dir = scratch("wasm_gate_routed_app_base");
+    let fixture = write_fixture_at_app_base(ROUTED_APP);
+    let out = dir.join("out");
+    build_wasm(&fixture, &out).expect("routed Web.tea at `/app` must build under --target wasm");
+
+    let main_rs = std::fs::read_to_string(out.join("src/main.rs")).expect("emitted main.rs");
+    assert!(
+        first_arg_of(&main_rs, "wasm_app_routed(")
+            .is_some_and(|rest| rest.starts_with("\"/app\",")),
+        "the routed entry must mount under the manifest's `/app`:\n{main_rs}"
     );
 }
 
@@ -577,12 +626,21 @@ fn routed_web_app_compiles_for_wasm() {
         ipe_backend_rust::BuildIntent::Release,
         ipe_backend_rust::BuildIntent::Development,
     ] {
-        for (name, source) in [
-            ("wasm_routed_seal", ROUTED_APP),
-            ("wasm_routed_on_navigate_seal", ROUTED_ON_NAVIGATE_APP),
+        for (name, source, at_app_base) in [
+            ("wasm_routed_seal", ROUTED_APP, false),
+            (
+                "wasm_routed_on_navigate_seal",
+                ROUTED_ON_NAVIGATE_APP,
+                false,
+            ),
+            ("wasm_routed_app_base_seal", ROUTED_APP, true),
         ] {
             let label = format!("{name}_{intent:?}");
-            let fixture = write_fixture(source);
+            let fixture = if at_app_base {
+                write_fixture_at_app_base(source)
+            } else {
+                write_fixture(source)
+            };
             let out = scratch_isolated(&label).join("out");
             build_wasm_for(&fixture, &out, intent)
                 .expect("a routed Web.tea must emit under --target wasm");

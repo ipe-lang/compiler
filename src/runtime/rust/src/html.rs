@@ -250,8 +250,8 @@ pub fn render_html<M>(node: &Html<M>) -> String {
 /// under an RCDATA or RAWTEXT ancestor is text, never stamped.
 #[derive(Clone, Debug)]
 pub enum RenderCtx<'a> {
-    /// No stamp, and page links at the root base: emitted code, the static
-    /// page render, the browser runtime.
+    /// No stamp, and page links at the root base: emitted code and the static
+    /// page render.
     Unstamped,
     /// A session's render, under that session's marks.
     Session(&'a SessionMarks),
@@ -275,12 +275,18 @@ impl RenderCtx<'_> {
 }
 
 /// What the browser client's every render carries: the page's own
-/// authority, read from its location, and whether a trusted frame's popups
-/// may leave its sandbox.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// authority, read from its location, the base its page links are joined
+/// to, and whether a trusted frame's popups may leave its sandbox.
+///
+/// It has no default: a client render's base is the one its entry parsed,
+/// never a root nobody chose.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClientMarks {
     /// The authority the page is shown on.
     pub page: PageAuthority,
+    /// The base every page link's route is joined to.
+    #[cfg(feature = "web-core")]
+    pub base: crate::encoding::EncodedBase,
     /// Whether escaped popups are held.
     pub popups: EscapedPopups,
 }
@@ -373,7 +379,8 @@ pub(crate) const PAGE_NAV_ATTR: &str = "ipe-nav";
 fn page_href_value(route: &crate::web::route::RoutePath, stamp: &RenderCtx<'_>) -> String {
     let joined = match stamp {
         RenderCtx::Session(marks) => crate::dom::dispatch::BrowserPath::of(&marks.base, route),
-        RenderCtx::Unstamped | RenderCtx::Client(_) => crate::dom::dispatch::BrowserPath::of(
+        RenderCtx::Client(marks) => crate::dom::dispatch::BrowserPath::of(&marks.base, route),
+        RenderCtx::Unstamped => crate::dom::dispatch::BrowserPath::of(
             &crate::encoding::MountBase::root().encoded(),
             route,
         ),
@@ -3086,6 +3093,8 @@ mod tests {
     fn client_on(host: &str, popups: EscapedPopups) -> ClientMarks {
         ClientMarks {
             page: PageAuthority::of_location_host(host),
+            #[cfg(feature = "web-core")]
+            base: crate::encoding::MountBase::root().encoded(),
             popups,
         }
     }
@@ -4925,6 +4934,42 @@ mod tests {
         // Without a page link the program attributes pass as written.
         let plain = link_pairs(&program());
         assert!(plain.contains(&pair("aria-current", "true")), "{plain:?}");
+    }
+
+    /// R-3: under the client's marks a page link's `href` is its route under
+    /// the client's base, in a first paint and in a diff alike; at the root
+    /// base it is the route itself (CI job `runtime-full-features`).
+    #[cfg(feature = "web-core")]
+    #[test]
+    #[allow(clippy::expect_used)] // a literal base parses
+    fn client_page_link_joins_the_client_base() {
+        let link = |path: &str| {
+            let mut t: Html<()> = Html::HElement(
+                "a".into(),
+                vec![Attribute::PageHref(page_target(path, PageMark::Away))],
+                vec![],
+            );
+            assign_ipe_ids(&mut t, "r");
+            t
+        };
+        let app = crate::encoding::MountBase::parse("/app").expect("a literal base");
+        let marks = ClientMarks {
+            base: app.encoded(),
+            ..client_on("other.example", EscapedPopups::Dropped)
+        };
+        let root = client_on("other.example", EscapedPopups::Dropped);
+        let painted = render_html_in(&link("/x"), &RenderCtx::Client(&marks));
+        assert!(painted.contains(" href=\"/app/x\""), "{painted}");
+        assert!(!painted.contains("nonce"), "{painted}");
+        let painted = render_html_in(&link("/x"), &RenderCtx::Client(&root));
+        assert!(painted.contains(" href=\"/x\""), "{painted}");
+        let patches = crate::dom::diff::diff(&link("/x"), &link("/y"), &RenderCtx::Client(&marks));
+        assert!(
+            patches
+                .iter()
+                .any(|p| p.attrs.get("href") == Some(&Some("/app/y".to_owned()))),
+            "{patches:?}"
+        );
     }
 
     /// `painted_pairs` serializes no `PageHref`: `page_href_value` is the one

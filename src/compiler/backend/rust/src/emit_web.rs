@@ -454,8 +454,10 @@ fn emit_web_app_inner(
         }
 
         // Browser target: the same cfg drives the client sink. No session store
-        // (the model lives in the tab), so no store args and no schema tag.
+        // (the model lives in the tab), so no store args and no schema tag. The
+        // mount base the shell is served at is the entry's first argument.
         crate::emit_settings::LeafHost::Browser => {
+            let base = rust_str_lit(ctx.mount_base.prefix());
             if let Some((model_ty, page_ty)) = routed_page_field(ctx, view_e) {
                 // Routed app: emit `wasm_app_routed` with routes, notFound, and
                 // a generated `set_page` closure. The History-API `popstate`
@@ -482,6 +484,7 @@ fn emit_web_app_inner(
                 let page_of = page_of_closure(&model_ty_s);
                 let call = format!(
                     "ipe_runtime::wasm::wasm_app_routed(\
+                 {base}, \
                  {init_s}, \
                  {handler}, \
                  {view_s}, \
@@ -502,7 +505,7 @@ fn emit_web_app_inner(
                 }));
             }
             return Ok(Some(format!(
-                "ipe_runtime::wasm::wasm_app({init_s}, {update_s}, {view_s}, {subs_s})"
+                "ipe_runtime::wasm::wasm_app({base}, {init_s}, {update_s}, {view_s}, {subs_s})"
             )));
         }
         crate::emit_settings::LeafHost::Served => {}
@@ -683,10 +686,14 @@ fn emit_single_page_web_leaf(
 /// | `IrType`  | emitted expression (inside `Option<Page>` closure) |
 /// |-----------|---------------------------------------------------|
 /// | `Str`     | `params.get({i}).cloned()?` |
-/// | `Int`     | `params.get({i}).and_then(\|s\| s.parse::<i64>().ok())?` |
-/// | `Float`   | `params.get({i}).and_then(\|s\| s.parse::<f64>().ok())?` |
+/// | `Int`     | `params.get({i}).filter(\|s\| !s.starts_with('+')).and_then(\|s\| s.parse::<i64>().ok())?` |
+/// | `Float`   | `params.get({i}).filter(\|s\| !s.starts_with('+') \|\| s.as_str() == "+Inf").and_then(\|s\| s.parse::<f64>().ok())?` |
 /// | `Bool`    | `params.get({i})?.parse::<bool>().ok()?` |
 /// | other     | compile-time error (unsupported payload type) |
+///
+/// A numeric segment follows `String.toInt` / `String.toFloat`: the standard
+/// parse refuses surrounding whitespace, and the filter refuses the leading
+/// `+` it would admit, save [`FLOAT_PLUS_SPELLING`].
 ///
 /// This is a sanctioned divergence, which assumes
 /// all route payloads are `String` and silently substitutes zero-values on
@@ -694,12 +701,13 @@ fn emit_single_page_web_leaf(
 fn route_param_get(field_ty: &IrType, i: usize) -> DResult<String> {
     Ok(match field_ty {
         IrType::Str => format!("params.get({i}).cloned()?"),
-        IrType::Int => {
-            format!("params.get({i}).and_then(|s| s.parse::<i64>().ok())?")
-        }
-        IrType::Float => {
-            format!("params.get({i}).and_then(|s| s.parse::<f64>().ok())?")
-        }
+        IrType::Int => format!(
+            "params.get({i}).filter(|s| !s.starts_with('+')).and_then(|s| s.parse::<i64>().ok())?"
+        ),
+        IrType::Float => format!(
+            "params.get({i}).filter(|s| !s.starts_with('+') || s.as_str() == {plus}).and_then(|s| s.parse::<f64>().ok())?",
+            plus = rust_str_lit(FLOAT_PLUS_SPELLING),
+        ),
         // `parse::<bool>()` accepts "true"/"false" exactly (Rust stdlib),
         // which matches the Ipê runtime's Bool string convention.
         IrType::Bool => format!("params.get({i})?.parse::<bool>().ok()?"),
@@ -761,14 +769,20 @@ fn equivalent(a: &[SegmentShape], b: &[SegmentShape]) -> bool {
         })
 }
 
+/// The one `+`-led spelling a `Float` route `:param` admits: positive
+/// infinity as `String.fromFloat` writes it, which `String.toFloat` reads back.
+const FLOAT_PLUS_SPELLING: &str = "+Inf";
+
 /// Whether a route `:param` of type `field_ty` decodes `text`: the same
-/// standard-library parse [`route_param_get`] emits for that type, so the
-/// table check and the emitted builder accept one set of segments.
+/// sign filter and standard-library parse [`route_param_get`] emits for that
+/// type, so the table check and the emitted builder accept one set of segments.
 fn param_decodes(field_ty: &IrType, text: &str) -> bool {
     match field_ty {
         IrType::Str => true,
-        IrType::Int => text.parse::<i64>().is_ok(),
-        IrType::Float => text.parse::<f64>().is_ok(),
+        IrType::Int => !text.starts_with('+') && text.parse::<i64>().is_ok(),
+        IrType::Float => {
+            (!text.starts_with('+') || text == FLOAT_PLUS_SPELLING) && text.parse::<f64>().is_ok()
+        }
         IrType::Bool => text.parse::<bool>().is_ok(),
         // Every other payload type is refused by `route_param_get` (IPE-L0123);
         // claiming no coverage here never accepts a table that check refuses.
@@ -4195,7 +4209,7 @@ mod hot_appearance_tests {
 mod route_table_tests {
     use ipe_ir::IrType;
 
-    use super::{covers, param_decodes};
+    use super::{FLOAT_PLUS_SPELLING, covers, param_decodes, route_param_get};
     use crate::route_grammar::SegmentShape;
 
     fn lit(text: &str) -> SegmentShape {
@@ -4209,9 +4223,10 @@ mod route_table_tests {
         let earlier = [lit("n"), SegmentShape::Param];
         for (field, text) in [
             (IrType::Int, "7"),
-            (IrType::Int, "+007"),
+            (IrType::Int, "007"),
             (IrType::Float, "1.5"),
             (IrType::Float, "inf"),
+            (IrType::Float, "+Inf"),
             (IrType::Bool, "true"),
             (IrType::Str, "anything"),
         ] {
@@ -4234,7 +4249,9 @@ mod route_table_tests {
         for (field, text) in [
             (IrType::Int, "latest"),
             (IrType::Int, "1.5"),
+            (IrType::Int, "+007"),
             (IrType::Float, "x"),
+            (IrType::Float, "+1.5"),
             (IrType::Bool, "True"),
         ] {
             assert!(
@@ -4263,6 +4280,40 @@ mod route_table_tests {
         assert!(!param_decodes(&IrType::Bool, "1"));
         assert!(param_decodes(&IrType::Float, "NaN"));
         assert!(!param_decodes(&IrType::Unit, "x"));
+    }
+
+    /// A numeric segment follows `String.toInt` / `String.toFloat`: no
+    /// surrounding whitespace and no leading `+`, save `+Inf` for a `Float`.
+    #[test]
+    fn numeric_params_refuse_a_plus_and_surrounding_space() {
+        for text in ["+7", "+0", "+-7", "+", " 7", "7 ", "\t7"] {
+            assert!(!param_decodes(&IrType::Int, text), "Int {text:?}");
+        }
+        for text in ["+1.5", "+0", "+inf", "+Infinity", "+nan", " 1.5", "1.5\n"] {
+            assert!(!param_decodes(&IrType::Float, text), "Float {text:?}");
+        }
+        assert!(param_decodes(&IrType::Int, "-7"));
+        assert!(param_decodes(&IrType::Float, FLOAT_PLUS_SPELLING));
+        assert!(param_decodes(&IrType::Float, "-Inf"));
+        assert!(param_decodes(&IrType::Float, "1e+3"));
+    }
+
+    /// The emitted builder carries the same sign filter `param_decodes` applies.
+    #[test]
+    fn emitted_numeric_params_filter_the_plus() {
+        let int = route_param_get(&IrType::Int, 0).ok();
+        assert!(
+            int.as_deref()
+                .is_some_and(|s| s.contains(".filter(|s| !s.starts_with('+'))")),
+            "{int:?}"
+        );
+        let float = route_param_get(&IrType::Float, 1).ok();
+        assert!(
+            float.as_deref().is_some_and(|s| {
+                s.contains(".filter(|s| !s.starts_with('+') || s.as_str() == \"+Inf\")")
+            }),
+            "{float:?}"
+        );
     }
 }
 
