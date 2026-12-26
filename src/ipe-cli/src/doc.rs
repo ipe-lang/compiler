@@ -4831,6 +4831,8 @@ fn site_index_json(docs: &DocsJson, bundle: &crate::doc_bundle::DocBundle) -> St
     // The stems of the bundled modules that have a generated page. A bundle
     // module or symbol row is listed only when it resolves to one of these, so
     // a result never lands on a missing page or on a project module's page.
+    // A symbol is an anchor on its module's page: a built-in type or operator
+    // names no module, has no page, and is not listed.
     let module_stems: HashSet<String> = docs
         .modules
         .iter()
@@ -4838,17 +4840,15 @@ fn site_index_json(docs: &DocsJson, bundle: &crate::doc_bundle::DocBundle) -> St
         .map(|m| module_stem(&m.name))
         .collect();
     for e in bundle.all_entries() {
-        let target_stem = match e.kind {
-            DocKind::Module => Some(module_stem(&e.key)),
+        let listed = match e.kind {
+            DocKind::Module => module_stems.contains(&module_stem(&e.key)),
             DocKind::Symbol => e
                 .key
                 .rsplit_once('.')
-                .map(|(module, _)| module_stem(module)),
-            _ => None,
+                .is_some_and(|(module, _)| module_stems.contains(&module_stem(module))),
+            _ => true,
         };
-        if let Some(stem) = &target_stem
-            && !module_stems.contains(stem)
-        {
+        if !listed {
             continue;
         }
         entries.push(SearchEntry {
