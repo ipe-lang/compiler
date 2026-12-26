@@ -1481,7 +1481,7 @@ impl HeldDir {
         match sys::rename_noreplace(&self.dir, &from, &to) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-            Err(e) => Err(act_err(&target_path, e)),
+            Err(e) => Err(act_err(self.role, &target_path, e)),
         }
     }
 
@@ -1834,12 +1834,12 @@ impl HeldDir {
         let file = self
             .dir
             .open_regular(name)
-            .map_err(|refusal| refusal_error(&path, refusal))?;
+            .map_err(|refusal| refusal_error(self.role, &path, refusal))?;
         let meta = file
             .metadata()
-            .map_err(|refusal| refusal_error(&path, refusal))?;
+            .map_err(|refusal| refusal_error(self.role, &path, refusal))?;
         judge(&meta, &path)?;
-        read_proven(file, &path, cap)
+        read_proven(self.role, file, &path, cap)
     }
 
     /// The metadata of the directory this handle holds, for an owner check on the held directory.
@@ -1848,6 +1848,7 @@ impl HeldDir {
     /// [`CliError::Io`] when the handle cannot be stat'd.
     pub fn metadata(&self) -> Result<std::fs::Metadata, CliError> {
         self.dir.handle().metadata().map_err(|source| CliError::Io {
+            role: self.role,
             path: self.path.clone(),
             source,
         })

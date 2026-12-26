@@ -1858,6 +1858,7 @@ impl PackageSnapshot {
         ceiling: &crate::remote_ingest::TreeCeiling,
     ) -> Result<Self, CliError> {
         let held = ipe_fs_open::HeldDir::open_root(root).map_err(|refusal| CliError::Io {
+            role: crate::PathRole::Project,
             path: root.to_path_buf(),
             source: refusal.into_io(),
         })?;
