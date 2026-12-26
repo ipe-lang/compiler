@@ -1114,12 +1114,7 @@ fn hover_on_a_parser_operator_answers_at_the_operator() {
             }),
         )))
         .expect("send didOpen");
-    let _ = await_diagnostics(&client, &uri, |diags| {
-        diags
-            .iter()
-            .all(|d| d.get("severity") != Some(&serde_json::json!(1)))
-    });
-
+    // A clean module publishes no diagnostics, so none is awaited.
     client
         .sender
         .send(Message::Request(Request::new(
