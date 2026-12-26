@@ -11818,13 +11818,12 @@ fn func_capabilities<'a>(
     };
     let mut characterised: BTreeMap<WebCapability, KernelUsage> = BTreeMap::new();
     for f in funcs {
-        let target = match browser_axis_of_home(&f.home, interner) {
-            Some(axis) => characterised.entry(axis).or_insert_with(|| KernelUsage {
+        let target = browser_axis_of_home(&f.home, interner).map_or(&mut usage, |axis| {
+            characterised.entry(axis).or_insert_with(|| KernelUsage {
                 collect_caps: true,
                 ..KernelUsage::default()
-            }),
-            None => &mut usage,
-        };
+            })
+        });
         scan_kernel_usage(&f.body, target);
     }
     for (axis, scoped) in characterised {
