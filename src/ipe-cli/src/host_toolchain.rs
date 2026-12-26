@@ -7,6 +7,9 @@
 
 use std::path::Path;
 
+use ipe_env::registry;
+use ipe_sandbox::host_tool::{self, HostTool};
+
 use crate::style::TerminalSafe;
 use crate::text;
 
@@ -499,7 +502,7 @@ pub fn probe_host() -> Verdict {
     let host_triple = crate::toolchain::RustcVersion::active()
         .ok()
         .map(crate::toolchain::RustcVersion::host);
-    let program_files = ipe_env::var_os("ProgramFiles(x86)");
+    let program_files = registry::PROGRAM_FILES_X86.var_os();
     judge(HostFacts {
         platform,
         host_triple,
@@ -508,7 +511,7 @@ pub fn probe_host() -> Verdict {
         apple_tools: (platform == HostPlatform::Macos)
             .then(xcode_select_path)
             .flatten(),
-        msvc_env: ipe_env::var_os("VCINSTALLDIR").is_some(),
+        msvc_env: registry::VC_INSTALL_DIR.var_os().is_some(),
         vs_installer: program_files.is_some_and(|dir| {
             Path::new(&dir)
                 .join("Microsoft Visual Studio")
@@ -521,25 +524,25 @@ pub fn probe_host() -> Verdict {
 
 /// Whether the environment or the user Cargo config names a linker.
 fn linker_override(host_triple: Option<&str>) -> bool {
-    let flags_name_linker = ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"].iter().any(|key| {
-        ipe_env::var_os(key).is_some_and(|flags| flags.to_string_lossy().contains("linker="))
-    });
+    let flags_name_linker = [registry::RUSTFLAGS, registry::CARGO_ENCODED_RUSTFLAGS]
+        .into_iter()
+        .any(|key| {
+            key.var_os()
+                .is_some_and(|flags| flags.to_string_lossy().contains("linker="))
+        });
     let Some(host) = host_triple else {
         return flags_name_linker;
     };
-    let env_key = format!(
-        "CARGO_TARGET_{}_LINKER",
-        host.to_ascii_uppercase().replace(['-', '.'], "_")
-    );
     flags_name_linker
-        || ipe_env::var_os(&env_key).is_some()
+        || registry::cargo_target_linker(host).is_some()
         || crate::health::cargo_config_names_linker(host)
 }
 
 /// Whether `xcode-select -p` names a developer directory, or `None` when it
 /// could not be run.
 fn xcode_select_path() -> Option<bool> {
-    let mut query = std::process::Command::new("xcode-select");
+    let xcode_select = host_tool::resolve(HostTool::XcodeSelect).ok()?;
+    let mut query = std::process::Command::new(xcode_select);
     query.arg("-p");
     crate::remote_ingest::run_local(
         query,

@@ -964,6 +964,26 @@ pub const XDG_CONFIG_HOME: HostKey = HostKey("XDG_CONFIG_HOME");
 /// The output directory Cargo hands a build script.
 pub const OUT_DIR: HostKey = HostKey("OUT_DIR");
 
+/// The flags Cargo passes every `rustc` run.
+pub const RUSTFLAGS: HostKey = HostKey("RUSTFLAGS");
+
+/// The separator-encoded form of [`RUSTFLAGS`] Cargo prefers.
+pub const CARGO_ENCODED_RUSTFLAGS: HostKey = HostKey("CARGO_ENCODED_RUSTFLAGS");
+
+/// Windows' 32-bit program directory, where the Visual Studio installer lives.
+pub const PROGRAM_FILES_X86: HostKey = HostKey("ProgramFiles(x86)");
+
+/// Set inside a Visual Studio developer environment.
+pub const VC_INSTALL_DIR: HostKey = HostKey("VCINSTALLDIR");
+
+/// The linker Cargo is told to use for `triple`
+/// (`CARGO_TARGET_<TRIPLE>_LINKER`).
+#[must_use]
+pub fn cargo_target_linker(triple: &str) -> Option<OsString> {
+    let triple = triple.to_ascii_uppercase().replace(['-', '.'], "_");
+    crate::var_os(format!("CARGO_TARGET_{triple}_LINKER"))
+}
+
 /// Every host variable read under a fixed name.
 pub const HOST_KEYS: &[HostKey] = &[
     CARGO_HOME,
@@ -971,6 +991,10 @@ pub const HOST_KEYS: &[HostKey] = &[
     RUSTUP_HOME,
     XDG_CONFIG_HOME,
     OUT_DIR,
+    RUSTFLAGS,
+    CARGO_ENCODED_RUSTFLAGS,
+    PROGRAM_FILES_X86,
+    VC_INSTALL_DIR,
 ];
 
 /// Whether no host key is an `IPE_` name or repeats a later one's name.

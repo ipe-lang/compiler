@@ -251,6 +251,13 @@ const SITES: &[SiteRow] = &[
     ),
     (
         "health.rs",
+        "installed_wasm_bindgen_version",
+        "bindgen.path()",
+        Runner::Local("TOOL_QUERY_LIMITS"),
+        1,
+    ),
+    (
+        "health.rs",
         "run_install",
         "program",
         Runner::Inherited("InteractiveInstall"),
@@ -261,6 +268,13 @@ const SITES: &[SiteRow] = &[
         "run_link_probe",
         "\"rustc\"",
         Runner::LocalFed("LINK_PROBE_LIMITS"),
+        1,
+    ),
+    (
+        "host_toolchain.rs",
+        "xcode_select_path",
+        "xcode_select",
+        Runner::Local("TOOL_QUERY_LIMITS"),
         1,
     ),
     (
