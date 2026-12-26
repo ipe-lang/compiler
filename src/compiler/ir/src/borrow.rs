@@ -25,7 +25,7 @@ use crate::free_vars::pat_bound_symbols;
 use crate::once_closure::boundary_kind;
 use crate::{
     Callee, EnumPayloadTable, Expr, Func, FuncId, IrType, MAX_IR_RENDER_DEPTH, Program, TypeDef,
-    enum_payload_table, ir_type_has_effect_carrier,
+    enum_payload_table, field_read_moves,
 };
 
 /// How a user function receives one parameter.
@@ -634,7 +634,7 @@ impl<'a> Walk<'a> {
             Expr::Access {
                 record, field_ty, ..
             } => {
-                let moves = ir_type_has_effect_carrier(field_ty, self.payloads);
+                let moves = field_read_moves(field_ty, self.payloads);
                 self.expr(record, Pos::AccessBase { moves }, deferred, next);
             }
             Expr::Call { callee, args, .. } => match callee {
@@ -1068,6 +1068,31 @@ mod tests {
             field_ty: IrType::Task(Box::new(IrType::Unit)),
         })?;
         assert_eq!(v, Some(ParamPass::Owned));
+        Ok(())
+    }
+
+    /// A read of any move-only field, not only an effect carrier, moves out of
+    /// the record, so the record parameter is owned; a function field stored
+    /// on `Arc` clones and leaves the parameter borrowed.
+    #[test]
+    fn a_move_only_field_read_is_owned() -> DResult<()> {
+        let fun = || IrType::Fun(vec![IrType::Int], Box::new(IrType::Int));
+        for field_ty in [IrType::WebApp, IrType::Maybe(Box::new(fun()))] {
+            let mut interner = Interner::new();
+            let v = verdict_of(&mut interner, |p, x| Expr::Access {
+                record: Box::new(Expr::Var(p)),
+                field: x,
+                field_ty,
+            })?;
+            assert_eq!(v, Some(ParamPass::Owned));
+        }
+        let mut interner = Interner::new();
+        let v = verdict_of(&mut interner, |p, x| Expr::Access {
+            record: Box::new(Expr::Var(p)),
+            field: x,
+            field_ty: fun(),
+        })?;
+        assert_eq!(v, Some(ParamPass::Borrowed));
         Ok(())
     }
 
