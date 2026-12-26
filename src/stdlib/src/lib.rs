@@ -667,6 +667,9 @@ const STD_LIVE_HEAD_UNSAFE: &str = include_str!("../Ipe/Web/Head/Unsafe.ipe");
 /// Unblocks `37-composite-live-shop` (N0004: Ipe.Ui.Responsive).
 const STD_UI_RESPONSIVE: &str = include_str!("../Ipe/Ui/Responsive.ipe");
 
+/// `Ipe.Ui.Form` — one typed form definition that checks a submit and draws it.
+const STD_UI_FORM: &str = include_str!("../Ipe/Ui/Form.ipe");
+
 /// `Ipe.Ui.Chart` — pure-Ipê charting helpers (line, area, bar, sparkline, heatmap).
 ///
 /// Depends on `Ui.colorCss` (kernel `UiColorCss`) to convert `Color` values to
@@ -2052,6 +2055,13 @@ pub const STDLIB: &[StdlibModule] = &[
         dotted: "Ipe.Ui.Responsive",
         role: Role::Compiled {
             source: STD_UI_RESPONSIVE,
+            tier: StdTier::Public,
+        },
+    },
+    StdlibModule {
+        dotted: "Ipe.Ui.Form",
+        role: Role::Compiled {
+            source: STD_UI_FORM,
             tier: StdTier::Public,
         },
     },

@@ -719,6 +719,36 @@ function __ipeRecordEdit(t) {
 // Capture phase, so the edit is recorded before the field's own handler sends.
 __ipeDoc.on("input", function(ev) { __ipeRecordEdit(ev.target); }, true);
 
+// ── Password rating (`Ipe.Ui.Form.secretInput`) ──────────────
+// Every threshold and phrase is read from the page; this holds none. It is
+// never more lenient than a count of the submitted or of the NFC code points:
+// the minimum takes the smaller count, the ceiling the larger.
+function __ipeRatePassword(input) {
+  if (!input || __ipeNode.tag(input) !== "INPUT") return;
+  var strong = __ipeNode.attr(input, "data-password-strong");
+  if (strong === null) return;
+  var label = __ipeNode.closest(input, "label");
+  var root = label && __ipeNode.parent(label);
+  var meter = root && __ipeNode.queryAll(root, "[data-password-meter]")[0];
+  if (!meter) return;
+  var value = String(__ipeFieldValue(input));
+  var raw = Array.from(value).length;
+  var nfc = Array.from(value.normalize("NFC")).length;
+  var limit = function(name) { return Number(__ipeNode.attr(input, name)); };
+  var key = null;
+  if (value === "") key = null;
+  else if (Math.min(raw, nfc) < limit("data-password-min")) key = "short";
+  else if (Math.max(raw, nfc) > limit("data-password-max")) key = "long";
+  else if (__ipeNode.attr(input, "data-password-digit") !== null && !/[0-9]/.test(value)) key = "digit";
+  else if (__ipeNode.attr(input, "data-password-symbol") !== null && !/[^\p{L}0-9 ]/u.test(value)) key = "symbol";
+  else key = Math.min(raw, nfc) < Number(strong) ? "good" : "strong";
+  var text = key === null ? "" : __ipeNode.attr(meter, "data-text-" + key) || "";
+  // Written only on a change, so the status line is announced once per rating.
+  var shown = __ipeNode.firstChild(meter);
+  if ((shown ? shown.nodeValue : "") !== text) __ipeNode.setText(meter, text);
+}
+__ipeDoc.on("input", function(ev) { __ipeRatePassword(ev.target); }, true);
+
 // The `ipe-id`s of the fields whose values the event `ev` carries beside the
 // posting ones: the changed field, or every field of a submitted form.
 function __ipeCarriedFields(ev) {
