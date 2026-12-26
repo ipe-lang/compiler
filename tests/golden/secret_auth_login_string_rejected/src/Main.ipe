@@ -1,0 +1,16 @@
+module Main exposing (main)
+
+import Ipe.Io as Io
+import Ipe.Auth
+import Ipe.System as System
+
+
+-- refused: `Auth.login` takes the password as a `Secret`, never a `String`.
+
+
+attempt conn =
+    Auth.login conn "alice@example.com" (System.getenvOr "DEMO_PASSWORD" "plain-string-password")
+
+
+main =
+    Io.println "unreachable"
