@@ -1357,14 +1357,17 @@ pub const RESULT_AUTH_ERROR_DICT_SS: TyShape =
 pub const AUTH_VERIFY_TOKEN: TyShape =
     TyShape::Fun(&SECRET, &TyShape::Fun(&STRING, &RESULT_AUTH_ERROR_DICT_SS));
 pub const STRING_TO_RESULT_ERR_BOOL: TyShape = TyShape::Fun(&STRING, &RESULT_ERR_BOOL);
-pub const STRING_TO_STRING_TO_RESULT_ERR_BOOL: TyShape =
-    TyShape::Fun(&STRING, &STRING_TO_RESULT_ERR_BOOL);
+// Auth passwords cross as `Secret`; a stored hash stays a `String`.
+pub const SECRET_TO_RESULT_ERR_STRING: TyShape = TyShape::Fun(&SECRET, &RESULT_ERR_STRING);
+pub const SECRET_TO_STRING_TO_RESULT_ERR_BOOL: TyShape =
+    TyShape::Fun(&SECRET, &STRING_TO_RESULT_ERR_BOOL);
+pub const SECRET_TO_RESULT_ERR_UNIT: TyShape = TyShape::Fun(&SECRET, &RESULT_ERR_UNIT);
 pub const INT_TO_RESULT_ERR_STRING: TyShape = TyShape::Fun(&INT, &RESULT_ERR_STRING);
-pub const STRING_TO_INT_TO_RESULT_ERR_STRING: TyShape =
-    TyShape::Fun(&STRING, &INT_TO_RESULT_ERR_STRING);
-pub const DB_TO_STRING_TO_STRING_TO_TASK_INT: TyShape = TyShape::Fun(
+pub const SECRET_TO_INT_TO_RESULT_ERR_STRING: TyShape =
+    TyShape::Fun(&SECRET, &INT_TO_RESULT_ERR_STRING);
+pub const DB_TO_STRING_TO_SECRET_TO_TASK_INT: TyShape = TyShape::Fun(
     &DB,
-    &TyShape::Fun(&STRING, &TyShape::Fun(&STRING, &TASK_INT)),
+    &TyShape::Fun(&STRING, &TyShape::Fun(&SECRET, &TASK_INT)),
 );
 pub const DB_TO_INT_TO_STRING_TO_TASK_UNIT: TyShape =
     TyShape::Fun(&DB, &TyShape::Fun(&INT, &TyShape::Fun(&STRING, &TASK_UNIT)));

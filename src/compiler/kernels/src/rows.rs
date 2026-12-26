@@ -8795,22 +8795,22 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
-                Schemed(&s::STRING_TO_RESULT_ERR_STRING),
+                Schemed(&s::SECRET_TO_RESULT_ERR_STRING),
             ),
-            Self::AuthHashPasswordCost => row!(
+            Self::AuthHashPasswordBcrypt => row!(
                 d(
                     "Auth",
-                    "hashPasswordCost",
+                    "hashPasswordBcrypt",
                     2,
                     Pure,
-                    "auth_hash_password_cost",
+                    "auth_hash_password_bcrypt",
                     IpeOrder,
                 ),
                 PURE,
                 None,
                 None,
                 NO_SLOTS,
-                Schemed(&s::STRING_TO_INT_TO_RESULT_ERR_STRING),
+                Schemed(&s::SECRET_TO_INT_TO_RESULT_ERR_STRING),
             ),
             Self::AuthVerifyPassword => row!(
                 d(
@@ -8825,22 +8825,22 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
-                Schemed(&s::STRING_TO_STRING_TO_RESULT_ERR_BOOL),
+                Schemed(&s::SECRET_TO_STRING_TO_RESULT_ERR_BOOL),
             ),
-            Self::AuthPasswordStrength => row!(
+            Self::AuthCheckPassword => row!(
                 d(
                     "Auth",
-                    "passwordStrength",
+                    "checkPassword",
                     1,
                     Pure,
-                    "auth_password_strength",
+                    "auth_check_password",
                     IpeOrder,
                 ),
                 PURE,
                 None,
                 None,
                 NO_SLOTS,
-                Schemed(&s::STRING_TO_RESULT_ERR_STRING),
+                Schemed(&s::SECRET_TO_RESULT_ERR_UNIT),
             ),
             Self::AuthSignToken => row!(
                 d("Auth", "signToken", 3, Pure, "auth_sign_token", IpeOrder),
@@ -8871,7 +8871,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
-                Schemed(&s::DB_TO_STRING_TO_STRING_TO_TASK_INT),
+                Schemed(&s::DB_TO_STRING_TO_SECRET_TO_TASK_INT),
             ),
             Self::AuthLogin => row!(
                 d("Auth", "login", 3, Pure, "auth_login", IpeOrder),
@@ -8879,7 +8879,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
-                Schemed(&s::DB_TO_STRING_TO_STRING_TO_TASK_INT),
+                Schemed(&s::DB_TO_STRING_TO_SECRET_TO_TASK_INT),
             ),
             Self::AuthSetRole => row!(
                 d("Auth", "setRole", 3, Pure, "auth_set_role", IpeOrder),

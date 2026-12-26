@@ -190,14 +190,9 @@ bcrypt = { version = "0.17", optional = true }
 # `Ipe.Auth` password hashing: Argon2id writes every new hash; `bcrypt` stays
 # for the hashes that already exist and for the interop writer. `zeroize` wipes
 # the KDF's memory blocks.
-argon2 = { version = "0.6", optional = true, default-features = false, features = [
-    "alloc",
-    "zeroize",
-] }
+argon2 = { version = "0.6", optional = true, default-features = false, features = ["alloc", "zeroize"] }
 # NFC, so one password typed as composed or decomposed characters hashes alike.
-icu_normalizer = { version = "2", optional = true, default-features = false, features = [
-    "compiled_data",
-] }
+icu_normalizer = { version = "2", optional = true, default-features = false, features = ["compiled_data"] }
 # `icu_casemap`: locale-aware case mapping (`String.toUpperIn`/`toLowerIn`).
 # Feature-gated so programs that never use locale-aware case pay nothing.
 # Uses ICU4X compiled-data bundling — no separate data-provider call needed.

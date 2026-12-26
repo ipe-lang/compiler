@@ -39,6 +39,16 @@ pub struct PinnedCrate {
 }
 
 impl PinnedCrate {
+    /// `spec` with its default features and no others.
+    #[must_use]
+    pub const fn plain(spec: CrateSpec) -> Self {
+        Self {
+            spec,
+            default_features: true,
+            features: &[],
+        }
+    }
+
     /// The `name = ...` dependency line, enabling `features` followed by
     /// `extra` (program-specific additions the caller owns, such as the
     /// database drivers).
@@ -393,6 +403,24 @@ pub const BCRYPT: CrateSpec = CrateSpec {
     name: "bcrypt",
     version: "0.17",
 };
+/// Argon2id password hashing; `zeroize` wipes the KDF's memory blocks.
+pub const ARGON2: PinnedCrate = PinnedCrate {
+    spec: CrateSpec {
+        name: "argon2",
+        version: "0.6",
+    },
+    default_features: false,
+    features: &["alloc", "zeroize"],
+};
+/// NFC normalization of passwords before hashing and checking.
+pub const ICU_NORMALIZER: PinnedCrate = PinnedCrate {
+    spec: CrateSpec {
+        name: "icu_normalizer",
+        version: "2",
+    },
+    default_features: false,
+    features: &["compiled_data"],
+};
 pub const FUTURES_UTIL: CrateSpec = CrateSpec {
     name: "futures-util",
     version: "0.3",
@@ -461,6 +489,8 @@ pub const ALL: &[CrateSpec] = &[
     REGEX,
     UUID,
     BCRYPT,
+    ARGON2.spec,
+    ICU_NORMALIZER.spec,
     FUTURES_UTIL,
     CHRONO,
     RUST_DECIMAL,
@@ -485,6 +515,8 @@ pub const ALL_PINNED: &[PinnedCrate] = &[
     TOWER_HTTP,
     RSA,
     SERDE_JSON,
+    ARGON2,
+    ICU_NORMALIZER,
 ];
 
 #[cfg(test)]

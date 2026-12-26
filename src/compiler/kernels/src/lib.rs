@@ -4181,9 +4181,9 @@ pub enum StdlibKernel {
     // Ipe.Auth / Ipe.Auth — authentication helpers (fail-closed: no lower arm
     // yet → IPE-L0108 at lower time; qualified registration removes N0004).
     AuthHashPassword,
-    AuthHashPasswordCost,
+    AuthHashPasswordBcrypt,
     AuthVerifyPassword,
-    AuthPasswordStrength,
+    AuthCheckPassword,
     AuthSignToken,
     AuthVerifyToken,
     AuthRegister,
@@ -6051,9 +6051,9 @@ impl StdlibKernel {
         Self::TerminalAppLines,
         Self::TeaWorker,
         Self::AuthHashPassword,
-        Self::AuthHashPasswordCost,
+        Self::AuthHashPasswordBcrypt,
         Self::AuthVerifyPassword,
-        Self::AuthPasswordStrength,
+        Self::AuthCheckPassword,
         Self::AuthSignToken,
         Self::AuthVerifyToken,
         Self::AuthRegister,
@@ -7667,9 +7667,9 @@ impl StdlibKernel {
         matches!(
             self,
             Self::AuthHashPassword
-                | Self::AuthHashPasswordCost
+                | Self::AuthHashPasswordBcrypt
                 | Self::AuthVerifyPassword
-                | Self::AuthPasswordStrength
+                | Self::AuthCheckPassword
                 | Self::AuthSignToken
                 | Self::AuthVerifyToken
                 | Self::AuthRegister

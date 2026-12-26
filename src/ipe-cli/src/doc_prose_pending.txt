@@ -10,13 +10,13 @@ Ipe.Auth.Revocation.isRevoked
 Ipe.Auth.Revocation.restoreUser
 Ipe.Auth.Revocation.revokeSession
 Ipe.Auth.Revocation.revokeUser
+Ipe.Auth.checkPassword
 Ipe.Auth.claim
 Ipe.Auth.hasRole
 Ipe.Auth.hashPassword
-Ipe.Auth.hashPasswordCost
+Ipe.Auth.hashPasswordBcrypt
 Ipe.Auth.login
 Ipe.Auth.memberOf
-Ipe.Auth.passwordStrength
 Ipe.Auth.register
 Ipe.Auth.setRole
 Ipe.Auth.signToken

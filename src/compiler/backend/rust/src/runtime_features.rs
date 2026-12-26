@@ -153,7 +153,8 @@ pub enum RuntimeFeature {
     /// (`uses_crypto`). Implies `crypto-core`.
     Crypto,
     /// `jwt` — the JWT encode/decode surface, `jsonwebtoken` (`reaches_jwt()`:
-    /// a JWT kernel or the `Ipe.Auth` surface). Implies `json` + `crypto`.
+    /// a JWT kernel or the `Ipe.Auth` surface). Implies `json` + `crypto`, and pulls
+    /// the password crates `argon2` and `icu_normalizer`.
     Jwt,
     /// `wasm-client` — the browser-WASM TEA sink (`src/wasm/`): the closed wasm
     /// module floor. Selected ONLY on [`ipe_ir::Target::WasmClient`]. It is the

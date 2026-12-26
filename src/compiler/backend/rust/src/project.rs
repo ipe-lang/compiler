@@ -1303,9 +1303,9 @@ const RUNTIME_MOD_RS_JWT_APPEND: &str = "pub mod jwt;\npub use jwt::*;\n";
 /// kernels (`Auth.hashPassword` / `verifyPassword` / `signToken` /
 /// `verifyToken` / `register` / `login` / `setRole` etc.).
 ///
-/// `auth.rs` requires `bcrypt` (password hashing) and `uuid` (session ids), the
-/// two crates its [`MOD_APPENDS`] row names, and
-/// reaches `crate::jwt` for JWT signing/verification. The `jwt` module and its
+/// `auth.rs` requires `argon2`, `bcrypt` and `icu_normalizer` (password
+/// hashing) and `uuid` (session ids), the crates its [`MOD_APPENDS`] row names,
+/// and reaches `crate::jwt` for JWT signing/verification. The `jwt` module and its
 /// `jsonwebtoken` dependency are gated (see [`RUNTIME_MOD_RS_JWT_APPEND`] /
 /// [`jwt_cargo_toml`]), so the backend force-declares `jwt` alongside `auth`
 /// via [`EmitCtx::reaches_jwt`]; this append handles only the `auth` module
@@ -1671,28 +1671,27 @@ const TEA_TYPE_ALIASES: &str = "pub type IpeCmd<M> = ipe_runtime::tea::IpeCmd<M>
 /// a turbofish annotation. `auth_verify_token` is the exception: its error is
 /// the closed, payload-free `ipe_runtime::IpeAuthError`.
 ///
-/// `auth_sign_token` / `auth_verify_token` take a Ipê-typed
-/// `ipe_runtime::secret::Secret` (not `String`) at this boundary — "secrets
-/// are typed, never `fmt`-stringified" (`PRINCIPLES.md`). The wrapper reveals
-/// it via `ipe_runtime::secret::secret_reveal` immediately before delegating
-/// to the runtime's `String`-typed `ipe_runtime::auth::{auth_sign_token,
-/// auth_verify_token}` — the runtime crate's own low-level signature is left
-/// unchanged (it has no dependency on `secret.rs`); the typed boundary lives
-/// entirely at this Ipê-facing wrapper, matching the fix spec's design.
+/// Every password and signing key crosses this boundary as a Ipê-typed
+/// `ipe_runtime::secret::Secret`, never a `String` ("secrets are typed, never
+/// `fmt`-stringified", `PRINCIPLES.md`). The password wrappers hand the
+/// `Secret` to the runtime unrevealed, so no unzeroized copy is made.
+/// `auth_sign_token` / `auth_verify_token` reveal the key via
+/// `ipe_runtime::secret::secret_reveal` immediately before delegating to the
+/// runtime's `String`-typed kernels.
 ///
 /// The db-backed wrappers live in [`AUTH_DB_WRAPPERS`], chosen at emit time.
 const AUTH_WRAPPERS: &str = "\
-pub fn auth_hash_password(pw: String) -> IpeResult<IpeError, String> {\n    \
+pub fn auth_hash_password(pw: ipe_runtime::secret::Secret) -> IpeResult<IpeError, String> {\n    \
     ipe_runtime::auth::auth_hash_password(pw)\n\
 }\n\n\
-pub fn auth_hash_password_cost(pw: String, cost: i64) -> IpeResult<IpeError, String> {\n    \
-    ipe_runtime::auth::auth_hash_password_cost(pw, cost)\n\
+pub fn auth_hash_password_bcrypt(pw: ipe_runtime::secret::Secret, cost: i64) -> IpeResult<IpeError, String> {\n    \
+    ipe_runtime::auth::auth_hash_password_bcrypt(pw, cost)\n\
 }\n\n\
-pub fn auth_verify_password(pw: String, hash: String) -> IpeResult<IpeError, bool> {\n    \
+pub fn auth_verify_password(pw: ipe_runtime::secret::Secret, hash: String) -> IpeResult<IpeError, bool> {\n    \
     ipe_runtime::auth::auth_verify_password(pw, hash)\n\
 }\n\n\
-pub fn auth_password_strength(pw: String) -> IpeResult<IpeError, String> {\n    \
-    ipe_runtime::auth::auth_password_strength(pw)\n\
+pub fn auth_check_password(pw: ipe_runtime::secret::Secret) -> IpeResult<IpeError, ()> {\n    \
+    ipe_runtime::auth::auth_check_password(pw)\n\
 }\n\n\
 pub fn auth_sign_token(\n    \
     secret: ipe_runtime::secret::Secret, claims: HashMap<String, String>, expiry_seconds: i64,\n\
@@ -1714,10 +1713,10 @@ pub fn auth_verify_token(secret: ipe_runtime::secret::Secret, token: String) -> 
 /// dependency model declares no `db` feature, and a source gate there would
 /// silently compile the wrappers out.
 const AUTH_DB_WRAPPERS: &str = "\
-pub fn auth_register(conn: Db, email: String, password: String) -> IpeTask<i64> {\n    \
+pub fn auth_register(conn: Db, email: String, password: ipe_runtime::secret::Secret) -> IpeTask<i64> {\n    \
     ipe_runtime::auth::auth_register(conn, email, password)\n\
 }\n\n\
-pub fn auth_login(conn: Db, email: String, password: String) -> IpeTask<i64> {\n    \
+pub fn auth_login(conn: Db, email: String, password: ipe_runtime::secret::Secret) -> IpeTask<i64> {\n    \
     ipe_runtime::auth::auth_login(conn, email, password)\n\
 }\n\n\
 pub fn auth_set_role(conn: Db, user_id: i64, role: String) -> IpeTask<()> {\n    \
@@ -2960,7 +2959,7 @@ struct ModAppend {
     /// names: the vendored manifest declares each exactly when some row naming
     /// it is declared, so a program never carries a dependency no compiled
     /// module uses.
-    deps: &'static [crate_specs::CrateSpec],
+    deps: &'static [crate_specs::PinnedCrate],
 }
 
 /// The ordered vendored-runtime `pub mod` append walk, ONE row per module.
@@ -2991,12 +2990,12 @@ const MOD_APPENDS: &[ModAppend] = &[
     ModAppend {
         gate: |ctx| ctx.uses_regex,
         append: RUNTIME_MOD_RS_REGEX_APPEND,
-        deps: &[crate_specs::REGEX],
+        deps: &[crate_specs::PinnedCrate::plain(crate_specs::REGEX)],
     },
     ModAppend {
         gate: |ctx| ctx.reaches_uuid(),
         append: RUNTIME_MOD_RS_UUID_APPEND,
-        deps: &[crate_specs::UUID],
+        deps: &[crate_specs::PinnedCrate::plain(crate_specs::UUID)],
     },
     ModAppend {
         gate: |ctx| ctx.reaches_random(),
@@ -3088,7 +3087,12 @@ const MOD_APPENDS: &[ModAppend] = &[
     ModAppend {
         gate: |ctx| ctx.uses_auth || ctx.reaches_jwt(),
         append: RUNTIME_MOD_RS_AUTH_APPEND,
-        deps: &[crate_specs::BCRYPT, crate_specs::UUID],
+        deps: &[
+            crate_specs::PinnedCrate::plain(crate_specs::BCRYPT),
+            crate_specs::PinnedCrate::plain(crate_specs::UUID),
+            crate_specs::ARGON2,
+            crate_specs::ICU_NORMALIZER,
+        ],
     },
     ModAppend {
         gate: |ctx| {
@@ -4780,14 +4784,9 @@ fn append_dependencies(base: &str, deps: &str, where_: &'static str) -> DResult<
 fn module_deps_cargo_toml(base: &str, rows: &[&ModAppend]) -> DResult<String> {
     let mut named: Vec<&str> = Vec::new();
     let mut lines = String::new();
-    for spec in rows.iter().flat_map(|row| row.deps) {
-        if !named.contains(&spec.name) {
-            named.push(spec.name);
-            let pinned = crate_specs::PinnedCrate {
-                spec: *spec,
-                default_features: true,
-                features: &[],
-            };
+    for pinned in rows.iter().flat_map(|row| row.deps) {
+        if !named.contains(&pinned.spec.name) {
+            named.push(pinned.spec.name);
             lines.push_str(&pinned.dependency_line(&[]));
             lines.push('\n');
         }
@@ -7158,7 +7157,7 @@ mod tests {
     fn row_naming(name: &str) -> Vec<&'static ModAppend> {
         MOD_APPENDS
             .iter()
-            .filter(|row| row.deps.iter().any(|d| d.name == name))
+            .filter(|row| row.deps.iter().any(|d| d.spec.name == name))
             .take(1)
             .collect()
     }
