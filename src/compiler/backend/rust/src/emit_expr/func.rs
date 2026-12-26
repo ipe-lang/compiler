@@ -805,6 +805,19 @@ pub fn tea_update_model_param(func: &ipe_ir::Func) -> Option<Symbol> {
     func.params.last().map(|p| p.sym)
 }
 
+/// Whether `func` is a TEA `subscriptions` function whose `Msg` has a serde encoding.
+///
+/// The sub-description rewrite's reader decodes the baked `Msg`
+/// (`sub_every_hot` bounds `Msg: DeserializeOwned`), so a `Msg` with no
+/// encoding (a `Secret` in any variant) keeps the compiled `sub_every`.
+fn subs_msg_is_serde(ctx: &EmitCtx, func: &ipe_ir::Func) -> bool {
+    let IrType::Sub(msg) = &func.ret else {
+        return false;
+    };
+    is_tea_subs_function(func)
+        && ipe_ir::ir_type_is_serde(msg, &|home, name| ctx.enum_is_serde(home, name))
+}
+
 /// Whether `func` is a TEA `subscriptions` function — `Model -> Sub Msg`. The
 /// return type must be a `Sub` and the function must take at least one parameter
 /// (the Model). Used to arm the `subscriptions`-entry sub-description rewrite for
@@ -1076,7 +1089,7 @@ fn emit_func_item(ctx: &EmitCtx, func: &Func, vis_prefix: &str) -> DResult<Strin
     };
     let saved_transition = ctx.begin_transition_update(tea_update_param);
     // Arm the sub-description rewrite for a TEA `subscriptions` body; inert off.
-    let saved_subs_hot = ctx.begin_subs_hot(ctx.hot.logic() && is_tea_subs_function(func));
+    let saved_subs_hot = ctx.begin_subs_hot(ctx.hot.logic() && subs_msg_is_serde(ctx, func));
     let body = if is_caf {
         let call_line = emit_caf_get_or_init(ctx, body_expr, generics)?;
         format!(

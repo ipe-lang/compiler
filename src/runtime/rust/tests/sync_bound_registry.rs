@@ -31,9 +31,10 @@ enum SyncSite {
     Kernels(&'static [StdlibKernel]),
     /// A program-entry symbol emitted for these app-entry kernels.
     ///
-    /// Its `Model` / `Msg` reach the call only through the app cfg record and are
-    /// also bounded `Serialize + DeserializeOwned + PartialEq + IpeStringify`, so
-    /// no `Sync` registry covers them: every listed kernel must instead be an
+    /// Its `Model` / `Msg` reach the call only through the app cfg record, and
+    /// carry further derived bounds (`Model`: `Serialize + DeserializeOwned +
+    /// PartialEq + IpeStringify`; `Msg`: `IpeStringify`), so no `Sync` registry
+    /// covers them: every listed kernel must instead be an
     /// app entry, whose reference the lowerer refuses unless `Model` / `Msg` are
     /// concrete (IPE-N0051) — a concrete type carries every derived bound.
     ProgramEntry(&'static [StdlibKernel]),

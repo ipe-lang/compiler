@@ -26,8 +26,12 @@
 //!
 //! ## Security
 //!
-//! - `Secret`-bearing `Msg` types are not seal-legal, so export is unavailable
-//!   for them while live recording still works (in-memory values need no codec).
+//! - `Secret`-bearing `Msg` types have no encoding, so their programs get the
+//!   trace-only session codec: export and import are refused while live
+//!   recording still works (in-memory values need no codec). The history keeps
+//!   a copy of each `Secret` a recorded `Msg` carries until that step is evicted
+//!   or the session drops; every copy is zeroized on drop and redacted wherever
+//!   it is rendered.
 //! - Import runs through the total, fail-closed seal decoder: a malformed or
 //!   oversized blob is dropped whole — no partial value, no panic.
 //! - The `debugger` feature is absent from `ipe release`, so no recorder code

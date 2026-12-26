@@ -1,10 +1,11 @@
-//! Typed session log: the replayable form of a recorded cli/worker session.
+//! Typed session log: the replayable form of a recorded session.
 //!
 //! `ipe dev run --record` writes it beside the plain trace (see
 //! [`crate::debugger::record_sink`]); `ipe dev run --replay` decodes it and re-folds
 //! `update` over the recorded messages with every `Cmd` discarded, so no I/O,
 //! network or database effect runs again. The same program with the same log
-//! prints the same output on every run.
+//! prints the same output on every run. A web app's debugger export and import
+//! routes read and write the same form through the same codec.
 //!
 //! ## Wire form
 //!
@@ -45,7 +46,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::debugger::record_sink::plain_line;
-use crate::debugger::{DEFAULT_HISTORY_CAP, RecordBuffer};
+use crate::debugger::{DEFAULT_HISTORY_CAP, RecordBuffer, StepMark, Unmeasured};
 use crate::seal_codec::DEFAULT_SEAL_MAX_INPUT_BYTES;
 use crate::stringify::IpeStringify;
 use crate::tea::IpeCmd;
@@ -160,16 +161,50 @@ pub struct Plan<Msg, Model> {
     msgs: Vec<Msg>,
 }
 
+impl<Msg: Clone, Model: Clone> Plan<Msg, Model> {
+    /// A recorder buffer holding this plan's steps, folded from its base or
+    /// from `init_model`.
+    ///
+    /// Every step is built through [`RecordBuffer::record`], so it is marked by
+    /// the same constructor as a live one, and every `Cmd` `update` returns is
+    /// dropped unrun. A plan with a recorded base yields an overflowed buffer:
+    /// its base is not the initial model.
+    #[must_use]
+    pub fn into_buffer<K, F>(
+        self,
+        init_model: Model,
+        cap: usize,
+        update: &F,
+    ) -> RecordBuffer<Msg, Model, K>
+    where
+        K: StepMark<Msg, Model>,
+        F: Fn(Msg, Model) -> (Model, IpeCmd<Msg>),
+    {
+        let from_base = self.base.is_some();
+        let mut model = self.base.unwrap_or(init_model);
+        let mut buf = RecordBuffer::<Msg, Model, K>::start(model.clone(), cap);
+        buf.overflowed = from_base;
+        for msg in self.msgs {
+            let (next, _unrun) = update(msg.clone(), model);
+            buf.record(msg, next.clone(), update);
+            model = next;
+        }
+        buf
+    }
+}
+
 /// How a program's session log is encoded and decoded.
 ///
 /// The compiler picks the implementation per program from what its `Msg` and
-/// `Model` types can encode; see the module documentation.
-pub trait SessionCodec<Msg, Model> {
+/// `Model` types can encode; see the module documentation. `K` is the measure
+/// policy of the buffer encoded: the log carries no mark, so every codec
+/// encodes every policy.
+pub trait SessionCodec<Msg, Model, K = Unmeasured> {
     /// Refuse up front when this program has no replayable log.
     ///
     /// # Errors
-    /// [`ReplayError::Unreplayable`] for a trace-only program.
-    fn replayable(&self) -> Result<(), ReplayError> {
+    /// The [`Unreplayable`] reason for a trace-only program.
+    fn replayable(&self) -> Result<(), Unreplayable> {
         Ok(())
     }
 
@@ -177,7 +212,7 @@ pub trait SessionCodec<Msg, Model> {
     ///
     /// # Errors
     /// Why this program has no typed log, or [`ReplayError::Encode`].
-    fn encode(&self, buf: &RecordBuffer<Msg, Model>) -> Result<Vec<u8>, ReplayError>;
+    fn encode(&self, buf: &RecordBuffer<Msg, Model, K>) -> Result<Vec<u8>, ReplayError>;
 
     /// Decode a typed log whole into a [`Plan`].
     ///
@@ -186,15 +221,32 @@ pub trait SessionCodec<Msg, Model> {
     fn decode(&self, bytes: &[u8]) -> Result<Plan<Msg, Model>, ReplayError>;
 }
 
+impl<Msg, Model, K, C> SessionCodec<Msg, Model, K> for std::sync::Arc<C>
+where
+    C: SessionCodec<Msg, Model, K> + ?Sized,
+{
+    fn replayable(&self) -> Result<(), Unreplayable> {
+        (**self).replayable()
+    }
+
+    fn encode(&self, buf: &RecordBuffer<Msg, Model, K>) -> Result<Vec<u8>, ReplayError> {
+        (**self).encode(buf)
+    }
+
+    fn decode(&self, bytes: &[u8]) -> Result<Plan<Msg, Model>, ReplayError> {
+        (**self).decode(bytes)
+    }
+}
+
 /// The codec of a program whose `Msg` cannot be encoded: a trace only.
 pub struct TraceOnly(pub Unreplayable);
 
-impl<Msg, Model> SessionCodec<Msg, Model> for TraceOnly {
-    fn replayable(&self) -> Result<(), ReplayError> {
-        Err(ReplayError::Unreplayable(self.0))
+impl<Msg, Model, K> SessionCodec<Msg, Model, K> for TraceOnly {
+    fn replayable(&self) -> Result<(), Unreplayable> {
+        Err(self.0)
     }
 
-    fn encode(&self, _buf: &RecordBuffer<Msg, Model>) -> Result<Vec<u8>, ReplayError> {
+    fn encode(&self, _buf: &RecordBuffer<Msg, Model, K>) -> Result<Vec<u8>, ReplayError> {
         Err(ReplayError::Unreplayable(self.0))
     }
 
@@ -226,12 +278,12 @@ impl MsgsOnly {
     }
 }
 
-impl<Msg, Model> SessionCodec<Msg, Model> for MsgsOnly
+impl<Msg, Model, K> SessionCodec<Msg, Model, K> for MsgsOnly
 where
     Msg: Clone + serde::Serialize + serde::de::DeserializeOwned,
     Model: Clone,
 {
-    fn encode(&self, buf: &RecordBuffer<Msg, Model>) -> Result<Vec<u8>, ReplayError> {
+    fn encode(&self, buf: &RecordBuffer<Msg, Model, K>) -> Result<Vec<u8>, ReplayError> {
         let start: Start<()> = if buf.overflowed() {
             Start::Lost
         } else {
@@ -268,12 +320,12 @@ impl Full {
     }
 }
 
-impl<Msg, Model> SessionCodec<Msg, Model> for Full
+impl<Msg, Model, K> SessionCodec<Msg, Model, K> for Full
 where
     Msg: Clone + serde::Serialize + serde::de::DeserializeOwned,
     Model: Clone + serde::Serialize + serde::de::DeserializeOwned,
 {
-    fn encode(&self, buf: &RecordBuffer<Msg, Model>) -> Result<Vec<u8>, ReplayError> {
+    fn encode(&self, buf: &RecordBuffer<Msg, Model, K>) -> Result<Vec<u8>, ReplayError> {
         let start = if buf.overflowed() {
             Start::Base(buf.base())
         } else {
@@ -353,10 +405,10 @@ fn hex(tag: &SchemaTag) -> String {
 /// # Errors
 /// [`ReplayError::Oversized`] past the cap, [`ReplayError::Encode`] when a
 /// value fails to serialise.
-fn encode_wire<Msg, Model, B>(
+fn encode_wire<Msg, Model, K, B>(
     tags: Tags,
     start: Start<B>,
-    buf: &RecordBuffer<Msg, Model>,
+    buf: &RecordBuffer<Msg, Model, K>,
 ) -> Result<Vec<u8>, ReplayError>
 where
     Msg: Clone + serde::Serialize,
@@ -594,7 +646,7 @@ where
     Model: IpeStringify,
     F: Fn(Msg, Model) -> (Model, IpeCmd<Msg>),
 {
-    codec.replayable()?;
+    codec.replayable().map_err(ReplayError::Unreplayable)?;
     let bytes = read_capped(path)?;
     let plan = codec.decode(&bytes)?;
     Ok(render_replay(plan, init_model, update))

@@ -2255,6 +2255,11 @@ pub enum LowerError {
         field: Box<str>,
         leaf: ModelLeaf,
     },
+    /// A form's submit handler takes an argument with no serde encoding, so the
+    /// runtime cannot decode the submitted form into it. `field` names the
+    /// offending record field (empty when the argument is not a record).
+    /// [IPE-L0167]
+    FormTypeNotDecodable { field: Box<str> },
     /// Expression nesting exceeded the backend's bounded emit depth. [IPE-L0200]
     ///
     /// `func` names the function whose body crossed the bound. It is `None`
@@ -3746,6 +3751,7 @@ const fn lower_code(msg: &LowerError) -> Code {
         LowerError::Unsupported(f) => feature_code(*f),
         LowerError::InadmissibleAppModel { .. } => IPE_L0120,
         LowerError::InadmissibleAppMsg { .. } => IPE_L0125,
+        LowerError::FormTypeNotDecodable { .. } => IPE_L0167,
         LowerError::SecretFromStringLiteral => IPE_L0150,
         LowerError::SecretFromStringUnapplied => IPE_L0151,
         LowerError::BackendNestingTooDeep { .. } => IPE_L0200,
@@ -4273,6 +4279,21 @@ pub fn inadmissible_msg_message(app: AppShape, field: &str, leaf: ModelLeaf) -> 
     }
 }
 
+/// The message of [`LowerError::FormTypeNotDecodable`], shared by the `note:`
+/// help line and the caret label.
+#[must_use]
+pub fn form_type_message(field: &str) -> String {
+    let subject = if field.is_empty() {
+        "this form handler's argument".to_owned()
+    } else {
+        format!("the field `{field}` of this form handler's argument")
+    };
+    format!(
+        "a form decodes only plain data, but {subject} is not plain data; for a password, \
+         take a `Dict String String` and wrap the field with `Secret.fromString`"
+    )
+}
+
 #[allow(clippy::too_many_lines)] // one help arm per lowerer diagnostic variant
 fn lower_help(msg: &LowerError) -> Vec<HelpLine> {
     match msg {
@@ -4297,6 +4318,9 @@ fn lower_help(msg: &LowerError) -> Vec<HelpLine> {
         // Same span-free note pattern as the Model gate.
         LowerError::InadmissibleAppMsg { app, field, leaf } => vec![HelpLine::Note(
             inadmissible_msg_message(*app, field, *leaf).into_boxed_str(),
+        )],
+        LowerError::FormTypeNotDecodable { field } => vec![HelpLine::Note(
+            form_type_message(field).into_boxed_str(),
         )],
         LowerError::BackendNestingTooDeep { func, .. } => {
             // The IR is span-free, so the function is named on a `note:` line.
