@@ -26,15 +26,15 @@ use crate::code::{
     IPE_N0025, IPE_N0026, IPE_N0027, IPE_N0028, IPE_N0029, IPE_N0030, IPE_N0031, IPE_N0032,
     IPE_N0033, IPE_N0034, IPE_N0035, IPE_N0036, IPE_N0038, IPE_N0039, IPE_N0040, IPE_N0041,
     IPE_N0042, IPE_N0043, IPE_N0044, IPE_N0045, IPE_N0046, IPE_N0047, IPE_N0048, IPE_N0049,
-    IPE_N0050, IPE_N0051, IPE_N0052, IPE_N0053, IPE_P0001, IPE_P0002, IPE_P0003, IPE_P0010,
-    IPE_P0011, IPE_P0012, IPE_P0013, IPE_P0014, IPE_P0015, IPE_P0016, IPE_P0017, IPE_P0018,
-    IPE_P0020, IPE_P0021, IPE_P0030, IPE_P0031, IPE_P0040, IPE_P0041, IPE_P0050, IPE_P0060,
-    IPE_P0061, IPE_P0062, IPE_P0063, IPE_P0064, IPE_P0065, IPE_P0066, IPE_P0067, IPE_P0068,
-    IPE_P0069, IPE_P0070, IPE_P0071, IPE_P0072, IPE_P0073, IPE_P0074, IPE_P0075, IPE_P0076,
-    IPE_P0077, IPE_P0078, IPE_S0001, IPE_S0002, IPE_S0003, IPE_S0004, IPE_T0001, IPE_T0002,
-    IPE_T0003, IPE_T0004, IPE_T0010, IPE_T0011, IPE_T0012, IPE_T0013, IPE_T0014, IPE_T0015,
-    IPE_T0016, IPE_T0017, IPE_T0018, IPE_T0019, IPE_T0020, IPE_T0021, IPE_T0022, IPE_T0023,
-    IPE_T0024, Severity,
+    IPE_N0050, IPE_N0051, IPE_N0052, IPE_N0053, IPE_N0054, IPE_N0055, IPE_P0001, IPE_P0002,
+    IPE_P0003, IPE_P0010, IPE_P0011, IPE_P0012, IPE_P0013, IPE_P0014, IPE_P0015, IPE_P0016,
+    IPE_P0017, IPE_P0018, IPE_P0020, IPE_P0021, IPE_P0030, IPE_P0031, IPE_P0040, IPE_P0041,
+    IPE_P0050, IPE_P0060, IPE_P0061, IPE_P0062, IPE_P0063, IPE_P0064, IPE_P0065, IPE_P0066,
+    IPE_P0067, IPE_P0068, IPE_P0069, IPE_P0070, IPE_P0071, IPE_P0072, IPE_P0073, IPE_P0074,
+    IPE_P0075, IPE_P0076, IPE_P0077, IPE_P0078, IPE_S0001, IPE_S0002, IPE_S0003, IPE_S0004,
+    IPE_T0001, IPE_T0002, IPE_T0003, IPE_T0004, IPE_T0010, IPE_T0011, IPE_T0012, IPE_T0013,
+    IPE_T0014, IPE_T0015, IPE_T0016, IPE_T0017, IPE_T0018, IPE_T0019, IPE_T0020, IPE_T0021,
+    IPE_T0022, IPE_T0023, IPE_T0024, Severity,
 };
 use crate::span::Span;
 use crate::suggest::{Confidence, Hit};
@@ -1093,6 +1093,15 @@ pub enum NameError {
         alias: Box<str>,
         fault: AliasRowFault,
     },
+    /// A `let` binds a name that an earlier binding of the same `let`, or an
+    /// enclosing function scope, already bound. A name keeps one value
+    /// throughout its scope, so the second binding is refused rather than
+    /// shadowing the first. `first` is the earlier binder's span. [IPE-N0054]
+    LetRebinding { name: Box<str>, first: Span },
+    /// A `let` binding's value names something the same `let` binds only at or
+    /// after it: a binding sees the bindings above it, not itself or those
+    /// below. `bound` is the binder's span. [IPE-N0055]
+    LetUsedBeforeBound { name: Box<str>, bound: Span },
 }
 
 /// Why a [`NameError::AliasRowArgument`] refuses a row-parameter argument.
@@ -2425,11 +2434,10 @@ pub enum LowerError {
     /// [IPE-L0153]
     UiCellsInCliShape(AppShape),
     /// A `CustomElement.fromFile` handle is constructed in a program that serves
-    /// no browser page: it links no `web` runtime module (no `Web.tea` entry and
-    /// no `Web.embed` app). The handle's JS ships with the crate whether or not
-    /// a view mounts it, and only the `web` runtime module serves it, so the
-    /// refusal falls on every constructor the program links, at the
-    /// constructor's span.
+    /// no browser page: no `Web.tea` entry and no mounted `Web.embed` app on a
+    /// listening server. The handle's JS ships with the crate whether or not a
+    /// view mounts it, and only a served page runs it, so the refusal falls on
+    /// every constructor the program links, at the constructor's span.
     /// [IPE-L0147]
     UiWidgetInNonWebShape {
         /// The entry's shape, named in the message.
@@ -3138,6 +3146,8 @@ pub enum SpanRole {
     MarginOpener,
     /// The reference to the function that imposed an unmet duty.
     DutyOrigin,
+    /// The `let` binder of a name used before it.
+    LaterBinding,
 }
 
 /// A fixed, payload-free guidance line. Keeping these as an enum (not a
@@ -3697,6 +3707,8 @@ const fn name_code(msg: &NameError) -> Code {
         NameError::GenericAppEntry { .. } | NameError::UnpinnedAppEntry { .. } => IPE_N0051,
         NameError::InputFieldIsSubscription { .. } => IPE_N0052,
         NameError::AliasRowArgument { .. } => IPE_N0053,
+        NameError::LetRebinding { .. } => IPE_N0054,
+        NameError::LetUsedBeforeBound { .. } => IPE_N0055,
     })
 }
 
@@ -3926,9 +3938,14 @@ fn name_help(msg: &NameError) -> Vec<HelpLine> {
         | NameError::DuplicateType { first, .. }
         | NameError::DuplicatePatternBinder { first, .. }
         | NameError::DuplicateQualifier { first, .. }
-        | NameError::TwoShapeImports { first, .. } => vec![HelpLine::SecondarySpan {
+        | NameError::TwoShapeImports { first, .. }
+        | NameError::LetRebinding { first, .. } => vec![HelpLine::SecondarySpan {
             span: *first,
             role: SpanRole::FirstDefinition,
+        }],
+        NameError::LetUsedBeforeBound { bound, .. } => vec![HelpLine::SecondarySpan {
+            span: *bound,
+            role: SpanRole::LaterBinding,
         }],
         NameError::WrongShapeCmdSub(m) => vec![HelpLine::Note(
             format!(
@@ -4452,7 +4469,7 @@ fn lower_help(msg: &LowerError) -> Vec<HelpLine> {
                 "This program is {}, which serves no browser page. A `CustomElement` \
              handle ships its JS whether or not a view mounts it, so construct it \
              only in a program that serves a web app (a `Web.tea` entry, or a \
-             server that mounts a `Web.embed` app), or build the view from native \
+             listening server that mounts a `Web.embed` app), or build the view from native \
              `Ipe.Ui` elements (`Ui.text`, `Ui.column`, inputs) instead.",
                 shape.phrase()
             )

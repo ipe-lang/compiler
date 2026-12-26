@@ -10181,6 +10181,12 @@ struct KernelUsage {
     /// The inbound listener the reached serving kernels open, folded on the
     /// same visit as [`Self::caps`] and only while collecting capabilities.
     served: ServedListener,
+    /// A web host entry is reached; collected with [`Self::served`].
+    web_host: bool,
+    /// A port listener is reached; collected with [`Self::served`].
+    port_listener: bool,
+    /// A web app is mounted on a server route; collected with [`Self::served`].
+    mounts_app: bool,
 }
 
 impl KernelUsage {
@@ -10227,7 +10233,8 @@ impl KernelUsage {
             && self.async_runtime
     }
 
-    /// Fold the listener one serving kernel opens into [`Self::served`].
+    /// Fold the listener one serving kernel opens into [`Self::served`], and
+    /// note the facts [`program_serves_page_scan`] reads.
     ///
     /// `args` is the saturated call's argument list, or `None` for a reified
     /// kernel value (an eta or partial use), whose port is never a literal.
@@ -10237,13 +10244,20 @@ impl KernelUsage {
         if !self.collect_caps {
             return;
         }
+        self.mounts_app |= k.mounts_web_app();
         let port = match k.def().serves {
             None => return,
-            Some(ServedListenerKind::WebHost) => ServedPort::WebDefault,
-            Some(ServedListenerKind::ServerPortArg) => match args.and_then(<[Expr]>::first) {
-                Some(Expr::Int(n)) => ServedPort::ServerLiteral(SourcePortLiteral::new(*n)),
-                _ => ServedPort::ServerDynamic,
-            },
+            Some(ServedListenerKind::WebHost) => {
+                self.web_host = true;
+                ServedPort::WebDefault
+            }
+            Some(ServedListenerKind::ServerPortArg) => {
+                self.port_listener = true;
+                match args.and_then(<[Expr]>::first) {
+                    Some(Expr::Int(n)) => ServedPort::ServerLiteral(SourcePortLiteral::new(*n)),
+                    _ => ServedPort::ServerDynamic,
+                }
+            }
         };
         self.served = self.served.with(port);
     }
@@ -11771,6 +11785,22 @@ fn body_capabilities<'a>(bodies: impl Iterator<Item = &'a Expr>) -> BTreeSet<Cap
 /// exactly the functions the emitted binary keeps.
 #[must_use]
 pub fn program_served_scan(program: &Program) -> ServedListener {
+    held_usage(program).served
+}
+
+/// Whether a lowered program serves a web page.
+///
+/// It does when its held functions reach a web host entry, or both a port
+/// listener and a mounted web app. Linking the `web` runtime is not enough: a
+/// `PubSub` publish links it and serves no page.
+#[must_use]
+pub fn program_serves_page_scan(program: &Program) -> bool {
+    let usage = held_usage(program);
+    usage.web_host || (usage.port_listener && usage.mounts_app)
+}
+
+/// The capability-collecting scan over every function `program` holds.
+fn held_usage(program: &Program) -> KernelUsage {
     let mut usage = KernelUsage {
         collect_caps: true,
         ..KernelUsage::default()
@@ -11782,7 +11812,7 @@ pub fn program_served_scan(program: &Program) -> ServedListener {
     {
         scan_kernel_usage(body, &mut usage);
     }
-    usage.served
+    usage
 }
 
 /// What a set of root modules reaches in a lowered program.

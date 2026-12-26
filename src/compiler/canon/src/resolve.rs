@@ -5671,6 +5671,59 @@ fn bind_pattern_names(p: &src::Pattern, env: &mut Env, names: &mut NameSink) {
     });
 }
 
+/// Refuse a `let` pattern binding a name `env` already holds as a local: one
+/// bound earlier in this `let`, or by an enclosing function scope.
+fn reject_let_rebinding(p: &src::Pattern, env: &Env, interner: &Interner) -> DResult<()> {
+    let mut rebound: Option<(Symbol, Span, BinderSite)> = None;
+    visit_binders(p, true, &mut |name, span, binds| {
+        if binds && rebound.is_none() {
+            rebound = env.lookup_local(name).map(|first| (name, span, first));
+        }
+    });
+    match rebound {
+        None => Ok(()),
+        Some((name, span, first)) => Err(Diagnostic::Name {
+            span,
+            msg: NameError::LetRebinding {
+                name: name_str(interner, name)?,
+                first: first.location().unwrap_or(Span::DUMMY),
+            },
+        }),
+    }
+}
+
+/// `err` as [`NameError::LetUsedBeforeBound`] when it reports a missing value
+/// that `pending` (the failing `let` binding and those after it) binds;
+/// otherwise `err` unchanged.
+fn used_before_bound(
+    err: Diagnostic,
+    pending: &[src::LetBinding],
+    interner: &Interner,
+) -> Diagnostic {
+    match err {
+        Diagnostic::Name {
+            span,
+            msg: NameError::ValueNotFound { name, suggestions },
+        } => {
+            let wanted = interner.lookup(&name);
+            let mut bound = None;
+            for b in pending {
+                visit_binders(&b.pat, true, &mut |symbol, at, binds| {
+                    if binds && bound.is_none() && wanted == Some(symbol) {
+                        bound = Some(at);
+                    }
+                });
+            }
+            let msg = match bound {
+                Some(bound) => NameError::LetUsedBeforeBound { name, bound },
+                None => NameError::ValueNotFound { name, suggestions },
+            };
+            Diagnostic::Name { span, msg }
+        }
+        other => other,
+    }
+}
+
 /// Visit every binder of a pattern with its name, its span, and whether it binds.
 ///
 /// A binder binds when `binds` holds and it lies outside every non-first
@@ -6071,11 +6124,18 @@ fn canonicalise_expr(e: &src::Expr, env: &Env, cx: &mut ResolveCx<'_>) -> DResul
             // name becomes a local for the bindings that follow and for the
             // `in` body. This matches the non-recursive nested-`Let` the lowerer
             // emits, so a self- or forward-reference resolves to an outer name or
-            // fails cleanly (`ValueNotFound`) rather than miscompiling.
+            // is refused rather than miscompiled. A binding never rebinds a
+            // local already in scope.
             let mut let_env = env.clone();
             let mut can_bindings = Vec::with_capacity(bindings.len());
-            for b in bindings {
-                let can_body = canonicalise_expr(&b.body, &let_env, cx)?;
+            for (index, b) in bindings.iter().enumerate() {
+                let can_body = match canonicalise_expr(&b.body, &let_env, cx) {
+                    Ok(can_body) => can_body,
+                    Err(err) => {
+                        let pending = bindings.get(index..).unwrap_or_default();
+                        return Err(used_before_bound(err, pending, cx.interner));
+                    }
+                };
                 // The binder's value is resolved against the scope so far; then
                 // every variable it introduces (a plain name, or each leaf of a
                 // tuple / record destructure) becomes a local for the bindings
@@ -6083,6 +6143,7 @@ fn canonicalise_expr(e: &src::Expr, env: &Env, cx: &mut ResolveCx<'_>) -> DResul
                 // canonicalised against the enclosing env (consistent with how
                 // `case` arms and lambda parameters resolve their patterns).
                 reject_duplicate_pattern_binders(&b.pat, cx.interner)?;
+                reject_let_rebinding(&b.pat, &let_env, cx.interner)?;
                 let can_pat = canonicalise_pattern(&b.pat, &let_env, cx)?;
                 bind_pattern_names(&b.pat, &mut let_env, cx.names);
                 can_bindings.push(canon::LetBinding {

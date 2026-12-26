@@ -1898,28 +1898,30 @@ fn lower_rooted(
         .map_err(|(diag, home)| PipelineError::Lower(diag, home))?
     };
     // The IPE-L0147 widget-placement gate rides the same admission, so every
-    // consumer refuses a browser custom element in a program that links no
-    // `web` runtime, at its constructor, before emit splices a registration the
-    // runtime cannot link. It runs after lowering because the `web` fact it
-    // judges is the lowered program's, the same per-module fact the backend
-    // unions into its `uses_web`.
+    // consumer refuses a browser custom element in a program that serves no web
+    // page, at its constructor, before emit splices a registration no page
+    // serves. It runs after lowering because the facts it judges are the
+    // lowered program's.
     ipe_canon::custom_element_gate::check_widget_placement(
         &linked.module,
         shape,
-        web_runtime(&program),
+        widget_host(&program),
     )
     .map_err(|d| PipelineError::Lower(d, Vec::new()))?;
     Ok(Arc::new(program))
 }
 
-/// Whether `program` links the `web` runtime: some lowered module reaches a
-/// `web` kernel. This is the per-module `uses_web` fact the backend unions into
-/// its own `uses_web` feature selector.
-fn web_runtime(program: &ipe_ir::Program) -> ipe_canon::custom_element_gate::WebRuntime {
-    if program.modules.iter().any(|m| m.uses_web) {
-        ipe_canon::custom_element_gate::WebRuntime::Linked
+/// Whether `program` can host a browser widget: it links the `web` runtime and
+/// serves a web page.
+///
+/// The link half is the per-module `uses_web` fact the backend unions into its
+/// own `uses_web` feature selector, so an admitted widget's registration always
+/// links.
+fn widget_host(program: &ipe_ir::Program) -> ipe_canon::custom_element_gate::WidgetHost {
+    if program.modules.iter().any(|m| m.uses_web) && ipe_lower::program_serves_page(program) {
+        ipe_canon::custom_element_gate::WidgetHost::Served
     } else {
-        ipe_canon::custom_element_gate::WebRuntime::Absent
+        ipe_canon::custom_element_gate::WidgetHost::Unserved
     }
 }
 

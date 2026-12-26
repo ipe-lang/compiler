@@ -1073,6 +1073,20 @@ fn alias_row_arg_label_clash() {
     assert_rejected("alias_row_arg_label_clash", &src, "IPE-N0053");
 }
 
+/// A `let` that binds a name a second time.
+#[test]
+fn let_rebind_refused() {
+    let src = format!("{HEAD}main =\n    let\n        x = 1\n\n        x = x + 1\n    in\n    x\n");
+    assert_rejected("let_rebind_refused", &src, "IPE-N0054");
+}
+
+/// A `let` binding that uses a name the same `let` binds below it.
+#[test]
+fn let_used_before_bound_refused() {
+    let src = format!("{HEAD}main =\n    let\n        y = x + 1\n\n        x = 5\n    in\n    y\n");
+    assert_rejected("let_used_before_bound_refused", &src, "IPE-N0055");
+}
+
 /// A record type naming the same label twice.
 #[test]
 fn record_type_duplicate_label() {
