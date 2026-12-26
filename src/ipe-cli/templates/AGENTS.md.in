@@ -199,7 +199,7 @@ errorText err =
 ### 7.1 Forms
 
 - Use `Ui.form [ Ui.onSubmit (\_ -> Submit) ] [ ... ]`.
-- Put a real submit control **inside** the form. A `Ui.button` with `onPress = Nothing` renders `disabled`.
+- Put a real submit control **inside** the form. A `Ui.button` does not submit its form (a Cancel button is safe there), and one with `onPress = Nothing` renders `disabled`.
 - Preferred submit control: `Ui.input [ Ui.htmlAttribute "type" "submit", Ui.htmlAttribute "value" "Save" ]`.
 - An `onSubmit` on a form with no submit control inside is dead code: keyboard submit may never fire.
 - Every input: a visible label (`Ipe.Ui.Input.labelAbove` / `labelLeft`) or `Ipe.Ui.Input.labelHidden "..."`.
