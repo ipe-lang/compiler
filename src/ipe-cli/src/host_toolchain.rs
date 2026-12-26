@@ -542,7 +542,7 @@ fn linker_override(host_triple: Option<&str>) -> bool {
 /// could not be run.
 fn xcode_select_path() -> Option<bool> {
     let xcode_select = host_tool::resolve(HostTool::XcodeSelect).ok()?;
-    let mut query = std::process::Command::new(xcode_select);
+    let mut query = std::process::Command::new(xcode_select.as_path());
     query.arg("-p");
     crate::remote_ingest::run_local(
         query,
