@@ -417,6 +417,13 @@ const SQL_IMPORT: [&str; 4] = ["import", "Ipe.Db.Sql", "as", "Sql"];
 /// under another name.
 const SQL_LIKE_KERNEL: &str = "Sql_like";
 
+/// The `Ipe.Db.Sql` prose page. `ipe doc` reads only its comments and no
+/// program compiles it, so it may bind [`SQL_LIKE_KERNEL`] under its own name.
+const SQL_PROSE_SOURCE: &str = "kernel-docs/DbSql.ipe";
+
+/// The one binding of [`SQL_LIKE_KERNEL`] that page may carry.
+const SQL_PROSE_LIKE: &str = "\nlike =\n    Kernel.kernel \"Sql_like\"\n";
+
 /// Why an Ipê source could not be lexed.
 #[derive(Debug, PartialEq, Eq)]
 enum IpeLexError {
@@ -632,7 +639,11 @@ fn count_word(code: &str, qualified: &str) -> usize {
 fn stdlib_violations(sources: &[(String, String)]) -> Vec<String> {
     let mut violations = Vec::new();
     let mut lexed = Vec::new();
+    let mut admitted_kernel_names = Vec::new();
     for (name, src) in sources {
+        if name.ends_with(SQL_PROSE_SOURCE) && format!("\n{src}").contains(SQL_PROSE_LIKE) {
+            admitted_kernel_names.push(name.as_str());
+        }
         match lex_ipe(src) {
             Ok(lex) => lexed.push((name.as_str(), lex)),
             Err(err) => violations.push(format!("{name}: does not lex ({err:?})")),
@@ -640,11 +651,16 @@ fn stdlib_violations(sources: &[(String, String)]) -> Vec<String> {
     }
     let mut sql_like_calls = 0usize;
     for (name, lex) in &lexed {
+        let mut admitted = usize::from(admitted_kernel_names.contains(name));
         for text in &lex.strings {
             if renders_sql_like(text) {
                 violations.push(format!("{name}: a string carries SQL LIKE text: {text:?}"));
             }
             if text == SQL_LIKE_KERNEL {
+                if let Some(rest) = admitted.checked_sub(1) {
+                    admitted = rest;
+                    continue;
+                }
                 violations.push(format!(
                     "{name}: a string names the `{SQL_LIKE_KERNEL}` kernel"
                 ));
@@ -861,6 +877,28 @@ fn a_kernel_binding_of_sql_like_is_caught() {
             .any(|v| v.contains("names the `Sql_like` kernel")),
         "{found:?}"
     );
+}
+
+#[test]
+fn only_the_sql_prose_page_binds_sql_like_and_only_as_like() {
+    let own = "like =\n    Kernel.kernel \"Sql_like\"\n";
+    let renamed = "prefixLike =\n    Kernel.kernel \"Sql_like\"\n";
+    let both = format!("{own}\n{renamed}");
+    for (name, src, refused) in [
+        (SQL_PROSE_SOURCE, own, false),
+        ("Ipe/Raw.ipe", own, true),
+        (SQL_PROSE_SOURCE, renamed, true),
+        (SQL_PROSE_SOURCE, both.as_str(), true),
+    ] {
+        let found = stdlib_violations(&sources(&[(name, src)]));
+        assert_eq!(
+            found
+                .iter()
+                .any(|v| v.contains("names the `Sql_like` kernel")),
+            refused,
+            "{name}: {src:?}: {found:?}"
+        );
+    }
 }
 
 #[test]

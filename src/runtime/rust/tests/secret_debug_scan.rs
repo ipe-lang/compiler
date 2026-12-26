@@ -406,7 +406,7 @@ const DEBUG_SITES: &[DebugSite] = &[
     DebugSite {
         file: "rust/src/project.rs",
         func: "substitute_dep_manifest_anchors",
-        count: 1,
+        count: 2,
         why: DIAGNOSTIC,
     },
     DebugSite {
