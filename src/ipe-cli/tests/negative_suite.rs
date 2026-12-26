@@ -3289,7 +3289,8 @@ fn lower_lambda_mapper_passing_wide_stored_function_refused() {
 #[test]
 fn type_non_exhaustive_case() {
     let src = format!(
-        "{HEAD}type Color = Red | Green | Blue\n\
+        "module Main exposing (describe)\n\
+         type Color = Red | Green | Blue\n\
          describe : Color -> Int\n\
          describe c =\n    case c of\n        Red -> 1\n        Green -> 2\n"
     );
@@ -3304,7 +3305,8 @@ fn type_non_exhaustive_case() {
 #[test]
 fn type_non_exhaustive_tuple_refutable_column() {
     let src = format!(
-        "{HEAD}firstOrNothing : ( List Int, List Int ) -> Int\n\
+        "module Main exposing (firstOrNothing)\n\
+         firstOrNothing : ( List Int, List Int ) -> Int\n\
          firstOrNothing pair =\n    case pair of\n        ( [ x ], _ ) -> x\n"
     );
     assert_rejected("type_non_exhaustive_tuple_refutable", &src, "IPE-T0010");
@@ -3681,7 +3683,8 @@ main =
 #[test]
 fn type_ctor_pattern_wrong_arity() {
     let src = format!(
-        "{HEAD}type Box = Box Int\n\
+        "module Main exposing (unwrap)\n\
+         type Box = Box Int\n\
          unwrap : Box -> Int\n\
          unwrap b =\n    case b of\n        Box x y -> x\n"
     );

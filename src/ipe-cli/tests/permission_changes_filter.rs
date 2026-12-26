@@ -120,7 +120,7 @@ fn compile_with_helper(main: &str, extras: &[(Vec<String>, String)]) -> Result<(
 #[test]
 fn filtered_changes_api_type_checks() {
     let helper = concat!(
-        "module Probe exposing (probe)\n",
+        "module Probe exposing (cameraChanges, cameraDecoder, cameraSub, cameraToken)\n",
         "import Ipe.Browser.Permission as Permission\n",
         "import Ipe.Browser.Permission.Internals as Internals\n",
         "import Ipe.Error exposing (Error)\n",
