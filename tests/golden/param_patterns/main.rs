@@ -335,16 +335,16 @@ pub fn main_first_of_alias(__u_arg_3: (i64, i64)) -> i64 {
 
 pub fn main_countdown(__u_arg_4: (i64, i64)) -> i64 {
     let _ipe_recursion_guard = crate::recursion_guard();
-    let mut __u_arg_4 = __u_arg_4;
+    let mut __tco_0 = __u_arg_4;
     loop {
+        let mut __u_arg_4 = __tco_0;
         let (n, acc) = __u_arg_4;
         match n {
             0 => {
                 return acc;
             }
             _ => {
-                let __tco_0 = (ipe_runtime::math::ipe_int_sub(n, 1i64), ipe_runtime::math::ipe_int_add(acc, n));
-                __u_arg_4 = __tco_0;
+                __tco_0 = (ipe_runtime::math::ipe_int_sub(n, 1i64), ipe_runtime::math::ipe_int_add(acc, n));
                 continue;
             }
         }

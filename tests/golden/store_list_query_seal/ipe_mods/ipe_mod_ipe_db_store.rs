@@ -388,9 +388,11 @@ pub(crate) fn user_ipe_db_store_first_repeated_name(
     names: Vec<String>,
 ) -> IpeMaybe<String> {
     let _ipe_recursion_guard = crate::recursion_guard();
-    let mut seen = seen;
-    let mut names = names;
+    let mut __tco_0 = seen;
+    let mut __tco_1 = names;
     loop {
+        let mut seen = __tco_0;
+        let mut names = __tco_1;
         match (names).as_slice() {
             [] => {
                 return IpeMaybe::Nothing;
@@ -401,10 +403,8 @@ pub(crate) fn user_ipe_db_store_first_repeated_name(
                 if list_any(({ let name = name.clone(); { let __ipe_fn: Box<dyn Fn(String) -> bool + Send + Sync + 'static> = Box::new(move |__u_eta_0: String| -> bool { crate::user_ipe_db_store_same_sql_ident(name.clone(), __u_eta_0) }); __ipe_fn } }), seen.clone()) {
                     return IpeMaybe::Just(name);
                 } else {
-                    let __tco_0 = ipe_runtime::list::ipe_list_cons(name, seen);
-                    let __tco_1 = rest;
-                    seen = __tco_0;
-                    names = __tco_1;
+                    __tco_0 = ipe_runtime::list::ipe_list_cons(name, seen);
+                    __tco_1 = rest;
                     continue;
                 }
             }
@@ -416,8 +416,9 @@ pub(crate) fn user_ipe_db_store_first_invalid_column(
     columns: Vec<IpeDbStoreColumn>,
 ) -> IpeMaybe<String> {
     let _ipe_recursion_guard = crate::recursion_guard();
-    let mut columns = columns;
+    let mut __tco_0 = columns;
     loop {
+        let mut columns = __tco_0;
         match (columns).as_slice() {
             [] => {
                 return IpeMaybe::Nothing;
@@ -427,8 +428,7 @@ pub(crate) fn user_ipe_db_store_first_invalid_column(
                 let rest = rest.to_vec();
                 let name = crate::user_ipe_db_store_column_name(first);
                 if crate::user_ipe_db_store_valid_sql_ident_plain(name.clone()) {
-                    let __tco_0 = rest;
-                    columns = __tco_0;
+                    __tco_0 = rest;
                     continue;
                 } else {
                     return IpeMaybe::Just(name);

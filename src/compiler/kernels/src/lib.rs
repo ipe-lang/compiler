@@ -2930,6 +2930,16 @@ pub enum StdlibKernel {
     /// element pick, `(choice, nextSeed)`; `Nothing` only for an empty list.
     /// Backs the `Ipe.Random` `seededChoice` wrapper.
     RandomSeededChoice,
+    // ── Test (the property runner's private primitives) ──────────────────────
+    /// `Test.nameSeed : String -> Int` — the FNV-1a 64 hash of the name's UTF-8
+    /// bytes with the sign bit cleared: a property's base seed. Reached only
+    /// through `Ipe.Test.Fuzz`'s private alias.
+    TestNameSeed,
+    /// `Test.catchTrip : (() -> a) -> Result Error a` — runs the thunk and
+    /// returns a runtime trip it raises as its typed error. Reached only
+    /// through `Ipe.Test.Fuzz`'s private alias, so one property example that
+    /// trips becomes a reported failure.
+    TestCatchTrip,
     // ── Dict ────────────────────────────────────────────────────────────────
     DictEmpty,
     DictIsEmpty,
@@ -5522,6 +5532,9 @@ impl StdlibKernel {
         Self::RandomSeededInt,
         Self::RandomSeededFloat,
         Self::RandomSeededChoice,
+        // Test
+        Self::TestNameSeed,
+        Self::TestCatchTrip,
         // File
         Self::FileReadFile,
         Self::FileWriteFile,

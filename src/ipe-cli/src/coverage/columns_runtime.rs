@@ -79,6 +79,10 @@ fn unavailable_cell(reason: &ProbeUnavailable) -> Cell {
             "the symbol is a type or constructor, not a value — the value-reference probe does \
              not apply"
         }
+        ProbeUnavailable::Private => {
+            "the symbol is private to its compiled-source module (absent from its `exposing` \
+             list) — no importer can name it"
+        }
         ProbeUnavailable::Unaddressable => {
             "the symbol has no compiled-source module to import it from — not reachable by a \
              qualified reference"

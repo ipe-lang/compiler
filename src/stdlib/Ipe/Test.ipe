@@ -7,6 +7,11 @@
 -- when any test fails. A project's tests live in `tests/Main.ipe` and run with
 -- `ipe test`.
 --
+-- `fuzz` checks a property on many values drawn by an `Ipe.Test.Fuzz` fuzzer
+-- and reports the smallest failing one. To do `runMain`'s two steps apart,
+-- `run` evaluates a list of tests into `( name, result )` pairs, and
+-- `summarise` prints the report and yields whether every test passed.
+--
 -- ```ipe
 -- import Ipe.Test as Test exposing (Test)
 --
@@ -25,6 +30,7 @@
 module Ipe.Test exposing
     ( Test, TestResult(..)
     , test, suite
+    , fuzz, fuzzWith, FuzzOptions
     , pass, fail
     , equal, notEqual
     , ok, err, expectErr
@@ -37,9 +43,11 @@ module Ipe.Test exposing
 import Ipe.Error as Error exposing (Error, ErrorKind)
 import Ipe.Ffi.Kernel as Kernel
 import Ipe.List as List
+import Ipe.Maybe exposing (Maybe(..))
 import Ipe.String as String
 import Ipe.System as System
 import Ipe.Task as Task
+import Ipe.Test.Fuzz as Fuzz exposing (Fuzzer)
 
 
 -- ─── Types ───────────────────────────────────────────────────────────────────
@@ -69,6 +77,62 @@ test name thunk =
 suite : String -> List Test -> Test
 suite name items =
     Suite name items
+
+
+-- | How `fuzzWith` runs a property: `runs` is the number of drawn values to
+-- check, from 1 to 10000; `seed` is the seed of the first run, or `Nothing`
+-- to derive it from the test name. A failure report prints the seed of the
+-- failing run, so `{ runs = 1, seed = Just thatSeed }` replays it.
+type alias FuzzOptions =
+    { runs : Int, seed : Maybe Int }
+
+
+-- | `fuzz fuzzer name property` — a test that checks `property` on 100 values
+-- drawn by `fuzzer`. The values are the same on every run: the seed is
+-- derived from `name`. On a failure the report names the seed and run, and
+-- shows the smallest counterexample shrinking found.
+--
+--     Test.fuzz (Fuzz.list (Fuzz.intRange 0 255)) "reverse twice is the list"
+--         (\bytes -> Test.equal bytes (List.reverse (List.reverse bytes)))
+fuzz : Fuzzer a -> String -> (a -> TestResult) -> Test
+fuzz fuzzer name property =
+    fuzzLeaf { runs = 100, seed = Nothing } (\value -> errorToString value) fuzzer name property
+
+
+-- | `fuzzWith options fuzzer name property` — `fuzz` with the number of runs
+-- and the first seed taken from `options`. A `runs` outside `1..=10000` fails
+-- the test, naming the range.
+fuzzWith : FuzzOptions -> Fuzzer a -> String -> (a -> TestResult) -> Test
+fuzzWith options fuzzer name property =
+    fuzzLeaf options (\value -> errorToString value) fuzzer name property
+
+
+-- The property test both `fuzz` and `fuzzWith` build. Each passes
+-- `errorToString` itself, so the value type owes a text rendering at the
+-- caller's type, the one `Test.equal` prints with.
+fuzzLeaf : FuzzOptions -> (a -> String) -> Fuzzer a -> String -> (a -> TestResult) -> Test
+fuzzLeaf options show fuzzer name property =
+    Leaf name (\_ -> fuzzOutcome (Fuzz.runProperty options.runs options.seed name show fuzzer (\value -> failureOf (property value))))
+
+
+failureOf : TestResult -> Maybe String
+failureOf result =
+    case result of
+        Passed ->
+            Nothing
+
+        Failed reason ->
+            Just reason
+
+
+fuzzOutcome : Maybe (List String) -> TestResult
+fuzzOutcome failure =
+    case failure of
+        Nothing ->
+            Passed
+
+        Just lines ->
+            Failed (String.join reasonBreak lines)
 
 
 -- ─── Assertions ──────────────────────────────────────────────────────────────
@@ -230,6 +294,13 @@ runWithPrefix prefix tests =
         )
 
 
+-- The break between a failure's lines in the report: each line sits under
+-- the failing test's name.
+reasonBreak : String
+reasonBreak =
+    "\n          "
+
+
 println : String -> Task Error ()
 println =
     Kernel.kernel "Io_println"
@@ -258,7 +329,7 @@ summarise results =
             String.join ""
                 (List.map
                     (\( name, reason ) ->
-                        "  FAIL  " ++ name ++ "\n          " ++ reason ++ "\n"
+                        "  FAIL  " ++ name ++ reasonBreak ++ reason ++ "\n"
                     )
                     failures
                 )
