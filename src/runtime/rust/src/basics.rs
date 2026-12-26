@@ -379,7 +379,7 @@ mod tests {
     // Vec renders space-separated (`[1 2 3]`, NOT `[1, 2, 3]`).
     #[test]
     fn test_error_to_string_vec() {
-        assert_eq!(basics_error_to_string(vec![1i64, 2, 3]), "[1 2 3]");
+        assert_eq!(basics_error_to_string(vec![1i64, 2, 3]), "[ 1, 2, 3 ]");
     }
 
     // ── negate (IpeNegate) ─────────────────────────────────────────────

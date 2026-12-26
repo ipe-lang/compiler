@@ -108,9 +108,9 @@ pub struct IpePanicInfo {
 }
 
 crate::stringify::show_row!("PanicInfo", Value, [] IpePanicInfo, |p| format!(
-    "{{{} {}}}",
-    p.message,
-    crate::stringify::IpeStringify::ipe_show(&p.stack)
+    "{{ message = {}, stack = {} }}",
+    crate::stringify::IpeStringify::ipe_field(&p.message),
+    crate::stringify::IpeStringify::ipe_field(&p.stack)
 ));
 
 /// Ipê's `TypeInfo` — `TypeMismatch`'s payload: `{ expected : String, actual
@@ -123,8 +123,9 @@ pub struct IpeTypeInfo {
 }
 
 crate::stringify::show_row!("TypeInfo", Value, [] IpeTypeInfo, |t| format!(
-    "{{{} {}}}",
-    t.expected, t.actual
+    "{{ actual = {}, expected = {} }}",
+    crate::stringify::IpeStringify::ipe_field(&t.actual),
+    crate::stringify::IpeStringify::ipe_field(&t.expected)
 ));
 
 /// Ipê's `DbFailure` — the closed classification of a database failure.
@@ -361,13 +362,21 @@ pub enum IpeErrorDetails {
 }
 
 crate::stringify::show_row!("ErrorDetails", Value, [] IpeErrorDetails, |d| match d {
-    IpeErrorDetails::FfiPanic(p) => format!("FfiPanic {}", crate::stringify::IpeStringify::ipe_show(p)),
-    IpeErrorDetails::TypeMismatch(t) => {
-        format!("TypeMismatch {}", crate::stringify::IpeStringify::ipe_show(t))
+    IpeErrorDetails::FfiPanic(p) => {
+        format!("FfiPanic {}", crate::stringify::IpeStringify::ipe_argument(p))
     }
-    IpeErrorDetails::HttpStatus(n) => format!("HttpStatus {n}"),
-    IpeErrorDetails::JsonDecode(s) => format!("JsonDecode {s}"),
-    IpeErrorDetails::Custom(s) => format!("Custom {s}"),
+    IpeErrorDetails::TypeMismatch(t) => {
+        format!("TypeMismatch {}", crate::stringify::IpeStringify::ipe_argument(t))
+    }
+    IpeErrorDetails::HttpStatus(n) => {
+        format!("HttpStatus {}", crate::stringify::IpeStringify::ipe_argument(n))
+    }
+    IpeErrorDetails::JsonDecode(s) => {
+        format!("JsonDecode {}", crate::stringify::IpeStringify::ipe_argument(s))
+    }
+    IpeErrorDetails::Custom(s) => {
+        format!("Custom {}", crate::stringify::IpeStringify::ipe_argument(s))
+    }
     IpeErrorDetails::Database(f) => format!("Database {}", f.ctor_name()),
 });
 
@@ -385,9 +394,9 @@ pub struct IpeErrorInfo {
 }
 
 crate::stringify::show_row!("ErrorInfo", Value, [] IpeErrorInfo, |i| format!(
-    "{{{} {}}}",
-    i.message,
-    crate::stringify::IpeStringify::ipe_show(&i.details)
+    "{{ details = {}, message = {} }}",
+    crate::stringify::IpeStringify::ipe_field(&i.details),
+    crate::stringify::IpeStringify::ipe_field(&i.message)
 ));
 
 /// Ipê's `Error` — `Error ErrorKind ErrorInfo`, a single tuple-variant enum
