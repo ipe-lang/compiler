@@ -14,13 +14,16 @@
 //! so it need not fabricate well-typed arguments from an arbitrary scheme: a
 //! point-free reference is enough to force name-resolution and lowering, and it
 //! cannot manufacture a spurious type error the way a guessed application could.
+//! A symbol whose constraint leaves the point-free form ill-typed is applied at
+//! a concrete type instead ([`APPLIED_PROBES`]).
 
 use std::fmt::Write as _;
 use std::path::Path;
 
 use ipe_env::artifact::{ProvenBin, ResolveError, Source, resolve_bin_from};
 
-use crate::coverage::contract::StdlibSymbol;
+use crate::coverage::contract::{StdlibSymbol, SymbolKind};
+use crate::coverage::surface::is_module_private;
 use crate::project_root::{AnalysisTarget, ScratchRoot, SourceTree};
 use crate::remote_ingest::{LocalCeiling, LocalSource, RunError, SELF_RUN_LIMITS, run_local};
 
@@ -52,6 +55,9 @@ pub enum ProbeUnavailable {
     /// The symbol is not a value (a type or constructor) — the value-reference
     /// probe does not apply.
     NotAValue,
+    /// The symbol is a private binding of its compiled-source module, so no
+    /// importer can name it.
+    Private,
     /// The symbol is not reachable by a qualified reference (no compiled-source
     /// module to import it from).
     Unaddressable,
@@ -211,31 +217,97 @@ fn import_header(sym: &StdlibSymbol) -> Option<ProbeImport> {
     Some(ProbeImport { dotted })
 }
 
-/// Generate a minimal module that binds the symbol as a first-class value,
-/// forcing the resolver and lowerer to reach it.
+/// A symbol whose point-free reference cannot type-check, with the application
+/// that reaches it at a concrete type.
 ///
-/// `probe = <Short>.<name>` — a point-free reference. The `main` entry is a
-/// minimal valid task so the module is a complete, buildable program when the
-/// build column asks for it.
+/// A constraint on a type variable that only the arguments determine (a text
+/// rendering, say) cannot be met by an unapplied reference.
+struct AppliedProbe {
+    /// The symbol's dotted module path.
+    module: &'static str,
+    /// The symbol's name.
+    name: &'static str,
+    /// The import lines the arguments need beyond the symbol's own module.
+    imports: &'static [&'static str],
+    /// The arguments applied to the qualified symbol.
+    args: &'static str,
+}
+
+/// Every applied probe; all other values are referenced point-free.
+const APPLIED_PROBES: &[AppliedProbe] = &[
+    AppliedProbe {
+        module: "Ipe.Test",
+        name: "fuzz",
+        imports: &["import Ipe.Test.Fuzz as Fuzz"],
+        args: "Fuzz.int \"p\" (\\_ -> Probe_q.pass)",
+    },
+    AppliedProbe {
+        module: "Ipe.Test",
+        name: "fuzzWith",
+        imports: &[
+            "import Ipe.Maybe exposing (Maybe(..))",
+            "import Ipe.Test.Fuzz as Fuzz",
+        ],
+        args: "{ runs = 1, seed = Nothing } Fuzz.int \"p\" (\\_ -> Probe_q.pass)",
+    },
+];
+
+/// The expression a probe reaches `name` of module `dotted` through, with the
+/// extra import lines it needs.
+fn reference_expr(dotted: &str, name: &str) -> (&'static [&'static str], String) {
+    let qualified = format!("{PROBE_ALIAS}.{name}");
+    match APPLIED_PROBES
+        .iter()
+        .find(|probe| probe.module == dotted && probe.name == name)
+    {
+        Some(probe) => (probe.imports, format!("{qualified} {}", probe.args)),
+        None => (&[], qualified),
+    }
+}
+
+/// The import of a value an importer can name.
 ///
 /// # Errors
-/// [`ProbeUnavailable`] when the symbol is not a value or cannot be addressed by
-/// a qualified import.
-pub fn reference_program(sym: &StdlibSymbol) -> Result<String, ProbeUnavailable> {
-    use crate::coverage::contract::SymbolKind;
+/// [`ProbeUnavailable`] when the symbol is not a value, is private to its
+/// module, or has no module to import it from.
+fn addressable(sym: &StdlibSymbol) -> Result<ProbeImport, ProbeUnavailable> {
     if sym.kind != SymbolKind::Value {
         return Err(ProbeUnavailable::NotAValue);
     }
-    let Some(ProbeImport { dotted }) = import_header(sym) else {
-        return Err(ProbeUnavailable::Unaddressable);
-    };
+    if is_module_private(sym) {
+        return Err(ProbeUnavailable::Private);
+    }
+    import_header(sym).ok_or(ProbeUnavailable::Unaddressable)
+}
+
+/// A complete, buildable `Main` module: the symbol's module under
+/// [`PROBE_ALIAS`], the `imports`, one `probe` binding and a minimal `main`.
+fn probe_module(dotted: &str, imports: &[&str], probe: &str) -> String {
     let mut out = String::from("module Main exposing (main)\n\n");
     let _ = writeln!(out, "import {dotted} as {PROBE_ALIAS}");
+    for import in imports {
+        let _ = writeln!(out, "{import}");
+    }
     out.push_str("import Ipe.Io as Io\n\n");
-    let _ = writeln!(out, "probe = {PROBE_ALIAS}.{name}", name = sym.name);
+    let _ = writeln!(out, "probe = {probe}");
     out.push_str("\nmain : Task Error ()\n");
     out.push_str("main = Io.println \"\"\n");
-    Ok(out)
+    out
+}
+
+/// Generate a minimal module that binds the symbol as a first-class value,
+/// forcing the resolver and lowerer to reach it.
+///
+/// `probe = <Alias>.<name>`, a point-free reference, or its [`APPLIED_PROBES`]
+/// application.
+///
+/// # Errors
+/// [`ProbeUnavailable`] when the symbol is not a value or cannot be named by an
+/// importer.
+pub fn reference_program(sym: &StdlibSymbol) -> Result<String, ProbeUnavailable> {
+    let ProbeImport { dotted } = addressable(sym)?;
+    let (imports, expr) = reference_expr(&dotted, &sym.name);
+    Ok(probe_module(&dotted, imports, &expr))
 }
 
 /// Generate a module that references the symbol in a NESTED closure position.
@@ -244,34 +316,19 @@ pub fn reference_program(sym: &StdlibSymbol) -> Result<String, ProbeUnavailable>
 /// combinator — the composition shape a symbol that type-checked but did not
 /// lower failed on.
 ///
-/// `probe = List.map (\_ -> <Short>.<name>) []` nests the reference inside a
-/// lambda passed to `List.map`; the lowerer must walk into the lambda body and
-/// lower the combinator there. This is a value reference nested two constructs
-/// deep, so it stays well-typed for any value symbol without fabricating typed
-/// arguments, while still exercising the descend-into-nested-position path.
+/// `probe = List.map (\_ -> <reference>) []` nests the reference
+/// [`reference_program`] binds inside a lambda passed to `List.map`; the lowerer
+/// must walk into the lambda body and lower the combinator there.
 ///
 /// # Errors
 /// [`ProbeUnavailable`] as for [`reference_program`].
 pub fn nested_program(sym: &StdlibSymbol) -> Result<String, ProbeUnavailable> {
-    use crate::coverage::contract::SymbolKind;
-    if sym.kind != SymbolKind::Value {
-        return Err(ProbeUnavailable::NotAValue);
-    }
-    let Some(ProbeImport { dotted }) = import_header(sym) else {
-        return Err(ProbeUnavailable::Unaddressable);
-    };
-    let mut out = String::from("module Main exposing (main)\n\n");
-    let _ = writeln!(out, "import {dotted} as {PROBE_ALIAS}");
-    out.push_str("import Ipe.List as List\n");
-    out.push_str("import Ipe.Io as Io\n\n");
-    let _ = writeln!(
-        out,
-        "probe = List.map (\\_ -> {PROBE_ALIAS}.{name}) []",
-        name = sym.name
-    );
-    out.push_str("\nmain : Task Error ()\n");
-    out.push_str("main = Io.println \"\"\n");
-    Ok(out)
+    let ProbeImport { dotted } = addressable(sym)?;
+    let (imports, expr) = reference_expr(&dotted, &sym.name);
+    let mut all_imports = vec!["import Ipe.List as List"];
+    all_imports.extend_from_slice(imports);
+    let nested = format!("List.map (\\_ -> {expr}) []");
+    Ok(probe_module(&dotted, &all_imports, &nested))
 }
 
 /// Lower a probe program, returning whether it lowered.
@@ -544,6 +601,113 @@ mod tests {
             code: None,
             message: String::new(),
         }));
+    }
+}
+
+#[cfg(test)]
+mod reference_tests {
+    use super::{
+        APPLIED_PROBES, PROBE_ALIAS, ProbeUnavailable, StageOutcome, lower, nested_program,
+        probe_module, reference_program, typechecks,
+    };
+    use crate::coverage::contract::{StdlibSymbol, Surface, SymbolKind};
+    use crate::coverage::surface::{StdlibSurface, is_module_private};
+    use crate::scratch::ScratchDir;
+
+    fn surface() -> Vec<StdlibSymbol> {
+        StdlibSurface.all().expect("the live surface enumerates")
+    }
+
+    fn point_free(module: &str, name: &str) -> String {
+        probe_module(module, &[], &format!("{PROBE_ALIAS}.{name}"))
+    }
+
+    fn refused_with(outcome: &StageOutcome, want: ipe_diagnostics::Code) -> bool {
+        matches!(outcome, StageOutcome::Failed { code: Some(code), .. } if *code == want)
+    }
+
+    /// Every row classed private is one the compiler really refuses to an
+    /// importer, so the class never hides a reachable symbol.
+    #[test]
+    fn every_private_binding_is_refused_to_an_importer() {
+        let base = ScratchDir::new("ipe-probe-private").expect("scratch base");
+        let private: Vec<StdlibSymbol> = surface().into_iter().filter(is_module_private).collect();
+        assert!(
+            private
+                .iter()
+                .any(|s| s.module == ["Ipe", "Test"] && s.name == "catchTrip"),
+            "control: an internal kernel of `Ipe.Test` is private"
+        );
+        for sym in &private {
+            assert!(
+                matches!(reference_program(sym), Err(ProbeUnavailable::Private)),
+                "{sym:?}"
+            );
+            assert!(
+                matches!(nested_program(sym), Err(ProbeUnavailable::Private)),
+                "{sym:?}"
+            );
+            let source = point_free(&sym.module.join("."), &sym.name);
+            let outcome = typechecks(&source, base.path());
+            assert!(
+                refused_with(&outcome, ipe_diagnostics::IPE_N0005),
+                "{}.{} is classed private but an importer is not refused it: {outcome:?}",
+                sym.module.join("."),
+                sym.name
+            );
+        }
+    }
+
+    /// An exposed member and a member of a kernel-only module are not private.
+    #[test]
+    fn exposed_and_kernel_module_members_are_probed() {
+        let rows = surface();
+        assert!(
+            rows.iter()
+                .any(|s| s.module == ["Ipe", "Test"] && s.name == "pass" && !is_module_private(s))
+        );
+        assert!(
+            rows.iter().any(|s| s.kind == SymbolKind::Value
+                && !s.exported
+                && reference_program(s).is_ok()),
+            "a kernel homed in a kernel-only module carries no `exposing` row and stays probed"
+        );
+    }
+
+    /// Each applied probe names an exported value whose point-free form is
+    /// still refused, and its application type-checks and lowers.
+    #[test]
+    fn every_applied_probe_is_needed_and_lowers() {
+        let base = ScratchDir::new("ipe-probe-applied").expect("scratch base");
+        let rows = surface();
+        for applied in APPLIED_PROBES {
+            let sym = rows
+                .iter()
+                .find(|s| {
+                    s.kind == SymbolKind::Value
+                        && s.exported
+                        && s.module.join(".") == applied.module
+                        && s.name == applied.name
+                })
+                .expect("an applied probe names a live exported value");
+            let bare = typechecks(&point_free(applied.module, applied.name), base.path());
+            assert!(
+                refused_with(&bare, ipe_diagnostics::IPE_T0014),
+                "{}.{} no longer needs an applied probe: {bare:?}",
+                applied.module,
+                applied.name
+            );
+            for program in [reference_program(sym), nested_program(sym)] {
+                let program = program.expect("an exported value has a probe");
+                let outcome = lower(&program, base.path());
+                assert!(
+                    matches!(outcome, StageOutcome::Ok),
+                    "{}.{}: {outcome:?}\n{program}",
+                    applied.module,
+                    applied.name
+                );
+            }
+        }
     }
 }
 
