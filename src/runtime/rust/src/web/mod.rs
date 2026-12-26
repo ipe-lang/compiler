@@ -2806,6 +2806,17 @@ impl RouteLookup {
 #[cfg(feature = "web")]
 type RouteMatched = Arc<dyn Fn(&route::DecodedPath) -> RouteLookup + Send + Sync>;
 
+/// The session-log codec the debugger's export and import routes go through.
+///
+/// The compiler picks it per program from what its `Msg` encodes, so no web
+/// entry point needs a serde bound on `Msg`.
+#[cfg(all(feature = "web", feature = "debugger"))]
+pub(crate) type WebCodec<Msg, Model> = Arc<
+    dyn crate::debugger::session_log::SessionCodec<Msg, Model, crate::debugger::Measured>
+        + Send
+        + Sync,
+>;
+
 /// Shared axum state: the session store + Arc'd TEA callbacks.
 #[cfg(feature = "web")]
 pub(crate) struct WebState<Model, Msg, FInit, FUpdate, FView, FSubs> {
@@ -2853,6 +2864,10 @@ pub(crate) struct WebState<Model, Msg, FInit, FUpdate, FView, FSubs> {
     watch_build_status: Arc<Mutex<Option<WatchBuildStatus>>>,
     /// Where this app is served: every base-scoped URL and cookie derives from it.
     mount: Arc<MountContext>,
+    /// How the debugger's export and import routes read and write this app's
+    /// session log.
+    #[cfg(feature = "debugger")]
+    codec: WebCodec<Msg, Model>,
 }
 
 // Manual Clone — derive would demand Clone on the closures (they're behind Arc).
@@ -2876,6 +2891,8 @@ impl<Model, Msg, FInit, FUpdate, FView, FSubs> Clone
             budget: self.budget.clone(),
             watch_build_status: self.watch_build_status.clone(),
             mount: self.mount.clone(),
+            #[cfg(feature = "debugger")]
+            codec: self.codec.clone(),
         }
     }
 }
@@ -4558,6 +4575,14 @@ pub fn web_app<E, Model, Msg, FInit, FUpdate, FView, FSubs>(
     store_kind: String,
     store_path: String,
     schema_tag: [u8; 32],
+    // The debugger's export/import codec, chosen by the compiler.
+    #[cfg(feature = "debugger")] codec: impl crate::debugger::session_log::SessionCodec<
+        Msg,
+        Model,
+        crate::debugger::Measured,
+    > + Send
+    + Sync
+    + 'static,
 ) -> IpeTask<E, ()>
 where
     E: crate::FromIpeError + Send + 'static,
@@ -4576,14 +4601,13 @@ where
     // ipe_web_msg_seconds{name} label. Generated Msg enums always derive Debug.
     // IpeStringify: forwarded through serve_web → page for debugger overlay
     // labels via `ipe_show`. Generated Msg enums always satisfy this bound.
-    // DeserializeOwned: forwarded to import_handler (dev-only debug route).
+    // No serde bound: a `Msg` may carry a `Secret`, which has no encoding; the
+    // debugger's export/import reads it only through the compiler-chosen codec.
     Msg: RetainedBytes
         + Clone
         + Send
         + Sync
         + std::fmt::Debug
-        + serde::Serialize
-        + serde::de::DeserializeOwned
         + crate::stringify::IpeStringify
         + 'static,
     FInit: Fn(req::WebReq) -> (Model, IpeCmd<Msg>) + Send + Sync + 'static,
@@ -4646,6 +4670,8 @@ where
             budget: budget::shared(),
             watch_build_status: Arc::new(Mutex::new(None)),
             mount: Arc::new(mount),
+            #[cfg(feature = "debugger")]
+            codec: Arc::new(codec),
         };
         serve_web(state).await
     })
@@ -4674,6 +4700,14 @@ pub fn web_embed_router<Model, Msg, FInit, FUpdate, FView, FSubs>(
     store_kind: String,
     store_path: String,
     schema_tag: [u8; 32],
+    // The debugger's export/import codec, chosen by the compiler.
+    #[cfg(feature = "debugger")] codec: impl crate::debugger::session_log::SessionCodec<
+        Msg,
+        Model,
+        crate::debugger::Measured,
+    > + Send
+    + Sync
+    + 'static,
 ) -> crate::tea::MountBuilder
 where
     // IpeStringify: forwarded to serve_web → inspect_handler for the live-
@@ -4692,8 +4726,6 @@ where
         + Send
         + Sync
         + std::fmt::Debug
-        + serde::Serialize
-        + serde::de::DeserializeOwned
         + crate::stringify::IpeStringify
         + 'static,
     FInit: Fn(req::WebReq) -> (Model, IpeCmd<Msg>) + Send + Sync + 'static,
@@ -4741,6 +4773,8 @@ where
                 budget: budget::shared(),
                 watch_build_status: Arc::new(Mutex::new(None)),
                 mount: Arc::new(MountContext::Embedded { base }),
+                #[cfg(feature = "debugger")]
+                codec: Arc::new(codec),
             };
             // The router is E-free (E only surfaces on the standalone
             // `serve_web` task's result), so `build_web_router` carries no `E`.
@@ -4790,6 +4824,14 @@ pub fn web_embed_router_routed<
     store_kind: String,
     store_path: String,
     schema_tag: [u8; 32],
+    // The debugger's export/import codec, chosen by the compiler.
+    #[cfg(feature = "debugger")] codec: impl crate::debugger::session_log::SessionCodec<
+        Msg,
+        Model,
+        crate::debugger::Measured,
+    > + Send
+    + Sync
+    + 'static,
 ) -> crate::tea::MountBuilder
 where
     Model: RetainedBytes
@@ -4806,8 +4848,6 @@ where
         + Send
         + Sync
         + std::fmt::Debug
-        + serde::Serialize
-        + serde::de::DeserializeOwned
         + crate::stringify::IpeStringify
         + 'static,
     Page: Clone + Send + Sync + 'static,
@@ -4865,6 +4905,8 @@ where
                 budget: budget::shared(),
                 watch_build_status: Arc::new(Mutex::new(None)),
                 mount: Arc::new(MountContext::Embedded { base }),
+                #[cfg(feature = "debugger")]
+                codec: Arc::new(codec),
             };
             build_web_router::<Model, Msg, FInit, FUpdate, FView, FSubs>(state, false)
                 .unwrap_or_else(|cause| fail_closed_router(&cause))
@@ -4891,6 +4933,14 @@ pub fn web_embed<Model, Msg, FInit, FUpdate, FView, FSubs>(
     store_kind: String,
     store_path: String,
     schema_tag: [u8; 32],
+    // The debugger's export/import codec, chosen by the compiler.
+    #[cfg(feature = "debugger")] codec: impl crate::debugger::session_log::SessionCodec<
+        Msg,
+        Model,
+        crate::debugger::Measured,
+    > + Send
+    + Sync
+    + 'static,
 ) -> crate::tea::WebApp
 where
     Model: RetainedBytes
@@ -4907,8 +4957,6 @@ where
         + Send
         + Sync
         + std::fmt::Debug
-        + serde::Serialize
-        + serde::de::DeserializeOwned
         + crate::stringify::IpeStringify
         + 'static,
     FInit: Fn(req::WebReq) -> (Model, IpeCmd<Msg>) + Send + Sync + 'static,
@@ -4920,6 +4968,8 @@ where
     let update = Arc::new(update);
     let view = Arc::new(view);
     let subscriptions = Arc::new(subscriptions);
+    #[cfg(feature = "debugger")]
+    let codec = Arc::new(codec);
     let serve = {
         let (init, update, view, subscriptions) = (
             Arc::clone(&init),
@@ -4935,6 +4985,8 @@ where
             store_kind.clone(),
             store_path.clone(),
             schema_tag,
+            #[cfg(feature = "debugger")]
+            Arc::clone(&codec),
         )
     };
     let router = web_embed_router::<Model, Msg, _, _, _, _>(
@@ -4945,6 +4997,8 @@ where
         store_kind,
         store_path,
         schema_tag,
+        #[cfg(feature = "debugger")]
+        codec,
     );
     crate::tea::WebApp(crate::tea::WebAppKind::Mountable { serve, router })
 }
@@ -4981,6 +5035,14 @@ pub fn web_embed_routed<
     store_kind: String,
     store_path: String,
     schema_tag: [u8; 32],
+    // The debugger's export/import codec, chosen by the compiler.
+    #[cfg(feature = "debugger")] codec: impl crate::debugger::session_log::SessionCodec<
+        Msg,
+        Model,
+        crate::debugger::Measured,
+    > + Send
+    + Sync
+    + 'static,
 ) -> crate::tea::WebApp
 where
     Model: RetainedBytes
@@ -4997,8 +5059,6 @@ where
         + Send
         + Sync
         + std::fmt::Debug
-        + serde::Serialize
-        + serde::de::DeserializeOwned
         + crate::stringify::IpeStringify
         + 'static,
     Page: Clone + Send + Sync + 'static,
@@ -5017,6 +5077,8 @@ where
     let set_page = Arc::new(set_page);
     let page_of = Arc::new(page_of);
     let render = Arc::new(render);
+    #[cfg(feature = "debugger")]
+    let codec = Arc::new(codec);
     let serve = {
         let (init, update, view, subscriptions, set_page, page_of, render) = (
             Arc::clone(&init),
@@ -5040,6 +5102,8 @@ where
             store_kind.clone(),
             store_path.clone(),
             schema_tag,
+            #[cfg(feature = "debugger")]
+            Arc::clone(&codec),
         )
     };
     let router = web_embed_router_routed::<Model, Msg, Page, _, _, _, _, _, _, _>(
@@ -5055,6 +5119,8 @@ where
         store_kind,
         store_path,
         schema_tag,
+        #[cfg(feature = "debugger")]
+        codec,
     );
     crate::tea::WebApp(crate::tea::WebAppKind::Mountable { serve, router })
 }
@@ -5226,6 +5292,14 @@ pub fn web_app_routed<
     store_kind: String,
     store_path: String,
     schema_tag: [u8; 32],
+    // The debugger's export/import codec, chosen by the compiler.
+    #[cfg(feature = "debugger")] codec: impl crate::debugger::session_log::SessionCodec<
+        Msg,
+        Model,
+        crate::debugger::Measured,
+    > + Send
+    + Sync
+    + 'static,
 ) -> IpeTask<E, ()>
 where
     E: crate::FromIpeError + Send + 'static,
@@ -5244,14 +5318,13 @@ where
     // ipe_web_msg_seconds{name} label. Generated Msg enums always derive Debug.
     // IpeStringify: forwarded through serve_web → page for debugger overlay
     // labels via `ipe_show`. Generated Msg enums always satisfy this bound.
-    // DeserializeOwned: forwarded to import_handler (dev-only debug route).
+    // No serde bound: a `Msg` may carry a `Secret`, which has no encoding; the
+    // debugger's export/import reads it only through the compiler-chosen codec.
     Msg: RetainedBytes
         + Clone
         + Send
         + Sync
         + std::fmt::Debug
-        + serde::Serialize
-        + serde::de::DeserializeOwned
         + crate::stringify::IpeStringify
         + 'static,
     Page: Clone + Send + Sync + 'static,
@@ -5330,6 +5403,8 @@ where
             budget: budget::shared(),
             watch_build_status: Arc::new(Mutex::new(None)),
             mount: Arc::new(mount),
+            #[cfg(feature = "debugger")]
+            codec: Arc::new(codec),
         };
         serve_web(state).await
     })
@@ -7438,23 +7513,40 @@ mod handlers {
         axum::http::StatusCode::OK.into_response()
     }
 
+    /// The refusal of a debugger log route for a program with no replayable log.
+    ///
+    /// A fixed body naming why; it never echoes the request.
+    #[cfg(feature = "debugger")]
+    fn unreplayable_refusal(
+        reason: crate::debugger::session_log::Unreplayable,
+    ) -> axum::response::Response {
+        use crate::debugger::session_log::Unreplayable;
+        use axum::response::IntoResponse;
+        let body = match reason {
+            Unreplayable::MsgNotEncodable => {
+                "debugger export and import are unavailable: this app's Msg carries a value \
+                 with no encoding, such as a Secret"
+            }
+            Unreplayable::TypeUnknown => {
+                "debugger export and import are unavailable: the compiler could not recover \
+                 this app's Msg or Model type"
+            }
+        };
+        (axum::http::StatusCode::CONFLICT, body).into_response()
+    }
+
     // ── GET /_ipe/debug/export ────────────────────────────────────────────
-    // Export the session's recorded message log as a JSON array. The returned
-    // bytes are the direct output of `debugger::export_msgs` — a serde_json
-    // array of every retained `Msg` value in oldest-first order. An importer
-    // can reconstruct the model at any step by folding `apply_transition`
-    // over the first N entries.
+    // Export the session's recorded message log as a session log (the form
+    // `debugger::session_log` documents), encoded by the program's codec. A
+    // program whose `Msg` has no encoding (it carries a `Secret`) is refused
+    // with 409 and nothing is encoded.
     //
     // Security: GET, read-only, no state mutation — CSRF token not required by
     // method. Session-cookie authentication still guards access so a cross-site
     // GET cannot exfiltrate the log. The log is LOCAL-ONLY and dev-build-only
     // (this route is absent from any artifact built without `--debugger`).
-    // The exported JSON is bounded by the recorder's ring-buffer cap, so the
-    // response body cannot grow past O(cap × max-msg-size).
-    //
-    // Requires `Msg: serde::Serialize` — a Secret-bearing Msg type never
-    // implements Serialize (the seal-legality gate), so the compiler rejects
-    // export for such types at the call site; no runtime filtering needed.
+    // The exported JSON is bounded by the recorder's ring-buffer cap and the
+    // codec's byte cap.
     #[cfg(feature = "debugger")]
     pub(super) async fn export_handler<Model, Msg, FInit, FUpdate, FView, FSubs>(
         State(st): State<WebState<Model, Msg, FInit, FUpdate, FView, FSubs>>,
@@ -7462,12 +7554,13 @@ mod handlers {
     ) -> axum::response::Response
     where
         Model: Clone + PartialEq + Send + 'static,
-        Msg: Clone + Send + std::fmt::Debug + serde::Serialize + 'static,
+        Msg: Clone + Send + std::fmt::Debug + 'static,
         FInit: Send + Sync + 'static,
         FUpdate: Send + Sync + 'static,
         FView: Send + Sync + 'static,
         FSubs: Send + Sync + 'static,
     {
+        use crate::debugger::session_log::ReplayError;
         use axum::response::IntoResponse;
         let sid = match sid_from_cookie(&headers, st.mount.base()) {
             Some(s) => s,
@@ -7479,43 +7572,50 @@ mod handlers {
             Ok(live) => live,
             Err(lost) => return lost.into_response(),
         };
-        let json_bytes = {
+        if let Err(reason) = st.codec.replayable() {
+            return unreplayable_refusal(reason);
+        }
+        let encoded = {
             let e = handle.lock().unwrap_or_else(|e| e.into_inner());
-            crate::debugger::export_msgs(&e.history)
+            st.codec.encode(&e.history)
         };
-        match json_bytes {
+        match encoded {
             Ok(bytes) => session_body_response(
                 axum::http::StatusCode::OK,
                 "application/json",
                 &[],
                 axum::body::Body::from(bytes),
             ),
-            Err(err) => (
+            Err(ReplayError::Unreplayable(reason)) => unreplayable_refusal(reason),
+            Err(ReplayError::Oversized { .. }) => (
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                err.to_string(),
+                "export failed: the log is larger than the session-log cap",
+            )
+                .into_response(),
+            Err(_) => (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "export failed: the log could not be encoded",
             )
                 .into_response(),
         }
     }
 
     // ── POST /_ipe/debug/import ───────────────────────────────────────────
-    // Load an exported message log into the current session and replay it,
+    // Load an exported session log into the current session and replay it,
     // replacing the session history with the imported one. The request body
-    // must be a JSON array produced by `GET /_ipe/debug/export`.
+    // must be a log produced by `GET /_ipe/debug/export` from the same program:
+    // the codec checks its schema tags before decoding any message.
     //
     // On success the session model is advanced to the final reconstructed
     // step, the history is replaced, and the debug cursor is cleared (live
     // mode). On failure (malformed bytes, type mismatch, oversized blob) the
-    // session is left unchanged and 422 Unprocessable Entity is returned.
+    // session is left unchanged and 422 Unprocessable Entity is returned; a
+    // program with no replayable log is refused with 409 before the body is
+    // read. No refusal echoes the body.
     //
-    // Security: POST, CSRF-guarded, session-cookie authenticated. The import
-    // path is bounded — `import_msgs` rejects blobs exceeding the seal codec
-    // byte budget before any allocation. Dev-only (`debugger` feature absent
-    // from release artifacts).
-    //
-    // Requires `Msg: serde::de::DeserializeOwned` — a Secret-bearing Msg type
-    // never implements Deserialize (seal-legality gate), so the compiler rejects
-    // import for such types at the call site.
+    // Security: POST, CSRF-guarded, session-cookie authenticated. The codec
+    // rejects a blob exceeding the seal codec byte budget before any
+    // allocation. Dev-only (`debugger` feature absent from release artifacts).
     #[cfg(feature = "debugger")]
     pub(super) async fn import_handler<Model, Msg, FInit, FUpdate, FView, FSubs>(
         State(st): State<WebState<Model, Msg, FInit, FUpdate, FView, FSubs>>,
@@ -7531,7 +7631,6 @@ mod handlers {
             + Clone
             + Send
             + std::fmt::Debug
-            + serde::de::DeserializeOwned
             + crate::stringify::IpeStringify
             + 'static,
         FInit: Fn(req::WebReq) -> (Model, crate::tea::IpeCmd<Msg>) + Send + Sync + 'static,
@@ -7550,6 +7649,9 @@ mod handlers {
             Ok(live) => live,
             Err(lost) => return lost.into_response(),
         };
+        if let Err(reason) = st.codec.replayable() {
+            return unreplayable_refusal(reason);
+        }
         // Derive the init model the same way reset_handler does: build a
         // WebReq from the current request context so route-aware apps get the
         // correct initial state.
@@ -7561,20 +7663,11 @@ mod handlers {
         let req = req::web_req(&method, &uri, &headers, strict.headers(), params);
         let (init_model, _cmd) = pubsub::with_session(&scope, || (st.init)(req));
 
-        // Replay the imported log from the init model. Fail-closed: any
-        // malformed, oversized, or type-mismatched blob yields None.
-        let update = st.update.clone();
-        let replay_scope = scope.clone();
-        let imported = crate::debugger::import_msgs::<Msg, Model, _, crate::debugger::Measured>(
-            &body,
-            init_model,
-            move |msg, model| pubsub::with_session(&replay_scope, || (*update)(msg, model)),
-            crate::debugger::DEFAULT_HISTORY_CAP,
-        );
-
-        let imported_buf = match imported {
-            Some(buf) => buf,
-            None => {
+        // Decode whole, then replay. Fail-closed: any malformed, oversized, or
+        // type-mismatched log applies nothing.
+        let plan = match st.codec.decode(&body) {
+            Ok(plan) => plan,
+            Err(_) => {
                 return (
                     axum::http::StatusCode::UNPROCESSABLE_ENTITY,
                     "import failed: malformed, oversized, or type-mismatched log",
@@ -7582,6 +7675,13 @@ mod handlers {
                     .into_response();
             }
         };
+        let update = st.update.clone();
+        let replay_scope = scope.clone();
+        let imported_buf = plan.into_buffer::<crate::debugger::Measured, _>(
+            init_model,
+            crate::debugger::DEFAULT_HISTORY_CAP,
+            &move |msg, model| pubsub::with_session(&replay_scope, || (*update)(msg, model)),
+        );
 
         // Advance session model to the final reconstructed step.
         let final_model = if imported_buf.is_empty() {
@@ -7965,16 +8065,9 @@ where
     Model: RetainedBytes + Clone + PartialEq + Send + crate::stringify::IpeStringify + 'static,
     // Debug: forwarded to drive_session for the ipe_web_msg_seconds{name} label.
     // IpeStringify: forwarded to the page handler for debugger overlay labels.
-    // DeserializeOwned: required by import_handler (dev-only debug import route).
-    // Generated Msg types always satisfy all bounds.
-    Msg: RetainedBytes
-        + Clone
-        + Send
-        + std::fmt::Debug
-        + serde::Serialize
-        + serde::de::DeserializeOwned
-        + crate::stringify::IpeStringify
-        + 'static,
+    // Generated Msg types always satisfy all bounds. No serde bound: a `Msg`
+    // may carry a `Secret`; export/import go through `state.codec`.
+    Msg: RetainedBytes + Clone + Send + std::fmt::Debug + crate::stringify::IpeStringify + 'static,
     FInit: Fn(req::WebReq) -> (Model, IpeCmd<Msg>) + Send + Sync + 'static,
     FUpdate: Fn(Msg, Model) -> (Model, IpeCmd<Msg>) + Send + Sync + 'static,
     FView: Fn(Model) -> Html<Msg> + Send + Sync + 'static,
@@ -8142,19 +8235,9 @@ where
     // IpeStringify: required by inspect_handler for the live-datum GET.
     // Generated Model types always satisfy this bound.
     Model: RetainedBytes + Clone + PartialEq + Send + crate::stringify::IpeStringify + 'static,
-    // `serde::Serialize` is required by `export_handler` and
-    // `serde::de::DeserializeOwned` by `import_handler` (both dev-only routes
-    // under the `debugger` feature). Generated Msg enums always derive both,
-    // so these bounds tighten nothing for real programs; they are unconditional
-    // to avoid `#[cfg(…)]` on where predicates (which is an unstable feature).
-    Msg: RetainedBytes
-        + Clone
-        + Send
-        + std::fmt::Debug
-        + crate::stringify::IpeStringify
-        + serde::Serialize
-        + serde::de::DeserializeOwned
-        + 'static,
+    // No serde bound: the compiler admits a `Msg` carrying a `Secret`, which has
+    // no encoding. The dev-only export/import routes go through `state.codec`.
+    Msg: RetainedBytes + Clone + Send + std::fmt::Debug + crate::stringify::IpeStringify + 'static,
     FInit: Fn(req::WebReq) -> (Model, IpeCmd<Msg>) + Send + Sync + 'static,
     FUpdate: Fn(Msg, Model) -> (Model, IpeCmd<Msg>) + Send + Sync + 'static,
     FView: Fn(Model) -> Html<Msg> + Send + Sync + 'static,
@@ -9261,6 +9344,10 @@ mod canonical_redirect_handler_tests {
             budget: crate::web::budget::SessionBudget::process(crate::web::budget::SESSION_BUDGET),
             watch_build_status: Arc::new(Mutex::new(None)),
             mount: Arc::new(mount),
+            #[cfg(feature = "debugger")]
+            codec: Arc::new(crate::debugger::session_log::TraceOnly(
+                crate::debugger::session_log::Unreplayable::MsgNotEncodable,
+            )),
         };
         crate::server::behind_listener(
             Router::new()
@@ -11950,6 +12037,10 @@ mod watch_status_handler_tests {
             budget: crate::web::budget::SessionBudget::process(crate::web::budget::SESSION_BUDGET),
             watch_build_status: Arc::new(Mutex::new(None)),
             mount: Arc::new(crate::web::MountContext::Root),
+            #[cfg(feature = "debugger")]
+            codec: Arc::new(crate::debugger::session_log::TraceOnly(
+                crate::debugger::session_log::Unreplayable::MsgNotEncodable,
+            )),
         }
     }
 
@@ -12533,6 +12624,10 @@ mod watch_status_handler_tests {
                 ),
                 watch_build_status: wbs,
                 mount: Arc::new(crate::web::MountContext::Root),
+                #[cfg(feature = "debugger")]
+                codec: Arc::new(crate::debugger::session_log::TraceOnly(
+                    crate::debugger::session_log::Unreplayable::MsgNotEncodable,
+                )),
             }
         }
 
@@ -12643,6 +12738,10 @@ mod hot_transition_handler_tests {
             budget: crate::web::budget::SessionBudget::process(crate::web::budget::SESSION_BUDGET),
             watch_build_status: Arc::new(Mutex::new(None)),
             mount: Arc::new(crate::web::MountContext::Root),
+            #[cfg(feature = "debugger")]
+            codec: Arc::new(crate::debugger::session_log::TraceOnly(
+                crate::debugger::session_log::Unreplayable::MsgNotEncodable,
+            )),
         };
         Router::new()
             .route(
@@ -12907,6 +13006,10 @@ mod hot_init_session_scoping_tests {
             budget: crate::web::budget::SessionBudget::process(crate::web::budget::SESSION_BUDGET),
             watch_build_status: Arc::new(Mutex::new(None)),
             mount: Arc::new(crate::web::MountContext::Root),
+            #[cfg(feature = "debugger")]
+            codec: Arc::new(crate::debugger::session_log::TraceOnly(
+                crate::debugger::session_log::Unreplayable::MsgNotEncodable,
+            )),
         };
         crate::server::behind_listener(
             Router::new()
@@ -13166,6 +13269,10 @@ mod hot_msg_handler_tests {
             budget: crate::web::budget::SessionBudget::process(crate::web::budget::SESSION_BUDGET),
             watch_build_status: Arc::new(Mutex::new(None)),
             mount: Arc::new(crate::web::MountContext::Root),
+            #[cfg(feature = "debugger")]
+            codec: Arc::new(crate::debugger::session_log::TraceOnly(
+                crate::debugger::session_log::Unreplayable::MsgNotEncodable,
+            )),
         };
         Router::new()
             .route(
@@ -13383,6 +13490,10 @@ mod hot_init_handler_tests {
             budget: crate::web::budget::SessionBudget::process(crate::web::budget::SESSION_BUDGET),
             watch_build_status: Arc::new(Mutex::new(None)),
             mount: Arc::new(crate::web::MountContext::Root),
+            #[cfg(feature = "debugger")]
+            codec: Arc::new(crate::debugger::session_log::TraceOnly(
+                crate::debugger::session_log::Unreplayable::MsgNotEncodable,
+            )),
         };
         Router::new()
             .route(
@@ -13604,6 +13715,10 @@ mod hot_wiring_handler_tests {
             budget: crate::web::budget::SessionBudget::process(crate::web::budget::SESSION_BUDGET),
             watch_build_status: Arc::new(Mutex::new(None)),
             mount: Arc::new(crate::web::MountContext::Root),
+            #[cfg(feature = "debugger")]
+            codec: Arc::new(crate::debugger::session_log::TraceOnly(
+                crate::debugger::session_log::Unreplayable::MsgNotEncodable,
+            )),
         };
         Router::new()
             .route(
@@ -14151,6 +14266,10 @@ mod emitted_router_behavior_tests {
             budget: crate::web::budget::SessionBudget::process(crate::web::budget::SESSION_BUDGET),
             watch_build_status: Arc::new(Mutex::new(None)),
             mount: Arc::new(crate::web::MountContext::Root),
+            #[cfg(feature = "debugger")]
+            codec: Arc::new(crate::debugger::session_log::TraceOnly(
+                crate::debugger::session_log::Unreplayable::MsgNotEncodable,
+            )),
         }
     }
 
@@ -16616,6 +16735,10 @@ mod emitted_router_behavior_tests {
                 "memory".to_string(),
                 String::new(),
                 [0u8; 32],
+                #[cfg(feature = "debugger")]
+                crate::debugger::session_log::TraceOnly(
+                    crate::debugger::session_log::Unreplayable::MsgNotEncodable,
+                ),
             ),
         );
         assert!(
@@ -16641,6 +16764,10 @@ mod emitted_router_behavior_tests {
             "postgres".to_string(),
             "mysql://db.example/app".to_string(),
             [0u8; 32],
+            #[cfg(feature = "debugger")]
+            crate::debugger::session_log::TraceOnly(
+                crate::debugger::session_log::Unreplayable::MsgNotEncodable,
+            ),
         ));
         let routed = block_on(web_app_routed::<
             crate::error::IpeError,
@@ -16667,6 +16794,10 @@ mod emitted_router_behavior_tests {
             "postgres".to_string(),
             "mysql://db.example/app".to_string(),
             [0u8; 32],
+            #[cfg(feature = "debugger")]
+            crate::debugger::session_log::TraceOnly(
+                crate::debugger::session_log::Unreplayable::MsgNotEncodable,
+            ),
         ));
         for (what, result) in [("web_app", plain), ("web_app_routed", routed)] {
             let IpeResult::Err(error) = result else {
@@ -16860,6 +16991,10 @@ mod emitted_router_behavior_tests {
             "memory".to_string(),
             String::new(),
             [0u8; 32],
+            #[cfg(feature = "debugger")]
+            crate::debugger::session_log::TraceOnly(
+                crate::debugger::session_log::Unreplayable::MsgNotEncodable,
+            ),
         );
         let (status, body) = block_on(async move {
             mounted_get(builder(crate::encoding::MountBase::root()).await).await
@@ -16882,6 +17017,10 @@ mod emitted_router_behavior_tests {
             "memory".to_string(),
             String::new(),
             [0u8; 32],
+            #[cfg(feature = "debugger")]
+            crate::debugger::session_log::TraceOnly(
+                crate::debugger::session_log::Unreplayable::MsgNotEncodable,
+            ),
         );
         block_on(async move {
             let base = crate::encoding::MountBase::parse("/billing").expect("the prefix parses");
@@ -16927,6 +17066,10 @@ mod emitted_router_behavior_tests {
                 "memory".to_string(),
                 String::new(),
                 [0u8; 32],
+                #[cfg(feature = "debugger")]
+                crate::debugger::session_log::TraceOnly(
+                    crate::debugger::session_log::Unreplayable::MsgNotEncodable,
+                ),
             )
         };
         let (first, second) = (build(), build());
@@ -16984,6 +17127,10 @@ mod emitted_router_behavior_tests {
                 "memory".to_string(),
                 String::new(),
                 [0u8; 32],
+                #[cfg(feature = "debugger")]
+                crate::debugger::session_log::TraceOnly(
+                    crate::debugger::session_log::Unreplayable::MsgNotEncodable,
+                ),
             ),
         });
         let routes = vec![
@@ -17049,6 +17196,10 @@ mod emitted_router_behavior_tests {
                 "memory".to_string(),
                 String::new(),
                 [0u8; 32],
+                #[cfg(feature = "debugger")]
+                crate::debugger::session_log::TraceOnly(
+                    crate::debugger::session_log::Unreplayable::MsgNotEncodable,
+                ),
             ),
         });
         let routes = vec![
@@ -17123,6 +17274,10 @@ mod emitted_router_behavior_tests {
                 "redis".to_string(),
                 String::new(),
                 [0u8; 32],
+                #[cfg(feature = "debugger")]
+                crate::debugger::session_log::TraceOnly(
+                    crate::debugger::session_log::Unreplayable::MsgNotEncodable,
+                ),
             ),
         });
         let routes = vec![crate::server::server_mount_app("/down".to_owned(), app)];
@@ -17162,6 +17317,10 @@ mod emitted_router_behavior_tests {
             "redis".to_string(),
             String::new(),
             [0u8; 32],
+            #[cfg(feature = "debugger")]
+            crate::debugger::session_log::TraceOnly(
+                crate::debugger::session_log::Unreplayable::MsgNotEncodable,
+            ),
         );
         let (status, body) = block_on(async move {
             mounted_get(builder(crate::encoding::MountBase::root()).await).await
@@ -17734,6 +17893,10 @@ mod route_entry_cmd_tests {
             budget: crate::web::budget::SessionBudget::process(crate::web::budget::SESSION_BUDGET),
             watch_build_status: Arc::new(Mutex::new(None)),
             mount: Arc::new(crate::web::MountContext::Root),
+            #[cfg(feature = "debugger")]
+            codec: Arc::new(crate::debugger::session_log::TraceOnly(
+                crate::debugger::session_log::Unreplayable::MsgNotEncodable,
+            )),
         }
     }
 
@@ -21025,6 +21188,8 @@ mod web_revocation_tests {
             budget: crate::web::budget::SessionBudget::process(crate::web::budget::SESSION_BUDGET),
             watch_build_status: Arc::new(Mutex::new(None)),
             mount: Arc::new(crate::web::MountContext::Root),
+            #[cfg(feature = "debugger")]
+            codec: Arc::new(crate::debugger::session_log::Full::new([1; 32], [2; 32])),
         };
         build_web_router(state, false)
             .map(crate::server::behind_listener)
@@ -23644,5 +23809,223 @@ mod base_sink_escape_tests {
         assert!(plain.starts_with("<script src=\"/app/"), "{plain}");
         let tag = super::port_glue_script(HOSTILE);
         assert!(inert(&tag, "<script"), "{tag}");
+    }
+}
+
+#[cfg(all(test, feature = "web", feature = "secret"))]
+mod secret_msg_tests {
+    //! A `Msg` carrying a `Secret` has no serde encoding: every web entry point
+    //! accepts it, and the debugger's log routes refuse it.
+
+    use super::*;
+    use crate::web::req::WebReq;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
+    struct Model {
+        logins: i64,
+    }
+
+    impl crate::retained::RetainedBytes for Model {
+        fn retained_bytes(&self) -> Option<crate::retained::Bytes> {
+            crate::retained::Bytes::inline::<Self>()
+        }
+    }
+
+    impl crate::stringify::IpeStringify for Model {
+        fn ipe_show(&self) -> String {
+            format!("{self:?}")
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    enum Msg {
+        Login(crate::secret::Secret),
+    }
+
+    impl crate::retained::RetainedBytes for Msg {
+        fn retained_bytes(&self) -> Option<crate::retained::Bytes> {
+            match self {
+                Self::Login(secret) => crate::retained::Bytes::inline::<Self>()?.plus(secret),
+            }
+        }
+    }
+
+    impl crate::stringify::IpeStringify for Msg {
+        fn ipe_show(&self) -> String {
+            format!("{self:?}")
+        }
+    }
+
+    fn init(_req: WebReq) -> (Model, IpeCmd<Msg>) {
+        (Model { logins: 0 }, IpeCmd::None)
+    }
+
+    fn update(msg: Msg, model: Model) -> (Model, IpeCmd<Msg>) {
+        match msg {
+            Msg::Login(_) => (
+                Model {
+                    logins: model.logins + 1,
+                },
+                IpeCmd::None,
+            ),
+        }
+    }
+
+    fn view(_model: Model) -> Html<Msg> {
+        use crate::html::{Attribute, Event};
+        Html::HElement(
+            "div".to_owned(),
+            vec![Attribute::EventAttr(Event::OnMsg(
+                "click".to_owned(),
+                Box::new(Msg::Login(crate::secret::secret_from_string(String::new()))),
+            ))],
+            vec![Html::HText("login".to_owned())],
+        )
+    }
+
+    fn subs(_model: Model) -> IpeSub<Msg> {
+        IpeSub::None
+    }
+
+    /// Compile-time pin: no web entry point bounds `Msg` by serde. The closures
+    /// are type-checked and never called.
+    #[test]
+    fn web_entries_take_a_secret_bearing_msg() {
+        let _plain = || {
+            web_embed(
+                init,
+                update,
+                view,
+                subs,
+                "memory".to_owned(),
+                String::new(),
+                [0u8; 32],
+                #[cfg(feature = "debugger")]
+                crate::debugger::session_log::TraceOnly(
+                    crate::debugger::session_log::Unreplayable::MsgNotEncodable,
+                ),
+            )
+        };
+        let _routed = || {
+            web_embed_routed(
+                init,
+                update,
+                view,
+                subs,
+                vec![crate::web::route::Route::new("/", |_| Some(()))],
+                (),
+                |_page: (), model: Model| (model, IpeCmd::None),
+                crate::web::route::page_of(|_model: &Model| &()),
+                |_page: &()| Err(crate::web::route::RenderRefusal::NoRoute),
+                "memory".to_owned(),
+                String::new(),
+                [0u8; 32],
+                #[cfg(feature = "debugger")]
+                crate::debugger::session_log::TraceOnly(
+                    crate::debugger::session_log::Unreplayable::MsgNotEncodable,
+                ),
+            )
+        };
+    }
+
+    /// The export and import routes of a program whose `Msg` carries a
+    /// `Secret` refuse with a typed 409 and never echo the request body.
+    #[cfg(feature = "debugger")]
+    #[test]
+    #[allow(clippy::expect_used)] // test: request build or router failure is a test environment issue
+    fn secret_bearing_msg_log_routes_refuse() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode, header};
+        use tower::ServiceExt; // oneshot
+
+        type Store = crate::web::store::MemoryStore<Model, Msg>;
+        const MARKER: &str = "body-marker-never-echoed";
+
+        let _g = crate::web::literal_table::overlay_test_lock();
+        crate::system::locked_set_var("IPE_CSRF", "off");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("multi-thread runtime");
+        rt.block_on(async {
+            let state = WebState {
+                store: Arc::new(Store::new(std::time::Duration::from_secs(60)))
+                    as Arc<dyn store::SessionStore<Model, Msg>>,
+                init: Arc::new(init as fn(WebReq) -> (Model, IpeCmd<Msg>)),
+                update: Arc::new(update as fn(Msg, Model) -> (Model, IpeCmd<Msg>)),
+                view: Arc::new(view as fn(Model) -> Html<Msg>),
+                subs: Arc::new(subs as fn(Model) -> IpeSub<Msg>),
+                route_entry: Arc::new(|model, _path| route::Entered {
+                    model,
+                    cmd: IpeCmd::None,
+                }),
+                param_resolver: Arc::new(|_path| crate::dict::dict_empty()),
+                route_matched: Arc::new(crate::web::RouteLookup::single_page),
+                page_url: crate::web::unrouted_page_url(),
+                session_count: Arc::new(AtomicUsize::new(0)),
+                max_sessions: std::num::NonZeroUsize::MAX,
+                budget: crate::web::budget::SessionBudget::process(
+                    crate::web::budget::SESSION_BUDGET,
+                ),
+                watch_build_status: Arc::new(Mutex::new(None)),
+                mount: Arc::new(crate::web::MountContext::Root),
+                codec: Arc::new(crate::debugger::session_log::TraceOnly(
+                    crate::debugger::session_log::Unreplayable::MsgNotEncodable,
+                )),
+            };
+            let router = build_web_router(state, false)
+                .map(crate::server::behind_listener)
+                .expect("the unset test base parses");
+            let cookie_name = cookie_name_for(&crate::encoding::MountBase::root());
+
+            let page = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri("/")
+                        .body(Body::empty())
+                        .expect("build GET"),
+                )
+                .await
+                .expect("router responds");
+            let sid = page
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .find_map(|c| c.strip_prefix(&format!("{cookie_name}=")))
+                .and_then(|rest| rest.split(';').next())
+                .expect("the page load mints a session")
+                .to_owned();
+
+            for (method, uri, body) in [
+                ("GET", "/_ipe/debug/export", ""),
+                ("POST", "/_ipe/debug/import", MARKER),
+            ] {
+                let resp = router
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(uri)
+                            .header(header::COOKIE, format!("{cookie_name}={sid}"))
+                            .body(Body::from(body))
+                            .expect("build request"),
+                    )
+                    .await
+                    .expect("router responds");
+                assert_eq!(resp.status(), StatusCode::CONFLICT, "{uri} refuses");
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .expect("read body");
+                let text = String::from_utf8(bytes.to_vec()).expect("a UTF-8 body");
+                assert!(text.contains("Secret"), "{uri} names the reason: {text}");
+                assert!(!text.contains(MARKER), "{uri} never echoes the body");
+            }
+        });
+        crate::system::locked_remove_var("IPE_CSRF");
     }
 }
