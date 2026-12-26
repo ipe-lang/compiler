@@ -610,11 +610,8 @@ pub fn run_watch(rest: &[String]) -> Result<(), CliError> {
     opts.reset_state = args.reset_state;
     opts.debugger = args.debugger;
     // Version header: human mode only (not quiet, not piped).
-    if !args.quiet {
-        use std::io::IsTerminal as _;
-        if std::io::stderr().is_terminal() {
-            style::print_command_header();
-        }
+    if !args.quiet && crate::progress::Door::Stderr.is_terminal() {
+        style::print_command_header();
     }
     watch::run(&opts)
 }
@@ -1311,10 +1308,9 @@ pub fn run_build_body(rest: &[String]) -> Result<BuildSuccess, CliError> {
     // stays clean; status goes to stderr (stdout carries data). Suppressed in
     // quiet mode (only warnings/errors) and in JSON mode (machine output only —
     // one JSON object to stdout at the end).
-    let show_progress = !args.quiet && args.format != cli_args::OutputFormat::Json && {
-        use std::io::IsTerminal as _;
-        std::io::stderr().is_terminal()
-    };
+    let show_progress = !args.quiet
+        && args.format != cli_args::OutputFormat::Json
+        && crate::progress::Door::Stderr.is_terminal();
     if show_progress {
         style::print_command_header();
         crate::screen::chatter(
@@ -1833,10 +1829,7 @@ pub fn run_eject(rest: &[String]) -> Result<(), CliError> {
     // adopts it and no ancestor is ever marked ipe-owned.
     let target = OutputRoot::fresh(&args.out, &ProjectPaths::from_manifest(manifest))?.claim()?;
 
-    let show_progress = {
-        use std::io::IsTerminal as _;
-        std::io::stderr().is_terminal()
-    };
+    let show_progress = crate::progress::Door::Stderr.is_terminal();
     if show_progress {
         crate::screen::chatter(
             crate::screen::Stream::Stderr,
@@ -2183,10 +2176,7 @@ pub fn release_pipeline(
                     RuntimeRemedy::WithRuntimeFlag,
                 )?;
 
-                let show_progress = {
-                    use std::io::IsTerminal as _;
-                    std::io::stderr().is_terminal()
-                };
+                let show_progress = crate::progress::Door::Stderr.is_terminal();
                 if show_progress {
                     crate::screen::chatter(
                         crate::screen::Stream::Stderr,
@@ -2261,10 +2251,7 @@ pub fn release_pipeline(
                 RuntimeRemedy::WithRuntimeFlag,
             )?;
 
-            let show_progress = {
-                use std::io::IsTerminal as _;
-                std::io::stderr().is_terminal()
-            };
+            let show_progress = crate::progress::Door::Stderr.is_terminal();
 
             if !run_sandbox::is_native_bearing(&resolved.union()) {
                 // Pure-native path: emit and build a plain release binary.
@@ -2603,8 +2590,7 @@ fn report_released(
     let glyph = style::outcome_glyph(style::Outcome::Success);
     match purpose {
         ReleasePurpose::Run => {
-            use std::io::IsTerminal as _;
-            if std::io::stderr().is_terminal() {
+            if crate::progress::Door::Stderr.is_terminal() {
                 screen::chatter(
                     screen::Stream::Stderr,
                     screen::Tone::Success,
@@ -3751,10 +3737,7 @@ pub fn run_run_with_args(args: cli_args::RunArgs) -> Result<(), CliError> {
     // progress; the exec that ends `ipe dev run` leaves no room for a settled "done"
     // line, so the run just starts producing the program's output. Suppressed
     // when `--quiet` is set.
-    let show_progress = !args.quiet && {
-        use std::io::IsTerminal as _;
-        std::io::stderr().is_terminal()
-    };
+    let show_progress = !args.quiet && crate::progress::Door::Stderr.is_terminal();
     if show_progress {
         style::print_command_header();
         crate::screen::chatter(

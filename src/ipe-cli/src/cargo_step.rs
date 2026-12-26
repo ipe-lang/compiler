@@ -592,8 +592,7 @@ impl CargoBuild<'_> {
         };
         let program = PathBuf::from(cmd.get_program());
         let cmd = locked.replay(cmd);
-        let stderr = std::io::stderr();
-        let mode = Mode::for_stream(&stderr);
+        let (stderr, mode) = stage_stream();
         let live = Mutex::new(Live::new(stderr, mode, self.output.verbosity(), self.what));
         let drained = run_to_exit(cmd, ARTIFACT_STREAM_CAP, wall, &live)
             .map_err(|source| CliError::io(crate::PathRole::Tool, &program, source))?;
@@ -1517,8 +1516,7 @@ impl CargoPipes {
         wait: impl FnOnce() -> T,
         verdict: impl FnOnce(&T) -> Option<Result<(), crate::screen::Fault>>,
     ) -> Drained<T> {
-        let stderr = std::io::stderr();
-        let mode = Mode::for_stream(&stderr);
+        let (stderr, mode) = stage_stream();
         let live = Mutex::new(Live::watch(stderr, mode, show, EMITTED_PROGRAM));
         let drained = self.drain_into(&live, wait);
         if let Some(outcome) = verdict(&drained.waited) {
@@ -1571,6 +1569,14 @@ impl CargoPipes {
             }
         })
     }
+}
+
+/// Stderr as the writer of a progress stage, which registers it on the
+/// terminal row, with the mode that stream admits.
+fn stage_stream() -> (std::io::Stderr, Mode) {
+    let stderr = std::io::stderr();
+    let mode = Mode::for_stream(&stderr);
+    (stderr, mode)
 }
 
 /// A drain thread's result: a thread that could not start, or that panicked,

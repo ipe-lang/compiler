@@ -380,7 +380,7 @@ pub(crate) enum Door {
 
 impl Door {
     /// Whether this door's own stream is a terminal.
-    fn is_terminal(&self) -> bool {
+    pub(crate) fn is_terminal(&self) -> bool {
         static STDOUT: OnceLock<bool> = OnceLock::new();
         static STDERR: OnceLock<bool> = OnceLock::new();
         match self {
