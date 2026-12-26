@@ -133,6 +133,84 @@ pub(super) fn generic_binding_breaks_clone(interner: &Interner, ty: &Ty) -> bool
     }
 }
 
+/// Per union `(home, name)`, the type-parameter positions no function type may fill.
+pub(super) type FnRefusingParams = BTreeMap<(Vec<Symbol>, Symbol), Vec<usize>>;
+
+/// The parameter positions of each union in `unions` that a constructor field
+/// holds where the generic field and a function value cannot agree
+/// ([`field_refuses_function`]). A union with none has no entry.
+pub(super) fn fn_refusing_params(interner: &Interner, unions: &[canon::Union]) -> FnRefusingParams {
+    unions
+        .iter()
+        .filter_map(|u| {
+            let positions: Vec<usize> = u
+                .vars
+                .iter()
+                .enumerate()
+                .filter(|(_, var)| {
+                    u.ctors.iter().any(|ctor| {
+                        ctor.args
+                            .iter()
+                            .any(|field| field_refuses_function(interner, field, **var))
+                    })
+                })
+                .map(|(i, _)| i)
+                .collect();
+            (!positions.is_empty()).then(|| ((u.home.clone(), u.name), positions))
+        })
+        .collect()
+}
+
+/// Whether the constructor field type `field` holds `var` as an arrow's
+/// immediate parameter or result, or as a `Maybe`/`Result` payload.
+///
+/// The emitted union is generic over `var`, and a function bound to it takes
+/// the one shared carrier with its own parameter list. A function value at any
+/// of these positions is built differently: an arrow over `var` flattens into
+/// the outer arrow (another arity) or takes the direct parameter carrier, and a
+/// `Maybe`/`Result` payload keeps the direct carrier. The two disagree, so
+/// `cargo` rejects the emitted program.
+fn field_refuses_function(interner: &Interner, field: &canon::Type, var: Symbol) -> bool {
+    let is_var = |t: &canon::Type| matches!(t, canon::Type::Var(v) if *v == var);
+    let within = |t: &canon::Type| field_refuses_function(interner, t, var);
+    match field {
+        canon::Type::Lambda(param, ret) => {
+            is_var(param) || is_var(ret) || within(param) || within(ret)
+        }
+        canon::Type::Con { name, args, .. } => {
+            (matches!(interner.resolve(*name), Some("Maybe" | "Result")) && args.iter().any(is_var))
+                || args.iter().any(within)
+        }
+        canon::Type::Tuple(elems) => elems.iter().any(within),
+        canon::Type::Record(fields) | canon::Type::RecordOpen(_, fields) => {
+            fields.iter().any(|(_, t)| within(t))
+        }
+        canon::Type::Var(_) | canon::Type::Wildcard | canon::Type::Unit => false,
+    }
+}
+
+/// Whether `ty`, at any depth, fills a parameter in `refusing` with a function.
+pub(super) fn ty_fills_fn_refusing_param(ty: &Ty, refusing: &FnRefusingParams) -> bool {
+    let within = |t: &Ty| ty_fills_fn_refusing_param(t, refusing);
+    match ty {
+        Ty::Con { module, name, args } => {
+            let filled_here = args.iter().any(|a| matches!(a, Ty::Fun(_, _)))
+                && refusing
+                    .get(&(module.clone(), *name))
+                    .is_some_and(|positions| {
+                        positions
+                            .iter()
+                            .any(|i| matches!(args.get(*i), Some(Ty::Fun(_, _))))
+                    });
+            filled_here || args.iter().any(within)
+        }
+        Ty::Fun(param, ret) => within(param) || within(ret),
+        Ty::Tuple(elems) => elems.iter().any(within),
+        Ty::Record(fields, _) => fields.values().any(within),
+        Ty::Var(_) | Ty::Wildcard | Ty::Unit => false,
+    }
+}
+
 /// Does the covering `template` type match the literal's `concrete` field type,
 /// treating a template-side type VARIABLE as a wildcard that matches anything?
 ///

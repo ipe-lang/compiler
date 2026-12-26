@@ -86,8 +86,9 @@ use record_shapes::{
 };
 use signature_bounds::apply_signature_shape_bounds;
 use ty_templates::{
-    GroundTy, argument_vars, canon_type_contains_record_key_set, generic_binding_breaks_clone,
-    match_signature_template, ty_contains_fun, ty_contains_record_key_set, ty_fields_mention_var,
+    GroundTy, argument_vars, canon_type_contains_record_key_set, fn_refusing_params,
+    generic_binding_breaks_clone, match_signature_template, ty_contains_fun,
+    ty_contains_record_key_set, ty_fields_mention_var, ty_fills_fn_refusing_param,
     ty_has_fun_in_derive_carrier,
 };
 use ui_msg_slots::OpenVarUse;
@@ -18176,6 +18177,7 @@ impl<'a> Lowerer<'a> {
             }
             funcs.push(func);
         }
+        self.reject_fn_in_generic_ctor_field()?;
         // Externally-invoked roots besides `main` that dead-function elimination
         // must keep (see [`backend_invoked_roots`]).
         let export_roots = backend_invoked_roots(&funcs.iter(), self.interner);
@@ -24485,6 +24487,27 @@ impl<'a> Lowerer<'a> {
                     .any(|arg| canon_type_contains_record_key_set(arg, lit_fields, self))
             })
         })
+    }
+
+    /// Refuse any solved type that fills, with a function, a union parameter
+    /// whose constructor field cannot hold one ([`fn_refusing_params`]).
+    ///
+    /// Every construction and destructuring of such a value has a solved region
+    /// naming the instantiated union, so this one read covers every spelling
+    /// and every wrapper. It runs after the per-definition gates, which keep
+    /// their own diagnostics.
+    fn reject_fn_in_generic_ctor_field(&self) -> Result<(), (Diagnostic, Vec<Symbol>)> {
+        let refusing = fn_refusing_params(self.interner, &self.m.unions);
+        if refusing.is_empty() {
+            return Ok(());
+        }
+        self.types
+            .regions
+            .iter()
+            .find(|(_, ty)| ty_fills_fn_refusing_param(ty, &refusing))
+            .map_or(Ok(()), |((home, span), _)| {
+                Err((unsupported(*span, Feature::FnCarrierConflict), home.clone()))
+            })
     }
 
     /// The top-level `module.name`'s declared type as a generic-slot template:
