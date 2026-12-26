@@ -95,9 +95,10 @@ pub fn msg_ty_of_update(update_e: &Expr) -> Option<&IrType> {
 /// any "derivable" type, which covers the `Send + Sync + Debug + 'static`
 /// required by `web_app` and `Clone + Send + 'static` required by `tui_app` /
 /// `webview_app`. The predicate used is always [`ir_type_is_derivable`] (NOT
-/// serde) — Msg is never persisted, so `Html`-carrying Msg variants are
-/// **accepted** (Html derives Clone+Debug+PartialEq) while Cmd/Sub/Task/
-/// Decoder/function-carrying variants are rejected.
+/// serde): no app entry bounds `Msg` by serde (the `--debugger` codec is picked
+/// from the types), so `Html`- or `Secret`-carrying Msg variants are
+/// **accepted** while Cmd/Sub/Task/Decoder/function-carrying variants are
+/// rejected.
 ///
 /// On failure returns [`Diagnostic::Lower`] carrying [`LowerError::
 /// InadmissibleAppMsg`] (`IPE-L0125`) with the offending variant/field and leaf

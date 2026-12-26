@@ -407,9 +407,10 @@ fn emit_web_app_inner(
     }
 
     // seal: gate the Msg type against `web_app`'s Clone+Send+Sync+Debug
-    // bound. The predicate is ir_type_is_derivable (NOT serde) — Msg is never
-    // persisted, so Html-carrying Msg is accepted. A Cmd/Sub/Task/function in
-    // Msg would cargo-fail; the gate makes it a fail-closed IPE-L0122 error.
+    // bound. The predicate is ir_type_is_derivable (NOT serde): no web entry
+    // bounds `Msg` by serde, so a `Secret`- or Html-carrying Msg is accepted
+    // and the debugger codec records it trace-only. A Cmd/Sub/Task/function in
+    // Msg would cargo-fail; the gate makes it a fail-closed IPE-L0125 error.
     if let Some(msg_ty) = crate::emit_model_gate::msg_ty_of_update(update_e) {
         crate::emit_model_gate::check_admissible_msg(ctx, msg_ty, ipe_diagnostics::AppShape::Web)?;
     }
@@ -519,10 +520,11 @@ fn emit_web_app_inner(
     // `routes` and `notFound` are always present as required cfg fields
     // (constrain.rs kernel scheme) but are only forwarded to the runtime in the
     // routed branch — single-page apps pass them as structural no-ops.
+    let codec_s = crate::emit_console::session_codec_suffix(ctx, update_e, view_e)?;
     if let Some((model_ty, page_ty)) = routed_page_field(ctx, view_e) {
         return emit_routed_web_leaf(
             ctx, fields, &tag_const, mountable, model_ty, page_ty, &init_s, &update_s, &view_s,
-            &subs_s, indent, child, generics,
+            &subs_s, &codec_s, indent, child, generics,
         );
     }
 
@@ -530,11 +532,14 @@ fn emit_web_app_inner(
     // present in the cfg but not forwarded to the runtime entry. Delegated to a
     // helper to keep this function within the line budget.
     Ok(Some(emit_single_page_web_leaf(
-        ctx, &tag_const, mountable, update_e, &init_s, &update_s, &view_s, &subs_s,
+        ctx, &tag_const, mountable, update_e, &init_s, &update_s, &view_s, &subs_s, &codec_s,
     )))
 }
 
-/// The env-read store kind + path and the schema-tag const every served web entry takes last.
+/// The env-read store kind + path and the schema-tag const of every served web entry.
+///
+/// They close the argument list, except under `--debugger`, where the session
+/// codec follows them.
 ///
 /// Both reads go through the runtime's overlay-first accessor
 /// (`system::system_getenv_or`, the one `System.getenvOr` uses), so a value the
@@ -571,6 +576,7 @@ fn emit_routed_web_leaf(
     update_s: &str,
     view_s: &str,
     subs_s: &str,
+    codec_s: &str,
     indent: usize,
     child: u16,
     generics: GenericScope,
@@ -602,7 +608,7 @@ fn emit_routed_web_leaf(
     let page_of = page_of_closure(&model_ty_s);
     let args = format!(
         "{init_s}, {handler}, {view_s}, {subs_s}, {routes_s}, {not_found_s}, {set_page}, \
-         {page_of}, {render_s}, {store_args}",
+         {page_of}, {render_s}, {store_args}{codec_s}",
         store_args = web_store_args()
     );
     let handle = if mountable {
@@ -643,9 +649,10 @@ fn emit_single_page_web_leaf(
     update_s: &str,
     view_s: &str,
     subs_s: &str,
+    codec_s: &str,
 ) -> String {
     let args = format!(
-        "{init_s}, {update_s}, {view_s}, {subs_s}, {store_args}",
+        "{init_s}, {update_s}, {view_s}, {subs_s}, {store_args}{codec_s}",
         store_args = web_store_args()
     );
     let handle = if mountable {
