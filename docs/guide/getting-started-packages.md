@@ -3,8 +3,8 @@
 A package is a directory with a `package.ipe` manifest, so every Ipê project is
 already one. A **library** is a package written to be used by others: instead of
 a program to run, it names the modules it offers. You can write, check, test and
-publish a library today. Building a project against another package does not
-work yet.
+publish a library today, and build a project against one declared with `dep` or
+`depPath`.
 
 ## The mental model
 
@@ -13,9 +13,9 @@ work yet.
   is nothing to build, so `ipe dev build` refuses it.
 - **Two lists, two questions.** A module's `exposing (…)` says which names leave
   the module. `exposedModules` says which modules leave the package.
-- **A declared dependency is refused, not skipped.** `ipe add` records a package
-  and pins it, but dependencies are not compiled yet, so the commands that
-  compile your project stop and name the dependency.
+- **A dependency is compiled or refused, never skipped.** `ipe add` records a
+  package and pins it, and the compiling commands build against the pinned tree.
+  A `depGit` line is not compiled yet, so those commands stop and name it.
 
 ## A worked example: a greeting library
 
@@ -74,19 +74,18 @@ public index.
 
 ### Using someone else's library
 
-Copy its modules into your project's `src/` and import them like your own. Read
-its license first.
-
-If you ran `ipe add`, the project now declares a dependency, and
-`ipe type-check`, `ipe dev build`, `ipe test` and `ipe lint` refuse it. Remove
-the declaration with `ipe remove`, followed by the package name.
+Run `ipe add`, followed by the package name, then import one of the library's
+exposed modules. For a library in a directory beside your project, declare it
+with `depPath`. Read its license first. `ipe remove`, followed by the package
+name, takes the dependency out again. [The package manifest](package.md) says
+which commands fetch a missing tree.
 
 ## The why
 
 A build that silently ignored a declared dependency would fail later on a
-missing module, or worse, resolve the name to something else. Ipê refuses the
-project up front and names the dependency: absent proof that the input is
-handled, the safe branch is the only one ([principles]).
+missing module, or worse, resolve the name to something else. Ipê refuses a
+dependency it cannot compile up front and names it: absent proof that the input
+is handled, the safe branch is the only one ([principles]).
 
 The explicit `exposedModules` list follows the same rule. Nothing becomes public
 by being in the source directory.

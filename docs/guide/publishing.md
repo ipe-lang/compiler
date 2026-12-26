@@ -182,6 +182,8 @@ its declared capabilities, so a native dependency cannot quietly reach past what
 the package claims. Tier-2 is enforced on Linux; other platforms are a
 documented refuse-to-certify rather than a false pass.
 
+For now `audit` and `publish` refuse a package that declares any dependency.
+
 A passing audit is the precondition for a clean publish — if `audit` rejects, the
 index will too, so fix it here first.
 
