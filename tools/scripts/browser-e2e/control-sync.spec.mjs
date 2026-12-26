@@ -32,6 +32,7 @@
  */
 
 import { test, expect } from "@playwright/test";
+import { untilRoutesLive } from "./routes-live.mjs";
 
 const PORT = process.env.IPE_CONTROL_SYNC_PORT ?? "18087";
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -149,6 +150,7 @@ test("a click never reaches the server before the edit posted ahead of it", asyn
     releaseInput();
     await route.fulfill({ response });
   });
+  await untilRoutesLive(page);
   await page.fill("#draft", "first");
   await clickAnswered(page, "#add");
   expect(clickFirst, "the click was posted while the input event was unanswered").toBe(false);
@@ -181,6 +183,7 @@ test("a click queued behind an unreadable stale answer still goes", async ({ pag
     },
     { times: 1 },
   );
+  await untilRoutesLive(page);
   await page.fill("#draft", "first");
   await clickAnswered(page, "#add");
   await expect(page.locator("#text0")).toHaveCount(1, { timeout: 10000 });
@@ -224,6 +227,7 @@ test("a post that is never answered is retried in order past its bound", async (
     }
     await route.continue();
   });
+  await untilRoutesLive(page);
   await page.fill("#draft", "first");
   await clickAnswered(page, "#add");
   await expect(page.locator("#text0")).toHaveText("first", { timeout: 10000 });
@@ -252,6 +256,7 @@ test("typing while an event is unanswered queues one event per field", async ({ 
     }
     await route.continue();
   });
+  await untilRoutesLive(page);
   // Each edit is sent at once by the blur that follows it, while the first
   // edit's post is held unanswered.
   const depth = await page.evaluate(() => {
@@ -313,6 +318,7 @@ test("leaving the page sends the pending edit through the ordered channel", asyn
     if (body.handlerId === clearHid) await released;
     await route.continue();
   });
+  await untilRoutesLive(page);
   // The clear is in flight and unanswered when the edit is typed and the page
   // starts to leave.
   await page.locator("#clear").dispatchEvent("click");
