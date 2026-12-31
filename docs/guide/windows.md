@@ -34,7 +34,7 @@ Open a new terminal and check `gcc --version`. Skip this step with MSVC.
 [`install.bat`](https://github.com/ipe-lang/compiler/blob/main/install.bat) downloads the **latest** release, verifies its
 SHA-256, installs `ipe.exe` to `%USERPROFILE%\.ipe\bin` (override with
 `IPE_INSTALL_DIR`) and offers to add that folder to your user `PATH`. Pin a
-release with `IPE_VERSION`. It also checks for Rust and a C linker and, when
+release with `IPE_VERSION=ipe-vX.Y.Z`. It also checks for Rust and a C linker and, when
 `winget` is available, offers to install what is missing (steps 1 and 2 are the
 manual equivalent). Paste this one line into PowerShell; run it again to upgrade:
 

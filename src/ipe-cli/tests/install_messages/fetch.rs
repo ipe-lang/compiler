@@ -694,6 +694,31 @@ fn windows_without_a_zip_reader_names_unzip() -> io::Result<()> {
     Ok(())
 }
 
+/// A failed release lookup names a tag spelling releases really carry and
+/// where to read one.
+#[test]
+fn an_unresolvable_release_names_a_tag_spelling_that_exists() -> io::Result<()> {
+    let r = root("install-fetch-no-latest")?;
+    let run = run_host(
+        &r,
+        &Host {
+            stubs: &[("fetch", "#!/bin/sh\nexit 1\n")],
+            env: &[("STUB_OS", "FreeBSD")],
+            ..Host::default()
+        },
+    )?;
+    assert_code(&run, 1, "an unreachable release API");
+    assert!(
+        run.stderr.contains("IPE_VERSION=ipe-vX.Y.Z")
+            && run
+                .stderr
+                .contains("https://github.com/ipe-lang/compiler/releases"),
+        "the refusal must name the tag spelling and the releases page: {}",
+        run.stderr
+    );
+    Ok(())
+}
+
 /// The flags every curl call must hold, after its leading `-q`.
 const CURL_FLAGS: [&str; 5] = [
     "--proto =https",

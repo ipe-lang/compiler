@@ -4,7 +4,7 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/ipe-lang/compiler/main/install.sh -o ipe-install.sh && sh ipe-install.sh
 #
-# Overrides:  IPE_VERSION=v0.1.0  IPE_INSTALL_DIR=$HOME/.local/bin  sh install.sh
+# Overrides:  IPE_VERSION=ipe-v0.1.0  IPE_INSTALL_DIR=$HOME/.local/bin  sh install.sh
 set -eu
 
 # The whole installer is one group with stdout on /dev/null: it talks only
@@ -1334,7 +1334,7 @@ if [ -n "${IPE_VERSION:-}" ]; then
 else
   stage_start 'Resolving the latest release…'
   gh_latest_release \
-    || die 'Could not resolve the latest release from GitHub (set IPE_VERSION=vX.Y.Z).'
+    || die 'Could not resolve the latest release from GitHub, which limits anonymous requests per address. Retry later, or set IPE_VERSION=ipe-vX.Y.Z to a release listed at %s.' "https://github.com/$REPO/releases"
   require_release_tag "$tag"
   stage_ok 'Found %s.' "$tag"
 fi
