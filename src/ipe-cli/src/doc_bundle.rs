@@ -268,6 +268,8 @@ pub struct DocBundle {
     /// Extra spellings that open an entry, per kind: alias -> canonical key.
     /// An alias is never listed; only the canonical key is an entry.
     aliases: BTreeMap<DocKind, BTreeMap<String, String>>,
+    /// The declaration line of each symbol that has one, by canonical key.
+    headings: BTreeMap<String, TerminalLine>,
 }
 
 impl DocBundle {
@@ -360,7 +362,24 @@ impl DocBundle {
             )?;
         }
 
-        Ok(Self { maps, aliases })
+        Ok(Self {
+            maps,
+            aliases,
+            headings: BTreeMap::new(),
+        })
+    }
+
+    /// The same bundle, recording the declaration line of each named symbol.
+    #[must_use]
+    pub fn with_symbol_headings(mut self, headings: BTreeMap<String, TerminalLine>) -> Self {
+        self.headings = headings;
+        self
+    }
+
+    /// The declaration line of symbol `key`, when it has one.
+    #[must_use]
+    pub fn symbol_heading(&self, key: &str) -> Option<&TerminalLine> {
+        self.headings.get(key)
     }
 
     /// Build an empty bundle (for tests).
@@ -370,6 +389,7 @@ impl DocBundle {
         Self {
             maps: BTreeMap::new(),
             aliases: BTreeMap::new(),
+            headings: BTreeMap::new(),
         }
     }
 

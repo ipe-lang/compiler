@@ -46,15 +46,12 @@ Trust vs ordering are two orthogonal flags, never conflated:
     typed field on the inbound intent (compare-and-swap), not a framework
     version token.
 
-Per-target lowering, one surface: server-driven (the TEA loop runs on the
-server, transport is a network stream) and client-WASM (the loop runs in the
-browser, transport is in-process) lower differently under the hood but keep an
-IDENTICAL developer surface AND an identical JS runtime API (`ipe.send`,
-`ipe.onReceive`, `ipe.onSync`). The seal codec is reused byte-identically both
-places; there is no second decoder.
+One surface on every target: whether the app loop runs on the server (ports
+travel over a network stream) or in the browser as WebAssembly (in-process),
+your code and the JavaScript API (`ipe.send`, `ipe.onReceive`, `ipe.onSync`)
+are the same.
 
-A module whose reachable code uses a port discloses the `js-port` capability,
-inferred through the same SSOT the other capability axes use.
+A program whose reachable code uses a port needs the `js-port` capability.
 
 ## `send`
 

@@ -7,30 +7,26 @@
 Ipe.Browser.Camera — capture a photo from the device camera (or a
 file-input fallback on desktop) as a `data:` URL, over `Ipe.Ffi.Js` ports.
 
-A first-party proof of the per-capability web mechanism: an outbound `JsCmd`
-triggers the capture UI, and an inbound `JsMsg` carries the result — a
-`PickedFile` record or a typed denial/cancellation. Both cross the same seal
-codec and fail-closed port discipline as every other port; there is no second
-transport.
+An outbound `JsCmd` triggers the capture UI, and an inbound `JsMsg` carries
+the result — a `PickedFile` record or a typed denial/cancellation.
 
 On mobile the served JS handler uses an `<input type="file" capture="environment"
 accept="image/*">` element, which directs the OS to open the camera. On
 desktop it falls back to a plain image file picker. The result shape is
 identical in both cases: a `PickedFile` with `name`, `mime`, and `dataUrl`.
 
-Importing this reserved `Ipe.Browser.<Api>` module discloses `js-port:camera`
-(import-derived, keyed on the canonical `Ipe.Browser.Camera` path prefix via
-`WebCapability::for_browser_module`, alias-immune); only the top-level app's
-`[capabilities] accepts` set can grant it.
+Importing this module makes the program need the `js-port:camera`
+capability, which only the application can grant, in `capabilities.accepts`
+in `package.ipe`.
 
 The two layers:
 
   * `Ipe.Browser.Camera.Internals` publishes the closed outbound/inbound ADTs
     and the raw `Ipe.Ffi.Js` wiring.
   * this module is the high-level layer: `capturePhoto` returns a
-    `Task Error PickedFile` via the correlated port→Task bridge; a user
+    `Task Error PickedFile`; a user
     cancellation or a host denial resolves to a typed `Err`. The inbound
-    `case` is EXHAUSTIVE: every variant becomes either an `Ok` or a typed
+    `case` is exhaustive: every variant becomes either an `Ok` or a typed
     `Err`, never a silently dropped frame.
 
 ## `PickedFile`
@@ -47,7 +43,7 @@ capturePhoto : Task Error PickedFile
 `capturePhoto` — open the camera capture UI (mobile) or an image file
 picker (desktop), as a `Task Error PickedFile`.
 
-Uses the correlated port→Task bridge (`Js.request`). The served JS handler
+The served JS handler
 creates a transient `<input type="file" capture="environment" accept="image/*">`
 element, reads the selected/captured image via `FileReader.readAsDataURL`,
 and resolves the `Task` with the result. A user cancellation resolves to
@@ -55,7 +51,8 @@ and resolves the `Task` with the result. A user cancellation resolves to
 corresponding typed `Err`.
 
 Importing this module discloses `js-port:camera`; the app must grant it with
-`accepts = [ JsPort Camera ]` under [capabilities] in package.ipe.
+`accepts = [ JsPort Camera ]` in the
+`capabilities` record of `package.ipe`.
 
 ## `captures`
 
@@ -67,6 +64,6 @@ captures : (Result Error PickedFile -> msg) -> Sub.Sub msg
 
 The decoder IS the security gate: every inbound value runs through the total,
 bounded seal decoder for the narrow `JsMsg`; a malformed / mismatched frame
-is dropped whole. A decoded `JsMsg` is folded EXHAUSTIVELY into a
+is dropped whole. A decoded `JsMsg` is folded into a
 `Result Error PickedFile`.
 

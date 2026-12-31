@@ -717,7 +717,7 @@ fn route_param_get(field_ty: &IrType, i: usize) -> DResult<String> {
 
 /// A nullary top-level binding whose body is a literal list of `Web.route`
 /// calls.
-pub(crate) struct RouteTable {
+pub struct RouteTable {
     /// The route calls the binding lists.
     pub items: Vec<Expr>,
     /// The binding, naming it in a refusal of its routes.

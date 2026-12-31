@@ -8,15 +8,14 @@ Ipe.Remote — typed endpoints between a program's client and its server.
 
 A split program declares each server endpoint once, as a `Remote req resp`
 value, and the client calls it with `Remote.call`. The request and response
-types are the endpoint's contract: the client and the server agree on them
-at type-check time.
+types are the endpoint's contract, checked by the type checker on both sides.
 
-Every use of this module's functions, and every type annotation naming
-`Remote` or `RemoteAuth`, is refused with IPE-L0108: the endpoints have no
-lowering, emitter or runtime yet. Importing the module without using it
-compiles.
+Not available yet: every use of this module's functions, and every type
+annotation naming `Remote` or `RemoteAuth`, is refused with IPE-L0108.
+Importing the module without using it compiles.
 
 The endpoint constructors:
+
   * `public`   — an endpoint any caller may reach.
   * `authed`   — an endpoint only a signed-in caller reaches; its handler
                  receives the caller's `Principal`.

@@ -551,11 +551,17 @@ Example:
 serialNamed : String -> Draft a -> Draft a
 ```
 
+`serial` with the column named by a string, for a raw-column draft that has
+no row type to check a `.field` accessor against.
+
 ## `uniqueNamed`
 
 ```ipe
 uniqueNamed : String -> Draft a -> Draft a
 ```
+
+`unique` with the column named by a string, for a raw-column draft that has
+no row type to check a `.field` accessor against.
 
 ## `defaultNowNamed`
 
@@ -563,11 +569,17 @@ uniqueNamed : String -> Draft a -> Draft a
 defaultNowNamed : String -> Draft a -> Draft a
 ```
 
+`defaultNow` with the column named by a string, for a raw-column draft that has
+no row type to check a `.field` accessor against.
+
 ## `defaultTextNamed`
 
 ```ipe
 defaultTextNamed : String -> String -> Draft a -> Draft a
 ```
+
+`defaultText` with the column named by a string, for a raw-column draft that has
+no row type to check a `.field` accessor against.
 
 ## `defaultIntNamed`
 
@@ -575,11 +587,17 @@ defaultTextNamed : String -> String -> Draft a -> Draft a
 defaultIntNamed : String -> Int -> Draft a -> Draft a
 ```
 
+`defaultInt` with the column named by a string, for a raw-column draft that has
+no row type to check a `.field` accessor against.
+
 ## `touchOnUpdateNamed`
 
 ```ipe
 touchOnUpdateNamed : String -> Draft a -> Draft a
 ```
+
+`touchOnUpdate` with the column named by a string, for a raw-column draft that has
+no row type to check a `.field` accessor against.
 
 ## `index`
 
@@ -896,6 +914,14 @@ the versioned `Db.migrate` ledger. For a store with rename ops, use
 `migrations` to obtain the full ordered entry list instead. Fails closed if
 the DDL cannot be built from validated identifiers (no SQL is issued in that
 case). Idempotent: the ledger applies the migration once and records it.
+
+Changing a record after the first run: `create` does not add columns. The
+migration's SQL comes from the store's record, codec, keys and column
+settings, so once the table is created, changing those makes `create` fail
+with a `checksum mismatch` and leave the table as it was. Either undo the
+change, start with an empty database, or keep the data by replacing `create`
+with your own `Db.migrate` list: the applied entries exactly as `migrations`
+returned them before the change, then a new entry that alters the table.
 
 ## `allOn`
 
@@ -2502,6 +2528,10 @@ Store.readOnly
 existsInNamed : Secured share -> String -> String -> Pred row
 ```
 
+`existsIn` with the two related columns named by strings: the shared store's
+column, then this store's. Prefer `existsIn`, whose lambda is checked against
+both row types.
+
 ## `readOnly`
 
 ```ipe
@@ -2694,17 +2724,26 @@ Store.secured
 ownerColumnNamed : String -> Policy row
 ```
 
+`ownerColumn` with the column named by a string. Prefer `ownerColumn`, whose
+`.field` accessor is checked against the row type.
+
 ## `immutableNamed`
 
 ```ipe
 immutableNamed : String -> Policy row
 ```
 
+`immutable` with the column named by a string. Prefer `immutable`, whose
+`.field` accessor is checked against the row type.
+
 ## `maskNamed`
 
 ```ipe
 maskNamed : String -> Pred row -> Policy row -> Policy row
 ```
+
+`mask` with the column named by a string. Prefer `mask`, whose `.field`
+accessor is checked against the row type.
 
 ## `explain`
 

@@ -6,26 +6,21 @@
 
 Ipe.Browser.MediaQuery — evaluate CSS media queries over `Ipe.Ffi.Js` ports.
 
-A first-party proof of the per-capability web mechanism spanning BOTH port
-directions: an outbound `JsCmd` requests a match (`match` one-shot or a
-continuous `watch`), and an inbound `JsMsg` carries the reply — a decoded
-`Bool` match result or a typed unavailability. Both cross the same seal codec
-and fail-closed port discipline as every other port; there is no second
-transport.
+An outbound `JsCmd` requests a match (`match` one-shot or a continuous
+`watch`), and an inbound `JsMsg` carries the reply — a decoded `Bool` match
+result or a typed unavailability.
 
-Importing this reserved `Ipe.Browser.<Api>` module discloses
-`js-port:media-query` (import-derived, keyed on the canonical
-`Ipe.Browser.MediaQuery` path prefix via `WebCapability::for_browser_module`,
-alias-immune); only the top-level app's `[capabilities] accepts` set can grant
-it.
+Importing this module makes the program need the `js-port:media-query`
+capability, which only the application can grant, in `capabilities.accepts`
+in `package.ipe`.
 
 The two layers:
 
   * `Ipe.Browser.MediaQuery.Internals` publishes the closed outbound/inbound ADTs.
   * this module is the high-level layer: `match_` returns a `Task Error Bool`
-    via the correlated port→Task bridge; `watch` is `Cmd`-shaped, and `matches`
+   ; `watch` is `Cmd`-shaped, and `matches`
     is the inbound subscription folding the narrow `JsMsg` into a typed
-    `Result Error Bool`. The inbound `case` is EXHAUSTIVE: an unavailability
+    `Result Error Bool`. The inbound `case` is exhaustive: an unavailability
     becomes a typed `Err`, never a silently dropped variant.
 
 ## `match_`
@@ -38,11 +33,12 @@ match_ : String -> Task Error Bool
 `Task Error Bool`.
 
 `True` when the current environment matches the query; `False` when it does
-not. Uses the correlated port→Task bridge (`Js.request`). A typed unavailability
+not. A typed unavailability
 resolves the `Task` with `Err`; no companion subscription is needed.
 
 Importing this module discloses `js-port:media-query`; the app must grant it
-with `accepts = [ JsPort MediaQuery ]` under [capabilities] in package.ipe.
+with `accepts = [ JsPort MediaQuery ]` in the
+`capabilities` record of `package.ipe`.
 
 ## `watch`
 
@@ -64,6 +60,6 @@ matches : (Result Error Bool -> msg) -> Sub.Sub msg
 
 The decoder IS the security gate: every inbound value runs through the total,
 bounded seal decoder for the narrow `JsMsg`; a malformed / mismatched frame is
-dropped whole. A decoded `JsMsg` is folded EXHAUSTIVELY into a
+dropped whole. A decoded `JsMsg` is folded into a
 `Result Error Bool` — a `Matched` becomes `Ok`, an unavailability a typed `Err`.
 

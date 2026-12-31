@@ -107,7 +107,7 @@ const ROW_OWNERS: &[&str] = &["progress.rs", "screen.rs"];
 const ADMITTED: &[(&str, usize)] = &[
     ("cargo_step.rs", 2),
     ("doc.rs", 2),
-    ("driver/commands.rs", 13),
+    ("driver/commands.rs", 7),
     ("driver/commands_pkg.rs", 13),
     ("driver/driver_error.rs", 5),
     ("ffi.rs", 3),

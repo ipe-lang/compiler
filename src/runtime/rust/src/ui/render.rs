@@ -3972,15 +3972,20 @@ mod text_role_tests {
         kids.iter().any(|k| flow_below_phrasing(k, below))
     }
 
-    /// True when every element of a rendered tree is admitted as markup.
+    /// True when every element of a rendered tree is admitted as markup, the
+    /// one exception being the layout shell's own [`UI_CSS`] stylesheet.
     fn all_admitted(h: &Html<()>) -> bool {
         let Html::HElement(tag, attrs, kids) = h else {
             return true;
         };
-        matches!(
-            admit_rendered_in(ParseContext::Data, tag, attrs, kids),
-            Ok(RenderedElement::Element(ElementBody::Markup))
-        ) && kids.iter().all(all_admitted)
+        let admitted = match admit_rendered_in(ParseContext::Data, tag, attrs, kids) {
+            Ok(RenderedElement::Element(ElementBody::Markup)) => true,
+            Ok(RenderedElement::Element(ElementBody::Style)) => {
+                matches!(kids.as_slice(), [Html::HRaw(css)] if css == UI_CSS)
+            }
+            _ => false,
+        };
+        admitted && kids.iter().all(all_admitted)
     }
 
     /// Every tag the safe surface renders a node with is admitted as markup by

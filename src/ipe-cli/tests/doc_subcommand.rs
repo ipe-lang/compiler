@@ -781,6 +781,56 @@ fn shared_suffix_is_ambiguous_not_first() -> io::Result<()> {
     Ok(())
 }
 
+/// A module opens by a trailing run of its path, past the short name.
+#[test]
+fn a_nested_module_opens_by_its_last_segment() -> io::Result<()> {
+    let dir = fresh_dir("module_alias")?;
+    let (ok, stdout, stderr) = run_in(&dir, &["doc", "Input", "--plain"]);
+    assert!(ok, "`Input` names one module:\n{stderr}");
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.starts_with("labelHidden : ")),
+        "{stdout}"
+    );
+    Ok(())
+}
+
+/// A last segment two modules share opens neither and lists both, and a type of
+/// the same spelling keeps the term from any module.
+#[test]
+fn a_shared_module_suffix_lists_and_a_type_keeps_its_name() -> io::Result<()> {
+    let dir = fresh_dir("module_alias_shared")?;
+    let (ok, stdout, stderr) = run_in(&dir, &["doc", "Events", "--plain"]);
+    assert!(!ok, "`Events` names two modules:\n{stdout}");
+    assert!(stdout.is_empty(), "{stdout}");
+    for owner in ["Ipe.Html.Events", "Ipe.Ui.Events"] {
+        assert!(stderr.contains(owner), "the miss names {owner}:\n{stderr}");
+    }
+    // `Cmd` is a built-in type and also the last segment of four modules.
+    let (ok, stdout, stderr) = run_in(&dir, &["doc", "Cmd", "--plain"]);
+    assert!(ok, "the built-in `Cmd` opens:\n{stderr}");
+    assert!(!stdout.is_empty());
+    Ok(())
+}
+
+/// A member four runtime modules share lists every full key and exits non-zero.
+#[test]
+fn a_member_of_every_cmd_module_lists_all_owners() -> io::Result<()> {
+    let dir = fresh_dir("shared_cmd_batch")?;
+    let (ok, stdout, stderr) = run_in(&dir, &["doc", "Cmd.batch", "--plain"]);
+    assert!(!ok, "`Cmd.batch` names four members:\n{stdout}");
+    assert!(stdout.is_empty(), "{stdout}");
+    for runtime in ["Cli", "Tui", "Web", "Worker"] {
+        let owner = format!("Ipe.Tea.{runtime}.Cmd.batch\t");
+        assert!(
+            stderr.lines().any(|line| line.starts_with(&owner)),
+            "the miss names {owner}:\n{stderr}"
+        );
+    }
+    Ok(())
+}
+
 /// A member asked for under the wrong module is offered from the module that
 /// has it.
 #[test]

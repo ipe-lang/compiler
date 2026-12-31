@@ -10,5 +10,6 @@ I was expecting this to be an `Int`, but it's a `String`.
 3 | main : Int
   |        --- the type was fixed here
   |
+  = note: read a number out of the `String` with `String.toInt` or `String.toFloat`, which answer with a `Maybe`
 
 IPE-T0001 · run `ipe doc IPE-T0001`

@@ -48,7 +48,7 @@ in `update` once the program no longer needs it.
 Heartbeat: `connect` sends no pings.  `connectWith` pings every
 `pingInterval` milliseconds unless it is zero; a span below zero or
 past 10 minutes refuses the connect with an `InvalidInput` error.
-`defaultCfg` sets 30 s.  Pings from the peer are answered
+`defaultCfg` turns pings on.  Pings from the peer are answered
 automatically.  In the browser both spans are judged the same way
 but not applied: the browser owns the ping/pong exchange.
 Pongs are not tracked: a peer that stops answering pings is not
@@ -124,10 +124,8 @@ break downstream record literals.
 defaultCfg : WsUrl -> WebSocketCfg
 ```
 
-Default WebSocketCfg.  All-defaults values.  Override fields
-with the `with*` builder helpers.  The time-span defaults come from the typed
-`defaultTimeout`, unwrapped to milliseconds only here at the DTO boundary, so
-no bare `30000` literal survives in the surface.
+The settings for a connection to a URL: no extra headers, a handshake
+timeout and a ping interval.  Change them with the `with*` functions.
 
 ## `withHeaders`
 
@@ -144,7 +142,7 @@ upgrade handshake.
 withTimeout : Duration -> WebSocketCfg -> WebSocketCfg
 ```
 
-Override the handshake timeout (default 30 s).  Takes a typed
+Override the handshake timeout.  Takes a typed
 `Ipe.Duration` (e.g. `Duration.seconds 30`); the raw milliseconds are
 unwrapped into the transport DTO for the runtime.
 
@@ -161,7 +159,7 @@ deadline.
 withPingInterval : Duration -> WebSocketCfg -> WebSocketCfg
 ```
 
-Override the ping interval (default 30 s).  Takes a typed `Ipe.Duration`;
+Override the ping interval.  Takes a typed `Ipe.Duration`;
 `Duration.zero` disables application-level pings entirely.  The raw
 milliseconds are unwrapped into the transport DTO for the runtime, which
 admits `Duration.zero` or a span from 1 millisecond to 10 minutes and

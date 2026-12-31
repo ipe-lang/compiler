@@ -8,9 +8,9 @@
 -- `ipe test`.
 --
 -- `fuzz` checks a property on many values drawn by an `Ipe.Test.Fuzz` fuzzer
--- and reports the smallest failing one. `run` evaluates a list of tests into
--- `( name, result )` pairs, and `summarise` prints that report and yields
--- whether every test passed.
+-- and reports the smallest failing one. To do `runMain`'s two steps apart,
+-- `run` evaluates a list of tests into `( name, result )` pairs, and
+-- `summarise` prints the report and yields whether every test passed.
 --
 -- ```ipe
 -- import Ipe.Test as Test exposing (Test)

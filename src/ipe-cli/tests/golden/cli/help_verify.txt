@@ -11,4 +11,4 @@ exit: 0
     [<path>]  a project directory, its package.ipe, or a module file under `src/` or `tests/` of the current directory's project (default: the current directory's project)
 
   Options:
-    [--json]  emit a compact gate verdict on stdout ({"result":…}; non-zero exit at the first failing stage)
+    [--json]  emit one `ipe.cli.verify/1` envelope on stdout (payload {"result":…}; non-zero exit at the first failing stage)

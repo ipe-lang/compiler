@@ -11,4 +11,4 @@ exit: 0
     [<path>]  a module file under `src/` or `tests/` of the current directory's project, a project directory, or a package.ipe (default: the current directory's project: every program it builds, then its test program `tests/Main.ipe` when present; nothing is built)
 
   Options:
-    [--json]  emit each diagnostic as a stable JSON object (one per line) on stderr; success is the shared JSON envelope on stdout
+    [--json]  emit one JSON envelope: success on stdout, a diagnostic on stderr under `payload.diagnostic`

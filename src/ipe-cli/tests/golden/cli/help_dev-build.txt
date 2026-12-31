@@ -29,4 +29,4 @@ exit: 0
     [--cfree]                                           build without linking any C code (incompatible with allocators that require C, e.g. mimalloc)
     [--debugger]                                        compile the in-app time-travelling debugger overlay into the built app
     [-q|--quiet]                                        suppress progress chatter; only warnings and errors
-    [--json]                                            emit each diagnostic as a stable JSON object (one per line) instead of the human layout
+    [--json]                                            report the outcome as one JSON envelope instead of the human layout

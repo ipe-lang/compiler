@@ -36,5 +36,5 @@ exit: 0
 
   Options:
     [--fix]    apply every machine-applicable (semantics-preserving) fix instead of only reporting
-    [--json]   emit findings as a JSON array ({"schema":"ipe.cli.lint/1","findings":[…]}); exit non-zero when the gate trips
+    [--json]   emit one `ipe.cli.lint/2` envelope (payload {"findings":[…],"gate_tripped":…}); exit non-zero when the gate trips
     [--plain]  print one finding per line flush-left (rule:file:line:col: message), no decoration

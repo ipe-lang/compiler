@@ -1,1 +1,1 @@
-Build, run, or eject the production artifact — optimised, Debug.* gated.
+The production artifact — build, run, or eject it; optimised, Debug.* gated.

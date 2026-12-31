@@ -4,11 +4,32 @@
 
 [Back to stdlib index](../stdlib.md)
 
+`Ipe.Ui` — build an interface out of boxes, without writing CSS or HTML.
+
+An `Element` is a box; `row`, `column`, `wrappedRow` and `grid` arrange
+boxes, `paragraph` and `textColumn` flow text, and every box takes a list of
+attributes for spacing, size, colour and events. `layout` turns the finished
+element into the page. Styling modules live beside it: `Ipe.Ui.Background`,
+`Ipe.Ui.Border`, `Ipe.Ui.Font`, `Ipe.Ui.Input`.
+
+Addresses are typed. A link takes a checked link target. An image takes an
+`ImageValue`: `imageUrl` with a target built by `imageSrc` (`http`, `https`
+or a path on the same site), or `imageData` for inline data. A raw `String`
+is not accepted.
+
+Coming from elm-ui: `Background.linearGradient` takes a CSS angle in degrees
+and explicit `(position, colour)` stops, with positions in percent. The
+elm-ui gradient `{ angle = pi/2, steps = [ from, to ] }` is
+`Background.linearGradient 90 [ ( 0, from ), ( 100, to ) ]`.
+
 ## `node`
 
 ```ipe
 node : Description -> List (Attribute msg) -> List (Element msg) -> Element msg
 ```
+
+`node desc attrs children` — a container `Element` carrying a role
+`Description`, attributes, and children verbatim.
 
 ## `taggedNode`
 
@@ -23,6 +44,8 @@ taggedNode : String -> Description -> List (Attribute msg) -> List (Element msg)
 ```ipe
 layout : List (Attribute msg) -> Element msg -> Html msg
 ```
+
+`layout attrs element` — render a root `Element` to `Html`.
 
 ## `layoutWith`
 
@@ -70,6 +93,8 @@ cells : List (List Char) -> Element msg
 ```ipe
 el : List (Attribute msg) -> Element msg -> Element msg
 ```
+
+`el attrs child` — a single-child container.
 
 ## `row`
 
@@ -240,11 +265,15 @@ the `data:` prefix. The ONE thing that is not a URL.
 spacing : Int -> Attribute msg
 ```
 
+`spacing n` — a gap of `n` pixels between a container's children.
+
 ## `padding`
 
 ```ipe
 padding : Int -> Attribute msg
 ```
+
+`padding n` — `n` pixels of padding on all four sides.
 
 ## `paddingXY`
 
@@ -252,11 +281,15 @@ padding : Int -> Attribute msg
 paddingXY : Int -> Int -> Attribute msg
 ```
 
+`paddingXY x y` — `x` pixels of padding left and right, `y` top and bottom.
+
 ## `paddingEach`
 
 ```ipe
 paddingEach : { top : Int, right : Int, bottom : Int, left : Int } -> Attribute msg
 ```
+
+`paddingEach { top, right, bottom, left }` — padding per side, in pixels.
 
 ## `width`
 
@@ -264,11 +297,15 @@ paddingEach : { top : Int, right : Int, bottom : Int, left : Int } -> Attribute 
 width : Length -> Attribute msg
 ```
 
+`width len` — the element's width.
+
 ## `height`
 
 ```ipe
 height : Length -> Attribute msg
 ```
+
+`height len` — the element's height.
 
 ## `centerX`
 
@@ -276,11 +313,15 @@ height : Length -> Attribute msg
 centerX : Attribute msg
 ```
 
+`centerX` — center the element horizontally within its parent.
+
 ## `centerY`
 
 ```ipe
 centerY : Attribute msg
 ```
+
+`centerY` — center the element vertically within its parent.
 
 ## `alignLeft`
 
@@ -288,11 +329,15 @@ centerY : Attribute msg
 alignLeft : Attribute msg
 ```
 
+`alignLeft` — align the element to the left of its parent.
+
 ## `alignRight`
 
 ```ipe
 alignRight : Attribute msg
 ```
+
+`alignRight` — align the element to the right of its parent.
 
 ## `alignTop`
 
@@ -300,11 +345,15 @@ alignRight : Attribute msg
 alignTop : Attribute msg
 ```
 
+`alignTop` — align the element to the top of its parent.
+
 ## `alignBottom`
 
 ```ipe
 alignBottom : Attribute msg
 ```
+
+`alignBottom` — align the element to the bottom of its parent.
 
 ## `pointer`
 
@@ -312,11 +361,15 @@ alignBottom : Attribute msg
 pointer : Attribute msg
 ```
 
+`pointer` — show the pointer (hand) cursor over the element.
+
 ## `clip`
 
 ```ipe
 clip : Attribute msg
 ```
+
+`clip` — hide content that overflows on either axis.
 
 ## `clipX`
 
@@ -324,11 +377,15 @@ clip : Attribute msg
 clipX : Attribute msg
 ```
 
+`clipX` — hide content that overflows horizontally.
+
 ## `clipY`
 
 ```ipe
 clipY : Attribute msg
 ```
+
+`clipY` — hide content that overflows vertically.
 
 ## `scrollbars`
 
@@ -336,17 +393,23 @@ clipY : Attribute msg
 scrollbars : Attribute msg
 ```
 
+`scrollbars` — scroll overflowing content on both axes.
+
 ## `scrollbarX`
 
 ```ipe
 scrollbarX : Attribute msg
 ```
 
+`scrollbarX` — scroll overflowing content horizontally.
+
 ## `scrollbarY`
 
 ```ipe
 scrollbarY : Attribute msg
 ```
+
+`scrollbarY` — scroll overflowing content vertically.
 
 ## `gridColumns`
 
@@ -360,11 +423,15 @@ gridColumns : Int -> Attribute msg
 above : Element msg -> Attribute msg
 ```
 
+`above element` — overlay `element` above this one, taking no layout space.
+
 ## `below`
 
 ```ipe
 below : Element msg -> Attribute msg
 ```
+
+`below element` — overlay `element` below this one, taking no layout space.
 
 ## `onLeft`
 
@@ -372,11 +439,15 @@ below : Element msg -> Attribute msg
 onLeft : Element msg -> Attribute msg
 ```
 
+`onLeft element` — overlay `element` left of this one, taking no layout space.
+
 ## `onRight`
 
 ```ipe
 onRight : Element msg -> Attribute msg
 ```
+
+`onRight element` — overlay `element` right of this one, taking no layout space.
 
 ## `inFront`
 
@@ -384,11 +455,15 @@ onRight : Element msg -> Attribute msg
 inFront : Element msg -> Attribute msg
 ```
 
+`inFront element` — overlay `element` on top of this one.
+
 ## `behind`
 
 ```ipe
 behind : Element msg -> Attribute msg
 ```
+
+`behind element` — place `element` behind this one.
 
 ## `onClick`
 
@@ -396,11 +471,16 @@ behind : Element msg -> Attribute msg
 onClick : msg -> Attribute msg
 ```
 
+`onClick msg` — send `msg` when the element is clicked.
+
 ## `onSubmit`
 
 ```ipe
 onSubmit : (a -> msg) -> Attribute msg
 ```
+
+`onSubmit toMsg` — when a form is submitted, send `toMsg` applied to a
+record of its named controls, matched to fields by `name`.
 
 ## `onInput`
 
@@ -408,11 +488,15 @@ onSubmit : (a -> msg) -> Attribute msg
 onInput : (String -> msg) -> Attribute msg
 ```
 
+`onInput toMsg` — send the field's value on every edit.
+
 ## `onChange`
 
 ```ipe
 onChange : (String -> msg) -> Attribute msg
 ```
+
+`onChange toMsg` — send the field's value when a change is committed.
 
 ## `onFocus`
 
@@ -420,11 +504,15 @@ onChange : (String -> msg) -> Attribute msg
 onFocus : msg -> Attribute msg
 ```
 
+`onFocus msg` — send `msg` when the element gains focus.
+
 ## `onBlur`
 
 ```ipe
 onBlur : msg -> Attribute msg
 ```
+
+`onBlur msg` — send `msg` when the element loses focus.
 
 ## `onMouseOver`
 
@@ -432,11 +520,15 @@ onBlur : msg -> Attribute msg
 onMouseOver : msg -> Attribute msg
 ```
 
+`onMouseOver msg` — send `msg` when the pointer moves onto the element.
+
 ## `onMouseOut`
 
 ```ipe
 onMouseOut : msg -> Attribute msg
 ```
+
+`onMouseOut msg` — send `msg` when the pointer leaves the element.
 
 ## `onKeyDown`
 
@@ -444,11 +536,15 @@ onMouseOut : msg -> Attribute msg
 onKeyDown : (String -> msg) -> Attribute msg
 ```
 
+`onKeyDown toMsg` — send the key's name (such as `"Enter"`) when pressed.
+
 ## `onKeyUp`
 
 ```ipe
 onKeyUp : (String -> msg) -> Attribute msg
 ```
+
+`onKeyUp toMsg` — send the key's name when released.
 
 ## `onBool`
 
@@ -456,11 +552,15 @@ onKeyUp : (String -> msg) -> Attribute msg
 onBool : (Bool -> msg) -> Attribute msg
 ```
 
+`onBool toMsg` — send a checkbox's checked state when it changes.
+
 ## `onFile`
 
 ```ipe
 onFile : (String -> msg) -> Attribute msg
 ```
+
+`onFile toMsg` — send a chosen file as a base64 `data:` URL.
 
 ## `htmlAttribute`
 
@@ -468,11 +568,17 @@ onFile : (String -> msg) -> Attribute msg
 htmlAttribute : String -> String -> Attribute msg
 ```
 
+`htmlAttribute key value` — a raw HTML attribute. A name the runtime owns
+sets nothing.
+
 ## `mediaQuery`
 
 ```ipe
 mediaQuery : String -> List (Attribute msg) -> Element msg -> Element msg
 ```
+
+`mediaQuery query attrs element` — apply `attrs` to `element` while the CSS
+media `query` matches.
 
 ## `breakpoint`
 
@@ -480,11 +586,16 @@ mediaQuery : String -> List (Attribute msg) -> Element msg -> Element msg
 breakpoint : String -> List (Attribute msg) -> Element msg -> Element msg
 ```
 
+`breakpoint bp attrs element` — `mediaQuery` over a named breakpoint such
+as `mobile` or `darkMode`.
+
 ## `aspectRatio`
 
 ```ipe
 aspectRatio : Float -> Attribute msg
 ```
+
+`aspectRatio r` — keep width divided by height equal to `r`.
 
 ## `aspectRatioWH`
 
@@ -492,11 +603,15 @@ aspectRatio : Float -> Attribute msg
 aspectRatioWH : Int -> Int -> Attribute msg
 ```
 
+`aspectRatioWH w h` — keep a `w` by `h` aspect ratio.
+
 ## `square`
 
 ```ipe
 square : Attribute msg
 ```
+
+`square` — a 1:1 aspect ratio.
 
 ## `widescreen`
 
@@ -504,11 +619,15 @@ square : Attribute msg
 widescreen : Attribute msg
 ```
 
+`widescreen` — a 16:9 aspect ratio.
+
 ## `cinemascope`
 
 ```ipe
 cinemascope : Attribute msg
 ```
+
+`cinemascope` — a 2.35:1 aspect ratio.
 
 ## `name`
 
@@ -516,11 +635,15 @@ cinemascope : Attribute msg
 name : String -> Attribute msg
 ```
 
+`name s` — the `name` attribute of a form control or radio group.
+
 ## `style`
 
 ```ipe
 style : String -> String -> Attribute msg
 ```
+
+`style property value` — a raw inline CSS declaration.
 
 ## `transition`
 
@@ -528,11 +651,17 @@ style : String -> String -> Attribute msg
 transition : String -> Bool -> Attribute msg
 ```
 
+`transition shorthand respectReducedMotion` — a raw CSS `transition`.
+Prefer `Ipe.Ui.Transition`, which builds the shorthand from typed steps.
+
 ## `gridTracks`
 
 ```ipe
 gridTracks : String -> String -> Attribute msg
 ```
+
+`gridTracks columns rows` — raw CSS grid track lists; `""` skips an axis.
+Prefer `Ipe.Ui.Grid`, which builds them from typed tracks.
 
 ## `animate`
 
@@ -540,11 +669,16 @@ gridTracks : String -> String -> Attribute msg
 animate : String -> String -> String -> Bool -> Attribute msg
 ```
 
+`animate name shorthand keyframes respectReducedMotion` — a raw CSS
+keyframe animation. Prefer `Ipe.Ui.Animation`.
+
 ## `onPseudo`
 
 ```ipe
 onPseudo : PseudoClass -> List (Attribute msg) -> Attribute msg
 ```
+
+`onPseudo state attrs` — apply `attrs` while the element is in `state`.
 
 ## `hover`
 
@@ -552,11 +686,15 @@ onPseudo : PseudoClass -> List (Attribute msg) -> Attribute msg
 hover : PseudoClass
 ```
 
+`hover` — the pointer is over the element.
+
 ## `focus`
 
 ```ipe
 focus : PseudoClass
 ```
+
+`focus` — the element has focus.
 
 ## `focusVisible`
 
@@ -564,11 +702,15 @@ focus : PseudoClass
 focusVisible : PseudoClass
 ```
 
+`focusVisible` — the element has focus that should be shown.
+
 ## `active`
 
 ```ipe
 active : PseudoClass
 ```
+
+`active` — the element is being activated.
 
 ## `disabled`
 
@@ -576,11 +718,15 @@ active : PseudoClass
 disabled : PseudoClass
 ```
 
+`disabled` — the element is disabled.
+
 ## `mobile`
 
 ```ipe
 mobile : String
 ```
+
+`mobile` — the media query for widths up to 767px.
 
 ## `tablet`
 
@@ -588,11 +734,15 @@ mobile : String
 tablet : String
 ```
 
+`tablet` — the media query for widths from 768px to 1023px.
+
 ## `desktop`
 
 ```ipe
 desktop : String
 ```
+
+`desktop` — the media query for widths of 1024px and up.
 
 ## `darkMode`
 
@@ -600,11 +750,15 @@ desktop : String
 darkMode : String
 ```
 
+`darkMode` — the media query for a dark color scheme.
+
 ## `lightMode`
 
 ```ipe
 lightMode : String
 ```
+
+`lightMode` — the media query for a light color scheme.
 
 ## `reducedMotion`
 
@@ -612,11 +766,15 @@ lightMode : String
 reducedMotion : String
 ```
 
+`reducedMotion` — the media query for a reduced-motion preference.
+
 ## `px`
 
 ```ipe
 px : Int -> Length
 ```
+
+`px n` — a length of `n` pixels.
 
 ## `fill`
 
@@ -645,11 +803,15 @@ portion above 100000 counts as 100000.
 content : Length
 ```
 
+`content` — as large as the element's content.
+
 ## `shrink`
 
 ```ipe
 shrink : Length
 ```
+
+`shrink` — the same as `content`.
 
 ## `minimum`
 
@@ -673,11 +835,15 @@ maximum : Int -> Length -> Length
 vh : Int -> Length
 ```
 
+`vh n` — `n` percent of the viewport height.
+
 ## `vw`
 
 ```ipe
 vw : Int -> Length
 ```
+
+`vw n` — `n` percent of the viewport width.
 
 ## `rgb`
 
@@ -685,11 +851,15 @@ vw : Int -> Length
 rgb : Int -> Int -> Int -> Color
 ```
 
+`rgb r g b` — an opaque color from channels 0 to 255.
+
 ## `rgba`
 
 ```ipe
 rgba : Int -> Int -> Int -> Float -> Color
 ```
+
+`rgba r g b a` — a color from channels 0 to 255 and an alpha 0.0 to 1.0.
 
 ## `white`
 
@@ -697,11 +867,15 @@ rgba : Int -> Int -> Int -> Float -> Color
 white : Color
 ```
 
+`white` — opaque white.
+
 ## `black`
 
 ```ipe
 black : Color
 ```
+
+`black` — opaque black.
 
 ## `transparent`
 
@@ -709,11 +883,15 @@ black : Color
 transparent : Color
 ```
 
+`transparent` — a fully transparent color.
+
 ## `colorCss`
 
 ```ipe
 colorCss : Color -> String
 ```
+
+`colorCss color` — the color's CSS `rgba(…)` text.
 
 ## `describe`
 
@@ -721,11 +899,15 @@ colorCss : Color -> String
 describe : Description -> Attribute msg
 ```
 
+`describe description` — give the element a semantic role.
+
 ## `descMain`
 
 ```ipe
 descMain : Description
 ```
+
+`descMain` — the main content landmark.
 
 ## `descNavigation`
 
@@ -733,11 +915,15 @@ descMain : Description
 descNavigation : Description
 ```
 
+`descNavigation` — the navigation landmark.
+
 ## `descContentInfo`
 
 ```ipe
 descContentInfo : Description
 ```
+
+`descContentInfo` — the footer (content information) landmark.
 
 ## `descComplementary`
 
@@ -745,17 +931,23 @@ descContentInfo : Description
 descComplementary : Description
 ```
 
+`descComplementary` — the aside (complementary) landmark.
+
 ## `descLivePolite`
 
 ```ipe
 descLivePolite : Description
 ```
 
+`descLivePolite` — a live region announced when the user is idle.
+
 ## `descLiveAssertive`
 
 ```ipe
 descLiveAssertive : Description
 ```
+
+`descLiveAssertive` — a live region announced immediately.
 
 ## `descHeading`
 
@@ -773,13 +965,25 @@ is level 1.
 descLabel : String -> Description
 ```
 
+`descLabel text` — an accessible name for the element.
+
 ## `iconButton`
 
 ```ipe
 iconButton : List (Attribute msg) -> { icon : Element msg, label : String, onPress : Maybe msg } -> Element msg
 ```
 
+`iconButton attrs { icon, label, onPress }` — a `<button>` whose visible
+content is an icon `Element` and whose accessible name is the REQUIRED
+`label : String` (rendered as `aria-label`). Use this instead of `button`
+whenever the visible content is not itself readable text, so the control is
+never nameless to a screen reader.
+
 ## `Role`
+
+The WAI-ARIA role vocabulary (see `Ipe.Html.Attributes.Role`). Prefer a
+landmark `describe` (`descNavigation` &c.) where one exists; reach for `role`
+for the roles it does not cover.
 
 ## `role`
 
@@ -815,11 +1019,15 @@ The closed value set for `aria-invalid`.
 ariaLabel : String -> Attribute msg
 ```
 
+`ariaLabel s` — the `aria-label` attribute.
+
 ## `ariaLabelledby`
 
 ```ipe
 ariaLabelledby : String -> Attribute msg
 ```
+
+`ariaLabelledby id` — the `aria-labelledby` attribute.
 
 ## `ariaDescribedby`
 
@@ -827,11 +1035,15 @@ ariaLabelledby : String -> Attribute msg
 ariaDescribedby : String -> Attribute msg
 ```
 
+`ariaDescribedby id` — the `aria-describedby` attribute.
+
 ## `ariaControls`
 
 ```ipe
 ariaControls : String -> Attribute msg
 ```
+
+`ariaControls id` — the `aria-controls` attribute.
 
 ## `id`
 
@@ -848,11 +1060,15 @@ points at.
 ariaHidden : Bool -> Attribute msg
 ```
 
+`ariaHidden on` — the `aria-hidden` attribute.
+
 ## `ariaExpanded`
 
 ```ipe
 ariaExpanded : Bool -> Attribute msg
 ```
+
+`ariaExpanded on` — the `aria-expanded` attribute.
 
 ## `ariaDisabled`
 
@@ -860,11 +1076,15 @@ ariaExpanded : Bool -> Attribute msg
 ariaDisabled : Bool -> Attribute msg
 ```
 
+`ariaDisabled on` — the `aria-disabled` attribute.
+
 ## `ariaSelected`
 
 ```ipe
 ariaSelected : Bool -> Attribute msg
 ```
+
+`ariaSelected on` — the `aria-selected` attribute.
 
 ## `ariaRequired`
 
@@ -872,11 +1092,15 @@ ariaSelected : Bool -> Attribute msg
 ariaRequired : Bool -> Attribute msg
 ```
 
+`ariaRequired on` — the `aria-required` attribute.
+
 ## `ariaPressed`
 
 ```ipe
 ariaPressed : AriaTristate -> Attribute msg
 ```
+
+`ariaPressed state` — the `aria-pressed` attribute.
 
 ## `ariaModal`
 
@@ -884,11 +1108,15 @@ ariaPressed : AriaTristate -> Attribute msg
 ariaModal : Bool -> Attribute msg
 ```
 
+`ariaModal on` — the `aria-modal` attribute.
+
 ## `ariaBusy`
 
 ```ipe
 ariaBusy : Bool -> Attribute msg
 ```
+
+`ariaBusy on` — the `aria-busy` attribute.
 
 ## `ariaChecked`
 
@@ -896,11 +1124,15 @@ ariaBusy : Bool -> Attribute msg
 ariaChecked : AriaTristate -> Attribute msg
 ```
 
+`ariaChecked state` — the `aria-checked` attribute.
+
 ## `ariaInvalid`
 
 ```ipe
 ariaInvalid : AriaInvalid -> Attribute msg
 ```
+
+`ariaInvalid state` — the `aria-invalid` attribute.
 
 ## `ariaLive`
 
@@ -908,11 +1140,15 @@ ariaInvalid : AriaInvalid -> Attribute msg
 ariaLive : AriaLive -> Attribute msg
 ```
 
+`ariaLive urgency` — the `aria-live` attribute.
+
 ## `ariaCurrent`
 
 ```ipe
 ariaCurrent : AriaCurrent -> Attribute msg
 ```
+
+`ariaCurrent which` — the `aria-current` attribute.
 
 ## `ariaHaspopup`
 
@@ -920,11 +1156,15 @@ ariaCurrent : AriaCurrent -> Attribute msg
 ariaHaspopup : AriaHaspopup -> Attribute msg
 ```
 
+`ariaHaspopup kind` — the `aria-haspopup` attribute.
+
 ## `ariaValuemin`
 
 ```ipe
 ariaValuemin : Int -> Attribute msg
 ```
+
+`ariaValuemin n` — the `aria-valuemin` attribute.
 
 ## `ariaValuemax`
 
@@ -932,15 +1172,21 @@ ariaValuemin : Int -> Attribute msg
 ariaValuemax : Int -> Attribute msg
 ```
 
+`ariaValuemax n` — the `aria-valuemax` attribute.
+
 ## `ariaValuenow`
 
 ```ipe
 ariaValuenow : Int -> Attribute msg
 ```
 
+`ariaValuenow n` — the `aria-valuenow` attribute.
+
 ## `ariaValuetext`
 
 ```ipe
 ariaValuetext : String -> Attribute msg
 ```
+
+`ariaValuetext s` — the `aria-valuetext` attribute.
 

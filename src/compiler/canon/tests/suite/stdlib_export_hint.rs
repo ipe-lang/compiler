@@ -25,20 +25,31 @@ fn run(imports: &str, decl: &str) -> DResult<()> {
     .map(|_| ())
 }
 
-/// The hint of the IPE-N0005 refusal: `Some(None)` for a refusal naming no
-/// other module, `None` when the program is not refused with IPE-N0005.
-fn hint(imports: &str, decl: &str) -> Option<Option<(String, String)>> {
+/// What the IPE-N0005 refusal of a program says about the missing member.
+#[derive(Debug, PartialEq, Eq)]
+enum Hint {
+    /// The program is not refused with IPE-N0005.
+    NotRefused,
+    /// The refusal names no other module.
+    NoHome,
+    /// The refusal names this module and the qualifier its import binds.
+    Home(String, String),
+}
+
+fn hint(imports: &str, decl: &str) -> Hint {
     match run(imports, decl) {
         Err(Diagnostic::Name {
             msg: NameError::NoSuchMember { elsewhere, .. },
             ..
-        }) => Some(elsewhere.map(|home| (home.module.into(), home.qualifier.into()))),
-        _ => None,
+        }) => elsewhere.map_or(Hint::NoHome, |home| {
+            Hint::Home(home.module.into(), home.qualifier.into())
+        }),
+        _ => Hint::NotRefused,
     }
 }
 
-fn home(module: &str, qualifier: &str) -> Option<Option<(String, String)>> {
-    Some(Some((module.to_owned(), qualifier.to_owned())))
+fn home(module: &str, qualifier: &str) -> Hint {
+    Hint::Home(module.to_owned(), qualifier.to_owned())
 }
 
 #[test]
@@ -65,13 +76,13 @@ fn a_type_of_one_module_names_it() {
 #[test]
 fn a_member_no_module_exports_names_none() {
     let got = hint("import Ipe.Crypto", "x =\n    Crypto.zzzNothing");
-    assert_eq!(got, Some(None));
+    assert_eq!(got, Hint::NoHome);
 }
 
 #[test]
 fn a_member_two_modules_export_names_none() {
     let got = hint("import Ipe.Crypto", "x =\n    Crypto.map");
-    assert_eq!(got, Some(None));
+    assert_eq!(got, Hint::NoHome);
 }
 
 #[test]
@@ -80,7 +91,7 @@ fn an_already_imported_module_is_not_offered() {
         "import Ipe.Crypto\nimport Ipe.Jwt as Tokens",
         "x =\n    Crypto.notBefore",
     );
-    assert_eq!(got, Some(None));
+    assert_eq!(got, Hint::NoHome);
 }
 
 #[test]

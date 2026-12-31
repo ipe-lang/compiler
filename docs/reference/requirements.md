@@ -20,6 +20,10 @@ The versions Ipê is built with and requires at runtime, split into two kinds: a
 | SQLite | `3.35` |
 | PostgreSQL | `9.5` |
 
+## Web client
+
+A web app's browser client also needs the `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`) and `wasm-bindgen` `0.2.126` exactly (`cargo install wasm-bindgen-cli --version 0.2.126 --locked`). `ipe health` checks both.
+
 ## Target toolchains
 
 A static build (`--static`) produces a fully static Linux binary for one of the targets below. Each target needs its Rust standard library and a C compiler that targets musl, because the default dependency graph compiles C code. Every build, static or not, also needs the host's own C toolchain.

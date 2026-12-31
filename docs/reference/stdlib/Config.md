@@ -80,6 +80,12 @@ string : Decoder String
 int : Decoder Int
 ```
 
+`int` decodes a whole number in the 64-bit `Int` range.  A number written
+with a decimal point or an exponent (`1000.0`, `1e3`) decodes when it is
+whole and its magnitude is below `2^53`.  A fraction, a number outside the
+`Int` range and a larger number in that form are decode errors, each with its
+own message.
+
 ## `float`
 
 ```ipe

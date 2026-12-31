@@ -383,6 +383,10 @@ impl CtorVars {
 /// Render a canon-level [`ipe_canon::ast::Type`] (a constructor's declared
 /// argument or an alias body) into a stable signature string, α-canonicalising
 /// its variables.
+///
+/// # Errors
+/// [`Diagnostic::CompilerBug`] when a symbol of `ty` has no backing string in
+/// `interner`.
 pub fn type_signature(
     ty: &ipe_canon::ast::Type,
     interner: &ipe_intern::Interner,

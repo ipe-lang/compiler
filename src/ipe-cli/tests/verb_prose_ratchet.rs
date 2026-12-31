@@ -258,10 +258,20 @@ fn bare_verb(rest: &str) -> bool {
 }
 
 /// Whether `rest` is `release` and blanks followed by a word not its verb.
+///
+/// A capitalized word past a run of two or more blanks is the description
+/// column of a command listing, not an argument: every verb is lowercase.
 fn foreign_release_word(rest: &str) -> bool {
-    let Some(tail) = rest.strip_prefix("release").and_then(after_blanks) else {
+    let Some(gap) = rest.strip_prefix("release") else {
         return false;
     };
+    let Some(tail) = after_blanks(gap) else {
+        return false;
+    };
+    let blanks = gap.len().saturating_sub(tail.len());
+    if blanks >= 2 && tail.starts_with(|c: char| c.is_ascii_uppercase()) {
+        return false;
+    }
     let end = tail
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
         .unwrap_or(tail.len());
@@ -456,6 +466,8 @@ fn a_bare_verb_in_prose_is_reported() {
         "`ipe` build --target wasm",
         "`ipe` exec",
         "$IPE release  src/Main.ipe",
+        "ipe release  publish",
+        "ipe release The artifact",
         "ipe dev run src/Main.ipe",
         "ipe release build src/Main.ipe",
     ] {
@@ -508,6 +520,7 @@ fn a_grouped_verb_is_not_reported() {
         "${IPEC_BIN} release run dist/app",
         "ipe  dev  build",
         "ipe release  build",
+        "    ipe release  The production artifact — build, run, or eject it.",
         "$RECIPE build",
         "$PIPELINE run",
         "$CARGO build",

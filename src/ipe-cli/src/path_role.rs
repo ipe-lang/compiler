@@ -15,7 +15,7 @@ macro_rules! path_roles {
 
         impl PathRole {
             /// Every role, in declaration order.
-            pub const ALL: [Self; [$(Self::$role),+].len()] = [$(Self::$role),+];
+            pub const ALL: [Self; [$(PathRole::$role),+].len()] = [$(PathRole::$role),+];
         }
     };
 }

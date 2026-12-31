@@ -4,9 +4,43 @@
 
 [Back to stdlib index](../stdlib.md)
 
+`Ipe.Test` — write tests as ordinary Ipê values.
+
+A test is a name and a function returning a `TestResult`. Group tests with
+`suite`, decide each one with an assertion (`equal`, `notEqual`, `ok`,
+`err`, `expectErr`, `isTrue`, `isFalse`), and make `runMain` the program's
+`main`: it prints each failure and the pass count, and exits with status 1
+when any test fails. A project's tests live in `tests/Main.ipe` and run with
+`ipe test`.
+
+`fuzz` checks a property on many values drawn by an `Ipe.Test.Fuzz` fuzzer
+and reports the smallest failing one. To do `runMain`'s two steps apart,
+`run` evaluates a list of tests into `( name, result )` pairs, and
+`summarise` prints the report and yields whether every test passed.
+
+```ipe
+import Ipe.Test as Test exposing (Test)
+
+tests : List Test
+tests =
+    [ Test.suite "arithmetic"
+        [ Test.test "adds" (\_ -> Test.equal 4 (2 + 2))
+        , Test.test "compares" (\_ -> Test.isTrue (3 > 2))
+        ]
+    ]
+
+main : Task Error ()
+main =
+    Test.runMain tests
+```
+
 ## `Test`
 
+A single test or a named group of tests; build one with `test` or `suite`.
+
 ## `TestResult`
+
+The outcome of one test: `Passed`, or `Failed` with the reason.
 
 ## `test`
 
@@ -14,11 +48,18 @@
 test : String -> (() -> TestResult) -> Test
 ```
 
+`test name thunk` — a single test. `thunk` runs when the test does and
+returns the outcome of an assertion, as in
+`test "adds" (\_ -> equal 4 (2 + 2))`.
+
 ## `suite`
 
 ```ipe
 suite : String -> List Test -> Test
 ```
+
+`suite name tests` — group tests under `name`. A failure is reported as
+`name > test name`, and suites may nest.
 
 ## `fuzz`
 
@@ -57,16 +98,28 @@ failing run, so `{ runs = 1, seed = Just thatSeed }` replays it.
 pass : TestResult
 ```
 
+A passing result, for a check that no assertion expresses.
+
 ## `fail`
 
 ```ipe
 fail : String -> TestResult
 ```
 
+`fail reason` — a failing result that reports `reason`.
+
 ## `equal`
 
 ```ipe
 equal : equatable -> equatable -> TestResult
+```
+
+`equal expected actual` — pass when the two values are equal. The value you
+expect comes first; a failure reads `expected <expected> but got <actual>`.
+
+```ipe
+equal 4 (List.sum [ 1, 3 ]) --> Passed
+equal 3 4 --> Failed "expected 3 but got 4"
 ```
 
 ## `notEqual`
@@ -75,17 +128,25 @@ equal : equatable -> equatable -> TestResult
 notEqual : equatable -> equatable -> TestResult
 ```
 
+`notEqual unexpected actual` — pass when the two values differ; a failure
+reports the value both sides had.
+
 ## `ok`
 
 ```ipe
 ok : Result e a -> TestResult
 ```
 
+`ok result` — pass when `result` is `Ok`; a failure reports the error.
+
 ## `err`
 
 ```ipe
 err : Result e a -> TestResult
 ```
+
+`err result` — pass when `result` is `Err`; a failure reports the `Ok`
+value. Use `expectErr` to also check the kind of error.
 
 ## `expectErr`
 
@@ -102,11 +163,15 @@ kind (or the unexpected `Ok`) on failure.
 isTrue : Bool -> TestResult
 ```
 
+`isTrue b` — pass when `b` is `True`.
+
 ## `isFalse`
 
 ```ipe
 isFalse : Bool -> TestResult
 ```
+
+`isFalse b` — pass when `b` is `False`.
 
 ## `kindName`
 
@@ -122,11 +187,16 @@ Render an `ErrorKind` as its stable variant name (`"Io"`, `"Network"`, …).
 run : List Test -> List ( String, TestResult )
 ```
 
+`run tests` — run every test and return each full name with its outcome,
+without printing anything.
+
 ## `runWithPrefix`
 
 ```ipe
 runWithPrefix : String -> List Test -> List ( String, TestResult )
 ```
+
+`runWithPrefix prefix tests` — `run`, with `prefix` before every name.
 
 ## `summarise`
 
@@ -134,9 +204,15 @@ runWithPrefix : String -> List Test -> List ( String, TestResult )
 summarise : List ( String, TestResult ) -> Task Error Bool
 ```
 
+`summarise results` — print each failure and the pass count, and return
+`True` when every test passed.
+
 ## `runMain`
 
 ```ipe
 runMain : List Test -> Task Error ()
 ```
+
+`runMain tests` — run the tests, print the report, and exit with status 0
+when all pass and 1 otherwise. Use it as a test program's `main`.
 

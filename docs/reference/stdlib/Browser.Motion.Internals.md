@@ -24,7 +24,7 @@ The ONE closed OUTBOUND port type.
 
 The NARROW closed INBOUND port type — deliberately NOT the app's internal
 `Msg`. Every variant the browser can push is enumerated, so the fold in the
-high-level layer is EXHAUSTIVE and an unavailability can never be silently
+high-level layer is exhaustive and an unavailability can never be silently
 dropped.
 
   * `Reading accelX accelY accelZ rotAlpha rotBeta rotGamma` — a

@@ -8,15 +8,15 @@ struct Stated {
     declaration: &'static str,
 }
 
-const WEB_PAGE: &str = include_str!("../../stdlib/kernel-docs/Web.ipe");
-const WS_PAGE: &str = include_str!("../../stdlib/kernel-docs/Ws.ipe");
-const SERVER_PAGE: &str = include_str!("../../stdlib/kernel-docs/Server.ipe");
-const CRYPTO_PAGE: &str = include_str!("../../stdlib/Ipe/Crypto.ipe");
-const WEB_TUNING: &str = include_str!("../../runtime/rust/src/env_registry/web_tuning.rs");
-const WEB_RUNTIME: &str = include_str!("../../runtime/rust/src/web/mod.rs");
-const SERVER_RUNTIME: &str = include_str!("../../runtime/rust/src/server.rs");
-const JWT_RUNTIME: &str = include_str!("../../runtime/rust/src/jwt.rs");
-const CRYPTO_RUNTIME: &str = include_str!("../../runtime/rust/src/crypto_core.rs");
+const WEB_PAGE: &str = include_str!("../../../stdlib/kernel-docs/Web.ipe");
+const WS_PAGE: &str = include_str!("../../../stdlib/kernel-docs/Ws.ipe");
+const SERVER_PAGE: &str = include_str!("../../../stdlib/kernel-docs/Server.ipe");
+const CRYPTO_PAGE: &str = include_str!("../../../stdlib/Ipe/Crypto.ipe");
+const WEB_TUNING: &str = include_str!("../../../runtime/rust/src/env_registry/web_tuning.rs");
+const WEB_RUNTIME: &str = include_str!("../../../runtime/rust/src/web/mod.rs");
+const SERVER_RUNTIME: &str = include_str!("../../../runtime/rust/src/server.rs");
+const JWT_RUNTIME: &str = include_str!("../../../runtime/rust/src/jwt.rs");
+const CRYPTO_RUNTIME: &str = include_str!("../../../runtime/rust/src/crypto_core.rs");
 
 const STATED: &[Stated] = &[
     Stated {

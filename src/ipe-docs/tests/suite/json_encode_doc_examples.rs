@@ -3,7 +3,7 @@
 
 use ipe_runtime_rust::json::{json_enc_encode, json_enc_list, json_enc_object, json_enc_string};
 
-const PAGE: &str = include_str!("../../stdlib/kernel-docs/JsonEnc.ipe");
+const PAGE: &str = include_str!("../../../stdlib/kernel-docs/JsonEnc.ipe");
 
 /// The module comment, without its `--` markers.
 fn module_comment() -> String {

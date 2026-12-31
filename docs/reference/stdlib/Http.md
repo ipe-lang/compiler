@@ -4,83 +4,67 @@
 
 [Back to stdlib index](../stdlib.md)
 
-Ipe.Http — outbound HTTP client.
+`Ipe.Http` — call other services over HTTP and HTTPS.
 
-`get` / `post` / `request` are effects (Task Error HttpResponse). The
-runtime (`ipe_runtime::http_client`) is the PARSE boundary: it validates
-the URL, enforces the SSRF guard, body cap, timeout floor, and error
-redaction. These records are transport DTOs carried to that boundary;
-downstream code MUST NOT re-validate.
+A request is a `Task Error HttpResponse`: nothing is sent until the program
+runs the task, and every way it can fail arrives as a typed `Error`. Use
+`get` and `post` for the common cases; build an `HttpRequest` with
+`defaultRequest` and the `with*` functions when you need another method,
+headers, a timeout or a redirect policy, then send it with `request`.
 
-A response body past `IPE_HTTP_MAX_BODY_BYTES`, or a redirect chain past its
-`FollowRedirects` maximum, fails with a `LimitExceeded` error.
+Targets are typed: `get`, `post` and `defaultRequest` take an `Ipe.Url.Url`,
+so a raw string is parsed once, with `Url.fromString`, before anything is
+sent. Only `http` and `https` are accepted.
 
-A response body is the exact text the server sent: bytes that are not UTF-8
-fail with a `Decode` error on any status, naming the byte offset, never the
-bytes. A streamed body delivers each character whole, even when the network
-splits it across reads.
+```ipe
+import Ipe.Http as Http
+import Ipe.Io as Io
+import Ipe.Url as Url
 
-Dial rule: a URL with `\` anywhere, or `@` in its path or fragment, is
-refused (its credentials could run into the host) — write `@` as `%40`.
-An `@` in the query is allowed, but an error for that URL then withholds
-the host.
+printStatus : String -> Task Error ()
+printStatus raw =
+    case Url.fromString raw of
+        Ok url ->
+            Http.get url
+                |> Task.andThen (\response -> Io.println (String.fromInt response.status))
 
-Request TARGETS are the typed `Ipe.Url.Url`, not a raw `String` — at EVERY
-entry point. The one-shot senders `get` / `post` take a `Url`; the primary
-constructor `defaultRequest` and the retarget setter `withUrl` take an
-already-sealed `Url` (parsed exactly once at `Url.fromString`) and narrow
-its scheme to `http`/`https` at THIS API layer, returning `Err` on any
-other scheme. The narrowing is fail-closed BY CONSTRUCTION: a
-builder-assembled request whose scheme is not `http(s)` cannot be built,
-so it is rejected even when the runtime SSRF guard is disabled in
-development — the runtime scheme allowlist is defence-in-depth, never the
-only line. `defaultRequestFromString` is the MARKED raw-string boundary:
-it runs `Url.fromString` and returns `Result`, so a raw string is an
-explicit parse-at-the-boundary, never a silent stringly default. There is
-no unmarked `String` request-target path: a caller reaches `get` / `post`
-only by first passing a raw string through `Url.fromString`, which validates
-it and returns a `Result`.
+        Err e ->
+            Task.fail e
+```
 
-`HttpMethod` is a closed ADT — make-invalid-states-unrepresentable for
-HTTP verbs. `methodFromString` is the single typed parse boundary for
-inbound method strings (e.g. parsed from a server request line);
-`methodToString` recovers the canonical uppercase string for logging or
-forwarding. Unknown verbs surface as `Nothing` at the parse boundary,
-never as a silent default.
+What the program is protected from:
 
-Every function here is kernel-backed (resolved by qualifier to a
-`ipe_runtime::http_client` fn); the Ipê bodies below mirror that behaviour
-for reading, but the AUTHORITATIVE scheme-narrowing implementation is the
-runtime `narrow_http_scheme` the kernels call — the two cannot diverge
-because the kernel path, not these bodies, is what lowers.
-
-`parseQuery` is pure: trims a leading `?`, splits on `&`/`=`, decodes each
-key and value under the form grammar (`+` is a space), first-key-wins, and
-returns a `Dict String String`. A malformed escape or invalid UTF-8 refuses
-the whole query with an `InvalidInput` error; more than 1024 pairs, with a
-`LimitExceeded` error.
-
-Builders (`defaultRequest` / `with*`) are pure Ipe. `withHeader`
-cons-prepends `(k, v)` onto `req.headers`, so the most-recently-added
-header is first in the list.
+  * A status such as 404 or 500 is a normal `HttpResponse`; check `status`.
+  * The body is the exact text the server sent. Bytes that are not UTF-8 fail
+    with a `Decode` error naming the byte offset.
+  * A body longer than `IPE_HTTP_MAX_BODY_BYTES`, or a redirect chain longer
+    than the request allows, fails with `LimitExceeded`.
+  * Requests to loopback, private-network and link-local addresses are
+    refused, except in a development run with no exposed listener. Set
+    `IPE_HTTP_DENY_PRIVATE=1` to refuse them there too.
+  * A URL with `\` anywhere, or `@` in its path or fragment, is refused
+    because its credentials could run into the host: write `@` as `%40`. An
+    `@` in the query is allowed, but an error for that URL then leaves out
+    the host.
 
 ## `HttpMethod`
 
-Closed set of HTTP methods.  Use constructors directly in client code;
-use `methodFromString` only at inbound parse boundaries (e.g. routing
-layers that receive a raw method string from the network).
+The HTTP method of a request. Write the constructor directly; use
+`methodFromString` for a method name that arrives as text.
 
 ## `HttpRequest`
 
+A request ready to send with `request`. Build one with `defaultRequest`;
+`timeout` is in milliseconds.
+
 ## `HttpResponse`
+
+What the server answered: the status code, the body text and the headers.
 
 ## `RedirectPolicy`
 
-Redirect behaviour for an outbound request.  `NoRedirects` prevents all
-redirects; `FollowRedirects n` follows up to `n` hops (negative values are
-clamped to 0 at the runtime boundary).  Replaces the coupled
-`followRedirects : Bool` / `maxRedirects : Int` pair, making the
-"don't follow but here's a max count" contradiction unrepresentable.
+Whether a request follows redirects. `NoRedirects` follows none;
+`FollowRedirects n` follows up to `n` (a negative `n` counts as 0).
 
 ## `defaultRequest`
 
@@ -88,12 +72,16 @@ clamped to 0 at the runtime boundary).  Replaces the coupled
 defaultRequest : Url -> Result Error HttpRequest
 ```
 
-`defaultRequest url` — the primary request constructor. Takes an
-already-sealed typed `Url` (parsed once at `Url.fromString`), narrows its
-scheme to `http`/`https` at this API layer, and carries the single
-canonical serialization (`Url.toString`) as the transport target — the
-runtime never re-parses a fresh string to reconstruct it. Fails closed
-(`Err`) on any non-`http(s)` scheme. There is no unmarked `String` default.
+A GET request to `url`: no body, no headers, a 30-second timeout and up to
+10 redirects. A URL whose scheme is not `http` or `https` is an `Err`.
+
+```ipe
+timeoutOf : HttpRequest -> Int
+timeoutOf req =
+    req.timeout
+
+Result.map timeoutOf (Http.defaultRequestFromString "https://example.com") --> Ok 30000
+```
 
 ## `defaultRequestFromString`
 
@@ -101,11 +89,9 @@ runtime never re-parses a fresh string to reconstruct it. Fails closed
 defaultRequestFromString : String -> Result Error HttpRequest
 ```
 
-`defaultRequestFromString raw` — the MARKED parse-at-the-boundary helper
-for a raw string target. It runs `Url.fromString` (the ONE parse of the
-string) and then the same scheme narrowing, returning `Result` so a raw
-string is an EXPLICIT parse boundary, never a silent stringly default. A
-relative / scheme-less / non-`http(s)` string is a typed `Err`.
+`defaultRequest` for a URL still written as text: it parses the string with
+`Url.fromString`, then builds the request. A relative, unparseable or
+non-`http(s)` string is an `Err`.
 
 ## `get`
 
@@ -113,12 +99,7 @@ relative / scheme-less / non-`http(s)` string is a typed `Err`.
 get : Url -> Task Error HttpResponse
 ```
 
-`get url` — outbound GET. Takes an already-sealed typed `Url` (parsed once
-at `Url.fromString`, the single SSRF parse boundary): a caller must
-`Url.fromString` and handle the `Result` before calling, so a scheme-confused
-or unparseable target can never reach the request. The runtime SSRF floor
-(per-hop scheme allowlist + private-IP resolver) is unchanged — this typed
-argument is defence-in-depth at the API boundary, not a replacement for it.
+`get url` sends a GET request.
 
 ## `methodFromString`
 
@@ -126,10 +107,13 @@ argument is defence-in-depth at the API boundary, not a replacement for it.
 methodFromString : String -> Maybe HttpMethod
 ```
 
-`methodFromString s` — the single typed parse boundary for inbound method
-strings.  Returns `Just` the matching constructor for the seven standard
-verbs (case-insensitive); returns `Nothing` for any unrecognised string.
-Never silently defaults.
+The method named by a string, ignoring case; `Nothing` for anything but the
+seven methods of `HttpMethod`.
+
+```ipe
+Http.methodFromString "post" --> Just Post
+Http.methodFromString "TRACE" --> Nothing
+```
 
 ## `methodToString`
 
@@ -137,9 +121,11 @@ Never silently defaults.
 methodToString : HttpMethod -> String
 ```
 
-`methodToString m` — the canonical uppercase string for `m`
-(e.g. `Get` → `"GET"`).  Use for logging or forwarding; the request
-runtime converts `HttpMethod` to the reqwest `Method` internally.
+The method's upper-case name.
+
+```ipe
+Http.methodToString Delete --> "DELETE"
+```
 
 ## `parseQuery`
 
@@ -147,12 +133,16 @@ runtime converts `HttpMethod` to the reqwest `Method` internally.
 parseQuery : String -> Result Error (Dict String String)
 ```
 
-Decode a form-encoded query string into its key/value pairs.
+Decode a form-encoded query string into its key/value pairs. A leading `?`
+is dropped, `+` means a space, and a repeated key keeps its first value.
 
-A leading `?` is dropped and a repeated key keeps its first value. Returns
-an `InvalidInput` error when any key or value holds a malformed
-percent-escape or decodes to invalid UTF-8, and a `LimitExceeded` error when
-the query carries more than 1024 pairs — there is no partial result.
+A malformed percent-escape, or bytes that are not UTF-8, refuse the whole
+query with an `InvalidInput` error; more than 1024 pairs, with a
+`LimitExceeded` error. There is no partial result.
+
+```ipe
+Http.parseQuery "?q=two+words&page=1" --> Ok (Dict.fromList [ ( "q", "two words" ), ( "page", "1" ) ])
+```
 
 ## `post`
 
@@ -160,8 +150,7 @@ the query carries more than 1024 pairs — there is no partial result.
 post : Url -> String -> Task Error HttpResponse
 ```
 
-`post url body` — outbound POST. Takes an already-sealed typed `Url` (see
-`get`) and a request body. The runtime SSRF floor is unchanged.
+`post url body` sends a POST request with `body`.
 
 ## `request`
 
@@ -169,11 +158,16 @@ post : Url -> String -> Task Error HttpResponse
 request : HttpRequest -> Task Error HttpResponse
 ```
 
+`request req` sends a request built with `defaultRequest` and the `with*`
+functions.
+
 ## `withBody`
 
 ```ipe
 withBody : String -> HttpRequest -> HttpRequest
 ```
+
+Set the request body.
 
 ## `withHeader`
 
@@ -181,11 +175,16 @@ withBody : String -> HttpRequest -> HttpRequest
 withHeader : String -> String -> HttpRequest -> HttpRequest
 ```
 
+`withHeader name value req` adds a header. A name may repeat, and every
+header is sent; `headers` lists the most recently added first.
+
 ## `withMethod`
 
 ```ipe
 withMethod : HttpMethod -> HttpRequest -> HttpRequest
 ```
+
+Set the request method.
 
 ## `withRedirects`
 
@@ -193,10 +192,8 @@ withMethod : HttpMethod -> HttpRequest -> HttpRequest
 withRedirects : RedirectPolicy -> HttpRequest -> HttpRequest
 ```
 
-Set the redirect policy for a request.  `withRedirects NoRedirects`
-prevents all redirects; `withRedirects (FollowRedirects n)` follows up to
-`n` hops, and the hop past them fails the request with a `LimitExceeded`
-error.
+Set the redirect policy. One redirect past the `FollowRedirects` count
+fails the request with a `LimitExceeded` error.
 
 ## `withTimeout`
 
@@ -204,17 +201,11 @@ error.
 withTimeout : Duration -> HttpRequest -> HttpRequest
 ```
 
-`withTimeout span req` — override the request timeout. Takes a typed
-`Ipe.Duration` (e.g. `Duration.seconds 5`) so a caller names the unit at the
-call site and a negative span is not representable; the raw milliseconds are
-unwrapped into the transport DTO for the runtime, exactly as
-`WebSocket.withTimeout` / `Cache.withTTL` do.
-
-The runtime admits a deadline from 1 millisecond to 10 minutes and refuses
-the request with an `InvalidInput` error otherwise: `Duration.zero` is
-refused (it never means "no deadline" or "the default"), and a span past
-10 minutes is refused rather than cut down.  `Http.Stream.open` does not
-read this field: a stream is bounded by its idle ceiling instead.
+Set how long the request may take, for example
+`withTimeout (Duration.seconds 5)`. Sending refuses a span under 1
+millisecond or over 10 minutes with an `InvalidInput` error;
+`Duration.zero` never means "no deadline". `Http.Stream.open` ignores this
+setting.
 
 ## `withUrl`
 
@@ -222,8 +213,6 @@ read this field: a stream is bounded by its idle ceiling instead.
 withUrl : Url -> HttpRequest -> Result Error HttpRequest
 ```
 
-`withUrl url req` — retarget an existing request to a typed `Url`. Like
-`defaultRequest`, it re-narrows the scheme to `http`/`https` at the API
-layer (fail-closed) and carries the single canonical serialization, so a
-retarget cannot smuggle a non-`http(s)` scheme past the guard-off dev path.
+Send the request to another URL. As in `defaultRequest`, a scheme other
+than `http` or `https` is an `Err`.
 

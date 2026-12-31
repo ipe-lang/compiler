@@ -24,15 +24,12 @@ Fail-closed by construction:
   * NO `Chunk` frame is emitted after the session closes: the JS sink flips a
     one-way `active` flag on `Stop` (and on any host-side track end) before
     releasing the tracks, so a late `ondataavailable` is dropped at the sink.
-  * consent is fail-closed: importing this module discloses `js-port:recorder`,
-    which only the top-level app's `[capabilities] accepts` set can grant.
-    getUserMedia additionally needs the OS camera + microphone usage
-    descriptions, which the packager DERIVES from that same grant.
+  * `getUserMedia` additionally needs the OS camera and microphone usage
+    descriptions, which the packager derives from the capability grant below.
 
-Importing this reserved `Ipe.Browser.<Api>` module discloses `js-port:recorder`
-(import-derived, keyed on the canonical `Ipe.Browser.Recorder` path prefix via
-`WebCapability::for_browser_module`, alias-immune); only the top-level app's
-`[capabilities] accepts` set can grant it.
+Importing this module makes the program need the `js-port:recorder`
+capability, which only the application can grant, in `capabilities.accepts`
+in `package.ipe`.
 
 The two layers:
 
@@ -41,7 +38,7 @@ The two layers:
   * this module is the high-level layer: `startAudio` / `startVideo` open the
     session (returning a typed opaque `Recording` handle), `stop` closes it,
     and `chunks` is the inbound subscription folding the narrow `JsMsg` into a
-    typed `Frame`. The inbound `case` is EXHAUSTIVE: a denial or an
+    typed `Frame`. The inbound `case` is exhaustive: a denial or an
     unavailability becomes a typed `Frame`, never a silently dropped frame.
 
 ## `Recording`
@@ -88,7 +85,8 @@ an absent API closes the session with a typed `Denied` / `Unavailable` frame
 rather than a throw.
 
 Importing this module discloses `js-port:recorder`; the app must grant it with
-`accepts = [ JsPort Recorder ]` under [capabilities] in package.ipe.
+`accepts = [ JsPort Recorder ]` in the
+`capabilities` record of `package.ipe`.
 
 ## `startVideo`
 
@@ -106,7 +104,8 @@ denied permission or an absent API closes the session with a typed `Denied` /
 `Unavailable` frame rather than a throw.
 
 Importing this module discloses `js-port:recorder`; the app must grant it with
-`accepts = [ JsPort Recorder ]` under [capabilities] in package.ipe.
+`accepts = [ JsPort Recorder ]` in the
+`capabilities` record of `package.ipe`.
 
 ## `stop`
 
@@ -133,6 +132,6 @@ chunks : (Frame -> msg) -> Sub.Sub msg
 
 The decoder IS the security gate: every inbound value runs through the total,
 bounded seal decoder for the narrow `JsMsg`; a malformed / mismatched frame is
-dropped whole. A decoded `JsMsg` is folded EXHAUSTIVELY into a `Frame` — every
+dropped whole. A decoded `JsMsg` is folded into a `Frame` — every
 variant is covered, so no recorder frame can ever be silently dropped.
 
