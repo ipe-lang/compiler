@@ -686,6 +686,18 @@ fn decoder_released_generics<'s>(sig: impl IntoIterator<Item = &'s IrType>) -> B
         .collect()
 }
 
+/// What a reference's solved type instantiates one callee generic with.
+#[derive(Default)]
+struct GenericSites {
+    /// Every type the generic takes.
+    types: Vec<IrType>,
+    /// The first runtime struct met by a generic record template or row variable of the callee.
+    ///
+    /// The emitted generic takes a synthesised struct (or its field witnesses),
+    /// never a runtime struct, so such a reference cannot build.
+    folded: Option<IrType>,
+}
+
 /// Collect into `out` every type the generic `target` of `sig` is instantiated with at `site`.
 ///
 /// Walks `sig` alongside `site` through the shapes they share. A function pairs
@@ -702,13 +714,16 @@ fn generic_instances(
     sig: &IrType,
     target: Symbol,
     site: &IrType,
-    out: &mut Vec<IrType>,
+    out: &mut GenericSites,
 ) -> bool {
     if !ir_type_mentions_generic(sig, target) {
         return true;
     }
     if matches!(sig, IrType::Generic(_) | IrType::RowGeneric(_)) {
-        out.push(site.clone());
+        if matches!(sig, IrType::RowGeneric(_)) && nominal_record_fields(site, interner).is_some() {
+            out.folded.get_or_insert_with(|| site.clone());
+        }
+        out.types.push(site.clone());
         return true;
     }
     match (sig, site) {
@@ -717,6 +732,7 @@ fn generic_instances(
                 .is_some_and(|cb| generic_instances(interner, ca, target, cb, out))
         }),
         (IrType::Record(a), _) => nominal_record_fields(site, interner).is_some_and(|fields| {
+            out.folded.get_or_insert_with(|| site.clone());
             a.len() == fields.len()
                 && a.iter().all(|(field, ca)| {
                     let name = interner.resolve(*field);
@@ -746,6 +762,99 @@ fn generic_instances(
             pairs.all(|(ca, cb)| generic_instances(interner, ca, target, cb, out))
         }),
     }
+}
+
+/// A union's generic record field whose names and concrete field types a runtime struct has.
+struct FoldedCtorTemplate<'a> {
+    union: &'a EnumDef,
+    /// The record field type, naming the union's type parameters.
+    record: &'a IrType,
+    /// The runtime struct the record becomes at some instance.
+    folded: IrType,
+}
+
+/// Every node of `ty`: itself, its record fields and its positional children.
+fn ir_type_nodes(ty: &IrType) -> Vec<&IrType> {
+    let mut pending = vec![ty];
+    let mut nodes = Vec::new();
+    while let Some(node) = pending.pop() {
+        nodes.push(node);
+        if let IrType::Record(fields) = node {
+            pending.extend(fields.values());
+        } else if let Some(pairs) = ipe_ir::paired_children(node, node) {
+            pending.extend(pairs.map(|(child, _)| child));
+        }
+    }
+    nodes
+}
+
+/// The generic record fields of `types_ir` that a runtime struct can instantiate.
+fn folded_ctor_templates<'a>(
+    interner: &Interner,
+    types_ir: &'a [TypeDef],
+) -> Vec<FoldedCtorTemplate<'a>> {
+    let mut templates = Vec::new();
+    for TypeDef::Enum(union) in types_ir {
+        let generic = |ty: &IrType| {
+            union
+                .type_params
+                .iter()
+                .any(|param| ir_type_mentions_generic(ty, *param))
+        };
+        for field in union.variants.iter().flat_map(|variant| &variant.fields) {
+            for record in ir_type_nodes(field) {
+                let IrType::Record(fields) = record else {
+                    continue;
+                };
+                if !generic(record) {
+                    continue;
+                }
+                for folded in record_shapes::FOLDED_STRUCTS {
+                    let matches = nominal_record_fields(&folded, interner).is_some_and(|nominal| {
+                        nominal.len() == fields.len()
+                            && fields.iter().all(|(name, ty)| {
+                                let name = interner.resolve(*name);
+                                nominal.iter().any(|(n, nominal_ty)| {
+                                    Some(*n) == name && (generic(ty) || ty == nominal_ty)
+                                })
+                            })
+                    });
+                    if matches {
+                        templates.push(FoldedCtorTemplate {
+                            union,
+                            record,
+                            folded,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    templates
+}
+
+/// The union and runtime struct of the first template that some union instance in `ty` folds.
+fn folded_ctor_instance<'a>(
+    interner: &Interner,
+    templates: &'a [FoldedCtorTemplate<'_>],
+    ty: &IrType,
+) -> Option<(Symbol, &'a IrType)> {
+    ir_type_nodes(ty).into_iter().find_map(|node| {
+        let IrType::Enum { home, name, args } = node else {
+            return None;
+        };
+        templates
+            .iter()
+            .filter(|t| t.union.home == *home && t.union.name == *name)
+            .find(|t| {
+                t.union.type_params.iter().zip(args).all(|(param, arg)| {
+                    let mut sites = GenericSites::default();
+                    generic_instances(interner, t.record, *param, &t.folded, &mut sites)
+                        && sites.types.iter().all(|taken| taken == arg)
+                })
+            })
+            .map(|t| (*name, &t.folded))
+    })
 }
 
 /// The arguments and result of `ty`, if it is a function of at least one argument on any carrier.
@@ -919,7 +1028,7 @@ fn reject_user_decoder_function_release(
                 )))
                 .collect();
             for target in released {
-                let mut found: Vec<IrType> = Vec::new();
+                let mut found = GenericSites::default();
                 for (sig, site) in &slots {
                     if let Some(SiteSlot::Lowered(site) | SiteSlot::Unlowered(_, Some(site))) = site
                         && !generic_instances(interner, sig, target, site, &mut found)
@@ -933,13 +1042,13 @@ fn reject_user_decoder_function_release(
                         ));
                     }
                 }
-                let releases_fn = found.iter().any(|ty| {
+                let releases_fn = found.types.iter().any(|ty| {
                     matches!(
                         ty,
                         IrType::Fun(..) | IrType::SharedFun(..) | IrType::FnOnceChain(..)
                     )
                 });
-                if found.is_empty() || releases_fn {
+                if found.types.is_empty() || releases_fn {
                     return Err((
                         caller.id,
                         unsupported(instance.span, Feature::DecoderFunctionPayload),
@@ -18335,6 +18444,7 @@ impl<'a> Lowerer<'a> {
             funcs.push(func);
         }
         self.reject_fn_in_generic_ctor_field()?;
+        self.reject_folded_ctor_template(&types_ir)?;
         // Externally-invoked roots besides `main` that dead-function elimination
         // must keep (see [`backend_invoked_roots`]).
         let export_roots = backend_invoked_roots(&funcs.iter(), self.interner);
@@ -24655,6 +24765,36 @@ impl<'a> Lowerer<'a> {
             })
     }
 
+    /// Refuse any solved type that instantiates a union's generic record field as a runtime struct.
+    ///
+    /// The field is emitted as a synthesised generic struct, while the same
+    /// field names and types lower to the runtime struct everywhere else, so the
+    /// two never unify in Rust.
+    fn reject_folded_ctor_template(
+        &self,
+        types_ir: &[TypeDef],
+    ) -> Result<(), (Diagnostic, Vec<Symbol>)> {
+        let templates = folded_ctor_templates(self.interner, types_ir);
+        if templates.is_empty() {
+            return Ok(());
+        }
+        for ((home, span), ty) in &self.types.regions {
+            // A type that does not lower is no instance of a lowered union.
+            let Ok(lowered) = self.ir_type_from_ty(ty, *span) else {
+                continue;
+            };
+            if let Some((name, folded)) = folded_ctor_instance(self.interner, &templates, &lowered)
+            {
+                let union = self.interner.resolve(name).unwrap_or("type").into();
+                return Err((
+                    instance_bounds::generic_record_unmet(*span, union, self.interner, folded),
+                    home.clone(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// The top-level `module.name`'s declared type as a generic-slot template:
     /// every free parameter `any` a variable of its own
     /// ([`free_wildcards_as_vars`]). `None` when no type is declared.
@@ -25274,8 +25414,9 @@ impl<'a> Lowerer<'a> {
                 // Thread the literal's solved record shape (field names AND
                 // types) so the backend disambiguates a field-name collision —
                 // two records with the same names but different field types
-                // resolve to their two distinct synthesised structs. Kept only
-                // when it solves to a concrete `IrType::Record`; a still-generic
+                // resolve to their two distinct synthesised structs, and a shape
+                // lowering folds to a runtime struct constructs that struct. A
+                // still-generic
                 // shape inside a polymorphic body is `None`, and the backend
                 // falls back to field-name resolution (which is unambiguous
                 // there, since a generic body shares one struct with every
@@ -25284,7 +25425,10 @@ impl<'a> Lowerer<'a> {
                 let ty = self
                     .region_ty(e.span)
                     .and_then(|ty| self.ir_type_from_ty(ty, e.span).ok())
-                    .filter(|ty| matches!(ty, IrType::Record(_)));
+                    .filter(|ty| {
+                        matches!(ty, IrType::Record(_))
+                            || nominal_record_fields(ty, self.interner).is_some()
+                    });
                 Ok(Expr::Record {
                     fields: lowered,
                     ty,

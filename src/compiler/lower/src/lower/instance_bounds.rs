@@ -535,6 +535,27 @@ pub(super) const fn callee_bound_unmet(
     }
 }
 
+/// The IPE-L0164 refusal of `callee`, whose generic record cannot take the runtime struct `folded`.
+pub(super) fn generic_record_unmet(
+    span: Span,
+    callee: Box<str>,
+    interner: &Interner,
+    folded: &IrType,
+) -> Diagnostic {
+    let fields: Vec<&str> = super::nominal_record_fields(folded, interner)
+        .into_iter()
+        .flatten()
+        .map(|(name, _)| name)
+        .collect();
+    let shape = format!("{{ {} }}", fields.join(", ")).into_boxed_str();
+    callee_bound_unmet(
+        span,
+        callee,
+        CalleeDemand::Generalizes,
+        UnmetLeaf::from(shape),
+    )
+}
+
 /// The IPE-L0167 refusal of the form handler `call` at `span`, naming the refused `field`.
 pub(super) const fn undecodable_form(
     span: Span,
@@ -621,6 +642,23 @@ fn check_instance(
             UnmetLeaf::Unfixed,
         )
     };
+    for (target, _) in bound_vars(callee) {
+        let mut sites = super::GenericSites::default();
+        for (sig, site) in &slots {
+            if let Some(SiteSlot::Lowered(site) | SiteSlot::Unlowered(_, Some(site))) = site {
+                // A shape mismatch is judged below, on the bounded generics.
+                super::generic_instances(env.interner, sig, target, site, &mut sites);
+            }
+        }
+        if let Some(folded) = sites.folded {
+            return Err(generic_record_unmet(
+                instance.span,
+                name(),
+                env.interner,
+                &folded,
+            ));
+        }
+    }
     for (target, bounds) in bound_vars(callee) {
         if bounds.is_unbounded() {
             continue;
@@ -633,14 +671,14 @@ fn check_instance(
                 Some(SiteSlot::Lowered(site) | SiteSlot::Unlowered(_, Some(site))) => site,
                 Some(SiteSlot::Unlowered(_, None)) | None => return Err(unfixed()),
             };
-            let mut found: Vec<IrType> = Vec::new();
+            let mut found = super::GenericSites::default();
             if !super::generic_instances(env.interner, sig, target, site, &mut found) {
                 return Err(super::bug(
                     "ipe_lower::check_user_instances",
                     "a callee instance does not share its callee's signature shape",
                 ));
             }
-            for ty in &found {
+            for ty in &found.types {
                 for bound in Bound::ALL.into_iter().filter(|b| b.in_set(bounds)) {
                     if let Some(refusal) = bound_met_by(env, bound, ty).refusal(instance.span, name)
                     {

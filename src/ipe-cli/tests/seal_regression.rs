@@ -1136,3 +1136,127 @@ fn a_generic_form_helper_refuses_an_undecodable_payload() {
         assert_eq!(diag.code().as_str(), "IPE-L0167", "{name}");
     }
 }
+
+/// Assert that `ipe` refuses `source` with the diagnostic `code`.
+#[track_caller]
+fn assert_refused(name: &str, source: &str, code: &str) {
+    let fixture = write_single(source);
+    let out = out_dir(name);
+    let runtime = e2e_support::require_runtime().into_path_buf();
+    let built = ipe::build_fixture(&fixture, &out, &runtime).map(drop);
+    let Err(CliError::Pipeline { diag, .. }) = built else {
+        assert!(
+            false_marker(),
+            "{name}: expected the {code} refusal, got {built:?}"
+        );
+        return;
+    };
+    assert_eq!(diag.code().as_str(), code, "{name}");
+}
+
+/// A function over a generic record signature, applied to `__ARG__`.
+const GENERIC_RECORD_MAIN: &str = r#"
+module Main exposing (main)
+
+import Ipe.Io as Io
+import Ipe.String as String
+
+__SIG__
+hitCount stats =
+    stats.hits
+
+main =
+    Io.println (String.fromInt (hitCount __ARG__))
+"#;
+
+/// A generic record signature takes no record that is a runtime struct: the
+/// emitted generic takes a synthesised struct, so `ipe` refuses the call.
+#[test]
+fn a_generic_record_signature_refuses_a_runtime_struct_record() {
+    let stats = "{ hits = 1, misses = 2, evictions = 0 }";
+    for (name, signature) in [
+        ("fold_row", "hitCount : { r | hits : Int } -> Int"),
+        (
+            "fold_field",
+            "hitCount : { hits : a, misses : Int, evictions : Int } -> a",
+        ),
+    ] {
+        let source = GENERIC_RECORD_MAIN
+            .replace("__SIG__", signature)
+            .replace("__ARG__", stats);
+        assert_refused(name, &source, "IPE-L0164");
+    }
+}
+
+/// The same signatures accept a record no runtime struct has.
+#[test]
+fn a_generic_record_signature_takes_an_ordinary_record() {
+    for (name, signature) in [
+        ("plain_row", "hitCount : { r | hits : Int } -> Int"),
+        ("plain_field", "hitCount : { hits : a, misses : Int } -> a"),
+    ] {
+        let source = GENERIC_RECORD_MAIN
+            .replace("__SIG__", signature)
+            .replace("__ARG__", "{ hits = 1, misses = 2 }");
+        assert_accepted(name, &source, "1\n");
+    }
+}
+
+/// A record literal with a runtime struct's exact fields constructs that struct.
+#[test]
+fn a_runtime_struct_shaped_record_literal_builds() {
+    assert_accepted(
+        "cache_stats_literal",
+        r"
+module Main exposing (main)
+
+import Ipe.Io as Io
+import Ipe.String as String
+
+main =
+    let
+        stats =
+            { hits = 7, misses = 2, evictions = 0 }
+    in
+    Io.println (String.fromInt stats.hits)
+",
+        "7\n",
+    );
+}
+
+/// A union's generic record field: `__HITS__` picks the instance.
+const BOXED_RECORD_MAIN: &str = r#"
+module Main exposing (main)
+
+import Ipe.Io as Io
+import Ipe.String as String
+
+type Box a
+    = Box { hits : a, misses : Int, evictions : Int }
+
+main =
+    case Box { hits = __HITS__, misses = 2, evictions = 0 } of
+        Box stats ->
+            Io.println (String.fromInt stats.misses)
+"#;
+
+/// A union's generic record field is refused at an instance that makes it a
+/// runtime struct.
+#[test]
+fn a_union_generic_record_field_refuses_a_runtime_struct_instance() {
+    assert_refused(
+        "fold_ctor",
+        &BOXED_RECORD_MAIN.replace("__HITS__", "1"),
+        "IPE-L0164",
+    );
+}
+
+/// The same union builds at an instance no runtime struct has.
+#[test]
+fn a_union_generic_record_field_takes_an_ordinary_instance() {
+    assert_accepted(
+        "plain_ctor",
+        &BOXED_RECORD_MAIN.replace("__HITS__", "\"one\""),
+        "2\n",
+    );
+}
