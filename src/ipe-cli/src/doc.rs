@@ -12040,6 +12040,30 @@ serve app
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    /// The output claim of an input with no manifest of its own reads no
+    /// `package.ipe` above it: an unparsable one in the parent changes nothing.
+    #[test]
+    #[allow(clippy::expect_used)] // a failed fixture setup is the test failure
+    fn claim_site_never_reads_a_parent_manifest() {
+        use std::fs;
+        let tmp = ipe_test_temp::temp_root().join(format!("ipe-doc-parent-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let inner = tmp.join("inner");
+        fs::create_dir_all(&inner).expect("inner dir");
+        fs::write(
+            tmp.join(crate::package_manifest::PACKAGE_IPE),
+            "not a manifest (",
+        )
+        .expect("unparsable parent manifest");
+
+        let site = claim_site(&inner, &DocInputs::StdlibOnly, &tmp.join("site"));
+        assert!(
+            site.is_ok(),
+            "the parent manifest must be ignored: {site:?}"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
     // ── Stdlib docs without a project ─────────────────────────────────────
 
     #[test]
