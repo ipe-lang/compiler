@@ -61,6 +61,7 @@ use crate::CliError;
 use crate::cli_args::OutputFormat;
 use crate::index::Sha256Hex;
 use crate::machine_output::{MachineOutput, MachineStatus};
+use crate::output_dir::held::HeldDir;
 use crate::project::{ModuleSources, PackageSnapshot, ProjectManifest};
 use crate::project_root::{EntrySet, Located, NonEmpty, entry_set};
 use crate::published_version::PublishedVersion;
@@ -1846,11 +1847,19 @@ fn enforced_semver(
         return Ok(());
     };
 
-    // Fetch + hash-verify the predecessor's pinned source, then diff the two
-    // public APIs. `fetch_and_verify_baseline` returns the checkout root the
-    // predecessor's `src/` lives under.
-    let baseline = crate::resolve::fetch_and_verify_index_version(
-        &manifest.root,
+    // Fetch + hash-verify the predecessor's pinned source into a directory the
+    // gate owns, never into the judged tree, then diff the two public APIs.
+    // The scratch holds the baseline until the diff is done.
+    let scratch = crate::scratch::gate_scratch("ipe-audit-baseline")?;
+    let cache = HeldDir::open(scratch.path(), crate::PathRole::Cache)?.ok_or_else(|| {
+        CliError::io(
+            crate::PathRole::Cache,
+            scratch.path(),
+            std::io::ErrorKind::NotFound.into(),
+        )
+    })?;
+    let baseline = crate::resolve::fetch_and_verify_index_version_into(
+        &cache,
         manifest.name.as_str(),
         previous,
     )?;
@@ -3987,6 +3996,64 @@ mod tests {
             stable_baseline(&entry.versions, &published("0.0.9")).is_none(),
             "no release below the new version is a first stable version"
         );
+    }
+
+    /// The semver baseline is fetched into the gate's own scratch: the judged
+    /// tree gains no `.ipe` directory, whatever the fetch returns. The wrong
+    /// pin makes the fetched tree refuse, which proves the fetch ran.
+    #[test]
+    #[cfg(unix)]
+    fn the_semver_baseline_is_fetched_outside_the_judged_root() {
+        let repo = make_test_dir("semver-baseline-repo");
+        std::fs::write(repo.join("lib.ipe"), "module Lib exposing (f)\n\n\nf = 1\n")
+            .expect("write the published source");
+        let git = |args: &[&str]| {
+            let out = crate::remote_ingest::fixture_git(&repo)
+                .args(args)
+                .output()
+                .expect("git runs");
+            assert!(out.status.success(), "git {args:?} must succeed");
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        git(&["init", "--quiet"]);
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "seed"]);
+        let rev = git(&["rev-parse", "HEAD"]);
+        let (fixture, urls) = git_https_fixture::GitHttpsFixture::start(&[repo.as_path()])
+            .expect("fixture server starts");
+        crate::remote_ingest::trust_fixture(crate::remote_ingest::FixtureTrust::new(
+            fixture.client_env(),
+        ))
+        .expect("one trust per process");
+        let url = urls.first().expect("one served repository").as_str();
+
+        let index_root = make_test_dir("semver-baseline-index");
+        let packages = index_root.join("packages");
+        std::fs::create_dir_all(&packages).expect("create packages/");
+        std::fs::write(
+            packages.join("test-pkg.toml"),
+            format!(
+                "name = \"test-pkg\"\npublisher = \"someone\"\n\n[[version]]\n\
+                 version = \"0.1.0\"\nsource = \"{url}\"\nrev = \"{rev}\"\n\
+                 sha256 = \"{}\"\ndeps = []\n",
+                "a".repeat(64)
+            ),
+        )
+        .expect("write index entry");
+        let root = index_root.join("proj");
+        std::fs::create_dir_all(&root).expect("create judged root");
+        let mut manifest = test_manifest(&root);
+        manifest.version = Some("0.1.1".parse().expect("valid release"));
+
+        let result = enforced_semver(&manifest, &ModuleSources::new(), Some(&index_root));
+        let wrote_into_root = root.join(".ipe").exists();
+        let _ = std::fs::remove_dir_all(&index_root);
+        let _ = std::fs::remove_dir_all(&repo);
+        assert!(
+            matches!(result, Err(CliError::HashMismatch { .. })),
+            "the baseline is fetched and checked against its pin: {result:?}"
+        );
+        assert!(!wrote_into_root, "the audit wrote into the judged tree");
     }
 
     // ── Advisory-check gate-level tests ─────────────────────────────────────
