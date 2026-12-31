@@ -329,6 +329,87 @@ fn the_linked_audit_ignores_a_runtime_override() {
     );
 }
 
+/// Write an executable `sh` script at `path` that creates `sentinel`, then runs
+/// `tail`.
+#[cfg(unix)]
+fn sentinel_script(path: &Path, sentinel: &Path, tail: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::write(
+        path,
+        format!("#!/bin/sh\necho ran >'{}'\n{tail}\n", sentinel.display()),
+    )
+    .expect("write sentinel script");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod sentinel script");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_toolchain_file_in_the_audited_package_is_not_resolved() {
+    // The judged package may ship a `rust-toolchain.toml` naming a toolchain of
+    // its own. No step of the audit resolves a toolchain from the package
+    // directory, even when the audit is started there.
+    let parent = temp_pkg("toolchain-file");
+    let pkg = parent.join("pkg");
+    std::fs::create_dir_all(pkg.join("src")).expect("create package src");
+    std::fs::write(
+        pkg.join("package.ipe"),
+        "module Package exposing (package)\n\n\npackage =\n    { name = \"pure-pkg\", version = \"0.1.0\" }\n",
+    )
+    .expect("write package.ipe");
+    std::fs::write(pkg.join("src").join("Main.ipe"), PURE_MAIN).expect("write Main");
+    let toolchain = parent.join("toolchain");
+    std::fs::create_dir_all(toolchain.join("bin")).expect("create planted toolchain");
+    let sentinel = parent.join("sentinel");
+    sentinel_script(&toolchain.join("bin").join("rustc"), &sentinel, "exit 1");
+    std::fs::write(
+        pkg.join("rust-toolchain.toml"),
+        format!(
+            "[toolchain]\npath = {:?}\n",
+            toolchain.display().to_string()
+        ),
+    )
+    .expect("write planted toolchain file");
+    let index = empty_index("toolchain-file");
+
+    // POSITIVE CONTROL: a `rustc` started in the package resolves the plant.
+    let mut control = Command::new("rustc");
+    control
+        .arg("-vV")
+        .current_dir(&pkg)
+        .env_remove("RUSTUP_TOOLCHAIN");
+    run_child(control).expect("run rustc in the package");
+    assert!(
+        sentinel.is_file(),
+        "the planted toolchain is the one a `rustc` started in the package resolves"
+    );
+    std::fs::remove_file(&sentinel).expect("reset sentinel");
+
+    let mut cmd = Command::new(support::ipe_bin());
+    cmd.arg("package")
+        .arg("audit")
+        .arg(&pkg)
+        .arg("--index")
+        .arg(&index)
+        .current_dir(&pkg)
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .env_remove("IPE_BUILD_CACHE")
+        .env_remove("IPE_BUILD_CACHE_DIR");
+    let out = run_child(cmd).expect("run ipe package audit");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !sentinel.exists(),
+        "the audit ran the package's toolchain; stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        out.status.success(),
+        "a pure package passes; stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&parent);
+    let _ = std::fs::remove_dir_all(&index);
+}
+
 // ===========================================================================
 // Real-jail differential confinement (wired platforms + IPE_E2E=1)
 //
@@ -1224,6 +1305,72 @@ mod real_jail {
             // The probe crate compiled outside the jail (asserted above) and the
             // canary established the jail, so a reject here is a false reject of
             // a benign package, never an environment gap to pass over.
+            Err(e) => panic!("a benign native package must certify on this host's jail: {e}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cargo_config_above_the_scratch_is_never_read() {
+        // The audit's unjailed cargo steps run in a scratch the gate proved
+        // private, so a `.cargo/config.toml` above the emitted crate, naming a
+        // `rustc` wrapper, steers none of them.
+        let Some(_tools) = e2e_tools() else { return };
+        let base = non_tmp_base("config-above");
+        let (pkg, provisioned) = emit_real_native_package(&base, false);
+
+        // Planted after provisioning, so only the children below can meet it.
+        let sentinel = base.join("sentinel");
+        let wrapper = base.join("rustc-wrapper.sh");
+        super::sentinel_script(&wrapper, &sentinel, "exec \"$@\"");
+        std::fs::create_dir_all(base.join(".cargo")).expect("planted config dir");
+        std::fs::write(
+            base.join(".cargo").join("config.toml"),
+            format!(
+                "[build]\nrustc-wrapper = {:?}\n",
+                wrapper.display().to_string()
+            ),
+        )
+        .expect("planted config");
+
+        // POSITIVE CONTROL: a cargo started in the emitted crate reads it. The
+        // rustc-info cache stays off so no later child is answered from it.
+        let mut control = std::process::Command::new(require_cargo());
+        control
+            .args(["tree", "--offline", "--depth", "0", "--manifest-path"])
+            .arg(provisioned.dir().join("Cargo.toml"))
+            .current_dir(provisioned.dir())
+            .env("CARGO_CACHE_RUSTC_INFO", "0")
+            .env_remove("RUSTC_WRAPPER");
+        e2e_support::require_host("the control cargo must run", super::run_child(control));
+        assert!(
+            sentinel.is_file(),
+            "the planted wrapper is the one a cargo started under it runs"
+        );
+        std::fs::remove_file(&sentinel).expect("reset sentinel");
+
+        let declared: BTreeSet<Capability> = set(&[Capability::NativeFfi]);
+        let _guard = JAIL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let verdict = native_tier2(&NativeAudit {
+            declared: &declared,
+            has_rust_deps: true,
+            root: &pkg,
+            emitted_dir: provisioned.dir(),
+        });
+        assert!(
+            !sentinel.exists(),
+            "no child of the audit reads configuration above the emitted crate"
+        );
+        match verdict {
+            Ok(outcome) => assert_eq!(
+                outcome,
+                Tier2Outcome::Certified {
+                    platform: CERTIFIED_PLATFORM
+                },
+                "the audit ran its cargo steps through to a certification"
+            ),
             Err(e) => panic!("a benign native package must certify on this host's jail: {e}"),
         }
     }
