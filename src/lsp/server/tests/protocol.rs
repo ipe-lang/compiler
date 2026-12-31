@@ -311,12 +311,14 @@ fn at_ceiling_fan_in() -> String {
 }
 
 /// The diagnostics worker compiles a program at the parser's ceiling on the
-/// declared compile stack and publishes its (clean) diagnostics; the server
-/// stays up to answer the shutdown that follows.
+/// declared compile stack and publishes its (clean) diagnostics, and the
+/// request loop answers hover and formatting over it on that stack too, from a
+/// caller whose own stack the parse alone would overflow.
 #[test]
 fn at_ceiling_program_publishes_diagnostics_from_the_worker() {
     let (server_side, client) = Connection::memory();
     let server = std::thread::Builder::new()
+        .stack_size(64 << 10)
         .spawn(move || ipe_lsp_server::run_with_connection(&server_side, &FixtureLoader))
         .expect("spawn test thread");
     client
@@ -364,11 +366,36 @@ fn at_ceiling_program_publishes_diagnostics_from_the_worker() {
         .sender
         .send(Message::Request(Request::new(
             RequestId::from(2),
+            "textDocument/hover".to_owned(),
+            serde_json::json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": 8, "character": 0 }
+            }),
+        )))
+        .expect("send hover");
+    let _ = recv_response(&client, 2);
+    client
+        .sender
+        .send(Message::Request(Request::new(
+            RequestId::from(3),
+            "textDocument/formatting".to_owned(),
+            serde_json::json!({
+                "textDocument": { "uri": uri },
+                "options": { "tabSize": 4, "insertSpaces": true }
+            }),
+        )))
+        .expect("send formatting");
+    let _ = recv_response(&client, 3);
+
+    client
+        .sender
+        .send(Message::Request(Request::new(
+            RequestId::from(4),
             "shutdown".to_owned(),
             serde_json::Value::Null,
         )))
         .expect("send shutdown");
-    let _ = recv_response(&client, 2);
+    let _ = recv_response(&client, 4);
     client
         .sender
         .send(Message::Notification(Notification::new(
