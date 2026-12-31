@@ -23,6 +23,7 @@ use ipe_diagnostics::ConsentError;
 use ipe_ir::{Capability, WebCapability};
 
 use crate::CliError;
+use crate::consent_source::ScannedModule;
 
 /// Which modules disclosed each web axis — the provenance the refusal names.
 ///
@@ -34,22 +35,21 @@ use crate::CliError;
 /// drop of the axis.
 #[derive(Debug, Default, Clone)]
 pub struct WebAxisProvenance {
-    by_axis: BTreeMap<WebCapability, BTreeSet<String>>,
+    by_axis: BTreeMap<WebCapability, BTreeSet<ScannedModule>>,
 }
 
 impl WebAxisProvenance {
-    /// Scan `sources` (each a `(module-path, source-text)` pair spanning the app
+    /// Scan `sources` (each a `(module, source-text)` pair spanning the app
     /// and every dependency) for reserved-`Ipe.Browser.<Api>` imports, recording
-    /// the importing module path against the disclosed axis.
+    /// the importing module and its package against the disclosed axis.
     #[must_use]
-    pub fn from_sources<'a>(sources: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
-        let mut by_axis: BTreeMap<WebCapability, BTreeSet<String>> = BTreeMap::new();
-        for (module_name, src) in sources {
+    pub fn from_sources<'a>(
+        sources: impl IntoIterator<Item = (&'a ScannedModule, &'a str)>,
+    ) -> Self {
+        let mut by_axis: BTreeMap<WebCapability, BTreeSet<ScannedModule>> = BTreeMap::new();
+        for (module, src) in sources {
             for axis in browser_axes_imported_by(src) {
-                by_axis
-                    .entry(axis)
-                    .or_default()
-                    .insert(module_name.to_owned());
+                by_axis.entry(axis).or_default().insert(module.clone());
             }
         }
         Self { by_axis }
@@ -58,7 +58,7 @@ impl WebAxisProvenance {
     /// The disclosing modules for `axis`, sorted, or an empty slice-like set when
     /// no scanned source attributes it (the un-attributable case the gate refuses).
     #[must_use]
-    fn discloser_of(&self, axis: WebCapability) -> Option<&BTreeSet<String>> {
+    fn discloser_of(&self, axis: WebCapability) -> Option<&BTreeSet<ScannedModule>> {
         self.by_axis.get(&axis)
     }
 }
@@ -121,7 +121,7 @@ pub fn gate(
             Some(modules) => {
                 let via = modules
                     .iter()
-                    .map(String::as_str)
+                    .map(ToString::to_string)
                     .collect::<Vec<_>>()
                     .join(", ");
                 ungranted.push(crate::text::web_consent_disclosure(&wire, &via));
@@ -157,9 +157,18 @@ fn refusal(ungranted: &[crate::text::Message]) -> CliError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::consent_source::Owner;
 
     fn caps(items: &[Capability]) -> BTreeSet<Capability> {
         items.iter().copied().collect()
+    }
+
+    /// A module of the dependency `widget`.
+    fn dep(module: &str) -> ScannedModule {
+        ScannedModule {
+            module: module.to_owned(),
+            owner: Owner::Dependency(ipe_db::DepPackage::new("widget")),
+        }
     }
 
     const CLIPBOARD_DEP: &str =
@@ -167,7 +176,7 @@ mod tests {
 
     #[test]
     fn granted_axis_proceeds() {
-        let prov = WebAxisProvenance::from_sources([("Dep.Widget", CLIPBOARD_DEP)]);
+        let prov = WebAxisProvenance::from_sources([(&dep("Dep.Widget"), CLIPBOARD_DEP)]);
         let inferred = caps(&[Capability::JsPort(WebCapability::Clipboard)]);
         let granted = caps(&[Capability::JsPort(WebCapability::Clipboard)]);
         gate(&inferred, &granted, &prov).expect("a granted web axis proceeds");
@@ -175,14 +184,17 @@ mod tests {
 
     #[test]
     fn ungranted_axis_is_refused_naming_the_module() {
-        let prov = WebAxisProvenance::from_sources([("Dep.Widget", CLIPBOARD_DEP)]);
+        let prov = WebAxisProvenance::from_sources([(&dep("Dep.Widget"), CLIPBOARD_DEP)]);
         let inferred = caps(&[Capability::JsPort(WebCapability::Clipboard)]);
         let granted = BTreeSet::new();
         let err = gate(&inferred, &granted, &prov).expect_err("an ungranted web axis is refused");
         let msg = err.to_string();
         assert!(msg.contains("IPE-S0002"), "carries the code: {msg}");
         assert!(msg.contains("js-port:clipboard"), "names the axis: {msg}");
-        assert!(msg.contains("Dep.Widget"), "names the discloser: {msg}");
+        assert!(
+            msg.contains("Dep.Widget (from package widget)"),
+            "names the discloser and its package: {msg}"
+        );
         assert!(
             msg.contains("`JsPort <Axis>`, to `accepts = [ … ]` in the `capabilities` record"),
             "the remedy names the manifest field the gate reads: {msg}"
@@ -194,7 +206,7 @@ mod tests {
         // A `js-port:raw` disclosure is not admitted by a `js-port:clipboard`
         // grant — the coarse-axis-as-bypass is designed out. `:raw` has no
         // characterised importing module, so it is the un-attributable refusal.
-        let prov = WebAxisProvenance::from_sources([("Dep.Widget", CLIPBOARD_DEP)]);
+        let prov = WebAxisProvenance::from_sources([(&dep("Dep.Widget"), CLIPBOARD_DEP)]);
         let inferred = caps(&[Capability::JsPort(WebCapability::Raw)]);
         let granted = caps(&[Capability::JsPort(WebCapability::Clipboard)]);
         let err = gate(&inferred, &granted, &prov)
@@ -213,7 +225,7 @@ mod tests {
     #[test]
     fn a_hostile_discloser_name_renders_inert() {
         let module = "Dep\u{1b}]0;title\u{7}\n\u{1b}[2Kerror: forged";
-        let prov = WebAxisProvenance::from_sources([(module, CLIPBOARD_DEP)]);
+        let prov = WebAxisProvenance::from_sources([(&dep(module), CLIPBOARD_DEP)]);
         let inferred = caps(&[Capability::JsPort(WebCapability::Clipboard)]);
         let err =
             gate(&inferred, &BTreeSet::new(), &prov).expect_err("an ungranted axis is refused");

@@ -794,6 +794,14 @@ fn a_transitive_browser_import_reaches_the_linked_set() -> TestResult {
     Ok(())
 }
 
+/// The project's own `Main`, as a consent scan names it.
+fn project_main() -> ipe::consent_source::ScannedModule {
+    ipe::consent_source::ScannedModule {
+        module: "Main".to_owned(),
+        owner: ipe::consent_source::Owner::Project,
+    }
+}
+
 /// The consent gate refuses an ungranted disclosed axis naming the module, and
 /// admits it once granted — the app-boundary consent mechanism, exercised through
 /// `web_consent::gate` over the real inferred set.
@@ -802,7 +810,7 @@ fn web_consent_refuses_ungranted_clipboard_then_admits_it() {
     use ipe::web_consent;
     let inferred = BTreeSet::from([Capability::JsPort(WebCapability::Clipboard)]);
     let provenance = web_consent::WebAxisProvenance::from_sources([(
-        "Main",
+        &project_main(),
         "import Ipe.Browser.Clipboard as Clipboard\n",
     )]);
     // Ungranted → fail closed, naming the disclosing module.
@@ -997,7 +1005,7 @@ fn web_consent_refuses_ungranted_geolocation_then_admits_it() {
     use ipe::web_consent;
     let inferred = BTreeSet::from([Capability::JsPort(WebCapability::Geolocation)]);
     let provenance = web_consent::WebAxisProvenance::from_sources([(
-        "Main",
+        &project_main(),
         "import Ipe.Browser.Geolocation as Geo\n",
     )]);
     let ungranted = web_consent::gate(&inferred, &BTreeSet::new(), &provenance)

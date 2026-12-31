@@ -16,6 +16,7 @@ use crate::cargo_step::{
     BuildPosture, CargoBuild, CargoCrate, CargoOutput, CargoTarget, EmbeddedApp, TestRunKey,
     Verbosity, WasmArtifactRefusal,
 };
+use crate::consent_source::{Owner, ScannedModule};
 use crate::delivery::HostIntent;
 use crate::delivery_set::{ReleaseRoute, release_route};
 use crate::machine_output::MachineOutput;
@@ -4783,8 +4784,9 @@ fn acknowledge_unsafe_imports(
     if !resolved.inferred.contains(&ipe_ir::Capability::Unsafe) {
         return Ok(());
     }
+    let scanned = own_sources(held);
     let via =
-        unsafe_ack::unsafe_modules_in_sources(own_sources(held).into_iter().map(|(_, src)| src));
+        unsafe_ack::unsafe_modules_in_sources(scanned.iter().map(|(module, src)| (module, *src)));
     let manifest_accept = &manifest.capabilities_accept;
     let mut stdin = std::io::stdin().lock();
     let mut stderr = crate::progress::Door::Stderr;
@@ -4829,9 +4831,7 @@ fn gate_web_consent(
     // un-attributable, never dropped.
     let named_sources = own_sources(held);
     let provenance = web_consent::WebAxisProvenance::from_sources(
-        named_sources
-            .iter()
-            .map(|(name, src)| (name.as_str(), *src)),
+        named_sources.iter().map(|(module, src)| (module, *src)),
     );
     web_consent::gate(
         &resolved.inferred,
@@ -4876,31 +4876,34 @@ fn gate_native_ffi_consent(
     // as un-attributable, never dropped.
     let named_sources = own_sources(held);
     let provenance = native_ffi_consent::NativeCrossingProvenance::from_sources(
-        named_sources
-            .iter()
-            .map(|(name, src)| (name.as_str(), *src)),
+        named_sources.iter().map(|(module, src)| (module, *src)),
     );
     native_ffi_consent::gate(&resolved.inferred, &manifest.capabilities, &provenance)
 }
 
-/// The `src/` and dependency modules `held` read, each named by its dotted module path, for a consent gate's provenance scan.
+/// The `src/` and dependency modules `held` read, each named by its dotted module path and owning package, for a consent gate's provenance scan.
 ///
 /// The scan judges the text the build compiles: the held read, never a second
 /// read of the tree, so a module swapped after the read is neither scanned nor
 /// built. A dependency module is scanned like the project's own, so a
 /// capability a library reaches is attributed to the library module that
 /// reaches it.
-pub fn own_sources(held: &HeldBuild) -> Vec<(String, &str)> {
+pub fn own_sources(held: &HeldBuild) -> Vec<(ScannedModule, &str)> {
     held.snapshot()
         .modules()
         .iter()
-        .filter(|(_, module)| {
-            matches!(
-                module.origin(),
-                SourceOrigin::Own(SourceDir::Src) | SourceOrigin::Dependency
-            )
+        .filter_map(|(path, module)| {
+            let owner = match (module.dep_scope(), module.origin()) {
+                (Some(scope), _) => Owner::Dependency(scope.package),
+                (None, SourceOrigin::Own(SourceDir::Src)) => Owner::Project,
+                (None, _) => return None,
+            };
+            let scanned = ScannedModule {
+                module: path.join("."),
+                owner,
+            };
+            Some((scanned, module.text()))
         })
-        .map(|(path, module)| (path.join("."), module.text()))
         .collect()
 }
 
