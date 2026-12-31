@@ -11,6 +11,8 @@
 
 use std::collections::BTreeSet;
 
+use proc_macro2::{TokenStream, TokenTree};
+use syn::ext::IdentExt;
 use syn::visit::{self, Visit};
 use syn::{Attribute, Expr, Item, ItemMod, Lit, Macro, Meta};
 
@@ -35,8 +37,9 @@ pub struct FileDecls {
     /// out-of-line `#[cfg(test)] mod` (an out-of-line `mod` inside a test-only
     /// inline module is not recorded, so its file stays scanned).
     pub mods: Vec<ModDecl>,
-    /// Every literal `include!` / `include_str!` operand outside test-only code.
-    includes: Vec<String>,
+    /// Every literal `include!` / `include_str!` / `include_bytes!` operand
+    /// outside test-only code, those inside a macro's input included.
+    pub includes: Vec<String>,
     /// The inline modules enclosing the visitor's position, outermost first.
     mod_stack: Vec<String>,
     /// How many enclosing inline modules carry a `#[path]`, which moves their
@@ -58,10 +61,36 @@ impl FileDecls {
         for path in paths {
             self.mods.push(ModDecl {
                 inline: self.mod_stack.clone(),
-                name: module.ident.to_string(),
+                name: module.ident.unraw().to_string(),
                 path,
                 test,
             });
+        }
+    }
+}
+
+/// Whether `name` is a macro that loads the file its operand names.
+fn loads_a_file(name: &syn::Ident) -> bool {
+    name == "include" || name == "include_str" || name == "include_bytes"
+}
+
+/// Record the literal operand of every file-loading call in `tokens`, a
+/// macro's input, which `syn` does not parse.
+fn macro_input_includes(tokens: TokenStream, includes: &mut Vec<String>) {
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    for (index, tree) in trees.iter().enumerate() {
+        match tree {
+            TokenTree::Group(group) => macro_input_includes(group.stream(), includes),
+            TokenTree::Ident(ident) if loads_a_file(ident) => {
+                if let Some(TokenTree::Punct(bang)) = trees.get(index.saturating_add(1))
+                    && bang.as_char() == '!'
+                    && let Some(TokenTree::Group(group)) = trees.get(index.saturating_add(2))
+                    && let Ok(lit) = syn::parse2::<syn::LitStr>(group.stream())
+                {
+                    includes.push(lit.value());
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -125,7 +154,7 @@ impl<'ast> Visit<'ast> for FileDecls {
             return;
         }
         let pathed = path_attr(&module.attrs).is_some();
-        self.mod_stack.push(module.ident.to_string());
+        self.mod_stack.push(module.ident.unraw().to_string());
         self.pathed = self.pathed.saturating_add(usize::from(pathed));
         visit::visit_item_mod(self, module);
         self.pathed = self.pathed.saturating_sub(usize::from(pathed));
@@ -137,10 +166,11 @@ impl<'ast> Visit<'ast> for FileDecls {
             .path
             .segments
             .last()
-            .is_some_and(|s| s.ident == "include" || s.ident == "include_str");
+            .is_some_and(|s| loads_a_file(&s.ident));
         if include && let Ok(lit) = mac.parse_body::<syn::LitStr>() {
             self.includes.push(lit.value());
         }
+        macro_input_includes(mac.tokens.clone(), &mut self.includes);
         visit::visit_macro(self, mac);
     }
 }
@@ -227,7 +257,7 @@ fn crate_root(file: &str) -> bool {
 
 /// The walked files only `#[cfg(test)]` code loads: each named by a test-only
 /// declaration (or by any declaration of a file that is itself test-only) and
-/// by no production declaration, `include!` or crate-root role.
+/// by no production declaration, file-loading macro or crate-root role.
 ///
 /// # Panics
 ///

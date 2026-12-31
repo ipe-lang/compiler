@@ -11,6 +11,8 @@ use crate::{
 };
 use ipe_diagnostics::{Candidates, EditTarget, NameError, Span, suggest};
 
+mod scanner_agreement;
+
 /// A value-not-found diagnostic for `typo` at `main = <typo>`, its candidates
 /// ranked by the shared ranker over `names`.
 fn value_not_found(typo: &str, names: &[&str]) -> Diagnostic {
