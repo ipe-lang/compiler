@@ -2337,6 +2337,20 @@ pub enum AppShape {
     Cli,
 }
 
+impl AppShape {
+    /// Whether this shape's loop bounds its `Msg`, so an admissibility gate
+    /// judges it. Every shape gates its Model.
+    ///
+    /// The one table lowering and the backend both read.
+    #[must_use]
+    pub const fn gates_msg(self) -> bool {
+        match self {
+            Self::Web | Self::WebView | Self::Tui => true,
+            Self::Cli => false,
+        }
+    }
+}
+
 /// A delivery shape that serves no browser page.
 ///
 /// It cannot carry a browser custom element. Mirrors the canon delivery shapes

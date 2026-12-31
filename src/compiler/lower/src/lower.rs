@@ -425,8 +425,8 @@ enum AppRole {
 
 /// The app shape whose admissibility gate judges each role of a surface's app, if one does.
 ///
-/// Mirrors the backend's gates: every app-shaped surface gates its Model;
-/// only the Web and Tui loops gate their Msg; a worker or script has no gate.
+/// A worker or script has no gate. Which shapes gate their Msg is
+/// [`ipe_diagnostics::AppShape::gates_msg`].
 #[derive(Clone, Copy)]
 struct AppRoleGates {
     model: Option<ipe_diagnostics::AppShape>,
@@ -437,12 +437,16 @@ impl AppRoleGates {
     const fn of(surface: ipe_kernels::AppSurface) -> Self {
         use ipe_diagnostics::AppShape;
         use ipe_kernels::AppSurface;
-        let (model, msg) = match surface {
-            AppSurface::Web => (Some(AppShape::Web), Some(AppShape::Web)),
-            AppSurface::WebView => (Some(AppShape::WebView), Some(AppShape::WebView)),
-            AppSurface::Tui => (Some(AppShape::Tui), Some(AppShape::Tui)),
-            AppSurface::Cli => (Some(AppShape::Cli), None),
-            AppSurface::Worker | AppSurface::Script => (None, None),
+        let model = match surface {
+            AppSurface::Web => Some(AppShape::Web),
+            AppSurface::WebView => Some(AppShape::WebView),
+            AppSurface::Tui => Some(AppShape::Tui),
+            AppSurface::Cli => Some(AppShape::Cli),
+            AppSurface::Worker | AppSurface::Script => None,
+        };
+        let msg = match model {
+            Some(app) if app.gates_msg() => Some(app),
+            _ => None,
         };
         Self { model, msg }
     }
