@@ -121,8 +121,8 @@ impl HostLinker {
     #[must_use]
     pub fn active() -> Self {
         Self::of_query(
-            crate::toolchain::RustcVersion::active()
-                .ok()
+            crate::toolchain::ProbeDir::operator()
+                .and_then(|dir| crate::toolchain::RustcVersion::active(&dir).ok())
                 .map(crate::toolchain::RustcVersion::host),
             ipe_path_core::HOST,
         )
@@ -278,8 +278,8 @@ impl TargetDirSources {
         }
         sources.cache_base = crate::resolve::default_cache_base().ok();
         if linker == HostLinker::AsciiOnly {
-            sources.sysroot = crate::toolchain::RustcSysroot::active()
-                .ok()
+            sources.sysroot = crate::toolchain::ProbeDir::operator()
+                .and_then(|dir| crate::toolchain::RustcSysroot::active(&dir).ok())
                 .map(|sysroot| sysroot.path().to_path_buf());
         }
         Ok(sources)

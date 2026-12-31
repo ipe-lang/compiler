@@ -315,14 +315,7 @@ const SITES: &[SiteRow] = &[
     ),
     (
         "toolchain.rs",
-        "RustcSysroot::active",
-        "\"rustc\"",
-        Runner::Local("RUSTC_QUERY_LIMITS"),
-        1,
-    ),
-    (
-        "toolchain.rs",
-        "RustcVersion::active",
+        "probe_rustc_command",
         "\"rustc\"",
         Runner::Local("RUSTC_QUERY_LIMITS"),
         1,

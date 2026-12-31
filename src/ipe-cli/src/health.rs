@@ -1132,8 +1132,8 @@ fn link_driver_for_host_triple(host: &str) -> LinkDriver {
 /// `None` when the query is refused: `rustc` is missing, crosses its ceiling,
 /// exits non-zero, or prints a report [`toolchain::RustcVersion::parse`] refuses.
 fn rustc_host_triple() -> Option<&'static str> {
-    toolchain::RustcVersion::active()
-        .ok()
+    toolchain::ProbeDir::operator()
+        .and_then(|dir| toolchain::RustcVersion::active(&dir).ok())
         .map(toolchain::RustcVersion::host)
 }
 
@@ -1148,8 +1148,8 @@ fn host_link_driver() -> Option<LinkDriver> {
 ///
 /// `None` when the query is refused, as [`rustc_host_triple`] is.
 fn rustc_version_string() -> Option<String> {
-    toolchain::RustcVersion::active()
-        .ok()
+    toolchain::ProbeDir::operator()
+        .and_then(|dir| toolchain::RustcVersion::active(&dir).ok())
         .map(|version| format!("release: {}", version.release()))
 }
 
