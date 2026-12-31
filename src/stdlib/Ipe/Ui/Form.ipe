@@ -4,8 +4,9 @@
 -- fields into one typed value: `fields` builds a record from a record of forms,
 -- each made by `field` or `secretField`, and `map` and `map2` transform and
 -- pair forms. That record of forms is written in the `fields` call, or bound to a
--- name by a `let` of the same definition. `run` turns the submitted name/value pairs into
--- that value, or into a `State` holding what to show again. The same definition
+-- name by a `let` of the same definition. `run` turns the submitted name/value
+-- pairs into that value, or into a `State` holding what to show again. The same
+-- definition
 -- draws the inputs (`input`, `secretInput`) and handles the submit
 -- (`onSubmit`), so a field name is written once.
 --
