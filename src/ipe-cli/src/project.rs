@@ -1831,7 +1831,6 @@ pub struct PackageSnapshot {
     modules: Vec<DiscoveredModule>,
     sources: ModuleSources,
     tree: crate::cache::TreeDigest,
-    files: BTreeSet<String>,
 }
 
 impl PackageSnapshot {
@@ -1888,12 +1887,8 @@ impl PackageSnapshot {
 
         let manifest_path = root.join(PACKAGE_IPE);
         let lock_path = root.join(LOCKFILE_NAME);
-        // The walk asks for the cap of every file it hashes.
-        let files = std::cell::RefCell::new(BTreeSet::new());
-        let mut capture = crate::cache::capture_tree_from(held, root, ceiling, policy, |rel| {
-            files.borrow_mut().insert(rel.to_owned());
-            snapshot_keep_cap(rel)
-        })?;
+        let mut capture =
+            crate::cache::capture_tree_from(held, root, ceiling, policy, snapshot_keep_cap)?;
         // The walk lists files, so a directory in a file's place would read as absent.
         for name in [PACKAGE_IPE, LOCKFILE_NAME] {
             if capture.has_dir(name) {
@@ -1948,7 +1943,6 @@ impl PackageSnapshot {
             modules,
             sources,
             tree,
-            files: files.into_inner(),
         })
     }
 
@@ -1985,13 +1979,6 @@ impl PackageSnapshot {
     #[must_use]
     pub const fn tree(&self) -> &crate::cache::TreeDigest {
         &self.tree
-    }
-
-    /// Every file [`PackageSnapshot::tree`] covers, as a `/`-separated path
-    /// relative to the package root.
-    #[must_use]
-    pub const fn files(&self) -> &BTreeSet<String> {
-        &self.files
     }
 }
 

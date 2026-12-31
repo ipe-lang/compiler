@@ -3023,13 +3023,13 @@ ipe package publish: the source URL carries a user name or token, which would be
 
 {source_root} is below the root of its git repository, but the registry hashes the whole repository at the pinned commit — move the package to a repository of its own, with `package.ipe` at the root.
 
-## publish-linked-checkout
+## publish-head-moved
 
-{source_root} is a linked git worktree or submodule, whose `.git` file no clone holds — publish from a regular `git clone` of the repository.
+HEAD moved while publish was running, so the audited commit is not the one that would be pinned — publish again.
 
-## publish-tree-differs
+## publish-export-failed
 
-the files on disk differ from the files in the commit being published ({total} path(s), starting with: {paths}). The registry hashes the committed files, so commit each file that belongs to the package and delete the rest, including ignored ones (`ipe clean` removes build output), then publish again.
+git could not check out the commit being published: {detail}
 
 ## publish-no-manifest
 
