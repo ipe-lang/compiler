@@ -11,11 +11,11 @@ ipe health
 ```
 
 `ipe health` probes the tools listed on this page and tells you which are
-missing or not yet wired in. For each gap it shows a diff-style preview of the
-change it will make, then asks `[Y/n]`. Accept a fix once; it never prompts for
-the same thing again.
+missing or not yet wired in. For each fix it offers, it shows a preview of the
+change and the file it touches, then asks `[Y/n]`. `--plain` and `--json` only
+report.
 
-To apply every fix non-interactively (for provisioning or CI):
+To apply every offered fix non-interactively (for provisioning or CI):
 
 ```sh
 ipe health --yes
@@ -28,17 +28,18 @@ manually when you prefer.
 
 ## A fast linker
 
-The linker is the last step of a native build. On a large project the default
-linker accounts for several seconds of every rebuild. Replacing it cuts that
-to under a second.
+The linker is the last step of a native build, and it runs again on every
+rebuild, so a faster one pays off each time.
 
-**`ipe health` probes** `mold`, `ld.lld`, and `ld.gold` in that order and
-wires the first one that the current toolchain accepts, by writing a `rustflags`
-array into `~/.cargo/config.toml` under the host target triple.
+**`ipe health` takes** the first of `mold`, `ld.lld`, `lld` and `ld.gold` on your
+`PATH`, test-links with it, and offers to wire it only if your toolchain accepts
+it, by writing a `rustflags` array into `~/.cargo/config.toml` under the host
+target triple. With the MSVC toolchain it offers nothing: `link.exe` has no such
+flag.
 
 ### Linux
 
-**mold** is the fastest option. Install it from your package manager:
+**mold** is the one `ipe health` prefers. Install it from your package manager:
 
 ```sh
 # Debian / Ubuntu
@@ -96,8 +97,6 @@ linker = "rust-lld"
 ```
 
 For the GNU ABI target use `x86_64-pc-windows-gnu` and `linker = "ld.lld"`.
-`ipe health` on Windows writes `rustflags = ["-C", "link-arg=-fuse-ld=lld"]`
-for the host triple.
 
 ---
 
@@ -132,11 +131,15 @@ accumulating.
 
 ## A shared build target
 
-By default, each project emits into its own `target/` directory. When you work
-across multiple projects (or the compiler emits separate Cargo workspaces per
-build), those directories stay cold to each other.
+The first build of a machine's first project is the slow one: Cargo compiles
+every dependency. Development builds then share them. Every project built by the
+same compiler version compiles into one per-user cache directory
+(`<cache>/ipe/t/dev-<key>`), and a build into `out/` links one copy of the Ipê
+runtime kept in `<IPE_HOME>/runtime/`, so a second project reuses what the first
+one compiled. Release builds compile beside the crate they emit, so each project
+pays for its own.
 
-**`ipe health` offers to configure a single shared target** under
+**`ipe health` offers to configure one shared target for both** under
 `$IPE_HOME/target` by writing to `$IPE_HOME/config.toml`:
 
 ```toml
@@ -145,66 +148,54 @@ build), those directories stay cold to each other.
 target-dir = "/path/to/ipe-home/target"
 ```
 
-The key is `build.target-dir`, which is Cargo's own
+The key is `build.target-dir`, spelled as Cargo's own
 [configuration key](https://doc.rust-lang.org/cargo/reference/config.html#buildtarget-dir).
-All emitted projects that share this target reuse each other's compiled
-dependencies.
+With it set, development builds compile into that directory and release builds
+into its `release-ipe/` subdirectory, whichever project they belong to.
+`CARGO_TARGET_DIR` takes precedence over it.
 
-> `ipe health` writes `build.target-dir` to `$IPE_HOME/config.toml`, not to
-> `~/.cargo/config.toml`, so it applies only to projects emitted by the
-> compiler. If you want the same directory for all your own Cargo projects too,
-> copy the key to `~/.cargo/config.toml`.
+> `ipe health` writes the key to `$IPE_HOME/config.toml`, not to
+> `~/.cargo/config.toml`, so it applies only to `ipe` builds. If you want the
+> same directory for your own Cargo projects too, copy the key to
+> `~/.cargo/config.toml`.
+
+`ipe clean` removes a project's own `out/` and `.ipe/`, never these shared
+directories.
 
 ---
 
-## Dev-profile flags
+## What a build says while it runs
 
-The `[profile.dev]` block in a project's `Cargo.toml` controls compilation
-flags for local builds. The flags here have been verified to parse and build
-correctly on Linux.
+A build with nothing compiled yet announces itself before Cargo starts:
 
-```toml
-# Cargo.toml
-[profile.dev]
-opt-level = 0          # no optimisations — fastest to compile; debug-run is slower
-debug = 1              # line tables only, not full DWARF; smaller binary, fast gdb/lldb
-split-debuginfo = "unpacked"  # keep debug info in separate .dwo files — faster linking
-codegen-units = 256    # maximum parallelism within one compilation unit
-incremental = true     # write fingerprinted artefacts so unchanged functions reuse them
+```text
+first build here: compiling its dependencies, so this one is slow; later builds reuse them
 ```
 
-Trade-offs:
+The last clause is there only when later builds can reuse them. While Cargo
+runs, one line shows what is being compiled, how many crates are done, the last
+one, and the time spent, such as `compiling the emitted program (12 built,
+last: serde) 45s`, instead of Cargo's own line per crate. Compiler errors are
+shown in full.
 
-| flag | what it speeds up | cost |
-|---|---|---|
-| `opt-level = 0` | compile time | runtime speed |
-| `debug = 1` | link time, binary size | debugger variable inspection (source lines still work) |
-| `split-debuginfo = "unpacked"` | link time | debug info is split across `.dwo` files |
-| `codegen-units = 256` | compile time | slightly larger binary, reduced LLVM optimisation |
-| `incremental = true` | rebuilds after small edits | first build slightly slower; disk use for fingerprint files |
+---
 
-On Linux, `split-debuginfo = "unpacked"` is the value to prefer; `"off"` turns
-debug info off entirely; `"packed"` (the default on macOS) writes a single
-`.dSYM` bundle. Cargo and `ipe dev build` accept all three values on Linux.
+## The dev profile
 
-These flags affect rebuild latency (`opt-level`, `codegen-units`, `incremental`)
-and link latency (`debug`, `split-debuginfo`). They do not affect release builds
-(`[profile.release]` is separate).
+`ipe` writes the manifest of the crate it emits, so there is no `Cargo.toml` of
+yours to tune. Its development profile is already set for quick rebuilds: no
+debug info, incremental compilation, and no overflow checks (`Int` arithmetic
+wraps by the language's own rules). Release builds use a separate profile.
 
 ---
 
 ## How these compose
 
-Each optimisation targets a different bottleneck:
+Each optimisation targets a different cost:
 
-- **A fast linker** cuts link time on every build.
-- **sccache** cuts compile time on a clean build or after a branch switch.
-- **A shared target** keeps the linker's and sccache's warm artefacts alive
-  across projects.
-- **Dev-profile flags** reduce the work each build step must do.
-
-Applied together they stack: a build that would take 30 seconds cold can
-reach under 5 seconds for a one-line change.
+- **A fast linker** shortens the link step of every build.
+- **sccache** shortens a clean build or one after a branch switch.
+- **A shared target** lets one project's compiled dependencies serve the next.
 
 ---
 
@@ -216,9 +207,9 @@ Once the build is fast, `ipe dev watch` keeps it running:
 ipe dev watch
 ```
 
-`ipe dev watch` listens for source changes, runs an incremental rebuild through the
-salsa-aware pipeline, and restarts the process. The combination of `ipe dev watch`
-and the flags above gives you sub-second feedback on most edits.
+`ipe dev watch` listens for source changes, in the project and in every
+`depPath` library it compiles, runs an incremental rebuild, and restarts the
+process.
 
 For a running app **that has a view surface**, `ipe dev watch` goes further on edits
 that only change what the view *looks like*: a change to a static style value,
@@ -264,10 +255,9 @@ browser via the existing status banner at the bottom of the page:
   appears and stays pinned until the next successful build clears it. No reload
   happens; the last-good binary keeps running.
 
-The banner is **dev-only**: it is never shown in production builds (the endpoint
-that pushes build status is not mounted when `production_from_env()` is true, and
-the banner states are only reachable via that endpoint). Disable the banner
-entirely with `IPE_WEB_BANNER=off`.
+The banner is **dev-only**: the endpoint that pushes build status is mounted only
+for a build proven to be for development, so a release never shows these states.
+Disable the banner entirely with `IPE_WEB_BANNER=off`.
 
 See [Getting started](getting-started.md) for a first project, and
 [The Elm Architecture](the-elm-architecture.md) for the program model that

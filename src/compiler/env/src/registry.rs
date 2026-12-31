@@ -952,6 +952,12 @@ impl HostKey {
 /// Cargo's home directory.
 pub const CARGO_HOME: HostKey = HostKey("CARGO_HOME");
 
+/// The program Cargo runs every `rustc` through.
+pub const RUSTC_WRAPPER: HostKey = HostKey("RUSTC_WRAPPER");
+
+/// The environment form of Cargo's `build.rustc-wrapper` setting.
+pub const CARGO_BUILD_RUSTC_WRAPPER: HostKey = HostKey("CARGO_BUILD_RUSTC_WRAPPER");
+
 /// Cargo's build directory.
 pub const CARGO_TARGET_DIR: HostKey = HostKey("CARGO_TARGET_DIR");
 
@@ -995,6 +1001,8 @@ pub const HOST_KEYS: &[HostKey] = &[
     CARGO_ENCODED_RUSTFLAGS,
     PROGRAM_FILES_X86,
     VC_INSTALL_DIR,
+    RUSTC_WRAPPER,
+    CARGO_BUILD_RUSTC_WRAPPER,
 ];
 
 /// Whether no host key is an `IPE_` name or repeats a later one's name.

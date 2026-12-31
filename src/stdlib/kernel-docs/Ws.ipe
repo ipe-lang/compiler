@@ -79,10 +79,11 @@ withMaxMessageBytes =
 -- | List the origins whose pages may connect, such as
 -- `"https://app.example.com"`.
 --
--- `*` stands for part of a host name, as in `"https://*.example.com"`; `"*"`
--- alone admits any origin. With no origin listed, a development build on a local
--- address admits only its own origin, and a production app refuses every
--- upgrade.
+-- `*` stands for part of a host name, as in `"https://*.example.com"`; `:*` at
+-- the end admits any port, and `"*"` alone admits any origin. A pattern ending
+-- in `*` any other way admits nothing. With no origin listed, a development
+-- build on a local address admits only its own origin, and a production app
+-- refuses every upgrade.
 withOriginPatterns =
     Kernel.kernel "Ws_withOriginPatterns"
 

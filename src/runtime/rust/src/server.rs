@@ -837,6 +837,14 @@ where
                 return ok_res(unauthorized());
             };
 
+            // The token's lifetime bounds every channel this request opens,
+            // whether or not a revocation store is armed.
+            if let Some(bindings) = request_bindings()
+                && crate::revocation::bound_lifetime_shared(&bindings, &claims).is_err()
+            {
+                return ok_res(unauthorized());
+            }
+
             // Revocation gate — only when armed. Runs AFTER token verification
             // and BEFORE `Principal` mint; every denial answers `401`, and so
             // does a dispatch with no request binding set to hold the credential.
@@ -4578,7 +4586,7 @@ pub struct WsServerCfg<E> {
     pub onClose: Arc<dyn Fn(WsHandle) -> IpeTask<E, ()> + Send + Sync>,
     pub onError: Arc<dyn Fn(WsHandle, E) -> IpeTask<E, ()> + Send + Sync>,
     pub maxMessageBytes: i64,
-    pub originPatterns: Vec<String>,
+    pub originPatterns: Vec<OriginPattern>,
 }
 
 crate::stringify::show_row!("WebSocketServerCfg", Internals, [E] WsServerCfg<E>, |_| "<Ipe.Http.Server.WebSocket.Config>".to_owned());
@@ -4782,16 +4790,16 @@ impl ChannelCredentials {
     }
 }
 
-/// The revocation gate of one long-lived channel (a WebSocket, a stream).
+/// The credential gate of one long-lived channel (a WebSocket, a stream).
 ///
 /// It holds the binding set of the request that opened the channel and
-/// re-proves every bound credential on a revocation (coalesced over
-/// [`RECHECK_COALESCE`]), at the earliest deadline, and whenever the channel
-/// asks before it commits an action. The set is the channel's own: a
-/// credential its code verifies later joins it.
+/// re-proves it on a revocation (coalesced over [`RECHECK_COALESCE`]), at the
+/// earliest deadline, and whenever the channel asks before it commits an
+/// action. Unarmed, only the token lifetimes are proved; armed, every bound
+/// credential also passes the store. The set is the channel's own: a token its
+/// code verifies later joins it.
 #[cfg(feature = "jwt")]
 pub(crate) struct ChannelGate {
-    gate: crate::revocation::ArmedGate,
     bindings: Arc<Mutex<crate::revocation::SessionBindings>>,
     /// The size and earliest deadline of the set at the last recheck: a
     /// change means a credential joined since.
@@ -4810,8 +4818,9 @@ pub(crate) struct ChannelGate {
 impl ChannelGate {
     /// The gate of a channel bound to `credentials`, re-proved once now.
     ///
-    /// `None` when the process is unarmed. A request that bound nothing still
-    /// gets a gate, since the channel's code may verify a credential later.
+    /// `None` for an unarmed channel no `Server` request opened. A request that
+    /// bound nothing still gets a gate, since the channel's code may verify a
+    /// token later.
     ///
     /// # Errors
     ///
@@ -4824,16 +4833,17 @@ impl ChannelGate {
         // Subscribed before the opening recheck: a revocation that lands after
         // the recheck read the store is still seen as a generation change.
         let generation = subscribe();
-        let Some(gate) = ArmedGate::resolve(process_mode()) else {
-            return Ok(None);
+        let bindings = match credentials {
+            ChannelCredentials::Request(bindings) => Arc::clone(bindings),
+            ChannelCredentials::Unscoped => {
+                return match ArmedGate::resolve(process_mode()) {
+                    Some(_) => Err(ChannelDenial::Unscoped),
+                    None => Ok(None),
+                };
+            }
         };
-        let ChannelCredentials::Request(bindings) = credentials else {
-            return Err(ChannelDenial::Unscoped);
-        };
-        let bindings = Arc::clone(bindings);
         let now = tokio::time::Instant::now();
         let mut channel = Self {
-            gate,
             bindings,
             proved: (0, None),
             generation,
@@ -4854,7 +4864,7 @@ impl ChannelGate {
         crate::jwt::now_unix_seconds().max(self.opened_unix.saturating_add(elapsed))
     }
 
-    /// Re-prove every bound credential now, and re-arm the deadline.
+    /// Re-prove the channel's set now, and re-arm the deadline.
     ///
     /// Every generation already observed is marked seen BEFORE the store is
     /// read, so a revocation that lands after the read is a later change.
@@ -4873,7 +4883,10 @@ impl ChannelGate {
             .bindings
             .lock()
             .map_err(|_| crate::revocation::Denial::StoreUnavailable)?;
-        held.recheck_all(self.gate, now_unix)?;
+        match crate::revocation::ArmedGate::resolve(crate::revocation::process_mode()) {
+            Some(gate) => held.recheck_all(gate, now_unix)?,
+            None => held.check_lifetime(now_unix)?,
+        }
         let earliest = held.earliest_deadline();
         self.proved = (held.len(), earliest);
         self.deadline_at = earliest.and_then(|deadline| {
@@ -5080,6 +5093,26 @@ fn ws_max_message_bytes(max_message_bytes: i64) -> usize {
     }
 }
 
+/// Pings left unanswered before a WebSocket peer counts as dead.
+const WS_UNANSWERED_PINGS_MAX: u8 = 2;
+
+/// Send `frame`; `false` once the peer refuses it or takes longer than `bound`
+/// to accept it.
+async fn ws_send_within<S>(
+    socket: &mut S,
+    frame: axum::extract::ws::Message,
+    bound: std::time::Duration,
+) -> bool
+where
+    S: futures_util::Sink<axum::extract::ws::Message> + Unpin,
+{
+    use futures_util::SinkExt;
+    matches!(
+        tokio::time::timeout(bound, socket.send(frame)).await,
+        Ok(Ok(()))
+    )
+}
+
 /// Serve one upgraded WebSocket until either side closes it.
 ///
 /// Every callback runs inside `credentials`, so a token it verifies binds to
@@ -5089,6 +5122,10 @@ fn ws_max_message_bytes(max_message_bytes: i64) -> usize {
 /// joined and a revocation whose coalesced recheck is due; it also ends on a
 /// coalesced revocation and at the earliest deadline. A denial sends close
 /// code 1008 and ends the loop.
+///
+/// A dead peer ends the loop too: one that sends nothing for
+/// [`WS_UNANSWERED_PINGS_MAX`] heartbeats after a Ping, or does not accept a
+/// frame within that time.
 ///
 /// The drain counts the socket until `onClose` returns. Once it drains, the
 /// socket sends close code 1001 and ends the loop. Every close frame goes
@@ -5112,7 +5149,7 @@ async fn ws_loop<E, S>(
         + Unpin,
 {
     use axum::extract::ws::Message;
-    use futures_util::{SinkExt, StreamExt};
+    use futures_util::StreamExt;
     use std::time::Duration;
     let max_bytes: usize = ws_max_message_bytes(cfg.maxMessageBytes);
     // Framing-layer enforcement lives on the `WebSocketUpgrade` builder, applied
@@ -5163,12 +5200,16 @@ async fn ws_loop<E, S>(
         ws_close_cancelled(socket, id, work).await;
         return;
     }
-    // Heartbeat: send a Ping every `ceilings.heartbeat_secs` seconds to keep the
-    // connection alive through proxies and detect silent drops.  Mirrors
-    // `wsDefaultPingInterval = 30s` + `wsPingTimeout = 10s` pattern in
-    // ``.  axum auto-replies to incoming Pong
-    // frames on our behalf, so we only need to send the Ping here.
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(ceilings.heartbeat_secs));
+    // A Ping goes out every `ceilings.heartbeat_secs` seconds and any inbound
+    // frame answers it. A peer silent for two intervals after a Ping, or one
+    // that takes two intervals to accept a frame, is disconnected.
+    let interval = Duration::from_secs(ceilings.heartbeat_secs);
+    let silence_bound = interval.saturating_mul(u32::from(WS_UNANSWERED_PINGS_MAX));
+    let mut unanswered_pings: u8 = 0;
+    let mut heartbeat = tokio::time::interval(interval);
+    // A tick missed while a callback ran never fires in a burst, so the peer
+    // always has a whole interval to answer.
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     heartbeat.tick().await; // consume the immediate first tick
     loop {
         if channel_unsettled(&mut gate) {
@@ -5185,7 +5226,11 @@ async fn ws_loop<E, S>(
                 ws_send_close(&mut socket, ws_away_close()).await;
                 break;
             },
-            incoming = socket.next() => match incoming {
+            incoming = socket.next() => match incoming.inspect(|frame| {
+                if frame.is_ok() {
+                    unanswered_pings = 0;
+                }
+            }) {
                 Some(Ok(Message::Text(t))) => {
                     if t.len() > max_bytes {
                         ws_send_close(&mut socket, Message::Close(None)).await;
@@ -5230,8 +5275,8 @@ async fn ws_loop<E, S>(
                     }
                 }
                 Some(Ok(Message::Close(_))) | None => break,
-                // Incoming Ping/Pong frames are auto-handled by axum; no user
-                // callback needed.
+                // axum answers an incoming Ping itself; no user callback
+                // runs for a Ping or a Pong.
                 Some(Ok(_)) => {}
                 Some(Err(e)) => {
                     let error = E::from_ipe_error(crate::IpeError::network(format!(
@@ -5246,22 +5291,33 @@ async fn ws_loop<E, S>(
                     break;
                 }
             },
-            outgoing = rx.recv() => match outgoing {
-                Some(WsOut::Text(s)) => { if socket.send(Message::Text(s.into())).await.is_err() { break; } }
-                Some(WsOut::Binary(b)) => { if socket.send(Message::Binary(b.into())).await.is_err() { break; } }
-                Some(WsOut::Close) => { ws_send_close(&mut socket, Message::Close(None)).await; break; }
-                None => break,
-            },
+            // Ahead of the outbound queue, which would otherwise starve it.
             _ = heartbeat.tick() => {
                 if channel_refuses(&mut gate) {
                     ws_send_close(&mut socket, ws_denied_close()).await;
                     break;
                 }
-                // Send a Ping frame; if the peer has gone away the send will
-                // fail and we break, triggering onClose cleanup.
-                if socket.send(Message::Ping(axum::body::Bytes::new())).await.is_err() {
+                if unanswered_pings >= WS_UNANSWERED_PINGS_MAX {
+                    ws_send_close(&mut socket, Message::Close(None)).await;
                     break;
                 }
+                let ping = Message::Ping(axum::body::Bytes::new());
+                if !ws_send_within(&mut socket, ping, silence_bound).await {
+                    break;
+                }
+                unanswered_pings = unanswered_pings.saturating_add(1);
+            },
+            outgoing = rx.recv() => match outgoing {
+                Some(WsOut::Text(s)) => {
+                    let frame = Message::Text(s.into());
+                    if !ws_send_within(&mut socket, frame, silence_bound).await { break; }
+                }
+                Some(WsOut::Binary(b)) => {
+                    let frame = Message::Binary(b.into());
+                    if !ws_send_within(&mut socket, frame, silence_bound).await { break; }
+                }
+                Some(WsOut::Close) => { ws_send_close(&mut socket, Message::Close(None)).await; break; }
+                None => break,
             },
         }
     }
@@ -5298,66 +5354,134 @@ fn ws_resp(status: i64, body: &str) -> ServerResponse {
     }
 }
 
-/// Glob match with `*` wildcards (e.g. "https://*.example.com"). `*` matches any
-/// run of characters; all other chars are literal. Used for WS origin allowlists.
+/// One entry of a served WebSocket's origin allowlist, parsed once when the
+/// allowlist is set.
 ///
-/// Security (CSWSH glob bypass): when a `*` is followed by a non-empty literal
-/// anchor (a middle segment, or the trailing domain suffix), the region the `*`
-/// covers MUST be a syntactic host fragment — `[A-Za-z0-9.:-]` only. Without this
-/// a pattern like `https://*.example.com` would wrongly accept a forged origin
-/// such as `https://evil.com/.example.com` or `https://evil.com@x.example.com`,
-/// where the trusted suffix sits behind a path / userinfo delimiter. The explicit
-/// allow-all pattern `*` (and any pattern ending in `*`) keeps matching anything —
-/// that region has no literal anchor after it, so the user has opted into it.
-fn ws_origin_matches(pattern: &str, origin: &str) -> bool {
-    // A `*`-covered span that precedes a literal anchor may only contain host
-    // characters — never a `/`, `@`, `?`, `#`, whitespace, or control byte that
-    // could push the trusted literal behind a URL delimiter.
-    fn host_safe(span: &str) -> bool {
-        span.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+/// A `*` covers a run of host characters only (`[A-Za-z0-9.:-]`), never a `/`,
+/// `@`, `?`, `#`, whitespace or control byte that would put the literal after it
+/// behind a URL delimiter. A pattern may end in `*` only as the whole pattern
+/// (`*`, every origin) or as the port (`:*`, any port of the host before it).
+/// Any other trailing `*` leaves the end of the origin unchecked, so such a
+/// pattern admits nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OriginPattern(OriginRule);
+
+/// What an [`OriginPattern`] admits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OriginRule {
+    /// `*`: every origin.
+    Any,
+    /// The whole origin matches the glob.
+    Whole(OriginGlob),
+    /// The origin is `<host>:<decimal port>` and `<host>` matches the glob.
+    AnyPort(OriginGlob),
+    /// A trailing `*` in any other place: nothing.
+    Refused,
+}
+
+/// The literals of a glob: the one before the first `*`, then the one after
+/// each `*`. No `*` leaves `rest` empty and the glob exact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OriginGlob {
+    first: String,
+    rest: Vec<String>,
+}
+
+impl OriginGlob {
+    fn split(pattern: &str) -> Self {
+        let mut literals = pattern.split('*').map(str::to_owned);
+        Self {
+            first: literals.next().unwrap_or_default(),
+            rest: literals.collect(),
+        }
     }
-    let parts: Vec<&str> = pattern.split('*').collect();
-    if parts.len() == 1 {
-        return pattern == origin; // no wildcard → exact
-    }
-    let mut rest = origin;
-    // First segment must be a prefix (unless pattern starts with '*').
-    if let Some(first) = parts.first() {
-        if !rest.starts_with(first) {
+
+    fn matches(&self, text: &str) -> bool {
+        fn host_safe(span: &str) -> bool {
+            span.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+        }
+        let Some((last, middle)) = self.rest.split_last() else {
+            return text == self.first;
+        };
+        let Some(mut rest) = text.strip_prefix(self.first.as_str()) else {
             return false;
-        }
-        rest = rest.get(first.len()..).unwrap_or("");
-    }
-    // Middle segments must appear in order. (parts.len() >= 2 here — the
-    // len == 1 case returned early — so the slice is total.)
-    for seg in parts.get(1..parts.len() - 1).unwrap_or(&[]) {
-        if seg.is_empty() {
-            continue;
-        }
-        match rest.find(seg) {
-            Some(i) => {
-                // `rest[..i]` was covered by the preceding `*`, and `seg` is a
-                // literal anchor after it → enforce host-only.
-                if !host_safe(rest.get(..i).unwrap_or("")) {
-                    return false;
-                }
-                rest = rest.get(i + seg.len()..).unwrap_or("");
+        };
+        for literal in middle.iter().filter(|literal| !literal.is_empty()) {
+            let Some((covered, after)) = rest.split_once(literal.as_str()) else {
+                return false;
+            };
+            if !host_safe(covered) {
+                return false;
             }
-            None => return false,
+            rest = after;
+        }
+        // An empty last literal is the `*` before a `:*` port.
+        if last.is_empty() {
+            return host_safe(rest);
+        }
+        rest.strip_suffix(last.as_str()).is_some_and(host_safe)
+    }
+}
+
+impl OriginPattern {
+    /// The rule `pattern` states; a pattern outside the grammar admits nothing.
+    #[must_use]
+    pub fn parse(pattern: &str) -> Self {
+        if pattern == "*" {
+            return Self(OriginRule::Any);
+        }
+        if let Some(host) = pattern.strip_suffix(":*") {
+            // A host ending in `*` is checked only when that `*` is all of it.
+            if host.ends_with('*') && !host.ends_with("://*") {
+                return Self(OriginRule::Refused);
+            }
+            return Self(OriginRule::AnyPort(OriginGlob::split(host)));
+        }
+        if pattern.ends_with('*') {
+            return Self(OriginRule::Refused);
+        }
+        Self(OriginRule::Whole(OriginGlob::split(pattern)))
+    }
+
+    /// Whether this entry admits `origin`, the whole `Origin` header value.
+    fn admits(&self, origin: &str) -> bool {
+        match &self.0 {
+            OriginRule::Any => true,
+            OriginRule::Whole(glob) => glob.matches(origin),
+            OriginRule::AnyPort(host) => origin.rsplit_once(':').is_some_and(|(front, port)| {
+                !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && host.matches(front)
+            }),
+            OriginRule::Refused => false,
         }
     }
-    // Last segment must be a suffix (unless pattern ends with '*').
-    let last = parts.last().copied().unwrap_or("");
-    if last.is_empty() {
-        // Pattern ends with `*` → trailing region unrestricted (explicit allow-all).
-        return true;
+}
+
+/// Most distinct refused origin patterns one process reports.
+const REFUSED_ORIGIN_REPORTS_MAX: usize = 16;
+
+/// Report that `pattern` admits no origin: once per distinct text, since a
+/// handler may build its config on every request.
+fn report_refused_origin_pattern(pattern: &str) {
+    static REPORTED: std::sync::Mutex<Vec<RefusedText>> = std::sync::Mutex::new(Vec::new());
+    let text = RefusedText::new(pattern);
+    {
+        let mut reported = REPORTED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if reported.len() >= REFUSED_ORIGIN_REPORTS_MAX || reported.contains(&text) {
+            return;
+        }
+        reported.push(text.clone());
     }
-    if !rest.ends_with(last) {
-        return false;
-    }
-    // The span the trailing `*` covered (before the literal suffix) must be a host.
-    host_safe(rest.get(..rest.len() - last.len()).unwrap_or(""))
+    crate::system::emit_runtime_log(
+        "ws",
+        &format!(
+            "origin pattern `{}` admits no origin: `*` may end a pattern only alone (`*`) \
+             or as the port after a complete host (`:*`)",
+            text.raw()
+        ),
+    );
 }
 
 /// True when `Origin` is present and does not match `authority`, the
@@ -5429,11 +5553,7 @@ pub fn server_web_socket_upgrade<E: crate::FromIpeError + Send + 'static>(
                 crate::http_header::OriginHeader::One(origin) => Some(origin),
                 crate::http_header::OriginHeader::Refused => None,
             }
-            .is_some_and(|origin| {
-                cfg.originPatterns
-                    .iter()
-                    .any(|p| ws_origin_matches(p, origin))
-            });
+            .is_some_and(|origin| cfg.originPatterns.iter().any(|p| p.admits(origin)));
             if !allowed {
                 return ok_res(ws_resp(403, "websocket: origin not allowed"));
             }
@@ -5722,15 +5842,26 @@ pub fn ws_server_with_max_message_bytes<E: crate::FromIpeError + Send + 'static>
     }
 }
 
-/// `Ws.withOriginPatterns` — set the origin allowlist.  Empty list = dev
-/// allow-all; production mode with an empty list causes `upgrade` to return
-/// 403 (see `server_web_socket_upgrade`).
+/// `Ws.withOriginPatterns` — set the origin allowlist, parsing each entry into
+/// an [`OriginPattern`]. An entry outside the grammar admits nothing and is
+/// reported on stderr. An empty list is no allowlist: `upgrade` then admits
+/// only a same-origin request under a dev surface and answers 403 otherwise.
 pub fn ws_server_with_origin_patterns<E: crate::FromIpeError + Send + 'static>(
     ps: Vec<String>,
     cfg: WsServerCfg<E>,
 ) -> WsServerCfg<E> {
+    let patterns = ps
+        .iter()
+        .map(|text| {
+            let pattern = OriginPattern::parse(text);
+            if pattern == OriginPattern(OriginRule::Refused) {
+                report_refused_origin_pattern(text);
+            }
+            pattern
+        })
+        .collect();
     WsServerCfg {
-        originPatterns: ps,
+        originPatterns: patterns,
         ..cfg
     }
 }
@@ -5865,7 +5996,10 @@ mod ws_adapter_tests {
     fn with_origin_patterns_sets_field() {
         let cfg = ws_server_default_cfg::<String>();
         let cfg2 = ws_server_with_origin_patterns(vec!["https://example.com".into()], cfg);
-        assert_eq!(cfg2.originPatterns, vec!["https://example.com"]);
+        assert_eq!(
+            cfg2.originPatterns,
+            vec![OriginPattern::parse("https://example.com")]
+        );
     }
 
     #[test]
@@ -10171,6 +10305,18 @@ mod tests {
             "http://app.example.com"
         ));
         assert!(ws_origin_matches("*", "anything://x"));
+        assert!(ws_origin_matches(
+            "http://localhost:*",
+            "http://localhost:3000"
+        ));
+        assert!(ws_origin_matches(
+            "https://*.example.com:*",
+            "https://app.example.com:8443"
+        ));
+        assert!(ws_origin_matches(
+            "https://*:*",
+            "https://app.example.com:8443"
+        ));
         assert!(ws_origin_matches("*.local", "x.local"));
         assert!(!ws_origin_matches("*.local", "x.remote"));
         // CSWSH glob-bypass: the trusted suffix must not be reachable behind a
@@ -10191,11 +10337,67 @@ mod tests {
             "https://*.example.com",
             "https://evil.com#.example.com"
         ));
-        // A trailing `*` is an explicit allow-all of the remainder (opt-in).
-        assert!(ws_origin_matches(
+    }
+
+    /// A trailing `*` that is neither the whole pattern nor the port admits no
+    /// origin, not even the text before it.
+    #[test]
+    fn origin_pattern_with_an_unchecked_end_admits_nothing() {
+        let refused = [
             "https://app.example.com*",
-            "https://app.example.com/anything"
-        ));
+            "https://app.example.com/*",
+            "https://app.example.com:80*",
+            "https://app.example.com**",
+            "https://*",
+            "https://*.example.*",
+            "**",
+            "*:*",
+            "https://app.example.com*:*",
+        ];
+        let origins = [
+            "https://app.example.com",
+            "https://app.example.com:80",
+            "https://app.example.com:8080",
+            "https://app.example.company",
+            "https://app.example.company:443",
+            "https://app.example.com.attacker.net",
+            "https://app.example.com@attacker.net",
+            "https://app.example.com/anything",
+            "",
+        ];
+        for pattern in refused {
+            for origin in origins {
+                assert!(
+                    !ws_origin_matches(pattern, origin),
+                    "{pattern} must not admit {origin:?}"
+                );
+            }
+        }
+    }
+
+    /// `:*` stands for a decimal port and nothing else.
+    #[test]
+    fn origin_port_wildcard_admits_only_a_port() {
+        let pattern = "https://app.example.com:*";
+        assert!(ws_origin_matches(pattern, "https://app.example.com:8443"));
+        for origin in [
+            "https://app.example.com",
+            "https://app.example.com:",
+            "https://app.example.com:8443/path",
+            "https://app.example.com:8443@attacker.net",
+            "https://app.example.com:8443.attacker.net",
+            "https://app.example.com.attacker.net:8443",
+        ] {
+            assert!(
+                !ws_origin_matches(pattern, origin),
+                "{pattern} must not admit {origin}"
+            );
+        }
+    }
+
+    /// Whether the allowlist entry `pattern` admits `origin`.
+    fn ws_origin_matches(pattern: &str, origin: &str) -> bool {
+        OriginPattern::parse(pattern).admits(origin)
     }
 
     fn mk_ws_req(headers: &[(&str, &str)]) -> ServerRequest {
@@ -10302,7 +10504,7 @@ mod tests {
     async fn ws_allowlist_refuses_a_repeated_or_undecodable_origin() {
         let status = |pattern: &str, headers: &[(&str, &str)]| {
             let mut cfg = ws_server_default_cfg::<String>();
-            cfg.originPatterns = vec![pattern.to_owned()];
+            cfg.originPatterns = vec![OriginPattern::parse(pattern)];
             let req = mk_ws_req(headers);
             async move {
                 match server_web_socket_upgrade::<String>(req, cfg).await {
@@ -10318,12 +10520,14 @@ mod tests {
             status(exact, &[("Origin", exact), ("origin", exact)]).await,
             403
         );
-        let open_tail = "https://victim.example*";
-        assert_eq!(status(open_tail, &[("Origin", exact)]).await, 400);
+        assert_eq!(status("*", &[("Origin", exact)]).await, 400);
         assert_eq!(
-            status(open_tail, &[("Origin", "https://victim.example\u{1}")]).await,
+            status("*", &[("Origin", "https://victim.example\u{1}")]).await,
             403
         );
+        // A refused entry keeps the allowlist in force and admits nothing.
+        let open_tail = "https://victim.example*";
+        assert_eq!(status(open_tail, &[("Origin", exact)]).await, 403);
     }
 
     /// The authority a request carries reaches the upgrade's origin check: an
@@ -10530,7 +10734,7 @@ mod tests {
             }
         }
         let mut cfg = ws_server_default_cfg::<String>();
-        cfg.originPatterns = vec!["https://victim.example".to_owned()];
+        cfg.originPatterns = vec![OriginPattern::parse("https://victim.example")];
         let req = mk_ws_req(&[
             ("origin", "https://victim.example"),
             ("host", "victim.example"),
@@ -13059,6 +13263,154 @@ mod tests {
         );
     }
 
+    /// A socket whose peer answers every Ping with a Pong and takes every frame.
+    struct AnsweringSocket {
+        pongs: tokio::sync::mpsc::UnboundedReceiver<axum::extract::ws::Message>,
+        peer: tokio::sync::mpsc::UnboundedSender<axum::extract::ws::Message>,
+    }
+
+    impl futures_util::Stream for AnsweringSocket {
+        type Item = Result<axum::extract::ws::Message, axum::Error>;
+
+        fn poll_next(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            self.pongs.poll_recv(cx).map(|frame| frame.map(Ok))
+        }
+    }
+
+    impl futures_util::Sink<axum::extract::ws::Message> for AnsweringSocket {
+        type Error = std::convert::Infallible;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn start_send(
+            self: Pin<&mut Self>,
+            item: axum::extract::ws::Message,
+        ) -> Result<(), Self::Error> {
+            if let axum::extract::ws::Message::Ping(payload) = item {
+                let _ = self.peer.send(axum::extract::ws::Message::Pong(payload));
+            }
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// How long `ws_loop` serves `socket` under a 30 second heartbeat, or
+    /// `None` when it is still serving after ten minutes.
+    async fn heartbeat_lifetime<S>(
+        socket: S,
+        cfg: WsServerCfg<String>,
+    ) -> Option<std::time::Duration>
+    where
+        S: futures_util::Stream<Item = Result<axum::extract::ws::Message, axum::Error>>
+            + futures_util::Sink<axum::extract::ws::Message>
+            + Unpin,
+    {
+        let ceilings = WsCeilings {
+            send_buffer: 16,
+            max_connections: usize::MAX,
+            heartbeat_secs: 30,
+        };
+        let id = WS_NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let served = ws_loop(
+            socket,
+            cfg,
+            id,
+            ceilings,
+            ChannelCredentials::of_request(),
+            None,
+            shutdown::Drain::never(),
+        );
+        let began = tokio::time::Instant::now();
+        let lived = tokio::time::timeout(std::time::Duration::from_secs(600), served)
+            .await
+            .ok()
+            .map(|()| began.elapsed());
+        // A socket still served when the wait ends leaves no registry entry.
+        ws_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+        lived
+    }
+
+    /// Whether `lived` is `secs` seconds, to the timer's granularity.
+    fn lasted(lived: Option<std::time::Duration>, secs: u64) -> bool {
+        lived.is_some_and(|lived| {
+            lived >= std::time::Duration::from_secs(secs)
+                && lived < std::time::Duration::from_secs(secs + 1)
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_peer_is_disconnected_after_two_unanswered_pings() {
+        use axum::extract::ws::Message;
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let lived = heartbeat_lifetime(
+            RecordingSocket(Arc::clone(&sent)),
+            ws_server_default_cfg::<String>(),
+        )
+        .await;
+        assert!(lasted(lived, 90), "closed two intervals on: {lived:?}");
+        let frames = sent.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert!(
+            matches!(
+                frames.as_slice(),
+                [Message::Ping(_), Message::Ping(_), Message::Close(None)]
+            ),
+            "two pings then the close; sent {frames:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_answers_each_ping_stays_connected() {
+        let (peer, pongs) = tokio::sync::mpsc::unbounded_channel();
+        let lived = heartbeat_lifetime(
+            AnsweringSocket { pongs, peer },
+            ws_server_default_cfg::<String>(),
+        )
+        .await;
+        assert_eq!(lived, None, "an answering peer is never dropped");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_takes_no_ping_is_disconnected() {
+        let lived = heartbeat_lifetime(StalledSocket, ws_server_default_cfg::<String>()).await;
+        assert!(lasted(lived, 90), "a stalled ping is bounded: {lived:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_takes_no_message_is_disconnected() {
+        let cfg = WsServerCfg {
+            onConnect: Arc::new(|handle: WsHandle| {
+                ws_server_send_to_client::<String>(handle, "unread".to_string())
+            }),
+            ..ws_server_default_cfg::<String>()
+        };
+        let lived = heartbeat_lifetime(StalledSocket, cfg).await;
+        assert!(lasted(lived, 60), "a stalled message is bounded: {lived:?}");
+    }
+
     // ── authenticated routes (fail-closed) ────────────────────────────
     #[cfg(feature = "jwt")]
     mod authed {
@@ -13991,6 +14343,92 @@ mod tests {
             );
         }
 
+        // The lifetime tests arm nothing, so a process of their own runs them
+        // without a revocation store.
+
+        #[tokio::test(start_paused = true)]
+        async fn ws_closes_at_the_verified_tokens_deadline_without_a_store() {
+            let cap = crate::jwt::now_unix_seconds() + 5;
+            let token = hs256(&session_claims("ws-life-subject", "ws-life-jti", cap));
+            let (credentials, gate) = in_request_scope(async move {
+                let verified = crate::auth::auth_verify_token(SECRET.to_string(), token);
+                assert!(
+                    matches!(verified, IpeResult::Ok(_)),
+                    "the kernel admits the token"
+                );
+                let credentials = ChannelCredentials::of_request();
+                let gate = ChannelGate::open(&credentials).ok().flatten();
+                (credentials, gate)
+            })
+            .await;
+            assert!(gate.is_some(), "a request's channel is gated");
+            let mut peer = serve_ws(credentials, gate).await;
+            let frame = next_frame(&mut peer, std::time::Duration::from_secs(10)).await;
+            assert!(
+                is_denied_close(frame.as_ref()),
+                "the socket never outlives the token: {frame:?}"
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn token_verified_in_on_message_bounds_the_socket_lifetime() {
+            let (credentials, gate) = in_request_scope(async {
+                let credentials = ChannelCredentials::of_request();
+                let gate = ChannelGate::open(&credentials).ok().flatten();
+                (credentials, gate)
+            })
+            .await;
+            assert!(
+                gate.is_some(),
+                "a request that bound nothing is still gated"
+            );
+            let mut peer = serve_ws_with(credentials, gate, OnMessage::Verify).await;
+            let cap = crate::jwt::now_unix_seconds() + 5;
+            let token = hs256(&session_claims("ws-late-subject", "ws-late-jti", cap));
+            assert!(
+                peer.to_server
+                    .send(axum::extract::ws::Message::Text(token.into()))
+                    .is_ok()
+            );
+            let delivered = tokio::time::timeout(RECHECK_COALESCE, peer.delivered.recv()).await;
+            assert!(
+                matches!(delivered, Ok(Some(_))),
+                "the token reaches onMessage"
+            );
+            let frame = next_frame(&mut peer, std::time::Duration::from_secs(10)).await;
+            assert!(
+                is_denied_close(frame.as_ref()),
+                "the socket never outlives a token it verified: {frame:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn authed_route_bounds_its_request_by_the_token_lifetime() {
+            let cap = crate::jwt::now_unix_seconds() + 120;
+            let claims = session_claims("route-life-subject", "route-life-jti", cap);
+            let route =
+                server_get_authed::<String, _>("/me".to_string(), bearer_cfg(), |_req, _p| {
+                    let deadline = request_bindings()
+                        .and_then(|bindings| {
+                            bindings
+                                .lock()
+                                .ok()
+                                .and_then(|held| held.earliest_deadline())
+                        })
+                        .map_or_else(String::new, |at| at.get().to_string());
+                    Box::pin(std::future::ready(ok_res(server_text(deadline))))
+                });
+            let RouteTarget::Handler(_, h) = route.target else {
+                panic!("a GET route carries a handler");
+            };
+            let admitted = dispatch(&h, bearer_req(&claims))
+                .await
+                .0
+                .expect("guarded handler never returns Err");
+            assert_eq!(admitted.status, 200);
+            assert_eq!(admitted.body, cap.to_string());
+        }
+
         /// Serve one GET of `/public` through a real `method_router` whose
         /// route handler is `h`, and answer the response body.
         async fn serve_public(h: ErasedHandler) -> String {
@@ -14374,7 +14812,7 @@ mod tests {
                 crate::revocation::revoke_session("ws-upgrade-jti".to_string(), cap)
                     .expect("revoke");
                 let mut cfg = ws_server_default_cfg::<String>();
-                cfg.originPatterns = vec!["https://victim.example".to_owned()];
+                cfg.originPatterns = vec![OriginPattern::parse("https://victim.example")];
                 let req = mk_ws_req(&[
                     ("origin", "https://victim.example"),
                     ("host", "victim.example"),
