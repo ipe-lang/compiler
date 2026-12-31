@@ -1,6 +1,6 @@
 use super::{
     BuildOptions, BundleFinish, BundleHost, CliError, EmittedCrate, OutTarget, PackageFrontEnd,
-    Packaged, RuntimeContext, RuntimeEmit, SettingsSource, apply_fixes_cmd, attribute_canon_errors,
+    Packaged, RuntimeContext, RuntimeEmit, apply_fixes_cmd, attribute_canon_errors,
     attribute_post_link_error, bluegreen_enabled, build_held_into, build_root_into,
     bundle_delivery, compile_prepared, create_source_root, emit_machine_error, emit_permissions,
     frame_infer_error, gate_decoder_pipelines, home_to_source_map, run_version,
