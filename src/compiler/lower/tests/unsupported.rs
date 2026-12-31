@@ -358,7 +358,7 @@ fn wildcard_parameter_lowers_to_a_fresh_binder() -> DResult<()> {
     let f = i.intern("f")?;
     let ty = canon::Type::Lambda(Box::new(con_int(&mut i)?), Box::new(con_int(&mut i)?));
     // `f _ = 0` — a wildcard parameter is now a valid IRREFUTABLE binding
-    // position (IPE-L0105 retired for param patterns; a refutable param is the
+    // position (a refutable param is the
     // separate IPE-T0015 gate). It lowers to a fresh unused parameter carrying
     // the annotated type, with no destructure prologue.
     let patterns = vec![Located::new(Span::new(20, 21), canon::Pattern_::PAnything)];

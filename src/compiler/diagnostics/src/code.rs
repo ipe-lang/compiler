@@ -309,8 +309,6 @@ code! {
     IPE_P0016 = "IPE-P0016", "float literal out of range", "IPE-P0016";
     /// unterminated block comment
     IPE_P0017 = "IPE-P0017", "unterminated block comment", "IPE-P0017";
-    /// a space before `.` reads as an accessor function (unsupported)
-    IPE_P0018 = "IPE-P0018", "a space before '.' reads as an accessor function", "IPE-P0018";
     /// malformed module header
     IPE_P0020 = "IPE-P0020", "malformed module header", "IPE-P0020";
     /// malformed exposing list
@@ -540,32 +538,18 @@ code! {
     // Lower / not-yet-supported (IPE-L####)
     // -----------------------------------------------------------------------
 
-    /// pattern kind not supported yet
-    IPE_L0100 = "IPE-L0100", "pattern kind not supported yet", "IPE-L0100";
     /// operator not supported yet
     IPE_L0101 = "IPE-L0101", "operator not supported yet", "IPE-L0101";
     /// polymorphic type variables not supported yet
     IPE_L0102 = "IPE-L0102", "polymorphic value's type could not be determined", "IPE-L0102";
-    /// function-valued parameters/returns not supported yet
-    IPE_L0103 = "IPE-L0103", "function-valued parameters/returns not supported yet", "IPE-L0103";
-    /// only `Task ()` is supported yet
-    IPE_L0104 = "IPE-L0104", "only Task () is supported yet", "IPE-L0104";
-    /// parameter destructuring not supported yet
-    IPE_L0105 = "IPE-L0105", "parameter destructuring not supported yet", "IPE-L0105";
-    /// top-level function needs a type signature
-    IPE_L0106 = "IPE-L0106", "top-level function needs a type signature", "IPE-L0106";
     /// first-class functions not supported yet
     IPE_L0107 = "IPE-L0107", "function value in a record field not supported here", "IPE-L0107";
     /// kernel function not available yet
     IPE_L0108 = "IPE-L0108", "kernel function not available yet", "IPE-L0108";
-    /// partial or over-application of a function not supported yet
-    IPE_L0110 = "IPE-L0110", "partial or over-application not supported yet", "IPE-L0110";
     /// updating a generic record needs a bounded type parameter
     IPE_L0111 = "IPE-L0111", "updating a generic record is not supported yet", "IPE-L0111";
     /// a constructor payload sub-pattern other than a variable / wildcard
     IPE_L0112 = "IPE-L0112", "nested constructor payload patterns not supported yet", "IPE-L0112";
-    /// a data constructor used as a first-class function value / partially applied
-    IPE_L0113 = "IPE-L0113", "constructor used as a function value not supported yet", "IPE-L0113";
     /// a function value stored in a constructor payload not supported yet
     IPE_L0114 = "IPE-L0114", "function value in a constructor payload not supported yet", "IPE-L0114";
     /// a tuple pattern beyond a single irrefutable destructure not supported yet
@@ -609,8 +593,6 @@ code! {
     /// an `as`-alias in a refutable match-arm position whose inner pattern needs
     /// Rust-level runtime dispatch (a nested constructor / literal / list pattern)
     IPE_L0128 = "IPE-L0128", "alias over a dispatch-needing nested pattern not supported yet", "IPE-L0128";
-    /// A routed `Web.tea` under `--target wasm` (client router not yet built).
-    IPE_L0129 = "IPE-L0129", "routed Web.tea not supported in a web client build yet", "IPE-L0129";
     /// a foreign opaque FFI handle (possibly non-`Clone`) is used more than once
     IPE_L0130 = "IPE-L0130", "a foreign opaque FFI handle is used more than once", "IPE-L0130";
     /// a row-polymorphic record annotation `{ r | f : T }` reached the backend
@@ -836,18 +818,10 @@ code! {
     IPE_I0011 = "IPE-I0011", "intern: symbol table exhausted", "IPE-I0011";
     /// ICE: match on unknown variant
     IPE_I0100 = "IPE-I0100", "ICE: match on unknown variant", "IPE-I0100";
-    /// ICE: duplicate match arm
-    IPE_I0101 = "IPE-I0101", "ICE: duplicate match arm", "IPE-I0101";
     /// ICE: non-exhaustive match
     IPE_I0102 = "IPE-I0102", "ICE: non-exhaustive match", "IPE-I0102";
-    /// ICE: match arm enum mismatch
-    IPE_I0103 = "IPE-I0103", "ICE: match arm enum mismatch", "IPE-I0103";
-    /// ICE: no Rust name for symbol
-    IPE_I0200 = "IPE-I0200", "ICE: no Rust name for symbol", "IPE-I0200";
     /// ICE: dangling value/variant symbol
     IPE_I0201 = "IPE-I0201", "ICE: dangling value/variant symbol", "IPE-I0201";
-    /// ICE: cross-module type-name collision
-    IPE_I0202 = "IPE-I0202", "ICE: cross-module type-name collision", "IPE-I0202";
     /// ICE: golden anchor missing
     IPE_I0203 = "IPE-I0203", "ICE: golden anchor missing", "IPE-I0203";
 }
@@ -858,9 +832,22 @@ code! {
 /// code keeps its one meaning, and `ipe doc` reports it as no code rather than
 /// a page about something else.
 pub const RETIRED_CODES: &[&str] = &[
+    "IPE-I0101",
+    "IPE-I0103",
+    "IPE-I0200",
+    "IPE-I0202",
+    "IPE-L0100",
+    "IPE-L0103",
+    "IPE-L0104",
+    "IPE-L0105",
+    "IPE-L0106",
+    "IPE-L0110",
+    "IPE-L0113",
     "IPE-L0118",
+    "IPE-L0129",
     "IPE-L0133",
     "IPE-N0037",
+    "IPE-P0018",
     "IPE-P0023",
     "IPE-P0066",
     "IPE-P0067",

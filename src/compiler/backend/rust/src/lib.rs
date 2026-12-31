@@ -2020,7 +2020,7 @@ impl<'a> EmitCtx<'a> {
                 // in `home`, so they do not collide — each keys a distinct Rust
                 // enum. A genuine duplicate `(home, name)` (the SAME type
                 // declared twice) is caught upstream by the link-level gate; this
-                // stays as a fail-closed defence-in-depth backstop (IPE-I0202).
+                // stays as a fail-closed defence-in-depth backstop.
                 let key = (def.home.clone(), def.name);
                 if enum_names.contains_key(&key) {
                     return Err(Diagnostic::Name {

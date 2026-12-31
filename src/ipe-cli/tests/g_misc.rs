@@ -80,8 +80,8 @@ mod golden_harness_coverage;
 mod golden_http_statuscode_imagesrc_seal;
 #[path = "g_misc/golden_if_expr.rs"]
 mod golden_if_expr;
-#[path = "g_misc/golden_l0105_refutable_gates.rs"]
-mod golden_l0105_refutable_gates;
+#[path = "g_misc/golden_t0015_refutable_gates.rs"]
+mod golden_t0015_refutable_gates;
 #[path = "g_misc/golden_lambda_field_access_seal.rs"]
 mod golden_lambda_field_access_seal;
 #[path = "g_misc/golden_lazy_emit_seal.rs"]

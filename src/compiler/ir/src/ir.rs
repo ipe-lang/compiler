@@ -4462,7 +4462,7 @@ impl Match {
             let variant = *variant;
             if !expected.contains(&variant) {
                 return Err(Diagnostic::CompilerBug {
-                    where_: "ipe_ir::Match::new",
+                    where_: "ir.match.unknown_variant",
                     detail: format!(
                         "match arm covers variant {} not in the scrutinee's enum",
                         variant.as_raw()
@@ -4476,7 +4476,7 @@ impl Match {
 
         if covered != expected {
             return Err(Diagnostic::CompilerBug {
-                where_: "ipe_ir::Match::new",
+                where_: "ir.match.non_exhaustive",
                 detail: format!(
                     "non-exhaustive match: top constructors cover {} of {} variants",
                     covered.len(),
@@ -4523,7 +4523,7 @@ impl Match {
     pub fn new_flat(scrutinee: Expr, arms: Vec<Arm>) -> DResult<Self> {
         let Some(last) = arms.last() else {
             return Err(Diagnostic::CompilerBug {
-                where_: "ipe_ir::Match::new_flat",
+                where_: "ir.match.non_exhaustive",
                 detail: "flat match has no arms".to_owned(),
             });
         };
@@ -4563,7 +4563,7 @@ impl Match {
             && !all_product_shaped
         {
             return Err(Diagnostic::CompilerBug {
-                where_: "ipe_ir::Match::new_flat",
+                where_: "ir.match.non_exhaustive",
                 detail: "flat match is not structurally exhaustive (no trailing \
                          catch-all, not a complete Bool cover, not a \
                          constructor-headed cover, not a list cover, and not a \
@@ -5084,7 +5084,7 @@ mod tests {
             guard: None,
         }];
         let r = Match::new(Expr::Var(i.intern("msg")?), arms, &[inc, dec]);
-        assert!(matches!(r, Err(Diagnostic::CompilerBug { .. })));
+        assert!(matches!(r, Err(d) if d.code() == ipe_diagnostics::IPE_I0102));
         Ok(())
     }
 
@@ -5197,7 +5197,7 @@ mod tests {
             },
         ];
         let r = Match::new(Expr::Var(i.intern("msg")?), arms, &[inc, dec]);
-        assert!(matches!(r, Err(Diagnostic::CompilerBug { .. })));
+        assert!(matches!(r, Err(d) if d.code() == ipe_diagnostics::IPE_I0100));
         Ok(())
     }
 

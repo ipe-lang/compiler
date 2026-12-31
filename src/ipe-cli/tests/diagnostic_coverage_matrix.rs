@@ -42,36 +42,6 @@ const ALLOWLIST: &[(&str, &str, &str)] = &[
     ),
     (
         "refusal-tested",
-        "IPE-I0100",
-        "ICE: match on unknown variant requires compiler-internal corruption",
-    ),
-    (
-        "refusal-tested",
-        "IPE-I0101",
-        "ICE: duplicate match arm requires compiler-internal corruption",
-    ),
-    (
-        "refusal-tested",
-        "IPE-I0102",
-        "ICE: non-exhaustive match requires compiler-internal corruption",
-    ),
-    (
-        "refusal-tested",
-        "IPE-I0103",
-        "ICE: match arm enum mismatch requires compiler-internal corruption",
-    ),
-    (
-        "refusal-tested",
-        "IPE-I0200",
-        "ICE: no Rust name for symbol requires compiler-internal corruption",
-    ),
-    (
-        "refusal-tested",
-        "IPE-I0202",
-        "ICE: cross-module type-name collision requires compiler-internal corruption",
-    ),
-    (
-        "refusal-tested",
         "IPE-I0203",
         "ICE: golden anchor missing requires compiler-internal corruption",
     ),
@@ -85,31 +55,6 @@ const ALLOWLIST: &[(&str, &str, &str)] = &[
     // ── IPE-L#### (lowering / not-yet-supported) ────────────────────────────
     (
         "refusal-tested",
-        "IPE-L0100",
-        "pattern kind gate not yet reached by any constant assertion or wire literal",
-    ),
-    (
-        "refusal-tested",
-        "IPE-L0103",
-        "function-valued parameter gate not yet reached by any constant assertion or wire literal",
-    ),
-    (
-        "refusal-tested",
-        "IPE-L0104",
-        "Task () gate not yet reached by any constant assertion or wire literal",
-    ),
-    (
-        "refusal-tested",
-        "IPE-L0105",
-        "parameter destructuring gate not yet reached by any constant assertion or wire literal",
-    ),
-    (
-        "refusal-tested",
-        "IPE-L0110",
-        "partial application gate not yet reached by any constant assertion or wire literal",
-    ),
-    (
-        "refusal-tested",
         "IPE-L0111",
         "generic record update gate not yet reached by any constant assertion or wire literal",
     ),
@@ -120,11 +65,6 @@ const ALLOWLIST: &[(&str, &str, &str)] = &[
     ),
     (
         "refusal-tested",
-        "IPE-L0113",
-        "constructor-as-fn gate not yet reached by any constant assertion or wire literal",
-    ),
-    (
-        "refusal-tested",
         "IPE-L0122",
         "Web.route param-count gate not yet reached by any constant assertion or wire literal",
     ),
@@ -132,11 +72,6 @@ const ALLOWLIST: &[(&str, &str, &str)] = &[
         "refusal-tested",
         "IPE-L0124",
         "Web.tea no-page field gate not yet reached by any constant assertion or wire literal",
-    ),
-    (
-        "refusal-tested",
-        "IPE-L0129",
-        "wasm routed gate not yet reached by any constant assertion or wire literal",
     ),
     (
         "refusal-tested",
@@ -175,11 +110,6 @@ const ALLOWLIST: &[(&str, &str, &str)] = &[
         "the injective name fold disambiguates colliding Rust names, so N0048 fires only when every suffix up to the 1,000,000 ceiling is taken — driving it needs ~1M colliding definitions, impractical in the suite",
     ),
     // ── IPE-P#### (parse) ────────────────────────────────────────────────────
-    (
-        "refusal-tested",
-        "IPE-P0018",
-        "accessor-space gate not yet reached by any constant assertion or wire literal",
-    ),
     (
         "refusal-tested",
         "IPE-P0070",

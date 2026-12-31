@@ -12,11 +12,8 @@
 use crate::code::{
     Code, Family, IPE_E0001, IPE_E0002, IPE_E0003, IPE_E0013, IPE_E0014, IPE_F4400, IPE_F4401,
     IPE_F4402, IPE_F4410, IPE_F4411, IPE_F4412, IPE_F4413, IPE_F4414, IPE_F4415, IPE_F4416,
-    IPE_I0001, IPE_I0010, IPE_I0011, IPE_I0100, IPE_I0101, IPE_I0102, IPE_I0103, IPE_I0200,
-    IPE_I0201, IPE_I0202, IPE_I0203, IPE_L0100, IPE_L0101, IPE_L0102, IPE_L0103, IPE_L0104,
-    IPE_L0105, IPE_L0106, IPE_L0107, IPE_L0108, IPE_L0110, IPE_L0111, IPE_L0112, IPE_L0113,
-    IPE_L0114, IPE_L0115, IPE_L0116, IPE_L0117, IPE_L0119, IPE_L0120, IPE_L0121, IPE_L0122,
-    IPE_L0123, IPE_L0124, IPE_L0125, IPE_L0126, IPE_L0127, IPE_L0128, IPE_L0129, IPE_L0130,
+    IPE_I0001, IPE_I0010, IPE_I0011, IPE_I0100, IPE_I0102, IPE_I0201, IPE_I0203, IPE_L0101, IPE_L0102, IPE_L0107, IPE_L0108, IPE_L0111, IPE_L0112, IPE_L0114, IPE_L0115, IPE_L0116, IPE_L0117, IPE_L0119, IPE_L0120, IPE_L0121, IPE_L0122,
+    IPE_L0123, IPE_L0124, IPE_L0125, IPE_L0126, IPE_L0127, IPE_L0128, IPE_L0130,
     IPE_L0131, IPE_L0132, IPE_L0134, IPE_L0135, IPE_L0136, IPE_L0140, IPE_L0141, IPE_L0142,
     IPE_L0143, IPE_L0144, IPE_L0145, IPE_L0146, IPE_L0147, IPE_L0148, IPE_L0149, IPE_L0150,
     IPE_L0151, IPE_L0152, IPE_L0153, IPE_L0154, IPE_L0155, IPE_L0156, IPE_L0157, IPE_L0158,
@@ -28,7 +25,7 @@ use crate::code::{
     IPE_N0041, IPE_N0042, IPE_N0043, IPE_N0044, IPE_N0045, IPE_N0046, IPE_N0047, IPE_N0048,
     IPE_N0049, IPE_N0050, IPE_N0051, IPE_N0052, IPE_N0053, IPE_N0054, IPE_N0055, IPE_N0056,
     IPE_N0060, IPE_N0061, IPE_N0062, IPE_P0001, IPE_P0002, IPE_P0003, IPE_P0010, IPE_P0011,
-    IPE_P0012, IPE_P0013, IPE_P0014, IPE_P0015, IPE_P0016, IPE_P0017, IPE_P0018, IPE_P0020,
+    IPE_P0012, IPE_P0013, IPE_P0014, IPE_P0015, IPE_P0016, IPE_P0017, IPE_P0020,
     IPE_P0021, IPE_P0030, IPE_P0031, IPE_P0040, IPE_P0041, IPE_P0050, IPE_P0060, IPE_P0061,
     IPE_P0062, IPE_P0063, IPE_P0064, IPE_P0065, IPE_P0068, IPE_P0069, IPE_P0070, IPE_P0071,
     IPE_P0072, IPE_P0073, IPE_P0074, IPE_P0075, IPE_P0076, IPE_P0077, IPE_P0078, IPE_S0001,
@@ -481,11 +478,6 @@ pub enum ParseError {
     UnknownChar(char),
     /// A lone `.` not part of `..` or a qualified name. [IPE-P0011]
     StrayDot,
-    /// A `.` with whitespace before it in expression position, e.g. `f .x`.
-    /// No longer produced: `f .x` now parses as the first-class accessor `.x`
-    /// (the getter `\r -> r.x`) applied to `f`. The code is retained in the
-    /// catalog so historical diagnostics/explanations resolve. [IPE-P0018]
-    SpaceBeforeDot,
     /// A digit immediately followed by an identifier character. [IPE-P0012]
     NumberJoinedToName(char),
     /// An integer literal that does not fit in `i64`. [IPE-P0013]
@@ -2068,8 +2060,6 @@ features! {
 /// maps to an `IPE-L01##` code; the `[feature: …]` tag matches the spec.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Feature {
-    /// Wildcard/variable/literal patterns. [IPE-L0100]
-    CasePatternKinds,
     /// Binary operators other than `+`/`-`. [IPE-L0101]
     BinOps,
     /// A value whose type stays fully polymorphic — the solver never pinned it
@@ -2077,14 +2067,6 @@ pub enum Feature {
     /// backend emits generic *functions*, but cannot yet represent an
     /// under-determined polymorphic *value*). [IPE-L0102]
     Polymorphism,
-    /// Function types in argument/return position of a value annotation. [IPE-L0103]
-    HigherOrderValues,
-    /// Task types other than `Task ()`. [IPE-L0104]
-    TaskResults,
-    /// Non-variable function parameters. [IPE-L0105]
-    ParamPatterns,
-    /// Unannotated top-level functions with parameters. [IPE-L0106]
-    UntypedFunctions,
     /// Bare function references / non-name callees. [IPE-L0107]
     FirstClassFunctions,
     /// A function value that reaches a position on another function carrier inside a container.
@@ -2098,10 +2080,6 @@ pub enum Feature {
     FnCarrierConflict,
     /// Kernel calls beyond the supported set. [IPE-L0108]
     Kernels,
-    /// A call whose argument count differs from the callee's declared arity:
-    /// partial application (`add 2` where `add` takes two) or over-application
-    /// across the arity boundary (`f 1 2` where `f` takes one). [IPE-L0110]
-    PartialOverApplication,
     /// A functional update `{ r | … }` on a record whose type is generic (a field
     /// typed by a type variable). The backend copies the base record with
     /// `.clone()`, which needs the type parameter to be `Clone`-bounded —
@@ -2127,16 +2105,6 @@ pub enum Feature {
     /// and honoring it by reference would require matching the
     /// whole arm by reference — a materially larger redesign. [IPE-L0128]
     AliasOverRefutablePayload,
-    /// A routed `Web.tea` (Model with a `page` field + `routes`) compiled
-    /// with `--target wasm`. The browser client runs the single-page loop
-    /// today; the client-side router is a staged follow-up. [IPE-L0129]
-    WasmRoutedApp,
-    /// A data constructor named as a first-class function *value* — referenced
-    /// bare (`map Just xs`) or partially applied (`Node l 1` for a three-field
-    /// `Node`). The lowerer handles a *saturated* construction (`Just 5`, `Node l 1 r`);
-    /// constructor-as-function awaits the same first-class-value machinery as a
-    /// partially-applied top-level function. [IPE-L0113]
-    CtorAsFunction,
     /// A function value stored in a CONSTRUCTOR PAYLOAD — declared
     /// (`type Box = Mk (Int -> Int)`) or laundered there through a type variable
     /// (`type Box a = Mk a` applied as `Mk (\n -> n + 1)`). The generated Rust
@@ -3448,9 +3416,6 @@ pub enum Hint {
     ModuleHeaderExample,
     /// Suggest `..` or `Module.name` for a stray dot.
     UseDotDotOrQualified,
-    /// Name both readings of a space before `.` and point to the field-access
-    /// fix (remove the space); the accessor-function reading is unsupported.
-    RemoveSpaceBeforeDot,
     /// Suggest separating a number and a name with a space.
     SeparateWithSpace,
     /// State the `i64` integer-literal range.
@@ -3891,7 +3856,7 @@ const fn type_code_family() -> Code {
     in_type(IPE_T0001)
 }
 const fn lower_code_family() -> Code {
-    in_lower(IPE_L0100)
+    in_lower(IPE_L0101)
 }
 const fn ffi_code_family() -> Code {
     in_ffi(IPE_F4400)
@@ -3907,7 +3872,6 @@ const fn parse_code(msg: &ParseError) -> Code {
         ParseError::TooDeep | ParseError::NestingTooDeep { .. } => IPE_P0003,
         ParseError::UnknownChar(_) => IPE_P0010,
         ParseError::StrayDot => IPE_P0011,
-        ParseError::SpaceBeforeDot => IPE_P0018,
         ParseError::NumberJoinedToName(_) => IPE_P0012,
         ParseError::IntLiteralOutOfRange => IPE_P0013,
         ParseError::FloatLiteralOutOfRange => IPE_P0016,
@@ -4084,21 +4048,13 @@ const fn lower_code(msg: &LowerError) -> Code {
 
 const fn feature_code(f: Feature) -> Code {
     in_lower(match f {
-        Feature::CasePatternKinds => IPE_L0100,
         Feature::BinOps => IPE_L0101,
         Feature::Polymorphism => IPE_L0102,
-        Feature::HigherOrderValues => IPE_L0103,
-        Feature::TaskResults => IPE_L0104,
-        Feature::ParamPatterns => IPE_L0105,
-        Feature::UntypedFunctions => IPE_L0106,
         Feature::FirstClassFunctions | Feature::FnCarrierConflict => IPE_L0107,
         Feature::Kernels => IPE_L0108,
-        Feature::PartialOverApplication => IPE_L0110,
         Feature::BoundedRecordUpdate => IPE_L0111,
         Feature::NestedPayloadPatterns => IPE_L0112,
         Feature::AliasOverRefutablePayload => IPE_L0128,
-        Feature::WasmRoutedApp => IPE_L0129,
-        Feature::CtorAsFunction => IPE_L0113,
         Feature::CtorPayloadFunction
         | Feature::TaskLoopFunctionState
         | Feature::DecoderFunctionPayload => IPE_L0114,
@@ -4127,12 +4083,8 @@ fn bug_code(where_: &str) -> Code {
         "intern.resolve" => IPE_I0010,
         "intern.capacity" => IPE_I0011,
         "ir.match.unknown_variant" => IPE_I0100,
-        "ir.match.duplicate_arm" => IPE_I0101,
         "ir.match.non_exhaustive" => IPE_I0102,
-        "ir.match.arm_enum_mismatch" => IPE_I0103,
-        "backend.no_rust_name" => IPE_I0200,
         "backend.dangling_symbol" => IPE_I0201,
-        "backend.type_name_collision" => IPE_I0202,
         "backend.golden_anchor" => IPE_I0203,
         _ => IPE_I0001,
     })
@@ -4144,7 +4096,6 @@ fn parse_help(msg: &ParseError) -> Vec<HelpLine> {
     match msg {
         ParseError::MalformedModuleHeader(_) => vec![HelpLine::Hint(Hint::ModuleHeaderExample)],
         ParseError::StrayDot => vec![HelpLine::Hint(Hint::UseDotDotOrQualified)],
-        ParseError::SpaceBeforeDot => vec![HelpLine::Hint(Hint::RemoveSpaceBeforeDot)],
         ParseError::NumberJoinedToName(_) => vec![HelpLine::Hint(Hint::SeparateWithSpace)],
         ParseError::IntLiteralOutOfRange => vec![HelpLine::Hint(Hint::IntegerLiteralRange)],
         ParseError::FloatLiteralOutOfRange => vec![HelpLine::Hint(Hint::FloatLiteralRange)],
@@ -5760,7 +5711,7 @@ mod code_family_tests {
             (
                 Diagnostic::Lower {
                     span: Span::DUMMY,
-                    msg: LowerError::Unsupported(Feature::CasePatternKinds),
+                    msg: LowerError::Unsupported(Feature::BinOps),
                 },
                 Family::Lower,
             ),

@@ -2,4 +2,3 @@
 # per line. This list may only shrink: an unlisted failing block is red, and
 # so is a listed block that now meets its verdict. Fix the page, then delete
 # its line here.
-explain/IPE-L0105.md:17

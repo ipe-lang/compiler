@@ -241,28 +241,12 @@ mod tests {
                 where_: "ir.match.unknown_variant",
                 detail: "test".into(),
             },
-            IPE_I0101 => Diagnostic::CompilerBug {
-                where_: "ir.match.duplicate_arm",
-                detail: "test".into(),
-            },
             IPE_I0102 => Diagnostic::CompilerBug {
                 where_: "ir.match.non_exhaustive",
                 detail: "test".into(),
             },
-            IPE_I0103 => Diagnostic::CompilerBug {
-                where_: "ir.match.arm_enum_mismatch",
-                detail: "test".into(),
-            },
-            IPE_I0200 => Diagnostic::CompilerBug {
-                where_: "backend.no_rust_name",
-                detail: "test".into(),
-            },
             IPE_I0201 => Diagnostic::CompilerBug {
                 where_: "backend.dangling_symbol",
-                detail: "test".into(),
-            },
-            IPE_I0202 => Diagnostic::CompilerBug {
-                where_: "backend.type_name_collision",
                 detail: "test".into(),
             },
             IPE_I0203 => Diagnostic::CompilerBug {
@@ -389,12 +373,12 @@ mod tests {
         assert_eq!(d.help(), Vec::new());
         let untyped = Diagnostic::Lower {
             span: Span::new(4, 9),
-            msg: LowerError::Unsupported(Feature::UntypedFunctions),
+            msg: LowerError::Unsupported(Feature::Polymorphism),
         };
         assert_eq!(
             untyped.help(),
             vec![HelpLine::Hint(Hint::FeatureRemedy(
-                Feature::UntypedFunctions
+                Feature::Polymorphism
             ))]
         );
     }

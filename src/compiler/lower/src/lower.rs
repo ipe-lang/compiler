@@ -25979,9 +25979,9 @@ impl<'a> Lowerer<'a> {
     ///
     /// A BARE payload constructor (`UserPage` with `UserPage : String -> Page`
     /// — the canonical `:param` route shape) lowers to a zero-arg
-    /// [`Expr::Ctor`] carrier instead of tripping the general
-    /// `Feature::CtorAsFunction` gate: in this one position the constructor is
-    /// never a first-class function value — `emit_web_call::WebRoute` folds
+    /// [`Expr::Ctor`] carrier instead of the general constructor-value
+    /// lowering: in this one position the constructor is never a first-class
+    /// function value — `emit_web_call::WebRoute` folds
     /// it into the route's builder closure, applying one type-directed
     /// `params.get(i)` conversion per declared payload field.
     ///
@@ -26469,11 +26469,10 @@ impl<'a> Lowerer<'a> {
                 // The canonical param-route shape passes a BARE payload
                 // constructor as the page builder (`Web.route "/u/:id"
                 // UserPage` with `UserPage : String -> Page`).  The uniform
-                // `lower_expr` path rejects a bare payload-constructor
-                // reference (`Feature::CtorAsFunction`) because a general
-                // first-class constructor value is unsupported — but in THIS
-                // position the constructor never becomes a first-class
-                // function: `emit_web_call::WebRoute` compiles it into the
+                // `lower_expr` path lowers a bare payload constructor to a
+                // first-class function value — but in THIS position the
+                // constructor never becomes one:
+                // `emit_web_call::WebRoute` compiles it into the
                 // route's `move |params| Ctor(param0, …)` builder closure (the
                 // `route_param_get` type-directed conversion path).  Lower it
                 // directly to a zero-arg `Expr::Ctor` carrier, mirroring the
@@ -30082,17 +30081,11 @@ impl<'a> Lowerer<'a> {
     /// That single-`Apply` shape is sound **only when the surplus exactly
     /// saturates the returned closure**. The closure's arity is the callee
     /// type's full arrow depth minus the `arity` parameters the direct `Call`
-    /// already consumes; if the surplus is short of it, the result is itself a
-    /// partial application of a first-class value — which the lowerer cannot lower (the
-    /// returned closure is a flattened multi-parameter `Fn`; under-applying it
-    /// would need first-class-value partial application). So in that case we fail
-    /// closed with [`Feature::PartialOverApplication`] rather than emit
-    /// `(f(a0))(a_arity)` that passes too few arguments and cargo rejects with no
-    /// Ipê-level diagnostic. (A surplus that EXCEEDS the returned closure's arity
-    /// is ruled out earlier by type-checking — applying past the arity makes the
-    /// result a non-function.) A missing/non-arrow callee region type falls
-    /// through to the bare reshape, preserving behaviour for the exact-surplus
-    /// case the solver always types.
+    /// already consumes; a surplus short of it leaves the returned closure
+    /// partially applied, which [`Self::eta_expand_over_partial`] eta-expands.
+    /// A surplus past the returned closure's arity cannot type-check. A
+    /// missing or non-arrow callee region type falls through to the bare
+    /// reshape.
     fn saturate_over(
         &self,
         callee: &canon::Expr,
