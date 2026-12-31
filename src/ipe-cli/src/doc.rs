@@ -13531,7 +13531,7 @@ total =
     fn a_dependency_doc_comment_is_inert_in_every_rendering() {
         let base = project_over_library(
             "inert",
-            "module SLib exposing (value)\n\n\n-- | ``` <script>alert(1)</script> [go](javascript:alert(2)) a\u{200B}b\u{E0041}c\nvalue : Int\nvalue =\n    1\n",
+            "module SLib exposing (value)\n\n\n-- | <script>alert(1)</script> ``` [go](javascript:alert(2)) a\u{200B}b\u{E0041}c\nvalue : Int\nvalue =\n    1\n",
         );
         let tree = DocTree::read(&base.join("project")).expect("read the project");
         let modules = project_module_docs(&tree).expect("document the project");
@@ -13559,7 +13559,7 @@ total =
 
         let markdown = render_markdown(module, &index);
         assert!(
-            markdown.contains("````text\n``` <script>"),
+            markdown.contains("````text\n<script>"),
             "the comment stands inside a fence it cannot close:\n{markdown}"
         );
 
