@@ -18,6 +18,8 @@ ipe package <audit|audit-entry|publish|validate-entry> [<path>]
 ## Options
 
 - `[--index <dir|repo>]` — audit: read the previous published version from this index checkout; publish: the index repo the PR targets
+- `[--advisory-db <dir>]` — audit: check locked dependencies against this advisory database (default: the registry's)
+- `[--no-advisory-db]` — audit: skip the advisory check, with a warning
 - `[--json|--plain]` — audit: emit one `ipe.cli.package-audit/1` envelope on stdout (payload {"package":…,"certified":…}; non-zero exit on a failing audit)
 - `[--dry-run]` — publish: print the computed entry and intended PR, touch no network
 - `[--source <url>]` — publish: the source URL to pin (overrides the git remote)
