@@ -1123,6 +1123,15 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
+        // No declaration starts with `=`, so one here is a mistyped `|`.
+        if let Some(t) = self.peek()
+            && t.kind == Tok::Equals
+        {
+            return Err(Self::malformed_type_decl(
+                t.span,
+                TypeDeclDefect::EqualsBetweenCtors,
+            ));
+        }
         let last_span = ctors.last().map_or(name.span, |c| c.span);
         let span = Self::span_merge(type_tok.span, last_span);
         Ok(Located::new(

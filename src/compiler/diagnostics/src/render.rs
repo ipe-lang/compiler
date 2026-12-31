@@ -3469,6 +3469,11 @@ fn hint_text(hint: Hint) -> String {
         Hint::ConstructorMustBeUppercase => {
             "constructor names must start with an uppercase letter".to_string()
         }
+        Hint::SeparateCtorsWithPipe => {
+            "write `=` before the first constructor and `|` before each other one, \
+             as in `type Color = Red | Green`"
+                .to_string()
+        }
         Hint::FeatureRemedy(f) => feature_remedy(f).unwrap_or_default().to_string(),
         Hint::QualifiedCtorInPattern => "bring the type's constructors into scope with \
              `import Module exposing (Type(..))`, then match the bare name"
@@ -3896,6 +3901,7 @@ const fn type_decl_defect_str(d: TypeDeclDefect) -> &'static str {
             "a constructor name must start with an uppercase letter"
         }
         TypeDeclDefect::CtorNotIdentifier => "expected a constructor name here",
+        TypeDeclDefect::EqualsBetweenCtors => "expected `|` between constructors, not `=`",
     }
 }
 
