@@ -7406,7 +7406,8 @@ fn nonclone_read_after_move(env: CloneEnv<'_>, sym: Symbol, ir_ty: &IrType, expr
 /// when its type embeds an effect carrier; as a list length probe
 /// or index clone base it is a whole borrow; as a `Match` scrutinee or a
 /// `Destructure` value it is a whole borrow followed by the pattern's partial
-/// move. Every other occurrence of `sym` moves it. `Update` field values run
+/// move. A closure that mentions `sym` moves it, and its body is walked from an
+/// owned `sym` of its own. Every other occurrence of `sym` moves it. `Update` field values run
 /// before the base move (`emit_update` binds them to temporaries first).
 /// Branch alternatives each continue from the pre-branch state and merge
 /// conservatively.
@@ -7418,8 +7419,15 @@ fn nonclone_move_walk(sym: Symbol, expr: &Expr, state: &mut NonCloneMoveState<'_
                 state.read_whole(true);
             }
         }
-        Expr::Lambda { .. } | Expr::SharedLambda { .. } | Expr::OnceLambda { .. } => {
+        // The closure takes `sym` into its environment, so its body answers to
+        // the same rule: a second move inside it observes a moved value.
+        Expr::Lambda { body, .. }
+        | Expr::SharedLambda { body, .. }
+        | Expr::OnceLambda { body, .. } => {
             if lambda_body_refs_sym(sym, expr) {
+                let mut inner = NonCloneMoveState::new(state.copy_fields, state.payloads);
+                nonclone_move_walk(sym, body, &mut inner);
+                state.hazard |= inner.hazard;
                 state.read_whole(true);
             }
         }

@@ -17,6 +17,12 @@
 //! | `task_field_read_twice` | `withLists r.job (Task.sequence [ r.job ]) ..` | fail-closed IPE-L0135 |
 //! | `task_field_then_whole_record` | `both r.job (tagOf r)` | fail-closed IPE-L0135 |
 //! | `row_generic_task_field` | `{ r \| job : Task Error Int } -> ..` | fail-closed IPE-L0135 |
+//! | `enum_task_field_linear` | `both (runJob r.job) r.tag` | builds + prints `10` |
+//! | `enum_task_field_read_twice` | `pairUp (runJob r.job) (runJob r.job)` | fail-closed IPE-L0135 |
+//! | `enum_task_field_in_continuation` | `r.job` read inside an `andThen` continuation | builds + prints `10` |
+//! | `enum_task_field_in_reusable_closure` | `r.job` read inside a user-function argument | fail-closed IPE-L0126 |
+//! | `continuation_reads_field_twice` | `r.job` read twice inside one continuation | fail-closed IPE-L0135 |
+//! | `continuation_moves_value_twice` | `job` used twice inside one continuation | fail-closed IPE-L0135 |
 //!
 //! ```text
 //! # gate check only (fast):
@@ -226,6 +232,119 @@ main =
         (getJob { job = Task.succeed 7, tag = 3 })
 ";
 
+/// A union wrapping the effect carrier: the record field moves through the
+/// enum's payload.
+const JOB_UNION: &str = r"
+
+type Job
+    = Run (Task Error Int)
+
+
+runJob : Job -> Task Error Int
+runJob j =
+    case j of
+        Run task ->
+            task
+
+
+pairUp : Task Error Int -> Task Error Int -> Task Error ()
+pairUp first second =
+    both first 0
+";
+
+/// The enum field moved once, then a disjoint field read.
+const ENUM_TASK_FIELD_LINEAR: &str = r"
+
+run : { job : Job, tag : Int } -> Task Error ()
+run r =
+    both (runJob r.job) r.tag
+
+
+main : Task Error ()
+main =
+    run { job = Run (Task.succeed 7), tag = 3 }
+";
+
+/// The enum field moved twice.
+const ENUM_TASK_FIELD_READ_TWICE: &str = r"
+
+run : { job : Job, tag : Int } -> Task Error ()
+run r =
+    pairUp (runJob r.job) (runJob r.job)
+
+
+main : Task Error ()
+main =
+    run { job = Run (Task.succeed 7), tag = 3 }
+";
+
+/// The enum field read through a record a once-run continuation captures.
+const ENUM_TASK_FIELD_IN_CONTINUATION: &str = r"
+
+run : { job : Job, tag : Int } -> Task Error ()
+run r =
+    Task.andThen
+        (\n -> both (runJob r.job) n)
+        (Task.succeed 3)
+
+
+main : Task Error ()
+main =
+    run { job = Run (Task.succeed 7), tag = 3 }
+";
+
+/// The same read in a closure its receiver may call more than once.
+const ENUM_TASK_FIELD_IN_REUSABLE_CLOSURE: &str = r"
+
+callWith : (Int -> Task Error ()) -> Task Error ()
+callWith f =
+    f 3
+
+
+run : { job : Job, tag : Int } -> Task Error ()
+run r =
+    callWith (\n -> both (runJob r.job) n)
+
+
+main : Task Error ()
+main =
+    run { job = Run (Task.succeed 7), tag = 3 }
+";
+
+/// One continuation body moving the same captured field twice.
+const CONTINUATION_READS_FIELD_TWICE: &str = r"
+
+run : { job : Job, tag : Int } -> Task Error ()
+run r =
+    Task.andThen
+        (\_ -> pairUp (runJob r.job) (runJob r.job))
+        (Task.succeed 3)
+
+
+main : Task Error ()
+main =
+    run { job = Run (Task.succeed 7), tag = 3 }
+";
+
+/// One continuation body moving the same captured value twice.
+const CONTINUATION_MOVES_VALUE_TWICE: &str = r"
+
+run : Job -> Task Error ()
+run job =
+    Task.andThen
+        (\_ -> pairUp (runJob job) (runJob job))
+        (Task.succeed 3)
+
+
+main : Task Error ()
+main =
+    run (Run (Task.succeed 7))
+";
+
+fn union_program(body: &str) -> String {
+    format!("{PRELUDE}{JOB_UNION}{body}")
+}
+
 fn program(body: &str) -> String {
     format!("{PRELUDE}{body}")
 }
@@ -280,6 +399,60 @@ fn row_generic_task_field_fails_closed() {
     assert_rejected(
         "row_generic_task_field",
         &program(ROW_GENERIC_TASK_FIELD),
+        ipe_diagnostics::IPE_L0135,
+    );
+}
+
+#[test]
+fn enum_task_field_linear_builds() {
+    assert_accepted(
+        "enum_task_field_linear",
+        &union_program(ENUM_TASK_FIELD_LINEAR),
+        "10",
+    );
+}
+
+#[test]
+fn enum_task_field_in_continuation_builds() {
+    assert_accepted(
+        "enum_task_field_in_continuation",
+        &union_program(ENUM_TASK_FIELD_IN_CONTINUATION),
+        "10",
+    );
+}
+
+#[test]
+fn enum_task_field_read_twice_fails_closed() {
+    assert_rejected(
+        "enum_task_field_read_twice",
+        &union_program(ENUM_TASK_FIELD_READ_TWICE),
+        ipe_diagnostics::IPE_L0135,
+    );
+}
+
+#[test]
+fn enum_task_field_in_reusable_closure_fails_closed() {
+    assert_rejected(
+        "enum_task_field_in_reusable_closure",
+        &union_program(ENUM_TASK_FIELD_IN_REUSABLE_CLOSURE),
+        ipe_diagnostics::IPE_L0126,
+    );
+}
+
+#[test]
+fn continuation_reads_field_twice_fails_closed() {
+    assert_rejected(
+        "continuation_reads_field_twice",
+        &union_program(CONTINUATION_READS_FIELD_TWICE),
+        ipe_diagnostics::IPE_L0135,
+    );
+}
+
+#[test]
+fn continuation_moves_value_twice_fails_closed() {
+    assert_rejected(
+        "continuation_moves_value_twice",
+        &union_program(CONTINUATION_MOVES_VALUE_TWICE),
         ipe_diagnostics::IPE_L0135,
     );
 }
