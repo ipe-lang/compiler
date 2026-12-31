@@ -552,19 +552,19 @@ pub struct Variant {
 #[derive(
     Clone, Copy, PartialEq, Eq, Debug, Default, Hash, serde::Serialize, serde::Deserialize,
 )]
-pub struct BoundSet(u16);
+pub struct BoundSet(u32);
 
 impl BoundSet {
-    const ADD: u16 = 1 << 0;
-    const SUB: u16 = 1 << 1;
-    const MUL: u16 = 1 << 2;
-    const ORD: u16 = 1 << 3;
-    const COPY: u16 = 1 << 4;
-    const CLONE: u16 = 1 << 5;
-    const EQ: u16 = 1 << 6;
-    const ORD_TOTAL: u16 = 1 << 7;
-    const HASH: u16 = 1 << 8;
-    const SHOW: u16 = 1 << 9;
+    const ADD: u32 = 1 << 0;
+    const SUB: u32 = 1 << 1;
+    const MUL: u32 = 1 << 2;
+    const ORD: u32 = 1 << 3;
+    const COPY: u32 = 1 << 4;
+    const CLONE: u32 = 1 << 5;
+    const EQ: u32 = 1 << 6;
+    const ORD_TOTAL: u32 = 1 << 7;
+    const HASH: u32 = 1 << 8;
+    const SHOW: u32 = 1 << 9;
     /// The SQL-bind-parameter bound: realises the type checker's
     /// `TyBounds::sql_param` obligation as Rust `Into<ipe_runtime::db::SqlParam>`
     /// — a generic wrapper around `Db.exec` / `Db.query` / `Db.queryDecode`
@@ -573,7 +573,7 @@ impl BoundSet {
     /// body's `SqlParam::from`-style projection type-checks for the CALLER's
     /// concrete element type, not just the one instantiation the function
     /// happened to be lowered against.
-    const SQL_PARAM: u16 = 1 << 10;
+    const SQL_PARAM: u32 = 1 << 10;
     /// The `IpeRow` bound: a wildcard `any` generic that flows into a
     /// `Db.get*` field accessor (`Db.getString`/`getInt`/`getBool`/`getField`)
     /// gains `ipe_runtime::db::IpeRow` so the generic body type-checks and
@@ -584,14 +584,14 @@ impl BoundSet {
     /// &payload)` call cannot prove `payload: IpeRow` (E0277). Added ONLY to the
     /// wildcard `any` variable and ONLY when the body actually calls a `db_get_*`
     /// — no blast radius on genuine named type variables (`a`, `msg`).
-    const IPE_ROW: u16 = 1 << 11;
+    const IPE_ROW: u32 = 1 << 11;
     /// The interpolation bound: realises the type checker's
     /// `TyBounds::interpolable` obligation (`{{…}}` / `Log.*With` attributes) as
     /// the runtime's sealed `IpeInterpolate`, implemented for exactly the closed
     /// scalar set `String` / `Int` / `Float` / `Bool` / `Char`. A generic that
     /// interpolates its parameter carries this bound so every caller's concrete
     /// type is re-checked by `rustc` against the same closed set.
-    const INTERPOLABLE: u16 = 1 << 12;
+    const INTERPOLABLE: u32 = 1 << 12;
     /// The `'static` lifetime bound: a generic type-param that flows,
     /// INSIDE the function body, into a value boxed as a boxed `dyn Fn` trait
     /// object (`Box<dyn Fn(..) -> .. + Send + 'static>`, or the `Arc` +Sync
@@ -616,7 +616,7 @@ impl BoundSet {
     /// (no lifetime concern). NOT a new SEAL violation: it only
     /// relocates the pre-existing E0310 from the callee body to a bound that
     /// makes acceptance-by-`ipe` prove the box coercion type-checks.
-    const STATIC: u16 = 1 << 13;
+    const STATIC: u32 = 1 << 13;
     /// The `Send` auto-trait bound: a generic type-param whose VALUE is moved
     /// into a runtime consumer that requires `Send` — a `Sub` message value
     /// stored in a `IpeSub::Source` closure that is itself `Box<dyn FnOnce(..) +
@@ -627,7 +627,7 @@ impl BoundSet {
     /// `STATIC` (a moved value that must be `Send` for a spawned/boxed consumer
     /// is also `'static`). Satisfied by every concrete Ipê type (emitted values
     /// own their data and never borrow), so no caller-side failure.
-    const SEND: u16 = 1 << 14;
+    const SEND: u32 = 1 << 14;
     /// The `Sync` auto-trait bound: a generic type-param whose VALUE is captured
     /// behind a `Send + Sync` shared carrier that itself requires the element
     /// `Sync` — the optional-decoder runtime slots (`decode_pipeline_optional`,
@@ -641,7 +641,12 @@ impl BoundSet {
     /// slot (`decode_list`) gains `Send` but NOT `Sync`. Satisfied by every
     /// concrete Ipê type (emitted values own their data and are trivially `Sync`),
     /// so no caller-side failure.
-    const SYNC: u16 = 1 << 15;
+    const SYNC: u32 = 1 << 15;
+    /// The submitted-form payload bound, the runtime's `basics::FormTarget`
+    /// (`DeserializeOwned` in a web build): a generic form handler's parameter
+    /// decodes from the posted form, so every instantiation must be a
+    /// decodable form shape.
+    const FORM_TARGET: u32 = 1 << 16;
 
     /// The empty bound set: an unconstrained, structurally-parametric variable.
     pub const UNBOUNDED: Self = Self(0);
@@ -684,8 +689,13 @@ impl BoundSet {
     /// bind-parameter bound does not.
     #[must_use]
     pub const fn met_by_json(self) -> bool {
-        let json_traits =
-            Self::CLONE | Self::EQ | Self::HASH | Self::STATIC | Self::SEND | Self::SYNC;
+        let json_traits = Self::CLONE
+            | Self::EQ
+            | Self::HASH
+            | Self::STATIC
+            | Self::SEND
+            | Self::SYNC
+            | Self::FORM_TARGET;
         self.0 & !json_traits == 0
     }
 
@@ -704,7 +714,8 @@ impl BoundSet {
             | Self::SHOW
             | Self::STATIC
             | Self::SEND
-            | Self::SYNC;
+            | Self::SYNC
+            | Self::FORM_TARGET;
         self.0 & !unit_traits == 0
     }
 
@@ -884,6 +895,41 @@ impl BoundSet {
     #[must_use]
     pub const fn has_static(self) -> bool {
         self.0 & Self::STATIC != 0
+    }
+
+    /// This set with the submitted-form payload bound (and `'static`, since the
+    /// decoder outlives the call in the handler) — see [`Self::FORM_TARGET`].
+    #[must_use]
+    pub const fn with_form_target(self) -> Self {
+        Self(self.0 | Self::FORM_TARGET | Self::STATIC)
+    }
+
+    /// Whether the submitted-form payload bound is set — see
+    /// [`Self::FORM_TARGET`].
+    #[must_use]
+    pub const fn has_form_target(self) -> bool {
+        self.0 & Self::FORM_TARGET != 0
+    }
+
+    /// The auto-trait and lifetime bounds of this set (`Sync`, `Send`,
+    /// `'static`): what a variable inherits from any callee it may reach.
+    #[must_use]
+    pub const fn auto_traits(self) -> Self {
+        Self(self.0 & (Self::STATIC | Self::SEND | Self::SYNC))
+    }
+
+    /// The bounds of this set a caller inherits where its variable instantiates
+    /// the callee's: the auto traits, and the obligations no kernel scheme
+    /// carries through inference.
+    #[must_use]
+    pub const fn propagated(self) -> Self {
+        Self(self.0 & (Self::STATIC | Self::SEND | Self::SYNC | Self::FORM_TARGET))
+    }
+
+    /// Every bound of this set and of `other`.
+    #[must_use]
+    pub const fn with_all_of(self, other: Self) -> Self {
+        Self(self.0 | other.0)
     }
 }
 

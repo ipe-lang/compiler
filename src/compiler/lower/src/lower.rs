@@ -5741,6 +5741,10 @@ fn propagate_call_site_bounds(
                         if !(gbound.has_sync() || gbound.has_send() || gbound.has_static()) {
                             continue;
                         }
+                        // This walk over-approximates which caller generic
+                        // reaches the callee's, so it forwards only the bounds
+                        // every emitted type holds.
+                        let obligation = gbound.auto_traits();
                         // A callee generic riding this position only behind a
                         // function arrow or an opaque carrier (`Bool -> msg`)
                         // is instantiated by the mirrored slot of the argument's
@@ -5758,9 +5762,9 @@ fn propagate_call_site_bounds(
                                 })
                                 .unwrap_or_else(|| caller_tvars.clone());
                             for tv in obliged {
-                                oblige_auto_traits(
+                                oblige_propagated(
                                     add.entry(tv).or_insert(BoundSet::UNBOUNDED),
-                                    *gbound,
+                                    obligation,
                                 );
                             }
                             continue;
@@ -5774,9 +5778,9 @@ fn propagate_call_site_bounds(
                                 continue;
                             };
                             for tv in tvs {
-                                oblige_auto_traits(
+                                oblige_propagated(
                                     add.entry(*tv).or_insert(BoundSet::UNBOUNDED),
-                                    *gbound,
+                                    obligation,
                                 );
                             }
                         }
@@ -5813,7 +5817,7 @@ fn propagate_call_site_bounds(
                     for tv in
                         instance_tvars(callee_param_tys, callee_ret, *g, instance, &caller_tvars)
                     {
-                        oblige_auto_traits(add.entry(tv).or_insert(BoundSet::UNBOUNDED), *gbound);
+                        oblige_propagated(add.entry(tv).or_insert(BoundSet::UNBOUNDED), *gbound);
                     }
                 }
             }
@@ -5847,9 +5851,9 @@ fn propagate_call_site_bounds(
                         continue;
                     }
                     for caller_tv in aligned_caller_tvars(sig_ret, *g, &caller_ret) {
-                        oblige_auto_traits(
+                        oblige_propagated(
                             add.entry(caller_tv).or_insert(BoundSet::UNBOUNDED),
-                            *gbound,
+                            gbound.auto_traits(),
                         );
                     }
                 }
@@ -5871,7 +5875,7 @@ fn propagate_call_site_bounds(
             for (tv, bounds) in slots {
                 if let Some(extra) = add.get(&tv) {
                     let before = *bounds;
-                    oblige_auto_traits(bounds, *extra);
+                    oblige_propagated(bounds, *extra);
                     if *bounds != before {
                         changed = true;
                     }
@@ -6113,17 +6117,23 @@ fn instance_tvars(
     out
 }
 
-/// Fold `from`'s auto-trait and lifetime bits (`Sync`/`Send`/`'static`) into `slot`.
-const fn oblige_auto_traits(slot: &mut BoundSet, from: BoundSet) {
-    if from.has_sync() {
-        *slot = slot.with_sync();
-    }
-    if from.has_send() {
-        *slot = slot.with_send();
-    }
-    if from.has_static() {
-        *slot = slot.with_static();
-    }
+/// The runtime-bridged enum `(module, name)` names, if any.
+fn runtime_bridged_enum(
+    interner: &Interner,
+    module: &[Symbol],
+    name: Symbol,
+) -> Option<ipe_ir::RuntimeBridgedEnum> {
+    let name = interner.resolve(name)?;
+    let home = module
+        .iter()
+        .map(|s| interner.resolve(*s))
+        .collect::<Option<Vec<&str>>>()?;
+    ipe_ir::RuntimeBridgedEnum::classify(&home, name)
+}
+
+/// Fold the bounds of `from` a caller inherits ([`BoundSet::propagated`]) into `slot`.
+const fn oblige_propagated(slot: &mut BoundSet, from: BoundSet) {
+    *slot = slot.with_all_of(from.propagated());
 }
 
 /// The lowered type of a call argument, when the argument or the binder it names records one.
@@ -19227,12 +19237,7 @@ impl<'a> Lowerer<'a> {
         module: &[Symbol],
         name: Symbol,
     ) -> Option<ipe_ir::RuntimeBridgedEnum> {
-        let name = self.interner.resolve(name)?;
-        let home = module
-            .iter()
-            .map(|s| self.interner.resolve(*s))
-            .collect::<Option<Vec<&str>>>()?;
-        ipe_ir::RuntimeBridgedEnum::classify(&home, name)
+        runtime_bridged_enum(self.interner, module, name)
     }
 
     /// Is `u` a foreign opaque type declared by a driver-generated FFI
@@ -19274,18 +19279,11 @@ impl<'a> Lowerer<'a> {
                 .ir_type_from_ty_json(ty, lhs.span)
                 .map_err(|_| strict)?,
         };
-        match instance_bounds::eq_supplied(self.clone_env(), Some(&self.enum_derivable), &lowered) {
-            instance_bounds::Supply::Unmet { demand, leaf } => {
-                let operator = if matches!(op, BinOp::Neq) { "/=" } else { "==" };
-                Err(instance_bounds::callee_bound_unmet(
-                    span,
-                    operator.into(),
-                    demand,
-                    leaf,
-                ))
-            }
-            instance_bounds::Supply::Met | instance_bounds::Supply::Forwarded => Ok(()),
-        }
+        let operator =
+            || -> Box<str> { Box::from(if matches!(op, BinOp::Neq) { "/=" } else { "==" }) };
+        instance_bounds::eq_supplied(self.clone_env(), Some(&self.enum_derivable), &lowered)
+            .refusal(span, operator)
+            .map_or(Ok(()), Err)
     }
 
     /// The clone-classification context for this module.
@@ -27895,32 +27893,27 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Refuse an `onSubmit` handler whose argument the runtime's form decoder
-    /// cannot build, so the program fails here rather than at `cargo build`
-    /// (the emitted `T: DeserializeOwned` bound) or at submit time.
+    /// cannot build ([`instance_bounds::form_payload`]), so the program fails
+    /// here rather than at `cargo build` (the emitted `T: FormTarget` bound)
+    /// or at submit time.
     ///
-    /// A form posts named text values, so the decodable arguments are `()`,
-    /// an open argument the handler ignores, a `Dict String String` of every
-    /// submitted name and value, and a record whose every field is
-    /// a text-parsed scalar (`String`, `Int`, `Float`, `Bool`, `Char`, a custom
-    /// type of payload-free constructors) or a `Maybe` of one. A function's own
-    /// type parameter (a polymorphic pass-through) is left to its
+    /// A function's own type parameter is obliged instead: its emitted generic
+    /// carries the bound, and every reference to the function is judged at its
     /// instantiation. [IPE-L0167]
     fn check_form_decodable(&self, callee: &Callee, param: &Ty, span: Span) -> DResult<()> {
-        let refused = match self.ir_type_from_ty_json(param, span)? {
-            IrType::Unit | IrType::Json | IrType::Generic(_) => return Ok(()),
-            IrType::Dict(key, value)
-                if matches!((key.as_ref(), value.as_ref()), (IrType::Str, IrType::Str)) =>
-            {
-                return Ok(());
-            }
-            IrType::Record(fields) => {
-                match fields.iter().find(|(_, ty)| !self.is_form_field_type(ty)) {
-                    None => return Ok(()),
-                    Some((name, _)) => Some(Box::<str>::from(self.resolve(*name)?)),
-                }
-            }
-            _ => None,
+        let lowered = self.ir_type_from_ty_json(param, span)?;
+        if let IrType::Generic(tv) = lowered {
+            let mut recorded = self.recorded_bounds.borrow_mut();
+            let slot = recorded.entry(tv).or_insert(BoundSet::UNBOUNDED);
+            *slot = slot.with_form_target();
+            return Ok(());
+        }
+        let Err(field) = instance_bounds::form_payload(self.clone_env(), &lowered) else {
+            return Ok(());
         };
+        let field = field
+            .map(|name| self.resolve(name).map(Box::<str>::from))
+            .transpose()?;
         let call = match callee {
             Callee::Kernel(k) => {
                 let d = k.decl();
@@ -27928,48 +27921,7 @@ impl<'a> Lowerer<'a> {
             }
             _ => Box::from("onSubmit"),
         };
-        Err(Diagnostic::Lower {
-            span,
-            msg: LowerError::UndecodableFormHandler {
-                call,
-                field: refused,
-            },
-        })
-    }
-
-    /// Whether a record field of type `ty` decodes from one submitted form
-    /// value: a text-parsed scalar, or a `Maybe` of one (absent or empty is
-    /// `Nothing`).
-    fn is_form_field_type(&self, ty: &IrType) -> bool {
-        match ty {
-            IrType::Maybe(inner) => self.is_form_scalar(inner),
-            other => self.is_form_scalar(other),
-        }
-    }
-
-    /// A scalar the form decoder parses from one text value. A custom type
-    /// qualifies when it is an app enum whose every constructor is
-    /// payload-free (a `<select>`): the text names the constructor. A
-    /// runtime-defined type, an opaque `Rust.*` handle, a parameterised type,
-    /// or a constructor with a payload has no one-text-value spelling.
-    fn is_form_scalar(&self, ty: &IrType) -> bool {
-        match ty {
-            IrType::Str | IrType::Int | IrType::Float | IrType::Bool | IrType::Char => true,
-            IrType::Enum { home, name, args } => {
-                let key = (home.clone(), *name);
-                args.is_empty()
-                    && self.runtime_bridged_enum(&home.0, *name).is_none()
-                    && (!self.is_foreign_interface_home(&home.0)
-                        || self.transparent_ffi_unions.contains(&key))
-                    && self.enum_variants.get(&key).is_some_and(|ctors| {
-                        !ctors.is_empty()
-                            && ctors
-                                .iter()
-                                .all(|ctor| self.ctor_arity.get(&(home.clone(), *ctor)) == Some(&0))
-                    })
-            }
-            _ => false,
-        }
+        Err(instance_bounds::undecodable_form(span, call, field))
     }
 
     /// Re-carrier a function value being STORED under a data constructor — a
@@ -30367,10 +30319,10 @@ impl<'a> Lowerer<'a> {
                 continue;
             }
             for bound in instance_bounds::Bound::of_runtime(demanded) {
-                if let instance_bounds::Supply::Unmet { demand, leaf } =
-                    instance_bounds::bound_met_by(env, bound, &lowered)
+                if let Some(refusal) = instance_bounds::bound_met_by(env, bound, &lowered)
+                    .refusal(span, || app_entry_name(kernel))
                 {
-                    return Err(refuse(demand, leaf));
+                    return Err(refusal);
                 }
             }
         }
@@ -30812,12 +30764,12 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Fold the def's recorded auto-trait obligations into its generic bounds.
+    /// Fold the def's recorded obligations into its generic bounds.
     fn apply_recorded_bounds(&self, type_params: &mut [(Symbol, BoundSet)]) {
         let recorded = self.recorded_bounds.take();
         for (tv, bounds) in type_params.iter_mut() {
             if let Some(obliged) = recorded.get(tv) {
-                oblige_auto_traits(bounds, *obliged);
+                oblige_propagated(bounds, *obliged);
             }
         }
     }

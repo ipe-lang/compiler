@@ -616,6 +616,12 @@ pub fn render_bounds(bounds: BoundSet, n: usize) -> String {
         // var and ONLY when the body calls `db_get_*` (see [`emit_func`]).
         traits.push("ipe_runtime::db::IpeRow".to_owned());
     }
+    if bounds.has_form_target() {
+        // A generic form handler's payload: the runtime's `FormTarget` is
+        // `DeserializeOwned` in a web build and blanket elsewhere, so one
+        // spelling serves every feature set.
+        traits.push("ipe_runtime::basics::FormTarget".to_owned());
+    }
     format!(": {}", traits.join(" + "))
 }
 

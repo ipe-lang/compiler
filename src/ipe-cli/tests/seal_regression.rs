@@ -991,7 +991,13 @@ main =
 /// Accept [`SECRET_LOGIN_MAIN`] built with `options` and, under `IPE_E2E`,
 /// `cargo build` the emitted server.
 fn assert_secret_login_builds(name: &str, options: &ipe::BuildOptions) {
-    let fixture = write_single(SECRET_LOGIN_MAIN);
+    assert_server_builds(name, SECRET_LOGIN_MAIN, options);
+}
+
+/// Accept the long-running program `source` and, under `IPE_E2E`, `cargo build`
+/// the emitted server without running it.
+fn assert_server_builds(name: &str, source: &str, options: &ipe::BuildOptions) {
+    let fixture = write_single(source);
     let out = out_dir(name);
     let runtime = e2e_support::require_runtime().into_path_buf();
     let built = ipe::build_fixture_with_options(&fixture, &out, &runtime, options).map(drop);
@@ -1035,4 +1041,98 @@ fn a_secret_bearing_web_msg_builds_with_hot_logic() -> Result<(), Box<dyn std::e
     };
     assert_secret_login_builds("secret_login_hot", &options);
     Ok(())
+}
+
+/// A web app whose form is built by a generic helper (`card`, which forwards
+/// its handler to `form`), submitting a `__PAYLOAD__`.
+const GENERIC_FORM_MAIN: &str = r#"
+module Main exposing (main)
+
+import Ipe.Tea.Web as Web
+import Ipe.Tea.Web.Cmd as Cmd
+import Ipe.Tea.Web.Sub as Sub
+import Ipe.Ui as Ui
+import Ipe.Ui.Events as Events
+
+type alias Login =
+    { name : String }
+
+type alias Tags =
+    { tags : List String }
+
+type Msg
+    = Submitted __PAYLOAD__
+
+type alias Model =
+    { sent : Bool }
+
+form : (a -> msg) -> Element msg
+form done =
+    Ui.form
+        [ Events.onSubmit done ]
+        [ Ui.input [ Ui.name "name" ] ]
+
+card : (a -> msg) -> Element msg
+card done =
+    Ui.column [] [ form done ]
+
+init : WebReq -> ( Model, Cmd.Cmd Msg )
+init _req =
+    ( { sent = False }, Cmd.none )
+
+update : Msg -> Model -> ( Model, Cmd.Cmd Msg )
+update msg model =
+    case msg of
+        Submitted _ ->
+            ( { model | sent = True }, Cmd.none )
+
+subscriptions : Model -> Sub.Sub Msg
+subscriptions _model =
+    Sub.none
+
+view : Model -> Element Msg
+view _model =
+    card Submitted
+
+main =
+    Web.tea
+        { init = init
+        , update = update
+        , view = view
+        , subscriptions = subscriptions
+        , routes = []
+        , notFound = ()
+        }
+"#;
+
+/// A generic form helper carries the form-payload bound on its emitted generics,
+/// so the web build compiles.
+#[test]
+fn a_generic_form_helper_builds() -> Result<(), Box<dyn std::error::Error>> {
+    assert_server_builds(
+        "generic_form_helper",
+        &GENERIC_FORM_MAIN.replace("__PAYLOAD__", "Login"),
+        &ipe::BuildOptions::from_env()?,
+    );
+    Ok(())
+}
+
+/// A generic form helper instantiated at a type no form decodes to is refused
+/// with IPE-L0167 at the call, never left to `cargo`.
+#[test]
+fn a_generic_form_helper_refuses_an_undecodable_payload() {
+    for (name, payload) in [("form_string", "String"), ("form_list_field", "Tags")] {
+        let fixture = write_single(&GENERIC_FORM_MAIN.replace("__PAYLOAD__", payload));
+        let out = out_dir(name);
+        let runtime = e2e_support::require_runtime().into_path_buf();
+        let built = ipe::build_fixture(&fixture, &out, &runtime).map(drop);
+        let Err(CliError::Pipeline { diag, .. }) = built else {
+            assert!(
+                false_marker(),
+                "{name}: expected the IPE-L0167 refusal, got {built:?}"
+            );
+            continue;
+        };
+        assert_eq!(diag.code().as_str(), "IPE-L0167", "{name}");
+    }
 }

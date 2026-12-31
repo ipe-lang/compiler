@@ -7,6 +7,20 @@
 
 use crate::core::{IntOp, RuntimeTrip, trip};
 
+/// The bound of a generic form handler's payload: a submitted form decodes into
+/// it. Without a web build no form is ever submitted, so every type meets it.
+#[cfg(feature = "web-core")]
+pub trait FormTarget: serde::de::DeserializeOwned {}
+#[cfg(feature = "web-core")]
+impl<T: serde::de::DeserializeOwned> FormTarget for T {}
+
+/// The bound of a generic form handler's payload: a submitted form decodes into
+/// it. Without a web build no form is ever submitted, so every type meets it.
+#[cfg(not(feature = "web-core"))]
+pub trait FormTarget {}
+#[cfg(not(feature = "web-core"))]
+impl<T> FormTarget for T {}
+
 /// Ipê `modBy : Int -> Int -> Int` — floored modulo, result takes the divisor's sign.
 ///
 /// Divisor-first (Elm/pipeline order). `divisor == 0` yields `0`. Otherwise the
