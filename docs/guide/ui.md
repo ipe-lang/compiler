@@ -133,15 +133,20 @@ a drop that only a change outside the focused control's ancestors caused (a
 sibling's class that hides it through a CSS selector), and a browser that
 drops focus without raising `focusout`.
 
-**Frames.** A framed document never shares the app's origin, so it cannot
+**Frames.** A framed document does not share the app's origin, so it cannot
 reach the page, its storage, or its session. Every `Html.iframe` is sandboxed:
 the runtime paints `sandbox` on it at every render and patch, keeping only the
-browser's known tokens, and always removes `allow-same-origin` and
+browser's known tokens, and removes `allow-same-origin` and
 `allow-popups-to-escape-sandbox`. Opt a frame into other tokens with
 `Attr.attribute "sandbox" "allow-scripts allow-forms"`. An `embed` with a
 `src`, an `object` with a `data`, or a `frame` with a `src` renders nothing,
 since the browser gives them no sandbox; use `iframe`. Framed content in
 `Ipe.Html.Unsafe.unsafeRaw` markup is the author's to sandbox.
+
+A served web page may trust a framed origin by listing it in
+[`delivery.frameOrigins`](package.md#web-delivery-wasm-and-delivery). A frame
+of a listed origin keeps its own origin: it keeps the two tokens above when
+they are written, and an `embed` or `object` may load from it.
 
 **Focus ring.** The runtime injects a visible focus ring — a 3 px solid accent
 outline with a white halo — into every page, in the `ipe` layer. The ring
