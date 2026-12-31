@@ -5993,6 +5993,7 @@ fn emitting_into_a_user_directory_is_refused_untouched() {
                 None,
                 false,
                 crate::run_sandbox::EmitFloor::ReleaseFloorAtBuild,
+                &ipe_backend_rust::RuntimeDepPlacement::Bundled,
             )
         });
     assert!(
@@ -6094,6 +6095,7 @@ fn a_replaced_claimed_target_is_refused_untouched() {
         None,
         false,
         crate::run_sandbox::EmitFloor::ReleaseFloorAtBuild,
+        &ipe_backend_rust::RuntimeDepPlacement::Bundled,
     );
     assert!(
         matches!(
@@ -6239,6 +6241,7 @@ fn emitting_into_a_marked_dir_with_planted_links_is_refused() {
         None,
         false,
         crate::run_sandbox::EmitFloor::ReleaseFloorAtBuild,
+        &ipe_backend_rust::RuntimeDepPlacement::Bundled,
     );
     assert!(
         matches!(result, Err(CliError::OutputRefused(_))),
@@ -6257,6 +6260,7 @@ fn emitting_into_a_marked_dir_with_planted_links_is_refused() {
         None,
         false,
         crate::run_sandbox::EmitFloor::ReleaseFloorAtBuild,
+        &ipe_backend_rust::RuntimeDepPlacement::Bundled,
     );
     assert!(
         matches!(result, Err(CliError::OutputRefused(_))),

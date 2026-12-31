@@ -297,7 +297,7 @@ const UNROUTED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "driver/build_pipeline.rs",
-        "write_placed_project",
+        "write_emitted_project",
         1,
         "built in a file another lane owns; its route is decided there",
     ),

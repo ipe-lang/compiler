@@ -139,6 +139,13 @@ const SITES: &[SiteRow] = &[
     ("cargo_step.rs", "build_command", "cargo", Runner::Cargo, 1),
     (
         "cargo_step.rs",
+        "fetch_dependencies",
+        "build.get_program()",
+        Runner::Local("LOCK_FETCH_LIMITS"),
+        1,
+    ),
+    (
+        "cargo_step.rs",
         "probe_lock_within",
         "build.get_program()",
         Runner::Local("LOCK_RESOLVE_LIMITS"),

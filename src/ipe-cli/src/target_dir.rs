@@ -638,6 +638,13 @@ impl LinkableTargetDir {
     pub const fn origin(&self) -> TargetDirOrigin {
         self.origin
     }
+
+    /// Whether this is the development directory every project's dev builds
+    /// share.
+    #[must_use]
+    pub const fn is_dev_cache(&self) -> bool {
+        matches!(self.origin, TargetDirOrigin::DevCache)
+    }
 }
 
 /// A build directory whose lock this process holds, from [`LinkableTargetDir::hold`].
