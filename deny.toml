@@ -6,19 +6,20 @@
 #
 # The judged graph is every dependency an Ipê program can ship: `full` (the
 # runtime's optional deployment dependencies — rsa, sqlx, redis, ... — which the
-# default feature set leaves out), the release build's feature set, and the
-# runtime features `full` leaves out that the emitter still turns on —
-# `webview` (an `Ipe.Webview` program: wry/tao/GTK3), `locale` (ICU4X case
-# mapping) and `wasm-client` (the browser WASM sink). The release features are
-# named once in .github/ci/release_build.py; verify-manifest.py check 28
-# refuses a graph that lacks them, check 33 refuses one that leaves out a
-# dependency edge any runtime feature adds, and .github/ci/supply_chain_scope.py
+# default feature set leaves out), the release build's feature set, the CLI
+# feature CI builds beyond it (`signing`), and the runtime features `full`
+# leaves out that the emitter still turns on — `webview` (an `Ipe.Webview`
+# program: wry/tao/GTK3), `locale` (ICU4X case mapping) and `wasm-client` (the
+# browser WASM sink). The release features are named once in
+# .github/ci/release_build.py; verify-manifest.py check 28 refuses a graph that
+# lacks them, check 33 refuses one that leaves out a dependency edge any
+# workspace member feature adds, and .github/ci/supply_chain_scope.py
 # proves in security.yml that every registry crate the release build links is
 # in the judged graph.
 [graph]
 all-features = false
 no-default-features = false
-features = ["full", "wasi_run", "webview", "locale", "wasm-client"]
+features = ["full", "wasi_run", "signing", "webview", "locale", "wasm-client"]
 
 # https://embarkstudios.github.io/cargo-deny/checks/advisories/cfg.html
 [advisories]

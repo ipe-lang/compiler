@@ -155,10 +155,11 @@ panic-scan = { path = "../../tools/panic-scan" }
 # `policy::Identity`. The `sigstore-trust-root` feature (the TUF client that
 # fetches the public-good root at runtime) is DELIBERATELY OFF — the offline
 # path builds the trust root from vendored root material via `ManualTrustRoot`,
-# so verification makes no network call and the heavy `tough`/`aws-lc-rs`/TUF
-# graph is never linked. `rustls-tls` matches the CLI's existing TLS backend.
+# so verification makes no network call and the heavy `tough`/TUF graph is never
+# linked. No sigstore TLS feature is on: nothing here opens a connection, and
+# reqwest's `rustls` backend would link the OS root store `deny.toml` bans.
 # Optional so the default build never links the async graph this crate carries.
-sigstore = { version = "0.14", default-features = false, features = ["verify", "rustls-tls"], optional = true }
+sigstore = { version = "0.14", default-features = false, features = ["verify"], optional = true }
 
 # The Sigstore trusted-root schema (`TrustedRoot` protobuf-JSON: Fulcio CA cert
 # chains + Rekor / CT-log public keys). Parsed offline from the vendored
