@@ -2951,6 +2951,32 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_else_points_at_its_if() {
+        for (body, arm) in [
+            // The token after the branch opens the next definition.
+            ("    if v then 1\n\nw = 2\n", "if v"),
+            // The branch ends the input.
+            ("    if v then 1\n", "if v"),
+            // The `else if` arm is the one without an `else`.
+            ("    if v then 1 else if w then 2\n\nx = 3\n", "if w"),
+        ] {
+            let src = format!("{HDR}v =\n{body}");
+            let framed = match parse_module(&src, &mut Interner::new()) {
+                Err(ipe_diagnostics::Diagnostic::Parse {
+                    span,
+                    msg:
+                        ipe_diagnostics::ParseError::MalformedIf(ipe_diagnostics::IfDefect::MissingElse),
+                }) => usize::try_from(span.lo)
+                    .ok()
+                    .and_then(|lo| src.get(lo..))
+                    .and_then(|rest| rest.get(..arm.len())),
+                _ => None,
+            };
+            assert_eq!(framed, Some(arm), "{body}");
+        }
+    }
+
+    #[test]
     fn negation_in_if_then_else_parses() {
         // `if c < 0 then -c else c` — the `-c` in the `then` branch is in
         // prefix (atom) position, not after any complete expression, so it

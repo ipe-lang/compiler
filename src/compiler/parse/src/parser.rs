@@ -2583,6 +2583,9 @@ impl<'a> Parser<'a> {
         let outer_run = self.run;
         let mut arm_depth = depth + 1;
         let mut branches = Vec::new();
+        // The `if` of the arm being parsed: a missing `else` is reported there,
+        // since the token that follows the branch may open the next definition.
+        let mut arm_if = if_tok.span;
         loop {
             // Reject an absent condition cleanly rather than letting the
             // expression parser stumble over the `then` / `else` keyword.
@@ -2626,13 +2629,7 @@ impl<'a> Parser<'a> {
                 Some(t) if t.kind == Tok::Else => {
                     self.bump(Construct::If)?;
                 }
-                Some(t) => return Err(Self::malformed_if(t.span, IfDefect::MissingElse)),
-                None => {
-                    return Err(Self::malformed_if(
-                        self.eof_err_span(),
-                        IfDefect::MissingElse,
-                    ));
-                }
+                _ => return Err(Self::malformed_if(arm_if, IfDefect::MissingElse)),
             }
 
             // `else if` continues the chain with another `(cond, branch)` pair;
@@ -2640,7 +2637,7 @@ impl<'a> Parser<'a> {
             if self.peek_kind() == Some(&Tok::If) {
                 arm_depth = arm_depth.saturating_add(1);
                 self.run = Some(SequenceStart(if_tok.span.lo));
-                self.bump(Construct::If)?;
+                arm_if = self.bump(Construct::If)?.span;
                 continue;
             }
             break;

@@ -4079,7 +4079,7 @@ const fn if_defect_str(d: IfDefect) -> &'static str {
         IfDefect::MissingCondition => "this `if` is missing its condition",
         IfDefect::MissingThen => "expected `then` after the condition",
         IfDefect::AssignInCondition => "`=` defines a value: compare two values with `==`",
-        IfDefect::MissingElse => "expected `else` after the `then` branch",
+        IfDefect::MissingElse => "this `if` has no `else`: both outcomes must produce a value",
     }
 }
 
