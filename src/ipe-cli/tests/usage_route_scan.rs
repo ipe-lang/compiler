@@ -178,8 +178,8 @@ const ADMITTED: &[(&str, &str, usize, &str)] = &[
     (
         "publish.rs",
         "parse_args",
-        2,
-        "an unknown flag or more than one path argument",
+        4,
+        "an unknown flag, more than one path argument, or a flag value of the wrong shape",
     ),
     (
         "publish.rs",
@@ -768,12 +768,6 @@ const UNROUTED: &[(&str, &str, usize, &str)] = &[
         "publish.rs",
         "refuse_rev_other_than_clean_head",
         1,
-        "a publish refusal mixing a flag, the git checkout, and registry policy",
-    ),
-    (
-        "publish.rs",
-        "run_publish",
-        2,
         "a publish refusal mixing a flag, the git checkout, and registry policy",
     ),
     (

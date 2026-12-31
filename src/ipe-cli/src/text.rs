@@ -2116,8 +2116,20 @@ messages! {
     pkg_invalid_requirement(requirement, detail) = "pkg-invalid-requirement";
     /// The usage line of `ipe add` / `ipe remove`.
     pkg_usage(command) = "pkg-usage";
-    /// `ipe package publish` could not infer the fork owner.
-    publish_fork_owner_unknown = "publish-fork-owner-unknown";
+    /// `ipe package publish`'s `--fork` is not a GitHub account.
+    publish_fork_not_login(raw, refusal) = "publish-fork-not-login";
+    /// `ipe package publish`'s `--index` is not an `owner/name` repository.
+    publish_index_not_repo(raw) = "publish-index-not-repo";
+    /// `ipe package publish`'s source URL is not a GitHub repository.
+    publish_source_not_github(source) = "publish-source-not-github";
+    /// `ipe package publish`'s source URL carries a user name or token.
+    publish_source_userinfo = "publish-source-userinfo";
+    /// The package directory is below its git repository's root.
+    publish_not_repository_root(source_root) = "publish-not-repository-root";
+    /// The package directory is a linked worktree or submodule.
+    publish_linked_checkout(source_root) = "publish-linked-checkout";
+    /// The digested files differ from the pinned commit's files.
+    publish_tree_differs(total, paths) = "publish-tree-differs";
     /// `ipe package publish` found no `package.ipe` in the directory.
     publish_no_manifest(path) = "publish-no-manifest";
     /// `ipe package publish` was given a path that is neither a project nor a manifest.

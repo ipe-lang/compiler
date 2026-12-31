@@ -885,7 +885,7 @@ fn publish_dry_run_computes_a_correct_entry_offline() {
             "remote",
             "set-url",
             "origin",
-            "https://example.invalid/pkg.git",
+            "https://github.com/example/pkg.git",
         ],
     );
 
@@ -913,7 +913,7 @@ fn publish_dry_run_computes_a_correct_entry_offline() {
         "the dry-run touches no network:\n{stdout}"
     );
     assert!(
-        stdout.contains("https://example.invalid/pkg.git"),
+        stdout.contains("https://github.com/example/pkg.git"),
         "the network origin is the recorded source:\n{stdout}"
     );
 
