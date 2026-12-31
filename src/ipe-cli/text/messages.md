@@ -723,10 +723,6 @@ no documentation entry is named `{query}`
 
 no module is named `{query}`
 
-## cli-doc-lint-rule
-
-no documentation entry is named `{query}`; lint rules are described by `ipe lint --help` and `ipe doc guide:lint`
-
 ## cli-doc-shared-key
 
 `{query}` names {count} entries
@@ -4424,3 +4420,21 @@ expected {what} as a constructor, never a computed value or binding
 ## foreign-decl-expected-string
 
 expected a string literal — a `foreign` declaration field may only be a literal
+
+## doc-lint-rule-page
+
+Reports: {summary}.
+
+Default severity: `{severity}`. A `lint.ipe` beside `package.ipe` may change it.
+
+{fix}
+
+Silence one site with `-- ipe-lint: allow {rule}` on its line, or in the comment block directly above its declaration. `ipe doc guide:lint` describes the linter.
+
+## doc-lint-rule-fixable
+
+`ipe lint --fix` rewrites what this rule reports, where it can prove the edit stays inside the flagged code.
+
+## doc-lint-rule-not-fixable
+
+`ipe lint --fix` does not rewrite this: {reason}.

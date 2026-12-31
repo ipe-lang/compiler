@@ -1015,8 +1015,6 @@ messages! {
     /// `ipe doc <query>` named no module, the query spelled as a module name.
     cli_doc_no_module(query) = "cli-doc-no-module";
     /// `ipe doc lint/<rule>` named a shipped lint rule, which no entry kind
-    /// describes.
-    cli_doc_lint_rule(query) = "cli-doc-lint-rule";
     /// `ipe doc <query>` named a key `count` entries share.
     cli_doc_shared_key(query, count) = "cli-doc-shared-key";
     /// The header over the owners of a shared key.
@@ -1766,6 +1764,12 @@ messages! {
         "manifest-bundle-id-reserved-google-play";
     /// `delivery.browser.installable = True` with no top-level `icon`.
     manifest_installable_without_icon = "manifest-installable-without-icon";
+    /// The body of a lint rule's `ipe doc` page.
+    doc_lint_rule_page(summary, severity, fix, rule) = "doc-lint-rule-page";
+    /// A lint rule page's line on a machine-applicable fix.
+    doc_lint_rule_fixable = "doc-lint-rule-fixable";
+    /// A lint rule page's line on why no fix exists.
+    doc_lint_rule_not_fixable(reason) = "doc-lint-rule-not-fixable";
     /// A `foreign` declaration refusal: unknown field.
     foreign_decl_unknown_field(got) = "foreign-decl-unknown-field";
     /// A `foreign` declaration refusal: crate required.
@@ -2790,7 +2794,6 @@ messages! {
 pub fn doc_miss_headline(miss: &crate::doc_search::DocMiss) -> Message {
     match miss.shape {
         crate::doc_search::MissShape::Module => cli_doc_no_module(&miss.query),
-        crate::doc_search::MissShape::LintRule => cli_doc_lint_rule(&miss.query),
         crate::doc_search::MissShape::Entry => cli_doc_not_found(&miss.query),
         crate::doc_search::MissShape::Shared => cli_doc_shared_key(&miss.query, &miss.hits.len()),
     }

@@ -717,24 +717,15 @@ fn guide_rule_table_matches_registry() -> TestResult {
     Ok(())
 }
 
-/// `ipe doc lint/<rule>` and `ipe doc lint:<rule>` miss (no `DocKind` names a
-/// lint rule) but, for a rule that actually ships, point at `ipe lint --help`
-/// and the guide instead of a bare miss.
+/// `ipe doc lint/<rule>` and `ipe doc lint:<rule>` open the rule's page.
 #[test]
-fn doc_miss_for_a_lint_rule_points_to_its_pages() -> TestResult {
-    let dir = scratch("doc_miss_lint_rule")?;
+fn doc_opens_a_lint_rule_page() -> TestResult {
+    let dir = scratch("doc_lint_rule")?;
     for query in ["lint/prefer-pipeline", "lint:prefer-pipeline"] {
         let (ok, stdout, stderr) = run_ipe_in(&dir, &["doc", query])?;
+        assert!(ok, "query {query}:\n{stdout}{stderr}");
         assert!(
-            !ok,
-            "a lint-rule query names no doc entry:\n{stdout}{stderr}"
-        );
-        assert!(
-            stderr.contains("ipe lint --help"),
-            "query {query}:\n{stdout}{stderr}"
-        );
-        assert!(
-            stderr.contains("guide:lint"),
+            stdout.contains("ipe-lint: allow prefer-pipeline"),
             "query {query}:\n{stdout}{stderr}"
         );
     }
