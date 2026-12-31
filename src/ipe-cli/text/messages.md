@@ -1626,6 +1626,10 @@ no sandbox mechanism is available on this host — the gate regenerates a native
 
 ipe package audit-entry: `{name}` lists {count} versions, exceeding the {max} per-entry ceiling — a single submission cannot carry this many versions.
 
+## index-entry-several-new-versions
+
+ipe package audit-entry: `{name}` adds {added} new versions, but one admission certifies exactly one. Keep only the oldest new version in this pull request and submit each later one in its own pull request once the one before it is merged.
+
 ## index-entry-version-rewritten
 
 ipe package audit-entry: `{name}` version {version} is already published and immutable, but the submitted entry rewrites it (source, rev, sha256, or capabilities differ). A published version must never be rewritten — publish a new version.

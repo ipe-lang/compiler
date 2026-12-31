@@ -1455,6 +1455,8 @@ messages! {
     index_entry_path_invalid(path) = "index-entry-path-invalid";
     /// An index entry exceeds the per-entry version ceiling.
     index_entry_too_many_versions(name: &crate::package_name::PackageName, count, max) = "index-entry-too-many-versions";
+    /// An index entry adds more than one version at once.
+    index_entry_several_new_versions(name: &crate::package_name::PackageName, added) = "index-entry-several-new-versions";
     /// An index entry rewrites a published version.
     index_entry_version_rewritten(name: &crate::package_name::PackageName, version) = "index-entry-version-rewritten";
     /// An index entry drops a published version.

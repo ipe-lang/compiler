@@ -489,12 +489,6 @@ const UNROUTED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "driver/commands_pkg.rs",
-        "run_audit_entry",
-        1,
-        "built in a file another lane owns; its route is decided there",
-    ),
-    (
-        "driver/commands_pkg.rs",
         "run_installer",
         4,
         "built in a file another lane owns; its route is decided there",

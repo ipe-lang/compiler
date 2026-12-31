@@ -1451,18 +1451,24 @@ pub const MAX_ENTRY_VERSIONS: usize = 1024;
 ///   The established source is the baseline's first published version's source
 ///   (on first publish, the submitted entry's own first version fixes it); a
 ///   version pointing elsewhere is a name-squat and is refused.
+/// - **One new version** — the submission holds exactly one version absent from
+///   the baseline (a first publish included), so that version's semver
+///   predecessor is a published one and one admission certifies one release.
+///
+/// Returns that new version.
 ///
 /// Build metadata never reaches this check: an entry's versions are
 /// [`PublishedVersion`]s, refused at read time when they carry a `+…` suffix.
 ///
 /// # Errors
 /// [`CliError::VersionRefused`] when a new version does not exceed every
-/// baseline version; [`CliError::Usage`] naming the exact rule otherwise.
-pub fn admission_precheck(
-    submitted: &IndexEntry,
+/// baseline version; [`CliError::ProjectRefused`] when the submission does not
+/// add exactly one version; [`CliError::Usage`] naming the exact rule otherwise.
+pub fn admission_precheck<'a>(
+    submitted: &'a IndexEntry,
     baseline: Option<&IndexEntry>,
     attested: Option<&AttestedActor>,
-) -> Result<(), CliError> {
+) -> Result<&'a EntryVersion, CliError> {
     if submitted.versions.len() > MAX_ENTRY_VERSIONS {
         return Err(CliError::Usage(
             crate::text::msg::index_entry_too_many_versions(
@@ -1566,7 +1572,43 @@ pub fn admission_precheck(
         }
     }
 
-    Ok(())
+    sole_new_version(submitted, &baseline_by_version).map_err(|refusal| {
+        CliError::ProjectRefused(match refusal {
+            NewVersionRefusal::NoNewVersion => {
+                crate::text::msg::audit_entry_nothing_new(&submitted.name)
+            }
+            NewVersionRefusal::MoreThanOneNewVersion { added } => {
+                crate::text::msg::index_entry_several_new_versions(&submitted.name, &added)
+            }
+        })
+    })
+}
+
+/// Why a submitted entry does not hold exactly one new version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NewVersionRefusal {
+    /// Every submitted version is already in the baseline.
+    NoNewVersion,
+    /// `added` versions are absent from the baseline.
+    MoreThanOneNewVersion { added: usize },
+}
+
+/// The only version of `submitted` whose number is absent from `baseline`.
+fn sole_new_version<'a>(
+    submitted: &'a IndexEntry,
+    baseline: &std::collections::BTreeMap<&PublishedVersion, &EntryVersion>,
+) -> Result<&'a EntryVersion, NewVersionRefusal> {
+    let mut new_versions = submitted
+        .versions
+        .iter()
+        .filter(|v| !baseline.contains_key(&v.version));
+    let first = new_versions.next().ok_or(NewVersionRefusal::NoNewVersion)?;
+    match new_versions.count() {
+        0 => Ok(first),
+        more => Err(NewVersionRefusal::MoreThanOneNewVersion {
+            added: more.saturating_add(1),
+        }),
+    }
 }
 
 /// Resolve the highest published version satisfying `req`.
@@ -4608,6 +4650,97 @@ mod tests {
         ] {
             assert!(rendered.ends_with(remedy), "{rendered}");
             assert!(!rendered.contains("re-run `ipe add`"), "{rendered}");
+        }
+    }
+
+    /// The entry `pkg` publishing `versions`, each as `(version, rev, sha256)`
+    /// over one source.
+    #[allow(clippy::expect_used)] // the fixture text is within the entry grammar
+    fn admission_entry(versions: &[(&str, &str, &str)]) -> IndexEntry {
+        use std::fmt::Write as _;
+        let mut text = String::from("name = \"pkg\"\npublisher = \"tester\"\n");
+        for (version, rev, sha256) in versions {
+            let _ = write!(
+                text,
+                "\n[[version]]\nversion = \"{version}\"\n\
+                 source = \"https://example.invalid/pkg\"\nrev = \"{rev}\"\n\
+                 sha256 = \"{sha256}\"\ncapabilities = []\ndeps = []\n"
+            );
+        }
+        super::parse_entry(&pn("pkg"), &text).expect("fixture entry parses")
+    }
+
+    const ADMISSION_SHA: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    /// A published row of [`admission_entry`].
+    const fn row(version: &str) -> (&str, &str, &str) {
+        (version, FIXTURE_REV, ADMISSION_SHA)
+    }
+
+    #[test]
+    fn an_entry_adding_two_versions_is_refused() {
+        let baseline = admission_entry(&[row("1.0.0")]);
+        let submitted = admission_entry(&[row("1.0.0"), row("1.1.0"), row("1.2.0")]);
+        let published = baseline.versions.iter().map(|v| (&v.version, v)).collect();
+        assert_eq!(
+            super::sole_new_version(&submitted, &published).map(|v| v.version.to_string()),
+            Err(super::NewVersionRefusal::MoreThanOneNewVersion { added: 2 })
+        );
+        super::admission_precheck(&submitted, Some(&baseline), None)
+            .expect_err("two new versions in one submission must be refused");
+    }
+
+    #[test]
+    fn a_first_publish_with_two_versions_is_refused() {
+        let submitted = admission_entry(&[row("1.0.0"), row("1.1.0")]);
+        assert_eq!(
+            super::sole_new_version(&submitted, &std::collections::BTreeMap::new())
+                .map(|v| v.version.to_string()),
+            Err(super::NewVersionRefusal::MoreThanOneNewVersion { added: 2 })
+        );
+        super::admission_precheck(&submitted, None, None)
+            .expect_err("a first publish carries exactly one version");
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)] // a one-version first publish must pass
+    fn a_single_new_version_is_the_one_certified() {
+        let first = admission_entry(&[row("1.0.0")]);
+        let only = super::admission_precheck(&first, None, None).expect("one first version");
+        assert_eq!(only.version.to_string(), "1.0.0");
+
+        let next = admission_entry(&[row("1.0.0"), row("1.1.0")]);
+        let added = super::admission_precheck(&next, Some(&first), None).expect("one new version");
+        assert_eq!(added.version.to_string(), "1.1.0");
+    }
+
+    #[test]
+    fn a_new_version_below_the_latest_is_refused() {
+        let baseline = admission_entry(&[row("1.0.0"), row("2.0.0")]);
+        let submitted = admission_entry(&[row("1.0.0"), row("2.0.0"), row("1.5.0")]);
+        let refused = super::admission_precheck(&submitted, Some(&baseline), None);
+        assert!(
+            matches!(refused, Err(crate::CliError::VersionRefused { .. })),
+            "a back-fill below the latest must be refused: {refused:?}"
+        );
+    }
+
+    #[test]
+    fn an_edited_existing_row_is_refused() {
+        let baseline = admission_entry(&[row("1.0.0")]);
+        let other_rev = "b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3";
+        let other_sha = "1111111111111111111111111111111111111111111111111111111111111111";
+        for edited in [
+            ("1.0.0", other_rev, ADMISSION_SHA),
+            ("1.0.0", FIXTURE_REV, other_sha),
+        ] {
+            let submitted = admission_entry(&[edited, row("1.1.0")]);
+            let refused = super::admission_precheck(&submitted, Some(&baseline), None);
+            assert!(
+                matches!(&refused, Err(crate::CliError::Usage(message))
+                    if message.to_string().contains("immutable")),
+                "an edited published row must be refused: {refused:?}"
+            );
         }
     }
 }

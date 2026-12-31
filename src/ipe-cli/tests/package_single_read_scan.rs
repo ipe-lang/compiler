@@ -393,7 +393,7 @@ fn refusals(found: &Scan<'_>, required: &[&str]) -> Vec<String> {
 /// The admission functions of `commands_pkg.rs` the scan judges.
 const ADMISSION: &[&str] = &[
     "run_audit_entry",
-    "certify_versions",
+    "certify_version",
     "audit_version",
     "admit_against_audit",
 ];

@@ -4767,8 +4767,8 @@ fn audit_entry_rejects_when_all_versions_are_already_in_baseline() {
     .collect();
     let err = run_audit_entry(&args).unwrap_err();
     assert!(
-        matches!(err, CliError::Usage(_)),
-        "no new versions must be a Usage error: {err:?}"
+        matches!(err, CliError::ProjectRefused(_)),
+        "no new versions must be refused: {err:?}"
     );
     let _ = std::fs::remove_dir_all(&submitted_root);
     let _ = std::fs::remove_dir_all(&baseline_root);
@@ -6455,11 +6455,11 @@ fn audited_version(
     (version, fixture)
 }
 
-/// Every way `certify_versions` ends — a pass, an audit rejection, a hash
+/// Every way `certify_version` ends — a pass, an audit rejection, a hash
 /// mismatch and a fetch refusal — leaves no scratch directory under the cache
 /// base.
 #[test]
-fn certify_versions_leaves_no_scratch_under_the_cache_base() {
+fn certify_version_leaves_no_scratch_under_the_cache_base() {
     use crate::remote_ingest::{
         ByteBudget, FetchBudget, IngestLimit, IngestRefusal, IngestSource, PACKAGE_SOURCE,
         TreeCeiling,
@@ -6473,10 +6473,10 @@ fn certify_versions_leaves_no_scratch_under_the_cache_base() {
     let (good, _good_server) = audited_version(&fixture.path().join("good"), None);
 
     let mut audited = Vec::new();
-    let certified = certify_versions(
+    let certified = certify_version(
         cache.path(),
         &name,
-        &[&good],
+        &good,
         &PACKAGE_SOURCE,
         |checkout, _| {
             audited
@@ -6485,7 +6485,7 @@ fn certify_versions_leaves_no_scratch_under_the_cache_base() {
         },
     )
     .expect("a verified version certifies");
-    assert_eq!(certified, ["1.0.0"]);
+    assert_eq!(certified, "1.0.0");
     assert_eq!(
         audited,
         [true],
@@ -6493,7 +6493,7 @@ fn certify_versions_leaves_no_scratch_under_the_cache_base() {
     );
     assert_eq!(leftovers(), 0, "a pass leaves no scratch dir");
 
-    let rejected = certify_versions(cache.path(), &name, &[&good], &PACKAGE_SOURCE, |_, _| {
+    let rejected = certify_version(cache.path(), &name, &good, &PACKAGE_SOURCE, |_, _| {
         Err(CliError::Interrupted)
     });
     assert!(
@@ -6504,9 +6504,7 @@ fn certify_versions_leaves_no_scratch_under_the_cache_base() {
 
     let zeros = "0".repeat(64);
     let (forged, _forged_server) = audited_version(&fixture.path().join("forged"), Some(&zeros));
-    let mismatch = certify_versions(cache.path(), &name, &[&forged], &PACKAGE_SOURCE, |_, _| {
-        Ok(())
-    });
+    let mismatch = certify_version(cache.path(), &name, &forged, &PACKAGE_SOURCE, |_, _| Ok(()));
     assert!(
         matches!(mismatch, Err(CliError::HashMismatch { .. })),
         "{mismatch:?}"
@@ -6522,7 +6520,7 @@ fn certify_versions_leaves_no_scratch_under_the_cache_base() {
         TreeCeiling::for_test(0, 1, 0, 1).expect("paired tree ceiling"),
     )
     .expect("paired budget");
-    let refused = certify_versions(cache.path(), &name, &[&good], &starved, |_, _| Ok(()));
+    let refused = certify_version(cache.path(), &name, &good, &starved, |_, _| Ok(()));
     assert!(
         matches!(
             refused,

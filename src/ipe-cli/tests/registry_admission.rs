@@ -532,7 +532,7 @@ fn precheck_denies_a_reserved_blessed_reset_going_backwards() {
     let result = index::admission_precheck(&submitted, Some(&baseline), Some(&attested(BLESSED)));
     let msg = match &result {
         Err(err) => format!("{err}"),
-        Ok(()) => String::new(),
+        Ok(_) => String::new(),
     };
     assert!(
         msg.contains("not above the greatest published version 0.0.0-smoke.2"),
@@ -562,7 +562,7 @@ fn reserved_reset(claimed: &str, attestation: Option<&AttestedActor>) -> Result<
         claimed,
         vec![version("0.0.0-smoke.3", src, VALID_REV)],
     );
-    index::admission_precheck(&submitted, Some(&baseline), attestation)
+    index::admission_precheck(&submitted, Some(&baseline), attestation).map(|_| ())
 }
 
 #[test]
