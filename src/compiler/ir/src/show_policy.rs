@@ -194,6 +194,38 @@ show_leaves! {
     FOREIGN = "Foreign" => Refused;
 }
 
+macro_rules! serde_leaves {
+    ($($id:ident),* $(,)?) => {
+        /// The show leaves whose runtime form derives `Serialize` and `DeserializeOwned`.
+        ///
+        /// A leaf absent here is not serde, so a new leaf is refused until listed.
+        pub const SERDE_LEAVES: [ShowLeaf; [$(show_leaf::$id),*].len()] = [$(show_leaf::$id),*];
+
+        /// The names of [`SERDE_LEAVES`], as the runtime table spells them.
+        pub const SERDE_LEAF_NAMES: [&str; SERDE_LEAVES.len()] = [$(show_leaf::$id.name()),*];
+    };
+}
+
+serde_leaves![
+    INT,
+    FLOAT,
+    BOOL,
+    STRING,
+    CHAR,
+    UNIT,
+    ORDER,
+    HTTP_METHOD,
+    DECIMAL,
+    ERROR_KIND,
+    ERROR,
+    ERROR_DETAILS,
+    ERROR_INFO,
+    PANIC_INFO,
+    TYPE_INFO,
+    JSON,
+    BYTES,
+];
+
 /// The widest tuple the runtime renders.
 pub const MAX_SHOWN_TUPLE_ARITY: usize = 12;
 

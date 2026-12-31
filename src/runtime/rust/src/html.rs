@@ -2450,7 +2450,7 @@ pub fn html_on_bool_<M>(
 #[must_use]
 pub fn html_on_raw_<M, T, F>(name: String, payload: F) -> Attribute<M>
 where
-    T: serde::de::DeserializeOwned,
+    T: crate::basics::FormTarget,
     F: Fn(T) -> M + Send + Sync + 'static,
 {
     Attribute::EventAttr(Event::OnForm(

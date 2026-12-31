@@ -39,9 +39,11 @@ use syn::{Attribute, Meta, UseTree};
 /// The `BoundSet` builder methods: each adds a bound.
 const BUILDERS: &[&str] = &[
     "with_add",
+    "with_all_of",
     "with_clone",
     "with_copy",
     "with_eq",
+    "with_form_target",
     "with_hash",
     "with_interpolable",
     "with_ipe_row",

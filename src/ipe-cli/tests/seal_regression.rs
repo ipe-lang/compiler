@@ -991,7 +991,13 @@ main =
 /// Accept [`SECRET_LOGIN_MAIN`] built with `options` and, under `IPE_E2E`,
 /// `cargo build` the emitted server.
 fn assert_secret_login_builds(name: &str, options: &ipe::BuildOptions) {
-    let fixture = write_single(SECRET_LOGIN_MAIN);
+    assert_server_builds(name, SECRET_LOGIN_MAIN, options);
+}
+
+/// Accept the long-running program `source` and, under `IPE_E2E`, `cargo build`
+/// the emitted server without running it.
+fn assert_server_builds(name: &str, source: &str, options: &ipe::BuildOptions) {
+    let fixture = write_single(source);
     let out = out_dir(name);
     let runtime = e2e_support::require_runtime().into_path_buf();
     let built = ipe::build_fixture_with_options(&fixture, &out, &runtime, options).map(drop);
@@ -1034,5 +1040,318 @@ fn a_secret_bearing_web_msg_builds_with_hot_logic() -> Result<(), Box<dyn std::e
         ..ipe::BuildOptions::from_env()?
     };
     assert_secret_login_builds("secret_login_hot", &options);
+    Ok(())
+}
+
+/// A web app whose form is built by a generic helper (`card`, which forwards
+/// its handler to `form`), submitting a `__PAYLOAD__`.
+const GENERIC_FORM_MAIN: &str = r#"
+module Main exposing (main)
+
+import Ipe.Tea.Web as Web
+import Ipe.Tea.Web.Cmd as Cmd
+import Ipe.Tea.Web.Sub as Sub
+import Ipe.Ui as Ui
+import Ipe.Ui.Events as Events
+
+type alias Login =
+    { name : String }
+
+type alias Tags =
+    { tags : List String }
+
+type Msg
+    = Submitted __PAYLOAD__
+
+type alias Model =
+    { sent : Bool }
+
+form : (a -> msg) -> Element msg
+form done =
+    Ui.form
+        [ Events.onSubmit done ]
+        [ Ui.input [ Ui.name "name" ] ]
+
+card : (a -> msg) -> Element msg
+card done =
+    Ui.column [] [ form done ]
+
+init : WebReq -> ( Model, Cmd.Cmd Msg )
+init _req =
+    ( { sent = False }, Cmd.none )
+
+update : Msg -> Model -> ( Model, Cmd.Cmd Msg )
+update msg model =
+    case msg of
+        Submitted _ ->
+            ( { model | sent = True }, Cmd.none )
+
+subscriptions : Model -> Sub.Sub Msg
+subscriptions _model =
+    Sub.none
+
+view : Model -> Element Msg
+view _model =
+    card Submitted
+
+main =
+    Web.tea
+        { init = init
+        , update = update
+        , view = view
+        , subscriptions = subscriptions
+        , routes = []
+        , notFound = ()
+        }
+"#;
+
+/// A generic form helper carries the form-payload bound on its emitted generics,
+/// so the web build compiles.
+#[test]
+fn a_generic_form_helper_builds() -> Result<(), Box<dyn std::error::Error>> {
+    assert_server_builds(
+        "generic_form_helper",
+        &GENERIC_FORM_MAIN.replace("__PAYLOAD__", "Login"),
+        &ipe::BuildOptions::from_env()?,
+    );
+    Ok(())
+}
+
+/// A generic form helper instantiated at a type no form decodes to is refused
+/// with IPE-L0167 at the call, never left to `cargo`.
+#[test]
+fn a_generic_form_helper_refuses_an_undecodable_payload() {
+    for (name, payload) in [("form_string", "String"), ("form_list_field", "Tags")] {
+        let fixture = write_single(&GENERIC_FORM_MAIN.replace("__PAYLOAD__", payload));
+        let out = out_dir(name);
+        let runtime = e2e_support::require_runtime().into_path_buf();
+        let built = ipe::build_fixture(&fixture, &out, &runtime).map(drop);
+        let Err(CliError::Pipeline { diag, .. }) = built else {
+            assert!(
+                false_marker(),
+                "{name}: expected the IPE-L0167 refusal, got {built:?}"
+            );
+            continue;
+        };
+        assert_eq!(diag.code().as_str(), "IPE-L0167", "{name}");
+    }
+}
+
+/// Assert that `ipe` refuses `source` with the diagnostic `code`.
+#[track_caller]
+fn assert_refused(name: &str, source: &str, code: &str) {
+    let fixture = write_single(source);
+    let out = out_dir(name);
+    let runtime = e2e_support::require_runtime().into_path_buf();
+    let built = ipe::build_fixture(&fixture, &out, &runtime).map(drop);
+    let Err(CliError::Pipeline { diag, .. }) = built else {
+        assert!(
+            false_marker(),
+            "{name}: expected the {code} refusal, got {built:?}"
+        );
+        return;
+    };
+    assert_eq!(diag.code().as_str(), code, "{name}");
+}
+
+/// A function over a generic record signature, applied to `__ARG__`.
+const GENERIC_RECORD_MAIN: &str = r#"
+module Main exposing (main)
+
+import Ipe.Io as Io
+import Ipe.String as String
+
+__SIG__
+hitCount stats =
+    stats.hits
+
+main =
+    Io.println (String.fromInt (hitCount __ARG__))
+"#;
+
+/// A generic record signature takes no record that is a runtime struct: the
+/// emitted generic takes a synthesised struct, so `ipe` refuses the call.
+#[test]
+fn a_generic_record_signature_refuses_a_runtime_struct_record() {
+    let stats = "{ hits = 1, misses = 2, evictions = 0 }";
+    for (name, signature) in [
+        ("fold_row", "hitCount : { r | hits : Int } -> Int"),
+        (
+            "fold_field",
+            "hitCount : { hits : a, misses : Int, evictions : Int } -> a",
+        ),
+    ] {
+        let source = GENERIC_RECORD_MAIN
+            .replace("__SIG__", signature)
+            .replace("__ARG__", stats);
+        assert_refused(name, &source, "IPE-L0164");
+    }
+}
+
+/// The same signatures accept a record no runtime struct has.
+#[test]
+fn a_generic_record_signature_takes_an_ordinary_record() {
+    for (name, signature) in [
+        ("plain_row", "hitCount : { r | hits : Int } -> Int"),
+        ("plain_field", "hitCount : { hits : a, misses : Int } -> a"),
+    ] {
+        let source = GENERIC_RECORD_MAIN
+            .replace("__SIG__", signature)
+            .replace("__ARG__", "{ hits = 1, misses = 2 }");
+        assert_accepted(name, &source, "1\n");
+    }
+}
+
+/// A record literal with a runtime struct's exact fields constructs that struct.
+#[test]
+fn a_runtime_struct_shaped_record_literal_builds() {
+    assert_accepted(
+        "cache_stats_literal",
+        r"
+module Main exposing (main)
+
+import Ipe.Io as Io
+import Ipe.String as String
+
+main =
+    let
+        stats =
+            { hits = 7, misses = 2, evictions = 0 }
+    in
+    Io.println (String.fromInt stats.hits)
+",
+        "7\n",
+    );
+}
+
+/// A union's generic record field: `__HITS__` picks the instance.
+const BOXED_RECORD_MAIN: &str = r#"
+module Main exposing (main)
+
+import Ipe.Io as Io
+import Ipe.String as String
+
+type Box a
+    = Box { hits : a, misses : Int, evictions : Int }
+
+main =
+    case Box { hits = __HITS__, misses = 2, evictions = 0 } of
+        Box stats ->
+            Io.println (String.fromInt stats.misses)
+"#;
+
+/// A union's generic record field is refused at an instance that makes it a
+/// runtime struct.
+#[test]
+fn a_union_generic_record_field_refuses_a_runtime_struct_instance() {
+    assert_refused(
+        "fold_ctor",
+        &BOXED_RECORD_MAIN.replace("__HITS__", "1"),
+        "IPE-L0164",
+    );
+}
+
+/// The same union builds at an instance no runtime struct has.
+#[test]
+fn a_union_generic_record_field_takes_an_ordinary_instance() {
+    assert_accepted(
+        "plain_ctor",
+        &BOXED_RECORD_MAIN.replace("__HITS__", "\"one\""),
+        "2\n",
+    );
+}
+
+/// A web app whose Model holds every serde leaf a program can name.
+const SERDE_LEAF_MODEL_MAIN: &str = r#"
+module Main exposing (main)
+
+import Ipe.Decimal exposing (Decimal)
+import Ipe.Error exposing (Error, ErrorDetails, ErrorKind)
+import Ipe.Http exposing (HttpMethod)
+import Ipe.Tea.Web as Web
+import Ipe.Tea.Web.Cmd as Cmd
+import Ipe.Tea.Web.Sub as Sub
+import Ipe.Ui as Ui
+
+type Msg
+    = Ignored
+
+type alias Model =
+    { int : Maybe Int
+    , float : Maybe Float
+    , bool : Maybe Bool
+    , string : Maybe String
+    , char : Maybe Char
+    , unit : Maybe ()
+    , order : Maybe Order
+    , method : Maybe HttpMethod
+    , decimal : Maybe Decimal
+    , errorKind : Maybe ErrorKind
+    , error : Maybe Error
+    , errorDetails : Maybe ErrorDetails
+    , errorInfo : Maybe ErrorInfo
+    , panicInfo : Maybe PanicInfo
+    , typeInfo : Maybe TypeInfo
+    , json : Maybe Value
+    , bytes : Maybe Bytes
+    }
+
+init : WebReq -> ( Model, Cmd.Cmd Msg )
+init _req =
+    ( { int = Nothing
+      , float = Nothing
+      , bool = Nothing
+      , string = Nothing
+      , char = Nothing
+      , unit = Nothing
+      , order = Nothing
+      , method = Nothing
+      , decimal = Nothing
+      , errorKind = Nothing
+      , error = Nothing
+      , errorDetails = Nothing
+      , errorInfo = Nothing
+      , panicInfo = Nothing
+      , typeInfo = Nothing
+      , json = Nothing
+      , bytes = Nothing
+      }
+    , Cmd.none
+    )
+
+update : Msg -> Model -> ( Model, Cmd.Cmd Msg )
+update msg model =
+    case msg of
+        Ignored ->
+            ( model, Cmd.none )
+
+subscriptions : Model -> Sub.Sub Msg
+subscriptions _model =
+    Sub.none
+
+view : Model -> Element Msg
+view _model =
+    Ui.column [] []
+
+main =
+    Web.tea
+        { init = init
+        , update = update
+        , view = view
+        , subscriptions = subscriptions
+        , routes = []
+        , notFound = ()
+        }
+"#;
+
+/// Every leaf the compiler admits into a serialised Model has the serde impls
+/// the emitted session store needs.
+#[test]
+fn a_web_model_holding_every_serde_leaf_builds() -> Result<(), Box<dyn std::error::Error>> {
+    assert_server_builds(
+        "serde_leaf_model",
+        SERDE_LEAF_MODEL_MAIN,
+        &ipe::BuildOptions::from_env()?,
+    );
     Ok(())
 }

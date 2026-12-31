@@ -56,11 +56,13 @@ pub(super) enum Bound {
     Send,
     /// `Sync`.
     Sync,
+    /// `FormTarget`, a submitted form's payload.
+    FormTarget,
 }
 
 impl Bound {
     /// Every bound, one per [`BoundSet`] bit.
-    pub(super) const ALL: [Self; 16] = [
+    pub(super) const ALL: [Self; 17] = [
         Self::Add,
         Self::Sub,
         Self::Mul,
@@ -77,6 +79,7 @@ impl Bound {
         Self::Static,
         Self::Send,
         Self::Sync,
+        Self::FormTarget,
     ];
 
     /// Whether `set` holds this bound.
@@ -98,6 +101,7 @@ impl Bound {
             Self::Static => set.has_static(),
             Self::Send => set.has_send(),
             Self::Sync => set.has_sync(),
+            Self::FormTarget => set.has_form_target(),
         }
     }
 
@@ -130,6 +134,80 @@ pub(super) enum Supply {
     /// The type is a generic of the referencing function, which carries the
     /// demand to that function's own references.
     Forwarded,
+    /// The type is no submitted form's payload ([`form_payload`]).
+    Undecodable {
+        /// The first refused record field, or `None` when the type is no record.
+        field: Option<Box<str>>,
+    },
+}
+
+impl Supply {
+    /// The refusal of the reference at `span` to `callee`, when the bound is unmet.
+    pub(super) fn refusal(
+        self,
+        span: Span,
+        callee: impl FnOnce() -> Box<str>,
+    ) -> Option<Diagnostic> {
+        match self {
+            Self::Met | Self::Forwarded => None,
+            Self::Unmet { demand, leaf } => Some(callee_bound_unmet(span, callee(), demand, leaf)),
+            Self::Undecodable { field } => Some(undecodable_form(span, callee(), field)),
+        }
+    }
+}
+
+/// Whether a submitted form decodes into a value of `ty`.
+///
+/// A form posts named text values, so the payloads are `()`, an argument the
+/// handler ignores (read as `JsonVal`), a `Dict String String` of every
+/// submitted name and value, and a record whose every field is a text-parsed
+/// scalar (`String`, `Int`, `Float`, `Bool`, `Char`, a custom type of
+/// payload-free constructors) or a `Maybe` of one. `Err` names the first
+/// refused record field, or `None` when `ty` is no record.
+pub(super) fn form_payload(env: CloneEnv<'_>, ty: &IrType) -> Result<(), Option<Symbol>> {
+    match ty {
+        IrType::Unit | IrType::Json => Ok(()),
+        IrType::Dict(key, value)
+            if matches!((key.as_ref(), value.as_ref()), (IrType::Str, IrType::Str)) =>
+        {
+            Ok(())
+        }
+        IrType::Record(fields) => fields
+            .iter()
+            .find(|(_, field)| {
+                let value = match field {
+                    IrType::Maybe(inner) => inner.as_ref(),
+                    other => other,
+                };
+                !is_form_scalar(env, value)
+            })
+            .map_or(Ok(()), |(name, _)| Err(Some(*name))),
+        _ => Err(None),
+    }
+}
+
+/// A scalar the form decoder parses from one text value.
+///
+/// A custom type qualifies when it is an app enum whose every constructor is
+/// payload-free (a `<select>`): the text names the constructor. A
+/// runtime-defined type, an opaque `Rust.*` handle, a parameterised type, or a
+/// constructor with a payload has no one-text-value spelling.
+fn is_form_scalar(env: CloneEnv<'_>, ty: &IrType) -> bool {
+    match ty {
+        IrType::Str | IrType::Int | IrType::Float | IrType::Bool | IrType::Char => true,
+        IrType::Enum { home, name, args } => {
+            args.is_empty()
+                && super::runtime_bridged_enum(env.interner, &home.0, *name).is_none()
+                && !enum_is_opaque_ffi_handle(env, home, *name)
+                && env
+                    .payloads
+                    .get(&(home.clone(), *name))
+                    .is_some_and(|variants| {
+                        !variants.is_empty() && variants.iter().all(|(_, fields)| fields.is_empty())
+                    })
+        }
+        _ => false,
+    }
 }
 
 /// Whether a value of `ty` supplies the bound `bound`.
@@ -148,6 +226,7 @@ pub(super) enum Supply {
 ///   kernel `Sync` row also demands `Clone`, and every user generic is
 ///   `Clone`, so a non-`Sync` effect carrier is refused by its `Clone` row
 ///   first.
+/// - `FormTarget`: a submitted form decodes into the type ([`form_payload`]).
 /// - `IpeRow`: the runtime implements it for exactly `Dict String String`. A
 ///   `WebReq` is read by its typed record fields, never by a string key.
 /// - `PartialEq`: the type is derivable by the predicate the backend derives
@@ -199,6 +278,12 @@ pub(super) fn bound_met_by(env: CloneEnv<'_>, bound: Bound, ty: &IrType) -> Supp
                 }
             }
         }
+        Bound::FormTarget => match form_payload(env, ty) {
+            Ok(()) => Supply::Met,
+            Err(field) => Supply::Undecodable {
+                field: field.and_then(|f| env.interner.resolve(f)).map(Into::into),
+            },
+        },
         Bound::Eq => eq_supplied(env, None, ty),
         Bound::OrdTotal | Bound::Hash => key_supplied(bound, ty),
         Bound::Static
@@ -359,7 +444,7 @@ pub(super) fn role_blame(
         } else {
             bound_met_by(env, bound, t)
         };
-        matches!(supply, Supply::Unmet { .. })
+        !matches!(supply, Supply::Met | Supply::Forwarded)
     };
     if !misses(ty) {
         return None;
@@ -450,6 +535,39 @@ pub(super) const fn callee_bound_unmet(
     }
 }
 
+/// The IPE-L0164 refusal of `callee`, whose generic record cannot take the runtime struct `folded`.
+pub(super) fn generic_record_unmet(
+    span: Span,
+    callee: Box<str>,
+    interner: &Interner,
+    folded: &IrType,
+) -> Diagnostic {
+    let fields: Vec<&str> = super::nominal_record_fields(folded, interner)
+        .into_iter()
+        .flatten()
+        .map(|(name, _)| name)
+        .collect();
+    let shape = format!("{{ {} }}", fields.join(", ")).into_boxed_str();
+    callee_bound_unmet(
+        span,
+        callee,
+        CalleeDemand::Generalizes,
+        UnmetLeaf::from(shape),
+    )
+}
+
+/// The IPE-L0167 refusal of the form handler `call` at `span`, naming the refused `field`.
+pub(super) const fn undecodable_form(
+    span: Span,
+    call: Box<str>,
+    field: Option<Box<str>>,
+) -> Diagnostic {
+    Diagnostic::Lower {
+        span,
+        msg: LowerError::UndecodableFormHandler { call, field },
+    }
+}
+
 /// Refuse every user-function reference whose concrete instance misses a bound of the callee's generics.
 ///
 /// Each recorded reference ([`CalleeInstance`]) is aligned against its
@@ -524,6 +642,23 @@ fn check_instance(
             UnmetLeaf::Unfixed,
         )
     };
+    for (target, _) in bound_vars(callee) {
+        let mut sites = super::GenericSites::default();
+        for (sig, site) in &slots {
+            if let Some(SiteSlot::Lowered(site) | SiteSlot::Unlowered(_, Some(site))) = site {
+                // A shape mismatch is judged below, on the bounded generics.
+                super::generic_instances(env.interner, sig, target, site, &mut sites);
+            }
+        }
+        if let Some(folded) = sites.folded {
+            return Err(generic_record_unmet(
+                instance.span,
+                name(),
+                env.interner,
+                &folded,
+            ));
+        }
+    }
     for (target, bounds) in bound_vars(callee) {
         if bounds.is_unbounded() {
             continue;
@@ -536,17 +671,18 @@ fn check_instance(
                 Some(SiteSlot::Lowered(site) | SiteSlot::Unlowered(_, Some(site))) => site,
                 Some(SiteSlot::Unlowered(_, None)) | None => return Err(unfixed()),
             };
-            let mut found: Vec<IrType> = Vec::new();
+            let mut found = super::GenericSites::default();
             if !super::generic_instances(env.interner, sig, target, site, &mut found) {
                 return Err(super::bug(
                     "ipe_lower::check_user_instances",
                     "a callee instance does not share its callee's signature shape",
                 ));
             }
-            for ty in &found {
+            for ty in &found.types {
                 for bound in Bound::ALL.into_iter().filter(|b| b.in_set(bounds)) {
-                    if let Supply::Unmet { demand, leaf } = bound_met_by(env, bound, ty) {
-                        return Err(callee_bound_unmet(instance.span, name(), demand, leaf));
+                    if let Some(refusal) = bound_met_by(env, bound, ty).refusal(instance.span, name)
+                    {
+                        return Err(refusal);
                     }
                 }
             }
@@ -597,6 +733,7 @@ mod tests {
             Bound::Static => none.with_static(),
             Bound::Send => none.with_send(),
             Bound::Sync => none.with_sync(),
+            Bound::FormTarget => none.with_form_target(),
         }
     }
 
@@ -604,18 +741,26 @@ mod tests {
     const fn decided_here(bound: Bound) -> bool {
         matches!(
             bound,
-            Bound::Clone | Bound::Copy | Bound::IpeRow | Bound::Eq | Bound::OrdTotal | Bound::Hash
+            Bound::Clone
+                | Bound::Copy
+                | Bound::IpeRow
+                | Bound::Eq
+                | Bound::OrdTotal
+                | Bound::Hash
+                | Bound::FormTarget
         )
     }
 
     /// Whether a set carrying `bound` also carries `other` by implication.
     ///
-    /// `BoundSet::with_send` adds `'static`, and `BoundSet::with_sync` adds
-    /// `Send` and `'static`; no other bound implies another.
+    /// `BoundSet::with_send` and `BoundSet::with_form_target` add `'static`,
+    /// and `BoundSet::with_sync` adds `Send` and `'static`; no other bound
+    /// implies another.
     const fn implied_by(bound: Bound, other: Bound) -> bool {
         matches!(
             (bound, other),
-            (Bound::Send, Bound::Static) | (Bound::Sync, Bound::Send | Bound::Static)
+            (Bound::Send | Bound::FormTarget, Bound::Static)
+                | (Bound::Sync, Bound::Send | Bound::Static)
         )
     }
 
@@ -961,6 +1106,7 @@ mod tests {
                 Bound::Static => acc.with_static(),
                 Bound::Send => acc.with_send(),
                 Bound::Sync => acc.with_sync(),
+                Bound::FormTarget => acc.with_form_target(),
             })
     }
 

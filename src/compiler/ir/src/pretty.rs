@@ -576,6 +576,9 @@ fn bound_suffix(bounds: BoundSet) -> String {
     if bounds.has_interpolable() {
         parts.push("Interpolable");
     }
+    if bounds.has_form_target() {
+        parts.push("FormTarget");
+    }
     format!(": {}", parts.join("+"))
 }
 

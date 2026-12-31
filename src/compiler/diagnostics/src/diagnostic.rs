@@ -2408,6 +2408,9 @@ pub enum CalleeDemand {
     ReadsAsRow,
     /// The function uses the value as a `Set` element or a `Dict` key.
     Keys,
+    /// The function or type leaves the value's record shape generic, and the
+    /// value is a built-in record with a fixed compiled form.
+    Generalizes,
 }
 
 impl CalleeDemand {
@@ -2420,6 +2423,7 @@ impl CalleeDemand {
             Self::SharesAcrossThreads => "shares across threads",
             Self::ReadsAsRow => "reads as a database row",
             Self::Keys => "keys a Set or Dict by",
+            Self::Generalizes => "abstracts over",
         }
     }
 
@@ -2432,6 +2436,7 @@ impl CalleeDemand {
             Self::SharesAcrossThreads => "shared across threads",
             Self::ReadsAsRow => "read as a database row",
             Self::Keys => "used as a Set element or Dict key",
+            Self::Generalizes => "abstracted over",
         }
     }
 }
@@ -4714,7 +4719,8 @@ fn unmet_leaf_help(demand: CalleeDemand, leaf: &UnmetLeaf) -> Box<str> {
             CalleeDemand::Copies
             | CalleeDemand::Compares
             | CalleeDemand::SharesAcrossThreads
-            | CalleeDemand::ReadsAsRow => "empty : List String",
+            | CalleeDemand::ReadsAsRow
+            | CalleeDemand::Generalizes => "empty : List String",
         };
         return format!(
             "nothing fixes this value's type: give it a concrete one with a type annotation \
@@ -4732,6 +4738,12 @@ fn unmet_leaf_help(demand: CalleeDemand, leaf: &UnmetLeaf) -> Box<str> {
                                    run each decoder and compare its results."
             .into(),
         CalleeDemand::ReadsAsRow => "pass a database row, such as a `Dict String String`.".into(),
+        CalleeDemand::Generalizes => format!(
+            "`{leaf}` is a built-in record, which only its exact field types accept: write \
+             those types in the signature, with no type variable and no `{{ r | ... }}`, or \
+             copy the fields you need into a record with other field names."
+        )
+        .into_boxed_str(),
         CalleeDemand::Copies | CalleeDemand::SharesAcrossThreads => format!(
             "a `{leaf}` value cannot be copied, compared, or shared, so build each one \
              where it is needed instead: for tasks, build each task inside a function, \
