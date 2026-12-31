@@ -35,9 +35,9 @@ use ipe_ir::{
     AppSurface, ArgumentErasure, Arm, BinOp, BoundSet, CallPin, Callee, Capability, EnumDef,
     EnumPayloadTable, Expr, Func, FuncId, IrType, KernelFn, Match, ModPath, Module, OnFormKind,
     Pat, Program, RowParam, RuntimeModule, ServedListener, ServedListenerKind, ServedPort,
-    SharedAlts, SliceOwnership, TypeDef, UiCtor, UiPlain, UserPin, Variant, field_read_moves,
-    fun_value_arc_promotable, heads_slice, ir_type_holds, ir_type_is_serde, is_dispatch_free,
-    is_irrefutable,
+    SharedAlts, SliceOwnership, TypeDef, UiCtor, UiPlain, UserPin, Variant, WebCapability,
+    field_read_moves, fun_value_arc_promotable, heads_slice, ir_type_holds, ir_type_is_serde,
+    is_dispatch_free, is_irrefutable,
 };
 use ipe_kernels::{FnSlotCarrier, RuntimeBounds, SourcePortLiteral};
 use ipe_types::{
@@ -10378,6 +10378,12 @@ struct KernelUsage {
     /// The inbound listener the reached serving kernels open, folded on the
     /// same visit as [`Self::caps`] and only while collecting capabilities.
     served: ServedListener,
+    /// A web host entry is reached; collected with [`Self::served`].
+    web_host: bool,
+    /// A port listener is reached; collected with [`Self::served`].
+    port_listener: bool,
+    /// A web app is mounted on a server route; collected with [`Self::served`].
+    mounts_app: bool,
 }
 
 impl KernelUsage {
@@ -10424,7 +10430,8 @@ impl KernelUsage {
             && self.async_runtime
     }
 
-    /// Fold the listener one serving kernel opens into [`Self::served`].
+    /// Fold the listener one serving kernel opens into [`Self::served`], and
+    /// note the facts [`program_serves_page_scan`] reads.
     ///
     /// `args` is the saturated call's argument list, or `None` for a reified
     /// kernel value (an eta or partial use), whose port is never a literal.
@@ -10434,13 +10441,20 @@ impl KernelUsage {
         if !self.collect_caps {
             return;
         }
+        self.mounts_app |= k.mounts_web_app();
         let port = match k.def().serves {
             None => return,
-            Some(ServedListenerKind::WebHost) => ServedPort::WebDefault,
-            Some(ServedListenerKind::ServerPortArg) => match args.and_then(<[Expr]>::first) {
-                Some(Expr::Int(n)) => ServedPort::ServerLiteral(SourcePortLiteral::new(*n)),
-                _ => ServedPort::ServerDynamic,
-            },
+            Some(ServedListenerKind::WebHost) => {
+                self.web_host = true;
+                ServedPort::WebDefault
+            }
+            Some(ServedListenerKind::ServerPortArg) => {
+                self.port_listener = true;
+                match args.and_then(<[Expr]>::first) {
+                    Some(Expr::Int(n)) => ServedPort::ServerLiteral(SourcePortLiteral::new(*n)),
+                    _ => ServedPort::ServerDynamic,
+                }
+            }
         };
         self.served = self.served.with(port);
     }
@@ -11912,16 +11926,14 @@ fn pat_matches_sqlvalue(pat: &Pat, enums: &[Symbol]) -> bool {
 /// kernel-callee visits, with the family-flag early-exit disabled so the scan is
 /// exhaustive over the reachable kernels rather than stopping once the flags
 /// saturate.
-pub fn program_capabilities_scan(program: &Program) -> BTreeSet<Capability> {
+pub fn program_capabilities_scan(program: &Program, interner: &Interner) -> BTreeSet<Capability> {
     // Every function the lowered program still holds is scanned: the emitted
     // binary's program was already pruned to its entry-reachable set, and a
     // program lowered without that prune keeps its whole API as the honest
     // superset.
-    let mut caps = body_capabilities(
-        program
-            .modules
-            .iter()
-            .flat_map(|m| m.funcs.iter().map(|f| &f.body)),
+    let mut caps = func_capabilities(
+        program.modules.iter().flat_map(|m| m.funcs.iter()),
+        interner,
     );
     // `unsafe` is import-derived, not kernel-tagged: the signal is that the
     // program imported an `Ipe.<M>.Unsafe` submodule, so it comes from the
@@ -11931,26 +11943,54 @@ pub fn program_capabilities_scan(program: &Program) -> BTreeSet<Capability> {
     }
     // Each disclosed web axis is import-derived too — a reserved `Ipe.Browser.<Api>`
     // import (union-folded across every linked module), not a kernel visit. This is
-    // the specific `js-port:<axis>` axis; the raw `Js.send`/`Js.subscribe` kernels
-    // add the `:raw` floor separately through the kernel scan above.
+    // the specific `js-port:<axis>` axis. A `Js.*` kernel call adds `:raw` only
+    // from a function outside the reserved browser modules (see
+    // [`func_capabilities`]).
     for w in &program.imported_web_capabilities {
         caps.insert(Capability::JsPort(*w));
     }
     caps
 }
 
-/// The kernel-derived capabilities of `bodies`: each visited kernel's
+/// The kernel-derived capabilities of `funcs`: each visited kernel's
 /// [`KernelFn::capability`], plus [`Capability::NativeFfi`] for any `Rust.`
 /// crossing and [`Capability::FfiRaw`] for an author-asserted one.
 ///
+/// A `Js.*` kernel discloses `js-port:raw` from its row. Inside a function whose
+/// home is a reserved `Ipe.Browser.<Api>` module ([`browser_axis_of_home`]) that
+/// disclosure is the module's own axis instead: the port there is the
+/// characterised one the reviewed stdlib module speaks. Everywhere else it stays
+/// `raw`, so a hand-rolled port in app or dependency code is never covered by a
+/// characterised grant.
+///
 /// Import-derived capabilities are not visible in a body; callers add them.
-fn body_capabilities<'a>(bodies: impl Iterator<Item = &'a Expr>) -> BTreeSet<Capability> {
+fn func_capabilities<'a>(
+    funcs: impl Iterator<Item = &'a Func>,
+    interner: &Interner,
+) -> BTreeSet<Capability> {
     let mut usage = KernelUsage {
         collect_caps: true,
         ..KernelUsage::default()
     };
-    for body in bodies {
-        scan_kernel_usage(body, &mut usage);
+    let mut characterised: BTreeMap<WebCapability, KernelUsage> = BTreeMap::new();
+    for f in funcs {
+        let target = browser_axis_of_home(&f.home, interner).map_or(&mut usage, |axis| {
+            characterised.entry(axis).or_insert_with(|| KernelUsage {
+                collect_caps: true,
+                ..KernelUsage::default()
+            })
+        });
+        scan_kernel_usage(&f.body, target);
+    }
+    for (axis, scoped) in characterised {
+        usage.ffi |= scoped.ffi;
+        usage.ffi_asserted |= scoped.ffi_asserted;
+        usage
+            .caps
+            .extend(scoped.caps.into_iter().map(|cap| match cap {
+                Capability::JsPort(WebCapability::Raw) => Capability::JsPort(axis),
+                other => other,
+            }));
     }
     if usage.ffi {
         usage.caps.insert(Capability::NativeFfi);
@@ -11961,6 +12001,22 @@ fn body_capabilities<'a>(bodies: impl Iterator<Item = &'a Expr>) -> BTreeSet<Cap
     usage.caps
 }
 
+/// The web axis a function's `home` speaks for: `Some` only when every segment
+/// resolves and the path names a reserved `Ipe.Browser.<Api>` module (or one of
+/// its submodules) in the [`WebCapability::for_browser_module`] table.
+///
+/// The reserved `Ipe` namespace is refused to user and dependency sources at
+/// discovery (IPE-N0025), so only a compiled-in stdlib module can carry such a
+/// home. An unresolvable segment yields `None`, keeping the `raw` disclosure.
+fn browser_axis_of_home(home: &ModPath, interner: &Interner) -> Option<WebCapability> {
+    let segments = home
+        .0
+        .iter()
+        .map(|sym| interner.resolve(*sym))
+        .collect::<Option<Vec<&str>>>()?;
+    WebCapability::for_browser_module(&segments)
+}
+
 /// The inbound listener a lowered program opens: the join over every serving
 /// kernel its held functions reach.
 ///
@@ -11968,6 +12024,22 @@ fn body_capabilities<'a>(bodies: impl Iterator<Item = &'a Expr>) -> BTreeSet<Cap
 /// exactly the functions the emitted binary keeps.
 #[must_use]
 pub fn program_served_scan(program: &Program) -> ServedListener {
+    held_usage(program).served
+}
+
+/// Whether a lowered program serves a web page.
+///
+/// It does when its held functions reach a web host entry, or both a port
+/// listener and a mounted web app. Linking the `web` runtime is not enough: a
+/// `PubSub` publish links it and serves no page.
+#[must_use]
+pub fn program_serves_page_scan(program: &Program) -> bool {
+    let usage = held_usage(program);
+    usage.web_host || (usage.port_listener && usage.mounts_app)
+}
+
+/// The capability-collecting scan over every function `program` holds.
+fn held_usage(program: &Program) -> KernelUsage {
     let mut usage = KernelUsage {
         collect_caps: true,
         ..KernelUsage::default()
@@ -11979,7 +12051,7 @@ pub fn program_served_scan(program: &Program) -> ServedListener {
     {
         scan_kernel_usage(body, &mut usage);
     }
-    usage.served
+    usage
 }
 
 /// What a set of root modules reaches in a lowered program.
@@ -12022,7 +12094,7 @@ pub fn capabilities_reached_from(
     let ids = reachable_from_seeds(funcs.clone(), seeds);
     let live = funcs.filter(|f| ids.contains(&f.id));
     ReachedCapabilities {
-        capabilities: body_capabilities(live.clone().map(|f| &f.body)),
+        capabilities: func_capabilities(live.clone(), interner),
         reached_homes: live.map(|f| f.home.clone()).collect(),
     }
 }
@@ -21223,7 +21295,7 @@ impl<'a> Lowerer<'a> {
                 // `HttpMethod` is the closed ADT for HTTP verbs.
                 // Backed by `ipe_runtime::HttpMethod` (7 unit variants).
                 "HttpMethod" => Ok(IrType::HttpMethod),
-                // `Decimal` is the Ipe.Decimal arbitrary-precision type.
+                // `Decimal` is the Ipe.Decimal exact decimal type.
                 // Backed by `ipe_runtime::decimal::Decimal` (rust_decimal newtype).
                 "Decimal" => Ok(IrType::Decimal),
                 // `Principal` is `Ipe.Auth`'s opaque authenticated subject.
@@ -23522,7 +23594,7 @@ impl<'a> Lowerer<'a> {
                 // `HttpMethod` is the closed ADT for HTTP verbs.
                 // Backed by `ipe_runtime::HttpMethod` (7 unit variants).
                 "HttpMethod" => Ok(IrType::HttpMethod),
-                // `Decimal` is the Ipe.Decimal arbitrary-precision type.
+                // `Decimal` is the Ipe.Decimal exact decimal type.
                 // Backed by `ipe_runtime::decimal::Decimal` (rust_decimal newtype).
                 "Decimal" => Ok(IrType::Decimal),
                 // `Principal` is `Ipe.Auth`'s opaque authenticated subject.

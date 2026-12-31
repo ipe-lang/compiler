@@ -7,8 +7,8 @@ module Main exposing (main)
 -- `Motion.watch`, attaching a listener. Each event arrives as a typed
 -- `MotionEvent` via the `readings` subscription and is rendered on screen.
 --
--- `Ipe.Browser.Motion` discloses `js-port:motion` on import; the companion
--- `js-port:raw` floor is also disclosed. Both are accepted in `package.ipe`.
+-- `Ipe.Browser.Motion` discloses `js-port:motion` on import, including through
+-- the module's own port calls; that axis is accepted in `package.ipe`.
 --
 -- A missing devicemotion API arrives as `MotionUnavailable` — a typed variant,
 -- never a thrown error or a silently dropped frame.

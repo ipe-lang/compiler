@@ -65,6 +65,7 @@ impl ProjectLoader for WorkspaceLoader {
             lint_config_dir: workspace_roots
                 .first()
                 .map_or_else(|| ipe_lint::lint_config_dir(open_file), PathBuf::clone),
+            scopes: ipe_db::PackageScopes::none(),
         })
     }
 }
@@ -221,6 +222,7 @@ impl ProjectLoader for FixtureLoader {
             entry_role: ipe_db::EntryRole::Module,
             anchors: Anchors::EveryUserModule,
             lint_config_dir: ipe_lint::lint_config_dir(open_file),
+            scopes: ipe_db::PackageScopes::none(),
         })
     }
 }
@@ -605,6 +607,7 @@ impl ProjectLoader for CyclicLoader {
             entry_role: ipe_db::EntryRole::Module,
             anchors: Anchors::EveryUserModule,
             lint_config_dir: ipe_lint::lint_config_dir(open_file),
+            scopes: ipe_db::PackageScopes::none(),
         })
     }
 }

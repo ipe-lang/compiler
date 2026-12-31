@@ -339,6 +339,7 @@ fn yaml_to_value(source: &str, options: serde_saphyr::Options) -> Result<JsonVal
                 crate::json_val::TreeRefusal::NestingBackstop => {
                     YamlRefusalKind::Limit(YamlLimit::Depth)
                 }
+                crate::json_val::TreeRefusal::NonFiniteNumber => YamlRefusalKind::NonFiniteFloat,
             };
             YamlRefusal {
                 kind,
@@ -949,6 +950,66 @@ mod toml_tests {
                 && info.message.contains(" at line ")
                 && info.message.contains(" column "),
             "the parse error must name its line and column: {:?}",
+            info.message
+        );
+    }
+
+    /// A TOML `inf` or `nan` has no JSON reading: it is refused with its
+    /// category and position, never read as `null` (which `nullable` would
+    /// turn into `Nothing`).
+    #[test]
+    fn toml_non_finite_float_is_refused_not_null() {
+        for word in ["inf", "+inf", "-inf", "nan", "-nan"] {
+            let decoded = config_decode_toml(
+                format!("ok = 1\nx = {word}\n"),
+                decode_value_identity::<crate::IpeError>(),
+            );
+            assert!(
+                matches!(
+                    &decoded,
+                    IpeResult::Err(crate::IpeError::Error(crate::IpeErrorKind::Decode, _))
+                ),
+                "TOML `{word}` must be a Decode refusal"
+            );
+            let IpeResult::Err(crate::IpeError::Error(_, info)) = decoded else {
+                return;
+            };
+            assert!(
+                info.message.starts_with("toml parse: non-finite number"),
+                "{word}: {:?}",
+                info.message
+            );
+        }
+        let finite = config_decode_toml(
+            "x = 1.5e300\n".to_owned(),
+            decode_value_identity::<crate::IpeError>(),
+        );
+        assert!(matches!(finite, IpeResult::Ok(_)));
+    }
+
+    /// A JSON number outside `f64` is refused with its position by the whole
+    /// decode, a field no decoder reads included: the parse reads every
+    /// number it holds.
+    #[test]
+    fn json_number_outside_f64_is_refused_with_its_position() {
+        let decoded = config_decode_json(
+            "{\"a\": 1, \"b\": 1e1000}".to_owned(),
+            decode_value_identity::<crate::IpeError>(),
+        );
+        assert!(
+            matches!(
+                &decoded,
+                IpeResult::Err(crate::IpeError::Error(crate::IpeErrorKind::Decode, _))
+            ),
+            "a number outside f64 must be a Decode refusal"
+        );
+        let IpeResult::Err(crate::IpeError::Error(_, info)) = decoded else {
+            return;
+        };
+        assert!(
+            info.message
+                .starts_with("json parse: number out of range at line 1 column "),
+            "{:?}",
             info.message
         );
     }

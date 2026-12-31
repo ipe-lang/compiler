@@ -358,6 +358,7 @@ const RUNNER_BODIES: &[NameRow] = &[
 /// `status()`) or a runner's own method.
 const METHODS: &[NameRow] = &[
     ("net.rs", "Answer::read", "response.status", 1),
+    ("net.rs", "resource_body", "response.status", 1),
     ("net.rs", "success_body", "response.status", 1),
     ("watch.rs", "spawn_cargo_build", "build.spawn", 1),
 ];

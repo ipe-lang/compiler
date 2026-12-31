@@ -51,6 +51,23 @@ hypotenuse a b =
     sqrt sumOfSquares
 ```
 
+## A name is bound once
+
+A `let` may not bind a name that is already in scope: one bound above it in the
+same block or an outer `let`, a function argument, or a `case` branch name
+(IPE-N0054). A binding also sees only the bindings above it (IPE-N0055). Give
+each value its own name:
+
+```ipe ipe:error IPE-N0054
+next : Int
+next =
+    let
+        x = 1
+        x = x + 1
+    in
+    x
+```
+
 ## Function bindings
 
 A binding can itself have parameters, making it a local function:

@@ -3000,12 +3000,13 @@ mod relay {
             Effect::Stops => super::group::signal_all(Signal::STOP),
             Effect::Continues => super::group::signal_all(Signal::CONT),
         }
-        match (step.handling, step.effect) {
-            (Handling::RelayThenDefault, Effect::Ends) => crate::terminate::end_by(step.signal),
-            (Handling::RelayThenDefault, Effect::Stops | Effect::Continues) => {
-                let _ = signal_hook::low_level::emulate_default_handler(step.signal);
+        if crate::terminate::takes_default(step.handling, step.effect) {
+            match step.effect {
+                Effect::Ends => crate::terminate::end_by(step.signal),
+                Effect::Stops | Effect::Continues => {
+                    let _ = signal_hook::low_level::emulate_default_handler(step.signal);
+                }
             }
-            (Handling::RelayOnly | Handling::Unregistered, _) => {}
         }
     }
 

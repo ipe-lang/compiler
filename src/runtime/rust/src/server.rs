@@ -1638,6 +1638,9 @@ fn listen_ceilings() -> Result<ListenCeilings, crate::system::EnvCeilingRefusal>
 pub(crate) enum RequestRejection {
     /// The body exceeds the request-body ceiling.
     PayloadTooLarge,
+    /// The body is not UTF-8 text: a request body reaches its handler as
+    /// `String`, so bytes with no text reading are refused, never replaced.
+    BodyNotText,
     /// The path or query is not a well-formed URL (a malformed escape, decoded
     /// bytes that are not UTF-8, an over-cap component or too many query
     /// pairs), or the headers have no one reading (a repeated singleton, a
@@ -1664,6 +1667,10 @@ impl RequestRejection {
             Self::PayloadTooLarge => (
                 axum::http::StatusCode::PAYLOAD_TOO_LARGE,
                 "Payload Too Large",
+            ),
+            Self::BodyNotText => (
+                axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Unsupported Media Type",
             ),
             Self::BadRequest => (axum::http::StatusCode::BAD_REQUEST, "Bad Request"),
             Self::Unavailable => (
@@ -2896,8 +2903,9 @@ fn remote_address(
 /// Returns the `RequestRejection` when the request must be turned away before
 /// the handler runs: a request without the listener's parse is `Unparsed`, one
 /// `pattern` does not match is `Unrouted`, an oversize body is
-/// `PayloadTooLarge`. Rejecting here ensures a handler never sees a lossily
-/// decoded URL, an empty parameter table or a silently-truncated body.
+/// `PayloadTooLarge`, a body that is not UTF-8 is `BodyNotText`. Rejecting
+/// here ensures a handler never sees a lossily decoded URL or body, an empty
+/// parameter table or a silently-truncated body.
 async fn build_request(
     req: axum::extract::Request,
     pattern: &crate::encoding::ServerPattern,
@@ -2964,9 +2972,7 @@ async fn build_request(
         return Err(RequestRejection::PayloadTooLarge);
     }
     let body = match axum::body::to_bytes(body, cap).await {
-        #[allow(clippy::disallowed_methods)]
-        // a request body reaches the handler as `String` text, not a URL component
-        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Ok(b) => request_body_text(b)?,
         // to_bytes-with-limit fails almost exclusively on cap-exceeded; a
         // transport read error means the client is already gone so the status
         // is moot. Either way never hand the handler a silently-truncated body.
@@ -2986,6 +2992,13 @@ async fn build_request(
         },
         handshake,
     ))
+}
+
+/// The request body as the handler's `String`: the strict UTF-8 reading of
+/// its bytes, or `BodyNotText`. Never a replacement character standing in for
+/// a byte.
+fn request_body_text(bytes: axum::body::Bytes) -> Result<String, RequestRejection> {
+    String::from_utf8(Vec::from(bytes)).map_err(|_| RequestRejection::BodyNotText)
 }
 
 /// What a WebSocket upgrade of the request needs from its head, scoped as one
@@ -3325,29 +3338,36 @@ fn quoted_endpoint(method: &str, path: &str) -> RefusedText {
     ))
 }
 
-impl std::fmt::Display for EndpointRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let endpoint = &self.endpoint;
+impl crate::system::ScrubbedDisplay for EndpointRefusal {
+    fn render(&self, out: &mut crate::system::Render) -> std::fmt::Result {
+        use std::fmt::Write as _;
+        out.write_str(match self.cause {
+            RouteCause::Prefix(_) => "Server.listen: mount ",
+            RouteCause::Pattern(_) | RouteCause::Method(_) => "Server.listen: endpoint ",
+        })?;
+        self.endpoint.render(out)?;
         match &self.cause {
-            RouteCause::Pattern(refusal) => write!(
-                f,
-                "Server.listen: endpoint `{endpoint}` is not a well-formed route path: {refusal}"
+            RouteCause::Pattern(refusal) => {
+                write!(out, " is not a well-formed route path: {refusal}")
+            }
+            RouteCause::Prefix(refusal) => {
+                write!(out, " is not a well-formed mount prefix: {refusal}")
+            }
+            RouteCause::Method(EndpointMethodRefusal::Unknown) => out.write_str(
+                " names no HTTP method; use GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS or ANY",
             ),
-            RouteCause::Prefix(refusal) => write!(
-                f,
-                "Server.listen: mount `{endpoint}` is not a well-formed mount prefix: {refusal}"
-            ),
-            RouteCause::Method(EndpointMethodRefusal::Unknown) => write!(
-                f,
-                "Server.listen: endpoint `{endpoint}` names no HTTP method; use GET, POST, PUT, \
-                 DELETE, PATCH, HEAD, OPTIONS or ANY"
-            ),
-            RouteCause::Method(EndpointMethodRefusal::NotRoutable) => write!(
-                f,
-                "Server.listen: endpoint `{endpoint}` names TRACE or CONNECT, which no route \
-                 serves; use GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS or ANY"
+            RouteCause::Method(EndpointMethodRefusal::NotRoutable) => out.write_str(
+                " names TRACE or CONNECT, which no route serves; use GET, POST, PUT, DELETE, \
+                 PATCH, HEAD, OPTIONS or ANY",
             ),
         }
+    }
+}
+
+/// The refusal's text raw, as a text value holds it.
+impl std::fmt::Display for EndpointRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&crate::system::refusal_text(self))
     }
 }
 
@@ -3373,37 +3393,59 @@ enum ServerStartRefusal {
     Database(crate::db::OperatorUrlRefusal),
 }
 
+impl crate::system::ScrubbedDisplay for ServerStartRefusal {
+    fn render(&self, out: &mut crate::system::Render) -> std::fmt::Result {
+        use std::fmt::Write as _;
+        match self {
+            Self::Route(refusal) => refusal.render(out),
+            Self::Overlap { earlier, later } => {
+                out.write_str("Server.listen: endpoint ")?;
+                earlier.render(out)?;
+                out.write_str(" conflicts with ")?;
+                later.render(out)?;
+                out.write_str(
+                    " — two handlers may not claim the same path with an overlapping method; \
+                     give each endpoint a distinct path or method",
+                )
+            }
+            Self::SharedPrefix { earlier, later } => {
+                out.write_str("Server.listen: mount ")?;
+                earlier.render(out)?;
+                out.write_str(" and mount ")?;
+                later.render(out)?;
+                out.write_str(
+                    " serve one prefix — two mounts may not share a prefix; give each mount its \
+                     own prefix (a prefix nested under another is served by the longer one)",
+                )
+            }
+            Self::RouterRejected { endpoint } => {
+                out.write_str("Server.listen: the router refused to register endpoint ")?;
+                endpoint.render(out)?;
+                out.write_str(
+                    " beside the routes before it, although every listen check admitted the \
+                     route set",
+                )
+            }
+            #[cfg(feature = "db-operator")]
+            Self::Database(refusal) => write!(out, "Server.listen: {refusal}"),
+        }
+    }
+}
+
+/// The refusal's text raw, as its `IpeError` message holds it.
 impl std::fmt::Display for ServerStartRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Route(refusal) => write!(f, "{refusal}"),
-            Self::Overlap { earlier, later } => write!(
-                f,
-                "Server.listen: endpoint `{earlier}` conflicts with `{later}` — two handlers may \
-                 not claim the same path with an overlapping method; give each endpoint a \
-                 distinct path or method"
-            ),
-            Self::SharedPrefix { earlier, later } => write!(
-                f,
-                "Server.listen: mount `{earlier}` and mount `{later}` serve one prefix — two \
-                 mounts may not share a prefix; give each mount its own prefix (a prefix nested \
-                 under another is served by the longer one)"
-            ),
-            Self::RouterRejected { endpoint } => write!(
-                f,
-                "Server.listen: the router refused to register endpoint `{endpoint}` beside the \
-                 routes before it, although every listen check admitted the route set"
-            ),
-            #[cfg(feature = "db-operator")]
-            Self::Database(refusal) => write!(f, "Server.listen: {refusal}"),
-        }
+        f.write_str(&crate::system::refusal_text(self))
     }
 }
 
 impl ServerStartRefusal {
     /// The error `Server.listen` fails with, of the kind this refusal is.
+    ///
+    /// Its message is the refusal's text raw: the print that shows it scrubs
+    /// it once, so a `\` the route quotes shows as `\\`, never `\\\\`.
     fn into_ipe_error(self) -> IpeError {
-        let message = self.to_string();
+        let message = crate::system::refusal_text(&self);
         match self {
             Self::Route(refusal) if refusal.cause.is_ceiling() => IpeError::limit_exceeded(message),
             Self::Route(_) => IpeError::invalid_input(message),
@@ -3587,6 +3629,240 @@ pub(crate) enum AppBindError {
     Admission(crate::env_grammar::EnvRefusal),
     /// The socket's own bind error.
     Bind(std::io::Error),
+    /// The `ipe release run` jail's network posture gives this app no listener
+    /// it can serve on; no socket was opened.
+    Jail(JailListenRefusal),
+}
+
+/// Why an app under `ipe release run` gets no listener.
+///
+/// Every variant is decided before the startup lines, so a refused app never
+/// prints a "listening on" line.
+#[derive(Debug)]
+pub(crate) enum JailListenRefusal {
+    /// The posture variable is set but names no posture.
+    UnknownJailNet(crate::env_grammar::EnvRefusal),
+    /// The jail granted no listener (the `isolated` posture).
+    NotGranted,
+    /// The resolved host is not loopback; the jail hands a loopback listener
+    /// only. Names who opted in, never the address.
+    #[cfg(unix)]
+    ExposedNotYetJailed {
+        /// Who opted in to the exposure.
+        by: crate::app_config::ExposedBy,
+    },
+    /// The inherited listener was already taken by an earlier listen.
+    #[cfg(unix)]
+    AlreadyAdopted,
+    /// Standard input is not a listening TCP socket.
+    #[cfg(unix)]
+    NotAListener,
+    /// The inherited listener is bound to another address than the one the
+    /// runtime resolved.
+    #[cfg(unix)]
+    InheritedMismatch {
+        /// The address the inherited listener is bound to.
+        granted: std::net::SocketAddr,
+        /// The address the runtime resolved for this app.
+        resolved: std::net::SocketAddr,
+    },
+    /// Reading the inherited listener failed.
+    #[cfg(unix)]
+    Inherited(std::io::Error),
+    /// This platform cannot hand a jailed app its listener.
+    #[cfg(not(unix))]
+    Unsupported,
+}
+
+impl std::fmt::Display for JailListenRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownJailNet(refusal) => write!(f, "{refusal}"),
+            Self::NotGranted => f.write_str(
+                "the `ipe release run` jail granted this app no listener, yet it listens; \
+                 this is an `ipe` bug, please report it",
+            ),
+            #[cfg(unix)]
+            Self::ExposedNotYetJailed {
+                by: crate::app_config::ExposedBy::EnvVar,
+            } => write!(
+                f,
+                "{} names a non-loopback address, but `ipe release run` gives a jailed app a \
+                 loopback listener only; unset {} or set it to 127.0.0.1",
+                crate::app_config::HTTP_BIND_VAR,
+                crate::app_config::HTTP_BIND_VAR,
+            ),
+            #[cfg(unix)]
+            Self::ExposedNotYetJailed {
+                by: crate::app_config::ExposedBy::Setting,
+            } => f.write_str(
+                "the app sets `Host.bind Host.allInterfaces`, but `ipe release run` gives a \
+                 jailed app a loopback listener only; drop the setting to run it here",
+            ),
+            #[cfg(unix)]
+            Self::AlreadyAdopted => f.write_str(
+                "the listener `ipe release run` handed this app is already in use; an app \
+                 serves on one listener",
+            ),
+            #[cfg(unix)]
+            Self::NotAListener => f.write_str(
+                "standard input is not the listening socket `ipe release run` hands a jailed \
+                 app; start the app with `ipe release run`",
+            ),
+            #[cfg(unix)]
+            Self::InheritedMismatch { granted, resolved } => write!(
+                f,
+                "the listener `ipe release run` handed this app is bound to {granted}, but the \
+                 app resolved {resolved}; give `ipe release run` and the app the same port and \
+                 bind settings"
+            ),
+            #[cfg(unix)]
+            Self::Inherited(e) => write!(
+                f,
+                "the listener `ipe release run` handed this app cannot be read: {}",
+                crate::system::scrub_log_controls(&e.to_string())
+            ),
+            #[cfg(not(unix))]
+            Self::Unsupported => f.write_str(
+                "`ipe release run` cannot hand a jailed app its listener on this platform",
+            ),
+        }
+    }
+}
+
+/// The network posture the `ipe release run` jail set on this process, or
+/// `None` outside that jail.
+///
+/// Read once per listen through the env grammar; a value that parses but
+/// names no posture is taken as `isolated`, the posture that grants nothing.
+fn jail_net_posture()
+-> Result<Option<crate::env_registry::listen::JailNetPosture>, JailListenRefusal> {
+    use crate::env_registry::listen::{JAIL_NET, JailNetPosture};
+    match JAIL_NET.read() {
+        Ok(None) => Ok(None),
+        Ok(Some(name)) => Ok(Some(
+            JailNetPosture::from_name(name).unwrap_or(JailNetPosture::Isolated),
+        )),
+        Err(refusal) => Err(JailListenRefusal::UnknownJailNet(refusal)),
+    }
+}
+
+/// The one inherited listener a served app takes, at most once per process.
+#[cfg(unix)]
+struct InheritedListener(std::sync::atomic::AtomicBool);
+
+#[cfg(unix)]
+impl InheritedListener {
+    const fn new() -> Self {
+        Self(std::sync::atomic::AtomicBool::new(false))
+    }
+
+    /// Take the listener `inherited` yields, checked to be a listening TCP
+    /// socket bound to `expected`.
+    ///
+    /// # Errors
+    ///
+    /// [`JailListenRefusal::AlreadyAdopted`] on any take after the first, then
+    /// the refusals of [`adopt_listener`].
+    fn take(
+        &self,
+        inherited: impl FnOnce() -> std::io::Result<std::os::fd::OwnedFd>,
+        expected: std::net::SocketAddr,
+    ) -> Result<std::net::TcpListener, JailListenRefusal> {
+        if self.0.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return Err(JailListenRefusal::AlreadyAdopted);
+        }
+        let fd = inherited().map_err(JailListenRefusal::Inherited)?;
+        adopt_listener(fd, expected)
+    }
+}
+
+/// The process's inherited listener: standard input under the `served`
+/// posture.
+#[cfg(unix)]
+static INHERITED_LISTENER: InheritedListener = InheritedListener::new();
+
+/// `fd` as a listener, when it is a listening TCP socket bound to `expected`.
+///
+/// # Errors
+///
+/// [`JailListenRefusal::NotAListener`] for anything but a listening TCP
+/// socket; [`JailListenRefusal::InheritedMismatch`] naming both addresses
+/// when it is bound elsewhere.
+#[cfg(unix)]
+fn adopt_listener(
+    fd: std::os::fd::OwnedFd,
+    expected: std::net::SocketAddr,
+) -> Result<std::net::TcpListener, JailListenRefusal> {
+    use rustix::net::{SocketType, sockopt};
+    let kind = sockopt::socket_type(&fd).map_err(|_| JailListenRefusal::NotAListener)?;
+    if kind != SocketType::STREAM {
+        return Err(JailListenRefusal::NotAListener);
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let listening =
+            sockopt::socket_acceptconn(&fd).map_err(|e| JailListenRefusal::Inherited(e.into()))?;
+        if !listening {
+            return Err(JailListenRefusal::NotAListener);
+        }
+    }
+    let listener = std::net::TcpListener::from(fd);
+    // Apple has no `SO_ACCEPTCONN`: a connected stream has a peer, a listener
+    // has none.
+    #[cfg(target_vendor = "apple")]
+    {
+        if listener.peer_addr().is_ok() {
+            return Err(JailListenRefusal::NotAListener);
+        }
+    }
+    let granted = listener
+        .local_addr()
+        .map_err(|_| JailListenRefusal::NotAListener)?;
+    if granted != expected {
+        return Err(JailListenRefusal::InheritedMismatch {
+            granted,
+            resolved: expected,
+        });
+    }
+    Ok(listener)
+}
+
+/// Standard input, duplicated, with standard input itself then pointed at
+/// `/dev/null`, so the listener has one owner and reads of standard input
+/// never reach the socket.
+#[cfg(unix)]
+fn take_stdin() -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::AsFd as _;
+    let fd = std::io::stdin().as_fd().try_clone_to_owned()?;
+    let null = std::fs::File::open("/dev/null")?;
+    rustix::stdio::dup2_stdin(&null)?;
+    Ok(fd)
+}
+
+/// The listener a `served` app serves on: the one `ipe release run` handed in
+/// on standard input, never a socket of its own.
+///
+/// # Errors
+///
+/// [`JailListenRefusal::ExposedNotYetJailed`] for a non-loopback host, before
+/// standard input is touched; then the refusals of [`InheritedListener::take`]
+/// and the conversion's own I/O error.
+#[cfg(unix)]
+fn adopt_served(
+    adoption: &InheritedListener,
+    inherited: impl FnOnce() -> std::io::Result<std::os::fd::OwnedFd>,
+    host: RecordedHost,
+    addr: std::net::SocketAddr,
+) -> Result<tokio::net::TcpListener, AppBindError> {
+    if let crate::app_config::ListenHost::Exposed { by, .. } = host.0 {
+        return Err(AppBindError::Jail(JailListenRefusal::ExposedNotYetJailed {
+            by,
+        }));
+    }
+    let listener = adoption.take(inherited, addr).map_err(AppBindError::Jail)?;
+    listener.set_nonblocking(true).map_err(AppBindError::Bind)?;
+    tokio::net::TcpListener::from_std(listener).map_err(AppBindError::Bind)
 }
 
 /// The DNS names every app listener of this process admits, judged once.
@@ -3620,21 +3896,50 @@ pub(crate) fn fix_declared_names() {
 /// it, so neither keeps a `TcpListener::bind` of its own, and neither admits a
 /// DNS name `IPE_HTTP_ALLOWED_HOSTS` does not declare.
 ///
+/// Under `ipe release run` the jail's network posture decides the socket:
+/// `shared` (and no jail) binds here, `served` takes the listener the jail
+/// handed in on standard input, and `isolated` refuses.
+///
 /// # Errors
 ///
 /// [`AppBindError::Admission`] for a refused host list, before any socket
-/// opens; [`AppBindError::Bind`] with the bind's own error, for the caller to
-/// word.
+/// opens; [`AppBindError::Jail`] when the jail's posture gives no listener,
+/// also before any socket opens; [`AppBindError::Bind`] with the bind's own
+/// error, for the caller to word.
 pub(crate) async fn bind_app_listener(
     tag: &'static str,
     host: RecordedHost,
     port: u16,
 ) -> Result<AppListener, AppBindError> {
     let names = declared_names().map_err(|refusal| AppBindError::Admission(refusal.clone()))?;
+    let posture = jail_net_posture().map_err(AppBindError::Jail)?;
+    bind_under_posture(posture, names, tag, host, port).await
+}
+
+/// [`bind_app_listener`] once the host list and the jail's posture are read.
+async fn bind_under_posture(
+    posture: Option<crate::env_registry::listen::JailNetPosture>,
+    names: &crate::inbound_authority::DeclaredNames,
+    tag: &'static str,
+    host: RecordedHost,
+    port: u16,
+) -> Result<AppListener, AppBindError> {
+    use crate::env_registry::listen::JailNetPosture;
     let addr = host.addr(port);
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(AppBindError::Bind)?;
+    let listener = match posture {
+        None | Some(JailNetPosture::Shared) => tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(AppBindError::Bind)?,
+        Some(JailNetPosture::Isolated) => {
+            return Err(AppBindError::Jail(JailListenRefusal::NotGranted));
+        }
+        #[cfg(unix)]
+        Some(JailNetPosture::Served) => adopt_served(&INHERITED_LISTENER, take_stdin, host, addr)?,
+        #[cfg(not(unix))]
+        Some(JailNetPosture::Served) => {
+            return Err(AppBindError::Jail(JailListenRefusal::Unsupported));
+        }
+    };
     let admission = crate::inbound_authority::HostAdmission::new(names.clone());
     for line in startup_lines(addr, host.0, admission.names()) {
         crate::system::emit_runtime_log(tag, &line);
@@ -4202,6 +4507,11 @@ pub fn server_listen<E: crate::FromIpeError + Send + 'static>(
                     "Server.listen: {refusal}"
                 ))));
             }
+            Err(AppBindError::Jail(refusal)) => {
+                return IpeResult::Err(E::from_ipe_error(IpeError::invalid_input(format!(
+                    "Server.listen: {refusal}"
+                ))));
+            }
             Err(AppBindError::Bind(e)) => {
                 return IpeResult::Err(E::from_ipe_error(resolved.bind_refusal(
                     "Server.listen",
@@ -4712,6 +5022,21 @@ fn ws_away_close() -> axum::extract::ws::Message {
     }))
 }
 
+/// The close frame for a binary frame that is not UTF-8 text: 1007, invalid
+/// frame payload data.
+fn ws_not_text_close() -> axum::extract::ws::Message {
+    axum::extract::ws::Message::Close(Some(axum::extract::ws::CloseFrame {
+        code: axum::extract::ws::close_code::INVALID,
+        reason: "binary frame is not UTF-8 text".into(),
+    }))
+}
+
+/// A binary frame's bytes as the `String` `onMessage` receives: the strict
+/// UTF-8 reading, or `None`.
+fn binary_frame_text(bytes: axum::body::Bytes) -> Option<String> {
+    String::from_utf8(Vec::from(bytes)).ok()
+}
+
 /// The close frame a gated WebSocket sends once its credentials no longer hold.
 fn ws_denied_close() -> axum::extract::ws::Message {
     axum::extract::ws::Message::Close(Some(axum::extract::ws::CloseFrame {
@@ -4888,15 +5213,13 @@ async fn ws_loop<E, S>(
                         ws_send_close(&mut socket, ws_denied_close()).await;
                         break;
                     }
-                    // Convert binary frame bytes to String via UTF-8 (lossy): Ipê's
-                    // String invariant is valid UTF-8; non-UTF-8 binary replaces
-                    // malformed sequences with U+FFFD rather than producing an
-                    // ill-formed String. The server `onMessage` callback receives a
-                    // uniform `String` for both text and binary frames; applications
-                    // that need lossless binary round-trips should use a text+base64
-                    // encoding at the Ipê level.
-                    #[allow(clippy::disallowed_methods)] // a binary frame reaches `onMessage` as `String` text
-                    let s = String::from_utf8_lossy(&b).into_owned();
+                    // `onMessage` receives `String` for text and binary frames
+                    // alike: a binary frame with no UTF-8 reading closes the
+                    // socket with 1007, never reaches it with bytes replaced.
+                    let Some(s) = binary_frame_text(b) else {
+                        ws_send_close(&mut socket, ws_not_text_close()).await;
+                        break;
+                    };
                     let handled = work
                         .unless_cancelled(
                             credentials.scoped(|| (cfg.onMessage)(WsHandle::WebSocketServer(id), s)),
@@ -6410,6 +6733,208 @@ mod revocation_env_tests {
 }
 
 #[cfg(test)]
+mod jail_listener_tests {
+    use super::*;
+
+    /// The deadline every socket step in these tests runs under.
+    #[cfg(unix)]
+    const DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+    fn loopback() -> RecordedHost {
+        RecordedHost(crate::app_config::ListenHost::Loopback(
+            crate::app_config::LoopbackIp::DEFAULT,
+        ))
+    }
+
+    fn names() -> &'static crate::inbound_authority::DeclaredNames {
+        declared_names().expect("the test environment declares no malformed host list")
+    }
+
+    #[cfg(unix)]
+    fn std_listener() -> (std::net::TcpListener, std::net::SocketAddr) {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("a loopback port binds");
+        let addr = listener.local_addr().expect("a bound address");
+        (listener, addr)
+    }
+
+    #[tokio::test]
+    async fn isolated_posture_refuses_before_any_socket_or_startup_line() {
+        use crate::env_registry::listen::JailNetPosture;
+        let held = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("a loopback port binds");
+        let addr = held.local_addr().expect("a bound address");
+        let refused = bind_under_posture(
+            Some(JailNetPosture::Isolated),
+            names(),
+            "test",
+            loopback(),
+            addr.port(),
+        )
+        .await;
+        // The port is held, so any bind attempt would fail with `AddrInUse`;
+        // the jail refusal proves the bind was never tried.
+        assert!(matches!(
+            refused,
+            Err(AppBindError::Jail(JailListenRefusal::NotGranted))
+        ));
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn shared_posture_and_no_jail_bind_their_own_socket() {
+        use crate::env_registry::listen::JailNetPosture;
+        for posture in [None, Some(JailNetPosture::Shared)] {
+            let app = bind_under_posture(posture, names(), "test", loopback(), 0)
+                .await
+                .expect("a loopback port binds");
+            assert!(app.listener.local_addr().is_ok());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_listener_is_taken_once() {
+        let (listener, addr) = std_listener();
+        let adoption = InheritedListener::new();
+        let taken = adoption
+            .take(|| Ok(std::os::fd::OwnedFd::from(listener)), addr)
+            .expect("the inherited listener is adopted");
+        let client = std::net::TcpStream::connect_timeout(&addr, DEADLINE)
+            .expect("the adopted listener accepts");
+        drop(client);
+        let (again, again_addr) = std_listener();
+        let second = adoption.take(|| Ok(std::os::fd::OwnedFd::from(again)), again_addr);
+        assert!(matches!(second, Err(JailListenRefusal::AlreadyAdopted)));
+        drop(taken);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_second_take_never_reads_its_source() {
+        let (listener, addr) = std_listener();
+        let adoption = InheritedListener::new();
+        let first = adoption.take(|| Ok(std::os::fd::OwnedFd::from(listener)), addr);
+        assert!(first.is_ok());
+        let second = adoption.take(
+            || -> std::io::Result<std::os::fd::OwnedFd> {
+                Err(std::io::Error::other("the second take read its source"))
+            },
+            addr,
+        );
+        assert!(matches!(second, Err(JailListenRefusal::AlreadyAdopted)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_listener_on_another_port_refuses_naming_both() {
+        let (listener, granted) = std_listener();
+        let resolved =
+            std::net::SocketAddr::new(granted.ip(), granted.port().checked_add(1).unwrap_or(1024));
+        let refusal = adopt_listener(std::os::fd::OwnedFd::from(listener), resolved).err();
+        assert!(matches!(
+            refusal,
+            Some(JailListenRefusal::InheritedMismatch { granted: g, resolved: r })
+                if g == granted && r == resolved
+        ));
+        let text = refusal.map(|r| r.to_string()).unwrap_or_default();
+        assert!(text.contains(&granted.to_string()), "{text}");
+        assert!(text.contains(&resolved.to_string()), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standard_input_that_is_not_a_listener_refuses() {
+        // A pipe is no socket.
+        let (reader, writer) = std::io::pipe().expect("a pipe opens");
+        drop(writer);
+        let any = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 8000));
+        assert!(matches!(
+            adopt_listener(std::os::fd::OwnedFd::from(reader), any),
+            Err(JailListenRefusal::NotAListener)
+        ));
+        // A datagram socket is no stream.
+        let udp = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("a loopback datagram socket binds");
+        let udp_addr = udp.local_addr().expect("a bound address");
+        assert!(matches!(
+            adopt_listener(std::os::fd::OwnedFd::from(udp), udp_addr),
+            Err(JailListenRefusal::NotAListener)
+        ));
+        // A connected stream is no listener, even on the expected address.
+        let (listener, addr) = std_listener();
+        let client =
+            std::net::TcpStream::connect_timeout(&addr, DEADLINE).expect("the listener accepts");
+        let (server_side, _) = listener.accept().expect("the connection is accepted");
+        let local = server_side.local_addr().expect("a bound address");
+        assert!(matches!(
+            adopt_listener(std::os::fd::OwnedFd::from(server_side), local),
+            Err(JailListenRefusal::NotAListener)
+        ));
+        drop(client);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exposed_host_refuses_naming_the_variable_not_the_value() {
+        let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 7));
+        let host = RecordedHost(crate::app_config::ListenHost::Exposed {
+            ip,
+            by: crate::app_config::ExposedBy::EnvVar,
+        });
+        let adoption = InheritedListener::new();
+        let refused = adopt_served(
+            &adoption,
+            || -> std::io::Result<std::os::fd::OwnedFd> {
+                Err(std::io::Error::other("standard input was read"))
+            },
+            host,
+            host.addr(8000),
+        );
+        let refusal = match refused {
+            Err(AppBindError::Jail(refusal)) => Some(refusal),
+            Err(AppBindError::Admission(_) | AppBindError::Bind(_)) | Ok(_) => None,
+        };
+        assert!(matches!(
+            refusal,
+            Some(JailListenRefusal::ExposedNotYetJailed {
+                by: crate::app_config::ExposedBy::EnvVar
+            })
+        ));
+        let text = refusal.map(|r| r.to_string()).unwrap_or_default();
+        assert!(text.contains(crate::app_config::HTTP_BIND_VAR), "{text}");
+        assert!(!text.contains("203.0.113.7"), "{text}");
+        // The refusal left the one adoption untaken.
+        let (listener, addr) = std_listener();
+        assert!(
+            adoption
+                .take(|| Ok(std::os::fd::OwnedFd::from(listener)), addr)
+                .is_ok()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn served_adoption_serves_on_the_inherited_listener() {
+        let (listener, addr) = std_listener();
+        let adoption = InheritedListener::new();
+        let served = adopt_served(
+            &adoption,
+            || Ok(std::os::fd::OwnedFd::from(listener)),
+            loopback(),
+            addr,
+        )
+        .expect("the inherited listener is adopted");
+        assert_eq!(served.local_addr().ok(), Some(addr));
+        let connect = tokio::time::timeout(DEADLINE, tokio::net::TcpStream::connect(addr));
+        let accept = tokio::time::timeout(DEADLINE, served.accept());
+        let (client, accepted) = tokio::join!(connect, accept);
+        assert!(matches!(client, Ok(Ok(_))));
+        assert!(matches!(accepted, Ok(Ok(_))));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::future::ready;
@@ -7185,6 +7710,82 @@ mod tests {
         })
     }
 
+    /// A `POST /echo` route answering its request body, counting its runs.
+    fn echo_body_route(runs: Arc<std::sync::atomic::AtomicUsize>) -> ServerRoute {
+        server_post::<IpeError, _>("/echo".to_owned(), move |req: ServerRequest| {
+            runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move { IpeResult::Ok(server_text(req.body)) })
+                as IpeTask<IpeError, ServerResponse>
+        })
+    }
+
+    /// A body with no UTF-8 reading is refused with `415` before its handler
+    /// runs, and nothing of it is echoed; a UTF-8 body reaches the handler
+    /// byte for byte.
+    #[tokio::test]
+    #[allow(clippy::expect_used)] // test: the fixed requests build and their bodies read
+    async fn a_body_that_is_not_utf8_is_refused_before_its_handler() {
+        use tower::ServiceExt;
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = served(vec![echo_body_route(Arc::clone(&runs))]).await;
+        let post = |body: &'static [u8]| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/echo")
+                .body(axum::body::Body::from(body))
+                .expect("test request builds")
+        };
+        let refused = match app.clone().oneshot(post(b"ok\xFFtail")).await {
+            Ok(r) => r,
+            Err(e) => match e {},
+        };
+        assert_eq!(
+            refused.status(),
+            axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+        let echoed = axum::body::to_bytes(refused.into_body(), 1 << 16)
+            .await
+            .expect("the refusal reads");
+        assert!(
+            !echoed.windows(4).any(|w| w == b"tail")
+                && !echoed.windows(3).any(|w| w == "\u{FFFD}".as_bytes()),
+            "the refusal echoes nothing of the body"
+        );
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let text = "a\u{e9}\u{20ac}\u{1F600}";
+        let accepted = match app.oneshot(post(text.as_bytes())).await {
+            Ok(r) => r,
+            Err(e) => match e {},
+        };
+        assert_eq!(accepted.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(accepted.into_body(), 1 << 16)
+            .await
+            .expect("the answer reads");
+        assert_eq!(body.as_ref(), text.as_bytes());
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A binary WebSocket frame reaches `onMessage` only as its exact UTF-8
+    /// text; one with no UTF-8 reading has none, and closes with 1007.
+    #[test]
+    fn a_binary_frame_reaches_on_message_only_as_its_exact_text() {
+        let text = "a\u{e9}\u{20ac}\u{1F600}";
+        assert_eq!(
+            binary_frame_text(axum::body::Bytes::from_static(text.as_bytes())),
+            Some(text.to_owned())
+        );
+        assert_eq!(
+            binary_frame_text(axum::body::Bytes::from_static(b"ok\xFF")),
+            None
+        );
+        assert!(matches!(
+            ws_not_text_close(),
+            axum::extract::ws::Message::Close(Some(ref frame))
+                if frame.code == axum::extract::ws::close_code::INVALID
+        ));
+    }
+
     /// The child half of [`failed_handler_logs_one_line_without_request_data`]:
     /// one secret-laden request to a failing handler, its `500` checked, and
     /// the ref its body names written to stderr for the parent.
@@ -7726,7 +8327,7 @@ mod tests {
         );
         let msg = crate::ipe_error_message(error);
         assert!(
-            msg.starts_with("Server.listen: endpoint `GET /a/:x` conflicts with `GET /a/:y`"),
+            msg.starts_with("Server.listen: endpoint \"GET /a/:x\" conflicts with \"GET /a/:y\""),
             "{msg}"
         );
     }
@@ -7792,7 +8393,7 @@ mod tests {
             assert_eq!(crate::ipe_error_kind(error.clone()), kind, "{cause}");
             let msg = crate::ipe_error_message(error);
             assert!(
-                msg.starts_with("Server.listen: endpoint `GET ")
+                msg.starts_with("Server.listen: endpoint \"GET ")
                     && msg.contains("is not a well-formed route path")
                     && msg.contains(cause),
                 "{msg:.200}"
@@ -7824,9 +8425,9 @@ mod tests {
                 assert!(refused.is_err(), "{prefix:?} must be refused");
                 return;
             };
-            let msg = refusal.to_string();
+            let msg = crate::system::refusal_text(&refusal);
             assert!(
-                msg.starts_with("Server.listen: mount `")
+                msg.starts_with("Server.listen: mount \"")
                     && msg.contains("is not a well-formed mount prefix"),
                 "{msg}"
             );
@@ -7855,7 +8456,7 @@ mod tests {
         };
         for pair in [["/a", "/a"], ["/", ""], ["", ""]] {
             let msg = mount_conflict(&mounts(&pair))
-                .map(|r| r.to_string())
+                .map(|r| crate::system::refusal_text(&r))
                 .unwrap_or_default();
             assert!(msg.contains("serve one prefix"), "{pair:?}: {msg}");
         }
@@ -7940,9 +8541,53 @@ mod tests {
         );
         let msg = crate::ipe_error_message(error);
         assert!(
-            msg.contains("`GET /a`") && !msg.contains("conflicts"),
+            msg.contains("\"GET /a\"") && !msg.contains("conflicts"),
             "{msg}"
         );
+    }
+
+    /// Prove the single scrub: a listen refusal's error message holds the
+    /// quoted route raw, so the task-error print escapes a `\` in it once
+    /// (`\\`), never twice (`\\\\`), and a control in it stays a visible
+    /// escape.
+    #[test]
+    fn a_listen_refusal_message_is_scrubbed_once_at_print() {
+        let refusals = [
+            ServerStartRefusal::RouterRejected {
+                endpoint: quoted_endpoint("GET", "/a\\b\n"),
+            },
+            ServerStartRefusal::Overlap {
+                earlier: quoted_endpoint("GET", "/a\\b\n"),
+                later: quoted_endpoint("GET", "/c"),
+            },
+            ServerStartRefusal::SharedPrefix {
+                earlier: quoted_endpoint("STATIC", "/a\\b\n"),
+                later: quoted_endpoint("STATIC", "/c"),
+            },
+            ServerStartRefusal::Route(EndpointRefusal {
+                endpoint: quoted_endpoint("GET", "/a\\b\n"),
+                cause: RouteCause::Pattern(crate::encoding::ServerPatternRefusal::NotAbsolute),
+            }),
+        ];
+        for refusal in refusals {
+            let msg = crate::ipe_error_message(refusal.into_ipe_error());
+            assert!(
+                msg.contains("/a\\b\n\""),
+                "the message holds the route raw: {msg:?}"
+            );
+            let printed = crate::core::format_task_error(&msg, false);
+            assert!(printed.contains("/a\\\\b"), "{printed:?}");
+            assert!(
+                !printed.contains("/a\\\\\\\\b"),
+                "scrubbed twice: {printed:?}"
+            );
+            assert!(
+                !printed
+                    .chars()
+                    .any(|c| c != '\n' && crate::system::is_log_hazard(c)),
+                "{printed:?}"
+            );
+        }
     }
 
     /// Prove the refusal of log hazards: a refused endpoint's quoted text has
@@ -7958,14 +8603,19 @@ mod tests {
         ] {
             // A trailing catch-all makes every path a refused one.
             let refused = parse_routes(vec![get_route(&format!("{raw}/*rest"))]).err();
-            let msg = refused.map(|r| r.to_string()).unwrap_or_default();
+            let msg = refused
+                .map(|r| crate::system::ScrubbedLine::of_refusal(&r).to_string())
+                .unwrap_or_default();
             assert!(
                 msg.contains(escaped) && !msg.contains('\n') && !msg.contains('\u{1b}'),
                 "{raw:?}: {msg:?}"
             );
             assert!(!msg.contains('\u{202e}'), "{raw:?}: {msg:?}");
         }
-        assert_eq!(RefusedText::new("a\tb").to_string(), "a\\tb");
+        assert_eq!(
+            crate::system::ScrubbedLine::of_refusal(&RefusedText::new("a\tb")).to_string(),
+            "\"a\\tb\""
+        );
     }
 
     /// Prove the bound on a refused method: a method of any length is quoted
@@ -7978,8 +8628,10 @@ mod tests {
             refused.as_ref().map(|r| r.cause.clone()),
             Some(RouteCause::Method(EndpointMethodRefusal::Unknown))
         );
-        let msg = refused.map(|r| r.to_string()).unwrap_or_default();
-        let quoted = format!("`{} /ok`", excerpt(&method, METHOD_EXCERPT_CHARS));
+        let msg = refused
+            .map(|r| crate::system::refusal_text(&r))
+            .unwrap_or_default();
+        let quoted = format!("\"{} /ok\"", excerpt(&method, METHOD_EXCERPT_CHARS));
         assert!(msg.contains(&quoted), "{msg:.200}");
         assert!(msg.len() < 400, "{msg:.200}");
         assert_eq!(excerpt("CONNECT", METHOD_EXCERPT_CHARS), "CONNECT");
@@ -8042,7 +8694,7 @@ mod tests {
             ),
         ];
         for (refusal, kind) in cases {
-            let shown = refusal.to_string();
+            let shown = crate::system::refusal_text(&refusal);
             assert_eq!(
                 crate::ipe_error_kind(refusal.into_ipe_error()),
                 kind,
@@ -8063,7 +8715,7 @@ mod tests {
                 driver: crate::db::DbEngine::Postgres,
             },
         });
-        let shown = refusal.to_string();
+        let shown = crate::system::refusal_text(&refusal);
         assert_eq!(
             shown,
             "Server.listen: db: DATABASE_URL selects SQLite but this build's driver is \

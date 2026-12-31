@@ -5,5 +5,5 @@ import Ipe.Package exposing (..)
 
 package : Package
 package =
-    { name = "stream-shadowed-let-fn-capture"
+    { name = "string-to-int-strict"
     }

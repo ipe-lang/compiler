@@ -10,8 +10,8 @@ module Main exposing (main)
 -- dispatched with `Task.attempt`, so a host refusal is an ordinary `Err` the
 -- update folds — never a thrown error.
 --
--- `Ipe.Browser.WebAuthn` discloses `js-port:web-authn` on import; the companion
--- `js-port:raw` floor is also disclosed. Both are accepted in `package.ipe`.
+-- `Ipe.Browser.WebAuthn` discloses `js-port:web-authn` on import, including
+-- through the module's own port calls; that axis is accepted in `package.ipe`.
 --
 -- Credential material is OPAQUE: the app only reads the credential id (a
 -- base64url string), never any key bytes. A real relying party would forward the

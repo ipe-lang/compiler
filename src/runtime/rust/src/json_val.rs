@@ -62,6 +62,10 @@ pub const BACKSTOP_REFUSAL: &str = "JSON value nests deeper than the serde backs
 /// key: keys are input text.
 pub const DUPLICATE_KEY_REFUSAL: &str = "duplicate object key";
 
+/// The fixed text a format's error carries when it yields a NaN or infinite
+/// number, which a JSON value has no reading for.
+pub const NON_FINITE_REFUSAL: &str = "non-finite number";
+
 /// The widest pretty-print indent; a wider request saturates to it.
 pub const MAX_JSON_INDENT: usize = 16;
 
@@ -1042,6 +1046,8 @@ pub enum TreeRefusal {
     DuplicateKey,
     /// The value nests past [`JSON_SERDE_NESTING_BACKSTOP`].
     NestingBackstop,
+    /// The format yields a NaN or infinite number (a TOML `inf` or `nan`).
+    NonFiniteNumber,
 }
 
 impl TreeRefusal {
@@ -1051,6 +1057,7 @@ impl TreeRefusal {
         match self {
             Self::DuplicateKey => DUPLICATE_KEY_REFUSAL,
             Self::NestingBackstop => BACKSTOP_REFUSAL,
+            Self::NonFiniteNumber => NON_FINITE_REFUSAL,
         }
     }
 }
@@ -1214,8 +1221,12 @@ impl<'de> Visitor<'de> for NestedVisitor<'_> {
         <serde_json::Number as serde::Deserialize>::deserialize(de).map(JsonVal::Number)
     }
 
-    fn visit_f64<E>(self, value: f64) -> Result<JsonVal, E> {
-        Ok(serde_json::Number::from_f64(value).map_or(JsonVal::Null, JsonVal::Number))
+    // A NaN or infinity is refused, never read as `null`: a decoder must not
+    // see a number the document did not hold.
+    fn visit_f64<E: de::Error>(self, value: f64) -> Result<JsonVal, E> {
+        serde_json::Number::from_f64(value)
+            .map(JsonVal::Number)
+            .ok_or_else(|| self.level.refuse(TreeRefusal::NonFiniteNumber))
     }
 
     fn visit_str<E: de::Error>(self, value: &str) -> Result<JsonVal, E> {

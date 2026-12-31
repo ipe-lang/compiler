@@ -24,7 +24,9 @@ Modes:
             deletes the archive and checks the floor before its shard, every
             `free-disk-space` call site passes a `floor-gib` generated from
             its own job's `e2e-disk.py` `FLOOR_TABLE` row (never a hand-typed
-            number), or `unmeasured` for a job with no row, the
+            number), or `unmeasured` for a job with no row, the `e2e` job
+            runs the `e2e-disk.py` census after its shard under `if: always()`
+            with the shard's shared target excluded, the
             nextest archive upload sets `compression-level: 0`, and every
             nextest install pins `NEXTEST_VERSION`.
 
@@ -652,6 +654,13 @@ def wiring_errors(workflow: dict, groups: tuple[tuple[str, str, int], ...] = GRO
 # its place in the job, and that its test-thread term equals `TEST_THREADS`.
 DISK_SCRIPT = "tools/scripts/e2e-disk.py"
 DISK_FLOOR_INVOCATION = f"python3 {DISK_SCRIPT} --disk-floor"
+# The post-shard census walks every root a test-spawned cargo build could
+# leave a target in; it runs whatever the shard's verdict (`if: always()`),
+# since a red shard is the one most likely to have leaked one.
+CENSUS_INVOCATION = (
+    f'python3 {DISK_SCRIPT} --census "$GITHUB_WORKSPACE/target/tmp" "${{TMPDIR:-/tmp}}" "$RUNNER_TEMP"'
+)
+CENSUS_IF = "always()"
 FREE_DISK_MARKER = "sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL"
 # The action's body must also measure before freeing, record when it skipped,
 # and re-measure and refuse after freeing (BUG-CLASS 10c: the decision lives
@@ -731,7 +740,8 @@ def _index(steps: list[dict], pred) -> list[int]:
 
 def disk_order_errors(workflow: dict) -> list[str]:
     """Return why the `e2e` job could hold the archive during its run, skip the
-    floor, or run off the declared order free-disk -> download -> unpack -> floor -> shard."""
+    floor or the census, or run off the declared order
+    free-disk -> download -> unpack -> floor -> shard -> census."""
     jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
     job = jobs.get(E2E_JOB) if isinstance(jobs, dict) else None
     if not isinstance(job, dict):
@@ -743,6 +753,7 @@ def disk_order_errors(workflow: dict) -> list[str]:
         ("the unpack-then-delete step", _index(steps, lambda s: s.get("run", "").strip() == EXTRACT_RUN)),
         ("the disk floor", _index(steps, lambda s: s.get("run", "").strip() == DISK_FLOOR_INVOCATION)),
         ("the shard run", _index(steps, lambda s: _runs(s, RUN_COMMAND))),
+        ("the census", _index(steps, lambda s: DISK_SCRIPT in str(s.get("run", "")) and "--census" in str(s.get("run", "")))),
     )
     errors: list[str] = []
     last = -1
@@ -751,10 +762,14 @@ def disk_order_errors(workflow: dict) -> list[str]:
             errors.append(f"`{E2E_JOB}`: exactly one step must be {what}, found {len(idx)}")
             continue
         step = steps[idx[0]]
-        if "if" in step or "continue-on-error" in step:
+        if what == "the census":
+            errors += _census_step_errors(step, steps[order[4][1][0]] if len(order[4][1]) == 1 else {})
+        elif "if" in step or "continue-on-error" in step:
             errors.append(f"`{E2E_JOB}`: {what} must carry no `if:` or `continue-on-error`")
         if idx[0] < last:
-            errors.append(f"`{E2E_JOB}`: {what} runs out of order (free-disk -> download -> unpack -> floor -> shard)")
+            errors.append(
+                f"`{E2E_JOB}`: {what} runs out of order (free-disk -> download -> unpack -> floor -> shard -> census)"
+            )
         last = max(last, idx[0])
     extract = order[2][1]
     shard = order[4][1]
@@ -762,6 +777,25 @@ def disk_order_errors(workflow: dict) -> list[str]:
         for step in steps[extract[0] + 1 : shard[0] + 1]:
             if ARCHIVE_FILE in json.dumps(step):
                 errors.append(f"`{E2E_JOB}`: a step after the unpack still names `{ARCHIVE_FILE}`; the archive must be gone before the shard runs")
+    return errors
+
+
+def _census_step_errors(step: dict, shard: dict) -> list[str]:
+    """Return why the census step could be skipped, swallowed, walk the wrong
+    roots, or count the shard's own shared target as a leftover."""
+    errors: list[str] = []
+    if str(step.get("run", "")).strip() != CENSUS_INVOCATION:
+        errors.append(f"`{E2E_JOB}`: the census must run exactly `{CENSUS_INVOCATION}`")
+    if step.get("if") != CENSUS_IF:
+        errors.append(f"`{E2E_JOB}`: the census must carry `if: {CENSUS_IF}` so a red shard is still counted")
+    if "continue-on-error" in step:
+        errors.append(f"`{E2E_JOB}`: the census must carry no `continue-on-error`; a leftover target fails the job")
+    shared = _env_of(shard).get(SHARED_TARGET_VAR)
+    if shared is None or _env_of(step).get(SHARED_TARGET_VAR) != shared:
+        errors.append(
+            f"`{E2E_JOB}`: the census must set {SHARED_TARGET_VAR} to the shard's own value so the shared target "
+            "is excluded, never counted"
+        )
     return errors
 
 

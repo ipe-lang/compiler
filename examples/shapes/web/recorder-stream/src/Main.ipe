@@ -10,8 +10,8 @@ module Main exposing (main)
 -- "Stop" closes the session with the stored handle; the host emits one terminal
 -- `RecorderEnded` frame and never another chunk.
 --
--- `Ipe.Browser.Recorder` discloses `js-port:recorder` on import; the companion
--- `js-port:raw` floor is also disclosed. Both are accepted in `package.ipe`.
+-- `Ipe.Browser.Recorder` discloses `js-port:recorder` on import, including
+-- through the module's own port calls; that axis is accepted in `package.ipe`.
 --
 -- A host permission denial or an absent `getUserMedia`/`MediaRecorder` arrives as
 -- a typed `RecorderDenied` / `RecorderUnavailable` frame — never a thrown error

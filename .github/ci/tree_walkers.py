@@ -352,6 +352,8 @@ WALKERS: dict[str, Declaration] = {
     # root: the crate's src/.
     "src/runtime/rust/tests/env_scans/no_color_reader.rs": Bounded(("src/runtime/rust/",)),
     # root: the crate's src/.
+    "src/runtime/rust/tests/env_scans/wasm_base.rs": Bounded(("src/runtime/rust/",)),
+    # root: the crate's src/.
     "src/runtime/rust/tests/env_scans/web_base.rs": Bounded(("src/runtime/rust/",)),
     # root: the crate's src/.
     "src/runtime/rust/tests/error_bridge_scan.rs": Bounded(("src/runtime/rust/",)),

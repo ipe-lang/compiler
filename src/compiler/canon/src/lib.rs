@@ -1958,20 +1958,19 @@ mod tests {
     #[test]
     fn let_forward_reference_rejects_cleanly() {
         // `y = x` before `x = 2`: with sequential scoping `x` is not yet bound
-        // and there is no outer `x`, so it resolves to nothing — a clean
-        // ValueNotFound, never a miscompile.
+        // and there is no outer `x`, so the use is refused where it stands.
         let err = canon_err(
             "module Main exposing (v)\nv : Int\nv =\n    let\n        y = x\n        x = 2\n    in\n    y\n",
         );
         assert!(
             matches!(
-                err,
+                &err,
                 Some(Diagnostic::Name {
-                    msg: NameError::ValueNotFound { .. },
+                    msg: NameError::LetUsedBeforeBound { name, .. },
                     ..
-                })
+                }) if &**name == "x"
             ),
-            "forward reference must reject as ValueNotFound, got {err:?}"
+            "forward reference must reject as LetUsedBeforeBound, got {err:?}"
         );
     }
 

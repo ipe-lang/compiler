@@ -3493,6 +3493,7 @@ dependencies = [
  "ipe_target_toolchains",
  "rustix",
  "serde",
+ "signal-hook",
  "toml",
  "win32job",
  "windows-sys 0.61.2",

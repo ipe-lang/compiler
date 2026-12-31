@@ -90,3 +90,8 @@ and is exercised by the first-party examples sweep.
   `String.padRight`, or `String.pad` with a width past 16000000 characters,
   ends in a typed `LimitExceeded` error before anything is allocated — never a
   truncated or unpadded string.
+
+## `Money.allocate` ceiling (no `elm/core` counterpart)
+
+- **A split refuses more than 100000 parts.** `Money.allocate` ends in a typed
+  `LimitExceeded` error before anything is allocated — never an empty list.

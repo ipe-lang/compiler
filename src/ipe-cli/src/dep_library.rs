@@ -1120,6 +1120,22 @@ fn open(
         }
         EntryKind::Symlink => return Err(refused(name, DepRefusalKind::Link(manifest_path))),
     }
+    // Before the manifest is parsed: the parse refuses a missing source root
+    // without naming the dependency.
+    let src = match library.child(OsStr::new(SRC_DIR)) {
+        Ok(Some(src)) => src,
+        Ok(None) | Err(CliError::OutputRefused(OutputRefusal::NotADirectory(_))) => {
+            return Err(refused(
+                name,
+                DepRefusalKind::NoSrc(library.path().join(SRC_DIR)),
+            ));
+        }
+        Err(CliError::OutputRefused(OutputRefusal::Symlink(link))) => {
+            return Err(refused(name, DepRefusalKind::Link(link)));
+        }
+        Err(other) => return Err(other),
+    };
+    trust.judge(name, &src.metadata()?, src.path(), Held::Entry)?;
     let source = library.read_file_capped_judged(&manifest_entry, MANIFEST_CAP, |meta, at| {
         trust.judge(name, meta, at, Held::Entry)
     })?;
@@ -1141,20 +1157,6 @@ fn open(
     if !manifest.rust_ffi.is_empty() {
         return Err(refused(name, DepRefusalKind::Native));
     }
-    let src = match library.child(OsStr::new(SRC_DIR)) {
-        Ok(Some(src)) => src,
-        Ok(None) | Err(CliError::OutputRefused(OutputRefusal::NotADirectory(_))) => {
-            return Err(refused(
-                name,
-                DepRefusalKind::NoSrc(library.path().join(SRC_DIR)),
-            ));
-        }
-        Err(CliError::OutputRefused(OutputRefusal::Symlink(link))) => {
-            return Err(refused(name, DepRefusalKind::Link(link)));
-        }
-        Err(other) => return Err(other),
-    };
-    trust.judge(name, &src.metadata()?, src.path(), Held::Entry)?;
     let exposed = match entry_set(&manifest, library.path(), |module| locate(&src, module))? {
         EntrySet::Library(exposed) => exposed.iter().cloned().collect(),
         EntrySet::Programs(_) => return Err(refused(name, DepRefusalKind::NotALibrary)),

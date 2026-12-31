@@ -2637,7 +2637,7 @@ fn geo_clipboard_manifest() -> PathBuf {
 ///
 /// Uses `ipe::build_project_with_options` (not `ipe::build_with_options`) so
 /// the capabilities consent gate is applied: without the `accepts = [JsPort Geolocation, JsPort
-/// Clipboard, JsPort Raw]` grant the build must fail closed (IPE-S0002).
+/// Clipboard]` grant the build must fail closed (IPE-S0002).
 fn compile_and_build_geo_clipboard() -> Result<e2e_support::SharedBuild, BoxError> {
     let manifest = geo_clipboard_manifest();
     let manifest = manifest.canonicalize().map_err(|e| -> BoxError {
@@ -2673,7 +2673,7 @@ fn compile_and_build_geo_clipboard() -> Result<e2e_support::SharedBuild, BoxErro
 /// - `Ipe.Browser.Geolocation` (`current`, `watch`, `positions` subscription)
 /// - `Ipe.Browser.Clipboard` (`write`, `read`, `contents` subscription)
 /// - The per-capability JS-port disclosure + fail-closed app-boundary
-///   consent gate (`accepts = [JsPort Geolocation, JsPort Clipboard, JsPort Raw]`)
+///   consent gate (`accepts = [JsPort Geolocation, JsPort Clipboard]`)
 /// - Port-glue SRI-addressed asset serving (`/_ipe/port.<hex16>.js`)
 ///
 /// A successful `ipe::build_project` + `cargo build` IS the assertion.
@@ -2782,7 +2782,7 @@ fn gamepad_watch_manifest() -> PathBuf {
 /// `package.ipe` manifest, returning the path to the compiled binary.
 ///
 /// Uses `ipe::build_project` so the capabilities consent gate is applied:
-/// without the `accepts = [JsPort Gamepad, JsPort Raw]` grant the build must
+/// without the `accepts = [JsPort Gamepad]` grant the build must
 /// fail closed (IPE-S0002).
 fn compile_and_build_gamepad_watch() -> Result<e2e_support::SharedBuild, BoxError> {
     let manifest = gamepad_watch_manifest();
@@ -2818,7 +2818,7 @@ fn compile_and_build_gamepad_watch() -> Result<e2e_support::SharedBuild, BoxErro
 /// Kernels exercised:
 /// - `Ipe.Browser.Gamepad` (`watch`, `stopWatch`, `events` subscription)
 /// - The per-capability JS-port disclosure + fail-closed app-boundary
-///   consent gate (`accepts = [JsPort Gamepad, JsPort Raw]`)
+///   consent gate (`accepts = [JsPort Gamepad]`)
 /// - Port-glue SRI-addressed asset serving (`/_ipe/port.<hex16>.js`)
 ///
 /// A successful `ipe::build_project` + `cargo build` IS the assertion.
@@ -2860,7 +2860,7 @@ fn recorder_stream_manifest() -> PathBuf {
 /// `package.ipe` manifest, returning the path to the compiled binary.
 ///
 /// Uses `ipe::build_project` so the capabilities consent gate is applied:
-/// without the `accepts = [JsPort Recorder, JsPort Raw]` grant the build must
+/// without the `accepts = [JsPort Recorder]` grant the build must
 /// fail closed (IPE-S0002).
 fn compile_and_build_recorder_stream() -> Result<e2e_support::SharedBuild, BoxError> {
     let manifest = recorder_stream_manifest();
@@ -2897,7 +2897,7 @@ fn compile_and_build_recorder_stream() -> Result<e2e_support::SharedBuild, BoxEr
 /// - `Ipe.Browser.Recorder` (`startAudio`, `startVideo`, `stop`, `chunks`
 ///   subscription, the opaque `Recording` handle)
 /// - The per-capability JS-port disclosure + fail-closed app-boundary
-///   consent gate (`accepts = [JsPort Recorder, JsPort Raw]`)
+///   consent gate (`accepts = [JsPort Recorder]`)
 /// - Port-glue SRI-addressed asset serving (`/_ipe/port.<hex16>.js`)
 ///
 /// A successful `ipe::build_project` + `cargo build` IS the assertion.
@@ -2940,7 +2940,7 @@ fn web_authn_manifest() -> PathBuf {
 /// manifest, returning the path to the compiled binary.
 ///
 /// Uses `ipe::build_project` so the capabilities consent gate is applied:
-/// without the `accepts = [JsPort WebAuthn, JsPort Raw]` grant the build must
+/// without the `accepts = [JsPort WebAuthn]` grant the build must
 /// fail closed (IPE-S0002).
 fn compile_and_build_web_authn() -> Result<e2e_support::SharedBuild, BoxError> {
     let manifest = web_authn_manifest();
@@ -2976,7 +2976,7 @@ fn compile_and_build_web_authn() -> Result<e2e_support::SharedBuild, BoxError> {
 /// - `Ipe.Browser.WebAuthn` (`register`, `authenticate` over the port→Task
 ///   bridge, the opaque `PublicKeyCredential` handle)
 /// - The per-capability JS-port disclosure + fail-closed app-boundary consent
-///   gate (`accepts = [JsPort WebAuthn, JsPort Raw]`)
+///   gate (`accepts = [JsPort WebAuthn]`)
 /// - Port-glue SRI-addressed asset serving (`/_ipe/port.<hex16>.js`)
 ///
 /// A successful `ipe::build_project` + `cargo build` IS the assertion.

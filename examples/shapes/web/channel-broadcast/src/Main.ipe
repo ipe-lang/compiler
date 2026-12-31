@@ -7,8 +7,8 @@ module Main exposing (main)
 -- listens for messages. Clicking "Send" posts a message on the channel (visible
 -- to any other tab open on the same page). Received messages are shown on screen.
 --
--- `Ipe.Browser.Channel` discloses `js-port:channel` on import; the companion
--- `js-port:raw` floor is also disclosed. Both are accepted in `package.ipe`.
+-- `Ipe.Browser.Channel` discloses `js-port:channel` on import, including
+-- through the module's own port calls; that axis is accepted in `package.ipe`.
 --
 -- A missing BroadcastChannel API arrives as `ChannelUnavailable` — a typed
 -- variant, never a thrown error or a silently dropped frame.

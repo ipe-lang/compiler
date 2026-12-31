@@ -4379,7 +4379,7 @@ pub enum StdlibKernel {
     /// `Keyed.row : List (Attribute msg) -> List (String, Element msg) -> Element msg`
     KeyedRow,
 
-    // ── Ipe.Decimal — arbitrary-precision decimal arithmetic ──────────────
+    // ── Ipe.Decimal — exact decimal arithmetic ──────────────
     /// `Decimal.zero : Decimal`
     DecZero,
     /// `Decimal.one : Decimal`
@@ -7579,7 +7579,7 @@ impl StdlibKernel {
     }
 
     /// `true` when this variant reaches the `decimal.rs` / `money.rs` runtime
-    /// modules — the `Ipe.Decimal` arbitrary-precision surface and the `Ipe.Money`
+    /// modules — the `Ipe.Decimal` exact-decimal surface and the `Ipe.Money`
     /// surface built on it. They are the sole consumers of the `rust_decimal`
     /// crate (and its `arrayvec` subtree), so both modules — and the crate — are
     /// behind the `decimal` feature. `money.rs` builds on `decimal.rs`'s `Decimal`
@@ -8370,6 +8370,15 @@ impl StdlibKernel {
                 | Self::TerminalAppLines
                 | Self::TeaWorker
         )
+    }
+
+    /// `true` when this kernel mounts a web app on a server route.
+    ///
+    /// The mounted app's pages are served only once a port listener is also
+    /// reached.
+    #[must_use]
+    pub const fn mounts_web_app(self) -> bool {
+        matches!(self, Self::ServerMountApp)
     }
 
     /// The app surface this app-entry kernel pins, when it is one.
@@ -9473,6 +9482,17 @@ mod tests {
         assert!(!storage_slot(T::Result, 0) && !storage_slot(T::Result, 1));
         assert!(slot_admits_function(T::List, 0) && slot_admits_function(T::Dict, 1));
         assert!(!slot_admits_function(T::Set, 0) && !slot_admits_function(T::Dict, 0));
+    }
+
+    /// Only `Server.mountApp` mounts a web app: an embed builds a handle and serves nothing.
+    #[test]
+    fn mounting_kernels_are_exactly_server_mount_app() {
+        let mounting: Vec<StdlibKernel> = StdlibKernel::ALL
+            .iter()
+            .copied()
+            .filter(|k| k.mounts_web_app())
+            .collect();
+        assert_eq!(mounting, vec![StdlibKernel::ServerMountApp]);
     }
 
     /// The listener column marks exactly the four serving kernels, each with its port source.

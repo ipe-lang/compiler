@@ -1103,9 +1103,7 @@ pub fn db_decode_money<E: crate::DecodeErrorSink + 'static>(
                 // would be `indexing_slicing` + an underflow risk on `s.len() - 1`).
                 match s.split_once(' ') {
                     Some((code, amount_str)) if !code.is_empty() && !amount_str.is_empty() => {
-                        use rust_decimal::Decimal as RD;
-                        use std::str::FromStr;
-                        match RD::from_str(amount_str) {
+                        match super::decimal::parse_exact(amount_str) {
                             Ok(d) => decode_ok((Decimal(d), code.to_string())),
                             Err(_) => decode_err_str(format!(
                                 "column {}: expected Money 'CODE AMOUNT', the amount is not a decimal",
@@ -1128,8 +1126,8 @@ pub fn db_decode_money<E: crate::DecodeErrorSink + 'static>(
 ///
 /// The DB column stores the decimal as a TEXT string (the lossless
 /// representation `SqlDecimal` writes on INSERT — no float intermediary, no
-/// precision loss). Parses the text with `rust_decimal::Decimal::from_str`,
-/// which is the same exact-decimal parse money uses for its amount component.
+/// precision loss). Parses the text exactly: digits a `Decimal` cannot hold are
+/// a decode error, never rounded away, as for the Money amount component.
 ///
 /// Returns `Decoder<E, Decimal>` — the symmetric, single-value counterpart
 /// to `db_decode_money` (which returns `Decoder<E, (Decimal, String)>`).
@@ -1152,9 +1150,7 @@ pub fn db_decode_decimal<E: crate::DecodeErrorSink + 'static>(col: String) -> De
                         return decode_err_str(format!("column {}: expected Decimal string", col));
                     }
                 };
-                use rust_decimal::Decimal as RD;
-                use std::str::FromStr;
-                match RD::from_str(&s) {
+                match super::decimal::parse_exact(&s) {
                     Ok(d) => decode_ok(Decimal(d)),
                     Err(_) => decode_err_str(format!(
                         "column {}: expected Decimal string, got a non-decimal string",
@@ -5279,73 +5275,87 @@ pub fn db_query_params<E: Send + From<String> + crate::FromIpeError + 'static>(
     })
 }
 
-/// A value a Ipê `Db.get*` accessor can read string-keyed fields from.
+/// A row the `Db.unsafeGet*` accessors read string-keyed fields from: a
+/// `Dict String String` payload.
 ///
-/// Ipê's `getString : String -> row -> String` is polymorphic in `row`; the
-/// row can be a `Dict String String` payload (a pub/sub `Dict` payload) or the
-/// typed `WebReq` an `init` handler receives. A raw Db row is not one: its
-/// cells are `Maybe String` ([`RowCells`]), so SQL `NULL` never reads as `""`. `IpeRow` is the seam that
-/// lets the Rust accessors stay generic and monomorphise per row type — no
-/// `dyn Any`, no panic (an absent field reads as `""`).
+/// A raw Db row is not one: its cells are `Maybe String` ([`RowCells`]), so SQL
+/// `NULL` never reads as `""`. A `WebReq` is not one either: its fields are
+/// typed record fields (`req.path`, `req.params`), so a misspelt one is a
+/// compile error. `IpeRow` lets the accessors stay generic over a wildcard
+/// `any` row — no `dyn Any`, no panic.
 pub trait IpeRow {
-    fn ipe_get(&self, field: &str) -> String;
+    /// The field's value, or `None` when the row has no such field.
+    fn ipe_get(&self, field: &str) -> Option<&str>;
 }
 
 // `IpeDict<String>` is a transparent alias for `HashMap<String, String>`, so this
 // is the impl for every `Dict String String` payload (pub/sub Dict payloads).
 impl IpeRow for IpeDict<String> {
-    fn ipe_get(&self, field: &str) -> String {
-        self.get(field).cloned().unwrap_or_default()
+    fn ipe_get(&self, field: &str) -> Option<&str> {
+        self.get(field).map(String::as_str)
     }
 }
 
-// The typed request an `init` handler receives. `Db.getString "path" req` reads
-// the named field; `params`/`headers`/`cookies` are searched for any other key.
-//
-// INVARIANT: `db` must build WITHOUT `live` — a DB-only server / CLI app does not
-// pull in Ipe.Web. `super::WebReq` is a `web`-only type, so this impl (the ONLY
-// `live` dependency in this module) stays behind `#[cfg(feature = "web")]`. Do not
-// reference `live`-only items from `db`-gated code without the same gate. Enforced
-// by CI job `runtime-feature-combos` (.github/workflows/ci.yml), which builds
-// `--no-default-features --features db` (no web) under `-D warnings`.
-#[cfg(feature = "web")]
-impl IpeRow for super::WebReq {
-    fn ipe_get(&self, field: &str) -> String {
-        match field {
-            "path" => self.path.clone(),
-            "query" => self.query.clone(),
-            "method" => self.method.clone(),
-            _ => self
-                .params
-                .get(field)
-                .or_else(|| self.headers.get(field))
-                .or_else(|| self.cookies.get(field))
-                .cloned()
-                .unwrap_or_default(),
-        }
-    }
+/// The longest field name, escaped, an absent-field report echoes.
+const ABSENT_FIELD_NAME_MAX_BYTES: usize = 128;
+
+/// Read `field` for the total accessor `accessor`.
+///
+/// An absent field reads as `""` and is handed to `report`, so it never passes
+/// silently for a present empty value. Every `db_get_*` reads through here.
+fn row_field<'a, R: IpeRow>(
+    accessor: &str,
+    field: &str,
+    row: &'a R,
+    report: impl FnOnce(&str),
+) -> &'a str {
+    row.ipe_get(field).unwrap_or_else(|| {
+        let name = crate::system::scrub_log_controls_capped(field, ABSENT_FIELD_NAME_MAX_BYTES);
+        report(&format!(
+            "db: {accessor}(\"{name}\"): the row has no such field; reading the default"
+        ));
+        ""
+    })
 }
 
 pub fn db_get_field<R: IpeRow>(field: String, row: &R) -> String {
-    row.ipe_get(&field)
+    row_field(
+        "unsafeGetField",
+        &field,
+        row,
+        crate::system::write_stderr_line,
+    )
+    .to_owned()
 }
 
 pub fn db_get_string<R: IpeRow>(field: String, row: &R) -> String {
-    row.ipe_get(&field)
+    row_field(
+        "unsafeGetString",
+        &field,
+        row,
+        crate::system::write_stderr_line,
+    )
+    .to_owned()
 }
 
 /// The total `Int` getter: the field's text read by [`int_of_text`].
 ///
 /// A text it refuses is reported on the runtime's stderr anomaly channel and
 /// reads as the contractual `0` default; it is never rounded, truncated or
-/// saturated into a value that looks like the stored one. An absent or empty
-/// field is `0`. The typed, fail-with-`Err` path is `db_decode_int`.
+/// saturated into a value that looks like the stored one. An absent field is
+/// `0` and is reported by [`row_field`]; an empty field is `0`. The typed,
+/// fail-with-`Err` path is `db_decode_int`.
 pub fn db_get_int<R: IpeRow>(field: String, row: &R) -> i64 {
-    let s = row.ipe_get(&field);
+    let s = row_field(
+        "unsafeGetInt",
+        &field,
+        row,
+        crate::system::write_stderr_line,
+    );
     if s.is_empty() {
         return 0;
     }
-    int_of_text(&s).unwrap_or_else(|refused| {
+    int_of_text(s).unwrap_or_else(|refused| {
         crate::system::write_stderr_line(&format!(
             "db: unsafeGetInt(\"{}\"): {}; returning 0 (default)",
             crate::system::scrub_log_controls(&field),
@@ -5714,7 +5724,12 @@ pub fn db_close<E: Send + From<String> + crate::FromIpeError + 'static>(db: Db) 
 /// truthy values (`"1"`, `"true"`, `"TRUE"`, `"t"`, `"T"`).
 pub fn db_get_bool<R: IpeRow>(field: String, row: &R) -> bool {
     matches!(
-        row.ipe_get(&field).as_str(),
+        row_field(
+            "unsafeGetBool",
+            &field,
+            row,
+            crate::system::write_stderr_line
+        ),
         "1" | "true" | "TRUE" | "t" | "T"
     )
 }
@@ -9219,30 +9234,29 @@ mod tests {
         assert_ne!(db_get_int("under".into(), &m), i64::MIN);
     }
 
-    // `Db.getString "path" req` on an `init` handler's typed
-    // request reads the named struct field; params/headers/cookies back any
-    // other key; absent -> "" (total).
-    #[cfg(feature = "web")]
+    // An absent field is `None` at the row, distinct from a present empty
+    // value, and reading it is reported, never silent. A present field is not
+    // reported.
     #[test]
-    fn ipe_row_webreq_named_fields_and_dicts() {
-        let mut params: HashMap<String, String> = HashMap::new();
-        params.insert("slug".into(), "general".into());
-        let mut cookies: HashMap<String, String> = HashMap::new();
-        cookies.insert("ipe_sid".into(), "abc".into());
-        let req = crate::WebReq {
-            path: "/chat/general".into(),
-            query: "x=1".into(),
-            method: "GET".into(),
-            params,
-            headers: HashMap::new(),
-            cookies,
-        };
-        assert_eq!(db_get_string("path".into(), &req), "/chat/general");
-        assert_eq!(db_get_string("method".into(), &req), "GET");
-        assert_eq!(db_get_string("query".into(), &req), "x=1");
-        assert_eq!(db_get_string("slug".into(), &req), "general"); // params
-        assert_eq!(db_get_string("ipe_sid".into(), &req), "abc"); // cookies
-        assert_eq!(db_get_string("nope".into(), &req), ""); // absent -> total ""
+    fn absent_row_field_is_reported_not_silent() {
+        let mut m: HashMap<String, String> = HashMap::new();
+        m.insert("empty".into(), String::new());
+        assert_eq!(m.ipe_get("empty"), Some(""));
+        assert_eq!(m.ipe_get("emtpy"), None);
+
+        let mut lines: Vec<String> = Vec::new();
+        let present = row_field("unsafeGetString", "empty", &m, |l| lines.push(l.to_owned()));
+        assert_eq!(present, "");
+        assert!(lines.is_empty(), "{lines:?}");
+
+        let absent = row_field("unsafeGetString", "emtpy\n", &m, |l| {
+            lines.push(l.to_owned());
+        });
+        assert_eq!(absent, "");
+        assert_eq!(
+            lines,
+            [r#"db: unsafeGetString("emtpy\n"): the row has no such field; reading the default"#]
+        );
     }
 
     const SECRET_URL: &str = "postgres://admin:s3cr3t-pw@db.internal:5432/prod";
@@ -11292,6 +11306,23 @@ mod tests {
         let val_missing = crate::json_val::json_val!({ "other": "x" });
         assert!(matches!(
             (db_decode_decimal::<String>("amount".to_string()).run)(&val_missing),
+            IpeResult::Err(_)
+        ));
+    }
+
+    // A stored amount with more digits than a `Decimal` holds is a decode error,
+    // never a rounded value.
+    #[test]
+    fn decimal_columns_refuse_digits_they_cannot_hold() {
+        let over = "1.00000000000000000000000000001";
+        let val = crate::json_val::json_val!({ "amount": over });
+        assert!(matches!(
+            (db_decode_decimal::<String>("amount".to_string()).run)(&val),
+            IpeResult::Err(_)
+        ));
+        let money = crate::json_val::json_val!({ "price": format!("USD {over}") });
+        assert!(matches!(
+            (db_decode_money::<String>("price".to_string()).run)(&money),
             IpeResult::Err(_)
         ));
     }

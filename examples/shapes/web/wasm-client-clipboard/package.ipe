@@ -10,8 +10,8 @@ package =
     , wasm = On { mode = Render }
     , capabilities =
         { declares = []
-        -- `Ipe.Browser.Clipboard` discloses its own port axis and the `:raw`
-        -- floor it reaches through `Js.send`/`Js.subscribe`.
-        , accepts = [ JsPort Clipboard, JsPort Raw ]
+        -- `Ipe.Browser.Clipboard` discloses its own port axis, including
+        -- through its own `Js.send`/`Js.subscribe` calls.
+        , accepts = [ JsPort Clipboard ]
         }
     }

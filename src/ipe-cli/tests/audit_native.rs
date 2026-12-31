@@ -335,7 +335,7 @@ fn the_linked_audit_ignores_a_runtime_override() {
 // On Linux/x86_64 the jail is bwrap+seccomp; on macOS it is sandbox-exec; on
 // FreeBSD `jail(8)`; on Windows the Job Object + AppContainer returning build
 // jail. The reconciler is the SAME on all four — only the jail primitive probed
-// in `e2e_tools` and the platform-native probe wrapper differ (the POSIX
+// in `probe_tools` and the platform-native probe wrapper differ (the POSIX
 // `/bin/sh` `untrusted-build.sh` on Linux/macOS/FreeBSD, driven through a
 // `/usr/bin/env … /bin/sh` prefix; the Windows-native `untrusted-build.ps1` on
 // Windows, driven as `powershell.exe -File … -Tier2Axis <axis> …` because the
@@ -408,27 +408,23 @@ mod real_jail {
         Some(RunJailTools::Native)
     }
 
-    /// The jail tools at the end-to-end tier; `None` under the unit tier or
-    /// when the jail primitive is absent from this host, the one named skip.
+    /// The jail tools of a host at the end-to-end tier, proven able to jail.
+    ///
+    /// Called only past a test's tier gate: this module compiles only where
+    /// the platform wires a jail, so at that tier the jail is required.
     ///
     /// # Panics
     ///
-    /// When the primitive is present but the clean-exit canary cannot
-    /// establish the jail: a host that offers the jail and cannot run it fails
-    /// the test rather than passing it unrun.
-    fn e2e_tools() -> Option<RunJailTools> {
-        if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
-            return None;
-        }
-        let Some(tools) = probe_tools() else {
-            eprintln!("audit_native e2e: skipping — the OS jail primitive is absent on this host");
-            return None;
-        };
+    /// When the jail primitive is absent or the clean-exit canary cannot
+    /// establish the jail: a host at the end-to-end tier that cannot run the
+    /// jail fails the test rather than passing it unrun.
+    fn jail_tools() -> RunJailTools {
+        let tools = e2e_support::require_present("the OS jail primitive", probe_tools());
         e2e_support::require_host(
-            "the jail primitive is present but the jail cannot be established",
+            "the jail must establish on a host at the end-to-end tier",
             jail_establishes(&tools),
         );
-        Some(tools)
+        tools
     }
 
     /// A trivial clean-exit payload for the establishment canary — `/bin/true` on
@@ -561,7 +557,10 @@ mod real_jail {
         // while declaring `[]`. Under the declared-scoped jail (network withheld)
         // the socket is denied → REJECT naming the network axis. This MUST stay
         // red if the admit predicate ever regresses.
-        let Some(tools) = e2e_tools() else { return };
+        if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+            return;
+        }
+        let tools = jail_tools();
         let declared = BTreeSet::new();
         let scoped = scoped_profile(&declared).expect("lower profile");
         let harness = Harness::new("canary-net");
@@ -587,7 +586,10 @@ mod real_jail {
         // Native code writes out-of-scratch (exercises filesystem) while declaring
         // `[]`. Under the declared-scoped jail (filesystem withheld) the write is
         // denied → REJECT naming filesystem.
-        let Some(tools) = e2e_tools() else { return };
+        if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+            return;
+        }
+        let tools = jail_tools();
         let declared = BTreeSet::new();
         let scoped = scoped_profile(&declared).expect("lower profile");
         let harness = Harness::new("canary-fs");
@@ -611,7 +613,10 @@ mod real_jail {
         // → not over-broad → ACCEPT. The clean result requires the probe's
         // positive clean exit (not a broken jail), because the same jail denies
         // the socket when network is withheld.
-        let Some(tools) = e2e_tools() else { return };
+        if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+            return;
+        }
+        let tools = jail_tools();
         let declared = set(&[Capability::Network]);
         let scoped = scoped_profile(&declared).expect("lower profile");
         let harness = Harness::new("benign-net");
@@ -738,7 +743,10 @@ mod real_jail {
         // network, still clean, but the static scan reaches network → not flagged
         // unused → reconcile Ok. This is the shape production turns into the single
         // `Certified` — proven here through the REAL jail with a REAL cargo build.
-        let Some(tools) = e2e_tools() else { return };
+        if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+            return;
+        }
+        let tools = jail_tools();
         let declared = set(&[Capability::Network]);
         let scoped = scoped_profile(&declared).expect("lower profile");
         let harness = Harness::new("certify-clean");
@@ -777,7 +785,10 @@ mod real_jail {
         // build's socket is denied by the jail; the wrapper's post-build network
         // probe under the same withheld jail is ALSO denied → Denied{network} →
         // REJECT naming the axis. A real OS denial, not a scripted-runner verdict.
-        let Some(tools) = e2e_tools() else { return };
+        if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+            return;
+        }
+        let tools = jail_tools();
         let declared = BTreeSet::new();
         let scoped = scoped_profile(&declared).expect("lower profile");
         let harness = Harness::new("reject-netbuild");
@@ -1190,7 +1201,10 @@ mod real_jail {
         // fail-closed-rejectable: drive the whole `native_tier2` entry over a real
         // `package.ipe` `rustDependencies` package with a probeable binding and assert it
         // reaches `Certified`.
-        let Some(_tools) = e2e_tools() else { return };
+        if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+            return;
+        }
+        jail_tools();
         let base = non_tmp_base("certify");
         let (pkg, provisioned) = emit_real_native_package(&base, false);
 
@@ -1514,7 +1528,10 @@ mod real_jail {
         // build reads is unpacked before the jail and the unpack demands no
         // archive the build does not read. The invoker's cargo home is never
         // written.
-        let Some(_tools) = e2e_tools() else { return };
+        if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+            return;
+        }
+        jail_tools();
         match ipe_env::var_os(STAGED_HOME_CHILD) {
             Some(base) => certify_over_the_staged_home(std::path::Path::new(&base)),
             None => stage_and_rerun(
@@ -1534,7 +1551,10 @@ mod real_jail {
         // → `BuildFailed` → REJECT. This is the load-bearing proof that a native
         // package whose code demands a capability its consumer never consented to is
         // refused at the OS boundary by the production entry, never admitted.
-        let Some(_tools) = e2e_tools() else { return };
+        if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+            return;
+        }
+        jail_tools();
         let base = non_tmp_base("reject-undeclared");
         let (pkg, provisioned) = emit_real_native_package(&base, true);
 
@@ -1821,9 +1841,10 @@ mod real_jail {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn release_run_pure_native_is_jailed() {
-        if e2e_tools().is_none() {
+        if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
             return;
         }
+        jail_tools();
         let _runtime = e2e_support::require_runtime();
         let base = non_tmp_base("release-run-pure");
         let (secret, token) = plant_secret(&base);
@@ -1884,10 +1905,10 @@ mod real_jail {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn a_jailed_app_opens_its_default_database() {
-        use std::os::unix::fs::PermissionsExt as _;
-        if e2e_tools().is_none() {
+        if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
             return;
         }
+        jail_tools();
         let _runtime = e2e_support::require_runtime();
         let base = non_tmp_base("release-run-db");
         let pkg = base.join("pkg");
@@ -1937,11 +1958,17 @@ mod real_jail {
         );
 
         let _ = std::fs::remove_file(&store);
-        std::fs::set_permissions(&pkg, std::fs::Permissions::from_mode(0o777))
-            .expect("open the tree to every user");
+        std::fs::set_permissions(
+            &pkg,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o777),
+        )
+        .expect("open the tree to every user");
         let (_, stdout, stderr) = run();
         let created = store.exists();
-        let _ = std::fs::set_permissions(&pkg, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(
+            &pkg,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
+        );
         let _ = std::fs::remove_dir_all(&base);
         assert!(
             !stdout.contains("opened") && !created,
@@ -1959,9 +1986,10 @@ mod real_jail {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn release_run_accepts_artifact_dir() {
-        if e2e_tools().is_none() {
+        if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
             return;
         }
+        jail_tools();
         let base = non_tmp_base("release-run-artifact");
         let (secret, token) = plant_secret(&base);
         let (dir, _) = floor_bundle(&base, &[]);
@@ -2021,9 +2049,10 @@ mod real_jail {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn release_run_leaves_no_app_copy_in_tmp() {
-        if e2e_tools().is_none() {
+        if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
             return;
         }
+        jail_tools();
         let base = non_tmp_base("release-run-no-copy");
         let (dir, _) = floor_bundle(&base, &[]);
         let work = base.join("work");
@@ -2052,9 +2081,10 @@ mod real_jail {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn release_run_native_bearing_is_jailed() {
-        if e2e_tools().is_none() {
+        if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
             return;
         }
+        jail_tools();
         let base = non_tmp_base("release-run-native");
         let (secret, token) = plant_secret(&base);
         let (dir, _) = floor_bundle(&base, &[Capability::Filesystem]);
@@ -2088,9 +2118,10 @@ mod real_jail {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn release_run_withheld_subprocess_cannot_fork() {
-        if e2e_tools().is_none() {
+        if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
             return;
         }
+        jail_tools();
         let base = non_tmp_base("release-run-withheld-fork");
         let work = base.join("work");
         std::fs::create_dir_all(&work).expect("work dir");
@@ -2120,9 +2151,10 @@ mod real_jail {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn release_run_runs_returned_artifact() {
-        if e2e_tools().is_none() {
+        if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
             return;
         }
+        jail_tools();
         let base = non_tmp_base("release-run-tamper");
         let (dir, _) = floor_bundle(&base, &[]);
         let work = base.join("work");
@@ -2150,9 +2182,10 @@ mod real_jail {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn release_run_refuses_a_development_build() {
-        if e2e_tools().is_none() {
+        if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
             return;
         }
+        jail_tools();
         let base = non_tmp_base("release-run-dev-build");
         let (dir, profile) = floor_bundle(&base, &[]);
         let work = base.join("work");
@@ -2231,9 +2264,10 @@ mod real_jail {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn release_run_refuses_real_dev_build() {
-        if e2e_tools().is_none() {
+        if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
             return;
         }
+        jail_tools();
         let base = non_tmp_base("release-run-real-dev-build");
         let dir = dev_built_bundle(
             &base,
@@ -2259,9 +2293,10 @@ mod real_jail {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn release_run_refuses_dev_binary_with_forged_release_literal() {
-        if e2e_tools().is_none() {
+        if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
             return;
         }
+        jail_tools();
         let base = non_tmp_base("release-run-forged-dev-build");
         let dir = dev_built_bundle(
             &base,
@@ -2352,9 +2387,10 @@ mod real_jail {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn release_run_refuses_dev_run_binary_with_forged_release_literal() {
-        if e2e_tools().is_none() {
+        if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
             return;
         }
+        jail_tools();
         let base = non_tmp_base("release-run-forged-dev-run");
         let project = app_project(&base);
         std::fs::write(

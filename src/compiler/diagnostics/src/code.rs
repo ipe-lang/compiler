@@ -480,6 +480,11 @@ code! {
     /// a row-parameter argument of a type alias is not a record, or repeats
     /// one of the alias's own record labels
     IPE_N0053 = "IPE-N0053", "a type alias row argument cannot extend its record", "IPE-N0053";
+    /// a `let` binds a name that the same `let` or an enclosing function scope
+    /// already bound
+    IPE_N0054 = "IPE-N0054", "a let binds a name that is already bound", "IPE-N0054";
+    /// a `let` binding's value names something bound at or after it
+    IPE_N0055 = "IPE-N0055", "a let binding is used before it is bound", "IPE-N0055";
     /// an import names a dependency module the dependency does not expose
     IPE_N0060 = "IPE-N0060", "a dependency module is internal to its package", "IPE-N0060";
     /// an import crosses a package boundary its importer may not cross

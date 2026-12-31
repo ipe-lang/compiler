@@ -147,10 +147,11 @@ getrandom = "0.2"
 # Unix-only: the vendored runtime reaches unix syscalls through rustix's safe
 # wrappers — `Io.readSecret` terminal echo (termios), `Process.runInPty`
 # (pty + termios), the child parent-death floor (process), the child descriptor
-# floor (fs + process), and `scratch_core`'s `O_NOFOLLOW` open plus its
-# entry-owner facts (fs + process).
+# floor (fs + process), `scratch_core`'s `O_NOFOLLOW` open plus its
+# entry-owner facts (fs + process), and a served app's check of the listener
+# `ipe release run` hands it on standard input (net + stdio).
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["pty", "termios", "fs", "process", "std"] }
+rustix = { version = "1", features = ["pty", "termios", "fs", "process", "std", "net", "stdio"] }
 
 [profile.dev]
 debug = 0

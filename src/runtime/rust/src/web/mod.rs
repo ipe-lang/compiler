@@ -8101,6 +8101,11 @@ where
                 format!("Web.tea: {refusal}"),
             )));
         }
+        Err(crate::server::AppBindError::Jail(refusal)) => {
+            return IpeResult::Err(E::from_ipe_error(crate::error::IpeError::invalid_input(
+                format!("Web.tea: {refusal}"),
+            )));
+        }
         Err(crate::server::AppBindError::Bind(e)) => {
             return IpeResult::Err(E::from_ipe_error(
                 resolved.bind_refusal("Web.tea", addr, &e),

@@ -21,8 +21,11 @@ names (`attempts/<n>/jobs`, immutable once that attempt concluded), and every
 job must belong to that attempt. They are green when every `nightly-gate`
 context of the producer is a job that concluded `success`, and every other job
 concluded `success` or `skipped` — except a job whose context the manifest
-declares non-blocking (`NON_BLOCKING_DISPOSITIONS`). A job the manifest does not name blocks: an
-unknown job is never assumed harmless.
+declares report-only. `DISPOSITION_ROLES` is the one table of which
+dispositions block and which only report (a cost or ruleset-drift report is
+`informational`: its red reaches the ci-health surface and holds no merge). A
+job the manifest does not name blocks: an unknown, new or renamed job is never
+assumed harmless.
 
 A run no runner ever picked up proves nothing either way: it is passed over,
 never counted green, and only on positive proof (`Acquisition`). Every job the
@@ -172,10 +175,34 @@ EXPECTED_ENV = {
     "REPO": "${{ github.repository }}",
     "GH_TOKEN": "${{ github.token }}",
 }
-NIGHTLY_DISPOSITION = "nightly-gate"
-# Dispositions whose job never decides the nightly verdict (`candidate` is
-# surfaced with a promotion criterion instead, never judged here).
-NON_BLOCKING_DISPOSITIONS = frozenset({"informational", "delete", "candidate"})
+
+
+class NightlyRole(Enum):
+    """What one producer job's result does to the nightly verdict."""
+
+    # Must run and conclude `success`; a red, a skip or an absence holds every merge.
+    GATE = "gate"
+    # Judged when it ran: `success` or `skipped`, any other result holds every merge.
+    BLOCKS = "blocks"
+    # Never judged: its red is reported (the ci-health surface), and no merge waits on it.
+    REPORTS = "reports"
+
+
+# The one table of which jobs block a merge and which only report: every
+# manifest disposition's role. Only a Security / Soundness / SEAL /
+# Correctness proof is a `nightly-gate` (verify-manifest check 2); a cost or
+# drift report is `informational`. A disposition absent here is refused by the
+# derivation, and a job no manifest entry names is `BLOCKS` (`job_role`), so
+# an unknown, new or renamed job is never assumed harmless.
+DISPOSITION_ROLES: dict[str, NightlyRole] = {
+    "nightly-gate": NightlyRole.GATE,
+    "gate": NightlyRole.BLOCKS,
+    "gate-external": NightlyRole.BLOCKS,
+    "informational": NightlyRole.REPORTS,
+    "delete": NightlyRole.REPORTS,
+    # Surfaced with a promotion criterion instead, never judged here.
+    "candidate": NightlyRole.REPORTS,
+}
 # Triggers whose runs on main are a producer's nightly; only a dispatch can
 # target a branch, so it alone is the change-commit recovery event.
 NIGHTLY_TRIGGERS = ("schedule", "workflow_dispatch")
@@ -246,14 +273,13 @@ PRODUCERS: tuple[Producer, ...] = (
             {
                 "asan-all",
                 "tsan",
-                "ruleset-drift",
-                "cache-budget",
                 "linux-arm64-tier2 (fifth platform — fail-closed refuse-to-certify proof)",
                 "wasi-confinement-macos",
             }
         ),
         non_blocking=frozenset(
             {
+                "cache-budget",
                 "cancel-on-cheap-red",
                 "cancel-on-test-red-windows-test",
                 "cancel-on-test-red-wasi-run",
@@ -264,6 +290,7 @@ PRODUCERS: tuple[Producer, ...] = (
                 "cancel-on-test-red-seal-modset-vendored",
                 "cancel-on-test-red-linux-x64-tier2",
                 "cancel-on-test-red-release-targets-run",
+                "ruleset-drift",
             }
         ),
     ),
@@ -523,13 +550,25 @@ def job_errors(jobs: list[dict], producer: Producer, ran: frozenset[str] | None 
     return errors
 
 
+def job_role(producer: Producer, name: str) -> NightlyRole:
+    """The role of `producer`'s job `name`: a gate stays a gate even when also
+    listed as report-only (the lint refuses that overlap), and a job neither
+    set names (unknown, new or renamed) blocks."""
+    if name in producer.gates:
+        return NightlyRole.GATE
+    if name in producer.non_blocking:
+        return NightlyRole.REPORTS
+    return NightlyRole.BLOCKS
+
+
 def job_refusal(job: dict, producer: Producer) -> str | None:
     """Return why the job rules refuse `job` (a `jobs_of` entry) for `producer`, or None."""
     name = job["name"]
-    if name in producer.non_blocking and name not in producer.gates:
+    role = job_role(producer, name)
+    if role is NightlyRole.REPORTS:
         return None
     status, conclusion = job.get("status"), job.get("conclusion")
-    allowed = ("success",) if name in producer.gates else ("success", "skipped")
+    allowed = ("success",) if role is NightlyRole.GATE else ("success", "skipped")
     if status != "completed" or conclusion not in allowed:
         return f"job {name!r} is {status!r}/{conclusion!r}, not {'/'.join(allowed)}"
     return None
@@ -1243,11 +1282,15 @@ def triggers_of(workflow: object) -> set[str] | None:
 
 
 def nightly_workflows(manifest: object) -> list[str]:
-    """Return every workflow a `nightly-gate` entry of `manifest` names as its producer."""
+    """Return every workflow a `GATE`-role (`nightly-gate`) entry of `manifest` names as its producer."""
     entries = manifest.get("checks") if isinstance(manifest, dict) else None
     listed = entries if isinstance(entries, list) else []
     return sorted(
-        {str(e.get("producer")) for e in listed if isinstance(e, dict) and e.get("disposition") == NIGHTLY_DISPOSITION}
+        {
+            str(e.get("producer"))
+            for e in listed
+            if isinstance(e, dict) and DISPOSITION_ROLES.get(str(e.get("disposition"))) is NightlyRole.GATE
+        }
     )
 
 
@@ -1281,15 +1324,24 @@ def derive_producers(manifest: object, triggers: dict[str, set[str] | None]) -> 
             f"nightly-gate producer {workflow} declares context {c!r} more than once"
             for c in sorted({c for c in contexts if contexts.count(c) > 1})
         ]
+        roles: dict[str, NightlyRole] = {}
+        for e in mine:
+            context, disposition = str(e.get("context")), str(e.get("disposition"))
+            role = DISPOSITION_ROLES.get(disposition)
+            if role is None:
+                errors.append(
+                    f"nightly-gate producer {workflow} context {context!r} has disposition {disposition!r}, "
+                    "which DISPOSITION_ROLES classifies neither as blocking nor as report-only"
+                )
+                continue
+            roles[context] = role
         producers.append(
             Producer(
                 workflow=workflow,
                 events=events,
                 recovery=RECOVERY_TRIGGER if RECOVERY_TRIGGER in on else None,
-                gates=frozenset(str(e.get("context")) for e in mine if e.get("disposition") == NIGHTLY_DISPOSITION),
-                non_blocking=frozenset(
-                    str(e.get("context")) for e in mine if e.get("disposition") in NON_BLOCKING_DISPOSITIONS
-                ),
+                gates=frozenset(c for c, r in roles.items() if r is NightlyRole.GATE),
+                non_blocking=frozenset(c for c, r in roles.items() if r is NightlyRole.REPORTS),
             )
         )
     return producers, errors
@@ -1306,6 +1358,10 @@ def producers_errors(
         if producer.workflow in have:
             errors.append(f"PRODUCERS lists {producer.workflow} twice")
         have[producer.workflow] = producer
+        errors += [
+            f"PRODUCERS entry for {producer.workflow} lists {name!r} both as a gate and as report-only"
+            for name in sorted(producer.gates.intersection(producer.non_blocking))
+        ]
     named = set(nightly_workflows(manifest))
     errors += [
         f"PRODUCERS lists {workflow}, which produces no nightly-gate context in check-manifest.yml"

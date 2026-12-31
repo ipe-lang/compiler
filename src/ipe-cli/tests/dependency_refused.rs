@@ -218,7 +218,7 @@ const SLIB: &str = "module SLib exposing (value)\n\nimport SLib.Inner\n\n\nvalue
 const SLIB_INNER: &str = "module SLib.Inner exposing (one)\n\n\none : Int\none =\n    1\n";
 
 /// An entry that uses the exposed library module.
-const USING_MAIN: &str = "module Main exposing (main)\n\nimport Ipe.Io as Io\nimport SLib\n\n\nmain : Task Error ()\nmain =\n    Io.println (String.fromInt SLib.value)\n";
+const USING_MAIN: &str = "module Main exposing (main)\n\nimport Ipe.Io as Io\nimport Ipe.String as String\nimport SLib\n\n\nmain : Task Error ()\nmain =\n    Io.println (String.fromInt SLib.value)\n";
 
 /// `type-check` of a project with the library `s-lib` holding `modules`, its stderr and status.
 fn check_with_library(tag: &str, extra: &str, modules: &[(&str, &str)], main: &str) -> Run {
@@ -250,7 +250,7 @@ fn a_present_path_library_type_checks() {
 /// An import of a library module the library does not expose is IPE-N0060.
 #[test]
 fn an_import_of_an_internal_library_module_is_refused() {
-    let main = "module Main exposing (main)\n\nimport Ipe.Io as Io\nimport SLib.Inner\n\n\nmain : Task Error ()\nmain =\n    Io.println (String.fromInt SLib.Inner.one)\n";
+    let main = "module Main exposing (main)\n\nimport Ipe.Io as Io\nimport Ipe.String as String\nimport SLib.Inner\n\n\nmain : Task Error ()\nmain =\n    Io.println (String.fromInt SLib.Inner.one)\n";
     let r = check_with_library(
         "internal",
         "",
@@ -281,23 +281,34 @@ fn a_library_importing_its_consumer_is_refused() {
     assert!(r.stderr.contains("IPE-N0061"), "{}", r.stderr);
 }
 
+/// A module the library and the project both hold, on the same path.
+const HELPER: &str = "module Helper exposing (one)\n\n\none : Int\none =\n    1\n";
+
 /// A library module on the path of a project module is refused naming both files.
+///
+/// The shared path is not `Main`: a library holding `src/Main.ipe` builds a
+/// program and is refused as one first.
 #[test]
+#[allow(clippy::expect_used)] // a failed fixture write is the test failure
 fn a_library_module_on_a_project_module_path_is_refused() {
-    let r = check_with_library(
-        "collision",
+    let base = fresh_dir("collision");
+    library(
+        &base,
         "",
         &[
             ("SLib", SLIB),
             ("SLib.Inner", SLIB_INNER),
-            ("Main", PLAIN_MAIN),
+            ("Helper", HELPER),
         ],
-        USING_MAIN,
     );
+    let dir = project(&base, PATH_FIELD, USING_MAIN);
+    std::fs::write(dir.join("src").join("Helper.ipe"), HELPER).expect("write src/Helper.ipe");
+    let r = run(&["type-check", &dir.to_string_lossy()]);
+    let _ = std::fs::remove_dir_all(&base);
     assert!(!r.ok, "two packages must not share a module path");
     assert!(
         r.stderr.contains("dependency `s-lib`")
-            && r.stderr.contains("module `Main`")
+            && r.stderr.contains("module `Helper`")
             && !r.stderr.contains("IPE-N0020"),
         "{}",
         r.stderr

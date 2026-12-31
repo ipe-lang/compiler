@@ -21,6 +21,7 @@ import importlib.util
 import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -659,6 +660,7 @@ DISK_E2E_STEPS = [
     {"name": "unpack", "run": es.EXTRACT_RUN},
     {"name": "floor", "run": es.DISK_FLOOR_INVOCATION},
     {"name": "shard", "env": {"IPE_E2E": "1", es.SHARED_TARGET_VAR: SHARED, **es.SHARD_ENV}, "run": es.RUN_COMMAND},
+    {"name": "census", "if": "always()", "env": {es.SHARED_TARGET_VAR: SHARED}, "run": es.CENSUS_INVOCATION},
 ]
 
 
@@ -777,6 +779,30 @@ class DiskOrderLintTest(unittest.TestCase):
     def test_lint_refuses_step_order_drift(self) -> None:
         self.assertTrue(_order_refused(lambda s: s.insert(5, s.pop(4)) or s.insert(1, s.pop(4)), "out of order"))
         self.assertTrue(_order_refused(lambda s: s.insert(1, s.pop(2)), "out of order"))
+
+    def test_lint_refuses_census_before_the_shard(self) -> None:
+        self.assertTrue(_order_refused(lambda s: s.insert(5, s.pop(6)), "the census runs out of order"))
+
+    def test_lint_refuses_census_without_always(self) -> None:
+        self.assertTrue(_order_refused(lambda s: s[6].pop("if"), "if: always()"))
+        self.assertTrue(_order_refused(lambda s: s[6].update({"if": "success()"}), "if: always()"))
+        self.assertTrue(_order_refused(lambda s: s[6].update({"continue-on-error": True}), "no `continue-on-error`"))
+
+    def test_lint_refuses_a_missing_doubled_or_drifted_census(self) -> None:
+        self.assertTrue(_order_refused(lambda s: s.pop(6), "be the census, found 0"))
+        self.assertTrue(_order_refused(lambda s: s.append(dict(s[6])), "be the census, found 2"))
+        drifted = f"python3 {es.DISK_SCRIPT} --census /tmp"
+        self.assertTrue(_order_refused(lambda s: s[6].update(run=drifted), "the census must run exactly"))
+
+    def test_lint_refuses_census_counting_the_shared_target(self) -> None:
+        self.assertTrue(_order_refused(lambda s: s[6].pop("env"), "excluded, never counted"))
+        other = "${{ github.workspace }}/.cache/other"
+        self.assertTrue(_order_refused(lambda s: s[6].update(env={es.SHARED_TARGET_VAR: other}), "excluded, never counted"))
+
+    def test_census_invocation_is_the_scripts_own_mode(self) -> None:
+        argv = shlex.split(es.CENSUS_INVOCATION)
+        self.assertEqual(argv[:3], ["python3", es.DISK_SCRIPT, "--census"])
+        self.assertGreaterEqual(len(argv), 4, "the census needs at least one root")
 
     def test_lint_refuses_a_missing_or_doubled_step(self) -> None:
         for i, what in ((1, "free-disk"), (3, "unpack-then-delete"), (4, "disk floor")):

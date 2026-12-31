@@ -94,6 +94,23 @@ fn run_control(script: &str) -> Option<i32> {
         .code()
 }
 
+/// Fail the calling test unless the unjailed control run exited 0, removing
+/// `scratch` first: a host where the control cannot run cannot tell a jail
+/// denial from a missing tool or route, and a test that passes there proves
+/// nothing.
+fn require_control(control: Option<i32>, scratch: &std::path::Path) {
+    if control != Some(0) {
+        let _ = std::fs::remove_dir_all(scratch);
+    }
+    e2e_support::require_host(
+        "the unjailed control run must succeed on a host at the end-to-end tier",
+        match control {
+            Some(0) => Ok(()),
+            other => Err(other),
+        },
+    );
+}
+
 fn scratch_dir() -> std::path::PathBuf {
     let dir = ipe_test_temp::temp_root().join(format!("ipe-run-macos-e2e-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("scratch");
@@ -136,13 +153,9 @@ fn undeclared_network_is_denied_under_the_run_jail_but_succeeds_under_control() 
     }
     let scratch = scratch_dir();
     // A TCP connect to a public resolver. `nc -z` returns non-zero when the
-    // socket is denied. The control must succeed (proving the host has a route)
-    // or the test is inconclusive and skips.
+    // socket is denied. The control must succeed, proving the host has a route.
     let connect = "nc -z -G 5 1.1.1.1 53";
-    if run_control(connect) != Some(0) {
-        let _ = std::fs::remove_dir_all(&scratch);
-        return; // no outbound route on this runner — nothing to prove.
-    }
+    require_control(run_control(connect), &scratch);
     // Subprocess is granted so the external `nc` probe can fork+exec; network is
     // the only withheld axis, so a denied connect is attributable to the network
     // rule (not to the subprocess fork denial).
@@ -166,10 +179,7 @@ fn declared_network_reaches_the_network_under_the_run_jail() {
     }
     let scratch = scratch_dir();
     let connect = "nc -z -G 5 1.1.1.1 53";
-    if run_control(connect) != Some(0) {
-        let _ = std::fs::remove_dir_all(&scratch);
-        return;
-    }
+    require_control(run_control(connect), &scratch);
     let jailed = run_jailed(&net_granted(), &scratch, connect);
     let _ = std::fs::remove_dir_all(&scratch);
     assert_eq!(
@@ -194,10 +204,7 @@ fn an_out_of_scratch_write_is_denied_under_the_run_jail_but_succeeds_under_contr
     // and the denial under enforce is the jail's, not a pre-unwritable path).
     let control = run_control(&write_escape);
     let _ = std::fs::remove_file(&escape);
-    if control != Some(0) {
-        let _ = std::fs::remove_dir_all(&scratch);
-        return;
-    }
+    require_control(control, &scratch);
     let jailed = run_jailed(&isolated(), &scratch, &write_escape);
     let _ = std::fs::remove_file(&escape);
     let _ = std::fs::remove_dir_all(&scratch);
@@ -241,10 +248,7 @@ fn undeclared_subprocess_spawn_is_denied_under_the_run_jail_but_succeeds_under_c
     let scratch = scratch_dir();
     // Control: spawning the external child must succeed unjailed (proving the
     // binary is present and executable, so a denial under enforce is the jail's).
-    if run_control(SPAWN_CHILD) != Some(0) {
-        let _ = std::fs::remove_dir_all(&scratch);
-        return; // no external `true` on this runner — nothing to prove.
-    }
+    require_control(run_control(SPAWN_CHILD), &scratch);
     // Under a subprocess-WITHHOLDING jail the exec/fork is denied, so the spawn
     // fails: the shell's exit code is non-zero. A silently-permissive profile
     // (one that emitted no process denial) would let the child run and this
@@ -264,10 +268,7 @@ fn declared_subprocess_spawn_succeeds_under_the_run_jail() {
         return;
     }
     let scratch = scratch_dir();
-    if run_control(SPAWN_CHILD) != Some(0) {
-        let _ = std::fs::remove_dir_all(&scratch);
-        return;
-    }
+    require_control(run_control(SPAWN_CHILD), &scratch);
     // A subprocess-GRANTED jail emits no process denial, so the child spawns
     // (no false-deny of a granted axis).
     let jailed = run_jailed(&subprocess_granted(), &scratch, SPAWN_CHILD);

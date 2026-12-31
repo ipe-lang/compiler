@@ -1917,7 +1917,7 @@ mod tests {
         // The derivation runs from a real project's `package.ipe` through the
         // actual manifest reader — proving the accept-set the reader produces is
         // exactly the input `derive_permissions` consumes. `geo-clipboard`
-        // accepts `JsPort Geolocation`, `JsPort Clipboard`, `JsPort Raw`; only
+        // accepts `JsPort Geolocation` and `JsPort Clipboard`; only
         // geolocation carries an OS permission.
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../examples/shapes/web/geo-clipboard/package.ipe");
@@ -1951,7 +1951,7 @@ mod tests {
         assert_eq!(
             names.len(),
             2,
-            "only the two location permissions; clipboard/raw add nothing: {names:?}"
+            "only the two location permissions; clipboard adds nothing: {names:?}"
         );
     }
 }

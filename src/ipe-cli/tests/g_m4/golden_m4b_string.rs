@@ -180,29 +180,26 @@ fn string_split_empty_sep_unicode_five_runes() {
     assert_runs_and_matches_oracle("string_split_empty_unicode");
 }
 
-// ── String.toInt — trims surrounding Unicode whitespace ────────────────────────
+// ── String.toInt — strict: no surrounding space, no `+` ────────────────────────
 
-/// `String.toInt " 42 "` → `Just 42` (printed `42`). Leading and trailing
-/// Unicode whitespace is trimmed before parsing, consistent with `toFloat`.
+/// `String.toInt " 42 "` and `"+7"` are `Nothing`; `"-7"` is `Just -7`.
 #[test]
-fn string_to_int_surrounding_space_trims() {
-    assert_runs_and_matches_oracle("string_to_int_trim");
+fn string_to_int_rejects_surrounding_space_and_plus() {
+    assert_runs_and_matches_oracle("string_to_int_strict");
 }
 
-/// `String.toInt "1 "` → `Just 1` (printed `1`) — a single trailing space is
-/// trimmed away before the parse.
+/// `String.toInt "1 "` → `Nothing`: a single trailing space is refused.
 #[test]
-fn string_to_int_trailing_space_trims() {
-    assert_runs_and_matches_oracle("string_to_int_trailing");
+fn string_to_int_rejects_trailing_space() {
+    assert_runs_and_matches_oracle("string_to_int_trailing_space");
 }
 
-// ── String.toFloat — trims surrounding Unicode whitespace ──────────────────────
+// ── String.toFloat — strict: no surrounding space ──────────────────────────────
 
-/// `String.toFloat " 1.5 "` → `Just 1.5` (printed `1.5`). Leading and trailing
-/// Unicode whitespace is trimmed before parsing, consistent with `toInt`.
+/// `String.toFloat " 1.5 "` → `Nothing`, consistent with `toInt`.
 #[test]
-fn string_to_float_surrounding_space_is_just() {
-    assert_runs_and_matches_oracle("string_to_float_trim");
+fn string_to_float_rejects_surrounding_space() {
+    assert_runs_and_matches_oracle("string_to_float_surrounding_space");
 }
 
 // ── ADR 0001 (#231): Tier-A/B ambient + Tier-C explicit-import SEAL ────────────

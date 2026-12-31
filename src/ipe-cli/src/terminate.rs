@@ -28,8 +28,14 @@
 //! The dispositions are read once per process, before this owner or the
 //! transfer signal relay registers a handler, from `/proc/self/status` on Linux
 //! and from `/bin/ps` elsewhere; both owners decide from that one reading.
+//!
+//! Once a supervised child owns how the CLI ends ([`hand_ending_to_child`]:
+//! the run jail, which outlives its app to remove the run's scratch and then
+//! ends as the app ended), no owner takes an ending default action: the
+//! request reaches the child, and the CLI ends when the child does.
 
 use std::ffi::c_int;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError, mpsc};
 
 use signal_hook::consts::{SIGINT, SIGTERM};
@@ -44,6 +50,28 @@ pub enum Effect {
     Stops,
     /// Resumes it.
     Continues,
+}
+
+/// Whether a supervised child owns how the CLI ends.
+static CHILD_OWNS_ENDING: AtomicBool = AtomicBool::new(false);
+
+/// Hand how the CLI ends to the supervised child about to start: from now on
+/// a signal whose default action ends the CLI no longer takes that action, so
+/// the supervisor can reap the child and clean up after it first.
+pub fn hand_ending_to_child() {
+    CHILD_OWNS_ENDING.store(true, Ordering::SeqCst);
+}
+
+/// Whether a signal owner takes the default action of a signal with `effect`
+/// that it handles as `handling`.
+pub fn takes_default(handling: Handling, effect: Effect) -> bool {
+    takes_default_when(handling, effect, CHILD_OWNS_ENDING.load(Ordering::SeqCst))
+}
+
+/// [`takes_default`] with whether a supervised child owns the ending given.
+const fn takes_default_when(handling: Handling, effect: Effect, child_owns_ending: bool) -> bool {
+    matches!(handling, Handling::RelayThenDefault)
+        && !(matches!(effect, Effect::Ends) && child_owns_ending)
 }
 
 /// The signal-set reading a served app's runtime decides from too, so the CLI
@@ -235,7 +263,11 @@ fn install_interrupt() -> Result<(), std::io::ErrorKind> {
     if inherited().handling(SIGINT, Effect::Ends) != Handling::RelayThenDefault {
         return Ok(());
     }
-    answer_signals("ipe-interrupt", &[SIGINT], end_by)
+    answer_signals("ipe-interrupt", &[SIGINT], |signal| {
+        if takes_default(Handling::RelayThenDefault, Effect::Ends) {
+            end_by(signal);
+        }
+    })
 }
 
 /// Start the thread `name`, then register `wanted` and hand it every arrival.
@@ -317,7 +349,7 @@ fn respond(handling: Handling, shutdown: &mpsc::Sender<Vec<Subscriber>>) {
         }
     };
     if subscribers.is_empty() {
-        if handling == Handling::RelayThenDefault {
+        if takes_default(handling, Effect::Ends) {
             end_by(SIGTERM);
         }
     } else if let Err(mpsc::SendError(unrun)) = shutdown.send(subscribers) {
@@ -364,6 +396,33 @@ pub mod tests {
             let bit = u32::try_from(*signal - 1).expect("a signal number");
             mask | (1u64 << bit)
         }))
+    }
+
+    #[test]
+    fn a_child_owning_the_ending_withholds_only_the_ending_default() {
+        use super::takes_default_when;
+        for effect in [Effect::Ends, Effect::Stops, Effect::Continues] {
+            for owns in [false, true] {
+                assert!(!takes_default_when(Handling::RelayOnly, effect, owns));
+                assert!(!takes_default_when(Handling::Unregistered, effect, owns));
+            }
+        }
+        assert!(takes_default_when(
+            Handling::RelayThenDefault,
+            Effect::Ends,
+            false
+        ));
+        assert!(!takes_default_when(
+            Handling::RelayThenDefault,
+            Effect::Ends,
+            true
+        ));
+        // A terminal stop still stops the CLI while the child runs.
+        assert!(takes_default_when(
+            Handling::RelayThenDefault,
+            Effect::Stops,
+            true
+        ));
     }
 
     #[test]

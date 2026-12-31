@@ -21,10 +21,10 @@ use super::super::ui::{
     Attribute, BaseLength, Description, Element, HAlign, Length, Location, Portion, SectionHead,
     VAlign, WhiteSpace, section_head,
 };
-use super::cell::{sanitize_rune, sanitize_text_keeping_newlines};
+use super::cell::{sanitize_text, sanitize_text_keeping_newlines};
 use super::focus::{Focusable, InputRegistry};
 use crate::color::Color;
-use crate::length::PxBounds;
+use crate::length::{GRID_MIN_WIDTH_KEY, PxBounds, grid_min_width};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const CANVAS_W: usize = 1280;
@@ -197,7 +197,7 @@ struct Walked {
     /// and word-wrapped to the available width.
     is_paragraph: bool,
     is_text_column: bool,
-    /// `__gridMin` value — the minimum column WIDTH in logical px (set by
+    /// `GRID_MIN_WIDTH_KEY` value — the minimum column WIDTH in logical px (set by
     /// `Ui.gridColumns N`). The actual column COUNT is `availW / cells_x(min)`.
     grid_min_px: i64,
     /// Explicit column tracks from `Ipe.Ui.Grid.columns`/`tracks`
@@ -703,8 +703,10 @@ fn walk_attrs<M>(attrs: &[Attribute<M>], inherited: Style) -> Walked {
                 }
             }
             Attribute::AttrStyle(k, _) if k == "__textcolumn" => w.is_text_column = true,
-            Attribute::AttrStyle(k, v) if k == "__gridMin" => {
-                w.grid_min_px = v.trim().parse().unwrap_or(0);
+            Attribute::AttrStyle(k, v) if k == GRID_MIN_WIDTH_KEY => {
+                if let Some(px) = grid_min_width(v) {
+                    w.grid_min_px = px;
+                }
             }
             Attribute::AttrSpacing(n) => w.spacing_px = *n,
             Attribute::AttrPadding(t, r, b, l) => {
@@ -1150,13 +1152,9 @@ fn render_input<M: Clone>(
     let value: String = if is_multiline {
         sanitize_text_keeping_newlines(raw_value)
     } else {
-        raw_value.chars().map(sanitize_rune).collect()
+        sanitize_text(raw_value)
     };
-    let placeholder: String = attr_str(attrs, "placeholder")
-        .unwrap_or("")
-        .chars()
-        .map(sanitize_rune)
-        .collect();
+    let placeholder: String = sanitize_text(attr_str(attrs, "placeholder").unwrap_or(""));
     // Checked detection. A checkbox uses `checked`/`value="true"`. A radio in the
     // common hand-rolled idiom (`value = if selected then val else ""`) signals
     // selection by a NON-EMPTY value — so a radio is checked when an explicit
@@ -1502,14 +1500,14 @@ fn render_node<M: Clone>(
                         .split('\n')
                         .map(|line| {
                             vec![Run {
-                                text: line.chars().map(sanitize_rune).collect(),
+                                text: sanitize_text(line),
                                 style: inherited,
                             }]
                         })
                         .collect(),
                 }
             } else {
-                Block::single(t.chars().map(sanitize_rune).collect(), inherited)
+                Block::single(sanitize_text(t), inherited)
             };
             Rendered {
                 block,
@@ -1523,7 +1521,7 @@ fn render_node<M: Clone>(
             let lines: Vec<Vec<Run>> = grid
                 .iter()
                 .map(|row| {
-                    let text: String = row.iter().copied().map(sanitize_rune).collect();
+                    let text = sanitize_text(&row.iter().collect::<String>());
                     vec![Run {
                         text,
                         style: inherited,
@@ -1891,8 +1889,8 @@ fn html_text<M>(h: &Html<M>) -> String {
     // so an unescaped `\x1b` in attacker-controlled `Ui.html` content would inject
     // ANSI/OSC sequences (cursor moves, window-title, OSC-52 clipboard write).
     match h {
-        Html::HText(t) => t.chars().map(sanitize_rune).collect(),
-        Html::HRaw(r) => r.chars().map(sanitize_rune).collect(),
+        Html::HText(t) => sanitize_text(t),
+        Html::HRaw(r) => sanitize_text(r),
         Html::HElement(tag, _, _)
             if tag.eq_ignore_ascii_case("style") || tag.eq_ignore_ascii_case("script") =>
         {
@@ -1919,7 +1917,7 @@ fn extract_text<M>(el: &Element<M>, keep_newlines: bool) -> String {
             if keep_newlines {
                 sanitize_text_keeping_newlines(t)
             } else {
-                t.chars().map(sanitize_rune).collect()
+                sanitize_text(t)
             }
         }
         Element::Node(_, _, kids) | Element::TaggedNode(_, _, _, kids) => kids
@@ -3658,6 +3656,33 @@ mod tests {
         assert!(
             !frame.contains("48;2;"),
             "no bg backfilled without a root bg: {frame:?}"
+        );
+    }
+
+    /// `Ui.gridColumns` sets the minimum column width of a terminal grid: 640 px
+    /// on a 60-column terminal is 30 cells, so two cells per row.
+    #[test]
+    fn grid_columns_sets_the_terminal_column_floor() {
+        use crate::ui::helpers::ui_grid_columns_;
+        let cell = |s: &str| -> Element<()> { node(vec![], vec![Element::Text(s.into())]) };
+        let g: Element<()> = node(
+            vec![
+                Attribute::AttrStyle("__grid".into(), "true".into()),
+                ui_grid_columns_(640),
+            ],
+            vec![cell("G1"), cell("G2"), cell("G3"), cell("G4")],
+        );
+        let frame = element_to_cells(&g, 60, 24);
+        let mut lines = frame.split("\r\n");
+        let first = lines.next().unwrap_or("");
+        let second = lines.next().unwrap_or("");
+        assert!(
+            first.contains("G1") && first.contains("G2") && !first.contains("G3"),
+            "two cells on row 0: {first:?}"
+        );
+        assert!(
+            second.contains("G3") && second.contains("G4"),
+            "the next two on row 1: {second:?}"
         );
     }
 

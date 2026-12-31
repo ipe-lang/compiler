@@ -358,13 +358,17 @@ mod tests {
         }
     }
 
-    /// No bidi control or line separator a program spells reaches a line, under every style.
+    /// No format character a program spells (bidi control, separator,
+    /// zero-width space, TAG, ...) reaches a line, under every style; an emoji
+    /// ZWJ sequence does, whole.
     ///
     /// CI job `runtime-full-features-run`.
     #[test]
     fn bidi_override_never_reaches_a_line() -> Result<(), String> {
-        use super::super::cell::BIDI_AND_SEPARATOR_HAZARDS;
-        for c in BIDI_AND_SEPARATOR_HAZARDS.iter().flat_map(Clone::clone) {
+        use super::super::cell::is_display_hazard;
+        let format_hazards =
+            (char::MIN..=char::MAX).filter(|c| is_display_hazard(*c) && !c.is_control());
+        for c in format_hazards {
             let view = cli_text_::<()>(format!("a{c}b"));
             for surface in all_surfaces() {
                 let out = write_frame(&view, &surface, &mut LineState::new());
@@ -375,6 +379,17 @@ mod tests {
                         u32::from(c)
                     ));
                 }
+            }
+        }
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let view = cli_text_::<()>(format!("a{family}b"));
+        for surface in all_surfaces() {
+            let out = write_frame(&view, &surface, &mut LineState::new());
+            let text = String::from_utf8(out).map_err(|e| e.to_string())?;
+            if !text.contains(&format!("a{family}b")) {
+                return Err(format!(
+                    "the family emoji split under {surface:?}: {text:?}"
+                ));
             }
         }
         Ok(())
