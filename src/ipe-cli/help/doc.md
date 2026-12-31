@@ -12,7 +12,7 @@ ipe doc [list | serve | check | <key> | <Module.Name>] [<path>]
 
 ## Subcommands
 
-- `list` — list all stdlib, project and dependency modules (one per line; `--list` is a deprecated alias)
+- `list` — list all stdlib, project and dependency modules (one per line; `--list` is a deprecated alias); without `--plain` or `--json` it also names every guide, topic, idiom and language construct page
 - `serve` — build the HTML site and preview it on loopback
 - `check` — verify doc-comment coverage for project modules (stdlib is exempt)
 

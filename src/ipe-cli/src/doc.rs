@@ -3643,6 +3643,10 @@ fn list_modules(
                 let _ = writeln!(body, "{GUTTER}  {line}");
             }
 
+            let index = build_index()?;
+            let bundle = build_doc_bundle_over(&index, &DocsOverlay::Embedded)?;
+            let learn = learn_section(&bundle);
+
             if !port_layer_names.is_empty() {
                 body.push('\n');
                 let _ = writeln!(
@@ -3659,6 +3663,8 @@ fn list_modules(
                     let _ = writeln!(body, "{GUTTER}  {line}");
                 }
             }
+            body.push('\n');
+            body.push_str(&learn);
             // Module names come from project source: sanitise before framing.
             Screen::new(Stream::Stdout)
                 .guttered(crate::style::TerminalSafe::sanitize(&body).as_str())
@@ -3666,6 +3672,61 @@ fn list_modules(
         }
     }
     Ok(())
+}
+
+/// The page kinds written to be read, in the order a newcomer reads them, each
+/// with its label and site section.
+fn curated_sections() -> [(DocKind, &'static str, NavSection); 4] {
+    use crate::text;
+    [
+        (DocKind::Guide, text::site_guides(), NavSection::Guide),
+        (DocKind::Topic, text::site_topics(), NavSection::Topic),
+        (DocKind::Idiom, text::site_idioms(), NavSection::Idiom),
+        (
+            DocKind::Construct,
+            text::site_constructs(),
+            NavSection::Construct,
+        ),
+    ]
+}
+
+/// The widest line of page names the human listing wraps to.
+const LEARN_LINE_CHARS: usize = 72;
+
+/// The curated pages of `bundle`, for the human `ipe doc list`: each kind's
+/// names, wrapped, under the term that opens one of them.
+fn learn_section(bundle: &DocBundle) -> String {
+    use crate::style::GUTTER;
+
+    let mut out = String::new();
+    for (kind, label, _) in curated_sections() {
+        let keys: Vec<&str> = bundle
+            .entries_for_kind(kind)
+            .map(|entry| entry.key.as_str())
+            .collect();
+        if keys.is_empty() {
+            continue;
+        }
+        let _ = writeln!(
+            out,
+            "{GUTTER}{label} ({}), open one with `ipe doc {}:<name>`:\n",
+            keys.len(),
+            kind.prefix()
+        );
+        let mut line = String::new();
+        for key in keys {
+            if !line.is_empty() && line.len() + 2 + key.len() > LEARN_LINE_CHARS {
+                let _ = writeln!(out, "{GUTTER}  {line}");
+                line.clear();
+            }
+            if !line.is_empty() {
+                line.push_str("  ");
+            }
+            line.push_str(key);
+        }
+        let _ = writeln!(out, "{GUTTER}  {line}\n");
+    }
+    out
 }
 
 /// The `--plain` module listing: one name per line, each a terminal-inert single line, since a
@@ -5212,7 +5273,7 @@ const READING_HINT: &[&str] = &[
     "  ipe doc guide:getting-started   the first guide",
     "  ipe doc <word>                  a name, or the closest pages to a word",
     "  ipe doc Ipe.List                one module's page",
-    "  ipe doc list                    every module",
+    "  ipe doc list                    every guide and module",
 ];
 
 /// Print [`READING_HINT`] on stdout.
@@ -7877,29 +7938,7 @@ fn render_curated_kind_indexes(
     chrome: &PageChrome,
 ) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    let curated = [
-        (
-            crate::doc_bundle::DocKind::Guide,
-            crate::text::site_guides(),
-            NavSection::Guide,
-        ),
-        (
-            crate::doc_bundle::DocKind::Topic,
-            crate::text::site_topics(),
-            NavSection::Topic,
-        ),
-        (
-            crate::doc_bundle::DocKind::Idiom,
-            crate::text::site_idioms(),
-            NavSection::Idiom,
-        ),
-        (
-            crate::doc_bundle::DocKind::Construct,
-            crate::text::site_constructs(),
-            NavSection::Construct,
-        ),
-    ];
-    for (kind, label, nav) in curated {
+    for (kind, label, nav) in curated_sections() {
         let header = render_header(nav, "../", chrome);
         let mut body = format!("<h1>{}</h1>\n", html::escape(label));
         let mut entries: Vec<&crate::doc_bundle::DocEntry> =
@@ -8325,6 +8364,29 @@ mod tests {
         IO_BUDGET as DOC_SERVE_IO_BUDGET, REFUSED_HOST_BODY as DOC_SERVE_REFUSED_HOST_BODY,
         REQUEST_HEAD_CAP as DOC_SERVE_REQUEST_HEAD_CAP, Status,
     };
+
+    /// The human listing names every curated page under its kind's term.
+    #[test]
+    fn the_learn_block_names_every_curated_page() {
+        let index = build_index().expect("the content index builds");
+        let bundle =
+            build_doc_bundle_over(&index, &DocsOverlay::Embedded).expect("the doc bundle builds");
+        let section = learn_section(&bundle);
+        let listed: BTreeSet<&str> = section.split_whitespace().collect();
+        for (kind, _, _) in curated_sections() {
+            let term = format!("ipe doc {}:<name>", kind.prefix());
+            assert!(section.contains(&term), "no `{term}` header:\n{section}");
+            for entry in bundle.entries_for_kind(kind) {
+                assert!(
+                    listed.contains(entry.key.as_str()),
+                    "{}:{} is not listed",
+                    kind.prefix(),
+                    entry.key
+                );
+            }
+        }
+        assert!(listed.contains("getting-started"), "{section}");
+    }
 
     /// The doc site over `pages` under the preview's headers.
     fn doc_site(pages: &BTreeMap<String, String>) -> DocSite<'_> {
