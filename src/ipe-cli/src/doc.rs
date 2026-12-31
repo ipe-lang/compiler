@@ -478,11 +478,10 @@ fn parse_doc_with(rest: &[String], notice: &mut dyn FnMut(&str)) -> Result<DocMo
 /// [`CliError::Usage`] naming the [`QueryRefusal`] of a lookup or module term.
 fn route_term(raw: &str, generate_flags: bool) -> Result<Sub, CliError> {
     match TermShape::of(raw.trim(), generate_flags) {
-        TermShape::Operator
-        | TermShape::Qualified
-        | TermShape::LintRule
-        | TermShape::Member
-        | TermShape::Word => parsed_term(raw).map(Sub::Lookup),
+        TermShape::Operator | TermShape::Qualified | TermShape::Member | TermShape::Word => {
+            parsed_term(raw).map(Sub::Lookup)
+        }
+        TermShape::LintRule(rule) => lint_rule_term(rule).map(Sub::Lookup),
         TermShape::Token(token) => token_term(token).map(Sub::Lookup),
         TermShape::Module => DocQuery::parse(raw).map(Sub::Query).map_err(query_refused),
         TermShape::Path => Ok(Sub::Generate),
@@ -497,6 +496,16 @@ fn route_term(raw: &str, generate_flags: bool) -> Result<Sub, CliError> {
 fn token_term(token: SyntaxToken) -> Result<LookupTerm, CliError> {
     let kind = DocKind::Construct.prefix();
     parsed_term(&format!("{kind}:{}", token.construct))
+}
+
+/// The lookup a finding's `lint/<rule>` label opens: the rule's page.
+///
+/// # Errors
+/// [`CliError::Usage`] naming the [`QueryRefusal`]; unreachable for a shipped
+/// rule, whose name is a plain key.
+fn lint_rule_term(rule: &str) -> Result<LookupTerm, CliError> {
+    let kind = DocKind::Lint.prefix();
+    parsed_term(&format!("{kind}:{rule}"))
 }
 
 /// A lookup term parsed into its [`LookupTerm`], the key part of a `kind:key`
@@ -1267,10 +1276,6 @@ fn run_doc_lookup_with_fuzzy(
 /// The error for a query that named no entry: [`CliError::DocNotFound`] with the entries of any
 /// kind that rank closest to it.
 ///
-/// A shipped lint rule's spelling ([`TermShape::LintRule`]) ranks like any
-/// other query; its headline, not a listed entry, names the pages that
-/// describe the rule ([`crate::doc_search::MissShape::LintRule`]).
-///
 /// Under a machine format it is written as the machine error envelope instead of the human frame.
 fn doc_miss(query: &DocQuery, bundle: &DocBundle, format: OutputFormat) -> CliError {
     miss_error(
@@ -1330,7 +1335,8 @@ fn rerun_term(entry: &DocEntry, stdlib_modules: &[String]) -> String {
         | DocKind::Idiom
         | DocKind::Topic
         | DocKind::Guide
-        | DocKind::Cli => false,
+        | DocKind::Cli
+        | DocKind::Lint => false,
     };
     if bare {
         entry.key.clone()
@@ -7911,7 +7917,7 @@ const fn nav_section_for(kind: crate::doc_bundle::DocKind) -> NavSection {
         DocKind::Topic => NavSection::Topic,
         DocKind::Idiom => NavSection::Idiom,
         DocKind::Construct => NavSection::Construct,
-        DocKind::Diagnostic => NavSection::Diagnostic,
+        DocKind::Diagnostic | DocKind::Lint => NavSection::Diagnostic,
         DocKind::Cli => NavSection::Cli,
         DocKind::Module | DocKind::Symbol => NavSection::Reference,
     }
@@ -8024,6 +8030,7 @@ fn render_entry_pages(
         DocKind::Topic,
         DocKind::Idiom,
         DocKind::Construct,
+        DocKind::Lint,
     ];
     for kind in kinds {
         for entry in bundle.entries_for_kind(kind) {
@@ -9778,59 +9785,27 @@ mod tests {
         );
     }
 
+    /// Every shipped rule's two spellings open its own page, in every build of
+    /// the bundle: a finding's `lint/<rule>` label never misses.
     #[test]
-    fn a_miss_lists_only_rerun_terms_under_every_format() {
+    fn every_lint_rule_label_opens_its_page() {
+        let index = build_index().expect("the doc index builds");
         let bundle = build_doc_bundle(&repo_overlay()).expect("the doc bundle builds");
-        let query = DocQuery::parse("pipelin").expect("a valid query");
-        let ranked = crate::doc_search::rank(bundle.all_entries(), bundle.all_aliases(), &query);
-        let err = miss_error("pipelin", &ranked, OutputFormat::Human);
-        assert!(
-            matches!(err, CliError::DocNotFound { .. }),
-            "a human miss stays the typed error: {err:?}"
-        );
-        let CliError::DocNotFound { miss } = err else {
-            return;
-        };
-        assert!(!miss.hits.is_empty());
-        let modules = stdlib_module_names();
-        for (hit, entry) in miss.hits.iter().zip(&ranked.entries) {
-            assert_eq!(hit.term.as_str(), rerun_term(entry, &modules));
-        }
-        assert!(matches!(
-            miss_error("pipelin", &ranked, OutputFormat::Plain),
-            CliError::DiagnosticJsonEmitted
-        ));
-    }
-
-    /// A shipped lint rule's spelling misses with exactly the ranking's own
-    /// entries and closeness: the pointer to the rule's pages is its headline,
-    /// never an entry the ranking did not list nor a closeness it did not
-    /// reach.
-    #[test]
-    fn a_lint_rule_miss_lists_only_what_the_ranking_found() {
-        let bundle = build_doc_bundle(&repo_overlay()).expect("the doc bundle builds");
-        let modules = stdlib_module_names();
-        for raw in ["lint/prefer-pipeline", "lint:prefer-pipeline"] {
-            let query = DocQuery::parse(raw).expect("a valid query");
-            let ranked =
-                crate::doc_search::rank(bundle.all_entries(), bundle.all_aliases(), &query);
-            let err = doc_miss(&query, &bundle, OutputFormat::Human);
-            assert!(
-                matches!(err, CliError::DocNotFound { .. }),
-                "{raw}: a lint-rule miss is the typed doc miss: {err:?}"
-            );
-            let CliError::DocNotFound { miss } = err else {
-                return;
-            };
-            assert_eq!(miss.shape, crate::doc_search::MissShape::LintRule, "{raw}");
-            assert_eq!(miss.closeness, ranked.closeness, "{raw}");
-            assert_eq!(miss.hits.len(), ranked.entries.len(), "{raw}");
-            for (hit, entry) in miss.hits.iter().zip(&ranked.entries) {
-                assert_eq!(hit.term.as_str(), rerun_term(entry, &modules), "{raw}");
+        for rule in ipe_lint::RULES {
+            for raw in [format!("lint/{}", rule.name), format!("lint:{}", rule.name)] {
+                let routed = route_term(&raw, false);
+                assert!(
+                    matches!(
+                        &routed,
+                        Ok(Sub::Lookup(lookup)) if matches!(
+                            resolve_term(&bundle, &index, lookup),
+                            Ok(Hit::Bundled(entry))
+                                if entry.kind == DocKind::Lint && entry.key == rule.name
+                        )
+                    ),
+                    "{raw} opens the rule's page"
+                );
             }
-            let headline = crate::text::doc_miss_headline(&miss).to_string();
-            assert!(headline.contains("`ipe lint --help`"), "{headline}");
-            assert!(headline.contains("`ipe doc guide:lint`"), "{headline}");
         }
     }
 
@@ -12763,7 +12738,7 @@ serve app
         let bundle = build_doc_bundle(&repo_overlay()).expect("bundle");
         let site = render_site_for_serve(&docs, &bundle);
 
-        for kind in [DocKind::Diagnostic, DocKind::Cli] {
+        for kind in [DocKind::Diagnostic, DocKind::Cli, DocKind::Lint] {
             let mut count = 0usize;
             for entry in bundle.entries_for_kind(kind) {
                 let key = entry_page_key(kind, &entry.key).expect("kind has per-entry pages");

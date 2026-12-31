@@ -13,6 +13,7 @@
 //! Ranking entries against a free-text `ipe doc` term is
 //! [`crate::doc_search`]'s job; this module only holds and resolves them.
 
+use crate::text;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fmt;
@@ -172,9 +173,24 @@ impl OverlayBudget {
     }
 }
 
+/// The Markdown body of one lint rule's page, generated from its registry row.
+fn lint_rule_page(rule: &ipe_lint::RuleInfo) -> String {
+    let fix = match rule.fixability {
+        ipe_lint::Fixability::Fixable => text::msg::doc_lint_rule_fixable(),
+        ipe_lint::Fixability::NotFixable(reason) => text::msg::doc_lint_rule_not_fixable(&reason),
+    };
+    text::msg::doc_lint_rule_page(
+        &rule.summary,
+        &rule.default_severity.word(),
+        &fix,
+        &rule.name,
+    )
+    .to_string()
+}
+
 // == DocKind ==================================================================
 
-/// The eight documentation kinds. Each kind has its own lookup namespace.
+/// The nine documentation kinds. Each kind has its own lookup namespace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DocKind {
     /// A stdlib module (e.g. `Ipe.List`).
@@ -193,6 +209,8 @@ pub enum DocKind {
     Guide,
     /// A CLI subcommand (e.g. `build`).
     Cli,
+    /// A shipped `ipe lint` rule (e.g. `prefer-pipeline`).
+    Lint,
 }
 
 impl DocKind {
@@ -208,6 +226,7 @@ impl DocKind {
             Self::Topic => "topic",
             Self::Guide => "guide",
             Self::Cli => "cli",
+            Self::Lint => "lint",
         }
     }
 
@@ -224,6 +243,7 @@ impl DocKind {
             "topic" => Some(Self::Topic),
             "guide" => Some(Self::Guide),
             "cli" => Some(Self::Cli),
+            "lint" => Some(Self::Lint),
             _ => None,
         }
     }
@@ -343,6 +363,19 @@ impl DocBundle {
                 src.key.clone(),
                 TerminalLine::sanitize(&src.title),
                 TerminalSafe::sanitize(&src.body),
+                None,
+            )?;
+        }
+
+        // One page per shipped rule, so every `lint/<rule>` a finding prints
+        // opens and no rule can ship without a page.
+        for rule in ipe_lint::RULES {
+            insert_entry(
+                &mut maps,
+                DocKind::Lint,
+                rule.name.to_owned(),
+                TerminalLine::sanitize(rule.summary),
+                TerminalSafe::sanitize(&lint_rule_page(rule)),
                 None,
             )?;
         }
@@ -532,7 +565,7 @@ impl BundleSource {
 /// A typed error produced during bundle build or reference resolution.
 #[derive(Debug)]
 pub enum BundleError {
-    /// A `kind:` prefix is not one of the eight known kinds.
+    /// A `kind:` prefix is not one of the nine known kinds.
     UnknownKind(String),
     /// A known kind has no entry for `key`.
     UnknownKey { kind: DocKind, key: String },
@@ -565,7 +598,7 @@ impl fmt::Display for BundleError {
             Self::UnknownKind(prefix) => write!(
                 f,
                 "unknown doc kind `{prefix}` \
-                 (want: module, symbol, diagnostic, construct, idiom, topic, guide, cli)"
+                 (want: module, symbol, diagnostic, construct, idiom, topic, guide, cli, lint)"
             ),
             Self::UnknownKey { kind, key } => {
                 write!(f, "no `{kind}` entry for key `{key}`")
