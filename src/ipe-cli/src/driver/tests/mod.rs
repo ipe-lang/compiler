@@ -2035,6 +2035,19 @@ fn is_s_lib_path_refusal<T>(result: &Result<T, CliError>) -> bool {
     )
 }
 
+/// A publish or audit refuses even the kinds a build compiles, so the refusal
+/// says what to do for publishing, not only for building.
+#[test]
+fn the_not_compiled_refusal_says_how_to_publish() {
+    let refused = PackageSourceSet::read(&path_dependent_project().manifest_path());
+    let shown = refused.map_or_else(|e| e.to_string(), |_| String::new());
+    assert!(
+        shown.contains("To publish or audit, copy its modules")
+            && shown.contains("remove `s-lib` from `dependencies`"),
+        "names the publish remedy: {shown}"
+    );
+}
+
 /// The package source set is not assembled for a manifest that declares a
 /// dependency: no compiled dependency stands behind it.
 #[test]

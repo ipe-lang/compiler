@@ -1823,7 +1823,7 @@ package.ipe: `{name}` is already in `rustDependencies` as an entry other than `r
 
 ## dependency-not-compiled
 
-package.ipe declares the {kind} dependency `{name}`, but ipe does not compile that kind of dependency here yet, so this package cannot build. Building, checking, testing and linting compile `dep` and `depPath` libraries; publishing and auditing compile none yet. Declare the library with `dep` or `depPath`, or copy its modules into this package's `src/` and remove `{name}` from `dependencies`.
+package.ipe declares the {kind} dependency `{name}`, but ipe does not compile that kind of dependency here yet, so this package cannot build. Building, checking, testing and linting compile `dep` and `depPath` libraries; publishing and auditing compile none yet. To build, declare the library with `dep` or `depPath`. To publish or audit, copy its modules into this package's `src/` and remove `{name}` from `dependencies`.
 
 ## dependency-missing
 
