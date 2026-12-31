@@ -4229,23 +4229,31 @@ fn triple_string_help(defect: TripleStringDefect) -> Vec<HelpLine> {
     }
 }
 
+/// The help for an unbound value, naming `Maybe` when it spells another
+/// language's absent value.
+fn unbound_value_help(
+    name: &str,
+    suggestions: &Candidates,
+    exporters: &[StdlibHome],
+) -> Vec<HelpLine> {
+    let mut lines = value_not_found_help(name, suggestions, exporters);
+    if matches!(name, "null" | "nil" | "undefined" | "None") {
+        lines.push(HelpLine::Note(
+            "there is no `null`: a value that may be missing is a `Maybe`, written \
+             `Nothing` or `Just x`"
+                .into(),
+        ));
+    }
+    lines
+}
+
 fn name_help(msg: &NameError) -> Vec<HelpLine> {
     match msg {
         NameError::ValueNotFound {
             name,
             suggestions,
             exporters,
-        } => {
-            let mut lines = value_not_found_help(name, suggestions, exporters);
-            if matches!(&**name, "null" | "nil" | "undefined" | "None") {
-                lines.push(HelpLine::Note(
-                    "there is no `null`: a value that may be missing is a `Maybe`, written \
-                     `Nothing` or `Just x`"
-                        .into(),
-                ));
-            }
-            lines
-        }
+        } => unbound_value_help(name, suggestions, exporters),
         NameError::TypeNotFound { suggestions, .. }
         | NameError::ConstructorNotFound { suggestions, .. }
         | NameError::UnknownModule { suggestions, .. }

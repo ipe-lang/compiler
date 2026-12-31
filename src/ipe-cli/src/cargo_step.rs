@@ -1050,7 +1050,7 @@ fn establish_lock(
 ///
 /// # Errors
 /// The refusals of [`crate::toolchain::require_floor`] and [`establish_lock`].
-pub(crate) fn lock_handover(
+pub fn lock_handover(
     cargo: &CargoBin,
     crate_dir: &OwnedDir,
     verbosity: Verbosity,
@@ -1589,7 +1589,7 @@ pub fn gate_metadata(crate_dir: &Path, scratch: &Path) -> Result<Captured, CliEr
         )
     })?;
     let cargo = found.as_path();
-    let mut metadata = Command::new(cargo);
+    let mut metadata = Command::new(&cargo);
     metadata
         .args(["metadata", "--format-version", "1", "--manifest-path"])
         .arg(crate_dir.join("Cargo.toml"))
@@ -1600,7 +1600,7 @@ pub fn gate_metadata(crate_dir: &Path, scratch: &Path) -> Result<Captured, CliEr
         crate::remote_ingest::RESOLUTION_LIMITS,
         LocalSource::SupplyChainScan,
     )
-    .map_err(|e| local_run_error(cargo, e))
+    .map_err(|e| local_run_error(&cargo, e))
 }
 
 impl LockEnv<'_> {

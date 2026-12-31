@@ -113,10 +113,8 @@ fn emitted_root_clippy_toml(target: Target, dep: Option<RuntimeDep>) -> Option<S
 }
 
 /// A dependency-model runtime for the fixture emit.
-fn dep() -> Option<RuntimeDep> {
-    Some(RuntimeDep::bundled(RuntimeContentId::from_digest_bytes(
-        [0; 16],
-    )))
+const fn dep() -> RuntimeDep {
+    RuntimeDep::bundled(RuntimeContentId::from_digest_bytes([0; 16]))
 }
 
 /// The custom cfg names `build_rs` declares through `cargo::rustc-check-cfg`.
@@ -192,7 +190,7 @@ fn wasm_vendored_emit_carries_runtime_clippy_toml() {
 #[test]
 fn dep_model_emits_carry_no_root_clippy_toml() {
     for target in [Target::Native, Target::WasmClient] {
-        let got = emitted_root_clippy_toml(target, dep());
+        let got = emitted_root_clippy_toml(target, Some(dep()));
         assert!(
             got.is_none(),
             "a dependency-model emit must not add a root clippy.toml"
@@ -246,7 +244,7 @@ fn vendored_crate_root_carries_every_runtime_root_cfg_attr() {
 fn dependency_model_emit_carries_no_root_build_script_or_attr() {
     let required = required_root_attrs();
     for target in [Target::Native, Target::WasmClient] {
-        let files = emitted_files(target, dep());
+        let files = emitted_files(target, Some(dep()));
         assert!(
             !files.contains_key("build.rs"),
             "a {target:?} dependency-model emit must not add a root build.rs"

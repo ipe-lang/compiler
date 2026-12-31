@@ -887,7 +887,7 @@ impl Reader<'_> {
         for (fname, value) in record {
             let name = self.text(fname.value);
             match self.table_field(fname.span, name, &PACKAGE_FIELDS, |got, expected| {
-                text::msg::manifest_read_unknown_package_field(got, expected)
+                text::msg::manifest_read_unknown_package_field(&got, &expected)
             })? {
                 PackageField::Name => fields.name = Some(self.read_package_name(value)?),
                 PackageField::Version => {
@@ -957,7 +957,7 @@ impl Reader<'_> {
                 ));
             }
             match self.table_field(fname.span, name, &CAPABILITIES_FIELDS, |got, expected| {
-                text::msg::manifest_read_unknown_capabilities_field(got, expected)
+                text::msg::manifest_read_unknown_capabilities_field(&got, &expected)
             })? {
                 CapabilitiesField::Declares => {
                     fields.capabilities = self.read_capability_set(value)?;
@@ -976,7 +976,7 @@ impl Reader<'_> {
         for (fname, value) in self.expect_record(expr)? {
             let name = self.text(fname.value);
             match self.table_field(fname.span, name, &BUILD_FIELDS, |got, expected| {
-                text::msg::manifest_read_unknown_build_field(got, expected)
+                text::msg::manifest_read_unknown_build_field(&got, &expected)
             })? {
                 BuildField::Database => fields.driver = Some(self.read_database(value)?),
                 BuildField::Static => fields.static_build = Some(self.expect_bool(value)?),
@@ -1398,7 +1398,7 @@ impl Reader<'_> {
         for (fname, value) in self.expect_record(expr)? {
             let name = self.text(fname.value);
             match self.table_field(fname.span, name, &WRAPPER_FIELDS, |got, expected| {
-                text::msg::manifest_read_unknown_wrapper_field(got, expected)
+                text::msg::manifest_read_unknown_wrapper_field(&got, &expected)
             })? {
                 WrapperField::Path => path = Some(self.expect_string(value)?),
                 WrapperField::Expose => expose = self.expect_string_list(value)?,
@@ -1426,7 +1426,7 @@ impl Reader<'_> {
         for (fname, value) in self.expect_record(expr)? {
             let name = self.text(fname.value);
             match self.table_field(fname.span, name, &DELIVERY_FIELDS, |got, expected| {
-                text::msg::manifest_read_unknown_delivery_field(got, expected)
+                text::msg::manifest_read_unknown_delivery_field(&got, &expected)
             })? {
                 DeliveryField::Ships => config.set_ships(self.read_ships(value)?),
                 DeliveryField::Desktop => config.desktop = self.read_desktop(value)?,
@@ -1600,7 +1600,7 @@ impl Reader<'_> {
         for (fname, value) in self.expect_record(expr)? {
             let name = self.text(fname.value);
             match self.table_field(fname.span, name, &DESKTOP_FIELDS, |got, expected| {
-                text::msg::manifest_read_unknown_desktop_field(got, expected)
+                text::msg::manifest_read_unknown_desktop_field(&got, &expected)
             })? {
                 DesktopField::Title => d.title = self.expect_string(value)?,
                 DesktopField::Width => d.width = self.expect_positive_int(value, "width")?,
@@ -1616,7 +1616,7 @@ impl Reader<'_> {
         for (fname, value) in self.expect_record(expr)? {
             let name = self.text(fname.value);
             match self.table_field(fname.span, name, &MOBILE_FIELDS, |got, expected| {
-                text::msg::manifest_read_unknown_mobile_field(got, expected)
+                text::msg::manifest_read_unknown_mobile_field(&got, &expected)
             })? {
                 MobileField::BundleId => m.bundle_id = Some(self.bundle_id_field(value)?),
                 MobileField::Orientation => m.orientation = self.read_orientation(value)?,
@@ -1633,7 +1633,7 @@ impl Reader<'_> {
         for (fname, value) in self.expect_record(expr)? {
             let name = self.text(fname.value);
             match self.table_field(fname.span, name, &PUSH_FIELDS, |got, expected| {
-                text::msg::manifest_read_unknown_push_field(got, expected)
+                text::msg::manifest_read_unknown_push_field(&got, &expected)
             })? {
                 PushField::Apns => apns = Some(self.read_apns(value)?),
                 PushField::Fcm => fcm = Some(self.read_fcm(value)?),
@@ -1667,7 +1667,7 @@ impl Reader<'_> {
         for (fname, value) in self.expect_record(expr)? {
             let key = self.text(fname.value);
             match self.table_field(fname.span, key, &FCM_FIELDS, |got, expected| {
-                text::msg::manifest_read_unknown_fcm_field(got, expected)
+                text::msg::manifest_read_unknown_fcm_field(&got, &expected)
             })? {
                 FcmField::ProjectId => {
                     project_id = Some(self.fcm_field(value, key, FcmProjectId::parse)?);
@@ -1747,7 +1747,7 @@ impl Reader<'_> {
         for (fname, value) in self.expect_record(expr)? {
             let name = self.text(fname.value);
             match self.table_field(fname.span, name, &BROWSER_FIELDS, |got, expected| {
-                text::msg::manifest_read_unknown_browser_field(got, expected)
+                text::msg::manifest_read_unknown_browser_field(&got, &expected)
             })? {
                 BrowserField::BasePath => {
                     let raw = self.expect_string(value)?;
@@ -1810,7 +1810,7 @@ impl Reader<'_> {
         for (fname, value) in self.expect_record(expr)? {
             let name = self.text(fname.value);
             match self.table_field(fname.span, name, &WASM_FIELDS, |got, expected| {
-                text::msg::manifest_read_unknown_wasm_field(got, expected)
+                text::msg::manifest_read_unknown_wasm_field(&got, &expected)
             })? {
                 WasmField::Mode => mode = Some(self.read_wasm_mode(value)?),
                 WasmField::Entry => entry = Some(self.expect_string(value)?),
@@ -1885,7 +1885,7 @@ impl Reader<'_> {
                 ));
             }
             match self.table_field(fname.span, key, &PROGRAM_FIELDS, |got, expected| {
-                text::msg::manifest_read_unknown_program_field(got, expected)
+                text::msg::manifest_read_unknown_program_field(&got, &expected)
             })? {
                 ProgramField::Name => name = Some(self.read_program_name(value)?),
                 ProgramField::Entry => entry = Some(self.expect_string(value)?),

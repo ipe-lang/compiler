@@ -691,7 +691,7 @@ fn admit(
 }
 
 /// The held `src/` and `tests/` of a project; `None` for an absent or non-directory one.
-pub(crate) struct SourceDirs {
+pub struct SourceDirs {
     pub(crate) src: Option<HeldDir>,
     pub(crate) tests: Option<HeldDir>,
 }
@@ -719,7 +719,7 @@ impl SourceDirs {
 }
 
 /// The modules a build reads from disk beside its index dependencies.
-pub(crate) struct DiskModules {
+pub struct DiskModules {
     /// The file of each module of `src/` and `tests/`.
     pub(crate) own: BTreeMap<ModulePath, PathBuf>,
     /// The package, module and file of each `depPath` library module, in walk order.
@@ -733,7 +733,7 @@ pub(crate) struct DiskModules {
 ///
 /// # Errors
 /// [`CliError::SymlinkInSource`] for a link; every other refusal of the walk.
-pub(crate) fn disk_modules(
+pub fn disk_modules(
     dirs: &SourceDirs,
     libraries: &[DepLibrary],
 ) -> Result<DiskModules, CliError> {

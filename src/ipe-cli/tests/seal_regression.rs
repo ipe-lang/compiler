@@ -1155,7 +1155,7 @@ fn assert_refused(name: &str, source: &str, code: &str) {
 }
 
 /// A function over a generic record signature, applied to `__ARG__`.
-const GENERIC_RECORD_MAIN: &str = r#"
+const GENERIC_RECORD_MAIN: &str = r"
 module Main exposing (main)
 
 import Ipe.Io as Io
@@ -1167,7 +1167,7 @@ hitCount stats =
 
 main =
     Io.println (String.fromInt (hitCount __ARG__))
-"#;
+";
 
 /// A generic record signature takes no record that is a runtime struct: the
 /// emitted generic takes a synthesised struct, so `ipe` refuses the call.
@@ -1225,7 +1225,7 @@ main =
 }
 
 /// A union's generic record field: `__HITS__` picks the instance.
-const BOXED_RECORD_MAIN: &str = r#"
+const BOXED_RECORD_MAIN: &str = r"
 module Main exposing (main)
 
 import Ipe.Io as Io
@@ -1238,7 +1238,7 @@ main =
     case Box { hits = __HITS__, misses = 2, evictions = 0 } of
         Box stats ->
             Io.println (String.fromInt stats.misses)
-"#;
+";
 
 /// A union's generic record field is refused at an instance that makes it a
 /// runtime struct.
@@ -1262,7 +1262,7 @@ fn a_union_generic_record_field_takes_an_ordinary_instance() {
 }
 
 /// A web app whose Model holds every serde leaf a program can name.
-const SERDE_LEAF_MODEL_MAIN: &str = r#"
+const SERDE_LEAF_MODEL_MAIN: &str = r"
 module Main exposing (main)
 
 import Ipe.Decimal exposing (Decimal)
@@ -1342,7 +1342,7 @@ main =
         , routes = []
         , notFound = ()
         }
-"#;
+";
 
 /// Every leaf the compiler admits into a serialised Model has the serde impls
 /// the emitted session store needs.

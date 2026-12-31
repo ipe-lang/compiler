@@ -357,6 +357,7 @@ fn add_then_remove_leaves_both_files_clean() {
 /// `depPath` escape sharing the same name is left untouched, and an index add
 /// that collides with an escape is refused (never overwritten).
 #[test]
+#[allow(clippy::too_many_lines)] // one scenario over one manifest, step by step
 fn add_appends_updates_and_never_overwrites_an_escape() {
     let source = fixture_source("block", "http-extras", "1.2.0", "HttpExtras");
     let sha = hash_source_tree(&source).expect("hash");

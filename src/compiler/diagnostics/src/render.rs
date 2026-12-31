@@ -31,8 +31,8 @@ use core::fmt::Write as _;
 
 use crate::code::{Severity, issue_tracker_url, title};
 use crate::diagnostic::{
-    AppShape, Applicability, ArgCount, AssertedCallRefusal, AssertedCallee, BindingSite,
-    CaseDefect, ClassRefusal, CodecAutoRejection, ConsentError, CtorWithheld, CustomElementRefusal,
+    Applicability, ArgCount, AssertedCallRefusal, AssertedCallee, BindingSite, CaseDefect,
+    ClassRefusal, CodecAutoRejection, ConsentError, CtorWithheld, CustomElementRefusal,
     CustomElementShape, Diagnostic, Expected, ExpectedSet, ExposedFault, ExposingDefect, Feature,
     FfiError, GenericAppEntryReach, HazardRefusal, HeaderDefect, HelpLine, HexDefect, Hint,
     IfDefect, ImportedAs, InterpolationDefect, LetDefect, LookedIn, LowerError, ModuleSpace,

@@ -8299,7 +8299,8 @@ mod tests {
     /// differ, and a jail-only caller never runs unsandboxed.
     #[test]
     fn the_inspector_route_is_the_callers_posture() {
-        let hosts: [(fn() -> ipe_sandbox::Mechanism, Vec<&'static str>); 3] = [
+        type Host = (fn() -> ipe_sandbox::Mechanism, Vec<&'static str>);
+        let hosts: [Host; 3] = [
             (bwrap, vec!["prlimit"]),
             (|| ipe_sandbox::Mechanism::Refused, vec![]),
             (|| ipe_sandbox::Mechanism::Refused, vec!["prlimit"]),

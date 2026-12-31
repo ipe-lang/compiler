@@ -2576,12 +2576,14 @@ pub const fn ir_type_feature_requirement(ty: &IrType) -> Option<RuntimeFeatureId
         // `Connection` render the `dsn` / `external_conn` modules; all three are
         // `#[cfg(feature = "db")]`. The phantom access-mode markers never render
         // standalone but share `Connection`'s gate (fail-closed).
+        // The app pool `Db` renders `ipe_runtime::db::Db`, in the same module.
         IrType::SqlFragment
         | IrType::Dsn
         | IrType::DbLocation
         | IrType::Connection
         | IrType::ConnReadOnly
-        | IrType::ConnReadWrite => Some(RuntimeFeatureId::Db),
+        | IrType::ConnReadWrite
+        | IrType::Db => Some(RuntimeFeatureId::Db),
         // ── `server` — the opaque server-side handles ────────────────────────
         IrType::ServerRequest
         | IrType::ServerResponse
@@ -2598,9 +2600,6 @@ pub const fn ir_type_feature_requirement(ty: &IrType) -> Option<RuntimeFeatureId
         // ── `web` — the Live web app route table ─────────────────────────────
         // `WebReq` is not here: it renders to the ungated `dom::req` module.
         IrType::WebRoute(_) => Some(RuntimeFeatureId::Web),
-        // ── `db` — the app connection pool ───────────────────────────────────
-        // `Db` renders `ipe_runtime::db::Db`, inside the `db`-gated module.
-        IrType::Db => Some(RuntimeFeatureId::Db),
         // ── `async` — the `tea` module (gated on tokio) ──────────────────────
         // The effect carriers render the module's `IpeCmd` / `IpeSub`; their
         // message type is visited by the transitive walk.

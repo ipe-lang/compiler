@@ -2173,19 +2173,23 @@ fn scan_emitted_graph(
 /// The reject for a cargo-deny violation, naming each voided waiver the report
 /// cites.
 fn violation_message(report: &str, reach: &PackageReach) -> String {
+    use std::fmt::Write as _;
+
     let mut message = format!(
         "cargo-deny reported a supply-chain violation over the package's Rust dependency \
          graph:\n{}",
         report.trim()
     );
     for waiver in reach.voided().filter(|waiver| report.contains(waiver.id)) {
-        message.push_str(&format!(
+        // Writing into a `String` cannot fail.
+        let _ = write!(
+            message,
             "\n{id} is waived only for the runtime's own use of `{krate}`; this package's own \
              dependencies reach `{krate}`, so it is judged without the waiver. Drop or replace \
              the dependency that reaches it.",
             id = waiver.id,
             krate = waiver.krate,
-        ));
+        );
     }
     message
 }
@@ -4668,7 +4672,7 @@ mod tests {
             assert!(
                 probed
                     .as_ref()
-                    .is_ok_and(|release| release.config_is_global()),
+                    .is_ok_and(super::super::CargoDenyVersion::config_is_global),
                 "a supported release is read, got {probed:?}"
             );
             clean(&deny);
