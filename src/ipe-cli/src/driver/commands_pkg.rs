@@ -3183,12 +3183,7 @@ fn run_upgrade_binary(
 
     // --dry-run: show the installer command and stop — no version check needed.
     if dry_run {
-        crate::screen::Screen::new(crate::screen::Stream::Stdout)
-            .line(
-                crate::screen::Tone::Text,
-                &format!("would run: {}", installer_command()),
-            )
-            .emit();
+        render_upgrade_dry_run(fmt);
         return Ok(());
     }
 
@@ -3401,6 +3396,27 @@ fn render_upgrade_agents(
         }
         cli_args::OutputFormat::Json => {
             emit_machine(Stream::Stdout, &upgrade_agents_json(outcome));
+        }
+    }
+}
+
+/// Write what `ipe upgrade --dry-run` would run, in the asked format.
+fn render_upgrade_dry_run(format: cli_args::OutputFormat) {
+    use crate::screen::{Screen, Stream, Tone, emit_machine};
+    let command = installer_command();
+    match format {
+        cli_args::OutputFormat::Human => {
+            Screen::new(Stream::Stdout)
+                .line(Tone::Text, &format!("would run: {command}"))
+                .emit();
+        }
+        cli_args::OutputFormat::Plain => {
+            emit_machine(Stream::Stdout, &format!("{command}\n"));
+        }
+        cli_args::OutputFormat::Json => {
+            let payload = cli_args::json::object(&[("wouldRun", cli_args::json::string(&command))]);
+            let record = MachineOutput::ok("ipe.cli.upgrade-dry-run/1", "upgrade", payload);
+            emit_machine(Stream::Stdout, &record.render_json());
         }
     }
 }

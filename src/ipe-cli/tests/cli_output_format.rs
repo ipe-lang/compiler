@@ -1178,6 +1178,31 @@ fn help_upgrade_names_upgrade_hint() {
 
 // ---- refusals under a machine format ---------------------------------------
 
+/// `ipe upgrade --dry-run` under a machine format writes the record alone,
+/// never the human screen.
+#[test]
+fn upgrade_dry_run_under_a_machine_format_is_the_record_alone() {
+    let json = run(&["upgrade", "--dry-run", "--json"]);
+    assert!(json.ok, "stderr: {}", json.stderr);
+    assert_eq!(json.stdout.lines().count(), 1, "{}", json.stdout);
+    let record: serde_json::Value =
+        serde_json::from_str(json.stdout.trim()).expect("one JSON object");
+    assert_eq!(
+        record.get("schema"),
+        Some(&serde_json::Value::from("ipe.cli.upgrade-dry-run/1")),
+        "{}",
+        json.stdout
+    );
+    let would_run = record
+        .pointer("/payload/wouldRun")
+        .and_then(serde_json::Value::as_str)
+        .expect("payload.wouldRun is a string");
+
+    let plain = run(&["upgrade", "--dry-run", "--plain"]);
+    assert!(plain.ok, "stderr: {}", plain.stderr);
+    assert_eq!(plain.stdout, format!("{would_run}\n"));
+}
+
 /// A refusal no command body reaches is still one `ipe.cli.error/1` record on
 /// stderr, never the help page or the human frame.
 #[test]
