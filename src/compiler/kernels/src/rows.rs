@@ -4317,6 +4317,21 @@ impl StdlibKernel {
                 NO_SLOTS,
                 Schemed(&s::HTTP_DO_REQUEST),
             ),
+            Self::HttpRequestBytes => row!(
+                d(
+                    "Http",
+                    "requestBytes",
+                    1,
+                    Pure,
+                    "http_request_bytes",
+                    IpeOrder,
+                ),
+                Some(Capability::Network),
+                None,
+                None,
+                NO_SLOTS,
+                Schemed(&s::HTTP_DO_REQUEST_BYTES),
+            ),
             Self::HttpParseQuery => row!(
                 d("Http", "parseQuery", 1, Pure, "http_parse_query", IpeOrder),
                 PURE,
@@ -4385,6 +4400,21 @@ impl StdlibKernel {
                 None,
                 NO_SLOTS,
                 Schemed(&s::HTTP_WITH_BODY),
+            ),
+            Self::HttpWithBodyBytes => row!(
+                d(
+                    "Http",
+                    "withBodyBytes",
+                    2,
+                    Pure,
+                    "http_with_body_bytes",
+                    IpeOrder,
+                ),
+                PURE,
+                None,
+                None,
+                NO_SLOTS,
+                Schemed(&s::HTTP_WITH_BODY_BYTES),
             ),
             Self::HttpWithHeader => row!(
                 d("Http", "withHeader", 3, Pure, "http_with_header", IpeOrder),

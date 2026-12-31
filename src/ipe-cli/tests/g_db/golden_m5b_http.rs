@@ -101,6 +101,15 @@ fn http_builders() {
     assert_runs_and_matches_oracle("http_builders");
 }
 
+// ── Bytes request and response ────────────────────────────────────────────────
+
+/// `request` and `requestBytes` in one program: the two response records share
+/// their field names, and each converts into its own emitted struct.
+#[test]
+fn http_bytes_request() {
+    assert_runs_and_matches_oracle("http_bytes_request");
+}
+
 // ── HttpMethod ADT surface: value + total pattern match + converters ──────────
 
 /// Exercises the full `HttpMethod` surface that the ADT rewrite (`#343`)

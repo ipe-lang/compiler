@@ -86,7 +86,7 @@ const fn pair_names_match(pairs: &[(&str, HttpFieldTy)], names: &[&str]) -> bool
 /// `HttpRequest` (same names AND same types) still folds — arguably the
 /// sound answer under a purely structural type system.
 pub(super) const HTTP_REQUEST_FIELD_TYPES: &[(&str, HttpFieldTy)] = &[
-    ("body", HttpFieldTy::Str),
+    ("body", HttpFieldTy::Bytes),
     ("headers", HttpFieldTy::StrPairList),
     ("method", HttpFieldTy::HttpMethodAdt),
     ("redirects", HttpFieldTy::RedirectPolicyAdt),
@@ -195,6 +195,9 @@ pub(super) fn ty_matches_http_field(ty: &Ty, expected: HttpFieldTy, interner: &I
                             && ty_matches_http_field(v, HttpFieldTy::Str, interner)
                 )
         }
+        (HttpFieldTy::Bytes, Ty::Con { module, name, args }) => {
+            module.is_empty() && args.is_empty() && interner.resolve(*name) == Some("Bytes")
+        }
         (HttpFieldTy::HttpMethodAdt, Ty::Con { module, name, args }) => {
             module.is_empty() && args.is_empty() && interner.resolve(*name) == Some("HttpMethod")
         }
@@ -247,6 +250,9 @@ pub(super) fn canon_ty_matches_http_field(
                         if canon_ty_matches_http_field(k, HttpFieldTy::Str, interner)
                             && canon_ty_matches_http_field(v, HttpFieldTy::Str, interner)
                 )
+        }
+        (HttpFieldTy::Bytes, canon::Type::Con { home, name, args }) => {
+            home.is_empty() && args.is_empty() && interner.resolve(*name) == Some("Bytes")
         }
         (HttpFieldTy::HttpMethodAdt, canon::Type::Con { home, name, args }) => {
             home.is_empty() && args.is_empty() && interner.resolve(*name) == Some("HttpMethod")
@@ -999,7 +1005,7 @@ pub(super) fn nominal_record_fields(
     };
     Some(match ty {
         IrType::HttpRequest => vec![
-            ("body", IrType::Str),
+            ("body", IrType::Bytes),
             ("headers", str_pairs()),
             ("method", IrType::HttpMethod),
             (

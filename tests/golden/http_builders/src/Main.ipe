@@ -1,9 +1,11 @@
 module Main exposing (main)
 
+import Ipe.Bytes as Bytes exposing (Bytes)
 import Ipe.Duration as Duration
 import Ipe.Http as Http exposing (HttpMethod(..))
 import Ipe.Io as Io
 import Ipe.List
+import Ipe.Maybe as Maybe
 import Ipe.String
 
 
@@ -21,9 +23,9 @@ headerStr pair =
         ( k, v ) -> k ++ ":" ++ v
 
 
-printReq : { body : String, headers : List ( String, String ), method : Http.HttpMethod, redirects : Http.RedirectPolicy, timeout : Int, url : String } -> String
+printReq : { body : Bytes, headers : List ( String, String ), method : Http.HttpMethod, redirects : Http.RedirectPolicy, timeout : Int, url : String } -> String
 printReq req =
-    String.join "\n" [ req.url, String.fromInt req.timeout, req.body, String.join "," (List.map headerStr req.headers) ]
+    String.join "\n" [ req.url, String.fromInt req.timeout, Maybe.withDefault "" (Bytes.toString req.body), String.join "," (List.map headerStr req.headers) ]
 
 
 main =

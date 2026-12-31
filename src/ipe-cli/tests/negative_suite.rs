@@ -3695,6 +3695,38 @@ fn type_record_no_such_field() {
     assert_rejected("type_no_such_field", &src, "IPE-T0012");
 }
 
+/// `Http.withBody` takes a text: a `Bytes` body goes through
+/// `Http.withBodyBytes`.
+#[test]
+fn type_http_with_body_refuses_bytes() {
+    let src = format!(
+        "{HEAD}import Ipe.Bytes as Bytes\nimport Ipe.Http as Http\nimport Ipe.Io as Io\n\n\
+         main =\n    case Http.defaultRequestFromString \"https://example.com\" of\n        \
+         Ok req ->\n            \
+         Io.println (Http.withBody Bytes.empty req).url\n\n        \
+         Err _ ->\n            Io.println \"blocked\"\n"
+    );
+    assert_rejected("type_http_with_body_refuses_bytes", &src, "IPE-T0001");
+}
+
+/// `Http.withBodyBytes` takes `Bytes`: a text body goes through
+/// `Http.withBody`.
+#[test]
+fn type_http_with_body_bytes_refuses_string() {
+    let src = format!(
+        "{HEAD}import Ipe.Http as Http\nimport Ipe.Io as Io\n\n\
+         main =\n    case Http.defaultRequestFromString \"https://example.com\" of\n        \
+         Ok req ->\n            \
+         Io.println (Http.withBodyBytes \"hello\" req).url\n\n        \
+         Err _ ->\n            Io.println \"blocked\"\n"
+    );
+    assert_rejected(
+        "type_http_with_body_bytes_refuses_string",
+        &src,
+        "IPE-T0001",
+    );
+}
+
 /// A server request has no `body` field: the body is bytes, read through
 /// `Server.bodyBytes` or `Server.body`.
 #[test]

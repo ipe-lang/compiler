@@ -182,10 +182,11 @@ pub fn call_has_kernel_special_case(
 
 /// Handle Http kernel calls that require custom argument wrapping.
 ///
-/// Returns `Some(emitted)` for the three network-effect kernels
-/// (`HttpGet` / `HttpPost` / `HttpRequest`), which need a `task_map`
-/// closure that converts `ipe_runtime::HttpResponse` into the synthesised
-/// Ipê record struct for `{body, headers, status}`.
+/// Returns `Some(emitted)` for the network-effect kernels
+/// (`HttpGet` / `HttpPost` / `HttpRequest` / `HttpRequestBytes`), which need a
+/// `task_map` closure that converts the runtime response (`HttpResponse`, or
+/// `HttpBytesResponse` for `requestBytes`) into the synthesised Ipê record
+/// struct for `{body, headers, status}`.
 ///
 /// `HttpParseQuery` returns `IpeResult<IpeError, HashMap<String,String>>`,
 /// which is exactly `Result Error (Dict String String)` — the standard
@@ -196,10 +197,9 @@ pub fn call_has_kernel_special_case(
 /// redaction) live inside the runtime entry points; the emitter only
 /// wraps the response record.
 ///
-/// All three network kernels emit explicit `::<IpeError>` turbofish so
-/// Rust can infer the error channel even when the `Err` arm is discarded.
-/// The closure parameter is typed `|r: ipe_runtime::HttpResponse|` so
-/// the closure's input type is never ambiguous.
+/// Every network kernel emits an explicit `::<IpeError>` turbofish so Rust can
+/// infer the error channel even when the `Err` arm is discarded. The closure
+/// parameter is typed with the runtime response so it is never ambiguous.
 ///
 /// Factored out of `emit_expr_at` to keep that function's stack frame
 /// small (matching the `emit_json_decoder_call` pattern).
@@ -251,6 +251,33 @@ pub fn emit_http_typed_target_builder(
     }
 }
 
+/// The synthesised struct an HTTP response record renders as, selected by the
+/// `body` type: `HttpResponse` and `HttpBytesResponse` share their field names.
+fn http_response_struct(ctx: &EmitCtx, body: IrType) -> DResult<String> {
+    let missing = |what: &str| Diagnostic::CompilerBug {
+        where_: "ipe_backend_rust::emit_http_call",
+        detail: format!(
+            "no synthesised struct for the HTTP response record {{body, headers, status}}: \
+             {what}; the lowerer must surface the response record type before emission"
+        ),
+    };
+    let key: Vec<String> = vec!["body".to_owned(), "headers".to_owned(), "status".to_owned()];
+    let headers = IrType::Dict(Box::new(IrType::Str), Box::new(IrType::Str));
+    let mut shape = std::collections::BTreeMap::new();
+    for (name, ty) in [
+        ("body", body),
+        ("headers", headers),
+        ("status", IrType::Int),
+    ] {
+        let sym = ctx.interner.lookup(name).ok_or_else(|| missing(name))?;
+        shape.insert(sym, ty);
+    }
+    let found = ctx
+        .record_struct_by_key(&key, Some(&shape))
+        .map_err(|_| missing("no struct admits the shape"))?;
+    Ok(found.name.clone())
+}
+
 #[inline(never)]
 pub fn emit_http_call(
     ctx: &EmitCtx,
@@ -260,7 +287,7 @@ pub fn emit_http_call(
     child: u16,
     generics: GenericScope,
 ) -> DResult<Option<String>> {
-    // The three network kernels plus the three typed-target builders need
+    // The network kernels plus the three typed-target builders need
     // special treatment: all carry an error channel that appears only in the
     // `Result Error _` / `Task Error _` result, so Rust cannot infer the `E`
     // type parameter when the `Err` arm is discarded. Each is emitted with an
@@ -273,31 +300,30 @@ pub fn emit_http_call(
     {
         return Ok(Some(emitted));
     }
-    let Callee::Kernel(k @ (KernelFn::HttpGet | KernelFn::HttpPost | KernelFn::HttpRequest)) =
-        callee
+    let Callee::Kernel(
+        k @ (KernelFn::HttpGet
+        | KernelFn::HttpPost
+        | KernelFn::HttpRequest
+        | KernelFn::HttpRequestBytes),
+    ) = callee
     else {
         return Ok(None);
     };
 
-    // Resolve the synthesised struct name for the HttpResponse field set
-    // {body, headers, status}. The field set is sorted alphabetically;
-    // these three names are already in alphabetical order.
-    let resp_key: Vec<String> = vec!["body".to_owned(), "headers".to_owned(), "status".to_owned()];
-    let resp_struct =
-        ctx.record_struct_by_key(&resp_key, None)
-            .map_err(|_| Diagnostic::CompilerBug {
-                where_: "ipe_backend_rust::emit_http_call",
-                detail: "no synthesised struct for HttpResponse fieldset {body, headers, status}; \
-                     the lowerer must surface the HttpResponse record type before emission"
-                    .to_owned(),
-            })?;
-    let resp_name = &resp_struct.name;
+    // The runtime response the call resolves to, and the `body` type that
+    // selects the synthesised struct it converts into.
+    let (runtime_resp, body_ty) = if matches!(k, KernelFn::HttpRequestBytes) {
+        ("HttpBytesResponse", IrType::Bytes)
+    } else {
+        ("HttpResponse", IrType::Str)
+    };
+    let resp_name = http_response_struct(ctx, body_ty)?;
 
-    // Build the task_map conversion closure shared by all three variants.
+    // Build the task_map conversion closure shared by every variant.
     // The closure is a pure field-for-field move — soundness note: all
-    // fields are owned (String / i64 / HashMap), no borrows, no boxing.
+    // fields are owned (String / Vec<u8> / i64 / HashMap), no borrows, no boxing.
     let conv = format!(
-        "|r: ipe_runtime::HttpResponse| {resp_name} {{ \
+        "|r: ipe_runtime::{runtime_resp}| {resp_name} {{ \
          body: r.body, headers: r.headers, status: r.status }}"
     );
 
@@ -333,8 +359,9 @@ pub fn emit_http_call(
                  ipe_runtime::http_client::http_post::<IpeError>({url_s}, {body_s}))"
             )))
         }
-        KernelFn::HttpRequest => {
+        KernelFn::HttpRequest | KernelFn::HttpRequestBytes => {
             // Http.request : HttpRequest -> Task Error HttpResponse
+            // Http.requestBytes : HttpRequest -> Task Error HttpBytesResponse
             // args[0] = req : HttpRequest
             //
             // `HttpRequest` is the opaque nominal type `ir_type_from_ty`
@@ -347,14 +374,19 @@ pub fn emit_http_call(
             // no `record_struct_by_key` lookup needed here.
             let req_expr = args.first().ok_or_else(|| Diagnostic::CompilerBug {
                 where_: "ipe_backend_rust::emit_http_call",
-                detail: "HttpRequest expects exactly 1 argument (req record)".to_owned(),
+                detail: "Http.request expects exactly 1 argument (req record)".to_owned(),
             })?;
             let req_s = emit_expr_at(ctx, req_expr, indent, child, generics)?;
+            let send = if matches!(k, KernelFn::HttpRequestBytes) {
+                "http_request_bytes"
+            } else {
+                "http_request"
+            };
             // Bind the synthesised request struct once (`__req`) and move each
             // field exactly once into `ipe_runtime::HttpRequest`.
             Ok(Some(format!(
                 "({{ let __req = {req_s}; task_map(Box::new({conv}), \
-                 ipe_runtime::http_client::http_request::<IpeError>(\
+                 ipe_runtime::http_client::{send}::<IpeError>(\
                  ipe_runtime::HttpRequest {{ \
                  body: __req.body, headers: __req.headers, method: __req.method, \
                  redirects: __req.redirects, timeout: __req.timeout, \
@@ -491,7 +523,7 @@ pub fn emit_process_run_in_pty_call(
 /// http/https scheme narrowing and return `Result Error HttpRequest`.
 ///
 /// * **`HttpWithMethod m req`**, **`HttpWithTimeout t req`**,
-///   **`HttpWithBody b req`**, **`HttpWithRedirects p req`**
+///   **`HttpWithBody b req`** / **`HttpWithBodyBytes b req`**, **`HttpWithRedirects p req`**
 ///   — each emits a clone-and-reassign
 ///   block
 ///   (`{ let mut __ipe_rec = (req).clone(); __ipe_rec.field = val; __ipe_rec }`)
@@ -520,6 +552,7 @@ pub fn emit_http_builder_call(
         k @ (KernelFn::HttpWithMethod
         | KernelFn::HttpWithTimeout
         | KernelFn::HttpWithBody
+        | KernelFn::HttpWithBodyBytes
         | KernelFn::HttpWithHeader
         | KernelFn::HttpWithRedirects),
     ) = callee
@@ -586,21 +619,27 @@ pub fn emit_http_builder_call(
                  __ipe_rec.timeout = crate::{to_millis}({t_s}); __ipe_rec }}"
             )))
         }
-        KernelFn::HttpWithBody => {
+        KernelFn::HttpWithBody | KernelFn::HttpWithBodyBytes => {
             // withBody : String -> HttpRequest -> HttpRequest
+            // withBodyBytes : Bytes -> HttpRequest -> HttpRequest
             let b = args.first().ok_or_else(|| Diagnostic::CompilerBug {
                 where_: "ipe_backend_rust::emit_http_builder_call",
-                detail: "HttpWithBody expects 2 arguments (body, req)".to_owned(),
+                detail: "Http.withBody expects 2 arguments (body, req)".to_owned(),
             })?;
             let req = args.get(1).ok_or_else(|| Diagnostic::CompilerBug {
                 where_: "ipe_backend_rust::emit_http_builder_call",
-                detail: "HttpWithBody expects 2 arguments (body, req)".to_owned(),
+                detail: "Http.withBody expects 2 arguments (body, req)".to_owned(),
             })?;
             let b_s = emit_expr_at(ctx, b, indent, child, generics)?;
             let req_s = emit_expr_at(ctx, req, indent, child, generics)?;
+            let body_s = if matches!(k, KernelFn::HttpWithBody) {
+                format!("({b_s}).into_bytes()")
+            } else {
+                b_s
+            };
             Ok(Some(format!(
                 "{{ let mut __ipe_rec = ({req_s}).clone(); \
-                 __ipe_rec.body = {b_s}; __ipe_rec }}"
+                 __ipe_rec.body = {body_s}; __ipe_rec }}"
             )))
         }
         KernelFn::HttpWithRedirects => {

@@ -34792,6 +34792,7 @@ mod tests {
             "List",
             "HttpMethod",
             "RedirectPolicy",
+            "Bytes",
         ];
         with_named_lowerer(&names, |lowerer, syms| {
             let [
@@ -34807,6 +34808,7 @@ mod tests {
                 list,
                 http_method,
                 redirect_policy,
+                bytes,
             ] = syms
             else {
                 return;
@@ -34820,7 +34822,7 @@ mod tests {
                 ])],
             };
             let fields = vec![
-                (*body, builtin_leaf(*string)),
+                (*body, builtin_leaf(*bytes)),
                 (*headers, header_list),
                 (*method, builtin_leaf(*http_method)),
                 (*redirects, builtin_leaf(*redirect_policy)),
