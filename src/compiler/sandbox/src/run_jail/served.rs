@@ -23,7 +23,7 @@ use super::{GrantPort, ListenGrant, SandboxProfile};
 
 /// The network posture the jail gives a program under `profile`.
 #[must_use]
-pub fn posture(profile: &SandboxProfile) -> JailNetPosture {
+pub const fn posture(profile: &SandboxProfile) -> JailNetPosture {
     match (profile.network, served_grant(profile)) {
         (true, _) => JailNetPosture::Shared,
         (false, Some(_)) => JailNetPosture::Served,
@@ -34,7 +34,7 @@ pub fn posture(profile: &SandboxProfile) -> JailNetPosture {
 /// The listener grant the launcher binds for `profile`: its grant under the
 /// `served` posture, `None` under every other.
 #[must_use]
-pub(crate) const fn served_grant(profile: &SandboxProfile) -> Option<ListenGrant> {
+pub const fn served_grant(profile: &SandboxProfile) -> Option<ListenGrant> {
     match (profile.network, profile.listen) {
         (false, Some(grant)) => Some(grant),
         (true, _) | (false, None) => None,
@@ -49,7 +49,7 @@ pub(crate) const fn served_grant(profile: &SandboxProfile) -> Option<ListenGrant
 /// launcher bound, or refuses a non-loopback one. They come after the
 /// profile's re-exports, so these values are the ones the program sees.
 #[must_use]
-pub(crate) fn launcher_env(
+pub fn launcher_env(
     profile: &SandboxProfile,
     host_env: &dyn Fn(&str) -> Option<OsString>,
 ) -> Vec<(&'static str, OsString)> {
@@ -137,7 +137,7 @@ impl std::fmt::Display for ServedListenerRefusal {
 ///
 /// That refusal, for a `served` profile; every other posture passes.
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
-pub(crate) fn refuse_unhandled(
+pub const fn refuse_unhandled(
     profile: &SandboxProfile,
     reason: &'static str,
 ) -> Result<(), super::RunJailDefect> {
@@ -162,10 +162,9 @@ pub fn resolve_port(
     host_env: &dyn Fn(&str) -> Option<OsString>,
 ) -> Result<ListenPort, ServedListenerRefusal> {
     let key = grant.key().operator_key();
-    let raw = match host_env(key.name()) {
-        None => Err(std::env::VarError::NotPresent),
-        Some(value) => value.into_string().map_err(std::env::VarError::NotUnicode),
-    };
+    let raw = host_env(key.name())
+        .ok_or(std::env::VarError::NotPresent)
+        .and_then(|value| value.into_string().map_err(std::env::VarError::NotUnicode));
     let operated = key
         .parse(raw)
         .map_err(ServedListenerRefusal::OperatorPort)?;
@@ -233,6 +232,7 @@ pub fn bind_for_jail(
 mod tests {
     use std::ffi::OsString;
 
+    use ipe_runtime_rust::env_grammar::ListenPort;
     use ipe_runtime_rust::env_registry::listen::{JAIL_NET, JailNetPosture};
 
     use super::{ServedListenerRefusal, launcher_env, posture, refuse_unhandled, resolve_port};
@@ -288,16 +288,16 @@ mod tests {
         assert!(text.contains(&format!("{var}=<port>")), "{text}");
         // The remedy the refusal names is the one that clears it.
         let named = |name: &str| (name == var).then(|| OsString::from("8124"));
-        assert_eq!(resolve_port(grant, &named).map(|p| p.get()), Ok(8124));
+        assert_eq!(resolve_port(grant, &named).map(ListenPort::get), Ok(8124));
     }
 
     #[test]
     fn the_operator_value_overrides_the_source_port() {
         let grant = literal();
         let var = grant.key().operator_key().name();
-        assert_eq!(resolve_port(grant, &unset).map(|p| p.get()), Ok(8123));
+        assert_eq!(resolve_port(grant, &unset).map(ListenPort::get), Ok(8123));
         let named = |name: &str| (name == var).then(|| OsString::from("9001"));
-        assert_eq!(resolve_port(grant, &named).map(|p| p.get()), Ok(9001));
+        assert_eq!(resolve_port(grant, &named).map(ListenPort::get), Ok(9001));
     }
 
     #[test]

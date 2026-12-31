@@ -22,7 +22,7 @@ use signal_hook::iterator::{Handle, Signals};
 use super::RunJailDefect;
 
 /// The stop signals relayed to the jailed child, in registration order.
-pub(crate) const RELAYED: [c_int; 4] = [SIGHUP, SIGINT, SIGQUIT, SIGTERM];
+pub const RELAYED: [c_int; 4] = [SIGHUP, SIGINT, SIGQUIT, SIGTERM];
 
 /// The most interrupted waits retried before the child is reaped directly.
 const WAIT_RETRY_CEILING: u32 = 1 << 16;
@@ -35,14 +35,16 @@ const WAIT_RETRY_CEILING: u32 = 1 << 16;
 /// ignoring it (`nohup`, a non-interactive `&`). With the ignored set unknown
 /// only `SIGTERM` is registered, so a termination request still reaches the
 /// jail and every other signal keeps the disposition the child inherits.
-pub(crate) fn relayed(ignored: Option<SignalSet>) -> Vec<c_int> {
-    match ignored {
-        Some(ignored) => RELAYED
-            .into_iter()
-            .filter(|signal| !ignored.contains(*signal))
-            .collect(),
-        None => vec![SIGTERM],
-    }
+pub fn relayed(ignored: Option<SignalSet>) -> Vec<c_int> {
+    ignored.map_or_else(
+        || vec![SIGTERM],
+        |ignored| {
+            RELAYED
+                .into_iter()
+                .filter(|signal| !ignored.contains(*signal))
+                .collect()
+        },
+    )
 }
 
 /// The signals this process inherited as ignored.
@@ -106,7 +108,7 @@ fn lock(target: &Mutex<Target>) -> MutexGuard<'_, Target> {
 }
 
 /// The installed stop-signal relay of one supervised jail.
-pub(crate) struct Relay {
+pub struct Relay {
     target: Arc<Mutex<Target>>,
     handle: Handle,
     thread: std::thread::JoinHandle<()>,
@@ -192,7 +194,7 @@ fn wait_exited(pid: Pid) -> Result<(), rustix::io::Errno> {
 
 /// The exit code a shell reads for `status`: the child's own code, or
 /// `128 + n` for a child ended by signal `n`.
-pub(crate) fn exit_code(status: ExitStatus) -> i32 {
+pub fn exit_code(status: ExitStatus) -> i32 {
     use std::os::unix::process::ExitStatusExt as _;
     status
         .code()
@@ -202,7 +204,7 @@ pub(crate) fn exit_code(status: ExitStatus) -> i32 {
 
 /// End this process as the jailed child ended: by the same signal when one
 /// ended it, else with its exit code.
-pub(crate) fn end_as(status: ExitStatus) -> ! {
+pub fn end_as(status: ExitStatus) -> ! {
     use std::os::unix::process::ExitStatusExt as _;
     if let Some(signal) = status.signal() {
         // A signal whose default action ends the process ends it here; any
@@ -326,21 +328,23 @@ mod tests {
                 .expect("the child half runs");
             let stdout = child.stdout.take().expect("piped stdout");
             let pid = child.id();
-            let reader = std::thread::spawn(move || {
-                let mut armed = Some(armed);
-                let mut seen = String::new();
-                for line in std::io::BufReader::new(stdout).lines() {
-                    let Ok(line) = line else { break };
-                    if line.trim() == "READY" {
-                        if let Some(armed) = armed.take() {
+            let reader = std::thread::Builder::new()
+                .spawn(move || {
+                    let mut armed = Some(armed);
+                    let mut seen = String::new();
+                    for line in std::io::BufReader::new(stdout).lines() {
+                        let Ok(line) = line else { break };
+                        if line.trim() == "READY"
+                            && let Some(armed) = armed.take()
+                        {
                             armed(pid);
                         }
+                        seen.push_str(&line);
+                        seen.push('\n');
                     }
-                    seen.push_str(&line);
-                    seen.push('\n');
-                }
-                seen
-            });
+                    seen
+                })
+                .expect("the reader thread starts");
             let deadline = Instant::now() + WALL;
             let status = loop {
                 match child.try_wait().expect("poll the child half") {
@@ -382,6 +386,9 @@ mod tests {
                 .expect("plant the link");
             std::fs::write(scratch.path().join("left"), b"left").expect("a file in the scratch");
             let mut out = std::io::stdout().lock();
+            // libtest leaves `test <name> ... ` unterminated on this stream; the
+            // first `NAME=path` line must start its own line.
+            writeln!(out).expect("print");
             writeln!(out, "SCRATCH={}", scratch.path().display()).expect("print");
             writeln!(out, "OUTSIDE={}", outside.display()).expect("print");
             out.flush().expect("flush");
