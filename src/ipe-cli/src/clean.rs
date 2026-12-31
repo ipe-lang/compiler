@@ -18,6 +18,7 @@ use crate::cli_args::{self, OutputFormat};
 use crate::machine_output::MachineOutput;
 use crate::screen::{self, Screen, Stream, Tone};
 use crate::style;
+use crate::target_dir::PROJECT_STAMP_FILE;
 use crate::text;
 
 /// A directory `clean` may remove.
@@ -295,12 +296,13 @@ const CARGO_CACHEDIR_TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55\
 /// Remove the relocated build directory `target`, reporting whether it went.
 ///
 /// `false` when it is absent. Its parent is held, the directory is opened
-/// through it without following a link, and it must carry cargo's
-/// [`CACHEDIR_TAG`] as a regular file: a link, a junction, or an untagged
-/// directory is refused and left in place.
+/// through it without following a link, and it must carry, as a regular
+/// file, ipe's [`PROJECT_STAMP_FILE`] or cargo's [`CACHEDIR_TAG`]: cargo tags
+/// only a directory it creates, so one ipe made first has the stamp alone. A
+/// link, a junction, or a directory with neither is refused and left in place.
 ///
 /// # Errors
-/// [`CliError::OutputRefused`] for a link or an untagged directory;
+/// [`CliError::OutputRefused`] for a link or an unproven directory;
 /// [`CliError::Io`] on a filesystem failure.
 fn remove_cache_target(target: &Path) -> Result<bool, CliError> {
     use crate::output_dir::OutputRefusal;
@@ -319,7 +321,9 @@ fn remove_cache_target(target: &Path) -> Result<bool, CliError> {
     let Some(dir) = cache_root.child(key)? else {
         return Ok(false);
     };
-    if !dir.holds_contents(std::ffi::OsStr::new(CACHEDIR_TAG), CARGO_CACHEDIR_TAG) {
+    if !dir.holds_contents(std::ffi::OsStr::new(PROJECT_STAMP_FILE), b"")
+        && !dir.holds_contents(std::ffi::OsStr::new(CACHEDIR_TAG), CARGO_CACHEDIR_TAG)
+    {
         return Err(OutputRefusal::NotIpeOwned(target.to_path_buf()).into());
     }
     cache_root.remove_proven(key, dir)?;
@@ -749,6 +753,21 @@ mod tests {
             target.join("keep.txt").is_file(),
             "the forged-tag dir survives"
         );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// A relocated build directory a claim stamped is removed, tag or no tag.
+    #[test]
+    fn removes_a_stamped_relocated_target() {
+        let (scratch, root, base) = relocation_fixture("ipe_clean_reloc_stamped");
+        let target = relocated(&root, &base);
+        std::fs::create_dir_all(target.join("debug")).expect("make target");
+        std::fs::write(target.join(PROJECT_STAMP_FILE), b"").expect("stamp");
+        assert!(
+            remove_cache_target(&target).expect("remove"),
+            "the stamped target goes"
+        );
+        assert!(!target.exists(), "the relocated target is gone");
         let _ = std::fs::remove_dir_all(&scratch);
     }
 
