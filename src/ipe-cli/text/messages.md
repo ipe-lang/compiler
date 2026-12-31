@@ -3553,16 +3553,6 @@ a native crossing the build could not attribute to a crate
     consent. Grant it after review by adding `NativeFfi` to `declares = [ … ]` in
     the `capabilities` record of package.ipe, or drop the dependency.
 
-## control-model-consent-refusal
-
-`{entry_module}` runs the `{model}` control model, which the declared `acceptsControl` set does not cover
-  = the package opted into control-model consent by declaring `acceptsControl`,
-    so that set must cover the program's actual control model; it does not
-    list `{model}`, so the declared acceptance is stale.
-  = cover it after review by adding `{ctor}` to `acceptsControl = [ … ]` in
-    the `capabilities` record of package.ipe, or switch the entry to a listed
-    control model.
-
 ## permission-consent-header
 
 error[IPE-P0001]: the packaged {platform} manifest declares OS permission(s) the app has not accepted

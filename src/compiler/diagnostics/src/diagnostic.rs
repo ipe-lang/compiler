@@ -32,10 +32,9 @@ use crate::code::{
     IPE_P0021, IPE_P0030, IPE_P0031, IPE_P0040, IPE_P0041, IPE_P0050, IPE_P0060, IPE_P0061,
     IPE_P0062, IPE_P0063, IPE_P0064, IPE_P0065, IPE_P0066, IPE_P0067, IPE_P0068, IPE_P0069,
     IPE_P0070, IPE_P0071, IPE_P0072, IPE_P0073, IPE_P0074, IPE_P0075, IPE_P0076, IPE_P0077,
-    IPE_P0078, IPE_S0001, IPE_S0002, IPE_S0003, IPE_S0004, IPE_T0001, IPE_T0002, IPE_T0003,
-    IPE_T0004, IPE_T0010, IPE_T0011, IPE_T0012, IPE_T0013, IPE_T0014, IPE_T0015, IPE_T0016,
-    IPE_T0017, IPE_T0018, IPE_T0019, IPE_T0020, IPE_T0021, IPE_T0022, IPE_T0023, IPE_T0024,
-    Severity,
+    IPE_P0078, IPE_S0001, IPE_S0002, IPE_S0003, IPE_T0001, IPE_T0002, IPE_T0003, IPE_T0004,
+    IPE_T0010, IPE_T0011, IPE_T0012, IPE_T0013, IPE_T0014, IPE_T0015, IPE_T0016, IPE_T0017,
+    IPE_T0018, IPE_T0019, IPE_T0020, IPE_T0021, IPE_T0022, IPE_T0023, IPE_T0024, Severity,
 };
 use crate::span::Span;
 use crate::suggest::{Confidence, Hit};
@@ -3182,12 +3181,6 @@ pub enum ConsentError {
         /// cross it, and the remedy.
         body: String,
     },
-    /// A derived control model the declared `acceptsControl` set does not cover
-    /// (`IPE-S0004`).
-    ControlModelUncovered {
-        /// The pre-formatted refusal: the entry module, the model, and the remedy.
-        body: String,
-    },
 }
 
 // ===========================================================================
@@ -3230,7 +3223,7 @@ pub enum Diagnostic {
     Sandbox {
         msg: SandboxError,
     },
-    /// A consent gate refused (`IPE-S0001` through `IPE-S0004`). Span-free: the
+    /// A consent gate refused (`IPE-S0001` through `IPE-S0003`). Span-free: the
     /// refusal is at build/run invocation time, not at a source location.
     Consent {
         msg: ConsentError,
@@ -3750,7 +3743,6 @@ const _: () = assert!(
         && matches!(IPE_S0001.family(), Family::Security)
         && matches!(IPE_S0002.family(), Family::Security)
         && matches!(IPE_S0003.family(), Family::Security)
-        && matches!(IPE_S0004.family(), Family::Security)
         && matches!(IPE_E0001.family(), Family::Environment)
         && matches!(IPE_E0002.family(), Family::Environment)
         && matches!(IPE_E0003.family(), Family::Environment)
@@ -5375,9 +5367,9 @@ fn consent_help(msg: &ConsentError) -> Vec<HelpLine> {
         ConsentError::InteractiveDenied { .. } => vec![unsafe_remedy],
         // The remedy for these refusals is part of the disclosed body: it names
         // the manifest field and value to add.
-        ConsentError::WebAxisUngranted { .. }
-        | ConsentError::NativeCrossingUngranted { .. }
-        | ConsentError::ControlModelUncovered { .. } => Vec::new(),
+        ConsentError::WebAxisUngranted { .. } | ConsentError::NativeCrossingUngranted { .. } => {
+            Vec::new()
+        }
     }
 }
 
@@ -5387,7 +5379,6 @@ const fn consent_code(msg: &ConsentError) -> Code {
         ConsentError::NonInteractive { .. } | ConsentError::InteractiveDenied { .. } => IPE_S0001,
         ConsentError::WebAxisUngranted { .. } => IPE_S0002,
         ConsentError::NativeCrossingUngranted { .. } => IPE_S0003,
-        ConsentError::ControlModelUncovered { .. } => IPE_S0004,
     }
 }
 
@@ -5601,14 +5592,6 @@ mod code_family_tests {
             (
                 Diagnostic::Consent {
                     msg: ConsentError::NativeCrossingUngranted {
-                        body: "test".to_owned(),
-                    },
-                },
-                Family::Security,
-            ),
-            (
-                Diagnostic::Consent {
-                    msg: ConsentError::ControlModelUncovered {
                         body: "test".to_owned(),
                     },
                 },

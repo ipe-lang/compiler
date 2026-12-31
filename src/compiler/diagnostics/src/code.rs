@@ -790,8 +790,6 @@ code! {
     IPE_S0002 = "IPE-S0002", "a web capability is reached without the app's grant", "IPE-S0002";
     /// a program crosses into native `Rust.` code the app has not granted
     IPE_S0003 = "IPE-S0003", "native Rust code is crossed without the app's grant", "IPE-S0003";
-    /// the program's control model is not covered by the declared `acceptsControl` set
-    IPE_S0004 = "IPE-S0004", "the control model is not covered by acceptsControl", "IPE-S0004";
 
     // -----------------------------------------------------------------------
     // Environment (IPE-E####)
@@ -863,7 +861,13 @@ code! {
 /// No live code may take one again: a log, issue or page that cites a retired
 /// code keeps its one meaning, and `ipe doc` reports it as no code rather than
 /// a page about something else.
-pub const RETIRED_CODES: &[&str] = &["IPE-L0118", "IPE-L0133", "IPE-N0037", "IPE-P0023"];
+pub const RETIRED_CODES: &[&str] = &[
+    "IPE-L0118",
+    "IPE-L0133",
+    "IPE-N0037",
+    "IPE-P0023",
+    "IPE-S0004",
+];
 
 /// Whether two wire strings are byte-equal, usable in a `const` context.
 const fn wire_eq(a: &str, b: &str) -> bool {

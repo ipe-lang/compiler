@@ -94,8 +94,6 @@ A program's capabilities are *inferred*; `capabilities` lets you pin the
 expected set (`declares`) and grant what `ipe release` asks you to accept
 (`accepts`: `Unsafe` and each `JsPort <axis>`). Native code is granted by
 `NativeFfi` in `declares`. A dependency's own grants never count for your app.
-`acceptsControl = [ Tea ]` also limits the control model a program may run
-under; left empty it limits nothing.
 
 ```ipe ipe:skip a package.ipe field fragment, not a standalone program; Ipe.Package is read only from a project's own manifest, never importable from ordinary Ipê source
 capabilities =
