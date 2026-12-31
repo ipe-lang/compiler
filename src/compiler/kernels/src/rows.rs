@@ -2543,6 +2543,36 @@ impl StdlibKernel {
                 NO_SLOTS,
                 Schemed(&s::BYTES_TO_STRING),
             ),
+            Self::BytesFromBase64Url => row!(
+                d(
+                    "Bytes",
+                    "fromBase64Url",
+                    1,
+                    Pure,
+                    "bytes_from_base64_url",
+                    IpeOrder,
+                ),
+                PURE,
+                None,
+                None,
+                NO_SLOTS,
+                Schemed(&s::STRING_TO_MAYBE_BYTES),
+            ),
+            Self::BytesToBase64Url => row!(
+                d(
+                    "Bytes",
+                    "toBase64Url",
+                    1,
+                    Pure,
+                    "bytes_to_base64_url",
+                    IpeOrder,
+                ),
+                PURE,
+                None,
+                None,
+                NO_SLOTS,
+                Schemed(&s::BYTES_TO_STRING),
+            ),
             Self::BytesAppend => row!(
                 d("Bytes", "append", 2, Pure, "bytes_append", IpeOrder),
                 PURE,
@@ -3174,7 +3204,7 @@ impl StdlibKernel {
                 None,
                 None,
                 NO_SLOTS,
-                Schemed(&s::INT_TO_TASK_STRING_LEAF),
+                Schemed(&s::INT_TO_TASK_BYTES),
             ),
             Self::CryptoRandomToken => row!(
                 d(

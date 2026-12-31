@@ -35,7 +35,8 @@ Three knots.
   to the ciphertext, so `decrypt` can recover it — you never manage a nonce, and you
   can never reuse one by mistake. Because they draw fresh entropy, and because
   `randomBytes` / `randomToken` do too, those are `Task Error _`: nondeterministic
-  effects, sequenced like any other.
+  effects, sequenced like any other. `randomBytes n` yields `n` raw `Bytes`;
+  `randomToken n` yields the same entropy as URL-safe text.
 
 ## A worked example: signing and verifying
 

@@ -21,6 +21,8 @@ module Ipe.Bytes exposing
     , toBase64
     , fromBase32
     , toBase32
+    , fromBase64Url
+    , toBase64Url
     , fromList
     , toList
     , get
@@ -129,6 +131,29 @@ fromBase32 =
 toBase32 : Bytes -> String
 toBase32 =
     Kernel.kernel "Bytes_toBase32"
+
+
+-- | Strict unpadded base64url decode (RFC 4648 §5) — the encoding of JWT
+-- parts, PKCE challenges and URL tokens.
+--
+-- Each accepted string has exactly one byte meaning, so `Nothing` is returned
+-- for any `=`, any character outside `A`–`Z`, `a`–`z`, `0`–`9`, `-` and `_`
+-- (including `+`, `/` and whitespace), a length of 1 more than a multiple of
+-- 4, and non-zero unused bits in the last character.
+--
+--     fromBase64Url "Zm9v" == Just (fromString "foo")
+--     fromBase64Url "Zg==" == Nothing
+fromBase64Url : String -> Maybe Bytes
+fromBase64Url =
+    Kernel.kernel "Bytes_fromBase64Url"
+
+
+-- | Base64url encode (RFC 4648 §5): the `-_` alphabet, unpadded.
+--
+--     toBase64Url (fromString "f") == "Zg"
+toBase64Url : Bytes -> String
+toBase64Url =
+    Kernel.kernel "Bytes_toBase64Url"
 
 
 -- | Build a buffer from a list of byte values, in order.

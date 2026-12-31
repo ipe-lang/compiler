@@ -1341,7 +1341,7 @@ pub const CRYPTO_KEY_TO_STRING_TO_RESULT_ERR_STRING: TyShape =
 // Crypto/Jwt `String -> String -> Result Error String`.
 pub const STRING_TO_STRING_TO_RESULT_ERR_STRING: TyShape =
     TyShape::Fun(&STRING, &STRING_TO_RESULT_ERR_STRING);
-// Crypto.randomBytes / randomToken : Int -> Task String.
+// Crypto.randomToken : Int -> Task String.
 pub const INT_TO_TASK_STRING_LEAF: TyShape = TyShape::Fun(&INT, &TASK_STRING);
 // EmailAddress.
 pub const MAYBE_EMAIL_ADDRESS: TyShape = TyShape::Con(BuiltinTag::Maybe, &[EMAIL_ADDRESS]);

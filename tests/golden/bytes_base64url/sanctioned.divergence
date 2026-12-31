@@ -1,0 +1,1 @@
+divergence: Bytes is Vec<u8> in Ipe; Ipe/Go aliases Bytes = String — programs using Ipe.Core.Bytes produce different output under the Go oracle

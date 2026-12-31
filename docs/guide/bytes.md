@@ -17,8 +17,11 @@ Five knots.
   `Bytes.fromString : String -> Bytes` cannot fail — every string has a UTF-8 byte
   encoding. But `Bytes.toString : Bytes -> Maybe String` *can* come up `Nothing`,
   because an arbitrary buffer might not be valid UTF-8. The same split runs through
-  the codecs: `toHex`/`toBase64` are total (any buffer has a hex/base64 form),
-  while `fromHex`/`fromBase64` return `Maybe Bytes` (the input might be malformed).
+  the codecs: `toHex`, `toBase64`, `toBase64Url` and `toBase32` are total (any
+  buffer has a text form), while `fromHex`, `fromBase64`, `fromBase64Url` and
+  `fromBase32` return `Maybe Bytes` (the input might be malformed).
+  `toBase64Url` is the unpadded `-_` form that JWT parts, PKCE challenges and URL
+  tokens use, and `fromBase64Url` accepts exactly that form.
   Encoding *out* of `Bytes` never fails; decoding *into* it might.
   `fromList : List Int -> Maybe Bytes` follows the same rule: a value outside
   `0..255` is not a byte, so the whole list is refused with `Nothing`.
