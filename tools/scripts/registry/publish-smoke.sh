@@ -11,17 +11,15 @@
 #     3. The accepted entry resolves back through the Pages read API
 #        (`<registry-url>/index.json` + `/packages/<name>.json`).
 #   NEGATIVE (a deliberately-bad submission is REFUSED):
-#     4. A second, distinct RESERVED probe is published as a SOURCE SPOOF — its
-#        pinned `sha256` names a clean working tree while its `--source`/`--rev`
-#        resolve to a divergent committed revision. The honest client opens the PR
-#        (it has no cross-check that source@rev matches the hash); the deployed
-#        admission workflow independently re-fetches source@rev, re-hashes, and
-#        REJECTS on the mismatch (verify-before-trust) — its PR admission check
+#     4. A second, distinct RESERVED probe is published as a DIGEST SPOOF: the
+#        real push-path writes and pushes its entry, the script replaces the
+#        entry's `sha256` with a digest that names no tree, re-signs that commit,
+#        and opens the PR itself. No PR ever carries the honest entry. The
+#        deployed admission workflow re-fetches source@rev, re-hashes, and must
+#        REJECT on the mismatch (verify-before-trust) — its PR admission check
 #        goes RED (or the PR is closed rejected) and the bad entry never merges, so
 #        the index is never touched. A submission that instead ADMITTED or
 #        auto-merged fails the leg (fail-closed): the whole point is to refuse it.
-#        (A capability-inconsistent source can't test admission here — the SAME
-#        Tier-1 audit runs client-side in `publish`, refusing it before the PR.)
 # Then it CLEANS UP idempotently so the real index is never polluted (BOTH probes).
 #
 # Cadence: NIGHTLY / manual `workflow_dispatch` ONLY. Pushing to a real registry
@@ -71,6 +69,9 @@
 #                          bad probe. Default: <IPE_SMOKE_BAD_PACKAGE> under the fork.
 #   IPE_SMOKE_POLL_SECS    admission/resolution poll budget in seconds, used by
 #                          BOTH legs (default 600).
+#   IPE_PUBLISH_SIGNING_KEY  path of the SSH signing private key: `ipe package
+#                          publish` signs with it, and the negative leg signs its
+#                          rewritten entry commit with it. REQUIRED.
 #   IPE_BIN                path to the built `ipe` binary (default: `ipe` on PATH).
 #   GITHUB_RUN_ID / GITHUB_RUN_ATTEMPT  set by Actions; they tag the probe
 #                          versions so two Actions runs in one second never
@@ -146,6 +147,9 @@ BAD_BRANCH="publish/${BAD_PACKAGE}-${BAD_VERSION}"
 [ -n "${IPE_SMOKE_TOKEN:-}" ] || fail \
   "IPE_SMOKE_TOKEN is unset — the live push-path needs a publish token (a repo secret). \
 This is the infra the run requires; see this script's header."
+[ -n "${IPE_PUBLISH_SIGNING_KEY:-}" ] || fail \
+  "IPE_PUBLISH_SIGNING_KEY is unset — the negative leg signs its rewritten entry commit \
+with this key; see this script's header."
 
 if [ "$INDEX_REPO" = "ipe-lang/registry" ]; then
   log "targeting the PRODUCTION registry with reserved package '$PACKAGE' (no staging repo configured)."
@@ -318,95 +322,89 @@ log "OK: publish → admission → Pages per-package resolution all held (positi
 
 # ── NEGATIVE LEG: a deliberately-bad publish must be REFUSED by admission ─────
 # The positive leg proves a good package ADMITS + resolves. This leg proves the
-# other, security-critical direction: a submission whose pinned source bytes do
-# NOT match the pinned `sha256` is REJECTED by the SAME deployed admission
-# workflow. This is the verify-before-trust seam — admission independently
-# git-fetches `source@rev`, re-hashes the fetched tree, and refuses on any
-# mismatch (`fetch_and_verify_index_version` -> `CliError::HashMismatch`). A gate
-# that only ever proves good packages pass is untested on the path that matters
-# most; a silently-disabled fetch+verify step would admit this spoof while every
-# happy-path check stayed green.
+# other, security-critical direction: a submission whose entry `sha256` does not
+# match the source it pins is REJECTED by the SAME deployed admission workflow.
+# Admission independently git-fetches `source@rev`, re-hashes the fetched tree
+# and refuses any mismatch. A gate only ever shown good packages is untested on
+# the path that matters most: a disabled fetch+verify step would admit this
+# spoof while every happy-path check stayed green.
 #
-# Why a HASH spoof, not a capability-inconsistent source: `ipe package publish`
-# runs the SAME Tier-1 audit (capability consistency included) on the CALLER's
-# machine before it opens the PR, so a capability-inconsistent source is refused
-# CLIENT-side and never reaches admission — the leg under test would never run.
-# The reachable-yet-admission-only defect is a source spoof: publish hashes the
-# WORKING TREE and pins `--source`/`--rev` from flags WITHOUT cross-checking that
-# the pinned revision's bytes match that hash (`compute_entry_version`; the
-# `--rev` override path has no dirty-tree/reachability guard either). So an honest
-# client opens a PR whose `sha256` names one tree while `source@rev` resolves to
-# another, and admission's independent re-hash is the ONLY place the mismatch is
-# caught — exactly the fail-closed seam this leg proves.
+# `ipe package publish` hashes an export of the pinned commit, so it cannot write
+# a mismatched entry. The script therefore lets publish push the probe's branch,
+# rewrites the pushed entry's `sha256` (`spoof_entry_sha256`), re-signs the
+# commit, and opens the PR itself. Publish is pointed at an index owner outside
+# the registry's fork network, so it can open no PR of its own and admission
+# never sees the honest entry.
 #
-# The negative leg needs `gh` to observe the PR's admission check verdict. Without
-# it there is no way to distinguish "rejected" from "not yet run", so — fail-closed
-# — the leg errors rather than asserting a hollow pass.
+# The negative leg needs `gh` to open the PR and to observe its admission check
+# verdict. Without it there is no way to distinguish "rejected" from "not yet
+# run", so — fail-closed — the leg errors rather than asserting a hollow pass.
 command -v gh >/dev/null 2>&1 \
-  || neg_fail "the negative leg needs \`gh\` to read the bad PR's admission check verdict; \
-without it a rejection cannot be observed — refusing to assert a hollow pass (fail-closed)."
+  || neg_fail "the negative leg needs \`gh\` to open the bad PR and read its admission \
+check verdict; without it a rejection cannot be observed — refusing to assert a hollow \
+pass (fail-closed)."
 
 BAD_PKG="$WORK/pkg-bad"
 mkdir -p "$BAD_PKG/src"
 render_probe_manifest "$FIXTURES/package.ipe.tmpl" "$BAD_PACKAGE" "$BAD_VERSION" > "$BAD_PKG/package.ipe"
-# The REGISTERED source: the tree the pin will falsely name. It is committed and
-# pushed under an IMMUTABLE per-version tag so admission can fetch it by the pinned
-# SHA. Its exact bytes only need to DIFFER from the working tree hashed below — the
-# spoof is source≠pin, not anything about this file — so it is a clean, consistent
-# program (it must never itself be the reason for a rejection).
-cp "$FIXTURES/bad-registered/src/Main.ipe" "$BAD_PKG/src/Main.ipe"
+# The same program as the clean probe, so the spoofed digest is the only reason
+# admission can refuse it.
+cp "$FIXTURES/good/src/Main.ipe" "$BAD_PKG/src/Main.ipe"
 
 git -C "$BAD_PKG" init --quiet
 git -C "$BAD_PKG" -c user.name=ipe-smoke -c user.email=smoke@ipe-lang.invalid add .
 git -C "$BAD_PKG" -c user.name=ipe-smoke -c user.email=smoke@ipe-lang.invalid \
-  commit --quiet -m "smoke-bad registered-source $BAD_VERSION"
-# Pin THIS commit as `--rev`; capture it before the working tree diverges below.
+  commit --quiet -m "smoke-bad $BAD_VERSION"
 BAD_SRC_HEAD="$(git -C "$BAD_PKG" rev-parse HEAD)"
 git -C "$BAD_PKG" remote add origin "https://github.com/$BAD_SOURCE_REPO.git"
-neg_log "pushing BAD probe registered source to $BAD_SOURCE_REPO (tag smoke-bad-$BAD_VERSION)"
+neg_log "pushing BAD probe source to $BAD_SOURCE_REPO (tag smoke-bad-$BAD_VERSION)"
 git -C "$BAD_PKG" push --quiet origin "$BAD_SRC_HEAD:refs/tags/smoke-bad-$BAD_VERSION" \
   || neg_fail "could not push the bad probe source tag to $BAD_SOURCE_REPO — the negative leg \
 needs a disposable source repo the token can push to (see IPE_SMOKE_BAD_SOURCE_REPO)."
 git -C "$BAD_PKG" push --force --quiet origin "$BAD_SRC_HEAD:refs/heads/smoke-bad" || true
 
-# DIVERGE the working tree from the pushed revision: a DIFFERENT program that is
-# still clean + capability-consistent, so the CLIENT-side Tier-1 audit passes and
-# the pinned `sha256` = the hash of THIS tree — deliberately != the pushed source
-# above. Commit so the tree is pristine (belt-and-braces; the `--rev` path runs no
-# dirty-tree guard).
-cp "$FIXTURES/bad-working/src/Main.ipe" "$BAD_PKG/src/Main.ipe"
-git -C "$BAD_PKG" -c user.name=ipe-smoke -c user.email=smoke@ipe-lang.invalid \
-  commit --quiet -am "smoke-bad diverged working tree $BAD_VERSION"
-
-# Publish the source-spoof (real push-path). The local audit passes over the CLEAN
-# working tree and pins ITS `sha256`, but `--source`/`--rev` name the divergent
-# registered commit. Publish opening the PR SUCCEEDS — the client has no cross-check
-# that `source@rev` matches the hash (a spoofable pair by construction); the
-# REJECTION is admission's independent fetch + re-hash, which finds the pinned
-# source's bytes != the pinned `sha256` (a POSITIVE rejection signal — admission
-# check RED — not a resolution timeout).
-neg_log "publishing BAD $BAD_PACKAGE@$BAD_VERSION to $INDEX_REPO (source-spoof; real push-path)"
+# GitHub refuses a pull request whose head is outside the base repository's fork
+# network, so publish pushes the branch and opens nothing.
+ABSENT_INDEX="ipe-smoke-absent-$ST&/${INDEX_REPO##*/}"
+neg_log "publishing BAD $BAD_PACKAGE@$BAD_VERSION (real push-path; PR opening is expected to fail)"
 "$IPE" package publish "$BAD_PKG" \
-  --index "$INDEX_REPO" \
+  --index "$ABSENT_INDEX" \
   --fork "$FORK_OWNER" \
   --source "https://github.com/$BAD_SOURCE_REPO" \
   --rev "$BAD_SRC_HEAD" \
-  || neg_fail "ipe package publish could not even open the bad PR against $INDEX_REPO \
-(auth/push error) — the negative leg needs the PR opened so admission can reject it."
+  --fresh \
+  || neg_fail "ipe package publish could not push the bad probe branch (auth/push error)."
 
-# Find the bad PR by its head branch.
-bad_pr=""
-find_deadline=$(( $(date +%s) + 120 ))
-while :; do
-  bad_pr="$(GH_TOKEN="$IPE_SMOKE_TOKEN" gh api \
-    "repos/$INDEX_REPO/pulls?head=$FORK_OWNER:$BAD_BRANCH&state=all" \
-    --jq '.[0].number' 2>/dev/null || true)"
-  [ -n "$bad_pr" ] && [ "$bad_pr" != "null" ] && break
-  [ "$(date +%s)" -lt "$find_deadline" ] \
-    || neg_fail "the bad probe's PR never appeared on $INDEX_REPO within 120s — cannot \
-observe the admission verdict (fail-closed)."
-  sleep 5
-done
+opened="$(GH_TOKEN="$IPE_SMOKE_TOKEN" gh api \
+  "repos/$INDEX_REPO/pulls?head=$FORK_OWNER:$BAD_BRANCH&state=all" --jq 'length')" \
+  || neg_fail "could not list the PRs of $BAD_BRANCH on $INDEX_REPO (fail-closed)."
+[ "$opened" = "0" ] \
+  || neg_fail "a PR for $BAD_BRANCH already exists on $INDEX_REPO before the entry was \
+rewritten — admission may be judging the honest entry (fail-closed)."
+
+# Rewrite the pushed entry's digest and re-sign the commit under the committer
+# publish used, so the only defect admission sees is the mismatch.
+SPOOF="$WORK/spoof"
+git clone --quiet --depth 2 --branch "$BAD_BRANCH" \
+  "https://github.com/$FORK_OWNER/${INDEX_REPO##*/}.git" "$SPOOF" \
+  || neg_fail "could not clone the pushed branch $BAD_BRANCH from the fork."
+spoof_entry_sha256 "$SPOOF/packages/$BAD_PACKAGE.toml"
+committer_name="$(git -C "$SPOOF" log -1 --format=%cn)"
+committer_email="$(git -C "$SPOOF" log -1 --format=%ce)"
+git -C "$SPOOF" \
+  -c gpg.format=ssh -c user.signingkey="$IPE_PUBLISH_SIGNING_KEY" \
+  -c user.name="$committer_name" -c user.email="$committer_email" \
+  commit --quiet --all --amend --no-edit -S \
+  || neg_fail "could not sign the rewritten entry commit."
+SPOOF_SHA="$(git -C "$SPOOF" rev-parse HEAD)"
+git -C "$SPOOF" push --quiet --force-with-lease origin "HEAD:refs/heads/$BAD_BRANCH" \
+  || neg_fail "could not push the rewritten entry to $BAD_BRANCH."
+
+bad_pr="$(GH_TOKEN="$IPE_SMOKE_TOKEN" gh api --method POST "repos/$INDEX_REPO/pulls" \
+  -f title="Publish $BAD_PACKAGE $BAD_VERSION" \
+  -f head="$FORK_OWNER:$BAD_BRANCH" -f base=main --jq '.number')" \
+  || neg_fail "could not open the bad PR against $INDEX_REPO — admission never saw the \
+spoof (fail-closed)."
 neg_log "bad probe PR is #$bad_pr — polling its admission verdict (up to ${POLL_SECS}s)"
 
 # Poll the bad PR for a POSITIVE rejection signal. PASS the leg when:
@@ -431,6 +429,11 @@ while :; do
     IFS=$'\t' read -r merged pr_state head_sha <<<"$pr_row"
   else
     neg_log "reading bad probe PR #$bad_pr failed (gh exit $pr_rc) — verdict unknown, polling again"
+  fi
+
+  # A verdict counts only on the rewritten commit.
+  if [ "$pr_rc" -eq 0 ] && [ "$head_sha" != "$SPOOF_SHA" ]; then
+    neg_fail "the bad probe PR #$bad_pr head is $head_sha, not the rewritten $SPOOF_SHA (fail-closed)."
   fi
 
   if [ "$merged" = "true" ]; then

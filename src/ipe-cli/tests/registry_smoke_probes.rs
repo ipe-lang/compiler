@@ -3,11 +3,12 @@
 //!
 //! `tools/scripts/registry/publish-smoke.sh` publishes only tracked fixtures
 //! (`tests/fixtures/registry-smoke/`), rendered by `lib/smoke-inputs.sh` from
-//! operator values that lib parses once. These tests build every probe in
+//! operator values that lib parses once. These tests build the probe in
 //! process, drive each parser and template refusal (exit 2, the cause named,
-//! nothing on stdout), and run the askpass helper with a shell-shaped user name
-//! to show its text stays fixed. Each bash child runs with a cleared environment
-//! and a 30 s deadline that kills it.
+//! nothing on stdout), drive the negative leg's digest rewrite, and run the
+//! askpass helper with a shell-shaped user name to show its text stays fixed.
+//! Each bash child runs with a cleared environment and a 30 s deadline that
+//! kills it.
 
 use std::error::Error;
 use std::fs;
@@ -25,9 +26,6 @@ const DEADLINE: Duration = Duration::from_secs(30);
 
 /// A shaped probe version every acceptance and single-fault fixture uses.
 const GOOD_VERSION: &str = "0.0.0-smoke.20261002120000.1.1";
-
-/// The probes the smoke publishes: the clean one and both halves of the spoof.
-const PROBES: &[&str] = &["good", "bad-registered", "bad-working"];
 
 fn repo_root() -> PathBuf {
     let joined = e2e_support::manifest_dir!().join("..").join("..");
@@ -172,33 +170,29 @@ fn default_names() -> Result<(String, String), Box<dyn Error>> {
     Ok((good, bad))
 }
 
-/// Every probe renders with the reserved names and builds through the pipeline.
+/// The probe program renders under both reserved names and builds through the
+/// pipeline.
 #[test]
 fn every_probe_renders_and_builds() -> TestResult {
     let (good_name, bad_name) = default_names()?;
     let runtime = e2e_support::require_runtime().into_path_buf();
-    for probe in PROBES {
-        let name = if *probe == "good" {
-            &good_name
-        } else {
-            &bad_name
-        };
-        let dir = scratch(&format!("build_{probe}"))?;
+    for name in [&good_name, &bad_name] {
+        let dir = scratch(&format!("build_{name}"))?;
         let rendered = render(&template_path(), name, GOOD_VERSION)?;
         assert!(
             rendered.status.success(),
-            "{probe}: render must succeed: {}",
+            "{name}: render must succeed: {}",
             stderr_of(&rendered)
         );
         let manifest = dir.join("package.ipe");
         fs::write(&manifest, &rendered.stdout)?;
         fs::create_dir_all(dir.join("src"))?;
         fs::copy(
-            fixtures().join(probe).join("src").join("Main.ipe"),
+            fixtures().join("good").join("src").join("Main.ipe"),
             dir.join("src").join("Main.ipe"),
         )?;
         let built = ipe::build_project(&manifest, &dir.join("out"), &runtime);
-        assert!(built.is_ok(), "{probe}: the probe must build: {built:?}");
+        assert!(built.is_ok(), "{name}: the probe must build: {built:?}");
         let _ = fs::remove_dir_all(&dir);
     }
     Ok(())
@@ -221,12 +215,49 @@ fn reserved_default_names_parse() -> TestResult {
     Ok(())
 }
 
-/// The negative leg's spoof needs two different source trees.
+/// Run the negative leg's digest rewrite over an entry holding `text`, and
+/// return the lib's output and the file afterwards.
+fn spoofed(tag: &str, text: &str) -> Result<(Output, String), Box<dyn Error>> {
+    let dir = scratch(tag)?;
+    let entry = dir.join("entry.toml");
+    fs::write(&entry, text)?;
+    let entry_arg = entry.to_string_lossy();
+    let out = lib("spoof_entry_sha256 \"$1\"", &[&entry_arg])?;
+    let after = fs::read_to_string(&entry)?;
+    let _ = fs::remove_dir_all(&dir);
+    Ok((out, after))
+}
+
+/// The negative leg's spoof changes the entry's digest and nothing else.
 #[test]
-fn spoof_sources_differ() -> TestResult {
-    let registered = fs::read(fixtures().join("bad-registered/src/Main.ipe"))?;
-    let working = fs::read(fixtures().join("bad-working/src/Main.ipe"))?;
-    assert_ne!(registered, working, "the spoof's two trees must differ");
+fn spoof_changes_only_the_digest() -> TestResult {
+    for (first, spoofed_first) in [("0", "1"), ("a", "0")] {
+        let digest = format!("{first}{}", "b".repeat(63));
+        let entry = format!("[[version]]\nsha256 = \"{digest}\"\ndeps = []\n");
+        let (out, after) = spoofed("spoof_digest", &entry)?;
+        assert!(out.status.success(), "spoof: {}", stderr_of(&out));
+        let expected = format!("{spoofed_first}{}", "b".repeat(63));
+        assert_eq!(after, entry.replace(&digest, &expected));
+    }
+    Ok(())
+}
+
+/// An entry the rewrite cannot spoof on its digest alone is refused untouched.
+#[test]
+fn spoof_refuses_an_entry_it_cannot_target() -> TestResult {
+    let line = format!("sha256 = \"{}\"\n", "c".repeat(64));
+    let two = format!("{line}{line}");
+    let signed = format!("{line}signature = \"{{}}\"\n");
+    for (text, cause) in [
+        ("deps = []\n", "found 0"),
+        ("sha256 = \"abc\"\n", "found 0"),
+        (two.as_str(), "found 2"),
+        (signed.as_str(), "the entry is signed"),
+    ] {
+        let (out, after) = spoofed("spoof_refused", text)?;
+        assert_refused(&out, cause, text);
+        assert_eq!(after, text, "a refusal leaves the entry as it was");
+    }
     Ok(())
 }
 
