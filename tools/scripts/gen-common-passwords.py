@@ -23,7 +23,10 @@ REPOSITORY = "https://github.com/danielmiessler/SecLists"
 COMMIT = "2a00d9c9a9aa4055e66d7dd0998dde87bad58e96"
 SOURCE_PATH = "Passwords/Common-Credentials/xato-net-10-million-passwords-1000000.txt"
 SOURCE_SHA256 = "424a3e03a17df0a2bc2b3ca749d81b04e79d59cb7aeec8876a5a3f308d0caf51"
-LICENSE_PATH = "LICENSE"
+# The licence endpoint serves the repository's own licence file at `COMMIT`.
+LICENSE_URL = (
+    f"https://api.github.com/repos/danielmiessler/SecLists/license?ref={COMMIT}"
+)
 LICENSE_SHA256 = "3dbdc93d5f8829de0941744841730a09c106d0732e5ae0e98ca1d77be7ded66c"
 
 # Equal to `PASSWORD_MIN_CHARS` / `PASSWORD_MAX_CHARS` in `auth/password.rs`;
@@ -61,19 +64,20 @@ def read_bounded(stream, name):
             raise Refusal(f"{name}: not read within {DOWNLOAD_DEADLINE_SECONDS}s")
 
 
-def pinned_input(local, upstream_path, sha256):
-    """The bytes of one pinned input, from `local` or upstream, checksummed."""
+def pinned_input(local, url, name, sha256):
+    """The bytes of one pinned input, from `local` or `url`, checksummed."""
     if local is None:
-        raw = REPOSITORY.replace("github.com", "raw.githubusercontent.com")
-        url = f"{raw}/{COMMIT}/{upstream_path}"
-        with urllib.request.urlopen(url, timeout=SOCKET_TIMEOUT_SECONDS) as response:
+        request = urllib.request.Request(
+            url, headers={"Accept": "application/vnd.github.raw+json"}
+        )
+        with urllib.request.urlopen(request, timeout=SOCKET_TIMEOUT_SECONDS) as response:
             data = read_bounded(response, url)
     else:
         with open(local, "rb") as file:
             data = read_bounded(file, local)
     actual = hashlib.sha256(data).hexdigest()
     if actual != sha256:
-        raise Refusal(f"{upstream_path}: SHA-256 is {actual}, pinned {sha256}")
+        raise Refusal(f"{name}: SHA-256 is {actual}, pinned {sha256}")
     return data
 
 
@@ -202,8 +206,13 @@ def main():
     parser.add_argument("--license", help="local copy of the pinned licence")
     args = parser.parse_args()
     try:
-        source = pinned_input(args.source, SOURCE_PATH, SOURCE_SHA256)
-        license_text = pinned_input(args.license, LICENSE_PATH, LICENSE_SHA256)
+        raw = REPOSITORY.replace("github.com", "raw.githubusercontent.com")
+        source = pinned_input(
+            args.source, f"{raw}/{COMMIT}/{SOURCE_PATH}", SOURCE_PATH, SOURCE_SHA256
+        )
+        license_text = pinned_input(
+            args.license, LICENSE_URL, "the pinned licence", LICENSE_SHA256
+        )
         text = render(blocklist(source), license_text.decode("utf-8"))
         if args.check:
             if OUTPUT.read_bytes() != text.encode("utf-8"):

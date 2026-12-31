@@ -154,6 +154,8 @@ WALKERS: dict[str, Declaration] = {
     ),
     # root: src/ipe-cli/src/.
     "src/ipe-cli/src/driver/commands.rs": Bounded(("src/ipe-cli/src/",)),
+    # root: src/ipe-cli/src/.
+    "src/ipe-cli/src/driver/fetch.rs": Bounded(("src/ipe-cli/src/",)),
     # roots: scratch dirs; no walk of this repository.
     "src/ipe-cli/src/driver/tests/mod.rs": Bounded(("src/ipe-cli/",)),
     # root: src/ipe-cli/help/.
