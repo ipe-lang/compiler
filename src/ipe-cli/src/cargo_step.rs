@@ -1208,14 +1208,20 @@ enum LockEnv<'a> {
     /// The build command's program and environment, so the lock comes from
     /// the toolchain that consumes it.
     Build(&'a Command),
-    /// A bare `cargo` with the ambient environment, plus the named toolchain
-    /// homes set explicitly.
-    Bare(&'a Path, ToolHomes<'a>),
+    /// A gate's `cargo`, confined to its scratch by [`confine_to_gate`].
+    Gate {
+        /// The `cargo` to run.
+        cargo: &'a Path,
+        /// The toolchain homes set over the gate environment.
+        homes: ToolHomes<'a>,
+        /// The proven-private working directory.
+        scratch: &'a Path,
+    },
 }
 
 /// The toolchain homes a host-side cargo child is given explicitly, as
 /// `NAME`/directory pairs, so it reads and writes the very homes a later
-/// step (the Tier-2 jail) binds. Empty leaves the ambient environment.
+/// step (the Tier-2 jail) binds. Empty leaves the homes the child resolves.
 pub type ToolHomes<'a> = &'a [(&'static str, &'a Path)];
 
 /// Set each toolchain home of `homes` on `child`.
@@ -1225,21 +1231,82 @@ fn apply_tool_homes(homes: ToolHomes<'_>, child: &mut Command) {
     }
 }
 
+/// The inherited variables a gate's cargo-family children keep.
+///
+/// Everything else is dropped: no `CARGO_*` setting, rustc wrapper or target
+/// runner beyond what is named here or set by [`confine_to_gate`].
+pub const GATE_ENV_PASSTHROUGH: [&str; 4] = [
+    "PATH",
+    "RUSTUP_HOME",
+    "RUSTUP_TOOLCHAIN",
+    "CARGO_NET_OFFLINE",
+];
+
+/// Confine a gate's cargo-family child to `scratch`: its working directory,
+/// its temp root and an allow-listed environment.
+///
+/// cargo configuration and toolchain files are read from the ancestors of the
+/// working directory, so the child must name its crate by `--manifest-path`
+/// and run in a `scratch` that [`crate::scratch::gate_scratch`] proved
+/// private. `CARGO_HOME` is the user's own; `homes` override the defaults.
+///
+/// # Errors
+/// [`CliError::EnvDirNotAbsolute`] when `CARGO_HOME` is set and relative.
+pub fn confine_to_gate(
+    command: &mut Command,
+    homes: ToolHomes<'_>,
+    scratch: &Path,
+) -> Result<(), CliError> {
+    command
+        .env_clear()
+        .current_dir(scratch)
+        .env("TMPDIR", scratch);
+    for name in GATE_ENV_PASSTHROUGH {
+        if let Some(value) = ipe_env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    let home = crate::env_dir::home().ok();
+    if let Some(home) = &home {
+        command.env("HOME", home.as_path());
+    }
+    let cargo_home =
+        crate::env_dir::tool_home(ipe_env::registry::CARGO_HOME, home.as_ref(), ".cargo")?;
+    if let Some(cargo_home) = cargo_home {
+        command.env("CARGO_HOME", cargo_home.as_path());
+    }
+    apply_tool_homes(homes, command);
+    Ok(())
+}
+
 impl LockEnv<'_> {
     /// The `cargo` the update runs.
     fn program(&self) -> &OsStr {
         match self {
             Self::Build(build) => build.get_program(),
-            Self::Bare(cargo, _) => cargo.as_os_str(),
+            Self::Gate { cargo, .. } => cargo.as_os_str(),
         }
     }
 
-    /// Give `update` the build's environment; a bare `cargo` adds only its homes.
-    fn forward_into(self, update: &mut Command) {
+    /// Aim `update` at the crate in `dir`, under this environment.
+    ///
+    /// A build's update runs in the crate with the build's environment; a
+    /// gate's runs in its scratch and names the crate by manifest.
+    ///
+    /// # Errors
+    /// What [`confine_to_gate`] refuses.
+    fn place(self, update: &mut Command, dir: &Path) -> Result<(), CliError> {
         match self {
-            Self::Build(build) => forward_build_env(build, update),
-            Self::Bare(_, homes) => apply_tool_homes(homes, update),
+            Self::Build(build) => {
+                update.current_dir(dir);
+                forward_build_env(build, update);
+            }
+            Self::Gate { homes, scratch, .. } => {
+                update.arg("--manifest-path").arg(dir.join("Cargo.toml"));
+                confine_to_gate(update, homes, scratch)?;
+            }
         }
+        Ok(())
     }
 }
 
@@ -1261,10 +1328,8 @@ fn update_lock_offline_within(
     ceiling: LocalCeiling,
 ) -> Result<Captured, CliError> {
     let mut update = Command::new(env.program());
-    update
-        .args(["update", "--workspace", "--offline"])
-        .current_dir(dir);
-    env.forward_into(&mut update);
+    update.args(["update", "--workspace", "--offline"]);
+    env.place(&mut update, dir)?;
     run_local(update, ceiling, LocalSource::LockResolve)
         .map_err(|e| local_run_error(Path::new(env.program()), e))
 }
@@ -1285,8 +1350,8 @@ fn update_lock_online_within(
     ceiling: LocalCeiling,
 ) -> Result<Captured, CliError> {
     let mut update = Command::new(env.program());
-    update.args(["update", "--workspace"]).current_dir(dir);
-    env.forward_into(&mut update);
+    update.args(["update", "--workspace"]);
+    env.place(&mut update, dir)?;
     run_local(update, ceiling, LocalSource::LockFetch)
         .map_err(|e| local_run_error(Path::new(env.program()), e))
 }
@@ -1312,7 +1377,8 @@ pub enum LockOutcome {
 /// stdin closed, and judged FFI-bearing: user crates may add names, never
 /// move a pin. A non-zero exit is a [`LockOutcome::Unresolved`] and a
 /// disagreement a [`LockOutcome::Drift`], not errors: the caller decides
-/// whether either is fatal. `homes` are set on the update explicitly.
+/// whether either is fatal. The update runs confined to a fresh gate scratch
+/// ([`confine_to_gate`]), with `homes` set on it explicitly.
 ///
 /// # Errors
 /// - [`CliError::OutputRefused`] if `crate_dir` or its lock is a link.
@@ -1320,6 +1386,7 @@ pub enum LockOutcome {
 ///   group is killed.
 /// - [`CliError::Io`] (naming `crate_dir`) if cargo cannot be spawned or
 ///   waited on, or the lock cannot be written or read back.
+/// - What [`crate::scratch::gate_scratch`] and [`confine_to_gate`] refuse.
 /// - [`CliError::ChildPipeHeld`] if a process cargo started holds a pipe open.
 pub fn lock_offline(
     cargo: &Path,
@@ -1334,8 +1401,13 @@ pub fn lock_offline(
     let held = HeldDir::open(crate_dir, crate::PathRole::BuildOutput)?
         .ok_or_else(|| CliError::from(OutputRefusal::Replaced(crate_dir.to_path_buf())))?;
     seed_lock(&held, set)?;
-    let updated =
-        update_lock_offline_within(LockEnv::Bare(cargo, homes), crate_dir, LOCK_RESOLVE_LIMITS)?;
+    let scratch = crate::scratch::gate_scratch("lock")?;
+    let env = LockEnv::Gate {
+        cargo,
+        homes,
+        scratch: scratch.path(),
+    };
+    let updated = update_lock_offline_within(env, crate_dir, LOCK_RESOLVE_LIMITS)?;
     if !updated.status.success() {
         return Ok(LockOutcome::Unresolved {
             code: updated.status.code(),
@@ -1381,15 +1453,17 @@ pub enum SourcesOutcome {
 /// edges, the root's default features, no dev edges. A `cargo fetch` would
 /// demand more than the build reads (every member's dev dependencies, every
 /// optional allocator of the lock), so a registry cache a build filled would
-/// be refused. `--depth 0` keeps the printed tree to its root. `homes` are set
-/// on the child explicitly. It runs no package code: `tree` runs no build
-/// script and links nothing.
+/// be refused. `--depth 0` keeps the printed tree to its root. The child runs
+/// confined to a fresh gate scratch ([`confine_to_gate`]), with `homes` set on
+/// it explicitly. It runs no package code: `tree` runs no build script and
+/// links nothing.
 ///
 /// # Errors
 /// - [`CliError::LocalLimitExceeded`] if cargo crosses a ceiling; its process
 ///   group is killed.
 /// - [`CliError::Io`] (naming `cargo`) if cargo cannot be spawned or waited on.
 /// - [`CliError::ChildPipeHeld`] if a process cargo started holds a pipe open.
+/// - What [`crate::scratch::gate_scratch`] and [`confine_to_gate`] refuse.
 pub fn unpack_locked_sources(
     cargo: &Path,
     crate_dir: &Path,
@@ -1408,9 +1482,9 @@ pub fn unpack_locked_sources(
         "0",
     ])
     .arg("--manifest-path")
-    .arg(crate_dir.join("Cargo.toml"))
-    .current_dir(crate_dir);
-    apply_tool_homes(homes, &mut walk);
+    .arg(crate_dir.join("Cargo.toml"));
+    let scratch = crate::scratch::gate_scratch("unpack")?;
+    confine_to_gate(&mut walk, homes, scratch.path())?;
     let walked = run_local(walk, SOURCE_UNPACK_LIMITS, LocalSource::SourceUnpack)
         .map_err(|e| local_run_error(cargo, e))?;
     Ok(if walked.status.success() {
@@ -2806,7 +2880,11 @@ mod tests {
             let cargo = sleeping_stub(&base);
             let started = std::time::Instant::now();
             let locked = update_lock_offline_within(
-                LockEnv::Bare(cargo.path(), &[]),
+                LockEnv::Gate {
+                    cargo: cargo.path(),
+                    homes: &[],
+                    scratch: &base,
+                },
                 &base,
                 LOCK_RESOLVE_LIMITS.with_wall(LocalWall::of_secs::<1>()),
             );
@@ -2866,8 +2944,62 @@ mod tests {
             );
             assert_eq!(
                 invocations(&base),
-                ["update --workspace --offline"],
+                [format!(
+                    "update --workspace --offline --manifest-path {}",
+                    base.join("Cargo.toml").display()
+                )],
                 "the lock is narrowed offline, never resolved afresh"
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn lock_offline_runs_under_the_gate_scratch_with_no_ambient_cargo_vars() {
+            let base = scratch("lock-env");
+            let cargo = stub(
+                &base,
+                &format!(
+                    "pwd -P > '{}'\nenv > '{}'",
+                    base.join("cwd").display(),
+                    base.join("env").display()
+                ),
+            );
+            let locked = lock_offline(cargo.path(), &base, &[]);
+            assert_eq!(locked.ok(), Some(LockOutcome::Seeded));
+            let cwd = PathBuf::from(
+                std::fs::read_to_string(base.join("cwd"))
+                    .expect("recorded cwd")
+                    .trim_end(),
+            );
+            let cache = crate::resolve::default_cache_base().expect("cache base");
+            let gate_base = std::fs::canonicalize(cache)
+                .expect("cache base exists")
+                .join("ipe")
+                .join("gate");
+            assert!(
+                cwd.starts_with(&gate_base),
+                "cargo must run in the gate scratch, got {}",
+                cwd.display()
+            );
+            let env = std::fs::read_to_string(base.join("env")).expect("recorded env");
+            let names: Vec<&str> = env
+                .lines()
+                .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+                .collect();
+            let stray: Vec<&&str> = names
+                .iter()
+                .filter(|name| {
+                    (name.starts_with("CARGO") || name.starts_with("RUSTC"))
+                        && !matches!(**name, "CARGO_HOME" | "CARGO_NET_OFFLINE")
+                })
+                .collect();
+            assert!(
+                stray.is_empty(),
+                "ambient cargo variables reached the gate: {stray:?}"
+            );
+            assert!(
+                names.contains(&"CARGO_HOME"),
+                "CARGO_HOME is set explicitly"
             );
             let _ = std::fs::remove_dir_all(&base);
         }

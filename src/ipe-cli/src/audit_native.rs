@@ -61,17 +61,6 @@ use ipe_sandbox::{CanonicalPath, JailMounts, JailPathError};
 
 use crate::CliError;
 use crate::audit::{Check, Rejection};
-#[cfg(any(
-    all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ),
-    target_os = "macos",
-    target_os = "freebsd",
-    target_os = "windows"
-))]
-use crate::scratch::ScratchDir;
-
 /// The platform whose jail is wired and proven on THIS host, so Tier-2 may
 /// certify on it.
 ///
@@ -1039,12 +1028,13 @@ fn native_tier2_on_platform(_audit: &NativeAudit) -> Result<Tier2Outcome, CliErr
     }))
 }
 
-/// Create and return an exclusive Tier-2 probe scratch directory under the OS
-/// temp root, in canonical form.
+/// Create and return an exclusive Tier-2 probe scratch directory, a
+/// [`crate::scratch::gate_scratch`], in canonical form.
 ///
 /// The name is unpredictable (128-bit OS entropy) so a same-user attacker
-/// cannot pre-seed or symlink it. A temp root reached through a symlink
-/// (`/tmp` on macOS) is resolved here, so the jail binds and the payload names
+/// cannot pre-seed or symlink it, and no other user can write any directory
+/// above it, so nothing above it configures the jailed build. A base reached
+/// through a symlink is resolved here, so the jail binds and the payload names
 /// the same directory.
 #[cfg(any(
     all(
@@ -1064,13 +1054,7 @@ fn probe_scratch_dir(root: &Path) -> Result<CanonicalPath, CliError> {
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
     let prefix = format!("ipe-tier2-probe-{slug}");
-    let scratch = ScratchDir::new(&prefix).map_err(|e| {
-        CliError::io(
-            crate::PathRole::BuildOutput,
-            std::path::Path::new(&prefix),
-            e,
-        )
-    })?;
+    let scratch = crate::scratch::gate_scratch(&prefix)?;
     let path = canonical_jail_path(scratch.path())?;
     // The caller removes the scratch once the verdict is in.
     let _dir = scratch.into_path();
