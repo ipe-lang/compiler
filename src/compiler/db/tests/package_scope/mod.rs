@@ -1,4 +1,3 @@
-#![forbid(unsafe_code)]
 //! The import rule across package boundaries, judged in `resolve_imports`.
 //!
 //! Every refusal runs beside a control: the same sources with the importer or
@@ -80,8 +79,9 @@ fn refusal(
     file.and_then(|file| ipe_db::canonicalize(db, root, file).as_ref().err().cloned())
 }
 
+/// The code of a refusal, `None` when the module was accepted.
 fn code_of(diagnostic: Option<&Diagnostic>) -> Option<&'static str> {
-    diagnostic.map(|d| d.code().as_str())
+    Some(diagnostic?.code().as_str())
 }
 
 const MAIN_IMPORTS_INTERNAL: &str = "module Main exposing (main)\n\nimport Geo.Internal\n\nmain : Int\nmain =\n    Geo.Internal.side\n";
