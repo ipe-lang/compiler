@@ -164,6 +164,15 @@ fn kernel_exports(
     }
 }
 
+/// The most modules a bare-name miss lists; a name more modules export names none.
+const MAX_BARE_EXPORTERS: usize = 3;
+
+/// One stdlib module that exports a sought name.
+struct Exporter {
+    home: StdlibHome,
+    imported: bool,
+}
+
 /// The one stdlib module that exports `name` in `namespace`, when this module
 /// does not import it.
 ///
@@ -175,9 +184,35 @@ pub fn sole_unimported_exporter(
     env: &Env,
     interner: &Interner,
 ) -> Option<Box<StdlibHome>> {
+    let sole = exporters(name, namespace, env, interner, 1)?.pop()?;
+    (!sole.imported).then(|| Box::new(sole.home))
+}
+
+/// The stdlib modules that export the value `name`, for a bare use of it.
+///
+/// Empty when none does, when more than [`MAX_BARE_EXPORTERS`] do, or when one
+/// of them is already imported.
+pub fn unimported_value_exporters(name: &str, env: &Env, interner: &Interner) -> Box<[StdlibHome]> {
+    match exporters(name, Namespace::Value, env, interner, MAX_BARE_EXPORTERS) {
+        Some(found) if found.iter().all(|exporter| !exporter.imported) => {
+            found.into_iter().map(|exporter| exporter.home).collect()
+        }
+        _ => Box::default(),
+    }
+}
+
+/// The stdlib modules that export `name` in `namespace`, or `None` when more
+/// than `ceiling` of them do.
+fn exporters(
+    name: &str,
+    namespace: Namespace,
+    env: &Env,
+    interner: &Interner,
+    ceiling: usize,
+) -> Option<Vec<Exporter>> {
     let compiled = compiled_exports()?;
     let mut seen_kernels: BTreeSet<KernelModule> = BTreeSet::new();
-    let mut found: Option<(&'static str, Option<KernelModule>, &'static str)> = None;
+    let mut found: Vec<Exporter> = Vec::new();
     for row in STDLIB {
         let segments: Vec<&str> = row.dotted.split('.').collect();
         let (kernel, canonical) = match row.role {
@@ -210,7 +245,7 @@ pub fn sole_unimported_exporter(
             }
             Role::Retired | Role::DocOnly { .. } => continue,
         };
-        if found.is_some() {
+        if found.len() >= ceiling {
             return None;
         }
         let last = segments.last().copied()?;
@@ -218,24 +253,24 @@ pub fn sole_unimported_exporter(
             Some(canonical) if !bare_import_binds(row.dotted, last) => canonical,
             _ => last,
         };
-        found = Some((row.dotted, kernel, qualifier));
-    }
-    let (dotted, kernel, qualifier) = found?;
-    let imported = env
-        .import_scope
-        .imported_modules
-        .iter()
-        .any(|identity| match identity {
-            ModuleIdentity::Kernel(module) => Some(*module) == kernel,
-            ModuleIdentity::Source(path) => path
-                .iter()
-                .map(|seg| interner.resolve(*seg))
-                .eq(dotted.split('.').map(Some)),
+        let imported = env
+            .import_scope
+            .imported_modules
+            .iter()
+            .any(|identity| match identity {
+                ModuleIdentity::Kernel(module) => Some(*module) == kernel,
+                ModuleIdentity::Source(path) => path
+                    .iter()
+                    .map(|seg| interner.resolve(*seg))
+                    .eq(row.dotted.split('.').map(Some)),
+            });
+        found.push(Exporter {
+            home: StdlibHome {
+                module: row.dotted.into(),
+                qualifier: qualifier.into(),
+            },
+            imported,
         });
-    (!imported).then(|| {
-        Box::new(StdlibHome {
-            module: dotted.into(),
-            qualifier: qualifier.into(),
-        })
-    })
+    }
+    Some(found)
 }

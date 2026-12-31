@@ -36,7 +36,7 @@ use crate::scope::{
     AliasBody, BoundBuiltin, Clash, ExprTarget, Identity, ModuleScope, Origin, QualifiedType,
     Resolved, Scope, Tier, TypeTarget as ScopeType, ValueIdentity,
 };
-use crate::stdlib_exports::{Namespace, sole_unimported_exporter};
+use crate::stdlib_exports::{Namespace, sole_unimported_exporter, unimported_value_exporters};
 use ctor_clause::{
     CtorFilter, CtorOffer, JudgedCtors, Withheld, exposed_ctor_filter, judge_ctor_clause,
 };
@@ -5951,7 +5951,12 @@ fn used_before_bound(
     match err {
         Diagnostic::Name {
             span,
-            msg: NameError::ValueNotFound { name, suggestions },
+            msg:
+                NameError::ValueNotFound {
+                    name,
+                    suggestions,
+                    exporters,
+                },
         } => {
             let wanted = interner.lookup(&name);
             let mut bound = None;
@@ -5964,7 +5969,11 @@ fn used_before_bound(
             }
             let msg = match bound {
                 Some(bound) => NameError::LetUsedBeforeBound { name, bound },
-                None => NameError::ValueNotFound { name, suggestions },
+                None => NameError::ValueNotFound {
+                    name,
+                    suggestions,
+                    exporters,
+                },
             };
             Diagnostic::Name { span, msg }
         }
@@ -6691,6 +6700,7 @@ fn value_not_found(
     Ok(Diagnostic::Name {
         span,
         msg: NameError::ValueNotFound {
+            exporters: unimported_value_exporters(&name_s, env, interner),
             suggestions: Candidates::at(
                 EditTarget::whole(span, &name_s),
                 suggestions(

@@ -4066,7 +4066,7 @@ const fn if_defect_str(d: IfDefect) -> &'static str {
         IfDefect::MissingCondition => "this `if` is missing its condition",
         IfDefect::MissingThen => "expected `then` after the condition",
         IfDefect::AssignInCondition => "`=` defines a value: compare two values with `==`",
-        IfDefect::MissingElse => "expected `else` after the `then` branch",
+        IfDefect::MissingElse => "this `if` has no `else`: both outcomes must produce a value",
     }
 }
 
@@ -4756,6 +4756,7 @@ mod tests {
         let d = Diagnostic::Name {
             span: Span::new(0, 6),
             msg: NameError::ValueNotFound {
+                exporters: Box::default(),
                 name: "lenght".into(),
                 suggestions: Candidates::hints(ranked("lenght", &["lengths", "length"])),
             },
@@ -4908,6 +4909,7 @@ mod tests {
         let d = Diagnostic::Name {
             span: Span::new(8, 11), // `foo` after the tab.
             msg: NameError::ValueNotFound {
+                exporters: Box::default(),
                 name: "foo".into(),
                 suggestions: Candidates::default(),
             },
@@ -4927,6 +4929,7 @@ mod tests {
         let dw = Diagnostic::Name {
             span: Span::new(16, 17), // the `x`.
             msg: NameError::ValueNotFound {
+                exporters: Box::default(),
                 name: "x".into(),
                 suggestions: Candidates::default(),
             },
@@ -4951,6 +4954,7 @@ mod tests {
         let d = Diagnostic::Name {
             span: Span::new(0, 6),
             msg: NameError::ValueNotFound {
+                exporters: Box::default(),
                 name: "lenght".into(),
                 suggestions: Candidates::at(
                     EditTarget::whole(Span::new(0, 6), "lenght"),
@@ -4975,6 +4979,7 @@ mod tests {
         let d = Diagnostic::Name {
             span: Span::new(0, 6),
             msg: NameError::ValueNotFound {
+                exporters: Box::default(),
                 name: "lenght".into(),
                 suggestions: Candidates::at(
                     EditTarget::whole(Span::new(0, 6), "lenght"),

@@ -458,6 +458,7 @@ mod tests {
         Diagnostic::Name {
             span,
             msg: NameError::ValueNotFound {
+                exporters: Box::default(),
                 name: typo.into(),
                 suggestions: Candidates::at(EditTarget::whole(span, typo), ranked(typo, names)),
             },
@@ -470,6 +471,7 @@ mod tests {
         let d = Diagnostic::Name {
             span: Span::DUMMY,
             msg: NameError::ValueNotFound {
+                exporters: Box::default(),
                 name: "mab".into(),
                 suggestions: Candidates::hints(ranked("mab", &["map", "mad"])),
             },
