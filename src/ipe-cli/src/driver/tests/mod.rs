@@ -665,18 +665,21 @@ fn ipe_fix_never_rewrites_qualified_token_whole() {
     );
 }
 
-/// A diagnostic `ipe fix` has no edit for names the command that shows it.
+/// `ipe fix` on a file it cannot fix exits non-zero, naming the command that shows the error.
 #[test]
-fn ipe_fix_without_a_suggestion_names_the_command_that_shows_the_diagnostic() {
+fn ipe_fix_fails_while_the_file_still_has_an_error() {
     let dir = fix_project(
         "fix_no_suggestion",
         FIX_MANIFEST,
         &[("Main.ipe", "module Main exposing (main)\n\nmain = (1 +\n")],
     );
-    let (fixed, out, _after) = fix_main_of(&dir);
-    assert!(fixed.is_ok(), "{:?}", fixed.err());
-    assert!(out.contains("no machine-applicable suggestions"), "{out}");
-    assert!(out.contains("`ipe type-check "), "{out}");
+    let args = ["src/Main.ipe".to_owned(), "--yes".to_owned()];
+    let fixed = super::commands::run_fix_in(&dir, &args);
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        matches!(&fixed, Err(CliError::CheckFailed(m)) if m.to_string().contains("`ipe type-check src/Main.ipe`")),
+        "{fixed:?}"
+    );
 }
 
 /// A module that defines `lenght` and exposes it.
@@ -710,15 +713,21 @@ const FIX_MANIFEST: &str =
     "module Package exposing (package)\n\n\npackage =\n    { name = \"fix\" }\n";
 
 /// Run `ipe fix --yes` in the root `dir` over the optional file argument `arg`, reporting to `out`.
-fn fix_in(dir: &Path, arg: Option<&str>, out: &mut Vec<u8>) -> Result<(), CliError> {
+fn fix_in(dir: &Path, arg: Option<&str>, out: &mut Vec<u8>) -> Result<FixVerdict, CliError> {
     let (root, file) = analysis_root(dir, arg.map(Path::new))?;
-    apply_fixes_cmd(&root, file.as_ref(), true, out)
+    apply_fixes_cmd(
+        &root,
+        file.as_ref(),
+        true,
+        crate::screen::Stream::Stdout,
+        out,
+    )
 }
 
 /// Run `ipe fix --yes` on `src/Main.ipe` of `dir`, then remove `dir`.
 ///
 /// Returns the command's result, its report, and `Main.ipe` as it was left.
-fn fix_main_of(dir: &Path) -> (Result<(), CliError>, String, Option<String>) {
+fn fix_main_of(dir: &Path) -> (Result<FixVerdict, CliError>, String, Option<String>) {
     let main = dir.join("src").join("Main.ipe");
     let mut out = Vec::new();
     let fixed = fix_in(dir, Some("src/Main.ipe"), &mut out);
@@ -802,8 +811,15 @@ fn ipe_fix_tries_every_entry_past_a_refusal() {
         failed: false,
         kept: Vec::new(),
     };
-    let fixed = analysis_root(&dir, None)
-        .and_then(|(root, file)| apply_fixes_cmd(&root, file.as_ref(), true, &mut out));
+    let fixed = analysis_root(&dir, None).and_then(|(root, file)| {
+        apply_fixes_cmd(
+            &root,
+            file.as_ref(),
+            true,
+            crate::screen::Stream::Stdout,
+            &mut out,
+        )
+    });
     let helpers_after = fs::read_to_string(dir.join("src").join("Helpers.ipe")).ok();
     let _ = fs::remove_dir_all(&dir);
     let out = String::from_utf8_lossy(&out.kept);
@@ -827,16 +843,20 @@ fn ipe_fix_reports_every_unfixed_entry() {
         path: PathBuf::from(name),
         source: std::io::ErrorKind::NotFound.into(),
     };
-    let none = super::commands_pkg::entries_outcome(Vec::new(), &mut out);
+    let stream = crate::screen::Stream::Stdout;
+    let none = super::commands_pkg::entries_outcome(Vec::new(), stream, &mut out);
     assert!(none.is_ok(), "{none:?}");
-    let one = super::commands_pkg::entries_outcome(vec![refused("a.ipe")], &mut out);
+    let one = super::commands_pkg::entries_outcome(vec![refused("a.ipe")], stream, &mut out);
     assert!(
         matches!(&one, Err(CliError::Io { path, .. }) if path == Path::new("a.ipe")),
         "{one:?}"
     );
     assert!(out.is_empty(), "a lone refusal is returned, not reported");
-    let two =
-        super::commands_pkg::entries_outcome(vec![refused("a.ipe"), refused("b.ipe")], &mut out);
+    let two = super::commands_pkg::entries_outcome(
+        vec![refused("a.ipe"), refused("b.ipe")],
+        stream,
+        &mut out,
+    );
     let out = String::from_utf8_lossy(&out);
     assert!(
         matches!(&two, Err(CliError::ProjectRefused(m))

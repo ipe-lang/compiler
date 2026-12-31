@@ -18,7 +18,9 @@ use crate::project_root::{
 };
 use crate::publisher::{AttestedActor, BlessedPublisher};
 use crate::remote_ingest::{InheritedError, InheritedInput, InheritedRole, run_inherited};
+use crate::screen::{Screen, Stream, Tone};
 use crate::source_snapshot::{BuildRole, Limits, SourceOrigin, SourceSnapshot, TestView};
+use crate::style::{GUTTER, TerminalSafe};
 use crate::verb::Verb;
 use crate::{
     Applicability, BTreeMap, Diagnostic, HelpLine, Interner, Path, PathBuf, Suggestion, Write,
@@ -4779,6 +4781,29 @@ pub fn line_col(src: &str, offset: usize) -> (usize, usize) {
     (line, col)
 }
 
+/// Whether the files `ipe fix` was pointed at still hold an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixVerdict {
+    /// Every one passes the check.
+    Clean,
+    /// At least one still has an error; its reason was reported.
+    Unfixed,
+}
+
+/// Report one `ipe fix` line about `entry` to `w`, framed for `stream`.
+fn fix_line<W: Write>(
+    w: &mut W,
+    stream: Stream,
+    tone: Tone,
+    entry: &Path,
+    text: &str,
+) -> Result<(), CliError> {
+    Screen::new(stream)
+        .line(tone, text)
+        .emit_chatter_into(w)
+        .map_err(|e| CliError::io(crate::PathRole::Entry, entry, e))
+}
+
 /// The fix command/flow: diagnose what `file` names in `root` with the build's
 /// own resolution and apply the machine-applicable suggestions of its first
 /// diagnostic.
@@ -4794,7 +4819,7 @@ pub fn line_col(src: &str, offset: usize) -> (usize, usize) {
 /// `auto` (set by `--yes` / `--fix`) is durable authorization to apply every
 /// edit without prompting; otherwise each edit is confirmed interactively on
 /// stdin. The patch is never silent: every applied or skipped edit is reported
-/// on `w`. The patched text is re-checked by the same resolution before it
+/// on `w`, framed for `stream`. The patched text is re-checked by the same resolution before it
 /// replaces the file ([`judge_patch`]), and the file is replaced only while it
 /// still holds the bytes that were diagnosed.
 ///
@@ -4811,17 +4836,23 @@ pub fn apply_fixes_cmd<W: Write + Send>(
     root: &ProjectRoot,
     file: Option<&FileArg>,
     auto: bool,
+    stream: Stream,
     w: &mut W,
-) -> Result<(), CliError> {
+) -> Result<FixVerdict, CliError> {
     // A second graph over the same `src/` modules would re-diagnose bytes the
     // first graph already rewrote, so the fix judges the programs alone.
     let target = analysis_target(root, file, WholeProject::Programs)?;
     crate::threads::run_compile(|| {
-        let failed: Vec<CliError> = analysis_graphs(&target)?
-            .into_iter()
-            .filter_map(|graph| fix_entry(graph, auto, w).err())
-            .collect();
-        entries_outcome(failed, w)
+        let mut verdict = FixVerdict::Clean;
+        let mut failed: Vec<CliError> = Vec::new();
+        for graph in analysis_graphs(&target)? {
+            match fix_entry(graph, auto, stream, w) {
+                Ok(FixVerdict::Clean) => {}
+                Ok(FixVerdict::Unfixed) => verdict = FixVerdict::Unfixed,
+                Err(error) => failed.push(error),
+            }
+        }
+        entries_outcome(failed, stream, w).map(|()| verdict)
     })?
 }
 
@@ -4832,6 +4863,7 @@ pub fn apply_fixes_cmd<W: Write + Send>(
 /// entries were left unfixed when more than one was.
 pub(super) fn entries_outcome<W: Write>(
     mut failed: Vec<CliError>,
+    stream: Stream,
     w: &mut W,
 ) -> Result<(), CliError> {
     match failed.len() {
@@ -4839,13 +4871,15 @@ pub(super) fn entries_outcome<W: Write>(
         1 => failed.pop().map_or(Ok(()), Err),
         count => {
             for error in failed {
-                writeln!(w, "{}", text::msg::fix_entry_failed(&error)).map_err(|e| {
-                    CliError::Io {
+                // The refusal renders itself, so it is guttered, not re-toned.
+                Screen::new(stream)
+                    .guttered(&text::msg::fix_entry_failed(&error).to_string())
+                    .emit_chatter_into(w)
+                    .map_err(|e| CliError::Io {
                         role: crate::PathRole::Stream,
                         path: PathBuf::from("<stdout>"),
                         source: e,
-                    }
-                })?;
+                    })?;
             }
             Err(CliError::ProjectRefused(text::msg::fix_entries_failed(
                 &count,
@@ -4855,52 +4889,51 @@ pub(super) fn entries_outcome<W: Write>(
 }
 
 /// Fix the entry of one source graph; every report names the entry's file.
-fn fix_entry<W: Write>(mut graph: SourceGraph, auto: bool, w: &mut W) -> Result<(), CliError> {
+fn fix_entry<W: Write>(
+    mut graph: SourceGraph,
+    auto: bool,
+    stream: Stream,
+    w: &mut W,
+) -> Result<FixVerdict, CliError> {
     let blame_path = graph.entry_path().to_path_buf();
     let entry = blame_path.as_path();
     let entry_real = fs::canonicalize(&blame_path)
         .map_err(|e| CliError::io(crate::PathRole::Entry, &blame_path, e))?;
     let source = graph.entry_file.text(&graph.db).clone();
     let first = run_fix_check(&graph, &blame_path, &entry_real)?;
-    let Some(diag) = answerable_diagnostic(first, &source, entry, w)? else {
-        return Ok(());
+    let diag = match answerable_diagnostic(first, &source, entry, stream, w)? {
+        Ok(diag) => diag,
+        Err(verdict) => return Ok(verdict),
     };
 
     let candidates = machine_applicable_suggestions(&diag);
     let selected = select_non_overlapping(candidates, source.len());
     if selected.is_empty() {
-        writeln!(
-            w,
-            "fix: no machine-applicable suggestions for {} [{}]; `ipe type-check {}` shows it",
+        let text = format!(
+            "fix: no machine-applicable suggestions for {} [{}]",
             entry.display(),
-            diag.code().as_str(),
-            entry.display()
-        )
-        .map_err(|e| CliError::io(crate::PathRole::Entry, entry, e))?;
-        return Ok(());
+            diag.code().as_str()
+        );
+        fix_line(w, stream, Tone::UserError, entry, &text)?;
+        return Ok(FixVerdict::Unfixed);
     }
-    let chosen = choose_edits(&source, &selected, entry, auto, w)?;
+    let chosen = choose_edits(&source, &selected, entry, auto, stream, w)?;
     if chosen.is_empty() {
-        writeln!(w, "fix: no edits applied")
-            .map_err(|e| CliError::io(crate::PathRole::Entry, entry, e))?;
-        return Ok(());
+        fix_line(w, stream, Tone::UserError, entry, "fix: no edits applied")?;
+        return Ok(FixVerdict::Unfixed);
     }
 
     let Some(patched) = apply_fixes(&source, &chosen) else {
-        writeln!(
-            w,
-            "fix: internal span mismatch — file left unchanged (please report)"
-        )
-        .map_err(|e| CliError::io(crate::PathRole::Entry, entry, e))?;
-        return Ok(());
+        let text = "fix: internal span mismatch — file left unchanged (please report)";
+        fix_line(w, stream, Tone::InternalError, entry, text)?;
+        return Ok(FixVerdict::Unfixed);
     };
 
     // Re-parse guard: refuse to keep a patch whose result no longer parses.
     let mut guard_interner = Interner::new();
     if ipe_parse::parse_module(&patched, &mut guard_interner).is_err() {
-        writeln!(w, "{PATCH_NO_LONGER_PARSES}")
-            .map_err(|e| CliError::io(crate::PathRole::Entry, entry, e))?;
-        return Ok(());
+        fix_line(w, stream, Tone::UserError, entry, PATCH_NO_LONGER_PARSES)?;
+        return Ok(FixVerdict::Unfixed);
     }
 
     // Second gate: the patched text, re-checked in memory by the same
@@ -4908,29 +4941,30 @@ fn fix_entry<W: Write>(mut graph: SourceGraph, auto: bool, w: &mut W) -> Result<
     ipe_db::set_text_if_changed(&mut graph.db, graph.entry_file, &patched);
     let after = run_fix_check(&graph, &blame_path, &entry_real)?;
     if let Some(refusal) = patch_refusal(&diag, &chosen, &after) {
-        writeln!(w, "{refusal}").map_err(|e| CliError::io(crate::PathRole::Entry, entry, e))?;
-        return Ok(());
+        fix_line(w, stream, Tone::UserError, entry, &refusal)?;
+        return Ok(FixVerdict::Unfixed);
     }
 
     let FixWrite::Applied(backup) = write_fix(entry, &entry_real, &source, &patched)? else {
-        writeln!(
-            w,
+        let text = format!(
             "fix: {} changed while it was being fixed — file left unchanged",
             entry.display()
-        )
-        .map_err(|e| CliError::io(crate::PathRole::Entry, entry, e))?;
-        return Ok(());
+        );
+        fix_line(w, stream, Tone::UserError, entry, &text)?;
+        return Ok(FixVerdict::Unfixed);
     };
-    writeln!(
-        w,
+    let applied = format!(
         "fix: applied {} edit(s) to {}",
         chosen.len(),
         entry.display()
-    )
-    .map_err(|e| CliError::io(crate::PathRole::Entry, entry, e))?;
-    writeln!(w, "fix: original kept at {}", backup.display())
-        .map_err(|e| CliError::io(crate::PathRole::Entry, entry, e))?;
-    Ok(())
+    );
+    fix_line(w, stream, Tone::Success, entry, &applied)?;
+    let kept = format!("fix: original kept at {}", backup.display());
+    fix_line(w, stream, Tone::Aux, entry, &kept)?;
+    Ok(match after {
+        FixCheck::Clean => FixVerdict::Clean,
+        FixCheck::InEntry { .. } | FixCheck::Elsewhere { .. } => FixVerdict::Unfixed,
+    })
 }
 
 /// What writing one fix did.
@@ -4991,7 +5025,7 @@ fn write_fix(shown: &Path, real: &Path, source: &str, patched: &str) -> Result<F
     }
 }
 
-/// The diagnostic `ipe fix` may answer from `check`, or `None` once it has said why there is none.
+/// The diagnostic `ipe fix` may answer from `check`, or the verdict once it has said why there is none.
 ///
 /// Only a diagnostic the fix target owns, framed against exactly the `source`
 /// that was diagnosed, is answerable.
@@ -4999,24 +5033,37 @@ fn answerable_diagnostic<W: Write>(
     check: FixCheck,
     source: &str,
     entry: &Path,
+    stream: Stream,
     w: &mut W,
-) -> Result<Option<Box<Diagnostic>>, CliError> {
-    let refusal = match check {
-        FixCheck::InEntry { src, diag } if src == source => return Ok(Some(diag)),
-        FixCheck::Clean => format!("fix: nothing to do — {} compiles cleanly", entry.display()),
-        FixCheck::InEntry { .. } => format!(
-            "fix: the diagnosed source is not {} — file left unchanged (please report)",
-            entry.display()
+) -> Result<Result<Box<Diagnostic>, FixVerdict>, CliError> {
+    let (verdict, tone, text) = match check {
+        FixCheck::InEntry { src, diag } if src == source => return Ok(Ok(diag)),
+        FixCheck::Clean => (
+            FixVerdict::Clean,
+            Tone::Success,
+            format!("fix: nothing to do — {} compiles cleanly", entry.display()),
         ),
-        FixCheck::Elsewhere { file, diag } => format!(
-            "fix: the first diagnostic [{}] is in {}, not {} — no edits applied",
-            diag.code().as_str(),
-            file.display(),
-            entry.display()
+        FixCheck::InEntry { .. } => (
+            FixVerdict::Unfixed,
+            Tone::InternalError,
+            format!(
+                "fix: the diagnosed source is not {} — file left unchanged (please report)",
+                entry.display()
+            ),
+        ),
+        FixCheck::Elsewhere { file, diag } => (
+            FixVerdict::Unfixed,
+            Tone::UserError,
+            format!(
+                "fix: the first diagnostic [{}] is in {}, not {} — no edits applied",
+                diag.code().as_str(),
+                file.display(),
+                entry.display()
+            ),
         ),
     };
-    writeln!(w, "{refusal}").map_err(|e| CliError::io(crate::PathRole::Entry, entry, e))?;
-    Ok(None)
+    fix_line(w, stream, tone, entry, &text)?;
+    Ok(Err(verdict))
 }
 
 /// The `selected` edits to apply: all of them under `auto`, else each one the user confirms.
@@ -5025,6 +5072,7 @@ fn choose_edits<W: Write>(
     selected: &[Suggestion],
     entry: &Path,
     auto: bool,
+    stream: Stream,
     w: &mut W,
 ) -> Result<Vec<Suggestion>, CliError> {
     let mut chosen: Vec<Suggestion> = Vec::new();
@@ -5034,20 +5082,23 @@ fn choose_edits<W: Write>(
         let original = source.get(lo..hi).unwrap_or("");
         let (line, col) = line_col(source, lo);
         if auto {
-            writeln!(
-                w,
+            let text = format!(
                 "fix: replacing `{original}` with `{}` at {}:{line}:{col}",
                 s.replacement,
                 entry.display()
-            )
-            .map_err(|e| CliError::io(crate::PathRole::Entry, entry, e))?;
+            );
+            fix_line(w, stream, Tone::Text, entry, &text)?;
             chosen.push(s.clone());
         } else {
-            write!(
-                w,
-                "Replace `{original}` with `{}` at {}:{line}:{col}? [y/N] ",
+            let question = format!(
+                "Replace `{original}` with `{}` at {}:{line}:{col}?",
                 s.replacement,
                 entry.display()
+            );
+            write!(
+                w,
+                "{GUTTER}{} [y/N] ",
+                TerminalSafe::sanitize(&question).as_str()
             )
             .map_err(|e| CliError::io(crate::PathRole::Entry, entry, e))?;
             w.flush()

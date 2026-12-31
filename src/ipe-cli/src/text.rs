@@ -710,6 +710,8 @@ messages! {
     port_invalid(command, value) = "port-invalid";
     /// `ipe fix` without its path.
     fix_usage = "fix-usage";
+    /// The file `ipe fix` was given still has an error.
+    fix_unfixed(path) = "fix-unfixed";
     /// `ipe fix` found every backup slot taken.
     fix_backups_full(file, dir, slots) = "fix-backups-full";
     /// One entry `ipe fix` could not fix, among several.

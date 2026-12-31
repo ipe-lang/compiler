@@ -1,10 +1,10 @@
 use super::{
-    BuildOptions, BundleFinish, BundleHost, CliError, EmittedCrate, OutTarget, PackageFrontEnd,
-    Packaged, RuntimeContext, RuntimeEmit, SettingsSource, apply_fixes_cmd, attribute_canon_errors,
-    attribute_post_link_error, bluegreen_enabled, build_held_into, build_root_into,
-    bundle_delivery, compile_prepared, create_source_root, emit_machine_error, emit_permissions,
-    find_manifest_for_ipe_file, frame_infer_error, gate_decoder_pipelines, home_to_source_map,
-    run_version,
+    BuildOptions, BundleFinish, BundleHost, CliError, EmittedCrate, FixVerdict, OutTarget,
+    PackageFrontEnd, Packaged, RuntimeContext, RuntimeEmit, SettingsSource, apply_fixes_cmd,
+    attribute_canon_errors, attribute_post_link_error, bluegreen_enabled, build_held_into,
+    build_root_into, bundle_delivery, compile_prepared, create_source_root, emit_machine_error,
+    emit_permissions, find_manifest_for_ipe_file, frame_infer_error, gate_decoder_pipelines,
+    home_to_source_map, run_version,
 };
 use crate::runtime_embed::{RuntimeRemedy, RuntimeSource};
 use std::num::NonZeroU8;
@@ -465,7 +465,14 @@ impl HeldBuild {
     /// # Errors
     /// The refusals of [`apply_fixes_cmd`] and [`HeldBuild::read`].
     pub fn fixed(self) -> Result<Self, CliError> {
-        apply_fixes_cmd(&self.root, None, true, &mut crate::progress::Door::Stderr)?;
+        // What the fix leaves unfixed, the build that follows reports.
+        apply_fixes_cmd(
+            &self.root,
+            None,
+            true,
+            crate::screen::Stream::Stderr,
+            &mut crate::progress::Door::Stderr,
+        )?;
         Self::read(self.root)
     }
 
@@ -4405,16 +4412,34 @@ pub const fn run_explain(_rest: &[String]) -> Result<(), CliError> {
 /// `ipe fix <path>` — apply machine-applicable fixes to the source file.
 /// Default is interactive per-edit confirmation;
 /// `--yes` is durable authorization to apply every machine-applicable edit.
+///
+/// # Errors
+/// Every refusal of [`run_fix_in`] over the current directory.
 pub fn run_fix(rest: &[String]) -> Result<(), CliError> {
+    run_fix_in(&working_dir()?, rest)
+}
+
+/// [`run_fix`] with `cwd` as the current directory.
+///
+/// # Errors
+/// [`CliError::CheckFailed`] while the named file still has an error; every
+/// refusal of argument parsing, [`analysis_root`] and [`apply_fixes_cmd`].
+pub(super) fn run_fix_in(cwd: &Path, rest: &[String]) -> Result<(), CliError> {
     let args = cli_args::parse_fix(rest)?;
-    let (root, file) = analysis_root(&working_dir()?, Some(Path::new(&args.entry)))?;
-    apply_fixes_cmd(
+    let (root, file) = analysis_root(cwd, Some(Path::new(&args.entry)))?;
+    let verdict = apply_fixes_cmd(
         &root,
         file.as_ref(),
         args.auto,
+        crate::screen::Stream::Stdout,
         &mut crate::progress::Door::Stdout,
     )?;
-    Ok(())
+    match verdict {
+        FixVerdict::Clean => Ok(()),
+        FixVerdict::Unfixed => Err(CliError::CheckFailed(crate::text::msg::fix_unfixed(
+            &args.entry,
+        ))),
+    }
 }
 
 // ===========================================================================
