@@ -4071,6 +4071,53 @@ impl Arm {
     }
 }
 
+impl Pat {
+    /// Every name the pattern binds, recursively: the names it shadows in the
+    /// arm or destructure body.
+    #[must_use]
+    pub fn binders(&self) -> Vec<Symbol> {
+        let mut out = Vec::new();
+        self.push_binders(&mut out);
+        out
+    }
+
+    /// Append every name the pattern binds to `out`.
+    pub fn push_binders(&self, out: &mut Vec<Symbol>) {
+        match self {
+            Self::Var(s) => out.push(*s),
+            Self::Alias(inner, s) => {
+                out.push(*s);
+                inner.push_binders(out);
+            }
+            Self::Ctor { args, .. } | Self::Tuple(args) => {
+                for p in args {
+                    p.push_binders(out);
+                }
+            }
+            Self::Record(fields) => {
+                for (_, p) in fields {
+                    p.push_binders(out);
+                }
+            }
+            Self::Slice { prefix, rest, .. } => {
+                for p in prefix {
+                    p.push_binders(out);
+                }
+                if let Some(p) = rest {
+                    p.push_binders(out);
+                }
+            }
+            // A `SharedAlts` alternative is binder-free.
+            Self::Wildcard
+            | Self::Int(_)
+            | Self::Bool(_)
+            | Self::Char(_)
+            | Self::Str(_)
+            | Self::Or(_) => {}
+        }
+    }
+}
+
 /// A pattern.
 ///
 /// A constructor pattern ([`Pat::Ctor`]) carries payload sub-patterns; a
