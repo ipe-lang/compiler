@@ -385,7 +385,7 @@ pub fn foreign_types_json(
     let opaque: Vec<serde_json::Value> = catalog
         .opaque_reasons()
         .iter()
-        .map(|r| serde_json::json!({ "name": r.name, "reason": r.reason }))
+        .map(|r| serde_json::json!({ "name": r.name, "reason": r.reason.to_string() }))
         .collect();
     Some(serde_json::json!({ "transparent": transparent, "opaque": opaque }))
 }
