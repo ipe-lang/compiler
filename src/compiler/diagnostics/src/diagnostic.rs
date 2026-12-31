@@ -539,6 +539,9 @@ pub enum ParseError {
     /// Use `let … in` for pure bindings; lift with `Task.succeed` if a `Task`
     /// result is genuinely needed. [IPE-P0065]
     SteplessDo,
+    /// A `where` block under an expression; Ipê binds local names with
+    /// `let … in`. [IPE-P0001]
+    WhereClause,
     /// A doc-string (`{-| … -}`) is attached to a non-exported binding.
     ///
     /// Only exported symbols are reachable by doc-tooling; a doc-string on an
@@ -3908,7 +3911,9 @@ const fn bug_code_family() -> Code {
 
 const fn parse_code(msg: &ParseError) -> Code {
     in_parse(match msg {
-        ParseError::Unexpected | ParseError::UnexpectedToken { .. } => IPE_P0001,
+        ParseError::Unexpected | ParseError::UnexpectedToken { .. } | ParseError::WhereClause => {
+            IPE_P0001
+        }
         ParseError::UnexpectedEof { .. } => IPE_P0002,
         ParseError::TooDeep | ParseError::NestingTooDeep { .. } => IPE_P0003,
         ParseError::UnknownChar(_) => IPE_P0010,
@@ -4179,6 +4184,11 @@ fn parse_help(msg: &ParseError) -> Vec<HelpLine> {
              `\"like this\"`"
                 .into(),
         )],
+        ParseError::WhereClause => vec![HelpLine::Note(
+            "bind the names before the expression that uses them: \
+             `let greeting = \"hi\" in Io.println greeting`"
+                .into(),
+        )],
         ParseError::Unexpected
         | ParseError::UnexpectedToken { .. }
         | ParseError::UnexpectedEof { .. }
@@ -4244,6 +4254,16 @@ fn unbound_value_help(
             "there is no `null`: a value that may be missing is a `Maybe`, written \
              `Nothing` or `Just x`"
                 .into(),
+        ));
+    }
+    if matches!(name, "print" | "println" | "printf" | "puts" | "putStrLn") {
+        lines.push(HelpLine::Note(
+            "to print a line, `import Ipe.Io as Io` and call `Io.println \"hi\"`".into(),
+        ));
+    }
+    if name == "where" {
+        lines.push(HelpLine::Note(
+            "there is no `where` block: bind local names with `let … in`".into(),
         ));
     }
     lines
