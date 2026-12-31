@@ -8732,12 +8732,12 @@ fn canonicalise_asserted_call(
             }
             crate::asserted::AssertedCallee::RustFn => {
                 "`Rust.fn` takes exactly two string literals: the crate and the item \
-                 path (`Rust.fn \"sha2\" \"Sha256::digest\"`)"
+                 path (`Rust.fn \"libm\" \"sqrt\"`)"
                     .to_owned()
             }
             crate::asserted::AssertedCallee::RustConst => {
                 "`Rust.const` takes exactly two string literals: the crate and the item \
-                 path (`Rust.const \"std\" \"f64::consts::PI\"`)"
+                 path (`Rust.const \"statrs\" \"consts::EULER_MASCHERONI\"`)"
                     .to_owned()
             }
         }));

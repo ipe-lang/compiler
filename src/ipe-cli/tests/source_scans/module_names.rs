@@ -53,7 +53,7 @@ const SPELLED_AS_ABSENT: &[&str] = &[
 
 const MAX_TEXT_ENTRIES: usize = 4096;
 
-fn repo_root() -> PathBuf {
+pub fn repo_root() -> PathBuf {
     let joined = e2e_support::manifest_dir!().join("..").join("..");
     std::fs::canonicalize(&joined).unwrap_or(joined)
 }
@@ -196,7 +196,7 @@ fn text_files(dir: &Path) -> Vec<(PathBuf, String)> {
 
 /// Every user-facing text file, each listed root checked to hold one.
 #[allow(clippy::expect_used)] // an unreadable page must fail the scan, never be skipped
-fn user_facing_text() -> Vec<(PathBuf, String)> {
+pub fn user_facing_text() -> Vec<(PathBuf, String)> {
     let root = repo_root();
     let mut all = Vec::new();
     for dir in TEXT_DIRS {

@@ -275,6 +275,10 @@ WALKERS: dict[str, Declaration] = {
     "src/ipe-cli/tests/runtime_resolver_scan.rs": Bounded(("src/", "tools/")),
     # roots: messages.md, examples/ffi/ READMEs, the explain pages.
     "src/ipe-cli/tests/source_scans/examples_remedy.rs": Bounded(("src/", "examples/")),
+    # roots: the compiler sources and the same user-facing text as module_names.
+    "src/ipe-cli/tests/source_scans/ffi_snippets.rs": Bounded(
+        ("src/", "docs/guide/", "docs/topics/", "docs/idioms/", "README.md")
+    ),
     # roots: the explain pages, CLI text, help and templates, stdlib sources,
     # docs/{guide,topics,idioms}, README.md, and the compiler, CLI, runtime and
     # LSP sources.

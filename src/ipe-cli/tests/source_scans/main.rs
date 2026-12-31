@@ -13,6 +13,7 @@ mod source_tree;
 
 mod db_manifest_ctor_agreement;
 mod examples_remedy;
+mod ffi_snippets;
 mod lower_span_homing;
 mod module_names;
 mod request_target_log;
