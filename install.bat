@@ -27,7 +27,7 @@ $ProgressPreference = 'SilentlyContinue'
 # ASCII-only file: every non-ASCII glyph is built from a code point.
 $Repo = 'ipe-lang/compiler'
 $Artifact = 'ipe-windows-x64.zip'
-$MinCargo = [version]'1.85.0'
+$MinCargo = [version]'1.98.1'
 $MaxBytes = 512MB
 $Ipe = 'Ip' + [string][char]0x00EA
 $Ell = [string][char]0x2026

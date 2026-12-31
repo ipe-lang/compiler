@@ -320,7 +320,6 @@ ipe_docs::bin/gen-capabilities-docs 1
 ipe_docs::bin/gen-env-docs 1
 ipe_docs::bin/gen-requirements-docs 1
 ipe_docs::bin/gen-stdlib-docs 1
-ipe_docs::bin/gen_site 1
 ipe_docs::fmt_keeps_docs 1
 ipe_docs::html_escape_contract 1
 ipe_docs::string_doc_examples 1

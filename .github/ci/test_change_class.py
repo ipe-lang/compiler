@@ -103,7 +103,15 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(self.classify({"brand-new-dir/thing.txt": "x\n"}), dict.fromkeys(ALL_SCOPES, True))
 
     def test_read_markdown_is_not_prose(self) -> None:
-        for path in ("README.md", "AGENTS.md", "PRINCIPLES.md", "docs/constructs/let.md", "CHANGELOG.md"):
+        for path in (
+            "README.md",
+            "AGENTS.md",
+            "PRINCIPLES.md",
+            "docs/constructs/let.md",
+            "docs/guide/install.md",
+            "docs/topics/shapes.md",
+            "CHANGELOG.md",
+        ):
             with self.subTest(path=path):
                 self.assertTrue(self.classify({path: "changed\n"})["code"])
 
