@@ -222,8 +222,6 @@ enum ControlModelDisclosure {
 struct ProgramModel {
     /// The program's name.
     program: crate::program_name::ProgramName,
-    /// The program's entry module.
-    module: Vec<String>,
     /// The control model the program's `main` pins.
     model: crate::delivery::ControlModel,
 }
@@ -647,15 +645,6 @@ fn audit_gate(
         bindings: prepared.sources.bindings_source(),
         emitted_dir: prepared.emitted_dir(),
     })?;
-
-    // Control-model consent (defence-in-depth boundary, sibling of the build-time
-    // gate): a package any of whose programs runs a control model its own
-    // manifest does not accept is a fail-closed audit rejection. A library
-    // (`NotApplicable`) has no program to gate and passes silently. It runs LAST — after the native-bearing fail-closed checks
-    // (binding regeneration, provenance, Tier-2) — so the consent decision is the
-    // final gate on an otherwise-certifiable package and never preempts a
-    // native-surface refusal.
-    consent_every_program(&disclosure, manifest)?;
 
     Ok(AuditedPackage {
         digest: reprove_tree(&prepared.snapshot)?,
@@ -1588,7 +1577,6 @@ fn derive_disclosure(
         };
         models.push(ProgramModel {
             program: program.name.clone(),
-            module: program.module.clone(),
             model,
         });
     }
@@ -1623,7 +1611,8 @@ fn unparsed(program: &CapturedProgram<'_>) -> CliError {
 struct CapturedProgram<'s> {
     /// The program's name.
     name: crate::program_name::ProgramName,
-    /// The program's entry module.
+    /// The program's entry module, compared against the project root's in tests.
+    #[cfg(test)]
     module: Vec<String>,
     /// The entry file's path, for a refusal to name.
     path: &'s Path,
@@ -1663,34 +1652,13 @@ fn captured_programs<'s>(
         };
         programs.push(CapturedProgram {
             name: entry.name().clone(),
+            #[cfg(test)]
             module: entry.module().to_vec(),
             path,
             source,
         });
     }
     Ok(NonEmpty::from_vec(programs))
-}
-
-/// Run the control-model consent gate for every disclosed program.
-///
-/// Each program is gated on its own model, so a package whose second program
-/// alone runs an uncovered model is refused like one whose first program does.
-///
-/// # Errors
-/// The [`crate::control_model_consent::gate`] refusal of the first program whose
-/// model the manifest's `acceptsControl` does not cover.
-fn consent_every_program(
-    disclosure: &Disclosure,
-    manifest: &ProjectManifest,
-) -> Result<(), CliError> {
-    for program in disclosure.control_model.programs() {
-        crate::control_model_consent::gate(
-            program.model,
-            &manifest.control_models_accept,
-            &program.module.join("."),
-        )?;
-    }
-    Ok(())
 }
 
 /// The package disclosure a non-audit surface (`ipe doc`) reads — the SAME
@@ -3446,7 +3414,6 @@ mod tests {
         ControlModelDisclosure::Programs(
             NonEmpty::from_vec(vec![ProgramModel {
                 program: program_name("test-pkg"),
-                module: vec!["Main".to_owned()],
                 model,
             }])
             .expect("one program"),
@@ -3474,12 +3441,10 @@ mod tests {
             crate::project::Program {
                 name: program_name("board"),
                 entry: "Main.ipe".to_owned(),
-                shape: None,
             },
             crate::project::Program {
                 name: program_name("sync"),
                 entry: "Sync.ipe".to_owned(),
-                shape: None,
             },
         ];
         let sources = ModuleSources::from([
@@ -3572,35 +3537,6 @@ mod tests {
             passing.lines().count(),
             2,
             "the tier line and the disclosure line only: {passing:?}"
-        );
-    }
-
-    /// A package whose second program alone runs a model `acceptsControl` omits is refused.
-    #[test]
-    fn consent_refuses_a_second_program_the_accept_set_does_not_cover() {
-        let (mut manifest, sources) = two_program_package();
-        manifest.control_models_accept =
-            std::iter::once(crate::delivery::ControlModel::Tea).collect();
-        let disclosure =
-            derive_disclosure(&manifest, &sources, BTreeSet::new()).expect("derives both");
-        let err = consent_every_program(&disclosure, &manifest)
-            .expect_err("the second program's Direct model is not accepted");
-        let text = err.to_string();
-        assert!(text.contains("IPE-S0004"), "carries the code: {text}");
-        assert!(
-            text.contains("`Sync`"),
-            "names the second program's entry: {text}"
-        );
-
-        manifest.control_models_accept = [
-            crate::delivery::ControlModel::Tea,
-            crate::delivery::ControlModel::Direct,
-        ]
-        .into_iter()
-        .collect();
-        assert!(
-            consent_every_program(&disclosure, &manifest).is_ok(),
-            "an accept set covering both programs passes"
         );
     }
 
@@ -3953,77 +3889,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn audit_refuses_a_direct_entry_a_declared_accept_set_does_not_cover() {
-        // The audit-boundary control-model consent (defence-in-depth): a package
-        // that opted into control-model consent (a non-empty `acceptsControl`)
-        // whose declared set does not cover its actual Direct model is refused —
-        // fail-closed, never certified against a stale acceptance.
-        let (mut manifest, sources) =
-            manifest_with_main("module Main exposing (main)\n\nmain = doNothing\n");
-        manifest.control_models_accept =
-            std::iter::once(crate::delivery::ControlModel::Tea).collect();
-        let disclosure =
-            derive_disclosure(&manifest, &sources, BTreeSet::new()).expect("derives Direct");
-        assert_eq!(
-            disclosure.control_model,
-            single(crate::delivery::ControlModel::Direct),
-            "a plain-Task entry discloses the Direct model"
-        );
-        let err = crate::control_model_consent::gate(
-            crate::delivery::ControlModel::Direct,
-            &manifest.control_models_accept,
-            manifest.name.as_str(),
-        )
-        .expect_err("a declared accept-set that omits the derived model is refused");
-        assert!(err.to_string().contains("IPE-S0004"), "carries the code");
-    }
-
-    #[test]
-    fn audit_accepts_a_direct_entry_a_declared_accept_set_covers() {
-        let (mut manifest, sources) =
-            manifest_with_main("module Main exposing (main)\n\nmain = doNothing\n");
-        manifest.control_models_accept =
-            std::iter::once(crate::delivery::ControlModel::Direct).collect();
-        let disclosure =
-            derive_disclosure(&manifest, &sources, BTreeSet::new()).expect("derives Direct");
-        assert_eq!(
-            disclosure.control_model,
-            single(crate::delivery::ControlModel::Direct),
-        );
-        crate::control_model_consent::gate(
-            crate::delivery::ControlModel::Direct,
-            &manifest.control_models_accept,
-            manifest.name.as_str(),
-        )
-        .expect("a Direct entry a declared accept-set covers passes");
-    }
-
-    #[test]
-    fn audit_leaves_a_clean_entry_with_no_accept_set_unconstrained() {
-        // A clean package with no `acceptsControl` — including a legitimate
-        // self-driving Direct script — certifies: the model is disclosed, not
-        // gated, until the author opts into control-model consent.
-        let (manifest, sources) =
-            manifest_with_main("module Main exposing (main)\n\nmain = doNothing\n");
-        let disclosure =
-            derive_disclosure(&manifest, &sources, BTreeSet::new()).expect("derives Direct");
-        assert_eq!(
-            disclosure.control_model,
-            single(crate::delivery::ControlModel::Direct),
-        );
-        assert!(
-            manifest.control_models_accept.is_empty(),
-            "the clean package declares no acceptsControl"
-        );
-        crate::control_model_consent::gate(
-            crate::delivery::ControlModel::Direct,
-            &manifest.control_models_accept,
-            manifest.name.as_str(),
-        )
-        .expect("a clean Direct entry with no acceptsControl certifies unconstrained");
-    }
-
     /// A prerelease submission is EXEMPT from the enforced-semver API-bump, even
     /// with a published predecessor of the same core version. Semver §9 makes a
     /// prerelease unstable and a stable version requirement never resolves it
@@ -4256,7 +4121,6 @@ mod tests {
             rust_ffi: crate::project::RustFfi::default(),
             capabilities: BTreeSet::new(),
             capabilities_accept: BTreeSet::new(),
-            control_models_accept: BTreeSet::new(),
             programs: Vec::new(),
             exposed_modules: Vec::new(),
             delivery: crate::project::DeliveryConfig::default(),

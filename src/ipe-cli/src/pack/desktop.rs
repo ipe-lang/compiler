@@ -1,5 +1,5 @@
-//! Desktop packaging: turning a built `Ipe.WebView` app into a distributable
-//! per-OS application bundle.
+//! Desktop packaging: turning a built `web desktop` app (a `Web.tea` app) into
+//! a distributable per-OS application bundle.
 //!
 //! The webview shell (wry/tao) already runs the app in a native window; this
 //! module produces the shippable bundle *around* that binary — a macOS `.app`, a
@@ -170,17 +170,15 @@ pub fn resolve_os(explicit: Option<&str>) -> Result<DesktopOs, DesktopRefusal> {
     )
 }
 
-/// The declared app shape a desktop bundle may be produced for.
+/// The app shape a desktop bundle may be produced for.
 ///
 /// Only [`AppShape::WebView`] is packageable as a desktop app; every other shape
 /// is refused. Modelled as a closed set so the refusal names exactly what the app
 /// is and why it cannot be packaged.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AppShape {
-    /// An `Ipe.WebView` desktop app — the one packageable shape.
+    /// A `Web.tea` app in a native webview window — the one packageable shape.
     WebView,
-    /// A `Web` server app.
-    Web,
     /// A `Terminal` app.
     Terminal,
     /// A plain `Program`.
@@ -192,7 +190,6 @@ impl AppShape {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::WebView => "webView",
-            Self::Web => "web",
             Self::Terminal => "terminal",
             Self::Program => "program",
         }
@@ -220,10 +217,10 @@ pub const fn require_webview(shape: AppShape) -> Result<(), DesktopRefusal> {
 /// produces a bundle it should have refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DesktopRefusal {
-    /// The app is not an `Ipe.WebView` app, so it has no native window to wrap
+    /// The app is not a `Web` app, so it has no native window to wrap
     /// into a desktop bundle. Carries the actual shape.
     NotWebView {
-        /// The app's actual shape (`web` / `terminal` / `program`).
+        /// The app's actual shape (`terminal` / `program`).
         shape: &'static str,
     },
     /// A desktop-OS word named an OS outside the closed set.
@@ -241,10 +238,10 @@ impl std::fmt::Display for DesktopRefusal {
         match self {
             Self::NotWebView { shape } => write!(
                 f,
-                "error[IPE-P0010]: `web desktop` packages an `Ipe.WebView` app, \
+                "error[IPE-P0010]: `web desktop` packages a `Web` app, \
                  but this app's shape is `{shape}`\n  \
                  = a desktop bundle wraps the native webview window; a `{shape}` app has no such \
-                 window. Build a `WebView` app, or choose the matching host for a `{shape}` app."
+                 window. Make `main` a `Web.tea` app, or choose the matching host for a `{shape}` app."
             ),
             Self::UnknownOs(got) => write!(
                 f,
@@ -770,7 +767,6 @@ mod tests {
     #[test]
     fn a_non_webview_app_is_refused_naming_its_shape() {
         for (shape, name) in [
-            (AppShape::Web, "web"),
             (AppShape::Terminal, "terminal"),
             (AppShape::Program, "program"),
         ] {

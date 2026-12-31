@@ -237,7 +237,7 @@ each one's own channel:
 
 - **`Ipe.Tea.Web`** — over the app's `/_ipe/hot-appearance` endpoint; the browser
   repaints in place.
-- **`Ipe.Tui`** — over the child's loopback control socket; the terminal UI
+- **`Ipe.Tea.Tui`** — over the child's loopback control socket; the terminal UI
   repaints in place.
 
 The two viewless / line-oriented shapes **rebuild instead** — appearance hot-swap

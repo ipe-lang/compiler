@@ -16,7 +16,7 @@
 //! `with_session`), so `Cmd.publishNoEcho` from one mounted app
 //! instance suppresses only THAT instance's own `Sub.subscribeTopic`
 //! listeners, never a different instance's (the multi-mount-in-one-tab case,
-//! e.g. several `Ipe.WebView`-style embeds on one page). `PubSub.publish`
+//! e.g. several webview-style embeds on one page). `PubSub.publish`
 //! (the raw-handler-callable Task-tier form) carries no owning instance —
 //! same as native's server-side `pubsub_publish`, which also publishes with
 //! an empty origin and therefore never self-suppresses.

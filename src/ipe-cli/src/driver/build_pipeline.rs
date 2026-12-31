@@ -734,7 +734,7 @@ pub fn build(entry: &Path, out_dir: &Path, runtime_dir: &Path) -> Result<(), Cli
 ///
 /// # Errors
 /// As [`build`], plus [`CliError::StaticRefusal`] when the emitted app shape
-/// cannot be static (an `Ipe.WebView` app under a static plan).
+/// cannot be static (a `web desktop` app under a static plan).
 pub fn build_with_options(
     entry: &Path,
     out_dir: &Path,
@@ -2802,7 +2802,7 @@ pub fn inject_wasm_widget_bundle(
 /// Under a static plan (see `docs/architecture/static-compilation.md`) the
 /// intended project additionally gets the planned allocator feature spliced
 /// into `Cargo.toml` and a generated `.cargo/config.toml` — and an
-/// `Ipe.WebView` shape is refused BEFORE any file is written (a webview app
+/// non-`Web` shape is refused BEFORE any file is written (a webview app
 /// links the system webview; a "static" artifact would be a lie). A
 /// non-static build removes a stale generated config so `+crt-static` can
 /// never leak from an earlier static build into later ones.

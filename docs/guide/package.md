@@ -35,11 +35,14 @@ package =
 | `rustDependencies` | `List RustDependency` | `[]` | Crates for FFI |
 | `capabilities` | `Capabilities` | empty | Declared / accepted capabilities |
 | `exposedModules` | `List String` | `[]` | Public modules (for a library) |
-| `programs` | `List Program` | `[]` | Extra entry programs |
+| `programs` | `List Program` | `[]` | Extra entry programs (`name`, `entry`) |
 | `wasm` | `WasmClient` | `Off` | Web wasm client (see below) |
 | `wrapper` | `WrapperSpec` | `NoWrapper` | Local native-crate wrapper |
 | `build` | `Build` | defaults | Database, allocator, target, static |
 | `delivery` | `Delivery` | defaults | Per-host packaging settings |
+
+A program's shape and control model are the type of its `main`; no field
+restates them.
 
 ## Dependencies
 
@@ -94,8 +97,6 @@ A program's capabilities are *inferred*; `capabilities` lets you pin the
 expected set (`declares`) and grant what `ipe release` asks you to accept
 (`accepts`: `Unsafe` and each `JsPort <axis>`). Native code is granted by
 `NativeFfi` in `declares`. A dependency's own grants never count for your app.
-`acceptsControl = [ Tea ]` also limits the control model a program may run
-under; left empty it limits nothing.
 
 ```ipe ipe:skip a package.ipe field fragment, not a standalone program; Ipe.Package is read only from a project's own manifest, never importable from ordinary Ipê source
 capabilities =
@@ -175,7 +176,8 @@ a working app.
 `servers` lists the origins a client bundle may reach. The bundle's
 Content-Security-Policy allows `connect-src` to `'self'` plus each listed
 origin over `https://` and `wss://`, and to nothing else; an empty or absent
-list is an offline bundle. Each entry is exactly `https://` followed by a
+list is an offline bundle. An [`Ipe.Http`](http.md) request from the bundle to
+any other origin is blocked. Each entry is exactly `https://` followed by a
 host and an optional `:port`:
 
 - the host is lowercase dot-separated labels of `a-z 0-9 -`, each 1 to 63
@@ -193,7 +195,8 @@ value.
 `frameOrigins` lists the origins a served web page trusts to frame. A frame
 of a listed origin keeps that origin, so it can sign in, store data and run
 its own scripts; a frame of any other origin stays sandboxed with an opaque
-origin. Each entry is written like a `servers` entry, `https://` then a host
+origin. The frames are the page's [`Html.iframe`](ui.md) elements. Each entry
+is written like a `servers` entry, `https://` then a host
 and an optional `:port`. During development an entry may also be
 `http://localhost:PORT`, with the port required. A loopback entry is for
 served `ipe dev` only: `ipe release` and a browser-built client refuse it.

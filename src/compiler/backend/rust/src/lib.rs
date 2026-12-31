@@ -1486,7 +1486,7 @@ pub(crate) struct EmitCtx<'a> {
     /// entry), this is the one surface whose loop actually runs, so a shape-owned
     /// kernel is checked against it.
     pub(crate) entry_surface: ipe_ir::AppSurface,
-    /// `true` when the program uses at least one `Ipe.WebView` app-entry kernel.
+    /// `true` when the program builds a `web desktop` app (webview app entry).
     /// When set, the emitted project gains the `"webview"` Cargo feature
     /// (which transitively pulls `"live"`) and the main entry is switched to
     /// `block_on_current_thread_entry` (tao/Cocoa requires the process main thread).
@@ -2423,7 +2423,7 @@ impl<'a> EmitCtx<'a> {
         // [`Self::reaches_url`], not here.
         let uses_url = program.modules.iter().any(|m| m.uses_url);
 
-        // detect Ipe.Ui / Ipe.Html / Ipe.Web / Ipe.Tui / Ipe.Console / Ipe.WebView usage.
+        // detect Ipe.Ui / Ipe.Html / Ipe.Web / Ipe.Tui / Ipe.Console / webview usage.
         // `uses_webview` (`drives_webview`) is the webview-native delivery signal: the resolved
         // `web desktop` host (`EmitHost::WebView`) OR a source module
         // that still carries the leaf. A webview-native delivery renders the

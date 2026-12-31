@@ -542,7 +542,7 @@ pub fn read_asserted_path(
                 return Err((
                     callee_span,
                     "`Rust.fn` takes exactly two string literals: the crate and the item \
-                     path (`Rust.fn \"sha2\" \"Sha256::digest\"`)"
+                     path (`Rust.fn \"libm\" \"sqrt\"`)"
                         .to_owned(),
                 ));
             };
@@ -556,7 +556,7 @@ pub fn read_asserted_path(
                 return Err((
                     callee_span,
                     "`Rust.const` takes exactly two string literals: the crate and the item \
-                     path (`Rust.const \"std\" \"f64::consts::PI\"`)"
+                     path (`Rust.const \"statrs\" \"consts::EULER_MASCHERONI\"`)"
                         .to_owned(),
                 ));
             };

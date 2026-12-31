@@ -1,4 +1,4 @@
-//! Model-admissibility gate for `Ipe.Web` / `Ipe.Tui` / `Ipe.WebView`
+//! Model-admissibility gate for `Ipe.Tea.Web` / `Ipe.Tea.Tui` / `web desktop`
 //! app-entry kernels.
 //!
 //! The app entry threads a **Model** state type through `init` / `update` /

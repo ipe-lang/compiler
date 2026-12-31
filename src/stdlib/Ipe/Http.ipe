@@ -40,6 +40,10 @@
 --     because its credentials could run into the host: write `@` as `%40`. An
 --     `@` in the query is allowed, but an error for that URL then leaves out
 --     the host.
+--
+-- In a client bundle running in the browser, a request may go only to the
+-- page's own origin or to an origin listed in `delivery.servers` in
+-- `package.ipe` (see `Ipe.Package`).
 module Ipe.Http exposing
     ( HttpMethod(..)
     , HttpRequest

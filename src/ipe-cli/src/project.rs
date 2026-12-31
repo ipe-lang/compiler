@@ -94,20 +94,10 @@ pub struct ProjectManifest {
     /// presence pre-accepts the `.Unsafe`-import acknowledgment so a repeatedly
     /// built project never re-prompts and CI needs no flag. Empty when absent.
     pub capabilities_accept: BTreeSet<Capability>,
-    /// The `[capabilities] acceptsControl = […]` set: the elevated control models
-    /// (see [`crate::delivery::ControlModel`]) the consumer has reviewed and
-    /// accepted. The managed models (`tea`/`server`) run under the runtime's loop
-    /// and need no accept; only the self-driving `direct` model must appear here,
-    /// or the control-model consent gate refuses the build fail-closed. Empty when
-    /// the section is absent — the strict default that admits only managed models.
-    pub control_models_accept: BTreeSet<crate::delivery::ControlModel>,
     /// The `programs` list: named build targets, each with its entry module file
-    /// and an optional declared shape. Empty when the manifest declares no
-    /// `programs` field — the entry then defaults to `Main` and the shape
-    /// is entirely compiler-inferred (`resolved_entry` returns `["Main"]`).
-    ///
-    /// A declared shape is VALIDATED against the compiler's inferred shape, never
-    /// used to override it (see `misc/docs/package-programs-design.md`).
+    /// Empty when the manifest declares no `programs` field — the entry then
+    /// defaults to `Main` (`resolved_entry` returns `["Main"]`). Each
+    /// program's shape is the type of its entry's `main`.
     pub programs: Vec<Program>,
     /// The `exposedModules` list: a library package's public surface — the
     /// modules a downstream consumer may import. Empty for an application
@@ -805,14 +795,11 @@ impl ProjectManifest {
     }
 }
 
-/// One `programs` entry: a named build target with its entry module file and an
-/// optional declared shape.
+/// One `programs` entry: a named build target with its entry module file.
 ///
-/// Modelled so an invalid combination is unrepresentable at the type level: the
-/// `shape` is a closed [`EntryShape`] enum (never a free string), and the entry
-/// is always present (defaulting to `Main.ipe` at read time when the record
-/// omits it), so a program can never name a shape outside the vocabulary nor lack
-/// an entry.
+/// It holds no shape: a program's shape is the type of its entry's `main`. The
+/// entry is always present (defaulting to `Main.ipe` at read time when the
+/// record omits it), so a program can never lack one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Program {
     /// The program's target name (the program record's `name` field).
@@ -820,45 +807,6 @@ pub struct Program {
     /// The entry module's source file, relative to the source root
     /// (the program record's `entry` field; defaults to `Main.ipe`).
     pub entry: String,
-    /// The declared shape, when the author asserts one (the program record's
-    /// `shape` field). `None` means "trust the compiler's inference". A declared
-    /// shape is validated against inference, never used to override it.
-    pub shape: Option<EntryShape>,
-}
-
-/// The closed set of program shapes an author may declare in a `package.ipe`
-/// program record's `shape` field.
-///
-/// The four-shape model: a `Web` server, a `WebView` desktop app, a `Terminal`
-/// app, or a plain `Program`.
-///
-/// Declared syntactically as a closed-union constructor (`Web` / `WebView` /
-/// `Terminal` / `Program`), so a typo is not a writable manifest at all rather
-/// than a runtime rejection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EntryShape {
-    /// A `Web` server app (`Web.tea` / `Web.appWith`).
-    Web,
-    /// A `WebView` desktop app.
-    WebView,
-    /// A `Terminal` app (`Tui.tea` / `Console.app`).
-    Terminal,
-    /// A plain `Program` (a non-shape `main`).
-    Program,
-}
-
-impl EntryShape {
-    /// The stable lowercase wire spelling of this shape (used to compare a
-    /// declared shape against the compiler's inferred shape).
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Web => "web",
-            Self::WebView => "webView",
-            Self::Terminal => "terminal",
-            Self::Program => "program",
-        }
-    }
 }
 
 /// Why a raw entry-file string is not an entry module path.
@@ -3565,8 +3513,8 @@ import String
                  package =\n    \
                  { name = \"multi\"\n    \
                  , programs =\n        \
-                 [ { name = \"server\", entry = \"Main.ipe\", shape = Web }\n        \
-                 , { name = \"cli\", entry = \"Cli/Main.ipe\", shape = Terminal }\n        \
+                 [ { name = \"server\", entry = \"Main.ipe\" }\n        \
+                 , { name = \"cli\", entry = \"Cli/Main.ipe\" }\n        \
                  ]\n    \
                  }\n",
             ),

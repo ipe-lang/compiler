@@ -185,6 +185,24 @@ fn command_help_page_is_indented_by_the_gutter() {
 }
 
 #[test]
+fn dev_run_help_says_what_replay_checks() {
+    let r = run(&["dev", "run", "--help"]);
+    assert!(r.ok, "{}", r.stderr);
+    let replay = r
+        .stdout
+        .lines()
+        .find(|line| line.contains("[--replay"))
+        .unwrap_or_default();
+    for said in [
+        "a different `Msg` type is refused",
+        "starts from a recorded model of a different `Model` type",
+        "no other change to the program is detected",
+    ] {
+        assert!(replay.contains(said), "missing {said:?}: {replay:?}");
+    }
+}
+
+#[test]
 fn no_args_prints_top_level_help_and_succeeds() {
     let r = run(&[]);
     assert!(r.ok, "no args must exit 0");

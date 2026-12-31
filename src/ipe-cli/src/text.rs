@@ -1440,8 +1440,6 @@ messages! {
     native_ffi_crossing_unattributed = "native-ffi-crossing-unattributed";
     /// The remedy closing the ungranted native-crossing refusal.
     native_ffi_consent_remedy = "native-ffi-consent-remedy";
-    /// A derived control model the declared `acceptsControl` set does not cover.
-    control_model_consent_refusal(entry_module, model, ctor) = "control-model-consent-refusal";
     /// The headline of the unbacked OS-permission refusal.
     permission_consent_header(platform) = "permission-consent-header";
     /// The remedy closing the unbacked OS-permission refusal.

@@ -94,8 +94,8 @@ value", `Result` says why. See [`Ipe.Result`](https://github.com/ipe-lang/compil
 
 ## shape
 
-Which kind of program an entry point produces — Web, WebView, Terminal, or
-Program. The compiler infers the shape from the function `main` is bound to.
+Which kind of program an entry point produces — Web, Tui, Cli, Worker, or a
+plain script. The compiler infers the shape from the function `main` is bound to.
 
 ## string interpolation
 

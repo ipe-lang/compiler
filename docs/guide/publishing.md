@@ -211,8 +211,7 @@ A published library is pure Ipê. One that declares `rustDependencies`,
 `NativeFfi` or `FfiRaw` is refused, because the native audit runs a program in a
 jail and a library has none. A package with a program that binds native Rust is
 built and exercised inside a jail scoped to its declared capabilities (on Linux,
-macOS, FreeBSD and Windows; any other host refuses rather than pass), and its
-control model must be one its `acceptsControl` allows.
+macOS, FreeBSD and Windows; any other host refuses rather than pass).
 
 For now `audit` and `publish` refuse a package that declares any dependency, so a
 library you publish carries all its code in its own `src/`.

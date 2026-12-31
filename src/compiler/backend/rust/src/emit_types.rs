@@ -982,7 +982,7 @@ pub fn emit_enum(ctx: &EmitCtx, def: &EnumDef) -> DResult<String> {
     // Both browser shapes force the runtime `json` feature and route seal types
     // through serde: Ipe.Web serialises the Model in its session store
     // (`Model: serde::Serialize + serde::de::DeserializeOwned`), and BOTH Web and
-    // Ipe.WebView carry a `CustomElement.node`'s down/up seal types through `ui_widget_`
+    // a `web desktop` app carry a `CustomElement.node`'s down/up seal types through `ui_widget_`
     // (`Down: Serialize`, `Up: DeserializeOwned`). WebView's own Model bound is
     // only `Clone + Send`, so without unioning `uses_webview` here a serde-legal
     // widget seal type in a WebView program ipe-accepts but cargo-fails E0277 —

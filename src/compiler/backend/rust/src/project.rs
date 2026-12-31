@@ -1580,10 +1580,10 @@ const RUNTIME_MOD_RS_TUI_APPEND: &str = "pub mod terminal_access;\n\
      #[cfg(feature = \"tui\")]\npub mod tui;\n\
      #[cfg(feature = \"tui\")]\npub use tui::{tui_app, tui_app_ui};\n";
 
-// ── Ipe.WebView / Ipe.WebView ───────────────────────────────────────────────
+// ── `web desktop` webview ───────────────────────────────────────────────────
 
-/// Lines appended to `ipe_runtime/mod.rs` when the program uses Ipe.WebView /
-/// Ipe.WebView app-entry kernels.
+/// Lines appended to `ipe_runtime/mod.rs` when the program builds a
+/// `web desktop` app (webview app entry).
 ///
 /// `webview.rs` is gated by the `webview` Cargo feature in the runtime source
 /// (wry + tao deps). This addition wires `webview::webview_app` and
@@ -2461,7 +2461,7 @@ fn dep_model_cargo_toml(ctx: &EmitCtx) -> DResult<String> {
     // on `ipe_runtime`, whose `serde` is a private dependency not re-exported — so
     // the app must declare its own `serde`. Pin + feature match the vendored
     // `templates/Cargo.toml`. This covers BOTH browser shapes: Ipe.Web derives
-    // serde on its Model, and Ipe.WebView derives it on a `CustomElement.node`'s down/up
+    // serde on its Model, and a `web desktop` app derives it on a `CustomElement.node`'s down/up
     // seal types (its Model bound is only `Clone + Send`, but the widget seam
     // still routes through `ui_widget_`'s serde bounds). Gating solely on
     // `uses_web` leaves a WebView-widget manifest serde-free while its `main.rs`

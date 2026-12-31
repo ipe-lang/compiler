@@ -1,4 +1,4 @@
-//! The `Ipe.Web` / `Ipe.Tui` / `Ipe.WebView` app-entry Msg-admissibility gate.
+//! The `Ipe.Tea.Web` / `Ipe.Tea.Tui` / `web desktop` app-entry Msg-admissibility gate.
 //!
 //! `web_app` bounds its Msg `Clone + Send + Sync + Debug + 'static`;
 //! `tui_app` / `webview_app` bound it `Clone + Send + 'static`. Without the

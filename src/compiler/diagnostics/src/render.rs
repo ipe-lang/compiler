@@ -31,7 +31,7 @@ use core::fmt::Write as _;
 
 use crate::code::{Severity, issue_tracker_url, title};
 use crate::diagnostic::{
-    AppShape, Applicability, ArgCount, BindingSite, CaseDefect, ClassRefusal, CodecAutoRejection,
+    Applicability, ArgCount, BindingSite, CaseDefect, ClassRefusal, CodecAutoRejection,
     ConsentError, CtorWithheld, CustomElementRefusal, CustomElementShape, Diagnostic, Expected,
     ExpectedSet, ExposedFault, ExposingDefect, Feature, FfiError, GenericAppEntryReach,
     HazardRefusal, HeaderDefect, HelpLine, HexDefect, Hint, IfDefect, ImportedAs,
@@ -482,8 +482,7 @@ fn consent_prose(msg: &ConsentError) -> String {
             format!("{body}The unsafe escape-hatch imports were not acknowledged — build stopped.")
         }
         ConsentError::WebAxisUngranted { body }
-        | ConsentError::NativeCrossingUngranted { body }
-        | ConsentError::ControlModelUncovered { body } => body.clone(),
+        | ConsentError::NativeCrossingUngranted { body } => body.clone(),
     }
 }
 
@@ -3139,12 +3138,12 @@ fn lower_label(msg: &LowerError) -> String {
              `List.map (\\s -> Secret.fromString s) runtimeStrings`"
                 .to_string()
         }
-        LowerError::UiCellsInWebShape(app) => format!(
-            "`Ui.cells` is terminal-only; not available in the {} shape — it paints a \
+        LowerError::UiCellsInWebShape(_) => {
+            "`Ui.cells` is terminal-only; not available in the Web shape — it paints a \
              raw character grid directly to the terminal and has no browser rendering. \
-             Use it only under `Tui.tea`",
-            web_shape_label(*app)
-        ),
+             Use it only under `Tui.tea`"
+                .to_string()
+        }
         LowerError::UiCellsInCliShape(_) => {
             "`Ui.cells` is terminal-screen-only; not available in the Cli shape — a \
              Cli view returns `String` (line output) and has no character-grid surface. \
@@ -3380,18 +3379,6 @@ fn store_eq_accessor_label(defect: &StoreEqAccessorDefect) -> String {
             "the column name `{column}` derived from the accessor is not a valid \
              SQL identifier (letters, digits, and underscore only)"
         ),
-    }
-}
-
-/// The web-family shape name for the [`LowerError::UiCellsInWebShape`] message.
-/// Only `Web` / `WebView` ever reach this diagnostic (the gate fires solely for
-/// those shapes); the terminal shapes share the `Web/WebView` fallback wording
-/// defensively rather than a panic.
-const fn web_shape_label(app: AppShape) -> &'static str {
-    match app {
-        AppShape::Web => "Web",
-        AppShape::WebView => "WebView",
-        AppShape::Tui | AppShape::Cli => "Web/WebView",
     }
 }
 
