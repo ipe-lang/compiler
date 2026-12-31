@@ -831,6 +831,32 @@ mod tests {
     /// A well-formed module header so a per-construct test isolates the body.
     const HDR: &str = "module Main exposing (main)\n";
 
+    /// `=` where `|` belongs between constructors is refused at the second
+    /// `=`, with the help that names `|`.
+    #[test]
+    fn equals_between_constructors_is_refused_and_suggests_pipe() {
+        for decl in [
+            "type Color = Red = Green\n",
+            "type Color\n    = Red\n    = Green\n",
+            "type Shape\n    = Circle Float\n    = Square Float\n",
+        ] {
+            let mut i = Interner::new();
+            let diag = parse_module(&format!("{HDR}{decl}"), &mut i).err();
+            assert!(
+                matches!(
+                    diag,
+                    Some(ipe_diagnostics::Diagnostic::Parse {
+                        msg: ipe_diagnostics::ParseError::MalformedTypeDeclaration(
+                            ipe_diagnostics::TypeDeclDefect::EqualsBetweenCtors
+                        ),
+                        ..
+                    })
+                ),
+                "{decl:?}: {diag:?}"
+            );
+        }
+    }
+
     /// Whether `e` is a `do` bind: a call of the [`Expr_::TaskAndThen`]
     /// identity node, never a `Task.andThen` spelling.
     fn is_do_bind(e: &Expr_) -> bool {

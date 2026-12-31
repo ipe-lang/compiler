@@ -63,9 +63,10 @@ cross-link where topics meet.
   [Compression](compression.md) (gzip/zstd over bytes), [Binary
   formats](binary-formats.md) (bounded, deterministic walkers for a
   binary-format package).
-- **Serialization** — [Codec](codec.md) (one bidirectional codec for JSON and
-  storage; the round-trip law by construction), [Database codecs](db-codec.md)
-  (that one codec as a database row and back).
+- **Serialization** — [JSON](json.md) (typed decoders and encoders),
+  [Codec](codec.md) (one bidirectional codec for JSON and storage; the
+  round-trip law by construction), [Database codecs](db-codec.md) (that one
+  codec as a database row and back).
 - **Files and configuration** — [Files](file.md) (typed paths, effects as tasks),
   [Paths](path.md) (opaque, lexically sealed filesystem paths),
   [Configuration](config.md) (typed TOML/YAML/JSON decoders), [CSV](csv.md).

@@ -453,3 +453,21 @@ fn help_json_is_never_framed() {
     assert!(r.stdout.starts_with('{'), "flush JSON:\n{}", r.stdout);
     assert!(!r.stdout.contains("Ipê language - v"), "no frame header");
 }
+
+/// `type-check --help` says what the check leaves out, and `init --help` says
+/// what tells a served web app from a client one.
+#[test]
+fn help_explains_check_coverage_and_the_web_runtimes() {
+    let check = run(&["type-check", "--help"]);
+    assert!(check.ok, "{}", check.stderr);
+    assert!(
+        check.stdout.contains("It does not run tests"),
+        "{}",
+        check.stdout
+    );
+    let init = run(&["init", "--help"]);
+    assert!(init.ok, "{}", init.stderr);
+    for phrase in ["Served (the default)", "Client compiles", "guide:delivery"] {
+        assert!(init.stdout.contains(phrase), "{phrase}:\n{}", init.stdout);
+    }
+}

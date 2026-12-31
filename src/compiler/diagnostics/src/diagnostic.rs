@@ -288,6 +288,8 @@ pub enum TypeDeclDefect {
     CtorNotUppercase,
     /// A constructor name is not an identifier.
     CtorNotIdentifier,
+    /// Two constructors are separated by `=` instead of `|`.
+    EqualsBetweenCtors,
 }
 
 /// Which part of a `case … of` expression is malformed.
@@ -3333,6 +3335,8 @@ pub enum Hint {
     TypeAtomForms,
     /// State that constructors must be uppercase.
     ConstructorMustBeUppercase,
+    /// Show that `|`, not `=`, separates constructors.
+    SeparateCtorsWithPipe,
     /// The one rewrite that clears a lowering refusal of this feature; emitted
     /// only for a feature whose remedy exists.
     FeatureRemedy(Feature),
@@ -4022,8 +4026,15 @@ fn parse_help(msg: &ParseError) -> Vec<HelpLine> {
         ParseError::IntLiteralOutOfRange => vec![HelpLine::Hint(Hint::IntegerLiteralRange)],
         ParseError::FloatLiteralOutOfRange => vec![HelpLine::Hint(Hint::FloatLiteralRange)],
         ParseError::ExpectedType => vec![HelpLine::Hint(Hint::TypeAtomForms)],
-        ParseError::MalformedTypeDeclaration(_) => {
-            vec![HelpLine::Hint(Hint::ConstructorMustBeUppercase)]
+        ParseError::MalformedTypeDeclaration(defect) => {
+            let hint = match defect {
+                TypeDeclDefect::EqualsBetweenCtors => Hint::SeparateCtorsWithPipe,
+                TypeDeclDefect::MissingName
+                | TypeDeclDefect::MissingEquals
+                | TypeDeclDefect::CtorNotUppercase
+                | TypeDeclDefect::CtorNotIdentifier => Hint::ConstructorMustBeUppercase,
+            };
+            vec![HelpLine::Hint(hint)]
         }
         ParseError::TooDeep | ParseError::NestingTooDeep { .. } => {
             vec![HelpLine::Hint(Hint::NestingBoundDeliberate)]

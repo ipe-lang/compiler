@@ -1,4 +1,4 @@
-Check a program through type inference and lowering, without building or running it.
+Check a program for compile errors, without building or running it.
 
 ```
 ipe type-check [<path>]
@@ -11,6 +11,8 @@ ipe type-check [<path>]
 ## Notes
 
 - Before reading sources, fetches every `dep` tree `ipe.lock` pins that `.ipe/packages` lacks, after checking that the registry still publishes the locked source, rev and sha256; a cached tree that no longer matches the lock is refused, never refetched.
+- It checks what a build checks before it writes code: syntax, names, types, a `case` that misses a branch, constructs the compiler cannot translate, and that each program has a `main`.
+- It does not run tests, check formatting or lint, or apply the settings of a delivery. `ipe verify` also checks formatting, builds, and runs the tests.
 
 ## Options
 

@@ -5035,7 +5035,27 @@ fn generate(path: &Path, out: &Path, write_format: WriteFormat) -> Result<(), Cl
             out.display()
         )),
     );
+    show_reading_hint();
     Ok(())
+}
+
+/// Where a reader starts once the site is written: the lookups that read the
+/// documentation from the terminal.
+const READING_HINT: &[&str] = &[
+    "Read the documentation from the terminal:",
+    "  ipe doc guide:getting-started   the first guide",
+    "  ipe doc <word>                  a name, or the closest pages to a word",
+    "  ipe doc Ipe.List                one module's page",
+    "  ipe doc list                    every module",
+];
+
+/// Print [`READING_HINT`] on stdout.
+fn show_reading_hint() {
+    let mut screen = crate::screen::Screen::new(crate::screen::Stream::Stdout);
+    for line in READING_HINT {
+        screen.line(crate::screen::Tone::Aux, line);
+    }
+    screen.emit();
 }
 
 /// Refuse a module whose name is not a module path, before any page of it is
