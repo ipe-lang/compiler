@@ -6,7 +6,8 @@ started](getting-started.md) and can build and run an Ipê project.
 
 ## How the registry works
 
-Ipê packages live in a single **curated public index** — a Git repository whose
+Ipê packages live in a single **curated public index** — the Git repository
+`ipe-lang/registry`, whose
 `packages/` directory holds one entry file per package, listing every published
 version with the exact source URL, pinned revision, content hash, and the index
 dependencies its `package.ipe` declares. The index
@@ -21,6 +22,11 @@ independent boundaries therefore stand between an attacker and a published
 package: the commit signature (proving *who* published) and the admission gate
 (proving *what* was published is sound). This is the model that lets the index
 stay open to any GitHub user without a maintainer vetting each upload by hand.
+
+The index also keeps each package's history honest. A published version is never
+rewritten or removed, each new version is higher than every published one, every
+version of a name comes from the same source repository, and a package holds at
+most 1024 versions.
 
 ## One-time setup
 
@@ -113,11 +119,14 @@ package =
 ```
 
 - **`name`** is the package's name in the index — it must be unique there.
-- **`version`** is a [semantic version](https://semver.org). The index enforces
-  semver: from `1.0.0` on, a release whose public API changed incompatibly must
+- **`version`** is a [semantic version](https://semver.org), required to
+  publish: `X.Y.Z`, with an optional `-prerelease` suffix and no `+build`
+  metadata. The index enforces semver: from `1.0.0` on, a release whose public API changed incompatibly must
   bump the major version and an addition must bump the minor. On the initial
   `0.y.z` line the major is reserved, so an incompatible change bumps the minor
-  and an addition the patch. The audit **rejects an under-bump** (see below).
+  and an addition the patch. The audit **rejects an under-bump** (see below);
+  `ipe diff <old> <new>` shows the change and the bump it needs. A prerelease
+  promises no compatibility and is never checked.
 - **`exposedModules`** lists every module a consumer may import. Add a public
   module under `src/` and list it here; a module not listed stays internal to the
   package.
@@ -137,8 +146,8 @@ have one. It reports the build stage as skipped: a library builds no program, so
 
 Ipê infers the **capabilities** a package exercises — filesystem, network,
 subprocess, and so on — from its call graph. A published package must declare
-that set in its manifest's `[capabilities]`, and the audit requires the declared
-set to **equal** the inferred one exactly: a used-but-undeclared capability is a
+that set in the `declares` list of its manifest's `capabilities` record, and the
+audit requires the declared set to **equal** the inferred one exactly: a used-but-undeclared capability is a
 hidden effect, and a declared-but-unused one is a misleading claim. Both reject.
 
 See exactly what your package exercises:
@@ -149,7 +158,16 @@ ipe capabilities --json     # the same set as a JSON envelope
 ```
 
 Declare that set in `package.ipe` so a consumer sees, up front, precisely what
-the package is allowed to do.
+the package is allowed to do. The report names a capability as `native-ffi`; the
+manifest spells it `NativeFfi`:
+
+```ipe ipe:skip a package.ipe field fragment, not a standalone program; Ipe.Package is read only from a project's own manifest, never importable from ordinary Ipê source
+    , capabilities = { declares = [ Network, Clock ] }
+```
+
+A library declares what it does; it grants nothing. The `accepts` list belongs to
+the application that releases with your library (see
+[Consume a package](#consume-a-package)).
 
 ## Audit before you publish
 
@@ -160,29 +178,31 @@ run on your PR — so you catch every rejection locally, before opening it:
 ipe package audit
 ```
 
-Its four checks, in order:
+Its checks, in order:
 
-1. **Provenance panic-scan** — your own Rust (if the package binds native code)
-   is free of panic-prone patterns.
-2. **Capability consistency** — the inferred capability set equals the declared
-   `[capabilities]` (above).
-3. **Enforced semver** — `ipe diff` compares this version's public API against
-   the previous published *stable* version and rejects an under-bump.
+1. **Reserved names** — no module under `Ipe.` or `Rust.`, and no package name
+   starting `ipe-registry-smoke`; those belong to the first-party publisher.
+2. **Provenance panic-scan** — your own Rust, if the package has any, is free of
+   panic-prone patterns.
+3. **Capability consistency** — the inferred capability set equals `declares`
+   (above).
+4. **Enforced semver** — this version's public API is compared against the
+   previous published *stable* version and an under-bump is rejected.
    Prereleases are never the baseline: they promise no compatibility, so a
    stable release answers to the stable release before it. A prerelease
    submission, or a first stable version (no stable predecessor), skips this
    check.
-4. **Supply chain** — `cargo-deny` over the emitted project's dependency graph,
-   plus a content-hash re-assertion over any Ipê package dependencies
-   (verify-before-trust).
+5. **Supply chain** — `cargo-deny` over the emitted project's dependency graph.
 
-A package that binds native Rust (`[rust.dependencies]`) also runs a **native
-Tier-2** check: its native code is built and exercised inside a jail scoped to
-its declared capabilities, so a native dependency cannot quietly reach past what
-the package claims. Tier-2 is enforced on Linux; other platforms are a
-documented refuse-to-certify rather than a false pass.
+A published library is pure Ipê. One that declares `rustDependencies`,
+`NativeFfi` or `FfiRaw` is refused, because the native audit runs a program in a
+jail and a library has none. A package with a program that binds native Rust is
+built and exercised inside a jail scoped to its declared capabilities (on Linux,
+macOS, FreeBSD and Windows; any other host refuses rather than pass), and its
+control model must be one its `acceptsControl` allows.
 
-For now `audit` and `publish` refuse a package that declares any dependency.
+For now `audit` and `publish` refuse a package that declares any dependency, so a
+library you publish carries all its code in its own `src/`.
 
 A passing audit is the precondition for a clean publish — if `audit` rejects, the
 index will too, so fix it here first.
@@ -223,22 +243,40 @@ Useful flags:
 
 ## Consume a package
 
-From any project, add a published package by name and version requirement:
+From any project, add a published package by name and version requirement (the
+requirement defaults to `*`):
 
 ```sh
 ipe add mypackage@^0.1
 ```
 
-`ipe add` resolves the version against the index, clones the source at its
-pinned revision, **verifies the content hash** before trusting a byte of it, and
-records the dependency in **both** `package.ipe` (the `dependencies` block, so a
-fresh clone re-resolves it) and `ipe.lock` (the exact resolved revision, for a
-reproducible build).
+`ipe add` resolves the package and everything it depends on against the index,
+fetches each pinned revision, **verifies its content hash** before trusting a
+byte of it, writes the requirement into the `dependencies` list of `package.ipe`
+and the exact revisions into `ipe.lock`, and prints the capabilities of each package
+it newly pins. Commit both files: a fresh clone then resolves the same code.
 
-The next `ipe type-check`, `ipe test`, `ipe dev build` or `ipe release build`
-fetches the locked tree into `.ipe/packages` if it is missing, verifies it
-against `ipe.lock`, and compiles your project against the library's exposed
-modules (see [The package manifest](package.md)).
+`ipe type-check`, `ipe test`, `ipe dev build` and `ipe release build` fetch a
+locked tree into `.ipe/packages` when it is missing, verify it against
+`ipe.lock`, and compile your project against the library's exposed modules. A
+cached tree that no longer matches the lock is refused.
+
+**You grant what a library reaches for, at release.** `ipe release` refuses until
+your own `capabilities` record says yes to each of these, wherever the code that
+needs it lives:
+
+| The program uses | Grant in your `package.ipe` |
+| --- | --- |
+| an `Ipe.<Module>.Unsafe` import | `Unsafe` in `accepts` (or answer the prompt) |
+| a browser capability such as the clipboard | the matching `JsPort …` in `accepts` |
+| native code | `NativeFfi` in `declares` |
+
+A dependency's own `accepts` never counts. `ipe dev` checks no capability, so run
+code from a package you do not trust only through `ipe release`.
+
+To move to a newer version, run `ipe add mypackage@<requirement>` again. To drop
+the package, run `ipe remove mypackage`; `ipe.lock` keeps only what your
+remaining dependencies need.
 
 ## Troubleshooting
 
@@ -253,7 +291,7 @@ modules (see [The package manifest](package.md)).
   overwrites it.
 - **The audit rejects.** The reject header names the failing check — map it to
   the list [above](#audit-before-you-publish): a capability mismatch means your
-  `[capabilities]` and `ipe capabilities` disagree; an enforced-semver reject
+  `declares` list and `ipe capabilities` disagree; an enforced-semver reject
   means the version does not clear the bump `ipe diff` requires; a supply-chain
   reject comes from `cargo-deny` or a dependency hash mismatch.
 - **`publish` refuses on a dirty tree or unpushed `HEAD`.** Commit and push your
