@@ -4691,6 +4691,7 @@ where
 ///
 /// `Model`/`Msg`/the four callbacks stay concrete inside the returned closure —
 /// only the outer builder is boxed (no `dyn` over the app's handlers).
+#[cfg_attr(feature = "debugger", allow(clippy::too_many_arguments))] // the cfg record's fields plus the compiler-chosen codec
 #[cfg(feature = "web")]
 pub fn web_embed_router<Model, Msg, FInit, FUpdate, FView, FSubs>(
     init: FInit,
@@ -4924,6 +4925,7 @@ where
 /// shared between the two through an `Arc`, so the cfg's values — and every
 /// local they capture, `Clone` or not (a function-typed parameter, a `Cmd`) —
 /// are built once and never duplicated or cloned.
+#[cfg_attr(feature = "debugger", allow(clippy::too_many_arguments))] // the cfg record's fields plus the compiler-chosen codec
 #[cfg(feature = "web")]
 pub fn web_embed<Model, Msg, FInit, FUpdate, FView, FSubs>(
     init: FInit,
