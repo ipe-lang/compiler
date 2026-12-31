@@ -85,6 +85,62 @@ verify (correct): accepted
 verify (tampered): rejected
 ```
 
+## One-time passwords (HOTP / TOTP)
+
+`hmacSha1` exists for HOTP (RFC 4226), TOTP (RFC 6238) and legacy interop; for a
+new design use `hmacSha256`. `macToBytes` gives the raw tag the truncation step
+reads. The key is the shared secret as raw bytes (decode a base32 secret first),
+at least 16 bytes long.
+
+```ipe
+import Ipe.Bitwise as Bitwise
+import Ipe.Bytes as Bytes exposing (Bytes)
+import Ipe.Crypto as Crypto exposing (Key)
+import Ipe.List as List
+import Ipe.Maybe as Maybe
+import Ipe.String as String
+
+
+hotp : Key -> Int -> Maybe String
+hotp key counter =
+    Bytes.fromList
+        (List.map
+            (\shift -> Bitwise.and 255 (Bitwise.shiftRightZfBy shift counter))
+            [ 56, 48, 40, 32, 24, 16, 8, 0 ]
+        )
+        |> Maybe.map (\message -> sixDigits (Crypto.macToBytes (Crypto.hmacSha1 key message)))
+
+
+sixDigits : Bytes -> String
+sixDigits tag =
+    let
+        byteAt index =
+            Maybe.withDefault 0 (Bytes.get index tag)
+
+        offset =
+            Bitwise.and 15 (byteAt 19)
+
+        number =
+            Bitwise.and 127 (byteAt offset)
+                * 16777216
+                + byteAt (offset + 1)
+                * 65536
+                + byteAt (offset + 2)
+                * 256
+                + byteAt (offset + 3)
+    in
+    String.padLeft 6 '0' (String.fromInt (modBy 1000000 number))
+
+
+totp : Key -> Int -> Maybe String
+totp key unixSeconds =
+    hotp key (unixSeconds // 30)
+```
+
+When checking a presented code, compare it with `constantTimeEqual`, refuse a
+counter or time step already used, and rate-limit attempts: six digits are
+guessable without a limit.
+
 ## The why
 
 The typed `Key` is [make invalid states unrepresentable][principles] pointed at a
@@ -106,9 +162,9 @@ reuse) is removed by never letting the caller supply one.
 
 - **Per-symbol reference:** `ipe doc Ipe.Crypto` — hashes, `Digest` with
   `digestToBytes` / `digestToHex`, `hmacSha256` /
-  `hmacSha512`, the AEAD pairs (`aesGcmEncrypt` / `aesGcmDecrypt`,
+  `hmacSha512` / `hmacSha1`, the AEAD pairs (`aesGcmEncrypt` / `aesGcmDecrypt`,
   `chacha20Encrypt` / `chacha20Decrypt`), `keyFromString` / `keyFromBytes`,
-  `macToHex` / `macFromHex`, `verifyHmacSha256`, `constantTimeEqual`, and
+  `macToHex` / `macToBytes` / `macFromHex`, `verifyHmacSha256`, `constantTimeEqual`, and
   `randomBytes` / `randomToken`.
 - **Sibling guides:** [Text encodings](encoding.md) — hex and base64 for rendering
   digests and ciphertext. [Bytes](bytes.md) — the raw octet type. [Tasks](task.md)

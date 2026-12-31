@@ -458,7 +458,7 @@ pub struct Builtins {
     /// `String` coercion. Lowered to `IrType::CryptoKey`.
     pub crypto_key: Symbol,
     /// `"Mac"` — opaque role-typed MAC output (`ipe_runtime::crypto::Mac`).
-    /// Produced by `hmacSha256WithKey`/`hmacSha512WithKey` or parsed by
+    /// Produced by `hmacSha256WithKey`/`hmacSha512WithKey`/`hmacSha1` or parsed by
     /// `Mac.fromHex`; extracted via `Mac.toHex`.  Lowered to `IrType::CryptoMac`.
     pub crypto_mac: Symbol,
     /// `"Digest"` — opaque algorithm-tagged digest (`ipe_runtime::crypto_core::Digest`).

@@ -1,0 +1,45 @@
+module Main exposing (main)
+
+import Ipe.Bytes as Bytes exposing (Bytes)
+import Ipe.Crypto as Crypto
+import Ipe.Io as Io
+import Ipe.List as List
+import Ipe.Maybe as Maybe
+import Ipe.String as String
+
+-- `Crypto.hmacSha1` against the seven HMAC-SHA-1 test cases of RFC 2202
+-- section 3, one hex tag per line.
+
+
+hmacHex : Maybe Bytes -> Maybe Bytes -> String
+hmacHex rawKey message =
+    case ( Maybe.andThen Crypto.keyFromBytes rawKey, message ) of
+        ( Just key, Just msg ) ->
+            Crypto.macToHex (Crypto.hmacSha1 key msg)
+
+        _ ->
+            "refused"
+
+
+repeated : Int -> Int -> Maybe Bytes
+repeated count byte =
+    Bytes.fromList (List.repeat count byte)
+
+
+text : String -> Maybe Bytes
+text s =
+    Just (Bytes.fromString s)
+
+
+main =
+    Io.println
+        (String.join "\n"
+            [ hmacHex (repeated 20 11) (text "Hi There")
+            , hmacHex (text "Jefe") (text "what do ya want for nothing?")
+            , hmacHex (repeated 20 170) (repeated 50 221)
+            , hmacHex (Bytes.fromList (List.range 1 25)) (repeated 50 205)
+            , hmacHex (repeated 20 12) (text "Test With Truncation")
+            , hmacHex (repeated 80 170) (text "Test Using Larger Than Block-Size Key - Hash Key First")
+            , hmacHex (repeated 80 170) (text "Test Using Larger Than Block-Size Key and Larger Than One Block-Size Data")
+            ]
+        )

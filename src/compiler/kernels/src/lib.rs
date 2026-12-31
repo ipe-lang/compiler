@@ -4871,8 +4871,10 @@ pub enum StdlibKernel {
     CryptoKeyFromString,
     /// `Key.fromBytes : String -> Key` — construction boundary for byte-string callers.
     CryptoKeyFromBytes,
-    /// `Mac.toHex : Mac -> String` — the single extraction boundary for MAC output.
+    /// `Mac.toHex : Mac -> String` — a stored or displayed MAC tag.
     CryptoMacToHex,
+    /// `Mac.toBytes : Mac -> Bytes` — the raw tag bytes, for HOTP truncation.
+    CryptoMacToBytes,
     /// `Crypto.digestToBytes : Digest -> Bytes` — the raw hash output.
     CryptoDigestToBytes,
     /// `Crypto.digestToHex : Digest -> String` — the hash output as lowercase hex.
@@ -4883,6 +4885,9 @@ pub enum StdlibKernel {
     CryptoHmacSha256WithKey,
     /// `Crypto.hmacSha512WithKey : Key -> Bytes -> Mac` — typed HMAC-SHA512.
     CryptoHmacSha512WithKey,
+    /// `Crypto.hmacSha1 : Key -> Bytes -> Mac` — typed HMAC-SHA1
+    /// (HOTP/TOTP and legacy interop).
+    CryptoHmacSha1,
     /// `Crypto.verifyHmacSha256 : Key -> Bytes -> Mac -> Bool` — recompute, then
     /// compare in constant time.
     CryptoVerifyHmacSha256,
@@ -6336,11 +6341,13 @@ impl StdlibKernel {
         Self::CryptoKeyFromString,
         Self::CryptoKeyFromBytes,
         Self::CryptoMacToHex,
+        Self::CryptoMacToBytes,
         Self::CryptoDigestToBytes,
         Self::CryptoDigestToHex,
         Self::CryptoMacFromHex,
         Self::CryptoHmacSha256WithKey,
         Self::CryptoHmacSha512WithKey,
+        Self::CryptoHmacSha1,
         Self::CryptoVerifyHmacSha256,
         // ── Ipe.Email.EmailAddress ─────────────────────────────────────
         Self::EmailAddressParse,
@@ -7715,6 +7722,7 @@ impl StdlibKernel {
             self,
             Self::CryptoSha1
                 | Self::CryptoMd5
+                | Self::CryptoHmacSha1
                 // RSA sign/verify: emit into `crypto_core.rs` but their bodies are
                 // `#[cfg(feature = "crypto")]` (the `rsa` subtree), so they need the
                 // heavy feature. `crypto` implies `crypto-core`, so the floor is
@@ -7736,7 +7744,8 @@ impl StdlibKernel {
     /// and their `Key`-typed `WithKey` forms), the constant-time compare, the
     /// entropy pair (`randomBytes`/`randomToken`), and the typed `Key`/`Mac`
     /// newtype kernels (`Key.fromString` / `Key.fromBytes` / `Mac.toHex` /
-    /// `Mac.fromHex`), the typed tag check `Crypto.verifyHmacSha256`, and the
+    /// `Mac.toBytes` / `Mac.fromHex`), the typed tag check
+    /// `Crypto.verifyHmacSha256`, and the
     /// `Digest` extractors (`Crypto.digestToBytes` / `Crypto.digestToHex`).
     ///
     /// EXCLUDES RSA sign/verify: although their emit symbols reside in
@@ -7768,6 +7777,7 @@ impl StdlibKernel {
                 | Self::CryptoKeyFromString
                 | Self::CryptoKeyFromBytes
                 | Self::CryptoMacToHex
+                | Self::CryptoMacToBytes
                 | Self::CryptoDigestToBytes
                 | Self::CryptoDigestToHex
                 | Self::CryptoMacFromHex
@@ -10098,6 +10108,7 @@ mod tests {
             let emit = k.decl().emit;
             let lives_in_heavy_crypto = emit == "crypto_sha1"
                 || emit == "crypto_md5"
+                || emit.contains("hmac_sha1")
                 || emit.contains("rsa_sha256")
                 || emit.contains("aes_gcm")
                 || emit.contains("chacha20")
@@ -10136,6 +10147,7 @@ mod tests {
             let qual = decl.qualifier;
             let heavy = emit == "crypto_sha1"
                 || emit == "crypto_md5"
+                || emit.contains("hmac_sha1")
                 || emit.contains("rsa_sha256")
                 || emit.contains("aes_gcm")
                 || emit.contains("chacha20")

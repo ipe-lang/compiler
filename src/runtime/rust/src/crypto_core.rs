@@ -61,13 +61,14 @@ impl std::fmt::Debug for Key {
 crate::stringify::show_row!("CryptoKey", Redacted(Withhold), [] Key, |_| crate::stringify::REDACTED_SHOW.to_owned());
 
 /// `Crypto.Mac` — an opaque message authentication code returned by
-/// `Crypto.hmacSha256` / `Crypto.hmacSha512`, or parsed once by `Mac.fromHex`.
+/// `Crypto.hmacSha256` / `Crypto.hmacSha512` / `Crypto.hmacSha1`, or parsed
+/// once by `Mac.fromHex`.
 ///
 /// Distinct from `String` so a MAC output cannot be silently passed where a
 /// key or plaintext is expected. Holds the raw tag bytes in a `MacTag` whose
 /// variant fixes the width, so a malformed or wrong-width tag has no
-/// representation; `Mac.toHex` is the only extraction path so a reviewer can
-/// grep for every MAC-reveal site.
+/// representation; `Mac.toHex` and `Mac.toBytes` are the only extraction paths,
+/// so a reviewer can grep for every MAC-reveal site.
 ///
 /// `Clone`: derived. `Debug`: hand-written, renders `Mac(<redacted>)`, the
 /// same marker as its show row, so neither rendering reveals the tag; only the
@@ -84,11 +85,16 @@ pub struct Mac(MacTag);
 /// Only `Clone`: equality goes through `Mac`'s constant-time `PartialEq`, never
 /// a derived early-exit compare on the bytes.
 #[derive(Clone)]
-enum MacTag {
+pub(crate) enum MacTag {
     /// A 32-byte HMAC-SHA-256 tag.
     HmacSha256(hmac::digest::Output<hmac::Hmac<sha2::Sha256>>),
     /// A 64-byte HMAC-SHA-512 tag.
     HmacSha512(hmac::digest::Output<hmac::Hmac<sha2::Sha512>>),
+    /// A 20-byte HMAC-SHA-1 tag (HOTP/TOTP and legacy interop).
+    ///
+    /// Present only where `crypto::crypto_hmac_sha1_key` is compiled.
+    #[cfg(all(feature = "crypto", not(target_arch = "wasm32")))]
+    HmacSha1(hmac::digest::Output<hmac::Hmac<sha1::Sha1>>),
 }
 
 impl MacTag {
@@ -97,11 +103,20 @@ impl MacTag {
         match self {
             Self::HmacSha256(tag) => tag.as_slice(),
             Self::HmacSha512(tag) => tag.as_slice(),
+            #[cfg(all(feature = "crypto", not(target_arch = "wasm32")))]
+            Self::HmacSha1(tag) => tag.as_slice(),
         }
     }
 }
 
 impl Mac {
+    /// The `Mac` holding `tag`, for the HMAC kernel in `crypto.rs`.
+    #[cfg(all(feature = "crypto", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub(crate) const fn new(tag: MacTag) -> Self {
+        Self(tag)
+    }
+
     /// The tag rendered as lowercase hex.
     fn to_hex(&self) -> String {
         hex::encode(self.0.as_bytes())
@@ -266,6 +281,15 @@ pub fn crypto_key_from_bytes(bytes: Vec<u8>) -> IpeMaybe<Key> {
 #[must_use]
 pub fn crypto_mac_to_hex(m: Mac) -> String {
     m.to_hex()
+}
+
+/// `Mac.toBytes : Mac -> Bytes` — the raw tag bytes (20 for HMAC-SHA-1, 32
+/// for HMAC-SHA-256, 64 for HMAC-SHA-512), for truncation schemes such as
+/// HOTP. A tag is verified with `verifyHmacSha256`, never by comparing these
+/// bytes with `==`.
+#[must_use]
+pub fn crypto_mac_to_bytes(m: Mac) -> Vec<u8> {
+    m.0.as_bytes().to_vec()
 }
 
 /// `Mac.fromHex : String -> Maybe Mac` — the single parse boundary for a
@@ -489,35 +513,37 @@ pub(crate) fn crypto_hmac_sha256(key: String, msg: String) -> String {
         .collect()
 }
 
+/// The raw HMAC tag of `msg` under `key`, for the HMAC instance `M`.
+///
+/// The one keyed-MAC computation every typed `Crypto.hmac*` kernel shares.
+pub(crate) fn hmac_tag<M>(key: &Key, msg: &[u8]) -> hmac::digest::Output<M>
+where
+    M: hmac::Mac + hmac::digest::KeyInit,
+{
+    // STRUCTURALLY-DEAD Err: same reasoning as `crypto_hmac_sha256` above.
+    // IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — structurally-dead HMAC InvalidLength; a loud .expect is safer than a dead Result Err a caller can mishandle into a wrong MAC [ledger #1]
+    #[allow(clippy::expect_used)]
+    let mut mac =
+        <M as hmac::Mac>::new_from_slice(key.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(msg);
+    mac.finalize().into_bytes()
+}
+
 /// `Crypto.hmacSha256 : Key -> Bytes -> Mac` — the HMAC-SHA-256 tag of `msg`.
 ///
 /// The key and the message are distinct roles (`Key`, `Bytes`), so passing one
 /// where the other is expected is a compile error.
 pub fn crypto_hmac_sha256_key(key: Key, msg: Vec<u8>) -> Mac {
-    use hmac::{Hmac, Mac as HmacMac};
-    use sha2::Sha256;
-    type HmacSha256 = Hmac<Sha256>;
-    // STRUCTURALLY-DEAD Err: same reasoning as `crypto_hmac_sha256` above.
-    // IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — structurally-dead HMAC InvalidLength; a loud .expect is safer than a dead Result Err a caller can mishandle into a wrong MAC [ledger #1]
-    #[allow(clippy::expect_used)]
-    let mut mac =
-        HmacSha256::new_from_slice(key.as_bytes()).expect("Hmac<Sha256> accepts any key length");
-    mac.update(&msg);
-    Mac(MacTag::HmacSha256(mac.finalize().into_bytes()))
+    Mac(MacTag::HmacSha256(hmac_tag::<hmac::Hmac<sha2::Sha256>>(
+        &key, &msg,
+    )))
 }
 
 /// `Crypto.hmacSha512 : Key -> Bytes -> Mac` — the HMAC-SHA-512 tag of `msg`.
 pub fn crypto_hmac_sha512_key(key: Key, msg: Vec<u8>) -> Mac {
-    use hmac::{Hmac, Mac as HmacMac};
-    use sha2::Sha512;
-    type HmacSha512 = Hmac<Sha512>;
-    // STRUCTURALLY-DEAD Err: same reasoning as `crypto_hmac_sha512` above.
-    // IPE-RUST-AUDIT:ACCEPTED (Arthur Maciel) — structurally-dead HMAC InvalidLength; a loud .expect is safer than a dead Result Err a caller can mishandle into a wrong MAC [ledger #1]
-    #[allow(clippy::expect_used)]
-    let mut mac =
-        HmacSha512::new_from_slice(key.as_bytes()).expect("Hmac<Sha512> accepts any key length");
-    mac.update(&msg);
-    Mac(MacTag::HmacSha512(mac.finalize().into_bytes()))
+    Mac(MacTag::HmacSha512(hmac_tag::<hmac::Hmac<sha2::Sha512>>(
+        &key, &msg,
+    )))
 }
 
 /// `Crypto.verifyHmacSha256 : Key -> Bytes -> Mac -> Bool` — recompute the
@@ -536,6 +562,8 @@ pub fn crypto_verify_hmac_sha256(key: Key, msg: Vec<u8>, mac: Mac) -> bool {
             crate::ct_eq::ct_bytes_eq(computed.0.as_bytes(), expected.as_slice())
         }
         MacTag::HmacSha512(_) => false,
+        #[cfg(all(feature = "crypto", not(target_arch = "wasm32")))]
+        MacTag::HmacSha1(_) => false,
     }
 }
 
@@ -1073,8 +1101,10 @@ TsgxkiXH9sjXrPHT1hXn2tKCv9MkR8MD1Ndh6jo7inBZUK0YG7H6Jx0CAwEAAQ==
         let tail: String = tag.chars().skip(1).collect();
         let tag512 = HMAC_SHA512_RFC1;
         let short512: String = tag512.chars().take(127).collect();
-        let refused: [String; 17] = [
+        let refused: [String; 18] = [
             String::new(),
+            // A 20-byte (HMAC-SHA-1 width) tag: no parse path to a `Mac`.
+            "b617318655057264e28bc0b6fb378c8ef146be00".to_string(),
             "abc".to_string(),
             "0".to_string(),
             short.clone(),

@@ -24,6 +24,12 @@
 //!   verify; the wrong message, a flipped digit and an HMAC-SHA-512 tag do not;
 //!   a `0x`-prefixed tag does not parse.
 //!
+//! * `crypto_hmac_sha1_rfc2202` — `hmacSha1` over the seven HMAC-SHA-1 test
+//!   cases of RFC 2202.
+//!
+//! * `crypto_hotp_rfc4226` — HOTP and TOTP written in Ipê over `hmacSha1` and
+//!   `macToBytes`; the RFC 4226 and RFC 6238 (SHA-1) published values.
+//!
 //! * `crypto_constant_time` — `constantTimeEqual "abc" "abc"` → `true`;
 //!   `constantTimeEqual "abc" "abd"` → `false`.
 //!
@@ -110,6 +116,20 @@ fn crypto_digest_bytes() {
 #[test]
 fn crypto_hmac() {
     assert_runs_and_matches_oracle("crypto_hmac");
+}
+
+/// `Crypto.hmacSha1` produces the RFC 2202 tags, short and larger-than-block
+/// keys included.
+#[test]
+fn crypto_hmac_sha1_rfc2202() {
+    assert_runs_and_matches_oracle("crypto_hmac_sha1_rfc2202");
+}
+
+/// The `Mac.toBytes` tag truncates to the HOTP and TOTP values the RFCs
+/// publish.
+#[test]
+fn crypto_hotp_rfc4226() {
+    assert_runs_and_matches_oracle("crypto_hotp_rfc4226");
 }
 
 /// A stored tag parsed by `Crypto.macFromHex` is checked by

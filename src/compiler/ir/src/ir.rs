@@ -1893,7 +1893,7 @@ pub enum IrType {
 
     /// Opaque role-typed HMAC output (`ipe_runtime::crypto::Mac`).
     ///
-    /// Produced by `hmacSha256WithKey` / `hmacSha512WithKey`, or parsed once by
+    /// Produced by `hmacSha256WithKey` / `hmacSha512WithKey` / `hmacSha1`, or parsed once by
     /// `Mac.fromHex` (a 32- or 64-byte tag in hex). Extracted via `Mac.toHex` —
     /// the single greppable extraction boundary. The runtime holds the raw tag
     /// bytes tagged with their algorithm width; `PartialEq` is constant-time;

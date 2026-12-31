@@ -1,6 +1,6 @@
 // Crypto heavy primitives — the gated, rarely-used cryptography.
 //
-// This module holds the legacy checksum hashes (SHA-1/MD5), the symmetric AEAD
+// This module holds the legacy checksum hashes (SHA-1/MD5), HMAC-SHA-1, the symmetric AEAD
 // ciphers (AES-256-GCM + ChaCha20-Poly1305) and the PBKDF2 password-key
 // derivation — each pulling a crate used nowhere else (`sha1`, `md-5`,
 // `aes-gcm`, `chacha20poly1305`, `pbkdf2`). The crypto floor — the entropy
@@ -26,6 +26,8 @@ use super::*;
 // `crypto_hmac_sha256`/`crypto_rsa_sha256_sign` reaches, and generated user
 // code naming `crypto::Key`/`crypto::Mac` — resolves regardless of this split.
 pub use crate::crypto_core::*;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::crypto_core::{MacTag, hmac_tag};
 
 /// SECURITY (parity-locked): `sha1` and `md5` below are COLLISION-BROKEN and are
 /// exposed ONLY as named checksum/interop hashes, matching the
@@ -40,6 +42,19 @@ pub use crate::crypto_core::*;
 pub fn crypto_sha1(msg: Vec<u8>) -> Digest {
     use sha1::Digest as _;
     Digest::new(DigestTag::Sha1(sha1::Sha1::digest(&msg)))
+}
+
+/// `Crypto.hmacSha1 : Key -> Bytes -> Mac` — the HMAC-SHA-1 tag of `msg`
+/// (RFC 2104), for HOTP/TOTP (RFC 4226/6238) and legacy interop.
+///
+/// HMAC-SHA-1 stays sound where bare SHA-1 is collision-broken; new designs use
+/// HMAC-SHA-256. No verifier accepts its tag: `verifyHmacSha256` answers `False`.
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use]
+pub fn crypto_hmac_sha1_key(key: Key, msg: Vec<u8>) -> Mac {
+    Mac::new(MacTag::HmacSha1(hmac_tag::<hmac::Hmac<sha1::Sha1>>(
+        &key, &msg,
+    )))
 }
 
 /// `Crypto.md5 : Bytes -> Digest` — the MD5 digest of `msg`.
@@ -408,6 +423,76 @@ mod tests_heavy_hashes {
     #[test]
     fn test_md5_empty() {
         assert_eq!(crypto_digest_to_hex(crypto_md5(Vec::new())), EMPTY_MD5);
+    }
+
+    /// The `Key` over `bytes`; a refused construction fails the test.
+    #[allow(clippy::expect_used)] // a refused test key fails the test
+    fn key_over(bytes: Vec<u8>) -> Key {
+        match crypto_key_from_bytes(bytes) {
+            IpeMaybe::Just(k) => Some(k),
+            IpeMaybe::Nothing => None,
+        }
+        .expect("a non-empty test key builds")
+    }
+
+    /// The seven HMAC-SHA-1 test cases of RFC 2202 section 3.
+    #[test]
+    fn hmac_sha1_matches_rfc2202() {
+        let cases: [(Vec<u8>, Vec<u8>, &str); 7] = [
+            (
+                vec![0x0b; 20],
+                b"Hi There".to_vec(),
+                "b617318655057264e28bc0b6fb378c8ef146be00",
+            ),
+            (
+                b"Jefe".to_vec(),
+                b"what do ya want for nothing?".to_vec(),
+                "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79",
+            ),
+            (
+                vec![0xaa; 20],
+                vec![0xdd; 50],
+                "125d7342b9ac11cd91a39af48aa17b4f63f175d3",
+            ),
+            (
+                (0x01..=0x19).collect(),
+                vec![0xcd; 50],
+                "4c9007f4026250c6bc8414f9bf50c86c2d7235da",
+            ),
+            (
+                vec![0x0c; 20],
+                b"Test With Truncation".to_vec(),
+                "4c1a03424b55e07fe7f27be1d58bb9324a9a5a04",
+            ),
+            (
+                vec![0xaa; 80],
+                b"Test Using Larger Than Block-Size Key - Hash Key First".to_vec(),
+                "aa4ae5e15272d00e95705637ce8a3b55ed402112",
+            ),
+            (
+                vec![0xaa; 80],
+                b"Test Using Larger Than Block-Size Key and Larger Than One Block-Size Data"
+                    .to_vec(),
+                "e8e99d0f45237d786d6bbaa7965c7808bbff1a91",
+            ),
+        ];
+        for (key, msg, tag) in cases {
+            let mac = crypto_hmac_sha1_key(key_over(key), msg);
+            assert_eq!(crypto_mac_to_hex(mac), tag);
+        }
+    }
+
+    /// An HMAC-SHA-1 tag is 20 raw bytes, never verifies as HMAC-SHA-256 and
+    /// never equals an HMAC-SHA-256 tag of the same key and message.
+    #[test]
+    fn hmac_sha1_tag_stays_in_its_own_algorithm() {
+        let key = || key_over(vec![0x0b; 20]);
+        let msg = b"Hi There".to_vec();
+        let sha1 = crypto_hmac_sha1_key(key(), msg.clone());
+        assert_eq!(crypto_mac_to_bytes(sha1.clone()).len(), 20);
+        assert!(!crypto_verify_hmac_sha256(key(), msg.clone(), sha1.clone()));
+        assert!(sha1 != crypto_hmac_sha256_key(key(), msg.clone()));
+        assert!(sha1 == crypto_hmac_sha1_key(key(), msg));
     }
 }
 

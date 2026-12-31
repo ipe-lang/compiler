@@ -198,6 +198,25 @@ fn crypto_verify_slot_roles_are_not_interchangeable() -> TestResult {
     Ok(())
 }
 
+/// SECURITY: `hmacSha1` refuses a `String` in the key role, and its positive
+/// counterpart (`hmacSha1` + `macToBytes` over a `Key`) type-checks, so the
+/// rejection is the type error and not an unknown name.
+#[test]
+fn crypto_hmac_sha1_takes_a_typed_key() -> TestResult {
+    let (ok, _, stderr) = check_fixture("crypto_string_key_to_hmac_sha1_is_type_error.ipe")?;
+    assert!(!ok, "a bare String key for hmacSha1 must NOT type-check");
+    assert!(
+        stderr.contains("IPE-T0001") && stderr.contains("TYPE MISMATCH"),
+        "the role-mismatch diagnostic must be shown, got:\n{stderr}"
+    );
+    let (ok, _, stderr) = check_fixture("crypto_mac_to_bytes_ok.ipe")?;
+    assert!(
+        ok,
+        "hmacSha1 over a Key must type-check, got stderr:\n{stderr}"
+    );
+    Ok(())
+}
+
 /// SECURITY: the parsed stored-tag path type-checks. `macFromHex` parses the
 /// stored hex once into a `Mac`, and `verifyHmacSha256` consumes that `Mac`.
 #[test]

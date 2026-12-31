@@ -1467,6 +1467,7 @@ const CROSS_QUALIFIER_MEMBERS: &[(&str, &str, &str, &str)] = &[
     ("Crypto", "keyFromString", "Key", "fromString"),
     ("Crypto", "keyFromBytes", "Key", "fromBytes"),
     ("Crypto", "macToHex", "Mac", "toHex"),
+    ("Crypto", "macToBytes", "Mac", "toBytes"),
     ("Crypto", "macFromHex", "Mac", "fromHex"),
     // `Ipe.Tea.Web.PubSub` (`TeaWebPubSub`): the TEA-side broadcast members,
     // drawn from the `Cmd` and `Sub` kernel families.

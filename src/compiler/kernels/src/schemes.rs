@@ -1321,6 +1321,7 @@ pub const STRING_TO_MAYBE_CRYPTO_KEY: TyShape = TyShape::Fun(&STRING, &MAYBE_CRY
 pub const BYTES_TO_MAYBE_CRYPTO_KEY: TyShape = TyShape::Fun(&BYTES, &MAYBE_CRYPTO_KEY);
 pub const STRING_TO_CRYPTO_KEY: TyShape = TyShape::Fun(&STRING, &CRYPTO_KEY);
 pub const CRYPTO_MAC_TO_STRING: TyShape = TyShape::Fun(&CRYPTO_MAC, &STRING);
+pub const CRYPTO_MAC_TO_BYTES: TyShape = TyShape::Fun(&CRYPTO_MAC, &BYTES);
 pub const BYTES_TO_CRYPTO_MAC: TyShape = TyShape::Fun(&BYTES, &CRYPTO_MAC);
 pub const CRYPTO_KEY_TO_BYTES_TO_CRYPTO_MAC: TyShape =
     TyShape::Fun(&CRYPTO_KEY, &BYTES_TO_CRYPTO_MAC);

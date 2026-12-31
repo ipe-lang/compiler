@@ -11401,6 +11401,14 @@ impl StdlibKernel {
                 NO_SLOTS,
                 Schemed(&s::CRYPTO_MAC_TO_STRING),
             ),
+            Self::CryptoMacToBytes => row!(
+                d("Mac", "toBytes", 1, Pure, "crypto_mac_to_bytes", IpeOrder),
+                PURE,
+                None,
+                None,
+                NO_SLOTS,
+                Schemed(&s::CRYPTO_MAC_TO_BYTES),
+            ),
             Self::CryptoDigestToBytes => row!(
                 d(
                     "Crypto",
@@ -11461,6 +11469,21 @@ impl StdlibKernel {
                     2,
                     Pure,
                     "crypto_hmac_sha512_key",
+                    IpeOrder,
+                ),
+                PURE,
+                None,
+                None,
+                NO_SLOTS,
+                Schemed(&s::CRYPTO_KEY_TO_BYTES_TO_CRYPTO_MAC),
+            ),
+            Self::CryptoHmacSha1 => row!(
+                d(
+                    "Crypto",
+                    "hmacSha1",
+                    2,
+                    Pure,
+                    "crypto_hmac_sha1_key",
                     IpeOrder,
                 ),
                 PURE,

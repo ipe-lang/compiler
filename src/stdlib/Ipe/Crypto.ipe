@@ -14,7 +14,7 @@
 --     use them only for legacy interop or non-security checksums, never for
 --     passwords, signatures, or MACs.  Prefer `sha256` or `sha512`.
 --   * `Key` and `Mac` separate roles at compile time.  Every key-consuming
---     function — `hmacSha256`, `hmacSha512`, and the AES-GCM and ChaCha20
+--     function — `hmacSha256`, `hmacSha512`, `hmacSha1`, and the AES-GCM and ChaCha20
 --     encrypt and decrypt functions — requires a `Key`; passing a bare `String`
 --     (a message or a password) where a key is expected is a type error.
 --     Build a `Key` with `keyFromString`, `keyFromBytes`, or a password
@@ -42,9 +42,11 @@ module Ipe.Crypto exposing
     , keyFromString
     , keyFromBytes
     , macToHex
+    , macToBytes
     , macFromHex
     , hmacSha256
     , hmacSha512
+    , hmacSha1
     , verifyHmacSha256
     )
 
@@ -99,7 +101,7 @@ digestToHex = Kernel.kernel "Crypto_digestToHex"
 
 -- ── HMAC ─────────────────────────────────────────────────────────────────────
 --
--- Both functions require a `Key`.  Construct one via `keyFromString` or
+-- Every HMAC function requires a `Key`.  Construct one via `keyFromString` or
 -- `keyFromBytes` at your parse boundary.  Passing a bare `String` where a
 -- `Key` is expected is a compile error, making message-as-key impossible.
 
@@ -110,6 +112,15 @@ hmacSha256 = Kernel.kernel "Crypto_hmacSha256WithKey"
 -- | `hmacSha512 key message` — HMAC-SHA-512.  Returns a typed `Mac`.
 hmacSha512 : Key -> Bytes -> Mac
 hmacSha512 = Kernel.kernel "Crypto_hmacSha512WithKey"
+
+{-| `hmacSha1 key message` — HMAC-SHA-1 (RFC 2104). For HOTP/TOTP
+(RFC 4226/6238) and legacy interop only; prefer `hmacSha256`. HMAC-SHA-1
+stays sound where bare SHA-1 is broken, but it is not for new designs.
+RFC 4226 asks for a key of at least 128 bits (160 recommended). Native
+targets only.
+-}
+hmacSha1 : Key -> Bytes -> Mac
+hmacSha1 = Kernel.kernel "Crypto_hmacSha1"
 
 -- | `verifyHmacSha256 key message mac` — `True` exactly when `mac` is the
 -- HMAC-SHA-256 tag of `message` under `key`.  The tag is recomputed and
@@ -213,7 +224,7 @@ randomToken = Kernel.kernel "Crypto_randomToken"
 type Key = Key
 
 -- | An opaque message authentication code (HMAC output).  Inspect via
--- `macToHex`; check a tag against a message with `verifyHmacSha256`, which
+-- `macToHex` or `macToBytes`; check a tag against a message with `verifyHmacSha256`, which
 -- recomputes it and compares in constant time.
 type Mac = Mac
 
@@ -233,6 +244,12 @@ keyFromBytes = Kernel.kernel "Key_fromBytes"
 -- | Render a `Mac` as a lowercase hex string for storage or display.
 macToHex : Mac -> String
 macToHex = Kernel.kernel "Mac_toHex"
+
+-- | The raw bytes of a tag (20 for `hmacSha1`, 32 for `hmacSha256`, 64 for
+-- `hmacSha512`), as HOTP truncation reads them. Check a tag with
+-- `verifyHmacSha256`, never with `==` on these bytes.
+macToBytes : Mac -> Bytes
+macToBytes = Kernel.kernel "Mac_toBytes"
 
 -- | Parse a stored hex tag back into a `Mac`: exactly 64 hex digits (an
 -- HMAC-SHA-256 tag) or 128 (HMAC-SHA-512), in upper or lower case.
