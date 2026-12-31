@@ -442,7 +442,9 @@ fn generic_enum_def_construction_and_pattern_emit() -> DResult<()> {
     );
     // The single-field format! arm fits on one line.
     assert!(
-        out.contains("MainMaybe::Just(p0) => format!(\"Just {}\", IpeStringify::ipe_show(p0)),"),
+        out.contains(
+            "MainMaybe::Just(p0) => format!(\"Just {}\", IpeStringify::ipe_argument(p0)),"
+        ),
         "payload stringify arm missing or wrong:\n{out}"
     );
     assert!(
@@ -647,8 +649,8 @@ fn concrete_multi_field_enum_emits() -> DResult<()> {
     assert!(
         out.contains(
             "MainShape::Rect(p0, p1) => format!(\n                \"Rect {} {}\",\n                \
-             IpeStringify::ipe_show(p0),\n                \
-             IpeStringify::ipe_show(p1)\n            )"
+             IpeStringify::ipe_argument(p0),\n                \
+             IpeStringify::ipe_argument(p1)\n            )"
         ),
         "multi-field stringify arm missing or wrong:\n{out}"
     );

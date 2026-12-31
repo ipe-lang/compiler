@@ -5,5 +5,5 @@ import Ipe.Package exposing (..)
 
 package : Package
 package =
-    { name = "nested-strlit-two-levels-gated"
+    { name = "nested-strlit-two-levels"
     }

@@ -79,7 +79,9 @@ pub enum RedirectPolicy {
 
 crate::stringify::show_row!("RedirectPolicy", Value, [] RedirectPolicy, |p| match p {
     RedirectPolicy::NoRedirects => "NoRedirects".to_owned(),
-    RedirectPolicy::FollowRedirects(n) => format!("FollowRedirects {n}"),
+    RedirectPolicy::FollowRedirects(n) => {
+        format!("FollowRedirects {}", crate::stringify::IpeStringify::ipe_argument(n))
+    }
 });
 
 /// Convert an `HttpMethod` to a reqwest `Method`.  Infallible: every ADT

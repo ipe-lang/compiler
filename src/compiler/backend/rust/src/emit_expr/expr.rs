@@ -695,12 +695,15 @@ pub fn emit_expr_at(
             // audit's second half — last-use analysis to elide the clone on a
             // heap field's FINAL read — is explicitly deferred (spec §3.5).
             //
-            // A field embedding a `Task` / `Cmd` / `Sub` effect carrier has no
-            // `Clone` impl, so its read is a MOVE out of the base. The lowerer's
-            // `IPE-L0135` gate admits it only where the move is linear (no later
-            // read of that field or of the whole base) and refuses it on a
+            // A field whose stored carrier has no `Clone` impl (an effect
+            // carrier, a shape-app handle, a consume-once chain, a `Box`
+            // function under `Maybe`/`Result`) is read by a MOVE out of the
+            // base; `ipe_ir::field_read_moves` is the one fact the lowerer's
+            // reuse gates (`IPE-L0135`, `IPE-L0127`) and the borrow analysis
+            // read too. The gates admit the move only where it is linear (no
+            // later read of that field or of the whole base) and refuse it on a
             // row-generic base, whose witness getter only borrows.
-            let moves = ipe_ir::ir_type_has_effect_carrier(field_ty, &ctx.enum_variants);
+            let moves = ipe_ir::field_read_moves(field_ty, &ctx.enum_variants);
             let base = emit_expr_at(ctx, record, indent, child, generics)?;
             // A field read on a row-generic parameter cannot name a struct field
             // (the concrete struct is unknown at emit time): it routes through the
@@ -714,7 +717,7 @@ pub fn emit_expr_at(
                 if moves {
                     return Err(Diagnostic::CompilerBug {
                         where_: "ipe_backend_rust::emit_expr_at",
-                        detail: "a move-only effect-carrier field read reached a borrowing \
+                        detail: "a move-only field read reached a borrowing \
                                  row-generic witness getter"
                             .to_string(),
                     });

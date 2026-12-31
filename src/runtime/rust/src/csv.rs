@@ -35,9 +35,9 @@ pub struct CsvDoc {
 }
 
 crate::stringify::show_row!("CsvDoc", Value, [] CsvDoc, |d| format!(
-    "{{{} {}}}",
-    crate::stringify::IpeStringify::ipe_show(&d.header),
-    crate::stringify::IpeStringify::ipe_show(&d.rows)
+    "{{ header = {}, rows = {} }}",
+    crate::stringify::IpeStringify::ipe_field(&d.header),
+    crate::stringify::IpeStringify::ipe_field(&d.rows)
 ));
 
 /// A CSV field delimiter that is one ASCII byte.

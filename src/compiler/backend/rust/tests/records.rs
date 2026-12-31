@@ -234,7 +234,7 @@ fn synthesises_struct_literal_access_and_update() -> DResult<()> {
         ),
         "struct definition missing or wrong shape:\n{out}"
     );
-    // IpeStringify impl: `{v0 v1}` in field order.
+    // IpeStringify impl: `{ x = v0, y = v1 }`, each field named.
     // Rustfmt splits the format! call across lines; assert the stable fragments.
     assert!(
         out.contains("impl IpeStringify for RecXY {"),
@@ -245,9 +245,9 @@ fn synthesises_struct_literal_access_and_update() -> DResult<()> {
         "IpeStringify ipe_show missing:\n{out}"
     );
     assert!(
-        out.contains("\"{{{} {}}}\",")
-            && out.contains("IpeStringify::ipe_show(&self.x),")
-            && out.contains("IpeStringify::ipe_show(&self.y)"),
+        out.contains("\"{{ x = {}, y = {} }}\",")
+            && out.contains("IpeStringify::ipe_field(&self.x),")
+            && out.contains("IpeStringify::ipe_field(&self.y)"),
         "IpeStringify format! body wrong:\n{out}"
     );
     // Literal → struct literal.

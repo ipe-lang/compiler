@@ -865,7 +865,7 @@ fn render_fn_once_chain(
 /// impl<T1: IpeStringify> IpeStringify for MainMaybe<T1> {
 ///     fn ipe_show(&self) -> String {
 ///         match self {
-///             MainMaybe::Just(p0) => format!("Just {}", IpeStringify::ipe_show(p0)),
+///             MainMaybe::Just(p0) => format!("Just {}", IpeStringify::ipe_argument(p0)),
 ///             MainMaybe::Nothing => "Nothing".to_string(),
 ///         }
 ///     }
@@ -1107,7 +1107,7 @@ fn emit_enum_variant_lines_and_arms(
                 match refused_marker(field_ty, &ctx.enum_variants, ctx.interner) {
                     None => {
                         let binder = format!("p{i}");
-                        show_args.push(format!("IpeStringify::ipe_show({binder})"));
+                        show_args.push(format!("IpeStringify::ipe_argument({binder})"));
                         binders.push(binder);
                     }
                     Some(marker) => {
@@ -1118,8 +1118,8 @@ fn emit_enum_variant_lines_and_arms(
             }
             variant_lines.push(format!("    {vn}({}),", field_types.join(", ")));
             let placeholders = vec!["{}"; variant.fields.len()].join(" ");
-            // `Vname <f0> <f1> …` (variant name, then space-
-            // separated fields). Matches `ipeStringifyEnumImpl`.
+            // `Vname <f0> <f1> …`: the constructor applied to its arguments, as
+            // Ipê writes it.
             // The arm head `            {name}::{vn}(binders) => ` sits at block
             // indent 12; `render_stringify_enum_arm` lays the `format!` tail out in
             // `rustfmt`'s inline / block-wrap / delimiter-break tiers.
@@ -1354,16 +1354,15 @@ fn impl_header(bounds: &str, trait_name: &str, ty: &str) -> String {
 ///
 /// impl IpeStringify for RecXY {
 ///     fn ipe_show(&self) -> String {
-///         format!("{{{} {}}}", IpeStringify::ipe_show(&self.x), IpeStringify::ipe_show(&self.y))
+///         format!("{{ x = {}, y = {} }}", IpeStringify::ipe_field(&self.x), IpeStringify::ipe_field(&self.y))
 ///     }
 /// }
 /// ```
 ///
-/// The `ipe_show` body mirrors the reference's `%v` rendering of a struct
-/// (`{f0 f1 ...}`, fields space-separated in declared order, no field names) so
-/// stringifying a record reads identically across the two backends. Each field
-/// renders through its `IpeStringify` impl, or as a fixed marker when it holds
-/// a component with no rendering ([`refused_marker`]).
+/// The `ipe_show` body writes the record as Ipê does (`{ x = 1, y = 2 }`,
+/// fields in the shape's order). Each field renders through its `IpeStringify`
+/// impl, or as a fixed marker when it holds a component with no rendering
+/// ([`refused_marker`]).
 ///
 /// A GENERIC record shape (a field typed by a type variable) gains a
 /// generic clause on both the struct and its impl. Shape (for `{ value : a }`):
@@ -1405,7 +1404,7 @@ pub fn emit_record_struct(ctx: &EmitCtx, rec: &RecordStruct) -> DResult<String> 
         // seal: a field holding a component with no show row has no
         // `IpeStringify` impl, so it renders as its fixed marker.
         match refused_marker(field_ty, &ctx.enum_variants, ctx.interner) {
-            None => show_args.push(format!("IpeStringify::ipe_show(&self.{ident})")),
+            None => show_args.push(format!("IpeStringify::ipe_field(&self.{ident})")),
             Some(marker) => show_args.push(rust_str_lit(&marker)),
         }
     }
@@ -1446,8 +1445,8 @@ pub fn emit_record_struct(ctx: &EmitCtx, rec: &RecordStruct) -> DResult<String> 
         )
     };
 
-    // Stringify of a struct: `{v0 v1 ...}` — N space-separated `{}` placeholders
-    // wrapped in literal braces. With zero fields the rendering is just `{}`.
+    // Stringify of a struct: `{ f0 = v0, f1 = v1 }` — one `name = {}` slot per
+    // field, wrapped in literal braces. With zero fields the rendering is `{}`.
     //
     // The `format!` body is laid out natively (not hand-inlined then handed to
     // `rustfmt`): it lands at column 8 — `fn ipe_show`'s body, two block-indent
@@ -1456,8 +1455,12 @@ pub fn emit_record_struct(ctx: &EmitCtx, rec: &RecordStruct) -> DResult<String> 
     let body = if rec.fields.is_empty() {
         "\"{}\".to_string()".to_owned()
     } else {
-        let placeholders = vec!["{}"; rec.fields.len()].join(" ");
-        let fmt_literal = format!("\"{{{{{placeholders}}}}}\"");
+        let slots: Vec<String> = rec
+            .fields
+            .iter()
+            .map(|(field_name, _)| format!("{field_name} = {{}}"))
+            .collect();
+        let fmt_literal = rust_str_lit(&format!("{{{{ {} }}}}", slots.join(", ")));
         render_stringify_format(&fmt_literal, &show_args, 8, 8)?
     };
 

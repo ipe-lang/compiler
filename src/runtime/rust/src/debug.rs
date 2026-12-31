@@ -510,8 +510,8 @@ mod tests {
         let secret = || crate::secret::secret_from_string("S3CR3TPW".to_owned());
         let u = "https://example.com/a";
         let r = crate::stringify::REDACTED_SHOW;
-        assert_eq!(dev(&vec![url.clone()]), format!("[{u}]"));
-        assert_eq!(dev(&[url.clone()][..]), format!("[{u}]"));
+        assert_eq!(dev(&vec![url.clone()]), format!("[ {u} ]"));
+        assert_eq!(dev(&[url.clone()][..]), format!("[ {u} ]"));
         assert_eq!(dev(&Box::new(url.clone())), u);
         assert_eq!(dev(&&url), u);
         assert_eq!(dev(&IpeMaybe::Just(url.clone())), format!("Just {u}"));
@@ -521,11 +521,11 @@ mod tests {
         assert_eq!(dev(&err), format!("Err {r}"));
         let map: HashMap<String, crate::url::Url> =
             [("k".to_owned(), url.clone())].into_iter().collect();
-        assert_eq!(dev(&map), format!("map[k:{u}]"));
+        assert_eq!(dev(&map), format!(r#"Dict.fromList [ ( "k", {u} ) ]"#));
         let set: BTreeSet<String> = ["s".to_owned()].into_iter().collect();
-        assert_eq!(dev(&set), "[s]");
-        assert_eq!(dev(&(url, secret())), format!("{{{u} {r}}}"));
-        assert_eq!(dev(&vec![secret()]), format!("[{r}]"));
+        assert_eq!(dev(&set), r#"Set.fromList [ "s" ]"#);
+        assert_eq!(dev(&(url, secret())), format!("( {u}, {r} )"));
+        assert_eq!(dev(&vec![secret()]), format!("[ {r} ]"));
     }
 
     /// The dev view of a request renders the same text whatever order its

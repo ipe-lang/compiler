@@ -55,7 +55,7 @@ const STUBS: [(&str, &str); 3] = [
 /// `src` is module `Main`, canonicalised over [`STUBS`] with their
 /// embedded-stdlib origin and linked into one program, as a project build
 /// links the modules it imports.
-fn lowered_code(src: &str) -> Result<Option<Code>, &'static str> {
+pub(super) fn lowered_code(src: &str) -> Result<Option<Code>, &'static str> {
     let mut i = Interner::new();
     let mut exports: BTreeMap<Vec<Symbol>, ModuleExports> = BTreeMap::new();
     let mut modules = Vec::with_capacity(STUBS.len() + 1);

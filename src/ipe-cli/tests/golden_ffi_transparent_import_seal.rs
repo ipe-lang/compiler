@@ -360,7 +360,7 @@ fn showing_a_transparent_union_renders_it() {
     assert!(
         stdout
             .lines()
-            .any(|l| l.starts_with("holder: Holder Mix 2 ") && l.contains("mix")),
+            .any(|l| l.starts_with("holder: Holder (Mix 2 ") && l.contains("\"mix\"")),
         "a user union renders its transparent-union payload:\n{stdout}"
     );
     let _ = fs::remove_dir_all(&tmp);

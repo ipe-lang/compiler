@@ -967,9 +967,15 @@ fn named_color(lower: &str) -> Option<Color> {
 crate::stringify::show_row!("Color", Value, [] Color, |c| c.to_hex());
 
 crate::stringify::show_row!("ColorError", Value, [] ColorError, |e| match e {
-    ColorError::BadHexDigit(c) => format!("BadHexDigit {c}"),
-    ColorError::BadHexLength(n) => format!("BadHexLength {n}"),
-    ColorError::UnknownColorName(s) => format!("UnknownColorName {s}"),
+    ColorError::BadHexDigit(c) => {
+        format!("BadHexDigit {}", crate::stringify::IpeStringify::ipe_argument(c))
+    }
+    ColorError::BadHexLength(n) => {
+        format!("BadHexLength {}", crate::stringify::IpeStringify::ipe_argument(n))
+    }
+    ColorError::UnknownColorName(s) => {
+        format!("UnknownColorName {}", crate::stringify::IpeStringify::ipe_argument(s))
+    }
 });
 
 crate::stringify::show_row!("TermProfile", Internals, [] TermProfile, |_| "<Ipe.Color.TermProfile>".to_owned());

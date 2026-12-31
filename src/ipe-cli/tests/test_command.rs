@@ -174,6 +174,39 @@ fn a_project_with_a_failing_test_names_it_and_exits_non_zero() -> TestResult {
     Ok(())
 }
 
+/// A failure message writes each value as Ipê does.
+///
+/// Record fields are named, a constructor argument that is itself an
+/// application is parenthesised, containers use their Ipê syntax and a nested
+/// `String` is quoted, so two different values never read the same. Gated on
+/// `IPE_E2E=1` — it builds and runs the emitted test binary.
+#[test]
+fn a_failure_message_writes_values_as_ipe_does() -> TestResult {
+    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
+        eprintln!("skipping: set IPE_E2E=1 to run the failure-rendering E2E");
+        return Ok(());
+    }
+    let dir = fixture_project("ipe_test_fail_render", "tests_fail_render.ipe")?;
+
+    let (ok, stdout, stderr) = run_ipe(&["test", &dir.to_string_lossy()])?;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        !ok,
+        "failing cases must fail the run, got stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    for message in [
+        "expected Err (E { a = 1, b = 2 }) but got Err (E { a = 1, b = 3 })",
+        r#"expected [ "a b" ] but got [ "a", "b" ]"#,
+        "expected Just ( -1, [ Just 2 ] ) but got Nothing",
+    ] {
+        assert!(
+            stdout.contains(message),
+            "missing {message:?}, got stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+    Ok(())
+}
+
 /// The property-testing probes all pass.
 ///
 /// Fuzzers built as closure-returning function aliases are accepted and
