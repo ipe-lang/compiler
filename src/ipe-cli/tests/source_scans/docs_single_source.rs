@@ -15,6 +15,8 @@ const GETTING_STARTED: &str = include_str!("../../../../docs/guide/getting-start
 const PACKAGE_PAGE: &str = include_str!("../../../../docs/guide/package.md");
 const PACKAGE_SCHEMA: &str = include_str!("../../../stdlib/Ipe/Package.ipe");
 const INIT_HELP: &str = include_str!("../../help/init.md");
+const CAPABILITIES_HELP: &str = include_str!("../../help/capabilities.md");
+const CAPABILITIES_RENDERER: &str = include_str!("../../src/driver/commands_pkg.rs");
 
 /// One place a page lists the shapes `ipe init` takes: the list sits between
 /// `open` and `close`, its names separated by `separator`.
@@ -222,6 +224,33 @@ fn every_browser_port_axis_the_manifest_page_names_exists() {
             "docs/guide/package.md names no browser port `{axis}`"
         );
     }
+}
+
+/// The `<tag>:` prefix of every tagged line `capabilities --plain` writes.
+fn plain_line_prefixes(renderer: &str) -> Vec<&str> {
+    between(renderer, "fn render_capabilities_plain(", "\n}")
+        .unwrap_or_default()
+        .split("writeln!(out, \"")
+        .skip(1)
+        .filter_map(|line| line.split_once(":{").map(|(tag, _)| tag))
+        .collect()
+}
+
+#[test]
+fn the_capabilities_help_names_every_tagged_plain_line() {
+    let prefixes = plain_line_prefixes(CAPABILITIES_RENDERER);
+    assert_eq!(
+        prefixes,
+        ["frame", "frame-program", "frame-not-applicable", "serves"]
+    );
+    let unnamed: Vec<&str> = prefixes
+        .into_iter()
+        .filter(|tag| !CAPABILITIES_HELP.contains(&format!("`{tag}:")))
+        .collect();
+    assert!(
+        unnamed.is_empty(),
+        "help/capabilities.md misses {unnamed:?}"
+    );
 }
 
 #[test]
