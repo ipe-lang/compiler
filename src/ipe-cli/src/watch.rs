@@ -678,8 +678,8 @@ fn watched_roots(scope: &ipe_watch::WatchScope) -> BTreeSet<PathBuf> {
 /// no longer holds are unwatched once it is live.
 ///
 /// # Errors
-/// [`CliError::Usage`] when the new scope is refused or a new root cannot
-/// be watched.
+/// [`CliError::ProjectRefused`] when the new scope is refused or a new root
+/// cannot be watched.
 fn rescope<W: notify::Watcher>(
     watcher: &mut W,
     shared: &RwLock<ipe_watch::WatchScope>,
@@ -691,7 +691,7 @@ fn rescope<W: notify::Watcher>(
     }
     let scope = next
         .build()
-        .map_err(|e| CliError::Usage(crate::text::Message::relay(&e)))?;
+        .map_err(|e| CliError::ProjectRefused(crate::text::Message::relay(&e)))?;
     let recursive_mode = scope.recursive_mode();
     let old_roots = watched_roots(&shared.read().unwrap_or_else(PoisonError::into_inner));
     let new_roots = watched_roots(&scope);
@@ -701,7 +701,7 @@ fn rescope<W: notify::Watcher>(
             for undo in &added {
                 let _ = watcher.unwatch(undo);
             }
-            return Err(CliError::Usage(text::msg::watch_path_failed(
+            return Err(CliError::ProjectRefused(text::msg::watch_path_failed(
                 &dir.display(),
                 &e,
             )));
@@ -4141,7 +4141,7 @@ mod tests {
         };
         let mut watcher = RecordingWatcher::default();
         let refused = super::rescope(&mut watcher, &shared, &mut current, &missing);
-        assert!(matches!(refused, Err(crate::CliError::Usage(_))));
+        assert!(matches!(refused, Err(crate::CliError::ProjectRefused(_))));
         assert_eq!(current, old);
         assert!(watcher.watched.is_empty());
         assert!(shared.read().expect("scope lock").is_relevant(&notes));
@@ -4151,7 +4151,7 @@ mod tests {
             ..RecordingWatcher::default()
         };
         let refused = super::rescope(&mut watcher, &shared, &mut current, &next);
-        assert!(matches!(refused, Err(crate::CliError::Usage(_))));
+        assert!(matches!(refused, Err(crate::CliError::ProjectRefused(_))));
         assert_eq!(current, old);
         assert_eq!(
             watcher.unwatched, watcher.watched,
