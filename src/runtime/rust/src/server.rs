@@ -837,6 +837,14 @@ where
                 return ok_res(unauthorized());
             };
 
+            // The token's lifetime bounds every channel this request opens,
+            // whether or not a revocation store is armed.
+            if let Some(bindings) = request_bindings()
+                && crate::revocation::bound_lifetime_shared(&bindings, &claims).is_err()
+            {
+                return ok_res(unauthorized());
+            }
+
             // Revocation gate — only when armed. Runs AFTER token verification
             // and BEFORE `Principal` mint; every denial answers `401`, and so
             // does a dispatch with no request binding set to hold the credential.
@@ -4782,16 +4790,16 @@ impl ChannelCredentials {
     }
 }
 
-/// The revocation gate of one long-lived channel (a WebSocket, a stream).
+/// The credential gate of one long-lived channel (a WebSocket, a stream).
 ///
 /// It holds the binding set of the request that opened the channel and
-/// re-proves every bound credential on a revocation (coalesced over
-/// [`RECHECK_COALESCE`]), at the earliest deadline, and whenever the channel
-/// asks before it commits an action. The set is the channel's own: a
-/// credential its code verifies later joins it.
+/// re-proves it on a revocation (coalesced over [`RECHECK_COALESCE`]), at the
+/// earliest deadline, and whenever the channel asks before it commits an
+/// action. Unarmed, only the token lifetimes are proved; armed, every bound
+/// credential also passes the store. The set is the channel's own: a token its
+/// code verifies later joins it.
 #[cfg(feature = "jwt")]
 pub(crate) struct ChannelGate {
-    gate: crate::revocation::ArmedGate,
     bindings: Arc<Mutex<crate::revocation::SessionBindings>>,
     /// The size and earliest deadline of the set at the last recheck: a
     /// change means a credential joined since.
@@ -4810,8 +4818,9 @@ pub(crate) struct ChannelGate {
 impl ChannelGate {
     /// The gate of a channel bound to `credentials`, re-proved once now.
     ///
-    /// `None` when the process is unarmed. A request that bound nothing still
-    /// gets a gate, since the channel's code may verify a credential later.
+    /// `None` for an unarmed channel no `Server` request opened. A request that
+    /// bound nothing still gets a gate, since the channel's code may verify a
+    /// token later.
     ///
     /// # Errors
     ///
@@ -4824,16 +4833,17 @@ impl ChannelGate {
         // Subscribed before the opening recheck: a revocation that lands after
         // the recheck read the store is still seen as a generation change.
         let generation = subscribe();
-        let Some(gate) = ArmedGate::resolve(process_mode()) else {
-            return Ok(None);
+        let bindings = match credentials {
+            ChannelCredentials::Request(bindings) => Arc::clone(bindings),
+            ChannelCredentials::Unscoped => {
+                return match ArmedGate::resolve(process_mode()) {
+                    Some(_) => Err(ChannelDenial::Unscoped),
+                    None => Ok(None),
+                };
+            }
         };
-        let ChannelCredentials::Request(bindings) = credentials else {
-            return Err(ChannelDenial::Unscoped);
-        };
-        let bindings = Arc::clone(bindings);
         let now = tokio::time::Instant::now();
         let mut channel = Self {
-            gate,
             bindings,
             proved: (0, None),
             generation,
@@ -4854,7 +4864,7 @@ impl ChannelGate {
         crate::jwt::now_unix_seconds().max(self.opened_unix.saturating_add(elapsed))
     }
 
-    /// Re-prove every bound credential now, and re-arm the deadline.
+    /// Re-prove the channel's set now, and re-arm the deadline.
     ///
     /// Every generation already observed is marked seen BEFORE the store is
     /// read, so a revocation that lands after the read is a later change.
@@ -4873,7 +4883,10 @@ impl ChannelGate {
             .bindings
             .lock()
             .map_err(|_| crate::revocation::Denial::StoreUnavailable)?;
-        held.recheck_all(self.gate, now_unix)?;
+        match crate::revocation::ArmedGate::resolve(crate::revocation::process_mode()) {
+            Some(gate) => held.recheck_all(gate, now_unix)?,
+            None => held.check_lifetime(now_unix)?,
+        }
         let earliest = held.earliest_deadline();
         self.proved = (held.len(), earliest);
         self.deadline_at = earliest.and_then(|deadline| {
@@ -14328,6 +14341,92 @@ mod tests {
                 is_denied_close(frame.as_ref()),
                 "revoking the verified token closes the socket 1008: {frame:?}"
             );
+        }
+
+        // The lifetime tests arm nothing, so a process of their own runs them
+        // without a revocation store.
+
+        #[tokio::test(start_paused = true)]
+        async fn ws_closes_at_the_verified_tokens_deadline_without_a_store() {
+            let cap = crate::jwt::now_unix_seconds() + 5;
+            let token = hs256(&session_claims("ws-life-subject", "ws-life-jti", cap));
+            let (credentials, gate) = in_request_scope(async move {
+                let verified = crate::auth::auth_verify_token(SECRET.to_string(), token);
+                assert!(
+                    matches!(verified, IpeResult::Ok(_)),
+                    "the kernel admits the token"
+                );
+                let credentials = ChannelCredentials::of_request();
+                let gate = ChannelGate::open(&credentials).ok().flatten();
+                (credentials, gate)
+            })
+            .await;
+            assert!(gate.is_some(), "a request's channel is gated");
+            let mut peer = serve_ws(credentials, gate).await;
+            let frame = next_frame(&mut peer, std::time::Duration::from_secs(10)).await;
+            assert!(
+                is_denied_close(frame.as_ref()),
+                "the socket never outlives the token: {frame:?}"
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn token_verified_in_on_message_bounds_the_socket_lifetime() {
+            let (credentials, gate) = in_request_scope(async {
+                let credentials = ChannelCredentials::of_request();
+                let gate = ChannelGate::open(&credentials).ok().flatten();
+                (credentials, gate)
+            })
+            .await;
+            assert!(
+                gate.is_some(),
+                "a request that bound nothing is still gated"
+            );
+            let mut peer = serve_ws_with(credentials, gate, OnMessage::Verify).await;
+            let cap = crate::jwt::now_unix_seconds() + 5;
+            let token = hs256(&session_claims("ws-late-subject", "ws-late-jti", cap));
+            assert!(
+                peer.to_server
+                    .send(axum::extract::ws::Message::Text(token.into()))
+                    .is_ok()
+            );
+            let delivered = tokio::time::timeout(RECHECK_COALESCE, peer.delivered.recv()).await;
+            assert!(
+                matches!(delivered, Ok(Some(_))),
+                "the token reaches onMessage"
+            );
+            let frame = next_frame(&mut peer, std::time::Duration::from_secs(10)).await;
+            assert!(
+                is_denied_close(frame.as_ref()),
+                "the socket never outlives a token it verified: {frame:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn authed_route_bounds_its_request_by_the_token_lifetime() {
+            let cap = crate::jwt::now_unix_seconds() + 120;
+            let claims = session_claims("route-life-subject", "route-life-jti", cap);
+            let route =
+                server_get_authed::<String, _>("/me".to_string(), bearer_cfg(), |_req, _p| {
+                    let deadline = request_bindings()
+                        .and_then(|bindings| {
+                            bindings
+                                .lock()
+                                .ok()
+                                .and_then(|held| held.earliest_deadline())
+                        })
+                        .map_or_else(String::new, |at| at.get().to_string());
+                    Box::pin(std::future::ready(ok_res(server_text(deadline))))
+                });
+            let RouteTarget::Handler(_, h) = route.target else {
+                panic!("a GET route carries a handler");
+            };
+            let admitted = dispatch(&h, bearer_req(&claims))
+                .await
+                .0
+                .expect("guarded handler never returns Err");
+            assert_eq!(admitted.status, 200);
+            assert_eq!(admitted.body, cap.to_string());
         }
 
         /// Serve one GET of `/public` through a real `method_router` whose
