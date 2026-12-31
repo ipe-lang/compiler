@@ -31,7 +31,6 @@ Ipe.Config.andThen
 Ipe.Config.bool
 Ipe.Config.fail
 Ipe.Config.float
-Ipe.Config.int
 Ipe.Config.list
 Ipe.Config.map
 Ipe.Config.map3
