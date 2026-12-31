@@ -21,20 +21,21 @@ use crate::code::{
     IPE_L0143, IPE_L0144, IPE_L0145, IPE_L0146, IPE_L0147, IPE_L0148, IPE_L0149, IPE_L0150,
     IPE_L0151, IPE_L0152, IPE_L0153, IPE_L0154, IPE_L0155, IPE_L0156, IPE_L0157, IPE_L0158,
     IPE_L0159, IPE_L0160, IPE_L0161, IPE_L0162, IPE_L0163, IPE_L0164, IPE_L0165, IPE_L0166,
-    IPE_L0200, IPE_L0201, IPE_N0001, IPE_N0002, IPE_N0003, IPE_N0004, IPE_N0005, IPE_N0010,
-    IPE_N0011, IPE_N0012, IPE_N0013, IPE_N0020, IPE_N0021, IPE_N0022, IPE_N0023, IPE_N0024,
-    IPE_N0025, IPE_N0026, IPE_N0027, IPE_N0028, IPE_N0029, IPE_N0030, IPE_N0031, IPE_N0032,
-    IPE_N0033, IPE_N0034, IPE_N0035, IPE_N0036, IPE_N0038, IPE_N0039, IPE_N0040, IPE_N0041,
-    IPE_N0042, IPE_N0043, IPE_N0044, IPE_N0045, IPE_N0046, IPE_N0047, IPE_N0048, IPE_N0049,
-    IPE_N0050, IPE_N0051, IPE_N0052, IPE_N0053, IPE_N0054, IPE_N0055, IPE_N0060, IPE_N0061,
-    IPE_N0062, IPE_P0001, IPE_P0002, IPE_P0003, IPE_P0010, IPE_P0011, IPE_P0012, IPE_P0013,
-    IPE_P0014, IPE_P0015, IPE_P0016, IPE_P0017, IPE_P0018, IPE_P0020, IPE_P0021, IPE_P0030,
-    IPE_P0031, IPE_P0040, IPE_P0041, IPE_P0050, IPE_P0060, IPE_P0061, IPE_P0062, IPE_P0063,
-    IPE_P0064, IPE_P0065, IPE_P0066, IPE_P0067, IPE_P0068, IPE_P0069, IPE_P0070, IPE_P0071,
-    IPE_P0072, IPE_P0073, IPE_P0074, IPE_P0075, IPE_P0076, IPE_P0077, IPE_P0078, IPE_S0001,
-    IPE_S0002, IPE_S0003, IPE_S0004, IPE_T0001, IPE_T0002, IPE_T0003, IPE_T0004, IPE_T0010,
-    IPE_T0011, IPE_T0012, IPE_T0013, IPE_T0014, IPE_T0015, IPE_T0016, IPE_T0017, IPE_T0018,
-    IPE_T0019, IPE_T0020, IPE_T0021, IPE_T0022, IPE_T0023, IPE_T0024, Severity,
+    IPE_L0167, IPE_L0200, IPE_L0201, IPE_N0001, IPE_N0002, IPE_N0003, IPE_N0004, IPE_N0005,
+    IPE_N0010, IPE_N0011, IPE_N0012, IPE_N0013, IPE_N0020, IPE_N0021, IPE_N0022, IPE_N0023,
+    IPE_N0024, IPE_N0025, IPE_N0026, IPE_N0027, IPE_N0028, IPE_N0029, IPE_N0030, IPE_N0031,
+    IPE_N0032, IPE_N0033, IPE_N0034, IPE_N0035, IPE_N0036, IPE_N0038, IPE_N0039, IPE_N0040,
+    IPE_N0041, IPE_N0042, IPE_N0043, IPE_N0044, IPE_N0045, IPE_N0046, IPE_N0047, IPE_N0048,
+    IPE_N0049, IPE_N0050, IPE_N0051, IPE_N0052, IPE_N0053, IPE_N0054, IPE_N0055, IPE_N0056,
+    IPE_N0060, IPE_N0061, IPE_N0062, IPE_P0001, IPE_P0002, IPE_P0003, IPE_P0010, IPE_P0011,
+    IPE_P0012, IPE_P0013, IPE_P0014, IPE_P0015, IPE_P0016, IPE_P0017, IPE_P0018, IPE_P0020,
+    IPE_P0021, IPE_P0030, IPE_P0031, IPE_P0040, IPE_P0041, IPE_P0050, IPE_P0060, IPE_P0061,
+    IPE_P0062, IPE_P0063, IPE_P0064, IPE_P0065, IPE_P0066, IPE_P0067, IPE_P0068, IPE_P0069,
+    IPE_P0070, IPE_P0071, IPE_P0072, IPE_P0073, IPE_P0074, IPE_P0075, IPE_P0076, IPE_P0077,
+    IPE_P0078, IPE_S0001, IPE_S0002, IPE_S0003, IPE_S0004, IPE_T0001, IPE_T0002, IPE_T0003,
+    IPE_T0004, IPE_T0010, IPE_T0011, IPE_T0012, IPE_T0013, IPE_T0014, IPE_T0015, IPE_T0016,
+    IPE_T0017, IPE_T0018, IPE_T0019, IPE_T0020, IPE_T0021, IPE_T0022, IPE_T0023, IPE_T0024,
+    Severity,
 };
 use crate::span::Span;
 use crate::suggest::{Confidence, Hit};
@@ -1140,6 +1141,10 @@ pub enum NameError {
         importer: PackageSide,
         target: PackageSide,
     },
+    /// `Ipe.Ui.Form.fields` is used other than as a call with one non-empty
+    /// record literal, from which the compiler reads the field names.
+    /// [IPE-N0056]
+    FormFieldsMalformed { cause: FormFieldsFault },
 }
 
 /// Which package side of an import an [`NameError::ImportOutsidePackage`]
@@ -1156,6 +1161,19 @@ pub enum PackageSide {
     NativeFfi,
     /// The declared dependency of this name.
     Dependency(Box<str>),
+}
+
+/// Why a [`NameError::FormFieldsMalformed`] refuses a use of `Form.fields`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FormFieldsFault {
+    /// The argument is not a record literal.
+    NotARecordLiteral,
+    /// The name is used without being called where it is written.
+    NotCalled,
+    /// The call has more than the one record argument.
+    ExtraArgument,
+    /// The record literal has no field.
+    EmptyRecord,
 }
 
 /// Why a [`NameError::AliasRowArgument`] refuses a row-parameter argument.
@@ -2366,6 +2384,11 @@ pub enum LowerError {
         field: Box<str>,
         leaf: ModelLeaf,
     },
+    /// A form's submit handler takes an argument with no serde encoding, so the
+    /// runtime cannot decode the submitted form into it. `field` names the
+    /// offending record field (empty when the argument is not a record).
+    /// [IPE-L0167]
+    FormTypeNotDecodable { field: Box<str> },
     /// Expression nesting exceeded the backend's bounded emit depth. [IPE-L0200]
     ///
     /// `func` names the function whose body crossed the bound. It is `None`
@@ -2479,6 +2502,17 @@ pub enum LowerError {
     /// `routes` is not that binding, or two page links name different
     /// bindings. [IPE-L0166]
     PageLinkTableNotAppRoutes,
+    /// An `onSubmit` handler takes an argument the form decoder cannot build
+    /// from the submitted text values: a record field whose type is not
+    /// `String`, `Int`, `Float`, `Bool`, `Char`, a payload-free custom type, or
+    /// a `Maybe` of one, or an argument that is not a record. [IPE-L0167]
+    UndecodableFormHandler {
+        /// The dotted call that received the handler (e.g. `Ui.onSubmit`).
+        call: Box<str>,
+        /// The first refused record field, or `None` when the argument is
+        /// not a record.
+        field: Option<Box<str>>,
+    },
     /// A function's compiled code needs a capability of a value that the
     /// value's type does not have: `List.repeat` copies its element, so a
     /// `Task` element cannot build. [IPE-L0164]
@@ -3827,6 +3861,7 @@ const fn name_code(msg: &NameError) -> Code {
         NameError::LetUsedBeforeBound { .. } => IPE_N0055,
         NameError::DependencyModuleInternal { .. } => IPE_N0060,
         NameError::ImportOutsidePackage { .. } => IPE_N0061,
+        NameError::FormFieldsMalformed { .. } => IPE_N0056,
     })
 }
 
@@ -3867,6 +3902,9 @@ const fn lower_code(msg: &LowerError) -> Code {
         LowerError::Unsupported(f) => feature_code(*f),
         LowerError::InadmissibleAppModel { .. } => IPE_L0120,
         LowerError::InadmissibleAppMsg { .. } => IPE_L0125,
+        LowerError::FormTypeNotDecodable { .. } | LowerError::UndecodableFormHandler { .. } => {
+            IPE_L0167
+        }
         LowerError::SecretFromStringLiteral => IPE_L0150,
         LowerError::SecretFromStringUnapplied => IPE_L0151,
         LowerError::BackendNestingTooDeep { .. } => IPE_L0200,
@@ -4143,6 +4181,7 @@ fn name_help(msg: &NameError) -> Vec<HelpLine> {
         | NameError::AliasRowArgument { .. }
         | NameError::DependencyModuleInternal { .. }
         | NameError::ImportOutsidePackage { .. }
+        | NameError::FormFieldsMalformed { .. }
         | NameError::WebInitPolyArg => Vec::new(), // no span-based help
     }
 }
@@ -4552,6 +4591,21 @@ fn unmet_leaf_help(demand: CalleeDemand, leaf: &UnmetLeaf) -> Box<str> {
     }
 }
 
+/// The message of [`LowerError::FormTypeNotDecodable`], shared by the `note:`
+/// help line and the caret label.
+#[must_use]
+pub fn form_type_message(field: &str) -> String {
+    let subject = if field.is_empty() {
+        "this form handler's argument".to_owned()
+    } else {
+        format!("the field `{field}` of this form handler's argument")
+    };
+    format!(
+        "a form decodes only plain data, but {subject} is not plain data; for a password, \
+         take a `Dict String String` and wrap the field with `Secret.fromString`"
+    )
+}
+
 #[allow(clippy::too_many_lines)] // one help arm per lowerer diagnostic variant
 fn lower_help(msg: &LowerError) -> Vec<HelpLine> {
     match msg {
@@ -4583,6 +4637,9 @@ fn lower_help(msg: &LowerError) -> Vec<HelpLine> {
         // Same span-free note pattern as the Model gate.
         LowerError::InadmissibleAppMsg { app, field, leaf } => vec![HelpLine::Note(
             inadmissible_msg_message(*app, field, *leaf).into_boxed_str(),
+        )],
+        LowerError::FormTypeNotDecodable { field } => vec![HelpLine::Note(
+            form_type_message(field).into_boxed_str(),
         )],
         LowerError::BackendNestingTooDeep { func, .. } => {
             // The IR is span-free, so the function is named on a `note:` line.
@@ -4684,6 +4741,13 @@ fn lower_help(msg: &LowerError) -> Vec<HelpLine> {
         LowerError::PageLinkTableNotAppRoutes => vec![HelpLine::Note(
             "name the app's routes once as a top-level value, set `routes` to that name, \
              and pass the same name to every `Web.pageLink`."
+                .into(),
+        )],
+        LowerError::UndecodableFormHandler { .. } => vec![HelpLine::Note(
+            "a form posts named text values: give the record one field per input, each a \
+             `String`, `Int`, `Float`, `Bool`, `Char`, a custom type without payloads, or a \
+             `Maybe` of one. For any other value, keep it in the Model through `Ui.onInput` \
+             and pass `onSubmit` a bare `Msg`."
                 .into(),
         )],
         LowerError::CalleeBoundUnmet { demand, leaf, .. } => {

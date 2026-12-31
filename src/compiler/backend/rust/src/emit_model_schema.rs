@@ -1053,4 +1053,37 @@ mod tests {
         );
         Ok(())
     }
+
+    /// The served web entry's `--debugger` codec for a `Secret`-bearing `Msg`
+    /// read off `update` and `view` is trace-only, never a serde codec.
+    #[test]
+    fn web_session_codec_suffix_is_trace_only_for_secret_msg() -> DResult<()> {
+        let mut interner = Interner::new();
+        let msg = interner.intern("msg")?;
+        let model = interner.intern("model")?;
+        let program = empty_program();
+        let settings = crate::EmitSettings {
+            debugger: true,
+            ..crate::EmitSettings::unconfigured()
+        };
+        let ctx = EmitCtx::build(&interner, &program, settings)?;
+        let secret_msg = IrType::Maybe(Box::new(IrType::Secret));
+        let update_e = ipe_ir::Expr::Lambda {
+            params: vec![(msg, secret_msg), (model, IrType::Int)],
+            ret: IrType::Int,
+            body: Box::new(ipe_ir::Expr::Int(0)),
+        };
+        let view_e = ipe_ir::Expr::Lambda {
+            params: vec![(model, IrType::Int)],
+            ret: IrType::Int,
+            body: Box::new(ipe_ir::Expr::Int(0)),
+        };
+        let suffix = crate::emit_console::session_codec_suffix(&ctx, &update_e, &view_e)?;
+        assert_eq!(
+            suffix,
+            ", ipe_runtime::debugger::session_log::TraceOnly(\
+             ipe_runtime::debugger::session_log::Unreplayable::MsgNotEncodable)"
+        );
+        Ok(())
+    }
 }

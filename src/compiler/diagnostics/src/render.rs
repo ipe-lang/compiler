@@ -1152,6 +1152,27 @@ fn name_prose(msg: &NameError) -> String {
             capitalised(&package_side_phrase(importer)),
             package_side_phrase(target)
         ),
+        NameError::FormFieldsMalformed { cause } => {
+            let problem = match cause {
+                crate::diagnostic::FormFieldsFault::NotARecordLiteral => {
+                    "`Form.fields` needs a record literal here."
+                }
+                crate::diagnostic::FormFieldsFault::NotCalled => {
+                    "`Form.fields` must be called where it is written, not passed around \
+                     or composed."
+                }
+                crate::diagnostic::FormFieldsFault::ExtraArgument => {
+                    "`Form.fields` takes one argument, and this call gives it another."
+                }
+                crate::diagnostic::FormFieldsFault::EmptyRecord => {
+                    "`Form.fields` needs at least one field."
+                }
+            };
+            format!(
+                "{problem} The compiler reads the field names from the record written at \
+                 this call."
+            )
+        }
         NameError::Unknown => "Something is off with a name in this code.".to_string(),
     }
 }
@@ -1368,6 +1389,9 @@ fn lower_prose(msg: &LowerError) -> String {
         LowerError::InadmissibleAppModel { .. } | LowerError::InadmissibleAppMsg { .. } => {
             "This app's Model or message type uses something I can't compile yet.".to_string()
         }
+        LowerError::FormTypeNotDecodable { .. } => {
+            "This form decodes into a value a form can't hold.".to_string()
+        }
         LowerError::BackendNestingTooDeep { .. } => {
             "This expression nests deeper than I can compile.".to_string()
         }
@@ -1417,6 +1441,9 @@ fn lower_prose(msg: &LowerError) -> String {
         }
         LowerError::PageLinkTableNotAppRoutes => {
             "This `Web.pageLink` names another route table than the app's `routes`.".to_string()
+        }
+        LowerError::UndecodableFormHandler { .. } => {
+            "A submitted form cannot be decoded into this handler's argument.".to_string()
         }
         LowerError::CalleeBoundUnmet {
             callee,
@@ -2673,6 +2700,18 @@ fn name_label(msg: &NameError) -> Option<String> {
             "remove this import; {} is outside this module's package",
             package_side_phrase(target)
         )),
+        NameError::FormFieldsMalformed { cause } => Some(match cause {
+            crate::diagnostic::FormFieldsFault::NotCalled => "call it with the record itself: \
+                 `Form.fields { email = Form.field emailField }`"
+                .to_string(),
+            crate::diagnostic::FormFieldsFault::NotARecordLiteral
+            | crate::diagnostic::FormFieldsFault::EmptyRecord => {
+                "write `Form.fields { email = Form.field emailField }`".to_string()
+            }
+            crate::diagnostic::FormFieldsFault::ExtraArgument => {
+                "remove this argument: `Form.fields { email = Form.field emailField }`".to_string()
+            }
+        }),
         NameError::RustNameFold { .. } | NameError::Unknown => None,
     }
 }
@@ -2961,6 +3000,7 @@ fn lower_label(msg: &LowerError) -> String {
         LowerError::InadmissibleAppMsg { app, field, leaf } => {
             crate::diagnostic::inadmissible_msg_message(*app, field, *leaf)
         }
+        LowerError::FormTypeNotDecodable { field } => crate::diagnostic::form_type_message(field),
         LowerError::BackendNestingTooDeep { limit, func } => func.as_ref().map_or_else(
             || format!("nested past the backend limit of {limit}"),
             |site| {
@@ -3027,6 +3067,18 @@ fn lower_label(msg: &LowerError) -> String {
         LowerError::PageLinkTableNotAppRoutes => {
             "a `Web.pageLink` table is not the routed app's `routes` binding".to_string()
         }
+        LowerError::UndecodableFormHandler { call, field } => field.as_ref().map_or_else(
+            || {
+                format!(
+                    "the `{call}` handler's argument is neither a record nor a `Dict String String`"
+                )
+            },
+            |field| {
+                format!(
+                    "the `{call}` handler's record field `{field}` is not a type a form value decodes to"
+                )
+            },
+        ),
         LowerError::CalleeBoundUnmet {
             callee,
             demand,

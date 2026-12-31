@@ -43,6 +43,7 @@ export default {
     "port-tag-gate.spec.mjs",
     "port-correlation.spec.mjs",
     "page-navigation.spec.mjs",
+    "password-strength.spec.mjs",
     "control-sync.spec.mjs",
   ],
   timeout: 30_000,

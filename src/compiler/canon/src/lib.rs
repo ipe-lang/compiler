@@ -14,6 +14,7 @@ pub mod builtins;
 pub mod custom_element_gate;
 pub mod decoder_pipeline_gate;
 mod env;
+mod form_fields;
 pub mod link;
 pub mod module_classify;
 pub mod name_index;
@@ -3524,6 +3525,30 @@ mod tests {
             find_def(&m, &i, "Wrap").is_some(),
             "a record alias with only non-function-embedding fields keeps its ctor"
         );
+    }
+
+    #[test]
+    fn record_alias_past_the_depth_ceiling_has_no_ctor() {
+        // 63 fields: the constructor is exactly as deep as the ceiling. One
+        // field more and it could never be typed, so none is synthesised.
+        for (width, has_ctor) in [(63_usize, true), (64, false), (65, false)] {
+            let fields = (0..width)
+                .map(|k| format!("f{k} : Int"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let src = format!(
+                "module Main exposing (main)\ntype alias Wide =\n    {{ {fields} }}\n\nmain = 0\n"
+            );
+            let mut i = Interner::new();
+            let m = canon_ok(&mut i, &src);
+            assert!(m.is_some(), "{width} fields: module must canonicalise");
+            let Some(m) = m else { return };
+            assert_eq!(
+                find_def(&m, &i, "Wide").is_some(),
+                has_ctor,
+                "{width} fields"
+            );
+        }
     }
 
     #[test]

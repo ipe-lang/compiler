@@ -485,6 +485,9 @@ code! {
     IPE_N0054 = "IPE-N0054", "a let binds a name that is already bound", "IPE-N0054";
     /// a `let` binding's value names something bound at or after it
     IPE_N0055 = "IPE-N0055", "a let binding is used before it is bound", "IPE-N0055";
+    /// `Form.fields` given anything but a non-empty record literal in a
+    /// call or pipe
+    IPE_N0056 = "IPE-N0056", "`Form.fields` needs a record written in the call", "IPE-N0056";
     /// an import names a dependency module the dependency does not expose
     IPE_N0060 = "IPE-N0060", "a dependency module is internal to its package", "IPE-N0060";
     /// an import crosses a package boundary its importer may not cross
@@ -740,6 +743,11 @@ code! {
     /// a `Web.pageLink` table is not the one table of the program: the routed
     /// app's `routes` binding, or the table every other page link names.
     IPE_L0166 = "IPE-L0166", "a `Web.pageLink` table is not the routed app's `routes` binding", "IPE-L0166";
+    /// an `onSubmit` handler takes an argument the form decoder cannot build:
+    /// a record field that is not a text-parsed scalar, a payload-free custom
+    /// type, or a `Maybe` of one, or an argument that is not a record. The
+    /// backend re-refuses an argument with no serde encoding (a `Secret`).
+    IPE_L0167 = "IPE-L0167", "an `onSubmit` handler's argument cannot be decoded from a form", "IPE-L0167";
     /// expression nests too deeply for the backend
     IPE_L0200 = "IPE-L0200", "expression nests too deeply for the backend", "IPE-L0200";
     /// a type nests too deeply for the backend

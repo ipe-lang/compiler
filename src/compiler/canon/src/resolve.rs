@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroU8;
 use std::rc::Rc;
 
+use ipe_diagnostics::nesting::{TYPE_DEPTH_LIMIT, TYPE_LEVELS_PER_ARROW};
 use ipe_diagnostics::suggest::{
     Cap, Distance, Hit, Policy, Query, Shape, Spelling, Threshold, rank,
 };
@@ -29,6 +30,7 @@ use crate::env::{
     AbsentQualifier, ClaimForm, CmdOrSub, CtorHome, CtorIdentity, Env, ImportAliases, KernelModule,
     KernelTypeExport, ModuleIdentity, QualifierClaim, TeaShape, VarHome,
 };
+use crate::form_fields;
 use crate::name_index::{BinderSite, DeclHome, NameIndex, NameSink, Target};
 use crate::scope::{
     AliasBody, BoundBuiltin, Clash, ExprTarget, Identity, ModuleScope, Origin, QualifiedType,
@@ -43,11 +45,14 @@ use ctor_clause::{
 ///
 /// Every resolution point records the occurrence it resolved into `names` as
 /// it resolves it, so the index and the canonical module come from one pass.
-struct ResolveCx<'a> {
+pub struct ResolveCx<'a> {
     /// The build's symbol table.
-    interner: &'a mut Interner,
+    pub interner: &'a mut Interner,
     /// The recorder of every resolved name occurrence.
-    names: &'a mut NameSink,
+    pub names: &'a mut NameSink,
+    /// The module's next synthetic span, shared by every rewrite so no two
+    /// synthesised nodes of one module take the same span.
+    pub syn_next: u32,
 }
 
 /// The most `did you mean` names attached to an unresolved name, so a wall of
@@ -3297,7 +3302,11 @@ fn canonicalise_with_env(
     // it lowers as its kernel at every call site — so it is skipped here, exactly
     // as a kernel-qualifier member is never a compiled def.
     let mut defs = Vec::with_capacity(m.values.len() + synth_ctor_defs.len());
-    let mut cx = ResolveCx { interner, names };
+    let mut cx = ResolveCx {
+        interner,
+        names,
+        syn_next: SYN_SPAN_BASE,
+    };
     for v in &m.values {
         if kernel_aliases.contains_key(&v.value.name.value) {
             continue;
@@ -4025,6 +4034,7 @@ fn canonicalise_codec_auto(
     span: Span,
     env: &Env,
     interner: &mut Interner,
+    syn_next: &mut u32,
 ) -> DResult<Option<canon::Expr_>> {
     let src::Expr_::VarQual(qualifier, member) = &callee.value else {
         return Ok(None);
@@ -4060,10 +4070,12 @@ fn canonicalise_codec_auto(
     // Every synthesised node therefore needs its OWN span — sharing the call span
     // across the many nodes the derive mints would collapse them to one region
     // entry and mislower. `SynSpan` hands out fresh, unique spans in a high byte
-    // range that no real source offset reaches, seeded from the call site so two
-    // `auto` calls in one module never overlap.
-    let mut sg = SynSpan::seeded(span);
-    derive_record_codec("", fields, &mut sg, env, interner).map(Some)
+    // range that no real source offset reaches, drawn from the module's one
+    // counter so no two rewrites overlap.
+    let mut sg = SynSpan::resume(*syn_next, span);
+    let node = derive_record_codec("", fields, &mut sg, env, interner)?;
+    *syn_next = sg.finish()?;
+    Ok(Some(node))
 }
 
 /// A generator of unique synthetic spans for the nodes a canon rewrite mints.
@@ -4072,9 +4084,9 @@ fn canonicalise_codec_auto(
 /// synthesised nodes sharing a span collide (only one type survives) and lower
 /// then reads the wrong arrow shape. Each fresh span is a distinct, zero-content
 /// byte range placed above `SYN_SPAN_BASE` — beyond any real file's length — so
-/// it cannot alias a source span. A per-call seed keeps distinct `auto` sites in
-/// disjoint ranges.
-struct SynSpan {
+/// it cannot alias a source span. One counter per module keeps every rewrite's
+/// spans disjoint.
+pub struct SynSpan {
     next: u32,
     /// The real call-site span, used only as the location of a fail-closed
     /// diagnostic (synthetic node spans are content-free and point at nothing).
@@ -4086,25 +4098,35 @@ struct SynSpan {
 const SYN_SPAN_BASE: u32 = 0xF000_0000;
 
 impl SynSpan {
-    const fn seeded(call: Span) -> Self {
-        // Offset each call site into its own sub-range (bounded stride, saturating
-        // so it can never wrap below the base) to keep multiple derives disjoint.
-        let seed = SYN_SPAN_BASE.saturating_add((call.lo & 0x000F_FFFF).saturating_mul(64));
-        Self {
-            next: seed,
-            diag: call,
-        }
+    /// Continue the module's counter for the rewrite at `call`.
+    pub const fn resume(next: u32, call: Span) -> Self {
+        Self { next, diag: call }
     }
 
     /// A fresh unique span. Content-free (`[n, n]`); its only role is to be a
     /// distinct region key.
-    const fn fresh(&mut self) -> Span {
+    pub const fn fresh(&mut self) -> Span {
         let n = self.next;
-        // Saturating: an exhausted generator reuses the ceiling rather than
-        // wrapping into the source range — a pathological many-node module would
-        // mislower, but that is unreachable in practice and stays above the base.
+        // Saturating, so an exhausted range never wraps into source offsets;
+        // [`Self::finish`] then refuses the rewrite.
         self.next = self.next.saturating_add(1);
         Span::new(n, n)
+    }
+
+    /// The counter to hand back to the module.
+    ///
+    /// # Errors
+    ///
+    /// [`Diagnostic::CompilerBug`] when the synthetic range is exhausted, so a
+    /// repeated span never reaches inference.
+    pub fn finish(&self) -> DResult<u32> {
+        if self.next == u32::MAX {
+            return Err(Diagnostic::CompilerBug {
+                where_: "canon.synthetic_spans",
+                detail: "the module's synthetic span range is exhausted".to_owned(),
+            });
+        }
+        Ok(self.next)
     }
 }
 
@@ -4654,6 +4676,17 @@ fn call_expr(f: canon::Expr, args: Vec<canon::Expr>, span: Span) -> canon::Expr 
     Located::new(span, canon::Expr_::Call(Box::new(f), args))
 }
 
+/// Whether the constructor of a record of `fields` fields is deeper than
+/// [`TYPE_DEPTH_LIMIT`] whatever its field types: one arrow per field, plus the
+/// record itself.
+fn record_ctor_exceeds_type_depth(fields: usize) -> bool {
+    u16::try_from(fields)
+        .unwrap_or(u16::MAX)
+        .saturating_mul(TYPE_LEVELS_PER_ARROW)
+        .saturating_add(1)
+        > TYPE_DEPTH_LIMIT
+}
+
 #[allow(clippy::too_many_arguments)] // qualifier paths threaded through the resolution context
 fn synthesize_record_alias_ctors(
     m: &src::Module,
@@ -4745,6 +4778,13 @@ fn synthesize_record_alias_ctors(
             .iter()
             .any(|(_, t)| field_type_nonderivable(interner, t))
         {
+            continue;
+        }
+
+        // Width gate: a constructor is one arrow per field over the record, so
+        // past the type-depth ceiling it can never be typed. Declining keeps the
+        // alias usable as a type at any width.
+        if record_ctor_exceeds_type_depth(can_fields.len()) {
             continue;
         }
 
@@ -6263,7 +6303,7 @@ fn canonicalise_pattern(
 
 /// Canonicalise an expression, resolving every name.
 #[allow(clippy::too_many_lines)] // one arm per source expression form
-fn canonicalise_expr(e: &src::Expr, env: &Env, cx: &mut ResolveCx<'_>) -> DResult<canon::Expr> {
+pub fn canonicalise_expr(e: &src::Expr, env: &Env, cx: &mut ResolveCx<'_>) -> DResult<canon::Expr> {
     let span = e.span;
     let node = match &e.value {
         src::Expr_::Int(n) => canon::Expr_::Int(n.value()),
@@ -6276,11 +6316,15 @@ fn canonicalise_expr(e: &src::Expr, env: &Env, cx: &mut ResolveCx<'_>) -> DResul
         src::Expr_::VarQual(qual, name) => resolve_qual_var(*qual, *name, span, env, cx)?,
         src::Expr_::TaskAndThen => resolve_task_and_then(span, env, cx.interner)?,
         src::Expr_::Call(f, args) => {
-            if let Some(node) = canonicalise_foreign_call(f, args, span, env, cx)? {
+            if let Some(node) = form_fields::canonicalise_call(f, args, span, env, cx)? {
+                node
+            } else if let Some(node) = canonicalise_foreign_call(f, args, span, env, cx)? {
                 node
             } else if let Some(node) = canonicalise_asserted_call(f, args, span, env, cx)? {
                 node
-            } else if let Some(node) = canonicalise_codec_auto(f, args, span, env, cx.interner)? {
+            } else if let Some(node) =
+                canonicalise_codec_auto(f, args, span, env, cx.interner, &mut cx.syn_next)?
+            {
                 node
             } else {
                 let callee = canonicalise_expr(f, env, cx)?;
@@ -6434,20 +6478,34 @@ fn canonicalise_fields(
     let mut seen: BTreeMap<Symbol, Span> = BTreeMap::new();
     let mut can_fields = Vec::with_capacity(fields.len());
     for (name, value) in fields {
-        if let Some(first) = seen.get(&name.value) {
-            return Err(Diagnostic::Name {
-                span: name.span,
-                msg: NameError::DuplicateValue {
-                    name: name_str(cx.interner, name.value)?,
-                    first: *first,
-                },
-            });
-        }
-        seen.insert(name.value, name.span);
+        reject_duplicate_label(&mut seen, name, cx.interner)?;
         let can_value = canonicalise_expr(value, env, cx)?;
         can_fields.push((name.value, can_value));
     }
     Ok(can_fields)
+}
+
+/// Note the record label `name` in `seen`.
+///
+/// # Errors
+///
+/// [`NameError::DuplicateValue`] at the second writing of a label.
+pub fn reject_duplicate_label(
+    seen: &mut BTreeMap<Symbol, Span>,
+    name: &Located<Symbol>,
+    interner: &Interner,
+) -> DResult<()> {
+    if let Some(first) = seen.get(&name.value) {
+        return Err(Diagnostic::Name {
+            span: name.span,
+            msg: NameError::DuplicateValue {
+                name: name_str(interner, name.value)?,
+                first: *first,
+            },
+        });
+    }
+    seen.insert(name.value, name.span);
+    Ok(())
 }
 
 /// Resolve a bare name: a lexical binder first, then the expression
@@ -6477,7 +6535,7 @@ fn resolve_var(
             ExprTarget::Value(home) => {
                 let declared_in = bare_declaring_module(origin, tier, env);
                 record_value(cx.names, span, name, home, declared_in);
-                var_home_to_expr(name, home)
+                var_home_to_expr(name, home, span, cx.interner)?
             }
         }),
         Resolved::Ambiguous { importers } => {
@@ -6493,7 +6551,7 @@ fn resolve_var(
 /// A value of this module is declared here. An imported one is declared in the
 /// one source module it was imported from; a value two modules bring in, or one
 /// from a kernel module or the ambient prelude, has no single Ipê declaration.
-fn bare_declaring_module<'o>(
+pub fn bare_declaring_module<'o>(
     origin: &'o Origin<ExprTarget>,
     tier: Tier,
     env: &'o Env,
@@ -6519,7 +6577,7 @@ fn bare_declaring_module<'o>(
 }
 
 /// The source module a qualifier spelling resolves into, when it is an Ipê module.
-fn qualifier_declaring_module(qualifier: Symbol, env: &Env) -> Option<&[Symbol]> {
+pub fn qualifier_declaring_module(qualifier: Symbol, env: &Env) -> Option<&[Symbol]> {
     env.import_scope
         .qualifier_owner
         .get(&qualifier)
@@ -6535,7 +6593,7 @@ fn qualifier_declaring_module(qualifier: Symbol, env: &Env) -> Option<&[Symbol]>
 /// kernel takes it as the declaration of its alias. A module-level table never
 /// holds a lexical binder, so a [`VarHome::Local`] there carries no site and is
 /// not recorded.
-fn record_value(
+pub fn record_value(
     names: &mut NameSink,
     span: Span,
     name: Symbol,
@@ -6585,8 +6643,18 @@ fn ctor_expr(ctor: &CtorHome) -> canon::Expr_ {
 /// Map a resolved [`VarHome`] to its canonical [`canon::Expr_`] form, total over
 /// every variant so a lexical binder and every ladder tier share one lowering
 /// rule.
-fn var_home_to_expr(name: Symbol, home: &VarHome) -> canon::Expr_ {
-    match home {
+///
+/// # Errors
+///
+/// IPE-N0056 for `Ipe.Ui.Form.fields`, which has no value to denote.
+fn var_home_to_expr(
+    name: Symbol,
+    home: &VarHome,
+    span: Span,
+    interner: &Interner,
+) -> DResult<canon::Expr_> {
+    form_fields::reject_value_use(name, home, span, interner)?;
+    Ok(match home {
         VarHome::Local => canon::Expr_::VarLocal(name),
         VarHome::TopLevel(module) => canon::Expr_::VarTopLevel {
             module: module.clone(),
@@ -6604,7 +6672,7 @@ fn var_home_to_expr(name: Symbol, home: &VarHome) -> canon::Expr_ {
             module: *module,
             name: *name,
         },
-    }
+    })
 }
 
 /// Build the ordinary `IPE-N0001` [`NameError::ValueNotFound`] for a bare name.
@@ -7006,7 +7074,7 @@ fn resolve_qual_var(
     if let Some(home) = members.get(&name) {
         let declared_in = qualifier_declaring_module(qualifier, env);
         record_value(cx.names, span, name, home, declared_in);
-        return Ok(var_home_to_expr(name, home));
+        return var_home_to_expr(name, home, span, cx.interner);
     }
     // The qualifier resolves via qual_vars but the member is not a value.
     // Check qual_ctors — needed for compiled-source ADT constructors accessed
@@ -7071,20 +7139,44 @@ fn canonicalise_binops(
 
     let basics = cx.interner.intern("Basics")?;
 
-    // Canonicalise every operand once, left to right, into a front-poppable
-    // queue; parse each operator into the closed set.
-    let mut operands: VecDeque<canon::Expr> = VecDeque::with_capacity(pairs.len() + 1);
-    let mut ops: VecDeque<Located<BinOp>> = VecDeque::with_capacity(pairs.len());
-    for (operand, op) in pairs {
-        operands.push_back(canonicalise_expr(operand, env, cx)?);
+    let mut parsed = Vec::with_capacity(pairs.len());
+    for (_, op) in pairs {
         let text = resolve_or_bug(cx.interner, op.value, "ipe_canon::canonicalise_binops")?;
         let bin_op = BinOp::from_text(text).ok_or_else(|| Diagnostic::CompilerBug {
             where_: "ipe_canon::canonicalise_binops",
             detail: format!("operator `{text}` is outside the closed operator set"),
         })?;
-        ops.push_back(Located::new(op.span, bin_op));
+        parsed.push(Located::new(op.span, bin_op));
     }
-    operands.push_back(canonicalise_expr(final_, env, cx)?);
+    // `record |> Form.fields` is one call, matched on the source operands before
+    // either side is canonicalised as a value.
+    let pipes = form_fields::single_operand_pipes(&parsed)?;
+
+    // Canonicalise every operand once, left to right, into a front-poppable
+    // queue, keeping the operator that follows each.
+    let sources: Vec<&src::Expr> = pairs
+        .iter()
+        .map(|(operand, _)| operand)
+        .chain(std::iter::once(final_))
+        .collect();
+    let mut operands: VecDeque<canon::Expr> = VecDeque::with_capacity(sources.len());
+    let mut ops: VecDeque<Located<BinOp>> = VecDeque::with_capacity(pairs.len());
+    let mut index = 0;
+    while let Some(&source) = sources.get(index) {
+        let piped = match (pipes.get(&index), sources.get(index + 1)) {
+            (Some(&op), Some(&next)) => form_fields::canonicalise_pipe(source, op, next, env, cx)?,
+            _ => None,
+        };
+        let (operand, last) = match piped {
+            Some(call) => (call, index + 1),
+            None => (canonicalise_expr(source, env, cx)?, index),
+        };
+        operands.push_back(operand);
+        if let Some(&op) = parsed.get(last) {
+            ops.push_back(op);
+        }
+        index = last + 1;
+    }
 
     let left = operands
         .pop_front()
@@ -7151,13 +7243,15 @@ fn resolve_or_bug<'a>(
 
 /// A binder the compiler wraps around user sub-expressions, with its site.
 #[derive(Clone, Copy, Debug)]
-enum SiteBinder {
+pub enum SiteBinder {
     /// The parameter of a `>>` or `<<` desugaring over the operator's span.
     Compose(Span),
     /// The record parameter of a derived record codec.
     CodecRecord(Span),
     /// The binder of a codec encoder or decoder projection.
     CodecProjection(Span),
+    /// The binder of one field, by position, of a `Form.fields` call.
+    FormField(Span, usize),
 }
 
 impl SiteBinder {
@@ -7170,6 +7264,9 @@ impl SiteBinder {
             Self::CodecRecord(site) => format!("{}{}", SynthStem::CodecRecord.text(), site.lo),
             Self::CodecProjection(site) => {
                 format!("{}{}", SynthStem::CodecProjection.text(), site.lo)
+            }
+            Self::FormField(site, index) => {
+                format!("{}{}_{index}", SynthStem::FormField.text(), site.lo)
             }
         }
     }
@@ -7187,7 +7284,7 @@ impl SiteBinder {
 /// [`Diagnostic::CompilerBug`] when no free name exists within the bound
 /// the visible bindings imply (unreachable: each taken candidate is a
 /// distinct bound name), or when the interner is full.
-fn mint_site_binder(site: SiteBinder, env: &Env, interner: &mut Interner) -> DResult<Symbol> {
+pub fn mint_site_binder(site: SiteBinder, env: &Env, interner: &mut Interner) -> DResult<Symbol> {
     let taken = |interner: &Interner, name: &str| {
         interner.lookup(name).is_some_and(|sym| {
             env.locals.contains_key(&sym)
@@ -9336,7 +9433,7 @@ mod alias_ctor_gate_tests {
     fn syn_span_hands_out_unique_high_spans() {
         // Every synthesised node must get its OWN region key; two calls never
         // collide, and every span sits above the source range.
-        let mut sg = SynSpan::seeded(Span::new(10, 20));
+        let mut sg = SynSpan::resume(SYN_SPAN_BASE, Span::new(10, 20));
         let a = sg.fresh();
         let b = sg.fresh();
         assert_ne!(a, b, "fresh spans must be distinct");
@@ -9347,6 +9444,19 @@ mod alias_ctor_gate_tests {
         assert!(b.lo > a.lo, "spans advance monotonically");
         // The diagnostic span is the real call site, not a synthetic one.
         assert_eq!(sg.diag, Span::new(10, 20));
+    }
+
+    #[test]
+    fn syn_span_counter_carries_across_rewrites_and_refuses_exhaustion() -> DResult<()> {
+        let mut first = SynSpan::resume(SYN_SPAN_BASE, Span::new(1, 2));
+        let a = first.fresh();
+        let mut second = SynSpan::resume(first.finish()?, Span::new(1, 2));
+        assert!(second.fresh().lo > a.lo, "one counter serves both rewrites");
+
+        let mut last = SynSpan::resume(u32::MAX - 1, Span::new(1, 2));
+        let _ = last.fresh();
+        assert!(last.finish().is_err(), "an exhausted range is refused");
+        Ok(())
     }
 
     #[test]

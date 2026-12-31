@@ -2368,6 +2368,18 @@ pub struct AdaptedHandler<'e> {
     body: &'e Expr,
 }
 
+/// Refuse a decoding form handler whose argument type a form cannot decode.
+fn check_form_handler_arg(ctx: &EmitCtx, handler: &Expr, where_: &'static str) -> DResult<()> {
+    let handler = AdaptedHandler::from_ir(handler, where_)?;
+    let Some((_, form_ty)) = handler.params.first() else {
+        return Err(Diagnostic::CompilerBug {
+            where_,
+            detail: "a decoding form handler takes no argument".to_owned(),
+        });
+    };
+    crate::emit_model_gate::check_decodable_form(ctx, form_ty)
+}
+
 /// One leading binding of an [`AdaptedHandler`].
 #[derive(Debug, Clone, Copy)]
 enum HandlerLet<'e> {
@@ -3973,6 +3985,11 @@ pub fn emit_ui_plan(
             // onSubmit kernel and fails closed rather than guessing.
             let call = match on_form {
                 ipe_ir::OnFormKind::Decoder => {
+                    check_form_handler_arg(
+                        ctx,
+                        handler_expr,
+                        "ipe_backend_rust::emit_ui_call::UiOnSubmit",
+                    )?;
                     let handler_s = emit_adapted_closure(
                         ctx,
                         handler_expr,
@@ -4089,6 +4106,7 @@ pub fn emit_ui_plan(
                         )
                     }
                     ipe_ir::OnFormKind::Decoder => {
+                        check_form_handler_arg(ctx, payload_e, HTML_EVENT)?;
                         let payload_s = emit_adapted_closure(
                             ctx, payload_e, HTML_EVENT, indent, child, generics,
                         )?;

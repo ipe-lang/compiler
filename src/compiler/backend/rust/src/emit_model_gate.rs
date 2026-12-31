@@ -95,9 +95,10 @@ pub fn msg_ty_of_update(update_e: &Expr) -> Option<&IrType> {
 /// any "derivable" type, which covers the `Send + Sync + Debug + 'static`
 /// required by `web_app` and `Clone + Send + 'static` required by `tui_app` /
 /// `webview_app`. The predicate used is always [`ir_type_is_derivable`] (NOT
-/// serde) — Msg is never persisted, so `Html`-carrying Msg variants are
-/// **accepted** (Html derives Clone+Debug+PartialEq) while Cmd/Sub/Task/
-/// Decoder/function-carrying variants are rejected.
+/// serde): no app entry bounds `Msg` by serde (the `--debugger` codec is picked
+/// from the types), so `Html`- or `Secret`-carrying Msg variants are
+/// **accepted** while Cmd/Sub/Task/Decoder/function-carrying variants are
+/// rejected.
 ///
 /// On failure returns [`Diagnostic::Lower`] carrying [`LowerError::
 /// InadmissibleAppMsg`] (`IPE-L0125`) with the offending variant/field and leaf
@@ -159,6 +160,24 @@ pub fn check_admissible_model(ctx: &EmitCtx, model_ty: &IrType, app: AppShape) -
             app,
             field: field.into_boxed_str(),
             leaf,
+        },
+    })
+}
+
+/// Gate a decoding form handler's argument type `form_ty`.
+///
+/// The runtime form entries decode the submitted form into it, so they bound it
+/// by `DeserializeOwned`; a value with no serde encoding (a `Secret`) is refused
+/// here with `IPE-L0167` instead of failing the emitted crate's build.
+pub fn check_decodable_form(ctx: &EmitCtx, form_ty: &IrType) -> DResult<()> {
+    if admissible(ctx, form_ty, AppShape::Web) {
+        return Ok(());
+    }
+    let (field, _) = blame(ctx, form_ty, AppShape::Web);
+    Err(Diagnostic::Lower {
+        span: Span::DUMMY,
+        msg: LowerError::FormTypeNotDecodable {
+            field: field.into_boxed_str(),
         },
     })
 }

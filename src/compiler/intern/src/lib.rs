@@ -96,6 +96,8 @@ synth_stems! {
     NestedStrLit => "nstrlit_",
     /// A tuple element binder.
     TupleElem => "telem_",
+    /// The binder of one field of an expanded `Form.fields` record.
+    FormField => "form_",
 }
 
 /// Every [`SynthStem`] spelling, in `SynthStem::ALL` order.
@@ -668,6 +670,7 @@ mod tests {
             (SynthStem::NestedCons, "ncons_0"),
             (SynthStem::NestedStrLit, "nstrlit_0"),
             (SynthStem::TupleElem, "telem_0"),
+            (SynthStem::FormField, "form_0"),
         ];
         let covered: Vec<SynthStem> = pinned.iter().map(|&(stem, _)| stem).collect();
         assert_eq!(
