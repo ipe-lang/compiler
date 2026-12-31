@@ -5,6 +5,11 @@ on:
     branches: [main]
     paths:
       - "src/**"
+      # The pages the binary embeds for `ipe doc`.
+      - "docs/constructs/**"
+      - "docs/idioms/**"
+      - "docs/topics/**"
+      - "docs/guide/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/docs-pages.yml"
