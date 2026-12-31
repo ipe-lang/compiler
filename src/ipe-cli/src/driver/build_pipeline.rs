@@ -2745,6 +2745,7 @@ pub fn inject_wasm_widget_bundle(
 /// manifest and the files written agree.
 ///
 /// [`RuntimeDepPlacement::Shared`]: ipe_backend_rust::RuntimeDepPlacement::Shared
+///
 /// The crate resolves its project's Rust toolchain wherever it is written
 /// ([`pin_crate_toolchain`]), so every cargo and `rustc` step run in it uses
 /// the compiler an in-project build uses.
