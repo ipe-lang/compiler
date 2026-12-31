@@ -17,7 +17,7 @@ import Ipe.Io
 import Ipe.List as List
 import Ipe.Result exposing (Result(..))
 import Ipe.String as String
-import Ipe.Ui.Form as Form
+import Ipe.Ui.Form as Form exposing (Problem(..))
 
 
 emailField : Form.Field String
@@ -322,7 +322,7 @@ shared =
 problem : Form.Problem -> String
 problem found =
     case found of
-        Form.Invalid why ->
+        Invalid why ->
             why
 
         _ ->

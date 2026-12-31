@@ -14,34 +14,34 @@ import Ipe.Result exposing (Result(..))
 import Ipe.Secret as Secret
 import Ipe.String as String
 import Ipe.Ui as Ui
-import Ipe.Ui.Form as Form
+import Ipe.Ui.Form as Form exposing (Problem(..), Strength(..))
 
 
 name : Result Form.Problem Form.Strength -> String
 name rating =
     case rating of
-        Ok Form.Good ->
+        Ok Good ->
             "good"
 
-        Ok Form.Strong ->
+        Ok Strong ->
             "strong"
 
-        Err Form.Missing ->
+        Err Missing ->
             "missing"
 
-        Err (Form.TooShort _) ->
+        Err (TooShort _) ->
             "short"
 
-        Err (Form.TooLong _) ->
+        Err (TooLong _) ->
             "long"
 
-        Err Form.NeedsDigit ->
+        Err NeedsDigit ->
             "digit"
 
-        Err Form.NeedsSymbol ->
+        Err NeedsSymbol ->
             "symbol"
 
-        Err (Form.Invalid _) ->
+        Err (Invalid _) ->
             "invalid"
 
 

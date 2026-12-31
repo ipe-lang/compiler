@@ -19,7 +19,7 @@ import Ipe.Result exposing (Result(..))
 import Ipe.Secret as Secret exposing (Secret)
 import Ipe.String as String
 import Ipe.Ui as Ui
-import Ipe.Ui.Form as Form
+import Ipe.Ui.Form as Form exposing (Problem(..))
 
 
 type alias Login =
@@ -57,22 +57,22 @@ loginForm =
 problemName : Form.Problem -> String
 problemName problem =
     case problem of
-        Form.Missing ->
+        Missing ->
             "missing"
 
-        Form.TooShort n ->
+        TooShort n ->
             "short " ++ String.fromInt n
 
-        Form.TooLong n ->
+        TooLong n ->
             "long " ++ String.fromInt n
 
-        Form.NeedsDigit ->
+        NeedsDigit ->
             "digit"
 
-        Form.NeedsSymbol ->
+        NeedsSymbol ->
             "symbol"
 
-        Form.Invalid message ->
+        Invalid message ->
             "invalid " ++ message
 
 
