@@ -2975,7 +2975,9 @@ pub fn emit_ui_plan(
     // no browser denotation; in a Web/WebView build its runtime helper degrades
     // to plain text, so it would ipe-succeed and silently render wrong. Reject
     // it here — the one point it is emitted — converting a wrong render into a
-    // shape-keyed ipe error.
+    // shape-keyed ipe error. The front gate (`ipe_canon::terminal_grid_gate`,
+    // run inside `lower_program`) refuses first, at the reference's span; this
+    // arm is the second boundary and has no span to name.
     if plan.guard == Guard::RejectInWebShape
         && (ctx.uses_web || ctx.uses_webview || ctx.uses_console)
     {

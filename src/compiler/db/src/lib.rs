@@ -2239,6 +2239,22 @@ fn lower_rooted(
         widget_host(&program),
     )
     .map_err(|d| PipelineError::Lower(d, Vec::new()))?;
+    // The IPE-L0132 / IPE-L0153 terminal-grid gate rides it too, judged on the
+    // surfaces the lowered program links, so `Ui.cells` is refused at its own
+    // reference instead of spanless at emit. An API lowering emits no program.
+    if roots == ipe_lower::Roots::Entry {
+        let surface = ipe_canon::terminal_grid_gate::GridlessSurface::of(
+            program.modules.iter().any(|m| m.uses_web || m.uses_webview),
+            program.modules.iter().any(|m| m.uses_console),
+        );
+        let interner = db.interner().lock();
+        ipe_canon::terminal_grid_gate::check_terminal_grid_placement(
+            &linked.module,
+            &interner,
+            surface,
+        )
+        .map_err(|(diag, home)| PipelineError::Lower(diag, home))?;
+    }
     Ok(Arc::new(program))
 }
 

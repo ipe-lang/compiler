@@ -153,11 +153,6 @@ const ALLOWLIST: &[(&str, &str, &str)] = &[
         "IPE-L0145",
         "Store.eq field accessor gate not yet reached by any constant assertion or wire literal",
     ),
-    (
-        "refusal-tested",
-        "IPE-L0153",
-        "Ui.cells Cli shape gate not yet reached by any constant assertion or wire literal",
-    ),
     // ── IPE-N#### (name resolution) ─────────────────────────────────────────
     (
         "refusal-tested",
