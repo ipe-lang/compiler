@@ -27,5 +27,6 @@ ipe doc [list | serve | check | <key> | <Module.Name>] [<path>]
 - `[--out <dir>]` — write the documentation to <dir> (default: doc/); generate only
 - `[--write-format markdown|json|html|all]` — which renderings to write beside docs.json (default: all); generate only
 - `[--port <n>]` — pin the serve port (default: an auto-selected free one); serve only
+- `[--type <type>]` — search by type signature instead of by name, as in `ipe doc --type "String -> Int"`; takes only `--plain` or `--json` beside it
 - `[--plain]` — bare output, one entry per line; list, <module> and <key> only; a miss writes one `term<TAB>kind<TAB>summary` line per closest entry to stderr as the error output, never a prompt
 - `[--json]` — one JSON envelope per result, its data under `payload`; list, <module> and <key> only; a miss is the error envelope, written to stderr, its `results` the closest entries' terms in order (empty when nothing matched) and `truncated` set when more matched, its `kind` `doc-ambiguous` for a shared key and `doc-not-found` otherwise; a member payload is `{kind, key, module, name, signature, contract, examples, see_also}`, `contract` the prose of its doc comment and `examples` one `{input, expected, error}` per `-->` claim of its code
