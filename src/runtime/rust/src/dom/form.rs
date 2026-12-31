@@ -677,8 +677,10 @@ mod tests {
     fn an_open_json_target_takes_every_pair() {
         use crate::json::JsonVal;
         let r: Result<JsonVal, FormDecodeError> = decode_form(form(&[("b", "2"), ("a", "1")]));
-        let pairs: Option<Vec<(String, JsonVal)>> = match r {
-            Ok(JsonVal::Object(map)) => Some(map.into_iter().collect()),
+        let pairs: Option<Vec<(String, JsonVal)>> = match &r {
+            Ok(JsonVal::Object(map)) => {
+                Some(map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            }
             _ => None,
         };
         assert_eq!(
