@@ -268,7 +268,7 @@ const fn most_elevated(
 ///
 /// Every check reads the one [`PackageSnapshot`] (manifest, lockfile, module
 /// list, module text) or the [`crate::driver::PackageSourceSet`] assembled from it,
-/// which is also exactly what was emitted into `emitted_dir`. No check takes a
+/// which is also exactly what was emitted into [`Self::emitted`]. No check takes a
 /// package path to read from.
 struct Prepared {
     /// The one capture of the package tree every verdict is over.
@@ -276,15 +276,20 @@ struct Prepared {
     /// The snapshot's sources with the stdlib closure and FFI interface modules
     /// injected: the set the build emitted and capability inference judges.
     sources: crate::driver::PackageSourceSet,
-    /// The directory the package was emitted into (the `cargo-deny` target for
-    /// the supply-chain check).
-    emitted_dir: PathBuf,
+    /// The gate scratch the package was emitted into (the `cargo-deny` target
+    /// for the supply-chain check), removed on drop.
+    emitted: ScratchDir,
 }
 
 impl Prepared {
     /// The captured, parsed manifest.
     const fn manifest(&self) -> &ProjectManifest {
         self.snapshot.manifest()
+    }
+
+    /// The directory the package was emitted into.
+    fn emitted_dir(&self) -> &Path {
+        self.emitted.path()
     }
 }
 
@@ -636,7 +641,7 @@ fn audit_gate(
         declared: &manifest.capabilities,
         has_rust_deps: !manifest.rust_ffi.dependencies.is_empty(),
         root: &manifest.root,
-        emitted_dir: &prepared.emitted_dir,
+        emitted_dir: prepared.emitted_dir(),
     })?;
 
     // Control-model consent (defence-in-depth boundary, sibling of the build-time
@@ -1051,9 +1056,10 @@ fn prepare(snapshot: PackageSnapshot) -> Result<Prepared, CliError> {
         regenerate_ffi_bindings(&posture, &manifest_path, &manifest.rust_ffi)?;
     }
 
-    // `audit_scratch_dir` creates the directory exclusively with 128-bit OS
-    // entropy — no stale-dir removal needed; a fresh exclusive dir is always empty.
-    let emitted_dir = audit_scratch_dir(manifest.name.as_str())?;
+    // A fresh, exclusive gate scratch, private along its whole chain: the
+    // cargo children the gate runs there read configuration from nowhere another
+    // user can write.
+    let emitted = crate::scratch::gate_scratch("ipe-audit-emit")?;
     // The FFI interface modules and `src/ffi.rs` text are assembled AFTER the
     // regeneration above, so the set holds the gate-owned bindings.
     let sources = crate::driver::PackageSourceSet::from_snapshot(&snapshot)?;
@@ -1063,13 +1069,18 @@ fn prepare(snapshot: PackageSnapshot) -> Result<Prepared, CliError> {
     // crate found above the working directory — the judged package could ship
     // that one.
     if !library {
-        crate::driver::build_from_sources(manifest, &manifest_path, sources.clone(), &emitted_dir)?;
+        crate::driver::build_from_sources(
+            manifest,
+            &manifest_path,
+            sources.clone(),
+            emitted.path(),
+        )?;
     }
 
     Ok(Prepared {
         snapshot,
         sources,
-        emitted_dir,
+        emitted,
     })
 }
 
@@ -1195,68 +1206,64 @@ fn refuse_sidecar_rust_ffi(project_root: &Path) -> Result<(), CliError> {
 /// Remove any `.ipe/cache/ffi/rust` the package tree ships, so the gate never
 /// loads publisher-supplied bindings.
 ///
-/// The cache path is resolved once and asserted to stay inside `project_root`:
-/// an attacker-authored tree can ship `.ipe/cache/ffi` as a symlink to an
-/// out-of-tree target (committed via `git add -f`), and `remove_dir_all`
-/// traverses intermediate symlinks, so every component is checked no-follow
-/// before any delete.
+/// An attacker-authored tree can ship any component of the cache path as a
+/// link to a directory outside it (committed via `git add -f`). Each component
+/// is opened without following a link, relative to its held parent, and the
+/// removal goes through that held handle, so a component swapped after it was
+/// opened redirects nothing.
 ///
 /// # Errors
 /// [`CliError::PackageAudit`] with [`Check::NativeBindingRegen`] when a cache
-/// path component is a symlink; [`CliError::Io`] when the cache cannot be
-/// removed.
+/// path component is a link; [`CliError::OutputRefused`] or [`CliError::Io`]
+/// when the cache cannot be walked or removed.
 fn purge_committed_ffi_cache(project_root: &Path) -> Result<(), CliError> {
-    let safe_cache = ffi_cache_path_or_reject(project_root)?;
-    if safe_cache.exists() {
-        std::fs::remove_dir_all(&safe_cache).map_err(|e| CliError::Io {
-            role: crate::PathRole::Cache,
-            path: safe_cache.clone(),
-            source: e,
-        })?;
-    }
-    Ok(())
+    purge_committed_ffi_cache_with(project_root, || {})
 }
 
-/// Resolve the `.ipe/cache/ffi/rust` path under `project_root` and verify that
-/// no component of the relative suffix is a symlink (no-follow check).
-///
-/// Returns the resolved path on success, or a [`Check::NativeBindingRegen`]
-/// rejection when any component is a symlink or the resolved path escapes the
-/// canonical project root. The check uses [`std::fs::symlink_metadata`] so it
-/// never follows symlinks.
-fn ffi_cache_path_or_reject(project_root: &Path) -> Result<PathBuf, CliError> {
-    let mut current = project_root.to_path_buf();
-    for component in ipe_ffi::driver::FFI_CACHE_COMPONENTS {
-        current.push(component);
-        // Check this component without following the symlink.
-        match std::fs::symlink_metadata(&current) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(reject(
-                    Check::NativeBindingRegen,
-                    format!(
-                        "the package's cache path `{}` contains a symlink at `{}`; \
-                         the audit rejects this to prevent out-of-tree writes through \
-                         a symlinked intermediate path component",
-                        crate::ffi::joined(project_root, &ipe_ffi::driver::FFI_CACHE_COMPONENTS)
-                            .display(),
-                        current.display(),
-                    ),
-                ));
-            }
-            // Not present yet — the delete is a no-op and the write will create it.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            // Exists and is a real directory or file — continue walking.
-            Ok(_) => {}
-            Err(e) => {
-                return Err(CliError::Io {
-                    role: crate::PathRole::Cache,
-                    path: current,
-                    source: e,
-                });
-            }
-        }
+/// [`purge_committed_ffi_cache`], running `before_remove` once the cache's
+/// parent is held and before anything is removed.
+fn purge_committed_ffi_cache_with(
+    project_root: &Path,
+    before_remove: impl FnOnce(),
+) -> Result<(), CliError> {
+    let [parents @ .., leaf] = ipe_ffi::driver::FFI_CACHE_COMPONENTS;
+    // The parent of a bare `package.ipe` is the empty path: the working
+    // directory, never an absent root.
+    let root = if project_root.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        project_root
+    };
+    let Some(mut held) = HeldDir::open_following(root, crate::PathRole::Cache)? else {
+        return Ok(());
+    };
+    for component in parents {
+        let Some(next) = held
+            .child(OsStr::new(component))
+            .map_err(refuse_linked_cache)?
+        else {
+            return Ok(());
+        };
+        held = next;
     }
-    Ok(current)
+    before_remove();
+    held.remove_entry(OsStr::new(leaf))
+        .map_err(refuse_linked_cache)
+}
+
+/// A link on the cache path is the package's refusal; every other error stands.
+fn refuse_linked_cache(error: CliError) -> CliError {
+    match error {
+        CliError::OutputRefused(crate::output_dir::OutputRefusal::Symlink(link)) => reject(
+            Check::NativeBindingRegen,
+            format!(
+                "the package's FFI cache path contains a symlink at `{}`; the audit refuses it \
+                 to prevent out-of-tree removal or writes through a symlinked path component",
+                link.display(),
+            ),
+        ),
+        other => other,
+    }
 }
 
 /// Resolve `path` (a directory or a `package.ipe`) to its manifest file.
@@ -1285,20 +1292,6 @@ fn locate_manifest(path: &Path) -> Result<PathBuf, CliError> {
     Err(CliError::Usage(text::msg::audit_not_a_package(
         &path.display(),
     )))
-}
-
-/// Create and return an exclusive per-package audit scratch directory under the
-/// OS temp root. The name is unpredictable (128-bit OS entropy) so a same-user
-/// attacker cannot pre-seed or symlink it.
-fn audit_scratch_dir(package: &str) -> Result<PathBuf, CliError> {
-    let prefix = format!("ipe-audit-{package}");
-    let scratch = ScratchDir::new(&prefix).map_err(|e| CliError::Io {
-        role: crate::PathRole::BuildOutput,
-        path: PathBuf::from(&prefix),
-        source: e,
-    })?;
-    // The caller removes the directory with a best-effort `remove_dir_all`.
-    Ok(scratch.into_path())
 }
 
 // ===========================================================================
@@ -2089,7 +2082,7 @@ fn supply_chain(prepared: &Prepared) -> Result<(), CliError> {
         .keys()
         .map(|name| name.as_str().to_owned())
         .collect();
-    scan_emitted_graph(OsStr::new(CARGO_DENY), &prepared.emitted_dir, &declared)?;
+    scan_emitted_graph(OsStr::new(CARGO_DENY), prepared.emitted_dir(), &declared)?;
     verify_locked_dependency_hashes(prepared)
 }
 
@@ -3038,9 +3031,6 @@ mod tests {
         .expect("write ipe.toml");
 
         let result = capture_package(&dir).and_then(prepare);
-        if let Ok(prepared) = &result {
-            let _ = std::fs::remove_dir_all(&prepared.emitted_dir);
-        }
         let _ = std::fs::remove_dir_all(&dir);
         assert!(
             matches!(
@@ -3077,9 +3067,6 @@ mod tests {
 
         let result = capture_package(&dir).and_then(prepare);
         let survived = cache.exists();
-        if let Ok(prepared) = &result {
-            let _ = std::fs::remove_dir_all(&prepared.emitted_dir);
-        }
         let _ = std::fs::remove_dir_all(&dir);
         assert!(
             !survived,
@@ -3121,13 +3108,10 @@ mod tests {
         let result = capture_package(&dir).and_then(prepare);
         let emitted = result
             .as_ref()
-            .map(|prepared| prepared.emitted_dir.join("Cargo.toml").exists());
+            .map(|prepared| prepared.emitted_dir().join("Cargo.toml").exists());
         let verdict = result
             .as_ref()
             .map(|prepared| capability_verdict(prepared.manifest(), &prepared.sources).is_ok());
-        if let Ok(prepared) = &result {
-            let _ = std::fs::remove_dir_all(&prepared.emitted_dir);
-        }
         let _ = std::fs::remove_dir_all(&dir);
         assert!(
             matches!(emitted, Ok(false)),
@@ -3153,9 +3137,6 @@ mod tests {
         let verdict = result
             .as_ref()
             .map(|prepared| capability_verdict(prepared.manifest(), &prepared.sources));
-        if let Ok(prepared) = &result {
-            let _ = std::fs::remove_dir_all(&prepared.emitted_dir);
-        }
         let _ = std::fs::remove_dir_all(&dir);
         assert!(
             matches!(verdict, Ok(Err(CliError::Pipeline { .. }))),
@@ -3174,9 +3155,6 @@ mod tests {
             "    , capabilities = { declares = [ NativeFfi ] }\n",
         );
         let result = capture_package(&dir).and_then(prepare);
-        if let Ok(prepared) = &result {
-            let _ = std::fs::remove_dir_all(&prepared.emitted_dir);
-        }
         let _ = std::fs::remove_dir_all(&dir);
         assert!(
             matches!(
@@ -3213,9 +3191,6 @@ mod tests {
 
         let result = capture_package(&dir).and_then(prepare);
         let survived = cache.join("kept_bindings.rs").exists();
-        if let Ok(prepared) = &result {
-            let _ = std::fs::remove_dir_all(&prepared.emitted_dir);
-        }
         let _ = std::fs::remove_dir_all(&dir);
         assert!(
             matches!(&result, Err(CliError::DependencyNotCompiled { .. })),
@@ -3255,12 +3230,12 @@ mod tests {
         );
     }
 
-    /// `ffi_cache_path_or_reject` refuses a cache path whose `.ipe` component
-    /// is a symlink, preventing a delete-through-symlink attack — the same
+    /// The cache purge refuses a cache path whose `.ipe` component is a
+    /// symlink, preventing a delete-through-symlink attack — the same
     /// containment that guards `rustDependencies` regeneration.
     #[test]
     #[cfg(unix)]
-    fn ffi_cache_path_or_reject_refuses_symlinked_cache_component() {
+    fn a_symlinked_cache_component_is_refused() {
         use std::os::unix::fs::symlink;
 
         let dir = make_test_dir("symlink-reject");
@@ -3271,7 +3246,7 @@ mod tests {
         symlink(&target, &ipe_link).expect("create .ipe symlink");
 
         let err =
-            ffi_cache_path_or_reject(&dir).expect_err("must reject a symlinked .ipe component");
+            purge_committed_ffi_cache(&dir).expect_err("must reject a symlinked .ipe component");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&target);
         assert!(
@@ -3291,6 +3266,40 @@ mod tests {
                 r.message
             );
         }
+    }
+
+    /// The cache is removed through handles held on its parents, so a parent
+    /// swapped for a link after the walk removes nothing outside the package.
+    #[test]
+    #[cfg(unix)]
+    fn a_cache_parent_swapped_for_a_link_mid_purge_removes_nothing_outside() {
+        use std::os::unix::fs::symlink;
+
+        let dir = make_test_dir("purge-swap");
+        let outside = make_test_dir("purge-swap-outside");
+        let namespace = dir.join(ipe_ffi::driver::CACHE_NAMESPACE_DIR);
+        let cache = crate::ffi::joined(&dir, &ipe_ffi::driver::FFI_CACHE_COMPONENTS);
+        std::fs::create_dir_all(&cache).expect("create the committed cache");
+        std::fs::write(cache.join("committed"), "x").expect("write the committed entry");
+        // The same tree outside, which a path-based removal would reach.
+        let [_, below @ ..] = ipe_ffi::driver::FFI_CACHE_COMPONENTS;
+        let victim = crate::ffi::joined(&outside, &below);
+        std::fs::create_dir_all(&victim).expect("create the outside tree");
+        std::fs::write(victim.join("victim"), "keep").expect("write the victim");
+        let parked = dir.join("parked");
+
+        let result = purge_committed_ffi_cache_with(&dir, || {
+            std::fs::rename(&namespace, &parked).expect("park the namespace");
+            symlink(&outside, &namespace).expect("swap in a link");
+        });
+
+        let survived = victim.join("victim").is_file();
+        let removed = !crate::ffi::joined(&parked, &below).exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+        assert!(survived, "nothing outside the package may be removed");
+        assert!(result.is_ok(), "the held cache is removed: {result:?}");
+        assert!(removed, "the committed cache the walk opened is gone");
     }
 
     // -----------------------------------------------------------------------
