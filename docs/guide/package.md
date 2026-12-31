@@ -76,8 +76,10 @@ never refetched; remove its directory and build again.
 
 `ipe add <pkg>[@<req>]` writes a `dep` line and pins it in `ipe.lock`, and
 `ipe remove <pkg>` takes both out; `depGit`/`depPath` lines are author-written
-and never rewritten. To read a fetched library's API, point `ipe doc` at its
-tree: `ipe doc <Module> .ipe/packages/<name>-<version>`.
+and never rewritten
+([Update or remove a dependency](publishing.md#update-or-remove-a-dependency)).
+To read a library's API, run `ipe doc list` or `ipe doc <Module>` from the
+package directory.
 
 Rust crates for FFI:
 

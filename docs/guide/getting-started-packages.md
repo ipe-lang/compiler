@@ -67,8 +67,26 @@ ipe type-check
 ipe test
 ```
 
-`ipe test` runs `tests/Main.ipe`; without that file it reports that there are no
-tests. See [Testing](test.md) to write one.
+`ipe test` runs `tests/Main.ipe`; `ipe init --lib` does not write one. Add it:
+
+```ipe ipe:skip it imports the library above
+module Main exposing (main)
+
+import Ipe.Test as Test exposing (Test)
+import Mypackage
+
+
+suite : Test
+suite =
+    Test.test "the greeting names the caller"
+        (\_ -> Test.equal "Hello from mypackage, Ada" (Mypackage.greeting "Ada"))
+
+
+main =
+    Test.runMain [ suite ]
+```
+
+See [Testing](test.md) for suites, assertions and properties.
 
 To add a module, put it under `src/` and list it in `exposedModules`. A module
 you leave off the list stays private to the package.
@@ -88,16 +106,19 @@ ipe add mypackage@^0.1
 
 `ipe add` writes a `dep` line into `package.ipe`, pins the exact revision and
 content hash in `ipe.lock`, and prints the capabilities it reaches. Read the
-library's API from the fetched tree, using the version `ipe add` printed, then
-`import` one of its exposed modules:
+library's API from your project directory, then `import` one of its exposed
+modules:
 
 ```sh
-ipe doc list .ipe/packages/mypackage-0.1.0         # its modules, after the stdlib
-ipe doc Mypackage .ipe/packages/mypackage-0.1.0    # one module's signatures
+ipe doc list         # every module, each dependency's under its package
+ipe doc Mypackage    # one module's signatures
 ```
 
-Run `ipe add` again to change the requirement, and `ipe remove mypackage` to drop
-it. [Consume a package](publishing.md#consume-a-package) says what `ipe release`
+`ipe doc` fetches nothing: in a fresh clone, run `ipe type-check` first.
+
+[Update or remove a dependency](publishing.md#update-or-remove-a-dependency) says
+how to move to a newer version; `ipe remove mypackage` drops the package.
+[Consume a package](publishing.md#consume-a-package) says what `ipe release`
 asks you to grant, and [The package manifest](package.md) which commands fetch a
 missing tree.
 
