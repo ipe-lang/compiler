@@ -665,6 +665,20 @@ fn ipe_fix_never_rewrites_qualified_token_whole() {
     );
 }
 
+/// A diagnostic `ipe fix` has no edit for names the command that shows it.
+#[test]
+fn ipe_fix_without_a_suggestion_names_the_command_that_shows_the_diagnostic() {
+    let dir = fix_project(
+        "fix_no_suggestion",
+        FIX_MANIFEST,
+        &[("Main.ipe", "module Main exposing (main)\n\nmain = (1 +\n")],
+    );
+    let (fixed, out, _after) = fix_main_of(&dir);
+    assert!(fixed.is_ok(), "{:?}", fixed.err());
+    assert!(out.contains("no machine-applicable suggestions"), "{out}");
+    assert!(out.contains("`ipe type-check "), "{out}");
+}
+
 /// A module that defines `lenght` and exposes it.
 const HELPERS_EXPOSING_LENGHT: &str =
     "module Helpers exposing (lenght)\n\nlenght : Int\nlenght = 1\n";

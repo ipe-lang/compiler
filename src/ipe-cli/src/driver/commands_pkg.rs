@@ -4871,9 +4871,10 @@ fn fix_entry<W: Write>(mut graph: SourceGraph, auto: bool, w: &mut W) -> Result<
     if selected.is_empty() {
         writeln!(
             w,
-            "fix: no machine-applicable suggestions for {} [{}]",
+            "fix: no machine-applicable suggestions for {} [{}]; `ipe type-check {}` shows it",
             entry.display(),
-            diag.code().as_str()
+            diag.code().as_str(),
+            entry.display()
         )
         .map_err(|e| CliError::io(crate::PathRole::Entry, entry, e))?;
         return Ok(());
