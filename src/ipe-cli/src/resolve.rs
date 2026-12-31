@@ -276,14 +276,16 @@ fn index_root_from(index_dir: Option<std::ffi::OsString>) -> Result<PathBuf, Cli
 /// computes the exact hash the resolver expects, rather than reimplementing the
 /// tree walk. The walk is held to the tree ceiling of
 /// [`remote_ingest::PACKAGE_SOURCE`], the one a fetch of the published tree is
-/// verified under, so a tree that hashes here is never refused on fetch.
+/// verified under. It reads an author's tree
+/// ([`crate::cache::HiddenPolicy::Snapshot`]); a fetch additionally refuses a
+/// committed tool-configuration directory.
 ///
 /// # Errors
 /// [`CliError::LocalLimitExceeded`] when the tree crosses its tree ceiling or
 /// holds a refused entry; [`CliError::Io`] if the tree cannot be walked or a
 /// file cannot be read.
 pub fn hash_source_tree(root: &Path) -> Result<Sha256Hex, CliError> {
-    hash_checkout(root, remote_ingest::PACKAGE_SOURCE.tree())
+    Sha256Hex::of_tree_within(root, remote_ingest::PACKAGE_SOURCE.tree()).map_err(CliError::from)
 }
 
 /// Fetch a specific published index version's source at its pinned revision into
@@ -1241,13 +1243,15 @@ fn run_git(
 /// Hash the fetched source tree under `ceiling`; a crossed ceiling or refused
 /// entry is a [`CliError::LocalLimitExceeded`], a walk/read failure an IO error.
 fn hash_checkout(checkout: &Path, ceiling: &TreeCeiling) -> Result<Sha256Hex, CliError> {
-    Sha256Hex::of_tree_within(checkout, ceiling).map_err(CliError::from)
+    crate::cache::TreeDigest::of_fetched_within(checkout, ceiling)
+        .map(|tree| Sha256Hex::of_digest(&tree))
+        .map_err(CliError::from)
 }
 
 /// The content digest of the held checkout `dir` under `ceiling`, read through
 /// its handle.
 fn held_digest(dir: &HeldDir, ceiling: &TreeCeiling) -> Result<crate::cache::TreeDigest, CliError> {
-    crate::cache::TreeDigest::of_held_within(dir.handle(), dir.path(), ceiling)
+    crate::cache::TreeDigest::of_fetched_held(dir.handle(), dir.path(), ceiling)
         .map_err(CliError::from)
 }
 
@@ -1579,7 +1583,7 @@ mod tests {
         self, ByteBudget, ChildStderr, FetchBudget, FixtureTrust, IngestLimit, IngestRefusal,
         IngestSource, LocalRefusal, LocalSource, PACKAGE_FILE_MAX_BYTES, PACKAGE_SOURCE,
         PACKAGE_TREE_MAX_BYTES, PACKAGE_TREE_MAX_DEPTH, PACKAGE_TREE_MAX_ENTRIES, REFS_MAX_BYTES,
-        REFS_MAX_COUNT, RefsCeiling, RunError, Stream, Transfer, TreeCeiling,
+        REFS_MAX_COUNT, RefsCeiling, RunError, Stream, ToolConfigDir, Transfer, TreeCeiling,
     };
     use crate::solve::Catalog as _;
     use git_https_fixture::GitHttpsFixture;
@@ -2141,6 +2145,38 @@ mod tests {
             std::fs::read_to_string(victim.join("sentinel")).expect("sentinel"),
             "keep"
         );
+    }
+
+    /// A published tree committing a tool-configuration directory is refused at
+    /// fetch, even when its pin matches the bytes it publishes.
+    #[test]
+    fn a_fetch_of_a_tree_committing_a_tool_config_dir_is_refused() {
+        let src = git_source("tool-dir", "module Lib\n");
+        std::fs::create_dir(src.join(".cargo")).expect("tool dir");
+        std::fs::write(src.join(".cargo").join("config.toml"), "[build]\n").expect("config");
+        for args in [&["add", "."][..], &["commit", "--quiet", "-m", "tool"][..]] {
+            let ok = remote_ingest::fixture_git(&src)
+                .args(args)
+                .output()
+                .expect("git runs")
+                .status
+                .success();
+            assert!(ok, "git {args:?} must succeed");
+        }
+        let sha = hash_source_tree(&src).expect("hash source");
+        let (version, _server) = index_version("tooled", &src, sha.as_str());
+        let proj = temp_dir("tool-dir");
+        scaffold_project(&proj);
+
+        let result =
+            fetch_and_verify_index_version_within(&proj, &pn("tooled"), &version, &PACKAGE_SOURCE);
+        assert!(
+            matches!(&result, Err(CliError::LocalLimitExceeded(refusal))
+                if refusal.limit == IngestLimit::ToolConfigDir(ToolConfigDir::Cargo)),
+            "{result:?}"
+        );
+        let _ = std::fs::remove_dir_all(&proj);
+        let _ = std::fs::remove_dir_all(&src);
     }
 
     /// A project whose `.ipe/packages` is a link is refused before anything is

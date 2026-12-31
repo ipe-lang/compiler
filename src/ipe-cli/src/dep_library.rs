@@ -811,6 +811,7 @@ pub fn open_index(
         entry.handle(),
         entry.path(),
         crate::remote_ingest::PACKAGE_SOURCE.tree(),
+        crate::cache::HiddenPolicy::Fetched,
     )?;
     if Sha256Hex::of_digest(snapshot.tree()) != locked.sha256 {
         return Err(refused(

@@ -2090,6 +2090,21 @@ mod tests {
         assert!(matches!(&result, Err(CliError::SymlinkInSource { path }) if path.ends_with("A")));
     }
 
+    /// A link inside a hidden directory under `src/` refuses the read: the walk
+    /// judges every level.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_inside_a_hidden_dir_refuses_the_snapshot() {
+        use crate::output_dir::test_links::plant_link;
+        let scratch = resolve(&SourceTree::main(MAIN));
+        let outside = scratch.root().path().join("Outside.ipe");
+        std::fs::write(&outside, module_source("Linked", &[])).expect("write target");
+        let hidden = src(&scratch).join(".hidden");
+        std::fs::create_dir(&hidden).expect("create hidden dir");
+        plant_link(&outside, &hidden.join("Linked.ipe"));
+        assert!(is_symlink_refusal(&read(&scratch, Limits::DEFAULT)));
+    }
+
     /// A symbolic link under `tests/` refuses the read as one under `src/` does.
     #[cfg(unix)]
     #[test]

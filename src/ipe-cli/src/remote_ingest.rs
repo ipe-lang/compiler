@@ -1259,13 +1259,39 @@ pub enum IngestLimit {
     Symlink,
     /// A ref advertisement line that is not a SHA and a safe tag or branch name.
     MalformedRef,
+    /// A tool-configuration directory at the root of a fetched package tree.
+    ToolConfigDir(ToolConfigDir),
+}
+
+/// A directory a tool on the package path reads its configuration from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolConfigDir {
+    /// ipe's own `.ipe`.
+    Ipe,
+    /// Cargo's `.cargo`.
+    Cargo,
+}
+
+impl ToolConfigDir {
+    /// The directory's name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Ipe => ipe_ffi::driver::CACHE_NAMESPACE_DIR,
+            Self::Cargo => ".cargo",
+        }
+    }
 }
 
 impl IngestLimit {
     /// Whether this names an entry the walk refuses by its shape rather than a crossed ceiling.
     const fn is_shape(self) -> bool {
         match self {
-            Self::NonUtf8Name | Self::SpecialFile | Self::Symlink | Self::MalformedRef => true,
+            Self::NonUtf8Name
+            | Self::SpecialFile
+            | Self::Symlink
+            | Self::MalformedRef
+            | Self::ToolConfigDir(_) => true,
             Self::Bytes(_) | Self::Entries(_) | Self::Depth(_) | Self::Time(_) => false,
         }
     }
@@ -1285,6 +1311,7 @@ impl std::fmt::Display for IngestLimit {
             Self::SpecialFile => f.write_str("a special file (FIFO, socket or device)"),
             Self::Symlink => f.write_str("a symbolic link"),
             Self::MalformedRef => f.write_str("a malformed or unsafe ref advertisement"),
+            Self::ToolConfigDir(dir) => write!(f, "a committed `{}` directory", dir.name()),
         }
     }
 }
@@ -4487,6 +4514,10 @@ mod tests {
             (IngestLimit::SpecialFile, "special file"),
             (IngestLimit::Symlink, "symbolic link"),
             (IngestLimit::MalformedRef, "malformed or unsafe ref"),
+            (
+                IngestLimit::ToolConfigDir(ToolConfigDir::Cargo),
+                "a committed `.cargo` directory",
+            ),
         ];
         for (limit, phrase) in cases {
             assert!(limit.to_string().contains(phrase), "{limit}");
