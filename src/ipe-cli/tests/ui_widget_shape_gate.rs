@@ -728,15 +728,12 @@ fn publish_only_script_refuses_its_widget() -> Result<(), BoxError> {
     )
 }
 
-/// A script that mounts an embedded app on a route it never listens with.
-const SCRIPT_MOUNT_WITHOUT_LISTEN_WIDGET: &str = r#"module Main exposing (main)
+/// The embedded app a script mounts, in its own module: an entry module that
+/// imports a `Tea` shape without listening is refused by name resolution before
+/// placement is judged.
+const MOUNTED_APP_MODULE: &str = r#"module Editor exposing (editorApp)
 
 import Ipe.Ffi.Js.CustomElement as CustomElement
-import Ipe.Io as Io
-import Ipe.List
-import Ipe.Server.Http as Server
-import Ipe.String
-import Ipe.Task as Task exposing (Task)
 import Ipe.Tea.Web as Web
 import Ipe.Tea.Web.Cmd as Cmd
 import Ipe.Tea.Web.Sub as Sub
@@ -776,10 +773,21 @@ editorApp =
         { init = init, update = update, view = view, subscriptions = subscriptions
         , routes = [], notFound = NoOp
         }
+"#;
+
+/// A script that mounts an embedded app on a route it never listens with.
+const SCRIPT_MOUNT_WITHOUT_LISTEN_WIDGET: &str = r#"module Main exposing (main)
+
+import Editor
+import Ipe.Io as Io
+import Ipe.List
+import Ipe.Server.Http as Server
+import Ipe.String
+import Ipe.Task as Task exposing (Task)
 
 main : Task Error ()
 main =
-    Io.println (String.fromInt (List.length [ Server.mountApp "/" editorApp ]))
+    Io.println (String.fromInt (List.length [ Server.mountApp "/" Editor.editorApp ]))
 "#;
 
 /// Mounting without listening serves nothing, so the constructor is refused.
@@ -788,7 +796,7 @@ fn mounted_app_never_listened_on_refuses_its_widget() -> Result<(), BoxError> {
     assert_placement_refused(
         "script_mount_without_listen_widget",
         SCRIPT_MOUNT_WITHOUT_LISTEN_WIDGET,
-        &[("js/x.js", WIDGET_JS)],
-        "Main.ipe",
+        &[("Editor.ipe", MOUNTED_APP_MODULE), ("js/x.js", WIDGET_JS)],
+        "Editor.ipe",
     )
 }
