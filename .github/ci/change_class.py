@@ -123,7 +123,8 @@ SCOPES: dict[str, tuple[str, ...]] = {
     # runner's tests drive the `ipe` binary: every `src/` crate reaches them, and
     # that binary's sources name the reference pages.
     "playground": ("src/**", REFERENCE_DOCS + "**"),
-    # tools/panic-scan/panic-scan --walk src reads every `.rs` and `Cargo.toml` under src/.
+    # panic-scan walks every workspace member's sources (verify-manifest check 35):
+    # these under src/, and every path outside SCOPED_ROOTS runs the scope anyway.
     "panic_scan": ("src/**/*.rs", "src/**/Cargo.toml"),
     # editors/tree-sitter-ipe/scripts/parity-check.sh parses src/stdlib/Ipe/ (and examples/).
     "grammar": ("editors/tree-sitter-ipe/**", "src/stdlib/Ipe/**"),

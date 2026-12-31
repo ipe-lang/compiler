@@ -534,7 +534,7 @@ checks:
       run:
         - cargo test --manifest-path tools/panic-scan/Cargo.toml
         - cargo test --release --manifest-path tools/panic-scan/Cargo.toml --test depth_ceiling
-        - cmd: cargo run --release --manifest-path tools/panic-scan/Cargo.toml -- --walk src
+        - cmd: cargo run --release --manifest-path tools/panic-scan/Cargo.toml -- --walk src tools/e2e-support/src tools/test-temp/src tools/git-https-fixture/src tools/nesting-shapes/src tools/ipe-ffi-inspector/src tools/regen-goldens/src tools/regen-cli-transcripts/src examples/wasm/language-playground/jail-runner/src tools/panic-scan/src
           differs: CI builds the scanner then runs it from the workspace target dir; cargo run resolves the local target dir
     guards: Soundness
   - context: cargo-deny

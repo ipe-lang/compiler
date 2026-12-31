@@ -713,6 +713,11 @@ skipped. Limits are listed on `check_workflow_steps`. Likewise mold is
       miss).  It is `generate_wiring.plan`'s own verdict, so `--check` and
       this check cannot disagree.  A manifest entry's
       aggregator job is its `job:`, else its context.
+  35. The `panic-scan` scan step, its local mirror and the `panic_scan` path
+      scope cover `src/` and the `src/` of every root `Cargo.toml` member
+      outside it.  A member outside `src/` keeps every production target
+      under its own `src/` (no build script, no `lib`/`bin` path elsewhere),
+      and no path dependency outside `src/` goes unlisted.
   LIMIT (checks 15, 16, 20, 22): a cargo line is read as run, not proven
   to reach its step's exit status — `cargo .. || true`, an `exit 0` before
   it, `set +e`, `if ! cargo ..` or a pipeline without `pipefail` are not
