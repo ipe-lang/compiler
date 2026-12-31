@@ -701,6 +701,8 @@ pub enum NameError {
     ValueNotFound {
         name: Box<str>,
         suggestions: Candidates,
+        /// The stdlib modules that export `name`, none of them imported here.
+        exporters: Box<[StdlibHome]>,
     },
     /// A type name is undefined. [IPE-N0002]
     TypeNotFound {
@@ -1449,9 +1451,10 @@ pub struct ImportedAs {
     pub alias: Box<str>,
 }
 
-/// A stdlib module that exports a name the written qualifier does not.
+/// A stdlib module that exports a name nothing where it was written binds.
 ///
-/// Boxed inside [`NameError::NoSuchMember`] so `NameError` stays small.
+/// Boxed inside [`NameError::NoSuchMember`] and listed by
+/// [`NameError::ValueNotFound`], so `NameError` stays small.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct StdlibHome {
     /// The module path to import.
@@ -4105,8 +4108,12 @@ fn triple_string_help(defect: TripleStringDefect) -> Vec<HelpLine> {
 
 fn name_help(msg: &NameError) -> Vec<HelpLine> {
     match msg {
-        NameError::ValueNotFound { name, suggestions } => {
-            let mut lines = did_you_mean(suggestions);
+        NameError::ValueNotFound {
+            name,
+            suggestions,
+            exporters,
+        } => {
+            let mut lines = value_not_found_help(name, suggestions, exporters);
             if matches!(&**name, "null" | "nil" | "undefined" | "None") {
                 lines.push(HelpLine::Note(
                     "there is no `null`: a value that may be missing is a `Maybe`, written \
@@ -5496,6 +5503,41 @@ fn no_such_member_help(
                 .map(|hit| HelpLine::DidYouMean(hit.target().clone())),
         )
         .collect()
+}
+
+/// The help for a bare name nothing in scope binds: the stdlib modules that
+/// export it, else the spelling candidates.
+///
+/// Several exporters are listed by name, and the writer picks one.
+fn value_not_found_help(
+    name: &str,
+    suggestions: &Candidates,
+    exporters: &[StdlibHome],
+) -> Vec<HelpLine> {
+    match exporters {
+        [] => no_such_member_help(name, suggestions, None),
+        [sole] => no_such_member_help(name, suggestions, Some(sole)),
+        several => {
+            let listed = several
+                .iter()
+                .map(|StdlibHome { module, qualifier }| {
+                    format!("`{qualifier}.{name}` (`import {module}`)")
+                })
+                .collect::<Vec<_>>()
+                .join(" or ");
+            let import = HelpLine::Note(
+                format!("more than one module exports `{name}`: write {listed}.").into_boxed_str(),
+            );
+            std::iter::once(import)
+                .chain(
+                    suggestions
+                        .hits
+                        .iter()
+                        .map(|hit| HelpLine::DidYouMean(hit.target().clone())),
+                )
+                .collect()
+        }
+    }
 }
 
 // --- did_you_mean ------------------------------------------------------------

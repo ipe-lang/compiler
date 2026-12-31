@@ -35,6 +35,7 @@ fn value_not_found(typo: &str, names: &[&str]) -> Diagnostic {
     Diagnostic::Name {
         span,
         msg: NameError::ValueNotFound {
+            exporters: Box::default(),
             name: typo.into(),
             suggestions: Candidates::at(EditTarget::whole(span, typo), hits),
         },
@@ -913,6 +914,7 @@ fn name_error_at(lo: u32) -> Diagnostic {
     Diagnostic::Name {
         span: Span::new(lo, lo.saturating_add(3)),
         msg: NameError::ValueNotFound {
+            exporters: Box::default(),
             name: "zzz".into(),
             suggestions: Candidates::hints(Box::default()),
         },

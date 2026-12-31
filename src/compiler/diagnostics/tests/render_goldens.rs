@@ -406,6 +406,7 @@ fn golden_name_value_not_found_single_suggestion() -> Result<(), Box<dyn std::er
     let d = Diagnostic::Name {
         span: Span::new(40, 46),
         msg: NameError::ValueNotFound {
+            exporters: Box::default(),
             name: "lenght".into(),
             suggestions: Candidates::at(
                 EditTarget::whole(Span::new(40, 46), "lenght"),
@@ -634,6 +635,7 @@ fn golden_name_value_not_found_tab_indented() -> Result<(), Box<dyn std::error::
     let d = Diagnostic::Name {
         span: Span::new(37, 43),
         msg: NameError::ValueNotFound {
+            exporters: Box::default(),
             name: "lenght".into(),
             suggestions: Candidates::at(
                 EditTarget::whole(Span::new(37, 43), "lenght"),
@@ -653,6 +655,7 @@ fn golden_name_value_not_found_wide_chars() -> Result<(), Box<dyn std::error::Er
     let d = Diagnostic::Name {
         span: Span::new(48, 49),
         msg: NameError::ValueNotFound {
+            exporters: Box::default(),
             name: "x".into(),
             suggestions: Candidates::default(),
         },
