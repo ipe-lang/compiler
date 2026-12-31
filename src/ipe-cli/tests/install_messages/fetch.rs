@@ -138,6 +138,36 @@ if [ "$spider" = 1 ]; then wc -c <"$src"; exit 0; fi
 cp "$src" "$out"
 "#;
 
+/// A Windows `cygpath`: `-w` echoes the path, `-S` names a system directory
+/// holding the bsdtar stand-in, which logs its call and extracts.
+const CYGPATH: &str = r#"#!/bin/sh
+case "$1" in
+  -S)
+    mkdir -p "$SERVE/system32"
+    cat >"$SERVE/system32/tar" <<'EOF'
+#!/bin/sh
+printf 'system-tar %s\n' "$*" >>"$STUB_LOG"
+for t in /usr/bin/tar /bin/tar; do [ -x "$t" ] && exec "$t" "$@"; done
+exit 1
+EOF
+    chmod 755 "$SERVE/system32/tar"
+    printf '%s\n' "$SERVE/system32" ;;
+  -w) printf '%s\n' "$2" ;;
+  *) exit 1 ;;
+esac
+"#;
+
+/// A Windows `cygpath` whose system directory holds no `tar`.
+const CYGPATH_NO_BSDTAR: &str =
+    "#!/bin/sh\ncase \"$1\" in -S) printf '%s\\n' \"$SERVE\" ;; *) printf '%s\\n' \"$2\" ;; esac\n";
+
+/// Git Bash's GNU tar as it answers a zip.
+const GIT_BASH_TAR: &str = "#!/bin/sh\nprintf 'path-tar %s\\n' \"$*\" >>\"$STUB_LOG\"\n\
+     echo 'tar: This does not look like a tar archive' >&2\nexit 2\n";
+
+/// The `uname -s` answer of Git Bash.
+const GIT_BASH: (&str, &str) = ("STUB_OS", "MINGW64_NT-10.0-26100");
+
 /// The release files a run serves.
 enum Sums {
     /// A `SHA256SUMS` holding the archive's true digest.
@@ -239,8 +269,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// Fill `serve` with the latest-release answer and, for `artifact`, a
-/// gzipped tar holding an `ipe` script, plus the `SHA256SUMS` and size
-/// marker `host` names.
+/// gzipped tar holding an `ipe` script (`ipe.exe` for a `.zip` artifact),
+/// plus the `SHA256SUMS` and size marker `host` names.
 fn serve(r: &ScratchDir, serve: &Path, host: &Host<'_>) -> io::Result<()> {
     std::fs::create_dir(serve)?;
     std::fs::write(serve.join("latest"), "{\"tag_name\": \"v9.9.9\"}\n")?;
@@ -249,14 +279,19 @@ fn serve(r: &ScratchDir, serve: &Path, host: &Host<'_>) -> io::Result<()> {
     };
     let pkg = leaf(r, "pkg")?;
     std::fs::create_dir(&pkg)?;
-    write_exec(&pkg.join("ipe"), "#!/bin/sh\necho ipe\n")?;
+    let binary = if Path::new(artifact).extension() == Some(OsStr::new("zip")) {
+        "ipe.exe"
+    } else {
+        "ipe"
+    };
+    write_exec(&pkg.join(binary), "#!/bin/sh\necho ipe\n")?;
     let archive = serve.join(artifact);
     let status = Command::new("tar")
         .arg("-czf")
         .arg(&archive)
         .arg("-C")
         .arg(&pkg)
-        .arg("ipe")
+        .arg(binary)
         .status()?;
     if !status.success() {
         return Err(io::Error::other("tar could not build the canned archive"));
@@ -591,6 +626,71 @@ fn a5_freebsd_fetch_runs_with_verification_held_on() -> io::Result<()> {
             "`{call}` must run with the overrides unset, TLS 1.2 or later and a timeout"
         );
     }
+    Ok(())
+}
+
+/// Git Bash has no `unzip` and its `tar` reads no zip: the installer extracts
+/// with the `tar` of the Windows system directory.
+#[test]
+fn windows_without_unzip_extracts_with_the_system_tar() -> io::Result<()> {
+    let r = root("install-fetch-win-tar")?;
+    let run = run_host(
+        &r,
+        &Host {
+            stubs: &[("curl", CURL), ("cygpath", CYGPATH), ("tar", GIT_BASH_TAR)],
+            deny: &["unzip"],
+            artifact: Some("ipe-windows-x64.zip"),
+            env: &[GIT_BASH],
+            ..Host::default()
+        },
+    )?;
+    assert_code(&run, 0, "a Git Bash host without unzip");
+    assert!(
+        run.install_dir.join("ipe.exe").is_file(),
+        "the canned binary must be installed: {}",
+        run.stderr
+    );
+    assert_eq!(
+        (
+            run.lines("system-tar ").count(),
+            run.lines("path-tar ").count()
+        ),
+        (1, 0),
+        "only the system directory's tar may extract: {}",
+        run.log
+    );
+    Ok(())
+}
+
+/// With no zip reader at all the installer refuses, naming `unzip`, and
+/// installs nothing.
+#[test]
+fn windows_without_a_zip_reader_names_unzip() -> io::Result<()> {
+    let r = root("install-fetch-win-nozip")?;
+    let run = run_host(
+        &r,
+        &Host {
+            stubs: &[
+                ("curl", CURL),
+                ("cygpath", CYGPATH_NO_BSDTAR),
+                ("tar", GIT_BASH_TAR),
+            ],
+            deny: &["unzip"],
+            artifact: Some("ipe-windows-x64.zip"),
+            env: &[GIT_BASH],
+            ..Host::default()
+        },
+    )?;
+    assert_code(&run, 1, "no zip reader");
+    assert!(
+        run.stderr.contains("install unzip"),
+        "the refusal must name the remedy: {}",
+        run.stderr
+    );
+    assert!(
+        !run.install_dir.join("ipe.exe").exists(),
+        "nothing may be installed"
+    );
     Ok(())
 }
 

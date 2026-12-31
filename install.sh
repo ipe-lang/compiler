@@ -1581,12 +1581,16 @@ fi
 # ── Extract + install ────────────────────────────────────────────────────────
 stage_start 'Installing to %s…' "$INSTALL_DIR"
 if [ "$ext" = zip ]; then
-  # `unzip` isn't guaranteed (e.g. Git Bash on Windows); bsdtar (`tar`) reads
-  # zips on Windows and macOS, so fall back to it.
+  # Only Windows ships a zip. Without `unzip`, the `tar` to run is the bsdtar in
+  # the Windows system directory: Git Bash's own `tar` is GNU tar, which reads
+  # no zip.
   if command -v unzip >/dev/null 2>&1; then
     unzip -q "$pkg" -d "$tmp" || die 'Could not unzip the download.'
   else
-    tar -xf "$pkg" -C "$tmp" || die 'Could not extract the download.'
+    _zip_sys="$(cygpath -S)" || die 'Could not extract the download: install unzip, then run the installer again.'
+    ( PATH="$_zip_sys:$PATH"
+      tar -xf "$(cygpath -w "$pkg")" -C "$(cygpath -w "$tmp")" ) \
+      || die 'Could not extract the download: install unzip, then run the installer again.'
   fi
 else
   tar xzf "$pkg" -C "$tmp" || die 'Could not extract the download.'
