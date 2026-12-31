@@ -155,36 +155,34 @@ fn build() -> (PathBuf, Result<(), ipe::CliError>) {
 fn run_refuses_bad_submits_and_never_returns_the_password() {
     let (emit, res) = build();
     assert!(res.is_ok(), "a login form must build: {:?}", res.err());
-    if e2e_support::e2e_tier() == e2e_support::Tier::Unit {
-        return;
-    }
-
-    let outcome = crate::support::build_and_run_emitted("stdui_form_run", &emit);
-    assert_eq!(outcome.exit_code, Some(0), "emitted binary must exit 0");
-    for expected in [
-        "valid ok 16",
-        "noemail problems=[email:missing] kept=[] unexpected=no",
-        "emptyemail problems=[email:missing] kept=[email:0] unexpected=no",
-        "nopassword problems=[password:missing] kept=[email:5] unexpected=no",
-        "unknown problems=[] kept=[email:5] unexpected=yes",
-        "atceiling ok 16",
-        "longemail problems=[email:long 1024] kept=[] unexpected=no",
-        "longpassword problems=[password:long 1024] kept=[email:5] unexpected=no",
-        "failedcheck problems=[email:invalid Enter an email address.] kept=[email:6] unexpected=no",
-        "both problems=[email:invalid Enter an email address.;password:missing] kept=[email:6] unexpected=no",
-        r#"value="nobody""#,
-        r#"aria-invalid="true""#,
-        r#"role="alert""#,
-    ] {
+    if e2e_support::e2e_tier() == e2e_support::Tier::E2e {
+        let outcome = crate::support::build_and_run_emitted("stdui_form_run", &emit);
+        assert_eq!(outcome.exit_code, Some(0), "emitted binary must exit 0");
+        for expected in [
+            "valid ok 16",
+            "noemail problems=[email:missing] kept=[] unexpected=no",
+            "emptyemail problems=[email:missing] kept=[email:0] unexpected=no",
+            "nopassword problems=[password:missing] kept=[email:5] unexpected=no",
+            "unknown problems=[] kept=[email:5] unexpected=yes",
+            "atceiling ok 16",
+            "longemail problems=[email:long 1024] kept=[] unexpected=no",
+            "longpassword problems=[password:long 1024] kept=[email:5] unexpected=no",
+            "failedcheck problems=[email:invalid Enter an email address.] kept=[email:6] unexpected=no",
+            "both problems=[email:invalid Enter an email address.;password:missing] kept=[email:6] unexpected=no",
+            r#"value="nobody""#,
+            r#"aria-invalid="true""#,
+            r#"role="alert""#,
+        ] {
+            assert!(
+                outcome.stdout.contains(expected),
+                "missing {expected:?} in:\n{}",
+                outcome.stdout
+            );
+        }
         assert!(
-            outcome.stdout.contains(expected),
-            "missing {expected:?} in:\n{}",
+            !outcome.stdout.contains(PASSWORD),
+            "a submitted password reached the output:\n{}",
             outcome.stdout
         );
     }
-    assert!(
-        !outcome.stdout.contains(PASSWORD),
-        "a submitted password reached the output:\n{}",
-        outcome.stdout
-    );
 }
