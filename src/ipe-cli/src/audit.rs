@@ -30,8 +30,10 @@
 //!    version; an under-bump rejects. A prerelease submission, and a first
 //!    stable version (no stable predecessor), skip this check.
 //! 4. **Supply chain** — `cargo-deny` over the emitted project's dependency
-//!    graph, plus the resolver's content-hash re-assertion over any Ipê package
-//!    dependencies (verify-before-trust, re-checked at publish).
+//!    graph (a yanked crate is refused, and a waiver covers only the runtime's
+//!    own use of a crate, never the package's), plus the resolver's content-hash
+//!    re-assertion over any Ipê package dependencies (verify-before-trust,
+//!    re-checked at publish). A missing or old `cargo-deny` refuses.
 //!
 //! For a native-bearing package (one declaring the `native-ffi` axis or binding
 //! a `rustDependencies` crate) a fifth check, [`crate::audit_native::native_tier2`],
@@ -73,6 +75,9 @@ use crate::remote_ingest::{
 use crate::scratch::ScratchDir;
 use crate::text;
 use posture::GatePosture;
+use waivers::PackageReach;
+
+mod waivers;
 
 /// The package-gate checks, in the fixed order [`run_audit`] runs them. Naming
 /// the check that rejected lets the diagnostic say exactly which gate failed.
@@ -1909,64 +1914,142 @@ fn stable_baseline<'a>(
 /// error instead of cargo reporting "no such subcommand".
 const CARGO_DENY: &str = "cargo-deny";
 
-/// Detect the installed cargo-deny minor version by parsing `cargo-deny --version`.
+/// The oldest cargo-deny that reads every key of the gate's policy:
+/// `advisories.unsound` arrived in this release.
+const CARGO_DENY_FLOOR: semver::Version = semver::Version::new(0, 19, 0);
+
+/// A cargo-deny release at or above [`CARGO_DENY_FLOOR`]; [`Self::parse`] is
+/// its only constructor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CargoDenyVersion(semver::Version);
+
+impl CargoDenyVersion {
+    /// The release `cargo-deny --version` printed (`cargo-deny X.Y.Z`).
+    ///
+    /// # Errors
+    /// [`CliError::PackageAudit`] when no release can be read from it, or it
+    /// is older than [`CARGO_DENY_FLOOR`].
+    fn parse(stdout: &str) -> Result<Self, CliError> {
+        let release = stdout
+            .split_whitespace()
+            .last()
+            .and_then(|printed| semver::Version::parse(printed).ok())
+            .ok_or_else(|| {
+                reject(
+                    Check::SupplyChain,
+                    format!(
+                        "`cargo-deny --version` printed no version, so the gate cannot run it; \
+                         {CARGO_DENY_REMEDY}"
+                    ),
+                )
+            })?;
+        if release < CARGO_DENY_FLOOR {
+            return Err(reject(
+                Check::SupplyChain,
+                format!(
+                    "cargo-deny {release} is older than {CARGO_DENY_FLOOR}, the oldest release \
+                     that reads the gate's policy; {CARGO_DENY_REMEDY}"
+                ),
+            ));
+        }
+        Ok(Self(release))
+    }
+
+    /// Whether `--config` is a global option (0.20 on) rather than a `check`
+    /// option.
+    const fn config_is_global(&self) -> bool {
+        self.0.major > 0 || self.0.minor >= 20
+    }
+}
+
+/// How to obtain a cargo-deny the gate accepts.
+const CARGO_DENY_REMEDY: &str =
+    "install the latest release with `cargo install cargo-deny --locked`";
+
+/// The refusal of a cargo-deny child that produced no result.
+fn cargo_deny_unrun(error: RunError<LocalRefusal>) -> CliError {
+    match error {
+        RunError::Spawn(e) if e.kind() == std::io::ErrorKind::NotFound => reject(
+            Check::SupplyChain,
+            format!(
+                "cargo-deny is required to vet the package's Rust dependency graph, and it is \
+                 not installed; {CARGO_DENY_REMEDY}"
+            ),
+        ),
+        RunError::Exceeded(refusal) => CliError::LocalLimitExceeded(refusal),
+        RunError::PipeDrainTimeout(stream) => CliError::ChildPipeHeld(stream),
+        RunError::PipeRead(stream, kind) => CliError::ChildPipeUnread(stream, kind),
+        RunError::Spawn(e) | RunError::Wait(e) | RunError::Measure(_, e) => reject(
+            Check::SupplyChain,
+            format!("could not run cargo-deny ({e}); {CARGO_DENY_REMEDY}"),
+        ),
+    }
+}
+
+/// The installed cargo-deny's release, probed in `cwd` under `ceiling`.
 ///
-/// The probe runs under [`TOOL_QUERY_LIMITS`]. Returns the minor component of
-/// the version (e.g. `20` for `cargo-deny 0.20.2`). A probe that fails, crosses
-/// a ceiling, or prints no parsable version defaults to `20` — the current
-/// "latest" release — so it uses the newer global-flag placement; the scan
-/// itself then runs under its own ceilings.
-fn detect_cargo_deny_minor(cargo_deny: &OsStr, ceiling: LocalCeiling) -> u32 {
+/// `cwd` is a directory the gate owns, for the reason [`run_cargo_deny`]
+/// states.
+///
+/// # Errors
+/// - [`CliError::PackageAudit`] when cargo-deny is not installed, exits
+///   non-zero, prints no version, or is older than [`CARGO_DENY_FLOOR`].
+/// - [`CliError::LocalLimitExceeded`] when the probe crosses a ceiling.
+/// - What [`crate::cargo_step::confine_to_gate_online`] refuses.
+fn detect_cargo_deny(
+    cargo_deny: &OsStr,
+    ceiling: LocalCeiling,
+    cwd: &Path,
+) -> Result<CargoDenyVersion, CliError> {
     let mut probe = Command::new(cargo_deny);
     probe.arg("--version");
-    let Ok(out) = run_local(probe, ceiling, LocalSource::ToolQuery) else {
-        return 20;
-    };
-    // Output is `cargo-deny X.Y.Z\n`; split on whitespace, take last token.
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    stdout
-        .split_whitespace()
-        .last()
-        .and_then(|v| v.split('.').nth(1))
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(20)
+    crate::cargo_step::confine_to_gate_online(&mut probe, cwd)?;
+    let out = run_local(probe, ceiling, LocalSource::ToolQuery).map_err(cargo_deny_unrun)?;
+    if !out.status.success() {
+        return Err(reject(
+            Check::SupplyChain,
+            format!("`cargo-deny --version` failed; {CARGO_DENY_REMEDY}"),
+        ));
+    }
+    CargoDenyVersion::parse(&String::from_utf8_lossy(&out.stdout))
 }
 
 /// Run `cargo-deny` with `args` in `cwd`, detached in its own process group and held to `ceiling`.
 ///
-/// `cwd` is a directory the gate owns. Cargo reads its configuration
-/// (`.cargo/config.toml`: the `rustc` it runs, a wrapper, a source
-/// replacement) from the working directory upward, so a scan started in the
-/// caller's directory, which may be the judged package, would run on the
-/// package's choices.
+/// `cwd` is a directory the gate owns, and the environment is the gate's
+/// allow-list. Cargo reads its configuration (`.cargo/config.toml`: the
+/// `rustc` it runs, a wrapper, a source replacement) from the working
+/// directory upward, so a scan started in the caller's directory, which may be
+/// the judged package, would run on the package's choices.
 ///
 /// # Errors
-/// See [`RunError`]: a crossed ceiling kills the child's group and is a
-/// [`LocalRefusal`] naming [`LocalSource::SupplyChainScan`].
+/// See [`cargo_deny_unrun`]: a crossed ceiling kills the child's group and is
+/// a [`LocalRefusal`] naming [`LocalSource::SupplyChainScan`].
 fn run_cargo_deny(
     cargo_deny: &OsStr,
     args: &[OsString],
     ceiling: LocalCeiling,
     cwd: &Path,
-) -> Result<Captured, RunError<LocalRefusal>> {
+) -> Result<Captured, CliError> {
     let mut command = Command::new(cargo_deny);
-    command.args(args).current_dir(cwd);
-    run_local(command, ceiling, LocalSource::SupplyChainScan)
+    command.args(args);
+    crate::cargo_step::confine_to_gate_online(&mut command, cwd)?;
+    run_local(command, ceiling, LocalSource::SupplyChainScan).map_err(cargo_deny_unrun)
 }
 
 /// Build the cargo-deny argument vector for `advisories bans sources`.
 ///
 /// cargo-deny 0.20 moved `--config` from the `check` subcommand to the global
 /// (top-level) position. Placement rule:
-///   - minor >= 20: `[--manifest-path <m>] [--config <cfg>] check advisories bans sources`
-///   - minor < 20:  `[--manifest-path <m>] check advisories bans sources [--config <cfg>]`
+///   - 0.20 on: `[--manifest-path <m>] [--config <cfg>] check advisories bans sources`
+///   - before:  `[--manifest-path <m>] check advisories bans sources [--config <cfg>]`
 ///
 /// `--manifest-path` is a global option accepted in both series.
-fn deny_args(cargo_deny_minor: u32, manifest: &Path, config: &Path) -> Vec<OsString> {
+fn deny_args(cargo_deny: &CargoDenyVersion, manifest: &Path, config: &Path) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
     args.push("--manifest-path".into());
     args.push(manifest.into());
-    if cargo_deny_minor >= 20 {
+    if cargo_deny.config_is_global() {
         args.push("--config".into());
         args.push(config.into());
     }
@@ -1976,7 +2059,7 @@ fn deny_args(cargo_deny_minor: u32, manifest: &Path, config: &Path) -> Vec<OsStr
     args.push("advisories".into());
     args.push("bans".into());
     args.push("sources".into());
-    if cargo_deny_minor < 20 {
+    if !cargo_deny.config_is_global() {
         args.push("--config".into());
         args.push(config.into());
     }
@@ -1987,94 +2070,118 @@ fn deny_args(cargo_deny_minor: u32, manifest: &Path, config: &Path) -> Vec<OsStr
 /// the content-hash integrity of any Ipê package dependencies against their index
 /// pins.
 ///
-/// `cargo-deny check` applies the workspace's supply-chain posture (advisories,
-/// bans, licenses, sources — see `deny.toml`) to the emitted Cargo project; a
-/// non-zero exit is a reject. It may fetch the advisory database, so it runs
-/// under [`SUPPLY_CHAIN_SCAN_LIMITS`]. The Ipê-package hash re-assertion reuses
-/// the resolver's lockfile pins so a fetched dependency whose bytes drifted from
-/// the registered hash is caught here too (the resolver verifies at install; the
-/// gate re-verifies at publish).
-///
-/// When `cargo-deny` is not installed, the advisory/bans scan is skipped with a
-/// loud warning (a missing dev tool is not an unsafe package), while the
-/// hash-integrity half still runs. The authoritative index-CI gate always
-/// installs cargo-deny, so enforcement is never actually skipped there.
+/// The scan applies the workspace's supply-chain posture (advisories, bans,
+/// sources; see `deny.toml`) to the emitted Cargo project, without the waivers
+/// the package's own dependencies reach ([`waivers`]); a non-zero exit is a
+/// reject. The Ipê-package hash re-assertion reuses the resolver's lockfile
+/// pins so a fetched dependency whose bytes drifted from the registered hash is
+/// caught here too (the resolver verifies at install; the gate re-verifies at
+/// publish).
 ///
 /// # Errors
-/// - [`CliError::PackageAudit`] when `cargo-deny` reports a violation, fails to
-///   run for any reason other than not being installed, or a locked
-///   dependency's hash no longer verifies.
-/// - [`CliError::LocalLimitExceeded`] when `cargo-deny` crosses a ceiling; its
-///   process group is killed.
-/// - [`CliError::ChildPipeHeld`] when a process `cargo-deny` started holds a
-///   pipe open.
-/// - [`CliError::ChildPipeUnread`] when reading one of its output pipes fails.
+/// What [`scan_emitted_graph`] refuses, and [`CliError::PackageAudit`] when a
+/// locked dependency's hash no longer verifies.
 fn supply_chain(prepared: &Prepared) -> Result<(), CliError> {
-    let manifest = prepared.emitted_dir.join("Cargo.toml");
+    let declared: BTreeSet<String> = prepared
+        .manifest()
+        .rust_ffi
+        .dependencies
+        .keys()
+        .map(|name| name.as_str().to_owned())
+        .collect();
+    scan_emitted_graph(OsStr::new(CARGO_DENY), &prepared.emitted_dir, &declared)?;
+    verify_locked_dependency_hashes(prepared)
+}
+
+/// Run `cargo_deny` over the Cargo project in `emitted_dir`, whose package
+/// declares the crates `declared`.
+///
+/// Every axis runs or refuses: a missing or old cargo-deny refuses, and so
+/// does a package declaring crates whose emitted project is absent.
+///
+/// # Errors
+/// - [`CliError::PackageAudit`] when cargo-deny is missing, older than
+///   [`CARGO_DENY_FLOOR`], cannot run, or reports a violation; when the
+///   emitted graph cannot be read; or when `declared` is not empty and
+///   `emitted_dir` holds no `Cargo.toml`.
+/// - [`CliError::LocalLimitExceeded`] when a child crosses a ceiling; its
+///   process group is killed.
+/// - [`CliError::ChildPipeHeld`] / [`CliError::ChildPipeUnread`] on a child's
+///   output pipes.
+fn scan_emitted_graph(
+    cargo_deny: &OsStr,
+    emitted_dir: &Path,
+    declared: &BTreeSet<String>,
+) -> Result<(), CliError> {
+    let manifest = emitted_dir.join("Cargo.toml");
     if !manifest.is_file() {
-        // No emitted Cargo project means no Rust dependency graph to vet; the
-        // Ipê-package integrity re-check below still applies.
-        return verify_locked_dependency_hashes(prepared);
+        // A library emits no Cargo project, so there is no graph to vet; a
+        // package that declares crates has one, and its absence is refused.
+        if declared.is_empty() {
+            return Ok(());
+        }
+        return Err(reject(
+            Check::SupplyChain,
+            "the package declares `rustDependencies` but its emitted project has no \
+             `Cargo.toml`, so their graph cannot be vetted"
+                .to_owned(),
+        ));
     }
 
-    // Apply the SAME advisory/bans/sources posture the workspace uses — its
-    // `deny.toml` ledgers advisories the vendored runtime's dependency tree
-    // legitimately carries. Without it the check would default-reject every
-    // emitted package for a runtime dependency the workspace has already vetted.
-    // The policy is the gate's embedded one, never a file the audit finds.
-    //
-    // `--config` placement is version-dependent: global (before `check`) for
-    // cargo-deny >= 0.20, on the `check` subcommand for < 0.20.
-    let derived_config = derive_deny_config(&prepared.emitted_dir)?;
-    let cargo_deny = OsStr::new(CARGO_DENY);
-    let minor = detect_cargo_deny_minor(cargo_deny, TOOL_QUERY_LIMITS);
-    let args = deny_args(minor, &manifest, &derived_config);
-
-    match run_cargo_deny(
-        cargo_deny,
-        &args,
-        SUPPLY_CHAIN_SCAN_LIMITS,
-        &prepared.emitted_dir,
-    ) {
-        Ok(out) if out.status.success() => verify_locked_dependency_hashes(prepared),
-        Ok(out) => {
-            let stderr = out.stderr.to_terminal();
-            Err(reject(
+    let scratch = crate::scratch::gate_scratch("ipe-audit-supply-chain")?;
+    let cargo_deny_release = detect_cargo_deny(cargo_deny, TOOL_QUERY_LIMITS, scratch.path())?;
+    let reach = if declared.is_empty() {
+        PackageReach::default()
+    } else {
+        let resolved = crate::cargo_step::gate_metadata(emitted_dir, scratch.path())?;
+        if !resolved.status.success() {
+            return Err(reject(
                 Check::SupplyChain,
                 format!(
-                    "cargo-deny reported a supply-chain violation over the package's Rust \
-                     dependency graph:\n{}",
-                    stderr.as_str().trim()
+                    "cargo could not resolve the package's Rust dependency graph:\n{}",
+                    resolved.stderr.to_terminal().as_str().trim()
                 ),
-            ))
+            ));
         }
-        Err(RunError::Spawn(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            // cargo-deny is not installed. This is a missing dev tool, not an
-            // unsafe package: conflating the two would fail every audit run on a
-            // machine without cargo-deny. The authoritative gate — the package
-            // index CI — always installs it, so advisory/bans enforcement is
-            // never actually skipped there. Locally, skip that scan with a loud
-            // warning; the lockfile hash-integrity half still runs.
-            crate::screen::chatter(
-                crate::screen::Stream::Stderr,
-                crate::screen::Tone::UserError,
-                "warning: supply-chain advisory scan skipped — cargo-deny is not installed \
-                     (`cargo install cargo-deny`). The package index enforces it; lockfile hash \
-                     integrity is still verified.",
-            );
-            verify_locked_dependency_hashes(prepared)
-        }
-        Err(RunError::Exceeded(refusal)) => Err(CliError::LocalLimitExceeded(refusal)),
-        Err(RunError::PipeDrainTimeout(stream)) => Err(CliError::ChildPipeHeld(stream)),
-        Err(RunError::PipeRead(stream, kind)) => Err(CliError::ChildPipeUnread(stream, kind)),
-        Err(RunError::Spawn(e) | RunError::Wait(e) | RunError::Measure(_, e)) => Err(reject(
-            Check::SupplyChain,
-            format!(
-                "could not run `cargo deny` ({e}) — install cargo-deny \
-                 (`cargo install cargo-deny`) so the gate can vet the dependency graph."
-            ),
-        )),
+        PackageReach::from_metadata(&resolved.stdout, declared).map_err(|why| {
+            reject(
+                Check::SupplyChain,
+                format!("`cargo metadata` printed no readable dependency graph: {why}"),
+            )
+        })?
+    };
+
+    // The policy is the gate's embedded one, never a file the audit finds.
+    let derived_config = derive_deny_config(emitted_dir, &reach)?;
+    let args = deny_args(&cargo_deny_release, &manifest, &derived_config);
+    let out = run_cargo_deny(cargo_deny, &args, SUPPLY_CHAIN_SCAN_LIMITS, scratch.path())?;
+    if out.status.success() {
+        return Ok(());
     }
+    Err(reject(
+        Check::SupplyChain,
+        violation_message(out.stderr.to_terminal().as_str(), &reach),
+    ))
+}
+
+/// The reject for a cargo-deny violation, naming each voided waiver the report
+/// cites.
+fn violation_message(report: &str, reach: &PackageReach) -> String {
+    let mut message = format!(
+        "cargo-deny reported a supply-chain violation over the package's Rust dependency \
+         graph:\n{}",
+        report.trim()
+    );
+    for waiver in reach.voided().filter(|waiver| report.contains(waiver.id)) {
+        message.push_str(&format!(
+            "\n{id} is waived only for the runtime's own use of `{krate}`; this package's own \
+             dependencies reach `{krate}`, so it is judged without the waiver. Drop or replace \
+             the dependency that reaches it.",
+            id = waiver.id,
+            krate = waiver.krate,
+        ));
+    }
+    message
 }
 
 /// Re-assert that every locked Ipê package dependency's cached source still
@@ -2229,7 +2336,7 @@ const GATE_DENY_POLICY: &str = include_str!("../../../deny.toml");
 
 /// Derive a cargo-deny config for the EMITTED project from the gate's
 /// embedded policy ([`GATE_DENY_POLICY`]), keeping only its package policy
-/// tables ([`emitted_deny_policy`]).
+/// tables ([`emitted_deny_policy`]) and the waivers `reach` leaves standing.
 ///
 /// The workspace config's `[graph] features = ["full"]` names the RUNTIME crate's
 /// own feature set, which the emitted `ipe-app` does not have — passing the
@@ -2242,9 +2349,9 @@ const GATE_DENY_POLICY: &str = include_str!("../../../deny.toml");
 /// [`CliError::PackageAudit`] with [`Check::SupplyChain`] when the embedded
 /// policy is not TOML (no policy is written, so cargo-deny never runs on its
 /// defaults); [`CliError::Io`] on a write failure.
-fn derive_deny_config(emitted_dir: &Path) -> Result<PathBuf, CliError> {
+fn derive_deny_config(emitted_dir: &Path, reach: &PackageReach) -> Result<PathBuf, CliError> {
     let derived = emitted_dir.join("ipe-audit-deny.toml");
-    let policy = emitted_deny_policy(GATE_DENY_POLICY).map_err(|e| {
+    let policy = emitted_deny_policy(GATE_DENY_POLICY, reach).map_err(|e| {
         reject(
             Check::SupplyChain,
             format!(
@@ -2266,18 +2373,39 @@ fn derive_deny_config(emitted_dir: &Path) -> Result<PathBuf, CliError> {
 /// still honours) and never reaches a package audit.
 const PACKAGE_POLICY_TABLES: [&str; 4] = ["advisories", "bans", "licenses", "sources"];
 
-/// `policy` with only its [`PACKAGE_POLICY_TABLES`], kept as written.
+/// `policy` with only its [`PACKAGE_POLICY_TABLES`], a yanked crate denied,
+/// and no ignore whose waiver `reach` voids.
 ///
 /// The `graph` table is dropped however spelled (a `[graph]` header, a
 /// `[graph.<key>]` or `[[graph.<key>]]` sub-table, a dotted `graph.<key>`), and
 /// so is every other top-level key, so no workspace graph scope narrows the
-/// package's judged graph.
+/// package's judged graph. An ignore entry whose id cannot be read is dropped.
 ///
 /// # Errors
 /// The parse error when `policy` is not TOML.
-fn emitted_deny_policy(policy: &str) -> Result<String, toml_edit::TomlError> {
+fn emitted_deny_policy(policy: &str, reach: &PackageReach) -> Result<String, toml_edit::TomlError> {
     let mut doc = policy.parse::<toml_edit::DocumentMut>()?;
     doc.retain(|key, _| PACKAGE_POLICY_TABLES.contains(&key));
+    let advisories = doc.entry("advisories").or_insert_with(toml_edit::table);
+    if let Some(table) = advisories.as_table_like_mut() {
+        if let Some(ignored) = table
+            .get_mut("ignore")
+            .and_then(toml_edit::Item::as_array_mut)
+        {
+            ignored.retain(|entry| {
+                entry
+                    .as_str()
+                    .or_else(|| {
+                        entry
+                            .as_inline_table()
+                            .and_then(|fields| fields.get("id"))
+                            .and_then(toml_edit::Value::as_str)
+                    })
+                    .is_some_and(|id| !reach.voids(id))
+            });
+        }
+        table.insert("yanked", toml_edit::value("deny"));
+    }
     Ok(doc.to_string())
 }
 
@@ -4423,7 +4551,8 @@ mod tests {
     fn deny_args_modern_places_config_before_check() {
         let manifest = Path::new("/tmp/proj/Cargo.toml");
         let config = Path::new("/ws/deny.toml");
-        let args = deny_args(20, manifest, config);
+        let release = CargoDenyVersion::parse("cargo-deny 0.20.2").expect("a supported release");
+        let args = deny_args(&release, manifest, config);
         let strs: Vec<&str> = args.iter().map(|a| a.to_str().unwrap()).collect();
         let check_pos = strs
             .iter()
@@ -4448,7 +4577,8 @@ mod tests {
     fn deny_args_legacy_places_config_after_check() {
         let manifest = Path::new("/tmp/proj/Cargo.toml");
         let config = Path::new("/ws/deny.toml");
-        let args = deny_args(19, manifest, config);
+        let release = CargoDenyVersion::parse("cargo-deny 0.19.0").expect("a supported release");
+        let args = deny_args(&release, manifest, config);
         let strs: Vec<&str> = args.iter().map(|a| a.to_str().unwrap()).collect();
         let check_pos = strs
             .iter()
@@ -4471,10 +4601,12 @@ mod tests {
     #[cfg(unix)]
     mod stubbed_cargo_deny {
         use super::super::{
-            LocalRefusal, LocalSource, RunError, SUPPLY_CHAIN_SCAN_LIMITS, TOOL_QUERY_LIMITS,
-            detect_cargo_deny_minor, run_cargo_deny,
+            CARGO_DENY_FLOOR, CargoDenyVersion, Check, CliError, LocalRefusal, LocalSource,
+            Rejection, SUPPLY_CHAIN_SCAN_LIMITS, TOOL_QUERY_LIMITS, detect_cargo_deny,
+            run_cargo_deny, scan_emitted_graph,
         };
         use crate::remote_ingest::{IngestLimit, LocalWall};
+        use std::collections::BTreeSet;
         use std::os::unix::fs::PermissionsExt as _;
         use std::path::PathBuf;
         use std::time::{Duration, Instant};
@@ -4533,6 +4665,17 @@ mod tests {
             );
         }
 
+        /// Whether `refused` is a supply-chain reject whose message holds `needle`.
+        fn rejects_naming<T>(refused: &Result<T, CliError>, needle: &str) -> bool {
+            matches!(
+                refused,
+                Err(CliError::PackageAudit(Rejection {
+                    check: Check::SupplyChain,
+                    message,
+                })) if message.contains(needle)
+            )
+        }
+
         #[test]
         fn a_scan_past_its_wall_is_refused() {
             let deny = stub("scan-wall", "exec sleep 30");
@@ -4546,7 +4689,7 @@ mod tests {
             assert!(
                 matches!(
                     &ran,
-                    Err(RunError::Exceeded(LocalRefusal {
+                    Err(CliError::LocalLimitExceeded(LocalRefusal {
                         source: LocalSource::SupplyChainScan,
                         limit: IngestLimit::Time(_),
                         ..
@@ -4573,7 +4716,7 @@ mod tests {
             assert!(
                 matches!(
                     &ran,
-                    Err(RunError::Exceeded(LocalRefusal {
+                    Err(CliError::LocalLimitExceeded(LocalRefusal {
                         source: LocalSource::SupplyChainScan,
                         limit: IngestLimit::Bytes(_),
                         ..
@@ -4585,24 +4728,52 @@ mod tests {
         }
 
         #[test]
-        fn a_version_probe_reads_the_minor() {
-            let deny = stub("probe-ok", "echo 'cargo-deny 0.14.3'");
-            assert_eq!(
-                detect_cargo_deny_minor(deny.as_os_str(), TOOL_QUERY_LIMITS),
-                14
+        fn a_version_probe_reads_the_release() {
+            let deny = stub("probe-ok", "echo 'cargo-deny 0.20.2'");
+            let probed = detect_cargo_deny(deny.as_os_str(), TOOL_QUERY_LIMITS, stub_base(&deny));
+            assert!(
+                probed
+                    .as_ref()
+                    .is_ok_and(|release| release.config_is_global()),
+                "a supported release is read, got {probed:?}"
             );
             clean(&deny);
         }
 
         #[test]
-        fn a_version_probe_past_its_wall_falls_back_to_the_latest_placement() {
-            let deny = stub("probe-wall", "echo 'cargo-deny 0.14.3'\nexec sleep 30");
+        fn the_probe_runs_in_the_directory_the_gate_names() {
+            let deny = stub(
+                "probe-cwd",
+                "pwd -P > \"$(dirname \"$0\")/cwd\"\necho 'cargo-deny 0.20.2'",
+            );
+            let gate_dir = stub_base(&deny)
+                .canonicalize()
+                .expect("canonical scratch base");
+            let probed = detect_cargo_deny(deny.as_os_str(), TOOL_QUERY_LIMITS, &gate_dir);
+            let printed = std::fs::read_to_string(gate_dir.join("cwd"))
+                .ok()
+                .map(|text| PathBuf::from(text.trim()));
+            clean(&deny);
+            assert_eq!(
+                printed,
+                Some(gate_dir),
+                "the probe starts in the gate's directory, got {probed:?}"
+            );
+        }
+
+        #[test]
+        fn a_version_probe_past_its_wall_is_refused() {
+            let deny = stub("probe-wall", "echo 'cargo-deny 0.20.2'\nexec sleep 30");
             let started = Instant::now();
-            let minor = detect_cargo_deny_minor(
+            let probed = detect_cargo_deny(
                 deny.as_os_str(),
                 TOOL_QUERY_LIMITS.with_wall(LocalWall::of_secs::<1>()),
+                stub_base(&deny),
             );
-            assert_eq!(minor, 20, "a probe stopped at its wall reads no version");
+            assert!(
+                matches!(&probed, Err(CliError::LocalLimitExceeded(_))),
+                "a probe stopped at its wall reads no version, got {probed:?}"
+            );
             assert!(
                 started.elapsed() < Duration::from_secs(20),
                 "the probe is stopped at its wall, not at the child's exit"
@@ -4611,15 +4782,73 @@ mod tests {
         }
 
         #[test]
-        fn a_version_probe_flooding_stdout_falls_back_to_the_latest_placement() {
+        fn a_version_probe_flooding_stdout_is_refused() {
             let deny = stub(
                 "probe-flood",
-                "head -c 131072 /dev/zero | tr '\\0' ' '\necho 'cargo-deny 0.14.3'",
+                "head -c 131072 /dev/zero | tr '\\0' ' '\necho 'cargo-deny 0.20.2'",
             );
-            assert_eq!(
-                detect_cargo_deny_minor(deny.as_os_str(), TOOL_QUERY_LIMITS),
-                20,
-                "a probe past its stdout ceiling reads no version"
+            let probed = detect_cargo_deny(deny.as_os_str(), TOOL_QUERY_LIMITS, stub_base(&deny));
+            assert!(
+                matches!(&probed, Err(CliError::LocalLimitExceeded(_))),
+                "a probe past its stdout ceiling reads no version, got {probed:?}"
+            );
+            clean(&deny);
+        }
+
+        #[test]
+        fn an_unreadable_version_is_refused() {
+            for printed in ["", "cargo-deny", "cargo-deny latest"] {
+                let parsed = CargoDenyVersion::parse(printed);
+                assert!(
+                    rejects_naming(&parsed, "printed no version"),
+                    "{printed:?} names no release, got {parsed:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_release_below_the_floor_is_refused() {
+            for printed in [
+                "cargo-deny 0.14.3",
+                "cargo-deny 0.18.9",
+                "cargo-deny 0.19.0-rc.1",
+            ] {
+                let parsed = CargoDenyVersion::parse(printed);
+                assert!(
+                    rejects_naming(&parsed, "is older than"),
+                    "{printed:?} is below {CARGO_DENY_FLOOR}, got {parsed:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_missing_cargo_deny_refuses_the_audit() {
+            let deny = stub("scan-missing", "true");
+            let emitted = stub_base(&deny);
+            std::fs::write(emitted.join("Cargo.toml"), "[package]\nname = \"x\"\n")
+                .expect("manifest");
+            let absent = emitted.join("absent-cargo-deny");
+            let scanned = scan_emitted_graph(absent.as_os_str(), emitted, &BTreeSet::new());
+            assert!(
+                rejects_naming(&scanned, "cargo-deny is required"),
+                "a missing cargo-deny is never a pass, got {scanned:?}"
+            );
+            clean(&deny);
+        }
+
+        #[test]
+        fn declared_crates_without_an_emitted_manifest_refuse() {
+            let deny = stub("scan-no-manifest", "echo 'cargo-deny 0.20.2'");
+            let emitted = stub_base(&deny);
+            let declared = BTreeSet::from(["rsa".to_owned()]);
+            let scanned = scan_emitted_graph(deny.as_os_str(), emitted, &declared);
+            assert!(
+                rejects_naming(&scanned, "cannot be vetted"),
+                "a declared crate with no graph to judge is refused, got {scanned:?}"
+            );
+            assert!(
+                scan_emitted_graph(deny.as_os_str(), emitted, &BTreeSet::new()).is_ok(),
+                "a library with no declared crate has no graph to judge"
             );
             clean(&deny);
         }
@@ -4632,7 +4861,7 @@ mod tests {
         use std::collections::BTreeMap;
 
         use super::super::{
-            Check, GATE_DENY_POLICY, GatePosture, PACKAGE_POLICY_TABLES, Rejection,
+            Check, GATE_DENY_POLICY, GatePosture, PACKAGE_POLICY_TABLES, PackageReach, Rejection,
             derive_deny_config, emitted_deny_policy,
         };
         use super::make_test_dir;
@@ -4694,12 +4923,14 @@ mod tests {
         #[test]
         fn the_gate_writes_its_embedded_policy_for_every_audit() {
             let emitted = make_test_dir("policy-embedded");
-            let written = derive_deny_config(&emitted)
+            let written = derive_deny_config(&emitted, &PackageReach::default())
                 .ok()
                 .and_then(|path| std::fs::read_to_string(path).ok());
             assert_eq!(
                 written.as_deref(),
-                emitted_deny_policy(GATE_DENY_POLICY).ok().as_deref(),
+                emitted_deny_policy(GATE_DENY_POLICY, &PackageReach::default())
+                    .ok()
+                    .as_deref(),
                 "the derived config is the compiler's own policy, whatever the disk holds"
             );
             let policy = written.unwrap_or_default();
@@ -4714,8 +4945,12 @@ mod tests {
         fn the_emitted_policy_drops_only_the_graph_table() {
             let policy = "[graph]\nfeatures = [\"full\"]\n[advisories]\nignore = []\n[sources]\nunknown-git = \"deny\"\n";
             assert_eq!(
-                emitted_deny_policy(policy).ok().as_deref(),
-                Some("[advisories]\nignore = []\n[sources]\nunknown-git = \"deny\"\n"),
+                emitted_deny_policy(policy, &PackageReach::default())
+                    .ok()
+                    .as_deref(),
+                Some(
+                    "[advisories]\nignore = []\nyanked = \"deny\"\n[sources]\nunknown-git = \"deny\"\n"
+                ),
                 "the runtime crate's feature graph is dropped; every policy table is kept"
             );
         }
@@ -4732,7 +4967,7 @@ mod tests {
                 "[advisories]\nignore = []\n[[graph.targets]]\ntriple = \"x86_64-unknown-linux-gnu\"\n",
                 "[ graph ]\nfeatures = [\"full\"]\n[advisories]\nignore = []\n",
             ] {
-                let emitted = emitted_deny_policy(policy).ok();
+                let emitted = emitted_deny_policy(policy, &PackageReach::default()).ok();
                 assert!(
                     parsed(emitted.as_deref()).is_some_and(
                         |doc| !doc.contains_key("graph") && doc.contains_key("advisories")
@@ -4744,7 +4979,7 @@ mod tests {
 
         #[test]
         fn the_emitted_policy_names_no_workspace_feature() {
-            let emitted = emitted_deny_policy(GATE_DENY_POLICY).ok();
+            let emitted = emitted_deny_policy(GATE_DENY_POLICY, &PackageReach::default()).ok();
             assert!(
                 parsed(emitted.as_deref()).is_some_and(|doc| !doc.contains_key("graph")),
                 "a package audit's policy carries no compiler-workspace graph: {emitted:?}"
@@ -4765,7 +5000,7 @@ mod tests {
                 "features = [\"full\"]\nall-features = false\n[advisories]\nignore = []\n",
                 "[advisories]\nignore = []\n[output]\nfeature-depth = 1\n",
             ] {
-                let emitted = emitted_deny_policy(policy).ok();
+                let emitted = emitted_deny_policy(policy, &PackageReach::default()).ok();
                 assert!(
                     parsed(emitted.as_deref()).is_some_and(|doc| {
                         doc.contains_key("advisories")
@@ -4780,7 +5015,10 @@ mod tests {
 
         #[test]
         fn a_policy_that_is_not_toml_is_refused() {
-            assert!(emitted_deny_policy("[advisories\nignore = []\n").is_err());
+            assert!(
+                emitted_deny_policy("[advisories\nignore = []\n", &PackageReach::default())
+                    .is_err()
+            );
         }
 
         /// Names whose qualified mention in production code is an ambient read:

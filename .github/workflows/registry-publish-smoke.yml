@@ -103,9 +103,8 @@ jobs:
         run: cargo build -p ipe --bin ipe
 
       # `ipe package publish` previews the Tier-1 supply-chain scan (RUSTSEC
-      # advisories + bans over the Rust dependency graph) via cargo-deny; absent
-      # it that scan is skipped with a warning. Install it so the smoke's publish
-      # preview is byte-faithful to the authoritative gate, which also runs it.
+      # advisories + bans over the Rust dependency graph) via cargo-deny and
+      # refuses without it, as the authoritative gate does.
       - name: Install cargo-deny (supply-chain advisory + bans enforcement)
         uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
         with:

@@ -1526,6 +1526,59 @@ pub fn confine_to_gate(
     Ok(())
 }
 
+/// [`confine_to_gate`], keeping the host's proxy and TLS trust variables so
+/// the child can fetch.
+///
+/// # Errors
+/// What [`confine_to_gate`] refuses.
+pub fn confine_to_gate_online(command: &mut Command, scratch: &Path) -> Result<(), CliError> {
+    confine_to_gate(command, &[], scratch)?;
+    command.envs(crate::remote_ingest::host_network_env());
+    Ok(())
+}
+
+/// `cargo metadata` over the crate at `crate_dir`: the resolved package graph
+/// on stdout when it exits zero.
+///
+/// Resolution writes the crate's `Cargo.lock` when it has none, so a later
+/// scan of the same crate judges the graph printed here. cargo runs confined
+/// to `scratch` ([`confine_to_gate_online`]), under
+/// [`RESOLUTION_LIMITS`](crate::remote_ingest::RESOLUTION_LIMITS).
+///
+/// # Errors
+/// - [`CliError::Io`] (naming `cargo`) when no absolute `PATH` entry holds a
+///   `cargo`, or it cannot be spawned or waited on.
+/// - [`CliError::LocalLimitExceeded`] when cargo crosses a ceiling; its
+///   process group is killed.
+/// - What [`confine_to_gate_online`] refuses.
+pub fn gate_metadata(crate_dir: &Path, scratch: &Path) -> Result<Captured, CliError> {
+    let found = ipe_sandbox::host_tool::resolve_from(
+        ipe_env::var_os("PATH").as_deref(),
+        ipe_sandbox::HostTool::Cargo,
+        ipe_path_core::HOST,
+    )
+    .map_err(|refusal| {
+        CliError::io(
+            crate::PathRole::Tool,
+            Path::new("cargo"),
+            std::io::Error::new(std::io::ErrorKind::NotFound, refusal.to_string()),
+        )
+    })?;
+    let cargo = found.as_path();
+    let mut metadata = Command::new(cargo);
+    metadata
+        .args(["metadata", "--format-version", "1", "--manifest-path"])
+        .arg(crate_dir.join("Cargo.toml"))
+        .env_remove("CARGO_TARGET_DIR");
+    confine_to_gate_online(&mut metadata, scratch)?;
+    run_local(
+        metadata,
+        crate::remote_ingest::RESOLUTION_LIMITS,
+        LocalSource::SupplyChainScan,
+    )
+    .map_err(|e| local_run_error(cargo, e))
+}
+
 impl LockEnv<'_> {
     /// The `cargo` the update runs.
     fn program(&self) -> &OsStr {
