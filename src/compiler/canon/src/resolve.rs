@@ -181,9 +181,8 @@ pub fn is_user_type_declaration_forbidden(name: &str) -> bool {
 /// plain nor a known non-plain builtin) is accepted at THIS layer: its
 /// transitive payload types are not visible in the canonicaliser's type context
 /// (only alias BODIES are, and those are already expanded before reaching here).
-/// The generated per-type seal codec re-derives and re-verifies each concrete
-/// field, so an ADT that would carry a non-plain field is caught here and can
-/// never reach codegen with an untyped seam.
+/// Lowering judges those payloads at each `CustomElement.node` reference, so an
+/// ADT that carries a non-plain field is refused before codegen.
 fn boundary_seal_rejection(ty: &canon::Type, interner: &Interner) -> Option<SealRejection> {
     match ty {
         // The seal is monomorphic and concrete: a type variable has no single
@@ -222,8 +221,8 @@ fn boundary_seal_rejection(ty: &canon::Type, interner: &Interner) -> Option<Seal
                     Some(SealRejection::NotProvenPlain)
                 }
                 // A plain primitive crosses the seam. A user-declared ADT
-                // reference is accepted at this layer (its payloads are
-                // re-verified by the generated codec later).
+                // reference is accepted at this layer: lowering judges its
+                // variant payloads at each `CustomElement.node` reference.
                 Some(SealClass::Plain | SealClass::SealedHandle | SealClass::Opaque) | None => None,
             }
         }

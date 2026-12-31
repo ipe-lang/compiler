@@ -30627,6 +30627,7 @@ impl<'a> Lowerer<'a> {
                 // Row generics are refused by the body pre-walk, which alone knows them.
                 self.reject_generic_app_entry(*kernel, callee.span, &BTreeSet::new())?;
                 self.reject_unmet_kernel_bounds(*kernel, callee.span)?;
+                self.reject_unsealed_widget(*kernel, callee.span)?;
                 self.note_sync_captures(*kernel, callee.span);
             }
             Callee::Func(id) => self.note_callee_instance(*id, callee.span),
@@ -30690,6 +30691,48 @@ impl<'a> Lowerer<'a> {
                 {
                     return Err(refusal);
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse a `CustomElement.node` reference whose seal types are not plain data (IPE-N0039).
+    ///
+    /// The annotation gate judges the seal types' heads only; a user ADT is
+    /// judged here through every variant payload
+    /// ([`Self::port_seal_enum_oracle`]), so a payload with no serde encoding
+    /// never reaches the widget codec. A seal type that is missing or not
+    /// ground is refused.
+    fn reject_unsealed_widget(&self, kernel: KernelFn, span: Span) -> DResult<()> {
+        if kernel != KernelFn::UiWidget {
+            return Ok(());
+        }
+        let refuse = |seal_type: &str| Diagnostic::Name {
+            span,
+            msg: NameError::BoundarySealIllegal {
+                seal_type: seal_type.into(),
+                reason: ipe_diagnostics::SealRejection::NotProvenPlain,
+            },
+        };
+        let solved = self.callee_ty(span);
+        let handle = match solved.as_deref() {
+            Some(Ty::Fun(handle, _)) if ty_is_ground(handle) => handle,
+            _ => return Err(refuse("CustomElement down up")),
+        };
+        let IrType::CustomElement { down, up } = self.ir_type_from_ty_json(handle, span)? else {
+            return Err(refuse("CustomElement down up"));
+        };
+        let oracle = self.port_seal_enum_oracle();
+        let enum_legal = |home: &ModPath, name: Symbol| {
+            oracle.get(&(home.clone(), name)).copied().unwrap_or(false)
+        };
+        for (parameter, seal) in [("down", down), ("up", up)] {
+            if !ir_type_is_port_seal_legal(&seal, &enum_legal) {
+                let named = match &seal {
+                    IrType::Enum { name, .. } => self.interner.resolve(*name),
+                    _ => None,
+                };
+                return Err(refuse(named.unwrap_or(parameter)));
             }
         }
         Ok(())

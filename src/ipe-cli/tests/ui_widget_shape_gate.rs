@@ -800,3 +800,44 @@ fn mounted_app_never_listened_on_refuses_its_widget() -> Result<(), BoxError> {
         "Editor.ipe",
     )
 }
+
+/// Assert the build refuses with IPE-N0039.
+fn assert_seal_refused(test_name: &str, source: &str) -> Result<(), BoxError> {
+    match compile_with_files(test_name, source, &[("js/x.js", WIDGET_JS)])? {
+        Ok(()) => Err(format!("{test_name}: expected IPE-N0039, but ipe accepted").into()),
+        Err(ipe::CliError::Pipeline { diag, .. }) if diag.code().as_str() == "IPE-N0039" => Ok(()),
+        Err(other) => Err(format!("{test_name}: expected IPE-N0039, got {other:?}").into()),
+    }
+}
+
+/// An up-event type whose variant holds a `Secret` has no codec, so mounting the
+/// widget is refused.
+#[test]
+fn secret_in_an_up_event_variant_is_rejected() -> Result<(), BoxError> {
+    let source = WEB_UI_WIDGET.replace(
+        "type EditorEvent = Changed String | Saved",
+        "type EditorEvent = Changed Secret | Saved",
+    );
+    assert_seal_refused("secret_up_event", &source)
+}
+
+/// The same refusal follows a payload through a record and a second user type.
+#[test]
+fn secret_nested_in_an_up_event_is_rejected() -> Result<(), BoxError> {
+    let source = WEB_UI_WIDGET.replace(
+        "type EditorEvent = Changed String | Saved",
+        "type Grant = Grant { token : Secret }\n\ntype EditorEvent = Changed (List Grant) | Saved",
+    );
+    assert_seal_refused("nested_secret_up_event", &source)
+}
+
+/// An unannotated helper generic over the down-state leaves the seal type open,
+/// so no codec bound can be proven for it.
+#[test]
+fn widget_mounted_by_a_generic_helper_is_rejected() -> Result<(), BoxError> {
+    let source = WEB_UI_WIDGET.replace(
+        "    CustomElement.node codeEditor model.state Edited\n",
+        "    mount codeEditor model.state\n\nmount element state =\n    CustomElement.node element state Edited\n",
+    );
+    assert_seal_refused("generic_widget_helper", &source)
+}
