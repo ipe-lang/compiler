@@ -1542,11 +1542,13 @@ fn infer_core(
         &mut uf,
         budget,
         interner,
-        bounds_for_apps,
         &generated.scheme_apps,
-        &enum_embeds,
-        &supply,
-        &generated.signature_wildcards,
+        UseFacts {
+            bounds: bounds_for_apps,
+            enum_embeds: &enum_embeds,
+            supply: &supply,
+            signature_wildcards: &generated.signature_wildcards,
+        },
     )?;
     // A pinned parameter wildcard lowers to its one ground type: hold every use
     // — same module, or a dependent one through the interface — to it.
@@ -2457,6 +2459,19 @@ fn generic_undetermined(
     }
 }
 
+/// The solved facts [`check_scheme_applications`] judges every use against.
+#[derive(Clone, Copy)]
+struct UseFacts<'a> {
+    /// Each binding's obligated generic variables.
+    bounds: &'a BoundsTable,
+    /// The enum definitions a named type is equated or shown through.
+    enum_embeds: &'a EnumEmbeds,
+    /// The bounds each typed generic is emitted with.
+    supply: &'a LeafSupply,
+    /// The wildcard `any` variables of every typed signature.
+    signature_wildcards: &'a [VarId],
+}
+
 /// Verify every use of a super-typed binding pins each obligated generic
 /// variable to a type that satisfies the bound its generic emission requires.
 ///
@@ -2475,12 +2490,15 @@ fn check_scheme_applications(
     uf: &mut UnionFind<Content>,
     budget: &mut Budget,
     interner: &Interner,
-    bounds: &BTreeMap<(Vec<Symbol>, Symbol), BTreeMap<Symbol, TyBounds>>,
     apps: &[SchemeApp],
-    enum_embeds: &EnumEmbeds,
-    supply: &LeafSupply,
-    signature_wildcards: &[VarId],
+    facts: UseFacts<'_>,
 ) -> Result<(), InferError> {
+    let UseFacts {
+        bounds,
+        enum_embeds,
+        supply,
+        signature_wildcards,
+    } = facts;
     // A typed binding's own wildcard `any` is its generic, never a variable
     // its uses leave undetermined.
     let generic_roots: BTreeSet<VarId> = signature_wildcards
